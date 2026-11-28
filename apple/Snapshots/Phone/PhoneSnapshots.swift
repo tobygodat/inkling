@@ -294,23 +294,30 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         let rows = probe.split(separator: "\n").map { $0.split(separator: ",").map(String.init) }.filter { $0.count == 12 }
         XCTAssertGreaterThan(rows.count, 600, "the probe wrote a row for every frame")
         let number = { (row: [String], at: Int) in Double(row[at]) ?? 0 }
+        // Each measure is held against where it started, so a slow drift over many frames counts
+        // as much as a jump in one.
+        func drift(_ start: inout Double?, to value: Double) -> Double? {
+            guard let from = start else { start = value; return nil }
+            guard abs(value - from) > 0.5 else { return nil }
+            start = value
+            return value - from
+        }
         var found: [String] = []
-        var grip: Double?
+        var line: Double?, rest: Double?, grip: Double?
         for (was, now) in zip(rows, rows.dropFirst()) {
             if now[8] != "T" { grip = nil }
-            guard now[4] == was[4], now[7] == "0" else { continue }
-            let onScreen = number(now, 6) - number(was, 6), scrolled = number(was, 11) - number(now, 11)
-            if abs(onScreen - scrolled) > 0.5 {
-                found.append(String(format: "line moved %.1f pt, the scroll %.1f pt at %@", onScreen, scrolled, now[0]))
+            if now[8] != "-" { rest = nil }
+            let held = number(now, 6) + number(now, 11)
+            guard now[4] == was[4], now[7] == "0" else { line = held; rest = nil; continue }
+            if let moved = drift(&line, to: held) {
+                found.append(String(format: "line moved %.1f pt beyond the scroll at %@", moved, now[0]))
             }
-            if was[8] == "-", now[8] == "-", abs(number(now, 1) - number(was, 1)) > 0.5 {
-                found.append(String(format: "scrolled %.1f pt at rest at %@", number(now, 1) - number(was, 1), now[0]))
+            if now[8] == "-", let moved = drift(&rest, to: number(now, 1)) {
+                found.append(String(format: "scrolled %.1f pt at rest at %@", moved, now[0]))
             }
-            guard was[8] == "T", now[8] == "T", number(now, 1) != number(was, 1) else { continue }
-            let held = number(now, 1) + number(now, 10)
-            if let grip, abs(held - grip) <= 0.5 { continue }
-            if let grip { found.append(String(format: "left the finger by %.1f pt at %@", held - grip, now[0])) }
-            grip = held
+            guard was[8] == "T", now[8] == "T", number(now, 1) != number(was, 1),
+                  let moved = drift(&grip, to: number(now, 1) + number(now, 10)) else { continue }
+            found.append(String(format: "left the finger by %.1f pt at %@", moved, now[0]))
         }
         return found
     }
