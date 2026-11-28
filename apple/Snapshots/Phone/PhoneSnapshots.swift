@@ -228,9 +228,10 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         }
     }
 
-    /// A long book where it was left: scrolling on and back, slowly and in flings, never moves the
-    /// text on screen other than with the finger, as the frame-by-frame probe the app writes shows,
-    /// and a new paper spreads over the page and leaves every line where it was.
+    /// A long book where it was left: scrolling on and back, slowly and in flings, and the bars going
+    /// and coming back, by a tap or by scrolling back, never move the text on screen other than with
+    /// the finger, as the frame-by-frame probe the app writes shows, and a new paper spreads over the
+    /// page and leaves every line where it was.
     @MainActor func testReaderKeepsItsPlace() throws {
         guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
         let probe = "\(base)/place/probe.csv"
@@ -254,7 +255,16 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         for _ in 0..<3 { high.press(forDuration: 0.01, thenDragTo: low, withVelocity: .fast, thenHoldForDuration: 0); sleep(2) }
         for _ in 0..<3 { low.press(forDuration: 0.01, thenDragTo: high, withVelocity: .fast, thenHoldForDuration: 0); sleep(2) }
         for _ in 0..<4 { high.press(forDuration: 0.01, thenDragTo: low, withVelocity: .fast, thenHoldForDuration: 0); sleep(1) }
-        sleep(3)
+        sleep(2)
+        // Reading on hides the bars, and a short drag back brings them in again.
+        low.press(forDuration: 0.05, thenDragTo: high, withVelocity: .slow, thenHoldForDuration: 0.3)
+        sleep(1)
+        let little = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+        high.press(forDuration: 0.05, thenDragTo: little, withVelocity: .slow, thenHoldForDuration: 0.3)
+        sleep(1)
+        // A tap on the page puts the bars away and brings them back.
+        for _ in 0..<4 { little.tap(); sleep(1) }
+        sleep(1)
         let jumps = try Self.jumps(in: String(contentsOfFile: probe, encoding: .utf8))
         XCTAssertEqual(jumps, [], "the text moves on screen only with the scroll, never as the bars go or the book is laid out")
 
@@ -277,18 +287,37 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         app.terminate()
     }
 
-    /// The frames the probe wrote where the reader's line moved in the layout or the reader itself
-    /// moved, and the line moved on screen with it: a jump the finger didn't make.
+    /// The frames the probe wrote where the reader's line moved on screen by more than half a point
+    /// beyond the scroll, the scroll moved with nothing driving it, or it left the finger that held
+    /// it: a move the reader didn't make.
     private static func jumps(in probe: String) throws -> [String] {
-        let rows = probe.split(separator: "\n").map { $0.split(separator: ",").map(String.init) }.filter { $0.count == 10 }
+        let rows = probe.split(separator: "\n").map { $0.split(separator: ",").map(String.init) }.filter { $0.count == 12 }
+        XCTAssertGreaterThan(rows.count, 600, "the probe wrote a row for every frame")
+        let number = { (row: [String], at: Int) in Double(row[at]) ?? 0 }
+        // Each measure is held against where it started, so a slow drift over many frames counts
+        // as much as a jump in one.
+        func drift(_ start: inout Double?, to value: Double) -> Double? {
+            guard let from = start else { start = value; return nil }
+            guard abs(value - from) > 0.5 else { return nil }
+            start = value
+            return value - from
+        }
         var found: [String] = []
-        for (was, now) in zip(rows, rows.dropFirst()) where now[4] == was[4] && now[7] == "0" {
-            let number = { (row: [String], at: Int) in Double(row[at]) ?? 0 }
-            let laidOut = number(now, 5) - number(was, 5), moved = number(now, 3) - number(was, 3)
-            let onScreen = number(now, 6) - number(was, 6)
-            if (abs(laidOut) > 0.5 || abs(moved) > 0.5) && abs(onScreen) > 1 {
-                found.append(String(format: "%.0f pt at %@", onScreen, now[0]))
+        var line: Double?, rest: Double?, grip: Double?
+        for (was, now) in zip(rows, rows.dropFirst()) {
+            if now[8] != "T" { grip = nil }
+            if now[8] != "-" { rest = nil }
+            let held = number(now, 6) + number(now, 11)
+            guard now[4] == was[4], now[7] == "0" else { line = held; rest = nil; continue }
+            if let moved = drift(&line, to: held) {
+                found.append(String(format: "line moved %.1f pt beyond the scroll at %@", moved, now[0]))
             }
+            if now[8] == "-", let moved = drift(&rest, to: number(now, 1)) {
+                found.append(String(format: "scrolled %.1f pt at rest at %@", moved, now[0]))
+            }
+            guard was[8] == "T", now[8] == "T", number(now, 1) != number(was, 1),
+                  let moved = drift(&grip, to: number(now, 1) + number(now, 10)) else { continue }
+            found.append(String(format: "left the finger by %.1f pt at %@", moved, now[0]))
         }
         return found
     }
