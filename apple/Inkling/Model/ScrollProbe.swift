@@ -2,9 +2,10 @@
 import UIKit
 
 /// Writes, on every frame, where the reader's text sits on screen: the scroll offset, the view's
-/// top in the window and one character's line in the layout and on screen. A jump or a drift is a
-/// frame where that line moves on screen by more than the scroll moved it. Only a launch with
-/// `INKLING_SCROLL_PROBE` set, always a headless run, starts it.
+/// top in the window, one character's line in the layout and as drawn on screen, how far the finger
+/// has dragged and the scroll as drawn. A jump or a drift is a frame where that line moves on screen
+/// by more than the scroll moved it. Only a launch with `INKLING_SCROLL_PROBE` set, always a
+/// headless run, starts it.
 final class ScrollProbe {
     private static var running: ScrollProbe?
     private let file: FileHandle
@@ -48,10 +49,13 @@ final class ScrollProbe {
             anchor = layout.textLayoutFragment(for: middle).map { layout.offset(from: layout.documentRange.location, to: $0.rangeInElement.location) }
             fresh = 1
         }
-        guard let at = anchor, let y = fragmentTop(at) else { return }
-        let screen = top + view.textContainerInset.top + y - offset
+        guard let at = anchor, let y = fragmentTop(at), let window = view.window else { return }
+        // Where the line is drawn this frame, every animation on the way to the screen included.
+        let layer = view.layer.presentation() ?? view.layer
+        let screen = layer.convert(CGPoint(x: 0, y: view.textContainerInset.top + y), to: window.layer.presentation() ?? window.layer).y
         let state = view.isTracking ? "T" : view.isDecelerating ? "D" : "-"
-        lines.append(String(format: "%.4f,%.2f,%.2f,%.2f,%d,%.2f,%.2f,%d,%@,%.0f\n", link.timestamp, offset, view.adjustedContentInset.top, top, at, y, screen, fresh, state, view.contentSize.height))
+        let finger = view.panGestureRecognizer.translation(in: window).y
+        lines.append(String(format: "%.4f,%.2f,%.2f,%.2f,%d,%.2f,%.2f,%d,%@,%.0f,%.2f,%.2f\n", link.timestamp, offset, view.adjustedContentInset.top, top, at, y, screen, fresh, state, view.contentSize.height, finger, layer.bounds.minY))
         guard lines.count >= 30 else { return }
         file.write(Data(lines.joined().utf8))
         lines.removeAll(keepingCapacity: true)

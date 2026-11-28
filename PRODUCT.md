@@ -23,6 +23,7 @@ documents but never changes them. Find books only looks through folders on the d
 - The page comes first. Nothing shows that the writer didn't ask for.
 - The AI never changes the draft on its own. Every change is shown and is the writer's to accept.
 - Rejecting is as cheap as accepting.
+- Nothing in the reader moves the text under the reader's eyes except their own scrolling.
 - It should be fun to use, not just quiet.
 - Images on the page load from local files only. A remote image shows its alt text, so opening a
   draft never sends a request the writer didn't ask for.
