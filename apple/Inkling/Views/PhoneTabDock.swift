@@ -60,8 +60,9 @@ struct PhoneTabDock: View {
                 startPoint: .top,
                 endPoint: .bottom
             )
-            .frame(height: 208)
+            // Inside the frame, so the fade runs on to the screen's edge under the home indicator.
             .ignoresSafeArea(edges: .bottom)
+            .frame(height: 208)
             .opacity(shown ? 1 : 0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
