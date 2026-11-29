@@ -1,11 +1,12 @@
 name: Motion
 
 # apple/motion.sh on a Simulator: hitches, frame times and CPU for each motion journey, in Release.
-# A commit whose message holds [motion-baseline] also measures main, for a before and after.
+# A commit whose message holds [motion-baseline] also measures main, for a before and after, and one
+# whose message holds [profile] records a Time Profiler trace of the paper, tab and push journeys.
 on:
   workflow_dispatch:
   push:
-    branches: [t3/polish-swift-ui-snappiness]
+    branches: [t3/polish-swift-ui-snappiness, "motion/**"]
     paths: [apple/**, ffi/**, .github/workflows/motion.yml]
 
 permissions:
@@ -57,6 +58,18 @@ jobs:
           mkdir -p "$RUNNER_TEMP/motion"
           apple/motion.sh "$udid" | tee "$RUNNER_TEMP/motion/${{ matrix.ref }}.txt"
           { echo '```'; cat "$RUNNER_TEMP/motion/${{ matrix.ref }}.txt"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Time profile
+        if: matrix.ref == 'head' && contains(github.event.head_commit.message, '[profile]')
+        run: |
+          udid=$(xcrun simctl list devices --json | jq -r '[.devices[][] | select(.name == "motion")][0].udid')
+          xcrun xctrace record --template 'Time Profiler' --device "$udid" --all-processes --time-limit 600s --output "$RUNNER_TEMP/profile.trace" &
+          recorder=$!
+          sleep 10
+          apple/motion.sh "$udid" testPaperWash testTabSwitchToReaderAndBack testPushAndPop testOpenALongBookAtItsPlace | tee "$RUNNER_TEMP/motion/profiled.txt" || true
+          kill -INT "$recorder"
+          wait "$recorder" || true
+          xcrun xctrace export --input "$RUNNER_TEMP/profile.trace" --xpath '/trace-toc/run[@number="1"]/data/table[@schema="time-profile"]' | gzip >"$RUNNER_TEMP/motion/time-profile.xml.gz" || true
 
       - uses: actions/upload-artifact@v7
         if: always()

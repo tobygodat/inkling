@@ -52,9 +52,9 @@ struct PhoneTabDock: View {
             LinearGradient(
                 stops: [
                     .init(color: Color(effectivePalette.ground).opacity(0), location: 0.0),
-                    .init(color: Color(effectivePalette.ground).opacity(0.35), location: 0.10),
-                    .init(color: Color(effectivePalette.ground).opacity(0.82), location: 0.20),
-                    .init(color: Color(effectivePalette.ground), location: 0.26),
+                    .init(color: Color(effectivePalette.ground).opacity(0.4), location: 0.12),
+                    .init(color: Color(effectivePalette.ground).opacity(0.85), location: 0.22),
+                    .init(color: Color(effectivePalette.ground), location: 0.30),
                     .init(color: Color(effectivePalette.ground), location: 1.0),
                 ],
                 startPoint: .top,
@@ -62,7 +62,7 @@ struct PhoneTabDock: View {
             )
             // Inside the frame, so the fade runs on to the screen's edge under the home indicator.
             .ignoresSafeArea(edges: .bottom)
-            .frame(height: 208)
+            .frame(height: Self.reservedHeight + 48)
             .opacity(shown ? 1 : 0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)

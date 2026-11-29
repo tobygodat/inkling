@@ -110,7 +110,7 @@ struct ProfileView: View {
                 Button {
                     editingTabs = true
                 } label: {
-                    Image(systemName: "dock.rectangle")
+                    Image(systemName: "pin")
                         .font(.system(size: 16, weight: .medium))
                 }
                 .accessibilityLabel("Customize Tab Bar")

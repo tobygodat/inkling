@@ -152,6 +152,7 @@ struct WritingTextView: NSViewRepresentable {
         init(model: WritingModel, style: WritingStyle) {
             self.model = model
             self.styler = LiveMarkdownStyler(style: style)
+            self.styler.hidesSyntax = true
             self.layoutDelegate = InklingLayoutDelegate(palette: style.palette)
         }
 
@@ -191,6 +192,9 @@ struct WritingTextView: NSViewRepresentable {
 
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let textView, let storage = textView.textStorage else { return }
+            isRestyling = true
+            styler.reveal(textView.window?.firstResponder === textView ? textView.selectedRange() : nil, storage: storage)
+            isRestyling = false
             textView.typingAttributes = styler.typingAttributes(in: storage, at: textView.selectedRange().location)
         }
     }
