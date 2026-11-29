@@ -41,7 +41,7 @@ struct SettingsView: View {
                     .frame(width: 640)
                     .padding(.vertical, 8)
             }
-            Tab("AI", systemImage: "sparkles", value: .provider) {
+            Tab("Provider", systemImage: "sparkles", value: .provider) {
                 ProviderPanel()
                     .frame(width: 640, height: 280)
             }

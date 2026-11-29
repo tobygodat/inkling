@@ -416,8 +416,8 @@ private struct PhoneTabDeck: UIViewControllerRepresentable {
     }
 
     /// A tab's controller, always pinned to a resolved scheme: left unspecified, a tab shown as a
-    /// tab would follow the window's scheme rather than its paper's. It also sets the status bar, so
-    /// a reader's paper moves only its own tab and the status bar, never the window.
+    /// tab would follow the window's scheme rather than its paper's. A reader's paper moves only its
+    /// own tab and the deck's `StatusBarWindow`, never the window.
     final class SlotHost: UIHostingController<SlotRoot> {
         var scheme: ColorScheme? {
             didSet {
@@ -427,19 +427,6 @@ private struct PhoneTabDeck: UIViewControllerRepresentable {
                 case .light: .light
                 default: .unspecified
                 }
-                setNeedsStatusBarAppearanceUpdate()
-                parent?.setNeedsStatusBarAppearanceUpdate()
-            }
-        }
-
-        /// The style is the paper's, never the stack's own bar's.
-        override var childForStatusBarStyle: UIViewController? { nil }
-
-        override var preferredStatusBarStyle: UIStatusBarStyle {
-            switch scheme {
-            case .dark: .lightContent
-            case .light: .darkContent
-            default: .default
             }
         }
 
@@ -528,6 +515,7 @@ private struct PhoneTabDeck: UIViewControllerRepresentable {
         private var scheme: ColorScheme?
         private var appScheme: ColorScheme?
         private weak var current: SlotHost?
+        private var statusBar: StatusBarWindow?
 
         init(make: @escaping (TabSlot) -> SlotHost, onSystemScheme: @escaping (ColorScheme) -> Void) {
             self.make = make
@@ -554,6 +542,8 @@ private struct PhoneTabDeck: UIViewControllerRepresentable {
             onSystemScheme(systemScheme)
             guard !watchingScene, let scene = view.window?.windowScene else { return }
             watchingScene = true
+            statusBar = StatusBarWindow(windowScene: scene)
+            attachActive()
             scene.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { [weak self] (_: UIWindowScene, _) in
                 guard let self else { return }
                 self.attachActive()
@@ -565,8 +555,6 @@ private struct PhoneTabDeck: UIViewControllerRepresentable {
             super.viewDidLayoutSubviews()
             attachActive()
         }
-
-        override var childForStatusBarStyle: UIViewController? { current }
 
         func update(active: TabSlot, scheme: ColorScheme?, appScheme: ColorScheme?, keeping slots: Set<TabSlot>) {
             self.active = active
@@ -587,6 +575,7 @@ private struct PhoneTabDeck: UIViewControllerRepresentable {
             let host = hosts[active] ?? host(for: active, scheme: resolved)
             // Before the guard, so a new paper on the tab already showing moves the status bar too.
             host.scheme = resolved
+            statusBar?.style = resolved == .dark ? .lightContent : .darkContent
             guard current !== host else { return }
             if let previous = current {
                 previous.view.isHidden = true
@@ -605,7 +594,6 @@ private struct PhoneTabDeck: UIViewControllerRepresentable {
             view.bringSubviewToFront(host.view)
             current = host
             if !host.settledLargeTitle { host.view.setNeedsLayout() }
-            setNeedsStatusBarAppearanceUpdate()
         }
 
         /// The system's Light or Dark, which the screen keeps whatever the window is overridden to.
@@ -635,6 +623,45 @@ private struct PhoneTabDeck: UIViewControllerRepresentable {
             host.view.removeFromSuperview()
             host.removeFromParent()
             if current === host { current = nil }
+        }
+    }
+}
+
+/// Carries only the status bar's style, from the active tab's paper. The window's root belongs to
+/// SwiftUI and never asks the deck, and a new scheme on the window would re-trait every mounted tab,
+/// the bars and the dock, so a window above it that takes no touches and shows nothing sets it.
+private final class StatusBarWindow: UIWindow {
+    private let controller = Controller()
+
+    override init(windowScene: UIWindowScene) {
+        super.init(windowScene: windowScene)
+        windowLevel = .normal + 1
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        accessibilityElementsHidden = true
+        rootViewController = controller
+        isHidden = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    var style: UIStatusBarStyle {
+        get { controller.style }
+        set { controller.style = newValue }
+    }
+
+    private final class Controller: UIViewController {
+        var style: UIStatusBarStyle = .default {
+            didSet { if style != oldValue { setNeedsStatusBarAppearanceUpdate() } }
+        }
+
+        override var preferredStatusBarStyle: UIStatusBarStyle { style }
+
+        override func loadView() {
+            view = UIView()
+            view.backgroundColor = .clear
+            view.isUserInteractionEnabled = false
         }
     }
 }

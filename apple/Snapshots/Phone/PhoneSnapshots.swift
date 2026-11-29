@@ -395,6 +395,10 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             app.buttons["accept-rest"].tap()
             XCTAssertTrue(editor.waitForExistence(timeout: 5), "finishing review returns to the live editor")
             sleep(1)
+            // The tapped line shows its Markdown; the others stay drawn.
+            editor.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12)).tap()
+            sleep(1)
+            shoot("\(name)-writing-caret")
 
             // Verify accepted edits persisted to disk across a relaunch.
             app.terminate()

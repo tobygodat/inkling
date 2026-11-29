@@ -56,7 +56,7 @@ struct InklingApp: App {
 
 /// The window's root, in the app's own scheme only. A reader's paper never reaches the window: a
 /// new scheme there re-resolves every mounted tab and sheet. Each tab's host in `PhoneTabDeck`
-/// pins its paper's style and the status bar's instead.
+/// pins its paper's style, and the deck's `StatusBarWindow` the status bar's.
 private struct AppRoot: View {
     let shelf: Shelf
     let navigator: Navigator
@@ -66,6 +66,6 @@ private struct AppRoot: View {
         RootView()
             .environment(shelf)
             .environment(navigator)
-            .preferredColorScheme(navigator.readerScheme ?? Appearance.forced ?? appearance.scheme)
+            .preferredColorScheme(Appearance.forced ?? appearance.scheme)
     }
 }
