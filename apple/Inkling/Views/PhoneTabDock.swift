@@ -156,7 +156,7 @@ struct PhoneTabDock: View {
         } label: {
             let icon = ZStack(alignment: .topTrailing) {
                 Image(systemName: selected ? slot.activeSymbol : slot.symbol)
-                    .font(.system(size: slot == .section(.library) ? 18 : 19.5, weight: selected ? activeWeight : .regular))
+                    .font(.system(size: slot == .section(.library) ? 18.5 : 19.5, weight: selected ? activeWeight : (slot == .section(.library) ? .medium : .regular)))
                     .symbolRenderingMode(.monochrome)
                     .foregroundStyle(Color(selected ? effectivePalette.ink : effectivePalette.muted))
                 if slot == .section(.profile) && shelf.account.syncStopped {
