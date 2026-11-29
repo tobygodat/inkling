@@ -43,6 +43,16 @@ enum Layout {
         return ReaderModel.Anchor(character: character, within: min(max((y - frame.minY) / max(frame.height, 1), 0), 1))
     }
 
+    /// Lays `range` out again at once. A recolour drops the layout of what it touches, and text above
+    /// the page left to TextKit's estimates would move the page by a fraction of a line.
+    static func relayOut(_ range: NSRange, in layout: NSTextLayoutManager) {
+        guard range.length > 0,
+              let start = layout.location(layout.documentRange.location, offsetBy: range.location),
+              let end = layout.location(start, offsetBy: range.length),
+              let text = NSTextRange(location: start, end: end) else { return }
+        layout.ensureLayout(for: text)
+    }
+
     /// Gives `subrange` (or the whole text when `nil`) `text`'s colours in a new paper. Fonts,
     /// paragraph styles and attachments stay as they are, so nothing lays out the prefix before
     /// the visible page.
@@ -355,6 +365,9 @@ struct ReaderText: UIViewRepresentable {
             let start = max(0, center - 6_000)
             let end = min(total, center + 10_000)
             Layout.recolour(view.textStorage, to: coloured, in: NSRange(location: start, length: max(0, end - start)))
+            if let layout = view.textLayoutManager {
+                Layout.relayOut(NSRange(location: start, length: max(0, min(end, center + 4_000) - start)), in: layout)
+            }
             pendingBeforeEnd = start
             pendingAfterStart = end
             unpaint()
@@ -385,6 +398,9 @@ struct ReaderText: UIViewRepresentable {
                         let from = max(0, self.pendingBeforeEnd - 12_000)
                         let held = Held(in: view)
                         Layout.recolour(view.textStorage, to: self.coloured, in: NSRange(location: from, length: self.pendingBeforeEnd - from))
+                        if let layout = view.textLayoutManager {
+                            Layout.relayOut(NSRange(location: from, length: self.pendingBeforeEnd - from), in: layout)
+                        }
                         self.pendingBeforeEnd = from
                         view.setNeedsLayout()
                         view.layoutIfNeeded()
@@ -431,6 +447,9 @@ struct ReaderText: UIViewRepresentable {
                 let target = max(0, character - 8_000)
                 if target < pendingBeforeEnd {
                     Layout.recolour(view.textStorage, to: coloured, in: NSRange(location: target, length: pendingBeforeEnd - target))
+                    if let layout = view.textLayoutManager {
+                        Layout.relayOut(NSRange(location: target, length: pendingBeforeEnd - target), in: layout)
+                    }
                     pendingBeforeEnd = target
                 }
             }
