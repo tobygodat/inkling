@@ -97,8 +97,9 @@ writer picks one.
   first tab of Settings (Cmd-,).
 - **Ask bar (native app).** One bar at the foot of every screen: + and the words "Ask about" what
   is on screen ("Ask about Walden", "Ask about this draft", "Ask" on a list). On iPhone it is a
-  Liquid Glass pill docked just above the tab row, hiding with it in the immersive reader, in a
-  review and while the keyboard is up; on the Mac a glass pill at the foot of the page, which folds
+  Liquid Glass pill docked just above the tab row, or beside it in a reader so the page keeps one
+  row of chrome at its foot, hiding with it in the immersive reader, in a review and while the
+  keyboard is up; on the Mac a glass pill at the foot of the page, which folds
   to a short pill while the page scrolls on and opens out on a scroll back. The pill opens the
   composer: the conversation above, then a Surface card with a Hairline border holding what goes
   with the question as Segment chips (the screen, the selection, attached books), the field, +,

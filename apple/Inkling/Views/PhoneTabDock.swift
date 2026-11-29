@@ -25,6 +25,11 @@ struct PhoneTabDock: View {
 
     /// Total vertical height reserved by the floating dock above the home indicator.
     static let reservedHeight: CGFloat = 102
+    /// A reader leaves the dock one row, the Ask bar beside the tabs, so more of the page shows.
+    private static let rowHeight: CGFloat = 48
+    private static let compactSlotWidth: CGFloat = 46
+
+    private var oneRow: Bool { navigator.reading }
 
     private var effectivePalette: Palette {
         navigator.activePalette ?? palette
@@ -62,14 +67,15 @@ struct PhoneTabDock: View {
             )
             // Inside the frame, so the fade runs on to the screen's edge under the home indicator.
             .ignoresSafeArea(edges: .bottom)
-            .frame(height: Self.reservedHeight + 48)
+            .frame(height: (oneRow ? Self.rowHeight : Self.reservedHeight) + 48)
             .opacity(shown ? 1 : 0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
 
-            VStack(spacing: 8) {
+            (oneRow ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 8))) {
                 askPill
                 iconTabRow
+                    .frame(width: oneRow ? CGFloat(navigator.tabSlots.count) * Self.compactSlotWidth : nil)
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 2)
@@ -82,6 +88,7 @@ struct PhoneTabDock: View {
         .environment(\.palette, effectivePalette)
         .environment(\.colorScheme, effectivePalette.isDark ? .dark : .light)
         .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.bars, value: shown)
+        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: navigator.readingSlots)
         .sensoryFeedback(.selection, trigger: hapticCount)
     }
 

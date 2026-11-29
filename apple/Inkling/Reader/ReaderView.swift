@@ -152,9 +152,14 @@ struct ReaderView: View {
             // Appearance is there from the push's first frame, so the bar's glass group grows by
             // the text's own buttons, never comes in whole halfway through the slide.
             if let model { ToolbarItem(placement: .principal) { Place(model: model, palette: chrome?.palette ?? palette) } }
+            // Contents sits by the back button, so the place has room between the two sides.
+            if let model, model.chapters > 1 {
+                ToolbarItem(placement: .topBarLeading) {
+                    contentsButton.environment(\.palette, chrome?.palette ?? palette)
+                }
+            }
             ToolbarItemGroup(placement: .primaryAction) {
                 Group {
-                    if let model, model.chapters > 1 { contentsButton }
                     appearanceButton
                     if let model { Highlights(model: model) }
                 }
@@ -258,6 +263,7 @@ struct ReaderView: View {
                 navigator.setReaderScheme(nil, for: slot)
                 navigator.setPaperPalette(nil, for: slot)
                 navigator.setImmersed(false, for: slot)
+                navigator.setReading(false, for: slot)
             }
         }
         #endif
@@ -269,6 +275,9 @@ struct ReaderView: View {
             }
         }
         .onAppear {
+            #if os(iOS)
+            navigator.setReading(true, for: slot)
+            #endif
             let shown = model ?? seed(look: look, palette: wanted)
             guard let shown else { return }
             if shown.done == nil { wire(shown) }
@@ -642,6 +651,9 @@ private struct Place: View {
             .font(.inter(13, weight: .medium, relativeTo: .footnote))
             .monospacedDigit()
             .foregroundStyle(Color(palette.muted))
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: 124)
             .contentTransition(reduceMotion ? .identity : .numericText())
             .animation(reduceMotion ? nil : InklingMotion.quick, value: text)
             .accessibilityIdentifier("place")

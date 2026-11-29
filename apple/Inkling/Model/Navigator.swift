@@ -35,6 +35,8 @@ final class Navigator {
     var schemesBySlot: [TabSlot: ColorScheme] = [:]
     var palettesBySlot: [TabSlot: Palette] = [:]
     var immersedBySlot: [TabSlot: Bool] = [:]
+    /// Tabs with a reader on top, where the Ask bar and the tabs share one row.
+    var readingSlots: Set<TabSlot> = []
     /// Kept per tab because a review can finish while its tab is in the background.
     var reviewingBySlot: [TabSlot: Bool] = [:]
     /// The system's Light or Dark, which the window's scheme hides while a reader's paper overrides it.
@@ -185,6 +187,7 @@ final class Navigator {
         schemesBySlot[slot] = nil
         palettesBySlot[slot] = nil
         immersedBySlot[slot] = nil
+        readingSlots.remove(slot)
     }
 
     private static func loadPinnedShortcuts() -> [PinnedShortcut] {
@@ -226,6 +229,13 @@ final class Navigator {
 
     func setImmersed(_ hidden: Bool, for section: Section) {
         setImmersed(hidden, for: .section(section))
+    }
+
+    var reading: Bool { readingSlots.contains(activeTabSlot) }
+
+    func setReading(_ on: Bool, for slot: TabSlot) {
+        guard readingSlots.contains(slot) != on else { return }
+        if on { readingSlots.insert(slot) } else { readingSlots.remove(slot) }
     }
 
     /// The active tab is in an inline review, so the dock steps aside.
