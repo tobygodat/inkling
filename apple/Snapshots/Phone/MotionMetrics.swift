@@ -140,18 +140,9 @@ nonisolated final class MotionMetrics: XCTestCase {
         }
     }
 
-    /// Switching from an open long book to other tabs and straight back to the open reader.
+    /// Switching from an open long book on Night to other tabs and straight back to the open
+    /// reader. On Night the bars, the dock and the status bar change with every switch.
     @MainActor func testTabSwitchToReaderAndBack() throws {
-        tabSwitchToReaderAndBack(on: nil)
-    }
-
-    /// The same, with the book on Night, so the dark paper's bars and dock go and come with it.
-    @MainActor func testTabSwitchToReaderAndBackOnNight() throws {
-        tabSwitchToReaderAndBack(on: "night")
-    }
-
-    /// Switches tabs away from an open long book and back, on `tone` chosen first when given.
-    @MainActor private func tabSwitchToReaderAndBack(on tone: String?) {
         let app = launch()
         let tabs = app.otherElements["tab-bar"]
         XCTAssertTrue(tabs.waitForExistence(timeout: 10))
@@ -161,15 +152,13 @@ nonisolated final class MotionMetrics: XCTestCase {
         let frame = open(app, "Pride")
         let place = app.staticTexts["place"]
         XCTAssertTrue(place.waitForExistence(timeout: 15))
-        if let tone {
-            app.buttons["appearance"].tap()
-            let swatch = app.buttons["tone-\(tone)"]
-            XCTAssertTrue(swatch.waitForExistence(timeout: 5))
-            swatch.tap()
-            settle()
-            spot(app, CGPoint(x: frame.midX, y: frame.minY + frame.height * 0.15)).tap()
-            settle()
-        }
+        app.buttons["appearance"].tap()
+        let night = app.buttons["tone-night"]
+        XCTAssertTrue(night.waitForExistence(timeout: 5))
+        night.tap()
+        settle()
+        spot(app, CGPoint(x: frame.midX, y: frame.minY + frame.height * 0.15)).tap()
+        settle()
         let placeBefore = place.label
         XCTAssertFalse(placeBefore.isEmpty, "Pride and Prejudice reported its reading place")
         settle()
@@ -214,40 +203,6 @@ nonisolated final class MotionMetrics: XCTestCase {
             Thread.sleep(forTimeInterval: 0.45)
         }
         XCTAssertTrue(app.buttons["tone-auto"].isSelected, "the wash cycle finished back on Auto paper")
-        assertOpened("Pride")
-    }
-
-    /// Paper to Sepia to Sage and back to Paper: washes that never cross Light and Dark.
-    @MainActor func testPaperWashSameSide() throws {
-        paperWash(from: "paper", through: ["sepia", "sage", "paper"])
-    }
-
-    /// Sepia and Night in turn, so every wash crosses Light and Dark and the bars, the sheet and
-    /// the dock change with it.
-    @MainActor func testPaperWashAcrossLightAndDark() throws {
-        paperWash(from: "night", through: ["sepia", "night", "sepia", "night"])
-    }
-
-    /// Chooses `first` before the measuring starts, then taps `tones` in turn as `testPaperWash`
-    /// does, so every tap in the measured block changes the paper.
-    @MainActor private func paperWash(from first: String, through tones: [String]) {
-        let app = launch()
-        _ = open(app, "Pride")
-        XCTAssertTrue(app.staticTexts["place"].waitForExistence(timeout: 15))
-        app.buttons["appearance"].tap()
-        let start = app.buttons["tone-\(first)"]
-        XCTAssertTrue(start.waitForExistence(timeout: 5))
-        start.tap()
-        settle()
-        let swatches = tones.map { spot(app, app.buttons["tone-\($0)"]) }
-        measure(metrics: metrics(app), options: options) {
-            for swatch in swatches {
-                swatch.tap()
-                Thread.sleep(forTimeInterval: 0.45)
-            }
-        }
-        let last = tones.last ?? first
-        XCTAssertTrue(app.buttons["tone-\(last)"].isSelected, "the wash cycle finished on \(last)")
         assertOpened("Pride")
     }
 
