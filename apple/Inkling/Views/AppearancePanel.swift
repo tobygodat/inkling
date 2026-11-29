@@ -27,9 +27,30 @@ struct AppearancePanel: View {
     enum Target { case reading, writing }
 
     @Environment(Shelf.self) private var shelf
+    @Environment(\.palette) private var environmentPalette
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage("appearance") private var appearance = Appearance.system
     var target: Target = .reading
     var includeListDensity: Bool = false
+    /// Hears a paper chosen and its swatch's centre in the window, where the reader's wash starts.
+    var choseTone: ((Tone, CGPoint) -> Void)?
+    @State private var centres = Centres()
+
+    /// Each swatch's centre, kept out of observation so a sheet dragged between its heights never
+    /// redraws the panel.
+    private final class Centres {
+        var points: [Tone: CGPoint] = [:]
+    }
+
+    private var palette: Palette {
+        #if os(macOS)
+        shelf.chromePalette(colorScheme)
+        #else
+        environmentPalette
+        #endif
+    }
 
     /// Auto (Light or Dark, as the app is) and the paper tones. Custom is the writer's own and
     /// waits for a custom colour picker.
@@ -47,50 +68,106 @@ struct AppearancePanel: View {
         }
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            Picker("Appearance", selection: $appearance) {
-                ForEach(Appearance.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+    private var rowSpacing: CGFloat {
+        #if os(iOS)
+        6
+        #else
+        14
+        #endif
+    }
 
-            HStack(spacing: 0) {
-                ForEach(Self.tones, id: \.self) { tone in
-                    swatch(tone).frame(maxWidth: .infinity)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            InklingSegmentedControl(
+                selection: $appearance,
+                options: Appearance.allCases,
+                title: { $0.rawValue.capitalized }
+            )
+            #if os(macOS)
+            .frame(maxWidth: 320)
+            .frame(maxWidth: .infinity)
+            #endif
+            .accessibilityIdentifier("appearance-mode")
+
+            if dynamicTypeSize.isAccessibilitySize {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 12) {
+                    ForEach(Self.tones, id: \.self) { tone in
+                        swatch(tone)
+                    }
+                }
+            } else {
+                HStack(spacing: 0) {
+                    ForEach(Self.tones, id: \.self) { tone in
+                        swatch(tone).frame(maxWidth: .infinity)
+                    }
                 }
             }
 
-            VStack(spacing: 14) {
+            VStack(spacing: rowSpacing) {
                 HStack {
                     Text("Face")
+                        .foregroundStyle(Color(palette.ink))
                     Spacer()
+                    #if os(macOS)
                     Picker("Face", selection: binding(\.face)) {
                         ForEach(faces(), id: \.self) { Text($0).tag($0) }
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
                     .fixedSize()
+                    .accessibilityLabel("Face")
+                    .accessibilityValue(currentLook.face)
+                    #else
+                    Menu {
+                        Picker("Face", selection: binding(\.face)) {
+                            ForEach(faces(), id: \.self) { Text($0).tag($0) }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(currentLook.face)
+                                .font(.inter(15, weight: .medium, relativeTo: .body))
+                                .foregroundStyle(Color(palette.ink))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Color(palette.muted))
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Face")
+                    .accessibilityValue(currentLook.face)
+                    #endif
                 }
-                Stepper(value: binding(\.textSize), in: 15...32) {
-                    LabeledContent("Size", value: "\(currentLook.textSize)")
-                }
+                InklingStepper(
+                    label: "Size",
+                    valueText: "\(currentLook.textSize)",
+                    value: binding(\.textSize),
+                    range: 15...32,
+                    step: 1
+                )
                 .accessibilityIdentifier("size")
-                Stepper(value: binding(\.lineSpacing), in: 120...220, step: 5) {
-                    LabeledContent("Line height", value: (Double(currentLook.lineSpacing) / 100).formatted(.number.precision(.fractionLength(2))))
-                }
+                InklingStepper(
+                    label: "Line height",
+                    valueText: (Double(currentLook.lineSpacing) / 100).formatted(.number.precision(.fractionLength(2))),
+                    value: binding(\.lineSpacing),
+                    range: 120...220,
+                    step: 5
+                )
                 .accessibilityIdentifier("line-height")
                 if includeListDensity {
-                    HStack {
+                    HStack(spacing: 12) {
                         Text("List density")
+                            .foregroundStyle(Color(palette.ink))
                         Spacer()
-                        Picker("List density", selection: binding(\.density)) {
-                            Text("Compact").tag(ListDensity.compact)
-                            Text("Comfortable").tag(ListDensity.comfortable)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .fixedSize()
+                        InklingSegmentedControl(
+                            selection: binding(\.density),
+                            options: [ListDensity.compact, .comfortable],
+                            title: { $0 == .compact ? "Compact" : "Comfortable" },
+                            compact: true
+                        )
+                        .frame(maxWidth: 210)
                         .accessibilityIdentifier("list-density")
                     }
                 }
@@ -98,17 +175,25 @@ struct AppearancePanel: View {
             .font(.inter(15, relativeTo: .body))
             .monospacedDigit()
         }
-        .padding(20)
+        .padding(.horizontal, 20)
+        #if os(iOS)
+        .padding(.top, 20)
+        .padding(.bottom, 12)
+        #else
+        .padding(.vertical, 16)
+        #endif
         .frame(minWidth: 320, idealWidth: 360)
-        .sensoryFeedback(.selection, trigger: currentLook)
+        .environment(\.palette, palette)
+        .sensoryFeedback(.selection, trigger: "\(currentLook.tone)-\(currentLook.face)")
     }
 
     private func swatch(_ tone: Tone) -> some View {
         let selected = tone == .light ? [.light, .dark].contains(currentLook.tone) : currentLook.tone == tone
         let name = tone == .light ? "Auto" : String(describing: tone).capitalized
-        let light = Palette(shelf.looks.colors(tone: tone))
-        let dark = Palette(shelf.looks.colors(tone: tone == .light ? .dark : tone))
+        let light = shelf.palette(for: tone)
+        let dark = shelf.palette(for: tone == .light ? .dark : tone)
         return Button {
+            if let choseTone, let point = centres.points[tone] { choseTone(tone, point) }
             var look = currentLook
             look.tone = tone
             updateLook(look)
@@ -117,23 +202,54 @@ struct AppearancePanel: View {
                 Group {
                     if tone == .light {
                         ZStack {
-                            sample(light).mask(Self.half(first: true))
-                            sample(dark).mask(Self.half(first: false))
+                            Circle()
+                                .fill(Color(light.ground))
+                                .clipShape(VerticalHalf(leading: true))
+                            Circle()
+                                .fill(Color(dark.ground))
+                                .clipShape(VerticalHalf(leading: false))
+                            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                                Text("A")
+                                    .foregroundStyle(Color(light.ink))
+                                    .frame(width: 22, alignment: .trailing)
+                                Text("a")
+                                    .foregroundStyle(Color(dark.ink))
+                                    .frame(width: 22, alignment: .leading)
+                            }
+                            .font(.serif(15, relativeTo: .body))
                         }
+                        .frame(width: 44, height: 44)
+                        .clipShape(Circle())
                     } else {
                         sample(light)
                     }
                 }
-                    .overlay { Circle().strokeBorder(Color(light.hairline), lineWidth: 1) }
-                    .padding(3)
-                    .overlay { Circle().strokeBorder(selected ? Color.primary : .clear, lineWidth: 2) }
+                .overlay {
+                    Circle()
+                        .strokeBorder(
+                            tone == .light
+                                ? (palette.isDark ? Color.white.opacity(0.22) : Color(light.hairline))
+                                : Color(light.hairline),
+                            lineWidth: 1
+                        )
+                }
+                .padding(3)
+                .overlay {
+                    Circle()
+                        .strokeBorder(selected ? Color(palette.ink) : .clear, lineWidth: 2)
+                        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: selected)
+                }
+                .onGeometryChange(for: CGPoint.self) { proxy in
+                    let frame = proxy.frame(in: .global)
+                    return CGPoint(x: frame.midX, y: frame.midY)
+                } action: { centres.points[tone] = $0 }
                 Text(name)
-                    .font(.inter(11, weight: .medium, relativeTo: .caption))
-                    .foregroundStyle(selected ? .primary : .secondary)
+                    .font(.inter(11, weight: selected ? .semibold : .medium, relativeTo: .caption))
+                    .foregroundStyle(Color(selected ? palette.ink : palette.muted))
             }
             .contentShape(.rect)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(InklingPressStyle(scale: 0.92, pressedOpacity: 0.88))
         .accessibilityLabel(name)
         .accessibilityIdentifier("tone-\(name.lowercased())")
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -148,10 +264,19 @@ struct AppearancePanel: View {
             .background(Circle().fill(Color(palette.ground)))
     }
 
-    /// The top-left half of a swatch, or the rest: Auto shows Light's paper and Dark's together.
-    private static func half(first: Bool) -> LinearGradient {
-        let (a, b): (Color, Color) = first ? (.black, .clear) : (.clear, .black)
-        return LinearGradient(stops: [.init(color: a, location: 0.5), .init(color: b, location: 0.5)], startPoint: .topLeading, endPoint: .bottomTrailing)
+    /// Exact vertical 50/50 split used for the Auto swatch so Light "A" and Dark "a" meet cleanly at center.
+    private nonisolated struct VerticalHalf: Shape {
+        let leading: Bool
+
+        func path(in rect: CGRect) -> Path {
+            let half = CGRect(
+                x: leading ? rect.minX : rect.midX,
+                y: rect.minY,
+                width: rect.width / 2,
+                height: rect.height
+            )
+            return Path(half)
+        }
     }
 
     private func binding<Value>(_ key: WritableKeyPath<Look, Value>) -> Binding<Value> {

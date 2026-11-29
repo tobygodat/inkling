@@ -14,9 +14,15 @@ import UIKit
 @Observable
 final class Shelf {
     let folder: URL
-    let library: Library
+    /// Where book/article assets and pictures live on disk (`library.folder()`), cached once at init.
+    let libraryFolder: URL
+    /// The library and the documents. Reading them never waits on the writes queued here: what the
+    /// screens show is kept in memory, and the calls that read the disk wait off the main thread.
+    var library: Library { libraryStore }
+    var documents: DocumentStore { documentStore }
+    private let libraryStore: Library
+    private let documentStore: DocumentStore
     let looks: Looks
-    let documents: DocumentStore
     let ai: AiEngine
     let account: Account
     /// The Ask bar and its one conversation.
@@ -24,31 +30,86 @@ final class Shelf {
     /// Fetches saved pages and their pictures.
     let session: URLSession
     private(set) var items: [Item]
+    /// Precomputed section lists and O(1) id index so SwiftUI body passes never filter or sort.
+    private(set) var inbox: [Item] = []
+    private(set) var books: [Item] = []
+    private(set) var archive: [Item] = []
+    @ObservationIgnored private var itemsById: [String: Item] = [:]
+    /// Precomputed tone palettes so SwiftUI body passes make zero Rust FFI calls for colors.
+    @ObservationIgnored private let palettes: [Tone: Palette]
+    /// Cached highlights per item and total count so Profile never reads highlight files in `body`.
+    private(set) var cachedHighlights: [(item: Item, passages: [Passage])] = []
+    private(set) var totalHighlightCount: Int = 0
+    /// Every item's highlights by its id: the one copy every open reader of the item draws and
+    /// changes, so two readers of one book never keep highlights the other has lost.
+    private(set) var highlightsByItem: [String: [Passage]] = [:]
+    /// While a refresh reads, the highlights of each item asked for, read from its file once.
+    @ObservationIgnored private var readWhileRefreshing: [String: [Passage]] = [:]
+    /// Bumped by each refresh and each kept highlight, so a refresh that read the disk before a
+    /// highlight was kept never overwrites it.
+    @ObservationIgnored private var highlightsGeneration: UInt64 = 0
+    @ObservationIgnored private var latestHighlightsRefresh: UInt64 = 0
+    /// Refreshes still reading, while which one item's highlights are read from its file.
+    @ObservationIgnored private var highlightsRefreshing = 0
+    /// Cached AI provider so AskBar's Composer makes zero FFI calls per keystroke.
+    private(set) var currentProvider: AiProvider
+    /// In-memory LRU cache of opened books and rendered text so re-opening recent items is instant.
+    @ObservationIgnored let readerCache = ReaderCache()
     /// The writer's documents, newest first.
     private(set) var docs: [DocInfo]
     /// How reading looks, kept in `settings.json` beside the GPUI app's.
-    private(set) var look: Look
+    private(set) var look: Look {
+        didSet { if density != look.density { density = look.density } }
+    }
+    /// The lists' density, apart from `look` so a new paper doesn't redraw every row.
+    private(set) var density: ListDensity
     /// How writing looks, kept in `settings.json` beside the GPUI app's.
     private(set) var writingLook: Look
     /// The document currently open in `WritingView`, so sync flushes it before fetching and reloads it if updated.
     @ObservationIgnored weak var activeWriter: WritingModel?
-    /// The document removed last, held until the next action for Undo.
-    private var deletedDoc: (info: DocInfo, text: String)?
+    /// The document removed last, held until the next action for Undo. Its text is read on the
+    /// write queue just before the removal, so it holds every save queued before it.
+    private var deletedDoc: (info: DocInfo, text: DeletedText)?
     /// A failure to show the reader or writer, in Rust's own words.
     var failure: String?
     @ObservationIgnored private var places: [String: (chapter: Int, fraction: Double)] = [:]
     @ObservationIgnored private var keepUntil: ContinuousClock.Instant = .now
     @ObservationIgnored private var keeping: Task<Void, Never>?
     @ObservationIgnored private var excerptCache: [String: (changedMs: UInt64, excerpt: String?)] = [:]
-    private static let positionsQueue = DispatchQueue(label: "inkling.positions", qos: .utility)
+    @ObservationIgnored private var docChangedMs: [String: UInt64] = [:]
+    @ObservationIgnored private var warmingExcerpts = false
+    @ObservationIgnored private var excerptsStale = false
+    /// Bumped as excerpts read off the main thread land, so the documents list shows them.
+    private(set) var excerptVersion = 0
+    /// Look writes, one after another off the main thread, and which is newest.
+    @ObservationIgnored private var lookSaving: Task<Void, Never>?
+    @ObservationIgnored private var lookGeneration: UInt64 = 0
+    /// Every write to the library and the documents, one after another off the main thread.
+    nonisolated private static let writes = DispatchQueue(label: "inkling.writes", qos: .userInitiated)
+    /// Writes queued here and writes known kept, so a read on the main thread waits only while
+    /// one is still on its way.
+    @ObservationIgnored private var queuedWrites: UInt64 = 0
+    @ObservationIgnored private var keptWrites: UInt64 = 0
+    /// Writes of the last open document, one after another off the main thread.
+    private static let lastOpenQueue = DispatchQueue(label: "inkling.last-open", qos: .utility)
+    /// The last open document as last set here, so a read never waits on a write still queued.
+    @ObservationIgnored private var lastOpenSet: String??
 
     init(folder: URL, session: URLSession = .shared, fakeServer: URL? = nil) throws {
         self.folder = folder
         self.session = session
-        library = try Library.open(data: folder.path)
+        // Another shelf on this folder may still be writing what this one opens.
+        Self.writesLanded()
+        libraryStore = try Library.open(data: folder.path)
+        libraryFolder = URL(filePath: libraryStore.folder())
         looks = Looks.open(data: folder.path)
-        documents = try DocumentStore.open(data: folder.path)
+        documentStore = try DocumentStore.open(data: folder.path)
         ai = AiEngine.open(data: folder.path)
+        let tones: [Tone] = [.light, .dark, .paper, .sepia, .sage, .dusk, .night]
+        var table: [Tone: Palette] = [:]
+        for tone in tones { table[tone] = Palette(looks.colors(tone: tone)) }
+        palettes = table
+        currentProvider = ai.provider()
         #if os(macOS)
         let deviceKind = "mac"
         #else
@@ -61,13 +122,21 @@ final class Shelf {
         }
         account = Account(client: syncClient)
         asker = Asker(folder: folder)
-        look = looks.reading()
+        let reading = looks.reading()
+        look = reading
+        density = reading.density
         writingLook = looks.writing()
-        items = library.items()
-        docs = documents.list()
+        items = libraryStore.items()
+        docs = documentStore.list()
+        rebuildIndexes()
+        indexDocs()
+        // Read off the main thread, so launch never waits on every item's highlight file. Until it
+        // lands, `highlights(_:)` reads the one item asked for from its file.
+        refreshHighlightsCache()
         account.attach(shelf: self)
         asker.shelf = self
         warmThumbnails()
+        warmDocumentExcerpts()
     }
 
     /// The data folder core names: `INKLING_DATA_DIR` when set, as every headless run sets it, else
@@ -93,9 +162,19 @@ final class Shelf {
         }
     }
 
-    /// Every article still to read: saved links, newsletters and feed posts, newest first.
-    var inbox: [Item] { items.filter { ($0.kind == .article || $0.inbox) && $0.archived == 0 } }
-    var books: [Item] { items.filter { $0.kind != .article && !$0.inbox && $0.archived == 0 } }
+    /// Cached palette lookup (zero FFI calls in SwiftUI `body`).
+    func palette(for tone: Tone) -> Palette {
+        palettes[tone] ?? Palette(looks.colors(tone: tone))
+    }
+
+    func chromePalette(_ scheme: ColorScheme) -> Palette {
+        palette(for: scheme == .dark ? .dark : .light)
+    }
+
+    func setProvider(_ provider: AiProvider) {
+        try? ai.setProvider(provider: provider)
+        currentProvider = provider
+    }
 
     func inbox(_ filter: InboxFilter) -> [Item] {
         switch filter {
@@ -106,22 +185,13 @@ final class Shelf {
         }
     }
 
-    /// Every highlight, grouped by its item, the item read last first.
+    /// Every highlight, grouped by its item, the item read last first (served from memory cache).
     func allHighlights() -> [(item: Item, passages: [Passage])] {
-        items.sorted { $0.opened > $1.opened }
-            .compactMap { item in
-                let passages = library.highlights(id: item.id)
-                return passages.isEmpty ? nil : (item, passages)
-            }
-    }
-    var archive: [Item] {
-        items.enumerated().filter { $0.element.archived > 0 }
-            .sorted { ($0.element.archived, -$0.offset) > ($1.element.archived, -$1.offset) }
-            .map(\.element)
+        cachedHighlights
     }
 
     func item(_ id: String?) -> Item? {
-        items.first { $0.id == id }
+        id.flatMap { itemsById[$0] }
     }
 
     func count(_ section: Section) -> Int? {
@@ -134,12 +204,121 @@ final class Shelf {
     }
 
     func reload() {
+        landQueuedWrites()
         items = library.items()
+        rebuildIndexes()
+        refreshHighlightsCache()
         warmThumbnails()
     }
 
+    private func rebuildIndexes() {
+        var nextInbox: [Item] = []
+        var nextBooks: [Item] = []
+        var archivedWithIndex: [(offset: Int, item: Item)] = []
+        var byId: [String: Item] = Dictionary(minimumCapacity: items.count)
+        for (offset, item) in items.enumerated() {
+            byId[item.id] = item
+            if item.archived > 0 {
+                archivedWithIndex.append((offset, item))
+            } else if item.kind == .article || item.inbox {
+                nextInbox.append(item)
+            } else {
+                nextBooks.append(item)
+            }
+        }
+        inbox = nextInbox
+        books = nextBooks
+        archive = archivedWithIndex
+            .sorted { ($0.item.archived, -$0.offset) > ($1.item.archived, -$1.offset) }
+            .map(\.item)
+        itemsById = byId
+    }
+
+    private func refreshHighlightsCache() {
+        highlightsGeneration &+= 1
+        let generation = highlightsGeneration
+        latestHighlightsRefresh = generation
+        highlightsRefreshing += 1
+        readWhileRefreshing = [:]
+        let items = items
+        let library = libraryStore
+        Task { [weak self] in
+            let loaded = await Task.detached(priority: .utility) {
+                Self.writesLanded()
+                return Self.loadHighlights(items, from: library)
+            }.value
+            guard let self else { return }
+            self.highlightsRefreshing -= 1
+            if self.highlightsRefreshing == 0 { self.readWhileRefreshing = [:] }
+            guard generation == self.highlightsGeneration else {
+                // A highlight was kept while this read ran; read again so neither is lost.
+                if generation == self.latestHighlightsRefresh { self.refreshHighlightsCache() }
+                return
+            }
+            self.applyHighlights(loaded)
+        }
+    }
+
+    nonisolated private static func loadHighlights(_ items: [Item], from library: Library) -> [String: [Passage]] {
+        var byItem: [String: [Passage]] = [:]
+        for item in items {
+            let passages = library.highlights(id: item.id)
+            if !passages.isEmpty { byItem[item.id] = passages }
+        }
+        return byItem
+    }
+
+    private func applyHighlights(_ byItem: [String: [Passage]]) {
+        highlightsByItem = byItem
+        publishHighlights()
+    }
+
+    private func publishHighlights() {
+        let grouped = items
+            .compactMap { item in highlightsByItem[item.id].map { (item: item, passages: $0) } }
+            .sorted { $0.item.opened > $1.item.opened }
+        cachedHighlights = grouped
+        totalHighlightCount = grouped.reduce(0) { $0 + $1.passages.count }
+    }
+
     private func warmThumbnails() {
-        Thumbnails.warm(items.flatMap { [$0.picture, $0.cover].compactMap(\.self) })
+        Thumbnails.warm(items.flatMap { [$0.picture, $0.cover, $0.icon].compactMap(\.self) })
+    }
+
+    private func indexDocs() {
+        docChangedMs = Dictionary(docs.map { ($0.id, $0.changedMs) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// Reads the excerpts not yet cached off the main thread. A call while a read runs is picked
+    /// up once it lands.
+    private func warmDocumentExcerpts() {
+        guard !warmingExcerpts else {
+            excerptsStale = true
+            return
+        }
+        let missing = docs.filter { excerptCache[$0.id]?.changedMs != $0.changedMs }
+        guard !missing.isEmpty else { return }
+        warmingExcerpts = true
+        let documents = documentStore
+        Task { [weak self] in
+            let parsed = await Task.detached(priority: .utility) {
+                Self.writesLanded()
+                return missing.map { doc -> (id: String, changedMs: UInt64, excerpt: String?) in
+                    let text = (try? documents.read(id: doc.id)) ?? ""
+                    return (doc.id, doc.changedMs, Self.extractExcerpt(from: text))
+                }
+            }.value
+            guard let self else { return }
+            for entry in parsed {
+                self.excerptCache[entry.id] = (entry.changedMs, entry.excerpt)
+            }
+            self.warmingExcerpts = false
+            self.excerptVersion += 1
+            if self.excerptsStale {
+                self.excerptsStale = false
+                self.warmDocumentExcerpts()
+            }
+        }
     }
 
     // MARK: - Documents
@@ -147,90 +326,139 @@ final class Shelf {
     var canUndoDeleteDocument: Bool { deletedDoc != nil }
 
     func reloadDocuments() {
+        landQueuedWrites()
         docs = documents.list()
+        indexDocs()
+        warmDocumentExcerpts()
     }
 
     func lastOpenDocumentId() -> String? {
-        documents.lastOpen()
+        lastOpenSet ?? documents.lastOpen()
     }
 
     func setLastOpenDocument(_ id: String?) {
-        try? documents.setLastOpen(id: id)
+        guard lastOpenSet != .some(id) else { return }
+        lastOpenSet = .some(id)
+        let documents = documents
+        Self.lastOpenQueue.async { try? documents.setLastOpen(id: id) }
     }
 
     func readDocument(_ id: String) -> String {
-        (try? documents.read(id: id)) ?? ""
+        landQueuedWrites()
+        return (try? documents.read(id: id)) ?? ""
     }
 
-    func saveDocument(id: String, text: String, triggerSync: Bool = true) throws {
-        try documents.write(id: id, text: text)
-        reloadDocuments()
-        if triggerSync { account.syncSoon() }
+    /// Shows the edit in the list at once and writes it off the main thread. `onResult` runs on
+    /// the main actor once the write is kept, or failed, on disk.
+    func saveDocument(
+        id: String,
+        text: String,
+        triggerSync: Bool = true,
+        onResult: (@MainActor @Sendable (Result<DocInfo, any Error>) -> Void)? = nil
+    ) throws {
+        let saved = DocInfo(id: id, title: documentTitle(text: text), changedMs: UInt64(Date().timeIntervalSince1970 * 1000))
+        docs.removeAll { $0.id == id }
+        docs.insert(saved, at: 0)
+        indexDocs()
+        let documents = documentStore
+        write { try documents.write(id: id, text: text) } settled: { message in
+            let result: Result<DocInfo, any Error> = if let message { .failure(SaveError(message)) } else { .success(saved) }
+            onResult?(result)
+        } landed: { shelf in
+            if triggerSync { shelf.account.syncSoon() }
+        }
+        warmDocumentExcerpts()
     }
 
+    /// Shows the new, empty document at once and writes it off the main thread.
     func createDocument() -> String {
         deletedDoc = nil
         let id = documents.newId()
-        try? documents.write(id: id, text: "")
-        try? documents.setLastOpen(id: id)
-        reloadDocuments()
+        docs.insert(DocInfo(id: id, title: "", changedMs: UInt64(Date().timeIntervalSince1970 * 1000)), at: 0)
+        indexDocs()
+        let documents = documentStore
+        write { try documents.write(id: id, text: "") }
+        setLastOpenDocument(id)
         return id
     }
 
     func deleteDocument(_ doc: DocInfo) {
-        let text = readDocument(doc.id)
-        attempt { try documents.remove(id: doc.id) }
+        let text = DeletedText()
         deletedDoc = (doc, text)
-        withAnimation(Self.reduceMotion ? nil : .snappy(duration: 0.25)) { reloadDocuments() }
-        account.syncSoon()
+        withAnimation(Self.reduceMotion ? nil : InklingMotion.snappy) {
+            docs.removeAll { $0.id == doc.id }
+            indexDocs()
+        }
+        let documents = documentStore
+        write {
+            text.value = (try? documents.read(id: doc.id)) ?? ""
+            try documents.remove(id: doc.id)
+        } landed: { $0.account.syncSoon() }
     }
 
     func undoDeleteDocument() -> String? {
         guard let removed = deletedDoc else { return nil }
         deletedDoc = nil
-        attempt { try documents.restore(id: removed.info.id, text: removed.text, changedMs: removed.info.changedMs) }
-        withAnimation(Self.reduceMotion ? nil : .snappy(duration: 0.25)) { reloadDocuments() }
-        account.syncSoon()
+        withAnimation(Self.reduceMotion ? nil : InklingMotion.snappy) {
+            docs.removeAll { $0.id == removed.info.id }
+            let at = docs.firstIndex { $0.changedMs < removed.info.changedMs } ?? docs.endIndex
+            docs.insert(removed.info, at: at)
+            indexDocs()
+        }
+        let documents = documentStore
+        let info = removed.info
+        let text = removed.text
+        write { try documents.restore(id: info.id, text: text.value, changedMs: info.changedMs) } landed: { $0.account.syncSoon() }
+        warmDocumentExcerpts()
         return removed.info.id
     }
 
     /// The first non-empty body line after the title, stripped of Markdown marks for the list row.
-    /// Cached by `(id, changedMs)` so scrolling the document list never reads Markdown files off disk.
+    /// Cached by `(id, changedMs)` so scrolling the document list never reads Markdown files off
+    /// disk: a miss shows the last excerpt kept, or none, until the read off the main thread lands.
     func documentExcerpt(_ id: String) -> String? {
-        let changedMs = docs.first { $0.id == id }?.changedMs ?? 0
-        if let cached = excerptCache[id], cached.changedMs == changedMs {
-            return cached.excerpt
-        }
-        let text = readDocument(id)
+        _ = excerptVersion
+        let cached = excerptCache[id]
+        if cached?.changedMs != docChangedMs[id] { warmDocumentExcerpts() }
+        return cached?.excerpt ?? nil
+    }
+
+    nonisolated private static func extractExcerpt(from text: String) -> String? {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-        let result: String?
-        if lines.count > 1 {
-            let raw = lines[1]
-                .replacingOccurrences(of: "**", with: "")
-                .replacingOccurrences(of: "__", with: "")
-                .replacingOccurrences(of: "*", with: "")
-                .replacingOccurrences(of: "`", with: "")
-                .trimmingCharacters(in: CharacterSet(charactersIn: "#>- "))
-            result = raw.isEmpty ? nil : raw
-        } else {
-            result = nil
-        }
-        excerptCache[id] = (changedMs, result)
-        return result
+        guard lines.count > 1 else { return nil }
+        let raw = lines[1]
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
+            .replacingOccurrences(of: "*", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "#>- "))
+        return raw.isEmpty ? nil : raw
     }
 
+    /// Moves the item between its list and the Archive at once and writes it off the main thread.
     func setArchived(_ item: Item, _ archived: Bool) {
-        attempt { try library.setArchived(id: item.id, archived: archived) }
-        withAnimation(Self.reduceMotion ? nil : .snappy(duration: 0.28)) { reload() }
-        account.syncSoon()
+        if let at = items.firstIndex(where: { $0.id == item.id }), (items[at].archived > 0) != archived {
+            withAnimation(Self.reduceMotion ? nil : InklingMotion.snappy) {
+                items[at].archived = archived ? UInt64(Date().timeIntervalSince1970) : 0
+                rebuildIndexes()
+            }
+        }
+        let library = libraryStore
+        write { try library.setArchived(id: item.id, archived: archived) } landed: { $0.account.syncSoon() }
     }
 
+    /// Moves the item in or out of the Inbox at once and writes it off the main thread.
     func setInbox(_ item: Item, _ inbox: Bool) {
-        attempt { try library.setInbox(id: item.id, inbox: inbox) }
-        withAnimation(Self.reduceMotion ? nil : .snappy(duration: 0.28)) { reload() }
-        account.syncSoon()
+        if let at = items.firstIndex(where: { $0.id == item.id }), items[at].inbox != inbox {
+            withAnimation(Self.reduceMotion ? nil : InklingMotion.snappy) {
+                items[at].inbox = inbox
+                rebuildIndexes()
+            }
+        }
+        let library = libraryStore
+        write { try library.setInbox(id: item.id, inbox: inbox) } landed: { $0.account.syncSoon() }
     }
 
     /// Adds an EPUB or a PDF the reader picked. A file outside the app's sandbox is read inside
@@ -241,7 +469,7 @@ final class Shelf {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
             _ = try await Self.offMain { try library.addFile(path: url.path) }
-            withAnimation(Self.reduceMotion ? nil : .snappy(duration: 0.28)) { reload() }
+            withAnimation(Self.reduceMotion ? nil : InklingMotion.snappy) { reload() }
             account.syncSoon()
         } catch {
             failure = Self.words(error)
@@ -272,9 +500,12 @@ final class Shelf {
         let address = (response.url ?? url).absoluteString
         let pictures = PictureFetcher(session: session)
         do {
-            let item = try await Self.offMain { try library.saveArticle(url: address, html: html, fetcher: pictures) }
-            if item.archived > 0 { try? library.setArchived(id: item.id, archived: false) }
-            withAnimation(Self.reduceMotion ? nil : .snappy(duration: 0.28)) { reload() }
+            let item = try await Self.offMain {
+                let item = try library.saveArticle(url: address, html: html, fetcher: pictures)
+                if item.archived > 0 { try? library.setArchived(id: item.id, archived: false) }
+                return item
+            }
+            withAnimation(Self.reduceMotion ? nil : InklingMotion.snappy) { reload() }
             account.syncSoon()
             return item
         } catch {
@@ -283,12 +514,19 @@ final class Shelf {
     }
 
     func open(_ id: String) async throws -> Book {
-        let library = library
-        return try await Self.offMain {
+        if let cached = readerCache.book(for: id) {
+            let library = libraryStore
+            write { try? library.opened(id: id) }
+            return cached
+        }
+        let library = libraryStore
+        let book = try await Self.offMain {
             let book = try library.book(id: id)
             try? library.opened(id: id)
             return book
         }
+        readerCache.store(book: book, for: id)
+        return book
     }
 
     /// The latest place noted while scrolling, before it flushes to `items` and disk.
@@ -315,10 +553,15 @@ final class Shelf {
         }
     }
 
-    /// Writes every place not yet kept, as scrolling pauses, the reader closes and the app goes to
-    /// the background, and shows it in the item's row.
+    /// Writes every place not yet kept synchronously (used on app backgrounding and in tests).
     func flushPlaces(triggerSync: Bool = true) {
         flushPlaces(synchronously: true, triggerSync: triggerSync)
+    }
+
+    /// Updates in-memory progress immediately and writes to disk asynchronously so popping the
+    /// reader or switching tabs never stalls the main thread.
+    func flushPlacesAsync(triggerSync: Bool = true) {
+        flushPlaces(synchronously: false, triggerSync: triggerSync)
     }
 
     private func flushPlaces(synchronously: Bool, triggerSync: Bool = true) {
@@ -327,34 +570,49 @@ final class Shelf {
         let batch = places
         places = [:]
         for (id, place) in batch {
-            if let at = items.firstIndex(where: { $0.id == id }) {
-                let chapter = UInt32(place.chapter)
-                let fraction = Float(place.fraction)
-                let chapters = max(Double(items[at].chapters), 1)
-                let progress = Float(min(1, (Double(place.chapter) + place.fraction) / chapters))
-                if items[at].chapter != chapter || items[at].fraction != fraction || items[at].progress != progress {
-                    items[at].chapter = chapter
-                    items[at].fraction = fraction
-                    items[at].progress = progress
-                }
-            }
+            guard let at = items.firstIndex(where: { $0.id == id }) else { continue }
+            var item = items[at]
+            let chapter = UInt32(place.chapter)
+            let fraction = Float(place.fraction)
+            let chapters = max(Double(item.chapters), 1)
+            let progress = Float(min(1, (Double(place.chapter) + place.fraction) / chapters))
+            guard item.chapter != chapter || item.fraction != fraction || item.progress != progress else { continue }
+            item.chapter = chapter
+            item.fraction = fraction
+            item.progress = progress
+            items[at] = item
+            replaceInSections(item)
         }
         guard !batch.isEmpty else {
-            if synchronously { Self.positionsQueue.sync {} }
+            if synchronously { landQueuedWrites() }
             return
         }
-        let library = library
+        let library = libraryStore
         let write: @Sendable () -> Void = {
             for (id, place) in batch {
                 try? library.setPosition(id: id, chapter: UInt32(place.chapter), fraction: Float(place.fraction))
             }
         }
         if synchronously {
-            Self.positionsQueue.sync(execute: write)
+            Self.writes.sync(execute: write)
+            keptWrites = queuedWrites
         } else {
-            Self.positionsQueue.async(execute: write)
+            self.write(write)
         }
         if triggerSync { account.syncSoon() }
+    }
+
+    /// Puts an item whose place moved back where it was, touching only the one list it is in, so
+    /// the lists of tabs not on screen don't redraw on every pause in scrolling.
+    private func replaceInSections(_ item: Item) {
+        itemsById[item.id] = item
+        if let at = inbox.firstIndex(where: { $0.id == item.id }) {
+            inbox[at] = item
+        } else if let at = books.firstIndex(where: { $0.id == item.id }) {
+            books[at] = item
+        } else if let at = archive.firstIndex(where: { $0.id == item.id }) {
+            archive[at] = item
+        }
     }
 
     private static var reduceMotion: Bool {
@@ -365,35 +623,155 @@ final class Shelf {
         #endif
     }
 
+    /// An item's highlights from memory, or while a refresh after a sync is reading, from its file
+    /// once. Either way a view that reads them redraws as they change.
     func highlights(_ id: String) -> [Passage] {
-        library.highlights(id: id)
+        let kept = highlightsByItem[id]
+        guard highlightsRefreshing > 0 else { return kept ?? [] }
+        if let read = readWhileRefreshing[id] { return read }
+        landQueuedWrites()
+        let read = libraryStore.highlights(id: id)
+        readWhileRefreshing[id] = read
+        return read
     }
 
+    /// Keeps `passage` among the item's highlights in place of any it overlaps.
+    func addHighlight(_ passage: Passage, for id: String) {
+        var all = highlights(id).filter { $0.chapter != passage.chapter || $0.end <= passage.start || $0.start >= passage.end }
+        all.append(passage)
+        all.sort { ($0.chapter, $0.start) < ($1.chapter, $1.start) }
+        setHighlights(id, all)
+    }
+
+    func removeHighlight(_ passage: Passage, for id: String) {
+        let current = highlights(id)
+        let all = current.filter { $0 != passage }
+        guard all.count != current.count else { return }
+        setHighlights(id, all)
+    }
+
+    /// Keeps an item's highlights in memory at once and writes them off the main thread.
     func setHighlights(_ id: String, _ all: [Passage]) {
-        attempt { try library.setHighlights(id: id, all: all) }
-        account.syncSoon()
+        highlightsGeneration &+= 1
+        highlightsByItem[id] = all.isEmpty ? nil : all
+        if highlightsRefreshing > 0 { readWhileRefreshing[id] = all }
+        publishHighlights()
+        let library = libraryStore
+        write { try library.setHighlights(id: id, all: all) } landed: { $0.account.syncSoon() }
     }
 
-    /// Keeps reading's look, as core clamps it.
+    /// Queues `work` after every write before it. `settled` runs on the main actor once it is
+    /// kept or has failed, with the failure in words. A failure is shown and memory read back from
+    /// disk; `landed` runs on the main actor once it is kept.
+    private func write(
+        _ work: @escaping @Sendable () throws -> Void,
+        settled: (@MainActor @Sendable (String?) -> Void)? = nil,
+        landed: @escaping @MainActor @Sendable (Shelf) -> Void = { _ in }
+    ) {
+        queuedWrites &+= 1
+        let number = queuedWrites
+        Self.writes.async {
+            var message: String?
+            do { try work() } catch { message = Shelf.words(error) }
+            Task { @MainActor in
+                self.keptWrites = max(self.keptWrites, number)
+                settled?(message)
+                if let message {
+                    self.failure = message
+                    self.reload()
+                    self.reloadDocuments()
+                } else {
+                    landed(self)
+                }
+            }
+        }
+    }
+
+    /// Waits for every write queued so far to be kept. Only for work off the main thread, a
+    /// shelf opening a folder, and a flush on going to the background.
+    nonisolated static func writesLanded() {
+        writes.sync {}
+    }
+
+    /// Waits for the writes still on their way, so a read of the disk on the main thread sees
+    /// them. Costs nothing when every write is kept, as it is almost always.
+    private func landQueuedWrites() {
+        guard queuedWrites > keptWrites else { return }
+        Self.writesLanded()
+        keptWrites = queuedWrites
+    }
+
+    /// Keeps reading's look: shown at once, then written off the main thread and shown again as
+    /// core clamps it.
     func setLook(_ look: Look) {
-        attempt { try looks.setReading(look: look) }
-        self.look = looks.reading()
-        self.writingLook = looks.writing()
+        self.look = look
+        saveLooks { try $0.setReading(look: look) }
     }
 
-    /// Keeps writing's look, as core clamps it.
+    /// Keeps writing's look: shown at once, then written off the main thread and shown again as
+    /// core clamps it.
     func setWritingLook(_ look: Look) {
-        attempt { try looks.setWriting(look: look) }
-        self.writingLook = looks.writing()
-        self.look = looks.reading()
+        writingLook = look
+        saveLooks { try $0.setWriting(look: look) }
     }
 
-    private func attempt(_ work: () throws -> Void) {
-        do { try work() } catch { failure = Self.words(error) }
+    /// Waits for every look written so far to be kept.
+    func looksSaved() async {
+        await lookSaving?.value
+    }
+
+    private func saveLooks(_ write: @escaping @Sendable (Looks) throws -> Void) {
+        lookGeneration &+= 1
+        let generation = lookGeneration
+        let previous = lookSaving
+        let looks = looks
+        lookSaving = Task { [weak self] in
+            await previous?.value
+            let (reading, writing, error) = await Task.detached(priority: .userInitiated) { () -> (Look, Look, String?) in
+                var message: String?
+                do { try write(looks) } catch { message = Shelf.words(error) }
+                return (looks.reading(), looks.writing(), message)
+            }.value
+            guard let self else { return }
+            if let error { self.failure = error }
+            guard generation == self.lookGeneration else { return }
+            if self.look != reading { self.look = reading }
+            if self.writingLook != writing { self.writingLook = writing }
+        }
+    }
+
+    /// The text laid out for `itemId` at this width and look, only when it is already in `palette`.
+    func cachedRendered(itemId: String, width: CGFloat, look: Look, palette: Palette, scale: CGFloat = 0) -> Rendered? {
+        readerCache.rendered(for: Self.layoutKey(itemId, width: width, look: look, scale: scale), palette: palette)
+    }
+
+    /// The text laid out for `itemId` at this width and look in whichever paper it was kept, so the
+    /// caller can recolour it off the main thread rather than lay it out again.
+    func cachedRenderedLayout(itemId: String, width: CGFloat, look: Look, scale: CGFloat = 0) -> (palette: Palette, rendered: Rendered)? {
+        readerCache.rendered(for: Self.layoutKey(itemId, width: width, look: look, scale: scale))
+    }
+
+    func storeRendered(_ rendered: Rendered, itemId: String, width: CGFloat, look: Look, palette: Palette, scale: CGFloat = 0) {
+        readerCache.store(rendered: rendered, for: Self.layoutKey(itemId, width: width, look: look, scale: scale), palette: palette)
+    }
+
+    private static func layoutKey(_ id: String, width: CGFloat, look: Look, scale: CGFloat) -> ReaderCache.LayoutKey {
+        ReaderCache.LayoutKey(
+            id: id,
+            face: look.face,
+            textSize: look.textSize,
+            lineSpacing: look.lineSpacing,
+            pageWidth: look.pageWidth,
+            widthBucket: Int(width.rounded()),
+            scaleBucket: Int((scale * 10).rounded())
+        )
     }
 
     nonisolated static func offMain<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
-        try await Task.detached(priority: .userInitiated) { try work() }.value
+        try await Task.detached(priority: .userInitiated) {
+            writesLanded()
+            return try work()
+        }.value
     }
 
     nonisolated static func words(_ error: any Error) -> String {
@@ -417,6 +795,11 @@ struct SaveError: Error {
     init(_ message: String) { self.message = message }
 }
 
+/// A removed document's text, read and restored on the write queue alone.
+nonisolated final class DeletedText: @unchecked Sendable {
+    var value = ""
+}
+
 extension Item {
     /// Minutes to read at 230 words a minute, or nil when the length isn't known.
     var minutes: Int? {
@@ -424,4 +807,110 @@ extension Item {
     }
 
     var isFinished: Bool { progress >= 0.98 }
+}
+
+/// Bounded in-memory LRU cache of opened `Book`s and `Rendered` documents so returning to a
+/// recently read book or article opens immediately without re-reading disk or re-parsing Markdown.
+/// Rendered text is kept by its layout alone, so trying paper tones on one book replaces its one
+/// copy and never evicts another book's.
+final class ReaderCache {
+    /// Everything that shapes the laid-out text but its colours.
+    struct LayoutKey: Hashable {
+        let id: String
+        let face: String
+        let textSize: UInt16
+        let lineSpacing: UInt16
+        let pageWidth: UInt16
+        let widthBucket: Int
+        let scaleBucket: Int
+    }
+
+    private let maxBooks = 4
+    private let maxRendered = 4
+    private var books: [String: Book] = [:]
+    private var bookOrder: [String] = []
+    private var rendered: [LayoutKey: (palette: Palette, rendered: Rendered)] = [:]
+    private var renderedOrder: [LayoutKey] = []
+    /// Recent paper variants for the active layout so toggling Sepia / Night / Paper hits O(1).
+    private var toneCacheLayout: LayoutKey?
+    private var toneVariants: [(palette: Palette, rendered: Rendered)] = []
+    #if os(iOS)
+    private var memoryWarningObserver: (any NSObjectProtocol)?
+
+    init() {
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.removeAll() }
+        }
+    }
+
+    /// Lets every book and laid-out text go, under memory pressure; the open reader keeps its own.
+    private func removeAll() {
+        books = [:]
+        bookOrder = []
+        rendered = [:]
+        renderedOrder = []
+        toneCacheLayout = nil
+        toneVariants = []
+    }
+    #endif
+
+    func book(for id: String) -> Book? {
+        guard let book = books[id] else { return nil }
+        bookOrder.removeAll { $0 == id }
+        bookOrder.append(id)
+        return book
+    }
+
+    func store(book: Book, for id: String) {
+        books[id] = book
+        bookOrder.removeAll { $0 == id }
+        bookOrder.append(id)
+        while bookOrder.count > maxBooks {
+            let oldest = bookOrder.removeFirst()
+            books.removeValue(forKey: oldest)
+        }
+    }
+
+    /// The text kept for this layout and the exact palette, checking recent tone variants first.
+    func rendered(for layout: LayoutKey, palette: Palette) -> Rendered? {
+        if toneCacheLayout == layout, let hit = toneVariants.first(where: { $0.palette == palette }) {
+            touch(layout)
+            return hit.rendered
+        }
+        guard let entry = rendered[layout], entry.palette == palette else { return nil }
+        touch(layout)
+        return entry.rendered
+    }
+
+    /// The text kept for this layout and the palette it is coloured in.
+    func rendered(for layout: LayoutKey) -> (palette: Palette, rendered: Rendered)? {
+        guard let entry = rendered[layout] else { return nil }
+        touch(layout)
+        return entry
+    }
+
+    func store(rendered value: Rendered, for layout: LayoutKey, palette: Palette) {
+        rendered[layout] = (palette, value)
+        if toneCacheLayout != layout {
+            toneCacheLayout = layout
+            toneVariants = []
+        }
+        toneVariants.removeAll { $0.palette == palette }
+        toneVariants.append((palette, value))
+        if toneVariants.count > 4 { toneVariants.removeFirst() }
+        touch(layout)
+        while renderedOrder.count > maxRendered {
+            let oldest = renderedOrder.removeFirst()
+            rendered.removeValue(forKey: oldest)
+        }
+    }
+
+    private func touch(_ layout: LayoutKey) {
+        renderedOrder.removeAll { $0 == layout }
+        renderedOrder.append(layout)
+    }
 }

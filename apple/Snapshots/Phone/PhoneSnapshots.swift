@@ -20,13 +20,18 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         for name in ["light", "dark"] {
             appearance = name
             let app = launch(data: "\(base)/\(name)", demo: true)
-            XCTAssertEqual(app.tabBars.buttons.count, 4, "four tabs")
+            let tabs = app.otherElements["tab-bar"]
+            XCTAssertTrue(tabs.waitForExistence(timeout: 5), "the custom tab bar exists")
+            XCTAssertEqual(tabs.buttons.count, 4, "four tabs")
             for tab in ["Inbox", "Library", "Writing", "Profile"] {
-                XCTAssertTrue(app.tabBars.buttons[tab].exists, "\(tab) is a tab")
+                XCTAssertTrue(tabs.buttons[tab].exists, "\(tab) is a tab")
             }
             XCTAssertTrue(app.buttons["ask-bar"].waitForExistence(timeout: 5), "the Ask bar sits above the tabs")
             XCTAssertTrue(app.searchFields.firstMatch.isHittable, "search is at the top of the Inbox")
             toTop(app)
+            let inboxBar = app.navigationBars["Inbox"]
+            XCTAssertTrue(inboxBar.waitForExistence(timeout: 5), "Inbox navigation bar exists")
+            let expandedBarHeight = inboxBar.frame.height
             shoot("\(name)-inbox")
 
             row(app, "Walking").tap()
@@ -86,6 +91,10 @@ nonisolated final class PhoneSnapshots: XCTestCase {
 
             tapTab(app, "Library")
             sleep(1)
+            let libraryBar = app.navigationBars["Library"]
+            XCTAssertTrue(libraryBar.waitForExistence(timeout: 5), "Library navigation bar exists")
+            XCTAssertGreaterThan(libraryBar.frame.height, 80, "Library opens with its large serif title expanded")
+            XCTAssertGreaterThanOrEqual(libraryBar.frame.height, expandedBarHeight - 8, "Library opens with its large serif title expanded like Inbox")
             XCTAssertTrue(row(app, "Walden").exists && !row(app, "Walking").exists, "the Library holds books only")
             shoot("\(name)-library")
 
@@ -93,8 +102,9 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             sleep(1)
             shoot("\(name)-profile")
             app.buttons["profile-appearance"].tap()
-            XCTAssertTrue(app.segmentedControls["list-density"].waitForExistence(timeout: 5), "Profile's Appearance holds the Compact / Comfortable density setting")
-            app.segmentedControls["list-density"].buttons["Comfortable"].tap()
+            let density = app.otherElements["list-density"]
+            XCTAssertTrue(density.waitForExistence(timeout: 5), "Profile's Appearance holds the Compact / Comfortable density setting")
+            density.buttons["Comfortable"].tap()
             app.navigationBars.buttons.element(boundBy: 0).tap()
             tapTab(app, "Inbox")
             sleep(1)
@@ -102,8 +112,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             shoot("\(name)-inbox-comfortable")
             tapTab(app, "Profile")
             app.buttons["profile-appearance"].tap()
-            XCTAssertTrue(app.segmentedControls["list-density"].waitForExistence(timeout: 5))
-            app.segmentedControls["list-density"].buttons["Compact"].tap()
+            XCTAssertTrue(density.waitForExistence(timeout: 5))
+            density.buttons["Compact"].tap()
             app.navigationBars.buttons.element(boundBy: 0).tap()
             app.buttons["profile-archive"].tap()
             XCTAssertTrue(row(app, "Self-Reliance").waitForExistence(timeout: 5), "what was archived is in the Archive, in Profile")
@@ -135,7 +145,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         for name in ["light", "dark"] {
             appearance = name
             let app = launch(data: "\(base)/ask-\(name)", demo: true)
-            app.tabBars.buttons["Library"].tap()
+            tapTab(app, "Library")
             row(app, "Walden").tap()
             XCTAssertTrue(app.textViews["reader"].waitForExistence(timeout: 10))
             sleep(1)
@@ -166,7 +176,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             sleep(2)
             XCTAssertTrue(place(app).hasPrefix("Where I Lived, and What I Lived For · "), "the citation opens its passage: \(place(app))")
 
-            app.tabBars.buttons["Inbox"].tap()
+            tapTab(app, "Inbox")
             sleep(1)
             XCTAssertEqual(app.buttons["ask-bar"].label, "Ask", "in the Inbox the bar asks about nothing in particular")
             app.buttons["ask-bar"].tap()
@@ -197,7 +207,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         for name in ["light", "dark"] {
             appearance = name
             let app = launch(data: "\(base)/chapters-\(name)", demo: true)
-            app.tabBars.buttons["Library"].tap()
+            tapTab(app, "Library")
             row(app, "Walden").tap()
             let reader = app.textViews["reader"]
             XCTAssertTrue(reader.waitForExistence(timeout: 10))
@@ -350,7 +360,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             appearance = name
             let dir = "\(base)/writing-\(name)"
             let app = launch(data: dir, demo: true)
-            let writingTab = app.tabBars.buttons["Writing"]
+            let writingTab = app.otherElements["tab-bar"].buttons["Writing"]
             XCTAssertTrue(writingTab.waitForExistence(timeout: 5), "Writing tab exists")
             writingTab.tap()
             sleep(1)
@@ -389,7 +399,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             // Verify accepted edits persisted to disk across a relaunch.
             app.terminate()
             let again = launch(data: dir, demo: false)
-            again.tabBars.buttons["Writing"].tap()
+            tapTab(again, "Writing")
             again.buttons["doc-On Keeping a Quiet Desk"].firstMatch.tap()
             let reloadedEditor = again.textViews["editor"]
             XCTAssertTrue(reloadedEditor.waitForExistence(timeout: 10))
@@ -507,7 +517,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
         appearance = "light"
         let app = launch(data: "\(base)/caret", demo: false)
-        app.tabBars.buttons["Writing"].tap()
+        tapTab(app, "Writing")
         let new = app.buttons["new-document"]
         XCTAssertTrue(new.waitForExistence(timeout: 5))
         new.tap()
@@ -540,7 +550,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             try seedFakeServer(at: serverPath)
 
             let app = launch(data: dir, demo: false)
-            app.tabBars.buttons["Profile"].tap()
+            tapTab(app, "Profile")
 
             // 1. Signed-out state.
             let signIn = app.buttons["sign-in-google"]
@@ -609,13 +619,14 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             XCTAssertTrue(row(app, "Notes on Local-First Software").waitForExistence(timeout: 10), "feed item lands in Inbox")
             XCTAssertTrue(row(app, "Sunday Reading Dispatch").exists, "newsletter lands in Inbox")
             XCTAssertTrue(row(app, "A Field Guide to Quiet Tools").exists, "saved link lands in Inbox")
-            app.segmentedControls.buttons["Newsletters"].tap()
+            let filter = app.otherElements["inbox-filter"]
+            filter.buttons["Newsletters"].tap()
             XCTAssertTrue(row(app, "Sunday Reading Dispatch").waitForExistence(timeout: 5) && !row(app, "Notes on Local-First Software").exists, "Newsletters shows only newsletters")
-            app.segmentedControls.buttons["Feeds"].tap()
+            filter.buttons["Feeds"].tap()
             XCTAssertTrue(row(app, "Notes on Local-First Software").waitForExistence(timeout: 5) && !row(app, "Sunday Reading Dispatch").exists, "Feeds shows only feed posts")
             sleep(1)
             shoot("\(name)-inbox-feeds")
-            app.segmentedControls.buttons["All"].tap()
+            filter.buttons["All"].tap()
 
             // 7. Verify remote document arrived in Writing, then write a new document and sync it back to fake-server.json.
             tapTab(app, "Writing")
@@ -725,7 +736,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             "INKLING_PROBE_OUT": probeOut,
         ]
         app.launch()
-        let writingTab = app.tabBars.buttons["Writing"]
+        let writingTab = app.otherElements["tab-bar"].buttons["Writing"]
         XCTAssertTrue(writingTab.waitForExistence(timeout: 10))
         writingTab.tap()
         let benchDoc = app.buttons["doc-Benchmark"].firstMatch
@@ -749,6 +760,71 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         XCTAssertTrue(saved.localizedCaseInsensitiveContains("the light held over the river and"), "typed text persisted to bench.md")
     }
 
+    /// Switching away from an open reader to another tab and back keeps the text steady in place
+    /// on the very first frame with zero flitter or reload.
+    @MainActor func testTabSwitchBackToReadingHasNoFlitter() throws {
+        guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
+        appearance = "light"
+        let app = launch(data: "\(base)/tab-return", demo: true)
+        row(app, "An Apology for Idlers").tap()
+        let reader = app.textViews["reader"]
+        XCTAssertTrue(reader.waitForExistence(timeout: 10))
+        sleep(1)
+        reader.swipeUp(velocity: .slow)
+        sleep(1)
+        showChrome(app)
+        let before = inkRows()
+        tapTab(app, "Writing")
+        XCTAssertTrue(app.buttons["doc-On Keeping a Quiet Desk"].waitForExistence(timeout: 5))
+        tapTab(app, "Inbox")
+        // Sample immediately (0 ms) right after the tap returns, then at 60 ms, 180 ms, and 350 ms:
+        // no frame may flash, flitter, or reload.
+        let returnedAt = ContinuousClock.continuous.now
+        for offsetMs in [0, 60, 180, 350] {
+            if offsetMs > 0 {
+                let target = returnedAt.advanced(by: .milliseconds(offsetMs))
+                let remaining = ContinuousClock.continuous.now.duration(to: target)
+                if remaining > .zero {
+                    let seconds = Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18
+                    Thread.sleep(forTimeInterval: seconds)
+                }
+            }
+            XCTAssertLessThanOrEqual(
+                mismatch(before, inkRows()),
+                2,
+                "returning to Reading stays steady at \(offsetMs) ms without flitter or reload"
+            )
+        }
+        XCTAssertEqual(app.buttons["ask-bar"].label, "Ask about An Apology for Idlers", "the Ask bar restores the open article's context on tab return")
+        app.terminate()
+    }
+
+    /// Pinning a hub tile onto the bottom tab bar adds a quick icon slot and unpinning removes it.
+    @MainActor func testPinShortcutToTabBar() throws {
+        guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
+        appearance = "dark"
+        let app = launch(data: "\(base)/pin-tab", demo: true)
+        tapTab(app, "Profile")
+        let highlightsTile = app.buttons["profile-highlights"]
+        XCTAssertTrue(highlightsTile.waitForExistence(timeout: 5), "Highlights bento tile exists")
+        highlightsTile.press(forDuration: 1.0)
+        let pin = app.buttons["Pin to Tab Bar"]
+        XCTAssertTrue(pin.waitForExistence(timeout: 5), "long-pressing a hub tile offers Pin to Tab Bar")
+        pin.tap()
+        let pinnedTab = app.otherElements["tab-bar"].buttons["Highlights"]
+        XCTAssertTrue(pinnedTab.waitForExistence(timeout: 5), "pinned Highlights icon appears in the tab bar")
+        XCTAssertEqual(app.otherElements["tab-bar"].buttons.count, 5, "tab bar now holds 4 core tabs + 1 pinned shortcut")
+        pinnedTab.tap()
+        XCTAssertTrue(app.navigationBars["Highlights"].waitForExistence(timeout: 5), "tapping the pinned icon opens Highlights directly")
+        shoot("dark-pinned-tab")
+        pinnedTab.press(forDuration: 1.0)
+        let unpin = app.buttons["Remove from Tab Bar"]
+        XCTAssertTrue(unpin.waitForExistence(timeout: 5), "long-pressing a pinned tab offers Remove from Tab Bar")
+        unpin.tap()
+        XCTAssertTrue(pinnedTab.waitForNonExistence(timeout: 5), "unpinning removes the shortcut from the tab bar")
+        app.terminate()
+    }
+
     /// The place in the reader's bar, the bars brought back first.
     @MainActor private func place(_ app: XCUIApplication) -> String {
         showChrome(app)
@@ -767,7 +843,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         app.buttons["appearance"].tap()
         XCTAssertTrue(app.buttons["tone-auto"].waitForExistence(timeout: 5))
         app.buttons["tone-auto"].tap()
-        app.segmentedControls.buttons[mode].tap()
+        app.otherElements["appearance-mode"].buttons[mode].tap()
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)).tap()
         sleep(2)
     }
@@ -851,13 +927,10 @@ nonisolated final class PhoneSnapshots: XCTestCase {
     }
 
     @MainActor private func tapTab(_ app: XCUIApplication, _ title: String) {
-        let target = app.tabBars.buttons[title]
+        let target = app.otherElements["tab-bar"].buttons[title]
         if !target.waitForExistence(timeout: 2) {
-            app.tabBars.buttons.firstMatch.tap()
-            if !target.waitForExistence(timeout: 2) {
-                app.collectionViews.firstMatch.swipeDown()
-                _ = target.waitForExistence(timeout: 3)
-            }
+            app.collectionViews.firstMatch.swipeDown()
+            _ = target.waitForExistence(timeout: 3)
         }
         target.tap()
     }

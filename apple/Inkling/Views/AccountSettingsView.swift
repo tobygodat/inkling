@@ -31,38 +31,24 @@ struct AccountSettingsView: View {
                                 }
                                 Spacer()
                                 Button("Try again") { account.syncNow() }
-                                    #if os(iOS)
-                                    .foregroundStyle(Color(palette.surface))
-                                    .tint(Color(palette.ink))
-                                    #endif
-                                    .buttonStyle(.borderedProminent)
+                                    .buttonStyle(InklingPrimaryButtonStyle(compact: true))
                                     .accessibilityIdentifier("sync-try-again")
                             }
                         }
                     }
                 }
 
+                #if os(macOS)
                 SwiftUI.Section {
-                    SettingsCard {
-                        LabeledContent("Google") {
-                            HStack(spacing: 12) {
-                                if account.syncing {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                }
-                                Button("Sign out") { account.signOut() }
-                                    .accessibilityIdentifier("sign-out")
-                            }
-                        }
-                        LabeledContent("Sync") {
-                            Button(account.syncing ? "Syncing…" : "Sync Now") { account.syncNow() }
-                                .disabled(account.syncing)
-                                .accessibilityIdentifier("sync-now")
-                        }
-                    }
+                    accountSectionCard
                 } header: {
                     palette.caption("Account")
                 }
+                #else
+                SwiftUI.Section {
+                    accountSectionCard
+                }
+                #endif
 
                 SwiftUI.Section {
                     SettingsCard {
@@ -71,6 +57,9 @@ struct AccountSettingsView: View {
                                 Button("Disconnect") {
                                     Task { await account.disconnectReadwise() }
                                 }
+                                #if os(macOS)
+                                .buttonStyle(InklingSecondaryButtonStyle(compact: true))
+                                #endif
                                 .disabled(account.readwiseBusy)
                                 .accessibilityIdentifier("readwise-disconnect")
                             } label: {
@@ -87,27 +76,25 @@ struct AccountSettingsView: View {
                                     .focused($readwiseFocused)
                                     .onSubmit { connectReadwise() }
                                     .accessibilityIdentifier("readwise-token-field")
-                                Button {
+                                Button("Connect") {
                                     connectReadwise()
-                                } label: {
-                                    Text("Connect")
-                                        #if os(iOS)
-                                        .foregroundStyle(Color(palette.surface))
-                                        #endif
                                 }
-                                .buttonStyle(.borderedProminent)
-                                #if os(iOS)
-                                .tint(Color(palette.ink))
-                                #endif
+                                .buttonStyle(InklingPrimaryButtonStyle(compact: true))
                                 .disabled(readwiseToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || account.readwiseBusy)
                                 .accessibilityIdentifier("readwise-submit")
                             }
+                            #if os(iOS)
+                            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                            #endif
                         } else {
                             LabeledContent("Readwise") {
                                 Button("Connect") {
                                     account.problem = nil
                                     showingReadwiseField = true
                                 }
+                                #if os(macOS)
+                                .buttonStyle(InklingSecondaryButtonStyle(compact: true))
+                                #endif
                                 .accessibilityIdentifier("readwise-connect")
                             }
                         }
@@ -128,6 +115,9 @@ struct AccountSettingsView: View {
                             Button(account.copiedAgents ? "Copied" : "Copy address") {
                                 account.copyAgentsAddress()
                             }
+                            #if os(macOS)
+                            .buttonStyle(InklingSecondaryButtonStyle(compact: true))
+                            #endif
                             .disabled(account.agentsAddress == nil)
                             .accessibilityIdentifier("copy-agents-address")
                         }
@@ -148,11 +138,40 @@ struct AccountSettingsView: View {
                 }
             }
             .settingsForm(palette)
+            #if os(iOS)
+            .contentMargins(.bottom, PhoneTabDock.reservedHeight + 12, for: .scrollContent)
+            #endif
             .scrollDismissesKeyboard(.interactively)
             .task {
                 if includeFeeds {
                     await account.refreshFeeds()
                 }
+            }
+        }
+    }
+
+    private var accountSectionCard: some View {
+        SettingsCard {
+            LabeledContent("Google") {
+                HStack(spacing: 12) {
+                    if account.syncing {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Button("Sign out") { account.signOut() }
+                        #if os(macOS)
+                        .buttonStyle(InklingSecondaryButtonStyle(compact: true))
+                        #endif
+                        .accessibilityIdentifier("sign-out")
+                }
+            }
+            LabeledContent("Sync") {
+                Button(account.syncing ? "Syncing…" : "Sync Now") { account.syncNow() }
+                    #if os(macOS)
+                    .buttonStyle(InklingSecondaryButtonStyle(compact: true))
+                    #endif
+                    .disabled(account.syncing)
+                    .accessibilityIdentifier("sync-now")
             }
         }
     }
@@ -166,6 +185,7 @@ struct AccountSettingsView: View {
             VStack(spacing: 6) {
                 Text("Sign in to Inkling")
                     .font(.serif(22, weight: .semibold, relativeTo: .title2))
+                    .foregroundStyle(Color(palette.ink))
                 Text("Sync documents, books, reading places and highlights across your Mac and iPhone, follow RSS feeds, and connect Readwise.")
                     .font(.inter(13, relativeTo: .callout))
                     .foregroundStyle(Color(palette.muted))
@@ -182,25 +202,9 @@ struct AccountSettingsView: View {
                             .controlSize(.small)
                     }
                     Text("Sign in with Google")
-                        .font(.inter(15, weight: .semibold, relativeTo: .body))
                 }
-                .foregroundStyle(Color(palette.surface))
-                #if os(macOS)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 10)
-                .background(Capsule().fill(Color(palette.ink)))
-                #else
-                .padding(.horizontal, 12)
-                .frame(minHeight: 32)
-                #endif
             }
-            #if os(macOS)
-            .buttonStyle(.plain)
-            #else
-            .buttonStyle(.borderedProminent)
-            .tint(Color(palette.ink))
-            .controlSize(.large)
-            #endif
+            .buttonStyle(InklingPrimaryButtonStyle())
             .disabled(account.signingIn)
             .accessibilityIdentifier("sign-in-google")
 
@@ -215,6 +219,8 @@ struct AccountSettingsView: View {
         }
         .padding(28)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .scrollContentBackground(.hidden)
+        .background(Color(palette.ground).ignoresSafeArea())
     }
 
     private func connectReadwise() {
@@ -253,21 +259,16 @@ struct FeedsFormSections: View {
                         .focused($fieldFocused)
                         .onSubmit { follow() }
                         .accessibilityIdentifier("feed-url-field")
-                    Button {
+                    Button("Follow") {
                         follow()
-                    } label: {
-                        Text("Follow")
-                            #if os(iOS)
-                            .foregroundStyle(feedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color(palette.muted) : Color(palette.surface))
-                            #endif
                     }
-                    .buttonStyle(.borderedProminent)
-                    #if os(iOS)
-                    .tint(Color(palette.ink))
-                    #endif
+                    .buttonStyle(InklingPrimaryButtonStyle(compact: true))
                     .disabled(feedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || account.feedBusy)
                     .accessibilityIdentifier("follow-feed")
                 }
+                #if os(iOS)
+                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                #endif
                 if let problem = account.feedProblem {
                     Text(problem)
                         .font(.inter(12, relativeTo: .caption))
@@ -310,14 +311,18 @@ struct FeedsFormSections: View {
                             Button("Unfollow") {
                                 Task { await account.unfollowFeed(feed) }
                             }
+                            #if os(macOS)
+                            .buttonStyle(InklingSecondaryButtonStyle(compact: true))
+                            #endif
                             .disabled(account.feedBusy)
                             .accessibilityIdentifier("unfollow-feed-\(feed.title)")
                         }
                         #if os(iOS)
                         .swipeActions(edge: .trailing) {
-                            Button("Unfollow", role: .destructive) {
+                            Button("Unfollow") {
                                 Task { await account.unfollowFeed(feed) }
                             }
+                            .tint(Color(palette.isDark ? palette.segment : palette.ink))
                         }
                         #endif
                     }
@@ -349,36 +354,37 @@ struct FeedsSettingsView: View {
     var body: some View {
         if !shelf.account.signedIn {
             ContentUnavailableView {
-                Label("Sign in to follow feeds", systemImage: "dot.radiowaves.up.forward")
+                Label {
+                    Text("Sign in to follow feeds")
+                        .font(.inter(18, weight: .semibold, relativeTo: .title3))
+                        .foregroundStyle(Color(palette.ink))
+                } icon: {
+                    Image(systemName: "dot.radiowaves.up.forward")
+                        .font(.system(size: 36, weight: .light))
+                        .foregroundStyle(Color(palette.muted))
+                }
             } description: {
                 Text("RSS and Atom feeds are polled by your Inkling server and arrive in your Inbox.")
+                    .font(.inter(14, relativeTo: .subheadline))
+                    .foregroundStyle(Color(palette.muted))
             } actions: {
-                Button {
+                Button("Sign in with Google") {
                     shelf.account.signIn()
-                } label: {
-                    Text("Sign in with Google")
-                        .foregroundStyle(Color(palette.surface))
-                        #if os(macOS)
-                        .font(.inter(14, weight: .semibold, relativeTo: .body))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(Capsule().fill(Color(palette.ink)))
-                        #endif
                 }
-                #if os(macOS)
-                .buttonStyle(.plain)
-                #else
-                .buttonStyle(.borderedProminent)
-                .tint(Color(palette.ink))
-                #endif
+                .buttonStyle(InklingPrimaryButtonStyle(compact: true))
                 .disabled(shelf.account.signingIn)
             }
             .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(palette.ground).ignoresSafeArea())
         } else {
             Form {
                 FeedsFormSections()
             }
             .settingsForm(palette)
+            #if os(iOS)
+            .contentMargins(.bottom, PhoneTabDock.reservedHeight + 12, for: .scrollContent)
+            #endif
             .scrollDismissesKeyboard(.interactively)
             .task { await shelf.account.refreshFeeds() }
         }

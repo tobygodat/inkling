@@ -32,7 +32,7 @@ struct DevFeedbackOverlay: View {
                 }
             }
         }
-        .animation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.2), value: feedback.open)
+        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: feedback.open)
     }
 
     private func handle(in size: CGSize) -> some View {

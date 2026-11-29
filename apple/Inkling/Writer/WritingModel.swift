@@ -46,6 +46,12 @@ final class WritingModel {
     var notice: String?
     var missingKeyProvider: String?
 
+    /// Counts every edit. The draft is saved only once the disk has kept the revision it is at,
+    /// so a write still queued or one that failed leaves it unsaved and saved again next time.
+    @ObservationIgnored private var revision: UInt64 = 0
+    @ObservationIgnored private var savedRevision: UInt64 = 0
+    /// The revision whose write is queued, so a second save of it waits on that one.
+    @ObservationIgnored private var savingRevision: UInt64?
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var wordCountTask: Task<Void, Never>?
     @ObservationIgnored private var session: ReviewSession?
@@ -76,6 +82,7 @@ final class WritingModel {
     /// O(1) hot-path notification from TextKit 2 on every keystroke. Avoids bridging the whole
     /// document string or triggering SwiftUI re-renders while typing.
     func markEdited() {
+        revision &+= 1
         if saved != .editing {
             saved = .editing
         }
@@ -113,13 +120,33 @@ final class WritingModel {
     func saveNow(triggerSync: Bool = true) {
         saveTask?.cancel()
         saveTask = nil
-        guard saved != .saved else { return }
+        guard revision != savedRevision, savingRevision != revision else { return }
         syncFromEditor()
+        persist(triggerSync: triggerSync)
+    }
+
+    /// Queues `text` at the current revision, which counts as saved once the disk has kept it.
+    private func persist(triggerSync: Bool = true) {
+        let writing = revision
+        savingRevision = writing
         do {
-            try shelf.saveDocument(id: id, text: text, triggerSync: triggerSync)
-            saved = .saved
+            try shelf.saveDocument(id: id, text: text, triggerSync: triggerSync) { [weak self] result in
+                self?.settle(writing, result)
+            }
         } catch {
-            saved = .failed(Shelf.words(error))
+            settle(writing, .failure(error))
+        }
+    }
+
+    private func settle(_ written: UInt64, _ result: Result<DocInfo, any Error>) {
+        if savingRevision == written { savingRevision = nil }
+        switch result {
+        case .success:
+            savedRevision = max(savedRevision, written)
+            if revision == savedRevision { saved = .saved }
+        case .failure(let error):
+            // A newer write still on its way decides what the draft shows.
+            if revision == written, savingRevision == nil { saved = .failed(Shelf.words(error)) }
         }
     }
 
@@ -147,13 +174,12 @@ final class WritingModel {
         title = t.isEmpty ? "Untitled" : t
         wordCount = Self.countWords(text)
         externalRevision += 1
+        revision &+= 1
         saved = .editing
-        do {
-            try shelf.saveDocument(id: id, text: text)
-            saved = .saved
-        } catch {
-            saved = .failed(Shelf.words(error))
-        }
+        saveTask?.cancel()
+        saveTask = nil
+        // The editor takes the new text on its next update, so this saves `text` as it is now.
+        persist()
     }
 
     // MARK: - Inline Review (backed by core's Revision & Review)

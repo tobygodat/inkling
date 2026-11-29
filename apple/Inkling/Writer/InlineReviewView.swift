@@ -606,24 +606,30 @@ struct PhoneReviewSheet: View {
                         .foregroundStyle(Color(palette.muted))
                         .frame(minHeight: 44)
                         .padding(.horizontal, 6)
-                        .buttonStyle(.plain)
+                        .buttonStyle(InklingPressStyle(scale: 0.96))
                         .accessibilityIdentifier("back-to-draft")
                     Button { model.selectStep(-1) } label: {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(Color(palette.ink))
+                            .frame(width: 34, height: 34)
+                            .background(Circle().fill(Color(palette.segment)))
                             .frame(width: 44, height: 44)
+                            .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(InklingPressStyle(scale: 0.90))
                     .accessibilityLabel("Previous change")
                     .accessibilityIdentifier("previous-change")
                     Button { model.selectStep(1) } label: {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(Color(palette.ink))
+                            .frame(width: 34, height: 34)
+                            .background(Circle().fill(Color(palette.segment)))
                             .frame(width: 44, height: 44)
+                            .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(InklingPressStyle(scale: 0.90))
                     .accessibilityLabel("Next change")
                     .accessibilityIdentifier("next-change")
                 }
@@ -640,12 +646,12 @@ struct PhoneReviewSheet: View {
                             .frame(maxWidth: .infinity, minHeight: 48)
                             .padding(.horizontal, 12)
                             .background(
-                                RoundedRectangle(cornerRadius: 12)
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
                                     .fill(Color(palette.surface))
-                                    .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(Color(palette.hairline), lineWidth: 1) }
+                                    .overlay { RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color(palette.hairline), lineWidth: 1) }
                             )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(InklingPressStyle(scale: 0.965))
                     .accessibilityIdentifier("review-keep")
 
                     Button {
@@ -659,12 +665,12 @@ struct PhoneReviewSheet: View {
                             .frame(maxWidth: .infinity, minHeight: 48)
                             .padding(.horizontal, 12)
                             .background(
-                                RoundedRectangle(cornerRadius: 12)
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
                                     .fill(Color(palette.addedFill))
-                                    .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(Color(palette.addedLine).opacity(0.45), lineWidth: 1) }
+                                    .overlay { RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color(palette.addedLine).opacity(0.45), lineWidth: 1) }
                             )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(InklingPressStyle(scale: 0.965))
                     .accessibilityIdentifier("review-use")
                 }
 

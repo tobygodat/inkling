@@ -175,20 +175,22 @@ final class Asker {
         recordEdit(suggestion.title, in: writer)
     }
 
+    /// Asks `asked`. In Writing, an instruction that wants the draft changed starts a review
+    /// straight away; every other prompt searches sources off the main thread and streams an answer.
     func ask(_ asked: String) {
         guard let shelf else { return }
         problem = nil
         missingKey = false
-        if case .writing(let writer) = place, shelf.library.wantsEdit(asked: asked) {
+        let library = shelf.library
+        if case .writing(let writer) = place, library.wantsEdit(asked: asked) {
             writer.startAsk(.freeform(instruction: asked))
             recordEdit(asked, in: writer)
             return
         }
         let about = about
+        let ai = shelf.ai
         let attached = attached.map(\.id)
         self.attached = []
-        let library = shelf.library
-        let ai = shelf.ai
         question += 1
         let current = question
         pending = Turn(asked: asked, context: label, answer: "", citations: [], edit: false, made: Self.now())

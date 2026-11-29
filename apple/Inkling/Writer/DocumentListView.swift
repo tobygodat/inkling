@@ -7,12 +7,14 @@ struct DocumentListView: View {
     @Environment(Shelf.self) private var shelf
     @Environment(Navigator.self) private var navigator
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(macOS)
     @Environment(\.appearsActive) private var active
     #endif
 
     var body: some View {
         @Bindable var navigator = navigator
+        let _ = shelf.excerptVersion
         ZStack(alignment: .bottom) {
             Group {
                 if shelf.docs.isEmpty {
@@ -22,7 +24,7 @@ struct DocumentListView: View {
                         Text("Start a new page. Your drafts save automatically as plain Markdown.")
                     } actions: {
                         Button("New Document") { createAndOpen() }
-                            .buttonStyle(.glassProminent)
+                            .buttonStyle(InklingPrimaryButtonStyle())
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color(palette.ground))
@@ -43,6 +45,7 @@ struct DocumentListView: View {
                         }
                     }
                     #else
+                    let firstId = shelf.docs.first?.id
                     List {
                         ForEach(shelf.docs, id: \.id) { doc in
                             NavigationLink(value: DocumentRoute(id: doc.id)) {
@@ -50,6 +53,7 @@ struct DocumentListView: View {
                             }
                             .navigationLinkIndicatorVisibility(.hidden)
                             .listRowBackground(Color(palette.ground))
+                            .listRowSeparator(doc.id == firstId ? .hidden : .automatic, edges: .top)
                             .listRowSeparatorTint(Color(palette.hairline))
                             .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
                             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
@@ -70,12 +74,17 @@ struct DocumentListView: View {
             if shelf.canUndoDeleteDocument {
                 undoBanner
                     .padding(.horizontal, 16)
+                    #if os(iOS)
+                    .padding(.bottom, PhoneTabDock.reservedHeight + 12)
+                    #else
                     .padding(.bottom, 16)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    #endif
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.snappy(duration: 0.25), value: shelf.canUndoDeleteDocument)
+        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: shelf.canUndoDeleteDocument)
         #if os(iOS)
+        .contentMargins(.bottom, PhoneTabDock.reservedHeight + 12, for: .scrollContent)
         .refreshable {
             if shelf.account.signedIn {
                 await shelf.account.syncNowAsync()
@@ -119,9 +128,10 @@ struct DocumentListView: View {
 
     private func createAndOpen() {
         let id = shelf.createDocument()
-        navigator.document = id
         #if os(iOS)
-        navigator.phoneDocument = DocumentRoute(id: id)
+        navigator.openDocument(id)
+        #else
+        navigator.document = id
         #endif
     }
 
@@ -179,15 +189,25 @@ private struct DocumentRow: View {
         .accessibilityElement(children: .combine)
     }
 
+    private static let sameYearFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "d MMM"
+        return formatter
+    }()
+
+    private static let otherYearFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "d MMM yyyy"
+        return formatter
+    }()
+
     static func dayLabel(_ millis: UInt64) -> String {
         let date = Date(timeIntervalSince1970: Double(millis) / 1000.0)
         let cal = Calendar.current
         if cal.isDateInToday(date) { return "Today" }
         if cal.isDateInYesterday(date) { return "Yesterday" }
         let sameYear = cal.component(.year, from: date) == cal.component(.year, from: Date())
-        let formatter = DateFormatter()
-        formatter.dateFormat = sameYear ? "d MMM" : "d MMM yyyy"
-        return formatter.string(from: date)
+        return (sameYear ? sameYearFormatter : otherYearFormatter).string(from: date)
     }
 }
 

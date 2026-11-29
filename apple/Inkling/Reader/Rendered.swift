@@ -84,6 +84,41 @@ nonisolated struct Rendered: @unchecked Sendable {
         let to = last.rendered.location + last.offset(of: end)
         return to > from ? NSRange(location: from, length: to - from) : nil
     }
+
+    /// Fast-path palette swap when only the paper tone changes: remaps foreground, code-background
+    /// and link-underline colours in one linear pass without re-parsing Markdown or re-reading
+    /// image headers.
+    func recoloured(from old: Palette, to new: Palette) -> Rendered {
+        let copy = NSMutableAttributedString(attributedString: text)
+        let full = NSRange(location: 0, length: copy.length)
+        let oldLinkUnderline = old.link.withAlphaComponent(0.45)
+        let newLinkUnderline = new.link.withAlphaComponent(0.45)
+        copy.beginEditing()
+        text.enumerateAttribute(.foregroundColor, in: full, options: []) { value, range, _ in
+            guard let color = value as? PlatformColor else { return }
+            if color == old.ink {
+                copy.addAttribute(.foregroundColor, value: new.ink, range: range)
+            } else if color == old.muted {
+                copy.addAttribute(.foregroundColor, value: new.muted, range: range)
+            } else if color == old.link {
+                copy.addAttribute(.foregroundColor, value: new.link, range: range)
+            }
+        }
+        text.enumerateAttribute(.backgroundColor, in: full, options: []) { value, range, _ in
+            guard let color = value as? PlatformColor else { return }
+            if color == old.segment {
+                copy.addAttribute(.backgroundColor, value: new.segment, range: range)
+            }
+        }
+        text.enumerateAttribute(.underlineColor, in: full, options: []) { value, range, _ in
+            guard let color = value as? PlatformColor else { return }
+            if color == oldLinkUnderline || color == old.link {
+                copy.addAttribute(.underlineColor, value: newLinkUnderline, range: range)
+            }
+        }
+        copy.endEditing()
+        return Rendered(text: copy, chapters: chapters, titles: titles, runs: runs, pictures: pictures)
+    }
 }
 
 /// How the text is set: the look's face, size and spacing, the palette, the column's width, and
@@ -217,7 +252,11 @@ nonisolated struct Renderer {
             let isTitle = heading.level == 1 && !titled
             let scale: CGFloat = isTitle ? set.titleSize / set.size : [1.45, 1.25, 1.12][min(heading.level, 3) - 1]
             let base = Style(size: set.size * scale, weight: .semibold, color: set.palette.ink)
-            let style = paragraph(indent: indent, before: isTitle ? 0 : set.size * 1.5, after: isTitle ? set.size * 0.55 : set.size * 0.6, lineHeight: isTitle ? 1.18 : 1.3)
+            // A title's leading is measured from its own size, so a title that wraps keeps room
+            // between one line's descenders and the next one's ascenders.
+            let style = isTitle
+                ? paragraph(indent: indent, before: 0, after: set.size * 0.55, lineHeight: 1.16, size: set.titleSize)
+                : paragraph(indent: indent, before: set.size * 1.5, after: set.size * 0.6, lineHeight: 1.3)
             inlines(heading, base, style)
             if isTitle {
                 titled = true

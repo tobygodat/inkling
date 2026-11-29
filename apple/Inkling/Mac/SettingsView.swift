@@ -17,7 +17,7 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        let palette = Chrome(shelf.looks).palette(scheme)
+        let palette = shelf.chromePalette(scheme)
         TabView(selection: $tab) {
             Tab("Profile", systemImage: "person.crop.circle", value: .profile) {
                 ProfileSettingsView()
@@ -25,7 +25,7 @@ struct SettingsView: View {
             }
             Tab("Account", systemImage: "person.badge.key", value: .account) {
                 AccountSettingsView()
-                    .frame(width: 640, height: 360)
+                    .frame(width: 640, height: 400)
             }
             Tab("Feeds", systemImage: "dot.radiowaves.up.forward", value: .feeds) {
                 FeedsSettingsView()
@@ -57,6 +57,7 @@ struct SettingsView: View {
                                         .truncationMode(.middle)
                                         .lineLimit(1)
                                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([shelf.folder]) }
+                                        .buttonStyle(InklingSecondaryButtonStyle(compact: true))
                                 }
                             }
                             LabeledContent("Items", value: "\(shelf.items.count)")
