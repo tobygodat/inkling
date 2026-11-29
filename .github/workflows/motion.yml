@@ -1,0 +1,66 @@
+name: Motion
+
+# apple/motion.sh on a Simulator: hitches, frame times and CPU for each motion journey, in Release.
+# A commit whose message holds [motion-baseline] also measures main, for a before and after.
+on:
+  workflow_dispatch:
+  push:
+    branches: [t3/polish-swift-ui-snappiness]
+    paths: [apple/**, ffi/**, .github/workflows/motion.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: motion-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  motion:
+    name: Motion on ${{ matrix.ref }}
+    runs-on: macos-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ contains(github.event.head_commit.message, '[motion-baseline]') && fromJSON('["head", "main"]') || fromJSON('["head"]') }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref == 'main' && 'main' || github.sha }}
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: motion
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - uses: actions/cache@v6
+        with:
+          path: target/fixtures
+          key: book-fixtures-${{ hashFiles('books/fetch-fixtures.sh') }}
+          restore-keys: book-fixtures-
+
+      - name: Build InklingCore
+        run: apple/core.sh
+
+      - name: Motion journeys
+        run: |
+          runtime=$(xcrun simctl list runtimes iOS --json | jq -r '[.runtimes[] | select(.isAvailable)] | last | .identifier')
+          model=$(xcrun simctl list devicetypes --json | jq -r '[.devicetypes[] | select(.name | test("^iPhone [0-9]+ Pro$"))] | last | .identifier')
+          udid=$(xcrun simctl create motion "$model" "$runtime")
+          xcrun simctl boot "$udid"
+          mkdir -p "$RUNNER_TEMP/motion"
+          apple/motion.sh "$udid" | tee "$RUNNER_TEMP/motion/${{ matrix.ref }}.txt"
+          { echo '```'; cat "$RUNNER_TEMP/motion/${{ matrix.ref }}.txt"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: motion-${{ matrix.ref }}
+          path: ${{ runner.temp }}/motion
+          if-no-files-found: ignore
