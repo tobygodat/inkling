@@ -357,7 +357,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
     /// whether a letter's ink is in it: where the lines are, whatever the paper.
     @MainActor private func inkRows() -> [Bool] {
         guard let cg = XCUIScreen.main.screenshot().image.cgImage,
-              let crop = cg.cropping(to: CGRect(x: 0, y: cg.height * 16 / 100, width: cg.width, height: cg.height * 30 / 100)) else { return [] }
+              // Below the fade under the bars, whose blend of ink into paper changes with the paper.
+              let crop = cg.cropping(to: CGRect(x: 0, y: cg.height * 22 / 100, width: cg.width, height: cg.height * 30 / 100)) else { return [] }
         let width = crop.width, height = crop.height
         var rgba = [UInt8](repeating: 0, count: width * height * 4)
         guard let context = CGContext(data: &rgba, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
