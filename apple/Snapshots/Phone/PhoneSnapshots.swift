@@ -101,6 +101,13 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             tapTab(app, "Profile")
             sleep(1)
             shoot("\(name)-profile")
+            app.buttons["hub-edit-tabs"].tap()
+            let customize = app.navigationBars["Customize Tab Bar"]
+            XCTAssertTrue(customize.waitForExistence(timeout: 5), "the pin opens Customize Tab Bar")
+            sleep(1)
+            shoot("\(name)-customize-tab-bar")
+            customize.buttons["Done"].tap()
+            sleep(1)
             app.buttons["profile-appearance"].tap()
             let density = app.otherElements["list-density"]
             XCTAssertTrue(density.waitForExistence(timeout: 5), "Profile's Appearance holds the Compact / Comfortable density setting")

@@ -255,7 +255,7 @@ shows its source.
     and the Ask composer.
   - **Bars**, a 200 ms spring, puts the reader's bars away and brings them back.
   - **Quick**, 180 ms on the quick ease-out (quint), changes badges, notices and counts.
-  - **Wash**, 260 ms on `cubic-bezier(0.36, 0.08, 0.78, 0.42)`, spreads a new paper out from the
+  - **Wash**, 200 ms on `cubic-bezier(0.36, 0.08, 0.78, 0.42)`, spreads a new paper out from the
     tone swatches in a radial front. It starts already open and gathers speed as it crosses the
     page.
 - Springs take over from where a change stands, so a tap mid-motion turns it rather than

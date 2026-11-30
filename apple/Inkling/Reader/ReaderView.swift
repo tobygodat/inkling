@@ -906,7 +906,7 @@ private struct WashHost: UIViewRepresentable {
                 let anim = CABasicAnimation(keyPath: "locations")
                 anim.fromValue = [0.0, 0.10, 0.14] as [NSNumber]
                 anim.toValue = [0.0, 0.96, 1.0] as [NSNumber]
-                anim.duration = 0.26
+                anim.duration = 0.2
                 anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.36, 0.08, 0.78, 0.42)
                 anim.fillMode = .forwards
                 anim.isRemovedOnCompletion = false

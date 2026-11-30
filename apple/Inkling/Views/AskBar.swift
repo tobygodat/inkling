@@ -6,7 +6,7 @@ import SwiftUI
 struct AskBar: View {
     @Environment(Shelf.self) private var shelf
     @Environment(\.palette) private var palette
-    /// Beside the tabs the bar is too narrow for what it asks about, so it says only "Ask".
+    /// Beside the tabs the bar says only "Ask" when what it asks about doesn't fit.
     var short = false
 
     var body: some View {
@@ -64,8 +64,12 @@ private struct AskPromptLabel: View {
 
     var body: some View {
         let asker = shelf.asker
+        let words = asker.busy ? "Answering…" : asker.prompt
         HStack(spacing: 8) {
-            Text(asker.busy ? "Answering…" : short ? "Ask" : asker.prompt)
+            ViewThatFits(in: .horizontal) {
+                Text(words)
+                if short { Text("Ask") }
+            }
                 .font(.inter(15, relativeTo: .body))
                 #if os(macOS)
                 .foregroundStyle(Color(palette.ink).opacity(0.78))

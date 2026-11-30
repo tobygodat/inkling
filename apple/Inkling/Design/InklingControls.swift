@@ -17,7 +17,7 @@ enum InklingMotion {
     /// Micro-transitions for badges, notices and subtle crossfades.
     static let quick = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.18)
     /// Paper tone wash: opens immediately via the mask's initial radius, then accelerates across the page.
-    static let wash = Animation.timingCurve(0.36, 0.08, 0.78, 0.42, duration: 0.26)
+    static let wash = Animation.timingCurve(0.36, 0.08, 0.78, 0.42, duration: 0.2)
     /// Gentler opacity fallback when Reduce Motion is enabled.
     static let reduced = Animation.easeOut(duration: 0.15)
 }
