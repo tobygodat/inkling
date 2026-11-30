@@ -77,6 +77,7 @@ private struct AskPromptLabel: View {
                 .foregroundStyle(Color(palette.muted))
                 #endif
                 .lineLimit(1)
+                .layoutPriority(1)
             Spacer(minLength: 0)
             if asker.busy {
                 ProgressView()
