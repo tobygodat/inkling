@@ -1,8 +1,7 @@
 name: Motion
 
 # apple/motion.sh on a Simulator: hitches, frame times and CPU for each motion journey, in Release.
-# A commit whose message holds [motion-baseline] also measures main, for a before and after, and one
-# whose message holds [profile] records a Time Profiler trace of the paper and tab journeys instead.
+# A commit whose message holds [motion-baseline] also measures main, for a before and after.
 # [paired] measures the branch against main in turns on one Simulator.
 on:
   workflow_dispatch:
@@ -20,7 +19,7 @@ concurrency:
 jobs:
   motion:
     name: Motion on ${{ matrix.ref }}
-    if: "!contains(github.event.head_commit.message, '[profile]') && !contains(github.event.head_commit.message, '[paired]')"
+    if: "!contains(github.event.head_commit.message, '[paired]')"
     runs-on: macos-latest
     timeout-minutes: 75
     strategy:
@@ -141,67 +140,5 @@ jobs:
         if: always()
         with:
           name: motion-paired
-          path: ${{ runner.temp }}/motion
-          if-no-files-found: ignore
-
-  profile:
-    name: Time profile
-    if: contains(github.event.head_commit.message, '[profile]')
-    runs-on: macos-latest
-    timeout-minutes: 100
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install the pinned toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: motion
-
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - uses: actions/cache@v6
-        with:
-          path: target/fixtures
-          key: book-fixtures-${{ hashFiles('books/fetch-fixtures.sh') }}
-          restore-keys: book-fixtures-
-
-      - name: Boot a Simulator while the core builds
-        run: |
-          runtime=$(xcrun simctl list runtimes iOS --json | jq -r '[.runtimes[] | select(.isAvailable)] | last | .identifier')
-          model=$(xcrun simctl list devicetypes --json | jq -r '[.devicetypes[] | select(.name | test("^iPhone [0-9]+ Pro$"))] | last | .identifier')
-          xcrun simctl boot "$(xcrun simctl create motion "$model" "$runtime")"
-
-      - name: Build InklingCore
-        run: apple/core.sh
-
-      - name: Record the paper and tab journeys
-        run: |
-          udid=$(xcrun simctl list devices --json | jq -r '[.devices[][] | select(.name == "motion")][0].udid')
-          # A Simulator's first minutes are its own setup, which loads the machine far more than the app.
-          for _ in $(seq 90); do
-            load=$(sysctl -n vm.loadavg | awk '{print int($2)}')
-            [ "$load" -lt 40 ] && break
-            sleep 10
-          done
-          mkdir -p "$RUNNER_TEMP/motion"
-          # A first run builds the app, so the trace holds only the journeys.
-          apple/motion.sh "$udid" testIdle
-          xcrun xctrace record --template 'Time Profiler' --device "$udid" --all-processes --time-limit 240s --output "$RUNNER_TEMP/profile.trace" &
-          recorder=$!
-          sleep 10
-          apple/motion.sh "$udid" testPaperWash testOpenALongBookAtItsPlace testPushAndPop | tee "$RUNNER_TEMP/motion/profiled.txt" || true
-          # The recorder outlives its time limit on a Simulator, so it is stopped as Instruments' Stop is.
-          kill -INT "$recorder" 2>/dev/null || true
-          for _ in $(seq 60); do kill -0 "$recorder" 2>/dev/null || break; sleep 5; done
-          ls -la "$RUNNER_TEMP/profile.trace"
-          perl -e 'alarm shift; exec @ARGV' 1200 xcrun xctrace export --input "$RUNNER_TEMP/profile.trace" --xpath '/trace-toc/run[@number="1"]/data/table[@schema="time-profile"]' | gzip >"$RUNNER_TEMP/motion/time-profile.xml.gz" || true
-
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: motion-profile
           path: ${{ runner.temp }}/motion
           if-no-files-found: ignore

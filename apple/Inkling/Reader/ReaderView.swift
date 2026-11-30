@@ -647,16 +647,30 @@ private struct Place: View {
 
     var body: some View {
         let text = model.placeText
-        Text(text)
-            .font(.inter(13, weight: .medium, relativeTo: .footnote))
-            .monospacedDigit()
-            .foregroundStyle(Color(palette.muted))
-            .lineLimit(1)
-            .truncationMode(.middle)
-            .frame(maxWidth: 124)
-            .contentTransition(reduceMotion ? .identity : .numericText())
-            .animation(reduceMotion ? nil : InklingMotion.quick, value: text)
-            .accessibilityIdentifier("place")
+        // A long chapter title gives way, and how far through always shows.
+        let parts = text.components(separatedBy: " · ")
+        HStack(spacing: 0) {
+            if parts.count > 1 {
+                Text(parts.dropLast().joined(separator: " · "))
+                    .truncationMode(.tail)
+                Text(" · \(parts[parts.count - 1])")
+                    .fixedSize()
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+            } else {
+                Text(text)
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+            }
+        }
+        .font(.inter(13, weight: .medium, relativeTo: .footnote))
+        .monospacedDigit()
+        .foregroundStyle(Color(palette.muted))
+        .lineLimit(1)
+        .frame(maxWidth: 132)
+        .animation(reduceMotion ? nil : InklingMotion.quick, value: text)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(text)
+        .accessibilityAddTraits(.isStaticText)
+        .accessibilityIdentifier("place")
     }
 }
 
