@@ -90,6 +90,11 @@ EOF
         xcrun simctl bootstatus "$udid" -b >/dev/null
         echo "ok   $udid booted after ${SECONDS}s"
         xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
+        # A new Simulator covers the keyboard with the slide-to-type tip the first time a journey
+        # types, and the rest of the typing is lost. Both domains have held the flag across iOS versions.
+        for domain in com.apple.Preferences com.apple.keyboard.preferences; do
+          xcrun simctl spawn "$udid" defaults write "$domain" DidShowContinuousPathIntroduction -bool true
+        done
         # Each Simulator takes the next unit no other has taken: a journey (test@appearance) or a
         # share of them.
         for item in "$temp"/queue/[0-9][0-9][0-9]; do
