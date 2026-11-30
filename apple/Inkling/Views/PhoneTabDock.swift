@@ -179,7 +179,7 @@ struct PhoneTabDock: View {
                         .frame(maxWidth: 62)
                         .frame(height: 38)
                         .glassEffect(
-                            .regular.tint(Color(effectivePalette.segment).opacity(effectivePalette.isDark ? 0.52 : 0.58)),
+                            .regular.tint(Color(effectivePalette.segment).opacity(effectivePalette.isDark ? 0.52 : 0.9)),
                             in: Capsule()
                         )
                         // One shared ID morphs the pill across; Reduce Motion gives each tab its

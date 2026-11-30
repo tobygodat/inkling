@@ -647,20 +647,14 @@ private struct Place: View {
 
     var body: some View {
         let text = model.placeText
-        // A long chapter title gives way, and how far through always shows.
-        let parts = text.components(separatedBy: " · ")
-        HStack(spacing: 0) {
-            if parts.count > 1 {
-                Text(parts.dropLast().joined(separator: " · "))
-                    .truncationMode(.tail)
-                Text(" · \(parts[parts.count - 1])")
-                    .fixedSize()
-                    .contentTransition(reduceMotion ? .identity : .numericText())
-            } else {
-                Text(text)
-                    .contentTransition(reduceMotion ? .identity : .numericText())
+        // A chapter title too long for the bar gives way to how far through alone.
+        ViewThatFits(in: .horizontal) {
+            Text(text)
+            if let percent = text.components(separatedBy: " · ").last, percent != text {
+                Text(percent)
             }
         }
+        .contentTransition(reduceMotion ? .identity : .numericText())
         .font(.inter(13, weight: .medium, relativeTo: .footnote))
         .monospacedDigit()
         .foregroundStyle(Color(palette.muted))
