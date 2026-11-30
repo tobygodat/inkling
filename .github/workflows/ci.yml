@@ -13,8 +13,67 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Changes
+    # Which jobs a PR's paths reach. A push to main runs them all.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rust: ${{ github.event_name == 'push' || steps.filter.outputs.rust == 'true' }}
+      ios: ${{ github.event_name == 'push' || steps.filter.outputs.ios == 'true' }}
+      native: ${{ github.event_name == 'push' || steps.filter.outputs.native == 'true' }}
+      server: ${{ github.event_name == 'push' || steps.filter.outputs.server == 'true' }}
+    steps:
+      - uses: dorny/paths-filter@v4
+        id: filter
+        if: github.event_name == 'pull_request'
+        with:
+          filters: |
+            ci: &ci
+              - .github/workflows/ci.yml
+              - .github/actions/**
+            workspace: &workspace
+              - Cargo.toml
+              - Cargo.lock
+              - rust-toolchain.toml
+            rust:
+              - *ci
+              - *workspace
+              - 'core/**'
+              - 'books/**'
+              - 'mcp/**'
+              - 'sync/**'
+              - 'ffi/**'
+              - 'ui/**'
+              - 'mac/**'
+            ios:
+              - *ci
+              - *workspace
+              - 'ios/**'
+              - 'ui/**'
+              - 'core/**'
+              - 'books/**'
+              - 'sync/**'
+            native:
+              - *ci
+              - *workspace
+              - 'apple/**'
+              - 'ffi/**'
+              - 'core/**'
+              - 'books/**'
+              - 'sync/**'
+              - 'ui/fonts/**'
+            server:
+              - *ci
+              - 'server/**'
+
   check:
     name: Clippy, tests and Mac snap
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     # GPUI builds its Metal shaders with Xcode, so the workspace only compiles on macOS.
     runs-on: macos-latest
     timeout-minutes: 45
@@ -31,12 +90,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-      - uses: actions/cache@v6
-        with:
-          path: target/fixtures
-          key: book-fixtures-${{ hashFiles('books/fetch-fixtures.sh') }}
-          # An edit to the script changes the key. The last books it fetched still serve the tests.
-          restore-keys: book-fixtures-
+      - uses: ./.github/actions/fixtures
 
       - name: Fetch the real books inkling-books tests read
         run: books/fetch-fixtures.sh
@@ -50,6 +104,8 @@ jobs:
 
   ios-build:
     name: iPhone build
+    needs: changes
+    if: needs.changes.outputs.ios == 'true'
     # ios/ is its own Cargo workspace over gpui-mobile, so the check job never builds it.
     runs-on: macos-latest
     timeout-minutes: 45
@@ -78,31 +134,23 @@ jobs:
       - name: Build the Simulator app
         run: ios/run.sh
 
-  swift-core:
-    name: Swift core package and native app
+  swift-mac:
+    name: Swift tests and Mac snapshots
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
     # inkling-ffi as the native app sees it (ADR 0007): the XCFramework, its Swift side and the
-    # package's tests, then the native app's snapshot tests offscreen on the Mac and on a Simulator.
+    # package's tests, then the native app's snapshot tests offscreen on the Mac.
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install the pinned toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/inkling-core
 
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - uses: actions/cache@v6
-        with:
-          path: target/fixtures
-          key: book-fixtures-${{ hashFiles('books/fetch-fixtures.sh') }}
-          restore-keys: book-fixtures-
-
-      - name: Build InklingCore
-        run: PROFILE=dev apple/core.sh
+      - uses: ./.github/actions/fixtures
 
       - name: Swift tests
         run: swift test --package-path apple/InklingCore
@@ -110,30 +158,73 @@ jobs:
       - name: Mac snapshots
         run: INKLING_SNAP_OUT="$RUNNER_TEMP/snap" apple/snap.sh mac
 
-      - name: iPhone snapshots
-        run: |
-          runtime=$(xcrun simctl list runtimes iOS --json | jq -r '[.runtimes[] | select(.isAvailable)] | last | .identifier')
-          model=$(xcrun simctl list devicetypes --json | jq -r '[.devicetypes[] | select(.name | test("^iPhone [0-9]+ Pro$"))] | last | .identifier')
-          udid=$(xcrun simctl create snapshots "$model" "$runtime")
-          xcrun simctl boot "$udid"
-          INKLING_SNAP_OUT="$RUNNER_TEMP/snap" apple/snap.sh iphone "$udid"
-
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: native-app-screenshots
+          name: native-app-screenshots-mac
           path: ${{ runner.temp }}/snap
           if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
-          name: native-app-test-results
+          name: native-app-test-results-mac
           path: target/apple/*.xcresult
+          if-no-files-found: ignore
+
+  iphone:
+    name: iPhone snapshots (${{ matrix.shard }}/4)
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    # The native app's snapshot tests through XCUITest, a quarter of the journeys on each machine. A
+    # runner has the memory for one Simulator, so the journeys share out over runners instead.
+    runs-on: macos-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/inkling-core
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - uses: ./.github/actions/fixtures
+
+      - name: iPhone snapshots
+        run: |
+          runtime=$(xcrun simctl list runtimes iOS --json | jq -r '[.runtimes[] | select(.isAvailable)] | last | .identifier')
+          model=$(xcrun simctl list devicetypes --json | jq -r '[.devicetypes[] | select(.name | test("^iPhone [0-9]+ Pro$"))] | last | .identifier')
+          udid=$(xcrun simctl create snapshots "$model" "$runtime")
+          # It boots before the build starts, so no journey starts on a Simulator still booting.
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b >/dev/null
+          echo "ok   booted after ${SECONDS}s on a $(($(sysctl -n hw.memsize) / 1073741824)) GB runner"
+          INKLING_SNAP_SHARD=${{ matrix.shard }}/4 INKLING_SNAP_OUT="$RUNNER_TEMP/snap" apple/snap.sh iphone "$udid"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: native-app-screenshots-iphone-${{ matrix.shard }}
+          path: ${{ runner.temp }}/snap
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v7
+        if: failure() || cancelled()
+        with:
+          name: native-app-test-results-iphone-${{ matrix.shard }}
+          path: |
+            target/apple/*.xcresult
+            target/apple/iphone-logs
           if-no-files-found: ignore
 
   server:
     name: Server types and tests
+    needs: changes
+    if: needs.changes.outputs.server == 'true'
     # The Worker in server/ (ADR 0004). Its tests run in workerd with local D1 and KV.
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -156,3 +247,28 @@ jobs:
 
       - name: Tests
         run: bun run test
+
+  ci:
+    name: CI
+    # The one check that always reports: green when every job a PR's paths reach passed.
+    needs: [changes, check, ios-build, swift-mac, iphone, server]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Merge the native screenshots into one artifact
+        if: always() && needs.changes.outputs.native == 'true'
+        uses: actions/upload-artifact/merge@v7
+        with:
+          name: native-app-screenshots
+          pattern: native-app-screenshots-*
+          delete-merged: true
+
+      - name: Every job passed or was skipped
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do
+            case "$result" in success | skipped) ;; *) exit 1 ;; esac
+          done

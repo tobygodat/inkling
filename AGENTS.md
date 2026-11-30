@@ -132,15 +132,13 @@ Homebrew's rustup keeps its proxies off `PATH`. Run `export PATH=/opt/homebrew/o
 
 ## Review
 
-- CI runs clippy, `cargo test --workspace` and `mac/snap.sh` on every PR and on `main`, clippy and
-  the Simulator build for `ios/`, the Swift package's tests and both `apple/snap.sh` runs, and the
-  Worker's lint, types and tests. Run what you changed before
-  you push.
-  Nobody runs them again by hand after that.
-- The final check runs once per PR. It waits for CI to be green on the final head, then runs
-  `mac/snap.sh` when `core/`, `ui/` or `mac/` changed, `ios/snap.sh` when `ui/` or `ios/` changed, and
-  `apple/snap.sh mac` and `apple/snap.sh iphone` when `apple/` or `ffi/` changed.
-  It does not repeat the tests or clippy.
+- CI runs clippy, `cargo test --workspace` and `mac/snap.sh`, clippy and the Simulator build for
+  `ios/`, the Swift package's tests and both `apple/snap.sh` runs, and the Worker's lint, types and
+  tests. A PR runs only the jobs its paths reach, and `main` runs them all. Run what you changed
+  before you push. Nobody runs them again by hand after that.
+- The final check runs once per PR. It waits for CI to be green on the final head and reviews the
+  run's `native-app-screenshots` artifact. Then it reruns only the snap steps and journeys whose code
+  the PR changed, by name. It does not repeat the tests, clippy or the full suites.
 - A PR that changes only docs or CI config needs green CI and no final check.
 - A final check fails only on a "Done when" line that breaks in a journey a user would take, on
   lost data, or on a security hole. Any other finding is a note in a `PASS+NOTES` and a line on the
