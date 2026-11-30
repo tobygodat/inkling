@@ -27,7 +27,7 @@ struct PhoneTabDock: View {
     static let reservedHeight: CGFloat = 102
     /// A reader leaves the dock one row, the Ask bar beside the tabs, so more of the page shows.
     private static let rowHeight: CGFloat = 48
-    private static let compactSlotWidth: CGFloat = 46
+    private static let compactSlotWidth: CGFloat = 40
 
     private var oneRow: Bool { navigator.reading }
 
