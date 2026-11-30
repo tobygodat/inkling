@@ -24,6 +24,7 @@ fetch pride-and-prejudice.epub https://www.gutenberg.org/ebooks/1342.epub3.image
   https://web.archive.org/web/20261115011423id_/https://www.gutenberg.org/cache/epub/1342/pg1342-images-3.epub
 fetch rfc2616.pdf https://www.rfc-editor.org/rfc/rfc2616.pdf \
   https://web.archive.org/web/20261114194643id_/https://www.rfc-editor.org/rfc/rfc2616.pdf
-# A small EPUB with italics, a picture and a footnote, written from books/examples/walden.rs.
-cargo run -q -p inkling-books --example walden -- "$dir/walden.epub"
+# A small EPUB with italics, a picture and a footnote, written from books/examples/walden.rs
+# whenever that is newer than it.
+[ "$dir/walden.epub" -nt books/examples/walden.rs ] || cargo run -q -p inkling-books --example walden -- "$dir/walden.epub"
 echo "$dir/walden.epub"

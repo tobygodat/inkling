@@ -9,6 +9,17 @@ nonisolated final class PhoneSnapshots: XCTestCase {
     /// The appearance the app is launched in. The Simulator's own setting doesn't reach apps on a
     /// Simulator booted headless, so the app takes it from `INKLING_APPEARANCE`.
     private var appearance = "light"
+    /// The appearances a journey runs in: both, or the ones apple/snap.sh gives it as `test@light`.
+    @MainActor private var appearances: [String] {
+        guard let runs = environment["INKLING_SNAP_APPEARANCE"] else { return ["light", "dark"] }
+        let test = name.split(separator: " ").last.map { String($0.dropLast()) } ?? name
+        let given = runs.split(separator: " ").compactMap { run -> String? in
+            let parts = run.split(separator: "@")
+            return parts.count == 2 && parts[0] == test ? String(parts[1]) : nil
+        }
+        if given.isEmpty { XCTFail("apple/snap.sh gave \(test) no appearance") }
+        return given
+    }
 
     override func setUp() {
         continueAfterFailure = false
@@ -17,7 +28,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
 
     @MainActor func testEveryScreenInLightAndDark() throws {
         guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
-        for name in ["light", "dark"] {
+        for name in appearances {
             appearance = name
             let app = launch(data: "\(base)/\(name)", demo: true)
             XCTAssertEqual(app.tabBars.buttons.count, 4, "four tabs")
@@ -36,7 +47,10 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             walking.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
                 .press(forDuration: 0.05, thenDragTo: walking.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35)))
             sleep(1)
-            XCTAssertGreaterThan(colouredShare(in: CGRect(x: 0.15, y: 0.15, width: 0.7, height: 0.7)), 0.12, "Walking's painting draws in the \(name) reader")
+            let painting = CGRect(x: 0.15, y: 0.15, width: 0.7, height: 0.7)
+            // The picture decodes off the main thread, so on a slow runner it can still be drawing.
+            for _ in 0..<40 where colouredShare(in: painting) <= 0.12 { usleep(250_000) }
+            XCTAssertGreaterThan(colouredShare(in: painting), 0.12, "Walking's painting draws in the \(name) reader")
             shoot("\(name)-reader-picture")
             showChrome(app)
             app.navigationBars.buttons.element(boundBy: 0).tap()
@@ -132,7 +146,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
     /// a citation that opens its passage, and the conversation is still there in another tab.
     @MainActor func testAskBarAnswersWithACitationAcrossTabs() throws {
         guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
-        for name in ["light", "dark"] {
+        for name in appearances {
             appearance = name
             let app = launch(data: "\(base)/ask-\(name)", demo: true)
             app.tabBars.buttons["Library"].tap()
@@ -194,7 +208,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
     /// and Contents going back.
     @MainActor func testChaptersAndFootnotes() throws {
         guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
-        for name in ["light", "dark"] {
+        for name in appearances {
             appearance = name
             let app = launch(data: "\(base)/chapters-\(name)", demo: true)
             app.tabBars.buttons["Library"].tap()
@@ -346,7 +360,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
     /// canvas, Fix grammar inline review, accepting/rejecting changes and persisting across relaunch.
     @MainActor func testWritingPage() throws {
         guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
-        for name in ["light", "dark"] {
+        for name in appearances {
             appearance = name
             let dir = "\(base)/writing-\(name)"
             let app = launch(data: dir, demo: true)
@@ -406,7 +420,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
     /// after it, the record holds the words, the reader's place and a clip that is an MP4.
     @MainActor func testDevFeedbackSendsTheLastTenSeconds() throws {
         guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
-        for name in ["light", "dark"] {
+        for name in appearances {
             appearance = name
             let dir = "\(base)/feedback-\(name)"
             let serverPath = "\(dir)/fake-server.json"
@@ -532,7 +546,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
     /// feeds, Readwise connection (token never stored on device) and document round-trip in Light and Dark.
     @MainActor func testSignInSyncInboxFeedsAndReadwise() throws {
         guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
-        for name in ["light", "dark"] {
+        for name in appearances {
             appearance = name
             let dir = "\(base)/sync-\(name)"
             try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
