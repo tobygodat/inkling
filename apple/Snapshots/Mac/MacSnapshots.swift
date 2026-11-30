@@ -54,9 +54,11 @@ final class MacSnapshots {
                 if section == .inbox { navigator.selection = shelf.inbox[0].id }
                 if section == .library { navigator.selection = shelf.books.first { $0.title.hasPrefix(name == "light" ? "Walden" : "Pride") }?.id }
                 if section == .writing { navigator.document = shelf.docs.first?.id }
-                let captured = try await shoot(root(navigator), "\(name)-\(section.rawValue)", appearance)
+                let painting = CGRect(x: 0.52, y: 0.62, width: 0.40, height: 0.32)
+                let drawn: (CGImage) -> Bool = { section != .inbox || Self.colouredShare(in: $0, region: painting) > 0.2 }
+                let captured = try await shoot(root(navigator), "\(name)-\(section.rawValue)", appearance, until: drawn)
                 if section == .inbox {
-                    #expect(Self.colouredShare(in: captured, region: CGRect(x: 0.52, y: 0.62, width: 0.40, height: 0.32)) > 0.2, "Walking's painting draws in the \(name) reader")
+                    #expect(drawn(captured), "Walking's painting draws in the \(name) reader")
                 }
             }
             try await shoot(SaveLinkSheet().environment(shelf).environment(\.palette, palette(appearance)), "\(name)-save-link", appearance, size: CGSize(width: 460, height: 150), titled: false)
@@ -646,7 +648,7 @@ final class MacSnapshots {
     /// takes the window server's own image of it, so the sidebar's glass and the toolbar draw as
     /// they do on screen.
     @discardableResult
-    private func shoot(_ view: some View, _ name: String, _ appearance: NSAppearance.Name, size: CGSize = CGSize(width: 1280, height: 800), titled: Bool = true, before: @MainActor (NSWindow) async throws -> Void = { _ in }) async throws -> CGImage {
+    private func shoot(_ view: some View, _ name: String, _ appearance: NSAppearance.Name, size: CGSize = CGSize(width: 1280, height: 800), titled: Bool = true, until drawn: (CGImage) -> Bool = { _ in true }, before: @MainActor (NSWindow) async throws -> Void = { _ in }) async throws -> CGImage {
         let style: NSWindow.StyleMask = titled ? [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView] : [.titled, .fullSizeContentView]
         let window = Offscreen(contentRect: CGRect(origin: .zero, size: size), styleMask: style, backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: appearance)
@@ -660,7 +662,12 @@ final class MacSnapshots {
         window.orderFrontRegardless()
         try await Task.sleep(for: .seconds(2.5))
         try await before(window)
-        let image = try #require(Capture.window(window.windowNumber), "the window server gave no image of the window")
+        var image = try #require(Capture.window(window.windowNumber), "the window server gave no image of the window")
+        // A picture decodes off the main thread, so on a slow runner it can still be drawing.
+        for _ in 0..<80 where !drawn(image) {
+            try await Task.sleep(for: .milliseconds(250))
+            image = try #require(Capture.window(window.windowNumber), "the window server gave no image of the window")
+        }
         let rep = NSBitmapImageRep(cgImage: image)
         let png = try #require(rep.representation(using: .png, properties: [:]))
         try png.write(to: out.appending(path: "\(name).png"))
