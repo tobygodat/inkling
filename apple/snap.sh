@@ -109,6 +109,7 @@ EOF
           else
             echo "FAIL $unit, $((SECONDS - start))s"
           fi
+          grep -oE "PhoneSnapshots test[A-Za-z0-9]*\]' (passed|failed) \([0-9.]+ seconds" "$logs/$name.log" | sed "s/^PhoneSnapshots /     /; s/\]'//; s/$/)/" || true
         done
         xcrun simctl status_bar "$udid" clear
       ) &

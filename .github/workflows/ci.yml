@@ -199,8 +199,11 @@ jobs:
           runtime=$(xcrun simctl list runtimes iOS --json | jq -r '[.runtimes[] | select(.isAvailable)] | last | .identifier')
           model=$(xcrun simctl list devicetypes --json | jq -r '[.devicetypes[] | select(.name | test("^iPhone [0-9]+ Pro$"))] | last | .identifier')
           udid=$(xcrun simctl create snapshots "$model" "$runtime")
-          # It boots while the app builds.
-          xcrun simctl boot "$udid" &
+          start=$SECONDS
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b >/dev/null
+          echo "ok   booted alone in $((SECONDS - start))s"
+          top -l 0 -s 15 -o cpu -n 10 -stats command,cpu,time >"$RUNNER_TEMP/top.log" &
           INKLING_SNAP_SHARD=${{ matrix.shard }}/4 INKLING_SNAP_OUT="$RUNNER_TEMP/snap" apple/snap.sh iphone "$udid"
 
       - uses: actions/upload-artifact@v7
@@ -209,6 +212,14 @@ jobs:
           name: native-app-screenshots-iphone-${{ matrix.shard }}
           path: ${{ runner.temp }}/snap
           if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diagnostics-iphone-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/top.log
+            target/apple/iphone-logs
 
       - uses: actions/upload-artifact@v7
         if: failure() || cancelled()
