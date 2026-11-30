@@ -47,7 +47,10 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             walking.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
                 .press(forDuration: 0.05, thenDragTo: walking.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35)))
             sleep(1)
-            XCTAssertGreaterThan(colouredShare(in: CGRect(x: 0.15, y: 0.15, width: 0.7, height: 0.7)), 0.12, "Walking's painting draws in the \(name) reader")
+            let painting = CGRect(x: 0.15, y: 0.15, width: 0.7, height: 0.7)
+            // The picture decodes off the main thread, so on a slow runner it can still be drawing.
+            for _ in 0..<40 where colouredShare(in: painting) <= 0.12 { usleep(250_000) }
+            XCTAssertGreaterThan(colouredShare(in: painting), 0.12, "Walking's painting draws in the \(name) reader")
             shoot("\(name)-reader-picture")
             showChrome(app)
             app.navigationBars.buttons.element(boundBy: 0).tap()
