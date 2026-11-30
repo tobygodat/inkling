@@ -648,7 +648,7 @@ final class MacSnapshots {
     /// takes the window server's own image of it, so the sidebar's glass and the toolbar draw as
     /// they do on screen.
     @discardableResult
-    private func shoot(_ view: some View, _ name: String, _ appearance: NSAppearance.Name, size: CGSize = CGSize(width: 1280, height: 800), titled: Bool = true, until drawn: (CGImage) -> Bool = { _ in true }, before: @MainActor (NSWindow) async throws -> Void = { _ in }) async throws -> CGImage {
+    private func shoot(_ view: some View, _ name: String, _ appearance: NSAppearance.Name, size: CGSize = CGSize(width: 1280, height: 800), titled: Bool = true, before: @MainActor (NSWindow) async throws -> Void = { _ in }, until drawn: (CGImage) -> Bool = { _ in true }) async throws -> CGImage {
         let style: NSWindow.StyleMask = titled ? [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView] : [.titled, .fullSizeContentView]
         let window = Offscreen(contentRect: CGRect(origin: .zero, size: size), styleMask: style, backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: appearance)
