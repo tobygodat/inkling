@@ -430,3 +430,4 @@ where it was sent from. An agent the writer connects through `inkling-mcp` reads
 the documents, and the agent's own app decides where that goes. Inkling's own server (above)
 holds the library and the documents for agents away from the Mac and for sync, once the writer
 signs in on Account. It calls Readwise with the writer's token and Google to sign in.
+
