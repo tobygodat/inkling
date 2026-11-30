@@ -185,3 +185,4 @@ bucket is missing.
 4. `bun run deploy`. Only Toby runs it.
 
 Then `apple/ota.sh` works. `ios/README.md` has the rest, including registering the iPhone's UDID.
+
