@@ -6,6 +6,8 @@ import SwiftUI
 struct AskBar: View {
     @Environment(Shelf.self) private var shelf
     @Environment(\.palette) private var palette
+    /// Beside the tabs the bar is too narrow for what it asks about, so it says only "Ask".
+    var short = false
 
     var body: some View {
         HStack(spacing: 4) {
@@ -37,7 +39,7 @@ struct AskBar: View {
             Button {
                 shelf.asker.openComposer()
             } label: {
-                AskPromptLabel()
+                AskPromptLabel(short: short)
             }
             #if os(iOS)
             .buttonStyle(.plain)
@@ -58,11 +60,12 @@ struct AskBar: View {
 private struct AskPromptLabel: View {
     @Environment(Shelf.self) private var shelf
     @Environment(\.palette) private var palette
+    let short: Bool
 
     var body: some View {
         let asker = shelf.asker
         HStack(spacing: 8) {
-            Text(asker.busy ? "Answering…" : asker.prompt)
+            Text(asker.busy ? "Answering…" : short ? "Ask" : asker.prompt)
                 .font(.inter(15, relativeTo: .body))
                 #if os(macOS)
                 .foregroundStyle(Color(palette.ink).opacity(0.78))

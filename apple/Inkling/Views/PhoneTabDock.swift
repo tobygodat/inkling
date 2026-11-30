@@ -93,7 +93,7 @@ struct PhoneTabDock: View {
     }
 
     private var askPill: some View {
-        AskBar()
+        AskBar(short: oneRow)
             .frame(minHeight: 46)
             .glassEffect(
                 .regular.tint(Color(effectivePalette.surface).opacity(effectivePalette.isDark ? 0.36 : 0.44)).interactive(),
