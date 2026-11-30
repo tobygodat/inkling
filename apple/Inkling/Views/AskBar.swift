@@ -70,7 +70,7 @@ private struct AskPromptLabel: View {
                 Text(words)
                 if short { Text("Ask") }
             }
-                .font(.inter(15, relativeTo: .body))
+                .font(.inter(short ? 14 : 15, relativeTo: .body))
                 #if os(macOS)
                 .foregroundStyle(Color(palette.ink).opacity(0.78))
                 #else
