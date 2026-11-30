@@ -1,8 +1,11 @@
 #!/bin/bash
 # Renders every native screen in Light and Dark and asserts what they show (ADR 0007).
 #
-#   apple/snap.sh mac [test…]              offscreen on the Mac, in a test bundle: nothing takes focus
-#   apple/snap.sh iphone <udid> [test…]    on a booted Simulator, through XCUITest, headless
+#   apple/snap.sh mac [test…]                    offscreen on the Mac, in a test bundle: nothing takes focus
+#   apple/snap.sh iphone <udid>[,<udid>…] [test…]  on booted Simulators, through XCUITest, headless
+#
+# The iPhone app is built once, then its journeys share out over the Simulators given, so more
+# Simulators finish sooner. INKLING_SNAP_SHARD=<i>/<n> runs the i-th of n shares, for CI.
 #
 # Named tests run alone: a Mac one as `signInSyncInboxFeedsAndReadwise()`, an iPhone one as
 # `testSignInSyncInboxFeedsAndReadwise`.
@@ -24,7 +27,7 @@ export TEST_RUNNER_INKLING_FIXTURES="$root/target/fixtures"
 export TEST_RUNNER_INKLING_FAKE_AI=1
 derived="$root/target/apple"
 # The result bundle stays in target/apple for a failure to be read: xcrun xcresulttool get test-results tests --path <it>.
-rm -rf "$derived/$where.xcresult"
+rm -rf "$derived/$where".xcresult "$derived/$where"-*.xcresult
 status=0
 
 case "$where" in
@@ -38,32 +41,111 @@ case "$where" in
       -resultBundlePath "$derived/mac.xcresult" ${only[@]+"${only[@]}"} -quiet || status=$?
     ;;
   iphone)
-    udid=${2:?usage: apple/snap.sh iphone <udid> [test…]}
+    IFS=, read -r -a devices <<<"${2:?usage: apple/snap.sh iphone <udid>[,<udid>…] [test…]}"
     shift 2
-    only=()
-    for test in "$@"; do only+=("-only-testing:InklingPhoneSnapshots/PhoneSnapshots/$test"); done
-    xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
-    TEST_RUNNER_INKLING_SNAP_DATA="$temp/data" xcodebuild test -project apple/Inkling.xcodeproj -scheme PhoneSnapshots \
-      -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO \
-      -resultBundlePath "$derived/iphone.xcresult" ${only[@]+"${only[@]}"} -quiet || status=$?
-    xcrun simctl status_bar "$udid" clear
-    mkdir -p "$out/iphone" "$temp/attachments"
-    xcrun xcresulttool export attachments --path "$derived/iphone.xcresult" --output-path "$temp/attachments" >/dev/null
-    python3 - "$temp/attachments" "$out/iphone" <<'EOF'
-import json, shutil, sys
-src, dst = sys.argv[1], sys.argv[2]
-for test in json.load(open(f"{src}/manifest.json")):
-    for a in test["attachments"]:
-        name = a["suggestedHumanReadableName"].split("_")[0]
-        if name.startswith("iphone-"):
-            shutil.copy(f"{src}/{a['exportedFileName']}", f"{dst}/{name.removeprefix('iphone-')}.png")
+    tests=("$@")
+    if [ ${#tests[@]} -eq 0 ]; then
+      # testTypingBenchmark5000Words is apple/bench.sh's.
+      while read -r test; do tests+=("$test"); done < <(grep -o 'func test[A-Za-z0-9]*' apple/Snapshots/Phone/PhoneSnapshots.swift | cut -c6- | grep -v '^testTypingBenchmark')
+    fi
+    # A journey that runs in both appearances runs as one in each: test@light and test@dark.
+    both=$(awk '/func test/ { match($0, /test[A-Za-z0-9]*/); test = substr($0, RSTART, RLENGTH) } /for name in appearances/ { print test }' apple/Snapshots/Phone/PhoneSnapshots.swift)
+    all=()
+    for test in "${tests[@]}"; do
+      if grep -qx "$test" <<<"$both"; then all+=("$test@light" "$test@dark"); else all+=("$test"); fi
+    done
+    # INKLING_SNAP_SHARD=<i>/<n> keeps the i-th of n shares, for one of n machines. The journeys are
+    # dealt longest first to the share with the fewest seconds so far, by what each took on CI.
+    runs=($(python3 - "${INKLING_SNAP_SHARD:-1/1}" "${all[@]}" <<'EOF'
+import sys
+seconds = {"testEveryScreenInLightAndDark": 170, "testDevFeedbackSendsTheLastTenSeconds": 135,
+           "testSignInSyncInboxFeedsAndReadwise": 85, "testAskBarAnswersWithACitationAcrossTabs": 60,
+           "testWritingPage": 50, "testChaptersAndFootnotes": 45}
+took = lambda run: seconds.get(run.split("@")[0], 60)
+i, n = map(int, sys.argv[1].split("/"))
+shares = [[0, []] for _ in range(n)]
+for run in sorted(sys.argv[2:], key=lambda run: (-took(run), run)):
+    share = min(shares, key=lambda share: share[0])
+    share[0] += took(run)
+    share[1].append(run)
+print(" ".join(shares[i - 1][1]))
+EOF
+))
+    [ ${#runs[@]} -gt 0 ] || { echo "FAIL share ${INKLING_SNAP_SHARD:-1/1} has no journeys" >&2; exit 1; }
+    # One Simulator takes its share in one test run, which installs and launches the test runner
+    # once. Several take one journey at a time.
+    if [ ${#devices[@]} -gt 1 ]; then units=("${runs[@]}"); else units=("${runs[*]}"); fi
+    want=0
+    for unit in "${units[@]}"; do want=$((want + $(tr ' ' '\n' <<<"$unit" | sed 's/@.*//' | sort -u | wc -l))); done
+    xcodebuild build-for-testing -project apple/Inkling.xcodeproj -scheme PhoneSnapshots \
+      -destination 'generic/platform=iOS Simulator' -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO -quiet
+    echo "ok   built for testing after ${SECONDS}s"
+    xctestrun=$(ls "$derived"/Build/Products/PhoneSnapshots_*.xctestrun | head -1)
+    logs="$derived/iphone-logs"
+    rm -rf "$logs"
+    mkdir -p "$temp/queue" "$logs"
+    for i in "${!units[@]}"; do echo "${units[$i]}" >"$temp/queue/$(printf %03d "$i")"; done
+    for udid in "${devices[@]}"; do
+      (
+        xcrun simctl bootstatus "$udid" -b >/dev/null
+        echo "ok   $udid booted after ${SECONDS}s"
+        xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
+        # Each Simulator takes the next unit no other has taken: a journey (test@appearance) or a
+        # share of them.
+        for item in "$temp"/queue/[0-9][0-9][0-9]; do
+          mv "$item" "$item.$udid" 2>/dev/null || continue
+          unit=$(cat "$item.$udid")
+          name=$(basename "$item")
+          only=()
+          for run in $unit; do
+            case " ${only[*]-} " in *"/${run%@*} "*) ;; *) only+=("-only-testing:InklingPhoneSnapshots/PhoneSnapshots/${run%@*}") ;; esac
+          done
+          start=$SECONDS
+          if TEST_RUNNER_INKLING_SNAP_DATA="$temp/data" TEST_RUNNER_INKLING_SNAP_APPEARANCE="$unit" \
+            xcodebuild test-without-building -xctestrun "$xctestrun" -destination "platform=iOS Simulator,id=$udid" \
+            -resultBundlePath "$derived/iphone-$name.xcresult" "${only[@]}" \
+            -test-timeouts-enabled YES -maximum-test-execution-time-allowance 900 >"$logs/$name.log" 2>&1; then
+            echo "ok   $unit, $((SECONDS - start))s"
+          else
+            echo "FAIL $unit, $((SECONDS - start))s"
+          fi
+        done
+        xcrun simctl status_bar "$udid" clear
+      ) &
+    done
+    wait
+    # Every journey must pass: one that skips proves nothing.
+    python3 - "$want" "$out/iphone" "$temp/attachments" "$derived"/iphone-*.xcresult <<'EOF' || status=1
+import json, os, shutil, subprocess, sys
+want, dst, tmp, bundles = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4:]
+os.makedirs(dst, exist_ok=True)
+passed = failed = skipped = 0
+for n, bundle in enumerate(bundles):
+    run = lambda *args: subprocess.run(["xcrun", "xcresulttool", *args, "--path", bundle], capture_output=True, text=True)
+    summary = run("get", "test-results", "summary")
+    if summary.returncode:
+        failed += 1
+        continue
+    s = json.loads(summary.stdout)
+    passed, failed, skipped = passed + s["passedTests"], failed + s["failedTests"], skipped + s["skippedTests"]
+    if run("export", "attachments", "--output-path", f"{tmp}/{n}").returncode:
+        continue
+    for test in json.load(open(f"{tmp}/{n}/manifest.json")):
+        for a in test["attachments"]:
+            name = a["suggestedHumanReadableName"].split("_")[0]
+            if name.startswith("iphone-"):
+                shutil.copy(f"{tmp}/{n}/{a['exportedFileName']}", f"{dst}/{name.removeprefix('iphone-')}.png")
+if failed or skipped or passed != want:
+    sys.exit(f"{passed} passed, {failed} failed, {skipped} skipped of {want} journeys")
 EOF
     ;;
   *) echo "usage: apple/snap.sh mac [test…] | iphone <udid> [test…]" >&2; exit 2 ;;
 esac
 if [ "$status" -ne 0 ]; then
   echo "FAIL apple/snap.sh $where:" >&2
-  xcrun xcresulttool get test-results tests --path "$derived/$where.xcresult" | grep -B1 '"Failure Message"' | grep '"name"' >&2 || true
+  for bundle in "$derived/$where"*.xcresult; do
+    xcrun xcresulttool get test-results tests --path "$bundle" | grep -B1 '"Failure Message"' | grep '"name"' >&2 || true
+  done
   exit "$status"
 fi
 echo "ok   apple/snap.sh $where: screenshots in $out/$where"
