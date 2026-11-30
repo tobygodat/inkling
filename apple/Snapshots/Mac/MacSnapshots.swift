@@ -76,6 +76,7 @@ final class MacSnapshots {
         var comfortable = shelf.look
         comfortable.density = .comfortable
         shelf.setLook(comfortable)
+        await shelf.looksSaved()
         #expect(try Shelf(folder: data).look.density == .comfortable, "list density is kept with appearance settings")
         do {
             let navigator = Navigator()
@@ -85,6 +86,7 @@ final class MacSnapshots {
         }
         comfortable.density = .compact
         shelf.setLook(comfortable)
+        await shelf.looksSaved()
     }
 
     @Test func theAskBarFoldsWhileThePageScrollsOn() async throws {
@@ -142,6 +144,7 @@ final class MacSnapshots {
         look.textSize = 40
         look.lineSpacing = 160
         shelf.setLook(look)
+        await shelf.looksSaved()
         #expect(shelf.look.textSize == 32, "core clamps the size")
         #expect(try Shelf(folder: data).look == shelf.look, "the look is kept through a relaunch")
 

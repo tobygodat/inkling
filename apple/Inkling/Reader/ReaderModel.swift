@@ -8,7 +8,8 @@ import Observation
 final class ReaderModel {
     let item: Item
     private(set) var rendered: Rendered
-    private(set) var highlights: [Passage]
+    /// The item's highlights as the shelf keeps them, shared with every other reader of the item.
+    var highlights: [Passage] { shelf.highlights(item.id) }
     /// The chapter and how far through it, as the reader scrolls.
     private(set) var chapter: Int
     private(set) var fraction: Double
@@ -22,8 +23,13 @@ final class ReaderModel {
     /// The line at the top of the column as the reader left it: what a redraw in a new look opens
     /// at, so changing the paper or the size never moves the text.
     @ObservationIgnored var anchor: Anchor?
+    #if os(iOS)
+    /// Captures the reader page on the GPU for the new paper to spread over.
+    @ObservationIgnored var snapshot: (() -> PlatformView?)?
+    #else
     /// Draws the text as it is on screen, for the new paper to spread over.
     @ObservationIgnored var snapshot: (() -> PlatformImage?)?
+    #endif
     /// Counts the times a finger lands on the text, which hurries a paper still spreading.
     var touches = 0
     /// Whether the text stands at its place yet, which a new paper waits for before it spreads.
@@ -43,7 +49,6 @@ final class ReaderModel {
         self.item = item
         self.rendered = rendered
         self.shelf = shelf
-        highlights = shelf.highlights(item.id)
         let saved = shelf.pendingPlace(for: item.id)
         let initialChapter = min(saved?.chapter ?? Int(item.chapter), max(rendered.chapters.count - 1, 0))
         let initialFraction = saved?.fraction ?? Double(item.fraction)
@@ -116,11 +121,7 @@ final class ReaderModel {
     func highlight(_ selection: NSRange) {
         let made = UInt64(Date().timeIntervalSince1970 * 1000)
         guard let passage = rendered.passage(for: selection, made: made) else { return }
-        var all = highlights.filter { $0.chapter != passage.chapter || $0.end <= passage.start || $0.start >= passage.end }
-        all.append(passage)
-        all.sort { ($0.chapter, $0.start) < ($1.chapter, $1.start) }
-        highlights = all
-        shelf.setHighlights(item.id, all)
+        shelf.addHighlight(passage, for: item.id)
     }
 
     /// Highlights the selection, or removes the highlight it is inside.
@@ -130,8 +131,7 @@ final class ReaderModel {
     }
 
     func remove(_ passage: Passage) {
-        highlights.removeAll { $0 == passage }
-        shelf.setHighlights(item.id, highlights)
+        shelf.removeHighlight(passage, for: item.id)
     }
 
     func go(to passage: Passage) {

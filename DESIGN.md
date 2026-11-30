@@ -75,7 +75,11 @@ writer picks one.
   "Accept the rest".
 - **Change.** A removal, an insertion, or a pair. On Mac it carries inline accept and reject buttons,
   and "n more" when there are other wordings. On iPhone a tap selects it and a sheet offers Keep and Use.
-- **Tabs (native app).** On iPhone four tabs: Inbox, Library, Writing and Profile. The Inbox
+- **Tabs (native app).** On iPhone an icon-only tab row floats over the foot of the page in its
+  paper, with no labels, and only the chosen tab sits in a Liquid Glass pill. The tabs are Inbox,
+  Library, Writing, up to two shortcuts pinned from Profile, and Profile itself, a four-block icon
+  at the trailing end. Each tab keeps its own stack, and tapping the chosen tab again goes back to
+  its root. What a pinned shortcut or Profile opens stays on that tab. The Inbox
   holds every article still to read with a filter, All · Saved · Newsletters · Feeds; the Library
   holds books. Search is a field at the top of both. Each row in Inbox and Library is a tight
   two-line card by default (Compact): title on line one, website/blog/author next to reading length
@@ -84,14 +88,19 @@ writer picks one.
   Profile's Appearance settings (Compact or Comfortable, kept with the appearance settings)
   switches Inbox and Library to roomier cards with a larger cover and a one-line excerpt. A row is
   archived with a swipe, or with "Done", centred in the UI face after an item's last chapter.
-  Profile holds the account and sync, Highlights, the Archive, the newsletter address with Copy,
-  Account (Readwise and feeds), Appearance and the AI provider. On the Mac the sidebar is Inbox,
-  Library and Writing, and Profile is the first tab of Settings (Cmd-,).
+  Profile is a grid of tiles in two columns: Highlights, Archive, Appearance and AI Provider, and,
+  once signed in, Account & Feeds and Newsletters, whose tap copies the address. Pressing and
+  holding a tile pins it to the tab bar; Customize Tab Bar at the top left does the same for every
+  tile, and the gear at the top right opens Account. Above the tiles, signed out, one card:
+  "Sign in with Google". Signed in, nothing shows while sync works; a stopped sync shows "Sync
+  stopped" with Try again. On the Mac the sidebar is Inbox, Library and Writing, and Profile is the
+  first tab of Settings (Cmd-,).
 - **Ask bar (native app).** One bar at the foot of every screen: + and the words "Ask about" what
-  is on screen ("Ask about Walden", "Ask about this draft", "Ask" on a list). On iPhone it is the
-  tab bar's bottom accessory, folding away with the tab bar on a scroll down and hiding with it in
-  the immersive reader; on the Mac a glass pill at the foot of the page, which folds to a short pill
-  while the page scrolls on and opens out on a scroll back. The pill opens the
+  is on screen ("Ask about Walden", "Ask about this draft", "Ask" on a list). On iPhone it is a
+  Liquid Glass pill docked just above the tab row, or beside it in a reader so the page keeps one
+  row of chrome at its foot, hiding with it in the immersive reader, in a review and while the
+  keyboard is up; on the Mac a glass pill at the foot of the page, which folds
+  to a short pill while the page scrolls on and opens out on a scroll back. The pill opens the
   composer: the conversation above, then a Surface card with a Hairline border holding what goes
   with the question as Segment chips (the screen, the selection, attached books), the field, +,
   the provider on a Segment capsule and a 32 pt round Send in Ink. On iPhone the composer is a card
@@ -107,7 +116,8 @@ writer picks one.
   its turn says so. The conversation is one, across tabs and launches.
 - **Settings.** Profile, Account and Feeds, the provider, and the Mac's Settings window are grouped
   forms on Ground, each group a Segment card with Hairline separators and its buttons in Ink. On
-  iPhone the card is outlined in Muted. Headers, footers and secondary words are in Muted. Red stays for changes, so
+  iPhone every card, Profile's tiles included, has a crisp 1 pt outline of Muted at 36% (42% on a
+  dark paper), so it reads on every paper. Headers, footers and secondary words are in Muted. Red stays for changes, so
   Sign out, Disconnect and Unfollow are in Ink too.
 - **Key screen.** Provider choice, masked key field, model field.
 - **Cog.** A 32 pt button with the cog icon. Hover opens its menu and leaving closes it; a click pins
@@ -237,7 +247,21 @@ shows its source.
   Select All) are iOS's own. Done draws every block again.
 
 ## Motion
-- One duration, 200 ms, with a quick ease-out (quint), for anything that appears or goes.
+- The native app's motion lives in `InklingMotion`, a handful of curves, each for one kind of
+  change:
+  - **Press**, a 160 ms spring, presses buttons, pills and tabs in on touch-down, so a tap
+    answers in its first frame.
+  - **Snappy**, a 220 ms spring, moves tabs, the segmented thumb, the dock folding and opening,
+    and the Ask composer.
+  - **Bars**, a 200 ms spring, puts the reader's bars away and brings them back.
+  - **Quick**, 180 ms on the quick ease-out (quint), changes badges, notices and counts.
+  - **Wash**, 200 ms on `cubic-bezier(0.36, 0.08, 0.78, 0.42)`, spreads a new paper out from the
+    tone swatches in a radial front. It starts already open and gathers speed as it crosses the
+    page.
+- Springs take over from where a change stands, so a tap mid-motion turns it rather than
+  restarting it.
+- Reduce Motion swaps each of these for a short crossfade (150 ms ease-out, 160 ms for the wash).
+  Nothing slides, scales or spreads.
 - The cog's menu fades in while dropping 6 pt into place, and fades out the same way. It is short
   because the menu is reached for mid-sentence: it should feel instant and still show where it
   came from.
@@ -247,4 +271,5 @@ shows its source.
   they are pressed often. "Next: …" glides the next chapter up, because it is just below. A
   chapter chosen in Contents dips out in 120 ms and comes back in 260 ms on the quick ease-out,
   rising 14 pt from the side it lies on, because scrolling through the pages between would only
-  blur. Reduce Motion keeps the dip's fade and drops the glide and the rise.
+  blur. A new chapter asked for mid-motion takes over at once, from where the page stands.
+  Reduce Motion keeps the dip's fade and drops the glide and the rise.

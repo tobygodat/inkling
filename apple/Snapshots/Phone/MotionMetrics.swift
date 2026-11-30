@@ -2,7 +2,8 @@ import XCTest
 
 /// How smoothly the iPhone app moves, journey by journey: hitches, frame rate and the app's CPU
 /// while the reader scrolls a long book and an article with pictures, the lists scroll, a row
-/// swipes, screens push and pop, sheets open and close, and the reader's own gestures run.
+/// swipes, screens push and pop, sheets open and close, the reader's own gestures run, tabs switch
+/// to and from an open book, and paper tones wash across the page.
 /// XCTest's hitch metrics report nothing on the Simulator, so the hitches come from the app's
 /// `FrameProbe`. `apple/motion.sh` runs it in Release and prints the numbers; `apple/snap.sh`
 /// skips it.
@@ -64,7 +65,7 @@ nonisolated final class MotionMetrics: XCTestCase {
 
     @MainActor func testListsScroll() throws {
         let app = launch()
-        app.tabBars.buttons["Library"].tap()
+        app.otherElements["tab-bar"].buttons["Library"].tap()
         XCTAssertTrue(row(app, "Walden").waitForExistence(timeout: 10))
         measure(metrics: metrics(app), options: options) {
             fling(app, up: true)
@@ -137,6 +138,72 @@ nonisolated final class MotionMetrics: XCTestCase {
             turn += 1
             settle()
         }
+    }
+
+    /// Switching from an open long book on Night to other tabs and straight back to the open
+    /// reader. On Night the bars, the dock and the status bar change with every switch.
+    @MainActor func testTabSwitchToReaderAndBack() throws {
+        let app = launch()
+        let tabs = app.otherElements["tab-bar"]
+        XCTAssertTrue(tabs.waitForExistence(timeout: 10))
+        let inbox = spot(app, tabs.buttons["Inbox"])
+        let library = spot(app, tabs.buttons["Library"])
+        let profile = spot(app, tabs.buttons["Profile"])
+        let frame = open(app, "Pride")
+        let place = app.staticTexts["place"]
+        XCTAssertTrue(place.waitForExistence(timeout: 15))
+        app.buttons["appearance"].tap()
+        let night = app.buttons["tone-night"]
+        XCTAssertTrue(night.waitForExistence(timeout: 5))
+        night.tap()
+        settle()
+        spot(app, CGPoint(x: frame.midX, y: frame.minY + frame.height * 0.15)).tap()
+        settle()
+        let placeBefore = place.label
+        XCTAssertFalse(placeBefore.isEmpty, "Pride and Prejudice reported its reading place")
+        settle()
+        measure(metrics: metrics(app), options: options) {
+            inbox.tap()
+            Thread.sleep(forTimeInterval: 0.45)
+            library.tap()
+            Thread.sleep(forTimeInterval: 0.45)
+            profile.tap()
+            Thread.sleep(forTimeInterval: 0.45)
+            library.tap()
+            settle()
+        }
+        XCTAssertTrue(app.buttons["appearance"].exists, "returning to Library kept the open reader mounted")
+        XCTAssertEqual(place.label, placeBefore, "the open reader stayed at its exact place without remounting")
+        XCTAssertTrue(app.buttons["ask-bar"].label.hasPrefix("Ask about Pride"), "Ask kept the open book's context: \(app.buttons["ask-bar"].label)")
+        assertOpened("Pride")
+    }
+
+    /// Cycling paper tones in the Appearance sheet over an open long book so the accelerating
+    /// paper wash and in-place recolour run back to back.
+    @MainActor func testPaperWash() throws {
+        let app = launch()
+        _ = open(app, "Pride")
+        XCTAssertTrue(app.staticTexts["place"].waitForExistence(timeout: 15))
+        app.buttons["appearance"].tap()
+        let sepiaButton = app.buttons["tone-sepia"]
+        XCTAssertTrue(sepiaButton.waitForExistence(timeout: 5))
+        settle()
+        let sepia = spot(app, sepiaButton)
+        let night = spot(app, app.buttons["tone-night"])
+        let paper = spot(app, app.buttons["tone-paper"])
+        let auto = spot(app, app.buttons["tone-auto"])
+        measure(metrics: metrics(app), options: options) {
+            sepia.tap()
+            Thread.sleep(forTimeInterval: 0.45)
+            night.tap()
+            Thread.sleep(forTimeInterval: 0.45)
+            paper.tap()
+            Thread.sleep(forTimeInterval: 0.45)
+            auto.tap()
+            Thread.sleep(forTimeInterval: 0.45)
+        }
+        XCTAssertTrue(app.buttons["tone-auto"].isSelected, "the wash cycle finished back on Auto paper")
+        assertOpened("Pride")
     }
 
     // MARK: -
@@ -223,7 +290,7 @@ nonisolated final class MotionMetrics: XCTestCase {
     }
 
     @MainActor private func open(_ app: XCUIApplication, _ title: String) -> CGRect {
-        if title == "Pride" || title == "Walden" { app.tabBars.buttons["Library"].tap() }
+        if title == "Pride" || title == "Walden" { app.otherElements["tab-bar"].buttons["Library"].tap() }
         let item = row(app, title)
         XCTAssertTrue(item.waitForExistence(timeout: 10))
         item.tap()

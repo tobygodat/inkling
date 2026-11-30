@@ -40,13 +40,15 @@ struct ItemList<Empty: View, Header: View>: View {
             } else {
                 #if os(macOS)
                 List(selection: $navigator.selection) { rows }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
                 #else
                 List { rows }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
                 #endif
             }
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
         .background(Color(palette.ground))
         #if os(macOS)
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -63,6 +65,7 @@ struct ItemList<Empty: View, Header: View>: View {
         }
         #endif
         #if os(iOS)
+        .contentMargins(.bottom, PhoneTabDock.reservedHeight + 12, for: .scrollContent)
         .refreshable {
             if shelf.account.signedIn {
                 await shelf.account.syncNowAsync()
@@ -82,7 +85,10 @@ struct ItemList<Empty: View, Header: View>: View {
         #endif
         ForEach(groups.filter { !$0.items.isEmpty }, id: \.title) { group in
             if group.title.isEmpty {
-                ForEach(group.items, id: \.id) { row($0) }
+                let firstID = group.items.first?.id
+                ForEach(group.items, id: \.id) { item in
+                    row(item, hideTopSeparator: item.id == firstID)
+                }
             } else {
                 SwiftUI.Section {
                     ForEach(group.items, id: \.id) { row($0) }
@@ -95,7 +101,7 @@ struct ItemList<Empty: View, Header: View>: View {
         }
     }
 
-    private func row(_ item: Item) -> some View {
+    private func row(_ item: Item, hideTopSeparator: Bool = false) -> some View {
         #if os(macOS)
         ItemRow(item: item)
             .tag(item.id)
@@ -110,6 +116,7 @@ struct ItemList<Empty: View, Header: View>: View {
         .navigationLinkIndicatorVisibility(.hidden)
         .listRowBackground(Color(palette.ground))
         .listRowSeparatorTint(Color(palette.hairline))
+        .listRowSeparator(hideTopSeparator ? .hidden : .automatic, edges: .top)
         .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             if item.archived == 0 {

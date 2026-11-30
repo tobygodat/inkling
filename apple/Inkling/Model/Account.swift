@@ -120,7 +120,7 @@ final class Account {
             return nil
         }
         syncing = true
-        shelf.flushPlaces(triggerSync: false)
+        shelf.flushPlacesAsync(triggerSync: false)
         shelf.activeWriter?.saveNow(triggerSync: false)
 
         let client = client
@@ -134,6 +134,8 @@ final class Account {
             if let writer = shelf.activeWriter, writer.saved != .saved || writer.isAsking || writer.isReviewing {
                 heldDocs.append(writer.id)
             }
+            // On the main thread, in the same turn as `heldDocs`, so a keystroke typed meanwhile
+            // is never written over (sync/src/documents.rs).
             let applied = try client.apply(
                 pending: pending,
                 library: shelf.library,

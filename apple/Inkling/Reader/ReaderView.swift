@@ -6,35 +6,97 @@ import SwiftUI
 struct ReaderView: View {
     @Environment(Shelf.self) private var shelf
     @Environment(Navigator.self) private var navigator
-    @Environment(\.colorScheme) private var scheme
+    /// The app's own Light or Dark, which a Night reader's override of its tab never changes, so
+    /// Auto chosen on Night goes straight to the paper it will stay on.
+    @Environment(\.appColorScheme) private var appColorScheme
     @Environment(\.dismiss) private var dismiss
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let item: Item
+    /// The tab the reader was pushed in, which owns its paper, its bars and the Ask bar's place.
+    let slot: TabSlot
     @State private var model: ReaderModel?
     @State private var failed: String?
     @State private var choosing = false
     @State private var listing = false
-    /// The reader's width on iPhone, which a picture is fitted to.
+    /// The reader's width on iPhone, which a picture is fitted to. It starts at the window's, so a
+    /// page the cache holds goes on screen in the push's first frame.
+    #if os(iOS)
+    @State private var width: CGFloat = ReaderView.initialPhoneWidth
+    #else
     @State private var width: CGFloat = 0
+    /// How tall the Ask bar's dock is under the reader, which the foot's fade runs down behind.
+    @State private var dock: CGFloat = 0
+    #endif
     /// The paper the text on screen is drawn on. A new one takes over only with the text redrawn in
     /// it, so the screen never shows the text in one paper on another.
     @State private var drawn: Drawn?
-    /// The page as it was before each change of paper, still washing away.
-    @State private var spreads: [Spread] = []
+    /// The page as it was before the last change of paper, still washing away. Only one: a new
+    /// paper chosen mid-wash snapshots the page with the wash on it and takes over from there.
+    @State private var spread: Spread?
     /// The item as the bridge opened it, kept so a new look redraws it without reading it again.
     @State private var opened: Book?
     /// The look the text on screen was laid out in, but for its paper.
     @State private var measure: Measure?
+    /// The exact setting already drawn in `model`, so tab re-appearances never re-render or flitter.
+    @State private var loadedSetting: Setting?
+    /// The look changed while this reader's tab was hidden, so it catches up without a wash when
+    /// the tab shows again: the page under the wash was never on screen.
+    @State private var behind = false
+    /// The swatch just tapped in Appearance's sheet and its centre in the window, where the wash
+    /// to that paper starts.
+    @State private var washFrom: (tone: Tone, point: CGPoint)?
+    #if os(iOS)
+    /// The paper the bars and the status bar show: `drawn`'s, once its wash has finished.
+    @State private var chrome: Drawn?
+    #endif
+
+    init(item: Item, slot: TabSlot = .section(.inbox)) {
+        self.item = item
+        self.slot = slot
+    }
+
+    init(item: Item, section: Section) {
+        self.init(item: item, slot: .section(section))
+    }
+
+    #if os(iOS)
+    /// Seeds `model` and `drawn` synchronously on frame 0 when the cache already holds `item` in
+    /// the wanted paper, so warm pushes mount `ReaderText` and the full toolbar without a mid-push
+    /// second pass.
+    init(item: Item, shelf: Shelf, scheme: ColorScheme, scale: CGFloat, slot: TabSlot) {
+        self.item = item
+        self.slot = slot
+        let width = Self.initialPhoneWidth
+        _width = State(initialValue: width)
+        let look = shelf.look
+        let palette = Self.palette(look.tone, shelf: shelf, scheme: scheme)
+        if width > 0,
+           let rendered = shelf.cachedRendered(itemId: item.id, width: width, look: look, palette: palette, scale: scale) {
+            let reader = ReaderModel(item: item, rendered: rendered, shelf: shelf, at: nil)
+            _model = State(initialValue: reader)
+            _drawn = State(initialValue: Drawn(tone: look.tone, palette: palette))
+            _opened = State(initialValue: shelf.readerCache.book(for: item.id))
+            _measure = State(initialValue: Self.measure(of: look, width: width, scale: scale))
+            _loadedSetting = State(initialValue: Setting(id: item.id, measure: Self.measure(of: look, width: width, scale: scale), tone: look.tone, dark: palette.isDark))
+        }
+    }
+    #endif
 
     var body: some View {
         let look = shelf.look
-        let wanted = Self.palette(look.tone, shelf: shelf, scheme: scheme)
+        let wanted = Self.palette(look.tone, shelf: shelf, scheme: appColorScheme)
         let palette = drawn?.palette ?? wanted
+        let currentSetting = setting(look: look, palette: wanted)
+        #if os(iOS)
+        let isActive = navigator.isActiveSlot(slot)
+        #else
+        let isActive = true
+        #endif
         ZStack(alignment: .bottom) {
             Color(palette.ground).ignoresSafeArea()
             if let model {
-                ReaderText(model: model, palette: palette, column: CGFloat(look.pageWidth))
+                text(model, palette: palette, column: CGFloat(look.pageWidth), isActive: isActive)
                     .id(ObjectIdentifier(model))
                     #if os(iOS)
                     .ignoresSafeArea()
@@ -50,18 +112,26 @@ struct ReaderView: View {
                     .frame(maxHeight: .infinity)
             }
         }
+        .overlay(alignment: .top) { TopFade(ground: Color(palette.ground)) }
         #if os(iOS)
-        .overlay { EdgeFades(ground: Color(palette.ground), model: model) }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
+            width = $0
+            if $0 > 0 { Self.lastPhoneWidth = $0 }
+        }
+        #else
+        .overlay(alignment: .bottom) { FootFade(ground: Color(palette.ground), dock: dock) }
+        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { dock = $0 }
         #endif
+        .overlay { Loading(model: model, failed: failed != nil, palette: palette) }
         .overlay(alignment: .top) {
             if let model { ProgressLine(model: model, palette: palette) }
         }
         .overlay {
-            ForEach(spreads) { spread in
-                SpreadOverlay(spread: spread, model: model) { spreads.removeAll { $0.id == spread.id } }
+            if let spread {
+                SpreadOverlay(spread: spread, model: model) { if self.spread?.id == spread.id { self.spread = nil } }
+                    .id(spread.id)
+                    .ignoresSafeArea()
             }
-            .ignoresSafeArea()
         }
         #if os(iOS)
         .overlay {
@@ -75,31 +145,54 @@ struct ReaderView: View {
             }
         }
         #endif
-        .animation(reduceMotion ? .easeOut(duration: 0.15) : .smooth(duration: 0.22), value: model.map(ObjectIdentifier.init))
+        .animation(reduceMotion ? InklingMotion.reduced : .snappy(duration: 0.16, extraBounce: 0), value: model.map(ObjectIdentifier.init))
         .environment(\.palette, palette)
         .toolbar {
-            if let model {
-                #if os(iOS)
-                ToolbarItem(placement: .principal) { Place(model: model, palette: palette) }
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if model.chapters > 1 { contentsButton }
-                    appearanceButton
-                    Highlights(model: model)
+            #if os(iOS)
+            // Appearance is there from the push's first frame, so the bar's glass group grows by
+            // the text's own buttons, never comes in whole halfway through the slide.
+            if let model { ToolbarItem(placement: .principal) { Place(model: model, palette: chrome?.palette ?? palette) } }
+            // Contents sits by the back button, so the place has room between the two sides.
+            if let model, model.chapters > 1 {
+                ToolbarItem(placement: .topBarLeading) {
+                    contentsButton.environment(\.palette, chrome?.palette ?? palette)
                 }
-                #else
+            }
+            ToolbarItemGroup(placement: .primaryAction) {
+                Group {
+                    appearanceButton
+                    if let model { Highlights(model: model) }
+                }
+                .environment(\.palette, chrome?.palette ?? palette)
+            }
+            #else
+            if let model {
                 if model.chapters > 1 {
                     ToolbarItem(placement: .primaryAction) {
                         contentsButton
-                            .popover(isPresented: $listing, arrowEdge: .bottom) { ContentsPanel(model: model).frame(height: min(420, 64 + CGFloat(model.chapters) * 44)) }
+                            .foregroundStyle(Color(palette.ink))
+                            .environment(\.colorScheme, palette.isDark ? .dark : .light)
+                            .popover(isPresented: $listing, arrowEdge: .bottom) {
+                                ContentsPanel(model: model)
+                                    .environment(\.palette, palette)
+                                    .preferredColorScheme(palette.isDark ? .dark : .light)
+                                    .frame(height: min(420, 64 + CGFloat(model.chapters) * 44))
+                            }
                     }
                 }
                 ToolbarItem(placement: .primaryAction) {
                     appearanceButton
+                        .foregroundStyle(Color(palette.ink))
+                        .environment(\.colorScheme, palette.isDark ? .dark : .light)
                         .popover(isPresented: $choosing, arrowEdge: .bottom) { AppearancePanel() }
                 }
-                ToolbarItem(placement: .primaryAction) { Highlights(model: model) }
-                #endif
+                ToolbarItem(placement: .primaryAction) {
+                    Highlights(model: model)
+                        .foregroundStyle(Color(palette.ink))
+                        .environment(\.colorScheme, palette.isDark ? .dark : .light)
+                }
             }
+            #endif
         }
         #if os(iOS)
         .modifier(ChromeVisibility(model: model))
@@ -107,46 +200,135 @@ struct ReaderView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .navigationTitle("")
+        .toolbarColorScheme(Self.scheme(of: (chrome ?? drawn)?.tone ?? look.tone, palette: chrome?.palette ?? palette), for: .navigationBar)
         #else
         .navigationTitle(item.title)
         .modifier(Subtitle(model: model))
+        .toolbarColorScheme(Self.scheme(of: drawn?.tone ?? look.tone, palette: palette), for: .windowToolbar)
         #endif
         #if os(iOS)
         .sheet(isPresented: $choosing) {
-            AppearancePanel()
-                .presentationDetents([.height(330)])
-                .presentationBackgroundInteraction(.enabled(upThrough: .height(330)))
+            // The tab's controller already carries the paper's Light or Dark, so the sheet takes it
+            // from there and a change of paper never re-traits the sheet on the wash's first frame.
+            Self.appearanceSheet(palette: palette, pinsScheme: false) {
+                AppearancePanel(choseTone: { washFrom = ($0, $1) })
+            }
         }
+        .onChange(of: choosing) { if !choosing { washFrom = nil } }
         .sheet(isPresented: $listing) {
             if let model {
                 ContentsPanel(model: model)
-                    .presentationDetents([.height(330), .large])
+                    .environment(\.palette, palette)
+                    .preferredColorScheme(palette.isDark ? .dark : .light)
+                    .presentationBackground(Self.sheetBackground(palette))
+                    .presentationDragIndicator(.visible)
+                    .presentationDetents([.height(min(340, max(172, 68 + CGFloat(model.chapters) * 46))), .large])
+                    .tint(Color(palette.ink))
             }
         }
         #endif
-        .task(id: Setting(id: item.id, look: look, dark: wanted.isDark, width: width, scale: displayScale)) { await load(look: look, palette: wanted) }
-        #if os(iOS)
-        .onChange(of: drawn, initial: true) { navigator.readerScheme = Self.scheme(of: drawn?.tone ?? look.tone, palette: palette) }
-        .onChange(of: model?.chromeHidden) { navigator.immersed = model?.chromeHidden == true }
+        #if os(macOS)
+        .onChange(of: palette, initial: true) { navigator.macDetailPalette = palette }
         .onDisappear {
-            navigator.readerScheme = nil
-            navigator.immersed = false
+            // Another item's reader taking this one's place sets its own paper; only a reader
+            // leaving the detail empty clears it.
+            if navigator.selection == nil || navigator.selection == item.id || navigator.section == .writing {
+                navigator.macDetailPalette = nil
+            }
         }
         #endif
-        .onDisappear { shelf.flushPlaces() }
-        .onAppear { if let model { shelf.asker.place = .reading(model) } }
+        .task(id: ActiveSetting(setting: currentSetting, active: isActive)) {
+            await load(setting: currentSetting, look: look, palette: wanted, active: isActive)
+        }
+        #if os(iOS)
+        .onChange(of: drawn, initial: true) {
+            // A new Light or Dark re-traits the tab, the window and the status bar, so it waits
+            // for the wash to finish rather than stalling its first frames. The front reaches the
+            // bars last anyway.
+            if spread == nil { showPaperInChrome() }
+        }
+        .onChange(of: spread == nil) {
+            if spread == nil { showPaperInChrome() }
+        }
+        .onChange(of: model?.chromeHidden) {
+            navigator.setImmersed(model?.chromeHidden == true, for: slot)
+        }
+        .onChange(of: navigator.activeTabSlot) {
+            guard navigator.isActiveSlot(slot), let model else { return }
+            claimAsk(model)
+            showPassage()
+        }
+        .onDisappear {
+            if !navigator.isReading(item.id, in: slot) {
+                navigator.setReaderScheme(nil, for: slot)
+                navigator.setPaperPalette(nil, for: slot)
+                navigator.setImmersed(false, for: slot)
+                navigator.setReading(false, for: slot)
+            }
+        }
+        #endif
+        .onDisappear {
+            // After the pop's slide, so the list it lands on isn't re-diffed halfway through it.
+            Task { [shelf] in
+                try? await Task.sleep(for: .milliseconds(350))
+                shelf.flushPlacesAsync()
+            }
+        }
+        .onAppear {
+            #if os(iOS)
+            // The dock folds to one row once the push has landed, so its glass never lays out
+            // again under the slide.
+            Task { [navigator, slot, id = item.id] in
+                try? await Task.sleep(for: .milliseconds(360))
+                if navigator.isReading(id, in: slot) { navigator.setReading(true, for: slot) }
+            }
+            #endif
+            let shown = model ?? seed(look: look, palette: wanted)
+            guard let shown else { return }
+            if shown.done == nil { wire(shown) }
+            claimAsk(shown)
+            #if os(iOS)
+            let tone = drawn?.tone ?? look.tone
+            let paper = drawn?.palette ?? wanted
+            navigator.setReaderScheme(Self.scheme(of: tone, palette: paper), for: slot)
+            navigator.setPaperPalette(Self.paperOverride(of: tone, palette: paper), for: slot)
+            navigator.setImmersed(shown.chromeHidden, for: slot)
+            #endif
+        }
         .onChange(of: navigator.passage?.passage) { showPassage() }
         #if os(macOS)
         .focusedSceneValue(\.reader, model)
         #endif
     }
 
+    #if os(iOS)
+    private func showPaperInChrome() {
+        let tone = drawn?.tone ?? shelf.look.tone
+        let paper = drawn?.palette ?? Self.palette(shelf.look.tone, shelf: shelf, scheme: appColorScheme)
+        if chrome != drawn { chrome = drawn }
+        navigator.setReaderScheme(Self.scheme(of: tone, palette: paper), for: slot)
+        navigator.setPaperPalette(Self.paperOverride(of: tone, palette: paper), for: slot)
+    }
+    #endif
+
     /// Goes to the passage a citation or a highlight elsewhere asked for, once this item is open.
     private func showPassage() {
+        #if os(iOS)
+        // A reader kept on a hidden tab leaves the passage to the one showing.
+        guard navigator.isActiveSlot(slot) else { return }
+        #endif
         guard let model, let wanted = navigator.passage, wanted.id == item.id else { return }
         navigator.passage = nil
         model.motion = .fade
         model.go(to: wanted.passage)
+    }
+
+    private func text(_ model: ReaderModel, palette: Palette, column: CGFloat, isActive: Bool) -> ReaderText {
+        #if os(iOS)
+        ReaderText(model: model, palette: palette, column: column, isActive: isActive)
+        #else
+        ReaderText(model: model, palette: palette, column: column)
+        #endif
     }
 
     private var contentsButton: some View {
@@ -159,73 +341,132 @@ struct ReaderView: View {
             .accessibilityIdentifier("appearance")
     }
 
-    private func load(look: Look, palette: Palette) async {
+    /// Puts a page the cache already holds on screen in the frame the reader appears in, so a push
+    /// never inserts the text view halfway through its slide. Anything else waits for `load`.
+    private func seed(look: Look, palette: Palette) -> ReaderModel? {
+        #if os(iOS)
+        guard width > 0 else { return nil }
+        guard model == nil,
+              let rendered = shelf.cachedRendered(itemId: item.id, width: width, look: look, palette: palette, scale: displayScale) else {
+            return nil
+        }
+        if opened?.id != item.id { opened = shelf.readerCache.book(for: item.id) }
+        measure = measure(of: look)
+        let reader = reader(for: rendered, at: nil)
+        var still = Transaction()
+        still.disablesAnimations = true
+        withTransaction(still) {
+            drawn = Drawn(tone: look.tone, palette: palette)
+            model = reader
+        }
+        loadedSetting = setting(look: look, palette: palette)
+        return reader
+        #else
+        return nil
+        #endif
+    }
+
+    private func load(setting: Setting, look: Look, palette: Palette, active: Bool) async {
         #if os(iOS)
         guard width > 0 else { return }
         #endif
-        do {
-            let book: Book
-            if let opened, opened.id == item.id {
-                book = opened
-            } else {
-                book = try await shelf.open(item.id)
-                opened = book
-            }
-            #if os(macOS)
-            let scale: CGFloat = 1
-            let lineScale: CGFloat = 1
-            let column = CGFloat(look.pageWidth)
-            let title: CGFloat = 36
-            #else
-            let scale: CGFloat = 19 / 21
-            let lineScale: CGFloat = 1.65 / 1.75
-            let column = min(CGFloat(look.pageWidth), width - 48)
-            let title: CGFloat = 28
-            #endif
-            let set = Typesetting(
-                face: look.face,
-                size: CGFloat(look.textSize) * scale,
-                lineHeight: CGFloat(look.lineSpacing) / 100 * lineScale,
-                titleSize: title * CGFloat(look.textSize) / 21,
-                palette: palette,
-                column: column,
-                scale: displayScale
-            )
-            let byline = item.kind == .article ? [item.author, item.site, item.minutes.map { "\($0) min" }].compactMap(\.self).joined(separator: "  ·  ") : nil
-            let folder = URL(filePath: shelf.library.folder())
-            let rendered = try await Shelf.offMain { Renderer.render(book, set: set, folder: folder, byline: byline) }
-            guard !Task.isCancelled else { return }
-            let old = model
-            var form = look
-            form.tone = .light
-            let measure = Measure(look: form, width: width, scale: displayScale)
-            defer { self.measure = measure }
-            if let old, old.item.id == item.id, measure == self.measure, let before = drawn, before.palette != palette {
-                // Only the paper changed: the text on screen takes the new colours where it stands,
-                // under the page as it was, which then washes away.
-                if let image = old.snapshot?() { spreads.insert(Spread(image: image), at: 0) }
-                var still = Transaction()
-                still.disablesAnimations = true
-                withTransaction(still) {
-                    drawn = Drawn(tone: look.tone, palette: palette)
-                    old.recolour(rendered)
-                }
+        if loadedSetting == setting, let model, model.item.id == item.id {
+            claimAsk(model)
+            showPassage()
+            return
+        }
+        // A page already drawn on a hidden tab waits for the tab to show, so it never snapshots or
+        // recolours off screen.
+        if !active, model != nil {
+            behind = true
+            return
+        }
+        let washes = !behind
+        let nextMeasure = measure(of: look)
+
+        // Only the paper (or tone mapping to the same paper) changed on a page already drawn:
+        // keep the existing model and swap colours in place, with nothing parsed or laid out again.
+        if let old = model, old.item.id == item.id, nextMeasure == self.measure,
+           let before = drawn {
+            if before.palette == palette {
+                drawn = Drawn(tone: look.tone, palette: palette)
+                loadedSetting = setting
+                behind = false
                 return
             }
-            let reader = ReaderModel(item: shelf.item(item.id) ?? item, rendered: rendered, shelf: shelf, at: old?.item.id == item.id ? old?.anchor : nil)
-            reader.done = { [item, shelf, navigator, dismiss] in
-                shelf.setArchived(item, true)
-                #if os(iOS)
-                dismiss()
-                #else
-                navigator.selection = nil
-                #endif
+            let recoloured: Rendered
+            if let cached = shelf.cachedRendered(itemId: item.id, width: width, look: look, palette: palette, scale: displayScale) {
+                recoloured = cached
+            } else {
+                guard let fresh = try? await recolour(old.rendered, from: before.palette, to: palette, look: look) else { return }
+                recoloured = fresh
             }
+            guard !Task.isCancelled else { return }
+            if washes, let snapshot = old.snapshot?() { spread = Spread(snapshot: snapshot, origin: washOrigin(for: look.tone)) }
+            var still = Transaction()
+            still.disablesAnimations = true
+            withTransaction(still) {
+                drawn = Drawn(tone: look.tone, palette: palette)
+                old.recolour(recoloured)
+            }
+            loadedSetting = setting
+            behind = false
+            return
+        }
+
+        do {
+            let rendered: Rendered
+            if let cached = shelf.cachedRendered(itemId: item.id, width: width, look: look, palette: palette, scale: displayScale) {
+                rendered = cached
+                if opened?.id != item.id {
+                    opened = shelf.readerCache.book(for: item.id)
+                }
+            } else if let base = shelf.cachedRenderedLayout(itemId: item.id, width: width, look: look, scale: displayScale) {
+                // Laid out already in another paper: only its colours change, off the main actor.
+                rendered = try await recolour(base.rendered, from: base.palette, to: palette, look: look)
+                if opened?.id != item.id {
+                    opened = shelf.readerCache.book(for: item.id)
+                }
+            } else {
+                let book: Book
+                if let opened, opened.id == item.id {
+                    book = opened
+                } else {
+                    book = try await shelf.open(item.id)
+                    opened = book
+                }
+                #if os(macOS)
+                let scale: CGFloat = 1
+                let lineScale: CGFloat = 1
+                let column = CGFloat(look.pageWidth)
+                let title: CGFloat = 36
+                #else
+                let scale: CGFloat = 19 / 21
+                let lineScale: CGFloat = 1.65 / 1.75
+                let column = min(CGFloat(look.pageWidth), width - 48)
+                let title: CGFloat = 28
+                #endif
+                let set = Typesetting(
+                    face: look.face,
+                    size: CGFloat(look.textSize) * scale,
+                    lineHeight: CGFloat(look.lineSpacing) / 100 * lineScale,
+                    titleSize: title * CGFloat(look.textSize) / 21,
+                    palette: palette,
+                    column: column,
+                    scale: displayScale
+                )
+                let byline = item.kind == .article ? [item.author, item.site, item.minutes.map { "\($0) min" }].compactMap(\.self).joined(separator: "  ·  ") : nil
+                let folder = shelf.libraryFolder
+                rendered = try await Shelf.offMain { Renderer.render(book, set: set, folder: folder, byline: byline) }
+                shelf.storeRendered(rendered, itemId: item.id, width: width, look: look, palette: palette, scale: displayScale)
+            }
+            guard !Task.isCancelled else { return }
+            let old = model
+            self.measure = nextMeasure
+            let reader = reader(for: rendered, at: old?.item.id == item.id ? old?.anchor : nil)
             let now = Drawn(tone: look.tone, palette: palette)
-            if let before = drawn, before.palette != palette, let image = old?.snapshot?() {
-                // The page as it was goes on top before the text under it is redrawn, then washes
-                // away. One still washing stays above it, so a change of mind carries on from there.
-                spreads.insert(Spread(image: image), at: 0)
+            if washes, let before = drawn, before.palette != palette, let snapshot = old?.snapshot?() {
+                spread = Spread(snapshot: snapshot, origin: washOrigin(for: look.tone))
                 var still = Transaction()
                 still.disablesAnimations = true
                 withTransaction(still) {
@@ -236,16 +477,78 @@ struct ReaderView: View {
                 drawn = now
                 model = reader
             }
-            shelf.asker.place = .reading(reader)
+            loadedSetting = setting
+            behind = false
+            claimAsk(reader)
             showPassage()
         } catch {
             failed = Shelf.words(error)
         }
     }
 
-    /// Everything about the look that moves the text: all of it but the paper.
+    /// The text as laid out, in a new paper, recoloured off the main actor and kept for next time.
+    private func recolour(_ source: Rendered, from old: Palette, to new: Palette, look: Look) async throws -> Rendered {
+        let recoloured = try await Shelf.offMain { source.recoloured(from: old, to: new) }
+        shelf.storeRendered(recoloured, itemId: item.id, width: width, look: look, palette: new, scale: displayScale)
+        return recoloured
+    }
+
+    private func setting(look: Look, palette: Palette) -> Setting {
+        Setting(id: item.id, measure: measure(of: look), tone: look.tone, dark: palette.isDark)
+    }
+
+    /// The tapped swatch's centre, once, when it is the paper being washed to.
+    private func washOrigin(for tone: Tone) -> CGPoint? {
+        defer { washFrom = nil }
+        return washFrom?.tone == tone ? washFrom?.point : nil
+    }
+
+    private func measure(of look: Look) -> Measure {
+        Self.measure(of: look, width: width, scale: displayScale)
+    }
+
+    private static func measure(of look: Look, width: CGFloat, scale: CGFloat) -> Measure {
+        Measure(face: look.face, textSize: look.textSize, lineSpacing: look.lineSpacing, pageWidth: look.pageWidth, width: width, scale: scale)
+    }
+
+    /// The model alone, without `done`, so `init` can build it before the view has a `dismiss`.
+    private static func makeModel(item: Item, rendered: Rendered, shelf: Shelf, at anchor: ReaderModel.Anchor?) -> ReaderModel {
+        ReaderModel(item: shelf.item(item.id) ?? item, rendered: rendered, shelf: shelf, at: anchor)
+    }
+
+    private func reader(for rendered: Rendered, at anchor: ReaderModel.Anchor?) -> ReaderModel {
+        let reader = Self.makeModel(item: item, rendered: rendered, shelf: shelf, at: anchor)
+        wire(reader)
+        return reader
+    }
+
+    /// "Done" at the end of the text: archives the item and leaves it.
+    private func wire(_ reader: ReaderModel) {
+        reader.done = { [item, shelf, navigator, dismiss] in
+            shelf.setArchived(item, true)
+            #if os(iOS)
+            dismiss()
+            #else
+            navigator.selection = nil
+            #endif
+        }
+    }
+
+    /// Gives the Ask bar this reader's place, on iPhone only while its tab is the one showing.
+    private func claimAsk(_ reader: ReaderModel) {
+        #if os(iOS)
+        guard navigator.isActiveSlot(slot) else { return }
+        #endif
+        shelf.asker.place = .reading(reader)
+    }
+
+    /// Everything about the look that moves the text. Not the paper, which only recolours it, nor
+    /// the lists' density, which never reaches it.
     private struct Measure: Equatable {
-        let look: Look
+        let face: String
+        let textSize: UInt16
+        let lineSpacing: UInt16
+        let pageWidth: UInt16
         let width: CGFloat
         let scale: CGFloat
     }
@@ -259,10 +562,16 @@ struct ReaderView: View {
     /// width, redraws it at the place.
     private struct Setting: Equatable {
         let id: String
-        let look: Look
+        let measure: Measure
+        let tone: Tone
         let dark: Bool
-        let width: CGFloat
-        let scale: CGFloat
+    }
+
+    /// The setting and whether the reader's tab is showing, so a look chosen while it was hidden
+    /// is drawn the moment it shows.
+    private struct ActiveSetting: Equatable {
+        let setting: Setting
+        let active: Bool
     }
 
     /// The Light or Dark a paper tone asks of the bars around it. Auto asks nothing: its paper
@@ -274,11 +583,61 @@ struct ReaderView: View {
         }
     }
 
+    /// A custom paper's palette for the dock; nil for Auto, which already matches the app chrome
+    /// so opening or leaving a reader in Auto triggers zero dock invalidation.
+    static func paperOverride(of tone: Tone, palette: Palette) -> Palette? {
+        switch tone {
+        case .light, .dark: nil
+        default: palette
+        }
+    }
+
+    #if os(iOS)
+    /// The width the last reader had, so the next one starts at it without walking the scenes.
+    private static var lastPhoneWidth: CGFloat?
+
+    /// The width the reader will have: its window's, since it fills it on iPhone.
+    static var initialPhoneWidth: CGFloat {
+        if let lastPhoneWidth { return lastPhoneWidth }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        return scene?.keyWindow?.bounds.width ?? scene?.screen.bounds.width ?? 393
+    }
+
+    /// The scale the reader will be drawn at, before it has an environment to read it from.
+    static var initialDisplayScale: CGFloat {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        return scene?.screen.scale ?? 3
+    }
+
+    /// A panel's sheet on the paper's raised surface, so on Night's black it still stands apart.
+    static func sheetBackground(_ palette: Palette) -> Color {
+        Color(palette.surface).opacity(palette.isDark ? 0.96 : 0.95)
+    }
+
+    /// Appearance's sheet, the reader's and the writer's: on the paper, leaving the page live above
+    /// it, and scrolling once a large Dynamic Type size outgrows its height. `pinsScheme` gives it
+    /// the paper's Light or Dark where the tab it comes from doesn't already have it.
+    static func appearanceSheet<Content: View>(palette: Palette, pinsScheme: Bool = true, @ViewBuilder content: () -> Content) -> some View {
+        ScrollView { content() }
+            .scrollBounceBehavior(.basedOnSize)
+            .environment(\.palette, palette)
+            .preferredColorScheme(pinsScheme ? (palette.isDark ? .dark : .light) : nil)
+            .presentationDetents([.height(appearanceHeight), .large])
+            .presentationBackground(sheetBackground(palette))
+            .presentationDragIndicator(.visible)
+            .presentationBackgroundInteraction(.enabled(upThrough: .height(appearanceHeight)))
+    }
+
+    static let appearanceHeight: CGFloat = 318
+    #endif
+
     /// Reading's look: Light and Dark follow the system's appearance; a paper tone is its own.
     static func palette(_ tone: Tone, shelf: Shelf, scheme: ColorScheme) -> Palette {
         switch tone {
-        case .light, .dark: Palette(shelf.looks.colors(tone: scheme == .dark ? .dark : .light))
-        default: Palette(shelf.looks.colors(tone: tone))
+        case .light, .dark: shelf.palette(for: scheme == .dark ? .dark : .light)
+        default: shelf.palette(for: tone)
         }
     }
 }
@@ -293,13 +652,24 @@ private struct Place: View {
 
     var body: some View {
         let text = model.placeText
-        Text(text)
-            .font(.inter(13, weight: .medium, relativeTo: .footnote))
-            .monospacedDigit()
-            .foregroundStyle(Color(palette.muted))
-            .contentTransition(reduceMotion ? .identity : .numericText())
-            .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: text)
-            .accessibilityIdentifier("place")
+        // A chapter title too long for the bar gives way to how far through alone.
+        ViewThatFits(in: .horizontal) {
+            Text(text)
+            if let percent = text.components(separatedBy: " · ").last, percent != text {
+                Text(percent)
+            }
+        }
+        .contentTransition(reduceMotion ? .identity : .numericText())
+        .font(.inter(13, weight: .medium, relativeTo: .footnote))
+        .monospacedDigit()
+        .foregroundStyle(Color(palette.muted))
+        .lineLimit(1)
+        .frame(maxWidth: 132)
+        .animation(reduceMotion ? nil : InklingMotion.quick, value: text)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(text)
+        .accessibilityAddTraits(.isStaticText)
+        .accessibilityIdentifier("place")
     }
 }
 
@@ -317,7 +687,7 @@ private struct Subtitle: ViewModifier {
 #if os(iOS)
 extension Animation {
     /// The reader's bars going and coming as it reads on and back.
-    static let bars = Animation.snappy(duration: 0.24, extraBounce: 0)
+    static let bars = InklingMotion.bars
 }
 
 /// Keeps `model.chromeHidden` out of `ReaderView.body` so hiding or showing the bars never
@@ -326,127 +696,334 @@ private struct ChromeVisibility: ViewModifier {
     let model: ReaderModel?
 
     func body(content: Content) -> some View {
-        content.toolbarVisibility(model?.chromeHidden == true ? .hidden : .visible, for: .navigationBar, .tabBar)
+        content.toolbarVisibility(model?.chromeHidden == true ? .hidden : .visible, for: .navigationBar)
     }
 }
 
-/// The text dims into the paper at the edges, so a line never reads through the bars' glass. At
-/// the top the text stops under the progress hairline, where `ColumnTextView` covers it, and the
-/// fade takes the line passing under it over the inset the column keeps above its first line, so
-/// nothing at rest is dimmed. The fade at the bottom goes with the bars.
-private struct EdgeFades: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+#endif
+
+/// The text dims into the paper under the progress hairline, so a line scrolling up dissolves
+/// before it reaches it and is never cut through. On iPhone, an ease-out over 56 pt that is solid
+/// down through the hairline and thins slowly, so a line passing through fades whole rather
+/// than losing its ascenders at one edge; the foot has no fade of its own, the tab dock's scrim is
+/// the one there. On the Mac, a shallower fade against the toolbar, inside the column's 40 pt
+/// inset, so the first line at rest is untouched.
+private struct TopFade: View {
     let ground: Color
-    let model: ReaderModel?
 
     var body: some View {
-        let bottomShown = model?.chromeHidden != true
-        VStack(spacing: 0) {
-            fade(from: .top).frame(height: 26)
-            Spacer(minLength: 0)
-            GeometryReader { space in
-                fade(from: .bottom)
-                    .frame(height: space.safeAreaInsets.bottom + 100)
-                    .frame(maxHeight: .infinity, alignment: .bottom)
-            }
-            .ignoresSafeArea()
-            .opacity(bottomShown ? 1 : 0)
-            .animation(reduceMotion ? .easeOut(duration: 0.15) : .bars, value: bottomShown)
-        }
+        #if os(iOS)
+        LinearGradient(stops: [
+            .init(color: ground, location: 0),
+            .init(color: ground, location: 0.26),
+            .init(color: ground.opacity(0.58), location: 0.5),
+            .init(color: ground.opacity(0.16), location: 0.76),
+            .init(color: ground.opacity(0), location: 1),
+        ], startPoint: .top, endPoint: .bottom)
+        .frame(height: 56)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+        #else
+        LinearGradient(stops: [
+            .init(color: ground, location: 0),
+            .init(color: ground.opacity(0.7), location: 0.3),
+            .init(color: ground.opacity(0.28), location: 0.62),
+            .init(color: ground.opacity(0), location: 1),
+        ], startPoint: .top, endPoint: .bottom)
+        .frame(height: 24)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        #endif
     }
+}
 
-    private func fade(from edge: UnitPoint) -> LinearGradient {
-        let stops: [Gradient.Stop] = edge == .top
-            ? [.init(color: ground, location: 0), .init(color: ground.opacity(0), location: 1)]
-            : [.init(color: ground, location: 0), .init(color: ground, location: 0.5), .init(color: ground.opacity(0), location: 1)]
-        return LinearGradient(stops: stops, startPoint: edge, endPoint: edge == .top ? .bottom : .top)
+#if os(macOS)
+/// The text dims into the paper over 48 pt above the Ask bar, as the writer's does, and the paper
+/// stays solid down behind the dock, so no line runs on beside or under the bar.
+private struct FootFade: View {
+    let ground: Color
+    let dock: CGFloat
+
+    private static let fade: CGFloat = 48
+
+    var body: some View {
+        LinearGradient(stops: [
+            .init(color: ground.opacity(0), location: 0),
+            .init(color: ground, location: Self.fade / (Self.fade + dock)),
+            .init(color: ground, location: 1),
+        ], startPoint: .top, endPoint: .bottom)
+        .frame(height: Self.fade + dock)
+        .padding(.bottom, -dock)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 #endif
 
+/// A quiet spinner in the paper's muted ink while a page is still coming, shown only once it has
+/// taken longer than a glance, so a page the cache holds never flashes one.
+private struct Loading: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let model: ReaderModel?
+    let failed: Bool
+    let palette: Palette
+    @State private var shown = false
+
+    var body: some View {
+        // A text with no chapters is never laid out to a place, so it is never waiting for one.
+        let waiting = !failed && (model.map { !$0.ready && !$0.rendered.chapters.isEmpty } ?? true)
+        ZStack {
+            if shown && waiting {
+                ProgressView()
+                    .tint(Color(palette.muted))
+                    .transition(.opacity)
+            }
+        }
+        .allowsHitTesting(false)
+        .animation(reduceMotion ? InklingMotion.reduced : .easeOut(duration: 0.2), value: shown && waiting)
+        .task(id: waiting) {
+            shown = false
+            guard waiting else { return }
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled else { return }
+            shown = true
+        }
+    }
+}
+
 /// One change of paper: the page as it was, washing away over the text redrawn in the new one.
 private struct Spread: Identifiable {
     let id = UUID()
-    let image: PlatformImage
+    #if os(iOS)
+    let snapshot: UIView
+    #else
+    let snapshot: PlatformImage
     /// The phases and drifts of the front's waves, new each time so no two spreads look alike.
-    let seed = (0..<14).map { _ in Double.random(in: 0...(2 * .pi)) }
+    let seed = (0..<10).map { _ in Double.random(in: 0...(2 * .pi)) }
+    #endif
+    /// Where in the window the paper was chosen, on iPhone the swatch tapped; nil for the default.
+    let origin: CGPoint?
 }
 
+#if os(iOS)
+/// Hosts the GPU snapshot of the old page and washes it away with a CoreAnimation `CAGradientLayer`
+/// radial mask, running entirely on the render server with zero SwiftUI per-frame work.
+private struct WashHost: UIViewRepresentable {
+    let snapshot: UIView
+    let origin: CGPoint
+    let size: CGSize
+    let ready: Bool
+    let reduceMotion: Bool
+    let hurried: Bool
+    let done: () -> Void
+
+    final class Coordinator {
+        var started = false
+        var finished = false
+        var hurried = false
+        let maskLayer = CAGradientLayer()
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView(frame: CGRect(origin: .zero, size: size))
+        container.backgroundColor = .clear
+        container.isUserInteractionEnabled = false
+        snapshot.frame = container.bounds
+        snapshot.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        snapshot.isUserInteractionEnabled = false
+        container.addSubview(snapshot)
+
+        if !reduceMotion {
+            let mask = context.coordinator.maskLayer
+            mask.type = .radial
+            mask.contentsScale = 0.25
+            mask.startPoint = CGPoint(x: 0.5, y: 0.5)
+            mask.endPoint = CGPoint(x: 1.0, y: 1.0)
+            mask.colors = [UIColor.clear.cgColor, UIColor.clear.cgColor, UIColor.black.cgColor]
+            mask.locations = [0.0, 0.10, 0.14]
+            Self.place(mask, origin: origin, in: size)
+            container.layer.mask = mask
+        }
+        return container
+    }
+
+    /// Sizes the mask to reach every corner of the page from `origin`, with no implicit animation.
+    private static func place(_ mask: CAGradientLayer, origin: CGPoint, in size: CGSize) {
+        let corners = [
+            CGPoint(x: 0, y: 0),
+            CGPoint(x: size.width, y: 0),
+            CGPoint(x: 0, y: size.height),
+            CGPoint(x: size.width, y: size.height),
+        ]
+        let reach = max(1, corners.map { hypot($0.x - origin.x, $0.y - origin.y) }.max() ?? 1)
+        let side = reach * 2.2
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mask.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+        mask.position = origin
+        CATransaction.commit()
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        let coord = context.coordinator
+        if hurried && !coord.hurried && !coord.finished {
+            coord.hurried = true
+            UIView.animate(withDuration: 0.12, delay: 0, options: [.curveEaseOut]) {
+                uiView.alpha = 0
+            } completion: { _ in
+                guard !coord.finished else { return }
+                coord.finished = true
+                done()
+            }
+            return
+        }
+        guard ready, !coord.started, !coord.finished else { return }
+        coord.started = true
+        DispatchQueue.main.async {
+            guard !coord.finished, !coord.hurried else { return }
+            if reduceMotion {
+                UIView.animate(withDuration: 0.16, delay: 0, options: [.curveEaseOut]) {
+                    uiView.alpha = 0
+                } completion: { _ in
+                    guard !coord.finished else { return }
+                    coord.finished = true
+                    done()
+                }
+            } else {
+                // The page's size as it stands now, so a first pass laid out at zero never washes
+                // with a mask too small to reach the corners.
+                let live = uiView.bounds.size
+                Self.place(coord.maskLayer, origin: origin, in: live.width > 0 && live.height > 0 ? live : size)
+                CATransaction.begin()
+                CATransaction.setCompletionBlock {
+                    guard !coord.finished else { return }
+                    coord.finished = true
+                    done()
+                }
+                let anim = CABasicAnimation(keyPath: "locations")
+                anim.fromValue = [0.0, 0.10, 0.14] as [NSNumber]
+                anim.toValue = [0.0, 0.96, 1.0] as [NSNumber]
+                anim.duration = 0.2
+                anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.36, 0.08, 0.78, 0.42)
+                anim.fillMode = .forwards
+                anim.isRemovedOnCompletion = false
+                coord.maskLayer.locations = [0.0, 0.96, 1.0]
+                coord.maskLayer.add(anim, forKey: "wash")
+                CATransaction.commit()
+            }
+        }
+    }
+}
+#endif
+
 /// The page in its old paper over the new one, washed away from where the paper was chosen: from
-/// the top of Appearance's panel on iPhone, and from the toolbar on the Mac. Its front is soft
-/// and uneven, like shallow water spreading over a surface, and it takes over a second, so the eye can
-/// follow it. A finger on the text hurries it away, since the page under it is about to move.
-/// Reduce Motion crossfades instead.
+/// the swatch tapped on iPhone, and from the toolbar on the Mac. The new paper shows
+/// on the wash's first frame and its soft front speeds across the page. A finger on the text
+/// hurries it away. Reduce Motion crossfades instead.
 private struct SpreadOverlay: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let spread: Spread
     let model: ReaderModel?
     let done: () -> Void
+    @State private var hurried = false
+    #if os(macOS)
     @State private var progress: CGFloat = 0
     @State private var shown: CGFloat = 1
+    /// Room around the page, so the blur softens only the front and never the page's own edges.
+    private static let margin: CGFloat = 48
+    #endif
 
     var body: some View {
         GeometryReader { space in
-            image
+            #if os(iOS)
+            WashHost(
+                snapshot: spread.snapshot,
+                origin: origin(in: space),
+                size: space.size,
+                ready: model?.ready == true,
+                reduceMotion: reduceMotion,
+                hurried: hurried,
+                done: done
+            )
+            .frame(width: space.size.width, height: space.size.height)
+            #else
+            Image(nsImage: spread.snapshot)
                 .resizable()
                 .frame(width: space.size.width, height: space.size.height)
                 .mask {
-                    // Past the edges, so the blur softens only the front and never darkens the
-                    // page's own edges.
-                    Rectangle()
-                        .padding(-80)
-                        .overlay {
-                            Front(progress: reduceMotion ? 0 : progress, origin: Self.origin(in: space.size), seed: spread.seed)
-                                .fill(.black)
-                                .blendMode(.destinationOut)
-                        }
-                        .compositingGroup()
-                        .blur(radius: 26)
+                    if reduceMotion { Color.black } else { macMask(in: space.size) }
                 }
                 .opacity(shown)
+            #endif
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+        #if os(iOS)
+        .onChange(of: model?.touches) { hurried = true }
+        #else
         // A turn later, so the text recoloured under it in this update doesn't eat the first frames.
         .onAppear { if model?.ready == true { DispatchQueue.main.async { wash() } } }
         .onChange(of: model?.ready) { if model?.ready == true { wash() } }
         .onChange(of: model?.touches) {
-            withAnimation(.easeOut(duration: 0.15)) { shown = 0 } completion: { done() }
+            withAnimation(.easeOut(duration: 0.12)) { shown = 0 } completion: { done() }
         }
+        #endif
+    }
+
+    #if os(macOS)
+    /// The old page that is left, at half size: all of it but the new paper's front.
+    private func macMask(in size: CGSize) -> some View {
+        let margin = Self.margin
+        let origin = Self.origin(in: size)
+        let half = CGSize(width: (size.width + margin * 2) / 2, height: (size.height + margin * 2) / 2)
+        return Front(
+            progress: progress,
+            origin: CGPoint(x: (origin.x + margin) / 2, y: (origin.y + margin) / 2),
+            seed: spread.seed
+        )
+        .fill(.black, style: FillStyle(eoFill: true))
+        .blur(radius: 6)
+        .frame(width: half.width, height: half.height)
+        .drawingGroup()
+        .scaleEffect(2)
+        .frame(width: size.width, height: size.height)
     }
 
     /// Starts once the text under it stands at its place, so it never uncovers a page still being
     /// laid out.
     private func wash() {
         if reduceMotion {
-            withAnimation(.easeOut(duration: 0.3)) { shown = 0 } completion: { done() }
+            withAnimation(.easeOut(duration: 0.16)) { shown = 0 } completion: { done() }
         } else {
-            withAnimation(.timingCurve(0.4, 0.2, 0.3, 1, duration: 1.6)) { progress = 1 } completion: { done() }
+            withAnimation(InklingMotion.wash) { progress = 1 } completion: { done() }
         }
     }
+    #endif
 
-    private var image: Image {
-        #if os(iOS)
-        Image(uiImage: spread.image)
-        #else
-        Image(nsImage: spread.image)
-        #endif
+    #if os(iOS)
+    private func origin(in space: GeometryProxy) -> CGPoint {
+        let size = space.size
+        guard let point = spread.origin else {
+            // Just below the middle of Appearance's top edge, where its sheet meets the page.
+            return CGPoint(x: size.width / 2, y: size.height - ReaderView.appearanceHeight + 16)
+        }
+        let frame = space.frame(in: .global)
+        return CGPoint(x: point.x - frame.minX, y: point.y - frame.minY)
     }
-
+    #else
     private static func origin(in size: CGSize) -> CGPoint {
-        #if os(iOS)
-        CGPoint(x: size.width / 2, y: size.height - 330)
-        #else
         CGPoint(x: size.width - 40, y: -40)
-        #endif
     }
+    #endif
 }
 
-/// How far the new paper has spread: a circle from `origin` whose edge seven slow waves push out
-/// and hold back, so it runs ahead in tongues and lags in bays, and the waves drift as it goes. At
-/// `progress` 1 it has passed every corner, its blur included.
+/// The old page left as the new paper spreads: the whole rect less a circle from `origin` whose
+/// edge five organic waves push out and hold back, filled even-odd. The circle is already open a
+/// seventh of the way to the farthest corner at `progress == 0`, so the wash's first frame shows
+/// the new paper, and at `progress == 1` it has passed every corner, waves and blur included, so
+/// the speeding front leaves the page rather than stopping at its edge.
 private nonisolated struct Front: Shape {
     var progress: CGFloat
     let origin: CGPoint
@@ -458,25 +1035,29 @@ private nonisolated struct Front: Shape {
     }
 
     func path(in rect: CGRect) -> Path {
+        var path = Path(rect)
         let corners = [CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.minY), CGPoint(x: rect.minX, y: rect.maxY), CGPoint(x: rect.maxX, y: rect.maxY)]
         let reach = corners.map { hypot($0.x - origin.x, $0.y - origin.y) }.max() ?? 0
-        let radius = progress * (reach * 1.22 + 60)
-        let points = (0..<96).map { step -> CGPoint in
-            let angle = Double(step) / 96 * 2 * .pi
+        let least = reach * 0.14
+        let most = reach * 1.35 + 28
+        let radius = least + (most - least) * progress
+        let count = 36
+        var points: [CGPoint] = []
+        points.reserveCapacity(count)
+        for step in 0..<count {
+            let angle = Double(step) / Double(count) * 2 * .pi
             var swell = 0.0
-            for wave in 0..<7 {
+            for wave in 0..<5 {
                 let k = Double(wave + 2)
-                swell += sin(k * angle + seed[wave] + Double(progress) * (1.4 + seed[wave + 7])) * 0.085 / k.squareRoot()
+                swell += sin(k * angle + seed[wave] + Double(progress) * (1.6 + seed[wave + 5])) * 0.075 / k.squareRoot()
             }
             let r = radius * (1 + swell)
-            return CGPoint(x: origin.x + r * cos(angle), y: origin.y + r * sin(angle))
+            points.append(CGPoint(x: origin.x + r * cos(angle), y: origin.y + r * sin(angle)))
         }
-        var path = Path()
-        guard radius > 0 else { return path }
         path.move(to: points[0])
-        for i in points.indices {
-            let p0 = points[(i + points.count - 1) % points.count], p1 = points[i]
-            let p2 = points[(i + 1) % points.count], p3 = points[(i + 2) % points.count]
+        for i in 0..<count {
+            let p0 = points[(i + count - 1) % count], p1 = points[i]
+            let p2 = points[(i + 1) % count], p3 = points[(i + 2) % count]
             path.addCurve(to: p2,
                           control1: CGPoint(x: p1.x + (p2.x - p0.x) / 6, y: p1.y + (p2.y - p0.y) / 6),
                           control2: CGPoint(x: p2.x - (p3.x - p1.x) / 6, y: p2.y - (p3.y - p1.y) / 6))

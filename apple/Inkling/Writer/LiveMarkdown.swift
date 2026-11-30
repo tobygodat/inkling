@@ -50,12 +50,19 @@ nonisolated struct WritingStyle: Equatable {
 /// The text storage always holds the exact plain Markdown source. Every construct (headings,
 /// emphasis, strikethrough, inline code, links, blockquotes, lists, fenced code blocks and
 /// thematic breaks) is styled in-place with Inkling's typography and palette while keeping syntax
-/// marks quieter than the prose.
+/// marks quieter than the prose. With `hidesSyntax`, a line the caret isn't on hides its marks and
+/// shows only what they draw.
 ///
 /// On ordinary keystrokes only the edited line(s) are re-styled, so typing in a 5,000-word draft
 /// touches one paragraph instead of the whole document.
 final class LiveMarkdownStyler {
     private(set) var style: WritingStyle
+    /// Hides the syntax of every line but the caret's (DESIGN.md, The live page).
+    var hidesSyntax = false
+    /// The selection whose lines show their syntax, nil while the page has no caret.
+    private var revealed: NSRange?
+    /// Whether the line being styled hides its syntax.
+    private var hidingLine = false
 
     // Precomputed fonts and colours so styling a line allocates almost nothing.
     private var bodyFont: PlatformFont
@@ -67,6 +74,7 @@ final class LiveMarkdownStyler {
     private var headingFonts: [PlatformFont] = []
     private var headingMarkFonts: [PlatformFont] = []
     private var urlFont: PlatformFont
+    private let hiddenFont = PlatformFont.systemFont(ofSize: 0.01)
     private var markColor: PlatformColor
     private var quoteColor: PlatformColor
     private var linkUnderlineColor: PlatformColor
@@ -110,6 +118,24 @@ final class LiveMarkdownStyler {
         style = newStyle
         rebuildCache()
         restyleAll(storage)
+    }
+
+    /// Shows the syntax of the lines `selection` touches and hides it on the rest; nil hides it on
+    /// every line. Restyles only the lines that change.
+    func reveal(_ selection: NSRange?, storage: NSTextStorage) {
+        guard hidesSyntax else { return }
+        let string = storage.string as NSString
+        let lines = { (range: NSRange?) -> NSRange? in
+            guard let range, string.length > 0 else { return nil }
+            let location = min(range.location, string.length - 1)
+            return string.lineRange(for: NSRange(location: location, length: min(range.length, string.length - location)))
+        }
+        let before = lines(revealed), after = lines(selection)
+        revealed = selection
+        guard before != after else { return }
+        for range in [before, after].compactMap({ $0 }) {
+            restyleEdited(storage, editedRange: range)
+        }
     }
 
     /// Default typing attributes for plain body text.
@@ -261,6 +287,7 @@ final class LiveMarkdownStyler {
     // MARK: - Block Styling
 
     private func styleNonCodeLine(lineRange: NSRange, contentRange: NSRange, isFirst: Bool, storage: NSTextStorage, string: NSString) {
+        hidingLine = hidesSyntax && !(revealed.map { $0.location <= NSMaxRange(contentRange) && NSMaxRange($0) >= lineRange.location } ?? false)
         if contentRange.length == 0 {
             storage.setAttributes(baseAttributes(font: bodyFont, color: style.palette.ink, paragraph: blankParagraph), range: lineRange)
             return
@@ -277,8 +304,7 @@ final class LiveMarkdownStyler {
             else if level == 2 { base[.kern] = -0.012 * style.size * 1.40 }
             storage.setAttributes(base, range: lineRange)
 
-            let markRange = NSRange(location: contentRange.location, length: heading.prefixLen)
-            storage.addAttributes([.font: mFont, .foregroundColor: markColor], range: markRange)
+            mark(NSRange(location: contentRange.location, length: heading.prefixLen), font: mFont, storage: storage)
 
             let textStart = contentRange.location + heading.prefixLen
             let textLen = NSMaxRange(contentRange) - textStart
@@ -308,8 +334,7 @@ final class LiveMarkdownStyler {
             var attrs = baseAttributes(font: italicFont, color: quoteColor, paragraph: quoteParagraph)
             attrs[.inklingBlock] = BlockDecoration.blockquote
             storage.setAttributes(attrs, range: lineRange)
-            let markRange = NSRange(location: contentRange.location, length: quotePrefix)
-            storage.addAttributes([.font: bodyFont, .foregroundColor: markColor], range: markRange)
+            mark(NSRange(location: contentRange.location, length: quotePrefix), font: bodyFont, storage: storage)
             let textStart = contentRange.location + quotePrefix
             let textLen = NSMaxRange(contentRange) - textStart
             if textLen > 0 {
@@ -408,7 +433,7 @@ final class LiveMarkdownStyler {
             if ch == 0x5C /* \ */ && i + 1 < end {
                 let next = string.character(at: i + 1)
                 if isAsciiPunctuation(next) {
-                    storage.addAttribute(.foregroundColor, value: markColor, range: NSRange(location: i, length: 1))
+                    mark(NSRange(location: i, length: 1), storage: storage)
                     i += 2
                     continue
                 }
@@ -425,8 +450,8 @@ final class LiveMarkdownStyler {
                         .backgroundColor: style.palette.segment,
                         .foregroundColor: context.baseColor,
                     ], range: full)
-                    storage.addAttribute(.foregroundColor, value: markColor, range: NSRange(location: i, length: ticks))
-                    storage.addAttribute(.foregroundColor, value: markColor, range: NSRange(location: close, length: ticks))
+                    mark(NSRange(location: i, length: ticks), storage: storage)
+                    mark(NSRange(location: close, length: ticks), storage: storage)
                     i = close + ticks
                     continue
                 }
@@ -438,7 +463,7 @@ final class LiveMarkdownStyler {
             if ch == 0x5B /* [ */ {
                 if let link = parseLink(in: string, from: i, end: end) {
                     // Opening `[`
-                    storage.addAttribute(.foregroundColor, value: markColor, range: NSRange(location: i, length: 1))
+                    mark(NSRange(location: i, length: 1), storage: storage)
                     // Link label in Link colour, subtly underlined
                     if link.labelRange.length > 0 {
                         storage.addAttributes([
@@ -448,10 +473,7 @@ final class LiveMarkdownStyler {
                         ], range: link.labelRange)
                     }
                     // Closing `]` and `(url)` in quiet muted style
-                    storage.addAttributes([
-                        .foregroundColor: markColor,
-                        .font: urlFont,
-                    ], range: link.tailRange)
+                    mark(link.tailRange, font: urlFont, storage: storage)
                     i = NSMaxRange(link.tailRange)
                     continue
                 }
@@ -460,7 +482,7 @@ final class LiveMarkdownStyler {
             // Strikethrough: ~~text~~
             if ch == 0x7E /* ~ */ && i + 1 < end && string.character(at: i + 1) == 0x7E {
                 if let close = findPair(in: string, char: 0x7E, from: i + 2, end: end) {
-                    storage.addAttribute(.foregroundColor, value: markColor, range: NSRange(location: i, length: 2))
+                    mark(NSRange(location: i, length: 2), storage: storage)
                     let inner = NSRange(location: i + 2, length: close - (i + 2))
                     if inner.length > 0 {
                         storage.addAttributes([
@@ -468,7 +490,7 @@ final class LiveMarkdownStyler {
                             .foregroundColor: style.palette.muted,
                         ], range: inner)
                     }
-                    storage.addAttribute(.foregroundColor, value: markColor, range: NSRange(location: close, length: 2))
+                    mark(NSRange(location: close, length: 2), storage: storage)
                     i = close + 2
                     continue
                 }
@@ -486,9 +508,9 @@ final class LiveMarkdownStyler {
                 if run == 3, let close = findDelimiterRun(in: string, char: ch, count: 3, from: i + 3, end: end) {
                     let inner = NSRange(location: i + 3, length: close - (i + 3))
                     if inner.length > 0 {
-                        storage.addAttribute(.foregroundColor, value: markColor, range: NSRange(location: i, length: 3))
+                        mark(NSRange(location: i, length: 3), storage: storage)
                         storage.addAttribute(.font, value: context.boldItalicFont, range: inner)
-                        storage.addAttribute(.foregroundColor, value: markColor, range: NSRange(location: close, length: 3))
+                        mark(NSRange(location: close, length: 3), storage: storage)
                         i = close + 3
                         continue
                     }
@@ -496,7 +518,7 @@ final class LiveMarkdownStyler {
                 if run >= 2, let close = findDelimiterRun(in: string, char: ch, count: 2, from: i + 2, end: end) {
                     let inner = NSRange(location: i + 2, length: close - (i + 2))
                     if inner.length > 0 {
-                        storage.addAttribute(.foregroundColor, value: markColor, range: NSRange(location: i, length: 2))
+                        mark(NSRange(location: i, length: 2), storage: storage)
                         storage.addAttribute(.font, value: context.boldFont, range: inner)
                         let nested = InlineContext(
                             baseFont: context.boldFont,
@@ -506,7 +528,7 @@ final class LiveMarkdownStyler {
                             baseColor: context.baseColor
                         )
                         styleInlines(in: string, range: inner, context: nested, storage: storage)
-                        storage.addAttribute(.foregroundColor, value: markColor, range: NSRange(location: close, length: 2))
+                        mark(NSRange(location: close, length: 2), storage: storage)
                         i = close + 2
                         continue
                     }
@@ -514,9 +536,9 @@ final class LiveMarkdownStyler {
                 if run == 1, let close = findSingleDelimiter(in: string, char: ch, from: i + 1, end: end) {
                     let inner = NSRange(location: i + 1, length: close - (i + 1))
                     if inner.length > 0 {
-                        storage.addAttribute(.foregroundColor, value: markColor, range: NSRange(location: i, length: 1))
+                        mark(NSRange(location: i, length: 1), storage: storage)
                         storage.addAttribute(.font, value: context.italicFont, range: inner)
-                        storage.addAttribute(.foregroundColor, value: markColor, range: NSRange(location: close, length: 1))
+                        mark(NSRange(location: close, length: 1), storage: storage)
                         i = close + 1
                         continue
                     }
@@ -525,6 +547,17 @@ final class LiveMarkdownStyler {
 
             i += 1
         }
+    }
+
+    /// A syntax mark: quiet beside the prose, or hidden on a line the caret isn't on.
+    private func mark(_ range: NSRange, font: PlatformFont? = nil, storage: NSTextStorage) {
+        guard range.length > 0 else { return }
+        if hidingLine {
+            storage.addAttributes([.font: hiddenFont, .foregroundColor: PlatformColor.clear, .kern: 0], range: range)
+            return
+        }
+        storage.addAttribute(.foregroundColor, value: markColor, range: range)
+        if let font { storage.addAttribute(.font, value: font, range: range) }
     }
 
     // MARK: - Lightweight UTF-16 Parsers

@@ -1,6 +1,9 @@
 import ImageIO
 import InklingCore
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// One item as a card, in Compact (tight two-line default) or Comfortable density: its title in
 /// the reading face, the site/author/blog name next to the reading length, progress, and a cover
@@ -12,7 +15,7 @@ struct ItemRow: View {
     let item: Item
 
     var body: some View {
-        let compact = shelf.look.density == .compact
+        let compact = shelf.density == .compact
         HStack(alignment: compact ? .center : .top, spacing: 14) {
             VStack(alignment: .leading, spacing: 0) {
                 Text(item.title)
@@ -42,69 +45,18 @@ struct ItemRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            cover(compact: compact)
+            ItemCover(
+                isArticle: item.kind == .article,
+                picturePath: item.picture,
+                iconPath: item.icon,
+                coverPath: item.cover,
+                letter: initial(of: item.kind == .article ? (source ?? item.title) : item.title),
+                compact: compact
+            )
         }
         .padding(.vertical, compact ? 10 : 14)
         .contentShape(.rect)
         .accessibilityElement(children: .combine)
-    }
-
-    /// Always renders a cover: lead image, site icon, book cover, or a quiet serif monogram tile.
-    @ViewBuilder private func cover(compact: Bool) -> some View {
-        if item.kind == .article {
-            let side: CGFloat = compact ? 44 : 68
-            let radius: CGFloat = compact ? 8 : 10
-            if let path = item.picture, let image = Thumbnails.image(path) {
-                image
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: side, height: side)
-                    .clipShape(.rect(cornerRadius: radius))
-                    .overlay { RoundedRectangle(cornerRadius: radius).strokeBorder(Color(palette.hairline), lineWidth: 0.5) }
-            } else if let path = item.icon, let image = Thumbnails.image(path) {
-                let inset: CGFloat = compact ? 26 : 36
-                ZStack {
-                    RoundedRectangle(cornerRadius: radius, style: .continuous)
-                        .fill(Color(palette.segment))
-                    image
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: inset, height: inset)
-                        .clipShape(.rect(cornerRadius: compact ? 5 : 7))
-                }
-                .frame(width: side, height: side)
-                .overlay { RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Color(palette.hairline), lineWidth: 0.5) }
-            } else {
-                placeholder(width: side, height: side, radius: radius, letter: initial(of: source ?? item.title), fontSize: compact ? 18 : 24)
-            }
-        } else {
-            let width: CGFloat = compact ? 34 : 48
-            let height: CGFloat = compact ? 46 : 68
-            let radius: CGFloat = 4
-            if let path = item.cover, let image = Thumbnails.image(path) {
-                image
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: width, height: height)
-                    .clipShape(.rect(cornerRadius: radius))
-                    .overlay { RoundedRectangle(cornerRadius: radius).strokeBorder(Color(palette.hairline), lineWidth: 0.5) }
-                    .shadow(color: .black.opacity(0.1), radius: 2, y: 1)
-            } else {
-                placeholder(width: width, height: height, radius: radius, letter: initial(of: item.title), fontSize: compact ? 16 : 22)
-            }
-        }
-    }
-
-    private func placeholder(width: CGFloat, height: CGFloat, radius: CGFloat, letter: String, fontSize: CGFloat) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .fill(Color(palette.segment))
-            Text(letter)
-                .font(.serif(fontSize, weight: .semibold, relativeTo: .headline))
-                .foregroundStyle(Color(palette.muted))
-        }
-        .frame(width: width, height: height)
-        .overlay { RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Color(palette.hairline), lineWidth: 0.5) }
     }
 
     private func initial(of text: String) -> String {
@@ -174,34 +126,256 @@ private struct Progress: View {
     }
 }
 
-/// Pictures for the rows, decoded once at the size a row draws them, off the full-size files.
-/// `warm` decodes them off the main thread as the library loads, so a row coming into a scrolling
-/// list finds its picture ready.
-enum Thumbnails {
-    private static var cache: [String: Image] = [:]
+/// Always renders a cover: lead image, site icon, book cover, or a quiet serif monogram tile.
+/// Observes only its own `ThumbnailSlot`(s) so decoding one row's image never invalidates any
+/// other row, and triggers missing decodes from `.task(id:)` rather than inside `body`.
+private struct ItemCover: View {
+    @Environment(\.palette) private var palette
+    let isArticle: Bool
+    let picturePath: String?
+    let iconPath: String?
+    let coverPath: String?
+    let letter: String
+    let compact: Bool
 
-    static func image(_ path: String) -> Image? {
-        if let image = cache[path] { return image }
-        guard let thumbnail = decode(path) else { return nil }
-        let image = Image(decorative: thumbnail, scale: 1)
-        cache[path] = image
-        return image
+    var body: some View {
+        if isArticle {
+            articleCover
+        } else {
+            bookCover
+        }
     }
 
-    static func warm(_ paths: [String]) {
-        let missing = paths.filter { cache[$0] == nil }
-        guard !missing.isEmpty else { return }
-        Task {
-            let decoded = await Task.detached(priority: .utility) {
-                missing.compactMap { path in decode(path).map { (path, $0) } }
-            }.value
-            for (path, thumbnail) in decoded where cache[path] == nil {
-                cache[path] = Image(decorative: thumbnail, scale: 1)
+    @ViewBuilder private var articleCover: some View {
+        let side: CGFloat = compact ? 44 : 68
+        let radius: CGFloat = compact ? 8 : 10
+        let pictureSlot = picturePath.map(ThumbnailStore.shared.slot(for:))
+        let iconSlot = iconPath.map(ThumbnailStore.shared.slot(for:))
+        Group {
+            if case .loaded(let image) = pictureSlot?.state {
+                image
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: side, height: side)
+                    .clipShape(.rect(cornerRadius: radius))
+                    .overlay { RoundedRectangle(cornerRadius: radius).strokeBorder(Color(palette.hairline), lineWidth: 0.5) }
+            } else if case .loaded(let image) = iconSlot?.state {
+                let inset: CGFloat = compact ? 26 : 36
+                ZStack {
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .fill(Color(palette.segment))
+                    image
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: inset, height: inset)
+                        .clipShape(.rect(cornerRadius: compact ? 5 : 7))
+                }
+                .frame(width: side, height: side)
+                .overlay { RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Color(palette.hairline), lineWidth: 0.5) }
+            } else {
+                placeholder(width: side, height: side, radius: radius, fontSize: compact ? 18 : 24)
+            }
+        }
+        .task(id: pictureSlot?.needsLoad == true ? picturePath : nil) {
+            if let picturePath, pictureSlot?.needsLoad == true {
+                await ThumbnailStore.shared.loadIfNeeded(picturePath)
+            }
+        }
+        .task(id: iconSlot?.needsLoad == true ? iconPath : nil) {
+            if let iconPath, iconSlot?.needsLoad == true {
+                await ThumbnailStore.shared.loadIfNeeded(iconPath)
             }
         }
     }
 
-    nonisolated private static func decode(_ path: String) -> CGImage? {
+    @ViewBuilder private var bookCover: some View {
+        let width: CGFloat = compact ? 34 : 48
+        let height: CGFloat = compact ? 46 : 68
+        let radius: CGFloat = 4
+        let coverSlot = coverPath.map(ThumbnailStore.shared.slot(for:))
+        Group {
+            if case .loaded(let image) = coverSlot?.state {
+                image
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: width, height: height)
+                    .clipShape(.rect(cornerRadius: radius))
+                    .overlay { RoundedRectangle(cornerRadius: radius).strokeBorder(Color(palette.hairline), lineWidth: 0.5) }
+                    .shadow(color: .black.opacity(0.1), radius: 2, y: 1)
+            } else {
+                placeholder(width: width, height: height, radius: radius, fontSize: compact ? 16 : 22)
+            }
+        }
+        .task(id: coverSlot?.needsLoad == true ? coverPath : nil) {
+            if let coverPath, coverSlot?.needsLoad == true {
+                await ThumbnailStore.shared.loadIfNeeded(coverPath)
+            }
+        }
+    }
+
+    private func placeholder(width: CGFloat, height: CGFloat, radius: CGFloat, fontSize: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return ZStack {
+            shape.fill(palette.isDark ? Color.white.opacity(0.09) : Color(palette.segment))
+            Text(letter)
+                .font(.serif(fontSize, weight: .semibold, relativeTo: .headline))
+                .foregroundStyle(Color(palette.ink))
+        }
+        .frame(width: width, height: height)
+        .overlay {
+            shape.strokeBorder(
+                palette.isDark ? Color.white.opacity(0.14) : Color(palette.hairline),
+                lineWidth: 0.5
+            )
+        }
+    }
+}
+
+/// Per-path observable state so each row tracks only its own decoded thumbnail (or negative miss).
+@Observable
+final class ThumbnailSlot {
+    enum State {
+        case loading
+        case loaded(Image)
+        case missing
+    }
+
+    var state: State = .loading
+
+    var needsLoad: Bool {
+        if case .loading = state { true } else { false }
+    }
+}
+
+/// Pictures for the rows, decoded once at the size a row draws them, off the full-size files.
+/// `ThumbnailStore` itself is non-observable; each path owns an independent `ThumbnailSlot`, so
+/// decoding thumbnail A invalidates only the row displaying A, and failed/missing files are cached
+/// as `.missing` without ever re-decoding. Decoded images are bounded by an LRU cap and purged
+/// on iOS memory warnings so large libraries never grow memory unboundedly.
+final class ThumbnailStore {
+    static let shared = ThumbnailStore()
+    private let maxLoaded = 150
+    private var slots: [String: ThumbnailSlot] = [:]
+    private var loadedOrder: [String] = []
+    private var inflight: Set<String> = []
+    #if os(iOS)
+    private var memoryWarningObserver: (any NSObjectProtocol)?
+    #endif
+
+    private init() {
+        #if os(iOS)
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.clearCache()
+            }
+        }
+        #endif
+    }
+
+    func slot(for path: String) -> ThumbnailSlot {
+        if let existing = slots[path] {
+            if case .loaded = existing.state {
+                touchLoaded(path)
+            }
+            return existing
+        }
+        let slot = ThumbnailSlot()
+        slots[path] = slot
+        return slot
+    }
+
+    func warm(_ paths: [String]) {
+        var seen = Set<String>()
+        var pending: [String] = []
+        for path in paths {
+            guard pending.count < maxLoaded else { break }
+            guard seen.insert(path).inserted, !inflight.contains(path) else { continue }
+            if let existing = slots[path] {
+                if case .loading = existing.state {
+                    pending.append(path)
+                }
+            } else {
+                slots[path] = ThumbnailSlot()
+                pending.append(path)
+            }
+        }
+        guard !pending.isEmpty else { return }
+        for path in pending { inflight.insert(path) }
+        Task.detached(priority: .utility) {
+            for path in pending {
+                let cgImage = Thumbnails.decode(path)
+                await MainActor.run {
+                    ThumbnailStore.shared.finish(path: path, cgImage: cgImage)
+                }
+            }
+        }
+    }
+
+    func loadIfNeeded(_ path: String) async {
+        let slot = slot(for: path)
+        guard case .loading = slot.state, !inflight.contains(path) else { return }
+        inflight.insert(path)
+        defer { inflight.remove(path) }
+        let cgImage = await Task.detached(priority: .utility) {
+            Thumbnails.decode(path)
+        }.value
+        finish(path: path, cgImage: cgImage)
+    }
+
+    func clearCache() {
+        for slot in slots.values {
+            if case .loaded = slot.state {
+                slot.state = .loading
+            }
+        }
+        slots = slots.filter { inflight.contains($0.key) }
+        loadedOrder.removeAll()
+    }
+
+    private func finish(path: String, cgImage: CGImage?) {
+        inflight.remove(path)
+        let slot = slot(for: path)
+        guard case .loading = slot.state else { return }
+        if let cgImage {
+            slot.state = .loaded(Image(decorative: cgImage, scale: 1))
+            touchLoaded(path)
+            evictIfNeeded()
+        } else {
+            slot.state = .missing
+        }
+    }
+
+    private func touchLoaded(_ path: String) {
+        if loadedOrder.last == path { return }
+        if let index = loadedOrder.firstIndex(of: path) {
+            loadedOrder.remove(at: index)
+        }
+        loadedOrder.append(path)
+    }
+
+    private func evictIfNeeded() {
+        while loadedOrder.count > maxLoaded {
+            let oldest = loadedOrder.removeFirst()
+            if let slot = slots[oldest] {
+                slot.state = .loading
+                if !inflight.contains(oldest) {
+                    slots.removeValue(forKey: oldest)
+                }
+            }
+        }
+    }
+}
+
+enum Thumbnails {
+    static func warm(_ paths: [String]) {
+        ThumbnailStore.shared.warm(paths)
+    }
+
+    nonisolated static func decode(_ path: String) -> CGImage? {
         let options = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceShouldCacheImmediately: true, kCGImageSourceThumbnailMaxPixelSize: 300] as CFDictionary
         guard let source = CGImageSourceCreateWithURL(URL(filePath: path) as CFURL, nil) else { return nil }
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options)

@@ -6,8 +6,9 @@ import SwiftUI
 struct WritingView: View {
     @Environment(Shelf.self) private var shelf
     @Environment(Navigator.self) private var navigator
-    @Environment(\.colorScheme) private var scheme
+    @Environment(\.appColorScheme) private var scheme
     @Environment(\.scenePhase) private var phase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let documentId: String
     @State private var model: WritingModel?
@@ -40,7 +41,7 @@ struct WritingView: View {
                 VStack(spacing: 0) {
                     if let snapshot = model.snapshot, model.isAsking || model.isReviewing {
                         VersionBar(model: model, snapshot: snapshot, palette: palette, column: column)
-                            .transition(.move(edge: .top).combined(with: .opacity))
+                            .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                     }
 
                     ZStack(alignment: .bottom) {
@@ -62,19 +63,21 @@ struct WritingView: View {
                             #endif
                         }
 
+                        #if os(macOS)
                         LinearGradient(
                             colors: [Color(palette.ground).opacity(0), Color(palette.ground)],
                             startPoint: .top,
                             endPoint: .bottom
                         )
-                        .frame(height: 22)
+                        .frame(height: 48)
                         .allowsHitTesting(false)
+                        #endif
                     }
 
                     #if os(iOS)
                     if case .reviewing(_, let segments) = model.snapshot?.state {
                         PhoneReviewSheet(model: model, segments: segments, palette: palette)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                     }
                     #endif
 
@@ -82,23 +85,66 @@ struct WritingView: View {
                         Notice(words: notice, missingKey: model.missingKeyProvider != nil, palette: palette, column: column) {
                             shelf.asker.choosingProvider = true
                         }
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                     }
                 }
             }
         }
-        .animation(.easeOut(duration: 0.2), value: model?.isReviewing)
-        .animation(.easeOut(duration: 0.2), value: model?.isAsking)
+        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: model?.isReviewing)
+        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: model?.isAsking)
         .environment(\.palette, palette)
         #if os(iOS)
+        .overlay {
+            if showingAppearance {
+                Color.clear
+                    .contentShape(.rect)
+                    .ignoresSafeArea()
+                    .onTapGesture { showingAppearance = false }
+            }
+        }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewWidth = $0 }
         .navigationBarTitleDisplayMode(.inline)
         .navigationTitle("")
-        .onChange(of: look.tone, initial: true) { navigator.readerScheme = Self.scheme(of: look.tone, palette: palette) }
-        .onDisappear { navigator.readerScheme = nil }
+        .toolbarColorScheme(ReaderView.scheme(of: look.tone, palette: palette), for: .navigationBar)
+        .onChange(of: look.tone, initial: true) {
+            navigator.setReaderScheme(ReaderView.scheme(of: look.tone, palette: palette), for: .writing)
+            navigator.setPaperPalette(ReaderView.paperOverride(of: look.tone, palette: palette), for: .writing)
+        }
+        .onChange(of: palette) {
+            navigator.setReaderScheme(ReaderView.scheme(of: look.tone, palette: palette), for: .writing)
+            navigator.setPaperPalette(ReaderView.paperOverride(of: look.tone, palette: palette), for: .writing)
+        }
+        .onChange(of: model?.isReviewing, initial: true) { navigator.setReviewing(model?.isReviewing == true, for: .writing) }
+        .onChange(of: editorFocused, initial: true) { navigator.editingText = editorFocused }
+        .onChange(of: navigator.activeTabSlot) {
+            if navigator.isActiveSlot(.section(.writing)), let model {
+                shelf.asker.place = .writing(model)
+            } else {
+                model?.saveNow()
+                editorFocused = false
+            }
+        }
+        .onDisappear {
+            if !navigator.writingPath.contains(DocumentRoute(id: documentId)) {
+                navigator.setReaderScheme(nil, for: .writing)
+                navigator.setPaperPalette(nil, for: .writing)
+                navigator.setReviewing(false, for: .writing)
+                navigator.editingText = false
+            }
+        }
         #else
         .navigationTitle(model?.title ?? "Writing")
         .navigationSubtitle(subtitle)
+        .onChange(of: palette, initial: true) {
+            navigator.macDetailPalette = palette
+        }
+        .onDisappear {
+            if (navigator.section == .writing && navigator.document == nil)
+                || (navigator.section != .writing && navigator.selection == nil)
+            {
+                navigator.macDetailPalette = nil
+            }
+        }
         #endif
         .toolbar {
             #if os(iOS)
@@ -133,26 +179,44 @@ struct WritingView: View {
         }
         #if os(iOS)
         .sheet(isPresented: $showingAppearance) {
-            AppearancePanel(target: .writing)
-                .presentationDetents([.height(330)])
+            ReaderView.appearanceSheet(palette: palette) {
+                AppearancePanel(target: .writing)
+            }
         }
         #endif
         .task(id: documentId) {
             if let existing = model, existing.id == documentId {
                 shelf.activeWriter = existing
+                #if os(iOS)
+                if navigator.isActiveSlot(.section(.writing)) { shelf.asker.place = .writing(existing) }
+                #else
                 shelf.asker.place = .writing(existing)
+                #endif
                 return
             }
             model?.saveNow()
-            let loaded = shelf.readDocument(documentId)
-            shelf.setLastOpenDocument(documentId)
-            let created = WritingModel(id: documentId, text: loaded, shelf: shelf)
+            let documents = shelf.documents
+            let id = documentId
+            let loaded = (try? await Shelf.offMain { (try? documents.read(id: id)) ?? "" }) ?? ""
+            guard !Task.isCancelled else { return }
+            shelf.setLastOpenDocument(id)
+            let created = WritingModel(id: id, text: loaded, shelf: shelf)
             model = created
             shelf.activeWriter = created
+            #if os(iOS)
+            if navigator.isActiveSlot(.section(.writing)) { shelf.asker.place = .writing(created) }
+            #else
             shelf.asker.place = .writing(created)
+            #endif
         }
         .onAppear {
-            if let model { shelf.asker.place = .writing(model) }
+            if let model {
+                #if os(iOS)
+                if navigator.isActiveSlot(.section(.writing)) { shelf.asker.place = .writing(model) }
+                #else
+                shelf.asker.place = .writing(model)
+                #endif
+            }
         }
         .onChange(of: phase) {
             if phase != .active { model?.saveNow() }
@@ -177,15 +241,8 @@ struct WritingView: View {
 
     static func palette(_ tone: Tone, shelf: Shelf, scheme: ColorScheme) -> Palette {
         switch tone {
-        case .light, .dark: Palette(shelf.looks.colors(tone: scheme == .dark ? .dark : .light))
-        default: Palette(shelf.looks.colors(tone: tone))
-        }
-    }
-
-    static func scheme(of tone: Tone, palette: Palette) -> ColorScheme? {
-        switch tone {
-        case .light, .dark: nil
-        default: palette.isDark ? .dark : .light
+        case .light, .dark: shelf.palette(for: scheme == .dark ? .dark : .light)
+        default: shelf.palette(for: tone)
         }
     }
 }
@@ -242,18 +299,13 @@ struct VersionBar: View {
                 Button("Back to draft") { model.finishReview() }
                     .font(.inter(13, weight: .medium, relativeTo: .callout))
                     .foregroundStyle(Color(palette.muted))
-                    .buttonStyle(.plain)
+                    .buttonStyle(InklingPressStyle(scale: 0.96))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .accessibilityIdentifier("back-to-draft")
                 #endif
                 Button("Accept the rest") { model.acceptRest() }
-                    .font(.inter(12.5, weight: .semibold, relativeTo: .callout))
-                    .foregroundStyle(Color(palette.surface))
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color(palette.ink)))
-                    .buttonStyle(.plain)
+                    .buttonStyle(InklingPrimaryButtonStyle(compact: true))
                     .fixedSize()
                     .accessibilityIdentifier("accept-rest")
 
@@ -321,18 +373,24 @@ struct ProviderPanel: View {
     @State private var selected: AiProvider = .claude
     @State private var apiKey = ""
     @State private var modelName = ""
+    @State private var loadedModelName = ""
     @State private var hasKey = false
     @State private var statusMessage: String?
+    @State private var saveTask: Task<Void, Never>?
+    @State private var keyCheckTask: Task<Void, Never>?
+    @State private var keyOpTask: Task<Void, Never>?
+    @State private var keyGeneration: UInt64 = 0
+    @State private var modelWriteTask: Task<Void, Never>?
 
     var body: some View {
         Form {
             SettingsCard {
-                Picker("Provider", selection: $selected) {
-                    Text("Claude").tag(AiProvider.claude)
-                    Text("Gemini").tag(AiProvider.gemini)
-                    Text("ChatGPT").tag(AiProvider.chatGpt)
-                }
-                .pickerStyle(.segmented)
+                InklingSegmentedControl(
+                    selection: $selected,
+                    options: [AiProvider.claude, .gemini, .chatGpt],
+                    title: { providerLabel(provider: $0) }
+                )
+                .padding(.vertical, 4)
             }
 
             SwiftUI.Section {
@@ -342,7 +400,7 @@ struct ProviderPanel: View {
                             .accessibilityIdentifier("provider-key-field")
                         if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             Button("Save") { saveKey() }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(InklingPrimaryButtonStyle(compact: true))
                         }
                     }
                     if hasKey {
@@ -363,7 +421,11 @@ struct ProviderPanel: View {
             SwiftUI.Section {
                 SettingsCard {
                     TextField("", text: $modelName, prompt: palette.prompt(providerDefaultModel(provider: selected)))
-                        .onSubmit { saveModel() }
+                        .onSubmit {
+                            saveTask?.cancel()
+                            saveTask = nil
+                            saveModel(provider: selected, model: modelName)
+                        }
                         .accessibilityIdentifier("provider-model-field")
                 }
             } header: {
@@ -377,13 +439,22 @@ struct ProviderPanel: View {
             }
         }
         .settingsForm(palette)
+        #if os(iOS)
+        .contentMargins(.bottom, PhoneTabDock.reservedHeight + 12, for: .scrollContent)
+        #endif
         .onAppear { load() }
-        .onChange(of: selected) {
-            try? shelf.ai.setProvider(provider: selected)
-            loadForProvider(selected)
+        .onDisappear {
+            keyCheckTask?.cancel()
+            keyCheckTask = nil
+            flushPendingModelSave(for: selected)
+        }
+        .onChange(of: selected) { oldProvider, newProvider in
+            flushPendingModelSave(for: oldProvider)
+            shelf.setProvider(newProvider)
+            loadForProvider(newProvider)
         }
         .onChange(of: modelName) {
-            saveModel()
+            scheduleSaveModel()
         }
     }
 
@@ -393,36 +464,117 @@ struct ProviderPanel: View {
     }
 
     private func loadForProvider(_ provider: AiProvider) {
-        hasKey = shelf.ai.hasKey(provider: provider)
-        modelName = shelf.ai.typedModel(provider: provider) ?? ""
+        hasKey = false
+        let saved = shelf.ai.typedModel(provider: provider) ?? ""
+        loadedModelName = saved
+        modelName = saved
         apiKey = ""
         statusMessage = nil
+        keyCheckTask?.cancel()
+        keyGeneration &+= 1
+        let generation = keyGeneration
+        let ai = shelf.ai
+        let pendingOp = keyOpTask
+        keyCheckTask = Task {
+            await pendingOp?.value
+            guard !Task.isCancelled, generation == keyGeneration, selected == provider else { return }
+            let present = (try? await Shelf.offMain { ai.hasKey(provider: provider) }) ?? false
+            guard !Task.isCancelled, generation == keyGeneration, selected == provider else { return }
+            hasKey = present
+        }
     }
 
     private func saveKey() {
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        do {
-            try shelf.ai.setKey(provider: selected, key: trimmed)
-            apiKey = ""
-            hasKey = shelf.ai.hasKey(provider: selected)
-            statusMessage = "Saved \(providerLabel(provider: selected)) key."
-        } catch {
-            statusMessage = Shelf.words(error)
+        let provider = selected
+        let ai = shelf.ai
+        apiKey = ""
+        hasKey = true
+        statusMessage = "Saved \(providerLabel(provider: provider)) key."
+        keyCheckTask?.cancel()
+        keyGeneration &+= 1
+        let generation = keyGeneration
+        let previous = keyOpTask
+        keyOpTask = Task {
+            await previous?.value
+            do {
+                let present = try await Shelf.offMain {
+                    try ai.setKey(provider: provider, key: trimmed)
+                    return ai.hasKey(provider: provider)
+                }
+                guard generation == keyGeneration, selected == provider else { return }
+                hasKey = present
+            } catch {
+                let present = (try? await Shelf.offMain { ai.hasKey(provider: provider) }) ?? false
+                guard generation == keyGeneration, selected == provider else { return }
+                hasKey = present
+                statusMessage = Shelf.words(error)
+            }
         }
     }
 
     private func removeKey() {
-        do {
-            try shelf.ai.removeKey(provider: selected)
-            hasKey = shelf.ai.hasKey(provider: selected)
-            statusMessage = "Removed \(providerLabel(provider: selected)) key."
-        } catch {
-            statusMessage = Shelf.words(error)
+        let provider = selected
+        let ai = shelf.ai
+        hasKey = false
+        statusMessage = "Removed \(providerLabel(provider: provider)) key."
+        keyCheckTask?.cancel()
+        keyGeneration &+= 1
+        let generation = keyGeneration
+        let previous = keyOpTask
+        keyOpTask = Task {
+            await previous?.value
+            do {
+                let present = try await Shelf.offMain {
+                    try ai.removeKey(provider: provider)
+                    return ai.hasKey(provider: provider)
+                }
+                guard generation == keyGeneration, selected == provider else { return }
+                hasKey = present
+            } catch {
+                let present = (try? await Shelf.offMain { ai.hasKey(provider: provider) }) ?? false
+                guard generation == keyGeneration, selected == provider else { return }
+                hasKey = present
+                statusMessage = Shelf.words(error)
+            }
         }
     }
 
-    private func saveModel() {
-        try? shelf.ai.setModel(provider: selected, model: modelName)
+    private func scheduleSaveModel() {
+        saveTask?.cancel()
+        guard modelName != loadedModelName else {
+            saveTask = nil
+            return
+        }
+        let provider = selected
+        let value = modelName
+        saveTask = Task {
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            saveModel(provider: provider, model: value)
+        }
+    }
+
+    private func flushPendingModelSave(for provider: AiProvider) {
+        guard saveTask != nil else { return }
+        saveTask?.cancel()
+        saveTask = nil
+        saveModel(provider: provider, model: modelName)
+    }
+
+    private func saveModel(provider: AiProvider, model: String) {
+        if provider == selected {
+            loadedModelName = model
+        }
+        saveTask = nil
+        let ai = shelf.ai
+        let previous = modelWriteTask
+        modelWriteTask = Task {
+            await previous?.value
+            _ = try? await Shelf.offMain {
+                try ai.setModel(provider: provider, model: model)
+            }
+        }
     }
 }

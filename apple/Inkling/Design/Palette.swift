@@ -82,7 +82,12 @@ struct Chrome {
 
 private struct ChromeKey: EnvironmentKey {
     /// Light, as core makes it from a folder with no settings. Every screen is given its own.
-    static let defaultValue = Palette(Looks.open(data: NSTemporaryDirectory()).colors(tone: .light))
+    static let defaultValue = Palette.lightFallback
+}
+
+extension Palette {
+    static let lightFallback = Palette(Looks.open(data: NSTemporaryDirectory()).colors(tone: .light))
+    static let darkFallback = Palette(Looks.open(data: NSTemporaryDirectory()).colors(tone: .dark))
 }
 
 extension EnvironmentValues {

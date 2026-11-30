@@ -152,6 +152,7 @@ struct WritingTextView: NSViewRepresentable {
         init(model: WritingModel, style: WritingStyle) {
             self.model = model
             self.styler = LiveMarkdownStyler(style: style)
+            self.styler.hidesSyntax = true
             self.layoutDelegate = InklingLayoutDelegate(palette: style.palette)
         }
 
@@ -191,6 +192,9 @@ struct WritingTextView: NSViewRepresentable {
 
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let textView, let storage = textView.textStorage else { return }
+            isRestyling = true
+            styler.reveal(textView.window?.firstResponder === textView ? textView.selectedRange() : nil, storage: storage)
+            isRestyling = false
             textView.typingAttributes = styler.typingAttributes(in: storage, at: textView.selectedRange().location)
         }
     }
@@ -333,6 +337,7 @@ struct WritingTextView: UIViewRepresentable {
         init(model: WritingModel, style: WritingStyle, isFocused: Binding<Bool>) {
             self.model = model
             self.styler = LiveMarkdownStyler(style: style)
+            self.styler.hidesSyntax = true
             self.layoutDelegate = InklingLayoutDelegate(palette: style.palette)
             self.isFocused = isFocused
         }
@@ -366,10 +371,19 @@ struct WritingTextView: UIViewRepresentable {
 
         func textViewDidBeginEditing(_ textView: UITextView) {
             isFocused.wrappedValue = true
+            reveal(textView)
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
             isFocused.wrappedValue = false
+            reveal(textView)
+        }
+
+        /// Until the page is tapped it has no caret, so every line hides its syntax.
+        private func reveal(_ textView: UITextView) {
+            isRestyling = true
+            styler.reveal(textView.isFirstResponder ? textView.selectedRange : nil, storage: textView.textStorage)
+            isRestyling = false
         }
 
         func textViewDidChange(_ textView: UITextView) {
@@ -379,6 +393,7 @@ struct WritingTextView: UIViewRepresentable {
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
+            reveal(textView)
             textView.typingAttributes = styler.typingAttributes(in: textView.textStorage, at: textView.selectedRange.location)
         }
     }

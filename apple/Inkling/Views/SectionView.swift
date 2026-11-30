@@ -1,5 +1,8 @@
 import InklingCore
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// One section's screen: the Inbox and the Library with search at the top, Writing's documents,
 /// or Profile.
@@ -16,6 +19,9 @@ struct SectionView: View {
     var body: some View {
         content
             .navigationTitle(section.title)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.large)
+            #endif
             .toolbar {
                 if section == .inbox || section == .library {
                     ToolbarItem(placement: .primaryAction) { AddMenu(section: section) }
@@ -33,27 +39,7 @@ struct SectionView: View {
         case .inbox:
             inbox
         case .library:
-            ItemList(groups: [("", Self.found(shelf.books, query))], empty: {
-                if query.isEmpty {
-                    ContentUnavailableView {
-                        Label("Your library is empty", systemImage: "books.vertical")
-                    } description: {
-                        Text("Add an EPUB or a PDF with text.")
-                    } actions: {
-                        Button("Add a Book") { navigator.addingBook = true }
-                            .buttonStyle(.glassProminent)
-                    }
-                } else {
-                    ContentUnavailableView.search(text: query)
-                }
-            }, header: {
-                #if os(macOS)
-                SearchField(query: $query, prompt: "Titles and authors")
-                #endif
-            })
-            #if os(iOS)
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Titles and authors")
-            #endif
+            library
         case .profile:
             #if os(iOS)
             ProfileView()
@@ -63,29 +49,69 @@ struct SectionView: View {
         }
     }
 
+    private var library: some View {
+        #if os(macOS)
+        ItemList(groups: [("", Self.found(shelf.books, query))], empty: {
+            libraryEmpty
+        }, header: {
+            SearchField(query: $query, prompt: "Titles and authors")
+        })
+        #else
+        ItemList(groups: [("", Self.found(shelf.books, query))]) {
+            libraryEmpty
+        }
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: palette.prompt("Titles and authors"))
+        .background(SearchPromptStyle(prompt: "Titles and authors", color: palette.muted))
+        .navigationBarTitleDisplayMode(.large)
+        #endif
+    }
+
+    @ViewBuilder private var libraryEmpty: some View {
+        if query.isEmpty {
+            EmptyState(
+                "Your library is empty",
+                systemImage: "books.vertical",
+                description: "Add an EPUB or a PDF with text."
+            ) {
+                Button("Add a Book") { navigator.addingBook = true }
+                    .buttonStyle(InklingPrimaryButtonStyle())
+            }
+        } else {
+            EmptyState(
+                "No Results for “\(query)”",
+                systemImage: "magnifyingglass",
+                description: "Check the spelling or try a new search."
+            )
+        }
+    }
+
     private var inbox: some View {
         @Bindable var navigator = navigator
         let items = Self.found(shelf.inbox(navigator.filter), query)
         return ItemList(groups: [("", items)]) {
             if !query.isEmpty {
-                ContentUnavailableView.search(text: query)
+                EmptyState(
+                    "No Results for “\(query)”",
+                    systemImage: "magnifyingglass",
+                    description: "Check the spelling or try a new search."
+                )
             } else if navigator.filter == .saved || (navigator.filter == .all && !shelf.account.signedIn) {
-                ContentUnavailableView {
-                    Label("Nothing to read yet", systemImage: "tray")
-                } description: {
-                    Text("Save a link and it waits here, newest first, until you’re done with it.")
-                } actions: {
+                EmptyState(
+                    "Nothing to read yet",
+                    systemImage: "tray",
+                    description: "Save a link and it waits here, newest first, until you’re done with it."
+                ) {
                     Button("Save a Link") { navigator.savingLink = true }
-                        .buttonStyle(.glassProminent)
+                        .buttonStyle(InklingPrimaryButtonStyle())
                 }
             } else {
-                ContentUnavailableView {
-                    Label(shelf.account.signedIn ? "All caught up" : "Newsletters and feeds", systemImage: "tray")
-                } description: {
-                    Text(shelf.account.signedIn
-                         ? "New posts from your feeds and newsletters arrive here on sync."
-                         : "Sign in with Google in Profile to follow feeds and receive newsletters here.")
-                } actions: {
+                EmptyState(
+                    shelf.account.signedIn ? "All caught up" : "Newsletters and feeds",
+                    systemImage: "tray",
+                    description: shelf.account.signedIn
+                        ? "New posts from your feeds and newsletters arrive here on sync."
+                        : "Sign in with Google in Profile to follow feeds and receive newsletters here."
+                ) {
                     if !shelf.account.signedIn {
                         Button("Open Profile") {
                             #if os(macOS)
@@ -94,7 +120,7 @@ struct SectionView: View {
                             navigator.section = .profile
                             #endif
                         }
-                        .buttonStyle(.glassProminent)
+                        .buttonStyle(InklingPrimaryButtonStyle())
                         .accessibilityIdentifier("inbox-settings")
                     }
                 }
@@ -108,7 +134,9 @@ struct SectionView: View {
             }
         }
         #if os(iOS)
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Titles, authors and sites")
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: palette.prompt("Titles, authors and sites"))
+        .background(SearchPromptStyle(prompt: "Titles, authors and sites", color: palette.muted))
+        .navigationBarTitleDisplayMode(.large)
         #endif
     }
 
@@ -134,7 +162,8 @@ private struct SearchField: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Color(palette.muted))
-            TextField(prompt, text: $query)
+            TextField(prompt, text: $query, prompt: palette.prompt(prompt))
+                .labelsHidden()
                 .textFieldStyle(.plain)
                 .font(.inter(13, relativeTo: .body))
             if !query.isEmpty {
@@ -150,6 +179,109 @@ private struct SearchField: View {
         .accessibilityIdentifier("search")
     }
 }
+#else
+/// Colors the enclosing navigation item's `UISearchTextField` placeholder in Inkling's `muted`
+/// token, because SwiftUI's `.searchable(prompt:)` forwards only plain text to `UISearchBar` and
+/// UIKit's default placeholder reads below 4.5:1 on the search pill.
+private struct SearchPromptStyle: UIViewRepresentable {
+    let prompt: String
+    let color: UIColor
+
+    func makeUIView(context: Context) -> Probe {
+        let probe = Probe()
+        probe.configure(prompt: prompt, color: color)
+        return probe
+    }
+
+    func updateUIView(_ probe: Probe, context: Context) {
+        probe.configure(prompt: prompt, color: color)
+    }
+
+    final class Probe: UIView {
+        private var prompt = ""
+        private var color: UIColor = .label
+        private var attempts = 0
+        private var scheduled = false
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            isUserInteractionEnabled = false
+            isAccessibilityElement = false
+            accessibilityElementsHidden = true
+            registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+                self.scheduleApply()
+            }
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+        func configure(prompt: String, color: UIColor) {
+            self.prompt = prompt
+            self.color = color
+            attempts = 0
+            _ = applyNow()
+            scheduleApply()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil else { return }
+            attempts = 0
+            _ = applyNow()
+            scheduleApply()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            _ = applyNow()
+        }
+
+        private func scheduleApply() {
+            guard !scheduled else { return }
+            scheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.scheduled = false
+                let applied = self.applyNow()
+                if !applied, self.window != nil, self.attempts < 8 {
+                    self.attempts += 1
+                    self.scheduleApply()
+                }
+            }
+        }
+
+        private func applyNow() -> Bool {
+            guard let field = searchField() else { return false }
+            let existing = field.attributedPlaceholder
+            let currentColor = existing.flatMap {
+                $0.length > 0 ? $0.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor : nil
+            }
+            if existing?.string != prompt || currentColor != color {
+                var attributes: [NSAttributedString.Key: Any] = [:]
+                if let existing, existing.length > 0 {
+                    attributes = existing.attributes(at: 0, effectiveRange: nil)
+                }
+                attributes[.foregroundColor] = color
+                field.attributedPlaceholder = NSAttributedString(string: prompt, attributes: attributes)
+            }
+            return true
+        }
+
+        private func searchField() -> UISearchTextField? {
+            var responder: UIResponder? = self
+            while let next = responder {
+                if let controller = next as? UIViewController,
+                   let field = controller.navigationItem.searchController?.searchBar.searchTextField {
+                    return field
+                }
+                responder = next.next
+            }
+            return nil
+        }
+    }
+}
 #endif
 
 /// All · Saved · Newsletters · Feeds.
@@ -157,14 +289,12 @@ struct FilterPicker: View {
     @Binding var filter: InboxFilter
 
     var body: some View {
-        Picker("Show", selection: $filter.animation(.snappy(duration: 0.25))) {
-            ForEach(InboxFilter.allCases) { Text($0.title).tag($0) }
-        }
-        .pickerStyle(.segmented)
-        #if os(macOS)
-        .controlSize(.small)
-        #endif
-        .labelsHidden()
+        InklingSegmentedControl(
+            selection: $filter,
+            options: InboxFilter.allCases,
+            title: \.title,
+            compact: true
+        )
         .accessibilityIdentifier("inbox-filter")
     }
 }
@@ -185,18 +315,33 @@ struct AddMenu: View {
 /// What has been archived, newest first. Bringing one back puts it in the Inbox or the Library.
 struct ArchiveView: View {
     @Environment(Shelf.self) private var shelf
+    @Environment(\.palette) private var palette
     @State private var query = ""
 
     var body: some View {
         ItemList(groups: [("", SectionView.found(shelf.archive, query))]) {
-            ContentUnavailableView {
-                Label("Nothing archived", systemImage: "archivebox")
-            } description: {
-                Text("Swipe a row, or choose Done at the end of an article, and it moves here.")
+            if !query.isEmpty {
+                EmptyState(
+                    "No Results for “\(query)”",
+                    systemImage: "magnifyingglass",
+                    description: "Check the spelling or try a new search."
+                )
+            } else {
+                EmptyState(
+                    "Nothing archived",
+                    systemImage: "archivebox",
+                    description: "Swipe a row, or choose Done at the end of an article, and it moves here."
+                )
             }
         }
         .navigationTitle("Archive")
-        .searchable(text: $query, prompt: "Titles, authors and sites")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.large)
+        #endif
+        .searchable(text: $query, prompt: palette.prompt("Titles, authors and sites"))
+        #if os(iOS)
+        .background(SearchPromptStyle(prompt: "Titles, authors and sites", color: palette.muted))
+        #endif
     }
 }
 
@@ -210,11 +355,10 @@ struct HighlightsView: View {
         let groups = shelf.allHighlights()
         Group {
             if groups.isEmpty {
-                ContentUnavailableView {
-                    Label("No highlights yet", systemImage: "highlighter")
-                } description: {
-                    Text("Select a passage while reading and choose Highlight.")
-                }
+                EmptyState(
+                    "No highlights yet",
+                    systemImage: PinnedShortcut.highlights.symbol
+                )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List {
@@ -246,9 +390,66 @@ struct HighlightsView: View {
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
+                #if os(iOS)
+                .contentMargins(.bottom, PhoneTabDock.reservedHeight + 12, for: .scrollContent)
+                #endif
             }
         }
         .background(Color(palette.ground))
         .navigationTitle("Highlights")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.large)
+        #endif
+    }
+}
+
+/// Calm, centered empty state in Inkling's Inter typography on Ground.
+private struct EmptyState<Actions: View>: View {
+    @Environment(\.palette) private var palette
+    let title: String
+    let systemImage: String
+    let description: String?
+    let actions: Actions
+
+    init(
+        _ title: String,
+        systemImage: String,
+        description: String? = nil,
+        @ViewBuilder actions: () -> Actions
+    ) {
+        self.title = title
+        self.systemImage = systemImage
+        self.description = description
+        self.actions = actions()
+    }
+
+    var body: some View {
+        ContentUnavailableView {
+            Label {
+                Text(title)
+                    .font(.inter(18, weight: .semibold, relativeTo: .title3))
+                    .foregroundStyle(Color(palette.ink))
+            } icon: {
+                Image(systemName: systemImage)
+                    .font(.system(size: 36, weight: .light))
+                    .foregroundStyle(Color(palette.muted))
+            }
+        } description: {
+            if let description {
+                Text(description)
+                    .font(.inter(14, relativeTo: .subheadline))
+                    .foregroundStyle(Color(palette.muted))
+            }
+        } actions: {
+            actions
+        }
+    }
+}
+
+private extension EmptyState where Actions == EmptyView {
+    init(_ title: String, systemImage: String, description: String? = nil) {
+        self.init(title, systemImage: systemImage, description: description) {
+            EmptyView()
+        }
     }
 }

@@ -26,7 +26,7 @@ struct SaveLinkSheet: View {
                     if saving { ProgressView().controlSize(.small) } else { Text("Save") }
                 }
                 .keyboardShortcut(.defaultAction)
-                .buttonStyle(.glassProminent)
+                .buttonStyle(InklingPrimaryButtonStyle(compact: true))
                 .disabled(link.trimmingCharacters(in: .whitespaces).isEmpty || saving)
                 .accessibilityIdentifier("save")
             }
