@@ -83,6 +83,14 @@ Homebrew's rustup keeps its proxies off `PATH`. Run `export PATH=/opt/homebrew/o
   Keychain (service `inkling-ota`, account `upload-token`). It needs the one-time setup in
   `ios/README.md` (R2 bucket, upload token, registered UDID) and the Worker deployed with its
   `/builds` routes. Feedback threads don't use it.
+- `apple/testflight.sh [build number]` archives the same app as `apple/ota.sh` (Inkling Dev,
+  `com.tobygodat.inkling.dev`) unsigned, signs it for the App Store in the cloud with the Admin App
+  Store Connect API key in `APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID` and
+  `APP_STORE_CONNECT_KEY`, and uploads it to TestFlight. The TestFlight workflow runs it on a GitHub
+  macOS runner from the repo's secrets, so a cloud thread ships a build with Toby's Mac closed:
+  `gh api -X POST repos/tobygodat/inkling/actions/workflows/testflight.yml/dispatches -f ref=<branch>`.
+  It sends a build to Apple, so run it only when Toby asks for a build on his phone. `--archive-only`
+  stops before signing and needs no key. The one-time setup is in `ios/README.md`.
 - `ios/run.sh <agent-device> --fake-ai` builds the iPhone app, installs it on the Simulator and
   launches it with the fake model and keys in memory. Get `<agent-device>` from the T3 device tools'
   `device_open`.

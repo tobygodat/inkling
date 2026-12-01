@@ -1,7 +1,7 @@
 // Renders Inkling's app icons from DESIGN.md's colours and the bundled Source Serif 4.
 // Usage: swift icon/make-icon.swift <repo root>
-// Writes the iPhone icon into ios/app/Inkling/Assets.xcassets (opaque, full bleed; iOS masks
-// it) and icon/Inkling.icns for the Mac (a rounded square with the system margin).
+// Writes the iPhone icon into ios/app/Inkling/Assets.xcassets and apple/Assets.xcassets (opaque,
+// full bleed; iOS masks it) and icon/Inkling.icns for the Mac (a rounded square with the system margin).
 import AppKit
 import CoreText
 
@@ -47,10 +47,13 @@ func writePNG(_ image: CGImage, _ url: URL) {
 }
 
 let out = root.appendingPathComponent("icon")
-writePNG(render(1024, opaque: true) { ctx, s in
+let phoneIcon = render(1024, opaque: true) { ctx, s in
     ctx.setFillColor(ground); ctx.fill(CGRect(x: 0, y: 0, width: s, height: s))
     mark(ctx, CGRect(x: 0, y: 0, width: s, height: s))
-}, root.appendingPathComponent("ios/app/Inkling/Assets.xcassets/AppIcon.appiconset/icon-1024.png"))
+}
+for catalog in ["ios/app/Inkling/Assets.xcassets", "apple/Assets.xcassets"] {
+    writePNG(phoneIcon, root.appendingPathComponent("\(catalog)/AppIcon.appiconset/icon-1024.png"))
+}
 
 // macOS: an 824/1024 rounded square, centred, with a hairline edge.
 func macIcon(_ ctx: CGContext, _ s: CGFloat) {
