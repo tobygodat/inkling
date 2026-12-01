@@ -40,6 +40,32 @@ if [ "$archive_only" = 0 ]; then
   for name in APP_STORE_CONNECT_KEY_ID APP_STORE_CONNECT_ISSUER_ID APP_STORE_CONNECT_KEY; do
     [ -n "${!name:-}" ] || { echo "error: $name is not set; see ios/README.md, TestFlight from the cloud" >&2; exit 1; }
   done
+  # The key is rebuilt as a clean PEM from whatever form the secret holds, and checked before the
+  # half hour of building: a password manager may keep it with literal \n, quotes, or its line
+  # breaks turned into spaces.
+  key_dir="$(mktemp -d -t inkling-asc.XXXXXX)"
+  trap 'rm -rf "$key_dir"' EXIT
+  key="$key_dir/AuthKey_$APP_STORE_CONNECT_KEY_ID.p8"
+  key_body() {
+    local text
+    text="${1//\\n/$'\n'}"
+    text="$(tr -d '"\r' <<<"$text")"
+    if grep -q 'BEGIN PRIVATE KEY' <<<"$text"; then
+      sed -e 's/.*-----BEGIN PRIVATE KEY-----//' -e 's/-----END PRIVATE KEY-----.*//' <<<"$(tr '\n' ' ' <<<"$text")" | tr -d ' \t'
+    else
+      local compact decoded
+      compact="$(tr -d ' \t\n' <<<"$text")"
+      decoded="$(base64 -d <<<"$compact" 2>/dev/null | tr -d '\0' || true)"
+      if grep -q 'BEGIN PRIVATE KEY' <<<"$decoded"; then key_body "$decoded"; else echo "$compact"; fi
+    fi
+  }
+  body="$(key_body "$APP_STORE_CONNECT_KEY")"
+  (umask 077 && printf -- '-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----\n' "$(fold -w 64 <<<"$body")" >"$key")
+  if ! openssl pkey -in "$key" -noout 2>/dev/null; then
+    echo "error: APP_STORE_CONNECT_KEY is not a private key. Its key body is ${#body} characters; an App Store Connect .p8's is about 200, starting MIG." >&2
+    exit 1
+  fi
+  unset body
 fi
 
 # The same bundle ID and display name as apple/ota.sh, passed as overrides so apple/project.yml
@@ -73,21 +99,6 @@ if [ "$archive_only" = 1 ]; then
   exit 0
 fi
 
-key_dir="$(mktemp -d -t inkling-asc.XXXXXX)"
-trap 'rm -rf "$key_dir"' EXIT
-key="$key_dir/AuthKey_$APP_STORE_CONNECT_KEY_ID.p8"
-p8="$APP_STORE_CONNECT_KEY"
-if ! grep -q 'BEGIN PRIVATE KEY' <<<"$p8"; then
-  body="$(tr -d ' \t\r\n' <<<"$p8")"
-  decoded="$(base64 -d <<<"$body" 2>/dev/null | tr -d '\0' || true)"
-  if grep -q 'BEGIN PRIVATE KEY' <<<"$decoded"; then
-    p8="$decoded"
-  else
-    p8="$(printf -- '-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----' "$(fold -w 64 <<<"$body")")"
-  fi
-fi
-(umask 077 && printf '%s\n' "$p8" >"$key")
-unset p8 body decoded
 
 cat >"$export_dir/ExportOptions.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
