@@ -31,18 +31,44 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # InklingCore in release, kept by the hash of the Rust it is built from, so a Swift-only change
+      # skips the Rust. Saved as soon as it is built, so a failed signing step still keeps it.
+      - id: core
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            apple/InklingCore/InklingFFI.xcframework
+            apple/InklingCore/Sources/InklingCore/InklingFFI.swift
+          key: inkling-core-release-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'apple/core.sh', '*/Cargo.toml', 'core/build.rs', 'core/src/**', 'books/src/**', 'sync/src/**', 'ffi/src/**', 'ffi/uniffi-bindgen.rs') }}
+
       - name: Install the pinned toolchain
+        if: steps.core.outputs.cache-hit != 'true'
         run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@v2
+        if: steps.core.outputs.cache-hit != 'true'
         with:
           key: testflight
+
+      - name: Build InklingCore for the iPhone
+        if: steps.core.outputs.cache-hit != 'true'
+        run: INKLING_CORE_TARGETS="aarch64-apple-darwin aarch64-apple-ios" apple/core.sh
+
+      - uses: actions/cache/save@v6
+        if: steps.core.outputs.cache-hit != 'true'
+        with:
+          path: |
+            apple/InklingCore/InklingFFI.xcframework
+            apple/InklingCore/Sources/InklingCore/InklingFFI.swift
+          key: ${{ steps.core.outputs.cache-primary-key }}
 
       - name: Install XcodeGen
         run: brew install xcodegen
 
       - name: Archive unsigned
         if: github.event_name != 'workflow_dispatch'
+        env:
+          INKLING_CORE_READY: "true"
         run: apple/testflight.sh --archive-only
 
       - name: Archive, sign and upload
@@ -52,4 +78,5 @@ jobs:
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           APP_STORE_CONNECT_KEY: ${{ secrets.APP_STORE_CONNECT_KEY }}
           BUILD: ${{ inputs.build }}
+          INKLING_CORE_READY: "true"
         run: apple/testflight.sh ${BUILD:+"$BUILD"}

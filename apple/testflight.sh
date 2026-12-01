@@ -71,7 +71,9 @@ fi
 
 # The same bundle ID and display name as apple/ota.sh, passed as overrides so apple/project.yml
 # keeps com.tobygodat.inkling.native.
-apple/core.sh
+# An iPhone archive needs only the iPhone slice. The TestFlight workflow builds InklingCore itself,
+# or restores it from its cache when the Rust is unchanged, and sets INKLING_CORE_READY.
+[ "${INKLING_CORE_READY:-}" = true ] || INKLING_CORE_TARGETS="aarch64-apple-darwin aarch64-apple-ios" apple/core.sh
 xcodegen generate --spec apple/project.yml --project apple --quiet
 rm -rf "$archive" "$export_dir"
 mkdir -p "$export_dir"
