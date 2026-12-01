@@ -1,6 +1,6 @@
 #!/bin/bash
-# Archives the native SwiftUI iPhone app from apple/ as Inkling Dev (com.tobygodat.inkling.dev) in
-# Release for a real iPhone, signs it for the App Store (team Q6NAWA42Y2) and uploads it to
+# Archives the native SwiftUI iPhone app from apple/ as Inkling (com.tobygodat.inkling, the App Store
+# Connect app the GPUI app ios/ used to ship to) in Release for a real iPhone, signs it for the App Store (team Q6NAWA42Y2) and uploads it to
 # TestFlight. The TestFlight workflow (.github/workflows/testflight.yml) runs it on a GitHub macOS
 # runner, so a build reaches the iPhone with the Mac closed.
 #
@@ -33,8 +33,8 @@ work="$root/target/apple-testflight"
 archive="$work/Inkling.xcarchive"
 export_dir="$work/export"
 team="Q6NAWA42Y2"
-bundle_id="com.tobygodat.inkling.dev"
-display_name="Inkling Dev"
+bundle_id="com.tobygodat.inkling"
+display_name="Inkling"
 
 if [ "$archive_only" = 0 ]; then
   for name in APP_STORE_CONNECT_KEY_ID APP_STORE_CONNECT_ISSUER_ID APP_STORE_CONNECT_KEY; do
@@ -69,8 +69,7 @@ if [ "$archive_only" = 0 ]; then
   unset body
 fi
 
-# The same bundle ID and display name as apple/ota.sh, passed as overrides so apple/project.yml
-# keeps com.tobygodat.inkling.native.
+# Passed as overrides so apple/project.yml keeps com.tobygodat.inkling.native.
 # An iPhone archive needs only the iPhone slice. The TestFlight workflow builds InklingCore itself,
 # or restores it from its cache when the Rust is unchanged, and sets INKLING_CORE_READY.
 [ "${INKLING_CORE_READY:-}" = true ] || INKLING_CORE_TARGETS="aarch64-apple-darwin aarch64-apple-ios" apple/core.sh
