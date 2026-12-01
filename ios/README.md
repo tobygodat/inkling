@@ -437,6 +437,9 @@ Channels use separate bundle IDs so both stay installed on the same iPhone:
 
 - **TestFlight (`ios/testflight.sh`):** the GPUI iPhone app (`ios/`), `com.tobygodat.inkling` ("Inkling").
 - **Over-the-air (`apple/ota.sh`):** the native SwiftUI iPhone app (`apple/`), `com.tobygodat.inkling.dev` ("Inkling Dev").
+- **TestFlight from the cloud (`apple/testflight.sh`, the TestFlight workflow):** the same native
+  app and bundle ID as over-the-air, signed for the App Store on a GitHub macOS runner. See
+  [TestFlight from the cloud](#testflight-from-the-cloud).
 
 Because iOS isolates each bundle ID's sandbox and Keychain access group, Inkling Dev keeps its own
 data (documents, books, settings) and its own Google sign-in and API keys, separate from the
@@ -461,6 +464,45 @@ One-time setup, on the Mac:
    in `~/Library/Developer/Xcode/UserData/Provisioning Profiles`. An iPhone added later needs the
    profile regenerated and a new build. A development build needs Developer Mode on the iPhone, and
    its push notifications would use the sandbox environment.
+
+## TestFlight from the cloud
+
+The TestFlight workflow (`.github/workflows/testflight.yml`) runs `apple/testflight.sh` on a GitHub
+macOS runner, so a build of the native app reaches the iPhone with the Mac closed. Run it from the
+Actions tab (TestFlight, Run workflow, pick a branch), or from a thread with
+`gh api -X POST repos/tobygodat/inkling/actions/workflows/testflight.yml/dispatches -f ref=<branch>`.
+The repo is public, so its macOS minutes are free. The build shows in the TestFlight app on the
+iPhone a few minutes after the run, once App Store Connect has processed it.
+
+It ships Inkling Dev (`com.tobygodat.inkling.dev`), the bundle ID over-the-air builds use, so a
+TestFlight build replaces an over-the-air one on the iPhone, and the GPUI app
+(`com.tobygodat.inkling`) stays beside it.
+
+The archive is unsigned and only the export signs, with the cloud-managed distribution
+certificate, so no certificate or profile is stored anywhere. A runner that signed the archive
+would make a new Apple Development certificate each run and leave it orphaned. Only an API key
+with the Admin role may use the cloud-managed certificate; the key `ios/testflight.sh` uploads
+with fails with `Cloud signing permission error`, so the workflow has its own.
+
+One-time setup, in a browser:
+
+1. In App Store Connect, under Apps, add a New App: iOS, any name not taken on the App Store
+   (it is what TestFlight shows, such as "Inkling Dev"), bundle ID `com.tobygodat.inkling.dev`,
+   any SKU (`inkling-dev`).
+2. In that app's TestFlight tab, add an internal testing group with yourself in it and automatic
+   distribution on, so each processed build goes to the iPhone without a click.
+3. Under Users and Access, Integrations, App Store Connect API, Team Keys, generate a key with
+   **Admin** access. Download the .p8 (Apple offers it once) and note the Key ID and the Issuer ID
+   above the table.
+4. In GitHub, under the repo's Settings, Secrets and variables, Actions, add three repository
+   secrets: `APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID`, and `APP_STORE_CONNECT_KEY`
+   holding the whole .p8 file, its BEGIN and END lines included
+   (`gh secret set APP_STORE_CONNECT_KEY -R tobygodat/inkling < AuthKey_<id>.p8` does the last one).
+   Then delete the downloaded .p8, or keep it only in a password manager.
+
+The secrets reach only a run someone with write access starts; a pull request's run archives
+unsigned and never sees them. Apple's Free Apps agreement must be active, as it already is for
+`ios/testflight.sh`.
 
 ## Gaps
 

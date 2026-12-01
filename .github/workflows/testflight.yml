@@ -1,0 +1,55 @@
+name: TestFlight
+
+# Ships the native iPhone app (apple/) to TestFlight as Inkling Dev from a GitHub macOS runner, so a
+# build reaches Toby's iPhone with his Mac closed. Run it from the Actions tab, or from a thread:
+#   gh api -X POST repos/tobygodat/inkling/actions/workflows/testflight.yml/dispatches -f ref=<branch>
+# It sends a build to Apple, so it runs only when Toby asks for one. A pull request that changes the
+# workflow or apple/testflight.sh archives unsigned instead, with no key, to prove the archive.
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Build number (defaults to the UTC time)
+        required: false
+  pull_request:
+    paths:
+      - .github/workflows/testflight.yml
+      - apple/testflight.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testflight-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  testflight:
+    name: ${{ github.event_name == 'workflow_dispatch' && 'Upload to TestFlight' || 'Archive unsigned' }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: testflight
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Archive unsigned
+        if: github.event_name != 'workflow_dispatch'
+        run: apple/testflight.sh --archive-only
+
+      - name: Archive, sign and upload
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_KEY: ${{ secrets.APP_STORE_CONNECT_KEY }}
+          BUILD: ${{ inputs.build }}
+        run: apple/testflight.sh ${BUILD:+"$BUILD"}

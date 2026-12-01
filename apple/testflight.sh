@@ -1,0 +1,105 @@
+#!/bin/bash
+# Archives the native SwiftUI iPhone app from apple/ as Inkling Dev (com.tobygodat.inkling.dev) in
+# Release for a real iPhone, signs it for the App Store (team Q6NAWA42Y2) and uploads it to
+# TestFlight. The TestFlight workflow (.github/workflows/testflight.yml) runs it on a GitHub macOS
+# runner, so a build reaches the iPhone with the Mac closed.
+#
+#   apple/testflight.sh [build number]    archive, sign, upload
+#   apple/testflight.sh --archive-only    archive unsigned and stop; needs no key
+#
+# The build number defaults to the UTC time, as in ios/testflight.sh, so each upload is higher than
+# the last. The App Store Connect API key comes from the environment: APP_STORE_CONNECT_KEY_ID,
+# APP_STORE_CONNECT_ISSUER_ID and APP_STORE_CONNECT_KEY (the .p8 file's text). It must have the
+# Admin role, because only Admin keys may use the cloud-managed distribution certificate; any other
+# role fails with "Cloud signing permission error". The key is written to a private temp folder for
+# the run and deleted after.
+#
+# The archive is unsigned and only the export signs, in the cloud. An archive signed on a fresh
+# runner would mint a new Apple Development certificate on every run, each orphaned when the runner
+# goes, until the team hits Apple's limit. Signing at export keeps only the profile's entitlements
+# (application-identifier, team-identifier, beta-reports-active), which is all the app has today; a
+# capability added later (push, iCloud, app groups) needs a re-sign here.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root="$(pwd)"
+export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
+
+archive_only=0
+if [ "${1:-}" = --archive-only ]; then archive_only=1; shift; fi
+build="${1:-$(date -u +%Y%m%d.%H%M)}"
+work="$root/target/apple-testflight"
+archive="$work/Inkling.xcarchive"
+export_dir="$work/export"
+team="Q6NAWA42Y2"
+bundle_id="com.tobygodat.inkling.dev"
+display_name="Inkling Dev"
+
+if [ "$archive_only" = 0 ]; then
+  for name in APP_STORE_CONNECT_KEY_ID APP_STORE_CONNECT_ISSUER_ID APP_STORE_CONNECT_KEY; do
+    [ -n "${!name:-}" ] || { echo "error: $name is not set; see ios/README.md, TestFlight from the cloud" >&2; exit 1; }
+  done
+fi
+
+# The same bundle ID and display name as apple/ota.sh, passed as overrides so apple/project.yml
+# keeps com.tobygodat.inkling.native.
+apple/core.sh
+xcodegen generate --spec apple/project.yml --project apple --quiet
+rm -rf "$archive" "$export_dir"
+mkdir -p "$export_dir"
+xcodebuild -project apple/Inkling.xcodeproj -scheme Inkling -configuration Release \
+  -destination 'generic/platform=iOS' -archivePath "$archive" -derivedDataPath "$work/xcode" \
+  CURRENT_PROJECT_VERSION="$build" \
+  PRODUCT_BUNDLE_IDENTIFIER="$bundle_id" \
+  INFOPLIST_KEY_CFBundleDisplayName="$display_name" \
+  ENABLE_HARDENED_RUNTIME=NO \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+  -quiet archive
+
+version="$(/usr/libexec/PlistBuddy -c 'Print :ApplicationProperties:CFBundleShortVersionString' "$archive/Info.plist")"
+app="$archive/Products/Applications/Inkling.app"
+# App Store Connect refuses an iPhone app without its icon (ITMS-90713), and a build without an
+# answer on encryption waits in TestFlight for a click.
+for key in CFBundleIconName ITSAppUsesNonExemptEncryption; do
+  /usr/libexec/PlistBuddy -c "Print :$key" "$app/Info.plist" >/dev/null \
+    || { echo "error: the archived Info.plist has no $key" >&2; exit 1; }
+done
+if [ "$archive_only" = 1 ]; then
+  echo "archived $display_name $version ($build) unsigned in $archive"
+  exit 0
+fi
+
+key_dir="$(mktemp -d -t inkling-asc.XXXXXX)"
+trap 'rm -rf "$key_dir"' EXIT
+key="$key_dir/AuthKey_$APP_STORE_CONNECT_KEY_ID.p8"
+(umask 077 && printf '%s\n' "$APP_STORE_CONNECT_KEY" >"$key")
+
+cat >"$export_dir/ExportOptions.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>method</key><string>app-store-connect</string>
+  <key>destination</key><string>export</string>
+  <key>teamID</key><string>$team</string>
+  <key>signingStyle</key><string>automatic</string>
+  <key>manageAppVersionAndBuildNumber</key><false/>
+  <key>uploadSymbols</key><true/>
+</dict>
+</plist>
+EOF
+xcodebuild -exportArchive -archivePath "$archive" -exportOptionsPlist "$export_dir/ExportOptions.plist" \
+  -exportPath "$export_dir" -allowProvisioningUpdates \
+  -authenticationKeyPath "$key" -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+  -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
+
+# The export must have signed it for this app on this team, for TestFlight.
+unzip -q -o "$export_dir/Inkling.ipa" -d "$export_dir/unzipped"
+entitlements="$(codesign -d --entitlements - --xml "$export_dir/unzipped/Payload/Inkling.app" 2>/dev/null)"
+for expected in "$team.$bundle_id" beta-reports-active; do
+  grep -q "$expected" <<<"$entitlements" \
+    || { echo "error: the exported app is not signed for TestFlight: no $expected in its entitlements" >&2; exit 1; }
+done
+
+xcrun altool --upload-app -f "$export_dir/Inkling.ipa" -t ios --apiKey "$APP_STORE_CONNECT_KEY_ID" \
+  --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID" --p8-file-path "$key"
+echo "uploaded $display_name $version ($build) to TestFlight. It reaches the iPhone once App Store Connect has processed it."
