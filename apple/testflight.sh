@@ -44,7 +44,9 @@ if [ "$archive_only" = 0 ]; then
   # half hour of building: a password manager may keep it with literal \n, quotes, or its line
   # breaks turned into spaces.
   key_dir="$(mktemp -d -t inkling-asc.XXXXXX)"
-  trap 'rm -rf "$key_dir"' EXIT
+  # macOS's bash 3.2 runs an EXIT trap in every $(...) as well, which would delete the key at the
+  # first one after this; only the script itself may.
+  trap 'if [ "$BASH_SUBSHELL" = 0 ]; then rm -rf "$key_dir"; fi' EXIT
   key="$key_dir/AuthKey_$APP_STORE_CONNECT_KEY_ID.p8"
   key_body() {
     local text
