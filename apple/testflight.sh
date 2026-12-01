@@ -9,7 +9,9 @@
 #
 # The build number defaults to the UTC time, as in ios/testflight.sh, so each upload is higher than
 # the last. The App Store Connect API key comes from the environment: APP_STORE_CONNECT_KEY_ID,
-# APP_STORE_CONNECT_ISSUER_ID and APP_STORE_CONNECT_KEY (the .p8 file's text). It must have the
+# APP_STORE_CONNECT_ISSUER_ID and APP_STORE_CONNECT_KEY: the .p8 file's text, the same file in base64
+# (as the Keychain keeps it for ios/testflight.sh), or only the base64 between its BEGIN and END
+# lines, spaces and line breaks allowed. It must have the
 # Admin role, because only Admin keys may use the cloud-managed distribution certificate; any other
 # role fails with "Cloud signing permission error". The key is written to a private temp folder for
 # the run and deleted after.
@@ -71,7 +73,18 @@ fi
 key_dir="$(mktemp -d -t inkling-asc.XXXXXX)"
 trap 'rm -rf "$key_dir"' EXIT
 key="$key_dir/AuthKey_$APP_STORE_CONNECT_KEY_ID.p8"
-(umask 077 && printf '%s\n' "$APP_STORE_CONNECT_KEY" >"$key")
+p8="$APP_STORE_CONNECT_KEY"
+if ! grep -q 'BEGIN PRIVATE KEY' <<<"$p8"; then
+  body="$(tr -d ' \t\r\n' <<<"$p8")"
+  decoded="$(base64 -d <<<"$body" 2>/dev/null | tr -d '\0' || true)"
+  if grep -q 'BEGIN PRIVATE KEY' <<<"$decoded"; then
+    p8="$decoded"
+  else
+    p8="$(printf -- '-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----' "$(fold -w 64 <<<"$body")")"
+  fi
+fi
+(umask 077 && printf '%s\n' "$p8" >"$key")
+unset p8 body decoded
 
 cat >"$export_dir/ExportOptions.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

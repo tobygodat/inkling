@@ -496,7 +496,8 @@ One-time setup, in a browser:
    above the table.
 4. In GitHub, under the repo's Settings, Secrets and variables, Actions, add three repository
    secrets: `APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID`, and `APP_STORE_CONNECT_KEY`
-   holding the whole .p8 file, its BEGIN and END lines included
+   holding the .p8 file: its whole text, the file in base64, or only the long string between its
+   BEGIN and END lines
    (`gh secret set APP_STORE_CONNECT_KEY -R tobygodat/inkling < AuthKey_<id>.p8` does the last one).
    Then delete the downloaded .p8, or keep it only in a password manager.
 
