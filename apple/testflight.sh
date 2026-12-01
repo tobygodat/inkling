@@ -44,10 +44,9 @@ if [ "$archive_only" = 0 ]; then
   # half hour of building: a password manager may keep it with literal \n, quotes, or its line
   # breaks turned into spaces.
   key_dir="$(mktemp -d -t inkling-asc.XXXXXX)"
-  # macOS's bash 3.2 runs an EXIT trap in every $(...) as well, which would delete the key at the
-  # first one after this; only the script itself may.
+  # Only the script's own exit removes it, never a subshell's.
   trap 'if [ "$BASH_SUBSHELL" = 0 ]; then rm -rf "$key_dir"; fi' EXIT
-  key="$key_dir/AuthKey_$APP_STORE_CONNECT_KEY_ID.p8"
+  key_file="$key_dir/AuthKey_$APP_STORE_CONNECT_KEY_ID.p8"
   key_body() {
     local text
     text="${1//\\n/$'\n'}"
@@ -62,8 +61,8 @@ if [ "$archive_only" = 0 ]; then
     fi
   }
   body="$(key_body "$APP_STORE_CONNECT_KEY")"
-  (umask 077 && printf -- '-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----\n' "$(fold -w 64 <<<"$body")" >"$key")
-  if ! openssl pkey -in "$key" -noout 2>/dev/null; then
+  (umask 077 && printf -- '-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----\n' "$(fold -w 64 <<<"$body")" >"$key_file")
+  if ! openssl pkey -in "$key_file" -noout 2>/dev/null; then
     echo "error: APP_STORE_CONNECT_KEY is not a private key. Its key body is ${#body} characters; an App Store Connect .p8's is about 200, starting MIG." >&2
     exit 1
   fi
@@ -89,9 +88,9 @@ version="$(/usr/libexec/PlistBuddy -c 'Print :ApplicationProperties:CFBundleShor
 app="$archive/Products/Applications/Inkling.app"
 # App Store Connect refuses an iPhone app without its icon (ITMS-90713), and a build without an
 # answer on encryption waits in TestFlight for a click.
-for key in CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName ITSAppUsesNonExemptEncryption; do
-  if ! /usr/libexec/PlistBuddy -c "Print :$key" "$app/Info.plist" >/dev/null; then
-    echo "error: the archived Info.plist has no $key. The app holds:" >&2
+for entry in CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName ITSAppUsesNonExemptEncryption; do
+  if ! /usr/libexec/PlistBuddy -c "Print :$entry" "$app/Info.plist" >/dev/null; then
+    echo "error: the archived Info.plist has no $entry. The app holds:" >&2
     ls "$app" >&2
     exit 1
   fi
@@ -118,7 +117,7 @@ cat >"$export_dir/ExportOptions.plist" <<EOF
 EOF
 xcodebuild -exportArchive -archivePath "$archive" -exportOptionsPlist "$export_dir/ExportOptions.plist" \
   -exportPath "$export_dir" -allowProvisioningUpdates \
-  -authenticationKeyPath "$key" -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+  -authenticationKeyPath "$key_file" -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
   -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
 
 # The export must have signed it for this app on this team, for TestFlight.
@@ -130,5 +129,5 @@ for expected in "$team.$bundle_id" beta-reports-active; do
 done
 
 xcrun altool --upload-app -f "$export_dir/Inkling.ipa" -t ios --apiKey "$APP_STORE_CONNECT_KEY_ID" \
-  --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID" --p8-file-path "$key"
+  --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID" --p8-file-path "$key_file"
 echo "uploaded $display_name $version ($build) to TestFlight. It reaches the iPhone once App Store Connect has processed it."
