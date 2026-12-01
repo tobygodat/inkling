@@ -61,7 +61,7 @@ version="$(/usr/libexec/PlistBuddy -c 'Print :ApplicationProperties:CFBundleShor
 app="$archive/Products/Applications/Inkling.app"
 # App Store Connect refuses an iPhone app without its icon (ITMS-90713), and a build without an
 # answer on encryption waits in TestFlight for a click.
-for key in CFBundleIconName ITSAppUsesNonExemptEncryption; do
+for key in CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName ITSAppUsesNonExemptEncryption; do
   if ! /usr/libexec/PlistBuddy -c "Print :$key" "$app/Info.plist" >/dev/null; then
     echo "error: the archived Info.plist has no $key. The app holds:" >&2
     ls "$app" >&2
