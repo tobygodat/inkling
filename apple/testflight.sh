@@ -1,6 +1,6 @@
 #!/bin/bash
-# Archives the native SwiftUI iPhone app from apple/ as Inkling Dev (com.tobygodat.inkling.dev) in
-# Release for a real iPhone, signs it for the App Store (team Q6NAWA42Y2) and uploads it to
+# Archives the native SwiftUI iPhone app from apple/ as Inkling (com.tobygodat.inkling, the App Store
+# Connect app the GPUI app ios/ used to ship to) in Release for a real iPhone, signs it for the App Store (team Q6NAWA42Y2) and uploads it to
 # TestFlight. The TestFlight workflow (.github/workflows/testflight.yml) runs it on a GitHub macOS
 # runner, so a build reaches the iPhone with the Mac closed.
 #
@@ -33,18 +33,46 @@ work="$root/target/apple-testflight"
 archive="$work/Inkling.xcarchive"
 export_dir="$work/export"
 team="Q6NAWA42Y2"
-bundle_id="com.tobygodat.inkling.dev"
-display_name="Inkling Dev"
+bundle_id="com.tobygodat.inkling"
+display_name="Inkling"
 
 if [ "$archive_only" = 0 ]; then
   for name in APP_STORE_CONNECT_KEY_ID APP_STORE_CONNECT_ISSUER_ID APP_STORE_CONNECT_KEY; do
     [ -n "${!name:-}" ] || { echo "error: $name is not set; see ios/README.md, TestFlight from the cloud" >&2; exit 1; }
   done
+  # The key is rebuilt as a clean PEM from whatever form the secret holds, and checked before the
+  # half hour of building: a password manager may keep it with literal \n, quotes, or its line
+  # breaks turned into spaces.
+  key_dir="$(mktemp -d -t inkling-asc.XXXXXX)"
+  # Only the script's own exit removes it, never a subshell's.
+  trap 'if [ "$BASH_SUBSHELL" = 0 ]; then rm -rf "$key_dir"; fi' EXIT
+  key_file="$key_dir/AuthKey_$APP_STORE_CONNECT_KEY_ID.p8"
+  key_body() {
+    local text
+    text="${1//\\n/$'\n'}"
+    text="$(tr -d '"\r' <<<"$text")"
+    if grep -q 'BEGIN PRIVATE KEY' <<<"$text"; then
+      sed -e 's/.*-----BEGIN PRIVATE KEY-----//' -e 's/-----END PRIVATE KEY-----.*//' <<<"$(tr '\n' ' ' <<<"$text")" | tr -d ' \t'
+    else
+      local compact decoded
+      compact="$(tr -d ' \t\n' <<<"$text")"
+      decoded="$(base64 -d <<<"$compact" 2>/dev/null | tr -d '\0' || true)"
+      if grep -q 'BEGIN PRIVATE KEY' <<<"$decoded"; then key_body "$decoded"; else echo "$compact"; fi
+    fi
+  }
+  body="$(key_body "$APP_STORE_CONNECT_KEY")"
+  (umask 077 && printf -- '-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----\n' "$(fold -w 64 <<<"$body")" >"$key_file")
+  if ! openssl pkey -in "$key_file" -noout 2>/dev/null; then
+    echo "error: APP_STORE_CONNECT_KEY is not a private key. Its key body is ${#body} characters; an App Store Connect .p8's is about 200, starting MIG." >&2
+    exit 1
+  fi
+  unset body
 fi
 
-# The same bundle ID and display name as apple/ota.sh, passed as overrides so apple/project.yml
-# keeps com.tobygodat.inkling.native.
-apple/core.sh
+# Passed as overrides so apple/project.yml keeps com.tobygodat.inkling.native.
+# An iPhone archive needs only the iPhone slice. The TestFlight workflow builds InklingCore itself,
+# or restores it from its cache when the Rust is unchanged, and sets INKLING_CORE_READY.
+[ "${INKLING_CORE_READY:-}" = true ] || INKLING_CORE_TARGETS="aarch64-apple-darwin aarch64-apple-ios" apple/core.sh
 xcodegen generate --spec apple/project.yml --project apple --quiet
 rm -rf "$archive" "$export_dir"
 mkdir -p "$export_dir"
@@ -61,9 +89,9 @@ version="$(/usr/libexec/PlistBuddy -c 'Print :ApplicationProperties:CFBundleShor
 app="$archive/Products/Applications/Inkling.app"
 # App Store Connect refuses an iPhone app without its icon (ITMS-90713), and a build without an
 # answer on encryption waits in TestFlight for a click.
-for key in CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName ITSAppUsesNonExemptEncryption; do
-  if ! /usr/libexec/PlistBuddy -c "Print :$key" "$app/Info.plist" >/dev/null; then
-    echo "error: the archived Info.plist has no $key. The app holds:" >&2
+for entry in CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName ITSAppUsesNonExemptEncryption; do
+  if ! /usr/libexec/PlistBuddy -c "Print :$entry" "$app/Info.plist" >/dev/null; then
+    echo "error: the archived Info.plist has no $entry. The app holds:" >&2
     ls "$app" >&2
     exit 1
   fi
@@ -73,21 +101,6 @@ if [ "$archive_only" = 1 ]; then
   exit 0
 fi
 
-key_dir="$(mktemp -d -t inkling-asc.XXXXXX)"
-trap 'rm -rf "$key_dir"' EXIT
-key="$key_dir/AuthKey_$APP_STORE_CONNECT_KEY_ID.p8"
-p8="$APP_STORE_CONNECT_KEY"
-if ! grep -q 'BEGIN PRIVATE KEY' <<<"$p8"; then
-  body="$(tr -d ' \t\r\n' <<<"$p8")"
-  decoded="$(base64 -d <<<"$body" 2>/dev/null | tr -d '\0' || true)"
-  if grep -q 'BEGIN PRIVATE KEY' <<<"$decoded"; then
-    p8="$decoded"
-  else
-    p8="$(printf -- '-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----' "$(fold -w 64 <<<"$body")")"
-  fi
-fi
-(umask 077 && printf '%s\n' "$p8" >"$key")
-unset p8 body decoded
 
 cat >"$export_dir/ExportOptions.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -105,7 +118,7 @@ cat >"$export_dir/ExportOptions.plist" <<EOF
 EOF
 xcodebuild -exportArchive -archivePath "$archive" -exportOptionsPlist "$export_dir/ExportOptions.plist" \
   -exportPath "$export_dir" -allowProvisioningUpdates \
-  -authenticationKeyPath "$key" -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+  -authenticationKeyPath "$key_file" -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
   -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
 
 # The export must have signed it for this app on this team, for TestFlight.
@@ -117,5 +130,5 @@ for expected in "$team.$bundle_id" beta-reports-active; do
 done
 
 xcrun altool --upload-app -f "$export_dir/Inkling.ipa" -t ios --apiKey "$APP_STORE_CONNECT_KEY_ID" \
-  --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID" --p8-file-path "$key"
+  --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID" --p8-file-path "$key_file"
 echo "uploaded $display_name $version ($build) to TestFlight. It reaches the iPhone once App Store Connect has processed it."

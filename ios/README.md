@@ -437,8 +437,9 @@ Channels use separate bundle IDs so both stay installed on the same iPhone:
 
 - **TestFlight (`ios/testflight.sh`):** the GPUI iPhone app (`ios/`), `com.tobygodat.inkling` ("Inkling").
 - **Over-the-air (`apple/ota.sh`):** the native SwiftUI iPhone app (`apple/`), `com.tobygodat.inkling.dev` ("Inkling Dev").
-- **TestFlight from the cloud (`apple/testflight.sh`, the TestFlight workflow):** the same native
-  app and bundle ID as over-the-air, signed for the App Store on a GitHub macOS runner. See
+- **TestFlight from the cloud (`apple/testflight.sh`, the TestFlight workflow):** the native app
+  under the TestFlight app's bundle ID, `com.tobygodat.inkling` ("Inkling"), signed for the App
+  Store on a GitHub macOS runner. It replaces the GPUI app on the iPhone. See
   [TestFlight from the cloud](#testflight-from-the-cloud).
 
 Because iOS isolates each bundle ID's sandbox and Keychain access group, Inkling Dev keeps its own
@@ -474,9 +475,11 @@ Actions tab (TestFlight, Run workflow, pick a branch), or from a thread with
 The repo is public, so its macOS minutes are free. The build shows in the TestFlight app on the
 iPhone a few minutes after the run, once App Store Connect has processed it.
 
-It ships Inkling Dev (`com.tobygodat.inkling.dev`), the bundle ID over-the-air builds use, so a
-TestFlight build replaces an over-the-air one on the iPhone, and the GPUI app
-(`com.tobygodat.inkling`) stays beside it.
+It ships the native app as Inkling (`com.tobygodat.inkling`), the App Store Connect app
+`ios/testflight.sh` uploads the GPUI app to (Toby's choice, 2026-12-01), so it replaces the GPUI
+app on the iPhone and starts with that app's sandbox, whose data the native app doesn't read. An
+upload from either script installs as the newest build. Over-the-air builds
+(`com.tobygodat.inkling.dev`) stay beside it.
 
 The archive is unsigned and only the export signs, with the cloud-managed distribution
 certificate, so no certificate or profile is stored anywhere. A runner that signed the archive
@@ -486,10 +489,8 @@ with fails with `Cloud signing permission error`, so the workflow has its own.
 
 One-time setup, in a browser:
 
-1. In App Store Connect, under Apps, add a New App: iOS, any name not taken on the App Store
-   (it is what TestFlight shows, such as "Inkling Dev"), bundle ID `com.tobygodat.inkling.dev`,
-   any SKU (`inkling-dev`).
-2. In that app's TestFlight tab, add an internal testing group with yourself in it and automatic
+1. App Store Connect already has the Inkling app (`com.tobygodat.inkling`) from `ios/testflight.sh`.
+2. In its TestFlight tab, add an internal testing group with yourself in it and automatic
    distribution on, so each processed build goes to the iPhone without a click.
 3. Under Users and Access, Integrations, App Store Connect API, Team Keys, generate a key with
    **Admin** access. Download the .p8 (Apple offers it once) and note the Key ID and the Issuer ID

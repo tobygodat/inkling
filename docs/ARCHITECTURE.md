@@ -422,7 +422,7 @@ more than 10 ms of CPU, so it never parses a book.
   signed with HMAC under a key derived from `SECRET_KEY`, which expires 24 hours after the upload,
   because iOS fetches the manifest and the .ipa without cookies. TestFlight (`ios/testflight.sh`)
   ships the GPUI iPhone app (`ios/`, `com.tobygodat.inkling`), and the TestFlight workflow
-  (`apple/testflight.sh`) ships the native one as Inkling Dev from a GitHub macOS runner.
+  (`apple/testflight.sh`) ships the native one to the same app from a GitHub macOS runner.
 
 ## External services
 Anthropic, OpenAI and Google's generative language API, each called directly with the user's key.

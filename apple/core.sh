@@ -12,7 +12,9 @@ cd "$(dirname "$0")/.."
 
 profile=${PROFILE:-release}
 folder=$([ "$profile" = dev ] && echo debug || echo "$profile")
-targets=(aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim)
+# INKLING_CORE_TARGETS narrows the slices; the Mac one is always needed, for uniffi-bindgen.
+# shellcheck disable=SC2206
+targets=(${INKLING_CORE_TARGETS:-aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim})
 package=apple/InklingCore
 generated=target/inkling-ffi-swift
 

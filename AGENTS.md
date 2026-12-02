@@ -83,8 +83,9 @@ Homebrew's rustup keeps its proxies off `PATH`. Run `export PATH=/opt/homebrew/o
   Keychain (service `inkling-ota`, account `upload-token`). It needs the one-time setup in
   `ios/README.md` (R2 bucket, upload token, registered UDID) and the Worker deployed with its
   `/builds` routes. Feedback threads don't use it.
-- `apple/testflight.sh [build number]` archives the same app as `apple/ota.sh` (Inkling Dev,
-  `com.tobygodat.inkling.dev`) unsigned, signs it for the App Store in the cloud with the Admin App
+- `apple/testflight.sh [build number]` archives the native app as Inkling (`com.tobygodat.inkling`,
+  the TestFlight app `ios/testflight.sh` also uploads to, so the newest upload of either is what
+  installs) unsigned, signs it for the App Store in the cloud with the Admin App
   Store Connect API key in `APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID` and
   `APP_STORE_CONNECT_KEY`, and uploads it to TestFlight. The TestFlight workflow runs it on a GitHub
   macOS runner from the repo's secrets, so a cloud thread ships a build with Toby's Mac closed:
