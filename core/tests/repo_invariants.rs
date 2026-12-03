@@ -273,6 +273,8 @@ fn mcp_tools_and_protocol_versions_stay_in_sync_between_local_and_worker() {
     let local_tools_src = fs::read_to_string(root.join("mcp/src/tools.rs")).expect("read mcp/src/tools.rs");
     let worker_mcp_src = fs::read_to_string(root.join("server/src/mcp.ts")).expect("read server/src/mcp.ts");
 
+    // Exempted tools are checked bidirectionally so implementing one forces removing the stale exemption.
+    let worker_exempt = ["list_highlights"];
     let tools = tools_json.as_array().expect("mcp/tools.json is an array");
     assert!(!tools.is_empty());
     for tool in tools {
@@ -281,9 +283,15 @@ fn mcp_tools_and_protocol_versions_stay_in_sync_between_local_and_worker() {
             local_tools_src.contains(&format!("\"{name}\" =>")),
             "mcp/tools.json defines `{name}` but mcp/src/tools.rs does not dispatch it"
         );
-        if name != "list_highlights" {
+        let worker_dispatches = worker_mcp_src.contains(&format!("case \"{name}\":"));
+        if worker_exempt.contains(&name) {
             assert!(
-                worker_mcp_src.contains(&format!("case \"{name}\":")),
+                !worker_dispatches,
+                "server/src/mcp.ts now dispatches `{name}`; remove the stale exemption from core/tests/repo_invariants.rs"
+            );
+        } else {
+            assert!(
+                worker_dispatches,
                 "mcp/tools.json defines `{name}` but server/src/mcp.ts does not dispatch it"
             );
         }

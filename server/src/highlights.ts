@@ -104,19 +104,23 @@ export async function upsertHighlights(request: Request, env: Env, id: string): 
 
   for (const h of highlights) {
     const highlightId = await sha256Hex(`${id}\n${h.chapter}\n${h.start}\n${h.end}\n${h.words}`);
+    const trimmed = h.note?.trim();
+    const note = trimmed ? h.note : null;
 
     const { meta } = await env.DB.prepare(
       `INSERT INTO highlights (id, book_id, chapter, start_byte, end_byte, words, note, made)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO NOTHING`,
     )
-      .bind(highlightId, id, h.chapter, h.start, h.end, h.words, h.note ?? null, h.made)
+      .bind(highlightId, id, h.chapter, h.start, h.end, h.words, note, h.made)
       .run();
 
     if (meta.changes > 0) {
       added++;
-    } else if (h.note) {
-      await env.DB.prepare("UPDATE highlights SET note = ? WHERE id = ? AND note IS NULL").bind(h.note, highlightId).run();
+    } else if (note) {
+      await env.DB.prepare("UPDATE highlights SET note = ? WHERE id = ? AND (note IS NULL OR trim(note) = '')")
+        .bind(note, highlightId)
+        .run();
     }
   }
 
