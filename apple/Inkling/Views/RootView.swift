@@ -17,11 +17,6 @@ struct RootView: View {
             PhoneRoot()
             #endif
         }
-        #if os(iOS)
-        .overlay {
-            if DevFeedback.shows { DevFeedbackOverlay() }
-        }
-        #endif
         .environment(\.palette, palette)
         .tint(Color(palette.ink))
         #if os(iOS)
