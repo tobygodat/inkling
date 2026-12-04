@@ -57,6 +57,16 @@ fn pride_and_prejudice_epub() {
     let again = prepare(lib.dir(), &fixture("pride-and-prejudice.epub")).unwrap();
     lib.add(&again).unwrap();
     assert_eq!(lib.entries().len(), 1);
+
+    // Cover image matches the edition's own cover inside the archive.
+    let cover_name = prepared.cover.as_deref().expect("this edition names a cover");
+    let stored = std::fs::read(dir.path().join("covers").join(cover_name)).unwrap();
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(fixture("pride-and-prejudice.epub")).unwrap()).unwrap();
+    let cover_entry = (0..archive.len()).map(|i| archive.name_for_index(i).unwrap().unwrap().to_string()).find(|n| n.ends_with("_cover.jpg")).unwrap();
+    let mut original = Vec::new();
+    std::io::Read::read_to_end(&mut archive.by_name(&cover_entry).unwrap(), &mut original).unwrap();
+    assert_eq!(stored, original, "the stored cover is the one the book names");
+    assert!(cover_name.ends_with(".jpg"));
 }
 
 #[test]
@@ -75,20 +85,4 @@ fn rfc_2616_pdf() {
     assert!(all.iter().all(|t| !t.starts_with("RFC 2616 HTTP/1.1 June 1999")), "page headers are dropped");
     let abstract_ = all.iter().find(|t| t.starts_with("The Hypertext Transfer Protocol (HTTP) is an application-level")).expect("the abstract");
     assert!(abstract_.ends_with("the typing and negotiation of data representation, allowing systems to be built independently of the data being transferred."), "{abstract_}");
-}
-
-#[test]
-fn pride_and_prejudice_keeps_its_own_cover() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = fixture("pride-and-prejudice.epub");
-    let prepared = inkling_books::prepare(dir.path(), &path).unwrap();
-    let name = prepared.cover.as_deref().expect("this edition names a cover");
-    let stored = std::fs::read(dir.path().join("covers").join(name)).unwrap();
-
-    let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
-    let entry = (0..archive.len()).map(|i| archive.name_for_index(i).unwrap().unwrap().to_string()).find(|n| n.ends_with("_cover.jpg")).unwrap();
-    let mut original = Vec::new();
-    std::io::Read::read_to_end(&mut archive.by_name(&entry).unwrap(), &mut original).unwrap();
-    assert_eq!(stored, original, "the stored cover is the one the book names");
-    assert!(name.ends_with(".jpg"));
 }

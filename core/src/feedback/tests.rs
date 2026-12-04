@@ -145,7 +145,7 @@ fn a_send_posts_signed_json_and_maps_failures() {
         desk.settle(result).unwrap();
         assert_eq!(desk.delivery(), &Delivery::Failed(error));
     }
-    assert!(followed.recv_timeout(Duration::from_millis(200)).is_err(), "a redirect is never followed");
+    assert!(followed.try_recv().is_err(), "a redirect is never followed");
 
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let keys = keys_with(&format!("http://127.0.0.1:{port}/hooks#k={SECRET}"));

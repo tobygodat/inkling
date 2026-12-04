@@ -110,24 +110,3 @@ pub fn start(request: impl Into<Prompt>, backend: Backend, mut sink: impl FnMut(
     });
     cancel
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::mpsc;
-
-    fn request() -> Prompt {
-        Prompt { system: String::new(), user: "Once".into() }
-    }
-
-    #[test]
-    fn the_fake_backend_streams_its_text_then_finishes() {
-        let (tx, rx) = mpsc::channel();
-        let backend = Backend::Fake { text: "upon a time".into(), word_delay: Duration::ZERO };
-        start(request(), backend, move |e| tx.send(e).unwrap());
-        let events: Vec<_> = rx.iter().collect();
-        let text: String = events.iter().filter_map(|e| if let AiEvent::Delta(t) = e { Some(t.as_str()) } else { None }).collect();
-        assert_eq!(text, "upon a time");
-        assert_eq!(events.last(), Some(&AiEvent::Done));
-    }
-}

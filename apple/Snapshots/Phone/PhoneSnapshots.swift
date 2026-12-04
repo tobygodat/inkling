@@ -940,7 +940,12 @@ nonisolated final class PhoneSnapshots: XCTestCase {
 
     @MainActor private func launch(data: String, demo: Bool, devFeedback: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchEnvironment = ["INKLING_DATA_DIR": data, "INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": appearance]
+        app.launchEnvironment = [
+            "INKLING_DATA_DIR": data,
+            "INKLING_FAKE_AI": "1",
+            "INKLING_FAKE_DELAY_MS": environment["INKLING_FAKE_DELAY_MS"] ?? "5",
+            "INKLING_APPEARANCE": appearance,
+        ]
         if devFeedback {
             app.launchEnvironment["INKLING_DEV_FEEDBACK"] = "1"
         }

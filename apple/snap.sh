@@ -25,6 +25,7 @@ trap 'rm -rf "$temp"' EXIT
 export TEST_RUNNER_INKLING_DEMO="$root/apple/Demo"
 export TEST_RUNNER_INKLING_FIXTURES="$root/target/fixtures"
 export TEST_RUNNER_INKLING_FAKE_AI=1
+export TEST_RUNNER_INKLING_FAKE_DELAY_MS="${INKLING_FAKE_DELAY_MS:-5}"
 derived="$root/target/apple"
 # The result bundle stays in target/apple for a failure to be read: xcrun xcresulttool get test-results tests --path <it>.
 rm -rf "$derived/$where".xcresult "$derived/$where"-*.xcresult

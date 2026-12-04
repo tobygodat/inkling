@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { forwardPending } from "../src/feedback";
 import { ORIGIN, bearer, call, signIn } from "./signin";
@@ -47,11 +47,20 @@ function fakeWebhook(status = 204) {
   return notices;
 }
 
-async function device() {
-  const { token } = await signIn({ scope: "sync", tick: ["sync"], resource: `${ORIGIN}/v1` });
+let cachedToken = "";
 
-  return token!;
+async function device() {
+  if (!cachedToken) {
+    const { token } = await signIn({ scope: "sync", tick: ["sync"], resource: `${ORIGIN}/v1` });
+    cachedToken = token!;
+  }
+
+  return cachedToken;
 }
+
+beforeAll(async () => {
+  await device();
+});
 
 const putClip = (token: string, id: string) =>
   call(`/v1/feedback/${id}/clip`, { method: "PUT", headers: { authorization: `Bearer ${token}`, "content-type": "video/mp4" }, body: CLIP });

@@ -6,10 +6,15 @@ const SAVE_TOKEN = "test-save-token";
 
 const ARTICLE_HTML = `<!doctype html><html><head><title>Notes on the tide</title></head><body><article><h1>Notes on the tide</h1><p>The tide came in slowly over the flats.</p></article></body></html>`;
 
-async function syncToken() {
-  const { token } = await signIn({ scope: "sync offline_access", tick: ["sync"], resource: "http://localhost/v1" });
+let cachedSyncToken = "";
 
-  return token!;
+async function syncToken() {
+  if (!cachedSyncToken) {
+    const { token } = await signIn({ scope: "sync offline_access", tick: ["sync"], resource: "http://localhost/v1" });
+    cachedSyncToken = token!;
+  }
+
+  return cachedSyncToken;
 }
 
 function fakePages(pages: Record<string, () => Response>) {
