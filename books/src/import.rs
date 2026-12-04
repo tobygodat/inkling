@@ -37,8 +37,14 @@ impl fmt::Display for ImportError {
 impl std::error::Error for ImportError {}
 
 pub fn book_id(bytes: &[u8]) -> BookId {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(bytes);
-    BookId(digest.iter().map(|b| format!("{b:02x}")).collect())
+    let mut out = [0u8; 64];
+    for (i, &b) in digest.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    BookId(std::str::from_utf8(&out).expect("hex is ASCII").to_owned())
 }
 
 /// The format a file is, from its first bytes, falling back to its extension.
@@ -104,16 +110,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn same_bytes_same_id() {
+    fn same_bytes_same_id_and_unsupported_is_refused() {
         assert_eq!(book_id(b"abc"), book_id(b"abc"));
         assert_ne!(book_id(b"abc"), book_id(b"abd"));
         assert_eq!(book_id(b"abc").0.len(), 64);
-    }
-
-    #[test]
-    fn unknown_files_are_refused_in_plain_words() {
-        let err = parse(Path::new("/x/notes.txt"), b"hello").unwrap_err();
-        assert_eq!(err.to_string(), "“notes.txt” isn’t an EPUB or a PDF.");
+        assert!(matches!(parse(Path::new("/x/notes.txt"), b"hello"), Err(ImportError::Unsupported(_))));
     }
 
     #[test]

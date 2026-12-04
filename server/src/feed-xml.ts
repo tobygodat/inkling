@@ -1,7 +1,9 @@
 // Dependency-free RSS 2.0, Atom 1.0, and RSS 1.0/RDF XML parser plus HTML feed autodiscovery.
 // Keeps feed polling well under Cloudflare's 10 ms CPU limit.
 
-import { canonicalUrl } from "./fetch";
+import { attr, decodeEntities, fastTrim, normalizeDate, resolveOptionalUrl, stripTags, unwrapValue } from "./feed-text";
+
+export { stripTags } from "./feed-text";
 
 export interface ParsedFeedItem {
   guid: string;
@@ -19,164 +21,233 @@ export interface ParsedFeed {
   items: ParsedFeedItem[];
 }
 
-const NAMED_ENTITIES = new Map([
-  ["amp", "&"],
-  ["lt", "<"],
-  ["gt", ">"],
-  ["quot", '"'],
-  ["apos", "'"],
-  ["nbsp", " "],
-]);
+interface LinkPick {
+  link: string | null;
+  fallback: string | null;
+}
 
-function decodeEntities(raw: string): string {
-  return raw.replaceAll(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/giu, (full, entity: string) => {
-    const lower = entity.toLowerCase();
+const LINK_TAG_RE = /<link\b[^>]*>/giu;
+const isWs = (c: number) => c === 32 || c === 9 || c === 10 || c === 13;
 
-    if (lower.startsWith("#x")) {
-      const code = Number.parseInt(lower.slice(2), 16);
+function eqLower(xml: string, at: number, len: number, lit: string): boolean {
+  if (len !== lit.length) return false;
 
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : full;
+  for (let i = 0; i < len; i++) {
+    let c = xml.charCodeAt(at + i);
+
+    if (c >= 65 && c <= 90) c += 32;
+
+    if (c !== lit.charCodeAt(i)) return false;
+  }
+
+  return true;
+}
+
+function sameRange(xml: string, a: number, b: number, len: number): boolean {
+  for (let i = 0; i < len; i++) {
+    if (xml.charCodeAt(a + i) !== xml.charCodeAt(b + i)) return false;
+  }
+
+  return true;
+}
+
+function recordAtomLink(tag: string, base: string, state: LinkPick): void {
+  const href = attr(tag, "href");
+
+  if (!href) return;
+  const rel = (attr(tag, "rel") ?? "alternate").toLowerCase();
+
+  if (rel === "alternate" && !state.link) state.link = resolveOptionalUrl(href, base);
+  else if (!state.fallback && rel !== "self" && rel !== "hub") state.fallback = resolveOptionalUrl(href, base);
+}
+
+// Slot indices: 1=link 2=guid 3=id 4=title 5=dc:creator 6=author 7=pubdate 8=dc:date
+// 9=published 10=updated 11=content:encoded 12=content 13=description 14=summary
+function classifyTag(xml: string, at: number, len: number): number {
+  let c = xml.charCodeAt(at);
+
+  if (c >= 65 && c <= 90) c += 32;
+
+  switch (c) {
+    case 116: return eqLower(xml, at, len, "title") ? 4 : 0;
+    case 108: return eqLower(xml, at, len, "link") ? 1 : 0;
+    case 103: return eqLower(xml, at, len, "guid") ? 2 : 0;
+    case 105: return eqLower(xml, at, len, "id") ? 3 : 0;
+    case 100:
+      if (len === 10) return eqLower(xml, at, len, "dc:creator") ? 5 : 0;
+
+      if (len === 11) return eqLower(xml, at, len, "description") ? 13 : 0;
+
+      return eqLower(xml, at, len, "dc:date") ? 8 : 0;
+    case 99:
+      return len === 15 ? (eqLower(xml, at, len, "content:encoded") ? 11 : 0) : eqLower(xml, at, len, "content") ? 12 : 0;
+    case 112:
+      return len === 7 ? (eqLower(xml, at, len, "pubdate") ? 7 : 0) : eqLower(xml, at, len, "published") ? 9 : 0;
+    case 97: return eqLower(xml, at, len, "author") ? 6 : 0;
+    case 117: return eqLower(xml, at, len, "updated") ? 10 : 0;
+    case 115: return eqLower(xml, at, len, "summary") ? 14 : 0;
+    default: return 0;
+  }
+}
+
+function parseEntry(xml: string, start: number, limit: number, base: string, isAtom: boolean, endTag: string, items: ParsedFeedItem[]): number {
+  const links: LinkPick = { link: null, fallback: null };
+  const s: (string | null)[] = [null, null, null, null, null, null, null, null, null, null, null, null, null, null, null];
+  let pos = xml.indexOf("<", start);
+  let nextPos = limit;
+
+  while (pos !== -1 && pos < limit) {
+    const first = xml.charCodeAt(pos + 1);
+
+    if (first === 47 && eqLower(xml, pos + 2, endTag.length, endTag) && xml.charCodeAt(pos + 2 + endTag.length) === 62) {
+      nextPos = pos + 3 + endTag.length;
+      break;
     }
 
-    if (lower.startsWith("#")) {
-      const code = Math.trunc(Number(lower.slice(1)));
-
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : full;
+    if (first === 33 || first === 47 || first === 63) {
+      const marker = first === 33 && xml.startsWith("<!--", pos) ? "-->" : first === 33 && xml.startsWith("<![CDATA[", pos) ? "]]>" : ">";
+      const stop = xml.indexOf(marker, pos + 2);
+      pos = stop === -1 ? -1 : xml.indexOf("<", stop + marker.length);
+      continue;
     }
 
-    return NAMED_ENTITIES.get(lower) ?? full;
+    const tagStart = pos;
+    let nameEnd = pos + 1;
+
+    while (nameEnd < limit && xml.charCodeAt(nameEnd) !== 62 && xml.charCodeAt(nameEnd) !== 47 && !isWs(xml.charCodeAt(nameEnd))) nameEnd++;
+    const nameLen = nameEnd - (pos + 1);
+    const gt = xml.charCodeAt(nameEnd) === 62 ? nameEnd : xml.indexOf(">", nameEnd);
+
+    if (gt === -1 || gt >= limit) break;
+    const code = classifyTag(xml, pos + 1, nameLen);
+
+    if (xml.charCodeAt(gt - 1) === 47) {
+      if (code === 1 && isAtom) recordAtomLink(xml.slice(tagStart, gt + 1), base, links);
+      pos = xml.indexOf("<", gt + 1);
+      continue;
+    }
+
+    let val: string | null = null;
+    const nextLt = xml.indexOf("<", gt + 1);
+
+    if (nextLt !== -1 && nextLt < limit && xml.charCodeAt(nextLt + 1) === 47 && xml.charCodeAt(nextLt + 2 + nameLen) === 62 && sameRange(xml, pos + 1, nextLt + 2, nameLen)) {
+      if (code !== 0) {
+        const raw = fastTrim(xml.slice(gt + 1, nextLt));
+        val = (raw.includes("&") ? decodeEntities(raw).trim() : raw) || null;
+      }
+
+      pos = xml.indexOf("<", nextLt + 3 + nameLen);
+    } else if (nextLt !== -1 && nextLt < limit && xml.charCodeAt(nextLt + 1) === 33 && xml.startsWith("<![CDATA[", nextLt)) {
+      const cdataEnd = xml.indexOf("]]>", nextLt + 9);
+      const closeTag = cdataEnd !== -1 && cdataEnd < limit ? xml.indexOf("</", cdataEnd + 3) : -1;
+      const closeGt = closeTag !== -1 && closeTag < limit ? xml.indexOf(">", closeTag + 2) : -1;
+
+      if (closeGt !== -1 && closeGt < limit) {
+        if (code !== 0) val = fastTrim(xml.slice(nextLt + 9, cdataEnd)) || null;
+        pos = xml.indexOf("<", closeGt + 1);
+      } else {
+        pos = xml.indexOf("<", gt + 1);
+      }
+    } else {
+      const close = `</${xml.slice(pos + 1, nameEnd)}>`;
+      const closeAt = xml.indexOf(close, gt + 1);
+
+      if (closeAt !== -1 && closeAt < limit) {
+        if (code !== 0) val = unwrapValue(xml.slice(gt + 1, closeAt)) || null;
+        pos = xml.indexOf("<", closeAt + close.length);
+      } else {
+        pos = xml.indexOf("<", gt + 1);
+      }
+    }
+
+    if (code === 1) {
+      if (isAtom) recordAtomLink(xml.slice(tagStart, gt + 1), base, links);
+      else if (!links.link && val) links.link = resolveOptionalUrl(val, base);
+    } else if (code > 1 && !s[code] && val) {
+      s[code] = val;
+    }
+  }
+
+  const chosenLink = links.link ?? links.fallback;
+  const itemTitle = stripTags(s[4] ?? "") || chosenLink || "Untitled";
+  const authorRaw = s[6];
+  let author: string | null = null;
+
+  if (isAtom && authorRaw) {
+    const m = authorRaw.match(/<name(?:\s[^>]*)?>([\s\S]*?)<\/name>/iu);
+    author = stripTags(m?.[1] ? unwrapValue(m[1]) : authorRaw) || null;
+  } else {
+    author = s[5] ?? authorRaw ? stripTags(s[5] ?? authorRaw ?? "") || null : null;
+  }
+
+  const published = normalizeDate(isAtom ? (s[9] ?? s[10] ?? null) : (s[7] ?? s[8] ?? s[9] ?? s[10] ?? null));
+  const id = isAtom ? s[3] : s[2];
+
+  items.push({
+    guid: id ?? chosenLink ?? `${itemTitle}|${published ?? ""}`,
+    link: chosenLink,
+    title: itemTitle,
+    author,
+    published,
+    contentHtml: isAtom ? (s[12] ?? null) : (s[11] ?? s[12] ?? null),
+    summaryHtml: isAtom ? (s[14] ?? null) : (s[13] ?? s[14] ?? null),
   });
-}
 
-function unwrapValue(raw: string): string {
-  const trimmed = raw.trim();
-
-  if (trimmed.includes("<![CDATA[")) {
-    return trimmed.replaceAll(/<!\[CDATA\[([\s\S]*?)\]\]>/gu, "$1").trim();
-  }
-
-  return decodeEntities(trimmed).trim();
-}
-
-export function stripTags(html: string): string {
-  return decodeEntities(html.replaceAll(/<[^>]+>/gu, " "))
-    .replaceAll(/\s+/gu, " ")
-    .trim();
-}
-
-function firstTag(xml: string, names: string[]): string | null {
-  for (const name of names) {
-    const pattern = new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)</${name}>`, "iu");
-    const match = xml.match(pattern);
-
-    if (match?.[1] !== undefined) {
-      const value = unwrapValue(match[1]);
-
-      if (value) return value;
-    }
-  }
-
-  return null;
-}
-
-function attr(tag: string, name: string): string | null {
-  const match = tag.match(new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\\x60]+))`, "iu"));
-  const value = match?.[1] ?? match?.[2] ?? match?.[3];
-
-  return value ? decodeEntities(value).trim() : null;
-}
-
-function resolveOptionalUrl(raw: string | null, base: string): string | null {
-  if (!raw) return null;
-
-  try {
-    const resolved = new URL(raw.trim(), base);
-
-    if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return null;
-
-    return canonicalUrl(resolved.toString());
-  } catch {
-    return null;
-  }
-}
-
-function normalizeDate(raw: string | null): string | null {
-  if (!raw) return null;
-  const parsed = Date.parse(raw);
-
-  if (Number.isNaN(parsed)) return raw;
-
-  return new Date(parsed).toISOString().replace(/\.\d{3}Z$/u, "Z");
-}
-
-function atomLink(fragment: string, base: string): string | null {
-  const tags = fragment.match(/<link\b[^>]*>/giu) ?? [];
-  let fallback: string | null = null;
-
-  for (const tag of tags) {
-    const href = attr(tag, "href");
-
-    if (!href) continue;
-    const rel = (attr(tag, "rel") ?? "alternate").toLowerCase();
-
-    if (rel === "alternate") return resolveOptionalUrl(href, base);
-
-    if (!fallback && rel !== "self" && rel !== "hub") fallback = resolveOptionalUrl(href, base);
-  }
-
-  return fallback;
+  return nextPos;
 }
 
 /** Parses an RSS 2.0, Atom 1.0, or RSS 1.0/RDF XML document, or returns null if it isn't a feed. */
 export function parseFeed(xml: string, feedUrl: string): ParsedFeed | null {
-  const trimmed = xml.trim();
-  const isAtom = /<feed(?:\s[^>]*)?>/iu.test(trimmed);
-  const isRss = /<rss(?:\s[^>]*)?>/iu.test(trimmed) || /<rdf:RDF(?:\s[^>]*)?>/iu.test(trimmed) || /<channel(?:\s[^>]*)?>/iu.test(trimmed);
+  const lead = xml.slice(0, 2048);
+  let isAtom = /<feed(?:\s[^>]*)?>/iu.test(lead);
+  let isRss = !isAtom && /<(?:rss|rdf:RDF|channel)(?:\s[^>]*)?>/iu.test(lead);
 
-  if (!isAtom && !isRss) return null;
-
-  if (isAtom) {
-    const firstEntry = trimmed.search(/<entry(?:\s[^>]*)?>/iu);
-    const header = firstEntry === -1 ? trimmed : trimmed.slice(0, firstEntry);
-    const title = stripTags(firstTag(header, ["title"]) ?? "") || new URL(feedUrl).hostname;
-    const siteUrl = atomLink(header, feedUrl);
-    const base = siteUrl ?? feedUrl;
-    const items: ParsedFeedItem[] = [];
-
-    for (const match of trimmed.matchAll(/<entry(?:\s[^>]*)?>([\s\S]*?)<\/entry>/giu)) {
-      const body = match[1] ?? "";
-      const link = atomLink(body, base);
-      const id = firstTag(body, ["id"]);
-      const itemTitle = stripTags(firstTag(body, ["title"]) ?? "") || link || "Untitled";
-      const authorBlock = firstTag(body, ["author"]);
-      const author = authorBlock ? stripTags(firstTag(authorBlock, ["name"]) ?? authorBlock) || null : null;
-      const published = normalizeDate(firstTag(body, ["published", "updated"]));
-      const contentHtml = firstTag(body, ["content"]);
-      const summaryHtml = firstTag(body, ["summary"]);
-      const guid = id ?? link ?? `${itemTitle}|${published ?? ""}`;
-      items.push({ guid, link, title: itemTitle, author, published, contentHtml, summaryHtml });
-    }
-
-    return { title, siteUrl, items };
+  if (!isAtom && !isRss) {
+    isAtom = /<feed(?:\s[^>]*)?>/iu.test(xml);
+    isRss = !isAtom && /<(?:rss|rdf:RDF|channel)(?:\s[^>]*)?>/iu.test(xml);
   }
 
-  const firstItem = trimmed.search(/<item(?:\s[^>]*)?>/iu);
-  const header = firstItem === -1 ? trimmed : trimmed.slice(0, firstItem);
-  const title = stripTags(firstTag(header, ["title"]) ?? "") || new URL(feedUrl).hostname;
-  const siteUrl = resolveOptionalUrl(firstTag(header, ["link"]), feedUrl);
+  if (!isAtom && !isRss) return null;
+  const tagName = isAtom ? "entry" : "item";
+  const open = `<${tagName}`;
+  let cursor = xml.indexOf(open);
+  const header = cursor === -1 ? xml : xml.slice(0, cursor);
+  const headerTitle = header.match(/<title(?:\s[^>]*)?>([\s\S]*?)<\/title>/iu)?.[1];
+  const title = stripTags(headerTitle ? unwrapValue(headerTitle) : "") || new URL(feedUrl).hostname;
+  const headerLinks: LinkPick = { link: null, fallback: null };
+
+  if (isAtom) {
+    for (const tag of header.match(LINK_TAG_RE) ?? []) recordAtomLink(tag, feedUrl, headerLinks);
+  } else {
+    const m = header.match(/<link(?:\s[^>]*)?>([\s\S]*?)<\/link>/iu)?.[1];
+    headerLinks.link = resolveOptionalUrl(m ? unwrapValue(m) : null, feedUrl);
+  }
+
+  const siteUrl = headerLinks.link ?? headerLinks.fallback;
   const base = siteUrl ?? feedUrl;
   const items: ParsedFeedItem[] = [];
 
-  for (const match of trimmed.matchAll(/<item(?:\s[^>]*)?>([\s\S]*?)<\/item>/giu)) {
-    const body = match[1] ?? "";
-    const link = resolveOptionalUrl(firstTag(body, ["link"]), base);
-    const guid = firstTag(body, ["guid"]) ?? link;
-    const itemTitle = stripTags(firstTag(body, ["title"]) ?? "") || link || "Untitled";
-    const author = stripTags(firstTag(body, ["dc:creator", "author"]) ?? "") || null;
-    const published = normalizeDate(firstTag(body, ["pubDate", "dc:date", "published", "updated"]));
-    const contentHtml = firstTag(body, ["content:encoded", "content"]);
-    const summaryHtml = firstTag(body, ["description", "summary"]);
-    items.push({ guid: guid ?? `${itemTitle}|${published ?? ""}`, link, title: itemTitle, author, published, contentHtml, summaryHtml });
+  if (cursor === -1) {
+    for (const match of xml.matchAll(new RegExp(`<${tagName}(?:\\s[^>]*)?>([\\s\\S]*?)</${tagName}>`, "giu"))) {
+      const body = match[1] ?? "";
+      parseEntry(body, 0, body.length, base, isAtom, tagName, items);
+    }
+  } else {
+    while (cursor !== -1) {
+      const after = cursor + open.length;
+      const ch = xml.charCodeAt(after);
+
+      if (ch !== 62 && !isWs(ch)) {
+        cursor = xml.indexOf(open, after);
+        continue;
+      }
+
+      const gt = ch === 62 ? after : xml.indexOf(">", after);
+
+      if (gt === -1) break;
+      const nextPos = parseEntry(xml, gt + 1, xml.length, base, isAtom, tagName, items);
+      cursor = xml.indexOf(open, nextPos);
+    }
   }
 
   return { title, siteUrl, items };
@@ -184,11 +255,12 @@ export function parseFeed(xml: string, feedUrl: string): ParsedFeed | null {
 
 /** Finds `<link rel="alternate" type="application/rss+xml|application/atom+xml" href="...">` in HTML. */
 export function discoverFeedUrl(html: string, pageUrl: string): string | null {
-  for (const match of html.matchAll(/<link\b[^>]*>/giu)) {
-    const tag = match[0];
-    const rel = (attr(tag, "rel") ?? "").toLowerCase().split(/\s+/u);
+  const headEnd = html.indexOf("</head>");
 
-    if (!rel.includes("alternate")) continue;
+  for (const match of (headEnd === -1 ? html : html.slice(0, headEnd)).matchAll(LINK_TAG_RE)) {
+    const tag = match[0];
+
+    if (!(attr(tag, "rel") ?? "").toLowerCase().split(/\s+/u).includes("alternate")) continue;
     const type = (attr(tag, "type") ?? "").toLowerCase();
 
     if (type !== "application/rss+xml" && type !== "application/atom+xml") continue;

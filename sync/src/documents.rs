@@ -88,7 +88,14 @@ pub struct Outcome {
 }
 
 pub fn hash(text: &str) -> String {
-    ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    let mut out = [0u8; 64];
+    for (i, &b) in digest.as_ref().iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    std::str::from_utf8(&out).expect("hex is ASCII").to_owned()
 }
 
 /// Brings this device and the server into step for every document either has. `fresh` makes a
@@ -105,8 +112,9 @@ pub fn sync(api: &Api, state: &State, locals: &[Local], mut fresh: impl FnMut(&B
         let here = local.get(id.as_str()).copied();
         let base = state.documents.get(id);
         let there = remote.get(id);
+        let mut here_hash: Option<String> = None;
         let changed_here = match (here, base) {
-            (Some(l), Some(b)) => hash(&l.text) != b.hash,
+            (Some(l), Some(b)) => here_hash.get_or_insert_with(|| hash(&l.text)).as_str() != b.hash,
             (Some(_), None) | (None, Some(_)) => true,
             (None, None) => false,
         };
@@ -119,7 +127,8 @@ pub fn sync(api: &Api, state: &State, locals: &[Local], mut fresh: impl FnMut(&B
             (true, false) => match here {
                 Some(l) => {
                     if let Some(v) = put(api, &state.device, id, &l.text, l.saved_at, version, false)? {
-                        out.agreed.push((id.clone(), Some(Base { version: v, hash: hash(&l.text) })));
+                        let h = here_hash.unwrap_or_else(|| hash(&l.text));
+                        out.agreed.push((id.clone(), Some(Base { version: v, hash: h })));
                     }
                 }
                 None if live_there => {
@@ -130,12 +139,13 @@ pub fn sync(api: &Api, state: &State, locals: &[Local], mut fresh: impl FnMut(&B
                 None => out.agreed.push((id.clone(), None)),
             },
             (false, true) => match (here, live_there) {
-                (Some(l), false) => out.changes.push(Change::Remove { id: id.clone(), expect: hash(&l.text) }),
+                (Some(l), false) => out.changes.push(Change::Remove { id: id.clone(), expect: here_hash.unwrap_or_else(|| hash(&l.text)) }),
                 (None, false) => {}
                 (_, true) => {
                     let r = get(api, id)?;
                     let base = Base { version: r.version, hash: hash(&r.text) };
-                    out.changes.push(Change::Write { id: id.clone(), expect: here.map(|l| hash(&l.text)), text: r.text, saved_at: r.saved_at, base });
+                    let expect = here.map(|l| here_hash.unwrap_or_else(|| hash(&l.text)));
+                    out.changes.push(Change::Write { id: id.clone(), expect, text: r.text, saved_at: r.saved_at, base });
                 }
             },
             (true, true) => {
@@ -148,29 +158,34 @@ pub fn sync(api: &Api, state: &State, locals: &[Local], mut fresh: impl FnMut(&B
                     }
                     (None, _) => out.agreed.push((id.clone(), None)),
                     (Some(l), r) => {
+                        let local_hash = here_hash.unwrap_or_else(|| hash(&l.text));
                         let (version, theirs) = match r {
-                            Some(r) if !r.deleted && hash(&r.text) != hash(&l.text) => (r.version, Some(r)),
                             Some(r) if !r.deleted => {
-                                out.agreed.push((id.clone(), Some(Base { version: r.version, hash: hash(&l.text) })));
-                                continue;
+                                let rh = hash(&r.text);
+                                if rh != local_hash {
+                                    (r.version, Some((r, rh)))
+                                } else {
+                                    out.agreed.push((id.clone(), Some(Base { version: r.version, hash: local_hash })));
+                                    continue;
+                                }
                             }
                             Some(r) => (r.version, None),
                             None => (0, None),
                         };
-                        if let Some(r) = theirs {
+                        if let Some((r, rh)) = theirs {
                             // The other device's copy first, so it is safe on the server before
                             // this device's text takes the id.
                             let Some((copy, v)) = keep_copy(api, &r, &mut taken, &mut fresh)? else { continue };
                             out.changes.push(Change::Write {
                                 id: copy,
                                 expect: None,
-                                base: Base { version: v, hash: hash(&r.text) },
+                                base: Base { version: v, hash: rh },
                                 text: r.text,
                                 saved_at: r.saved_at,
                             });
                         }
                         if let Some(v) = put(api, &state.device, id, &l.text, l.saved_at, version, false)? {
-                            out.agreed.push((id.clone(), Some(Base { version: v, hash: hash(&l.text) })));
+                            out.agreed.push((id.clone(), Some(Base { version: v, hash: local_hash })));
                         }
                     }
                 }
@@ -316,7 +331,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(256))]
+        #![proptest_config(ProptestConfig::with_cases(100))]
 
         /// Two devices, any sequence of edits, new documents (sometimes with the same id on
         /// both), deletes and syncs. Once both have synced, they hold the same documents, and

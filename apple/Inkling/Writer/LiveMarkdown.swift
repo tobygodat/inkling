@@ -73,6 +73,7 @@ final class LiveMarkdownStyler {
     private var monoBlockFont: PlatformFont
     private var headingFonts: [PlatformFont] = []
     private var headingMarkFonts: [PlatformFont] = []
+    private var headingItalicFonts: [PlatformFont] = []
     private var urlFont: PlatformFont
     private let hiddenFont = PlatformFont.systemFont(ofSize: 0.01)
     private var markColor: PlatformColor
@@ -88,9 +89,10 @@ final class LiveMarkdownStyler {
     private var headingParagraphs: [NSParagraphStyle] = []
     private var firstHeadingParagraphs: [NSParagraphStyle] = []
 
-    /// Whether a fenced code block is open *after* line `i`. Keeps incremental edits O(1) unless
-    /// a fence opens or closes.
-    private var fenceOpenAfterLine: [Bool] = []
+    /// Character ranges of fenced code blocks in the storage, kept shifted across non-fence edits
+    /// so typing outside a fence stays O(edited line) even in drafts that contain code blocks.
+    private var fenceBlocks: [NSRange] = []
+    private var lastLineInFence = false
     private var cachedLineCount = 0
 
     init(style: WritingStyle) {
@@ -147,7 +149,8 @@ final class LiveMarkdownStyler {
     func restyleAll(_ storage: NSTextStorage) {
         let string = storage.string as NSString
         let length = string.length
-        fenceOpenAfterLine.removeAll(keepingCapacity: true)
+        fenceBlocks.removeAll(keepingCapacity: true)
+        lastLineInFence = false
         guard length > 0 else {
             cachedLineCount = 0
             return
@@ -174,6 +177,9 @@ final class LiveMarkdownStyler {
                     codeRuns.append((lineRange, true))
                 } else if fence.char == fenceChar && fence.count >= fenceLen && fence.restIsBlank {
                     codeRuns.append((lineRange, true))
+                    if let first = codeRuns.first?.range, let last = codeRuns.last?.range {
+                        fenceBlocks.append(NSRange(location: first.location, length: NSMaxRange(last) - first.location))
+                    }
                     applyCodeBlock(codeRuns, to: storage, in: string)
                     codeRuns.removeAll(keepingCapacity: true)
                     inFence = false
@@ -188,24 +194,28 @@ final class LiveMarkdownStyler {
                 styleNonCodeLine(lineRange: lineRange, contentRange: contentRange, isFirst: isFirst, storage: storage, string: string)
             }
 
-            fenceOpenAfterLine.append(inFence)
             pos = NSMaxRange(lineRange)
             lineIndex += 1
         }
         if !codeRuns.isEmpty {
+            if let first = codeRuns.first?.range, let last = codeRuns.last?.range {
+                fenceBlocks.append(NSRange(location: first.location, length: NSMaxRange(last) - first.location))
+            }
             applyCodeBlock(codeRuns, to: storage, in: string)
         }
+        lastLineInFence = inFence
         cachedLineCount = lineIndex
         storage.endEditing()
     }
 
     /// Re-styles only the affected line(s) after an edit, falling back to a full pass only when
-    /// fenced code blocks change state or the line structure shifts across fences.
-    func restyleEdited(_ storage: NSTextStorage, editedRange: NSRange) {
+    /// the edit touches a fenced code block or introduces a fence delimiter.
+    func restyleEdited(_ storage: NSTextStorage, editedRange: NSRange, changeInLength delta: Int = 0) {
         let string = storage.string as NSString
         let length = string.length
         guard length > 0 else {
-            fenceOpenAfterLine.removeAll(keepingCapacity: true)
+            fenceBlocks.removeAll(keepingCapacity: true)
+            lastLineInFence = false
             cachedLineCount = 0
             return
         }
@@ -215,16 +225,24 @@ final class LiveMarkdownStyler {
         let safeRange = NSRange(location: safeLoc, length: max(0, safeEnd - safeLoc))
         let blockRange = string.lineRange(for: safeRange)
 
-        // If any fenced code block exists in the document OR the edited text introduces a fence
-        // delimiter (``` or ~~~), re-sync fence state cleanly. Otherwise, style ONLY the edited
-        // line(s) in O(edited length).
-        let hasExistingFences = fenceOpenAfterLine.contains(true)
+        // Check pre-edit overlap against tracked fenced code blocks before shifting them.
+        let oldEditStart = editedRange.location
+        let oldEditEnd = max(oldEditStart, NSMaxRange(editedRange) - delta)
+        let overlapsFence = fenceBlocks.contains { block in
+            oldEditStart <= NSMaxRange(block) && oldEditEnd >= block.location
+        }
         let editedText = string.substring(with: blockRange)
         let touchesFence = editedText.contains("```") || editedText.contains("~~~")
 
-        if hasExistingFences || touchesFence {
+        if overlapsFence || touchesFence {
             restyleAll(storage)
             return
+        }
+
+        if delta != 0 && !fenceBlocks.isEmpty {
+            for i in fenceBlocks.indices where fenceBlocks[i].location >= oldEditEnd {
+                fenceBlocks[i].location += delta
+            }
         }
 
         storage.beginEditing()
@@ -255,7 +273,7 @@ final class LiveMarkdownStyler {
         // A caret after the draft's last newline is on a new, empty line of body text (or code
         // inside an open fence), not on the line before it, whose heading or quote it would
         // otherwise take until the first character is typed.
-        if probe == length, string.character(at: length - 1) == 0x0A, fenceOpenAfterLine.last != true {
+        if probe == length, string.character(at: length - 1) == 0x0A, !lastLineInFence {
             return defaultTypingAttributes
         }
         let lineRange = string.lineRange(for: NSRange(location: min(probe, length - 1), length: 0))
@@ -309,11 +327,12 @@ final class LiveMarkdownStyler {
             let textStart = contentRange.location + heading.prefixLen
             let textLen = NSMaxRange(contentRange) - textStart
             if textLen > 0 {
+                let hItalic = headingItalicFonts[level - 1]
                 let headingStyle = InlineContext(
                     baseFont: hFont,
                     boldFont: hFont,
-                    italicFont: Fonts.reading(style.face, size: hFont.pointSize, bold: true, italic: true),
-                    boldItalicFont: Fonts.reading(style.face, size: hFont.pointSize, bold: true, italic: true),
+                    italicFont: hItalic,
+                    boldItalicFont: hItalic,
                     baseColor: style.palette.ink
                 )
                 styleInlines(in: string, range: NSRange(location: textStart, length: textLen), context: headingStyle, storage: storage)
@@ -821,6 +840,7 @@ final class LiveMarkdownStyler {
 
         headingFonts = scales.map { Fonts.reading(style.face, size: style.size * $0, bold: true) }
         headingMarkFonts = scales.map { Fonts.reading(style.face, size: style.size * $0, bold: false) }
+        headingItalicFonts = scales.map { Fonts.reading(style.face, size: style.size * $0, bold: true, italic: true) }
         headingParagraphs = (0..<6).map { i in
             makeParagraph(lineHeight: lineHeights[i], before: befores[i], after: afters[i], size: style.size * scales[i])
         }

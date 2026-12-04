@@ -91,8 +91,9 @@ impl Store for Folder {
 
     fn document(&self, id: &str) -> io::Result<String> {
         let documents = Documents::new(&self.paths);
-        // Only an id from the list, so no path outside the folder is ever read.
-        if !documents.list().iter().any(|d| d.id == id) {
+        // Only a direct file name under `documents/` (matching `Documents::list`), never traversal.
+        let safe = !id.is_empty() && !id.starts_with('.') && !id.contains(['/', '\\', '\0']);
+        if !safe || !documents.path(id).is_file() {
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("No document has the id {id}.")));
         }
         documents.read(id)

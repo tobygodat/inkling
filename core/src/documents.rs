@@ -4,7 +4,7 @@
 
 use crate::store::{Paths, write_atomic};
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -44,19 +44,37 @@ impl Documents {
     /// Every document, the one changed last first. A folder that isn't there is an empty list.
     pub fn list(&self) -> Vec<Document> {
         let Ok(read) = fs::read_dir(&self.dir) else { return vec![] };
-        let mut list: Vec<Document> = read
+        let items: Vec<(PathBuf, String)> = read
             .flatten()
             .filter_map(|entry| {
-                let path = entry.path();
-                let id = path.file_stem()?.to_str()?;
-                if path.extension()? != "md" || id.starts_with('.') {
+                let name = entry.file_name();
+                let s = name.to_str()?;
+                let id = s.strip_suffix(".md")?;
+                if id.is_empty() || id.starts_with('.') {
                     return None;
                 }
-                let changed = entry.metadata().ok()?.modified().ok()?;
-                let text = fs::read_to_string(&path).ok()?;
-                Some(Document { id: id.to_string(), title: title(&text).to_string(), changed })
+                Some((entry.path(), id.to_string()))
             })
             .collect();
+        let mut list: Vec<Document> = if items.len() >= 24 {
+            let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(items.len());
+            let chunk_size = items.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = items
+                    .chunks(chunk_size)
+                    .map(|chunk| s.spawn(move || chunk.iter().filter_map(|(path, id)| read_entry(path, id)).collect::<Vec<_>>()))
+                    .collect();
+                let mut out = Vec::with_capacity(items.len());
+                for h in handles {
+                    if let Ok(part) = h.join() {
+                        out.extend(part);
+                    }
+                }
+                out
+            })
+        } else {
+            items.iter().filter_map(|(path, id)| read_entry(path, id)).collect()
+        };
         list.sort_by(|a, b| b.changed.cmp(&a.changed).then_with(|| b.id.cmp(&a.id)));
         list
     }
@@ -100,7 +118,24 @@ impl Documents {
         {
             return Some(id.to_string());
         }
-        self.list().into_iter().next().map(|d| d.id)
+        let read = fs::read_dir(&self.dir).ok()?;
+        let mut best: Option<(SystemTime, String)> = None;
+        for entry in read.flatten() {
+            let path = entry.path();
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            if path.extension().is_none_or(|e| e != "md") || id.starts_with('.') {
+                continue;
+            }
+            let Ok(changed) = entry.metadata().and_then(|m| m.modified()) else { continue };
+            let newer = match &best {
+                None => true,
+                Some((bt, bi)) => changed > *bt || (changed == *bt && id > bi.as_str()),
+            };
+            if newer {
+                best = Some((changed, id.to_string()));
+            }
+        }
+        best.map(|(_, id)| id)
     }
 
     /// Moves `draft.md`, the one draft from before documents, into the folder. It becomes document
@@ -132,6 +167,57 @@ impl Documents {
 pub fn title(text: &str) -> &str {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     line.trim_start_matches('#').trim()
+}
+
+/// Opens `path` once to read both its mtime (`fstat`) and its first non-empty line, avoiding a
+/// second path lookup and heap buffers on the common first-512-byte case.
+fn read_entry(path: &std::path::Path, id: &str) -> Option<Document> {
+    let mut file = fs::File::open(path).ok()?;
+    let changed = file.metadata().ok()?.modified().ok()?;
+    let mut buf = [0u8; 512];
+    let n = file.read(&mut buf).ok()?;
+    if n == 0 {
+        return Some(Document { id: id.to_string(), title: String::new(), changed });
+    }
+    // Check if the first 512 bytes already contain a complete non-empty line (the 99.9% case).
+    if let Some(nl) = buf[..n].iter().position(|&b| b == b'\n')
+        && let Ok(head) = std::str::from_utf8(&buf[..n])
+        && let Some(line) = head[..=nl].lines().map(str::trim).find(|l| !l.is_empty())
+    {
+        return Some(Document { id: id.to_string(), title: line.trim_start_matches('#').trim().to_string(), changed });
+    }
+    if n < buf.len() {
+        let text = std::str::from_utf8(&buf[..n]).ok()?;
+        return Some(Document { id: id.to_string(), title: title(text).to_string(), changed });
+    }
+    // Fallback for files with >512 leading blank bytes or a >512-byte first line.
+    let mut rest = Vec::from(&buf[..n]);
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut first_utf8 = String::from_utf8(rest).ok();
+    if let Some(s) = first_utf8.as_mut()
+        && let Some(found) = s.lines().take(s.lines().count().saturating_sub(1)).map(str::trim).find(|l| !l.is_empty())
+    {
+        return Some(Document { id: id.to_string(), title: found.trim_start_matches('#').trim().to_string(), changed });
+    }
+    rest = first_utf8.map_or_else(Vec::new, String::into_bytes);
+    let mut full = String::from_utf8_lossy(&rest).into_owned();
+    if reader.read_line(&mut line).ok()? > 0 {
+        full.push_str(&line);
+    }
+    if let Some(found) = full.lines().map(str::trim).find(|l| !l.is_empty()) {
+        return Some(Document { id: id.to_string(), title: found.trim_start_matches('#').trim().to_string(), changed });
+    }
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return Some(Document { id: id.to_string(), title: String::new(), changed });
+        }
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            return Some(Document { id: id.to_string(), title: trimmed.trim_start_matches('#').trim().to_string(), changed });
+        }
+    }
 }
 
 /// Where a block of Markdown goes into `text`, and the text to put there, set apart by a blank

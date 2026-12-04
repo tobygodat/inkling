@@ -312,7 +312,8 @@ pub fn backend_for_request(settings: &Settings, keys: &dyn KeyStore, request: &R
 /// As [`backend_for_request`], for any prompt: `fake` is the canned answer a headless run streams.
 pub fn backend_for(settings: &Settings, keys: &dyn KeyStore, fake: impl FnOnce() -> String) -> Result<Backend, Provider> {
     if std::env::var_os("INKLING_FAKE_AI").is_some() {
-        return Ok(Backend::Fake { text: fake(), word_delay: Duration::from_millis(40) });
+        let delay_ms = std::env::var("INKLING_FAKE_DELAY_MS").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(40);
+        return Ok(Backend::Fake { text: fake(), word_delay: Duration::from_millis(delay_ms) });
     }
     let provider = settings.provider;
     let key = keys.get(Secret::ApiKey(provider)).filter(|k| !k.trim().is_empty()).ok_or(provider)?;

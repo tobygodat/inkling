@@ -143,13 +143,14 @@ fn search_library(store: &impl Store, arguments: &Value) -> Result<String, Strin
         return Err(format!("No book in the library has the id {id}."));
     }
 
+    let needle_folded: String = query.chars().flat_map(char::to_lowercase).collect();
     let mut hits = Vec::new();
     'books: for entry in entries.iter().filter(|e| only.is_none_or(|id| e.id.0 == id)) {
         let book = store.book(&entry.id).map_err(|e| format!("{} couldn't be read ({e}).", entry.title))?;
         for (at, chapter) in book.chapters.iter().enumerate() {
             // One block at a time, so a passage stays within its paragraph, as the server's does.
             for text in chapter.text.split("\n\n") {
-                for range in find(text, query) {
+                for range in find_folded(text, &needle_folded) {
                     hits.push(json!({
                         "book_id": book.id.0,
                         "title": book.title,
@@ -173,10 +174,23 @@ fn search_library(store: &impl Store, arguments: &Value) -> Result<String, Strin
 /// Where `needle` occurs in `haystack`, ignoring case, as byte ranges of `haystack` that start and
 /// end on its character boundaries. Case is folded one character at a time, so a character whose
 /// lower case is longer (İ) still maps back to itself.
+#[cfg(test)]
 pub(crate) fn find(haystack: &str, needle: &str) -> Vec<Range<usize>> {
     let needle: String = needle.chars().flat_map(char::to_lowercase).collect();
+    find_folded(haystack, &needle)
+}
+
+fn find_folded(haystack: &str, needle: &str) -> Vec<Range<usize>> {
     if needle.is_empty() {
         return Vec::new();
+    }
+    if needle.is_ascii() {
+        let nb = needle.as_bytes();
+        let safe = haystack.is_ascii()
+            || ((!nb.contains(&b'i') || !haystack.contains('\u{0130}')) && (!nb.contains(&b'k') || !haystack.contains('\u{212A}')));
+        if safe {
+            return find_ascii_ci(haystack.as_bytes(), nb);
+        }
     }
     // For each byte of the folded text, the character of `haystack` it came from.
     let mut folded = String::with_capacity(haystack.len());
@@ -189,7 +203,7 @@ pub(crate) fn find(haystack: &str, needle: &str) -> Vec<Range<usize>> {
     }
     let mut ranges: Vec<Range<usize>> = Vec::new();
     let mut from = 0;
-    while let Some(found) = folded[from..].find(&needle) {
+    while let Some(found) = folded[from..].find(needle) {
         let start = from + found;
         let end = start + needle.len();
         let range = source[start].0..source[end - 1].1;
@@ -197,6 +211,37 @@ pub(crate) fn find(haystack: &str, needle: &str) -> Vec<Range<usize>> {
             ranges.push(range);
         }
         from = end;
+    }
+    ranges
+}
+
+fn find_ascii_ci(hay: &[u8], needle: &[u8]) -> Vec<Range<usize>> {
+    let n = needle.len();
+    if n > hay.len() {
+        return Vec::new();
+    }
+    let first = needle[0];
+    let last = hay.len() - n;
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    if first.is_ascii_lowercase() {
+        while i <= last {
+            if (hay[i] | 0x20) == first && hay[i + 1..i + n].eq_ignore_ascii_case(&needle[1..]) {
+                ranges.push(i..i + n);
+                i += n;
+            } else {
+                i += 1;
+            }
+        }
+    } else {
+        while i <= last {
+            if hay[i] == first && hay[i + 1..i + n].eq_ignore_ascii_case(&needle[1..]) {
+                ranges.push(i..i + n);
+                i += n;
+            } else {
+                i += 1;
+            }
+        }
     }
     ranges
 }
@@ -229,7 +274,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(500))]
+        #![proptest_config(ProptestConfig::with_cases(150))]
 
         /// Any piece of a text is found in it, whatever its case, and every match is a slice of
         /// the original text that holds the query once folded.

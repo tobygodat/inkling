@@ -99,16 +99,16 @@ export async function unfollowFeed(env: Env, id: string): Promise<Response> {
   return json({ ok: true });
 }
 
-function buildInlineArticle(item: ParsedFeedItem, feedTitle: string): string | null {
+function buildInlineArticle(item: ParsedFeedItem, feedTitle: string, preStripped?: string): string | null {
   const raw = item.contentHtml ?? item.summaryHtml;
 
   if (!raw) return null;
-  const plain = stripTags(raw);
+  const plain = preStripped !== undefined && raw === item.contentHtml ? preStripped : stripTags(raw);
 
   if (!plain) return null;
   const meta = { title: item.title, author: item.author, site: feedTitle, published: item.published };
 
-  if (/<[a-z][\s\S]*>/iu.test(raw)) {
+  if (/<[a-z][^>]*>/iu.test(raw)) {
     return prepareArticleHtml(raw, meta);
   }
 
@@ -185,13 +185,15 @@ export async function pollFeeds(env: Env): Promise<{ checked: number; added: num
       continue;
     }
 
+    const { results: seenRows } = await env.DB.prepare("SELECT item_key FROM feed_seen WHERE feed_id = ?").bind(feed.id).all<{ item_key: string }>();
+    const seenKeys = new Set(seenRows.map((r) => r.item_key));
     let queuedForFeed = 0;
 
     for (const item of parsed.items) {
       if (queuedForFeed >= MAX_ITEMS_PER_FEED) break;
       const itemKey = await sha256Hex(item.guid);
 
-      if (await env.DB.prepare("SELECT 1 FROM feed_seen WHERE feed_id = ? AND item_key = ?").bind(feed.id, itemKey).first()) {
+      if (seenKeys.has(itemKey)) {
         continue;
       }
 
@@ -199,23 +201,26 @@ export async function pollFeeds(env: Env): Promise<{ checked: number; added: num
 
       if (itemBookId && (await env.DB.prepare("SELECT 1 FROM books WHERE id = ?").bind(itemBookId).first())) {
         await env.DB.prepare("INSERT OR IGNORE INTO feed_seen (feed_id, item_key, seen_at) VALUES (?, ?, ?)").bind(feed.id, itemKey, Date.now()).run();
+        seenKeys.add(itemKey);
         continue;
       }
 
       if (item.link && (await env.DB.prepare("SELECT 1 FROM incoming WHERE url = ? AND state IN ('waiting', 'imported')").bind(item.link).first())) {
         await env.DB.prepare("INSERT OR IGNORE INTO feed_seen (feed_id, item_key, seen_at) VALUES (?, ?, ?)").bind(feed.id, itemKey, Date.now()).run();
+        seenKeys.add(itemKey);
         continue;
       }
 
       const dedupKey = `feed:${feed.id}:${itemKey}`;
       const incomingId = await sha256Hex(dedupKey);
-      const inlineTextLen = item.contentHtml ? stripTags(item.contentHtml).length : 0;
+      const inlinePlain = item.contentHtml ? stripTags(item.contentHtml) : undefined;
+      const inlineTextLen = inlinePlain?.length ?? 0;
       const feedTitle = parsed.title || feed.title;
       let itemUrl = item.link ?? `https://feeds.inkling.invalid/${feed.id}/${itemKey}`;
       let html: string | null = null;
 
       if (inlineTextLen >= FULL_CONTENT_CHARS) {
-        html = buildInlineArticle(item, feedTitle);
+        html = buildInlineArticle(item, feedTitle, inlinePlain);
       } else if (item.link) {
         if (fetches >= MAX_FETCHES_PER_POLL) break;
         fetches++;
@@ -225,14 +230,15 @@ export async function pollFeeds(env: Env): Promise<{ checked: number; added: num
           itemUrl = linked.url;
           html = linked.html;
         } else {
-          html = buildInlineArticle(item, feedTitle);
+          html = buildInlineArticle(item, feedTitle, inlinePlain);
         }
       } else {
-        html = buildInlineArticle(item, feedTitle);
+        html = buildInlineArticle(item, feedTitle, inlinePlain);
       }
 
       if (!html) {
         await env.DB.prepare("INSERT OR IGNORE INTO feed_seen (feed_id, item_key, seen_at) VALUES (?, ?, ?)").bind(feed.id, itemKey, Date.now()).run();
+        seenKeys.add(itemKey);
         continue;
       }
 

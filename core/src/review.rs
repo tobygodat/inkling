@@ -252,6 +252,96 @@ struct Run {
 }
 
 fn diff(old: &str, new: &str) -> Vec<Hunk> {
+    if old == new {
+        return Vec::new();
+    }
+    let (prefix, old_end, new_end) = common_line_bounds(old, new);
+    let (old_mid, new_mid) = (&old[prefix..old_end], &new[prefix..new_end]);
+    let old_lines: Vec<Range<usize>> = line_ranges(old_mid);
+    let new_lines: Vec<Range<usize>> = line_ranges(new_mid);
+    if old_lines.len().max(new_lines.len()) < 4 {
+        return diff_slice(old_mid, new_mid, prefix);
+    }
+    let old_slices: Vec<&str> = old_lines.iter().map(|r| &old_mid[r.clone()]).collect();
+    let new_slices: Vec<&str> = new_lines.iter().map(|r| &new_mid[r.clone()]).collect();
+    let mut capture = Capture::new();
+    myers::diff(&mut capture, &old_slices, 0..old_slices.len(), &new_slices, 0..new_slices.len())
+        .expect("capturing a diff never fails");
+
+    let mut hunks = Vec::new();
+    let mut pending: Option<(Range<usize>, Range<usize>)> = None;
+    for op in capture.ops() {
+        let (tag, o, n) = op.as_tag_tuple();
+        if tag == DiffTag::Equal {
+            if let Some((or, nr)) = pending.take() {
+                hunks.extend(diff_slice(&old_mid[or.clone()], &new_mid[nr], prefix + or.start));
+            }
+            continue;
+        }
+        let or = range_span(&old_lines, o, old_mid.len());
+        let nr = range_span(&new_lines, n, new_mid.len());
+        match &mut pending {
+            Some((po, pn)) => {
+                po.end = or.end;
+                pn.end = nr.end;
+            }
+            None => pending = Some((or, nr)),
+        }
+    }
+    if let Some((or, nr)) = pending {
+        hunks.extend(diff_slice(&old_mid[or.clone()], &new_mid[nr], prefix + or.start));
+    }
+    hunks
+}
+
+fn line_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            out.push(start..i + 1);
+            start = i + 1;
+        }
+    }
+    if start < text.len() {
+        out.push(start..text.len());
+    }
+    out
+}
+
+fn range_span(lines: &[Range<usize>], r: Range<usize>, end_fallback: usize) -> Range<usize> {
+    let start = lines.get(r.start).map_or(end_fallback, |l| l.start);
+    let end = if r.is_empty() { start } else { lines[r.end - 1].end };
+    start..end
+}
+
+/// Byte bounds stripping identical whole lines from the start and end. Cutting only after `\n`
+/// keeps every UAX #29 word boundary and the space-joining rule identical to diffing the whole text.
+fn common_line_bounds(old: &str, new: &str) -> (usize, usize, usize) {
+    let (ob, nb) = (old.as_bytes(), new.as_bytes());
+    let shared = ob.iter().zip(nb).take_while(|(a, b)| a == b).count();
+    let prefix = ob[..shared].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+
+    let (ot, nt) = (&ob[prefix..], &nb[prefix..]);
+    let suffix = ot.iter().rev().zip(nt.iter().rev()).take_while(|(a, b)| a == b).count();
+    let (mut oe, mut ne) = (old.len() - suffix, new.len() - suffix);
+    if suffix > 0 {
+        // Align to a `\n` boundary at or after `oe` so we never split a line or `\r\n`.
+        match old.as_bytes()[oe..].iter().position(|&b| b == b'\n') {
+            Some(off) => {
+                oe += off + 1;
+                ne += off + 1;
+            }
+            None => {
+                oe = old.len();
+                ne = new.len();
+            }
+        }
+    }
+    (prefix, oe, ne)
+}
+
+fn diff_slice(old: &str, new: &str, base: usize) -> Vec<Hunk> {
     let old_tokens: Vec<&str> = old.split_word_bounds().collect();
     let new_tokens: Vec<&str> = new.split_word_bounds().collect();
     let old_at = offsets(&old_tokens);
@@ -293,7 +383,7 @@ fn diff(old: &str, new: &str) -> Vec<Hunk> {
     merged
         .into_iter()
         .filter(|run| !run.equal)
-        .map(|run| Hunk::new(run.old, vec![new[run.new].to_string()]))
+        .map(|run| Hunk::new(base + run.old.start..base + run.old.end, vec![new[run.new].to_string()]))
         .collect()
 }
 

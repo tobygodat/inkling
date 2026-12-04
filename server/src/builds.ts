@@ -18,22 +18,59 @@ const ROUTE = /^\/builds\/([0-9a-f]{32})(\/manifest\.plist|\/Inkling\.ipa)?$/u;
 const LABEL = z.string().regex(/^[0-9A-Za-z.-]{1,32}$/u);
 const Labels = z.object({ version: LABEL, build: LABEL });
 
+const ENCODER = new TextEncoder();
+const HKDF_INFO = ENCODER.encode("inkling build links");
+const HKDF_SALT = new Uint8Array();
+const HEX_TABLE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+const linkKeyCache = new Map<string, Promise<CryptoKey>>();
+
 const objectKey = (id: string) => `builds/${id}.ipa`;
-const toHex = (bytes: ArrayBuffer | Uint8Array) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
-const fromHex = (hex: string) => Uint8Array.from(hex.match(/../gu) ?? [], (b) => parseInt(b, 16));
-const signed = (path: string, expires: number) => new TextEncoder().encode(`${path}\n${expires}`);
+
+function toHex(bytes: ArrayBuffer | Uint8Array): string {
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let out = "";
+
+  for (const b of view) {
+    out += HEX_TABLE[b];
+  }
+
+  return out;
+}
+
+function fromHex(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length >> 1);
+
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+
+  return out;
+}
+
+const signed = (path: string, expires: number) => ENCODER.encode(`${path}\n${expires}`);
 
 /** The links' HMAC key, derived from SECRET_KEY so it is never the Readwise token's AES key. */
-async function linkKey(secretKey: string): Promise<CryptoKey> {
-  const base = await crypto.subtle.importKey("raw", fromBase64(secretKey), "HKDF", false, ["deriveKey"]);
+function linkKey(secretKey: string): Promise<CryptoKey> {
+  const cached = linkKeyCache.get(secretKey);
 
-  return crypto.subtle.deriveKey(
-    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(), info: new TextEncoder().encode("inkling build links") },
-    base,
-    { name: "HMAC", hash: "SHA-256", length: 256 },
-    false,
-    ["sign", "verify"],
-  );
+  if (cached) return cached;
+
+  const pending = crypto.subtle
+    .importKey("raw", fromBase64(secretKey), "HKDF", false, ["deriveKey"])
+    .then((base) =>
+      crypto.subtle.deriveKey(
+        { name: "HKDF", hash: "SHA-256", salt: HKDF_SALT, info: HKDF_INFO },
+        base,
+        { name: "HMAC", hash: "SHA-256", length: 256 },
+        false,
+        ["sign", "verify"],
+      ),
+    );
+
+  if (linkKeyCache.size >= 16) linkKeyCache.clear();
+  linkKeyCache.set(secretKey, pending);
+
+  return pending;
 }
 
 /** `path` on the Worker, good until `expires` (seconds since the Unix epoch). */

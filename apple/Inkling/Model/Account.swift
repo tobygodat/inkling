@@ -146,8 +146,12 @@ final class Account {
             report = applied
             syncStopped = false
             readwiseConnected = applied.readwiseConnected
-            shelf.reload()
-            shelf.reloadDocuments()
+            if applied.importedCount > 0 || applied.booksAdded > 0 || applied.positionsUpdated > 0 || applied.highlightsUpdated > 0 {
+                shelf.reload()
+            }
+            if !applied.touchedDocs.isEmpty {
+                shelf.reloadDocuments()
+            }
             if let writer = shelf.activeWriter, applied.touchedDocs.contains(writer.id) {
                 writer.reloadFromSync(shelf.readDocument(writer.id))
             }

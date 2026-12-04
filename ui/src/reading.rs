@@ -201,10 +201,14 @@ fn paginate(layout: &Layout, page: Pixels) -> Vec<Pixels> {
         return tops;
     }
     let mut top = px(0.);
+    let mut cursor = 0usize;
     while top + page < layout.height {
         let limit = top + page;
         let mut next = None;
-        for piece in &layout.pieces {
+        while cursor < layout.pieces.len() && layout.pieces[cursor].bottom <= top {
+            cursor += 1;
+        }
+        for piece in &layout.pieces[cursor..] {
             if piece.top > limit {
                 break;
             }
@@ -842,14 +846,22 @@ impl Inkling {
 
     fn render_chapter(&self, r: &Reading, t: &Theme, page_h: Pixels, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let (c, body): (Colors, Body) = (t.c, t.body);
-        let found = self.finder.as_ref().map(|f| f.in_chapter(r.chapter)).unwrap_or_default();
-        let found_in = |i: usize| -> Vec<(std::ops::Range<usize>, bool)> { found.iter().filter(|(b, ..)| *b == i).map(|(_, range, on)| (range.clone(), *on)).collect() };
+        let located = r.located();
+        let selection = r.selection();
+        let mut found_by_block: std::collections::HashMap<usize, Vec<(std::ops::Range<usize>, bool)>> = std::collections::HashMap::new();
+        if let Some(f) = self.finder.as_ref() {
+            for (b, range, on) in f.in_chapter(r.chapter) {
+                found_by_block.entry(b).or_default().push((range, on));
+            }
+        }
+        let empty_found: &[(std::ops::Range<usize>, bool)] = &[];
+        let found_in = |i: usize| found_by_block.get(&i).map_or(empty_found, Vec::as_slice);
         let size = body.size;
         let line = size * body.line;
         let gap = size * 0.8;
-        let mut lines: Vec<Option<Pixels>> = vec![];
-        let mut sources: Vec<Option<usize>> = vec![];
-        let mut children: Vec<AnyElement> = vec![];
+        let mut lines: Vec<Option<Pixels>> = Vec::with_capacity(r.laid.blocks.len() + 2);
+        let mut sources: Vec<Option<usize>> = Vec::with_capacity(r.laid.blocks.len() + 2);
+        let mut children: Vec<AnyElement> = Vec::with_capacity(r.laid.blocks.len() + 2);
         if let Some(prev) = r.chapter.checked_sub(1) {
             lines.push(None);
             sources.push(None);
@@ -874,7 +886,7 @@ impl Inkling {
                         .text_size(size * 1.7)
                         .line_height(relative(1.2))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(self.reading_text(r, i, &block.text, &found_in(i), &c, cx))
+                        .child(self.reading_text(r, i, &block.text, &located, selection.as_ref(), found_in(i), &c, cx))
                         .test_support()
                         .into_any_element(),
                     Some(size * 1.7 * 1.2),
@@ -882,11 +894,11 @@ impl Inkling {
                 Kind::Heading(level) => {
                     let size = size * heading_scale(*level);
                     (
-                        div().text_size(size).line_height(relative(1.3)).font_weight(FontWeight::SEMIBOLD).child(self.reading_text(r, i, &block.text, &found_in(i), &c, cx)).into_any_element(),
+                        div().text_size(size).line_height(relative(1.3)).font_weight(FontWeight::SEMIBOLD).child(self.reading_text(r, i, &block.text, &located, selection.as_ref(), found_in(i), &c, cx)).into_any_element(),
                         Some(size * 1.3),
                     )
                 }
-                Kind::Paragraph => (self.reading_text(r, i, &block.text, &found_in(i), &c, cx).into_any_element(), Some(line)),
+                Kind::Paragraph => (self.reading_text(r, i, &block.text, &located, selection.as_ref(), found_in(i), &c, cx).into_any_element(), Some(line)),
                 Kind::Image { src, alt, caption } => (self.reading_image(r, i, src, alt, caption, &c, page_h * 0.6, width), None),
                 Kind::Rule => (div().w_full().flex().justify_center().text_color(c.muted).child("*   *   *").into_any_element(), None),
             };
@@ -970,11 +982,22 @@ impl Inkling {
     }
 
     /// A block's text, set as the book set it. A tap on a footnote marker or a link acts on it.
-    fn reading_text(&self, r: &Reading, i: usize, text: &Text, found: &[(std::ops::Range<usize>, bool)], c: &Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    #[allow(clippy::too_many_arguments)]
+    fn reading_text(
+        &self,
+        r: &Reading,
+        i: usize,
+        text: &Text,
+        located: &[(std::ops::Range<usize>, usize)],
+        selection: Option<&std::ops::Range<usize>>,
+        found: &[(std::ops::Range<usize>, bool)],
+        c: &Colors,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         // Find's matches over the highlights and the selection: the current one in Selection.
-        let selection: Hsla = c.selection.into();
-        let mut tints = r.tints(i, c);
-        tints.extend(found.iter().map(|(range, current)| (range.clone(), if *current { selection } else { Hsla { a: selection.a * 0.4, ..selection } })));
+        let sel_color: Hsla = c.selection.into();
+        let mut tints = r.tints_with(i, located, selection, c);
+        tints.extend(found.iter().map(|(range, current)| (range.clone(), if *current { sel_color } else { Hsla { a: sel_color.a * 0.4, ..sel_color } })));
         let styled = styled(text, c, tints);
         let layout = styled.layout().clone();
         r.drawn.borrow_mut().insert(i, (layout.clone(), text.clone()));

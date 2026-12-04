@@ -5,7 +5,12 @@ import Foundation
 /// for (TOB-571). Times are seconds on one monotonic clock, such as `ProcessInfo.systemUptime`.
 public struct RecentBuffer<Element> {
     public let span: Double
-    public private(set) var entries: [(time: Double, element: Element)] = []
+    private var storage: [(time: Double, element: Element)] = []
+    private var head = 0
+
+    public var entries: [(time: Double, element: Element)] {
+        head == 0 ? storage : Array(storage[head...])
+    }
 
     public init(span: Double) {
         self.span = span
@@ -14,19 +19,33 @@ public struct RecentBuffer<Element> {
     /// Adds `element` at `time`, in time order, then drops what is more than `span` older than
     /// the newest entry.
     public mutating func append(_ element: Element, at time: Double) {
-        let index = entries.lastIndex { $0.time <= time }.map { $0 + 1 } ?? 0
-        entries.insert((time, element), at: index)
-        trim(to: entries[entries.count - 1].time)
+        if head == storage.count || storage[storage.count - 1].time <= time {
+            storage.append((time, element))
+        } else {
+            var index = storage.count
+            while index > head && storage[index - 1].time > time {
+                index -= 1
+            }
+            storage.insert((time, element), at: index)
+        }
+        trim(to: storage[storage.count - 1].time)
     }
 
-    /// Drops what is more than `span` older than `now`.
+    /// Drops what is more than `span` older than `now` in amortized O(1).
     public mutating func trim(to now: Double) {
         let oldest = now - span
-        entries.removeFirst(entries.firstIndex { $0.time >= oldest } ?? entries.count)
+        while head < storage.count && storage[head].time < oldest {
+            head += 1
+        }
+        if head >= 64 && head * 2 >= storage.count {
+            storage.removeFirst(head)
+            head = 0
+        }
     }
 
     public mutating func removeAll() {
-        entries.removeAll()
+        storage.removeAll()
+        head = 0
     }
 }
 

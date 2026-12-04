@@ -67,6 +67,18 @@ export async function receiveNewsletter(message: ForwardableEmailMessage, env: E
     return;
   }
 
+  // Fast-path dedup on the envelope Message-ID before buffering/parsing up to 10 MB of MIME.
+  const headerMessageId = (message.headers.get("message-id") ?? "").trim();
+
+  if (headerMessageId) {
+    const quickDedupKey = `newsletter:${await sha256Hex(headerMessageId)}`;
+    const quickExisting = await env.DB.prepare("SELECT state FROM incoming WHERE dedup_key = ?").bind(quickDedupKey).first<{ state: string }>();
+
+    if (quickExisting && quickExisting.state !== "failed") {
+      return;
+    }
+  }
+
   const raw = await new Response(message.raw).arrayBuffer();
   const parsed = await new PostalMime().parse(raw);
   const subject = (parsed.subject ?? "").trim() || "Untitled newsletter";

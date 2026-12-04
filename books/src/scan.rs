@@ -37,6 +37,9 @@ pub fn scan(roots: &[PathBuf], known: &HashSet<BookId>) -> Vec<Found> {
     let mut found = Vec::new();
     let mut stack: Vec<(PathBuf, usize)> = roots.iter().map(|r| (r.clone(), 0)).collect();
     while let Some((dir, depth)) = stack.pop() {
+        if found.len() >= MAX_FOUND {
+            break;
+        }
         let Ok(entries) = fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -53,6 +56,9 @@ pub fn scan(roots: &[PathBuf], known: &HashSet<BookId>) -> Vec<Found> {
                 && seen.insert(book.id.clone())
             {
                 found.push(book);
+                if found.len() >= MAX_FOUND {
+                    break;
+                }
             }
         }
     }

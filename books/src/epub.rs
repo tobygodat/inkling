@@ -4,6 +4,7 @@
 //! Content documents go through quick-xml with end-name checks off, and entities resolve through
 //! the HTML table, so `&nbsp;` and unclosed `<br>` don't stop a book from opening.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 
@@ -37,52 +38,192 @@ pub fn parse(bytes: &[u8], image_dir: &str) -> Result<Parsed, String> {
         .or_else(|| package.ncx.as_ref().and_then(|ncx| zip.read_text(ncx).map(|src| ncx_targets(&src, &dir_of(ncx)))))
         .unwrap_or_default();
 
-    let docs: Vec<(String, String)> = package
+    let spine_paths: Vec<String> = package
         .spine
         .iter()
         .filter(|doc| package.cover_page.as_ref() != Some(*doc))
-        .filter_map(|doc| Some((doc.clone(), zip.read_text(doc)?)))
+        .cloned()
         .collect();
-    let refs = References::scan(&docs);
+    let docs: Vec<(String, String)> = read_spine_docs(bytes, &spine_paths);
+    let parsed_docs: Vec<(&str, Vec<Xml<'_>>)> = parse_all_events(&docs);
+    let refs = References::scan(&parsed_docs);
 
-    let mut notes = Walker::new(true, &refs);
-    for (doc, src) in &docs {
-        notes.walk(doc, src, &HashMap::new(), &mut |_| None);
-    }
-    let notes = notes.notes;
-
-    let mut images: Vec<(String, Vec<u8>)> = vec![];
-    let mut named: HashMap<String, Option<String>> = HashMap::new();
-    let mut image = |path: &str| -> Option<String> {
-        named
-            .entry(path.to_string())
-            .or_insert_with(|| {
-                let bytes = zip.read_bytes(path)?;
-                let name = format!("{}.{}", images.len() + 1, image_extension(&bytes)?);
-                images.push((name.clone(), bytes));
-                Some(format!("{image_dir}{name}"))
-            })
-            .clone()
-    };
-    let mut walker = Walker::new(false, &refs).with_notes(notes);
-    for (doc, src) in &docs {
-        let here: HashMap<&str, &str> = targets
-            .iter()
-            .filter(|t| &t.file == doc)
-            .map(|t| (t.fragment.as_deref().unwrap_or(""), t.label.as_str()))
-            .collect();
-        if targets.is_empty() {
-            walker.start_chapter(None);
-        } else if let Some(label) = here.get("") {
-            walker.start_chapter(Some(label));
+    let notes = if refs.has_notes {
+        let mut notes = Walker::new(true, &refs);
+        for (doc, evs) in &parsed_docs {
+            notes.walk(doc, evs, &HashMap::new(), &mut |_| None);
         }
-        walker.walk(doc, src, &here, &mut image);
+        notes.notes
+    } else {
+        Notes::default()
+    };
+
+    let mut targets_by_file: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
+    for t in &targets {
+        targets_by_file.entry(t.file.as_str()).or_default().insert(t.fragment.as_deref().unwrap_or(""), t.label.as_str());
     }
-    let chapters = walker.finish();
+    let empty_targets: HashMap<&str, &str> = HashMap::new();
+
+    // Parallel per-spine-file walk when we have multiple spine files and no footnotes:
+    // each spine file is a self-contained XHTML document, so it walks independently into its own
+    // chapters/anchors/links, which are then merged and link-resolved once at the end.
+    let can_parallel = parsed_docs.len() >= 2 && !refs.has_notes;
+    let (chapters, images) = if can_parallel {
+        // Assign image names in document order upfront so filenames match sequential parsing.
+        let mut images: Vec<(String, Vec<u8>)> = vec![];
+        let mut image_map: HashMap<String, Option<String>> = HashMap::new();
+        for (doc, evs) in &parsed_docs {
+            let base = dir_of(doc);
+            for ev in evs {
+                if let Xml::Open(tag, attrs) | Xml::Empty(tag, attrs) = ev
+                    && (*tag == "img" || *tag == "image")
+                    && let Some(src) = attr(attrs, "src").or_else(|| attr(attrs, "href"))
+                {
+                    let alt = attr(attrs, "alt").unwrap_or_default().trim();
+                    if (1..=2).contains(&alt.chars().count()) {
+                        continue;
+                    }
+                    let at = resolve(&base, src).0;
+                    image_map.entry(at.clone()).or_insert_with(|| {
+                        let bytes = zip.read_bytes(&at)?;
+                        let name = format!("{}.{}", images.len() + 1, image_extension(&bytes)?);
+                        images.push((name.clone(), bytes));
+                        Some(format!("{image_dir}{name}"))
+                    });
+                }
+            }
+        }
+        struct SpinePart {
+            builds: Vec<Build>,
+            anchors: HashMap<(String, String), (usize, usize)>,
+            links: Vec<(usize, (String, String))>,
+        }
+        let parts: Vec<SpinePart> = std::thread::scope(|s| {
+            let handles: Vec<_> = parsed_docs
+                .iter()
+                .enumerate()
+                .map(|(file_idx, (doc, evs))| {
+                    let here = targets_by_file.get(doc).unwrap_or(&empty_targets);
+                    let targets_empty = targets.is_empty();
+                    let refs = &refs;
+                    let image_map = &image_map;
+                    s.spawn(move || {
+                        let mut walker = Walker::new(false, refs);
+                        walker.link_base = file_idx << 20;
+                        if targets_empty {
+                            walker.start_chapter(None);
+                        } else if let Some(label) = here.get("") {
+                            walker.start_chapter(Some(label));
+                        }
+                        let mut image = |path: &str| image_map.get(path).and_then(Clone::clone);
+                        walker.walk(doc, evs, here, &mut image);
+                        walker.flush();
+                        let base = walker.link_base;
+                        let links = walker.links.into_iter().enumerate().map(|(i, to)| (base + i, to)).collect();
+                        SpinePart { builds: walker.chapters, anchors: walker.anchors, links }
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        });
+        let mut all_builds: Vec<Build> = Vec::new();
+        let mut all_anchors: HashMap<(String, String), (usize, usize)> = HashMap::new();
+        let mut all_links: Vec<(usize, (String, String))> = Vec::new();
+        for (idx, SpinePart { mut builds, anchors, links }) in parts.into_iter().enumerate() {
+            let doc = parsed_docs[idx].0;
+            let starts_fresh = idx == 0 || targets.is_empty() || targets_by_file.get(doc).is_some_and(|h| h.contains_key(""));
+            let mut merged_first = false;
+            let mut prev_byte_shift = 0usize;
+            if !starts_fresh
+                && !builds.is_empty()
+                && builds[0].title.is_none()
+                && builds[0].label.is_none()
+                && let Some(prev) = all_builds.last_mut()
+            {
+                let first = builds.remove(0);
+                let first_text = first.doc.finish();
+                if !first_text.is_empty() {
+                    let prev_len = prev.doc.raw_len();
+                    prev_byte_shift = if prev_len > 0 { prev_len + 2 } else { 0 };
+                    prev.doc.append_raw(&first_text);
+                    prev.body += first.body;
+                    prev.text += first.text;
+                    prev.notes.extend(first.notes);
+                }
+                merged_first = true;
+            }
+            let base_ch = all_builds.len();
+            all_builds.extend(builds);
+            for (k, (ch, off)) in anchors {
+                let mapped = if merged_first {
+                    if ch == 0 { (base_ch - 1, prev_byte_shift + off) } else { (base_ch + ch - 1, off) }
+                } else {
+                    (base_ch + ch, off)
+                };
+                all_anchors.entry(k).or_insert(mapped);
+            }
+            all_links.extend(links);
+        }
+        (finish_builds(all_builds, &all_anchors, &all_links, &notes), images)
+    } else {
+        let mut images: Vec<(String, Vec<u8>)> = vec![];
+        let mut named: HashMap<String, Option<String>> = HashMap::new();
+        let mut image = |path: &str| -> Option<String> {
+            named
+                .entry(path.to_string())
+                .or_insert_with(|| {
+                    let bytes = zip.read_bytes(path)?;
+                    let name = format!("{}.{}", images.len() + 1, image_extension(&bytes)?);
+                    images.push((name.clone(), bytes));
+                    Some(format!("{image_dir}{name}"))
+                })
+                .clone()
+        };
+        let mut walker = Walker::new(false, &refs).with_notes(notes);
+        for (doc, evs) in &parsed_docs {
+            let here = targets_by_file.get(doc).unwrap_or(&empty_targets);
+            if targets.is_empty() {
+                walker.start_chapter(None);
+            } else if let Some(label) = here.get("") {
+                walker.start_chapter(Some(label));
+            }
+            walker.walk(doc, evs, here, &mut image);
+        }
+        (walker.finish(), images)
+    };
     if chapters.is_empty() {
         return Err("it has no readable text".into());
     }
     Ok(Parsed { title: package.title, author: package.author, chapters, images })
+}
+
+fn read_spine_docs(bytes: &[u8], spine_paths: &[String]) -> Vec<(String, String)> {
+    let workers = if spine_paths.len() >= 2 {
+        std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(spine_paths.len())
+    } else {
+        1
+    };
+    if workers <= 1 {
+        let Ok(mut zip) = Zip::open(bytes) else { return Vec::new() };
+        return spine_paths.iter().filter_map(|doc| Some((doc.clone(), zip.read_text(doc)?))).collect();
+    }
+    let chunk_size = spine_paths.len().div_ceil(workers);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = spine_paths
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    let Ok(mut zip) = Zip::open(bytes) else { return Vec::new() };
+                    chunk.iter().filter_map(|doc| Some((doc.clone(), zip.read_text(doc)?))).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut out = Vec::with_capacity(spine_paths.len());
+        for h in handles {
+            out.extend(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        }
+        out
+    })
 }
 
 /// A web page's article, already cleaned to HTML, as chapters: one document and no contents
@@ -90,12 +231,16 @@ pub fn parse(bytes: &[u8], image_dir: &str) -> Result<Parsed, String> {
 /// address, and kept by its file name under the article's image folder.
 pub(crate) fn page(src: &str, image_dir: &str, fetch: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Parsed {
     const DOC: &str = "page.html";
-    let docs = [(DOC.to_string(), src.to_string())];
-    let refs = References::scan(&docs);
-    let mut notes = Walker::new(true, &refs);
-    notes.web = true;
-    notes.walk(DOC, src, &HashMap::new(), &mut |_| None);
-    let notes = notes.notes;
+    let parsed_docs = [(DOC, events(src))];
+    let refs = References::scan(&parsed_docs);
+    let notes = if refs.has_notes {
+        let mut notes = Walker::new(true, &refs);
+        notes.web = true;
+        notes.walk(DOC, &parsed_docs[0].1, &HashMap::new(), &mut |_| None);
+        notes.notes
+    } else {
+        Notes::default()
+    };
 
     let mut images: Vec<(String, Vec<u8>)> = vec![];
     let mut named: HashMap<String, Option<String>> = HashMap::new();
@@ -113,9 +258,32 @@ pub(crate) fn page(src: &str, image_dir: &str, fetch: &mut dyn FnMut(&str) -> Op
     let mut walker = Walker::new(false, &refs).with_notes(notes);
     walker.web = true;
     walker.start_chapter(None);
-    walker.walk(DOC, src, &HashMap::new(), &mut image);
+    walker.walk(DOC, &parsed_docs[0].1, &HashMap::new(), &mut image);
     let chapters = walker.finish();
     Parsed { title: None, author: None, chapters, images }
+}
+
+fn parse_all_events(docs: &[(String, String)]) -> Vec<(&str, Vec<Xml<'_>>)> {
+    let workers = if docs.len() >= 2 {
+        std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(docs.len())
+    } else {
+        1
+    };
+    if workers <= 1 {
+        return docs.iter().map(|(doc, src)| (doc.as_str(), events(src))).collect();
+    }
+    let chunk_size = docs.len().div_ceil(workers);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = docs
+            .chunks(chunk_size)
+            .map(|chunk| s.spawn(move || chunk.iter().map(|(doc, src)| (doc.as_str(), events(src))).collect::<Vec<_>>()))
+            .collect();
+        let mut out = Vec::with_capacity(docs.len());
+        for h in handles {
+            out.extend(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        }
+        out
+    })
 }
 
 /// The title and author an EPUB's package file names, without reading its text. `None` for a
@@ -189,7 +357,7 @@ impl<'a> Zip<'a> {
             None => (0..self.archive.len()).find(|&i| self.archive.name_for_index(i).is_some_and(|n| n.as_ref().is_ok_and(|n| n.eq_ignore_ascii_case(path))))?,
         };
         let mut file = self.archive.by_index(name).ok()?;
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(file.size().min(64 * 1024 * 1024) as usize);
         file.read_to_end(&mut bytes).ok()?;
         Some(bytes)
     }
@@ -221,28 +389,28 @@ impl Package {
         for ev in events(src) {
             match ev {
                 Xml::Open(tag, attrs) | Xml::Empty(tag, attrs) if tag == "item" => {
-                    let get = |k: &str| attrs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
+                    let get = |k: &str| attrs.iter().find(|(n, _)| n.as_ref() == k).map(|(_, v)| v.clone()).unwrap_or_default();
                     manifest.insert(get("id"), (get("href"), get("media-type"), get("properties")));
                 }
                 Xml::Open(tag, attrs) | Xml::Empty(tag, attrs) if tag == "meta" => {
-                    let get = |k: &str| attrs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+                    let get = |k: &str| attrs.iter().find(|(n, _)| n.as_ref() == k).map(|(_, v)| v.as_str());
                     if get("name").is_some_and(|n| n.eq_ignore_ascii_case("cover")) {
                         cover_meta = get("content").map(str::to_string);
                     }
                 }
                 Xml::Open(tag, attrs) | Xml::Empty(tag, attrs) if tag == "reference" => {
-                    let get = |k: &str| attrs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+                    let get = |k: &str| attrs.iter().find(|(n, _)| n.as_ref() == k).map(|(_, v)| v.as_str());
                     if get("type").is_some_and(|t| t.eq_ignore_ascii_case("cover")) {
                         guide_cover = get("href").map(str::to_string);
                     }
                 }
                 Xml::Open(tag, attrs) | Xml::Empty(tag, attrs) if tag == "itemref" => {
-                    if let Some((_, id)) = attrs.iter().find(|(n, _)| n == "idref") {
+                    if let Some((_, id)) = attrs.iter().find(|(n, _)| n.as_ref() == "idref") {
                         spine_ids.push(id.clone());
                     }
                 }
                 Xml::Open(tag, attrs) if tag == "spine" => {
-                    toc_id = attrs.iter().find(|(n, _)| n == "toc").map(|(_, v)| v.clone());
+                    toc_id = attrs.iter().find(|(n, _)| n.as_ref() == "toc").map(|(_, v)| v.clone());
                 }
                 Xml::Open(tag, _) if (tag == "title" && pkg.title.is_none()) || (tag == "creator" && pkg.author.is_none()) => {
                     capture = Some(if tag == "title" { "title" } else { "creator" });
@@ -323,7 +491,7 @@ fn nav_targets(src: &str, base: &str) -> Vec<Target> {
                 }
             }
             Xml::Open(tag, attrs) if tag == "a" && in_toc => {
-                link = attrs.iter().find(|(n, _)| n == "href").map(|(_, v)| (v.clone(), String::new()));
+                link = attrs.iter().find(|(n, _)| n.as_ref() == "href").map(|(_, v)| (v.clone(), String::new()));
             }
             Xml::Text(t) if in_toc => {
                 if let Some((_, label)) = &mut link {
@@ -374,27 +542,34 @@ struct References {
     linked: HashSet<(String, String)>,
     /// The targets of links marked as footnote markers.
     noterefs: HashSet<(String, String)>,
+    /// Whether any document has footnote elements or markers, so the note-collection pass can be
+    /// skipped when a book has none.
+    has_notes: bool,
 }
 
 impl References {
-    fn scan(docs: &[(String, String)]) -> References {
+    fn scan(docs: &[(&str, Vec<Xml<'_>>)]) -> References {
         let mut r = References::default();
-        for (file, src) in docs {
-            r.files.insert(file.clone());
+        for (file, evs) in docs {
+            r.files.insert((*file).to_string());
             let base = dir_of(file);
-            for ev in events(src) {
+            for ev in evs {
                 let (Xml::Open(tag, attrs) | Xml::Empty(tag, attrs)) = ev else { continue };
-                for (n, v) in &attrs {
-                    if n == "id" || (n == "name" && tag == "a") {
-                        r.ids.insert((file.clone(), v.clone()));
+                if !r.has_notes && is_note(attrs) {
+                    r.has_notes = true;
+                }
+                for (n, v) in attrs {
+                    if *n == "id" || (*n == "name" && *tag == "a") {
+                        r.ids.insert(((*file).to_string(), v.clone()));
                     }
                 }
-                if tag == "a"
-                    && let Some(href) = attr(&attrs, "href")
+                if *tag == "a"
+                    && let Some(href) = attr(attrs, "href")
                     && !is_external(href)
                 {
                     let to = target(file, &base, href);
-                    if is_noteref(&attrs) {
+                    if is_noteref(attrs) {
+                        r.has_notes = true;
                         r.noterefs.insert(to.clone());
                     }
                     r.linked.insert(to);
@@ -409,11 +584,13 @@ impl References {
     }
 }
 
-fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    attrs.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+type Attr = (Cow<'static, str>, String);
+
+fn attr<'a>(attrs: &'a [Attr], name: &str) -> Option<&'a str> {
+    attrs.iter().find(|(n, _)| n.as_ref() == name).map(|(_, v)| v.as_str())
 }
 
-fn has_token(attrs: &[(String, String)], name: &str, tokens: &[&str]) -> bool {
+fn has_token(attrs: &[Attr], name: &str, tokens: &[&str]) -> bool {
     attr(attrs, name).is_some_and(|v| v.split_whitespace().any(|t| tokens.iter().any(|w| t.eq_ignore_ascii_case(w))))
 }
 
@@ -432,28 +609,39 @@ fn target(file: &str, base: &str, href: &str) -> (String, String) {
     }
 }
 
-fn is_noteref(attrs: &[(String, String)]) -> bool {
+fn is_noteref(attrs: &[Attr]) -> bool {
     has_token(attrs, "type", &["noteref"])
         || has_token(attrs, "role", &["doc-noteref"])
         || has_token(attrs, "class", &["noteref", "fnanchor", "footnote-ref", "footnoteref", "footnote-link"])
 }
 
-fn is_note(attrs: &[(String, String)]) -> bool {
+fn is_note(attrs: &[Attr]) -> bool {
     has_token(attrs, "type", &["footnote", "endnote", "rearnote"])
         || has_token(attrs, "role", &["doc-footnote", "doc-endnote"])
         || has_token(attrs, "class", &["footnote", "endnote"])
 }
 
-fn is_figure(tag: &str, attrs: &[(String, String)]) -> bool {
+fn is_figure(tag: &str, attrs: &[Attr]) -> bool {
     tag == "figure" || has_token(attrs, "role", &["figure"]) || has_token(attrs, "class", &["figcenter", "figleft", "figright", "figure"])
 }
 
-fn style_of(tag: &str, attrs: &[(String, String)]) -> Style {
-    let class = attr(attrs, "class").unwrap_or_default().to_ascii_lowercase();
-    let css = attr(attrs, "style").unwrap_or_default().to_ascii_lowercase().replace(' ', "");
+fn css_has_prop(css: &str, prop: &str, val: &str) -> bool {
+    css.split(';').any(|decl| {
+        let Some((k, v)) = decl.split_once(':') else { return false };
+        k.trim().eq_ignore_ascii_case(prop) && v.trim().eq_ignore_ascii_case(val)
+    })
+}
+
+fn style_of(tag: &str, attrs: &[Attr]) -> Style {
+    let class = attr(attrs, "class");
+    let css = attr(attrs, "style");
     Style {
-        em: matches!(tag, "em" | "i" | "cite" | "dfn" | "var") || class.split_whitespace().any(|c| c == "italic" || c == "ital" || c == "i") || css.contains("font-style:italic"),
-        strong: matches!(tag, "strong" | "b") || class.split_whitespace().any(|c| c == "bold") || css.contains("font-weight:bold"),
+        em: matches!(tag, "em" | "i" | "cite" | "dfn" | "var")
+            || class.is_some_and(|c| c.split_whitespace().any(|t| t.eq_ignore_ascii_case("italic") || t.eq_ignore_ascii_case("ital") || t.eq_ignore_ascii_case("i")))
+            || css.is_some_and(|s| css_has_prop(s, "font-style", "italic")),
+        strong: matches!(tag, "strong" | "b")
+            || class.is_some_and(|c| c.split_whitespace().any(|t| t.eq_ignore_ascii_case("bold")))
+            || css.is_some_and(|s| css_has_prop(s, "font-weight", "bold")),
     }
 }
 
@@ -479,7 +667,7 @@ enum Kind {
 
 /// One open element in a content document, and what it changed on the way in.
 struct Open {
-    tag: String,
+    tag: Cow<'static, str>,
     skip: bool,
     block: bool,
     heading: Option<u8>,
@@ -541,6 +729,8 @@ struct Walker<'r> {
     figure: Option<(Vec<(String, String)>, String)>,
     /// Where each link inside the book points, by its placeholder.
     links: Vec<(String, String)>,
+    /// Offset added to link placeholder ids so parallel per-file walkers emit disjoint ids.
+    link_base: usize,
 }
 
 /// A link's destination until every chapter is written and the offsets are known.
@@ -568,6 +758,7 @@ impl<'r> Walker<'r> {
             images: vec![],
             figure: None,
             links: vec![],
+            link_base: 0,
         }
     }
 
@@ -586,11 +777,11 @@ impl<'r> Walker<'r> {
         self.flush();
         self.chapters.push(Build { label: label.map(str::to_owned), title: None, doc: Doc::default(), body: 0, text: 0, notes: vec![] });
         // A quote or list open across the split carries on in the new chapter.
-        let kinds: Vec<(Kind, String)> = self.stack.iter().map(|o| (o.kind, o.tag.clone())).collect();
-        for (kind, tag) in kinds {
+        let kinds: Vec<(Kind, bool)> = self.stack.iter().map(|o| (o.kind, o.tag == "ol")).collect();
+        for (kind, ordered) in kinds {
             match kind {
                 Kind::Quote => self.doc().open_quote(),
-                Kind::List => self.doc().open_list(tag == "ol", 1),
+                Kind::List => self.doc().open_list(ordered, 1),
                 Kind::Item => self.doc().open_item(),
                 _ => {}
             }
@@ -604,28 +795,28 @@ impl<'r> Walker<'r> {
         &mut self.chapters.last_mut().expect("a chapter was just ensured").doc
     }
 
-    fn walk(&mut self, file: &str, src: &str, targets: &HashMap<&str, &str>, image: &mut dyn FnMut(&str) -> Option<String>) {
+    fn walk(&mut self, file: &str, evs: &[Xml<'_>], targets: &HashMap<&str, &str>, image: &mut dyn FnMut(&str) -> Option<String>) {
         self.file = file.to_string();
         self.base = dir_of(file);
         self.stack.clear();
         self.skipping = 0;
         self.waiting.push((file.to_string(), String::new()));
-        for ev in events(src) {
+        for ev in evs {
             match ev {
                 Xml::Open(tag, attrs) => {
-                    self.check_target(&attrs, targets);
-                    if is_void(&tag) {
-                        self.empty(&tag, &attrs, image);
+                    self.check_target(attrs, targets);
+                    if is_void(tag) {
+                        self.empty(tag, attrs, image);
                     } else {
-                        self.open(tag, &attrs);
+                        self.open(tag.clone(), attrs);
                     }
                 }
                 Xml::Empty(tag, attrs) => {
-                    self.check_target(&attrs, targets);
-                    self.empty(&tag, &attrs, image);
+                    self.check_target(attrs, targets);
+                    self.empty(tag, attrs, image);
                 }
-                Xml::Close(tag) => self.close(&tag),
-                Xml::Text(t) => self.text(&t),
+                Xml::Close(tag) => self.close(tag),
+                Xml::Text(t) => self.text(t),
             }
         }
         while let Some(tag) = self.stack.last().map(|o| o.tag.clone()) {
@@ -634,11 +825,11 @@ impl<'r> Walker<'r> {
         self.flush();
     }
 
-    fn check_target(&mut self, attrs: &[(String, String)], targets: &HashMap<&str, &str>) {
-        if self.skipping > 0 || self.collect {
+    fn check_target(&mut self, attrs: &[Attr], targets: &HashMap<&str, &str>) {
+        if self.skipping > 0 || self.collect || targets.is_empty() {
             return;
         }
-        let label = attrs.iter().filter(|(n, _)| n == "id" || n == "name").find_map(|(_, v)| targets.get(v.as_str()));
+        let label = attrs.iter().filter(|(n, _)| *n == "id" || *n == "name").find_map(|(_, v)| targets.get(v.as_str()));
         if let Some(label) = label {
             let heading = self.stack.iter().rev().find_map(|o| o.heading);
             self.start_chapter(Some(label));
@@ -650,24 +841,25 @@ impl<'r> Walker<'r> {
     }
 
     /// Records the element's ids: anchors for links, and the key of the note they are in.
-    fn ids(&mut self, tag: &str, attrs: &[(String, String)], block: bool) {
+    fn ids(&mut self, tag: &str, attrs: &[Attr], block: bool) {
         for (n, v) in attrs {
-            if !(n == "id" || (n == "name" && tag == "a")) {
+            if !(*n == "id" || (*n == "name" && tag == "a")) {
                 continue;
             }
-            let id = (self.file.clone(), v.clone());
+            let v_str = v.as_str();
+            let id = (self.file.clone(), v_str.to_string());
             self.waiting.push(id.clone());
-            self.block_ids.push(v.clone());
+            self.block_ids.push(v_str.to_string());
             if let Some(note) = self.stack.iter_mut().rev().find(|o| o.kind == Kind::Note)
                 && note.key.is_none()
             {
-                note.key = Some(v.clone());
+                note.key = Some(v_str.to_string());
             } else if self.refs.noterefs.contains(&id) && !self.stack.iter().any(|o| o.kind == Kind::Note) {
                 if block && let Some(top) = self.stack.last_mut().filter(|o| o.kind == Kind::Plain) {
                     top.kind = Kind::Note;
-                    top.key = Some(v.clone());
+                    top.key = Some(v_str.to_string());
                 } else {
-                    self.block_note = Some(v.clone());
+                    self.block_note = Some(v_str.to_string());
                 }
             }
         }
@@ -691,7 +883,7 @@ impl<'r> Walker<'r> {
         }
     }
 
-    fn open(&mut self, tag: String, attrs: &[(String, String)]) {
+    fn open(&mut self, tag: Cow<'static, str>, attrs: &[Attr]) {
         // A caption outside a figure belongs to an image the book doesn't place here.
         let stray_caption = self.figure.is_none() && has_token(attrs, "class", &["caption"]);
         let skip = self.skipping > 0 || skipped(&tag, attrs) || stray_caption;
@@ -701,14 +893,14 @@ impl<'r> Walker<'r> {
         if block {
             self.flush();
         }
-        if !skip && matches!(tag.as_str(), "td" | "th") {
+        if !skip && matches!(tag.as_ref(), "td" | "th") {
             self.text(" ");
         }
         let in_link = self.stack.iter().any(|o| matches!(o.kind, Kind::Link | Kind::NoteRef));
         let style = style_of(&tag, attrs);
         let mut open = Open { tag, skip, block, heading, style, kind: Kind::Plain, key: None, link: None };
         if !skip {
-            open.kind = match open.tag.as_str() {
+            open.kind = match open.tag.as_ref() {
                 "blockquote" => Kind::Quote,
                 "ul" | "ol" => Kind::List,
                 "li" if in_list => Kind::Item,
@@ -746,7 +938,7 @@ impl<'r> Walker<'r> {
     }
 
     /// What an `<a>` is: a footnote marker, a link in or out of the book, or neither.
-    fn link(&mut self, attrs: &[(String, String)], open: &mut Open) -> Kind {
+    fn link(&mut self, attrs: &[Attr], open: &mut Open) -> Kind {
         let Some(href) = attr(attrs, "href") else { return Kind::Plain };
         if is_external(href) {
             let web = href.starts_with("http://") || href.starts_with("https://") || href.starts_with("mailto:");
@@ -775,7 +967,7 @@ impl<'r> Walker<'r> {
             return Kind::Plain;
         }
         self.links.push(to);
-        open.link = Some((self.inlines.len(), placeholder(self.links.len() - 1)));
+        open.link = Some((self.inlines.len(), placeholder(self.link_base + self.links.len() - 1)));
         Kind::Link
     }
 
@@ -842,7 +1034,7 @@ impl<'r> Walker<'r> {
         }
     }
 
-    fn empty(&mut self, tag: &str, attrs: &[(String, String)], image: &mut dyn FnMut(&str) -> Option<String>) {
+    fn empty(&mut self, tag: &str, attrs: &[Attr], image: &mut dyn FnMut(&str) -> Option<String>) {
         if self.skipping > 0 || skipped(tag, attrs) {
             return;
         }
@@ -940,13 +1132,38 @@ impl<'r> Walker<'r> {
         if note.is_some_and(|key| self.notes.referenced.contains(&(self.file.clone(), key))) {
             return;
         }
-        let plain = collapse(&Inline::plain(&inlines).replace('\n', " "));
+        if inlines.is_empty() {
+            for (alt, src) in std::mem::take(&mut self.images) {
+                self.write_image(&alt, &src, "");
+            }
+            return;
+        }
+        let heading = self.stack.iter().rev().find_map(|o| o.heading);
+        // Fast path for a plain unstyled paragraph (no links, no heading): avoids double
+        // plain-text extraction and double whitespace collapse.
+        if heading.is_none()
+            && let [Inline::Text(text, style)] = inlines.as_slice()
+            && !style.em
+            && !style.strong
+        {
+            if text.chars().any(|c| !c.is_whitespace()) {
+                if is_scene_break(text) {
+                    self.rule();
+                } else {
+                    self.write(None, |doc| doc.paragraph(&inlines));
+                }
+            }
+            for (alt, src) in std::mem::take(&mut self.images) {
+                self.write_image(&alt, &src, "");
+            }
+            return;
+        }
+        let plain = collapse(&Inline::plain(&inlines));
         if !plain.is_empty() {
             let chars = plain.chars().filter(|c| !c.is_whitespace()).count();
             let linked: usize = inlines.iter().map(|i| if let Inline::Link(_, c) = i { Inline::plain(c).chars().filter(|c| !c.is_whitespace()).count() } else { 0 }).sum();
             // A block that is mostly links is the book's own contents list.
             if linked * 10 < chars * 8 {
-                let heading = self.stack.iter().rev().find_map(|o| o.heading);
                 if is_scene_break(&plain) {
                     self.rule();
                 } else if let Some(level) = heading {
@@ -967,42 +1184,54 @@ impl<'r> Walker<'r> {
 
     fn finish(mut self) -> Vec<Chapter> {
         self.flush();
-        let mut kept: Vec<Option<usize>> = vec![];
-        let mut chapters = vec![];
-        for b in std::mem::take(&mut self.chapters) {
-            if b.text == 0 {
-                kept.push(None);
-                continue;
-            }
-            kept.push(Some(chapters.len()));
-            let mut doc = b.doc;
-            for (n, key) in b.notes.iter().enumerate() {
-                let text = self.notes.text.get(key).cloned().unwrap_or_default();
-                doc.note(&(n + 1).to_string(), &text);
-            }
-            chapters.push(Chapter { title: b.title, text: doc.finish() });
-        }
-        // An anchor in a chapter that was left out points at the start of the next one kept.
-        let place = |(at, offset): (usize, usize)| -> Option<(usize, usize)> {
-            match kept.get(at).copied().flatten() {
-                Some(new) => Some((new, offset)),
-                None => kept.get(at..)?.iter().flatten().next().map(|&new| (new, 0)),
-            }
-        };
-        let destinations: Vec<Option<(usize, usize)>> = self
-            .links
-            .iter()
-            .map(|to| self.anchors.get(to).or_else(|| self.anchors.get(&(to.0.clone(), String::new()))).copied().and_then(place))
-            .collect();
-        resolve_links(&mut chapters, &destinations);
-        chapters
+        let base = self.link_base;
+        let links: Vec<(usize, (String, String))> = self.links.into_iter().enumerate().map(|(i, to)| (base + i, to)).collect();
+        finish_builds(std::mem::take(&mut self.chapters), &self.anchors, &links, &self.notes)
     }
+}
+
+fn finish_builds(builds: Vec<Build>, anchors: &HashMap<(String, String), (usize, usize)>, links: &[(usize, (String, String))], notes: &Notes) -> Vec<Chapter> {
+    let mut kept: Vec<Option<usize>> = Vec::with_capacity(builds.len());
+    let mut chapters = Vec::with_capacity(builds.len());
+    for b in builds {
+        if b.text == 0 {
+            kept.push(None);
+            continue;
+        }
+        kept.push(Some(chapters.len()));
+        let mut doc = b.doc;
+        for (n, key) in b.notes.iter().enumerate() {
+            let text = notes.text.get(key).cloned().unwrap_or_default();
+            doc.note(&(n + 1).to_string(), &text);
+        }
+        chapters.push(Chapter { title: b.title, text: doc.finish() });
+    }
+    if links.is_empty() {
+        return chapters;
+    }
+    // An anchor in a chapter that was left out points at the start of the next one kept.
+    let place = |(at, offset): (usize, usize)| -> Option<(usize, usize)> {
+        match kept.get(at).copied().flatten() {
+            Some(new) => Some((new, offset)),
+            None => kept.get(at..)?.iter().flatten().next().map(|&new| (new, 0)),
+        }
+    };
+    let id_to_idx: HashMap<usize, usize> = links.iter().enumerate().map(|(idx, (id, _))| (*id, idx)).collect();
+    let destinations: Vec<Option<(usize, usize)>> = links
+        .iter()
+        .map(|(_, to)| anchors.get(to).or_else(|| anchors.get(&(to.0.clone(), String::new()))).copied().and_then(place))
+        .collect();
+    resolve_links(&mut chapters, &destinations, &id_to_idx);
+    chapters
 }
 
 /// Puts each link's destination in place of its placeholder: `#<chapter>:<byte>`. A destination's
 /// length moves the offsets after it, so this settles in a few rounds.
-fn resolve_links(chapters: &mut [Chapter], targets: &[Option<(usize, usize)>]) {
-    // Each chapter's placeholders: where each starts, its link and its length.
+fn resolve_links(chapters: &mut [Chapter], targets: &[Option<(usize, usize)>], id_to_idx: &HashMap<usize, usize>) {
+    if targets.is_empty() {
+        return;
+    }
+    // Each chapter's placeholders: where each starts, its link index and its length.
     let found: Vec<Vec<(usize, usize, usize)>> = chapters
         .iter()
         .map(|c| {
@@ -1010,7 +1239,9 @@ fn resolve_links(chapters: &mut [Chapter], targets: &[Option<(usize, usize)>]) {
             let mut i = 0;
             while let Some(at) = c.text[i..].find('\u{1}').map(|a| a + i) {
                 let Some(end) = c.text[at + 1..].find('\u{1}').map(|e| e + at + 1) else { break };
-                if let Ok(n) = c.text[at + 1..end].parse::<usize>() {
+                if let Ok(raw) = c.text[at + 1..end].parse::<usize>()
+                    && let Some(&n) = id_to_idx.get(&raw)
+                {
                     out.push((at, n, end + 1 - at));
                 }
                 i = end + 1;
@@ -1058,11 +1289,11 @@ fn is_void(tag: &str) -> bool {
 
 /// Things that aren't the book's running text: page furniture and the Project Gutenberg licence
 /// boilerplate.
-fn skipped(tag: &str, attrs: &[(String, String)]) -> bool {
+fn skipped(tag: &str, attrs: &[Attr]) -> bool {
     if matches!(tag, "head" | "script" | "style" | "nav" | "svg" | "math" | "title" | "rt") {
         return true;
     }
-    attrs.iter().any(|(name, value)| match name.as_str() {
+    attrs.iter().any(|(name, value)| match name.as_ref() {
         "class" => value.split_whitespace().any(|c| matches!(c, "pg-boilerplate" | "x-ebookmaker-pageno" | "pagenum" | "pageno")),
         "type" => value.split_whitespace().any(|t| t == "pagebreak"),
         "role" => value == "doc-pagebreak",
@@ -1131,44 +1362,125 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// A forgiving XML event: names without namespace prefixes, text with every entity resolved.
-enum Xml {
-    Open(String, Vec<(String, String)>),
-    Empty(String, Vec<(String, String)>),
-    Close(String),
-    Text(String),
+enum Xml<'a> {
+    Open(Cow<'static, str>, Vec<Attr>),
+    Empty(Cow<'static, str>, Vec<Attr>),
+    Close(Cow<'static, str>),
+    Text(Cow<'a, str>),
 }
 
-fn local(name: &str) -> String {
-    name.rsplit(':').next().unwrap_or(name).to_owned()
+fn local(name: &str) -> Cow<'static, str> {
+    let n = name.rsplit(':').next().unwrap_or(name);
+    match n {
+        "p" => Cow::Borrowed("p"),
+        "div" => Cow::Borrowed("div"),
+        "span" => Cow::Borrowed("span"),
+        "a" => Cow::Borrowed("a"),
+        "em" => Cow::Borrowed("em"),
+        "i" => Cow::Borrowed("i"),
+        "strong" => Cow::Borrowed("strong"),
+        "b" => Cow::Borrowed("b"),
+        "h1" => Cow::Borrowed("h1"),
+        "h2" => Cow::Borrowed("h2"),
+        "h3" => Cow::Borrowed("h3"),
+        "h4" => Cow::Borrowed("h4"),
+        "h5" => Cow::Borrowed("h5"),
+        "h6" => Cow::Borrowed("h6"),
+        "br" => Cow::Borrowed("br"),
+        "hr" => Cow::Borrowed("hr"),
+        "img" => Cow::Borrowed("img"),
+        "li" => Cow::Borrowed("li"),
+        "ul" => Cow::Borrowed("ul"),
+        "ol" => Cow::Borrowed("ol"),
+        "blockquote" => Cow::Borrowed("blockquote"),
+        "section" => Cow::Borrowed("section"),
+        "article" => Cow::Borrowed("article"),
+        "figure" => Cow::Borrowed("figure"),
+        "figcaption" => Cow::Borrowed("figcaption"),
+        "td" => Cow::Borrowed("td"),
+        "th" => Cow::Borrowed("th"),
+        "tr" => Cow::Borrowed("tr"),
+        "table" => Cow::Borrowed("table"),
+        "body" => Cow::Borrowed("body"),
+        "head" => Cow::Borrowed("head"),
+        "html" => Cow::Borrowed("html"),
+        "sup" => Cow::Borrowed("sup"),
+        "sub" => Cow::Borrowed("sub"),
+        "cite" => Cow::Borrowed("cite"),
+        "pre" => Cow::Borrowed("pre"),
+        "code" => Cow::Borrowed("code"),
+        "id" => Cow::Borrowed("id"),
+        "class" => Cow::Borrowed("class"),
+        "href" => Cow::Borrowed("href"),
+        "src" => Cow::Borrowed("src"),
+        "alt" => Cow::Borrowed("alt"),
+        "style" => Cow::Borrowed("style"),
+        "type" => Cow::Borrowed("type"),
+        "role" => Cow::Borrowed("role"),
+        "name" => Cow::Borrowed("name"),
+        "title" => Cow::Borrowed("title"),
+        "start" => Cow::Borrowed("start"),
+        "dir" => Cow::Borrowed("dir"),
+        "lang" => Cow::Borrowed("lang"),
+        other => Cow::Owned(other.to_owned()),
+    }
 }
 
-fn attrs(e: &BytesStart) -> Vec<(String, String)> {
+fn decode_entity_ref(name: &str) -> Cow<'static, str> {
+    match name {
+        "nbsp" => Cow::Borrowed("\u{a0}"),
+        "amp" => Cow::Borrowed("&"),
+        "lt" => Cow::Borrowed("<"),
+        "gt" => Cow::Borrowed(">"),
+        "quot" => Cow::Borrowed("\""),
+        "apos" => Cow::Borrowed("'"),
+        "mdash" => Cow::Borrowed("—"),
+        "ndash" => Cow::Borrowed("–"),
+        "lsquo" => Cow::Borrowed("‘"),
+        "rsquo" => Cow::Borrowed("’"),
+        "ldquo" => Cow::Borrowed("“"),
+        "rdquo" => Cow::Borrowed("”"),
+        "hellip" => Cow::Borrowed("…"),
+        "copy" => Cow::Borrowed("©"),
+        other => Cow::Owned(html_escape::decode_html_entities(&format!("&{other};")).into_owned()),
+    }
+}
+
+fn attrs(e: &BytesStart) -> Vec<Attr> {
+    if e.attributes_raw().is_empty() {
+        return Vec::new();
+    }
     e.attributes()
         .with_checks(false)
         .flatten()
-        .map(|a| (local(a.key.as_ref()), html_escape::decode_html_entities(&*a.value).into_owned()))
+        .map(|a| {
+            let k = local(a.key.as_ref());
+            let v = if a.value.contains('&') {
+                html_escape::decode_html_entities(&*a.value).into_owned()
+            } else {
+                a.value.into_owned()
+            };
+            (k, v)
+        })
         .collect()
 }
 
 /// Every event in `src`, stopping quietly at the first error so a damaged file keeps what read.
-fn events(src: &str) -> Vec<Xml> {
+fn events(src: &str) -> Vec<Xml<'_>> {
     let mut reader = Reader::from_str(src);
     let config = reader.config_mut();
     config.check_end_names = false;
     config.allow_unmatched_ends = true;
     config.trim_text(false);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(src.len() / 24);
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => out.push(Xml::Open(local(e.name().as_ref()), attrs(&e))),
             Ok(Event::Empty(e)) => out.push(Xml::Empty(local(e.name().as_ref()), attrs(&e))),
             Ok(Event::End(e)) => out.push(Xml::Close(local(e.name().as_ref()))),
-            Ok(Event::Text(t)) => out.push(Xml::Text(t.to_string())),
-            Ok(Event::CData(t)) => out.push(Xml::Text(t.to_string())),
-            Ok(Event::GeneralRef(r)) => {
-                let name = r.to_string();
-                out.push(Xml::Text(html_escape::decode_html_entities(&format!("&{name};")).into_owned()));
-            }
+            Ok(Event::Text(t)) => out.push(Xml::Text(t.into_inner())),
+            Ok(Event::CData(t)) => out.push(Xml::Text(t.into_inner())),
+            Ok(Event::GeneralRef(r)) => out.push(Xml::Text(decode_entity_ref(&r))),
             Ok(Event::Eof) | Err(_) => break,
             Ok(_) => {}
         }
@@ -1180,7 +1492,7 @@ fn first_attr(src: &str, tag: &[u8], attr: &[u8]) -> Option<String> {
     let tag = String::from_utf8_lossy(tag);
     let attr = String::from_utf8_lossy(attr);
     events(src).into_iter().find_map(|ev| match ev {
-        Xml::Open(t, a) | Xml::Empty(t, a) if t == tag => a.into_iter().find(|(n, _)| *n == attr).map(|(_, v)| v),
+        Xml::Open(t, a) | Xml::Empty(t, a) if t.as_ref() == tag.as_ref() => a.into_iter().find(|(n, _)| n.as_ref() == attr.as_ref()).map(|(_, v)| v),
         _ => None,
     })
 }
