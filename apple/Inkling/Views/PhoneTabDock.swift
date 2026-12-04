@@ -109,13 +109,26 @@ struct PhoneTabDock: View {
     /// framed inside a sliding pill (inspired by the redesigned ChatGPT mobile bottom bar).
     private var iconTabRow: some View {
         let slots = navigator.tabSlots
-        return GlassEffectContainer(spacing: 8) {
-            HStack(spacing: 4) {
-                ForEach(slots) { slot in
-                    slotButton(for: slot)
+        // A still scroll view gives the tabs' context menus a UIKit home: UIKit adds the menu's
+        // gravity-well anchor to that view, and in the root UIHostingController.view it breaks the
+        // hierarchy (iOS 26.5 never lifts the menu). A custom `preview:` there leaves the menu dead.
+        return ScrollView(.horizontal) {
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 4) {
+                    ForEach(slots) { slot in
+                        slotButton(for: slot)
+                    }
                 }
             }
+            .containerRelativeFrame(.horizontal)
+            .accessibilityElement(children: .contain)
+            .accessibilityAddTraits(.isTabBar)
+            .accessibilityLabel("Tab Bar")
+            .accessibilityIdentifier("tab-bar")
         }
+        .scrollDisabled(true)
+        .scrollClipDisabled()
+        .scrollIndicators(.hidden)
         .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: highlightedSlot)
         .frame(height: 46)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { barWidth = $0 }
@@ -147,10 +160,6 @@ struct PhoneTabDock: View {
                 hapticCount += 1
             }
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityAddTraits(.isTabBar)
-        .accessibilityLabel("Tab Bar")
-        .accessibilityIdentifier("tab-bar")
     }
 
     private func slotButton(for slot: TabSlot) -> some View {
@@ -199,14 +208,6 @@ struct PhoneTabDock: View {
         .contentShape(.contextMenuPreview, Capsule())
         .contextMenu {
             quickMenu(for: slot)
-        } preview: {
-            Label(slot.title, systemImage: slot.activeSymbol)
-                .font(.inter(15, weight: .semibold))
-                .foregroundStyle(Color(effectivePalette.ink))
-                .padding(.horizontal, 18)
-                .padding(.vertical, 12)
-                .background(Capsule().fill(Color(effectivePalette.surface)))
-                .environment(\.colorScheme, effectivePalette.isDark ? .dark : .light)
         }
         .accessibilityLabel(slot.title)
         .accessibilityIdentifier(accessibilityId(for: slot))
