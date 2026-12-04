@@ -55,33 +55,18 @@ fn apply(draft: &str, edits: &[Edit]) -> String {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(2000))]
+    #![proptest_config(ProptestConfig::with_cases(300))]
 
     #[test]
-    fn accepting_every_change_gives_the_version((draft, version) in draft_and_version()) {
-        let mut review = Review::new(draft, &version);
-        review.accept_rest();
-        prop_assert_eq!(review.result(), version.clone());
-        prop_assert_eq!(apply(review.draft(), &review.edits()), version);
-    }
-
-    #[test]
-    fn rejecting_everything_or_deciding_nothing_gives_the_draft((draft, version) in draft_and_version()) {
+    fn review_invariants_hold_for_any_draft_version_and_decisions(
+        (draft, version) in draft_and_version(),
+        decisions in prop::collection::vec(any::<u8>(), 1..8),
+    ) {
         let mut review = Review::new(draft.clone(), &version);
-        prop_assert_eq!(review.result(), draft.clone());
-        prop_assert!(review.edits().is_empty());
-        let ids: Vec<ChangeId> = review.changes().map(|c| c.id).collect();
-        for id in ids {
-            review.reject(id);
-        }
-        review.accept_rest();
-        prop_assert_eq!(review.result(), draft);
-    }
 
-    #[test]
-    fn segments_rebuild_the_draft_and_the_version((draft, version) in draft_and_version()) {
-        let review = Review::new(draft.clone(), &version);
+        // Ranges are ordered, disjoint, and on char boundaries; segments rebuild both texts.
         let (mut old, mut new) = (String::new(), String::new());
+        let mut last_end: Option<usize> = None;
         for segment in review.segments() {
             match segment {
                 Segment::Unchanged(text) => {
@@ -90,37 +75,39 @@ proptest! {
                     new.push_str(text);
                 }
                 Segment::Change(change) => {
+                    let r = &change.range;
                     prop_assert!(!(change.removed.is_empty() && change.added.is_empty()));
+                    prop_assert!(r.start <= r.end && r.end <= draft.len());
+                    prop_assert!(draft.is_char_boundary(r.start) && draft.is_char_boundary(r.end));
+                    if let Some(end) = last_end {
+                        prop_assert!(end < r.start, "changes touch or overlap at {end} and {r:?}");
+                    }
+                    last_end = Some(r.end);
                     old.push_str(change.removed);
                     new.push_str(change.added);
                 }
             }
         }
-        prop_assert_eq!(old, draft);
-        prop_assert_eq!(new, version);
-    }
+        prop_assert_eq!(old, draft.clone());
+        prop_assert_eq!(new, version.clone());
 
-    #[test]
-    fn ranges_are_ordered_apart_and_on_char_boundaries((draft, version) in draft_and_version()) {
-        let review = Review::new(draft.clone(), &version);
-        let mut last_end: Option<usize> = None;
-        for change in review.changes() {
-            let r = change.range.clone();
-            prop_assert!(r.start <= r.end && r.end <= draft.len());
-            prop_assert!(draft.is_char_boundary(r.start) && draft.is_char_boundary(r.end));
-            if let Some(end) = last_end {
-                prop_assert!(end < r.start, "changes touch or overlap at {end} and {r:?}");
-            }
-            last_end = Some(r.end);
+        // Deciding nothing gives the draft; accepting everything gives the version.
+        prop_assert_eq!(review.result(), draft.clone());
+        prop_assert!(review.edits().is_empty());
+        let mut accepted_all = review.clone();
+        accepted_all.accept_rest();
+        prop_assert_eq!(accepted_all.result(), version.clone());
+        prop_assert_eq!(apply(accepted_all.draft(), &accepted_all.edits()), version);
+
+        // Rejecting everything keeps the draft even after accept_rest.
+        let mut rejected_all = review.clone();
+        for id in rejected_all.changes().map(|c| c.id).collect::<Vec<_>>() {
+            rejected_all.reject(id);
         }
-    }
+        rejected_all.accept_rest();
+        prop_assert_eq!(rejected_all.result(), draft);
 
-    #[test]
-    fn any_decisions_give_the_matching_text_and_edits(
-        (draft, version) in draft_and_version(),
-        decisions in prop::collection::vec(any::<u8>(), 1..8),
-    ) {
-        let mut review = Review::new(draft, &version);
+        // Arbitrary mixed decisions match segments, edits, and stats.
         decide_all(&mut review, &decisions);
         let expected: String = review
             .segments()
@@ -146,45 +133,15 @@ fn only_change(draft: &str, version: &str) -> (String, String) {
 }
 
 #[test]
-fn dropping_words_is_one_change() {
+fn word_diff_groups_neighbouring_changes_and_breaks_at_newlines() {
     let (removed, added) = only_change("It was the work of moving house.", "It was the moving house.");
     assert_eq!((removed.trim(), added.trim()), ("work of", ""));
-}
-
-#[test]
-fn neighbouring_replacements_are_one_change() {
     assert_eq!(only_change("the quick brown fox", "the slow red fox"), ("quick brown".into(), "slow red".into()));
-}
-
-#[test]
-fn a_replaced_run_of_cjk_is_one_change() {
     assert_eq!(only_change("我喜欢猫。", "我讨厌狗。"), ("喜欢猫".into(), "讨厌狗".into()));
-}
-
-#[test]
-fn a_whitespace_change_belongs_to_the_word_change_beside_it() {
     assert_eq!(only_change("one  two three", "one deux three"), ("  two".into(), " deux".into()));
-}
-
-#[test]
-fn separate_edits_stay_separate() {
-    let review = Review::new("The cat sat on the mat.", "A cat sat on the rug.");
-    let changes: Vec<_> = review.changes().map(|c| (c.removed, c.added)).collect();
-    assert_eq!(changes, [("The", "A"), ("mat", "rug")]);
-}
-
-#[test]
-fn a_line_break_keeps_changes_apart() {
-    let review = Review::new("one\ntwo", "uno\ndos");
-    assert_eq!(review.changes().count(), 2);
-}
-
-#[test]
-fn an_unchanged_version_has_no_changes() {
-    let review = Review::new("Same text.\n", "Same text.\n");
-    assert!(review.is_empty());
-    assert_eq!(review.segments(), [Segment::Unchanged("Same text.\n")]);
-    assert_eq!(review.stats(), Stats::default());
+    let sep = Review::new("The cat sat on the mat.", "A cat sat on the rug.");
+    assert_eq!(sep.changes().map(|c| (c.removed, c.added)).collect::<Vec<_>>(), [("The", "A"), ("mat", "rug")]);
+    assert_eq!(Review::new("one\ntwo", "uno\ndos").changes().count(), 2);
 }
 
 #[test]

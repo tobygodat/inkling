@@ -225,4 +225,38 @@ mod tests {
         settings.save(&paths).unwrap();
         assert_eq!(text(&call(&server, "read_draft", json!({}))), "# A draft\n\nIt begins.");
     }
+
+    #[test]
+    fn calling_every_tool_leaves_the_data_folder_unchanged() {
+        fn snapshot(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+            fn walk(base: &std::path::Path, dir: &std::path::Path, out: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>) {
+                for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        walk(base, &path, out);
+                    } else {
+                        out.insert(path.strip_prefix(base).unwrap().to_path_buf(), std::fs::read(&path).unwrap());
+                    }
+                }
+            }
+            let mut out = std::collections::BTreeMap::new();
+            walk(root, root, &mut out);
+            out
+        }
+
+        let (dir, server) = library();
+        let before = snapshot(dir.path());
+        let books: Value = serde_json::from_str(text(&call(&server, "list_books", json!({})))).unwrap();
+        let book_id = books[0]["id"].as_str().unwrap();
+
+        let _ = call(&server, "read_book", json!({ "book_id": book_id }));
+        let _ = call(&server, "read_book", json!({ "book_id": book_id, "chapter": 0 }));
+        let _ = call(&server, "search_library", json!({ "query": "sun" }));
+        let _ = call(&server, "read_draft", json!({}));
+        let _ = call(&server, "list_documents", json!({}));
+        let _ = call(&server, "read_document", json!({ "document_id": "draft" }));
+        let _ = call(&server, "list_highlights", json!({ "book_id": book_id }));
+
+        assert_eq!(snapshot(dir.path()), before, "inkling-mcp must never modify the data folder");
+    }
 }

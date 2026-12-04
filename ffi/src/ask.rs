@@ -241,7 +241,10 @@ mod tests {
     #[test]
     fn a_question_naming_a_book_is_answered_from_its_passages_with_citations() {
         // SAFETY: tests in this crate that read INKLING_FAKE_AI only ever set it.
-        unsafe { std::env::set_var("INKLING_FAKE_AI", "1") };
+        unsafe {
+            std::env::set_var("INKLING_FAKE_AI", "1");
+            std::env::set_var("INKLING_FAKE_DELAY_MS", "0");
+        };
         let data = tempfile::tempdir().unwrap();
         let folder = data.path().to_string_lossy().into_owned();
         let library = Library::open(folder.clone()).unwrap();

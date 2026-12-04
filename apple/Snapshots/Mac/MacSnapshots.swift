@@ -7,6 +7,7 @@ import Testing
 /// behaviour they show asserted on the way. Nothing is put on screen and nothing takes focus.
 @Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["INKLING_DEMO"] != nil, "apple/snap.sh sets INKLING_DEMO and INKLING_FIXTURES"))
 final class MacSnapshots {
+    private static var seededTemplate: URL?
     private let out: URL
     private let shelf: Shelf
     private let data: URL
@@ -21,9 +22,18 @@ final class MacSnapshots {
         out = URL(filePath: environment["INKLING_SNAP_OUT"] ?? NSTemporaryDirectory()).appending(path: "mac")
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         data = FileManager.default.temporaryDirectory.appending(path: "inkling-snap-\(UUID().uuidString)")
+        // Seed the demo books and articles once per test run, then copy the prepared folder for
+        // each isolated test instead of re-parsing 3 books + 4 HTML articles on every test.
+        if Self.seededTemplate == nil {
+            let template = FileManager.default.temporaryDirectory.appending(path: "inkling-snap-template-\(ProcessInfo.processInfo.processIdentifier)")
+            try? FileManager.default.removeItem(at: template)
+            let seedShelf = try Shelf(folder: template)
+            Demo.seed(seedShelf.library, from: URL(filePath: demo), books: URL(filePath: fixtures))
+            Demo.seedDocuments(seedShelf.documents)
+            Self.seededTemplate = template
+        }
+        try FileManager.default.copyItem(at: Self.seededTemplate!, to: data)
         shelf = try Shelf(folder: data)
-        Demo.seed(shelf.library, from: URL(filePath: demo), books: URL(filePath: fixtures))
-        Demo.seedDocuments(shelf.documents)
         shelf.reload()
         shelf.reloadDocuments()
     }
@@ -663,7 +673,7 @@ final class MacSnapshots {
         window.setContentSize(size)
         window.setFrameOrigin(CGPoint(x: -40000, y: -40000))
         window.orderFrontRegardless()
-        try await Task.sleep(for: .seconds(2.5))
+        try await Task.sleep(for: .milliseconds(450))
         try await before(window)
         var image = try #require(Capture.window(window.windowNumber), "the window server gave no image of the window")
         // A picture decodes off the main thread, so on a slow runner it can still be drawing.

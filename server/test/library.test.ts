@@ -3,10 +3,15 @@ import { bearer, call, rpc, signIn, tool } from "./signin";
 
 const ID = "ab".repeat(32);
 
-async function device() {
-  const { token } = await signIn({ scope: "sync offline_access", tick: ["sync"], resource: "http://localhost/v1" });
+let cachedDeviceToken = "";
 
-  return token!;
+async function device() {
+  if (!cachedDeviceToken) {
+    const { token } = await signIn({ scope: "sync offline_access", tick: ["sync"], resource: "http://localhost/v1" });
+    cachedDeviceToken = token!;
+  }
+
+  return cachedDeviceToken;
 }
 
 /** Uploads a book the way a device does: its parsed file, its chapters, then its row. */

@@ -24,22 +24,25 @@ pub enum PdfError {
 const PAGES_PER_SECTION: usize = 10;
 
 pub fn parse(bytes: &[u8]) -> Result<Parsed, PdfError> {
-    let doc = pdf_extract::Document::load_mem(bytes).map_err(|e| PdfError::Unreadable(e.to_string()))?;
-    let pages = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem_by_pages(bytes))
+    let mut doc = pdf_extract::Document::load_mem(bytes).map_err(|e| PdfError::Unreadable(e.to_string()))?;
+    if doc.is_encrypted() {
+        doc.decrypt("").map_err(|e| PdfError::Unreadable(e.to_string()))?;
+    }
+    let pages = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract_pages(&doc)))
         .map_err(|_| PdfError::Unreadable("its text couldn't be read".into()))?
         .map_err(|e| PdfError::Unreadable(e.to_string()))?;
     let ink: usize = pages.iter().map(|p| p.chars().filter(|c| !c.is_whitespace()).count()).sum();
     if pages.is_empty() || ink < 40 * pages.len().min(5) {
         return Err(PdfError::NoText);
     }
-    let pages = strip_furniture(&pages);
-    let outline = outline(&doc, pages.len());
+    let cleaned = strip_furniture(&pages);
+    let outline = outline(&doc, cleaned.len());
     let sections: Vec<(Option<String>, std::ops::Range<usize>)> = if outline.is_empty() {
-        (0..pages.len())
+        (0..cleaned.len())
             .step_by(PAGES_PER_SECTION)
             .map(|start| {
-                let end = (start + PAGES_PER_SECTION).min(pages.len());
-                let title = (pages.len() > PAGES_PER_SECTION).then(|| format!("Pages {}–{}", start + 1, end));
+                let end = (start + PAGES_PER_SECTION).min(cleaned.len());
+                let title = (cleaned.len() > PAGES_PER_SECTION).then(|| format!("Pages {}–{}", start + 1, end));
                 (title, start..end)
             })
             .collect()
@@ -49,7 +52,7 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, PdfError> {
     let chapters = sections
         .into_iter()
         .filter_map(|(title, range)| {
-            let paragraphs = paragraphs(&pages[range]);
+            let paragraphs = paragraphs(&cleaned[range]);
             if paragraphs.is_empty() {
                 return None;
             }
@@ -67,6 +70,54 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, PdfError> {
         return Err(PdfError::NoText);
     }
     Ok(Parsed { title: info(&doc, b"Title"), author: info(&doc, b"Author"), chapters })
+}
+
+/// Extracts every page's text from an already-loaded `Document` (avoiding a second full parse),
+/// fanning out across threads for multi-page documents.
+fn extract_pages(doc: &pdf_extract::Document) -> Result<Vec<String>, pdf_extract::OutputError> {
+    let page_nums: Vec<u32> = doc.get_pages().into_keys().collect();
+    if page_nums.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = if page_nums.len() >= 4 {
+        std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(page_nums.len())
+    } else {
+        1
+    };
+    if workers <= 1 {
+        let mut out = Vec::with_capacity(page_nums.len());
+        for &p in &page_nums {
+            let mut text = String::new();
+            let mut dev = pdf_extract::PlainTextOutput::new(&mut text);
+            pdf_extract::output_doc_page(doc, &mut dev, p)?;
+            out.push(text);
+        }
+        return Ok(out);
+    }
+    let chunk_size = page_nums.len().div_ceil(workers);
+    let results: Vec<Result<Vec<String>, pdf_extract::OutputError>> = std::thread::scope(|s| {
+        let handles: Vec<_> = page_nums
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for &p in chunk {
+                        let mut text = String::new();
+                        let mut dev = pdf_extract::PlainTextOutput::new(&mut text);
+                        pdf_extract::output_doc_page(doc, &mut dev, p)?;
+                        out.push(text);
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    let mut pages = Vec::with_capacity(page_nums.len());
+    for chunk in results {
+        pages.extend(chunk?);
+    }
+    Ok(pages)
 }
 
 fn info(doc: &pdf_extract::Document, key: &[u8]) -> Option<String> {
@@ -138,37 +189,58 @@ fn is_page_number(line: &str) -> bool {
 
 /// Each page's lines without its running header and footer: lines among a page's first or last
 /// two that recur (digits aside) on many pages, and bare page numbers.
-fn strip_furniture(pages: &[String]) -> Vec<Vec<String>> {
+fn strip_furniture(pages: &[String]) -> Vec<Vec<&str>> {
     const EDGE: usize = 2;
     let lines: Vec<Vec<&str>> = pages.iter().map(|p| p.lines().map(str::trim_end).collect()).collect();
-    let edges = |page: &Vec<&str>| -> Vec<usize> {
-        let filled: Vec<usize> = (0..page.len()).filter(|&i| !page[i].trim().is_empty()).collect();
-        let mut picked: Vec<usize> = filled.iter().take(EDGE).chain(filled.iter().rev().take(EDGE)).copied().collect();
-        picked.sort_unstable();
-        picked.dedup();
-        picked
-    };
+    let mut page_edges: Vec<Vec<(usize, String)>> = Vec::with_capacity(lines.len());
     let mut counts: HashMap<String, usize> = HashMap::new();
     for page in &lines {
-        let mut seen: Vec<String> = edges(page).into_iter().map(|i| shape(page[i])).collect();
-        seen.sort();
+        let mut indices: Vec<usize> = Vec::with_capacity(EDGE * 2);
+        for (i, l) in page.iter().enumerate() {
+            if !l.trim().is_empty() {
+                indices.push(i);
+                if indices.len() == EDGE {
+                    break;
+                }
+            }
+        }
+        let mut tail = 0;
+        for (i, l) in page.iter().enumerate().rev() {
+            if !l.trim().is_empty() {
+                if !indices.contains(&i) {
+                    indices.push(i);
+                }
+                tail += 1;
+                if tail == EDGE {
+                    break;
+                }
+            }
+        }
+        let shaped: Vec<(usize, String)> = indices.into_iter().map(|i| (i, shape(page[i]))).collect();
+        let mut seen: Vec<&str> = shaped.iter().map(|(_, s)| s.as_str()).collect();
+        seen.sort_unstable();
         seen.dedup();
         for s in seen {
-            *counts.entry(s).or_default() += 1;
+            *counts.entry(s.to_string()).or_default() += 1;
         }
+        page_edges.push(shaped);
     }
     let threshold = (pages.len() / 2).max(3);
+    let check_repeat = pages.len() >= 3;
     lines
-        .iter()
-        .map(|page| {
-            let edge = edges(page);
-            page.iter()
+        .into_iter()
+        .zip(page_edges)
+        .map(|(page, edges)| {
+            page.into_iter()
                 .enumerate()
-                .filter(|(i, l)| {
-                    let at_edge = edge.contains(i);
-                    !(at_edge && (is_page_number(l) || counts.get(&shape(l)).is_some_and(|&n| pages.len() >= 3 && n >= threshold)))
+                .filter(|&(i, l)| {
+                    if let Some((_, shaped)) = edges.iter().find(|(idx, _)| *idx == i) {
+                        !(is_page_number(l) || (check_repeat && counts.get(shaped.as_str()).is_some_and(|&n| n >= threshold)))
+                    } else {
+                        true
+                    }
                 })
-                .map(|(_, l)| l.to_string())
+                .map(|(_, l)| l)
                 .collect()
         })
         .collect()
@@ -176,11 +248,19 @@ fn strip_furniture(pages: &[String]) -> Vec<Vec<String>> {
 
 /// Joins wrapped lines into paragraphs. A paragraph ends at a blank line, or at a line that ends
 /// a sentence well short of the usual line length.
-fn paragraphs(pages: &[Vec<String>]) -> Vec<String> {
-    let lines: Vec<&str> = pages.iter().flat_map(|p| p.iter().map(String::as_str)).collect();
-    let mut lengths: Vec<usize> = lines.iter().map(|l| l.trim().chars().count()).filter(|&n| n > 0).collect();
-    lengths.sort_unstable();
-    let typical = lengths.get(lengths.len() * 3 / 4).copied().unwrap_or(60);
+fn paragraphs(pages: &[Vec<&str>]) -> Vec<String> {
+    let mut lengths: Vec<usize> = pages
+        .iter()
+        .flat_map(|p| p.iter())
+        .map(|l| l.trim().chars().count())
+        .filter(|&n| n > 0)
+        .collect();
+    let typical = if lengths.is_empty() {
+        60
+    } else {
+        let k = lengths.len() * 3 / 4;
+        *lengths.select_nth_unstable(k).1
+    };
 
     let mut blocks = Vec::new();
     let mut para = String::new();
@@ -191,7 +271,7 @@ fn paragraphs(pages: &[Vec<String>]) -> Vec<String> {
             blocks.push(text);
         }
     };
-    for line in lines {
+    for line in pages.iter().flat_map(|p| p.iter().copied()) {
         let t = line.trim();
         if t.is_empty() {
             flush(&mut para, &mut blocks);

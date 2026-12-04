@@ -97,17 +97,22 @@ export async function poll(env: Env): Promise<void> {
   const current = await link(env);
 
   if (!current) return;
-  await pushHighlightsToReadwise(env);
+  await pushHighlightsToReadwise(env, current.token);
+
+  const lists = await Promise.all(
+    [...CATEGORIES].map(async (category) => {
+      const url = new URL(`${API}/v3/list/`);
+      url.searchParams.set("category", category);
+      url.searchParams.set("updatedAfter", current.since);
+      const response = await fetch(url, { headers: { authorization: `Token ${current.token}` } });
+
+      return response.ok ? ReaderList.safeParse(await response.json()) : null;
+    }),
+  );
+
   const found: z.infer<typeof ReaderDocument>[] = [];
 
-  for (const category of CATEGORIES) {
-    const url = new URL(`${API}/v3/list/`);
-    url.searchParams.set("category", category);
-    url.searchParams.set("updatedAfter", current.since);
-    const response = await fetch(url, { headers: { authorization: `Token ${current.token}` } });
-
-    const listed = response.ok ? ReaderList.safeParse(await response.json()) : null;
-
+  for (const listed of lists) {
     if (!listed?.success) return;
     found.push(...listed.data.results);
   }

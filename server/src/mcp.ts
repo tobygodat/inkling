@@ -260,16 +260,26 @@ async function readDraft(env: Env): Promise<ToolResult> {
 }
 
 /** A document's title: its first line with text, without a heading's `#`s, as `documents::title`. */
-const titleOf = (body: string) => (body.split("\n").map((l) => l.trim()).find((l) => l !== "") ?? "").replace(/^#+/u, "").trim();
+function titleOf(head: string): string {
+  const trimmed = head.trimStart();
+
+  if (!trimmed) return "";
+  const nl = trimmed.indexOf("\n");
+  const line = nl === -1 ? trimmed : trimmed.slice(0, nl);
+
+  return line.trim().replace(/^#+/u, "").trim();
+}
 
 async function listDocuments(env: Env): Promise<ToolResult> {
-  const { results } = await env.DB.prepare("SELECT id, text, saved_at FROM documents WHERE deleted = 0 ORDER BY saved_at DESC, id DESC").all<{
+  const { results } = await env.DB.prepare(
+    "SELECT id, substr(text, 1, 512) AS head, saved_at FROM documents WHERE deleted = 0 ORDER BY saved_at DESC, id DESC",
+  ).all<{
     id: string;
-    text: string;
+    head: string;
     saved_at: number;
   }>();
 
-  const documents = results.map((d) => ({ id: d.id, title: titleOf(d.text), changed: new Date(d.saved_at).toISOString().replace(/\.\d{3}Z$/u, "Z") }));
+  const documents = results.map((d) => ({ id: d.id, title: titleOf(d.head), changed: new Date(d.saved_at).toISOString().replace(/\.\d{3}Z$/u, "Z") }));
 
   return text(JSON.stringify(documents, null, 2));
 }

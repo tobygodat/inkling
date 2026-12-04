@@ -102,21 +102,34 @@ export async function upsertHighlights(request: Request, env: Env, id: string): 
   const { highlights } = await readJson(request, HighlightsBatch, "Send `{ highlights: [...] }` with each highlight’s chapter, start, end, words and made.");
   let added = 0;
 
-  for (const h of highlights) {
-    const highlightId = await sha256Hex(`${id}\n${h.chapter}\n${h.start}\n${h.end}\n${h.words}`);
+  if (highlights.length > 0) {
+    const ids = await Promise.all(highlights.map((h) => sha256Hex(`${id}\n${h.chapter}\n${h.start}\n${h.end}\n${h.words}`)));
+    const notes = highlights.map((h) => (h.note?.trim() ? h.note : null));
 
-    const { meta } = await env.DB.prepare(
+    const insertSql = env.DB.prepare(
       `INSERT INTO highlights (id, book_id, chapter, start_byte, end_byte, words, note, made)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO NOTHING`,
-    )
-      .bind(highlightId, id, h.chapter, h.start, h.end, h.words, h.note ?? null, h.made)
-      .run();
+    );
 
-    if (meta.changes > 0) {
-      added++;
-    } else if (h.note) {
-      await env.DB.prepare("UPDATE highlights SET note = ? WHERE id = ? AND note IS NULL").bind(h.note, highlightId).run();
+    const inserts = highlights.map((h, i) => insertSql.bind(ids[i], id, h.chapter, h.start, h.end, h.words, notes[i], h.made));
+    const results = await env.DB.batch(inserts);
+    const noteUpdates: D1PreparedStatement[] = [];
+    const updateSql = env.DB.prepare("UPDATE highlights SET note = ? WHERE id = ? AND (note IS NULL OR trim(note) = '')");
+
+    for (let i = 0; i < results.length; i++) {
+      const note = notes[i];
+      const highlightId = ids[i];
+
+      if ((results[i]?.meta.changes ?? 0) > 0) {
+        added++;
+      } else if (note && highlightId) {
+        noteUpdates.push(updateSql.bind(note, highlightId));
+      }
+    }
+
+    if (noteUpdates.length > 0) {
+      await env.DB.batch(noteUpdates);
     }
   }
 
@@ -158,8 +171,8 @@ function toReadwiseHighlight(row: UnsentHighlight): ReadwiseHighlight {
  * the server. Rows are claimed atomically before the HTTP call so concurrent syncs or crons can't
  * send the same highlight twice, and a failed request releases its claim for the next retry.
  */
-export async function pushHighlightsToReadwise(env: Env): Promise<{ sent: number }> {
-  const token = await readwiseToken(env);
+export async function pushHighlightsToReadwise(env: Env, preloadedToken?: string): Promise<{ sent: number }> {
+  const token = preloadedToken ?? (await readwiseToken(env));
 
   if (!token) return { sent: 0 };
   let sent = 0;

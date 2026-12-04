@@ -69,15 +69,15 @@ impl Reading {
     }
 
     /// The tints to draw on block `i`: highlights, then the selection over them.
-    pub(crate) fn tints(&self, i: usize, c: &Colors) -> Vec<(Range<usize>, Hsla)> {
+    pub(crate) fn tints_with(&self, i: usize, located: &[(Range<usize>, usize)], selection: Option<&Range<usize>>, c: &Colors) -> Vec<(Range<usize>, Hsla)> {
         let Some(block) = self.laid.blocks.get(i) else { return vec![] };
         let span = block.at..block.at + block.text.text.len();
         let local = |r: &Range<usize>| {
             let (start, end) = (r.start.max(span.start), r.end.min(span.end));
             (start < end).then(|| start - span.start..end - span.start)
         };
-        let mut out: Vec<(Range<usize>, Hsla)> = self.located().iter().filter_map(|(r, _)| Some((local(r)?, c.highlight.into()))).collect();
-        if let Some(sel) = self.selection().as_ref().and_then(local) {
+        let mut out: Vec<(Range<usize>, Hsla)> = located.iter().filter_map(|(r, _)| Some((local(r)?, c.highlight.into()))).collect();
+        if let Some(sel) = selection.and_then(local) {
             out.push((sel, c.selection.into()));
         }
         out
@@ -411,19 +411,21 @@ impl Inkling {
         if r.highlights.is_empty() {
             return vec![div().id("no-highlights").px(px(10.)).py(px(10.)).text_color(c.muted).child("No highlights yet").test_support().into_any_element()];
         }
+        let min_h = self.metrics().control.min(px(44.));
+        let face = self.theme().body.face;
         r.highlights
             .iter()
             .enumerate()
             .map(|(i, h)| {
                 div()
                     .id(("highlight", i))
-                    .min_h(self.metrics().control.min(px(44.)))
+                    .min_h(min_h)
                     .px(px(10.))
                     .py(px(8.))
                     .rounded(px(6.))
                     .hover(|row| row.bg(c.segment))
                     .cursor_pointer()
-                    .font_family(self.theme().body.face)
+                    .font_family(face)
                     .line_height(relative(1.4))
                     .line_clamp(3)
                     .child(h.words.replace('\n', " "))

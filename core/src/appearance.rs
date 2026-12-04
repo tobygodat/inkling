@@ -6,6 +6,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
+use std::sync::LazyLock;
 
 #[cfg(test)]
 mod tests;
@@ -139,7 +140,16 @@ impl Rgb {
 
     /// WCAG relative luminance.
     fn luminance(self) -> f32 {
-        let [r, g, b] = self.channels().map(|c| if c <= 0.039_28 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) });
+        static LINEAR: LazyLock<[f32; 256]> = LazyLock::new(|| {
+            std::array::from_fn(|i| {
+                let c = i as f32 / 255.;
+                if c <= 0.039_28 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            })
+        });
+        let lut = &*LINEAR;
+        let r = lut[((self.0 >> 16) & 0xFF) as usize];
+        let g = lut[((self.0 >> 8) & 0xFF) as usize];
+        let b = lut[(self.0 & 0xFF) as usize];
         0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
@@ -400,9 +410,12 @@ impl Appearance {
 
     /// Whether the two draw the same look, whatever their page switches.
     pub fn same_look(&self, other: &Appearance) -> bool {
-        let mut a = self.clone();
-        a.take_look(other);
-        &a == self
+        self.mode == other.mode
+            && self.custom == other.custom
+            && self.face == other.face
+            && self.text_size == other.text_size
+            && self.line_spacing == other.line_spacing
+            && self.page_width == other.page_width
     }
 
     /// Sets one colour and turns Custom on. Leaving Light or Dark starts from that mode's
@@ -419,10 +432,16 @@ impl Appearance {
 
     /// Every colour the views draw.
     pub fn tokens(&self) -> Tokens {
+        static TONES: LazyLock<[Tokens; 5]> = LazyLock::new(|| Mode::TONES.map(|m| Tokens::custom(m.tone().unwrap_or_default())));
         match self.mode {
             Mode::Light => LIGHT,
             Mode::Dark => DARK,
-            Mode::Custom | Mode::Paper | Mode::Sepia | Mode::Sage | Mode::Dusk | Mode::Night => Tokens::custom(self.palette()),
+            Mode::Paper => TONES[0],
+            Mode::Sepia => TONES[1],
+            Mode::Sage => TONES[2],
+            Mode::Dusk => TONES[3],
+            Mode::Night => TONES[4],
+            Mode::Custom => Tokens::custom(self.custom),
         }
     }
 }

@@ -134,6 +134,16 @@ export interface ArticleMeta {
   excerpt?: string | null;
 }
 
+const HTML_OPEN_RE = /<html[\s>]/iu;
+const HEAD_OPEN_RE = /<head[\s>][^>]*>/iu;
+const HTML_TAG_RE = /<html[\s>][^>]*>/iu;
+const TITLE_TAG_RE = /<title[\s>]/iu;
+const OG_TITLE_RE = /property\s*=\s*["']og:title["']/iu;
+const AUTHOR_META_RE = /name\s*=\s*["']author["']/iu;
+const OG_SITE_RE = /property\s*=\s*["']og:site_name["']/iu;
+const PUBLISHED_META_RE = /property\s*=\s*["']article:published_time["']/iu;
+const DESC_META_RE = /name\s*=\s*["']description["']/iu;
+
 /**
  * Ensures an HTML fragment or email body carries `<head>` metadata (`<title>`, `og:title`,
  * `author`, `og:site_name`, `article:published_time`, `description`) so `inkling-books` keeps
@@ -141,38 +151,41 @@ export interface ArticleMeta {
  */
 export function prepareArticleHtml(rawHtml: string, meta: ArticleMeta, options: { overrideHead?: boolean } = {}): string {
   const trimmed = rawHtml.trim();
-  const hasHtml = /<html[\s>]/iu.test(trimmed);
+  const prefix = trimmed.slice(0, 512);
+  const hasHtml = HTML_OPEN_RE.test(prefix) || HTML_OPEN_RE.test(trimmed);
+  const headEnd = hasHtml ? trimmed.indexOf("</head>") : -1;
+  const headSlice = hasHtml ? (headEnd === -1 ? trimmed : trimmed.slice(0, headEnd)) : "";
   const override = options.overrideHead === true;
-  const needs = (pattern: RegExp) => !hasHtml || override || !pattern.test(trimmed);
+  const needs = (pattern: RegExp) => !hasHtml || override || !pattern.test(headSlice);
   const tags: string[] = [];
 
   if (meta.title) {
     const escaped = escapeHtml(meta.title);
 
-    if (needs(/<title[\s>]/iu)) tags.push(`<title>${escaped}</title>`);
+    if (needs(TITLE_TAG_RE)) tags.push(`<title>${escaped}</title>`);
 
-    if (needs(/property\s*=\s*["']og:title["']/iu)) tags.push(`<meta property="og:title" content="${escaped}">`);
+    if (needs(OG_TITLE_RE)) tags.push(`<meta property="og:title" content="${escaped}">`);
   }
 
-  if (meta.author && needs(/name\s*=\s*["']author["']/iu)) {
+  if (meta.author && needs(AUTHOR_META_RE)) {
     tags.push(`<meta name="author" content="${escapeHtml(meta.author)}">`);
   }
 
-  if (meta.site && needs(/property\s*=\s*["']og:site_name["']/iu)) {
+  if (meta.site && needs(OG_SITE_RE)) {
     tags.push(`<meta property="og:site_name" content="${escapeHtml(meta.site)}">`);
   }
 
-  if (meta.published && needs(/property\s*=\s*["']article:published_time["']/iu)) {
+  if (meta.published && needs(PUBLISHED_META_RE)) {
     tags.push(`<meta property="article:published_time" content="${escapeHtml(meta.published)}">`);
   }
 
-  if (meta.excerpt && needs(/name\s*=\s*["']description["']/iu)) {
+  if (meta.excerpt && needs(DESC_META_RE)) {
     tags.push(`<meta name="description" content="${escapeHtml(meta.excerpt)}">`);
   }
 
   if (hasHtml) {
     if (tags.length === 0) return trimmed;
-    const head = trimmed.match(/<head[\s>][^>]*>/iu);
+    const head = headSlice.match(HEAD_OPEN_RE);
 
     if (head && head.index !== undefined) {
       const at = head.index + head[0].length;
@@ -180,7 +193,7 @@ export function prepareArticleHtml(rawHtml: string, meta: ArticleMeta, options: 
       return `${trimmed.slice(0, at)}\n${tags.join("\n")}\n${trimmed.slice(at)}`;
     }
 
-    return trimmed.replace(/<html[\s>][^>]*>/iu, (open) => `${open}\n<head>\n<meta charset="utf-8">\n${tags.join("\n")}\n</head>`);
+    return trimmed.replace(HTML_TAG_RE, (open) => `${open}\n<head>\n<meta charset="utf-8">\n${tags.join("\n")}\n</head>`);
   }
 
   const heading = meta.title ? `<h1>${escapeHtml(meta.title)}</h1>\n` : "";

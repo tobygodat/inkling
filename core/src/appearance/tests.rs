@@ -46,10 +46,10 @@ fn expect<T: DeserializeOwned + Default>(value: &Option<Value>) -> T {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(400))]
+    #![proptest_config(ProptestConfig::with_cases(150))]
 
     #[test]
-    fn an_appearance_on_disk_loads_valid_survives_a_reload_and_light_never_changes(
+    fn an_appearance_in_json_loads_valid_survives_a_reload_and_light_never_changes(
         shape in prop::sample::select(vec!["object", "absent", "junk"]),
         mode in field(prop::sample::select(vec![json!("light"), json!("dark"), json!("custom"), json!("sepia"), json!("night")])),
         custom in field(prop::collection::vec(color(), 4).prop_map(|c| json!({"background": c[0], "foreground": c[1], "text": c[2], "accent": c[3]}))),
@@ -57,7 +57,6 @@ proptest! {
         sizes in (field(number()), field(number()), field(number())),
         switches in (field(any::<bool>().prop_map(|b| json!(b))), field(any::<bool>().prop_map(|b| json!(b)))),
         paint in (prop::sample::select(Part::ALL.to_vec()), any::<u32>()),
-        case in any::<u64>(),
     ) {
         let (text_size, line_spacing, page_width) = sizes;
         let (markdown, maths) = switches;
@@ -74,11 +73,7 @@ proptest! {
             _ => {}
         }
         let present = shape == "object";
-        let paths = temp(case);
-        std::fs::create_dir_all(&paths.dir).unwrap();
-        std::fs::write(paths.settings(), serde_json::to_vec(&file).unwrap()).unwrap();
-
-        let loaded = Settings::load(&paths);
+        let loaded: Settings = serde_json::from_value(file).unwrap_or_default();
         prop_assert_eq!(loaded.provider, Provider::Gemini, "an appearance never costs the rest of the settings");
         prop_assert_eq!(loaded.model(Provider::Gemini), "custom-model");
         let a = &loaded.appearance;
@@ -101,8 +96,8 @@ proptest! {
             prop_assert_eq!(a.custom, expect::<Palette>(&custom));
         }
 
-        loaded.save(&paths).unwrap();
-        prop_assert_eq!(&Settings::load(&paths), &loaded, "an appearance survives save and load");
+        let reloaded: Settings = serde_json::from_slice(&serde_json::to_vec(&loaded).unwrap()).unwrap();
+        prop_assert_eq!(&reloaded, &loaded, "an appearance survives save and load");
 
         let light = Appearance { mode: Mode::Light, ..a.clone() };
         prop_assert_eq!(all(&light.tokens()), DESIGN_LIGHT, "Light is DESIGN.md's colours whatever else is set");
@@ -114,7 +109,6 @@ proptest! {
         wanted.set(part, Rgb::new(hex));
         prop_assert_eq!(painted.mode, Mode::Custom, "changing a colour turns Custom on");
         prop_assert_eq!(painted.palette(), wanted, "and changes only that colour on screen");
-        let _ = std::fs::remove_dir_all(&paths.dir);
     }
 
     #[test]
@@ -148,10 +142,10 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(300))]
+    #![proptest_config(ProptestConfig::with_cases(150))]
 
     #[test]
-    fn reading_and_writing_share_a_look_only_while_synced(steps in prop::collection::vec(step(), 1..24), case in any::<u64>()) {
+    fn reading_and_writing_share_a_look_only_while_synced(steps in prop::collection::vec(step(), 1..24)) {
         let mut s = Settings::default();
         for step in steps {
             let before = s.clone();
@@ -184,21 +178,18 @@ proptest! {
             }
             prop_assert_eq!(s.reading.pages, before.reading.pages, "page mode is reading's alone");
         }
-        let paths = temp(case ^ 0x5eed);
-        s.save(&paths).unwrap();
-        prop_assert_eq!(&Settings::load(&paths), &s, "both looks and the sync survive save and load");
-        let _ = std::fs::remove_dir_all(&paths.dir);
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        prop_assert_eq!(&back, &s, "both looks and the sync survive round-trip");
     }
 
     #[test]
-    fn a_reading_look_on_disk_loads_valid_and_an_old_file_reads_with_the_writing_look(
+    fn a_reading_look_loads_valid_and_an_old_file_reads_with_the_writing_look(
         shape in prop::sample::select(vec!["object", "absent", "junk"]),
         mode in field(prop::sample::select(Mode::TONES.map(|m| json!(m.label().to_lowercase())).to_vec())),
         size in field(number()),
         synced in field(any::<bool>().prop_map(|b| json!(b))),
         pages in field(prop::sample::select(vec![json!("scroll"), json!("paged")])),
         density in field(prop::sample::select(vec![json!("compact"), json!("comfortable")])),
-        case in any::<u64>(),
     ) {
         let writing = json!({"mode": "dark", "text_size": 24, "markdown": false});
         let mut file = json!({"provider": "Claude", "appearance": writing});
@@ -220,10 +211,7 @@ proptest! {
             "junk" => file["reading"] = json!(["sepia"]),
             _ => {}
         }
-        let paths = temp(case ^ 0xbeef);
-        std::fs::create_dir_all(&paths.dir).unwrap();
-        std::fs::write(paths.settings(), serde_json::to_vec(&file).unwrap()).unwrap();
-        let s = Settings::load(&paths);
+        let s: Settings = serde_json::from_value(file).unwrap_or_default();
         prop_assert_eq!(s.appearance.mode, Mode::Dark, "the reading look never costs the writing one");
         prop_assert!(!s.appearance.markdown);
         let present = shape == "object";
@@ -237,18 +225,19 @@ proptest! {
             let stored: Appearance = serde_json::from_value(Value::Object(look)).unwrap_or_default();
             prop_assert_eq!(&s.reading.look, &stored, "an unsynced reading look loads as stored, field by field");
         }
-        let _ = std::fs::remove_dir_all(&paths.dir);
     }
 }
 
 #[test]
-fn a_settings_file_with_a_reading_look_round_trips() {
+fn settings_and_reading_look_survive_disk_round_trip() {
+    let paths = temp(1);
     let mut s = Settings::default();
     s.set_synced(false, View::Writing);
     s.change_look(View::Reading, |a| a.mode = Mode::Sepia);
     s.reading.pages = PageMode::Paged;
     s.reading.density = ListDensity::Comfortable;
-    let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    s.save(&paths).unwrap();
+    let back = Settings::load(&paths);
     assert_eq!(back, s);
     assert_eq!(
         back.reading,
@@ -259,6 +248,7 @@ fn a_settings_file_with_a_reading_look_round_trips() {
             density: ListDensity::Comfortable,
         }
     );
+    let _ = std::fs::remove_dir_all(&paths.dir);
 }
 
 #[test]

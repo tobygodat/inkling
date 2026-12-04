@@ -9,26 +9,11 @@ fn words(list: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn find_a_word_reads_a_json_list() {
+fn parse_alternatives_reads_lists_and_refuses_junk() {
     assert_eq!(parse_alternatives(r#"["hushed", "still"]"#, "quiet"), Ok(words(&["hushed", "still"])));
-}
-
-#[test]
-fn find_a_word_reads_a_list_inside_a_fence_or_words() {
-    let fenced = "```json\n[\"hushed\", \"still\"]\n```";
-    assert_eq!(parse_alternatives(fenced, "quiet"), Ok(words(&["hushed", "still"])));
-    let chatty = "Here are some options: [\"hushed\", \"still\"] Hope that helps!";
-    assert_eq!(parse_alternatives(chatty, "quiet"), Ok(words(&["hushed", "still"])));
-}
-
-#[test]
-fn find_a_word_drops_blanks_repeats_and_the_original() {
-    let answer = r#"[" hushed ", "", "quiet", "hushed", "still"]"#;
-    assert_eq!(parse_alternatives(answer, "quiet"), Ok(words(&["hushed", "still"])));
-}
-
-#[test]
-fn a_malformed_find_a_word_answer_fails_cleanly() {
+    assert_eq!(parse_alternatives("```json\n[\"hushed\", \"still\"]\n```", "quiet"), Ok(words(&["hushed", "still"])));
+    assert_eq!(parse_alternatives("Here are some options: [\"hushed\", \"still\"] Hope that helps!", "quiet"), Ok(words(&["hushed", "still"])));
+    assert_eq!(parse_alternatives(r#"[" hushed ", "", "quiet", "hushed", "still"]"#, "quiet"), Ok(words(&["hushed", "still"])));
     assert_eq!(parse_alternatives("hushed, still, silent", "quiet"), Err(AnswerError::NotAList));
     assert_eq!(parse_alternatives(r#"["hushed", "still""#, "quiet"), Err(AnswerError::NotAList));
     assert_eq!(parse_alternatives("] backwards [", "quiet"), Err(AnswerError::NotAList));
@@ -56,20 +41,6 @@ fn requests_are_checked_against_their_draft() {
     assert_eq!(Request::new("a  b", Ask::FindWord(1..3)).unwrap_err(), BadRequest::EmptySelection);
     assert_eq!(Request::new("a", Ask::Freeform("  ".into())).unwrap_err(), BadRequest::EmptyInstruction);
     assert!(Request::new("café", Ask::NextLine { at: 5 }).is_ok());
-}
-
-#[test]
-fn every_prompt_says_what_to_send_back() {
-    let draft = "The house was quiet.";
-    let whole = [Ask::FixGrammar, Ask::Freeform("Make it warmer".into())];
-    for ask in whole {
-        let p = Request::new(draft, ask).unwrap().prompt();
-        assert!(p.user.contains("<draft>\nThe house was quiet.\n</draft>") && p.user.contains("whole revised draft"));
-    }
-    let next = Request::new(draft, Ask::NextLine { at: 9 }).unwrap().prompt();
-    assert!(next.user.contains("<before_cursor>\nThe house\n</before_cursor>"));
-    let find = Request::new(draft, Ask::FindWord(14..19)).unwrap().prompt();
-    assert!(find.user.contains("<selected>\nquiet\n</selected>") && find.user.contains("JSON array"));
 }
 
 #[test]

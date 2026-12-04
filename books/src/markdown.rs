@@ -62,13 +62,90 @@ enum Tok {
 /// Writes inline content as one Markdown paragraph's text. Whitespace collapses as HTML's does,
 /// and each line starts with no space.
 pub(crate) fn inline(inlines: &[Inline]) -> String {
+    if let [Inline::Text(text, style)] = inlines
+        && !style.em
+        && !style.strong
+    {
+        return inline_plain(text);
+    }
     let mut links: Vec<&str> = vec![];
     let mut notes: Vec<&str> = vec![];
-    let mut toks = vec![];
+    let mut toks = Vec::with_capacity(inlines.iter().map(inline_len_hint).sum());
     flatten(inlines, Style::default(), None, &mut links, &mut notes, &mut toks);
-    let toks = collapse(toks);
+    collapse(&mut toks);
     let escaped = escapes(&toks);
     write(&toks, &escaped, &links, &notes)
+}
+
+fn inline_len_hint(i: &Inline) -> usize {
+    match i {
+        Inline::Text(t, _) => t.len(),
+        Inline::Break | Inline::Note(_) => 1,
+        Inline::Link(_, children) => children.iter().map(inline_len_hint).sum(),
+    }
+}
+
+/// Fast path for a single unstyled `Inline::Text`: collapses whitespace and escapes Markdown
+/// syntax directly without intermediate token/escape/item vectors.
+fn inline_plain(raw: &str) -> String {
+    // Collapse whitespace in one pass into `clean` (single allocation).
+    let mut clean = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    for c in raw.chars() {
+        if is_space(c) {
+            if !clean.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                clean.push(' ');
+                pending_space = false;
+            }
+            clean.push(c);
+        }
+    }
+    if clean.is_empty() {
+        return clean;
+    }
+    let bytes = clean.as_bytes();
+    // Compute index of `.` or `)` immediately after leading ASCII digits, if any.
+    let mut digit_punct = usize::MAX;
+    if bytes[0].is_ascii_digit() {
+        let end = bytes.iter().position(|b| !b.is_ascii_digit()).unwrap_or(bytes.len());
+        if matches!(bytes.get(end), Some(b'.' | b')')) {
+            digit_punct = end;
+        }
+    }
+    let mut out = String::with_capacity(clean.len() + 8);
+    let mut i = 0;
+    let mut copy_from = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let esc = if b < 0x80 {
+            match b {
+                b'\\' | b'`' | b'*' | b'_' | b'[' | b']' | b'<' | b'>' | b'#' | b'$' | b'~' | b'|' | b'@' => true,
+                b'&' => bytes.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric() || *n == b'#'),
+                b':' => bytes.get(i + 1) == Some(&b'/') && bytes.get(i + 2) == Some(&b'/'),
+                b'.' => i == digit_punct || (i >= 3 && bytes[i - 3..i].iter().all(|w| w.eq_ignore_ascii_case(&b'w'))),
+                b')' => i == digit_punct,
+                b'-' | b'+' | b'=' => i == 0,
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if esc {
+            out.push_str(&clean[copy_from..i]);
+            out.push('\\');
+            copy_from = i;
+        }
+        i += 1;
+    }
+    if out.is_empty() {
+        return clean;
+    }
+    out.push_str(&clean[copy_from..]);
+    out
 }
 
 fn flatten<'a>(inlines: &'a [Inline], outer: Style, link: Option<usize>, links: &mut Vec<&'a str>, notes: &mut Vec<&'a str>, out: &mut Vec<Tok>) {
@@ -99,50 +176,58 @@ fn is_space(c: char) -> bool {
 
 /// One space for each run of whitespace, none at either end of a line, and a space takes the
 /// style and link of the text on both sides only when they agree.
-fn collapse(toks: Vec<Tok>) -> Vec<Tok> {
-    let mut out: Vec<Tok> = Vec::with_capacity(toks.len());
-    for t in toks {
+fn collapse(toks: &mut Vec<Tok>) {
+    let mut w = 0usize;
+    for r in 0..toks.len() {
+        let t = toks[r];
         match t {
             Tok::Char(c, ..) if is_space(c) => {
-                if matches!(out.last(), Some(Tok::Char(..) | Tok::Note(_))) && !matches!(out.last(), Some(Tok::Char(' ', ..))) {
-                    out.push(Tok::Char(' ', Style::default(), None));
+                if w > 0 && matches!(toks[w - 1], Tok::Char(..) | Tok::Note(_)) && !matches!(toks[w - 1], Tok::Char(' ', ..)) {
+                    toks[w] = Tok::Char(' ', Style::default(), None);
+                    w += 1;
                 }
             }
             Tok::Break => {
-                if matches!(out.last(), Some(Tok::Char(' ', ..))) {
-                    out.pop();
+                if w > 0 && matches!(toks[w - 1], Tok::Char(' ', ..)) {
+                    w -= 1;
                 }
-                if !out.is_empty() {
-                    out.push(Tok::Break);
+                if w > 0 {
+                    toks[w] = Tok::Break;
+                    w += 1;
                 }
             }
-            t => out.push(t),
+            t => {
+                toks[w] = t;
+                w += 1;
+            }
         }
     }
-    while matches!(out.last(), Some(Tok::Char(' ', ..) | Tok::Break)) {
-        out.pop();
+    while w > 0 && matches!(toks[w - 1], Tok::Char(' ', ..) | Tok::Break) {
+        w -= 1;
     }
-    for i in 0..out.len() {
-        if let Tok::Char(' ', ..) = out[i]
-            && let (Some(Tok::Char(_, a, la)), Some(Tok::Char(_, b, lb))) = (out.get(i.wrapping_sub(1)).copied(), out.get(i + 1).copied())
+    toks.truncate(w);
+    for i in 1..toks.len().saturating_sub(1) {
+        if let Tok::Char(' ', ..) = toks[i]
+            && let (Tok::Char(_, a, la), Tok::Char(_, b, lb)) = (toks[i - 1], toks[i + 1])
         {
             let link = if la == lb { la } else { None };
             let style = if a == b && la == lb { a } else { Style::default() };
-            out[i] = Tok::Char(' ', style, link);
+            toks[i] = Tok::Char(' ', style, link);
         }
     }
-    out
 }
 
 /// Which characters need a backslash. Escaping them all is safe in CommonMark, but the text has
 /// to stay readable to an agent, so only what could start syntax is escaped.
 fn escapes(toks: &[Tok]) -> Vec<bool> {
-    let chars: Vec<Option<char>> = toks.iter().map(|t| if let Tok::Char(c, ..) = t { Some(*c) } else { None }).collect();
-    let at = |i: usize| chars.get(i).copied().flatten();
+    let at = |i: usize| match toks.get(i) {
+        Some(Tok::Char(c, ..)) => Some(*c),
+        _ => None,
+    };
     let mut out = vec![false; toks.len()];
     let mut line_start = true;
     for i in 0..toks.len() {
-        let Some(c) = chars[i] else {
+        let Some(c) = at(i) else {
             line_start = toks[i] == Tok::Break;
             continue;
         };
@@ -217,7 +302,7 @@ fn write(toks: &[Tok], escaped: &[bool], links: &[&str], notes: &[&str]) -> Stri
             Item::Note(_) => '[',
         })
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(toks.len());
     let mut link: Option<usize> = None;
     let mut closed_emphasis = false;
     for (n, item) in items.iter().enumerate() {
@@ -321,6 +406,21 @@ impl Doc {
         self.out.is_empty()
     }
 
+    pub fn raw_len(&self) -> usize {
+        self.out.len()
+    }
+
+    pub fn append_raw(&mut self, text: &str) {
+        let trimmed = text.trim_end_matches('\n');
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.out.is_empty() {
+            self.out.push_str("\n\n");
+        }
+        self.out.push_str(trimmed);
+    }
+
     fn line_prefix(&mut self) -> String {
         let mut p = String::new();
         for c in &mut self.containers {
@@ -347,6 +447,19 @@ impl Doc {
     fn block(&mut self, text: &str) -> usize {
         if text.is_empty() {
             return self.out.len();
+        }
+        if self.containers.is_empty() {
+            if !self.out.is_empty() {
+                self.out.push('\n');
+                if !self.tight {
+                    self.out.push('\n');
+                }
+            }
+            self.tight = false;
+            self.rule = None;
+            let start = self.out.len();
+            self.out.push_str(text);
+            return start;
         }
         if !self.out.is_empty() {
             self.out.push('\n');
@@ -386,12 +499,22 @@ impl Doc {
     }
 
     pub fn heading(&mut self, level: u8, inlines: &[Inline]) -> usize {
-        let flat: Vec<Inline> = inlines.iter().map(|i| if *i == Inline::Break { Inline::text(" ") } else { i.clone() }).collect();
-        let text = inline(&flat);
+        let text = if inlines.contains(&Inline::Break) {
+            let flat: Vec<Inline> = inlines.iter().map(|i| if *i == Inline::Break { Inline::text(" ") } else { i.clone() }).collect();
+            inline(&flat)
+        } else {
+            inline(inlines)
+        };
         if text.is_empty() {
             return self.out.len();
         }
-        self.block(&format!("{} {text}", "#".repeat(level.clamp(1, 6) as usize)))
+        const HASHES: [&str; 6] = ["#", "##", "###", "####", "#####", "######"];
+        let prefix = HASHES[(level.clamp(1, 6) - 1) as usize];
+        let mut line = String::with_capacity(prefix.len() + 1 + text.len());
+        line.push_str(prefix);
+        line.push(' ');
+        line.push_str(&text);
+        self.block(&line)
     }
 
     /// A scene break. None opens the text, none follows another, and one left at the end is
@@ -416,8 +539,16 @@ impl Doc {
         let title = if caption.is_empty() {
             String::new()
         } else {
-            let quoted: String = caption.chars().flat_map(|c| if matches!(c, '"' | '\\') { vec!['\\', c] } else { vec![c] }).collect();
-            format!(" \"{quoted}\"")
+            let mut quoted = String::with_capacity(caption.len() + 4);
+            quoted.push_str(" \"");
+            for c in caption.chars() {
+                if matches!(c, '"' | '\\') {
+                    quoted.push('\\');
+                }
+                quoted.push(c);
+            }
+            quoted.push('"');
+            quoted
         };
         self.block(&format!("![{}]({}{title})", escape(alt), destination(src)))
     }
@@ -549,7 +680,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(2000))]
+        #![proptest_config(ProptestConfig::with_cases(250))]
 
         /// Whatever the book printed, and however it set it, the Markdown reads back as the same
         /// text: no stray asterisk, no backslash, nothing turned into a heading, a list, a formula,

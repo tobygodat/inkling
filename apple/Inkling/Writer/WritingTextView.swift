@@ -179,7 +179,7 @@ struct WritingTextView: NSViewRepresentable {
         func textStorage(_ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorageEditActions, range editedRange: NSRange, changeInLength delta: Int) {
             guard !isRestyling, editedMask.contains(.editedCharacters) else { return }
             isRestyling = true
-            styler.restyleEdited(textStorage, editedRange: editedRange)
+            styler.restyleEdited(textStorage, editedRange: editedRange, changeInLength: delta)
             isRestyling = false
         }
 
@@ -187,7 +187,6 @@ struct WritingTextView: NSViewRepresentable {
             guard let textView, let storage = textView.textStorage else { return }
             model.markEdited()
             textView.typingAttributes = styler.typingAttributes(in: storage, at: textView.selectedRange().location)
-            textView.needsDisplay = true
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
@@ -222,9 +221,10 @@ final class WritingNSTextView: NSTextView {
     }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
-        probe?.recordKeystroke()
+        let probing = TypingProbe.enabled || probe?.onSample != nil
+        if probing { probe?.recordKeystroke() }
         super.insertText(string, replacementRange: replacementRange)
-        if probe != nil {
+        if probing {
             CATransaction.begin()
             CATransaction.setCompletionBlock { [weak self] in
                 MainActor.assumeIsolated { self?.probe?.recordPainted() }
@@ -241,7 +241,7 @@ final class WritingNSTextView: NSTextView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        guard string.isEmpty else { return }
+        guard (textStorage?.length ?? 0) == 0 else { return }
         let origin = textContainerOrigin
         let attrs: [NSAttributedString.Key: Any] = [
             .font: placeholderFont,
@@ -365,7 +365,7 @@ struct WritingTextView: UIViewRepresentable {
         func textStorage(_ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorage.EditActions, range editedRange: NSRange, changeInLength delta: Int) {
             guard !isRestyling, editedMask.contains(.editedCharacters) else { return }
             isRestyling = true
-            styler.restyleEdited(textStorage, editedRange: editedRange)
+            styler.restyleEdited(textStorage, editedRange: editedRange, changeInLength: delta)
             isRestyling = false
         }
 
@@ -446,7 +446,7 @@ final class WritingUITextView: UITextView {
     }
 
     func updatePlaceholder() {
-        placeholderLabel.isHidden = !text.isEmpty
+        placeholderLabel.isHidden = textStorage.length > 0
     }
 
     override func insertText(_ text: String) {

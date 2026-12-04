@@ -119,6 +119,8 @@ jobs:
           rustup target add aarch64-apple-ios-sim
 
       - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: brew install xcodegen
 
       - uses: Swatinem/rust-cache@v2
@@ -134,9 +136,21 @@ jobs:
       - name: Build the Simulator app
         run: ios/run.sh
 
+  inkling-core:
+    name: Build InklingCore
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    # Builds the XCFramework once (Mac + iOS Simulator) and warms the cache before swift-mac and
+    # the 4 iPhone snapshot shards fan out, avoiding 5 duplicate Rust cross-compiles.
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/inkling-core
+
   swift-mac:
     name: Swift tests and Mac snapshots
-    needs: changes
+    needs: [changes, inkling-core]
     if: needs.changes.outputs.native == 'true'
     # inkling-ffi as the native app sees it (ADR 0007): the XCFramework, its Swift side and the
     # package's tests, then the native app's snapshot tests offscreen on the Mac.
@@ -148,6 +162,8 @@ jobs:
       - uses: ./.github/actions/inkling-core
 
       - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: brew install xcodegen
 
       - uses: ./.github/actions/fixtures
@@ -174,7 +190,7 @@ jobs:
 
   iphone:
     name: iPhone snapshots (${{ matrix.shard }}/4)
-    needs: changes
+    needs: [changes, inkling-core]
     if: needs.changes.outputs.native == 'true'
     # The native app's snapshot tests through XCUITest, a quarter of the journeys on each machine. A
     # runner has the memory for one Simulator, so the journeys share out over runners instead.
@@ -190,6 +206,8 @@ jobs:
       - uses: ./.github/actions/inkling-core
 
       - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: brew install xcodegen
 
       - uses: ./.github/actions/fixtures
@@ -236,6 +254,12 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
 
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('server/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
       - name: Install
         run: bun install --frozen-lockfile
 
@@ -251,7 +275,7 @@ jobs:
   ci:
     name: CI
     # The one check that always reports: green when every job a PR's paths reach passed.
-    needs: [changes, check, ios-build, swift-mac, iphone, server]
+    needs: [changes, check, ios-build, inkling-core, swift-mac, iphone, server]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

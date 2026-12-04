@@ -65,8 +65,30 @@ nonisolated struct Rendered: @unchecked Sendable {
     func passage(for selection: NSRange, made: UInt64) -> Passage? {
         let chapter = chapter(at: selection.location)
         let end = min(NSMaxRange(selection), NSMaxRange(chapters[chapter]))
-        let covered = runs.filter { $0.chapter == chapter && $0.rendered.location < end && NSMaxRange($0.rendered) > selection.location }
-        guard let first = covered.first, let last = covered.last else { return nil }
+        // Binary-search the first run whose rendered end exceeds `selection.location`.
+        var lo = 0, hi = runs.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let r = runs[mid]
+            if r.chapter < chapter || (r.chapter == chapter && NSMaxRange(r.rendered) <= selection.location) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        var first: Run?
+        var last: Run?
+        var i = lo
+        while i < runs.count {
+            let r = runs[i]
+            if r.chapter > chapter || r.rendered.location >= end { break }
+            if r.chapter == chapter && NSMaxRange(r.rendered) > selection.location {
+                if first == nil { first = r }
+                last = r
+            }
+            i += 1
+        }
+        guard let first, let last else { return nil }
         let start = first.byte(at: selection.location - first.rendered.location)
         let stop = last.byte(at: end - last.rendered.location)
         guard stop > start else { return nil }
@@ -77,9 +99,32 @@ nonisolated struct Rendered: @unchecked Sendable {
 
     /// Where a highlighted passage is drawn, or nil when its chapter changed under it.
     func range(of passage: Passage) -> NSRange? {
+        let chapter = Int(passage.chapter)
         let (start, end) = (Int(passage.start), Int(passage.end))
-        let covered = runs.filter { $0.chapter == Int(passage.chapter) && $0.source.lowerBound < end && $0.source.upperBound > start }
-        guard let first = covered.first, let last = covered.last else { return nil }
+        // Binary-search the start of `chapter` in sorted `runs`.
+        var lo = 0, hi = runs.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let r = runs[mid]
+            if r.chapter < chapter || (r.chapter == chapter && r.source.upperBound <= start) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        var first: Run?
+        var last: Run?
+        var i = lo
+        while i < runs.count {
+            let r = runs[i]
+            if r.chapter > chapter || r.source.lowerBound >= end { break }
+            if r.chapter == chapter && r.source.upperBound > start {
+                if first == nil { first = r }
+                last = r
+            }
+            i += 1
+        }
+        guard let first, let last else { return nil }
         let from = first.rendered.location + first.offset(of: start)
         let to = last.rendered.location + last.offset(of: end)
         return to > from ? NSRange(location: from, length: to - from) : nil
@@ -144,6 +189,8 @@ nonisolated struct Renderer {
     private var runs: [Rendered.Run] = []
     private var pictures: [Picture] = []
     private var fontCache: [FontKey: PlatformFont] = [:]
+    private var monoFontCache: [CGFloat: PlatformFont] = [:]
+    private var paragraphCache: [ParagraphKey: NSParagraphStyle] = [:]
     private var chapter = 0
     private var lines: [Int] = [0]
     private var titled = false
@@ -156,6 +203,15 @@ nonisolated struct Renderer {
         let size: CGFloat
         let bold: Bool
         let italic: Bool
+    }
+
+    private struct ParagraphKey: Hashable {
+        let indent: CGFloat
+        let alignRaw: Int
+        let before: CGFloat
+        let after: CGFloat
+        let line: CGFloat
+        let hanging: CGFloat
     }
 
     init(set: Typesetting, folder: URL, byline: String?) {
@@ -456,7 +512,19 @@ nonisolated struct Renderer {
     }
 
     private mutating func attributes(_ style: Style, _ paragraph: NSParagraphStyle) -> [NSAttributedString.Key: Any] {
-        let face = style.code ? PlatformFont.monospacedSystemFont(ofSize: style.size * 0.86, weight: .regular) : font(size: style.size, weight: style.weight, italic: style.italic)
+        let face: PlatformFont
+        if style.code {
+            let pt = style.size * 0.86
+            if let cached = monoFontCache[pt] {
+                face = cached
+            } else {
+                let made = PlatformFont.monospacedSystemFont(ofSize: pt, weight: .regular)
+                monoFontCache[pt] = made
+                face = made
+            }
+        } else {
+            face = font(size: style.size, weight: style.weight, italic: style.italic)
+        }
         var attrs = attributes(font: face, color: style.color, paragraph: paragraph)
         if style.code { attrs[.backgroundColor] = set.palette.segment }
         if style.link { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue; attrs[.underlineColor] = set.palette.link.withAlphaComponent(0.45) }
@@ -470,10 +538,12 @@ nonisolated struct Renderer {
         return [.font: font, .foregroundColor: color, .paragraphStyle: paragraph, .baselineOffset: offset]
     }
 
-    private func paragraph(indent: CGFloat = 0, align: NSTextAlignment = .natural, before: CGFloat, after: CGFloat, lineHeight: CGFloat? = nil, hanging: CGFloat = 0, size: CGFloat? = nil) -> NSParagraphStyle {
-        let style = NSMutableParagraphStyle()
+    private mutating func paragraph(indent: CGFloat = 0, align: NSTextAlignment = .natural, before: CGFloat, after: CGFloat, lineHeight: CGFloat? = nil, hanging: CGFloat = 0, size: CGFloat? = nil) -> NSParagraphStyle {
         let size = size ?? set.size
         let line = (lineHeight ?? set.lineHeight) * size
+        let key = ParagraphKey(indent: indent, alignRaw: align.rawValue, before: before, after: after, line: line, hanging: hanging)
+        if let cached = paragraphCache[key] { return cached }
+        let style = NSMutableParagraphStyle()
         style.minimumLineHeight = line
         style.maximumLineHeight = line
         style.paragraphSpacingBefore = before
@@ -484,6 +554,7 @@ nonisolated struct Renderer {
         if hanging > 0 { style.tabStops = [NSTextTab(textAlignment: .left, location: indent + hanging)] }
         style.hyphenationFactor = 0.2
         style.lineBreakStrategy = .pushOut
+        paragraphCache[key] = style
         return style
     }
 

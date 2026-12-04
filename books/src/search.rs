@@ -23,23 +23,71 @@ pub fn passages(book: &Book, words: &[String], limit: usize) -> Vec<Found> {
     if words.is_empty() || limit == 0 {
         return vec![];
     }
-    let mut scored: Vec<(usize, Found)> = vec![];
+    let all_ascii_words = words.iter().all(|w| w.is_ascii());
+    let need_i = all_ascii_words && words.iter().any(|w| w.as_bytes().contains(&b'i'));
+    let need_k = all_ascii_words && words.iter().any(|w| w.as_bytes().contains(&b'k'));
+    let mut scored: Vec<(usize, usize, usize, usize)> = vec![];
+    let mut folded = String::new();
     for (chapter, text) in book.chapters.iter().map(|c| &c.text).enumerate() {
+        let chapter_ascii_safe = all_ascii_words && (!need_i || !text.contains('\u{0130}')) && (!need_k || !text.contains('\u{212A}'));
         for (start, end) in paragraphs(text) {
             let paragraph = &text[start..end];
             if paragraph.len() < SHORTEST || paragraph.starts_with('#') || paragraph.starts_with("![") {
                 continue;
             }
-            let folded = paragraph.to_lowercase();
-            let score = words.iter().filter(|w| folded.contains(w.as_str())).count();
+            let score = if chapter_ascii_safe {
+                let hay = paragraph.as_bytes();
+                words.iter().filter(|w| contains_ascii_ci(hay, w.as_bytes())).count()
+            } else {
+                folded.clear();
+                for c in paragraph.chars() {
+                    for l in c.to_lowercase() {
+                        folded.push(l);
+                    }
+                }
+                words.iter().filter(|w| folded.contains(w.as_str())).count()
+            };
             if score > 0 {
-                scored.push((score, Found { chapter, start, end, text: paragraph.to_string() }));
+                scored.push((score, chapter, start, end));
             }
         }
     }
     // A stable sort keeps reading order among equals.
-    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    scored.into_iter().take(limit).map(|(_, found)| found).collect()
+    scored.sort_by_key(|&(score, ..)| std::cmp::Reverse(score));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, chapter, start, end)| Found { chapter, start, end, text: book.chapters[chapter].text[start..end].to_string() })
+        .collect()
+}
+
+fn contains_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
+    let n = needle.len();
+    if n == 0 {
+        return true;
+    }
+    if n > hay.len() {
+        return false;
+    }
+    let first = needle[0];
+    let last = hay.len() - n;
+    let mut i = 0;
+    if first.is_ascii_lowercase() {
+        while i <= last {
+            if (hay[i] | 0x20) == first && hay[i + 1..i + n].eq_ignore_ascii_case(&needle[1..]) {
+                return true;
+            }
+            i += 1;
+        }
+    } else {
+        while i <= last {
+            if hay[i] == first && hay[i + 1..i + n].eq_ignore_ascii_case(&needle[1..]) {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
 }
 
 /// Each paragraph's byte range, blank lines between them, trimmed of the whitespace around it.

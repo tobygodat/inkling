@@ -155,5 +155,20 @@ describe("highlights out to Readwise", () => {
     // A follow-up poll sends nothing more.
     await poll(env);
     expect(sent).toHaveLength(2);
+
+    // Blank or whitespace-only notes normalize to null and never block a real note sent later.
+    const blank = { chapter: 0, start: 90, end: 100, words: "Salt air.", note: "   ", made: 1_700_000_070_000 };
+
+    await call(`/v1/books/${BOOK_ID}/highlights`, bearer(token, { method: "POST", body: JSON.stringify({ highlights: [blank] }) }));
+    await call(
+      `/v1/books/${BOOK_ID}/highlights`,
+      bearer(token, { method: "POST", body: JSON.stringify({ highlights: [{ ...blank, note: "Real annotation" }] }) }),
+    );
+
+    const listedAfter = await (await call(`/v1/books/${BOOK_ID}/highlights`, bearer(token))).json<{
+      highlights: { words: string; note: string | null }[];
+    }>();
+
+    expect(listedAfter.highlights.find((h) => h.words === "Salt air.")?.note).toBe("Real annotation");
   });
 });

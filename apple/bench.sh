@@ -21,6 +21,9 @@ echo "Running $rounds rounds per platform (50 chars into 5,000-word draft, same 
 
 echo ""
 echo "=== Mac (TextKit 2, Debug test bundle) ==="
+xcodebuild build-for-testing -project apple/Inkling.xcodeproj -scheme MacSnapshots \
+  -destination 'platform=macOS' -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO \
+  >"$temp/mac-build.log" 2>&1
 mac_medians=()
 mac_worsts=()
 for r in $(seq 1 "$rounds"); do
@@ -32,7 +35,7 @@ for r in $(seq 1 "$rounds"); do
   TEST_RUNNER_INKLING_FAKE_AI=1 \
   TEST_RUNNER_INKLING_PROBE_OUT="$probe" \
   TEST_RUNNER_INKLING_SNAP_OUT="$temp/snap" \
-    xcodebuild test -project apple/Inkling.xcodeproj -scheme MacSnapshots \
+    xcodebuild test-without-building -project apple/Inkling.xcodeproj -scheme MacSnapshots \
       -destination 'platform=macOS' -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO \
       '-only-testing:InklingMacSnapshots/MacSnapshots/typingStaysSmoothIn5000WordDraft()' \
       >"$out" 2>&1
@@ -49,6 +52,9 @@ done
 
 echo ""
 echo "=== iPhone Simulator (TextKit 2, Debug XCUITest) ==="
+xcodebuild build-for-testing -project apple/Inkling.xcodeproj -scheme PhoneSnapshots \
+  -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO \
+  >"$temp/ios-build.log" 2>&1
 ios_medians=()
 ios_worsts=()
 for r in $(seq 1 "$rounds"); do
@@ -66,7 +72,7 @@ for r in $(seq 1 "$rounds"); do
   TEST_RUNNER_INKLING_BENCH_DATA="$dir" \
   TEST_RUNNER_INKLING_PROBE_OUT="$probe" \
   TEST_RUNNER_INKLING_FAKE_AI=1 \
-    xcodebuild test -project apple/Inkling.xcodeproj -scheme PhoneSnapshots \
+    xcodebuild test-without-building -project apple/Inkling.xcodeproj -scheme PhoneSnapshots \
       -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO \
       -only-testing:InklingPhoneSnapshots/PhoneSnapshots/testTypingBenchmark5000Words \
       >"$temp/ios-$r.log" 2>&1 || { tail -n 40 "$temp/ios-$r.log" >&2; exit 1; }
