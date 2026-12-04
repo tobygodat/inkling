@@ -59,7 +59,7 @@ case "$where" in
     # dealt longest first to the share with the fewest seconds so far, by what each took on CI.
     runs=($(python3 - "${INKLING_SNAP_SHARD:-1/1}" "${all[@]}" <<'EOF'
 import sys
-seconds = {"testEveryScreenInLightAndDark": 170, "testDevFeedbackSendsTheLastTenSeconds": 135,
+seconds = {"testEveryScreenInLightAndDark": 170,
            "testSignInSyncInboxFeedsAndReadwise": 85, "testAskBarAnswersWithACitationAcrossTabs": 60,
            "testWritingPage": 50, "testChaptersAndFootnotes": 45}
 took = lambda run: seconds.get(run.split("@")[0], 60)

@@ -74,14 +74,14 @@ function linkKey(secretKey: string): Promise<CryptoKey> {
 }
 
 /** `path` on the Worker, good until `expires` (seconds since the Unix epoch). */
-export async function signUrl(env: Env, path: string, expires: number): Promise<string> {
+async function signUrl(env: Env, path: string, expires: number): Promise<string> {
   const signature = await crypto.subtle.sign("HMAC", await linkKey(env.SECRET_KEY), signed(path, expires));
 
   return `${env.PUBLIC_URL}${path}?expires=${expires}&signature=${toHex(signature)}`;
 }
 
-/** The link's expiry, once its signature matches its path and it hasn't passed. `expired` is what a passed link answers. */
-export async function verify(env: Env, url: URL, expired: string): Promise<number> {
+/** The link's expiry, once its signature matches its path and it hasn't passed. */
+async function verify(env: Env, url: URL): Promise<number> {
   const expires = Number(url.searchParams.get("expires"));
   const signature = url.searchParams.get("signature") ?? "";
 
@@ -91,7 +91,7 @@ export async function verify(env: Env, url: URL, expired: string): Promise<numbe
     throw new Refused(403, "That link was changed, so it doesn’t work.");
   }
 
-  if (expires * 1000 <= Date.now()) throw new Refused(410, expired);
+  if (expires * 1000 <= Date.now()) throw new Refused(410, "That link has expired. Make a new build for a new link.");
 
   return expires;
 }
@@ -182,7 +182,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   const [, id, file] = url.pathname.match(ROUTE) ?? [];
 
   if (id === undefined || (request.method !== "GET" && request.method !== "HEAD")) throw new Refused(404, "There’s nothing here.");
-  const expires = await verify(env, url, "That link has expired. Make a new build for a new link.");
+  const expires = await verify(env, url);
 
   if (file === "/Inkling.ipa") {
     const object = await env.BUILDS.get(objectKey(id));
