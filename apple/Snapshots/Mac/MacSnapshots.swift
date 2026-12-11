@@ -379,6 +379,36 @@ final class MacSnapshots {
         await #expect(throws: SaveError.self) { try await added.save(link: "ftp://pages.test/tide") }
     }
 
+    @Test func findAndQuoteHighlights() async throws {
+        var item = try #require(shelf.books.first { $0.title == "Walden" })
+        let first = Passage(chapter: 0, start: 1, end: 20, words: "The pond at dawn.", made: 1)
+        let words = "We stopped at the café 🌿.\nThe water was still."
+        let second = Passage(chapter: 1, start: 0, end: UInt64(words.utf8.count), words: words, made: 2)
+        shelf.setHighlights(item.id, [first, second])
+        let groups = shelf.allHighlights()
+        #expect(HighlightsView.found(groups, "  CaFe ").first?.passages == [second])
+        #expect(HighlightsView.found(groups, "walden").first?.passages == [first, second])
+        #expect(HighlightsView.found(groups, "  ").first?.passages == [first, second])
+        #expect(HighlightsView.found(groups, "not there").isEmpty)
+        let long = String(repeating: "The path led on.\n", count: 60) + words
+        #expect(HighlightsView.preview(long, "cafe").prefix(50).contains("café"))
+        item.author = "Henry David Thoreau"
+        #expect(HighlightsView.found([(item, [second])], "THOREAU").first?.passages == [second])
+        let body = "> We stopped at the café 🌿.\n>\n> The water was still.\n>\n> — "
+        #expect(HighlightsView.quote(second, from: item) == body + "Henry David Thoreau, *Walden*")
+        item.author = nil
+        item.site = "walden.example"
+        #expect(HighlightsView.found([(item, [second])], "example").first?.passages == [second])
+        #expect(HighlightsView.quote(second, from: item) == body + "walden.example, *Walden*")
+        item.site = nil
+        #expect(HighlightsView.quote(second, from: item) == body + "*Walden*")
+        item.title = "A * B"
+        #expect(HighlightsView.quote(second, from: item) == body + "*A \\* B*")
+        let page = NavigationStack { HighlightsView(query: "cafe") }
+            .environment(shelf).environment(Navigator()).environment(\.palette, palette(.aqua))
+        try await shoot(page, "light-highlight-search", .aqua, size: CGSize(width: 660, height: 460))
+    }
+
     @Test func writingLiveMarkdownDocumentsAndInlineReview() async throws {
         // 1. Live Markdown attributes and TextKit 2 layout on a real NSTextView.
         let doc = try #require(shelf.docs.first { $0.id == "quiet-desk" })

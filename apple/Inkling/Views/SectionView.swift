@@ -350,11 +350,55 @@ struct HighlightsView: View {
     @Environment(Shelf.self) private var shelf
     @Environment(Navigator.self) private var navigator
     @Environment(\.palette) private var palette
+    @State var query = ""
+    private let prompt = "Passages, titles, authors and sites"
+
+    typealias Highlights = (item: Item, passages: [Passage])
+
+    static func found(_ groups: [Highlights], _ query: String) -> [Highlights] {
+        let words = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty else { return groups }
+        return groups.compactMap { group in
+            let item = group.item
+            if [item.title, item.author, item.site].compactMap(\.self).contains(where: { $0.localizedStandardContains(words) }) {
+                return group
+            }
+            let hits = group.passages.filter { $0.words.localizedStandardContains(words) }
+            return hits.isEmpty ? nil : (item, hits)
+        }
+    }
+
+    static func preview(_ words: String, _ query: String) -> String {
+        guard !query.isEmpty, let match = words.localizedStandardRange(of: query) else { return words }
+        let before = words[..<match.lowerBound].suffix(28)
+        let start = before.lastIndex(where: \.isNewline).map { words.index(after: $0) } ?? before.startIndex
+        return start == words.startIndex ? words : "…" + words[start...].prefix(650)
+    }
+
+    static func quote(_ passage: Passage, from item: Item) -> String {
+        func literal(_ text: String) -> String {
+            var result = ""
+            for c in text {
+                if "\\*[]_`<>#|~".contains(c) || (result.isEmpty && "-+=".contains(c)) { result.append("\\") }
+                result.append(c.isNewline ? " " : c)
+            }
+            return result
+        }
+        let author = [item.author, item.site].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        let credit = (author.map { literal($0) + ", " } ?? "") + "*\(literal(item.title))*"
+        let paragraphs = passage.words.split(whereSeparator: \.isNewline).map { "> " + literal(String($0)) }
+        return (paragraphs + ["> — \(credit)"]).joined(separator: "\n>\n")
+    }
 
     var body: some View {
-        let groups = shelf.allHighlights()
+        let words = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let groups = Self.found(shelf.allHighlights(), words)
         Group {
-            if groups.isEmpty {
+            if groups.isEmpty && !words.isEmpty {
+                EmptyState("No Results for “\(words)”", systemImage: "magnifyingglass")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if groups.isEmpty {
                 EmptyState(
                     "No highlights yet",
                     systemImage: PinnedShortcut.highlights.symbol
@@ -368,16 +412,25 @@ struct HighlightsView: View {
                                 Button {
                                     navigator.open(group.item, at: passage)
                                 } label: {
-                                    Text(passage.words)
+                                    Text(Self.preview(passage.words, words))
                                         .font(.serif(16, relativeTo: .body))
                                         .foregroundStyle(Color(palette.ink))
                                         .lineSpacing(3)
                                         .lineLimit(5)
                                         .padding(.vertical, 6)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityIdentifier("saved-passage")
+                                .contextMenu {
+                                    Button("Copy Quote", systemImage: "doc.on.doc") {
+                                        Pasteboard.copy(Self.quote(passage, from: group.item))
+                                    }
+                                }
+                                .accessibilityAction(named: "Copy Quote") {
+                                    Pasteboard.copy(Self.quote(passage, from: group.item))
+                                }
                                 .listRowBackground(Color(palette.ground))
                                 .listRowSeparatorTint(Color(palette.hairline))
                             }
@@ -399,6 +452,14 @@ struct HighlightsView: View {
         .navigationTitle("Highlights")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: palette.prompt(prompt))
+        .background(SearchPromptStyle(prompt: prompt, color: palette.muted))
+        #else
+        .safeAreaInset(edge: .top) {
+            SearchField(query: $query, prompt: prompt)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+        }
         #endif
     }
 }

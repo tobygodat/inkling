@@ -374,6 +374,42 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         a.isEmpty || a.count != b.count ? .max : zip(a, b).filter { $0 != $1 }.count
     }
 
+    @MainActor func testFindHighlights() throws {
+        guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
+        let app = launch(data: "\(base)/find-highlights", demo: true)
+        let article = row(app, "An Apology for Idlers")
+        XCTAssertTrue(article.waitForExistence(timeout: 10))
+        article.tap()
+        let reader = app.textViews["reader"]
+        XCTAssertTrue(reader.waitForExistence(timeout: 10))
+        sleep(1)
+        highlight(app, in: reader)
+        showChrome(app)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        tapTab(app, "Profile")
+        app.buttons["profile-highlights"].tap()
+        let passage = app.buttons["saved-passage"].firstMatch
+        XCTAssertTrue(passage.waitForExistence(timeout: 5))
+        let words = passage.label
+        XCTAssertFalse(words.isEmpty)
+        let search = app.searchFields.firstMatch
+        search.tap()
+        search.typeText("xyz")
+        XCTAssertTrue(passage.waitForNonExistence(timeout: 5))
+        search.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 3))
+        XCTAssertTrue(passage.waitForExistence(timeout: 5))
+        search.typeText(words.lowercased())
+        sleep(1)
+        XCTAssertTrue(passage.isHittable)
+        shoot("light-highlight-search")
+        passage.press(forDuration: 1)
+        XCTAssertTrue(app.buttons["Copy Quote"].waitForExistence(timeout: 5))
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1)).tap()
+        passage.tap()
+        XCTAssertTrue(reader.waitForExistence(timeout: 10))
+        XCTAssertEqual(highlights(app), 1)
+    }
+
     /// The native writing page and inline review in Light and Dark: documents list, live Markdown
     /// canvas, Fix grammar inline review, accepting/rejecting changes and persisting across relaunch.
     @MainActor func testWritingPage() throws {
