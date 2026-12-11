@@ -982,6 +982,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         if count == 0 { add(XCTAttachment(string: app.debugDescription)) }
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         sleep(1)
+        // Dismissing the menu can also toggle the reader's bars on iOS 26.
+        showChrome(app)
         return count
     }
 
