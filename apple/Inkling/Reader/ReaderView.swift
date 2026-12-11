@@ -84,20 +84,11 @@ struct ReaderView: View {
     }
     #endif
 
-    var body: some View {
-        let look = shelf.look
-        let wanted = Self.palette(look.tone, shelf: shelf, scheme: appColorScheme)
-        let palette = drawn?.palette ?? wanted
-        let currentSetting = setting(look: look, palette: wanted)
-        #if os(iOS)
-        let isActive = navigator.isActiveSlot(slot)
-        #else
-        let isActive = true
-        #endif
+    private func page(column: CGFloat, palette: Palette, isActive: Bool) -> some View {
         ZStack(alignment: .bottom) {
             Color(palette.ground).ignoresSafeArea()
             if let model {
-                text(model, palette: palette, column: CGFloat(look.pageWidth), isActive: isActive)
+                text(model, palette: palette, column: column, isActive: isActive)
                     .id(ObjectIdentifier(model))
                     #if os(iOS)
                     .ignoresSafeArea()
@@ -148,6 +139,10 @@ struct ReaderView: View {
         #endif
         .animation(reduceMotion ? InklingMotion.reduced : .snappy(duration: 0.16, extraBounce: 0), value: model.map(ObjectIdentifier.init))
         .environment(\.palette, palette)
+    }
+
+    private func reader(look: Look, palette: Palette, isActive: Bool) -> some View {
+        page(column: CGFloat(look.pageWidth), palette: palette, isActive: isActive)
         .toolbar {
             #if os(iOS)
             // Appearance is there from the push's first frame, so the bar's glass group grows by
@@ -238,6 +233,19 @@ struct ReaderView: View {
             }
         }
         #endif
+    }
+
+    var body: some View {
+        let look = shelf.look
+        let wanted = Self.palette(look.tone, shelf: shelf, scheme: appColorScheme)
+        let palette = drawn?.palette ?? wanted
+        let currentSetting = setting(look: look, palette: wanted)
+        #if os(iOS)
+        let isActive = navigator.isActiveSlot(slot)
+        #else
+        let isActive = true
+        #endif
+        reader(look: look, palette: palette, isActive: isActive)
         #if os(macOS)
         .onChange(of: palette, initial: true) { navigator.macDetailPalette = palette }
         .onDisappear {
