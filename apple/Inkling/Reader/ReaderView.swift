@@ -700,7 +700,8 @@ private struct Place: View {
         .monospacedDigit()
         .foregroundStyle(Color(palette.muted))
         .lineLimit(1)
-        .frame(maxWidth: 132)
+        // With Contents and Listen, the bar drops a wide title before ViewThatFits can shorten it.
+        .frame(maxWidth: model.chapters > 1 ? 44 : 132)
         .animation(reduceMotion ? nil : InklingMotion.quick, value: text)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(text)
