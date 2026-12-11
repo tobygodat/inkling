@@ -130,6 +130,54 @@ final class MacSnapshots {
         return own + view.subviews.flatMap { scrollViews(in: $0) }
     }
 
+    @Test func paperSlicesPreserveHighlights() {
+        let paper = palette(.darkAqua)
+        let base = NSMutableAttributedString(string: String(repeating: "read\n", count: 8_800), attributes: [.foregroundColor: paper.ink])
+        let code = NSRange(27_500..<27_600)
+        base.addAttribute(.backgroundColor, value: paper.ground, range: code)
+        let old = palette(.aqua)
+        let storage = NSTextStorage(string: base.string, attributes: [.foregroundColor: old.ink])
+        let marks = [NSRange(21_990..<22_010), NSRange(27_550..<27_610), NSRange(33_990..<34_010)]
+        Layout.paint(storage, base: base, from: [], to: marks, color: old.highlight)
+        func background(_ i: Int) -> NSColor? {
+            storage.attribute(.backgroundColor, at: i, effectiveRange: nil) as? NSColor
+        }
+
+        let highlighted = Layout.highlightIndices(marks)
+        Layout.recolour(storage, to: base, in: NSRange(22_000..<34_000), highlights: (highlighted, paper.highlight))
+        #expect(background(21_999) == old.highlight)
+        #expect(background(22_000) == paper.highlight)
+        #expect(background(27_550) == paper.highlight)
+        #expect(background(27_609) == paper.highlight)
+        #expect(background(27_549) == paper.ground)
+        #expect(background(33_999) == paper.highlight)
+        #expect(background(34_000) == old.highlight)
+        #expect(storage.attribute(.foregroundColor, at: 34_000, effectiveRange: nil) as? NSColor == old.ink)
+        Layout.paint(storage, base: base, from: marks, to: [], color: paper.highlight)
+        #expect(background(27_550) == paper.ground)
+        #expect(background(27_609) == nil)
+
+        let length = 1_000_000
+        let initial = 44_000..<60_000
+        var sweep = PaperSweep(length: length, visible: NSRange(initial))
+        var covered = IndexSet(integersIn: initial)
+        for target in [960_000, 5_000, 600_000, 52_000, 0, length - 1] {
+            let fresh = sweep.approaching(target)
+            #expect(fresh.reduce(0) { $0 + $1.length } <= 20_000)
+            for range in fresh { covered.insert(integersIn: range.location..<NSMaxRange(range)) }
+            #expect(covered.contains(target))
+            #expect(sweep.approaching(target).isEmpty)
+        }
+        while let chunk = sweep.next(around: 600_000) {
+            let range = chunk.location..<NSMaxRange(chunk)
+            #expect(chunk.length > 0 && chunk.length <= 12_000)
+            #expect(!covered.intersects(integersIn: range))
+            covered.insert(integersIn: range)
+        }
+        #expect(sweep.isEmpty)
+        #expect(covered == IndexSet(integersIn: 0..<length))
+    }
+
     @Test func aCancelledQuestionNeverAnswersTheNextOne() async throws {
         let asker = shelf.asker
         let idlers = try #require(shelf.inbox.first { $0.title == "An Apology for Idlers" })

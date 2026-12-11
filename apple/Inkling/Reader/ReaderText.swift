@@ -60,7 +60,10 @@ enum Layout {
     /// Gives `subrange` (or the whole text when `nil`) `text`'s colours in a new paper. Fonts,
     /// paragraph styles and attachments stay as they are, so nothing lays out the prefix before
     /// the visible page.
-    static func recolour(_ storage: NSTextStorage, to text: NSAttributedString, in subrange: NSRange? = nil) {
+    static func recolour(
+        _ storage: NSTextStorage, to text: NSAttributedString, in subrange: NSRange? = nil,
+        highlights: (ranges: IndexSet, color: PlatformColor)? = nil
+    ) {
         let limit = min(text.length, storage.length)
         let range: NSRange
         if let subrange {
@@ -85,7 +88,19 @@ enum Layout {
         text.enumerateAttribute(.underlineColor, in: range, options: []) { value, sub, _ in
             if let value { storage.addAttribute(.underlineColor, value: value, range: sub) }
         }
+        // Code fills and highlights share the same attribute. Restore only marks in this slice.
+        if let highlights {
+            for mark in highlights.ranges.rangeView(of: range.location..<NSMaxRange(range)) {
+                storage.addAttribute(.backgroundColor, value: highlights.color, range: NSRange(mark))
+            }
+        }
         storage.endEditing()
+    }
+
+    static func highlightIndices(_ ranges: [NSRange]) -> IndexSet {
+        var marked = IndexSet()
+        for range in ranges { marked.insert(integersIn: range.location..<NSMaxRange(range)) }
+        return marked
     }
 
     /// Paints the highlights on `storage`, putting back what `base` had under the ones removed.
@@ -101,6 +116,38 @@ enum Layout {
             storage.addAttribute(.backgroundColor, value: color, range: range)
         }
         storage.endEditing()
+    }
+}
+
+/// A jump can leave gaps on either side of the new page. Only the idle sweep fills them in.
+struct PaperSweep {
+    private var pending: IndexSet
+    var isEmpty: Bool { pending.isEmpty }
+
+    init(length: Int = 0, visible: NSRange = NSRange()) {
+        pending = IndexSet(integersIn: 0..<length)
+        pending.remove(integersIn: visible.location..<NSMaxRange(visible))
+    }
+
+    mutating func approaching(_ character: Int) -> [NSRange] {
+        guard pending.intersects(integersIn: max(0, character - 6_000)..<(character + 10_000)) else { return [] }
+        let window = max(0, character - 8_000)..<(character + 12_000)
+        let ranges = pending.rangeView(of: window).map { NSRange($0) }
+        pending.remove(integersIn: window)
+        return ranges
+    }
+
+    mutating func next(around character: Int) -> NSRange? {
+        let chunk: Range<Int>
+        if let after = pending.rangeView(of: character...).first {
+            chunk = after.prefix(12_000)
+        } else if let before = pending.rangeView.last {
+            chunk = before.suffix(12_000)
+        } else {
+            return nil
+        }
+        pending.remove(integersIn: chunk)
+        return NSRange(chunk)
     }
 }
 
@@ -293,7 +340,10 @@ struct ReaderText: UIViewRepresentable {
         /// its paper, so each is taken as it comes.
         var coloured: NSAttributedString
         weak var view: ColumnTextView?
-        private var painted: [NSRange] = []
+        private var highlighted: IndexSet?
+        private var painted: [NSRange] = [] {
+            didSet { highlighted = nil }
+        }
         private var paintedPassages: [Passage] = []
         private var lastOffsetY: CGFloat = 0
         private var dragTravel: CGFloat = 0
@@ -302,8 +352,7 @@ struct ReaderText: UIViewRepresentable {
         private var dip: UIViewPropertyAnimator?
         private var recolourGeneration: UInt64 = 0
         private var recolourTask: Task<Void, Never>?
-        private var pendingBeforeEnd = 0
-        private var pendingAfterStart = Int.max
+        private var sweep = PaperSweep()
         var isTabActive = true
 
         init(model: ReaderModel, palette: Palette) {
@@ -312,9 +361,7 @@ struct ReaderText: UIViewRepresentable {
             coloured = model.rendered.text
         }
 
-        var isFullyRecoloured: Bool {
-            pendingBeforeEnd <= 0 && pendingAfterStart >= coloured.length
-        }
+        var isFullyRecoloured: Bool { sweep.isEmpty }
 
         func cancelPendingRecolour() {
             recolourGeneration += 1
@@ -352,7 +399,13 @@ struct ReaderText: UIViewRepresentable {
             view.backgroundColor = palette.ground
             view.tintColor = palette.link
             view.placeCap()
-            unpaint()
+            if model.rendered.text === coloured { unpaint() }
+        }
+
+        private func recolour(_ range: NSRange, in view: ColumnTextView) {
+            let marks = highlighted ?? Layout.highlightIndices(painted)
+            highlighted = marks
+            Layout.recolour(view.textStorage, to: coloured, in: range, highlights: (marks, palette.highlight))
         }
 
         /// Gives the visible page its new colours at once (in under a millisecond) so the radial
@@ -368,19 +421,18 @@ struct ReaderText: UIViewRepresentable {
             let center = held?.anchor.character ?? model.anchor?.character ?? 0
             let start = max(0, center - 6_000)
             let end = min(total, center + 10_000)
-            Layout.recolour(view.textStorage, to: coloured, in: NSRange(location: start, length: max(0, end - start)))
+            let visible = NSRange(location: start, length: max(0, end - start))
+            sweep = PaperSweep(length: total, visible: visible)
+            recolour(visible, in: view)
             if let layout = view.textLayoutManager {
                 Layout.relayOut(NSRange(location: start, length: max(0, min(end, center + 4_000) - start)), in: layout)
             }
-            pendingBeforeEnd = start
-            pendingAfterStart = end
-            unpaint()
             view.setNeedsLayout()
             view.layoutIfNeeded()
             held?.restore(in: view)
             DispatchQueue.main.async { [weak view] in if let view { held?.restore(in: view) } }
 
-            guard pendingBeforeEnd > 0 || pendingAfterStart < total else { return }
+            guard !sweep.isEmpty else { return }
             // The text after the page first, where the reader is heading, then the text before it.
             // Never on a hidden tab, mid-jump or under a finger, so it never takes a scrolling frame.
             recolourTask = Task { @MainActor [weak self] in
@@ -391,26 +443,17 @@ struct ReaderText: UIViewRepresentable {
                         try? await Task.sleep(for: .milliseconds(120))
                         continue
                     }
-                    let limit = min(self.coloured.length, view.textStorage.length)
-                    if self.pendingAfterStart < limit {
-                        let chunk = min(12_000, limit - self.pendingAfterStart)
-                        Layout.recolour(view.textStorage, to: self.coloured, in: NSRange(location: self.pendingAfterStart, length: chunk))
-                        self.pendingAfterStart += chunk
-                    } else if self.pendingBeforeEnd > 0 {
-                        // Above the page, so the line on screen is held where it is through the
-                        // relayout of what it recolours.
-                        let from = max(0, self.pendingBeforeEnd - 12_000)
-                        let held = Held(in: view)
-                        Layout.recolour(view.textStorage, to: self.coloured, in: NSRange(location: from, length: self.pendingBeforeEnd - from))
-                        if let layout = view.textLayoutManager {
-                            Layout.relayOut(NSRange(location: from, length: self.pendingBeforeEnd - from), in: layout)
-                        }
-                        self.pendingBeforeEnd = from
+                    let page = self.model.anchor?.character ?? center
+                    guard let chunk = self.sweep.next(around: page) else { break }
+                    // A jump may have put a previously unread gap above the page.
+                    let above = chunk.location < page
+                    let held = above ? Held(in: view) : nil
+                    self.recolour(chunk, in: view)
+                    if above {
+                        if let layout = view.textLayoutManager { Layout.relayOut(chunk, in: layout) }
                         view.setNeedsLayout()
                         view.layoutIfNeeded()
                         held?.restore(in: view)
-                    } else {
-                        break
                     }
                     try? await Task.sleep(for: .milliseconds(16))
                 }
@@ -446,22 +489,10 @@ struct ReaderText: UIViewRepresentable {
         /// Recolours any un-swept text approaching `character` before it scrolls or jumps on screen.
         private func ensureRecoloured(around character: Int) {
             guard !isFullyRecoloured, let view else { return }
-            let total = min(coloured.length, view.textStorage.length)
-            if character - 6_000 < pendingBeforeEnd {
-                let target = max(0, character - 8_000)
-                if target < pendingBeforeEnd {
-                    Layout.recolour(view.textStorage, to: coloured, in: NSRange(location: target, length: pendingBeforeEnd - target))
-                    if let layout = view.textLayoutManager {
-                        Layout.relayOut(NSRange(location: target, length: pendingBeforeEnd - target), in: layout)
-                    }
-                    pendingBeforeEnd = target
-                }
-            }
-            if character + 10_000 > pendingAfterStart && pendingAfterStart < total {
-                let target = min(total, character + 12_000)
-                if target > pendingAfterStart {
-                    Layout.recolour(view.textStorage, to: coloured, in: NSRange(location: pendingAfterStart, length: target - pendingAfterStart))
-                    pendingAfterStart = target
+            for range in sweep.approaching(character) {
+                recolour(range, in: view)
+                if range.location < (model.anchor?.character ?? character), let layout = view.textLayoutManager {
+                    Layout.relayOut(range, in: layout)
                 }
             }
         }
