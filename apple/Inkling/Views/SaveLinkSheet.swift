@@ -114,8 +114,17 @@ struct SaveLinkSheet: View {
     }
 }
 
-/// A web address on the clipboard, offered as the link to save.
 enum Pasteboard {
+    static func copy(_ text: String) {
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #else
+        UIPasteboard.general.string = text
+        #endif
+    }
+
+    /// A web address on the clipboard, offered as the link to save.
     static var link: String? {
         #if os(macOS)
         let text = NSPasteboard.general.string(forType: .string)

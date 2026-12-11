@@ -374,6 +374,42 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         a.isEmpty || a.count != b.count ? .max : zip(a, b).filter { $0 != $1 }.count
     }
 
+    @MainActor func testFindHighlights() throws {
+        guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
+        let app = launch(data: "\(base)/find-highlights", demo: true)
+        let article = row(app, "An Apology for Idlers")
+        XCTAssertTrue(article.waitForExistence(timeout: 10))
+        article.tap()
+        let reader = app.textViews["reader"]
+        XCTAssertTrue(reader.waitForExistence(timeout: 10))
+        sleep(1)
+        highlight(app, in: reader)
+        showChrome(app)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        tapTab(app, "Profile")
+        app.buttons["profile-highlights"].tap()
+        let passage = app.buttons["saved-passage"].firstMatch
+        XCTAssertTrue(passage.waitForExistence(timeout: 5))
+        let words = passage.label
+        XCTAssertFalse(words.isEmpty)
+        let search = app.searchFields.firstMatch
+        search.tap()
+        search.typeText("xyz")
+        XCTAssertTrue(passage.waitForNonExistence(timeout: 5))
+        search.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 3))
+        XCTAssertTrue(passage.waitForExistence(timeout: 5))
+        search.typeText(words.lowercased())
+        sleep(1)
+        XCTAssertTrue(passage.isHittable)
+        shoot("light-highlight-search")
+        passage.press(forDuration: 1)
+        XCTAssertTrue(app.buttons["Copy Quote"].waitForExistence(timeout: 5))
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1)).tap()
+        passage.tap()
+        XCTAssertTrue(reader.waitForExistence(timeout: 10))
+        XCTAssertEqual(highlights(app), 1)
+    }
+
     /// The native writing page and inline review in Light and Dark: documents list, live Markdown
     /// canvas, Fix grammar inline review, accepting/rejecting changes and persisting across relaunch.
     @MainActor func testWritingPage() throws {
@@ -686,6 +722,59 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         XCTAssertTrue(saved.localizedCaseInsensitiveContains("the light held over the river and"), "typed text persisted to bench.md")
     }
 
+    @MainActor func testListenFromHere() throws {
+        guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
+        for name in appearances {
+            appearance = name
+            let app = launch(data: "\(base)/listen-\(name)", demo: true)
+            row(app, "An Apology for Idlers").tap()
+            XCTAssertTrue(app.textViews["reader"].waitForExistence(timeout: 10))
+            let listen = app.buttons["listen"]
+            XCTAssertTrue(listen.waitForExistence(timeout: 5))
+            highlight(app, in: app.textViews["reader"])
+            XCTAssertEqual(highlights(app), 1)
+            let title = try titlePixels()
+            listen.tap()
+            let pause = app.buttons["pause-listening"]
+            XCTAssertTrue(pause.waitForExistence(timeout: 5))
+            shoot("\(name)-reader-listening")
+            XCTAssertTrue(try titlePixels() != title, "the spoken word is underlined in the title")
+            pause.tap()
+            let resume = app.buttons["resume-listening"]
+            XCTAssertTrue(resume.waitForExistence(timeout: 5))
+            resume.tap()
+            XCTAssertTrue(pause.waitForExistence(timeout: 5))
+            app.buttons["stop-listening"].tap()
+            XCTAssertTrue(listen.waitForExistence(timeout: 5))
+            XCTAssertTrue(try titlePixels() == title, "stopping restores the same text and position")
+            XCTAssertEqual(highlights(app), 1, "playback leaves the saved highlight alone")
+            listen.tap()
+            tapTab(app, "Writing")
+            XCTAssertTrue(app.buttons["doc-On Keeping a Quiet Desk"].waitForExistence(timeout: 5))
+            tapTab(app, "Inbox")
+            XCTAssertTrue(listen.waitForExistence(timeout: 5), "switching tabs stops narration")
+
+            tapTab(app, "Library")
+            row(app, "Walden").tap()
+            XCTAssertTrue(listen.waitForExistence(timeout: 5))
+            listen.tap()
+            XCTAssertTrue(pause.waitForExistence(timeout: 5))
+            shoot("\(name)-book-listening")
+            for control in ["contents", "pause-listening", "stop-listening", "appearance", "highlights"] {
+                XCTAssertTrue(app.buttons[control].isHittable, control)
+            }
+            app.buttons["stop-listening"].tap()
+            app.terminate()
+        }
+    }
+
+    @MainActor private func titlePixels() throws -> Data {
+        let cg = try XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage)
+        let rect = CGRect(x: 0, y: cg.height * 14 / 100, width: cg.width, height: cg.height / 10)
+        let title = try XCTUnwrap(cg.cropping(to: rect))
+        return try XCTUnwrap(UIImage(cgImage: title).pngData())
+    }
+
     /// Switching away from an open reader to another tab and back keeps the text steady in place
     /// on the very first frame with zero flitter or reload.
     @MainActor func testTabSwitchBackToReadingHasNoFlitter() throws {
@@ -844,6 +933,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             "INKLING_DATA_DIR": data,
             "INKLING_FAKE_AI": "1",
             "INKLING_FAKE_DELAY_MS": environment["INKLING_FAKE_DELAY_MS"] ?? "5",
+            "INKLING_SILENT_SPEECH": "1",
             "INKLING_APPEARANCE": appearance,
         ]
         if demo {
@@ -892,6 +982,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         if count == 0 { add(XCTAttachment(string: app.debugDescription)) }
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         sleep(1)
+        // Dismissing the menu can also toggle the reader's bars on iOS 26.
+        showChrome(app)
         return count
     }
 

@@ -284,23 +284,14 @@ final class Account {
 
     func copyAgentsAddress() {
         guard let address = agentsAddress else { return }
-        Self.copy(address)
+        Pasteboard.copy(address)
         copiedAgents = true
     }
 
     func copyNewsletterAddress() {
         guard let address = newsletterAddress else { return }
-        Self.copy(address)
+        Pasteboard.copy(address)
         copiedNewsletter = true
-    }
-
-    private static func copy(_ text: String) {
-        #if os(macOS)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        #else
-        UIPasteboard.general.string = text
-        #endif
     }
 
     // MARK: - Readwise (token goes only to the server, never stored on device)

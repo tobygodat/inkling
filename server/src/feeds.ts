@@ -188,9 +188,14 @@ export async function pollFeeds(env: Env): Promise<{ checked: number; added: num
     const { results: seenRows } = await env.DB.prepare("SELECT item_key FROM feed_seen WHERE feed_id = ?").bind(feed.id).all<{ item_key: string }>();
     const seenKeys = new Set(seenRows.map((r) => r.item_key));
     let queuedForFeed = 0;
+    let complete = true;
 
     for (const item of parsed.items) {
-      if (queuedForFeed >= MAX_ITEMS_PER_FEED) break;
+      if (queuedForFeed >= MAX_ITEMS_PER_FEED) {
+        complete = false;
+        break;
+      }
+
       const itemKey = await sha256Hex(item.guid);
 
       if (seenKeys.has(itemKey)) {
@@ -222,7 +227,11 @@ export async function pollFeeds(env: Env): Promise<{ checked: number; added: num
       if (inlineTextLen >= FULL_CONTENT_CHARS) {
         html = buildInlineArticle(item, feedTitle, inlinePlain);
       } else if (item.link) {
-        if (fetches >= MAX_FETCHES_PER_POLL) break;
+        if (fetches >= MAX_FETCHES_PER_POLL) {
+          complete = false;
+          break;
+        }
+
         fetches++;
         const linked = await fetchLinkedArticle(item, feedTitle);
 
@@ -280,8 +289,10 @@ export async function pollFeeds(env: Env): Promise<{ checked: number; added: num
       added++;
     }
 
+    // A 304 on the next poll would hide items deferred by either limit.
+    const { etag, lastModified } = complete ? fetched : { etag: null, lastModified: null };
     await env.DB.prepare("UPDATE feeds SET title = ?, site_url = ?, etag = ?, last_modified = ?, checked_at = ?, last_error = NULL WHERE id = ?")
-      .bind(parsed.title || feed.title, parsed.siteUrl ?? feed.site_url, fetched.etag, fetched.lastModified, Date.now(), feed.id)
+      .bind(parsed.title || feed.title, parsed.siteUrl ?? feed.site_url, etag, lastModified, Date.now(), feed.id)
       .run();
   }
 

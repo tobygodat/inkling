@@ -1,3 +1,4 @@
+import { applyD1Migrations, reset } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { pollFeeds } from "../src/feeds";
@@ -135,6 +136,7 @@ describe("RSS and Atom feeds", () => {
     const secondPoll = await pollFeeds(env);
     expect(secondPoll).toEqual({ checked: 2, added: 0 });
     expect(seenRequests.some((r) => r.url === "https://shore.example/rss.xml" && r.etag === rssEtag)).toBe(true);
+    expect(await env.DB.prepare("SELECT last_error FROM feeds WHERE id = ?").bind(rss.id).first()).toEqual({ last_error: null });
 
     // Even when the ETag changes with the same items, feed_seen prevents duplicates.
     rssEtag = '"rss-v2"';
@@ -145,5 +147,51 @@ describe("RSS and Atom feeds", () => {
     expect((await call(`/v1/feeds/${rss.id}`, bearer(token, { method: "DELETE" }))).status).toBe(200);
     const afterDelete = await (await call("/v1/feeds", bearer(token))).json<{ feeds: { id: string }[] }>();
     expect(afterDelete.feeds.map((f) => f.id)).toEqual([atom.id]);
+  });
+
+  it.each([
+    { limit: "items", feeds: 1, posts: 11, first: 10 },
+    { limit: "requests", feeds: 2, posts: 10, first: 18 },
+  ])("finishes an unchanged feed after hitting the $limit limit", async ({ limit, feeds, posts, first }) => {
+    await reset();
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+    const urls = Array.from({ length: feeds }, (_, i) => `https://shore.example/${i}.xml`);
+
+    for (const [i, url] of urls.entries()) {
+      await env.DB.prepare("INSERT INTO feeds (id, url, title, added_at, checked_at) VALUES (?, ?, 'Shore', 0, ?)")
+        .bind(String(i), url, i)
+        .run();
+    }
+
+    const etag = '"v1"';
+    const modified = "Tue, 01 Dec 2026 12:00:00 GMT";
+    const conditions: (string | null)[][] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+
+      if (!urls.includes(url)) return new Response(LINKED_ARTICLE, { headers: { "content-type": "text/html" } });
+
+      const headers = new Headers(init?.headers);
+      const validators = [headers.get("if-none-match"), headers.get("if-modified-since")];
+
+      if (url === urls.at(-1)) conditions.push(validators);
+
+      if (validators.includes(etag) || validators.includes(modified)) return new Response(null, { status: 304 });
+
+      const items = Array.from({ length: posts }, (_, i) => {
+        const body = limit === "items" ? `<description>${LONG_BODY}</description>` : `<link>${url}/${i}</link>`;
+
+        return `<item><guid>${url}/${i}</guid><title>Post ${i}</title>${body}</item>`;
+      });
+
+      return new Response(`<rss><channel>${items.join("")}</channel></rss>`, { headers: { etag, "last-modified": modified } });
+    });
+
+    const total = feeds * posts;
+    expect(await pollFeeds(env)).toEqual({ checked: feeds, added: first });
+    expect(await pollFeeds(env)).toEqual({ checked: feeds, added: total - first });
+    expect(await pollFeeds(env)).toEqual({ checked: feeds, added: 0 });
+    expect(conditions).toEqual([[null, null], [null, null], [etag, modified]]);
+    expect(await env.DB.prepare("SELECT COUNT(DISTINCT url) AS n FROM incoming WHERE state = 'waiting'").first()).toEqual({ n: total });
   });
 });

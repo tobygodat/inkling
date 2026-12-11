@@ -291,6 +291,9 @@ fn sync(s: &mut State, method: Method, parts: &[&str], body: &[u8]) -> Response 
         }
         (Method::Post, ["books", id, "highlights"]) => {
             let batch: Vec<HighlightRow> = serde_json::from_value(input["highlights"].clone()).unwrap_or_default();
+            if batch.len() > crate::library::MAX_HIGHLIGHTS_PER_POST {
+                return status(400, json!({ "error": "Too many highlights in one batch." }));
+            }
             let list = s.highlights.entry(id.to_string()).or_default();
             let mut added = 0;
             for h in batch {

@@ -79,16 +79,6 @@ export async function fetchPublicText(
     if (hop === 0 && options.lastModified) headers.set("if-modified-since", options.lastModified);
 
     const response = await fetch(current.toString(), { headers, redirect: "manual" });
-
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get("location");
-
-      if (!location) throw new Refused(502, `The site redirected without a target (${response.status}).`);
-      current = requirePublicUrl(new URL(location, current).toString());
-      await response.body?.cancel();
-      continue;
-    }
-
     const etag = response.headers.get("etag");
     const lastModified = response.headers.get("last-modified");
     const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
@@ -97,6 +87,15 @@ export async function fetchPublicText(
       await response.body?.cancel();
 
       return { url: canonicalUrl(current.toString()), status: 304, contentType, etag, lastModified, text: "", bytes: 0 };
+    }
+
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+
+      if (!location) throw new Refused(502, `The site redirected without a target (${response.status}).`);
+      current = requirePublicUrl(new URL(location, current).toString());
+      await response.body?.cancel();
+      continue;
     }
 
     const declared = Number(response.headers.get("content-length") ?? NaN);

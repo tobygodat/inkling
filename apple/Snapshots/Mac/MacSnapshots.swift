@@ -130,6 +130,54 @@ final class MacSnapshots {
         return own + view.subviews.flatMap { scrollViews(in: $0) }
     }
 
+    @Test func paperSlicesPreserveHighlights() {
+        let paper = palette(.darkAqua)
+        let base = NSMutableAttributedString(string: String(repeating: "read\n", count: 8_800), attributes: [.foregroundColor: paper.ink])
+        let code = NSRange(27_500..<27_600)
+        base.addAttribute(.backgroundColor, value: paper.ground, range: code)
+        let old = palette(.aqua)
+        let storage = NSTextStorage(string: base.string, attributes: [.foregroundColor: old.ink])
+        let marks = [NSRange(21_990..<22_010), NSRange(27_550..<27_610), NSRange(33_990..<34_010)]
+        Layout.paint(storage, base: base, from: [], to: marks, color: old.highlight)
+        func background(_ i: Int) -> NSColor? {
+            storage.attribute(.backgroundColor, at: i, effectiveRange: nil) as? NSColor
+        }
+
+        let highlighted = Layout.highlightIndices(marks)
+        Layout.recolour(storage, to: base, in: NSRange(22_000..<34_000), highlights: (highlighted, paper.highlight))
+        #expect(background(21_999) == old.highlight)
+        #expect(background(22_000) == paper.highlight)
+        #expect(background(27_550) == paper.highlight)
+        #expect(background(27_609) == paper.highlight)
+        #expect(background(27_549) == paper.ground)
+        #expect(background(33_999) == paper.highlight)
+        #expect(background(34_000) == old.highlight)
+        #expect(storage.attribute(.foregroundColor, at: 34_000, effectiveRange: nil) as? NSColor == old.ink)
+        Layout.paint(storage, base: base, from: marks, to: [], color: paper.highlight)
+        #expect(background(27_550) == paper.ground)
+        #expect(background(27_609) == nil)
+
+        let length = 1_000_000
+        let initial = 44_000..<60_000
+        var sweep = PaperSweep(length: length, visible: NSRange(initial))
+        var covered = IndexSet(integersIn: initial)
+        for target in [960_000, 5_000, 600_000, 52_000, 0, length - 1] {
+            let fresh = sweep.approaching(target)
+            #expect(fresh.reduce(0) { $0 + $1.length } <= 20_000)
+            for range in fresh { covered.insert(integersIn: range.location..<NSMaxRange(range)) }
+            #expect(covered.contains(target))
+            #expect(sweep.approaching(target).isEmpty)
+        }
+        while let chunk = sweep.next(around: 600_000) {
+            let range = chunk.location..<NSMaxRange(chunk)
+            #expect(chunk.length > 0 && chunk.length <= 12_000)
+            #expect(!covered.intersects(integersIn: range))
+            covered.insert(integersIn: range)
+        }
+        #expect(sweep.isEmpty)
+        #expect(covered == IndexSet(integersIn: 0..<length))
+    }
+
     @Test func aCancelledQuestionNeverAnswersTheNextOne() async throws {
         let asker = shelf.asker
         let idlers = try #require(shelf.inbox.first { $0.title == "An Apology for Idlers" })
@@ -190,7 +238,9 @@ final class MacSnapshots {
         let start = markdown.index(markdown.startIndex, offsetBy: Int(passage.start))
         let end = markdown.index(markdown.startIndex, offsetBy: Int(passage.end))
         #expect(String(markdown[start..<end]) == words, "the passage is kept as the bytes of its chapter's Markdown")
-        model.scrolled(toCharacter: rendered.chapters[0].location + rendered.chapters[0].length / 2, atEnd: false)
+        let middle = rendered.chapters[0].location + rendered.chapters[0].length / 2
+        model.ready = true
+        model.scrolled(to: .init(character: middle, within: 0), atEnd: false)
         shelf.flushPlaces()
 
         let relaunched = try Shelf(folder: data)
@@ -198,8 +248,57 @@ final class MacSnapshots {
         #expect(abs(item.fraction - 0.5) < 0.01, "the place is kept")
         let again = ReaderModel(item: item, rendered: rendered, shelf: relaunched)
         #expect(again.highlightRanges == [at], "the highlight is drawn where it was made")
-        let middle = rendered.chapters[0].location + rendered.chapters[0].length / 2
         #expect(again.jump.map { abs($0 - middle) <= 1 } == true, "the reader opens at the place, to the character a stored f32 fraction keeps")
+
+        let heading = "A walk 🌲\n"
+        let prose = String(repeating: "We followed the café path along the river. 🌿 ", count: 700)
+        let text = NSAttributedString(string: heading + prose, attributes: [.font: NSFont.systemFont(ofSize: 19)])
+        let pages = Rendered(text: text, chapters: [NSRange(location: 0, length: text.length)], titles: [heading], runs: [])
+        let content = NSTextContentStorage()
+        let layout = NSTextLayoutManager()
+        content.addTextLayoutManager(layout)
+        layout.textContainer = NSTextContainer(size: CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude))
+        content.performEditingTransaction { content.textStorage?.setAttributedString(text) }
+        layout.ensureLayout(for: layout.documentRange)
+        let body = try #require(layout.location(layout.documentRange.location, offsetBy: heading.utf16.count))
+        let paragraph = try #require(layout.textLayoutFragment(for: body))
+        var reader = ReaderModel(item: item, rendered: pages, shelf: relaunched)
+        var current = relaunched
+        for index in [12, 80, 81] {
+            let line = paragraph.textLineFragments[index]
+            let top = paragraph.layoutFragmentFrame.minY + line.typographicBounds.minY
+            var y = top + line.typographicBounds.height / 3
+            for _ in 0..<3 {
+                let anchor = try #require(Layout.anchor(at: y, in: layout))
+                let precise = try #require(Layout.fastTop(of: anchor, in: layout))
+                #expect(abs(precise - y) < 0.01)
+                reader.ready = true
+                reader.scrolled(to: anchor, atEnd: false)
+                current.flushPlaces()
+                current = try Shelf(folder: data)
+                let saved = try #require(current.item(item.id))
+                reader = ReaderModel(item: saved, rendered: pages, shelf: current)
+                let jump = try #require(reader.jump)
+                #expect(jump == heading.utf16.count + line.characterRange.location)
+                y = try #require(Layout.top(of: .init(character: jump, within: reader.jumpWithin), in: layout))
+                #expect(abs(y - top) < 0.5, "relaunches keep the visible line, including the final one-line scroll")
+            }
+        }
+
+        let savedCharacter = try #require(reader.jump)
+        layout.textContainer?.size.width = 500
+        let newTop = try #require(Layout.top(of: .init(character: savedCharacter, within: 0), in: layout))
+        let newLine = try #require(Layout.anchor(at: newTop, in: layout))
+        let nextLine = try #require(Layout.anchor(at: newTop + paragraph.textLineFragments[0].typographicBounds.height, in: layout))
+        #expect(newLine.character < savedCharacter && savedCharacter < nextLine.character)
+        reader.scrolled(to: newLine, atEnd: false)
+        reader.ready = true
+        reader.scrolled(to: newLine, atEnd: false)
+        #expect(current.pendingPlace(for: item.id) == nil, "opening at a new width must not move the saved place backwards")
+        reader.scrolled(to: nextLine, atEnd: true)
+        #expect(current.pendingPlace(for: item.id)?.fraction == 1)
+        let endTop = try #require(Layout.top(of: .init(character: text.length, within: 0), in: layout))
+        #expect(endTop > newTop)
     }
 
     @Test func chaptersAndFootnotes() async throws {
@@ -278,6 +377,36 @@ final class MacSnapshots {
         #expect(pictures.count == 1, "the https picture is fetched and kept; the file: one is left out")
         #expect(book.chapters[0].text.contains("The flats at dawn"))
         await #expect(throws: SaveError.self) { try await added.save(link: "ftp://pages.test/tide") }
+    }
+
+    @Test func findAndQuoteHighlights() async throws {
+        var item = try #require(shelf.books.first { $0.title == "Walden" })
+        let first = Passage(chapter: 0, start: 1, end: 20, words: "The pond at dawn.", made: 1)
+        let words = "We stopped at the café 🌿.\nThe water was still."
+        let second = Passage(chapter: 1, start: 0, end: UInt64(words.utf8.count), words: words, made: 2)
+        shelf.setHighlights(item.id, [first, second])
+        let groups = shelf.allHighlights()
+        #expect(HighlightsView.found(groups, "  CaFe ").first?.passages == [second])
+        #expect(HighlightsView.found(groups, "walden").first?.passages == [first, second])
+        #expect(HighlightsView.found(groups, "  ").first?.passages == [first, second])
+        #expect(HighlightsView.found(groups, "not there").isEmpty)
+        let long = String(repeating: "The path led on.\n", count: 60) + words
+        #expect(HighlightsView.preview(long, "cafe").prefix(50).contains("café"))
+        item.author = "Henry David Thoreau"
+        #expect(HighlightsView.found([(item, [second])], "THOREAU").first?.passages == [second])
+        let body = "> We stopped at the café 🌿.\n>\n> The water was still.\n>\n> — "
+        #expect(HighlightsView.quote(second, from: item) == body + "Henry David Thoreau, *Walden*")
+        item.author = nil
+        item.site = "walden.example"
+        #expect(HighlightsView.found([(item, [second])], "example").first?.passages == [second])
+        #expect(HighlightsView.quote(second, from: item) == body + "walden.example, *Walden*")
+        item.site = nil
+        #expect(HighlightsView.quote(second, from: item) == body + "*Walden*")
+        item.title = "A * B"
+        #expect(HighlightsView.quote(second, from: item) == body + "*A \\* B*")
+        let page = NavigationStack { HighlightsView(query: "cafe") }
+            .environment(shelf).environment(Navigator()).environment(\.palette, palette(.aqua))
+        try await shoot(page, "light-highlight-search", .aqua, size: CGSize(width: 660, height: 460))
     }
 
     @Test func writingLiveMarkdownDocumentsAndInlineReview() async throws {
@@ -642,6 +771,80 @@ final class MacSnapshots {
         #expect(!macShelf.account.readwiseConnected)
         macShelf.account.signOut()
         #expect(!macShelf.account.signedIn)
+    }
+
+    @Test func listeningFollowsThePassage() async throws {
+        let item = try #require(shelf.inbox.first { $0.title == "An Apology for Idlers" })
+        let book = try await shelf.open(item.id)
+        let set = Typesetting(face: "Source Serif 4", size: 21, lineHeight: 1.75, titleSize: 36, palette: palette(.aqua), column: 700)
+        let rendered = Renderer.render(book, set: set, folder: shelf.libraryFolder, byline: nil)
+        let start = (rendered.text.string as NSString).range(of: "the work-house is too good for you")
+        try #require(start.location != NSNotFound)
+        let model = ReaderModel(item: item, rendered: rendered, shelf: shelf, at: .init(character: start.location + 4, within: 0))
+        let voice = model.narration
+        voice.silent = true
+        model.highlight(start)
+        let highlights = model.highlights
+        try #require(highlights.count == 1)
+        model.selection = start
+        model.listen()
+        let first = try #require(voice.current)
+        #expect(first.speechString.hasPrefix("the work-house"))
+        #expect(voice.cue?.location == start.location)
+        #expect(model.selection == start)
+        voice.pause()
+        #expect(voice.state == .paused)
+        voice.resume()
+        #expect(voice.state == .playing)
+        voice.stop()
+        #expect(voice.cue == nil && voice.state == .idle)
+        model.selection = NSRange()
+        model.listen()
+        #expect(voice.current?.speechString.hasPrefix("work-house") == true)
+        voice.finished(first)
+        #expect(voice.cue?.location == start.location + 4, "an earlier completion cannot advance a new session")
+        #expect(model.highlights == highlights)
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            let navigator = Navigator()
+            navigator.section = .inbox
+            navigator.selection = item.id
+            try await shoot(root(navigator), "\(name)-reader-listening", appearance) { window in
+                guard case .reading(let active) = shelf.asker.place else { Issue.record("The article did not open"); return }
+                active.narration.silent = true
+                active.selection = try #require(active.highlightRanges.first)
+                active.listen()
+                try await Task.sleep(for: .milliseconds(400))
+                let view = try #require(Self.scrollViews(in: window.contentView).compactMap { $0.documentView as? NSTextView }.first)
+                let storage = try #require(view.textStorage)
+                let word = try #require(active.narration.cue)
+                let line = try #require(view.subviews.compactMap { $0 as? SpokenCue }.first)
+                #expect(line.frame.width > 10 && view.visibleRect.intersects(line.frame))
+                #expect(storage.attribute(.backgroundColor, at: word.location, effectiveRange: nil) as? NSColor == palette(appearance).highlight)
+                #expect(storage.attribute(.underlineStyle, at: word.location, effectiveRange: nil) == nil)
+                #expect(view.selectedRange().length == 0)
+            }
+        }
+
+        let sample = NSMutableAttributedString(string: "Café 🌊 tide")
+        sample.append(NSAttributedString(attachment: NSTextAttachment()))
+        sample.append(NSAttributedString(string: "Next: Tide", attributes: [.link: Renderer.link(toChapter: 1)]))
+        let long = String(repeating: "word ", count: 400)
+        sample.append(NSAttributedString(string: long))
+        sample.append(NSAttributedString(string: "Done", attributes: [.link: Renderer.done]))
+        voice.start(in: sample, at: 0)
+        let french = try #require(voice.current)
+        #expect(french.speechString == "Café 🌊 tide")
+        voice.speaking((french.speechString as NSString).range(of: "tide"), in: french)
+        #expect(voice.cue == (sample.string as NSString).range(of: "tide"))
+        voice.finished(french)
+        var words: [String] = []
+        while let next = voice.current, words.count < 20 {
+            #expect(next.speechString.utf16.count <= 800)
+            words.append(next.speechString)
+            voice.finished(next)
+        }
+        #expect(words.count > 1 && words.joined(separator: " ").split(separator: " ") == long.split(separator: " "))
+        #expect(voice.state == .idle && voice.cue == nil)
     }
 
     private static func allFiles(under folder: URL) -> [URL] {

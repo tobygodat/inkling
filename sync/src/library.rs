@@ -253,6 +253,9 @@ fn import_incoming(api: &Api, dir: &Path, item: &IncomingItem, bytes: &[u8]) -> 
     Ok(prepared)
 }
 
+// Matches HighlightsBatch in server/src/highlights.ts. Readwise export is a separate step.
+pub(crate) const MAX_HIGHLIGHTS_PER_POST: usize = 500;
+
 fn highlight_key(h: &Highlight) -> (usize, usize, usize, &str) {
     (h.chapter, h.start, h.end, h.words.as_str())
 }
@@ -289,13 +292,13 @@ fn sync_highlights(
         let remote = remote_by_book.get(&entry.id.0).map(Vec::as_slice).unwrap_or(&[]);
 
         if on_server.iter().any(|id| id == &entry.id.0) {
-            let to_upload: Vec<serde_json::Value> = local
-                .iter()
-                .filter(|h| !remote.iter().any(|r| highlight_key(r) == highlight_key(h)))
-                .map(|h| json!({ "chapter": h.chapter, "start": h.start, "end": h.end, "words": h.words, "made": h.made }))
-                .collect();
-            if !to_upload.is_empty() {
-                api.send(Method::Post, &format!("/v1/books/{}/highlights", entry.id.0), Body::Json(json!({ "highlights": to_upload })))?;
+            let mut missing = local.iter().filter(|h| !remote.iter().any(|r| highlight_key(r) == highlight_key(h)));
+            loop {
+                let batch: Vec<_> = missing.by_ref().take(MAX_HIGHLIGHTS_PER_POST).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                api.send(Method::Post, &format!("/v1/books/{}/highlights", entry.id.0), Body::Json(json!({ "highlights": batch })))?;
             }
         }
 
@@ -442,7 +445,7 @@ mod tests {
         Book { id, title: title.into(), author: None, format: Format::Epub, parser: inkling_books::book::PARSER, chapters: vec![Chapter { title: None, text }], source: None }
     }
 
-    fn signed_api(fake: &Fake) -> Api<'_> {
+    fn signed_api(fake: &dyn crate::Transport) -> Api<'_> {
         let begun = crate::account::begin(fake, crate::FAKE_SERVER, "inkling://callback", "test").unwrap();
         let token = begun.finish(fake, &crate::fake_way_back(&begun.url).unwrap()).unwrap().token(fake).unwrap();
         Api::new(fake, crate::FAKE_SERVER, token)
@@ -544,6 +547,54 @@ mod tests {
         assert_eq!(sync(&api, phone.path()).unwrap(), Outcome::default());
         let back = sync(&api, mac.path()).unwrap();
         assert_eq!(back.highlights, vec![(saved.id.clone(), vec![h_mac, h_phone])]);
+    }
+
+    #[test]
+    fn retry_sends_only_the_missing_highlight_batch_then_imports_the_waiting_article() {
+        use crate::{Response, Transport};
+        use std::sync::Mutex;
+
+        struct DropSecondBatch {
+            inner: Fake,
+            sizes: Mutex<Vec<usize>>,
+        }
+
+        impl Transport for DropSecondBatch {
+            fn send(&self, method: Method, url: &str, headers: &[(&str, &str)], body: Option<(&str, &[u8])>) -> Result<Response, Error> {
+                if method == Method::Post && url.ends_with("/highlights") {
+                    let payload: serde_json::Value = serde_json::from_slice(body.unwrap().1).unwrap();
+                    let mut sizes = self.sizes.lock().unwrap();
+                    sizes.push(payload["highlights"].as_array().unwrap().len());
+                    if sizes.len() == 2 {
+                        return Err(Error::Offline);
+                    }
+                }
+                self.inner.send(method, url, headers, body)
+            }
+        }
+
+        let flaky = DropSecondBatch { inner: Fake::memory(), sizes: Mutex::default() };
+        let api = signed_api(&flaky);
+        let words = "The tide came in slowly over the flats, and the birds lifted as it reached them. ".repeat(8);
+        let html = format!("<html><head><title>Tide</title></head><body><article><h1>Tide</h1><p>{words}</p></article></body></html>");
+        flaky.inner.stage_incoming("save", "queue", "https://shore.example/tide", Some("Tide"), html.as_bytes());
+
+        let (mac, phone) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut library = Library::open(mac.path()).unwrap();
+        let mut tides = book("Tides");
+        tides.chapters[0].text = "Sea ".repeat(501);
+        library.insert(&tides).unwrap();
+        let all: Vec<_> = (0..501).map(|i| Highlight { chapter: 0, start: 4 * i, end: 4 * i + 3, words: "Sea".into(), made: i as u64 + 1 }).collect();
+        library.set_highlights(&tides.id, &all).unwrap();
+
+        assert_eq!(sync(&api, mac.path()).unwrap_err(), Error::Offline);
+        assert_eq!(*flaky.sizes.lock().unwrap(), [500, 1]);
+        let retried = sync(&api, mac.path()).unwrap();
+        assert_eq!(retried.imported.len(), 1);
+        assert_eq!(retried.imported[0].title, "Tide");
+        assert_eq!(sync(&api, mac.path()).unwrap(), Outcome::default());
+        assert_eq!(sync(&api, phone.path()).unwrap().highlights, vec![(tides.id, all)]);
+        assert_eq!(*flaky.sizes.lock().unwrap(), [500, 1, 1]);
     }
 
     #[test]
