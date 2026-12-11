@@ -7,6 +7,7 @@ import Observation
 @Observable
 final class ReaderModel {
     let item: Item
+    let narration = Narration()
     private(set) var rendered: Rendered
     /// The item's highlights as the shelf keeps them, shared with every other reader of the item.
     var highlights: [Passage] { shelf.highlights(item.id) }
@@ -138,8 +139,14 @@ final class ReaderModel {
         shelf.removeHighlight(passage, for: item.id)
     }
 
+    func listen() {
+        let start = selection.length > 0 ? selection.location : (anchor?.character ?? jump ?? 0)
+        narration.start(in: rendered.text, at: start)
+    }
+
     func go(to passage: Passage) {
         guard let location = rendered.range(of: passage)?.location else { return }
+        narration.stop()
         motion = .fade
         jump = location
     }
@@ -149,6 +156,7 @@ final class ReaderModel {
     /// Goes to the start of chapter `index`, if the book has one.
     func go(toChapter index: Int, _ motion: Motion) {
         guard rendered.chapters.indices.contains(index) else { return }
+        narration.stop()
         self.motion = motion
         jump = rendered.chapters[index].location
     }

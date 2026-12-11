@@ -151,6 +151,41 @@ struct PaperSweep {
     }
 }
 
+/// A line on this view, independent of the text storage, selection and saved highlights.
+final class SpokenCue: PlatformView {
+    #if os(macOS)
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    #endif
+
+    func show(_ span: NSRange?, on view: ColumnTextView, color: PlatformColor) -> CGRect? {
+        guard let span, let layout = view.textLayoutManager,
+              let start = layout.location(layout.documentRange.location, offsetBy: span.location),
+              let end = layout.location(start, offsetBy: span.length),
+              let range = NSTextRange(location: start, end: end) else {
+            if superview != nil { removeFromSuperview() }
+            return nil
+        }
+        var line: CGRect?
+        layout.enumerateTextSegments(in: range, type: .standard, options: .rangeNotRequired) { _, rect, _, _ in
+            line = rect
+            return false
+        }
+        guard let line else { removeFromSuperview(); return nil }
+        #if os(iOS)
+        let origin = CGPoint(x: view.textContainerInset.left, y: view.textContainerInset.top)
+        isUserInteractionEnabled = false
+        backgroundColor = color
+        #else
+        let origin = view.textContainerOrigin
+        wantsLayer = true
+        layer?.backgroundColor = color.cgColor
+        #endif
+        frame = CGRect(x: line.minX + origin.x, y: line.maxY + origin.y - 2, width: line.width, height: 2)
+        if superview == nil { view.addSubview(self) }
+        return line
+    }
+}
+
 #if os(iOS)
 /// Parks the last two laid-out `ColumnTextView` instances by `rendered.text` identity so
 /// returning to a recently closed book or article reuses its TextKit 2 layout with zero frame hitch.
@@ -299,6 +334,7 @@ struct ReaderText: UIViewRepresentable {
 
     static func dismantleUIView(_ view: ColumnTextView, coordinator: Coordinator) {
         coordinator.cancelPendingRecolour()
+        coordinator.spoken.removeFromSuperview()
         view.forgetGoal()
         view.delegate = nil
         view.detachTap()
@@ -325,6 +361,17 @@ struct ReaderText: UIViewRepresentable {
         if model.rendered.text !== context.coordinator.coloured { context.coordinator.recolour() }
         context.coordinator.repaint()
         view.barsHidden = model.chromeHidden
+        if let line = context.coordinator.spoken.show(model.narration.cue, on: view, color: palette.link),
+           model.narration.follows, isActive, !view.isDragging, !view.isDecelerating {
+            let top = view.contentOffset.y + view.adjustedContentInset.top
+            let height = view.bounds.height - view.adjustedContentInset.top - view.adjustedContentInset.bottom
+            let y = line.minY + view.textContainerInset.top
+            if y < top || y + line.height > top + height - 64 {
+                let target = max(0, y - height / 4) - view.adjustedContentInset.top
+                let bottom = view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom
+                view.contentOffset.y = max(-view.adjustedContentInset.top, min(target, bottom))
+            }
+        }
         if let jump = model.jump {
             let motion = model.motion
             model.jump = nil
@@ -340,6 +387,7 @@ struct ReaderText: UIViewRepresentable {
         /// its paper, so each is taken as it comes.
         var coloured: NSAttributedString
         weak var view: ColumnTextView?
+        let spoken = SpokenCue(frame: .zero)
         private var highlighted: IndexSet?
         private var painted: [NSRange] = [] {
             didSet { highlighted = nil }
@@ -533,6 +581,7 @@ struct ReaderText: UIViewRepresentable {
 
         /// A finger on the text takes it from wherever a jump has got to.
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            model.narration.follows = false
             model.touches += 1
             (scrollView as? ColumnTextView)?.forgetGoal()
             stopDip(restoreAlpha: true)
@@ -953,6 +1002,17 @@ struct ReaderText: NSViewRepresentable {
         if palette != context.coordinator.palette { context.coordinator.repaper(palette) }
         if model.rendered.text !== context.coordinator.coloured { context.coordinator.recolour() }
         context.coordinator.repaint()
+        if let text = context.coordinator.text,
+           let line = context.coordinator.spoken.show(model.narration.cue, on: text, color: palette.link), model.narration.follows {
+            let clip = scroll.contentView
+            let top = clip.bounds.minY + scroll.contentInsets.top
+            let height = clip.bounds.height - scroll.contentInsets.top - scroll.contentInsets.bottom
+            let y = line.minY + text.textContainerOrigin.y
+            if y < top || y + line.height > top + height - 64 {
+                clip.scroll(to: CGPoint(x: 0, y: max(0, y - height / 4) - scroll.contentInsets.top))
+                scroll.reflectScrolledClipView(clip)
+            }
+        }
         if let jump = model.jump {
             let motion = model.motion
             context.coordinator.text?.pending = ReaderModel.Anchor(character: jump, within: 0)
@@ -970,6 +1030,7 @@ struct ReaderText: NSViewRepresentable {
         var coloured: NSAttributedString
         weak var text: ColumnTextView?
         weak var scroll: NSScrollView?
+        let spoken = SpokenCue(frame: .zero)
         private var painted: [NSRange] = []
         private var paintedPassages: [Passage] = []
         private var jumpToken = 0
@@ -1082,6 +1143,7 @@ struct ReaderText: NSViewRepresentable {
 
         /// A scroll by hand hurries a paper still spreading, which shows the text as it was.
         @objc func touched() {
+            model.narration.follows = false
             model.touches += 1
         }
 

@@ -722,6 +722,59 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         XCTAssertTrue(saved.localizedCaseInsensitiveContains("the light held over the river and"), "typed text persisted to bench.md")
     }
 
+    @MainActor func testListenFromHere() throws {
+        guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
+        for name in appearances {
+            appearance = name
+            let app = launch(data: "\(base)/listen-\(name)", demo: true)
+            row(app, "An Apology for Idlers").tap()
+            XCTAssertTrue(app.textViews["reader"].waitForExistence(timeout: 10))
+            let listen = app.buttons["listen"]
+            XCTAssertTrue(listen.waitForExistence(timeout: 5))
+            highlight(app, in: app.textViews["reader"])
+            XCTAssertEqual(highlights(app), 1)
+            let title = try titlePixels()
+            listen.tap()
+            let pause = app.buttons["pause-listening"]
+            XCTAssertTrue(pause.waitForExistence(timeout: 5))
+            shoot("\(name)-reader-listening")
+            XCTAssertTrue(try titlePixels() != title, "the spoken word is underlined in the title")
+            pause.tap()
+            let resume = app.buttons["resume-listening"]
+            XCTAssertTrue(resume.waitForExistence(timeout: 5))
+            resume.tap()
+            XCTAssertTrue(pause.waitForExistence(timeout: 5))
+            app.buttons["stop-listening"].tap()
+            XCTAssertTrue(listen.waitForExistence(timeout: 5))
+            XCTAssertTrue(try titlePixels() == title, "stopping restores the same text and position")
+            XCTAssertEqual(highlights(app), 1, "playback leaves the saved highlight alone")
+            listen.tap()
+            tapTab(app, "Writing")
+            XCTAssertTrue(app.buttons["doc-On Keeping a Quiet Desk"].waitForExistence(timeout: 5))
+            tapTab(app, "Inbox")
+            XCTAssertTrue(listen.waitForExistence(timeout: 5), "switching tabs stops narration")
+
+            tapTab(app, "Library")
+            row(app, "Walden").tap()
+            XCTAssertTrue(listen.waitForExistence(timeout: 5))
+            listen.tap()
+            XCTAssertTrue(pause.waitForExistence(timeout: 5))
+            shoot("\(name)-book-listening")
+            for control in ["contents", "pause-listening", "stop-listening", "appearance", "highlights"] {
+                XCTAssertTrue(app.buttons[control].isHittable, control)
+            }
+            app.buttons["stop-listening"].tap()
+            app.terminate()
+        }
+    }
+
+    @MainActor private func titlePixels() throws -> Data {
+        let cg = try XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage)
+        let rect = CGRect(x: 0, y: cg.height * 14 / 100, width: cg.width, height: cg.height / 10)
+        let title = try XCTUnwrap(cg.cropping(to: rect))
+        return try XCTUnwrap(UIImage(cgImage: title).pngData())
+    }
+
     /// Switching away from an open reader to another tab and back keeps the text steady in place
     /// on the very first frame with zero flitter or reload.
     @MainActor func testTabSwitchBackToReadingHasNoFlitter() throws {
@@ -880,6 +933,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             "INKLING_DATA_DIR": data,
             "INKLING_FAKE_AI": "1",
             "INKLING_FAKE_DELAY_MS": environment["INKLING_FAKE_DELAY_MS"] ?? "5",
+            "INKLING_SILENT_SPEECH": "1",
             "INKLING_APPEARANCE": appearance,
         ]
         if demo {

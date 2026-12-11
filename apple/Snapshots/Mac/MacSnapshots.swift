@@ -773,6 +773,80 @@ final class MacSnapshots {
         #expect(!macShelf.account.signedIn)
     }
 
+    @Test func listeningFollowsThePassage() async throws {
+        let item = try #require(shelf.inbox.first { $0.title == "An Apology for Idlers" })
+        let book = try await shelf.open(item.id)
+        let set = Typesetting(face: "Source Serif 4", size: 21, lineHeight: 1.75, titleSize: 36, palette: palette(.aqua), column: 700)
+        let rendered = Renderer.render(book, set: set, folder: shelf.libraryFolder, byline: nil)
+        let start = (rendered.text.string as NSString).range(of: "the work-house is too good for you")
+        try #require(start.location != NSNotFound)
+        let model = ReaderModel(item: item, rendered: rendered, shelf: shelf, at: .init(character: start.location + 4, within: 0))
+        let voice = model.narration
+        voice.silent = true
+        model.highlight(start)
+        let highlights = model.highlights
+        try #require(highlights.count == 1)
+        model.selection = start
+        model.listen()
+        let first = try #require(voice.current)
+        #expect(first.speechString.hasPrefix("the work-house"))
+        #expect(voice.cue?.location == start.location)
+        #expect(model.selection == start)
+        voice.pause()
+        #expect(voice.state == .paused)
+        voice.resume()
+        #expect(voice.state == .playing)
+        voice.stop()
+        #expect(voice.cue == nil && voice.state == .idle)
+        model.selection = NSRange()
+        model.listen()
+        #expect(voice.current?.speechString.hasPrefix("work-house") == true)
+        voice.finished(first)
+        #expect(voice.cue?.location == start.location + 4, "an earlier completion cannot advance a new session")
+        #expect(model.highlights == highlights)
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            let navigator = Navigator()
+            navigator.section = .inbox
+            navigator.selection = item.id
+            try await shoot(root(navigator), "\(name)-reader-listening", appearance) { window in
+                guard case .reading(let active) = shelf.asker.place else { Issue.record("The article did not open"); return }
+                active.narration.silent = true
+                active.selection = try #require(active.highlightRanges.first)
+                active.listen()
+                try await Task.sleep(for: .milliseconds(400))
+                let view = try #require(Self.scrollViews(in: window.contentView).compactMap { $0.documentView as? NSTextView }.first)
+                let storage = try #require(view.textStorage)
+                let word = try #require(active.narration.cue)
+                let line = try #require(view.subviews.compactMap { $0 as? SpokenCue }.first)
+                #expect(line.frame.width > 10 && view.visibleRect.intersects(line.frame))
+                #expect(storage.attribute(.backgroundColor, at: word.location, effectiveRange: nil) as? NSColor == palette(appearance).highlight)
+                #expect(storage.attribute(.underlineStyle, at: word.location, effectiveRange: nil) == nil)
+                #expect(view.selectedRange().length == 0)
+            }
+        }
+
+        let sample = NSMutableAttributedString(string: "Café 🌊 tide")
+        sample.append(NSAttributedString(attachment: NSTextAttachment()))
+        sample.append(NSAttributedString(string: "Next: Tide", attributes: [.link: Renderer.link(toChapter: 1)]))
+        let long = String(repeating: "word ", count: 400)
+        sample.append(NSAttributedString(string: long))
+        sample.append(NSAttributedString(string: "Done", attributes: [.link: Renderer.done]))
+        voice.start(in: sample, at: 0)
+        let french = try #require(voice.current)
+        #expect(french.speechString == "Café 🌊 tide")
+        voice.speaking((french.speechString as NSString).range(of: "tide"), in: french)
+        #expect(voice.cue == (sample.string as NSString).range(of: "tide"))
+        voice.finished(french)
+        var words: [String] = []
+        while let next = voice.current, words.count < 20 {
+            #expect(next.speechString.utf16.count <= 800)
+            words.append(next.speechString)
+            voice.finished(next)
+        }
+        #expect(words.count > 1 && words.joined(separator: " ").split(separator: " ") == long.split(separator: " "))
+        #expect(voice.state == .idle && voice.cue == nil)
+    }
+
     private static func allFiles(under folder: URL) -> [URL] {
         guard let enumerator = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.isRegularFileKey]) else { return [] }
         return enumerator.compactMap { $0 as? URL }.filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }

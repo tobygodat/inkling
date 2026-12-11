@@ -10,6 +10,7 @@ struct ReaderView: View {
     /// Auto chosen on Night goes straight to the paper it will stay on.
     @Environment(\.appColorScheme) private var appColorScheme
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let item: Item
@@ -158,6 +159,11 @@ struct ReaderView: View {
                     contentsButton.environment(\.palette, chrome?.palette ?? palette)
                 }
             }
+            if let model {
+                ToolbarItemGroup(placement: .topBarLeading) {
+                    playback(model)
+                }
+            }
             ToolbarItemGroup(placement: .primaryAction) {
                 Group {
                     appearanceButton
@@ -179,6 +185,11 @@ struct ReaderView: View {
                                     .frame(height: min(420, 64 + CGFloat(model.chapters) * 44))
                             }
                     }
+                }
+                ToolbarItemGroup(placement: .primaryAction) {
+                    playback(model)
+                        .foregroundStyle(Color(palette.ink))
+                        .environment(\.colorScheme, palette.isDark ? .dark : .light)
                 }
                 ToolbarItem(placement: .primaryAction) {
                     appearanceButton
@@ -267,7 +278,11 @@ struct ReaderView: View {
             }
         }
         #endif
+        .onChange(of: scenePhase) { if scenePhase == .background { model?.narration.stop() } }
+        .onChange(of: isActive) { if !isActive { model?.narration.stop() } }
+        .onChange(of: item.id) { model?.narration.stop() }
         .onDisappear {
+            model?.narration.stop()
             // After the pop's slide, so the list it lands on isn't re-diffed halfway through it.
             Task { [shelf] in
                 try? await Task.sleep(for: .milliseconds(350))
@@ -329,6 +344,26 @@ struct ReaderView: View {
         #else
         ReaderText(model: model, palette: palette, column: column)
         #endif
+    }
+
+    @ViewBuilder private func playback(_ model: ReaderModel) -> some View {
+        let voice = model.narration
+        switch voice.state {
+        case .idle:
+            Button("Listen from here", systemImage: "headphones", action: model.listen)
+                .accessibilityIdentifier("listen")
+                .help("Listen from the selection or the top of the page")
+        case .playing, .paused:
+            let paused = voice.state == .paused
+            Button(paused ? "Resume" : "Pause", systemImage: paused ? "play.fill" : "pause.fill") {
+                if paused { voice.resume() } else { voice.pause() }
+            }
+            .accessibilityIdentifier(paused ? "resume-listening" : "pause-listening")
+            .help(paused ? "Resume" : "Pause")
+            Button("Stop listening", systemImage: "stop.fill", action: voice.stop)
+                .accessibilityIdentifier("stop-listening")
+                .help("Stop listening")
+        }
     }
 
     private var contentsButton: some View {
@@ -462,6 +497,7 @@ struct ReaderView: View {
             }
             guard !Task.isCancelled else { return }
             let old = model
+            old?.narration.stop()
             self.measure = nextMeasure
             let reader = reader(for: rendered, at: old?.item.id == item.id ? old?.anchor : nil)
             let now = Drawn(tone: look.tone, palette: palette)
