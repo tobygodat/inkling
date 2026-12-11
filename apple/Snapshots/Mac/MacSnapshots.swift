@@ -190,7 +190,9 @@ final class MacSnapshots {
         let start = markdown.index(markdown.startIndex, offsetBy: Int(passage.start))
         let end = markdown.index(markdown.startIndex, offsetBy: Int(passage.end))
         #expect(String(markdown[start..<end]) == words, "the passage is kept as the bytes of its chapter's Markdown")
-        model.scrolled(toCharacter: rendered.chapters[0].location + rendered.chapters[0].length / 2, atEnd: false)
+        let middle = rendered.chapters[0].location + rendered.chapters[0].length / 2
+        model.ready = true
+        model.scrolled(to: .init(character: middle, within: 0), atEnd: false)
         shelf.flushPlaces()
 
         let relaunched = try Shelf(folder: data)
@@ -198,8 +200,57 @@ final class MacSnapshots {
         #expect(abs(item.fraction - 0.5) < 0.01, "the place is kept")
         let again = ReaderModel(item: item, rendered: rendered, shelf: relaunched)
         #expect(again.highlightRanges == [at], "the highlight is drawn where it was made")
-        let middle = rendered.chapters[0].location + rendered.chapters[0].length / 2
         #expect(again.jump.map { abs($0 - middle) <= 1 } == true, "the reader opens at the place, to the character a stored f32 fraction keeps")
+
+        let heading = "A walk 🌲\n"
+        let prose = String(repeating: "We followed the café path along the river. 🌿 ", count: 700)
+        let text = NSAttributedString(string: heading + prose, attributes: [.font: NSFont.systemFont(ofSize: 19)])
+        let pages = Rendered(text: text, chapters: [NSRange(location: 0, length: text.length)], titles: [heading], runs: [])
+        let content = NSTextContentStorage()
+        let layout = NSTextLayoutManager()
+        content.addTextLayoutManager(layout)
+        layout.textContainer = NSTextContainer(size: CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude))
+        content.performEditingTransaction { content.textStorage?.setAttributedString(text) }
+        layout.ensureLayout(for: layout.documentRange)
+        let body = try #require(layout.location(layout.documentRange.location, offsetBy: heading.utf16.count))
+        let paragraph = try #require(layout.textLayoutFragment(for: body))
+        var reader = ReaderModel(item: item, rendered: pages, shelf: relaunched)
+        var current = relaunched
+        for index in [12, 80, 81] {
+            let line = paragraph.textLineFragments[index]
+            let top = paragraph.layoutFragmentFrame.minY + line.typographicBounds.minY
+            var y = top + line.typographicBounds.height / 3
+            for _ in 0..<3 {
+                let anchor = try #require(Layout.anchor(at: y, in: layout))
+                let precise = try #require(Layout.fastTop(of: anchor, in: layout))
+                #expect(abs(precise - y) < 0.01)
+                reader.ready = true
+                reader.scrolled(to: anchor, atEnd: false)
+                current.flushPlaces()
+                current = try Shelf(folder: data)
+                let saved = try #require(current.item(item.id))
+                reader = ReaderModel(item: saved, rendered: pages, shelf: current)
+                let jump = try #require(reader.jump)
+                #expect(jump == heading.utf16.count + line.characterRange.location)
+                y = try #require(Layout.top(of: .init(character: jump, within: reader.jumpWithin), in: layout))
+                #expect(abs(y - top) < 0.5, "relaunches keep the visible line, including the final one-line scroll")
+            }
+        }
+
+        let savedCharacter = try #require(reader.jump)
+        layout.textContainer?.size.width = 500
+        let newTop = try #require(Layout.top(of: .init(character: savedCharacter, within: 0), in: layout))
+        let newLine = try #require(Layout.anchor(at: newTop, in: layout))
+        let nextLine = try #require(Layout.anchor(at: newTop + paragraph.textLineFragments[0].typographicBounds.height, in: layout))
+        #expect(newLine.character < savedCharacter && savedCharacter < nextLine.character)
+        reader.scrolled(to: newLine, atEnd: false)
+        reader.ready = true
+        reader.scrolled(to: newLine, atEnd: false)
+        #expect(current.pendingPlace(for: item.id) == nil, "opening at a new width must not move the saved place backwards")
+        reader.scrolled(to: nextLine, atEnd: true)
+        #expect(current.pendingPlace(for: item.id)?.fraction == 1)
+        let endTop = try #require(Layout.top(of: .init(character: text.length, within: 0), in: layout))
+        #expect(endTop > newTop)
     }
 
     @Test func chaptersAndFootnotes() async throws {

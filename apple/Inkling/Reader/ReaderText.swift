@@ -10,9 +10,7 @@ import UIKit
 /// TextKit 2 helpers both text views share: where a character is laid out, and which character
 /// is at a height.
 enum Layout {
-    /// Where the line at `anchor` is laid out: its paragraph's top, plus how far down the paragraph.
-    /// The text is laid out from its start down past it first, so the place is where the text will
-    /// stay, not an estimate of the text before it.
+    /// Lay out the text from its start so estimates above the target can't move it later.
     static func top(of anchor: ReaderModel.Anchor, in layout: NSTextLayoutManager) -> CGFloat? {
         let document = layout.documentRange
         guard let location = layout.location(document.location, offsetBy: max(anchor.character, 0)) else { return nil }
@@ -26,21 +24,27 @@ enum Layout {
     /// Where the line at `anchor` is, for text already laid out from its start down past it: the
     /// fragment is read as it stands, with nothing laid out first.
     static func fastTop(of anchor: ReaderModel.Anchor, in layout: NSTextLayoutManager) -> CGFloat? {
-        guard let location = layout.location(layout.documentRange.location, offsetBy: max(anchor.character, 0)) else { return nil }
-        return layout.textLayoutFragment(for: location).map { Self.line(anchor, in: $0) }
+        let document = layout.documentRange
+        guard let location = layout.location(document.location, offsetBy: max(anchor.character, 0)) else { return nil }
+        if location.compare(document.endLocation) == .orderedSame { return layout.usageBoundsForTextContainer.maxY }
+        guard let fragment = layout.textLayoutFragment(for: location),
+              let line = fragment.textLineFragment(for: location, isUpstreamAffinity: false) else { return nil }
+        let bounds = line.typographicBounds
+        return fragment.layoutFragmentFrame.minY + bounds.minY + anchor.within * bounds.height
     }
 
-    private static func line(_ anchor: ReaderModel.Anchor, in fragment: NSTextLayoutFragment) -> CGFloat {
-        let frame = fragment.layoutFragmentFrame
-        return frame.minY + anchor.within * frame.height
-    }
-
-    /// The line at the height `y`: the paragraph there and how far down it.
     static func anchor(at y: CGFloat, in layout: NSTextLayoutManager) -> ReaderModel.Anchor? {
-        guard let fragment = layout.textLayoutFragment(for: CGPoint(x: 1, y: max(y, 0) + 1)) else { return nil }
-        let frame = fragment.layoutFragmentFrame
-        let character = layout.offset(from: layout.documentRange.location, to: fragment.rangeInElement.location)
-        return ReaderModel.Anchor(character: character, within: min(max((y - frame.minY) / max(frame.height, 1), 0), 1))
+        // Scroll views can round a restored line up to the previous pixel.
+        let sample = max(y, 0) + 0.5
+        guard let fragment = layout.textLayoutFragment(for: CGPoint(x: 1, y: sample)) else { return nil }
+        let top = fragment.layoutFragmentFrame.minY
+        guard let line = fragment.textLineFragment(forVerticalOffset: sample - top, requiresExactMatch: false)
+                ?? fragment.textLineFragments.last else { return nil }
+        let start = layout.offset(from: layout.documentRange.location, to: fragment.rangeInElement.location)
+        let bounds = line.typographicBounds
+        // Keep paragraph spacing in the in-memory offset, too.
+        let within = (max(y, 0) - top - bounds.minY) / max(bounds.height, 1)
+        return ReaderModel.Anchor(character: start + line.characterRange.location, within: within)
     }
 
     /// Lays `range` out again at once. A recolour drops the layout of what it touches, and text above
@@ -514,7 +518,7 @@ struct ReaderText: UIViewRepresentable {
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             view?.placeCap()
-            report()
+            if model.ready { report() }
             let delta = scrollView.contentOffset.y - lastOffsetY
             lastOffsetY = scrollView.contentOffset.y
             let top = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
@@ -641,13 +645,13 @@ struct ReaderText: UIViewRepresentable {
 
         /// Reports the place from the line at the top of the column, below the inset kept above it.
         func report() {
-            guard let view, let layout = view.textLayoutManager, view.pending == nil, view.bounds.width > 0 else { return }
+            guard let view, let layout = view.textLayoutManager, view.pending == nil,
+                  !view.layingOutPlace, view.bounds.width > 0 else { return }
             let y = view.contentOffset.y + view.adjustedContentInset.top
             let atEnd = view.contentOffset.y + view.bounds.height >= view.contentSize.height - 2
             if let anchor = Layout.anchor(at: y, in: layout) {
-                model.anchor = anchor
+                model.scrolled(to: anchor, atEnd: atEnd && view.contentOffset.y > 0)
                 ensureRecoloured(around: anchor.character)
-                model.scrolled(toCharacter: anchor.character, atEnd: atEnd && view.contentOffset.y > 0)
                 if abs(anchor.character - lastPreparedCharacter) >= 1_500 {
                     lastPreparedCharacter = anchor.character
                     model.rendered.preparePictures(around: anchor.character)
@@ -683,6 +687,7 @@ final class ColumnTextView: UITextView {
     /// The text from its start to here is laid out, not estimated.
     private var laidOut = 0
     private var goal: (anchor: ReaderModel.Anchor, then: (CGFloat) -> Void)?
+    var layingOutPlace: Bool { goal != nil }
     private var laying: CADisplayLink?
     /// The reader's tab is hidden, so a place still being laid out waits for it to show. Hidden
     /// rather than active, so the zeroed value `init(usingTextLayoutManager:)` leaves is right.
@@ -983,7 +988,6 @@ struct ReaderText: NSViewRepresentable {
         /// inset above it kept.
         func jump(_ motion: ReaderModel.Motion = .instant) {
             guard let text, let scroll, let anchor = text.pending, text.bounds.width > 0, let layout = text.textLayoutManager else { return }
-            text.pending = nil
             guard let top = Layout.top(of: anchor, in: layout) else { return }
             let needed = layout.usageBoundsForTextContainer.height + text.textContainerInset.height * 2
             if text.frame.height < needed {
@@ -997,11 +1001,13 @@ struct ReaderText: NSViewRepresentable {
             jumpToken += 1
             let token = jumpToken
             let settle: @MainActor () -> Void = { scroll.reflectScrolledClipView(clip) }
+            text.pending = nil
             switch motion {
             case .instant:
                 scroll.alphaValue = 1
                 clip.scroll(to: NSPoint(x: 0, y: y))
                 settle()
+                scrolled()
                 model.ready = true
             case .glide where !still && abs(distance) < clip.bounds.height * 2:
                 NSAnimationContext.runAnimationGroup { context in
@@ -1038,8 +1044,7 @@ struct ReaderText: NSViewRepresentable {
             let y = visible.minY + scroll.contentInsets.top
             let atEnd = visible.maxY >= text.frame.height - 2 && visible.minY > 0
             if let anchor = Layout.anchor(at: y, in: layout) {
-                model.anchor = anchor
-                model.scrolled(toCharacter: anchor.character, atEnd: atEnd)
+                model.scrolled(to: anchor, atEnd: atEnd)
                 model.rendered.preparePictures(around: anchor.character)
             }
         }

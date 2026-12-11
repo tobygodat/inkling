@@ -18,11 +18,11 @@ final class ReaderModel {
     private(set) var placeText: String
     /// Where the text should scroll to once, on opening or when a highlight is chosen.
     var jump: Int?
-    /// How far down its paragraph the line at the top was, when `jump` restores a place exactly.
+    /// How far down the line the page started, when `jump` restores a place exactly.
     var jumpWithin: CGFloat = 0
     /// The line at the top of the column as the reader left it: what a redraw in a new look opens
     /// at, so changing the paper or the size never moves the text.
-    @ObservationIgnored var anchor: Anchor?
+    @ObservationIgnored private(set) var anchor: Anchor?
     #if os(iOS)
     /// Captures the reader page on the GPU for the new paper to spread over.
     @ObservationIgnored var snapshot: (() -> PlatformView?)?
@@ -77,13 +77,16 @@ final class ReaderModel {
     var highlightRanges: [NSRange] { highlights.compactMap(rendered.range(of:)) }
 
     /// The reader's place from the first character on screen; `atEnd` when the text's end shows.
-    func scrolled(toCharacter character: Int, atEnd: Bool) {
-        let chapter = rendered.chapter(at: character)
-        let span = rendered.chapters[chapter]
-        let last = rendered.chapters.count - 1
-        let fraction = atEnd && chapter >= last - 1 ? 1 : min(1, max(0, Double(character - span.location) / Double(max(span.length, 1))))
-        let (chapterNow, fractionNow) = atEnd ? (last, 1.0) : (chapter, fraction)
-        guard chapterNow != self.chapter || abs(fractionNow - self.fraction) > 0.002 else { return }
+    func scrolled(to line: Anchor, atEnd: Bool) {
+        guard anchor != line else { return }
+        anchor = line
+        // At a new width the restored line can start earlier than the saved character.
+        guard ready else { return }
+        let character = line.character
+        let chapterNow = atEnd ? rendered.chapters.count - 1 : rendered.chapter(at: character)
+        let span = rendered.chapters[chapterNow]
+        let fractionNow = atEnd ? 1 : min(1, max(0, Double(character - span.location) / Double(max(span.length, 1))))
+        guard chapterNow != chapter || Float(fractionNow) != Float(fraction) else { return }
         self.chapter = chapterNow
         self.fraction = fractionNow
         let words = Self.formatPlace(item: item, titles: rendered.titles, chapter: chapterNow, fraction: fractionNow)
@@ -108,7 +111,8 @@ final class ReaderModel {
 
     func character(chapter: Int, fraction: Double) -> Int {
         let span = rendered.chapters[chapter]
-        return span.location + Int(Double(span.length) * min(max(fraction, 0), 1))
+        // The stored Float can land just below a line boundary after scaling back to UTF-16.
+        return span.location + Int((Double(span.length) * min(max(fraction, 0), 1)).rounded())
     }
 
     /// The highlight that covers the whole of `selection`, if one does.
@@ -158,8 +162,7 @@ final class ReaderModel {
         case instant, glide, fade
     }
 
-    /// A line of the text: the paragraph it is in, by its first character, and how far down the
-    /// paragraph, as a share of its height so it holds in a new size too.
+    /// The line's first UTF-16 offset and how far down it the page starts in line heights.
     struct Anchor: Equatable {
         var character: Int
         var within: CGFloat
