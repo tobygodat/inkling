@@ -15,6 +15,7 @@ struct PhoneTabDock: View {
     @GestureState private var scrubSlot: TabSlot? = nil
     @State private var lastScrubEnd: ContinuousClock.Instant?
     @State private var hapticCount = 0
+    @State private var settledOneRow = false
     @State private var availableWidth: CGFloat = 0
 
     private static let tabHeight: CGFloat = 44
@@ -48,6 +49,7 @@ struct PhoneTabDock: View {
     }
 
     var body: some View {
+        let hideAsk = scrubSlot != nil && !oneRow
         ZStack(alignment: .bottom) {
             LinearGradient(
                 stops: [
@@ -69,21 +71,32 @@ struct PhoneTabDock: View {
 
             (oneRow ? AnyLayout(HStackLayout(spacing: Self.compactSpacing)) : AnyLayout(VStackLayout(spacing: Self.spacing))) {
                 askPill
+                    .allowsHitTesting(!hideAsk)
+                    .accessibilityHidden(hideAsk)
                 iconTabRow
             }
             .padding(.horizontal, oneRow ? min(16, compactMargin) : 16)
             .padding(.bottom, oneRow ? 2 : Self.bottomPadding)
             .frame(maxWidth: 420)
+            .opacity(settledOneRow == oneRow ? 1 : 0.45)
             .offset(y: shown ? 0 : (reduceMotion ? 0 : Self.reservedHeight + 52))
             .opacity(shown ? 1 : 0)
             .allowsHitTesting(shown)
             .accessibilityHidden(!shown)
         }
+        // A tab tap can also change layout. Suppress the selection spring for that update
+        // so icons never travel through Ask, then fade the controls in at their new positions.
+        .transaction(value: oneRow) { transaction in
+            transaction.animation = nil
+            transaction.disablesAnimations = true
+        }
+        .onChange(of: oneRow) { _, compact in
+            withAnimation(InklingMotion.reduced) { settledOneRow = compact }
+        }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
         .environment(\.palette, effectivePalette)
         .environment(\.colorScheme, effectivePalette.isDark ? .dark : .light)
         .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.bars, value: shown)
-        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: navigator.readingSlots)
         .sensoryFeedback(.selection, trigger: hapticCount)
     }
 
@@ -100,6 +113,7 @@ struct PhoneTabDock: View {
     private var iconTabRow: some View {
         let slots = navigator.tabSlots
         let count = CGFloat(slots.count)
+        let tapAnimation = reduceMotion ? InklingMotion.reduced : InklingMotion.snappy
         // A still scroll view gives the tabs' context menus a UIKit home: UIKit adds the menu's
         // gravity-well anchor to that view, and in the root UIHostingController.view it breaks the
         // hierarchy (iOS 26.5 never lifts the menu). A custom `preview:` there leaves the menu dead.
@@ -108,9 +122,6 @@ struct PhoneTabDock: View {
                 HStack(spacing: 0) {
                     ForEach(slots) { slot in
                         slotButton(for: slot)
-                            .overlay(alignment: oneRow && slot == slots.last ? .bottomTrailing : .bottom) {
-                                if scrubSlot == slot { scrubLabel(for: slot) }
-                            }
                     }
                 }
                 .frame(width: geometry.size.width)
@@ -126,8 +137,8 @@ struct PhoneTabDock: View {
         }
         .frame(width: oneRow ? count * Self.tabHeight : nil, height: Self.tabHeight)
         .frame(maxWidth: oneRow ? nil : count * Self.slotWidth)
-        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: highlightedSlot)
-        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.press, value: scrubSlot != nil)
+        // Track the finger immediately, including reversals. Only taps travel between slots.
+        .animation(scrubSlot == nil ? tapAnimation : nil, value: highlightedSlot)
         .onChange(of: scrubSlot) { oldValue, newValue in
             if let newValue, newValue != (oldValue ?? navigator.activeTabSlot) {
                 hapticCount += 1
@@ -165,9 +176,16 @@ struct PhoneTabDock: View {
             .frame(minHeight: 30)
             .fixedSize()
             .background(Color(effectivePalette.ink), in: Capsule())
-            .matchedGeometryEffect(id: reduceMotion ? slot.id : "label", in: selection, properties: .position)
-            .offset(y: -Self.tabHeight - 12)
-            .transition(reduceMotion ? .opacity : .scale(scale: 0.8).combined(with: .opacity))
+            // A separate opacity change on Ask can arrive a frame late. Paint its
+            // row with the label, reaching both edges even from the outermost tab.
+            .background(alignment: .bottom) {
+                if !oneRow {
+                    Color(effectivePalette.ground)
+                        .frame(width: 2 * availableWidth, height: AskBar.height)
+                }
+            }
+            .offset(y: -Self.tabHeight - Self.spacing)
+            .transition(.identity)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }
@@ -194,20 +212,23 @@ struct PhoneTabDock: View {
             }
             .frame(maxWidth: .infinity)
             .frame(height: Self.tabHeight)
-            .background {
-                if selected {
-                    Capsule()
-                        .fill(Color(effectivePalette.ink).opacity(effectivePalette.isDark ? 0.14 : 0.09))
-                        .frame(maxWidth: 66)
-                        .padding(.horizontal, oneRow ? 0 : 4)
-                        .scaleEffect(scrubSlot != nil && !reduceMotion ? 1.06 : 1)
-                        .matchedGeometryEffect(id: reduceMotion ? "pill-\(slot.id)" : "pill", in: selection)
-                        .transition(reduceMotion ? .opacity : .identity)
-                }
-            }
             .contentShape(Rectangle())
         }
         .buttonStyle(InklingPressStyle(scale: scrubSlot == nil ? 0.94 : 1.0, pressedOpacity: scrubSlot == nil ? 0.86 : 1.0))
+        .background {
+            if selected {
+                Capsule()
+                    .fill(Color(effectivePalette.ink).opacity(effectivePalette.isDark ? 0.14 : 0.09))
+                    .frame(maxWidth: 66)
+                    .padding(.horizontal, oneRow ? 0 : 4)
+                    .scaleEffect(scrubSlot != nil && !reduceMotion ? 1.06 : 1)
+                    .overlay(alignment: oneRow && slot == .section(.profile) ? .bottomTrailing : .bottom) {
+                        if scrubSlot == slot { scrubLabel(for: slot) }
+                    }
+                    .matchedGeometryEffect(id: reduceMotion ? "pill-\(slot.id)" : "pill", in: selection)
+                    .transition(reduceMotion ? .opacity : .identity)
+            }
+        }
         .contentShape(.contextMenuPreview, Capsule())
         .contextMenu {
             quickMenu(for: slot)
