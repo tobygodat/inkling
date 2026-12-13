@@ -299,8 +299,7 @@ struct ReaderView: View {
         }
         .onAppear {
             #if os(iOS)
-            // The dock folds to one row once the push has landed, so its glass never lays out
-            // again under the slide.
+            // Let the push finish before the dock folds to one row.
             Task { [navigator, slot, id = item.id] in
                 try? await Task.sleep(for: .milliseconds(360))
                 if navigator.isReading(id, in: slot) { navigator.setReading(true, for: slot) }

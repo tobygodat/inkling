@@ -832,6 +832,17 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         pinnedTab.tap()
         XCTAssertTrue(app.navigationBars["Highlights"].waitForExistence(timeout: 5), "tapping the pinned icon opens Highlights directly")
         shoot("dark-pinned-tab")
+
+        let library = app.otherElements["tab-bar"].buttons["Library"]
+        let center = CGVector(dx: 0.5, dy: 0.5)
+        let start = pinnedTab.coordinate(withNormalizedOffset: center)
+        let end = library.coordinate(withNormalizedOffset: center)
+        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+        XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 5))
+        end.press(forDuration: 0.05, thenDragTo: start, withVelocity: .slow, thenHoldForDuration: 0.2)
+        XCTAssertTrue(app.navigationBars["Highlights"].waitForExistence(timeout: 5), "scrubbing back selects the pinned shortcut")
+        XCTAssertTrue(pinnedTab.isSelected)
+
         pinnedTab.press(forDuration: 1.0)
         let unpin = app.buttons["Remove from Tab Bar"]
         XCTAssertTrue(unpin.waitForExistence(timeout: 5), "long-pressing a pinned tab offers Remove from Tab Bar")
