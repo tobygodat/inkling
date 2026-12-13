@@ -2,12 +2,18 @@ import InklingCore
 import SwiftUI
 
 /// The Ask bar at rest: + for suggestions and attachments, and a pill that opens the composer.
-/// On iPhone it is the tab bar's bottom accessory; on the Mac it floats at the foot of the page.
+/// On iPhone it sits above or beside the tabs. On the Mac it floats at the foot of the page.
 struct AskBar: View {
     @Environment(Shelf.self) private var shelf
     @Environment(\.palette) private var palette
     /// Beside the tabs the bar says only "Ask" when what it asks about doesn't fit.
     var short = false
+
+    #if os(iOS)
+    static let height: CGFloat = 56
+    static let shortHeight: CGFloat = 46
+    static let minimumWidth: CGFloat = 44 + 4 + 44
+    #endif
 
     var body: some View {
         HStack(spacing: 4) {
@@ -15,19 +21,15 @@ struct AskBar: View {
                 shelf.asker.openAdd()
             } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Color(palette.ink))
                     #if os(iOS)
-                    .frame(width: 30, height: 30)
-                    .background(
-                        Circle()
-                            .fill(palette.isDark ? Color.white.opacity(0.13) : Color(palette.segment).opacity(0.85))
-                    )
-                    .padding(.leading, 8)
-                    .padding(.trailing, 6)
-                    .frame(minWidth: 44, minHeight: 44)
+                    .font(.system(size: short ? 15 : 18, weight: .regular))
+                    .frame(width: short ? 30 : 36, height: short ? 30 : 36)
+                    .background(Color(palette.ink).opacity(0.07), in: Circle())
+                    .frame(width: short ? 44 : Self.height, height: short ? Self.shortHeight : Self.height)
                     .contentShape(Rectangle())
                     #else
+                    .font(.system(size: 15, weight: .semibold))
                     .frame(width: 38, height: 38)
                     .contentShape(Circle())
                     #endif
@@ -50,8 +52,8 @@ struct AskBar: View {
         }
         #if os(macOS)
         .padding(.leading, 4)
-        #endif
         .padding(.trailing, 14)
+        #endif
     }
 }
 
@@ -70,10 +72,11 @@ private struct AskPromptLabel: View {
                 Text(words)
                 if short { Text("Ask") }
             }
-                .font(.inter(short ? 14 : 15, relativeTo: .body))
                 #if os(macOS)
+                .font(.inter(15, relativeTo: .body))
                 .foregroundStyle(Color(palette.ink).opacity(0.78))
                 #else
+                .font(.inter(short ? 14 : 16, relativeTo: .body))
                 .foregroundStyle(Color(palette.muted))
                 #endif
                 .lineLimit(1)
@@ -88,7 +91,12 @@ private struct AskPromptLabel: View {
                     .foregroundStyle(Color(palette.muted).opacity(0.75))
             }
         }
+        #if os(iOS)
+        .padding(.trailing, short ? 8 : 16)
+        .frame(minWidth: 44, maxWidth: .infinity, minHeight: short ? AskBar.shortHeight : AskBar.height)
+        #else
         .frame(maxWidth: .infinity, minHeight: 44)
+        #endif
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(asker.prompt)

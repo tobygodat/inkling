@@ -175,9 +175,8 @@ struct NothingOpen: View {
     }
 }
 #else
-/// Every visited tab, core section or pinned shortcut, kept alive under a custom native Liquid Glass
-/// floating dock (`PhoneTabDock`). Keeping each tab's stack mounted means switching away from an
-/// open book or article and back takes zero frames and never re-mounts or flitters the reader.
+/// Keeps each visited tab's stack alive under `PhoneTabDock` so switching back to an
+/// open book or article doesn't remount the reader.
 struct PhoneRoot: View {
     @Environment(Shelf.self) private var shelf
     @Environment(Navigator.self) private var navigator
