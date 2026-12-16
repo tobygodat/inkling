@@ -15,6 +15,9 @@ import { poll } from "./readwise";
 import { serveSave } from "./save";
 import { serveSync } from "./sync";
 
+/** The daily cron that runs the OAuth store's cleanup; must match `triggers.crons` in wrangler.jsonc. */
+export const PURGE_CRON = "17 9 * * *";
+
 /** Everything a client can be granted. `offline_access` lets a client stay signed in. */
 export const SCOPES = ["library:read", "draft:read", "sync", "offline_access"];
 
@@ -118,10 +121,17 @@ export default {
     }
   },
 
-  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    // The OAuth store's cleanup lists KV keys, and the free plan allows 1,000 lists a day, so it
+    // runs once a day on its own cron; the polls keep the half-hourly one.
+    if (controller.cron === PURGE_CRON) {
+      ctx.waitUntil(servers(env).auth.purgeExpiredData(env).then(() => undefined));
+
+      return;
+    }
+
     ctx.waitUntil(poll(env));
     ctx.waitUntil(pollFeeds(env));
-    ctx.waitUntil(servers(env).auth.purgeExpiredData(env).then(() => undefined));
   },
 
   async email(message: ForwardableEmailMessage, env: Env, ctx: ExecutionContext): Promise<void> {
