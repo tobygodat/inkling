@@ -1,4 +1,5 @@
 import CoreText
+import InklingCore
 import SwiftUI
 
 /// Source Serif 4 for reading and titles, Inter for the interface (DESIGN.md), both bundled.
@@ -56,4 +57,27 @@ extension Font {
         }
         return .custom(name, size: size, relativeTo: style)
     }
+}
+
+/// A saved Look uses Mac units. Both page renderers and the Appearance panel
+/// resolve those units here so the readouts always describe the current device.
+nonisolated struct PageTypography {
+    #if os(iOS)
+    static let onPhone = true
+    #else
+    static let onPhone = false
+    #endif
+
+    let size: CGFloat
+    let lineHeight: CGFloat
+    let titleSize: CGFloat
+
+    init(_ look: Look, isPhone: Bool = PageTypography.onPhone) {
+        size = CGFloat(look.textSize) * (isPhone ? 19.0 / 21.0 : 1)
+        lineHeight = CGFloat(look.lineSpacing) / 100 * (isPhone ? 1.65 / 1.75 : 1)
+        titleSize = (isPhone ? 28 : 36) * CGFloat(look.textSize) / 21
+    }
+
+    var sizeLabel: String { Double(size).formatted(.number.precision(.fractionLength(0...1))) }
+    var lineHeightLabel: String { Double(lineHeight).formatted(.number.precision(.fractionLength(2))) }
 }

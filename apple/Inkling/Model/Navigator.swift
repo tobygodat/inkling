@@ -34,9 +34,14 @@ final class Navigator {
     /// and back restores the exact scheme, harmonized dock palette and bars on frame 0 with zero flitter.
     var schemesBySlot: [TabSlot: ColorScheme] = [:]
     var palettesBySlot: [TabSlot: Palette] = [:]
-    var immersedBySlot: [TabSlot: Bool] = [:]
-    /// Tabs with a reader on top, where the Ask bar and the tabs share one row.
-    var readingSlots: Set<TabSlot> = []
+    /// Absence means no reader. The dock can tell a visible reader from a list
+    /// even on Auto paper, where neither has a palette override.
+    private struct ReaderBars: Equatable {
+        let itemID: String
+        let hidden: Bool
+    }
+    private var barsBySlot: [TabSlot: ReaderBars] = [:]
+    var reading: Bool { barsBySlot[activeTabSlot] != nil }
     /// Kept per tab because a review can finish while its tab is in the background.
     var reviewingBySlot: [TabSlot: Bool] = [:]
     /// The system's Light or Dark, which the window's scheme hides while a reader's paper overrides it.
@@ -45,8 +50,7 @@ final class Navigator {
     #else
     /// The open reader's or writer's paper, so the Ask dock matches it.
     var macDetailPalette: Palette?
-    /// The Ask bar folds to a short pill while the page scrolls on, as the iPhone's does with
-    /// the tab bar, and opens out again on a scroll back.
+    /// The Ask bar folds to a short pill while the page scrolls on and expands on a scroll back.
     var askFolded = false
     #endif
     /// A passage to show once its item's reader opens: a citation the Ask bar was tapped on.
@@ -54,7 +58,7 @@ final class Navigator {
     /// The reader has put its bars away, so the Ask bar goes too.
     var immersed: Bool {
         #if os(iOS)
-        immersedBySlot[activeTabSlot] == true
+        barsBySlot[activeTabSlot]?.hidden == true
         #else
         false
         #endif
@@ -106,6 +110,17 @@ final class Navigator {
         case .section(.profile): profileDepth(of: itemId) != nil
         case .shortcut(let shortcut): path(for: shortcut).contains(itemId)
         default: false
+        }
+    }
+
+    /// Only the frontmost reader can change this tab's tools or Ask context.
+    func isTopReader(_ itemID: String, in slot: TabSlot) -> Bool {
+        switch slot {
+        case .section(.inbox): inboxPath.last == itemID
+        case .section(.library): libraryPath.last == itemID
+        case .section(.profile): profileDepth(of: itemID) == profilePath.count
+        case .shortcut(let shortcut): path(for: shortcut).last == itemID
+        case .section(.writing): false
         }
     }
 
@@ -186,8 +201,7 @@ final class Navigator {
         shortcutPaths[shortcut] = nil
         schemesBySlot[slot] = nil
         palettesBySlot[slot] = nil
-        immersedBySlot[slot] = nil
-        readingSlots.remove(slot)
+        barsBySlot[slot] = nil
     }
 
     private static func loadPinnedShortcuts() -> [PinnedShortcut] {
@@ -201,7 +215,7 @@ final class Navigator {
 
     // MARK: Per-tab paper
 
-    /// The active tab's paper palette when a reader or writer is open, so the floating dock
+    /// The active tab's paper palette when a reader or writer is open, so the dock
     /// harmonizes with Sepia, Sage, Dusk and Night paper.
     var activePalette: Palette? {
         palettesBySlot[activeTabSlot]
@@ -223,19 +237,21 @@ final class Navigator {
         setPaperPalette(palette, for: .section(section))
     }
 
-    func setImmersed(_ hidden: Bool, for slot: TabSlot) {
-        if (immersedBySlot[slot] == true) != hidden { immersedBySlot[slot] = hidden }
+    func showReader(_ itemID: String, in slot: TabSlot, hidden: Bool, scheme: ColorScheme?, palette: Palette?) {
+        guard isTopReader(itemID, in: slot) else { return }
+        let bars = ReaderBars(itemID: itemID, hidden: hidden)
+        if barsBySlot[slot] != bars { barsBySlot[slot] = bars }
+        setReaderScheme(scheme, for: slot)
+        setPaperPalette(palette, for: slot)
     }
 
-    func setImmersed(_ hidden: Bool, for section: Section) {
-        setImmersed(hidden, for: .section(section))
-    }
-
-    var reading: Bool { readingSlots.contains(activeTabSlot) }
-
-    func setReading(_ on: Bool, for slot: TabSlot) {
-        guard readingSlots.contains(slot) != on else { return }
-        if on { readingSlots.insert(slot) } else { readingSlots.remove(slot) }
+    /// SwiftUI can send a departing page's onDisappear after the next
+    /// book has taken over the same tab. Only the owner can clear it.
+    func dismissReader(_ itemID: String, in slot: TabSlot) {
+        guard barsBySlot[slot]?.itemID == itemID, !isReading(itemID, in: slot) else { return }
+        barsBySlot[slot] = nil
+        setReaderScheme(nil, for: slot)
+        setPaperPalette(nil, for: slot)
     }
 
     /// The active tab is in an inline review, so the dock steps aside.

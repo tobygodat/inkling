@@ -257,6 +257,8 @@ struct ReaderText: UIViewRepresentable {
     let column: CGFloat
     /// Whether the reader's tab is the one showing. A hidden one lays out and recolours nothing.
     let isActive: Bool
+    let controls: ReaderControls
+    let compactReader: Bool
 
     func makeCoordinator() -> Coordinator { Coordinator(model: model, palette: palette) }
 
@@ -283,6 +285,7 @@ struct ReaderText: UIViewRepresentable {
             view = fresh
         }
         view.column = column
+        view.footerClearance = PhoneTabDock.readingClearance(compact: compactReader)
         view.backgroundColor = palette.ground
         view.tintColor = palette.link
         view.alpha = 1
@@ -290,8 +293,10 @@ struct ReaderText: UIViewRepresentable {
         view.barsHidden = model.chromeHidden
         view.tabHidden = !isActive
         context.coordinator.isTabActive = isActive
+        context.coordinator.controls = controls
         view.delegate = context.coordinator
         view.attachTap(target: context.coordinator, action: #selector(Coordinator.tapped(_:)), delegate: context.coordinator)
+        view.panGestureRecognizer.addTarget(context.coordinator, action: #selector(Coordinator.panned(_:)))
         context.coordinator.view = view
         ScrollProbe.watch(view)
         if let parked {
@@ -338,6 +343,7 @@ struct ReaderText: UIViewRepresentable {
         view.forgetGoal()
         view.delegate = nil
         view.detachTap()
+        view.panGestureRecognizer.removeTarget(coordinator, action: #selector(Coordinator.panned(_:)))
         view.onLaidOut = nil
         view.pending = nil
         guard coordinator.isFullyRecoloured else { return }
@@ -356,7 +362,9 @@ struct ReaderText: UIViewRepresentable {
     func updateUIView(_ view: ColumnTextView, context: Context) {
         context.coordinator.model = model
         context.coordinator.isTabActive = isActive
+        context.coordinator.controls = controls
         view.tabHidden = !isActive
+        view.footerClearance = PhoneTabDock.readingClearance(compact: compactReader)
         if palette != context.coordinator.palette { context.coordinator.repaper(palette) }
         if model.rendered.text !== context.coordinator.coloured { context.coordinator.recolour() }
         context.coordinator.repaint()
@@ -366,7 +374,8 @@ struct ReaderText: UIViewRepresentable {
             let top = view.contentOffset.y + view.adjustedContentInset.top
             let height = view.bounds.height - view.adjustedContentInset.top - view.adjustedContentInset.bottom
             let y = line.minY + view.textContainerInset.top
-            if y < top || y + line.height > top + height - 64 {
+            let clearance: CGFloat = view.barsHidden ? 16 : view.footerClearance
+            if y < top || y + line.height > top + height - clearance {
                 let target = max(0, y - height / 4) - view.adjustedContentInset.top
                 let bottom = view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom
                 view.contentOffset.y = max(-view.adjustedContentInset.top, min(target, bottom))
@@ -393,8 +402,9 @@ struct ReaderText: UIViewRepresentable {
             didSet { highlighted = nil }
         }
         private var paintedPassages: [Passage] = []
-        private var lastOffsetY: CGFloat = 0
-        private var dragTravel: CGFloat = 0
+        var controls = ReaderControls.automatic
+        private var fingerY: CGFloat?
+        private var intent = ScrollIntent()
         private var lastPreparedCharacter = -10_000
         /// A chapter jump gliding or dipping out and in, until it settles or a finger stops it.
         private var dip: UIViewPropertyAnimator?
@@ -585,49 +595,43 @@ struct ReaderText: UIViewRepresentable {
             model.touches += 1
             (scrollView as? ColumnTextView)?.forgetGoal()
             stopDip(restoreAlpha: true)
-            lastOffsetY = scrollView.contentOffset.y
-            dragTravel = 0
-        }
-
-        /// Bars hiding or showing shift `adjustedContentInset.top`; resync so the inset change
-        /// never looks like the user scrolled the other way.
-        func scrollViewDidChangeAdjustedContentInset(_ scrollView: UIScrollView) {
-            lastOffsetY = scrollView.contentOffset.y
-            dragTravel = 0
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             view?.placeCap()
             if model.ready { report() }
-            let delta = scrollView.contentOffset.y - lastOffsetY
-            lastOffsetY = scrollView.contentOffset.y
-            let top = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
-            if top < 40 && (scrollView.isTracking || scrollView.isDecelerating) {
-                dragTravel = 0
-                show(true)
+        }
+
+        /// Follow the scroll view's own gesture. Scroll callbacks can arrive
+        /// late or stop altogether when the page reaches an edge.
+        @objc func panned(_ pan: UIPanGestureRecognizer) {
+            guard let view, controls == .automatic, isTabActive,
+                  pan.numberOfTouches == 1, pan.state == .began || pan.state == .changed,
+                  view.contentSize.height + view.adjustedContentInset.top
+                    + view.adjustedContentInset.bottom > view.bounds.height else {
+                fingerY = nil
                 return
             }
-            // Only accumulate travel while the finger is driving the scroll so bottom rubber-band
-            // bounce-back never flips the bars back open.
-            guard scrollView.isTracking else { return }
-            if (delta > 0 && dragTravel < 0) || (delta < 0 && dragTravel > 0) {
-                dragTravel = 0
+            let y = pan.location(in: view.window).y
+            if pan.state == .began {
+                // Include movement already delivered with the first event.
+                // Then use positions, since UIKit can reset the translation.
+                fingerY = y - pan.translation(in: view.window).y
+                intent = ScrollIntent()
             }
-            dragTravel += delta
-            // Far enough that a thumb settling on the page never takes the bars away or back.
-            if dragTravel < -28 {
-                dragTravel = 0
-                show(true)
-            } else if dragTravel > 28 {
-                dragTravel = 0
-                show(false)
-            }
+            let previous = fingerY
+            fingerY = y
+            guard let previous else { return }
+            let top = view.contentOffset.y + view.adjustedContentInset.top
+            if top <= 0 && !model.chromeHidden { return }
+            let hidden = intent.hidden(after: previous - y, currently: model.chromeHidden)
+            if hidden != model.chromeHidden { show(!hidden) }
         }
 
         /// A tap on the text, with nothing selected, brings the bars back or puts them away. A tap
         /// on "Next: …" only follows it.
         @objc func tapped(_ tap: UITapGestureRecognizer) {
-            guard let view, view.selectedRange.length == 0 else { return }
+            guard controls != .visible, let view, view.selectedRange.length == 0 else { return }
             if let position = view.closestPosition(to: tap.location(in: view)) {
                 let at = view.offset(from: view.beginningOfDocument, to: position)
                 let storage = view.textStorage
@@ -714,7 +718,9 @@ struct ReaderText: UIViewRepresentable {
             model.selection = textView.selectedRange
         }
 
-        func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+        func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            other !== view?.panGestureRecognizer
+        }
 
         /// The bars go on a spring, so reading back halfway turns them round from where they are.
         /// Reduce Motion puts them away and back without sliding.
@@ -762,6 +768,10 @@ struct ReaderText: UIViewRepresentable {
 /// A text view that keeps its text in a centred column no wider than the look's page width.
 final class ColumnTextView: UITextView {
     var column: CGFloat = 700
+    /// Keep this stable through immersion so hiding the bars never moves the last line.
+    var footerClearance: CGFloat = 0 {
+        didSet { if footerClearance != oldValue { setNeedsLayout() } }
+    }
     var pending: ReaderModel.Anchor?
     var onLaidOut: (() -> Void)?
     /// The text from its start to here is laid out, not estimated.
@@ -785,6 +795,8 @@ final class ColumnTextView: UITextView {
     func attachTap(target: Any, action: Selector, delegate: any UIGestureRecognizerDelegate) {
         detachTap()
         let tap = UITapGestureRecognizer(target: target, action: action)
+        // A short scroll, even a pull against the top, is never a page tap.
+        tap.require(toFail: panGestureRecognizer)
         tap.delegate = delegate
         addGestureRecognizer(tap)
         chromeTap = tap
@@ -813,8 +825,8 @@ final class ColumnTextView: UITextView {
     }
 
     override func layoutSubviews() {
-        let side = max(24, ((bounds.width - column) / 2).rounded())
-        let inset = UIEdgeInsets(top: 28, left: side, bottom: 140, right: side)
+        let side = max(CGFloat(ReaderMargin.narrow.rawValue), ((bounds.width - column) / 2).rounded())
+        let inset = UIEdgeInsets(top: 28, left: side, bottom: footerClearance + 12, right: side)
         if textContainerInset != inset { textContainerInset = inset }
         // The text fills the screen under the bars and keeps the most room they have asked for, so
         // the bars going away as the reader reads on never move the text.

@@ -20,10 +20,14 @@ struct ReaderView: View {
     @State private var failed: String?
     @State private var choosing = false
     @State private var listing = false
-    /// The reader's width on iPhone, which a picture is fitted to. It starts at the window's, so a
-    /// page the cache holds goes on screen in the push's first frame.
     #if os(iOS)
-    @State private var width: CGFloat = ReaderView.initialPhoneWidth
+    @AppStorage("inkling.readerControls") private var controls = ReaderControls.automatic
+    @AppStorage("inkling.readerMargin") private var margin = ReaderMargin.standard
+    @AppStorage("inkling.readerProgress") private var showsProgress = true
+    @AppStorage("inkling.compactReader") private var compactReader = true
+    @State private var screenWidth: CGFloat = ReaderView.initialPhoneWidth
+    /// The cache, pictures and text all use the same available column width.
+    private var width: CGFloat { screenWidth - 2 * CGFloat(margin.rawValue) }
     #else
     @State private var width: CGFloat = 0
     /// How tall the Ask bar's dock is under the reader, which the foot's fade runs down behind.
@@ -68,8 +72,7 @@ struct ReaderView: View {
     init(item: Item, shelf: Shelf, scheme: ColorScheme, scale: CGFloat, slot: TabSlot) {
         self.item = item
         self.slot = slot
-        let width = Self.initialPhoneWidth
-        _width = State(initialValue: width)
+        let width = self.width
         let look = shelf.look
         let palette = Self.palette(look.tone, shelf: shelf, scheme: scheme)
         if width > 0,
@@ -107,7 +110,7 @@ struct ReaderView: View {
         .overlay(alignment: .top) { TopFade(ground: Color(palette.ground)) }
         #if os(iOS)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
-            width = $0
+            screenWidth = $0
             if $0 > 0 { Self.lastPhoneWidth = $0 }
         }
         #else
@@ -116,7 +119,11 @@ struct ReaderView: View {
         #endif
         .overlay { Loading(model: model, failed: failed != nil, palette: palette) }
         .overlay(alignment: .top) {
+            #if os(iOS)
+            if showsProgress, let model { ProgressLine(model: model, palette: palette) }
+            #else
             if let model { ProgressLine(model: model, palette: palette) }
+            #endif
         }
         .overlay {
             if let spread {
@@ -154,7 +161,8 @@ struct ReaderView: View {
                     contentsButton.environment(\.palette, chrome?.palette ?? palette)
                 }
             }
-            if let model {
+            // Pause, resume and stop stay one tap away during narration.
+            if let model, !compactReader || model.narration.state != .idle {
                 ToolbarItemGroup(placement: .topBarLeading) {
                     playback(model)
                 }
@@ -162,7 +170,10 @@ struct ReaderView: View {
             ToolbarItemGroup(placement: .primaryAction) {
                 Group {
                     appearanceButton
-                    if let model { Highlights(model: model) }
+                    if let model {
+                        if compactReader { readingTools(model) }
+                        else { Highlights(model: model) }
+                    }
                 }
                 .environment(\.palette, chrome?.palette ?? palette)
             }
@@ -216,7 +227,7 @@ struct ReaderView: View {
         .sheet(isPresented: $choosing) {
             // The tab's controller already carries the paper's Light or Dark, so the sheet takes it
             // from there and a change of paper never re-traits the sheet on the wash's first frame.
-            Self.appearanceSheet(palette: palette, pinsScheme: false) {
+            Self.appearanceSheet(palette: palette, height: Self.appearanceHeight, pinsScheme: false) {
                 AppearancePanel(choseTone: { washFrom = ($0, $1) })
             }
         }
@@ -269,21 +280,17 @@ struct ReaderView: View {
         .onChange(of: spread == nil) {
             if spread == nil { showPaperInChrome() }
         }
-        .onChange(of: model?.chromeHidden) {
-            navigator.setImmersed(model?.chromeHidden == true, for: slot)
+        .onChange(of: controls, initial: true) {
+            if controls == .visible { model?.chromeHidden = false }
         }
+        .onChange(of: model?.chromeHidden) { updateReaderBars() }
         .onChange(of: navigator.activeTabSlot) {
             guard navigator.isActiveSlot(slot), let model else { return }
             claimAsk(model)
             showPassage()
         }
         .onDisappear {
-            if !navigator.isReading(item.id, in: slot) {
-                navigator.setReaderScheme(nil, for: slot)
-                navigator.setPaperPalette(nil, for: slot)
-                navigator.setImmersed(false, for: slot)
-                navigator.setReading(false, for: slot)
-            }
+            navigator.dismissReader(item.id, in: slot)
         }
         #endif
         .onChange(of: scenePhase) { if scenePhase == .background { model?.narration.stop() } }
@@ -298,24 +305,13 @@ struct ReaderView: View {
             }
         }
         .onAppear {
-            #if os(iOS)
-            // Let the push finish before the dock folds to one row.
-            Task { [navigator, slot, id = item.id] in
-                try? await Task.sleep(for: .milliseconds(360))
-                if navigator.isReading(id, in: slot) { navigator.setReading(true, for: slot) }
-            }
-            #endif
             let shown = model ?? seed(look: look, palette: wanted)
+            #if os(iOS)
+            updateReaderBars()
+            #endif
             guard let shown else { return }
             if shown.done == nil { wire(shown) }
             claimAsk(shown)
-            #if os(iOS)
-            let tone = drawn?.tone ?? look.tone
-            let paper = drawn?.palette ?? wanted
-            navigator.setReaderScheme(Self.scheme(of: tone, palette: paper), for: slot)
-            navigator.setPaperPalette(Self.paperOverride(of: tone, palette: paper), for: slot)
-            navigator.setImmersed(shown.chromeHidden, for: slot)
-            #endif
         }
         .onChange(of: navigator.passage?.passage) { showPassage() }
         #if os(macOS)
@@ -325,11 +321,17 @@ struct ReaderView: View {
 
     #if os(iOS)
     private func showPaperInChrome() {
-        let tone = drawn?.tone ?? shelf.look.tone
-        let paper = drawn?.palette ?? Self.palette(shelf.look.tone, shelf: shelf, scheme: appColorScheme)
         if chrome != drawn { chrome = drawn }
-        navigator.setReaderScheme(Self.scheme(of: tone, palette: paper), for: slot)
-        navigator.setPaperPalette(Self.paperOverride(of: tone, palette: paper), for: slot)
+        updateReaderBars()
+    }
+
+    private func updateReaderBars() {
+        let current = chrome ?? drawn
+        let tone = current?.tone ?? shelf.look.tone
+        let paper = current?.palette ?? Self.palette(tone, shelf: shelf, scheme: appColorScheme)
+        navigator.showReader(item.id, in: slot, hidden: model?.chromeHidden == true,
+                             scheme: Self.scheme(of: tone, palette: paper),
+                             palette: Self.paperOverride(of: tone, palette: paper))
     }
     #endif
 
@@ -347,11 +349,36 @@ struct ReaderView: View {
 
     private func text(_ model: ReaderModel, palette: Palette, column: CGFloat, isActive: Bool) -> ReaderText {
         #if os(iOS)
-        ReaderText(model: model, palette: palette, column: column, isActive: isActive)
+        // While a new layout is prepared, leave the visible text on its old measure.
+        ReaderText(model: model, palette: palette, column: min(column, measure?.width ?? width),
+                   isActive: isActive, controls: controls, compactReader: compactReader)
         #else
         ReaderText(model: model, palette: palette, column: column)
         #endif
     }
+
+    #if os(iOS)
+    private func readingTools(_ model: ReaderModel) -> some View {
+        Menu {
+            if model.narration.state == .idle { playback(model) }
+            Highlights(model: model)
+            Divider()
+            Button("Ask about this page", systemImage: "text.bubble") {
+                shelf.asker.openComposer()
+            }
+            .accessibilityLabel(shelf.asker.prompt)
+            .accessibilityIdentifier("ask-bar")
+            Button("Add to question", systemImage: "plus") {
+                shelf.asker.openAdd()
+            }
+            .accessibilityIdentifier("ask-add")
+        } label: {
+            Label("Reading tools", systemImage: "ellipsis")
+        }
+        .menuOrder(.fixed)
+        .accessibilityIdentifier("reading-tools")
+    }
+    #endif
 
     @ViewBuilder private func playback(_ model: ReaderModel) -> some View {
         let voice = model.narration
@@ -409,6 +436,10 @@ struct ReaderView: View {
     }
 
     private func load(setting: Setting, look: Look, palette: Palette, active: Bool) async {
+        // A margin change can arrive while rendering off-main. Store this result
+        // only against the width it was made for, even if a new task has started.
+        let nextMeasure = setting.measure
+        let width = nextMeasure.width
         #if os(iOS)
         guard width > 0 else { return }
         #endif
@@ -424,7 +455,6 @@ struct ReaderView: View {
             return
         }
         let washes = !behind
-        let nextMeasure = measure(of: look)
 
         // Only the paper (or tone mapping to the same paper) changed on a page already drawn:
         // keep the existing model and swap colours in place, with nothing parsed or laid out again.
@@ -440,7 +470,7 @@ struct ReaderView: View {
             if let cached = shelf.cachedRendered(itemId: item.id, width: width, look: look, palette: palette, scale: displayScale) {
                 recoloured = cached
             } else {
-                guard let fresh = try? await recolour(old.rendered, from: before.palette, to: palette, look: look) else { return }
+                guard let fresh = try? await recolour(old.rendered, from: before.palette, to: palette, look: look, width: width) else { return }
                 recoloured = fresh
             }
             guard !Task.isCancelled else { return }
@@ -465,7 +495,7 @@ struct ReaderView: View {
                 }
             } else if let base = shelf.cachedRenderedLayout(itemId: item.id, width: width, look: look, scale: displayScale) {
                 // Laid out already in another paper: only its colours change, off the main actor.
-                rendered = try await recolour(base.rendered, from: base.palette, to: palette, look: look)
+                rendered = try await recolour(base.rendered, from: base.palette, to: palette, look: look, width: width)
                 if opened?.id != item.id {
                     opened = shelf.readerCache.book(for: item.id)
                 }
@@ -478,21 +508,16 @@ struct ReaderView: View {
                     opened = book
                 }
                 #if os(macOS)
-                let scale: CGFloat = 1
-                let lineScale: CGFloat = 1
                 let column = CGFloat(look.pageWidth)
-                let title: CGFloat = 36
                 #else
-                let scale: CGFloat = 19 / 21
-                let lineScale: CGFloat = 1.65 / 1.75
-                let column = min(CGFloat(look.pageWidth), width - 48)
-                let title: CGFloat = 28
+                let column = min(CGFloat(look.pageWidth), width)
                 #endif
+                let type = PageTypography(look)
                 let set = Typesetting(
                     face: look.face,
-                    size: CGFloat(look.textSize) * scale,
-                    lineHeight: CGFloat(look.lineSpacing) / 100 * lineScale,
-                    titleSize: title * CGFloat(look.textSize) / 21,
+                    size: type.size,
+                    lineHeight: type.lineHeight,
+                    titleSize: type.titleSize,
                     palette: palette,
                     column: column,
                     scale: displayScale
@@ -530,7 +555,7 @@ struct ReaderView: View {
     }
 
     /// The text as laid out, in a new paper, recoloured off the main actor and kept for next time.
-    private func recolour(_ source: Rendered, from old: Palette, to new: Palette, look: Look) async throws -> Rendered {
+    private func recolour(_ source: Rendered, from old: Palette, to new: Palette, look: Look, width: CGFloat) async throws -> Rendered {
         let recoloured = try await Shelf.offMain { source.recoloured(from: old, to: new) }
         shelf.storeRendered(recoloured, itemId: item.id, width: width, look: look, palette: new, scale: displayScale)
         return recoloured
@@ -580,7 +605,7 @@ struct ReaderView: View {
     /// Gives the Ask bar this reader's place, on iPhone only while its tab is the one showing.
     private func claimAsk(_ reader: ReaderModel) {
         #if os(iOS)
-        guard navigator.isActiveSlot(slot) else { return }
+        guard navigator.isActiveSlot(slot), navigator.isTopReader(item.id, in: slot) else { return }
         #endif
         shelf.asker.place = .reading(reader)
     }
@@ -662,18 +687,18 @@ struct ReaderView: View {
     /// Appearance's sheet, the reader's and the writer's: on the paper, leaving the page live above
     /// it, and scrolling once a large Dynamic Type size outgrows its height. `pinsScheme` gives it
     /// the paper's Light or Dark where the tab it comes from doesn't already have it.
-    static func appearanceSheet<Content: View>(palette: Palette, pinsScheme: Bool = true, @ViewBuilder content: () -> Content) -> some View {
+    static func appearanceSheet<Content: View>(palette: Palette, height: CGFloat = 318, pinsScheme: Bool = true, @ViewBuilder content: () -> Content) -> some View {
         ScrollView { content() }
             .scrollBounceBehavior(.basedOnSize)
             .environment(\.palette, palette)
             .preferredColorScheme(pinsScheme ? (palette.isDark ? .dark : .light) : nil)
-            .presentationDetents([.height(appearanceHeight), .large])
+            .presentationDetents([.height(height), .large])
             .presentationBackground(sheetBackground(palette))
             .presentationDragIndicator(.visible)
-            .presentationBackgroundInteraction(.enabled(upThrough: .height(appearanceHeight)))
+            .presentationBackgroundInteraction(.enabled(upThrough: .height(height)))
     }
 
-    static let appearanceHeight: CGFloat = 318
+    static let appearanceHeight: CGFloat = 364
     #endif
 
     /// Reading's look: Light and Dark follow the system's appearance; a paper tone is its own.
@@ -695,11 +720,13 @@ private struct Place: View {
 
     var body: some View {
         let text = model.placeText
-        // A chapter title too long for the bar gives way to how far through alone.
+        // Leave room for playback without truncating the time or a chapter title.
         ViewThatFits(in: .horizontal) {
             Text(text)
             if let percent = text.components(separatedBy: " · ").last, percent != text {
-                Text(percent)
+                Text(percent).minimumScaleFactor(0.8)
+            } else if text.hasSuffix(" min left") {
+                Text(text.dropLast(" left".count)).minimumScaleFactor(0.8)
             }
         }
         .contentTransition(reduceMotion ? .identity : .numericText())

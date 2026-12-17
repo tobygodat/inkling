@@ -111,6 +111,18 @@ enum TabSlot: Hashable, Identifiable {
         }
     }
 
+    /// Short names fit even when both shortcut slots are occupied. VoiceOver,
+    /// the large content viewer and drag previews use the full destination title.
+    var caption: String {
+        switch self {
+        case .shortcut(.highlights): "Marks"
+        case .shortcut(.appearance): "Display"
+        case .shortcut(.provider): "AI"
+        case .shortcut(.account): "Account"
+        default: title
+        }
+    }
+
     var symbol: String {
         switch self {
         case .section(let section): section.symbol

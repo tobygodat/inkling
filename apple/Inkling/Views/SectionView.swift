@@ -288,6 +288,59 @@ private struct SearchPromptStyle: UIViewRepresentable {
 struct FilterPicker: View {
     @Binding var filter: InboxFilter
 
+    #if os(iOS)
+    @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var selection
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                ForEach(InboxFilter.allCases) { option in
+                    if option != .all { Spacer(minLength: 8) }
+                    let selected = filter == option
+                    Button {
+                        filter = option
+                    } label: {
+                        Text(option.title)
+                            .font(.inter(14, weight: .semibold, relativeTo: .subheadline))
+                            .foregroundStyle(Color(selected ? palette.ink : palette.muted))
+                            .fixedSize()
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(.rect)
+                            .overlay(alignment: .bottom) {
+                                if selected {
+                                    Capsule()
+                                        .fill(Color(palette.ink))
+                                        .frame(width: 34, height: 2.5)
+                                        .matchedGeometryEffect(id: reduceMotion ? option : .all, in: selection)
+                                        .transition(reduceMotion ? .opacity : .identity)
+                                }
+                            }
+                    }
+                    .buttonStyle(InklingPressStyle())
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .background(alignment: .bottom) { Color(palette.hairline).frame(height: 0.5) }
+            .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: filter)
+            // A single labelled menu keeps the full names available at large type sizes.
+            Menu {
+                Picker("Filter", selection: $filter) {
+                    ForEach(InboxFilter.allCases) { Text($0.title).tag($0) }
+                }
+            } label: {
+                Label(filter.title, systemImage: "line.3.horizontal.decrease")
+                    .font(.inter(15, weight: .medium, relativeTo: .body))
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(.rect)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("inbox-filter")
+        .sensoryFeedback(.selection, trigger: filter)
+    }
+    #else
     var body: some View {
         InklingSegmentedControl(
             selection: $filter,
@@ -297,6 +350,7 @@ struct FilterPicker: View {
         )
         .accessibilityIdentifier("inbox-filter")
     }
+    #endif
 }
 
 /// Save Link in the Inbox, Add Book in the Library.

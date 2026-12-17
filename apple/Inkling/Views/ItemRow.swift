@@ -16,10 +16,17 @@ struct ItemRow: View {
 
     var body: some View {
         let compact = shelf.density == .compact
+        #if os(iOS)
+        let titleSize: CGFloat = compact ? 18 : 20
+        let rowPadding: CGFloat = compact ? 13 : 16
+        #else
+        let titleSize: CGFloat = compact ? 16.5 : 18
+        let rowPadding: CGFloat = compact ? 10 : 14
+        #endif
         HStack(alignment: compact ? .center : .top, spacing: 14) {
             VStack(alignment: .leading, spacing: 0) {
                 Text(item.title)
-                    .font(.serif(compact ? 16.5 : 18, weight: .semibold, relativeTo: .headline))
+                    .font(.serif(titleSize, weight: .semibold, relativeTo: .headline))
                     .foregroundStyle(Color(palette.ink))
                     .lineLimit(compact ? 1 : 2)
                     .multilineTextAlignment(.leading)
@@ -54,7 +61,7 @@ struct ItemRow: View {
                 compact: compact
             )
         }
-        .padding(.vertical, compact ? 10 : 14)
+        .padding(.vertical, rowPadding)
         .contentShape(.rect)
         .accessibilityElement(children: .combine)
     }
@@ -81,7 +88,13 @@ struct ItemRow: View {
         let parts: [String]
         switch item.kind {
         case .article:
+            #if os(iOS)
+            let time = item.progress > 0.005 && !item.isFinished
+                ? item.remainingTime(at: Double(item.progress)) : item.readingLength
+            parts = [source, time].compactMap(\.self)
+            #else
             parts = [source, item.readingLength].compactMap(\.self)
+            #endif
         case .epub:
             parts = [source, item.readingLength ?? "Book"].compactMap(\.self)
         case .pdf:

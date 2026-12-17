@@ -192,7 +192,7 @@ struct PhoneRoot: View {
                 navigator: navigator,
                 active: navigator.activeTabSlot,
                 scheme: navigator.readerScheme,
-                appScheme: Appearance.forced ?? appearance.scheme,
+                appScheme: shelf.homeScheme ?? Appearance.forced ?? appearance.scheme,
                 slots: navigator.tabSlots
             )
             .ignoresSafeArea()
@@ -209,9 +209,13 @@ struct PhoneRoot: View {
     }
 
     private var addSheet: some View {
-        AskAddSheet()
+        let paper = navigator.activePalette ?? palette
+        return AskAddSheet()
+            .environment(\.palette, paper)
+            .preferredColorScheme(paper.isDark ? .dark : .light)
+            .tint(Color(paper.ink))
             .presentationDetents([.height(shelf.asker.suggestions.isEmpty ? 186 : (shelf.asker.selected != nil ? 316 : 264))])
-            .presentationBackground(Color(palette.ground))
+            .presentationBackground(Color(paper.ground))
     }
 
     private var providerSheet: some View {
@@ -285,7 +289,7 @@ private struct TabSlotView: View {
         let palette = shelf.chromePalette(scheme)
         stack
             .environment(\.palette, palette)
-            .tint(Color(palette.ink))
+            .tint(Color(navigator.palettesBySlot[slot]?.ink ?? palette.ink))
     }
 
     @ViewBuilder private var stack: some View {

@@ -1,18 +1,13 @@
 import InklingCore
 import SwiftUI
 
-/// The Ask bar at rest: + for suggestions and attachments, and a pill that opens the composer.
-/// On iPhone it sits above or beside the tabs. On the Mac it floats at the foot of the page.
+/// The contextual prompt above the phone tabs or at the foot of the Mac window.
 struct AskBar: View {
     @Environment(Shelf.self) private var shelf
     @Environment(\.palette) private var palette
-    /// Beside the tabs the bar says only "Ask" when what it asks about doesn't fit.
-    var short = false
 
     #if os(iOS)
-    static let height: CGFloat = 56
-    static let shortHeight: CGFloat = 46
-    static let minimumWidth: CGFloat = 44 + 4 + 44
+    static let height: CGFloat = 48
     #endif
 
     var body: some View {
@@ -23,10 +18,10 @@ struct AskBar: View {
                 Image(systemName: "plus")
                     .foregroundStyle(Color(palette.ink))
                     #if os(iOS)
-                    .font(.system(size: short ? 15 : 18, weight: .regular))
-                    .frame(width: short ? 30 : 36, height: short ? 30 : 36)
+                    .font(.system(size: 16, weight: .regular))
+                    .frame(width: 30, height: 30)
                     .background(Color(palette.ink).opacity(0.07), in: Circle())
-                    .frame(width: short ? 44 : Self.height, height: short ? Self.shortHeight : Self.height)
+                    .frame(width: 44, height: Self.height)
                     .contentShape(Rectangle())
                     #else
                     .font(.system(size: 15, weight: .semibold))
@@ -41,7 +36,7 @@ struct AskBar: View {
             Button {
                 shelf.asker.openComposer()
             } label: {
-                AskPromptLabel(short: short)
+                AskPromptLabel()
             }
             #if os(iOS)
             .buttonStyle(.plain)
@@ -62,21 +57,19 @@ struct AskBar: View {
 private struct AskPromptLabel: View {
     @Environment(Shelf.self) private var shelf
     @Environment(\.palette) private var palette
-    let short: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let asker = shelf.asker
         let words = asker.busy ? "Answering…" : asker.prompt
         HStack(spacing: 8) {
-            ViewThatFits(in: .horizontal) {
-                Text(words)
-                if short { Text("Ask") }
-            }
-                #if os(macOS)
+            Text(words)
                 .font(.inter(15, relativeTo: .body))
+                #if os(macOS)
                 .foregroundStyle(Color(palette.ink).opacity(0.78))
                 #else
-                .font(.inter(short ? 14 : 16, relativeTo: .body))
+                .contentTransition(.opacity)
+                .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.quick, value: words)
                 .foregroundStyle(Color(palette.muted))
                 #endif
                 .lineLimit(1)
@@ -90,10 +83,18 @@ private struct AskPromptLabel: View {
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(Color(palette.muted).opacity(0.75))
             }
+            #if os(iOS)
+            if !asker.busy && asker.turns.isEmpty {
+                Image(systemName: "arrow.up.right")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(Color(palette.muted))
+            }
+            #endif
         }
         #if os(iOS)
-        .padding(.trailing, short ? 8 : 16)
-        .frame(minWidth: 44, maxWidth: .infinity, minHeight: short ? AskBar.shortHeight : AskBar.height)
+        .padding(.trailing, 12)
+        .frame(minWidth: 44, maxWidth: .infinity)
+        .frame(height: AskBar.height)
         #else
         .frame(maxWidth: .infinity, minHeight: 44)
         #endif
@@ -711,12 +712,14 @@ struct MacAskDock: View {
     @Environment(Navigator.self) private var navigator
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var still
-    /// Where each scrolled view was last, to tell a scroll on from a scroll back. Not observed,
-    /// so scrolling redraws nothing until the bar folds or opens.
-    @State private var offsets = Offsets()
+    /// Only a live gesture can fold Ask. Reflow, restoration and other
+    /// programmatic bounds changes leave it alone.
+    @State private var scroll = LiveScroll()
 
-    private final class Offsets {
-        var y: [ObjectIdentifier: CGFloat] = [:]
+    private final class LiveScroll {
+        weak var view: NSScrollView?
+        var y: CGFloat = 0
+        var intent = ScrollIntent()
     }
 
     /// DESIGN.md's one motion: 200 ms on a quick ease-out, growing from the bar it came from.
@@ -764,18 +767,22 @@ struct MacAskDock: View {
         }
         .frame(maxWidth: 620)
         .animation(still ? InklingMotion.reduced : InklingMotion.snappy, value: navigator.askFolded)
-        .onReceive(NotificationCenter.default.publisher(for: NSView.boundsDidChangeNotification)) { note in
-            guard let clip = note.object as? NSClipView, let page = clip.documentView, page.isFlipped,
-                  page.frame.height > clip.bounds.height else { return }
-            let id = ObjectIdentifier(clip), y = clip.bounds.origin.y
-            defer { offsets.y[id] = y }
+        .onReceive(NotificationCenter.default.publisher(for: NSScrollView.willStartLiveScrollNotification)) { note in
+            guard let view = note.object as? NSScrollView else { return }
+            scroll.view = view
+            scroll.y = max(0, view.contentView.bounds.minY)
+            scroll.intent = ScrollIntent()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSScrollView.didLiveScrollNotification)) { note in
+            guard let view = note.object as? NSScrollView, view === scroll.view,
+                  let page = view.documentView, page.isFlipped,
+                  page.frame.height > view.contentView.bounds.height else { return }
+            let y = max(0, view.contentView.bounds.minY)
+            defer { scroll.y = y }
+            guard !asker.composing, !asker.adding else { return }
             if case .reading(let reader) = asker.place, !reader.ready { return }
-            if y <= 0 {
-                if navigator.askFolded { navigator.askFolded = false }
-                return
-            }
-            guard let last = offsets.y[id], abs(y - last) > 2, !asker.composing, !asker.adding else { return }
-            if navigator.askFolded != (y > last) { navigator.askFolded = y > last }
+            let folded = y > 0 && scroll.intent.hidden(after: y - scroll.y, currently: navigator.askFolded)
+            if navigator.askFolded != folded { navigator.askFolded = folded }
         }
         .padding(.horizontal, 24)
         .padding(.bottom, 16)
@@ -880,6 +887,7 @@ struct PhoneAskDock: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { availableHeight = $0 }
         .environment(\.palette, effectivePalette)
         .environment(\.colorScheme, effectivePalette.isDark ? .dark : .light)
+        .tint(Color(effectivePalette.ink))
         .animation(still ? InklingMotion.reduced : InklingMotion.snappy, value: asker.composing)
     }
 }

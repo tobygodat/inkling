@@ -30,15 +30,12 @@ nonisolated struct WritingStyle: Equatable {
     let column: CGFloat
 
     static func make(look: Look, palette: Palette, column: CGFloat, isPhone: Bool) -> WritingStyle {
-        let scale: CGFloat = isPhone ? 19.0 / 21.0 : 1.0
-        let lineScale: CGFloat = isPhone ? 1.65 / 1.75 : 1.0
-        let baseTitle: CGFloat = isPhone ? 28.0 : 36.0
-        let size = CGFloat(look.textSize) * scale
+        let type = PageTypography(look, isPhone: isPhone)
         return WritingStyle(
             face: look.face,
-            size: size,
-            lineHeight: CGFloat(look.lineSpacing) / 100.0 * lineScale,
-            titleSize: baseTitle * CGFloat(look.textSize) / 21.0,
+            size: type.size,
+            lineHeight: type.lineHeight,
+            titleSize: type.titleSize,
             palette: palette,
             column: column
         )

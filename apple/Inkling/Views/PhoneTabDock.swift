@@ -3,239 +3,254 @@ import InklingCore
 import SwiftUI
 import UIKit
 
-/// Ask above a row of unlabeled tabs. Dragging reveals the destination above the
-/// selection until the finger lifts. In a reader both controls share a single row.
+/// The tabs stay anchored at the foot of the paper. Compact reading moves
+/// Ask into the reader's menu without changing a single tab's hit area.
 struct PhoneTabDock: View {
     @Environment(Shelf.self) private var shelf
     @Environment(Navigator.self) private var navigator
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
-    @Namespace private var selection
-    @GestureState private var scrubSlot: TabSlot? = nil
+    @AppStorage("inkling.tabLabels") private var labels = true
+    @AppStorage("inkling.tabHaptics") private var haptics = true
+    @AppStorage("inkling.compactReader") private var compactReader = true
+    @GestureState private var dragging = false
+    @State private var scrub = TabScrub()
+    @State private var previewSlot: TabSlot?
+    var preview = false
     @State private var lastScrubEnd: ContinuousClock.Instant?
-    @State private var hapticCount = 0
-    @State private var settledOneRow = false
-    @State private var availableWidth: CGFloat = 0
+    @State private var taps: [TabSlot: Int] = [:]
+    @State private var dragTick = 0
 
-    private static let tabHeight: CGFloat = 44
-    private static let slotWidth: CGFloat = 78
-    private static let spacing: CGFloat = 10
-    private static let compactSpacing: CGFloat = 8
-    private static let bottomPadding: CGFloat = 8
-    static let reservedHeight = AskBar.height + spacing + tabHeight + bottomPadding
-
-    /// With both shortcuts pinned, give up the margins before shrinking any touch target.
-    private var compactMargin: CGFloat {
-        let tabs = CGFloat(navigator.tabSlots.count) * Self.tabHeight
-        return (availableWidth - tabs - Self.compactSpacing - AskBar.minimumWidth) / 2
+    private static let tabHeight: CGFloat = 56
+    private static let bottomPadding: CGFloat = 4
+    private static let fadeHeight: CGFloat = 24
+    static let reservedHeight = AskBar.height + tabHeight + bottomPadding
+    static func readingClearance(compact: Bool) -> CGFloat {
+        reservedHeight + fadeHeight - (compact ? AskBar.height : 0)
     }
 
-    private var oneRow: Bool { navigator.reading && compactMargin >= 4 }
-
-    private var effectivePalette: Palette {
-        navigator.activePalette ?? palette
-    }
+    private var effectivePalette: Palette { preview ? palette : (navigator.activePalette ?? palette) }
+    private var reading: Bool { !preview && navigator.reading }
+    private var compact: Bool { reading && compactReader }
 
     private var shown: Bool {
-        !navigator.immersed
+        if preview { return true }
+        return !navigator.immersed
             && !shelf.asker.composing
             && !navigator.reviewing
             && !navigator.editingText
     }
 
-    private var highlightedSlot: TabSlot {
-        scrubSlot ?? navigator.activeTabSlot
+    private var active: TabSlot {
+        if preview, let previewSlot, navigator.tabSlots.contains(previewSlot) { return previewSlot }
+        return navigator.activeTabSlot
     }
+
+    private var highlightedSlot: TabSlot { scrub.slot ?? active }
+    private var scrubbing: Bool { scrub.slot != nil }
 
     var body: some View {
-        let hideAsk = scrubSlot != nil && !oneRow
-        ZStack(alignment: .bottom) {
-            LinearGradient(
-                stops: [
-                    .init(color: Color(effectivePalette.ground).opacity(0), location: 0.0),
-                    .init(color: Color(effectivePalette.ground).opacity(0.4), location: 0.12),
-                    .init(color: Color(effectivePalette.ground).opacity(0.85), location: 0.22),
-                    .init(color: Color(effectivePalette.ground), location: 0.30),
-                    .init(color: Color(effectivePalette.ground), location: 1.0),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            // Inside the frame, so the fade runs on to the screen's edge under the home indicator.
-            .ignoresSafeArea(edges: .bottom)
-            .frame(height: (oneRow ? AskBar.shortHeight + 2 : Self.reservedHeight) + 48)
-            .opacity(shown ? 1 : 0)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-
-            (oneRow ? AnyLayout(HStackLayout(spacing: Self.compactSpacing)) : AnyLayout(VStackLayout(spacing: Self.spacing))) {
-                askPill
-                    .allowsHitTesting(!hideAsk)
-                    .accessibilityHidden(hideAsk)
-                iconTabRow
+        let ground = Color(effectivePalette.ground)
+        VStack(spacing: 0) {
+            Group {
+                if preview {
+                    Text("Tap or slide to preview")
+                        .font(.inter(13, weight: .medium, relativeTo: .footnote))
+                        .foregroundStyle(Color(effectivePalette.muted))
+                        .frame(height: AskBar.height)
+                } else if !compact {
+                    AskBar().padding(.horizontal, 12)
+                }
             }
-            .padding(.horizontal, oneRow ? min(16, compactMargin) : 16)
-            .padding(.bottom, oneRow ? 2 : Self.bottomPadding)
-            .frame(maxWidth: 420)
-            .opacity(settledOneRow == oneRow ? 1 : 0.45)
-            .offset(y: shown ? 0 : (reduceMotion ? 0 : Self.reservedHeight + 52))
-            .opacity(shown ? 1 : 0)
-            .allowsHitTesting(shown)
-            .accessibilityHidden(!shown)
+            .opacity(scrubbing ? 0 : 1)
+            .animation(.easeOut(duration: 0.1), value: scrubbing)
+            .allowsHitTesting(!scrubbing)
+            .accessibilityHidden(scrubbing)
+            iconTabRow
         }
-        // A tab tap can also change layout. Suppress the selection spring for that update
-        // so icons never travel through Ask, then fade the controls in at their new positions.
-        .transaction(value: oneRow) { transaction in
-            transaction.animation = nil
-            transaction.disablesAnimations = true
-        }
-        .onChange(of: oneRow) { _, compact in
-            withAnimation(InklingMotion.reduced) { settledOneRow = compact }
-        }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
-        .environment(\.palette, effectivePalette)
-        .environment(\.colorScheme, effectivePalette.isDark ? .dark : .light)
-        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.bars, value: shown)
-        .sensoryFeedback(.selection, trigger: hapticCount)
-    }
-
-    private var askPill: some View {
-        AskBar(short: oneRow)
-            .background(effectivePalette.isDark ? Color.black.opacity(0.32) : Color(effectivePalette.surface), in: Capsule())
-            .overlay {
-                Capsule()
-                    .strokeBorder(Color(effectivePalette.ink).opacity(effectivePalette.isDark ? 0.38 : 0.24), lineWidth: 1)
+        .frame(maxWidth: 480)
+        .padding(.bottom, Self.bottomPadding)
+        .frame(maxWidth: .infinity)
+        .background {
+            if !preview {
+                ground.ignoresSafeArea(edges: .bottom)
+                    .overlay(alignment: .top) { fade }
                     .allowsHitTesting(false)
             }
+        }
+        .environment(\.palette, effectivePalette)
+        .environment(\.colorScheme, effectivePalette.isDark ? .dark : .light)
+        .offset(y: shown || reduceMotion || reading ? 0 : 28)
+        .opacity(shown ? 1 : 0)
+        .allowsHitTesting(shown)
+        .accessibilityHidden(!shown)
+        .animation(reduceMotion || reading ? InklingMotion.reduced : InklingMotion.bars, value: shown)
+        .onChange(of: dragging) { _, inFlight in
+            // UIKit can cancel a touch without sending onEnded.
+            if !inFlight { scrub = TabScrub() }
+        }
+        .sensoryFeedback(.impact(weight: .light, intensity: 0.65), trigger: taps) { _, _ in haptics }
+        .sensoryFeedback(.selection, trigger: dragTick) { _, _ in haptics }
+    }
+
+    private var fade: some View {
+        let ground = Color(effectivePalette.ground)
+        return LinearGradient(
+            colors: [ground.opacity(0), ground.opacity(0.25), ground.opacity(0.82), ground],
+            startPoint: .top, endPoint: .bottom
+        )
+        .frame(height: Self.fadeHeight)
+        .offset(y: -Self.fadeHeight)
     }
 
     private var iconTabRow: some View {
         let slots = navigator.tabSlots
-        let count = CGFloat(slots.count)
-        let tapAnimation = reduceMotion ? InklingMotion.reduced : InklingMotion.snappy
-        // A still scroll view gives the tabs' context menus a UIKit home: UIKit adds the menu's
-        // gravity-well anchor to that view, and in the root UIHostingController.view it breaks the
-        // hierarchy (iOS 26.5 never lifts the menu). A custom `preview:` there leaves the menu dead.
+        // Keep the still scroll view as the UIKit host for long-press context menus.
         return GeometryReader { geometry in
+            let width = geometry.size.width
+            let cell = width / CGFloat(slots.count)
             ScrollView(.horizontal) {
                 HStack(spacing: 0) {
-                    ForEach(slots) { slot in
-                        slotButton(for: slot)
+                    ForEach(Array(slots.enumerated()), id: \.element.id) { index, slot in
+                        let lift = scrub.proximity(to: index, count: slots.count, cell: cell)
+                        slotButton(for: slot, width: cell, proximity: lift)
                     }
                 }
-                .frame(width: geometry.size.width)
+                .frame(width: width)
                 .accessibilityElement(children: .contain)
                 .accessibilityAddTraits(.isTabBar)
-                .accessibilityLabel("Tab Bar")
-                .accessibilityIdentifier("tab-bar")
+                .accessibilityLabel(preview ? "Tab Bar Preview" : "Tab Bar")
+                .accessibilityIdentifier(preview ? "tab-bar-preview" : "tab-bar")
             }
             .scrollDisabled(true)
             .scrollClipDisabled()
             .scrollIndicators(.hidden)
-            .simultaneousGesture(scrubGesture(slots: slots, width: geometry.size.width))
-        }
-        .frame(width: oneRow ? count * Self.tabHeight : nil, height: Self.tabHeight)
-        .frame(maxWidth: oneRow ? nil : count * Self.slotWidth)
-        // Track the finger immediately, including reversals. Only taps travel between slots.
-        .animation(scrubSlot == nil ? tapAnimation : nil, value: highlightedSlot)
-        .onChange(of: scrubSlot) { oldValue, newValue in
-            if let newValue, newValue != (oldValue ?? navigator.activeTabSlot) {
-                hapticCount += 1
+            .simultaneousGesture(scrubGesture(slots: slots, width: width))
+            .overlay(alignment: .top) {
+                selectionTrack(slots: slots, width: width, cell: cell)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
         }
+        .frame(height: Self.tabHeight)
+        .padding(.horizontal, preview ? 0 : 12)
+    }
+
+    /// The rule follows a drag continuously. On release it settles over the
+    /// destination. The label stays centred on the slot, inset at either edge.
+    private func selectionTrack(slots: [TabSlot], width: CGFloat, cell: CGFloat) -> some View {
+        let index = slots.firstIndex(of: highlightedSlot) ?? 0
+        let center = (CGFloat(index) + 0.5) * cell
+        let x = min(width - cell / 2, max(cell / 2, scrubbing ? scrub.x : center))
+        let labelWidth = max(0, min(2 * center, 2 * (width - center)))
+        let direction: CGFloat = layoutDirection == .rightToLeft ? -1 : 1
+        return ZStack(alignment: .leading) {
+            Rectangle().fill(Color(effectivePalette.hairline)).frame(height: 0.5)
+            if !reduceMotion {
+                selectionMark(cell: cell)
+                    .offset(x: direction * (x - cell / 2))
+                    .animation(!scrubbing ? InklingMotion.snappy : nil, value: x)
+            }
+        }
+        .frame(height: 0)
+        .overlay(alignment: .bottomLeading) {
+            ZStack(alignment: .leading) {
+                if let slot = scrub.slot {
+                    Text(slot.title)
+                        .font(.inter(14, weight: .semibold, relativeTo: .footnote))
+                        .dynamicTypeSize(...DynamicTypeSize.xLarge)
+                        .foregroundStyle(Color(effectivePalette.ink))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(width: labelWidth, height: AskBar.height)
+                        .offset(x: direction * (center - labelWidth / 2))
+                        .id(slot)
+                        .transition(.opacity)
+                }
+            }
+            .frame(width: width, height: AskBar.height, alignment: .leading)
+            .background {
+                // Over the page, fade the paper and caption together. The dock
+                // never grows, so a drag cannot change its coordinate space.
+                if compact {
+                    Color(effectivePalette.ground)
+                        .overlay(alignment: .top) { fade }
+                        .opacity(scrubbing ? 1 : 0)
+                }
+            }
+            .animation(.easeOut(duration: 0.1), value: scrub.slot)
+        }
+    }
+
+    /// A stronger ink stroke and a faint wash that dissolves into the paper.
+    /// The cell-sized frame keeps its centre still as the stroke stretches.
+    private func selectionMark(cell: CGFloat) -> some View {
+        let ink = Color(effectivePalette.ink)
+        let radius = max(1, min(41, cell / 2))
+        return Capsule()
+            .fill(ink)
+            .frame(width: min(cell * 0.75, scrubbing ? 50 : 44), height: 3)
+            .frame(width: cell)
+            .overlay(alignment: .top) {
+                RadialGradient(colors: [ink.opacity(reading ? 0.06 : 0.12), ink.opacity(0)],
+                               center: .top, startRadius: 0, endRadius: radius)
+                    .frame(height: radius)
+            }
+            .animation(reduceMotion ? nil : InklingMotion.press, value: scrubbing)
     }
 
     private func scrubGesture(slots: [TabSlot], width: CGFloat) -> some Gesture {
-        func target(_ value: DragGesture.Value) -> TabSlot? {
-            guard abs(value.translation.width) > abs(value.translation.height) * 1.15,
-                  width > 0, !slots.isEmpty else { return nil }
-            let x = layoutDirection == .rightToLeft ? width - value.location.x : value.location.x
-            let index = Int(x / width * CGFloat(slots.count))
-            return slots[min(max(index, 0), slots.count - 1)]
+        func track(_ value: DragGesture.Value) {
+            let previous = scrub.slot ?? active
+            scrub.update(translation: value.translation, location: value.location.x,
+                         width: width, rtl: layoutDirection == .rightToLeft, slots: slots)
+            // Include a last crossing reported only on lift. Returning to the
+            // active slot on cancellation never generates an extra tick.
+            if let slot = scrub.slot, slot != previous { dragTick += 1 }
         }
 
         return DragGesture(minimumDistance: 10)
-            .updating($scrubSlot) { value, state, _ in
-                state = target(value)
-            }
+            .updating($dragging) { _, state, _ in state = true }
+            .onChanged { value in track(value) }
             .onEnded { value in
-                guard let slot = target(value) else { return }
+                track(value)
                 lastScrubEnd = ContinuousClock.continuous.now
-                commitScrub(slot)
+                let destination = scrub.slot
+                scrub = TabScrub()
+                if let destination, destination != active { switchTo(destination) }
             }
     }
 
-    private func scrubLabel(for slot: TabSlot) -> some View {
-        Text(slot.title)
-            .font(.inter(13, weight: .semibold, relativeTo: .footnote))
-            .dynamicTypeSize(...DynamicTypeSize.xLarge)
-            .lineLimit(1)
-            .foregroundStyle(Color(effectivePalette.ground))
-            .padding(.horizontal, 12)
-            .frame(minHeight: 30)
-            .fixedSize()
-            .background(Color(effectivePalette.ink), in: Capsule())
-            // A separate opacity change on Ask can arrive a frame late. Paint its
-            // row with the label, reaching both edges even from the outermost tab.
-            .background(alignment: .bottom) {
-                if !oneRow {
-                    Color(effectivePalette.ground)
-                        .frame(width: 2 * availableWidth, height: AskBar.height)
-                }
-            }
-            .offset(y: -Self.tabHeight - Self.spacing)
-            .transition(.identity)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-    }
-
-    private func slotButton(for slot: TabSlot) -> some View {
+    private func slotButton(for slot: TabSlot, width: CGFloat, proximity: CGFloat?) -> some View {
         let selected = highlightedSlot == slot
-        let isActive = navigator.activeTabSlot == slot
-        let activeWeight: Font.Weight = slot.activeSymbol == slot.symbol ? .semibold : .medium
-        return Button {
-            guard scrubSlot == nil else { return }
+        let isActive = active == slot
+        let activate = {
+            guard !dragging else { return }
             commitTap(slot)
-        } label: {
-            ZStack(alignment: .topTrailing) {
-                Image(systemName: selected ? slot.activeSymbol : slot.symbol)
-                    .font(.system(size: slot == .section(.library) ? 17 : 18, weight: selected ? activeWeight : .regular))
-                    .symbolRenderingMode(.monochrome)
-                    .foregroundStyle(Color(selected ? effectivePalette.ink : effectivePalette.muted))
-                if slot == .section(.profile) && shelf.account.syncStopped {
-                    Circle()
-                        .fill(Color(effectivePalette.ink))
-                        .frame(width: 6, height: 6)
-                        .offset(x: 6, y: -3)
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: Self.tabHeight)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(InklingPressStyle(scale: scrubSlot == nil ? 0.94 : 1.0, pressedOpacity: scrubSlot == nil ? 0.86 : 1.0))
-        .background {
-            if selected {
-                Capsule()
-                    .fill(Color(effectivePalette.ink).opacity(effectivePalette.isDark ? 0.14 : 0.09))
-                    .frame(maxWidth: 66)
-                    .padding(.horizontal, oneRow ? 0 : 4)
-                    .scaleEffect(scrubSlot != nil && !reduceMotion ? 1.06 : 1)
-                    .overlay(alignment: oneRow && slot == .section(.profile) ? .bottomTrailing : .bottom) {
-                        if scrubSlot == slot { scrubLabel(for: slot) }
+        return Button(action: activate) {
+            PhoneTabLabel(slot: slot, selected: selected, labels: labels,
+                          proximity: proximity, taps: taps[slot, default: 0])
+                .frame(width: width, height: Self.tabHeight)
+                .contentShape(Rectangle())
+                .overlay(alignment: .top) {
+                    if reduceMotion && selected {
+                        selectionMark(cell: width).transition(.opacity)
                     }
-                    .matchedGeometryEffect(id: reduceMotion ? "pill-\(slot.id)" : "pill", in: selection)
-                    .transition(reduceMotion ? .opacity : .identity)
-            }
+                }
+                .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.press, value: selected)
         }
-        .contentShape(.contextMenuPreview, Capsule())
-        .contextMenu {
-            quickMenu(for: slot)
+        .buttonStyle(InklingPressStyle(scale: 1, pressedOpacity: scrubbing ? 1 : 0.78))
+        // In a tab bar iOS promotes the animated image and adaptive caption
+        // to separate buttons. Give the entire slot one native button instead.
+        .accessibilityRepresentation {
+            Button(slot.title, action: activate)
+                .accessibilityIdentifier((preview ? "preview-" : "") + accessibilityId(for: slot))
+                .accessibilityAddTraits(isActive ? .isSelected : [])
         }
-        .accessibilityLabel(slot.title)
-        .accessibilityIdentifier(accessibilityId(for: slot))
-        .accessibilityAddTraits(isActive ? .isSelected : [])
+        .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 12))
+        .contextMenu { if !preview { quickMenu(for: slot) } }
         .accessibilityShowsLargeContentViewer {
             Label(slot.title, systemImage: slot.activeSymbol)
         }
@@ -368,22 +383,20 @@ struct PhoneTabDock: View {
         if let lastScrubEnd, lastScrubEnd.duration(to: ContinuousClock.continuous.now) < .milliseconds(150) {
             return
         }
-        if navigator.activeTabSlot == slot {
-            guard !navigator.isAtRoot(slot: slot) else { return }
+        taps[slot, default: 0] += 1
+        if active == slot {
+            guard !preview, !navigator.isAtRoot(slot: slot) else { return }
             navigator.popToRoot(slot: slot)
-            hapticCount += 1
             return
         }
-        hapticCount += 1
-        switchTo(slot)
-    }
-
-    private func commitScrub(_ slot: TabSlot) {
-        guard slot != navigator.activeTabSlot else { return }
         switchTo(slot)
     }
 
     private func switchTo(_ slot: TabSlot) {
+        if preview {
+            previewSlot = slot
+            return
+        }
         switch slot {
         case .section(let section):
             navigator.activeShortcut = nil
@@ -391,6 +404,58 @@ struct PhoneTabDock: View {
         case .shortcut(let shortcut):
             navigator.activeShortcut = shortcut
         }
+    }
+}
+
+/// The same glyph, title and sync indicator in the bar and its live preview.
+private struct PhoneTabLabel: View {
+    @Environment(Shelf.self) private var shelf
+    @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let slot: TabSlot
+    let selected: Bool
+    let labels: Bool
+    let proximity: CGFloat?
+    let taps: Int
+
+    var body: some View {
+        let still = reduceMotion
+        let lift = still ? 0 : (proximity ?? (selected ? 0.55 : 0))
+        VStack(spacing: 3) {
+            Image(systemName: selected ? slot.activeSymbol : slot.symbol)
+                .font(.system(size: slot == .section(.library) ? 18 : 19, weight: selected ? .semibold : .regular))
+                .symbolRenderingMode(.monochrome)
+                .contentTransition(.opacity)
+                .frame(height: 23)
+                .overlay(alignment: .topTrailing) {
+                    if slot == .section(.profile) && shelf.account.syncStopped {
+                        Circle().frame(width: 6, height: 6).offset(x: 6, y: -2)
+                    }
+                }
+                .scaleEffect(1 + 0.16 * lift)
+                .offset(y: -1.75 * lift)
+                .animation(!still && proximity == nil ? InklingMotion.snappy : nil, value: lift)
+                .keyframeAnimator(initialValue: CGFloat.zero, trigger: taps) { icon, pulse in
+                    icon
+                        .scaleEffect(still ? 1 : 1 + 0.065 * pulse)
+                        .offset(y: still ? 0 : -1.5 * pulse)
+                } keyframes: { _ in
+                    CubicKeyframe(CGFloat(1), duration: 0.095)
+                    CubicKeyframe(CGFloat(0), duration: 0.14)
+                }
+            if labels {
+                ViewThatFits(in: .horizontal) {
+                    Text(slot.title).padding(.horizontal, 3)
+                    Text(slot.caption)
+                }
+                .font(.inter(11, weight: .semibold, relativeTo: .caption))
+                .dynamicTypeSize(...DynamicTypeSize.xLarge)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            }
+        }
+        .foregroundStyle(Color(selected ? palette.ink : palette.muted))
+        .animation(reduceMotion ? nil : InklingMotion.snappy, value: labels)
     }
 }
 #endif

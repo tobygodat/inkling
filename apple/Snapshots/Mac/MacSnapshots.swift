@@ -106,16 +106,28 @@ final class MacSnapshots {
             navigator.selection = shelf.inbox[0].id
             try await shoot(root(navigator), "\(name)-ask-folded", appearance) { window in
                 let reader = try #require(Self.scrollViews(in: window.contentView).first { $0.documentView is NSTextView }, "the reader scrolls")
-                @MainActor func scroll(by dy: CGFloat) async throws {
+                // A bare clip-view scroll simulates restoration. Bracket the
+                // same movement with AppKit's notifications for a user scroll.
+                @MainActor func scroll(by dy: CGFloat, live: Bool = true) async throws {
                     let clip = reader.contentView
+                    let center = NotificationCenter.default
+                    if live { center.post(name: NSScrollView.willStartLiveScrollNotification, object: reader) }
                     clip.scroll(to: CGPoint(x: 0, y: max(0, clip.bounds.origin.y + dy)))
                     reader.reflectScrolledClipView(clip)
+                    if live {
+                        center.post(name: NSScrollView.didLiveScrollNotification, object: reader)
+                        center.post(name: NSScrollView.didEndLiveScrollNotification, object: reader)
+                    }
                     try await Task.sleep(for: .milliseconds(500))
                 }
+                try await scroll(by: 100, live: false)
+                #expect(!navigator.askFolded, "restoring the reading position leaves the bar alone")
                 try await scroll(by: 1)
                 #expect(!navigator.askFolded)
                 try await scroll(by: 600)
                 #expect(navigator.askFolded, "reading on folds the bar")
+                try await scroll(by: -44)
+                #expect(navigator.askFolded, "checking the last line keeps the bar folded")
                 try await scroll(by: -200)
                 #expect(!navigator.askFolded, "scrolling back opens it out")
                 try await scroll(by: 300)

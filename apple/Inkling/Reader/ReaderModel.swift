@@ -103,9 +103,8 @@ final class ReaderModel {
         let progress = Self.progress(chapter: chapter, chapters: titles.count, fraction: fraction)
         let percent = "\(Int((progress * 100).rounded()))%"
         if item.kind == .article {
-            guard let minutes = item.minutes, progress < 0.98 else { return "Finished" }
-            let left = max(0, Int((Double(minutes) * (1 - progress)).rounded(.up)))
-            return left == 0 ? percent : "\(left) min left"
+            if progress >= 0.98 { return "Finished" }
+            return item.remainingTime(at: progress) ?? percent
         }
         return titles.indices.contains(chapter) ? "\(titles[chapter]) · \(percent)" : percent
     }
