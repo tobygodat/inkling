@@ -296,6 +296,7 @@ struct ReaderText: UIViewRepresentable {
         context.coordinator.controls = controls
         view.delegate = context.coordinator
         view.attachTap(target: context.coordinator, action: #selector(Coordinator.tapped(_:)), delegate: context.coordinator)
+        view.panGestureRecognizer.addTarget(context.coordinator, action: #selector(Coordinator.panned(_:)))
         context.coordinator.view = view
         ScrollProbe.watch(view)
         if let parked {
@@ -342,6 +343,7 @@ struct ReaderText: UIViewRepresentable {
         view.forgetGoal()
         view.delegate = nil
         view.detachTap()
+        view.panGestureRecognizer.removeTarget(coordinator, action: #selector(Coordinator.panned(_:)))
         view.onLaidOut = nil
         view.pending = nil
         guard coordinator.isFullyRecoloured else { return }
@@ -593,29 +595,34 @@ struct ReaderText: UIViewRepresentable {
             model.touches += 1
             (scrollView as? ColumnTextView)?.forgetGoal()
             stopDip(restoreAlpha: true)
-            fingerY = scrollView.panGestureRecognizer.location(in: scrollView.window).y
-            intent = ScrollIntent()
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             view?.placeCap()
             if model.ready { report() }
-            // Use the finger's position while it is down. UIKit can reset a
-            // scroll view's pan translation when the page hits an edge.
-            let pan = scrollView.panGestureRecognizer
-            guard controls == .automatic, isTabActive, scrollView.isDragging,
+        }
+
+        /// Follow the scroll view's own gesture. Scroll callbacks can arrive
+        /// late or stop altogether when the page reaches an edge.
+        @objc func panned(_ pan: UIPanGestureRecognizer) {
+            guard let view, controls == .automatic, isTabActive,
                   pan.numberOfTouches == 1, pan.state == .began || pan.state == .changed,
-                  scrollView.contentSize.height + scrollView.adjustedContentInset.top
-                    + scrollView.adjustedContentInset.bottom > scrollView.bounds.height else {
+                  view.contentSize.height + view.adjustedContentInset.top
+                    + view.adjustedContentInset.bottom > view.bounds.height else {
                 fingerY = nil
                 return
             }
-            let y = pan.location(in: scrollView.window).y
+            let y = pan.location(in: view.window).y
+            if pan.state == .began {
+                // Include movement already delivered with the first event.
+                // Then use positions, since UIKit can reset the translation.
+                fingerY = y - pan.translation(in: view.window).y
+                intent = ScrollIntent()
+            }
             let previous = fingerY
             fingerY = y
             guard let previous else { return }
-            // Even at the top, a tiny pull after hiding by tap shouldn't undo it.
-            let top = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
+            let top = view.contentOffset.y + view.adjustedContentInset.top
             if top <= 0 && !model.chromeHidden { return }
             let hidden = intent.hidden(after: previous - y, currently: model.chromeHidden)
             if hidden != model.chromeHidden { show(!hidden) }

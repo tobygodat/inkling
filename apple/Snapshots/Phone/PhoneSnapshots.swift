@@ -100,8 +100,9 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             shoot("\(name)-reader-immersed")
             middle.press(forDuration: 0.05, thenDragTo: middle.withOffset(CGVector(dx: 0, dy: 155)),
                          withVelocity: .slow, thenHoldForDuration: 0.25)
-            sleep(1)
-            XCTAssertTrue(app.buttons["appearance"].isHittable, "a deliberate scroll back reveals the controls")
+            let returned = app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 3)
+            if !returned { shoot("\(name)-reader-after-reversal") }
+            XCTAssertTrue(returned, "a deliberate scroll back reveals the controls")
             XCTAssertTrue(tabs.buttons["Inbox"].isHittable)
             showChrome(app)
 
