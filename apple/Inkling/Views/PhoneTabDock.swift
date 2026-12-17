@@ -225,10 +225,11 @@ struct PhoneTabDock: View {
     private func slotButton(for slot: TabSlot, width: CGFloat, proximity: CGFloat?) -> some View {
         let selected = highlightedSlot == slot
         let isActive = active == slot
-        return Button {
+        let activate = {
             guard !dragging else { return }
             commitTap(slot)
-        } label: {
+        }
+        return Button(action: activate) {
             PhoneTabLabel(slot: slot, selected: selected, labels: labels,
                           proximity: proximity, taps: taps[slot, default: 0])
                 .frame(width: width, height: Self.tabHeight)
@@ -239,16 +240,17 @@ struct PhoneTabDock: View {
                     }
                 }
                 .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.press, value: selected)
-                // The symbol and the adaptive captions describe one button.
-                // Expose only the destination, even when its caption is hidden.
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(slot.title)
         }
         .buttonStyle(InklingPressStyle(scale: 1, pressedOpacity: scrubbing ? 1 : 0.78))
+        // In a tab bar iOS promotes the animated image and adaptive caption
+        // to separate buttons. Give the entire slot one native button instead.
+        .accessibilityRepresentation {
+            Button(slot.title, action: activate)
+                .accessibilityIdentifier((preview ? "preview-" : "") + accessibilityId(for: slot))
+                .accessibilityAddTraits(isActive ? .isSelected : [])
+        }
         .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 12))
         .contextMenu { if !preview { quickMenu(for: slot) } }
-        .accessibilityIdentifier((preview ? "preview-" : "") + accessibilityId(for: slot))
-        .accessibilityAddTraits(isActive ? .isSelected : [])
         .accessibilityShowsLargeContentViewer {
             Label(slot.title, systemImage: slot.activeSymbol)
         }
