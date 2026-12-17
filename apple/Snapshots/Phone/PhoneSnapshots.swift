@@ -184,6 +184,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             XCTAssertTrue(again.textViews["reader"].waitForExistence(timeout: 10))
             XCTAssertTrue(again.buttons["ask-bar"].waitForExistence(timeout: 5), "the full toolbar choice survives relaunch")
             XCTAssertTrue(again.buttons["listen"].isHittable && again.buttons["highlights"].isHittable)
+            shoot("\(name)-reader-full")
             XCTAssertEqual(highlights(again), 1, "the highlight is kept through a relaunch")
             showChrome(again)
             again.buttons["appearance"].tap()
@@ -194,6 +195,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             margin.tap()
             again.buttons["Standard"].tap()
             toggleCompactToolbar(again)
+            shoot("\(name)-reader-options")
             again.terminate()
         }
     }
@@ -1038,10 +1040,16 @@ nonisolated final class PhoneSnapshots: XCTestCase {
 
     @MainActor private func toggleCompactToolbar(_ app: XCUIApplication) {
         let toggle = app.switches["compact-reader"].firstMatch
-        if !toggle.isHittable {
-            app.buttons["reader-margin"].swipeUp(velocity: .slow)
+        // In Profile the options scroll. In the reader the same gesture first
+        // expands the sheet. A 44 pt menu row is too short for a swipe on it.
+        for _ in 0..<2 where !toggle.isHittable {
+            let start = app.buttons["reader-margin"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -280)),
+                        withVelocity: .fast, thenHoldForDuration: 0)
+            _ = toggle.wait(for: \.isHittable, toEqual: true, timeout: 2)
         }
-        XCTAssertTrue(toggle.isHittable)
+        if !toggle.isHittable { shoot("\(appearance)-toolbar-unreachable") }
+        XCTAssertTrue(toggle.isHittable, "Compact toolbar is reachable from the reader and Profile")
         let before = toggle.value as? String
         toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
         XCTAssertNotEqual(toggle.value as? String, before)
