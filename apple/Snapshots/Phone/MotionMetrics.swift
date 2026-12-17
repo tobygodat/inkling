@@ -174,6 +174,7 @@ nonisolated final class MotionMetrics: XCTestCase {
         }
         XCTAssertTrue(app.buttons["appearance"].exists, "returning to Library kept the open reader mounted")
         XCTAssertEqual(place.label, placeBefore, "the open reader stayed at its exact place without remounting")
+        if app.buttons["reading-tools"].exists { app.buttons["reading-tools"].tap() }
         XCTAssertTrue(app.buttons["ask-bar"].label.hasPrefix("Ask about Pride"), "Ask kept the open book's context: \(app.buttons["ask-bar"].label)")
         assertOpened("Pride")
     }

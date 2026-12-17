@@ -102,7 +102,7 @@ struct ProfileView: View {
             CustomizeTabBarSheet()
                 .environment(\.palette, palette)
                 .tint(Color(palette.ink))
-                .presentationDetents([.medium, .large])
+                .presentationDetents([.large])
                 .presentationBackground(Color(palette.ground))
         }
         .toolbar {
@@ -349,10 +349,36 @@ private struct CustomizeTabBarSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @AppStorage("inkling.tabLabels") private var labels = true
+    @AppStorage("inkling.tabHaptics") private var haptics = true
+
+    private var options: some View {
+        VStack(spacing: 0) {
+            Toggle("Show tab names", isOn: $labels)
+                .accessibilityIdentifier("tab-labels")
+                .frame(minHeight: 50)
+            Divider()
+            Toggle("Haptic feedback", isOn: $haptics)
+                .accessibilityIdentifier("tab-haptics")
+                .frame(minHeight: 50)
+        }
+        .font(.inter(15.5, relativeTo: .body))
+        .foregroundStyle(Color(palette.ink))
+        .tint(Color(palette.ink))
+        .padding(.horizontal, 16)
+        .background { HubCard(palette: palette, radius: 20) }
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
+                    PhoneTabDock(preview: true)
+                    options
+                    Text("Shortcuts")
+                        .font(.serif(20, weight: .semibold, relativeTo: .headline))
+                        .foregroundStyle(Color(palette.ink))
+                        .padding(.top, 16)
                     VStack(spacing: 0) {
                         ForEach(Array(PinnedShortcut.allCases.enumerated()), id: \.element.id) { index, shortcut in
                             shortcutRow(shortcut)
@@ -365,7 +391,7 @@ private struct CustomizeTabBarSheet: View {
                     }
                     .background { HubCard(palette: palette, radius: 20) }
 
-                    Text("Up to \(Navigator.maxPinnedShortcuts) pinned")
+                    Text("Pin up to \(Navigator.maxPinnedShortcuts) shortcuts.")
                         .font(.inter(12.5, relativeTo: .caption))
                         .foregroundStyle(Color(palette.muted))
                         .padding(.horizontal, 16)

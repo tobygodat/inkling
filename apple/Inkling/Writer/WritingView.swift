@@ -106,13 +106,10 @@ struct WritingView: View {
         .navigationBarTitleDisplayMode(.inline)
         .navigationTitle("")
         .toolbarColorScheme(ReaderView.scheme(of: look.tone, palette: palette), for: .navigationBar)
-        .onChange(of: look.tone, initial: true) {
-            navigator.setReaderScheme(ReaderView.scheme(of: look.tone, palette: palette), for: .writing)
-            navigator.setPaperPalette(ReaderView.paperOverride(of: look.tone, palette: palette), for: .writing)
-        }
-        .onChange(of: palette) {
-            navigator.setReaderScheme(ReaderView.scheme(of: look.tone, palette: palette), for: .writing)
-            navigator.setPaperPalette(ReaderView.paperOverride(of: look.tone, palette: palette), for: .writing)
+        // Writing keeps its own paper even when Home follows the reader.
+        .onChange(of: palette, initial: true) {
+            navigator.setReaderScheme(palette.isDark ? .dark : .light, for: .writing)
+            navigator.setPaperPalette(palette, for: .writing)
         }
         .onChange(of: model?.isReviewing, initial: true) { navigator.setReviewing(model?.isReviewing == true, for: .writing) }
         .onChange(of: editorFocused, initial: true) { navigator.editingText = editorFocused }

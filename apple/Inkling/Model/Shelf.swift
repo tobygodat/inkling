@@ -63,6 +63,24 @@ final class Shelf {
     }
     /// The lists' density, apart from `look` so a new paper doesn't redraw every row.
     private(set) var density: ListDensity
+    #if os(iOS)
+    /// Keep Home independent by default for people who already read on a custom paper.
+    var matchReadingPaper = UserDefaults.standard.bool(forKey: "inkling.matchReadingPaper") {
+        didSet { UserDefaults.standard.set(matchReadingPaper, forKey: "inkling.matchReadingPaper") }
+    }
+
+    var homePaper: Palette? {
+        guard matchReadingPaper else { return nil }
+        switch look.tone {
+        case .light, .dark: return nil
+        default: return palette(for: look.tone)
+        }
+    }
+
+    var homeScheme: ColorScheme? {
+        homePaper.map { $0.isDark ? .dark : .light }
+    }
+    #endif
     /// How writing looks, kept in `settings.json` beside the GPUI app's.
     private(set) var writingLook: Look
     /// The document currently open in `WritingView`, so sync flushes it before fetching and reloads it if updated.
@@ -168,7 +186,10 @@ final class Shelf {
     }
 
     func chromePalette(_ scheme: ColorScheme) -> Palette {
-        palette(for: scheme == .dark ? .dark : .light)
+        #if os(iOS)
+        if let homePaper { return homePaper }
+        #endif
+        return palette(for: scheme == .dark ? .dark : .light)
     }
 
     func setProvider(_ provider: AiProvider) {
@@ -804,6 +825,13 @@ extension Item {
     /// Minutes to read at 230 words a minute, or nil when the length isn't known.
     var minutes: Int? {
         words > 0 ? max(1, Int((Double(words) / 230).rounded())) : nil
+    }
+
+    /// Use the same time estimate beside an article and on its open page.
+    func remainingTime(at fraction: Double) -> String? {
+        guard let minutes else { return nil }
+        let remaining = Int((Double(minutes) * (1 - fraction)).rounded(.up))
+        return remaining > 0 ? "\(remaining) min left" : nil
     }
 
     var isFinished: Bool { progress >= 0.98 }
