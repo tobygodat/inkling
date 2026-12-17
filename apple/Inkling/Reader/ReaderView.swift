@@ -720,11 +720,13 @@ private struct Place: View {
 
     var body: some View {
         let text = model.placeText
-        // A chapter title too long for the bar gives way to how far through alone.
+        // Leave room for playback without truncating the time or a chapter title.
         ViewThatFits(in: .horizontal) {
             Text(text)
             if let percent = text.components(separatedBy: " · ").last, percent != text {
-                Text(percent)
+                Text(percent).minimumScaleFactor(0.8)
+            } else if text.hasSuffix(" min left") {
+                Text(text.dropLast(" left".count)).minimumScaleFactor(0.8)
             }
         }
         .contentTransition(reduceMotion ? .identity : .numericText())

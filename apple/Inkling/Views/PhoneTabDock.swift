@@ -239,11 +239,14 @@ struct PhoneTabDock: View {
                     }
                 }
                 .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.press, value: selected)
+                // The symbol and the adaptive captions describe one button.
+                // Expose only the destination, even when its caption is hidden.
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(slot.title)
         }
         .buttonStyle(InklingPressStyle(scale: 1, pressedOpacity: scrubbing ? 1 : 0.78))
         .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 12))
         .contextMenu { if !preview { quickMenu(for: slot) } }
-        .accessibilityLabel(slot.title)
         .accessibilityIdentifier((preview ? "preview-" : "") + accessibilityId(for: slot))
         .accessibilityAddTraits(isActive ? .isSelected : [])
         .accessibilityShowsLargeContentViewer {
@@ -414,7 +417,8 @@ private struct PhoneTabLabel: View {
     let taps: Int
 
     var body: some View {
-        let lift = reduceMotion ? 0 : (proximity ?? (selected ? 0.55 : 0))
+        let still = reduceMotion
+        let lift = still ? 0 : (proximity ?? (selected ? 0.55 : 0))
         VStack(spacing: 3) {
             Image(systemName: selected ? slot.activeSymbol : slot.symbol)
                 .font(.system(size: slot == .section(.library) ? 18 : 19, weight: selected ? .semibold : .regular))
@@ -428,11 +432,11 @@ private struct PhoneTabLabel: View {
                 }
                 .scaleEffect(1 + 0.16 * lift)
                 .offset(y: -1.75 * lift)
-                .animation(!reduceMotion && proximity == nil ? InklingMotion.snappy : nil, value: lift)
+                .animation(!still && proximity == nil ? InklingMotion.snappy : nil, value: lift)
                 .keyframeAnimator(initialValue: CGFloat.zero, trigger: taps) { icon, pulse in
                     icon
-                        .scaleEffect(reduceMotion ? 1 : 1 + 0.065 * pulse)
-                        .offset(y: reduceMotion ? 0 : -1.5 * pulse)
+                        .scaleEffect(still ? 1 : 1 + 0.065 * pulse)
+                        .offset(y: still ? 0 : -1.5 * pulse)
                 } keyframes: { _ in
                     CubicKeyframe(CGFloat(1), duration: 0.095)
                     CubicKeyframe(CGFloat(0), duration: 0.14)

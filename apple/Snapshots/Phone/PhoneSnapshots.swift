@@ -1158,7 +1158,9 @@ nonisolated final class PhoneSnapshots: XCTestCase {
     /// Presses and holds a word of the reader's text and chooses Highlight from the edit menu.
     @MainActor private func highlight(_ app: XCUIApplication, in reader: XCUIElement) {
         reader.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.62)).press(forDuration: 1.2)
-        let item = app.menuItems["Highlight"].exists ? app.menuItems["Highlight"] : app.buttons["Highlight"]
+        // UIKit can expose the action as a menu item or a button. Wait for
+        // the action itself instead of choosing a type as the menu appears.
+        let item = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Highlight")).firstMatch
         XCTAssertTrue(item.waitForExistence(timeout: 5), "the edit menu offers Highlight")
         item.tap()
         sleep(1)
