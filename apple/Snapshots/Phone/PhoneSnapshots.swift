@@ -57,6 +57,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             nearTop.press(forDuration: 0.05, thenDragTo: nearTop.withOffset(CGVector(dx: 0, dy: 32)),
                           withVelocity: .slow, thenHoldForDuration: 0.25)
             sleep(1)
+            shoot("\(name)-reader-top-pull")
+            XCTAssertFalse(app.buttons["appearance"].isHittable, "a small pull leaves the toolbar hidden")
             XCTAssertFalse(tabs.buttons["Inbox"].isHittable, "a small pull at the top respects a deliberate hide")
             walking.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
                 .press(forDuration: 0.05, thenDragTo: walking.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35)))
@@ -237,23 +239,6 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             sleep(2)
             XCTAssertTrue(place(app).hasPrefix("Where I Lived, and What I Lived For · "), "the citation opens its passage: \(place(app))")
 
-            // Replace the reader in the same slot. The old page can finish
-            // disappearing after the new one has already claimed its tools.
-            app.otherElements["tab-bar"].buttons["Library"].press(forDuration: 1)
-            let otherBook = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Pride'")).firstMatch
-            XCTAssertTrue(otherBook.waitForExistence(timeout: 5))
-            otherBook.tap()
-            XCTAssertTrue(app.buttons["reading-tools"].waitForExistence(timeout: 15))
-            sleep(1)
-            XCTAssertFalse(app.buttons["ask-bar"].exists, "replacing a book keeps the compact toolbar")
-            app.buttons["reading-tools"].tap()
-            XCTAssertTrue(app.buttons["ask-bar"].label.hasPrefix("Ask about Pride"))
-            app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.68)).tap()
-            showChrome(app)
-            tapTab(app, "Library")
-            XCTAssertTrue(row(app, "Walden").waitForExistence(timeout: 5))
-            XCTAssertTrue(app.buttons["ask-bar"].waitForExistence(timeout: 5), "returning to Library restores the prompt row")
-
             tapTab(app, "Inbox")
             sleep(1)
             XCTAssertEqual(app.buttons["ask-bar"].label, "Ask", "in the Inbox the bar asks about nothing in particular")
@@ -417,6 +402,30 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         // Light ink on dark paper blurs into a letter's edge row differently. A line moved by a
         // single point changes two rows at each of its edges.
         XCTAssertLessThanOrEqual(mismatch(before, inkRows()), 6, "and in a dark one")
+        // Exercise replacing a reader in the long-book probe, where XCTest
+        // can inspect the controls without enumerating every paragraph of Pride.
+        screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)).tap()
+        sleep(1)
+        showChrome(app)
+        let library = app.otherElements["tab-bar"].buttons["Library"]
+        let tools = app.buttons["reading-tools"]
+        for book in ["Walden", "Pride"] {
+            library.press(forDuration: 1)
+            let choice = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", book)).firstMatch
+            XCTAssertTrue(choice.waitForExistence(timeout: 5))
+            choice.tap()
+            XCTAssertTrue(tools.waitForExistence(timeout: 15))
+            sleep(1)
+            XCTAssertFalse(app.buttons["ask-bar"].exists, "replacing a book keeps the compact toolbar")
+            tools.tap()
+            XCTAssertTrue(app.buttons["ask-bar"].label.hasPrefix("Ask about \(book)"))
+            screen.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.68)).tap()
+            sleep(1)
+            showChrome(app)
+        }
+        library.tap()
+        XCTAssertTrue(row(app, "Walden").waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["ask-bar"].waitForExistence(timeout: 5), "returning to Library restores the prompt row")
         app.terminate()
     }
 

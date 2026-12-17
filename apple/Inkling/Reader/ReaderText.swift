@@ -401,7 +401,7 @@ struct ReaderText: UIViewRepresentable {
         }
         private var paintedPassages: [Passage] = []
         var controls = ReaderControls.automatic
-        private var previousPan: CGFloat = 0
+        private var fingerY: CGFloat?
         private var intent = ScrollIntent()
         private var lastPreparedCharacter = -10_000
         /// A chapter jump gliding or dipping out and in, until it settles or a finger stops it.
@@ -593,25 +593,31 @@ struct ReaderText: UIViewRepresentable {
             model.touches += 1
             (scrollView as? ColumnTextView)?.forgetGoal()
             stopDip(restoreAlpha: true)
-            previousPan = scrollView.panGestureRecognizer.translation(in: scrollView.window).y
+            fingerY = scrollView.panGestureRecognizer.location(in: scrollView.window).y
             intent = ScrollIntent()
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             view?.placeCap()
             if model.ready { report() }
-            // Measure the finger in window coordinates. Changing the navigation
-            // bar inset, restoring a place and bouncing cannot manufacture travel.
+            // Use the finger's position while it is down. UIKit can reset a
+            // scroll view's pan translation when the page hits an edge.
+            let pan = scrollView.panGestureRecognizer
             guard controls == .automatic, isTabActive, scrollView.isDragging,
+                  pan.numberOfTouches == 1, pan.state == .began || pan.state == .changed,
                   scrollView.contentSize.height + scrollView.adjustedContentInset.top
-                    + scrollView.adjustedContentInset.bottom > scrollView.bounds.height else { return }
-            let pan = scrollView.panGestureRecognizer.translation(in: scrollView.window).y
-            let delta = previousPan - pan
-            previousPan = pan
+                    + scrollView.adjustedContentInset.bottom > scrollView.bounds.height else {
+                fingerY = nil
+                return
+            }
+            let y = pan.location(in: scrollView.window).y
+            let previous = fingerY
+            fingerY = y
+            guard let previous else { return }
             // Even at the top, a tiny pull after hiding by tap shouldn't undo it.
             let top = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
             if top <= 0 && !model.chromeHidden { return }
-            let hidden = intent.hidden(after: delta, currently: model.chromeHidden)
+            let hidden = intent.hidden(after: previous - y, currently: model.chromeHidden)
             if hidden != model.chromeHidden { show(!hidden) }
         }
 
@@ -705,7 +711,9 @@ struct ReaderText: UIViewRepresentable {
             model.selection = textView.selectedRange
         }
 
-        func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+        func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            other !== view?.panGestureRecognizer
+        }
 
         /// The bars go on a spring, so reading back halfway turns them round from where they are.
         /// Reduce Motion puts them away and back without sliding.
@@ -780,6 +788,8 @@ final class ColumnTextView: UITextView {
     func attachTap(target: Any, action: Selector, delegate: any UIGestureRecognizerDelegate) {
         detachTap()
         let tap = UITapGestureRecognizer(target: target, action: action)
+        // A short scroll, even a pull against the top, is never a page tap.
+        tap.require(toFail: panGestureRecognizer)
         tap.delegate = delegate
         addGestureRecognizer(tap)
         chromeTap = tap

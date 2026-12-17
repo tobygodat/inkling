@@ -245,7 +245,7 @@ struct AppearancePanel: View {
             Toggle("Match tabs to reading paper", isOn: $shelf.matchReadingPaper)
                 .font(.inter(15, relativeTo: .body))
                 .foregroundStyle(Color(palette.ink))
-                .tint(Color(palette.ink))
+                .tint(palette.switchTint)
                 .frame(minHeight: 44)
                 .accessibilityIdentifier("match-paper")
             if shelf.matchReadingPaper {
@@ -393,6 +393,7 @@ private struct ReaderOptions: View {
             }
             VStack(alignment: .leading, spacing: 0) {
                 Toggle("Compact toolbar", isOn: $compactReader)
+                    .tint(palette.switchTint)
                     .accessibilityIdentifier("compact-reader")
                     .frame(minHeight: 44)
                 Text("Move Ask, Listen and Highlights into one menu.")
@@ -401,6 +402,7 @@ private struct ReaderOptions: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Toggle("Progress line", isOn: $showsProgress)
+                .tint(palette.switchTint)
                 .accessibilityIdentifier("reader-progress")
                 .frame(minHeight: 44)
         }

@@ -79,7 +79,7 @@ struct ProfileView: View {
                     tile(.archive, id: "profile-archive", subtitle: count(shelf.archive.count, "item", "items")) {
                         tileIcon(PinnedShortcut.archive.symbol)
                     }
-                    tile(.appearance, id: "profile-appearance", subtitle: "\(toneLabel(shelf.look.tone)) · \(shelf.look.textSize) pt") {
+                    tile(.appearance, id: "profile-appearance", subtitle: "\(toneLabel(shelf.look.tone)) · \(PageTypography(shelf.look).sizeLabel) pt") {
                         tonePreviewBadge
                     }
                     tile(.provider, id: "profile-provider", subtitle: providerLabel(provider: shelf.currentProvider)) {
@@ -364,7 +364,7 @@ private struct CustomizeTabBarSheet: View {
         }
         .font(.inter(15.5, relativeTo: .body))
         .foregroundStyle(Color(palette.ink))
-        .tint(Color(palette.ink))
+        .tint(palette.switchTint)
         .padding(.horizontal, 16)
         .background { HubCard(palette: palette, radius: 20) }
     }

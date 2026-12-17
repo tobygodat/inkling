@@ -88,6 +88,13 @@ private struct ChromeKey: EnvironmentKey {
 extension Palette {
     static let lightFallback = Palette(Looks.open(data: NSTemporaryDirectory()).colors(tone: .light))
     static let darkFallback = Palette(Looks.open(data: NSTemporaryDirectory()).colors(tone: .dark))
+
+    #if os(iOS)
+    /// The switch thumb stays white, including on dark paper.
+    var switchTint: Color {
+        isDark ? Color(ink).mix(with: Color(ground), by: 0.46) : Color(ink)
+    }
+    #endif
 }
 
 extension EnvironmentValues {
