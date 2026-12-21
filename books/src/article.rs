@@ -2,6 +2,7 @@
 //! and what the page says about it, and the EPUB walker writes it as Markdown (ADR 0006), so an
 //! article reads, highlights, syncs and answers agents the way a book does.
 
+use dom_smoothie::dom_query::{Document, NodeData, NodeRef};
 use dom_smoothie::{Config, Readability, ReadabilityError};
 
 use crate::book::{Book, BookId, Format, PARSER, Source};
@@ -27,13 +28,22 @@ pub fn parse(url: &str, html: &str, fetch: &mut dyn FnMut(&str) -> Option<Vec<u8
     // Readability drops every class but these, which mark footnotes and their markers.
     let classes = ["footnote", "footnotes", "endnote", "noteref", "fnanchor", "footnote-ref", "footnoteref", "footnote-link"];
     let config = Config { classes_to_preserve: classes.map(String::from).to_vec(), ..Config::default() };
-    let mut readability = Readability::new(html, Some(url), Some(config)).map_err(|e| match e {
+    let doc = Document::from(html);
+    place_streamed_pieces(&doc);
+    keep_marked_body(&doc);
+    let cited = |name: &str| {
+        let tags = doc.select(&format!(r#"meta[name="citation_{name}"]"#));
+        tags.iter().filter_map(|m| m.attr("content")).filter_map(|c| tidy(&c)).collect::<Vec<_>>()
+    };
+    let (cited_title, cited_authors) = (cited("title").into_iter().next(), cited("author"));
+    let mut readability = Readability::with_document(doc, Some(url), Some(config)).map_err(|e| match e {
         ReadabilityError::BadDocumentURL => ImportError::BadArticle(format!("“{url}” isn’t a full web address")),
         _ => ImportError::BadArticle("Inkling found no article in it".into()),
     })?;
     let article = readability.parse().map_err(|_| ImportError::BadArticle("Inkling found no article in it".into()))?;
     let id = article_id(url);
-    let title = tidy(&article.title).unwrap_or_else(|| host(url).to_string());
+    // Scholarly citation tags name the title and authors on their own, without the site or the date.
+    let title = cited_title.or_else(|| tidy(&article.title)).unwrap_or_else(|| host(url).to_string());
     // The article's title opens its one chapter, as a book's chapter opens with its own.
     let src = format!("<h1>{}</h1>{}", html_escape::encode_text(&title), &*article.content);
     let dir = image_dir(&id);
@@ -73,9 +83,107 @@ pub fn parse(url: &str, html: &str, fetch: &mut dyn FnMut(&str) -> Option<Vec<u8
         published: article.published_time.as_deref().and_then(tidy),
         excerpt: article.excerpt.as_deref().and_then(tidy),
     };
-    let author = article.byline.as_deref().and_then(byline);
+    let author = if cited_authors.is_empty() { article.byline.as_deref().and_then(byline) } else { Some(cited_authors.join(", ")) };
     let book = Book { id, title, author, format: Format::Article, parser: PARSER, chapters: page.chapters, source: Some(Box::new(source)) };
     Ok(Parsed { book, images: page.images, lead, icon })
+}
+
+/// A page rendered by React's streaming server (LessWrong) arrives in pieces: each later piece is a hidden
+/// `<div id="S:…">` near the end, and an inline script moves it into place once the page loads. Inkling
+/// never runs a page's scripts, so it makes those moves itself, in the scripts' order; otherwise
+/// Readability skips the hidden article and keeps the loading fallback.
+fn place_streamed_pieces(doc: &Document) {
+    let scripts: String = doc.select("script").iter().map(|s| s.text().to_string()).collect();
+    for (call, first, second) in streamed_moves(&scripts) {
+        match call {
+            // `$RC(boundary, piece)`, or `$RR` when the piece brings stylesheets: the piece replaces the
+            // boundary's fallback, which runs from its `<template>` to the matching `<!--/$-->`.
+            "$RC" | "$RR" => {
+                let Some(piece) = by_id(doc, second) else { continue };
+                piece.remove_from_parent();
+                let Some(template) = by_id(doc, first) else { continue };
+                let Some(parent) = template.parent() else { continue };
+                let (mut depth, mut next, mut end) = (0, Some(template), None);
+                while let Some(node) = next {
+                    match comment(&node).as_deref() {
+                        Some("/$") if depth == 0 => {
+                            end = Some(node);
+                            break;
+                        }
+                        Some("/$") => depth -= 1,
+                        Some("$" | "$?" | "$!") => depth += 1,
+                        _ => {}
+                    }
+                    next = node.next_sibling();
+                    node.remove_from_parent();
+                }
+                move_children(&piece, &parent, end.as_ref());
+            }
+            // `$RS(piece, placeholder)`: the piece takes its `<template>` placeholder's place.
+            "$RS" => {
+                let (Some(piece), Some(placeholder)) = (by_id(doc, first), by_id(doc, second)) else { continue };
+                let Some(parent) = placeholder.parent() else { continue };
+                move_children(&piece, &parent, Some(&placeholder));
+                piece.remove_from_parent();
+                placeholder.remove_from_parent();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Each `$RC("B:0","S:0")`-shaped call in `scripts`: its name and its first two arguments.
+fn streamed_moves(scripts: &str) -> Vec<(&str, &str, &str)> {
+    let mut moves = vec![];
+    for (at, _) in scripts.match_indices("(\"") {
+        let Some(call) = at.checked_sub(3).and_then(|from| scripts.get(from..at)) else { continue };
+        if !["$RC", "$RR", "$RS"].contains(&call) {
+            continue;
+        }
+        let mut args = scripts[at + 2..].splitn(3, '"');
+        if let (Some(first), Some(","), Some(rest)) = (args.next(), args.next(), args.next())
+            && let Some((second, _)) = rest.split_once('"')
+        {
+            moves.push((call, first, second));
+        }
+    }
+    moves
+}
+
+fn by_id<'a>(doc: &'a Document, id: &str) -> Option<NodeRef<'a>> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == ':') {
+        return None;
+    }
+    doc.select_single(&format!(r#"[id="{id}"]"#)).nodes().first().cloned()
+}
+
+fn comment(node: &NodeRef) -> Option<String> {
+    node.query(|n| match &n.data {
+        NodeData::Comment { contents } => Some(contents.to_string()),
+        _ => None,
+    })
+    .flatten()
+}
+
+/// Moves `from`'s children into `parent`, before `before` or at the end.
+fn move_children(from: &NodeRef, parent: &NodeRef, before: Option<&NodeRef>) {
+    for child in from.children() {
+        match before {
+            Some(before) => before.insert_before(&child),
+            None => parent.append_child(&child),
+        }
+    }
+}
+
+/// A page that marks its article for read-later apps with `instapaper_body` (LessWrong) is read from that
+/// alone, so Readability can't take the comments, votes and byline around it for the article.
+fn keep_marked_body(doc: &Document) {
+    let (body, marked) = (doc.select("body"), doc.select(".instapaper_body"));
+    let ([body], [article]) = (body.nodes(), marked.nodes()) else { return };
+    for child in body.children() {
+        child.remove_from_parent();
+    }
+    body.append_child(article);
 }
 
 struct HeadImages {
@@ -312,6 +420,45 @@ pub(crate) mod tests {
         }
         assert_eq!(fetched, ["https://shore.example/img/flats.png"], "each picture is fetched once, by its full address");
         assert_eq!(parsed.images, [("1.png".to_string(), PNG.to_vec())]);
+    }
+
+    #[test]
+    fn a_page_streamed_in_hidden_pieces_is_read_once_its_pieces_are_in_place() {
+        // LessWrong's shape: React's streaming render shows a fallback, the post arrives hidden at the end and
+        // inline scripts move each piece into place (a piece may hold another's placeholder); the post is
+        // marked for read-later apps, wrapped in a class Readability takes for comments, beside real comments.
+        let words = "The tide came in slowly over the flats, and the birds lifted as it reached them. ".repeat(6);
+        let comment = "I think the flats were quieter last spring, though the birds were the same. ".repeat(6);
+        let html = format!(
+            r#"<!doctype html><html><head><title>Notes on the tide — The Shore</title>
+            <meta property="og:title" content="Notes on the tide — The Shore">
+            <meta name="citation_title" content="Notes on the tide">
+            <meta name="citation_author" content="Ana Lima">
+            </head><body>
+            <nav><a href="/">Home</a></nav>
+            <main><!--$?--><template id="B:0"></template><p>Loading the post…</p><!--/$--></main>
+            <script>$RC=function(b,c){{}};$RS=function(a,b){{}};</script>
+            <div hidden id="S:0"><div class="post">
+              <div class="byline"><a href="/u/ana">Ana Lima</a>20th Nov 20264 min read</div><h1>78</h1>
+              <div class="instapaper_body content"><div class="commentOnSelection"><template id="P:1"></template></div></div>
+              <section class="comments"><p>{comment}</p><p>{comment}</p><p>{comment}</p></section>
+            </div></div>
+            <script>$RC("B:0","S:0")</script>
+            <div hidden id="S:1"><p>{words}</p><p>{words}It is never the same twice.</p></div>
+            <script>$RS("S:1","P:1")</script>
+            </body></html>"#
+        );
+        let book = parse("https://shore.example/2026/tide", &html, &mut |_| None).unwrap().book;
+        assert_eq!(book.title, "Notes on the tide");
+        assert_eq!(book.author.as_deref(), Some("Ana Lima"));
+        let text = &book.chapters[0].text;
+        assert!(text.contains("It is never the same twice."), "{text}");
+        for furniture in ["Loading", "78", "quieter last spring"] {
+            assert!(!text.contains(furniture), "{furniture:?} is not the post: {text}");
+        }
+
+        let into_itself = r#"<html><body><div hidden id="S:9"><p>x<template id="P:9"></template></p></div><script>$RS("S:9","P:9")</script></body></html>"#;
+        let _ = parse("https://shore.example/2026/loop", into_itself, &mut |_| None);
     }
 
     #[test]
