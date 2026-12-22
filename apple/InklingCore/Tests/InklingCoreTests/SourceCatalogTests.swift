@@ -137,6 +137,23 @@ import Testing
     let repeated = try await importPage.bringIn(copy, from: source, token: "sample", previous: savedReference)
     #expect(abs(repeated.progress - 0.52) < 0.001)
     #expect(library.existingItem(id: old.id)?.archived == 0)
+
+    // Reconnecting reads everything again. The place was never the provider's to move.
+    try library.setPosition(id: old.id, chapter: 0, fraction: 0.41)
+    let reconnected = try await importPage.bringIn(copy, from: source, token: "sample", previous: reference)
+    #expect(abs(reconnected.progress - 0.41) < 0.001)
+
+    // An article the provider brought in still follows it until it's read here.
+    let theirs = SourceEntry(id: "dune", title: "Dunes", url: URL(string: "https://shore.example/dunes"), html: html, progress: 0.2)
+    let added = try await importPage.bringIn(theirs, from: source, token: "sample", previous: nil)
+    catalog.record(added, entry: theirs, from: source)
+    let again = try await importPage.bringIn(theirs, from: source, token: "sample",
+                                             previous: catalog.references[catalog.key(theirs, from: source)])
+    catalog.record(again, entry: theirs, from: source)
+    let followed = try #require(catalog.references[catalog.key(theirs, from: source)])
+    let ahead = SourceEntry(id: "dune", title: "Dunes", url: theirs.url, html: html, progress: 0.7)
+    let pulled = try await importPage.bringIn(ahead, from: source, token: "sample", previous: followed)
+    #expect(added.added && abs(pulled.progress - 0.7) < 0.001)
 }
 
 @Test func aReaderNewsletterWithoutAnExternalURLStillSavesItsTextOffline() async throws {

@@ -73,6 +73,8 @@ public nonisolated struct SourceReference: Codable, Sendable {
     public let readerID: String?
     public var progress: Float
     public var tags: [String]
+    /// Whether this source added the item. A place in anything else is only the reader's to move.
+    public var added: Bool?
 }
 
 public nonisolated struct SourceNotebook: Identifiable, Codable, Sendable {
@@ -135,7 +137,8 @@ public nonisolated struct SourceCatalog: Codable, Sendable {
         let baseline = source.kind == .readwise && prior?.itemID == result.id && !matchesReader
             ? prior?.progress ?? result.progress : result.progress
         references[id] = SourceReference(connection: source.id, itemID: result.id, readerID: readerID,
-                                          progress: baseline, tags: tags)
+                                          progress: baseline, tags: tags,
+                                          added: result.added || (prior?.itemID == result.id && prior?.added == true))
         if result.added {
             destinations[result.id] = source.destination
             channels[result.id] = entry.channel ?? (source.kind.subscription ? .feed : nil)

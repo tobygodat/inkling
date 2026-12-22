@@ -72,6 +72,9 @@ pub struct Entry {
     pub newsletter: bool,
 }
 
+/// How far through counts as finished, as in the app's `Item.isFinished`.
+const FINISHED: f32 = 0.98;
+
 impl Entry {
     /// How far through the whole book, in `0.0..=1.0`, counting chapters as equal.
     pub fn progress(&self) -> f32 {
@@ -175,6 +178,11 @@ impl Library {
                     if carried != entry.position {
                         entry.position = carried;
                         entry.position_at = now_millis().max(entry.position_at + 1);
+                    }
+                    // Notes join the end, so the same words are now a smaller share of the text. It
+                    // isn't a new place, so its time stays and other devices keep theirs.
+                    if entry.progress() < FINISHED {
+                        entry.position.fraction *= book.kept;
                     }
                 }
                 if *entry != before {
@@ -398,6 +406,8 @@ pub struct Prepared {
     pub titles: Vec<Option<String>>,
     /// The chapter titles of the parse this one replaced, when it replaced one.
     pub before: Option<Vec<Option<String>>>,
+    /// How long the text it replaced was beside this one, when an article got its notes back.
+    pub kept: f32,
     pub site: Option<String>,
     pub words: usize,
     pub excerpt: Option<String>,
@@ -438,12 +448,16 @@ pub fn prepare_article(dir: &Path, url: &str, html: &str, fetch: &mut dyn FnMut(
     let id = crate::article::article_id(url);
     if let Ok(mut book) = load(dir, &id) {
         let mut before = None;
+        let mut kept = 1.0;
         if let Some(upgrade) = recover_article(dir, &book, url, html, fetch)? {
             before = Some(titles(&book));
+            let length = |book: &Book| book.chapters.iter().map(|c| shown(&c.text)).sum::<usize>().max(1) as f32;
+            kept = (length(&book) / length(&upgrade)).min(1.0);
             book = upgrade;
         }
         let mut prepared = Prepared::of(&book);
         prepared.before = before;
+        prepared.kept = kept;
         let head = crate::article::head_images(html, url);
         prepared.picture = prepared.picture.filter(|path| dir.join(path).is_file());
         for (kind, slot) in [(Artwork::Lead, &mut prepared.picture), (Artwork::Icon, &mut prepared.icon)] {
@@ -635,6 +649,7 @@ impl Prepared {
             cover: None,
             titles: titles(book),
             before: None,
+            kept: 1.0,
             site: book.source.as_ref().and_then(|s| s.site.clone().or_else(|| host(&s.url))),
             words: book.chapters.iter().map(|c| c.text.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count()).sum(),
             excerpt: book.source.as_ref().and_then(|s| s.excerpt.clone()),
@@ -655,6 +670,14 @@ fn first_picture(markdown: &str) -> Option<String> {
         let path = target.split([')', ' ']).next()?;
         (!path.is_empty() && !path.contains("://")).then(|| path.to_string())
     })
+}
+
+/// About how many of `markdown`'s characters show on the page, which its links' addresses don't.
+fn shown(markdown: &str) -> usize {
+    let count = |text: &str| text.chars().filter(|c| !matches!(c, '\\' | '[' | '*')).count();
+    let mut links = markdown.split("](");
+    let first = links.next().map_or(0, count);
+    first + links.filter_map(|link| link.split_once(')')).map(|(_, text)| count(text)).sum::<usize>()
 }
 
 /// The host of a web address, without `www.`.
@@ -724,10 +747,19 @@ mod tests {
         repair(&html);
         assert_eq!(lib.load(&id).unwrap().chapters, old.chapters);
         fs::remove_file(marks).unwrap();
+        lib.set_position(&id, Position { chapter: 0, fraction: 0.6 }).unwrap();
+        let prior = lib.entry(&id).unwrap().clone();
         let enriched_row = repair(&html);
         assert!(enriched_row.before.is_some());
         assert_eq!(lib.load(&id).unwrap().chapters[0].text, enriched);
-        assert!(repair(&html).before.is_none(), "a second repair is a no-op");
+        let row = lib.add(&enriched_row).unwrap().clone();
+        let (short, long) = (shown(&old.chapters[0].text) as f32, shown(&enriched) as f32);
+        assert!((10.0..30.0).contains(&(long - short)), "the note counts as its text, without its address: {short} then {long}");
+        assert!((row.position.fraction * long - 0.6 * short).abs() < 1.0, "the place stays on the same words: {:?}", row.position);
+        assert_eq!(row.position_at, prior.position_at, "restoring notes isn't reading, so no other device moves");
+        let again = repair(&html);
+        assert!(again.before.is_none(), "a second repair is a no-op");
+        assert_eq!(lib.add(&again).unwrap(), &row);
     }
 
     #[test]

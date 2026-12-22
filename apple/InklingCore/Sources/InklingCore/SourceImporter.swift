@@ -81,7 +81,7 @@ public nonisolated struct SourceImporter: Sendable {
         if let previous, let item = store.library.existingItem(id: previous.itemID) {
             var progress = item.progress
             // Don't jump a live reader or replace progress changed locally since the last refresh.
-            if !reading, source.kind == .readwise, let value = entry.progress, value.isFinite,
+            if !reading, previous.added == true, source.kind == .readwise, let value = entry.progress, value.isFinite,
                abs(progress - previous.progress) < 0.0001, Float(value) > progress + 0.0001 {
                 let position = SourceLibrary.position(value, chapters: item.chapters)
                 try store.library.setPosition(id: item.id, chapter: position.chapter, fraction: position.fraction)

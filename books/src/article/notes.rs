@@ -16,13 +16,17 @@ pub(super) fn collect(doc: &Document, url: &str) -> Vec<String> {
         let Some(href) = link.attr("href") else { continue };
         let Some((page, fragment)) = href.rsplit_once('#') else { continue };
         let Some(target) = targets.get(fragment) else { continue };
+        // A collected note has left the page. Its link back can name a marker classed as a footnote too.
+        if !link.ancestors_it(None).any(|n| n.is("body")) {
+            continue;
+        }
         let marked = link.is("[role=doc-noteref], [rel~=footnote], .footnote-ref, .noteref")
             || link.parent().is_some_and(|p| p.is("[role=doc-noteref], [data-footnote-reference], .footnote-reference"));
         if !marked && (!page.is_empty() && page != url || !is_note(target)) {
             continue;
         }
         let number = *named.entry(target.id).or_insert_with(|| {
-            notes.push(content(target, &base, link.text().trim().parse().ok()));
+            notes.push(content(target, &base, Some(link)));
             target.remove_from_parent();
             notes.len()
         });
@@ -49,7 +53,10 @@ fn is_note(node: &NodeRef) -> bool {
         || node.ancestors_it(Some(3)).any(|n| n.is(".footnotes, [role=doc-endnotes]"))
 }
 
-fn content(note: &NodeRef, base: &Url, label: Option<u32>) -> String {
+fn content(note: &NodeRef, base: &Url, marker: Option<&NodeRef>) -> String {
+    let label: Option<u32> = marker.and_then(|m| m.text().trim().parse().ok());
+    // The id a link back names is on the marker or just around it.
+    let ids: Vec<_> = marker.iter().flat_map(|m| m.id_attr().into_iter().chain(m.ancestors_it(Some(2)).filter_map(|n| n.id_attr()))).collect();
     // Some publishers repeat the zero-padded reference before the note itself.
     if let Some(label) = label
         && let Some(prefix) = note.children().into_iter().find(|child| child.is_element() || !child.text().trim().is_empty())
@@ -65,7 +72,8 @@ fn content(note: &NodeRef, base: &Url, label: Option<u32>) -> String {
         if child.is("[data-footnote-back-link], [role=doc-backlink], .footnote-backref, script, style, form, iframe") {
             child.remove_from_parent();
         } else if let Some(href) = child.attr("href") {
-            if href.starts_with("#fnref") || href.starts_with("#footnote-ref") {
+            let back = href.strip_prefix('#').is_some_and(|to| ids.iter().any(|id| **id == *to));
+            if back || href.starts_with("#fnref") || href.starts_with("#footnote-ref") {
                 child.remove_from_parent();
             } else if let Ok(url) = base.join(&href)
                 && matches!(url.scheme(), "https" | "http")

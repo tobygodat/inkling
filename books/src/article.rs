@@ -461,6 +461,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_marker_its_note_links_back_to_isnt_taken_for_a_note() {
+        let words = "A quiet stretch of coast, just beyond the place where the shore bends. ".repeat(6);
+        let html = format!(
+            r##"<html><head><title>Coast</title></head><body><article>
+            <p>{words}Spring tides<sup class="footnote" id="fnr1"><a href="#fn1">1</a></sup> run high.</p>
+            <p>{words}Neap tides<sup class="footnote" id="fnr2"><a href="#fn2">2</a></sup> run low.</p>
+            <p class="footnote" id="fn1"><a href="#fnr1"><sup>1</sup></a> At the full moon.</p>
+            <p class="footnote" id="fn2"><a href="#fnr2"><sup>2</sup></a> At the half moon.</p></article></body></html>"##
+        );
+        let parsed = parse("https://shore.example/page", &html, &mut |_| None).unwrap();
+        let text = &parsed.book.chapters[0].text;
+        for expected in ["Spring tides[^1] run high.", "Neap tides[^2] run low.", "[^1]: At the full moon.", "[^2]: At the half moon."] {
+            assert!(text.contains(expected), "{expected} missing: {text}");
+        }
+    }
+
+    #[test]
     fn a_picture_that_cant_be_fetched_is_left_out() {
         let parsed = parse("https://shore.example/2026/tide", &page(), &mut |_| None).unwrap();
         assert!(!parsed.book.chapters[0].text.contains("!["));
