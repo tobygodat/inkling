@@ -35,3 +35,9 @@ for line in read('core_fonts').splitlines():
  vals={glyphs[n]:int(w) for w,n in re.findall(r'\(-?\d+, (\d+)\.0, "([^"]+)"\)',line) if n in glyphs}
  emit('    if base == "'+name+'" { return "'+packed(x for pair in sorted(vals.items()) for x in pair)+'" }')
 emit('    ""\n}')
+cff=next((Path.home()/'.cargo/registry/src').glob('*/cff-parser-*/src'))
+names=re.findall(r'"([^"]+)"',(cff/'std_names.rs').read_text())
+assert len(names)==391
+emit('priv const SID_CODES: str = "'+packed(glyphs.get(n,0) for n in names)+'"')
+for name,body in re.findall(r'const (EXPERT\w+): .*? = &\[(.*?)\];',(cff/'charset.rs').read_text(),re.S):
+ emit('priv const '+name+': str = "'+packed(map(int,re.findall(r'\d+',body)))+'"')

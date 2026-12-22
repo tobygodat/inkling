@@ -1,0 +1,152 @@
+namespace pdftext
+
+@derive(Copy)
+struct Matrix { a: f64,b: f64,c: f64,d: f64,x: f64,y: f64 }
+const ID: Matrix = Matrix { a: 1.0,b: 0.0,c: 0.0,d: 1.0,x: 0.0,y: 0.0 }
+fn then(m: Matrix,n: Matrix) -> Matrix {
+    Matrix { a: m.a*n.a+m.b*n.c,b: m.a*n.b+m.b*n.d,c: m.c*n.a+m.d*n.c,d: m.c*n.b+m.d*n.d,
+        x: m.x*n.a+m.y*n.c+n.x,y: m.x*n.b+m.y*n.d+n.y }
+}
+fn translate(mut m: Matrix,x: f64,y: f64) {
+    m.x += x*m.a+y*m.c
+    m.y += x*m.b+y*m.d
+}
+struct State {
+    tm: Matrix, ctm: Matrix, size: f64, scale: f64, rise: f64,
+    leading: f64, word: f64, tracking: f64, font: u64
+}
+struct Output { text: std.text.Builder, height: f64, last_y: f64, last_end: f64 }
+
+fn show(bytes: [u8],mut g: State,f: Font,mut out: Output) fails { PdfError } {
+    let i = 0u64
+    while i < bytes.len() {
+        let first = i == 0
+        let start = i
+        let n = next_code(bytes,mut i,f)?
+        let cid = f.cids.get_cloned(n) ?? mapped(f.vertical,n) ?? mapped(f.horizontal,n) ?? n
+        let width = (f.widths.get_cloned(cid) ?? f.fallback)/1000.0
+        let m = then(g.tm,g.ctm)
+        let x = g.rise*m.c+m.x
+        let y = out.height-(g.rise*m.d+m.y)
+        let dx = g.size*(g.scale*m.a+m.c)
+        let dy = g.size*(g.scale*m.b+m.d)
+        let size = (dx*dy).sqrt()
+        // PlainTextOutput considers gaps only at the beginning of a string.
+        // Both newline tests can fire: that blank line ends a paragraph.
+        if first {
+            let gap = (y-out.last_y).abs()
+            if gap > size*1.5 { out.text.push_byte(10) }
+            if x < out.last_end && gap > size*0.5 { out.text.push_byte(10) }
+            if x > out.last_end+size*0.1 { out.text.push_byte(32) }
+        }
+        if f.unicode.get_view(n) is .Some(s) { out.text.push_str(s) }
+        else if !f.composite { let _ = out.text.push_scalar(f.codes[n].to_u32()) }
+        else if f.encoding.starts_with("Uni") && n <= 0x10ffff { let _ = out.text.push_scalar(n.to_u32()) }
+        else if cid < f.legacy.len()/4 { let _ = out.text.push_scalar(packed(f.legacy,cid).to_u32()) }
+        if out.text.len() > 8388608 { fail .Unreadable }
+        out.last_y = y
+        out.last_end = x+width*size
+        let extra = if n == 32 && i-start == 1 { g.word } else { 0.0 }
+        translate(mut g.tm,g.scale*(width*g.size+g.tracking+extra),0.0)
+    }
+}
+
+fn numeric(src: [u8],t: Token) -> f64 {
+    match t.kind {
+        .Int(n) => n.to_f64(),
+        .Real => parse_pdf_real(src,t.start,t.end).to_f32().to_f64(),
+        _ => 0.0
+    }
+}
+
+fn resource(src: [u8],t: Token,o: u64,xobj: bool) -> u64 needs { CG } fails { PdfError } {
+    if o == 0 || !(t.kind is .Name { .. }) || t.end-t.start > 1024 { return 0 }
+    let k = token_bytes(src,t)?
+    k.push_byte(0)
+    let v = 0u64
+    let ok = if xobj { CG.xobject(o,k.view_of(),mut v) } else { CG.dynamic(o,k.view_of(),mut v) }
+    if ok { v } else { 0 }
+}
+
+fn content(src: [u8],resources: u64,key: std.crypto.SipKey,mut budget: u64,mut out: Output,depth: u64) needs { CG } fails { PdfError } {
+    if depth > 16 { fail .Unreadable }
+    let g = State { tm: ID,ctm: ID,size: 0.0,scale: 1.0,rise: 0.0,leading: 0.0,word: 0.0,tracking: 0.0,font: 0 }
+    let line = ID
+    let stack: Vec<State> = []
+    let fonts: Vec<Font> = []
+    let ids = std.SecureMap.with_key<u64,u64>(key)
+    let args: Vec<Token> = []
+    let l = Lexer.new(0,src.len())
+    let font_dict = dict(resources,c"Font")
+    while l.pos < src.len() {
+        let t = token(src,mut l)?
+        if t.kind is .Eof { break }
+        if !(t.kind is .Kw) {
+            if args.len() >= 65536 { fail .Unreadable }
+            args.push(t)
+            continue
+        }
+        let op = std.text.from_utf8_slice(src[t.start..t.end]) ?? ""
+        let n = args.len()
+        let x = if n > 0 { numeric(src,args[0]) } else { 0.0 }
+        let y = if n > 1 { numeric(src,args[1]) } else { 0.0 }
+        if op == "BT" || op == "ET" { line = ID; g.tm = ID }
+        else if op == "q" {
+            if stack.len() >= 256 { fail .Unreadable }
+            stack.push(g.clone())
+        } else if op == "Q" { g = stack.pop() ?? g.clone() }
+        else if op == "Tc" { g.tracking = x }
+        else if op == "Tw" { g.word = x }
+        else if op == "Tz" { g.scale = x/100.0 }
+        else if op == "Ts" { g.rise = x }
+        else if op == "TL" { g.leading = x }
+        else if op == "Tf" && n == 2 {
+            let id = resource(src,args[0],font_dict,false)?
+            if ids.get_cloned(id) is .Some(idx) { g.font = idx }
+            else {
+                fonts.push(read_font(id,key,mut budget)?)
+                g.font = fonts.len()
+                ids.insert(id,g.font)
+            }
+            g.size = y
+        } else if (op == "Tm" || op == "cm") && n == 6 {
+            let m = Matrix { a: x,b: y,c: numeric(src,args[2]),d: numeric(src,args[3]),x: numeric(src,args[4]),y: numeric(src,args[5]) }
+            if op == "Tm" { line = m; g.tm = m } else { g.ctm = then(m,g.ctm) }
+        } else if op == "Td" || op == "TD" || op == "T*" {
+            if op == "TD" { g.leading = -y }
+            if op == "T*" { translate(mut line,0.0,-g.leading) } else { translate(mut line,x,y) }
+            g.tm = line
+        } else if op == "Tj" || op == "TJ" {
+            if g.font == 0 || g.font > fonts.len() { fail .Unreadable }
+            for a in args {
+                if a.kind is .HexStr || a.kind is .LitStr { .. } {
+                    let b = token_bytes(src,a)?
+                    let idx = g.font-1
+                    show(b.view_of(),mut g,fonts[idx],mut out)?
+                } else if op == "TJ" {
+                    translate(mut g.tm,-numeric(src,a)/1000.0*g.size*g.scale,0.0)
+                }
+            }
+        } else if op == "Do" && n == 1 {
+            let s = resource(src,args[0],dict(resources,c"XObject"),true)?
+            if s != 0 {
+                let props = CG.properties(s)
+                if name(props,c"Subtype") == "Form" {
+                    let b = stream_bytes(s,mut budget)?
+                    let nested = dict(props,c"Resources")
+                    content(b.view_of(),if nested == 0 { resources } else { nested },key,mut budget,mut out,depth+1)?
+                }
+            }
+        } else if op == "ID" {
+            // Inline images are binary; resume at a delimited EI.
+            while l.pos+2 < src.len() {
+                if is_pdf_ws(src[l.pos]) && src[l.pos+1] == 69 && src[l.pos+2] == 73 && (l.pos+3 == src.len() || is_pdf_ws(src[l.pos+3])) {
+                    l.pos += 3
+                    break
+                }
+                l.pos += 1
+            }
+        }
+        args.clear()
+    }
+}

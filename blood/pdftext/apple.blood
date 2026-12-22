@@ -129,3 +129,69 @@ fn outline(d: u64,ids: std.SecureMap<u64,u64>) -> Vec<Start> needs { CG } {
     }
     []
 }
+
+fn read_page(page: u64,key: std.crypto.SipKey,mut budget: u64) -> str needs { CG } fails { PdfError } {
+    let media = inherited(page,c"MediaBox",true)
+    let out = Output { text: std.text.Builder.new(),height: at(media,3)-at(media,1),last_y: 0.0,last_end: 100000.0 }
+    let s = 0u64
+    let data = std.bytes.Bytes.new()
+    if CG.stream(page,c"Contents",mut s) { data = stream_bytes(s,mut budget)? }
+    else {
+        let parts = array(page,c"Contents")
+        if parts == 0 { return "" }
+        if CG.count(parts) > 65536 { fail .Unreadable }
+        for i in 0..CG.count(parts) {
+            if !CG.part(parts,i,mut s) { fail .Unreadable }
+            let b = stream_bytes(s,mut budget)?
+            data.push_bytes(b.view_of())
+            data.push_byte(10)
+        }
+    }
+    content(data.view_of(),inherited(page,c"Resources",false),key,mut budget,mut out,0)?
+    if out.text.len() > budget { fail .Unreadable }
+    budget -= out.text.len()
+    out.text.to_str()
+}
+
+pub fn parse(bytes: [u8]) -> Parsed needs { CG,std.sys.Random } fails { PdfError } {
+    if bytes.len() < 8 || bytes.len() > 268435456 { fail .Unreadable }
+    let key = std.crypto.SipKey.random() catch { _ => fail .Unreadable }
+    let data = CG.data(0,bytes)
+    if data == 0 { fail .Unreadable }
+    defer CG.release(data)
+    let provider = CG.provider(data)
+    if provider == 0 { fail .Unreadable }
+    defer CG.drop_provider(provider)
+    let doc = CG.document(provider)
+    if doc == 0 { fail .Unreadable }
+    defer CG.close(doc)
+    if !CG.unlocked(doc) && !CG.unlock(doc,c"") { fail .Unreadable }
+    let count = CG.pages(doc)
+    if count > 32768 { fail .Unreadable }
+    let budget = 268435456u64
+    let pages: Vec<str> = []
+    let ids = std.SecureMap.with_key<u64,u64>(key)
+    for i in 0..count {
+        let p = CG.page(doc,i+1)
+        if p == 0 { fail .Unreadable }
+        let page = CG.dictionary(p)
+        if page == 0 { fail .Unreadable }
+        ids.insert(page,i)
+        pages.push(read_page(page,key,mut budget)?)
+    }
+    let parts = sections(pages,outline(doc,ids),key)?
+    let info = CG.info(doc)
+    Parsed { title: metadata(info,c"Title"),author: metadata(info,c"Author"),sections: move parts }
+}
+
+@export("ink_pdf_compare")
+pub fn compare(bytes: [u8],mut out: [u8]) -> u64 {
+    provide { CG,std.sys.Host } {
+        let json = try { std.json.encode(parse(bytes)?) } catch {
+            PdfError.NoText => "\"NoText\"",
+            PdfError.Unreadable => "\"Unreadable\""
+        }
+        let _ = std.slice.copy_bytes(mut out,json)
+        json.len()
+    }
+}
