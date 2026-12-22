@@ -64,3 +64,53 @@ test "CFF custom charset and supplemental encoding" {
     assert (map.get_cloned(70) ?? "") == "A"
     assert (map.get_cloned(71) ?? "") == "B"
 }
+
+// Construct a single-page file in memory. Use real xref offsets so these
+// regressions do not depend on Quartz repairing a malformed fixture.
+fn built_pdf(fonts: str,ops: str) -> str {
+    let pdf = "%PDF-1.4\n"
+    let xref = "xref\n0 5\n0000000000 65535 f \n"
+    let objects = [
+        "<</Type/Catalog/Pages 2 0 R>>",
+        "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<<$fonts>>>>/Contents 4 0 R>>",
+        "<</Length ${ops.len()}>>\nstream\n$ops\nendstream"
+    ]
+    for i in 0..4 {
+        let offset = "${pdf.len()}"
+        for _ in offset.len()..10 { xref.push("0") }
+        xref.push("$offset 00000 n \n")
+        pdf.push("${i+1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let start = pdf.len()
+    pdf.push("${xref}trailer\n<</Root 1 0 R/Size 5>>\nstartxref\n$start\n%%EOF\n")
+    pdf
+}
+
+priv const LATIN: str = "/L<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"
+priv const PREFIX: str = "BT /L 10 Tf 50 700 Td (This paragraph has enough printed letters for import. ) Tj "
+
+test "built-in Symbol and Dingbats preserve operators through renamed resources" {
+    provide { CG } {
+        let fonts = "$LATIN /S<</Type/Font/Subtype/Type1/BaseFont/Symbol~39>> /Z<</Type/Font/Subtype/Type1/BaseFont/ZapfDingbats~1e1>>"
+        let p = parse(built_pdf(fonts,"$PREFIX /S 10 Tf <efefb341> Tj /Z 10 Tf <21> Tj ET"))?
+        assert p.sections[0].paragraphs[0].ends_with("||≥Α✁")
+    }
+}
+
+test "unmapped codes keep their advance without inserting controls" {
+    provide { CG } {
+        let p = parse(built_pdf(LATIN,"$PREFIX <4100017f8042> Tj ET"))?
+        assert p.sections[0].paragraphs[0].ends_with("AB")
+    }
+}
+
+test "CID singleton range advances like its equivalent width array" {
+    provide { CG } {
+        for widths in ["3 3 395","3 [395]"] {
+            let fonts = "$LATIN /C<</Type/Font/Subtype/Type0/BaseFont/Example/Encoding/Identity-H/DescendantFonts[<</Type/Font/Subtype/CIDFontType0/DW 1000/W[$widths]>>]>>"
+            let p = parse(built_pdf(fonts,"$PREFIX 0 -12 Td (A) Tj /C 10 Tf <0003> Tj 12.67 0 Td /L 10 Tf (, Jubal) Tj ET"))?
+            assert p.sections[0].paragraphs[0].ends_with("A , Jubal")
+        }
+    }
+}

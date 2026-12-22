@@ -17,6 +17,12 @@ struct State {
 }
 struct Output { text: std.text.Builder, height: f64, last_y: f64, last_end: f64 }
 
+// A zero table entry denotes an absent glyph. PDFDocEncoding also has
+// control-code placeholders. Keep their advances but emit no text for them.
+fn emit_glyph(mut text: std.text.Builder,cp: u32) {
+    if cp >= 32 && (cp < 127 || cp >= 160) { let _ = text.push_scalar(cp) }
+}
+
 fn show(bytes: [u8],mut g: State,f: Font,mut out: Output) fails { PdfError } {
     let i = 0u64
     while i < bytes.len() {
@@ -39,10 +45,21 @@ fn show(bytes: [u8],mut g: State,f: Font,mut out: Output) fails { PdfError } {
             if x < out.last_end && gap > size*0.5 { out.text.push_byte(10) }
             if x > out.last_end+size*0.1 { out.text.push_byte(32) }
         }
-        if f.unicode.get_view(n) is .Some(s) { out.text.push_str(s) }
-        else if !f.composite { let _ = out.text.push_scalar(f.codes[n].to_u32()) }
-        else if f.encoding.starts_with("Uni") && n <= 0x10ffff { let _ = out.text.push_scalar(n.to_u32()) }
-        else if cid < f.legacy.len()/4 { let _ = out.text.push_scalar(packed(f.legacy,cid).to_u32()) }
+        if f.unicode.get_view(n) is .Some(s) {
+            // Explicit whitespace mappings carry layout (including line breaks).
+            for cp in s.chars() {
+                if space(cp) { let _ = out.text.push_scalar(cp) } else { emit_glyph(mut out.text,cp) }
+            }
+        }
+        else if !f.composite {
+            let cp = f.codes[n]
+            // Symbol braceex is a vertical stroke (Adobe PUA F8F4).
+            // In plain text use the bar, keeping the original glyph width.
+            if f.encoding == "SymbolEncoding" && cp == 0xf8f4 { cp = 124 }
+            emit_glyph(mut out.text,cp.to_u32())
+        }
+        else if f.encoding.starts_with("Uni") && n <= 0x10ffff { emit_glyph(mut out.text,n.to_u32()) }
+        else if cid < f.legacy.len()/4 { emit_glyph(mut out.text,packed(f.legacy,cid).to_u32()) }
         if out.text.len() > 8388608 { fail .Unreadable }
         out.last_y = y
         out.last_end = x+width*size
