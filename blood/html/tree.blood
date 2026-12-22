@@ -136,11 +136,11 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
     let budget: u64 = 8388608
     let raw = ""
     let mode: u64 = 0
-    let i: u64 = 0
+    let i: u64 = if s.starts_with("﻿") { 3 } else { 0 }
     if !context.is_empty() {
         implied(mut d,mut stack,"html")?
         mode = if context == "html" { 0 } else { 3 }
-        if one(context,"title style script textarea xmp iframe noembed noframes plaintext noscript") { raw = context.clone() }
+        if one(context,"title style script textarea xmp iframe noembed noframes plaintext") { raw = context.clone() }
     }
     let frames_ok = context.is_empty()
     let frames = false
@@ -189,6 +189,10 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
             if n.tag == "head" { merge_attrs(mut d,top(stack),n)?; continue }
         }
         if n.tag == "head" { continue }
+        if mode == 1 && d.nodes[current].tag == "noscript" {
+            if n.tag == "noscript" || (n.tag.starts_with("/") && !one(n.tag,"/noscript /br")) { continue }
+            if !one(n.tag,"/noscript basefont bgsound link meta noframes style") && !(n.tag == "#text" && n.data.trim().is_empty()) { cut(mut stack,2) }
+        }
         if mode == 1 && (stack.len() == 2 || n.tag == "#eof") && !one(n.tag,"base basefont bgsound link meta title noscript noframes style script template") {
             if n.tag.starts_with("/") && !one(n.tag,"/head /body /html /br") { continue }
             cut(mut stack,1)
@@ -233,7 +237,19 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
             if stack.len() >= 2 && d.nodes[stack[1]].tag == "body" { merge_attrs(mut d,stack[1],n)? }
             continue
         }
-        if n.tag == "/foreignobject" { n.tag = "/foreignObject" }
+        if n.tag.starts_with("/") && !d.nodes[current].ns.is_empty() {
+            let k = stack.len()
+            while k > 1 {
+                k -= 1
+                if d.nodes[stack[k]].ns.is_empty() { break }
+                if lower(d.nodes[stack[k]].tag) == n.tag[1..] {
+                    cut(mut stack,k)
+                    n.tag = "#skip"
+                    break
+                }
+            }
+            if n.tag == "#skip" { continue }
+        }
         if n.tag == "/br" { n.tag = "br" }
         if n.tag.starts_with("/") {
             close_tag(mut d,mut stack,mut pending,n.tag[1..],mut budget)?
@@ -252,13 +268,8 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
             for a in mut n.attrs { if a.key == "definitionurl" { a.key = "definitionURL" } }
         }
         if n.ns == "svg" {
-            for camel in "foreignObject linearGradient radialGradient clipPath textPath animateMotion animateTransform".split(" ") {
-                if n.tag == lower(camel) { n.tag = camel.clone() }
-            }
-            for a in mut n.attrs {
-                if a.key == "viewbox" { a.key = "viewBox" }
-                if a.key == "preserveaspectratio" { a.key = "preserveAspectRatio" }
-            }
+            n.tag = svg_name(n.tag)
+            for a in mut n.attrs { a.key = svg_attr(a.key) }
         }
         if n.ns.is_empty() {
             if !context.is_empty() && in_stack(d,stack,"table","template") == 0 {
@@ -319,7 +330,7 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
                 if n.tag == "col" && d.nodes[top(stack)].tag == "table" { implied(mut d,mut stack,"colgroup")? }
             }
             if !block(n.tag) && !one(n.tag,"table tbody tr td th thead tfoot") { reopen(mut d,mut stack,mut pending,mut budget)? }
-            if one(n.tag,"title style script textarea xmp iframe noembed noframes plaintext noscript") { raw = n.tag.clone() }
+            if one(n.tag,"title style script textarea xmp iframe noembed noframes plaintext") { raw = n.tag.clone() }
             newline = one(n.tag,"pre textarea listing")
         }
         let p = top(stack)
@@ -336,4 +347,112 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
     }
     validate_depth(d)?
     move d
+}
+
+fn svg_name(key: str) -> str {
+    match key {
+        "altglyph" => "altGlyph",
+        "altglyphdef" => "altGlyphDef",
+        "altglyphitem" => "altGlyphItem",
+        "animatecolor" => "animateColor",
+        "animatemotion" => "animateMotion",
+        "animatetransform" => "animateTransform",
+        "clippath" => "clipPath",
+        "feblend" => "feBlend",
+        "fecolormatrix" => "feColorMatrix",
+        "fecomponenttransfer" => "feComponentTransfer",
+        "fecomposite" => "feComposite",
+        "feconvolvematrix" => "feConvolveMatrix",
+        "fediffuselighting" => "feDiffuseLighting",
+        "fedisplacementmap" => "feDisplacementMap",
+        "fedistantlight" => "feDistantLight",
+        "fedropshadow" => "feDropShadow",
+        "feflood" => "feFlood",
+        "fefunca" => "feFuncA",
+        "fefuncb" => "feFuncB",
+        "fefuncg" => "feFuncG",
+        "fefuncr" => "feFuncR",
+        "fegaussianblur" => "feGaussianBlur",
+        "feimage" => "feImage",
+        "femerge" => "feMerge",
+        "femergenode" => "feMergeNode",
+        "femorphology" => "feMorphology",
+        "feoffset" => "feOffset",
+        "fepointlight" => "fePointLight",
+        "fespecularlighting" => "feSpecularLighting",
+        "fespotlight" => "feSpotLight",
+        "fetile" => "feTile",
+        "feturbulence" => "feTurbulence",
+        "foreignobject" => "foreignObject",
+        "glyphref" => "glyphRef",
+        "lineargradient" => "linearGradient",
+        "radialgradient" => "radialGradient",
+        "textpath" => "textPath",
+        _ => key.clone(),
+    }
+}
+
+fn svg_attr(key: str) -> str {
+    match key {
+        "glyphref" => "glyphRef",
+        "attributename" => "attributeName",
+        "attributetype" => "attributeType",
+        "basefrequency" => "baseFrequency",
+        "baseprofile" => "baseProfile",
+        "calcmode" => "calcMode",
+        "clippathunits" => "clipPathUnits",
+        "diffuseconstant" => "diffuseConstant",
+        "edgemode" => "edgeMode",
+        "filterunits" => "filterUnits",
+        "gradienttransform" => "gradientTransform",
+        "gradientunits" => "gradientUnits",
+        "kernelmatrix" => "kernelMatrix",
+        "kernelunitlength" => "kernelUnitLength",
+        "keypoints" => "keyPoints",
+        "keysplines" => "keySplines",
+        "keytimes" => "keyTimes",
+        "lengthadjust" => "lengthAdjust",
+        "limitingconeangle" => "limitingConeAngle",
+        "markerheight" => "markerHeight",
+        "markerunits" => "markerUnits",
+        "markerwidth" => "markerWidth",
+        "maskcontentunits" => "maskContentUnits",
+        "maskunits" => "maskUnits",
+        "numoctaves" => "numOctaves",
+        "pathlength" => "pathLength",
+        "patterncontentunits" => "patternContentUnits",
+        "patterntransform" => "patternTransform",
+        "patternunits" => "patternUnits",
+        "pointsatx" => "pointsAtX",
+        "pointsaty" => "pointsAtY",
+        "pointsatz" => "pointsAtZ",
+        "preservealpha" => "preserveAlpha",
+        "preserveaspectratio" => "preserveAspectRatio",
+        "primitiveunits" => "primitiveUnits",
+        "refx" => "refX",
+        "refy" => "refY",
+        "repeatcount" => "repeatCount",
+        "repeatdur" => "repeatDur",
+        "requiredextensions" => "requiredExtensions",
+        "requiredfeatures" => "requiredFeatures",
+        "specularconstant" => "specularConstant",
+        "specularexponent" => "specularExponent",
+        "spreadmethod" => "spreadMethod",
+        "startoffset" => "startOffset",
+        "stddeviation" => "stdDeviation",
+        "stitchtiles" => "stitchTiles",
+        "surfacescale" => "surfaceScale",
+        "systemlanguage" => "systemLanguage",
+        "tablevalues" => "tableValues",
+        "targetx" => "targetX",
+        "targety" => "targetY",
+        "textlength" => "textLength",
+        "viewbox" => "viewBox",
+        "viewtarget" => "viewTarget",
+        "xchannelselector" => "xChannelSelector",
+        "ychannelselector" => "yChannelSelector",
+        "zoomandpan" => "zoomAndPan",
+        "definitionurl" => "definitionURL",
+        _ => key.clone(),
+    }
 }
