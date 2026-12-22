@@ -32,7 +32,7 @@ fn unlikely(d: Dom, i: u64) -> bool {
     if name == " " { return false }
     contains_any(name,"-ad- ai2html banner breadcrumbs combx comment community cover-wrap disqus extra footer gdpr header legends menu related remark replies rss shoutbox sidebar skyscraper social sponsor supplemental ad-break agegate pagination pager popup yom-remote") &&
         !contains_any(name,"and article body column content layout main mathjax shadow") &&
-        !ancestor(d,i,"table,code",256)
+        !ancestor(d,i,"table,code",3)
 }
 fn class_weight(n: Node, weigh: bool) -> f32 {
     let total: f32 = 0.0
@@ -166,8 +166,21 @@ fn join_candidates(mut d: Dom, body: u64, weigh: bool) fails { Limit } {
 fn prepare(mut d: Dom, body: u64, weigh: bool, conditional: bool) fails { Limit } {
     let order = descendants(d,body)
     for i in order {
+        let name = lower("${attr(d.nodes[i],"class")} ${attr(d.nodes[i],"id")}").replace("_"," ")
+        if (one("share",name) || one("sharedaddy",name)) && length(d,i) < 500 { detach(mut d,i) }
+        if d.nodes[i].tag == "table" && data_table(d,i) { set(mut d.nodes[i],"data-readability-table","true")? }
+        if one(d.nodes[i].tag,"img picture figure") { lazy(mut d,i)? }
+    }
+    if conditional {
+        let j = order.len()
+        while j > 0 {
+            j -= 1
+            let i = order[j]
+            if one(d.nodes[i].tag,"form fieldset") && discard_block(d,i,weigh) { detach(mut d,i) }
+        }
+    }
+    for i in order {
         let tag = d.nodes[i].tag.clone()
-        if one(tag,"img picture figure") { lazy(mut d,i)? }
         if one(tag,"iframe embed object") && video(d.nodes[i]) { continue }
         if one(tag,"footer link aside input textarea select button object embed iframe") || (one(tag,"h1 h2") && class_weight(d.nodes[i],weigh) < 0.0) { detach(mut d,i) }
     }
@@ -176,11 +189,18 @@ fn prepare(mut d: Dom, body: u64, weigh: bool, conditional: bool) fails { Limit 
         while k > 0 {
             k -= 1
             let i = order[k]
-            if one(d.nodes[i].tag,"div table ul form fieldset") && discard_block(d,i,weigh) { detach(mut d,i) }
+            if one(d.nodes[i].tag,"div table ul") && discard_block(d,i,weigh) { detach(mut d,i) }
         }
     }
 }
 fn discard_block(d: Dom, i: u64, weigh: bool) -> bool {
+    let parent = i
+    while parent != 0 {
+        if has(d.nodes[parent],"data-readability-table") { return false }
+        parent = d.nodes[parent].parent
+    }
+    let inputs: u64 = 0
+    let embeds: u64 = 0
     let w = class_weight(d.nodes[i],weigh)
     let s = normalized(text(d,i))
     let size = char_count(s)
@@ -193,6 +213,9 @@ fn discard_block(d: Dom, i: u64, weigh: bool) -> bool {
     let pre = false
     for j in descendants(d,i) {
         let t = d.nodes[j].tag.clone()
+        if has(d.nodes[j],"data-readability-table") { return false }
+        if t == "input" { inputs += 1 }
+        if one(t,"object embed iframe") { if video(d.nodes[j]) { return false }; embeds += 1 }
         if t == "pre" { pre = true }
         if t == "img" { images += 1 }
         if t == "li" { lis += 1 }
@@ -203,11 +226,18 @@ fn discard_block(d: Dom, i: u64, weigh: bool) -> bool {
     }
     if w < 0.0 { return !pre }
     if s.split(",").len() > 10 { return false }
+    let end = s.len()
+    while end > 0 {
+        if s.byte(end-1) == 46 { end -= 1 }
+        else if end >= 3 && s.is_char_boundary(end-3) && s[end-3..end] == "…" { end -= 3 }
+        else { break }
+    }
+    if one(lower(s[..end]),"loading 正在加载 загрузка chargement cargando") { return true }
     if one(lower(s),"ad advertising advertisement pub publicité werb werbung 广告 реклама anuncio loading loading...") { return true }
     let list = one(d.nodes[i].tag,"ul ol") || lists*10 > size*9
     let figure = ancestor(d,i,"figure",256)
     let ratio = density(d,i,size)
-    let remove = (!figure && images > 1 && ps*2 < images) || (!list && lis > ps+100) ||
+    let remove = inputs > ps/3 || embeds > 1 || (embeds == 1 && size < 75) || (!figure && images > 1 && ps*2 < images) || (!list && lis > ps+100) ||
         (!list && !figure && size < 25 && (images == 0 || images > 2) && ratio > 0.0 && headings*10 < size*9) ||
         (!list && w < 25.0 && ratio > 0.2) || (w >= 25.0 && ratio > 0.5) || (images == 0 && !prose)
     if list && remove {
@@ -219,4 +249,30 @@ fn discard_block(d: Dom, i: u64, weigh: bool) -> bool {
         return images != lis
     }
     remove
+}
+fn data_table(d: Dom, i: u64) -> bool {
+    if attr(d.nodes[i],"role") == "presentation" || attr(d.nodes[i],"datatable") == "0" { return false }
+    if has(d.nodes[i],"summary") { return true }
+    let rows: u64 = 0
+    let cols: u64 = 0
+    let nested = false
+    for j in descendants(d,i) {
+        if one(d.nodes[j].tag,"caption col colgroup tfoot thead th") { return true }
+        if d.nodes[j].tag == "table" { nested = true }
+        if d.nodes[j].tag == "tr" {
+            rows += 1
+            let count: u64 = 0
+            for k in descendants(d,j) {
+                if d.nodes[k].tag == "td" {
+                    let raw = attr(d.nodes[k],"colspan")
+                    let overflow = !raw.is_empty()
+                    for x in 0..raw.len() { if !digit(raw.byte(x)) { overflow = false; break } }
+                    let span = std.num.parse_u64(raw) ?? (if overflow { 1000 } else { 1 })
+                    count += std.num.clamp(span,1,1000)
+                }
+            }
+            cols = std.num.max(count,cols)
+        }
+    }
+    !nested && rows != 1 && cols != 1 && (rows >= 10 || cols > 4 || rows*cols > 10)
 }
