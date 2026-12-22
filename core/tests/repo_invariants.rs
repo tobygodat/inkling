@@ -109,7 +109,7 @@ fn non_comment_lines(source: &str) -> Vec<(usize, &str)> {
 #[test]
 fn headless_crates_have_no_ui_dependencies() {
     let graph = lock_graph(&repo_root());
-    let forbidden = ["gpui", "gpui-kit", "gpui-pre", "gpui-mobile", "cocoa", "objc2-app-kit", "objc2-ui-kit"];
+    let forbidden = ["gpui", "cocoa", "objc2-app-kit", "objc2-ui-kit"];
     for crate_name in ["inkling-core", "inkling-books", "inkling-mcp", "inkling-sync", "inkling-ffi"] {
         let deps = transitive_deps(&graph, crate_name);
         for bad in forbidden {
@@ -124,34 +124,12 @@ fn headless_crates_have_no_ui_dependencies() {
 #[test]
 fn uniffi_stays_in_ffi_crate() {
     let graph = lock_graph(&repo_root());
-    for crate_name in ["inkling-core", "inkling-books", "inkling-mcp", "inkling-sync", "inkling-ui", "inkling-mac"] {
+    for crate_name in ["inkling-core", "inkling-books", "inkling-mcp", "inkling-sync"] {
         let deps = transitive_deps(&graph, crate_name);
         assert!(
             !deps.contains("uniffi"),
             "{crate_name} must not depend on `uniffi`; FFI bindings belong in `ffi/` only"
         );
-    }
-}
-
-#[test]
-fn ui_crate_never_reads_the_platform() {
-    let root = repo_root();
-    let mut files = Vec::new();
-    walk_files(&root.join("ui/src"), "rs", &mut files);
-    assert!(!files.is_empty());
-
-    let forbidden = ["target_os", "target_vendor", "target_family", "consts::OS"];
-    for file in files {
-        let src = fs::read_to_string(&file).expect("read ui source");
-        for (line_no, code) in non_comment_lines(&src) {
-            for token in forbidden {
-                assert!(
-                    !code.contains(token),
-                    "{}:{line_no} reads platform via `{token}`; inkling-ui must take FormFactor as a value",
-                    file.display()
-                );
-            }
-        }
     }
 }
 
@@ -184,33 +162,6 @@ fn mcp_crate_never_writes_to_the_data_folder() {
                 assert!(
                     !code.contains(token),
                     "{}:{line_no} calls mutating API `{token}`; inkling-mcp must stay strictly read-only",
-                    file.display()
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn ui_views_use_theme_tokens_not_raw_colors() {
-    let root = repo_root();
-    let mut files = Vec::new();
-    walk_files(&root.join("ui/src"), "rs", &mut files);
-
-    // Only palette/theme construction, swatch previews, picker rendering, and the cover progress overlay may construct raw colors.
-    let allowlist = ["theme.rs", "appearance.rs", "picker.rs", "library.rs"];
-    let forbidden = ["rgb(", "rgba(", "hsla("];
-    for file in files {
-        let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if allowlist.contains(&name) {
-            continue;
-        }
-        let src = fs::read_to_string(&file).expect("read ui source");
-        for (line_no, code) in prod_rust_lines(&src) {
-            for token in forbidden {
-                assert!(
-                    !code.contains(token),
-                    "{}:{line_no} constructs raw color `{token}`; use Theme tokens from inkling_core::Appearance::tokens",
                     file.display()
                 );
             }
@@ -317,33 +268,6 @@ fn mcp_tools_and_protocol_versions_stay_in_sync_between_local_and_worker() {
         local_versions, worker_versions,
         "MCP protocol VERSIONS drifted between mcp/src/lib.rs and server/src/mcp.ts"
     );
-}
-
-#[test]
-fn feedback_records_match_id_format_and_contain_no_secrets() {
-    let root = repo_root();
-    let entries = fs::read_dir(root.join("feedback")).expect("read feedback/");
-    let secret_markers = ["#k=", "sk-ant-", "sk-proj-", "AIza"];
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        let (ts, rand) = stem
-            .split_once('-')
-            .unwrap_or_else(|| panic!("{} must be named <unix>-<8 base32>.json", path.display()));
-        assert!(!ts.is_empty() && ts.bytes().all(|b| b.is_ascii_digit()), "bad timestamp in {}", path.display());
-        assert!(
-            rand.len() == 8 && rand.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7')),
-            "bad base32 id in {}",
-            path.display()
-        );
-        let body = fs::read_to_string(&path).expect("read feedback record");
-        for marker in secret_markers {
-            assert!(!body.contains(marker), "{} appears to contain a secret (`{marker}`)", path.display());
-        }
-    }
 }
 
 #[test]

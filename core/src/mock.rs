@@ -1,5 +1,5 @@
 //! A local HTTP server for tests: serves one request with a canned reply and hands back what it
-//! saw. The providers and feedback tests both post to it.
+//! saw. The providers' tests post to it.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -12,8 +12,6 @@ pub enum Reply {
     /// A 200 event stream, one chunk per event. `hold` keeps the connection open after them.
     Stream { events: Vec<String>, hold: bool },
     Status { code: u16, body: String },
-    /// A 302 to `location`.
-    Redirect(String),
 }
 
 /// What the mock server saw: the request line, the headers (lowercased names) and the body.
@@ -46,10 +44,6 @@ pub fn serve(reply: Reply) -> (String, mpsc::Receiver<Seen>) {
                     body.len()
                 );
                 let _ = socket.write_all(head.as_bytes()).and_then(|_| socket.write_all(body.as_bytes()));
-            }
-            Reply::Redirect(location) => {
-                let head = format!("HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-                let _ = socket.write_all(head.as_bytes());
             }
             Reply::Stream { events, hold } => {
                 let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";

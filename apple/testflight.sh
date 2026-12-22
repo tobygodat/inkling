@@ -1,18 +1,16 @@
 #!/bin/bash
-# Archives the native SwiftUI iPhone app from apple/ as Inkling (com.tobygodat.inkling, the App Store
-# Connect app the GPUI app ios/ used to ship to) in Release for a real iPhone, signs it for the App Store (team Q6NAWA42Y2) and uploads it to
+# Archives the native SwiftUI iPhone app from apple/ as Inkling (com.tobygodat.inkling) in
+# Release for a real iPhone, signs it for the App Store (team Q6NAWA42Y2) and uploads it to
 # TestFlight. The TestFlight workflow (.github/workflows/testflight.yml) runs it on a GitHub macOS
 # runner, so a build reaches the iPhone with the Mac closed.
 #
 #   apple/testflight.sh [build number]    archive, sign, upload
 #   apple/testflight.sh --archive-only    archive unsigned and stop; needs no key
 #
-# The build number defaults to the UTC time, as in ios/testflight.sh, so each upload is higher than
-# the last. The App Store Connect API key comes from the environment: APP_STORE_CONNECT_KEY_ID,
-# APP_STORE_CONNECT_ISSUER_ID and APP_STORE_CONNECT_KEY: the .p8 file's text, the same file in base64
-# (as the Keychain keeps it for ios/testflight.sh), or only the base64 between its BEGIN and END
-# lines, spaces and line breaks allowed. It must have the
-# Admin role, because only Admin keys may use the cloud-managed distribution certificate; any other
+# The build number defaults to the UTC time, so each upload is higher than the last. The App Store
+# Connect API key comes from the environment: APP_STORE_CONNECT_KEY_ID, APP_STORE_CONNECT_ISSUER_ID
+# and APP_STORE_CONNECT_KEY: the .p8 file's text, the same file in base64, or only the base64 between
+# its BEGIN and END lines, spaces and line breaks allowed. It must have the Admin role, because only Admin keys may use the cloud-managed distribution certificate; any other
 # role fails with "Cloud signing permission error". The key is written to a private temp folder for
 # the run and deleted after.
 #
@@ -38,7 +36,7 @@ display_name="Inkling"
 
 if [ "$archive_only" = 0 ]; then
   for name in APP_STORE_CONNECT_KEY_ID APP_STORE_CONNECT_ISSUER_ID APP_STORE_CONNECT_KEY; do
-    [ -n "${!name:-}" ] || { echo "error: $name is not set; see ios/README.md, TestFlight from the cloud" >&2; exit 1; }
+    [ -n "${!name:-}" ] || { echo "error: $name is not set" >&2; exit 1; }
   done
   # The key is rebuilt as a clean PEM from whatever form the secret holds, and checked before the
   # half hour of building: a password manager may keep it with literal \n, quotes, or its line
