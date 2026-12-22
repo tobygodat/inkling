@@ -1,0 +1,197 @@
+// dom_smoothie 0.20.0 readability.rs and matching.rs (LICENSE.dom_smoothie)
+namespace html
+
+fn property_name(n: Node) -> str {
+    if has(n,"property") {
+        for word in normalized(lower(attr(n,"property"))).split(" ") {
+            let parts = word.split(":")
+            let len = parts.len()
+            if (len == 2 || len == 3) && one(parts[len-2],"article dc dcterms og twitter") && one(parts[len-1],"author creator description published_time title site_name image") {
+                return "${parts[len-2]}:${parts[len-1]}"
+            }
+        }
+        return ""
+    }
+    let name = lower(attr(n,"name"))
+    let parts = name.replace(".",":").replace("-",":").split(":")
+    if parts.len() > 1 && !one(parts[0],"article dc dcterms og twitter parsely") { return "" }
+    if !one(parts[parts.len()-1],"author creator description title site_name") && !name.ends_with("pub-date") { return "" }
+    name.replace(".",":")
+}
+fn meta(d: Dom, tags: Vec<u64>, names: str) -> str {
+    for name in names.split(" ") {
+        let j = tags.len()
+        while j > 0 {
+            j -= 1
+            let i = tags[j]
+            if property_name(d.nodes[i]) == name {
+                let content = tidy(attr(d.nodes[i],"content"))
+                if !content.is_empty() { return move content }
+            }
+        }
+    }
+    ""
+}
+fn words(s: str) -> u64 {
+    let count: u64 = 0
+    for w in normalized(s).split(" ") { if !w.is_empty() { count += 1 } }
+    count
+}
+fn page_title(d: Dom) -> str {
+    let original = first_text(d,"title")
+    let title = original.clone()
+    let hierarchy = false
+    let first = title.len()
+    let last = first
+    let offset: u64 = 0
+    let split = ""
+    for c in original.chars() {
+        let ch = std.text.from_scalar(c)
+        if "|-–—\\/>»".contains(ch) {
+            if "\\/>»".contains(ch) { hierarchy = true }
+            if first == original.len() { first = offset+ch.len() }
+            last = offset
+            split.push(" ")
+        } else { split.push(ch) }
+        offset += ch.len()
+    }
+    if last < original.len() {
+        let end = last
+        end += 1
+        while end < original.len() && !original.is_char_boundary(end) { end += 1 }
+        if byte(original,end) == 32 { title = original[..last].clone().trim() }
+        if words(title) < 3 && byte(original,first) == 32 { title = original[first..].clone().trim() }
+    } else if original.contains(": ") {
+        let matched = for i in select(d,"h1,h2") { if text(d,i).trim() == original { break true } } else { false }
+        if !matched {
+            let parts = original.split(":")
+            title = parts[parts.len()-1].trim()
+            if words(title) < 3 { title = original[(original.find(":") ?? 0)+1..].clone().trim() }
+            else if words(parts[0]) > 5 { title = original.clone() }
+        }
+    } else if char_count(original) < 15 || char_count(original) > 150 {
+        let heading = first_text(d,"h1")
+        if !heading.is_empty() { title = move heading }
+    }
+    if words(title) <= 4 && (!hierarchy || words(title)+1 != words(split)) { return move original }
+    move title
+}
+fn similar(a: str, b: str) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    let x = lower(a)
+    let y = lower(b)
+    if x.contains(y) { return true }
+    let total: u64 = 0
+    let hit: u64 = 0
+    for w in normalized(y).split(" ") {
+        let n = char_count(w)
+        total += n
+        if one(w,x) { hit += n }
+    }
+    hit*4 > total*3
+}
+struct Metadata { title: str = "", author: str = "", site: str = "", published: str = "", excerpt: str = "" }
+fn field(obj: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    obj.field(key)?.as_str()?.trim()
+}
+fn structured(obj: std.json.Cursor, title: str) -> Metadata fails { std.json.Bad } {
+    let result = Metadata {}
+    let context = obj.field("@context")?
+    let url = context.as_str() ?? (field(context,"@vocab") ?? "")
+    if !one(url,"http://schema.org https://schema.org http://schema.org/ https://schema.org/") { return move result }
+    let kind = field(obj,"@type") ?? ""
+    if !contains_any(kind,"Article Report SocialMediaPosting BlogPosting DiscussionForumPosting APIReference") { return move result }
+    let name = field(obj,"name") ?? ""
+    let headline = field(obj,"headline") ?? ""
+    result.title = if name.is_empty() || (similar(headline,title) && !similar(name,title)) { headline.clone() } else { name.clone() }
+    if obj.get_field("author")? is .Some(author) {
+        result.author = field(author,"name") ?? ""
+        if result.author.is_empty() {
+            let names: Vec<str> = []
+            for j in 0..256 {
+                let entry: Option<std.json.Cursor> = try author.index(j)
+                let .Some(item) = entry else { break }
+                let label = field(item,"name") ?? ""
+                if !label.is_empty() { names.push(move label) }
+            }
+            result.author = std.text.join(names,", ")
+        }
+    }
+    if obj.get_field("publisher")? is .Some(publisher) { result.site = field(publisher,"name") ?? "" }
+    result.published = field(obj,"datePublished") ?? ""
+    result.excerpt = field(obj,"description") ?? ""
+    move result
+}
+fn json_metadata(d: Dom, title: str) -> Metadata {
+    for i in select(d,"script[type=application/ld+json]") {
+        let s = text(d,i).trim().replace("<![CDATA[","").replace("]]>","").trim()
+        let obj = std.json.Cursor.new(s)
+        if s.starts_with("[") {
+            for j in 0..256 {
+                let entry: Option<std.json.Cursor> = try obj.index(j)
+                let .Some(item) = entry else { break }
+                let data: Option<Metadata> = try structured(item,title)
+                if data is .Some(value) { if !value.title.is_empty() || !value.author.is_empty() { return value.clone() } }
+            }
+        } else {
+            let data = structured(obj,title) ?? Metadata {}
+            if !data.title.is_empty() || !data.author.is_empty() || !data.site.is_empty() || !data.published.is_empty() || !data.excerpt.is_empty() { return move data }
+        }
+    }
+    Metadata {}
+}
+fn byline(mut d: Dom, body: u64) -> str {
+    for i in descendants(d,body) {
+        if d.nodes[i].tag.starts_with("#") { continue }
+        let name = lower("${attr(d.nodes[i],"class")} ${attr(d.nodes[i],"id")}")
+        if attr(d.nodes[i],"rel") != "author" && !attr(d.nodes[i],"itemprop").contains("author") && !contains_any(name,"byline author dateline writtenby p-author") { continue }
+        let size = char_count(text(d,i).trim())
+        if size == 0 || size >= 100 { continue }
+        let who = for j in descendants(d,i) { if attr(d.nodes[j],"itemprop") == "name" { break j } } else { i }
+        let s = normalized(text(d,who))
+        detach(mut d,i)
+        return move s
+    }
+    ""
+}
+fn metadata(mut a: Article, base: str, term: str) -> str {
+    let tags = select(a.dom,"meta[content]")
+    let page = page_title(a.dom)
+    let data = json_metadata(a.dom,page)
+    let title = data.title.clone()
+    if title.is_empty() { title = meta(a.dom,tags,"dc:title dcterms:title og:title weibo:article:title weibo:webpage:title title twitter:title parsely-title") }
+    if title.is_empty() { title = page.clone() }
+    title = tidy(decode(title,false))
+    a.title = first_citation(a.dom)
+    if a.title.is_empty() { a.title = term.clone() }
+    if a.title.is_empty() { a.title = title.clone() }
+    if a.title.is_empty() { a.title = origin(base).split("://")[1].clone() }
+    a.site = if data.site.is_empty() { meta(a.dom,tags,"og:site_name") } else { data.site.clone() }
+    a.published = if data.published.is_empty() { meta(a.dom,tags,"article:published_time dcterms.available dcterms.created dcterms.issued parsely-pub-date weibo:article:create_at") } else { data.published.clone() }
+    a.excerpt = if data.excerpt.is_empty() { meta(a.dom,tags,"dc:description dcterms:description og:description weibo:article:description weibo:webpage:description description twitter:description") } else { data.excerpt.clone() }
+    a.excerpt = tidy(decode(a.excerpt,false))
+    a.site = tidy(decode(a.site,false))
+    let authors: Vec<str> = []
+    for i in select(a.dom,"meta[name=citation_author]") {
+        let author = tidy(attr(a.dom.nodes[i],"content"))
+        if !author.is_empty() { authors.push(move author) }
+    }
+    a.byline = data.author.clone()
+    if a.byline.is_empty() { a.byline = meta(a.dom,tags,"dc:creator dcterms:creator author parsely-author") }
+    if a.byline.is_empty() {
+        let author = meta(a.dom,tags,"article:author")
+        if !author.contains("://") { a.byline = move author }
+    }
+    if a.byline.is_empty() { a.byline = byline(mut a.dom,a.root) }
+    else { a.byline = tidy(decode(a.byline,false)) }
+    if a.byline.starts_with("By ") || a.byline.starts_with("by ") || a.byline.starts_with("BY ") { a.byline = a.byline[3..].clone().trim() }
+    if !authors.is_empty() { a.byline = std.text.join(authors,", ") }
+    move title
+}
+fn first_citation(d: Dom) -> str {
+    for i in select(d,"meta[name=citation_title]") {
+        let s = tidy(attr(d.nodes[i],"content"))
+        if !s.is_empty() { return move s }
+    }
+    ""
+}

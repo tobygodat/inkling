@@ -4,49 +4,8 @@ fn first_text(d: Dom, css: str) -> str {
     for i in select(d,css) { return tidy(text(d,i)) }
     ""
 }
-fn meta(d: Dom, tags: Vec<u64>, names: str) -> str {
-    for name in names.split(" ") {
-        for i in tags {
-            let key = attr(d.nodes[i],if has(d.nodes[i],"property") { "property" } else { "name" })
-            if lower(key).replace(".",":") == name {
-                let content = tidy(attr(d.nodes[i],"content"))
-                if !content.is_empty() { return move content }
-            }
-        }
-    }
-    ""
-}
-fn metadata(mut a: Article, base: str) {
-    let tags = select(a.dom,"meta[content]")
-    a.title = meta(a.dom,tags,"citation_title")
-    if a.title.is_empty() { a.title = first_text(a.dom,"h1.LWTagPage-title") }
-    if a.title.is_empty() { a.title = meta(a.dom,tags,"dc:title dcterms:title og:title weibo:article:title weibo:webpage:title title twitter:title parsely-title") }
-    if a.title.is_empty() {
-        a.title = first_text(a.dom,"title")
-        let headings = select(a.dom,"h1")
-        if !a.title.is_empty() && a.title.len() < 15 && headings.len() == 1 && first_text(a.dom,"h1").split(" ").len() > 4 { a.title = tidy(text(a.dom,headings[0])) }
-        for sep in " | , — , - , » ".split(",") {
-            let words = a.title.split(sep)
-            if words.len() > 1 && words[0].split(" ").len() >= 4 { a.title = words[0].clone(); break }
-        }
-    }
-    if a.title.is_empty() { a.title = origin(base).split("://")[1].clone() }
-    a.site = meta(a.dom,tags,"og:site_name")
-    a.published = meta(a.dom,tags,"article:published_time dcterms:available dcterms:created dcterms:issued parsely-pub-date weibo:article:create_at")
-    a.excerpt = meta(a.dom,tags,"dc:description dcterms:description og:description weibo:article:description weibo:webpage:description description twitter:description")
-    let authors: Vec<str> = []
-    for i in select(a.dom,"meta[name=citation_author]") {
-        let author = tidy(attr(a.dom.nodes[i],"content"))
-        if !author.is_empty() { authors.push(move author) }
-    }
-    a.byline = std.text.join(authors,", ")
-    if a.byline.is_empty() {
-        a.byline = meta(a.dom,tags,"dc:creator dcterms:creator author parsely-author")
-        if a.byline.is_empty() { a.byline = first_text(a.dom,"[rel=author],.byline,.author,[itemprop=author]") }
-        if a.byline.starts_with("By ") || a.byline.starts_with("by ") || a.byline.starts_with("BY ") { a.byline = a.byline[3..].clone().trim() }
-    }
-}
 fn strip(mut d: Dom, body: u64, title: str, strip_unlikely: bool) fails { Limit } {
+    let remove_title = true
     let ids = descendants(d,body)
     for i in ids {
         let t = d.nodes[i].tag.clone()
@@ -58,7 +17,7 @@ fn strip(mut d: Dom, body: u64, title: str, strip_unlikely: bool) fails { Limit 
             continue
         }
         if t == "a" && d.nodes[i].first == 0 && !has(d.nodes[i],"href") { detach(mut d,i); continue }
-        if one(t,"h1 h2") && tidy(text(d,i)) == title { d.nodes[i].tag = "#heading"; continue }
+        if remove_title && one(t,"h1 h2") && similar(title,text(d,i)) { remove_title = false; d.nodes[i].tag = "#heading"; continue }
         if t == "h1" { d.nodes[i].tag = "h2" }
         if t == "font" { d.nodes[i].tag = "span" }
     }
@@ -107,20 +66,21 @@ pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails {
     let budget: u64 = 8388608
     let notes = collect_notes(mut d,base,mut budget)?
     let marked = select(d,".instapaper_body,.LWTagPage-wikiSection .ContentStyles-tagBody")
-    let a = Article { dom: move d, images: move images, root: body }
-    metadata(mut a,base)
-    d = std.mem.replace(mut a.dom,Dom {})
+    let term = first_text(d,"h1.LWTagPage-title")
     if marked.len() == 1 {
         clear_children(mut d,body)
         insert(mut d,body,marked[0],0)?
     }
+    let a = Article { dom: move d, images: move images, root: body }
+    let title = metadata(mut a,base,term)
+    d = std.mem.replace(mut a.dom,Dom {})
     replace_breaks(mut d)?
     let original = move d
     let longest: u64 = 0
     let winner = Dom {}
     for attempt in 0..4 {
         let doc = original.clone()
-        strip(mut doc,body,a.title,attempt == 0)?
+        strip(mut doc,body,title,attempt == 0)?
         simplify(mut doc,body)?
         join_candidates(mut doc,body,attempt < 2)?
         prepare(mut doc,body,attempt < 2,attempt < 3)?
