@@ -3,8 +3,16 @@ import Observation
 import SwiftUI
 
 #if os(iOS)
-/// What Profile pushes: the same destinations a shortcut pins to the tab bar.
-typealias HubRoute = PinnedShortcut
+/// Profile and its destinations push onto the same stack as the originating list.
+enum PhoneRoute: Hashable {
+    case profile
+    case destination(PinnedShortcut)
+    case sourceItems(String)
+    case notebooks
+    case notebook(String)
+    case reader(String)
+    case document(String)
+}
 #endif
 
 /// Where the reader or writer is in the app: the section, the item or document chosen in it,
@@ -18,18 +26,12 @@ final class Navigator {
     /// The document open in Writing on the Mac, which the documents list highlights.
     var document: String?
     #if os(iOS)
-    /// What is open in each tab's stack on iPhone, so a citation or tab re-tap can navigate cleanly.
-    var inboxPath: [String] = []
-    var libraryPath: [String] = []
-    var writingPath: [DocumentRoute] = []
-    /// Profile's stack: `HubRoute`s, and the `String` id of a reader opened from one of them.
-    var profilePath = NavigationPath()
+    private var paths: [TabSlot: [PhoneRoute]] = [:]
+    @ObservationIgnored weak var sources: Sources?
     /// Shortcuts pinned by the user onto the bottom tab bar (persisted in UserDefaults).
     var pinnedShortcuts: [PinnedShortcut] = Navigator.loadPinnedShortcuts()
     /// Active pinned shortcut when the user tapped one directly from the tab bar.
     var activeShortcut: PinnedShortcut?
-    /// What is open in each pinned shortcut's stack, kept per shortcut so each tab returns as it was left.
-    var shortcutPaths: [PinnedShortcut: [String]] = [:]
     /// Per-tab paper scheme, palette and immersive state so switching away from a reading tab
     /// and back restores the exact scheme, harmonized dock palette and bars on frame 0 with zero flitter.
     var schemesBySlot: [TabSlot: ColorScheme] = [:]
@@ -47,6 +49,9 @@ final class Navigator {
     /// The system's Light or Dark, which the window's scheme hides while a reader's paper overrides it.
     var systemScheme: ColorScheme = .light
     var editingText = false
+    var searching = false
+    /// A committed open, independent of appear/disappear callbacks during a back swipe.
+    private(set) var pageOpenCount = 0
     #else
     /// The open reader's or writer's paper, so the Ask dock matches it.
     var macDetailPalette: Palette?
@@ -75,15 +80,11 @@ final class Navigator {
     }
 
     #if os(iOS)
-    private static let pinnedDefaultsKey = "inkling.pinnedTabs"
-    static let maxPinnedShortcuts = 2
+    private static let pinnedDefaultsKey = "inkling.tabShortcuts"
+    static let maxPinnedShortcuts = 3
 
-    /// The slots currently shown on the iPhone bottom tab bar: Inbox, Library, Writing, any
-    /// user-pinned shortcuts, and Profile on the far right.
     var tabSlots: [TabSlot] {
-        [.section(.inbox), .section(.library), .section(.writing)]
-            + pinnedShortcuts.map { .shortcut($0) }
-            + [.section(.profile)]
+        Section.sidebar.map(TabSlot.section) + pinnedShortcuts.map(TabSlot.shortcut)
     }
 
     var activeTabSlot: TabSlot {
@@ -93,70 +94,32 @@ final class Navigator {
 
     func isActiveSlot(_ slot: TabSlot) -> Bool { activeTabSlot == slot }
 
-    func path(for shortcut: PinnedShortcut) -> [String] {
-        shortcutPaths[shortcut] ?? []
+    var activePath: [PhoneRoute] { path(for: activeTabSlot) }
+
+    func path(for slot: TabSlot) -> [PhoneRoute] {
+        paths[slot] ?? []
     }
 
-    func setPath(_ path: [String], for shortcut: PinnedShortcut) {
-        if shortcutPaths[shortcut] ?? [] != path { shortcutPaths[shortcut] = path }
+    func setPath(_ newPath: [PhoneRoute], for slot: TabSlot) {
+        guard path(for: slot) != newPath else { return }
+        paths[slot] = newPath.isEmpty ? nil : newPath
     }
 
-    /// Whether `itemId`'s reader is still pushed on `slot`'s stack, so a reader leaving the
-    /// screen keeps its tab's paper only while a pop or tab switch hasn't taken it away.
     func isReading(_ itemId: String, in slot: TabSlot) -> Bool {
-        switch slot {
-        case .section(.inbox): inboxPath.contains(itemId)
-        case .section(.library): libraryPath.contains(itemId)
-        case .section(.profile): profileDepth(of: itemId) != nil
-        case .shortcut(let shortcut): path(for: shortcut).contains(itemId)
-        default: false
-        }
+        path(for: slot).contains(.reader(itemId))
     }
 
-    /// Only the frontmost reader can change this tab's tools or Ask context.
     func isTopReader(_ itemID: String, in slot: TabSlot) -> Bool {
-        switch slot {
-        case .section(.inbox): inboxPath.last == itemID
-        case .section(.library): libraryPath.last == itemID
-        case .section(.profile): profileDepth(of: itemID) == profilePath.count
-        case .shortcut(let shortcut): path(for: shortcut).last == itemID
-        case .section(.writing): false
-        }
+        path(for: slot).last == .reader(itemID)
     }
 
-    /// How many entries of Profile's stack end at `itemId`'s reader, nil when it isn't pushed.
-    /// A `NavigationPath` can't be read back, so each prefix is compared against itself with
-    /// its last entry swapped for `itemId`.
-    private func profileDepth(of itemId: String) -> Int? {
-        var rest = profilePath
-        while !rest.isEmpty {
-            var probe = rest
-            probe.removeLast()
-            probe.append(itemId)
-            if probe == rest { return rest.count }
-            rest.removeLast()
-        }
-        return nil
-    }
+    func isAtRoot(slot: TabSlot) -> Bool { path(for: slot).isEmpty }
 
-    func isAtRoot(slot: TabSlot) -> Bool {
-        switch slot {
-        case .section(.inbox): inboxPath.isEmpty
-        case .section(.library): libraryPath.isEmpty
-        case .section(.writing): writingPath.isEmpty
-        case .section(.profile): profilePath.isEmpty
-        case .shortcut(let shortcut): path(for: shortcut).isEmpty
-        }
-    }
+    func popToRoot(slot: TabSlot) { setPath([], for: slot) }
 
-    func popToRoot(slot: TabSlot) {
-        switch slot {
-        case .section(.inbox): if !inboxPath.isEmpty { inboxPath = [] }
-        case .section(.library): if !libraryPath.isEmpty { libraryPath = [] }
-        case .section(.writing): if !writingPath.isEmpty { writingPath = [] }
-        case .section(.profile): if !profilePath.isEmpty { profilePath = NavigationPath() }
-        case .shortcut(let shortcut): setPath([], for: shortcut)
-        }
+    func openProfile() {
+        guard activePath.isEmpty else { return }
+        setPath([.profile], for: activeTabSlot)
     }
 
     // MARK: Pins
@@ -198,15 +161,25 @@ final class Navigator {
     private func forget(_ shortcut: PinnedShortcut) {
         if activeShortcut == shortcut { activeShortcut = nil }
         let slot = TabSlot.shortcut(shortcut)
-        shortcutPaths[shortcut] = nil
+        paths[slot] = nil
         schemesBySlot[slot] = nil
         palettesBySlot[slot] = nil
         barsBySlot[slot] = nil
     }
 
     private static func loadPinnedShortcuts() -> [PinnedShortcut] {
-        let raw = UserDefaults.standard.stringArray(forKey: pinnedDefaultsKey) ?? []
-        return Array(raw.compactMap(PinnedShortcut.init(rawValue:)).prefix(maxPinnedShortcuts))
+        let defaults = UserDefaults.standard
+        // Give existing installations Appearance plus both previous pins. An explicit
+        // unpin in the new layout must survive a restart, including an empty list.
+        let saved = defaults.stringArray(forKey: pinnedDefaultsKey)
+        let old = defaults.stringArray(forKey: "inkling.pinnedTabs") ?? []
+        let raw = saved ?? ([PinnedShortcut.appearance.rawValue] + old)
+        var pins: [PinnedShortcut] = []
+        for pin in raw.compactMap(PinnedShortcut.init(rawValue:)) where !pins.contains(pin) {
+            pins.append(pin)
+            if pins.count == maxPinnedShortcuts { break }
+        }
+        return pins
     }
 
     private static func savePinnedShortcuts(_ shortcuts: [PinnedShortcut]) {
@@ -267,25 +240,24 @@ final class Navigator {
         activeShortcut = nil
         section = .writing
         document = id
-        let route = [DocumentRoute(id: id)]
-        if writingPath != route { writingPath = route }
+        let route = [PhoneRoute.document(id)]
+        if activePath != route {
+            pageOpenCount += 1
+            setPath(route, for: .section(.writing))
+        }
     }
 
-    /// Profile and a pinned shortcut keep what they open on their own stack, popping back to it
-    /// when it is open already, so one item never has two readers on a tab.
+    /// A citation in a reader reached from Profile or a shortcut stays with
+    /// that stack. Reopening one of its readers goes back to the original.
     private func openHere(_ id: String) -> Bool {
-        if let activeShortcut {
-            var path = path(for: activeShortcut)
-            if let index = path.firstIndex(of: id) { path.removeSubrange((index + 1)...) } else { path.append(id) }
-            setPath(path, for: activeShortcut)
-            return true
-        }
-        guard section == .profile else { return false }
-        if let depth = profileDepth(of: id) {
-            if depth < profilePath.count { profilePath.removeLast(profilePath.count - depth) }
+        var path = activePath
+        guard activeShortcut != nil || path.contains(.profile) else { return false }
+        if let index = path.firstIndex(of: .reader(id)) {
+            path.removeSubrange((index + 1)...)
         } else {
-            profilePath.append(id)
+            path.append(.reader(id))
         }
+        setPath(path, for: activeTabSlot)
         return true
     }
     #endif
@@ -295,16 +267,17 @@ final class Navigator {
     func open(_ item: Item, at passage: Passage? = nil) {
         self.passage = passage.map { (item.id, $0) }
         #if os(iOS)
+        if !isTopReader(item.id, in: activeTabSlot) { pageOpenCount += 1 }
         if openHere(item.id) { return }
         #endif
+        #if os(iOS)
+        let home: Section = (sources?.routesToLibrary(item) ?? (item.kind != .article)) ? .library : .inbox
+        #else
         let home: Section = item.kind == .article ? .inbox : .library
+        #endif
         section = home
         #if os(iOS)
-        if home == .inbox {
-            if inboxPath.last != item.id { inboxPath = [item.id] }
-        } else if libraryPath.last != item.id {
-            libraryPath = [item.id]
-        }
+        setPath([.reader(item.id)], for: .section(home))
         #else
         selection = item.id
         #endif

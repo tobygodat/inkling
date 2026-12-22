@@ -146,14 +146,16 @@ final class Account {
             report = applied
             syncStopped = false
             readwiseConnected = applied.readwiseConnected
-            if applied.importedCount > 0 || applied.booksAdded > 0 || applied.positionsUpdated > 0 || applied.highlightsUpdated > 0 {
+            if applied.artworkUpdated > 0 { ThumbnailStore.shared.retryMissing() }
+            if applied.importedCount > 0 || applied.artworkUpdated > 0 || applied.booksAdded > 0
+                || applied.positionsUpdated > 0 || applied.highlightsUpdated > 0 {
                 shelf.reload()
             }
             if !applied.touchedDocs.isEmpty {
                 shelf.reloadDocuments()
             }
             if let writer = shelf.activeWriter, applied.touchedDocs.contains(writer.id) {
-                writer.reloadFromSync(shelf.readDocument(writer.id))
+                writer.reloadFromSync(try shelf.readDocument(writer.id))
             }
             if applied.importedCount > 0 {
                 // Upload newly parsed articles right away so other devices download them without re-parsing.

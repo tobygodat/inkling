@@ -78,8 +78,11 @@ EOF
     if [ ${#devices[@]} -gt 1 ]; then units=("${runs[@]}"); else units=("${runs[*]}"); fi
     want=0
     for unit in "${units[@]}"; do want=$((want + $(tr ' ' '\n' <<<"$unit" | sed 's/@.*//' | sort -u | wc -l))); done
+    # Isolate the App Group and share-sheet name so the test can't queue its
+    # fixture in a regular Inkling installation on this Simulator.
     xcodebuild build-for-testing -project apple/Inkling.xcodeproj -scheme PhoneSnapshots \
-      -destination 'generic/platform=iOS Simulator' -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO -quiet
+      -destination 'generic/platform=iOS Simulator' -derivedDataPath "$derived" \
+      INKLING_BUNDLE_ID=com.tobygodat.inkling.native.snaps INKLING_DISPLAY_NAME="Inkling QA" CODE_SIGN_IDENTITY=- -quiet
     echo "ok   built for testing after ${SECONDS}s"
     xctestrun=$(ls "$derived"/Build/Products/PhoneSnapshots_*.xctestrun | head -1)
     logs="$derived/iphone-logs"

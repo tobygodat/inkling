@@ -1,8 +1,5 @@
 import InklingCore
 import SwiftUI
-#if os(iOS)
-import UIKit
-#endif
 
 /// One section's screen: the Inbox and the Library with search at the top, Writing's documents,
 /// or Profile.
@@ -15,12 +12,15 @@ struct SectionView: View {
     #endif
     let section: Section
     @State private var query = ""
+    #if os(iOS)
+    @State private var bookFilter: BookFilter = .all
+    #endif
 
     var body: some View {
         content
             .navigationTitle(section.title)
             #if os(iOS)
-            .navigationBarTitleDisplayMode(.large)
+            .phoneListPage(root: .section(section), place: .screen(section))
             #endif
             .toolbar {
                 if section == .inbox || section == .library {
@@ -35,7 +35,12 @@ struct SectionView: View {
     @ViewBuilder private var content: some View {
         switch section {
         case .writing:
+            #if os(iOS)
+            DocumentListView(query: query)
+                .phoneSearch(text: $query, prompt: "Draft titles and excerpts")
+            #else
             DocumentListView()
+            #endif
         case .inbox:
             inbox
         case .library:
@@ -57,17 +62,72 @@ struct SectionView: View {
             SearchField(query: $query, prompt: "Titles and authors")
         })
         #else
-        ItemList(groups: [("", Self.found(shelf.books, query))]) {
+        ItemList(groups: [("", Self.found(shelf.library(bookFilter), query))]) {
             libraryEmpty
+        } header: {
+            BookFilterPicker(filter: $bookFilter)
         }
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: palette.prompt("Titles and authors"))
-        .background(SearchPromptStyle(prompt: "Titles and authors", color: palette.muted))
-        .navigationBarTitleDisplayMode(.large)
+        .phoneSearch(text: $query, prompt: "Titles and authors")
         #endif
     }
 
     @ViewBuilder private var libraryEmpty: some View {
-        if query.isEmpty {
+        if !query.isEmpty {
+            EmptyState(
+                "No Results for “\(query)”",
+                systemImage: "magnifyingglass",
+                description: "Check the spelling or try a new search."
+            )
+        } else {
+            #if os(iOS)
+            switch bookFilter {
+            case .all:
+                EmptyState(
+                    "Your library is empty",
+                    systemImage: "books.vertical",
+                    description: "Add an EPUB or a PDF with text."
+                ) {
+                    Button("Add a Book") { navigator.addingBook = true }
+                        .buttonStyle(InklingPrimaryButtonStyle())
+                }
+            case .reading:
+                EmptyState(
+                    "Nothing in progress",
+                    systemImage: "book",
+                    description: "Books you start reading appear here until you finish them."
+                ) {
+                    if !shelf.books.isEmpty {
+                        Button("Show All") { bookFilter = .all }
+                            .buttonStyle(InklingPrimaryButtonStyle())
+                            .accessibilityIdentifier("library-show-all")
+                    }
+                }
+            case .finished:
+                EmptyState(
+                    "No finished books",
+                    systemImage: "checkmark.circle",
+                    description: "Finish reading a book, or mark one as finished, and it stays here."
+                ) {
+                    if !shelf.books.isEmpty {
+                        Button("Show All") { bookFilter = .all }
+                            .buttonStyle(InklingPrimaryButtonStyle())
+                            .accessibilityIdentifier("library-show-all")
+                    }
+                }
+            case .archived:
+                EmptyState(
+                    "No archived books",
+                    systemImage: "archivebox",
+                    description: "Swipe a book to archive it. You can bring it back anytime."
+                ) {
+                    if !shelf.books.isEmpty {
+                        Button("Show All") { bookFilter = .all }
+                            .buttonStyle(InklingPrimaryButtonStyle())
+                            .accessibilityIdentifier("library-show-all")
+                    }
+                }
+            }
+            #else
             EmptyState(
                 "Your library is empty",
                 systemImage: "books.vertical",
@@ -76,13 +136,32 @@ struct SectionView: View {
                 Button("Add a Book") { navigator.addingBook = true }
                     .buttonStyle(InklingPrimaryButtonStyle())
             }
-        } else {
-            EmptyState(
-                "No Results for “\(query)”",
-                systemImage: "magnifyingglass",
-                description: "Check the spelling or try a new search."
-            )
+            #endif
         }
+    }
+
+    private var showingInProgress: Bool {
+        #if os(iOS)
+        navigator.filter == .inProgress
+        #else
+        false
+        #endif
+    }
+
+    private var emptyInboxDescription: String {
+        #if os(iOS)
+        "Choose Inkling in the share sheet or save a link here to read offline."
+        #else
+        "Save a link and it waits here, newest first, until you’re done with it."
+        #endif
+    }
+
+    private var showingImport: Bool {
+        #if os(iOS)
+        navigator.filter == .all && (shelf.sharedInbox.importing != nil || !shelf.sharedInbox.failures.isEmpty)
+        #else
+        false
+        #endif
     }
 
     private var inbox: some View {
@@ -95,11 +174,22 @@ struct SectionView: View {
                     systemImage: "magnifyingglass",
                     description: "Check the spelling or try a new search."
                 )
+            } else if showingImport {
+                Color.clear
+            } else if showingInProgress {
+                EmptyState(
+                    "No unfinished articles",
+                    systemImage: "book",
+                    description: "Articles you start reading appear here until you finish them."
+                ) {
+                    Button("Show All") { navigator.filter = .all }
+                        .buttonStyle(InklingPrimaryButtonStyle())
+                }
             } else if navigator.filter == .saved || (navigator.filter == .all && !shelf.account.signedIn) {
                 EmptyState(
                     "Nothing to read yet",
                     systemImage: "tray",
-                    description: "Save a link and it waits here, newest first, until you’re done with it."
+                    description: emptyInboxDescription
                 ) {
                     Button("Save a Link") { navigator.savingLink = true }
                         .buttonStyle(InklingPrimaryButtonStyle())
@@ -117,7 +207,7 @@ struct SectionView: View {
                             #if os(macOS)
                             openSettings()
                             #else
-                            navigator.section = .profile
+                            navigator.openProfile()
                             #endif
                         }
                         .buttonStyle(InklingPrimaryButtonStyle())
@@ -131,12 +221,13 @@ struct SectionView: View {
                 SearchField(query: $query, prompt: "Titles, authors and sites")
                 #endif
                 FilterPicker(filter: $navigator.filter)
+                #if os(iOS)
+                SharedLinkStatus()
+                #endif
             }
         }
         #if os(iOS)
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: palette.prompt("Titles, authors and sites"))
-        .background(SearchPromptStyle(prompt: "Titles, authors and sites", color: palette.muted))
-        .navigationBarTitleDisplayMode(.large)
+        .phoneSearch(text: $query, prompt: "Titles, authors and sites")
         #endif
     }
 
@@ -180,111 +271,151 @@ private struct SearchField: View {
     }
 }
 #else
-/// Colors the enclosing navigation item's `UISearchTextField` placeholder in Inkling's `muted`
-/// token, because SwiftUI's `.searchable(prompt:)` forwards only plain text to `UISearchBar` and
-/// UIKit's default placeholder reads below 4.5:1 on the search pill.
-private struct SearchPromptStyle: UIViewRepresentable {
+extension View {
+    func phoneListPage(root: TabSlot?, place: AskPlace?, depth: Int = 0) -> some View {
+        modifier(PhoneListPage(root: root, place: place, depth: depth))
+    }
+
+    func phoneSearch(text: Binding<String>, prompt: String) -> some View {
+        modifier(PhoneSearch(text: text, prompt: prompt))
+    }
+}
+
+private struct PhoneListPage: ViewModifier {
+    @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(Navigator.self) private var navigator
+    @Environment(\.phoneSlot) private var slot
+    let root: TabSlot?
+    let place: AskPlace?
+    let depth: Int
+
+    func body(content: Content) -> some View {
+        let covered = reduceMotion && navigator.path(for: slot).count > depth
+        let fade = covered ? nil : InklingMotion.reduced.delay(0.12)
+        // UIKit fades the list and footer separately on a cross-fade. Keep rows
+        // outside the footer's bounds even on the intermediate frames.
+        VStack(spacing: 0) {
+            content.frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+            PhonePageFooter(place: place)
+                .opacity(covered ? 0 : 1)
+                .animation(fade, value: covered)
+        }
+        .background(Color(palette.ground).ignoresSafeArea())
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(removing: root == nil ? nil : .title)
+        .toolbar {
+            if let root {
+                ToolbarItem(placement: .topBarLeading) {
+                    ProfileButton()
+                        .opacity(covered ? 0 : 1)
+                        .animation(fade, value: covered)
+                }
+                .sharedBackgroundVisibility(.hidden)
+                ToolbarItem(placement: .topBarLeading) {
+                    Text(root.title)
+                        .font(.serif(32, weight: .semibold, relativeTo: .largeTitle))
+                        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                        .foregroundStyle(Color(palette.ink))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("page-heading")
+                        .opacity(covered ? 0 : 1)
+                        .animation(fade, value: covered)
+                }
+                .sharedBackgroundVisibility(.hidden)
+            }
+        }
+    }
+}
+
+/// Keep the query and its close button on the same page as the results.
+/// The system's bottom search toolbar can disappear on an interactive pop.
+private struct PhoneSearch: ViewModifier {
+    @Environment(Navigator.self) private var navigator
+    @Environment(\.palette) private var palette
+    @Binding var text: String
     let prompt: String
-    let color: UIColor
+    @State private var presented = false
+    @FocusState private var typing: Bool
 
-    func makeUIView(context: Context) -> Probe {
-        let probe = Probe()
-        probe.configure(prompt: prompt, color: color)
-        return probe
+    func body(content: Content) -> some View {
+        // The field must survive a switch between the list and its empty state.
+        ZStack { content }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if presented { searchBar }
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Search", systemImage: "magnifyingglass") { presented = true }
+                }
+            }
+            .toolbarVisibility(presented ? .hidden : .visible, for: .navigationBar)
+            .onChange(of: presented) {
+                navigator.searching = presented
+                typing = presented
+            }
+            .onAppear { navigator.searching = presented }
+            .onDisappear {
+                typing = false
+                navigator.searching = false
+            }
     }
 
-    func updateUIView(_ probe: Probe, context: Context) {
-        probe.configure(prompt: prompt, color: color)
-    }
-
-    final class Probe: UIView {
-        private var prompt = ""
-        private var color: UIColor = .label
-        private var attempts = 0
-        private var scheduled = false
-
-        override init(frame: CGRect) {
-            super.init(frame: frame)
-            backgroundColor = .clear
-            isUserInteractionEnabled = false
-            isAccessibilityElement = false
-            accessibilityElementsHidden = true
-            registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
-                self.scheduleApply()
-            }
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
-
-        func configure(prompt: String, color: UIColor) {
-            self.prompt = prompt
-            self.color = color
-            attempts = 0
-            _ = applyNow()
-            scheduleApply()
-        }
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            guard window != nil else { return }
-            attempts = 0
-            _ = applyNow()
-            scheduleApply()
-        }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            _ = applyNow()
-        }
-
-        private func scheduleApply() {
-            guard !scheduled else { return }
-            scheduled = true
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.scheduled = false
-                let applied = self.applyNow()
-                if !applied, self.window != nil, self.attempts < 8 {
-                    self.attempts += 1
-                    self.scheduleApply()
+    private var searchBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .accessibilityHidden(true)
+                TextField("Search", text: $text, prompt: palette.prompt(prompt))
+                    .textFieldStyle(.plain)
+                    .font(.inter(16, relativeTo: .body))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .focused($typing)
+                    .accessibilityIdentifier("list-search")
+                if !text.isEmpty {
+                    Button {
+                        text = ""
+                        typing = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(Color(palette.muted))
+                            .frame(width: 44, height: 44)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(InklingPressStyle())
+                    .accessibilityLabel("Clear text")
                 }
             }
-        }
-
-        private func applyNow() -> Bool {
-            guard let field = searchField() else { return false }
-            let existing = field.attributedPlaceholder
-            let currentColor = existing.flatMap {
-                $0.length > 0 ? $0.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor : nil
+            .padding(.leading, 14)
+            .padding(.trailing, text.isEmpty ? 14 : 0)
+            .frame(minHeight: 44)
+            .background(Color(palette.segment), in: .capsule)
+            Button {
+                text = ""
+                presented = false
+            } label: {
+                Image(systemName: "xmark")
+                    .frame(width: 44, height: 44)
+                    .contentShape(.circle)
             }
-            if existing?.string != prompt || currentColor != color {
-                var attributes: [NSAttributedString.Key: Any] = [:]
-                if let existing, existing.length > 0 {
-                    attributes = existing.attributes(at: 0, effectiveRange: nil)
-                }
-                attributes[.foregroundColor] = color
-                field.attributedPlaceholder = NSAttributedString(string: prompt, attributes: attributes)
-            }
-            return true
+            .buttonStyle(InklingPressStyle())
+            .glassEffect(.regular.interactive())
+            .accessibilityLabel("Close search")
+            .accessibilityIdentifier("close-search")
         }
-
-        private func searchField() -> UISearchTextField? {
-            var responder: UIResponder? = self
-            while let next = responder {
-                if let controller = next as? UIViewController,
-                   let field = controller.navigationItem.searchController?.searchBar.searchTextField {
-                    return field
-                }
-                responder = next.next
-            }
-            return nil
-        }
+        .foregroundStyle(Color(palette.ink))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 5)
+        .background(Color(palette.ground))
     }
 }
 #endif
 
-/// All · Saved · Newsletters · Feeds.
+/// Source filters, plus a way to pick up unfinished articles on iPhone.
 struct FilterPicker: View {
     @Binding var filter: InboxFilter
 
@@ -304,14 +435,14 @@ struct FilterPicker: View {
                     } label: {
                         Text(option.title)
                             .font(.inter(14, weight: .semibold, relativeTo: .subheadline))
-                            .foregroundStyle(Color(selected ? palette.ink : palette.muted))
+                            .foregroundStyle(Color(selected ? palette.navigation : palette.muted))
                             .fixedSize()
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(.rect)
                             .overlay(alignment: .bottom) {
                                 if selected {
                                     Capsule()
-                                        .fill(Color(palette.ink))
+                                        .fill(Color(palette.navigation))
                                         .frame(width: 34, height: 2.5)
                                         .matchedGeometryEffect(id: reduceMotion ? option : .all, in: selection)
                                         .transition(reduceMotion ? .opacity : .identity)
@@ -331,6 +462,7 @@ struct FilterPicker: View {
                 }
             } label: {
                 Label(filter.title, systemImage: "line.3.horizontal.decrease")
+                    .foregroundStyle(Color(palette.navigation))
                     .font(.inter(15, weight: .medium, relativeTo: .body))
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .contentShape(.rect)
@@ -338,7 +470,7 @@ struct FilterPicker: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("inbox-filter")
-        .sensoryFeedback(.selection, trigger: filter)
+        .selectionFeedback(trigger: filter)
     }
     #else
     var body: some View {
@@ -390,11 +522,9 @@ struct ArchiveView: View {
         }
         .navigationTitle("Archive")
         #if os(iOS)
-        .navigationBarTitleDisplayMode(.large)
-        #endif
+        .phoneSearch(text: $query, prompt: "Titles, authors and sites")
+        #else
         .searchable(text: $query, prompt: palette.prompt("Titles, authors and sites"))
-        #if os(iOS)
-        .background(SearchPromptStyle(prompt: "Titles, authors and sites", color: palette.muted))
         #endif
     }
 }
@@ -475,7 +605,11 @@ struct HighlightsView: View {
                                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                         .contentShape(Rectangle())
                                 }
+                                #if os(iOS)
+                                .buttonStyle(InklingRowPressStyle())
+                                #else
                                 .buttonStyle(.plain)
+                                #endif
                                 .accessibilityIdentifier("saved-passage")
                                 .contextMenu {
                                     Button("Copy Quote", systemImage: "doc.on.doc") {
@@ -498,16 +632,14 @@ struct HighlightsView: View {
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
                 #if os(iOS)
-                .contentMargins(.bottom, PhoneTabDock.reservedHeight + 12, for: .scrollContent)
+                .contentMargins(.bottom, 32, for: .scrollContent)
                 #endif
             }
         }
         .background(Color(palette.ground))
         .navigationTitle("Highlights")
         #if os(iOS)
-        .navigationBarTitleDisplayMode(.large)
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: palette.prompt(prompt))
-        .background(SearchPromptStyle(prompt: prompt, color: palette.muted))
+        .phoneSearch(text: $query, prompt: prompt)
         #else
         .safeAreaInset(edge: .top) {
             SearchField(query: $query, prompt: prompt)
@@ -519,7 +651,7 @@ struct HighlightsView: View {
 }
 
 /// Calm, centered empty state in Inkling's Inter typography on Ground.
-private struct EmptyState<Actions: View>: View {
+struct EmptyState<Actions: View>: View {
     @Environment(\.palette) private var palette
     let title: String
     let systemImage: String
@@ -561,7 +693,7 @@ private struct EmptyState<Actions: View>: View {
     }
 }
 
-private extension EmptyState where Actions == EmptyView {
+extension EmptyState where Actions == EmptyView {
     init(_ title: String, systemImage: String, description: String? = nil) {
         self.init(title, systemImage: systemImage, description: description) {
             EmptyView()

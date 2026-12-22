@@ -45,9 +45,55 @@ struct ReadingRows: View {
 }
 
 #if os(iOS)
-/// Profile on iPhone: a two-column grid of Highlights, Archive, Appearance and AI Provider, with
-/// Account & Feeds and Newsletters once signed in. Every tile and the gear push a `HubRoute`, so a
-/// re-tap of the tab always pops to here. A tile's context menu pins it to the tab bar.
+struct ProfileActions: View {
+    @Environment(Shelf.self) private var shelf
+    @Environment(Navigator.self) private var navigator
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if shelf.account.signedIn {
+            Button("Sync Now", systemImage: "arrow.triangle.2.circlepath") {
+                shelf.account.syncNow()
+            }
+            Divider()
+        }
+        Menu("Pin to Tab Bar", systemImage: "pin") {
+            ForEach(PinnedShortcut.allCases) { shortcut in
+                if navigator.isPinned(shortcut) {
+                    Button {
+                        withAnimation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy) {
+                            navigator.unpin(shortcut)
+                        }
+                    } label: {
+                        Label(shortcut.title, systemImage: "checkmark")
+                    }
+                } else if navigator.canPinMore {
+                    Button {
+                        withAnimation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy) {
+                            navigator.pin(shortcut)
+                        }
+                    } label: {
+                        Label(shortcut.title, systemImage: shortcut.symbol)
+                    }
+                } else {
+                    Menu {
+                        ForEach(navigator.pinnedShortcuts) { existing in
+                            Button("Replace \(existing.title)", systemImage: "arrow.left.arrow.right") {
+                                withAnimation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy) {
+                                    navigator.replacePin(existing, with: shortcut)
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(shortcut.title, systemImage: shortcut.symbol)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The activity summary and destinations share the same push and pin behavior.
 struct ProfileView: View {
     @Environment(Shelf.self) private var shelf
     @Environment(Navigator.self) private var navigator
@@ -58,70 +104,42 @@ struct ProfileView: View {
 
     private var account: Account { shelf.account }
 
-    private var columns: [GridItem] {
-        let column = GridItem(.flexible(), spacing: 12)
-        return dynamicTypeSize.isAccessibilitySize ? [column] : [column, column]
-    }
-
-    private var textLineLimit: Int {
-        dynamicTypeSize.isAccessibilitySize ? 3 : 2
-    }
-
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                accountBanner
-
-                LazyVGrid(columns: columns, spacing: 12) {
-                    tile(.highlights, id: "profile-highlights", subtitle: count(shelf.totalHighlightCount, "saved", "saved")) {
-                        tileIcon(PinnedShortcut.highlights.symbol)
-                    }
-                    tile(.archive, id: "profile-archive", subtitle: count(shelf.archive.count, "item", "items")) {
-                        tileIcon(PinnedShortcut.archive.symbol)
-                    }
-                    tile(.appearance, id: "profile-appearance", subtitle: "\(toneLabel(shelf.look.tone)) · \(PageTypography(shelf.look).sizeLabel) pt") {
-                        tonePreviewBadge
-                    }
-                    tile(.provider, id: "profile-provider", subtitle: providerLabel(provider: shelf.currentProvider)) {
-                        tileIcon(PinnedShortcut.provider.symbol)
-                    }
-                    if account.signedIn {
-                        tile(.account, id: "settings", subtitle: accountSubtitle) {
-                            tileIcon(PinnedShortcut.account.symbol)
-                        }
-                        newsletterTile
-                    }
+            VStack(alignment: .leading, spacing: 0) {
+                ActivityLink().contextMenu { pinOptions(.activity) }
+                Divider().overlay(Color(palette.hairline))
+                row(.highlights, id: "profile-highlights", detail: "\(shelf.totalHighlightCount + shelf.sources.markCount)")
+                row(.archive, id: "profile-archive", detail: "\(shelf.archive.count)")
+                row(.sources, id: "profile-sources", detail: sourceDetail)
+                Divider().overlay(Color(palette.hairline)).padding(.vertical, 6)
+                row(.appearance, id: "profile-appearance", detail: "\(toneLabel(shelf.look.tone)) · \(PageTypography(shelf.look.scaled(for: dynamicTypeSize)).sizeLabel) pt")
+                Button { editingTabs = true } label: {
+                    label("Tabs & haptics", icon: "slider.horizontal.3", detail: "")
                 }
+                .buttonStyle(InklingRowPressStyle())
+                .accessibilityIdentifier("hub-edit-tabs")
+                row(.provider, id: "profile-provider", detail: providerLabel(provider: shelf.currentProvider))
+                if account.signedIn {
+                    row(.account, id: "settings", detail: accountSubtitle)
+                    newsletter
+                }
+                accountBanner.padding(.top, 18)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, PhoneTabDock.reservedHeight + 24)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 32)
         }
         .background(Color(palette.ground).ignoresSafeArea())
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) { ProfilePhotoEditor() }
+                .sharedBackgroundVisibility(.hidden)
+        }
         .sheet(isPresented: $editingTabs) {
             CustomizeTabBarSheet()
                 .environment(\.palette, palette)
                 .tint(Color(palette.ink))
                 .presentationDetents([.large])
                 .presentationBackground(Color(palette.ground))
-        }
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Button {
-                    editingTabs = true
-                } label: {
-                    Image(systemName: "pin")
-                        .font(.system(size: 16, weight: .medium))
-                }
-                .accessibilityLabel("Customize Tab Bar")
-                .accessibilityIdentifier("hub-edit-tabs")
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("Account Settings", systemImage: "gearshape") {
-                    navigator.profilePath.append(HubRoute.account)
-                }
-                .accessibilityIdentifier("profile-account")
-            }
         }
     }
 
@@ -134,6 +152,12 @@ struct ProfileView: View {
         return account.readwiseConnected ? "\(feeds) · Readwise" : feeds
     }
 
+    private var sourceDetail: String {
+        if shelf.sources.working != nil { return "Updating…" }
+        let count = shelf.sources.catalog.connections.filter { $0.kind.refreshable }.count
+        return count == 0 ? "Import" : "\(count) connected"
+    }
+
     /// Signing in while signed out, and a sync that stopped. Nothing shows while sync works.
     @ViewBuilder private var accountBanner: some View {
         if !account.signedIn {
@@ -144,7 +168,7 @@ struct ProfileView: View {
                     Text("Sign in with Google")
                         .font(.inter(16, weight: .semibold, relativeTo: .body))
                         .foregroundStyle(Color(palette.ink))
-                        .lineLimit(textLineLimit)
+                        .lineLimit(nil)
                     Spacer(minLength: 8)
                     if account.signingIn {
                         ProgressView().controlSize(.small)
@@ -159,8 +183,8 @@ struct ProfileView: View {
                 .padding(.horizontal, 18)
                 .padding(.vertical, 14)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(cardBackground)
-                .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .background(Color(palette.segment), in: .rect(cornerRadius: 16))
+                .contentShape(.rect)
             }
             .buttonStyle(InklingPressStyle(scale: 0.975, pressedOpacity: 0.9))
             .disabled(account.signingIn)
@@ -174,7 +198,7 @@ struct ProfileView: View {
                 Text("Sync stopped")
                     .font(.inter(15, weight: .semibold, relativeTo: .callout))
                     .foregroundStyle(Color(palette.ink))
-                    .lineLimit(textLineLimit)
+                    .lineLimit(nil)
                 Spacer(minLength: 8)
                 Button("Try again") { account.syncNow() }
                     .buttonStyle(InklingPrimaryButtonStyle(compact: true))
@@ -182,144 +206,95 @@ struct ProfileView: View {
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
-            .background(cardBackground)
+            .background(Color(palette.segment), in: .rect(cornerRadius: 16))
         }
     }
 
-    /// Copies the newsletter address once the server has given one.
-    @ViewBuilder private var newsletterTile: some View {
+    @ViewBuilder private var newsletter: some View {
         if let address = account.newsletterAddress {
-            Button {
-                account.copyNewsletterAddress()
-            } label: {
-                bentoTile(
-                    title: "Newsletters",
-                    subtitle: account.copiedNewsletter ? "Copied" : address,
-                    pinned: false,
-                    subtitleLineLimit: dynamicTypeSize.isAccessibilitySize ? 3 : 1,
-                    subtitleTruncation: .middle
-                ) {
-                    tileIcon(account.copiedNewsletter ? "checkmark" : "doc.on.doc")
-                }
+            Button { account.copyNewsletterAddress() } label: {
+                label("Newsletters", icon: "envelope", detail: account.copiedNewsletter ? "Copied" : address, copy: true)
             }
-            .buttonStyle(InklingPressStyle(scale: 0.96, pressedOpacity: 0.9))
+            .buttonStyle(InklingPressStyle())
             .accessibilityHint("Copies your newsletter address")
             .accessibilityIdentifier("copy-newsletter-address")
-        } else {
-            bentoTile(title: "Newsletters", subtitle: "…", pinned: false) {
-                tileIcon("envelope")
-            }
         }
     }
 
-    private func tile<Icon: View>(
-        _ route: HubRoute,
-        id: String,
-        subtitle: String,
-        @ViewBuilder icon: () -> Icon
-    ) -> some View {
+    private func row(_ route: PinnedShortcut, id: String, detail: String) -> some View {
         let pinned = navigator.isPinned(route)
-        return NavigationLink(value: route) {
-            bentoTile(title: route.title, subtitle: subtitle, pinned: pinned, icon: icon)
+        return NavigationLink(value: PhoneRoute.destination(route)) {
+            label(route.title, icon: route.symbol, detail: detail, pinned: pinned,
+                  iconColor: route == .provider ? Color(palette.ask) : nil)
         }
-        .buttonStyle(InklingPressStyle(scale: 0.96, pressedOpacity: 0.9))
-        .contextMenu {
-            if pinned {
-                Button("Unpin from Tab Bar", systemImage: "pin.slash") {
-                    withAnimation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy) {
-                        navigator.unpin(route)
-                    }
-                }
-            } else if navigator.canPinMore {
-                Button("Pin to Tab Bar", systemImage: "pin") {
-                    withAnimation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy) {
-                        navigator.pin(route)
-                    }
-                }
-            } else {
-                ForEach(navigator.pinnedShortcuts) { existing in
-                    Button("Replace \(existing.title)", systemImage: "arrow.triangle.2.circlepath") {
-                        withAnimation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy) {
-                            navigator.replacePin(existing, with: route)
-                        }
-                    }
-                }
-            }
-        }
-        .accessibilityValue(pinned ? "Pinned to tab bar" : "")
+        .buttonStyle(InklingRowPressStyle())
+        .contextMenu { pinOptions(route) }
         .accessibilityIdentifier(id)
     }
 
-    private func bentoTile<Icon: View>(
-        title: String,
-        subtitle: String,
-        pinned: Bool,
-        subtitleLineLimit: Int? = nil,
-        subtitleTruncation: Text.TruncationMode = .tail,
-        @ViewBuilder icon: () -> Icon
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: 6) {
+    private func label(_ title: String, icon: String, detail: String,
+                       pinned: Bool = false, copy: Bool = false, iconColor: Color? = nil) -> some View {
+        let layout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                                                        : AnyLayout(HStackLayout(spacing: 8))
+        return HStack(spacing: 12) {
+            Image(systemName: icon).font(.body).frame(width: 25)
+                .foregroundStyle(iconColor ?? Color(palette.ink))
+                .accessibilityHidden(true)
+            layout {
                 Text(title)
-                    .font(.inter(16, weight: .semibold, relativeTo: .headline))
-                    .foregroundStyle(Color(palette.ink))
-                    .lineLimit(textLineLimit)
-                    .multilineTextAlignment(.leading)
-                    .minimumScaleFactor(0.88)
-                Spacer(minLength: 4)
-                if pinned {
-                    Image(systemName: "pin.fill")
-                        .font(.system(size: 10, weight: .semibold))
+                    .font(.inter(16, weight: .medium, relativeTo: .body))
+                    .layoutPriority(1)
+                if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 2) }
+                if !detail.isEmpty {
+                    Text(detail)
+                        .font(.inter(14, relativeTo: .subheadline))
                         .foregroundStyle(Color(palette.muted))
-                        .padding(.top, 3)
-                        .accessibilityHidden(true)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                        .truncationMode(.middle)
+                        .contentTransition(reduceMotion ? .opacity : .numericText())
                 }
             }
-            Text(subtitle)
-                .font(.inter(12.5, relativeTo: .caption))
-                .foregroundStyle(Color(palette.muted))
-                .monospacedDigit()
-                .lineLimit(subtitleLineLimit ?? textLineLimit)
-                .truncationMode(subtitleTruncation)
-                .multilineTextAlignment(.leading)
-                .padding(.top, 3)
-            Spacer(minLength: 14)
-            icon()
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, minHeight: 118, maxHeight: .infinity, alignment: .topLeading)
-        .background(cardBackground)
-        .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-    }
-
-    private func tileIcon(_ symbol: String) -> some View {
-        Image(systemName: symbol)
-            .font(.system(size: 20, weight: .medium))
-            .foregroundStyle(Color(palette.ink))
-            .frame(width: 28, height: 28, alignment: .leading)
-            .accessibilityHidden(true)
-    }
-
-    @ViewBuilder private var tonePreviewBadge: some View {
-        let badgeShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        let preview = (shelf.look.tone == .light || shelf.look.tone == .dark)
-            ? (palette.isDark ? shelf.palette(for: .dark) : shelf.palette(for: .light))
-            : shelf.palette(for: shelf.look.tone)
-        let border = preview.isDark ? Color.white.opacity(0.18) : Color(preview.hairline)
-        Text("Aa")
-            .font(.custom(Fonts.serifSemibold, fixedSize: 12))
-            .foregroundStyle(Color(preview.ink))
-            .frame(width: 28, height: 28)
-            .background(Color(preview.ground))
-            .clipShape(badgeShape)
-            .overlay {
-                badgeShape.strokeBorder(border, lineWidth: 0.75)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .multilineTextAlignment(.leading)
+            if pinned {
+                Image(systemName: "pin.fill")
+                    .font(.footnote)
+                    .foregroundStyle(Color(palette.navigation))
+                    .accessibilityLabel("Pinned to tab bar")
             }
-            .accessibilityHidden(true)
+            Image(systemName: copy ? "doc.on.doc" : "chevron.right")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(Color(palette.muted))
+                .accessibilityHidden(true)
+        }
+        .foregroundStyle(Color(palette.ink))
+        .padding(.vertical, 10)
+        .frame(minHeight: 54)
+        .contentShape(.rect)
     }
 
-    private var cardBackground: some View {
-        HubCard(palette: palette, radius: 22)
+    @ViewBuilder private func pinOptions(_ route: PinnedShortcut) -> some View {
+        if navigator.isPinned(route) {
+            Button("Unpin from Tab Bar", systemImage: "pin.slash") {
+                withAnimation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy) {
+                    navigator.unpin(route)
+                }
+            }
+        } else if navigator.canPinMore {
+            Button("Pin to Tab Bar", systemImage: "pin") {
+                withAnimation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy) {
+                    navigator.pin(route)
+                }
+            }
+        } else {
+            ForEach(navigator.pinnedShortcuts) { existing in
+                Button("Replace \(existing.title)", systemImage: "arrow.triangle.2.circlepath") {
+                    withAnimation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy) {
+                        navigator.replacePin(existing, with: route)
+                    }
+                }
+            }
+        }
     }
 
     private func toneLabel(_ tone: Tone) -> String {
@@ -328,7 +303,7 @@ struct ProfileView: View {
 }
 
 /// A hub card: Segment, under a crisp 1 pt outline of Muted that reads on every paper.
-private struct HubCard: View {
+struct HubCard: View {
     let palette: Palette
     let radius: CGFloat
 
@@ -342,7 +317,7 @@ private struct HubCard: View {
     }
 }
 
-/// Sheet for pinning, unpinning, or explicitly swapping up to two shortcuts on the bottom tab bar.
+/// Sheet for pinning, unpinning, or explicitly swapping up to three shortcuts on the bottom tab bar.
 private struct CustomizeTabBarSheet: View {
     @Environment(Navigator.self) private var navigator
     @Environment(\.palette) private var palette
@@ -360,6 +335,7 @@ private struct CustomizeTabBarSheet: View {
             Divider()
             Toggle("Haptic feedback", isOn: $haptics)
                 .accessibilityIdentifier("tab-haptics")
+                .accessibilityHint("For tabs, opening pages and adjusting controls")
                 .frame(minHeight: 50)
         }
         .font(.inter(15.5, relativeTo: .body))
@@ -454,7 +430,7 @@ private struct CustomizeTabBarSheet: View {
         HStack(spacing: 12) {
             Image(systemName: pinned ? shortcut.activeSymbol : shortcut.symbol)
                 .font(.system(size: 17, weight: .medium))
-                .foregroundStyle(Color(pinned ? palette.ink : palette.muted))
+                .foregroundStyle(Color(pinned ? palette.navigation : palette.muted))
                 .frame(width: 24, alignment: .center)
             Text(shortcut.title)
                 .font(.inter(15.5, weight: pinned ? .semibold : .regular, relativeTo: .body))
@@ -463,7 +439,7 @@ private struct CustomizeTabBarSheet: View {
             if pinned {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(Color(palette.ink))
+                    .foregroundStyle(Color(palette.navigation))
             } else if needsSwap {
                 HStack(spacing: 4) {
                     Text("Swap")

@@ -82,142 +82,187 @@ struct AppearancePanel: View {
         }
     }
 
-    private var rowSpacing: CGFloat {
-        #if os(iOS)
-        6
-        #else
-        14
-        #endif
+    var body: some View {
+        panel
+            .environment(\.palette, palette)
+            .selectionFeedback(trigger: "\(currentLook.tone)-\(currentLook.face)")
     }
 
-    var body: some View {
+    @ViewBuilder private var panel: some View {
+        #if os(iOS)
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                heading("App appearance")
+                appearancePicker
+                if includeListDensity { densityRow }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                heading(target == .reading ? "Reading paper" : "Writing paper")
+                papers
+            }
+
+            controlGroup {
+                typography
+                if target == .reading { marginPicker }
+            }
+
+            if target == .reading {
+                controlGroup {
+                    ReaderOptions()
+                    paperLink
+                }
+                .padding(.top, includeListDensity ? 0 : 24)
+            }
+        }
+        .font(.inter(15, relativeTo: .body))
+        .foregroundStyle(Color(palette.ink))
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 18)
+        .padding(.top, includeListDensity ? 10 : 20)
+        .padding(.bottom, 16)
+        .environment(\.colorScheme, palette.isDark ? .dark : .light)
+        #else
         VStack(alignment: .leading, spacing: 20) {
-            InklingSegmentedControl(
-                selection: $appearance,
-                options: Appearance.allCases,
-                title: { $0.rawValue.capitalized }
-            )
-            #if os(macOS)
-            .frame(maxWidth: 320)
-            .frame(maxWidth: .infinity)
-            #endif
-            .accessibilityIdentifier("appearance-mode")
-
-            #if os(iOS)
-            if target == .reading && shelf.matchReadingPaper {
-                Text("System, Light and Dark apply when the paper is set to Auto.")
-                    .font(.inter(13, relativeTo: .footnote))
-                    .foregroundStyle(Color(palette.muted))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            #endif
-
-            if dynamicTypeSize.isAccessibilitySize {
-                toneGrid
-            } else {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 0) {
-                        ForEach(Self.tones, id: \.self) { tone in
-                            swatch(tone).frame(minWidth: 50, maxWidth: .infinity)
-                        }
-                    }
-                    toneGrid
-                }
-            }
-
-            #if os(iOS)
-            if includeListDensity { paperLink }
-            #endif
-
-            VStack(spacing: rowSpacing) {
-                HStack {
-                    Text("Face")
-                        .foregroundStyle(Color(palette.ink))
-                    Spacer()
-                    #if os(macOS)
-                    Picker("Face", selection: binding(\.face)) {
-                        ForEach(faces(), id: \.self) { Text($0).tag($0) }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .fixedSize()
-                    .accessibilityLabel("Face")
-                    .accessibilityValue(currentLook.face)
-                    #else
-                    Menu {
-                        Picker("Face", selection: binding(\.face)) {
-                            ForEach(faces(), id: \.self) { Text($0).tag($0) }
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(currentLook.face)
-                                .font(.inter(15, weight: .medium, relativeTo: .body))
-                                .foregroundStyle(Color(palette.ink))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Color(palette.muted))
-                        }
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Face")
-                    .accessibilityValue(currentLook.face)
-                    #endif
-                }
-                InklingStepper(
-                    label: "Size",
-                    valueText: PageTypography(currentLook).sizeLabel,
-                    value: binding(\.textSize),
-                    range: 15...32,
-                    step: 1
-                )
-                .accessibilityIdentifier("size")
-                InklingStepper(
-                    label: "Line height",
-                    valueText: PageTypography(currentLook).lineHeightLabel,
-                    value: binding(\.lineSpacing),
-                    range: 120...220,
-                    step: 5
-                )
-                .accessibilityIdentifier("line-height")
-                if includeListDensity {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 12) {
-                            Text("List density").fixedSize()
-                            Spacer()
-                            densityPicker.frame(maxWidth: 210)
-                        }
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("List density")
-                            densityPicker
-                        }
-                    }
-                    .foregroundStyle(Color(palette.ink))
-                }
-                #if os(iOS)
-                if target == .reading { ReaderOptions() }
-                if target == .reading && !includeListDensity { paperLink }
-                #endif
+            appearancePicker
+            papers
+            VStack(spacing: 14) {
+                typography
+                if includeListDensity { densityRow }
             }
             .font(.inter(15, relativeTo: .body))
             .monospacedDigit()
         }
         .padding(.horizontal, 20)
-        #if os(iOS)
-        .padding(.top, 20)
-        .padding(.bottom, 12)
-        #else
         .padding(.vertical, 16)
-        #endif
-        #if os(macOS)
         .frame(minWidth: 320, idealWidth: 360)
-        #else
+        #endif
+    }
+
+    #if os(iOS)
+    @AppStorage("inkling.readerMargin") private var margin = ReaderMargin.standard
+
+    private func heading(_ title: String) -> some View {
+        Text(title)
+            .font(.inter(14, weight: .semibold, relativeTo: .subheadline))
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func controlGroup<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 3, content: content)
+            .monospacedDigit()
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            .background { HubCard(palette: palette, radius: 20) }
+    }
+
+    private var marginPicker: some View {
+        readerOption("Margins", value: margin.title) {
+            Picker("Margins", selection: $margin) {
+                ForEach(ReaderMargin.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+        }
+        .accessibilityIdentifier("reader-margin")
+        .tint(Color(palette.ink))
+    }
+    #endif
+
+    private var appearancePicker: some View {
+        InklingSegmentedControl(
+            selection: $appearance,
+            options: Appearance.allCases,
+            title: { $0.rawValue.capitalized }
+        )
+        #if os(macOS)
+        .frame(maxWidth: 320)
         .frame(maxWidth: .infinity)
         #endif
-        .environment(\.palette, palette)
-        .sensoryFeedback(.selection, trigger: "\(currentLook.tone)-\(currentLook.face)")
+        .accessibilityIdentifier("appearance-mode")
+    }
+
+    @ViewBuilder private var papers: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            toneGrid
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 0) {
+                    ForEach(Self.tones, id: \.self) { tone in
+                        swatch(tone).frame(minWidth: 50, maxWidth: .infinity)
+                    }
+                }
+                toneGrid
+            }
+        }
+    }
+
+    @ViewBuilder private var typography: some View {
+        HStack {
+            Text("Face")
+                .foregroundStyle(Color(palette.ink))
+            Spacer()
+            #if os(macOS)
+            Picker("Face", selection: binding(\.face)) {
+                ForEach(faces(), id: \.self) { Text($0).tag($0) }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .fixedSize()
+            .accessibilityLabel("Face")
+            .accessibilityValue(currentLook.face)
+            #else
+            Menu {
+                Picker("Face", selection: binding(\.face)) {
+                    ForEach(faces(), id: \.self) { Text($0).tag($0) }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Text(currentLook.face)
+                        .font(.inter(15, weight: .medium, relativeTo: .body))
+                        .foregroundStyle(Color(palette.ink))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color(palette.muted))
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Face")
+            .accessibilityValue(currentLook.face)
+            #endif
+        }
+        InklingStepper(
+            label: "Size",
+            valueText: PageTypography(currentLook.scaled(for: dynamicTypeSize)).sizeLabel,
+            value: binding(\.textSize),
+            range: 15...32,
+            step: 1
+        )
+        .accessibilityIdentifier("size")
+        InklingStepper(
+            label: "Line height",
+            valueText: PageTypography(currentLook).lineHeightLabel,
+            value: binding(\.lineSpacing),
+            range: 120...220,
+            step: 5
+        )
+        .accessibilityIdentifier("line-height")
+    }
+
+    private var densityRow: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                Text("List density").fixedSize()
+                Spacer()
+                densityPicker.frame(maxWidth: 210)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("List density")
+                densityPicker
+            }
+        }
+        .foregroundStyle(Color(palette.ink))
     }
 
     private var toneGrid: some View {
@@ -249,7 +294,7 @@ struct AppearancePanel: View {
                 .frame(minHeight: 44)
                 .accessibilityIdentifier("match-paper")
             if shelf.matchReadingPaper {
-                Text("The writing page keeps its own paper.")
+                Text("Auto follows the app appearance. Writing keeps its own paper.")
                     .font(.inter(13, relativeTo: .footnote))
                     .foregroundStyle(Color(palette.muted))
                     .fixedSize(horizontal: false, vertical: true)
@@ -307,7 +352,7 @@ struct AppearancePanel: View {
                 .padding(3)
                 .overlay {
                     Circle()
-                        .strokeBorder(selected ? Color(palette.ink) : .clear, lineWidth: 2)
+                        .strokeBorder(selected ? Color(palette.navigation) : .clear, lineWidth: 2)
                         .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: selected)
                 }
                 .onGeometryChange(for: CGPoint.self) { proxy in
@@ -316,7 +361,7 @@ struct AppearancePanel: View {
                 } action: { centres.points[tone] = $0 }
                 Text(name)
                     .font(.inter(11, weight: selected ? .semibold : .medium, relativeTo: .caption))
-                    .foregroundStyle(Color(selected ? palette.ink : palette.muted))
+                    .foregroundStyle(Color(selected ? palette.navigation : palette.muted))
             }
             .contentShape(.rect)
         }
@@ -365,22 +410,14 @@ struct AppearancePanel: View {
 /// The same controls in Profile and over a live page.
 private struct ReaderOptions: View {
     @Environment(\.palette) private var palette
-    @AppStorage("inkling.readerMargin") private var margin = ReaderMargin.standard
     @AppStorage("inkling.readerControls") private var controls = ReaderControls.automatic
     @AppStorage("inkling.readerProgress") private var showsProgress = true
     @AppStorage("inkling.compactReader") private var compactReader = true
 
     var body: some View {
         Group {
-            option("Margins", value: margin.title) {
-                Picker("Margins", selection: $margin) {
-                    ForEach(ReaderMargin.allCases, id: \.self) { Text($0.title).tag($0) }
-                }
-            }
-            .accessibilityIdentifier("reader-margin")
-            Divider().overlay(Color(palette.hairline))
             VStack(alignment: .leading, spacing: 0) {
-                option("Reader controls", value: controls.title) {
+                readerOption("Reader controls", value: controls.title) {
                     Picker("Reader controls", selection: $controls) {
                         ForEach(ReaderControls.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
@@ -396,7 +433,7 @@ private struct ReaderOptions: View {
                     .tint(palette.switchTint)
                     .accessibilityIdentifier("compact-reader")
                     .frame(minHeight: 44)
-                Text("Move Ask, Listen and Highlights into one menu.")
+                Text(compactReader ? "Tap your progress to see highlights." : "Ask sits above the tabs.")
                     .font(.inter(13, relativeTo: .footnote))
                     .foregroundStyle(Color(palette.muted))
                     .fixedSize(horizontal: false, vertical: true)
@@ -409,25 +446,25 @@ private struct ReaderOptions: View {
         .foregroundStyle(Color(palette.ink))
         .tint(Color(palette.ink))
     }
+}
 
-    private func option<Content: View>(_ title: String, value: String, @ViewBuilder content: () -> Content) -> some View {
-        Menu {
-            content()
-        } label: {
-            HStack(spacing: 8) {
-                Text(title)
-                Spacer(minLength: 4)
-                Text(value)
-                    .font(.inter(15, weight: .medium, relativeTo: .body))
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Color(palette.muted))
-            }
-            .frame(minHeight: 44)
-            .contentShape(.rect)
+private func readerOption<Content: View>(_ title: String, value: String, @ViewBuilder content: () -> Content) -> some View {
+    Menu {
+        content()
+    } label: {
+        HStack(spacing: 8) {
+            Text(title)
+            Spacer(minLength: 4)
+            Text(value)
+                .font(.inter(15, weight: .medium, relativeTo: .body))
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
         }
-        .accessibilityLabel(title)
-        .accessibilityValue(value)
+        .frame(minHeight: 44)
+        .contentShape(.rect)
     }
+    .accessibilityLabel(title)
+    .accessibilityValue(value)
 }
 #endif

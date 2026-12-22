@@ -34,6 +34,9 @@ final class Shelf {
     private(set) var inbox: [Item] = []
     private(set) var books: [Item] = []
     private(set) var archive: [Item] = []
+    #if os(iOS)
+    var lastArchiveID: String?
+    #endif
     @ObservationIgnored private var itemsById: [String: Item] = [:]
     /// Precomputed tone palettes so SwiftUI body passes make zero Rust FFI calls for colors.
     @ObservationIgnored private let palettes: [Tone: Palette]
@@ -64,6 +67,20 @@ final class Shelf {
     /// The lists' density, apart from `look` so a new paper doesn't redraw every row.
     private(set) var density: ListDensity
     #if os(iOS)
+    let profilePhoto: ProfilePhoto
+    let sharedInbox = SharedInbox()
+    let sources: Sources
+    var readingID: String? { readingOwner?.item.id }
+    var archivedLibrary: [Item] { archive.filter { $0.kind != .article || sources.routesToLibrary($0) } }
+    var restoringArticles: Set<String> = []
+    private(set) var history = ReadingHistory()
+    private(set) var historyUnavailable = false
+    @ObservationIgnored private var readingSession: ReadingSession?
+    @ObservationIgnored private weak var readingOwner: ReaderModel?
+    var foreground = false {
+        didSet { if !foreground { stopReading() } }
+    }
+
     /// Keep Home independent by default for people who already read on a custom paper.
     var matchReadingPaper = UserDefaults.standard.bool(forKey: "inkling.matchReadingPaper") {
         didSet { UserDefaults.standard.set(matchReadingPaper, forKey: "inkling.matchReadingPaper") }
@@ -119,6 +136,14 @@ final class Shelf {
         // Another shelf on this folder may still be writing what this one opens.
         Self.writesLanded()
         libraryStore = try Library.open(data: folder.path)
+        #if os(iOS)
+        profilePhoto = ProfilePhoto(folder: folder)
+        sources = Sources(folder: folder, library: libraryStore)
+        // A history read failure must neither prevent opening the library nor
+        // replace a previously recorded history with an empty one.
+        do { history = try ReadingHistory.load(from: folder) }
+        catch { historyUnavailable = true }
+        #endif
         libraryFolder = URL(filePath: libraryStore.folder())
         looks = Looks.open(data: folder.path)
         documentStore = try DocumentStore.open(data: folder.path)
@@ -139,7 +164,7 @@ final class Shelf {
             SyncClient.open(data: folder.path, deviceKind: deviceKind)
         }
         account = Account(client: syncClient)
-        asker = Asker(folder: folder)
+        asker = Asker(folder: folder, ai: ai)
         let reading = looks.reading()
         look = reading
         density = reading.density
@@ -152,6 +177,9 @@ final class Shelf {
         // lands, `highlights(_:)` reads the one item asked for from its file.
         refreshHighlightsCache()
         account.attach(shelf: self)
+        #if os(iOS)
+        sources.shelf = self
+        #endif
         asker.shelf = self
         warmThumbnails()
         warmDocumentExcerpts()
@@ -174,6 +202,14 @@ final class Shelf {
                     shelf.reloadDocuments()
                 }
             }
+            #if os(iOS)
+            // One explicitly requested development run. Normal launches never
+            // revisit the websites behind a library in the background.
+            if environment["INKLING_RESTORE_ARTICLES"] == "1",
+               Bundle.main.bundleIdentifier == "com.tobygodat.inkling.dev" {
+                Task { await shelf.restoreMissingArtwork() }
+            }
+            #endif
             return shelf
         } catch {
             fatalError("The library in \(folder.path) couldn’t be opened: \(error)")
@@ -200,10 +236,20 @@ final class Shelf {
     func inbox(_ filter: InboxFilter) -> [Item] {
         switch filter {
         case .all: inbox
-        case .saved: inbox.filter { !$0.inbox }
-        case .newsletters: inbox.filter { $0.inbox && $0.newsletter }
-        case .feeds: inbox.filter { $0.inbox && !$0.newsletter }
+        #if os(iOS)
+        case .inProgress: inbox.filter(\.inProgress)
+        #endif
+        case .saved: inbox.filter { channel(of: $0) == nil }
+        case .newsletters: inbox.filter { channel(of: $0) == .newsletter }
+        case .feeds: inbox.filter { channel(of: $0) == .feed }
         }
+    }
+
+    private func channel(of item: Item) -> SourceChannel? {
+        #if os(iOS)
+        if let source = sources.catalog.channels[item.id] { return source }
+        #endif
+        return item.inbox ? (item.newsletter ? .newsletter : .feed) : nil
     }
 
     /// Every highlight, grouped by its item, the item read last first (served from memory cache).
@@ -215,6 +261,15 @@ final class Shelf {
         id.flatMap { itemsById[$0] }
     }
 
+    #if os(iOS)
+    func isArchived(_ id: String) -> Bool {
+        // The fast ID index is unobserved so a position update doesn't
+        // rebuild a mounted reader. Its archive button tracks membership.
+        access(keyPath: \.archive)
+        return (itemsById[id]?.archived ?? 0) > 0
+    }
+    #endif
+
     func count(_ section: Section) -> Int? {
         switch section {
         case .inbox: inbox.count
@@ -225,10 +280,16 @@ final class Shelf {
     }
 
     func reload() {
+        reloadImportedItems()
+        refreshHighlightsCache()
+    }
+
+    /// Provider notes live in their own notebooks. There's no need to reopen
+    /// every book's local highlights after each batch of new items.
+    func reloadImportedItems() {
         landQueuedWrites()
         items = library.items()
         rebuildIndexes()
-        refreshHighlightsCache()
         warmThumbnails()
     }
 
@@ -239,9 +300,14 @@ final class Shelf {
         var byId: [String: Item] = Dictionary(minimumCapacity: items.count)
         for (offset, item) in items.enumerated() {
             byId[item.id] = item
+            #if os(iOS)
+            let belongsInLibrary = sources.routesToLibrary(item)
+            #else
+            let belongsInLibrary = item.kind != .article && !item.inbox
+            #endif
             if item.archived > 0 {
                 archivedWithIndex.append((offset, item))
-            } else if item.kind == .article || item.inbox {
+            } else if !belongsInLibrary {
                 nextInbox.append(item)
             } else {
                 nextBooks.append(item)
@@ -364,9 +430,9 @@ final class Shelf {
         Self.lastOpenQueue.async { try? documents.setLastOpen(id: id) }
     }
 
-    func readDocument(_ id: String) -> String {
+    func readDocument(_ id: String) throws -> String {
         landQueuedWrites()
-        return (try? documents.read(id: id)) ?? ""
+        return try documents.read(id: id)
     }
 
     /// Shows the edit in the list at once and writes it off the main thread. `onResult` runs on
@@ -412,8 +478,11 @@ final class Shelf {
         }
         let documents = documentStore
         write {
-            text.value = (try? documents.read(id: doc.id)) ?? ""
+            let original = try documents.read(id: doc.id)
             try documents.remove(id: doc.id)
+            text.value = original
+        } settled: { [weak self] error in
+            if error != nil, self?.deletedDoc?.text === text { self?.deletedDoc = nil }
         } landed: { $0.account.syncSoon() }
     }
 
@@ -429,7 +498,11 @@ final class Shelf {
         let documents = documentStore
         let info = removed.info
         let text = removed.text
-        write { try documents.restore(id: info.id, text: text.value, changedMs: info.changedMs) } landed: { $0.account.syncSoon() }
+        write {
+            // Undo can be queued before the delete has finished or failed.
+            guard let original = text.value else { return }
+            try documents.restore(id: info.id, text: original, changedMs: info.changedMs)
+        } landed: { $0.account.syncSoon() }
         warmDocumentExcerpts()
         return removed.info.id
     }
@@ -464,6 +537,10 @@ final class Shelf {
             withAnimation(Self.reduceMotion ? nil : InklingMotion.snappy) {
                 items[at].archived = archived ? UInt64(Date().timeIntervalSince1970) : 0
                 rebuildIndexes()
+                #if os(iOS)
+                if archived { lastArchiveID = item.id }
+                else if lastArchiveID == item.id { lastArchiveID = nil }
+                #endif
             }
         }
         let library = libraryStore
@@ -489,7 +566,10 @@ final class Shelf {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
-            _ = try await Self.offMain { try library.addFile(path: url.path) }
+            let saved = try await Self.offMain { try library.addFile(path: url.path) }
+            #if os(iOS)
+            if item(saved.id) == nil { sources.routeNew(saved.id, from: .files) }
+            #endif
             withAnimation(Self.reduceMotion ? nil : InklingMotion.snappy) { reload() }
             account.syncSoon()
         } catch {
@@ -498,34 +578,33 @@ final class Shelf {
     }
 
     /// Fetches the page at `link` and saves it as an article, its pictures fetched over http(s).
-    func save(link: String) async throws -> Item {
+    func save(link: String, shared: Bool = false) async throws -> Item {
         let text = link.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: text.contains("://") ? text : "https://\(text)"),
               url.scheme == "https" || url.scheme == "http", url.host() != nil else {
             throw SaveError("“\(text)” isn’t a web address.")
         }
-        var request = URLRequest(url: url, timeoutInterval: 20)
-        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
-        if let status = (response as? HTTPURLResponse)?.statusCode, !(200..<300).contains(status) {
-            throw SaveError("The page answered \(status), so it couldn’t be saved.")
-        }
-        let encoding = (response.textEncodingName).flatMap { name in
-            let cf = CFStringConvertIANACharSetNameToEncoding(name as CFString)
-            return cf == kCFStringEncodingInvalidId ? nil : String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cf))
-        } ?? .utf8
-        guard let html = String(data: data, encoding: encoding) ?? String(data: data, encoding: .isoLatin1) else {
-            throw SaveError("The page couldn’t be read as text.")
-        }
+        let page = try await ArticlePage.load(url, session: session)
+        return try await save(page: page, shared: shared)
+    }
+
+    /// Saving from a preview reuses the exact HTML the reader just saw.
+    func save(page: ArticlePage, shared: Bool = false) async throws -> Item {
         let library = library
-        let address = (response.url ?? url).absoluteString
         let pictures = PictureFetcher(session: session)
         do {
             let item = try await Self.offMain {
-                let item = try library.saveArticle(url: address, html: html, fetcher: pictures)
-                if item.archived > 0 { try? library.setArchived(id: item.id, archived: false) }
+                let original = page.url.absoluteString
+                let cleaned = SourceAddress.cleaned(original)?.absoluteString ?? original
+                let known = library.existingItem(id: articleIdentifier(url: original)) != nil
+                let item = try library.saveArticle(url: known ? original : cleaned, html: page.html, fetcher: pictures)
+                if item.archived > 0 { try library.setArchived(id: item.id, archived: false) }
                 return item
             }
+            if let old = self.item(item.id), old.words != item.words { readerCache.discard(item.id) }
+            #if os(iOS)
+            if shared && self.item(item.id) == nil { sources.routeNew(item.id, from: .share) }
+            #endif
             withAnimation(Self.reduceMotion ? nil : InklingMotion.snappy) { reload() }
             account.syncSoon()
             return item
@@ -549,6 +628,38 @@ final class Shelf {
         readerCache.store(book: book, for: id)
         return book
     }
+
+    #if os(iOS)
+    func startReading(_ reader: ReaderModel) {
+        guard foreground, !historyUnavailable, readingOwner !== reader else { return }
+        stopReading()
+        readingOwner = reader
+        readingSession = ReadingSession(item: reader.item.id)
+    }
+
+    func stopReading(_ reader: ReaderModel? = nil) {
+        guard reader == nil || readingOwner === reader else { return }
+        checkpoint()
+        readingSession = nil
+        readingOwner = nil
+    }
+
+    func checkpoint(interacted: Bool = false) {
+        guard readingSession?.record(in: &history, interacted: interacted) == true, !interacted else { return }
+        saveHistory()
+    }
+
+    func finishReading(_ id: String) {
+        guard !historyUnavailable, readingOwner?.item.id == id, !history.day(.now).finished.contains(id) else { return }
+        history.finish(id)
+        saveHistory()
+    }
+
+    private func saveHistory() {
+        let snapshot = history, folder = folder
+        write { try snapshot.save(to: folder) }
+    }
+    #endif
 
     /// The latest place noted while scrolling, before it flushes to `items` and disk.
     func pendingPlace(for id: String) -> (chapter: Int, fraction: Double)? {
@@ -818,7 +929,7 @@ struct SaveError: Error {
 
 /// A removed document's text, read and restored on the write queue alone.
 nonisolated final class DeletedText: @unchecked Sendable {
-    var value = ""
+    var value: String?
 }
 
 extension Item {
@@ -835,6 +946,7 @@ extension Item {
     }
 
     var isFinished: Bool { progress >= 0.98 }
+    var inProgress: Bool { progress > 0.005 && !isFinished }
 }
 
 /// Bounded in-memory LRU cache of opened `Book`s and `Rendered` documents so returning to a
@@ -885,6 +997,17 @@ final class ReaderCache {
         toneVariants = []
     }
     #endif
+
+    func discard(_ id: String) {
+        books.removeValue(forKey: id)
+        bookOrder.removeAll { $0 == id }
+        rendered = rendered.filter { $0.key.id != id }
+        renderedOrder.removeAll { $0.id == id }
+        if toneCacheLayout?.id == id {
+            toneCacheLayout = nil
+            toneVariants = []
+        }
+    }
 
     func book(for id: String) -> Book? {
         guard let book = books[id] else { return nil }

@@ -49,10 +49,11 @@ final class MacSnapshots {
         #expect(shelf.books.count == 3)
         let walking = try #require(shelf.inbox.first)
         #expect(walking.picture.map { FileManager.default.fileExists(atPath: $0) } == true, "an article's first picture is its row's")
+        #expect(walking.icon.map { FileManager.default.fileExists(atPath: $0) } == true, "a picture and a site icon coexist")
         #expect(walking.excerpt?.isEmpty == false)
         let selfReliance = try #require(shelf.inbox.first { $0.title == "Self-Reliance" })
         #expect(selfReliance.picture == nil, "an article with no lead picture has none")
-        #expect(selfReliance.icon.map { FileManager.default.fileExists(atPath: $0) } == true, "an article without a lead picture keeps the site's icon for its cover")
+        #expect(selfReliance.icon.map { FileManager.default.fileExists(atPath: $0) } == true, "an article without a picture still shows the site's icon")
         let walden = try #require(shelf.books.first { $0.title == "Walden" })
         #expect(walden.progress == 0, "a book not yet read opens at its start")
 
@@ -194,16 +195,38 @@ final class MacSnapshots {
         let asker = shelf.asker
         let idlers = try #require(shelf.inbox.first { $0.title == "An Apology for Idlers" })
         let walking = try #require(shelf.inbox.first { $0.title == "Walking" })
+        nonisolated final class Unconfigured: AiEngine, @unchecked Sendable {
+            override func startQuestion(asked: String, about: AskAbout?, sources: [Citation],
+                                        listener: AnswerListener) throws -> AnswerSession {
+                throw InklingError.MissingKey(provider: "Claude")
+            }
+        }
+        let unavailable = Asker(folder: data, ai: Unconfigured(noHandle: .init()))
+        unavailable.shelf = shelf
+        unavailable.attached = [walking]
+        unavailable.draft = "What does the writer see?"
+        unavailable.send()
+        for _ in 0..<100 where unavailable.busy { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(unavailable.missingKey && unavailable.problem != nil)
+        #expect(unavailable.draft == "What does the writer see?")
+        #expect(unavailable.attached.map(\.id) == [walking.id])
+        #expect(unavailable.turns.isEmpty)
+
         asker.attached = [idlers]
-        asker.ask("Is idleness a virtue?")
+        asker.draft = "Is idleness a virtue?"
+        asker.send()
         asker.cancel()
+        #expect(asker.draft == "Is idleness a virtue?")
+        #expect(asker.attached.map(\.id) == [idlers.id])
         asker.attached = [walking]
-        asker.ask("Why walk in the woods?")
+        asker.draft = "Why walk in the woods?"
+        asker.send()
         for _ in 0..<250 where asker.busy { try await Task.sleep(for: .milliseconds(20)) }
         try await Task.sleep(for: .milliseconds(300))
         let turn = try #require(asker.turns.last)
         #expect(asker.turns.count == 1, "the cancelled question keeps no turn")
         #expect(turn.asked == "Why walk in the woods?")
+        #expect(asker.draft.isEmpty && asker.attached.isEmpty)
         #expect(turn.answer.hasPrefix("Walking"), "the answer is the second question's, not the cancelled one's: \(turn.answer)")
     }
 
@@ -265,7 +288,8 @@ final class MacSnapshots {
         let heading = "A walk 🌲\n"
         let prose = String(repeating: "We followed the café path along the river. 🌿 ", count: 700)
         let text = NSAttributedString(string: heading + prose, attributes: [.font: NSFont.systemFont(ofSize: 19)])
-        let pages = Rendered(text: text, chapters: [NSRange(location: 0, length: text.length)], titles: [heading], runs: [])
+        let range = NSRange(location: 0, length: text.length)
+        let pages = Rendered(text: text, chapters: [range], prose: [range], titles: [heading], runs: [])
         let content = NSTextContentStorage()
         let layout = NSTextLayoutManager()
         content.addTextLayoutManager(layout)
@@ -424,7 +448,7 @@ final class MacSnapshots {
     @Test func writingLiveMarkdownDocumentsAndInlineReview() async throws {
         // 1. Live Markdown attributes and TextKit 2 layout on a real NSTextView.
         let doc = try #require(shelf.docs.first { $0.id == "quiet-desk" })
-        let draft = shelf.readDocument(doc.id)
+        let draft = try shelf.readDocument(doc.id)
         let style = WritingStyle.make(look: shelf.writingLook, palette: palette(.aqua), column: 700, isPhone: false)
         let styler = LiveMarkdownStyler(style: style)
         let textView = WritingNSTextView(usingTextLayoutManager: true)
@@ -467,13 +491,23 @@ final class MacSnapshots {
         freshModel.textDidChange("# Scratchpad\n\nSaved through core.")
         freshModel.saveNow()
         let reloaded = try Shelf(folder: data)
-        #expect(reloaded.readDocument(freshId) == "# Scratchpad\n\nSaved through core.", "edits persist to core's documents folder")
+        #expect(try reloaded.readDocument(freshId) == "# Scratchpad\n\nSaved through core.", "edits persist to core's documents folder")
         let freshInfo = try #require(shelf.docs.first { $0.id == freshId })
         shelf.deleteDocument(freshInfo)
         #expect(!shelf.docs.contains { $0.id == freshId })
         _ = shelf.undoDeleteDocument()
         #expect(shelf.docs.contains { $0.id == freshId }, "undo restores removed document")
         shelf.deleteDocument(freshInfo)
+
+        let file = data.appending(path: "documents/broken.md")
+        let malformed = Data(("# Still listed\n" + String(repeating: "X", count: 600)).utf8) + Data([0xff])
+        try malformed.write(to: file)
+        shelf.reloadDocuments()
+        let broken = try #require(shelf.docs.first { $0.id == "broken" })
+        shelf.deleteDocument(broken)
+        _ = shelf.undoDeleteDocument()
+        shelf.reloadDocuments()
+        #expect(try Data(contentsOf: file) == malformed, "a failed read cannot be undone as an empty file")
 
         // 3. Inline review through core's review model (with INKLING_FAKE_AI=1).
         let reviewModel = WritingModel(id: doc.id, text: draft, shelf: shelf)
@@ -651,7 +685,7 @@ final class MacSnapshots {
 
         // In Writing, an instruction goes to the inline review, and the turn says so.
         let doc = try #require(shelf.docs.first { $0.id == "quiet-desk" })
-        let writer = WritingModel(id: doc.id, text: shelf.readDocument(doc.id), shelf: shelf)
+        let writer = WritingModel(id: doc.id, text: try shelf.readDocument(doc.id), shelf: shelf)
         asker.place = .writing(writer)
         asker.draft = "Tighten the opening paragraph"
         asker.send()
@@ -759,7 +793,7 @@ final class MacSnapshots {
         _ = await macShelf.account.syncNowAsync()
 
         #expect(await phoneShelf.account.signInAsync())
-        #expect(phoneShelf.readDocument(docId) == firstDraft, "document written on device A arrives on device B")
+        #expect(try phoneShelf.readDocument(docId) == firstDraft, "document written on device A arrives on device B")
         #expect(phoneShelf.inbox(.feeds).count == 2 && phoneShelf.inbox(.newsletters).count == 1, "Inbox articles sync across devices as feeds and newsletters")
         let phoneArticle = try #require(phoneShelf.inbox(.saved).first { $0.id == savedArticle.id })
         #expect(abs(phoneArticle.fraction - 0.45) < 0.01, "reading position syncs across devices")
@@ -771,7 +805,7 @@ final class MacSnapshots {
         try phoneShelf.saveDocument(id: docId, text: editedDraft, triggerSync: false)
         _ = await phoneShelf.account.syncNowAsync()
         _ = await macShelf.account.syncNowAsync()
-        #expect(macShelf.readDocument(docId) == editedDraft, "document edit round-trips back to device A")
+        #expect(try macShelf.readDocument(docId) == editedDraft, "document edit round-trips back to device A")
 
         // Archive an Inbox item and bring it back, disconnect Readwise, and sign out.
         let feedItem = try #require(macShelf.inbox.first { $0.title == "Notes on Local-First Software" })

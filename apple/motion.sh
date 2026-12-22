@@ -33,7 +33,8 @@ TEST_RUNNER_INKLING_DEMO="$root/apple/Demo" \
 TEST_RUNNER_INKLING_FIXTURES="$root/target/fixtures" \
 TEST_RUNNER_INKLING_FAKE_AI=1 \
   xcodebuild test -project apple/Inkling.xcodeproj -scheme PhoneSnapshots -configuration Release \
-    -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO \
+    -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$derived" \
+    INKLING_BUNDLE_ID=com.tobygodat.inkling.native.snaps INKLING_DISPLAY_NAME="Inkling QA" CODE_SIGN_IDENTITY=- \
     -resultBundlePath "$result" "${only[@]}" -quiet >"$temp/log" 2>&1 || status=$?
 if [ "$status" -ne 0 ]; then
   tail -n 40 "$temp/log" >&2

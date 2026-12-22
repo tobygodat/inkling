@@ -1,3 +1,4 @@
+import InklingCore
 import XCTest
 
 /// The iPhone app on the Simulator: every tab in Light and Dark, swiping to archive, the Ask bar
@@ -30,20 +31,26 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
         for name in appearances {
             appearance = name
-            let app = launch(data: "\(base)/\(name)", demo: true)
+            let dir = "\(base)/\(name)"
+            let app = launch(data: dir, demo: true)
             let tabs = app.otherElements["tab-bar"]
             XCTAssertTrue(tabs.waitForExistence(timeout: 5), "the custom tab bar exists")
             XCTAssertEqual(tabs.buttons.count, 4, "four tabs")
-            for tab in ["Inbox", "Library", "Writing", "Profile"] {
+            for tab in ["Inbox", "Library", "Writing", "Appearance"] {
                 XCTAssertTrue(tabs.buttons[tab].exists, "\(tab) is a tab")
             }
             XCTAssertTrue(app.buttons["ask-bar"].waitForExistence(timeout: 5), "the Ask bar sits above the tabs")
-            XCTAssertTrue(app.searchFields.firstMatch.isHittable, "search is at the top of the Inbox")
             toTop(app)
             let inboxBar = app.navigationBars["Inbox"]
             XCTAssertTrue(inboxBar.waitForExistence(timeout: 5), "Inbox navigation bar exists")
-            let expandedBarHeight = inboxBar.frame.height
+            XCTAssertLessThanOrEqual(inboxBar.frame.height, 76, "title and actions share one row")
+            XCTAssertTrue(inboxBar.buttons["Search"].isHittable)
+            XCTAssertTrue(inboxBar.buttons["add"].isHittable)
+            XCTAssertEqual(inboxBar.buttons["Search"].frame.midY, inboxBar.buttons["add"].frame.midY, accuracy: 2)
+            XCTAssertLessThanOrEqual(row(app, "Walking").frame.minY - inboxBar.frame.maxY, 68,
+                                     "only the filter row separates the header from the first article")
             let tabFrame = tabs.buttons["Inbox"].frame
+            XCTAssertEqual(app.buttons["ask-bar"].frame.maxY, tabFrame.minY, accuracy: 2, "Ask sits directly above the tabs")
             shoot("\(name)-inbox")
 
             row(app, "Walking").tap()
@@ -71,14 +78,26 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             showChrome(app)
             app.navigationBars.buttons.element(boundBy: 0).tap()
             XCTAssertTrue(row(app, "An Apology for Idlers").waitForExistence(timeout: 5))
+            XCTAssertEqual(app.buttons["ask-bar"].label, "Ask")
+            XCTAssertEqual(app.buttons["ask-bar"].frame.maxY, tabFrame.minY, accuracy: 2)
 
             row(app, "An Apology for Idlers").tap()
             let reader = app.textViews["reader"]
             XCTAssertTrue(reader.waitForExistence(timeout: 10))
             sleep(1)
+            // An interrupted test can leave the simulator in full-toolbar mode.
+            if app.buttons["highlights"].exists && app.buttons["ask-bar"].exists {
+                app.buttons["appearance"].tap()
+                XCTAssertTrue(app.buttons["reader-margin"].waitForExistence(timeout: 5))
+                toggleCompactToolbar(app, enabled: true)
+                backgroundAndQuit(app)
+                app.launch()
+                row(app, "An Apology for Idlers").tap()
+                XCTAssertTrue(reader.waitForExistence(timeout: 10))
+            }
             XCTAssertEqual(tabs.buttons["Inbox"].frame.midX, tabFrame.midX, accuracy: 1, "opening a page keeps every tab under the same thumb")
             XCTAssertEqual(tabs.buttons["Inbox"].frame.midY, tabFrame.midY, accuracy: 1)
-            XCTAssertTrue(app.buttons["reading-tools"].isHittable)
+            XCTAssertTrue(app.buttons["reader-ask"].isHittable)
             XCTAssertFalse(app.buttons["ask-bar"].exists, "compact reading gives the prompt row back to the page")
             shoot("\(name)-reader")
 
@@ -124,6 +143,15 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             shoot("\(name)-inbox-swipe")
             archive.tap()
             XCTAssertTrue(row(app, "Self-Reliance").waitForNonExistence(timeout: 3), "archiving takes it out of the Inbox")
+            let undo = app.buttons["undo-archive"]
+            XCTAssertTrue(undo.waitForExistence(timeout: 3))
+            shoot("\(name)-archive-undo")
+            undo.tap()
+            XCTAssertTrue(row(app, "Self-Reliance").waitForExistence(timeout: 3))
+            XCTAssertFalse(undo.exists)
+            row(app, "Self-Reliance").swipeLeft()
+            if archive.waitForExistence(timeout: 1) { archive.tap() }
+            XCTAssertTrue(row(app, "Self-Reliance").waitForNonExistence(timeout: 3))
 
             app.buttons["add"].tap()
             XCTAssertTrue(app.textFields["link"].waitForExistence(timeout: 5))
@@ -135,17 +163,21 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             sleep(1)
             let libraryBar = app.navigationBars["Library"]
             XCTAssertTrue(libraryBar.waitForExistence(timeout: 5), "Library navigation bar exists")
-            XCTAssertGreaterThan(libraryBar.frame.height, 80, "Library opens with its large serif title expanded")
-            XCTAssertGreaterThanOrEqual(libraryBar.frame.height, expandedBarHeight - 8, "Library opens with its large serif title expanded like Inbox")
+            XCTAssertLessThanOrEqual(libraryBar.frame.height, 76)
+            XCTAssertTrue(libraryBar.buttons["Search"].isHittable)
+            let libraryFilter = app.buttons["library-filter-all"]
+            XCTAssertTrue(libraryFilter.isHittable)
+            XCTAssertLessThanOrEqual(libraryFilter.frame.minY - libraryBar.frame.maxY, 12)
+            XCTAssertLessThanOrEqual(row(app, "Walden").frame.minY - libraryFilter.frame.maxY, 20)
             XCTAssertTrue(row(app, "Walden").exists && !row(app, "Walking").exists, "the Library holds books only")
             shoot("\(name)-library")
 
-            tapTab(app, "Profile")
+            openProfile(app)
             sleep(1)
             shoot("\(name)-profile")
             app.buttons["hub-edit-tabs"].tap()
             let customize = app.navigationBars["Customize Tab Bar"]
-            XCTAssertTrue(customize.waitForExistence(timeout: 5), "the pin opens Customize Tab Bar")
+            XCTAssertTrue(customize.waitForExistence(timeout: 5), "Tabs & haptics opens Customize Tab Bar")
             sleep(1)
             shoot("\(name)-customize-tab-bar")
             customize.buttons["Done"].tap()
@@ -153,13 +185,14 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             app.buttons["profile-appearance"].tap()
             let density = app.otherElements["list-density"]
             XCTAssertTrue(density.waitForExistence(timeout: 5), "Profile's Appearance holds the Compact / Comfortable density setting")
+            XCTAssertFalse(app.buttons["ask-bar"].isHittable)
             density.buttons["Comfortable"].tap()
             app.navigationBars.buttons.element(boundBy: 0).tap()
             tapTab(app, "Inbox")
             sleep(1)
             toTop(app)
             shoot("\(name)-inbox-comfortable")
-            tapTab(app, "Profile")
+            openProfile(app)
             app.buttons["profile-appearance"].tap()
             XCTAssertTrue(density.waitForExistence(timeout: 5))
             density.buttons["Compact"].tap()
@@ -167,7 +200,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             app.buttons["Wide"].tap()
             sleep(1)
             shoot("\(name)-reading-settings")
-            toggleCompactToolbar(app)
+            toggleCompactToolbar(app, enabled: false)
             app.navigationBars.buttons.element(boundBy: 0).tap()
             app.buttons["profile-archive"].tap()
             XCTAssertTrue(row(app, "Self-Reliance").waitForExistence(timeout: 5), "what was archived is in the Archive, in Profile")
@@ -180,11 +213,12 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             tapTab(app, "Inbox")
 
             app.terminate()
-            let again = launch(data: "\(base)/\(name)", demo: false)
+            let again = launch(data: dir, demo: false)
             row(again, "An Apology for Idlers").tap()
             XCTAssertTrue(again.textViews["reader"].waitForExistence(timeout: 10))
             XCTAssertTrue(again.buttons["ask-bar"].waitForExistence(timeout: 5), "the full toolbar choice survives relaunch")
-            XCTAssertTrue(again.buttons["listen"].isHittable && again.buttons["highlights"].isHittable)
+            XCTAssertTrue(again.buttons["highlights"].isHittable)
+            XCTAssertFalse(again.buttons["listen"].exists)
             shoot("\(name)-reader-full")
             XCTAssertEqual(highlights(again), 1, "the highlight is kept through a relaunch")
             showChrome(again)
@@ -195,13 +229,30 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             XCTAssertEqual(margin.value as? String, "Wide", "Profile and the reader share the saved margin")
             margin.tap()
             again.buttons["Standard"].tap()
-            toggleCompactToolbar(again)
+            toggleCompactToolbar(again, enabled: true)
             shoot("\(name)-reader-options")
-            again.terminate()
+            if name == "dark" {
+                for paper in ["dusk", "night"] {
+                    let tone = again.buttons["tone-\(paper)"]
+                    tone.tap()
+                    XCTAssertTrue(tone.wait(for: \.isSelected, toEqual: true, timeout: 3))
+                    XCTAssertTrue(again.switches["match-paper"].firstMatch.isHittable)
+                    shoot("\(name)-reader-options-\(paper)")
+                }
+                again.buttons["tone-sepia"].tap()
+            }
+            backgroundAndQuit(again)
+
+            let compact = launch(data: dir, demo: false)
+            row(compact, "An Apology for Idlers").tap()
+            XCTAssertTrue(compact.buttons["reader-ask"].wait(for: \.isHittable, toEqual: true, timeout: 10),
+                          "The compact toolbar choice in the reader survives a relaunch")
+            XCTAssertFalse(compact.buttons["ask-bar"].exists)
+            compact.terminate()
         }
     }
 
-    /// Ask in a book: + suggests for the screen, a question naming a book is answered with
+    /// Ask in a book: reading shortcuts are immediately available, a named book is answered with
     /// a citation that opens its passage, and the conversation is still there in another tab.
     @MainActor func testAskBarAnswersWithACitationAcrossTabs() throws {
         guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
@@ -212,26 +263,37 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             row(app, "Walden").tap()
             XCTAssertTrue(app.textViews["reader"].waitForExistence(timeout: 10))
             sleep(1)
-            app.buttons["reading-tools"].tap()
-            XCTAssertTrue(app.buttons["ask-bar"].waitForExistence(timeout: 5))
-            XCTAssertEqual(app.buttons["ask-bar"].label, "Ask about Walden", "Ask knows what is on screen")
-            shoot("\(name)-reading-tools")
-
-            app.buttons["ask-add"].tap()
-            XCTAssertTrue(app.buttons["suggest-explain"].waitForExistence(timeout: 5), "in the reader, + suggests Explain and Summarize")
-            XCTAssertTrue(app.buttons["suggest-summarize"].exists && app.buttons["attach-item"].exists)
+            let ask = app.buttons["reader-ask"]
+            XCTAssertEqual(ask.label, "Ask about Walden", "Ask knows what is on screen")
+            ask.tap()
+            let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5), "Ask opens the composer directly")
+            XCTAssertTrue(app.buttons["suggest-summarize"].exists)
+            XCTAssertTrue(app.buttons["suggest-explain"].exists || app.buttons["suggest-recap"].exists)
+            sleep(1)
+            XCTAssertFalse(app.keyboards.firstMatch.exists)
+            shoot("\(name)-ask-open")
+            app.buttons["ask-composer-add"].tap()
+            XCTAssertTrue(app.buttons["attach-item"].waitForExistence(timeout: 5))
             sleep(1)
             shoot("\(name)-ask-add")
             app.buttons["ask-add-close"].tap()
             sleep(1)
-
-            app.buttons["reading-tools"].tap()
-            app.buttons["ask-bar"].tap()
-            let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
-            XCTAssertTrue(field.waitForExistence(timeout: 5), "Ask opens the composer from Reading tools")
-            sleep(1)
-            shoot("\(name)-ask-open")
-            field.typeText("What does Walden say about simplicity?")
+            if !field.exists { ask.tap() }
+            field.tap()
+            let draft = "What does Walden say about simplicity?"
+            field.typeText("Wrong question")
+            app.buttons["ask-clear"].tap()
+            XCTAssertTrue(field.isHittable && !app.buttons["ask-send"].isEnabled)
+            field.typeText(draft)
+            app.buttons["ask-close"].tap()
+            XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+            ask.tap()
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            shoot("\(name)-ask-draft")
+            XCTAssertFalse(app.keyboards.firstMatch.exists, "A saved question shouldn't open the keyboard")
+            XCTAssertTrue(app.buttons["suggest-summarize"].isHittable)
+            XCTAssertEqual(field.value as? String, draft)
             app.buttons["ask-send"].tap()
             let citation = app.buttons["citation-1"]
             XCTAssertTrue(citation.waitForExistence(timeout: 30), "the answer cites a passage of Walden")
@@ -263,15 +325,23 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         choose(app, "Dark")
         XCTAssertLessThan(ground(), 0.2, "Dark recolours the open reader")
         choose(app, "Light")
-        tapTab(app, "Profile")
-        app.buttons["profile-appearance"].tap()
+        tapTab(app, "Appearance")
         let mode = app.buttons["reader-controls"].firstMatch
         XCTAssertTrue(mode.waitForExistence(timeout: 5))
         mode.tap()
         app.buttons["Tap only"].tap()
         app.buttons["tone-night"].tap()
         let link = app.switches["match-paper"].firstMatch
+        if !link.isHittable || link.frame.maxY > app.otherElements["tab-bar"].frame.minY {
+            let start = app.buttons["reader-margin"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -260)),
+                        withVelocity: .fast, thenHoldForDuration: 0)
+        }
+        if !link.wait(for: \.isHittable, toEqual: true, timeout: 3) { shoot("light-appearance-link-location") }
+        XCTAssertTrue(link.isHittable)
         link.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        XCTAssertEqual(link.value as? String, "1", "Match tabs can be enabled at the bottom of Appearance")
+        shoot("dark-matching-tabs")
         sleep(1)
         tapTab(app, "Library")
         sleep(1)
@@ -287,10 +357,10 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         let tap = reader.coordinate(withNormalizedOffset: CGVector(dx: 0.04, dy: 0.5))
         tap.tap()
         sleep(1)
-        XCTAssertFalse(app.buttons["reading-tools"].isHittable, "Tap only still lets a tap hide the bars")
+        XCTAssertFalse(app.buttons["reader-ask"].isHittable, "Tap only still lets a tap hide the bars")
         tap.tap()
         sleep(1)
-        tapTab(app, "Profile")
+        tapTab(app, "Appearance")
         link.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
         app.buttons["tone-auto"].tap()
         mode.tap()
@@ -302,7 +372,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         sleep(1)
         XCTAssertTrue(app.buttons["appearance"].isHittable, "Always visible ignores taps and scrolls")
         XCTAssertTrue(app.otherElements["tab-bar"].buttons["Inbox"].isHittable)
-        tapTab(app, "Profile")
+        tapTab(app, "Appearance")
         mode.tap()
         app.buttons["Automatic"].tap()
         tapTab(app, "Inbox")
@@ -337,6 +407,25 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             sleep(2)
             XCTAssertTrue(place(app).hasPrefix("Economy · "), "\"Next: …\" goes to the next chapter: \(place(app))")
             shoot("\(name)-reader-next-chapter")
+
+            if name == "light" {
+                // The same place has two different scopes. A recap looks back,
+                // while a summary should cite the new chapter.
+                for (action, question, chapter) in [("recap", "Recap what I’ve read so far.", "Where I Lived"),
+                                                    ("summarize", "Summarize this chapter.", "Economy")] {
+                    app.buttons["reader-ask"].tap()
+                    let shortcut = app.buttons["suggest-\(action)"]
+                    XCTAssertTrue(shortcut.waitForExistence(timeout: 5))
+                    shortcut.tap()
+                    let answer = app.otherElements.matching(identifier: "ask-turn").containing(.staticText, identifier: question).firstMatch
+                    let citation = answer.buttons["citation-1"]
+                    XCTAssertTrue(citation.waitForExistence(timeout: 15))
+                    XCTAssertTrue(citation.label.contains(chapter), "Unexpected source for \(action): \(citation.label.prefix(80))")
+                    if action == "recap" { XCTAssertFalse(citation.label.contains("Next: Economy")) }
+                    app.buttons["ask-close"].tap()
+                    XCTAssertTrue(app.otherElements["ask-panel"].waitForNonExistence(timeout: 3))
+                }
+            }
 
             app.buttons["contents"].tap()
             let first = app.buttons["Where I Lived, and What I Lived For"]
@@ -411,7 +500,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         sleep(1)
         showChrome(app)
         let library = app.otherElements["tab-bar"].buttons["Library"]
-        let tools = app.buttons["reading-tools"]
+        let tools = app.buttons["reader-ask"]
         for book in ["Walden", "Pride"] {
             library.press(forDuration: 1)
             let choice = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", book)).firstMatch
@@ -420,11 +509,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             XCTAssertTrue(tools.waitForExistence(timeout: 15))
             sleep(1)
             XCTAssertFalse(app.buttons["ask-bar"].exists, "replacing a book keeps the compact toolbar")
-            tools.tap()
-            XCTAssertTrue(app.buttons["ask-bar"].label.hasPrefix("Ask about \(book)"))
-            screen.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.68)).tap()
-            sleep(1)
-            showChrome(app)
+            XCTAssertTrue(tools.label.hasPrefix("Ask about \(book)"))
         }
         library.tap()
         XCTAssertTrue(row(app, "Walden").waitForExistence(timeout: 5))
@@ -471,8 +556,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
     /// whether a letter's ink is in it: where the lines are, whatever the paper.
     @MainActor private func inkRows() -> [Bool] {
         guard let cg = XCUIScreen.main.screenshot().image.cgImage,
-              // Below the fade under the bars, whose blend of ink into paper changes with the paper.
-              let crop = cg.cropping(to: CGRect(x: 0, y: cg.height * 22 / 100, width: cg.width, height: cg.height * 30 / 100)) else { return [] }
+              // Compare the same 30% of the screen, clear of both the top fade and the sheet.
+              let crop = cg.cropping(to: CGRect(x: 0, y: cg.height * 18 / 100, width: cg.width, height: cg.height * 30 / 100)) else { return [] }
         let width = crop.width, height = crop.height
         var rgba = [UInt8](repeating: 0, count: width * height * 4)
         guard let context = CGContext(data: &rgba, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
@@ -500,14 +585,17 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         highlight(app, in: reader)
         showChrome(app)
         app.navigationBars.buttons.element(boundBy: 0).tap()
-        tapTab(app, "Profile")
+        openProfile(app)
         app.buttons["profile-highlights"].tap()
         let passage = app.buttons["saved-passage"].firstMatch
         XCTAssertTrue(passage.waitForExistence(timeout: 5))
         let words = passage.label
         XCTAssertFalse(words.isEmpty)
-        let search = app.searchFields.firstMatch
-        search.tap()
+        app.navigationBars.buttons["Search"].tap()
+        let search = app.textFields["list-search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        XCTAssertTrue(search.isHittable)
+        XCTAssertFalse(app.otherElements["tab-bar"].buttons["Inbox"].isHittable, "the dock leaves room for search")
         search.typeText("xyz")
         XCTAssertTrue(passage.waitForNonExistence(timeout: 5))
         search.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 3))
@@ -516,12 +604,41 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         sleep(1)
         XCTAssertTrue(passage.isHittable)
         shoot("light-highlight-search")
+        XCTAssertFalse(app.buttons["ask-bar"].exists, "search keeps its space when results disappear and return")
+        XCTAssertFalse(app.otherElements["tab-bar"].exists)
         passage.press(forDuration: 1)
         XCTAssertTrue(app.buttons["Copy Quote"].waitForExistence(timeout: 5))
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1)).tap()
         passage.tap()
         XCTAssertTrue(reader.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.otherElements["tab-bar"].buttons["Inbox"].wait(for: \.isHittable, toEqual: true, timeout: 3))
         XCTAssertEqual(highlights(app), 1)
+    }
+
+    @MainActor func testRetryUnreadableDraft() throws {
+        guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
+        let data = URL(filePath: base).appending(path: "draft-retry")
+        let folder = data.appending(path: "documents")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appending(path: "field-notes.md")
+        // A valid title in the first 512 bytes is enough for the document list.
+        let text = "# Field notes\n\n" + String(repeating: "Morning light. ", count: 48)
+        let broken = Data(text.utf8) + Data([0xff])
+        try broken.write(to: file)
+        let app = launch(data: data.path, demo: false)
+        defer { app.terminate() }
+        tapTab(app, "Writing")
+        app.buttons["doc-Field notes"].firstMatch.tap()
+        let retry = app.buttons["retry-draft"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.textViews["editor"].exists || app.staticTexts["writing-status"].exists)
+        shoot("light-draft-retry")
+        XCTAssertEqual(try Data(contentsOf: file), broken)
+        try Data(text.utf8).write(to: file, options: .atomic)
+        retry.tap()
+        let editor = app.textViews["editor"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        XCTAssertTrue((editor.value as? String)?.contains("Morning light.") == true)
     }
 
     /// The native writing page and inline review in Light and Dark: documents list, live Markdown
@@ -540,6 +657,16 @@ nonisolated final class PhoneSnapshots: XCTestCase {
 
             let doc = app.buttons["doc-On Keeping a Quiet Desk"].firstMatch
             XCTAssertTrue(doc.waitForExistence(timeout: 5), "demo document appears in Writing list")
+            app.navigationBars["Writing"].buttons["Search"].tap()
+            let search = app.textFields["list-search"]
+            XCTAssertTrue(search.waitForExistence(timeout: 4))
+            search.typeText("Quiet Desk")
+            XCTAssertTrue(doc.isHittable)
+            shoot("\(name)-draft-search")
+            search.typeText("x")
+            XCTAssertTrue(doc.waitForNonExistence(timeout: 3))
+            app.buttons["close-search"].tap()
+            XCTAssertTrue(doc.waitForExistence(timeout: 4))
             doc.tap()
             let editor = app.textViews["editor"]
             XCTAssertTrue(editor.waitForExistence(timeout: 10), "TextKit 2 writing editor opens")
@@ -626,7 +753,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             try seedFakeServer(at: serverPath)
 
             let app = launch(data: dir, demo: false)
-            tapTab(app, "Profile")
+            openProfile(app)
 
             // 1. Signed-out state.
             let signIn = app.buttons["sign-in-google"]
@@ -643,6 +770,12 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             app.buttons["settings"].tap()
             let signOut = app.buttons["sign-out"]
             XCTAssertTrue(signOut.waitForExistence(timeout: 10), "Sign in succeeds and shows signed-in settings")
+            signOut.tap()
+            let cancel = app.buttons["Cancel"].firstMatch
+            XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+            shoot("\(name)-confirm-sign-out")
+            cancel.tap()
+            XCTAssertTrue(signOut.wait(for: \.isHittable, toEqual: true, timeout: 5))
 
             // 3. Connect Readwise (token goes only to the server).
             let rwToken = "rw-iphone-test-token-never-local"
@@ -715,7 +848,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             sleep(2)
             app.navigationBars.buttons.element(boundBy: 0).tap()
             sleep(1)
-            tapTab(app, "Profile")
+            openProfile(app)
             app.buttons["settings"].firstMatch.tap()
             let syncNow = app.buttons["sync-now"]
             XCTAssertTrue(syncNow.waitForExistence(timeout: 5))
@@ -836,61 +969,522 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         XCTAssertTrue(saved.localizedCaseInsensitiveContains("the light held over the river and"), "typed text persisted to bench.md")
     }
 
-    @MainActor func testListenFromHere() throws {
+    @MainActor func testReceiveSharedArticle() throws {
         guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
+        appearance = "light"
+        let dir = "\(base)/shared-link"
+        let server = try SharedPageServer()
+        defer { server.stop() }
+        for _ in 0..<50 where server.port == nil { usleep(50_000) }
+        let port = try XCTUnwrap(server.port)
+        let app = launch(data: dir, demo: false, sharing: true)
+        XCTAssertTrue(app.otherElements["tab-bar"].waitForExistence(timeout: 8))
+        // The isolated QA App Group survives interrupted runs, including their
+        // stopped loopback servers. Exercise Remove on those fixtures first.
+        let remove = app.buttons["share-remove"]
+        if remove.waitForExistence(timeout: 2) {
+            for _ in 0..<12 {
+                guard remove.exists else { break }
+                remove.tap()
+                let alert = app.alerts.firstMatch
+                let fixture = NSPredicate(format: "label BEGINSWITH 'http://127.0.0.1:' AND (label ENDSWITH '/pools' OR label ENDSWITH '/guide')")
+                guard alert.staticTexts.matching(fixture).firstMatch.waitForExistence(timeout: 3) else {
+                    XCTFail("Unexpected URL in the QA share queue")
+                    return
+                }
+                alert.buttons["Remove from queue"].tap()
+                XCTAssertTrue(alert.waitForNonExistence(timeout: 3))
+            }
+            XCTAssertTrue(remove.waitForNonExistence(timeout: 3))
+        }
+        let source = XCUIApplication(bundleIdentifier: "com.tobygodat.inkling.share-source")
+        source.launchEnvironment["INKLING_FAKE_AI"] = "1"
+        source.launchEnvironment["INKLING_DATA_DIR"] = dir
+        source.launchEnvironment["INKLING_SHARE_URL"] = "http://127.0.0.1:\(port)/pools"
+        source.launch()
+        defer { source.terminate() }
+        func send(asText: Bool, library: Bool = false) {
+            let share = source.buttons[asText ? "send-text" : "send-article"]
+            XCTAssertTrue(share.waitForExistence(timeout: 5))
+            share.tap()
+            let inkling = source.descendants(matching: .any).matching(NSPredicate(format: "label == 'Inkling QA'")).firstMatch
+            if !inkling.waitForExistence(timeout: 4) {
+                let more = source.buttons["More"].firstMatch
+                XCTAssertTrue(more.exists)
+                more.tap()
+            }
+            XCTAssertTrue(inkling.waitForExistence(timeout: 5))
+            if !asText && !library {
+                sleep(1)
+                shoot("light-share-sheet")
+            }
+            inkling.tap()
+            let save = source.buttons["share-save"]
+            XCTAssertTrue(save.waitForExistence(timeout: 8))
+            XCTAssertTrue(save.wait(for: \.isHittable, toEqual: true, timeout: 4))
+            XCTAssertEqual(save.label, library ? "Save to Library" : "Save to Inbox")
+            XCTAssertLessThanOrEqual(save.frame.maxY, source.frame.maxY - 30,
+                                     "Save is clear of the home indicator")
+            shoot(library ? "light-share-to-library" : asText ? "light-save-from-text" : "light-save-to-inkling")
+            save.tap()
+            XCTAssertTrue(save.waitForNonExistence(timeout: 5))
+            sleep(1)
+        }
+        send(asText: false)
+        app.activate()
+        XCTAssertTrue(app.buttons["share-retry"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Save a Link"].exists)
+        XCTAssertTrue(app.buttons["share-remove"].isHittable)
+        shoot("light-shared-link-waiting")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS '503'")).firstMatch.exists, "The reason is visible before opening Details")
+        app.buttons["share-remove"].tap()
+        XCTAssertTrue(app.buttons["Remove from queue"].waitForExistence(timeout: 5))
+        app.buttons["Cancel"].firstMatch.tap()
+        app.buttons["share-failure"].tap()
+        let keep = app.buttons["Keep for later"]
+        XCTAssertTrue(keep.waitForExistence(timeout: 5))
+        shoot("light-shared-link-details")
+        XCTAssertTrue(app.alerts.staticTexts.matching(NSPredicate(format: "label CONTAINS '/pools'")).firstMatch.exists)
+        keep.tap()
+        // The link must still be there after a failed request and a restart.
+        app.terminate()
+        let again = launch(data: dir, demo: false, sharing: true)
+        let retry = again.buttons["share-retry"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 10))
+        server.restore()
+        retry.tap()
+        let article = row(again, "Notes from the tidal pools")
+        XCTAssertTrue(article.waitForExistence(timeout: 10))
+        XCTAssertFalse(retry.exists)
+        sleep(1)
+        shoot("light-shared-inbox")
+        article.tap()
+        XCTAssertTrue(again.textViews["reader"].waitForExistence(timeout: 10))
+        sleep(1)
+        shoot("light-shared-reader")
+        again.buttons["place"].tap()
+        let archive = again.buttons["archive-from-reader"]
+        XCTAssertTrue(archive.waitForExistence(timeout: 5))
+        XCTAssertTrue(again.descendants(matching: .any)["open-original"].isHittable)
+        archive.tap()
+        XCTAssertTrue(archive.wait(for: \.label, toEqual: "Bring back to Inbox", timeout: 3))
+        shoot("light-reader-bring-back")
+        archive.tap()
+        XCTAssertTrue(archive.wait(for: \.label, toEqual: "Archive article", timeout: 3))
+        again.buttons["close-reading-details"].tap()
+        let done = again.links["Finish & archive"].firstMatch
+        XCTAssertTrue(done.waitForExistence(timeout: 5))
+        done.tap()
+        XCTAssertTrue(again.textViews["reader"].waitForNonExistence(timeout: 5))
+        openProfile(again)
+        again.buttons["profile-activity"].tap()
+        let finished = again.buttons["activity-item-Notes from the tidal pools"]
+        XCTAssertTrue(finished.waitForExistence(timeout: 5))
+        XCTAssertTrue(finished.label.contains("Finished"), "Finishing a short article is counted even without a scroll")
+        finished.tap()
+        XCTAssertTrue(again.textViews["reader"].waitForExistence(timeout: 10))
+        XCTAssertEqual(again.buttons["place"].label, "Finished", "The reader and activity agree even on a one-screen page")
+        // Many apps share a title and a link as plain text. An anchor on the
+        // same URL must restore the archived item with its saved place.
+        tapTab(again, "Inbox")
+        XCTAssertTrue(article.waitForNonExistence(timeout: 5))
+        source.activate()
+        send(asText: true)
+        again.activate()
+        XCTAssertTrue(article.waitForExistence(timeout: 10))
+        article.tap()
+        XCTAssertTrue(again.textViews["reader"].waitForExistence(timeout: 10))
+        XCTAssertEqual(again.buttons["place"].label, "Finished")
+        again.navigationBars.buttons.element(boundBy: 0).tap()
+        openProfile(again)
+        again.buttons["profile-sources"].tap()
+        again.buttons["sources-routing"].tap()
+        let links = again.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Shared links'")).firstMatch
+        XCTAssertTrue(links.waitForExistence(timeout: 4))
+        links.tap()
+        let library = again.buttons.matching(NSPredicate(format: "label == 'Library' AND identifier != 'tab-library'")).firstMatch
+        XCTAssertTrue(library.waitForExistence(timeout: 4))
+        library.tap()
+        let explanation = again.staticTexts["routing-explanation"]
+        XCTAssertTrue(explanation.waitForExistence(timeout: 4))
+        XCTAssertLessThanOrEqual(explanation.frame.maxY, again.frame.maxY - 30)
+        shoot("light-source-routing")
+        again.buttons["Done"].tap()
+        tapTab(again, "Library")
+        XCTAssertEqual(try SourceCatalog.load(at: URL(filePath: dir)).defaults["share"], .library)
+        source.terminate()
+        source.launchEnvironment["INKLING_SHARE_URL"] = "http://127.0.0.1:\(port)/guide"
+        source.launch()
+        send(asText: false, library: true)
+        again.activate()
+        XCTAssertTrue(row(again, "Reading the shore").waitForExistence(timeout: 12))
+        XCTAssertFalse(article.exists, "Changing the destination keeps previous shares in place")
+        shoot("light-shared-library")
+        backgroundAndQuit(again)
+        let catalog = try SourceCatalog.load(at: URL(filePath: dir))
+        let saved = try XCTUnwrap(Library.open(data: dir).items().first { $0.title == "Reading the shore" })
+        XCTAssertEqual(catalog.destinations[saved.id], .library)
+    }
+
+    @MainActor func testReadSourceNotesAndPreview() throws {
+        guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
+        let server = try SharedPageServer()
+        defer { server.stop() }
+        for _ in 0..<50 where server.port == nil { usleep(50_000) }
+        let port = try XCTUnwrap(server.port)
         for name in appearances {
             appearance = name
-            let app = launch(data: "\(base)/listen-\(name)", demo: true)
-            row(app, "An Apology for Idlers").tap()
-            XCTAssertTrue(app.textViews["reader"].waitForExistence(timeout: 10))
-            let tools = app.buttons["reading-tools"]
-            XCTAssertTrue(tools.waitForExistence(timeout: 5))
-            highlight(app, in: app.textViews["reader"])
-            XCTAssertEqual(highlights(app), 1)
-            let title = try titlePixels()
-            tools.tap()
-            app.buttons["listen"].tap()
-            let pause = app.buttons["pause-listening"]
-            XCTAssertTrue(pause.waitForExistence(timeout: 5))
-            shoot("\(name)-reader-listening")
-            XCTAssertTrue(try titlePixels() != title, "the spoken word is underlined in the title")
-            pause.tap()
-            let resume = app.buttons["resume-listening"]
-            XCTAssertTrue(resume.waitForExistence(timeout: 5))
-            resume.tap()
-            XCTAssertTrue(pause.waitForExistence(timeout: 5))
-            app.buttons["stop-listening"].tap()
-            XCTAssertTrue(pause.waitForNonExistence(timeout: 5))
-            XCTAssertTrue(try titlePixels() == title, "stopping restores the same text and position")
-            XCTAssertEqual(highlights(app), 1, "playback leaves the saved highlight alone")
-            tools.tap()
-            app.buttons["listen"].tap()
-            tapTab(app, "Writing")
-            XCTAssertTrue(app.buttons["doc-On Keeping a Quiet Desk"].waitForExistence(timeout: 5))
-            tapTab(app, "Inbox")
-            XCTAssertTrue(tools.waitForExistence(timeout: 5))
-            XCTAssertFalse(pause.exists, "switching tabs stops narration")
-
-            tapTab(app, "Library")
-            row(app, "Walden").tap()
-            XCTAssertTrue(tools.waitForExistence(timeout: 5))
-            tools.tap()
-            app.buttons["listen"].tap()
-            XCTAssertTrue(pause.waitForExistence(timeout: 5))
-            shoot("\(name)-book-listening")
-            for control in ["contents", "pause-listening", "stop-listening", "appearance", "reading-tools"] {
-                XCTAssertTrue(app.buttons[control].isHittable, control)
+            server.restore()
+            server.showArtwork(false)
+            let dir = "\(base)/notes-\(name)"
+            let app = launch(data: dir, demo: false)
+            app.buttons["add"].tap()
+            let field = app.textFields["link"]
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            field.tap()
+            field.typeText("http://127.0.0.1:\(port)/guide")
+            app.buttons["save"].tap()
+            let article = row(app, "Reading the shore")
+            XCTAssertTrue(article.waitForExistence(timeout: 10))
+            let old = try XCTUnwrap(Library.open(data: dir).items().first)
+            XCTAssertNil(old.icon)
+            XCTAssertNil(old.picture)
+            server.showArtwork(true)
+            article.press(forDuration: 1)
+            let restore = app.buttons["Restore images and notes"]
+            XCTAssertTrue(restore.waitForExistence(timeout: 4))
+            restore.tap()
+            let restored = NSPredicate { _, _ in
+                guard let item = try? Library.open(data: dir).items().first else { return false }
+                return item.id == old.id && item.icon != nil && item.picture != nil && item.added == old.added
             }
-            app.buttons["stop-listening"].tap()
+            let ready = XCTNSPredicateExpectation(predicate: restored, object: nil)
+            wait(for: [ready], timeout: 8)
+            shoot("\(name)-restored-images")
+            article.tap()
+            let reader = app.textViews["reader"]
+            XCTAssertTrue(reader.waitForExistence(timeout: 10))
+            let link = reader.links["tidal pools"].firstMatch
+            XCTAssertTrue(link.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            let place = app.buttons["place"].label
+            let close = app.buttons["close-reference"].firstMatch
+            let open = app.buttons["preview-open"]
+            let save = app.buttons["preview-save"]
+            let body = app.staticTexts["preview-body"].firstMatch
+            shoot("\(name)-reader-sources")
+            server.disconnect()
+            link.tap()
+            let retry = app.buttons["preview-retry"]
+            XCTAssertTrue(retry.waitForExistence(timeout: 6))
+            XCTAssertTrue(open.isHittable)
+            shoot("\(name)-preview-offline")
+            server.restore()
+            retry.tap()
+            XCTAssertTrue(body.waitForExistence(timeout: 5))
+            XCTAssertTrue(body.label.contains("After the summer storms"))
+            XCTAssertTrue(save.isEnabled)
+            close.tap()
+            XCTAssertTrue(close.waitForNonExistence(timeout: 5))
+            reader.links["highest tide"].firstMatch.tap()
+            XCTAssertTrue(body.waitForExistence(timeout: 5))
+            XCTAssertEqual(app.staticTexts["preview-title"].label, "Tide")
+            XCTAssertTrue(body.label.contains("rise or fall in sea level"))
+            shoot("\(name)-glossary-preview")
+            let furtherReading = app.links["Notes from the tidal pools"].firstMatch
+            XCTAssertTrue(furtherReading.wait(for: \.isHittable, toEqual: true, timeout: 4))
+            furtherReading.tap()
+            let title = app.staticTexts["preview-title"].firstMatch
+            XCTAssertTrue(title.wait(for: \.label, toEqual: "Notes from the tidal pools", timeout: 6))
+            XCTAssertTrue(save.isEnabled, "Following a link is not a save")
+            // A real external handoff with only a loopback URL. The sheet
+            // and the whole path back to the reader survive it.
+            open.tap()
+            XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5) || app.state == .runningBackgroundSuspended)
+            app.activate()
+            XCTAssertTrue(title.wait(for: \.label, toEqual: "Notes from the tidal pools", timeout: 5))
+            app.navigationBars.buttons["Back"].firstMatch.tap()
+            XCTAssertTrue(title.wait(for: \.label, toEqual: "Tide", timeout: 5))
+            close.tap()
+            XCTAssertTrue(close.waitForNonExistence(timeout: 5))
+            let note = reader.links["1"].firstMatch
+            XCTAssertTrue(note.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            // Aim beside the superscript as a finger would.
+            note.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).withOffset(CGVector(dx: -14, dy: 0)).tap()
+            let source = app.links["Notes from the tidal pools"].firstMatch
+            XCTAssertTrue(source.waitForExistence(timeout: 5))
+            shoot("\(name)-margin-note")
+            source.tap()
+            XCTAssertTrue(body.waitForExistence(timeout: 5))
+            XCTAssertTrue(open.isHittable)
+            XCTAssertTrue(save.isHittable)
+            shoot("\(name)-link-preview")
+            XCTAssertGreaterThanOrEqual(save.frame.height, 44)
+            XCTAssertGreaterThanOrEqual(open.frame.height, 44)
+            save.tap()
+            XCTAssertTrue(save.wait(for: \.label, toEqual: "Saved", timeout: 8))
+            XCTAssertFalse(save.isEnabled)
+            shoot("\(name)-link-saved")
+            close.tap()
+            XCTAssertTrue(close.waitForNonExistence(timeout: 5))
+            XCTAssertEqual(app.buttons["place"].label, place)
+            server.disconnect()
+            link.tap()
+            XCTAssertTrue(body.waitForExistence(timeout: 5), "The saved page previews offline")
+            XCTAssertFalse(save.isEnabled)
+            close.tap()
+            XCTAssertTrue(close.waitForNonExistence(timeout: 5))
+            reader.links["2"].firstMatch.tap()
+            let more = app.staticTexts["reference-note"].firstMatch
+            XCTAssertTrue(more.waitForExistence(timeout: 5))
+            XCTAssertEqual(more.label, "Spring tides occur twice a month.")
+            close.tap()
             app.terminate()
+            let reopened = launch(data: dir, demo: false)
+            XCTAssertTrue(row(reopened, "Reading the shore").waitForExistence(timeout: 6))
+            XCTAssertTrue(row(reopened, "Notes from the tidal pools").exists)
+            XCTAssertEqual(try Library.open(data: dir).items().count, 2, "Only Save adds a page")
+            reopened.terminate()
         }
     }
 
-    @MainActor private func titlePixels() throws -> Data {
-        let cg = try XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage)
-        let rect = CGRect(x: 0, y: cg.height * 14 / 100, width: cg.width, height: cg.height / 10)
-        let title = try XCTUnwrap(cg.cropping(to: rect))
-        return try XCTUnwrap(UIImage(cgImage: title).pngData())
+    @MainActor func testReadingActivityAndProgress() throws {
+        guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
+        for name in appearances {
+            appearance = name
+            let dir = "\(base)/activity-\(name)"
+            let app = launch(data: dir, demo: true)
+            let title = "An Apology for Idlers"
+            let filters = app.otherElements["inbox-filter"]
+            filters.buttons["In progress"].tap()
+            XCTAssertTrue(row(app, title).waitForExistence(timeout: 5))
+            XCTAssertFalse(row(app, "Walking").exists)
+            sleep(1)
+            shoot("\(name)-in-progress")
+            filters.buttons["All"].tap()
+            XCTAssertTrue(row(app, "Walking").waitForExistence(timeout: 5))
+            row(app, title).tap()
+            let reader = app.textViews["reader"]
+            XCTAssertTrue(reader.waitForExistence(timeout: 10))
+            XCTAssertFalse(app.buttons["listen"].exists)
+            sleep(1)
+            shoot("\(name)-activity-reader")
+            let folder = URL(filePath: dir)
+            if name == "light" {
+                XCUIDevice.shared.press(.home)
+                XCTAssertTrue(app.wait(for: .runningBackground, timeout: 3) || app.state == .runningBackgroundSuspended)
+                let paused = try ReadingHistory.load(from: folder).day(.now).seconds
+                XCTAssertGreaterThan(paused, 0)
+                sleep(4)
+                let returned = Date.now
+                app.activate()
+                XCTAssertTrue(app.buttons["place"].wait(for: \.isHittable, toEqual: true, timeout: 4))
+                app.buttons["place"].tap()
+                XCTAssertTrue(app.buttons["close-reading-details"].waitForExistence(timeout: 4))
+                let total = try ReadingHistory.load(from: folder).day(.now).seconds
+                XCTAssertLessThan(total - paused, Date.now.timeIntervalSince(returned) + 1, "Time in the background is excluded")
+                app.buttons["close-reading-details"].tap()
+            }
+            highlight(app, in: reader)
+            showChrome(app)
+            app.buttons["place"].tap()
+            XCTAssertTrue(app.buttons["passage"].waitForExistence(timeout: 5))
+            let elapsed = app.staticTexts["time-in-item"]
+            XCTAssertTrue(elapsed.exists && !elapsed.label.hasPrefix("0 min"))
+            sleep(1)
+            shoot("\(name)-reading-details")
+            app.buttons["close-reading-details"].tap()
+            tapTab(app, "Library")
+            openProfile(app)
+            XCTAssertTrue(app.buttons["profile-activity"].waitForExistence(timeout: 5))
+            sleep(1)
+            shoot("\(name)-activity-profile")
+            app.buttons["profile-activity"].tap()
+            let entry = app.buttons["activity-item-\(title)"]
+            XCTAssertTrue(entry.waitForExistence(timeout: 5))
+            let today = app.staticTexts["activity-time"]
+            let duration = today.label
+            XCTAssertFalse(duration.isEmpty || duration == "0 min")
+            app.buttons["reading-goal"].tap()
+            app.buttons["15 min"].tap()
+            sleep(1)
+            shoot("\(name)-reading-activity")
+            app.buttons["activity-day-5"].tap()
+            XCTAssertTrue(entry.waitForNonExistence(timeout: 3))
+            app.buttons["activity-previous"].tap()
+            XCTAssertTrue(app.buttons["activity-next"].isEnabled)
+            app.buttons["activity-next"].tap()
+            app.buttons["activity-day-6"].tap()
+            XCTAssertTrue(entry.waitForExistence(timeout: 5))
+            XCTAssertEqual(today.label, duration, "Time in Profile is excluded")
+            app.terminate()
+            try addEarlierDays(to: folder)
+            let again = launch(data: dir, demo: true)
+            openProfile(again)
+            again.buttons["profile-activity"].tap()
+            let kept = again.buttons["activity-item-\(title)"]
+            XCTAssertTrue(kept.waitForExistence(timeout: 5))
+            XCTAssertEqual(again.staticTexts["activity-time"].label, duration)
+            XCTAssertTrue(again.buttons["reading-goal"].label.contains("15 min"))
+            let current = again.buttons["activity-day-6"]
+            let yesterday = again.buttons["activity-day-5"]
+            current.press(forDuration: 0.05, thenDragTo: yesterday, withVelocity: .slow, thenHoldForDuration: 0.1)
+            XCTAssertTrue(yesterday.wait(for: \.isSelected, toEqual: true, timeout: 3))
+            XCTAssertEqual(again.staticTexts["activity-time"].label, "17 min")
+            sleep(1)
+            shoot("\(name)-activity-example-week")
+            current.tap()
+            again.buttons["reading-goal"].tap()
+            again.buttons["Off"].tap()
+            kept.tap()
+            XCTAssertTrue(again.textViews["reader"].waitForExistence(timeout: 10))
+            XCTAssertEqual(again.buttons["reader-ask"].label, "Ask about \(title)")
+            again.terminate()
+        }
+    }
+
+    /// The real session supplies today's totals and one real library ID. Only
+    /// the earlier days are fixtures, confined to this test's temporary shelf.
+    private func addEarlierDays(to folder: URL) throws {
+        var history = try ReadingHistory.load(from: folder)
+        let item = try XCTUnwrap(history.day(.now).byItem.keys.first)
+        let calendar = Calendar.current
+        let noon = try XCTUnwrap(calendar.date(bySettingHour: 12, minute: 0, second: 0, of: .now))
+        for (index, minutes) in [9, 22, 14, 0, 26, 17].enumerated() where minutes > 0 {
+            let day = try XCTUnwrap(calendar.date(byAdding: .day, value: index - 6, to: noon))
+            let start = ContinuousClock.now
+            var session = ReadingSession(item: item, now: start)
+            for minute in 1...minutes {
+                session.record(in: &history, now: start + .seconds(minute * 60),
+                               date: day.addingTimeInterval(Double(minute * 60)), interacted: true)
+            }
+        }
+        try history.save(to: folder)
+    }
+
+    @MainActor func testReadingControlsAtLargeType() throws {
+        guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
+        appearance = "light"
+        let app = launch(data: "\(base)/large-reader", demo: true, largeType: true)
+        let article = row(app, "An Apology for Idlers")
+        XCTAssertTrue(article.waitForExistence(timeout: 8))
+        XCTAssertGreaterThan(article.frame.height, 90)
+        shoot("light-large-inbox")
+        article.tap()
+        XCTAssertTrue(app.textViews["reader"].waitForExistence(timeout: 10))
+        sleep(1)
+        shoot("light-large-reader")
+        for id in ["place", "appearance", "reader-ask"] {
+            let button = app.buttons[id]
+            XCTAssertTrue(button.isHittable)
+            XCTAssertGreaterThanOrEqual(button.frame.width, 44)
+            XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+        }
+        app.buttons["reader-ask"].tap()
+        XCTAssertTrue(app.buttons["suggest-summarize"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["suggest-recap"].isHittable)
+        XCTAssertTrue(app.buttons["ask-close"].isHittable)
+        shoot("light-large-ask")
+        app.buttons["ask-close"].tap()
+        XCTAssertTrue(app.otherElements["ask-panel"].waitForNonExistence(timeout: 3))
+        app.buttons["place"].tap()
+        XCTAssertTrue(app.buttons["close-reading-details"].waitForExistence(timeout: 5))
+        shoot("light-large-details")
+        app.buttons["close-reading-details"].tap()
+        tapTab(app, "Library")
+        let filters = app.otherElements["library-filter"]
+        XCTAssertTrue(filters.waitForExistence(timeout: 5))
+        let menu = app.buttons["library-filter-menu"]
+        let choices = menu.exists ? ["menu"] : ["all", "reading", "finished", "archived"]
+        // XCUI subtracts fractional origins and can report 43.999999999999986 for 44 pt.
+        let minimum: CGFloat = 44 - 0.001
+        var edge = app.frame.minX
+        for choice in choices {
+            let button = app.buttons["library-filter-\(choice)"]
+            XCTAssertTrue(button.isHittable)
+            XCTAssertGreaterThanOrEqual(button.frame.height, minimum)
+            XCTAssertGreaterThanOrEqual(button.frame.width, minimum)
+            XCTAssertGreaterThanOrEqual(button.frame.minX, edge)
+            XCTAssertLessThanOrEqual(button.frame.maxX, app.frame.maxX)
+            edge = button.frame.maxX
+        }
+        shoot("light-large-library")
+        openProfile(app)
+        app.buttons["profile-activity"].tap()
+        XCTAssertTrue(app.buttons["activity-day-6"].waitForExistence(timeout: 5))
+        shoot("light-large-activity")
+        tapTab(app, "Inbox")
+        let appearanceButton = app.buttons["appearance"]
+        XCTAssertTrue(appearanceButton.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        appearanceButton.tap()
+        let size = app.buttons["size"].firstMatch
+        XCTAssertTrue(size.waitForExistence(timeout: 5))
+        let sizeValue = try XCTUnwrap(size.value as? String)
+        XCTAssertGreaterThan(try XCTUnwrap(Double(sizeValue)), 19, "The page follows the larger system body size")
+        shoot("light-large-appearance")
+        app.terminate()
+
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        app.launch()
+        tapTab(app, "Library")
+        XCTAssertTrue(menu.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertGreaterThanOrEqual(menu.frame.height, minimum)
+        menu.tap()
+        let archived = app.buttons["Archived"].firstMatch
+        XCTAssertTrue(archived.waitForExistence(timeout: 5))
+        archived.tap()
+        XCTAssertTrue(menu.wait(for: \.label, toEqual: "Archived", timeout: 5))
+        shoot("light-largest-library-archive")
+        app.terminate()
+    }
+
+    @MainActor func testReadingShortcuts() throws {
+        guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
+        appearance = "light"
+        let app = launch(data: "\(base)/reading-shortcuts", demo: true)
+        row(app, "An Apology for Idlers").tap()
+        let reader = app.textViews["reader"]
+        XCTAssertTrue(reader.waitForExistence(timeout: 10))
+        sleep(1)
+        let word = reader.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.62))
+        word.press(forDuration: 1.2)
+        let ask = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Ask")).firstMatch
+        XCTAssertTrue(ask.waitForExistence(timeout: 5))
+        ask.tap()
+        XCTAssertTrue(app.buttons["ask-selection"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["suggest-explain"].isHittable)
+        XCTAssertTrue(app.buttons["suggest-summarize"].isHittable)
+        shoot("light-ask-selection")
+        XCTAssertFalse(app.keyboards.firstMatch.exists, "Ask on a selection should open the actions first")
+        app.buttons["ask-close"].tap()
+        XCTAssertTrue(app.otherElements["ask-panel"].waitForNonExistence(timeout: 3))
+        word.press(forDuration: 1.2)
+        let explain = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Explain")).firstMatch
+        XCTAssertTrue(explain.waitForExistence(timeout: 5))
+        shoot("light-reading-selection")
+        explain.tap()
+        XCTAssertTrue(app.buttons["citation-1"].firstMatch.waitForExistence(timeout: 15))
+        sleep(1)
+        shoot("light-explanation")
+        app.buttons["ask-close"].tap()
+        reader.swipeUp(velocity: .slow)
+        sleep(1)
+        showChrome(app)
+        for (action, question) in [("recap", "Recap what I’ve read so far."), ("summarize", "Summarize this article.")] {
+            app.buttons["reader-ask"].tap()
+            let button = app.buttons["suggest-\(action)"]
+            XCTAssertTrue(button.waitForExistence(timeout: 5))
+            XCTAssertFalse(app.keyboards.firstMatch.exists, "Reading shortcuts leave the page visible until someone taps the field")
+            if action == "recap" { shoot("light-reading-recap-actions") }
+            button.tap()
+            let answer = app.otherElements.matching(identifier: "ask-turn").containing(.staticText, identifier: question).firstMatch
+            XCTAssertTrue(answer.buttons["citation-1"].waitForExistence(timeout: 15))
+            XCTAssertFalse(answer.buttons["citation-1"].label.contains("Wikisource"), "An article citation should skip the generated site and reading time")
+            sleep(1)
+            shoot("light-reading-\(action)")
+            app.buttons["ask-close"].tap()
+            XCTAssertTrue(app.otherElements["ask-panel"].waitForNonExistence(timeout: 3))
+        }
+        app.terminate()
     }
 
     /// Switching away from an open reader to another tab and back keeps the text steady in place
@@ -918,6 +1512,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         XCTAssertLessThanOrEqual(mismatch(before, inkRows()), 2, "cancelling keeps the reading position")
         tapTab(app, "Writing")
         XCTAssertTrue(app.buttons["doc-On Keeping a Quiet Desk"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.buttons["ask-bar"].label, "Ask", "the article's prompt stays with its page")
         tapTab(app, "Inbox")
         // Sample immediately (0 ms) right after the tap returns, then at 60 ms, 180 ms, and 350 ms:
         // no frame may flash, flitter, or reload.
@@ -937,19 +1532,83 @@ nonisolated final class PhoneSnapshots: XCTestCase {
                 "returning to Reading stays steady at \(offsetMs) ms without flitter or reload"
             )
         }
-        app.buttons["reading-tools"].tap()
-        XCTAssertEqual(app.buttons["ask-bar"].label, "Ask about An Apology for Idlers", "Ask restores the open article's context on tab return")
+        XCTAssertEqual(app.buttons["reader-ask"].label, "Ask about An Apology for Idlers", "Ask restores the open article's context on tab return")
+        tapTab(app, "Inbox")
+        let search = app.navigationBars["Inbox"].buttons["Search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        let field = app.textFields["list-search"]
+        XCTAssertTrue(field.waitForExistence(timeout: 3))
+        field.typeText("Walking")
+        row(app, "Walking").tap()
+        XCTAssertTrue(reader.waitForExistence(timeout: 10))
+        XCTAssertTrue(tabs.buttons["Inbox"].isHittable)
+        let edge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.5))
+        edge.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.5)))
+        let close = app.buttons["close-search"]
+        XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 5), "an edge swipe leaves a way out of search")
+        XCTAssertEqual(field.value as? String, "Walking")
+        XCTAssertFalse(row(app, "An Apology for Idlers").exists)
+        shoot("light-search-return")
+        close.tap()
+        XCTAssertTrue(row(app, "An Apology for Idlers").waitForExistence(timeout: 3))
+        XCTAssertTrue(tabs.buttons["Inbox"].isHittable)
         app.terminate()
     }
 
-    /// Pinning a hub tile onto the bottom tab bar adds a quick icon slot and unpinning removes it.
+    @MainActor func testProfileFromEveryTab() throws {
+        guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
+        appearance = "light"
+        let app = launch(data: "\(base)/profile", demo: true)
+        let tabs = app.otherElements["tab-bar"]
+        XCTAssertTrue(tabs.waitForExistence(timeout: 5))
+        XCTAssertFalse(tabs.buttons["Profile"].exists)
+        let button = app.navigationBars.buttons["open-profile"]
+        var first: CGRect?
+        for title in ["Inbox", "Library", "Writing", "Appearance"] {
+            if title != "Inbox" { tapTab(app, title) }
+            XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5))
+            XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 4))
+            shoot("light-root-\(title.lowercased())")
+            if let first {
+                XCTAssertEqual(button.frame.midX, first.midX, accuracy: 1)
+                XCTAssertEqual(button.frame.midY, first.midY, accuracy: 1)
+            } else { first = button.frame }
+            XCTAssertGreaterThanOrEqual(button.frame.minX, 9)
+            XCTAssertLessThan(button.frame.minX, 32)
+            let heading = app.navigationBars[title].staticTexts["page-heading"]
+            XCTAssertTrue(heading.exists)
+            XCTAssertEqual(heading.label, title)
+            let titles = app.staticTexts.matching(NSPredicate(format: "label == %@", title))
+            XCTAssertEqual(titles.count, 1, "The drag title is absent while the tabs are at rest")
+            XCTAssertGreaterThan(heading.frame.width, 50)
+            XCTAssertGreaterThanOrEqual(heading.frame.minX, button.frame.maxX - 1)
+            XCTAssertEqual(heading.frame.midY, button.frame.midY, accuracy: 4)
+            XCTAssertLessThan(heading.frame.maxX, app.frame.width)
+            if title == "Appearance" {
+                XCTAssertTrue(app.otherElements["list-density"].waitForExistence(timeout: 5))
+                XCTAssertFalse(app.buttons["ask-bar"].isHittable)
+            }
+            openProfile(app)
+            let photo = app.buttons["profile-photo"]
+            XCTAssertTrue(photo.wait(for: \.isHittable, toEqual: true, timeout: 3))
+            XCTAssertGreaterThanOrEqual(photo.frame.width, 44)
+            XCTAssertGreaterThanOrEqual(photo.frame.height, 44)
+            XCTAssertTrue(tabs.buttons[title].isSelected)
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5))
+        }
+        app.terminate()
+    }
+
+    /// Pinning a Profile row onto the bottom tab bar adds a quick icon slot and unpinning removes it.
     @MainActor func testPinShortcutToTabBar() throws {
         guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
         appearance = "dark"
         let app = launch(data: "\(base)/pin-tab", demo: true)
-        tapTab(app, "Profile")
+        openProfile(app)
         let highlightsTile = app.buttons["profile-highlights"]
-        XCTAssertTrue(highlightsTile.waitForExistence(timeout: 5), "Highlights bento tile exists")
+        XCTAssertTrue(highlightsTile.waitForExistence(timeout: 5), "Highlights is available in Profile")
         highlightsTile.press(forDuration: 1.0)
         let pin = app.buttons["Pin to Tab Bar"]
         XCTAssertTrue(pin.waitForExistence(timeout: 5), "long-pressing a hub tile offers Pin to Tab Bar")
@@ -977,9 +1636,21 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         unpin.tap()
         XCTAssertTrue(pinnedTab.waitForNonExistence(timeout: 5), "unpinning removes the shortcut from the tab bar")
 
+        XCTAssertTrue(library.isSelected)
+        openProfile(app)
+        app.buttons["profile-activity"].press(forDuration: 1)
+        pin.tap()
+        let activity = app.otherElements["tab-bar"].buttons["Reading activity"]
+        XCTAssertTrue(activity.waitForExistence(timeout: 5))
+        activity.tap()
+        XCTAssertTrue(app.buttons["activity-day-6"].waitForExistence(timeout: 5))
+        activity.press(forDuration: 1)
+        unpin.tap()
+        XCTAssertTrue(activity.waitForNonExistence(timeout: 5))
+
         // Exercise the narrowest layout and keep the user's display choices
         // across a cold launch. Restore defaults for the next journey.
-        tapTab(app, "Profile")
+        XCTAssertTrue(app.buttons["hub-edit-tabs"].waitForExistence(timeout: 5))
         app.buttons["hub-edit-tabs"].tap()
         let labels = app.switches["tab-labels"].firstMatch
         XCTAssertTrue(labels.waitForExistence(timeout: 5))
@@ -1010,13 +1681,13 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         let tabs = again.otherElements["tab-bar"]
         XCTAssertTrue(tabs.waitForExistence(timeout: 5))
         XCTAssertEqual(tabs.buttons.count, 6)
-        for title in ["Inbox", "Library", "Writing", "Highlights", "Archive", "Profile"] {
+        for title in ["Inbox", "Library", "Writing", "Appearance", "Highlights", "Archive"] {
             let tab = tabs.buttons[title]
             XCTAssertTrue(tab.isHittable)
             XCTAssertGreaterThanOrEqual(tab.frame.width, 44)
             XCTAssertGreaterThanOrEqual(tab.frame.height, 44)
         }
-        tapTab(again, "Profile")
+        openProfile(again)
         again.buttons["hub-edit-tabs"].tap()
         let restored = again.switches["tab-labels"].firstMatch
         XCTAssertTrue(restored.waitForExistence(timeout: 5))
@@ -1030,16 +1701,456 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         again.buttons["Highlights, pinned"].tap()
         again.buttons["Archive, pinned"].tap()
         again.navigationBars["Customize Tab Bar"].buttons["Done"].tap()
-        again.terminate()
+        backgroundAndQuit(again)
     }
 
     /// The place in the reader's bar, the bars brought back first.
     @MainActor private func place(_ app: XCUIApplication) -> String {
         showChrome(app)
-        return app.staticTexts["place"].label
+        return app.buttons["place"].label
     }
 
-    @MainActor private func toggleCompactToolbar(_ app: XCUIApplication) {
+    @MainActor func testReadwiseBackfillAndRefresh() throws {
+        guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("Needs a snapshot folder") }
+        for name in appearances {
+            appearance = name
+            let directory = URL(filePath: "\(base)/sources-\(name)", directoryHint: .isDirectory)
+            let fixtures = directory.appending(path: "SourceFixtures", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: true)
+            func write(_ file: String, _ contents: String) throws {
+                try Data(contents.utf8).write(to: fixtures.appending(path: file), options: .atomic)
+            }
+            let article = """
+                {"id":"tidal","source_url":"https://coast.example/tides?utm_source=reader","title":"Ebb and Flow",
+                 "category":"article","author":"Mae West","tags":["Ocean"],"reading_progress":0.43,
+                 "html_content":"<p>The tide rises with a gentle lift. Waves roll through the shallows and leave a thin ribbon of foam in the sand. From the pier every little boat seems to be moving as one.</p>"}
+                """
+            let older = """
+                {"id":"old","source_url":"https://coast.example/prior","title":"An Older Crossing",
+                 "location":"archive","reading_progress":1.0,"category":"article",
+                 "html_content":"<p>At low tide the crossing disappears. The first boats of the day wait with their lines coiled neatly on the pier while passengers finish breakfast.</p>"}
+                """
+            let app = launch(data: directory.path, demo: false)
+            openProfile(app)
+            app.buttons["profile-sources"].tap()
+            XCTAssertTrue(app.buttons["source-add-readwise"].waitForExistence(timeout: 5))
+            shoot("\(name)-sources")
+            app.buttons["source-add-readwise"].tap()
+            let token = app.secureTextFields["source-token"]
+            XCTAssertTrue(token.waitForExistence(timeout: 4))
+            let submit = app.buttons["source-connect"]
+            XCTAssertFalse(submit.isEnabled)
+            shoot("\(name)-readwise-setup")
+            token.tap()
+            token.typeText("fixture\n")
+            submit.tap()
+            XCTAssertTrue(app.staticTexts["source-error"].waitForExistence(timeout: 5))
+            XCTAssertTrue(try SourceCatalog.load(at: directory).connections.isEmpty, "No connection is stored on a failed first request")
+            try write("reader.json", #"{"results":[\#(article)],"nextPageCursor":"page2"}"#)
+            try write("page2.json", #"{"results":[\#(older),\#(article)]}"#)
+            try write("marks.json", """
+                {"results":[{"user_book_id":474,"category":"books","source":"kindle","title":"The Edge of the Sea",
+                  "author":"Rachel Carson","highlights":[{"id":74,"text":"The shore is always changing.","note":"Return at low tide."}]},
+                 {"user_book_id":475,"source":"reader","document_id":"tidal","title":"Ebb and Flow","author":"Mae West",
+                  "highlights":[{"id":75,"text":"The tide rises with a gentle lift.","note":"A precise description."}]}]}
+                """)
+            submit.tap()
+            let ready = app.buttons["sources-refresh"]
+            XCTAssertTrue(ready.waitForExistence(timeout: 8))
+            let connected = app.buttons["source-open-readwise"]
+            XCTAssertTrue(connected.exists)
+            let catalog = try SourceCatalog.load(at: directory)
+            XCTAssertNil(catalog.connections.first?.problem)
+            XCTAssertEqual(catalog.items(for: "readwise").count, 2)
+            XCTAssertEqual(catalog.notebooks.count, 2)
+            let items = try Library.open(data: directory.path).items()
+            XCTAssertEqual(items.count, 2)
+            XCTAssertEqual(try XCTUnwrap(items.first { $0.title == "Ebb and Flow" }).progress, 0.43, accuracy: 0.001)
+            XCTAssertGreaterThan(try XCTUnwrap(items.first { $0.title == "An Older Crossing" }).archived, 0)
+            shoot("\(name)-sources-connected")
+            connected.tap()
+            XCTAssertTrue(row(app, "An Older Crossing").waitForExistence(timeout: 4))
+            XCTAssertTrue(row(app, "Ebb and Flow").exists)
+            shoot("\(name)-readwise-saved")
+            app.buttons["source-settings"].tap()
+            let explanation = app.staticTexts["disconnect-explanation"]
+            XCTAssertTrue(explanation.waitForExistence(timeout: 4))
+            XCTAssertTrue(app.buttons["source-disconnect"].isHittable)
+            XCTAssertLessThanOrEqual(explanation.frame.maxY, app.frame.maxY - 30)
+            shoot("\(name)-readwise-settings")
+            app.buttons["Done"].tap()
+            XCTAssertTrue(explanation.waitForNonExistence(timeout: 4))
+            let tags = app.buttons["source-tags"]
+            tags.tap()
+            let ocean = app.buttons["Ocean"].firstMatch
+            XCTAssertTrue(ocean.waitForExistence(timeout: 4))
+            ocean.tap()
+            XCTAssertTrue(row(app, "An Older Crossing").waitForNonExistence(timeout: 4))
+            XCTAssertTrue(row(app, "Ebb and Flow").isHittable)
+            tags.tap()
+            app.buttons["All"].firstMatch.tap()
+            XCTAssertTrue(row(app, "An Older Crossing").waitForExistence(timeout: 4))
+            app.navigationBars.buttons["Search"].tap()
+            let search = app.textFields["list-search"]
+            XCTAssertTrue(search.waitForExistence(timeout: 4))
+            search.typeText("Crossing")
+            XCTAssertTrue(row(app, "Ebb and Flow").waitForNonExistence(timeout: 4))
+            XCTAssertTrue(row(app, "An Older Crossing").isHittable)
+            shoot("\(name)-readwise-archive-search")
+            app.buttons["close-search"].tap()
+            XCTAssertTrue(row(app, "Ebb and Flow").waitForExistence(timeout: 4))
+            app.buttons["imported-highlights"].firstMatch.tap()
+            let journal = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Edge of the Sea'")).firstMatch
+            XCTAssertTrue(journal.waitForExistence(timeout: 5))
+            journal.tap()
+            XCTAssertTrue(app.staticTexts["The shore is always changing."].waitForExistence(timeout: 4))
+            XCTAssertTrue(app.staticTexts["Return at low tide."].exists)
+            shoot("\(name)-kindle-notebook")
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            app.buttons.matching(NSPredicate(format: "label CONTAINS 'Ebb and Flow'")).firstMatch.tap()
+            let jump = app.buttons["imported-passage"]
+            XCTAssertTrue(jump.waitForExistence(timeout: 5))
+            jump.tap()
+            XCTAssertTrue(app.textViews["reader"].waitForExistence(timeout: 6))
+            app.buttons["place"].tap()
+            XCTAssertTrue(jump.waitForExistence(timeout: 5))
+            XCTAssertTrue(app.staticTexts["A precise description."].exists)
+            shoot("\(name)-imported-note")
+            jump.tap()
+            XCTAssertTrue(jump.waitForNonExistence(timeout: 5))
+            backgroundAndQuit(app)
+            let fresh = """
+                {"id":"fresh","source_url":"https://coast.example/seasons","title":"The Winter Beach",
+                 "category":"email","html_content":"<p>The beaches are empty most days in December. On sunny days the oyster boats leave the harbor just before dawn, following the channel out to sea.</p>"}
+                """
+            try write("updates.json", #"{"results":[\#(fresh)]}"#)
+            app.launch()
+            XCTAssertTrue(row(app, "The Winter Beach").waitForExistence(timeout: 8), "Foreground update reads the incremental page")
+            XCTAssertFalse(row(app, "An Older Crossing").exists)
+            app.buttons["Newsletters"].firstMatch.tap()
+            XCTAssertTrue(row(app, "The Winter Beach").waitForExistence(timeout: 5))
+            XCTAssertFalse(row(app, "Ebb and Flow").exists)
+            openProfile(app)
+            app.buttons["profile-sources"].tap()
+            try FileManager.default.removeItem(at: fixtures.appending(path: "updates.json"))
+            ready.tap()
+            XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Check your connection'")).firstMatch.waitForExistence(timeout: 5))
+            let offline = try SourceCatalog.load(at: directory)
+            XCTAssertEqual(offline.notebooks.values.flatMap(\.marks).count, 2)
+            XCTAssertNotNil(offline.connections.first?.problem)
+            connected.tap()
+            row(app, "The Winter Beach").tap()
+            XCTAssertTrue(app.textViews["reader"].waitForExistence(timeout: 6), "A saved page still opens offline")
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            try write("updates.json", #"{"results":[\#(fresh),\#(older)]}"#)
+            app.buttons["source-refresh"].tap()
+            for _ in 0..<40 {
+                if try SourceCatalog.load(at: directory).connections.first?.problem == nil { break }
+                usleep(100_000)
+            }
+            let final = try SourceCatalog.load(at: directory)
+            XCTAssertNil(final.connections.first?.problem)
+            XCTAssertEqual(final.items(for: "readwise").count, 3)
+            XCTAssertEqual(final.notebooks.values.flatMap(\.marks).count, 2)
+            backgroundAndQuit(app)
+            XCTAssertEqual(try Library.open(data: directory.path).items().count, 3)
+        }
+    }
+
+    @MainActor func testReadwiseResumesAnInterruptedImport() throws {
+        guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("Needs a snapshot folder") }
+        let folder = URL(filePath: "\(base)/resume", directoryHint: .isDirectory)
+        let fixtures = folder.appending(path: "SourceFixtures", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: true)
+        func write(_ file: String, _ contents: String) throws {
+            try Data(contents.utf8).write(to: fixtures.appending(path: file), options: .atomic)
+        }
+        let text = "<p>" + String(repeating: "The light on the rocks turns gold as the sun sets. ", count: 6) + "</p>"
+        try write("marks.json", #"{"results":[]}"#)
+        try write("reader.json", """
+            {"results":[{"id":"first","title":"First Page","source_url":"https://coast.example/1",
+            "html_content":"\(text)"}],"nextPageCursor":"page2"}
+            """)
+        let app = launch(data: folder.path, demo: false)
+        openProfile(app)
+        app.buttons["profile-sources"].tap()
+        app.buttons["source-add-readwise"].tap()
+        let token = app.secureTextFields["source-token"]
+        token.tap()
+        token.typeText("fixture\n")
+        app.buttons["source-connect"].tap()
+        let ready = app.buttons["sources-refresh"]
+        XCTAssertTrue(ready.waitForExistence(timeout: 8))
+        let first = try SourceCatalog.load(at: folder)
+        XCTAssertNotNil(first.connections.first?.problem)
+        XCTAssertNil(first.connections.first?.since)
+        XCTAssertEqual(first.items(for: "readwise").count, 1)
+        backgroundAndQuit(app)
+
+        // Only the next page is available. One document on it cannot be downloaded yet.
+        try FileManager.default.removeItem(at: fixtures.appending(path: "reader.json"))
+        try write("page2.json", """
+            {"results":[{"id":"second","title":"Second Page","source_url":"https://coast.example/2","html_content":"\(text)"},
+                        {"id":"third","title":"Last Article","source_url":"https://coast.example/3"}]}
+            """)
+        app.launch()
+        XCTAssertTrue(row(app, "Second Page").waitForExistence(timeout: 7))
+        let second = try SourceCatalog.load(at: folder)
+        XCTAssertNotNil(second.connections.first?.since)
+        XCTAssertNotNil(second.connections.first?.problem)
+        XCTAssertEqual(second.items(for: "readwise").count, 2)
+        openProfile(app)
+        app.buttons["profile-sources"].tap()
+        try FileManager.default.removeItem(at: fixtures.appending(path: "page2.json"))
+        try write("updates.json", #"{"results":[]}"#)
+        try write("repair.json", """
+            {"results":[{"id":"third","title":"Last Article","source_url":"https://coast.example/3","html_content":"\(text)"}]}
+            """)
+        ready.tap()
+        let three = app.buttons.matching(NSPredicate(format: "label CONTAINS '3 items'")).firstMatch
+        XCTAssertTrue(three.waitForExistence(timeout: 5))
+        let repaired = try SourceCatalog.load(at: folder)
+        XCTAssertNil(repaired.connections.first?.problem)
+        XCTAssertEqual(repaired.items(for: "readwise").count, 3)
+        backgroundAndQuit(app)
+    }
+
+    @MainActor func testFollowAndFileInLibrary() throws {
+        guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("Needs a snapshot folder") }
+        for name in appearances {
+            appearance = name
+            let directory = URL(filePath: "\(base)/follow-\(name)", directoryHint: .isDirectory)
+            let fixtures = directory.appending(path: "SourceFixtures", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: true)
+            let rss = """
+                <rss version="2.0"><channel><title>Curated</title>
+                <item><title>Following the Tide</title><link>https://coast.example/reading</link></item>
+                </channel></rss>
+                """
+            let page = """
+                <html><head><title>Following the Tide</title></head><body><article><p>At first light, the water along the beach is perfectly still. The boats in the harbor are just starting out for the day. We follow the edge of the shore and count the little sandpipers.</p></article></body></html>
+                """
+            try Data(rss.utf8).write(to: fixtures.appending(path: "posts.xml"))
+            try Data(page.utf8).write(to: fixtures.appending(path: "article.html"))
+            let app = launch(data: directory.path, demo: false)
+            openProfile(app)
+            app.buttons["profile-sources"].tap()
+            app.buttons["source-add-lessWrong"].tap()
+            let destination = app.buttons["source-destination"]
+            XCTAssertTrue(destination.waitForExistence(timeout: 5))
+            destination.tap()
+            let fileInLibrary = app.buttons.matching(NSPredicate(format: "label == 'Library' AND identifier != 'tab-library'")).firstMatch
+            XCTAssertTrue(fileInLibrary.waitForExistence(timeout: 3))
+            fileInLibrary.tap()
+            shoot("\(name)-follow-source")
+            app.buttons["source-connect"].tap()
+            let source = app.buttons["source-open-lessWrong"]
+            XCTAssertTrue(source.waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["sources-refresh"].waitForExistence(timeout: 6))
+            XCTAssertEqual(try SourceCatalog.load(at: directory).connections.first?.destination, .library)
+            source.tap()
+            let saved = row(app, "Following the Tide")
+            XCTAssertTrue(saved.waitForExistence(timeout: 5))
+            app.buttons["source-settings"].tap()
+            XCTAssertTrue(app.buttons["source-disconnect"].waitForExistence(timeout: 5))
+            shoot("\(name)-source-settings")
+            app.buttons["Done"].tap()
+            tapTab(app, "Library")
+            XCTAssertTrue(saved.waitForExistence(timeout: 5))
+            shoot("\(name)-source-library")
+            backgroundAndQuit(app)
+            app.launch()
+            XCTAssertTrue(app.otherElements["tab-bar"].waitForExistence(timeout: 5))
+            XCTAssertFalse(saved.exists)
+            openProfile(app)
+            app.buttons["profile-sources"].tap()
+            source.tap()
+            app.buttons["source-settings"].tap()
+            app.buttons["source-disconnect"].tap()
+            app.buttons["Stop importing"].tap()
+            XCTAssertTrue(app.buttons["source-add-lessWrong"].waitForExistence(timeout: 5))
+            XCTAssertFalse(source.exists)
+            tapTab(app, "Library")
+            XCTAssertTrue(saved.waitForExistence(timeout: 4), "Unfollowing keeps the saved post and its destination")
+            backgroundAndQuit(app)
+            XCTAssertTrue(try SourceCatalog.load(at: directory).connections.isEmpty)
+            XCTAssertEqual(try Library.open(data: directory.path).items().count, 1)
+        }
+    }
+
+    @MainActor func testImportReaderBooksAndFiles() throws {
+        guard let base = environment["INKLING_SNAP_DATA"], let files = environment["INKLING_FIXTURES"] else {
+            throw XCTSkip("Needs the book fixtures")
+        }
+        let folder = URL(filePath: "\(base)/book-import", directoryHint: .isDirectory)
+        let fixtures = folder.appending(path: "SourceFixtures", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: true)
+        for file in ["walden.epub", "rfc2616.pdf"] {
+            try FileManager.default.copyItem(at: URL(filePath: files).appending(path: file), to: fixtures.appending(path: file))
+        }
+        let books = """
+            {"results":[{"id":"a","title":"Walden","category":"epub","reading_progress":0.35},
+                        {"id":"b","title":"HTTP","category":"pdf","location":"archive","reading_progress":1}]}
+            """
+        let links = """
+            {"results":[{"id":"a","category":"epub","raw_source_url":"https://coast.example/book.epub?temporary=fixture"},
+                        {"id":"b","category":"pdf","raw_source_url":"https://coast.example/standard.pdf?temporary=fixture"}]}
+            """
+        try Data(books.utf8).write(to: fixtures.appending(path: "reader.json"))
+        try Data(links.utf8).write(to: fixtures.appending(path: "repair.json"))
+        try Data(#"{"results":[]}"#.utf8).write(to: fixtures.appending(path: "marks.json"))
+        let app = launch(data: folder.path, demo: false)
+        openProfile(app)
+        app.buttons["profile-sources"].tap()
+        app.buttons["source-add-readwise"].tap()
+        let token = app.secureTextFields["source-token"]
+        token.tap()
+        token.typeText("fixture\n")
+        app.buttons["source-connect"].tap()
+        XCTAssertTrue(app.buttons["sources-refresh"].waitForExistence(timeout: 20))
+        let items = try Library.open(data: folder.path).items()
+        let book = try XCTUnwrap(items.first { $0.kind == .epub })
+        let pdf = try XCTUnwrap(items.first { $0.kind == .pdf })
+        XCTAssertEqual(book.progress, 0.35, accuracy: 0.001)
+        XCTAssertGreaterThan(pdf.archived, 0)
+        XCTAssertFalse(try String(contentsOf: folder.appending(path: "sources.json"), encoding: .utf8).contains("temporary="))
+        tapTab(app, "Library")
+        app.buttons["library-filter-archived"].tap()
+        XCTAssertTrue(row(app, pdf.title).waitForExistence(timeout: 5))
+        app.buttons["library-filter-reading"].tap()
+        row(app, book.title).tap()
+        XCTAssertTrue(app.textViews["reader"].waitForExistence(timeout: 10))
+        app.buttons["place"].tap()
+        let completion = app.buttons["toggle-finished-from-reader"]
+        let archive = app.buttons["archive-from-reader"]
+        XCTAssertTrue(completion.waitForExistence(timeout: 4))
+        shoot("light-book-controls")
+        completion.tap()
+        XCTAssertTrue(completion.wait(for: \.label, toEqual: "Mark as Unread", timeout: 4))
+        archive.tap()
+        XCTAssertTrue(archive.wait(for: \.label, toEqual: "Bring back to Library", timeout: 4))
+        backgroundAndQuit(app)
+        let closed = try XCTUnwrap(Library.open(data: folder.path).items().first { $0.kind == .epub })
+        XCTAssertEqual(closed.progress, 1, accuracy: 0.001)
+        XCTAssertGreaterThan(closed.archived, 0)
+    }
+
+    @MainActor func testOtherSourcesShareAnArticle() throws {
+        guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("Needs a snapshot folder") }
+        let folder = URL(filePath: "\(base)/connections", directoryHint: .isDirectory)
+        let fixtures = folder.appending(path: "SourceFixtures", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: true)
+        func write(_ file: String, _ contents: String) throws {
+            try Data(contents.utf8).write(to: fixtures.appending(path: file))
+        }
+        let text = String(repeating: "The river winds its way to the sea through a meadow. ", count: 6)
+        try write("article.html", "<html><head><title>River Walk</title></head><body><article><p>\(text)</p></article></body></html>")
+        try write("database.json", #"{"object":"database","data_sources":[{"id":"11111111-1111-1111-1111-111111111111","name":"Reading"}]}"#)
+        try write("notion.json", """
+            {"object":"list","results":[{"object":"page","id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+             "properties":{"Name":{"type":"title","title":[{"plain_text":"Walk"}]},
+                           "URL":{"type":"url","url":"https://coast.example/river?utm_medium=notion"}}}],
+             "has_more":false,"next_cursor":null}
+            """)
+        try write("collections.json", #"{"result":true,"items":[]}"#)
+        try write("bookmarks.json", """
+            {"result":true,"count":1,"items":[{"_id":21,"link":"https://coast.example/river#section","type":"article",
+             "title":"Walk","tags":["Water"],"highlights":[{"_id":"44","text":"The river winds its way to the sea"}]}]}
+            """)
+        let app = launch(data: folder.path, demo: false)
+        openProfile(app)
+        app.buttons["profile-sources"].tap()
+        for kind in ["notion", "raindrop"] {
+            app.buttons["source-add-\(kind)"].tap()
+            if kind == "notion" {
+                let address = app.textFields["source-address"]
+                address.tap()
+                address.typeText("842a0286cef046a8abbaeac4c8ca644e\n")
+            }
+            let field = app.secureTextFields["source-token"]
+            field.tap()
+            field.typeText("fixture\n")
+            app.buttons["source-connect"].tap()
+            XCTAssertTrue(app.buttons["source-open-\(kind)"].waitForExistence(timeout: 6))
+            XCTAssertTrue(app.buttons["sources-refresh"].waitForExistence(timeout: 5))
+            if kind == "notion" { try FileManager.default.removeItem(at: fixtures.appending(path: "article.html")) }
+        }
+        let sources = try SourceCatalog.load(at: folder)
+        XCTAssertTrue(sources.connections.allSatisfy { $0.problem == nil })
+        let stored = try XCTUnwrap(Library.open(data: folder.path).items().first)
+        XCTAssertEqual(sources.items(for: "notion"), [stored.id])
+        XCTAssertEqual(sources.items(for: "raindrop"), [stored.id])
+        XCTAssertEqual(sources.notebooks.values.first?.marks.count, 1)
+        XCTAssertTrue(sources.tags(for: "raindrop", item: stored.id).contains("Water"))
+        app.buttons["source-open-raindrop"].tap()
+        XCTAssertTrue(row(app, "River Walk").waitForExistence(timeout: 4))
+        backgroundAndQuit(app)
+        XCTAssertEqual(try Library.open(data: folder.path).items().count, 1)
+    }
+
+    @MainActor func testLibraryFiltersAndArchive() throws {
+        guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("Needs a snapshot folder") }
+        for name in appearances {
+            appearance = name
+            let dir = "\(base)/library-status-\(name)"
+            let app = launch(data: dir, demo: true)
+            tapTab(app, "Library")
+            let walden = row(app, "Walden")
+            XCTAssertTrue(walden.waitForExistence(timeout: 6))
+            for choice in ["all", "reading", "finished", "archived"] {
+                let target = app.buttons["library-filter-\(choice)"]
+                XCTAssertGreaterThanOrEqual(target.frame.height, 44)
+                XCTAssertGreaterThanOrEqual(target.frame.width, 44)
+            }
+            shoot("\(name)-library-filters")
+            app.buttons["library-filter-reading"].tap()
+            XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'item-Pride'")).firstMatch.waitForExistence(timeout: 4))
+            app.buttons["library-filter-all"].tap()
+            func action(_ label: String) {
+                XCTAssertTrue(walden.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                walden.press(forDuration: 1)
+                let option = app.buttons[label].firstMatch
+                XCTAssertTrue(option.waitForExistence(timeout: 4))
+                option.tap()
+            }
+            action("Mark as Finished")
+            app.buttons["library-filter-finished"].tap()
+            XCTAssertTrue(walden.waitForExistence(timeout: 4), "A finish does not archive the book")
+            shoot("\(name)-library-finished")
+            action("Archive")
+            XCTAssertTrue(walden.waitForNonExistence(timeout: 4))
+            app.buttons["library-filter-archived"].tap()
+            XCTAssertTrue(walden.waitForExistence(timeout: 4))
+            backgroundAndQuit(app)
+            let saved = try XCTUnwrap(Library.open(data: dir).items().first { $0.title == "Walden" })
+            XCTAssertGreaterThan(saved.archived, 0)
+            XCTAssertEqual(saved.progress, 1, accuracy: 0.001)
+            _ = launch(data: dir, demo: false)
+            tapTab(app, "Library")
+            XCTAssertFalse(walden.exists)
+            app.buttons["library-filter-archived"].tap()
+            XCTAssertTrue(walden.waitForExistence(timeout: 4))
+            shoot("\(name)-library-archived")
+            action("Bring Back")
+            app.buttons["library-filter-finished"].tap()
+            action("Mark as Unread")
+            XCTAssertTrue(walden.waitForNonExistence(timeout: 4))
+            app.buttons["library-filter-all"].tap()
+            XCTAssertTrue(walden.waitForExistence(timeout: 4))
+            backgroundAndQuit(app)
+            let restored = try XCTUnwrap(Library.open(data: dir).items().first { $0.title == "Walden" })
+            XCTAssertEqual(restored.archived, 0)
+            XCTAssertEqual(restored.progress, 0, accuracy: 0.001)
+        }
+    }
+
+    @MainActor private func backgroundAndQuit(_ app: XCUIApplication) {
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 3) || app.state == .runningBackgroundSuspended)
+        app.terminate()
+    }
+
+    @MainActor private func toggleCompactToolbar(_ app: XCUIApplication, enabled: Bool) {
         let toggle = app.switches["compact-reader"].firstMatch
         // In Profile the options scroll. In the reader the same gesture first
         // expands the sheet. A 44 pt menu row is too short for a swipe on it.
@@ -1051,9 +2162,9 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         }
         if !toggle.isHittable { shoot("\(appearance)-toolbar-unreachable") }
         XCTAssertTrue(toggle.isHittable, "Compact toolbar is reachable from the reader and Profile")
-        let before = toggle.value as? String
+        XCTAssertEqual(toggle.value as? String, enabled ? "0" : "1")
         toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
-        XCTAssertNotEqual(toggle.value as? String, before)
+        XCTAssertEqual(toggle.value as? String, enabled ? "1" : "0")
     }
 
     /// Brings the reader's bars back with a tap if reading put them away.
@@ -1137,21 +2248,31 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         return tallest
     }
 
-    @MainActor private func launch(data: String, demo: Bool) -> XCUIApplication {
+    @MainActor private func launch(data: String, demo: Bool, sharing: Bool = false, largeType: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
+        if largeType { app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityM"] }
         app.launchEnvironment = [
             "INKLING_DATA_DIR": data,
             "INKLING_FAKE_AI": "1",
             "INKLING_FAKE_DELAY_MS": environment["INKLING_FAKE_DELAY_MS"] ?? "5",
-            "INKLING_SILENT_SPEECH": "1",
             "INKLING_APPEARANCE": appearance,
         ]
+        if sharing { app.launchEnvironment["INKLING_TEST_SHARE"] = "1" }
         if demo {
             app.launchEnvironment["INKLING_DEMO"] = environment["INKLING_DEMO"]
             app.launchEnvironment["INKLING_FIXTURES"] = environment["INKLING_FIXTURES"]
         }
         app.launch()
         return app
+    }
+
+    @MainActor private func openProfile(_ app: XCUIApplication) {
+        let button = app.navigationBars.buttons["open-profile"]
+        XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertGreaterThanOrEqual(button.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+        button.tap()
+        XCTAssertTrue(app.navigationBars["Profile"].waitForExistence(timeout: 5))
     }
 
     @MainActor private func tapTab(_ app: XCUIApplication, _ title: String) {
@@ -1163,7 +2284,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         target.tap()
     }
 
-    /// The list scrolled to its top, with the large title, so the Inbox's shots are taken alike.
+    /// Start each Inbox capture at the same scroll position.
     @MainActor private func toTop(_ app: XCUIApplication) {
         for _ in 0..<2 { app.collectionViews.firstMatch.swipeDown(velocity: .fast) }
         sleep(1)
@@ -1184,18 +2305,16 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         sleep(1)
     }
 
-    /// Opens the reader's Highlights menu, counts the passages in it and closes it.
+    /// The same progress sheet opens from compact and full reading controls.
     @MainActor private func highlights(_ app: XCUIApplication) -> Int {
         sleep(1)
         showChrome(app)
-        if app.buttons["reading-tools"].exists { app.buttons["reading-tools"].tap() }
-        app.buttons["highlights"].tap()
+        app.buttons["place"].tap()
         _ = app.buttons["passage"].waitForExistence(timeout: 3)
         let count = app.buttons.matching(identifier: "passage").count
         if count == 0 { add(XCTAttachment(string: app.debugDescription)) }
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        app.buttons["close-reading-details"].tap()
         sleep(1)
-        // Dismissing the menu can also toggle the reader's bars on iOS 26.
         showChrome(app)
         return count
     }

@@ -17,7 +17,12 @@ final class NoPictures: Fetcher {
 
     let words = String(repeating: "The tide came in slowly over the flats, and the birds lifted as it reached them. ", count: 8)
     let html = "<html><head><title>Notes on the tide</title></head><body><nav>Home</nav><article><h1>Notes on the tide</h1><p>\(words)</p><p>\(words)</p></article></body></html>"
+    let preview = try previewArticle(url: "https://shore.example/tide#notes", html: html)
+    #expect(library.items().isEmpty)
+    #expect(preview.id == articleIdentifier(url: "https://shore.example/tide"))
     let item = try library.saveArticle(url: "https://shore.example/tide", html: html, fetcher: NoPictures())
+    #expect(try library.savedHtml(id: item.id) == html)
+    #expect(item.title == preview.title)
     #expect(item.kind == .article)
     #expect(item.title == "Notes on the tide")
 
@@ -30,6 +35,10 @@ final class NoPictures: Fetcher {
     try library.setHighlights(id: item.id, all: [passage])
 
     let reopened = try Library.open(data: data.path)
+    let sharedAgain = try #require(SharedArticle.fromText("Read this\nhttps://SHORE.example/tide#notes"))
+    let duplicate = try reopened.saveArticle(url: sharedAgain.url.absoluteString, html: html, fetcher: NoPictures())
+    #expect(duplicate.id == item.id)
+    #expect(reopened.items().count == 1)
     #expect(reopened.items().first?.fraction == 0.5)
     #expect(reopened.highlights(id: item.id) == [passage])
     #expect(throws: InklingError.self) { try reopened.book(id: "nope") }

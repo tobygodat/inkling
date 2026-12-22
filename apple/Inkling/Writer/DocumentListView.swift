@@ -4,6 +4,7 @@ import SwiftUI
 /// The writer's documents: newest first, with title, a quiet excerpt line, relative date, New
 /// document action, delete and undo.
 struct DocumentListView: View {
+    var query = ""
     @Environment(Shelf.self) private var shelf
     @Environment(Navigator.self) private var navigator
     @Environment(\.palette) private var palette
@@ -15,6 +16,11 @@ struct DocumentListView: View {
     var body: some View {
         @Bindable var navigator = navigator
         let _ = shelf.excerptVersion
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = search.isEmpty ? shelf.docs : shelf.docs.filter { doc in
+            (doc.title.isEmpty ? "Untitled" : doc.title).localizedStandardContains(search)
+                || shelf.documentExcerpt(doc.id)?.localizedStandardContains(search) == true
+        }
         ZStack(alignment: .bottom) {
             Group {
                 if shelf.docs.isEmpty {
@@ -28,6 +34,8 @@ struct DocumentListView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color(palette.ground))
+                } else if matches.isEmpty {
+                    ContentUnavailableView.search(text: search)
                 } else {
                     #if os(macOS)
                     List(selection: $navigator.document) {
@@ -45,13 +53,14 @@ struct DocumentListView: View {
                         }
                     }
                     #else
-                    let firstId = shelf.docs.first?.id
+                    let firstId = matches.first?.id
                     List {
-                        ForEach(shelf.docs, id: \.id) { doc in
-                            NavigationLink(value: DocumentRoute(id: doc.id)) {
+                        ForEach(matches, id: \.id) { doc in
+                            InklingRowButton {
+                                navigator.openDocument(doc.id)
+                            } label: {
                                 DocumentRow(doc: doc, excerpt: shelf.documentExcerpt(doc.id))
                             }
-                            .navigationLinkIndicatorVisibility(.hidden)
                             .listRowBackground(Color(palette.ground))
                             .listRowSeparator(doc.id == firstId ? .hidden : .automatic, edges: .top)
                             .listRowSeparatorTint(Color(palette.hairline))
@@ -75,7 +84,7 @@ struct DocumentListView: View {
                 undoBanner
                     .padding(.horizontal, 16)
                     #if os(iOS)
-                    .padding(.bottom, PhoneTabDock.reservedHeight + 12)
+                    .padding(.bottom, 18)
                     #else
                     .padding(.bottom, 16)
                     #endif
@@ -84,7 +93,7 @@ struct DocumentListView: View {
         }
         .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: shelf.canUndoDeleteDocument)
         #if os(iOS)
-        .contentMargins(.bottom, PhoneTabDock.reservedHeight + 12, for: .scrollContent)
+        .contentMargins(.bottom, 32, for: .scrollContent)
         .refreshable {
             if shelf.account.signedIn {
                 await shelf.account.syncNowAsync()
@@ -209,11 +218,6 @@ private struct DocumentRow: View {
         let sameYear = cal.component(.year, from: date) == cal.component(.year, from: Date())
         return (sameYear ? sameYearFormatter : otherYearFormatter).string(from: date)
     }
-}
-
-/// Navigation value for pushing a document on iPhone (distinct from a book/article `String` id).
-struct DocumentRoute: Hashable {
-    let id: String
 }
 
 #if os(macOS)

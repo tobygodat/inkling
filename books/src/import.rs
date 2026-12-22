@@ -70,7 +70,7 @@ pub struct Parsed {
     pub images: Vec<(String, Vec<u8>)>,
     /// Lead image path relative to the library (e.g. `og:image`) when the body has no picture.
     pub lead: Option<String>,
-    /// Site icon path relative to the library when an article has no lead image.
+    /// Site icon path relative to the library independent of the article picture.
     pub icon: Option<String>,
 }
 

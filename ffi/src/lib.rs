@@ -130,12 +130,24 @@ pub struct Item {
     pub excerpt: Option<String>,
     /// An article's first picture's full path, for one that has a picture.
     pub picture: Option<String>,
-    /// An article's site icon's full path, when it has no lead picture.
+    /// An article's site icon's full path, independent of the article picture.
     pub icon: Option<String>,
     /// Whether this item sits in the Inbox (from a feed or newsletter) rather than the Queue.
     pub inbox: bool,
     /// Whether it came by email rather than from a feed.
     pub newsletter: bool,
+}
+
+#[derive(uniffi::Enum)]
+pub enum SourceInput {
+    Page { url: String, html: String },
+    File { path: String },
+}
+
+#[derive(uniffi::Record)]
+pub struct SourceAddition {
+    pub item: Item,
+    pub added: bool,
 }
 
 /// Where an article came from.
@@ -231,6 +243,28 @@ impl Library {
         library.entries().iter().map(|e| item(&library, e)).collect()
     }
 
+    pub fn existing_item(&self, id: String) -> Option<Item> {
+        let library = self.lock();
+        library.entry(&BookId(id)).map(|entry| item(&library, entry))
+    }
+
+    pub fn import_source(&self, input: SourceInput, progress: f32, archived: bool, fetcher: Arc<dyn Fetcher>) -> Result<SourceAddition, InklingError> {
+        let dir = self.lock().dir().to_path_buf();
+        let prepared = match input {
+            SourceInput::Page { url, html } => {
+                if let Some(item) = self.existing_item(article_identifier(url.clone())) {
+                    return Ok(SourceAddition { item, added: false });
+                }
+                books::prepare_article(&dir, &url, &html, &mut |at| fetcher.fetch(at.to_string()))?
+            }
+            SourceInput::File { path } => books::prepare(&dir, &PathBuf::from(path))?,
+        };
+        let mut library = self.lock();
+        let added = library.entry(&prepared.id).is_none();
+        let entry = library.add_from_source(&prepared, progress, archived)?.clone();
+        Ok(SourceAddition { item: item(&library, &entry), added })
+    }
+
     /// Opens a book to read it. One stored by an older parser is parsed again first, and its
     /// place follows its chapter.
     pub fn book(&self, id: String) -> Result<Book, InklingError> {
@@ -240,14 +274,17 @@ impl Library {
         if let Some(upgrade) = upgrade {
             library.add(&upgrade)?;
         }
-        Ok(Book {
-            id: book.id.0,
-            title: book.title,
-            author: book.author,
-            kind: book.format.into(),
-            source: book.source.map(|s| Source { url: s.url, site: s.site, published: s.published, excerpt: s.excerpt }),
-            chapters: book.chapters.into_iter().enumerate().map(|(i, c)| Chapter { label: c.label(i), title: c.title, text: c.text }).collect(),
-        })
+        Ok(book.into())
+    }
+
+    /// Restoring artwork can use the original saved page. A synced article
+    /// usually has only its Markdown, so the caller can ask the publisher.
+    pub fn saved_html(&self, id: String) -> Result<Option<String>, InklingError> {
+        let path = {
+            let library = self.lock();
+            books::library::original_path(library.dir(), &known(&library, id)?, Format::Article)
+        };
+        Ok(std::fs::read_to_string(path).ok())
     }
 
     /// Adds an EPUB or a PDF with text from a file on disk. The same file again finds the book
@@ -325,6 +362,31 @@ impl Library {
     }
 }
 
+impl From<books::Book> for Book {
+    fn from(book: books::Book) -> Self {
+        Self {
+            id: book.id.0,
+            title: book.title,
+            author: book.author,
+            kind: book.format.into(),
+            source: book.source.map(|s| Source { url: s.url, site: s.site, published: s.published, excerpt: s.excerpt }),
+            chapters: book.chapters.into_iter().enumerate().map(|(i, c)| Chapter { label: c.label(i), title: c.title, text: c.text }).collect(),
+        }
+    }
+}
+
+/// A read-only preview uses the same parser as Save without fetching images
+/// or creating an item, a position, or a sync event.
+#[uniffi::export]
+pub fn preview_article(url: String, html: String) -> Result<Book, InklingError> {
+    Ok(books::article::parse(&url, &html, &mut |_| None)?.book.into())
+}
+
+#[uniffi::export]
+pub fn article_identifier(url: String) -> String {
+    books::article::article_id(&url).0
+}
+
 fn known(library: &books::Library, id: String) -> Result<BookId, InklingError> {
     let id = BookId(id);
     match library.entry(&id) {
@@ -381,8 +443,14 @@ mod tests {
             "<html><head><title>Notes on the tide</title></head><body><nav>Home</nav><article><h1>Notes on the tide</h1>\
              <p>{words}</p><p><img src=\"/flats.png\" alt=\"The flats\"></p><p>{words}</p></article></body></html>"
         );
+        let preview = preview_article("https://shore.example/tide".into(), html.clone()).unwrap();
+        assert!(library.items().is_empty());
+        assert_eq!(preview.title, "Notes on the tide");
+        assert_eq!(article_identifier("https://shore.example/tide#section".into()), preview.id);
+        assert!(!preview.chapters[0].text.contains("images/"));
         let saved = library.save_article("https://shore.example/tide".into(), html.clone(), Arc::new(Pictures)).unwrap();
         assert_eq!((saved.kind, saved.title.as_str(), saved.chapters), (Kind::Article, "Notes on the tide", 1));
+        assert_eq!(library.saved_html(saved.id.clone()).unwrap().as_ref(), Some(&html));
         assert_eq!((saved.site.as_deref(), saved.archived), (Some("shore.example"), 0));
         assert!(saved.words > 200, "{} words", saved.words);
         assert!(saved.picture.as_deref().is_some_and(|p| PathBuf::from(p).is_file()), "the first picture is on disk for the row: {:?}", saved.picture);

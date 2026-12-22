@@ -1,3 +1,4 @@
+#if os(macOS)
 import AVFAudio
 import Observation
 import SwiftUI
@@ -134,3 +135,4 @@ final class Narration: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 }
+#endif

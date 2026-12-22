@@ -283,6 +283,11 @@ impl Inkling {
             let _ = library.set_highlights(&id, &merged);
         }
         let added = !outcome.imported.is_empty();
+        for prepared in outcome.artwork {
+            if library.entry(&prepared.id).is_some() {
+                let _ = library.add(&prepared);
+            }
+        }
         for prepared in outcome.imported {
             let _ = library.add(&prepared);
         }

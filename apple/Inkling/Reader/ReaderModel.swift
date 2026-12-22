@@ -7,7 +7,9 @@ import Observation
 @Observable
 final class ReaderModel {
     let item: Item
+    #if os(macOS)
     let narration = Narration()
+    #endif
     private(set) var rendered: Rendered
     /// The item's highlights as the shelf keeps them, shared with every other reader of the item.
     var highlights: [Passage] { shelf.highlights(item.id) }
@@ -25,6 +27,29 @@ final class ReaderModel {
     /// at, so changing the paper or the size never moves the text.
     @ObservationIgnored private(set) var anchor: Anchor?
     #if os(iOS)
+    var reference: ReadingReference?
+
+    func follow(_ url: URL, label: String) {
+        if let chapter = Renderer.chapter(of: url) {
+            go(toChapter: chapter, .glide)
+        } else if url == Renderer.done {
+            done?()
+        } else if url == Renderer.finish {
+            finish?()
+        } else if let match = url.absoluteString.wholeMatch(of: #/inkling-(note|location):([0-9]+):([0-9]+)/#),
+                  let chapter = Int(match.2), let target = Int(match.3), rendered.chapters.indices.contains(chapter) {
+            if match.1 == "note" {
+                reference = .note(chapter: chapter, number: target)
+            } else if let run = rendered.runs.first(where: { $0.chapter == chapter && $0.source.upperBound > target }) {
+                motion = .fade
+                jumpWithin = 0
+                jump = run.rendered.location + run.offset(of: target)
+            }
+        } else if SharedArticle(url.absoluteString) != nil {
+            reference = .page(url, label: label)
+        }
+    }
+
     /// Captures the reader page on the GPU for the new paper to spread over.
     @ObservationIgnored var snapshot: (() -> PlatformView?)?
     #else
@@ -44,6 +69,8 @@ final class ReaderModel {
     var chromeHidden = false
     /// Archives the item and leaves it, from "Done" at its end.
     @ObservationIgnored var done: (() -> Void)?
+    /// Marks a book finished without archiving it, from the end-of-book control.
+    @ObservationIgnored var finish: (() -> Void)?
     private let shelf: Shelf
 
     init(item: Item, rendered: Rendered, shelf: Shelf, at anchor: Anchor? = nil) {
@@ -71,6 +98,29 @@ final class ReaderModel {
         Self.progress(chapter: chapter, chapters: rendered.chapters.count, fraction: fraction)
     }
 
+    var isFinished: Bool { progress >= 0.98 }
+
+    /// Marks the open item finished or unread without archiving or erasing highlights.
+    /// Marking unread returns the page to the start so subsequent scrolls don't re-finish it.
+    func setFinished(_ finished: Bool) {
+        let targetChapter = finished ? max(0, chapters - 1) : 0
+        let targetFraction = finished ? 1.0 : 0.0
+        chapter = targetChapter
+        fraction = targetFraction
+        placeText = Self.formatPlace(item: item, titles: rendered.titles, chapter: targetChapter, fraction: targetFraction)
+        shelf.setFinished(item, finished)
+        #if os(iOS)
+        if finished {
+            shelf.finishReading(item.id)
+        } else if let start = rendered.chapters.first?.location {
+            touches += 1
+            motion = .fade
+            jumpWithin = 0
+            jump = start
+        }
+        #endif
+    }
+
     var minutesLeft: Int? {
         item.minutes.map { max(0, Int((Double($0) * (1 - progress)).rounded(.up))) }
     }
@@ -88,6 +138,11 @@ final class ReaderModel {
         let span = rendered.chapters[chapterNow]
         let fractionNow = atEnd ? 1 : min(1, max(0, Double(character - span.location) / Double(max(span.length, 1))))
         guard chapterNow != chapter || Float(fractionNow) != Float(fraction) else { return }
+        #if os(iOS)
+        if progress < 0.98, Self.progress(chapter: chapterNow, chapters: chapters, fraction: fractionNow) >= 0.98 {
+            shelf.finishReading(item.id)
+        }
+        #endif
         self.chapter = chapterNow
         self.fraction = fractionNow
         let words = Self.formatPlace(item: item, titles: rendered.titles, chapter: chapterNow, fraction: fractionNow)
@@ -101,12 +156,16 @@ final class ReaderModel {
 
     private static func formatPlace(item: Item, titles: [String], chapter: Int, fraction: Double) -> String {
         let progress = Self.progress(chapter: chapter, chapters: titles.count, fraction: fraction)
+        return placeLabel(item: item, progress: progress, chapter: titles.indices.contains(chapter) ? titles[chapter] : nil)
+    }
+
+    static func placeLabel(item: Item, progress: Double, chapter: String? = nil) -> String {
         let percent = "\(Int((progress * 100).rounded()))%"
         if item.kind == .article {
             if progress >= 0.98 { return "Finished" }
             return item.remainingTime(at: progress) ?? percent
         }
-        return titles.indices.contains(chapter) ? "\(titles[chapter]) · \(percent)" : percent
+        return chapter.map { "\($0) · \(percent)" } ?? percent
     }
 
     func character(chapter: Int, fraction: Double) -> Int {
@@ -138,14 +197,26 @@ final class ReaderModel {
         shelf.removeHighlight(passage, for: item.id)
     }
 
+    #if os(macOS)
     func listen() {
         let start = selection.length > 0 ? selection.location : (anchor?.character ?? jump ?? 0)
         narration.start(in: rendered.text, at: start)
     }
+    #else
+    func ask(about range: NSRange, explain: Bool) {
+        let asker = shelf.asker
+        asker.place = .reading(self)
+        asker.openSelection(range, explain: explain)
+    }
+    #endif
 
     func go(to passage: Passage) {
         guard let location = rendered.range(of: passage)?.location else { return }
+        #if os(macOS)
         narration.stop()
+        #else
+        touches += 1
+        #endif
         motion = .fade
         jump = location
     }
@@ -155,7 +226,11 @@ final class ReaderModel {
     /// Goes to the start of chapter `index`, if the book has one.
     func go(toChapter index: Int, _ motion: Motion) {
         guard rendered.chapters.indices.contains(index) else { return }
+        #if os(macOS)
         narration.stop()
+        #else
+        touches += 1
+        #endif
         self.motion = motion
         jump = rendered.chapters[index].location
     }

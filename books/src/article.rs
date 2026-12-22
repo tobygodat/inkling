@@ -2,11 +2,14 @@
 //! and what the page says about it, and the EPUB walker writes it as Markdown (ADR 0006), so an
 //! article reads, highlights, syncs and answers agents the way a book does.
 
+use dom_smoothie::dom_query::{Document, NodeData, NodeRef};
 use dom_smoothie::{Config, Readability, ReadabilityError};
 
 use crate::book::{Book, BookId, Format, PARSER, Source};
 use crate::epub;
 use crate::import::{ImportError, Parsed, book_id, image_dir};
+
+mod notes;
 
 /// An article's identity: the hash of its address without the fragment, so saving the same page
 /// twice finds the article already there.
@@ -27,44 +30,47 @@ pub fn parse(url: &str, html: &str, fetch: &mut dyn FnMut(&str) -> Option<Vec<u8
     // Readability drops every class but these, which mark footnotes and their markers.
     let classes = ["footnote", "footnotes", "endnote", "noteref", "fnanchor", "footnote-ref", "footnoteref", "footnote-link"];
     let config = Config { classes_to_preserve: classes.map(String::from).to_vec(), ..Config::default() };
-    let mut readability = Readability::new(html, Some(url), Some(config)).map_err(|e| match e {
+    let doc = Document::from(html);
+    let head = HeadImages::in_page(&doc, url);
+    place_streamed_pieces(&doc);
+    let term = doc.select("h1.LWTagPage-title").nodes().first().and_then(|heading| tidy(&heading.text()));
+    // A marked article may link to notes in a separate list outside its body.
+    let notes = notes::collect(&doc, url);
+    keep_marked_body(&doc);
+    let cited = |name: &str| {
+        let tags = doc.select(&format!(r#"meta[name="citation_{name}"]"#));
+        tags.iter().filter_map(|m| m.attr("content")).filter_map(|c| tidy(&c)).collect::<Vec<_>>()
+    };
+    let (cited_title, cited_authors) = (cited("title").into_iter().next(), cited("author"));
+    let mut readability = Readability::with_document(doc, Some(url), Some(config)).map_err(|e| match e {
         ReadabilityError::BadDocumentURL => ImportError::BadArticle(format!("“{url}” isn’t a full web address")),
         _ => ImportError::BadArticle("Inkling found no article in it".into()),
     })?;
     let article = readability.parse().map_err(|_| ImportError::BadArticle("Inkling found no article in it".into()))?;
     let id = article_id(url);
-    let title = tidy(&article.title).unwrap_or_else(|| host(url).to_string());
+    // Scholarly citation tags name the title and authors on their own, without the site or the date.
+    let title = cited_title.or(term).or_else(|| tidy(&article.title)).unwrap_or_else(|| host(url).to_string());
     // The article's title opens its one chapter, as a book's chapter opens with its own.
-    let src = format!("<h1>{}</h1>{}", html_escape::encode_text(&title), &*article.content);
+    let mut src = format!("<h1>{}</h1>{}", html_escape::encode_text(&title), &*article.content);
+    notes::append(&mut src, notes);
     let dir = image_dir(&id);
     let mut page = epub::page(&src, &format!("{dir}/"), fetch);
     if page.chapters.iter().all(|c| c.text.lines().filter(|l| !l.trim().is_empty()).count() < 2) {
         return Err(ImportError::BadArticle("it has no text to read".into()));
     }
-    let (mut lead, mut icon) = (None, None);
-    if page.images.is_empty() {
-        let head = head_images(html, url);
-        for candidate in head.leads {
-            if let Some(bytes) = fetch(&candidate)
-                && let Some(ext) = epub::image_extension(&bytes)
-            {
-                let name = format!("lead.{ext}");
-                lead = Some(format!("{dir}/{name}"));
-                page.images.push((name, bytes));
-                break;
-            }
+    let mut lead = None;
+    let mut icon = None;
+    for kind in [Artwork::Lead, Artwork::Icon] {
+        if kind == Artwork::Lead && !page.images.is_empty() {
+            continue;
         }
-        if lead.is_none() {
-            for candidate in head.icons {
-                if let Some(bytes) = fetch(&candidate)
-                    && let Some(ext) = icon_extension(&bytes)
-                {
-                    let name = format!("icon.{ext}");
-                    icon = Some(format!("{dir}/{name}"));
-                    page.images.push((name, bytes));
-                    break;
-                }
+        if let Some((name, bytes)) = head.fetch(kind, fetch) {
+            let path = Some(format!("{dir}/{name}"));
+            match kind {
+                Artwork::Lead => lead = path,
+                Artwork::Icon => icon = path,
             }
+            page.images.push((name, bytes));
         }
     }
     let source = Source {
@@ -73,152 +79,203 @@ pub fn parse(url: &str, html: &str, fetch: &mut dyn FnMut(&str) -> Option<Vec<u8
         published: article.published_time.as_deref().and_then(tidy),
         excerpt: article.excerpt.as_deref().and_then(tidy),
     };
-    let author = article.byline.as_deref().and_then(byline);
+    let author = if cited_authors.is_empty() { article.byline.as_deref().and_then(byline) } else { Some(cited_authors.join(", ")) };
     let book = Book { id, title, author, format: Format::Article, parser: PARSER, chapters: page.chapters, source: Some(Box::new(source)) };
     Ok(Parsed { book, images: page.images, lead, icon })
 }
 
-struct HeadImages {
+/// A page rendered by React's streaming server (LessWrong) arrives in pieces: each later piece is a hidden
+/// `<div id="S:…">` near the end, and an inline script moves it into place once the page loads. Inkling
+/// never runs a page's scripts, so it makes those moves itself, in the scripts' order; otherwise
+/// Readability skips the hidden article and keeps the loading fallback.
+fn place_streamed_pieces(doc: &Document) {
+    let scripts: String = doc.select("script").iter().map(|s| s.text().to_string()).collect();
+    for (call, first, second) in streamed_moves(&scripts) {
+        match call {
+            // `$RC(boundary, piece)`, or `$RR` when the piece brings stylesheets: the piece replaces the
+            // boundary's fallback, which runs from its `<template>` to the matching `<!--/$-->`.
+            "$RC" | "$RR" => {
+                let Some(piece) = by_id(doc, second) else { continue };
+                piece.remove_from_parent();
+                let Some(template) = by_id(doc, first) else { continue };
+                let Some(parent) = template.parent() else { continue };
+                let (mut depth, mut next, mut end) = (0, Some(template), None);
+                while let Some(node) = next {
+                    match comment(&node).as_deref() {
+                        Some("/$") if depth == 0 => {
+                            end = Some(node);
+                            break;
+                        }
+                        Some("/$") => depth -= 1,
+                        Some("$" | "$?" | "$!") => depth += 1,
+                        _ => {}
+                    }
+                    next = node.next_sibling();
+                    node.remove_from_parent();
+                }
+                move_children(&piece, &parent, end.as_ref());
+            }
+            // `$RS(piece, placeholder)`: the piece takes its `<template>` placeholder's place.
+            "$RS" => {
+                let (Some(piece), Some(placeholder)) = (by_id(doc, first), by_id(doc, second)) else { continue };
+                let Some(parent) = placeholder.parent() else { continue };
+                move_children(&piece, &parent, Some(&placeholder));
+                piece.remove_from_parent();
+                placeholder.remove_from_parent();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Each `$RC("B:0","S:0")`-shaped call in `scripts`: its name and its first two arguments.
+fn streamed_moves(scripts: &str) -> Vec<(&str, &str, &str)> {
+    let mut moves = vec![];
+    for (at, _) in scripts.match_indices("(\"") {
+        let Some(call) = at.checked_sub(3).and_then(|from| scripts.get(from..at)) else { continue };
+        if !["$RC", "$RR", "$RS"].contains(&call) {
+            continue;
+        }
+        let mut args = scripts[at + 2..].splitn(3, '"');
+        if let (Some(first), Some(","), Some(rest)) = (args.next(), args.next(), args.next())
+            && let Some((second, _)) = rest.split_once('"')
+        {
+            moves.push((call, first, second));
+        }
+    }
+    moves
+}
+
+fn by_id<'a>(doc: &'a Document, id: &str) -> Option<NodeRef<'a>> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == ':') {
+        return None;
+    }
+    doc.select_single(&format!(r#"[id="{id}"]"#)).nodes().first().cloned()
+}
+
+fn comment(node: &NodeRef) -> Option<String> {
+    node.query(|n| match &n.data {
+        NodeData::Comment { contents } => Some(contents.to_string()),
+        _ => None,
+    })
+    .flatten()
+}
+
+/// Moves `from`'s children into `parent`, before `before` or at the end.
+fn move_children(from: &NodeRef, parent: &NodeRef, before: Option<&NodeRef>) {
+    for child in from.children() {
+        match before {
+            Some(before) => before.insert_before(&child),
+            None => parent.append_child(&child),
+        }
+    }
+}
+
+/// A page that marks its article for read-later apps with `instapaper_body` (LessWrong) is read from that
+/// alone, so Readability can't take the comments, votes and byline around it for the article.
+fn keep_marked_body(doc: &Document) {
+    let (body, marked) = (doc.select("body"), doc.select(".instapaper_body, .LWTagPage-wikiSection .ContentStyles-tagBody"));
+    let ([body], [article]) = (body.nodes(), marked.nodes()) else { return };
+    for child in body.children() {
+        child.remove_from_parent();
+    }
+    body.append_child(article);
+}
+
+/// Separate from numbered, inline images. A site can supply both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Artwork {
+    Lead,
+    Icon,
+}
+
+impl Artwork {
+    pub fn stem(self) -> &'static str {
+        match self {
+            Self::Lead => "lead",
+            Self::Icon => "icon",
+        }
+    }
+
+    /// Derive a safe local path from the bytes, never from a URL or another device's path.
+    pub fn filename(self, bytes: &[u8]) -> Option<String> {
+        let ext = match self {
+            Self::Lead if bytes.len() <= 8 * 1024 * 1024 => epub::image_extension(bytes)?,
+            Self::Icon if bytes.len() <= 2 * 1024 * 1024 => icon_extension(bytes)?,
+            _ => return None,
+        };
+        Some(format!("{}.{ext}", self.stem()))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct HeadImages {
     leads: Vec<String>,
     icons: Vec<String>,
+}
+
+impl HeadImages {
+    pub(crate) fn fetch(&self, kind: Artwork, fetch: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Option<(String, Vec<u8>)> {
+        let candidates = match kind {
+            Artwork::Lead => &self.leads,
+            Artwork::Icon => &self.icons,
+        };
+        candidates.iter().take(5).find_map(|url| {
+            let bytes = fetch(url)?;
+            Some((kind.filename(&bytes)?, bytes))
+        })
+    }
 }
 
 fn icon_extension(bytes: &[u8]) -> Option<&'static str> {
     epub::image_extension(bytes).or_else(|| bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]).then_some("ico"))
 }
 
-/// Lead image (`og:image`, `twitter:image`) and site icon (`apple-touch-icon`, `icon`, `/favicon.ico`)
-/// addresses declared in the page's HTML, resolved against `base`.
-fn head_images(html: &str, base: &str) -> HeadImages {
-    let mut leads = vec![];
-    let mut touch = vec![];
-    let mut icons = vec![];
-    let head = html.find("</head>").or_else(|| html.find("</HEAD>")).map_or(html, |end| &html[..end]);
-    let mut rest = head;
-    while let Some(open) = rest.find('<') {
-        rest = &rest[open + 1..];
-        let Some(close) = rest.find('>') else { break };
-        let tag = &rest[..close];
-        rest = &rest[close + 1..];
-        let name = tag.split(|c: char| c.is_ascii_whitespace() || c == '/').next().unwrap_or("");
-        if name.eq_ignore_ascii_case("meta") {
-            let key = attr(tag, "property").or_else(|| attr(tag, "name"));
-            if let Some(key) = key
-                && (key.eq_ignore_ascii_case("og:image")
-                    || key.eq_ignore_ascii_case("og:image:secure_url")
-                    || key.eq_ignore_ascii_case("twitter:image"))
-                && let Some(content) = attr(tag, "content").and_then(|v| resolve_url(base, &v))
-                && !leads.contains(&content)
+pub(crate) fn head_images(html: &str, base: &str) -> HeadImages {
+    HeadImages::in_page(&Document::from(html), base)
+}
+
+impl HeadImages {
+    fn in_page(doc: &Document, base: &str) -> Self {
+        let Ok(base) = url::Url::parse(base) else { return Self::default() };
+        let mut head = Self::default();
+        let mut icons = vec![];
+        let add = |list: &mut Vec<String>, value: &str| {
+            if list.len() < 5
+                && !value.trim().is_empty()
+                && let Ok(url) = base.join(value.trim())
+                && matches!(url.scheme(), "https" | "http")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && !list.iter().any(|other| other == url.as_str())
             {
-                leads.push(content);
+                list.push(url.into());
             }
-        } else if name.eq_ignore_ascii_case("link")
-            && let Some(rel) = attr(tag, "rel")
-            && let Some(href) = attr(tag, "href").and_then(|v| resolve_url(base, &v))
-        {
-            let tokens: Vec<String> = rel.split_ascii_whitespace().map(|t| t.to_ascii_lowercase()).collect();
-            if tokens.iter().any(|t| t == "apple-touch-icon" || t == "apple-touch-icon-precomposed") {
-                if !touch.contains(&href) {
-                    touch.push(href);
-                }
-            } else if tokens.iter().any(|t| t == "icon") && !icons.contains(&href) {
-                icons.push(href);
-            }
-        }
-    }
-    touch.extend(icons);
-    if let Some(favicon) = resolve_url(base, "/favicon.ico")
-        && !touch.contains(&favicon)
-    {
-        touch.push(favicon);
-    }
-    HeadImages { leads, icons: touch }
-}
-
-/// Reads an HTML attribute's value from the inside of a start tag.
-fn attr(tag: &str, wanted: &str) -> Option<String> {
-    let bytes = tag.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
-            i += 1;
-        }
-        let start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
-            i += 1;
-        }
-        let name = &tag[start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let value = if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let quote = bytes[i];
-                i += 1;
-                let vstart = i;
-                while i < bytes.len() && bytes[i] != quote {
-                    i += 1;
-                }
-                let v = &tag[vstart..i];
-                if i < bytes.len() {
-                    i += 1;
-                }
-                Some(v)
-            } else {
-                let vstart = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                Some(&tag[vstart..i])
-            }
-        } else {
-            None
         };
-        if name.eq_ignore_ascii_case(wanted) {
-            return value.map(|v| html_escape::decode_html_entities(v.trim()).into_owned());
+        for tag in doc.select("head meta[content]").nodes() {
+            let Some(key) = tag.attr("property").or_else(|| tag.attr("name")) else { continue };
+            if matches!(key.to_ascii_lowercase().as_str(), "og:image" | "og:image:url" | "og:image:secure_url" | "twitter:image" | "twitter:image:src")
+                && let Some(value) = tag.attr("content")
+            {
+                add(&mut head.leads, &value);
+            }
         }
+        for link in doc.select("head link[rel][href]").nodes() {
+            let (Some(rel), Some(href)) = (link.attr("rel"), link.attr("href")) else { continue };
+            for name in rel.split_ascii_whitespace() {
+                match name.to_ascii_lowercase().as_str() {
+                    "apple-touch-icon" | "apple-touch-icon-precomposed" => add(&mut head.icons, &href),
+                    "icon" => add(&mut icons, &href),
+                    _ => (),
+                }
+            }
+        }
+        for icon in icons {
+            add(&mut head.icons, &icon);
+        }
+        add(&mut head.icons, "/favicon.ico");
+        head
     }
-    None
-}
-
-fn resolve_url(base: &str, raw: &str) -> Option<String> {
-    let raw = raw.trim();
-    if raw.is_empty() || raw.starts_with("data:") || raw.starts_with("javascript:") {
-        return None;
-    }
-    if raw.starts_with("https://") || raw.starts_with("http://") {
-        return Some(raw.to_string());
-    }
-    let (scheme, rest) = base.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return None;
-    }
-    if raw.starts_with("//") {
-        return Some(format!("{scheme}:{raw}"));
-    }
-    let (authority, path_part) = match rest.find(['/', '?', '#']) {
-        Some(at) => (&rest[..at], &rest[at..]),
-        None => (rest, "/"),
-    };
-    if authority.is_empty() {
-        return None;
-    }
-    if raw.starts_with('/') {
-        return Some(format!("{scheme}://{authority}{raw}"));
-    }
-    let path = path_part.split(['?', '#']).next().unwrap_or("/");
-    let dir = match path.rfind('/') {
-        Some(at) => &path[..=at],
-        None => "/",
-    };
-    Some(format!("{scheme}://{authority}{dir}{raw}"))
 }
 
 fn tidy(s: &str) -> Option<String> {
@@ -310,8 +367,97 @@ pub(crate) mod tests {
         for furniture in ["Home", "Subscribe", "First!", "©", "track()", "color: red"] {
             assert!(!text.contains(furniture), "{furniture:?} is page furniture: {text}");
         }
-        assert_eq!(fetched, ["https://shore.example/img/flats.png"], "each picture is fetched once, by its full address");
-        assert_eq!(parsed.images, [("1.png".to_string(), PNG.to_vec())]);
+        assert_eq!(fetched, ["https://shore.example/img/flats.png", "https://shore.example/favicon.ico"]);
+        assert_eq!(parsed.images, [("1.png".to_string(), PNG.to_vec()), ("icon.png".to_string(), PNG.to_vec())]);
+    }
+
+    #[test]
+    fn a_page_streamed_in_hidden_pieces_is_read_once_its_pieces_are_in_place() {
+        // LessWrong's shape: React's streaming render shows a fallback, the post arrives hidden at the end and
+        // inline scripts move each piece into place (a piece may hold another's placeholder); the post is
+        // marked for read-later apps, wrapped in a class Readability takes for comments, beside real comments.
+        let words = "The tide came in slowly over the flats, and the birds lifted as it reached them. ".repeat(6);
+        let comment = "I think the flats were quieter last spring, though the birds were the same. ".repeat(6);
+        let html = format!(
+            r#"<!doctype html><html><head><title>Notes on the tide — The Shore</title>
+            <meta property="og:title" content="Notes on the tide — The Shore">
+            <meta name="citation_title" content="Notes on the tide">
+            <meta name="citation_author" content="Ana Lima">
+            </head><body>
+            <nav><a href="/">Home</a></nav>
+            <main><!--$?--><template id="B:0"></template><p>Loading the post…</p><!--/$--></main>
+            <script>$RC=function(b,c){{}};$RS=function(a,b){{}};</script>
+            <div hidden id="S:0"><div class="post">
+              <div class="byline"><a href="/u/ana">Ana Lima</a>20th Nov 20264 min read</div><h1>78</h1>
+              <div class="instapaper_body content"><div class="commentOnSelection"><template id="P:1"></template></div></div>
+              <section class="comments"><p>{comment}</p><p>{comment}</p><p>{comment}</p></section>
+            </div></div>
+            <script>$RC("B:0","S:0")</script>
+            <div hidden id="S:1"><p>{words}</p><p>{words}It is never the same twice.</p></div>
+            <script>$RS("S:1","P:1")</script>
+            </body></html>"#
+        );
+        let book = parse("https://shore.example/2026/tide", &html, &mut |_| None).unwrap().book;
+        assert_eq!(book.title, "Notes on the tide");
+        assert_eq!(book.author.as_deref(), Some("Ana Lima"));
+        let text = &book.chapters[0].text;
+        assert!(text.contains("It is never the same twice."), "{text}");
+        for furniture in ["Loading", "78", "quieter last spring"] {
+            assert!(!text.contains(furniture), "{furniture:?} is not the post: {text}");
+        }
+
+        let into_itself = r#"<html><body><div hidden id="S:9"><p>x<template id="P:9"></template></p></div><script>$RS("S:9","P:9")</script></body></html>"#;
+        let _ = parse("https://shore.example/2026/loop", into_itself, &mut |_| None);
+    }
+
+    #[test]
+    fn a_glossary_link_previews_the_term_and_definition_without_the_discussion() {
+        let html = r#"<html><head><title>Akrasia — LessWrong</title><meta property="og:title" content="Akrasia — LessWrong"></head><body>
+            <h1 class="LWTagPage-title">Akrasia</h1>
+            <div class="LWTagPage-wikiSection"><div class="ContentStyles-tagBody">
+                <p><strong>Akrasia</strong> means acting against one's better judgment. Procrastination is one example.</p>
+                <p>For related ideas, see the article on <a href="/w/willpower">willpower</a>.</p>
+            </div></div>
+            <section class="comments"><p>Unrelated discussion</p></section></body></html>"#;
+        let parsed = parse("https://www.lesswrong.com/w/akrasia", html, &mut |_| None).unwrap();
+        assert_eq!(parsed.book.title, "Akrasia");
+        let text = &parsed.book.chapters[0].text;
+        assert!(text.contains("against one's better judgment") && text.contains("[willpower](https://www.lesswrong.com/w/willpower)"));
+        assert!(!text.contains("Unrelated discussion"));
+    }
+
+    #[test]
+    fn margin_notes_and_streamed_footnotes_keep_their_links_without_backlinks() {
+        let words = "A quiet stretch of coast, just beyond the place where the shore bends. ".repeat(6);
+        let html = format!(
+            r##"<html><head><title>Coast</title></head><body><article class="instapaper_body">
+            <p>{words}An idea<span role="doc-noteref" class="footnote-reference"><a href="#fnpost">1</a></span> here.
+            More<sup><a rel="footnote" href="https://original.example/post#fn2">2</a></sup>.
+            The tide<span class="sidenote">At dusk see <a href="/w/tides">tides</a>.</span> turns.
+            See <a href="/posts/another">this essay</a> or <a href="#details">the details</a>.</p>
+            <p id="details">{words}</p></article>
+            <ol role="doc-endnotes" class="footnotes">
+            <li role="doc-endnote" id="fnpost"><span data-footnote-back-link><sup><a href="#fnrefpost">^</a></sup></span>
+            <div class="footnote-content"><p>First note, <a href="/posts/earlier">earlier work</a>.</p><p>More context.</p></div></li>
+            <li id="fn2"><span class="type_Sup"> <!-- -->02</span><p>Another note. <a href="#fnref2">↩</a></p></li></ol>
+            <section class="comments">Unrelated discussion</section></body></html>"##
+        );
+        let parsed = parse("https://shore.example/page", &html, &mut |_| None).unwrap();
+        let text = &parsed.book.chapters[0].text;
+        for expected in [
+            "idea[^1]",
+            "More[^2]",
+            "tide[^3]",
+            "[^1]: First note, [earlier work](https://shore.example/posts/earlier). More context.",
+            "[^2]: Another note.",
+            "[^3]: At dusk see [tides](https://shore.example/w/tides).",
+            "[this essay](https://shore.example/posts/another)",
+            "[the details](#0:",
+        ] {
+            assert!(text.contains(expected), "{expected} missing: {text}");
+        }
+        assert_eq!(text.matches("First note").count(), 1);
+        assert!(!text.contains("fnref") && !text.contains('↩') && !text.contains("Unrelated discussion"), "{text}");
     }
 
     #[test]
@@ -330,12 +476,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_article_without_body_images_falls_back_to_og_image_then_site_icon() {
+    fn site_icons_survive_alongside_the_article_picture() {
         let body = "The tide came in slowly over the flats, and the birds lifted as it reached them. ".repeat(6);
         let with_og = format!(
             r#"<!doctype html><html><head><title>Quiet Tide</title>
-            <meta property="og:image" content="/hero.png">
-            <link rel="icon" href="/icon.png">
+            <script>"<link rel='icon' href='/never'>"</script>
+            <meta property="og:image" content="../hero.png">
+            <link rel="icon" href="https://user:pass@example.net/logo">
+            <link rel="icon" href="../icon.png">
             </head><body><article><h1>Quiet Tide</h1><p>{body}</p></article></body></html>"#
         );
         let mut fetched = vec![];
@@ -344,9 +492,9 @@ pub(crate) mod tests {
             Some(PNG.to_vec())
         })
         .unwrap();
-        assert_eq!(fetched, ["https://shore.example/hero.png"]);
+        assert_eq!(fetched, ["https://shore.example/hero.png", "https://shore.example/icon.png"]);
         assert!(parsed.lead.as_deref().is_some_and(|p| p.ends_with("/lead.png")));
-        assert!(parsed.icon.is_none());
+        assert!(parsed.icon.as_deref().is_some_and(|p| p.ends_with("/icon.png")));
 
         let with_icon = format!(
             r#"<!doctype html><html><head><title>Quiet Note</title>

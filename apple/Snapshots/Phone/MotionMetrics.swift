@@ -111,6 +111,43 @@ nonisolated final class MotionMetrics: XCTestCase {
         }
     }
 
+    /// Opening progress and Ask should leave the same article underneath.
+    @MainActor func testReadingDetailsAndAsk() throws {
+        let app = launch()
+        _ = open(app, "An Apology for Idlers")
+        let place = app.buttons["place"]
+        let before = place.label
+        let details = spot(app, place)
+        let ask = spot(app, app.buttons["reader-ask"])
+        details.tap()
+        let closeDetails = app.buttons["close-reading-details"]
+        XCTAssertTrue(closeDetails.waitForExistence(timeout: 5))
+        settle()
+        let dismissDetails = spot(app, closeDetails)
+        dismissDetails.tap()
+        settle()
+        ask.tap()
+        let closeAsk = app.buttons["ask-close"]
+        XCTAssertTrue(closeAsk.waitForExistence(timeout: 5))
+        settle()
+        let dismissAsk = spot(app, closeAsk)
+        dismissAsk.tap()
+        settle()
+        measure(metrics: metrics(app), options: options) {
+            details.tap()
+            settle()
+            dismissDetails.tap()
+            settle()
+            ask.tap()
+            settle()
+            dismissAsk.tap()
+            settle()
+        }
+        XCTAssertTrue(place.isHittable)
+        XCTAssertEqual(place.label, before)
+        XCTAssertFalse(closeAsk.exists || closeDetails.exists)
+    }
+
     @MainActor func testReaderGestures() throws {
         let app = launch()
         let frame = open(app, "Walden")
@@ -148,9 +185,9 @@ nonisolated final class MotionMetrics: XCTestCase {
         XCTAssertTrue(tabs.waitForExistence(timeout: 10))
         let inbox = spot(app, tabs.buttons["Inbox"])
         let library = spot(app, tabs.buttons["Library"])
-        let profile = spot(app, tabs.buttons["Profile"])
+        let display = spot(app, tabs.buttons["Appearance"])
         let frame = open(app, "Pride")
-        let place = app.staticTexts["place"]
+        let place = app.buttons["place"]
         XCTAssertTrue(place.waitForExistence(timeout: 15))
         app.buttons["appearance"].tap()
         let night = app.buttons["tone-night"]
@@ -167,15 +204,14 @@ nonisolated final class MotionMetrics: XCTestCase {
             Thread.sleep(forTimeInterval: 0.45)
             library.tap()
             Thread.sleep(forTimeInterval: 0.45)
-            profile.tap()
+            display.tap()
             Thread.sleep(forTimeInterval: 0.45)
             library.tap()
             settle()
         }
         XCTAssertTrue(app.buttons["appearance"].exists, "returning to Library kept the open reader mounted")
         XCTAssertEqual(place.label, placeBefore, "the open reader stayed at its exact place without remounting")
-        if app.buttons["reading-tools"].exists { app.buttons["reading-tools"].tap() }
-        XCTAssertTrue(app.buttons["ask-bar"].label.hasPrefix("Ask about Pride"), "Ask kept the open book's context: \(app.buttons["ask-bar"].label)")
+        XCTAssertTrue(app.buttons["reader-ask"].label.hasPrefix("Ask about Pride"), "Ask kept the open book's context: \(app.buttons["reader-ask"].label)")
         assertOpened("Pride")
     }
 
@@ -184,7 +220,7 @@ nonisolated final class MotionMetrics: XCTestCase {
     @MainActor func testPaperWash() throws {
         let app = launch()
         _ = open(app, "Pride")
-        XCTAssertTrue(app.staticTexts["place"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["place"].waitForExistence(timeout: 15))
         app.buttons["appearance"].tap()
         let sepiaButton = app.buttons["tone-sepia"]
         XCTAssertTrue(sepiaButton.waitForExistence(timeout: 5))

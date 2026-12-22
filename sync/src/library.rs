@@ -21,6 +21,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+mod artwork;
+
 #[derive(Deserialize)]
 struct Listing {
     books: Vec<Row>,
@@ -94,6 +96,8 @@ pub struct Outcome {
     pub positions: Vec<(BookId, Position, u64)>,
     /// Readwise uploads, saved URLs, feed items and newsletters, parsed and stored.
     pub imported: Vec<Prepared>,
+    /// Missing artwork found for existing articles. Never count it as a new import.
+    pub artwork: Vec<Prepared>,
     /// Merged highlights to save for books that received highlights from another device.
     pub highlights: Vec<(BookId, Vec<Highlight>)>,
     /// Books that couldn't go up or come down, with why. The rest carry on.
@@ -109,11 +113,13 @@ pub fn sync(api: &Api, dir: &Path) -> Result<Outcome, Error> {
 
     let mut on_server: Vec<String> = listing.books.iter().map(|b| b.id.clone()).collect();
 
+    // A large pre-artwork library mustn't hold up reading positions or highlights.
+    let mut repairs = 4;
     // Oldest first, so the server lists them in the order they were added.
     for entry in entries.iter().rev() {
         let there = listing.books.iter().find(|b| b.id == entry.id.0);
         let sent = match there {
-            None => upload(api, dir, entry),
+            None => upload(api, dir, entry, &mut out.problems),
             Some(b) if b.cover.is_none() && entry.cover.is_some() => send_cover(api, dir, entry).and_then(|()| send_row(api, dir, entry, None)),
             Some(_) => Ok(()),
         };
@@ -129,6 +135,9 @@ pub fn sync(api: &Api, dir: &Path) -> Result<Outcome, Error> {
             }
             Err(stop) => return Err(stop),
         }
+        if there.is_some() && entry.format == Format::Article && repairs > 0 {
+            artwork::repair(api, dir, entry, &mut repairs, &mut out);
+        }
         match there {
             Some(b) if b.position_at > entry.position_at => {
                 out.positions.push((entry.id.clone(), Position { chapter: b.chapter, fraction: b.fraction }, b.position_at));
@@ -142,7 +151,7 @@ pub fn sync(api: &Api, dir: &Path) -> Result<Outcome, Error> {
     }
 
     for row in listing.books.iter().filter(|b| !entries.iter().any(|e| e.id.0 == b.id)) {
-        match download(api, dir, row) {
+        match download(api, dir, row, &mut out.problems) {
             Ok(entry) => out.books.push(entry),
             Err(Error::Refused { message, .. } | Error::Local(message)) => out.problems.push(format!("{} didn't come down: {message}", row.title)),
             Err(stop) => return Err(stop),
@@ -320,7 +329,7 @@ fn sync_highlights(
 /// The parsed file, every chapter, its images, the cover, then the row: the server refuses the
 /// row until the file and chapters are there, so a sync cut short leaves no half book in an
 /// agent's list.
-fn upload(api: &Api, dir: &Path, entry: &Entry) -> Result<(), Error> {
+fn upload(api: &Api, dir: &Path, entry: &Entry, problems: &mut Vec<String>) -> Result<(), Error> {
     let bytes = fs::read(book_path(dir, &entry.id)).map_err(|e| Error::Local(format!("its file couldn't be read ({e})")))?;
     if bytes.len() > MAX_FILE_BYTES {
         return Err(Error::Local("it is larger than the 25 MB the server keeps".into()));
@@ -335,6 +344,11 @@ fn upload(api: &Api, dir: &Path, entry: &Entry) -> Result<(), Error> {
     for name in images(&book) {
         let Ok(bytes) = fs::read(dir.join(import::image_dir(&entry.id)).join(&name)) else { continue };
         api.send(Method::Put, &format!("/v1/books/{}/images/{name}", entry.id.0), Body::Bytes(&bytes))?;
+    }
+    if entry.format == Format::Article
+        && let Err(error) = artwork::upload(api, dir, entry)
+    {
+        problems.push(format!("Couldn't send artwork for {}: {error}", entry.title));
     }
     send_cover(api, dir, entry)?;
     send_row(api, dir, entry, book.source.as_ref().map(|s| s.url.as_str()))
@@ -369,7 +383,7 @@ fn send_row(api: &Api, dir: &Path, entry: &Entry, source_url: Option<&str>) -> R
 }
 
 /// Stores a book another device added: its parsed file, checked to be one, and its cover.
-fn download(api: &Api, dir: &Path, row: &Row) -> Result<Entry, Error> {
+fn download(api: &Api, dir: &Path, row: &Row, problems: &mut Vec<String>) -> Result<Entry, Error> {
     let id = BookId(row.id.clone());
     let bytes = api.send(Method::Get, &format!("/v1/books/{}/file", row.id), Body::None)?;
     let book: Book = serde_json::from_slice(&bytes).map_err(|e| Error::Local(format!("its file couldn't be read ({e})")))?;
@@ -393,7 +407,12 @@ fn download(api: &Api, dir: &Path, row: &Row) -> Result<Entry, Error> {
         }
         _ => None,
     };
-    let meta = Prepared::of(&book);
+    let mut meta = Prepared::of(&book);
+    if book.format == Format::Article
+        && let Err(error) = artwork::download(api, dir, &mut meta)
+    {
+        problems.push(format!("Couldn't get artwork for {}: {error}", row.title));
+    }
     Ok(Entry {
         id,
         title: row.title.clone(),
@@ -449,6 +468,64 @@ mod tests {
         let begun = crate::account::begin(fake, crate::FAKE_SERVER, "inkling://callback", "test").unwrap();
         let token = begun.finish(fake, &crate::fake_way_back(&begun.url).unwrap()).unwrap().token(fake).unwrap();
         Api::new(fake, crate::FAKE_SERVER, token)
+    }
+
+    #[test]
+    fn article_artwork_survives_sync_and_a_legacy_resave_without_replacing_text() {
+        let fake = Fake::memory();
+        let api = signed_api(&fake);
+        let (mac, phone) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut source = Library::open(mac.path()).unwrap();
+        let mut reader = Library::open(phone.path()).unwrap();
+        let url = "https://shore.example/waves";
+        let html = format!(
+            r#"<html><head><title>The waves</title><meta property="og:image" content="/lead.jpg">
+            <link rel="icon" href="/shore.png"></head><body><article><p>{}</p></article></body></html>"#,
+            "Waves rolled back out to sea. ".repeat(40)
+        );
+        let picture = b"\xff\xd8\xffimage";
+        let icon = b"\x89PNG\r\n\x1a\nicon";
+        let mut fetch = |url: &str| Some(if url.ends_with("jpg") { picture.to_vec() } else { icon.to_vec() });
+        let saved = inkling_books::prepare_article(mac.path(), url, &html, &mut fetch).unwrap();
+        source.add(&saved).unwrap();
+        let original = source.load(&saved.id).unwrap();
+        assert_eq!(sync(&api, mac.path()).unwrap(), Outcome::default());
+        let entry = sync(&api, phone.path()).unwrap().books.pop().unwrap();
+        assert_eq!(entry.picture, saved.picture);
+        assert_eq!(entry.icon, saved.icon);
+        assert_eq!(fs::read(reader.picture_path(&entry).unwrap()).unwrap(), picture);
+        assert_eq!(fs::read(reader.icon_path(&entry).unwrap()).unwrap(), icon);
+        reader.record(entry).unwrap();
+        assert_eq!(reader.load(&saved.id).unwrap(), original);
+        assert_eq!(sync(&api, phone.path()).unwrap(), Outcome::default());
+        // The index and sync receipt can outlive a file that failed to
+        // migrate to a replacement device.
+        let icon_path = reader.icon_path(reader.entry(&saved.id).unwrap()).unwrap();
+        fs::remove_file(&icon_path).unwrap();
+        let recovered = sync(&api, phone.path()).unwrap();
+        assert_eq!(fs::read(&icon_path).unwrap(), icon);
+        assert_eq!(recovered.artwork.len(), 1);
+        assert!(recovered.imported.is_empty());
+
+        let restored = tempfile::tempdir().unwrap();
+        let mut old_phone = Library::open(restored.path()).unwrap();
+        old_phone.insert(&original).unwrap();
+        let repair = sync(&api, restored.path()).unwrap();
+        assert!(repair.imported.is_empty());
+        assert_eq!(repair.artwork.len(), 1);
+        old_phone.add(&repair.artwork[0]).unwrap();
+        assert_eq!(old_phone.entry(&saved.id).unwrap().icon, saved.icon);
+        assert_eq!(sync(&api, restored.path()).unwrap(), Outcome::default());
+
+        let old = tempfile::tempdir().unwrap();
+        let mut legacy = Library::open(old.path()).unwrap();
+        legacy.insert(&original).unwrap();
+        legacy.set_position(&saved.id, Position { chapter: 0, fraction: 0.37 }).unwrap();
+        let again = inkling_books::prepare_article(old.path(), url, &html.replace("Waves", "Edited"), &mut fetch).unwrap();
+        let row = legacy.add(&again).unwrap();
+        assert_eq!((&row.picture, &row.icon), (&saved.picture, &saved.icon));
+        assert_eq!(row.position.fraction, 0.37);
+        assert_eq!(legacy.load(&saved.id).unwrap(), original);
     }
 
     #[test]
