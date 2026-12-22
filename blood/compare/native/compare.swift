@@ -53,5 +53,17 @@ for i in 0..<1000 {
     let s = "https://example.org/\(chars[random(chars.count)])?q=\(i)"
     if absolute(Array(s.utf8), s.utf8.count) != (URL(string: s)?.absoluteString.utf8.count ?? 0) { mismatches += 1 }
 }
-print("131072 mask pixels, 2000 reaches, 10000 Unicode ranges, 1000 hashes, 1000 URL lengths, \(mismatches) mismatches")
+@_silgen_name("ink_post") func enqueue()
+let received = DispatchSemaphore(value: 0)
+let token = NotificationCenter.default.addObserver(forName: .init("InkResult"), object: nil, queue: nil) { note in
+    if Thread.isMainThread && note.object as? String == "background result" { received.signal() }
+}
+DispatchQueue.global().async { enqueue() }
+let deadline = Date().addingTimeInterval(3)
+while received.wait(timeout: .now()) != .success {
+    if Date() > deadline { mismatches += 1; break }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+}
+NotificationCenter.default.removeObserver(token)
+print("131072 mask pixels, 2000 reaches, 10000 Unicode ranges, 1000 hashes, 1000 URL lengths, 1 background dispatch, \(mismatches) mismatches")
 exit(mismatches == 0 ? 0 : 1)
