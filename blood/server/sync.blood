@@ -1,0 +1,155 @@
+namespace server
+
+fn valid(x: str, alphabet: str) -> bool {
+    if x == "" { return false }
+    for i in 0..x.len() {
+        if x.byte(i) >= 128 || !alphabet.contains(x[i..i+1]) { return false }
+    }
+    true
+}
+const DIGITS: str = "0123456789"
+const LOWER: str = "abcdefghijklmnopqrstuvwxyz"
+const ALNUM: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+fn hex(x: str,size: u64) -> bool { x.len() == size && valid(x,"0123456789abcdef") }
+fn cover(x: str) -> bool {
+    let parts = x.split(".")
+    parts.len() == 2 && hex(parts[0],64) && (parts[1]=="jpg" || parts[1]=="gif" || parts[1]=="webp" || parts[1]=="png")
+}
+fn bad(r: std.json.Value, message: str) -> str {
+    if !present(r,"body") { return refuse(400,"That request wasn’t valid JSON.") }
+    refuse(400,message)
+}
+fn ok() -> str { json(200,r#"{"ok":true}"#) }
+fn rows(r: std.json.Value,key: str) -> std.json.Value { g(g(r,key),"results") }
+fn first(r: std.json.Value,key: str) -> std.json.Value { at(rows(r,key),0) }
+fn shown(v: std.json.Value,key: str) -> str {
+    // D1 stores flags as 0/1. Only replace the top-level field.
+    let parts: Vec<str> = []
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let x = if k == key { std.json.encode(n(v,key)==1) } else { enc(values.get(i)) }
+            parts.push("${q(k)}:$x")
+        }
+    }
+    "{${std.text.join(parts,",")}}"
+}
+fn flags(v: std.json.Value,key: str) -> str {
+    let a: Vec<str> = []
+    for i in 0..count(v) { a.push(shown(at(v,i),key)) }
+    "[${std.text.join(a,",")}]"
+}
+fn library(r: std.json.Value,phase: str) -> str {
+    if phase != "library" {
+        return cmd("batch","library",r#"[["SELECT id, title, author, format, chapters, cover, added, chapter, fraction, position_at, source_url, inbox FROM books ORDER BY added DESC",[]],["SELECT readwise_id, title, author, category, state, bytes, error, book_id, received_at FROM inbox ORDER BY received_at DESC",[]],["SELECT id, source, destination, url, title, author, site, published, feed_id, state, bytes, error, book_id, received_at FROM incoming ORDER BY received_at DESC",[]]]"#)
+    }
+    let list = g(r,phase)
+    json(200,"{\"books\":${flags(g(at(list,0),"results"),"inbox")},\"inbox\":${field(at(list,1),"results")},\"incoming\":${field(at(list,2),"results")}}")
+}
+fn document(r: std.json.Value,id: str,m: str,phase: str,b: std.json.Value) -> str {
+    if !valid(id,"$ALNUM-_") || id.len()>64 { return refuse(400,"That isn’t a document id.") }
+    if phase == "doc" {
+        let d = first(r,phase)
+        if d is .Null {
+            if m == "GET" { return missing() }
+            return json(409,"{\"id\":${q(id)},\"text\":\"\",\"saved_at\":0,\"device\":\"\",\"version\":0,\"deleted\":false}")
+        }
+        return json(if m=="GET" {200} else {409},shown(d,"deleted"))
+    }
+    if phase == "write" || m == "GET" {
+        let d = first(r,"write")
+        if !(d is .Null) { return json(200,enc(d)) }
+        return sql("doc","SELECT id, text, saved_at, device, version, deleted FROM documents WHERE id = ?",q(id))
+    }
+    if m != "PUT" { return missing() }
+    if !(g(b,"text") is .Str(_)) || !(g(b,"device") is .Str(_)) || !whole(b,"saved_at") || !whole(b,"base") || (present(b,"deleted") && !(g(b,"deleted") is .Bool(_))) {
+        return bad(r,"A document needs its text, when it was saved, the device and the version it was made on.")
+    }
+    let d = bit(b,"deleted")
+    let fields = "${field(b,"text")},${field(b,"saved_at")},${field(b,"device")},$d"
+    // Compare and swap in one statement. Deletion preserves the last text.
+    if n(b,"base")==0 {
+        return sql("write","INSERT INTO documents (id, text, saved_at, device, version, deleted) VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT(id) DO NOTHING RETURNING version","${q(id)},$fields")
+    }
+    sql("write","UPDATE documents SET text = CASE WHEN ? = 1 THEN text ELSE ? END, saved_at = ?, device = ?, version = version + 1, deleted = ? WHERE id = ? AND version = ? RETURNING version","$d,$fields,${q(id)},${field(b,"base")}")
+}
+fn file(r: std.json.Value,m: str,key: str,phase: str) -> str {
+    if m=="GET" {
+        if phase!="stream" { return cmd("get","stream",q(key)) }
+        if flag(r,"stream") { return end("stream","{}") }
+        return missing()
+    }
+    if m!="PUT" { return missing() }
+    if n(r,"length")>26214400 || n(r,"bytes")>26214400 { return refuse(413,"That file is larger than 25 MB, which is as much as the server keeps.") }
+    if phase!="bytes" { return cmd("buffer","bytes","null") }
+    cmd("put","done",q(key))
+}
+fn book(r: std.json.Value,id: str,b: std.json.Value,phase: str) -> str {
+    let format = s(b,"format")
+    if !(g(b,"title") is .Str(_)) || !(g(b,"author") is .Str(_) | .Null) || !(g(b,"source_url") is .Str(_) | .Null) ||
+        (format!="Epub" && format!="Pdf" && format!="Article") || !whole(b,"chapters") || !whole(b,"added") ||
+        (!(g(b,"cover") is .Null) && !cover(s(b,"cover"))) || (present(b,"inbox") && !(g(b,"inbox") is .Bool(_))) {
+        return bad(r,"That book row is incomplete.")
+    }
+    if phase=="body" { return cmd("exists","exists",q("book/$id")) }
+    if !flag(r,"exists") { return refuse(409,"Upload the book’s file first.") }
+    if phase=="exists" { return sql("chapters","SELECT count(*) AS n FROM chapters WHERE book_id = ? AND n < ?","${q(id)},${field(b,"chapters")}") }
+    if n(first(r,"chapters"),"n") != n(b,"chapters") { return refuse(409,"Upload every chapter first.") }
+    sql("done","INSERT INTO books (id, title, author, format, chapters, cover, added, source_url, inbox) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET cover = COALESCE(excluded.cover, books.cover), source_url = COALESCE(excluded.source_url, books.source_url)",
+        "${q(id)},${field(b,"title")},${field(b,"author")},${field(b,"format")},${field(b,"chapters")},${field(b,"cover")},${field(b,"added")},${field(b,"source_url")},${bit(b,"inbox")}")
+}
+fn sync(r: std.json.Value,p: str,m: str,phase: str,b: std.json.Value) -> str {
+    if phase=="done" { return ok() }
+    let a = p.split("/")
+    if p=="/v1/library" && m=="GET" { return library(r,phase) }
+    if p=="/v1/documents" && m=="GET" {
+        if phase=="docs" { return json(200,flags(rows(r,"docs"),"deleted")) }
+        return sql("docs","SELECT id, version, saved_at, device, deleted FROM documents ORDER BY id","")
+    }
+    if a.len()<4 || a[3]=="" { return missing() }
+    let id = a[3]
+    let topic = a[2]
+    let sub = a.get(4) ?? ""
+    if topic=="documents" && a.len()==4 { return document(r,id,m,phase,b) }
+    if topic=="covers" && a.len()==4 {
+        if !cover(id) { return refuse(400,"That isn’t a cover name.") }
+        return file(r,m,"cover/$id",phase)
+    }
+    if topic=="inbox" || topic=="incoming" {
+        if topic=="incoming" && !hex(id,64) { return refuse(400,"That isn’t an incoming item id.") }
+        let key = "$topic/$id"
+        if a.len()==5 && sub=="file" && m=="GET" { return file(r,m,key,phase) }
+        if a.len()==4 && m=="POST" {
+            if phase=="settle" { return cmd("delete","done",q(key)) }
+            let column = if topic=="incoming" { "id" } else { "readwise_id" }
+            if s(b,"state")=="imported" && hex(s(b,"book_id"),64) {
+                return sql("settle","UPDATE $topic SET state = 'imported', book_id = ?, error = NULL WHERE $column = ?","${field(b,"book_id")},${q(id)}")
+            }
+            if s(b,"state")=="failed" && g(b,"error") is .Str(e) {
+                return sql("settle","UPDATE $topic SET state = 'failed', error = ? WHERE $column = ?","${q(e[0..e.floor_char_boundary(std.num.min(e.len(),500))])},${q(id)}")
+            }
+            return bad(r,"Say imported with the book’s id, or failed with why.")
+        }
+    }
+    if topic!="books" { return missing() }
+    if !hex(id,64) { return refuse(400,"That isn’t a book id.") }
+    if a.len()==4 && m=="PUT" { return book(r,id,b,phase) }
+    if a.len()==5 && sub=="file" { return file(r,m,"book/$id",phase) }
+    if a.len()==6 && sub=="images" {
+        let parts = a[5].split(".")
+        if parts.len()!=2 || !valid(parts[0],DIGITS) || !valid(parts[1],"$DIGITS$LOWER") || parts[1].len()>5 { return refuse(400,"That isn’t an image name.") }
+        return file(r,m,"image/$id/${a[5]}",phase)
+    }
+    if m=="PUT" && a.len()==6 && sub=="chapters" && valid(a[5],DIGITS) {
+        if !(g(b,"title") is .Str(_)) || !(g(b,"text") is .Str(_)) { return bad(r,"A chapter needs a title and text.") }
+        return sql("done","INSERT INTO chapters (book_id, n, title, text) VALUES (?, ?, ?, ?) ON CONFLICT(book_id, n) DO UPDATE SET title = excluded.title, text = excluded.text","${q(id)},${q(a[5])},${field(b,"title")},${field(b,"text")}")
+    }
+    if m=="PUT" && a.len()==5 && sub=="position" {
+        if phase=="position" { return json(200,"{\"ok\":true,\"kept\":${n(g(g(r,phase),"meta"),"changes")==1}}") }
+        let fraction = f(b,"fraction",-1.0)
+        if !whole(b,"chapter") || !whole(b,"at") || fraction<0.0 || fraction>1.0 { return bad(r,"A position needs a chapter, a fraction from 0 to 1, and when it changed.") }
+        return sql("position","UPDATE books SET chapter = ?, fraction = ?, position_at = ? WHERE id = ? AND position_at < ?","${field(b,"chapter")},${field(b,"fraction")},${field(b,"at")},${q(id)},${field(b,"at")}")
+    }
+    missing()
+}
+

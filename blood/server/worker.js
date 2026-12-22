@@ -1,0 +1,120 @@
+import wasm from "./worker.wasm"
+import {run, transition} from "./runtime.js"
+import {OAuthAuthorizationServer, OAuthResourceServer, insufficientScope, authorizationErrorRedirect, AuthorizationError, CimdFetchError} from "@cloudflare/workers-oauth-provider"
+
+const encoder = new TextEncoder()
+const b64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)))
+const url64 = bytes => b64(bytes).replaceAll("+","-").replaceAll("/","_").replace(/=+$/,"")
+const random = () => url64(crypto.getRandomValues(new Uint8Array(32)))
+const digest = text => crypto.subtle.digest("SHA-256",encoder.encode(text))
+const hex = bytes => [...new Uint8Array(bytes)].map(b=>b.toString(16).padStart(2,"0")).join("")
+export const sha256Hex = async text => hex(await digest(text))
+const decode = token => JSON.parse(atob(token.split(".")[1].replaceAll("-","+").replaceAll("_","/")))
+
+let cached
+function servers(env) {
+  const url = env.PUBLIC_URL
+  if(cached?.url===url) return cached
+  const resources = {mcp:url+"/mcp",sync:url+"/v1"}
+  const auth = new OAuthAuthorizationServer({
+    issuer:url,resources:Object.values(resources),defaultResource:resources.mcp,
+    scopesSupported:["library:read","draft:read","sync","offline_access"],
+    clientRegistrationEndpoint:"/oauth/register",clientIdMetadataDocumentEnabled:true,
+    allowPrivateUseRedirectUris:true,refreshTokenIdleTTL:60*24*60*60
+  })
+  const resource = (kind,resource_name,scope) => new OAuthResourceServer({
+    resourceMetadata:{resource:resources[kind],authorization_servers:[url],resource_name},
+    requiredScopes:[scope],
+    validateToken:e=>(r,t)=>auth.validateToken(r,t,e),
+    handler:{fetch:(req,e,ctx)=>dispatch(kind,e,req,ctx)}
+  })
+  cached={url,auth,mcp:resource("mcp","Inkling","library:read"),sync:resource("sync","Inkling sync","sync")}
+  return cached
+}
+export function checkIdToken(config,token,nonce,now=Math.floor(Date.now()/1000)) {
+  const [,email]=transition(wasm,{kind:"claims",claims:decode(token),nonce,now:now*1000,client:config.GOOGLE_CLIENT_ID})
+  if(!email) throw Error("Invalid claims")
+  return email
+}
+export const authorizeUrl = (env,uri,state,verifier,nonce) => dispatch("google",env,null,null,{google:{uri,state,verifier,nonce}})
+const statement = (env,[text,args]) => args.length ? env.DB.prepare(text).bind(...args) : env.DB.prepare(text)
+async function dispatch(kind,env,req,ctx,extra={}) {
+  const url = req && new URL(req.url)
+  const state={kind,path:url?.pathname,method:req?.method,query:url && Object.fromEntries(url.searchParams),
+    origin:env.PUBLIC_URL,owner:env.OWNER_EMAIL,client:env.GOOGLE_CLIENT_ID,secret:env.GOOGLE_CLIENT_SECRET,
+    scope:ctx?.auth?.scope,now:Date.now(),length:Number(req?.headers.get("content-length")),
+    authorization:req?.headers.get("authorization"),hasBody:!!req?.body,type:req?.headers.get("content-type"),...extra}
+  let headers=new Headers(), approved, resumed, buffer, stream
+  const api=()=>servers(env).auth.getOAuthApi(env)
+  async function host(op,data) {
+    switch(op) {
+      case "response": {
+        const [status,body,h]=data
+        for(const [k,v] of Object.entries(h)) headers.set(k,v)
+        return new Response(body,{status,headers})
+      }
+      case "oauth": return servers(env)[data].fetch(req,env,ctx)
+      case "insufficient": return insufficientScope(ctx.auth,data)
+      case "consent": {
+        const oauth=api()
+        const request=await oauth.parseAuthRequest(req)
+        const details=await oauth.describeConsent(request)
+        const consent=await oauth.beginConsent(request)
+        headers=consent.headers
+        return {...details,handle:consent.handle}
+      }
+      case "form": {
+        const form=await req.formData()
+        return {...Object.fromEntries(form),scope:form.getAll("scope")}
+      }
+      case "deny": headers=(await api().denyConsent(req,data)).headers; return
+      case "approve": approved=await api().approveConsent(req,data[0],{scope:data[1]}); return approved.request.scope
+      case "upstream": {
+        const google={verifier:random(),nonce:random()}
+        const up=await api().beginUpstream({...approved.request,scope:data},{headers:approved.headers,data:google})
+        headers=up.headers
+        return {...google,state:up.state}
+      }
+      case "pkce": {
+        const [base,params]=data
+        params.code_challenge=url64(await digest(params.code_challenge))
+        return base+"?"+new URLSearchParams(params)
+      }
+      case "finish": resumed=await api().finishUpstream(req); headers=resumed.headers; return resumed.data
+      case "postForm": {
+        const res=await fetch(data[0],{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams(data[1])})
+        if(!res.ok) throw Error("exchange failed")
+        return res.json()
+      }
+      case "decode": return decode(data)
+      case "denied": headers.set("location",authorizationErrorRedirect(resumed.request,"access_denied")); return new Response(null,{status:302,headers})
+      case "complete": return (await api().completeAuthorization({...data,request:resumed.request,scope:resumed.request.scope})).redirectTo
+      case "json": return req.json().catch(()=>undefined)
+      case "sql": return statement(env,data).all()
+      case "batch": return env.DB.batch(data.map(x=>statement(env,x)))
+      case "buffer": buffer=await req.arrayBuffer(); return buffer.byteLength
+      case "put": return env.FILES.put(data,buffer)
+      case "delete": return env.FILES.delete(data)
+      case "exists": {
+        const file=await env.FILES.get(data,"stream")
+        await file?.cancel()
+        return !!file
+      }
+      case "get": stream=await env.FILES.get(data,"stream"); return !!stream
+      case "stream": return new Response(stream,{headers:data})
+      default: throw Error("Unknown command "+op)
+    }
+  }
+  try { return await run(wasm,state,host,req?.signal) }
+  catch(e) {
+    if(e instanceof AuthorizationError || e instanceof CimdFetchError)
+      return run(wasm,{...state,phase:"authError",authError:{cimd:e instanceof CimdFetchError,description:e.description,redirectTo:e.redirectTo}},host)
+    throw e
+  }
+}
+export default {
+  async fetch(req,env,ctx) {
+    try { return await dispatch("request",env,req,ctx) }
+    catch(e) { console.error(e); return dispatch("error",env) }
+  }
+}

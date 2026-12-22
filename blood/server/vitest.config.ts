@@ -1,0 +1,30 @@
+import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-plugin";
+import { defineConfig } from "vitest/config";
+
+export default defineConfig(async () => ({
+  resolve: {alias:[
+    {find:/^\.\.\/src\/(google|index|readwise|highlights|http|feeds|newsletter)$/,replacement:process.cwd()+"/worker.js"},
+    {find:"zod",replacement:process.cwd()+"/node_modules/zod/index.js"}
+  ]},
+  plugins: [
+    cloudflareTest({
+      wrangler: { configPath: "./wrangler.jsonc" },
+      miniflare: {
+        bindings: {
+          PUBLIC_URL: "http://localhost",
+          TEST_MIGRATIONS: await readD1Migrations("../../server/migrations"),
+          // Test values only. Production secrets are set with `wrangler secret put`.
+          SECRET_KEY: "dGVzdC1rZXktdGVzdC1rZXktdGVzdC1rZXktdGVzdC0=",
+          // Mixed case, as someone might type it: Google's email is compared in lower case.
+          OWNER_EMAIL: "Owner@Example.com",
+          GOOGLE_CLIENT_ID: "test-client.apps.googleusercontent.com",
+          GOOGLE_CLIENT_SECRET: "test-secret",
+          BUILD_UPLOAD_TOKEN: "test-upload-token",
+          SAVE_TOKEN: "test-save-token",
+          NEWSLETTER_ADDRESS: "read@tobygodat.com",
+        },
+      },
+    }),
+  ],
+  test: { fileParallelism:false, include:["../../server/test/*.test.ts","*.test.js"], setupFiles: ["../../server/test/setup.ts"] },
+}));
