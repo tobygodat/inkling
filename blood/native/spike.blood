@@ -1,0 +1,66 @@
+/// Proof that Blood drives AppKit: a styled NSTextView subclass, drawn offscreen to out.png.
+namespace native.spike
+
+@derive(Copy) @repr(C) pub struct NsRange { location: u64, length: u64 }
+
+@derive(Copy) @repr(C) pub struct Rect { x: f64, y: f64, w: f64, h: f64 }
+@derive(Copy) @repr(transparent) pub struct Class { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Sel { priv raw: u64 }
+
+
+pub extern service Objc {
+    fn image_info() -> i32 = "ink_image_info";
+    fn allocate(superclass: Class, name: std.ffi.CStr, extra: u64) -> Option<Class> = "objc_allocateClassPair";
+    fn register(cls: Class) = "objc_registerClassPair";
+    fn sel(name: std.ffi.CStr) -> Sel = "sel_registerName";
+    fn add_method(cls: Class, sel: Sel, imp: std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod";
+    fn push() -> std.ffi.Ptr<u8> = "objc_autoreleasePoolPush";
+    fn pop(p: std.ffi.Ptr<u8>) = "objc_autoreleasePoolPop";
+}
+
+pub extern service Kit {
+    @c_symbol("ink_did_change") fn did_change_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel) -> ()>;
+    @objc_class("NSTextView") fn text_view() -> Class;
+    @objc_class("NSString") fn string() -> Class;
+    @objc_class("NSFont") fn font() -> Class;
+    @objc_class("NSDictionary") fn dict() -> Class;
+    @objc("alloc") fn alloc(c: Class) -> std.ffi.Ptr<u8>;
+    @objc("initWithFrame:") fn init_frame(o: std.ffi.Ptr<u8>, move r: Rect) -> std.ffi.Ptr<u8>;
+    @objc("stringWithUTF8String:") fn utf8(c: Class, s: std.ffi.CStr) -> std.ffi.Ptr<u8>;
+    @objc("boldSystemFontOfSize:") fn bold(c: Class, size: f64) -> std.ffi.Ptr<u8>;
+    @objc("setString:") fn set_string(o: std.ffi.Ptr<u8>, s: std.ffi.Ptr<u8>);
+    @objc("setFont:range:") fn set_font(o: std.ffi.Ptr<u8>, f: std.ffi.Ptr<u8>, move r: NsRange);
+    @objc("textStorage") fn storage(o: std.ffi.Ptr<u8>) -> std.ffi.Ptr<u8>;
+    @objc("length") fn length(o: std.ffi.Ptr<u8>) -> u64;
+    @objc("insertText:replacementRange:") fn insert(o: std.ffi.Ptr<u8>, s: std.ffi.Ptr<u8>, move r: NsRange);
+    @objc("bitmapImageRepForCachingDisplayInRect:") fn bitmap(o: std.ffi.Ptr<u8>, move r: Rect) -> std.ffi.Ptr<u8>;
+    @objc("cacheDisplayInRect:toBitmapImageRep:") fn cache(o: std.ffi.Ptr<u8>, move r: Rect, b: std.ffi.Ptr<u8>);
+    @objc("dictionary") fn empty(c: Class) -> std.ffi.Ptr<u8>;
+    @objc("representationUsingType:properties:") fn png(o: std.ffi.Ptr<u8>, t: u64, p: std.ffi.Ptr<u8>) -> std.ffi.Ptr<u8>;
+    @objc("writeToFile:atomically:") fn save(o: std.ffi.Ptr<u8>, p: std.ffi.Ptr<u8>, a: bool) -> bool;
+}
+
+@c_fn("ink_did_change")
+pub fn did_change(this: std.ffi.Ptr<u8>, cmd: Sel) {
+    provide { std.os.Libc } { std.os.eprint("blood heard the edit\n") catch { std.os.Errno { .. } => () } }
+}
+
+pub fn main() -> u8 {
+    provide { Objc, Kit } {
+        let _ = Objc.image_info()
+        let pool = Objc.push()
+        defer Objc.pop(pool)
+        let .Some(cls) = Objc.allocate(Kit.text_view(), c"InkTextView", 0) else { return 2 }
+        if !Objc.add_method(cls, Objc.sel(c"didChangeText"), Kit.did_change_cb(), c"v@:") { return 4 }
+        Objc.register(cls)
+        let r = Rect { x: 0.0, y: 0.0, w: 420.0, h: 90.0 }
+        let v = Kit.init_frame(Kit.alloc(cls), r)
+        Kit.set_string(v, Kit.utf8(Kit.string(), c"Plain, bold, and 猫 👩‍👩‍👧 café."))
+        Kit.set_font(v, Kit.bold(Kit.font(), 22.0), NsRange { location: 7, length: 4 })
+        Kit.insert(v, Kit.utf8(Kit.string(), c" Typed."), NsRange { location: Kit.length(Kit.storage(v)), length: 0 })
+        let bmp = Kit.bitmap(v, r)
+        Kit.cache(v, r, bmp)
+        let ok = Kit.save(Kit.png(bmp, 4, Kit.empty(Kit.dict())), Kit.utf8(Kit.string(), c"out.png"), true)
+        if ok { 0 } else { 5 }
+    }
+}
