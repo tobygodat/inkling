@@ -1,0 +1,483 @@
+/// HTML named and numeric character entity decoding for EPUB XHTML/HTML documents.
+/// Matches `html-escape` / HTML5 rules: XML predefined entities, full HTML 4.01 + common HTML5
+/// named entities, decimal (`&#123;`) and hex (`&#x1F;` / `&#X1F;`) references, and Windows-1252
+/// remapping for numeric references in 0x80..=0x9F.
+namespace books.entities
+
+/// Decode HTML entities in `raw` (a UTF-8 string). Fast-paths strings without `&`.
+pub fn decode_str(raw: str) -> str {
+    if !raw.contains("&") {
+        return raw.clone()
+    }
+    decode_bytes(std.bytes.of_str(raw).view_of())
+}
+
+/// Decode HTML entities in `src` bytes, returning owned UTF-8 (`U+FFFD` for invalid UTF-8).
+pub fn decode_bytes(src: [u8]) -> str {
+    let n = src.len
+    if n == 0 {
+        return ""
+    }
+    let has_amp = false
+    let k: u64 = 0
+    while k < n {
+        if src[k] == '&' {
+            has_amp = true
+            break
+        }
+        k += 1
+    }
+    if !has_amp {
+        return std.text.from_utf8_lossy(src)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if src[i] != '&' {
+            let start = i
+            while i < n && src[i] != '&' {
+                i += 1
+            }
+            out.push_bytes(src[start..i])
+            continue
+        }
+        // Try to find ';' within a bounded window (longest HTML entity name is ~32 chars).
+        let semi: u64 = i + 1
+        let limit = if i + 40 < n { i + 40 } else { n }
+        let found_semi = false
+        while semi < limit {
+            let b = src[semi]
+            if b == ';' {
+                found_semi = true
+                break
+            }
+            if b == '&' || b == '<' || b == '>' || b == ' ' || b == '\n' || b == '\r' || b == '\t' {
+                break
+            }
+            semi += 1
+        }
+        if found_semi && semi > i + 1 {
+            let inner = src[i + 1..semi]
+            if inner[0] == '#' {
+                if decode_numeric(inner[1..inner.len]) is .Some(cp) {
+                    push_utf8_scalar(mut out, cp)
+                    i = semi + 1
+                    continue
+                }
+            } else {
+                let name = std.text.from_utf8_lossy(inner)
+                if lookup_named(name) is .Some(rep) {
+                    out.push_str(rep)
+                    i = semi + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte('&')
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Decode a single entity reference name (without leading `&` or trailing `;`).
+pub fn decode_entity_ref(name: str) -> str {
+    if name.is_empty() {
+        return "&;"
+    }
+    if name.byte(0) == '#' {
+        let bytes = std.bytes.of_str(name)
+        if decode_numeric(bytes.view_of()[1..bytes.len()]) is .Some(cp) {
+            let out = std.bytes.Bytes.with_capacity(4)
+            push_utf8_scalar(mut out, cp)
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+    } else if lookup_named(name) is .Some(rep) {
+        return rep.clone()
+    }
+    "&$name;"
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    let s = std.text.from_scalar(cp)
+    out.push_str(s)
+}
+
+/// Decode numeric character reference body (after `&#`, before `;`).
+priv fn decode_numeric(body: [u8]) -> Option<u32> {
+    let n = body.len
+    if n == 0 { return .None }
+    let val: u64 = 0
+    if body[0] == 'x' || body[0] == 'X' {
+        if n == 1 { return .None }
+        let i: u64 = 1
+        while i < n {
+            let b = body[i]
+            let d: u64 = if b >= '0' && b <= '9' {
+                (b - '0').to_u64()
+            } else if b >= 'a' && b <= 'f' {
+                (b - 'a').to_u64() + 10
+            } else if b >= 'A' && b <= 'F' {
+                (b - 'A').to_u64() + 10
+            } else {
+                return .None
+            }
+            if val <= 0x10FFFF {
+                val = val * 16 + d
+            }
+            i += 1
+        }
+    } else {
+        let i: u64 = 0
+        while i < n {
+            let b = body[i]
+            if b < '0' || b > '9' { return .None }
+            if val <= 0x10FFFF {
+                val = val * 10 + (b - '0').to_u64()
+            }
+            i += 1
+        }
+    }
+    // HTML5 numeric character reference replacement rules.
+    if val == 0 || val > 0x10FFFF || (val >= 0xD800 && val <= 0xDFFF) {
+        return .Some(0xFFFDu32)
+    }
+    if val >= 0x80 && val <= 0x9F {
+        return .Some(win1252_c1(val.to_u8()))
+    }
+    .Some(val.to_u32())
+}
+
+priv fn win1252_c1(b: u8) -> u32 {
+    if b == 0x80u8 { 0x20ACu32 }
+    else if b == 0x82u8 { 0x201Au32 }
+    else if b == 0x83u8 { 0x0192u32 }
+    else if b == 0x84u8 { 0x201Eu32 }
+    else if b == 0x85u8 { 0x2026u32 }
+    else if b == 0x86u8 { 0x2020u32 }
+    else if b == 0x87u8 { 0x2021u32 }
+    else if b == 0x88u8 { 0x02C6u32 }
+    else if b == 0x89u8 { 0x2030u32 }
+    else if b == 0x8Au8 { 0x0160u32 }
+    else if b == 0x8Bu8 { 0x2039u32 }
+    else if b == 0x8Cu8 { 0x0152u32 }
+    else if b == 0x8Eu8 { 0x017Du32 }
+    else if b == 0x91u8 { 0x2018u32 }
+    else if b == 0x92u8 { 0x2019u32 }
+    else if b == 0x93u8 { 0x201Cu32 }
+    else if b == 0x94u8 { 0x201Du32 }
+    else if b == 0x95u8 { 0x2022u32 }
+    else if b == 0x96u8 { 0x2013u32 }
+    else if b == 0x97u8 { 0x2014u32 }
+    else if b == 0x98u8 { 0x02DCu32 }
+    else if b == 0x99u8 { 0x2122u32 }
+    else if b == 0x9Au8 { 0x0161u32 }
+    else if b == 0x9Bu8 { 0x203Au32 }
+    else if b == 0x9Cu8 { 0x0153u32 }
+    else if b == 0x9Eu8 { 0x017Eu32 }
+    else if b == 0x9Fu8 { 0x0178u32 }
+    else { b.to_u32() }
+}
+
+/// Lookup table for XML + HTML 4.01 + common HTML5 named entities.
+priv fn lookup_named(name: str) -> Option<str> {
+    // Fast path for the most common entities in books.
+    if name == "nbsp" { return .Some("\u{00a0}") }
+    if name == "amp" || name == "AMP" { return .Some("&") }
+    if name == "lt" || name == "LT" { return .Some("<") }
+    if name == "gt" || name == "GT" { return .Some(">") }
+    if name == "quot" || name == "QUOT" { return .Some("\"") }
+    if name == "apos" { return .Some("'") }
+    if name == "mdash" { return .Some("—") }
+    if name == "ndash" { return .Some("–") }
+    if name == "lsquo" { return .Some("‘") }
+    if name == "rsquo" { return .Some("’") }
+    if name == "ldquo" { return .Some("“") }
+    if name == "rdquo" { return .Some("”") }
+    if name == "hellip" { return .Some("…") }
+    if name == "copy" || name == "COPY" { return .Some("©") }
+    // Punctuation, spaces, typography
+    if name == "sbquo" { return .Some("‚") }
+    if name == "bdquo" { return .Some("„") }
+    if name == "lsaquo" { return .Some("‹") }
+    if name == "rsaquo" { return .Some("›") }
+    if name == "laquo" { return .Some("«") }
+    if name == "raquo" { return .Some("»") }
+    if name == "bull" { return .Some("•") }
+    if name == "middot" { return .Some("·") }
+    if name == "dagger" { return .Some("†") }
+    if name == "Dagger" { return .Some("‡") }
+    if name == "permil" { return .Some("‰") }
+    if name == "prime" { return .Some("′") }
+    if name == "Prime" { return .Some("″") }
+    if name == "oline" { return .Some("‾") }
+    if name == "frasl" { return .Some("⁄") }
+    if name == "ensp" { return .Some("\u{2002}") }
+    if name == "emsp" { return .Some("\u{2003}") }
+    if name == "thinsp" { return .Some("\u{2009}") }
+    if name == "hairsp" { return .Some("\u{200a}") }
+    if name == "zwnj" { return .Some("\u{200c}") }
+    if name == "zwj" { return .Some("\u{200d}") }
+    if name == "lrm" { return .Some("\u{200e}") }
+    if name == "rlm" { return .Some("\u{200f}") }
+    if name == "shy" { return .Some("\u{00ad}") }
+    if name == "reg" || name == "REG" { return .Some("®") }
+    if name == "trade" { return .Some("™") }
+    if name == "euro" { return .Some("€") }
+    if name == "pound" { return .Some("£") }
+    if name == "yen" { return .Some("¥") }
+    if name == "cent" { return .Some("¢") }
+    if name == "curren" { return .Some("¤") }
+    if name == "sect" { return .Some("§") }
+    if name == "para" { return .Some("¶") }
+    if name == "deg" { return .Some("°") }
+    if name == "plusmn" { return .Some("±") }
+    if name == "sup1" { return .Some("¹") }
+    if name == "sup2" { return .Some("²") }
+    if name == "sup3" { return .Some("³") }
+    if name == "frac14" { return .Some("¼") }
+    if name == "frac12" { return .Some("½") }
+    if name == "frac34" { return .Some("¾") }
+    if name == "times" { return .Some("×") }
+    if name == "divide" { return .Some("÷") }
+    if name == "iexcl" { return .Some("¡") }
+    if name == "iquest" { return .Some("¿") }
+    if name == "brvbar" { return .Some("¦") }
+    if name == "uml" { return .Some("¨") }
+    if name == "ordf" { return .Some("ª") }
+    if name == "ordm" { return .Some("º") }
+    if name == "not" { return .Some("¬") }
+    if name == "macr" { return .Some("¯") }
+    if name == "acute" { return .Some("´") }
+    if name == "micro" { return .Some("µ") }
+    if name == "cedil" { return .Some("¸") }
+    if name == "circ" { return .Some("ˆ") }
+    if name == "tilde" { return .Some("˜") }
+    if name == "fnof" { return .Some("ƒ") }
+    if name == "OElig" { return .Some("Œ") }
+    if name == "oelig" { return .Some("œ") }
+    if name == "Scaron" { return .Some("Š") }
+    if name == "scaron" { return .Some("š") }
+    if name == "Yuml" { return .Some("Ÿ") }
+    if name == "num" { return .Some("#") }
+    if name == "dollar" { return .Some("$") }
+    if name == "percnt" { return .Some("%") }
+    if name == "lpar" { return .Some("(") }
+    if name == "rpar" { return .Some(")") }
+    if name == "ast" { return .Some("*") }
+    if name == "plus" { return .Some("+") }
+    if name == "comma" { return .Some(",") }
+    if name == "period" { return .Some(".") }
+    if name == "sol" { return .Some("/") }
+    if name == "colon" { return .Some(":") }
+    if name == "semi" { return .Some(";") }
+    if name == "equals" { return .Some("=") }
+    if name == "quest" { return .Some("?") }
+    if name == "commat" { return .Some("@") }
+    if name == "lsqb" { return .Some("[") }
+    if name == "bsol" { return .Some("\\") }
+    if name == "rsqb" { return .Some("]") }
+    if name == "Hat" { return .Some("^") }
+    if name == "lowbar" { return .Some("_") }
+    if name == "grave" { return .Some("`") }
+    if name == "lcub" { return .Some("{") }
+    if name == "verbar" { return .Some("|") }
+    if name == "rcub" { return .Some("}") }
+    if name == "excl" { return .Some("!") }
+    // Latin-1 letters
+    if lookup_latin1(name) is .Some(v) { return .Some(v) }
+    // Greek letters
+    if lookup_greek(name) is .Some(v) { return .Some(v) }
+    // Math, arrows, symbols
+    lookup_symbols(name)
+}
+
+priv fn lookup_latin1(name: str) -> Option<str> {
+    if name == "Agrave" { return .Some("À") }
+    if name == "Aacute" { return .Some("Á") }
+    if name == "Acirc" { return .Some("Â") }
+    if name == "Atilde" { return .Some("Ã") }
+    if name == "Auml" { return .Some("Ä") }
+    if name == "Aring" { return .Some("Å") }
+    if name == "AElig" { return .Some("Æ") }
+    if name == "Ccedil" { return .Some("Ç") }
+    if name == "Egrave" { return .Some("È") }
+    if name == "Eacute" { return .Some("É") }
+    if name == "Ecirc" { return .Some("Ê") }
+    if name == "Euml" { return .Some("Ë") }
+    if name == "Igrave" { return .Some("Ì") }
+    if name == "Iacute" { return .Some("Í") }
+    if name == "Icirc" { return .Some("Î") }
+    if name == "Iuml" { return .Some("Ï") }
+    if name == "ETH" { return .Some("Ð") }
+    if name == "Ntilde" { return .Some("Ñ") }
+    if name == "Ograve" { return .Some("Ò") }
+    if name == "Oacute" { return .Some("Ó") }
+    if name == "Ocirc" { return .Some("Ô") }
+    if name == "Otilde" { return .Some("Õ") }
+    if name == "Ouml" { return .Some("Ö") }
+    if name == "Oslash" { return .Some("Ø") }
+    if name == "Ugrave" { return .Some("Ù") }
+    if name == "Uacute" { return .Some("Ú") }
+    if name == "Ucirc" { return .Some("Û") }
+    if name == "Uuml" { return .Some("Ü") }
+    if name == "Yacute" { return .Some("Ý") }
+    if name == "THORN" { return .Some("Þ") }
+    if name == "szlig" { return .Some("ß") }
+    if name == "agrave" { return .Some("à") }
+    if name == "aacute" { return .Some("á") }
+    if name == "acirc" { return .Some("â") }
+    if name == "atilde" { return .Some("ã") }
+    if name == "auml" { return .Some("ä") }
+    if name == "aring" { return .Some("å") }
+    if name == "aelig" { return .Some("æ") }
+    if name == "ccedil" { return .Some("ç") }
+    if name == "egrave" { return .Some("è") }
+    if name == "eacute" { return .Some("é") }
+    if name == "ecirc" { return .Some("ê") }
+    if name == "euml" { return .Some("ë") }
+    if name == "igrave" { return .Some("ì") }
+    if name == "iacute" { return .Some("í") }
+    if name == "icirc" { return .Some("î") }
+    if name == "iuml" { return .Some("ï") }
+    if name == "eth" { return .Some("ð") }
+    if name == "ntilde" { return .Some("ñ") }
+    if name == "ograve" { return .Some("ò") }
+    if name == "oacute" { return .Some("ó") }
+    if name == "ocirc" { return .Some("ô") }
+    if name == "otilde" { return .Some("õ") }
+    if name == "ouml" { return .Some("ö") }
+    if name == "oslash" { return .Some("ø") }
+    if name == "ugrave" { return .Some("ù") }
+    if name == "uacute" { return .Some("ú") }
+    if name == "ucirc" { return .Some("û") }
+    if name == "uuml" { return .Some("ü") }
+    if name == "yacute" { return .Some("ý") }
+    if name == "thorn" { return .Some("þ") }
+    if name == "yuml" { return .Some("ÿ") }
+    .None
+}
+
+priv fn lookup_greek(name: str) -> Option<str> {
+    if name == "Alpha" { return .Some("Α") }
+    if name == "Beta" { return .Some("Β") }
+    if name == "Gamma" { return .Some("Γ") }
+    if name == "Delta" { return .Some("Δ") }
+    if name == "Epsilon" { return .Some("Ε") }
+    if name == "Zeta" { return .Some("Ζ") }
+    if name == "Eta" { return .Some("Η") }
+    if name == "Theta" { return .Some("Θ") }
+    if name == "Iota" { return .Some("Ι") }
+    if name == "Kappa" { return .Some("Κ") }
+    if name == "Lambda" { return .Some("Λ") }
+    if name == "Mu" { return .Some("Μ") }
+    if name == "Nu" { return .Some("Ν") }
+    if name == "Xi" { return .Some("Ξ") }
+    if name == "Omicron" { return .Some("Ο") }
+    if name == "Pi" { return .Some("Π") }
+    if name == "Rho" { return .Some("Ρ") }
+    if name == "Sigma" { return .Some("Σ") }
+    if name == "Tau" { return .Some("Τ") }
+    if name == "Upsilon" { return .Some("Υ") }
+    if name == "Phi" { return .Some("Φ") }
+    if name == "Chi" { return .Some("Χ") }
+    if name == "Psi" { return .Some("Ψ") }
+    if name == "Omega" { return .Some("Ω") }
+    if name == "alpha" { return .Some("α") }
+    if name == "beta" { return .Some("β") }
+    if name == "gamma" { return .Some("γ") }
+    if name == "delta" { return .Some("δ") }
+    if name == "epsilon" { return .Some("ε") }
+    if name == "zeta" { return .Some("ζ") }
+    if name == "eta" { return .Some("η") }
+    if name == "theta" { return .Some("θ") }
+    if name == "iota" { return .Some("ι") }
+    if name == "kappa" { return .Some("κ") }
+    if name == "lambda" { return .Some("λ") }
+    if name == "mu" { return .Some("μ") }
+    if name == "nu" { return .Some("ν") }
+    if name == "xi" { return .Some("ξ") }
+    if name == "omicron" { return .Some("ο") }
+    if name == "pi" { return .Some("π") }
+    if name == "rho" { return .Some("ρ") }
+    if name == "sigmaf" { return .Some("ς") }
+    if name == "sigma" { return .Some("σ") }
+    if name == "tau" { return .Some("τ") }
+    if name == "upsilon" { return .Some("υ") }
+    if name == "phi" { return .Some("φ") }
+    if name == "chi" { return .Some("χ") }
+    if name == "psi" { return .Some("ψ") }
+    if name == "omega" { return .Some("ω") }
+    if name == "thetasym" { return .Some("ϑ") }
+    if name == "upsih" { return .Some("ϒ") }
+    if name == "piv" { return .Some("ϖ") }
+    .None
+}
+
+priv fn lookup_symbols(name: str) -> Option<str> {
+    if name == "larr" { return .Some("←") }
+    if name == "uarr" { return .Some("↑") }
+    if name == "rarr" { return .Some("→") }
+    if name == "darr" { return .Some("↓") }
+    if name == "harr" { return .Some("↔") }
+    if name == "crarr" { return .Some("↵") }
+    if name == "lArr" { return .Some("⇐") }
+    if name == "uArr" { return .Some("⇑") }
+    if name == "rArr" { return .Some("⇒") }
+    if name == "dArr" { return .Some("⇓") }
+    if name == "hArr" { return .Some("⇔") }
+    if name == "forall" { return .Some("∀") }
+    if name == "part" { return .Some("∂") }
+    if name == "exist" { return .Some("∃") }
+    if name == "empty" { return .Some("∅") }
+    if name == "nabla" { return .Some("∇") }
+    if name == "isin" { return .Some("∈") }
+    if name == "notin" { return .Some("∉") }
+    if name == "ni" { return .Some("∋") }
+    if name == "prod" { return .Some("∏") }
+    if name == "sum" { return .Some("∑") }
+    if name == "minus" { return .Some("−") }
+    if name == "lowast" { return .Some("∗") }
+    if name == "radic" { return .Some("√") }
+    if name == "prop" { return .Some("∝") }
+    if name == "infin" { return .Some("∞") }
+    if name == "ang" { return .Some("∠") }
+    if name == "and" { return .Some("∧") }
+    if name == "or" { return .Some("∨") }
+    if name == "cap" { return .Some("∩") }
+    if name == "cup" { return .Some("∪") }
+    if name == "int" { return .Some("∫") }
+    if name == "there4" { return .Some("∴") }
+    if name == "sim" { return .Some("∼") }
+    if name == "cong" { return .Some("≅") }
+    if name == "asymp" { return .Some("≈") }
+    if name == "ne" { return .Some("≠") }
+    if name == "equiv" { return .Some("≡") }
+    if name == "le" { return .Some("≤") }
+    if name == "ge" { return .Some("≥") }
+    if name == "sub" { return .Some("⊂") }
+    if name == "sup" { return .Some("⊃") }
+    if name == "nsub" { return .Some("⊄") }
+    if name == "sube" { return .Some("⊆") }
+    if name == "supe" { return .Some("⊇") }
+    if name == "oplus" { return .Some("⊕") }
+    if name == "otimes" { return .Some("⊗") }
+    if name == "perp" { return .Some("⊥") }
+    if name == "sdot" { return .Some("⋅") }
+    if name == "lceil" { return .Some("⌈") }
+    if name == "rceil" { return .Some("⌉") }
+    if name == "lfloor" { return .Some("⌊") }
+    if name == "rfloor" { return .Some("⌋") }
+    if name == "lang" { return .Some("⟨") }
+    if name == "rang" { return .Some("⟩") }
+    if name == "loz" { return .Some("◊") }
+    if name == "spades" { return .Some("♠") }
+    if name == "clubs" { return .Some("♣") }
+    if name == "hearts" { return .Some("♥") }
+    if name == "diams" { return .Some("♦") }
+    if name == "weierp" { return .Some("℘") }
+    if name == "image" { return .Some("ℑ") }
+    if name == "real" { return .Some("ℜ") }
+    if name == "alefsym" { return .Some("ℵ") }
+    if name == "mdash;" { return .Some("—") }
+    .None
+}
