@@ -29,11 +29,15 @@ enum PhoneRoute: Hashable {
 final class Navigator {
     var section: Section = .inbox
     var filter: InboxFilter = .all
+    #if os(iOS)
+    var bookFilter: BookFilter = .all
+    #endif
     /// The item open in the reader on the Mac, which the list highlights.
     var selection: String?
     /// The document open in Writing on the Mac, which the documents list highlights.
     var document: String?
     #if os(iOS)
+    var narrowing = InboxNarrowing()
     private var paths: [TabSlot: [PhoneRoute]] = [:]
     @ObservationIgnored let travel = PageTravel()
     @ObservationIgnored weak var sources: Sources?
@@ -72,9 +76,9 @@ final class Navigator {
     /// The Ask bar folds to a short pill while the page scrolls on and expands on a scroll back.
     var askFolded = false
     #endif
-    /// A passage to show once its item's reader opens: a citation the Ask bar was tapped on.
+    /// A passage to show once its item's reader opens: a citation tapped in Ask.
     var passage: (id: String, passage: Passage)?
-    /// The reader has put its bars away, so the Ask bar goes too.
+    /// The reader has put its bars away, so the tabs go too.
     var immersed: Bool {
         #if os(iOS)
         pagesOut.contains(activeTabSlot) && barsBySlot[activeTabSlot]?.hidden == true

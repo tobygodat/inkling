@@ -5,10 +5,9 @@ import UIKit
 struct TitleRow {
     let title: TitleView
     let shot: TitleShot
-    let picture: RowPictureView?
     let cell: UICollectionViewCell
     let grid: UICollectionView
-    /// The heights on the stage the list shows between before it fades above the prompt.
+    /// The heights on the stage the list shows between before it fades above the tabs.
     let shows: ClosedRange<CGFloat>
 }
 
@@ -24,9 +23,9 @@ struct TitlePlace {
     let top: CGFloat
 }
 
-/// One way between a row and its page: the title and the thumbnail that travel it, the rows that
-/// part for them and the page's text that waits until they have gone by. It all follows the one
-/// number, and `settle` leaves the row and the page as it found them.
+/// One way between a row and its page: the title that travels it, the rows that part for it and the
+/// page's text that waits until it has gone by. It all follows the one number, and `settle` leaves
+/// the row and the page as it found them.
 final class CarriedTitle {
     let row: TitleRow
     let flight: TitleFlight
@@ -37,7 +36,6 @@ final class CarriedTitle {
     private var place: TitlePlace?
     private var end: PageEnd?
     private var veil: Veil?
-    private var picture: PictureFlight?
     private var parted: [ObjectIdentifier: UICollectionReusableView] = [:]
     /// When the rows above, the row's own small print and the rows below have gone, and between
     /// which the page's text comes.
@@ -86,21 +84,8 @@ final class CarriedTitle {
         place.view?.lifted = true
         if let text = place.text {
             if veil == nil { veil = Veil(over: text, headline: place.headline) }
-            if picture == nil, started < 0.12 { carryPicture(to: text, from: started) }
         }
         time()
-    }
-
-    /// The thumbnail goes along if the same picture is on screen in the text.
-    private func carryPicture(to text: UITextView, from: CGFloat) {
-        guard let small = row.picture, let found = text.picture(at: small.path) else { return }
-        let bottom = text.foot(in: stage)
-        let top = place?.top ?? 0, frame = text.convert(found.frame, to: stage)
-        guard frame.maxY > top + 10, frame.minY < bottom - 20 else { return }
-        let flight = PictureFlight(row: small, text: text, frame: found.frame, image: found.image, shows: (row.shows, top...bottom), from: from)
-        flight.layer.zPosition = 1
-        stage.layer.addSublayer(flight.layer)
-        picture = flight
     }
 
     /// Times what fades by when the title gets to it.
@@ -122,7 +107,6 @@ final class CarriedTitle {
             let flying = place.headline == nil && place.view !== end.waiting && t < (returns ? 1 : 0.9)
             if end.flying != flying { end.flying = flying }
         }
-        picture?.move(to: t, in: stage)
         let whole = max(0.001, 1 - 2.3 * t)
         for view in row.grid.visibleCells + row.grid.indexPathsForVisibleSupplementaryElements(ofKind: UICollectionView.elementKindSectionHeader).compactMap({ row.grid.supplementaryView(forElementKind: UICollectionView.elementKindSectionHeader, at: $0) }) {
             parted[ObjectIdentifier(view)] = view
@@ -140,7 +124,6 @@ final class CarriedTitle {
         withoutActions {
             row.title.lifted = false
             place?.view?.lifted = false
-            picture?.land()
             for view in parted.values {
                 view.alpha = 1
                 view.transform = .identity
@@ -223,27 +206,6 @@ extension UITextView {
     /// The height on `stage` its page starts to fade at, above the tabs.
     func foot(in stage: UIView) -> CGFloat {
         stage.bounds.height - ((self as? ColumnTextView).map { $0.footerClearance + stage.safeAreaInsets.bottom } ?? 0)
-    }
-
-    /// The first picture in the text, if it is the file at `path`.
-    fileprivate func picture(at path: String) -> (frame: CGRect, image: UIImage?)? {
-        guard let manager = textLayoutManager else { return nil }
-        var found: (Int, Picture)?
-        textStorage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: min(textStorage.length, 40_000))) { value, range, stop in
-            guard let picture = (value as? FittedAttachment)?.picture else { return }
-            found = (range.location, picture)
-            stop.pointee = true
-        }
-        guard let (character, picture) = found, picture.url.standardizedFileURL.path == URL(filePath: path).standardizedFileURL.path,
-              let location = manager.location(manager.documentRange.location, offsetBy: character),
-              let fragment = manager.textLayoutFragment(for: location) else { return nil }
-        let frame = fragment.frameForTextAttachment(at: location)
-        guard frame.width > 0 else { return nil }
-        let origin = fragment.layoutFragmentFrame.origin, scale = max(1, traitCollection.displayScale)
-        // On whole pixels, where the text draws it.
-        return (CGRect(x: floor((frame.minX + origin.x + textContainerInset.left) * scale) / scale,
-                       y: floor((frame.minY + origin.y + textContainerInset.top) * scale) / scale,
-                       width: ceil(frame.width * scale) / scale, height: ceil(frame.height * scale) / scale), picture.image)
     }
 }
 

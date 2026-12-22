@@ -15,7 +15,7 @@ struct ReaderView: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let item: Item
-    /// The tab the reader was pushed in, which owns its paper, its bars and the Ask bar's place.
+    /// The tab the reader was pushed in, which owns its paper, its bars and what Ask is about.
     let slot: TabSlot
     @State private var model: ReaderModel?
     @State private var failed: String?
@@ -25,7 +25,6 @@ struct ReaderView: View {
     #if os(iOS)
     @AppStorage("inkling.readerControls") private var controls = ReaderControls.automatic
     @AppStorage("inkling.readerMargin") private var margin = ReaderMargin.standard
-    @AppStorage("inkling.compactReader") private var compactReader = true
     @State private var details = false
     @State private var screenWidth: CGFloat = ReaderView.initialPhoneWidth
     /// The cache, pictures and text all use the same available column width.
@@ -120,9 +119,7 @@ struct ReaderView: View {
         }
         .overlay(alignment: .top) { TopFade(ground: Color(palette.ground)) }
         #if os(iOS)
-        .overlay(alignment: .bottom) {
-            PhonePageFooter(place: compactReader ? nil : model.map(AskPlace.reading))
-        }
+        .overlay(alignment: .bottom) { PhonePageFooter() }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
             screenWidth = $0
             if $0 > 0 { Self.lastPhoneWidth = $0 }
@@ -167,7 +164,7 @@ struct ReaderView: View {
         .toolbar {
             #if os(iOS)
             // The push starts before a cold page finishes parsing. Keep the toolbar
-            // at its final width from the first frame, including the second button.
+            // at its final width from the first frame.
             ToolbarItem(placement: .principal) {
                 Place(item: item, model: model, palette: chrome?.palette ?? palette) { details = true }
             }
@@ -176,32 +173,9 @@ struct ReaderView: View {
                 ToolbarItem(placement: .topBarLeading) { contentsButton.disabled(model == nil) }
             }
             ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 0) {
-                    appearanceButton
-                    if compactReader {
-                        Button {
-                            guard let model else { return }
-                            claimAsk(model)
-                            shelf.asker.openComposer()
-                        } label: {
-                            Image(systemName: "text.bubble")
-                                .foregroundStyle(Color((chrome?.palette ?? palette).ask))
-                                .frame(width: 44, height: 44).contentShape(.rect)
-                        }
-                        .disabled(model == nil)
-                        .accessibilityLabel("Ask about \(item.title)")
-                        .accessibilityIdentifier("reader-ask")
-                    } else {
-                        Button { details = true } label: {
-                            Image(systemName: "highlighter").frame(width: 44, height: 44).contentShape(.rect)
-                        }
-                        .disabled(model == nil)
-                        .accessibilityLabel("Highlights")
-                        .accessibilityIdentifier("highlights")
-                    }
-                }
-                .buttonStyle(InklingPressStyle())
-                .foregroundStyle(Color((chrome?.palette ?? palette).ink))
+                appearanceButton
+                    .buttonStyle(InklingPressStyle())
+                    .foregroundStyle(Color((chrome?.palette ?? palette).ink))
             }
             #else
             if let model {
@@ -408,7 +382,7 @@ struct ReaderView: View {
         #if os(iOS)
         // While a new layout is prepared, leave the visible text on its old measure.
         ReaderText(model: model, palette: palette, column: min(column, measure?.width ?? width),
-                   isActive: isActive, controls: controls, compactReader: compactReader)
+                   isActive: isActive, controls: controls)
         #else
         ReaderText(model: model, palette: palette, column: column)
         #endif
@@ -673,7 +647,7 @@ struct ReaderView: View {
         }
     }
 
-    /// Gives the Ask bar this reader's place, on iPhone only while its tab is the one showing.
+    /// Makes this reader what Ask is about, on iPhone only while its tab is the one showing.
     private func claimAsk(_ reader: ReaderModel) {
         #if os(iOS)
         guard navigator.isActiveSlot(slot), navigator.isTopReader(item.id, in: slot) else { return }

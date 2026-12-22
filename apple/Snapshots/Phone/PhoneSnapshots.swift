@@ -1,7 +1,7 @@
 import InklingCore
 import XCTest
 
-/// The iPhone app on the Simulator: every tab in Light and Dark, swiping to archive, the Ask bar
+/// The iPhone app on the Simulator: every tab in Light and Dark, swiping to archive, Ask
 /// answering with a citation and keeping its conversation across tabs, and a highlight made in the
 /// reader that is still there after the app is launched again. Each screenshot is an attachment
 /// that apple/snap.sh exports.
@@ -37,11 +37,13 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             let app = launch(data: dir, demo: true)
             let tabs = app.otherElements["tab-bar"]
             XCTAssertTrue(tabs.waitForExistence(timeout: 5), "the custom tab bar exists")
-            XCTAssertEqual(tabs.buttons.count, 4, "four tabs")
+            XCTAssertEqual(tabs.buttons.count, 5, "four tabs and Ask")
             for tab in ["Inbox", "Library", "Writing", "Appearance"] {
                 XCTAssertTrue(tabs.buttons[tab].exists, "\(tab) is a tab")
             }
-            XCTAssertTrue(app.buttons["ask-bar"].waitForExistence(timeout: 5), "the Ask bar sits above the tabs")
+            let ask = app.buttons["ask"]
+            XCTAssertEqual(ask.frame.midX, app.frame.midX, accuracy: 1, "Ask is in the middle of the tabs")
+            XCTAssertGreaterThanOrEqual(ask.frame.width, touchTarget)
             toTop(app)
             let inboxBar = app.navigationBars["Inbox"]
             XCTAssertTrue(inboxBar.waitForExistence(timeout: 5), "Inbox navigation bar exists")
@@ -52,7 +54,6 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             XCTAssertLessThanOrEqual(row(app, "Walking").frame.minY - inboxBar.frame.maxY, 68,
                                      "only the filter row separates the header from the first article")
             let tabFrame = tabs.buttons["Inbox"].frame
-            XCTAssertEqual(app.buttons["ask-bar"].frame.maxY, tabFrame.minY, accuracy: 2, "Ask sits directly above the tabs")
             shoot("\(name)-inbox")
 
             row(app, "Walking").tap()
@@ -80,27 +81,15 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             showChrome(app)
             app.navigationBars.buttons.element(boundBy: 0).tap()
             XCTAssertTrue(row(app, "An Apology for Idlers").waitForExistence(timeout: 5))
-            XCTAssertEqual(app.buttons["ask-bar"].label, "Ask")
-            XCTAssertEqual(app.buttons["ask-bar"].frame.maxY, tabFrame.minY, accuracy: 2)
+            XCTAssertEqual(ask.label, "Ask")
 
             row(app, "An Apology for Idlers").tap()
             let reader = app.textViews["reader"]
             XCTAssertTrue(reader.waitForExistence(timeout: 10))
             sleep(1)
-            // An interrupted test can leave the simulator in full-toolbar mode.
-            if app.buttons["highlights"].exists && app.buttons["ask-bar"].exists {
-                app.buttons["appearance"].tap()
-                XCTAssertTrue(app.buttons["reader-margin"].waitForExistence(timeout: 5))
-                toggleCompactToolbar(app, enabled: true)
-                backgroundAndQuit(app)
-                app.launch()
-                row(app, "An Apology for Idlers").tap()
-                XCTAssertTrue(reader.waitForExistence(timeout: 10))
-            }
             XCTAssertEqual(tabs.buttons["Inbox"].frame.midX, tabFrame.midX, accuracy: 1, "opening a page keeps every tab under the same thumb")
             XCTAssertEqual(tabs.buttons["Inbox"].frame.midY, tabFrame.midY, accuracy: 1)
-            XCTAssertTrue(app.buttons["reader-ask"].isHittable)
-            XCTAssertFalse(app.buttons["ask-bar"].exists, "compact reading gives the prompt row back to the page")
+            XCTAssertEqual(ask.label, "Ask about An Apology for Idlers")
             shoot("\(name)-reader")
 
             highlight(app, in: reader)
@@ -187,7 +176,6 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             app.buttons["profile-appearance"].tap()
             let density = app.otherElements["list-density"]
             XCTAssertTrue(density.waitForExistence(timeout: 5), "Profile's Appearance holds the Compact / Comfortable density setting")
-            XCTAssertFalse(app.buttons["ask-bar"].isHittable)
             density.buttons["Comfortable"].tap()
             app.navigationBars.buttons.element(boundBy: 0).tap()
             tapTab(app, "Inbox")
@@ -202,7 +190,6 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             app.buttons["Wide"].tap()
             sleep(1)
             shoot("\(name)-reading-settings")
-            toggleCompactToolbar(app, enabled: false)
             app.navigationBars.buttons.element(boundBy: 0).tap()
             app.buttons["profile-archive"].tap()
             XCTAssertTrue(row(app, "Self-Reliance").waitForExistence(timeout: 5), "what was archived is in the Archive, in Profile")
@@ -218,10 +205,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             let again = launch(data: dir, demo: false)
             row(again, "An Apology for Idlers").tap()
             XCTAssertTrue(again.textViews["reader"].waitForExistence(timeout: 10))
-            XCTAssertTrue(again.buttons["ask-bar"].waitForExistence(timeout: 5), "the full toolbar choice survives relaunch")
-            XCTAssertTrue(again.buttons["highlights"].isHittable)
             XCTAssertFalse(again.buttons["listen"].exists)
-            shoot("\(name)-reader-full")
             XCTAssertEqual(highlights(again), 1, "the highlight is kept through a relaunch")
             showChrome(again)
             again.buttons["appearance"].tap()
@@ -231,9 +215,11 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             XCTAssertEqual(margin.value as? String, "Wide", "Profile and the reader share the saved margin")
             margin.tap()
             again.buttons["Standard"].tap()
-            toggleCompactToolbar(again, enabled: true)
             shoot("\(name)-reader-options")
             if name == "dark" {
+                // The last setting is past the sheet's first height.
+                let start = margin.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -280)))
                 for paper in ["dusk", "night"] {
                     let tone = again.buttons["tone-\(paper)"]
                     tone.tap()
@@ -243,20 +229,13 @@ nonisolated final class PhoneSnapshots: XCTestCase {
                 }
                 again.buttons["tone-sepia"].tap()
             }
-            backgroundAndQuit(again)
-
-            let compact = launch(data: dir, demo: false)
-            row(compact, "An Apology for Idlers").tap()
-            XCTAssertTrue(compact.buttons["reader-ask"].wait(for: \.isHittable, toEqual: true, timeout: 10),
-                          "The compact toolbar choice in the reader survives a relaunch")
-            XCTAssertFalse(compact.buttons["ask-bar"].exists)
-            compact.terminate()
+            again.terminate()
         }
     }
 
     /// Ask in a book: reading shortcuts are immediately available, a named book is answered with
     /// a citation that opens its passage, and the conversation is still there in another tab.
-    @MainActor func testAskBarAnswersWithACitationAcrossTabs() throws {
+    @MainActor func testAskAnswersWithACitationAcrossTabs() throws {
         guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
         for name in appearances {
             appearance = name
@@ -265,7 +244,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             row(app, "Walden").tap()
             XCTAssertTrue(app.textViews["reader"].waitForExistence(timeout: 10))
             sleep(1)
-            let ask = app.buttons["reader-ask"]
+            let ask = app.buttons["ask"]
             XCTAssertEqual(ask.label, "Ask about Walden", "Ask knows what is on screen")
             ask.tap()
             let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
@@ -308,8 +287,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
 
             tapTab(app, "Inbox")
             sleep(1)
-            XCTAssertEqual(app.buttons["ask-bar"].label, "Ask", "in the Inbox the bar asks about nothing in particular")
-            app.buttons["ask-bar"].tap()
+            XCTAssertEqual(ask.label, "Ask", "in the Inbox it asks about nothing in particular")
+            ask.tap()
             XCTAssertTrue(app.buttons["citation-1"].waitForExistence(timeout: 5), "the conversation survives a tab switch")
             app.terminate()
         }
@@ -359,7 +338,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         let tap = reader.coordinate(withNormalizedOffset: CGVector(dx: 0.04, dy: 0.5))
         tap.tap()
         sleep(1)
-        XCTAssertFalse(app.buttons["reader-ask"].isHittable, "Tap only still lets a tap hide the bars")
+        XCTAssertFalse(app.buttons["ask"].isHittable, "Tap only still lets a tap hide the bars")
         tap.tap()
         sleep(1)
         tapTab(app, "Appearance")
@@ -415,7 +394,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
                 // while a summary should cite the new chapter.
                 for (action, question, chapter) in [("recap", "Recap what I’ve read so far.", "Where I Lived"),
                                                     ("summarize", "Summarize this chapter.", "Economy")] {
-                    app.buttons["reader-ask"].tap()
+                    app.buttons["ask"].tap()
                     let shortcut = app.buttons["suggest-\(action)"]
                     XCTAssertTrue(shortcut.waitForExistence(timeout: 5))
                     shortcut.tap()
@@ -502,7 +481,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         sleep(1)
         showChrome(app)
         let library = app.otherElements["tab-bar"].buttons["Library"]
-        let tools = app.buttons["reader-ask"]
+        let tools = app.buttons["ask"]
         for book in ["Walden", "Pride"] {
             library.press(forDuration: 1)
             let choice = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", book)).firstMatch
@@ -510,12 +489,11 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             choice.tap()
             XCTAssertTrue(tools.waitForExistence(timeout: 15))
             sleep(1)
-            XCTAssertFalse(app.buttons["ask-bar"].exists, "replacing a book keeps the compact toolbar")
             XCTAssertTrue(tools.label.hasPrefix("Ask about \(book)"))
         }
         library.tap()
         XCTAssertTrue(row(app, "Walden").waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["ask-bar"].waitForExistence(timeout: 5), "returning to Library restores the prompt row")
+        XCTAssertTrue(tools.wait(for: \.label, toEqual: "Ask", timeout: 5), "back in Library, Ask is about nothing in particular")
         app.terminate()
     }
 
@@ -606,7 +584,6 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         sleep(1)
         XCTAssertTrue(passage.isHittable)
         shoot("light-highlight-search")
-        XCTAssertFalse(app.buttons["ask-bar"].exists, "search keeps its space when results disappear and return")
         XCTAssertFalse(app.otherElements["tab-bar"].exists)
         passage.press(forDuration: 1)
         XCTAssertTrue(app.buttons["Copy Quote"].waitForExistence(timeout: 5))
@@ -677,9 +654,9 @@ nonisolated final class PhoneSnapshots: XCTestCase {
 
             // Ask Fix grammar (INKLING_FAKE_AI=1) and review inline.
             XCTAssertFalse(app.buttons["fix-grammar"].exists || app.buttons["ask-send"].exists, "the page has no chips or field of its own")
-            app.buttons["ask-add"].tap()
+            app.buttons["ask"].tap()
             let fix = app.buttons["suggest-fixGrammar"]
-            XCTAssertTrue(fix.waitForExistence(timeout: 5), "in Writing, + suggests Fix grammar")
+            XCTAssertTrue(fix.waitForExistence(timeout: 5), "in Writing, Ask offers Fix grammar")
             fix.tap()
             let useButton = app.buttons["review-use"]
             XCTAssertTrue(useButton.waitForExistence(timeout: 15), "inline review opens with Use/Keep controls")
@@ -1342,7 +1319,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             again.buttons["Off"].tap()
             kept.tap()
             XCTAssertTrue(again.textViews["reader"].waitForExistence(timeout: 10))
-            XCTAssertEqual(again.buttons["reader-ask"].label, "Ask about \(title)")
+            XCTAssertEqual(again.buttons["ask"].label, "Ask about \(title)")
             again.terminate()
         }
     }
@@ -1378,13 +1355,13 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         XCTAssertTrue(app.textViews["reader"].waitForExistence(timeout: 10))
         sleep(1)
         shoot("light-large-reader")
-        for id in ["place", "appearance", "reader-ask"] {
+        for id in ["place", "appearance", "ask"] {
             let button = app.buttons[id]
             XCTAssertTrue(button.isHittable)
             XCTAssertGreaterThanOrEqual(button.frame.width, touchTarget)
             XCTAssertGreaterThanOrEqual(button.frame.height, touchTarget)
         }
-        app.buttons["reader-ask"].tap()
+        app.buttons["ask"].tap()
         XCTAssertTrue(app.buttons["suggest-summarize"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["suggest-recap"].isHittable)
         XCTAssertTrue(app.buttons["ask-close"].isHittable)
@@ -1475,7 +1452,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         sleep(1)
         showChrome(app)
         for (action, question) in [("recap", "Recap what I’ve read so far."), ("summarize", "Summarize this article.")] {
-            app.buttons["reader-ask"].tap()
+            app.buttons["ask"].tap()
             let button = app.buttons["suggest-\(action)"]
             XCTAssertTrue(button.waitForExistence(timeout: 5))
             XCTAssertFalse(app.keyboards.firstMatch.exists, "Reading shortcuts leave the page visible until someone taps the field")
@@ -1517,7 +1494,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         XCTAssertLessThanOrEqual(mismatch(before, inkRows()), 2, "cancelling keeps the reading position")
         tapTab(app, "Writing")
         XCTAssertTrue(app.buttons["doc-On Keeping a Quiet Desk"].waitForExistence(timeout: 5))
-        XCTAssertEqual(app.buttons["ask-bar"].label, "Ask", "the article's prompt stays with its page")
+        XCTAssertEqual(app.buttons["ask"].label, "Ask", "what Ask is about stays with its page")
         tapTab(app, "Inbox")
         // Sample immediately (0 ms) right after the tap returns, then at 60 ms, 180 ms, and 350 ms:
         // no frame may flash, flitter, or reload.
@@ -1537,7 +1514,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
                 "returning to Reading stays steady at \(offsetMs) ms without flitter or reload"
             )
         }
-        XCTAssertEqual(app.buttons["reader-ask"].label, "Ask about An Apology for Idlers", "Ask restores the open article's context on tab return")
+        XCTAssertEqual(app.buttons["ask"].label, "Ask about An Apology for Idlers", "Ask restores the open article's context on tab return")
         tapTab(app, "Inbox")
         let search = app.navigationBars["Inbox"].buttons["Search"]
         XCTAssertTrue(search.waitForExistence(timeout: 5))
@@ -1550,7 +1527,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         XCTAssertTrue(tabs.buttons["Inbox"].isHittable)
         for tab in ["Writing", "Library"] {
             tapTab(app, tab)
-            XCTAssertTrue(app.buttons["ask-bar"].wait(for: \.isHittable, toEqual: true, timeout: 3), "\(tab) keeps its prompt")
+            XCTAssertTrue(app.buttons["ask"].wait(for: \.isHittable, toEqual: true, timeout: 3), "\(tab) keeps Ask")
             XCTAssertTrue(tabs.buttons[tab].isHittable, "a search open in one tab leaves the others their bar")
         }
         tapTab(app, "Inbox")
@@ -1604,7 +1581,6 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             XCTAssertLessThan(heading.frame.maxX, app.frame.width)
             if title == "Appearance" {
                 XCTAssertTrue(app.otherElements["list-density"].waitForExistence(timeout: 5))
-                XCTAssertFalse(app.buttons["ask-bar"].isHittable)
             }
             openProfile(app)
             let photo = app.buttons["profile-photo"]
@@ -1632,7 +1608,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         pin.tap()
         let pinnedTab = app.otherElements["tab-bar"].buttons["Highlights"]
         XCTAssertTrue(pinnedTab.waitForExistence(timeout: 5), "pinned Highlights icon appears in the tab bar")
-        XCTAssertEqual(app.otherElements["tab-bar"].buttons.count, 5, "tab bar now holds 4 core tabs + 1 pinned shortcut")
+        XCTAssertEqual(app.otherElements["tab-bar"].buttons.count, 6, "four tabs, a pinned one and Ask")
         pinnedTab.tap()
         XCTAssertTrue(app.navigationBars["Highlights"].waitForExistence(timeout: 5), "tapping the pinned icon opens Highlights directly")
         shoot("dark-pinned-tab")
@@ -1697,7 +1673,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         let again = launch(data: "\(base)/pin-tab", demo: false)
         let tabs = again.otherElements["tab-bar"]
         XCTAssertTrue(tabs.waitForExistence(timeout: 5))
-        XCTAssertEqual(tabs.buttons.count, 6)
+        XCTAssertEqual(tabs.buttons.count, 7)
         for title in ["Inbox", "Library", "Writing", "Appearance", "Highlights", "Archive"] {
             let tab = tabs.buttons[title]
             XCTAssertTrue(tab.isHittable)
@@ -2172,23 +2148,6 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         app.terminate()
     }
 
-    @MainActor private func toggleCompactToolbar(_ app: XCUIApplication, enabled: Bool) {
-        let toggle = app.switches["compact-reader"].firstMatch
-        // In Profile the options scroll. In the reader the same gesture first
-        // expands the sheet. A 44 pt menu row is too short for a swipe on it.
-        for _ in 0..<2 where !toggle.isHittable {
-            let start = app.buttons["reader-margin"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -280)),
-                        withVelocity: .fast, thenHoldForDuration: 0)
-            _ = toggle.wait(for: \.isHittable, toEqual: true, timeout: 2)
-        }
-        if !toggle.isHittable { shoot("\(appearance)-toolbar-unreachable") }
-        XCTAssertTrue(toggle.isHittable, "Compact toolbar is reachable from the reader and Profile")
-        XCTAssertEqual(toggle.value as? String, enabled ? "0" : "1")
-        toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
-        XCTAssertEqual(toggle.value as? String, enabled ? "1" : "0")
-    }
-
     /// Brings the reader's bars back with a tap if reading put them away.
     @MainActor private func showChrome(_ app: XCUIApplication) {
         guard !app.buttons["appearance"].isHittable else { return }
@@ -2272,7 +2231,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         return tallest
     }
 
-    @MainActor func launch(data: String, demo: Bool, sharing: Bool = false, largeType: Bool = false, pace: Double? = nil) -> XCUIApplication {
+    @MainActor func launch(data: String, demo: Bool, sharing: Bool = false, largeType: Bool = false, pace: Double? = nil, finishing: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         if largeType { app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityM"] }
         app.launchEnvironment = [
@@ -2282,6 +2241,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             "INKLING_APPEARANCE": appearance,
         ]
         if sharing { app.launchEnvironment["INKLING_TEST_SHARE"] = "1" }
+        if finishing { app.launchEnvironment["INKLING_FINISH_ARTICLES"] = "1" }
         if let pace { app.launchEnvironment["INKLING_PAGE_PACE"] = "\(pace)" }
         if demo {
             app.launchEnvironment["INKLING_DEMO"] = environment["INKLING_DEMO"]
@@ -2330,7 +2290,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         sleep(1)
     }
 
-    /// The same progress sheet opens from compact and full reading controls.
+    /// How many passages the progress sheet has.
     @MainActor private func highlights(_ app: XCUIApplication) -> Int {
         sleep(1)
         showChrome(app)

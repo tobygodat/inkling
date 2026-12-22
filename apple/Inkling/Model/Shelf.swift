@@ -25,7 +25,7 @@ final class Shelf {
     let looks: Looks
     let ai: AiEngine
     let account: Account
-    /// The Ask bar and its one conversation.
+    /// Ask and its one conversation.
     let asker: Asker
     /// Fetches saved pages and their pictures.
     let session: URLSession
@@ -54,7 +54,7 @@ final class Shelf {
     @ObservationIgnored private var latestHighlightsRefresh: UInt64 = 0
     /// Refreshes still reading, while which one item's highlights are read from its file.
     @ObservationIgnored private var highlightsRefreshing = 0
-    /// Cached AI provider so AskBar's Composer makes zero FFI calls per keystroke.
+    /// Cached so Ask's composer makes no FFI calls per keystroke.
     private(set) var currentProvider: AiProvider
     /// In-memory LRU cache of opened books and rendered text so re-opening recent items is instant.
     @ObservationIgnored let readerCache = ReaderCache()
@@ -105,6 +105,7 @@ final class Shelf {
     /// The document removed last, held until the next action for Undo. Its text is read on the
     /// write queue just before the removal, so it holds every save queued before it.
     private var deletedDoc: (info: DocInfo, text: DeletedText)?
+    @ObservationIgnored var finishingArticles = false
     /// A failure to show the reader or writer, in Rust's own words.
     var failure: String?
     @ObservationIgnored private var places: [String: (chapter: Int, fraction: Double)] = [:]
@@ -202,14 +203,6 @@ final class Shelf {
                     shelf.reloadDocuments()
                 }
             }
-            #if os(iOS)
-            // One explicitly requested development run. Normal launches never
-            // revisit the websites behind a library in the background.
-            if environment["INKLING_RESTORE_ARTICLES"] == "1",
-               Bundle.main.bundleIdentifier == "com.tobygodat.inkling.dev" {
-                Task { await shelf.restoreMissingArtwork() }
-            }
-            #endif
             return shelf
         } catch {
             fatalError("The library in \(folder.path) couldn’t be opened: \(error)")
@@ -233,15 +226,17 @@ final class Shelf {
         currentProvider = provider
     }
 
-    func inbox(_ filter: InboxFilter) -> [Item] {
-        switch filter {
-        case .all: inbox
+    /// What `filter` shows of the Inbox, or of `some` of it.
+    func inbox(_ filter: InboxFilter, of some: [Item]? = nil) -> [Item] {
+        let items = some ?? inbox
+        return switch filter {
+        case .all: items
         #if os(iOS)
-        case .inProgress: inbox.filter(\.inProgress)
+        case .inProgress: items.filter(\.inProgress)
         #endif
-        case .saved: inbox.filter { channel(of: $0) == nil }
-        case .newsletters: inbox.filter { channel(of: $0) == .newsletter }
-        case .feeds: inbox.filter { channel(of: $0) == .feed }
+        case .saved: items.filter { channel(of: $0) == nil }
+        case .newsletters: items.filter { channel(of: $0) == .newsletter }
+        case .feeds: items.filter { channel(of: $0) == .feed }
         }
     }
 
@@ -369,7 +364,7 @@ final class Shelf {
     }
 
     private func warmThumbnails() {
-        Thumbnails.warm(items.flatMap { [$0.picture, $0.cover, $0.icon].compactMap(\.self) })
+        Thumbnails.warm(items.flatMap { [$0.cover, $0.icon].compactMap(\.self) })
     }
 
     private func indexDocs() {

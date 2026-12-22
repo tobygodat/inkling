@@ -1,9 +1,9 @@
 import XCTest
 
 /// How smoothly the iPhone app moves, journey by journey: hitches, frame rate and the app's CPU
-/// while the reader scrolls a long book and an article with pictures, the lists scroll, a row
-/// swipes, screens push and pop, sheets open and close, the reader's own gestures run, tabs switch
-/// to and from an open book, and paper tones wash across the page.
+/// while the reader scrolls a long book and an article with pictures, the lists scroll and slide, a
+/// row swipes, screens push and pop, sheets open and close, the reader's own gestures run, tabs
+/// switch to and from an open book, and paper tones wash across the page.
 /// XCTest's hitch metrics report nothing on the Simulator, so the hitches come from the app's
 /// `FrameProbe`. `apple/motion.sh` runs it in Release and prints the numbers; `apple/snap.sh`
 /// skips it.
@@ -74,6 +74,26 @@ nonisolated final class MotionMetrics: XCTestCase {
         }
     }
 
+    /// A long Inbox slides over to another list and back, by a tap on its word and under a finger.
+    @MainActor func testListsSlide() throws {
+        launch().terminate()
+        try fillInbox()
+        let app = launch()
+        XCTAssertTrue(row(app, "Walking").waitForExistence(timeout: 10))
+        let all = spot(app, app.buttons["inbox-filter-all"]), saved = spot(app, app.buttons["inbox-filter-saved"])
+        measure(metrics: metrics(app), options: options) {
+            // As long as a finger's tap, which gives the list its time to draw.
+            saved.press(forDuration: 0.08)
+            settle()
+            all.press(forDuration: 0.08)
+            settle()
+            all.press(forDuration: 0.05, thenDragTo: saved, withVelocity: .slow, thenHoldForDuration: 0)
+            settle()
+            saved.press(forDuration: 0.05, thenDragTo: all, withVelocity: .slow, thenHoldForDuration: 0)
+            settle()
+        }
+    }
+
     @MainActor func testRowSwipes() throws {
         let app = launch()
         let item = row(app, "Walking")
@@ -118,7 +138,7 @@ nonisolated final class MotionMetrics: XCTestCase {
         let place = app.buttons["place"]
         let before = place.label
         let details = spot(app, place)
-        let ask = spot(app, app.buttons["reader-ask"])
+        let ask = spot(app, app.buttons["ask"])
         details.tap()
         let closeDetails = app.buttons["close-reading-details"]
         XCTAssertTrue(closeDetails.waitForExistence(timeout: 5))
@@ -211,7 +231,7 @@ nonisolated final class MotionMetrics: XCTestCase {
         }
         XCTAssertTrue(app.buttons["appearance"].exists, "returning to Library kept the open reader mounted")
         XCTAssertEqual(place.label, placeBefore, "the open reader stayed at its exact place without remounting")
-        XCTAssertTrue(app.buttons["reader-ask"].label.hasPrefix("Ask about Pride"), "Ask kept the open book's context: \(app.buttons["reader-ask"].label)")
+        XCTAssertTrue(app.buttons["ask"].label.hasPrefix("Ask about Pride"), "Ask kept the open book's context: \(app.buttons["ask"].label)")
         assertOpened("Pride")
     }
 
@@ -331,6 +351,19 @@ nonisolated final class MotionMetrics: XCTestCase {
         XCTAssertTrue(app.buttons["appearance"].waitForExistence(timeout: 20))
         sleep(2)
         return app.frame
+    }
+
+    /// Lists every demo article ten times over.
+    private func fillInbox() throws {
+        let file = URL(filePath: "\(data ?? "")/library/library.json")
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        let items = try XCTUnwrap(json["books"] as? [[String: Any]])
+        json["books"] = items + (1..<10).flatMap { copy in
+            items.filter { $0["format"] as? String == "Article" }.map { item in
+                item.merging(["id": "\(item["id"] as? String ?? "")\(copy)"]) { $1 }
+            }
+        }
+        try JSONSerialization.data(withJSONObject: json).write(to: file)
     }
 
     /// Confirms the long book actually opened and wrote its `opened` timestamp to `library.json`.

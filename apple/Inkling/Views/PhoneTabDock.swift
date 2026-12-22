@@ -3,44 +3,23 @@ import InklingCore
 import SwiftUI
 import UIKit
 
-/// The prompt and paper travel with each page.
+/// The paper under the tabs travels with each page.
 /// A push, pop or cancelled swipe leaves the tabs at the same screen coordinates.
 struct PhonePageFooter: View {
     @Environment(\.palette) private var palette
-    @Environment(Shelf.self) private var shelf
     @Environment(Navigator.self) private var navigator
     @Environment(\.phoneSlot) private var slot
-    let place: AskPlace?
-    /// On a page, which can put it away. A list's stays put under the page over it.
+    /// On a page, which can put it away. A list's stays put under the page over it, and only gives
+    /// its place to the list's own search.
     var folds = true
 
-    private var isSearchPage: Bool {
-        if case .screen = place { return navigator.isSearchOpen(in: slot) }
-        return false
-    }
-
     var body: some View {
-        if !isSearchPage {
-            VStack(spacing: 0) {
-                if let place {
-                    AskBar(place: place)
-                        .padding(.horizontal, Space.row)
-                        .frame(maxWidth: 480)
-                        // The composer draws the prompt while it has it.
-                        .opacity(shelf.asker.raised ? 0 : 1)
-                        // On its way back down it still answers a tap where it will land.
-                        .background {
-                            Color.clear
-                                .contentShape(Rectangle())
-                                .onTapGesture { shelf.asker.openComposer() }
-                                .accessibilityHidden(true)
-                        }
-                }
-                Color.clear.frame(height: PhoneTabDock.tabClearance)
-            }
-            .frame(maxWidth: .infinity)
-            .background { FooterPaper(ground: Color(palette.ground)) }
-            .modifier(FooterVisibility(folds: folds))
+        if folds || !navigator.isSearchOpen(in: slot) {
+            Color.clear
+                .frame(height: PhoneTabDock.tabClearance)
+                .frame(maxWidth: .infinity)
+                .background { FooterPaper(ground: Color(palette.ground)) }
+                .modifier(FooterVisibility(folds: folds))
         }
     }
 }
@@ -71,7 +50,7 @@ struct FooterFade: View {
     }
 }
 
-/// Mask the prompt before revealing the drag title. One progress value keeps
+/// Mask the page before revealing the drag title. One progress value keeps
 /// the words apart even when a quick reversal interrupts the fade.
 private struct DragTitleFade: Animatable, ViewModifier {
     var progress: Double
@@ -84,7 +63,7 @@ private struct DragTitleFade: Animatable, ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        // An invisible title can still surface over Ask in the accessibility tree.
+        // An invisible title can still surface over the page in the accessibility tree.
         if progress > 0 {
             let cover = min(1, 2 * progress)
             content
@@ -102,22 +81,19 @@ private struct DragTitleFade: Animatable, ViewModifier {
     }
 }
 
-/// Reading, a review or typing puts the page's own prompt away. Ask rises over it instead, so the
-/// prompt is already there when Ask goes back down.
+/// Reading, a review or typing puts the page's own foot away.
 private struct FooterVisibility: ViewModifier {
-    @Environment(Shelf.self) private var shelf
     @Environment(Navigator.self) private var navigator
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let folds: Bool
 
     func body(content: Content) -> some View {
         let shown = !folds || (!navigator.immersed && !navigator.reviewing && !navigator.editingText)
-        let live = shown && !shelf.asker.composing
         content
             // The bar unfolds or the keyboard goes first, so this never crosses text on its way back.
             .animation(InklingMotion.reduced.delay(shown && !reduceMotion ? 0.15 : 0)) { $0.opacity(shown ? 1 : 0) }
-            .allowsHitTesting(live)
-            .accessibilityHidden(!live)
+            .allowsHitTesting(shown)
+            .accessibilityHidden(true)
     }
 }
 
@@ -145,10 +121,10 @@ struct PhoneTabDock: View {
     private static let tabHeight: CGFloat = 56
     private static let bottomPadding: CGFloat = 4
     static let tabClearance = tabHeight + bottomPadding
-    static let reservedHeight = AskBar.height + tabClearance
-    static func readingClearance(compact: Bool) -> CGFloat {
-        (compact ? tabClearance : reservedHeight) + FooterFade.height
-    }
+    /// What a page's last line stays clear of.
+    static let readingClearance = tabClearance + FooterFade.height
+    /// How tall the name of the tab under a sliding finger is.
+    private static let titleHeight: CGFloat = 48
 
     private var effectivePalette: Palette { preview ? palette : (navigator.activePalette ?? palette) }
     private var active: TabSlot {
@@ -219,7 +195,7 @@ struct PhoneTabDock: View {
     private var previewBar: some View {
         VStack(spacing: 0) {
             // Where the name of the tab under the finger comes up.
-            Color.clear.frame(height: AskBar.height)
+            Color.clear.frame(height: Self.titleHeight)
             tabs.background(alignment: .top) { line(asking: false).frame(height: TabLine.height) }
         }
     }
@@ -246,13 +222,15 @@ struct PhoneTabDock: View {
         // Keep the still scroll view as the UIKit host for long-press context menus.
         return GeometryReader { geometry in
             let width = geometry.size.width
-            let cell = width / CGFloat(slots.count)
+            let row = TabRow(width: width, count: slots.count)
+            let button = { (index: Int) in
+                slotButton(for: slots[index], width: row.cell(index), proximity: scrub.proximity(to: index, in: row))
+            }
             ScrollView(.horizontal) {
                 HStack(spacing: 0) {
-                    ForEach(Array(slots.enumerated()), id: \.element.id) { index, slot in
-                        let lift = scrub.proximity(to: index, count: slots.count, cell: cell)
-                        slotButton(for: slot, width: cell, proximity: lift)
-                    }
+                    ForEach(slots.prefix(row.before)) { button(slots.firstIndex(of: $0) ?? 0) }
+                    ask
+                    ForEach(slots.dropFirst(row.before)) { button(slots.firstIndex(of: $0) ?? 0) }
                 }
                 .frame(width: width)
                 .accessibilityElement(children: .contain)
@@ -265,9 +243,9 @@ struct PhoneTabDock: View {
             .scrollDisabled(true)
             .scrollClipDisabled()
             .scrollIndicators(.hidden)
-            .simultaneousGesture(scrubGesture(slots: slots, width: width))
+            .simultaneousGesture(scrubGesture(slots: slots, row: row))
             .overlay(alignment: .top) {
-                dragTitle(slots: slots, width: width, cell: cell)
+                dragTitle(slots: slots, row: row)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
@@ -277,9 +255,9 @@ struct PhoneTabDock: View {
     }
 
     /// The name of the tab under a sliding finger, centred on its slot and inset at either edge.
-    private func dragTitle(slots: [TabSlot], width: CGFloat, cell: CGFloat) -> some View {
-        let index = slots.firstIndex(of: highlightedSlot) ?? 0
-        let center = (CGFloat(index) + 0.5) * cell
+    private func dragTitle(slots: [TabSlot], row: TabRow) -> some View {
+        let width = row.width
+        let center = row.middle(slots.firstIndex(of: highlightedSlot) ?? 0)
         let direction: CGFloat = layoutDirection == .rightToLeft ? -1 : 1
         return Color.clear
             .frame(width: width, height: 0)
@@ -296,18 +274,18 @@ struct PhoneTabDock: View {
                         return title.offset(x: direction * leading)
                     }
                     .animation(nil, value: highlightedSlot)
-                    .frame(width: width, height: AskBar.height, alignment: .leading)
+                    .frame(width: width, height: Self.titleHeight, alignment: .leading)
                     .modifier(DragTitleFade(progress: scrubbing ? 1 : 0,
                                             ground: Color(effectivePalette.ground), preview: preview))
                     .animation(InklingMotion.touch, value: scrubbing)
             }
     }
 
-    private func scrubGesture(slots: [TabSlot], width: CGFloat) -> some Gesture {
+    private func scrubGesture(slots: [TabSlot], row: TabRow) -> some Gesture {
         func track(_ value: DragGesture.Value) {
             let previous = scrub.slot ?? active
             scrub.update(translation: value.translation, location: value.location.x,
-                         width: width, rtl: layoutDirection == .rightToLeft, slots: slots)
+                         row: row, rtl: layoutDirection == .rightToLeft, slots: slots)
             // Include a last crossing reported only on lift. Returning to the
             // active slot on cancellation never generates an extra tick.
             if let slot = scrub.slot, slot != previous { dragTick += 1 }
@@ -323,6 +301,39 @@ struct PhoneTabDock: View {
                 scrub = TabScrub()
                 if let destination, destination != active { switchTo(destination) }
             }
+    }
+
+    /// Ask, about whatever is on show.
+    private var ask: some View {
+        let activate = {
+            guard !dragging else { return }
+            shelf.asker.openComposer()
+        }
+        return Button(action: activate) {
+            ZStack {
+                Circle().fill(Color(effectivePalette.segment))
+                Circle().strokeBorder(Color(effectivePalette.hairline), lineWidth: 1)
+                if shelf.asker.busy {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "text.bubble")
+                        .symbol(.title, weight: .medium, mac: 19)
+                        .dynamicTypeSize(.large)
+                        .foregroundStyle(Color(effectivePalette.ink))
+                }
+            }
+            .frame(width: 48, height: 48)
+            .frame(width: TabRow.ask, height: Self.tabHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(InklingPressStyle(scale: scrubbing ? 1 : 0.92))
+        .allowsHitTesting(!preview)
+        // One button to VoiceOver, for the same reason as a tab.
+        .accessibilityRepresentation {
+            Button(shelf.asker.place.prompt, action: activate).accessibilityIdentifier("ask")
+        }
+        .accessibilityHidden(preview)
+        .accessibilityShowsLargeContentViewer { Label("Ask", systemImage: "text.bubble") }
     }
 
     private func slotButton(for slot: TabSlot, width: CGFloat, proximity: CGFloat?) -> some View {
@@ -559,12 +570,7 @@ private struct TabGlyph: UIViewRepresentable {
             filled = on
             place()
             guard !first else { return }
-            if still {
-                let fade = CATransition()
-                fade.type = .fade
-                fade.duration = 0.15
-                return layer.add(fade, forKey: "still")
-            }
+            if still { return layer.crossfade() }
             for window in [above, below] {
                 window.settle("position.y", by: on ? -bounds.height : bounds.height, InklingMotion.leadingSpring)
             }
