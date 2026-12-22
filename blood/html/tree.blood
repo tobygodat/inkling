@@ -1,0 +1,221 @@
+namespace html
+
+fn void_tag(t: str) -> bool {
+    one(t,"area base basefont bgsound br col embed frame hr img input keygen link meta param source track wbr")
+}
+fn formatting(t: str) -> bool { one(t,"a b big code em font i nobr s small strike strong tt u") }
+fn block(t: str) -> bool {
+    one(t,"address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer header hgroup main menu nav ol p search section summary ul h1 h2 h3 h4 h5 h6 pre listing form li dd dt hr xmp plaintext")
+}
+fn top(stack: Vec<u64>) -> u64 { if stack.is_empty() { 0 } else { stack[stack.len()-1] } }
+fn in_stack(d: Dom, stack: Vec<u64>, tags: str, stop: str) -> u64 {
+    let j = stack.len()
+    while j > 0 {
+        j -= 1
+        let t = d.nodes[stack[j]].tag.clone()
+        if one(t,tags) { return j }
+        if one(t,stop) { break }
+    }
+    0
+}
+fn cut(mut stack: Vec<u64>, j: u64) {
+    while stack.len() > j { let _ = stack.pop() ?? 0 }
+}
+fn implied(mut d: Dom, mut stack: Vec<u64>, tag: str) fails { Limit } {
+    let p = top(stack)
+    let i = add(mut d,p,Node { tag: tag.clone() },0)?
+    stack.push(i)
+}
+fn merge_attrs(mut d: Dom, i: u64, n: Node) fails { Limit } {
+    for a in n.attrs { if !has(d.nodes[i],a.key) { set(mut d.nodes[i],a.key,a.value)? } }
+}
+fn copy_element(d: Dom, i: u64) -> Node {
+    Node { tag: d.nodes[i].tag.clone(), attrs: d.nodes[i].attrs.clone(), ns: d.nodes[i].ns.clone() }
+}
+fn reopen(mut d: Dom, mut stack: Vec<u64>, mut pending: Vec<u64>, mut budget: u64) fails { Limit } {
+    while !pending.is_empty() {
+        let old = pending.pop() ?? 0
+        let n = copy_element(d,old)
+        for a in n.attrs {
+            if a.value.len()+a.key.len() > budget { fail Limit { at: old } }
+            budget -= a.value.len()+a.key.len()
+        }
+        let p = top(stack)
+        let i = add(mut d,p,move n,0)?
+        stack.push(i)
+    }
+}
+fn close_tag(mut d: Dom, mut stack: Vec<u64>, mut pending: Vec<u64>, t: str, mut budget: u64) fails { Limit } {
+    if one(t,"html body head") { return }
+    let headings = "h1 h2 h3 h4 h5 h6"
+    let tags = if one(t,headings) { headings.clone() } else { t.clone() }
+    let j = in_stack(d,stack,tags,if t == "table" { "template" } else { "table template" })
+    if j == 0 {
+        if t == "p" { implied(mut d,mut stack,"p")?; cut(mut stack,stack.len()-1) }
+        let k = pending.len()
+        while k > 0 {
+            k -= 1
+            if d.nodes[pending[k]].tag == t { cut(mut pending,k); break }
+        }
+        return
+    }
+    // Adoption agency: move the furthest block outside the misnested formatting
+    // element, then wrap the block's existing children in a copy of it.
+    if formatting(t) {
+        for k in j+1..stack.len() {
+            let b = stack[k]
+            if !block(d.nodes[b].tag) { continue }
+            let f = stack[j]
+            let parent = d.nodes[f].parent
+            let after = d.nodes[f].next
+            insert(mut d,parent,b,after)?
+            let n = copy_element(d,f)
+            for a in n.attrs {
+                if a.value.len()+a.key.len() > budget { fail Limit { at: f } }
+                budget -= a.value.len()+a.key.len()
+            }
+            let wrap = add(mut d,b,move n,0)?
+            while d.nodes[b].first != wrap {
+                let child = d.nodes[b].first
+                insert(mut d,wrap,child,0)?
+            }
+            cut(mut stack,j)
+            stack.push(b)
+            return
+        }
+    }
+    while stack.len() > j+1 {
+        let old = stack.pop() ?? 0
+        if formatting(d.nodes[old].tag) { pending.push(old) }
+    }
+    cut(mut stack,j)
+    if one(t,"td th template caption") { pending.clear() }
+}
+pub fn parse(input: str) -> Dom fails { Limit } {
+    if input.len() > 8388608 { fail Limit { at: input.len() } }
+    let s = input.replace("\r\n","\n").replace("\r","\n")
+    let d = Dom {}
+    d.nodes.push(Node { tag: "#document" })
+    let stack: Vec<u64> = []
+    let pending: Vec<u64> = []
+    let budget: u64 = 8388608
+    let raw = ""
+    let mode: u64 = 0
+    let i: u64 = 0
+    let newline = false
+    loop {
+        let current = top(stack)
+        let foreign = !d.nodes[current].ns.is_empty() && !one(d.nodes[current].tag,"foreignObject desc title mi mo mn ms mtext")
+        let n = token(s,mut i,raw,foreign)?
+        raw = ""
+        if newline && n.data.starts_with("\n") { n.data = n.data[1..].clone() }
+        newline = false
+        if n.tag == "#skip" { continue }
+        if n.tag == "#comment" { let _ = add(mut d,current,move n,0)?; continue }
+        if n.tag == "#doctype" {
+            if mode == 0 && in_stack(d,stack,"html","") == 0 && (d.nodes[0].last == 0 || d.nodes[d.nodes[0].last].tag != "#doctype") {
+                let _ = add(mut d,0,move n,0)?
+            }
+            continue
+        }
+        if n.tag == "#text" && mode < 3 && stack.len() <= 2 {
+            let a: u64 = 0
+            while a < n.data.len() && space(n.data.byte(a)) { a += 1 }
+            if mode == 0 || mode == 2 && stack.is_empty() { n.data = n.data[a..].clone() }
+            else if a > 0 {
+                let ws = Node { tag: "#text", data: n.data[..a].clone() }
+                let _ = add(mut d,current,move ws,0)?
+                n.data = n.data[a..].clone()
+            }
+            if n.data.is_empty() { continue }
+        }
+        if stack.is_empty() { implied(mut d,mut stack,"html")? }
+        if n.tag == "html" { merge_attrs(mut d,stack[0],n)?; continue }
+        if mode == 0 {
+            implied(mut d,mut stack,"head")?
+            mode = 1
+            if n.tag == "head" { merge_attrs(mut d,top(stack),n)?; continue }
+        }
+        if n.tag == "head" { continue }
+        if mode == 1 && (stack.len() == 2 || n.tag == "#eof") && !one(n.tag,"base basefont bgsound link meta title noscript noframes style script template") {
+            if n.tag.starts_with("/") && !one(n.tag,"/head /body /html /br") { continue }
+            cut(mut stack,1)
+            mode = 2
+            if n.tag == "/head" { continue }
+        }
+        if mode == 2 {
+            implied(mut d,mut stack,"body")?
+            mode = 3
+        }
+        if n.tag == "#eof" { break }
+        if n.tag == "body" {
+            if stack.len() >= 2 && d.nodes[stack[1]].tag == "body" { merge_attrs(mut d,stack[1],n)? }
+            continue
+        }
+        if n.tag == "/br" { n.tag = "br" }
+        if n.tag.starts_with("/") {
+            close_tag(mut d,mut stack,mut pending,n.tag[1..],mut budget)?
+            continue
+        }
+        if n.tag == "#text" && !foreign {
+            n.data = n.data.replace("\0","")
+            if n.data.is_empty() { continue }
+        }
+        if foreign && (block(n.tag) || one(n.tag,"b br em img span strong table ul")) {
+            while !d.nodes[top(stack)].ns.is_empty() { let _ = stack.pop() ?? 0 }
+        } else if foreign { n.ns = d.nodes[current].ns.clone() }
+        if one(n.tag,"svg math") { n.ns = n.tag.clone() }
+        if n.ns == "svg" {
+            for camel in "foreignObject linearGradient radialGradient clipPath textPath animateMotion animateTransform".split(" ") {
+                if n.tag == lower(camel) { n.tag = camel.clone() }
+            }
+            for a in mut n.attrs {
+                if a.key == "viewbox" { a.key = "viewBox" }
+                if a.key == "preserveaspectratio" { a.key = "preserveAspectRatio" }
+            }
+        }
+        if n.ns.is_empty() {
+            if n.tag == "image" { n.tag = "img" }
+            if block(n.tag) || n.tag == "table" {
+                let j = in_stack(d,stack,"p","button table td th template")
+                if j > 0 { close_tag(mut d,mut stack,mut pending,"p",mut budget)? }
+            }
+            let group = match n.tag {
+                "li" => "li", "dd" | "dt" => "dd dt", "option" => "option",
+                "optgroup" => "optgroup", "button" => "button", "a" => "a",
+                "tr" => "tr", "td" | "th" => "td th",
+                "tbody" | "thead" | "tfoot" => "tbody thead tfoot",
+                _ => "",
+            }
+            if !group.is_empty() {
+                let j = in_stack(d,stack,group,if n.tag == "li" { "ol ul table" } else { "table template" })
+                if j > 0 {
+                    let old = d.nodes[stack[j]].tag.clone()
+                    close_tag(mut d,mut stack,mut pending,old,mut budget)?
+                }
+            }
+            let headings = "h1 h2 h3 h4 h5 h6"
+            if one(n.tag,headings) && one(d.nodes[top(stack)].tag,headings) { let _ = stack.pop() ?? 0 }
+            if one(n.tag,"td th tr tbody thead tfoot col colgroup caption") {
+                if in_stack(d,stack,"table template","") == 0 { continue }
+                if one(n.tag,"tr td th") && d.nodes[top(stack)].tag == "table" { implied(mut d,mut stack,"tbody")? }
+                if one(n.tag,"td th") && one(d.nodes[top(stack)].tag,"tbody tfoot thead") { implied(mut d,mut stack,"tr")? }
+                if n.tag == "col" && d.nodes[top(stack)].tag == "table" { implied(mut d,mut stack,"colgroup")? }
+            }
+            if !block(n.tag) && !one(n.tag,"table tbody tr td th thead tfoot") { reopen(mut d,mut stack,mut pending,mut budget)? }
+            if one(n.tag,"title style script textarea xmp iframe noembed noframes plaintext noscript") { raw = n.tag.clone() }
+            newline = one(n.tag,"pre textarea listing")
+        }
+        let p = top(stack)
+        let before: u64 = 0
+        if one(d.nodes[p].tag,"table tbody tfoot thead tr") && !one(n.tag,"caption colgroup col tbody thead tfoot tr td th script style template") && !(n.tag == "#text" && n.data.trim().is_empty()) {
+            let j = in_stack(d,stack,"table","template")
+            if j > 0 { before = stack[j]; p = d.nodes[before].parent }
+        }
+        let push = n.tag != "#text" && (if n.ns.is_empty() { !void_tag(n.tag) } else { !n.closed })
+        let id = add(mut d,p,move n,before)?
+        if push { stack.push(id) }
+        if stack.len() > 256 { fail Limit { at: i } }
+    }
+    move d
+}
