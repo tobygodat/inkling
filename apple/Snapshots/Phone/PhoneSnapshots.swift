@@ -796,7 +796,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
     }
 
     /// Measures keystroke-to-painted-frame latency typing 50 characters into a 5,000-word draft on
-    /// the Simulator (apples-to-apples with `ios/bench.sh`). Driven by `apple/bench.sh`.
+    /// the Simulator. Driven by `apple/bench.sh`.
     @MainActor func testTypingBenchmark5000Words() throws {
         guard let dir = environment["INKLING_BENCH_DATA"],
               let probeOut = environment["INKLING_PROBE_OUT"] else {

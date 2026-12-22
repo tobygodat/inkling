@@ -1,6 +1,6 @@
 #!/bin/bash
 # Measures keystroke-to-painted-frame latency typing 50 characters into a 5,000-word draft
-# (same draft and typed string as ios/bench.sh) on the Mac and on a booted iOS Simulator.
+# on the Mac and on a booted iOS Simulator.
 #
 #   apple/bench.sh <udid> [rounds]
 #
@@ -17,7 +17,7 @@ temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 
 echo "System load: $(uptime)"
-echo "Running $rounds rounds per platform (50 chars into 5,000-word draft, same payload as ios/bench.sh)..."
+echo "Running $rounds rounds per platform (50 chars into 5,000-word draft)..."
 
 echo ""
 echo "=== Mac (TextKit 2, Debug test bundle) ==="
@@ -97,5 +97,4 @@ def show(name, meds, worsts):
     print(f"{name}: median-of-medians={statistics.median(m):.2f} ms (range {min(m):.2f}–{max(m):.2f} ms), median-worst={statistics.median(w):.2f} ms (max worst {max(w):.2f} ms)")
 show("Mac (native TextKit 2)      ", sys.argv[1], sys.argv[2])
 show("Simulator (native TextKit 2)", sys.argv[3], sys.argv[4])
-print("Simulator (GPUI ios/bench.sh baseline, 2026-11-12): median=14.7 ms")
 EOF

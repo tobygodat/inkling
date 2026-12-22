@@ -11,8 +11,7 @@ import UIKit
 #endif
 
 /// A book or an article drawn as one attributed text, every chapter in turn, with a map back to
-/// each chapter's Markdown in bytes: a highlight is kept as bytes (ADR 0006), so the GPUI app and
-/// this one find the same passage.
+/// each chapter's Markdown in bytes: a highlight is kept as bytes (ADR 0006).
 nonisolated struct Rendered: @unchecked Sendable {
     let text: NSAttributedString
     /// Each chapter's characters in `text`, in UTF-16 units.

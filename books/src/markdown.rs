@@ -619,7 +619,7 @@ mod tests {
     use markdown::mdast::Node;
     use proptest::prelude::*;
 
-    /// The options GPUI Kit parses with: GFM, and maths on.
+    /// GFM, and maths on, so a dollar sign is escaped too.
     fn parse(md: &str) -> Node {
         let mut options = markdown::ParseOptions::gfm();
         options.constructs.math_text = true;

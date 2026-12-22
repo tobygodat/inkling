@@ -9,9 +9,9 @@ Comments cite ADRs, `DESIGN.md` and `PRODUCT.md`, which were removed in `c7c4a61
 Prepend Homebrew rustup first: `export PATH=/opt/homebrew/opt/rustup/bin:$PATH`
 
 - Rust workspace: `books/fetch-fixtures.sh && cargo test --workspace && cargo clippy --workspace --all-targets --all-features -- -D warnings`
-- GPUI proofs (when GPUI visuals/flows change): `mac/snap.sh`, `ios/snap.sh <agent-device> [step…]`
-- Native SwiftUI (when `apple/` or `ffi/` UniFFI surface changes): `apple/core.sh && swift test --package-path apple/InklingCore && apple/snap.sh mac` and `apple/snap.sh iphone <udid>`
+- App (when `apple/` or `ffi/` UniFFI surface changes): `apple/core.sh && swift test --package-path apple/InklingCore && apple/snap.sh mac` and `apple/snap.sh iphone <udid>`
 - Worker (`server/`): `cd server && bun install && bun run lint && bun run check && bun run test` (CI deploys on push to `main`)
+- Install on the Mac, without opening it: `apple/install.sh`
 - Real-device dev OTA (`com.tobygodat.inkling.dev`, no Apple upload): `apple/ota.sh`
 
 ## Product & Design Restraint
@@ -27,13 +27,12 @@ Prepend Homebrew rustup first: `export PATH=/opt/homebrew/opt/rustup/bin:$PATH`
 - Test behavior that can break; skip tests for type guarantees, trivial logic, copy text, or impossible inputs.
 - Extend an existing test or property before adding a new one. Test at the lowest layer that fails without the change; prefer `proptest` in `core/`.
 - For bugs in logic, data, or parsing, write a failing test first.
-- UI crates (`ui/`, `mac/`, `ios/`, `apple/`) prove visuals and flows via their snap scripts, not unit tests.
+- The app (`apple/`) proves visuals and flows via `apple/snap.sh`, not unit tests.
 - One final check per PR after CI is green; fail only on broken "Done when" user journeys, lost data, or security holes. At most one fix round; fix 1–2 file findings directly.
 
 ## Rules
 
-- Never take focus, move the pointer, open `Simulator.app`, or run `cargo run -p inkling-mac` on Toby's Mac. Prove UI headless.
+- Never take focus, move the pointer or open `Simulator.app` on Toby's Mac. Prove UI headless.
 - Headless runs set `INKLING_FAKE_AI=1` and a temp `INKLING_DATA_DIR`, never touching the real Keychain or paid APIs.
-- Never run `apple/testflight.sh`, `ios/testflight.sh`, or `core`'s `ask` example unless Toby asks.
+- Never run `apple/testflight.sh` or `core`'s `ask` example unless Toby asks.
 - Always call `device_close` after using a T3 Simulator session.
-- T3 webhook feedback threads follow `feedback/AGENT.md` directly on `main` with `feedback/ship.sh`.

@@ -355,7 +355,7 @@ final class MacSnapshots {
         model.go(toChapter: 2, .fade)
         #expect(model.jump == nil, "there is no chapter after the last")
 
-        #expect(ProcessInfo.processInfo.environment["INKLING_DATA_DIR"] != nil || dataFolder() == NSHomeDirectory() + "/Library/Application Support/Inkling", "the app opens the GPUI app's data folder")
+        #expect(ProcessInfo.processInfo.environment["INKLING_DATA_DIR"] != nil || dataFolder() == NSHomeDirectory() + "/Library/Application Support/Inkling", "the app opens the writer's data folder")
 
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             try shelf.library.setPosition(id: walden.id, chapter: 0, fraction: 0)
@@ -512,7 +512,7 @@ final class MacSnapshots {
     }
 
     @Test func typingStaysSmoothIn5000WordDraft() async throws {
-        // Same 5,000-word draft and 50 characters as ios/bench.sh.
+        // A 5,000-word draft and 50 characters, as in apple/bench.sh.
         var paragraphs: [String] = []
         paragraphs.reserveCapacity(100)
         for _ in 0..<100 {

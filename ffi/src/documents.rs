@@ -1,5 +1,4 @@
-//! The writer's documents as Swift sees them: `<data>/documents/*.md`, the same folder the GPUI
-//! app writes and sync reads.
+//! The writer's documents as Swift sees them: `<data>/documents/*.md`, the folder sync reads.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -137,7 +136,7 @@ mod tests {
     fn documents_open_edit_save_remove_and_restore_through_core() {
         let data = tempfile::tempdir().unwrap();
         let path = data.path().to_string_lossy().into_owned();
-        // A legacy draft.md migrates on open, matching the GPUI app.
+        // A legacy draft.md migrates on open.
         fs::write(data.path().join("draft.md"), "# Migrated\n\nCarried over.").unwrap();
 
         let store = DocumentStore::open(path.clone()).unwrap();

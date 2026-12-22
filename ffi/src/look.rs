@@ -1,5 +1,5 @@
-//! Reading's look as Swift sees it: the tone, the face and the sizes kept in `settings.json`
-//! beside the GPUI app's, and every colour the reader draws, made by `inkling_core`.
+//! Reading's look as Swift sees it: the tone, the face and the sizes kept in `settings.json`,
+//! and every colour the reader draws, made by `inkling_core`.
 
 use std::sync::Mutex;
 
@@ -119,7 +119,7 @@ pub fn faces() -> Vec<String> {
     Face::ALL.iter().map(|f| f.family().to_string()).collect()
 }
 
-/// `settings.json` in a data folder, the same file the GPUI app keeps.
+/// `settings.json` in a data folder.
 #[derive(uniffi::Object)]
 pub struct Looks {
     paths: Paths,
