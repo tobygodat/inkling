@@ -4,7 +4,8 @@
 # (ADR 0007). Both are build output and are not committed. Runs only on a Mac with Xcode.
 #
 #   apple/core.sh                 release build
-#   PROFILE=dev apple/core.sh     debug build, as CI runs it
+#   PROFILE=dev apple/core.sh     debug build
+#   PROFILE=ci apple/core.sh      the fastest build, as CI runs it
 #
 # Then `swift test --package-path apple/InklingCore` runs the package's tests on the Mac.
 set -euo pipefail
