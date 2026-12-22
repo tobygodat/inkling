@@ -45,3 +45,47 @@ with pdf.open(tmp/'canvas0.pdf') as doc:
     doc.save(tmp/f'random{i}.pdf')
 b=(tmp/'canvas0.pdf').read_bytes()
 (tmp/'damaged.pdf').write_bytes(b.split(b'startxref')[0]+b'startxref\n1\n%%EOF\n')
+with pdf.open(tmp/'canvas5.pdf') as doc:
+ node=doc.Root.Outlines.First
+ names=pdf.Array()
+ for i in range(3):
+    key=pdf.String(f'chapter{i}')
+    names.extend([key,doc.make_indirect(pdf.Dictionary(D=node.Dest))])
+    node.Dest=key
+    node=node.get('/Next')
+ doc.Root.Names=pdf.Dictionary(Dests=pdf.Dictionary(Names=names))
+ doc.save(tmp/'named.pdf')
+with pdf.open(tmp/'canvas0.pdf') as doc:
+ p=doc.pages[0]
+ font=p.Resources.Font.F1
+ font.Encoding=pdf.Dictionary(Type=pdf.Name.Encoding,BaseEncoding=pdf.Name.WinAnsiEncoding,Differences=pdf.Array([65,pdf.Name.Euro,pdf.Name.alpha]))
+ p.Contents.write(b'BT /F1 12 Tf 60 710 Td ('+b'ABCD '*20+b') Tj ET')
+ doc.save(tmp/'differences.pdf')
+ font.ToUnicode=doc.make_stream(b'''/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Test def
+/CMapType 2 def
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+1 beginbfchar
+<41> <D83DDE00>
+endbfchar
+1 beginbfrange
+<42> <44> [<03B2> <00660069> <4E2D>]
+endbfrange
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end''')
+ doc.save(tmp/'tounicode.pdf')
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+for font,text in [('HeiseiMin-W3','日本語の文章です'),('STSong-Light','简体中文的文章'),('HYSMyeongJo-Medium','한국어 문서입니다'),('MSung-Light','繁體中文的文章')]:
+ pdfmetrics.registerFont(UnicodeCIDFont(font))
+ c=Canvas(str(tmp/f'cid-{font}.pdf'),invariant=True)
+ c.setFont(font,12)
+ for i in range(8): c.drawString(70,780-i*16,text)
+ c.save()

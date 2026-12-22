@@ -5,6 +5,7 @@ namespace pdftext
 @repr(C) @derive(Copy) struct Range { start: u64, length: u64 }
 
 pub extern service CG {
+    fn random(rng: u64,count: u64,@ptr mut dst: [u8]) -> i32 = "SecRandomCopyBytes";
     fn set(id: i64) -> u64 = "CFCharacterSetGetPredefined";
     fn contains(set: u64, c: u32) -> bool = "CFCharacterSetIsLongCharacterMember";
     fn data(allocator: u64, bytes: [u8]) -> u64 = "CFDataCreate";
@@ -35,6 +36,7 @@ pub extern service CG {
     fn sub(a: u64,i: u64,mut v: u64) -> bool = "CGPDFArrayGetArray";
     fn at(a: u64,i: u64,mut v: f64) -> bool = "CGPDFArrayGetNumber";
     fn integer(a: u64,i: u64,mut v: i64) -> bool = "CGPDFArrayGetInteger";
+    fn label(a: u64,i: u64,mut v: u64) -> bool = "CGPDFArrayGetString";
     fn glyph(a: u64,i: u64,mut v: u64) -> bool = "CGPDFArrayGetName";
     fn part(a: u64,i: u64,mut v: u64) -> bool = "CGPDFArrayGetStream";
     fn properties(s: u64) -> u64 = "CGPDFStreamGetDictionary";
@@ -107,27 +109,101 @@ fn inherited(page: u64,k: std.ffi.CStr,is_array: bool) -> u64 needs { CG } {
     0
 }
 
-fn outline(d: u64,ids: std.SecureMap<u64,u64>) -> Vec<Start> needs { CG } {
-    let item = dict(dict(CG.catalog(d),c"Outlines"),c"First")
-    let starts: Vec<Start> = []
-    let prev = 0u64
-    for _ in 0..16384 {
-        if item == 0 { return starts }
-        let a = array(item,c"Dest")
-        if a == 0 { a = array(dict(item,c"A"),c"D") }
-        let page = 0u64
-        if a != 0 && CG.count(a) > 0 && CG.item(a,0,mut page) {
-            if ids.get_cloned(page) is .Some(n) {
-                if n < prev { return [] }
-                if starts.is_empty() || n != prev {
-                    starts.push(Start { page: n,title: metadata(item,c"Title") })
-                    prev = n
-                }
+fn destinations(root: u64,key: std.crypto.SipKey) -> std.SecureMap<str,u64> needs { CG } {
+    let dests = std.SecureMap.with_key<str,u64>(key)
+    let tree = dict(root,c"Dests")
+    if tree == 0 { tree = dict(dict(root,c"Names"),c"Dests") }
+    if tree == 0 { return dests }
+    let pending: Vec<u64> = [tree]
+    let remaining = 32768u64
+    let bytes = 8388608u64
+    while !pending.is_empty() {
+        let node = pending.pop() ?? break
+        let kids = array(node,c"Kids")
+        if kids != 0 {
+            if CG.count(kids) > remaining { break }
+            remaining -= CG.count(kids)
+            for i in 0..CG.count(kids) {
+                let kid = 0u64
+                if CG.item(kids,i,mut kid) && kid != 0 { pending.push(kid) }
             }
         }
-        item = dict(item,c"Next")
+        let names = array(node,c"Names")
+        if names == 0 { continue }
+        if CG.count(names) > remaining { break }
+        remaining -= CG.count(names)
+        for j in 0..CG.count(names)/2 {
+            let k = 0u64
+            let v = 0u64
+            let a = 0u64
+            if !CG.label(names,j*2,mut k) || k == 0 { continue }
+            if CG.item(names,j*2+1,mut v) { a = array(v,c"D") }
+            else if !CG.sub(names,j*2+1,mut a) { continue }
+            let s = owned_string(CG.text(k))
+            if s.len() > bytes { return dests }
+            bytes -= s.len()
+            dests.insert(move s,a)
+        }
     }
-    []
+    dests
+}
+
+fn outline(d: u64,ids: std.SecureMap<u64,u64>,key: std.crypto.SipKey) -> Vec<Start> needs { CG } {
+    let root = CG.catalog(d)
+    let first = dict(dict(root,c"Outlines"),c"First")
+    if first == 0 { return [] }
+    let names = destinations(root,key)
+    // lopdf keeps the shallowest level with destinations. Its title-indexed
+    // map overwrites a duplicate's destination without changing title order.
+    let level: Vec<u64> = [first]
+    let entries = std.SecureMap.with_key<str,u64>(key)
+    let seen = std.SecureMap.with_key<u64,bool>(key)
+    let bytes = 8388608u64
+    for _ in 0..64 {
+        let next: Vec<u64> = []
+        for head in level {
+            let item = head
+            while item != 0 {
+                if seen.len() >= 16384 || seen.contains(item) { return [] }
+                seen.insert(item,true)
+                let child = dict(item,c"First")
+                if child != 0 { next.push(child) }
+                let action = dict(item,c"A")
+                let target = if action == 0 { item } else { action }
+                let k = if action == 0 { c"Dest" } else { c"D" }
+                let a = array(target,k)
+                let label = 0u64
+                if a == 0 && CG.string(target,k,mut label) && label != 0 {
+                    a = names.get_cloned(owned_string(CG.text(label))) ?? 0
+                }
+                let page = 0u64
+                let title = 0u64
+                if a != 0 && CG.count(a) > 0 && CG.item(a,0,mut page) && CG.string(item,c"Title",mut title) && title != 0 {
+                    if ids.get_cloned(page) is .Some(n) {
+                        let s = owned_string(CG.text(title))
+                        if s.len() > bytes { return [] }
+                        bytes -= s.len()
+                        entries.insert(move s,n)
+                    }
+                }
+                item = dict(item,c"Next")
+            }
+        }
+        if !entries.is_empty() || next.is_empty() { break }
+        level = move next
+    }
+    let starts: Vec<Start> = []
+    let prev = 0u64
+    for i in 0..entries.len() {
+        let n = entries.values_view()[i]
+        if n < prev { return [] }
+        if starts.is_empty() || n != prev {
+            let title = collapse(entries.keys_view()[i])
+            starts.push(Start { page: n,title: if title.is_empty() { .None } else { .Some(move title) } })
+            prev = n
+        }
+    }
+    starts
 }
 
 fn read_page(page: u64,key: std.crypto.SipKey,mut budget: u64) -> str needs { CG } fails { PdfError } {
@@ -153,9 +229,12 @@ fn read_page(page: u64,key: std.crypto.SipKey,mut budget: u64) -> str needs { CG
     out.text.to_str()
 }
 
-pub fn parse(bytes: [u8]) -> Parsed needs { CG,std.sys.Random } fails { PdfError } {
+pub fn parse(bytes: [u8]) -> Parsed needs { CG } fails { PdfError } {
     if bytes.len() < 8 || bytes.len() > 268435456 { fail .Unreadable }
-    let key = std.crypto.SipKey.random() catch { _ => fail .Unreadable }
+    // SecureMap uses the document-local SipKey only for hostile dictionary keys.
+    let seed: [u8;16] = [0u8;16]
+    if CG.random(0,16,mut seed) != 0 { fail .Unreadable }
+    let key = std.crypto.SipKey.from_bytes(seed)
     let data = CG.data(0,bytes)
     if data == 0 { fail .Unreadable }
     defer CG.release(data)
@@ -179,14 +258,14 @@ pub fn parse(bytes: [u8]) -> Parsed needs { CG,std.sys.Random } fails { PdfError
         ids.insert(page,i)
         pages.push(read_page(page,key,mut budget)?)
     }
-    let parts = sections(pages,outline(doc,ids),key)?
+    let parts = sections(pages,outline(doc,ids,key),key)?
     let info = CG.info(doc)
     Parsed { title: metadata(info,c"Title"),author: metadata(info,c"Author"),sections: move parts }
 }
 
 @export("ink_pdf_compare")
 pub fn compare(bytes: [u8],mut out: [u8]) -> u64 {
-    provide { CG,std.sys.Host } {
+    provide { CG } {
         let json = try { std.json.encode(parse(bytes)?) } catch {
             PdfError.NoText => "\"NoText\"",
             PdfError.Unreadable => "\"Unreadable\""
