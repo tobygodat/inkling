@@ -48,6 +48,30 @@ async function dispatch(kind,env,req,ctx,extra={}) {
   const api=()=>servers(env).auth.getOAuthApi(env)
   async function host(op,data) {
     switch(op) {
+      case "headers": for(const [k,v] of Object.entries(data)) headers.set(k,v); return
+      case "equal": {
+        const [name,given]=data
+        if(!given || !env[name]) return false
+        return crypto.subtle.timingSafeEqual(...await Promise.all([given,env[name]].map(digest)))
+      }
+      case "random": return hex(crypto.getRandomValues(new Uint8Array(data)))
+      case "hmac": {
+        const [info,message,sig]=data
+        const raw=Uint8Array.from(atob(env.SECRET_KEY),x=>x.charCodeAt(0))
+        const base=await crypto.subtle.importKey("raw",raw,"HKDF",false,["deriveKey"])
+        const key=await crypto.subtle.deriveKey({name:"HKDF",hash:"SHA-256",salt:new Uint8Array(),info:encoder.encode(info)},base,{name:"HMAC",hash:"SHA-256",length:256},false,["sign","verify"])
+        if(sig) return crypto.subtle.verify("HMAC",key,Uint8Array.fromHex(sig),encoder.encode(message))
+        return hex(await crypto.subtle.sign("HMAC",key,encoder.encode(message)))
+      }
+      case "r2put": await env.BUILDS.put(data[0],req.body,data[1]); return
+      case "r2list": return (await env.BUILDS.list(data)).objects
+      case "r2delete": return env.BUILDS.delete(data)
+      case "r2get": case "r2head": {
+        const object=await env.BUILDS[op==="r2get"?"get":"head"](data)
+        stream=object?.body
+        return object?.customMetadata ?? null
+      }
+      case "format": return {encoded:encodeURIComponent(data[0]),date:new Date(data[1]*1000).toUTCString()}
       case "response": {
         const [status,body,h]=data
         for(const [k,v] of Object.entries(h)) headers.set(k,v)
@@ -101,7 +125,7 @@ async function dispatch(kind,env,req,ctx,extra={}) {
         return !!file
       }
       case "get": stream=await env.FILES.get(data,"stream"); return !!stream
-      case "stream": return new Response(stream,{headers:data})
+      case "stream": return new Response(stream,{headers:{...Object.fromEntries(headers),...data}})
       default: throw Error("Unknown command "+op)
     }
   }
