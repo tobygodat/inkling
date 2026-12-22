@@ -37,6 +37,7 @@ fn run(input: String, expected: Vec<Value>) -> usize {
     bad
 }
 fn main() {
+    disk();
     providers();
     if std::env::args().any(|a| a == "--providers") {
         return;
@@ -198,4 +199,66 @@ fn providers() {
     let bad = run(input, expected);
     println!("{n} provider requests and responses, {bad} mismatches");
     assert_eq!(bad, 0);
+}
+
+fn disk() {
+    use inkling_core::{
+        Citation, Conversation, Documents, Mode, Part, Paths, Provider, Rgb, Settings, Turn, View,
+    };
+    use std::fs;
+    let paths = Paths {
+        dir: "target/roundtrip".into(),
+    };
+    let docs = Documents::new(&paths);
+    let mut s = Settings::default();
+    let mut c = Conversation::default();
+    for i in 0..8 {
+        if i > 0 {
+            s.provider = Provider::ALL[i % 3];
+            s.set_model(s.provider, " X \"a\" 🐈\nnext ");
+            s.document = Some("doc".into());
+            s.set_synced(false, View::Writing);
+            s.change_look(View::Reading, |a| a.mode = Mode::TONES[i % 5]);
+            s.change_look(View::Writing, |a| {
+                a.paint(Part::Text, Rgb::new(0xabcdef));
+                a.markdown = false;
+            });
+            c.push(Turn {
+                asked: format!("cat {i}\n\t猫"),
+                answer: "a \"quoted\" answer".into(),
+                made: u64::MAX,
+                citations: vec![Citation {
+                    n: 1,
+                    title: "title".into(),
+                    chapter: u32::MAX,
+                    ..Citation::default()
+                }],
+                ..Turn::default()
+            });
+        }
+        s.save(&paths).unwrap();
+        c.save(&paths).unwrap();
+        docs.write("doc", "# Title\r\n\r\n猫").unwrap();
+        let bytes = || {
+            [paths.settings(), paths.conversation(), docs.path("doc")].map(|p| fs::read(p).unwrap())
+        };
+        let before = bytes();
+        assert_eq!(
+            run(
+                "[\"disk\",\"roundtrip\"]\n".into(),
+                vec![json!(["disk", "roundtrip"])]
+            ),
+            0
+        );
+        for (left, right) in before.iter().zip(bytes()) {
+            assert_eq!(
+                String::from_utf8_lossy(left),
+                String::from_utf8_lossy(&right)
+            );
+        }
+        assert_eq!(Settings::load(&paths), s);
+        assert_eq!(Conversation::load(&paths), c);
+        assert_eq!(docs.read("doc").unwrap(), "# Title\r\n\r\n猫");
+    }
+    println!("24 Rust → Blood → Rust files, 0 byte mismatches");
 }

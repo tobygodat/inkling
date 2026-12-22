@@ -66,3 +66,59 @@ test "bad keys, offline, redaction, rate limits and model validation" {
     let result = try core.providers.request(.Claude,"m","sk bad\nkey",prompt)
     assert result is .Err(.BadKey)
 }
+
+fn replay(p: core.ai.Provider, body: str, text: str, failure: Option<core.providers.Failure>) {
+    let state = core.mock.run(.Live { provider: p, model: "m", key: "test-key" },
+        core.mock.State { chunks: [std.bytes.of_str(body)] })
+    let out = ""
+    let terminal: Vec<core.ai.AiEvent> = []
+    for e in state.events {
+        if e is .Delta(t) { out.push(t) } else { terminal.push(e.clone()) }
+    }
+    assert state.closed == 1 && terminal.len() == 1 && out == text
+    if failure is .Some(f) { assert terminal[0] == .Failed(f.message(p)) } else { assert terminal[0] == .Done }
+}
+
+test "Claude documented stream, ping, signature, cut, refusal and overload" {
+    let body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-5-5\",\"stop_reason\":null,\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"abc\"}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: ping\ndata: {\"type\": \"ping\"}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\", world\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":12}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    replay(.Claude,body,"Hello, world",.None)
+    replay(.Claude,body[0..body.find("event: message_stop")?],"Hello, world",.Some(.Cut))
+    replay(.Claude,"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n","",.Some(.Declined))
+    replay(.Claude,"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n","Hi",.Some(.Busy))
+}
+
+test "OpenAI documented stream, cut, error, refusal, failed and incomplete reasons" {
+    let body = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_123\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"output\":[]},\"sequence_number\":0}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_123\",\"output_index\":0,\"content_index\":0,\"delta\":\"In\",\"sequence_number\":1,\"logprobs\":[]}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_123\",\"output_index\":0,\"content_index\":0,\"delta\":\" the end\",\"sequence_number\":2,\"logprobs\":[]}\n\nevent: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_123\",\"output_index\":0,\"content_index\":0,\"text\":\"In the end\",\"sequence_number\":3,\"logprobs\":[]}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_123\",\"object\":\"response\",\"status\":\"completed\",\"error\":null,\"incomplete_details\":null},\"sequence_number\":4}\n\n"
+    replay(.ChatGpt,body,"In the end",.None)
+    replay(.ChatGpt,body[0..body.find("event: response.completed")?],"In the end",.Some(.Cut))
+    replay(.ChatGpt,r#"data: {"type":"response.refusal.delta","delta":"I can't"}"#,"",.Some(.Declined))
+    replay(.ChatGpt,r#"data: {"type":"error","code":"ERR_SOMETHING","message":"Something went wrong"}"#,"",.Some(.Provider("Something went wrong")))
+    replay(.ChatGpt,r#"data: {"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded"}}}"#,"",.Some(.RateLimited))
+    replay(.ChatGpt,r#"data: {"type":"response.failed","response":{"error":{"code":"server_error","message":"The model failed to generate a response."}}}"#,"",.Some(.Provider("The model failed to generate a response.")))
+    replay(.ChatGpt,r#"data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#,"",.None)
+    replay(.ChatGpt,r#"data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}"#,"",.Some(.Declined))
+}
+
+test "Gemini skips thought parts, detects cut, safety, blocks and overload" {
+    let first = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"planning\",\"thought\":true},{\"text\":\"Once upon\"}]}}]}\r\n\r\n"
+    let last = r#"data: {"candidates":[{"content":{"parts":[{"text":" a time"}]},"finishReason":"STOP"}]}"#
+    replay(.Gemini,"$first$last","Once upon a time",.None)
+    replay(.Gemini,first,"Once upon",.Some(.Cut))
+    replay(.Gemini,last.replace("STOP","SAFETY"),"",.Some(.Declined))
+    replay(.Gemini,r#"data: {"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}"#,"",.Some(.Declined))
+    replay(.Gemini,"${first}data: {\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\"}}","Once upon",.Some(.Busy))
+}
+
+test "HTTP error mappings preserve actionable provider messages" {
+    for p in [core.ai.Provider.Claude,core.ai.Provider.Gemini,core.ai.Provider.ChatGpt] {
+        assert core.providers.http_error(p,401,"","x") == .BadKey
+        assert core.providers.http_error(p,404,"","x") == .UnknownModel("x")
+        assert core.providers.http_error(p,429,"","x") == .RateLimited
+        assert core.providers.http_error(p,503,"","x") == .Busy
+        assert core.providers.http_error(p,502,"<html>","x") == .Provider("HTTP 502")
+        assert core.providers.http_error(p,400,r#"{"error":{"type":"invalid_request_error","message":"m"}}"#,"x") == .Provider("m")
+    }
+    assert core.providers.http_error(.ChatGpt,429,r#"{"error":{"type":"insufficient_quota","message":"m"}}"#,"x") == .Provider("m")
+    assert core.providers.http_error(.Gemini,403,r#"{"error":{"status":"PERMISSION_DENIED","message":"m"}}"#,"x") == .Provider("m")
+    assert core.providers.http_error(.Claude,400,r#"{"error":{"type":"authentication_error"}}"#,"x") == .BadKey
+}
