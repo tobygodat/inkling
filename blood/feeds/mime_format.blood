@@ -123,6 +123,160 @@ priv fn replace_blocks_ci(s: str, open: str, open_to_gt: bool, close: str, close
     out.finish()
 }
 
+fn c1_replacement(cp: u32) -> u32 {
+    match cp {
+        0x80u32 => 0x20acu32,
+        0x82u32 => 0x201au32,
+        0x83u32 => 0x0192u32,
+        0x84u32 => 0x201eu32,
+        0x85u32 => 0x2026u32,
+        0x86u32 => 0x2020u32,
+        0x87u32 => 0x2021u32,
+        0x88u32 => 0x02c6u32,
+        0x89u32 => 0x2030u32,
+        0x8au32 => 0x0160u32,
+        0x8bu32 => 0x2039u32,
+        0x8cu32 => 0x0152u32,
+        0x8eu32 => 0x017du32,
+        0x91u32 => 0x2018u32,
+        0x92u32 => 0x2019u32,
+        0x93u32 => 0x201cu32,
+        0x94u32 => 0x201du32,
+        0x95u32 => 0x2022u32,
+        0x96u32 => 0x2013u32,
+        0x97u32 => 0x2014u32,
+        0x98u32 => 0x02dcu32,
+        0x99u32 => 0x2122u32,
+        0x9au32 => 0x0161u32,
+        0x9bu32 => 0x203au32,
+        0x9cu32 => 0x0153u32,
+        0x9eu32 => 0x017eu32,
+        0x9fu32 => 0x0178u32,
+        _ => cp,
+    }
+}
+
+fn lookup_html_named_entity(name: str) -> Option<str> {
+    if name == "amp" || name == "AMP" { return .Some("&") }
+    if name == "lt" || name == "LT" { return .Some("<") }
+    if name == "gt" || name == "GT" { return .Some(">") }
+    if name == "quot" || name == "QUOT" { return .Some("\"") }
+    if name == "apos" { return .Some("'") }
+    if name == "nbsp" { return .Some("\u{00a0}") }
+    if name == "ldquo" { return .Some("\u{201c}") }
+    if name == "rdquo" { return .Some("\u{201d}") }
+    if name == "lsquo" { return .Some("\u{2018}") }
+    if name == "rsquo" { return .Some("\u{2019}") }
+    if name == "mdash" { return .Some("\u{2014}") }
+    if name == "ndash" { return .Some("\u{2013}") }
+    if name == "hellip" { return .Some("\u{2026}") }
+    if name == "bull" { return .Some("\u{2022}") }
+    if name == "middot" { return .Some("\u{00b7}") }
+    if name == "copy" || name == "COPY" { return .Some("\u{00a9}") }
+    if name == "reg" || name == "REG" { return .Some("\u{00ae}") }
+    if name == "trade" { return .Some("\u{2122}") }
+    if name == "euro" { return .Some("\u{20ac}") }
+    if name == "pound" { return .Some("\u{00a3}") }
+    if name == "yen" { return .Some("\u{00a5}") }
+    if name == "cent" { return .Some("\u{00a2}") }
+    if name == "laquo" { return .Some("\u{00ab}") }
+    if name == "raquo" { return .Some("\u{00bb}") }
+    if name == "times" { return .Some("\u{00d7}") }
+    if name == "divide" { return .Some("\u{00f7}") }
+    if name == "plusmn" { return .Some("\u{00b1}") }
+    if name == "deg" { return .Some("\u{00b0}") }
+    if name == "sect" { return .Some("\u{00a7}") }
+    if name == "para" { return .Some("\u{00b6}") }
+    if name == "shy" { return .Some("\u{00ad}") }
+    if name == "ensp" { return .Some("\u{2002}") }
+    if name == "emsp" { return .Some("\u{2003}") }
+    if name == "thinsp" { return .Some("\u{2009}") }
+    if name == "zwnj" { return .Some("\u{200c}") }
+    if name == "zwj" { return .Some("\u{200d}") }
+    if name == "larr" { return .Some("\u{2190}") }
+    if name == "rarr" { return .Some("\u{2192}") }
+    if name == "uarr" { return .Some("\u{2191}") }
+    if name == "darr" { return .Some("\u{2193}") }
+    .None
+}
+
+/// Decodes HTML entities for `html_to_text` (matches `postal-mime/src/text-format.ts:decodeHTMLEntities`).
+pub fn decode_html_entities(raw: str) -> str {
+    let bytes: [u8] = raw
+    let n = bytes.len()
+    let first_amp = std.bytes.find_byte(bytes, 0, n, '&')
+    if first_amp >= n {
+        return raw.clone()
+    }
+    let out = std.text.Builder.with_capacity(n)
+    let pos: u64 = 0
+    let amp = first_amp
+    while amp < n {
+        if amp > pos {
+            out.push_str(raw[pos..amp])
+        }
+        let p = amp + 1
+        let decoded = false
+        if p < n {
+            if bytes[p] == '#' {
+                let q = p + 1
+                let is_hex = q < n && (bytes[q] == 'x' || bytes[q] == 'X')
+                if is_hex { q += 1 }
+                let d_start = q
+                let code: u64 = 0
+                let overflow = false
+                while q < n {
+                    let b = bytes[q]
+                    let digit: i32 = if is_hex {
+                        feeds.mime_words.hex_nibble(b)
+                    } else if b >= '0' && b <= '9' {
+                        (b - '0').to_i32()
+                    } else {
+                        -1
+                    }
+                    if digit < 0 { break }
+                    if code <= 0x10ffffu64 {
+                        code = code * (if is_hex { 16 } else { 10 }) + digit.to_u64()
+                    } else {
+                        overflow = true
+                    }
+                    q += 1
+                }
+                if q > d_start && q < n && bytes[q] == ';' {
+                    if overflow || code == 0 || (code >= 0xd800u64 && code <= 0xdfffu64) || code > 0x10ffffu64 {
+                        let _ = out.push_scalar(0xfffdu32)
+                    } else {
+                        let _ = out.push_scalar(c1_replacement(code.to_u32()))
+                    }
+                    pos = q + 1
+                    decoded = true
+                }
+            } else if (bytes[p] >= 'A' && bytes[p] <= 'Z') || (bytes[p] >= 'a' && bytes[p] <= 'z') {
+                let q = p
+                while q < n && ((bytes[q] >= 'A' && bytes[q] <= 'Z') || (bytes[q] >= 'a' && bytes[q] <= 'z') || (bytes[q] >= '0' && bytes[q] <= '9')) {
+                    q += 1
+                }
+                if q < n && bytes[q] == ';' {
+                    if lookup_html_named_entity(raw[p..q].clone()) is .Some(rep) {
+                        out.push_str(rep)
+                        pos = q + 1
+                        decoded = true
+                    }
+                }
+            }
+        }
+        if !decoded {
+            out.push_byte('&')
+            pos = amp + 1
+        }
+        amp = std.bytes.find_byte(bytes, pos, n, '&')
+    }
+    if pos < n {
+        out.push_str(raw[pos..n])
+    }
+    out.finish()
+}
+
 /// Linear-time HTML-to-text conversion matching `postal-mime/src/text-format.ts:htmlToText`.
 pub fn html_to_text(raw: str) -> str {
     // 1. Replace line terminators with \x01 placeholder
@@ -328,7 +482,7 @@ pub fn html_to_text(raw: str) -> str {
         if r_nl < s3n { bld.push_byte('\n') }
         bld.finish()
     }
-    feeds.text.decode_entities(trimmed_nl)
+    decode_html_entities(trimmed_nl)
 }
 
 /// Unfolds RFC 3676 `format=flowed` text (`delsp=yes|no`), matching `mime-node.ts:decodeFlowedText`.

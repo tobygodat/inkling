@@ -474,12 +474,15 @@ fn parse_rfc2822(s: [u8]) -> Option<i64> {
     let slice = s[0..limit]
     let len = slice.len()
 
-    // Skip optional weekday prefix: "Thu," or "Thu "
+    // Skip optional weekday prefix: "Thu," / "Thu " / localized "<word>," (e.g. Italian "mer,")
     while at < len && is_space(slice[at]) { at += 1 }
     if at < len && is_alpha(slice[at]) {
         let w_start = at
         while at < len && is_alpha(slice[at]) { at += 1 }
-        if is_weekday_name(slice, w_start, at) {
+        let after_word = at
+        while after_word < len && is_space(slice[after_word]) { after_word += 1 }
+        let has_comma = after_word < len && slice[after_word] == ','
+        if is_weekday_name(slice, w_start, at) || (has_comma && parse_month_name(slice, w_start, at).is_none()) {
             while at < len && (is_space(slice[at]) || slice[at] == ',') { at += 1 }
         } else {
             // Maybe month-first format ("Nov 20, 2026 ...")
@@ -595,6 +598,18 @@ fn parse_rfc2822(s: [u8]) -> Option<i64> {
                     at += 1
                 }
             }
+        }
+        // Optional AM / PM meridiem
+        let save_ampm = at
+        while at < len && is_space(slice[at]) { at += 1 }
+        let ap_start = at
+        while at < len && is_alpha(slice[at]) { at += 1 }
+        if ap_start < at && eq_ci(slice, ap_start, at, "am") {
+            if hour == 12 { hour = 0 }
+        } else if ap_start < at && eq_ci(slice, ap_start, at, "pm") {
+            if hour < 12 { hour += 12 }
+        } else {
+            at = save_ampm
         }
     }
 
