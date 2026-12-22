@@ -83,10 +83,14 @@ def fixtures():
         yield 'random',str(i),''.join(rng.choice(['<'+t+'>','</'+t+'>','a &amp; b ']) for t in rng.choices(tags,k=rng.randrange(2,30)))
     for f in sorted(Path('../../../apple/Demo').glob('*.html')):yield 'demo',f.name,f.read_text()
     for f in sorted(Path('../../../books/src').rglob('*.rs')):
+        for i,m in enumerate(re.finditer(r'"(<html>[^"\\]*</html>)"',f.read_text())):
+            yield 'source',f.name+'-literal'+str(i),m[1]
         for i,m in enumerate(re.finditer(r'r(#*)"(.*?)"\1',f.read_text(),re.S)):
             s=m[2]
             if re.search(r'<(?:html|head|body|p|article|div|a|span|h1|section|aside|table|img)\b',s,re.I):
-                yield 'source',f.name+str(i),s.replace('{words}','A quiet stretch of coast, just beyond the place where the shore bends. '*6).replace('{{','{').replace('}}','}')
+                for var,value,count in reversed(re.findall(r'let (words|body|comment) = "([^"]+)"\.repeat\((\d+)\)',f.read_text()[:m.start()])):
+                    s=s.replace('{'+var+'}',value*int(count))
+                yield 'source',f.name+str(i),s.replace('{{','{').replace('}}','}')
     for f in sorted(Path(sys.argv[2]).glob('*.epub')):
         with zipfile.ZipFile(f) as z:
             for name in z.namelist():

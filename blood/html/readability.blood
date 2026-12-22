@@ -107,12 +107,18 @@ fn strip(mut d: Dom, body: u64, title: str, base: str, mut budget: u64) fails { 
     for i in ids {
         let t = d.nodes[i].tag.clone()
         if t == "#text" { continue }
+        if t == "img" && !matches(d,i,"[src],[srcset],[data-src],[data-srcset]") { detach(mut d,i); continue }
         let style = lower(attr(d.nodes[i],"style")).replace(" ","")
-        if one(t,"#comment script style noscript template iframe form input button select textarea footer link object embed") || has(d.nodes[i],"hidden") || attr(d.nodes[i],"aria-hidden") == "true" || style.contains("display:none") || style.contains("visibility:hidden") || matches(d,i,".comments,.newsletter-signup,.byline,.sidebar,[role=navigation]") {
+        if one(t,"#comment script style noscript template iframe form input button select textarea link object embed") || has(d.nodes[i],"hidden") || attr(d.nodes[i],"aria-hidden") == "true" || style.contains("display:none") || style.contains("visibility:hidden") || matches(d,i,".comments,.newsletter-signup,.byline,.sidebar,[role=navigation]") {
             detach(mut d,i)
             continue
         }
-        if one(t,"h1 h2") && tidy(text(d,i)) == title { detach(mut d,i); continue }
+        if t == "footer" {
+            if only_element(d,body) != i { detach(mut d,i); continue }
+            d.nodes[i].tag = "div"
+        }
+        if t == "a" && d.nodes[i].first == 0 && !has(d.nodes[i],"href") { detach(mut d,i); continue }
+        if one(t,"h1 h2") && tidy(text(d,i)) == title { d.nodes[i].tag = "#heading"; continue }
         if t == "h1" { d.nodes[i].tag = "h2" }
         if t == "font" { d.nodes[i].tag = "span" }
         for key in ["href","src","poster"] {
@@ -123,7 +129,16 @@ fn strip(mut d: Dom, body: u64, title: str, base: str, mut budget: u64) fails { 
     while j > 0 {
         j -= 1
         let i = ids[j]
-        if one(d.nodes[i].tag,"div p section h1 h2 h3 h4 h5 h6") && text(d,i).trim().is_empty() {
+        if one(d.nodes[i].tag,"div p section header h1 h2 h3 h4 h5 h6") && text(d,i).trim().is_empty() {
+            if d.nodes[i].tag != "p" {
+                let children: u64 = 0
+                let breaks: u64 = 0
+                for k in descendants(d,i) {
+                    if d.nodes[k].parent == i && !d.nodes[k].tag.starts_with("#") { children += 1 }
+                    if one(d.nodes[k].tag,"br hr") { breaks += 1 }
+                }
+                if children != 0 && children != breaks { continue }
+            }
             let media = for k in descendants(d,i) { if one(d.nodes[k].tag,"img video audio svg") { break true } } else { false }
             if !media { detach(mut d,i) }
         }
@@ -161,15 +176,18 @@ pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails {
         clear_children(mut d,body)
         insert(mut d,body,marked[0],0)?
     }
+    replace_breaks(mut d)?
     strip(mut d,body,a.title,base,mut budget)?
     simplify(mut d,body)?
+    trim_paragraphs(mut d,body)
     let best = candidate_root(d,body)
     if best != body {
         clear_children(mut d,body)
         insert(mut d,body,best,0)?
     }
     if best != body && one(d.nodes[best].tag,"aside blockquote main section") { d.nodes[best].tag = "div" }
-    if text(d,body).trim().is_empty() { fail Limit { at: body } }
+    if text(d,body).trim().is_empty() && select(d,"body img").is_empty() { fail Limit { at: body } }
+    tables(mut d,body)?
     let wrapper = add(mut d,0,Node { tag: "div" },0)?
     set(mut d.nodes[wrapper],"id","readability-page-1")?
     set(mut d.nodes[wrapper],"class","page")?
@@ -213,6 +231,34 @@ fn simplify(mut d: Dom, root: u64) fails { Limit } {
     let nodes = descendants(d,root)
     for i in nodes {
         if !one(d.nodes[i].tag,"div section") { continue }
+        let p = d.nodes[i].parent
+        if p == 0 { continue }
+        if d.nodes[i].tag == "div" {
+            paragraphs(mut d,i)?
+            let sole = only_element(d,i)
+            if sole != 0 && d.nodes[sole].tag == "p" {
+                let size = text(d,sole).len()
+                let linked: u64 = 0
+                for c in descendants(d,sole) { if d.nodes[c].tag == "a" { linked += text(d,c).len() } }
+                if linked*4 < size || size == 0 { insert(mut d,p,sole,i)?; detach(mut d,i) }
+            } else {
+                let blocks = for c in descendants(d,i) {
+                    if one(d.nodes[c].tag,"blockquote dl div img ol p pre table ul") { break true }
+                } else { false }
+                if !blocks { d.nodes[i].tag = "p" }
+                if sole != 0 && d.nodes[sole].tag == "img" {
+                    let para = add(mut d,p,Node { tag: "p" },i)?
+                    insert(mut d,para,sole,0)?
+                    detach(mut d,i)
+                }
+            }
+        }
+    }
+    let k = nodes.len()
+    while k > 0 {
+        k -= 1
+        let i = nodes[k]
+        if !one(d.nodes[i].tag,"div section") { continue }
         let only = only_element(d,i)
         let p = d.nodes[i].parent
         if p == 0 { continue }
@@ -221,23 +267,104 @@ fn simplify(mut d: Dom, root: u64) fails { Limit } {
             for a in attrs { set(mut d.nodes[only],a.key,a.value)? }
             insert(mut d,p,only,i)?
             detach(mut d,i)
-        } else if d.nodes[i].tag == "div" {
-            if only != 0 && d.nodes[only].tag == "p" {
-                let size = text(d,only).len()
-                let linked: u64 = 0
-                for c in descendants(d,only) { if d.nodes[c].tag == "a" { linked += text(d,c).len() } }
-                if linked*4 < size || size == 0 { insert(mut d,p,only,i)?; detach(mut d,i) }
-            } else {
-                let blocks = for c in descendants(d,i) {
-                    if one(d.nodes[c].tag,"blockquote dl div img ol p pre table ul") { break true }
-                } else { false }
-                if !blocks { d.nodes[i].tag = "p" }
-                if only != 0 && d.nodes[only].tag == "img" {
-                    let para = add(mut d,p,Node { tag: "p" },i)?
-                    insert(mut d,para,only,0)?
-                    detach(mut d,i)
-                }
-            }
         }
+    }
+}
+
+fn phrasing(n: Node) -> bool {
+    one(n.tag,"#text a abbr audio b bdi bdo br button canvas cite code data datalist dfn em embed i img input kbd label mark math meter noscript object output picture progress q ruby samp select slot small span strong sub sup svg textarea time u var video wbr")
+}
+fn whitespace(n: Node) -> bool {
+    n.tag == "br" || (n.tag == "#text" && n.data.trim().is_empty())
+}
+fn paragraphs(mut d: Dom, i: u64) fails { Limit } {
+    let j = d.nodes[i].first
+    while j != 0 {
+        if !inline_content(d,j) || whitespace(d.nodes[j]) { j = d.nodes[j].next; continue }
+        let para = add(mut d,i,Node { tag: "p" },j)?
+        while j != 0 && inline_content(d,j) {
+            let next = d.nodes[j].next
+            insert(mut d,para,j,0)?
+            j = next
+        }
+        let last = d.nodes[para].last
+        while last != 0 && whitespace(d.nodes[last]) {
+            detach(mut d,last)
+            last = d.nodes[para].last
+        }
+    }
+}
+fn following_break(d: Dom, i: u64) -> u64 {
+    let j = d.nodes[i].next
+    while j != 0 && d.nodes[j].tag == "#text" && whitespace(d.nodes[j]) { j = d.nodes[j].next }
+    if d.nodes[j].tag == "br" { j } else { 0 }
+}
+fn replace_breaks(mut d: Dom) fails { Limit } {
+    for i in select(d,"br") {
+        let p = d.nodes[i].parent
+        if p == 0 { continue }
+        let next = following_break(d,i)
+        if next == 0 { continue }
+        while next != 0 {
+            let after = following_break(d,next)
+            detach(mut d,next)
+            next = after
+        }
+        d.nodes[i].tag = "p"
+        d.nodes[i].attrs.clear()
+        let j = d.nodes[i].next
+        while j != 0 && inline_content(d,j) {
+            if d.nodes[j].tag == "br" && following_break(d,j) != 0 { break }
+            let after = d.nodes[j].next
+            insert(mut d,i,j,0)?
+            j = after
+        }
+        let last = d.nodes[i].last
+        while last != 0 && whitespace(d.nodes[last]) {
+            detach(mut d,last)
+            last = d.nodes[i].last
+        }
+        if d.nodes[p].tag == "p" { d.nodes[p].tag = "div" }
+    }
+}
+fn inline_content(d: Dom, i: u64) -> bool {
+    if !one(d.nodes[i].tag,"a del ins") { return phrasing(d.nodes[i]) }
+    if d.nodes[i].first == 0 { return false }
+    for j in descendants(d,i) {
+        if !phrasing(d.nodes[j]) && !one(d.nodes[j].tag,"del ins") { return false }
+    }
+    true
+}
+fn trim_paragraphs(mut d: Dom, root: u64) {
+    for i in descendants(d,root) {
+        if d.nodes[i].tag == "#heading" { detach(mut d,i); continue }
+        if one(d.nodes[i].tag,"p div") && text(d,i).trim().is_empty() {
+            let media = for k in descendants(d,i) { if one(d.nodes[k].tag,"img video audio svg") { break true } } else { false }
+            if !media { detach(mut d,i) }
+        } else if d.nodes[i].tag == "br" {
+            let j = d.nodes[i].next
+            while j != 0 && d.nodes[j].tag.starts_with("#") { j = d.nodes[j].next }
+            if d.nodes[j].tag == "p" { detach(mut d,i) }
+        }
+    }
+}
+fn tables(mut d: Dom, root: u64) fails { Limit } {
+    for i in descendants(d,root) {
+        if d.nodes[i].tag != "table" { continue }
+        let row = only_element(d,i)
+        if d.nodes[row].tag == "tbody" { row = only_element(d,row) }
+        if d.nodes[row].tag != "tr" { continue }
+        let cell = only_element(d,row)
+        if d.nodes[cell].tag != "td" { continue }
+        let name = "p"
+        let j = d.nodes[cell].first
+        while j != 0 {
+            if !inline_content(d,j) { name = "div"; break }
+            j = d.nodes[j].next
+        }
+        d.nodes[cell].tag = move name
+        let p = d.nodes[i].parent
+        insert(mut d,p,cell,i)?
+        detach(mut d,i)
     }
 }
