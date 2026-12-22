@@ -29,11 +29,12 @@ export async function run(module, initial, host, signal) {
   try {
     for (let i=0;i<10000;i++) {
       signal?.throwIfAborted()
-      const [op,next,data] = transition(module,state)
+      const [op,next,data,memo] = transition(module,state)
       if(op==="return") return next
       if(!next) return host(op,data)
       const result = await host(op,data)
       state.phase=next
+      if(memo) state.memo=memo
       if(result!==undefined) state[next]=result
     }
     throw Error("command limit")

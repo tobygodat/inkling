@@ -42,12 +42,43 @@ async function dispatch(kind,env,req,ctx,extra={}) {
   const url = req && new URL(req.url)
   const state={kind,path:url?.pathname,method:req?.method,query:url && Object.fromEntries(url.searchParams),
     origin:env.PUBLIC_URL,owner:env.OWNER_EMAIL,client:env.GOOGLE_CLIENT_ID,secret:env.GOOGLE_CLIENT_SECRET,
-    scope:ctx?.auth?.scope,now:Date.now(),length:Number(req?.headers.get("content-length")),
+    scope:ctx?.auth?.scope,now:Date.now(),iso:new Date().toISOString(),jitter:Math.floor(Math.random()*1000),length:Number(req?.headers.get("content-length")),
     authorization:req?.headers.get("authorization"),hasBody:!!req?.body,type:req?.headers.get("content-type"),...extra}
   let headers=new Headers(), approved, resumed, buffer, stream
   const api=()=>servers(env).auth.getOAuthApi(env)
   async function host(op,data) {
     switch(op) {
+      case "child": return dispatch(data[0],env,req,ctx,data[1])
+      case "attempt": return dispatch(data[0],env,req,ctx,data[1]).catch(()=>null)
+      case "sequence":
+        for(const item of data[2]) await dispatch(data[0],env,req,ctx,{...data[1],item})
+        return data[3]
+      case "hashes": return Promise.all(data.map(sha256Hex))
+      case "status": return (await fetch(data[0],{headers:data[1]})).status
+      case "send": return fetch(data[0],{method:"POST",headers:data[1],body:JSON.stringify(data[2])}).then(r=>r.ok,()=>false)
+      case "times": return data.map(x=>Date.parse(x))
+      case "lists": return Promise.all(data.map(async ([url,query,headers])=>{
+        const response=await fetch(url+"?"+new URLSearchParams(query),{headers})
+        return response.ok ? response.json() : null
+      }))
+      case "download": {
+        const res=await fetch(data)
+        stream=res.body
+        return {ok:res.ok && !!stream,status:res.status,bytes:Number(res.headers.get("content-length")??NaN)}
+      }
+      case "cancel": return stream?.cancel()
+      case "storeStream": return env.FILES.put(data,stream).then(()=>true,()=>false)
+      case "seal": case "open": {
+        const bytes=x=>Uint8Array.from(atob(x),c=>c.charCodeAt(0))
+        const raw=bytes(env.SECRET_KEY)
+        if(raw.length!==32) throw Error("Invalid key size")
+        const key=await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt","decrypt"])
+        if(op==="seal") {
+          const iv=crypto.getRandomValues(new Uint8Array(data[0]))
+          return [b64(iv),b64(await crypto.subtle.encrypt({name:"AES-GCM",iv},key,encoder.encode(data[1])))]
+        }
+        return new TextDecoder().decode(await crypto.subtle.decrypt({name:"AES-GCM",iv:bytes(data[0])},key,bytes(data[1])))
+      }
       case "headers": for(const [k,v] of Object.entries(data)) headers.set(k,v); return
       case "equal": {
         const [name,given]=data
@@ -142,3 +173,5 @@ export default {
     catch(e) { console.error(e); return dispatch("error",env) }
   }
 }
+export const pushHighlightsToReadwise=(env,token)=>dispatch("push",env,null,null,{token})
+export const poll=env=>dispatch("poll",env)
