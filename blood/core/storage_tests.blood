@@ -1,0 +1,125 @@
+namespace core.storage_tests
+
+test "document title is the first nonempty line without hashes" {
+    for (text,title) in [("# On keeping accounts\n\nEvery list I keep","On keeping accounts"),
+        ("\n\n  Letter to the board  \nDear all","Letter to the board"),("### Chapter four","Chapter four"),
+        ("The ferry","The ferry"),("#\n\nBody",""),(" \n ","")] {
+        assert core.documents.title(text) == title
+    }
+}
+
+test "newest first, markdown only, restore and last open" {
+    provide { std.sys.MemFs } {
+        let d = core.documents.Documents.new("data")
+        assert d.list().is_empty()
+        for (id,text,t) in [("a","# Old",1i64),("b","New",30i64),("c","Middle",10i64),("d","Also middle",10i64)] {
+            d.restore(id,text,std.time.Timestamp { ns: t*60000000000 })?
+        }
+        std.sys.write_text("data/documents/notes.txt","other")?
+        std.sys.write_text("data/documents/x.tmp","incomplete")?
+        let list = d.list()
+        assert list.len() == 4
+        assert list[0].id == "b" && list[1].id == "d" && list[2].id == "c" && list[3].title == "Old"
+        assert d.last_open(.Some("c")) == .Some("c")
+        assert d.last_open(.Some("gone")) == .Some("b")
+        d.remove("b")?
+        d.remove("b")?
+        assert d.last_open(.None) == .Some("d")
+    }
+}
+
+test "legacy migration preserves every distinct draft and is idempotent" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let values: Vec<Option<str>> = [.None,.Some(""),.Some(" \n"),.Some("a"),.Some("b"),.Some("猫"),.Some("a b"),.Some("a\nb")]
+        let n = 0u64
+        for old in values {
+            for there in values {
+                n += 1
+                let data = "data$n"
+                let d = core.documents.Documents.new(data)
+                std.sys.Fs.make_dir_all(data)?
+                let expected = 0u64
+                if there is .Some(t) { d.write("draft",t)?; expected += 1 }
+                if old is .Some(t) {
+                    std.sys.write_text("$data/draft.md",t)?
+                    if !core.words.trim(t).is_empty() && old != there { expected += 1 }
+                }
+                d.migrate(data)?
+                let once = d.list()
+                assert !std.sys.Fs.exists("$data/draft.md")?
+                assert once.len() == expected
+                if there is .Some(t) { assert d.read("draft")? == t }
+                if old is .Some(t) && !core.words.trim(t).is_empty() {
+                    let found = false
+                    for doc in once { if d.read(doc.id)? == t { found = true } }
+                    assert found
+                }
+                d.migrate(data)?
+                assert d.list() == once
+            }
+        }
+    }
+}
+
+test "conversation keeps latest 200 with citations and survives relaunch" {
+    provide { std.sys.MemFs } {
+        let c = core.conversation.Conversation.load("data")
+        assert c.turns.is_empty()
+        for i in 0..402 {
+            let cite = core.conversation.Citation { n: 1, item: "b", title: "Walden", place: "Economy", chapter: 2, start: i, end: i+4, words: "猫" }
+            c.push(core.conversation.Turn { asked: "Q$i", context: "Inbox", answer: "Answer\n$i", citations: [cite], edit: i%2 == 1, made: i })
+            if i < 5 || i == 401 {
+                c.save("data")?
+                assert core.conversation.Conversation.load("data") == c
+            }
+        }
+        assert c.turns.len() == 200 && c.turns[0].made == 202
+        std.sys.write_text("data/conversation.json","{ not json")?
+        assert core.conversation.Conversation.load("data").turns.is_empty()
+        std.sys.write_text("data/conversation.json",r#"{"turns":[{"asked":"q","answer":"a","context":"","made":1}]}"#)?
+        assert core.conversation.Conversation.load("data").turns.len() == 1
+    }
+}
+
+test "settings and independent reading layout survive a reload" {
+    provide { std.sys.MemFs } {
+        let s = core.store.Settings.load("data")
+        assert s.document.is_none()
+        s.provider = .Gemini
+        s.set_model(.Gemini," custom-model ")
+        s.document = .Some("1763200000000")
+        s.set_synced(false,.Writing)
+        s.change_look(.Reading) { mut a => a.mode = .Sepia }
+        s.reading.pages = .Paged
+        s.reading.density = .Comfortable
+        s.save("data")?
+        let back = core.store.Settings.load("data")
+        assert back == s
+        assert back.model(.Gemini) == "custom-model"
+        assert back.model(.Claude) == "claude-sonnet-5-5"
+    }
+}
+
+test "missing key names provider, fake backend needs no key" {
+    let keys = std.sync.Shared.new_mutex(Map.new<str,str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    let empty = std.sys.EnvMap.empty()
+    provide { core.store.MemoryKeys(keys), std.sys.Env.Fixed(move empty) } {
+        let s = core.store.Settings.decode("{}")
+        let req = core.ask.Request.new("Once",.FixGrammar)?
+        let missing = try core.store.backend_for_request(s,req)
+        assert missing is .Err(.Claude)
+        let secret = core.store.Secret.ApiKey(.Claude)
+        secret.set(" sk-test ")?
+        assert secret.has()
+        assert core.store.backend_for_request(s,req)? is .Live { .. }
+        secret.remove()?
+        assert !secret.has()
+    }
+    let env = std.sys.EnvMap.empty().set("INKLING_FAKE_AI","1")?.set("INKLING_FAKE_DELAY_MS","0")?
+    provide { core.store.MemoryKeys(keys), std.sys.Env.Fixed(move env) } {
+        assert core.store.headless()
+        let backend = core.store.backend_for(core.store.Settings.decode("{}"),{ => "answer" })?
+        assert backend is .Fake { text: "answer", delay_ms: 0 }
+    }
+}
