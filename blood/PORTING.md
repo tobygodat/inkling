@@ -43,6 +43,10 @@ Security. Never use Blood's `pkg/tls`, `pkg/http` client or `std.crypto` for the
   the original and the port on the same random and fixture input and counts mismatches. Rust can link
   a Blood `staticlib` (`@export` functions taking and filling byte slices). Keep drivers in `blood/compare/<lane>/`.
 - Before you finish: `blood check`, `blood test` and `blood lint` from `blood/` all pass, with output shown.
+- Port the algorithm, including the parts that live in a Rust crate we depend on, not an
+  approximation that passes the fixtures. Compare on real files as well as generated ones: the first
+  HTML reader matched all 39 fixtures and lost over 10% of the words on 22 of 130 real pages. Losing
+  text without an error is the worst failure this app can have.
 - Edit only your package, `blood/compare/<lane>/`, and one line in `workspace.blood` if you add a
   package. Never edit files outside `blood/`.
 - Commit on your worktree's branch as you go. Never push, open a PR, deploy, run `wrangler` against
