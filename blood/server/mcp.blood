@@ -1,0 +1,129 @@
+namespace server
+
+fn rpc(id: str, result: str) -> str { json(200,"{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}") }
+fn failure(id: str,code: i64,msg: str) -> str {
+    json(200,"{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${q(msg)}}}")
+}
+fn content(id: str,text: str,error: bool) -> str {
+    let extra = if error { ",\"isError\":true" } else { "" }
+    rpc(id,"{\"content\":[{\"type\":\"text\",\"text\":${q(text)}}]$extra}")
+}
+fn pretty(id: str,raw: str) -> str { content(id,std.json.format_pretty(raw) ?? raw.clone(),false) }
+
+fn mcp(r: std.json.Value,phase: str,b: std.json.Value) -> str {
+    if !present(r,"body") { return failure("null",-32700,"Not JSON.") }
+    if !(b is .Object { .. }) || !(g(b,"id") is .Str(_) | .Null | .Number(_)) || (present(b,"method") && !(g(b,"method") is .Str(_))) {
+        return failure("null",-32600,"Send one JSON-RPC message per request.")
+    }
+    if !present(b,"id") { return answer(202,"null","") }
+    let id = field(b,"id")
+    if !present(b,"method") { return failure(id,-32600,"A request needs a method.") }
+    let method = s(b,"method")
+    let params = g(b,"params")
+    if method=="initialize" {
+        let x = s(params,"protocolVersion")
+        let version = if x=="2025-06-18" || x=="2025-03-26" || x=="2024-11-05" { x.clone() } else { "2025-11-25" }
+        return rpc(id,"{\"protocolVersion\":${q(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"inkling\",\"title\":\"Inkling\",\"version\":\"0.1.0\"},\"instructions\":\"Inkling is the writer's app for writing and reading. These tools read their library of books (EPUBs and PDFs) and their draft. They never change anything. Chapters and positions count from 0.\"}")
+    }
+    if method=="ping" { return rpc(id,"{}") }
+    if method=="tools/list" { return rpc(id,TOOLS) }
+    if method!="tools/call" { return failure(id,-32601,"$method isn't supported.") }
+    let name = s(params,"name")
+    let args = g(params,"arguments")
+    if !(g(params,"name") is .Str(_)) || (present(params,"arguments") && !(args is .Object { .. })) {
+        return failure(id,-32602,"A tool call needs the tool's name, and its arguments as an object.")
+    }
+    if (name=="read_draft" || name=="read_document" || name=="list_documents") && !includes(g(r,"scope"),"draft:read") {
+        return end("insufficient",r#"["library:read","draft:read"]"#)
+    }
+    let list = rows(r,"list")
+    let d = first(r,"list")
+    if name=="read_document" || name=="read_draft" {
+        let draft = name=="read_draft"
+        if !draft && !(g(args,"document_id") is .Str(_)) { return content(id,"document_id is required.",true) }
+        if phase=="body" {
+            if draft { return sql("list","SELECT text FROM documents WHERE deleted = 0 ORDER BY saved_at DESC LIMIT 1","") }
+            return sql("list","SELECT text FROM documents WHERE id = ? AND deleted = 0",field(args,"document_id"))
+        }
+        if !draft && d is .Null { return content(id,"That document couldn't be read: No document has the id ${s(args,"document_id")}.",true) }
+        let text = s(d,"text")
+        if text.trim()=="" { return content(id,if draft { "The draft is empty." } else { "The document is empty." },false) }
+        return content(id,text,false)
+    }
+    if name=="list_documents" || name=="list_books" {
+        let docs = name=="list_documents"
+        if phase=="body" {
+            if docs { return sql("list","SELECT id, substr(text, 1, 512) AS head, strftime('%Y-%m-%dT%H:%M:%SZ',saved_at / 1000,'unixepoch') AS changed FROM documents WHERE deleted = 0 ORDER BY saved_at DESC, id DESC","") }
+            return sql("list","SELECT id,title,author,lower(format) AS format,chapters,chapter,fraction,coalesce(min(1,max(0,(chapter+fraction)/chapters)),0) AS progress FROM books ORDER BY added DESC","")
+        }
+        let out: Vec<str> = []
+        for i in 0..count(list) {
+            let row = at(list,i)
+            if docs {
+                let head = s(row,"head").trim().split("\n").get(0) ?? ""
+                let j: u64 = 0
+                while j<head.len() && head.byte(j)==35 { j+=1 }
+                out.push("{\"id\":${field(row,"id")},\"title\":${q(head[j..head.len()].trim())},\"changed\":${field(row,"changed")}}")
+            } else {
+                out.push("{\"id\":${field(row,"id")},\"title\":${field(row,"title")},\"author\":${field(row,"author")},\"format\":${field(row,"format")},\"chapters\":${field(row,"chapters")},\"position\":{\"chapter\":${field(row,"chapter")},\"fraction\":${field(row,"fraction")}},\"progress\":${field(row,"progress")}}")
+            }
+        }
+        return pretty(id,"[${std.text.join(out,",")}]")
+    }
+    let book_id = s(args,"book_id")
+    if name=="read_book" {
+        let chapter = present(args,"chapter")
+        let errors: Vec<str> = []
+        if !(g(args,"book_id") is .Str(_)) { errors.push("book_id is required.") }
+        if chapter && !whole(args,"chapter") { errors.push("chapter must be a whole number from 0.") }
+        if errors.len()>0 { return content(id,std.text.join(errors," "),true) }
+        if phase=="body" { return sql("book","SELECT title, author, chapters FROM books WHERE id = ?",q(book_id)) }
+        let row = first(r,"book")
+        if row is .Null { return content(id,"That book couldn't be read: No book in the library has the id $book_id.",true) }
+        let title = s(row,"title")
+        if chapter {
+            if phase=="book" { return sql("list","SELECT text FROM chapters WHERE book_id = ? AND n = ?","${q(book_id)},${field(args,"chapter")}") }
+            let total = n(row,"chapters")
+            if d is .Null { return content(id,"$title has $total chapters, numbered 0 to ${std.num.max(total,1)-1}.",true) }
+            return content(id,s(d,"text"),false)
+        }
+        if phase=="book" { return sql("list","SELECT n, title FROM chapters WHERE book_id = ? ORDER BY n",q(book_id)) }
+        let author = s(row,"author")
+        if author!="" { title.push(" by $author") }
+        title.push("\n\n")
+        for i in 0..count(list) {
+            let c = at(list,i)
+            title.push("${n(c,"n")}. ${s(c,"title")}\n")
+        }
+        return content(id,title,false)
+    }
+    if name=="search_library" {
+        let query = s(args,"query")
+        if query.trim()=="" { return content(id,"query must have some text in it.",true) }
+        if phase=="list" {
+            if count(list)==0 { return content(id,"Nothing in the library matches \"$query\".",false) }
+            return pretty(id,enc(list))
+        }
+        let scope = "books.id = chapters.book_id"
+        let params_sql = ""
+        if book_id!="" {
+            if phase=="body" { return sql("book","SELECT 1 FROM books WHERE id = ?",q(book_id)) }
+            if first(r,"book") is .Null { return content(id,"No book in the library has the id $book_id.",true) }
+            scope.push(" AND books.id = ?")
+            params_sql.push("${q(book_id)},")
+        }
+        let asked = f(args,"limit",20.0)
+        let limit = if asked<1.0 {1u64} else if asked>100.0 {100u64} else {asked.to_u64()}
+        let prefix = "SELECT chapters.book_id, books.title, chapters.n AS chapter, chapters.title AS chapter_title,"
+        let suffix = "ORDER BY books.added DESC, chapters.n LIMIT ?"
+        let length: u64 = 0
+        for c in query.chars() { length+=1 }
+        if length>=3 {
+            let phrase = "\"${query.replace("\"","\"\"")}\""
+            return sql("list","$prefix snippet(chapters_search, 0, '', '', '…', 48) AS passage FROM chapters_search JOIN chapters ON chapters.rowid = chapters_search.rowid JOIN books ON $scope WHERE chapters_search MATCH ? $suffix","$params_sql${q(phrase)},$limit")
+        }
+        sql("list","$prefix substr(chapters.text, max(1, instr(lower(chapters.text), lower(?)) - 120), 240 + length(?)) AS passage FROM chapters JOIN books ON $scope WHERE instr(lower(chapters.text),lower(?)) > 0 $suffix","${q(query)},${q(query)},$params_sql${q(query)},$limit")
+    } else { failure(id,-32602,"There is no tool called $name.") }
+}
+
+const TOOLS: str = r##"{"tools":[{"name":"list_books","title":"List books","description":"Lists the books in the writer's Inkling library, newest first, with each one's id, title, author, format, number of chapters and where the writer is in it.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},{"name":"read_book","title":"Read a book","description":"Without a chapter, gives a book's contents: its chapters, numbered from 0. With a chapter, gives that chapter's text as Markdown.","inputSchema":{"type":"object","properties":{"book_id":{"type":"string","description":"The id list_books gives."},"chapter":{"type":"integer","minimum":0,"description":"Counted from 0."}},"required":["book_id"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},{"name":"search_library","title":"Search the library","description":"Finds text in the library's books, ignoring case. Each hit gives the book, the chapter and the passage around it.","inputSchema":{"type":"object","properties":{"query":{"type":"string","minLength":1},"book_id":{"type":"string","description":"Search only this book."},"limit":{"type":"integer","minimum":1,"maximum":100,"default":20}},"required":["query"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},{"name":"read_draft","title":"Read the draft","description":"Gives the document the writer had open last, as the Markdown they are writing.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},{"name":"list_documents","title":"List documents","description":"Lists the writer's documents, the one changed last first, with each one's id, title and when it last changed.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},{"name":"read_document","title":"Read a document","description":"Gives one of the writer's documents as Markdown.","inputSchema":{"type":"object","properties":{"document_id":{"type":"string","description":"The id list_documents gives."}},"required":["document_id"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}]}"##
