@@ -407,7 +407,21 @@ final class PageStageController: UIViewController, UIGestureRecognizerDelegate {
         guard let pan = recognizer as? BackPan, let page, page.routes.rest.isEmpty, presentedViewController == nil else { return false }
         let way = pan.translation(in: view).x * backwards
         // At rest only back is a way to go. On the move either way catches it.
-        return way > 0 || travel[slot].page < 1
+        return travel[slot].page < 1 || way > 0 && !isRowScrolled(under: pan)
+    }
+
+    /// Whether the finger is on a row that has been scrolled along, which goes back to its start
+    /// before the page does.
+    private func isRowScrolled(under pan: BackPan) -> Bool {
+        var at = pan.start.flatMap { view.hitTest($0, with: nil) }
+        while let here = at, here !== view {
+            if let row = here as? UIScrollView, row.contentSize.width > row.bounds.width + 1 {
+                let start = backwards > 0 ? -row.adjustedContentInset.left : row.contentSize.width + row.adjustedContentInset.right - row.bounds.width
+                if abs(row.contentOffset.x - start) > 1 { return true }
+            }
+            at = here.superview
+        }
+        return false
     }
 
     func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
@@ -462,7 +476,7 @@ private final class StageView: UIView {
 /// A drag along the line, in either direction. It gives up as soon as the finger goes more up or
 /// down than along, so scrolling waits for it no longer than it takes to tell them apart.
 private final class BackPan: UIPanGestureRecognizer {
-    private var start: CGPoint?
+    private(set) var start: CGPoint?
     private var moved: TimeInterval = 0
     private var rested = false
 

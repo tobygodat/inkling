@@ -97,5 +97,46 @@ extension PhoneSnapshots {
         sleep(7)
         assertReading(app, at: start, lines, reopened: true, "a way back turned round by its row")
         app.terminate()
+
+        scrollARowUnderTheSwipe(data: "\(base)/pages-row")
+    }
+
+    /// A row that has been scrolled along goes back to its start before the page does.
+    @MainActor private func scrollARowUnderTheSwipe(data: String) {
+        let app = launch(data: data, demo: true, largeType: true)
+        XCTAssertTrue(row(app, "Walking").waitForExistence(timeout: 20))
+        app.buttons["tab-writing"].tap()
+        let draft = app.buttons["doc-On Keeping a Quiet Desk"].firstMatch
+        XCTAssertTrue(draft.waitForExistence(timeout: 5))
+        draft.tap()
+        let editor = app.textViews["editor"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        sleep(1)
+        let add = app.buttons["ask-add"], foot = add.frame.minY
+        point(0.35, 0.4).tap()
+        let done = app.buttons["Done"]
+        XCTAssertTrue(done.waitForExistence(timeout: 5))
+        sleep(1)
+        point(0.35, 0.4).doubleTap()
+        sleep(1)
+        done.tap()
+        XCTAssertTrue(add.wait(for: \.frame.minY, toEqual: foot, timeout: 5), "the page takes the keyboard's room back")
+        add.tap()
+        let find = app.buttons["suggest-findWord"]
+        XCTAssertTrue(find.waitForExistence(timeout: 5))
+        find.tap()
+        let wording = app.buttons["✓ hushed"]
+        XCTAssertTrue(wording.waitForExistence(timeout: 15))
+        sleep(1)
+        let start = wording.frame.minX, y = wording.frame.midY / app.frame.height
+        swipe(from: 0.9, to: 0.4, at: y)
+        XCTAssertLessThan(wording.frame.minX, start - 40, "the wordings run past the edge")
+        swipe(from: 0.4, to: 0.95, at: y)
+        sleep(1)
+        XCTAssertTrue(wording.exists, "the draft stays open with its wordings")
+        XCTAssertEqual(wording.frame.minX, start, accuracy: 1, "the row went back to its start")
+        swipe(from: 0.2, to: 0.95, at: y)
+        XCTAssertTrue(draft.wait(for: \.isHittable, toEqual: true, timeout: 5), "at its start, the page goes back")
+        app.terminate()
     }
 }

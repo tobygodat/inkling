@@ -314,7 +314,9 @@ struct WritingTextView: UIViewRepresentable {
         coordinator.layoutDelegate.palette = style.palette
 
         if !isFocused && view.isFirstResponder {
-            view.resignFirstResponder()
+            // After this update: on iOS 26 SwiftUI can miss a keyboard that goes during one, and
+            // keeps the page above where it was.
+            DispatchQueue.main.async { view.resignFirstResponder() }
         }
 
         if coordinator.loadedDocId != model.id || coordinator.loadedRevision != model.externalRevision {
