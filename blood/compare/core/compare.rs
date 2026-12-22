@@ -37,6 +37,8 @@ fn run(input: String, expected: Vec<Value>) -> usize {
     bad
 }
 fn main() {
+    words();
+    prompts_and_settings();
     disk();
     providers();
     if std::env::args().any(|a| a == "--providers") {
@@ -261,4 +263,92 @@ fn disk() {
         assert_eq!(docs.read("doc").unwrap(), "# Title\r\n\r\n猫");
     }
     println!("24 Rust → Blood → Rust files, 0 byte mismatches");
+}
+
+fn words() {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut input = String::new();
+    let mut expected = vec![];
+    for line in include_str!("WordBreakTest.txt").lines() {
+        let text = line
+            .split('#')
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .filter_map(|part| u32::from_str_radix(part, 16).ok())
+            .map(|c| char::from_u32(c).unwrap())
+            .collect::<String>();
+        if text.is_empty() {
+            continue;
+        }
+        expected.push(json!([
+            text.split_word_bounds().collect::<Vec<_>>(),
+            text.unicode_words().collect::<Vec<_>>()
+        ]));
+        input += &json!(["words", text]).to_string();
+        input.push('\n');
+    }
+    let count = expected.len();
+    let bad = run(input, expected);
+    println!("{count} Rust word split and count cases, {bad} mismatches");
+    assert_eq!(bad, 0);
+}
+
+fn prompts_and_settings() {
+    use inkling_core::{Ask, Request, Settings};
+    let mut input = String::new();
+    let mut expected = vec![];
+    for draft in [
+        "Once upon a time",
+        "here　i dont think teh big house was very quiet\n",
+        "said 'hello' 🐈.",
+        "word\r\n小さい",
+    ] {
+        for (action, ask) in [
+            ("fix", Ask::FixGrammar),
+            ("word", Ask::FindWord(0..4)),
+            ("next", Ask::NextLine { at: 4 }),
+            ("edit", Ask::Freeform("  tighten  ".into())),
+        ] {
+            let r = Request::new(draft, ask).unwrap();
+            let p = r.prompt();
+            input += &json!([action, draft]).to_string();
+            input.push('\n');
+            expected.push(json!([p.system, p.user, r.fake_answer()]));
+        }
+    }
+    let bad = run(input, expected);
+    println!("16 quick action prompts and canned answers, {bad} mismatches");
+    assert_eq!(bad, 0);
+    let mut input = String::new();
+    let mut expected = vec![];
+    let fields = json!([
+        null,
+        false,
+        true,
+        "Comic Sans",
+        ["junk"],
+        123.6,
+        -2000,
+        9876,
+        "Georgia",
+        "sepia",
+        "dark",
+        "comfortable",
+        "paged",
+        "#fff",
+        "custom",
+        "Charter"
+    ]);
+    for i in 0..512 {
+        let field = |n: usize| &fields[((i * 17 + n * 11) ^ (i >> (n % 8))) % 16];
+        let raw = json!({"provider":"Gemini","models":{"Gemini":"g"},"appearance":{"mode":field(1),"text_size":field(2),"line_spacing":field(3),"markdown":field(4),"maths":field(5),"face":field(6),"page_width":field(7),"custom":{"text":field(8)}},"reading":{"synced":field(9),"pages":field(10),"density":field(11),"look":{"mode":field(12)}}});
+        let s: Settings = serde_json::from_value(raw.clone()).unwrap();
+        input += &json!(["settings", raw.to_string()]).to_string();
+        input.push('\n');
+        expected.push(json!(serde_json::to_string_pretty(&s).unwrap()));
+    }
+    let bad = run(input, expected);
+    println!("512 settings decodes and re-encodes, {bad} mismatches");
+    assert_eq!(bad, 0);
 }

@@ -47,16 +47,45 @@ pub fn Documents.new_id(d: Documents) -> str needs { std.sys.Fs, std.sys.Clock }
     }
     fail std.sys.IoError { kind: .Exists, path: d.dir.clone() }
 }
+/// Read the title and metadata through one descriptor. Scan only to the first
+/// complete nonempty line, even for a book-length draft. Decode after locating
+/// line endings, since a read may split a multi-byte character.
+fn entry(path: str,id: str) -> Document needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    let bytes = std.bytes.Bytes.new()
+    let start = 0u64
+    let at = 0u64
+    while at < 268435456 {
+        let n = std.sys.Fs.read_at(fd,at,if at == 0 { 512 } else { 8192 },mut bytes)?
+        let end = bytes.len()
+        while at < end {
+            if bytes.view_of()[at] == 10 {
+                let line = std.text.from_utf8_slice(bytes.view_of()[start..at])?
+                if !core.words.trim(line).is_empty() { return Document { id: id.clone(), title: title(line), changed: stat.modified } }
+                start = at + 1
+            }
+            at += 1
+        }
+        if n == 0 {
+            let line = std.text.from_utf8_slice(bytes.view_of()[start..end])?
+            return Document { id: id.clone(), title: title(line), changed: stat.modified }
+        }
+    }
+    fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+}
+
 pub fn Documents.list(d: Documents) -> Vec<Document> needs { std.sys.Fs } {
     let out: Vec<Document> = []
     let entries = std.sys.Fs.list(d.dir) ?? return out
-    for entry in entries {
-        if !entry.name.ends_with(".md") || entry.name.starts_with(".") { continue }
-        let id = entry.name[0..entry.name.len()-3].clone()
+    for file in entries {
+        if !file.name.ends_with(".md") || file.name.starts_with(".") { continue }
+        let id = file.name[0..file.name.len()-3].clone()
         let path = d.path(id) ?? continue
-        let stat = std.sys.Fs.stat(path) ?? continue
-        let text = d.read(id) ?? continue
-        out.push(Document { id, title: title(text), changed: stat.modified })
+        let doc = entry(path,id) ?? continue
+        out.push(doc)
     }
     out.sort_by { a,b =>
         if a.changed.ns == b.changed.ns { b.id.cmp(a.id) } else { b.changed.ns.cmp(a.changed.ns) }
@@ -68,8 +97,19 @@ pub fn Documents.last_open(d: Documents, last: Option<str>) -> Option<str> needs
         let stat = try std.sys.Fs.stat(std.path.join(d.dir,"$id.md"))
         if stat is .Ok(s) && s.kind == .File { return .Some(id.clone()) }
     }
-    let list = d.list()
-    if list.is_empty() { .None } else { .Some(list[0].id.clone()) }
+    let entries = std.sys.Fs.list(d.dir) ?? return .None
+    let latest = std.i64.MIN
+    let best = ""
+    for file in entries {
+        if !file.name.ends_with(".md") || file.name.starts_with(".") { continue }
+        let id = file.name[0..file.name.len()-3].clone()
+        let stat = std.sys.Fs.stat(std.path.join(d.dir,file.name)) ?? continue
+        if stat.kind == .File && (stat.modified.ns > latest || (stat.modified.ns == latest && id > best)) {
+            best = id
+            latest = stat.modified.ns
+        }
+    }
+    if best.is_empty() { .None } else { .Some(best) }
 }
 /// Rename preserves the old mtime. Never overwrite an unrelated draft or
 /// discard a source when reading the destination fails.

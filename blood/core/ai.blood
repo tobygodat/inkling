@@ -49,3 +49,21 @@ pub fn start(prompt: Prompt, backend: Backend) needs { Events, host.Http, std.sy
     }
     if !Events.cancelled() { Events.emit(.Done) }
 }
+
+/// The request owner and its worker share the flag. Each closes its own handle.
+pub struct Cancel { priv flag: std.sync.Shared<std.sync.Atomic<bool>> }
+pub fn Cancel.new() -> Cancel { Cancel { flag: std.sync.Shared.new_atomic(false) } }
+pub fn Cancel.share(c: Cancel) -> Cancel { Cancel { flag: c.flag.share() } }
+pub fn Cancel.cancel(c: Cancel) { c.flag.with { a => a.store(true,.Relaxed) } }
+pub fn Cancel.is_cancelled(c: Cancel) -> bool { c.flag.with { a => a.load(.Relaxed) } }
+pub fn Cancel.close(move c: Cancel) { std.sync.Shared.release_atomic(move c.flag) }
+
+test "cancel is visible across shared handles" {
+    let owner = Cancel.new()
+    defer Cancel.close(move owner)
+    let worker = owner.share()
+    defer Cancel.close(move worker)
+    assert !worker.is_cancelled()
+    owner.cancel()
+    assert worker.is_cancelled()
+}

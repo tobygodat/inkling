@@ -9,7 +9,18 @@ pub fn main() {
             let output = std.bytes.Bytes.new()
             for line in input.lines() {
                 let row = std.json.decode<Vec<str>>(line)?
-                let result = if row.len() == 1 { std.json.encode(core.words.split(row[0])) } else if row.len() == 2 { disk(row)? } else if row.len() == 4 { provider(row) } else { review(row) }
+                let result = match row.len() {
+                    1 => std.json.encode(core.words.split(row[0])),
+                    2 => match row[0] {
+                        "disk" => disk(row)?,
+                        "words" => std.json.encode<Vec<Vec<str>>>([core.words.split(row[1]),core.words.unicode_words(row[1])]),
+                        "settings" => std.json.encode(core.store.Settings.decode(row[1]).encode()?),
+                        _ => prompt(row),
+                    },
+                    3 => review(row),
+                    4 => provider(row),
+                    _ => "null",
+                }
                 output.push_str(result)
                 output.push_byte(10)
             }
@@ -92,4 +103,16 @@ fn disk(row: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.
     let docs = core.documents.Documents.new(dir)
     docs.write("doc",docs.read("doc")?)?
     std.json.encode(row)
+}
+
+fn prompt(row: Vec<str>) -> str {
+    let ask: core.ask.Ask = match row[0] {
+        "fix" => .FixGrammar,
+        "word" => .FindWord { start: 0, end: 4 },
+        "next" => .NextLine(4),
+        _ => .Freeform("  tighten  "),
+    }
+    let r = core.ask.Request.new(row[1],ask) ?? return "null"
+    let p = r.prompt()
+    std.json.encode<Vec<str>>([p.system,p.user,r.fake_answer()])
 }

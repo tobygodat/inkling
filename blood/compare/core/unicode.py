@@ -1,7 +1,6 @@
 """Regenerate Unicode 17 tables from the UCD, matching unicode-segmentation 1.13.3."""
 from pathlib import Path
 import subprocess
-import itertools
 
 root = Path(__file__).resolve().parent
 def data(path):
@@ -21,7 +20,7 @@ for span,name in properties('auxiliary/WordBreakProperty.txt'):
     for c in span: table[c]=classes.index(name)
 for path,prop,mask in [('emoji/emoji-data.txt','Extended_Pictographic',32),('DerivedCoreProperties.txt','Alphabetic',64),('extracted/DerivedGeneralCategory.txt',('Nd','Nl','No'),64)]:
     for span,name in properties(path):
-        if name in prop:
+        if name in (prop if isinstance(prop, tuple) else (prop,)):
             for c in span: table[c]|=mask
 # Six printable base-64 digits per transition. No allocation per code point.
 def digits(n,count):
