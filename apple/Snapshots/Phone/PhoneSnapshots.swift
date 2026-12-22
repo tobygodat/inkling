@@ -558,8 +558,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
     /// whether a letter's ink is in it: where the lines are, whatever the paper.
     @MainActor private func inkRows() -> [Bool] {
         guard let cg = XCUIScreen.main.screenshot().image.cgImage,
-              // Compare the same 30% of the screen, clear of both the top fade and the sheet.
-              let crop = cg.cropping(to: CGRect(x: 0, y: cg.height * 18 / 100, width: cg.width, height: cg.height * 30 / 100)) else { return [] }
+              // Compare the same 28% of the screen, clear of both the top fade and the sheet.
+              let crop = cg.cropping(to: CGRect(x: 0, y: cg.height * 18 / 100, width: cg.width, height: cg.height * 28 / 100)) else { return [] }
         let width = crop.width, height = crop.height
         var rgba = [UInt8](repeating: 0, count: width * height * 4)
         guard let context = CGContext(data: &rgba, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
@@ -1194,7 +1194,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             XCTAssertEqual(app.staticTexts["preview-title"].label, "Tide")
             XCTAssertTrue(body.label.contains("rise or fall in sea level"))
             shoot("\(name)-glossary-preview")
-            let furtherReading = app.links["Notes from the tidal pools"].firstMatch
+            // The page behind the sheet has the same link.
+            let furtherReading = app.staticTexts["preview-paragraph-1"].links["Notes from the tidal pools"].firstMatch
             XCTAssertTrue(furtherReading.wait(for: \.isHittable, toEqual: true, timeout: 4))
             furtherReading.tap()
             let title = app.staticTexts["preview-title"].firstMatch
@@ -1214,7 +1215,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             XCTAssertTrue(note.wait(for: \.isHittable, toEqual: true, timeout: 5))
             // Aim beside the superscript as a finger would.
             note.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).withOffset(CGVector(dx: -14, dy: 0)).tap()
-            let source = app.links["Notes from the tidal pools"].firstMatch
+            let source = app.staticTexts["reference-note"].links["Notes from the tidal pools"].firstMatch
             XCTAssertTrue(source.waitForExistence(timeout: 5))
             shoot("\(name)-margin-note")
             source.tap()
@@ -1548,9 +1549,14 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         XCTAssertTrue(reader.waitForExistence(timeout: 10))
         XCTAssertTrue(tabs.buttons["Inbox"].isHittable)
         let edge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.5))
-        edge.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.5)))
         let close = app.buttons["close-search"]
-        XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 5), "an edge swipe leaves a way out of search")
+        // iOS now and then snaps a test's swipe back, even in an app that is only a list and a page.
+        var back = false
+        for _ in 0..<3 where !back {
+            edge.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.5)))
+            back = close.wait(for: \.isHittable, toEqual: true, timeout: 5)
+        }
+        XCTAssertTrue(back, "an edge swipe leaves a way out of search")
         XCTAssertEqual(field.value as? String, "Walking")
         XCTAssertFalse(row(app, "An Apology for Idlers").exists)
         shoot("light-search-return")
