@@ -4,6 +4,7 @@ import { defineConfig } from "vitest/config";
 export default defineConfig(async () => ({
   resolve: {alias:[
     {find:/^\.\.\/src\/(google|index|readwise|highlights|http|feeds|newsletter)$/,replacement:process.cwd()+"/worker.js"},
+    {find:"postal-mime",replacement:process.cwd()+"/node_modules/postal-mime/src/postal-mime.js"},
     {find:"zod",replacement:process.cwd()+"/node_modules/zod/index.js"}
   ]},
   plugins: [
@@ -26,5 +27,5 @@ export default defineConfig(async () => ({
       },
     }),
   ],
-  test: { fileParallelism:false, include:["../../server/test/*.test.ts","*.test.js"], setupFiles: ["../../server/test/setup.ts"] },
+  test: { fileParallelism:false, include:["../../server/test/*.test.ts","*.test.js","../compare/server/*.test.js"], setupFiles: ["../../server/test/setup.ts"] },
 }));

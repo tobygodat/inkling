@@ -48,6 +48,14 @@ async function dispatch(kind,env,req,ctx,extra={}) {
   const api=()=>servers(env).auth.getOAuthApi(env)
   async function host(op,data) {
     switch(op) {
+      case "parse": {
+        const value=transition(wasm,{kind:"parser",input:data})
+        if(Array.isArray(value)) throw Error("Parser unavailable")
+        return value
+      }
+      case "reject": return extra.message.setReject(data)
+      case "purge": return ctx.waitUntil(servers(env).auth.purgeExpiredData(env))
+      case "schedule": for(const task of data) ctx.waitUntil(dispatch(task,env)); return
       case "hash": return sha256Hex(data)
       case "store": return env.FILES.put(data[0],encoder.encode(data[1]))
       case "url": {
@@ -197,6 +205,10 @@ async function dispatch(kind,env,req,ctx,extra={}) {
   }
 }
 export default {
+  async scheduled(controller,env,ctx) { await dispatch("cron",env,null,ctx,{cron:controller.cron}) },
+  async email(message,env,ctx) {
+    ctx.waitUntil(dispatch("mail",env,null,ctx,{message,to:message.to,size:message.rawSize,messageId:message.headers.get("message-id"),configured:env.NEWSLETTER_ADDRESS??"read@tobygodat.com"}))
+  },
   async fetch(req,env,ctx) {
     try { return await dispatch("request",env,req,ctx) }
     catch(e) { console.error(e); return dispatch("error",env) }
@@ -204,3 +216,5 @@ export default {
 }
 export const pushHighlightsToReadwise=(env,token)=>dispatch("push",env,null,null,{token})
 export const poll=env=>dispatch("poll",env)
+export const pollFeeds=env=>dispatch("feeds",env)
+export const matchesNewsletterAddress=(to,configured)=>transition(wasm,{kind:"matches",to,configured})[1]
