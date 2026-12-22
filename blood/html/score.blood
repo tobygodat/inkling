@@ -1,0 +1,220 @@
+// Candidate selection and retries adapted from dom_smoothie 0.20.0
+// (grab.rs, score.rs). See LICENSE.dom_smoothie.
+namespace html
+
+fn contains_any(s: str, words: str) -> bool {
+    for word in words.split(" ") { if s.contains(word) { return true } }
+    false
+}
+fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+fn normalized(s: str) -> str { tidy(s.replace(" "," ")) }
+fn length(d: Dom, i: u64) -> u64 { char_count(normalized(text(d,i))) }
+fn density(d: Dom, i: u64, count: u64) -> f32 {
+    if count == 0 { return 0.0 }
+    let total: f32 = 0.0
+    for c in descendants(d,i) {
+        if d.nodes[c].tag == "a" {
+            let href = attr(d.nodes[c],"href")
+            let factor: f32 = if href.len() > 1 && href.starts_with("#") { 0.3 } else { 1.0 }
+            total += length(d,c).to_f32()*factor
+        }
+    }
+    total/count.to_f32()
+}
+fn unlikely(d: Dom, i: u64) -> bool {
+    if one(attr(d.nodes[i],"role"),"menu menubar complementary navigation alert alertdialog dialog") { return true }
+    if d.nodes[i].tag == "a" { return false }
+    let name = lower("${attr(d.nodes[i],"class")} ${attr(d.nodes[i],"id")}")
+    if name == " " { return false }
+    contains_any(name,"-ad- ai2html banner breadcrumbs combx comment community cover-wrap disqus extra footer gdpr header legends menu related remark replies rss shoutbox sidebar skyscraper social sponsor supplemental ad-break agegate pagination pager popup yom-remote") &&
+        !contains_any(name,"and article body column content layout main mathjax shadow") &&
+        !ancestor(d,i,"table,code",256)
+}
+fn class_weight(n: Node, weigh: bool) -> f32 {
+    let total: f32 = 0.0
+    if weigh {
+        for key in ["class","id"] {
+            let name = lower(attr(n,key))
+            if name.is_empty() { continue }
+            if contains_any(name,"-ad- hidden banner combx comment com- contact footer gdpr masthead media meta outbrain promo related share shoutbox sidebar skyscraper sponsor shopping tags widget") || one("hid",name) { total -= 25.0 }
+            if contains_any(name,"article body content entry hentry h-entry main page post text blog story") { total += 25.0 }
+        }
+    }
+    total
+}
+fn weight(n: Node, weigh: bool) -> f32 {
+    let base: f32 = if n.tag == "div" { 5.0 } else if one(n.tag,"pre td blockquote") { 3.0 } else if one(n.tag,"address ol ul dl dd dt li form") { -3.0 } else if one(n.tag,"h1 h2 h3 h4 h5 h6 th") { -5.0 } else { 0.0 }
+    base+class_weight(n,weigh)
+}
+fn element_count(d: Dom, i: u64) -> u64 {
+    let count: u64 = 0
+    let j = d.nodes[i].first
+    while j != 0 {
+        if !d.nodes[j].tag.starts_with("#") { count += 1 }
+        j = d.nodes[j].next
+    }
+    count
+}
+fn above(d: Dom, p: u64, i: u64) -> bool {
+    let j = d.nodes[i].parent
+    while j != 0 { if j == p { return true }; j = d.nodes[j].parent }
+    false
+}
+fn choose(d: Dom, body: u64, scores: Vec<f32>, ranked: Vec<u64>) -> u64 {
+    if ranked.is_empty() || ranked[0] == body { return body }
+    let best = ranked[0]
+    let parent = d.nodes[best].parent
+    while parent != 0 && parent != body {
+        let shared: u64 = 0
+        for j in 1..ranked.len() {
+            let alt = ranked[j]
+            if scores[alt] >= scores[best]*0.75 && above(d,parent,alt) { shared += 1 }
+        }
+        if shared >= 3 { best = parent; break }
+        parent = d.nodes[parent].parent
+    }
+    parent = d.nodes[best].parent
+    let last = scores[best]
+    let threshold = last/3.0
+    while parent != 0 && parent != body {
+        if scores[parent] > 0.0 {
+            if scores[parent] < threshold { break }
+            if scores[parent] > last { best = parent; break }
+            last = scores[parent]
+        }
+        parent = d.nodes[parent].parent
+    }
+    parent = d.nodes[best].parent
+    while parent != 0 && parent != body && element_count(d,parent) == 1 {
+        best = parent
+        parent = d.nodes[best].parent
+    }
+    best
+}
+fn join_candidates(mut d: Dom, body: u64, weigh: bool) fails { Limit } {
+    let scores: Vec<f32> = []
+    let seen: Vec<bool> = []
+    for _ in d.nodes { scores.push(0.0); seen.push(false) }
+    let order: Vec<u64> = []
+    for i in descendants(d,body) {
+        if !one(d.nodes[i].tag,"section h2 h3 h4 h5 h6 p td pre") { continue }
+        let s = normalized(text(d,i))
+        let size = char_count(s)
+        if size < 25 { continue }
+        let points: f32 = 2.0+std.num.min(size/100,3).to_f32()
+        for c in s.chars() {
+            if c == 44 || c == 1548 || c == 65104 || c == 65040 || c == 65041 || c == 11841 || c == 11828 || c == 11826 || c == 65292 { points += 1.0 }
+        }
+        let p = d.nodes[i].parent
+        for divisor in [1.0f32,2.0,6.0,9.0,12.0] {
+            if p == 0 { break }
+            if !seen[p] {
+                order.push(p)
+                seen[p] = true
+                scores[p] = weight(d.nodes[p],weigh)
+            }
+            scores[p] += points/divisor
+            if p == body { break }
+            p = d.nodes[p].parent
+        }
+    }
+    let ranked: Vec<u64> = []
+    for i in order {
+        if scores[i] <= 0.0 { scores[i] = 0.0; continue }
+        if scores[i] > 5.0 { scores[i] *= 1.0-density(d,i,length(d,i)) }
+        let j = ranked.len()
+        ranked.push(i)
+        while j > 0 && scores[i] > scores[ranked[j-1]] {
+            let prev = ranked[j-1]
+            ranked[j] = prev
+            j -= 1
+        }
+        ranked[j] = i
+        cut(mut ranked,5)
+    }
+    let best = choose(d,body,scores,ranked)
+    if best == body { return }
+    let siblings: Vec<u64> = []
+    let score = if scores[best] > 0.0 { scores[best] } else { weight(d.nodes[best],weigh) }
+    let threshold = std.num.max(score*0.2,10.0)
+    let cls = attr(d.nodes[best],"class")
+    let i = d.nodes[d.nodes[best].parent].first
+    while i != 0 {
+        let keep = i == best
+        if scores[i] > 0.0 {
+            let bonus: f32 = if !cls.is_empty() && attr(d.nodes[i],"class") == cls { score*0.2 } else { 0.0 }
+            if scores[i]+bonus >= threshold { keep = true }
+        } else if d.nodes[i].tag == "p" {
+            let s = normalized(text(d,i))
+            let size = char_count(s)
+            let ratio = density(d,i,size)
+            if (size > 80 && ratio < 0.25) || (size < 80 && size > 0 && ratio == 0.0 && (s.ends_with(".") || s.contains(". "))) { keep = true }
+        }
+        if keep { siblings.push(i) }
+        i = d.nodes[i].next
+    }
+    clear_children(mut d,body)
+    for id in siblings {
+        if !one(d.nodes[id].tag,"article section p ol ul") { d.nodes[id].tag = "div" }
+        insert(mut d,body,id,0)?
+    }
+}
+fn prepare(mut d: Dom, body: u64, weigh: bool, conditional: bool) fails { Limit } {
+    let order = descendants(d,body)
+    for i in order {
+        let tag = d.nodes[i].tag.clone()
+        if one(tag,"footer link aside input textarea select button object embed iframe") || (one(tag,"h1 h2") && class_weight(d.nodes[i],weigh) < 0.0) { detach(mut d,i) }
+    }
+    if conditional {
+        let k = order.len()
+        while k > 0 {
+            k -= 1
+            let i = order[k]
+            if one(d.nodes[i].tag,"div table ul form fieldset") && discard_block(d,i,weigh) { detach(mut d,i) }
+        }
+    }
+}
+fn discard_block(d: Dom, i: u64, weigh: bool) -> bool {
+    let w = class_weight(d.nodes[i],weigh)
+    let s = normalized(text(d,i))
+    let size = char_count(s)
+    let images: u64 = 0
+    let ps: u64 = 0
+    let lis: u64 = 0
+    let headings: u64 = 0
+    let lists: u64 = 0
+    let prose = false
+    let pre = false
+    for j in descendants(d,i) {
+        let t = d.nodes[j].tag.clone()
+        if t == "pre" { pre = true }
+        if t == "img" { images += 1 }
+        if t == "li" { lis += 1 }
+        if t == "p" { ps += 1 }
+        if one(t,"h1 h2 h3 h4 h5 h6") { headings += length(d,j) }
+        if one(t,"ul ol") { lists += length(d,j) }
+        if one(t,"blockquote dl div img ol p pre table ul span li td") && length(d,j) > 0 { prose = true }
+    }
+    if w < 0.0 { return !pre }
+    if s.split(",").len() > 10 { return false }
+    if one(lower(s),"ad advertising advertisement pub publicité werb werbung 广告 реклама anuncio loading loading...") { return true }
+    let list = one(d.nodes[i].tag,"ul ol") || lists*10 > size*9
+    let figure = ancestor(d,i,"figure",256)
+    let ratio = density(d,i,size)
+    let remove = (!figure && images > 1 && ps*2 < images) || (!list && lis > ps+100) ||
+        (!list && !figure && size < 25 && (images == 0 || images > 2) && ratio > 0.0 && headings*10 < size*9) ||
+        (!list && w < 25.0 && ratio > 0.2) || (w >= 25.0 && ratio > 0.5) || (images == 0 && !prose)
+    if list && remove {
+        let j = d.nodes[i].first
+        while j != 0 {
+            if element_count(d,j) > 1 { return true }
+            j = d.nodes[j].next
+        }
+        return images != lis
+    }
+    remove
+}

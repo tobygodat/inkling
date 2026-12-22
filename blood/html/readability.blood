@@ -46,84 +46,21 @@ fn metadata(mut a: Article, base: str) {
         if a.byline.starts_with("By ") || a.byline.starts_with("by ") || a.byline.starts_with("BY ") { a.byline = a.byline[3..].clone().trim() }
     }
 }
-fn weight(n: Node) -> f64 {
-    let score: f64 = if n.tag == "div" { 5.0 } else if one(n.tag,"pre td blockquote") { 3.0 } else if one(n.tag,"address ol ul dl dd dt li form") { -3.0 } else { 0.0 }
-    for key in ["class","id"] {
-        let name = lower(attr(n,key))
-        for pattern in "article body content entry main page post story text".split(" ") {
-            if name.contains(pattern) { score += 25.0; break }
-        }
-        for pattern in "hidden banner comment footer header menu related share sidebar sponsor".split(" ") {
-            if name.contains(pattern) { score -= 25.0; break }
-        }
-    }
-    score
-}
-fn candidate_root(d: Dom, body: u64) -> u64 {
-    let scores: Vec<f64> = []
-    for _ in d.nodes { scores.push(0.0) }
-    let candidates: Vec<u64> = []
-    for i in descendants(d,body) {
-        if !one(d.nodes[i].tag,"p pre td blockquote h2 h3 h4 h5 h6") { continue }
-        let s = text(d,i)
-        let len: u64 = 0
-        let points: f64 = 2.0
-        for c in s.chars() { len += 1; if c == 44 || c == 65292 || c == 12289 { points += 1.0 } }
-        if len < 25 { continue }
-        points += std.num.min(len/100,3).to_f64()
-        let p = d.nodes[i].parent
-        for divisor in [1.0f64,2.0,6.0,9.0,12.0] {
-            if p == 0 { break }
-            if scores[p] == 0.0 { candidates.push(p) }
-            scores[p] += points/divisor
-            p = d.nodes[p].parent
-        }
-    }
-    let best = body
-    let high: f64 = 0.0
-    for i in candidates {
-        let size = text(d,i).len()
-        let linked: u64 = 0
-        for j in descendants(d,i) { if d.nodes[j].tag == "a" { linked += text(d,j).len() } }
-        let score = (scores[i]+weight(d.nodes[i]))*(1.0-linked.to_f64()/std.num.max(size,1).to_f64())
-        if score > high { best = i; high = score }
-    }
-    while best != body {
-        let p = d.nodes[best].parent
-        if p == body || p == 0 { break }
-        let siblings: u64 = 0
-        let j = d.nodes[p].first
-        while j != 0 {
-            if !d.nodes[j].tag.starts_with("#") { siblings += 1 }
-            j = d.nodes[j].next
-        }
-        if siblings > 1 { break }
-        best = p
-    }
-    best
-}
-fn strip(mut d: Dom, body: u64, title: str, base: str, mut budget: u64) fails { Limit } {
+fn strip(mut d: Dom, body: u64, title: str, strip_unlikely: bool) fails { Limit } {
     let ids = descendants(d,body)
     for i in ids {
         let t = d.nodes[i].tag.clone()
         if t == "#text" { continue }
         if t == "img" && !matches(d,i,"[src],[srcset],[data-src],[data-srcset]") { detach(mut d,i); continue }
         let style = lower(attr(d.nodes[i],"style")).replace(" ","")
-        if one(t,"#comment script style noscript template iframe form input button select textarea link object embed") || has(d.nodes[i],"hidden") || attr(d.nodes[i],"aria-hidden") == "true" || style.contains("display:none") || style.contains("visibility:hidden") || matches(d,i,".comments,.newsletter-signup,.byline,.sidebar,[role=navigation]") {
+        if one(t,"#comment script style noscript template dialog") || has(d.nodes[i],"hidden") || (attr(d.nodes[i],"aria-hidden") == "true" && !attr(d.nodes[i],"class").contains("fallback-image")) || style.contains("display:none") || style.contains("visibility:hidden") || (strip_unlikely && unlikely(d,i)) {
             detach(mut d,i)
             continue
-        }
-        if t == "footer" {
-            if only_element(d,body) != i { detach(mut d,i); continue }
-            d.nodes[i].tag = "div"
         }
         if t == "a" && d.nodes[i].first == 0 && !has(d.nodes[i],"href") { detach(mut d,i); continue }
         if one(t,"h1 h2") && tidy(text(d,i)) == title { d.nodes[i].tag = "#heading"; continue }
         if t == "h1" { d.nodes[i].tag = "h2" }
         if t == "font" { d.nodes[i].tag = "span" }
-        for key in ["href","src","poster"] {
-            if has(d.nodes[i],key) { rewrite(mut d,i,key,base,mut budget)? }
-        }
     }
     let j = ids.len()
     while j > 0 {
@@ -178,17 +115,32 @@ pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails {
         insert(mut d,body,marked[0],0)?
     }
     replace_breaks(mut d)?
-    strip(mut d,body,a.title,base,mut budget)?
-    simplify(mut d,body)?
-    trim_paragraphs(mut d,body)
-    let best = candidate_root(d,body)
-    if best != body {
-        clear_children(mut d,body)
-        insert(mut d,body,best,0)?
+    let original = move d
+    let longest: u64 = 0
+    let winner = Dom {}
+    for attempt in 0..4 {
+        let doc = original.clone()
+        strip(mut doc,body,a.title,attempt == 0)?
+        simplify(mut doc,body)?
+        join_candidates(mut doc,body,attempt < 2)?
+        prepare(mut doc,body,attempt < 2,attempt < 3)?
+        trim_paragraphs(mut doc,body)
+        tables(mut doc,body)?
+        let size = length(doc,body)
+        if attempt == 0 || size > longest {
+            longest = size
+            winner = move doc
+        }
+        if longest >= 500 { break }
     }
-    if best != body && one(d.nodes[best].tag,"aside blockquote main section") { d.nodes[best].tag = "div" }
+    d = move winner
+    collapse_nested(mut d,body)?
     if text(d,body).trim().is_empty() && select(d,"body img").is_empty() { fail Limit { at: body } }
-    tables(mut d,body)?
+    for i in descendants(d,body) {
+        for key in ["href","src","poster"] {
+            if has(d.nodes[i],key) { rewrite(mut d,i,key,base,mut budget)? }
+        }
+    }
     let wrapper = add(mut d,0,Node { tag: "div" },0)?
     set(mut d.nodes[wrapper],"id","readability-page-1")?
     set(mut d.nodes[wrapper],"class","page")?
@@ -256,6 +208,9 @@ fn simplify(mut d: Dom, root: u64) fails { Limit } {
             }
         }
     }
+}
+fn collapse_nested(mut d: Dom, root: u64) fails { Limit } {
+    let nodes = descendants(d,root)
     let k = nodes.len()
     while k > 0 {
         k -= 1
