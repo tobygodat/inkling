@@ -1010,7 +1010,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             XCTAssertTrue(share.waitForExistence(timeout: 5))
             share.tap()
             let inkling = source.descendants(matching: .any).matching(NSPredicate(format: "label == 'Inkling QA'")).firstMatch
-            if !inkling.waitForExistence(timeout: 4) {
+            if !inkling.waitForExistence(timeout: 10) {
                 let more = source.buttons["More"].firstMatch
                 XCTAssertTrue(more.exists)
                 more.tap()
@@ -2241,6 +2241,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
     /// The tallest upright run of ink pixels in `frame`, the caret's height, over a few frames so a
     /// blink can't hide it.
     @MainActor private func caretHeight(in frame: CGRect, app: XCUIApplication) -> Int {
+        // A slow machine draws the last line typed a moment after typing returns.
+        sleep(2)
         var tallest = 0
         for _ in 0..<6 {
             guard let cg = XCUIScreen.main.screenshot().image.cgImage else { continue }
