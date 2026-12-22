@@ -1,0 +1,68 @@
+namespace core.providers_tests
+
+fn live(p: core.ai.Provider, status: u16, body: str, cancel: bool) -> core.mock.State {
+    let chunks: Vec<Vec<u8>> = []
+    for byte in std.bytes.of_str(body) { chunks.push([byte]) }
+    core.mock.run(.Live { provider: p, model: p.default_model(), key: "sk-test-0123456789abcdef" },
+        core.mock.State { status, chunks, cancel_first: cancel })
+}
+
+fn good(p: core.ai.Provider) -> str {
+    match p {
+        .Claude => "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"upon\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" a time\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        .Gemini => "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"upon\"}],\"role\":\"model\"},\"index\":0}]}\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" a time\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}]}\n\n",
+        .ChatGpt => "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"upon\",\"sequence_number\":1}\n\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\" a time\",\"sequence_number\":2}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":null,\"incomplete_details\":null},\"sequence_number\":3}\n\n",
+    }
+}
+test "requests stream deltas from byte fragments and close exactly once" {
+    for p in [core.ai.Provider.Claude,core.ai.Provider.Gemini,core.ai.Provider.ChatGpt] {
+        let state = live(p,200,good(p),false)
+        let expected: Vec<core.ai.AiEvent> = [.Delta("upon"),.Delta(" a time"),.Done]
+        assert state.events == expected
+        assert state.closed == 1
+        let req = state.seen ?? fail std.NotFound {}
+        assert req.method == "POST"
+        assert req.headers[0].value == "application/json"
+        let body = std.text.from_utf8(req.body)?
+        assert body.contains("Be brief.") && body.contains("Once")
+        match p {
+            .Claude => {
+                assert req.url.ends_with("/v1/messages")
+                assert req.headers[1].name == "x-api-key" && req.headers[2].value == "2026-10-21"
+                assert req.headers[3].value == "server-side-fallback-2026-07-01"
+                assert body.contains("\"fallbacks\":\"default\"")
+            },
+            .Gemini => {
+                assert req.url.ends_with("/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse")
+                assert req.headers[1].name == "x-goog-api-key" && body.contains("\"thinkingLevel\":\"low\"")
+            },
+            .ChatGpt => {
+                assert req.url.ends_with("/v1/responses")
+                assert req.headers[1].value == "Bearer sk-test-0123456789abcdef" && body.contains("\"store\":false")
+            },
+        }
+        let cancelled = live(p,200,good(p),true)
+        assert cancelled.events.len() == 1 && cancelled.events[0] == .Delta("upon")
+        assert cancelled.at < cancelled.chunks.len() && cancelled.closed == 1
+        let cut = live(p,200,"",false)
+        assert cut.events[0] == .Failed(core.providers.Failure.Cut.message(p))
+    }
+}
+test "bad keys, offline, redaction, rate limits and model validation" {
+    for p in [core.ai.Provider.Claude,core.ai.Provider.Gemini,core.ai.Provider.ChatGpt] {
+        let body = if p == .Gemini { r#"{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}"# } else { r#"{"error":{"message":"sk-test-0123456789abcdef"}}"# }
+        let status = if p == .Gemini { 400u16 } else { 401u16 }
+        assert live(p,status,body,false).events[0] == .Failed(core.providers.Failure.BadKey.message(p))
+    }
+    assert live(.ChatGpt,400,r#"{"error":{"message":"Project for sk-test-0123456789abcdef is suspended."}}"#,false).events[0] == .Failed("ChatGPT: Project for [key] is suspended.")
+    assert live(.Claude,0,"",false).events[0] == .Failed(core.providers.Failure.Offline.message(.Claude))
+    assert live(.Claude,429,"",false).events[0] == .Failed(core.providers.Failure.RateLimited.message(.Claude))
+    assert core.providers.http_error(.Gemini,404,"","gemini-9").message(.Gemini) == "Gemini has no model called \"gemini-9\". Check the model in Settings."
+    let prompt = core.ai.Prompt { system: "s", user: "u" }
+    for model in ["gemini/../x","a?b","a b",""] {
+        let result = try core.providers.request(.Gemini,model,"k",prompt)
+        assert result is .Err(.UnknownModel(_))
+    }
+    let result = try core.providers.request(.Claude,"m","sk bad\nkey",prompt)
+    assert result is .Err(.BadKey)
+}

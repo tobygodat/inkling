@@ -37,6 +37,10 @@ fn run(input: String, expected: Vec<Value>) -> usize {
     bad
 }
 fn main() {
+    providers();
+    if std::env::args().any(|a| a == "--providers") {
+        return;
+    }
     let src = include_str!("../../../core/src/review/tests.rs");
     let raw = src
         .split_once("= &[")
@@ -118,5 +122,80 @@ fn main() {
         bad += run(input, expected);
     }
     println!("200000 reviews, {bad} mismatches");
+    assert_eq!(bad, 0);
+}
+
+#[path = "../../../core/src/mock.rs"]
+mod mock;
+fn providers() {
+    use inkling_core::{Cancel, Prompt, Provider, providers::stream_at};
+    let prompt = Prompt {
+        system: "Be brief.".into(),
+        user: "Once".into(),
+    };
+    let mut input = String::new();
+    let mut expected = vec![];
+    for p in Provider::ALL {
+        let (delta, end, error) = match p {
+            Provider::Claude => (
+                r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi 🐈"}}"#,
+                r#"{"type":"message_stop"}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"refusal"}}"#,
+            ),
+            Provider::Gemini => (
+                r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"ignore"},{"text":"Hi 🐈"}]}}]}"#,
+                r#"{"candidates":[{"finishReason":"STOP"}]}"#,
+                r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#,
+            ),
+            Provider::ChatGpt => (
+                r#"{"type":"response.output_text.delta","delta":"Hi 🐈"}"#,
+                r#"{"type":"response.completed"}"#,
+                r#"{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded"}}}"#,
+            ),
+        };
+        for model in [p.default_model(), "other-model"] {
+            for (status, body) in [
+                (200, format!("data: {delta}\r\n\r\ndata: {end}\n\n")),
+                (200, format!("data: {delta}\n\n")),
+                (200, format!("data: {delta}\n\ndata: {error}\n\n")),
+                (401, "{}".into()),
+                (503, "{}".into()),
+                (429, "{}".into()),
+            ] {
+                let (base, seen) = mock::serve(if status == 200 {
+                    mock::Reply::Stream {
+                        events: vec![body.clone()],
+                        hold: false,
+                    }
+                } else {
+                    mock::Reply::Status {
+                        code: status,
+                        body: body.clone(),
+                    }
+                });
+                let mut pieces = vec![];
+                let error = stream_at(
+                    &base,
+                    p,
+                    model,
+                    "test-key",
+                    &prompt,
+                    &Cancel::default(),
+                    &mut |s| pieces.push(s),
+                )
+                .err()
+                .unwrap_or_default();
+                let req = seen.recv().unwrap();
+                assert!(req.line.starts_with("POST "));
+                assert_eq!(req.header("content-type"), Some("application/json"));
+                input += &json!([p, model, status.to_string(), body]).to_string();
+                input.push('\n');
+                expected.push(json!({"body":req.body,"pieces":pieces,"error":error}));
+            }
+        }
+    }
+    let n = expected.len();
+    let bad = run(input, expected);
+    println!("{n} provider requests and responses, {bad} mismatches");
     assert_eq!(bad, 0);
 }

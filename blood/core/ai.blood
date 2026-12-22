@@ -1,0 +1,51 @@
+namespace core.ai
+
+@derive(Copy, Eq, Show)
+pub enum Provider { Claude, Gemini, ChatGpt }
+pub fn Provider.label(p: Provider) -> str {
+    match p { .Claude => "Claude", .Gemini => "Gemini", .ChatGpt => "ChatGPT" }
+}
+pub fn Provider.id(p: Provider) -> str {
+    match p { .Claude => "claude", .Gemini => "gemini", .ChatGpt => "chatgpt" }
+}
+pub fn Provider.default_model(p: Provider) -> str {
+    match p { .Claude => "claude-sonnet-5-5", .Gemini => "gemini-3.8-flash", .ChatGpt => "gpt-6.1-terra" }
+}
+@derive(Eq, Show, std.Json)
+pub struct Prompt { system: str, user: str }
+@derive(Eq, Show)
+pub enum AiEvent { Delta(str), Done, Failed(str) }
+pub enum Backend { Fake { text: str, delay_ms: u64 }, Live { provider: Provider, model: str, key: str } }
+
+/// One sink per request. The UI can cancel from another thread or from emit.
+/// Run start on the host's worker since host.Http is a non-shareable service.
+pub service Events {
+    fn cancelled() -> bool;
+    fn emit(event: AiEvent);
+}
+
+pub fn start(prompt: Prompt, backend: Backend) needs { Events, host.Http, std.sys.Clock } {
+    if Events.cancelled() { return }
+    match backend {
+        .Fake { text, delay_ms } => {
+            let at = 0u64
+            while at < text.len() {
+                let end = std.num.min((text.find_from(" ",at) ?? text.len())+1,text.len())
+                if Events.cancelled() { return }
+                std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(delay_ms,9223372036854u64).to_i64() * 1000000 })
+                if Events.cancelled() { return }
+                Events.emit(.Delta(text[at..end].clone()))
+                at = end
+            }
+        },
+        .Live { provider, model, key } => {
+            let secret = core.words.trim(key)
+            let result = try core.providers.stream(provider,core.words.trim(model),secret,prompt)
+            if result is .Err(error) {
+                if !Events.cancelled() { Events.emit(.Failed(core.providers.redact(error.message(provider),secret))) }
+                return
+            }
+        },
+    }
+    if !Events.cancelled() { Events.emit(.Done) }
+}

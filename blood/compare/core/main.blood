@@ -9,7 +9,7 @@ pub fn main() {
             let output = std.bytes.Bytes.new()
             for line in input.lines() {
                 let row = std.json.decode<Vec<str>>(line)?
-                let result = if row.len() == 1 { std.json.encode(core.words.split(row[0])) } else { review(row) }
+                let result = if row.len() == 1 { std.json.encode(core.words.split(row[0])) } else if row.len() == 4 { provider(row) } else { review(row) }
                 output.push_str(result)
                 output.push_byte(10)
             }
@@ -38,4 +38,24 @@ fn review(row: Vec<str>) -> str {
     let s = r.stats()
     r.accept_rest()
     std.json.encode(Compared { all: all.edits(), mixed, added: s.words_added, removed: s.words_removed, result: r.result() })
+}
+
+@derive(std.Json)
+struct Wire { body: str, pieces: Vec<str>, error: str }
+
+fn provider(row: Vec<str>) -> str {
+    let p: core.ai.Provider = match row[0] { "Claude" => .Claude, "Gemini" => .Gemini, _ => .ChatGpt }
+    let state = core.mock.run(.Live { provider: p, model: row[1].clone(), key: "test-key" },
+        core.mock.State { status: (std.num.parse_u64(row[2]) ?? 200).to_u16(), chunks: [std.bytes.of_str(row[3])] })
+    let req = state.seen ?? return "null"
+    let pieces: Vec<str> = []
+    let error = ""
+    for event in state.events {
+        match event {
+            .Delta(s) => { pieces.push(s.clone()) },
+            .Failed(e) => { error = e.clone() },
+            .Done => (),
+        }
+    }
+    std.json.encode(Wire { body: std.text.from_utf8(req.body) ?? "", pieces, error })
 }
