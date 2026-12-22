@@ -20,8 +20,7 @@ books/fetch-fixtures.sh. The reported run used the shared checkout's existing
 Pride and Prejudice and Walden archives. The build copies the Blood package
 and driver to a disposable workspace under target. Cargo compiles the Rust
 article functions from the checkout via build.rs and dom_smoothie 0.20.0.
-The oracle substitutes split_whitespace for epub::collapse, which differs
-around nonbreaking spaces. The test URL is https://shore.example/page.
+The oracle also compiles the checkout's epub::collapse. The test URL is https://shore.example/page.
 The article comparison includes Inkling's stream moves and notes and compares
 the Readability wrapper plus appended notes, with title compared separately.
 Null on both sides counts as a match. The Rust oracle does not invoke the
