@@ -1,0 +1,91 @@
+namespace core.myers
+
+@derive(Copy)
+pub struct Span { x: u64, y: u64, end_x: u64, end_y: u64 }
+
+/// Match similar 2.7's descending diagonals, strict tie break, and start of
+/// the middle snake. The forward and reverse frontiers share one buffer.
+fn middle(a: Vec<str>, b: Vec<str>, s: Span) -> (u64, u64) {
+    let n = (s.end_x - s.x).to_i64()
+    let m = (s.end_y - s.y).to_i64()
+    let delta = n - m
+    let limit = (n + m + 1) / 2
+    let width = limit * 2 + 3
+    let v: Vec<i64> = []
+    for _ in 0..(2 * width).to_u64() { v.push(0) }
+    let d = 0i64
+    while d <= limit {
+        for pass in 0..2 {
+            let back = pass == 1
+            let offset = limit + 1 + pass.to_i64() * width
+            let opposite = limit + 1 + (1 - pass.to_i64()) * width
+            let k = d
+            while k >= -d {
+                let i = (offset + k).to_u64()
+                let x = if k == -d || (k != d && v[i-1] < v[i+1]) { v[i+1] } else { v[i-1] + 1 }
+                let y = x - k
+                let x0 = x
+                while x < n && y < m {
+                    let ai = if back { s.end_x - x.to_u64() - 1 } else { s.x + x.to_u64() }
+                    let bi = if back { s.end_y - y.to_u64() - 1 } else { s.y + y.to_u64() }
+                    if a[ai] != b[bi] { break }
+                    x += 1
+                    y += 1
+                }
+                v[i] = x
+                let other = delta - k
+                let reach = if back { d } else { d - 1 }
+                if (delta % 2 == 0) == back && other >= -reach && other <= reach && x + v[(opposite + other).to_u64()] >= n {
+                    if back { return (s.end_x - x.to_u64(), s.end_y - y.to_u64()) }
+                    return (s.x + x0.to_u64(), s.y + (x0 - k).to_u64())
+                }
+                k -= 2
+            }
+        }
+        d += 1
+    }
+    (s.end_x, s.end_y)
+}
+
+fn offsets(tokens: Vec<str>) -> Vec<u64> {
+    let at: Vec<u64> = [0]
+    let sum = 0u64
+    for t in tokens { sum += t.len(); at.push(sum) }
+    at
+}
+
+/// Only non-equal runs are needed. An explicit work stack keeps large drafts
+/// off the call stack. Byte offsets are returned relative to the two slices.
+pub fn changes(a: Vec<str>, b: Vec<str>, old: str, join_spaces: bool) -> Vec<Span> {
+    let ax = offsets(a)
+    let by = offsets(b)
+    let stack: Vec<Span> = [Span { x: 0, y: 0, end_x: a.len(), end_y: b.len() }]
+    let out: Vec<Span> = []
+    while !stack.is_empty() {
+        let s = stack.pop() ?? break
+        while s.x < s.end_x && s.y < s.end_y && a[s.x] == b[s.y] { s.x += 1; s.y += 1 }
+        while s.x < s.end_x && s.y < s.end_y && a[s.end_x-1] == b[s.end_y-1] { s.end_x -= 1; s.end_y -= 1 }
+        if s.x == s.end_x && s.y == s.end_y { continue }
+        if s.x < s.end_x && s.y < s.end_y {
+            let (x,y) = middle(a,b,s)
+            if (x != s.x || y != s.y) && (x != s.end_x || y != s.end_y) {
+                stack.push(Span { x, y, end_x: s.end_x, end_y: s.end_y })
+                stack.push(Span { x: s.x, y: s.y, end_x: x, end_y: y })
+                continue
+            }
+        }
+        let run = Span { x: ax[s.x], y: by[s.y], end_x: ax[s.end_x], end_y: by[s.end_y] }
+        if !out.is_empty() {
+            let last = out.len() - 1
+            let i = out[last].end_x
+            while join_spaces && i < run.x && (old.byte(i) == ' ' || old.byte(i) == '\t') { i += 1 }
+            if i == run.x {
+                out[last].end_x = run.end_x
+                out[last].end_y = run.end_y
+                continue
+            }
+        }
+        out.push(run)
+    }
+    out
+}
