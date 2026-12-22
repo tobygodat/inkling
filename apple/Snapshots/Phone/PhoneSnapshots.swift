@@ -1204,7 +1204,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             // A real external handoff with only a loopback URL. The sheet
             // and the whole path back to the reader survive it.
             open.tap()
-            XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5) || app.state == .runningBackgroundSuspended)
+            XCTAssertTrue(inBackground(app))
             app.activate()
             XCTAssertTrue(title.wait(for: \.label, toEqual: "Notes from the tidal pools", timeout: 5))
             app.navigationBars.buttons["Back"].firstMatch.tap()
@@ -1276,7 +1276,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             let folder = URL(filePath: dir)
             if name == "light" {
                 XCUIDevice.shared.press(.home)
-                XCTAssertTrue(app.wait(for: .runningBackground, timeout: 3) || app.state == .runningBackgroundSuspended)
+                XCTAssertTrue(inBackground(app))
                 let paused = try ReadingHistory.load(from: folder).day(.now).seconds
                 XCTAssertGreaterThan(paused, 0)
                 sleep(4)
@@ -2154,9 +2154,14 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         }
     }
 
+    /// A slow machine can take ten seconds to open Safari and tell the test about it.
+    @MainActor private func inBackground(_ app: XCUIApplication) -> Bool {
+        app.wait(for: .runningBackground, timeout: 30) || app.state == .runningBackgroundSuspended
+    }
+
     @MainActor private func backgroundAndQuit(_ app: XCUIApplication) {
         XCUIDevice.shared.press(.home)
-        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 3) || app.state == .runningBackgroundSuspended)
+        XCTAssertTrue(inBackground(app))
         app.terminate()
     }
 
