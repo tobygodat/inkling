@@ -25,12 +25,44 @@ enum BookFilter: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
-/// Library status filters on iPhone, matching Inbox's underline bar and Dynamic Type fallback.
+/// One filter above a list. The chosen one is ink blue and semibold.
+struct FilterLabel: View {
+    @Environment(\.palette) private var palette
+    let title: String
+    let selected: Bool
+
+    var body: some View {
+        // Both weights are laid out, so choosing one never moves its neighbours.
+        ZStack {
+            Text(title)
+                .font(.inter(.body, weight: .semibold))
+                .foregroundStyle(Color(palette.navigation))
+                .opacity(selected ? 1 : 0)
+            Text(title)
+                .font(.inter(.body, weight: .medium))
+                .foregroundStyle(Color(palette.muted))
+                .opacity(selected ? 0 : 1)
+        }
+        .animation(InklingMotion.touch, value: selected)
+        .fixedSize()
+        .frame(minHeight: 44)
+        // A short word takes its touch from the space beside it, so the words stay evenly apart.
+        .contentShape([.interaction, .accessibility], WideEnough())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+    }
+}
+
+nonisolated private struct WideEnough: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path(rect.insetBy(dx: min(0, (rect.width - 44) / 2), dy: 0))
+    }
+}
+
+/// Library status filters on iPhone, matching Inbox's row and Dynamic Type fallback.
 struct BookFilterPicker: View {
     @Binding var filter: BookFilter
     @Environment(\.palette) private var palette
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var selection
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -41,30 +73,13 @@ struct BookFilterPicker: View {
                     Button {
                         filter = option
                     } label: {
-                        Text(option.title)
-                            .font(.inter(14, weight: .semibold, relativeTo: .subheadline))
-                            .foregroundStyle(Color(selected ? palette.navigation : palette.muted))
-                            .fixedSize()
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(.rect)
-                            .overlay(alignment: .bottom) {
-                                if selected {
-                                    Capsule()
-                                        .fill(Color(palette.navigation))
-                                        .frame(width: 34, height: 2.5)
-                                        .matchedGeometryEffect(id: reduceMotion ? option : .all, in: selection)
-                                        .transition(reduceMotion ? .opacity : .identity)
-                                }
-                            }
+                        FilterLabel(title: option.title, selected: selected)
                     }
                     .buttonStyle(InklingPressStyle())
                     .accessibilityAddTraits(selected ? .isSelected : [])
                     .accessibilityIdentifier("library-filter-\(option.rawValue)")
                 }
             }
-            .background(alignment: .bottom) { Color(palette.hairline).frame(height: 0.5) }
-            .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: filter)
-
             Menu {
                 Picker("Filter", selection: $filter) {
                     ForEach(BookFilter.allCases) { Text($0.title).tag($0) }
@@ -72,7 +87,7 @@ struct BookFilterPicker: View {
             } label: {
                 Label(filter.title, systemImage: "line.3.horizontal.decrease")
                     .foregroundStyle(Color(palette.navigation))
-                    .font(.inter(15, weight: .medium, relativeTo: .body))
+                    .font(.inter(.body, weight: .medium))
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .contentShape(.rect)
             }
@@ -119,7 +134,7 @@ extension Shelf {
         #else
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         #endif
-        withAnimation(reduceMotion ? nil : InklingMotion.snappy) {
+        withAnimation(reduceMotion ? nil : InklingMotion.place) {
             keepPlace(current.id, chapter: chapter, fraction: fraction)
             flushPlacesAsync()
         }

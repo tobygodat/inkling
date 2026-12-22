@@ -13,27 +13,23 @@ struct AskBar: View {
     #endif
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: Space.tight) {
+            #if os(iOS)
+            AskClip().accessibilityIdentifier("ask-add")
+            #else
             Button {
                 shelf.asker.openAdd()
             } label: {
                 Image(systemName: "paperclip")
                     .foregroundStyle(Color(palette.ask))
-                    #if os(iOS)
-                    .font(.system(size: 16, weight: .regular))
-                    .frame(width: 30, height: 30)
-                    .background(Color(palette.ask).opacity(0.10), in: Circle())
-                    .frame(width: 44, height: Self.height)
-                    .contentShape(Rectangle())
-                    #else
                     .font(.system(size: 15, weight: .semibold))
                     .frame(width: 38, height: 38)
                     .contentShape(Circle())
-                    #endif
             }
             .buttonStyle(InklingPressStyle(scale: 0.90, pressedOpacity: 0.8))
             .accessibilityLabel("Add to question")
             .accessibilityIdentifier("ask-add")
+            #endif
 
             Button {
                 shelf.asker.openComposer()
@@ -50,6 +46,82 @@ struct AskBar: View {
     }
 }
 
+#if os(iOS)
+/// The same paperclip in the bar and the composer, so it holds still as one becomes the other.
+private struct AskClip: View {
+    @Environment(Shelf.self) private var shelf
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        Button {
+            shelf.asker.openAdd()
+        } label: {
+            Image(systemName: "paperclip")
+                .foregroundStyle(Color(palette.ask))
+                .symbol(.reading, mac: 16)
+                .frame(width: 30, height: 30)
+                .background(Color(palette.ask).opacity(0.10), in: Circle())
+                .frame(width: 44, height: AskBar.height)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(InklingPressStyle(scale: 0.90, pressedOpacity: 0.8))
+        .accessibilityLabel("Add to question")
+    }
+}
+
+/// The composer shows from the line down, but for the prompt, which starts just above it.
+private nonisolated struct BelowTheLine: Shape {
+    /// From the foot of the bar to the top of the prompt.
+    let prompt: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let top = min(rect.minY, rect.maxY - prompt)
+        return Path(CGRect(x: rect.minX, y: top, width: rect.width, height: rect.maxY - top))
+    }
+}
+
+/// How far Ask has come out of the bar, for the parts of the composer that weren't in it.
+private struct AskRise: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var still
+    let open: Bool
+    /// The parts farther from the bar wait for the line to pass them.
+    let wait: Double
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(open ? 1 : 0)
+            .animation(still ? InklingMotion.reduced : open ? InklingMotion.place.delay(wait) : InklingMotion.touch, value: open)
+    }
+}
+#endif
+
+/// At the end of the prompt: an answer on its way, a conversation to go back to, or a way in.
+private struct AskPromptMark: View {
+    @Environment(\.palette) private var palette
+    let asker: Asker
+
+    var body: some View {
+        if asker.busy {
+            ProgressView()
+                .controlSize(.small)
+        } else if !asker.turns.isEmpty {
+            Image(systemName: "bubble.left.and.text.bubble.right")
+                .symbol(.body, weight: .medium, mac: 13)
+                #if os(iOS)
+                .foregroundStyle(Color(palette.ask))
+                #else
+                .foregroundStyle(Color(palette.muted).opacity(0.75))
+                #endif
+        } else {
+            #if os(iOS)
+            Image(systemName: "arrow.up.right")
+                .symbol(.body, weight: .medium, mac: 14)
+                .foregroundStyle(Color(palette.ask))
+            #endif
+        }
+    }
+}
+
 /// A page keeps its own prompt while it slides out under the next one.
 private struct AskPromptLabel: View {
     let prompt: String
@@ -60,41 +132,23 @@ private struct AskPromptLabel: View {
     var body: some View {
         let asker = shelf.asker
         let words = asker.busy ? "Answering…" : prompt
-        HStack(spacing: 8) {
+        HStack(spacing: Space.near) {
             Text(words)
-                .font(.inter(15, relativeTo: .body))
+                .font(.inter(.body))
                 #if os(macOS)
                 .foregroundStyle(Color(palette.ink).opacity(0.78))
                 #else
                 .contentTransition(.opacity)
-                .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.quick, value: words)
+                .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.touch, value: words)
                 .foregroundStyle(Color(palette.ask))
                 #endif
                 .lineLimit(1)
                 .layoutPriority(1)
             Spacer(minLength: 0)
-            if asker.busy {
-                ProgressView()
-                    .controlSize(.small)
-            } else if !asker.turns.isEmpty {
-                Image(systemName: "bubble.left.and.text.bubble.right")
-                    .font(.system(size: 13, weight: .medium))
-                    #if os(iOS)
-                    .foregroundStyle(Color(palette.ask))
-                    #else
-                    .foregroundStyle(Color(palette.muted).opacity(0.75))
-                    #endif
-            }
-            #if os(iOS)
-            if !asker.busy && asker.turns.isEmpty {
-                Image(systemName: "arrow.up.right")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(Color(palette.ask))
-            }
-            #endif
+            AskPromptMark(asker: asker)
         }
         #if os(iOS)
-        .padding(.trailing, 12)
+        .padding(.trailing, Space.row)
         .frame(minWidth: 44, maxWidth: .infinity)
         .frame(height: AskBar.height)
         #else
@@ -117,30 +171,52 @@ struct AskPanel: View {
     @State private var height: CGFloat = 0
     /// Optional vertical cap for the transcript (passed by `PhoneAskDock` from container height).
     var maxTranscriptHeight: CGFloat? = nil
+    #if os(iOS)
+    /// Out of the bar, or on its way.
+    var open = true
+    /// The page has a prompt of its own, which the composer's field takes over in place.
+    var fromBar = false
+    /// Laid out at its full height, so the line can rise to its top.
+    var ready: () -> Void = {}
+    #endif
 
     var body: some View {
         let asker = shelf.asker
         let empty = asker.turns.isEmpty && asker.pending == nil && asker.problem == nil
         VStack(spacing: 0) {
             if !empty {
-                transcript(asker)
-                Rectangle()
-                    .fill(Color(palette.hairline))
-                    .frame(height: 0.5)
+                VStack(spacing: 0) {
+                    transcript(asker)
+                    Rectangle()
+                        .fill(Color(palette.hairline))
+                        .frame(height: 0.5)
+                }
+                #if os(iOS)
+                .modifier(AskRise(open: open, wait: 0.1))
+                #endif
             }
+            #if os(iOS)
+            Composer(focused: $focused, open: open, fromBar: fromBar)
+            #else
             Composer(focused: $focused)
+            #endif
         }
         #if os(macOS)
         .background(Color(palette.surface))
         #endif
-        .onAppear {
-            #if os(iOS)
+        #if os(iOS)
+        // It stays while it goes back into the bar, so opening isn't the same as appearing.
+        .onChange(of: asker.composing, initial: true) {
+            guard asker.composing else { return focused = false }
             if case .reading = asker.place { return }
             focused = !asker.busy
-            #else
-            focused = !asker.busy && asker.turns.isEmpty
-            #endif
         }
+        .onChange(of: empty || height > 0, initial: true) { _, laidOut in
+            if laidOut { ready() }
+        }
+        #else
+        .onAppear { focused = !asker.busy && asker.turns.isEmpty }
+        #endif
         .onChange(of: focused) {
             if isPhone, !focused, empty, asker.draft.isEmpty { asker.composing = false }
         }
@@ -158,40 +234,45 @@ struct AskPanel: View {
 
     private func transcript(_ asker: Asker) -> some View {
         let limit = maxTranscriptHeight ?? (isPhone ? 340 : 440)
+        #if os(iOS)
+        // Given all its room until it is measured, or the lazy rows only guess at their height.
+        let visibleHeight = height == 0 && !open ? limit : min(max(height, 1), limit)
+        #else
         let visibleHeight = min(max(height, 1), limit)
+        #endif
         let overflows = height > limit
         return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
+                LazyVStack(alignment: .leading, spacing: Space.near) {
                     ForEach(Array(asker.turns.enumerated()), id: \.offset) { index, turn in
                         // Keep the new answer below the scroll fade when it
                         // lands at the top of an overflowing conversation.
                         TurnView(turn: turn, streaming: false, open: open)
-                            .padding(.top, 22)
+                            .padding(.top, Space.page.mac(22))
                             .id(index)
                     }
                     if let pending = asker.pending {
                         TurnView(turn: pending, streaming: true, open: open)
-                            .padding(.top, 22)
+                            .padding(.top, Space.page.mac(22))
                     }
                     if let problem = asker.problem {
-                        HStack(spacing: 10) {
+                        HStack(spacing: Space.near.mac(10)) {
                             Text(problem)
-                                .font(.inter(13, relativeTo: .footnote))
+                                .font(.inter(.small, mac: 13))
                                 .foregroundStyle(Color(palette.muted))
                             if asker.missingKey {
                                 Button("Add key…") { asker.choosingProvider = true }
-                                    .font(.inter(13, weight: .semibold, relativeTo: .footnote))
+                                    .font(.inter(.small, weight: .semibold, mac: 13))
                                     .foregroundStyle(Color(palette.link))
                                     .buttonStyle(.plain)
                             }
                         }
-                        .padding(.top, 22)
+                        .padding(.top, Space.page.mac(22))
                         .accessibilityIdentifier("ask-problem")
                     }
                 }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 12)
+                .padding(.horizontal, Space.page)
+                .padding(.bottom, Space.row)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
             }
@@ -233,25 +314,38 @@ private struct Composer: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     #if os(iOS)
     @State private var answeredHere = false
+    @Environment(\.accessibilityReduceMotion) private var still
     #endif
     var focused: FocusState<Bool>.Binding
+    #if os(iOS)
+    let open: Bool
+    let fromBar: Bool
+    #endif
 
     var body: some View {
         @Bindable var asker = shelf.asker
         #if os(iOS)
         let offerShortcuts = focused.wrappedValue ? asker.draft.isEmpty : !answeredHere
-        VStack(alignment: .leading, spacing: 6) {
-            if asker.selected != nil || !asker.attached.isEmpty {
-                chips(asker)
-            }
-            if offerShortcuts && !asker.busy && !asker.readingShortcuts.isEmpty {
-                ReadingShortcuts(asker: asker) { suggestion in
-                    asker.run(suggestion)
-                    focused.wrappedValue = false
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: Space.near) {
+                if asker.selected != nil || !asker.attached.isEmpty {
+                    chips(asker)
+                }
+                if offerShortcuts && !asker.busy && !asker.readingShortcuts.isEmpty {
+                    ReadingShortcuts(asker: asker) { suggestion in
+                        asker.run(suggestion)
+                        focused.wrappedValue = false
+                    }
                 }
             }
-            HStack(spacing: 4) {
-                field(asker).padding(.leading, 6)
+            .padding(.top, Space.near)
+            .modifier(AskRise(open: open, wait: 0.1))
+            // The bar's own row, in the bar's own place.
+            HStack(alignment: .bottom, spacing: Space.tight) {
+                AskClip()
+                    .accessibilityIdentifier("ask-composer-add")
+                field(asker)
+                    .accessibilitySortPriority(1)
                 if !asker.draft.isEmpty {
                     Button {
                         asker.draft = ""
@@ -265,18 +359,26 @@ private struct Composer: View {
                     .buttonStyle(InklingPressStyle())
                     .accessibilityLabel("Clear question")
                     .accessibilityIdentifier("ask-clear")
+                    .frame(height: AskBar.height)
+                    .modifier(AskRise(open: open, wait: 0.05))
                 }
             }
-            .frame(minHeight: 44)
-            HStack(spacing: 4) {
-                add
+            .overlay(alignment: .trailing) {
+                if fromBar {
+                    AskPromptMark(asker: asker).padding(.trailing, Space.row).modifier(AskRise(open: !open, wait: 0))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .modifier(AskRise(open: open || fromBar, wait: 0.05))
+            HStack(spacing: Space.tight) {
                 provider
                 Spacer(minLength: 0)
                 Button {
                     asker.composing = false
                 } label: {
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 15, weight: .medium))
+                        .symbol(.body, weight: .medium, mac: 15)
                         .foregroundStyle(Color(palette.muted))
                         .frame(width: 44, height: 44)
                         .contentShape(.rect)
@@ -287,10 +389,13 @@ private struct Composer: View {
                 .accessibilityIdentifier("ask-close")
                 send(asker)
             }
+            .padding(.leading, Space.near)
+            .frame(height: PhoneTabDock.tabClearance)
+            .modifier(AskRise(open: open, wait: 0.05))
         }
-        .padding(.horizontal, 8)
-        .padding(.top, 8)
-        .padding(.bottom, 4)
+        .padding(.horizontal, Space.row)
+        .frame(maxWidth: PhoneTabDock.maxWidth)
+        .frame(maxWidth: .infinity)
         // Give the answer the space once it arrives. Opening Ask again always
         // offers the current page's actions, even with a previous conversation.
         .onChange(of: asker.turns.last?.made) { answeredHere = !asker.turns.isEmpty }
@@ -302,7 +407,7 @@ private struct Composer: View {
                     asker.composing = false
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
+                        .symbol(.small, weight: .semibold, mac: 11)
                         .foregroundStyle(Color(palette.muted))
                         .frame(width: 24, height: 24)
                         .contentShape(Circle())
@@ -328,7 +433,7 @@ private struct Composer: View {
     /// field's own words name the screen, so the row shows only once there is more.
     private func chips(_ asker: Asker) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+            HStack(spacing: Space.near.mac(6)) {
                 Chip(symbol: symbol(asker.place), words: asker.label)
                 if asker.selected != nil {
                     Chip(symbol: "text.cursor", words: "Selection", on: asker.withSelection) { asker.withSelection.toggle() }
@@ -348,18 +453,42 @@ private struct Composer: View {
     private func field(_ asker: Asker) -> some View {
         @Bindable var asker = asker
         let prompt = typeSize.isAccessibilitySize ? "Ask a question" : asker.place.prompt
-        return TextField("", text: $asker.draft, prompt: palette.prompt(prompt), axis: vertical ? .vertical : .horizontal)
+        #if os(iOS)
+        let hint: Text? = nil
+        #else
+        let hint = palette.prompt(prompt)
+        #endif
+        return TextField("", text: $asker.draft, prompt: hint, axis: vertical ? .vertical : .horizontal)
             .lineLimit(1...5)
             .textFieldStyle(.plain)
-            .font(.inter(16, relativeTo: .body))
+            .font(.inter(.reading, mac: 16))
             .foregroundStyle(Color(palette.ink))
             .focused(focused)
             .onSubmit { submit(asker) }
             .submitLabel(.send)
             .accessibilityLabel(asker.place.prompt)
             .accessibilityIdentifier("ask-field")
+            #if os(iOS)
+            .modifier(AskRise(open: open || !fromBar || asker.draft.isEmpty, wait: 0))
+            .padding(.vertical, Space.row)
+            .frame(minHeight: AskBar.height)
+            .background(alignment: .leading) {
+                // The bar's words, drawn here so they fade from violet as the field takes them over,
+                // and come back in place of a question left unsent.
+                if fromBar || asker.draft.isEmpty {
+                    Text(prompt)
+                        .font(.inter(.body))
+                        .foregroundStyle(Color(open ? palette.muted : palette.ask))
+                        .opacity(asker.draft.isEmpty || !open ? 1 : 0)
+                        .animation(still ? InklingMotion.reduced : InklingMotion.place, value: open)
+                        .lineLimit(1)
+                        .accessibilityHidden(true)
+                }
+            }
+            #endif
     }
 
+    #if os(macOS)
     private var add: some View {
         Button {
             shelf.asker.openAdd()
@@ -379,19 +508,20 @@ private struct Composer: View {
         .accessibilityLabel("Add to question")
         .accessibilityIdentifier("ask-composer-add")
     }
+    #endif
 
     private var provider: some View {
         Button {
             shelf.asker.choosingProvider = true
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: Space.tight) {
                 Text(providerLabel(provider: shelf.currentProvider))
-                    .font(.inter(13, weight: .medium, relativeTo: .footnote))
+                    .font(.inter(.small, weight: .medium, mac: 13))
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
+                    .symbol(.caption, weight: .semibold, mac: 9)
             }
             .foregroundStyle(Color(palette.muted))
-            .padding(.horizontal, 11)
+            .padding(.horizontal, Space.row.mac(11))
             .frame(height: 32)
             .background(
                 Capsule()
@@ -422,7 +552,7 @@ private struct Composer: View {
             if asker.busy { asker.cancel() } else { submit(asker) }
         } label: {
             Image(systemName: asker.busy ? "stop.fill" : "arrow.up")
-                .font(.system(size: asker.busy ? 11 : 14, weight: .bold))
+                .symbol(asker.busy ? .small : .body, weight: .bold, mac: asker.busy ? 11 : 14)
                 .foregroundStyle(Color(empty && !asker.busy ? palette.muted : palette.surface))
                 .frame(width: 32, height: 32)
                 .background(Circle().fill(Color(empty && !asker.busy ? palette.segment : palette.ask)))
@@ -464,20 +594,20 @@ private struct ReadingShortcuts: View {
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) { actions }.fixedSize(horizontal: true, vertical: false)
-            VStack(alignment: .leading, spacing: 4) { actions }
+            HStack(spacing: Space.near) { actions }.fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: Space.tight) { actions }
         }
-        .padding(.horizontal, 3)
+        .padding(.horizontal, Space.tight)
     }
 
     private var actions: some View {
         ForEach(asker.readingShortcuts) { choice in
             Button { run(choice) } label: {
                 Label(asker.shortcutTitle(choice), systemImage: choice.symbol)
-                    .font(.inter(13, weight: .medium, relativeTo: .footnote))
+                    .font(.inter(.small, weight: .medium))
                     .foregroundStyle(Color(palette.ask))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
+                    .padding(.horizontal, Space.row)
+                    .padding(.vertical, Space.near)
                     .background(Color(palette.ask).opacity(0.09), in: .capsule)
                     .frame(minHeight: 44)
                     .contentShape(.rect)
@@ -499,20 +629,20 @@ private struct Chip: View {
     var toggle: (() -> Void)? = nil
 
     var body: some View {
-        let label = HStack(spacing: 5) {
+        let label = HStack(spacing: Space.tight.mac(5)) {
             Image(systemName: symbol)
-                .font(.system(size: 11, weight: .medium))
+                .symbol(.small, weight: .medium, mac: 11)
             Text(words)
-                .font(.inter(12, weight: .medium, relativeTo: .caption))
+                .font(.inter(.small, weight: .medium, mac: 12))
                 .lineLimit(1)
             if let on {
                 Image(systemName: on ? "xmark" : "plus")
-                    .font(.system(size: 9, weight: .bold))
+                    .symbol(.caption, weight: .bold, mac: 9)
                     .foregroundStyle(Color(palette.muted))
             }
         }
         .foregroundStyle(Color(on == false ? palette.muted : palette.ink))
-        .padding(.horizontal, 9)
+        .padding(.horizontal, Space.near.mac(9))
         .frame(height: 26)
         .background(Capsule().fill(Color(palette.segment)))
         .frame(maxWidth: 240, alignment: .leading)
@@ -535,39 +665,39 @@ struct TurnView: View {
     let open: (Citation) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Space.near) {
             Text(turn.context)
-                .font(.inter(12, weight: .medium, relativeTo: .caption))
+                .font(.inter(.small, weight: .medium, mac: 12))
                 .foregroundStyle(Color(palette.muted))
                 .lineLimit(1)
             Text(turn.asked)
-                .font(.inter(15, weight: .semibold, relativeTo: .body))
+                .font(.inter(.body, weight: .semibold))
                 .foregroundStyle(Color(palette.ink))
                 .fixedSize(horizontal: false, vertical: true)
             if turn.edit {
                 Text(turn.answer)
-                    .font(.inter(14, relativeTo: .callout))
+                    .font(.inter(.body, mac: 14))
                     .foregroundStyle(Color(palette.muted))
             } else if streaming && turn.answer.isEmpty {
                 ProgressView()
                     .controlSize(.small)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, Space.tight)
             } else {
                 Text(Self.marked(turn.answer, palette: palette))
-                    .font(.serif(17, relativeTo: .body))
+                    .font(.serif(.reading))
                     .lineSpacing(5)
                     .foregroundStyle(Color(palette.ink))
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 2)
+                    .padding(.top, Space.tight.mac(2))
             }
             if !turn.citations.isEmpty {
-                VStack(spacing: 6) {
+                VStack(spacing: Space.near.mac(6)) {
                     ForEach(turn.citations, id: \.n) { citation in
                         CitationRow(citation: citation) { open(citation) }
                     }
                 }
-                .padding(.top, 6)
+                .padding(.top, Space.near.mac(6))
             }
         }
         .accessibilityElement(children: .contain)
@@ -581,7 +711,7 @@ struct TurnView: View {
             guard let lower = AttributedString.Index(match.range.lowerBound, within: out),
                   let upper = AttributedString.Index(match.range.upperBound, within: out) else { continue }
             var mark = AttributedString(String(match.output.1))
-            mark.font = .inter(11, weight: .semibold, relativeTo: .caption)
+            mark.font = .inter(.small, weight: .semibold, mac: 11)
             mark.foregroundColor = Color(palette.link)
             mark.baselineOffset = 6
             out.replaceSubrange(lower..<upper, with: mark)
@@ -598,14 +728,14 @@ private struct CitationRow: View {
 
     var body: some View {
         Button(action: open) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: Space.near.mac(10)) {
                 Text("\(citation.n)")
-                    .font(.inter(12, weight: .semibold, relativeTo: .caption))
+                    .font(.inter(.small, weight: .semibold, mac: 12))
                     .foregroundStyle(Color(palette.link))
                     .frame(width: 14, alignment: .leading)
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: Space.tight.mac(3)) {
                     Text(citation.place.isEmpty ? citation.title : "\(citation.title) · \(citation.place)")
-                        .font(.inter(13, weight: .medium, relativeTo: .footnote))
+                        .font(.inter(.small, weight: .medium, mac: 13))
                         .foregroundStyle(Color(palette.ink))
                         .lineLimit(1)
                     Text(citation.words)
@@ -616,12 +746,12 @@ private struct CitationRow: View {
                 }
                 Spacer(minLength: 0)
                 Image(systemName: "arrow.up.right")
-                    .font(.system(size: 11, weight: .semibold))
+                    .symbol(.small, weight: .semibold, mac: 11)
                     .foregroundStyle(Color(palette.muted))
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(palette.segment)))
+            .padding(.horizontal, Space.row)
+            .padding(.vertical, Space.near.mac(10))
+            .background(RoundedRectangle(cornerRadius: Corner.card, style: .continuous).fill(Color(palette.segment)))
             .contentShape(Rectangle())
         }
         .buttonStyle(InklingPressStyle(scale: 0.975, pressedOpacity: 0.85))
@@ -637,17 +767,17 @@ struct AskAddSheet: View {
 
     var body: some View {
         let asker = shelf.asker
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: Space.inset.mac(18)) {
             HStack {
                 Text("Add to question")
-                    .font(.inter(15, weight: .semibold, relativeTo: .headline))
+                    .font(.inter(.body, weight: .semibold))
                     .foregroundStyle(Color(palette.ink))
                 Spacer()
                 Button {
                     asker.adding = false
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
+                        .symbol(.small, weight: .semibold, mac: 13)
                         .foregroundStyle(Color(palette.muted))
                         .frame(width: 30, height: 30)
                         .background(Circle().fill(Color(palette.segment)))
@@ -658,28 +788,28 @@ struct AskAddSheet: View {
                 .accessibilityLabel("Close")
                 .accessibilityIdentifier("ask-add-close")
             }
-            .padding(.bottom, -8)
+            .padding(.bottom, -Space.near)
 
             if !asker.suggestions.isEmpty {
-                HStack(spacing: 10) {
+                HStack(spacing: Space.near.mac(10)) {
                     ForEach(asker.suggestions) { suggestion in
                         Button {
                             asker.run(suggestion)
                         } label: {
-                            VStack(spacing: 8) {
+                            VStack(spacing: Space.near) {
                                 Image(systemName: suggestion.symbol)
-                                    .font(.system(size: 18, weight: .regular))
+                                    .symbol(.title, mac: 18)
                                     .frame(width: 28, height: 28)
                                 Text(suggestion.title)
-                                    .font(.inter(13, weight: .medium, relativeTo: .footnote))
+                                    .font(.inter(.small, weight: .medium, mac: 13))
                             }
                             .foregroundStyle(Color(palette.ink))
                             .frame(maxWidth: .infinity, minHeight: 78)
                             .background {
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                RoundedRectangle(cornerRadius: Corner.card.mac(14), style: .continuous)
                                     .fill(Color(palette.segment))
                                     .overlay {
-                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        RoundedRectangle(cornerRadius: Corner.card.mac(14), style: .continuous)
                                             .strokeBorder(Color(palette.hairline).opacity(0.6), lineWidth: 0.5)
                                     }
                             }
@@ -696,23 +826,23 @@ struct AskAddSheet: View {
                     row(symbol: "text.cursor", words: "The selection", trailing: asker.withSelection ? "checkmark" : nil) {
                         asker.withSelection.toggle()
                     }
-                    Divider().overlay(Color(palette.hairline)).padding(.leading, 44)
+                    Divider().overlay(Color(palette.hairline)).padding(.leading, (Space.row + Space.group + Space.row).mac(44))
                 }
                 row(symbol: "book.closed", words: "A book or article", trailing: "chevron.right") { choosing = true }
                     .accessibilityIdentifier("attach-item")
             }
             .background {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: Corner.card.mac(16), style: .continuous)
                     .fill(Color(palette.segment))
                     .overlay {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        RoundedRectangle(cornerRadius: Corner.card.mac(16), style: .continuous)
                             .strokeBorder(Color(palette.hairline), lineWidth: 0.5)
                     }
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 14)
-        .padding(.bottom, 10)
+        .padding(.horizontal, Space.page)
+        .padding(.top, Space.row.mac(14))
+        .padding(.bottom, Space.near.mac(10))
         .frame(maxWidth: .infinity, alignment: .top)
         .background(Color(palette.ground))
         .sheet(isPresented: $choosing) {
@@ -725,21 +855,21 @@ struct AskAddSheet: View {
 
     private func row(symbol: String, words: String, trailing: String?, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 12) {
+            HStack(spacing: Space.row) {
                 Image(systemName: symbol)
-                    .font(.system(size: 15))
-                    .frame(width: 22)
+                    .symbol(.body, mac: 15)
+                    .frame(width: Space.group.mac(22))
                 Text(words)
-                    .font(.inter(15, relativeTo: .body))
+                    .font(.inter(.body))
                 Spacer()
                 if let trailing {
                     Image(systemName: trailing)
-                        .font(.system(size: 12, weight: .semibold))
+                        .symbol(.small, weight: .semibold, mac: 12)
                         .foregroundStyle(Color(palette.muted))
                 }
             }
             .foregroundStyle(Color(palette.ink))
-            .padding(.horizontal, 14)
+            .padding(.horizontal, Space.row.mac(14))
             .frame(minHeight: 48)
             .contentShape(Rectangle())
         }
@@ -765,13 +895,13 @@ private struct AttachList: View {
                     if on { asker.attached.removeAll { $0.id == item.id } } else { asker.attached.append(item) }
                 } label: {
                     HStack {
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: Space.tight.mac(2)) {
                             Text(item.title)
-                                .font(.serif(16, weight: .semibold, relativeTo: .body))
+                                .font(.serif(.reading, weight: .semibold, mac: 16))
                                 .foregroundStyle(Color(palette.ink))
                             if let by = item.author ?? item.site {
                                 Text(by)
-                                    .font(.inter(12, relativeTo: .caption))
+                                    .font(.inter(.small, mac: 12))
                                     .foregroundStyle(Color(palette.muted))
                             }
                         }
@@ -871,7 +1001,7 @@ struct MacAskDock: View {
             .environment(\.colorScheme, effectivePalette.isDark ? .dark : .light)
         }
         .frame(maxWidth: 620)
-        .animation(still ? InklingMotion.reduced : InklingMotion.snappy, value: navigator.askFolded)
+        .animation(still ? InklingMotion.reduced : InklingMotion.place, value: navigator.askFolded)
         .onReceive(NotificationCenter.default.publisher(for: NSScrollView.willStartLiveScrollNotification)) { note in
             guard let view = note.object as? NSScrollView else { return }
             scroll.view = view
@@ -891,8 +1021,8 @@ struct MacAskDock: View {
         }
         .padding(.horizontal, 24)
         .padding(.bottom, 16)
-        .animation(still ? InklingMotion.reduced : InklingMotion.snappy, value: asker.composing)
-        .animation(still ? InklingMotion.reduced : InklingMotion.snappy, value: asker.adding)
+        .animation(still ? InklingMotion.reduced : InklingMotion.place, value: asker.composing)
+        .animation(still ? InklingMotion.reduced : InklingMotion.place, value: asker.adding)
         .sheet(isPresented: Binding(get: { asker.choosingProvider }, set: { asker.choosingProvider = $0 })) {
             ProviderPanel()
                 .frame(width: 420, height: 300)
@@ -902,28 +1032,44 @@ struct MacAskDock: View {
 #endif
 
 #if os(iOS)
-/// The composer on iPhone, as in Capy's: a card sitting on the keyboard that opens as one line and
-/// grows with the question, with the conversation above it once there is one. It is never a
-/// sheet and never dims the page. A tap above it closes it, and so does putting the keyboard away
-/// before anything is asked.
-struct PhoneAskDock: View {
+/// The paper under the tabs on iPhone, and Ask. The tab bar's line is the paper's top edge: Ask
+/// lifts it into the top of the composer, which grows up around the prompt that was already
+/// there, and reading folds it down to the foot of the screen. It is never a sheet and never dims
+/// the page. A tap above it closes it, and so does putting the keyboard away before anything is
+/// asked.
+struct PhoneAskDock<Tabs: View>: View {
     @Environment(Shelf.self) private var shelf
     @Environment(Navigator.self) private var navigator
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var still
+    @AppStorage("inkling.compactReader") private var compactReader = true
+    let folded: Bool
+    let drop: CGFloat
+    let line: TabLine
+    /// Whether folding leaves the line at the foot of the page, or takes it away too.
+    let keepsLine: Bool
+    /// In the place of the composer's own buttons.
+    @ViewBuilder let tabs: Tabs
     @State private var availableHeight: CGFloat = 0
-
-    private var effectivePalette: Palette {
-        navigator.activePalette ?? palette
-    }
+    /// The composer stays until the line is back on the bar.
+    @State private var mounted = false
+    @State private var open = false
 
     private var transcriptLimit: CGFloat {
         guard availableHeight > 0 else { return 340 }
-        return min(390, max(84, availableHeight - 228))
+        return min(390, max(84, availableHeight - shelf.asker.keyboard - 228))
+    }
+
+    private var hasPrompt: Bool {
+        guard !folded else { return false }
+        if case .reading = shelf.asker.place { return !compactReader }
+        return true
     }
 
     var body: some View {
         let asker = shelf.asker
+        let down = folded && !open
+        let move = still ? InklingMotion.reduced : InklingMotion.place
         ZStack(alignment: .bottom) {
             if asker.composing {
                 Color.clear
@@ -931,70 +1077,71 @@ struct PhoneAskDock: View {
                     .contentShape(Rectangle())
                     .onTapGesture { asker.composing = false }
                     .accessibilityHidden(true)
-                    .transition(.opacity)
-                VStack(spacing: 0) {
-                    LinearGradient(
-                        stops: [
-                            .init(color: Color(effectivePalette.ground).opacity(0), location: 0.0),
-                            .init(color: Color(effectivePalette.ground).opacity(0.85), location: 0.6),
-                            .init(color: Color(effectivePalette.ground), location: 1.0),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: 30)
-                    Color(effectivePalette.ground)
-                        .frame(height: 10)
-                        .background(Color(effectivePalette.ground).ignoresSafeArea(.container, edges: .bottom))
+            }
+            VStack(spacing: 0) {
+                if mounted {
+                    AskPanel(maxTranscriptHeight: transcriptLimit, open: open, fromBar: hasPrompt, ready: rise)
+                        .accessibilityAction(.escape) { asker.composing = false }
+                        .accessibilityHidden(!asker.composing)
+                        .allowsHitTesting(asker.composing)
+                        .transition(.identity)
                 }
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-                .transition(.opacity)
-                AskPanel(maxTranscriptHeight: transcriptLimit)
-                    .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-                    .glassEffect(
-                        .regular.tint(Color(effectivePalette.surface).opacity(effectivePalette.isDark ? 0.84 : 0.86)),
-                        in: RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    )
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .strokeBorder(
-                                effectivePalette.isDark
-                                    ? Color.white.opacity(0.11)
-                                    : Color(effectivePalette.hairline).opacity(0.65),
-                                lineWidth: 0.5
-                            )
-                    }
-                    .shadow(color: .black.opacity(effectivePalette.isDark ? 0.28 : 0.08), radius: 18, y: 6)
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 6)
-                    // The page fades out just above the card, so a large title passes under it
-                    // instead of being cut across by its edge.
-                    .background(alignment: .top) {
-                        LinearGradient(
-                            stops: [
-                                .init(color: Color(effectivePalette.ground).opacity(0), location: 0.0),
-                                .init(color: Color(effectivePalette.ground), location: 0.62),
-                                .init(color: Color(effectivePalette.ground), location: 1.0),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .frame(height: 64)
-                        .offset(y: -40)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                    }
-                    .accessibilityAction(.escape) { asker.composing = false }
-                    .transition(still ? .opacity : .offset(y: 14).combined(with: .opacity))
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: open ? nil : PhoneTabDock.tabClearance, alignment: .bottom)
+            .clipShape(BelowTheLine(prompt: hasPrompt ? PhoneTabDock.reservedHeight : 0))
+            .background(alignment: .bottom) { tabs }
+            .background(alignment: .top) {
+                paper(faded: open || down)
+                    .opacity(down && !keepsLine ? 0 : 1)
+                    .allowsHitTesting(asker.composing)
+                    .id(still ? (open ? 1 : down ? 2 : 0) : 0)
+                    .transition(.opacity)
+            }
+            .offset(y: down ? drop : 0)
+            .animation(move, value: down)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { availableHeight = $0 }
+        .tint(Color(palette.ink))
+        .onChange(of: asker.keyboard) { settle() }
+        .onChange(of: navigator.editingText) { settle() }
+        .onChange(of: asker.composing, initial: true) {
+            if asker.composing {
+                asker.raised = true
+                if mounted { rise() } else { mounted = true }
+            } else if mounted {
+                // As a crossfade too: any shorter, and the page's prompt is back under paper still coming down.
+                withAnimation(InklingMotion.place) { open = false } completion: {
+                    guard !asker.composing else { return }
+                    mounted = false
+                    settle()
+                }
             }
         }
-        .allowsHitTesting(asker.composing)
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { availableHeight = $0 }
-        .environment(\.palette, effectivePalette)
-        .environment(\.colorScheme, effectivePalette.isDark ? .dark : .light)
-        .tint(Color(effectivePalette.ink))
-        .animation(still ? InklingMotion.reduced : InklingMotion.snappy, value: asker.composing)
+    }
+
+    /// Lets go of the keyboard once it has gone, or once the draft has taken it over.
+    private func settle() {
+        if !mounted, shelf.asker.keyboard == 0 || navigator.editingText { shelf.asker.raised = false }
+    }
+
+    private func rise() {
+        withAnimation(still ? InklingMotion.reduced : InklingMotion.place) { open = shelf.asker.composing }
+    }
+
+    /// The paper from the line down, and the page fading out just above it once it has moved off
+    /// the page's own footer.
+    private func paper(faded: Bool) -> some View {
+        // On past the home indicator, and behind the keyboard.
+        let beyond: CGFloat = 400
+        return Color(palette.ground)
+            .animation(InklingMotion.touch, value: palette)
+            .overlay(alignment: .top) {
+                FooterFade(ground: Color(palette.ground)).opacity(faded ? 1 : 0)
+            }
+            .overlay(alignment: .top) { line.frame(height: TabLine.height) }
+            .padding(.bottom, -beyond)
     }
 }
 #endif

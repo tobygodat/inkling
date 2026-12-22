@@ -49,8 +49,8 @@ struct ReferenceSheet: View {
                     if let text = note(chapter: chapter, number: number) {
                         Text(Self.inline(text))
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 24)
-                            .padding(.vertical, 16)
+                            .padding(.horizontal, Space.page)
+                            .padding(.vertical, Space.inset)
                             .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { noteHeight = $0 }
                             .accessibilityIdentifier("reference-note")
                     } else {
@@ -85,13 +85,14 @@ struct ReferenceSheet: View {
                 }
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .font(.inter(15, weight: .medium, relativeTo: .subheadline))
+                .font(.inter(.body, weight: .medium))
                 .foregroundStyle(Color(palette.ink))
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button { dismiss() } label: {
                     Image(systemName: "xmark").frame(minWidth: 44, minHeight: 44)
                 }
+                .tint(Color(palette.ink))
                 .accessibilityLabel("Close")
                 .accessibilityIdentifier("close-reference")
             }
@@ -116,6 +117,7 @@ struct ReferenceSheet: View {
 private struct LinkedPage: View {
     @Environment(Shelf.self) private var shelf
     @Environment(\.palette) private var palette
+    @Environment(\.dynamicTypeSize) private var typeSize
     let url: URL
     let label: String
     @State private var loaded: Excerpt?
@@ -130,11 +132,10 @@ private struct LinkedPage: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: Space.row) {
                 if let title = loaded?.title ?? (label.isEmpty ? nil : label) {
                     Text(title)
-                        .font(.serif(25, weight: .semibold, relativeTo: .title2))
-                        .lineSpacing(1)
+                        .font(.serif(.page))
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
                         .accessibilityIdentifier("preview-title")
@@ -142,7 +143,7 @@ private struct LinkedPage: View {
                 if let loaded {
                     if let author = loaded.author, !author.isEmpty {
                         Text(author)
-                            .font(.inter(14, relativeTo: .subheadline))
+                            .font(.inter(.body))
                             .foregroundStyle(Color(palette.muted))
                     }
                     ForEach(loaded.paragraphs.indices, id: \.self) { index in
@@ -152,14 +153,12 @@ private struct LinkedPage: View {
                     }
                 } else if failed {
                     Text(url.absoluteString)
-                        .font(.inter(14, relativeTo: .subheadline))
+                        .font(.inter(.body))
                         .foregroundStyle(Color(palette.muted))
                         .textSelection(.enabled)
                     Text("This page couldn’t be previewed.")
                     Button("Try again") { failed = false; attempt += 1 }
-                        .font(.inter(16, weight: .semibold))
-                        .frame(minHeight: 44)
-                        .foregroundStyle(Color(palette.navigation))
+                        .buttonStyle(InklingSecondaryButtonStyle(compact: true))
                         .accessibilityIdentifier("preview-retry")
                 } else {
                     ProgressView().accessibilityLabel("Loading preview")
@@ -167,37 +166,36 @@ private struct LinkedPage: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 24)
-            .padding(.vertical, 14)
+            .padding(.horizontal, Space.page)
+            .padding(.vertical, Space.inset)
         }
         .scrollBounceBehavior(.basedOnSize)
         .scrollEdgeEffectStyle(.soft, for: .bottom)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 8) {
+            VStack(spacing: Space.near) {
                 if let saveError {
                     Text(saveError)
-                        .font(.inter(14, relativeTo: .footnote))
+                        .font(.inter(.body))
                         .foregroundStyle(Color(palette.muted))
                 }
                 actions
             }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 10)
+            .padding(.horizontal, Space.page)
+            .padding(.vertical, Space.row)
             .background(Color(palette.ground))
         }
         .task(id: attempt) { await load() }
     }
 
     private var actions: some View {
-        HStack(spacing: 12) {
+        typeSize.pair(spacing: Space.row) {
             Button {
                 UIApplication.shared.open(url)
             } label: {
                 Label("Open", systemImage: "arrow.up.right.square")
-                    .frame(maxWidth: .infinity, minHeight: 48)
-                    .background(Color(palette.segment), in: .capsule)
-                    .contentShape(.capsule)
+                    .frame(maxWidth: .infinity)
             }
+            .buttonStyle(InklingSecondaryButtonStyle())
             .accessibilityIdentifier("preview-open")
             Button { save() } label: {
                 Group {
@@ -209,16 +207,12 @@ private struct LinkedPage: View {
                         Label("Save", systemImage: "bookmark")
                     }
                 }
-                .frame(maxWidth: .infinity, minHeight: 48)
-                .contentShape(.capsule)
-                .foregroundStyle(Color(isSaved ? palette.navigation : palette.ground))
-                .background(isSaved ? Color(palette.navigation).opacity(0.13) : Color(palette.navigation), in: .capsule)
+                .frame(maxWidth: .infinity)
             }
+            .buttonStyle(InklingPrimaryButtonStyle())
             .accessibilityIdentifier("preview-save")
             .disabled(isSaved || saving || (loaded == nil && !failed))
         }
-        .font(.inter(16, weight: .semibold, relativeTo: .body))
-        .buttonStyle(InklingPressStyle())
     }
 
     private func load() async {

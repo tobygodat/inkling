@@ -216,7 +216,7 @@ struct SectionView: View {
                 }
             }
         } header: {
-            VStack(spacing: 10) {
+            VStack(spacing: Space.near.mac(10)) {
                 #if os(macOS)
                 SearchField(query: $query, prompt: "Titles, authors and sites")
                 #endif
@@ -291,13 +291,15 @@ private struct PhoneListPage: ViewModifier {
     let depth: Int
 
     func body(content: Content) -> some View {
-        let covered = reduceMotion && navigator.path(for: slot).count > depth
+        let covered = reduceMotion && navigator.lists(for: slot).count > depth
         let fade = covered ? nil : InklingMotion.reduced.delay(0.12)
         // UIKit fades the list and footer separately on a cross-fade. Keep rows
         // outside the footer's bounds even on the intermediate frames.
         VStack(spacing: 0) {
-            content.frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
-            PhonePageFooter(place: place)
+            content.frame(maxWidth: .infinity, maxHeight: .infinity)
+                .modifier(TabArrival(root: depth == 0))
+                .clipped()
+            PhonePageFooter(place: place, folds: false)
                 .opacity(covered ? 0 : 1)
                 .animation(fade, value: covered)
         }
@@ -314,7 +316,7 @@ private struct PhoneListPage: ViewModifier {
                 .sharedBackgroundVisibility(.hidden)
                 ToolbarItem(placement: .topBarLeading) {
                     Text(root.title)
-                        .font(.serif(32, weight: .semibold, relativeTo: .largeTitle))
+                        .font(.serif(.page))
                         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
                         .foregroundStyle(Color(palette.ink))
                         .lineLimit(1)
@@ -323,10 +325,36 @@ private struct PhoneListPage: ViewModifier {
                         .accessibilityIdentifier("page-heading")
                         .opacity(covered ? 0 : 1)
                         .animation(fade, value: covered)
+                        .modifier(TabArrival(root: true, moves: false))
                 }
                 .sharedBackgroundVisibility(.hidden)
             }
         }
+    }
+}
+
+/// A tab's own part of its page comes in from the side of the tab before it. The portrait, search
+/// and add aren't in it: every list has them in the same place, so they seem to stay.
+private struct TabArrival: ViewModifier {
+    @Environment(Navigator.self) private var navigator
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.phoneSlot) private var slot
+    @Environment(\.layoutDirection) private var layoutDirection
+    let root: Bool
+    var moves = true
+    /// False only until a tab's first visit draws, which then comes in like any other.
+    @State private var drawn = false
+
+    func body(content: Content) -> some View {
+        let here = navigator.isActiveSlot(slot) && (drawn || !root)
+        let slots = navigator.tabSlots
+        // Kept up while the tab is hidden, so it waits on the side it will come from.
+        let after = (slots.firstIndex(of: slot) ?? 0) > (slots.firstIndex(of: navigator.activeTabSlot) ?? 0)
+        let side: CGFloat = after == (layoutDirection == .leftToRight) ? 16 : -16
+        content
+            .animation(!here ? nil : reduceMotion ? InklingMotion.reduced : InklingMotion.touch) { $0.opacity(here ? 1 : InklingMotion.arriving) }
+            .animation(here ? InklingMotion.place : nil) { $0.modifier(Shift(x: here || reduceMotion || !moves ? 0 : side)) }
+            .onAppear { drawn = true }
     }
 }
 
@@ -335,6 +363,7 @@ private struct PhoneListPage: ViewModifier {
 private struct PhoneSearch: ViewModifier {
     @Environment(Navigator.self) private var navigator
     @Environment(\.palette) private var palette
+    @Environment(\.phoneSlot) private var slot
     @Binding var text: String
     let prompt: String
     @State private var presented = false
@@ -353,24 +382,24 @@ private struct PhoneSearch: ViewModifier {
             }
             .toolbarVisibility(presented ? .hidden : .visible, for: .navigationBar)
             .onChange(of: presented) {
-                navigator.searching = presented
+                navigator.setSearch(open: presented, in: slot)
                 typing = presented
             }
-            .onAppear { navigator.searching = presented }
+            .onAppear { navigator.setSearch(open: presented, in: slot) }
             .onDisappear {
                 typing = false
-                navigator.searching = false
+                navigator.setSearch(open: false, in: slot)
             }
     }
 
     private var searchBar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 8) {
+        HStack(spacing: Space.near) {
+            HStack(spacing: Space.near) {
                 Image(systemName: "magnifyingglass")
                     .accessibilityHidden(true)
                 TextField("Search", text: $text, prompt: palette.prompt(prompt))
                     .textFieldStyle(.plain)
-                    .font(.inter(16, relativeTo: .body))
+                    .font(.inter(.reading))
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .submitLabel(.search)
@@ -390,8 +419,8 @@ private struct PhoneSearch: ViewModifier {
                     .accessibilityLabel("Clear text")
                 }
             }
-            .padding(.leading, 14)
-            .padding(.trailing, text.isEmpty ? 14 : 0)
+            .padding(.leading, Space.row)
+            .padding(.trailing, text.isEmpty ? Space.row : 0)
             .frame(minHeight: 44)
             .background(Color(palette.segment), in: .capsule)
             Button {
@@ -408,8 +437,8 @@ private struct PhoneSearch: ViewModifier {
             .accessibilityIdentifier("close-search")
         }
         .foregroundStyle(Color(palette.ink))
-        .padding(.horizontal, 16)
-        .padding(.vertical, 5)
+        .padding(.horizontal, Space.inset)
+        .padding(.vertical, Space.tight)
         .background(Color(palette.ground))
     }
 }
@@ -421,8 +450,6 @@ struct FilterPicker: View {
 
     #if os(iOS)
     @Environment(\.palette) private var palette
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var selection
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -433,28 +460,12 @@ struct FilterPicker: View {
                     Button {
                         filter = option
                     } label: {
-                        Text(option.title)
-                            .font(.inter(14, weight: .semibold, relativeTo: .subheadline))
-                            .foregroundStyle(Color(selected ? palette.navigation : palette.muted))
-                            .fixedSize()
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(.rect)
-                            .overlay(alignment: .bottom) {
-                                if selected {
-                                    Capsule()
-                                        .fill(Color(palette.navigation))
-                                        .frame(width: 34, height: 2.5)
-                                        .matchedGeometryEffect(id: reduceMotion ? option : .all, in: selection)
-                                        .transition(reduceMotion ? .opacity : .identity)
-                                }
-                            }
+                        FilterLabel(title: option.title, selected: selected)
                     }
                     .buttonStyle(InklingPressStyle())
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
-            .background(alignment: .bottom) { Color(palette.hairline).frame(height: 0.5) }
-            .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: filter)
             // A single labelled menu keeps the full names available at large type sizes.
             Menu {
                 Picker("Filter", selection: $filter) {
@@ -463,7 +474,7 @@ struct FilterPicker: View {
             } label: {
                 Label(filter.title, systemImage: "line.3.horizontal.decrease")
                     .foregroundStyle(Color(palette.navigation))
-                    .font(.inter(15, weight: .medium, relativeTo: .body))
+                    .font(.inter(.body, weight: .medium))
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .contentShape(.rect)
             }
@@ -597,11 +608,11 @@ struct HighlightsView: View {
                                     navigator.open(group.item, at: passage)
                                 } label: {
                                     Text(Self.preview(passage.words, words))
-                                        .font(.serif(16, relativeTo: .body))
+                                        .font(.serif(.reading, mac: 16))
                                         .foregroundStyle(Color(palette.ink))
                                         .lineSpacing(3)
                                         .lineLimit(5)
-                                        .padding(.vertical, 6)
+                                        .padding(.vertical, Space.near.mac(6))
                                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                         .contentShape(Rectangle())
                                 }
@@ -624,7 +635,7 @@ struct HighlightsView: View {
                             }
                         } header: {
                             Text(group.item.title)
-                                .font(.inter(13, weight: .semibold, relativeTo: .subheadline))
+                                .font(.inter(.small, weight: .semibold, mac: 13))
                                 .foregroundStyle(Color(palette.muted))
                         }
                     }
@@ -632,7 +643,7 @@ struct HighlightsView: View {
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
                 #if os(iOS)
-                .contentMargins(.bottom, 32, for: .scrollContent)
+                .contentMargins(.bottom, Space.end, for: .scrollContent)
                 #endif
             }
         }
@@ -674,17 +685,17 @@ struct EmptyState<Actions: View>: View {
         ContentUnavailableView {
             Label {
                 Text(title)
-                    .font(.inter(18, weight: .semibold, relativeTo: .title3))
+                    .font(.inter(.title, weight: .semibold, mac: 18))
                     .foregroundStyle(Color(palette.ink))
             } icon: {
                 Image(systemName: systemImage)
-                    .font(.system(size: 36, weight: .light))
+                    .symbol(.page, weight: .light, mac: 36)
                     .foregroundStyle(Color(palette.muted))
             }
         } description: {
             if let description {
                 Text(description)
-                    .font(.inter(14, relativeTo: .subheadline))
+                    .font(.inter(.body, mac: 14))
                     .foregroundStyle(Color(palette.muted))
             }
         } actions: {

@@ -15,32 +15,37 @@ struct ItemRow: View {
     var body: some View {
         let compact = shelf.density == .compact
         #if os(iOS)
-        let titleSize: CGFloat = compact ? 18 : 20
-        let rowPadding: CGFloat = compact ? 12 : 16
+        let rowPadding = compact ? Space.row : Space.inset
         let titleLines = typeSize.isAccessibilitySize ? nil : (compact ? 2 : 3)
         #else
         let titleSize: CGFloat = compact ? 16.5 : 18
         let rowPadding: CGFloat = compact ? 10 : 14
         let titleLines = compact ? 1 : 2
         #endif
-        HStack(alignment: compact ? .center : .top, spacing: 14) {
+        HStack(alignment: compact ? .center : .top, spacing: Space.row.mac(14)) {
             VStack(alignment: .leading, spacing: 0) {
+                #if os(iOS)
+                TitleText(words: item.title, size: .title, ink: palette.ink, lines: titleLines, route: .reader(item.id))
+                    .accessibilityRepresentation { Text(item.title) }
+                    .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+                #else
                 Text(item.title)
                     .font(.serif(titleSize, weight: .semibold, relativeTo: .headline))
                     .foregroundStyle(Color(palette.ink))
                     .lineLimit(titleLines)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
+                #endif
 
                 if !compact, let excerpt {
                     Text(excerpt)
-                        .font(.inter(13.5, relativeTo: .subheadline))
+                        .font(.inter(.body, mac: 13.5))
                         .foregroundStyle(Color(palette.muted))
                         .lineLimit(1)
-                        .padding(.top, 5)
+                        .padding(.top, Space.tight.mac(5))
                 }
 
-                HStack(alignment: typeSize.isAccessibilitySize ? .lastTextBaseline : .center, spacing: 8) {
+                HStack(alignment: typeSize.isAccessibilitySize ? .lastTextBaseline : .center, spacing: Space.near) {
                     if item.kind == .article {
                         #if os(iOS)
                         if shelf.restoringArticles.contains(item.id) {
@@ -54,7 +59,7 @@ struct ItemRow: View {
                         #endif
                     }
                     Text(meta)
-                        .font(.inter(12.5, relativeTo: .caption))
+                        .font(.inter(.small))
                         .foregroundStyle(Color(palette.muted))
                         .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
                         #if os(iOS)
@@ -65,7 +70,7 @@ struct ItemRow: View {
                         .layoutPriority(1)
                     Spacer(minLength: 0)
                 }
-                .padding(.top, compact ? 4 : 8)
+                .padding(.top, compact ? Space.tight : Space.near)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -142,13 +147,13 @@ private struct Progress: View {
     var body: some View {
         if item.isFinished {
             Image(systemName: "checkmark")
-                .font(.system(size: 11, weight: .semibold))
+                .symbol(.small, weight: .semibold, mac: 11)
                 .foregroundStyle(ink.opacity(0.7))
                 .accessibilityLabel("Finished")
         } else if item.inProgress {
             #if os(iOS)
             let fraction = CGFloat(item.progress)
-            HStack(spacing: 5) {
+            HStack(spacing: Space.tight) {
                 ZStack {
                     Circle().stroke(track, lineWidth: 1.5)
                     Circle()
@@ -158,7 +163,7 @@ private struct Progress: View {
                 }
                 .frame(width: 11, height: 11)
                 Text(item.progress, format: .percent.precision(.fractionLength(0)))
-                    .font(.inter(12, weight: .medium, relativeTo: .caption))
+                    .font(.inter(.small, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(ink)
                     .contentTransition(reduceMotion ? .opacity : .numericText())
@@ -192,7 +197,7 @@ private struct SiteMark: View {
         ZStack {
             if case .loaded(let image) = slot?.state {
                 Color.white
-                image.resizable().scaledToFit()
+                Image(decorative: image, scale: 1).resizable().scaledToFit()
             } else {
                 Color(palette.navigation).opacity(0.12)
                 Text(initial)
@@ -219,14 +224,20 @@ private struct ArticlePicture: View {
 
     var body: some View {
         let slot = ThumbnailStore.shared.slot(for: path)
-        let shape = RoundedRectangle(cornerRadius: side > 44 ? 10 : 8, style: .continuous)
+        let radius = side > 44 ? Corner.card.mac(10) : Corner.card - Space.tight
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         Group {
             switch slot.state {
             case .loaded(let image):
-                image.resizable().scaledToFill()
+                #if os(iOS)
+                RowPicture(path: path, image: image, radius: radius, edge: palette.hairline)
+                    .frame(width: side, height: side)
+                #else
+                Image(decorative: image, scale: 1).resizable().scaledToFill()
                     .frame(width: side, height: side)
                     .clipShape(shape)
                     .overlay { shape.strokeBorder(Color(palette.hairline), lineWidth: 0.5) }
+                #endif
             case .loading:
                 shape.fill(Color(palette.segment)).frame(width: side, height: side)
             case .missing:
@@ -253,7 +264,7 @@ private struct BookCover: View {
         let coverSlot = coverPath.map(ThumbnailStore.shared.slot(for:))
         Group {
             if case .loaded(let image) = coverSlot?.state {
-                image
+                Image(decorative: image, scale: 1)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
                     .frame(width: width, height: height)
@@ -294,7 +305,7 @@ private struct BookCover: View {
 final class ThumbnailSlot {
     enum State {
         case loading
-        case loaded(Image)
+        case loaded(CGImage)
         case missing
     }
 
@@ -406,7 +417,7 @@ final class ThumbnailStore {
         let slot = slot(for: path)
         guard case .loading = slot.state else { return }
         if let cgImage {
-            slot.state = .loaded(Image(decorative: cgImage, scale: 1))
+            slot.state = .loaded(cgImage)
             touchLoaded(path)
             evictIfNeeded()
         } else {

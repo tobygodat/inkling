@@ -4,78 +4,40 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Shared motion tokens for Inkling: snappy, interruptible springs and strong ease-out curves
-/// tuned for perceived instant response (under 240 ms for UI chrome; accelerating 260 ms for
-/// the full-screen paper wash).
-enum InklingMotion {
-    /// Instant touch-down press feedback on buttons, pills and tabs.
-    static let press = Animation.spring(response: 0.16, dampingFraction: 0.78)
-    /// Tabs, segmented control thumb, dock collapse/reveal and the Ask composer.
-    static let snappy = Animation.spring(response: 0.22, dampingFraction: 0.88)
-    /// Reader bars hiding and returning as the reader scrolls or taps.
-    static let bars = Animation.spring(response: 0.20, dampingFraction: 0.90)
-    /// Micro-transitions for badges, notices and subtle crossfades.
-    static let quick = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.18)
-    /// Paper tone wash: opens immediately via the mask's initial radius, then accelerates across the page.
-    static let wash = Animation.timingCurve(0.36, 0.08, 0.78, 0.42, duration: 0.2)
-    /// Gentler opacity fallback when Reduce Motion is enabled.
-    static let reduced = Animation.easeOut(duration: 0.15)
-}
-
 // MARK: - Tactile Native Button Styles
 
 /// Instant touch-down scale compression so every interactive element responds on frame 0.
 struct InklingPressStyle: ButtonStyle {
     var scale: CGFloat = 0.965
-    var pressedOpacity: Double = 0.88
+    var pressedOpacity = Opacity.pressed
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed && !reduceMotion ? scale : 1)
             .opacity(configuration.isPressed ? pressedOpacity : 1)
-            .animation(reduceMotion ? .easeOut(duration: 0.1) : InklingMotion.press, value: configuration.isPressed)
+            .animation(InklingMotion.touch, value: configuration.isPressed)
     }
 }
 
 #if os(iOS)
-/// A List can defer touch-down until the finger is already up. Keep the
-/// selected row visible through the push, then clear it off screen.
-struct InklingRowButton<Label: View>: View {
-    @State private var opening = false
-    let action: () -> Void
-    @ViewBuilder let label: () -> Label
-
-    var body: some View {
-        Button {
-            opening = true
-            action()
-        } label: {
-            label()
-        }
-        .buttonStyle(InklingRowPressStyle(opening: opening))
-        .onDisappear { opening = false }
-    }
-}
-
 /// A row responds to a press without installing a gesture that competes with
 /// the list's scroll, swipe actions, or long-press menu.
 struct InklingRowPressStyle: ButtonStyle {
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    var opening = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let pressed = configuration.isPressed || opening
+        let pressed = configuration.isPressed
         configuration.label
             .background {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color(palette.ink).opacity(pressed ? 0.08 : 0))
-                    .padding(.horizontal, -8)
-                    .padding(.vertical, 2)
+                RoundedRectangle(cornerRadius: Corner.card, style: .continuous)
+                    .fill(Color(palette.segment).opacity(pressed ? 1 : 0))
+                    .padding(.horizontal, -Space.near)
             }
             .scaleEffect(pressed && !reduceMotion ? 0.985 : 1)
-            .animation(pressed || reduceMotion ? .easeOut(duration: 0.08) : InklingMotion.press, value: pressed)
+            // Down with the finger, then eased off as it lifts.
+            .animation(pressed ? nil : InklingMotion.touch, value: pressed)
     }
 }
 #endif
@@ -88,22 +50,16 @@ struct InklingPrimaryButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
-        let minHeight: CGFloat = {
-            #if os(iOS)
-            compact ? 36 : 46
-            #else
-            compact ? 28 : 34
-            #endif
-        }()
-        let hPad: CGFloat = compact ? 14 : 20
-        let fontSize: CGFloat = compact ? 13.5 : 15
-
         configuration.label
-            .font(.inter(fontSize, weight: .semibold, relativeTo: .body))
+            .font(.inter(.body, weight: .semibold, mac: compact ? 13.5 : 15))
             .foregroundStyle(Color(isEnabled ? palette.surface : palette.muted))
-            .padding(.horizontal, hPad)
-            .frame(minHeight: minHeight)
+            .padding(.horizontal, (compact ? Space.inset : Space.page).mac(compact ? 14 : 20))
+            .padding(.vertical, Space.near.mac(0))
+            .frame(minHeight: CGFloat(compact ? 36 : 48).mac(compact ? 28 : 34))
             .background {
+                #if os(iOS)
+                Capsule().fill(Color(isEnabled ? palette.ink : palette.segment))
+                #else
                 Capsule(style: .continuous)
                     .fill(
                         isEnabled
@@ -119,8 +75,9 @@ struct InklingPrimaryButtonStyle: ButtonStyle {
                                 lineWidth: 0.5
                             )
                     }
+                #endif
             }
-            .opacity(isEnabled && configuration.isPressed ? 0.86 : 1)
+            .opacity(isEnabled && configuration.isPressed ? Opacity.pressed : 1)
             .scaleEffect(isEnabled && configuration.isPressed && !reduceMotion ? 0.968 : 1)
             #if os(iOS)
             .frame(minHeight: 44)
@@ -128,11 +85,11 @@ struct InklingPrimaryButtonStyle: ButtonStyle {
             #else
             .contentShape(Capsule())
             #endif
-            .animation(reduceMotion ? .easeOut(duration: 0.1) : InklingMotion.press, value: configuration.isPressed)
+            .animation(InklingMotion.touch, value: configuration.isPressed)
     }
 }
 
-/// Quiet Segment-filled pill button with crisp hairline border for secondary actions.
+/// Quiet Segment-filled pill for secondary actions.
 struct InklingSecondaryButtonStyle: ButtonStyle {
     var compact: Bool = false
     @Environment(\.palette) private var palette
@@ -140,30 +97,25 @@ struct InklingSecondaryButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
-        let minHeight: CGFloat = {
-            #if os(iOS)
-            compact ? 36 : 44
-            #else
-            compact ? 26 : 32
-            #endif
-        }()
-        let hPad: CGFloat = compact ? 12 : 16
-        let fontSize: CGFloat = compact ? 13 : 14.5
-
         configuration.label
-            .font(.inter(fontSize, weight: .medium, relativeTo: .callout))
+            .font(.inter(.body, weight: .medium, mac: compact ? 13 : 14.5))
             .foregroundStyle(Color(palette.ink))
-            .padding(.horizontal, hPad)
-            .frame(minHeight: minHeight)
+            .padding(.horizontal, (compact ? Space.inset : Space.page).mac(compact ? 12 : 16))
+            .padding(.vertical, Space.near.mac(0))
+            .frame(minHeight: CGFloat(compact ? 36 : 48).mac(compact ? 26 : 32))
             .background {
+                #if os(iOS)
+                Capsule().fill(Color(configuration.isPressed ? palette.hairline : palette.segment))
+                #else
                 Capsule(style: .continuous)
                     .fill(Color(configuration.isPressed ? palette.hairline.withAlphaComponent(0.6) : palette.segment))
                     .overlay {
                         Capsule(style: .continuous)
                             .strokeBorder(Color(palette.hairline), lineWidth: 0.75)
                     }
+                #endif
             }
-            .opacity(isEnabled ? 1 : 0.42)
+            .opacity(isEnabled ? 1 : Opacity.disabled.mac(0.42))
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.968 : 1)
             #if os(iOS)
             .frame(minHeight: 44)
@@ -171,7 +123,7 @@ struct InklingSecondaryButtonStyle: ButtonStyle {
             #else
             .contentShape(Capsule())
             #endif
-            .animation(reduceMotion ? .easeOut(duration: 0.1) : InklingMotion.press, value: configuration.isPressed)
+            .animation(InklingMotion.touch, value: configuration.isPressed)
     }
 }
 
@@ -189,40 +141,34 @@ struct InklingSegmentedControl<Option: Hashable>: View {
     @Namespace private var thumb
 
     var body: some View {
-        let height: CGFloat = {
-            #if os(iOS)
-            compact ? 34 : 38
-            #else
-            compact ? 28 : 32
-            #endif
-        }()
-        let fontSize: CGFloat = {
-            #if os(iOS)
-            compact ? 13 : 13.5
-            #else
-            compact ? 12 : 13
-            #endif
-        }()
+        #if os(macOS)
+        let height: CGFloat = compact ? 28 : 32
+        #endif
 
         HStack(spacing: 2) {
             ForEach(options, id: \.self) { option in
                 let selected = option == selection
                 Button {
                     guard option != selection else { return }
-                    withAnimation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy) {
+                    withAnimation(reduceMotion ? InklingMotion.reduced : InklingMotion.place) {
                         selection = option
                     }
                 } label: {
                     // A segment never narrows below its label, so every label keeps one size and
                     // the row's spare width is shared out evenly.
                     Text(title(option))
-                        .font(.inter(fontSize, weight: .medium, relativeTo: .footnote))
+                        .font(.inter(.small, weight: .medium, mac: compact ? 12 : 13))
                         .foregroundStyle(Color(selected ? palette.navigation : palette.muted))
                         .lineLimit(1)
                         .fixedSize()
-                        .padding(.horizontal, compact ? 10 : 8)
+                        .padding(.horizontal, Space.near.mac(compact ? 10 : 8))
                         .frame(maxWidth: .infinity)
+                        #if os(iOS)
+                        .padding(.vertical, Space.tight)
+                        .frame(minHeight: 30)
+                        #else
                         .frame(height: height - 6)
+                        #endif
                         .background {
                             if selected {
                                 Capsule(style: .continuous)
@@ -232,7 +178,6 @@ struct InklingSegmentedControl<Option: Hashable>: View {
                                           : Color(palette.surface))
                                     #else
                                     .fill(palette.isDark ? Color.white.opacity(0.18) : Color(palette.surface))
-                                    #endif
                                     .overlay {
                                         Capsule(style: .continuous)
                                             .strokeBorder(
@@ -245,6 +190,7 @@ struct InklingSegmentedControl<Option: Hashable>: View {
                                         radius: 4,
                                         y: 1.5
                                     )
+                                    #endif
                                     // Reduce Motion gives each segment its own thumb, which
                                     // crossfades in place instead of sliding.
                                     .matchedGeometryEffect(
@@ -254,13 +200,14 @@ struct InklingSegmentedControl<Option: Hashable>: View {
                             }
                         }
                         #if os(iOS)
-                        .frame(minHeight: 44)
+                        // The track's edge and the room round it, up to a finger's 44.
+                        .padding(.vertical, 7)
                         .contentShape(Rectangle())
                         #else
                         .contentShape(Capsule())
                         #endif
                 }
-                .buttonStyle(InklingPressStyle(scale: 0.96, pressedOpacity: 0.9))
+                .buttonStyle(InklingPressStyle(scale: 0.96))
                 .accessibilityLabel(title(option))
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
@@ -270,6 +217,9 @@ struct InklingSegmentedControl<Option: Hashable>: View {
         .frame(height: height)
         #endif
         .background {
+            #if os(iOS)
+            Capsule().fill(Color(palette.segment)).padding(.vertical, Space.tight)
+            #else
             Capsule(style: .continuous)
                 .fill(palette.isDark ? Color.white.opacity(0.08) : Color(palette.segment))
                 .overlay {
@@ -279,12 +229,12 @@ struct InklingSegmentedControl<Option: Hashable>: View {
                             lineWidth: 0.5
                         )
                 }
-                #if os(iOS)
-                .frame(height: height)
-                #endif
+            #endif
         }
         .accessibilityElement(children: .contain)
         #if os(iOS)
+        // Past this a row of segments is wider than the phone.
+        .dynamicTypeSize(...DynamicTypeSize.accessibility3)
         .selectionFeedback(trigger: selection)
         #endif
     }
@@ -308,30 +258,42 @@ struct InklingStepper<Value: Strideable & Equatable>: View where Value.Stride: S
     private var canIncrement: Bool { value < range.upperBound }
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: Space.row) {
             Text(label)
-                .font(.inter(15, relativeTo: .body))
+                .font(.inter(.body))
                 .foregroundStyle(Color(palette.ink))
-            Spacer(minLength: 8)
+            Spacer(minLength: Space.near)
             Text(valueText)
+                #if os(iOS)
+                .font(.inter(.body))
+                #else
                 .font(.inter(14, weight: .medium, relativeTo: .callout))
+                #endif
                 .monospacedDigit()
                 .foregroundStyle(Color(palette.muted))
                 .contentTransition(reduceMotion ? .identity : .numericText())
-                .animation(reduceMotion ? nil : InklingMotion.quick, value: valueText)
+                .animation(reduceMotion ? nil : InklingMotion.touch, value: valueText)
                 .frame(minWidth: 36, alignment: .trailing)
 
             HStack(spacing: 0) {
                 stepButton(symbol: "minus", label: "Decrease \(label)", enabled: canDecrement) {
                     decrement()
                 }
+                #if os(macOS)
                 Rectangle()
                     .fill(palette.isDark ? Color.white.opacity(0.18) : Color(palette.hairline))
                     .frame(width: 0.75, height: 18)
+                #endif
                 stepButton(symbol: "plus", label: "Increase \(label)", enabled: canIncrement) {
                     increment()
                 }
             }
+            #if os(iOS)
+            // The plus ends on the page's edge, in line with the chevrons above and below it, and a
+            // finger's 44 leaves the row as tall as the others.
+            .padding(.trailing, -Space.inset)
+            .padding(.vertical, -Space.tight)
+            #else
             .background {
                 Capsule(style: .continuous)
                     .fill(palette.isDark ? Color.white.opacity(0.10) : Color(palette.segment))
@@ -342,11 +304,10 @@ struct InklingStepper<Value: Strideable & Equatable>: View where Value.Stride: S
                                 lineWidth: 0.5
                             )
                     }
-                    #if os(iOS)
-                    .frame(height: 36)
-                    #endif
             }
+            #endif
         }
+        .settingsRow()
         .accessibilityElement(children: .combine)
         .accessibilityLabel(label)
         .accessibilityValue(valueText)
@@ -375,16 +336,18 @@ struct InklingStepper<Value: Strideable & Equatable>: View where Value.Stride: S
     private func stepButton(symbol: String, label: String, enabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(Color(enabled ? palette.ink : palette.muted).opacity(enabled ? 1 : 0.45))
                 #if os(iOS)
+                .font(.inter(.body, weight: .medium))
+                .foregroundStyle(Color(palette.ink).opacity(enabled ? 1 : Opacity.disabled))
                 .frame(minWidth: 44, minHeight: 44)
                 #else
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(Color(enabled ? palette.ink : palette.muted).opacity(enabled ? 1 : 0.45))
                 .frame(width: 34, height: 28)
                 #endif
                 .contentShape(Rectangle())
         }
-        .buttonStyle(InklingPressStyle(scale: 0.90, pressedOpacity: 0.75))
+        .buttonStyle(InklingPressStyle(scale: 0.90))
         .disabled(!enabled)
         .accessibilityLabel(label)
     }

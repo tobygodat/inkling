@@ -215,6 +215,131 @@ fn apple_views_use_palette_and_keep_red_for_changes() {
     }
 }
 
+/// The lines of a shared Swift file that an iPhone build compiles.
+fn iphone_lines(source: &str) -> Vec<(usize, &str)> {
+    // Each open `#if`: whether iPhone builds this branch, or `None` when the condition isn't a platform.
+    let mut open: Vec<Option<bool>> = Vec::new();
+    let mut kept = Vec::new();
+    for (line_no, code) in non_comment_lines(source) {
+        let line = code.trim();
+        if let Some(condition) = line.strip_prefix("#if ").or_else(|| line.strip_prefix("#elseif ")) {
+            if line.starts_with("#elseif") {
+                open.pop();
+            }
+            open.push(match condition {
+                "os(macOS)" | "!os(iOS)" | "canImport(AppKit)" => Some(false),
+                "os(iOS)" | "!os(macOS)" | "canImport(UIKit)" => Some(true),
+                _ => None,
+            });
+        } else if line == "#else" {
+            if let Some(branch) = open.last_mut() {
+                *branch = branch.map(|builds| !builds);
+            }
+        } else if line == "#endif" {
+            open.pop();
+        } else if !open.contains(&Some(false)) {
+            kept.push((line_no, code));
+        }
+    }
+    kept
+}
+
+/// `text` up to the bracket that closes its call, or to the end of its first argument.
+fn argument(text: &str, whole_call: bool) -> &str {
+    let mut depth = 0;
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' if depth == 0 => return &text[..at],
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 && !whole_call => return &text[..at],
+            _ => {}
+        }
+    }
+    text
+}
+
+/// Whether an argument is written as a number. Zero, the Mac's own value, a share of a named value
+/// (`side / 4`, `side * (1 - done)`) and a comparison (`side > 44`) are fine.
+fn has_raw_number(argument: &str) -> bool {
+    let mut text = argument.to_string();
+    for mac in [".mac(", "mac: "] {
+        while let Some(at) = text.find(mac) {
+            let end = text[at..].find([')', ',']).map_or(text.len(), |end| at + end);
+            text.replace_range(at..end, "");
+        }
+    }
+    let mut before = ' ';
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let starts = c.is_ascii_digit() && !before.is_alphanumeric() && before != '_' && before != '.' && before != '$';
+        if !starts {
+            before = c;
+            continue;
+        }
+        let number: String = text[at..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        let sharing_or_comparing = text[..at].trim_end_matches([' ', '(']).ends_with(['*', '/', '<', '>', '=']);
+        if !sharing_or_comparing && number.parse::<f64>().is_ok_and(|n| n != 0.0) {
+            return true;
+        }
+        while chars.peek().is_some_and(|(_, c)| c.is_ascii_digit() || *c == '.') {
+            chars.next();
+        }
+        before = '0';
+    }
+    false
+}
+
+/// SwiftUI only: the reading and writing pages set their own text at the size the writer picked.
+#[test]
+fn iphone_views_take_sizes_gaps_corners_and_motion_from_design() {
+    // (what it is, how it's written, whether every argument counts, where to look instead)
+    let type_sizes = "a `TypeSize`: `.font(.inter(.body))`, or page, title, reading, small, caption";
+    let spaces = "`Space`: tight 4, near 8, row 12, inset 16, page 20, group 24, end 32";
+    let corners = "`Corner.mark` or `Corner.card`, or a `Capsule` or `Circle` for a control";
+    let motion = "`InklingMotion`: touch, place, paper, page, or reduced under Reduce Motion";
+    let rules = [
+        (".inter(", false, type_sizes),
+        (".serif(", false, type_sizes),
+        (".system(size: ", false, type_sizes),
+        ("cornerRadius: ", false, corners),
+        ("cornerRadius = ", false, corners),
+        ("spacing: ", false, spaces),
+        (".padding(", true, spaces),
+        (" EdgeInsets(", true, spaces),
+        ("(EdgeInsets(", true, spaces),
+        (".contentMargins(", true, spaces),
+        (".listSectionSpacing(", true, spaces),
+        ("duration: ", false, motion),
+        ("withDuration: ", false, motion),
+    ];
+    let curves = [".snappy", ".bouncy", ".smooth", ".spring(", ".linear(", ".easeIn", ".easeOut"];
+
+    let apple = repo_root().join("apple");
+    let mut files = Vec::new();
+    walk_files(&apple.join("Inkling"), "swift", &mut files);
+    walk_files(&apple.join("ShareExtension"), "swift", &mut files);
+    files.sort();
+    let mut strays = Vec::new();
+    for file in &files {
+        let name = file.strip_prefix(&apple).expect("file is under apple/").to_string_lossy().into_owned();
+        if name.starts_with("Inkling/Design/") || name.starts_with("Inkling/Mac/") {
+            continue;
+        }
+        let source = fs::read_to_string(file).expect("read swift source");
+        for (line_no, code) in iphone_lines(&source) {
+            let raw = rules.iter().find(|(call, whole, _)| {
+                code.match_indices(call).any(|(at, _)| has_raw_number(argument(&code[at + call.len()..], *whole)))
+            });
+            let token = raw.map(|rule| rule.2).or_else(|| curves.iter().any(|c| code.contains(c)).then_some(motion));
+            if let Some(token) = token {
+                strays.push(format!("apple/{name}:{line_no} `{}`: use {token}", code.trim()));
+            }
+        }
+    }
+    assert!(strays.is_empty(), "{} raw values outside apple/Inkling/Design:\n{}", strays.len(), strays.join("\n"));
+}
+
 #[test]
 fn mcp_tools_and_protocol_versions_stay_in_sync_between_local_and_worker() {
     let root = repo_root();

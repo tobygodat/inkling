@@ -9,8 +9,9 @@ struct ReaderView: View {
     /// The app's own Light or Dark, which a Night reader's override of its tab never changes, so
     /// Auto chosen on Night goes straight to the paper it will stay on.
     @Environment(\.appColorScheme) private var appColorScheme
-    @Environment(\.dismiss) private var dismiss
+    #if os(macOS)
     @Environment(\.scenePhase) private var scenePhase
+    #endif
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let item: Item
@@ -24,7 +25,6 @@ struct ReaderView: View {
     #if os(iOS)
     @AppStorage("inkling.readerControls") private var controls = ReaderControls.automatic
     @AppStorage("inkling.readerMargin") private var margin = ReaderMargin.standard
-    @AppStorage("inkling.readerProgress") private var showsProgress = true
     @AppStorage("inkling.compactReader") private var compactReader = true
     @State private var details = false
     @State private var screenWidth: CGFloat = ReaderView.initialPhoneWidth
@@ -103,10 +103,19 @@ struct ReaderView: View {
                     .transition(.opacity)
             } else if let failed {
                 Text(failed)
-                    .font(.inter(14))
+                    .font(.inter(.body, mac: 14))
                     .foregroundStyle(Color(palette.muted))
-                    .padding(40)
+                    .padding(Space.end.mac(40))
                     .frame(maxHeight: .infinity)
+            } else {
+                #if os(iOS)
+                if ReaderModel.opensAtTitle(item, shelf: shelf) {
+                    let look = shelf.look.scaled(for: typeSize)
+                    WaitingHeadline(title: Renderer.headline(item.title, set: typesetting(look, palette: palette, width: width)), column: min(CGFloat(look.pageWidth), width))
+                        .accessibilityHidden(true)
+                        .ignoresSafeArea()
+                }
+                #endif
             }
         }
         .overlay(alignment: .top) { TopFade(ground: Color(palette.ground)) }
@@ -125,7 +134,7 @@ struct ReaderView: View {
         .overlay { Loading(model: model, failed: failed != nil, palette: palette) }
         .overlay(alignment: .top) {
             #if os(iOS)
-            if showsProgress, let model { ProgressLine(model: model, palette: palette) }
+            ReadMark(item: item, model: model, slot: slot, navigator: navigator).frame(width: 0, height: 0)
             #else
             if let model { ProgressLine(model: model, palette: palette) }
             #endif
@@ -149,7 +158,7 @@ struct ReaderView: View {
             }
         }
         #endif
-        .animation(reduceMotion ? InklingMotion.reduced : .snappy(duration: 0.16, extraBounce: 0), value: model.map(ObjectIdentifier.init))
+        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.touch, value: model.map(ObjectIdentifier.init))
         .environment(\.palette, palette)
     }
 
@@ -162,6 +171,7 @@ struct ReaderView: View {
             ToolbarItem(placement: .principal) {
                 Place(item: item, model: model, palette: chrome?.palette ?? palette) { details = true }
             }
+            PageBack()
             if (model?.chapters ?? Int(item.chapters)) > 1 {
                 ToolbarItem(placement: .topBarLeading) { contentsButton.disabled(model == nil) }
             }
@@ -329,6 +339,12 @@ struct ReaderView: View {
             guard navigator.isActiveSlot(slot), let model else { return }
             claimAsk(model)
             showPassage()
+        }
+        // Back on top without having left: a close turned round, or a page closed above this one.
+        .onChange(of: navigator.isTopReader(item.id, in: slot)) { _, top in
+            guard top, let model else { return }
+            updateReaderBars()
+            claimAsk(model)
         }
         .onDisappear {
             navigator.dismissReader(item.id, in: slot)
@@ -535,21 +551,7 @@ struct ReaderView: View {
                     book = try await shelf.open(item.id)
                     opened = book
                 }
-                #if os(macOS)
-                let column = CGFloat(look.pageWidth)
-                #else
-                let column = min(CGFloat(look.pageWidth), width)
-                #endif
-                let type = PageTypography(look)
-                let set = Typesetting(
-                    face: look.face,
-                    size: type.size,
-                    lineHeight: type.lineHeight,
-                    titleSize: type.titleSize,
-                    palette: palette,
-                    column: column,
-                    scale: displayScale
-                )
+                let set = typesetting(look, palette: palette, width: width)
                 let byline = item.kind == .article ? [item.author, item.site, item.minutes.map { "\($0) min" }].compactMap(\.self).joined(separator: "  ·  ") : nil
                 let folder = shelf.libraryFolder
                 rendered = try await Shelf.offMain { Renderer.render(book, set: set, folder: folder, byline: byline) }
@@ -591,6 +593,24 @@ struct ReaderView: View {
         }
     }
 
+    private func typesetting(_ look: Look, palette: Palette, width: CGFloat) -> Typesetting {
+        #if os(macOS)
+        let column = CGFloat(look.pageWidth)
+        #else
+        let column = min(CGFloat(look.pageWidth), width)
+        #endif
+        let type = PageTypography(look)
+        return Typesetting(
+            face: look.face,
+            size: type.size,
+            lineHeight: type.lineHeight,
+            titleSize: type.titleSize,
+            palette: palette,
+            column: column,
+            scale: displayScale
+        )
+    }
+
     /// The text as laid out, in a new paper, recoloured off the main actor and kept for next time.
     private func recolour(_ source: Rendered, from old: Palette, to new: Palette, look: Look, width: CGFloat) async throws -> Rendered {
         let recoloured = try await Shelf.offMain { source.recoloured(from: old, to: new) }
@@ -616,7 +636,7 @@ struct ReaderView: View {
         Measure(face: look.face, textSize: look.textSize, lineSpacing: look.lineSpacing, pageWidth: look.pageWidth, width: width, scale: scale)
     }
 
-    /// The model alone, without `done`, so `init` can build it before the view has a `dismiss`.
+    /// The model alone, without `done`, so `init` can build it before the view has a `navigator`.
     private static func makeModel(item: Item, rendered: Rendered, shelf: Shelf, at anchor: ReaderModel.Anchor?) -> ReaderModel {
         ReaderModel(item: shelf.item(item.id) ?? item, rendered: rendered, shelf: shelf, at: anchor)
     }
@@ -630,17 +650,17 @@ struct ReaderView: View {
     /// Short articles can fit entirely on screen, so a finish may be the
     /// only event that ever advances their saved position.
     private func wire(_ reader: ReaderModel) {
-        reader.done = { [item, shelf, navigator, dismiss] in
+        reader.done = { [item, slot, shelf, navigator] in
             shelf.setArchived(item, true)
             #if os(iOS)
             shelf.keepPlace(item.id, chapter: max(0, Int(item.chapters) - 1), fraction: 1)
             shelf.finishReading(item.id)
-            dismiss()
+            navigator.leaveReader(item.id, in: slot)
             #else
             navigator.selection = nil
             #endif
         }
-        reader.finish = { [weak reader, item, shelf, dismiss] in
+        reader.finish = { [weak reader, item, slot, shelf, navigator] in
             #if os(iOS)
             if let reader {
                 reader.setFinished(true)
@@ -648,7 +668,7 @@ struct ReaderView: View {
                 shelf.setFinished(item, true)
                 shelf.finishReading(item.id)
             }
-            dismiss()
+            navigator.leaveReader(item.id, in: slot)
             #endif
         }
     }
@@ -773,11 +793,6 @@ private struct Subtitle: ViewModifier {
 #endif
 
 #if os(iOS)
-extension Animation {
-    /// The reader's bars going and coming as it reads on and back.
-    static let bars = InklingMotion.bars
-}
-
 /// Keeps `model.chromeHidden` out of `ReaderView.body` so hiding or showing the bars never
 /// invalidates the text view around it.
 private struct ChromeVisibility: ViewModifier {
@@ -863,7 +878,7 @@ private struct Loading: View {
             }
         }
         .allowsHitTesting(false)
-        .animation(reduceMotion ? InklingMotion.reduced : .easeOut(duration: 0.2), value: shown && waiting)
+        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.place, value: shown && waiting)
         .task(id: waiting) {
             shown = false
             guard waiting else { return }
@@ -889,8 +904,8 @@ private struct Spread: Identifiable {
 }
 
 #if os(iOS)
-/// Hosts the GPU snapshot of the old page and washes it away with a CoreAnimation `CAGradientLayer`
-/// radial mask, running entirely on the render server with zero SwiftUI per-frame work.
+/// Hosts the GPU snapshot of the old page and soaks it away under an `InkMask`, entirely on the
+/// render server with zero SwiftUI per-frame work.
 private struct WashHost: UIViewRepresentable {
     let snapshot: UIView
     let origin: CGPoint
@@ -904,7 +919,7 @@ private struct WashHost: UIViewRepresentable {
         var started = false
         var finished = false
         var hurried = false
-        let maskLayer = CAGradientLayer()
+        let mask = InkMask()
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -919,43 +934,20 @@ private struct WashHost: UIViewRepresentable {
         container.addSubview(snapshot)
 
         if !reduceMotion {
-            let mask = context.coordinator.maskLayer
-            mask.type = .radial
-            mask.contentsScale = 0.25
-            mask.startPoint = CGPoint(x: 0.5, y: 0.5)
-            mask.endPoint = CGPoint(x: 1.0, y: 1.0)
-            mask.colors = [UIColor.clear.cgColor, UIColor.clear.cgColor, UIColor.black.cgColor]
-            mask.locations = [0.0, 0.10, 0.14]
-            Self.place(mask, origin: origin, in: size)
-            container.layer.mask = mask
+            let mask = context.coordinator.mask
+            mask.place(at: origin, in: size)
+            container.layer.mask = mask.layer
         }
         return container
-    }
-
-    /// Sizes the mask to reach every corner of the page from `origin`, with no implicit animation.
-    private static func place(_ mask: CAGradientLayer, origin: CGPoint, in size: CGSize) {
-        let corners = [
-            CGPoint(x: 0, y: 0),
-            CGPoint(x: size.width, y: 0),
-            CGPoint(x: 0, y: size.height),
-            CGPoint(x: size.width, y: size.height),
-        ]
-        let reach = max(1, corners.map { hypot($0.x - origin.x, $0.y - origin.y) }.max() ?? 1)
-        let side = reach * 2.2
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        mask.bounds = CGRect(x: 0, y: 0, width: side, height: side)
-        mask.position = origin
-        CATransaction.commit()
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
         let coord = context.coordinator
         if hurried && !coord.hurried && !coord.finished {
             coord.hurried = true
-            UIView.animate(withDuration: 0.12, delay: 0, options: [.curveEaseOut]) {
+            UIView.animate(InklingMotion.touch) {
                 uiView.alpha = 0
-            } completion: { _ in
+            } completion: {
                 guard !coord.finished else { return }
                 coord.finished = true
                 done()
@@ -967,9 +959,9 @@ private struct WashHost: UIViewRepresentable {
         DispatchQueue.main.async {
             guard !coord.finished, !coord.hurried else { return }
             if reduceMotion {
-                UIView.animate(withDuration: 0.16, delay: 0, options: [.curveEaseOut]) {
+                UIView.animate(InklingMotion.reduced) {
                     uiView.alpha = 0
-                } completion: { _ in
+                } completion: {
                     guard !coord.finished else { return }
                     coord.finished = true
                     done()
@@ -978,22 +970,14 @@ private struct WashHost: UIViewRepresentable {
                 // The page's size as it stands now, so a first pass laid out at zero never washes
                 // with a mask too small to reach the corners.
                 let live = uiView.bounds.size
-                Self.place(coord.maskLayer, origin: origin, in: live.width > 0 && live.height > 0 ? live : size)
+                coord.mask.place(at: origin, in: live.width > 0 && live.height > 0 ? live : size)
                 CATransaction.begin()
                 CATransaction.setCompletionBlock {
                     guard !coord.finished else { return }
                     coord.finished = true
                     done()
                 }
-                let anim = CABasicAnimation(keyPath: "locations")
-                anim.fromValue = [0.0, 0.10, 0.14] as [NSNumber]
-                anim.toValue = [0.0, 0.96, 1.0] as [NSNumber]
-                anim.duration = 0.2
-                anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.36, 0.08, 0.78, 0.42)
-                anim.fillMode = .forwards
-                anim.isRemovedOnCompletion = false
-                coord.maskLayer.locations = [0.0, 0.96, 1.0]
-                coord.maskLayer.add(anim, forKey: "wash")
+                coord.mask.soak()
                 CATransaction.commit()
             }
         }
@@ -1050,7 +1034,7 @@ private struct SpreadOverlay: View {
         .onAppear { if model?.ready == true { DispatchQueue.main.async { wash() } } }
         .onChange(of: model?.ready) { if model?.ready == true { wash() } }
         .onChange(of: model?.touches) {
-            withAnimation(.easeOut(duration: 0.12)) { shown = 0 } completion: { done() }
+            withAnimation(InklingMotion.touch) { shown = 0 } completion: { done() }
         }
         #endif
     }
@@ -1078,9 +1062,9 @@ private struct SpreadOverlay: View {
     /// laid out.
     private func wash() {
         if reduceMotion {
-            withAnimation(.easeOut(duration: 0.16)) { shown = 0 } completion: { done() }
+            withAnimation(InklingMotion.reduced) { shown = 0 } completion: { done() }
         } else {
-            withAnimation(InklingMotion.wash) { progress = 1 } completion: { done() }
+            withAnimation(InklingMotion.paper) { progress = 1 } completion: { done() }
         }
     }
     #endif
@@ -1150,6 +1134,7 @@ private nonisolated struct Front: Shape {
     }
 }
 
+#if os(macOS)
 /// How far through, as a hairline across the top of the reader. It moves with the text, frame by
 /// frame, using a horizontal scale so scrolling triggers no layout pass.
 private struct ProgressLine: View {
@@ -1162,18 +1147,13 @@ private struct ProgressLine: View {
             .frame(height: 2)
             .overlay {
                 Rectangle()
-                    #if os(iOS)
-                    .fill(Color(palette.progress))
-                    #else
                     .fill(Color(palette.ink).opacity(0.55))
-                    #endif
                     .scaleEffect(x: max(0, min(1, model.progress)), y: 1, anchor: .leading)
             }
             .accessibilityHidden(true)
     }
 }
 
-#if os(macOS)
 /// The passages highlighted in the open item, each one a way back to where it is.
 private struct Highlights: View {
     let model: ReaderModel

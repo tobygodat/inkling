@@ -556,7 +556,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
 
     /// For each row of pixels across the column, between the bar and the middle of the screen,
     /// whether a letter's ink is in it: where the lines are, whatever the paper.
-    @MainActor private func inkRows() -> [Bool] {
+    @MainActor func inkRows() -> [Bool] {
         guard let cg = XCUIScreen.main.screenshot().image.cgImage,
               // Compare the same 28% of the screen, clear of both the top fade and the sheet.
               let crop = cg.cropping(to: CGRect(x: 0, y: cg.height * 18 / 100, width: cg.width, height: cg.height * 28 / 100)) else { return [] }
@@ -571,7 +571,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         }
     }
 
-    private func mismatch(_ a: [Bool], _ b: [Bool]) -> Int {
+    func mismatch(_ a: [Bool], _ b: [Bool]) -> Int {
         a.isEmpty || a.count != b.count ? .max : zip(a, b).filter { $0 != $1 }.count
     }
 
@@ -1548,6 +1548,13 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         row(app, "Walking").tap()
         XCTAssertTrue(reader.waitForExistence(timeout: 10))
         XCTAssertTrue(tabs.buttons["Inbox"].isHittable)
+        for tab in ["Writing", "Library"] {
+            tapTab(app, tab)
+            XCTAssertTrue(app.buttons["ask-bar"].wait(for: \.isHittable, toEqual: true, timeout: 3), "\(tab) keeps its prompt")
+            XCTAssertTrue(tabs.buttons[tab].isHittable, "a search open in one tab leaves the others their bar")
+        }
+        tapTab(app, "Inbox")
+        XCTAssertTrue(reader.waitForExistence(timeout: 5))
         let edge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.5))
         let close = app.buttons["close-search"]
         // iOS now and then snaps a test's swipe back, even in an app that is only a list and a page.
@@ -1715,7 +1722,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
     }
 
     /// The place in the reader's bar, the bars brought back first.
-    @MainActor private func place(_ app: XCUIApplication) -> String {
+    @MainActor func place(_ app: XCUIApplication) -> String {
         showChrome(app)
         return app.buttons["place"].label
     }
@@ -2265,7 +2272,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         return tallest
     }
 
-    @MainActor private func launch(data: String, demo: Bool, sharing: Bool = false, largeType: Bool = false) -> XCUIApplication {
+    @MainActor func launch(data: String, demo: Bool, sharing: Bool = false, largeType: Bool = false, pace: Double? = nil) -> XCUIApplication {
         let app = XCUIApplication()
         if largeType { app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityM"] }
         app.launchEnvironment = [
@@ -2275,6 +2282,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             "INKLING_APPEARANCE": appearance,
         ]
         if sharing { app.launchEnvironment["INKLING_TEST_SHARE"] = "1" }
+        if let pace { app.launchEnvironment["INKLING_PAGE_PACE"] = "\(pace)" }
         if demo {
             app.launchEnvironment["INKLING_DEMO"] = environment["INKLING_DEMO"]
             app.launchEnvironment["INKLING_FIXTURES"] = environment["INKLING_FIXTURES"]
@@ -2307,7 +2315,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         sleep(1)
     }
 
-    @MainActor private func row(_ app: XCUIApplication, _ title: String) -> XCUIElement {
+    @MainActor func row(_ app: XCUIApplication, _ title: String) -> XCUIElement {
         app.buttons["item-\(title)"].firstMatch
     }
 
@@ -2336,7 +2344,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         return count
     }
 
-    @MainActor private func shoot(_ name: String) {
+    @MainActor func shoot(_ name: String) {
         let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         shot.name = "iphone-\(name)"
         shot.lifetime = .keepAlways

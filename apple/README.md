@@ -54,7 +54,11 @@ Previews use a saved copy when available. Otherwise Inkling fetches the page you
 
 Ink blue marks selection, amber marks reading progress and soft violet identifies Ask. Each accent has a light and dark version in [Palette](Inkling/Design/Palette.swift), chosen for the paper behind the control. The text, paper and change colors come from the [shared appearance settings](../core/src/appearance.rs). Red and green stay reserved for changes to writing. Labels, symbols, checkmarks and the tab indicator also distinguish states without color.
 
-The divider spans the phone. The selected stroke follows a drag, and a tab tap changes the stroke and page together. The title, portrait and list actions share one row. The portrait and tab buttons keep at least 44 pt of touch area. Readers and editors keep the native back gesture and their own controls.
+One line sits above the tabs. It marks the current tab in blue, shows how far you've read in amber, and turns violet as the top edge of Ask. Reading folds the bars down to it. A drag along the tabs carries the mark, and a tab tap changes the mark and page together. The title, portrait and list actions share one row. The portrait and tab buttons keep at least 44 pt of touch area.
+
+Tapping a row carries its title into the page. Going back brings it home. [PageStage](Inkling/Views/PageStage.swift) moves the page from a single number, [PageTravel](Inkling/Model/PageTravel.swift), so a swipe back can start anywhere on the page and be turned round partway. Reduce Motion crossfades instead.
+
+Sizes, gaps, corners and speeds come from [Design](Inkling/Design): `TypeSize`, `Space`, `Corner`, `Opacity` and `InklingMotion`. Nothing bounces. `repo_invariants` fails on a raw value in an iPhone view and names the ones to use.
 
 ## What stays local
 
@@ -103,5 +107,6 @@ Run `apple/core.sh`, then `swift test --package-path apple/InklingCore`, `apple/
 - `testReadingControlsAtLargeType` checks the effective text size, Library filter spacing and tap targets. It also opens Archived at the largest accessibility text size. `testRetryUnreadableDraft` opens a damaged fixture, verifies that no editor or saved status appears, then restores it and retries.
 - `testEveryScreenInLightAndDark` checks the title row, fixed tab positions, archive undo and both toolbar choices across a relaunch. The expanded Appearance captures show switches on Sepia, Dusk and Night. `testFindHighlights` searches through an empty result set and back, then opens a passage.
 - `testProfileFromEveryTab` checks the portrait, title and return path on each starting tab. `testPinShortcutToTabBar` covers pinning, dragging, previewing and restoring tab preferences. For a recording, slide to the last tab and back without lifting. Check that the drag title and Ask never overlap. Repeat at large text size with Account & Feeds pinned last. Its full title should stay on screen.
+- `testSwipeAPageBackAndTurnItRound` swipes a page back part and all the way, from the edge and the middle, and turns an opening round before it lands. It checks the place and the list each time. `testOneLineForTabsReadingAndAsk` follows the line through the tabs, reading and Ask.
 - `apple/motion.sh <udid> testPushAndPop testTabSwitchToReaderAndBack` measures repeated opens of a cached article and switches to a saved book. Check the first open and a cancelled back swipe separately in a screen recording.
 - `apple/motion.sh <udid> testReadingDetailsAndAsk` measures the progress sheet and Ask in Release and checks that the reading position stays put.

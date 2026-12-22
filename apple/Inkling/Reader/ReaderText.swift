@@ -313,9 +313,12 @@ struct ReaderText: UIViewRepresentable {
             guard let page = (holder as? UIViewController)?.view ?? view, page.bounds.width > 0 else { return nil }
             return page.snapshotView(afterScreenUpdates: false)
         }
-        view.onLaidOut = { [weak coordinator = context.coordinator] in
+        let end = context.environment.pageEnd
+        end?.text = view
+        view.onLaidOut = { [weak coordinator = context.coordinator, weak end] in
             coordinator?.report()
             coordinator?.model.ready = true
+            end?.arrived()
         }
         // A parked view at the width it was left at is laid out already: the place it was left at
         // comes back as the offset that showed it, and any other from the fragment as it stands.
@@ -560,7 +563,7 @@ struct ReaderText: UIViewRepresentable {
             }
             self.dip = nil
             if restoreAlpha, (view.alpha < 1 || view.transform != .identity) {
-                let restore = UIViewPropertyAnimator(duration: 0.15, timingParameters: UISpringTimingParameters(duration: 0.15, bounce: 0))
+                let restore = UIViewPropertyAnimator(InklingMotion.touchSpring)
                 restore.addAnimations {
                     view.alpha = 1
                     view.transform = .identity
@@ -580,6 +583,13 @@ struct ReaderText: UIViewRepresentable {
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             view?.placeCap()
             if model.ready { report() }
+        }
+
+        /// Brings the title into the bar over the last of the headline's way out under it.
+        private func head(_ y: CGFloat, in layout: NSTextLayoutManager, inset: CGFloat) {
+            guard model.item.kind == .article, let fragment = layout.textLayoutFragment(for: layout.documentRange.location) else { return }
+            let headed = min(1, max(0, (y + 8 - fragment.layoutFragmentFrame.maxY - inset) / 22))
+            if model.headed != headed { model.headed = headed }
         }
 
         /// Follow the scroll view's own gesture. Scroll callbacks can arrive
@@ -667,7 +677,7 @@ struct ReaderText: UIViewRepresentable {
                 view.layOut(to: anchor) { [weak self] y in
                     guard let self else { return }
                     self.stopDip()
-                    let out = UIViewPropertyAnimator(duration: 0.08, curve: .easeOut) { view.alpha = 0 }
+                    let out = UIViewPropertyAnimator(duration: InklingMotion.touchSpring.duration, curve: .linear) { view.alpha = 0 }
                     out.addCompletion { [weak self] position in
                         guard position == .end else { return }
                         self?.dipIn(view, at: y, still: still)
@@ -681,7 +691,7 @@ struct ReaderText: UIViewRepresentable {
                 guard let self else { return }
                 guard abs(y - view.contentOffset.y) < view.bounds.height * 2 else { return self.move(to: character, .fade) }
                 self.stopDip()
-                let glide = UIViewPropertyAnimator(duration: 0.24, timingParameters: UISpringTimingParameters(duration: 0.24, bounce: 0))
+                let glide = UIViewPropertyAnimator(InklingMotion.placeSpring)
                 glide.addAnimations {
                     view.alpha = 1
                     view.transform = .identity
@@ -698,9 +708,7 @@ struct ReaderText: UIViewRepresentable {
             let rise: CGFloat = still ? 0 : (y >= view.contentOffset.y ? 12 : -12)
             view.contentOffset.y = y
             view.transform = rise == 0 ? .identity : CGAffineTransform(translationX: 0, y: rise)
-            let into = still
-                ? UIViewPropertyAnimator(duration: 0.12, curve: .easeOut)
-                : UIViewPropertyAnimator(duration: 0.16, timingParameters: UISpringTimingParameters(duration: 0.16, bounce: 0))
+            let into = UIViewPropertyAnimator(InklingMotion.touchSpring)
             into.addAnimations {
                 view.alpha = 1
                 view.transform = .identity
@@ -733,7 +741,7 @@ struct ReaderText: UIViewRepresentable {
         /// Reduce Motion puts them away and back without sliding.
         private func show(_ shown: Bool) {
             guard model.chromeHidden == shown else { return }
-            withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .bars) { model.chromeHidden = !shown }
+            withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : InklingMotion.place) { model.chromeHidden = !shown }
         }
 
         /// Reports the place from the line at the top of the column, below the inset kept above it.
@@ -741,6 +749,7 @@ struct ReaderText: UIViewRepresentable {
             guard let view, let layout = view.textLayoutManager, view.pending == nil,
                   !view.layingOutPlace, view.bounds.width > 0 else { return }
             let y = view.contentOffset.y + view.adjustedContentInset.top
+            head(y, in: layout, inset: view.textContainerInset.top)
             let atEnd = view.contentOffset.y + view.bounds.height >= view.contentSize.height - 2
             if let anchor = Layout.anchor(at: y, in: layout) {
                 model.scrolled(to: anchor, atEnd: atEnd && view.contentOffset.y > 0)
@@ -840,9 +849,15 @@ final class ColumnTextView: UITextView {
         }
     }
 
+    /// The room above the text, and at each side of a column `column` wide.
+    static let top: CGFloat = 16
+    static func side(of column: CGFloat, in width: CGFloat) -> CGFloat {
+        max(CGFloat(ReaderMargin.narrow.rawValue), ((width - column) / 2).rounded())
+    }
+
     override func layoutSubviews() {
-        let side = max(CGFloat(ReaderMargin.narrow.rawValue), ((bounds.width - column) / 2).rounded())
-        let inset = UIEdgeInsets(top: 16, left: side, bottom: footerClearance + 12, right: side)
+        let side = Self.side(of: column, in: bounds.width)
+        let inset = UIEdgeInsets(top: Self.top, left: side, bottom: footerClearance + 12, right: side)
         if textContainerInset != inset { textContainerInset = inset }
         // The text fills the screen under the bars and keeps the most room they have asked for, so
         // the bars going away as the reader reads on never move the text.
@@ -867,7 +882,7 @@ final class ColumnTextView: UITextView {
         layOut(to: anchor) { [weak self] y in
             guard let self else { return }
             contentOffset.y = y
-            UIView.animate(withDuration: 0.12, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) { self.alpha = 1 }
+            UIView.animate(withDuration: InklingMotion.touchSpring.duration, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) { self.alpha = 1 }
             onLaidOut?()
         }
     }
@@ -876,7 +891,7 @@ final class ColumnTextView: UITextView {
     var barsHidden = false {
         didSet {
             guard barsHidden != oldValue else { return }
-            UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0 : 0.18, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) { self.placeCap() }
+            UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0 : InklingMotion.placeSpring.duration, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) { self.placeCap() }
         }
     }
 
@@ -890,7 +905,8 @@ final class ColumnTextView: UITextView {
         let top = barsHidden ? window?.safeAreaInsets.top ?? 0 : contentInset.top
         let paperChanged = cap.backgroundColor != backgroundColor
         cap.backgroundColor = backgroundColor
-        cap.frame = CGRect(x: 0, y: contentOffset.y, width: bounds.width, height: top)
+        // On up past the top, for when the text comes in rising and the cap with it.
+        cap.frame = CGRect(x: 0, y: contentOffset.y - 40, width: bounds.width, height: top + 40)
         if subviews.last !== cap { bringSubviewToFront(cap) }
 
         // The text view extends to the glass even while the tab strip moves

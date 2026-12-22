@@ -43,9 +43,9 @@ private struct ShareArticle: View {
                 ScrollView { card }
             }
             .frame(maxWidth: 480)
-            .background(.background, in: .rect(cornerRadius: 30))
-            .padding(12)
-            .padding(.bottom, 8)
+            .background(.background, in: .rect(cornerRadius: Corner.sheet))
+            .padding(Space.row)
+            .padding(.bottom, Space.near)
         }
         .task {
             article = await incomingLink()
@@ -55,17 +55,17 @@ private struct ShareArticle: View {
     }
 
     private var card: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: Space.inset) {
+            HStack(spacing: Space.near) {
                 Image(systemName: "tray.and.arrow.down")
                     .font(.title3.weight(.medium))
                     .accessibilityHidden(true)
                 Text("Inkling")
-                    .font(.serif(25, weight: .semibold, relativeTo: .title))
+                    .font(.serif(.page))
                 Spacer(minLength: 0)
                 Button { finish(false) } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.inter(.small, weight: .semibold))
                         .frame(width: 30, height: 30)
                         .background(.quaternary, in: .circle)
                         .frame(width: 44, height: 44)
@@ -76,23 +76,23 @@ private struct ShareArticle: View {
                 .accessibilityIdentifier("share-cancel")
                 .disabled(saved)
                 .opacity(saved ? 0 : 1)
-                .animation(.easeOut(duration: 0.12), value: saved)
+                .animation(InklingMotion.touch, value: saved)
             }
             if let problem {
-                Text(problem).font(.inter(16))
+                Text(problem).font(.inter(.reading))
             } else if let article {
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: Space.tight) {
                     Text(article.url.host() ?? article.url.absoluteString)
-                        .font(.inter(16, weight: .semibold))
+                        .font(.inter(.reading, weight: .semibold))
                         .lineLimit(2)
                     Text(article.url.absoluteString)
-                        .font(.inter(14, relativeTo: .subheadline))
+                        .font(.inter(.body))
                         .foregroundStyle(.secondary)
                         .lineLimit(3)
                         .truncationMode(.middle)
                 }
                 Text("Open Inkling to download the article for offline reading.")
-                    .font(.inter(14, relativeTo: .subheadline))
+                    .font(.inter(.body))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Button { save(article) } label: {
@@ -102,13 +102,13 @@ private struct ShareArticle: View {
                             .opacity(saved ? 1 : 0)
                             .scaleEffect(saved || reduceMotion ? 1 : 0.94)
                     }
-                    .font(.inter(16, weight: .semibold))
-                    .padding(.vertical, 12)
+                    .font(.inter(.reading, weight: .semibold))
+                    .padding(.vertical, Space.row)
                     .frame(maxWidth: .infinity, minHeight: 50)
                     .foregroundStyle(.background)
                     .background(.primary, in: .capsule)
                     .contentShape(.capsule)
-                    .animation(reduceMotion ? .easeOut(duration: 0.12) : .snappy(duration: 0.2), value: saved)
+                    .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.place, value: saved)
                 }
                 .buttonStyle(.plain)
                 .disabled(saved)
@@ -119,9 +119,9 @@ private struct ShareArticle: View {
                 ProgressView().frame(maxWidth: .infinity)
             }
         }
-        .padding(.horizontal, 22)
-        .padding(.top, 12)
-        .padding(.bottom, 22)
+        .padding(.horizontal, Space.page)
+        .padding(.top, Space.row)
+        .padding(.bottom, Space.page)
     }
 
     private func save(_ article: SharedArticle) {

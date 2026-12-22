@@ -18,14 +18,6 @@ struct ScrollIntent {
 enum ReaderControls: String, CaseIterable {
     case automatic, tap, visible
 
-    var detail: String {
-        switch self {
-        case .automatic: "Scroll down to hide the bars. Scroll back or tap the page to show them."
-        case .tap: "Tap the page to hide or show the bars. Scrolling leaves them in place."
-        case .visible: "The bars stay on screen as you read."
-        }
-    }
-
     var title: String {
         switch self {
         case .automatic: "Automatic"

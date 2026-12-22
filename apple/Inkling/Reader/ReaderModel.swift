@@ -27,7 +27,16 @@ final class ReaderModel {
     /// at, so changing the paper or the size never moves the text.
     @ObservationIgnored private(set) var anchor: Anchor?
     #if os(iOS)
+    /// How far the title has come into the bar: not at all while the headline is on screen. A book
+    /// has no headline of its own, so its title stays there.
+    var headed: CGFloat = 0
     var reference: ReadingReference?
+
+    /// Whether `item` opens at its headline.
+    static func opensAtTitle(_ item: Item, shelf: Shelf) -> Bool {
+        let place = shelf.pendingPlace(for: item.id) ?? (Int(item.chapter), Double(item.fraction))
+        return item.kind == .article && place.0 == 0 && place.1 == 0
+    }
 
     func follow(_ url: URL, label: String) {
         if let chapter = Renderer.chapter(of: url) {
@@ -86,6 +95,9 @@ final class ReaderModel {
         jump = rendered.chapters.isEmpty ? nil : anchor?.character ?? character(chapter: initialChapter, fraction: initialFraction)
         jumpWithin = anchor?.within ?? 0
         self.anchor = anchor
+        #if os(iOS)
+        headed = item.kind == .article && (jump ?? 0) == 0 ? 0 : 1
+        #endif
         jump.map(rendered.preparePictures(around:))
     }
 

@@ -45,12 +45,13 @@ case "$where" in
     IFS=, read -r -a devices <<<"${2:?usage: apple/snap.sh iphone <udid>[,<udid>…] [test…]}"
     shift 2
     tests=("$@")
+    journeys=$(grep -lE '(class|extension) PhoneSnapshots' apple/Snapshots/Phone/*.swift)
     if [ ${#tests[@]} -eq 0 ]; then
       # testTypingBenchmark5000Words is apple/bench.sh's.
-      while read -r test; do tests+=("$test"); done < <(grep -o 'func test[A-Za-z0-9]*' apple/Snapshots/Phone/PhoneSnapshots.swift | cut -c6- | grep -v '^testTypingBenchmark')
+      while read -r test; do tests+=("$test"); done < <(grep -ho 'func test[A-Za-z0-9]*' $journeys | cut -c6- | grep -v '^testTypingBenchmark')
     fi
     # A journey that runs in both appearances runs as one in each: test@light and test@dark.
-    both=$(awk '/func test/ { match($0, /test[A-Za-z0-9]*/); test = substr($0, RSTART, RLENGTH) } /for name in appearances/ { print test }' apple/Snapshots/Phone/PhoneSnapshots.swift)
+    both=$(awk '/func test/ { match($0, /test[A-Za-z0-9]*/); test = substr($0, RSTART, RLENGTH) } /for name in appearances/ { print test }' $journeys)
     all=()
     for test in "${tests[@]}"; do
       if grep -qx "$test" <<<"$both"; then all+=("$test@light" "$test@dark"); else all+=("$test"); fi
@@ -60,7 +61,7 @@ case "$where" in
     runs=($(python3 - "${INKLING_SNAP_SHARD:-1/1}" "${all[@]}" <<'EOF'
 import sys
 seconds = {"testEveryScreenInLightAndDark": 170,
-           "testSignInSyncInboxFeedsAndReadwise": 85, "testAskBarAnswersWithACitationAcrossTabs": 60,
+           "testSignInSyncInboxFeedsAndReadwise": 85, "testAskBarAnswersWithACitationAcrossTabs": 60, "testSwipeAPageBackAndTurnItRound": 110,
            "testWritingPage": 50, "testChaptersAndFootnotes": 45}
 took = lambda run: seconds.get(run.split("@")[0], 60)
 i, n = map(int, sys.argv[1].split("/"))

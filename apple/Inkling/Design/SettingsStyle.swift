@@ -11,16 +11,18 @@ extension View {
             .background(Color(palette.ground).ignoresSafeArea())
             .foregroundStyle(Color(palette.ink), Color(palette.muted), Color(palette.muted))
             #if os(iOS)
+            .font(.inter(.body))
             .tint(Color(palette.ink))
+            .contentMargins(.horizontal, 0, for: .scrollContent)
+            .contentMargins(.top, Space.near, for: .scrollContent)
+            .listSectionSpacing(Space.group)
+            .environment(\.defaultMinListRowHeight, Space.rowHeight)
             #endif
     }
 }
 
-/// The rows of one settings group as a Segment card with a crisp hairline edge matching Profile's
-/// Bento cards. Forms have no section background, so each row draws its part of the border: the
-/// sides, plus the top on the first row and the bottom on the last, leaving Hairline separators
-/// between rows. The Mac's grouped form draws its own cards and ignores row backgrounds, so there
-/// the rows pass through unchanged (TOB-578).
+/// The rows of one settings group. The Mac's grouped form draws a card round them; on iPhone they
+/// sit on the page like a list's, from edge to edge, with only space between groups.
 struct SettingsCard<Content: View>: View {
     @Environment(\.palette) private var palette
     @ViewBuilder var content: Content
@@ -30,35 +32,92 @@ struct SettingsCard<Content: View>: View {
         content
             .listRowSeparatorTint(Color(palette.hairline))
         #else
-        Group(subviews: content) { rows in
-            ForEach(rows) { row in
-                row.listRowBackground(edge(top: row.id == rows.first?.id, bottom: row.id == rows.last?.id))
-            }
-        }
-        .listRowSeparatorTint(Color(palette.hairline))
+        Group { content }
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets(top: 0, leading: Space.page, bottom: 0, trailing: Space.page))
+            .listRowSeparator(.hidden)
         #endif
     }
-
-    #if !os(macOS)
-    private func edge(top: Bool, bottom: Bool) -> some View {
-        // Match iOS 26 grouped Form cell concentric corners so row clipping never shears the stroke.
-        let radius: CGFloat = 26
-        let border = Color(palette.muted).opacity(palette.isDark ? 0.42 : 0.36)
-        let shape = UnevenRoundedRectangle(
-            topLeadingRadius: top ? radius : 0,
-            bottomLeadingRadius: bottom ? radius : 0,
-            bottomTrailingRadius: bottom ? radius : 0,
-            topTrailingRadius: top ? radius : 0,
-            style: .continuous
-        )
-        return shape.fill(Color(palette.segment))
-            .overlay(shape.strokeBorder(border, lineWidth: 1))
-            .padding(.top, top ? 0 : -1)
-            .padding(.bottom, bottom ? 0 : -1)
-            .clipped()
-    }
-    #endif
 }
+
+extension View {
+    /// On iPhone, room for a finger, and air between rows whose words take more than a line.
+    func settingsRow() -> some View {
+        #if os(iOS)
+        modifier(SettingsRow())
+        #else
+        self
+        #endif
+    }
+}
+
+#if os(iOS)
+private struct SettingsRow: ViewModifier {
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    func body(content: Content) -> some View {
+        // Words stacked in a row stay closer to each other than to the next row's.
+        content.padding(.vertical, typeSize.isAccessibilitySize ? Space.row : Space.tight)
+            .frame(minHeight: Space.rowHeight)
+    }
+}
+#endif
+
+extension DynamicTypeSize {
+    /// Words beside the control that acts on them, or above it once they're too large to share a line.
+    func pair<Content: View>(spacing: CGFloat, @ViewBuilder content: () -> Content) -> some View {
+        let layout = isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: Space.tight)) : AnyLayout(HStackLayout(spacing: spacing))
+        return layout { content() }
+    }
+}
+
+#if os(iOS)
+extension View {
+    /// The symbol that starts a row. It stops growing before the words do and leaves them the room.
+    func rowSymbol() -> some View {
+        font(.inter(.body)).dynamicTypeSize(...DynamicTypeSize.xxxLarge).frame(width: Space.group)
+    }
+}
+
+/// The line between two groups of settings that have no names.
+struct SettingsRule: View {
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        Divider().overlay(Color(palette.hairline)).padding(.vertical, Space.row)
+    }
+}
+
+/// A settings row that opens a menu, with what is chosen at its end, or below when both won't fit.
+func settingsMenu<Content: View>(_ title: String, value: String, palette: Palette, @ViewBuilder content: () -> Content) -> some View {
+    Menu(content: content) {
+        let name = Text(title).foregroundStyle(Color(palette.ink))
+        let chosen = HStack(spacing: Space.near) {
+            Text(value)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.inter(.small, weight: .medium))
+        }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: Space.near) {
+                name
+                Spacer(minLength: Space.near)
+                chosen
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                name
+                chosen
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .font(.inter(.body))
+        .foregroundStyle(Color(palette.muted))
+        .settingsRow()
+        .contentShape(.rect)
+    }
+    .accessibilityLabel(title)
+    .accessibilityValue(value)
+}
+#endif
 
 extension Palette {
     /// A settings field's placeholder in Muted: the system's is 1.7:1 on a Segment card.
@@ -66,8 +125,24 @@ extension Palette {
         Text(words).foregroundStyle(Color(muted))
     }
 
-    /// A settings header or footer in Muted, 6.0:1 on Ground; the system's grey is 3.4:1.
-    func caption(_ words: String) -> Text {
-        Text(words).foregroundStyle(Color(muted))
+    /// The name over a group of settings.
+    func heading(_ words: String) -> some View {
+        Text(words)
+            #if os(iOS)
+            .font(.inter(.small, weight: .semibold))
+            .listRowInsets(EdgeInsets(top: 0, leading: Space.page, bottom: Space.tight, trailing: Space.page))
+            .accessibilityAddTraits(.isHeader)
+            #endif
+            .foregroundStyle(Color(muted))
+    }
+
+    /// The words under a group, 6.0:1 on Ground; the system's grey is 3.4:1.
+    func caption(_ words: String) -> some View {
+        Text(words)
+            #if os(iOS)
+            .font(.inter(.small))
+            .listRowInsets(EdgeInsets(top: Space.tight, leading: Space.page, bottom: 0, trailing: Space.page))
+            #endif
+            .foregroundStyle(Color(muted))
     }
 }

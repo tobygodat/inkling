@@ -12,26 +12,26 @@ struct SharedLinkStatus: View {
 
     var body: some View {
         if let url = inbox.importing {
-            HStack(spacing: 10) {
+            HStack(spacing: Space.row) {
                 ProgressView().controlSize(.small)
                 Text("Downloading from \(url.host() ?? "shared link")…").lineLimit(2)
                 Spacer()
             }
             .foregroundStyle(Color(palette.muted))
-            .font(.inter(14, relativeTo: .subheadline))
+            .font(.inter(.body))
             .frame(minHeight: 44)
             .accessibilityIdentifier("share-importing")
         } else if let failure = inbox.failures.first {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: Space.tight) {
                 Text(inbox.failures.count == 1 ? "Article still queued" : "\(inbox.failures.count) articles still queued")
-                    .font(.serif(19, weight: .semibold, relativeTo: .headline))
+                    .font(.serif(.title))
                 Text("\(failure.id.host() ?? "Shared link") · \(failure.reason)")
-                    .font(.inter(14, relativeTo: .subheadline))
+                    .font(.inter(.body))
                     .foregroundStyle(Color(palette.muted))
                     .fixedSize(horizontal: false, vertical: true)
                 let layout = typeSize.isAccessibilitySize
-                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-                    : AnyLayout(HStackLayout(spacing: 18))
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: Space.tight))
+                    : AnyLayout(HStackLayout(spacing: Space.page))
                 layout {
                     Button { Task { await inbox.receive(in: shelf) } } label: {
                         Text(inbox.failures.count == 1 ? "Retry" : "Retry all")
@@ -40,9 +40,9 @@ struct SharedLinkStatus: View {
                     }
                     .accessibilityIdentifier("share-retry")
                     Button { inspecting = failure } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: Space.tight) {
                             Text("Details")
-                            Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                            Image(systemName: "chevron.right").font(.inter(.small, weight: .medium))
                         }
                         .frame(minHeight: 44)
                         .contentShape(.rect)
@@ -62,12 +62,12 @@ struct SharedLinkStatus: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
-            .padding(.bottom, 4)
-            .background(Color(palette.segment), in: .rect(cornerRadius: 16))
+            .padding(.horizontal, Space.inset)
+            .padding(.top, Space.row)
+            .padding(.bottom, Space.tight)
+            .background(Color(palette.segment), in: .rect(cornerRadius: Corner.card))
             .buttonStyle(InklingPressStyle())
-            .font(.inter(14, weight: .medium, relativeTo: .subheadline))
+            .font(.inter(.body, weight: .medium))
             .foregroundStyle(Color(palette.ink))
             .alert("Shared link", isPresented: Binding(get: { inspecting != nil }, set: { if !$0 { inspecting = nil } }),
                    presenting: inspecting) { info in

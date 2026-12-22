@@ -5,6 +5,7 @@ import SwiftUI
 struct SourceItems: View {
     let id: String
     @Environment(\.palette) private var palette
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(Shelf.self) private var shelf
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
@@ -31,13 +32,14 @@ struct SourceItems: View {
                 VStack(alignment: .leading, spacing: 0) {
                     if sources.working == id {
                         HStack { ProgressView().controlSize(.small); Text(sources.status) }
-                            .font(.inter(14, relativeTo: .subheadline))
+                            .font(.inter(.body))
                             .frame(minHeight: 44)
                     } else if let issue = source.problem {
-                        Text(issue).font(.inter(14, relativeTo: .subheadline))
-                            .padding(.vertical, 8)
+                        Text(issue).font(.inter(.body))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.vertical, Space.near)
                     }
-                    HStack {
+                    typeSize.pair(spacing: Space.near) {
                         if !tags.isEmpty {
                             Menu {
                                 Picker("Collection or tag", selection: $selected) {
@@ -50,7 +52,7 @@ struct SourceItems: View {
                             }
                             .accessibilityIdentifier("source-tags")
                         }
-                        Spacer(minLength: 8)
+                        if !typeSize.isAccessibilitySize { Spacer(minLength: Space.near) }
                         if source.kind.refreshable {
                             Button("Refresh", systemImage: "arrow.clockwise") {
                                 Task { await sources.refresh(id) }
@@ -61,8 +63,8 @@ struct SourceItems: View {
                         }
                     }
                     .buttonStyle(.borderless)
-                    .font(.inter(15, weight: .medium, relativeTo: .subheadline))
-                    .tint(Color(palette.navigation))
+                    .font(.inter(.body, weight: .medium))
+                    .tint(Color(palette.ink))
                     if source.kind == .readwise || source.kind == .raindrop { ImportedHighlightLink(inline: true) }
                 }
             }
@@ -98,32 +100,27 @@ private struct SourceSettings: View {
         NavigationStack {
             Form {
                 SwiftUI.Section {
-                    DestinationPicker(label: "New items", selection: $source.destination)
-                    Toggle("Update on open", isOn: $source.automatic).tint(palette.switchTint)
-                    if source.kind == .readwise {
-                        Toggle("Send progress to Reader", isOn: $source.sendProgress).tint(palette.switchTint)
-                    }
-                } footer: {
-                    if source.kind == .readwise {
-                        Text("Reader accepts progress for articles and EPUBs. To export your highlights, connect Readwise in Account & Feeds.")
+                    SettingsCard {
+                        DestinationPicker(label: "New items", selection: $source.destination)
+                        Toggle("Update on open", isOn: $source.automatic).tint(palette.switchTint).settingsRow()
+                        if source.kind == .readwise {
+                            Toggle("Send progress to Reader", isOn: $source.sendProgress).tint(palette.switchTint).settingsRow()
+                        }
                     }
                 }
-                .listRowBackground(Color(palette.surface))
                 SwiftUI.Section {
-                    Button(source.kind.subscription ? "Unfollow" : "Disconnect") { confirming = true }
-                        .tint(Color(palette.ink))
-                        .frame(minHeight: 44)
-                        .accessibilityIdentifier("source-disconnect")
-                    if let problem { Text(problem).font(.inter(14, relativeTo: .subheadline)) }
+                    SettingsCard {
+                        Button(source.kind.subscription ? "Unfollow" : "Disconnect") { confirming = true }
+                            .frame(minHeight: 44)
+                            .accessibilityIdentifier("source-disconnect")
+                        if let problem { Text(problem) }
+                    }
                 } footer: {
-                    Text("Saved items and highlights stay in Inkling.")
+                    palette.caption("Saved items and highlights stay in Inkling.")
                         .accessibilityIdentifier("disconnect-explanation")
                 }
-                .listRowBackground(Color(palette.surface))
             }
-            .scrollContentBackground(.hidden)
-            .background(Color(palette.ground))
-            .font(.inter(16, relativeTo: .body))
+            .settingsForm(palette)
             .navigationTitle(source.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -143,7 +140,7 @@ private struct SourceSettings: View {
             }
         }
         .modifier(SourceFormDetents(shortForm: source.kind != .readwise))
-        .tint(Color(palette.navigation))
+        .tint(Color(palette.ink))
     }
 }
 
@@ -163,7 +160,7 @@ struct ImportedHighlightLink: View {
                            detail: count == 1 ? "1 highlight" : "\(count) highlights")
             }
             .buttonStyle(InklingRowPressStyle())
-            .padding(.horizontal, inline ? 0 : 20)
+            .padding(.horizontal, inline ? 0 : Space.page)
             .background(Color(palette.ground))
             .accessibilityIdentifier("imported-highlights")
         }
@@ -186,25 +183,25 @@ struct ImportedHighlights: View {
                 ForEach(groups) { book in
                     NavigationLink(value: PhoneRoute.notebook(book.id)) {
                         HStack {
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(book.title).font(.serif(19, weight: .semibold, relativeTo: .headline))
+                            VStack(alignment: .leading, spacing: Space.tight) {
+                                Text(book.title).font(.serif(.title))
                                 Text([book.author, book.marks.count == 1 ? "1 highlight" : "\(book.marks.count) highlights"]
                                     .compactMap { $0 }.joined(separator: " · "))
-                                    .font(.inter(13, relativeTo: .footnote)).foregroundStyle(Color(palette.muted))
+                                    .font(.inter(.small)).foregroundStyle(Color(palette.muted))
                             }
                             Spacer()
-                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(Color(palette.muted))
+                            Image(systemName: "chevron.right").font(.inter(.small, weight: .medium)).foregroundStyle(Color(palette.muted))
                         }
                         .multilineTextAlignment(.leading)
                         .contentShape(.rect)
-                        .padding(.vertical, 12)
+                        .padding(.vertical, Space.row)
                     }
                     .buttonStyle(InklingRowPressStyle())
                     Divider().overlay(Color(palette.hairline))
                 }
                 if groups.isEmpty { EmptyState("No results", systemImage: "magnifyingglass") }
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, Space.page)
         }
         .background(Color(palette.ground))
         .foregroundStyle(Color(palette.ink))
@@ -223,21 +220,21 @@ struct NotebookView: View {
         if let book = shelf.sources.catalog.notebooks[id] {
             let item = shelf.savedCopy(of: book)
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    Text(book.title).font(.serif(25, weight: .semibold, relativeTo: .title2))
-                    if let name = book.author { Text(name).font(.inter(15, relativeTo: .body)).foregroundStyle(Color(palette.muted)) }
+                LazyVStack(alignment: .leading, spacing: Space.row) {
+                    Text(book.title).font(.serif(.page))
+                    if let name = book.author { Text(name).font(.inter(.body)).foregroundStyle(Color(palette.muted)) }
                     if let item {
                         Button("Read in Inkling", systemImage: "book") { navigator.open(item) }
-                            .frame(minHeight: 44).tint(Color(palette.navigation))
+                            .frame(minHeight: 44).tint(Color(palette.ink))
                     } else if let url = book.url, SourceAddress.allowed(url) {
                         Link(destination: url) { Label("Open source", systemImage: "arrow.up.right") }
-                            .frame(minHeight: 44).tint(Color(palette.navigation))
+                            .frame(minHeight: 44).tint(Color(palette.ink))
                     }
                     ImportedPassages(marks: book.marks, item: item) { passage in
                         if let item { navigator.open(item, at: passage) }
                     }
                 }
-                .padding(22)
+                .padding(Space.page)
             }
             .foregroundStyle(Color(palette.ink))
             .background(Color(palette.ground))
@@ -296,13 +293,13 @@ private struct ImportedPassage: View {
 
     var body: some View {
         Divider().overlay(Color(palette.hairline))
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: Space.near) {
             if let passage {
                 Button { open(passage) } label: {
-                    HStack(spacing: 12) {
+                    HStack(spacing: Space.row) {
                         quote
-                        Image(systemName: "arrow.up.right").font(.footnote.weight(.medium))
-                            .foregroundStyle(Color(palette.navigation))
+                        Image(systemName: "arrow.up.right").font(.inter(.small, weight: .medium))
+                            .foregroundStyle(Color(palette.muted))
                     }
                     .multilineTextAlignment(.leading)
                     .frame(minHeight: 44)
@@ -317,12 +314,12 @@ private struct ImportedPassage: View {
             }
             if let note = mark.note {
                 Label(note, systemImage: "note.text")
-                    .font(.inter(15, relativeTo: .body))
+                    .font(.inter(.body))
                     .foregroundStyle(Color(palette.muted))
                     .textSelection(.enabled)
             }
         }
-        .padding(.vertical, 12)
+        .padding(.vertical, Space.row)
         .task(id: copy?.id) {
             guard let copy else { return }
             passage = try? await Shelf.offMain { mark.passage(in: copy) }
@@ -331,8 +328,8 @@ private struct ImportedPassage: View {
 
     private var quote: some View {
         Text(mark.text)
-            .font(.serif(18, relativeTo: .body))
-            .lineSpacing(4)
+            .font(.serif(.reading))
+            .lineSpacing(Space.tight)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

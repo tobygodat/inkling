@@ -6,6 +6,7 @@ import SwiftUI
 struct AccountSettingsView: View {
     @Environment(Shelf.self) private var shelf
     @Environment(\.palette) private var palette
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var showingReadwiseField = false
     @State private var readwiseToken = ""
     @State private var confirmingSignOut = false
@@ -24,7 +25,7 @@ struct AccountSettingsView: View {
                     SwiftUI.Section {
                         SettingsCard {
                             HStack {
-                                HStack(spacing: 8) {
+                                HStack(spacing: Space.near) {
                                     Circle()
                                         .fill(.primary)
                                         .frame(width: 6, height: 6)
@@ -43,7 +44,7 @@ struct AccountSettingsView: View {
                 SwiftUI.Section {
                     accountSectionCard
                 } header: {
-                    palette.caption("Account")
+                    palette.heading("Account")
                 }
                 #else
                 SwiftUI.Section {
@@ -66,8 +67,9 @@ struct AccountSettingsView: View {
                             } label: {
                                 Label("Connected", systemImage: "checkmark.circle.fill")
                             }
+                            .settingsRow()
                         } else if showingReadwiseField {
-                            HStack(spacing: 8) {
+                            typeSize.pair(spacing: Space.near) {
                                 SecureField("", text: $readwiseToken, prompt: palette.prompt("Readwise access token"))
                                     .labelsHidden()
                                     .autocorrectionDisabled()
@@ -84,9 +86,7 @@ struct AccountSettingsView: View {
                                 .disabled(readwiseToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || account.readwiseBusy)
                                 .accessibilityIdentifier("readwise-submit")
                             }
-                            #if os(iOS)
-                            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                            #endif
+                            .settingsRow()
                         } else {
                             LabeledContent("Readwise") {
                                 Button("Connect") {
@@ -98,10 +98,11 @@ struct AccountSettingsView: View {
                                 #endif
                                 .accessibilityIdentifier("readwise-connect")
                             }
+                            .settingsRow()
                         }
                     }
                 } header: {
-                    palette.caption("Readwise")
+                    palette.heading("Readwise")
                 } footer: {
                     #if os(iOS)
                     palette.caption("Your Inkling server uses this token to export highlights and receive new books. To import older saves and Kindle highlights on this iPhone, open Profile → Sources.")
@@ -126,6 +127,7 @@ struct AccountSettingsView: View {
                             .disabled(account.agentsAddress == nil)
                             .accessibilityIdentifier("copy-agents-address")
                         }
+                        .settingsRow()
                     }
                 } footer: {
                     palette.caption("Connect Claude or ChatGPT to your library and drafts over MCP.")
@@ -135,7 +137,7 @@ struct AccountSettingsView: View {
                     SwiftUI.Section {
                         SettingsCard {
                             Text(problem)
-                                .font(.inter(12, relativeTo: .caption))
+                                .font(.inter(.small, mac: 12))
                                 .foregroundStyle(Color(palette.muted))
                                 .accessibilityIdentifier("account-problem")
                         }
@@ -144,7 +146,7 @@ struct AccountSettingsView: View {
             }
             .settingsForm(palette)
             #if os(iOS)
-            .contentMargins(.bottom, 32, for: .scrollContent)
+            .contentMargins(.bottom, Space.end, for: .scrollContent)
             #endif
             .scrollDismissesKeyboard(.interactively)
             .task {
@@ -158,7 +160,7 @@ struct AccountSettingsView: View {
     private var accountSectionCard: some View {
         SettingsCard {
             LabeledContent("Google") {
-                HStack(spacing: 12) {
+                HStack(spacing: Space.row) {
                     if account.syncing {
                         ProgressView()
                             .controlSize(.small)
@@ -176,6 +178,7 @@ struct AccountSettingsView: View {
                         }
                 }
             }
+            .settingsRow()
             LabeledContent("Sync") {
                 Button(account.syncing ? "Syncing…" : "Sync Now") { account.syncNow() }
                     #if os(macOS)
@@ -184,21 +187,24 @@ struct AccountSettingsView: View {
                     .disabled(account.syncing)
                     .accessibilityIdentifier("sync-now")
             }
+            .settingsRow()
         }
     }
 
     private var signedOutView: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: Space.group.mac(18)) {
+            #if os(macOS)
             Image(systemName: "person.crop.circle")
                 .font(.system(size: 40, weight: .light))
                 .foregroundStyle(Color(palette.muted))
+            #endif
 
-            VStack(spacing: 6) {
+            VStack(spacing: Space.near.mac(6)) {
                 Text("Sign in to Inkling")
-                    .font(.serif(22, weight: .semibold, relativeTo: .title2))
+                    .font(.serif(.title, mac: 22))
                     .foregroundStyle(Color(palette.ink))
                 Text("Sync documents, books, reading places and highlights across your Mac and iPhone, follow RSS feeds, and connect Readwise.")
-                    .font(.inter(13, relativeTo: .callout))
+                    .font(.inter(.body, mac: 13))
                     .foregroundStyle(Color(palette.muted))
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 340)
@@ -207,7 +213,7 @@ struct AccountSettingsView: View {
             Button {
                 account.signIn()
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: Space.near) {
                     if account.signingIn {
                         ProgressView()
                             .controlSize(.small)
@@ -221,14 +227,14 @@ struct AccountSettingsView: View {
 
             if let problem = account.problem {
                 Text(problem)
-                    .font(.inter(12, relativeTo: .caption))
+                    .font(.inter(.small, mac: 12))
                     .foregroundStyle(Color(palette.muted))
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 340)
                     .accessibilityIdentifier("account-problem")
             }
         }
-        .padding(28)
+        .padding(Space.end.mac(28))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .scrollContentBackground(.hidden)
         .background(Color(palette.ground).ignoresSafeArea())
@@ -251,6 +257,7 @@ struct AccountSettingsView: View {
 struct FeedsFormSections: View {
     @Environment(Shelf.self) private var shelf
     @Environment(\.palette) private var palette
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var feedURL = ""
     @FocusState private var fieldFocused: Bool
 
@@ -259,7 +266,7 @@ struct FeedsFormSections: View {
     var body: some View {
         SwiftUI.Section {
             SettingsCard {
-                HStack(spacing: 8) {
+                typeSize.pair(spacing: Space.near) {
                     TextField("", text: $feedURL, prompt: palette.prompt("Feed or site URL"))
                         .labelsHidden()
                         .autocorrectionDisabled()
@@ -277,48 +284,48 @@ struct FeedsFormSections: View {
                     .disabled(feedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || account.feedBusy)
                     .accessibilityIdentifier("follow-feed")
                 }
-                #if os(iOS)
-                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                #endif
+                .settingsRow()
                 if let problem = account.feedProblem {
                     Text(problem)
-                        .font(.inter(12, relativeTo: .caption))
+                        .font(.inter(.small, mac: 12))
                         .foregroundStyle(Color(palette.muted))
                         .accessibilityIdentifier("feed-problem")
                 }
             }
         } header: {
-            palette.caption("Follow a Feed")
+            palette.heading("Follow a Feed")
         } footer: {
+            #if os(macOS)
             palette.caption("Paste an RSS or Atom feed address, or a site’s address to discover its feed.")
+            #endif
         }
 
         SwiftUI.Section {
             SettingsCard {
                 if account.feeds.isEmpty {
                     Text(account.feedsLoading ? "Loading feeds…" : "No feeds followed yet.")
-                        .font(.inter(13, relativeTo: .callout))
+                        .font(.inter(.body, mac: 13))
                         .foregroundStyle(Color(palette.muted))
                 } else {
                     ForEach(account.feeds, id: \.id) { feed in
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 2) {
+                        typeSize.pair(spacing: Space.row) {
+                            VStack(alignment: .leading, spacing: Space.tight.mac(2)) {
                                 Text(feed.title)
-                                    .font(.inter(14, weight: .medium, relativeTo: .body))
+                                    .font(.inter(.body, weight: .medium, mac: 14))
                                     .lineLimit(1)
                                 Text(feed.url)
-                                    .font(.inter(12, relativeTo: .caption))
+                                    .font(.inter(.small, mac: 12))
                                     .foregroundStyle(Color(palette.muted))
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                 if let error = feed.lastError, !error.isEmpty {
                                     Text(error)
-                                        .font(.inter(11, relativeTo: .caption2))
+                                        .font(.inter(.small, mac: 11))
                                         .foregroundStyle(Color(palette.muted))
                                         .lineLimit(2)
                                 }
                             }
-                            Spacer(minLength: 8)
+                            if !typeSize.isAccessibilitySize { Spacer(minLength: Space.near) }
                             Button("Unfollow") {
                                 Task { await account.unfollowFeed(feed) }
                             }
@@ -328,6 +335,7 @@ struct FeedsFormSections: View {
                             .disabled(account.feedBusy)
                             .accessibilityIdentifier("unfollow-feed-\(feed.title)")
                         }
+                        .settingsRow()
                         #if os(iOS)
                         .swipeActions(edge: .trailing) {
                             Button("Unfollow") {
@@ -340,9 +348,13 @@ struct FeedsFormSections: View {
                 }
             }
         } header: {
-            palette.caption("Followed Feeds")
+            palette.heading("Followed Feeds")
         } footer: {
+            #if os(macOS)
             palette.caption("New posts arrive in your Inbox on sync. Unfollowing keeps articles already in your library.")
+            #else
+            palette.caption("Unfollowing keeps articles already in your library.")
+            #endif
         }
     }
 
@@ -357,6 +369,7 @@ struct FeedsFormSections: View {
     }
 }
 
+#if os(macOS)
 /// Dedicated Feeds settings screen (Mac Settings "Feeds" tab).
 struct FeedsSettingsView: View {
     @Environment(Shelf.self) private var shelf
@@ -393,11 +406,9 @@ struct FeedsSettingsView: View {
                 FeedsFormSections()
             }
             .settingsForm(palette)
-            #if os(iOS)
-            .contentMargins(.bottom, 32, for: .scrollContent)
-            #endif
             .scrollDismissesKeyboard(.interactively)
             .task { await shelf.account.refreshFeeds() }
         }
     }
 }
+#endif
