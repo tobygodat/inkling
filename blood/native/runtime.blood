@@ -7,6 +7,14 @@ pub linear struct Owned { priv value: Obj }
 @derive(Copy) @repr(C) pub struct Size { w: f64, h: f64 }
 
 pub extern service Apple {
+    @c_symbol("ink_choose") fn choose() -> std.ffi.CFn<fn(Obj) -> ()>;
+    fn show_menu(move o: Obj, move s: Obj, move item: Obj, move point: Size, move anchor: Obj) -> bool = "objc_msgSend";
+    @c_symbol("ink_tap") fn tap() -> std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>;
+    @c_symbol("ink_invoke") fn invoke() -> std.ffi.CFn<fn(Obj) -> ()>;
+    fn popup(move o: Obj, move s: Obj, move r: Rect, move anchor: Obj, edge: u64) = "objc_msgSend";
+    fn four(move o: Obj, move s: Obj, move a: Obj, move b: Obj, move c: Obj, move d: Obj) -> Obj = "objc_msgSend";
+    fn scaled(move o: Obj, move s: Obj, value: f64) -> f64 = "objc_msgSend";
+    fn timing(move o: Obj, move s: Obj, a: f32, b: f32, c: f32, d: f32) -> Obj = "objc_msgSend";
     fn block(fn_ptr: std.ffi.CFn<fn(Obj) -> ()>) -> Obj = "ink_block";
     fn object_class(move o: Obj) -> Obj = "object_getClass";
     fn lookup(move c: Obj, name: std.ffi.CStr) -> Obj = "class_getInstanceVariable";
@@ -40,7 +48,7 @@ pub extern service Apple {
     fn main_thread() -> i32 = "pthread_main_np";
     @c_symbol("_dispatch_main_q") fn queue() -> std.ffi.Ptr<u8>;
     fn post(q: std.ffi.Ptr<u8>, move context: Obj, work: std.ffi.CFn<fn(Obj) -> ()>) = "dispatch_async_f";
-    fn guard(work: std.ffi.CFn<fn(Obj) -> ()>, move context: Obj, mut error: Obj) -> i32 = "blood_objc_try";
+    fn guard(work: std.ffi.CFn<fn(Obj) -> ()>, mut context: Message, mut error: Obj) -> i32 = "blood_objc_try";
     fn zero(move o: Obj, move s: Obj) -> Obj = "objc_msgSend";
     fn one(move o: Obj, move s: Obj, move a: Obj) -> Obj = "objc_msgSend";
     fn two(move o: Obj, move s: Obj, move a: Obj, move b: Obj) -> Obj = "objc_msgSend";
@@ -63,24 +71,53 @@ pub fn pool() -> Obj needs { Apple } {
     let _ = Apple.image()
     Apple.push()
 }
-pub fn get(o: Obj, name: std.ffi.CStr) -> Obj needs { Apple } { Apple.zero(o, Apple.sel(name)) }
-pub fn send(o: Obj, name: std.ffi.CStr, a: Obj) -> Obj needs { Apple } { Apple.one(o, Apple.sel(name), a) }
+pub fn get(o: Obj, name: std.ffi.CStr) -> Obj needs { Apple } { msg_zero(o, Apple.sel(name)) }
+pub fn send(o: Obj, name: std.ffi.CStr, a: Obj) -> Obj needs { Apple } { msg_one(o, Apple.sel(name), a) }
 pub fn set(o: Obj, name: std.ffi.CStr, a: Obj) needs { Apple } { let _ = send(o, name, a) }
 pub fn make(name: std.ffi.CStr) -> Obj needs { Apple } { Apple.auto(get(Apple.cls(name), c"new")) }
 pub fn data(bytes: [u8]) -> Obj needs { Apple } { Apple.bytes(Apple.cls(c"NSData"), Apple.sel(c"dataWithBytes:length:"), bytes) }
 pub fn string(text: str) -> Obj needs { Apple } {
-    Apple.auto(Apple.two(get(Apple.cls(c"NSString"), c"alloc"), Apple.sel(c"initWithData:encoding:"), data(text), num(4)))
+    Apple.auto(msg_two(get(Apple.cls(c"NSString"), c"alloc"), Apple.sel(c"initWithData:encoding:"), data(text), num(4)))
 }
 pub fn phone() -> bool needs { Apple } { Apple.cls(c"UIView") != nil() }
 
-/// Keep cleanup outside work. Objective-C exceptions skip Blood defers in work.
-pub fn guarded(work: std.ffi.CFn<fn(Obj) -> ()>, context: Obj) -> bool needs { Apple } {
-    let error = nil()
-    let ok = Apple.guard(work, context, mut error) == 0
-    if error != nil() { Apple.release(error) }
-    ok
+/// The exception must unwind directly into the compiler's guard. An intermediate
+/// Blood frame has no exception table in program mode. Do no cleanup in invoke.
+@derive(Copy) @repr(C) pub struct Message {
+    receiver: Obj, selector: Obj, a: Obj, b: Obj, c: Obj, d: Obj, count: u64
 }
-
+@c_fn("ink_invoke")
+pub fn invoke(move ptr: Obj) {
+    provide { Apple } {
+        let words = [0u64; 7]
+        for i in 0u64..7u64 {
+            let word = 0u64
+            let _ = Apple.load(mut word, ptr.raw + i * 8, 8)
+            words[i] = word
+        }
+        let o = num(words[0])
+        let s = num(words[1])
+        let a = num(words[2])
+        let b = num(words[3])
+        let c = num(words[4])
+        let d = num(words[5])
+        let result = match words[6] {
+            0 => Apple.zero(o, s)
+            1 => Apple.one(o, s, a)
+            2 => Apple.two(o, s, a, b)
+            3 => Apple.three(o, s, a, b, c)
+            _ => Apple.four(o, s, a, b, c, d)
+        }
+        let raw = result.raw
+        let _ = Apple.store(ptr.raw, mut raw, 8)
+    }
+}
+pub fn guarded(mut m: Message) -> Option<Obj> needs { Apple } {
+    let error = nil()
+    let ok = Apple.guard(Apple.invoke(), mut m, mut error) == 0
+    if error != nil() { Apple.release(error) }
+    if ok { .Some(m.receiver) } else { .None }
+}
 /// Payload must be immutable. The receiving callback consumes the +1.
 pub fn post(result: Obj, consume: std.ffi.CFn<fn(Obj) -> ()>) needs { Apple } {
     Apple.post(Apple.queue(), Apple.retain(result), consume)
@@ -130,4 +167,33 @@ test "delegate state survives nested pool and owned release" {
             drop_owned(move owner)
         }
     }
+}
+
+test "exception guard returns control to the caller" {
+    provide { Apple } {
+        let p = pool()
+        defer Apple.pop(p)
+        assert send(make(c"NSArray"), c"objectAtIndex:", num(5)) == nil()
+        assert get(string("ok"), c"length").raw == 2
+    }
+}
+pub fn msg_zero(receiver: Obj, selector: Obj) -> Obj needs { Apple } {
+    let m = Message { receiver, selector, a: nil(), b: nil(), c: nil(), d: nil(), count: 0 }
+    guarded(mut m) ?? nil()
+}
+pub fn msg_one(receiver: Obj, selector: Obj, a: Obj) -> Obj needs { Apple } {
+    let m = Message { receiver, selector, a, b: nil(), c: nil(), d: nil(), count: 1 }
+    guarded(mut m) ?? nil()
+}
+pub fn msg_two(receiver: Obj, selector: Obj, a: Obj, b: Obj) -> Obj needs { Apple } {
+    let m = Message { receiver, selector, a, b, c: nil(), d: nil(), count: 2 }
+    guarded(mut m) ?? nil()
+}
+pub fn msg_three(receiver: Obj, selector: Obj, a: Obj, b: Obj, c: Obj) -> Obj needs { Apple } {
+    let m = Message { receiver, selector, a, b, c, d: nil(), count: 3 }
+    guarded(mut m) ?? nil()
+}
+pub fn msg_four(receiver: Obj, selector: Obj, a: Obj, b: Obj, c: Obj, d: Obj) -> Obj needs { Apple } {
+    let m = Message { receiver, selector, a, b, c, d, count: 4 }
+    guarded(mut m) ?? nil()
 }

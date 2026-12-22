@@ -59,3 +59,64 @@ pub fn reach(b: Blot, page: Rect) -> f64 {
     }
     far
 }
+
+priv fn image_of(b: Blot) -> Obj needs { Apple, Graphics } {
+    let space = Graphics.rgb()
+    defer Graphics.release(space)
+    let provider = Graphics.provider(data(b.pixels))
+    defer Graphics.release(provider)
+    Graphics.cgimage(256, 256, 8, 32, 1024, space, 0x2002, provider, 0, true, 0)
+}
+/// Apply to the old paper above the new one. Remove the old view after paperDuration.
+pub fn soak(layer: Obj, page: Rect, landed: Blot, spread: Blot, reduced: bool) needs { Apple, Graphics } {
+    if reduced {
+        let fade = send(Apple.cls(c"CABasicAnimation"), c"animationWithKeyPath:", string("opacity"))
+        set(fade, c"setFromValue:", number(1.0))
+        set(fade, c"setToValue:", number(0.0))
+        duration(fade, INKLINGMOTION_REDUCEDDURATION)
+        set(fade, c"setFillMode:", string("forwards"))
+        set(fade, c"setRemovedOnCompletion:", nil())
+        let _ = msg_two(layer, Apple.sel(c"addAnimation:forKey:"), fade, string("fade"))
+        return
+    }
+    let r = reach(spread, page)
+    if r <= 0.0 { return }
+    let first = image_of(landed)
+    defer Graphics.release(first)
+    let last = image_of(spread)
+    defer Graphics.release(last)
+    let tx = Apple.cls(c"CATransaction")
+    let _ = get(tx, c"begin")
+    defer { let _ = get(tx, c"commit") }
+    set(tx, c"setDisableActions:", num(1))
+    let mask = make(c"CALayer")
+    let side = r * 3.4
+    let _ = Apple.rect(mask, Apple.sel(c"setBounds:"), frame(0.0, 0.0, side, side))
+    Apple.size(mask, Apple.sel(c"setPosition:"), Size { w: page.x, h: page.y })
+    set(mask, c"setContents:", first)
+    let _ = msg_two(mask, Apple.sel(c"setValue:forKeyPath:"), number(60.0 / r), string("transform.scale"))
+    let far = std.f64.max(page.w, page.h) * r / 60.0
+    let seam = side * 0.02
+    for rect in [frame(-far, -far, far + seam, side + far * 2.0), frame(side - seam, -far, far + seam, side + far * 2.0),
+                 frame(0.0, -far, side, far + seam), frame(0.0, side - seam, side, far + seam)] {
+        let dry = make(c"CALayer")
+        let _ = Apple.rect(dry, Apple.sel(c"setFrame:"), rect)
+        set(dry, c"setBackgroundColor:", get(color(0), c"CGColor"))
+        set(mask, c"addSublayer:", dry)
+    }
+    set(layer, c"setMask:", mask)
+    let animations = make(c"NSMutableArray")
+    for key in ["transform.scale", "contents"] {
+        let a = send(Apple.cls(c"CABasicAnimation"), c"animationWithKeyPath:", string(key))
+        set(a, c"setToValue:", if key == "contents" { last } else { number(1.0) })
+        duration(a, INKLINGMOTION_PAPERDURATION)
+        set(animations, c"addObject:", a)
+    }
+    let group = make(c"CAAnimationGroup")
+    set(group, c"setAnimations:", animations)
+    duration(group, INKLINGMOTION_PAPERDURATION)
+    set(group, c"setTimingFunction:", Apple.timing(Apple.cls(c"CAMediaTimingFunction"), Apple.sel(c"functionWithControlPoints::::"), 0.4, 0.1, 0.7, 0.6))
+    set(group, c"setFillMode:", string("forwards"))
+    set(group, c"setRemovedOnCompletion:", nil())
+    let _ = msg_two(mask, Apple.sel(c"addAnimation:forKey:"), group, string("soak"))
+}

@@ -136,8 +136,8 @@ pub fn box(parent: Obj, r: Rect, rgb: u64, radius: f64) -> Obj needs { Apple } {
 pub fn button(parent: Obj, r: Rect, title: str, bg: u64, fg: u64, face: str, size: f64) -> Obj needs { Apple } {
     let b = view(.Button, r)
     if phone() {
-        let _ = Apple.two(b, Apple.sel(c"setTitle:forState:"), string(title), nil())
-        let _ = Apple.two(b, Apple.sel(c"setTitleColor:forState:"), color(fg), nil())
+        let _ = msg_two(b, Apple.sel(c"setTitle:forState:"), string(title), nil())
+        let _ = msg_two(b, Apple.sel(c"setTitleColor:forState:"), color(fg), nil())
         set(get(b, c"titleLabel"), c"setFont:", font(face, size))
     } else {
         set(b, c"setBordered:", nil())
@@ -149,4 +149,44 @@ pub fn button(parent: Obj, r: Rect, title: str, bg: u64, fg: u64, face: str, siz
     identify(b, title, title)
     add(parent, b)
     b
+}
+
+@derive(Copy) pub struct Typography { size: f64, line_height: f64, title: f64 }
+pub fn typography(base: f64, spacing: f64, ios: bool) -> Typography {
+    Typography {
+        size: base * (if ios { 19.0 / 21.0 } else { 1.0 }),
+        line_height: spacing / 100.0 * (if ios { 1.65 / 1.75 } else { 1.0 }),
+        title: (if ios { 28.0 } else { 36.0 }) * base / 21.0,
+    }
+}
+@derive(Copy) pub struct Traits { bold: bool, italic: bool }
+pub fn reading(family: str, size: f64, traits: Traits) -> Obj needs { Apple } {
+    if family == "Source Serif 4" {
+        return font(if traits.bold { "SourceSerif4-Semibold" } else if traits.italic { "SourceSerif4-It" } else { "SourceSerif4-Regular" }, size)
+    }
+    let base = Apple.scalar(platform(c"NSFont", c"UIFont"), Apple.sel(c"systemFontOfSize:"), size)
+    let desc = send(get(base, c"fontDescriptor"), c"fontDescriptorWithFamily:", string(family))
+    let mask = (if traits.bold { 2u64 } else { 0u64 }) + (if traits.italic { 1u64 } else { 0u64 })
+    let styled = send(desc, c"fontDescriptorWithSymbolicTraits:", num(mask))
+    let f = Apple.font(platform(c"NSFont", c"UIFont"), Apple.sel(c"fontWithDescriptor:size:"), if styled == nil() { desc } else { styled }, size)
+    if f == nil() { return font("SourceSerif4-Regular", size) }
+    if phone() { send(get(Apple.cls(c"UIFontMetrics"), c"defaultMetrics"), c"scaledFontForFont:", f) } else { f }
+}
+pub fn number(x: f64) -> Obj needs { Apple } { Apple.scalar(Apple.cls(c"NSNumber"), Apple.sel(c"numberWithDouble:"), x) }
+pub fn duration(a: Obj, seconds: f64) needs { Apple } {
+    let _ = Apple.scalar(a, Apple.sel(c"setDuration:"), seconds)
+}
+pub fn animate(layer: Obj, key: str, from: f64, to: f64, seconds: f64, reduced: bool) needs { Apple } {
+    let path = string(if reduced { "opacity" } else { key })
+    let cls = if reduced { Apple.cls(c"CABasicAnimation") } else { Apple.cls(c"CASpringAnimation") }
+    let a = send(cls, c"animationWithKeyPath:", path)
+    set(a, c"setFromValue:", number(if reduced { 0.4 } else { from }))
+    set(a, c"setToValue:", number(if reduced { 1.0 } else { to }))
+    if !reduced {
+        let omega = 8.0 / std.f64.max(0.01, seconds)
+        let _ = Apple.scalar(a, Apple.sel(c"setStiffness:"), omega * omega)
+        let _ = Apple.scalar(a, Apple.sel(c"setDamping:"), 2.0 * omega)
+    }
+    duration(a, if reduced { INKLINGMOTION_REDUCEDDURATION } else { seconds })
+    let _ = msg_two(layer, Apple.sel(c"addAnimation:forKey:"), a, path)
 }
