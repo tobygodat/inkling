@@ -1,0 +1,131 @@
+/// Quartz owns the object graph, damaged-xref recovery, stream filters and
+/// Standard security handler. Only attempt the empty document password.
+namespace pdftext
+
+@repr(C) @derive(Copy) struct Range { start: u64, length: u64 }
+
+pub extern service CG {
+    fn set(id: i64) -> u64 = "CFCharacterSetGetPredefined";
+    fn contains(set: u64, c: u32) -> bool = "CFCharacterSetIsLongCharacterMember";
+    fn data(allocator: u64, bytes: [u8]) -> u64 = "CFDataCreate";
+    fn release(o: u64) = "CFRelease";
+    fn length(o: u64) -> u64 = "CFDataGetLength";
+    fn copy(o: u64, move range: Range, @ptr mut dst: [u8]) = "CFDataGetBytes";
+    fn provider(data: u64) -> u64 = "CGDataProviderCreateWithCFData";
+    fn drop_provider(p: u64) = "CGDataProviderRelease";
+    fn document(p: u64) -> u64 = "CGPDFDocumentCreateWithProvider";
+    fn close(d: u64) = "CGPDFDocumentRelease";
+    fn unlocked(d: u64) -> bool = "CGPDFDocumentIsUnlocked";
+    fn unlock(d: u64,p: std.ffi.CStr) -> bool = "CGPDFDocumentUnlockWithPassword";
+    fn pages(d: u64) -> u64 = "CGPDFDocumentGetNumberOfPages";
+    fn page(d: u64,n: u64) -> u64 = "CGPDFDocumentGetPage";
+    fn dictionary(p: u64) -> u64 = "CGPDFPageGetDictionary";
+    fn info(d: u64) -> u64 = "CGPDFDocumentGetInfo";
+    fn catalog(d: u64) -> u64 = "CGPDFDocumentGetCatalog";
+    fn dict(o: u64,k: std.ffi.CStr,mut v: u64) -> bool = "CGPDFDictionaryGetDictionary";
+    fn dynamic(o: u64,@ptr k: [u8],mut v: u64) -> bool = "CGPDFDictionaryGetDictionary";
+    fn xobject(o: u64,@ptr k: [u8],mut v: u64) -> bool = "CGPDFDictionaryGetStream";
+    fn array(o: u64,k: std.ffi.CStr,mut v: u64) -> bool = "CGPDFDictionaryGetArray";
+    fn stream(o: u64,k: std.ffi.CStr,mut v: u64) -> bool = "CGPDFDictionaryGetStream";
+    fn string(o: u64,k: std.ffi.CStr,mut v: u64) -> bool = "CGPDFDictionaryGetString";
+    fn name(o: u64,k: std.ffi.CStr,mut v: u64) -> bool = "CGPDFDictionaryGetName";
+    fn number(o: u64,k: std.ffi.CStr,mut v: f64) -> bool = "CGPDFDictionaryGetNumber";
+    fn count(a: u64) -> u64 = "CGPDFArrayGetCount";
+    fn item(a: u64,i: u64,mut v: u64) -> bool = "CGPDFArrayGetDictionary";
+    fn sub(a: u64,i: u64,mut v: u64) -> bool = "CGPDFArrayGetArray";
+    fn at(a: u64,i: u64,mut v: f64) -> bool = "CGPDFArrayGetNumber";
+    fn integer(a: u64,i: u64,mut v: i64) -> bool = "CGPDFArrayGetInteger";
+    fn glyph(a: u64,i: u64,mut v: u64) -> bool = "CGPDFArrayGetName";
+    fn part(a: u64,i: u64,mut v: u64) -> bool = "CGPDFArrayGetStream";
+    fn properties(s: u64) -> u64 = "CGPDFStreamGetDictionary";
+    fn decode(s: u64,mut format: i32) -> u64 = "CGPDFStreamCopyData";
+    fn text(s: u64) -> u64 = "CGPDFStringCopyTextString";
+    fn from_name(alloc: u64,p: u64,encoding: u32) -> u64 = "CFStringCreateWithCString";
+    fn size(s: u64) -> u64 = "CFStringGetLength";
+    fn utf8(s: u64,mut bytes: [u8],encoding: u32) -> bool = "CFStringGetCString";
+}
+
+fn member(c: u32,id: i64) -> bool needs { CG } { CG.contains(CG.set(id),c) }
+fn dict(o: u64,k: std.ffi.CStr) -> u64 needs { CG } {
+    let v = 0u64
+    if o != 0 && CG.dict(o,k,mut v) { v } else { 0 }
+}
+fn array(o: u64,k: std.ffi.CStr) -> u64 needs { CG } {
+    let v = 0u64
+    if o != 0 && CG.array(o,k,mut v) { v } else { 0 }
+}
+fn number(o: u64,k: std.ffi.CStr,fallback: f64) -> f64 needs { CG } {
+    let v = 0.0
+    if o != 0 && CG.number(o,k,mut v) { v } else { fallback }
+}
+fn at(a: u64,i: u64) -> f64 needs { CG } {
+    let v = 0.0
+    if a != 0 && i < CG.count(a) && CG.at(a,i,mut v) { v } else { 0.0 }
+}
+fn owned_string(s: u64) -> str needs { CG } {
+    if s == 0 { return "" }
+    defer CG.release(s)
+    let n = CG.size(s)
+    if n > 65536 { return "" }
+    let b = std.bytes.Bytes.zeroed(n*4+1)
+    if !CG.utf8(s,mut b.slice_mut(0,n*4+1),0x08000100) { return "" }
+    let end = std.bytes.find_byte(b.view_of(),0,b.len(),0)
+    std.text.from_utf8_slice(b.view_of()[0..end]) ?? ""
+}
+fn name(o: u64,k: std.ffi.CStr) -> str needs { CG } {
+    let v = 0u64
+    if o != 0 && CG.name(o,k,mut v) && v != 0 { owned_string(CG.from_name(0,v,0x08000100)) } else { "" }
+}
+fn metadata(o: u64,k: std.ffi.CStr) -> Option<str> needs { CG } {
+    let v = 0u64
+    if o == 0 || !CG.string(o,k,mut v) || v == 0 { return .None }
+    let s = collapse(owned_string(CG.text(v)))
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+fn stream_bytes(s: u64,mut budget: u64) -> std.bytes.Bytes needs { CG } fails { PdfError } {
+    if s == 0 || budget == 0 { fail .Unreadable }
+    let format = 0i32
+    let data = CG.decode(s,mut format)
+    if data == 0 { fail .Unreadable }
+    defer CG.release(data)
+    let n = CG.length(data)
+    if format != 0 || n >= budget || n > 33554432 { fail .Unreadable }
+    budget -= n+1
+    let b = std.bytes.Bytes.zeroed(n)
+    if n > 0 { CG.copy(data,Range { start: 0,length: n },mut b.slice_mut(0,n)) }
+    b
+}
+
+fn inherited(page: u64,k: std.ffi.CStr,is_array: bool) -> u64 needs { CG } {
+    let p = page
+    for _ in 0..64 {
+        if p == 0 { break }
+        let value = if is_array { array(p,k) } else { dict(p,k) }
+        if value != 0 { return value }
+        p = dict(p,c"Parent")
+    }
+    0
+}
+
+fn outline(d: u64,ids: std.SecureMap<u64,u64>) -> Vec<Start> needs { CG } {
+    let item = dict(dict(CG.catalog(d),c"Outlines"),c"First")
+    let starts: Vec<Start> = []
+    let prev = 0u64
+    for _ in 0..16384 {
+        if item == 0 { return starts }
+        let a = array(item,c"Dest")
+        if a == 0 { a = array(dict(item,c"A"),c"D") }
+        let page = 0u64
+        if a != 0 && CG.count(a) > 0 && CG.item(a,0,mut page) {
+            if ids.get_cloned(page) is .Some(n) {
+                if n < prev { return [] }
+                if starts.is_empty() || n != prev {
+                    starts.push(Start { page: n,title: metadata(item,c"Title") })
+                    prev = n
+                }
+            }
+        }
+        item = dict(item,c"Next")
+    }
+    []
+}
