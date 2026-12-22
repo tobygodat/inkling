@@ -48,6 +48,35 @@ async function dispatch(kind,env,req,ctx,extra={}) {
   const api=()=>servers(env).auth.getOAuthApi(env)
   async function host(op,data) {
     switch(op) {
+      case "hash": return sha256Hex(data)
+      case "store": return env.FILES.put(data[0],encoder.encode(data[1]))
+      case "url": {
+        try {
+          const {href,protocol,hostname}=new URL(...data)
+          return {href,protocol,hostname}
+        } catch { return null }
+      }
+      case "fetch": {
+        const res=await fetch(...data)
+        stream=res.body
+        return {status:res.status,headers:Object.fromEntries(res.headers),bytes:Number(res.headers.get("content-length")??NaN)}
+      }
+      case "read": {
+        if(!stream) return ""
+        const reader=stream.getReader()
+        const decoder=new TextDecoder()
+        let total=0,text=""
+        try {
+          while(total<=data) {
+            const {done,value}=await reader.read()
+            if(done) return text+decoder.decode()
+            total+=value.length
+            if(total<=data) text+=decoder.decode(value,{stream:true})
+          }
+          await reader.cancel()
+          return null
+        } finally { reader.releaseLock() }
+      }
       case "child": return dispatch(data[0],env,req,ctx,data[1])
       case "attempt": return dispatch(data[0],env,req,ctx,data[1]).catch(()=>null)
       case "sequence":
