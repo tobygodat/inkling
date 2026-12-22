@@ -1,0 +1,76 @@
+/// Port of `ReadingScopeTests.swift`.
+namespace sources.tests
+
+test "aRecapStopsAtTheVisibleLineAndNeverIncludesTheNextChapterLink" {
+    let first = "An earlier idea. "
+    let link = "Next: The ending\n"
+    let second = std.text.repeat("A naïve reader 🌊. ", 2400u64)
+    let seen = "${first}${link}${second}"
+    let text = "${seen}The secret ending.\nDone"
+
+    let first_u16 = sources.utf16_len(first)
+    let link_u16 = sources.utf16_len(link)
+    let second_u16 = sources.utf16_len(second)
+    let seen_u16 = sources.utf16_len(seen)
+
+    let chapters: Vec<sources.Utf16Range> = [
+        sources.Utf16Range { location: 0u64, length: first_u16 },
+        sources.Utf16Range { location: first_u16 + link_u16, length: second_u16 + 19u64 },
+    ]
+
+    let recap = sources.ReadingScope.Recap { before: seen_u16 }.excerpts(text, chapters)
+    assert recap.sampled
+
+    let words_buf = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < recap.ranges.len() {
+        words_buf.push_str(sources.utf16_substring(text, recap.ranges[i]))
+        i += 1u64
+    }
+    let words = std.bytes.Bytes.into_str(move words_buf)?
+    assert !words.contains("ending")
+    assert !words.contains("\u{FFFD}")
+    assert words.starts_with(first)
+    assert words.ends_with("reader 🌊. ")
+    assert sources.utf16_len(words) <= 24_000u64
+
+    assert sources.ReadingScope.Recap { before: 0u64 }.excerpts(text, chapters).ranges.is_empty()
+
+    let summary = sources.ReadingScope.Chapter { index: 1u64 }.excerpts(text, chapters)
+    let sum_buf = std.bytes.Bytes.new()
+    let j: u64 = 0u64
+    while j < summary.ranges.len() {
+        assert summary.ranges[j].location >= chapters[1].location
+        sum_buf.push_str(sources.utf16_substring(text, summary.ranges[j]))
+        j += 1u64
+    }
+    let sum_words = std.bytes.Bytes.into_str(move sum_buf)?
+    assert sum_words.ends_with("The secret ending.\n")
+
+    let .Some(range) = sources.utf16_range_of(text, "naïve reader 🌊") else { assert false; return }
+    let selected = sources.ReadingScope.Selection { range }.excerpts(text, chapters)
+    assert !selected.sampled
+    assert selected.ranges == [range]
+}
+
+test "citationsStartOnWordsAndCoverTheSelectedPassage" {
+    let paragraph = std.text.repeat("These are the words of the book. 🌱 ", 87u64)
+    let text = std.text.repeat("${paragraph}\n", 3u64)
+    let chapter = sources.Utf16Range { location: 0u64, length: sources.utf16_len(text) }
+    let excerpts = sources.ReadingScope.Chapter { index: 0u64 }.excerpts(text, [chapter])
+    assert !excerpts.sampled
+
+    let joined_buf = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < excerpts.ranges.len() {
+        let piece = excerpts.ranges[i]
+        assert piece.length <= 2000u64
+        joined_buf.push_str(sources.utf16_substring(text, piece))
+        if i > 0u64 {
+            let .Some(unit) = sources.utf16_unit_at(text, piece.location - 1u64) else { assert false; return }
+            assert sources.is_unicode_whitespace(unit.to_u32())
+        }
+        i += 1u64
+    }
+    assert std.bytes.Bytes.into_str(move joined_buf)? == text
+}

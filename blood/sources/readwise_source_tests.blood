@@ -1,0 +1,322 @@
+/// Port of `ReadwiseSourceTests.swift`.
+namespace sources.tests
+
+const RW_TEST_TOKEN: str = "rw-secret-token-9f8e7d6c5b4a"
+
+fn query_map_of(req: host.Request) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    let q = match sources.UrlParts.parse(req.url) {
+        .Some(p) => p.query ?? "",
+        .None => "",
+    }
+    let pairs = sources.parse_query_items(q)
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        out.insert(pairs[i].0.clone(), pairs[i].1.clone())
+        i += 1u64
+    }
+    out
+}
+
+fn assert_readwise_get(req: host.Request, expected_path: str, token: str) -> bool {
+    if req.method != "GET" { return false }
+    let .Some(parts) = sources.UrlParts.parse(req.url) else { return false }
+    parts.scheme == .Some("https")
+        && parts.host == .Some("readwise.io")
+        && parts.path == expected_path
+        && sources.header_value(req.headers, "Authorization") == .Some("Token ${token}")
+        && sources.header_value(req.headers, "Accept") == .Some("application/json")
+}
+
+test "readwiseReaderFullBackfillPaginatesIncludesOlderItemsAndMapsMetadata" {
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        let page1 = "{\"count\":6,\"nextPageCursor\":\"cur+page/2==\",\"results\":[{\"id\":\"doc-old-archive\",\"url\":\"https://read.readwise.io/read/doc-old-archive\",\"source_url\":\"https://example.org/2019/old-essay\",\"title\":\"An Old Archived Essay\",\"author\":\"Ada Lovelace\",\"category\":\"article\",\"location\":\"archive\",\"saved_at\":\"2019-04-12T10:00:00Z\",\"updated_at\":\"2020-01-05T08:30:00Z\",\"reading_progress\":1.0,\"html_content\":\"<article><p>Analytical engine notes.</p></article>\",\"tags\":{\"computing\":{\"name\":\"Computing\",\"type\":\"manual\",\"created\":1700000000},\"history\":{},\"classic\":null},\"parent_id\":null},{\"id\":\"doc-feed-item\",\"url\":\"https://read.readwise.io/read/doc-feed-item\",\"source_url\":\"mailto:newsletter@example.org\",\"title\":\"Weekly Dispatch\",\"author\":\"  \",\"category\":\"email\",\"location\":\"feed\",\"reading_progress\":0.35,\"html_content\":\"<div><p>Fresh newsletter</p></div>\",\"tags\":[\"newsletter\",\"newsletter\",\"  \"],\"parent_id\":null},{\"id\":\"hl-child-1\",\"url\":\"https://read.readwise.io/read/hl-child-1\",\"source_url\":\"https://example.org/2019/old-essay\",\"title\":\"Highlight snippet\",\"category\":\"highlight\",\"location\":null,\"parent_id\":\"doc-old-archive\",\"html_content\":\"<p>Should never become an article</p>\"},{\"id\":\"note-child-1\",\"url\":\"https://read.readwise.io/read/note-child-1\",\"category\":\"note\",\"parent_id\":\"hl-child-1\"},{\"id\":\"child-without-highlight-category\",\"url\":\"https://read.readwise.io/read/child-without-highlight-category\",\"category\":\"article\",\"parent_id\":\"doc-old-archive\"}]}"
+        let page2 = "{\"count\":2,\"nextPageCursor\":null,\"results\":[{\"id\":\"doc-pdf-1\",\"url\":\"https://read.readwise.io/read/doc-pdf-1\",\"source_url\":null,\"title\":\"Design Systems Monograph\",\"author\":\"Dieter Rams\",\"category\":\"pdf\",\"location\":\"later\",\"reading_progress\":0.42,\"html_content\":\"   \",\"tags\":{}},{\"id\":\"doc-epub-1\",\"url\":\"https://read.readwise.io/read/doc-epub-1\",\"source_url\":\"javascript:alert(1)\",\"title\":\"\",\"category\":\"epub\",\"location\":\"shortlist\",\"reading_progress\":1.4,\"raw_source_url\":\"https://s3.amazonaws.com/readwise-bucket/doc-epub-1.epub?sig=abc\"}]}"
+
+        FakeHttpControl.add_route(FakeRoute { match_query_contains: "pageCursor=", reply: fake_ok(page2) })
+        FakeHttpControl.add_route(FakeRoute { match_path: "/api/v3/list/", reply: fake_ok(page1) })
+
+        let src = sources.ReadwiseSource.new("  ${RW_TEST_TOKEN}\n")
+        let first = src.reader(.None, .None, .None)?
+        assert first.next == .Some("cur+page/2==")
+        assert first.entries.len() == 2u64
+
+        let archived = first.entries[0]
+        assert archived.id == "doc-old-archive"
+        assert archived.title == "An Old Archived Essay"
+        assert archived.author == .Some("Ada Lovelace")
+        assert archived.url == .Some("https://example.org/2019/old-essay")
+        assert archived.format == sources.SourceFormat.Article
+        assert archived.archived == true
+        assert archived.collection == .Some("archive")
+        assert archived.progress == .Some(1.0)
+        assert archived.html == .Some("<article><p>Analytical engine notes.</p></article>")
+        assert archived.tags == ["Computing", "classic", "history"]
+        assert archived.file_url == .None
+
+        let feed = first.entries[1]
+        assert feed.id == "doc-feed-item"
+        assert feed.title == "Weekly Dispatch"
+        assert feed.author == .None
+        assert feed.url == .Some("https://read.readwise.io/read/doc-feed-item")
+        assert feed.format == sources.SourceFormat.Article
+        assert feed.archived == false
+        assert feed.collection == .Some("feed")
+        assert feed.progress == .Some(0.35)
+        assert feed.tags == ["newsletter"]
+
+        let second = src.reader(.None, first.next, .None)?
+        assert second.next == .None
+        assert second.entries.len() == 2u64
+
+        let pdf = second.entries[0]
+        assert pdf.id == "doc-pdf-1"
+        assert pdf.format == sources.SourceFormat.Pdf
+        assert pdf.archived == false
+        assert pdf.collection == .Some("later")
+        assert pdf.url == .Some("https://read.readwise.io/read/doc-pdf-1")
+        assert pdf.html == .None
+        assert pdf.file_url == .None
+        assert pdf.progress == .Some(0.42)
+
+        let epub = second.entries[1]
+        assert epub.id == "doc-epub-1"
+        assert epub.title == "Untitled"
+        assert epub.format == sources.SourceFormat.Epub
+        assert epub.collection == .Some("shortlist")
+        assert epub.url == .Some("https://read.readwise.io/read/doc-epub-1")
+        assert epub.progress == .Some(1.0)
+        assert epub.file_url == .Some("https://s3.amazonaws.com/readwise-bucket/doc-epub-1.epub?sig=abc")
+
+        let reqs = FakeHttpControl.requests()
+        assert reqs.len() == 2u64
+        assert assert_readwise_get(reqs[0], "/api/v3/list/", RW_TEST_TOKEN)
+        let q0 = query_map_of(reqs[0])
+        assert q0.get_cloned("withHtmlContent") == .Some("true")
+        assert q0.get_cloned("withRawSourceUrl") == .None
+        assert q0.get_cloned("updatedAfter") == .None
+        assert q0.get_cloned("pageCursor") == .None
+        assert q0.get_cloned("location") == .None
+        assert q0.get_cloned("category") == .None
+
+        assert assert_readwise_get(reqs[1], "/api/v3/list/", RW_TEST_TOKEN)
+        assert reqs[1].url.contains("pageCursor=cur%2Bpage%2F2%3D%3D")
+        let q1 = query_map_of(reqs[1])
+        assert q1.get_cloned("pageCursor") == .Some("cur+page/2==")
+    }
+}
+
+test "readwiseReaderIncrementalSyncSendsUpdatedAfterAndPreservesCursorAcrossFilteredPages" {
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        let since = sources.Date.from_unix_f64(1_710_000_000.85)
+        FakeHttpControl.set_default(fake_ok("{\"count\":1,\"nextPageCursor\":\"after-highlights\",\"results\":[{\"id\":\"hl-1\",\"category\":\"highlight\",\"parent_id\":\"doc-1\"}]}"))
+        let src = sources.ReadwiseSource.new(RW_TEST_TOKEN)
+        let page = src.reader(.Some(since), .None, .None)?
+        assert page.entries.is_empty()
+        assert page.next == .Some("after-highlights")
+
+        let reqs = FakeHttpControl.requests()
+        assert reqs.len() == 1u64
+        let q = query_map_of(reqs[0])
+        assert q.get_cloned("updatedAfter") == .Some("2024-03-09T16:00:00Z")
+        assert q.get_cloned("withHtmlContent") == .Some("true")
+    }
+}
+
+test "readwiseFileURLResolvesSingleDocumentLazilyAndValidatesURL" {
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled } {
+        FakeHttpControl.add_route(FakeRoute {
+            match_query_contains: "id=epub-ok",
+            reply: fake_ok("{\"count\":1,\"nextPageCursor\":null,\"results\":[{\"id\":\"epub-ok\",\"category\":\"epub\",\"raw_source_url\":\"https://s3.amazonaws.com/readwise/epub-ok.epub?X-Amz-Credential=AKIA%2F20261221%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Expires=3600&X-Amz-Signature=deadbeef\"}]}"),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_query_contains: "id=preview-restricted",
+            reply: fake_ok("{\"count\":1,\"nextPageCursor\":null,\"results\":[{\"id\":\"preview-restricted\",\"category\":\"epub\",\"raw_source_url\":\"\"}]}"),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_query_contains: "id=http-unsafe",
+            reply: fake_ok("{\"count\":1,\"nextPageCursor\":null,\"results\":[{\"id\":\"http-unsafe\",\"category\":\"pdf\",\"raw_source_url\":\"http://insecure.example/book.pdf\"}]}"),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_query_contains: "id=cred-unsafe",
+            reply: fake_ok("{\"count\":1,\"nextPageCursor\":null,\"results\":[{\"id\":\"cred-unsafe\",\"category\":\"pdf\",\"raw_source_url\":\"https://user:pass@s3.example/book.pdf\"}]}"),
+        })
+        FakeHttpControl.set_default(fake_ok("{\"count\":0,\"nextPageCursor\":null,\"results\":[]}"))
+
+        let src = sources.ReadwiseSource.new(RW_TEST_TOKEN)
+        let resolved = src.file_url("epub-ok")?
+        assert resolved == "https://s3.amazonaws.com/readwise/epub-ok.epub?X-Amz-Credential=AKIA%2F20261221%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Expires=3600&X-Amz-Signature=deadbeef"
+
+        let reqs = FakeHttpControl.requests()
+        assert assert_readwise_get(reqs[0], "/api/v3/list/", RW_TEST_TOKEN)
+        let q = query_map_of(reqs[0])
+        assert q.get_cloned("id") == .Some("epub-ok")
+        assert q.get_cloned("withRawSourceUrl") == .Some("true")
+        assert q.get_cloned("withHtmlContent") == .None
+
+        assert (try { let _ = src.file_url("preview-restricted")?; false } catch { sources.ReadwiseError.MissingFileUrl { id } => id == "preview-restricted", _ => ? })
+        assert (try { let _ = src.file_url("not-found")?; false } catch { sources.ReadwiseError.MissingFileUrl { id } => id == "not-found", _ => ? })
+        assert (try { let _ = src.file_url("http-unsafe")?; false } catch { sources.ReadwiseError.UnsafeFileUrl { id } => id == "http-unsafe", _ => ? })
+        assert (try { let _ = src.file_url("cred-unsafe")?; false } catch { sources.ReadwiseError.UnsafeFileUrl { id } => id == "cred-unsafe", _ => ? })
+        assert (try { let _ = src.file_url("  \n ")?; false } catch { sources.ReadwiseError.InvalidDocumentId => true, _ => ? })
+        assert (try { let _ = src.file_url("bad id\r\n")?; false } catch { sources.ReadwiseError.InvalidDocumentId => true, _ => ? })
+    }
+}
+
+test "readwiseHighlightsExportGroupsByBookAcrossDevicesExcludesInklingLoopsAndPaginates" {
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        let page1 = "{\"count\":4,\"nextPageCursor\":42,\"results\":[{\"user_book_id\":1001,\"title\":\"The Timeless Way of Building\",\"author\":\"Christopher Alexander\",\"readable_title\":\"The Timeless Way of Building\",\"source\":\"kindle\",\"category\":\"books\",\"source_url\":null,\"unique_url\":null,\"readwise_url\":\"https://readwise.io/bookreview/1001\",\"book_tags\":[{\"id\":1,\"name\":\"architecture\"},{\"id\":2,\"name\":\"classics\"}],\"is_deleted\":false,\"highlights\":[{\"id\":5001,\"text\":\"There is one timeless way of building.\",\"note\":\"Opening thesis\",\"highlighted_at\":\"2018-06-15T14:22:10Z\",\"is_deleted\":false},{\"id\":5002,\"text\":\"Deleted highlight should be skipped.\",\"is_deleted\":true},{\"id\":5003,\"text\":\"A pattern language lives in people.\",\"note\":\"   \",\"highlighted_at\":null,\"created_at\":\"2018-06-16T09:05:30.618751+00:00\",\"is_deleted\":false}]},{\"user_book_id\":1002,\"title\":\"Local Inkling Book\",\"author\":\"Toby\",\"source\":\"inkling\",\"category\":\"books\",\"readwise_url\":\"https://readwise.io/bookreview/1002\",\"highlights\":[{\"id\":5100,\"text\":\"Uploaded by Inkling, must not loop back.\",\"highlighted_at\":\"2026-01-01T00:00:00Z\"}]},{\"user_book_id\":1003,\"title\":\"Inkling: A History of Ideas\",\"author\":\"Other Author\",\"source\":\"ibooks\",\"category\":\"books\",\"readwise_url\":\"https://readwise.io/bookreview/1003\",\"book_tags\":[\"apple-books\"],\"highlights\":[{\"id\":5201,\"text\":\"Book whose title says Inkling is still imported when source is Apple Books.\",\"note\":\"Keep this\",\"highlighted_at\":\"2023-09-01T12:00:00-05:00\"},{\"id\":5202,\"text\":\"Per-highlight Inkling echo skipped.\",\"source_type\":\"inkling\",\"highlighted_at\":\"2023-09-02T12:00:00Z\"}]},{\"user_book_id\":1004,\"title\":\"Deleted Book\",\"source\":\"kindle\",\"category\":\"books\",\"is_deleted\":true,\"highlights\":[{\"id\":5301,\"text\":\"Gone.\"}]}]}"
+        let page2 = "{\"count\":2,\"nextPageCursor\":null,\"results\":[{\"user_book_id\":2001,\"title\":\"Systems Thinking Essay\",\"author\":\"Donella Meadows\",\"source\":\"reader\",\"external_id\":\"01readerdocid999\",\"category\":\"articles\",\"source_url\":\"https://donellameadows.org/systems\",\"readwise_url\":\"https://readwise.io/bookreview/2001\",\"book_tags\":[{\"id\":9,\"name\":\"systems\"}],\"highlights\":[{\"id\":6001,\"text\":\"Leverage points are places in a complex system.\",\"note\":\"Revisit chapter 6\",\"highlighted_at\":\"2025-11-20T18:45:00.250Z\"}]},{\"user_book_id\":2002,\"title\":\"\",\"readable_title\":\"Instapaper Saved Piece\",\"source\":\"instapaper\",\"category\":null,\"source_url\":\"\",\"unique_url\":\"https://journal.example/piece\",\"readwise_url\":\"https://readwise.io/bookreview/2002\",\"highlights\":[{\"id\":6101,\"text\":\"Clarity comes from editing.\",\"highlighted_at\":\"2024-02-01T08:00:00Z\"},{\"id\":6101,\"text\":\"Duplicate highlight ID ignored.\",\"highlighted_at\":\"2024-02-01T08:00:00Z\"}]},{\"user_book_id\":2003,\"title\":\"Reader URL Only\",\"source\":\"reader\",\"external_id\":null,\"unique_url\":\"https://read.readwise.io/read/01fromurlonly\",\"category\":\"articles\",\"highlights\":[{\"id\":6201,\"text\":\"Matched via Reader URL.\",\"updated_at\":\"2025-05-01T10:00:00Z\"}]},{\"user_book_id\":2004,\"title\":\"Inkling iOS Echo\",\"source\":\"Inkling_iOS\",\"category\":\"books\",\"highlights\":[{\"id\":6301,\"text\":\"Should be excluded.\"}]}]}"
+
+        FakeHttpControl.add_route(FakeRoute { match_query_contains: "pageCursor=", reply: fake_ok(page2) })
+        FakeHttpControl.add_route(FakeRoute { match_path: "/api/v2/export/", reply: fake_ok(page1) })
+
+        let src = sources.ReadwiseSource.new(RW_TEST_TOKEN)
+        let first = src.highlights(.None, .None)?
+        assert first.next == .Some("42")
+        assert first.entries.len() == 2u64
+
+        let kindle = first.entries[0]
+        assert kindle.id == "1001"
+        assert kindle.format == sources.SourceFormat.Highlights
+        assert kindle.title == "The Timeless Way of Building"
+        assert kindle.author == .Some("Christopher Alexander")
+        assert kindle.collection == .Some("books")
+        assert kindle.url == .Some("https://readwise.io/bookreview/1001")
+        assert kindle.tags == ["architecture", "classics"]
+        assert kindle.highlights.len() == 2u64
+        assert kindle.highlights[0].id == "5001"
+        assert kindle.highlights[0].text == "There is one timeless way of building."
+        assert kindle.highlights[0].note == .Some("Opening thesis")
+        assert kindle.highlights[0].made is .Some(_)
+        assert kindle.highlights[1].id == "5003"
+        assert kindle.highlights[1].note == .None
+        assert kindle.highlights[1].made is .Some(_)
+
+        let apple_books = first.entries[1]
+        assert apple_books.id == "1003"
+        assert apple_books.title == "Inkling: A History of Ideas"
+        assert apple_books.tags == ["apple-books"]
+        assert apple_books.highlights.len() == 1u64
+        assert apple_books.highlights[0].id == "5201"
+        assert apple_books.highlights[0].made is .Some(_)
+
+        let second = src.highlights(.Some(sources.Date.from_unix(1_700_000_000i64, 0u32)), first.next)?
+        assert second.next == .None
+        assert second.entries.len() == 3u64
+
+        let reader_doc = second.entries[0]
+        assert reader_doc.id == "01readerdocid999"
+        assert reader_doc.format == sources.SourceFormat.Highlights
+        assert reader_doc.collection == .Some("articles")
+        assert reader_doc.url == .Some("https://donellameadows.org/systems")
+        assert reader_doc.highlights.len() == 1u64
+        assert reader_doc.highlights[0].made is .Some(_)
+
+        let instapaper = second.entries[1]
+        assert instapaper.id == "2002"
+        assert instapaper.title == "Instapaper Saved Piece"
+        assert instapaper.collection == .Some("instapaper")
+        assert instapaper.url == .Some("https://journal.example/piece")
+        assert instapaper.highlights.len() == 1u64
+
+        let reader_url_only = second.entries[2]
+        assert reader_url_only.id == "01fromurlonly"
+        assert reader_url_only.url == .Some("https://read.readwise.io/read/01fromurlonly")
+        assert reader_url_only.highlights.len() == 1u64
+        assert reader_url_only.highlights[0].made is .Some(_)
+
+        let reqs = FakeHttpControl.requests()
+        assert reqs.len() == 2u64
+        assert assert_readwise_get(reqs[0], "/api/v2/export/", RW_TEST_TOKEN)
+        assert query_map_of(reqs[0]).get_cloned("updatedAfter") == .None
+        assert query_map_of(reqs[0]).get_cloned("pageCursor") == .None
+
+        assert assert_readwise_get(reqs[1], "/api/v2/export/", RW_TEST_TOKEN)
+        let q1 = query_map_of(reqs[1])
+        assert q1.get_cloned("pageCursor") == .Some("42")
+        assert q1.get_cloned("updatedAfter") == .Some("2023-11-14T22:13:20Z")
+    }
+}
+
+test "readwiseSkipsInvalidRowsGracefullyAndSurfacesActionableErrorsWithoutLeakingToken" {
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        let partial_reader = "{\"count\":3,\"nextPageCursor\":null,\"results\":[\"corrupted-string-row\",{\"id\":\"\",\"title\":\"Missing ID\"},{\"id\":\"valid-after-bad\",\"url\":\"https://read.readwise.io/read/valid-after-bad\",\"title\":\"Survived\",\"category\":\"article\",\"location\":\"new\"}]}"
+        FakeHttpControl.set_default(fake_ok(partial_reader))
+        let src = sources.ReadwiseSource.new(RW_TEST_TOKEN)
+        let page = src.reader(.None, .None, .None)?
+        assert page.entries.len() == 1u64 && page.entries[0].id == "valid-after-bad"
+    }
+
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        let partial_export = "{\"count\":3,\"nextPageCursor\":null,\"results\":[42,{\"user_book_id\":10,\"title\":\"Empty Book\",\"source\":\"kindle\",\"highlights\":[]},{\"user_book_id\":11,\"title\":\"Valid Book\",\"source\":\"kindle\",\"category\":\"books\",\"highlights\":[\"bad-highlight\",{\"id\":1,\"text\":\"   \"},{\"id\":2,\"text\":\"Kept quote\"}]}]}"
+        FakeHttpControl.set_default(fake_ok(partial_export))
+        let src = sources.ReadwiseSource.new(RW_TEST_TOKEN)
+        let page = src.highlights(.None, .None)?
+        assert page.entries.len() == 1u64
+        assert page.entries[0].id == "11"
+        assert page.entries[0].highlights.len() == 1u64
+        assert page.entries[0].highlights[0].text == "Kept quote"
+    }
+
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        FakeHttpControl.set_default(fake_ok("<html>bad gateway</html>"))
+        let src = sources.ReadwiseSource.new(RW_TEST_TOKEN)
+        let desc = try {
+            let _ = src.reader(.None, .None, .None)?
+            ""
+        } catch {
+            e => e.description(),
+        }
+        assert !desc.is_empty()
+        assert !desc.contains(RW_TEST_TOKEN)
+        assert !std.text.show(src).contains(RW_TEST_TOKEN)
+    }
+
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        FakeHttpControl.set_default(fake_ok("{\"count\":0,\"nextPageCursor\":\"same-cursor\",\"results\":[]}"))
+        let src = sources.ReadwiseSource.new(RW_TEST_TOKEN)
+        assert (try { let _ = src.reader(.None, .Some("same-cursor"), .None)?; false } catch { sources.ReadwiseError.InvalidResponse { .. } => true, _ => ? })
+        assert (try { let _ = src.highlights(.None, .Some("same-cursor"))?; false } catch { sources.ReadwiseError.InvalidResponse { .. } => true, _ => ? })
+    }
+
+    let bad_tokens: Vec<str> = ["", "   \n ", "token\r\nX-Injected: 1", "token with spaces"]
+    let bi: u64 = 0u64
+    while bi < bad_tokens.len() {
+        let bt = bad_tokens[bi]
+        bi += 1u64
+        provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+            let invalid = sources.ReadwiseSource.new(bt)
+            assert !invalid.description().contains(RW_TEST_TOKEN)
+            assert !std.text.show(invalid).contains(RW_TEST_TOKEN)
+            assert (try { let _ = invalid.reader(.None, .None, .None)?; false } catch { sources.ReadwiseError.InvalidToken => true, _ => ? })
+            assert (try { let _ = invalid.highlights(.None, .None)?; false } catch { sources.ReadwiseError.InvalidToken => true, _ => ? })
+            assert (try { let _ = invalid.file_url("doc-1")?; false } catch { sources.ReadwiseError.InvalidToken => true, _ => ? })
+            assert FakeHttpControl.requests().is_empty()
+        }
+    }
+}
+
+test "readwisePropagatesTransportErrorsUnchanged" {
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        FakeHttpControl.set_default(FakeReply.Err { error: host.HttpError.Failed { message: "boom-429" } })
+        let src = sources.ReadwiseSource.new(RW_TEST_TOKEN)
+        let r_err = try {
+            let _ = src.reader(.None, .None, .None)?
+            ""
+        } catch {
+            sources.ReadwiseError.Transport { failure } => failure.message.clone(),
+            _ => ?,
+        }
+        assert r_err == "boom-429"
+
+        let h_err = try {
+            let _ = src.highlights(.None, .None)?
+            ""
+        } catch {
+            sources.ReadwiseError.Transport { failure } => failure.message.clone(),
+            _ => ?,
+        }
+        assert h_err == "boom-429"
+    }
+}
