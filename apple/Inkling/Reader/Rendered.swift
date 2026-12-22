@@ -16,6 +16,8 @@ nonisolated struct Rendered: @unchecked Sendable {
     let text: NSAttributedString
     /// Each chapter's characters in `text`, in UTF-16 units.
     let chapters: [NSRange]
+    /// Source material for Ask, without the article byline or navigation links.
+    let prose: [NSRange]
     /// What each chapter is called in Contents, the place and "Next: …": core's `label`.
     let titles: [String]
     /// The runs of text that come straight from the Markdown, in order.
@@ -161,7 +163,7 @@ nonisolated struct Rendered: @unchecked Sendable {
             }
         }
         copy.endEditing()
-        return Rendered(text: copy, chapters: chapters, titles: titles, runs: runs, pictures: pictures)
+        return Rendered(text: copy, chapters: chapters, prose: prose, titles: titles, runs: runs, pictures: pictures)
     }
 }
 
@@ -193,6 +195,7 @@ nonisolated struct Renderer {
     private var chapter = 0
     private var lines: [Int] = [0]
     private var titled = false
+    private var proseStart = 0
     /// The footnote definitions drawn so far in this chapter.
     private var notes = 0
     /// Bytes the next run of text leaves out: a footnote definition's `[^n]: `.
@@ -223,12 +226,23 @@ nonisolated struct Renderer {
         var renderer = Renderer(set: set, folder: folder, byline: byline)
         let titles = book.chapters.map(\.label)
         var spans: [NSRange] = []
+        var prose: [NSRange] = []
         for (index, chapter) in book.chapters.enumerated() {
             let start = renderer.out.length
-            renderer.chapter(index, chapter, in: book, next: titles.indices.contains(index + 1) ? titles[index + 1] : nil)
+            renderer.chapter(index, chapter, in: book)
+            prose.append(NSRange(location: renderer.proseStart, length: renderer.out.length - renderer.proseStart))
+            if titles.indices.contains(index + 1) {
+                renderer.nextLine(titles[index + 1], chapter: index + 1)
+            } else if book.kind == .article {
+                renderer.doneLine()
+            } else {
+                #if os(iOS)
+                renderer.finishLine()
+                #endif
+            }
             spans.append(NSRange(location: start, length: renderer.out.length - start))
         }
-        return Rendered(text: renderer.out, chapters: spans, titles: titles, runs: renderer.runs, pictures: renderer.pictures)
+        return Rendered(text: renderer.out, chapters: spans, prose: prose, titles: titles, runs: renderer.runs, pictures: renderer.pictures)
     }
 
     /// The link "Next: …" carries at a chapter's end.
@@ -243,10 +257,25 @@ nonisolated struct Renderer {
     /// The link "Done" carries at the end: it archives what was read.
     static let done = URL(string: "inkling-done:")!
 
-    /// Whether a link is one the reader follows itself rather than one out of the book.
+    /// The link at a book's end on iPhone: it marks completion without archiving.
+    static let finish = URL(string: "inkling-finish:")!
+
+    #if os(macOS)
+    /// Narration skips the reader's navigation controls.
     static func isOwn(_ link: URL) -> Bool {
-        chapter(of: link) != nil || link == done
+        chapter(of: link) != nil || link == done || link == finish
     }
+    #else
+    /// Markdown may come from an untrusted page. Only URLs generated here can
+    /// perform reader actions such as moving to another passage or a note.
+    static func destination(_ raw: String) -> URL? {
+        if let parts = raw.wholeMatch(of: #/#([0-9]+):([0-9]+)/#),
+           let chapter = Int(parts.1), let byte = Int(parts.2) {
+            return URL(string: "inkling-location:\(chapter):\(byte)")
+        }
+        return SharedArticle(raw) != nil ? URL(string: raw) : nil
+    }
+    #endif
 
     /// Each footnote mark `[^n]`, which CommonMark reads as text or as a link, with its brackets
     /// swapped for two control characters it leaves alone. Every byte stays where it was, so a
@@ -261,7 +290,7 @@ nonisolated struct Renderer {
     private static let markOpen = "\u{1}"
     private static let markClose = "\u{2}"
 
-    private mutating func chapter(_ index: Int, _ chapter: Chapter, in book: Book, next: String?) {
+    private mutating func chapter(_ index: Int, _ chapter: Chapter, in book: Book) {
         self.chapter = index
         notes = 0
         let markdown = Self.marking(chapter.text)
@@ -272,18 +301,42 @@ nonisolated struct Renderer {
         if !opensWithHeading, let title = chapter.title, book.chapters.count > 1 {
             append(title + "\n", attributes(font: font(size: set.size * 1.35, weight: .semibold), color: set.palette.ink, paragraph: paragraph(before: 0, after: set.size * 0.9, lineHeight: 1.25)))
         }
+        proseStart = out.length
         for block in document.children { self.block(block, indent: 0) }
-        if let next { nextLine(next, chapter: index + 1) } else if book.kind == .article { doneLine() }
     }
 
     /// "Done" at an article's end, centred in the UI face like "Next: …": it archives the article. A
     /// book ends without it, because finishing a book is no reason to put it away.
     private mutating func doneLine() {
+        #if os(iOS)
+        let style = paragraph(align: .center, before: set.size * 1.6, after: set.size * 3.6, lineHeight: max(1.5, 44 / set.size))
+        var label = attributes(font: interface(size: max(15, set.size * 0.78), weight: .semibold), color: set.palette.ink, paragraph: style)
+        label[.link] = Self.done
+        append("Finish & archive", label)
+        // A linked paragraph break extends the tap target into the bottom margin.
+        label[.link] = nil
+        append("\n", label)
+        #else
         let style = paragraph(align: .center, before: set.size * 2.2, after: set.size * 3.6, lineHeight: 1.5)
         var label = attributes(font: interface(size: max(13, set.size * 0.7), weight: .semibold), color: set.palette.ink, paragraph: style)
         label[.link] = Self.done
         append("Done\n", label)
+        #endif
     }
+
+    #if os(iOS)
+    /// "Mark as Finished" at a book's end on iPhone, centred in the UI face like "Next: …":
+    /// marks the book finished without archiving it.
+    private mutating func finishLine() {
+        let style = paragraph(align: .center, before: set.size * 1.6, after: set.size * 3.6, lineHeight: max(1.5, 44 / set.size))
+        var label = attributes(font: interface(size: max(15, set.size * 0.78), weight: .semibold), color: set.palette.ink, paragraph: style)
+        label[.link] = Self.finish
+        append("Mark as Finished", label)
+        // A linked paragraph break extends the tap target into the bottom margin.
+        label[.link] = nil
+        append("\n", label)
+    }
+    #endif
 
     /// "Next: …" at a chapter's end, centred in the UI face: the way on, and the break between
     /// chapters.
@@ -307,16 +360,28 @@ nonisolated struct Renderer {
             let isTitle = heading.level == 1 && !titled
             let scale: CGFloat = isTitle ? set.titleSize / set.size : [1.45, 1.25, 1.12][min(heading.level, 3) - 1]
             let base = Style(size: set.size * scale, weight: .semibold, color: set.palette.ink)
+            #if os(iOS)
+            let titleGap = set.size * (byline == nil ? 0.55 : 0.3)
+            #else
+            let titleGap = set.size * 0.55
+            #endif
             // A title's leading is measured from its own size, so a title that wraps keeps room
             // between one line's descenders and the next one's ascenders.
             let style = isTitle
-                ? paragraph(indent: indent, before: 0, after: set.size * 0.55, lineHeight: 1.16, size: set.titleSize)
+                ? paragraph(indent: indent, before: 0, after: titleGap, lineHeight: 1.16, size: set.titleSize)
                 : paragraph(indent: indent, before: set.size * 1.5, after: set.size * 0.6, lineHeight: 1.3)
             inlines(heading, base, style)
             if isTitle {
                 titled = true
                 if let byline {
-                    append(byline + "\n", attributes(font: interface(size: max(13, set.size * 0.68)), color: set.palette.muted, paragraph: paragraph(before: 0, after: set.size * 1.9, lineHeight: 1.4)))
+                    let size = max(13, set.size * 0.68)
+                    #if os(iOS)
+                    let style = paragraph(before: 0, after: set.size * 0.95, lineHeight: 1.4, size: size)
+                    #else
+                    let style = paragraph(before: 0, after: set.size * 1.9, lineHeight: 1.4)
+                    #endif
+                    append(byline + "\n", attributes(font: interface(size: size), color: set.palette.muted, paragraph: style))
+                    proseStart = out.length
                 }
             }
         case let paragraph as Paragraph:
@@ -448,10 +513,21 @@ nonisolated struct Renderer {
         case is Strikethrough:
             style.strike = true
             for child in markup.children { inline(child, style, paragraph) }
-        case is Markdown.Link:
+        case let link as Markdown.Link:
+            #if os(iOS)
+            let start = out.length
+            let destination = link.destination.flatMap(Self.destination)
+            style.link = destination != nil
+            #else
             style.link = true
-            style.color = set.palette.link
+            #endif
+            if style.link { style.color = set.palette.link }
             for child in markup.children { inline(child, style, paragraph) }
+            #if os(iOS)
+            if let destination, out.length > start {
+                out.addAttribute(.link, value: destination, range: NSRange(location: start, length: out.length - start))
+            }
+            #endif
         case let image as Markdown.Image:
             append(image.plainText, attributes(style, paragraph))
         case is InlineHTML:
@@ -483,6 +559,11 @@ nonisolated struct Renderer {
             if !words.isEmpty { append(words, attributes(style, paragraph), bytes: bytes.map { $0.lowerBound + offset..<$0.lowerBound + offset + words.utf8.count }) }
             var mark = attributes(font: font(size: style.size * 0.64), color: set.palette.link, paragraph: paragraph)
             mark[.baselineOffset] = ((attributes(style, paragraph)[.baselineOffset] as? CGFloat) ?? 0) + style.size * 0.36
+            #if os(iOS)
+            if let label = Int(match.output.1) {
+                mark[.link] = URL(string: "inkling-note:\(chapter):\(label)")
+            }
+            #endif
             append(String(match.output.1), mark)
             at = match.range.upperBound
         }

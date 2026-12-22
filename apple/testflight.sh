@@ -16,9 +16,8 @@
 #
 # The archive is unsigned and only the export signs, in the cloud. An archive signed on a fresh
 # runner would mint a new Apple Development certificate on every run, each orphaned when the runner
-# goes, until the team hits Apple's limit. Signing at export keeps only the profile's entitlements
-# (application-identifier, team-identifier, beta-reports-active), which is all the app has today; a
-# capability added later (push, iCloud, app groups) needs a re-sign here.
+# goes, until the team hits Apple's limit. Before export a local ad-hoc signature carries the
+# App Group into Xcode's signing request for both bundles. Check the exported IPA before upload.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$(pwd)"
@@ -77,8 +76,8 @@ mkdir -p "$export_dir"
 xcodebuild -project apple/Inkling.xcodeproj -scheme Inkling -configuration Release \
   -destination 'generic/platform=iOS' -archivePath "$archive" -derivedDataPath "$work/xcode" \
   CURRENT_PROJECT_VERSION="$build" \
-  PRODUCT_BUNDLE_IDENTIFIER="$bundle_id" \
-  INFOPLIST_KEY_CFBundleDisplayName="$display_name" \
+  INKLING_BUNDLE_ID="$bundle_id" \
+  INKLING_DISPLAY_NAME="$display_name" \
   ENABLE_HARDENED_RUNTIME=NO \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
   -quiet archive
@@ -99,6 +98,7 @@ if [ "$archive_only" = 1 ]; then
   exit 0
 fi
 
+apple/share-signing.sh prepare "$app" "$bundle_id"
 
 cat >"$export_dir/ExportOptions.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -121,6 +121,7 @@ xcodebuild -exportArchive -archivePath "$archive" -exportOptionsPlist "$export_d
 
 # The export must have signed it for this app on this team, for TestFlight.
 unzip -q -o "$export_dir/Inkling.ipa" -d "$export_dir/unzipped"
+apple/share-signing.sh verify "$export_dir/unzipped/Payload/Inkling.app" "$bundle_id"
 entitlements="$(codesign -d --entitlements - --xml "$export_dir/unzipped/Payload/Inkling.app" 2>/dev/null)"
 for expected in "$team.$bundle_id" beta-reports-active; do
   grep -q "$expected" <<<"$entitlements" \

@@ -20,11 +20,13 @@ struct ReaderView: View {
     @State private var failed: String?
     @State private var choosing = false
     @State private var listing = false
+    @Environment(\.dynamicTypeSize) private var typeSize
     #if os(iOS)
     @AppStorage("inkling.readerControls") private var controls = ReaderControls.automatic
     @AppStorage("inkling.readerMargin") private var margin = ReaderMargin.standard
     @AppStorage("inkling.readerProgress") private var showsProgress = true
     @AppStorage("inkling.compactReader") private var compactReader = true
+    @State private var details = false
     @State private var screenWidth: CGFloat = ReaderView.initialPhoneWidth
     /// The cache, pictures and text all use the same available column width.
     private var width: CGFloat { screenWidth - 2 * CGFloat(margin.rawValue) }
@@ -69,11 +71,11 @@ struct ReaderView: View {
     /// Seeds `model` and `drawn` synchronously on frame 0 when the cache already holds `item` in
     /// the wanted paper, so warm pushes mount `ReaderText` and the full toolbar without a mid-push
     /// second pass.
-    init(item: Item, shelf: Shelf, scheme: ColorScheme, scale: CGFloat, slot: TabSlot) {
+    init(item: Item, shelf: Shelf, scheme: ColorScheme, scale: CGFloat, slot: TabSlot, typeSize: DynamicTypeSize) {
         self.item = item
         self.slot = slot
-        let width = self.width
-        let look = shelf.look
+        let width = Self.initialPhoneWidth - 2 * CGFloat(margin.rawValue)
+        let look = shelf.look.scaled(for: typeSize)
         let palette = Self.palette(look.tone, shelf: shelf, scheme: scheme)
         if width > 0,
            let rendered = shelf.cachedRendered(itemId: item.id, width: width, look: look, palette: palette, scale: scale) {
@@ -109,6 +111,9 @@ struct ReaderView: View {
         }
         .overlay(alignment: .top) { TopFade(ground: Color(palette.ground)) }
         #if os(iOS)
+        .overlay(alignment: .bottom) {
+            PhonePageFooter(place: compactReader ? nil : model.map(AskPlace.reading))
+        }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
             screenWidth = $0
             if $0 > 0 { Self.lastPhoneWidth = $0 }
@@ -152,30 +157,41 @@ struct ReaderView: View {
         page(column: CGFloat(look.pageWidth), palette: palette, isActive: isActive)
         .toolbar {
             #if os(iOS)
-            // Appearance is there from the push's first frame, so the bar's glass group grows by
-            // the text's own buttons, never comes in whole halfway through the slide.
-            if let model { ToolbarItem(placement: .principal) { Place(model: model, palette: chrome?.palette ?? palette) } }
-            // Contents sits by the back button, so the place has room between the two sides.
-            if let model, model.chapters > 1 {
-                ToolbarItem(placement: .topBarLeading) {
-                    contentsButton.environment(\.palette, chrome?.palette ?? palette)
-                }
+            // The push starts before a cold page finishes parsing. Keep the toolbar
+            // at its final width from the first frame, including the second button.
+            ToolbarItem(placement: .principal) {
+                Place(item: item, model: model, palette: chrome?.palette ?? palette) { details = true }
             }
-            // Pause, resume and stop stay one tap away during narration.
-            if let model, !compactReader || model.narration.state != .idle {
-                ToolbarItemGroup(placement: .topBarLeading) {
-                    playback(model)
-                }
+            if (model?.chapters ?? Int(item.chapters)) > 1 {
+                ToolbarItem(placement: .topBarLeading) { contentsButton.disabled(model == nil) }
             }
-            ToolbarItemGroup(placement: .primaryAction) {
-                Group {
+            ToolbarItem(placement: .primaryAction) {
+                HStack(spacing: 0) {
                     appearanceButton
-                    if let model {
-                        if compactReader { readingTools(model) }
-                        else { Highlights(model: model) }
+                    if compactReader {
+                        Button {
+                            guard let model else { return }
+                            claimAsk(model)
+                            shelf.asker.openComposer()
+                        } label: {
+                            Image(systemName: "text.bubble")
+                                .foregroundStyle(Color((chrome?.palette ?? palette).ask))
+                                .frame(width: 44, height: 44).contentShape(.rect)
+                        }
+                        .disabled(model == nil)
+                        .accessibilityLabel("Ask about \(item.title)")
+                        .accessibilityIdentifier("reader-ask")
+                    } else {
+                        Button { details = true } label: {
+                            Image(systemName: "highlighter").frame(width: 44, height: 44).contentShape(.rect)
+                        }
+                        .disabled(model == nil)
+                        .accessibilityLabel("Highlights")
+                        .accessibilityIdentifier("highlights")
                     }
                 }
-                .environment(\.palette, chrome?.palette ?? palette)
+                .buttonStyle(InklingPressStyle())
+                .foregroundStyle(Color((chrome?.palette ?? palette).ink))
             }
             #else
             if let model {
@@ -225,13 +241,38 @@ struct ReaderView: View {
         #endif
         #if os(iOS)
         .sheet(isPresented: $choosing) {
-            // The tab's controller already carries the paper's Light or Dark, so the sheet takes it
-            // from there and a change of paper never re-traits the sheet on the wash's first frame.
-            Self.appearanceSheet(palette: palette, height: Self.appearanceHeight, pinsScheme: false) {
+            Self.appearanceSheet(palette: palette, height: Self.appearanceHeight, typeSize: typeSize) {
                 AppearancePanel(choseTone: { washFrom = ($0, $1) })
             }
         }
         .onChange(of: choosing) { if !choosing { washFrom = nil } }
+        .sheet(isPresented: $details) {
+            if let model {
+                let extraRows: CGFloat = (item.kind == .article && shelf.isLibraryItem(item) && opened?.source?.url != nil) ? 44 : 0
+                let base: CGFloat = (model.chapters > 1 ? 325 : (item.kind == .article ? 278 : 284)) + extraRows
+                let height = min(460, base + 56 * CGFloat(model.highlights.count))
+                ReadingDetails(model: model, source: opened?.source?.url)
+                    .environment(\.palette, palette)
+                    .preferredColorScheme(palette.isDark ? .dark : .light)
+                    .presentationBackground(Self.sheetBackground(palette))
+                    .presentationDragIndicator(.visible)
+                    .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.height(height), .large])
+                    .tint(Color(palette.ink))
+            }
+        }
+        .sheet(item: Binding(get: { model?.reference }, set: { model?.reference = $0 })) { reference in
+            ReferenceSheet(reference: reference, book: opened)
+                .environment(\.palette, palette)
+                .preferredColorScheme(palette.isDark ? .dark : .light)
+                .presentationBackground(Self.sheetBackground(palette))
+                .presentationDragIndicator(.visible)
+                .tint(Color(palette.navigation))
+        }
+        .background {
+            if let model {
+                ReadingTracker(model: model, slot: slot, covered: choosing || listing || details || model.reference != nil)
+            }
+        }
         .sheet(isPresented: $listing) {
             if let model {
                 ContentsPanel(model: model)
@@ -247,7 +288,7 @@ struct ReaderView: View {
     }
 
     var body: some View {
-        let look = shelf.look
+        let look = shelf.look.scaled(for: typeSize)
         let wanted = Self.palette(look.tone, shelf: shelf, scheme: appColorScheme)
         let palette = drawn?.palette ?? wanted
         let currentSetting = setting(look: look, palette: wanted)
@@ -292,12 +333,12 @@ struct ReaderView: View {
         .onDisappear {
             navigator.dismissReader(item.id, in: slot)
         }
-        #endif
+        #else
         .onChange(of: scenePhase) { if scenePhase == .background { model?.narration.stop() } }
-        .onChange(of: isActive) { if !isActive { model?.narration.stop() } }
         .onChange(of: item.id) { model?.narration.stop() }
+        .onDisappear { model?.narration.stop() }
+        #endif
         .onDisappear {
-            model?.narration.stop()
             // After the pop's slide, so the list it lands on isn't re-diffed halfway through it.
             Task { [shelf] in
                 try? await Task.sleep(for: .milliseconds(350))
@@ -310,7 +351,7 @@ struct ReaderView: View {
             updateReaderBars()
             #endif
             guard let shown else { return }
-            if shown.done == nil { wire(shown) }
+            if shown.done == nil || shown.finish == nil { wire(shown) }
             claimAsk(shown)
         }
         .onChange(of: navigator.passage?.passage) { showPassage() }
@@ -357,29 +398,7 @@ struct ReaderView: View {
         #endif
     }
 
-    #if os(iOS)
-    private func readingTools(_ model: ReaderModel) -> some View {
-        Menu {
-            if model.narration.state == .idle { playback(model) }
-            Highlights(model: model)
-            Divider()
-            Button("Ask about this page", systemImage: "text.bubble") {
-                shelf.asker.openComposer()
-            }
-            .accessibilityLabel(shelf.asker.prompt)
-            .accessibilityIdentifier("ask-bar")
-            Button("Add to question", systemImage: "plus") {
-                shelf.asker.openAdd()
-            }
-            .accessibilityIdentifier("ask-add")
-        } label: {
-            Label("Reading tools", systemImage: "ellipsis")
-        }
-        .menuOrder(.fixed)
-        .accessibilityIdentifier("reading-tools")
-    }
-    #endif
-
+    #if os(macOS)
     @ViewBuilder private func playback(_ model: ReaderModel) -> some View {
         let voice = model.narration
         switch voice.state {
@@ -399,6 +418,7 @@ struct ReaderView: View {
                 .help("Stop listening")
         }
     }
+    #endif
 
     private var contentsButton: some View {
         Button("Contents", systemImage: "list.bullet") { listing = true }
@@ -406,8 +426,16 @@ struct ReaderView: View {
     }
 
     private var appearanceButton: some View {
+        #if os(iOS)
+        Button { choosing = true } label: {
+            Image(systemName: "textformat.size").frame(width: 44, height: 44).contentShape(.rect)
+        }
+        .accessibilityLabel("Appearance")
+        .accessibilityIdentifier("appearance")
+        #else
         Button("Appearance", systemImage: "textformat.size") { choosing = true }
             .accessibilityIdentifier("appearance")
+        #endif
     }
 
     /// Puts a page the cache already holds on screen in the frame the reader appears in, so a push
@@ -529,7 +557,9 @@ struct ReaderView: View {
             }
             guard !Task.isCancelled else { return }
             let old = model
+            #if os(macOS)
             old?.narration.stop()
+            #endif
             self.measure = nextMeasure
             let reader = reader(for: rendered, at: old?.item.id == item.id ? old?.anchor : nil)
             let now = Drawn(tone: look.tone, palette: palette)
@@ -542,8 +572,15 @@ struct ReaderView: View {
                     model = reader
                 }
             } else {
-                drawn = now
-                model = reader
+                var change = Transaction()
+                #if os(iOS)
+                // The navigation push already animates the first page into view.
+                change.disablesAnimations = old == nil
+                #endif
+                withTransaction(change) {
+                    drawn = now
+                    model = reader
+                }
             }
             loadedSetting = setting
             behind = false
@@ -590,14 +627,28 @@ struct ReaderView: View {
         return reader
     }
 
-    /// "Done" at the end of the text: archives the item and leaves it.
+    /// Short articles can fit entirely on screen, so a finish may be the
+    /// only event that ever advances their saved position.
     private func wire(_ reader: ReaderModel) {
         reader.done = { [item, shelf, navigator, dismiss] in
             shelf.setArchived(item, true)
             #if os(iOS)
+            shelf.keepPlace(item.id, chapter: max(0, Int(item.chapters) - 1), fraction: 1)
+            shelf.finishReading(item.id)
             dismiss()
             #else
             navigator.selection = nil
+            #endif
+        }
+        reader.finish = { [weak reader, item, shelf, dismiss] in
+            #if os(iOS)
+            if let reader {
+                reader.setFinished(true)
+            } else {
+                shelf.setFinished(item, true)
+                shelf.finishReading(item.id)
+            }
+            dismiss()
             #endif
         }
     }
@@ -685,20 +736,20 @@ struct ReaderView: View {
     }
 
     /// Appearance's sheet, the reader's and the writer's: on the paper, leaving the page live above
-    /// it, and scrolling once a large Dynamic Type size outgrows its height. `pinsScheme` gives it
-    /// the paper's Light or Dark where the tab it comes from doesn't already have it.
-    static func appearanceSheet<Content: View>(palette: Palette, height: CGFloat = 318, pinsScheme: Bool = true, @ViewBuilder content: () -> Content) -> some View {
-        ScrollView { content() }
+    /// it, and scrolling once a large Dynamic Type size outgrows its height.
+    static func appearanceSheet<Content: View>(palette: Palette, height: CGFloat = 357, typeSize: DynamicTypeSize, @ViewBuilder content: () -> Content) -> some View {
+        let compact = PresentationDetent.height(height + (typeSize > .large ? 12 : 0))
+        return ScrollView { content() }
             .scrollBounceBehavior(.basedOnSize)
             .environment(\.palette, palette)
-            .preferredColorScheme(pinsScheme ? (palette.isDark ? .dark : .light) : nil)
-            .presentationDetents([.height(height), .large])
+            .preferredColorScheme(palette.isDark ? .dark : .light)
+            .presentationDetents(typeSize >= .xxxLarge ? [.large] : [compact, .large])
             .presentationBackground(sheetBackground(palette))
             .presentationDragIndicator(.visible)
-            .presentationBackgroundInteraction(.enabled(upThrough: .height(height)))
+            .presentationBackgroundInteraction(.enabled(upThrough: compact))
     }
 
-    static let appearanceHeight: CGFloat = 364
+    static let appearanceHeight: CGFloat = 404
     #endif
 
     /// Reading's look: Light and Dark follow the system's appearance; a paper tone is its own.
@@ -707,40 +758,6 @@ struct ReaderView: View {
         case .light, .dark: shelf.palette(for: scheme == .dark ? .dark : .light)
         default: shelf.palette(for: tone)
         }
-    }
-}
-
-/// How far through, in muted ink in the bar above the text: the time left in an article, the
-/// chapter and the share read in a book. Reads only `model.placeText` so scrolling doesn't redraw
-/// the navigation bar until the visible label changes.
-private struct Place: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let model: ReaderModel
-    let palette: Palette
-
-    var body: some View {
-        let text = model.placeText
-        // Leave room for playback without truncating the time or a chapter title.
-        ViewThatFits(in: .horizontal) {
-            Text(text)
-            if let percent = text.components(separatedBy: " · ").last, percent != text {
-                Text(percent).minimumScaleFactor(0.8)
-            } else if text.hasSuffix(" min left") {
-                Text(text.dropLast(" left".count)).minimumScaleFactor(0.8)
-            }
-        }
-        .contentTransition(reduceMotion ? .identity : .numericText())
-        .font(.inter(13, weight: .medium, relativeTo: .footnote))
-        .monospacedDigit()
-        .foregroundStyle(Color(palette.muted))
-        .lineLimit(1)
-        // With Contents and Listen, the bar drops a wide title before ViewThatFits can shorten it.
-        .frame(maxWidth: model.chapters > 1 ? 44 : 132)
-        .animation(reduceMotion ? nil : InklingMotion.quick, value: text)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(text)
-        .accessibilityAddTraits(.isStaticText)
-        .accessibilityIdentifier("place")
     }
 }
 
@@ -773,12 +790,7 @@ private struct ChromeVisibility: ViewModifier {
 
 #endif
 
-/// The text dims into the paper under the progress hairline, so a line scrolling up dissolves
-/// before it reaches it and is never cut through. On iPhone, an ease-out over 56 pt that is solid
-/// down through the hairline and thins slowly, so a line passing through fades whole rather
-/// than losing its ascenders at one edge; the foot has no fade of its own, the tab dock's scrim is
-/// the one there. On the Mac, a shallower fade against the toolbar, inside the column's 40 pt
-/// inset, so the first line at rest is untouched.
+/// The first line at rest stays clear of the fade under the progress rule.
 private struct TopFade: View {
     let ground: Color
 
@@ -786,12 +798,12 @@ private struct TopFade: View {
         #if os(iOS)
         LinearGradient(stops: [
             .init(color: ground, location: 0),
-            .init(color: ground, location: 0.26),
-            .init(color: ground.opacity(0.58), location: 0.5),
-            .init(color: ground.opacity(0.16), location: 0.76),
+            .init(color: ground, location: 0.12),
+            .init(color: ground.opacity(0.5), location: 0.42),
+            .init(color: ground.opacity(0.08), location: 0.75),
             .init(color: ground.opacity(0), location: 1),
         ], startPoint: .top, endPoint: .bottom)
-        .frame(height: 56)
+        .frame(height: 24)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         #else
@@ -1150,13 +1162,18 @@ private struct ProgressLine: View {
             .frame(height: 2)
             .overlay {
                 Rectangle()
+                    #if os(iOS)
+                    .fill(Color(palette.progress))
+                    #else
                     .fill(Color(palette.ink).opacity(0.55))
+                    #endif
                     .scaleEffect(x: max(0, min(1, model.progress)), y: 1, anchor: .leading)
             }
             .accessibilityHidden(true)
     }
 }
 
+#if os(macOS)
 /// The passages highlighted in the open item, each one a way back to where it is.
 private struct Highlights: View {
     let model: ReaderModel
@@ -1177,3 +1194,4 @@ private struct Highlights: View {
         .accessibilityValue("\(model.highlights.count)")
     }
 }
+#endif

@@ -46,8 +46,18 @@ describe("the library and the documents", () => {
     // Older: the later stays.
     expect(await (await position(0, 100)).json()).toEqual({ ok: true, kept: false });
     expect(await (await call(`/v1/books/${ID}/file`, bearer(token))).text()).toBe('{"parsed":true}');
-    expect((await call(`/v1/books/${ID}/images/1.png`, bearer(token, { method: "PUT", body: "png" }))).status).toBe(200);
-    expect(await (await call(`/v1/books/${ID}/images/1.png`, bearer(token))).text()).toBe("png");
+
+    // The two artwork slots must coexist with the chapter’s first numbered picture.
+    const images = ["1.png", "0.icon", "0.lead"];
+
+    for (const name of images) {
+      expect((await call(`/v1/books/${ID}/images/${name}`, bearer(token, { method: "PUT", body: name }))).status).toBe(200);
+    }
+
+    for (const name of images) {
+      expect(await (await call(`/v1/books/${ID}/images/${name}`, bearer(token))).text()).toBe(name);
+    }
+
     expect((await call(`/v1/books/${ID}/images/..png`, bearer(token, { method: "PUT", body: "x" }))).status).toBe(400);
 
     const agent = (await signIn({ scope: "library:read", tick: ["library:read"] })).token!;

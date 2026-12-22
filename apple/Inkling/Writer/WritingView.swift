@@ -4,6 +4,7 @@ import SwiftUI
 /// The native writing page: TextKit 2 live Markdown on Inkling's paper, and inline review over the
 /// same column when the writer asks the Ask bar for changes.
 struct WritingView: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(Shelf.self) private var shelf
     @Environment(Navigator.self) private var navigator
     @Environment(\.appColorScheme) private var scheme
@@ -12,6 +13,8 @@ struct WritingView: View {
 
     let documentId: String
     @State private var model: WritingModel?
+    @State private var readFailed = false
+    @State private var attempt = 0
     @State private var showingAppearance = false
     #if os(iOS)
     @State private var editorFocused = false
@@ -24,7 +27,7 @@ struct WritingView: View {
     }
 
     var body: some View {
-        let look = shelf.writingLook
+        let look = shelf.writingLook.scaled(for: typeSize)
         let palette = Self.palette(look.tone, shelf: shelf, scheme: scheme)
         #if os(iOS)
         let column = min(CGFloat(look.pageWidth), max(280, viewWidth - 44))
@@ -37,7 +40,21 @@ struct WritingView: View {
         ZStack {
             Color(palette.ground).ignoresSafeArea()
 
-            if let model {
+            if readFailed {
+                ContentUnavailableView {
+                    Text("Couldn’t open this draft")
+                        .font(.serif(23, weight: .semibold, relativeTo: .title2))
+                        .foregroundStyle(Color(palette.ink))
+                } description: {
+                    Text("Inkling couldn’t read the file. Your draft hasn’t been changed.")
+                        .font(.inter(15, relativeTo: .body))
+                        .foregroundStyle(Color(palette.muted))
+                } actions: {
+                    Button("Retry") { attempt += 1 }
+                        .buttonStyle(InklingPrimaryButtonStyle())
+                        .accessibilityIdentifier("retry-draft")
+                }
+            } else if let model {
                 VStack(spacing: 0) {
                     if let snapshot = model.snapshot, model.isAsking || model.isReviewing {
                         VersionBar(model: model, snapshot: snapshot, palette: palette, column: column)
@@ -92,6 +109,9 @@ struct WritingView: View {
         }
         .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: model?.isReviewing)
         .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: model?.isAsking)
+        #if os(iOS)
+        .overlay(alignment: .bottom) { PhonePageFooter(place: model.map(AskPlace.writing)) }
+        #endif
         .environment(\.palette, palette)
         #if os(iOS)
         .overlay {
@@ -122,7 +142,7 @@ struct WritingView: View {
             }
         }
         .onDisappear {
-            if !navigator.writingPath.contains(DocumentRoute(id: documentId)) {
+            if !navigator.path(for: .section(.writing)).contains(.document(documentId)) {
                 navigator.setReaderScheme(nil, for: .writing)
                 navigator.setPaperPalette(nil, for: .writing)
                 navigator.setReviewing(false, for: .writing)
@@ -159,7 +179,7 @@ struct WritingView: View {
                     Button("Done") { editorFocused = false }
                         .fontWeight(.semibold)
                         .accessibilityIdentifier("done-typing")
-                } else {
+                } else if model != nil {
                     Button("Appearance", systemImage: "textformat.size") { showingAppearance = true }
                         .accessibilityIdentifier("writing-appearance")
                 }
@@ -176,12 +196,13 @@ struct WritingView: View {
         }
         #if os(iOS)
         .sheet(isPresented: $showingAppearance) {
-            ReaderView.appearanceSheet(palette: palette) {
+            ReaderView.appearanceSheet(palette: palette, typeSize: typeSize) {
                 AppearancePanel(target: .writing)
             }
         }
         #endif
-        .task(id: documentId) {
+        .task(id: OpenDraft(id: documentId, attempt: attempt)) {
+            readFailed = false
             if let existing = model, existing.id == documentId {
                 shelf.activeWriter = existing
                 #if os(iOS)
@@ -192,9 +213,20 @@ struct WritingView: View {
                 return
             }
             model?.saveNow()
+            if shelf.activeWriter === model { shelf.activeWriter = nil }
+            if case .writing(let previous) = shelf.asker.place, previous === model {
+                shelf.asker.place = .screen(.writing)
+            }
+            model = nil
             let documents = shelf.documents
             let id = documentId
-            let loaded = (try? await Shelf.offMain { (try? documents.read(id: id)) ?? "" }) ?? ""
+            let loaded: String
+            do {
+                loaded = try await Shelf.offMain { try documents.read(id: id) }
+            } catch {
+                if !Task.isCancelled { readFailed = true }
+                return
+            }
             guard !Task.isCancelled else { return }
             shelf.setLastOpenDocument(id)
             let created = WritingModel(id: id, text: loaded, shelf: shelf)
@@ -231,6 +263,11 @@ struct WritingView: View {
         return statusLine(for: model)
     }
 
+    private struct OpenDraft: Equatable {
+        let id: String
+        let attempt: Int
+    }
+
     private func statusLine(for model: WritingModel) -> String {
         let words = model.wordCount == 1 ? "1 word" : "\(model.wordCount) words"
         return "\(model.saved.label) · \(words)"
@@ -246,13 +283,17 @@ struct WritingView: View {
 
 /// The top bar shown while asking a provider or reviewing a version.
 struct VersionBar: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     let model: WritingModel
     let snapshot: RevisionSnapshot
     let palette: Palette
     let column: CGFloat
 
     var body: some View {
-        HStack(spacing: 10) {
+        let stacked = typeSize >= .xxLarge
+        let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                             : AnyLayout(HStackLayout(spacing: 10))
+        layout {
             switch snapshot.state {
             case .asking(let words):
                 Text("Version \(model.versionNumber)")
@@ -264,7 +305,7 @@ struct VersionBar: View {
                     .font(.inter(13, relativeTo: .callout))
                     .foregroundStyle(Color(palette.muted))
                     .lineLimit(1)
-                Spacer(minLength: 4)
+                if !stacked { Spacer(minLength: 4) }
                 Button("Cancel") { model.cancelReview() }
                     .font(.inter(13, weight: .medium, relativeTo: .callout))
                     .foregroundStyle(Color(palette.muted))
@@ -276,22 +317,22 @@ struct VersionBar: View {
                     Text("Version \(model.versionNumber)")
                         .font(.inter(13, weight: .semibold, relativeTo: .callout))
                         .foregroundStyle(Color(palette.ink))
-                    HStack(spacing: 4) {
-                        Text("\(snapshot.providerLabel) ·")
-                            .foregroundStyle(Color(palette.muted))
-                        Text("+\(stats.wordsAdded)")
-                            .foregroundStyle(Color(palette.addedCount))
-                        Text("−\(stats.wordsRemoved)")
-                            .foregroundStyle(Color(palette.removedLine))
-                        Text("· \(stats.accepted) of \(stats.total) accepted")
-                            .foregroundStyle(Color(palette.muted))
+                    let changes = HStack(spacing: 4) {
+                        Text(snapshot.providerLabel)
+                        Text("+\(stats.wordsAdded)").foregroundStyle(Color(palette.addedCount))
+                        Text("−\(stats.wordsRemoved)").foregroundStyle(Color(palette.removedLine))
                     }
+                    let accepted = Text("\(stats.accepted)/\(stats.total) accepted")
+                        .accessibilityLabel("\(stats.accepted) of \(stats.total) accepted")
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 4) { changes; Text("·"); accepted }.fixedSize()
+                        VStack(alignment: .leading, spacing: 2) { changes; accepted }
+                    }
+                    .foregroundStyle(Color(palette.muted))
                     .font(.inter(11.5, weight: .medium, relativeTo: .caption))
                     .monospacedDigit()
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
                 }
-                Spacer(minLength: 4)
+                if !stacked { Spacer(minLength: 4) }
                 #if os(macOS)
                 Button("Back to draft") { model.finishReview() }
                     .font(.inter(13, weight: .medium, relativeTo: .callout))

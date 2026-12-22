@@ -48,6 +48,8 @@ pub struct SyncReport {
     pub touched_docs: Vec<String>,
     /// Number of staged Worker items (Readwise, saved links, feeds, newsletters) parsed and added.
     pub imported_count: u32,
+    /// Existing articles that gained a site icon or picture.
+    pub artwork_updated: u32,
     /// Number of books or articles downloaded from another device.
     pub books_added: u32,
     /// Number of reading positions updated from another device.
@@ -267,6 +269,7 @@ impl SyncClient {
         let mut positions_updated: u32 = 0;
         let mut highlights_updated: u32 = 0;
         let mut imported_count: u32 = 0;
+        let mut artwork_updated = 0;
         {
             let mut lib = library.lock();
             for entry in synced.library.books {
@@ -295,6 +298,12 @@ impl SyncClient {
                     highlights_updated += 1;
                 }
             }
+            for prepared in synced.library.artwork {
+                if lib.entry(&prepared.id).is_some() {
+                    lib.add(&prepared)?;
+                    artwork_updated += 1;
+                }
+            }
             for prepared in synced.library.imported {
                 lib.add(&prepared)?;
                 imported_count += 1;
@@ -304,6 +313,7 @@ impl SyncClient {
         Ok(SyncReport {
             touched_docs,
             imported_count,
+            artwork_updated,
             books_added,
             positions_updated,
             highlights_updated,

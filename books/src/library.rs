@@ -18,6 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::article::Artwork;
 use crate::book::{Book, BookId, Format, PARSER, Position};
 use crate::highlights::{self, Highlight};
 use crate::import::{self, ImportError};
@@ -60,7 +61,7 @@ pub struct Entry {
     /// An article's first picture, its path relative to the library's folder, for its row.
     #[serde(default)]
     pub picture: Option<String>,
-    /// An article's site icon, its path relative to the library's folder, when it has no lead picture.
+    /// An article's site icon, its path relative to the library's folder, independent of the article picture.
     #[serde(default)]
     pub icon: Option<String>,
     /// Whether this item landed in the Inbox (from a feed or newsletter) rather than the Queue.
@@ -70,6 +71,9 @@ pub struct Entry {
     #[serde(default)]
     pub newsletter: bool,
 }
+
+/// How far through counts as finished, as in the app's `Item.isFinished`.
+const FINISHED: f32 = 0.98;
 
 impl Entry {
     /// How far through the whole book, in `0.0..=1.0`, counting chapters as equal.
@@ -137,6 +141,12 @@ impl Library {
     /// Records a book [`prepare`] wrote. The same book again keeps its entry and its place, which
     /// follows its chapter when a newer parse changed the chapters.
     pub fn add(&mut self, book: &Prepared) -> io::Result<&Entry> {
+        self.add_from_source(book, 0.0, false)
+    }
+
+    /// Import the reading state in the same index write as a new item. Another
+    /// provider offering the same book never gets to change the reader's place.
+    pub fn add_from_source(&mut self, book: &Prepared, progress: f32, archived: bool) -> io::Result<&Entry> {
         let at = match self.entries.iter().position(|e| e.id == book.id) {
             Some(at) => {
                 let entry = &mut self.entries[at];
@@ -153,19 +163,26 @@ impl Library {
                 if entry.excerpt.is_none() {
                     entry.excerpt = book.excerpt.clone();
                 }
-                if entry.picture.is_none() {
+                if entry.picture.as_ref().is_none_or(|p| !self.dir.join(p).is_file()) && book.picture.is_some() {
                     entry.picture = book.picture.clone();
                 }
-                if entry.icon.is_none() {
+                if entry.icon.as_ref().is_none_or(|p| !self.dir.join(p).is_file()) && book.icon.is_some() {
                     entry.icon = book.icon.clone();
                 }
                 entry.newsletter |= book.newsletter;
                 if let Some(old) = &book.before {
                     (entry.title, entry.author, entry.chapters) = (book.title.clone(), book.author.clone(), book.chapters);
+                    entry.words = book.words;
+                    entry.excerpt = book.excerpt.clone();
                     let carried = entry.position.carried(old, &book.titles);
                     if carried != entry.position {
                         entry.position = carried;
                         entry.position_at = now_millis().max(entry.position_at + 1);
+                    }
+                    // Notes join the end, so the same words are now a smaller share of the text. It
+                    // isn't a new place, so its time stays and other devices keep theirs.
+                    if entry.progress() < FINISHED {
+                        entry.position.fraction *= book.kept;
                     }
                 }
                 if *entry != before {
@@ -174,18 +191,22 @@ impl Library {
                 at
             }
             None => {
+                let chapters = book.chapters.max(1);
+                let overall = if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 };
+                let at = overall * chapters as f32;
+                let chapter = (at as usize).min(chapters - 1);
                 let entry = Entry {
                     id: book.id.clone(),
                     title: book.title.clone(),
                     author: book.author.clone(),
                     format: book.format,
-                    position: Position::default(),
+                    position: Position { chapter, fraction: at - chapter as f32 },
                     added: now(),
                     chapters: book.chapters,
                     cover: book.cover.clone(),
                     opened: 0,
-                    position_at: 0,
-                    archived: 0,
+                    position_at: if overall > 0.0 { now_millis() } else { 0 },
+                    archived: if archived { now() } else { 0 },
                     site: book.site.clone(),
                     words: book.words,
                     excerpt: book.excerpt.clone(),
@@ -385,6 +406,8 @@ pub struct Prepared {
     pub titles: Vec<Option<String>>,
     /// The chapter titles of the parse this one replaced, when it replaced one.
     pub before: Option<Vec<Option<String>>>,
+    /// How long the text it replaced was beside this one, when an article got its notes back.
+    pub kept: f32,
     pub site: Option<String>,
     pub words: usize,
     pub excerpt: Option<String>,
@@ -420,18 +443,33 @@ pub fn prepare(dir: &Path, path: &Path) -> Result<Prepared, ImportError> {
 /// Parses and stores the web page `html`, saved from `url`, under `dir`, as [`prepare`] does for
 /// a file: without touching the index, so it runs on any thread. The page's HTML is kept in
 /// `originals/` and its pictures, fetched through `fetch`, in `images/<id>/`. An article already
-/// stored by this parser is read back, and nothing is fetched.
+/// stored keeps its prose and reading state when missing images and notes are restored.
 pub fn prepare_article(dir: &Path, url: &str, html: &str, fetch: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Result<Prepared, ImportError> {
     let id = crate::article::article_id(url);
-    if let Ok(book) = load(dir, &id)
-        && book.parser >= PARSER
-    {
-        let mut prepared = Prepared::of(&book);
-        if prepared.picture.is_none() {
-            prepared.picture = stored_image(dir, &id, "lead");
+    if let Ok(mut book) = load(dir, &id) {
+        let mut before = None;
+        let mut kept = 1.0;
+        if let Some(upgrade) = recover_article(dir, &book, url, html, fetch)? {
+            before = Some(titles(&book));
+            let length = |book: &Book| book.chapters.iter().map(|c| shown(&c.text)).sum::<usize>().max(1) as f32;
+            kept = (length(&book) / length(&upgrade)).min(1.0);
+            book = upgrade;
         }
-        if prepared.picture.is_none() {
-            prepared.icon = stored_image(dir, &id, "icon");
+        let mut prepared = Prepared::of(&book);
+        prepared.before = before;
+        prepared.kept = kept;
+        let head = crate::article::head_images(html, url);
+        prepared.picture = prepared.picture.filter(|path| dir.join(path).is_file());
+        for (kind, slot) in [(Artwork::Lead, &mut prepared.picture), (Artwork::Icon, &mut prepared.icon)] {
+            if slot.is_some() {
+                continue;
+            }
+            *slot = stored_image(dir, &id, kind);
+            if slot.is_none()
+                && let Some((_, bytes)) = head.fetch(kind, fetch)
+            {
+                *slot = store_artwork(dir, &id, kind, &bytes).map_err(|e| ImportError::Unreadable(e.to_string()))?;
+            }
         }
         return Ok(prepared);
     }
@@ -447,7 +485,63 @@ pub fn prepare_article(dir: &Path, url: &str, html: &str, fetch: &mut dyn FnMut(
     Ok(prepared)
 }
 
-fn stored_image(dir: &Path, id: &BookId, stem: &str) -> Option<String> {
+/// Recover the streaming placeholder or bring back missing notes. A fresh
+/// copy of the site may have changed since the reader saved it. Only add
+/// notes when removing their markup gives back exactly the saved prose.
+fn recover_article(dir: &Path, book: &Book, url: &str, html: &str, fetch: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Result<Option<Book>, ImportError> {
+    let [old] = book.chapters.as_slice() else { return Ok(None) };
+    let placeholder = old.text.split_once('\n').is_some_and(|(_, text)| text.trim() == "x");
+    if !placeholder && (old.text.contains("\n[^1]:") || !["footnote", "doc-noteref", "sidenote", "marginnote"].iter().any(|s| html.contains(s))) {
+        return Ok(None);
+    }
+    if dir.join("highlights").join(format!("{}.json", book.id.0)).try_exists().unwrap_or(true) {
+        return Ok(None);
+    }
+    if placeholder {
+        let original = fs::read_to_string(original_path(dir, &book.id, Format::Article)).ok();
+        let source = original.as_deref().unwrap_or(html);
+        if let Ok(new) = crate::article::parse(url, source, fetch)
+            && new.book.chapters.first().is_some_and(|chapter| chapter.text.split_whitespace().count() > 20)
+        {
+            return store_parsed(dir, new, source.as_bytes()).map(Some);
+        }
+    } else if let Ok(new) = crate::article::parse(url, html, &mut |_| None)
+        && let [chapter] = new.book.chapters.as_slice()
+        && let Some((prose, _)) = chapter.text.split_once("\n\n[^1]: ")
+    {
+        let mut plain = String::new();
+        let mut tail = prose;
+        while let Some((before, mark)) = tail.split_once("[^") {
+            let Some((number, after)) = mark.split_once(']') else { return Ok(None) };
+            if number.parse::<u32>().is_err() {
+                return Ok(None);
+            }
+            plain.push_str(before);
+            plain.push_str(number);
+            tail = after;
+        }
+        plain.push_str(tail);
+        plain.push('\n');
+        if plain == old.text {
+            let mut enriched = book.clone();
+            enriched.chapters[0].text.clone_from(&chapter.text);
+            store(dir, &enriched).map_err(|e| ImportError::Unreadable(e.to_string()))?;
+            return Ok(Some(enriched));
+        }
+    }
+    Ok(None)
+}
+
+pub fn store_artwork(dir: &Path, id: &BookId, kind: Artwork, bytes: &[u8]) -> io::Result<Option<String>> {
+    let Some(name) = kind.filename(bytes) else { return Ok(None) };
+    let rel = format!("{}/{name}", import::image_dir(id));
+    fs::create_dir_all(dir.join(import::image_dir(id)))?;
+    write_atomic(&dir.join(&rel), bytes)?;
+    Ok(Some(rel))
+}
+
+pub fn stored_image(dir: &Path, id: &BookId, kind: Artwork) -> Option<String> {
+    let stem = kind.stem();
     let rel_dir = import::image_dir(id);
     for ext in ["png", "jpg", "webp", "gif", "ico"] {
         let rel = format!("{rel_dir}/{stem}.{ext}");
@@ -555,6 +649,7 @@ impl Prepared {
             cover: None,
             titles: titles(book),
             before: None,
+            kept: 1.0,
             site: book.source.as_ref().and_then(|s| s.site.clone().or_else(|| host(&s.url))),
             words: book.chapters.iter().map(|c| c.text.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count()).sum(),
             excerpt: book.source.as_ref().and_then(|s| s.excerpt.clone()),
@@ -575,6 +670,14 @@ fn first_picture(markdown: &str) -> Option<String> {
         let path = target.split([')', ' ']).next()?;
         (!path.is_empty() && !path.contains("://")).then(|| path.to_string())
     })
+}
+
+/// About how many of `markdown`'s characters show on the page, which its links' addresses don't.
+fn shown(markdown: &str) -> usize {
+    let count = |text: &str| text.chars().filter(|c| !matches!(c, '\\' | '[' | '*')).count();
+    let mut links = markdown.split("](");
+    let first = links.next().map_or(0, count);
+    first + links.filter_map(|link| link.split_once(')')).map(|(_, text)| count(text)).sum::<usize>()
 }
 
 /// The host of a web address, without `www.`.
@@ -618,6 +721,85 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_article_notes_require_an_exact_prose_match_and_no_highlights() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lib = Library::open(dir.path()).unwrap();
+        let url = "https://shore.example/tide";
+        let words = "The tide came in slowly over the flats, and the birds lifted as it reached them. ".repeat(8);
+        let html = format!(
+            r##"<html><head><title>Notes on the tide</title></head><body>
+            <article><h1>Notes on the tide</h1><p>{words}High tide<a role="doc-noteref" href="#fn1">1</a>.</p>
+            <p id="fn1">At <a href="/moon">moonrise</a>.</p></article></body></html>"##
+        );
+        let mut old = crate::article::parse(url, &html, &mut |_| None).unwrap().book;
+        let id = old.id.clone();
+        let enriched = old.chapters[0].text.clone();
+        old.chapters[0].text = enriched.split("\n\n[^1]:").next().unwrap().replace("[^1]", "1") + "\n";
+        lib.insert(&old).unwrap();
+        let repair = |html: &str| prepare_article(dir.path(), url, html, &mut |_| None).unwrap();
+        repair(&html.replace("High tide", "Low tide"));
+        assert_eq!(lib.load(&id).unwrap().chapters, old.chapters);
+        let marks = dir.path().join("highlights").join(format!("{}.json", id.0));
+        fs::create_dir_all(marks.parent().unwrap()).unwrap();
+        fs::write(&marks, b"{}").unwrap();
+        repair(&html);
+        assert_eq!(lib.load(&id).unwrap().chapters, old.chapters);
+        fs::remove_file(marks).unwrap();
+        lib.set_position(&id, Position { chapter: 0, fraction: 0.6 }).unwrap();
+        let prior = lib.entry(&id).unwrap().clone();
+        let enriched_row = repair(&html);
+        assert!(enriched_row.before.is_some());
+        assert_eq!(lib.load(&id).unwrap().chapters[0].text, enriched);
+        let row = lib.add(&enriched_row).unwrap().clone();
+        let (short, long) = (shown(&old.chapters[0].text) as f32, shown(&enriched) as f32);
+        assert!((10.0..30.0).contains(&(long - short)), "the note counts as its text, without its address: {short} then {long}");
+        assert!((row.position.fraction * long - 0.6 * short).abs() < 1.0, "the place stays on the same words: {:?}", row.position);
+        assert_eq!(row.position_at, prior.position_at, "restoring notes isn't reading, so no other device moves");
+        let again = repair(&html);
+        assert!(again.before.is_none(), "a second repair is a no-op");
+        assert_eq!(lib.add(&again).unwrap(), &row);
+    }
+
+    #[test]
+    fn a_resave_can_recover_a_streaming_placeholder_without_unarchiving_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lib = Library::open(dir.path()).unwrap();
+        let url = "https://shore.example/tide";
+        let html = crate::article::tests::page();
+        let mut cached = crate::article::parse(url, &html, &mut |_| None).unwrap().book;
+        cached.chapters[0].text = "# Old title\n\nx\n".into();
+        cached.title = "Old title".into();
+        let id = cached.id.clone();
+        lib.insert(&cached).unwrap();
+        lib.set_position(&id, Position { chapter: 0, fraction: 1.0 }).unwrap();
+        lib.set_archived(&id, true).unwrap();
+        let prior = lib.entry(&id).unwrap().clone();
+        let repaired = prepare_article(dir.path(), url, &html, &mut |_| None).unwrap();
+        let row = lib.add(&repaired).unwrap();
+        assert_eq!(row.title, "Notes on the tide");
+        assert_eq!((row.position, row.archived, row.added), (prior.position, prior.archived, prior.added));
+        assert!(row.words > 100);
+        assert!(lib.load(&id).unwrap().chapters[0].text.contains("The tide came in"));
+    }
+
+    #[test]
+    fn a_provider_can_set_the_initial_shelf_and_place_but_cannot_move_an_existing_book() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.epub");
+        fs::write(&file, crate::epub::tests::sample()).unwrap();
+        let mut library = Library::open(dir.path().join("library")).unwrap();
+        let book = prepare(library.dir(), &file).unwrap();
+        let initial = library.add_from_source(&book, 1.0, true).unwrap().clone();
+        assert_eq!(initial.position, Position { chapter: book.chapters - 1, fraction: 1.0 });
+        assert!(initial.archived > 0);
+        library.set_archived(&book.id, false).unwrap();
+        library.set_position(&book.id, Position { chapter: 0, fraction: 0.3 }).unwrap();
+        let saved = library.entry(&book.id).unwrap().clone();
+        assert_eq!(library.add_from_source(&book, 0.7, true).unwrap(), &saved);
+        assert_eq!(Library::open(library.dir()).unwrap().entry(&book.id), Some(&saved));
+    }
 
     #[test]
     fn importing_twice_reuses_the_entry_and_its_position() {
@@ -679,7 +861,7 @@ mod tests {
         };
         let saved = prepare_article(lib.dir(), "https://shore.example/2026/tide", &html, &mut fetch).unwrap();
         let again = prepare_article(lib.dir(), "https://shore.example/2026/tide#top", &html, &mut fetch).unwrap();
-        assert_eq!((again, fetches), (saved.clone(), 1), "found again by its address, and its picture not fetched again");
+        assert_eq!((again, fetches), (saved.clone(), 2), "neither the picture nor the icon is fetched again");
         lib.add(&saved).unwrap();
         let article = lib.entry(&saved.id).unwrap();
         assert_eq!((article.format, article.title.as_str(), article.chapters), (Format::Article, "Notes on the tide", 1));

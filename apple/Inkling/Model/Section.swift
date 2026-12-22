@@ -1,5 +1,4 @@
-/// The app's top-level places: the tabs on iPhone, and on the Mac the sidebar, which leaves
-/// Profile to Settings.
+/// Main destinations and the Profile shown from their headers or Mac Settings.
 enum Section: String, CaseIterable, Identifiable, Hashable {
     case inbox, library, writing, profile
 
@@ -26,12 +25,7 @@ enum Section: String, CaseIterable, Identifiable, Hashable {
             #else
             "pencil.line"
             #endif
-        case .profile:
-            #if os(iOS)
-            "square.grid.2x2"
-            #else
-            "person.crop.circle"
-            #endif
+        case .profile: "person.crop.circle"
         }
     }
 
@@ -45,19 +39,14 @@ enum Section: String, CaseIterable, Identifiable, Hashable {
             #else
             "pencil.line"
             #endif
-        case .profile:
-            #if os(iOS)
-            "square.grid.2x2.fill"
-            #else
-            "person.crop.circle.fill"
-            #endif
+        case .profile: "person.crop.circle.fill"
         }
     }
 }
 
-/// Destinations from the More / Profile hub that the reader can pin directly onto the bottom tab bar.
+/// Profile destinations that can also open as top-level tabs.
 enum PinnedShortcut: String, CaseIterable, Identifiable, Hashable {
-    case highlights, archive, appearance, provider, account
+    case highlights, archive, activity, appearance, provider, account, sources
 
     var id: Self { self }
 
@@ -65,9 +54,11 @@ enum PinnedShortcut: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .highlights: "Highlights"
         case .archive: "Archive"
+        case .activity: "Reading activity"
         case .appearance: "Appearance"
         case .provider: "AI Provider"
         case .account: "Account & Feeds"
+        case .sources: "Sources"
         }
     }
 
@@ -75,9 +66,11 @@ enum PinnedShortcut: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .highlights: "bookmark"
         case .archive: "archivebox"
+        case .activity: "chart.bar"
         case .appearance: "textformat.size"
         case .provider: "sparkles"
-        case .account: "person.crop.circle"
+        case .account: "person.text.rectangle"
+        case .sources: "square.stack.3d.up"
         }
     }
 
@@ -85,9 +78,11 @@ enum PinnedShortcut: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .highlights: "bookmark.fill"
         case .archive: "archivebox.fill"
+        case .activity: "chart.bar.fill"
         case .appearance: "textformat.size"
         case .provider: "sparkles"
-        case .account: "person.crop.circle.fill"
+        case .account: "person.text.rectangle.fill"
+        case .sources: "square.stack.3d.up.fill"
         }
     }
 }
@@ -111,11 +106,12 @@ enum TabSlot: Hashable, Identifiable {
         }
     }
 
-    /// Short names fit even when both shortcut slots are occupied. VoiceOver,
+    /// Short names fit even when all shortcut slots are occupied. VoiceOver,
     /// the large content viewer and drag previews use the full destination title.
     var caption: String {
         switch self {
         case .shortcut(.highlights): "Marks"
+        case .shortcut(.activity): "Activity"
         case .shortcut(.appearance): "Display"
         case .shortcut(.provider): "AI"
         case .shortcut(.account): "Account"
@@ -140,13 +136,20 @@ enum TabSlot: Hashable, Identifiable {
 
 /// What the Inbox shows: everything still to read, or one kind of it.
 enum InboxFilter: String, CaseIterable, Identifiable, Hashable {
-    case all, saved, newsletters, feeds
+    case all
+    #if os(iOS)
+    case inProgress
+    #endif
+    case saved, newsletters, feeds
 
     var id: Self { self }
 
     var title: String {
         switch self {
         case .all: "All"
+        #if os(iOS)
+        case .inProgress: "In progress"
+        #endif
         case .saved: "Saved"
         case .newsletters: "Newsletters"
         case .feeds: "Feeds"

@@ -23,6 +23,7 @@ derived="$work/xcode"
 bundle_id="com.tobygodat.inkling.dev"
 display_name="Inkling Dev"
 profile="Inkling Dev Development"
+share_profile="Inkling Dev Share Development"
 
 token() { if [ -n "${INKLING_OTA_TOKEN:-}" ]; then echo "$INKLING_OTA_TOKEN"; else security find-generic-password -s inkling-ota -a upload-token -w; fi; }
 [ -n "${INKLING_OTA_TOKEN:-}" ] || security find-generic-password -s inkling-ota -a upload-token >/dev/null 2>&1 \
@@ -37,10 +38,10 @@ mkdir -p "$export_dir"
 xcodebuild -project apple/Inkling.xcodeproj -scheme Inkling -configuration Release \
   -destination 'generic/platform=iOS' -archivePath "$archive" -derivedDataPath "$derived" \
   CURRENT_PROJECT_VERSION="$build" \
-  PRODUCT_BUNDLE_IDENTIFIER="$bundle_id" \
+  INKLING_BUNDLE_ID="$bundle_id" \
   CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="Apple Development" \
-  PROVISIONING_PROFILE_SPECIFIER="$profile" \
-  INFOPLIST_KEY_CFBundleDisplayName="$display_name" \
+  INKLING_APP_PROFILE="$profile" INKLING_SHARE_PROFILE="$share_profile" \
+  INKLING_DISPLAY_NAME="$display_name" \
   ENABLE_HARDENED_RUNTIME=NO \
   -quiet archive
 
@@ -55,13 +56,19 @@ cat >"$export_dir/ExportOptions.plist" <<EOF
   <key>signingStyle</key><string>manual</string>
   <key>signingCertificate</key><string>Apple Development</string>
   <key>provisioningProfiles</key>
-  <dict><key>$bundle_id</key><string>$profile</string></dict>
+  <dict>
+    <key>$bundle_id</key><string>$profile</string>
+    <key>$bundle_id.share</key><string>$share_profile</string>
+  </dict>
   <key>thinning</key><string>&lt;none&gt;</string>
 </dict>
 </plist>
 EOF
 xcodebuild -exportArchive -archivePath "$archive" -exportOptionsPlist "$export_dir/ExportOptions.plist" \
   -exportPath "$export_dir"
+
+unzip -q -o "$export_dir/Inkling.ipa" -d "$export_dir/unzipped"
+apple/share-signing.sh verify "$export_dir/unzipped/Payload/Inkling.app" "$bundle_id"
 
 version="$(/usr/libexec/PlistBuddy -c 'Print :ApplicationProperties:CFBundleShortVersionString' "$archive/Info.plist")"
 response="$(token \

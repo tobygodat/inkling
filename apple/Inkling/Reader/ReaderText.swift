@@ -151,11 +151,10 @@ struct PaperSweep {
     }
 }
 
+#if os(macOS)
 /// A line on this view, independent of the text storage, selection and saved highlights.
 final class SpokenCue: PlatformView {
-    #if os(macOS)
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    #endif
 
     func show(_ span: NSRange?, on view: ColumnTextView, color: PlatformColor) -> CGRect? {
         guard let span, let layout = view.textLayoutManager,
@@ -171,20 +170,16 @@ final class SpokenCue: PlatformView {
             return false
         }
         guard let line else { removeFromSuperview(); return nil }
-        #if os(iOS)
-        let origin = CGPoint(x: view.textContainerInset.left, y: view.textContainerInset.top)
-        isUserInteractionEnabled = false
-        backgroundColor = color
-        #else
         let origin = view.textContainerOrigin
         wantsLayer = true
         layer?.backgroundColor = color.cgColor
-        #endif
         frame = CGRect(x: line.minX + origin.x, y: line.maxY + origin.y - 2, width: line.width, height: 2)
         if superview == nil { view.addSubview(self) }
         return line
     }
 }
+
+#endif
 
 #if os(iOS)
 /// Parks the last two laid-out `ColumnTextView` instances by `rendered.text` identity so
@@ -339,7 +334,6 @@ struct ReaderText: UIViewRepresentable {
 
     static func dismantleUIView(_ view: ColumnTextView, coordinator: Coordinator) {
         coordinator.cancelPendingRecolour()
-        coordinator.spoken.removeFromSuperview()
         view.forgetGoal()
         view.delegate = nil
         view.detachTap()
@@ -369,18 +363,6 @@ struct ReaderText: UIViewRepresentable {
         if model.rendered.text !== context.coordinator.coloured { context.coordinator.recolour() }
         context.coordinator.repaint()
         view.barsHidden = model.chromeHidden
-        if let line = context.coordinator.spoken.show(model.narration.cue, on: view, color: palette.link),
-           model.narration.follows, isActive, !view.isDragging, !view.isDecelerating {
-            let top = view.contentOffset.y + view.adjustedContentInset.top
-            let height = view.bounds.height - view.adjustedContentInset.top - view.adjustedContentInset.bottom
-            let y = line.minY + view.textContainerInset.top
-            let clearance: CGFloat = view.barsHidden ? 16 : view.footerClearance
-            if y < top || y + line.height > top + height - clearance {
-                let target = max(0, y - height / 4) - view.adjustedContentInset.top
-                let bottom = view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom
-                view.contentOffset.y = max(-view.adjustedContentInset.top, min(target, bottom))
-            }
-        }
         if let jump = model.jump {
             let motion = model.motion
             model.jump = nil
@@ -396,7 +378,6 @@ struct ReaderText: UIViewRepresentable {
         /// its paper, so each is taken as it comes.
         var coloured: NSAttributedString
         weak var view: ColumnTextView?
-        let spoken = SpokenCue(frame: .zero)
         private var highlighted: IndexSet?
         private var painted: [NSRange] = [] {
             didSet { highlighted = nil }
@@ -591,7 +572,6 @@ struct ReaderText: UIViewRepresentable {
 
         /// A finger on the text takes it from wherever a jump has got to.
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-            model.narration.follows = false
             model.touches += 1
             (scrollView as? ColumnTextView)?.forgetGoal()
             stopDip(restoreAlpha: true)
@@ -631,13 +611,41 @@ struct ReaderText: UIViewRepresentable {
         /// A tap on the text, with nothing selected, brings the bars back or puts them away. A tap
         /// on "Next: …" only follows it.
         @objc func tapped(_ tap: UITapGestureRecognizer) {
-            guard controls != .visible, let view, view.selectedRange.length == 0 else { return }
-            if let position = view.closestPosition(to: tap.location(in: view)) {
+            model.touches += 1
+            guard let view, view.selectedRange.length == 0 else { return }
+            let point = tap.location(in: view)
+            if let position = view.closestPosition(to: point) {
                 let at = view.offset(from: view.beginningOfDocument, to: position)
                 let storage = view.textStorage
+                // UIKit owns exact hits, selection and long presses. Give the
+                // small superscripts the rest of a 44-point target on a tap.
                 if [at, at - 1].contains(where: { $0 >= 0 && $0 < storage.length && storage.attribute(.link, at: $0, effectiveRange: nil) != nil }) { return }
+                if let note = nearbyNote(at: point, offset: at, in: view) {
+                    model.follow(note, label: "")
+                    return
+                }
             }
-            show(model.chromeHidden)
+            if controls != .visible { show(model.chromeHidden) }
+        }
+
+        private func nearbyNote(at point: CGPoint, offset: Int, in view: UITextView) -> URL? {
+            let storage = view.textStorage
+            let start = max(0, offset - 96)
+            let range = NSRange(location: start, length: min(storage.length, offset + 96) - start)
+            var nearest: URL?
+            var distance = CGFloat.infinity
+            storage.enumerateAttribute(.link, in: range) { value, span, _ in
+                guard let url = value as? URL, url.scheme == "inkling-note",
+                      let from = view.position(from: view.beginningOfDocument, offset: span.location),
+                      let to = view.position(from: from, offset: span.length),
+                      let text = view.textRange(from: from, to: to) else { return }
+                let box = view.firstRect(for: text)
+                let dx = abs(point.x - box.midX), dy = abs(point.y - box.midY)
+                guard dx <= 22, dy <= 22, dx * dx + dy * dy < distance else { return }
+                nearest = url
+                distance = dx * dx + dy * dy
+            }
+            return nearest
         }
 
         /// Moves the text so `character`'s line sits at the top of the column.
@@ -702,19 +710,18 @@ struct ReaderText: UIViewRepresentable {
         }
 
         func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {
-            guard case .link(let url) = textItem.content, Renderer.isOwn(url) else { return defaultAction }
-            if let chapter = Renderer.chapter(of: url) {
-                return UIAction { [weak self] _ in self?.model.go(toChapter: chapter, .glide) }
-            }
-            return UIAction { [weak self] _ in self?.model.done?() }
+            guard case .link(let url) = textItem.content else { return defaultAction }
+            let label = textView.textStorage.attributedSubstring(from: textItem.range).string
+            return UIAction { [weak self] _ in self?.model.follow(url, label: label) }
         }
 
         func textView(_ textView: UITextView, menuConfigurationFor textItem: UITextItem, defaultMenu: UIMenu) -> UITextItem.MenuConfiguration? {
-            if case .link(let url) = textItem.content, Renderer.isOwn(url) { return nil }
+            if case .link(let url) = textItem.content, SharedArticle(url.absoluteString) == nil { return nil }
             return UITextItem.MenuConfiguration(menu: defaultMenu)
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
+            if model.selection.length == 0 && textView.selectedRange.length > 0 { model.touches += 1 }
             model.selection = textView.selectedRange
         }
 
@@ -760,7 +767,15 @@ struct ReaderText: UIViewRepresentable {
                     textView.selectedTextRange = nil
                 }
             }
-            return UIMenu(children: [action] + suggestedActions)
+            let explain = UIAction(title: "Explain", image: UIImage(systemName: "lightbulb")) { [weak self] _ in
+                self?.model.ask(about: range, explain: true)
+                textView.selectedTextRange = nil
+            }
+            let ask = UIAction(title: "Ask", image: UIImage(systemName: "text.bubble")) { [weak self] _ in
+                self?.model.ask(about: range, explain: false)
+                textView.selectedTextRange = nil
+            }
+            return UIMenu(children: [action, explain, ask] + suggestedActions)
         }
     }
 }
@@ -790,6 +805,7 @@ final class ColumnTextView: UITextView {
     /// Paper over the text where it runs on under the bars, so it reads only below them. Made on
     /// first use: `init(usingTextLayoutManager:)` doesn't run Swift's property initialisers.
     private var cap: UIView?
+    private var bottomFade: CAGradientLayer?
     private var chromeTap: UITapGestureRecognizer?
 
     func attachTap(target: Any, action: Selector, delegate: any UIGestureRecognizerDelegate) {
@@ -826,7 +842,7 @@ final class ColumnTextView: UITextView {
 
     override func layoutSubviews() {
         let side = max(CGFloat(ReaderMargin.narrow.rawValue), ((bounds.width - column) / 2).rounded())
-        let inset = UIEdgeInsets(top: 28, left: side, bottom: footerClearance + 12, right: side)
+        let inset = UIEdgeInsets(top: 16, left: side, bottom: footerClearance + 12, right: side)
         if textContainerInset != inset { textContainerInset = inset }
         // The text fills the screen under the bars and keeps the most room they have asked for, so
         // the bars going away as the reader reads on never move the text.
@@ -872,9 +888,29 @@ final class ColumnTextView: UITextView {
             self.cap = cap
         }
         let top = barsHidden ? window?.safeAreaInsets.top ?? 0 : contentInset.top
+        let paperChanged = cap.backgroundColor != backgroundColor
         cap.backgroundColor = backgroundColor
         cap.frame = CGRect(x: 0, y: contentOffset.y, width: bounds.width, height: top)
         if subviews.last !== cap { bringSubviewToFront(cap) }
+
+        // The text view extends to the glass even while the tab strip moves
+        // away. Cover the home indicator without changing the scroll position.
+        guard let paper = backgroundColor, let bottom = window?.safeAreaInsets.bottom else { return }
+        let fade = bottomFade ?? CAGradientLayer()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if fade.superlayer == nil {
+            fade.zPosition = 1
+            layer.addSublayer(fade)
+            bottomFade = fade
+        }
+        let height = bottom + 18
+        if fade.bounds.height != height || paperChanged {
+            fade.colors = [paper.withAlphaComponent(0).cgColor, paper.cgColor, paper.cgColor]
+            fade.locations = [0, NSNumber(value: Double(18 / height)), 1]
+        }
+        fade.frame = CGRect(x: 0, y: bounds.maxY - height, width: bounds.width, height: height)
+        CATransaction.commit()
     }
 
     /// The offset that puts `anchor`'s line at the top of the column, with the inset above it

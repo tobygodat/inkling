@@ -37,6 +37,16 @@ struct RootView: View {
         .task {
             shelf.account.startBackgroundSync()
         }
+        #if os(iOS)
+        .onChange(of: phase, initial: true) {
+            navigator.sources = shelf.sources
+            shelf.foreground = phase == .active
+            if shelf.foreground {
+                Task { await shelf.sharedInbox.receive(in: shelf) }
+                Task { await shelf.sources.refresh(automatically: true) }
+            }
+        }
+        #endif
         .onChange(of: phase) {
             if phase == .active {
                 shelf.account.syncNow()
@@ -199,9 +209,12 @@ struct PhoneRoot: View {
 
             PhoneTabDock()
                 .environment(\.colorScheme, navigator.readerScheme ?? windowScheme)
+                .frame(maxHeight: .infinity, alignment: .bottom)
+                .ignoresSafeArea(.keyboard)
                 .zIndex(10)
         }
         // The window keeps the app's scheme, so the bars over a reader take its paper's here.
+        .overlay(alignment: .bottom) { ArchiveUndo() }
         .overlay { PhoneAskDock().environment(\.colorScheme, navigator.readerScheme ?? windowScheme) }
         .background { AskPlaceSync() }
         .sheet(isPresented: $asker.adding) { addSheet }
@@ -214,7 +227,7 @@ struct PhoneRoot: View {
             .environment(\.palette, paper)
             .preferredColorScheme(paper.isDark ? .dark : .light)
             .tint(Color(paper.ink))
-            .presentationDetents([.height(shelf.asker.suggestions.isEmpty ? 186 : (shelf.asker.selected != nil ? 316 : 264))])
+            .presentationDetents([.height((shelf.asker.suggestions.isEmpty ? 186 : 264) + (shelf.asker.selected != nil ? 52 : 0)), .large])
             .presentationBackground(Color(paper.ground))
     }
 
@@ -245,35 +258,18 @@ private struct AskPlaceSync: View {
             .frame(width: 0, height: 0)
             .accessibilityHidden(true)
             .onChange(of: navigator.activeTabSlot, initial: true) { sync() }
-            .onChange(of: navigator.inboxPath) { sync() }
-            .onChange(of: navigator.libraryPath) { sync() }
-            .onChange(of: navigator.writingPath) { sync() }
-            .onChange(of: navigator.profilePath) { sync() }
-            .onChange(of: navigator.shortcutPaths) { sync() }
+            .onChange(of: navigator.activePath) { sync() }
     }
 
     private func sync() {
-        switch navigator.activeTabSlot {
-        case .section(.inbox) where navigator.inboxPath.isEmpty:
-            shelf.asker.place = .screen(.inbox)
-        case .section(.library) where navigator.libraryPath.isEmpty:
-            shelf.asker.place = .screen(.library)
-        case .section(.writing) where navigator.writingPath.isEmpty:
-            shelf.asker.place = .screen(.writing)
-        case .section(.profile) where !readingOnProfile:
-            shelf.asker.place = .screen(.profile)
-        case .shortcut(let shortcut) where navigator.path(for: shortcut).isEmpty:
-            shelf.asker.place = .screen(.profile)
-        default:
+        switch navigator.activePath.last {
+        case .reader, .document:
             break
+        case .profile, .destination, .sourceItems, .notebooks, .notebook:
+            shelf.asker.place = .screen(.profile)
+        case nil:
+            shelf.asker.place = .screen(navigator.activeShortcut == nil ? navigator.section : .profile)
         }
-    }
-
-    /// Whether the reader Ask points at is still pushed on Profile, so Archive, Highlights and
-    /// the hub's root take the place back once it pops.
-    private var readingOnProfile: Bool {
-        guard case .reading(let model) = shelf.asker.place else { return false }
-        return navigator.isReading(model.item.id, in: .section(.profile))
     }
 }
 
@@ -292,59 +288,82 @@ private struct TabSlotView: View {
             .tint(Color(navigator.palettesBySlot[slot]?.ink ?? palette.ink))
     }
 
-    @ViewBuilder private var stack: some View {
-        @Bindable var navigator = navigator
-        switch slot {
-        case .section(.inbox):
-            NavigationStack(path: $navigator.inboxPath) { reading(.inbox) }
-        case .section(.library):
-            NavigationStack(path: $navigator.libraryPath) { reading(.library) }
-        case .section(.writing):
-            NavigationStack(path: $navigator.writingPath) {
-                SectionView(section: .writing)
-                    .navigationDestination(for: DocumentRoute.self) { route in
-                        WritingView(documentId: route.id)
-                    }
-            }
-        case .section(.profile):
-            NavigationStack(path: $navigator.profilePath) {
-                reading(.profile)
-                    .navigationDestination(for: HubRoute.self) { HubDestination(route: $0) }
-            }
-        case .shortcut(let shortcut):
-            NavigationStack(path: Binding(get: { navigator.path(for: shortcut) }, set: { navigator.setPath($0, for: shortcut) })) {
-                HubDestination(route: shortcut)
-                    .navigationDestination(for: String.self) { id in
-                        PhoneReader(id: id, slot: slot)
-                    }
+    private var stack: some View {
+        NavigationStack(path: Binding(get: { navigator.path(for: slot) }, set: { navigator.setPath($0, for: slot) })) {
+            root.navigationDestination(for: PhoneRoute.self) { route in
+                switch route {
+                case .profile:
+                    ProfileView()
+                        .navigationTitle("Profile")
+                        .phoneListPage(root: nil, place: nil, depth: 1)
+                case .destination(let destination):
+                    HubDestination(route: destination)
+                case .sourceItems(let id):
+                    SourceItems(id: id)
+                        .phoneListPage(root: nil, place: nil, depth: 3)
+                case .notebooks:
+                    ImportedHighlights()
+                        .phoneListPage(root: nil, place: nil, depth: 3)
+                case .notebook(let id):
+                    NotebookView(id: id)
+                        .phoneListPage(root: nil, place: nil, depth: 4)
+                case .reader(let id):
+                    PhoneReader(id: id, slot: slot)
+                case .document(let id):
+                    WritingView(documentId: id)
+                }
             }
         }
+        .environment(\.phoneSlot, slot)
     }
 
-    private func reading(_ section: Section) -> some View {
-        SectionView(section: section)
-            .navigationDestination(for: String.self) { id in
-                PhoneReader(id: id, slot: slot)
-            }
+    @ViewBuilder private var root: some View {
+        switch slot {
+        case .section(let section): SectionView(section: section)
+        case .shortcut(let shortcut): HubDestination(route: shortcut, pinned: true)
+        }
     }
+}
+
+extension EnvironmentValues {
+    @Entry var phoneSlot: TabSlot = .section(.inbox)
 }
 
 /// A Profile destination, pushed from the hub or at the root of its pinned shortcut's tab.
 private struct HubDestination: View {
     @Environment(\.palette) private var palette
-    let route: HubRoute
+    @Environment(Shelf.self) private var shelf
+    let route: PinnedShortcut
+    var pinned = false
 
     var body: some View {
+        destination
+            .phoneListPage(root: pinned ? .shortcut(route) : nil,
+                           place: route == .highlights || route == .archive ? .screen(.profile) : nil,
+                           depth: pinned ? 0 : 2)
+    }
+
+    @ViewBuilder private var destination: some View {
         switch route {
         case .highlights:
-            HighlightsView()
+            if shelf.totalHighlightCount == 0 && shelf.sources.markCount > 0 {
+                ImportedHighlights(title: "Highlights")
+            } else {
+                HighlightsView()
+                    .safeAreaInset(edge: .top, spacing: 0) { ImportedHighlightLink() }
+            }
+        case .sources:
+            SourcesView()
+                .navigationTitle("Sources")
         case .archive:
             ArchiveView()
+        case .activity:
+            ReadingActivity()
         case .appearance:
             ScrollView {
                 AppearancePanel(target: .reading, includeListDensity: true)
             }
-            .contentMargins(.bottom, PhoneTabDock.reservedHeight + 12, for: .scrollContent)
+            .contentMargins(.bottom, 28, for: .scrollContent)
             .background(Color(palette.ground))
             .navigationTitle("Appearance")
         case .provider:
@@ -358,6 +377,7 @@ private struct HubDestination: View {
 }
 
 private struct PhoneReader: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(Shelf.self) private var shelf
     @Environment(\.appColorScheme) private var appColorScheme
     @Environment(\.displayScale) private var displayScale
@@ -366,7 +386,7 @@ private struct PhoneReader: View {
 
     var body: some View {
         if let item = shelf.item(id) {
-            ReaderView(item: item, shelf: shelf, scheme: appColorScheme, scale: displayScale, slot: slot)
+            ReaderView(item: item, shelf: shelf, scheme: appColorScheme, scale: displayScale, slot: slot, typeSize: typeSize)
         }
     }
 }
@@ -386,10 +406,8 @@ private struct SlotRoot: View {
     }
 }
 
-/// Holds visited tab `UIHostingController`s alive in memory while attaching only the active tab's
-/// view to the window — just like `UITabBarController`. Each tab is made lazily on first visit, at
-/// the deck's full bounds, so its `NavigationStack` and search bar never start collapsed. An update
-/// only says which tab shows and in which scheme; it never rewrites a tab's root view.
+/// Build each tab at the deck's full size, then keep its stack mounted to preserve the
+/// scroll position and the reader's TextKit layout when another tab comes forward.
 private struct PhoneTabDeck: UIViewControllerRepresentable {
     let shelf: Shelf
     let navigator: Navigator
@@ -426,81 +444,6 @@ private struct PhoneTabDeck: UIViewControllerRepresentable {
                 default: .unspecified
                 }
             }
-        }
-
-        /// Whether the tab's first showing has been put at its top, its large title open.
-        private(set) var settledLargeTitle = false
-        private var settleAttempts = 0
-        /// The most layout passes a search drawer and its large title are waited for.
-        private static let maxSettleAttempts = 20
-
-        private var expectsSearchBar: Bool {
-            switch rootView.slot {
-            case .section(.inbox), .section(.library), .shortcut(.archive): true
-            default: false
-            }
-        }
-
-        override func viewDidLayoutSubviews() {
-            super.viewDidLayoutSubviews()
-            guard !settledLargeTitle, view.window != nil, !view.isHidden else { return }
-            settleAttempts += 1
-            if settleLargeTitleIfReady() || settleAttempts >= Self.maxSettleAttempts {
-                settledLargeTitle = true
-            } else {
-                // The drawer's inset can settle in a layout of the bar alone, which never lays
-                // this view out again, so ask for one more pass, a bounded number of times.
-                DispatchQueue.main.async { [weak self] in self?.view.setNeedsLayout() }
-            }
-        }
-
-        /// A stack whose search drawer was laid out before the deck reached the window can open
-        /// scrolled under its bar, its large title collapsed. Tabs that own a search drawer wait
-        /// until UIKit attaches `searchController` and expands the large title (>= 140 pt); tabs
-        /// without a search drawer settle immediately with zero retry loop.
-        private func settleLargeTitleIfReady() -> Bool {
-            guard expectsSearchBar else { return true }
-            guard let navigation = Self.firstNavigationController(in: self),
-                  let root = navigation.viewControllers.first else { return false }
-            guard navigation.navigationBar.prefersLargeTitles,
-                  root.navigationItem.largeTitleDisplayMode != .never else { return true }
-            guard root.navigationItem.searchController != nil,
-                  let scroll = Self.firstScrollView(in: root.view) else { return false }
-            if scroll.isTracking || scroll.isDecelerating { return true }
-            let chrome = scroll.adjustedContentInset.top - view.safeAreaInsets.top
-            guard chrome > 80 else { return false }
-            let x = scroll.contentOffset.x
-            if navigation.navigationBar.bounds.height < 140 {
-                scroll.setContentOffset(CGPoint(x: x, y: -scroll.adjustedContentInset.top - 100), animated: false)
-                navigation.navigationBar.sizeToFit()
-                navigation.view.layoutIfNeeded()
-                scroll.setContentOffset(CGPoint(x: x, y: -scroll.adjustedContentInset.top), animated: false)
-                return navigation.navigationBar.bounds.height >= 140
-            }
-            let top = -scroll.adjustedContentInset.top
-            if abs(scroll.contentOffset.y - top) > 0.5 {
-                scroll.setContentOffset(CGPoint(x: x, y: top), animated: false)
-            }
-            navigation.navigationBar.sizeToFit()
-            return true
-        }
-
-        private static func firstNavigationController(in controller: UIViewController) -> UINavigationController? {
-            if let navigation = controller as? UINavigationController { return navigation }
-            for child in controller.children {
-                if let found = firstNavigationController(in: child) { return found }
-            }
-            return nil
-        }
-
-        private static func firstScrollView(in view: UIView) -> UIScrollView? {
-            var queue = [view]
-            while !queue.isEmpty {
-                let next = queue.removeFirst()
-                if let scroll = next as? UIScrollView { return scroll }
-                queue.append(contentsOf: next.subviews)
-            }
-            return nil
         }
     }
 
@@ -591,7 +534,6 @@ private struct PhoneTabDeck: UIViewControllerRepresentable {
             host.view.accessibilityElementsHidden = false
             view.bringSubviewToFront(host.view)
             current = host
-            if !host.settledLargeTitle { host.view.setNeedsLayout() }
         }
 
         /// The system's Light or Dark, which the screen keeps whatever the window is overridden to.

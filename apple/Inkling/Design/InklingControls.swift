@@ -38,6 +38,48 @@ struct InklingPressStyle: ButtonStyle {
     }
 }
 
+#if os(iOS)
+/// A List can defer touch-down until the finger is already up. Keep the
+/// selected row visible through the push, then clear it off screen.
+struct InklingRowButton<Label: View>: View {
+    @State private var opening = false
+    let action: () -> Void
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        Button {
+            opening = true
+            action()
+        } label: {
+            label()
+        }
+        .buttonStyle(InklingRowPressStyle(opening: opening))
+        .onDisappear { opening = false }
+    }
+}
+
+/// A row responds to a press without installing a gesture that competes with
+/// the list's scroll, swipe actions, or long-press menu.
+struct InklingRowPressStyle: ButtonStyle {
+    @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var opening = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed || opening
+        configuration.label
+            .background {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(palette.ink).opacity(pressed ? 0.08 : 0))
+                    .padding(.horizontal, -8)
+                    .padding(.vertical, 2)
+            }
+            .scaleEffect(pressed && !reduceMotion ? 0.985 : 1)
+            .animation(pressed || reduceMotion ? .easeOut(duration: 0.08) : InklingMotion.press, value: pressed)
+    }
+}
+#endif
+
 /// Primary Ink-filled capsule CTA (Sign in, Save Link, Add Book, Accept the rest, Send).
 struct InklingPrimaryButtonStyle: ButtonStyle {
     var compact: Bool = false
@@ -175,7 +217,7 @@ struct InklingSegmentedControl<Option: Hashable>: View {
                     // the row's spare width is shared out evenly.
                     Text(title(option))
                         .font(.inter(fontSize, weight: .medium, relativeTo: .footnote))
-                        .foregroundStyle(Color(selected ? palette.ink : palette.muted))
+                        .foregroundStyle(Color(selected ? palette.navigation : palette.muted))
                         .lineLimit(1)
                         .fixedSize()
                         .padding(.horizontal, compact ? 10 : 8)
@@ -184,7 +226,13 @@ struct InklingSegmentedControl<Option: Hashable>: View {
                         .background {
                             if selected {
                                 Capsule(style: .continuous)
+                                    #if os(iOS)
+                                    .fill(palette.isDark
+                                          ? Color(palette.surface).mix(with: Color(palette.navigation), by: 0.2)
+                                          : Color(palette.surface))
+                                    #else
                                     .fill(palette.isDark ? Color.white.opacity(0.18) : Color(palette.surface))
+                                    #endif
                                     .overlay {
                                         Capsule(style: .continuous)
                                             .strokeBorder(
@@ -237,7 +285,7 @@ struct InklingSegmentedControl<Option: Hashable>: View {
         }
         .accessibilityElement(children: .contain)
         #if os(iOS)
-        .sensoryFeedback(.selection, trigger: selection)
+        .selectionFeedback(trigger: selection)
         #endif
     }
 }
@@ -310,7 +358,7 @@ struct InklingStepper<Value: Strideable & Equatable>: View where Value.Stride: S
             }
         }
         #if os(iOS)
-        .sensoryFeedback(.selection, trigger: value)
+        .selectionFeedback(trigger: value)
         #endif
     }
 
@@ -339,5 +387,20 @@ struct InklingStepper<Value: Strideable & Equatable>: View where Value.Stride: S
         .buttonStyle(InklingPressStyle(scale: 0.90, pressedOpacity: 0.75))
         .disabled(!enabled)
         .accessibilityLabel(label)
+    }
+}
+
+private struct SelectionFeedback<Trigger: Equatable>: ViewModifier {
+    @AppStorage("inkling.tabHaptics") private var enabled = true
+    let trigger: Trigger
+
+    func body(content: Content) -> some View {
+        content.sensoryFeedback(.selection, trigger: trigger) { _, _ in enabled }
+    }
+}
+
+extension View {
+    func selectionFeedback(trigger: some Equatable) -> some View {
+        modifier(SelectionFeedback(trigger: trigger))
     }
 }

@@ -8,6 +8,7 @@ struct AccountSettingsView: View {
     @Environment(\.palette) private var palette
     @State private var showingReadwiseField = false
     @State private var readwiseToken = ""
+    @State private var confirmingSignOut = false
     @FocusState private var readwiseFocused: Bool
     /// On iPhone, Settings puts Feeds right beside Readwise in one grouped form.
     var includeFeeds = false
@@ -102,7 +103,11 @@ struct AccountSettingsView: View {
                 } header: {
                     palette.caption("Readwise")
                 } footer: {
+                    #if os(iOS)
+                    palette.caption("Your Inkling server uses this token to export highlights and receive new books. To import older saves and Kindle highlights on this iPhone, open Profile → Sources.")
+                    #else
                     palette.caption("Your access token from readwise.io/access_token goes straight to your Inkling server and is never stored on this device.")
+                    #endif
                 }
 
                 if includeFeeds {
@@ -139,7 +144,7 @@ struct AccountSettingsView: View {
             }
             .settingsForm(palette)
             #if os(iOS)
-            .contentMargins(.bottom, PhoneTabDock.reservedHeight + 12, for: .scrollContent)
+            .contentMargins(.bottom, 32, for: .scrollContent)
             #endif
             .scrollDismissesKeyboard(.interactively)
             .task {
@@ -158,11 +163,17 @@ struct AccountSettingsView: View {
                         ProgressView()
                             .controlSize(.small)
                     }
-                    Button("Sign out") { account.signOut() }
+                    Button("Sign out") { confirmingSignOut = true }
                         #if os(macOS)
                         .buttonStyle(InklingSecondaryButtonStyle(compact: true))
                         #endif
                         .accessibilityIdentifier("sign-out")
+                        .alert("Sign out of Inkling?", isPresented: $confirmingSignOut) {
+                            Button("Sign out") { account.signOut() }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("Sync will stop. Your library and drafts will stay on this device.")
+                        }
                 }
             }
             LabeledContent("Sync") {
@@ -383,7 +394,7 @@ struct FeedsSettingsView: View {
             }
             .settingsForm(palette)
             #if os(iOS)
-            .contentMargins(.bottom, PhoneTabDock.reservedHeight + 12, for: .scrollContent)
+            .contentMargins(.bottom, 32, for: .scrollContent)
             #endif
             .scrollDismissesKeyboard(.interactively)
             .task { await shelf.account.refreshFeeds() }

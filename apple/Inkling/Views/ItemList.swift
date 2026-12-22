@@ -29,8 +29,9 @@ struct ItemList<Empty: View, Header: View>: View {
                     #if os(iOS)
                     if Header.self != EmptyView.self {
                         header
+                            .padding(.top, 4)
+                            .padding(.bottom, 8)
                             .padding(.horizontal, 20)
-                            .padding(.vertical, 8)
                     }
                     #endif
                     empty
@@ -65,11 +66,12 @@ struct ItemList<Empty: View, Header: View>: View {
         }
         #endif
         #if os(iOS)
-        .contentMargins(.bottom, PhoneTabDock.reservedHeight + 12, for: .scrollContent)
+        .contentMargins(.bottom, 32, for: .scrollContent)
         .refreshable {
             if shelf.account.signedIn {
                 await shelf.account.syncNowAsync()
             }
+            await shelf.sources.refresh()
         }
         #endif
     }
@@ -110,14 +112,26 @@ struct ItemList<Empty: View, Header: View>: View {
             .listRowBackground(selection(item))
             .background(QuietSelection())
         #else
-        NavigationLink(value: item.id) {
+        InklingRowButton {
+            navigator.open(item)
+        } label: {
             ItemRow(item: item)
         }
-        .navigationLinkIndicatorVisibility(.hidden)
         .listRowBackground(Color(palette.ground))
         .listRowSeparatorTint(Color(palette.hairline))
         .listRowSeparator(hideTopSeparator ? .hidden : .automatic, edges: .top)
         .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+        .swipeActions(edge: .leading, allowsFullSwipe: false) {
+            if item.archived == 0 && shelf.isLibraryItem(item) {
+                Button(
+                    item.isFinished ? "Mark as Unread" : "Mark as Finished",
+                    systemImage: item.isFinished ? "book.closed" : "checkmark.circle"
+                ) {
+                    shelf.setFinished(item, !item.isFinished)
+                }
+                .tint(Color(palette.isDark ? palette.segment : palette.ink))
+            }
+        }
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             if item.archived == 0 {
                 Button("Archive", systemImage: "archivebox") { shelf.setArchived(item, true) }
@@ -147,6 +161,25 @@ struct ItemList<Empty: View, Header: View>: View {
     #endif
 
     @ViewBuilder private func actions(_ item: Item) -> some View {
+        #if os(iOS)
+        if item.kind == .article && !item.newsletter {
+            Button("Restore images and notes", systemImage: "arrow.clockwise") {
+                Task {
+                    do { try await shelf.restoreArticle(item) }
+                    catch { shelf.failure = Shelf.words(error) }
+                }
+            }
+        }
+        if shelf.isLibraryItem(item) {
+            Button(
+                item.isFinished ? "Mark as Unread" : "Mark as Finished",
+                systemImage: item.isFinished ? "book.closed" : "checkmark.circle"
+            ) {
+                shelf.setFinished(item, !item.isFinished)
+            }
+            Divider()
+        }
+        #endif
         if item.archived == 0 {
             Button("Archive", systemImage: "archivebox") { shelf.setArchived(item, true) }
         } else {
@@ -154,6 +187,53 @@ struct ItemList<Empty: View, Header: View>: View {
         }
     }
 }
+
+#if os(iOS)
+struct ArchiveUndo: View {
+    @Environment(Shelf.self) private var shelf
+    @Environment(Navigator.self) private var navigator
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let id = shelf.lastArchiveID
+        Group {
+            if let item = shelf.item(id), item.archived > 0, !shelf.asker.composing, !navigator.reading,
+               !navigator.editingText, navigator.section != .writing {
+                HStack(spacing: 12) {
+                    Text("Archived “\(item.title)”")
+                        .font(.inter(14, relativeTo: .callout))
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                    Button {
+                        shelf.setArchived(item, false)
+                    } label: {
+                        Text("Undo")
+                            .font(.inter(15, weight: .semibold, relativeTo: .callout))
+                            .frame(minWidth: 54, minHeight: 44)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(InklingPressStyle())
+                    .accessibilityIdentifier("undo-archive")
+                }
+                .padding(.leading, 16)
+                .padding(.trailing, 10)
+                .padding(.vertical, 4)
+                .foregroundStyle(Color(palette.surface))
+                .background(Color(palette.ink), in: .rect(cornerRadius: 16))
+                .padding(.horizontal, 16)
+                .padding(.bottom, navigator.searching ? 8 : PhoneTabDock.reservedHeight + 10)
+                .transition(.opacity)
+            }
+        }
+        .task(id: id) {
+            guard let id else { return }
+            do { try await Task.sleep(for: .seconds(voiceOver ? 20 : 6)) } catch { return }
+            if shelf.lastArchiveID == id { shelf.lastArchiveID = nil }
+        }
+    }
+}
+#endif
 
 #if os(macOS)
 /// Turns off the system's accent-coloured selection on the table under a List, which keeps

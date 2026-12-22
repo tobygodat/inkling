@@ -11,8 +11,7 @@ typealias PlatformColor = UIColor
 typealias PlatformFont = UIFont
 #endif
 
-/// The colours a screen draws, made by `inkling_core` (`Looks.colors`), so DESIGN.md's tokens
-/// have one source.
+/// The iPhone accents resolve alongside the text and diff colors from Looks.colors.
 nonisolated struct Palette: Equatable {
     let ground: PlatformColor
     let surface: PlatformColor
@@ -31,6 +30,15 @@ nonisolated struct Palette: Equatable {
     let removedFill: PlatformColor
     let removedLine: PlatformColor
     let isDark: Bool
+    #if os(iOS)
+    let navigation: PlatformColor
+    let progress: PlatformColor
+    let ask: PlatformColor
+    #else
+    var navigation: PlatformColor { ink }
+    var progress: PlatformColor { ink }
+    var ask: PlatformColor { ink }
+    #endif
 
     init(_ c: Colors) {
         func color(_ hex: UInt32) -> PlatformColor {
@@ -54,6 +62,12 @@ nonisolated struct Palette: Equatable {
         removedLine = color(c.removedLine)
         let r = Double((c.ground >> 16) & 0xFF), g = Double((c.ground >> 8) & 0xFF), b = Double(c.ground & 0xFF)
         isDark = (0.299 * r + 0.587 * g + 0.114 * b) < 128
+        #if os(iOS)
+        // The paper may be light in Dark Mode or dark in Light Mode.
+        navigation = color(isDark ? 0x91BFF7 : 0x255C95)
+        progress = color(isDark ? 0xF2B660 : 0x905700)
+        ask = color(isDark ? 0xC2ABFF : 0x654BA3)
+        #endif
     }
 }
 
@@ -90,9 +104,11 @@ extension Palette {
     static let darkFallback = Palette(Looks.open(data: NSTemporaryDirectory()).colors(tone: .dark))
 
     #if os(iOS)
-    /// The switch thumb stays white, including on dark paper.
+    /// UIKit lightens its off track over lighter backgrounds. Mix the same
+    /// bright ink with each paper so Dusk and Night stay distinguishable.
     var switchTint: Color {
-        isDark ? Color(ink).mix(with: Color(ground), by: 0.46) : Color(ink)
+        guard isDark else { return Color(ink) }
+        return Color(Self.darkFallback.ink).mix(with: Color(ground), by: 0.14)
     }
     #endif
 }
