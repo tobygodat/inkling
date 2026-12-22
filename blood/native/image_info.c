@@ -2,3 +2,12 @@
 __attribute__((used, section("__DATA,__objc_imageinfo,regular,no_dead_strip")))
 static const struct { int version, flags; } image_info = {0, 64};
 int ink_image_info(void) { return image_info.flags; }
+
+/* Clang supplies the escaping block descriptor and copy/dispose ABI. */
+#include <Block.h>
+void *ink_block(void (*call)(void *)) {
+    return Block_copy(^(void *object){ call(object); });
+}
+
+/* NSURLSessionResponseDisposition is an NSInteger. */
+void ink_allow(void (^completion)(long)) { completion(1); }

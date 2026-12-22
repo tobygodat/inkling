@@ -1,0 +1,225 @@
+namespace native
+
+pub extern service Session {
+    fn lock(move o: Obj) -> i32 = "objc_sync_enter";
+    fn unlock(move o: Obj) -> i32 = "objc_sync_exit";
+    fn associate(move o: Obj, move key: Obj, move value: Obj, policy: u64) = "objc_setAssociatedObject";
+    fn associated(move o: Obj, move key: Obj) -> Obj = "objc_getAssociatedObject";
+    fn allow(move completion: Obj) = "ink_allow";
+    fn error(move o: Obj, move s: Obj) -> i64 = "objc_msgSend";
+    @c_symbol("ink_headers") fn headers() -> std.ffi.CFn<fn(Obj, Obj, Obj, Obj, Obj, Obj) -> ()>;
+    @c_symbol("ink_chunk") fn chunk() -> std.ffi.CFn<fn(Obj, Obj, Obj, Obj, Obj) -> ()>;
+    @c_symbol("ink_complete") fn complete() -> std.ffi.CFn<fn(Obj, Obj, Obj, Obj, Obj) -> ()>;
+}
+priv fn stream_key() -> Obj needs { Apple } { Apple.sel(c"inkStreamState") }
+priv fn stream_lock(d: Obj) -> Obj needs { Apple } {
+    let lock = lookup(d, "condition")
+    let _ = get(lock, c"lock")
+    lock
+}
+priv fn wake(lock: Obj) needs { Apple } {
+    let _ = get(lock, c"broadcast")
+    let _ = get(lock, c"unlock")
+}
+@c_fn("ink_headers")
+pub fn on_headers(move delegate: Obj, move cmd: Obj, move session: Obj, move task: Obj, move response: Obj, move completion: Obj) {
+    provide { Apple, Session } {
+        let p = pool()
+        defer Apple.pop(p)
+        let d = Session.associated(delegate, stream_key())
+        let lock = stream_lock(d)
+        put(d, "response", response)
+        wake(lock)
+        Session.allow(completion)
+    }
+}
+@c_fn("ink_chunk")
+pub fn on_chunk(move delegate: Obj, move cmd: Obj, move session: Obj, move task: Obj, move chunk: Obj) {
+    provide { Apple, Session } {
+        let p = pool()
+        defer Apple.pop(p)
+        let d = Session.associated(delegate, stream_key())
+        let lock = stream_lock(d)
+        defer wake(lock)
+        let buffer = lookup(d, "buffer")
+        if get(buffer, c"length").raw + get(chunk, c"length").raw > 16777216 {
+            put(d, "overflow", string("overflow"))
+            let _ = get(task, c"cancel")
+        } else { set(buffer, c"appendData:", chunk) }
+    }
+}
+@c_fn("ink_complete")
+pub fn on_complete(move delegate: Obj, move cmd: Obj, move session: Obj, move task: Obj, move error: Obj) {
+    provide { Apple, Session } {
+        let p = pool()
+        defer Apple.pop(p)
+        let d = Session.associated(delegate, stream_key())
+        let lock = stream_lock(d)
+        defer wake(lock)
+        if error != nil() { put(d, "error", error) }
+        put(d, "done", string("done"))
+    }
+}
+/// Registry holds a stream until close. Acquire a pool-scoped retain before releasing
+/// the registry lock so concurrent close can safely wake a blocked reader.
+priv fn registry(id: u64, new_stream: Obj, remove: bool) -> Obj needs { Apple, Session } {
+    let root = Apple.cls(c"NSURLSession")
+    let _ = Session.lock(root)
+    defer { let _ = Session.unlock(root) }
+    let key = stream_key()
+    let map = Session.associated(root, key)
+    if map == nil() {
+        map = make(c"NSMutableDictionary")
+        Session.associate(root, key, map, 1)
+    }
+    if new_stream != nil() { put(map, "$id", new_stream) }
+    let d = lookup(map, "$id")
+    if d != nil() { let _ = Apple.auto(Apple.retain(d)) }
+    if remove { set(map, c"removeObjectForKey:", string("$id")) }
+    d
+}
+priv fn delegate_class() -> Obj needs { Apple, Session } {
+    let root = Apple.cls(c"NSURLSession")
+    let _ = Session.lock(root)
+    defer { let _ = Session.unlock(root) }
+    let existing = Apple.cls(c"InkSessionDelegate")
+    if existing != nil() { return existing }
+    let c = subclass(c"NSObject", c"InkSessionDelegate")
+    if c == nil() { return nil() }
+    if !Apple.conform(c, Apple.proto(c"NSURLSessionDataDelegate"))
+        || !method(c, c"URLSession:dataTask:didReceiveResponse:completionHandler:", Session.headers(), c"v@:@@@@?")
+        || !method(c, c"URLSession:dataTask:didReceiveData:", Session.chunk(), c"v@:@@@")
+        || !method(c, c"URLSession:task:didCompleteWithError:", Session.complete(), c"v@:@@@") {
+        Apple.discard(c)
+        return nil()
+    }
+    Apple.register(c)
+    c
+}
+priv fn failure(d: Obj) -> host.HttpError needs { Apple, Session } {
+    if lookup(d, "overflow") != nil() { return .Failed { message: "Response buffer exceeded 16 MiB" } }
+    let e = lookup(d, "error")
+    if e == nil() { return .Cancelled }
+    match Session.error(e, Apple.sel(c"code")) {
+        -1001 => .TimedOut
+        -999 => .Cancelled
+        -1009 => .Offline
+        _ => .Failed { message: text(get(e, c"localizedDescription")) }
+    }
+}
+priv fn start(req: host.Request) -> host.Opened needs { Apple, Session } fails { host.HttpError } {
+    let u = url(req.url)
+    let scheme = text(get(get(u, c"scheme"), c"lowercaseString"))
+    if (scheme != "http" && scheme != "https") || get(u, c"host") == nil() {
+        fail host.HttpError.Failed { message: "Invalid HTTP URL" }
+    }
+    let r = send(Apple.cls(c"NSMutableURLRequest"), c"requestWithURL:", u)
+    set(r, c"setHTTPMethod:", string(req.method))
+    let _ = Apple.scalar(r, Apple.sel(c"setTimeoutInterval:"), req.timeout_ms.to_f64() / 1000.0)
+    for h in req.headers {
+        let _ = msg_two(r, Apple.sel(c"addValue:forHTTPHeaderField:"), string(h.value), string(h.name))
+    }
+    if req.body.len() > 0 { set(r, c"setHTTPBody:", data(req.body)) }
+    let c = delegate_class()
+    if c == nil() { fail host.HttpError.Failed { message: "Cannot register session delegate" } }
+    let delegate = Apple.auto(get(c, c"new"))
+    let d = make(c"NSMutableDictionary")
+    put(d, "condition", make(c"NSCondition"))
+    put(d, "buffer", make(c"NSMutableData"))
+    Session.associate(delegate, stream_key(), d, 1)
+    let config = get(Apple.cls(c"NSURLSessionConfiguration"), c"ephemeralSessionConfiguration")
+    let session = msg_three(Apple.cls(c"NSURLSession"), Apple.sel(c"sessionWithConfiguration:delegate:delegateQueue:"), config, delegate, nil())
+    let task = send(session, c"dataTaskWithRequest:", r)
+    put(d, "task", task)
+    let _ = get(task, c"resume")
+    let _ = get(session, c"finishTasksAndInvalidate")
+    let lock = stream_lock(d)
+    defer { let _ = get(lock, c"unlock") }
+    while lookup(d, "response") == nil() && lookup(d, "done") == nil() { let _ = get(lock, c"wait") }
+    let response = lookup(d, "response")
+    if response == nil() { fail failure(d) }
+    let id = d.raw
+    let _ = registry(id, d, false)
+    host.Opened { id, status: get(response, c"statusCode").raw.to_u16() }
+}
+priv fn read_chunk(id: u64) -> Vec<u8> needs { Apple, Session } fails { host.HttpError } {
+    let p = pool()
+    defer Apple.pop(p)
+    let d = registry(id, nil(), false)
+    if d == nil() { fail host.HttpError.Cancelled }
+    let lock = stream_lock(d)
+    defer { let _ = get(lock, c"unlock") }
+    let buffer = lookup(d, "buffer")
+    while get(buffer, c"length").raw == 0 && lookup(d, "done") == nil() { let _ = get(lock, c"wait") }
+    if lookup(d, "closed") != nil() { fail host.HttpError.Cancelled }
+    if get(buffer, c"length").raw == 0 && lookup(d, "error") != nil() { fail failure(d) }
+    let out = bytes(buffer)
+    set(buffer, c"setLength:", nil())
+    out
+}
+priv fn cancel(id: u64) needs { Apple, Session } {
+    let p = pool()
+    defer Apple.pop(p)
+    let d = registry(id, nil(), true)
+    if d == nil() { return }
+    let lock = stream_lock(d)
+    put(d, "closed", string("closed"))
+    put(d, "done", string("done"))
+    let task = lookup(d, "task")
+    wake(lock)
+    let _ = get(task, c"cancel")
+}
+pub layer URLSession: host.Http needs { Apple, Session } {
+    fn open(req: host.Request) -> host.Opened fails { host.HttpError } {
+        let p = pool()
+        defer Apple.pop(p)
+        start(req)?
+    }
+    fn read(id: u64) -> Vec<u8> fails { host.HttpError } { read_chunk(id)? }
+    fn close(id: u64) { cancel(id) }
+    fn send(req: host.Request) -> host.Response fails { host.HttpError } {
+        let p = pool()
+        defer Apple.pop(p)
+        let opened = start(req)?
+        defer cancel(opened.id)
+        let d = registry(opened.id, nil(), false)
+        let lock = stream_lock(d)
+        let fields = get(lookup(d, "response"), c"allHeaderFields")
+        let _ = get(lock, c"unlock")
+        let keys = get(fields, c"allKeys")
+        let headers: Vec<host.Header> = []
+        for i in 0u64..get(keys, c"count").raw {
+            let key = send(keys, c"objectAtIndex:", num(i))
+            headers.push(host.Header { name: text(key), value: text(send(fields, c"objectForKey:", key)) })
+        }
+        let b = std.bytes.Bytes.new()
+        loop {
+            let chunk = read_chunk(opened.id)?
+            if chunk.len() == 0 { break }
+            if b.len() + chunk.len() > 67108864 { fail host.HttpError.Failed { message: "Response exceeds 64 MiB" } }
+            b.push_bytes(chunk)
+        }
+        host.Response { status: opened.status, headers, body: b.into_vec() }
+    }
+}
+
+test "loopback send streaming and cancellation" {
+    provide { Apple, Session, host.Http = URLSession } {
+        let p = pool()
+        defer Apple.pop(p)
+        let port = text(lookup(get(get(Apple.cls(c"NSProcessInfo"), c"processInfo"), c"environment"), "INK_TEST_PORT"))
+        if port == "" { return }
+        let endpoint = "http://127.0.0.1:$port/"
+        let reply = host.Http.send(host.Request { url: endpoint.clone(), method: "POST", body: b"hello", headers: [host.Header { name: "X-Ink", value: "test" }] })?
+        assert reply.status == 201 && reply.body == b"world"
+        let stream = host.Http.open(host.Request { url: endpoint.clone() })?
+        defer host.Http.close(stream.id)
+        assert stream.status == 200
+        assert host.Http.read(stream.id)? == b"first"
+        assert host.Http.read(stream.id)? == b"second"
+        assert host.Http.read(stream.id)?.len() == 0
+        let early = host.Http.open(host.Request { url: endpoint })?
+        assert host.Http.read(early.id)? == b"first"
+        host.Http.close(early.id)
+    }
+}

@@ -1,0 +1,142 @@
+namespace native
+
+priv fn row(y: f64, h: f64) -> f64 needs { Apple } { if phone() { y } else { 540.0 - y - h } }
+priv fn options(size: u64) -> Stepper { Stepper { value: size, low: 14, high: 24, step: 1 } }
+priv fn target(root: Obj, selector: std.ffi.CStr) -> Target needs { Apple } { Target { receiver: root, selector: Apple.sel(selector) } }
+
+@c_fn("ink_choose")
+pub fn choose(move item: Obj) {
+    provide { Apple } {
+        let root = get(get(item, c"sender"), c"superview")
+        if root != nil() { set(root, c"face:", item) }
+    }
+}
+priv fn faces(root: Obj, button_view: Obj) needs { Apple } {
+    let items = make(c"NSMutableArray")
+    for name in ["Source Serif 4", "Georgia"] {
+        if phone() { set(items, c"addObject:", ui_action(name, Apple.choose())) }
+        else {
+            let item = Apple.auto(msg_three(get(Apple.cls(c"NSMenuItem"), c"alloc"), Apple.sel(c"initWithTitle:action:keyEquivalent:"), string(name), Apple.sel(c"face:"), string("")))
+            set(item, c"setTarget:", root)
+            set(items, c"addObject:", item)
+        }
+    }
+    let m = menu("Typeface", items)
+    set(button_view, c"setMenu:", m)
+    if phone() { set(button_view, c"setShowsMenuAsPrimaryAction:", num(1)) }
+    else { action(button_view, root, c"showFaces:") }
+}
+
+@derive(Copy) priv struct Settings { size: u64, tone: u64, georgia: bool, reduced: bool, done: bool }
+priv fn draw(root: Obj, settings: Settings, p: Palette) needs { Apple } {
+    let value = settings.size + settings.tone * 100 + (if settings.georgia { 1000 } else { 0 })
+        + (if settings.reduced { 2000 } else { 0 }) + (if settings.done { 4000 } else { 0 })
+    set_state(root, value)
+    let old = Apple.auto(get(get(root, c"subviews"), c"copy"))
+    for i in 0u64..get(old, c"count").raw { let _ = get(send(old, c"objectAtIndex:", num(i)), c"removeFromSuperview") }
+    fill(root, p.ground, 0.0)
+    if phone() {
+        let parent = get(root, c"superview")
+        if parent != nil() {
+            fill(parent, p.ground, 0.0)
+            set(parent, c"setOverrideUserInterfaceStyle:", num(if settings.tone == 1 { 0 } else if dark(p) { 2 } else { 1 }))
+        }
+    }
+    let _ = label(root, frame(20.0, row(34.0, 44.0), 350.0, 44.0), "Appearance", "SourceSerif4-Semibold", 28.0, p.ink)
+    let _ = heading(root, frame(20.0, row(98.0, 22.0), 350.0, 22.0), p, "PAPER")
+    segments(root, frame(20.0, row(126.0, 50.0), 350.0, 50.0), p, ["Light", "System", "Dark"], settings.tone, target(root, c"tone:"))
+    let _ = heading(root, frame(20.0, row(204.0, 22.0), 350.0, 22.0), p, "READING")
+    let paper = if phone() { p.ground } else { p.surface }
+    let _ = settings_card(root, frame(20.0, row(234.0, 112.0), 350.0, 112.0), p)
+    let _ = label(root, frame(32.0, row(249.0, 24.0), 120.0, 24.0), "Typeface", "Inter-Regular", 15.0, p.ink)
+    let family = if settings.georgia { "Georgia" } else { "Source Serif 4" }
+    let picker = button(root, frame(193.0, row(240.0, 44.0), 168.0, 44.0), "$family  ⌄", paper, p.muted, "Inter-Regular", 15.0)
+    identify(picker, "Typeface", "Typeface")
+    set(picker, c"setAccessibilityValue:", string(family))
+    faces(root, picker)
+    settings_rule(root, frame(32.0, row(290.0, 1.0), 326.0, 1.0), p)
+    stepper(root, frame(32.0, row(296.0, 44.0), 326.0, 44.0), p, "Text size", options(settings.size), target(root, c"step:"))
+    let _ = caption(root, frame(20.0, row(362.0, 24.0), 350.0, 24.0), p, "Preview")
+    let preview = label(root, frame(20.0, row(390.0, 42.0), 350.0, 42.0), "The first light fell on the page.", "SourceSerif4-Regular", 21.0, p.ink)
+    set(preview, c"setFont:", reading(family, settings.size.to_f64(), Traits { bold: false, italic: false }))
+    action(pill(root, frame(20.0, row(458.0, 48.0), 164.0, 48.0), p, "Reset", .Secondary, true), root, c"resetPaper:")
+    action(pill(root, frame(196.0, row(458.0, 48.0), 174.0, 48.0), p, if settings.done { "Applied" } else { "Done" }, .Primary, !settings.done), root, c"applyPaper:")
+}
+@c_fn("ink_tap")
+pub fn tap(move root: Obj, move cmd: Obj, move sender: Obj) {
+    provide { Apple } {
+        let p = pool()
+        defer Apple.pop(p)
+        let v = state(root)
+        let s = Settings { size: v % 100, tone: v / 100 % 10, georgia: v / 1000 % 2 == 1, reduced: v / 2000 % 2 == 1, done: false }
+        if cmd == Apple.sel(c"showFaces:") {
+            let _ = Apple.show_menu(get(sender, c"menu"), Apple.sel(c"popUpMenuPositioningItem:atLocation:inView:"), nil(), Size { w: 0.0, h: 0.0 }, sender)
+            return
+        }
+        if cmd == Apple.sel(c"step:") { s.size = stepped(options(s.size), get(sender, c"tag").raw == 1) }
+        if cmd == Apple.sel(c"tone:") { s.tone = get(sender, c"tag").raw }
+        if cmd == Apple.sel(c"face:") { s.georgia = text(get(sender, c"title")) == "Georgia" }
+        if cmd == Apple.sel(c"resetPaper:") { s.size = 21; s.tone = 0; s.georgia = false }
+        if cmd == Apple.sel(c"applyPaper:") { s.done = true }
+        if phone() && s.tone == 1 { set(get(root, c"superview"), c"setOverrideUserInterfaceStyle:", nil()) }
+        let night = s.tone == 2 || (s.tone == 1 && system_dark(root))
+        if night { draw(root, s, DARK) } else { draw(root, s, LIGHT) }
+        if phone() {
+            let haptics = lookup(preferences(), "inkling.tabHaptics")
+            if haptics == nil() || get(haptics, c"boolValue").raw != 0 { let _ = get(make(c"UISelectionFeedbackGenerator"), c"selectionChanged") }
+        }
+        animate(get(root, c"layer"), "opacity", 0.86, 1.0, 0.12, s.reduced)
+    }
+}
+pub fn system_dark(v: Obj) -> bool needs { Apple } {
+    if phone() { return get(get(v, c"traitCollection"), c"userInterfaceStyle").raw == 2 }
+    let names = make(c"NSMutableArray")
+    set(names, c"addObject:", string("NSAppearanceNameAqua"))
+    set(names, c"addObject:", string("NSAppearanceNameDarkAqua"))
+    text(send(get(v, c"effectiveAppearance"), c"bestMatchFromAppearancesWithNames:", names)) == "NSAppearanceNameDarkAqua"
+}
+pub fn sample_motion(p: Palette, reduced: bool) -> Obj needs { Apple } {
+    let c = Apple.cls(c"InkControls")
+    if c == nil() {
+        c = if phone() { subclass(c"UIView", c"InkControls") } else { subclass(c"NSView", c"InkControls") }
+        if c == nil() { return nil() }
+        for name in [c"tone:", c"step:", c"face:", c"showFaces:", c"resetPaper:", c"applyPaper:"] {
+            if !method(c, name, Apple.tap(), c"v@:@") { Apple.discard(c); return nil() }
+        }
+        Apple.register(c)
+    }
+    let root = Apple.auto(Apple.rect(get(c, c"alloc"), Apple.sel(c"initWithFrame:"), frame(0.0, 0.0, 390.0, 540.0)))
+    if !phone() { set(root, c"setWantsLayer:", num(1)) }
+    draw(root, Settings { size: 21, tone: if dark(p) { 2 } else { 0 }, georgia: false, reduced, done: false }, p)
+    root
+}
+pub fn sample(p: Palette) -> Obj needs { Apple } {
+    sample_motion(p, get(get(Apple.cls(c"NSWorkspace"), c"sharedWorkspace"), c"accessibilityDisplayShouldReduceMotion").raw != 0)
+}
+pub fn examples(dir: str) -> bool needs { Apple, Graphics } {
+    register_fonts()
+    let os = if phone() { "iphone" } else { "mac" }
+    render(sample(LIGHT), false, "$dir/$os-light.png") && render(sample(DARK), true, "$dir/$os-dark.png")
+}
+pub fn snapshots() -> bool needs { Apple } {
+    get(send(bundle(), c"objectForInfoDictionaryKey:", string("InklingSnapshots")), c"boolValue").bits() != 0
+}
+pub fn main() -> u8 {
+    provide { Apple, Graphics } {
+        let p = pool()
+        defer Apple.pop(p)
+        if snapshots() || get(bundle(), c"bundleIdentifier") == nil() {
+            return if examples("native/examples") { 0 } else { 1 }
+        }
+        let app = get(Apple.cls(c"NSApplication"), c"sharedApplication")
+        register_fonts()
+        let w = Apple.window(get(Apple.cls(c"NSWindow"), c"alloc"), Apple.sel(c"initWithContentRect:styleMask:backing:defer:"), frame(0.0, 0.0, 390.0, 540.0), 7, 2, false)
+        defer Apple.release(w)
+        set(w, c"setReleasedWhenClosed:", nil())
+        set(w, c"setContentView:", sample(LIGHT))
+        let _ = get(w, c"center")
+        set(w, c"makeKeyAndOrderFront:", nil())
+        let _ = get(app, c"run")
+        0
+    }
+}

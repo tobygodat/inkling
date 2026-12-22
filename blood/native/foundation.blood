@@ -1,0 +1,65 @@
+namespace native
+
+@derive(Copy, Eq, Show) @repr(C) pub struct Range { location: u64, length: u64 }
+
+/// Reject split scalars in either encoding, including the middle of a surrogate pair.
+priv fn offset(s: [u8], target: u64, reverse: bool) -> Option<u64> {
+    let units = 0u64
+    for i in 0u64..s.len() {
+        if (s[i] & 0xC0) == 0x80 { continue }
+        if reverse && units == target { return .Some(i) }
+        if !reverse && i == target { return .Some(units) }
+        units += if s[i] >= 0xF0 { 2 } else { 1 }
+    }
+    if reverse && units == target { return .Some(s.len()) }
+    if !reverse && s.len() == target { return .Some(units) }
+    .None
+}
+pub fn convert_range(text: str, r: Range, from_utf16: bool) -> Option<Range> {
+    let end = r.location.checked_add(r.length) ?? 0xffffffffffffffffu64
+    let .Some(a) = offset(text, r.location, from_utf16) else { return .None }
+    let .Some(b) = offset(text, end, from_utf16) else { return .None }
+    .Some(Range { location: a, length: b - a })
+}
+pub fn bytes(d: Obj) -> Vec<u8> needs { Apple } {
+    let n = get(d, c"length").raw
+    let b = std.bytes.Bytes.zeroed(n)
+    if n > 0 { Apple.copy(d, Apple.sel(c"getBytes:length:"), mut b.slice_mut(0, n)) }
+    b.into_vec()
+}
+pub fn text(s: Obj) -> str needs { Apple } {
+    std.text.from_utf8_lossy(bytes(send(s, c"dataUsingEncoding:", num(4))))
+}
+pub fn url(s: str) -> Obj needs { Apple } { send(Apple.cls(c"NSURL"), c"URLWithString:", string(s)) }
+pub fn file(path: str) -> Obj needs { Apple } { send(Apple.cls(c"NSURL"), c"fileURLWithPath:", string(path)) }
+pub fn date(seconds: f64) -> Obj needs { Apple } {
+    Apple.scalar(Apple.cls(c"NSDate"), Apple.sel(c"dateWithTimeIntervalSince1970:"), seconds)
+}
+pub fn bundle() -> Obj needs { Apple } { get(Apple.cls(c"NSBundle"), c"mainBundle") }
+pub fn group() -> Obj needs { Apple } {
+    let id = send(bundle(), c"objectForInfoDictionaryKey:", string("InklingAppGroup"))
+    if id == nil() { return nil() }
+    send(get(Apple.cls(c"NSFileManager"), c"defaultManager"), c"containerURLForSecurityApplicationGroupIdentifier:", id)
+}
+pub fn preferences() -> Obj needs { Apple } { get(Apple.cls(c"NSUserDefaults"), c"standardUserDefaults") }
+pub fn lookup(dict: Obj, key: str) -> Obj needs { Apple } { send(dict, c"objectForKey:", string(key)) }
+pub fn put(dict: Obj, key: str, value: Obj) needs { Apple } {
+    let _ = msg_two(dict, Apple.sel(c"setObject:forKey:"), value, string(key))
+}
+pub fn notifications() -> Obj needs { Apple } { get(Apple.cls(c"NSNotificationCenter"), c"defaultCenter") }
+pub fn notify(name: str, sender: Obj) needs { Apple } {
+    let _ = msg_two(notifications(), Apple.sel(c"postNotificationName:object:"), string(name), sender)
+}
+test "embedded NUL and Unicode ranges" {
+    provide { Apple } {
+        let p = pool()
+        defer Apple.pop(p)
+        let s = "a👋猫\0"
+        assert text(string(s)) == s
+        let r = Range { location: 1, length: 4 }
+        let u = Range { location: 1, length: 2 }
+        assert convert_range(s, r, false) == .Some(u)
+        assert convert_range(s, u, true) == .Some(r)
+        assert convert_range(s, Range { location: 2, length: 0 }, true) == .None
+    }
+}

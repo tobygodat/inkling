@@ -1,0 +1,56 @@
+namespace phone
+
+pub extern service Phone {
+    fn run(argc: i32, argv: std.ffi.Ptr<u8>, principal: u64, move delegate: native.Obj) -> i32 = "UIApplicationMain";
+    fn reduced() -> bool = "UIAccessibilityIsReduceMotionEnabled";
+    fn temp() -> native.Obj = "NSTemporaryDirectory";
+    @c_symbol("ink_connect") fn connect() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj, native.Obj, native.Obj) -> ()>;
+    @c_symbol("ink_disconnect") fn disconnect() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
+}
+
+@c_fn("ink_connect")
+pub fn connect(move receiver: native.Obj, move cmd: native.Obj, move scene: native.Obj, move session: native.Obj, move opts: native.Obj) {
+    provide { native.Apple, native.Graphics, Phone } {
+        let p = native.pool()
+        defer native.Apple.pop(p)
+        if native.snapshots() {
+            let _ = native.examples(native.text(Phone.temp()))
+            return
+        }
+        native.register_fonts()
+        let w = native.send(native.get(native.Apple.cls(c"UIWindow"), c"alloc"), c"initWithWindowScene:", scene)
+        native.set_state(receiver, w.bits())
+        let controller = native.make(c"UIViewController")
+        let root = native.get(controller, c"view")
+        native.fill(root, native.LIGHT.ground, 0.0)
+        let screen = native.sample_motion(native.LIGHT, Phone.reduced())
+        let bounds = native.Apple.bounds(w, native.Apple.sel(c"bounds"))
+        let _ = native.Apple.rect(screen, native.Apple.sel(c"setFrame:"), native.frame((bounds.w - 390.0) / 2.0, 64.0, 390.0, 540.0))
+        native.add(root, screen)
+        native.set(w, c"setRootViewController:", controller)
+        let _ = native.get(w, c"makeKeyAndVisible")
+    }
+}
+@c_fn("ink_disconnect")
+pub fn disconnect(move receiver: native.Obj, move cmd: native.Obj, move scene: native.Obj) {
+    provide { native.Apple } {
+        native.Apple.release(native.num(native.state(receiver)))
+        native.set_state(receiver, 0)
+    }
+}
+@export("ink_main")
+pub fn start(argc: i32, argv: std.ffi.Ptr<u8>) -> i32 {
+    provide { native.Apple, Phone } {
+        let p = native.pool()
+        defer native.Apple.pop(p)
+        let app = native.subclass(c"UIResponder", c"InkApplication")
+        let scene = native.subclass(c"UIResponder", c"InkScene")
+        if app == native.nil() || scene == native.nil() { return 2 }
+        if !native.Apple.conform(scene, native.Apple.proto(c"UIWindowSceneDelegate")) || !native.Apple.conform(app, native.Apple.proto(c"UIApplicationDelegate")) { return 4 }
+        if !native.method(scene, c"scene:willConnectToSession:options:", Phone.connect(), c"v@:@@@")
+            || !native.method(scene, c"sceneDidDisconnect:", Phone.disconnect(), c"v@:@") { return 3 }
+        native.Apple.register(app)
+        native.Apple.register(scene)
+        Phone.run(argc, argv, 0, native.string("InkApplication"))
+    }
+}
