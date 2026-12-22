@@ -10,6 +10,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
     /// The appearance the app is launched in. The Simulator's own setting doesn't reach apps on a
     /// Simulator booted headless, so the app takes it from `INKLING_APPEARANCE`.
     private var appearance = "light"
+    /// 44 pt. XCUI subtracts fractional origins and can report 43.99999999999999.
+    private let touchTarget: CGFloat = 44 - 0.001
     /// The appearances a journey runs in: both, or the ones apple/snap.sh gives it as `test@light`.
     @MainActor private var appearances: [String] {
         guard let runs = environment["INKLING_SNAP_APPEARANCE"] else { return ["light", "dark"] }
@@ -1185,7 +1187,9 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             XCTAssertTrue(save.isEnabled)
             close.tap()
             XCTAssertTrue(close.waitForNonExistence(timeout: 5))
-            reader.links["highest tide"].firstMatch.tap()
+            // On a narrow phone this link wraps, and the middle of its frame falls between the words.
+            reader.links["highest tide"].firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 1))
+                .withOffset(CGVector(dx: 8, dy: -12)).tap()
             XCTAssertTrue(body.waitForExistence(timeout: 5))
             XCTAssertEqual(app.staticTexts["preview-title"].label, "Tide")
             XCTAssertTrue(body.label.contains("rise or fall in sea level"))
@@ -1218,8 +1222,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             XCTAssertTrue(open.isHittable)
             XCTAssertTrue(save.isHittable)
             shoot("\(name)-link-preview")
-            XCTAssertGreaterThanOrEqual(save.frame.height, 44)
-            XCTAssertGreaterThanOrEqual(open.frame.height, 44)
+            XCTAssertGreaterThanOrEqual(save.frame.height, touchTarget)
+            XCTAssertGreaterThanOrEqual(open.frame.height, touchTarget)
             save.tap()
             XCTAssertTrue(save.wait(for: \.label, toEqual: "Saved", timeout: 8))
             XCTAssertFalse(save.isEnabled)
@@ -1376,8 +1380,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         for id in ["place", "appearance", "reader-ask"] {
             let button = app.buttons[id]
             XCTAssertTrue(button.isHittable)
-            XCTAssertGreaterThanOrEqual(button.frame.width, 44)
-            XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+            XCTAssertGreaterThanOrEqual(button.frame.width, touchTarget)
+            XCTAssertGreaterThanOrEqual(button.frame.height, touchTarget)
         }
         app.buttons["reader-ask"].tap()
         XCTAssertTrue(app.buttons["suggest-summarize"].waitForExistence(timeout: 5))
@@ -1592,8 +1596,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             openProfile(app)
             let photo = app.buttons["profile-photo"]
             XCTAssertTrue(photo.wait(for: \.isHittable, toEqual: true, timeout: 3))
-            XCTAssertGreaterThanOrEqual(photo.frame.width, 44)
-            XCTAssertGreaterThanOrEqual(photo.frame.height, 44)
+            XCTAssertGreaterThanOrEqual(photo.frame.width, touchTarget)
+            XCTAssertGreaterThanOrEqual(photo.frame.height, touchTarget)
             XCTAssertTrue(tabs.buttons[title].isSelected)
             app.navigationBars.buttons.element(boundBy: 0).tap()
             XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5))
@@ -1684,8 +1688,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         for title in ["Inbox", "Library", "Writing", "Appearance", "Highlights", "Archive"] {
             let tab = tabs.buttons[title]
             XCTAssertTrue(tab.isHittable)
-            XCTAssertGreaterThanOrEqual(tab.frame.width, 44)
-            XCTAssertGreaterThanOrEqual(tab.frame.height, 44)
+            XCTAssertGreaterThanOrEqual(tab.frame.width, touchTarget)
+            XCTAssertGreaterThanOrEqual(tab.frame.height, touchTarget)
         }
         openProfile(again)
         again.buttons["hub-edit-tabs"].tap()
@@ -2099,8 +2103,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             XCTAssertTrue(walden.waitForExistence(timeout: 6))
             for choice in ["all", "reading", "finished", "archived"] {
                 let target = app.buttons["library-filter-\(choice)"]
-                XCTAssertGreaterThanOrEqual(target.frame.height, 44)
-                XCTAssertGreaterThanOrEqual(target.frame.width, 44)
+                XCTAssertGreaterThanOrEqual(target.frame.height, touchTarget)
+                XCTAssertGreaterThanOrEqual(target.frame.width, touchTarget)
             }
             shoot("\(name)-library-filters")
             app.buttons["library-filter-reading"].tap()
@@ -2269,8 +2273,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
     @MainActor private func openProfile(_ app: XCUIApplication) {
         let button = app.navigationBars.buttons["open-profile"]
         XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 5))
-        XCTAssertGreaterThanOrEqual(button.frame.width, 44)
-        XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+        XCTAssertGreaterThanOrEqual(button.frame.width, touchTarget)
+        XCTAssertGreaterThanOrEqual(button.frame.height, touchTarget)
         button.tap()
         XCTAssertTrue(app.navigationBars["Profile"].waitForExistence(timeout: 5))
     }
