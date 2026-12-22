@@ -10,22 +10,22 @@ fn strip(mut d: Dom, body: u64, title: str, strip_unlikely: bool) fails { Limit 
     for i in ids {
         let t = d.nodes[i].tag.clone()
         if t == "#text" { continue }
-        if t == "img" && !matches(d,i,"[src],[srcset],[data-src],[data-srcset]") { detach(mut d,i); continue }
+
         let style = lower(attr(d.nodes[i],"style")).replace(" ","")
         if one(t,"#comment script style noscript template dialog") || has(d.nodes[i],"hidden") || (attr(d.nodes[i],"aria-hidden") == "true" && !attr(d.nodes[i],"class").contains("fallback-image")) || style.contains("display:none") || style.contains("visibility:hidden") || (strip_unlikely && unlikely(d,i)) {
             detach(mut d,i)
             continue
         }
-        if t == "a" && d.nodes[i].first == 0 && !has(d.nodes[i],"href") { detach(mut d,i); continue }
+
         if remove_title && one(t,"h1 h2") && similar(title,text(d,i)) { remove_title = false; d.nodes[i].tag = "#heading"; continue }
         if t == "h1" { d.nodes[i].tag = "h2" }
-        if t == "font" { d.nodes[i].tag = "span" }
+        if t == "font" { d.nodes[i].tag = "span"; d.nodes[i].attrs.clear() }
     }
     let j = ids.len()
     while j > 0 {
         j -= 1
         let i = ids[j]
-        if one(d.nodes[i].tag,"div p section header h1 h2 h3 h4 h5 h6") && text(d,i).trim().is_empty() {
+        if one(d.nodes[i].tag,"div p section header h1 h2 h3 h4 h5 h6") && length(d,i) == 0 {
             if d.nodes[i].tag != "p" {
                 let children: u64 = 0
                 let breaks: u64 = 0
@@ -35,7 +35,7 @@ fn strip(mut d: Dom, body: u64, title: str, strip_unlikely: bool) fails { Limit 
                 }
                 if children != 0 && children != breaks { continue }
             }
-            let media = for k in descendants(d,i) { if one(d.nodes[k].tag,"img video audio svg") { break true } } else { false }
+            let media = for k in descendants(d,i) { if one(d.nodes[k].tag,"img object embed iframe") { break true } } else { false }
             if !media { detach(mut d,i) }
         }
     }
@@ -49,7 +49,7 @@ fn clean_attrs(mut n: Node) {
                 if one(c,"footnote footnotes endnote noteref fnanchor footnote-ref footnoteref footnote-link") { keep.push(c.clone()) }
             }
             if !keep.is_empty() { n.attrs.push(Attr { key: "class", value: std.text.join(keep," ") }) }
-        } else if !one(a.key,"align background bgcolor border cellpadding cellspacing frame hspace rules style valign vspace") && !a.key.starts_with("on") { n.attrs.push(move a) }
+        } else if !one(a.key,"align background bgcolor border cellpadding cellspacing frame hspace rules style valign vspace") && !(one(n.tag,"table th td hr pre") && one(a.key,"width height")) { n.attrs.push(move a) }
     }
 }
 /// Walk root's children for Markdown. Prepend title as a separate heading.
@@ -74,6 +74,7 @@ pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails {
     let a = Article { dom: move d, images: move images, root: body }
     let title = metadata(mut a,base,term)
     d = std.mem.replace(mut a.dom,Dom {})
+    fallback_images(mut d)?
     replace_breaks(mut d)?
     let original = move d
     let longest: u64 = 0
@@ -94,13 +95,10 @@ pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails {
         if longest >= 500 { break }
     }
     d = move winner
+    fix_links(mut d,body)?
     collapse_nested(mut d,body)?
     if text(d,body).trim().is_empty() && select(d,"body img").is_empty() { fail Limit { at: body } }
-    for i in descendants(d,body) {
-        for key in ["href","src","poster"] {
-            if has(d.nodes[i],key) { rewrite(mut d,i,key,base,mut budget)? }
-        }
-    }
+    urls(mut d,body,base,mut budget)?
     let wrapper = add(mut d,0,Node { tag: "div" },0)?
     set(mut d.nodes[wrapper],"id","readability-page-1")?
     set(mut d.nodes[wrapper],"class","page")?
@@ -189,7 +187,7 @@ fn collapse_nested(mut d: Dom, root: u64) fails { Limit } {
 }
 
 fn phrasing(n: Node) -> bool {
-    one(n.tag,"#text a abbr audio b bdi bdo br button canvas cite code data datalist dfn em embed i img input kbd label mark math meter noscript object output picture progress q ruby samp select slot small span strong sub sup svg textarea time u var video wbr")
+    one(n.tag,"#text a abbr audio b bdo br button canvas cite code data datalist dfn em embed i img input kbd label mark math meter noscript object output progress q ruby samp script select small span strong sub sup textarea time var wbr")
 }
 fn whitespace(n: Node) -> bool {
     n.tag == "br" || (n.tag == "#text" && n.data.trim().is_empty())
@@ -255,8 +253,8 @@ fn inline_content(d: Dom, i: u64) -> bool {
 fn trim_paragraphs(mut d: Dom, root: u64) {
     for i in descendants(d,root) {
         if d.nodes[i].tag == "#heading" { detach(mut d,i); continue }
-        if one(d.nodes[i].tag,"p div") && text(d,i).trim().is_empty() {
-            let media = for k in descendants(d,i) { if one(d.nodes[k].tag,"img video audio svg") { break true } } else { false }
+        if one(d.nodes[i].tag,"p div") && length(d,i) == 0 {
+            let media = for k in descendants(d,i) { if one(d.nodes[k].tag,"img object embed iframe") { break true } } else { false }
             if !media { detach(mut d,i) }
         } else if d.nodes[i].tag == "br" {
             let j = d.nodes[i].next

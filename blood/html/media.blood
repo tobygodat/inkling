@@ -1,0 +1,166 @@
+// dom_smoothie 0.20.0 prep_article.rs, readability.rs, url_helpers.rs.
+namespace html
+
+fn img_key(value: str) -> str {
+    let found = false
+    for ext in [".jpg",".jpeg",".png",".webp",".avif",".gif"] {
+        let pos: u64 = 0
+        while pos < value.len() {
+            let j = value.find_from(ext,pos) ?? value.len()
+            if j == value.len() { break }
+            pos = j+ext.len()
+            found = true
+            if space(byte(value,pos)) && digit(byte(value,pos+1)) { return "srcset" }
+        }
+    }
+    if found { "src" } else { "" }
+}
+fn usable_image(n: Node) -> bool {
+    for a in n.attrs {
+        if one(a.key,"src srcset data-src data-srcset") || !img_key(a.value).is_empty() { return true }
+    }
+    false
+}
+fn fallback_images(mut d: Dom) fails { Limit } {
+    for i in select(d,"img") { if !usable_image(d.nodes[i]) { detach(mut d,i) } }
+    for i in select(d,"noscript") {
+        let img = for j in descendants(d,i) {
+            if d.nodes[j].tag == "img" && element_count(d,d.nodes[j].parent) == 1 { break j }
+        } else { 0 }
+        if img == 0 { continue }
+        let prev = d.nodes[i].prev
+        while prev != 0 && d.nodes[prev].tag.starts_with("#") { prev = d.nodes[prev].prev }
+        if prev == 0 { continue }
+        if d.nodes[prev].tag != "img" {
+            prev = for j in descendants(d,prev) {
+                if d.nodes[j].tag == "img" && element_count(d,d.nodes[j].parent) == 1 { break j }
+            } else { 0 }
+        }
+        if prev == 0 { continue }
+        let attrs = d.nodes[prev].attrs.clone()
+        for a in attrs {
+            if a.value.is_empty() || (!one(a.key,"src srcset") && img_key(a.value).is_empty()) || attr(d.nodes[img],a.key) == a.value { continue }
+            let key = if has(d.nodes[img],a.key) { "data-old-${a.key}" } else { a.key.clone() }
+            set(mut d.nodes[img],key,a.value)?
+        }
+        let parent = d.nodes[prev].parent
+        insert(mut d,parent,img,prev)?
+        detach(mut d,prev)
+    }
+    for i in select(d,"script,noscript,style") { detach(mut d,i) }
+}
+fn lazy(mut d: Dom, i: u64) fails { Limit } {
+    let src = attr(d.nodes[i],"src")
+    if src.starts_with("data:image/svg+xml;base64,") { return }
+    if src.starts_with("data:") && src.contains(";base64,") && src.len()-(src.find(";base64,") ?? 0) < 141 {
+        let other = for a in d.nodes[i].attrs { if a.key != "src" && !img_key(a.value).is_empty() { break true } } else { false }
+        if other { remove_attr(mut d.nodes[i],"src") }
+    }
+    if (has(d.nodes[i],"src") || has(d.nodes[i],"srcset")) && !attr(d.nodes[i],"class").contains("lazy") && !(attr(d.nodes[i],"loading") == "lazy" && src.is_empty() && attr(d.nodes[i],"srcset").is_empty()) { return }
+    let attrs = d.nodes[i].attrs.clone()
+    for a in attrs {
+        if one(a.key,"src srcset alt") { continue }
+        let key = img_key(lower(a.value))
+        if key.is_empty() { continue }
+        if d.nodes[i].tag == "figure" {
+            let exists = for j in descendants(d,i) { if one(d.nodes[j].tag,"img picture") { break true } } else { false }
+            if !exists {
+                let img = add(mut d,i,Node { tag: "img" },0)?
+                set(mut d.nodes[img],key,a.value)?
+            }
+        } else { set(mut d.nodes[i],key,a.value)? }
+    }
+}
+fn video(n: Node) -> bool {
+    for a in n.attrs {
+        for domain in "dailymotion.com youtube.com youtube-nocookie.com player.vimeo.com v.qq.com archive.org upload.wikimedia.org player.twitch.tv bilibili.com live.bilibili.com".split(" ") {
+            if a.value.contains("//${domain}") || a.value.contains("//www.${domain}") { return true }
+        }
+    }
+    false
+}
+fn absolute(base: str, value: str) -> str {
+    let s = value.trim()
+    if s.is_empty() { return base.clone() }
+    let colon = s.find(":") ?? s.len()
+    if colon > 0 && colon+1 < s.len() && letter(s.byte(0)) {
+        let valid = true
+        for j in 1..colon {
+            let c = s.byte(j)
+            if !letter(c) && !digit(c) && c != '+' && c != '-' && c != '.' { valid = false; break }
+        }
+        if valid { return value.clone() }
+    }
+    if s.starts_with("//") { return "${base[..(base.find(":") ?? 0)]}:${s}" }
+    let host = origin(base)
+    if host.is_empty() { return value.clone() }
+    if s.starts_with("/") { return "${host}${s}" }
+    let page = base.split("#")[0].clone().split("?")[0].clone()
+    if s.starts_with("?") || s.starts_with("#") { return "${page}${s}" }
+    let paths: Vec<str> = []
+    let dirs = page[host.len()..].clone().split("/")
+    for j in 0..dirs.len() { if j+1 < dirs.len() && !dirs[j].is_empty() { paths.push(dirs[j].clone()) } }
+    for part in s.split("/") {
+        if part == ".." { let _ = paths.pop() ?? "" }
+        else if part != "." { paths.push(part.clone()) }
+    }
+    if paths.is_empty() { return move host }
+    "${host}/${std.text.join(paths,"/")}"
+}
+fn srcset(base: str, s: str, limit: u64) -> str fails { Limit } {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && (space(s.byte(i)) || s.byte(i) == ',') { i += 1 }
+        if i == s.len() { break }
+        let start = i
+        while i < s.len() && !space(s.byte(i)) { i += 1 }
+        let end = i
+        while end > start && s.byte(end-1) == ',' { end -= 1 }
+        if !out.is_empty() { out.push(", ") }
+        out.push(absolute(base,s[start..end].clone()))
+        if end == i {
+            let stop = s.find_from(",",i) ?? s.len()
+            let desc = s[i..stop].clone().trim()
+            if !desc.is_empty() { out.push(" "); out.push(desc) }
+            i = stop
+        }
+        if out.len() > limit { fail Limit { at: i } }
+    }
+    move out
+}
+fn fix_links(mut d: Dom, body: u64) fails { Limit } {
+    for i in descendants(d,body) {
+        let p = d.nodes[i].parent
+        if d.nodes[i].tag == "td" && d.nodes[p].tag != "tr" && p != 0 {
+            transfer(mut d,i,p,0)?
+            detach(mut d,i)
+        }
+        if d.nodes[i].tag != "a" { continue }
+        if attr(d.nodes[i],"href").starts_with("javascript:") {
+            let child = d.nodes[i].first
+            if child == 0 { detach(mut d,i) }
+            else if child == d.nodes[i].last && d.nodes[child].tag == "#text" {
+                insert(mut d,p,child,i)?
+                detach(mut d,i)
+            } else { d.nodes[i].attrs.clear(); d.nodes[i].tag = "span" }
+        } else if !has(d.nodes[i],"href") && d.nodes[i].first == 0 { detach(mut d,i) }
+    }
+}
+fn urls(mut d: Dom, body: u64, page: str, mut budget: u64) fails { Limit } {
+    let base = page.clone()
+    for i in select(d,"base[href]") { base = absolute(page,attr(d.nodes[i],"href")); break }
+    for i in descendants(d,body) {
+        let link = d.nodes[i].tag == "a"
+        if !link && !one(d.nodes[i].tag,"img picture figure video audio source") { continue }
+        for key in ["href","src","poster","srcset"] {
+            if link != (key == "href") || !has(d.nodes[i],key) { continue }
+            let value = attr(d.nodes[i],key)
+            if link && (value.starts_with("http") || (value.starts_with("#") && base == page)) { continue }
+            let url = if key == "srcset" { srcset(base,value,budget)? } else { absolute(base,value) }
+            if url.len() > budget { fail Limit { at: i } }
+            budget -= url.len()
+            if !url.is_empty() { set(mut d.nodes[i],key,url)? }
+        }
+    }
+}
