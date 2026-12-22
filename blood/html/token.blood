@@ -70,16 +70,28 @@ pub fn token(s: str, mut i: u64, raw: str, foreign: bool) -> Node fails { Limit 
     let start = i
     if i >= s.len() { return Node { tag: "#eof" } }
     if !raw.is_empty() {
-        let end = "</${raw}"
+        if raw == "#cdata" {
+            let stop = s.find_from("]]>",i) ?? s.len()
+            i = if stop == s.len() { stop } else { stop+3 }
+            return Node { tag: "#text", data: s[start..stop].clone() }
+        }
+        let rc = raw.starts_with("#rc:")
+        let end = if rc { "</${raw[4..]}" } else { "</${raw}" }
+        let escaped = false
+        let double = false
         while i < s.len() {
-            i = s.find_from("<", i) ?? s.len()
-            if i == s.len() { break }
-            if raw != "plaintext" && i+end.len() < s.len() && delim(s.byte(i+end.len())) && s.is_char_boundary(i+end.len()) && lower(s[i..i+end.len()]) == end { break }
+            if raw == "script" {
+                if s.byte(i) == 45 && s[i..].starts_with("-->") { escaped = false; double = false }
+                if s.byte(i) == 60 && s[i..].starts_with("<!--") { escaped = true }
+                if escaped && s.byte(i) == 60 && i+7 < s.len() && delim(s.byte(i+7)) && s.is_char_boundary(i+7) && lower(s[i..i+7]) == "<script" { double = true }
+            }
+            if s.byte(i) != 60 { i += 1; continue }
+            if raw != "plaintext" && i+end.len() < s.len() && delim(s.byte(i+end.len())) && s.is_char_boundary(i+end.len()) && lower(s[i..i+end.len()]) == end { if !double { break }; double = false }
             i += 1
         }
         if i > start {
             let t = s[start..i].clone().replace("\0", "�")
-            return Node { tag: "#text", data: if one(raw,"title textarea") { decode(t,false) } else { move t } }
+            return Node { tag: "#text", data: if rc || one(raw,"title textarea") { decode(t,false) } else { move t } }
         }
     }
     if s.byte(i) != '<' {
@@ -97,6 +109,11 @@ pub fn token(s: str, mut i: u64, raw: str, foreign: bool) -> Node fails { Limit 
             if s[i..].starts_with("->") { i += 2; return Node { tag: "#comment" } }
             while i < s.len() && (s.byte(i) != 45 || (!s[i..].starts_with("-->") && !s[i..].starts_with("--!>"))) { i += 1 }
             let b = i
+            if b == s.len() {
+                if s[a..].ends_with("--!") { b -= 3 }
+                else if s[a..].ends_with("--") { b -= 2 }
+                else if s[a..].ends_with("-") { b -= 1 }
+            }
             if i < s.len() { i += if byte(s,i+2) == '!' { 4 } else { 3 } }
             return Node { tag: "#comment", data: s[a..b].clone().replace("\0","�") }
         }
@@ -117,8 +134,7 @@ pub fn token(s: str, mut i: u64, raw: str, foreign: bool) -> Node fails { Limit 
             let b = i
             if i < s.len() { i += 1 }
             if !close && byte(s,a-1) == '!' && b-a >= 7 && s.is_char_boundary(a+7) && lower(s[a..a+7]) == "doctype" {
-                let name = tidy(lower(s[a+7..b])).split(" ")
-                return Node { tag: "#doctype", data: name.get(0) ?? "" }
+                return doctype(s[a+7..b],b < s.len())?
             }
             return Node { tag: "#comment", data: s[a..b].clone().replace("\0","�") }
         }
@@ -161,4 +177,35 @@ pub fn token(s: str, mut i: u64, raw: str, foreign: bool) -> Node fails { Limit 
         if !has(n,key) { set(mut n,key,value)? }
     }
     Node { tag: "#eof" }
+}
+// The tokenizer preserves missing versus empty identifiers. closed records
+// force-quirks for doctypes, self-closing for start tags.
+fn doctype(s: str, terminated: bool) -> Node fails { Limit } {
+    let i: u64 = 0
+    skip(s,mut i)
+    let a = i
+    while i < s.len() && !space(s.byte(i)) { i += 1 }
+    let n = Node { tag: "#doctype", data: lower(s[a..i]).replace("\0","�"), closed: !terminated || i == a }
+    skip(s,mut i)
+    if i == s.len() { return move n }
+    if i+6 > s.len() || !s.is_char_boundary(i+6) { n.closed = true; return move n }
+    let kind = lower(s[i..i+6])
+    if kind != "system" && kind != "public" { n.closed = true; return move n }
+    i += 6
+    for key in ["public","system"] {
+        if key == "public" && kind == "system" { continue }
+        skip(s,mut i)
+        let q = byte(s,i)
+        if q != 34 && q != 39 { n.closed = true; break }
+        i += 1
+        let start = i
+        while i < s.len() && s.byte(i) != q { i += 1 }
+        set(mut n,key,s[start..i].clone().replace("\0","�"))?
+        if i == s.len() { n.closed = true; break }
+        i += 1
+        skip(s,mut i)
+        if i == s.len() { break }
+        if key == "system" { n.closed = false }
+    }
+    move n
 }

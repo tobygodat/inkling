@@ -1,0 +1,243 @@
+namespace html
+
+fn first_text(d: Dom, css: str) -> str {
+    for i in select(d,css) { return tidy(text(d,i)) }
+    ""
+}
+fn meta(d: Dom, tags: Vec<u64>, names: str) -> str {
+    for name in names.split(" ") {
+        for i in tags {
+            let key = attr(d.nodes[i],if has(d.nodes[i],"property") { "property" } else { "name" })
+            if lower(key).replace(".",":") == name {
+                let content = tidy(attr(d.nodes[i],"content"))
+                if !content.is_empty() { return move content }
+            }
+        }
+    }
+    ""
+}
+fn metadata(mut a: Article, base: str) {
+    let tags = select(a.dom,"meta[content]")
+    a.title = meta(a.dom,tags,"citation_title")
+    if a.title.is_empty() { a.title = first_text(a.dom,"h1.LWTagPage-title") }
+    if a.title.is_empty() { a.title = meta(a.dom,tags,"dc:title dcterms:title og:title weibo:article:title weibo:webpage:title title twitter:title parsely-title") }
+    if a.title.is_empty() {
+        a.title = first_text(a.dom,"title")
+        let headings = select(a.dom,"h1")
+        if !a.title.is_empty() && a.title.len() < 15 && headings.len() == 1 && first_text(a.dom,"h1").split(" ").len() > 4 { a.title = tidy(text(a.dom,headings[0])) }
+        for sep in " | , — , - , » ".split(",") {
+            let words = a.title.split(sep)
+            if words.len() > 1 && words[0].split(" ").len() >= 4 { a.title = words[0].clone(); break }
+        }
+    }
+    if a.title.is_empty() { a.title = origin(base).split("://")[1].clone() }
+    a.site = meta(a.dom,tags,"og:site_name")
+    a.published = meta(a.dom,tags,"article:published_time dcterms:available dcterms:created dcterms:issued parsely-pub-date weibo:article:create_at")
+    a.excerpt = meta(a.dom,tags,"dc:description dcterms:description og:description weibo:article:description weibo:webpage:description description twitter:description")
+    let authors: Vec<str> = []
+    for i in select(a.dom,"meta[name=citation_author]") {
+        let author = tidy(attr(a.dom.nodes[i],"content"))
+        if !author.is_empty() { authors.push(move author) }
+    }
+    a.byline = std.text.join(authors,", ")
+    if a.byline.is_empty() {
+        a.byline = meta(a.dom,tags,"dc:creator dcterms:creator author parsely-author")
+        if a.byline.is_empty() { a.byline = first_text(a.dom,"[rel=author],.byline,.author,[itemprop=author]") }
+        if a.byline.starts_with("By ") || a.byline.starts_with("by ") || a.byline.starts_with("BY ") { a.byline = a.byline[3..].clone().trim() }
+    }
+}
+fn weight(n: Node) -> f64 {
+    let score: f64 = if n.tag == "div" { 5.0 } else if one(n.tag,"pre td blockquote") { 3.0 } else if one(n.tag,"address ol ul dl dd dt li form") { -3.0 } else { 0.0 }
+    for key in ["class","id"] {
+        let name = lower(attr(n,key))
+        for pattern in "article body content entry main page post story text".split(" ") {
+            if name.contains(pattern) { score += 25.0; break }
+        }
+        for pattern in "hidden banner comment footer header menu related share sidebar sponsor".split(" ") {
+            if name.contains(pattern) { score -= 25.0; break }
+        }
+    }
+    score
+}
+fn candidate_root(d: Dom, body: u64) -> u64 {
+    let scores: Vec<f64> = []
+    for _ in d.nodes { scores.push(0.0) }
+    let candidates: Vec<u64> = []
+    for i in descendants(d,body) {
+        if !one(d.nodes[i].tag,"p pre td blockquote h2 h3 h4 h5 h6") { continue }
+        let s = text(d,i)
+        let len: u64 = 0
+        let points: f64 = 2.0
+        for c in s.chars() { len += 1; if c == 44 || c == 65292 || c == 12289 { points += 1.0 } }
+        if len < 25 { continue }
+        points += std.num.min(len/100,3).to_f64()
+        let p = d.nodes[i].parent
+        for divisor in [1.0f64,2.0,6.0,9.0,12.0] {
+            if p == 0 { break }
+            if scores[p] == 0.0 { candidates.push(p) }
+            scores[p] += points/divisor
+            p = d.nodes[p].parent
+        }
+    }
+    let best = body
+    let high: f64 = 0.0
+    for i in candidates {
+        let size = text(d,i).len()
+        let linked: u64 = 0
+        for j in descendants(d,i) { if d.nodes[j].tag == "a" { linked += text(d,j).len() } }
+        let score = (scores[i]+weight(d.nodes[i]))*(1.0-linked.to_f64()/std.num.max(size,1).to_f64())
+        if score > high { best = i; high = score }
+    }
+    while best != body {
+        let p = d.nodes[best].parent
+        if p == body || p == 0 { break }
+        let siblings: u64 = 0
+        let j = d.nodes[p].first
+        while j != 0 {
+            if !d.nodes[j].tag.starts_with("#") { siblings += 1 }
+            j = d.nodes[j].next
+        }
+        if siblings > 1 { break }
+        best = p
+    }
+    best
+}
+fn strip(mut d: Dom, body: u64, title: str, base: str, mut budget: u64) fails { Limit } {
+    let ids = descendants(d,body)
+    for i in ids {
+        let t = d.nodes[i].tag.clone()
+        if t == "#text" { continue }
+        let style = lower(attr(d.nodes[i],"style")).replace(" ","")
+        if one(t,"#comment script style noscript template iframe form input button select textarea footer link object embed") || has(d.nodes[i],"hidden") || attr(d.nodes[i],"aria-hidden") == "true" || style.contains("display:none") || style.contains("visibility:hidden") || matches(d,i,".comments,.newsletter-signup,.byline,.sidebar,[role=navigation]") {
+            detach(mut d,i)
+            continue
+        }
+        if one(t,"h1 h2") && tidy(text(d,i)) == title { detach(mut d,i); continue }
+        if t == "h1" { d.nodes[i].tag = "h2" }
+        if t == "font" { d.nodes[i].tag = "span" }
+        for key in ["href","src","poster"] {
+            if has(d.nodes[i],key) { rewrite(mut d,i,key,base,mut budget)? }
+        }
+    }
+    let j = ids.len()
+    while j > 0 {
+        j -= 1
+        let i = ids[j]
+        if one(d.nodes[i].tag,"div p section h1 h2 h3 h4 h5 h6") && text(d,i).trim().is_empty() {
+            let media = for k in descendants(d,i) { if one(d.nodes[k].tag,"img video audio svg") { break true } } else { false }
+            if !media { detach(mut d,i) }
+        }
+    }
+}
+fn clean_attrs(mut n: Node) {
+    let old = std.mem.take(mut n.attrs)
+    for a in move old {
+        if a.key == "class" {
+            let keep: Vec<str> = []
+            for c in tidy(a.value).split(" ") {
+                if one(c,"footnote footnotes endnote noteref fnanchor footnote-ref footnoteref footnote-link") { keep.push(c.clone()) }
+            }
+            if !keep.is_empty() { n.attrs.push(Attr { key: "class", value: std.text.join(keep," ") }) }
+        } else if !one(a.key,"align background bgcolor border cellpadding cellspacing frame hspace rules style valign vspace") && !a.key.starts_with("on") { n.attrs.push(move a) }
+    }
+}
+/// Walk root's children for Markdown. Prepend title as a separate heading.
+/// Content remains untrusted and is never meant for a browser or script engine.
+pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails { std.sys.IoError, Limit } {
+    if url.len() > 8192 || origin(url).is_empty() { fail Limit { at: 0 } }
+    let base = url.split("#")[0].clone()
+    let d = parse(input)?
+    let images = head_images(d,base)
+    stream(mut d)?
+    let body = select(d,"body").get(0) ?? 0
+    if body == 0 { fail Limit { at: 0 } }
+    let budget: u64 = 8388608
+    let notes = collect_notes(mut d,base,mut budget)?
+    let marked = select(d,".instapaper_body,.LWTagPage-wikiSection .ContentStyles-tagBody")
+    let a = Article { dom: move d, images: move images, root: body }
+    metadata(mut a,base)
+    d = std.mem.replace(mut a.dom,Dom {})
+    if marked.len() == 1 {
+        clear_children(mut d,body)
+        insert(mut d,body,marked[0],0)?
+    }
+    strip(mut d,body,a.title,base,mut budget)?
+    simplify(mut d,body)?
+    let best = candidate_root(d,body)
+    if best != body {
+        clear_children(mut d,body)
+        insert(mut d,body,best,0)?
+    }
+    if best != body && one(d.nodes[best].tag,"aside blockquote main section") { d.nodes[best].tag = "div" }
+    if text(d,body).trim().is_empty() { fail Limit { at: body } }
+    let wrapper = add(mut d,0,Node { tag: "div" },0)?
+    set(mut d.nodes[wrapper],"id","readability-page-1")?
+    set(mut d.nodes[wrapper],"class","page")?
+    transfer(mut d,body,wrapper,0)?
+    insert(mut d,body,wrapper,0)?
+    let visible: Vec<bool> = []
+    for _ in notes { visible.push(false) }
+    let need_excerpt = a.excerpt.is_empty()
+    for i in descendants(d,wrapper) {
+        clean_attrs(mut d.nodes[i])
+        if need_excerpt && d.nodes[i].tag == "p" { a.excerpt = tidy(text(d,i)); need_excerpt = false }
+        let href = attr(d.nodes[i],"href")
+        if href.starts_with("#inkling-note-") {
+            let num = std.num.parse_u64(href[14..]) ?? 0
+            if num > 0 && num <= notes.len() { visible[num-1] = true }
+        }
+    }
+    for j in 0..notes.len() {
+        if !visible[j] { continue }
+        let i = notes[j]
+        set(mut d.nodes[i],"class","footnote")?
+        set(mut d.nodes[i],"id","inkling-note-${j+1}")?
+        insert(mut d,body,i,0)?
+    }
+    a.dom = move d
+    move a
+}
+fn only_element(d: Dom, parent: u64) -> u64 {
+    let found: u64 = 0
+    let j = d.nodes[parent].first
+    while j != 0 {
+        if !d.nodes[j].tag.starts_with("#") {
+            if found != 0 { return 0 }
+            found = j
+        } else if d.nodes[j].tag == "#text" && !d.nodes[j].data.trim().is_empty() { return 0 }
+        j = d.nodes[j].next
+    }
+    found
+}
+fn simplify(mut d: Dom, root: u64) fails { Limit } {
+    let nodes = descendants(d,root)
+    for i in nodes {
+        if !one(d.nodes[i].tag,"div section") { continue }
+        let only = only_element(d,i)
+        let p = d.nodes[i].parent
+        if p == 0 { continue }
+        if only != 0 && one(d.nodes[only].tag,"div section") {
+            let attrs = std.mem.take(mut d.nodes[i].attrs)
+            for a in attrs { set(mut d.nodes[only],a.key,a.value)? }
+            insert(mut d,p,only,i)?
+            detach(mut d,i)
+        } else if d.nodes[i].tag == "div" {
+            if only != 0 && d.nodes[only].tag == "p" {
+                let size = text(d,only).len()
+                let linked: u64 = 0
+                for c in descendants(d,only) { if d.nodes[c].tag == "a" { linked += text(d,c).len() } }
+                if linked*4 < size || size == 0 { insert(mut d,p,only,i)?; detach(mut d,i) }
+            } else {
+                let blocks = for c in descendants(d,i) {
+                    if one(d.nodes[c].tag,"blockquote dl div img ol p pre table ul") { break true }
+                } else { false }
+                if !blocks { d.nodes[i].tag = "p" }
+                if only != 0 && d.nodes[only].tag == "img" {
+                    let para = add(mut d,p,Node { tag: "p" },i)?
+                    insert(mut d,para,only,0)?
+                    detach(mut d,i)
+                }
+            }
+        }
+    }
+}

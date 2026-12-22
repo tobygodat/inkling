@@ -92,6 +92,10 @@ fn close_tag(mut d: Dom, mut stack: Vec<u64>, mut pending: Vec<u64>, t: str, mut
     if one(t,"td th template caption") { pending.clear() }
 }
 pub fn parse(input: str) -> Dom fails { Limit } {
+    fragment(input,"")?
+}
+/// Nonempty context uses a synthetic html root. Its children are the fragment.
+pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
     if input.len() > 8388608 { fail Limit { at: input.len() } }
     let s = input.replace("\r\n","\n").replace("\r","\n")
     let d = Dom {}
@@ -102,6 +106,11 @@ pub fn parse(input: str) -> Dom fails { Limit } {
     let raw = ""
     let mode: u64 = 0
     let i: u64 = 0
+    if !context.is_empty() {
+        implied(mut d,mut stack,"html")?
+        mode = 3
+        if one(context,"title style script textarea xmp iframe noembed noframes plaintext noscript") { raw = context.clone() }
+    }
     let newline = false
     loop {
         let current = top(stack)
@@ -152,6 +161,7 @@ pub fn parse(input: str) -> Dom fails { Limit } {
             if stack.len() >= 2 && d.nodes[stack[1]].tag == "body" { merge_attrs(mut d,stack[1],n)? }
             continue
         }
+        if n.tag == "/foreignobject" { n.tag = "/foreignObject" }
         if n.tag == "/br" { n.tag = "br" }
         if n.tag.starts_with("/") {
             close_tag(mut d,mut stack,mut pending,n.tag[1..],mut budget)?
@@ -188,7 +198,7 @@ pub fn parse(input: str) -> Dom fails { Limit } {
                 _ => "",
             }
             if !group.is_empty() {
-                let j = in_stack(d,stack,group,if n.tag == "li" { "ol ul table" } else { "table template" })
+                let j = in_stack(d,stack,group,if n.tag == "li" { "ol ul table" } else if group == "dd dt" { "dl table" } else { "table template" })
                 if j > 0 {
                     let old = d.nodes[stack[j]].tag.clone()
                     close_tag(mut d,mut stack,mut pending,old,mut budget)?
@@ -197,7 +207,7 @@ pub fn parse(input: str) -> Dom fails { Limit } {
             let headings = "h1 h2 h3 h4 h5 h6"
             if one(n.tag,headings) && one(d.nodes[top(stack)].tag,headings) { let _ = stack.pop() ?? 0 }
             if one(n.tag,"td th tr tbody thead tfoot col colgroup caption") {
-                if in_stack(d,stack,"table template","") == 0 { continue }
+                if !one(context,"table tbody thead tfoot tr colgroup template") && in_stack(d,stack,"table template","") == 0 { continue }
                 if one(n.tag,"tr td th") && d.nodes[top(stack)].tag == "table" { implied(mut d,mut stack,"tbody")? }
                 if one(n.tag,"td th") && one(d.nodes[top(stack)].tag,"tbody tfoot thead") { implied(mut d,mut stack,"tr")? }
                 if n.tag == "col" && d.nodes[top(stack)].tag == "table" { implied(mut d,mut stack,"colgroup")? }

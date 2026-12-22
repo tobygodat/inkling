@@ -21,7 +21,7 @@ fn main() {
  let author = {}
  let mut body=article.content.to_string();
  notes::append(&mut body, notes);
- Some(serde_json::json!([title,author.unwrap_or_default(),article.site_name.unwrap_or_default(),article.published_time.unwrap_or_default(),article.excerpt.unwrap_or_default(),body,head.leads,head.icons]))
+ Some(serde_json::json!([title,author.unwrap_or_default(),article.site_name.as_deref().and_then(tidy).unwrap_or_default(),article.published_time.as_deref().and_then(tidy).unwrap_or_default(),article.excerpt.as_deref().and_then(tidy).unwrap_or_default(),body,head.leads,head.icons]))
  }}
  "#,fs::canonicalize("../../../books/src/article/notes.rs").unwrap().display(),
  part("fn place_streamed_pieces","/// Separate from numbered"),part("fn in_page","fn tidy"),part("fn byline","#[cfg(test)]"),part("let classes = ","let mut readability"),part("let title = ","// The article's title"),part("let author = ","let book = "));
