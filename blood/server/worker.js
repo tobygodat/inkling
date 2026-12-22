@@ -11,24 +11,24 @@ const hex = bytes => [...new Uint8Array(bytes)].map(b=>b.toString(16).padStart(2
 export const sha256Hex = async text => hex(await digest(text))
 const decode = token => JSON.parse(atob(token.split(".")[1].replaceAll("-","+").replaceAll("_","/")))
 
+function firstValues(entries) {
+  const out=Object.create(null)
+  for(const [key,value] of entries) if(!(key in out)) out[key]=value
+  return out
+}
+
 let cached
 function servers(env) {
   const url = env.PUBLIC_URL
   if(cached?.url===url) return cached
-  const resources = {mcp:url+"/mcp",sync:url+"/v1"}
-  const auth = new OAuthAuthorizationServer({
-    issuer:url,resources:Object.values(resources),defaultResource:resources.mcp,
-    scopesSupported:["library:read","draft:read","sync","offline_access"],
-    clientRegistrationEndpoint:"/oauth/register",clientIdMetadataDocumentEnabled:true,
-    allowPrivateUseRedirectUris:true,refreshTokenIdleTTL:60*24*60*60
-  })
-  const resource = (kind,resource_name,scope) => new OAuthResourceServer({
-    resourceMetadata:{resource:resources[kind],authorization_servers:[url],resource_name},
-    requiredScopes:[scope],
+  const [,options]=transition(wasm,{kind:"config",origin:url})
+  const auth = new OAuthAuthorizationServer(options.auth)
+  const resource = kind => new OAuthResourceServer({
+    ...options[kind],
     validateToken:e=>(r,t)=>auth.validateToken(r,t,e),
     handler:{fetch:(req,e,ctx)=>dispatch(kind,e,req,ctx)}
   })
-  cached={url,auth,mcp:resource("mcp","Inkling","library:read"),sync:resource("sync","Inkling sync","sync")}
+  cached={url,auth,mcp:resource("mcp"),sync:resource("sync")}
   return cached
 }
 export function checkIdToken(config,token,nonce,now=Math.floor(Date.now()/1000)) {
@@ -40,10 +40,11 @@ export const authorizeUrl = (env,uri,state,verifier,nonce) => dispatch("google",
 const statement = (env,[text,args]) => args.length ? env.DB.prepare(text).bind(...args) : env.DB.prepare(text)
 async function dispatch(kind,env,req,ctx,extra={}) {
   const url = req && new URL(req.url)
-  const state={kind,path:url?.pathname,method:req?.method,query:url && Object.fromEntries(url.searchParams),
+  const {message,...fields}=extra
+  const state={kind,path:url?.pathname,method:req?.method,query:url && firstValues(url.searchParams),
     origin:env.PUBLIC_URL,owner:env.OWNER_EMAIL,client:env.GOOGLE_CLIENT_ID,secret:env.GOOGLE_CLIENT_SECRET,
     scope:ctx?.auth?.scope,now:Date.now(),iso:new Date().toISOString(),jitter:Math.floor(Math.random()*1000),length:Number(req?.headers.get("content-length")),
-    authorization:req?.headers.get("authorization"),hasBody:!!req?.body,type:req?.headers.get("content-type"),...extra}
+    authorization:req?.headers.get("authorization"),hasBody:!!req?.body,type:req?.headers.get("content-type"),...fields}
   let headers=new Headers(), approved, resumed, buffer, stream
   const api=()=>servers(env).auth.getOAuthApi(env)
   async function host(op,data) {
@@ -53,7 +54,7 @@ async function dispatch(kind,env,req,ctx,extra={}) {
         if(Array.isArray(value)) throw Error("Parser unavailable")
         return value
       }
-      case "reject": return extra.message.setReject(data)
+      case "reject": return message.setReject(data)
       case "purge": return ctx.waitUntil(servers(env).auth.purgeExpiredData(env))
       case "schedule": for(const task of data) ctx.waitUntil(dispatch(task,env)); return
       case "hash": return sha256Hex(data)
@@ -117,9 +118,10 @@ async function dispatch(kind,env,req,ctx,extra={}) {
         return new TextDecoder().decode(await crypto.subtle.decrypt({name:"AES-GCM",iv:bytes(data[0])},key,bytes(data[1])))
       }
       case "headers": for(const [k,v] of Object.entries(data)) headers.set(k,v); return
+      case "error": throw Error(data)
       case "equal": {
         const [name,given]=data
-        if(!given || !env[name]) return false
+        if(!env[name]) return false
         return crypto.subtle.timingSafeEqual(...await Promise.all([given,env[name]].map(digest)))
       }
       case "random": return hex(crypto.getRandomValues(new Uint8Array(data)))
@@ -157,7 +159,7 @@ async function dispatch(kind,env,req,ctx,extra={}) {
       }
       case "form": {
         const form=await req.formData()
-        return {...Object.fromEntries(form),scope:form.getAll("scope")}
+        return {...firstValues(form),scope:form.getAll("scope")}
       }
       case "deny": headers=(await api().denyConsent(req,data)).headers; return
       case "approve": approved=await api().approveConsent(req,data[0],{scope:data[1]}); return approved.request.scope
@@ -179,7 +181,7 @@ async function dispatch(kind,env,req,ctx,extra={}) {
         return res.json()
       }
       case "decode": return decode(data)
-      case "denied": headers.set("location",authorizationErrorRedirect(resumed.request,"access_denied")); return new Response(null,{status:302,headers})
+      case "denied": return authorizationErrorRedirect(resumed.request,data)
       case "complete": return (await api().completeAuthorization({...data,request:resumed.request,scope:resumed.request.scope})).redirectTo
       case "json": return req.json().catch(()=>undefined)
       case "sql": return statement(env,data).all()
@@ -207,11 +209,11 @@ async function dispatch(kind,env,req,ctx,extra={}) {
 export default {
   async scheduled(controller,env,ctx) { await dispatch("cron",env,null,ctx,{cron:controller.cron}) },
   async email(message,env,ctx) {
-    ctx.waitUntil(dispatch("mail",env,null,ctx,{message,to:message.to,size:message.rawSize,messageId:message.headers.get("message-id"),configured:env.NEWSLETTER_ADDRESS??"read@tobygodat.com"}))
+    ctx.waitUntil(dispatch("mail",env,null,ctx,{message,to:message.to,size:message.rawSize,messageId:message.headers.get("message-id"),configured:env.NEWSLETTER_ADDRESS,from:message.from}))
   },
   async fetch(req,env,ctx) {
     try { return await dispatch("request",env,req,ctx) }
-    catch(e) { console.error(e); return dispatch("error",env) }
+    catch(e) { console.error(e); return dispatch("error",env,null,null,{failedPath:new URL(req.url).pathname}) }
   }
 }
 export const pushHighlightsToReadwise=(env,token)=>dispatch("push",env,null,null,{token})

@@ -38,7 +38,8 @@ fn authorize(r: std.json.Value,p: str,method: str,phase: str) -> str {
     if p == "/google/callback" {
         if phase == "" { return cmd("finish","transaction","null") }
         let data = g(r,"transaction")
-        if s(query,"error") != "" || s(query,"code") == "" { return end("denied","null") }
+        if phase=="redirect" { return answer(302,"null","\"location\":${field(r,"redirect")}") }
+        if s(query,"error") != "" || s(query,"code") == "" { return cmd("denied","redirect",q("access_denied")) }
         if phase == "transaction" {
             return cmd("postForm","token","[\"https://oauth2.googleapis.com/token\",{\"client_id\":${field(r,"client")},\"client_secret\":${field(r,"secret")},\"code\":${field(query,"code")},\"code_verifier\":${field(data,"verifier")},\"grant_type\":\"authorization_code\",\"redirect_uri\":${q(callback)}}]")
         }
@@ -47,7 +48,7 @@ fn authorize(r: std.json.Value,p: str,method: str,phase: str) -> str {
         let email = claims(r,g(r,"payload"),s(data,"nonce"))
         if email == "" { return refuse(500,"Something went wrong on the server.") }
         if s(r,"owner") == "" { return page(403,"One more step","<p>Signing in works. To make this Google account the only one that can sign in, set the Worker\nsecret <code>OWNER_EMAIL</code> to:</p><p><code>${escape(email)}</code></p><p>Then sign in again.</p>") }
-        if email != std.text.lower(s(r,"owner").trim()) { return end("denied","null") }
+        if email != std.text.lower(s(r,"owner").trim()) { return cmd("denied","redirect",q("access_denied")) }
         if phase == "payload" { return cmd("complete","redirect","{\"userId\":\"owner\",\"metadata\":{},\"props\":{\"sub\":${q(email)}}}") }
         return answer(302,"null","\"location\":${field(r,"redirect")}")
     }
@@ -85,3 +86,14 @@ fn authorize(r: std.json.Value,p: str,method: str,phase: str) -> str {
     answer(302,"null","\"location\":${field(r,"url")}")
 }
 
+
+// Provider configuration belongs to the same scope policy as the consent form.
+fn oauth_config(origin: str) -> str {
+    let mcp_url = q("$origin/mcp")
+    let sync_url = q("$origin/v1")
+    let issuer = q(origin)
+    let auth = "{\"issuer\":$issuer,\"resources\":[$mcp_url,$sync_url],\"defaultResource\":$mcp_url,\"scopesSupported\":[\"library:read\",\"draft:read\",\"sync\",\"offline_access\"],\"clientRegistrationEndpoint\":\"/oauth/register\",\"clientIdMetadataDocumentEnabled\":true,\"allowPrivateUseRedirectUris\":true,\"refreshTokenIdleTTL\":5184000}"
+    let agent = "{\"resourceMetadata\":{\"resource\":$mcp_url,\"authorization_servers\":[$issuer],\"resource_name\":\"Inkling\"},\"requiredScopes\":[\"library:read\"]}"
+    let device = "{\"resourceMetadata\":{\"resource\":$sync_url,\"authorization_servers\":[$issuer],\"resource_name\":\"Inkling sync\"},\"requiredScopes\":[\"sync\"]}"
+    result("{\"auth\":$auth,\"mcp\":$agent,\"sync\":$device}")
+}

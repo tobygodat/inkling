@@ -56,3 +56,55 @@ it("discards a disconnected request while a binding is pending",async()=>{
   resolve(body("late"))
   expect(commands).toEqual(["json"])
 })
+
+it("keeps the daily KV purge separate from both half-hour polls",()=>{
+  expect(transition(wasm,{kind:"cron",cron:"17 9 * * *"})).toEqual(["purge","",null])
+  expect(transition(wasm,{kind:"cron",cron:"*/30 * * * *"})).toEqual(["schedule","",["poll","feeds"]])
+})
+
+it("stages parsed mail and skips duplicate envelopes before reading MIME",async()=>{
+  let existing=false
+  const ops=[]
+  const request={kind:"mail",to:"read+notes@tobygodat.com",size:100,now:100,messageId:"<first>"}
+  const host=(op,data)=>{
+    ops.push(op)
+    if(op==="hash") return data.startsWith("newsletter:")?"b".repeat(64):"a".repeat(64)
+    if(op==="parse") return {senderName:"Sender",subject:"A & B",text:"first\n\nsecond",published:"2026-12-01T00:00:00Z"}
+    if(op==="store") {
+      expect(data[0]).toEqual("incoming/"+"b".repeat(64))
+      expect(data[1]).toContain("<p>first</p>\n<p>second</p>")
+      expect(data[1]).toContain("<title>A &amp; B</title>")
+      return
+    }
+    if(op==="sql") {
+      if(data[0].startsWith("SELECT")) return {results:existing?[{state:"waiting"}]:[]}
+      expect(data[1][6]).toBe("newsletter:"+"a".repeat(64))
+      existing=true
+      return {results:[]}
+    }
+    throw Error(op)
+  }
+  await run(wasm,request,host)
+  expect(ops).toContain("store")
+  ops.length=0
+  await run(wasm,request,host)
+  expect(ops).toEqual(["hash","sql"])
+})
+
+it("rejects private redirects before the second fetch",async()=>{
+  const seen=[]
+  const host=(op,data)=>{
+    if(op==="url") {
+      const {href,protocol,hostname}=new URL(...data)
+      return {href,protocol,hostname}
+    }
+    if(op==="fetch") {
+      seen.push(data[0])
+      return {status:302,headers:{location:"http://0x7f000001/admin"}}
+    }
+    if(op!=="cancel") throw Error(op)
+  }
+  const result=await run(wasm,{kind:"public",raw:"https://example.com",accept:"text/html"},host)
+  expect(result.code).toBe(400)
+  expect(seen).toEqual(["https://example.com/"])
+})
