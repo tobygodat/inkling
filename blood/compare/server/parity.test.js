@@ -38,3 +38,50 @@ it("compares URL, verified identity and mail policy against TypeScript",()=>{
   console.log({cases,mismatches:errors.length})
   expect(errors).toEqual([])
 })
+
+import {serveSync} from "../../../server/src/sync"
+import {Refused} from "../../../server/src/http"
+import {run} from "../../server/runtime.js"
+
+it("compares device validation, conflicts and writes against TypeScript",async()=>{
+  const cases=[]
+  const id="ab".repeat(32)
+  for(let i=0;i<80;i++) {
+    const valid={device:"phone",text:"Draft "+i,base:i%3,saved_at:i}
+    const wrong=[-1,1.5,Number.MAX_SAFE_INTEGER+1,null,"",{},false][i%7]
+    cases.push(["/v1/documents/"+(i%9===0?"..%2Fx":"draft"),{...valid,...(i%4?{}:{base:wrong})}])
+    cases.push(["/v1/books/"+id+"/position",{chapter:i,fraction:i%3===0?wrong:0.2,at:i}])
+    cases.push(["/v1/books/"+id+"/chapters/0",{title:"Chapter",text:i%2?wrong:"First page"}])
+  }
+  const errors=[]
+  for(const [path,body] of cases) {
+    const row={id:"draft",text:"Prior",saved_at:2,device:"mac",version:3,deleted:1}
+    const calls=[]
+    const query=(sql,args)=>{
+      calls.push(args)
+      if(sql.startsWith("SELECT")) return row
+      if(sql.startsWith("INSERT INTO documents")) return {version:1}
+      if(sql.startsWith("UPDATE documents")) return null
+      return {meta:{changes:1}}
+    }
+    const DB={prepare:sql=>({bind:(...args)=>({first:()=>query(sql,args),run:()=>query(sql,args)})})}
+    const req=new Request("http://localhost"+path,{method:"PUT",body:JSON.stringify(body)})
+    const original=await serveSync(req,{DB},{auth:{scope:["sync"]}}).catch(e=>{
+      if(e instanceof Refused) return Response.json({error:e.message},{status:e.status})
+      throw e
+    })
+    const expected=[original.status,await original.text()]
+    const actual=await run(wasm,{kind:"sync",scope:["sync"],method:"PUT",path},(op,data)=>{
+      if(op==="json") return body
+      if(op==="sql"){
+        const v=query(...data)
+        return v?.meta?v:{results:v?[v]:[]}
+      }
+      if(op==="response") return data.slice(0,2)
+      throw Error(op)
+    })
+    if(JSON.stringify(expected)!==JSON.stringify(actual)) errors.push([path,body,expected,actual])
+  }
+  console.log({cases:cases.length,mismatches:errors.length})
+  expect(errors.slice(0,3)).toEqual([])
+})

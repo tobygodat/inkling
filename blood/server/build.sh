@@ -14,6 +14,7 @@ if [ -f "$feeds/xml.blood" ]; then
   cp "$feeds"/*.blood "$tmp/feeds/"
   cp server/*.blood "$tmp/server/"
   cp server/feed-adapter.in "$tmp/server/adapter.blood"
+  if [ -f "$feeds/mime.blood" ]; then cat server/mail-adapter.in >> "$tmp/server/adapter.blood"; fi
   echo 'Workspace { members: ["server","feeds"] }' > "$tmp/workspace.blood"
   sed -i '' 's/ffi: Ffi/deps: [Dep { name: "feeds" }], ffi: Ffi/' "$tmp/server/package.blood"
   cd "$tmp"

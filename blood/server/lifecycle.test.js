@@ -69,7 +69,7 @@ it("stages parsed mail and skips duplicate envelopes before reading MIME",async(
   const host=(op,data)=>{
     ops.push(op)
     if(op==="hash") return data.startsWith("newsletter:")?"b".repeat(64):"a".repeat(64)
-    if(op==="parse") return {senderName:"Sender",subject:"A & B",text:"first\n\nsecond",published:"2026-12-01T00:00:00Z"}
+    if(op==="mime") return {from:{name:"Sender"},subject:"A & B",text:"first\n\nsecond",published:"2026-12-01T00:00:00Z"}
     if(op==="store") {
       expect(data[0]).toEqual("incoming/"+"b".repeat(64))
       expect(data[1]).toContain("<p>first</p>\n<p>second</p>")
@@ -107,4 +107,12 @@ it("rejects private redirects before the second fetch",async()=>{
   const result=await run(wasm,{kind:"public",raw:"https://example.com",accept:"text/html"},host)
   expect(result.code).toBe(400)
   expect(seen).toEqual(["https://example.com/"])
+})
+
+it("only validates IDs after matching a sync route",()=>{
+  for(const path of ["/v1/books/bad/unknown","/v1/books/bad","/v1/incoming/bad","/v1/books/bad/images/"]) {
+    const [op,,[status]]=transition(wasm,{...request("x"),method:"GET",path})
+    expect(op).toBe("response")
+    expect(status).toBe(404)
+  }
 })

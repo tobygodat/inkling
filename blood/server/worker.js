@@ -1,5 +1,5 @@
 import wasm from "./worker.wasm"
-import {run, transition} from "./runtime.js"
+import {run, transition, invokeWasm} from "./runtime.js"
 import {OAuthAuthorizationServer, OAuthResourceServer, insufficientScope, authorizationErrorRedirect, AuthorizationError, CimdFetchError} from "@cloudflare/workers-oauth-provider"
 
 const encoder = new TextEncoder()
@@ -49,6 +49,7 @@ async function dispatch(kind,env,req,ctx,extra={}) {
   const api=()=>servers(env).auth.getOAuthApi(env)
   async function host(op,data) {
     switch(op) {
+      case "mime": return invokeWasm(wasm,"ink_mail",new Uint8Array(await new Response(message.raw).arrayBuffer()))
       case "parse": {
         const value=transition(wasm,{kind:"parser",input:data})
         if(Array.isArray(value)) throw Error("Parser unavailable")

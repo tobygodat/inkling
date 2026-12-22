@@ -3,9 +3,13 @@
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 export function transition(module, state) {
+  return invokeWasm(module,"ink_step",encoder.encode(JSON.stringify(state)))
+}
+
+export function invokeWasm(module,entry,bytes) {
   const e = new WebAssembly.Instance(module).exports
   e.__wasm_call_ctors()
-  const bytes = encoder.encode(JSON.stringify(state))
+  if(!e[entry]) throw Error("Parser unavailable")
   const input = e.blood_alloc(bytes.length,16)
   if (!input) throw Error("input allocation")
   try {
@@ -15,7 +19,8 @@ export function transition(module, state) {
       if (!out) throw Error("output allocation")
       const capacity = size
       try {
-        const n = Number(e.ink_step(input,bytes.length,out,size))
+        const n = Number(e[entry](input,bytes.length,out,size))
+        if(!n) throw Error("Invalid parser input")
         if (n <= size) return JSON.parse(decoder.decode(new Uint8Array(e.memory.buffer,out,n)))
         size = n
       } finally { e.blood_free(out,capacity) }

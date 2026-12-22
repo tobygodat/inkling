@@ -121,6 +121,7 @@ fn sync(r: std.json.Value,p: str,m: str,phase: str,b: std.json.Value) -> str {
         return file(r,m,"cover/$id",phase)
     }
     if topic=="inbox" || topic=="incoming" {
+        if !(a.len()==5 && sub=="file" && m=="GET") && !(a.len()==4 && m=="POST") { return missing() }
         if topic=="incoming" && !hex(id,64) { return refuse(400,"That isn’t an incoming item id.") }
         let key = "$topic/$id"
         if a.len()==5 && sub=="file" && m=="GET" { return file(r,m,key,phase) }
@@ -137,16 +138,21 @@ fn sync(r: std.json.Value,p: str,m: str,phase: str,b: std.json.Value) -> str {
         }
     }
     if topic!="books" { return missing() }
-    if !hex(id,64) { return refuse(400,"That isn’t a book id.") }
+    let image = a.len()==6 && sub=="images" && a[5]!=""
+    let chapter = m=="PUT" && a.len()==6 && sub=="chapters" && valid(a[5],DIGITS)
+    let single = a.len()==5 && (sub=="file" || sub=="highlights" || (sub=="position" && m=="PUT"))
+    if !image && !chapter && !single && !(a.len()==4 && m=="PUT") { return missing() }
+    if !image && !hex(id,64) { return refuse(400,"That isn’t a book id.") }
     if a.len()==5 && sub=="highlights" { return highlights(r,id,m,phase,b) }
     if a.len()==4 && m=="PUT" { return book(r,id,b,phase) }
     if a.len()==5 && sub=="file" { return file(r,m,"book/$id",phase) }
-    if a.len()==6 && sub=="images" {
+    if image {
         let parts = a[5].split(".")
         if parts.len()!=2 || !valid(parts[0],DIGITS) || !valid(parts[1],"$DIGITS$LOWER") || parts[1].len()>5 { return refuse(400,"That isn’t an image name.") }
+        if !hex(id,64) { return refuse(400,"That isn’t a book id.") }
         return file(r,m,"image/$id/${a[5]}",phase)
     }
-    if m=="PUT" && a.len()==6 && sub=="chapters" && valid(a[5],DIGITS) {
+    if chapter {
         if !(g(b,"title") is .Str(_)) || !(g(b,"text") is .Str(_)) { return bad(r,"A chapter needs a title and text.") }
         return sql("done","INSERT INTO chapters (book_id, n, title, text) VALUES (?, ?, ?, ?) ON CONFLICT(book_id, n) DO UPDATE SET title = excluded.title, text = excluded.text","${q(id)},${q(a[5])},${field(b,"title")},${field(b,"text")}")
     }
