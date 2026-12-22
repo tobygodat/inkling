@@ -1,0 +1,73 @@
+namespace html
+
+test "article credit, excerpt and head image priority" {
+    provide { std.sys.Host } {
+        let a = article(r#"<title>On tides</title><meta name=author content="By Ana Lima"><meta property=og:site_name content="The Shore"><meta property=article:published_time content=1849><meta name=description content=Dawn><link rel=icon href=/icon><link rel=apple-touch-icon href=/touch><meta property=og:image content=/lead><meta property=og:image content=https://u:p@site.test/no><article><h1>On tides</h1><p>The tide was coming in quickly.</p></article>"#,"https://shore.example/page")?
+        assert a.title == "On tides" && a.byline == "Ana Lima"
+        assert a.site == "The Shore" && a.published == "1849" && a.excerpt == "Dawn"
+        assert a.images.leads.len() == 1 && a.images.leads[0] == "https://shore.example/lead"
+        assert a.images.icons[0] == "https://shore.example/touch"
+        assert a.images.icons[1] == "https://shore.example/icon"
+        assert !inner(a.dom,a.root).contains("On tides")
+    }
+}
+test "streamed marked body and scholarly citation" {
+    provide { std.sys.Host } {
+        let a = article(r#"<meta name=citation_title content=Tide><meta name=citation_author content=A><meta name=citation_author content=B><main><!--$?--><template id="B:0"></template>Loading<!--/$--></main><div hidden id="S:0"><div class="instapaper_body"><template id="P:1"></template></div><p>Comments</p></div><script>$RC("B:0","S:0")</script><div hidden id="S:1"><p>Birds lift from the sand at dawn.</p></div><script>$RS("S:1","P:1")</script>"#,"https://shore.example/page")?
+        assert a.title == "Tide" && a.byline == "A, B"
+        assert text(a.dom,a.root) == "Birds lift from the sand at dawn."
+    }
+}
+test "glossary term and links" {
+    provide { std.sys.Host } {
+        let a = article(r#"<title>Akrasia — LessWrong</title><h1 class=LWTagPage-title>Akrasia</h1><div class=LWTagPage-wikiSection><div class=ContentStyles-tagBody><p>Acting against one's better judgment. See <a href="/w/will">will</a>.</p></div></div><p>Comments</p>"#,"https://site.test/w/a")?
+        assert a.title == "Akrasia"
+        assert inner(a.dom,a.root).contains("https://site.test/w/will")
+        assert !text(a.dom,a.root).contains("Comments")
+    }
+}
+test "notes survive marked body without collecting their backlinks" {
+    provide { std.sys.Host } {
+        let a = article(r##"<article class=instapaper_body><p>Spring tides<sup class=footnote id=fnr1><a href="#fn1">1</a></sup> are high.<span class=sidenote>At dusk.</span></p></article><p class=footnote id=fn1><span>01</span><a href="#fnr1">back</a>At the <a href="/moon">full moon</a>.</p>"##,"https://shore.example/page")?
+        let s = inner(a.dom,a.root)
+        assert s.contains("inkling-note-1") && s.contains("inkling-note-2")
+        assert s.contains("https://shore.example/moon") && s.contains("At dusk.")
+        assert !s.contains("back") && !s.contains("01")
+    }
+}
+test "invalid addresses and cyclic stream moves fail safely" {
+    provide { std.sys.Host } {
+        let bad: Option<Article> = try article("<p>Hello</p>","no address")
+        assert bad.is_none()
+        let cycle: Option<Article> = try article(r#"<div hidden id="S:9"><p>x<template id="P:9"></template></p></div><script>$RS("S:9","P:9")</script>"#,"https://site.test/")
+        assert cycle.is_none()
+    }
+}
+test "bounded depth and attributes" {
+    let deep = ""
+    let attrs = "<a"
+    for i in 0..300 { deep.push("<div>"); attrs.push(" a${i}") }
+    attrs.push(">")
+    assert (try parse(deep)).is_err()
+    assert (try parse(attrs)).is_err()
+}
+test "doctype and foreign integration points" {
+    let d = parse(r#"<!DOCTYPE html SYSTEM "about:legacy-compat"><svg viewBox="0 0 1 1"><foreignObject><p>text</p></foreignObject></svg><math><mn>1</mn></math>"#)?
+    assert d.nodes[select(d,"svg")[0]].ns == "svg"
+    assert d.nodes[select(d,"p")[0]].ns == ""
+    assert d.nodes[select(d,"mn")[0]].ns == "math"
+    assert attr(d.nodes[1],"system") == "about:legacy-compat"
+}
+test "reparenting refuses cycles" {
+    let d = parse("<div><span>text</span></div>")?
+    let child = select(d,"span")[0]
+    let parent = select(d,"div")[0]
+    assert (try insert(mut d,child,parent,0)).is_err()
+    assert text(d,parent) == "text"
+}
+test "image candidates are resolved, deduplicated and capped" {
+    let d = parse(r#"<meta property=og:image content=../x><meta name=twitter:image content=/x><meta property=og:image content=javascript:no><link rel=icon href=/1><link rel=icon href=/2><link rel=icon href=/3><link rel=icon href=/4><link rel=icon href=/5><link rel=icon href=/6>"#)?
+    let images = head_images(d,"https://shore.example/2026/post")
+    assert images.leads.len() == 1 && images.leads[0] == "https://shore.example/x"
+    assert images.icons.len() == 5 && images.icons[4] == "https://shore.example/5"
+}

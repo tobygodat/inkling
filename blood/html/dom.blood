@@ -1,0 +1,169 @@
+namespace html
+
+pub struct Attr { key: str, value: str }
+pub struct Node {
+    tag: str
+    data: str = ""
+    attrs: Vec<Attr> = []
+    ns: str = ""
+    parent: u64 = 0
+    first: u64 = 0
+    last: u64 = 0
+    prev: u64 = 0
+    next: u64 = 0
+    closed: bool = false
+}
+pub struct Dom { nodes: Vec<Node> = [] }
+@derive(Copy)
+pub struct Limit { at: u64 }
+
+pub fn attr(n: Node, key: str) -> str {
+    for a in n.attrs { if a.key == key { return a.value.clone() } }
+    ""
+}
+pub fn has(n: Node, key: str) -> bool {
+    for a in n.attrs { if a.key == key { return true } }
+    false
+}
+pub fn set(mut n: Node, key: str, value: str) fails { Limit } {
+    for a in mut n.attrs {
+        if a.key == key { a.value = value.clone(); return }
+    }
+    if n.attrs.len() >= 128 { fail Limit { at: 128 } }
+    n.attrs.push(Attr { key: key.clone(), value: value.clone() })
+}
+pub fn detach(mut d: Dom, i: u64) {
+    let p = d.nodes[i].parent
+    let l = d.nodes[i].prev
+    let r = d.nodes[i].next
+    if l != 0 { d.nodes[l].next = r }
+    else if d.nodes[p].first == i { d.nodes[p].first = r }
+    if r != 0 { d.nodes[r].prev = l }
+    else if d.nodes[p].last == i { d.nodes[p].last = l }
+    d.nodes[i].prev = 0
+    d.nodes[i].next = 0
+    d.nodes[i].parent = 0
+}
+pub fn insert(mut d: Dom, p: u64, i: u64, before: u64) fails { Limit } {
+    if i == 0 || before == i || (before != 0 && d.nodes[before].parent != p) { fail Limit { at: i } }
+    let a = p
+    let depth: u64 = 0
+    while a != 0 {
+        if a == i || depth >= 256 { fail Limit { at: i } }
+        a = d.nodes[a].parent
+        depth += 1
+    }
+    detach(mut d, i)
+    let l = if before == 0 { d.nodes[p].last } else { d.nodes[before].prev }
+    if l == 0 { d.nodes[p].first = i } else { d.nodes[l].next = i }
+    if before == 0 { d.nodes[p].last = i } else { d.nodes[before].prev = i }
+    d.nodes[i].prev = l
+    d.nodes[i].next = before
+    d.nodes[i].parent = p
+}
+pub fn add(mut d: Dom, p: u64, move n: Node, before: u64) -> u64 fails { Limit } {
+    let i = d.nodes.len()
+    if i >= 100000 { fail Limit { at: i } }
+    d.nodes.push(move n)
+    insert(mut d, p, i, before)?
+    i
+}
+pub fn descendants(d: Dom, root: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = d.nodes[root].first
+    while i != 0 {
+        out.push(i)
+        if d.nodes[i].first != 0 { i = d.nodes[i].first; continue }
+        while i != root && d.nodes[i].next == 0 { i = d.nodes[i].parent }
+        if i == root { break }
+        i = d.nodes[i].next
+    }
+    out
+}
+pub fn text(d: Dom, root: u64) -> str {
+    let out = ""
+    if d.nodes[root].tag == "#text" { return d.nodes[root].data.clone() }
+    for i in descendants(d, root) {
+        if d.nodes[i].tag == "#text" { out.push(d.nodes[i].data) }
+    }
+    out
+}
+fn one(s: str, names: str) -> bool {
+    !s.is_empty() && !s.contains(" ") && " ${names} ".contains(" ${s} ")
+}
+fn simple(n: Node, s: str) -> bool {
+    if n.tag.starts_with("#") { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '[' {
+            let end = s.find_from("]", i) ?? s.len()
+            if end == s.len() { return false }
+            let part = s[i+1..end]
+            let eq = part.find("=") ?? part.len()
+            if eq == part.len() {
+                if !has(n, part) { return false }
+            } else {
+                let words = eq > 0 && part.byte(eq-1) == '~'
+                let k = if words { eq-1 } else { eq }
+                let v = part[eq+1..].clone().replace("\"", "").replace("'", "")
+                let val = attr(n, part[..k])
+                if !has(n, part[..k]) || (if words { !one(v, tidy(val)) } else { v != val }) { return false }
+            }
+            i = end+1
+        } else {
+            if c == '.' || c == '#' { i += 1 }
+            let start = i
+            while i < s.len() && s.byte(i) != '.' && s.byte(i) != '[' && s.byte(i) != '#' { i += 1 }
+            let key = s[start..i]
+            if c == '.' {
+                if !one(key, tidy(attr(n, "class"))) { return false }
+            } else if c == '#' {
+                if attr(n, "id") != key { return false }
+            } else if key != "*" && key != n.tag { return false }
+        }
+    }
+    !s.is_empty()
+}
+pub fn matches(d: Dom, i: u64, css: str) -> bool {
+    for group in css.split(",") {
+        let parts = tidy(group).split(" ")
+        let j = parts.len()
+        let p = i
+        while j > 0 && p != 0 {
+            if simple(d.nodes[p], parts[j-1]) { j -= 1 }
+            else if j == parts.len() { break }
+            p = d.nodes[p].parent
+        }
+        if j == 0 { return true }
+    }
+    false
+}
+pub fn select(d: Dom, css: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in descendants(d, 0) { if matches(d, i, css) { out.push(i) } }
+    out
+}
+fn tidy(s: str) -> str {
+    let out = ""
+    let gap = false
+    for c in s.chars() {
+        if (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 { gap = !out.is_empty() }
+        else {
+            if gap { out.push(" "); gap = false }
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out
+}
+// Moving an existing subtree can make its deepest descendant exceed the
+// insertion limit even when the new parent itself is shallow enough.
+fn validate_depth(d: Dom) fails { Limit } {
+    let depth: Vec<u64> = []
+    for _ in d.nodes { depth.push(0) }
+    for i in descendants(d,0) {
+        let h = depth[d.nodes[i].parent]+1
+        if h > 256 { fail Limit { at: i } }
+        depth[i] = h
+    }
+}

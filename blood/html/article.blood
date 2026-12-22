@@ -1,0 +1,236 @@
+namespace html
+
+pub struct Images { leads: Vec<str> = [], icons: Vec<str> = [] }
+pub struct Article {
+    dom: Dom
+    root: u64
+    title: str = ""
+    byline: str = ""
+    site: str = ""
+    published: str = ""
+    excerpt: str = ""
+    images: Images = Images {}
+}
+fn origin(url: str) -> str {
+    if !url.starts_with("https://") && !url.starts_with("http://") { return "" }
+    let a = (url.find("://") ?? 0)+3
+    let i = a
+    while i < url.len() && url.byte(i) != '/' && url.byte(i) != '?' && url.byte(i) != '#' { i += 1 }
+    if i == a || url[a..i].contains("@") || url[..i].contains(" ") || url[..i].contains("\\") { return "" }
+    url[..i].clone()
+}
+fn resolve(base: str, value: str) -> str {
+    let s = value.trim()
+    if s.is_empty() || s.contains("\\") || s.contains("\n") || s.contains("\r") || s.contains("\t") { return "" }
+    let host = origin(base)
+    if host.is_empty() { return "" }
+    let url = ""
+    if s.starts_with("//") { url = base[..(base.find(":") ?? 0)+1].clone(); url.push(s) }
+    else if s.starts_with("/") { url = "${host}${s}" }
+    else if s.starts_with("#") { url = "${base}${s}" }
+    else if s.split("/")[0].contains(":") { url = s.clone() }
+    else {
+        let page = base.split("?")[0].clone()
+        let end = page.len()
+        while end > host.len() && page.byte(end-1) != '/' { end -= 1 }
+        url = page[..end].clone()
+        if end == host.len() { url.push("/") }
+        url.push(s)
+    }
+    let h = origin(url)
+    if h.is_empty() { return "" }
+    let parts: Vec<str> = []
+    for part in url[h.len()..].clone().split("/") {
+        if part == ".." {
+            if parts.len() > 1 { let _ = parts.pop() ?? "" }
+        } else if part != "." { parts.push(part.clone()) }
+    }
+    let path = std.text.join(parts,"/").replace(" ","%20")
+    if path.is_empty() { return "${h}/" }
+    "${h}${path}"
+}
+fn candidate(mut urls: Vec<str>, base: str, path: str) {
+    if urls.len() >= 5 { return }
+    let url = resolve(base,path)
+    if !url.is_empty() && !urls.contains(url) { urls.push(move url) }
+}
+pub fn head_images(d: Dom, base: str) -> Images {
+    let out = Images {}
+    let icons: Vec<str> = []
+    for i in select(d,"head meta[content],head link[rel][href]") {
+        if d.nodes[i].tag == "meta" {
+            let key = lower(attr(d.nodes[i],if has(d.nodes[i],"property") { "property" } else { "name" }))
+            if one(key,"og:image og:image:url og:image:secure_url twitter:image twitter:image:src") {
+                candidate(mut out.leads,base,attr(d.nodes[i],"content"))
+            }
+        } else {
+            let rel = tidy(lower(attr(d.nodes[i],"rel")))
+            let href = attr(d.nodes[i],"href")
+            if one("apple-touch-icon",rel) || one("apple-touch-icon-precomposed",rel) { candidate(mut out.icons,base,href) }
+            if one("icon",rel) { candidate(mut icons,base,href) }
+        }
+    }
+    for icon in icons { candidate(mut out.icons,base,icon) }
+    candidate(mut out.icons,base,"/favicon.ico")
+    move out
+}
+fn ids(d: Dom) -> std.SecureMap<str,u64> needs { std.sys.Random } fails { std.sys.IoError } {
+    let map = std.SecureMap.new<str,u64>()?
+    for i in select(d,"[id]") { map.insert(attr(d.nodes[i],"id"),i) }
+    move map
+}
+fn valid_id(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !digit(c) && !letter(c) && c != ':' { return false }
+    }
+    !s.is_empty()
+}
+fn transfer(mut d: Dom, from: u64, parent: u64, before: u64) fails { Limit } {
+    while d.nodes[from].first != 0 {
+        let child = d.nodes[from].first
+        insert(mut d,parent,child,before)?
+    }
+}
+// React's scripts describe moves. Never evaluate code from a saved page.
+fn stream(mut d: Dom) needs { std.sys.Random } fails { std.sys.IoError, Limit } {
+    let scripts = ""
+    for i in select(d,"script") { scripts.push(text(d,i)) }
+    if !scripts.contains("$$R") { return }
+    let map = ids(d)?
+    let pos: u64 = 0
+    let count: u64 = 0
+    while pos < scripts.len() {
+        let at = scripts.find_from("(\"",pos) ?? scripts.len()
+        if at == scripts.len() { break }
+        pos = at+2
+        if at < 3 || !scripts.is_char_boundary(at-3) { continue }
+        let call = scripts[at-3..at].clone()
+        if !one(call,"$$RC $$RR $$RS") { continue }
+        let end = scripts.find_from("\"",pos) ?? scripts.len()
+        if end == scripts.len() || !scripts[end..].starts_with("\",\"") { continue }
+        let last = scripts.find_from("\"",end+3) ?? scripts.len()
+        if last == scripts.len() { break }
+        let a = scripts[pos..end].clone()
+        let b = scripts[end+3..last].clone()
+        if !valid_id(a) || !valid_id(b) { continue }
+        count += 1
+        if count > 1024 { fail Limit { at: pos } }
+        let rs = call == "$$RS"
+        let piece = map.get(if rs { a.clone() } else { b.clone() }) ?? 0
+        let slot = map.get(if rs { b.clone() } else { a.clone() }) ?? 0
+        if piece == 0 || d.nodes[piece].parent == 0 { continue }
+        if !rs { detach(mut d,piece) }
+        if slot == 0 || d.nodes[slot].parent == 0 { continue }
+        let p = d.nodes[slot].parent
+        let before = slot
+        if !rs {
+            let depth: u64 = 0
+            while before != 0 {
+                if d.nodes[before].tag == "#comment" {
+                    let c = d.nodes[before].data.clone()
+                    if c == "/$$" {
+                        if depth == 0 { break }
+                        depth -= 1
+                    } else if one(c,"$$ $$? $$!") { depth += 1 }
+                }
+                let next = d.nodes[before].next
+                detach(mut d,before)
+                before = next
+            }
+        }
+        transfer(mut d,piece,p,before)?
+        if rs { detach(mut d,piece); detach(mut d,slot) }
+    }
+}
+fn ancestor(d: Dom, i: u64, css: str, limit: u64) -> bool {
+    let p = d.nodes[i].parent
+    for _ in 0..limit {
+        if p == 0 { break }
+        if matches(d,p,css) { return true }
+        p = d.nodes[p].parent
+    }
+    false
+}
+fn clear_children(mut d: Dom, i: u64) {
+    while d.nodes[i].first != 0 {
+        let child = d.nodes[i].first
+        detach(mut d,child)
+    }
+}
+fn clean_note(mut d: Dom, i: u64, marker: u64, base: str, mut budget: u64) fails { Limit } {
+    let label = if marker == 0 { 0 } else { std.num.parse_u64(text(d,marker).trim()) ?? 0 }
+    let prefix = d.nodes[i].first
+    while prefix != 0 && d.nodes[prefix].tag.starts_with("#") && text(d,prefix).trim().is_empty() { prefix = d.nodes[prefix].next }
+    if label > 0 && matches(d,prefix,"span,sup") && (std.num.parse_u64(text(d,prefix).trim()) ?? 0) == label { detach(mut d,prefix) }
+    for child in descendants(d,i) {
+        if matches(d,child,"[data-footnote-back-link],[role=doc-backlink],.footnote-backref,script,style,form,iframe") { detach(mut d,child); continue }
+        if !has(d.nodes[child],"href") { continue }
+        let href = attr(d.nodes[child],"href")
+        let back = href.starts_with("#fnref") || href.starts_with("#footnote-ref")
+        let p = marker
+        for _ in 0..3 {
+            if p == 0 { break }
+            if has(d.nodes[p],"id") && href == "#${attr(d.nodes[p],"id")}" { back = true }
+            p = d.nodes[p].parent
+        }
+        if back { detach(mut d,child) }
+        else { rewrite(mut d,child,"href",base,mut budget)? }
+    }
+    detach(mut d,i)
+    d.nodes[i].tag = "div"
+    d.nodes[i].attrs.clear()
+}
+fn mark(mut d: Dom, link: u64, number: u64) fails { Limit } {
+    set(mut d.nodes[link],"href","#inkling-note-${number}")?
+    let classes = attr(d.nodes[link],"class")
+    if !one("footnote-ref",classes) { set(mut d.nodes[link],"class","${classes} footnote-ref".trim())? }
+    if text(d,link).trim().is_empty() {
+        clear_children(mut d,link)
+        let _ = add(mut d,link,Node { tag: "#text", data: "${number}" },0)?
+    }
+}
+fn collect_notes(mut d: Dom, base: str, mut budget: u64) -> Vec<u64> needs { std.sys.Random } fails { std.sys.IoError, Limit } {
+    let targets = ids(d)?
+    let named = std.SecureMap.new<u64,u64>()?
+    let notes: Vec<u64> = []
+    let margins = ".sidenote,.marginnote,.margin-note,.side-note,aside[role=note]"
+    for link in select(d,"a[href]") {
+        let href = attr(d.nodes[link],"href")
+        if !href.contains("#") { continue }
+        let parts = href.split("#")
+        let target = targets.get(parts[parts.len()-1]) ?? 0
+        if target == 0 || !ancestor(d,link,"body",256) { continue }
+        let explicit = matches(d,link,"[role=doc-noteref],[rel~=footnote],.footnote-ref,.noteref") || matches(d,d.nodes[link].parent,"[role=doc-noteref],[data-footnote-reference],.footnote-reference")
+        if !explicit && ((!parts[0].is_empty() && parts[0] != base) || !(named.contains(target) || matches(d,target,"[role=doc-endnote],[role=doc-footnote],.footnote,.endnote,[data-footnote-item],${margins}") || ancestor(d,target,".footnotes,[role=doc-endnotes]",3))) { continue }
+        if !named.contains(target) {
+            clean_note(mut d,target,link,base,mut budget)?
+            notes.push(target)
+            named.insert(target,notes.len())
+        }
+        mark(mut d,link,named.get(target) ?? 0)?
+    }
+    for i in select(d,margins) {
+        if text(d,i).trim().is_empty() || ancestor(d,i,"nav,header,footer,a,.comments",256) { continue }
+        let p = d.nodes[i].parent
+        let link = add(mut d,p,Node { tag: "a" },i)?
+        clean_note(mut d,i,0,base,mut budget)?
+        notes.push(i)
+        set(mut d.nodes[link],"class","footnote-ref")?
+        mark(mut d,link,notes.len())?
+    }
+    move notes
+}
+fn rewrite(mut d: Dom, i: u64, key: str, base: str, mut budget: u64) fails { Limit } {
+    let href = attr(d.nodes[i],key)
+    if href.starts_with("#") || !origin(href).is_empty() { return }
+    let url = resolve(base,href)
+    if url.len() > budget { fail Limit { at: i } }
+    budget -= url.len()
+    if url.is_empty() { remove_attr(mut d.nodes[i],key) }
+    else { set(mut d.nodes[i],key,url)? }
+}
+pub fn remove_attr(mut n: Node, key: str) {
+    let old = std.mem.take(mut n.attrs)
+    for a in move old { if a.key != key { n.attrs.push(move a) } }
+}
