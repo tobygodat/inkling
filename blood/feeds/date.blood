@@ -1,0 +1,661 @@
+/// Pure RFC 2822 / RFC 5322 / ISO 8601 / HTTP date parsing and ISO-8601 formatting.
+/// Matches JavaScript `Date.parse` / `Date.prototype.toISOString` for feed and email dates
+/// without any clock or FFI dependency.
+namespace feeds.date
+
+const MS_PER_SEC: i64 = 1000
+const MS_PER_MIN: i64 = 60000
+const MS_PER_HOUR: i64 = 3600000
+const MS_PER_DAY: i64 = 86400000
+
+// JS Date valid timestamp range: +/- 8.64e15 ms
+const MAX_JS_MS: i64 = 8640000000000000
+
+fn is_leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap(year) { 29 } else { 28 },
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let m_adj = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * m_adj + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Howard Hinnant's days-to-civil algorithm -> (year, month 1..12, day 1..31).
+fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m, d)
+}
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+fn floor_mod(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 { r + b } else { r }
+}
+
+fn push_2digits(mut out: std.text.Builder, v: i64) {
+    let d1 = (v / 10) % 10
+    let d2 = v % 10
+    out.push_byte((48 + d1).to_u8())
+    out.push_byte((48 + d2).to_u8())
+}
+
+fn push_3digits(mut out: std.text.Builder, v: i64) {
+    let d1 = (v / 100) % 10
+    let d2 = (v / 10) % 10
+    let d3 = v % 10
+    out.push_byte((48 + d1).to_u8())
+    out.push_byte((48 + d2).to_u8())
+    out.push_byte((48 + d3).to_u8())
+}
+
+fn push_year(mut out: std.text.Builder, year: i64) {
+    if year >= 0 && year <= 9999 {
+        out.push_byte((48 + (year / 1000) % 10).to_u8())
+        out.push_byte((48 + (year / 100) % 10).to_u8())
+        out.push_byte((48 + (year / 10) % 10).to_u8())
+        out.push_byte((48 + year % 10).to_u8())
+    } else {
+        let abs_y = if year < 0 {
+            out.push_byte('-')
+            0 - year
+        } else {
+            out.push_byte('+')
+            year
+        }
+        out.push_byte((48 + (abs_y / 100000) % 10).to_u8())
+        out.push_byte((48 + (abs_y / 10000) % 10).to_u8())
+        out.push_byte((48 + (abs_y / 1000) % 10).to_u8())
+        out.push_byte((48 + (abs_y / 100) % 10).to_u8())
+        out.push_byte((48 + (abs_y / 10) % 10).to_u8())
+        out.push_byte((48 + abs_y % 10).to_u8())
+    }
+}
+
+/// Formats UTC milliseconds since epoch as `YYYY-MM-DDTHH:MM:SS.mmmZ` (matches `Date.toISOString()`).
+pub fn format_iso_ms(ms: i64) -> str {
+    let days = floor_div(ms, MS_PER_DAY)
+    let rem_day = floor_mod(ms, MS_PER_DAY)
+    let (year, month, day) = civil_from_days(days)
+    let hour = rem_day / MS_PER_HOUR
+    let rem_h = rem_day % MS_PER_HOUR
+    let minute = rem_h / MS_PER_MIN
+    let rem_m = rem_h % MS_PER_MIN
+    let second = rem_m / MS_PER_SEC
+    let millis = rem_m % MS_PER_SEC
+
+    let out = std.text.Builder.with_capacity(28)
+    push_year(mut out, year)
+    out.push_byte('-')
+    push_2digits(mut out, month)
+    out.push_byte('-')
+    push_2digits(mut out, day)
+    out.push_byte('T')
+    push_2digits(mut out, hour)
+    out.push_byte(':')
+    push_2digits(mut out, minute)
+    out.push_byte(':')
+    push_2digits(mut out, second)
+    out.push_byte('.')
+    push_3digits(mut out, millis)
+    out.push_byte('Z')
+    out.finish()
+}
+
+/// Formats UTC milliseconds since epoch as `YYYY-MM-DDTHH:MM:SSZ` (matches `feed-text.ts:normalizeDate`).
+pub fn format_iso_seconds(ms: i64) -> str {
+    let full = format_iso_ms(ms)
+    // Match JS `toISOString().slice(0, 19) + "Z"` for standard 4-digit years, and strip `.mmm` for extended years.
+    if full.len() >= 24 && full.byte(full.len() - 5) == '.' {
+        let out = std.text.Builder.with_capacity(full.len() - 4)
+        out.push_str(full[0..full.len() - 5])
+        out.push_byte('Z')
+        return out.finish()
+    }
+    full
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+fn read_uint(s: [u8], mut at: u64, max_digits: u64) -> Option<(i64, u64)> {
+    let start = at
+    let val: i64 = 0
+    let count: u64 = 0
+    while at < s.len() && is_digit(s[at]) && count < max_digits {
+        val = val * 10 + (s[at] - '0').to_i64()
+        at += 1
+        count += 1
+    }
+    if count == 0 {
+        return .None
+    }
+    .Some((val, at - start))
+}
+
+fn eq_ci(s: [u8], start: u64, end: u64, lit: str) -> bool {
+    if end - start != lit.len() {
+        return false
+    }
+    for i in 0..lit.len() {
+        if ascii_lower(s[start + i]) != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+fn parse_month_name(s: [u8], start: u64, end: u64) -> Option<i64> {
+    let n = end - start
+    if n < 3 {
+        return .None
+    }
+    let c0 = ascii_lower(s[start])
+    let c1 = ascii_lower(s[start + 1])
+    let c2 = ascii_lower(s[start + 2])
+    if c0 == 'j' && c1 == 'a' && c2 == 'n' {
+        if n == 3 || eq_ci(s, start, end, "january") { return .Some(1) }
+    } else if c0 == 'f' && c1 == 'e' && c2 == 'b' {
+        if n == 3 || eq_ci(s, start, end, "february") { return .Some(2) }
+    } else if c0 == 'm' && c1 == 'a' && c2 == 'r' {
+        if n == 3 || eq_ci(s, start, end, "march") { return .Some(3) }
+    } else if c0 == 'a' && c1 == 'p' && c2 == 'r' {
+        if n == 3 || eq_ci(s, start, end, "april") { return .Some(4) }
+    } else if c0 == 'm' && c1 == 'a' && c2 == 'y' {
+        if n == 3 { return .Some(5) }
+    } else if c0 == 'j' && c1 == 'u' && c2 == 'n' {
+        if n == 3 || eq_ci(s, start, end, "june") { return .Some(6) }
+    } else if c0 == 'j' && c1 == 'u' && c2 == 'l' {
+        if n == 3 || eq_ci(s, start, end, "july") { return .Some(7) }
+    } else if c0 == 'a' && c1 == 'u' && c2 == 'g' {
+        if n == 3 || eq_ci(s, start, end, "august") { return .Some(8) }
+    } else if c0 == 's' && c1 == 'e' && c2 == 'p' {
+        if n == 3 || eq_ci(s, start, end, "sept") || eq_ci(s, start, end, "september") { return .Some(9) }
+    } else if c0 == 'o' && c1 == 'c' && c2 == 't' {
+        if n == 3 || eq_ci(s, start, end, "october") { return .Some(10) }
+    } else if c0 == 'n' && c1 == 'o' && c2 == 'v' {
+        if n == 3 || eq_ci(s, start, end, "november") { return .Some(11) }
+    } else if c0 == 'd' && c1 == 'e' && c2 == 'c' {
+        if n == 3 || eq_ci(s, start, end, "december") { return .Some(12) }
+    }
+    .None
+}
+
+fn is_weekday_name(s: [u8], start: u64, end: u64) -> bool {
+    eq_ci(s, start, end, "sun") || eq_ci(s, start, end, "sunday")
+        || eq_ci(s, start, end, "mon") || eq_ci(s, start, end, "monday")
+        || eq_ci(s, start, end, "tue") || eq_ci(s, start, end, "tues") || eq_ci(s, start, end, "tuesday")
+        || eq_ci(s, start, end, "wed") || eq_ci(s, start, end, "wednesday")
+        || eq_ci(s, start, end, "thu") || eq_ci(s, start, end, "thur") || eq_ci(s, start, end, "thurs") || eq_ci(s, start, end, "thursday")
+        || eq_ci(s, start, end, "fri") || eq_ci(s, start, end, "friday")
+        || eq_ci(s, start, end, "sat") || eq_ci(s, start, end, "saturday")
+}
+
+/// Named timezone offset in minutes (east of UTC is positive, matching RFC 2822 +HHMM).
+fn parse_tz_name_minutes(s: [u8], start: u64, end: u64) -> Option<i64> {
+    if eq_ci(s, start, end, "gmt") || eq_ci(s, start, end, "utc") || eq_ci(s, start, end, "ut") || eq_ci(s, start, end, "z") {
+        return .Some(0)
+    }
+    if eq_ci(s, start, end, "est") { return .Some(-300) }
+    if eq_ci(s, start, end, "edt") { return .Some(-240) }
+    if eq_ci(s, start, end, "cst") { return .Some(-360) }
+    if eq_ci(s, start, end, "cdt") { return .Some(-300) }
+    if eq_ci(s, start, end, "mst") { return .Some(-420) }
+    if eq_ci(s, start, end, "mdt") { return .Some(-360) }
+    if eq_ci(s, start, end, "pst") { return .Some(-480) }
+    if eq_ci(s, start, end, "pdt") { return .Some(-420) }
+    .None
+}
+
+fn make_utc_ms(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, millis: i64, tz_offset_min: i64) -> Option<i64> {
+    if month < 1 || month > 12 { return .None }
+    let max_d = days_in_month(year, month)
+    if day < 1 || day > max_d { return .None }
+    if hour < 0 || hour > 24 { return .None }
+    if hour == 24 && (minute != 0 || second != 0 || millis != 0) { return .None }
+    if minute < 0 || minute > 59 { return .None }
+    if second < 0 || second > 60 { return .None }
+    if millis < 0 || millis > 999 { return .None }
+
+    let days = days_from_civil(year, month, day)
+    // Guard against i64 overflow before multiplying
+    if days > 100000000 || days < -100000000 {
+        return .None
+    }
+    let ms = days * MS_PER_DAY
+        + hour * MS_PER_HOUR
+        + minute * MS_PER_MIN
+        + second * MS_PER_SEC
+        + millis
+        - tz_offset_min * MS_PER_MIN
+    if ms < 0 - MAX_JS_MS || ms > MAX_JS_MS {
+        return .None
+    }
+    .Some(ms)
+}
+
+/// Parses ISO 8601 dates: `YYYY[-MM[-DD]][(T| )HH:MM[:SS[.sss]][Z|+HH:MM|-HH:MM|+HHMM|-HHMM]]`
+/// Also supports signed 6-digit extended years (`+YYYYYY` / `-YYYYYY`).
+fn parse_iso(s: [u8]) -> Option<i64> {
+    let n = s.len()
+    if n < 4 { return .None }
+    let at: u64 = 0
+    let sign: i64 = 1
+    let extended = false
+    if s[0] == '+' || s[0] == '-' {
+        if s[0] == '-' { sign = -1 }
+        at = 1
+        extended = true
+    }
+    let y_digits: u64 = if extended { 6 } else { 4 }
+    if at + y_digits > n { return .None }
+    let .Some((raw_y, got_y)) = read_uint(s, mut at, y_digits) else { return .None }
+    if got_y != y_digits { return .None }
+    if extended && sign < 0 && raw_y == 0 { return .None }
+    let year = raw_y * sign
+
+    let month: i64 = 1
+    let day: i64 = 1
+    let hour: i64 = 0
+    let minute: i64 = 0
+    let second: i64 = 0
+    let millis: i64 = 0
+    let tz_min: i64 = 0
+
+    if at == n {
+        return make_utc_ms(year, 1, 1, 0, 0, 0, 0, 0)
+    }
+
+    if s[at] != '-' {
+        return .None
+    }
+    at += 1
+    let .Some((m, m_len)) = read_uint(s, mut at, 2) else { return .None }
+    if m_len != 2 { return .None }
+    month = m
+
+    if at < n && s[at] == '-' {
+        at += 1
+        let .Some((d, d_len)) = read_uint(s, mut at, 2) else { return .None }
+        if d_len != 2 { return .None }
+        day = d
+    } else if at == n {
+        return make_utc_ms(year, month, 1, 0, 0, 0, 0, 0)
+    } else {
+        return .None
+    }
+
+    if at == n {
+        return make_utc_ms(year, month, day, 0, 0, 0, 0, 0)
+    }
+
+    // Time separator: 'T', 't', or ' '
+    if s[at] != 'T' && s[at] != 't' && s[at] != ' ' {
+        return .None
+    }
+    at += 1
+    let .Some((h, h_len)) = read_uint(s, mut at, 2) else { return .None }
+    if h_len != 2 { return .None }
+    hour = h
+
+    if at >= n || s[at] != ':' { return .None }
+    at += 1
+    let .Some((mi, mi_len)) = read_uint(s, mut at, 2) else { return .None }
+    if mi_len != 2 { return .None }
+    minute = mi
+
+    if at < n && s[at] == ':' {
+        at += 1
+        let .Some((sec, sec_len)) = read_uint(s, mut at, 2) else { return .None }
+        if sec_len != 2 { return .None }
+        second = sec
+
+        if at < n && s[at] == '.' {
+            at += 1
+            let frac_start = at
+            let mult: i64 = 100
+            while at < n && is_digit(s[at]) {
+                if mult > 0 {
+                    millis += (s[at] - '0').to_i64() * mult
+                    mult = mult / 10
+                }
+                at += 1
+            }
+            if at == frac_start { return .None }
+        }
+    }
+
+    // Timezone suffix
+    if at < n {
+        if s[at] == 'Z' || s[at] == 'z' {
+            at += 1
+            tz_min = 0
+        } else if s[at] == '+' || s[at] == '-' {
+            let tz_sign: i64 = if s[at] == '-' { -1 } else { 1 }
+            at += 1
+            let .Some((th, th_len)) = read_uint(s, mut at, 2) else { return .None }
+            if th_len != 2 || th > 23 { return .None }
+            let tm: i64 = 0
+            if at < n && s[at] == ':' {
+                at += 1
+                let .Some((tm_v, tm_len)) = read_uint(s, mut at, 2) else { return .None }
+                if tm_len != 2 || tm_v > 59 { return .None }
+                tm = tm_v
+            } else if at < n && is_digit(s[at]) {
+                let .Some((tm_v, tm_len)) = read_uint(s, mut at, 2) else { return .None }
+                if tm_len != 2 || tm_v > 59 { return .None }
+                tm = tm_v
+            }
+            tz_min = tz_sign * (th * 60 + tm)
+        } else {
+            return .None
+        }
+    }
+
+    if at != n {
+        return .None
+    }
+
+    make_utc_ms(year, month, day, hour, minute, second, millis, tz_min)
+}
+
+fn parse_tz_token(s: [u8], mut at: u64) -> Option<i64> {
+    let n = s.len()
+    while at < n && is_space(s[at]) { at += 1 }
+    if at >= n { return .Some(0) }
+
+    // Skip optional "GMT" or "UTC" prefix before +/- offset, e.g., "GMT+0200" or "UTC-05:00"
+    let rem = n - at
+    if rem >= 4 {
+        let is_gmt = eq_ci(s, at, at + 3, "gmt") || eq_ci(s, at, at + 3, "utc")
+        if is_gmt && (s[at + 3] == '+' || s[at + 3] == '-') {
+            at += 3
+        }
+    }
+
+    if s[at] == '+' || s[at] == '-' {
+        let sign: i64 = if s[at] == '-' { -1 } else { 1 }
+        at += 1
+        let start = at
+        let .Some((num, dlen)) = read_uint(s, mut at, 4) else { return .None }
+        if dlen == 4 {
+            let hh = num / 100
+            let mm = num % 100
+            if hh > 23 || mm > 59 { return .None }
+            return .Some(sign * (hh * 60 + mm))
+        } else if dlen == 2 && at < n && s[at] == ':' {
+            let hh = num
+            at += 1
+            let .Some((mm, mlen)) = read_uint(s, mut at, 2) else { return .None }
+            if mlen != 2 || hh > 23 || mm > 59 { return .None }
+            return .Some(sign * (hh * 60 + mm))
+        } else if dlen == 1 || dlen == 2 {
+            if num > 23 { return .None }
+            let _ = start
+            return .Some(sign * num * 60)
+        }
+        return .None
+    }
+
+    // Named timezone token
+    let tok_start = at
+    while at < n && is_alpha(s[at]) { at += 1 }
+    if at > tok_start {
+        if parse_tz_name_minutes(s, tok_start, at) is .Some(off) {
+            return .Some(off)
+        }
+    }
+    .None
+}
+
+/// Parses RFC 2822 / RFC 5322 / HTTP / ctime-like dates:
+/// - `Thu, 20 Nov 2026 08:00:00 GMT`
+/// - `Thu, 26 Nov 2026 12:00:00 +0000`
+/// - `20 Nov 2026 08:00:00 -0500 (EST)`
+/// - `Nov 20, 2026 08:00:00 GMT`
+/// - `Thu Nov 20 08:00:00 2026`
+/// - `Thu, 20-Nov-2026 08:00:00 GMT`
+fn parse_rfc2822(s: [u8]) -> Option<i64> {
+    let n = s.len()
+    let at: u64 = 0
+
+    // Strip any trailing RFC 2822 parenthesized comment like `(UTC)` or `(PST)`
+    let limit = n
+    while limit > 0 && is_space(s[limit - 1]) { limit -= 1 }
+    if limit > 0 && s[limit - 1] == ')' {
+        let p = limit - 1
+        while p > 0 && s[p] != '(' { p -= 1 }
+        if s[p] == '(' {
+            limit = p
+            while limit > 0 && is_space(s[limit - 1]) { limit -= 1 }
+        }
+    }
+    let slice = s[0..limit]
+    let len = slice.len()
+
+    // Skip optional weekday prefix: "Thu," or "Thu "
+    while at < len && is_space(slice[at]) { at += 1 }
+    if at < len && is_alpha(slice[at]) {
+        let w_start = at
+        while at < len && is_alpha(slice[at]) { at += 1 }
+        if is_weekday_name(slice, w_start, at) {
+            while at < len && (is_space(slice[at]) || slice[at] == ',') { at += 1 }
+        } else {
+            // Maybe month-first format ("Nov 20, 2026 ...")
+            at = w_start
+        }
+    }
+
+    let day: i64 = 0
+    let month: i64 = 0
+    let year: i64 = 0
+    let hour: i64 = 0
+    let minute: i64 = 0
+    let second: i64 = 0
+    let millis: i64 = 0
+
+    if at >= len { return .None }
+
+    if is_digit(slice[at]) {
+        // Day-first: DD Mon YYYY [HH:MM[:SS]] [TZ]
+        let .Some((d, d_len)) = read_uint(slice, mut at, 2) else { return .None }
+        if d_len == 0 || d < 1 || d > 31 { return .None }
+        day = d
+        while at < len && (is_space(slice[at]) || slice[at] == '-') { at += 1 }
+        let m_start = at
+        while at < len && is_alpha(slice[at]) { at += 1 }
+        let .Some(m) = parse_month_name(slice, m_start, at) else { return .None }
+        month = m
+        while at < len && (is_space(slice[at]) || slice[at] == '-' || slice[at] == ',') { at += 1 }
+        let .Some((y, y_len)) = read_uint(slice, mut at, 4) else { return .None }
+        if y_len == 2 {
+            year = if y >= 50 { 1900 + y } else { 2000 + y }
+        } else if y_len == 3 {
+            year = 1900 + y
+        } else if y_len == 4 {
+            year = y
+        } else {
+            return .None
+        }
+    } else if is_alpha(slice[at]) {
+        // Month-first: "Nov 20, 2026 [HH:MM[:SS]] [TZ]" or asctime "Nov 20 HH:MM:SS YYYY"
+        let m_start = at
+        while at < len && is_alpha(slice[at]) { at += 1 }
+        let .Some(m) = parse_month_name(slice, m_start, at) else { return .None }
+        month = m
+        while at < len && (is_space(slice[at]) || slice[at] == '-') { at += 1 }
+        let .Some((d, d_len)) = read_uint(slice, mut at, 2) else { return .None }
+        if d_len == 0 || d < 1 || d > 31 { return .None }
+        day = d
+        while at < len && (is_space(slice[at]) || slice[at] == ',') { at += 1 }
+
+        // Check if time comes before year (asctime: "Nov 20 08:00:00 2026")
+        let save = at
+        if at + 2 < len && is_digit(slice[at]) {
+            let .Some((first_num, flen)) = read_uint(slice, mut at, 4) else { return .None }
+            if at < len && slice[at] == ':' {
+                // Time first!
+                hour = first_num
+                at += 1
+                let .Some((mi, _)) = read_uint(slice, mut at, 2) else { return .None }
+                minute = mi
+                if at < len && slice[at] == ':' {
+                    at += 1
+                    let .Some((sec, _)) = read_uint(slice, mut at, 2) else { return .None }
+                    second = sec
+                }
+                while at < len && is_space(slice[at]) { at += 1 }
+                let .Some((y, y_len)) = read_uint(slice, mut at, 4) else { return .None }
+                if y_len != 4 { return .None }
+                year = y
+                let .Some(tz_min) = parse_tz_token(slice, mut at) else { return .None }
+                return make_utc_ms(year, month, day, hour, minute, second, millis, tz_min)
+            } else {
+                at = save
+                if flen == 4 {
+                    year = first_num
+                    at += 4
+                } else if flen == 2 {
+                    year = if first_num >= 50 { 1900 + first_num } else { 2000 + first_num }
+                    at += 2
+                } else {
+                    return .None
+                }
+            }
+        } else {
+            return .None
+        }
+    } else {
+        return .None
+    }
+
+    while at < len && is_space(slice[at]) { at += 1 }
+    if at < len && is_digit(slice[at]) {
+        let .Some((h, h_len)) = read_uint(slice, mut at, 2) else { return .None }
+        if h_len == 0 || at >= len || slice[at] != ':' { return .None }
+        hour = h
+        at += 1
+        let .Some((mi, mi_len)) = read_uint(slice, mut at, 2) else { return .None }
+        if mi_len == 0 { return .None }
+        minute = mi
+        if at < len && slice[at] == ':' {
+            at += 1
+            let .Some((sec, sec_len)) = read_uint(slice, mut at, 2) else { return .None }
+            if sec_len == 0 { return .None }
+            second = sec
+            if at < len && slice[at] == '.' {
+                at += 1
+                let mult: i64 = 100
+                while at < len && is_digit(slice[at]) {
+                    if mult > 0 {
+                        millis += (slice[at] - '0').to_i64() * mult
+                        mult = mult / 10
+                    }
+                    at += 1
+                }
+            }
+        }
+    }
+
+    let .Some(tz_min) = parse_tz_token(slice, mut at) else { return .None }
+    while at < len && is_space(slice[at]) { at += 1 }
+    // Allow trailing parenthesized comment or empty tail
+    if at < len && slice[at] != '(' {
+        // Also tolerate trailing timezone like `GMT` after `+0000`? Usually not needed, check strictly.
+        return .None
+    }
+
+    make_utc_ms(year, month, day, hour, minute, second, millis, tz_min)
+}
+
+/// Parses a feed or email date string into UTC milliseconds since 1970-01-01T00:00:00Z.
+pub fn parse_date_ms(raw: str) -> Option<i64> {
+    let bytes: [u8] = raw
+    let start: u64 = 0
+    let end = bytes.len()
+    while start < end && is_space(bytes[start]) { start += 1 }
+    while end > start && is_space(bytes[end - 1]) { end -= 1 }
+    if start == end || end - start > 128 {
+        return .None
+    }
+    let trimmed = bytes[start..end]
+    if parse_iso(trimmed) is .Some(ms) {
+        return .Some(ms)
+    }
+    parse_rfc2822(trimmed)
+}
+
+/// Normalizes a feed date to `YYYY-MM-DDTHH:MM:SSZ`, or returns the raw string unchanged if
+/// unparseable (matches `server/src/feed-text.ts:normalizeDate`).
+pub fn normalize_feed_date(raw: Option<str>) -> Option<str> {
+    let .Some(s) = raw else { return .None }
+    if s.is_empty() {
+        return .None
+    }
+    match parse_date_ms(s) {
+        .Some(ms) => .Some(format_iso_seconds(ms)),
+        .None => .Some(s.clone()),
+    }
+}
+
+/// Formats an email `Date` header the way `postal-mime` does: full ISO string with `.mmmZ`
+/// if parseable, otherwise the raw header value verbatim.
+pub fn normalize_mail_date(raw: str) -> str {
+    match parse_date_ms(raw) {
+        .Some(ms) => format_iso_ms(ms),
+        .None => raw.clone(),
+    }
+}
+
+test "date parsing and formatting" {
+    assert normalize_feed_date(.Some("Thu, 20 Nov 2026 08:00:00 GMT")) == .Some("2026-11-20T08:00:00Z")
+    assert normalize_feed_date(.Some("2026-11-22T10:00:00Z")) == .Some("2026-11-22T10:00:00Z")
+    assert normalize_feed_date(.Some("2026-11-22T12:30:45+02:30")) == .Some("2026-11-22T10:00:45Z")
+    assert normalize_feed_date(.Some("Thu, 26 Nov 2026 12:00:00 +0000")) == .Some("2026-11-26T12:00:00Z")
+    assert normalize_feed_date(.Some("Fri, 27 Nov 2026 09:00:00 EST")) == .Some("2026-11-27T14:00:00Z")
+    assert normalize_feed_date(.Some("2026-11-22")) == .Some("2026-11-22T00:00:00Z")
+    assert normalize_feed_date(.Some("not a date")) == .Some("not a date")
+    assert normalize_feed_date(.None) == .None
+    assert normalize_mail_date("Thu, 26 Nov 2026 12:00:00 +0000") == "2026-11-26T12:00:00.000Z"
+}

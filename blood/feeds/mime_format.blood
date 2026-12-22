@@ -1,0 +1,582 @@
+/// Text/HTML conversion, RFC 3676 format=flowed unfolding, and forwarded message header
+/// formatting ported from `postal-mime/src/text-format.ts` and `mime-node.ts`.
+namespace feeds.mime_format
+
+/// Escapes `<`, `>`, `"`, `'`, `?`, `&` as `&#xHH;` after trimming (matches `text-format.ts:escapeHtml`).
+pub fn postal_escape_html(raw: str) -> str {
+    let s: view str = feeds.text.js_trim_view(raw)
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let out = std.text.Builder.with_capacity(n + 16)
+    let start: u64 = 0
+    for i in 0..n {
+        let b = bytes[i]
+        if b == '<' || b == '>' || b == '"' || b == '\'' || b == '?' || b == '&' {
+            if i > start { out.push_str(s[start..i]) }
+            out.push_str("&#x")
+            out.push_hex(b.to_u64(), 2, .Upper)
+            out.push_byte(';')
+            start = i + 1
+        }
+    }
+    if start < n {
+        out.push_str(s[start..n])
+    }
+    out.finish()
+}
+
+/// Converts plain text to a minimal HTML `<div>` (matches `text-format.ts:textToHtml`).
+pub fn text_to_html(s: str) -> str {
+    let esc = postal_escape_html(s)
+    let bytes: [u8] = esc
+    let n = bytes.len()
+    let out = std.text.Builder.with_capacity(n + 24)
+    out.push_str("<div>")
+    let pos: u64 = 0
+    let nl = std.bytes.find_byte(bytes, 0, n, '\n')
+    while nl < n {
+        if nl > pos { out.push_str(esc[pos..nl]) }
+        out.push_str("<br />")
+        pos = nl + 1
+        nl = std.bytes.find_byte(bytes, pos, n, '\n')
+    }
+    if pos < n {
+        out.push_str(esc[pos..n])
+    }
+    out.push_str("</div>")
+    out.finish()
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+fn eq_ci_at(bytes: [u8], at: u64, lit: str) -> bool {
+    if at + lit.len() > bytes.len() { return false }
+    for i in 0..lit.len() {
+        if ascii_lower(bytes[at + i]) != lit.byte(i) { return false }
+    }
+    true
+}
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn replace_blocks_ci(s: str, open: str, open_to_gt: bool, close: str, close_to_gt: bool, rep: str) -> str {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let out = std.text.Builder.with_capacity(n)
+    let copied: u64 = 0
+    let pos: u64 = 0
+    let olen = open.len()
+    let clen = close.len()
+
+    while pos < n {
+        let lt = std.bytes.find_byte(bytes, pos, n, '<')
+        if lt >= n { break }
+        let open_ok = eq_ci_at(bytes, lt, open)
+            && (!open_to_gt || lt + olen >= n || !is_word_byte(bytes[lt + olen]))
+        if !open_ok {
+            pos = lt + 1
+            continue
+        }
+        let body_start = lt + olen
+        if open_to_gt {
+            let gt = std.bytes.find_byte(bytes, body_start, n, '>')
+            if gt >= n { break }
+            body_start = gt + 1
+        }
+        // Find closer
+        let cpos = body_start
+        let found_end: Option<u64> = .None
+        while cpos < n {
+            let candidate = if close.byte(0) == '<' {
+                std.bytes.find_byte(bytes, cpos, n, '<')
+            } else {
+                std.bytes.find_byte(bytes, cpos, n, close.byte(0))
+            }
+            if candidate >= n { break }
+            let close_ok = eq_ci_at(bytes, candidate, close)
+                && (!close_to_gt || candidate + clen >= n || !is_word_byte(bytes[candidate + clen]))
+            if close_ok {
+                let end_at = candidate + clen
+                if close_to_gt {
+                    let gt = std.bytes.find_byte(bytes, end_at, n, '>')
+                    if gt >= n { break }
+                    end_at = gt + 1
+                }
+                found_end = .Some(end_at)
+                break
+            }
+            cpos = candidate + 1
+        }
+        let .Some(end_at) = found_end else { break }
+        if lt > copied { out.push_str(s[copied..lt]) }
+        out.push_str(rep)
+        copied = end_at
+        pos = end_at
+    }
+    if copied < n {
+        out.push_str(s[copied..n])
+    }
+    out.finish()
+}
+
+/// Linear-time HTML-to-text conversion matching `postal-mime/src/text-format.ts:htmlToText`.
+pub fn html_to_text(raw: str) -> str {
+    // 1. Replace line terminators with \x01 placeholder
+    let bytes: [u8] = raw
+    let n = bytes.len()
+    let ph = std.text.Builder.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b == '\r' {
+            ph.push_byte(1u8)
+            if i + 1 < n && bytes[i + 1] == '\n' { i += 2 } else { i += 1 }
+        } else if b == '\n' {
+            ph.push_byte(1u8)
+            i += 1
+        } else if b >= 0x80u8 {
+            let dec = std.text.decode_char(raw, i)
+            if dec.c == 0x2028u32 || dec.c == 0x2029u32 {
+                ph.push_byte(1u8)
+            } else {
+                ph.push_str(raw[i..i + dec.len])
+            }
+            i += dec.len
+        } else {
+            ph.push_byte(b)
+            i += 1
+        }
+    }
+    let s = ph.finish()
+
+    // 2. Strip comments, script, style blocks
+    s = replace_blocks_ci(s, "<!--", false, "-->", false, " ")
+    s = replace_blocks_ci(s, "<script", true, "</script", true, " ")
+    s = replace_blocks_ci(s, "<style", true, "</style", true, " ")
+
+    // 3. Strip up to last <body...>, </head...>, <!doctype...> and from first </body...>, </html...>
+    let sb: [u8] = s
+    let sn = sb.len()
+    let last_gt = for k in 0..sn {
+        let idx = sn - 1 - k
+        if sb[idx] == '>' { break idx }
+    } else {
+        sn
+    }
+    if last_gt < sn {
+        let cut_start: u64 = 0
+        for tag in ["<body", "</head", "<!doctype"] {
+            let p = cut_start
+            let found = cut_start
+            let has_match = false
+            while p < last_gt {
+                let lt = std.bytes.find_byte(sb, p, last_gt, '<')
+                if lt >= last_gt { break }
+                if eq_ci_at(sb, lt, tag) && (lt + tag.len() >= sn || !is_word_byte(sb[lt + tag.len()])) {
+                    found = lt
+                    has_match = true
+                }
+                p = lt + 1
+            }
+            if has_match {
+                let gt = std.bytes.find_byte(sb, found, sn, '>')
+                if gt < sn {
+                    cut_start = gt + 1
+                }
+            }
+        }
+        let cut_end = sn
+        for tag in ["</body", "</html"] {
+            let p = cut_start
+            while p < last_gt && p < cut_end {
+                let lt = std.bytes.find_byte(sb, p, last_gt, '<')
+                if lt >= last_gt || lt >= cut_end { break }
+                if eq_ci_at(sb, lt, tag) && (lt + tag.len() >= sn || !is_word_byte(sb[lt + tag.len()])) {
+                    cut_end = lt
+                    break
+                }
+                p = lt + 1
+            }
+        }
+        if cut_start > 0 || cut_end < sn {
+            s = s[cut_start..cut_end].clone()
+        }
+    }
+
+    // 4. Single-pass tag rewrite over s
+    let tb: [u8] = s
+    let tn = tb.len()
+    let out = std.text.Builder.with_capacity(tn)
+    let pos: u64 = 0
+    while pos < tn {
+        let lt = std.bytes.find_byte(tb, pos, tn, '<')
+        if lt >= tn {
+            out.push_str(s[pos..tn])
+            break
+        }
+        let gt = std.bytes.find_byte(tb, lt + 1, tn, '>')
+        if gt >= tn {
+            out.push_str(s[pos..tn])
+            break
+        }
+        if lt > pos {
+            out.push_str(s[pos..lt])
+        }
+        // Inspect tag name
+        let closing = lt + 1 < gt && tb[lt + 1] == '/'
+        let name_start = if closing { lt + 2 } else { lt + 1 }
+        let name_end = name_start
+        while name_end < gt && is_word_byte(tb[name_end]) {
+            name_end += 1
+        }
+        let tname = std.text.ascii_lower_str(s[name_start..name_end].clone())
+        let after_gt = gt + 1
+
+        if !closing && tname == "br" {
+            out.push_byte('\n')
+        } else if tname == "p" || tname == "div" || tname == "table" || tname == "tr" || tname == "td" || tname == "th" {
+            out.push_str("\n\n")
+        } else if !closing && tname == "a" {
+            if feeds.text.attr(s[lt..gt + 1].clone(), "href") is .Some(href) && !href.is_empty() {
+                out.push_str(" (")
+                out.push_str(href)
+                out.push_str(") ")
+            }
+        } else if tname == "span" || tname == "em" || tname == "i" || tname == "strong" || tname == "b" || tname == "u" || tname == "a" {
+            // drop inline formatting tags with no space
+        } else if !closing && tname == "li" {
+            out.push_str("* ")
+            while after_gt < tn && (tb[after_gt] == 1u8 || tb[after_gt] == '\n' || tb[after_gt] == ' ' || tb[after_gt] == '\t' || tb[after_gt] == '\r') {
+                after_gt += 1
+            }
+        } else if !closing && tname == "hr" && s[name_start..name_end] == "hr" {
+            out.push_str("\n-------------\n")
+        } else {
+            out.push_byte(' ')
+        }
+        pos = after_gt
+    }
+
+    // 5. Restore \x01 -> \n, collapse [ \t]+ -> ' ', blank lines, \n\n+ -> \n\n, trim leading/trailing \n to single \n
+    let stage1 = out.finish()
+    let b1: [u8] = stage1
+    let n1 = b1.len()
+    let norm2 = std.text.Builder.with_capacity(n1)
+    let k: u64 = 0
+    let in_sp = false
+    while k < n1 {
+        let b = b1[k]
+        if b == 1u8 || b == '\n' {
+            norm2.push_byte('\n')
+            in_sp = false
+            k += 1
+        } else if b == ' ' || b == '\t' {
+            if !in_sp {
+                norm2.push_byte(' ')
+                in_sp = true
+            }
+            k += 1
+        } else if b < 0x80u8 {
+            norm2.push_byte(b)
+            in_sp = false
+            k += 1
+        } else {
+            let dec = std.text.decode_char(stage1, k)
+            norm2.push_str(stage1[k..k + dec.len])
+            in_sp = false
+            k += dec.len
+        }
+    }
+    let stage2 = norm2.finish()
+
+    // Clear whitespace-only lines and collapse >2 consecutive newlines
+    let lines = std.text.split(stage2, "\n")
+    let out2 = std.text.Builder.with_capacity(stage2.len())
+    let nl_run: u64 = 0
+    for li in 0..lines.len() {
+        let line = lines[li]
+        let trimmed = feeds.text.js_trim(line)
+        if li > 0 {
+            if nl_run < 2 {
+                out2.push_byte('\n')
+            }
+            nl_run += 1
+        }
+        if !trimmed.is_empty() {
+            out2.push_str(line)
+            nl_run = 0
+        }
+    }
+    let stage3 = out2.finish()
+    // Collapse leading \n+ -> \n and trailing \n+ -> \n
+    let s3b: [u8] = stage3
+    let s3n = s3b.len()
+    let l_nl: u64 = 0
+    while l_nl < s3n && s3b[l_nl] == '\n' { l_nl += 1 }
+    let r_nl = s3n
+    while r_nl > l_nl && s3b[r_nl - 1] == '\n' { r_nl -= 1 }
+    let trimmed_nl = if l_nl == s3n {
+        if s3n > 0 { "\n" } else { "" }
+    } else {
+        let bld = std.text.Builder.with_capacity(s3n)
+        if l_nl > 0 { bld.push_byte('\n') }
+        bld.push_str(stage3[l_nl..r_nl])
+        if r_nl < s3n { bld.push_byte('\n') }
+        bld.finish()
+    }
+    feeds.text.decode_entities(trimmed_nl)
+}
+
+/// Unfolds RFC 3676 `format=flowed` text (`delsp=yes|no`), matching `mime-node.ts:decodeFlowedText`.
+pub fn decode_flowed_text(s: str, del_sp: bool) -> str {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let out = std.text.Builder.with_capacity(n)
+    let flowed = false
+    let depth: u64 = 0
+    let line_start: u64 = 0
+    let last_ended_space = false
+
+    loop {
+        let line_end = std.bytes.find_byte(bytes, line_start, n, '\n')
+        let qdepth: u64 = 0
+        while line_start + qdepth < line_end && bytes[line_start + qdepth] == '>' {
+            qdepth += 1
+        }
+        let content_start = if line_start + qdepth < line_end && bytes[line_start + qdepth] == ' ' {
+            line_start + qdepth + 1
+        } else {
+            line_start + qdepth
+        }
+        let content: view str = s[content_start..line_end]
+        let is_sig = content == "-- "
+
+        if flowed && qdepth == depth && !is_sig {
+            if del_sp && last_ended_space && out.len() > 0 {
+                out.truncate(out.len() - 1)
+            }
+            out.push_str(content)
+        } else {
+            if line_start > 0 {
+                out.push_byte('\n')
+            }
+            if qdepth > 0 {
+                out.push_str(s[line_start..line_end])
+            } else {
+                out.push_str(content)
+            }
+        }
+
+        last_ended_space = content.len() > 0 && bytes[line_end - 1] == ' '
+        flowed = !is_sig && last_ended_space
+        depth = qdepth
+
+        if line_end >= n {
+            break
+        }
+        line_start = line_end + 1
+    }
+    out.finish()
+}
+
+fn format_mailbox_text(m: feeds.address.Mailbox) -> str {
+    if !m.name.is_empty() {
+        "${m.name} <${m.address}>"
+    } else {
+        m.address.clone()
+    }
+}
+
+fn format_addresses_text(addrs: [feeds.address.ParsedAddress]) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..addrs.len() {
+        if i > 0 { out.push_str(", ") }
+        let a = addrs[i]
+        match a.group {
+            .Some(ms) => {
+                out.push_str(a.name)
+                out.push_byte(':')
+                for j in 0..ms.len() {
+                    if j > 0 { out.push_str(", ") }
+                    out.push_str(format_mailbox_text(ms[j]))
+                }
+                out.push_byte(';')
+            }
+            .None => out.push_str(format_mailbox_text(feeds.address.Mailbox { name: a.name.clone(), address: a.address.clone() })),
+        }
+    }
+    out.finish()
+}
+
+fn is_mailto_safe(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        || b == '-' || b == '.' || b == '_' || b == '~' || b == '!' || b == '$'
+        || b == '\'' || b == '(' || b == ')' || b == '*' || b == '+' || b == ','
+        || b == ';' || b == ':' || b == '@'
+}
+
+fn encode_mailto(address: str) -> str {
+    let bytes: [u8] = address
+    let n = bytes.len()
+    let out = std.text.Builder.with_capacity(n)
+    for i in 0..n {
+        let b = bytes[i]
+        if b < 128u8 && is_mailto_safe(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+    }
+    out.finish()
+}
+
+fn format_mailbox_html(m: feeds.address.Mailbox) -> str {
+    let href = postal_escape_html(encode_mailto(m.address))
+    let label = if !m.name.is_empty() {
+        postal_escape_html(m.name)
+    } else {
+        postal_escape_html("<${m.address}>")
+    }
+    "<a href=\"mailto:${href}\" class=\"postal-email-address\">${label}</a>"
+}
+
+fn format_addresses_html(addrs: [feeds.address.ParsedAddress]) -> str {
+    let parts: Vec<str> = []
+    for i in 0..addrs.len() {
+        if i > 0 {
+            parts.push("<span class=\"postal-email-address-separator\">, </span>")
+        }
+        let a = addrs[i]
+        match a.group {
+            .Some(ms) => {
+                let gname = postal_escape_html(a.name)
+                parts.push("<span class=\"postal-email-address-group\">${gname}:</span>")
+                for j in 0..ms.len() {
+                    if j > 0 {
+                        parts.push("<span class=\"postal-email-address-separator\">, </span>")
+                    }
+                    parts.push(format_mailbox_html(ms[j]))
+                }
+                parts.push("<span class=\"postal-email-address-group\">;</span>")
+            }
+            .None => parts.push(format_mailbox_html(feeds.address.Mailbox { name: a.name.clone(), address: a.address.clone() })),
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+/// Formats an inline forwarded `message/rfc822` header block as plain text.
+pub fn format_submessage_text_header(
+    from: Option<feeds.address.ParsedAddress>,
+    subject: Option<str>,
+    date: Option<str>,
+    to: Vec<feeds.address.ParsedAddress>,
+    cc: Vec<feeds.address.ParsedAddress>,
+    bcc: Vec<feeds.address.ParsedAddress>,
+) -> str {
+    let keys: Vec<str> = []
+    let vals: Vec<str> = []
+    if from is .Some(f) {
+        keys.push("From")
+        vals.push(format_addresses_text([f.clone()]))
+    }
+    if subject is .Some(subj) && !subj.is_empty() {
+        keys.push("Subject")
+        vals.push(subj.clone())
+    }
+    if date is .Some(d) && !d.is_empty() {
+        keys.push("Date")
+        vals.push(d.clone())
+    }
+    if !to.is_empty() {
+        keys.push("To")
+        vals.push(format_addresses_text(to))
+    }
+    if !cc.is_empty() {
+        keys.push("Cc")
+        vals.push(format_addresses_text(cc))
+    }
+    if !bcc.is_empty() {
+        keys.push("Bcc")
+        vals.push(format_addresses_text(bcc))
+    }
+
+    let max_k: u64 = 0
+    for k in keys {
+        if k.len() > max_k { max_k = k.len() }
+    }
+    let lines: Vec<str> = []
+    let max_line: u64 = 0
+    for idx in 0..keys.len() {
+        let pad = max_k - keys[idx].len()
+        let bld = std.text.Builder.new()
+        bld.push_str(keys[idx])
+        bld.push_str(": ")
+        for _ in 0..pad { bld.push_byte(' ') }
+        bld.push_str(feeds.text.js_trim(vals[idx]))
+        let line = bld.finish()
+        if line.len() > max_line { max_line = line.len() }
+        lines.push(move line)
+    }
+    let dashes = std.text.Builder.with_capacity(max_line)
+    for _ in 0..max_line { dashes.push_byte('-') }
+    let sep = dashes.finish()
+    let body = std.text.join(lines, "\n")
+    "\n${sep}\n${body}\n${sep}\n"
+}
+
+/// Formats an inline forwarded `message/rfc822` header block as HTML.
+pub fn format_submessage_html_header(
+    from: Option<feeds.address.ParsedAddress>,
+    subject: Option<str>,
+    date: Option<str>,
+    to: Vec<feeds.address.ParsedAddress>,
+    cc: Vec<feeds.address.ParsedAddress>,
+    bcc: Vec<feeds.address.ParsedAddress>,
+) -> str {
+    let rows: Vec<str> = []
+    if from is .Some(f) {
+        let rendered = format_addresses_html([f.clone()])
+        rows.push("<div class=\"postal-email-header-key\">From</div><div class=\"postal-email-header-value\">${rendered}</div>")
+    }
+    if subject is .Some(subj) && !subj.is_empty() {
+        let esc = postal_escape_html(subj)
+        rows.push("<div class=\"postal-email-header-key\">Subject</div><div class=\"postal-email-header-value postal-email-header-subject\">${esc}</div>")
+    }
+    if date is .Some(d) && !d.is_empty() {
+        let esc = postal_escape_html(d)
+        rows.push("<div class=\"postal-email-header-key\">Date</div><div class=\"postal-email-header-value postal-email-header-date\" data-date=\"${esc}\">${esc}</div>")
+    }
+    if !to.is_empty() {
+        let rendered = format_addresses_html(to)
+        rows.push("<div class=\"postal-email-header-key\">To</div><div class=\"postal-email-header-value\">${rendered}</div>")
+    }
+    if !cc.is_empty() {
+        let rendered = format_addresses_html(cc)
+        rows.push("<div class=\"postal-email-header-key\">Cc</div><div class=\"postal-email-header-value\">${rendered}</div>")
+    }
+    if !bcc.is_empty() {
+        let rendered = format_addresses_html(bcc)
+        rows.push("<div class=\"postal-email-header-key\">Bcc</div><div class=\"postal-email-header-value\">${rendered}</div>")
+    }
+    if rows.is_empty() {
+        return "<div class=\"postal-email-header\"></div>"
+    }
+    let inner = std.text.join(rows, "</div>\n<div class=\"postal-email-header-row\">")
+    "<div class=\"postal-email-header\"><div class=\"postal-email-header-row\">${inner}</div></div>"
+}
+
+test "text_to_html, html_to_text, and format=flowed" {
+    assert text_to_html("a < b\nc") == "<div>a &#x3C; b<br />c</div>"
+    assert decode_flowed_text("hello \nworld\n> quoted \n> line\n-- \nsig", false) == "hello world\n> quoted line\n-- \nsig"
+    assert decode_flowed_text("foo \nbar", true) == "foobar"
+    let plain = html_to_text("<html><head><style>p{color:red}</style></head><body><p>Hello <b>world</b></p><br>Next</body></html>")
+    assert plain.contains("Hello world")
+    assert plain.contains("Next")
+    assert !plain.contains("color:red")
+}

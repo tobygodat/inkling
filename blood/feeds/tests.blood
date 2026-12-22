@@ -1,0 +1,250 @@
+/// Ported unit and fixture tests covering `server/test/feeds.test.ts`,
+/// `server/test/newsletter.test.ts`, `server/test/save.test.ts`, and hostile inputs.
+namespace feeds.tests
+
+const LONG_SENTENCE: str = "The tide rose steadily across the salt marsh while curlews called along the channel. "
+
+fn long_body() -> str {
+    let b = std.text.Builder.new()
+    for _ in 0..8u64 {
+        b.push_str(LONG_SENTENCE)
+    }
+    b.finish()
+}
+
+test "feeds.test.ts fixtures: RSS, Atom, autodiscovery, inline vs linked staging" {
+    let body = long_body()
+    let rss = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<rss version=\"2.0\" xmlns:content=\"http://purl.org/rss/1.0/modules/content/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">
+  <channel>
+    <title>The Shore &amp; Flats</title>
+    <link>https://shore.example/</link>
+    <item>
+      <guid>shore-1</guid>
+      <title><![CDATA[Morning on the Marsh]]></title>
+      <link>https://shore.example/marsh</link>
+      <dc:creator>Ana Lima</dc:creator>
+      <pubDate>Thu, 20 Nov 2026 08:00:00 GMT</pubDate>
+      <content:encoded><![CDATA[<p>${body}</p>]]></content:encoded>
+    </item>
+  </channel>
+</rss>"
+
+    let atom = "<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<feed xmlns=\"http://www.w3.org/2005/Atom\">
+  <title>Field Notes</title>
+  <link href=\"https://notes.example/\" rel=\"alternate\"/>
+  <entry>
+    <id>tag:notes.example,2026:post-1</id>
+    <title>Winter Birds</title>
+    <link href=\"/winter-birds\" rel=\"alternate\"/>
+    <author><name>Samira Chen</name></author>
+    <updated>2026-11-22T10:00:00Z</updated>
+    <summary>A short teaser only.</summary>
+  </entry>
+</feed>"
+
+    let site_home = "<!doctype html><html><head><title>The Shore</title><link rel=\"alternate\" type=\"application/rss+xml\" href=\"/rss.xml\"></head><body>Home</body></html>"
+    assert feeds.discover_feed_url(site_home, "https://shore.example/") == .Some("https://shore.example/rss.xml")
+
+    let .Some(parsed_rss) = feeds.parse_feed(rss, "https://shore.example/rss.xml") else { assert false; return }
+    assert parsed_rss.title == "The Shore & Flats"
+    assert parsed_rss.items.len() == 1
+    assert feeds.staging.has_full_inline_content(parsed_rss.items[0])
+    let rss_fid = feeds.staging.feed_id_for_url("https://shore.example/rss.xml")
+    assert feeds.staging.is_feed_id(rss_fid)
+
+    let rss_staged = feeds.staging.finalize_feed_item(rss_fid, parsed_rss.title, parsed_rss.items[0], .None, .None)
+    assert rss_staged is .Ready { item }
+        && item.title == "Morning on the Marsh"
+        && item.author == .Some("Ana Lima")
+        && item.site == "The Shore & Flats"
+        && item.url == "https://shore.example/marsh"
+        && item.html.contains("The Shore &amp; Flats")
+        && item.html.contains("curlews called")
+
+    let .Some(parsed_atom) = feeds.parse_feed(atom, "https://notes.example/atom.xml") else { assert false; return }
+    assert parsed_atom.title == "Field Notes"
+    assert parsed_atom.items.len() == 1
+    assert !feeds.staging.has_full_inline_content(parsed_atom.items[0])
+    assert parsed_atom.items[0].link == .Some("https://notes.example/winter-birds")
+    assert parsed_atom.items[0].author == .Some("Samira Chen")
+
+    let linked_html = "<!doctype html><html><head><title>Winter Birds</title></head><body><article><h1>Winter Birds</h1><p>${body}</p></article></body></html>"
+    let atom_fid = feeds.staging.feed_id_for_url("https://notes.example/atom.xml")
+    let atom_staged = feeds.staging.finalize_feed_item(
+        atom_fid,
+        parsed_atom.title,
+        parsed_atom.items[0],
+        .Some("https://notes.example/winter-birds"),
+        .Some(linked_html),
+    )
+    assert atom_staged is .Ready { item }
+        && item.title == "Winter Birds"
+        && item.author == .Some("Samira Chen")
+        && item.site == "Field Notes"
+        && item.url == "https://notes.example/winter-birds"
+}
+
+test "newsletter.test.ts fixtures: address matching, multipart HTML, plain text, dedup" {
+    assert feeds.staging.matches_newsletter_address("read@tobygodat.com", "read@tobygodat.com")
+    assert feeds.staging.matches_newsletter_address("READ+substack@tobygodat.com", "read@tobygodat.com")
+    assert !feeds.staging.matches_newsletter_address("other@tobygodat.com", "read@tobygodat.com")
+    assert !feeds.staging.matches_newsletter_address("read@other.com", "read@tobygodat.com")
+
+    let multipart = std.text.join([
+        "From: \"Stratechery\" <email@stratechery.example>",
+        "To: read@tobygodat.com",
+        "Subject: Aggregation and the Edge",
+        "Date: Thu, 26 Nov 2026 12:00:00 +0000",
+        "Message-ID: <issue-42@stratechery.example>",
+        "Content-Type: multipart/alternative; boundary=\"b1\"",
+        "",
+        "--b1",
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        "Plain text edition.",
+        "--b1",
+        "Content-Type: text/html; charset=utf-8",
+        "",
+        "<html><body><article><h1>Aggregation and the Edge</h1><p>This week on the web.</p></article></body></html>",
+        "--b1--",
+        "",
+    ], "\r\n")
+
+    let plain = std.text.join([
+        "From: \"Matt Levine\" <mlevine@bloomberg.example>",
+        "To: read+finance@tobygodat.com",
+        "Subject: Money Stuff: Bonds",
+        "Date: Fri, 27 Nov 2026 14:00:00 +0000",
+        "Message-ID: <issue-99@bloomberg.example>",
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        "First paragraph of the letter.",
+        "",
+        "Second paragraph with a <tag> & details.",
+        "",
+    ], "\r\n")
+
+    let wrong_env = feeds.staging.NewsletterEnvelope {
+        from: "spam@example.com",
+        to: "someoneelse@tobygodat.com",
+        raw_size: plain.len(),
+    }
+    assert feeds.process_newsletter(wrong_env, .None, plain, "2026-12-01T00:00:00Z")
+        == .Reject { reason: "Unknown recipient." }
+
+    let html_env = feeds.staging.NewsletterEnvelope {
+        from: "email@stratechery.example",
+        to: "read@tobygodat.com",
+        raw_size: multipart.len(),
+        header_message_id: .Some("<issue-42@stratechery.example>"),
+    }
+    let html_res = feeds.process_newsletter(html_env, .None, multipart, "2026-12-01T00:00:00Z")
+    assert html_res is .Ready { item }
+        && item.title == "Aggregation and the Edge"
+        && item.author == "Stratechery"
+        && item.site == "Stratechery"
+        && item.published == "2026-11-26T12:00:00Z"
+        && item.url.starts_with("https://tobygodat.com/newsletters/")
+        && item.html.contains("This week on the web.")
+        && item.html.contains("<meta property=\"og:site_name\" content=\"Stratechery\">")
+
+    let plain_env = feeds.staging.NewsletterEnvelope {
+        from: "mlevine@bloomberg.example",
+        to: "read+finance@tobygodat.com",
+        raw_size: plain.len(),
+        header_message_id: .Some("<issue-99@bloomberg.example>"),
+    }
+    let plain_res = feeds.process_newsletter(plain_env, .None, plain, "2026-12-01T00:00:00Z")
+    assert plain_res is .Ready { item }
+        && item.title == "Money Stuff: Bonds"
+        && item.author == "Matt Levine"
+        && item.site == "Matt Levine"
+        && item.published == "2026-11-27T14:00:00Z"
+        && item.html.contains("<p>First paragraph of the letter.</p>")
+        && item.html.contains("&lt;tag&gt; &amp; details.")
+}
+
+test "save.test.ts fixtures: public URL rules, canonicalization, HTML wrapping, settle validation" {
+    for bad in [
+        "http://127.0.0.1/secret",
+        "http://localhost:8787/",
+        "http://169.254.169.254/latest",
+        "http://[::ffff:127.0.0.1]/",
+        "file:///etc/passwd",
+    ] {
+        assert feeds.validate_save_input(bad, .None, .None).is_err()
+    }
+
+    // Public domains starting with fc/fd must not be mistaken for IPv6 ULA
+    let fda = feeds.validate_save_input("https://fda.gov/news#top", .None, .None)
+    assert fda is .Ok(v) && v.canonical_url == "https://fda.gov/news" && feeds.staging.is_book_id(v.book_id)
+
+    assert feeds.staging.is_html_content_type("text/html; charset=utf-8")
+    assert feeds.staging.is_html_content_type("application/xhtml+xml")
+    assert feeds.staging.is_html_content_type("text/plain")
+    assert !feeds.staging.is_html_content_type("image/png")
+
+    let prep = feeds.staging.prepare_saved_html("<article><p>Subscriber text.</p></article>", .Some("Private Essay"))
+    assert prep is .Ok(p) && p.html.contains("<title>Private Essay</title>") && p.html.contains("Subscriber text.")
+
+    assert feeds.staging.prepare_saved_html("", .None)
+        == .Err(feeds.text.Refusal { status: 422, message: "That page was empty." })
+
+    let bid = feeds.sha256.hex("https://shore.example/2026/tide")
+    assert feeds.staging.validate_settle_incoming("imported", .Some(bid.clone()), .None)
+        == .Ok(.Imported { book_id: bid })
+    assert feeds.staging.validate_settle_incoming("imported", .Some("not-hex"), .None).is_err()
+    assert feeds.staging.validate_settle_incoming("failed", .None, .Some("boom"))
+        == .Ok(.Failed { error: "boom" })
+
+    let page = feeds.staging.render_save_page(false, "https://shore.example/bookmarklet")
+    assert page.contains("Saved to Inkling")
+    assert page.contains("https://shore.example/bookmarklet")
+}
+
+test "hostile inputs: deep nesting, excessive parts, excessive headers, broken XML never trap" {
+    // Deep multipart nesting exceeding limit returns EMAXNESTINGDEPTH error cleanly
+    let deep = std.text.Builder.new()
+    deep.push_str("Content-Type: multipart/mixed; boundary=\"b0\"\r\n\r\n")
+    for i in 0..12u64 {
+        let next = i + 1
+        deep.push_str("--b${i}\r\nContent-Type: multipart/mixed; boundary=\"b${next}\"\r\n\r\n")
+    }
+    let deep_str = deep.finish()
+    let tight = feeds.mime.ParseLimits { max_nesting_depth: 5 }
+    let res_deep = feeds.mime.parse_email_with_limits(deep_str, tight)
+    assert res_deep is .Err(e) && e.code == "EMAXNESTINGDEPTH"
+
+    // Many empty parts hit EMAXPARTCOUNT cleanly
+    let many = std.text.Builder.new()
+    many.push_str("Content-Type: multipart/mixed; boundary=\"x\"\r\n\r\n")
+    for _ in 0..30u64 {
+        many.push_str("--x\r\n\r\n")
+    }
+    let many_str = many.finish()
+    let res_many = feeds.mime.parse_email_with_limits(many_str, feeds.mime.ParseLimits { max_part_count: 10 })
+    assert res_many is .Err(e) && e.code == "EMAXPARTCOUNT"
+
+    // Header size budget hits EMAXHEADERSIZE cleanly
+    let big_hdr = std.text.Builder.new()
+    for _ in 0..40u64 {
+        big_hdr.push_str("X-H: a\r\n")
+    }
+    let big_hdr_str = big_hdr.finish()
+    let res_hdr = feeds.mime.parse_email_with_limits(big_hdr_str, feeds.mime.ParseLimits { max_headers_size: 512 })
+    assert res_hdr is .Err(e) && e.code == "EMAXHEADERSIZE"
+
+    // Broken/adversarial XML with many unclosed tags parses cleanly without hanging or trapping
+    let broken = std.text.Builder.new()
+    broken.push_str("<rss><channel><title>Broken</title><item><title>Still Works</title>")
+    for _ in 0..500u64 {
+        broken.push_str("<unclosed><foo attr=\"bar\">")
+    }
+    broken.push_str("<link>https://example.com/ok</link></item></channel></rss>")
+    let broken_str = broken.finish()
+    let .Some(pf) = feeds.parse_feed(broken_str, "https://example.com/feed") else { assert false; return }
+    assert pf.items.len() == 1
+    assert pf.items[0].title == "Still Works"
+}

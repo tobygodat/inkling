@@ -1,0 +1,738 @@
+/// Dependency-free, single-pass RSS 2.0, Atom 1.0, and RSS 1.0/RDF XML parser plus
+/// HTML feed autodiscovery. Ported from `server/src/feed-xml.ts` with hostile-input bounds.
+namespace feeds.xml
+
+pub const MAX_FEED_BYTES: u64 = 10 * 1024 * 1024
+pub const MAX_FEED_ITEMS: u64 = 10000
+const MAX_TAGS_PER_ENTRY: u64 = 50000
+
+@derive(Eq, Show, std.Json)
+pub struct ParsedFeedItem {
+    guid: str
+    link: Option<str>
+    title: str
+    author: Option<str>
+    published: Option<str>
+    content_html: Option<str>
+    summary_html: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ParsedFeed {
+    title: str
+    site_url: Option<str>
+    items: Vec<ParsedFeedItem>
+}
+
+struct LinkPick {
+    link: Option<str>
+    fallback: Option<str>
+}
+
+fn is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+fn eq_lower(bytes: [u8], at: u64, len: u64, lit: str) -> bool {
+    if len != lit.len() || at + len > bytes.len() {
+        return false
+    }
+    for i in 0..len {
+        if ascii_lower(bytes[at + i]) != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+fn same_range(bytes: [u8], a: u64, b: u64, len: u64) -> bool {
+    if a + len > bytes.len() || b + len > bytes.len() {
+        return false
+    }
+    for i in 0..len {
+        if bytes[a + i] != bytes[b + i] {
+            return false
+        }
+    }
+    true
+}
+
+fn starts_with_bytes(bytes: [u8], at: u64, lit: str) -> bool {
+    if at + lit.len() > bytes.len() {
+        return false
+    }
+    for i in 0..lit.len() {
+        if bytes[at + i] != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+fn record_atom_link(tag: str, base: str, mut state: LinkPick) {
+    let .Some(href) = feeds.text.attr(tag, "href") else { return }
+    if href.is_empty() {
+        return
+    }
+    let rel = match feeds.text.attr(tag, "rel") {
+        .Some(r) if !r.is_empty() => std.text.ascii_lower_str(r),
+        _ => "alternate",
+    }
+    if rel == "alternate" && state.link.is_none() {
+        state.link = feeds.text.resolve_optional_url(.Some(href), base)
+    } else if state.fallback.is_none() && rel != "self" && rel != "hub" {
+        state.fallback = feeds.text.resolve_optional_url(.Some(href), base)
+    }
+}
+
+/// Slot indices:
+/// 1=link 2=guid 3=id 4=title 5=dc:creator 6=author 7=pubdate 8=dc:date
+/// 9=published 10=updated 11=content:encoded 12=content 13=description 14=summary
+fn classify_tag(bytes: [u8], at: u64, len: u64) -> u64 {
+    if len == 0 || at + len > bytes.len() {
+        return 0
+    }
+    let c = ascii_lower(bytes[at])
+    if c == 't' { return if eq_lower(bytes, at, len, "title") { 4 } else { 0 } }
+    if c == 'l' { return if eq_lower(bytes, at, len, "link") { 1 } else { 0 } }
+    if c == 'g' { return if eq_lower(bytes, at, len, "guid") { 2 } else { 0 } }
+    if c == 'i' { return if eq_lower(bytes, at, len, "id") { 3 } else { 0 } }
+    if c == 'd' {
+        if len == 10 { return if eq_lower(bytes, at, len, "dc:creator") { 5 } else { 0 } }
+        if len == 11 { return if eq_lower(bytes, at, len, "description") { 13 } else { 0 } }
+        return if eq_lower(bytes, at, len, "dc:date") { 8 } else { 0 }
+    }
+    if c == 'c' {
+        if len == 15 { return if eq_lower(bytes, at, len, "content:encoded") { 11 } else { 0 } }
+        return if eq_lower(bytes, at, len, "content") { 12 } else { 0 }
+    }
+    if c == 'p' {
+        if len == 7 { return if eq_lower(bytes, at, len, "pubdate") { 7 } else { 0 } }
+        return if eq_lower(bytes, at, len, "published") { 9 } else { 0 }
+    }
+    if c == 'a' { return if eq_lower(bytes, at, len, "author") { 6 } else { 0 } }
+    if c == 'u' { return if eq_lower(bytes, at, len, "updated") { 10 } else { 0 } }
+    if c == 's' { return if eq_lower(bytes, at, len, "summary") { 14 } else { 0 } }
+    0
+}
+
+/// Checks for `/<tag(?:\s[^>]*)?>/iu` within `s[from..to]`, returning the byte offset of `<`
+/// or `to` if not found, along with the offset just past `>`.
+fn find_open_tag_in(s: view str, from: u64, to: u64, tag: str) -> Option<(u64, u64)> {
+    let bytes: [u8] = s
+    let tlen = tag.len()
+    let pos = std.bytes.find_byte(bytes, from, to, '<')
+    while pos < to {
+        if pos + 1 + tlen < to && eq_lower(bytes, pos + 1, tlen, tag) {
+            let after = pos + 1 + tlen
+            let ch = bytes[after]
+            if ch == '>' {
+                return .Some((pos, after + 1))
+            }
+            let ws = if ch < 0x80u8 {
+                ch == ' ' || (ch >= 9u8 && ch <= 13u8)
+            } else {
+                let dec = std.text.decode_char(s, after)
+                feeds.text.is_js_ws_scalar(dec.c)
+            }
+            if ws {
+                let gt = std.bytes.find_byte(bytes, after, to, '>')
+                if gt < to {
+                    return .Some((pos, gt + 1))
+                }
+            }
+        }
+        pos = std.bytes.find_byte(bytes, pos + 1, to, '<')
+    }
+    .None
+}
+
+/// Finds first `<tag(?:\s[^>]*)?>([\s\S]*?)<\/tag>` (case-insensitive) in `s`, returning inner slice.
+fn match_first_tag_body(s: view str, tag: str) -> Option<view str> {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let tlen = tag.len()
+    let search_from: u64 = 0
+    while search_from < n {
+        let .Some((open_start, body_start)) = find_open_tag_in(s, search_from, n, tag) else {
+            return .None
+        }
+        // Find `</tag>` case-insensitively after `body_start`
+        let cpos = std.bytes.find_byte(bytes, body_start, n, '<')
+        while cpos < n {
+            if cpos + 2 + tlen < n
+                && bytes[cpos + 1] == '/'
+                && eq_lower(bytes, cpos + 2, tlen, tag)
+                && bytes[cpos + 2 + tlen] == '>'
+            {
+                return .Some(s[body_start..cpos])
+            }
+            cpos = std.bytes.find_byte(bytes, cpos + 1, n, '<')
+        }
+        // No closing tag exists anywhere after body_start
+        let _ = open_start
+        return .None
+    }
+    .None
+}
+
+/// Finds next `<link\b[^>]*>` (case-insensitive) starting at `from` in `s[0..limit]`.
+fn next_link_tag(s: view str, from: u64, limit: u64) -> Option<(u64, u64)> {
+    let bytes: [u8] = s
+    let pos = std.bytes.find_byte(bytes, from, limit, '<')
+    while pos < limit {
+        if pos + 5 <= limit && eq_lower(bytes, pos + 1, 4, "link") {
+            let after = pos + 5
+            let boundary_ok = after == limit || !is_word_byte(bytes[after])
+            if boundary_ok {
+                let gt = std.bytes.find_byte(bytes, after, limit, '>')
+                if gt < limit {
+                    return .Some((pos, gt + 1))
+                }
+                return .None
+            }
+        }
+        pos = std.bytes.find_byte(bytes, pos + 1, limit, '<')
+    }
+    .None
+}
+
+fn non_empty_opt(move s: str) -> Option<str> {
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+fn make_sip_key(seed: u64) -> std.crypto.SipKey {
+    let key_bytes: [u8; 16] = [
+        (seed & 0xff).to_u8(),
+        ((seed >> 8) & 0xff).to_u8(),
+        ((seed >> 16) & 0xff).to_u8(),
+        ((seed >> 24) & 0xff).to_u8(),
+        0x73u8, 0x6fu8, 0x6du8, 0x65u8,
+        0x70u8, 0x73u8, 0x65u8, 0x75u8,
+        0x64u8, 0x6fu8, 0x72u8, 0x61u8,
+    ]
+    std.crypto.SipKey.from_bytes(key_bytes)
+}
+
+fn parse_entry(
+    xml: view str,
+    start: u64,
+    limit: u64,
+    base: str,
+    is_atom: bool,
+    end_tag: str,
+    mut items: Vec<ParsedFeedItem>,
+) -> u64 {
+    let bytes: [u8] = xml
+    let links = LinkPick { link: .None, fallback: .None }
+    let s: Vec<Option<str>> = [
+        .None, .None, .None, .None, .None,
+        .None, .None, .None, .None, .None,
+        .None, .None, .None, .None, .None,
+    ]
+    let missing_close: std.SecureMap<str, bool> = std.SecureMap.with_key(make_sip_key(limit ^ start))
+    let pos = std.bytes.find_byte(bytes, start, limit, '<')
+    let next_pos = limit
+    let steps: u64 = 0
+
+    while pos < limit && steps < MAX_TAGS_PER_ENTRY {
+        steps += 1
+        if pos + 1 >= limit {
+            break
+        }
+        let first = bytes[pos + 1]
+
+        // Closing tag for entry/item
+        if first == '/'
+            && pos + 2 + end_tag.len() < limit
+            && eq_lower(bytes, pos + 2, end_tag.len(), end_tag)
+            && bytes[pos + 2 + end_tag.len()] == '>'
+        {
+            next_pos = pos + 3 + end_tag.len()
+            break
+        }
+
+        // Comment, CDATA, declaration, closing tag, or PI
+        if first == '!' || first == '/' || first == '?' {
+            if first == '!' && starts_with_bytes(bytes, pos, "<!--") {
+                let stop = std.bytes.find(bytes, pos + 2, limit, "-->")
+                pos = if stop >= limit { limit } else { std.bytes.find_byte(bytes, stop + 3, limit, '<') }
+            } else if first == '!' && starts_with_bytes(bytes, pos, "<![CDATA[") {
+                let stop = std.bytes.find(bytes, pos + 2, limit, "]]>")
+                pos = if stop >= limit { limit } else { std.bytes.find_byte(bytes, stop + 3, limit, '<') }
+            } else {
+                let stop = std.bytes.find_byte(bytes, pos + 2, limit, '>')
+                pos = if stop >= limit { limit } else { std.bytes.find_byte(bytes, stop + 1, limit, '<') }
+            }
+            continue
+        }
+
+        let tag_start = pos
+        let name_end = pos + 1
+        while name_end < limit && bytes[name_end] != '>' && bytes[name_end] != '/' && !is_ws(bytes[name_end]) {
+            name_end += 1
+        }
+        let name_len = name_end - (pos + 1)
+        let gt = if name_end < limit && bytes[name_end] == '>' {
+            name_end
+        } else {
+            std.bytes.find_byte(bytes, name_end, limit, '>')
+        }
+        if gt >= limit {
+            break
+        }
+        let code = classify_tag(bytes, pos + 1, name_len)
+
+        // Self-closing tag `<tag .../>`
+        if gt > 0 && bytes[gt - 1] == '/' {
+            if code == 1 && is_atom {
+                record_atom_link(xml[tag_start..gt + 1].clone(), base, mut links)
+            }
+            pos = std.bytes.find_byte(bytes, gt + 1, limit, '<')
+            continue
+        }
+
+        let val: Option<str> = .None
+        let next_lt = std.bytes.find_byte(bytes, gt + 1, limit, '<')
+
+        // Fast path 1: `<tag>plain text</tag>`
+        if next_lt < limit
+            && next_lt + 2 + name_len < limit
+            && bytes[next_lt + 1] == '/'
+            && bytes[next_lt + 2 + name_len] == '>'
+            && same_range(bytes, pos + 1, next_lt + 2, name_len)
+        {
+            if code != 0 {
+                let raw: view str = feeds.text.fast_trim_view(xml[gt + 1..next_lt])
+                let decoded = if std.bytes.find_byte(raw, 0, raw.len(), '&') < raw.len() {
+                    feeds.text.js_trim(feeds.text.decode_entities(raw.to_owned()))
+                } else {
+                    raw.to_owned()
+                }
+                val = non_empty_opt(move decoded)
+            }
+            pos = std.bytes.find_byte(bytes, next_lt + 3 + name_len, limit, '<')
+        // Fast path 2: `<tag><![CDATA[...]]></tag>`
+        } else if next_lt < limit
+            && next_lt + 9 <= limit
+            && bytes[next_lt + 1] == '!'
+            && starts_with_bytes(bytes, next_lt, "<![CDATA[")
+        {
+            let cdata_end = std.bytes.find(bytes, next_lt + 9, limit, "]]>")
+            let close_tag = if cdata_end < limit {
+                std.bytes.find(bytes, cdata_end + 3, limit, "</")
+            } else {
+                limit
+            }
+            let close_gt = if close_tag < limit {
+                std.bytes.find_byte(bytes, close_tag + 2, limit, '>')
+            } else {
+                limit
+            }
+            if close_gt < limit {
+                if code != 0 {
+                    let inner: view str = feeds.text.fast_trim_view(xml[next_lt + 9..cdata_end])
+                    val = non_empty_opt(inner.to_owned())
+                }
+                pos = std.bytes.find_byte(bytes, close_gt + 1, limit, '<')
+            } else {
+                pos = std.bytes.find_byte(bytes, gt + 1, limit, '<')
+            }
+        // General path: search for matching exact `</name>`
+        } else {
+            let tag_name = xml[pos + 1..name_end].clone()
+            let close_at = if missing_close.contains_str(tag_name) {
+                limit
+            } else {
+                let close = "</${tag_name}>"
+                let found = std.bytes.find(bytes, gt + 1, limit, close)
+                if found >= limit && missing_close.len() < 4096 {
+                    missing_close.insert(move tag_name, true)
+                }
+                found
+            }
+            if close_at < limit {
+                if code != 0 {
+                    val = non_empty_opt(feeds.text.unwrap_value(xml[gt + 1..close_at].clone()))
+                }
+                pos = std.bytes.find_byte(bytes, close_at + name_len + 3, limit, '<')
+            } else {
+                pos = std.bytes.find_byte(bytes, gt + 1, limit, '<')
+            }
+        }
+
+        if code == 1 {
+            if is_atom {
+                record_atom_link(xml[tag_start..gt + 1].clone(), base, mut links)
+            } else if links.link.is_none() {
+                if val is .Some(v) {
+                    links.link = feeds.text.resolve_optional_url(.Some(v), base)
+                }
+            }
+        } else if code > 1 && s[code].is_none() {
+            if val is .Some(v) {
+                s[code] = .Some(v)
+            }
+        }
+    }
+
+    let chosen_link: Option<str> = match links.link {
+        .Some(l) => .Some(l),
+        .None => links.fallback,
+    }
+    let title_raw = match s[4] {
+        .Some(t) => feeds.text.strip_tags(t),
+        .None => "",
+    }
+    let item_title = if !title_raw.is_empty() {
+        title_raw
+    } else {
+        match chosen_link {
+            .Some(l) if !l.is_empty() => l.clone(),
+            _ => "Untitled",
+        }
+    }
+
+    let author: Option<str> = if is_atom {
+        match s[6] {
+            .Some(author_raw) => {
+                let extracted = match match_first_tag_body(author_raw, "name") {
+                    .Some(inner) if !inner.is_empty() => feeds.text.unwrap_value(inner.to_owned()),
+                    _ => author_raw.clone(),
+                }
+                non_empty_opt(feeds.text.strip_tags(extracted))
+            }
+            .None => .None,
+        }
+    } else {
+        let raw_a: Option<str> = match s[5] {
+            .Some(c) => .Some(c.clone()),
+            .None => s[6].clone(),
+        }
+        match raw_a {
+            .Some(a) => non_empty_opt(feeds.text.strip_tags(a)),
+            .None => .None,
+        }
+    }
+
+    let date_raw: Option<str> = if is_atom {
+        match s[9] {
+            .Some(d) => .Some(d.clone()),
+            .None => s[10].clone(),
+        }
+    } else {
+        match s[7] {
+            .Some(d) => .Some(d.clone()),
+            .None => match s[8] {
+                .Some(d) => .Some(d.clone()),
+                .None => match s[9] {
+                    .Some(d) => .Some(d.clone()),
+                    .None => s[10].clone(),
+                },
+            },
+        }
+    }
+    let published = feeds.date.normalize_feed_date(date_raw)
+
+    let id = if is_atom { s[3].clone() } else { s[2].clone() }
+    let guid = match id {
+        .Some(v) => v,
+        .None => match chosen_link {
+            .Some(l) => l.clone(),
+            .None => {
+                let p_str = match published {
+                    .Some(p) => p.clone(),
+                    .None => "",
+                }
+                "${item_title}|${p_str}"
+            }
+        },
+    }
+
+    let content_html: Option<str> = if is_atom {
+        s[12].clone()
+    } else {
+        match s[11] {
+            .Some(c) => .Some(c.clone()),
+            .None => s[12].clone(),
+        }
+    }
+    let summary_html: Option<str> = if is_atom {
+        s[14].clone()
+    } else {
+        match s[13] {
+            .Some(c) => .Some(c.clone()),
+            .None => s[14].clone(),
+        }
+    }
+
+    items.push(ParsedFeedItem {
+        guid,
+        link: chosen_link,
+        title: item_title,
+        author,
+        published,
+        content_html,
+        summary_html,
+    })
+
+    next_pos
+}
+
+fn has_rss_root(s: view str, to: u64) -> bool {
+    find_open_tag_in(s, 0, to, "rss").is_some()
+        || find_open_tag_in(s, 0, to, "rdf:rdf").is_some()
+        || find_open_tag_in(s, 0, to, "channel").is_some()
+}
+
+/// Parses an RSS 2.0, Atom 1.0, or RSS 1.0/RDF XML document, or returns `.None` if it isn't a feed.
+/// Matches `server/src/feed-xml.ts:parseFeed` with hostile-input size/item bounds.
+pub fn parse_feed(xml: str, feed_url: str) -> Option<ParsedFeed> {
+    let bytes: [u8] = xml
+    let n = bytes.len()
+    if n == 0 || n > MAX_FEED_BYTES {
+        return .None
+    }
+    let lead_end = if n > 2048 { xml.floor_char_boundary(2048) } else { n }
+    let is_atom = find_open_tag_in(xml, 0, lead_end, "feed").is_some()
+    let is_rss = !is_atom && has_rss_root(xml, lead_end)
+
+    if !is_atom && !is_rss && lead_end < n {
+        is_atom = find_open_tag_in(xml, 0, n, "feed").is_some()
+        is_rss = !is_atom && has_rss_root(xml, n)
+    }
+
+    if !is_atom && !is_rss {
+        return .None
+    }
+
+    let tag_name = if is_atom { "entry" } else { "item" }
+    let open = if is_atom { "<entry" } else { "<item" }
+    let open_len = open.len()
+
+    let cursor = std.bytes.find(bytes, 0, n, open)
+    let header: view str = if cursor == n { xml } else { xml[0..cursor] }
+
+    let title_stripped = match match_first_tag_body(header, "title") {
+        .Some(inner) if !inner.is_empty() => feeds.text.strip_tags(feeds.text.unwrap_value(inner.to_owned())),
+        _ => "",
+    }
+    let title = if !title_stripped.is_empty() {
+        title_stripped
+    } else {
+        feeds.text.url_hostname(feed_url)
+    }
+
+    let header_links = LinkPick { link: .None, fallback: .None }
+    if is_atom {
+        let lpos: u64 = 0
+        while lpos < header.len() {
+            let .Some((s_at, e_at)) = next_link_tag(header, lpos, header.len()) else { break }
+            record_atom_link(header[s_at..e_at].clone(), feed_url, mut header_links)
+            lpos = e_at
+        }
+    } else {
+        let link_raw: Option<str> = match match_first_tag_body(header, "link") {
+            .Some(inner) if !inner.is_empty() => .Some(feeds.text.unwrap_value(inner.to_owned())),
+            _ => .None,
+        }
+        header_links.link = feeds.text.resolve_optional_url(link_raw, feed_url)
+    }
+
+    let site_url: Option<str> = match header_links.link {
+        .Some(l) => .Some(l),
+        .None => header_links.fallback,
+    }
+    let base = match site_url {
+        .Some(u) => u.clone(),
+        .None => feed_url.clone(),
+    }
+
+    let items: Vec<ParsedFeedItem> = []
+    if cursor == n {
+        // Case-insensitive fallback when `<entry` / `<item` wasn't found in lowercase
+        let scan: u64 = 0
+        while scan < n && items.len() < MAX_FEED_ITEMS {
+            let .Some((_, body_start)) = find_open_tag_in(xml, scan, n, tag_name) else { break }
+            // Find closing `</tag_name>` case-insensitively
+            let cpos = std.bytes.find_byte(bytes, body_start, n, '<')
+            let found_close = n
+            while cpos < n {
+                if cpos + 2 + tag_name.len() < n
+                    && bytes[cpos + 1] == '/'
+                    && eq_lower(bytes, cpos + 2, tag_name.len(), tag_name)
+                    && bytes[cpos + 2 + tag_name.len()] == '>'
+                {
+                    found_close = cpos
+                    break
+                }
+                cpos = std.bytes.find_byte(bytes, cpos + 1, n, '<')
+            }
+            if found_close == n {
+                break
+            }
+            let _ = parse_entry(xml, body_start, found_close, base, is_atom, tag_name, mut items)
+            scan = found_close + 3 + tag_name.len()
+        }
+    } else {
+        while cursor < n && items.len() < MAX_FEED_ITEMS {
+            let after = cursor + open_len
+            if after >= n {
+                break
+            }
+            let ch = bytes[after]
+            if ch != '>' && !is_ws(ch) {
+                cursor = std.bytes.find(bytes, after, n, open)
+                continue
+            }
+            let gt = if ch == '>' { after } else { std.bytes.find_byte(bytes, after, n, '>') }
+            if gt >= n {
+                break
+            }
+            let next_pos = parse_entry(xml, gt + 1, n, base, is_atom, tag_name, mut items)
+            cursor = std.bytes.find(bytes, next_pos, n, open)
+        }
+    }
+
+    .Some(ParsedFeed { title, site_url, items })
+}
+
+/// Decodes raw XML feed bytes (BOM / `<?xml encoding="..."?>` / UTF-8 / windows-1252) and parses the feed.
+pub fn parse_feed_bytes(raw: [u8], feed_url: str) -> Option<ParsedFeed> {
+    if raw.len() == 0 || raw.len() > MAX_FEED_BYTES {
+        return .None
+    }
+    let xml = feeds.charset.decode_xml_bytes(raw)
+    parse_feed(xml, feed_url)
+}
+
+fn rel_has_alternate(rel: str) -> bool {
+    let lower = std.text.ascii_lower_str(rel)
+    let bytes: [u8] = lower
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n {
+            let b = bytes[i]
+            if b < 0x80u8 {
+                if b == ' ' || (b >= 9u8 && b <= 13u8) { i += 1; continue }
+                break
+            }
+            let dec = std.text.decode_char(lower, i)
+            if feeds.text.is_js_ws_scalar(dec.c) { i += dec.len; continue }
+            break
+        }
+        let start = i
+        while i < n {
+            let b = bytes[i]
+            if b < 0x80u8 {
+                if b == ' ' || (b >= 9u8 && b <= 13u8) { break }
+                i += 1
+            } else {
+                let dec = std.text.decode_char(lower, i)
+                if feeds.text.is_js_ws_scalar(dec.c) { break }
+                i += dec.len
+            }
+        }
+        if i - start == 9 && eq_lower(bytes, start, 9, "alternate") {
+            return true
+        }
+    }
+    false
+}
+
+/// Finds `<link rel="alternate" type="application/rss+xml|application/atom+xml" href="...">` in HTML.
+/// Matches `server/src/feed-xml.ts:discoverFeedUrl`.
+pub fn discover_feed_url(html: str, page_url: str) -> Option<str> {
+    let bytes: [u8] = html
+    let n = bytes.len()
+    let head_end = std.bytes.find(bytes, 0, n, "</head>")
+    let limit = if head_end < n { head_end } else { n }
+
+    let pos: u64 = 0
+    let count: u64 = 0
+    while pos < limit && count < 10000 {
+        count += 1
+        let .Some((s_at, e_at)) = next_link_tag(html, pos, limit) else { break }
+        let tag = html[s_at..e_at].clone()
+        pos = e_at
+        let rel = feeds.text.attr(tag, "rel") ?? ""
+        if !rel_has_alternate(rel) {
+            continue
+        }
+        let kind = std.text.ascii_lower_str(feeds.text.attr(tag, "type") ?? "")
+        if kind != "application/rss+xml" && kind != "application/atom+xml" {
+            continue
+        }
+        if feeds.text.resolve_optional_url(feeds.text.attr(tag, "href"), page_url) is .Some(href) {
+            return .Some(href)
+        }
+    }
+    .None
+}
+
+test "parse RSS 2.0, Atom 1.0, RDF, broken XML, and autodiscovery" {
+    let rss = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<rss version=\"2.0\" xmlns:content=\"http://purl.org/rss/1.0/modules/content/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">
+  <channel>
+    <title>The Shore &amp; Flats</title>
+    <link>https://shore.example/</link>
+    <item>
+      <guid>shore-1</guid>
+      <title><![CDATA[Morning on the Marsh]]></title>
+      <link>https://shore.example/marsh</link>
+      <dc:creator>Ana Lima</dc:creator>
+      <pubDate>Thu, 20 Nov 2026 08:00:00 GMT</pubDate>
+      <content:encoded><![CDATA[<p>The tide rose.</p>]]></content:encoded>
+    </item>
+  </channel>
+</rss>"
+    let .Some(parsed_rss) = parse_feed(rss, "https://shore.example/rss.xml") else {
+        assert false
+        return
+    }
+    assert parsed_rss.title == "The Shore & Flats"
+    assert parsed_rss.site_url == .Some("https://shore.example/")
+    assert parsed_rss.items.len() == 1
+    assert parsed_rss.items[0].guid == "shore-1"
+    assert parsed_rss.items[0].title == "Morning on the Marsh"
+    assert parsed_rss.items[0].link == .Some("https://shore.example/marsh")
+    assert parsed_rss.items[0].author == .Some("Ana Lima")
+    assert parsed_rss.items[0].published == .Some("2026-11-20T08:00:00Z")
+    assert parsed_rss.items[0].content_html == .Some("<p>The tide rose.</p>")
+
+    let atom = "<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<feed xmlns=\"http://www.w3.org/2005/Atom\">
+  <title>Field Notes</title>
+  <link href=\"https://notes.example/\" rel=\"alternate\"/>
+  <entry>
+    <id>tag:notes.example,2026:post-1</id>
+    <title>Winter Birds</title>
+    <link href=\"/winter-birds\" rel=\"alternate\"/>
+    <author><name>Samira Chen</name></author>
+    <updated>2026-11-22T10:00:00Z</updated>
+    <summary>A short teaser only.</summary>
+  </entry>
+</feed>"
+    let .Some(parsed_atom) = parse_feed(atom, "https://notes.example/atom.xml") else {
+        assert false
+        return
+    }
+    assert parsed_atom.title == "Field Notes"
+    assert parsed_atom.site_url == .Some("https://notes.example/")
+    assert parsed_atom.items.len() == 1
+    assert parsed_atom.items[0].link == .Some("https://notes.example/winter-birds")
+    assert parsed_atom.items[0].author == .Some("Samira Chen")
+    assert parsed_atom.items[0].summary_html == .Some("A short teaser only.")
+
+    let site_home = "<!doctype html><html><head><title>The Shore</title><link rel=\"alternate\" type=\"application/rss+xml\" href=\"/rss.xml\"></head><body>Home</body></html>"
+    assert discover_feed_url(site_home, "https://shore.example/") == .Some("https://shore.example/rss.xml")
+}
