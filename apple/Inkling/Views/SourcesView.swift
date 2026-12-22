@@ -37,7 +37,7 @@ struct SourcesView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 if let problem = sources.problem {
-                    Text(problem).font(.inter(14, relativeTo: .subheadline)).padding(.vertical, 12)
+                    Text(problem).font(.inter(.body)).padding(.vertical, Space.row)
                 }
                 if !sources.catalog.connections.isEmpty || sources.markCount > 0 {
                     header("Your sources")
@@ -47,7 +47,6 @@ struct SourcesView: View {
                                        working: sources.working == source.id)
                         }
                         .accessibilityIdentifier("source-open-\(source.kind.rawValue)")
-                        rule
                     }
                     ImportedHighlightLink(inline: true)
                 }
@@ -59,15 +58,15 @@ struct SourcesView: View {
                 }
                 header("Follow")
                 ForEach([SourceKind.lessWrong, .substack, .rss, .newsletters], id: \.self) { kind in action(kind) }
+                SettingsRule()
                 Button { routes = true } label: {
                     SourceLine(title: "Where saves go", symbol: "tray.and.arrow.down")
                 }
                 .accessibilityIdentifier("sources-routing")
-                .padding(.top, 14)
             }
             .buttonStyle(InklingRowPressStyle())
-            .padding(.horizontal, 20)
-            .padding(.bottom, 20)
+            .padding(.horizontal, Space.page)
+            .padding(.bottom, Space.end)
         }
         .background(Color(palette.ground))
         .foregroundStyle(Color(palette.ink))
@@ -93,8 +92,6 @@ struct SourcesView: View {
         }
     }
 
-    private var rule: some View { Divider().overlay(Color(palette.hairline)).padding(.leading, 38) }
-
     private func detail(_ source: SourceConnection) -> String {
         if source.id == sources.working { return sources.status }
         if let problem = source.problem { return problem }
@@ -106,12 +103,9 @@ struct SourcesView: View {
     }
 
     private func header(_ title: String) -> some View {
-        Text(title)
-            .font(.inter(13, weight: .semibold, relativeTo: .subheadline))
-            .foregroundStyle(Color(palette.muted))
-            .accessibilityAddTraits(.isHeader)
-            .padding(.top, 17)
-            .padding(.bottom, 4)
+        palette.heading(title)
+            .padding(.top, Space.group)
+            .padding(.bottom, Space.tight)
     }
 
     @ViewBuilder private func action(_ kind: SourceKind) -> some View {
@@ -123,7 +117,6 @@ struct SourcesView: View {
         }
         .accessibilityIdentifier("source-add-\(kind.rawValue)")
         .disabled(sources.busy && kind != .files)
-        rule
     }
 }
 
@@ -135,17 +128,15 @@ struct SourceLine: View {
     var working = false
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: Space.row) {
             Image(systemName: symbol)
-                .font(.system(size: 18, weight: .regular))
-                .foregroundStyle(Color(palette.navigation))
-                .frame(width: 26)
+                .rowSymbol()
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.inter(16, weight: .medium, relativeTo: .body))
+            VStack(alignment: .leading, spacing: Space.tight) {
+                Text(title).font(.inter(.body))
                 if !detail.isEmpty {
                     Text(detail)
-                        .font(.inter(13, relativeTo: .footnote))
+                        .font(.inter(.small))
                         .foregroundStyle(Color(palette.muted))
                         .lineLimit(2)
                 }
@@ -154,29 +145,34 @@ struct SourceLine: View {
             Spacer(minLength: 0)
             if working { ProgressView().controlSize(.small) }
             Image(systemName: "chevron.right")
-                .font(.system(.caption, weight: .semibold))
+                .font(.inter(.small, weight: .medium))
                 .foregroundStyle(Color(palette.muted))
                 .accessibilityHidden(true)
         }
         .foregroundStyle(Color(palette.ink))
-        .padding(.vertical, detail.isEmpty ? 4 : 10)
-        .frame(maxWidth: .infinity, minHeight: 49, alignment: .leading)
+        .padding(.vertical, Space.near)
+        .frame(maxWidth: .infinity, minHeight: Space.rowHeight, alignment: .leading)
         .contentShape(.rect)
     }
 }
 
 struct DestinationPicker: View {
+    @Environment(\.palette) private var palette
     let label: String
     @Binding var selection: SourceDestination
     var automatic = true
 
     var body: some View {
-        Picker(label, selection: $selection) {
-            if automatic { Text("By type").tag(SourceDestination.automatic) }
-            Text("Inbox").tag(SourceDestination.inbox)
-            Text("Library").tag(SourceDestination.library)
+        let value = selection == .automatic ? "By type" : selection == .inbox ? "Inbox" : "Library"
+        settingsMenu(label, value: value, palette: palette) {
+            Picker(label, selection: $selection) {
+                if automatic { Text("By type").tag(SourceDestination.automatic) }
+                Text("Inbox").tag(SourceDestination.inbox)
+                Text("Library").tag(SourceDestination.library)
+            }
         }
-        .frame(minHeight: 46)
+        .accessibilityLabel("\(label), \(value)")
+        .accessibilityValue("")
         .accessibilityIdentifier("source-destination")
     }
 }
@@ -202,24 +198,23 @@ private struct FilingSettings: View {
         NavigationStack {
             Form {
                 SwiftUI.Section {
-                    route(.share)
-                    route(.files)
-                    route(.newsletters)
-                    route(.feeds)
+                    SettingsCard {
+                        route(.share)
+                        route(.files)
+                        route(.newsletters)
+                        route(.feeds)
+                    }
                 } footer: {
-                    Text("Feed and newsletter changes also move past issues on this iPhone. Other changes apply to new saves.")
+                    palette.caption("Feed and newsletter changes also move past issues on this iPhone. Other changes apply to new saves.")
                         .accessibilityIdentifier("routing-explanation")
                 }
-                .listRowBackground(Color(palette.surface))
             }
-            .scrollContentBackground(.hidden)
-            .background(Color(palette.ground))
-            .font(.inter(16, relativeTo: .body))
+            .settingsForm(palette)
             .navigationTitle("Where saves go")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
-        .tint(Color(palette.navigation))
+        .tint(Color(palette.ink))
         .modifier(SourceFormDetents())
     }
 

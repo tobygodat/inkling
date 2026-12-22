@@ -56,15 +56,16 @@ struct DocumentListView: View {
                     let firstId = matches.first?.id
                     List {
                         ForEach(matches, id: \.id) { doc in
-                            InklingRowButton {
+                            Button {
                                 navigator.openDocument(doc.id)
                             } label: {
                                 DocumentRow(doc: doc, excerpt: shelf.documentExcerpt(doc.id))
                             }
+                            .buttonStyle(InklingRowPressStyle())
                             .listRowBackground(Color(palette.ground))
                             .listRowSeparator(doc.id == firstId ? .hidden : .automatic, edges: .top)
                             .listRowSeparatorTint(Color(palette.hairline))
-                            .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+                            .listRowInsets(EdgeInsets(top: 0, leading: Space.page, bottom: 0, trailing: Space.page))
                             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                                 Button("Delete", systemImage: "trash", role: .destructive) {
                                     delete(doc)
@@ -82,18 +83,18 @@ struct DocumentListView: View {
 
             if shelf.canUndoDeleteDocument {
                 undoBanner
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, Space.inset)
                     #if os(iOS)
-                    .padding(.bottom, 18)
+                    .padding(.bottom, Space.inset)
                     #else
                     .padding(.bottom, 16)
                     #endif
                     .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: shelf.canUndoDeleteDocument)
+        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.place, value: shelf.canUndoDeleteDocument)
         #if os(iOS)
-        .contentMargins(.bottom, 32, for: .scrollContent)
+        .contentMargins(.bottom, Space.end, for: .scrollContent)
         .refreshable {
             if shelf.account.signedIn {
                 await shelf.account.syncNowAsync()
@@ -110,9 +111,9 @@ struct DocumentListView: View {
     }
 
     private var undoBanner: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: Space.row) {
             Text("Document deleted")
-                .font(.inter(13, weight: .medium, relativeTo: .callout))
+                .font(.inter(.small, weight: .medium, mac: 13))
                 .foregroundStyle(Color(palette.ink))
             Spacer(minLength: 0)
             Button("Undo") {
@@ -120,17 +121,17 @@ struct DocumentListView: View {
                     navigator.document = restored
                 }
             }
-            .font(.inter(13, weight: .semibold, relativeTo: .callout))
+            .font(.inter(.small, weight: .semibold, mac: 13))
             .foregroundStyle(Color(palette.link))
             .buttonStyle(.plain)
             .accessibilityIdentifier("undo-delete-doc")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, Space.row.mac(14))
+        .padding(.vertical, Space.near.mac(10))
         .background(
-            RoundedRectangle(cornerRadius: 12)
+            RoundedRectangle(cornerRadius: Corner.card)
                 .fill(Color(palette.surface))
-                .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(Color(palette.hairline), lineWidth: 1) }
+                .overlay { RoundedRectangle(cornerRadius: Corner.card).strokeBorder(Color(palette.hairline), lineWidth: 1) }
                 .shadow(color: .black.opacity(palette.isDark ? 0.35 : 0.08), radius: 10, y: 4)
         )
     }
@@ -169,31 +170,38 @@ struct DocumentListView: View {
 /// and the day it last changed.
 private struct DocumentRow: View {
     @Environment(\.palette) private var palette
+    @Environment(\.dynamicTypeSize) private var typeSize
     let doc: DocInfo
     let excerpt: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
+        VStack(alignment: .leading, spacing: Space.tight.mac(5)) {
+            HStack(alignment: .firstTextBaseline, spacing: Space.near.mac(10)) {
+                #if os(iOS)
+                TitleText(words: doc.title.isEmpty ? "Untitled" : doc.title, size: .title, ink: doc.title.isEmpty ? palette.muted : palette.ink, lines: 1, route: .document(doc.id))
+                    .accessibilityRepresentation { Text(doc.title.isEmpty ? "Untitled" : doc.title) }
+                    .alignmentGuide(.firstTextBaseline) { [ascent = TitleText.ascent(size: .title, typeSize: typeSize)] _ in ascent }
+                #else
                 Text(doc.title.isEmpty ? "Untitled" : doc.title)
                     .font(.serif(18, weight: .semibold, relativeTo: .headline))
                     .foregroundStyle(Color(doc.title.isEmpty ? palette.muted : palette.ink))
                     .lineLimit(1)
+                #endif
                 Spacer(minLength: 4)
                 Text(Self.dayLabel(doc.changedMs))
-                    .font(.inter(12, relativeTo: .caption))
+                    .font(.inter(.small, mac: 12))
                     .foregroundStyle(Color(palette.muted))
                     .monospacedDigit()
             }
             if let excerpt {
                 Text(excerpt)
-                    .font(.inter(13, relativeTo: .subheadline))
+                    .font(.inter(.small, mac: 13))
                     .foregroundStyle(Color(palette.muted))
                     .lineLimit(2)
                     .lineSpacing(2)
             }
         }
-        .padding(.vertical, 13)
+        .padding(.vertical, Space.row.mac(13))
         .contentShape(.rect)
         .accessibilityElement(children: .combine)
     }

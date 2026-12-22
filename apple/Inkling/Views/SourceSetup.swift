@@ -34,6 +34,15 @@ struct SourceSetup: View {
         return true
     }
 
+    private func feedName(_ feed: SubscriptionFeed.Kind) -> String {
+        switch feed {
+        case .frontpage: "Frontpage"
+        case .author: "Author"
+        case .topic: "Topic"
+        default: "Curated"
+        }
+    }
+
     private var placeholder: String {
         switch kind {
         case .notion: "Database link or ID"
@@ -51,41 +60,32 @@ struct SourceSetup: View {
                 } else {
                     inputs
                     filing
-                    if let errorMessage {
-                        Text(errorMessage).foregroundStyle(Color(palette.ink))
-                            .font(.inter(14, relativeTo: .subheadline))
-                            .listRowBackground(Color.clear)
-                            .accessibilityIdentifier("source-error")
-                    }
                     SwiftUI.Section {
-                        Button { connect() } label: {
-                            Group {
-                                if submitting { ProgressView().tint(Color(palette.ground)) }
-                                else { Text(confirmTitle) }
+                        SettingsCard {
+                            if let errorMessage {
+                                Text(errorMessage)
+                                    .accessibilityIdentifier("source-error")
                             }
-                            .foregroundStyle(Color(palette.ground))
-                            .font(.inter(16, weight: .semibold, relativeTo: .body))
-                            .frame(maxWidth: .infinity, minHeight: 50)
-                            .background(Color(palette.navigation).opacity(valid ? 1 : 0.52), in: .capsule)
-                            .contentShape(.capsule)
+                            Button { connect() } label: {
+                                Group {
+                                    if submitting { ProgressView() }
+                                    else { Text(confirmTitle) }
+                                }
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(InklingPrimaryButtonStyle())
+                            .disabled(!valid || submitting)
+                            .accessibilityIdentifier("source-connect")
                         }
-                        .buttonStyle(InklingPressStyle())
-                        .disabled(!valid || submitting)
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                        .accessibilityIdentifier("source-connect")
                     }
                 }
             }
-            .scrollContentBackground(.hidden)
-            .background(Color(palette.ground))
-            .foregroundStyle(Color(palette.ink))
-            .font(.inter(16, relativeTo: .body))
+            .settingsForm(palette)
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle(kind.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
+                ToolbarItem(placement: kind == .newsletters ? .confirmationAction : .cancellationAction) {
                     Button(kind == .newsletters ? "Done" : "Cancel") {
                         connectionTask?.cancel()
                         dismiss()
@@ -97,7 +97,7 @@ struct SourceSetup: View {
                 loadBookmarks(url)
             }
         }
-        .tint(Color(palette.navigation))
+        .tint(Color(palette.ink))
         .interactiveDismissDisabled(submitting)
     }
 
@@ -112,67 +112,66 @@ struct SourceSetup: View {
 
     @ViewBuilder private var inputs: some View {
         SwiftUI.Section {
-            if kind == .lessWrong {
-                Picker("Follow", selection: $feed) {
-                    Text("Curated").tag(SubscriptionFeed.Kind.curated)
-                    Text("Frontpage").tag(SubscriptionFeed.Kind.frontpage)
-                    Text("Author").tag(SubscriptionFeed.Kind.author)
-                    Text("Topic").tag(SubscriptionFeed.Kind.topic)
-                }
-                .accessibilityIdentifier("source-feed-type")
-                .onChange(of: feed) { address = "" }
-            }
-            if kind == .bookmarks {
-                Button { selecting = true } label: {
-                    Label(bookmarks == nil ? "Choose export file" : "Choose a different file", systemImage: "folder")
-                        .frame(minHeight: 44)
-                }
-                .accessibilityIdentifier("choose-bookmarks")
-                if let bookmarks {
-                    ForEach(bookmarks.prefix(3), id: \.id) { entry in
-                        Text(entry.title).font(.serif(16, weight: .semibold, relativeTo: .body)).lineLimit(2)
+            SettingsCard {
+                if kind == .lessWrong {
+                    settingsMenu("Follow", value: feedName(feed), palette: palette) {
+                        Picker("Follow", selection: $feed) {
+                            ForEach([SubscriptionFeed.Kind.curated, .frontpage, .author, .topic], id: \.self) { Text(feedName($0)).tag($0) }
+                        }
                     }
-                    if bookmarks.count == BookmarkExport.maxEntries {
-                        Text("This import includes the first \(BookmarkExport.maxEntries.formatted()) links. Choose another file for the rest.")
-                            .font(.inter(14, relativeTo: .subheadline))
-                    }
+                    .accessibilityLabel("Follow, \(feedName(feed))")
+                    .accessibilityValue("")
+                    .accessibilityIdentifier("source-feed-type")
+                    .onChange(of: feed) { address = "" }
                 }
-            }
-            if needsAddress {
-                TextField(placeholder, text: $address)
-                    .focused($field, equals: .address)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                    .submitLabel(kind.needsToken ? .next : .done)
-                    .onSubmit { field = kind.needsToken ? .token : nil }
-                    .accessibilityIdentifier("source-address")
-            }
-            if kind.needsToken {
-                SecureField("Access token", text: $token)
-                    .focused($field, equals: .token)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.done)
-                    .onSubmit { field = nil }
-                    .accessibilityIdentifier("source-token")
-                if let help {
-                    Link(destination: help.url) {
-                        Label(help.title, systemImage: "arrow.up.right.square")
-                            .font(.inter(15, weight: .medium, relativeTo: .body))
-                            .foregroundStyle(Color(palette.navigation))
+                if kind == .bookmarks {
+                    Button { selecting = true } label: {
+                        Label(bookmarks == nil ? "Choose export file" : "Choose a different file", systemImage: "folder")
                             .frame(minHeight: 44)
+                    }
+                    .accessibilityIdentifier("choose-bookmarks")
+                    if let bookmarks {
+                        ForEach(bookmarks.prefix(3), id: \.id) { entry in
+                            Text(entry.title).font(.serif(.reading)).lineLimit(2)
+                        }
+                        if bookmarks.count == BookmarkExport.maxEntries {
+                            Text("This import includes the first \(BookmarkExport.maxEntries.formatted()) links. Choose another file for the rest.")
+                        }
+                    }
+                }
+                if needsAddress {
+                    TextField(placeholder, text: $address, prompt: palette.prompt(placeholder))
+                        .focused($field, equals: .address)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .submitLabel(kind.needsToken ? .next : .done)
+                        .onSubmit { field = kind.needsToken ? .token : nil }
+                        .accessibilityIdentifier("source-address")
+                }
+                if kind.needsToken {
+                    SecureField("Access token", text: $token, prompt: palette.prompt("Access token"))
+                        .focused($field, equals: .token)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.done)
+                        .onSubmit { field = nil }
+                        .accessibilityIdentifier("source-token")
+                    if let help {
+                        Link(destination: help.url) {
+                            Label(help.title, systemImage: "arrow.up.right.square")
+                                .frame(minHeight: 44)
+                        }
                     }
                 }
             }
         } footer: {
-            Text(instructions).font(.inter(13, relativeTo: .footnote))
+            if let instructions { palette.caption(instructions) }
         }
-        .listRowBackground(Color(palette.surface))
         .disabled(submitting)
     }
 
-    private var instructions: String {
+    private var instructions: String? {
         switch kind {
         case .readwise:
             "Import all saved Reader items and highlights, including Kindle highlights. Archived items stay archived. Your token stays in this iPhone’s Keychain."
@@ -180,14 +179,9 @@ struct SourceSetup: View {
             "Give your Notion connection read access to the database. Inkling imports web links and keeps the token in Keychain."
         case .raindrop:
             "Use a personal test token from your Raindrop app settings. Inkling keeps it in Keychain and imports links with collections and tags."
-        case .bookmarks:
-            "Choose an Instapaper, Pocket or Raindrop CSV, an HTML bookmarks file, or a list of links. Inkling skips duplicates."
-        case .lessWrong:
-            "Start with recent posts. Follow an author or topic by pasting its LessWrong page."
         case .substack:
             "Public posts arrive by RSS. For subscriber-only editions, use your Inkling newsletter address."
-        default:
-            "Inkling looks for an RSS or Atom feed and saves the latest posts for offline reading."
+        default: nil
         }
     }
 
@@ -202,42 +196,42 @@ struct SourceSetup: View {
 
     private var filing: some View {
         SwiftUI.Section {
-            DestinationPicker(label: "Save to", selection: $destination)
-            if kind.refreshable {
-                Toggle("Update on open", isOn: $automatic).tint(palette.switchTint)
-                    .accessibilityIdentifier("source-automatic")
-            }
-            if kind == .readwise {
-                Toggle("Send progress to Reader", isOn: $sendProgress).tint(palette.switchTint)
-                    .accessibilityIdentifier("source-send-progress")
+            SettingsCard {
+                DestinationPicker(label: "Save to", selection: $destination)
+                if kind.refreshable {
+                    Toggle("Update on open", isOn: $automatic).tint(palette.switchTint).settingsRow()
+                        .accessibilityIdentifier("source-automatic")
+                }
+                if kind == .readwise {
+                    Toggle("Send progress to Reader", isOn: $sendProgress).tint(palette.switchTint).settingsRow()
+                        .accessibilityIdentifier("source-send-progress")
+                }
             }
         } footer: {
-            VStack(alignment: .leading, spacing: 6) {
-                if destination == .automatic { Text("Articles go to Inbox. Books and PDFs go to Library.") }
-                if sendProgress { Text("Share reading positions for articles and EPUBs with Reader on refresh.") }
-                if shelf.account.signedIn { Text("Your Inkling account also syncs saved copies.") }
+            VStack(alignment: .leading, spacing: Space.near) {
+                if sendProgress { palette.caption("Share reading positions for articles and EPUBs with Reader on refresh.") }
+                if shelf.account.signedIn { palette.caption("Your Inkling account also syncs saved copies.") }
             }
-            .font(.inter(13, relativeTo: .footnote))
+            .listRowInsets(EdgeInsets(top: Space.tight, leading: Space.page, bottom: 0, trailing: Space.page))
         }
-        .listRowBackground(Color(palette.surface))
         .disabled(submitting)
     }
 
     private var newsletters: some View {
-        SwiftUI.Section {
+        SettingsCard {
             if let address = shelf.account.newsletterAddress {
-                Text(address).textSelection(.enabled).font(.serif(19, weight: .semibold, relativeTo: .headline))
+                Text(address).textSelection(.enabled)
                 Button { shelf.account.copyNewsletterAddress() } label: {
                     Label(shelf.account.copiedNewsletter ? "Copied" : "Copy address", systemImage: "doc.on.doc")
                         .frame(minHeight: 44)
                 }
             } else {
-                Button("Sign in with Google") { shelf.account.signIn() }
+                Button { shelf.account.signIn() } label: {
+                    Text("Sign in with Google").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(InklingPrimaryButtonStyle())
             }
-        } footer: {
-            Text("Use this address to subscribe or forward newsletters to Inkling. They arrive when your account syncs.")
         }
-        .listRowBackground(Color(palette.surface))
     }
 
     private func connect() {

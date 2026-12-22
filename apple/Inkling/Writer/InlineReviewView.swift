@@ -594,23 +594,23 @@ struct PhoneReviewSheet: View {
     var body: some View {
         if !changes.isEmpty {
             let change = changes[currentIndex]
-            VStack(spacing: 12) {
-                HStack(spacing: 8) {
+            VStack(spacing: Space.row) {
+                HStack(spacing: Space.near) {
                     Text("Change \(currentIndex + 1) of \(changes.count)")
-                        .font(.inter(13, weight: .medium, relativeTo: .footnote))
+                        .font(.inter(.small, weight: .medium))
                         .foregroundStyle(Color(palette.muted))
                         .monospacedDigit()
                     Spacer()
                     Button("Back to draft") { model.finishReview() }
-                        .font(.inter(13, weight: .medium, relativeTo: .footnote))
+                        .font(.inter(.small, weight: .medium))
                         .foregroundStyle(Color(palette.muted))
                         .frame(minHeight: 44)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, Space.near)
                         .buttonStyle(InklingPressStyle(scale: 0.96))
                         .accessibilityIdentifier("back-to-draft")
                     Button { model.selectStep(-1) } label: {
                         Image(systemName: "chevron.left")
-                            .font(.system(size: 14, weight: .semibold))
+                            .symbol(.body, weight: .semibold, mac: 14)
                             .foregroundStyle(Color(palette.ink))
                             .frame(width: 34, height: 34)
                             .background(Circle().fill(Color(palette.segment)))
@@ -622,7 +622,7 @@ struct PhoneReviewSheet: View {
                     .accessibilityIdentifier("previous-change")
                     Button { model.selectStep(1) } label: {
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 14, weight: .semibold))
+                            .symbol(.body, weight: .semibold, mac: 14)
                             .foregroundStyle(Color(palette.ink))
                             .frame(width: 34, height: 34)
                             .background(Circle().fill(Color(palette.segment)))
@@ -634,21 +634,21 @@ struct PhoneReviewSheet: View {
                     .accessibilityIdentifier("next-change")
                 }
 
-                HStack(spacing: 10) {
+                HStack(spacing: Space.near) {
                     Button {
                         model.rejectChange(change.id)
                     } label: {
                         Text(keepLabel(change))
-                            .font(.inter(15, weight: .semibold, relativeTo: .body))
+                            .font(.inter(.body, weight: .semibold))
                             .foregroundStyle(Color(palette.removedText))
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .frame(maxWidth: .infinity, minHeight: 48)
-                            .padding(.horizontal, 12)
+                            .padding(.horizontal, Space.row)
                             .background(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                RoundedRectangle(cornerRadius: Corner.card, style: .continuous)
                                     .fill(Color(palette.surface))
-                                    .overlay { RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color(palette.hairline), lineWidth: 1) }
+                                    .overlay { RoundedRectangle(cornerRadius: Corner.card, style: .continuous).strokeBorder(Color(palette.hairline), lineWidth: 1) }
                             )
                     }
                     .buttonStyle(InklingPressStyle(scale: 0.965))
@@ -658,16 +658,16 @@ struct PhoneReviewSheet: View {
                         model.acceptChange(change.id)
                     } label: {
                         Text(useLabel(change))
-                            .font(.inter(15, weight: .semibold, relativeTo: .body))
+                            .font(.inter(.body, weight: .semibold))
                             .foregroundStyle(Color(palette.addedText))
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .frame(maxWidth: .infinity, minHeight: 48)
-                            .padding(.horizontal, 12)
+                            .padding(.horizontal, Space.row)
                             .background(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                RoundedRectangle(cornerRadius: Corner.card, style: .continuous)
                                     .fill(Color(palette.addedFill))
-                                    .overlay { RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color(palette.addedLine).opacity(0.45), lineWidth: 1) }
+                                    .overlay { RoundedRectangle(cornerRadius: Corner.card, style: .continuous).strokeBorder(Color(palette.addedLine).opacity(0.45), lineWidth: 1) }
                             )
                     }
                     .buttonStyle(InklingPressStyle(scale: 0.965))
@@ -676,16 +676,16 @@ struct PhoneReviewSheet: View {
 
                 if change.more > 0 {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
+                        HStack(spacing: Space.near) {
                             ForEach(Array(change.wordings.enumerated()), id: \.offset) { idx, word in
                                 let chosen = UInt32(idx) == change.chosen
                                 Button {
                                     model.chooseWording(change.id, wording: UInt32(idx))
                                 } label: {
                                     Text(chosen ? "✓ \(word)" : word)
-                                        .font(.inter(14, weight: chosen ? .semibold : .medium, relativeTo: .callout))
+                                        .font(.inter(.body, weight: chosen ? .semibold : .medium))
                                         .foregroundStyle(Color(chosen ? palette.addedText : palette.ink))
-                                        .padding(.horizontal, 12)
+                                        .padding(.horizontal, Space.row)
                                         .frame(minHeight: 44)
                                         .background(
                                             Capsule()
@@ -704,11 +704,11 @@ struct PhoneReviewSheet: View {
                         model.undoChange(change.id)
                     } label: {
                         Text("Undo")
-                            .font(.inter(14, weight: .medium, relativeTo: .callout))
+                            .font(.inter(.body, weight: .medium))
                             .foregroundStyle(Color(palette.muted))
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .background(
-                                RoundedRectangle(cornerRadius: 10)
+                                RoundedRectangle(cornerRadius: Corner.card)
                                     .strokeBorder(Color(palette.hairline), lineWidth: 1)
                             )
                     }
@@ -716,11 +716,11 @@ struct PhoneReviewSheet: View {
                     .accessibilityIdentifier("review-undo")
                 }
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 10)
-            .padding(.bottom, 14)
+            .padding(.horizontal, Space.inset)
+            .padding(.top, Space.near)
+            .padding(.bottom, Space.row)
             .background(
-                UnevenRoundedRectangle(topLeadingRadius: 18, topTrailingRadius: 18)
+                UnevenRoundedRectangle(topLeadingRadius: Corner.card, topTrailingRadius: Corner.card)
                     .fill(Color(palette.surface))
                     .overlay(alignment: .top) { Rectangle().fill(Color(palette.hairline)).frame(height: 1) }
                     .ignoresSafeArea(edges: .bottom)

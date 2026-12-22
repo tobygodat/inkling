@@ -472,7 +472,7 @@ final class Shelf {
     func deleteDocument(_ doc: DocInfo) {
         let text = DeletedText()
         deletedDoc = (doc, text)
-        withAnimation(Self.reduceMotion ? nil : InklingMotion.snappy) {
+        withAnimation(Self.reduceMotion ? nil : InklingMotion.place) {
             docs.removeAll { $0.id == doc.id }
             indexDocs()
         }
@@ -489,7 +489,7 @@ final class Shelf {
     func undoDeleteDocument() -> String? {
         guard let removed = deletedDoc else { return nil }
         deletedDoc = nil
-        withAnimation(Self.reduceMotion ? nil : InklingMotion.snappy) {
+        withAnimation(Self.reduceMotion ? nil : InklingMotion.place) {
             docs.removeAll { $0.id == removed.info.id }
             let at = docs.firstIndex { $0.changedMs < removed.info.changedMs } ?? docs.endIndex
             docs.insert(removed.info, at: at)
@@ -534,7 +534,7 @@ final class Shelf {
     /// Moves the item between its list and the Archive at once and writes it off the main thread.
     func setArchived(_ item: Item, _ archived: Bool) {
         if let at = items.firstIndex(where: { $0.id == item.id }), (items[at].archived > 0) != archived {
-            withAnimation(Self.reduceMotion ? nil : InklingMotion.snappy) {
+            withAnimation(Self.reduceMotion ? nil : InklingMotion.place) {
                 items[at].archived = archived ? UInt64(Date().timeIntervalSince1970) : 0
                 rebuildIndexes()
                 #if os(iOS)
@@ -550,7 +550,7 @@ final class Shelf {
     /// Moves the item in or out of the Inbox at once and writes it off the main thread.
     func setInbox(_ item: Item, _ inbox: Bool) {
         if let at = items.firstIndex(where: { $0.id == item.id }), items[at].inbox != inbox {
-            withAnimation(Self.reduceMotion ? nil : InklingMotion.snappy) {
+            withAnimation(Self.reduceMotion ? nil : InklingMotion.place) {
                 items[at].inbox = inbox
                 rebuildIndexes()
             }
@@ -570,7 +570,7 @@ final class Shelf {
             #if os(iOS)
             if item(saved.id) == nil { sources.routeNew(saved.id, from: .files) }
             #endif
-            withAnimation(Self.reduceMotion ? nil : InklingMotion.snappy) { reload() }
+            withAnimation(Self.reduceMotion ? nil : InklingMotion.place) { reload() }
             account.syncSoon()
         } catch {
             failure = Self.words(error)
@@ -605,7 +605,7 @@ final class Shelf {
             #if os(iOS)
             if shared && self.item(item.id) == nil { sources.routeNew(item.id, from: .share) }
             #endif
-            withAnimation(Self.reduceMotion ? nil : InklingMotion.snappy) { reload() }
+            withAnimation(Self.reduceMotion ? nil : InklingMotion.place) { reload() }
             account.syncSoon()
             return item
         } catch {

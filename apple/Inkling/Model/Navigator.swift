@@ -12,6 +12,14 @@ enum PhoneRoute: Hashable {
     case notebook(String)
     case reader(String)
     case document(String)
+
+    /// Something to read or write, which opens above the lists rather than among them.
+    var isPage: Bool {
+        switch self {
+        case .reader, .document: true
+        default: false
+        }
+    }
 }
 #endif
 
@@ -27,6 +35,7 @@ final class Navigator {
     var document: String?
     #if os(iOS)
     private var paths: [TabSlot: [PhoneRoute]] = [:]
+    @ObservationIgnored let travel = PageTravel()
     @ObservationIgnored weak var sources: Sources?
     /// Shortcuts pinned by the user onto the bottom tab bar (persisted in UserDefaults).
     var pinnedShortcuts: [PinnedShortcut] = Navigator.loadPinnedShortcuts()
@@ -36,6 +45,8 @@ final class Navigator {
     /// and back restores the exact scheme, harmonized dock palette and bars on frame 0 with zero flitter.
     var schemesBySlot: [TabSlot: ColorScheme] = [:]
     var palettesBySlot: [TabSlot: Palette] = [:]
+    /// The tabs whose page is out from under its list, so the bars around it take its paper.
+    private var pagesOut: Set<TabSlot> = []
     /// Absence means no reader. The dock can tell a visible reader from a list
     /// even on Auto paper, where neither has a palette override.
     private struct ReaderBars: Equatable {
@@ -49,7 +60,10 @@ final class Navigator {
     /// The system's Light or Dark, which the window's scheme hides while a reader's paper overrides it.
     var systemScheme: ColorScheme = .light
     var editingText = false
-    var searching = false
+    /// The tabs whose list has its search open.
+    private var searches: Set<TabSlot> = []
+    /// The search on screen has the bottom bar's place. Under a page it stays open and gives it back.
+    var searching: Bool { isSearchOpen(in: activeTabSlot) && activePath.last?.isPage != true }
     /// A committed open, independent of appear/disappear callbacks during a back swipe.
     private(set) var pageOpenCount = 0
     #else
@@ -63,7 +77,7 @@ final class Navigator {
     /// The reader has put its bars away, so the Ask bar goes too.
     var immersed: Bool {
         #if os(iOS)
-        barsBySlot[activeTabSlot]?.hidden == true
+        pagesOut.contains(activeTabSlot) && barsBySlot[activeTabSlot]?.hidden == true
         #else
         false
         #endif
@@ -73,7 +87,7 @@ final class Navigator {
     /// Light or Dark as the open reader's or writer's paper is, so the bars and the status bar match it on iPhone.
     var readerScheme: ColorScheme? {
         #if os(iOS)
-        schemesBySlot[activeTabSlot]
+        pagesOut.contains(activeTabSlot) ? schemesBySlot[activeTabSlot] : nil
         #else
         nil
         #endif
@@ -103,6 +117,17 @@ final class Navigator {
     func setPath(_ newPath: [PhoneRoute], for slot: TabSlot) {
         guard path(for: slot) != newPath else { return }
         paths[slot] = newPath.isEmpty ? nil : newPath
+        travel.go(toPage: newPath.last?.isPage == true, in: slot)
+    }
+
+    /// The part of the path under any page.
+    func lists(for slot: TabSlot) -> [PhoneRoute] {
+        path(for: slot).prefix { !$0.isPage }
+    }
+
+    /// Changes the lists and leaves any page open above them.
+    func setLists(_ lists: [PhoneRoute], for slot: TabSlot) {
+        setPath(lists + path(for: slot).drop { !$0.isPage }, for: slot)
     }
 
     func isReading(_ itemId: String, in slot: TabSlot) -> Bool {
@@ -113,9 +138,22 @@ final class Navigator {
         path(for: slot).last == .reader(itemID)
     }
 
+    func isSearchOpen(in slot: TabSlot) -> Bool { searches.contains(slot) }
+
+    func setSearch(open: Bool, in slot: TabSlot) {
+        guard isSearchOpen(in: slot) != open else { return }
+        if open { searches.insert(slot) } else { searches.remove(slot) }
+    }
+
     func isAtRoot(slot: TabSlot) -> Bool { path(for: slot).isEmpty }
 
     func popToRoot(slot: TabSlot) { setPath([], for: slot) }
+
+    /// Goes back from `itemID`, wherever it was opened from.
+    func leaveReader(_ itemID: String, in slot: TabSlot) {
+        guard isTopReader(itemID, in: slot) else { return }
+        setPath(path(for: slot).dropLast(), for: slot)
+    }
 
     func openProfile() {
         guard activePath.isEmpty else { return }
@@ -165,6 +203,9 @@ final class Navigator {
         schemesBySlot[slot] = nil
         palettesBySlot[slot] = nil
         barsBySlot[slot] = nil
+        pagesOut.remove(slot)
+        searches.remove(slot)
+        travel.forget(slot)
     }
 
     private static func loadPinnedShortcuts() -> [PinnedShortcut] {
@@ -191,7 +232,14 @@ final class Navigator {
     /// The active tab's paper palette when a reader or writer is open, so the dock
     /// harmonizes with Sepia, Sage, Dusk and Night paper.
     var activePalette: Palette? {
-        palettesBySlot[activeTabSlot]
+        pagesOut.contains(activeTabSlot) ? palettesBySlot[activeTabSlot] : nil
+    }
+
+    func setPage(out: Bool, in slot: TabSlot) {
+        guard pagesOut.contains(slot) != out else { return }
+        withAnimation(InklingMotion.reduced) {
+            if out { pagesOut.insert(slot) } else { pagesOut.remove(slot) }
+        }
     }
 
     func setReaderScheme(_ scheme: ColorScheme?, for slot: TabSlot) {

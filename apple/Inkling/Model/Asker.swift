@@ -65,6 +65,10 @@ final class Asker {
     var draft = ""
     /// The composer is open: the bar grown upward, above the keyboard on iPhone.
     var composing = false
+    /// The composer has the prompt and the keyboard, from opening until both are back down.
+    var raised = false
+    /// How much of the screen the keyboard is taking.
+    var keyboard: CGFloat = 0
     /// The + sheet is open.
     var adding = false
     var choosingProvider = false

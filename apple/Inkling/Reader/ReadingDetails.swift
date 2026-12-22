@@ -35,9 +35,13 @@ struct ReadingTracker: View {
     }
 }
 
+/// The bar's way to the reading details: how long is left, under the title once the headline has
+/// scrolled away.
 struct Place: View {
     @AppStorage("inkling.compactReader") private var compactReader = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pageEnd) private var end
+    @Environment(Shelf.self) private var shelf
     let item: Item
     let model: ReaderModel?
     let palette: Palette
@@ -45,33 +49,35 @@ struct Place: View {
 
     var body: some View {
         let text = model?.placeText ?? ReaderModel.placeLabel(item: item, progress: Double(item.progress))
+        let headed = model?.headed ?? (ReaderModel.opensAtTitle(item, shelf: shelf) ? 0 : 1)
         Button(action: show) {
-            HStack(spacing: 5) {
-                ViewThatFits(in: .horizontal) {
-                    Text(text).fixedSize()
-                    if let percent = text.components(separatedBy: " · ").last, percent != text {
-                        Text(percent)
-                    } else {
-                        Text(text.replacingOccurrences(of: " left", with: ""))
+            VStack(alignment: .leading, spacing: 0) {
+                TitleText(words: item.title, size: .body, ink: palette.ink, lines: 1)
+                    .opacity(headed)
+                HStack(spacing: Space.tight) {
+                    ViewThatFits(in: .horizontal) {
+                        Text(text).fixedSize()
+                        Text(text.components(separatedBy: " · ").last ?? text)
+                    }
+                    .font(.inter(.small))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .contentTransition(reduceMotion ? .opacity : .numericText())
+                    .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.touch, value: text)
+                    if compactReader && model?.highlights.isEmpty == false {
+                        Image(systemName: "highlighter")
+                            .font(.inter(.small, weight: .medium))
+                            .accessibilityHidden(true)
                     }
                 }
-                .font(.inter(13, weight: .medium, relativeTo: .footnote))
-                .monospacedDigit()
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .contentTransition(reduceMotion ? .opacity : .numericText())
-                .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.quick, value: text)
-                if compactReader && model?.highlights.isEmpty == false {
-                    Image(systemName: "highlighter")
-                        .font(.system(size: 13, weight: .medium))
-                        .accessibilityHidden(true)
-                }
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Color(palette.muted))
+                .foregroundStyle(Color(palette.muted))
+                .offset(y: -9 * (1 - headed))
+                .opacity(end?.flying == true ? 0 : 1)
+                .animation(InklingMotion.touch, value: end?.flying)
             }
-            .foregroundStyle(Color(palette.ink))
-            .frame(minWidth: 44, maxWidth: (model?.chapters ?? Int(item.chapters)) > 1 ? 84 : 130, minHeight: 44)
+            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+            // Asks for more than there is, so it gets all the room between the bar's buttons.
+            .frame(minWidth: 44, idealWidth: 600, maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .contentShape(.rect)
         }
         .buttonStyle(InklingPressStyle())
@@ -92,23 +98,25 @@ struct ReadingDetails: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .top, spacing: 8) {
+                HStack(alignment: .top, spacing: Space.near) {
                     Text(model.item.title)
-                        .font(.serif(24, weight: .semibold, relativeTo: .title2))
+                        .font(.serif(.title))
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 5)
+                        .padding(.top, Space.row)
                     if let source, let url = SharedArticle(source)?.url {
                         ShareLink(item: url) {
                             Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
+                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                         }
                         .accessibilityLabel("Share article link")
                         .accessibilityIdentifier("share-article")
                     }
                     Button { dismiss() } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.inter(.small, weight: .semibold))
                             .frame(width: 30, height: 30)
                             .background(Color(palette.segment), in: .circle)
+                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                             .frame(width: 44, height: 44)
                             .contentShape(.rect)
                     }
@@ -117,24 +125,24 @@ struct ReadingDetails: View {
                 }
                 if model.chapters > 1 {
                     Text(model.rendered.titles[model.chapter])
-                        .font(.serif(17, relativeTo: .body))
+                        .font(.serif(.reading))
                         .foregroundStyle(Color(palette.muted))
                 }
                 ProgressView(value: model.progress)
                     .tint(Color(palette.progress))
-                    .padding(.top, 18)
+                    .padding(.top, Space.inset)
                     .accessibilityHidden(true)
                 ViewThatFits {
                     HStack {
                         progress.fixedSize()
-                        Spacer(minLength: 8)
+                        Spacer(minLength: Space.near)
                         readTime.fixedSize()
                     }
-                    VStack(alignment: .leading, spacing: 6) { progress; readTime }
+                    VStack(alignment: .leading, spacing: Space.near) { progress; readTime }
                 }
-                .font(.inter(13, weight: .medium, relativeTo: .footnote))
+                .font(.inter(.small, weight: .medium))
                 .monospacedDigit()
-                .padding(.top, 9)
+                .padding(.top, Space.near)
 
                 if let item = shelf.item(model.item.id) {
                     let archived = shelf.isArchived(item.id)
@@ -145,7 +153,7 @@ struct ReadingDetails: View {
                         } label: {
                             Label(archived ? "Bring back to Inbox" : "Archive article",
                                   systemImage: archived ? "arrow.uturn.backward" : "archivebox")
-                                .font(.inter(15, weight: .medium, relativeTo: .body))
+                                .font(.inter(.body, weight: .medium))
                                 .frame(minHeight: 44)
                                 .contentShape(.rect)
                         }
@@ -154,12 +162,12 @@ struct ReadingDetails: View {
                             if let source, let url = SharedArticle(source)?.url {
                                 let original = Link(destination: url) {
                                     Label("Open original", systemImage: "arrow.up.right")
-                                        .font(.inter(15, weight: .medium, relativeTo: .body))
+                                        .font(.inter(.body, weight: .medium))
                                         .frame(minHeight: 44)
                                         .contentShape(.rect)
                                 }
                                 .accessibilityIdentifier("open-original")
-                                HStack(spacing: 12) {
+                                HStack(spacing: Space.row) {
                                     archive.fixedSize()
                                     Spacer(minLength: 0)
                                     original.fixedSize()
@@ -169,7 +177,7 @@ struct ReadingDetails: View {
                                 archive
                             }
                         }
-                        .padding(.top, 6)
+                        .padding(.top, Space.near)
                     } else {
                         let finished = model.isFinished
                         let completion = Button {
@@ -179,7 +187,7 @@ struct ReadingDetails: View {
                                 finished ? "Mark as Unread" : "Mark as Finished",
                                 systemImage: finished ? "book.closed" : "checkmark.circle"
                             )
-                            .font(.inter(15, weight: .medium, relativeTo: .body))
+                            .font(.inter(.body, weight: .medium))
                             .frame(minHeight: 44)
                             .contentShape(.rect)
                         }
@@ -192,14 +200,14 @@ struct ReadingDetails: View {
                                     (item.kind == .article ? "Archive article" : "Archive book"),
                                 systemImage: archived ? "arrow.uturn.backward" : "archivebox"
                             )
-                            .font(.inter(15, weight: .medium, relativeTo: .body))
+                            .font(.inter(.body, weight: .medium))
                             .frame(minHeight: 44)
                             .contentShape(.rect)
                         }
                         .accessibilityIdentifier("archive-from-reader")
                         VStack(alignment: .leading, spacing: 0) {
                             ViewThatFits(in: .horizontal) {
-                                HStack(spacing: 12) {
+                                HStack(spacing: Space.row) {
                                     completion.fixedSize()
                                     Spacer(minLength: 0)
                                     archive.fixedSize()
@@ -212,24 +220,24 @@ struct ReadingDetails: View {
                             if item.kind == .article, let source, let url = SharedArticle(source)?.url {
                                 Link(destination: url) {
                                     Label("Open original", systemImage: "arrow.up.right")
-                                        .font(.inter(15, weight: .medium, relativeTo: .body))
+                                        .font(.inter(.body, weight: .medium))
                                         .frame(minHeight: 44)
                                         .contentShape(.rect)
                                 }
                                 .accessibilityIdentifier("open-original")
                             }
                         }
-                        .padding(.top, 6)
+                        .padding(.top, Space.near)
                     }
                 }
                 let imports = shelf.importedNotebooks(for: model.item)
                 Text(model.highlights.isEmpty && !imports.isEmpty ? "Imported highlights" : "Highlights")
-                    .font(.serif(20, weight: .semibold, relativeTo: .title3))
-                    .padding(.top, 14)
-                    .padding(.bottom, 6)
+                    .font(.serif(.title))
+                    .padding(.top, Space.inset)
+                    .padding(.bottom, Space.near)
                 if model.highlights.isEmpty && imports.isEmpty {
                     Text("Select text on the page and tap Highlight.")
-                        .font(.inter(14, relativeTo: .subheadline))
+                        .font(.inter(.body))
                         .foregroundStyle(Color(palette.muted))
                 } else {
                     LazyVStack(spacing: 0) {
@@ -239,18 +247,18 @@ struct ReadingDetails: View {
                                 dismiss()
                                 model.go(to: passage)
                             } label: {
-                                HStack(spacing: 16) {
+                                HStack(spacing: Space.inset) {
                                     Text(passage.words)
-                                        .font(.serif(17, relativeTo: .body))
+                                        .font(.serif(.reading))
                                         .multilineTextAlignment(.leading)
                                         .lineLimit(4)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                     Image(systemName: "arrow.up.right")
-                                        .font(.footnote.weight(.medium))
+                                        .font(.inter(.small, weight: .medium))
                                         .foregroundStyle(Color(palette.muted))
                                 }
-                                .padding(.vertical, 12)
-                                .frame(minHeight: 48)
+                                .padding(.vertical, Space.row)
+                                .settingsRow()
                                 .contentShape(.rect)
                             }
                             .accessibilityIdentifier("passage")
@@ -259,8 +267,8 @@ struct ReadingDetails: View {
                 }
                 if !imports.isEmpty && !model.highlights.isEmpty {
                     Text("Imported highlights")
-                        .font(.serif(20, weight: .semibold, relativeTo: .title3))
-                        .padding(.top, 12)
+                        .font(.serif(.title))
+                        .padding(.top, Space.inset)
                 }
                 ForEach(imports) { notebook in
                     ImportedPassages(marks: notebook.marks, item: model.item) { passage in
@@ -271,7 +279,7 @@ struct ReadingDetails: View {
             }
             .buttonStyle(InklingPressStyle())
             .foregroundStyle(Color(palette.ink))
-            .padding(22)
+            .padding(Space.page)
         }
         .scrollBounceBehavior(.basedOnSize)
     }

@@ -90,38 +90,35 @@ struct AppearancePanel: View {
 
     @ViewBuilder private var panel: some View {
         #if os(iOS)
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 5) {
-                heading("App appearance")
-                appearancePicker
-                if includeListDensity { densityRow }
-            }
+        VStack(alignment: .leading, spacing: 0) {
+            palette.heading("App appearance")
+            appearancePicker
+            if includeListDensity { densityRow }
 
-            VStack(alignment: .leading, spacing: 6) {
-                heading(target == .reading ? "Reading paper" : "Writing paper")
-                papers
-            }
+            palette.heading(target == .reading ? "Reading paper" : "Writing paper")
+                .padding(.top, Space.inset)
+                .padding(.bottom, Space.near)
+            papers
+                .padding(.bottom, Space.row)
 
-            controlGroup {
-                typography
-                if target == .reading { marginPicker }
-            }
-
+            typography
             if target == .reading {
-                controlGroup {
-                    ReaderOptions()
-                    paperLink
-                }
-                .padding(.top, includeListDensity ? 0 : 24)
+                marginPicker
+                SettingsRule()
+                ReaderOptions()
+                paperLink
             }
         }
-        .font(.inter(15, relativeTo: .body))
+        .font(.inter(.body))
         .foregroundStyle(Color(palette.ink))
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, 18)
-        .padding(.top, includeListDensity ? 10 : 20)
-        .padding(.bottom, 16)
+        .monospacedDigit()
+        .padding(.horizontal, Space.page)
+        .padding(.top, includeListDensity ? Space.near : Space.group)
+        .padding(.bottom, Space.inset)
         .environment(\.colorScheme, palette.isDark ? .dark : .light)
+        // Drawn off the main thread before the first paper is tapped.
+        .task { if choseTone != nil { await Task.detached { _ = (InkBlot.landed, InkBlot.spread) }.value } }
         #else
         VStack(alignment: .leading, spacing: 20) {
             appearancePicker
@@ -130,7 +127,7 @@ struct AppearancePanel: View {
                 typography
                 if includeListDensity { densityRow }
             }
-            .font(.inter(15, relativeTo: .body))
+            .font(.inter(.body))
             .monospacedDigit()
         }
         .padding(.horizontal, 20)
@@ -142,28 +139,13 @@ struct AppearancePanel: View {
     #if os(iOS)
     @AppStorage("inkling.readerMargin") private var margin = ReaderMargin.standard
 
-    private func heading(_ title: String) -> some View {
-        Text(title)
-            .font(.inter(14, weight: .semibold, relativeTo: .subheadline))
-            .accessibilityAddTraits(.isHeader)
-    }
-
-    private func controlGroup<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 3, content: content)
-            .monospacedDigit()
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
-            .background { HubCard(palette: palette, radius: 20) }
-    }
-
     private var marginPicker: some View {
-        readerOption("Margins", value: margin.title) {
+        settingsMenu("Margins", value: margin.title, palette: palette) {
             Picker("Margins", selection: $margin) {
                 ForEach(ReaderMargin.allCases, id: \.self) { Text($0.title).tag($0) }
             }
         }
         .accessibilityIdentifier("reader-margin")
-        .tint(Color(palette.ink))
     }
     #endif
 
@@ -196,11 +178,11 @@ struct AppearancePanel: View {
     }
 
     @ViewBuilder private var typography: some View {
+        #if os(macOS)
         HStack {
             Text("Face")
                 .foregroundStyle(Color(palette.ink))
             Spacer()
-            #if os(macOS)
             Picker("Face", selection: binding(\.face)) {
                 ForEach(faces(), id: \.self) { Text($0).tag($0) }
             }
@@ -209,29 +191,14 @@ struct AppearancePanel: View {
             .fixedSize()
             .accessibilityLabel("Face")
             .accessibilityValue(currentLook.face)
-            #else
-            Menu {
-                Picker("Face", selection: binding(\.face)) {
-                    ForEach(faces(), id: \.self) { Text($0).tag($0) }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Text(currentLook.face)
-                        .font(.inter(15, weight: .medium, relativeTo: .body))
-                        .foregroundStyle(Color(palette.ink))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color(palette.muted))
-                }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .accessibilityLabel("Face")
-            .accessibilityValue(currentLook.face)
-            #endif
         }
+        #else
+        settingsMenu("Face", value: currentLook.face, palette: palette) {
+            Picker("Face", selection: binding(\.face)) {
+                ForEach(faces(), id: \.self) { Text($0).tag($0) }
+            }
+        }
+        #endif
         InklingStepper(
             label: "Size",
             valueText: PageTypography(currentLook.scaled(for: dynamicTypeSize)).sizeLabel,
@@ -252,12 +219,12 @@ struct AppearancePanel: View {
 
     private var densityRow: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) {
+            HStack(spacing: Space.row) {
                 Text("List density").fixedSize()
                 Spacer()
                 densityPicker.frame(maxWidth: 210)
             }
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: Space.near.mac(6)) {
                 Text("List density")
                 densityPicker
             }
@@ -266,7 +233,7 @@ struct AppearancePanel: View {
     }
 
     private var toneGrid: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 12) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Space.near), count: 3), spacing: Space.row) {
             ForEach(Self.tones, id: \.self) { tone in
                 swatch(tone)
             }
@@ -286,20 +253,10 @@ struct AppearancePanel: View {
     #if os(iOS)
     private var paperLink: some View {
         @Bindable var shelf = shelf
-        return VStack(alignment: .leading, spacing: 0) {
-            Toggle("Match tabs to reading paper", isOn: $shelf.matchReadingPaper)
-                .font(.inter(15, relativeTo: .body))
-                .foregroundStyle(Color(palette.ink))
-                .tint(palette.switchTint)
-                .frame(minHeight: 44)
-                .accessibilityIdentifier("match-paper")
-            if shelf.matchReadingPaper {
-                Text("Auto follows the app appearance. Writing keeps its own paper.")
-                    .font(.inter(13, relativeTo: .footnote))
-                    .foregroundStyle(Color(palette.muted))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
+        return Toggle("Match tabs to reading paper", isOn: $shelf.matchReadingPaper)
+            .tint(palette.switchTint)
+            .settingsRow()
+            .accessibilityIdentifier("match-paper")
     }
     #endif
 
@@ -314,7 +271,7 @@ struct AppearancePanel: View {
             look.tone = tone
             updateLook(look)
         } label: {
-            VStack(spacing: 6) {
+            VStack(spacing: Space.tight.mac(6)) {
                 Group {
                     if tone == .light {
                         ZStack {
@@ -332,7 +289,7 @@ struct AppearancePanel: View {
                                     .foregroundStyle(Color(dark.ink))
                                     .frame(width: 22, alignment: .leading)
                             }
-                            .font(.serif(15, relativeTo: .body))
+                            .font(.serif(.body))
                         }
                         .frame(width: 44, height: 44)
                         .clipShape(Circle())
@@ -340,6 +297,8 @@ struct AppearancePanel: View {
                         sample(light)
                     }
                 }
+                // A picture of the paper, not words to read.
+                .dynamicTypeSize(.large)
                 .overlay {
                     Circle()
                         .strokeBorder(
@@ -349,23 +308,23 @@ struct AppearancePanel: View {
                             lineWidth: 1
                         )
                 }
-                .padding(3)
+                .padding(Space.tight.mac(3))
                 .overlay {
                     Circle()
                         .strokeBorder(selected ? Color(palette.navigation) : .clear, lineWidth: 2)
-                        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: selected)
+                        .animation(InklingMotion.touch, value: selected)
                 }
                 .onGeometryChange(for: CGPoint.self) { proxy in
                     let frame = proxy.frame(in: .global)
                     return CGPoint(x: frame.midX, y: frame.midY)
                 } action: { centres.points[tone] = $0 }
                 Text(name)
-                    .font(.inter(11, weight: selected ? .semibold : .medium, relativeTo: .caption))
+                    .font(.inter(.caption, weight: selected ? .semibold : .medium, mac: 11))
                     .foregroundStyle(Color(selected ? palette.navigation : palette.muted))
             }
             .contentShape(.rect)
         }
-        .buttonStyle(InklingPressStyle(scale: 0.92, pressedOpacity: 0.88))
+        .buttonStyle(InklingPressStyle(scale: 0.92))
         .accessibilityLabel(name)
         .accessibilityIdentifier("tone-\(name.lowercased())")
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -374,7 +333,7 @@ struct AppearancePanel: View {
     /// "Aa" on a tone's paper, as the swatch shows it.
     private func sample(_ palette: Palette) -> some View {
         Text("Aa")
-            .font(.serif(15, relativeTo: .body))
+            .font(.serif(.body))
             .foregroundStyle(Color(palette.ink))
             .frame(width: 44, height: 44)
             .background(Circle().fill(Color(palette.ground)))
@@ -415,56 +374,20 @@ private struct ReaderOptions: View {
     @AppStorage("inkling.compactReader") private var compactReader = true
 
     var body: some View {
+        settingsMenu("Reader controls", value: controls.title, palette: palette) {
+            Picker("Reader controls", selection: $controls) {
+                ForEach(ReaderControls.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+        }
+        .accessibilityIdentifier("reader-controls")
         Group {
-            VStack(alignment: .leading, spacing: 0) {
-                readerOption("Reader controls", value: controls.title) {
-                    Picker("Reader controls", selection: $controls) {
-                        ForEach(ReaderControls.allCases, id: \.self) { Text($0.title).tag($0) }
-                    }
-                }
-                .accessibilityIdentifier("reader-controls")
-                Text(controls.detail)
-                    .font(.inter(13, relativeTo: .footnote))
-                    .foregroundStyle(Color(palette.muted))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            VStack(alignment: .leading, spacing: 0) {
-                Toggle("Compact toolbar", isOn: $compactReader)
-                    .tint(palette.switchTint)
-                    .accessibilityIdentifier("compact-reader")
-                    .frame(minHeight: 44)
-                Text(compactReader ? "Tap your progress to see highlights." : "Ask sits above the tabs.")
-                    .font(.inter(13, relativeTo: .footnote))
-                    .foregroundStyle(Color(palette.muted))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            Toggle("Compact toolbar", isOn: $compactReader)
+                .accessibilityIdentifier("compact-reader")
             Toggle("Progress line", isOn: $showsProgress)
-                .tint(palette.switchTint)
                 .accessibilityIdentifier("reader-progress")
-                .frame(minHeight: 44)
         }
-        .foregroundStyle(Color(palette.ink))
-        .tint(Color(palette.ink))
+        .tint(palette.switchTint)
+        .settingsRow()
     }
-}
-
-private func readerOption<Content: View>(_ title: String, value: String, @ViewBuilder content: () -> Content) -> some View {
-    Menu {
-        content()
-    } label: {
-        HStack(spacing: 8) {
-            Text(title)
-            Spacer(minLength: 4)
-            Text(value)
-                .font(.inter(15, weight: .medium, relativeTo: .body))
-            Image(systemName: "chevron.up.chevron.down")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary)
-        }
-        .frame(minHeight: 44)
-        .contentShape(.rect)
-    }
-    .accessibilityLabel(title)
-    .accessibilityValue(value)
 }
 #endif

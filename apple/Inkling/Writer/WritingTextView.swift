@@ -289,6 +289,7 @@ struct WritingTextView: UIViewRepresentable {
         coordinator.attachModel()
 
         coordinator.loadDocument(model.text, revision: model.externalRevision, into: view)
+        context.environment.pageEnd?.text = view
         return view
     }
 

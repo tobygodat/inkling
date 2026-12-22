@@ -61,18 +61,17 @@ private struct Portrait: View {
 
     var body: some View {
         ZStack {
-            Circle().fill(Color(palette.navigation).opacity(palette.isDark ? 0.18 : 0.11))
+            Circle().fill(Color(palette.navigation).opacity(Opacity.wash))
             if let image = shelf.profilePhoto.image {
                 Image(uiImage: image).resizable().scaledToFill()
             } else {
                 Image(systemName: "person.fill")
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.inter(.body))
                     .foregroundStyle(Color(palette.navigation))
             }
         }
         .frame(width: 32, height: 32)
         .clipShape(Circle())
-        .overlay { Circle().strokeBorder(Color(palette.ink).opacity(0.1), lineWidth: 0.5) }
         .accessibilityHidden(true)
     }
 }
@@ -90,8 +89,7 @@ struct ProfileButton: View {
                     if stopped {
                         Circle().fill(Color(palette.ink))
                             .frame(width: 8, height: 8)
-                            .padding(2)
-                            .background(Color(palette.ground), in: .circle)
+                            .background { Circle().inset(by: -2).fill(Color(palette.ground)) }
                             .offset(x: 2, y: -2)
                     }
                 }
@@ -125,13 +123,12 @@ struct ProfilePhotoEditor: View {
                     if photo.loading {
                         ProgressView().controlSize(.mini)
                     } else {
-                        Image(systemName: "camera.fill")
-                            .font(.system(size: 9))
+                        Image(systemName: "camera.fill").resizable().scaledToFit()
                             .foregroundStyle(Color(palette.ground))
+                            .frame(width: 10, height: 10)
                             .frame(width: 16, height: 16)
                             .background(Color(palette.navigation), in: .circle)
-                            .padding(1.5)
-                            .background(Color(palette.ground), in: .circle)
+                            .background { Circle().inset(by: -1.5).fill(Color(palette.ground)) }
                             .offset(x: 5, y: 4)
                             .accessibilityHidden(true)
                     }

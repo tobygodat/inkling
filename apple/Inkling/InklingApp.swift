@@ -12,8 +12,8 @@ struct InklingApp: App {
         FrameProbe.startIfAsked()
         // One appearance for every bar state, so the reader's `toolbarColorScheme` materializing its
         // own on a push or pop can't put SF Pro back over the serif titles, large or collapsed.
-        if let title = UIFont(name: Fonts.serifSemibold, size: 34),
-           let inline = UIFont(name: Fonts.serifSemibold, size: 17) {
+        if let title = UIFont(name: Fonts.serifSemibold, size: TypeSize.page.rawValue),
+           let inline = UIFont(name: Fonts.serifSemibold, size: TypeSize.reading.rawValue) {
             let scaled = UIFontMetrics(forTextStyle: .largeTitle).scaledFont(for: title)
             let inlineScaled = UIFontMetrics(forTextStyle: .headline).scaledFont(for: inline)
             let bar = UINavigationBarAppearance()

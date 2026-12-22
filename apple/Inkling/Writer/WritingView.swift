@@ -43,11 +43,11 @@ struct WritingView: View {
             if readFailed {
                 ContentUnavailableView {
                     Text("Couldn’t open this draft")
-                        .font(.serif(23, weight: .semibold, relativeTo: .title2))
+                        .font(.serif(.page, mac: 23))
                         .foregroundStyle(Color(palette.ink))
                 } description: {
                     Text("Inkling couldn’t read the file. Your draft hasn’t been changed.")
-                        .font(.inter(15, relativeTo: .body))
+                        .font(.inter(.body))
                         .foregroundStyle(Color(palette.muted))
                 } actions: {
                     Button("Retry") { attempt += 1 }
@@ -107,8 +107,8 @@ struct WritingView: View {
                 }
             }
         }
-        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: model?.isReviewing)
-        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.snappy, value: model?.isAsking)
+        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.place, value: model?.isReviewing)
+        .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.place, value: model?.isAsking)
         #if os(iOS)
         .overlay(alignment: .bottom) { PhonePageFooter(place: model.map(AskPlace.writing)) }
         #endif
@@ -141,8 +141,14 @@ struct WritingView: View {
                 editorFocused = false
             }
         }
+        // Back on top without having left: a close turned round.
+        .onChange(of: navigator.path(for: .section(.writing)).last == .document(documentId)) { _, top in
+            if top, let model { shelf.asker.place = .writing(model) }
+        }
         .onDisappear {
-            if !navigator.path(for: .section(.writing)).contains(.document(documentId)) {
+            // A draft opened in its place has set its own by now.
+            let drafting = navigator.path(for: .section(.writing)).contains { if case .document = $0 { true } else { false } }
+            if !drafting {
                 navigator.setReaderScheme(nil, for: .writing)
                 navigator.setPaperPalette(nil, for: .writing)
                 navigator.setReviewing(false, for: .writing)
@@ -165,10 +171,11 @@ struct WritingView: View {
         #endif
         .toolbar {
             #if os(iOS)
+            PageBack()
             ToolbarItem(placement: .principal) {
                 if let model {
                     Text(statusLine(for: model))
-                        .font(.inter(13, weight: .medium, relativeTo: .footnote))
+                        .font(.inter(.small, weight: .medium))
                         .foregroundStyle(Color(palette.muted))
                         .monospacedDigit()
                         .accessibilityIdentifier("writing-status")
@@ -291,33 +298,33 @@ struct VersionBar: View {
 
     var body: some View {
         let stacked = typeSize >= .xxLarge
-        let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-                             : AnyLayout(HStackLayout(spacing: 10))
+        let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: Space.tight))
+                             : AnyLayout(HStackLayout(spacing: Space.near.mac(10)))
         layout {
             switch snapshot.state {
             case .asking(let words):
                 Text("Version \(model.versionNumber)")
-                    .font(.inter(13, weight: .semibold, relativeTo: .callout))
+                    .font(.inter(.small, weight: .semibold, mac: 13))
                     .foregroundStyle(Color(palette.ink))
                 ProgressView()
                     .controlSize(.small)
                 Text(progressText(words: words))
-                    .font(.inter(13, relativeTo: .callout))
+                    .font(.inter(.small, mac: 13))
                     .foregroundStyle(Color(palette.muted))
                     .lineLimit(1)
                 if !stacked { Spacer(minLength: 4) }
                 Button("Cancel") { model.cancelReview() }
-                    .font(.inter(13, weight: .medium, relativeTo: .callout))
+                    .font(.inter(.small, weight: .medium, mac: 13))
                     .foregroundStyle(Color(palette.muted))
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("cancel-review")
 
             case .reviewing(let stats, _):
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: Space.tight.mac(2)) {
                     Text("Version \(model.versionNumber)")
-                        .font(.inter(13, weight: .semibold, relativeTo: .callout))
+                        .font(.inter(.small, weight: .semibold, mac: 13))
                         .foregroundStyle(Color(palette.ink))
-                    let changes = HStack(spacing: 4) {
+                    let changes = HStack(spacing: Space.tight) {
                         Text(snapshot.providerLabel)
                         Text("+\(stats.wordsAdded)").foregroundStyle(Color(palette.addedCount))
                         Text("−\(stats.wordsRemoved)").foregroundStyle(Color(palette.removedLine))
@@ -325,11 +332,11 @@ struct VersionBar: View {
                     let accepted = Text("\(stats.accepted)/\(stats.total) accepted")
                         .accessibilityLabel("\(stats.accepted) of \(stats.total) accepted")
                     ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 4) { changes; Text("·"); accepted }.fixedSize()
-                        VStack(alignment: .leading, spacing: 2) { changes; accepted }
+                        HStack(spacing: Space.tight) { changes; Text("·"); accepted }.fixedSize()
+                        VStack(alignment: .leading, spacing: Space.tight.mac(2)) { changes; accepted }
                     }
                     .foregroundStyle(Color(palette.muted))
-                    .font(.inter(11.5, weight: .medium, relativeTo: .caption))
+                    .font(.inter(.small, weight: .medium, mac: 11.5))
                     .monospacedDigit()
                 }
                 if !stacked { Spacer(minLength: 4) }
@@ -351,17 +358,17 @@ struct VersionBar: View {
                 EmptyView()
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, Space.row.mac(14))
+        .padding(.vertical, Space.near.mac(10))
         .background(
-            RoundedRectangle(cornerRadius: 12)
+            RoundedRectangle(cornerRadius: Corner.card)
                 .fill(Color(palette.surface))
-                .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(Color(palette.hairline), lineWidth: 1) }
+                .overlay { RoundedRectangle(cornerRadius: Corner.card).strokeBorder(Color(palette.hairline), lineWidth: 1) }
         )
         .frame(maxWidth: column)
-        .padding(.horizontal, 20)
-        .padding(.top, 12)
-        .padding(.bottom, 6)
+        .padding(.horizontal, Space.page)
+        .padding(.top, Space.row)
+        .padding(.bottom, Space.near.mac(6))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("version-bar")
     }
@@ -384,22 +391,22 @@ private struct Notice: View {
     let addKey: () -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Space.near) {
             Text(words)
-                .font(.inter(13, weight: .medium, relativeTo: .footnote))
+                .font(.inter(.small, weight: .medium, mac: 13))
                 .foregroundStyle(Color(palette.muted))
                 .lineLimit(2)
             if missingKey {
                 Button("Add key…", action: addKey)
-                    .font(.inter(13, weight: .semibold, relativeTo: .footnote))
+                    .font(.inter(.small, weight: .semibold, mac: 13))
                     .foregroundStyle(Color(palette.link))
                     .buttonStyle(.plain)
             }
             Spacer(minLength: 0)
         }
         .frame(maxWidth: column)
-        .padding(.horizontal, 24)
-        .padding(.vertical, 10)
+        .padding(.horizontal, Space.group)
+        .padding(.vertical, Space.near.mac(10))
         .accessibilityIdentifier("writing-notice")
     }
 }
@@ -428,7 +435,7 @@ struct ProviderPanel: View {
                     options: [AiProvider.claude, .gemini, .chatGpt],
                     title: { providerLabel(provider: $0) }
                 )
-                .padding(.vertical, 4)
+                .padding(.vertical, Space.tight)
             }
 
             SwiftUI.Section {
@@ -444,11 +451,11 @@ struct ProviderPanel: View {
                     if hasKey {
                         HStack {
                             Label("Key saved", systemImage: "checkmark.circle.fill")
-                                .font(.inter(12, weight: .medium, relativeTo: .caption))
+                                .font(.inter(.small, weight: .medium, mac: 12))
                                 .foregroundStyle(Color(palette.muted))
                             Spacer()
                             Button("Remove") { removeKey() }
-                                .font(.inter(12, relativeTo: .caption))
+                                .font(.inter(.small, mac: 12))
                         }
                     }
                 }
@@ -472,13 +479,13 @@ struct ProviderPanel: View {
 
             if let statusMessage {
                 Text(statusMessage)
-                    .font(.inter(12, relativeTo: .caption))
+                    .font(.inter(.small, mac: 12))
                     .foregroundStyle(Color(palette.muted))
             }
         }
         .settingsForm(palette)
         #if os(iOS)
-        .contentMargins(.bottom, PhoneTabDock.reservedHeight + 12, for: .scrollContent)
+        .contentMargins(.bottom, PhoneTabDock.reservedHeight + Space.row, for: .scrollContent)
         #endif
         .onAppear { load() }
         .onDisappear {

@@ -245,6 +245,16 @@ nonisolated struct Renderer {
         return Rendered(text: renderer.out, chapters: spans, prose: prose, titles: titles, runs: renderer.runs, pictures: renderer.pictures)
     }
 
+    #if os(iOS)
+    /// An article's title as `render` sets it, to stand there until the rest has been read.
+    static func headline(_ title: String, set: Typesetting) -> NSAttributedString {
+        var renderer = Renderer(set: set, folder: URL(filePath: "/"), byline: "")
+        renderer.block(Heading(level: 1, Markdown.Text(title)), indent: 0)
+        let lines = renderer.out.mutableString.lineRange(for: NSRange(location: 0, length: 0))
+        return renderer.out.attributedSubstring(from: NSRange(location: 0, length: lines.length - 1))
+    }
+    #endif
+
     /// The link "Next: …" carries at a chapter's end.
     static func link(toChapter index: Int) -> URL {
         URL(string: "inkling-chapter:\(index)")!
@@ -726,7 +736,7 @@ nonisolated final class Picture: @unchecked Sendable {
     let location: Int
     /// Its size in points: its own, fitted into the column and 90% of the column's height.
     let size: CGSize
-    private let url: URL
+    let url: URL
     private let pixels: CGFloat
     private let key: NSString
     private let preparing = OSAllocatedUnfairLock(initialState: false)

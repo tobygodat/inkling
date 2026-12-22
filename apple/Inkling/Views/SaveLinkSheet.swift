@@ -37,12 +37,18 @@ struct SaveLinkSheet: View {
         .onAppear(perform: appear)
         #else
         NavigationStack {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: Space.row) {
                 field
-                hint
+                if let problem {
+                    Text(problem)
+                        .font(.inter(.small))
+                        .foregroundStyle(Color(palette.ink))
+                        .transition(.opacity)
+                }
                 Spacer(minLength: 0)
             }
-            .padding(20)
+            .animation(InklingMotion.touch, value: problem)
+            .padding(Space.page)
             .background(Color(palette.ground))
             .navigationTitle("Save Link")
             .navigationBarTitleDisplayMode(.inline)
@@ -69,7 +75,7 @@ struct SaveLinkSheet: View {
     private var field: some View {
         TextField("https://", text: $link)
             .textFieldStyle(.plain)
-            .font(.inter(16, relativeTo: .body))
+            .font(.inter(.body, mac: 16))
             .textContentType(.URL)
             .autocorrectionDisabled()
             #if os(iOS)
@@ -79,19 +85,21 @@ struct SaveLinkSheet: View {
             #endif
             .focused($focused)
             .onSubmit(save)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .background(Color(palette.surface), in: .rect(cornerRadius: 12))
-            .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(Color(palette.hairline)) }
+            .padding(.horizontal, Space.inset.mac(14))
+            .padding(.vertical, Space.row)
+            .background(Color(palette.surface), in: .rect(cornerRadius: Corner.card))
+            .overlay { RoundedRectangle(cornerRadius: Corner.card).strokeBorder(Color(palette.hairline)) }
             .accessibilityIdentifier("link")
     }
 
+    #if os(macOS)
     private var hint: some View {
         Text(problem ?? "Saved to read offline, with its pictures.")
             .font(.inter(13, relativeTo: .footnote))
             .foregroundStyle(problem == nil ? Color(palette.muted) : Color(palette.ink))
-            .animation(.easeOut(duration: 0.2), value: problem)
+            .animation(InklingMotion.touch, value: problem)
     }
+    #endif
 
     private func appear() {
         if link.isEmpty, let pasted = Pasteboard.link { link = pasted }

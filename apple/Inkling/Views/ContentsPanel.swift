@@ -23,7 +23,11 @@ struct ContentsPanel: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: Self.stepGap) {
                 Text("Contents")
+                    #if os(iOS)
+                    .font(.serif(.title))
+                    #else
                     .font(.inter(15, weight: .semibold, relativeTo: .headline))
+                    #endif
                     .foregroundStyle(Color(palette.ink))
                 Spacer()
                 step("Previous Chapter", systemImage: "chevron.backward", disabled: model.chapter == 0) { choose(model.chapter - 1) }
@@ -31,7 +35,7 @@ struct ContentsPanel: View {
             }
             .labelStyle(.iconOnly)
             .buttonStyle(.borderless)
-            .padding(.leading, 20)
+            .padding(.leading, Space.page)
             .padding(.trailing, Self.stepTrailing)
             .padding(.top, Self.headerTop)
             .padding(.bottom, Self.headerBottom)
@@ -43,7 +47,7 @@ struct ContentsPanel: View {
                             row(index)
                         }
                     }
-                    .padding(.bottom, 12)
+                    .padding(.bottom, Space.row)
                 }
                 .onAppear { list.scrollTo(model.chapter, anchor: .center) }
             }
@@ -51,7 +55,7 @@ struct ContentsPanel: View {
         .frame(minWidth: 320, idealWidth: 360)
     }
 
-    /// A step to the chapter either side. On iPhone its target is DESIGN.md's 44 pt, with the
+    /// A step to the chapter either side. On iPhone its target is 44 pt, with the
     /// header's insets drawn in by the room it adds, so the chevrons sit where they did.
     private func step(_ title: String, systemImage: String, disabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -61,14 +65,14 @@ struct ContentsPanel: View {
                 .contentShape(Rectangle())
                 #endif
         }
-        .foregroundStyle(Color(palette.ink).opacity(disabled ? 0.32 : 1))
+        .foregroundStyle(Color(palette.ink).opacity(disabled ? Opacity.disabled.mac(0.32) : 1))
         .disabled(disabled)
     }
 
     #if os(iOS)
     private static let stepGap: CGFloat = 0
-    private static let stepTrailing: CGFloat = 8
-    private static let headerTop: CGFloat = 9
+    private static let stepTrailing = Space.near
+    private static let headerTop = Space.near
     private static let headerBottom: CGFloat = 0
     #else
     private static let stepGap: CGFloat = 4
@@ -80,24 +84,24 @@ struct ContentsPanel: View {
     private func row(_ index: Int) -> some View {
         let reading = index == model.chapter
         return Button { choose(index) } label: {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
+            HStack(alignment: .firstTextBaseline, spacing: Space.row) {
                 Text(model.rendered.titles[index])
-                    .font(.inter(15, weight: reading ? .semibold : .regular, relativeTo: .body))
-                    .foregroundStyle(Color(reading ? palette.ink : palette.muted))
+                    .font(.inter(.body, weight: reading ? .semibold : .regular))
+                    .foregroundStyle(Color(reading ? palette.navigation : palette.muted))
                     .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
                 if reading {
                     Image(systemName: "checkmark")
-                        .font(.inter(13, weight: .semibold, relativeTo: .footnote))
-                        .foregroundStyle(Color(palette.ink))
+                        .font(.inter(.body, weight: .semibold, mac: 13))
+                        .foregroundStyle(Color(palette.navigation))
                         .accessibilityHidden(true)
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 11)
+            .padding(.horizontal, Space.page)
+            .padding(.vertical, Space.row.mac(11))
             .contentShape(.rect)
         }
-        .buttonStyle(InklingPressStyle(scale: 0.98, pressedOpacity: 0.85))
+        .buttonStyle(InklingPressStyle(scale: 0.98))
         .accessibilityAddTraits(reading ? .isSelected : [])
         .id(index)
     }

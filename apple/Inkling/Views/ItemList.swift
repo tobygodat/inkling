@@ -29,9 +29,9 @@ struct ItemList<Empty: View, Header: View>: View {
                     #if os(iOS)
                     if Header.self != EmptyView.self {
                         header
-                            .padding(.top, 4)
-                            .padding(.bottom, 8)
-                            .padding(.horizontal, 20)
+                            .padding(.top, Space.tight)
+                            .padding(.bottom, Space.near)
+                            .padding(.horizontal, Space.page)
                     }
                     #endif
                     empty
@@ -66,7 +66,7 @@ struct ItemList<Empty: View, Header: View>: View {
         }
         #endif
         #if os(iOS)
-        .contentMargins(.bottom, 32, for: .scrollContent)
+        .contentMargins(.bottom, Space.end, for: .scrollContent)
         .refreshable {
             if shelf.account.signedIn {
                 await shelf.account.syncNowAsync()
@@ -82,7 +82,7 @@ struct ItemList<Empty: View, Header: View>: View {
             header
                 .listRowBackground(Color(palette.ground))
                 .listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 8, trailing: 20))
+                .listRowInsets(EdgeInsets(top: Space.tight, leading: Space.page, bottom: Space.near, trailing: Space.page))
         }
         #endif
         ForEach(groups.filter { !$0.items.isEmpty }, id: \.title) { group in
@@ -96,7 +96,7 @@ struct ItemList<Empty: View, Header: View>: View {
                     ForEach(group.items, id: \.id) { row($0) }
                 } header: {
                     Text(group.title)
-                        .font(.inter(13, weight: .semibold, relativeTo: .subheadline))
+                        .font(.inter(.small, weight: .semibold, mac: 13))
                         .foregroundStyle(Color(palette.muted))
                 }
             }
@@ -112,15 +112,16 @@ struct ItemList<Empty: View, Header: View>: View {
             .listRowBackground(selection(item))
             .background(QuietSelection())
         #else
-        InklingRowButton {
+        Button {
             navigator.open(item)
         } label: {
             ItemRow(item: item)
         }
+        .buttonStyle(InklingRowPressStyle())
         .listRowBackground(Color(palette.ground))
         .listRowSeparatorTint(Color(palette.hairline))
         .listRowSeparator(hideTopSeparator ? .hidden : .automatic, edges: .top)
-        .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+        .listRowInsets(EdgeInsets(top: 0, leading: Space.page, bottom: 0, trailing: Space.page))
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
             if item.archived == 0 && shelf.isLibraryItem(item) {
                 Button(
@@ -200,29 +201,29 @@ struct ArchiveUndo: View {
         Group {
             if let item = shelf.item(id), item.archived > 0, !shelf.asker.composing, !navigator.reading,
                !navigator.editingText, navigator.section != .writing {
-                HStack(spacing: 12) {
+                HStack(spacing: Space.row) {
                     Text("Archived “\(item.title)”")
-                        .font(.inter(14, relativeTo: .callout))
+                        .font(.inter(.body))
                         .lineLimit(2)
                     Spacer(minLength: 0)
                     Button {
                         shelf.setArchived(item, false)
                     } label: {
                         Text("Undo")
-                            .font(.inter(15, weight: .semibold, relativeTo: .callout))
+                            .font(.inter(.body, weight: .semibold))
                             .frame(minWidth: 54, minHeight: 44)
                             .contentShape(.rect)
                     }
                     .buttonStyle(InklingPressStyle())
                     .accessibilityIdentifier("undo-archive")
                 }
-                .padding(.leading, 16)
-                .padding(.trailing, 10)
-                .padding(.vertical, 4)
+                .padding(.leading, Space.inset)
+                .padding(.trailing, Space.near)
+                .padding(.vertical, Space.tight)
                 .foregroundStyle(Color(palette.surface))
-                .background(Color(palette.ink), in: .rect(cornerRadius: 16))
-                .padding(.horizontal, 16)
-                .padding(.bottom, navigator.searching ? 8 : PhoneTabDock.reservedHeight + 10)
+                .background(Color(palette.ink), in: .rect(cornerRadius: Corner.card))
+                .padding(.horizontal, Space.inset)
+                .padding(.bottom, navigator.searching ? Space.near : PhoneTabDock.reservedHeight + Space.near)
                 .transition(.opacity)
             }
         }
