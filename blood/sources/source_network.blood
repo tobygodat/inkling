@@ -1,0 +1,306 @@
+/// Paginated cursor loop protection, Readwise progress push, and strict HTTP transport
+/// over `host.Http`, ported from `SourceNetwork.swift`.
+namespace sources
+
+/// Keep only cursor digests. Some providers return opaque cursors containing
+/// the entire collection map, which should not accumulate across a long run.
+pub struct SourcePageCursorTracker {
+    cursor: Option<str> = .None
+    seen: std.SecureMap<str, bool>
+    done: bool = false
+}
+
+pub fn SourcePageCursorTracker.new() -> SourcePageCursorTracker needs { std.sys.Random } fails { SourceFailure } {
+    let seen: std.SecureMap<str, bool> = try {
+        std.SecureMap.new<str, bool>()?
+    } catch {
+        std.sys.IoError { .. } => fail SourceFailure { message: "Could not initialize cursor tracker." },
+    }
+    SourcePageCursorTracker { cursor: .None, seen, done: false }
+}
+
+/// Fetches the next page via `fetch`, checking cancellation and rejecting empty or repeated cursors.
+pub fn SourcePageCursorTracker.next<E>(
+    mut state: SourcePageCursorTracker,
+    fetch: (Option<str>) -> SourcePage from { fetch } fails E,
+) -> Option<SourcePage> needs { Cancellation, host.Hash } fails { SourceFailure, E } {
+    if state.done { return .None }
+    check_cancelled()?
+    let page = fetch(state.cursor.clone())?
+    if page.next is .Some(next) {
+        if next.is_empty() {
+            fail SourceFailure { message: "The source repeated a page. Refresh to try again." }
+        }
+        let digest = sha256_hex(next)
+        if state.seen.contains_str(digest) {
+            fail SourceFailure { message: "The source repeated a page. Refresh to try again." }
+        }
+        state.seen.insert(move digest, true)
+        state.cursor = .Some(next.clone())
+    } else {
+        state.done = true
+    }
+    .Some(page)
+}
+
+/// Sends a reading progress update back to Readwise Reader (opt-in only).
+pub fn source_progress_push(
+    progress: f32,
+    id: str,
+    source: SourceConnection,
+    token: str,
+) -> bool needs { host.Http, std.sys.Clock, Cancellation } fails { SourceFailure } {
+    if source.kind != SourceKind.Readwise || !source.send_progress {
+        return false
+    }
+    if token.is_empty() || id.is_empty() || id.len() > 256u64 || !is_finite_f32(progress)
+        || !is_valid_reader_id(id) {
+        fail SourceFailure { message: "This document can’t sync its reading position." }
+    }
+    let clamped = if progress < 0.0f32 { 0.0f32 } else if progress > 1.0f32 { 1.0f32 } else { progress }
+    let body_buf = std.bytes.Bytes.new()
+    body_buf.push_str("{\"reading_progress\":")
+    json_push_f32(mut body_buf, clamped)
+    body_buf.push_byte('}')
+
+    let req = host.Request {
+        method: "PATCH",
+        url: "https://readwise.io/api/v3/update/${id}/",
+        headers: [
+            host.Header { name: "Authorization", value: "Token ${token}" },
+            host.Header { name: "Content-Type", value: "application/json" },
+        ],
+        body: std.bytes.Bytes.into_vec(move body_buf),
+        timeout_ms: 25_000u64,
+        follow_redirects: false,
+    }
+    let _ = source_network_send(req)?
+    true
+}
+
+pub fn is_valid_reader_id(id: str) -> bool {
+    let b: [u8] = id
+    let i: u64 = 0u64
+    while i < b.len {
+        let c = b[i]
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_') {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn is_finite_f32(x: f32) -> bool {
+    // NaN != NaN; inf - inf is NaN (so (x - x) == 0.0 holds iff finite).
+    (x - x) == 0.0f32
+}
+
+pub fn is_finite_f64(x: f64) -> bool {
+    (x - x) == 0.0
+}
+
+// MARK: - SourceNetwork (permits, redirect policy, retries, rate-limits, size bounds)
+
+const MAX_REDIRECTS: u64 = 10u64
+const AUTH_SIZE_LIMIT: u64 = 64u64 * 1024u64 * 1024u64
+const PUBLIC_SIZE_LIMIT: u64 = 25u64 * 1024u64 * 1024u64
+
+pub fn header_value(headers: Vec<host.Header>, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].name, name) {
+            return .Some(headers[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn set_header(mut headers: Vec<host.Header>, name: str, value: str) {
+    let i: u64 = 0u64
+    while i < headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].name, name) {
+            headers[i] = host.Header { name: name.clone(), value: value.clone() }
+            return
+        }
+        i += 1u64
+    }
+    headers.push(host.Header { name: name.clone(), value: value.clone() })
+}
+
+/// Validates that a request targets an allowed public web address and that authenticated
+/// requests only ever go over HTTPS to the three known API hosts.
+pub fn source_network_permits(req: host.Request) -> bool {
+    if !source_address_allowed(req.url) { return false }
+    let .Some(parts) = UrlParts.parse(req.url) else { return false }
+    if header_value(req.headers, "Authorization") is .Some(_) {
+        let scheme = parts.scheme ?? ""
+        let host = parts.host ?? ""
+        return scheme == "https"
+            && (host == "readwise.io" || host == "api.raindrop.io" || host == "api.notion.com")
+    }
+    req.method == "GET"
+}
+
+/// Executes an HTTP request through `host.Http` enforcing:
+/// - `source_network_permits` before sending and on every redirect
+/// - no redirect following on authenticated requests (`Authorization` header)
+/// - `User-Agent` header on unauthenticated requests
+/// - up to 2 retries on HTTP 429 honoring `Retry-After` (clamped `>= 1s`, rejected if `> 120s`)
+/// - streaming size limit (64 MiB authenticated, 25 MiB unauthenticated) checked via
+///   `Content-Length` header and per-chunk accumulation before closing the stream
+/// - exact Swift error messages for 401/403 (authenticated), Notion 404, 429, and other non-2xx
+pub fn source_network_send(req_in: host.Request) -> Vec<u8> needs { host.Http, std.sys.Clock, Cancellation } fails { SourceFailure } {
+    if !source_network_permits(req_in) {
+        fail SourceFailure { message: "This address can’t be imported." }
+    }
+    let req = req_in.clone()
+    req.follow_redirects = false
+    if req.timeout_ms == 30000u64 {
+        req.timeout_ms = 25_000u64
+    }
+    let authenticated = header_value(req.headers, "Authorization") is .Some(_)
+    if !authenticated {
+        set_header(mut req.headers, "User-Agent", PICTURE_FETCHER_USER_AGENT)
+    }
+
+    let attempt: u64 = 0u64
+    while attempt <= 2u64 {
+        check_cancelled()?
+        let current = req.clone()
+        let redirects: u64 = 0u64
+
+        // Redirect loop (never followed for authenticated requests).
+        let (opened, resp_headers) = loop {
+            check_cancelled()?
+            let op = try {
+                host.Http.open(current)?
+            } catch {
+                host.HttpError.Cancelled => fail SourceFailure { message: "Cancelled." },
+                host.HttpError.TimedOut => fail SourceFailure { message: "The source timed out." },
+                host.HttpError.Offline => fail SourceFailure { message: "The source didn’t respond." },
+                host.HttpError.Failed { message } => fail SourceFailure { message },
+            }
+            let hdrs = host.Http.response_headers(op.id)
+            if is_redirect_status(op.status) && !authenticated {
+                let loc_opt = header_value(hdrs, "Location")
+                if loc_opt is .Some(loc) {
+                    if redirects < MAX_REDIRECTS {
+                        let base_opt = UrlParts.parse(current.url)
+                        let next_url_opt: Option<str> = match base_opt {
+                            .Some(base) => match resolve_relative_url(loc, base) {
+                                .Some(resolved) => .Some(resolved.to_string()),
+                                .None => .None,
+                            },
+                            .None => .None,
+                        }
+                        if next_url_opt is .Some(next_url) {
+                            let next_req = host.Request {
+                                method: "GET",
+                                url: next_url,
+                                headers: current.headers.clone(),
+                                body: [],
+                                timeout_ms: current.timeout_ms,
+                                follow_redirects: false,
+                            }
+                            if source_network_permits(next_req) {
+                                host.Http.close(op.id)
+                                current = next_req
+                                redirects += 1u64
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            break (op, hdrs)
+        }
+
+        if opened.status == 429u16 {
+            host.Http.close(opened.id)
+            let wait_secs: i64 = match header_value(resp_headers, "Retry-After") {
+                .Some(raw) => try {
+                    std.num.parse_i64(trim_ws(raw))?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => 60i64,
+                },
+                .None => 60i64,
+            }
+            if attempt >= 2u64 || wait_secs > 120i64 {
+                fail SourceFailure { message: "This source is busy. Try again in a few minutes." }
+            }
+            let sleep_secs = if wait_secs < 1i64 { 1i64 } else { wait_secs }
+            std.time.sleep(std.time.seconds(sleep_secs))
+            attempt += 1u64
+            continue
+        }
+
+        if opened.status < 200u16 || opened.status >= 300u16 {
+            host.Http.close(opened.id)
+            if authenticated && (opened.status == 401u16 || opened.status == 403u16) {
+                fail SourceFailure { message: "Check your access token and the permissions for this source." }
+            }
+            let req_host = match UrlParts.parse(current.url) {
+                .Some(p) => p.host ?? "",
+                .None => "",
+            }
+            if req_host == "api.notion.com" && opened.status == 404u16 {
+                fail SourceFailure { message: "Check the Notion database link and give your integration access to it." }
+            }
+            let code_str = ""
+            std.text.push_u64(mut code_str, opened.status.to_u64())
+            fail SourceFailure { message: "The site returned an error (${code_str})." }
+        }
+
+        let limit: u64 = if authenticated { AUTH_SIZE_LIMIT } else { PUBLIC_SIZE_LIMIT }
+        if header_value(resp_headers, "Content-Length") is .Some(cl_raw) {
+            let cl_opt: Option<u64> = try {
+                .Some(std.num.parse_u64(trim_ws(cl_raw))?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None,
+            }
+            if cl_opt is .Some(cl) {
+                if cl > limit {
+                    host.Http.close(opened.id)
+                    fail SourceFailure { message: "The download is too large for this import." }
+                }
+            }
+        }
+
+        let data: Vec<u8> = []
+        let read_res: Result<(), SourceFailure> = try {
+            while true {
+                check_cancelled()?
+                let chunk = try {
+                    host.Http.read(opened.id)?
+                } catch {
+                    host.HttpError.Cancelled => fail SourceFailure { message: "Cancelled." },
+                    host.HttpError.TimedOut => fail SourceFailure { message: "The source timed out." },
+                    host.HttpError.Offline => fail SourceFailure { message: "The source didn’t respond." },
+                    host.HttpError.Failed { message } => fail SourceFailure { message },
+                }
+                if chunk.is_empty() { break }
+                if data.len() + chunk.len() > limit {
+                    fail SourceFailure { message: "The download is too large for this import." }
+                }
+                let ci: u64 = 0u64
+                while ci < chunk.len() {
+                    data.push(chunk[ci])
+                    ci += 1u64
+                }
+            }
+            ()
+        }
+        host.Http.close(opened.id)
+        match read_res {
+            .Ok(_) => return data,
+            .Err(e) => fail e,
+        }
+    }
+    fail SourceFailure { message: "Try again in a few minutes." }
+}
+
+fn is_redirect_status(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}

@@ -1,0 +1,219 @@
+/// JSON encoding/decoding helpers preserving exact Swift Foundation `JSONEncoder`/`JSONDecoder`
+/// wire and on-disk formats (including camelCase keys, omitted `nil` optionals, Apple reference-date
+/// floats, and alternating arrays for non-string-keyed dictionaries).
+namespace sources
+
+pub fn json_decode_value(data: [u8]) -> std.json.Value fails { std.json.Bad } {
+    std.json.decode_value_bytes(data, std.json.MAX_VALUE_DEPTH)?
+}
+
+pub fn json_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+pub fn json_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn json_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => try { .Some(std.num.parse_i64(value.text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None },
+        _ => .None,
+    }
+}
+
+pub fn json_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => try { .Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => .None },
+        _ => .None,
+    }
+}
+
+/// Decodes a `FlexibleString` (JSON string or integer -> string), matching `ReadwiseSource`.
+pub fn json_flexible_string(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        .Number { value } => {
+            // Only accept integer numbers (matching Swift's `decode(Int64.self)`).
+            let parsed: Option<i64> = try { .Some(std.num.parse_i64(value.text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+            match parsed {
+                .Some(n) => {
+                    let s = ""
+                    std.text.push_i64(mut s, n)
+                    .Some(s)
+                },
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn json_is_null(v: std.json.Value) -> bool {
+    v is .Null
+}
+
+pub fn json_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn json_field_str(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => json_str(v),
+        .None => .None,
+    }
+}
+
+pub fn json_field_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    match obj.get_view(key) {
+        .Some(v) => json_bool(v),
+        .None => .None,
+    }
+}
+
+pub fn json_field_i64(obj: std.json.Value, key: str) -> Option<i64> {
+    match obj.get_view(key) {
+        .Some(v) => json_i64(v),
+        .None => .None,
+    }
+}
+
+pub fn json_field_f64(obj: std.json.Value, key: str) -> Option<f64> {
+    match obj.get_view(key) {
+        .Some(v) => json_f64(v),
+        .None => .None,
+    }
+}
+
+pub fn json_field_date_apple(obj: std.json.Value, key: str) -> Option<Date> {
+    match json_field_f64(obj, key) {
+        .Some(secs) => .Some(Date.from_apple_ref(secs)),
+        .None => .None,
+    }
+}
+
+pub fn json_field_str_list(obj: std.json.Value, key: str) -> Option<Vec<str>> {
+    match obj.get_view(key) {
+        .Some(v) => match v {
+            .List { items } => {
+                let out: Vec<str> = Vec.with_capacity(items.len())
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let .Some(s) = json_str(items[i]) else { return .None }
+                    out.push(s)
+                    i += 1u64
+                }
+                .Some(out)
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn json_value_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn json_value_bool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+pub fn json_value_i64(n: i64) -> std.json.Value {
+    let text = ""
+    std.text.push_i64(mut text, n)
+    std.json.Value.Number { value: std.json.Number { text } }
+}
+
+pub fn json_value_f64(x: f64) -> std.json.Value {
+    let text = ""
+    std.text.push_f64_shortest(mut text, x)
+    std.json.Value.Number { value: std.json.Number { text } }
+}
+
+pub fn json_value_f32(x: f32) -> std.json.Value {
+    let text = ""
+    std.text.push_f32_shortest(mut text, x)
+    std.json.Value.Number { value: std.json.Number { text } }
+}
+
+pub fn json_value_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    // Convert Vec to buf via Value.List? Let's encode via builder or JSON string!
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(std.json.encode(items[i]))
+        i += 1u64
+    }
+    out.push_byte(']')
+    let s = std.bytes.Bytes.into_str(move out) ?? "[]"
+    try { std.json.decode_value_bytes(s, std.json.MAX_VALUE_DEPTH)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+pub fn json_push_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(std.json.encode(s))
+}
+
+pub fn json_push_key(mut out: std.bytes.Bytes, first: bool, key: str) {
+    if !first { out.push_byte(',') }
+    out.push_str(std.json.encode(key))
+    out.push_byte(':')
+}
+
+pub fn json_push_f64(mut out: std.bytes.Bytes, x: f64) {
+    let raw = ""
+    std.text.push_f64_shortest(mut raw, x)
+    out.push_str(raw)
+}
+
+pub fn json_push_f32(mut out: std.bytes.Bytes, x: f32) {
+    let raw = ""
+    std.text.push_f32_shortest(mut raw, x)
+    out.push_str(raw)
+}
+
+pub fn json_push_i64(mut out: std.bytes.Bytes, n: i64) {
+    out.push_i64(n)
+}
+
+pub fn json_push_bool(mut out: std.bytes.Bytes, b: bool) {
+    if b { out.push_str("true") } else { out.push_str("false") }
+}
+
+pub fn json_push_str_list(mut out: std.bytes.Bytes, xs: Vec<str>) {
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        json_push_str(mut out, xs[i])
+        i += 1u64
+    }
+    out.push_byte(']')
+}
+
+/// Base64URL encoding without padding (matching Raindrop/Notion `v1:` cursors).
+pub fn base64url_encode(data: [u8]) -> str {
+    std.enc.base64_str(data, std.enc.Base64.UrlNoPad)
+}
+
+/// Base64URL decoding (accepts unpadded or padded `-`/`_`, matching Swift's `decodeCursor`).
+pub fn base64url_decode(s: str) -> Option<Vec<u8>> {
+    // Strip trailing '=' if any, then decode with UrlNoPad.
+    let b: [u8] = s
+    let end = b.len
+    while end > 0u64 && b[end - 1u64] == '=' {
+        end -= 1u64
+    }
+    try { .Some(std.enc.base64_decode_vec(b[0..end], std.enc.Base64.UrlNoPad)?) } catch { std.Malformed { .. } => .None }
+}

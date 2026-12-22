@@ -1,0 +1,770 @@
+/// Device-local source catalog, connections, references, and highlight notebooks,
+/// ported from `SourceCatalog.swift` with exact `sources.json` Codable compatibility.
+namespace sources
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SourceKind {
+    Readwise
+    Notion
+    Raindrop
+    Bookmarks
+    Rss
+    Substack
+    LessWrong
+    Files
+    Share
+    Newsletters
+    Feeds
+}
+
+pub fn SourceKind.raw(k: SourceKind) -> str {
+    match k {
+        .Readwise => "readwise",
+        .Notion => "notion",
+        .Raindrop => "raindrop",
+        .Bookmarks => "bookmarks",
+        .Rss => "rss",
+        .Substack => "substack",
+        .LessWrong => "lessWrong",
+        .Files => "files",
+        .Share => "share",
+        .Newsletters => "newsletters",
+        .Feeds => "feeds",
+    }
+}
+
+pub fn SourceKind.from_raw(s: str) -> Option<SourceKind> {
+    if s == "readwise" { .Some(.Readwise) }
+    else if s == "notion" { .Some(.Notion) }
+    else if s == "raindrop" { .Some(.Raindrop) }
+    else if s == "bookmarks" { .Some(.Bookmarks) }
+    else if s == "rss" { .Some(.Rss) }
+    else if s == "substack" { .Some(.Substack) }
+    else if s == "lessWrong" { .Some(.LessWrong) }
+    else if s == "files" { .Some(.Files) }
+    else if s == "share" { .Some(.Share) }
+    else if s == "newsletters" { .Some(.Newsletters) }
+    else if s == "feeds" { .Some(.Feeds) }
+    else { .None }
+}
+
+pub fn SourceKind.needs_token(k: SourceKind) -> bool {
+    k is .Readwise | .Notion | .Raindrop
+}
+
+pub fn SourceKind.subscription(k: SourceKind) -> bool {
+    k is .Rss | .LessWrong | .Substack
+}
+
+pub fn SourceKind.refreshable(k: SourceKind) -> bool {
+    k.needs_token() || k.subscription()
+}
+
+pub fn SourceKind.title(k: SourceKind) -> str {
+    match k {
+        .Readwise => "Readwise & Kindle",
+        .Notion => "Notion",
+        .Raindrop => "Raindrop.io",
+        .Bookmarks => "Instapaper & bookmarks",
+        .Rss => "RSS & Atom",
+        .Substack => "Substack",
+        .LessWrong => "LessWrong",
+        .Files => "Books & PDFs",
+        .Share => "Shared links",
+        .Newsletters => "Email newsletters",
+        .Feeds => "Account feeds",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SourceDestination {
+    Automatic
+    Inbox
+    Library
+}
+
+pub fn SourceDestination.raw(d: SourceDestination) -> str {
+    match d {
+        .Automatic => "automatic",
+        .Inbox => "inbox",
+        .Library => "library",
+    }
+}
+
+pub fn SourceDestination.from_raw(s: str) -> Option<SourceDestination> {
+    if s == "automatic" { .Some(.Automatic) }
+    else if s == "inbox" { .Some(.Inbox) }
+    else if s == "library" { .Some(.Library) }
+    else { .None }
+}
+
+/// A resumed traversal keeps the original start time. Changes that arrived
+/// while the iPhone was away will still appear in the next incremental pull.
+@derive(Eq, Show)
+pub struct SourceCheckpoint {
+    cursor: str
+    started: Date
+}
+
+@derive(Eq, Show)
+pub struct SourceConnection {
+    id: str
+    name: str
+    kind: SourceKind
+    address: Option<str> = .None
+    destination: SourceDestination = .Automatic
+    automatic: bool = true
+    send_progress: bool = false
+    since: Option<Date> = .None
+    marks_since: Option<Date> = .None
+    documents: Option<SourceCheckpoint> = .None
+    highlights: Option<SourceCheckpoint> = .None
+    retry_reader_ids: Option<Vec<str>> = .None
+    last_check: Option<Date> = .None
+    problem: Option<str> = .None
+    last_added: i64 = 0i64
+}
+
+pub fn SourceConnection.new(
+    kind: SourceKind,
+    name: str,
+    address: Option<str>,
+    destination: SourceDestination,
+) -> SourceConnection needs { host.Hash } {
+    let id = if kind.subscription() {
+        let seed = match address {
+            .Some(a) => a.clone(),
+            .None => name.clone(),
+        }
+        let kr = kind.raw()
+        let dh = sha256_hex(seed)
+        "${kr}-${dh}"
+    } else {
+        kind.raw()
+    }
+    SourceConnection {
+        id,
+        name: name.clone(),
+        kind,
+        address: address.clone(),
+        destination,
+    }
+}
+
+@derive(Eq, Show)
+pub struct SourceReference {
+    connection: str
+    item_id: str
+    reader_id: Option<str> = .None
+    progress: f32 = 0.0f32
+    tags: Vec<str> = []
+    /// Whether this source added the item. A place in anything else is only the reader's to move.
+    added: Option<bool> = .None
+}
+
+@derive(Eq, Show)
+pub struct SourceNotebook {
+    id: str
+    title: str
+    author: Option<str> = .None
+    url: Option<str> = .None
+    collection: Option<str> = .None
+    marks: Vec<SourceMark> = []
+}
+
+/// Device-local filing preferences and source IDs are separate from the
+/// synced text. Reconnecting can't replace a book or echo a Kindle highlight.
+@derive(Eq, Show)
+pub struct SourceCatalog {
+    connections: Vec<SourceConnection> = []
+    destinations: Map<str, SourceDestination> = Map.new<str, SourceDestination>()
+    channels: Map<str, SourceChannel> = Map.new<str, SourceChannel>()
+    references: Map<str, SourceReference> = Map.new<str, SourceReference>()
+    notebooks: Map<str, SourceNotebook> = Map.new<str, SourceNotebook>()
+    defaults: Map<str, SourceDestination> = Map.new<str, SourceDestination>()
+}
+
+pub fn SourceCatalog.new() -> SourceCatalog {
+    SourceCatalog {}
+}
+
+fn catalog_file(folder: str) -> str {
+    std.path.join(folder, "sources.json")
+}
+
+pub fn SourceCatalog.load(folder: str) -> SourceCatalog needs { std.sys.Fs } fails { SourceFailure } {
+    let path = catalog_file(folder)
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.NotFound {
+            return SourceCatalog.new()
+        } else {
+            fail SourceFailure { message: "Could not read sources.json." }
+        },
+    }
+    SourceCatalog.from_json(bytes)?
+}
+
+pub fn SourceCatalog.save(cat: SourceCatalog, folder: str) needs { std.sys.Fs } fails { SourceFailure } {
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        let encoded = cat.to_json()
+        std.sys.Fs.write_atomic(catalog_file(folder), encoded)?
+    } catch {
+        std.sys.IoError { .. } => fail SourceFailure { message: "Could not save sources.json." },
+    }
+}
+
+pub fn SourceCatalog.key(entry: SourceEntry, source: SourceConnection) -> str needs { host.Hash } {
+    sha256_hex("${source.id}\n${entry.id}")
+}
+
+pub fn SourceCatalog.items_for(cat: SourceCatalog, connection: str) -> Vec<str> {
+    let seen: Set<str> = Set.new<str>()
+    let out: Vec<str> = []
+    let keys = cat.references.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len {
+        if cat.references.get_view(keys[i]) is .Some(r) {
+            if r.connection == connection && seen.insert(r.item_id.clone()) {
+                out.push(r.item_id.clone())
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn SourceCatalog.tags_for(cat: SourceCatalog, connection: str, item: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let keys = cat.references.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len {
+        if cat.references.get_view(keys[i]) is .Some(r) {
+            if r.connection == connection && r.item_id == item {
+                let ti: u64 = 0u64
+                while ti < r.tags.len() {
+                    out.push(r.tags[ti].clone())
+                    ti += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn SourceCatalog.record(
+    mut cat: SourceCatalog,
+    result: SourceImported,
+    entry: SourceEntry,
+    source: SourceConnection,
+) needs { host.Hash } {
+    let id = SourceCatalog.key(entry, source)
+    let tags: Vec<str> = []
+    if entry.collection is .Some(c) {
+        tags.push(c.clone())
+    }
+    let ti: u64 = 0u64
+    while ti < entry.tags.len() {
+        tags.push(entry.tags[ti].clone())
+        ti += 1u64
+    }
+    let reader_id: Option<str> = if source.kind == SourceKind.Readwise && entry.format != SourceFormat.Pdf {
+        .Some(entry.id.clone())
+    } else {
+        .None
+    }
+    // Only the provider's matching position acknowledges a local edit.
+    // A refresh can succeed after an outbound progress update failed.
+    let matches_reader = match entry.progress {
+        .Some(p) => abs_f32(p.to_f32() - result.progress) < 0.001f32,
+        .None => false,
+    }
+    let prior = cat.references.get_cloned(id)
+    let baseline: f32 = if source.kind == SourceKind.Readwise && !matches_reader {
+        match prior {
+            .Some(pr) if pr.item_id == result.id => pr.progress,
+            _ => result.progress,
+        }
+    } else {
+        result.progress
+    }
+    let was_added = match prior {
+        .Some(pr) => pr.item_id == result.id && pr.added == .Some(true),
+        .None => false,
+    }
+    cat.references.insert(id.clone(), SourceReference {
+        connection: source.id.clone(),
+        item_id: result.id.clone(),
+        reader_id,
+        progress: baseline,
+        tags,
+        added: .Some(result.added || was_added),
+    })
+    if result.added {
+        cat.destinations.insert(result.id.clone(), source.destination)
+        let ch: Option<SourceChannel> = match entry.channel {
+            .Some(c) => .Some(c),
+            .None => if source.kind.subscription() { .Some(SourceChannel.Feed) } else { .None },
+        }
+        if ch is .Some(c) {
+            cat.channels.insert(result.id.clone(), c)
+        } else {
+            let _ = cat.channels.remove(result.id)
+        }
+    }
+}
+
+pub fn SourceCatalog.collect(
+    mut cat: SourceCatalog,
+    entry: SourceEntry,
+    source: SourceConnection,
+) needs { host.Hash } {
+    if entry.highlights.is_empty() { return }
+    let id = SourceCatalog.key(entry, source)
+    let old: Vec<SourceMark> = match cat.notebooks.get_cloned(id) {
+        .Some(nb) => nb.marks,
+        .None => [],
+    }
+    let indices: Map<str, u64> = Map.new<str, u64>()
+    let oi: u64 = 0u64
+    while oi < old.len() {
+        if !indices.contains(old[oi].id) {
+            indices.insert(old[oi].id.clone(), oi)
+        }
+        oi += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < entry.highlights.len() {
+        let mark = entry.highlights[mi].clone()
+        if indices.lookup(mark.id) is .Some(pos) {
+            old[pos] = mark
+        } else {
+            let pos = old.len()
+            indices.insert(mark.id.clone(), pos)
+            old.push(mark)
+        }
+        mi += 1u64
+    }
+    cat.notebooks.insert(id.clone(), SourceNotebook {
+        id,
+        title: entry.title.clone(),
+        author: entry.author.clone(),
+        url: entry.url.clone(),
+        collection: entry.collection.clone(),
+        marks: old,
+    })
+}
+
+pub fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+// MARK: - Swift Codable-compatible JSON Serialization for `sources.json`
+
+pub fn SourceCatalog.to_json(cat: SourceCatalog) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+
+    // connections
+    json_push_key(mut out, true, "connections")
+    out.push_byte('[')
+    let ci: u64 = 0u64
+    while ci < cat.connections.len() {
+        if ci > 0u64 { out.push_byte(',') }
+        encode_connection(mut out, cat.connections[ci])
+        ci += 1u64
+    }
+    out.push_byte(']')
+
+    // destinations
+    json_push_key(mut out, false, "destinations")
+    encode_dest_map(mut out, cat.destinations)
+
+    // channels
+    json_push_key(mut out, false, "channels")
+    out.push_byte('{')
+    let ch_keys = cat.channels.keys_view()
+    let chi: u64 = 0u64
+    while chi < ch_keys.len {
+        if cat.channels.get_view(ch_keys[chi]) is .Some(v) {
+            json_push_key(mut out, chi == 0u64, ch_keys[chi])
+            json_push_str(mut out, v.raw())
+        }
+        chi += 1u64
+    }
+    out.push_byte('}')
+
+    // references
+    json_push_key(mut out, false, "references")
+    out.push_byte('{')
+    let rk = cat.references.keys_view()
+    let ri: u64 = 0u64
+    while ri < rk.len {
+        if cat.references.get_view(rk[ri]) is .Some(r) {
+            json_push_key(mut out, ri == 0u64, rk[ri])
+            encode_reference(mut out, r)
+        }
+        ri += 1u64
+    }
+    out.push_byte('}')
+
+    // notebooks
+    json_push_key(mut out, false, "notebooks")
+    out.push_byte('{')
+    let nk = cat.notebooks.keys_view()
+    let ni: u64 = 0u64
+    while ni < nk.len {
+        if cat.notebooks.get_view(nk[ni]) is .Some(nb) {
+            json_push_key(mut out, ni == 0u64, nk[ni])
+            encode_notebook(mut out, nb)
+        }
+        ni += 1u64
+    }
+    out.push_byte('}')
+
+    // defaults
+    json_push_key(mut out, false, "defaults")
+    encode_dest_map(mut out, cat.defaults)
+
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) ?? "{}"
+}
+
+fn encode_dest_map(mut out: std.bytes.Bytes, m: Map<str, SourceDestination>) {
+    out.push_byte('{')
+    let ks = m.keys_view()
+    let i: u64 = 0u64
+    while i < ks.len {
+        if m.get_view(ks[i]) is .Some(v) {
+            json_push_key(mut out, i == 0u64, ks[i])
+            json_push_str(mut out, v.raw())
+        }
+        i += 1u64
+    }
+    out.push_byte('}')
+}
+
+fn encode_checkpoint(mut out: std.bytes.Bytes, cp: SourceCheckpoint) {
+    out.push_byte('{')
+    json_push_key(mut out, true, "cursor")
+    json_push_str(mut out, cp.cursor)
+    json_push_key(mut out, false, "started")
+    json_push_f64(mut out, cp.started.to_apple_ref())
+    out.push_byte('}')
+}
+
+fn encode_connection(mut out: std.bytes.Bytes, c: SourceConnection) {
+    out.push_byte('{')
+    json_push_key(mut out, true, "id")
+    json_push_str(mut out, c.id)
+    json_push_key(mut out, false, "name")
+    json_push_str(mut out, c.name)
+    json_push_key(mut out, false, "kind")
+    json_push_str(mut out, c.kind.raw())
+    if c.address is .Some(a) {
+        json_push_key(mut out, false, "address")
+        json_push_str(mut out, a)
+    }
+    json_push_key(mut out, false, "destination")
+    json_push_str(mut out, c.destination.raw())
+    json_push_key(mut out, false, "automatic")
+    json_push_bool(mut out, c.automatic)
+    json_push_key(mut out, false, "sendProgress")
+    json_push_bool(mut out, c.send_progress)
+    if c.since is .Some(d) {
+        json_push_key(mut out, false, "since")
+        json_push_f64(mut out, d.to_apple_ref())
+    }
+    if c.marks_since is .Some(d) {
+        json_push_key(mut out, false, "marksSince")
+        json_push_f64(mut out, d.to_apple_ref())
+    }
+    if c.documents is .Some(cp) {
+        json_push_key(mut out, false, "documents")
+        encode_checkpoint(mut out, cp)
+    }
+    if c.highlights is .Some(cp) {
+        json_push_key(mut out, false, "highlights")
+        encode_checkpoint(mut out, cp)
+    }
+    if c.retry_reader_ids is .Some(ids) {
+        json_push_key(mut out, false, "retryReaderIDs")
+        json_push_str_list(mut out, ids)
+    }
+    if c.last_check is .Some(d) {
+        json_push_key(mut out, false, "lastCheck")
+        json_push_f64(mut out, d.to_apple_ref())
+    }
+    if c.problem is .Some(p) {
+        json_push_key(mut out, false, "problem")
+        json_push_str(mut out, p)
+    }
+    json_push_key(mut out, false, "lastAdded")
+    json_push_i64(mut out, c.last_added)
+    out.push_byte('}')
+}
+
+fn encode_reference(mut out: std.bytes.Bytes, r: SourceReference) {
+    out.push_byte('{')
+    json_push_key(mut out, true, "connection")
+    json_push_str(mut out, r.connection)
+    json_push_key(mut out, false, "itemID")
+    json_push_str(mut out, r.item_id)
+    if r.reader_id is .Some(rid) {
+        json_push_key(mut out, false, "readerID")
+        json_push_str(mut out, rid)
+    }
+    json_push_key(mut out, false, "progress")
+    json_push_f32(mut out, r.progress)
+    json_push_key(mut out, false, "tags")
+    json_push_str_list(mut out, r.tags)
+    if r.added is .Some(a) {
+        json_push_key(mut out, false, "added")
+        json_push_bool(mut out, a)
+    }
+    out.push_byte('}')
+}
+
+fn encode_mark(mut out: std.bytes.Bytes, m: SourceMark) {
+    out.push_byte('{')
+    json_push_key(mut out, true, "id")
+    json_push_str(mut out, m.id)
+    json_push_key(mut out, false, "text")
+    json_push_str(mut out, m.text)
+    if m.note is .Some(n) {
+        json_push_key(mut out, false, "note")
+        json_push_str(mut out, n)
+    }
+    if m.made is .Some(d) {
+        json_push_key(mut out, false, "made")
+        json_push_f64(mut out, d.to_apple_ref())
+    }
+    out.push_byte('}')
+}
+
+fn encode_notebook(mut out: std.bytes.Bytes, nb: SourceNotebook) {
+    out.push_byte('{')
+    json_push_key(mut out, true, "id")
+    json_push_str(mut out, nb.id)
+    json_push_key(mut out, false, "title")
+    json_push_str(mut out, nb.title)
+    if nb.author is .Some(a) {
+        json_push_key(mut out, false, "author")
+        json_push_str(mut out, a)
+    }
+    if nb.url is .Some(u) {
+        json_push_key(mut out, false, "url")
+        json_push_str(mut out, u)
+    }
+    if nb.collection is .Some(c) {
+        json_push_key(mut out, false, "collection")
+        json_push_str(mut out, c)
+    }
+    json_push_key(mut out, false, "marks")
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < nb.marks.len() {
+        if i > 0u64 { out.push_byte(',') }
+        encode_mark(mut out, nb.marks[i])
+        i += 1u64
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+}
+
+pub fn SourceCatalog.from_json(data: [u8]) -> SourceCatalog fails { SourceFailure } {
+    let root = try {
+        json_decode_value(data)?
+    } catch {
+        std.json.Bad { .. } => fail SourceFailure { message: "Invalid sources.json." },
+    }
+    let cat = SourceCatalog.new()
+
+    if root.get_view("connections") is .Some(conns_v) {
+        match conns_v {
+            .List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    cat.connections.push(decode_connection(items[i])?)
+                    i += 1u64
+                }
+            },
+            _ => fail SourceFailure { message: "Invalid connections in sources.json." },
+        }
+    }
+
+    if root.get_view("destinations") is .Some(dests_v) {
+        cat.destinations = decode_dest_map(dests_v)?
+    }
+
+    if root.get_view("channels") is .Some(ch_v) {
+        match ch_v {
+            .Object { keys, values } => {
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    let .Some(raw) = json_str(values[i]) else {
+                        fail SourceFailure { message: "Invalid channel in sources.json." }
+                    }
+                    let .Some(ch) = SourceChannel.from_raw(raw) else {
+                        fail SourceFailure { message: "Unknown channel in sources.json." }
+                    }
+                    cat.channels.insert(keys[i].clone(), ch)
+                    i += 1u64
+                }
+            },
+            _ => fail SourceFailure { message: "Invalid channels in sources.json." },
+        }
+    }
+
+    if root.get_view("references") is .Some(ref_v) {
+        match ref_v {
+            .Object { keys, values } => {
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    cat.references.insert(keys[i].clone(), decode_reference(values[i])?)
+                    i += 1u64
+                }
+            },
+            _ => fail SourceFailure { message: "Invalid references in sources.json." },
+        }
+    }
+
+    if root.get_view("notebooks") is .Some(nb_v) {
+        match nb_v {
+            .Object { keys, values } => {
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    cat.notebooks.insert(keys[i].clone(), decode_notebook(values[i])?)
+                    i += 1u64
+                }
+            },
+            _ => fail SourceFailure { message: "Invalid notebooks in sources.json." },
+        }
+    }
+
+    if root.get_view("defaults") is .Some(def_v) {
+        cat.defaults = decode_dest_map(def_v)?
+    }
+
+    cat
+}
+
+fn decode_dest_map(v: std.json.Value) -> Map<str, SourceDestination> fails { SourceFailure } {
+    let out: Map<str, SourceDestination> = Map.new<str, SourceDestination>()
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let .Some(raw) = json_str(values[i]) else {
+                    fail SourceFailure { message: "Invalid destination in sources.json." }
+                }
+                let .Some(dest) = SourceDestination.from_raw(raw) else {
+                    fail SourceFailure { message: "Unknown destination in sources.json." }
+                }
+                out.insert(keys[i].clone(), dest)
+                i += 1u64
+            }
+        },
+        _ => fail SourceFailure { message: "Invalid destination map in sources.json." },
+    }
+    out
+}
+
+fn decode_checkpoint(v: std.json.Value) -> SourceCheckpoint fails { SourceFailure } {
+    let .Some(cursor) = json_field_str(v, "cursor") else {
+        fail SourceFailure { message: "Missing cursor in checkpoint." }
+    }
+    let .Some(started) = json_field_date_apple(v, "started") else {
+        fail SourceFailure { message: "Missing started in checkpoint." }
+    }
+    SourceCheckpoint { cursor, started }
+}
+
+fn decode_connection(v: std.json.Value) -> SourceConnection fails { SourceFailure } {
+    let .Some(id) = json_field_str(v, "id") else { fail SourceFailure { message: "Missing connection id." } }
+    let .Some(name) = json_field_str(v, "name") else { fail SourceFailure { message: "Missing connection name." } }
+    let .Some(kind_raw) = json_field_str(v, "kind") else { fail SourceFailure { message: "Missing connection kind." } }
+    let .Some(kind) = SourceKind.from_raw(kind_raw) else { fail SourceFailure { message: "Unknown connection kind." } }
+    let .Some(dest_raw) = json_field_str(v, "destination") else { fail SourceFailure { message: "Missing connection destination." } }
+    let .Some(destination) = SourceDestination.from_raw(dest_raw) else { fail SourceFailure { message: "Unknown connection destination." } }
+    let docs: Option<SourceCheckpoint> = match v.get_view("documents") {
+        .Some(dv) if !json_is_null(dv) => .Some(decode_checkpoint(dv)?),
+        _ => .None,
+    }
+    let hls: Option<SourceCheckpoint> = match v.get_view("highlights") {
+        .Some(hv) if !json_is_null(hv) => .Some(decode_checkpoint(hv)?),
+        _ => .None,
+    }
+    SourceConnection {
+        id,
+        name,
+        kind,
+        address: json_field_str(v, "address"),
+        destination,
+        automatic: json_field_bool(v, "automatic") ?? true,
+        send_progress: json_field_bool(v, "sendProgress") ?? false,
+        since: json_field_date_apple(v, "since"),
+        marks_since: json_field_date_apple(v, "marksSince"),
+        documents: docs,
+        highlights: hls,
+        retry_reader_ids: json_field_str_list(v, "retryReaderIDs"),
+        last_check: json_field_date_apple(v, "lastCheck"),
+        problem: json_field_str(v, "problem"),
+        last_added: json_field_i64(v, "lastAdded") ?? 0i64,
+    }
+}
+
+fn decode_reference(v: std.json.Value) -> SourceReference fails { SourceFailure } {
+    let .Some(connection) = json_field_str(v, "connection") else { fail SourceFailure { message: "Missing reference connection." } }
+    let .Some(item_id) = json_field_str(v, "itemID") else { fail SourceFailure { message: "Missing reference itemID." } }
+    let .Some(prog) = json_field_f64(v, "progress") else { fail SourceFailure { message: "Missing reference progress." } }
+    let .Some(tags) = json_field_str_list(v, "tags") else { fail SourceFailure { message: "Missing reference tags." } }
+    SourceReference {
+        connection,
+        item_id,
+        reader_id: json_field_str(v, "readerID"),
+        progress: prog.to_f32(),
+        tags,
+        added: json_field_bool(v, "added"),
+    }
+}
+
+fn decode_mark(v: std.json.Value) -> SourceMark fails { SourceFailure } {
+    let .Some(id) = json_field_str(v, "id") else { fail SourceFailure { message: "Missing mark id." } }
+    let .Some(text) = json_field_str(v, "text") else { fail SourceFailure { message: "Missing mark text." } }
+    SourceMark {
+        id,
+        text,
+        note: json_field_str(v, "note"),
+        made: json_field_date_apple(v, "made"),
+    }
+}
+
+fn decode_notebook(v: std.json.Value) -> SourceNotebook fails { SourceFailure } {
+    let .Some(id) = json_field_str(v, "id") else { fail SourceFailure { message: "Missing notebook id." } }
+    let .Some(title) = json_field_str(v, "title") else { fail SourceFailure { message: "Missing notebook title." } }
+    let marks: Vec<SourceMark> = []
+    if v.get_view("marks") is .Some(mv) {
+        match mv {
+            .List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    marks.push(decode_mark(items[i])?)
+                    i += 1u64
+                }
+            },
+            _ => fail SourceFailure { message: "Invalid notebook marks." },
+        }
+    }
+    SourceNotebook {
+        id,
+        title,
+        author: json_field_str(v, "author"),
+        url: json_field_str(v, "url"),
+        collection: json_field_str(v, "collection"),
+        marks,
+    }
+}

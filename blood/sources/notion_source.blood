@@ -1,0 +1,1055 @@
+/// Read-only Notion reading-database client targeting Notion's Data Sources API,
+/// ported from `NotionSource.swift`.
+namespace sources
+
+@derive(Eq, Show)
+pub enum NotionError {
+    EmptyToken
+    InvalidDatabase { value: str }
+    NoDataSource { id: str }
+    InvalidCursor { value: str }
+    InvalidResponse { detail: str }
+    Transport { failure: SourceFailure }
+}
+
+pub fn NotionError.description(e: NotionError) -> str {
+    match e {
+        .EmptyToken => "Notion integration token is empty.",
+        .InvalidDatabase { value } => "Invalid Notion database link or ID: ${value}",
+        .NoDataSource { id } => "Notion database ${id} contains no queryable data sources.",
+        .InvalidCursor { .. } => "Invalid Notion pagination cursor.",
+        .InvalidResponse { detail } => "Unexpected Notion API response: ${detail}",
+        .Transport { failure } => failure.message.clone(),
+    }
+}
+
+pub const NOTION_API_VERSION: str = "2026-03-11"
+pub const NOTION_PAGE_SIZE: i64 = 100i64
+const NOTION_API_HOST: str = "api.notion.com"
+const NOTION_CURSOR_PREFIX: str = "v1:"
+
+@derive(Eq, Show)
+pub struct NotionSource {
+    priv token: str
+}
+
+pub fn NotionSource.new(token: str) -> NotionSource {
+    NotionSource { token: token.clone() }
+}
+
+@derive(Eq, Show)
+struct ResolvedDataSource {
+    id: str
+    name: Option<str>
+}
+
+@derive(Eq, Show)
+struct NotionPageCursor {
+    sources: Vec<ResolvedDataSource>
+    index: u64
+    start_cursor: Option<str>
+}
+
+pub fn NotionSource.page(
+    src: NotionSource,
+    database: str,
+    since: Option<Date>,
+    cursor: Option<str>,
+) -> SourcePage needs { host.Http, std.sys.Clock, Cancellation, std.sys.Random } fails { NotionError } {
+    let trimmed_token = trim_ws(src.token)
+    if trimmed_token.is_empty() {
+        fail NotionError.EmptyToken
+    }
+
+    let db_id = notion_parse_database_id(database)?
+    let state = resolve_notion_page_state(db_id, cursor, trimmed_token)?
+    let current_source = state.sources[state.index].clone()
+
+    let start_cursor: Option<str> = match state.start_cursor {
+        .Some(sc) if !sc.is_empty() => .Some(sc),
+        _ => .None,
+    }
+    let payload = encode_notion_query_body(NOTION_PAGE_SIZE, start_cursor, since)
+    let req = make_notion_request(
+        "/v1/data_sources/${current_source.id}/query",
+        "POST",
+        trimmed_token,
+        .Some(payload),
+    )
+    let data = send_notion(req)?
+    let resp = decode_notion_json(data)?
+
+    let results_list: Vec<std.json.Value> = match resp.get_view("results") {
+        .Some(v) => match v {
+            .List { items } => {
+                let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                let i: u64 = 0u64
+                while i < items.len() {
+                    out.push(items[i].clone())
+                    i += 1u64
+                }
+                out
+            },
+            _ => fail NotionError.InvalidResponse { detail: "Expected results list." },
+        },
+        .None => fail NotionError.InvalidResponse { detail: "Missing results." },
+    }
+    let has_more = json_field_bool(resp, "has_more") ?? false
+    let resp_next_cursor = json_field_str(resp, "next_cursor")
+
+    let seen_page_ids = try {
+        make_str_set()?
+    } catch {
+        std.sys.IoError { .. } => fail NotionError.InvalidResponse { detail: "Entropy error." },
+    }
+    let entries: Vec<SourceEntry> = Vec.with_capacity(results_list.len())
+
+    let pi: u64 = 0u64
+    while pi < results_list.len() {
+        let page = results_list[pi]
+        pi += 1u64
+        let obj_kind = json_field_str(page, "object")
+        if obj_kind is .Some(ok) {
+            if ok != "page" { continue }
+        }
+        if json_field_bool(page, "in_trash") == .Some(true) || json_field_bool(page, "archived") == .Some(true) {
+            continue
+        }
+        let .Some(raw_page_id) = json_field_str(page, "id") else { continue }
+        let canonical_id = notion_canonical_uuid(raw_page_id) ?? trim_ws(raw_page_id)
+        if canonical_id.is_empty() || seen_page_ids.contains_str(canonical_id) { continue }
+        seen_page_ids.insert(canonical_id.clone(), true)
+
+        if since is .Some(since_date) {
+            if notion_page_timestamp(page) is .Some(edited) {
+                if edited < since_date { continue }
+            }
+        }
+
+        if notion_extract_entry(page, canonical_id, current_source.name)? is .Some(entry) {
+            entries.push(entry)
+        }
+    }
+
+    let next_cursor: Option<str> = if has_more {
+        match trimmed_non_empty(resp_next_cursor) {
+            .Some(next) => .Some(encode_notion_cursor(NotionPageCursor {
+                sources: state.sources,
+                index: state.index,
+                start_cursor: .Some(next),
+            })),
+            .None => if state.index + 1u64 < state.sources.len() {
+                .Some(encode_notion_cursor(NotionPageCursor {
+                    sources: state.sources,
+                    index: state.index + 1u64,
+                    start_cursor: .None,
+                }))
+            } else {
+                .None
+            },
+        }
+    } else if state.index + 1u64 < state.sources.len() {
+        .Some(encode_notion_cursor(NotionPageCursor {
+            sources: state.sources,
+            index: state.index + 1u64,
+            start_cursor: .None,
+        }))
+    } else {
+        .None
+    }
+
+    SourcePage { entries, next: next_cursor }
+}
+
+// MARK: - Resolution & Cursor
+
+fn resolve_notion_page_state(
+    database_id: str,
+    cursor: Option<str>,
+    token: str,
+) -> NotionPageCursor needs { host.Http, std.sys.Clock, Cancellation } fails { NotionError } {
+    if cursor is .Some(c) {
+        if c.starts_with(NOTION_CURSOR_PREFIX) {
+            return decode_notion_cursor(c)?
+        }
+        let raw_cursor = trim_ws(c)
+        if raw_cursor.is_empty() {
+            fail NotionError.InvalidCursor { value: c.clone() }
+        }
+        let sources = resolve_notion_data_sources(database_id, token)?
+        return NotionPageCursor { sources, index: 0u64, start_cursor: .Some(raw_cursor) }
+    }
+    let sources = resolve_notion_data_sources(database_id, token)?
+    NotionPageCursor { sources, index: 0u64, start_cursor: .None }
+}
+
+fn resolve_notion_data_sources(
+    id: str,
+    token: str,
+) -> Vec<ResolvedDataSource> needs { host.Http, std.sys.Clock, Cancellation } fails { NotionError } {
+    let db_req = make_notion_request("/v1/databases/${id}", "GET", token, .None)
+    let first_attempt: Result<Vec<ResolvedDataSource>, NotionError> = try {
+        let data = send_notion(db_req)?
+        let db = decode_notion_json(data)?
+        if json_field_str(db, "object") == .Some("data_source") {
+            let ds_id = notion_validated_uuid(json_field_str(db, "id") ?? id.clone(), "data source ID")?
+            let name = notion_plain_text(db.get_view("title"))
+            return [ResolvedDataSource { id: ds_id, name }]
+        }
+        let fallback_title = notion_plain_text(db.get_view("title"))
+        let .Some(refs_v) = db.get_view("data_sources") else {
+            fail NotionError.NoDataSource { id: id.clone() }
+        }
+        match refs_v {
+            .List { items } => {
+                if items.len() == 0u64 {
+                    fail NotionError.NoDataSource { id: id.clone() }
+                }
+                let out: Vec<ResolvedDataSource> = Vec.with_capacity(items.len())
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let ref_obj = items[i]
+                    let .Some(raw_id) = json_field_str(ref_obj, "id") else {
+                        fail NotionError.InvalidResponse { detail: "Invalid data source ID." }
+                    }
+                    let ds_id = notion_validated_uuid(raw_id, "data source ID")?
+                    let name: Option<str> = match trimmed_non_empty(json_field_str(ref_obj, "name")) {
+                        .Some(n) => .Some(n),
+                        .None => fallback_title.clone(),
+                    }
+                    out.push(ResolvedDataSource { id: ds_id, name })
+                    i += 1u64
+                }
+                out
+            },
+            _ => fail NotionError.NoDataSource { id: id.clone() },
+        }
+    }
+    match first_attempt {
+        .Ok(ds) => ds,
+        .Err(err) => match err {
+            .NoDataSource { .. } | .EmptyToken | .InvalidDatabase { .. } | .InvalidCursor { .. } => fail err,
+            .InvalidResponse { .. } | .Transport { .. } => {
+                if Cancellation.is_cancelled() { fail err }
+                resolve_direct_notion_data_source(id, token, err)?
+            },
+        },
+    }
+}
+
+fn resolve_direct_notion_data_source(
+    id: str,
+    token: str,
+    fallback_error: NotionError,
+) -> Vec<ResolvedDataSource> needs { host.Http, std.sys.Clock, Cancellation } fails { NotionError } {
+    // A caller may paste a data source ID directly; try retrieving it as a data source
+    // before propagating the original database lookup failure.
+    let attempt: Result<Vec<ResolvedDataSource>, NotionError> = try {
+        let ds_req = make_notion_request("/v1/data_sources/${id}", "GET", token, .None)
+        let data = send_notion(ds_req)?
+        let ds = decode_notion_json(data)?
+        if json_field_str(ds, "object") is .Some(obj) {
+            if obj != "data_source" { fail fallback_error.clone() }
+        }
+        let ds_id = notion_validated_uuid(json_field_str(ds, "id") ?? id.clone(), "data source ID")?
+        [ResolvedDataSource { id: ds_id, name: notion_plain_text(ds.get_view("title")) }]
+    }
+    match attempt {
+        .Ok(ds) => ds,
+        .Err(e) => {
+            if Cancellation.is_cancelled() { fail e }
+            fail fallback_error.clone()
+        },
+    }
+}
+
+fn encode_notion_query_body(page_size: i64, start_cursor: Option<str>, since: Option<Date>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    json_push_key(mut out, true, "page_size")
+    json_push_i64(mut out, page_size)
+    if start_cursor is .Some(sc) {
+        json_push_key(mut out, false, "start_cursor")
+        json_push_str(mut out, sc)
+    }
+    if since is .Some(d) {
+        json_push_key(mut out, false, "filter")
+        out.push_str("{\"timestamp\":\"last_edited_time\",\"last_edited_time\":{\"on_or_after\":")
+        json_push_str(mut out, format_iso8601_utc(d, true))
+        out.push_str("}}")
+    }
+    json_push_key(mut out, false, "sorts")
+    out.push_str("[{\"timestamp\":\"last_edited_time\",\"direction\":\"descending\"}]")
+    out.push_byte('}')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn encode_notion_cursor(c: NotionPageCursor) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    json_push_key(mut out, true, "sources")
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < c.sources.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_byte('{')
+        json_push_key(mut out, true, "id")
+        json_push_str(mut out, c.sources[i].id)
+        if c.sources[i].name is .Some(n) {
+            json_push_key(mut out, false, "name")
+            json_push_str(mut out, n)
+        }
+        out.push_byte('}')
+        i += 1u64
+    }
+    out.push_byte(']')
+    json_push_key(mut out, false, "index")
+    out.push_u64(c.index)
+    if c.start_cursor is .Some(sc) {
+        json_push_key(mut out, false, "startCursor")
+        json_push_str(mut out, sc)
+    }
+    out.push_byte('}')
+    let encoded = base64url_encode(out.view_of())
+    "${NOTION_CURSOR_PREFIX}${encoded}"
+}
+
+fn decode_notion_cursor(value: str) -> NotionPageCursor fails { NotionError } {
+    if !value.starts_with(NOTION_CURSOR_PREFIX) {
+        fail NotionError.InvalidCursor { value: value.clone() }
+    }
+    let payload = value[NOTION_CURSOR_PREFIX.len()..value.len()].clone()
+    let .Some(raw) = base64url_decode(payload) else {
+        fail NotionError.InvalidCursor { value: value.clone() }
+    }
+    let root = try {
+        json_decode_value(raw)?
+    } catch {
+        std.json.Bad { .. } => fail NotionError.InvalidCursor { value: value.clone() },
+    }
+    let .Some(idx_i64) = json_field_i64(root, "index") else {
+        fail NotionError.InvalidCursor { value: value.clone() }
+    }
+    if idx_i64 < 0i64 {
+        fail NotionError.InvalidCursor { value: value.clone() }
+    }
+    let .Some(sources_v) = root.get_view("sources") else {
+        fail NotionError.InvalidCursor { value: value.clone() }
+    }
+    let validated: Vec<ResolvedDataSource> = []
+    match sources_v {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                let s_obj = items[i]
+                let .Some(raw_id) = json_field_str(s_obj, "id") else {
+                    fail NotionError.InvalidCursor { value: value.clone() }
+                }
+                let .Some(canon) = notion_canonical_uuid(raw_id) else {
+                    fail NotionError.InvalidCursor { value: value.clone() }
+                }
+                validated.push(ResolvedDataSource { id: canon, name: json_field_str(s_obj, "name") })
+                i += 1u64
+            }
+        },
+        _ => fail NotionError.InvalidCursor { value: value.clone() },
+    }
+    let idx = idx_i64.to_u64()
+    if validated.is_empty() || idx >= validated.len() {
+        fail NotionError.InvalidCursor { value: value.clone() }
+    }
+    NotionPageCursor {
+        sources: validated,
+        index: idx,
+        start_cursor: json_field_str(root, "startCursor"),
+    }
+}
+
+// MARK: - Requests & Decoding
+
+fn make_notion_request(path: str, method: str, token: str, body: Option<Vec<u8>>) -> host.Request {
+    let headers: Vec<host.Header> = [
+        host.Header { name: "Authorization", value: "Bearer ${token}" },
+        host.Header { name: "Notion-Version", value: NOTION_API_VERSION },
+        host.Header { name: "Accept", value: "application/json" },
+    ]
+    let payload: Vec<u8> = match body {
+        .Some(b) => {
+            headers.push(host.Header { name: "Content-Type", value: "application/json" })
+            b.clone()
+        },
+        .None => [],
+    }
+    host.Request {
+        method: method.clone(),
+        url: "https://${NOTION_API_HOST}${path}",
+        headers,
+        body: payload,
+        follow_redirects: false,
+    }
+}
+
+fn send_notion(req: host.Request) -> Vec<u8> needs { host.Http, std.sys.Clock, Cancellation } fails { NotionError } {
+    try {
+        source_network_send(req)?
+    } catch {
+        SourceFailure { message } => fail NotionError.Transport { failure: SourceFailure { message } },
+    }
+}
+
+fn decode_notion_json(data: [u8]) -> std.json.Value fails { NotionError } {
+    let root = try {
+        json_decode_value(data)?
+    } catch {
+        std.json.Bad { .. } => fail NotionError.InvalidResponse { detail: "Invalid JSON from Notion." },
+    }
+    if json_field_str(root, "object") == .Some("error") {
+        let detail = trimmed_non_empty(json_field_str(root, "message"))
+            ?? trimmed_non_empty(json_field_str(root, "code"))
+            ?? "Notion API error"
+        fail NotionError.InvalidResponse { detail }
+    }
+    root
+}
+
+// MARK: - Database ID Parsing
+
+pub fn notion_parse_database_id(input: str) -> str fails { NotionError } {
+    let trimmed = trim_ws(input)
+    if trimmed.is_empty() { fail NotionError.InvalidDatabase { value: input.clone() } }
+
+    if notion_canonical_uuid(trimmed) is .Some(direct) {
+        return direct
+    }
+
+    let low = std.text.lower(trimmed)
+    let candidate_url: str = if trimmed.contains("://") {
+        trimmed.clone()
+    } else if low.starts_with("notion.so/") || low.starts_with("www.notion.so/") {
+        "https://${trimmed}"
+    } else {
+        fail NotionError.InvalidDatabase { value: input.clone() }
+    }
+
+    let .Some(parts) = UrlParts.parse(candidate_url) else {
+        fail NotionError.InvalidDatabase { value: input.clone() }
+    }
+    let .Some(raw_scheme) = parts.scheme else {
+        fail NotionError.InvalidDatabase { value: input.clone() }
+    }
+    let scheme = std.text.lower(raw_scheme)
+    if scheme != "https" && scheme != "http" && scheme != "notion" {
+        fail NotionError.InvalidDatabase { value: input.clone() }
+    }
+    let .Some(raw_host) = parts.host else {
+        fail NotionError.InvalidDatabase { value: input.clone() }
+    }
+    let host = std.text.lower(raw_host)
+    if !is_notion_host(host) || parts.user is .Some(_) || parts.password is .Some(_) {
+        fail NotionError.InvalidDatabase { value: input.clone() }
+    }
+
+    // Only inspect path segments so `?v=<view_id>` query parameters are never mistaken for the database ID.
+    let segs = split_nonempty_byte(parts.path, '/')
+    let i = segs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if extract_uuid_from_path_segment(segs[i]) is .Some(uuid) {
+            return uuid
+        }
+    }
+    fail NotionError.InvalidDatabase { value: input.clone() }
+}
+
+fn is_notion_host(host: str) -> bool {
+    host == "notion.so"
+        || host.ends_with(".notion.so")
+        || host == "notion.site"
+        || host.ends_with(".notion.site")
+}
+
+fn extract_uuid_from_path_segment(seg: str) -> Option<str> {
+    if notion_canonical_uuid(seg) is .Some(direct) { return .Some(direct) }
+    let b: [u8] = seg
+    let n = b.len
+    if n > 36u64 && b[n - 37u64] == '-' {
+        if notion_canonical_uuid(seg[n - 36u64..n].clone()) is .Some(uuid) {
+            return .Some(uuid)
+        }
+    }
+    if n > 32u64 && b[n - 33u64] == '-' {
+        if notion_canonical_uuid(seg[n - 32u64..n].clone()) is .Some(uuid) {
+            return .Some(uuid)
+        }
+    }
+    .None
+}
+
+fn notion_validated_uuid(value: str, context: str) -> str fails { NotionError } {
+    let .Some(uuid) = notion_canonical_uuid(value) else {
+        fail NotionError.InvalidResponse { detail: "Invalid ${context}." }
+    }
+    uuid
+}
+
+pub fn notion_canonical_uuid(raw: str) -> Option<str> {
+    let trimmed = trim_ws(raw)
+    let b: [u8] = trimmed
+    let hex_buf = std.bytes.Bytes.with_capacity(32u64)
+    if b.len == 32u64 {
+        let i: u64 = 0u64
+        while i < 32u64 {
+            if !std.text.is_ascii_hexdigit(b[i]) { return .None }
+            hex_buf.push_byte(std.text.ascii_lower(b[i]))
+            i += 1u64
+        }
+    } else if b.len == 36u64 {
+        if b[8] != '-' || b[13] != '-' || b[18] != '-' || b[23] != '-' { return .None }
+        let i: u64 = 0u64
+        while i < 36u64 {
+            if i != 8u64 && i != 13u64 && i != 18u64 && i != 23u64 {
+                if !std.text.is_ascii_hexdigit(b[i]) { return .None }
+                hex_buf.push_byte(std.text.ascii_lower(b[i]))
+            }
+            i += 1u64
+        }
+    } else {
+        return .None
+    }
+
+    let h = hex_buf.view_of()
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    out.push_bytes(h[0..8])
+    out.push_byte('-')
+    out.push_bytes(h[8..12])
+    out.push_byte('-')
+    out.push_bytes(h[12..16])
+    out.push_byte('-')
+    out.push_bytes(h[16..20])
+    out.push_byte('-')
+    out.push_bytes(h[20..32])
+    .Some(std.bytes.Bytes.into_str(move out) ?? "")
+}
+
+// MARK: - Article Extraction
+
+struct NotionPropertyEntry {
+    key: str
+    value: std.json.Value
+}
+
+struct UrlCandidate {
+    url: str
+    rank: i64
+    sub_rank: i64
+    property_name: str
+}
+
+fn notion_extract_entry(
+    page: std.json.Value,
+    canonical_id: str,
+    default_collection: Option<str>,
+) -> Option<SourceEntry> needs { std.sys.Random } fails { NotionError } {
+    let props: Vec<NotionPropertyEntry> = []
+    if page.get_view("properties") is .Some(pv) {
+        match pv {
+            .Object { keys, values } => {
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    props.push(NotionPropertyEntry { key: keys[i].clone(), value: values[i].clone() })
+                    i += 1u64
+                }
+            },
+            _ => (),
+        }
+    }
+
+    let .Some(article_url) = select_notion_article_url(props) else { return .None }
+
+    props.sort_by { a, b =>
+        let cmp = std.text.cmp(std.text.lower(a.key), std.text.lower(b.key))
+        if cmp == std.Ordering.Equal { std.text.cmp(a.key, b.key) } else { cmp }
+    }
+
+    let raw_title: Option<str> = .None
+    let ti: u64 = 0u64
+    while ti < props.len() {
+        if json_field_str(props[ti].value, "type") == .Some("title") {
+            raw_title = notion_plain_text(props[ti].value.get_view("title"))
+            break
+        }
+        ti += 1u64
+    }
+    let host_fallback: Option<str> = match UrlParts.parse(article_url) {
+        .Some(p) => p.host,
+        .None => .None,
+    }
+    let title = match raw_title {
+        .Some(t) => t,
+        .None => match host_fallback {
+            .Some(h) => h,
+            .None => article_url.clone(),
+        },
+    }
+
+    let tags = notion_extract_tags(props)?
+    let author = notion_extract_author(props)
+    let collection: Option<str> = match notion_extract_collection(props) {
+        .Some(c) => .Some(c),
+        .None => default_collection.clone(),
+    }
+    let archived = notion_extract_archived(props)
+    let format = notion_extract_format(props, article_url)
+
+    .Some(SourceEntry {
+        id: "notion:${canonical_id}",
+        title,
+        url: .Some(article_url),
+        format,
+        author,
+        collection,
+        tags,
+        archived,
+    })
+}
+
+fn select_notion_article_url(props: Vec<NotionPropertyEntry>) -> Option<str> {
+    let candidates: Vec<UrlCandidate> = []
+    let i: u64 = 0u64
+    while i < props.len() {
+        let name = props[i].key
+        let prop = props[i].value
+        i += 1u64
+        let .Some(ptype) = json_field_str(prop, "type") else { continue }
+        let tokens = notion_normalized_tokens(name)
+        let norm_name = std.text.join(tokens, " ")
+
+        if ptype == "url" {
+            let .Some(raw) = json_field_str(prop, "url") else { continue }
+            let .Some(u) = notion_valid_external_url(raw) else { continue }
+            if notion_is_personal_or_unrelated(tokens) { continue }
+            if notion_primary_link_sub_rank(norm_name, tokens) is .Some(sr) {
+                candidates.push(UrlCandidate { url: u, rank: 100i64, sub_rank: sr, property_name: name.clone() })
+            } else if notion_is_archive_or_mirror(tokens) {
+                candidates.push(UrlCandidate { url: u, rank: 30i64, sub_rank: 0i64, property_name: name.clone() })
+            } else {
+                candidates.push(UrlCandidate { url: u, rank: 50i64, sub_rank: 0i64, property_name: name.clone() })
+            }
+        } else if ptype == "title" {
+            if notion_extract_external_url(prop.get_view("title"), false) is .Some((u, explicit)) {
+                candidates.push(UrlCandidate {
+                    url: u,
+                    rank: 80i64,
+                    sub_rank: if explicit { 2i64 } else { 1i64 },
+                    property_name: name.clone(),
+                })
+            }
+        } else if ptype == "rich_text" {
+            if notion_is_personal_or_unrelated(tokens) || notion_is_archive_or_mirror(tokens) { continue }
+            let .Some(sr) = notion_rich_text_link_sub_rank(norm_name, tokens) else { continue }
+            let .Some((u, _)) = notion_extract_external_url(prop.get_view("rich_text"), true) else { continue }
+            candidates.push(UrlCandidate { url: u, rank: 70i64, sub_rank: sr, property_name: name.clone() })
+        } else if ptype == "formula" {
+            let .Some(fv) = prop.get_view("formula") else { continue }
+            if json_field_str(fv, "type") != .Some("string") { continue }
+            let .Some(raw) = json_field_str(fv, "string") else { continue }
+            if notion_is_personal_or_unrelated(tokens) || notion_is_archive_or_mirror(tokens) { continue }
+            let .Some(sr) = notion_rich_text_link_sub_rank(norm_name, tokens) else { continue }
+            let .Some(u) = notion_valid_external_url(raw) else { continue }
+            candidates.push(UrlCandidate { url: u, rank: 70i64, sub_rank: sr, property_name: name.clone() })
+        }
+    }
+
+    if candidates.is_empty() { return .None }
+    let best = candidates[0].clone()
+    let ci: u64 = 1u64
+    while ci < candidates.len() {
+        let cand = candidates[ci]
+        let better = if cand.rank != best.rank {
+            cand.rank > best.rank
+        } else if cand.sub_rank != best.sub_rank {
+            cand.sub_rank > best.sub_rank
+        } else {
+            std.text.cmp(std.text.lower(cand.property_name), std.text.lower(best.property_name)) == std.Ordering.Less
+        }
+        if better { best = cand.clone() }
+        ci += 1u64
+    }
+    .Some(best.url)
+}
+
+fn notion_valid_external_url(raw: str) -> Option<str> {
+    let .Some(article) = SharedArticle.parse(raw) else { return .None }
+    let .Some(parts) = UrlParts.parse(article.url) else { return .None }
+    let .Some(h) = parts.host else { return .None }
+    if is_notion_host(std.text.lower(h)) { return .None }
+    .Some(article.url)
+}
+
+fn notion_extract_external_url(spans_opt: Option<view std.json.Value>, allow_embedded: bool) -> Option<(str, bool)> {
+    let .Some(spans_v) = spans_opt else { return .None }
+    match spans_v {
+        .List { items } => {
+            if items.len() == 0u64 { return .None }
+            let i: u64 = 0u64
+            while i < items.len() {
+                let span = items[i]
+                if json_field_str(span, "href") is .Some(href) {
+                    if notion_valid_external_url(href) is .Some(u) {
+                        return .Some((u, true))
+                    }
+                }
+                if span.get_view("text") is .Some(tv) {
+                    if tv.get_view("link") is .Some(lv) {
+                        if json_field_str(lv, "url") is .Some(lu) {
+                            if notion_valid_external_url(lu) is .Some(u) {
+                                return .Some((u, true))
+                            }
+                        }
+                    }
+                }
+                i += 1u64
+            }
+            let .Some(text) = notion_plain_text(spans_opt) else { return .None }
+            if notion_valid_external_url(text) is .Some(direct) {
+                return .Some((direct, false))
+            }
+            if allow_embedded {
+                if SharedArticle.from_text(text) is .Some(article) {
+                    if UrlParts.parse(article.url) is .Some(p) {
+                        if p.host is .Some(h) {
+                            if !is_notion_host(std.text.lower(h)) {
+                                return .Some((article.url, false))
+                            }
+                        }
+                    }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn notion_normalized_tokens(name: str) -> Vec<str> {
+    let lower = std.text.lower(name)
+    let out: Vec<str> = []
+    let n = lower.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n {
+            let dec = std.text.decode_char(lower, i)
+            if is_unicode_alnum(dec.c) { break }
+            i += dec.len
+        }
+        if i >= n { break }
+        let start = i
+        while i < n {
+            let dec = std.text.decode_char(lower, i)
+            if !is_unicode_alnum(dec.c) { break }
+            i += dec.len
+        }
+        out.push(lower[start..i].clone())
+    }
+    out
+}
+
+fn tokens_contain_any(tokens: Vec<str>, words: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let j: u64 = 0u64
+        while j < words.len() {
+            if tokens[i] == words[j] { return true }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn notion_is_personal_or_unrelated(tokens: Vec<str>) -> bool {
+    tokens_contain_any(tokens, [
+        "personal", "private", "profile", "bio", "avatar", "icon", "cover", "image",
+        "photo", "thumbnail", "banner", "author", "writer", "creator", "twitter", "x",
+        "linkedin", "instagram", "facebook", "mastodon", "bluesky", "email", "contact",
+        "calendar", "slack", "discord", "note", "notes", "comment", "comments",
+        "discussion", "sponsor", "affiliate", "summary", "excerpt", "description",
+        "abstract", "quote", "quotes", "highlight", "highlights", "thought", "thoughts",
+        "reflection", "reflections", "takeaway", "takeaways", "review", "body",
+        "content", "memo", "journal", "diary",
+    ])
+}
+
+fn notion_is_archive_or_mirror(tokens: Vec<str>) -> bool {
+    tokens_contain_any(tokens, ["archive", "wayback", "mirror", "backup", "cache"])
+}
+
+fn notion_primary_link_sub_rank(norm_name: str, tokens: Vec<str>) -> Option<i64> {
+    if norm_name == "url" || norm_name == "link" || norm_name == "source"
+        || norm_name == "source url" || norm_name == "source link"
+        || norm_name == "article" || norm_name == "article url" || norm_name == "article link"
+        || norm_name == "canonical" || norm_name == "canonical url"
+        || norm_name == "original" || norm_name == "original url" {
+        return .Some(2i64)
+    }
+    if tokens_contain_any(tokens, [
+        "url", "link", "source", "article", "canonical", "original", "website",
+        "web", "href", "address", "bookmark", "paper", "pdf", "epub", "essay",
+        "story", "post", "feed", "reading", "permalink", "uri",
+    ]) {
+        return .Some(1i64)
+    }
+    .None
+}
+
+fn notion_rich_text_link_sub_rank(norm_name: str, tokens: Vec<str>) -> Option<i64> {
+    if norm_name == "url" || norm_name == "link" || norm_name == "source"
+        || norm_name == "source url" || norm_name == "source link"
+        || norm_name == "article url" || norm_name == "article link"
+        || norm_name == "canonical" || norm_name == "canonical url"
+        || norm_name == "original" || norm_name == "original url"
+        || norm_name == "website" || norm_name == "web" || norm_name == "href" || norm_name == "address" {
+        return .Some(2i64)
+    }
+    if tokens_contain_any(tokens, [
+        "url", "link", "source", "website", "web", "href", "address",
+        "canonical", "original", "bookmark", "permalink", "uri",
+    ]) {
+        return .Some(1i64)
+    }
+    .None
+}
+
+fn notion_extract_tags(props: Vec<NotionPropertyEntry>) -> Vec<str> needs { std.sys.Random } fails { NotionError } {
+    let excluded_ms: Vec<str> = [
+        "status", "state", "stage", "priority", "rating", "type", "format", "kind",
+        "read", "author", "authors", "writer", "writers", "creator", "collection",
+        "folder", "shelf", "list", "group", "section",
+    ]
+    let tag_select: Vec<str> = [
+        "tag", "tags", "topic", "topics", "label", "labels",
+        "category", "categories", "keyword", "keywords", "subject", "subjects",
+    ]
+    let seen = try {
+        make_str_set()?
+    } catch {
+        std.sys.IoError { .. } => fail NotionError.InvalidResponse { detail: "Entropy error." },
+    }
+    let tags: Vec<str> = []
+
+    let i: u64 = 0u64
+    while i < props.len() {
+        let name = props[i].key
+        let prop = props[i].value
+        i += 1u64
+        let .Some(ptype) = json_field_str(prop, "type") else { continue }
+        let tokens = notion_normalized_tokens(name)
+
+        if ptype == "multi_select" {
+            if tokens_contain_any(tokens, excluded_ms) { continue }
+            if prop.get_view("multi_select") is .Some(mv) {
+                match mv {
+                    .List { items } => {
+                        let j: u64 = 0u64
+                        while j < items.len() {
+                            if trimmed_non_empty(json_field_str(items[j], "name")) is .Some(t) {
+                                let low = std.text.lower(t)
+                                if !seen.contains_str(low) {
+                                    seen.insert(move low, true)
+                                    tags.push(t)
+                                }
+                            }
+                            j += 1u64
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        } else if ptype == "select" {
+            if !tokens_contain_any(tokens, tag_select) { continue }
+            if prop.get_view("select") is .Some(sv) {
+                if trimmed_non_empty(json_field_str(sv, "name")) is .Some(t) {
+                    let low = std.text.lower(t)
+                    if !seen.contains_str(low) {
+                        seen.insert(move low, true)
+                        tags.push(t)
+                    }
+                }
+            }
+        }
+    }
+    tags
+}
+
+fn notion_extract_author(props: Vec<NotionPropertyEntry>) -> Option<str> {
+    let author_names: Vec<str> = ["author", "authors", "writer", "writers", "by", "creator"]
+    let i: u64 = 0u64
+    while i < props.len() {
+        let name = props[i].key
+        let prop = props[i].value
+        i += 1u64
+        let tokens = notion_normalized_tokens(name)
+        if !tokens_contain_any(tokens, author_names) { continue }
+        let .Some(ptype) = json_field_str(prop, "type") else { continue }
+        if ptype == "rich_text" {
+            if notion_plain_text(prop.get_view("rich_text")) is .Some(t) { return .Some(t) }
+        } else if ptype == "select" {
+            if prop.get_view("select") is .Some(sv) {
+                if trimmed_non_empty(json_field_str(sv, "name")) is .Some(t) { return .Some(t) }
+            }
+        } else if ptype == "multi_select" {
+            if prop.get_view("multi_select") is .Some(mv) {
+                match mv {
+                    .List { items } => {
+                        let names: Vec<str> = []
+                        let j: u64 = 0u64
+                        while j < items.len() {
+                            if trimmed_non_empty(json_field_str(items[j], "name")) is .Some(t) {
+                                names.push(t)
+                            }
+                            j += 1u64
+                        }
+                        if !names.is_empty() { return .Some(std.text.join(names, ", ")) }
+                    },
+                    _ => (),
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn notion_extract_collection(props: Vec<NotionPropertyEntry>) -> Option<str> {
+    let col_names: Vec<str> = ["collection", "folder", "shelf", "list", "group", "section"]
+    let i: u64 = 0u64
+    while i < props.len() {
+        let name = props[i].key
+        let prop = props[i].value
+        i += 1u64
+        if json_field_str(prop, "type") != .Some("select") { continue }
+        let tokens = notion_normalized_tokens(name)
+        if tokens_contain_any(tokens, col_names) {
+            if prop.get_view("select") is .Some(sv) {
+                if trimmed_non_empty(json_field_str(sv, "name")) is .Some(v) {
+                    return .Some(v)
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn notion_extract_archived(props: Vec<NotionPropertyEntry>) -> bool {
+    let status_props: Vec<str> = ["status", "state", "stage", "progress", "reading"]
+    let finished_vals: Vec<str> = ["read", "done", "finished", "completed", "archived"]
+    let checkbox_props: Vec<str> = ["read", "done", "finished", "completed", "archived"]
+
+    let i: u64 = 0u64
+    while i < props.len() {
+        let name = props[i].key
+        let prop = props[i].value
+        i += 1u64
+        let .Some(ptype) = json_field_str(prop, "type") else { continue }
+        let tokens = notion_normalized_tokens(name)
+        if ptype == "status" {
+            if prop.get_view("status") is .Some(sv) {
+                if trimmed_non_empty(json_field_str(sv, "name")) is .Some(v) {
+                    if str_in_list(std.text.lower(v), finished_vals) { return true }
+                }
+            }
+        } else if ptype == "select" {
+            if tokens_contain_any(tokens, status_props) {
+                if prop.get_view("select") is .Some(sv) {
+                    if trimmed_non_empty(json_field_str(sv, "name")) is .Some(v) {
+                        if str_in_list(std.text.lower(v), finished_vals) { return true }
+                    }
+                }
+            }
+        } else if ptype == "checkbox" {
+            if tokens_contain_any(tokens, checkbox_props) && json_field_bool(prop, "checkbox") == .Some(true) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn notion_extract_format(props: Vec<NotionPropertyEntry>, url: str) -> SourceFormat {
+    let kind_props: Vec<str> = ["type", "format", "kind", "media"]
+    let i: u64 = 0u64
+    while i < props.len() {
+        let name = props[i].key
+        let prop = props[i].value
+        i += 1u64
+        let tokens = notion_normalized_tokens(name)
+        if !tokens_contain_any(tokens, kind_props) { continue }
+        let .Some(ptype) = json_field_str(prop, "type") else { continue }
+        let raw_val: Option<str> = if ptype == "select" {
+            match prop.get_view("select") {
+                .Some(sv) => json_field_str(sv, "name"),
+                .None => .None,
+            }
+        } else if ptype == "rich_text" {
+            notion_plain_text(prop.get_view("rich_text"))
+        } else {
+            .None
+        }
+        if trimmed_non_empty(raw_val) is .Some(v) {
+            let low = std.text.lower(v)
+            if low == "pdf" { return SourceFormat.Pdf }
+            if low == "epub" { return SourceFormat.Epub }
+        }
+    }
+
+    let ext = match UrlParts.parse(url) {
+        .Some(p) => std.text.lower(url_path_extension(p.path)),
+        .None => "",
+    }
+    if ext == "pdf" { SourceFormat.Pdf }
+    else if ext == "epub" { SourceFormat.Epub }
+    else { SourceFormat.Article }
+}
+
+fn str_in_list(s: str, list: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == s { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn notion_plain_text(spans_opt: Option<view std.json.Value>) -> Option<str> {
+    let .Some(spans_v) = spans_opt else { return .None }
+    match spans_v {
+        .List { items } => {
+            if items.len() == 0u64 { return .None }
+            let out = std.bytes.Bytes.new()
+            let i: u64 = 0u64
+            while i < items.len() {
+                let span = items[i]
+                if json_field_str(span, "plain_text") is .Some(pt) {
+                    out.push_str(pt)
+                } else if span.get_view("text") is .Some(tv) {
+                    if json_field_str(tv, "content") is .Some(ct) {
+                        out.push_str(ct)
+                    }
+                }
+                i += 1u64
+            }
+            let combined = std.text.from_utf8_lossy(out.view_of())
+            trimmed_non_empty(.Some(combined))
+        },
+        _ => .None,
+    }
+}
+
+fn notion_page_timestamp(page: std.json.Value) -> Option<Date> {
+    if json_field_str(page, "last_edited_time") is .Some(s) {
+        if parse_iso8601(s) is .Some(d) { return .Some(d) }
+    }
+    if json_field_str(page, "created_time") is .Some(s) {
+        return parse_iso8601(s)
+    }
+    .None
+}

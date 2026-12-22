@@ -1,0 +1,798 @@
+/// RFC 3986 URL parsing, resolution, query encoding, `inet_aton`, and Unicode character helpers
+/// matching Apple Foundation's `URLComponents`, `URL`, `CharacterSet`, and Darwin `inet_aton`.
+namespace sources
+
+// MARK: - Unicode Character & Whitespace Helpers
+
+/// Matches Foundation's `CharacterSet.whitespacesAndNewlines` and Swift's `Unicode.Scalar.Properties.isWhitespace`.
+pub fn is_unicode_whitespace(cp: u32) -> bool {
+    if cp == 0x20u32 { return true }
+    if cp >= 0x09u32 && cp <= 0x0du32 { return true }
+    if cp < 0x80u32 { return false }
+    if cp == 0x85u32 || cp == 0xa0u32 || cp == 0x1680u32 { return true }
+    if cp >= 0x2000u32 && cp <= 0x200au32 { return true }
+    cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202fu32 || cp == 0x205fu32 || cp == 0x3000u32
+}
+
+/// Matches Foundation's `CharacterSet.newlines`.
+pub fn is_unicode_newline(cp: u32) -> bool {
+    cp == 0x0au32 || cp == 0x0bu32 || cp == 0x0cu32 || cp == 0x0du32
+        || cp == 0x85u32 || cp == 0x2028u32 || cp == 0x2029u32
+}
+
+/// Matches Foundation's `CharacterSet.whitespaces` (horizontal whitespace).
+pub fn is_unicode_horizontal_ws(cp: u32) -> bool {
+    is_unicode_whitespace(cp) && !is_unicode_newline(cp)
+}
+
+/// Trims leading and trailing Unicode whitespace and newlines (matching `.trimmingCharacters(in: .whitespacesAndNewlines)`).
+pub fn trim_ws(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0u64
+    while start < n {
+        let dec = std.text.decode_char(s, start)
+        if !is_unicode_whitespace(dec.c) { break }
+        start += dec.len
+    }
+    if start >= n { return "" }
+    let end = n
+    // Walk forward from start tracking the end of the last non-whitespace scalar.
+    let last_non_ws = start
+    let cur = start
+    while cur < n {
+        let dec = std.text.decode_char(s, cur)
+        cur += dec.len
+        if !is_unicode_whitespace(dec.c) {
+            last_non_ws = cur
+        }
+    }
+    end = last_non_ws
+    s[start..end].clone()
+}
+
+pub fn trimmed_non_empty(opt: Option<str>) -> Option<str> {
+    let .Some(s) = opt else { return .None }
+    let t = trim_ws(s)
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+pub fn contains_unicode_whitespace(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let dec = std.text.decode_char(s, i)
+        if is_unicode_whitespace(dec.c) { return true }
+        i += dec.len
+    }
+    false
+}
+
+/// ASCII letter check (`a-z`, `A-Z`).
+pub fn is_ascii_letter(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Unicode letter check (ASCII fast-path plus Latin/Greek/Cyrillic/CJK/etc. ranges used in identifiers/slugs/hosts).
+pub fn is_unicode_letter(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        return (cp >= 0x41u32 && cp <= 0x5au32) || (cp >= 0x61u32 && cp <= 0x7au32)
+    }
+    if cp >= 0x00c0u32 && cp <= 0x02b8u32 && cp != 0x00d7u32 && cp != 0x00f7u32 { return true }
+    if cp >= 0x0370u32 && cp <= 0x052fu32 { return true }
+    if cp >= 0x0531u32 && cp <= 0x0587u32 { return true }
+    if cp >= 0x05d0u32 && cp <= 0x05eau32 { return true }
+    if cp >= 0x0620u32 && cp <= 0x064au32 { return true }
+    if cp >= 0x0904u32 && cp <= 0x0939u32 { return true }
+    if cp >= 0x1e00u32 && cp <= 0x1fffu32 { return true }
+    if cp >= 0x3041u32 && cp <= 0x30fau32 { return true }
+    if cp >= 0x4e00u32 && cp <= 0x9fffu32 { return true }
+    if cp >= 0xac00u32 && cp <= 0xd7a3u32 { return true }
+    false
+}
+
+pub fn is_unicode_digit(cp: u32) -> bool {
+    cp >= 0x30u32 && cp <= 0x39u32
+}
+
+pub fn is_unicode_alnum(cp: u32) -> bool {
+    is_unicode_letter(cp) || is_unicode_digit(cp)
+}
+
+// MARK: - RFC 3986 URL Components (Foundation-compatible)
+
+@derive(Eq, Show)
+pub struct UrlParts {
+    scheme: Option<str> = .None
+    user: Option<str> = .None
+    password: Option<str> = .None
+    /// Host without IPv6 brackets (matching `URLComponents.host` / `URL.host`).
+    host: Option<str> = .None
+    /// True when host is an IPv6/IPvFuture bracketed literal `[...]`.
+    is_ipv6_host: bool = false
+    /// Explicit numeric port, if present.
+    port: Option<u64> = .None
+    /// True when `:` appeared after host with no digits (e.g. `https://example.com:/`).
+    has_empty_port: bool = false
+    path: str = ""
+    /// Raw percent-encoded query without leading `?`.
+    query: Option<str> = .None
+    /// Raw percent-encoded fragment without leading `#`.
+    fragment: Option<str> = .None
+}
+
+/// Parses a URL string according to RFC 3986 / Foundation `URLComponents(string:)`.
+pub fn UrlParts.parse(input: str) -> Option<UrlParts> {
+    let b: [u8] = input
+    let n = b.len
+    if n == 0u64 { return .Some(UrlParts {}) }
+
+    // Reject ASCII control characters, whitespace, and characters Foundation URLComponents refuses
+    // in raw URL strings (unless percent-encoded).
+    let chk: u64 = 0u64
+    while chk < n {
+        let ch = b[chk]
+        if ch <= 0x20u8 || ch == 0x7fu8 { return .None }
+        if ch == '<' || ch == '>' || ch == '"' || ch == '`' || ch == '{' || ch == '}' || ch == '|' || ch == '\\' || ch == '^' {
+            return .None
+        }
+        chk += 1u64
+    }
+
+    let pos: u64 = 0u64
+    let scheme: Option<str> = .None
+
+    // 1. Optional scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"
+    if pos < n && is_ascii_letter(b[pos]) {
+        let s_end = pos + 1u64
+        while s_end < n && is_scheme_char(b[s_end]) {
+            s_end += 1u64
+        }
+        if s_end < n && b[s_end] == ':' {
+            scheme = .Some(input[pos..s_end].clone())
+            pos = s_end + 1u64
+        }
+    }
+
+    // 2. Optional authority: "//" [ userinfo "@" ] host [ ":" port ]
+    let user: Option<str> = .None
+    let password: Option<str> = .None
+    let host: Option<str> = .None
+    let is_ipv6_host = false
+    let port: Option<u64> = .None
+    let has_empty_port = false
+
+    if pos + 1u64 < n && b[pos] == '/' && b[pos + 1u64] == '/' {
+        pos += 2u64
+        let auth_start = pos
+        while pos < n && b[pos] != '/' && b[pos] != '?' && b[pos] != '#' {
+            pos += 1u64
+        }
+        let auth_end = pos
+
+        // Check for userinfo (split on last '@').
+        let at_pos: Option<u64> = .None
+        let k = auth_start
+        while k < auth_end {
+            if b[k] == '@' { at_pos = .Some(k) }
+            k += 1u64
+        }
+
+        let hostport_start = auth_start
+        if at_pos is .Some(at) {
+            // Find first ':' in userinfo.
+            let colon_pos: Option<u64> = .None
+            let u = auth_start
+            while u < at {
+                if !is_userinfo_byte(b, u, at) { return .None }
+                if b[u] == ':' && colon_pos is .None { colon_pos = .Some(u) }
+                u += 1u64
+            }
+            if colon_pos is .Some(c) {
+                user = .Some(input[auth_start..c].clone())
+                password = .Some(input[c + 1u64..at].clone())
+            } else {
+                user = .Some(input[auth_start..at].clone())
+            }
+            hostport_start = at + 1u64
+        }
+
+        // Parse host and optional :port.
+        if hostport_start == auth_end {
+            host = .Some("")
+        } else if b[hostport_start] == '[' {
+            // IPv6 / IP-literal host.
+            let close: Option<u64> = .None
+            let j = hostport_start + 1u64
+            while j < auth_end {
+                if b[j] == ']' {
+                    close = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            let .Some(rb) = close else { return .None }
+            let inner = input[hostport_start + 1u64..rb].clone()
+            if !is_valid_ipv6_literal(inner) { return .None }
+            host = .Some(inner)
+            is_ipv6_host = true
+            let after_rb = rb + 1u64
+            if after_rb < auth_end {
+                if b[after_rb] != ':' { return .None }
+                let .Some((p_opt, p_empty)) = parse_port(b, after_rb + 1u64, auth_end) else { return .None }
+                port = p_opt
+                has_empty_port = p_empty
+            }
+        } else {
+            // Regular host: reject '[' or ']' in reg-name.
+            let colon_pos: Option<u64> = .None
+            let j = hostport_start
+            while j < auth_end {
+                let c = b[j]
+                if c == '[' || c == ']' { return .None }
+                if c == ':' {
+                    if colon_pos is .Some(_) { return .None }
+                    colon_pos = .Some(j)
+                }
+                j += 1u64
+            }
+            let host_end = match colon_pos {
+                .Some(c) => {
+                    let .Some((p_opt, p_empty)) = parse_port(b, c + 1u64, auth_end) else { return .None }
+                    port = p_opt
+                    has_empty_port = p_empty
+                    c
+                },
+                .None => auth_end,
+            }
+            if !validate_host_bytes(b, hostport_start, host_end) { return .None }
+            host = .Some(input[hostport_start..host_end].clone())
+        }
+    }
+
+    // 3. Path
+    let path_start = pos
+    while pos < n && b[pos] != '?' && b[pos] != '#' {
+        if !validate_path_char(b, pos, n) { return .None }
+        pos += 1u64
+    }
+    let path = input[path_start..pos].clone()
+
+    // 4. Optional query
+    let query: Option<str> = .None
+    if pos < n && b[pos] == '?' {
+        pos += 1u64
+        let q_start = pos
+        while pos < n && b[pos] != '#' {
+            if !validate_qf_char(b, pos, n) { return .None }
+            pos += 1u64
+        }
+        query = .Some(input[q_start..pos].clone())
+    }
+
+    // 5. Optional fragment
+    let fragment: Option<str> = .None
+    if pos < n && b[pos] == '#' {
+        pos += 1u64
+        let f_start = pos
+        while pos < n {
+            if !validate_qf_char(b, pos, n) { return .None }
+            pos += 1u64
+        }
+        fragment = .Some(input[f_start..pos].clone())
+    }
+
+    .Some(UrlParts {
+        scheme,
+        user,
+        password,
+        host,
+        is_ipv6_host,
+        port,
+        has_empty_port,
+        path,
+        query,
+        fragment,
+    })
+}
+
+/// Serializes `UrlParts` back to a URL string matching `URLComponents.url?.absoluteString`.
+pub fn UrlParts.to_string(u: UrlParts) -> str {
+    let out = std.bytes.Bytes.new()
+    if u.scheme is .Some(s) {
+        out.push_str(s)
+        out.push_byte(':')
+    }
+    if u.host is .Some(h) {
+        out.push_str("//")
+        if u.user is .Some(usr) {
+            out.push_str(usr)
+            if u.password is .Some(pwd) {
+                out.push_byte(':')
+                out.push_str(pwd)
+            }
+            out.push_byte('@')
+        } else if u.password is .Some(pwd) {
+            out.push_byte(':')
+            out.push_str(pwd)
+            out.push_byte('@')
+        }
+        if u.is_ipv6_host {
+            out.push_byte('[')
+            out.push_str(h)
+            out.push_byte(']')
+        } else {
+            out.push_str(h)
+        }
+        if u.port is .Some(p) {
+            out.push_byte(':')
+            out.push_u64(p)
+        } else if u.has_empty_port {
+            out.push_byte(':')
+        }
+    }
+    out.push_str(u.path)
+    if u.query is .Some(q) {
+        out.push_byte('?')
+        out.push_str(q)
+    }
+    if u.fragment is .Some(f) {
+        out.push_byte('#')
+        out.push_str(f)
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Resolves a relative or absolute reference against `base` per RFC 3986 Section 5.2,
+/// matching `URL(string: reference, relativeTo: base)?.absoluteURL`.
+pub fn resolve_relative_url(reference: str, base: UrlParts) -> Option<UrlParts> {
+    let .Some(r) = UrlParts.parse(reference) else { return .None }
+
+    if r.scheme is .Some(_) {
+        let mut_r = r
+        mut_r.path = remove_dot_segments(mut_r.path)
+        return .Some(mut_r)
+    }
+
+    let t = UrlParts {
+        scheme: base.scheme.clone(),
+        user: .None,
+        password: .None,
+        host: .None,
+        is_ipv6_host: false,
+        port: .None,
+        has_empty_port: false,
+        path: "",
+        query: .None,
+        fragment: r.fragment.clone(),
+    }
+
+    if r.host is .Some(_) {
+        t.user = r.user.clone()
+        t.password = r.password.clone()
+        t.host = r.host.clone()
+        t.is_ipv6_host = r.is_ipv6_host
+        t.port = r.port
+        t.has_empty_port = r.has_empty_port
+        t.path = remove_dot_segments(r.path)
+        t.query = r.query.clone()
+    } else {
+        t.user = base.user.clone()
+        t.password = base.password.clone()
+        t.host = base.host.clone()
+        t.is_ipv6_host = base.is_ipv6_host
+        t.port = base.port
+        t.has_empty_port = base.has_empty_port
+        if r.path.is_empty() {
+            t.path = base.path.clone()
+            if r.query is .Some(_) {
+                t.query = r.query.clone()
+            } else {
+                t.query = base.query.clone()
+            }
+        } else {
+            if r.path.starts_with("/") {
+                t.path = remove_dot_segments(r.path)
+            } else {
+                t.path = remove_dot_segments(merge_paths(base.host is .Some(_), base.path, r.path))
+            }
+            t.query = r.query.clone()
+        }
+    }
+    .Some(t)
+}
+
+fn merge_paths(base_has_authority: bool, base_path: str, rel_path: str) -> str {
+    if base_has_authority && base_path.is_empty() {
+        return "/${rel_path}"
+    }
+    let last_slash = base_path.rfind("/") ?? base_path.len()
+    if last_slash >= base_path.len() {
+        return rel_path.clone()
+    }
+    let prefix = base_path[0..last_slash + 1u64].clone()
+    "${prefix}${rel_path}"
+}
+
+/// RFC 3986 Section 5.2.4 `remove_dot_segments`.
+pub fn remove_dot_segments(input: str) -> str {
+    let b: [u8] = input
+    let n = b.len
+    let pos: u64 = 0u64
+    let segs: Vec<str> = []
+
+    while pos < n {
+        // A: "../" or "./"
+        if starts_with_at(b, pos, "../") {
+            pos += 3u64
+            continue
+        }
+        if starts_with_at(b, pos, "./") {
+            pos += 2u64
+            continue
+        }
+        // B: "/./" or "/." at end
+        if starts_with_at(b, pos, "/./") {
+            pos += 2u64
+            continue
+        }
+        if pos + 2u64 == n && b[pos] == '/' && b[pos + 1u64] == '.' {
+            // replace with "/"
+            segs.push("/")
+            pos = n
+            break
+        }
+        // C: "/../" or "/.." at end
+        if starts_with_at(b, pos, "/../") {
+            pos += 3u64
+            if !segs.is_empty() {
+                segs.truncate(segs.len() - 1u64)
+            }
+            continue
+        }
+        if pos + 3u64 == n && b[pos] == '/' && b[pos + 1u64] == '.' && b[pos + 2u64] == '.' {
+            if !segs.is_empty() {
+                segs.truncate(segs.len() - 1u64)
+            }
+            segs.push("/")
+            pos = n
+            break
+        }
+        // D: "." or ".."
+        if (pos + 1u64 == n && b[pos] == '.')
+            || (pos + 2u64 == n && b[pos] == '.' && b[pos + 1u64] == '.') {
+            pos = n
+            break
+        }
+        // E: move first path segment (including initial '/' if any) to output.
+        let start = pos
+        if b[pos] == '/' { pos += 1u64 }
+        while pos < n && b[pos] != '/' { pos += 1u64 }
+        segs.push(input[start..pos].clone())
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < segs.len() {
+        out.push_str(segs[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+fn starts_with_at(b: [u8], pos: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    if pos + nb.len > b.len { return false }
+    let i: u64 = 0u64
+    while i < nb.len {
+        if b[pos + i] != nb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn is_scheme_char(c: u8) -> bool {
+    is_ascii_letter(c) || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+}
+
+fn is_unreserved(c: u8) -> bool {
+    is_ascii_letter(c) || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~'
+}
+
+fn is_sub_delim(c: u8) -> bool {
+    c == '!' || c == '$' || c == '&' || c == '\'' || c == '(' || c == ')'
+        || c == '*' || c == '+' || c == ',' || c == ';' || c == '='
+}
+
+fn is_valid_pct(b: [u8], at: u64, end: u64) -> bool {
+    at + 2u64 < end && std.text.is_ascii_hexdigit(b[at + 1u64]) && std.text.is_ascii_hexdigit(b[at + 2u64])
+}
+
+fn is_userinfo_byte(b: [u8], at: u64, end: u64) -> bool {
+    let c = b[at]
+    if c == '%' { return is_valid_pct(b, at, end) }
+    is_unreserved(c) || is_sub_delim(c) || c == ':'
+}
+
+fn validate_host_bytes(b: [u8], start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let c = b[i]
+        if c == '%' {
+            if !is_valid_pct(b, i, end) { return false }
+            i += 3u64
+            continue
+        }
+        if c >= 0x80u8 {
+            // Non-ASCII UTF-8 bytes are allowed in Foundation URLComponents host.
+            i += 1u64
+            continue
+        }
+        if !is_unreserved(c) && !is_sub_delim(c) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn is_valid_ipv6_literal(inner: str) -> bool {
+    let b: [u8] = inner
+    if b.len == 0u64 { return false }
+    // Accept standard IPv6 characters (hex, ':', '.', optional '%25zone') and IPvFuture (`v<hex>.<chars>`).
+    if b[0] == 'v' || b[0] == 'V' {
+        let i: u64 = 1u64
+        while i < b.len && std.text.is_ascii_hexdigit(b[i]) { i += 1u64 }
+        if i == 1u64 || i >= b.len || b[i] != '.' { return false }
+        i += 1u64
+        if i >= b.len { return false }
+        while i < b.len {
+            let c = b[i]
+            if !is_unreserved(c) && !is_sub_delim(c) && c != ':' { return false }
+            i += 1u64
+        }
+        return true
+    }
+    let has_colon = false
+    let i: u64 = 0u64
+    while i < b.len {
+        let c = b[i]
+        if c == ':' { has_colon = true }
+        else if std.text.is_ascii_hexdigit(c) || c == '.' {
+            // ok
+        } else if c == '%' {
+            if !is_valid_pct(b, i, b.len) { return false }
+            i += 3u64
+            continue
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    has_colon
+}
+
+fn parse_port(b: [u8], start: u64, end: u64) -> Option<(Option<u64>, bool)> {
+    if start == end {
+        return .Some((.None, true))
+    }
+    let acc: u64 = 0u64
+    let i = start
+    while i < end {
+        let c = b[i]
+        if c < '0' || c > '9' { return .None }
+        acc = acc * 10u64 + (c - '0').to_u64()
+        if acc > 65535u64 { return .None }
+        i += 1u64
+    }
+    .Some((.Some(acc), false))
+}
+
+fn validate_path_char(b: [u8], at: u64, end: u64) -> bool {
+    let c = b[at]
+    if c == '%' { return is_valid_pct(b, at, end) }
+    if c >= 0x80u8 { return true }
+    if c == '[' || c == ']' { return false }
+    is_unreserved(c) || is_sub_delim(c) || c == ':' || c == '@' || c == '/'
+}
+
+fn validate_qf_char(b: [u8], at: u64, end: u64) -> bool {
+    let c = b[at]
+    if c == '%' { return is_valid_pct(b, at, end) }
+    if c >= 0x80u8 { return true }
+    if c == '[' || c == ']' { return false }
+    is_unreserved(c) || is_sub_delim(c) || c == ':' || c == '@' || c == '/' || c == '?'
+}
+
+// MARK: - Darwin `inet_aton` IPv4 Parser
+
+/// Matches BSD/Darwin `inet_aton(3)` for dotted IPv4 addresses (1, 2, 3, or 4 parts;
+/// decimal, octal `0...`, or hex `0x...`/`0X...`), returning the host-order `u32` IPv4 value.
+pub fn inet_aton_parse(host: str) -> Option<u32> {
+    let b: [u8] = host
+    let n = b.len
+    if n == 0u64 { return .None }
+
+    let parts: [u64; 4] = [0u64; 4]
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+
+    while pos < n {
+        if count >= 4u64 { return .None }
+        let part_start = pos
+        let base: u64 = 10u64
+        if b[pos] == '0' {
+            if pos + 1u64 < n && (b[pos + 1u64] == 'x' || b[pos + 1u64] == 'X') {
+                base = 16u64
+                pos += 2u64
+            } else {
+                base = 8u64
+            }
+        }
+        let digit_start = pos
+        let val: u64 = 0u64
+        while pos < n && b[pos] != '.' {
+            let c = b[pos]
+            let d: u64 = if c >= '0' && c <= '9' {
+                (c - '0').to_u64()
+            } else if base == 16u64 && c >= 'a' && c <= 'f' {
+                (c - 'a').to_u64() + 10u64
+            } else if base == 16u64 && c >= 'A' && c <= 'F' {
+                (c - 'A').to_u64() + 10u64
+            } else {
+                return .None
+            }
+            if d >= base { return .None }
+            val = val * base + d
+            if val > 0xffff_ffffu64 { return .None }
+            pos += 1u64
+        }
+        if pos == digit_start { return .None }
+        if part_start == pos { return .None }
+        parts[count] = val
+        count += 1u64
+        if pos < n {
+            // Must be '.' and cannot be trailing.
+            pos += 1u64
+            if pos >= n { return .None }
+        }
+    }
+
+    match count {
+        1u64 => {
+            .Some(parts[0].to_u32())
+        },
+        2u64 => {
+            if parts[0] > 0xffu64 || parts[1] > 0x00ff_ffffu64 { return .None }
+            .Some(((parts[0] << 24u64) | parts[1]).to_u32())
+        },
+        3u64 => {
+            if parts[0] > 0xffu64 || parts[1] > 0xffu64 || parts[2] > 0xffffu64 { return .None }
+            .Some(((parts[0] << 24u64) | (parts[1] << 16u64) | parts[2]).to_u32())
+        },
+        4u64 => {
+            if parts[0] > 0xffu64 || parts[1] > 0xffu64 || parts[2] > 0xffu64 || parts[3] > 0xffu64 {
+                return .None
+            }
+            .Some(((parts[0] << 24u64) | (parts[1] << 16u64) | (parts[2] << 8u64) | parts[3]).to_u32())
+        },
+        _ => .None,
+    }
+}
+
+// MARK: - Path & Query Encoding Helpers
+
+/// Returns the file extension of a URL or file path, matching Foundation's `URL.pathExtension`.
+pub fn url_path_extension(path: str) -> str {
+    let last = url_last_path_component(path)
+    if last.is_empty() || last == "/" || last == "." || last == ".." {
+        return ""
+    }
+    let dot = last.rfind(".") ?? last.len()
+    if dot == 0u64 || dot >= last.len() {
+        return ""
+    }
+    last[dot + 1u64..last.len()].clone()
+}
+
+/// Returns the last path component matching Foundation's `URL.lastPathComponent`.
+pub fn url_last_path_component(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 { return "" }
+    if end == 1u64 && path.byte(0u64) == '/' { return "/" }
+    let i = end
+    while i > 0u64 && path.byte(i - 1u64) != '/' {
+        i -= 1u64
+    }
+    path[i..end].clone()
+}
+
+/// Returns path components matching Foundation's `URL.pathComponents` (leading `"/"` is first element if absolute).
+pub fn url_path_components(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if path.is_empty() { return out }
+    let b: [u8] = path
+    let n = b.len
+    let i: u64 = 0u64
+    if b[0] == '/' {
+        out.push("/")
+        i = 1u64
+    }
+    while i < n {
+        while i < n && b[i] == '/' { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && b[i] != '/' { i += 1u64 }
+        out.push(path[start..i].clone())
+    }
+    out
+}
+
+/// Percent-encodes a query parameter name or value using Readwise's `queryValueAllowed`
+/// (`CharacterSet.urlQueryAllowed` minus `+&=#;/?%`).
+pub fn percent_encode_query_value(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0u64
+    while i < b.len {
+        let c = b[i]
+        if is_query_value_allowed(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((c >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c & 0x0fu8).to_u64()))
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+fn is_query_value_allowed(c: u8) -> bool {
+    if is_unreserved(c) { return true }
+    c == '!' || c == '$' || c == '\'' || c == '(' || c == ')' || c == '*'
+        || c == ',' || c == ':' || c == '@'
+}
+
+/// Percent-encodes a query item value matching `URLComponents.queryItems` (RFC 3986 query allowed minus `&=`).
+pub fn percent_encode_url_query_item(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0u64
+    while i < b.len {
+        let c = b[i]
+        if is_unreserved(c) || c == '!' || c == '$' || c == '\'' || c == '(' || c == ')'
+            || c == '*' || c == '+' || c == ',' || c == ';' || c == ':' || c == '@' || c == '/' || c == '?' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((c >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c & 0x0fu8).to_u64()))
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Splits a URL query string into decoded `(name, value)` pairs.
+pub fn parse_query_items(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if query.is_empty() { return out }
+    let parts = query.split("&")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let part = parts[i]
+        let eq = part.find("=") ?? part.len()
+        let raw_k = part[0..eq].clone()
+        let raw_v = if eq < part.len() { part[eq + 1u64..part.len()].clone() } else { "" }
+        let k = ""
+        std.enc.push_percent_decode_lossy(mut k, raw_k)
+        let v = ""
+        std.enc.push_percent_decode_lossy(mut v, raw_v)
+        out.push((k, v))
+        i += 1u64
+    }
+    out
+}
