@@ -4,7 +4,8 @@
 # (ADR 0007). Both are build output and are not committed. Runs only on a Mac with Xcode.
 #
 #   apple/core.sh                 release build
-#   PROFILE=dev apple/core.sh     debug build, as CI runs it
+#   PROFILE=dev apple/core.sh     debug build
+#   PROFILE=ci apple/core.sh      the fastest build, as CI runs it
 #
 # Then `swift test --package-path apple/InklingCore` runs the package's tests on the Mac.
 set -euo pipefail
@@ -26,7 +27,8 @@ done
 
 rm -rf "$generated"
 mkdir -p "$generated/headers"
-cargo run -q -p inkling-ffi --bin uniffi-bindgen -- generate \
+# The same profile and target as the Mac slice, or Cargo compiles every dependency once more.
+cargo run -q -p inkling-ffi --bin uniffi-bindgen --profile "$profile" --target aarch64-apple-darwin -- generate \
   "target/aarch64-apple-darwin/$folder/libinkling_ffi.dylib" \
   --language swift --no-format --out-dir "$generated"
 cp "$generated/inkling_ffiFFI.h" "$generated/headers/"

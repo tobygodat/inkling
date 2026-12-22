@@ -5,7 +5,7 @@
 #   apple/snap.sh iphone <udid>[,<udid>…] [test…]  on booted Simulators, through XCUITest, headless
 #
 # The iPhone app is built once, then its journeys share out over the Simulators given, so more
-# Simulators finish sooner. INKLING_SNAP_SHARD=<i>/<n> runs the i-th of n shares, for CI.
+# Simulators finish sooner. INKLING_SNAP_SHARD=<i>/<n> runs the i-th of n shares.
 #
 # Named tests run alone: a Mac one as `signInSyncInboxFeedsAndReadwise()`, an iPhone one as
 # `testSignInSyncInboxFeedsAndReadwise`.
@@ -56,7 +56,7 @@ case "$where" in
       if grep -qx "$test" <<<"$both"; then all+=("$test@light" "$test@dark"); else all+=("$test"); fi
     done
     # INKLING_SNAP_SHARD=<i>/<n> keeps the i-th of n shares, for one of n machines. The journeys are
-    # dealt longest first to the share with the fewest seconds so far, by what each took on CI.
+    # dealt longest first to the share with the fewest seconds so far, by what each took on a GitHub runner.
     runs=($(python3 - "${INKLING_SNAP_SHARD:-1/1}" "${all[@]}" <<'EOF'
 import sys
 seconds = {"testEveryScreenInLightAndDark": 170,

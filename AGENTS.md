@@ -9,7 +9,7 @@ Comments cite ADRs, `DESIGN.md` and `PRODUCT.md`, which were removed in `c7c4a61
 Prepend Homebrew rustup first: `export PATH=/opt/homebrew/opt/rustup/bin:$PATH`
 
 - Rust workspace: `books/fetch-fixtures.sh && cargo test --workspace && cargo clippy --workspace --all-targets --all-features -- -D warnings`
-- App (when `apple/` or `ffi/` UniFFI surface changes): `apple/core.sh && swift test --package-path apple/InklingCore && apple/snap.sh mac` and `apple/snap.sh iphone <udid>`
+- App (when `apple/` or `ffi/` UniFFI surface changes): `apple/core.sh && swift test --package-path apple/InklingCore && apple/snap.sh mac` and `apple/snap.sh iphone <udid>` (CI only compiles the iPhone journeys, so run them here)
 - Worker (`server/`): `cd server && bun install && bun run lint && bun run check && bun run test` (CI deploys on push to `main`)
 - Install on the Mac, without opening it: `apple/install.sh`
 - Real-device dev OTA (`com.tobygodat.inkling.dev`, no Apple upload): `apple/ota.sh`
