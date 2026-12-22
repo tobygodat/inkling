@@ -8,3 +8,6 @@ int ink_image_info(void) { return image_info.flags; }
 void *ink_block(void (*call)(void *)) {
     return Block_copy(^(void *object){ call(object); });
 }
+
+/* NSURLSessionResponseDisposition is an NSInteger. */
+void ink_allow(void (^completion)(long)) { completion(1); }

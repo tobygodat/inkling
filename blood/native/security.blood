@@ -1,0 +1,113 @@
+namespace native
+
+pub extern service Security {
+    fn hash(@ptr input: [u8], n: u32, @ptr mut digest: [u8]) -> u64 = "CC_SHA256";
+    fn random(source: u64, n: u64, @ptr mut out: [u8]) -> i32 = "SecRandomCopyBytes";
+    @c_symbol("kSecClass") fn kind() -> std.ffi.Ptr<u8>;
+    @c_symbol("kSecClassGenericPassword") fn password() -> std.ffi.Ptr<u8>;
+    @c_symbol("kSecAttrService") fn service_key() -> std.ffi.Ptr<u8>;
+    @c_symbol("kSecAttrAccount") fn account() -> std.ffi.Ptr<u8>;
+    @c_symbol("kSecValueData") fn value() -> std.ffi.Ptr<u8>;
+    @c_symbol("kSecReturnData") fn return_data() -> std.ffi.Ptr<u8>;
+    fn read(move query: Obj, mut out: Obj) -> i32 = "SecItemCopyMatching";
+    fn insert(move query: Obj, result: u64) -> i32 = "SecItemAdd";
+    fn update(move query: Obj, move fields: Obj) -> i32 = "SecItemUpdate";
+    fn delete(move query: Obj) -> i32 = "SecItemDelete";
+}
+pub fn sha256(input: [u8]) -> Option<Vec<u8>> needs { Security } {
+    if input.len() > 0xffffffff { return .None }
+    let digest = Vec.zeroed_u8(32)
+    if Security.hash(input, input.len().to_u32(), mut digest) == 0 { return .None }
+    .Some(digest)
+}
+pub fn random_bytes(mut out: [u8]) -> bool needs { Security } {
+    out.len() == 0 || Security.random(0, out.len(), mut out) == 0
+}
+priv fn constant(ptr: std.ffi.Ptr<u8>) -> Obj needs { Apple } {
+    let value = 0u64
+    let _ = Apple.load(mut value, ptr.raw(), 8)
+    num(value)
+}
+priv fn attribute(q: Obj, key: std.ffi.Ptr<u8>, value: Obj) needs { Apple } {
+    let _ = Apple.two(q, Apple.sel(c"setObject:forKey:"), value, constant(key))
+}
+/// core/src/store.rs uses generic passwords and leaves accessibility at the OS default.
+priv fn query(name: str) -> Obj needs { Apple, Security } {
+    let q = make(c"NSMutableDictionary")
+    attribute(q, Security.kind(), constant(Security.password()))
+    attribute(q, Security.service_key(), string("com.tobygodat.inkling"))
+    attribute(q, Security.account(), string(name))
+    q
+}
+pub service Items {
+    fn read(q: Obj, mut out: Obj) -> i32;
+    fn write(q: Obj, fields: Obj) -> i32;
+    fn remove(q: Obj) -> i32;
+}
+pub layer SystemItems: Items needs { Apple, Security } {
+    fn read(q: Obj, mut out: Obj) -> i32 { Security.read(q, mut out) }
+    fn write(q: Obj, fields: Obj) -> i32 {
+        let status = Security.update(q, fields)
+        if status != -25300 { return status }
+        set(q, c"addEntriesFromDictionary:", fields)
+        Security.insert(q, 0)
+    }
+    fn remove(q: Obj) -> i32 { Security.delete(q) }
+}
+priv fn check_status(status: i32) fails { host.SecretError } {
+    if status != 0 { fail host.SecretError { message: "Keychain error ($status)" } }
+}
+pub layer Keychain: host.Secrets needs { Apple, Security, Items } {
+    fn get(name: str) -> Option<str> fails { host.SecretError } {
+        let p = pool()
+        defer Apple.pop(p)
+        let q = query(name)
+        attribute(q, Security.return_data(), send(Apple.cls(c"NSNumber"), c"numberWithBool:", num(1)))
+        let d = nil()
+        let status = Items.read(q, mut d)
+        if status == -25300 { return .None }
+        check_status(status)?
+        defer Apple.release(d)
+        .Some(std.bytes.to_str(bytes(d)) catch { std.Malformed { .. } => return .None })
+    }
+    fn set(name: str, value: str) fails { host.SecretError } {
+        let p = pool()
+        defer Apple.pop(p)
+        let fields = make(c"NSMutableDictionary")
+        attribute(fields, Security.value(), data(std.text.trim(value)))
+        check_status(Items.write(query(name), fields))?
+    }
+    fn remove(name: str) fails { host.SecretError } {
+        let p = pool()
+        defer Apple.pop(p)
+        let status = Items.remove(query(name))
+        if status != -25300 { check_status(status)? }
+    }
+}
+priv layer FakeItems: Items needs { Apple, Security } {
+    fn read(q: Obj, mut out: Obj) -> i32 {
+        if text(send(q, c"objectForKey:", constant(Security.service_key()))) != "com.tobygodat.inkling" { return -50 }
+        out = Apple.retain(data("sample"))
+        0
+    }
+    fn write(q: Obj, fields: Obj) -> i32 {
+        if bytes(send(fields, c"objectForKey:", constant(Security.value()))) == b"sample" { 0 } else { -50 }
+    }
+    fn remove(q: Obj) -> i32 { -25300 }
+}
+test "CommonCrypto and Security random" {
+    provide { Security } {
+        let .Some(d) = sha256("abc") else { assert false; return }
+        assert d.len() == 32 && d[0] == 0xba && d[31] == 0xad
+        let b = Vec.zeroed_u8(32)
+        assert random_bytes(mut b)
+        assert b != Vec.zeroed_u8(32)
+    }
+}
+test "generic password queries with fake items only" {
+    provide { Apple, Security, Items = FakeItems, host.Secrets = Keychain } {
+        host.Secrets.set("test", " sample " )?
+        assert host.Secrets.get("test")? == .Some("sample")
+        host.Secrets.remove("test")?
+    }
+}
