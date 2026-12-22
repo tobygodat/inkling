@@ -51,7 +51,6 @@ impl Folder {
     }
 
     fn library_dir(&self) -> PathBuf {
-        // Where `ui/src/app.rs` opens it.
         self.paths.dir.join("library")
     }
 

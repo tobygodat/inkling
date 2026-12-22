@@ -26,11 +26,6 @@ impl Paths {
     pub fn settings(&self) -> PathBuf {
         self.dir.join("settings.json")
     }
-
-    /// What this device has sent as feedback. See `feedback::Desk`.
-    pub fn sent_feedback(&self) -> PathBuf {
-        self.dir.join("sent-feedback.json")
-    }
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -152,18 +147,15 @@ impl Settings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Secret {
     ApiKey(Provider),
-    FeedbackLink,
     /// The server's address, this device's client id there and its refresh token, as JSON.
     ServerSignIn,
 }
 
 impl Secret {
-    /// The Keychain account under service `com.tobygodat.inkling`. API keys keep the accounts
-    /// they had before the feedback link existed.
+    /// The Keychain account under service `com.tobygodat.inkling`.
     pub fn account(self) -> &'static str {
         match self {
             Secret::ApiKey(p) => p.id(),
-            Secret::FeedbackLink => "feedback-link",
             Secret::ServerSignIn => "server-sign-in",
         }
     }
@@ -173,13 +165,12 @@ impl Secret {
     fn label(self) -> String {
         match self {
             Secret::ApiKey(p) => format!("{} key", p.label()),
-            Secret::FeedbackLink => "feedback link".into(),
             Secret::ServerSignIn => "server sign-in".into(),
         }
     }
 }
 
-/// API keys, the feedback link and the server sign-in. Never the settings file.
+/// API keys and the server sign-in. Never the settings file.
 pub trait KeyStore: Send + Sync {
     fn get(&self, secret: Secret) -> Option<String>;
     fn set(&self, secret: Secret, value: &str) -> Result<(), String>;
@@ -277,7 +268,7 @@ impl KeyStore for KeychainKeys {
 }
 
 /// Whether this is a headless run: `INKLING_FAKE_AI` or `INKLING_MEMORY_KEYS`. A headless run
-/// keeps keys in memory and never sends feedback over the network.
+/// keeps keys in memory.
 pub fn headless() -> bool {
     ["INKLING_FAKE_AI", "INKLING_MEMORY_KEYS"].iter().any(|v| std::env::var_os(v).is_some())
 }

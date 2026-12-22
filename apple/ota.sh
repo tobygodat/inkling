@@ -4,7 +4,7 @@
 # profile (team Q6NAWA42Y2, the registered iPhones), uploads it to inkling-server and prints the
 # install link, good for 24 hours.
 # Usage: apple/ota.sh [build number]
-# The build number defaults to the UTC time, as in ios/testflight.sh. Signing is manual, so no
+# The build number defaults to the UTC time, as in apple/testflight.sh. Signing is manual, so no
 # Xcode account is needed: the profile must be installed and the Apple Development identity in the
 # login Keychain. The upload token is read from the login Keychain (service inkling-ota, account
 # upload-token) and goes to curl on stdin, so it is never in a file, an argument or the log.
@@ -27,7 +27,7 @@ share_profile="Inkling Dev Share Development"
 
 token() { if [ -n "${INKLING_OTA_TOKEN:-}" ]; then echo "$INKLING_OTA_TOKEN"; else security find-generic-password -s inkling-ota -a upload-token -w; fi; }
 [ -n "${INKLING_OTA_TOKEN:-}" ] || security find-generic-password -s inkling-ota -a upload-token >/dev/null 2>&1 \
-  || { echo "error: no upload-token in the login Keychain under inkling-ota; see ios/README.md" >&2; exit 1; }
+  || { echo "error: no upload-token in the login Keychain under inkling-ota" >&2; exit 1; }
 
 # Own bundle ID and display name so OTA installs sit beside TestFlight (com.tobygodat.inkling),
 # passed as overrides so apple/project.yml keeps com.tobygodat.inkling.native.

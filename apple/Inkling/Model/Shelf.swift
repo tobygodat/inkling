@@ -60,7 +60,7 @@ final class Shelf {
     @ObservationIgnored let readerCache = ReaderCache()
     /// The writer's documents, newest first.
     private(set) var docs: [DocInfo]
-    /// How reading looks, kept in `settings.json` beside the GPUI app's.
+    /// How reading looks, kept in `settings.json`.
     private(set) var look: Look {
         didSet { if density != look.density { density = look.density } }
     }
@@ -98,7 +98,7 @@ final class Shelf {
         homePaper.map { $0.isDark ? .dark : .light }
     }
     #endif
-    /// How writing looks, kept in `settings.json` beside the GPUI app's.
+    /// How writing looks, kept in `settings.json`.
     private(set) var writingLook: Look
     /// The document currently open in `WritingView`, so sync flushes it before fetching and reloads it if updated.
     @ObservationIgnored weak var activeWriter: WritingModel?
@@ -186,7 +186,7 @@ final class Shelf {
     }
 
     /// The data folder core names: `INKLING_DATA_DIR` when set, as every headless run sets it, else
-    /// the folder the GPUI app keeps on the Mac, or the app's own on iPhone.
+    /// `~/Library/Application Support/Inkling`, inside the app's own container on iPhone.
     static func launch() -> Shelf {
         let environment = ProcessInfo.processInfo.environment
         let folder = URL(filePath: dataFolder(), directoryHint: .isDirectory)
