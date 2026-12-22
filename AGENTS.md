@@ -2,6 +2,7 @@
 
 Linear: team `TOB`, project Inkling. Notion: `eudaimonia/projects/inkling`.
 Architectural, design, and security invariants are enforced by `core/tests/repo_invariants.rs` and `server/test/invariants.test.ts`.
+Comments cite ADRs, `DESIGN.md` and `PRODUCT.md`, which were removed in `c7c4a61`. Read one with `git show c7c4a61^:<path>` (ADRs are in `docs/adr/`).
 
 ## Commands
 
