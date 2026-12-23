@@ -14,3 +14,9 @@ void ink_allow(void (^completion)(long)) { completion(1); }
 
 /* A null request refuses the redirect and delivers the 3xx response itself. */
 void ink_follow(void (^completion)(void *), void *request) { completion(request); }
+
+/* CATransaction's completion has no arguments. The probe retains its context
+ * through the offscreen paint and releases it in the callback. */
+void *ink_paint_block(void *context, void (*call)(void *)) {
+    return Block_copy(^{ call(context); });
+}

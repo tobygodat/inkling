@@ -30,7 +30,17 @@ pub fn writer_paint(db: native.Obj, link: native.Obj) needs { native.Apple } {
     let _ = native.get(handle,c"closeFile")
 }
 
-pub fn mac_typing(db: native.Obj) -> bool needs { native.Apple,Library } {
+
+@c_fn("ink_writer_displayed")
+pub fn displayed(move sample: native.Obj) {
+    provide { native.Apple } {
+        let finish = now()
+        save(sample,"writer.elapsed",std.f64.max(0.0,finish-value(sample,"writer.begin"))*1e6)
+        native.Apple.release(sample)
+    }
+}
+
+pub fn mac_typing(db: native.Obj) -> bool needs { native.Apple,Library,Events } {
     let draft = ""
     for _ in 0u64..100 {
         for j in 0u64..50 {
@@ -43,6 +53,11 @@ pub fn mac_typing(db: native.Obj) -> bool needs { native.Apple,Library } {
     writer_replace(db,draft,true)
     let typed = "the light held over the river and the light held  "
     let win = native.get(editor,c"window")
+    let transaction = native.Apple.cls(c"CATransaction")
+    let run_loop = native.get(native.Apple.cls(c"NSRunLoop"),c"currentRunLoop")
+    native.Apple.size(win,native.Apple.sel(c"setFrameOrigin:"),native.Size { w: -40000.0,h: -40000.0 })
+    let _ = native.get(win,c"orderFrontRegardless")
+    defer native.set(win,c"orderOut:",native.nil())
     let _ = native.get(win,c"displayIfNeeded")
     let times: Vec<u64> = []
     let output = ""
@@ -50,10 +65,20 @@ pub fn mac_typing(db: native.Obj) -> bool needs { native.Apple,Library } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
         let ch = native.string(typed[i..i+1])
-        let start = now()
+        let sample = native.make(c"NSMutableDictionary")
+        save(sample,"writer.begin",now())
         native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),ch,native.Range { location: i,length: 0 })
-        let _ = native.get(win,c"displayIfNeeded")
-        let elapsed = (std.f64.max(0.0,now()-start)*1e6).to_u64()
+        let _ = native.get(transaction,c"begin")
+        let block = native.Apple.auto(native.Apple.paint_block(native.Apple.retain(sample),Events.displayed()))
+        native.set(transaction,c"setCompletionBlock:",block)
+        let _ = native.get(editor,c"displayIfNeeded")
+        let _ = native.get(transaction,c"commit")
+        for _ in 0u64..200 {
+            if node(sample,"writer.elapsed") != native.nil() { break }
+            native.set(run_loop,c"runUntilDate:",native.Apple.scalar(native.Apple.cls(c"NSDate"),native.Apple.sel(c"dateWithTimeIntervalSinceNow:"),0.001))
+        }
+        if node(sample,"writer.elapsed") == native.nil() { return false }
+        let elapsed = value(sample,"writer.elapsed").to_u64()
         times.push(elapsed)
         output.push("$elapsed\n")
     }
