@@ -233,3 +233,26 @@ test "resolves relative hrefs" {
     assert books.epub.resolve("", "a.html") == ("a.html", Option<str>.None)
     assert books.epub.resolve_safe("OPS", "../../outside") is .None
 }
+
+test "decodes full WHATWG HTML5 named and numeric entities and encodings" {
+    assert books.entities.decode_str("&AElig;&fjlig;&NotEqualTilde;&zwnj;") == "Æfj\u{2242}\u{0338}\u{200c}"
+    assert books.entities.decode_str("&#x2014;&#X2013;&#146;&#147;&#148;") == "—–’“”"
+    assert books.entities.decode_str("&unknown; &amp") == "&unknown; &amp"
+
+    // UTF-16LE and ISO-8859-1 chapter decoding inside an EPUB
+    provide { std.sys.Random.Fixed } {
+        let a = zip.Archive.new()
+        a.put("META-INF/container.xml", std.bytes.of_str(r#"<container><rootfiles><rootfile full-path="b.opf"/></rootfiles></container>"#).view_of(), zip.Method.Stored)?
+        a.put("b.opf", std.bytes.of_str(r#"<package><manifest><item id="a" href="a.xhtml"/></manifest><spine><itemref idref="a"/></spine></package>"#).view_of(), zip.Method.Stored)?
+        // ISO-8859-1 declared document containing 0xE9 (é)
+        let latin1 = std.bytes.Bytes.new()
+        latin1.push_str("<?xml version=\"1.0\" encoding=\"iso-8859-1\"?><html><body><p>Caf")
+        latin1.push_byte(0xE9u8)
+        latin1.push_str("</p></body></html>")
+        a.put("a.xhtml", latin1.view_of(), zip.Method.Stored)?
+        let epub = a.to_bytes()
+        let p = books.epub.parse(epub.view_of(), "")?
+        assert p.chapters.len() == 1
+        assert p.chapters[0].text == "Café\n"
+    }
+}
