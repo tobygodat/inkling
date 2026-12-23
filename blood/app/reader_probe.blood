@@ -1,0 +1,74 @@
+namespace app
+
+/// The same CADisplayLink samples as ScrollProbe and FrameProbe. These only
+/// run in a disposable snapshot build, with output under its own data folder.
+pub fn reader_probes(root:native.Obj,env:native.Obj) needs { native.Apple } {
+    if !native.snapshots() || !native.phone() { return }
+    let db=store(root)
+    let dir=directory(db)
+    if dir.is_empty() { return }
+    for key in ["SCROLL","FRAME"] {
+        let path=native.text(node(env,"INKLING_${key}_PROBE"))
+        if !path.starts_with("$dir/") || path.contains("..") { continue }
+        let file=native.string(path)
+        let manager=native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager")
+        let _=native.msg_three(manager,native.Apple.sel(c"createFileAtPath:contents:attributes:"),file,native.nil(),native.nil())
+        let handle=native.send(native.Apple.cls(c"NSFileHandle"),c"fileHandleForWritingAtPath:",file)
+        if handle==native.nil() { continue }
+        native.put(db,"reader.probe$key",handle)
+        native.put(db,"reader.batch$key",native.make(c"NSMutableData"))
+        native.set(node(db,"reader"),c"setAccessibilityElementsHidden:",native.num(1))
+        let link=native.msg_two(native.Apple.cls(c"CADisplayLink"),native.Apple.sel(c"displayLinkWithTarget:selector:"),root,native.Apple.sel(if key=="SCROLL" { c"readerSample:" } else { c"readerFrame:" }))
+        let _=native.msg_two(link,native.Apple.sel(c"addToRunLoop:forMode:"),native.get(native.Apple.cls(c"NSRunLoop"),c"mainRunLoop"),native.common_modes())
+    }
+}
+pub fn reader_probe(db:native.Obj,link:native.Obj,frames:bool) needs { native.Apple } {
+    let key=if frames { "FRAME" } else { "SCROLL" }
+    let batch=node(db,"reader.batch$key")
+    let stamp=native.Apple.d(link,native.Apple.sel(c"timestamp"))
+    if frames {
+        let pair=[stamp,native.Apple.d(link,native.Apple.sel(c"targetTimestamp"))]
+        let data=native.Apple.doubles(native.Apple.cls(c"NSData"),native.Apple.sel(c"dataWithBytes:length:"),pair,16)
+        native.set(batch,c"appendData:",data)
+    } else {
+        let v=node(db,"reader")
+        let lm=native.get(v,c"textLayoutManager")
+        let window=native.get(v,c"window")
+        if window==native.nil() || value(db,"page")==0.0 || node(db,"reader.model")==native.nil() { return }
+        let offset=bounds(v).y
+        let top=native.Apple.convert_point(v,native.Apple.sel(c"convertPoint:toView:"),native.Size { w:0.0,h:0.0 },window).h+offset
+        let at=value(db,"reader.sample").to_u64()
+        let frag=native.send(lm,c"textLayoutFragmentForLocation:",reader_location(lm,at))
+        let y=native.Apple.bounds(frag,native.Apple.sel(c"layoutFragmentFrame")).y
+        let fresh=0u64
+        if frag==native.nil() || y<=offset || y>=offset+bounds(v).h || node(db,"reader.sample")==native.nil() {
+            frag=native.Apple.at(lm,native.Apple.sel(c"textLayoutFragmentForPosition:"),native.Size { w:1.0,h:offset+bounds(v).h/2.0 })
+            if frag==native.nil() { return }
+            at=native.msg_two(lm,native.Apple.sel(c"offsetFromLocation:toLocation:"),native.get(native.get(lm,c"documentRange"),c"location"),native.get(native.get(frag,c"rangeInElement"),c"location")).bits()
+            if at>native.get(native.get(v,c"textStorage"),c"length").bits() { return }
+            y=native.Apple.bounds(frag,native.Apple.sel(c"layoutFragmentFrame")).y
+            save(db,"reader.sample",at.to_f64())
+            fresh=1
+        }
+        let layer=reader_presentation(v)
+        let inset=native.Apple.bounds(v,native.Apple.sel(c"textContainerInset")).x
+        let screen=native.Apple.convert_point(layer,native.Apple.sel(c"convertPoint:toLayer:"),native.Size { w:0.0,h:y+inset },reader_presentation(window)).h
+        let state=if native.get(v,c"isTracking").bits()!=0 { "T" } else if native.get(v,c"isDecelerating").bits()!=0 { "D" } else { "-" }
+        let finger=native.Apple.point(native.get(v,c"panGestureRecognizer"),native.Apple.sel(c"translationInView:"),window).h
+        let height=native.Apple.dimensions(v,native.Apple.sel(c"contentSize")).h
+        let adj=native.Apple.bounds(v,native.Apple.sel(c"adjustedContentInset")).x
+        native.set(batch,c"appendData:",native.data("$stamp,$offset,$adj,$top,$at,$y,$screen,$fresh,$state,$height,$finger,${bounds(layer).y}\n"))
+    }
+    let count=value(db,"reader.samples$key")+1.0
+    if count>=30.0 {
+        native.set(node(db,"reader.probe$key"),c"writeData:",batch)
+        native.set(batch,c"setLength:",native.nil())
+        count=0.0
+    }
+    save(db,"reader.samples$key",count)
+}
+priv fn reader_presentation(v:native.Obj) -> native.Obj needs { native.Apple } {
+    let layer=native.get(v,c"layer")
+    let presented=native.get(layer,c"presentationLayer")
+    if presented==native.nil() { layer } else { presented }
+}
