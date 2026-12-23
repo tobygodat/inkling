@@ -13,6 +13,7 @@ mac() {
     status=$?
     echo "Mac writer failed $status"
   }
+  timeout 125 python3 blood/compare/app/writer-exits.py || status=$?
   mkdir -p "$OUT/mac"
   for f in "$INKLING_DATA_DIR"/*.png "$INKLING_DATA_DIR"/{trace,mac-typing,context,exits}.txt; do
     if [[ -e $f ]]; then cp "$f" "$OUT/mac/"; fi
