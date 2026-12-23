@@ -1,0 +1,342 @@
+/// Inkling's MCP server: answers one JSON-RPC 2.0 message at a time and knows nothing about
+/// the transport; `main.blood` serves it over stdio. Every tool only reads through `Store`.
+namespace mcp
+
+/// The protocol versions this server speaks, newest first. A client asking for another one gets
+/// the newest, as the spec says, and decides for itself whether to go on.
+pub const VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+priv const VERSION: str = "0.1.0"
+
+priv const INSTRUCTIONS: str = "Inkling is the writer's app for writing and reading. These tools read their library of books (EPUBs and PDFs) and their draft. They never change anything. Chapters and positions count from 0."
+
+pub const PARSE_ERROR: i64 = -32700i64
+pub const INVALID_REQUEST: i64 = -32600i64
+pub const METHOD_NOT_FOUND: i64 = -32601i64
+pub const INVALID_PARAMS: i64 = -32602i64
+
+/// Matches `serde_json`'s default recursion limit of 128 so hostile deeply nested inputs return
+/// a parse error instead of overflowing the stack.
+priv const MAX_JSON_DEPTH: u64 = 128u64
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_finite_f64(x: f64) -> bool {
+    x == x && (x - x) == 0.0f64
+}
+
+/// Strictly validates a JSON document (including depth <= 128, finite numbers, and no trailing
+/// tokens after the root value), matching `serde_json::from_str::<Value>`.
+priv fn validate_json_value(cur: std.json.Cursor, depth: u64) fails { std.json.Bad } {
+    if depth > MAX_JSON_DEPTH {
+        fail books.book.json_bad(cur.offset(), "recursion limit exceeded")
+    }
+    let c = cur
+    match c.kind()? {
+        .Null => { c.as_null()? }
+        .Bool => { let _ = c.as_bool()? }
+        .Str => { let _ = c.as_str()? }
+        .Number => {
+            let raw = c.raw()?
+            let is_int = raw.len > 0 && for b in raw {
+                if b == '.' || b == 'e' || b == 'E' { break false }
+            } else {
+                true
+            }
+            if is_int {
+                if raw[0] == '-' {
+                    let ok_i64 = try { let _ = c.as_i64()?; true } catch { std.json.Bad { .. } => false }
+                    if !ok_i64 {
+                        let f = c.as_f64()?
+                        if !is_finite_f64(f) { fail books.book.json_bad(c.offset(), "number out of range") }
+                    }
+                } else {
+                    let ok_u64 = try { let _ = c.as_u64()?; true } catch { std.json.Bad { .. } => false }
+                    if !ok_u64 {
+                        let f = c.as_f64()?
+                        if !is_finite_f64(f) { fail books.book.json_bad(c.offset(), "number out of range") }
+                    }
+                }
+            } else {
+                let f = c.as_f64()?
+                if !is_finite_f64(f) { fail books.book.json_bad(c.offset(), "number out of range") }
+            }
+        }
+        .Array => {
+            while c.next_elem()? is .Some(elem) {
+                validate_json_value(elem, depth + 1)?
+            }
+        }
+        .Object => {
+            while c.next_field()? is .Some(f) {
+                validate_json_value(f.value, depth + 1)?
+            }
+        }
+    }
+}
+
+priv fn validate_full_line(bytes: [u8]) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(bytes)
+    validate_json_value(c, 0)?
+    let mut_c = std.json.Cursor.new(bytes)
+    mut_c.skip_value()?
+    let end = mut_c.offset()
+    let i = end
+    while i < bytes.len {
+        if !is_json_ws(bytes[i]) {
+            fail books.book.json_bad(i, "eof")
+        }
+        i += 1
+    }
+}
+
+/// Serializes any JSON value into compact canonical form (sorted object keys, last-key-wins
+/// deduplication, normalized numbers and strings), matching `serde_json::Value::to_string()`.
+priv fn canonical_json(cur: std.json.Cursor, depth: u64) -> str fails { std.json.Bad } {
+    if depth > MAX_JSON_DEPTH {
+        fail books.book.json_bad(cur.offset(), "recursion limit exceeded")
+    }
+    let c = cur
+    let w = std.json.Writer.new()
+    match c.kind()? {
+        .Null => w.null()
+        .Bool => w.bool(c.as_bool()?)
+        .Str => w.str(c.as_str()?)
+        .Number => {
+            let raw = c.raw()?
+            let is_int = raw.len > 0 && for b in raw {
+                if b == '.' || b == 'e' || b == 'E' { break false }
+            } else {
+                true
+            }
+            if is_int {
+                if raw[0] == '-' {
+                    let is_neg_zero = raw.len == 2 && raw[1] == '0'
+                    if is_neg_zero {
+                        w.f64(-0.0f64)
+                    } else {
+                        let iv_opt: Option<i64> = try { .Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+                        match iv_opt {
+                            .Some(iv) => w.i64(iv)
+                            .None => w.f64(c.as_f64()?)
+                        }
+                    }
+                } else {
+                    let uv_opt: Option<u64> = try { .Some(c.as_u64()?) } catch { std.json.Bad { .. } => .None }
+                    match uv_opt {
+                        .Some(uv) => w.u64(uv)
+                        .None => w.f64(c.as_f64()?)
+                    }
+                }
+            } else {
+                w.f64(c.as_f64()?)
+            }
+        }
+        .Array => {
+            w.begin_array()
+            while c.next_elem()? is .Some(elem) {
+                let s = canonical_json(elem, depth + 1)?
+                w.raw(s)?
+            }
+            w.end_array()
+        }
+        .Object => {
+            let map: Map<str, str> = Map.new<str, str>()
+            while c.next_field()? is .Some(f) {
+                let k = f.key_str()?
+                let v = canonical_json(f.value, depth + 1)?
+                map.insert(move k, move v)
+            }
+            let keys: Vec<str> = []
+            for k in map.keys_view() {
+                keys.push(k.clone())
+            }
+            keys.sort()
+            w.begin_object()
+            for k in keys {
+                if map.lookup(k) is .Some(v) {
+                    w.key(k)
+                    w.raw(v)?
+                }
+            }
+            w.end_object()
+        }
+    }
+    w.finish()
+}
+
+priv fn success_json(id_json: str, result_json: str) -> str {
+    // Alphabetical key order: id, jsonrpc, result
+    "{\"id\":$id_json,\"jsonrpc\":\"2.0\",\"result\":$result_json}"
+}
+
+priv fn failure_json(id_json: str, code: i64, message: str) -> str {
+    // Alphabetical key order: error (code, message), id, jsonrpc
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.key("id")
+    try {
+        w.raw(id_json)?
+    } catch {
+        std.json.Bad { .. } => w.null()
+    }
+    w.field_str("jsonrpc", "2.0")
+    w.end_object()
+    w.finish()
+}
+
+priv fn initialize_json(params_raw: Option<str>) -> str {
+    let asked: Option<str> = match params_raw {
+        .Some(pr) => {
+            let pb = std.bytes.of_str(pr)
+            arg_str(std.json.Cursor.new(pb.view_of()), "protocolVersion")
+        }
+        .None => .None
+    }
+    let version = VERSIONS[0]
+    if asked is .Some(a) {
+        for v in VERSIONS {
+            if v == a {
+                version = v
+                break
+            }
+        }
+    }
+    // Alphabetical key order: capabilities (tools), instructions, protocolVersion, serverInfo (name, title, version)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("capabilities")
+    w.begin_object()
+    w.key("tools")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.field_str("instructions", INSTRUCTIONS)
+    w.field_str("protocolVersion", version)
+    w.key("serverInfo")
+    w.begin_object()
+    w.field_str("name", "inkling")
+    w.field_str("title", "Inkling")
+    w.field_str("version", VERSION)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Answers one line of JSON-RPC input. A notification, or a response the client sent us, gets none.
+pub fn handle_line(line: str) -> Option<str> needs { Store, std.sys.Clock } {
+    let bytes = std.bytes.of_str(line)
+    let slice = bytes.view_of()
+    let valid = try {
+        validate_full_line(slice)?
+        true
+    } catch {
+        std.json.Bad { at, expected, .. } => {
+            return .Some(failure_json("null", PARSE_ERROR, "Not JSON: expected $expected at byte $at"))
+        }
+    }
+    let _ = valid
+    let cur = std.json.Cursor.new(slice)
+    handle_cursor(cur)
+}
+
+priv fn handle_cursor(cur: std.json.Cursor) -> Option<str> needs { Store, std.sys.Clock } {
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(kind is .Object) {
+        return .None
+    }
+    let method_raw: Option<str> = .None
+    let id_raw: Option<str> = .None
+    let params_raw: Option<str> = .None
+    let has_result = false
+    let has_error = false
+
+    let scan = cur
+    loop {
+        let next = try { scan.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = next else { break }
+        if f.key_eq("method") {
+            let v: Option<str> = try { .Some(std.text.from_utf8_lossy(f.value.raw()?)) } catch { std.json.Bad { .. } => .None }
+            if v is .Some(r) { method_raw = .Some(r) }
+        } else if f.key_eq("id") {
+            let v: Option<str> = try { .Some(std.text.from_utf8_lossy(f.value.raw()?)) } catch { std.json.Bad { .. } => .None }
+            if v is .Some(r) { id_raw = .Some(r) }
+        } else if f.key_eq("params") {
+            let v: Option<str> = try { .Some(std.text.from_utf8_lossy(f.value.raw()?)) } catch { std.json.Bad { .. } => .None }
+            if v is .Some(r) { params_raw = .Some(r) }
+        } else if f.key_eq("result") {
+            has_result = true
+        } else if f.key_eq("error") {
+            has_error = true
+        }
+    }
+
+    let method_opt: Option<str> = match method_raw {
+        .Some(mr) => {
+            let mb = std.bytes.of_str(mr)
+            try { .Some(std.json.Cursor.new(mb.view_of()).as_str()?) } catch { std.json.Bad { .. } => .None }
+        }
+        .None => .None
+    }
+
+    let .Some(method) = method_opt else {
+        if id_raw is .Some(ir) {
+            if !has_result && !has_error {
+                let ib = std.bytes.of_str(ir)
+                let id_json = try { canonical_json(std.json.Cursor.new(ib.view_of()), 0)? } catch { std.json.Bad { .. } => "null" }
+                return .Some(failure_json(id_json, INVALID_REQUEST, "A request needs a method."))
+            }
+        }
+        return .None
+    }
+
+    let .Some(ir) = id_raw else {
+        return .None
+    }
+    let ib = std.bytes.of_str(ir)
+    let id_json = try { canonical_json(std.json.Cursor.new(ib.view_of()), 0)? } catch { std.json.Bad { .. } => "null" }
+
+    if method == "initialize" {
+        return .Some(success_json(id_json, initialize_json(params_raw)))
+    }
+    if method == "ping" {
+        return .Some(success_json(id_json, "{}"))
+    }
+    if method == "tools/list" {
+        return .Some(success_json(id_json, "{\"tools\":${tools_list_json()}}"))
+    }
+    if method == "tools/call" {
+        let name_opt: Option<str> = match params_raw {
+            .Some(pr) => {
+                let pb = std.bytes.of_str(pr)
+                arg_str(std.json.Cursor.new(pb.view_of()), "name")
+            }
+            .None => .None
+        }
+        let .Some(name) = name_opt else {
+            return .Some(failure_json(id_json, INVALID_PARAMS, "tools/call needs a tool name."))
+        }
+        let args_str = match params_raw {
+            .Some(pr) => {
+                let pb = std.bytes.of_str(pr)
+                obj_field_last_raw(std.json.Cursor.new(pb.view_of()), "arguments") ?? "{}"
+            }
+            .None => "{}"
+        }
+        let ab = std.bytes.of_str(args_str)
+        let args_cur = std.json.Cursor.new(ab.view_of())
+        return match call_tool(name, args_cur) {
+            .Some(result_json) => .Some(success_json(id_json, result_json))
+            .None => .Some(failure_json(id_json, INVALID_PARAMS, "There is no tool called $name."))
+        }
+    }
+
+    .Some(failure_json(id_json, METHOD_NOT_FOUND, "$method isn't supported."))
+}

@@ -1,0 +1,235 @@
+/// What the MCP tools read. On the Mac it is the app's data folder; on the server it is the
+/// database the devices sync to. Every operation is strictly read-only.
+namespace mcp
+
+/// Maximum size of any single library or document file read by MCP (64 MiB).
+/// Bounds memory against hostile or damaged files so a bad file is an error, never a trap.
+priv const MAX_READ_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub enum StoreErrorKind {
+    NotFound
+    Other
+}
+
+@derive(Eq, Show)
+pub struct StoreError {
+    pub kind: StoreErrorKind
+    pub message: str
+}
+
+/// What the tools read. Every operation only reads and never writes to disk.
+pub service Store {
+    /// Newest first, with each book's reading position.
+    fn books() -> Vec<books.library.Entry> fails { StoreError }
+    fn book(id: books.book.BookId) -> books.book.Book fails { StoreError }
+    /// A book's highlights, in reading order.
+    fn highlights(id: books.book.BookId) -> Vec<books.highlights.Highlight> fails { StoreError }
+    /// The writer's documents, the one changed last first.
+    fn documents() -> Vec<core.documents.Document> fails { StoreError }
+    fn document(id: str) -> str fails { StoreError }
+    /// The document that was open last.
+    fn draft() -> str fails { StoreError }
+}
+
+priv fn io_err_desc(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "no such file or directory"
+        .Denied => "permission denied"
+        .Exists => "file already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid argument"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected eof"
+        .WouldBlock => "would block"
+        .Other { code } => "os error $code"
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.kind == std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn is_safe_leaf(id: str) -> bool {
+    !id.is_empty() && !id.starts_with(".") && !id.contains("/") && !id.contains("\\") && !id.contains("\0")
+}
+
+/// Reads a regular file up to `MAX_READ_BYTES`, failing cleanly if it is missing, not a regular
+/// file, or larger than the limit. Never writes to disk.
+priv fn read_bounded(path: str) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail StoreError { kind: .NotFound, message: "no such file or directory" }
+        std.sys.IoError { kind, path: p } => fail StoreError { kind: .Other, message: io_err_desc(std.sys.IoError { kind, path: p }) }
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail StoreError { kind: .Other, message: "not a regular file" }
+    }
+    if st.len > MAX_READ_BYTES {
+        fail StoreError { kind: .Other, message: "file exceeds size limit" }
+    }
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail StoreError { kind: .NotFound, message: "no such file or directory" }
+        std.sys.IoError { kind, path: p } => fail StoreError { kind: .Other, message: io_err_desc(std.sys.IoError { kind, path: p }) }
+    }
+}
+
+priv fn read_bounded_utf8(path: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let bytes = read_bounded(path)?
+    try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail StoreError { kind: .Other, message: "stream did not contain valid UTF-8" }
+    }
+}
+
+/// Reads `library.json` from `lib_dir` without ever creating directories or writing files.
+/// A missing or damaged index reads as an empty library, matching `Library.open`.
+priv fn read_library_entries(lib_dir: str) -> Vec<books.library.Entry> needs { std.sys.Fs } fails { StoreError } {
+    if !is_dir(lib_dir) {
+        fail StoreError { kind: .NotFound, message: "Inkling has no library here yet." }
+    }
+    let idx_path = std.path.join(lib_dir, "library.json")
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(read_bounded(idx_path)?)
+    } catch {
+        StoreError { .. } => .None
+    }
+    let .Some(bytes) = bytes_opt else { return [] }
+    try {
+        books.library.decode_index_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => []
+    }
+}
+
+/// Reads a book's highlights directly without creating directories or writing files.
+/// Missing or damaged highlights files read as empty, matching `books.highlights.load`.
+priv fn read_highlights_readonly(lib_dir: str, id: books.book.BookId) -> Vec<books.highlights.Highlight> needs { std.sys.Fs } {
+    if !is_safe_leaf(id.value) {
+        return []
+    }
+    let path = std.path.join(std.path.join(lib_dir, "highlights"), "${id.value}.json")
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(read_bounded(path)?)
+    } catch {
+        StoreError { .. } => .None
+    }
+    let .Some(bytes) = bytes_opt else { return [] }
+    let all = try {
+        books.highlights.decode_file_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => return []
+    }
+    all.sort_by(|a: books.highlights.Highlight, b: books.highlights.Highlight| -> Ordering {
+        if a.chapter < b.chapter {
+            Ordering.Less
+        } else if a.chapter > b.chapter {
+            Ordering.Greater
+        } else if a.start < b.start {
+            Ordering.Less
+        } else if a.start > b.start {
+            Ordering.Greater
+        } else if a.made < b.made {
+            Ordering.Less
+        } else if a.made > b.made {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+    all
+}
+
+/// The data folder the app writes. It is read afresh on every call, so a book added or a page
+/// turned in the app shows at once, and it is never written.
+pub layer Folder(dir: str): Store needs { std.sys.Fs } {
+    fn books() -> Vec<books.library.Entry> fails { StoreError } {
+        let lib_dir = std.path.join(dir, "library")
+        try {
+            read_library_entries(lib_dir)?
+        } catch {
+            StoreError { kind: .NotFound, .. } => []
+            StoreError { kind, message } => fail StoreError { kind, message }
+        }
+    }
+
+    fn book(id: books.book.BookId) -> books.book.Book fails { StoreError } {
+        let lib_dir = std.path.join(dir, "library")
+        let entries = read_library_entries(lib_dir)?
+        let found = for e in entries {
+            if e.id == id { break true }
+        } else {
+            false
+        }
+        if !found {
+            fail StoreError { kind: .NotFound, message: "No book in the library has the id ${id.value}." }
+        }
+        if !is_safe_leaf(id.value) {
+            fail StoreError { kind: .Other, message: "invalid book id" }
+        }
+        let path = books.library.book_path(lib_dir, id)
+        let bytes = read_bounded(path)?
+        try {
+            books.book.Book.from_json_bytes(bytes.view_of())?
+        } catch {
+            std.json.Bad { .. } => fail StoreError { kind: .Other, message: "invalid book JSON" }
+        }
+    }
+
+    fn highlights(id: books.book.BookId) -> Vec<books.highlights.Highlight> fails { StoreError } {
+        let lib_dir = std.path.join(dir, "library")
+        if !is_dir(lib_dir) {
+            fail StoreError { kind: .NotFound, message: "Inkling has no library here yet." }
+        }
+        read_highlights_readonly(lib_dir, id)
+    }
+
+    fn documents() -> Vec<core.documents.Document> fails { StoreError } {
+        core.documents.Documents.new(dir).list()
+    }
+
+    fn document(id: str) -> str fails { StoreError } {
+        if !is_safe_leaf(id) {
+            fail StoreError { kind: .NotFound, message: "No document has the id $id." }
+        }
+        let path = std.path.join(std.path.join(dir, "documents"), "$id.md")
+        if !is_file(path) {
+            fail StoreError { kind: .NotFound, message: "No document has the id $id." }
+        }
+        read_bounded_utf8(path)?
+    }
+
+    fn draft() -> str fails { StoreError } {
+        let docs = core.documents.Documents.new(dir)
+        let settings = core.store.Settings.load(dir)
+        let path = match docs.last_open(settings.document) {
+            .Some(id) => std.path.join(std.path.join(dir, "documents"), "$id.md")
+            .None => std.path.join(dir, "draft.md")
+        }
+        let res = try read_bounded_utf8(path)
+        match res {
+            .Ok(text) => text.clone()
+            .Err(StoreError { kind: .NotFound, .. }) => ""
+            .Err(e) => fail e.clone()
+        }
+    }
+}

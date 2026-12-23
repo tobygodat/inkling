@@ -44,15 +44,43 @@ test "a chapter titled only by its number is labelled with its name" {
     assert untitled.label(4) == "Chapter 5"
 }
 
-test "a place follows its chapter when the chapters change" {
-    let old = [Option<str>.Some("One"), .Some("Two"), .None, .Some("Two")]
-    let new = [Option<str>.None, .Some("One"), .Some("Two"), .Some("Notes"), .Some("Two")]
-    let p1 = books.book.Position { chapter: 1, fraction: 0.4f32 }
-    assert p1.carried(old, new) == books.book.Position { chapter: 2, fraction: 0.4f32 }
-    let p3 = books.book.Position { chapter: 3, fraction: 0.4f32 }
-    assert p3.carried(old, new) == books.book.Position { chapter: 4, fraction: 0.4f32 }
-    let p2 = books.book.Position { chapter: 2, fraction: 0.4f32 }
-    assert p2.carried(old, new) == books.book.Position { chapter: 2, fraction: 0.4f32 }
-    let short_new = [Option<str>.None, .Some("One")]
-    assert p3.carried(old, short_new) == books.book.Position { chapter: 1, fraction: 0.4f32 }
+priv fn make_book(chapters: [str]) -> books.book.Book {
+    let chs: Vec<books.book.Chapter> = []
+    for t in chapters {
+        chs.push(books.book.Chapter { title: .None, text: t.clone() })
+    }
+    books.book.Book {
+        id: books.book.BookId { value: "ab" },
+        title: "T",
+        author: .None,
+        format: books.book.Format.Epub,
+        parser: books.book.PARSER,
+        chapters: chs,
+        source: .None,
+    }
+}
+
+test "a place follows its words when the chapters change" {
+    let old = make_book(["# Act One\n\nAway.\n", "[Scene](#7.a) Two.\n", "# Act Two\n\nHome.\n"])
+    let new = make_book(["A cover.\n", "# Act One\n\nAway.\n\n[Scene](#1.a) Two.\n\nLost words.\n", "# Act Two\n\nHome.\n"])
+    let moved = books.book.Moved.all(old, new)
+    let p2 = books.book.Position { chapter: 2, fraction: 0.5f32 }
+    assert p2.after(moved.view_of()) == books.book.Position { chapter: 2, fraction: 0.5f32 }
+    let folded = books.book.Position { chapter: 1, fraction: 0.0f32 }.after(moved.view_of())
+    assert folded.chapter == 1
+    assert folded.fraction == 18.0f32 / 42.0f32
+
+    let pairs: [(u64, f32); 6] = [(0, 0.0f32), (0, 0.5f32), (1, 0.25f32), (1, 0.9f32), (2, 0.0f32), (2, 1.0f32)]
+    for pair in pairs {
+        let back = books.book.Position { chapter: pair.0, fraction: pair.1 }.after(moved.view_of()).before(moved.view_of())
+        let diff = back.fraction - pair.1
+        assert back.chapter == pair.0 && diff > -0.0001f32 && diff < 0.0001f32
+    }
+    assert books.book.Position { chapter: 0, fraction: 0.5f32 }.before(moved.view_of()) == books.book.Position { chapter: 0, fraction: 0.0f32 }
+    assert books.book.Position { chapter: 1, fraction: 0.95f32 }.before(moved.view_of()) == books.book.Position { chapter: 1, fraction: 1.0f32 }
+    assert books.book.Moved.all(old, old) == [
+        books.book.Moved { chapter: 0, from: 0.0f32, to: 1.0f32 },
+        books.book.Moved { chapter: 1, from: 0.0f32, to: 1.0f32 },
+        books.book.Moved { chapter: 2, from: 0.0f32, to: 1.0f32 },
+    ]
 }

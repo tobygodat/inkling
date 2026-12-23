@@ -1,0 +1,105 @@
+/// `inkling-mcp --stdio`: Inkling's MCP server for an agent on this Mac, such as Claude Desktop or
+/// Claude Code, which starts it and talks to it over stdin and stdout. It reads the app's data
+/// folder (`INKLING_DATA_DIR` when set) and writes nothing.
+namespace mcp
+
+priv const USAGE: str = "Usage:
+  inkling-mcp --stdio            Serve the library and documents to an agent on this Mac.
+
+Add it to Claude Code with:
+  claude mcp add inkling -- inkling-mcp --stdio"
+
+priv fn stdio_loop() needs { std.sys.Stdio, Store, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    loop {
+        let n = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0 {
+            if pos < buf.len() {
+                let tail = buf.view_of()[pos..buf.len()]
+                let end = tail.len
+                if end > 0 && tail[end - 1] == '\r' { end -= 1 }
+                let rem = std.text.from_utf8_lossy(tail[0..end])
+                if !books.book.trim_unicode_ws(rem).is_empty() {
+                    if handle_line(rem) is .Some(reply) {
+                        let out = "$reply\n"
+                        try {
+                            std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+                        } catch {
+                            std.sys.IoError { .. } => return
+                        }
+                    }
+                }
+            }
+            break
+        }
+        while pos < buf.len() {
+            let nl = buf.len()
+            let i = pos
+            while i < buf.len() {
+                if buf.view_of()[i] == '\n' {
+                    nl = i
+                    break
+                }
+                i += 1
+            }
+            if nl == buf.len() {
+                break
+            }
+            let line_end = if nl > pos && buf.view_of()[nl - 1] == '\r' { nl - 1 } else { nl }
+            let line = std.text.from_utf8_lossy(buf.view_of()[pos..line_end])
+            pos = nl + 1
+            if books.book.trim_unicode_ws(line).is_empty() {
+                continue
+            }
+            if handle_line(line) is .Some(reply) {
+                let out = "$reply\n"
+                let wrote = try {
+                    std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !wrote { return }
+            }
+        }
+        if pos > 0 {
+            if pos == buf.len() {
+                buf.clear()
+                pos = 0
+            } else if pos >= 65536 {
+                let tail = std.bytes.Bytes.new()
+                tail.push_bytes(buf.view_of()[pos..buf.len()])
+                buf = move tail
+                pos = 0
+            }
+        }
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--stdio" {
+            let dir = core.store.mac()
+            std.sys.Stdio.eprintln("inkling-mcp: reading $dir")
+            provide { Folder(dir) } {
+                stdio_loop()
+            }
+            return
+        }
+        std.sys.Stdio.eprintln(USAGE)
+        let help = for a in args {
+            if a == "--help" || a == "-h" { break true }
+        } else {
+            false
+        }
+        if !help {
+            std.sys.Process.exit(2u8)
+        }
+    }
+}

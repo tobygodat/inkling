@@ -1,0 +1,636 @@
+/// The MCP tools, each a function of `Store` and its JSON arguments. A tool that can't do what it
+/// was asked answers with `isError: true` and a sentence the agent can act on, not a protocol error.
+namespace mcp
+
+/// As `search_library`'s `limit` in `mcp/tools.json` says.
+pub const DEFAULT_HITS: u64 = 20
+pub const MAX_HITS: u64 = 100
+/// Characters of context on each side of a match.
+pub const CONTEXT: u64 = 120
+
+/// Canonical compact JSON of `mcp/tools.json` (alphabetical object keys, matching `serde_json::Value`).
+pub const TOOLS_JSON: str = r##"[{"annotations":{"destructiveHint":false,"openWorldHint":false,"readOnlyHint":true},"description":"Lists the books in the writer's Inkling library, newest first, with each one's id, title, author, format, number of chapters and where the writer is in it.","inputSchema":{"additionalProperties":false,"properties":{},"type":"object"},"name":"list_books","title":"List books"},{"annotations":{"destructiveHint":false,"openWorldHint":false,"readOnlyHint":true},"description":"Without a chapter, gives a book's contents: its chapters, numbered from 0. With a chapter, gives that chapter's text as Markdown.","inputSchema":{"additionalProperties":false,"properties":{"book_id":{"description":"The id list_books gives.","type":"string"},"chapter":{"description":"Counted from 0.","minimum":0,"type":"integer"}},"required":["book_id"],"type":"object"},"name":"read_book","title":"Read a book"},{"annotations":{"destructiveHint":false,"openWorldHint":false,"readOnlyHint":true},"description":"Finds text in the library's books, ignoring case. Each hit gives the book, the chapter and the passage around it.","inputSchema":{"additionalProperties":false,"properties":{"book_id":{"description":"Search only this book.","type":"string"},"limit":{"default":20,"maximum":100,"minimum":1,"type":"integer"},"query":{"minLength":1,"type":"string"}},"required":["query"],"type":"object"},"name":"search_library","title":"Search the library"},{"annotations":{"destructiveHint":false,"openWorldHint":false,"readOnlyHint":true},"description":"Gives the document the writer had open last, as the Markdown they are writing.","inputSchema":{"additionalProperties":false,"properties":{},"type":"object"},"name":"read_draft","title":"Read the draft"},{"annotations":{"destructiveHint":false,"openWorldHint":false,"readOnlyHint":true},"description":"Lists the writer's documents, the one changed last first, with each one's id, title and when it last changed.","inputSchema":{"additionalProperties":false,"properties":{},"type":"object"},"name":"list_documents","title":"List documents"},{"annotations":{"destructiveHint":false,"openWorldHint":false,"readOnlyHint":true},"description":"Gives one of the writer's documents as Markdown.","inputSchema":{"additionalProperties":false,"properties":{"document_id":{"description":"The id list_documents gives.","type":"string"}},"required":["document_id"],"type":"object"},"name":"read_document","title":"Read a document"},{"annotations":{"destructiveHint":false,"openWorldHint":false,"readOnlyHint":true},"description":"Lists the passages the writer highlighted while reading, in reading order: for one book, or with no book_id for every book. Each gives the book, the chapter (from 0), where the passage starts and ends in that chapter's Markdown as read_book gives it, in bytes, its words, and when it was made.","inputSchema":{"additionalProperties":false,"properties":{"book_id":{"description":"Only this book's highlights. The id list_books gives.","type":"string"}},"type":"object"},"name":"list_highlights","title":"List highlights"}]"##
+
+pub fn tools_list_json() -> str {
+    TOOLS_JSON
+}
+
+// --- JSON argument helpers (matching serde_json::Value semantics, last-key-wins) ---
+
+priv fn obj_field_last_raw(cur: std.json.Cursor, name: str) -> Option<str> {
+    let c = cur
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(kind is .Object) { return .None }
+    let found: Option<str> = .None
+    loop {
+        let next = try { c.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = next else { break }
+        if f.key_eq(name) {
+            let val_opt: Option<str> = try { .Some(std.text.from_utf8_lossy(f.value.raw()?)) } catch { std.json.Bad { .. } => .None }
+            if val_opt is .Some(raw) {
+                found = .Some(raw)
+            }
+        }
+    }
+    found
+}
+
+priv fn arg_str(args: std.json.Cursor, name: str) -> Option<str> {
+    let .Some(raw) = obj_field_last_raw(args, name) else { return .None }
+    let b = std.bytes.of_str(raw)
+    let v = std.json.Cursor.new(b.view_of())
+    try {
+        .Some(v.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Strictly parses a JSON unsigned integer (rejects floats like `1.0` or `1e2`, negative numbers,
+/// and non-numbers), matching `serde_json::Value::as_u64()`.
+priv fn raw_strict_u64(raw_str: str) -> Option<u64> {
+    let b = std.bytes.of_str(raw_str)
+    let raw = b.view_of()
+    if raw.len == 0 { return .None }
+    let i: u64 = 0
+    while i < raw.len {
+        let ch = raw[i]
+        if ch < '0' || ch > '9' { return .None }
+        i += 1
+    }
+    let v = std.json.Cursor.new(raw)
+    try {
+        .Some(v.as_u64()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn pretty_json_array(compact: str) -> str {
+    if compact == "[]" {
+        return "[]"
+    }
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact
+    }
+}
+
+// --- Local RFC 3339 timestamps (matching chrono::DateTime::<Local>::to_rfc3339_opts(Secs, false)) ---
+
+priv fn push_pad2(mut b: std.text.Builder, n: u64) {
+    if n < 10 { b.push_byte('0') }
+    b.push_str("$n")
+}
+
+priv fn push_year(mut b: std.text.Builder, year: i32) {
+    if year < 0 {
+        b.push_byte('-')
+        let abs_y = (-(year.to_i64())).to_u64()
+        if abs_y < 1000 { b.push_byte('0') }
+        if abs_y < 100 { b.push_byte('0') }
+        if abs_y < 10 { b.push_byte('0') }
+        b.push_str("$abs_y")
+    } else if year > 9999 {
+        b.push_byte('+')
+        b.push_str("$year")
+    } else {
+        let y = year.to_u64()
+        if y < 1000 { b.push_byte('0') }
+        if y < 100 { b.push_byte('0') }
+        if y < 10 { b.push_byte('0') }
+        b.push_str("$y")
+    }
+}
+
+/// Formats `t` in the local time zone as `YYYY-MM-DDTHH:MM:SS±HH:MM` (always numeric offset,
+/// matching `chrono::DateTime::<Local>::to_rfc3339_opts(SecondsFormat::Secs, false)`).
+pub fn format_local_rfc3339(t: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let offset = try {
+        std.sys.Clock.zone_offset(t)?
+    } catch {
+        std.sys.IoError { .. } => 0i64
+    }
+    let dt = std.time.at_offset(t, offset)
+    let out = std.text.Builder.new()
+    push_year(mut out, dt.date.year)
+    out.push_byte('-')
+    push_pad2(mut out, dt.date.month.to_u64())
+    out.push_byte('-')
+    push_pad2(mut out, dt.date.day.to_u64())
+    out.push_byte('T')
+    push_pad2(mut out, dt.time.hour.to_u64())
+    out.push_byte(':')
+    push_pad2(mut out, dt.time.minute.to_u64())
+    out.push_byte(':')
+    push_pad2(mut out, dt.time.second.to_u64())
+    let abs_off: u64 = if offset < 0 {
+        out.push_byte('-')
+        (-offset).to_u64()
+    } else {
+        out.push_byte('+')
+        offset.to_u64()
+    }
+    let oh = abs_off / 3600u64
+    let om = (abs_off % 3600u64) / 60u64
+    push_pad2(mut out, oh)
+    out.push_byte(':')
+    push_pad2(mut out, om)
+    out.finish()
+}
+
+/// Converts milliseconds since the Unix epoch into a `Timestamp` without trapping on extreme values.
+priv fn timestamp_from_millis_safe(ms: u64) -> std.time.Timestamp {
+    // Timestamp.ns is i64 (max ~9.22e18 ns = ~9.22e12 ms, year 2262).
+    let max_ms: u64 = 9_223_372_036_854u64
+    let clamped = if ms <= max_ms { ms } else { max_ms }
+    std.time.Timestamp { ns: (clamped * 1_000_000u64).to_i64() }
+}
+
+// --- Unicode case folding & search (matching mcp/src/tools.rs byte-for-byte) ---
+
+/// Rust-compatible full Unicode lowercase folding (`char::to_lowercase`), handling `İ` -> `i\u{0307}`
+/// and `K` -> `k` in addition to all simple Unicode lowercase mappings.
+pub fn fold_unicode(s: str) -> str {
+    let out = std.text.Builder.new()
+    for c in s.chars() {
+        if c == 0x0130u32 {
+            out.push_str("i\u{0307}")
+        } else if c == 0x212Au32 {
+            out.push_byte('k')
+        } else if std.text.Char.check(c) is .Some(ch) {
+            out.push_char(std.text.lower_char(ch))
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.finish()
+}
+
+priv fn is_ascii_str(s: str) -> bool {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if s.byte(i) >= 0x80u8 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn find_ascii_ci(hay: str, needle: str) -> Vec<(u64, u64)> {
+    let n = needle.len()
+    let h = hay.len()
+    if n == 0 || n > h {
+        return []
+    }
+    let first = needle.byte(0)
+    let last = h - n
+    let ranges: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    if first >= 'a' && first <= 'z' {
+        while i <= last {
+            if (hay.byte(i) | 0x20u8) == first {
+                let k: u64 = 1
+                let matched = true
+                while k < n {
+                    if std.text.ascii_lower(hay.byte(i + k)) != needle.byte(k) {
+                        matched = false
+                        break
+                    }
+                    k += 1
+                }
+                if matched {
+                    ranges.push((i, i + n))
+                    i += n
+                    continue
+                }
+            }
+            i += 1
+        }
+    } else {
+        while i <= last {
+            if hay.byte(i) == first {
+                let k: u64 = 1
+                let matched = true
+                while k < n {
+                    if std.text.ascii_lower(hay.byte(i + k)) != needle.byte(k) {
+                        matched = false
+                        break
+                    }
+                    k += 1
+                }
+                if matched {
+                    ranges.push((i, i + n))
+                    i += n
+                    continue
+                }
+            }
+            i += 1
+        }
+    }
+    ranges
+}
+
+/// Where `needle` (already folded with `fold_unicode`) occurs in `haystack`, ignoring case, as
+/// byte ranges `(start, end)` of `haystack` that start and end on character boundaries.
+pub fn find_folded(haystack: str, needle: str) -> Vec<(u64, u64)> {
+    if needle.is_empty() {
+        return []
+    }
+    if is_ascii_str(needle) {
+        let safe = is_ascii_str(haystack)
+            || ((!needle.contains("i") || !haystack.contains("\u{0130}"))
+                && (!needle.contains("k") || !haystack.contains("\u{212A}")))
+        if safe {
+            return find_ascii_ci(haystack, needle)
+        }
+    }
+    // For each byte of the folded text, the `(start, end)` byte span of the character in `haystack` it came from.
+    let folded = std.text.Builder.new()
+    let source: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(haystack.len())
+    let at: u64 = 0
+    let hlen = haystack.len()
+    while at < hlen {
+        let dec = std.text.decode_char(haystack, at)
+        let char_end = at + dec.len
+        let c = dec.c
+        if c == 0x0130u32 {
+            // "i\u{0307}" is 3 UTF-8 bytes: 0x69, 0xCC, 0x87
+            folded.push_str("i\u{0307}")
+            source.push((at, char_end))
+            source.push((at, char_end))
+            source.push((at, char_end))
+        } else if c == 0x212Au32 {
+            folded.push_byte('k')
+            source.push((at, char_end))
+        } else {
+            let before = folded.len()
+            if std.text.Char.check(c) is .Some(ch) {
+                folded.push_char(std.text.lower_char(ch))
+            } else {
+                folded.push_scalar(c)
+            }
+            let added = folded.len() - before
+            let k: u64 = 0
+            while k < added {
+                source.push((at, char_end))
+                k += 1
+            }
+        }
+        at = char_end
+    }
+    let folded_str = folded.finish()
+    let ranges: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let nlen = needle.len()
+    while from < folded_str.len() {
+        let found = folded_str.find_from(needle, from) ?? break
+        let end = found + nlen
+        let r_start = source[found].0
+        let r_end = source[end - 1].1
+        let accept = if ranges.is_empty() {
+            true
+        } else {
+            ranges[ranges.len() - 1].1 <= r_start
+        }
+        if accept {
+            ranges.push((r_start, r_end))
+        }
+        from = end
+    }
+    ranges
+}
+
+/// The match with up to `CONTEXT` characters either side, cut at character boundaries.
+pub fn passage(text: str, start: u64, end: u64) -> str {
+    let p_start = start
+    let back: u64 = 0
+    while p_start > 0 && back < CONTEXT {
+        p_start = std.text.char_start_before(text, p_start)
+        back += 1
+    }
+    let p_end = end
+    let fwd: u64 = 0
+    let tlen = text.len()
+    while p_end < tlen && fwd < CONTEXT {
+        let dec = std.text.decode_char(text, p_end)
+        p_end += dec.len
+        fwd += 1
+    }
+    let out = std.text.Builder.new()
+    if p_start > 0 { out.push_str("…") }
+    out.push_str_range(text, p_start, p_end - p_start)
+    if p_end < tlen { out.push_str("…") }
+    out.finish()
+}
+
+pub fn chapter_title(chapter: books.book.Chapter, at: u64) -> str {
+    match chapter.title {
+        .Some(t) => t.clone()
+        .None => "Chapter ${at + 1}"
+    }
+}
+
+// --- Tool implementations ---
+
+priv fn tool_list_books() -> Result<str, str> needs { Store } {
+    let entries = try {
+        Store.books()?
+    } catch {
+        StoreError { message, .. } => return .Err("The library couldn't be read ($message).")
+    }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for entry in entries {
+        // Alphabetical key order matching serde_json::Value:
+        // author, chapters, format, id, position (chapter, fraction), progress, title
+        w.begin_object()
+        match entry.author {
+            .Some(a) => w.field_str("author", a)
+            .None => w.field_null("author")
+        }
+        w.field_u64("chapters", entry.chapters)
+        let fmt = match entry.format {
+            .Epub => "epub"
+            .Pdf => "pdf"
+            .Article => "article"
+        }
+        w.field_str("format", fmt)
+        w.field_str("id", entry.id.value)
+        w.key("position")
+        w.begin_object()
+        w.field_u64("chapter", entry.position.chapter)
+        w.field_f64("fraction", entry.position.fraction.to_f64())
+        w.end_object()
+        w.field_f64("progress", entry.progress().to_f64())
+        w.field_str("title", entry.title)
+        w.end_object()
+    }
+    w.end_array()
+    .Ok(pretty_json_array(w.finish()))
+}
+
+priv fn load_book_arg(arguments: std.json.Cursor) -> Result<books.book.Book, str> needs { Store } {
+    let .Some(id) = arg_str(arguments, "book_id") else {
+        return .Err("book_id is required.")
+    }
+    try {
+        .Ok(Store.book(books.book.BookId { value: id })?)
+    } catch {
+        StoreError { message, .. } => .Err("That book couldn't be read: $message")
+    }
+}
+
+priv fn tool_read_book(arguments: std.json.Cursor) -> Result<str, str> needs { Store } {
+    let book = match load_book_arg(arguments) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    let .Some(ch_raw) = obj_field_last_raw(arguments, "chapter") else {
+        let out = std.text.Builder.new()
+        out.push_str(book.title)
+        if book.author is .Some(a) {
+            out.push_str(" by ")
+            out.push_str(a)
+        }
+        out.push_str("\n\n")
+        let i: u64 = 0
+        while i < book.chapters.len() {
+            let label = chapter_title(book.chapters[i], i)
+            out.push_str("$i. $label\n")
+            i += 1
+        }
+        return .Ok(out.finish())
+    }
+    let .Some(at) = raw_strict_u64(ch_raw) else {
+        return .Err("chapter must be a whole number from 0.")
+    }
+    if at >= book.chapters.len() {
+        let n = book.chapters.len()
+        let last = if n > 0 { n - 1 } else { 0 }
+        return .Err("${book.title} has $n chapters, numbered 0 to $last.")
+    }
+    .Ok(book.chapters[at].text.clone())
+}
+
+priv fn tool_read_draft() -> Result<str, str> needs { Store } {
+    let draft = try {
+        Store.draft()?
+    } catch {
+        StoreError { message, .. } => return .Err("The draft couldn't be read ($message).")
+    }
+    if books.book.trim_unicode_ws(draft).is_empty() {
+        .Ok("The draft is empty.")
+    } else {
+        .Ok(draft)
+    }
+}
+
+priv fn tool_list_documents() -> Result<str, str> needs { Store, std.sys.Clock } {
+    let documents = try {
+        Store.documents()?
+    } catch {
+        StoreError { message, .. } => return .Err("The documents couldn't be read ($message).")
+    }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for d in documents {
+        // Alphabetical key order: changed, id, title
+        w.begin_object()
+        w.field_str("changed", format_local_rfc3339(d.changed))
+        w.field_str("id", d.id)
+        w.field_str("title", d.title)
+        w.end_object()
+    }
+    w.end_array()
+    .Ok(pretty_json_array(w.finish()))
+}
+
+priv fn tool_read_document(arguments: std.json.Cursor) -> Result<str, str> needs { Store } {
+    let .Some(id) = arg_str(arguments, "document_id") else {
+        return .Err("document_id is required.")
+    }
+    let text = try {
+        Store.document(id)?
+    } catch {
+        StoreError { message, .. } => return .Err("That document couldn't be read: $message")
+    }
+    if books.book.trim_unicode_ws(text).is_empty() {
+        .Ok("The document is empty.")
+    } else {
+        .Ok(text)
+    }
+}
+
+priv fn tool_list_highlights(arguments: std.json.Cursor) -> Result<str, str> needs { Store, std.sys.Clock } {
+    let entries = try {
+        Store.books()?
+    } catch {
+        StoreError { message, .. } => return .Err("The library couldn't be read ($message).")
+    }
+    let only = arg_str(arguments, "book_id")
+    if only is .Some(id) {
+        let found = for e in entries {
+            if e.id.value == id { break true }
+        } else {
+            false
+        }
+        if !found {
+            return .Err("No book in the library has the id $id.")
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for entry in entries {
+        if only is .Some(id) {
+            if entry.id.value != id { continue }
+        }
+        let hls = try {
+            Store.highlights(entry.id)?
+        } catch {
+            StoreError { message, .. } => return .Err("The highlights of ${entry.title} couldn't be read ($message).")
+        }
+        for h in hls {
+            // Alphabetical key order: book, book_id, chapter, end, made, start, words
+            w.begin_object()
+            w.field_str("book", entry.title)
+            w.field_str("book_id", entry.id.value)
+            w.field_u64("chapter", h.chapter)
+            w.field_u64("end", h.end)
+            w.field_str("made", format_local_rfc3339(timestamp_from_millis_safe(h.made)))
+            w.field_u64("start", h.start)
+            w.field_str("words", h.words)
+            w.end_object()
+        }
+    }
+    w.end_array()
+    .Ok(pretty_json_array(w.finish()))
+}
+
+priv fn tool_search_library(arguments: std.json.Cursor) -> Result<str, str> needs { Store } {
+    let query = arg_str(arguments, "query") ?? ""
+    if books.book.trim_unicode_ws(query).is_empty() {
+        return .Err("query must have some text in it.")
+    }
+    let limit = match obj_field_last_raw(arguments, "limit") {
+        .Some(r) => match raw_strict_u64(r) {
+            .Some(l) => if l < 1 { 1u64 } else if l > MAX_HITS { MAX_HITS } else { l }
+            .None => DEFAULT_HITS
+        }
+        .None => DEFAULT_HITS
+    }
+    let entries = try {
+        Store.books()?
+    } catch {
+        StoreError { message, .. } => return .Err("The library couldn't be read ($message).")
+    }
+    let only = arg_str(arguments, "book_id")
+    if only is .Some(id) {
+        let found = for e in entries {
+            if e.id.value == id { break true }
+        } else {
+            false
+        }
+        if !found {
+            return .Err("No book in the library has the id $id.")
+        }
+    }
+
+    let needle_folded = fold_unicode(query)
+    let w = std.json.Writer.new()
+    w.begin_array()
+    let hit_count: u64 = 0
+    for entry in entries {
+        if hit_count >= limit { break }
+        if only is .Some(id) {
+            if entry.id.value != id { continue }
+        }
+        let book = try {
+            Store.book(entry.id)?
+        } catch {
+            StoreError { message, .. } => return .Err("${entry.title} couldn't be read ($message).")
+        }
+        let ch_idx: u64 = 0
+        while ch_idx < book.chapters.len() && hit_count < limit {
+            let chapter = book.chapters[ch_idx]
+            let ch_title = chapter_title(chapter, ch_idx)
+            let text = chapter.text
+            let tlen = text.len()
+            let pos: u64 = 0
+            loop {
+                let next_sep = text.find_from("\n\n", pos) ?? tlen
+                let block = text[pos..next_sep].clone()
+                for r in find_folded(block, needle_folded) {
+                    // Alphabetical key order: book_id, chapter, chapter_title, passage, title
+                    w.begin_object()
+                    w.field_str("book_id", book.id.value)
+                    w.field_u64("chapter", ch_idx)
+                    w.field_str("chapter_title", ch_title)
+                    w.field_str("passage", passage(block, r.0, r.1))
+                    w.field_str("title", book.title)
+                    w.end_object()
+                    hit_count += 1
+                    if hit_count >= limit { break }
+                }
+                if hit_count >= limit || next_sep == tlen { break }
+                pos = next_sep + 2
+            }
+            ch_idx += 1
+        }
+    }
+    w.end_array()
+    if hit_count == 0 {
+        return .Ok("Nothing in the library matches \"$query\".")
+    }
+    .Ok(pretty_json_array(w.finish()))
+}
+
+/// Calls tool `name` with JSON `arguments`. Returns `.None` when there is no tool by that name.
+/// Returns `.Some(result_json)` where `result_json` is canonical compact JSON matching `serde_json`.
+pub fn call_tool(name: str, arguments: std.json.Cursor) -> Option<str> needs { Store, std.sys.Clock } {
+    let result = if name == "list_books" {
+        tool_list_books()
+    } else if name == "read_book" {
+        tool_read_book(arguments)
+    } else if name == "search_library" {
+        tool_search_library(arguments)
+    } else if name == "read_draft" {
+        tool_read_draft()
+    } else if name == "list_documents" {
+        tool_list_documents()
+    } else if name == "read_document" {
+        tool_read_document(arguments)
+    } else if name == "list_highlights" {
+        tool_list_highlights(arguments)
+    } else {
+        return .None
+    }
+    let w = std.json.Writer.new()
+    match result {
+        .Ok(text) => {
+            w.begin_object()
+            w.key("content")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("text", text)
+            w.field_str("type", "text")
+            w.end_object()
+            w.end_array()
+            w.end_object()
+        }
+        .Err(message) => {
+            w.begin_object()
+            w.key("content")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("text", message)
+            w.field_str("type", "text")
+            w.end_object()
+            w.end_array()
+            w.field_bool("isError", true)
+            w.end_object()
+        }
+    }
+    .Some(w.finish())
+}

@@ -1,11 +1,19 @@
 /// Persistent JSONL worker for end-to-end Rust-vs-Blood comparison of `prepare_article`,
-/// `prepare`, and `open` across articles (with local fake picture server), PDFs, and EPUBs.
+/// `finish_article`, `unfinished`, `share_icons`, `prepare`, and `open` across articles
+/// (with local fake picture server), PDFs, and EPUBs.
+///
+/// Two entry points share the exact same worker logic:
+/// - `compare_importing.main`: Apple build (uses `native.URLSession` and `pdftext.CG` / `importing.Pdf`).
+/// - `compare_importing.main_linux`: Linux build (plain loopback HTTP over `std.sys.Net`, no PDF parser).
 namespace compare_importing
 
 priv const HEX_UPPER: [u8; 16] = [
     '0', '1', '2', '3', '4', '5', '6', '7',
     '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
 ]
+
+priv const MAX_NET_RESPONSE_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+priv const READ_CHUNK_SIZE: u64 = 65536u64
 
 priv fn percent_encode(s: str) -> str {
     let out = std.text.Builder.new()
@@ -35,17 +43,46 @@ priv fn rewrite_to_local(req: host.Request, port: u64) -> host.Request {
     out
 }
 
-/// Routes validated public URLs from `importing.Images` / `sources.source_network_send` to a
-/// local loopback fake server via `native.URLSession`, never touching the external network.
-priv layer LocalFakeServerHttp(port: u64): host.Http needs { native.Apple, native.Session } {
+pub service LoopbackClient {
+    fn fetch(port: u64, req: host.Request) -> host.Response fails { host.HttpError }
+    fn open(port: u64, req: host.Request) -> host.Opened fails { host.HttpError }
+    fn response_headers(id: u64) -> Vec<host.Header>
+    fn read(id: u64) -> Vec<u8> fails { host.HttpError }
+    fn close(id: u64)
+}
+
+priv layer PortHttp(port: u64): host.Http needs { LoopbackClient } {
     fn send(req: host.Request) -> host.Response fails { host.HttpError } {
+        LoopbackClient.fetch(port, req)?
+    }
+
+    fn open(req: host.Request) -> host.Opened fails { host.HttpError } {
+        LoopbackClient.open(port, req)?
+    }
+
+    fn response_headers(id: u64) -> Vec<host.Header> {
+        LoopbackClient.response_headers(id)
+    }
+
+    fn read(id: u64) -> Vec<u8> fails { host.HttpError } {
+        LoopbackClient.read(id)?
+    }
+
+    fn close(id: u64) {
+        LoopbackClient.close(id)
+    }
+}
+
+/// Apple loopback transport via `native.URLSession` (unchanged Apple build).
+priv layer AppleLoopback: LoopbackClient needs { native.Apple, native.Session } {
+    fn fetch(port: u64, req: host.Request) -> host.Response fails { host.HttpError } {
         let local = rewrite_to_local(req, port)
         provide { host.Http = native.URLSession } {
             host.Http.send(local)?
         }
     }
 
-    fn open(req: host.Request) -> host.Opened fails { host.HttpError } {
+    fn open(port: u64, req: host.Request) -> host.Opened fails { host.HttpError } {
         let local = rewrite_to_local(req, port)
         provide { host.Http = native.URLSession } {
             host.Http.open(local)?
@@ -71,6 +108,184 @@ priv layer LocalFakeServerHttp(port: u64): host.Http needs { native.Apple, nativ
     }
 }
 
+// --- Plain local HTTP/1.1 layer over `std.sys.Net` for loopback picture server ---
+
+priv struct NetStream {
+    headers: Vec<host.Header>
+    body: Vec<u8>
+    offset: u64 = 0
+}
+
+pub struct NetHttpState {
+    next_id: u64 = 1
+    streams: Map<u64, NetStream> = Map.new<u64, NetStream>()
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4 { return .None }
+    let i: u64 = 0
+    while i + 3 < buf.len {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn net_fetch_local(port: u64, req: host.Request) -> host.Response needs { std.sys.Net } fails { host.HttpError } {
+    if port == 0 || port > 65535 {
+        fail host.HttpError.Failed { message: "invalid loopback port" }
+    }
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port: port.to_u16(),
+    }
+    let fd = try {
+        std.sys.Net.connect(addr, .None)?
+    } catch {
+        std.sys.IoError { .. } => fail host.HttpError.Offline
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let wire = "GET /fetch?url=${percent_encode(req.url)} HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+    try {
+        std.sys.Net.send(fd, std.bytes.of_str(wire).view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail host.HttpError.Failed { message: "loopback send failed" }
+    }
+
+    let raw = std.bytes.Bytes.new()
+    loop {
+        if raw.len() >= MAX_NET_RESPONSE_BYTES {
+            fail host.HttpError.Failed { message: "loopback response exceeded cap" }
+        }
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut raw, READ_CHUNK_SIZE)?
+        } catch {
+            std.sys.IoError { .. } => fail host.HttpError.Failed { message: "loopback recv failed" }
+        }
+        if n == 0 { break }
+    }
+
+    let raw_view = raw.view_of()
+    let .Some(split) = find_header_end(raw_view) else {
+        fail host.HttpError.Failed { message: "malformed loopback HTTP response" }
+    }
+    let head = std.text.from_utf8_lossy(raw_view[0..split])
+    let status: u16 = 0
+    let headers: Vec<host.Header> = []
+    let first = true
+    for raw_line in head.lines() {
+        let line = raw_line.trim()
+        if first {
+            first = false
+            let sp1 = line.find(" ") ?? fail host.HttpError.Failed { message: "bad status line" }
+            let rest = line[sp1 + 1..line.len()].trim()
+            let sp2 = rest.find(" ") ?? rest.len()
+            let code_s = rest[0..sp2].clone()
+            let code_u64 = try {
+                std.num.parse_u64(code_s)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail host.HttpError.Failed { message: "bad status code" }
+            }
+            if code_u64 > 65535 {
+                fail host.HttpError.Failed { message: "status code out of range" }
+            }
+            status = code_u64.to_u16()
+        } else if !line.is_empty() {
+            if try { line.find(":")? } catch { std.NotFound => line.len() } < line.len() {
+                let colon = line.find(":") ?? continue
+                let name = line[0..colon].trim().clone()
+                let value = line[colon + 1..line.len()].trim().clone()
+                headers.push(host.Header { name, value })
+            }
+        }
+    }
+    let body_start = split + 4
+    let body: Vec<u8> = Vec.with_capacity<u8>(raw_view.len - body_start)
+    let i = body_start
+    while i < raw_view.len {
+        body.push(raw_view[i])
+        i += 1
+    }
+    host.Response { status, headers, body, url: req.url.clone() }
+}
+
+pub layer NetLoopback(state: std.sync.Shared<std.sync.Mutex<NetHttpState>>): LoopbackClient needs { std.sys.Net } {
+    fn fetch(port: u64, req: host.Request) -> host.Response fails { host.HttpError } {
+        net_fetch_local(port, req)?
+    }
+
+    fn open(port: u64, req: host.Request) -> host.Opened fails { host.HttpError } {
+        let resp = net_fetch_local(port, req)?
+        let status = resp.status
+        let id = std.sync.Shared.with_mutex(state) { mut st =>
+            let assigned = st.next_id
+            st.next_id += 1
+            st.streams.insert(assigned, NetStream {
+                headers: resp.headers,
+                body: resp.body,
+                offset: 0,
+            })
+            assigned
+        }
+        host.Opened { id, status }
+    }
+
+    fn response_headers(id: u64) -> Vec<host.Header> {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            match st.streams.lookup(id) {
+                .Some(s) => s.headers.clone()
+                .None => []
+            }
+        }
+    }
+
+    fn read(id: u64) -> Vec<u8> fails { host.HttpError } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            match st.streams.remove(id) {
+                .Some(stream) => {
+                    let total = stream.body.len()
+                    if stream.offset >= total {
+                        st.streams.insert(id, move stream)
+                        return []
+                    }
+                    let end = if stream.offset + READ_CHUNK_SIZE < total {
+                        stream.offset + READ_CHUNK_SIZE
+                    } else {
+                        total
+                    }
+                    let chunk: Vec<u8> = Vec.with_capacity<u8>(end - stream.offset)
+                    let i = stream.offset
+                    while i < end {
+                        chunk.push(stream.body[i])
+                        i += 1
+                    }
+                    stream.offset = end
+                    st.streams.insert(id, move stream)
+                    chunk
+                }
+                .None => []
+            }
+        }
+    }
+
+    fn close(id: u64) {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let _ = st.streams.remove(id)
+        }
+    }
+}
+
+pub layer NoPdfParser: books.import.PdfParser {
+    fn parse(_bytes: [u8]) -> books.import.PdfParsed fails { books.import.PdfError } {
+        fail books.import.PdfError.Unreadable { why: "PDF parsing requires macOS CoreGraphics" }
+    }
+}
+
+// --- JSON response helpers ---
+
 priv fn err_json(msg: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -80,7 +295,29 @@ priv fn err_json(msg: str) -> str {
     w.finish()
 }
 
-priv fn handle_article(dir: str, url: str, html_path: str, port: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, native.Apple, native.Session } {
+priv fn entry_ok_json(entry: books.library.Entry) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("id", entry.id.value)
+    w.field_str("title", entry.title)
+    w.field_u64("words", entry.words)
+    w.field_u64("chapters", entry.chapters)
+    match entry.picture {
+        .Some(p) => w.field_str("picture", p)
+        .None => w.field_null("picture")
+    }
+    match entry.icon {
+        .Some(ic) => w.field_str("icon", ic)
+        .None => w.field_null("icon")
+    }
+    w.end_object()
+    w.finish()
+}
+
+// --- Operation handlers ---
+
+priv fn handle_article(dir: str, url: str, html_path: str, port: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, LoopbackClient } {
     let raw_bytes = try {
         std.sys.Fs.read(html_path)?
     } catch {
@@ -89,7 +326,7 @@ priv fn handle_article(dir: str, url: str, html_path: str, port: u64) -> str nee
     let html_str = std.text.from_utf8_lossy(raw_bytes.view_of())
 
     if port > 0 {
-        provide { host.Http = LocalFakeServerHttp(port), importing.Images, importing.Article } {
+        provide { host.Http = PortHttp(port), importing.Images, importing.Article } {
             run_prepare_article(dir, url, html_str)
         }
     } else {
@@ -126,6 +363,189 @@ priv fn run_prepare_article(
         books.import.ImportError.Scanned => Result<books.library.Entry, str>.Err(books.import.ImportError.Scanned.display())
     }
     match res {
+        .Ok(entry) => entry_ok_json(entry)
+        .Err(msg) => err_json(msg)
+    }
+}
+
+priv fn handle_finish(dir: str, id_str: str, html_path: Option<str>, port: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, LoopbackClient } {
+    let html_str = match html_path {
+        .Some(p) if !p.is_empty() => {
+            let raw_bytes = try {
+                std.sys.Fs.read(p)?
+            } catch {
+                std.sys.IoError { .. } => return err_json("could not read html file")
+            }
+            std.text.from_utf8_lossy(raw_bytes.view_of())
+        }
+        _ => ""
+    }
+    let id = books.book.BookId { value: id_str.clone() }
+    if port > 0 {
+        provide { host.Http = PortHttp(port), importing.Images, importing.Article } {
+            run_finish_article(dir, id, html_str)
+        }
+    } else {
+        provide { books.import.NoImages, importing.Article } {
+            run_finish_article(dir, id, html_str)
+        }
+    }
+}
+
+priv fn run_finish_article(
+    dir: str,
+    id: books.book.BookId,
+    html_str: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, books.import.ArticleParser, books.import.ImageFetcher } {
+    let res: Result<books.library.Entry, str> = try {
+        let lib = try {
+            books.library.Library.open(dir)?
+        } catch {
+            std.sys.IoError { .. } => fail books.import.ImportError.Unreadable { why: "library open failed" }
+        }
+        let prep = books.library.finish_article(dir, id, html_str)?
+        let entry = try {
+            lib.add(prep)?
+        } catch {
+            std.sys.IoError { .. } => fail books.import.ImportError.Unreadable { why: "library add failed" }
+        }
+        Result<books.library.Entry, str>.Ok(entry)
+    } catch {
+        books.import.ImportError.Unsupported { name } => Result<books.library.Entry, str>.Err(books.import.ImportError.Unsupported { name }.display())
+        books.import.ImportError.Unreadable { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.Unreadable { why }.display())
+        books.import.ImportError.BadEpub { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.BadEpub { why }.display())
+        books.import.ImportError.BadPdf { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.BadPdf { why }.display())
+        books.import.ImportError.BadArticle { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.BadArticle { why }.display())
+        books.import.ImportError.Scanned => Result<books.library.Entry, str>.Err(books.import.ImportError.Scanned.display())
+    }
+    match res {
+        .Ok(entry) => entry_ok_json(entry)
+        .Err(msg) => err_json(msg)
+    }
+}
+
+priv fn handle_unfinished(dir: str) -> str needs { std.sys.Fs } {
+    let lib = try {
+        books.library.Library.open(dir)?
+    } catch {
+        std.sys.IoError { .. } => return err_json("library open failed")
+    }
+    let items = lib.unfinished()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.key("items")
+    w.begin_array()
+    for item in items {
+        w.begin_object()
+        w.field_str("id", item.0.value)
+        w.field_str("url", item.1)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn handle_share_icons(dir: str) -> str needs { std.sys.Fs } {
+    let lib = try {
+        books.library.Library.open(dir)?
+    } catch {
+        std.sys.IoError { .. } => return err_json("library open failed")
+    }
+    let shared = try {
+        lib.share_icons()?
+    } catch {
+        std.sys.IoError { .. } => return err_json("share_icons failed")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("shared", shared)
+    w.end_object()
+    w.finish()
+}
+
+priv fn handle_set_state(cur: std.json.Cursor, dir: str, id_str: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let lib = try {
+        books.library.Library.open(dir)?
+    } catch {
+        std.sys.IoError { .. } => return err_json("library open failed")
+    }
+    let id = books.book.BookId { value: id_str.clone() }
+    let has_pos = try {
+        let p = cur.field("position")?
+        let ch = p.field("chapter")?.as_u64()?
+        let fr = p.field("fraction")?.as_f64()?
+        try {
+            lib.set_position(id, books.book.Position { chapter: ch, fraction: fr.to_f32() })?
+        } catch {
+            std.sys.IoError { .. } => return err_json("set_position failed")
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    let _ = has_pos
+    let has_arch = try {
+        let arch = cur.field("archived")?.as_bool()?
+        try {
+            lib.set_archived(id, arch)?
+        } catch {
+            std.sys.IoError { .. } => return err_json("set_archived failed")
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    let _ = has_arch
+    let has_hl = try {
+        let arr = cur.field("highlights")?
+        let hls: Vec<books.highlights.Highlight> = []
+        while arr.next_elem()? is .Some(elem) {
+            let chapter = elem.field("chapter")?.as_u64()?
+            let start = elem.field("start")?.as_u64()?
+            let end = elem.field("end")?.as_u64()?
+            let words = elem.field("words")?.as_str()?
+            let made = elem.field("made")?.as_u64()?
+            hls.push(books.highlights.Highlight { chapter, start, end, words, made })
+        }
+        try {
+            lib.set_highlights(id, hls.view_of())?
+        } catch {
+            std.sys.IoError { .. } => return err_json("set_highlights failed")
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    let _ = has_hl
+    "{\"ok\":true}"
+}
+
+priv fn handle_prepare(dir: str, file_path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, books.import.PdfParser } {
+    let res: Result<books.library.Entry, str> = try {
+        let lib = try {
+            books.library.Library.open(dir)?
+        } catch {
+            std.sys.IoError { .. } => fail books.import.ImportError.Unreadable { why: "library open failed" }
+        }
+        let prep = books.library.prepare(dir, file_path)?
+        let entry = try {
+            lib.add(prep)?
+        } catch {
+            std.sys.IoError { .. } => fail books.import.ImportError.Unreadable { why: "library add failed" }
+        }
+        Result<books.library.Entry, str>.Ok(entry)
+    } catch {
+        books.import.ImportError.Unsupported { name } => Result<books.library.Entry, str>.Err(books.import.ImportError.Unsupported { name }.display())
+        books.import.ImportError.Unreadable { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.Unreadable { why }.display())
+        books.import.ImportError.BadEpub { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.BadEpub { why }.display())
+        books.import.ImportError.BadPdf { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.BadPdf { why }.display())
+        books.import.ImportError.BadArticle { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.BadArticle { why }.display())
+        books.import.ImportError.Scanned => Result<books.library.Entry, str>.Err(books.import.ImportError.Scanned.display())
+    }
+    match res {
         .Ok(entry) => {
             let w = std.json.Writer.new()
             w.begin_object()
@@ -134,14 +554,6 @@ priv fn run_prepare_article(
             w.field_str("title", entry.title)
             w.field_u64("words", entry.words)
             w.field_u64("chapters", entry.chapters)
-            match entry.picture {
-                .Some(p) => w.field_str("picture", p)
-                .None => w.field_null("picture")
-            }
-            match entry.icon {
-                .Some(ic) => w.field_str("icon", ic)
-                .None => w.field_null("icon")
-            }
             w.end_object()
             w.finish()
         }
@@ -149,80 +561,95 @@ priv fn run_prepare_article(
     }
 }
 
-priv fn handle_prepare(dir: str, file_path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, pdftext.CG } {
-    provide { importing.Pdf } {
-        let res: Result<books.library.Entry, str> = try {
-            let lib = try {
-                books.library.Library.open(dir)?
-            } catch {
-                std.sys.IoError { .. } => fail books.import.ImportError.Unreadable { why: "library open failed" }
+priv fn handle_open(dir: str, id_str: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, books.import.PdfParser } {
+    let id = books.book.BookId { value: id_str.clone() }
+    let res: Result<(books.book.Book, bool), str> = try {
+        let (book, upgraded) = books.library.open(dir, id)?
+        let did_upgrade = match upgraded {
+            .Some(prep) => {
+                let lib = books.library.Library.open(dir)?
+                let _ = lib.add(prep)?
+                true
             }
-            let prep = books.library.prepare(dir, file_path)?
-            let entry = try {
-                lib.add(prep)?
-            } catch {
-                std.sys.IoError { .. } => fail books.import.ImportError.Unreadable { why: "library add failed" }
-            }
-            Result<books.library.Entry, str>.Ok(entry)
-        } catch {
-            books.import.ImportError.Unsupported { name } => Result<books.library.Entry, str>.Err(books.import.ImportError.Unsupported { name }.display())
-            books.import.ImportError.Unreadable { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.Unreadable { why }.display())
-            books.import.ImportError.BadEpub { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.BadEpub { why }.display())
-            books.import.ImportError.BadPdf { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.BadPdf { why }.display())
-            books.import.ImportError.BadArticle { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.BadArticle { why }.display())
-            books.import.ImportError.Scanned => Result<books.library.Entry, str>.Err(books.import.ImportError.Scanned.display())
+            .None => false
         }
-        match res {
-            .Ok(entry) => {
-                let w = std.json.Writer.new()
-                w.begin_object()
-                w.field_bool("ok", true)
-                w.field_str("id", entry.id.value)
-                w.field_str("title", entry.title)
-                w.field_u64("words", entry.words)
-                w.field_u64("chapters", entry.chapters)
-                w.end_object()
-                w.finish()
-            }
-            .Err(msg) => err_json(msg)
+        Result<(books.book.Book, bool), str>.Ok((book, did_upgrade))
+    } catch {
+        std.sys.IoError { .. } => Result<(books.book.Book, bool), str>.Err("open io error")
+    }
+    match res {
+        .Ok((book, did_upgrade)) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_bool("upgraded", did_upgrade)
+            w.field_u64("parser", book.parser.to_u64())
+            w.field_u64("chapters", book.chapters.len())
+            w.end_object()
+            w.finish()
         }
+        .Err(msg) => err_json(msg)
     }
 }
 
-priv fn handle_open(dir: str, id_str: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, pdftext.CG } {
-    provide { importing.Pdf } {
-        let id = books.book.BookId { value: id_str.clone() }
-        let res: Result<(books.book.Book, bool), str> = try {
-            let (book, upgraded) = books.library.open(dir, id)?
-            let did_upgrade = match upgraded {
-                .Some(prep) => {
-                    let lib = books.library.Library.open(dir)?
-                    let _ = lib.add(prep)?
-                    true
-                }
-                .None => false
-            }
-            Result<(books.book.Book, bool), str>.Ok((book, did_upgrade))
-        } catch {
-            std.sys.IoError { .. } => Result<(books.book.Book, bool), str>.Err("open io error")
+priv fn handle_moved_check(cur: std.json.Cursor) -> str needs { std.sys.Fs } {
+    let old_path = try { cur.field("old_book_path")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing old_book_path") }
+    let new_path = try { cur.field("new_book_path")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing new_book_path") }
+    let old_bytes = try { std.sys.Fs.read(old_path)? } catch { std.sys.IoError { .. } => return err_json("read old_book failed") }
+    let new_bytes = try { std.sys.Fs.read(new_path)? } catch { std.sys.IoError { .. } => return err_json("read new_book failed") }
+    let old_book = try { books.book.Book.from_json_bytes(old_bytes.view_of())? } catch { std.json.Bad { .. } => return err_json("parse old_book failed") }
+    let new_book = try { books.book.Book.from_json_bytes(new_bytes.view_of())? } catch { std.json.Bad { .. } => return err_json("parse new_book failed") }
+    let moved = books.book.Moved.all(old_book, new_book)
+
+    let positions: Vec<books.book.Position> = []
+    let pos_ok = try {
+        let arr = cur.field("positions")?
+        while arr.next_elem()? is .Some(elem) {
+            let ch = elem.field("chapter")?.as_u64()?
+            let bits = elem.field("fraction_bits")?.as_u64()?
+            let frac = std.f32.from_bits(bits.to_u32())
+            positions.push(books.book.Position { chapter: ch, fraction: frac })
         }
-        match res {
-            .Ok((book, did_upgrade)) => {
-                let w = std.json.Writer.new()
-                w.begin_object()
-                w.field_bool("ok", true)
-                w.field_bool("upgraded", did_upgrade)
-                w.field_u64("parser", book.parser.to_u64())
-                w.field_u64("chapters", book.chapters.len())
-                w.end_object()
-                w.finish()
-            }
-            .Err(msg) => err_json(msg)
-        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
     }
+    let _ = pos_ok
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.key("moved")
+    w.begin_array()
+    for m in moved {
+        w.begin_object()
+        w.field_u64("chapter", m.chapter)
+        w.field_u64("from_bits", std.f32.to_bits(m.from).to_u64())
+        w.field_u64("to_bits", std.f32.to_bits(m.to).to_u64())
+        w.end_object()
+    }
+    w.end_array()
+    w.key("carried")
+    w.begin_array()
+    for p in positions {
+        let after = p.after(moved.view_of())
+        let back = after.before(moved.view_of())
+        let before_direct = p.before(moved.view_of())
+        w.begin_object()
+        w.field_u64("after_ch", after.chapter)
+        w.field_u64("after_bits", std.f32.to_bits(after.fraction).to_u64())
+        w.field_u64("back_ch", back.chapter)
+        w.field_u64("back_bits", std.f32.to_bits(back.fraction).to_u64())
+        w.field_u64("before_ch", before_direct.chapter)
+        w.field_u64("before_bits", std.f32.to_bits(before_direct.fraction).to_u64())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
 }
 
-priv fn handle_line(line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, pdftext.CG, native.Apple, native.Session } {
+priv fn handle_line(line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, books.import.PdfParser, LoopbackClient } {
     let cur = std.json.Cursor.new(line)
     let op = try { cur.field("op")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing op") }
     if op == "ping" {
@@ -235,6 +662,26 @@ priv fn handle_line(line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys
         let port = try { cur.field("picture_port")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
         return handle_article(dir, url, html_path, port)
     }
+    if op == "finish" {
+        let dir = try { cur.field("dir")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing dir") }
+        let id = try { cur.field("id")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing id") }
+        let html_path: Option<str> = try { .Some(cur.field("html_path")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+        let port = try { cur.field("picture_port")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+        return handle_finish(dir, id, html_path, port)
+    }
+    if op == "unfinished" {
+        let dir = try { cur.field("dir")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing dir") }
+        return handle_unfinished(dir)
+    }
+    if op == "share_icons" {
+        let dir = try { cur.field("dir")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing dir") }
+        return handle_share_icons(dir)
+    }
+    if op == "set_state" {
+        let dir = try { cur.field("dir")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing dir") }
+        let id = try { cur.field("id")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing id") }
+        return handle_set_state(cur, dir, id)
+    }
     if op == "prepare" {
         let dir = try { cur.field("dir")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing dir") }
         let file_path = try { cur.field("file_path")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing file_path") }
@@ -245,72 +692,80 @@ priv fn handle_line(line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys
         let id = try { cur.field("id")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing id") }
         return handle_open(dir, id)
     }
+    if op == "moved_check" {
+        return handle_moved_check(cur)
+    }
     err_json("unknown op: $op")
 }
 
-pub fn main() {
-    provide { std.sys.Host, host.PureHash, pdftext.CG, native.Apple, native.Session } {
-        let buf = std.bytes.Bytes.new()
-        let pos: u64 = 0
-        loop {
-            let n = try {
-                std.sys.Stdio.read_in(mut buf)?
-            } catch {
-                std.sys.IoError { .. } => break
-            }
-            if n == 0 {
-                if pos < buf.len() {
-                    let rem = std.text.from_utf8_lossy(buf.view_of()[pos..buf.len()]).trim()
-                    if !rem.is_empty() {
-                        let reply = handle_line(rem)
-                        let out = "$reply\n"
-                        try {
-                            std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
-                        } catch {
-                            std.sys.IoError { .. } => std.sys.Stdio.eprintln("compare_importing: write_out failed")
-                        }
+pub fn run_worker() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, books.import.PdfParser, LoopbackClient } {
+    let buf = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    loop {
+        let n = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0 {
+            if pos < buf.len() {
+                let rem = std.text.from_utf8_lossy(buf.view_of()[pos..buf.len()]).trim()
+                if !rem.is_empty() {
+                    let reply = handle_line(rem)
+                    let out = "$reply\n"
+                    try {
+                        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+                    } catch {
+                        std.sys.IoError { .. } => std.sys.Stdio.eprintln("compare_importing: write_out failed")
                     }
                 }
-                break
             }
-            while pos < buf.len() {
-                let nl = buf.len()
-                let i = pos
-                while i < buf.len() {
-                    if buf.view_of()[i] == '\n' {
-                        nl = i
-                        break
-                    }
-                    i += 1
-                }
-                if nl == buf.len() {
+            break
+        }
+        while pos < buf.len() {
+            let nl = buf.len()
+            let i = pos
+            while i < buf.len() {
+                if buf.view_of()[i] == '\n' {
+                    nl = i
                     break
                 }
-                let line = std.text.from_utf8_lossy(buf.view_of()[pos..nl]).trim()
-                pos = nl + 1
-                if !line.is_empty() {
-                    let reply = handle_line(line)
-                    let out = "$reply\n"
-                    let wrote = try {
-                        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false
-                    }
-                    if !wrote { return }
-                }
+                i += 1
             }
-            if pos > 0 {
-                if pos == buf.len() {
-                    buf.clear()
-                    pos = 0
-                } else if pos >= 65536 {
-                    let tail = std.bytes.Bytes.new()
-                    tail.push_bytes(buf.view_of()[pos..buf.len()])
-                    buf = move tail
-                    pos = 0
+            if nl == buf.len() {
+                break
+            }
+            let line = std.text.from_utf8_lossy(buf.view_of()[pos..nl]).trim()
+            pos = nl + 1
+            if !line.is_empty() {
+                let reply = handle_line(line)
+                let out = "$reply\n"
+                let wrote = try {
+                    std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
                 }
+                if !wrote { return }
             }
         }
+        if pos > 0 {
+            if pos == buf.len() {
+                buf.clear()
+                pos = 0
+            } else if pos >= 65536 {
+                let tail = std.bytes.Bytes.new()
+                tail.push_bytes(buf.view_of()[pos..buf.len()])
+                buf = move tail
+                pos = 0
+            }
+        }
+    }
+}
+
+/// Apple entry point: uses `native.URLSession` and `pdftext.CG` / `importing.Pdf`.
+pub fn main() {
+    provide { std.sys.Host, host.PureHash, pdftext.CG, native.Apple, native.Session, importing.Pdf, AppleLoopback } {
+        run_worker()
     }
 }

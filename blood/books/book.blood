@@ -5,7 +5,7 @@ namespace books.book
 /// Which parser wrote a stored book. A book written by an older one is parsed again from its
 /// original file, kept in `originals/`, when there is one. Bump it when a parse would come out
 /// meaningfully different.
-pub const PARSER: u32 = 1u32
+pub const PARSER: u32 = 2u32
 
 /// A book's identity: a hex digest of the imported file's bytes, so importing the same file
 /// twice finds the existing book.
@@ -78,6 +78,13 @@ pub struct Book {
     pub source: Option<Source> = .None
 }
 
+/// Whether `PARSER` would read the book as it is stored. Only EPUBs read differently since 1,
+/// so a PDF from then isn't parsed again.
+pub fn Book.is_current(b: Book) -> bool {
+    let needed = if b.format == Format.Epub { PARSER } else { 1u32 }
+    b.parser >= needed
+}
+
 /// One chapter. A place in it is a byte offset into `text`, on a char boundary.
 @derive(Eq, Show)
 pub struct Chapter {
@@ -95,6 +102,157 @@ pub struct Chapter {
 pub struct Position {
     pub chapter: u64 = 0
     pub fraction: f32 = 0.0f32
+}
+
+/// Where a chapter of an older parse is in the parse that replaced it.
+@derive(Copy, Eq, Show)
+pub struct Moved {
+    pub chapter: u64
+    /// How far through that chapter it starts and ends, in `0.0..=1.0`.
+    pub from: f32
+    pub to: f32
+}
+
+/// About what shows on the page: the Markdown without its marks or its links' addresses.
+pub fn Chapter.shown(c: Chapter) -> str {
+    let out = std.text.Builder.new()
+    let text = c.text
+    let n = text.len()
+    let pos: u64 = 0
+    let first = true
+    loop {
+        let next_link = text.find_from("](", pos) ?? n
+        let seg_start = if first {
+            pos
+        } else {
+            let close = text.find_from(")", pos) ?? n
+            if close < next_link {
+                close + 1
+            } else {
+                next_link
+            }
+        }
+        first = false
+        if seg_start < next_link {
+            let seg = text[seg_start..next_link].clone()
+            for ch in seg.chars() {
+                if ch != 92u32 && ch != 91u32 && ch != 42u32 {
+                    out.push_scalar(ch)
+                }
+            }
+        }
+        if next_link == n { break }
+        pos = next_link + 2
+    }
+    out.finish()
+}
+
+priv fn floor_char_boundary(s: str, idx: u64) -> u64 {
+    let n = s.len()
+    if idx >= n { return n }
+    let i = idx
+    while i > 0 && (s.byte(i) & 0xC0u8) == 0x80u8 {
+        i -= 1
+    }
+    i
+}
+
+priv fn lead_prefix(s: str, max_chars: u64) -> str {
+    let n = s.len()
+    let pos: u64 = 0
+    let count: u64 = 0
+    while pos < n && count < max_chars {
+        let d = std.text.decode_char(s, pos)
+        pos += d.len
+        count += 1
+    }
+    s[0..pos].clone()
+}
+
+priv fn partition_starts(starts: [u64], value: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = starts.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= value {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Where each chapter of `old` is in `new`, by its words: a parse only ever adds some.
+pub fn Moved.all(old: Book, new: Book) -> Vec<Moved> {
+    let text_b = std.text.Builder.new()
+    let starts: Vec<u64> = Vec.with_capacity<u64>(new.chapters.len())
+    for ch in new.chapters {
+        let s = ch.shown()
+        starts.push(text_b.len())
+        text_b.push_str(s)
+    }
+    let text = text_b.finish()
+    let text_len = text.len()
+    let after: u64 = 0
+    let out: Vec<Moved> = Vec.with_capacity<Moved>(old.chapters.len())
+    for ch in old.chapters {
+        let s = ch.shown()
+        let lead = lead_prefix(s, 64u64)
+        let from = text.find_from(lead, after) ?? after
+        after = floor_char_boundary(text, from + s.len())
+        let pp = partition_starts(starts.view_of(), from)
+        let chapter = if pp > 0 { pp - 1 } else { 0u64 }
+        let start = if chapter < starts.len() { starts[chapter] } else { 0u64 }
+        let next_start = if chapter + 1 < starts.len() { starts[chapter + 1] } else { text_len }
+        let len_u64 = if next_start > start { next_start - start } else { 1u64 }
+        let length = len_u64.to_f32()
+        let raw_from = (from - start).to_f32() / length
+        let raw_to = (after - start).to_f32() / length
+        let f_from = if raw_from < 1.0f32 { raw_from } else { 1.0f32 }
+        let f_to = if raw_to < 1.0f32 { raw_to } else { 1.0f32 }
+        out.push(Moved { chapter, from: f_from, to: f_to })
+    }
+    out
+}
+
+/// The place in the parse the chapters were `moved` to.
+pub fn Position.after(p: Position, moved: [Moved]) -> Position {
+    if p.chapter < moved.len {
+        let m = moved[p.chapter]
+        Position { chapter: m.chapter, fraction: m.from + p.fraction * (m.to - m.from) }
+    } else {
+        p
+    }
+}
+
+/// The place in the parse the chapters were `moved` from: `Position.after` the other way.
+pub fn Position.before(p: Position, moved: [Moved]) -> Position {
+    let lo: u64 = 0
+    let hi = moved.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let m = moved[mid]
+        let le = m.chapter < p.chapter || (m.chapter == p.chapter && m.from <= p.fraction)
+        if le {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        return Position {}
+    }
+    let chapter = lo - 1
+    let m = moved[chapter]
+    let whole = m.chapter < p.chapter || m.to <= m.from
+    let fraction = if whole {
+        1.0f32
+    } else {
+        let raw = (p.fraction - m.from) / (m.to - m.from)
+        if raw < 1.0f32 { raw } else { 1.0f32 }
+    }
+    Position { chapter, fraction }
 }
 
 /// The short words a title keeps in lower case after its first word.
@@ -360,42 +518,36 @@ pub fn Chapter.label(c: Chapter, index: u64) -> str {
     title
 }
 
-/// The same place in a book whose chapters are now `new`, after they were `old`: the chapter
-/// with the same title, counting repeats in order, else the same index.
-pub fn Position.carried(p: Position, old: [Option<str>], new: [Option<str>]) -> Position {
-    let max_ch: u64 = if new.len > 0 { new.len - 1 } else { 0 }
-    let clamped = if p.chapter < max_ch { p.chapter } else { max_ch }
-    if p.chapter >= old.len {
-        return Position { chapter: clamped, fraction: p.fraction }
-    }
-    let .Some(title) = old[p.chapter] else {
-        return Position { chapter: clamped, fraction: p.fraction }
-    }
-    let nth: u64 = 0
-    let i: u64 = 0
-    while i < p.chapter {
-        if old[i] is .Some(t) {
-            if t == title { nth += 1 }
-        }
-        i += 1
-    }
-    let seen: u64 = 0
-    let j: u64 = 0
-    while j < new.len {
-        if new[j] is .Some(t) {
-            if t == title {
-                if seen == nth {
-                    return Position { chapter: j, fraction: p.fraction }
-                }
-                seen += 1
-            }
-        }
-        j += 1
-    }
-    Position { chapter: clamped, fraction: p.fraction }
+// --- Serde-compatible JSON encoding and decoding ---
+
+pub fn write_moved_json(m: Moved, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("chapter", m.chapter)
+    w.field_f32("from", m.from)
+    w.field_f32("to", m.to)
+    w.end_object()
 }
 
-// --- Serde-compatible JSON encoding and decoding ---
+pub fn read_moved_json(c: std.json.Cursor) -> Moved fails { std.json.Bad } {
+    let cur = c
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "Moved") }
+    let chapter: Option<u64> = .None
+    let from: Option<f32> = .None
+    let to: Option<f32> = .None
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("chapter") {
+            chapter = .Some(f.value.as_u64()?)
+        } else if f.key_eq("from") {
+            from = .Some(f.value.as_f64()?.to_f32())
+        } else if f.key_eq("to") {
+            to = .Some(f.value.as_f64()?.to_f32())
+        }
+    }
+    let .Some(ch) = chapter else { fail json_bad(c.offset(), "chapter") }
+    let .Some(fr) = from else { fail json_bad(c.offset(), "from") }
+    let .Some(t) = to else { fail json_bad(c.offset(), "to") }
+    Moved { chapter: ch, from: fr, to: t }
+}
 
 pub fn write_source_json(s: Source, mut w: std.json.Writer) {
     w.begin_object()
