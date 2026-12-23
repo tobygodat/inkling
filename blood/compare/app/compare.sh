@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 export INKLING_SNAPSHOTS=YES INKLING_FAKE_AI=1 INKLING_DATA_DIR="$(mktemp -d)"
 dir=$INKLING_DATA_DIR
+trap 'rm -rf "$dir"' EXIT
 export INKLING_DEMO="$dir/resources"
 mkdir "$INKLING_DEMO"
 cp ../apple/Demo/{demo.json,*.html,pictures/*} "$INKLING_DEMO/"

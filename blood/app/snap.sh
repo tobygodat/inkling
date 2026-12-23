@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 temp=$(mktemp -d)
 echo "$temp"
 collect() {
-  if [[ -n ${id:-} ]]; then xcrun simctl delete "$id" || true; fi
+  if [[ -n ${id:-} && -z ${INKLING_PROOF_DEVICE:-} ]]; then xcrun simctl delete "$id" || true; fi
   if [[ -n ${OUT:-} ]]; then
     local dest="$OUT/${1:-mac}" file
     mkdir -p "$dest"
@@ -58,8 +58,11 @@ iphone)
   if [[ -z ${INKLING_RUNTIME:-} ]]; then
     INKLING_RUNTIME=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; print(max((r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and ".iOS-" in r["identifier"]),key=lambda r:tuple(map(int,r["version"].split("."))))["identifier"])')
   fi
-  id=$(xcrun simctl create "Inkling-proof-${temp##*/}" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$INKLING_RUNTIME")
-  xcrun simctl boot "$id"
+  id=${INKLING_PROOF_DEVICE:-}
+  if [[ -z $id ]]; then
+    id=$(xcrun simctl create "Inkling-proof-${temp##*/}" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$INKLING_RUNTIME")
+    xcrun simctl boot "$id"
+  fi
   timeout 480 xcrun simctl bootstatus "$id"
   xcrun simctl status_bar "$id" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
   for domain in com.apple.Preferences com.apple.keyboard.preferences; do
@@ -73,7 +76,7 @@ iphone)
     app="$products/Debug-iphonesimulator/Inkling.app"
     mv "$app" "$temp/blood.app"
     ditto "$INKLING_SWIFT_APP" "$app"
-    TEST_RUNNER_INKLING_SNAP_DATA="$temp/swift" timeout 180 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/swift.xcresult" -only-testing:Journeys/ShellPictures -only-testing:Journeys/PhoneSnapshots/testSlideAlongAndNarrowTheInbox || echo 'Swift reference journey failed' >&2
+    TEST_RUNNER_INKLING_SNAP_DATA="$temp/swift" timeout 360 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/swift.xcresult" -only-testing:Journeys/ShellPictures -only-testing:Journeys/PhoneSnapshots/testSlideAlongAndNarrowTheInbox || echo 'Swift reference journey failed' >&2
     xcrun xcresulttool export attachments --path "$temp/swift.xcresult" --output-path "$temp/reference"
     xcrun simctl uninstall "$id" "$INKLING_BUNDLE_ID"
     mv "$app" "$temp/swift.app"

@@ -7,6 +7,12 @@ export INKLING_SNAPSHOTS=YES INKLING_FAKE_AI=1 INKLING_DATA_DIR="$(mktemp -d)"
 export INKLING_CORE_TARGETS="aarch64-apple-darwin aarch64-apple-ios-sim"
 export PROFILE=ci
 timeout 180 rustup toolchain install
+# First boot migrates the runtime. Overlap it with the reference build.
+export INKLING_RUNTIME=${INKLING_RUNTIME:-com.apple.CoreSimulator.SimRuntime.iOS-26-2}
+id=$(xcrun simctl create "Inkling-${GITHUB_RUN_ID}" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$INKLING_RUNTIME")
+trap 'xcrun simctl delete "$id"' EXIT
+export INKLING_PROOF_DEVICE="$id"
+timeout 120 xcrun simctl boot "$id"
 timeout 780 apple/core.sh
 timeout 300 books/fetch-fixtures.sh
 status=0
