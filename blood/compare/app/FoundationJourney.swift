@@ -12,7 +12,7 @@ final class FoundationJourney: XCTestCase {
         capture("inbox")
         walking.tap()
         sleep(1)
-        capture("opened")
+
         let back = app.buttons["BackButton"]
         XCTAssertTrue(back.waitForExistence(timeout: 5))
         sleep(1)
@@ -24,13 +24,25 @@ final class FoundationJourney: XCTestCase {
         back.tap()
         XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
         app.terminate()
+        app.launchEnvironment["INKLING_PAGE_PACE"] = "0.12"
+        app.launch()
+        XCTAssertTrue(walking.waitForExistence(timeout: 10))
+        walking.tap()
+        let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        sleep(1)
+        capture("in-flight")
+        system.coordinate(withNormalizedOffset: .init(dx: 0.20, dy: 0.3)).press(forDuration: 0.05, thenDragTo: system.coordinate(withNormalizedOffset: .init(dx: 0.94, dy: 0.3)), withVelocity: 500, thenHoldForDuration: 0.4)
+        XCTAssertTrue(back.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(walking.isHittable)
+        app.terminate()
+        app.launchEnvironment["INKLING_PAGE_PACE"] = "1"
         app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
         app.launch()
         XCTAssertTrue(walking.waitForExistence(timeout: 10))
         capture("largest")
         walking.tap()
         sleep(1)
-        capture("opened")
+
         XCTAssertTrue(back.waitForExistence(timeout: 5))
         sleep(1)
         capture("largest-detail")

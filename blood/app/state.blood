@@ -29,7 +29,7 @@ test "grab opening, reverse, cancel, fling" {
     assert finish(0.9, 900.0, 390.0, true) == 0.0
 }
 
-pub fn travel(root: native.Obj) needs { native.Apple } {
+pub fn travel(root: native.Obj) needs { Library, native.Apple } {
     let db = store(root)
     let t = value(db, "page")
     let compact = value(db, "compact") == 1.0
@@ -42,30 +42,45 @@ pub fn travel(root: native.Obj) needs { native.Apple } {
     hidden(list, compact && t == 1.0)
     hidden(detail, t == 0.0)
     hidden(title_view, t == 0.0)
-    alpha(detail, t)
-    alpha(list, if compact { 1.0 - t } else { 1.0 })
+    // Pass through paper so the two bodies never print over one another.
+    let gone = if value(db, "reduced") == 1.0 { 0.5 } else { 1.0 / 2.3 }
+    alpha(detail, if compact { clamp((t - gone) / (1.0 - gone)) } else { t })
+    alpha(list, if compact { clamp(1.0 - t / gone) } else { 1.0 })
     let still = value(db, "reduced") != 0.0 || tab == 2
     if compact {
         let s = value(db, "size")
-        let origin = s * 2.2 + 30.0 + value(db, "rowHeight") * row.to_f64()
+        let offset = if native.phone() { native.Apple.dimensions(node(db, "rows"), native.Apple.sel(c"contentOffset")).h } else { 0.0 }
+        let origin = s * 2.2 + 30.0 + value(db, "origin$row") - offset
         let f = if still { 1.0 } else { t * t * (3.0 - 2.0 * t) }
         let inset = std.f64.max(16.0, (w - 610.0) / 2.0)
-        place(title_view, 20.0 + (inset - 20.0) * f, value(db, "top") + origin + (48.0 - origin) * f, w - 2.0 * inset, s * (1.5 + f * 1.1))
-        native.set(title_view, c"setFont:", native.font("SourceSerif4-Semibold", s * (1.0 + f * 0.65)))
+        place(title_view, 20.0 + (inset - 20.0) * f, value(db, "top") + origin + (48.0 - origin) * f, w - 2.0 * inset, s * (1.5 + f * (if s > 25.0 { 1.8 } else { 1.1 })))
+        native.set(title_view, c"setFont:", measured_font("SourceSerif4-Semibold", s * (1.0 + f * (if s > 25.0 { 0.2 } else { 0.65 }))))
         let line = node(db, "line")
-        let mark = w / 8.0
-        let progress = if tab == 0 { [0.0f64, 0.42, 0.12][row] } else { 0.0 }
-        place(line, (tab.to_f64() + 0.25) * w / 4.0 * (1.0 - f), value(db, "foot"), mark * (1.0 - f) + w * progress * f, 2.0)
+        let mark = 34.0f64
+        let progress = value(db, "read")
+        if native.phone() {
+            let percent = (progress * 100.0).to_u64()
+            let _ = native.msg_two(node(db, "place"), native.Apple.sel(c"setTitle:forState:"), native.string("$percent%"), native.nil())
+            native.identify(node(db, "place"), "place", "$percent%")
+        }
+        let slot = if native.phone() && tab == 2 { 3.0 } else { tab.to_f64() }
+        let center = (slot + 0.5) * w / (if native.phone() { 5.0 } else { 4.0 })
+        let blend = if still { t } else { f }
+        let reading = if tab == 2 { 0.0 } else { std.f64.max(6.0, w * progress) }
+        let p = if value(db, "paperDark") == 1.0 { native.DARK } else { native.LIGHT }
+        let asking = native.get(node(db, "answer"), c"isHidden").bits() == 0
+        native.fill(line, if asking { p.muted } else if t > 0.5 { native.progress(p) } else { native.navigation(p) }, 1.0)
+        place(line, if asking { 0.0 } else { (center - mark / 2.0) * (1.0 - blend) }, value(db, "foot"), if asking { w } else { mark * (1.0 - blend) + reading * blend }, 2.0)
     }
     alpha(title_view, if still || !compact { t } else if t > 0.0 { 1.0 } else { 0.0 })
     hidden(node(db, "name$row"), compact && !still && t > 0.0)
-    native.identify(node(db, "ask"), "ask", if t > 0.66 { "Ask about ${title(tab, row)}" } else { "Ask" })
+    native.identify(node(db, "ask"), "ask", if t > 0.66 { "Ask about ${Library.name(tab, row)}" } else { "Ask" })
 }
 pub fn stop(db: native.Obj) needs { native.Apple } {
     let _ = native.get(node(db, "clock"), c"invalidate")
     native.set(db, c"removeObjectForKey:", native.string("clock"))
 }
-pub fn go(root: native.Obj, target: f64) needs { native.Apple } {
+pub fn go(root: native.Obj, target: f64) needs { Library, native.Apple } {
     let db = store(root)
     save(db, "target", target)
     if !native.phone() { save(db, "page", target); refresh(root, false); return }
@@ -74,7 +89,7 @@ pub fn go(root: native.Obj, target: f64) needs { native.Apple } {
     native.put(db, "clock", link)
     let _ = native.msg_two(link, native.Apple.sel(c"addToRunLoop:forMode:"), native.get(native.Apple.cls(c"NSRunLoop"), c"mainRunLoop"), native.common_modes())
 }
-pub fn tick(root: native.Obj, link: native.Obj) needs { native.Apple } {
+pub fn tick(root: native.Obj, link: native.Obj) needs { Library, native.Apple } {
     let db = store(root)
     let dt = std.f64.min(1.0 / 30.0, native.Apple.d(link, native.Apple.sel(c"targetTimestamp")) - native.Apple.d(link, native.Apple.sel(c"timestamp"))) * value(db, "pace")
     let goal = value(db, "target")
@@ -94,20 +109,24 @@ pub fn tick(root: native.Obj, link: native.Obj) needs { native.Apple } {
     save(db, "page", next)
     travel(root)
 }
-pub fn pan(root: native.Obj, sender: native.Obj) needs { native.Apple } {
+pub fn pan(root: native.Obj, sender: native.Obj) needs { Library, native.Apple } {
     let db = store(root)
     let state = native.get(sender, c"state").bits()
+    let now = native.Apple.d(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), native.Apple.sel(c"systemUptime"))
     let w = bounds(root).w
     if state == 1 {
         stop(db)
         save(db, "grab", value(db, "page"))
     }
     if state <= 2 {
+        save(db, "moved", now)
         let dx = native.Apple.point(sender, native.Apple.sel(c"translationInView:"), root).w
         save(db, "page", drag(value(db, "grab"), dx, w))
         travel(root)
     } else {
         let speed = native.Apple.point(sender, native.Apple.sel(c"velocityInView:"), root).w
+        // UIKit retains the last moving velocity when a finger rests before release.
+        if now - value(db, "moved") > 0.1 { speed = 0.0 }
         save(db, "speed", -speed / (w * 0.92))
         go(root, finish(value(db, "page"), speed, w, state == 3))
     }

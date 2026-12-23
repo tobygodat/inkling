@@ -14,9 +14,11 @@ pub fn article(file: str) -> str needs { native.Apple } {
 }
 pub fn seed(db: native.Obj) needs { native.Apple } {
     for name in ["walking", "idlers", "selfreliance"] { native.put(db, name, native.string(article(name))) }
-    native.put(db, "quiet-desk", native.string("A good desk holds almost nothing. Morning light crosses teh grain of the oak while the kettle settles in the next room, and i dont want a single chrome bar fighting the sentence I am trying to finish."))
-    native.put(db, "coast-notes", native.string("The tide stayed low past noon, leaving shallow pools between the basalt shelves where the sky sat still as glass."))
-    native.put(db, "winter-reading", native.string("Essays and notebooks to revisit once the evenings draw in early."))
+    let drafts = native.make(c"NSMutableDictionary")
+    native.put(db, "drafts", drafts)
+    native.put(drafts, "quiet-desk", native.string("A good desk holds almost nothing. Morning light crosses teh grain of the oak while the kettle settles in the next room, and i dont want a single chrome bar fighting the sentence I am trying to finish."))
+    native.put(drafts, "coast-notes", native.string("The tide stayed low past noon, leaving shallow pools between the basalt shelves where the sky sat still as glass."))
+    native.put(drafts, "winter-reading", native.string("Essays and notebooks to revisit once the evenings draw in early."))
 }
 pub fn title(tab: u64, row: u64) -> str {
     if tab == 1 { return ["Pride and Prejudice", "Walden", "RFC 2616"][row].clone() }
@@ -26,7 +28,7 @@ pub fn title(tab: u64, row: u64) -> str {
 pub fn body(db: native.Obj, tab: u64, row: u64) -> native.Obj needs { native.Apple } {
     if tab == 1 { return native.string(["Jane Austen", "Henry David Thoreau", "Hypertext Transfer Protocol — HTTP/1.1"][row]) }
     let key = if tab == 2 { ["quiet-desk", "coast-notes", "winter-reading"][row].clone() } else { ["walking", "idlers", "selfreliance"][row].clone() }
-    native.lookup(db, key)
+    native.lookup(if tab == 2 { node(db, "drafts") } else { db }, key)
 }
 pub fn ask(db: native.Obj, tab: u64, row: u64, question: str) -> str needs { native.Apple } {
     let paragraphs = native.send(body(db, tab, row), c"componentsSeparatedByString:", native.string("\n"))
@@ -40,3 +42,49 @@ pub fn mode() -> str needs { native.Apple } {
     if override.len() > 0 { return override }
     native.text(native.lookup(native.preferences(), "appearance"))
 }
+
+/// Screen-facing contracts. Handles are borrowed from the window's store, never shared
+/// with workers. Only immutable copies may leave the main thread.
+pub service Library {
+    fn name(tab: u64, row: u64) -> str;
+    fn content(db: native.Obj, tab: u64, row: u64) -> native.Obj;
+}
+pub service Documents {
+    fn read(db: native.Obj, id: str) -> str;
+    fn write(db: native.Obj, id: str, draft: str);
+}
+pub service Asking {
+    fn answer(db: native.Obj, tab: u64, row: u64, question: str) -> str;
+}
+pub service Sync {
+    fn connected(db: native.Obj) -> bool;
+    fn checkpoint(db: native.Obj) -> bool;
+}
+pub service Settings {
+    fn load(db: native.Obj, dir: str);
+    fn save_look(db: native.Obj, paper: bool) -> bool;
+}
+pub layer Shelf: Library needs { native.Apple } {
+    fn name(tab: u64, row: u64) -> str { title(tab, row) }
+    fn content(db: native.Obj, tab: u64, row: u64) -> native.Obj { body(db, tab, row) }
+}
+pub layer Drafts: Documents needs { native.Apple } {
+    fn read(db: native.Obj, id: str) -> str { native.text(native.lookup(node(db, "drafts"), id)) }
+    fn write(db: native.Obj, id: str, draft: str) { native.put(node(db, "drafts"), id, native.string(draft)) }
+}
+pub layer Excerpts: Asking needs { native.Apple } {
+    fn answer(db: native.Obj, tab: u64, row: u64, question: str) -> str { ask(db, tab, row, question) }
+}
+pub layer Offline: Sync needs { native.Apple } {
+    fn connected(db: native.Obj) -> bool { signed_in(db) }
+    fn checkpoint(db: native.Obj) -> bool {
+        if !signed_in(db) { return false }
+        native.put(db, "remote", native.Apple.auto(native.get(node(db, "drafts"), c"copy")))
+        true
+    }
+}
+pub layer LocalSettings: Settings needs { native.Apple } {
+    fn load(db: native.Obj, dir: str) { load_settings(db, dir) }
+    fn save_look(db: native.Obj, paper: bool) -> bool { persist(db, paper) }
+}
+pub bundle Services = { Shelf, Drafts, Excerpts, Offline, LocalSettings }
