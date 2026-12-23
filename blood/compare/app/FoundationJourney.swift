@@ -1,0 +1,45 @@
+import XCTest
+
+final class FoundationJourney: XCTestCase {
+    @MainActor func testFoundation() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": "light",
+                                 "INKLING_DATA_DIR": NSTemporaryDirectory()]
+        app.launch()
+        let walking = app.buttons["item-Walking"]
+        XCTAssertTrue(walking.waitForExistence(timeout: 15))
+        capture("inbox")
+        walking.tap()
+        sleep(1)
+        capture("opened")
+        let back = app.buttons["BackButton"]
+        XCTAssertTrue(back.waitForExistence(timeout: 5))
+        sleep(1)
+        capture("detail")
+        let start = app.coordinate(withNormalizedOffset: .init(dx: 0.02, dy: 0.3))
+        start.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: .init(dx: 0.29, dy: 0.3)), withVelocity: 240, thenHoldForDuration: 0.5)
+        sleep(1)
+        XCTAssertTrue(back.isHittable)
+        back.tap()
+        XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        app.terminate()
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        app.launch()
+        XCTAssertTrue(walking.waitForExistence(timeout: 10))
+        capture("largest")
+        walking.tap()
+        sleep(1)
+        capture("opened")
+        XCTAssertTrue(back.waitForExistence(timeout: 5))
+        sleep(1)
+        capture("largest-detail")
+        app.terminate()
+    }
+    @MainActor func capture(_ name: String) {
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = name
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+}
