@@ -64,133 +64,31 @@ pub fn parse(bytes: &[u8], image_dir: &str) -> Result<Parsed, String> {
     }
     let empty_targets: HashMap<&str, &str> = HashMap::new();
 
-    // Parallel per-spine-file walk when we have multiple spine files and no footnotes:
-    // each spine file is a self-contained XHTML document, so it walks independently into its own
-    // chapters/anchors/links, which are then merged and link-resolved once at the end.
-    let can_parallel = parsed_docs.len() >= 2 && !refs.has_notes;
-    let (chapters, images) = if can_parallel {
-        // Assign image names in document order upfront so filenames match sequential parsing.
-        let mut images: Vec<(String, Vec<u8>)> = vec![];
-        let mut image_map: HashMap<String, Option<String>> = HashMap::new();
-        for (doc, evs) in &parsed_docs {
-            let base = dir_of(doc);
-            for ev in evs {
-                if let Xml::Open(tag, attrs) | Xml::Empty(tag, attrs) = ev
-                    && (*tag == "img" || *tag == "image")
-                    && let Some(src) = attr(attrs, "src").or_else(|| attr(attrs, "href"))
-                {
-                    let alt = attr(attrs, "alt").unwrap_or_default().trim();
-                    if (1..=2).contains(&alt.chars().count()) {
-                        continue;
-                    }
-                    let at = resolve(&base, src).0;
-                    image_map.entry(at.clone()).or_insert_with(|| {
-                        let bytes = zip.read_bytes(&at)?;
-                        let name = format!("{}.{}", images.len() + 1, image_extension(&bytes)?);
-                        images.push((name.clone(), bytes));
-                        Some(format!("{image_dir}{name}"))
-                    });
-                }
-            }
-        }
-        struct SpinePart {
-            builds: Vec<Build>,
-            anchors: HashMap<(String, String), (usize, usize)>,
-            links: Vec<(usize, (String, String))>,
-        }
-        let parts: Vec<SpinePart> = std::thread::scope(|s| {
-            let handles: Vec<_> = parsed_docs
-                .iter()
-                .enumerate()
-                .map(|(file_idx, (doc, evs))| {
-                    let here = targets_by_file.get(doc).unwrap_or(&empty_targets);
-                    let targets_empty = targets.is_empty();
-                    let refs = &refs;
-                    let image_map = &image_map;
-                    s.spawn(move || {
-                        let mut walker = Walker::new(false, refs);
-                        walker.link_base = file_idx << 20;
-                        if targets_empty {
-                            walker.start_chapter(None);
-                        } else if let Some(label) = here.get("") {
-                            walker.start_chapter(Some(label));
-                        }
-                        let mut image = |path: &str| image_map.get(path).and_then(Clone::clone);
-                        walker.walk(doc, evs, here, &mut image);
-                        walker.flush();
-                        let base = walker.link_base;
-                        let links = walker.links.into_iter().enumerate().map(|(i, to)| (base + i, to)).collect();
-                        SpinePart { builds: walker.chapters, anchors: walker.anchors, links }
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
-        });
-        let mut all_builds: Vec<Build> = Vec::new();
-        let mut all_anchors: HashMap<(String, String), (usize, usize)> = HashMap::new();
-        let mut all_links: Vec<(usize, (String, String))> = Vec::new();
-        for (idx, SpinePart { mut builds, anchors, links }) in parts.into_iter().enumerate() {
-            let doc = parsed_docs[idx].0;
-            let starts_fresh = idx == 0 || targets.is_empty() || targets_by_file.get(doc).is_some_and(|h| h.contains_key(""));
-            let mut merged_first = false;
-            let mut prev_byte_shift = 0usize;
-            if !starts_fresh
-                && !builds.is_empty()
-                && builds[0].title.is_none()
-                && builds[0].label.is_none()
-                && let Some(prev) = all_builds.last_mut()
-            {
-                let first = builds.remove(0);
-                let first_text = first.doc.finish();
-                if !first_text.is_empty() {
-                    let prev_len = prev.doc.raw_len();
-                    prev_byte_shift = if prev_len > 0 { prev_len + 2 } else { 0 };
-                    prev.doc.append_raw(&first_text);
-                    prev.body += first.body;
-                    prev.text += first.text;
-                    prev.notes.extend(first.notes);
-                }
-                merged_first = true;
-            }
-            let base_ch = all_builds.len();
-            all_builds.extend(builds);
-            for (k, (ch, off)) in anchors {
-                let mapped = if merged_first {
-                    if ch == 0 { (base_ch - 1, prev_byte_shift + off) } else { (base_ch + ch - 1, off) }
-                } else {
-                    (base_ch + ch, off)
-                };
-                all_anchors.entry(k).or_insert(mapped);
-            }
-            all_links.extend(links);
-        }
-        (finish_builds(all_builds, &all_anchors, &all_links, &notes), images)
-    } else {
-        let mut images: Vec<(String, Vec<u8>)> = vec![];
-        let mut named: HashMap<String, Option<String>> = HashMap::new();
-        let mut image = |path: &str| -> Option<String> {
-            named
-                .entry(path.to_string())
-                .or_insert_with(|| {
-                    let bytes = zip.read_bytes(path)?;
-                    let name = format!("{}.{}", images.len() + 1, image_extension(&bytes)?);
-                    images.push((name.clone(), bytes));
-                    Some(format!("{image_dir}{name}"))
-                })
-                .clone()
-        };
-        let mut walker = Walker::new(false, &refs).with_notes(notes);
-        for (doc, evs) in &parsed_docs {
-            let here = targets_by_file.get(doc).unwrap_or(&empty_targets);
-            if targets.is_empty() {
-                walker.start_chapter(None);
-            } else if let Some(label) = here.get("") {
-                walker.start_chapter(Some(label));
-            }
-            walker.walk(doc, evs, here, &mut image);
-        }
-        (walker.finish(), images)
+    // One file at a time, in order: a chapter can run on into files the contents list leaves out.
+    let mut images: Vec<(String, Vec<u8>)> = vec![];
+    let mut named: HashMap<String, Option<String>> = HashMap::new();
+    let mut image = |path: &str| -> Option<String> {
+        named
+            .entry(path.to_string())
+            .or_insert_with(|| {
+                let bytes = zip.read_bytes(path)?;
+                let name = format!("{}.{}", images.len() + 1, image_extension(&bytes)?);
+                images.push((name.clone(), bytes));
+                Some(format!("{image_dir}{name}"))
+            })
+            .clone()
     };
+    let mut walker = Walker::new(false, &refs).with_notes(notes);
+    for (doc, evs) in &parsed_docs {
+        let here = targets_by_file.get(doc).unwrap_or(&empty_targets);
+        if targets.is_empty() {
+            walker.start_chapter(None);
+        } else if let Some(label) = here.get("") {
+            walker.start_chapter(Some(label));
+        }
+        walker.walk(doc, evs, here, &mut image);
+    }
+    let chapters = walker.finish();
     if chapters.is_empty() {
         return Err("it has no readable text".into());
     }
@@ -499,7 +397,8 @@ fn nav_targets(src: &str, base: &str) -> Vec<Target> {
     out
 }
 
-/// EPUB 2: `navPoint`s in document order, each a `navLabel/text` and a `content src`.
+/// EPUB 2: `navPoint`s in document order, each a `navLabel/text` and a `content src`. The page
+/// numbers and lists of figures that can follow the `navMap` are not chapters.
 fn ncx_targets(src: &str, base: &str) -> Vec<Target> {
     let mut out = Vec::new();
     let mut label = String::new();
@@ -507,6 +406,7 @@ fn ncx_targets(src: &str, base: &str) -> Vec<Target> {
     for ev in events(src) {
         match ev {
             Xml::Open(tag, _) if tag == "navPoint" => label.clear(),
+            Xml::Close(tag) if tag == "navMap" => break,
             Xml::Open(tag, _) if tag == "text" => in_text = true,
             Xml::Close(tag) if tag == "text" => in_text = false,
             Xml::Text(t) if in_text => label.push_str(&t),
@@ -540,9 +440,12 @@ struct References {
 impl References {
     fn scan(docs: &[(&str, Vec<Xml<'_>>)]) -> References {
         let mut r = References::default();
+        // Where each marker is, by the last id before it, and what it points at.
+        let mut markers = HashSet::new();
         for (file, evs) in docs {
             r.files.insert((*file).to_string());
             let base = dir_of(file);
+            let mut at = None;
             for ev in evs {
                 let (Xml::Open(tag, attrs) | Xml::Empty(tag, attrs)) = ev else { continue };
                 if !r.has_notes && is_note(attrs) {
@@ -550,7 +453,9 @@ impl References {
                 }
                 for (n, v) in attrs {
                     if *n == "id" || (*n == "name" && *tag == "a") {
-                        r.ids.insert(((*file).to_string(), v.clone()));
+                        let id = ((*file).to_string(), v.clone());
+                        r.ids.insert(id.clone());
+                        at = Some(id);
                     }
                 }
                 if *tag == "a"
@@ -560,7 +465,13 @@ impl References {
                     let to = target(file, &base, href);
                     if is_noteref(attrs) {
                         r.has_notes = true;
-                        r.noterefs.insert(to.clone());
+                        // A note's link back to its marker is often classed as a marker itself.
+                        // Taken for one, it would make a note of the prose it points at.
+                        let back = at.as_ref().is_some_and(|at| markers.contains(&(to.clone(), at.clone())));
+                        if !back {
+                            markers.extend(at.clone().map(|at| (at, to.clone())));
+                            r.noterefs.insert(to.clone());
+                        }
                     }
                     r.linked.insert(to);
                 }
@@ -719,8 +630,6 @@ struct Walker<'r> {
     figure: Option<(Vec<(String, String)>, String)>,
     /// Where each link inside the book points, by its placeholder.
     links: Vec<(String, String)>,
-    /// Offset added to link placeholder ids so parallel per-file walkers emit disjoint ids.
-    link_base: usize,
 }
 
 /// A link's destination until every chapter is written and the offsets are known.
@@ -748,7 +657,6 @@ impl<'r> Walker<'r> {
             images: vec![],
             figure: None,
             links: vec![],
-            link_base: 0,
         }
     }
 
@@ -957,7 +865,7 @@ impl<'r> Walker<'r> {
             return Kind::Plain;
         }
         self.links.push(to);
-        open.link = Some((self.inlines.len(), placeholder(self.link_base + self.links.len() - 1)));
+        open.link = Some((self.inlines.len(), placeholder(self.links.len() - 1)));
         Kind::Link
     }
 
@@ -1174,54 +1082,45 @@ impl<'r> Walker<'r> {
 
     fn finish(mut self) -> Vec<Chapter> {
         self.flush();
-        let base = self.link_base;
-        let links: Vec<(usize, (String, String))> = self.links.into_iter().enumerate().map(|(i, to)| (base + i, to)).collect();
-        finish_builds(std::mem::take(&mut self.chapters), &self.anchors, &links, &self.notes)
-    }
-}
-
-fn finish_builds(builds: Vec<Build>, anchors: &HashMap<(String, String), (usize, usize)>, links: &[(usize, (String, String))], notes: &Notes) -> Vec<Chapter> {
-    let mut kept: Vec<Option<usize>> = Vec::with_capacity(builds.len());
-    let mut chapters = Vec::with_capacity(builds.len());
-    for b in builds {
-        if b.text == 0 {
-            kept.push(None);
-            continue;
+        let mut kept: Vec<Option<usize>> = Vec::with_capacity(self.chapters.len());
+        let mut chapters = Vec::with_capacity(self.chapters.len());
+        for b in std::mem::take(&mut self.chapters) {
+            if b.text == 0 {
+                kept.push(None);
+                continue;
+            }
+            kept.push(Some(chapters.len()));
+            let mut doc = b.doc;
+            for (n, key) in b.notes.iter().enumerate() {
+                let text = self.notes.text.get(key).cloned().unwrap_or_default();
+                doc.note(&(n + 1).to_string(), &text);
+            }
+            chapters.push(Chapter { title: b.title, text: doc.finish() });
         }
-        kept.push(Some(chapters.len()));
-        let mut doc = b.doc;
-        for (n, key) in b.notes.iter().enumerate() {
-            let text = notes.text.get(key).cloned().unwrap_or_default();
-            doc.note(&(n + 1).to_string(), &text);
-        }
-        chapters.push(Chapter { title: b.title, text: doc.finish() });
+        // An anchor in a chapter that was left out points at the start of the next one kept.
+        let place = |(at, offset): (usize, usize)| -> Option<(usize, usize)> {
+            match kept.get(at).copied().flatten() {
+                Some(new) => Some((new, offset)),
+                None => kept.get(at..)?.iter().flatten().next().map(|&new| (new, 0)),
+            }
+        };
+        let destinations: Vec<Option<(usize, usize)>> = self
+            .links
+            .iter()
+            .map(|to| self.anchors.get(to).or_else(|| self.anchors.get(&(to.0.clone(), String::new()))).copied().and_then(place))
+            .collect();
+        resolve_links(&mut chapters, &destinations);
+        chapters
     }
-    if links.is_empty() {
-        return chapters;
-    }
-    // An anchor in a chapter that was left out points at the start of the next one kept.
-    let place = |(at, offset): (usize, usize)| -> Option<(usize, usize)> {
-        match kept.get(at).copied().flatten() {
-            Some(new) => Some((new, offset)),
-            None => kept.get(at..)?.iter().flatten().next().map(|&new| (new, 0)),
-        }
-    };
-    let id_to_idx: HashMap<usize, usize> = links.iter().enumerate().map(|(idx, (id, _))| (*id, idx)).collect();
-    let destinations: Vec<Option<(usize, usize)>> = links
-        .iter()
-        .map(|(_, to)| anchors.get(to).or_else(|| anchors.get(&(to.0.clone(), String::new()))).copied().and_then(place))
-        .collect();
-    resolve_links(&mut chapters, &destinations, &id_to_idx);
-    chapters
 }
 
 /// Puts each link's destination in place of its placeholder: `#<chapter>:<byte>`. A destination's
 /// length moves the offsets after it, so this settles in a few rounds.
-fn resolve_links(chapters: &mut [Chapter], targets: &[Option<(usize, usize)>], id_to_idx: &HashMap<usize, usize>) {
+fn resolve_links(chapters: &mut [Chapter], targets: &[Option<(usize, usize)>]) {
     if targets.is_empty() {
         return;
     }
-    // Each chapter's placeholders: where each starts, its link index and its length.
+    // Each chapter's placeholders: where each starts, its link and its length.
     let found: Vec<Vec<(usize, usize, usize)>> = chapters
         .iter()
         .map(|c| {
@@ -1229,8 +1128,8 @@ fn resolve_links(chapters: &mut [Chapter], targets: &[Option<(usize, usize)>], i
             let mut i = 0;
             while let Some(at) = c.text[i..].find('\u{1}').map(|a| a + i) {
                 let Some(end) = c.text[at + 1..].find('\u{1}').map(|e| e + at + 1) else { break };
-                if let Ok(raw) = c.text[at + 1..end].parse::<usize>()
-                    && let Some(&n) = id_to_idx.get(&raw)
+                if let Ok(n) = c.text[at + 1..end].parse::<usize>()
+                    && n < targets.len()
                 {
                     out.push((at, n, end + 1 - at));
                 }
@@ -1561,6 +1460,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_epub_2_contents_list_gives_chapters_and_its_pages_and_figures_give_none() {
+        let epub = build(&[
+            ("META-INF/container.xml", r#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#),
+            (
+                "c.opf",
+                r#"<package><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="a" href="a.html"/><item id="b" href="b.html"/></manifest>
+                <spine toc="ncx"><itemref idref="a"/><itemref idref="b"/></spine></package>"#,
+            ),
+            (
+                "toc.ncx",
+                r##"<ncx><docTitle><text>A Small Book</text></docTitle><navMap>
+                <navPoint><navLabel><text>Part One</text></navLabel><content src="a.html"/>
+                <navPoint><navLabel><text>The Pond</text></navLabel><content src="a.html#pond"/></navPoint></navPoint>
+                <navPoint><navLabel><text>Winter</text></navLabel><content src="b.html"/></navPoint></navMap>
+                <pageList><navLabel><text>Pages</text></navLabel>
+                <pageTarget><navLabel><text>[Pg 1]</text></navLabel><content src="a.html#p1"/></pageTarget>
+                <pageTarget><navLabel><text>[Pg 2]</text></navLabel><content src="b.html#p2"/></pageTarget></pageList>
+                <navList><navLabel><text>Figures</text></navLabel><navTarget><navLabel><text>Ice</text></navLabel><content src="b.html#ice"/></navTarget></navList></ncx>"##,
+            ),
+            ("a.html", r#"<html><body><p>One.</p><p><a id="p1"/>Two.</p><p id="pond">Three.</p></body></html>"#),
+            ("b.html", r#"<html><body><p>Four.</p><p><a id="p2"/>Five.</p><p id="ice">Six.</p></body></html>"#),
+        ]);
+        let chapters: Vec<_> = parse(&epub, "").unwrap().chapters.into_iter().map(|c| (c.title.unwrap(), c.text)).collect();
+        let expected = [("Part One", "# Part One\n\nOne.\n\nTwo.\n"), ("The Pond", "# The Pond\n\nThree.\n"), ("Winter", "# Winter\n\nFour.\n\nFive.\n\nSix.\n")];
+        assert_eq!(chapters, expected.map(|(title, text)| (title.to_string(), text.to_string())));
+    }
+
+    #[test]
+    fn a_link_back_classed_as_a_marker_leaves_the_prose_it_points_at() {
+        let epub = build(&[
+            ("META-INF/container.xml", r#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#),
+            ("c.opf", r#"<package><manifest><item id="a" href="a.html"/></manifest><spine><itemref idref="a"/></spine></package>"#),
+            (
+                "a.html",
+                r##"<html><body><h1>One</h1>
+                <p>The first<a id="m1"/><a class="fnanchor" href="#n1">[1]</a> stays.</p>
+                <p>The second<a class="fnanchor" id="m2" href="#n2">[2]</a> stays.</p>
+                <p id="n1"><a class="fnanchor" href="#m1">[1]</a> A note.</p>
+                <p><a class="fnanchor" id="n2" href="#m2">[2]</a> Another.</p></body></html>"##,
+            ),
+        ]);
+        assert_eq!(parse(&epub, "").unwrap().chapters[0].text, "# One\n\nThe first[^1] stays.\n\nThe second[^2] stays.\n\n[^1]: A note.\n\n[^2]: Another.\n");
+    }
+
+    #[test]
     fn falls_back_to_one_chapter_per_spine_file_without_a_toc() {
         let epub = build(&[
             ("META-INF/container.xml", r#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#),
@@ -1575,6 +1519,34 @@ pub(crate) mod tests {
         assert_eq!(p.chapters[0].text, "# First\n\nOne … ©\n");
         assert_eq!(p.chapters[1].title, None);
         assert_eq!(p.chapters[1].text, "Two\n");
+    }
+
+    #[test]
+    fn files_the_contents_list_leaves_out_carry_on_the_chapter_before() {
+        let png: &[u8] = &[0x89, b'P', b'N', b'G', 13, 10];
+        let epub = build_bytes(&[
+            ("META-INF/container.xml", br#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#),
+            (
+                "c.opf",
+                br#"<package><manifest><item id="nav" href="nav.html" properties="nav"/><item id="a" href="a.html"/><item id="b" href="b.html"/><item id="c" href="c.html"/><item id="d" href="d.html"/><item id="e" href="e.html"/></manifest>
+                <spine><itemref idref="a"/><itemref idref="b"/><itemref idref="c"/><itemref idref="d"/><itemref idref="e"/></spine></package>"#,
+            ),
+            ("nav.html", br#"<html><body><nav epub:type="toc"><ol><li><a href="a.html">Act One</a></li><li><a href="e.html">Act Two</a></li></ol></nav></body></html>"#),
+            ("a.html", b"<html><body><h1>Act One</h1><p>Before the rule.</p><hr/></body></html>"),
+            ("b.html", br##"<html><body><p>After the rule.</p><p>See <a href="d.html">the interval</a>.</p><hr/></body></html>"##),
+            ("c.html", br#"<html><body><img src="p.png" alt="The stage"/></body></html>"#),
+            ("d.html", b"<html><body><h1>The interval</h1></body></html>"),
+            ("e.html", b"<html><body><h1>Act Two</h1><p>The end.</p></body></html>"),
+            ("p.png", png),
+        ]);
+        let p = parse(&epub, "").unwrap();
+        let text = &p.chapters[0].text;
+        let interval = text.find("## The interval").expect("a file of only a heading is kept");
+        assert_eq!(
+            *text,
+            format!("# Act One\n\nBefore the rule.\n\n* * *\n\nAfter the rule.\n\nSee [the interval](#0:{interval}).\n\n* * *\n\n![The stage](1.png)\n\n## The interval\n")
+        );
+        assert_eq!(p.chapters.iter().map(|c| c.title.as_deref()).collect::<Vec<_>>(), [Some("Act One"), Some("Act Two")]);
     }
 
     /// An EPUB 3 chapter with what a book sets besides plain text, and its notes in a file of
