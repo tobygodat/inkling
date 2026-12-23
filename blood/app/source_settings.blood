@@ -1,0 +1,84 @@
+namespace app
+
+/// Settings own just these fields. The sole import worker owns connection
+/// membership, per-item routes, checkpoints, references and notebooks.
+pub enum SourceEdit {
+    Default { kind: sources.SourceKind, destination: sources.SourceDestination },
+    Configure { id: str, destination: sources.SourceDestination, automatic: bool, progress: bool },
+}
+
+pub fn edit_source(folder: str, edit: SourceEdit) needs { IndexGuard,std.sys.Fs } fails { sources.SourceFailure } {
+    IndexGuard.acquire()
+    defer IndexGuard.release()
+    let latest = sources.SourceCatalog.load(folder)?
+    match edit {
+        .Default { kind,destination } => { latest.defaults.insert(kind.raw(),destination) },
+        .Configure { id,destination,automatic,progress } => {
+            for i in 0u64..latest.connections.len() {
+                if latest.connections[i].id != id { continue }
+                latest.connections[i].destination = destination
+                latest.connections[i].automatic = automatic
+                latest.connections[i].send_progress = progress
+                break
+            }
+        },
+    }
+    latest.save(folder)?
+}
+
+/// A running import may have started before the last change on the phone.
+/// Import membership only changes on connect and disconnect, outside the
+/// page loop. Never replace the worker's progress with the older disk copy.
+pub fn ImportPass.persist(mut pass: ImportPass) needs { IndexGuard,std.sys.Fs } fails { sources.SourceFailure } {
+    IndexGuard.acquire()
+    defer IndexGuard.release()
+    let latest = sources.SourceCatalog.load(pass.folder)?
+    pass.catalog.defaults = latest.defaults.clone()
+    for i in 0u64..std.num.min(latest.connections.len(),pass.catalog.connections.len()) {
+        let saved = latest.connections[i]
+        if saved.id != pass.catalog.connections[i].id { fail sources.SourceFailure { message: "The source list changed. Refresh to retry." } }
+        pass.catalog.connections[i].destination = saved.destination
+        pass.catalog.connections[i].automatic = saved.automatic
+        pass.catalog.connections[i].send_progress = saved.send_progress
+    }
+    pass.catalog.save(pass.folder)?
+}
+
+pub fn route_import(folder: str,kind: sources.SourceKind,id: str) needs { IndexGuard,std.sys.Fs } fails { sources.SourceFailure } {
+    IndexGuard.acquire()
+    defer IndexGuard.release()
+    let latest = sources.SourceCatalog.load(folder)?
+    let route = latest.defaults.get_cloned(kind.raw()) ?? .Automatic
+    if route != .Automatic && latest.destinations.get_cloned(id) is .None {
+        latest.destinations.insert(id.clone(),route)
+        latest.save(folder)?
+    }
+}
+
+pub fn source_error(db: native.Obj,message: str) needs { native.Apple } {
+    let label = node(db,"sources.errorLabel")
+    text(label,native.string(message))
+    native.identify(label,"source-error",message)
+}
+
+pub fn commit_source(root: native.Obj,configure: bool) needs { native.Apple,std.sys.Fs,Library } {
+    let db = store(root)
+    let kind = source_kinds()[value(db,"sources.kind").to_u64()]
+    let destination: sources.SourceDestination = if value(db,"sources.dest") == 2.0 { .Library } else if value(db,"sources.dest") == 1.0 { .Inbox } else { .Automatic }
+    let edit = if configure {
+        SourceEdit.Configure { id: native.text(node(db,"sources.id")),destination,automatic: value(db,"sources.manual") == 0.0,progress: value(db,"sources.progress") > 0.0 }
+    } else { SourceEdit.Default { kind,destination } }
+    provide { IndexLock } {
+        let folder = directory(db)
+        if folder.is_empty() || (try edit_source(folder,edit)) is .Err(_) {
+            source_error(db,"Couldn’t save these source settings.")
+            return
+        }
+    }
+    reload(db)
+    if configure { pop_form(root) }
+    else {
+        if kind == .Share { share_defaults(db) }
+        redraw(root)
+    }
+}
