@@ -17,6 +17,7 @@ if [[ $1 = mac ]]; then base="$app/Contents"; bin="$base/MacOS"; res="$base/Reso
 mkdir -p "$bin" "$res/fonts"
 cp ../apple/fonts/* "$res/fonts/"
 cp ../apple/Demo/*.html "$res/"
+cp ../apple/Demo/pictures/* "$res/"
 id=${INKLING_BUNDLE_ID:-com.tobygodat.inkling.native}
 plist="$base/Info.plist"
 sed "s/\$(INKLING_BUNDLE_ID)/$id/g" ../apple/Info.plist > "$plist"
