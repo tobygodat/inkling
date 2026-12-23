@@ -158,22 +158,16 @@ pub fn reader_reference_panel(root:native.Obj,page:native.Obj,p:native.Palette,w
     for i in 0u64..value(ref,"reader.paragraphs").to_u64() {
         let view=native.view(.Editor,native.frame(0.0,0.0,w-32.0,60.0))
         native.set(view,c"setEditable:",native.nil())
-
-        if native.phone() { native.set(view,c"setScrollEnabled:",native.nil()) }
         native.Apple.associate(view,native.Apple.sel(c"readerPreview"),node(ref,"reader.token"),1)
         native.set(view,c"setDelegate:",root)
         native.set(view,c"setBackgroundColor:",native.color(p.surface))
         let part=node(ref,"reader.part$i")
-        if native.phone() {
-            native.set(view,c"setAttributedText:",part)
-            native.set(view,c"setAccessibilityTraits:",native.num(1<<6))
-        } else {
-            native.set(native.get(view,c"textStorage"),c"setAttributedString:",part)
-            native.set(view,c"setVerticallyResizable:",native.num(1))
-        }
+        native.set(native.get(view,c"textStorage"),c"setAttributedString:",part)
+        native.set(view,c"setVerticallyResizable:",native.num(1))
         native.identify(view,if note { "reference-note" } else if i==0 { "preview-body" } else { "preview-paragraph-$i" },native.text(native.get(part,c"string")))
         native.add(page,view)
-        let height=if !native.phone() { let _=native.get(view,c"sizeToFit"); bounds(view).h } else { native.Apple.fit(view,native.Apple.sel(c"sizeThatFits:"),native.Size { w:w-32.0,h:50000.0 }).h }
+        let _=native.get(view,c"sizeToFit")
+        let height=bounds(view).h
         place(view,16.0,y,w-32.0,height)
         y+=height+8.0
     }
@@ -185,5 +179,145 @@ pub fn reader_reference_panel(root:native.Obj,page:native.Obj,p:native.Palette,w
     }
     let size=native.Size { w,h:bottom+78.0 }
     place(page,0.0,0.0,w,size.h)
-    if native.phone() { native.Apple.size(native.get(page,c"superview"),native.Apple.sel(c"setContentSize:"),size) }
+}
+
+priv fn reader_capsule_button(root:native.Obj,parent:native.Obj,p:native.Palette,r:native.Rect,
+    id:str,title:str,symbol:str,tag:u64,primary:bool,enabled:bool,font_pt:f64) -> native.Obj needs { native.Apple } {
+    let bg=if primary && enabled { p.ink } else { p.segment }
+    let fg=if !enabled { p.muted } else if primary { p.surface } else { p.ink }
+    let face=if primary { "Inter-SemiBold" } else { "Inter-Medium" }
+    let b=native.view(.Button,r)
+    native.fill(b,bg,r.h/2.0)
+    native.action(b,root,c"act:")
+    native.set(b,c"setTag:",native.num(tag))
+    native.identify(b,id,title)
+    if !enabled {
+        native.set(b,c"setEnabled:",native.nil())
+        if !primary { alpha(b,native.OPACITY_DISABLED) }
+    }
+    native.add(parent,b)
+    place(b,r.x,r.y,r.w,r.h)
+    let stack=native.view(.Stack,native.frame(0.0,0.0,r.w,r.h))
+    native.set(stack,c"setAxis:",native.nil())
+    native.set(stack,c"setAlignment:",native.num(3))
+    let _=native.Apple.scalar(stack,native.Apple.sel(c"setSpacing:"),8.0)
+    native.set(stack,c"setUserInteractionEnabled:",native.nil())
+    native.set(stack,c"setTranslatesAutoresizingMaskIntoConstraints:",native.nil())
+    native.add(b,stack)
+    let cx=native.send(native.get(stack,c"centerXAnchor"),c"constraintEqualToAnchor:",native.get(b,c"centerXAnchor"))
+    let cy=native.send(native.get(stack,c"centerYAnchor"),c"constraintEqualToAnchor:",native.get(b,c"centerYAnchor"))
+    native.set(cx,c"setActive:",native.num(1))
+    native.set(cy,c"setActive:",native.num(1))
+    if !symbol.is_empty() {
+        let iv=native.view(.Image,native.frame(0.0,0.0,18.0,18.0))
+        native.set(iv,c"setImage:",reader_symbol(symbol,face,std.f64.min(font_pt,22.0)))
+        native.set(iv,c"setTintColor:",native.color(fg))
+        native.set(iv,c"setContentMode:",native.num(1))
+        native.set(iv,c"setIsAccessibilityElement:",native.nil())
+        native.set(iv,c"setUserInteractionEnabled:",native.nil())
+        native.arrange(stack,iv)
+    }
+    let lbl=native.view(.Text,native.frame(0.0,0.0,r.w-24.0,r.h))
+    native.set(lbl,c"setText:",native.string(title))
+    native.set(lbl,c"setFont:",measured_font(face,font_pt))
+    native.set(lbl,c"setTextColor:",native.color(fg))
+    native.set(lbl,c"setIsAccessibilityElement:",native.nil())
+    native.set(lbl,c"setUserInteractionEnabled:",native.nil())
+    native.arrange(stack,lbl)
+    b
+}
+
+/// Populate the iPhone ReferenceSheet (footnote note or linked article preview) inside
+/// its UINavigationController sheet. Returns (content_height, footer_height, measured_note_height).
+pub fn reader_reference_sheet_fill(root:native.Obj,page:native.Obj,footer:native.Obj,p:native.Palette,w:f64,scale_size:f64) -> (f64,f64,f64) needs { native.Apple } {
+    let ref=node(store(root),"reader.reference")
+    let note=value(ref,"reader.note")==1.0
+    let busy=value(ref,"reader.busy")==1.0
+    let saved=value(ref,"reader.saved")==1.0
+    let inner_w=w-40.0
+    let body_pt=reader_scaled_pt(15.0,0.0)
+    let page_pt=reader_scaled_pt(28.0,0.0)
+    let y=16.0f64
+    let note_h=124.0f64
+    if !note {
+        if busy {
+            let spinner=native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIActivityIndicatorView"),c"alloc"),c"initWithActivityIndicatorStyle:",native.num(100)))
+            native.set(spinner,c"setColor:",native.color(p.muted))
+            native.identify(spinner,"","Loading preview")
+            let _=native.get(spinner,c"startAnimating")
+            native.add(page,spinner)
+            place(spinner,(w-30.0)/2.0,y+15.0,30.0,30.0)
+            y+=60.0
+        } else if value(ref,"reader.failed")==1.0 {
+            let url=native.text(node(ref,"reader.url"))
+            let url_h=reader_measure_label(url,"Inter-Regular",body_pt,inner_w,0).h
+            let _=reader_text_label(page,native.frame(20.0,y,inner_w,url_h),url,"Inter-Regular",body_pt,p.muted,0,0)
+            y+=url_h+12.0
+            let msg="This page couldn’t be previewed."
+            let read_pt=reader_scaled_pt(17.0,0.0)
+            let msg_h=reader_measure_label(msg,"SourceSerif4-Regular",read_pt,inner_w,0).h
+            let _=reader_text_label(page,native.frame(20.0,y,inner_w,msg_h),msg,"SourceSerif4-Regular",read_pt,p.ink,0,0)
+            y+=msg_h+16.0
+            let retry_w=std.f64.min(inner_w,std.f64.max(120.0,reader_measure_label("Try again","Inter-Medium",body_pt,inner_w,1).w+40.0))
+            let retry_h=std.f64.max(44.0,reader_measure_label("Try again","Inter-Medium",body_pt,retry_w-24.0,1).h+16.0)
+            let _=reader_capsule_button(root,page,p,native.frame(20.0,y,retry_w,retry_h),"preview-retry","Try again","",246,false,true,body_pt)
+            y+=retry_h+16.0
+        } else {
+            let head=native.text(node(ref,"reader.head"))
+            if !head.is_empty() {
+                let hh=reader_measure_label(head,"SourceSerif4-Semibold",page_pt,inner_w,0).h
+                let tv=reader_text_label(page,native.frame(20.0,y,inner_w,hh),head,"SourceSerif4-Semibold",page_pt,p.ink,0,0)
+                native.identify(tv,"preview-title",head)
+                native.set(tv,c"setAccessibilityTraits:",native.num(native.get(tv,c"accessibilityTraits").bits()|65536))
+                y+=hh+12.0
+            }
+            let author=native.text(node(ref,"reader.author"))
+            if !author.is_empty() {
+                let ah=reader_measure_label(author,"Inter-Regular",body_pt,inner_w,0).h
+                let _=reader_text_label(page,native.frame(20.0,y,inner_w,ah),author,"Inter-Regular",body_pt,p.muted,0,0)
+                y+=ah+12.0
+            }
+        }
+    }
+    let link_attrs=native.make(c"NSMutableDictionary")
+    native.put(link_attrs,"NSColor",native.color(native.navigation(p)))
+    for i in 0u64..value(ref,"reader.paragraphs").to_u64() {
+        let view=native.view(.Editor,native.frame(20.0,y,inner_w,60.0))
+        native.set(view,c"setEditable:",native.nil())
+        native.set(view,c"setScrollEnabled:",native.nil())
+        native.set(view,c"setSelectable:",native.num(1))
+        let _=native.Apple.rect(view,native.Apple.sel(c"setTextContainerInset:"),native.frame(0.0,0.0,0.0,0.0))
+        let _=native.Apple.scalar(native.get(view,c"textContainer"),native.Apple.sel(c"setLineFragmentPadding:"),0.0)
+        native.set(view,c"setLinkTextAttributes:",link_attrs)
+        native.Apple.associate(view,native.Apple.sel(c"readerPreview"),node(ref,"reader.token"),1)
+        native.set(view,c"setDelegate:",root)
+        native.set(view,c"setBackgroundColor:",native.color(p.ground))
+        let part=node(ref,"reader.part$i")
+        native.set(view,c"setAttributedText:",part)
+        native.set(view,c"setAccessibilityTraits:",native.num(1<<6))
+        native.identify(view,if note { "reference-note" } else if i==0 { "preview-body" } else { "preview-paragraph-$i" },native.text(native.get(part,c"string")))
+        native.add(page,view)
+        let height=native.Apple.fit(view,native.Apple.sel(c"sizeThatFits:"),native.Size { w:inner_w,h:50000.0 }).h
+        place(view,20.0,y,inner_w,height)
+        if note && i==0 { note_h=height+32.0 }
+        y+=height+12.0
+    }
+    y+=16.0
+    let footer_h=0.0f64
+    if !note {
+        let is_ax=scale_size>=28.0
+        let btn_pt=std.f64.min(body_pt,22.0)
+        let btn_h=std.f64.max(48.0,reader_measure_label("Open","Inter-Medium",btn_pt,inner_w,1).h+16.0)
+        if is_ax {
+            let _=reader_capsule_button(root,footer,p,native.frame(20.0,12.0,inner_w,btn_h),"preview-open","Open","arrow.up.right.square",247,false,true,btn_pt)
+            let _=reader_capsule_button(root,footer,p,native.frame(20.0,12.0+btn_h+8.0,inner_w,btn_h),"preview-save",if saved { "Saved" } else { "Save" },if saved { "checkmark" } else { "bookmark" },248,true,!saved && !busy,btn_pt)
+            footer_h=12.0+btn_h+8.0+btn_h+12.0
+        } else {
+            let half=(inner_w-12.0)/2.0
+            let _=reader_capsule_button(root,footer,p,native.frame(20.0,12.0,half,btn_h),"preview-open","Open","arrow.up.right.square",247,false,true,btn_pt)
+            let _=reader_capsule_button(root,footer,p,native.frame(20.0+half+12.0,12.0,half,btn_h),"preview-save",if saved { "Saved" } else { "Save" },if saved { "checkmark" } else { "bookmark" },248,true,!saved && !busy,btn_pt)
+            footer_h=12.0+btn_h+12.0
+        }
+    }
+    (y,footer_h,note_h)
 }
