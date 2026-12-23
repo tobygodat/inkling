@@ -12,6 +12,7 @@ sh build.sh
 python3 compare.py suites >counts.txt
 python3 compare.py rust ~/Projects/inkling/target/fixtures
 python3 mozilla.py
+python3 mozilla.py postlight
 python3 stress.py
 python3 differences.py >differences.tsv
 ```
@@ -32,6 +33,7 @@ EPUB importer itself reads quick-xml events.
 |---|---:|---:|---:|---:|---:|
 | Tag soup, seed 12345 | 500 | 500 | 500 | 500 | 500 |
 | Mozilla Readability | 130 | 130 | 130 | 130 | 130 |
+| Postlight Parser | 170 | 170 | 170 | 170 | 170 |
 | apple/Demo | 4 | 4 | 4 | 4 | 4 |
 | books/src literals | 21 | 21 | 21 | 21 | 21 |
 | Pride and Prejudice | 10 | 10 | 10 | 10 | 10 |
@@ -44,6 +46,32 @@ and exits nonzero if any tree, title, byline, site, published date, excerpt,
 body, lead list or icon list differs. All 130 had identical visible words.
 See target/mozilla.json for the summary and target/results for paired outputs.
 The Rust random and fixture comparison also fails on differences.
+
+The postlight argument fetches postlight/parser at
+e8ba7ece291efa4d915d50dd4deeec17d54359f2 and runs the same checks on all
+170 fixtures/**/*.html files. All 170 articles and trees matched without
+exceptions. See target/postlight.json and target/postlight-results.
+
+### Postlight regressions
+
+- Both Reddit image pages had the same top five scores as Rust. A common
+  ancestor without a score needs its tag and class weight before walking up
+  the parent scores. Starting at zero stopped the walk at a lower container.
+- phpspot.org, www.nationalgeographic.com and www.washingtonpost.com lost a
+  wrapper. Removing empty siblings during simplification turned parents into
+  single-child containers too soon. Rust removes empty nodes in a second pass.
+- www.youtube.com needs the template elements left in the cleaned markup.
+- www.lifehacker.jp kept a duplicate heading. Counting Han and hiragana
+  individually in the word overlap brings the heading above the 75% threshold.
+  The word splitter covers these boundaries but lacks full Unicode segmentation.
+- genius.com needs nonbreaking spaces normalized in the truncated title.
+- sandiegouniontribune.com, www.slate.com and www.thepennyhoarder.com use
+  the first h1 because their title elements are outside head. dom_smoothie
+  selects head title, and their metadata uses value instead of content.
+- scan.netsecurity.ne.jp, www.rbbtoday.com and www.rollingstone.com also have
+  body titles. Their first h1 has at most four whitespace-separated words.
+  Readability restores the original empty title for short headings, so Inkling
+  uses the host name. Blood preserves this fallback.
 
 The literal scanner selects raw strings with HTML tags and quoted html documents,
 including snippets used to construct notes. It expands the repeated words,
