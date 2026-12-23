@@ -113,9 +113,15 @@ priv fn reader_week(db:native.Obj,history:sources.ReadingHistory,now:sources.Dat
         peak=std.f64.max(peak,seconds)
         save(db,"reader.day$i",seconds)
         for id in d.finished.items_view() { let _=finished_all.insert(id.clone()) }
-        for key in ["EEEEE","MMM d","EEEE, MMM d","EEEE, d MMM"] {
-            native.set(formatter,c"setDateFormat:",native.string(key))
+        // The letter as it is, and the rest in the order the reader's region writes a date.
+        for key in ["EEEEE","EEEEMMMd"] {
+            native.set(formatter,if key=="EEEEE" { c"setDateFormat:" } else { c"setLocalizedDateFormatFromTemplate:" },native.string(key))
             native.put(db,"reader.$key$i",native.send(formatter,c"stringFromDate:",native.date(noon)))
+        }
+        if i==6 {
+            let span=native.make(c"NSDateIntervalFormatter")
+            native.set(span,c"setDateTemplate:",native.string("MMMd"))
+            native.put(db,"reader.span",native.msg_two(span,native.Apple.sel(c"stringFromDate:toDate:"),native.date(noon-518400.0),native.date(noon)))
         }
         if i!=selected { continue }
         let items:Vec<(str,f64,bool)> = []
@@ -210,34 +216,39 @@ pub fn reader_activity_form(f:Form) -> f64 needs { native.Apple } {
         reader_week(db,history,now,tz)
     }
     save(db,"reader.weekReady",0.0)
+    let large=reader_large_type(native.scaled_size(17.0))
+    let inner=w-40.0
+    let title_pt=reader_scaled_pt(19.0,0.0)
+    let body_pt=reader_scaled_pt(15.0,0.0)
+    let small_pt=reader_scaled_pt(12.5,0.0)
     let y=8.0f64
-    let range="${native.text(node(db,"reader.MMM d0"))} – ${native.text(node(db,"reader.MMM d6"))}"
-    let header=native.label(f.doc,native.frame(20.0,y,w-128.0,44.0),range,"SourceSerif4-Semibold",19.0,p.ink)
-    place(header,20.0,y,w-128.0,44.0)
-    let prev=native.button(f.doc,native.frame(w-108.0,y,44.0,44.0),"‹",p.ground,p.ink,"Inter-Medium",20.0)
-    native.wire(prev,native.Target { receiver:root,selector:native.Apple.sel(c"act:") },261)
-    native.identify(prev,"activity-previous","Previous week")
-    place(prev,w-108.0,y,44.0,44.0)
-    let next=native.button(f.doc,native.frame(w-64.0,y,44.0,44.0),"›",p.ground,p.ink,"Inter-Medium",20.0)
-    native.wire(next,native.Target { receiver:root,selector:native.Apple.sel(c"act:") },262)
-    native.identify(next,"activity-next","Next week")
-    place(next,w-64.0,y,44.0,44.0)
-    if value(db,"reader.week")==0.0 {
-        native.set(next,c"setEnabled:",native.nil())
-        alpha(next,native.OPACITY_DISABLED)
+    let range=native.text(node(db,"reader.span"))
+    let (header,hs)=activity_text(f.doc,20.0,y,inner-88.0,range,"SourceSerif4-Semibold",title_pt,p.ink,0)
+    let bar=std.f64.max(44.0,hs.h)
+    place(header,20.0,y+(bar-hs.h)/2.0,inner-88.0,hs.h)
+    for i in 0u64..2 {
+        let x=w-108.0+44.0*i.to_f64()
+        let b=native.button(f.doc,native.frame(x,y,44.0,44.0),"",p.ground,p.ink,"Inter-Medium",20.0)
+        activity_chevron(b,if i==0 { "chevron.left" } else { "chevron.right" },p)
+        native.wire(b,native.Target { receiver:root,selector:native.Apple.sel(c"act:") },261+i)
+        native.identify(b,if i==0 { "activity-previous" } else { "activity-next" },if i==0 { "Previous week" } else { "Next week" })
+        place(b,x,y+(bar-44.0)/2.0,44.0,44.0)
+        if i==1 && value(db,"reader.week")==0.0 {
+            native.set(b,c"setEnabled:",native.nil())
+            alpha(b,native.OPACITY_DISABLED)
+        }
     }
-    y+=44.0
+    y+=bar
     let goal=value(db,"reader.goalMinutes").to_u64()
     if goal>0 {
+        let (_,gs)=activity_text(f.doc,53.0,y,inner-33.0,"$goal min daily goal","Inter-Regular",small_pt,p.muted,0)
         let dash=box(db,f.doc,"reader.goalLegend")
-        native.fill(dash,p.muted,0.0)
-        place(dash,20.0,y+11.0,25.0,1.0)
-        let gl=native.label(f.doc,native.frame(53.0,y,w-73.0,22.0),"$goal min daily goal","Inter-Regular",12.5,p.muted)
-        place(gl,53.0,y,w-73.0,22.0)
-        y+=24.0
+        place(dash,20.0,y+gs.h/2.0-0.5,25.0,1.0)
+        activity_dashes(dash,25.0,p.muted)
+        y+=gs.h
     }
     y+=12.0
-    let chart_w=std.f64.max(308.0,w-40.0)
+    let chart_w=std.f64.max(308.0,inner)
     let chart=box(db,f.doc,"reader.chart")
     native.fill(chart,p.ground,0.0)
     place(chart,20.0,y,chart_w,148.0)
@@ -246,15 +257,14 @@ pub fn reader_activity_form(f:Form) -> f64 needs { native.Apple } {
     let peak=std.f64.max(60.0,value(db,"reader.peak"))
     let bar_h=102.0f64
     if goal>0 {
-        let gy=bar_h*(1.0-goal.to_f64()*60.0/peak)
         let rule=box(db,chart,"reader.goalRule")
-        native.fill(rule,p.muted,0.0)
-        alpha(rule,0.45)
         native.set(rule,c"setUserInteractionEnabled:",native.nil())
-        place(rule,0.0,gy,chart_w,1.0)
+        place(rule,0.0,bar_h*(1.0-goal.to_f64()*60.0/peak),chart_w,1.0)
+        activity_dashes(rule,chart_w,p.muted)
     }
     let day=value(db,"reader.day").to_u64()
     let cell=chart_w/7.0
+    let letter_pt=std.f64.min(small_pt,17.0)
     for i in 0u64..7 {
         let active=i==day
         let seconds=value(db,"reader.day$i")
@@ -262,7 +272,7 @@ pub fn reader_activity_form(f:Form) -> f64 needs { native.Apple } {
         native.wire(b,native.Target { receiver:root,selector:native.Apple.sel(c"act:") },263+i)
         native.set(b,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
         native.set(b,c"setSelected:",native.num(if active { 1 } else { 0 }))
-        native.identify(b,"activity-day-$i",native.text(node(db,"reader.EEEE, MMM d$i")))
+        native.identify(b,"activity-day-$i",native.text(node(db,"reader.EEEEMMMd$i")))
         native.set(b,c"setAccessibilityValue:",native.string(reading_duration(seconds)))
         place(b,cell*i.to_f64(),0.0,cell,148.0)
         native.put(db,"reader.dayBtn$i",b)
@@ -270,66 +280,80 @@ pub fn reader_activity_form(f:Form) -> f64 needs { native.Apple } {
         native.set(track,c"setUserInteractionEnabled:",native.nil())
         if seconds>0.0 {
             let bh=std.f64.max(5.0,seconds/peak*bar_h)
-            let fill=native.box(track,native.frame(0.0,bar_h-bh,15.0,bh),native.progress(p),7.5)
+            let fill=native.box(track,native.frame(0.0,bar_h-bh,15.0,bh),native.progress(p),std.f64.min(7.5,bh/2.0))
             native.set(fill,c"setUserInteractionEnabled:",native.nil())
         }
-        let dot=native.box(b,native.frame((cell-31.0)/2.0,bar_h+8.0,31.0,31.0),if active { native.navigation(p) } else { p.ground },15.5)
+        let dot=native.box(b,native.frame((cell-31.0)/2.0,bar_h+8.0,31.0,31.0),native.navigation(p),15.5)
         native.set(dot,c"setUserInteractionEnabled:",native.nil())
         hidden(dot,!active)
         native.put(db,"reader.dayDot$i",dot)
-        let letter=native.label(b,native.frame((cell-31.0)/2.0,bar_h+8.0,31.0,31.0),native.text(node(db,"reader.EEEEE$i")),"Inter-SemiBold",12.5,if active { p.ground } else { p.muted })
-        native.set(letter,c"setTextAlignment:",native.num(1))
-        native.set(letter,c"setUserInteractionEnabled:",native.nil())
+        let letter=reader_text_label(b,native.frame((cell-31.0)/2.0,bar_h+8.0,31.0,31.0),native.text(node(db,"reader.EEEEE$i")),"Inter-SemiBold",letter_pt,if active { p.ground } else { p.muted },1,1)
         native.set(letter,c"setIsAccessibilityElement:",native.nil())
-        place(letter,(cell-31.0)/2.0,bar_h+8.0,31.0,31.0)
         native.put(db,"reader.dayLbl$i",letter)
     }
     y+=148.0+24.0
     let streak=value(db,"reader.streak").to_u64()
     let finished_n=value(db,"reader.finishedCount").to_u64()
-    let col_w=(w-40.0)/3.0
     let values=[reading_duration(value(db,"reader.weekTime")),"$streak ${if streak==1 { "day" } else { "days" }}","$finished_n"]
     let titles=["Reading time","Streak","Finished"]
+    let col_w=if large { inner } else { (inner-16.0)/3.0 }
+    let tallest=0.0f64
     for i in 0u64..3 {
-        let mx=20.0+col_w*i.to_f64()
-        let mv=native.label(f.doc,native.frame(mx,y,col_w-8.0,26.0),values[i],"SourceSerif4-Semibold",19.0,p.ink)
-        place(mv,mx,y,col_w-8.0,26.0)
-        let mt=native.label(f.doc,native.frame(mx,y+28.0,col_w-8.0,18.0),titles[i],"Inter-Regular",12.5,p.muted)
-        place(mt,mx,y+28.0,col_w-8.0,18.0)
+        let x=if large { 20.0 } else { 20.0+(col_w+8.0)*i.to_f64() }
+        let (mv,vs)=activity_text(f.doc,x,y,col_w,values[i],"SourceSerif4-Semibold+digits",title_pt,p.ink,0)
+        let (mt,ts)=activity_text(f.doc,x,y+vs.h+4.0,col_w,titles[i],"Inter-Regular",small_pt,p.muted,0)
+        native.set(mv,c"setIsAccessibilityElement:",native.nil())
+        native.set(mt,c"setAccessibilityLabel:",native.string("${values[i]}, ${titles[i]}"))
+        let h=vs.h+4.0+ts.h
+        if large { y+=h+(if i<2 { 12.0 } else { 0.0 }) } else { tallest=std.f64.max(tallest,h) }
     }
-    y+=48.0+24.0
+    y+=tallest+24.0
     let div=box(db,f.doc,"reader.actDiv1")
     native.fill(div,p.hairline,0.0)
-    place(div,20.0,y,w-40.0,0.5)
+    place(div,20.0,y,inner,0.5)
     y+=24.0
-    let day_title=if day==6 && value(db,"reader.week")==0.0 { "Today" } else { native.text(node(db,"reader.EEEE, d MMM$day")) }
+    let day_title=if day==6 && value(db,"reader.week")==0.0 { "Today" } else { native.text(node(db,"reader.EEEEMMMd$day")) }
     let d_sec=value(db,"reader.day$day")
-    let dh=native.label(f.doc,native.frame(20.0,y,w-150.0,28.0),day_title,"SourceSerif4-Semibold",19.0,p.ink)
-    place(dh,20.0,y,w-150.0,28.0)
+    let time=reading_duration(d_sec)
+    let met=goal>0 && d_sec>=goal.to_f64()*60.0
+    let time_w=reader_measure_label(time,"Inter-Medium+digits",body_pt,10000.0,1).w+1.0
+    let mark_w=if met { body_pt*1.3+8.0 } else { 0.0 }
+    let (dh,ds)=activity_text(f.doc,20.0,y,inner-time_w-mark_w-8.0,day_title,"SourceSerif4-Semibold",title_pt,p.ink,0)
     native.put(db,"reader.dayHeading",dh)
-    let dt=native.label(f.doc,native.frame(w-124.0,y+2.0,104.0,26.0),reading_duration(d_sec),"Inter-Medium",15.0,p.ink)
-    native.set(dt,c"setTextAlignment:",native.num(2))
-    native.identify(dt,"activity-time",reading_duration(d_sec))
-    place(dt,w-124.0,y+2.0,104.0,26.0)
+    let drop=activity_ascent("SourceSerif4-Semibold",title_pt)-activity_ascent("Inter-Medium",body_pt)
+    let time_h=reader_measure_label(time,"Inter-Medium",body_pt,10000.0,1).h
+    let dt=reader_text_label(f.doc,native.frame(w/2.0,y+drop,w/2.0-20.0,time_h),time,"Inter-Medium+digits",body_pt,p.ink,1,2)
+    native.identify(dt,"activity-time",time)
     native.put(db,"reader.dayTime",dt)
-    y+=36.0
+    if met {
+        let mark=native.view(.Image,native.frame(0.0,0.0,20.0,20.0))
+        native.set(mark,c"setImage:",reader_symbol("checkmark.circle.fill","Inter-Regular",body_pt))
+        native.set(mark,c"setTintColor:",native.color(native.progress(p)))
+        native.set(mark,c"setContentMode:",native.num(4))
+        native.set(mark,c"setIsAccessibilityElement:",native.num(1))
+        native.set(mark,c"setAccessibilityLabel:",native.string("Daily goal reached"))
+        native.add(f.doc,mark)
+        place(mark,w-20.0-time_w-mark_w,y+drop,mark_w-8.0,time_h)
+    }
+    y+=std.f64.max(ds.h,drop+time_h)+8.0
     if goal>0 {
         let pct=std.f64.min(1.0,d_sec/(goal.to_f64()*60.0))
         let gt=box(db,f.doc,"reader.goalTrack")
         native.fill(gt,p.segment,2.0)
-        place(gt,20.0,y,w-40.0,4.0)
+        native.set(gt,c"setBackgroundColor:",reader_track_color(p))
+        place(gt,20.0,y,inner,4.0)
         let gf=box(db,gt,"reader.goalFill")
         native.fill(gf,native.progress(p),2.0)
-        place(gf,0.0,0.0,(w-40.0)*pct,4.0)
+        place(gf,0.0,0.0,if pct>0.0 { std.f64.max(8.0,inner*pct) } else { 0.0 },4.0)
         y+=16.0
     }
     let entries=node(db,"reader.entries")
     let entry_count=native.get(entries,c"count").bits()
     if entry_count==0 {
-        let empty=native.label(f.doc,native.frame(20.0,y,w-40.0,32.0),"No reading recorded.","Inter-Regular",15.0,p.muted)
-        place(empty,20.0,y,w-40.0,32.0)
-        y+=40.0
+        let (_,es)=activity_text(f.doc,20.0,y+8.0,inner,"No reading recorded.","Inter-Regular",body_pt,p.muted,0)
+        y+=es.h+16.0
     } else {
+        let read_pt=reader_scaled_pt(17.0,0.0)
         for i in 0u64..entry_count {
             let row=native.send(entries,c"objectAtIndex:",native.num(i))
             let id=native.text(node(row,"reader.id"))
@@ -338,61 +362,94 @@ pub fn reader_activity_form(f:Form) -> f64 needs { native.Apple } {
             let done=value(row,"reader.finished")==1.0
             let is_article=value(row,"reader.article")==1.0
             let exists=value(row,"reader.exists")==1.0
-            let b=native.button(f.doc,native.frame(20.0,y,w-40.0,48.0),"",p.ground,p.ink,"SourceSerif4-Regular",17.0)
+            let b=native.button(f.doc,native.frame(20.0,y,inner,48.0),"",p.ground,p.ink,"SourceSerif4-Regular",17.0)
             native.set(b,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
             native.wire(b,native.Target { receiver:root,selector:native.Apple.sel(c"act:") },757)
             native.Apple.associate(b,native.Apple.sel(c"inkValue"),native.string(id),1)
             let acc_id=if exists { "activity-item-$name" } else { "activity-item-$id" }
             let acc_label=if done { "Finished, $name, $time" } else { "$name, $time" }
             native.identify(b,acc_id,acc_label)
-            if !exists { native.set(b,c"setEnabled:",native.nil()) }
-            place(b,20.0,y,w-40.0,48.0)
-            let sym=if done { "checkmark" } else if is_article { "doc.text" } else { "book.closed" }
-            let icon=image(db,b,"reader.actIcon$i",sym,true)
-            native.set(icon,c"setTintColor:",native.color(p.muted))
-            native.set(icon,c"setUserInteractionEnabled:",native.nil())
-            place(icon,0.0,14.0,20.0,20.0)
-            let tl=native.label(b,native.frame(32.0,4.0,w-142.0,40.0),name,"SourceSerif4-Regular",17.0,p.ink)
-            native.set(tl,c"setNumberOfLines:",native.num(2))
-            native.set(tl,c"setUserInteractionEnabled:",native.nil())
+            if !exists { native.set(b,c"setEnabled:",native.nil()); alpha(b,native.OPACITY_DISABLED) }
+            let ts=reader_measure_label(time,"Inter-Regular+digits",small_pt,inner/2.0,0)
+            let (tl,ns)=activity_text(b,36.0,0.0,inner-48.0-ts.w,name,"SourceSerif4-Regular",read_pt,p.ink,3)
             native.set(tl,c"setIsAccessibilityElement:",native.nil())
-            place(tl,32.0,4.0,w-142.0,40.0)
-            let rl=native.label(b,native.frame(w-110.0,4.0,70.0,40.0),time,"Inter-Regular",12.5,p.muted)
-            native.set(rl,c"setTextAlignment:",native.num(2))
-            native.set(rl,c"setUserInteractionEnabled:",native.nil())
+            let rh=std.f64.max(48.0,ns.h+(if large { 40.0 } else { 24.0 }))
+            place(b,20.0,y,inner,rh)
+            place(tl,36.0,(rh-ns.h)/2.0,inner-48.0-ts.w,ns.h)
+            let rl=reader_text_label(b,native.frame(inner-ts.w,(rh-ts.h)/2.0,ts.w,ts.h),time,"Inter-Regular+digits",small_pt,p.muted,0,2)
             native.set(rl,c"setIsAccessibilityElement:",native.nil())
-            place(rl,w-110.0,4.0,70.0,40.0)
-            y+=50.0
+            let icon=native.view(.Image,native.frame(0.0,0.0,24.0,rh))
+            native.set(icon,c"setImage:",reader_symbol(if done { "checkmark" } else if is_article { "doc.text" } else { "book.closed" },"Inter-Regular",std.f64.min(body_pt,20.0)))
+            native.set(icon,c"setContentMode:",native.num(4))
+            native.set(icon,c"setTintColor:",native.color(p.muted))
+            native.add(b,icon)
+            place(icon,0.0,0.0,24.0,rh)
+            y+=rh
         }
     }
     f.rule(y)
-    y+=24.0
+    y+=24.5
     let goal_text=if goal==0 { "Off" } else { "$goal min" }
-    let gb=native.button(f.doc,native.frame(20.0,y,w-40.0,48.0),"",p.ground,p.ink,"Inter-Medium",15.0)
+    let gb=native.button(f.doc,native.frame(20.0,y,inner,48.0),"",p.ground,p.ink,"Inter-Medium",15.0)
     native.set(gb,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
     native.identify(gb,"reading-goal","Daily goal, $goal_text")
     native.set(gb,c"setAccessibilityValue:",native.string(""))
     native.set(gb,c"setMenu:",activity_goal_menu(root,goal))
     native.set(gb,c"setShowsMenuAsPrimaryAction:",native.num(1))
-    place(gb,20.0,y,w-40.0,48.0)
-    let g_left=native.label(gb,native.frame(0.0,0.0,(w-40.0)*0.5,48.0),"Daily goal","Inter-Regular",15.0,p.ink)
-    native.set(g_left,c"setUserInteractionEnabled:",native.nil())
-    native.set(g_left,c"setIsAccessibilityElement:",native.nil())
-    place(g_left,0.0,0.0,(w-40.0)*0.5,48.0)
-    let g_right=native.label(gb,native.frame((w-40.0)*0.5,0.0,(w-40.0)*0.5-22.0,48.0),goal_text,"Inter-Regular",15.0,p.muted)
-    native.set(g_right,c"setTextAlignment:",native.num(2))
-    native.set(g_right,c"setUserInteractionEnabled:",native.nil())
-    native.set(g_right,c"setIsAccessibilityElement:",native.nil())
-    place(g_right,(w-40.0)*0.5,0.0,(w-40.0)*0.5-22.0,48.0)
-    let chevrons=image(db,gb,"reader.goalChevrons","chevron.up.chevron.down",true)
+    let pad=if large { 12.0 } else { 4.0 }
+    let (gl,ls)=activity_text(gb,0.0,pad,inner,"Daily goal","Inter-Regular",body_pt,p.ink,0)
+    let cs=reader_measure_label(goal_text,"Inter-Regular",body_pt,10000.0,1)
+    let arrows=reader_symbol("chevron.up.chevron.down","Inter-Medium",small_pt)
+    let aw=native.Apple.dimensions(arrows,native.Apple.sel(c"size")).w
+    let name_w=reader_measure_label("Daily goal","Inter-Regular",body_pt,10000.0,1).w
+    let stacked=name_w+16.0+cs.w+8.0+aw>inner
+    let gh=std.f64.max(48.0,pad*2.0+(if stacked { ls.h+cs.h } else { ls.h }))
+    place(gb,20.0,y,inner,gh)
+    let top=(gh-(if stacked { ls.h+cs.h } else { ls.h }))/2.0
+    place(gl,0.0,top,if stacked { inner } else { name_w+1.0 },ls.h)
+    native.set(gl,c"setIsAccessibilityElement:",native.nil())
+    let cx=if stacked { 0.0 } else { inner-aw-8.0-cs.w }
+    let cy=if stacked { top+ls.h } else { top }
+    let chosen=reader_text_label(gb,native.frame(cx,cy,cs.w+1.0,cs.h),goal_text,"Inter-Regular",body_pt,p.muted,1,0)
+    native.set(chosen,c"setIsAccessibilityElement:",native.nil())
+    let chevrons=native.view(.Image,native.frame(0.0,0.0,aw,cs.h))
+    native.set(chevrons,c"setImage:",arrows)
+    native.set(chevrons,c"setContentMode:",native.num(4))
     native.set(chevrons,c"setTintColor:",native.color(p.muted))
-    native.set(chevrons,c"setUserInteractionEnabled:",native.nil())
-    place(chevrons,w-56.0,16.0,14.0,16.0)
-    y+=56.0
-    let note=native.label(f.doc,native.frame(20.0,y,w-40.0,56.0),"Time stays on this iPhone. The timer pauses when you leave the page or after two minutes without interaction.","Inter-Regular",12.5,p.muted)
-    native.set(note,c"setNumberOfLines:",native.nil())
-    place(note,20.0,y,w-40.0,56.0)
-    y+72.0
+    native.add(gb,chevrons)
+    place(chevrons,cx+cs.w+8.0,cy,aw,cs.h)
+    y+=gh+8.0
+    let (_,fs)=activity_text(f.doc,20.0,y,inner,"Time stays on this iPhone. The timer pauses when you leave the page or after two minutes without interaction.","Inter-Regular",small_pt,p.muted,0)
+    y+fs.h+2.0
+}
+
+/// Words at their own height, so none are cut off at the largest type sizes.
+priv fn activity_text(parent:native.Obj,x:f64,y:f64,w:f64,words:str,face:str,pt:f64,color:u64,lines:u64) -> (native.Obj,native.Size) needs { native.Apple } {
+    let v=reader_text_label(parent,native.frame(x,y,w,20.0),words,face,pt,color,lines,0)
+    let s=native.Apple.fit(v,native.Apple.sel(c"sizeThatFits:"),native.Size { w,h:10000.0 })
+    place(v,x,y,w,s.h)
+    (v,s)
+}
+
+priv fn activity_ascent(face:str,pt:f64) -> f64 needs { native.Apple } { native.Apple.d(measured_font(face,pt),native.Apple.sel(c"ascender")) }
+
+priv fn activity_chevron(b:native.Obj,name:str,p:native.Palette) needs { native.Apple } {
+    reader_button_symbol(b,reader_symbol(name,"Inter-Regular",reader_scaled_pt(17.0,0.0)))
+    native.set(b,c"setTintColor:",native.color(p.ink))
+}
+
+/// The daily goal is a dashed line, so it never reads as a bar's edge or a rule.
+priv fn activity_dashes(v:native.Obj,w:f64,color:u64) needs { native.Apple } {
+    let path=native.make(c"UIBezierPath")
+    native.Apple.size(path,native.Apple.sel(c"moveToPoint:"),native.Size { w:0.0,h:0.0 })
+    native.Apple.size(path,native.Apple.sel(c"addLineToPoint:"),native.Size { w,h:0.0 })
+    let line=native.make(c"CAShapeLayer")
+    let gaps=native.make(c"NSMutableArray")
+    for n in [3.0f64,4.0] { native.set(gaps,c"addObject:",native.number(n)) }
+    native.set(line,c"setPath:",native.get(path,c"CGPath"))
+    native.set(line,c"setStrokeColor:",native.get(native.color(color),c"CGColor"))
+    native.set(line,c"setLineDashPattern:",gaps)
+    native.set(native.get(v,c"layer"),c"addSublayer:",line)
 }
 
 /// Entry point for Profile, pinned activity, and activity controls (tags 260–280).

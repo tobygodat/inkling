@@ -47,11 +47,16 @@ pub fn reader_reference_text(job:native.Obj,i:u64,part:markup.InlineMarkdownText
     let size=value(job,"reader.font")
     let full=markup.Utf16Range { location:0,length:idx.utf16_length() }
     reader_attribute(text,"NSColor",native.color(value(job,"reader.ink").to_u64()),full)
-    reader_attribute(text,"NSFont",measured_font("SourceSerif4-Regular",size),full)
+    let face=native.text(node(job,"reader.face"))
+    reader_attribute(text,"NSFont",reader_face_font(face,false,false,size),full)
+    let paragraph=native.make(c"NSMutableParagraphStyle")
+    let _=native.Apple.scalar(paragraph,native.Apple.sel(c"setLineSpacing:"),value(job,"reader.leading"))
+    native.set(paragraph,c"setLineBreakStrategy:",native.num(65535))
+    reader_attribute(text,"NSParagraphStyle",paragraph,full)
     for run in part.runs.view_of() {
         let r=idx.range_to_utf16(part.text,run.range)
         if run.link is .Some(raw) && sources.SharedArticle.parse(raw) is .Some(link) { reader_attribute(text,"NSLink",native.url(link.url),r) }
-        if run.bold || run.italic { reader_attribute(text,"NSFont",measured_font(if run.bold { "SourceSerif4-Semibold" } else { "SourceSerif4-It" },size),r) }
+        if run.bold || run.italic { reader_attribute(text,"NSFont",reader_face_font(face,run.bold,run.italic && !run.bold,size),r) }
         if run.strike { reader_attribute(text,"NSStrikethrough",native.number(1.0),r) }
     }
     native.put(job,"reader.part$i",text)
@@ -68,7 +73,14 @@ pub fn reader_reference(root:native.Obj,url:str,action:ReaderReferenceAction) ne
     let job=native.make(c"NSMutableDictionary")
     native.put(job,"reader.url",native.string(url))
     native.put(job,"reader.dir",node(m,"reader.dir"))
-    save(job,"reader.font",std.f64.max(15.0,19.0*value(m,"reader.size")/21.0))
+    let type=native.typography(value(m,"reader.size"),value(m,"reader.spacing"),native.phone())
+    save(job,"reader.font",type.size)
+    save(job,"reader.leading",std.f64.max(2.0,type.size*(type.line_height-1.25)))
+    native.put(job,"reader.face",node(m,"reader.face"))
+    // The link's own words stand in for a title until the page has loaded, and if it can't.
+    let label=if push { node(db,"reader.linkLabel") } else { node(previous,"reader.label") }
+    if label!=native.nil() { native.put(job,"reader.label",label) }
+    reader_drop(db,"reader.linkLabel")
     save(job,"reader.ink",value(m,"reader.ink"))
     if previous!=native.nil() {
         let back=if push { previous } else { node(previous,"reader.back") }
@@ -223,6 +235,15 @@ pub fn reader_reference_sheet_fill(root:native.Obj,page:native.Obj,footer:native
     let y=16.0f64
     let note_h=124.0f64
     if !note {
+        let head=native.text(node(ref,"reader.head"))
+        if head.is_empty() { head=native.text(node(ref,"reader.label")) }
+        if !head.is_empty() {
+            let hh=reader_measure_label(head,"SourceSerif4-Semibold",page_pt,inner_w,0).h
+            let tv=reader_text_label(page,native.frame(20.0,y,inner_w,hh),head,"SourceSerif4-Semibold",page_pt,p.ink,0,0)
+            native.identify(tv,"preview-title",head)
+            native.set(tv,c"setAccessibilityTraits:",native.num(native.get(tv,c"accessibilityTraits").bits()|65536))
+            y+=hh+12.0
+        }
         if busy {
             let spinner=native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIActivityIndicatorView"),c"alloc"),c"initWithActivityIndicatorStyle:",native.num(100)))
             native.set(spinner,c"setColor:",native.color(p.muted))
@@ -237,23 +258,21 @@ pub fn reader_reference_sheet_fill(root:native.Obj,page:native.Obj,footer:native
             let _=reader_text_label(page,native.frame(20.0,y,inner_w,url_h),url,"Inter-Regular",body_pt,p.muted,0,0)
             y+=url_h+12.0
             let msg="This page couldn’t be previewed."
-            let read_pt=reader_scaled_pt(17.0,0.0)
+            let read_pt=value(ref,"reader.font")
             let msg_h=reader_measure_label(msg,"SourceSerif4-Regular",read_pt,inner_w,0).h
             let _=reader_text_label(page,native.frame(20.0,y,inner_w,msg_h),msg,"SourceSerif4-Regular",read_pt,p.ink,0,0)
-            y+=msg_h+16.0
-            let retry_w=std.f64.min(inner_w,std.f64.max(120.0,reader_measure_label("Try again","Inter-Medium",body_pt,inner_w,1).w+40.0))
-            let retry_h=std.f64.max(44.0,reader_measure_label("Try again","Inter-Medium",body_pt,retry_w-24.0,1).h+16.0)
-            let _=reader_capsule_button(root,page,p,native.frame(20.0,y,retry_w,retry_h),"preview-retry","Try again","",246,false,true,body_pt)
-            y+=retry_h+16.0
+            y+=msg_h+12.0
+            let words=reader_measure_label("Try again","Inter-Medium",body_pt,inner_w,1)
+            let shape_h=std.f64.max(36.0,words.h+16.0)
+            let retry_h=std.f64.max(44.0,shape_h)
+            // A 36-point capsule in a finger's 44.
+            let retry=reader_capsule_button(root,page,p,native.frame(20.0,y,std.f64.min(inner_w,words.w+32.0),retry_h),"preview-retry","Try again","",246,false,true,body_pt)
+            native.set(retry,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+            let shape=native.box(retry,native.frame(0.0,(retry_h-shape_h)/2.0,bounds(retry).w,shape_h),p.segment,shape_h/2.0)
+            native.set(shape,c"setUserInteractionEnabled:",native.nil())
+            native.set(retry,c"sendSubviewToBack:",shape)
+            y+=retry_h+12.0
         } else {
-            let head=native.text(node(ref,"reader.head"))
-            if !head.is_empty() {
-                let hh=reader_measure_label(head,"SourceSerif4-Semibold",page_pt,inner_w,0).h
-                let tv=reader_text_label(page,native.frame(20.0,y,inner_w,hh),head,"SourceSerif4-Semibold",page_pt,p.ink,0,0)
-                native.identify(tv,"preview-title",head)
-                native.set(tv,c"setAccessibilityTraits:",native.num(native.get(tv,c"accessibilityTraits").bits()|65536))
-                y+=hh+12.0
-            }
             let author=native.text(node(ref,"reader.author"))
             if !author.is_empty() {
                 let ah=reader_measure_label(author,"Inter-Regular",body_pt,inner_w,0).h
@@ -288,7 +307,7 @@ pub fn reader_reference_sheet_fill(root:native.Obj,page:native.Obj,footer:native
     y+=16.0
     let footer_h=0.0f64
     if !note {
-        let is_ax=scale_size>=28.0
+        let is_ax=reader_large_type(scale_size)
         let btn_pt=std.f64.min(body_pt,22.0)
         let btn_h=std.f64.max(48.0,reader_measure_label("Open","Inter-Medium",btn_pt,inner_w,1).h+16.0)
         if is_ax {
