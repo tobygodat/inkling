@@ -21,6 +21,7 @@ mac() {
   if [[ -e "$OUT/mac/mac-typing.txt" ]]; then sort -n "$OUT/mac/mac-typing.txt" | awk '{t[NR]=$1} END {print "Mac typing samples",NR,"median",t[26],"worst",t[NR],"us"}'; fi
   if [[ -e "$OUT/mac/trace.txt" ]]; then cat "$OUT/mac/trace.txt"; echo; fi
 }
+if [[ ${1:-} == mac ]]; then mac; exit "$status"; fi
 if [[ ${1:-} == quick ]]; then export INKLING_WRITER_QUICK=1; mac; exit "$status"; fi
 # Keep the shared proof harness and every published journey untouched.
 export INKLING_CORE_TARGETS="aarch64-apple-darwin aarch64-apple-ios-sim" PROFILE=ci

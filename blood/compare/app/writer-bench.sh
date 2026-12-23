@@ -46,7 +46,10 @@ for r in 1 2 3; do
   export TEST_RUNNER_INKLING_BENCH_DATA="$dir" TEST_RUNNER_INKLING_PROBE_OUT="$OUT/ios-$r.txt"
   run_phone PhoneSnapshots/testTypingBenchmark5000Words "phone-$r" || status=$?
 done
+unset TEST_RUNNER_INKLING_BENCH_DATA TEST_RUNNER_INKLING_PROBE_OUT
 run_phone WriterFiles/testRoundTrip bytes || status=$?
+run_phone WriterFiles/testLifecycle lifecycle || status=$?
+grep 'marked .* pending' "$temp/lifecycle.log" || true
 for r in 1 2 3; do
   export INKLING_DATA_DIR="$(mktemp -d)"
   INKLING_DEMO=bundled INKLING_WRITER_PROOF=1 INKLING_WRITER_BENCH=1 timeout 80 blood/out/mac/Inkling.app/Contents/MacOS/Inkling || status=$?
@@ -56,4 +59,20 @@ for f in "$OUT"/{mac,ios}-*.txt; do
   echo "$f"
   sort -n "$f" | awk '{t[NR]=$1} END{print "samples",NR,"median",t[int((NR+1)/2)],"worst",t[NR],"us"}'
 done
+if [[ ${1:-} == verify ]]; then
+  export TEST_RUNNER_INKLING_SNAP_DATA="$temp/phone" TEST_RUNNER_INKLING_DEMO="$PWD/apple/Demo"
+  export TEST_RUNNER_INKLING_FIXTURES="$INKLING_FIXTURES"
+  xcrun simctl status_bar "$id" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
+  only=()
+  for name in testWritingPage testAskAnswersWithACitationAcrossTabs testRetryUnreadableDraft testCaretKeepsOneSizeOnANewLine testSwipeAPageBackAndTurnItRound; do
+    only+=("-only-testing:Journeys/PhoneSnapshots/$name")
+  done
+  timeout 780 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/journeys.xcresult" "${only[@]}" >"$temp/journeys.log" 2>&1 || status=$?
+  grep -E 'Test Case |error:|Failure|Executed |failed \(' "$temp/journeys.log" | cut -c1-220 || true
+  mkdir -p "$OUT/iphone"
+  cp "$temp/journeys.log" "$OUT/iphone/"
+  xcrun xcresulttool export attachments --path "$temp/journeys.xcresult" --output-path "$OUT/iphone/shots" || status=$?
+  timeout 540 blood/compare/app/writer-run.sh mac || status=$?
+  (cd blood; blood check && blood test && blood lint) || status=$?
+fi
 exit "$status"
