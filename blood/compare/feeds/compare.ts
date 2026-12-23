@@ -6,16 +6,46 @@ import { prepareArticleHtml, plainTextToHtml, canonicalUrl, requirePublicUrl } f
 import { matchesNewsletterAddress } from "../../../server/src/newsletter.ts";
 import { MAX_ARTICLE_BYTES, Refused, sha256Hex } from "../../../server/src/http.ts";
 import PostalMime from "../../../server/node_modules/postal-mime/src/postal-mime.ts";
+import { decodeHTMLEntities } from "../../../server/node_modules/postal-mime/src/text-format.ts";
+import { htmlEntities } from "../../../server/node_modules/postal-mime/src/html-entities.ts";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+const charsetDecoders = new Map<string, TextDecoder | null>();
+
+function getCharsetDecoder(label: string): TextDecoder | null {
+  let td = charsetDecoders.get(label);
+  if (td === undefined) {
+    try {
+      td = new TextDecoder(label, { fatal: false });
+    } catch {
+      td = null;
+    }
+    charsetDecoders.set(label, td);
+  }
+  return td;
+}
 
 // =============================================================================
 // Wasm loader & reusable scratch buffers
 // =============================================================================
 const wasmPath = path.resolve(import.meta.dir, "../../out/feeds_wasm.wasm");
 const wasmBytes = fs.readFileSync(wasmPath);
-const { instance } = await WebAssembly.instantiate(wasmBytes);
+let wasmInst!: WebAssembly.Instance;
+const { instance } = await WebAssembly.instantiate(wasmBytes, {
+  env: {
+    ink_decode_charset(lp: number, ll: number, bp: number, bl: number, op: number, oc: number): number {
+      const mem = new Uint8Array((wasmInst.exports.memory as WebAssembly.Memory).buffer);
+      const label = dec.decode(mem.subarray(lp >>> 0, (lp >>> 0) + (ll >>> 0)));
+      const td = getCharsetDecoder(label);
+      if (!td) return -1;
+      const utf8 = enc.encode(td.decode(mem.subarray(bp >>> 0, (bp >>> 0) + (bl >>> 0))));
+      if (utf8.length <= (oc >>> 0)) mem.set(utf8, op >>> 0);
+      return utf8.length;
+    },
+  },
+});
+wasmInst = instance;
 const ex = instance.exports as Record<string, any>;
 if (ex.__wasm_call_ctors) ex.__wasm_call_ctors();
 
@@ -92,6 +122,15 @@ function wasmParseEmail(raw: Uint8Array): any {
 
 function wasmProcessNewsletter(meta: any, raw: Uint8Array): any {
   const txt = callWasm2(ex.feeds_process_newsletter, enc.encode(JSON.stringify(meta)), raw);
+  return JSON.parse(txt);
+}
+
+function wasmDecodeHtmlEntities(raw: string): string {
+  return callWasm1(ex.feeds_decode_html_entities, enc.encode(raw));
+}
+
+function wasmParseFeedBytes(raw: Uint8Array, url: string): any {
+  const txt = callWasm2(ex.feeds_parse_feed_bytes, raw, enc.encode(url));
   return JSON.parse(txt);
 }
 
@@ -452,6 +491,134 @@ for (const st of SAVE_TESTS) {
   }
 }
 console.log(`Inkling fixtures: mismatches=${fixtureMismatches}`);
+
+// =============================================================================
+// 1b. Full HTML5 Named Entities (all 2,231 postal-mime entries) & CJK Matrix
+// =============================================================================
+console.log("\n=== 1b. Full HTML5 Entities (2,231 entries) & CJK Matrix ===");
+let entityMismatches = 0;
+const entityKeys = Object.keys(htmlEntities);
+for (const key of entityKeys) {
+  const sample = `x ${key} y`;
+  const ts = decodeHTMLEntities(sample);
+  const bl = wasmDecodeHtmlEntities(sample);
+  if (ts !== bl) {
+    entityMismatches++;
+    if (entityMismatches <= 10) console.log(`MISMATCH entity ${key}: TS=${JSON.stringify(ts)} Blood=${JSON.stringify(bl)}`);
+  }
+}
+for (const edge of [
+  "&notit; &copy=1 &copy &copy; &unknown; &amp;copy;",
+  "&#146;&#150;&#X41;&#0;&#xD800;&#x110000;&#146;&#x1F600;&#999999999999;",
+  "&NotEqualTilde;&frac12;&frac34;&alpha;&Omega;&hearts;&infin;&colon;&dollar;&QUOT;&quot;",
+]) {
+  const ts = decodeHTMLEntities(edge);
+  const bl = wasmDecodeHtmlEntities(edge);
+  if (ts !== bl) {
+    entityMismatches++;
+    console.log(`MISMATCH entity edge ${edge}: TS=${JSON.stringify(ts)} Blood=${JSON.stringify(bl)}`);
+  }
+}
+console.log(`HTML5 entities: checked=${entityKeys.length + 3}, mismatches=${entityMismatches}`);
+
+// Every WHATWG label + postal-mime alias for all 7 CJK encodings
+const CJK_CASES: { labels: string[]; bytes: number[]; b64Word: string }[] = [
+  {
+    labels: ["shift_jis", "shift-jis", "sjis", "x-sjis", "csshiftjis", "ms932", "ms_kanji", "windows-31j", "cp932", "windows-932", "ibm932", "x-shift-jis"],
+    bytes: [0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea, 0x20, 0x83, 0x6e, 0x20, 0x83], // 日本語 ハ + truncated lead byte
+    b64Word: Buffer.from([0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea]).toString("base64"),
+  },
+  {
+    labels: ["euc-jp", "x-euc-jp", "cseucpkdfmtjapanese", "euc_jp", "cp51932", "windows-51932", "ibm51932"],
+    bytes: [0xa1, 0xd6, 0xc0, 0xa4, 0xb3, 0xa6, 0xbf, 0xcd, 0xb8, 0xa2, 0xc0, 0xeb, 0xb8, 0xc0, 0xa1, 0xd7, 0x20, 0xa4], // 『世界人権宣言』 + truncated
+    b64Word: Buffer.from([0xc6, 0xfc, 0xcb, 0xdc, 0xb8, 0xec]).toString("base64"),
+  },
+  {
+    labels: ["iso-2022-jp", "csiso2022jp", "iso-2022-jp-1", "iso-2022-jp-2", "junet", "cp50220", "cp50221", "cp50222", "windows-50220"],
+    bytes: [0x1b, 0x24, 0x42, 0x46, 0x7c, 0x4b, 0x5c, 0x38, 0x6c, 0x1b, 0x28, 0x42, 0x20, 0x1b, 0x24, 0x42, 0x24], // 日本語 + truncated escape
+    b64Word: Buffer.from([0x1b, 0x24, 0x42, 0x46, 0x7c, 0x4b, 0x5c, 0x38, 0x6c, 0x1b, 0x28, 0x42]).toString("base64"),
+  },
+  {
+    labels: ["gbk", "x-gbk", "gb2312", "gb_2312", "gb_2312-80", "csgb2312", "chinese", "iso-ir-58", "csiso58gb231280", "cp936", "windows-936", "ms936", "ibm936"],
+    bytes: [0xd6, 0xd0, 0xce, 0xc4, 0xb2, 0xe2, 0xca, 0xd4, 0x20, 0xd6], // 中文测试 + truncated
+    b64Word: Buffer.from([0xd6, 0xd0, 0xce, 0xc4]).toString("base64"),
+  },
+  {
+    labels: ["gb18030", "x-gb18030", "gb-18030", "gb_18030"],
+    bytes: [0xd6, 0xd0, 0xce, 0xc4, 0x81, 0x30, 0x81, 0x30, 0x20, 0x81, 0x30], // 中文 + 4-byte U+0080 + truncated 4-byte
+    b64Word: Buffer.from([0xd6, 0xd0, 0xce, 0xc4]).toString("base64"),
+  },
+  {
+    labels: ["big5", "big5-hkscs", "cn-big5", "csbig5", "x-x-big5", "x-big5", "cp950", "windows-950", "ms950", "ibm950"],
+    bytes: [0xa4, 0xa4, 0xa4, 0xe5, 0xb4, 0xfa, 0xb8, 0xd5, 0x20, 0xa4], // 中文測試 + truncated
+    b64Word: Buffer.from([0xa4, 0xa4, 0xa4, 0xe5]).toString("base64"),
+  },
+  {
+    labels: ["euc-kr", "cseuckr", "csksc56011987", "iso-ir-149", "korean", "ks_c_5601-1987", "ks_c_5601-1989", "ksc5601", "ksc_5601", "windows-949", "cp949", "uhc", "ms949", "ibm949"],
+    bytes: [0xc7, 0xd1, 0xb1, 0xdb, 0x20, 0xc5, 0xd7, 0xbd, 0xba, 0xc6, 0xae, 0x20, 0xc7], // 한글 테스트 + truncated
+    b64Word: Buffer.from([0xc7, 0xd1, 0xb1, 0xdb]).toString("base64"),
+  },
+];
+
+let cjkChecks = 0;
+let cjkMismatches = 0;
+for (const c of CJK_CASES) {
+  // Split QP body so every multi-byte character is split across a soft line break `=\r\n`
+  const qpSplit = c.bytes.map((b) => "=" + b.toString(16).toUpperCase().padStart(2, "0")).join("=\r\n");
+  // Split base64 body across 4-char lines
+  const b64Full = Buffer.from(c.bytes).toString("base64");
+  const b64Lines = b64Full.match(/.{1,4}/g)!.join("\r\n");
+  for (const label of c.labels) {
+    // 1. Raw 8bit + encoded words in From & Subject + multipart split QP & base64
+    const hdr = enc.encode(
+      `From: =?${label}?B?${c.b64Word}?= <cjk@example.com>\r\n` +
+      `Subject: =?${label}?B?${c.b64Word}?= - test\r\n` +
+      `Content-Type: multipart/mixed; boundary="cjk"\r\n\r\n` +
+      `--cjk\r\nContent-Type: text/plain; charset=${label}\r\n\r\n`,
+    );
+    const mid = enc.encode(
+      `\r\n--cjk\r\nContent-Type: text/plain; charset=${label}\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n${qpSplit}\r\n` +
+      `--cjk\r\nContent-Type: text/plain; charset=${label}\r\nContent-Transfer-Encoding: base64\r\n\r\n${b64Lines}\r\n--cjk--\r\n`,
+    );
+    const raw = new Uint8Array(hdr.length + c.bytes.length + mid.length);
+    raw.set(hdr, 0);
+    raw.set(c.bytes, hdr.length);
+    raw.set(mid, hdr.length + c.bytes.length);
+
+    cjkChecks++;
+    const ts = await normEmailTs(raw);
+    const bl = wasmParseEmail(raw);
+    const d = diffObjects(ts, bl);
+    if (d) {
+      cjkMismatches++;
+      console.log(`MISMATCH CJK mail (${label}): ${d}`);
+    }
+
+    // 2. XML feed in CJK encoding via <?xml encoding="...">
+    const xmlPre = enc.encode(`<?xml version="1.0" encoding="${label}"?><rss><channel><title>`);
+    const xmlMid = enc.encode(`</title><item><title>`);
+    const xmlPost = enc.encode(`</title><link>https://cjk.example/1</link></item></channel></rss>`);
+    const feedRaw = new Uint8Array(xmlPre.length + c.bytes.length + xmlMid.length + c.bytes.length + xmlPost.length);
+    let off = 0;
+    feedRaw.set(xmlPre, off); off += xmlPre.length;
+    feedRaw.set(c.bytes, off); off += c.bytes.length;
+    feedRaw.set(xmlMid, off); off += xmlMid.length;
+    feedRaw.set(c.bytes, off); off += c.bytes.length;
+    feedRaw.set(xmlPost, off);
+
+    const td = getCharsetDecoder(c.labels[0]!)!;
+    const expectedXml = td.decode(feedRaw);
+    const tsFeed = normFeedTs(parseFeed(expectedXml, "https://cjk.example/feed.xml"));
+    const blFeed = wasmParseFeedBytes(feedRaw, "https://cjk.example/feed.xml");
+    cjkChecks++;
+    const df = diffObjects(tsFeed, blFeed);
+    if (df) {
+      cjkMismatches++;
+      console.log(`MISMATCH CJK feed (${label}): ${df}`);
+    }
+  }
+}
+console.log(`CJK matrix (7 encodings, all WHATWG labels + aliases, mail + feeds): checks=${cjkChecks}, mismatches=${cjkMismatches}`);
 
 // =============================================================================
 // 2. Real Public Feed Corpora (feed-rs + feedparser)
@@ -833,8 +1000,8 @@ function genMail(i: number): Uint8Array {
   }
 
   if (kind === 4) {
-    // HTML with <meta charset> sniff, or UTF-16, or replacement encoding
-    const sub = i % 3;
+    // HTML with <meta charset> sniff, UTF-16, replacement encoding, or CJK + HTML entities
+    const sub = i % 5;
     if (sub === 0) {
       const head = enc.encode(hdrs.join(eol) + eol + "Content-Type: text/html" + eol + eol + '<meta charset="iso-8859-1"><p>');
       const tail = new Uint8Array([0xe9, 0x3c, 0x2f, 0x70, 0x3e]);
@@ -849,8 +1016,30 @@ function genMail(i: number): Uint8Array {
       out.set(head, 0);
       out.set(body, head.length);
       return out;
-    } else {
+    } else if (sub === 2) {
       return enc.encode(hdrs.join(eol) + eol + "Content-Type: text/html; charset=iso-2022-kr" + eol + eol + "<script>x</script>");
+    } else if (sub === 3) {
+      // CJK message (rotating through Shift_JIS / EUC-JP / ISO-2022-JP / GBK / Big5 / EUC-KR)
+      const c = CJK_CASES[i % CJK_CASES.length]!;
+      const lbl = c.labels[i % c.labels.length]!;
+      const head = enc.encode(
+        `From: =?${lbl}?B?${c.b64Word}?= <cjk@example.com>${eol}` +
+        `Subject: =?${lbl}?B?${c.b64Word}?=${eol}` +
+        `Content-Type: text/plain; charset=${lbl}${eol}${eol}`,
+      );
+      const out = new Uint8Array(head.length + c.bytes.length);
+      out.set(head, 0);
+      out.set(c.bytes, head.length);
+      return out;
+    } else {
+      // Mixed plain + HTML triggering htmlToText with full HTML5 named entities
+      const b = `ent_${i}`;
+      const ent = entityKeys[i % entityKeys.length]!;
+      return enc.encode(
+        hdrs.join(eol) + eol + `Content-Type: multipart/mixed; boundary="${b}"${eol}${eol}` +
+        `--${b}${eol}Content-Type: text/plain${eol}${eol}Plain${eol}` +
+        `--${b}${eol}Content-Type: text/html${eol}${eol}<p>Entity: ${ent} &copy &notit; &#146;</p>${eol}--${b}--${eol}`,
+      );
     }
   }
 

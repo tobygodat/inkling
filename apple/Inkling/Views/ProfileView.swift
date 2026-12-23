@@ -200,8 +200,7 @@ struct ProfileView: View {
     private func row(_ route: PinnedShortcut, id: String, detail: String) -> some View {
         let pinned = navigator.isPinned(route)
         return NavigationLink(value: PhoneRoute.destination(route)) {
-            label(route.title, icon: route.symbol, detail: detail, pinned: pinned,
-                  iconColor: route == .provider ? Color(palette.ask) : nil)
+            label(route.title, icon: route.symbol, detail: detail, pinned: pinned)
         }
         .buttonStyle(InklingRowPressStyle())
         .contextMenu { pinOptions(route) }
@@ -210,12 +209,12 @@ struct ProfileView: View {
 
     /// `mark` ends the row with what a tap does; without one it is at work.
     private func label(_ title: String, icon: String, detail: String,
-                       pinned: Bool = false, mark: String? = "chevron.right", iconColor: Color? = nil) -> some View {
+                       pinned: Bool = false, mark: String? = "chevron.right") -> some View {
         let layout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: Space.tight))
                                                         : AnyLayout(HStackLayout(spacing: Space.near))
         return HStack(spacing: Space.row) {
             Image(systemName: icon).rowSymbol()
-                .foregroundStyle(iconColor ?? Color(palette.ink))
+                .foregroundStyle(Color(palette.ink))
                 .accessibilityHidden(true)
             layout {
                 Text(title)

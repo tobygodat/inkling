@@ -36,6 +36,7 @@ struct RootView: View {
         }
         .task {
             shelf.account.startBackgroundSync()
+            await shelf.finishArticles()
         }
         #if os(iOS)
         .onChange(of: phase, initial: true) {
@@ -50,6 +51,7 @@ struct RootView: View {
         .onChange(of: phase) {
             if phase == .active {
                 shelf.account.syncNow()
+                Task { await shelf.finishArticles() }
             } else {
                 shelf.flushPlaces()
             }
@@ -226,7 +228,7 @@ struct PhoneRoot: View {
             .environment(\.palette, paper)
             .preferredColorScheme(paper.isDark ? .dark : .light)
             .tint(Color(paper.ink))
-            .presentationDetents([.height((shelf.asker.suggestions.isEmpty ? 186 : 264) + (shelf.asker.selected != nil ? 52 : 0)), .large])
+            .presentationDetents([.height(shelf.asker.selected != nil ? 238 : 186), .large])
             .presentationBackground(Color(paper.ground))
     }
 
@@ -375,18 +377,18 @@ private struct PhoneDestination: View {
         case .profile:
             ProfileView()
                 .navigationTitle("Profile")
-                .phoneListPage(root: nil, place: nil, depth: 1)
+                .phoneListPage(root: nil, depth: 1)
         case .destination(let destination):
             HubDestination(route: destination)
         case .sourceItems(let id):
             SourceItems(id: id)
-                .phoneListPage(root: nil, place: nil, depth: 3)
+                .phoneListPage(root: nil, depth: 3)
         case .notebooks:
             ImportedHighlights()
-                .phoneListPage(root: nil, place: nil, depth: 3)
+                .phoneListPage(root: nil, depth: 3)
         case .notebook(let id):
             NotebookView(id: id)
-                .phoneListPage(root: nil, place: nil, depth: 4)
+                .phoneListPage(root: nil, depth: 4)
         case .reader(let id):
             PhoneReader(id: id, slot: slot)
         case .document(let id):
@@ -419,9 +421,7 @@ private struct HubDestination: View {
 
     var body: some View {
         destination
-            .phoneListPage(root: pinned ? .shortcut(route) : nil,
-                           place: route == .highlights || route == .archive ? .screen(.profile) : nil,
-                           depth: pinned ? 0 : 2)
+            .phoneListPage(root: pinned ? .shortcut(route) : nil, depth: pinned ? 0 : 2)
     }
 
     @ViewBuilder private var destination: some View {

@@ -1,27 +1,21 @@
 import InklingCore
 import SwiftUI
 
-/// The contextual prompt above the phone tabs or at the foot of the Mac window.
+#if os(macOS)
+/// The contextual prompt at the foot of the window.
 struct AskBar: View {
     @Environment(Shelf.self) private var shelf
     @Environment(\.palette) private var palette
 
     let place: AskPlace
 
-    #if os(iOS)
-    static let height: CGFloat = 48
-    #endif
-
     var body: some View {
-        HStack(spacing: Space.tight) {
-            #if os(iOS)
-            AskClip().accessibilityIdentifier("ask-add")
-            #else
+        HStack(spacing: 4) {
             Button {
                 shelf.asker.openAdd()
             } label: {
                 Image(systemName: "paperclip")
-                    .foregroundStyle(Color(palette.ask))
+                    .foregroundStyle(Color(palette.ink))
                     .font(.system(size: 15, weight: .semibold))
                     .frame(width: 38, height: 38)
                     .contentShape(Circle())
@@ -29,58 +23,40 @@ struct AskBar: View {
             .buttonStyle(InklingPressStyle(scale: 0.90, pressedOpacity: 0.8))
             .accessibilityLabel("Add to question")
             .accessibilityIdentifier("ask-add")
-            #endif
 
             Button {
                 shelf.asker.openComposer()
             } label: {
-                AskPromptLabel(prompt: place.prompt)
+                HStack(spacing: 8) {
+                    Text(shelf.asker.busy ? "Answering…" : place.prompt)
+                        .font(.inter(.body))
+                        .foregroundStyle(Color(palette.ink).opacity(0.78))
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                    Spacer(minLength: 0)
+                    if shelf.asker.busy {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else if !shelf.asker.turns.isEmpty {
+                        Image(systemName: "bubble.left.and.text.bubble.right")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(Color(palette.muted).opacity(0.75))
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(place.prompt)
             }
             .buttonStyle(InklingPressStyle(scale: 0.985, pressedOpacity: 0.85))
             .accessibilityIdentifier("ask-bar")
         }
-        #if os(macOS)
         .padding(.leading, 4)
         .padding(.trailing, 14)
-        #endif
     }
 }
-
-#if os(iOS)
-/// The same paperclip in the bar and the composer, so it holds still as one becomes the other.
-private struct AskClip: View {
-    @Environment(Shelf.self) private var shelf
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        Button {
-            shelf.asker.openAdd()
-        } label: {
-            Image(systemName: "paperclip")
-                .foregroundStyle(Color(palette.ask))
-                .symbol(.reading, mac: 16)
-                .frame(width: 30, height: 30)
-                .background(Color(palette.ask).opacity(0.10), in: Circle())
-                .frame(width: 44, height: AskBar.height)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(InklingPressStyle(scale: 0.90, pressedOpacity: 0.8))
-        .accessibilityLabel("Add to question")
-    }
-}
-
-/// The composer shows from the line down, but for the prompt, which starts just above it.
-private nonisolated struct BelowTheLine: Shape {
-    /// From the foot of the bar to the top of the prompt.
-    let prompt: CGFloat
-
-    func path(in rect: CGRect) -> Path {
-        let top = min(rect.minY, rect.maxY - prompt)
-        return Path(CGRect(x: rect.minX, y: top, width: rect.width, height: rect.maxY - top))
-    }
-}
-
-/// How far Ask has come out of the bar, for the parts of the composer that weren't in it.
+#else
+/// How far Ask has come up out of the bar.
 private struct AskRise: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var still
     let open: Bool
@@ -95,73 +71,8 @@ private struct AskRise: ViewModifier {
 }
 #endif
 
-/// At the end of the prompt: an answer on its way, a conversation to go back to, or a way in.
-private struct AskPromptMark: View {
-    @Environment(\.palette) private var palette
-    let asker: Asker
-
-    var body: some View {
-        if asker.busy {
-            ProgressView()
-                .controlSize(.small)
-        } else if !asker.turns.isEmpty {
-            Image(systemName: "bubble.left.and.text.bubble.right")
-                .symbol(.body, weight: .medium, mac: 13)
-                #if os(iOS)
-                .foregroundStyle(Color(palette.ask))
-                #else
-                .foregroundStyle(Color(palette.muted).opacity(0.75))
-                #endif
-        } else {
-            #if os(iOS)
-            Image(systemName: "arrow.up.right")
-                .symbol(.body, weight: .medium, mac: 14)
-                .foregroundStyle(Color(palette.ask))
-            #endif
-        }
-    }
-}
-
-/// A page keeps its own prompt while it slides out under the next one.
-private struct AskPromptLabel: View {
-    let prompt: String
-    @Environment(Shelf.self) private var shelf
-    @Environment(\.palette) private var palette
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        let asker = shelf.asker
-        let words = asker.busy ? "Answering…" : prompt
-        HStack(spacing: Space.near) {
-            Text(words)
-                .font(.inter(.body))
-                #if os(macOS)
-                .foregroundStyle(Color(palette.ink).opacity(0.78))
-                #else
-                .contentTransition(.opacity)
-                .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.touch, value: words)
-                .foregroundStyle(Color(palette.ask))
-                #endif
-                .lineLimit(1)
-                .layoutPriority(1)
-            Spacer(minLength: 0)
-            AskPromptMark(asker: asker)
-        }
-        #if os(iOS)
-        .padding(.trailing, Space.row)
-        .frame(minWidth: 44, maxWidth: .infinity)
-        .frame(height: AskBar.height)
-        #else
-        .frame(maxWidth: .infinity, minHeight: 44)
-        #endif
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(prompt)
-    }
-}
-
-/// The conversation and the composer under it: the bar grown upward, above the keyboard on iPhone
-/// and at the foot of the page on the Mac. With no conversation yet it is the composer alone.
+/// The conversation and the composer under it, grown up out of the tab bar on iPhone and out of the
+/// prompt at the foot of the page on the Mac. With no conversation yet it is the composer alone.
 struct AskPanel: View {
     @Environment(Shelf.self) private var shelf
     @Environment(Navigator.self) private var navigator
@@ -174,8 +85,6 @@ struct AskPanel: View {
     #if os(iOS)
     /// Out of the bar, or on its way.
     var open = true
-    /// The page has a prompt of its own, which the composer's field takes over in place.
-    var fromBar = false
     /// Laid out at its full height, so the line can rise to its top.
     var ready: () -> Void = {}
     #endif
@@ -196,7 +105,7 @@ struct AskPanel: View {
                 #endif
             }
             #if os(iOS)
-            Composer(focused: $focused, open: open, fromBar: fromBar)
+            Composer(focused: $focused, open: open)
             #else
             Composer(focused: $focused)
             #endif
@@ -312,14 +221,10 @@ private struct Composer: View {
     @Environment(Shelf.self) private var shelf
     @Environment(\.palette) private var palette
     @Environment(\.dynamicTypeSize) private var typeSize
-    #if os(iOS)
-    @State private var answeredHere = false
-    @Environment(\.accessibilityReduceMotion) private var still
-    #endif
     var focused: FocusState<Bool>.Binding
     #if os(iOS)
+    @State private var answeredHere = false
     let open: Bool
-    let fromBar: Bool
     #endif
 
     var body: some View {
@@ -331,8 +236,8 @@ private struct Composer: View {
                 if asker.selected != nil || !asker.attached.isEmpty {
                     chips(asker)
                 }
-                if offerShortcuts && !asker.busy && !asker.readingShortcuts.isEmpty {
-                    ReadingShortcuts(asker: asker) { suggestion in
+                if offerShortcuts && !asker.busy && !asker.shortcuts.isEmpty {
+                    AskShortcuts(asker: asker) { suggestion in
                         asker.run(suggestion)
                         focused.wrappedValue = false
                     }
@@ -340,10 +245,8 @@ private struct Composer: View {
             }
             .padding(.top, Space.near)
             .modifier(AskRise(open: open, wait: 0.1))
-            // The bar's own row, in the bar's own place.
             HStack(alignment: .bottom, spacing: Space.tight) {
-                AskClip()
-                    .accessibilityIdentifier("ask-composer-add")
+                add
                 field(asker)
                     .accessibilitySortPriority(1)
                 if !asker.draft.isEmpty {
@@ -359,18 +262,10 @@ private struct Composer: View {
                     .buttonStyle(InklingPressStyle())
                     .accessibilityLabel("Clear question")
                     .accessibilityIdentifier("ask-clear")
-                    .frame(height: AskBar.height)
-                    .modifier(AskRise(open: open, wait: 0.05))
+                    .frame(height: Self.fieldHeight)
                 }
             }
-            .overlay(alignment: .trailing) {
-                if fromBar {
-                    AskPromptMark(asker: asker).padding(.trailing, Space.row).modifier(AskRise(open: !open, wait: 0))
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-            }
-            .modifier(AskRise(open: open || fromBar, wait: 0.05))
+            .modifier(AskRise(open: open, wait: 0.05))
             HStack(spacing: Space.tight) {
                 provider
                 Spacer(minLength: 0)
@@ -453,12 +348,7 @@ private struct Composer: View {
     private func field(_ asker: Asker) -> some View {
         @Bindable var asker = asker
         let prompt = typeSize.isAccessibilitySize ? "Ask a question" : asker.place.prompt
-        #if os(iOS)
-        let hint: Text? = nil
-        #else
-        let hint = palette.prompt(prompt)
-        #endif
-        return TextField("", text: $asker.draft, prompt: hint, axis: vertical ? .vertical : .horizontal)
+        return TextField("", text: $asker.draft, prompt: palette.prompt(prompt), axis: vertical ? .vertical : .horizontal)
             .lineLimit(1...5)
             .textFieldStyle(.plain)
             .font(.inter(.reading, mac: 16))
@@ -469,30 +359,27 @@ private struct Composer: View {
             .accessibilityLabel(asker.place.prompt)
             .accessibilityIdentifier("ask-field")
             #if os(iOS)
-            .modifier(AskRise(open: open || !fromBar || asker.draft.isEmpty, wait: 0))
             .padding(.vertical, Space.row)
-            .frame(minHeight: AskBar.height)
-            .background(alignment: .leading) {
-                // The bar's words, drawn here so they fade from violet as the field takes them over,
-                // and come back in place of a question left unsent.
-                if fromBar || asker.draft.isEmpty {
-                    Text(prompt)
-                        .font(.inter(.body))
-                        .foregroundStyle(Color(open ? palette.muted : palette.ask))
-                        .opacity(asker.draft.isEmpty || !open ? 1 : 0)
-                        .animation(still ? InklingMotion.reduced : InklingMotion.place, value: open)
-                        .lineLimit(1)
-                        .accessibilityHidden(true)
-                }
-            }
+            .frame(minHeight: Self.fieldHeight)
             #endif
     }
 
-    #if os(macOS)
+    #if os(iOS)
+    private static let fieldHeight: CGFloat = 48
+    #endif
+
     private var add: some View {
         Button {
             shelf.asker.openAdd()
         } label: {
+            #if os(iOS)
+            Image(systemName: "plus")
+                .symbol(.reading, weight: .medium, mac: 16)
+                .frame(width: 32, height: 32)
+                .background(Color(palette.segment), in: Circle())
+                .frame(width: 44, height: Self.fieldHeight)
+                .contentShape(Rectangle())
+            #else
             Image(systemName: "paperclip")
                 .font(.system(size: 15, weight: .semibold))
                 .frame(width: 32, height: 32)
@@ -500,15 +387,14 @@ private struct Composer: View {
                     Circle()
                         .fill(palette.isDark ? Color.white.opacity(0.13) : Color(palette.segment))
                 )
-                .frame(width: target, height: target)
                 .contentShape(Circle())
+            #endif
         }
         .buttonStyle(InklingPressStyle(scale: 0.90, pressedOpacity: 0.8))
-        .foregroundStyle(Color(palette.ask))
+        .foregroundStyle(Color(palette.ink))
         .accessibilityLabel("Add to question")
         .accessibilityIdentifier("ask-composer-add")
     }
-    #endif
 
     private var provider: some View {
         Button {
@@ -555,7 +441,7 @@ private struct Composer: View {
                 .symbol(asker.busy ? .small : .body, weight: .bold, mac: asker.busy ? 11 : 14)
                 .foregroundStyle(Color(empty && !asker.busy ? palette.muted : palette.surface))
                 .frame(width: 32, height: 32)
-                .background(Circle().fill(Color(empty && !asker.busy ? palette.segment : palette.ask)))
+                .background(Circle().fill(Color(empty && !asker.busy ? palette.segment : palette.ink)))
                 .contentTransition(.symbolEffect(.replace))
                 .frame(width: target, height: target)
                 .contentShape(Circle())
@@ -587,7 +473,7 @@ private struct Composer: View {
 }
 
 #if os(iOS)
-private struct ReadingShortcuts: View {
+private struct AskShortcuts: View {
     @Environment(\.palette) private var palette
     let asker: Asker
     let run: (AskSuggestion) -> Void
@@ -601,14 +487,14 @@ private struct ReadingShortcuts: View {
     }
 
     private var actions: some View {
-        ForEach(asker.readingShortcuts) { choice in
+        ForEach(asker.shortcuts) { choice in
             Button { run(choice) } label: {
                 Label(asker.shortcutTitle(choice), systemImage: choice.symbol)
                     .font(.inter(.small, weight: .medium))
-                    .foregroundStyle(Color(palette.ask))
+                    .foregroundStyle(Color(palette.ink))
                     .padding(.horizontal, Space.row)
                     .padding(.vertical, Space.near)
-                    .background(Color(palette.ask).opacity(0.09), in: .capsule)
+                    .background(Color(palette.segment), in: .capsule)
                     .frame(minHeight: 44)
                     .contentShape(.rect)
             }
@@ -620,18 +506,20 @@ private struct ReadingShortcuts: View {
 }
 #endif
 
-/// What goes with a question: the screen it is asked from, the selection, an attached book.
-private struct Chip: View {
+/// Something chosen, which a tap takes off again: what goes with a question, a filter of the Inbox.
+struct Chip: View {
     @Environment(\.palette) private var palette
-    let symbol: String
+    var symbol: String?
     let words: String
     var on: Bool? = nil
     var toggle: (() -> Void)? = nil
 
     var body: some View {
         let label = HStack(spacing: Space.tight.mac(5)) {
-            Image(systemName: symbol)
-                .symbol(.small, weight: .medium, mac: 11)
+            if let symbol {
+                Image(systemName: symbol)
+                    .symbol(.small, weight: .medium, mac: 11)
+            }
             Text(words)
                 .font(.inter(.small, weight: .medium, mac: 12))
                 .lineLimit(1)
@@ -759,7 +647,8 @@ private struct CitationRow: View {
     }
 }
 
-/// The + sheet: what fits the screen, as large tiles, then what can go with the question.
+/// What can go with the question. On the Mac what fits the screen comes first, as large tiles; the
+/// iPhone has that in the composer.
 struct AskAddSheet: View {
     @Environment(Shelf.self) private var shelf
     @Environment(\.palette) private var palette
@@ -790,6 +679,7 @@ struct AskAddSheet: View {
             }
             .padding(.bottom, -Space.near)
 
+            #if os(macOS)
             if !asker.suggestions.isEmpty {
                 HStack(spacing: Space.near.mac(10)) {
                     ForEach(asker.suggestions) { suggestion in
@@ -820,6 +710,7 @@ struct AskAddSheet: View {
                     }
                 }
             }
+            #endif
 
             VStack(spacing: 0) {
                 if asker.selected != nil {
@@ -1033,16 +924,14 @@ struct MacAskDock: View {
 
 #if os(iOS)
 /// The paper under the tabs on iPhone, and Ask. The tab bar's line is the paper's top edge: Ask
-/// lifts it into the top of the composer, which grows up around the prompt that was already
-/// there, and reading folds it down to the foot of the screen. It is never a sheet and never dims
-/// the page. A tap above it closes it, and so does putting the keyboard away before anything is
-/// asked.
+/// lifts it into the top of the composer, and reading folds it down to the foot of the screen. It is
+/// never a sheet and never dims the page. A tap above it closes it, and so does putting the keyboard
+/// away before anything is asked.
 struct PhoneAskDock<Tabs: View>: View {
     @Environment(Shelf.self) private var shelf
     @Environment(Navigator.self) private var navigator
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var still
-    @AppStorage("inkling.compactReader") private var compactReader = true
     let folded: Bool
     let drop: CGFloat
     let line: TabLine
@@ -1060,12 +949,6 @@ struct PhoneAskDock<Tabs: View>: View {
         return min(390, max(84, availableHeight - shelf.asker.keyboard - 228))
     }
 
-    private var hasPrompt: Bool {
-        guard !folded else { return false }
-        if case .reading = shelf.asker.place { return !compactReader }
-        return true
-    }
-
     var body: some View {
         let asker = shelf.asker
         let down = folded && !open
@@ -1080,7 +963,7 @@ struct PhoneAskDock<Tabs: View>: View {
             }
             VStack(spacing: 0) {
                 if mounted {
-                    AskPanel(maxTranscriptHeight: transcriptLimit, open: open, fromBar: hasPrompt, ready: rise)
+                    AskPanel(maxTranscriptHeight: transcriptLimit, open: open, ready: rise)
                         .accessibilityAction(.escape) { asker.composing = false }
                         .accessibilityHidden(!asker.composing)
                         .allowsHitTesting(asker.composing)
@@ -1089,7 +972,7 @@ struct PhoneAskDock<Tabs: View>: View {
             }
             .frame(maxWidth: .infinity)
             .frame(height: open ? nil : PhoneTabDock.tabClearance, alignment: .bottom)
-            .clipShape(BelowTheLine(prompt: hasPrompt ? PhoneTabDock.reservedHeight : 0))
+            .clipped()
             .background(alignment: .bottom) { tabs }
             .background(alignment: .top) {
                 paper(faded: open || down)
@@ -1111,8 +994,7 @@ struct PhoneAskDock<Tabs: View>: View {
                 asker.raised = true
                 if mounted { rise() } else { mounted = true }
             } else if mounted {
-                // As a crossfade too: any shorter, and the page's prompt is back under paper still coming down.
-                withAnimation(InklingMotion.place) { open = false } completion: {
+                withAnimation(still ? InklingMotion.reduced : InklingMotion.place) { open = false } completion: {
                     guard !asker.composing else { return }
                     mounted = false
                     settle()

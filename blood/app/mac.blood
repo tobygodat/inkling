@@ -1,0 +1,119 @@
+namespace app
+pub fn window(w: f64, h: f64) -> native.Obj needs { native.Apple } {
+    let win = native.Apple.auto(native.Apple.window(native.get(native.Apple.cls(c"NSWindow"), c"alloc"), native.Apple.sel(c"initWithContentRect:styleMask:backing:defer:"), native.frame(0.0, 0.0, w, h), 15, 2, false))
+    native.set(win, c"setReleasedWhenClosed:", native.nil())
+    let _ = native.get(win, c"center")
+    win
+}
+pub fn desktop() needs { Library, Settings, Events, native.Apple } {
+    let application = native.get(native.Apple.cls(c"NSApplication"), c"sharedApplication")
+    let win = window(1280.0, 800.0)
+    let root = shell(native.frame(0.0, 0.0, 1280.0, 800.0))
+    native.set(win, c"setContentView:", root)
+    menus(application, root)
+    let prefs = window(420.0, 164.0)
+    native.set(prefs, c"setTitle:", native.string("Settings"))
+    native.set(prefs, c"setContentView:", settings(root))
+    native.put(store(root), "settings", prefs)
+    native.set(win, c"makeKeyAndOrderFront:", native.nil())
+    let _ = native.get(application, c"run")
+}
+pub fn snapshots() -> u8 needs { Library, Asking, Settings, Events, native.Apple, native.Graphics } {
+    let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), c"environment")
+    let dir = native.text(node(env, "INKLING_DATA_DIR"))
+    if dir.len() == 0 { return 2 }
+    let root = shell(native.frame(0.0, 0.0, 1280.0, 800.0))
+    let db = store(root)
+    let prefs = settings(root)
+    let reader = node(db, "reader")
+    for key in ["modeLabel", "modeValue"] {
+        let v = node(db, key)
+        let frame = native.Apple.bounds(v, native.Apple.sel(c"frame"))
+        let baseline_y = 164.0 - frame.y - frame.h + native.Apple.d(v, native.Apple.sel(c"firstBaselineOffsetFromTop"))
+        if std.f64.abs(baseline_y - 48.0) > 0.5 { return 10 }
+    }
+    dispatch(root, 22)
+    let check = native.make(c"NSMutableDictionary")
+    Settings.load(check, dir)
+    if value(check, "zoom") != 1.0 { return 9 }
+    dispatch(root, 23)
+    let cycles = if value(env, "INKLING_CYCLES") == 1000.0 { 1000u64 } else { 1u64 }
+    for i in 0u64..cycles {
+        let batch = native.pool()
+        dispatch(root, 20)
+        if value(db, "page") != 0.0 { return 4 }
+        dispatch(root, 10 + i % 3)
+        if node(db, "reader") != reader || value(db, "page") != 1.0 { return 5 }
+        native.Apple.pop(batch)
+    }
+    dispatch(root, 10)
+    native.Apple.size(root, native.Apple.sel(c"setFrameSize:"), native.Size { w: 640.0, h: 540.0 })
+    if value(db, "compact") != 1.0 || !native.render(root, false, "$dir/compact.png") { return 6 }
+    native.Apple.size(root, native.Apple.sel(c"setFrameSize:"), native.Size { w: 1280.0, h: 800.0 })
+    if value(db, "compact") != 0.0 { return 7 }
+    for tone in 1u64..3 {
+        dispatch(root, 30 + tone)
+        let name = if tone == 1 { "light" } else { "dark" }
+        if !native.render(prefs, tone == 2, "$dir/$name-settings.png") { return 8 }
+        if !native.render(root, tone == 2, "$dir/$name-inbox.png") { return 3 }
+    }
+    0
+}
+
+pub fn submenu(bar: native.Obj, title: str) -> native.Obj needs { native.Apple } {
+    let item = native.make(c"NSMenuItem")
+    let menu = native.make(c"NSMenu")
+    native.set(menu, c"setTitle:", native.string(title))
+    native.set(menu, c"setAutoenablesItems:", native.nil())
+    native.set(item, c"setSubmenu:", menu)
+    native.set(bar, c"addItem:", item)
+    menu
+}
+pub fn command(menu: native.Obj, root: native.Obj, title: str, key: str, tag: u64, shift: bool) needs { native.Apple } {
+    let item = native.msg_three(menu, native.Apple.sel(c"addItemWithTitle:action:keyEquivalent:"), native.string(title), native.Apple.sel(if tag == 99 { c"terminate:" } else { c"act:" }), native.string(key))
+    if tag != 99 { native.set(item, c"setTarget:", root) }
+    native.set(item, c"setTag:", native.num(tag))
+    if shift { native.set(item, c"setKeyEquivalentModifierMask:", native.num(1179648)) }
+    if tag == 0 { native.set(item, c"setEnabled:", native.nil()) }
+}
+pub fn menus(application: native.Obj, root: native.Obj) needs { native.Apple } {
+    let bar = native.make(c"NSMenu")
+    let app_menu = submenu(bar, "Inkling")
+    command(app_menu, root, "Settings…", ",", 24, false)
+    command(app_menu, root, "Quit Inkling", "q", 99, false)
+    let file = submenu(bar, "File")
+    command(file, root, "New Document", "n", 0, false)
+    command(file, root, "Save Link…", "l", 0, false)
+    command(file, root, "Add Book…", "o", 0, false)
+    command(file, root, "Sync Now", "r", 0, true)
+    let item = submenu(bar, "Item")
+    command(item, root, "Archive", "e", 0, false)
+    command(item, root, "Bring Back", "e", 0, true)
+    command(item, root, "Highlight", "h", 0, true)
+    let nav = submenu(bar, "Go")
+    command(nav, root, "Previous Chapter", "[", 0, false)
+    command(nav, root, "Next Chapter", "]", 0, false)
+    let view = submenu(bar, "View")
+    command(view, root, "Bigger Text", "+", 22, false)
+    command(view, root, "Smaller Text", "-", 23, false)
+    command(view, root, "Inbox", "1", 1, false)
+    command(view, root, "Library", "2", 2, false)
+    command(view, root, "Writing", "3", 3, false)
+    native.set(application, c"setMainMenu:", bar)
+}
+pub fn settings(root: native.Obj) -> native.Obj needs { Library, native.Apple } {
+    let db = store(root)
+    let panel = native.view(.Box, native.frame(0.0, 0.0, 420.0, 164.0))
+    let key = label(db, panel, "modeLabel", "Appearance")
+    let val = label(db, panel, "modeValue", "")
+    native.set(val, c"setFont:", native.font("Inter-Medium", 16.0))
+    baseline(key, 24.0, 48.0, 180.0, 30.0)
+    baseline(val, 232.0, 48.0, 160.0, 30.0)
+    for i in 0u64..3 {
+        let b = button(root, panel, "tone$i", ["System", "Light", "Dark"][i], i + 30)
+        place(b, 24.0 + i.to_f64() * 124.0, 78.0, 118.0, 44.0)
+    }
+    native.put(db, "preferences", panel)
+    refresh(root, false)
+    panel
+}

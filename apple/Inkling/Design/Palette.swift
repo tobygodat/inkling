@@ -33,11 +33,9 @@ nonisolated struct Palette: Equatable {
     #if os(iOS)
     let navigation: PlatformColor
     let progress: PlatformColor
-    let ask: PlatformColor
     #else
     var navigation: PlatformColor { ink }
     var progress: PlatformColor { ink }
-    var ask: PlatformColor { ink }
     #endif
 
     init(_ c: Colors) {
@@ -66,7 +64,6 @@ nonisolated struct Palette: Equatable {
         // The paper may be light in Dark Mode or dark in Light Mode.
         navigation = color(isDark ? 0x91BFF7 : 0x255C95)
         progress = color(isDark ? 0xF2B660 : 0x905700)
-        ask = color(isDark ? 0xC2ABFF : 0x654BA3)
         #endif
     }
 }

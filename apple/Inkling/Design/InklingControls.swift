@@ -10,6 +10,8 @@ import UIKit
 struct InklingPressStyle: ButtonStyle {
     var scale: CGFloat = 0.965
     var pressedOpacity = Opacity.pressed
+    /// Hears of a finger on the button before it has done anything.
+    var pressed: (Bool) -> Void = { _ in }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
@@ -17,6 +19,7 @@ struct InklingPressStyle: ButtonStyle {
             .scaleEffect(configuration.isPressed && !reduceMotion ? scale : 1)
             .opacity(configuration.isPressed ? pressedOpacity : 1)
             .animation(InklingMotion.touch, value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { pressed(configuration.isPressed) }
     }
 }
 

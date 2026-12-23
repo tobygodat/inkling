@@ -2,12 +2,42 @@
 // when a stream disconnects or an import throws. A trapped heap is discarded.
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
+const charsetDecoders = new Map()
+
+function getCharsetDecoder(label) {
+  let td = charsetDecoders.get(label)
+  if (td === undefined) {
+    try { td = new TextDecoder(label, { fatal: false }) } catch { td = null }
+    charsetDecoders.set(label, td)
+  }
+  return td
+}
+
+export function instantiate(module) {
+  let inst
+  const imports = {
+    env: {
+      ink_decode_charset(lp, ll, bp, bl, op, oc) {
+        const mem = new Uint8Array(inst.exports.memory.buffer)
+        const label = decoder.decode(mem.subarray(lp >>> 0, (lp >>> 0) + (ll >>> 0)))
+        const td = getCharsetDecoder(label)
+        if (!td) return -1
+        const utf8 = encoder.encode(td.decode(mem.subarray(bp >>> 0, (bp >>> 0) + (bl >>> 0))))
+        if (utf8.length <= (oc >>> 0)) mem.set(utf8, op >>> 0)
+        return utf8.length
+      }
+    }
+  }
+  inst = new WebAssembly.Instance(module, imports)
+  return inst
+}
+
 export function transition(module, state) {
   return invokeWasm(module,"ink_step",encoder.encode(JSON.stringify(state)))
 }
 
 export function invokeWasm(module,entry,bytes) {
-  const e = new WebAssembly.Instance(module).exports
+  const e = instantiate(module).exports
   e.__wasm_call_ctors()
   if(!e[entry]) throw Error("Parser unavailable")
   const input = e.blood_alloc(bytes.length,16)

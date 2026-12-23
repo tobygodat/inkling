@@ -27,12 +27,9 @@ struct ItemList<Empty: View, Header: View>: View {
             if groups.allSatisfy(\.items.isEmpty) {
                 VStack(spacing: 0) {
                     #if os(iOS)
-                    if Header.self != EmptyView.self {
-                        header
-                            .padding(.top, Space.tight)
-                            .padding(.bottom, Space.near)
-                            .padding(.horizontal, Space.page)
-                    }
+                    header
+                        .padding(.top, Space.row)
+                        .padding(.horizontal, Space.page)
                     #endif
                     empty
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -66,6 +63,7 @@ struct ItemList<Empty: View, Header: View>: View {
         }
         #endif
         #if os(iOS)
+        .contentMargins(.top, Space.tight, for: .scrollContent)
         .contentMargins(.bottom, Space.end, for: .scrollContent)
         .refreshable {
             if shelf.account.signedIn {
@@ -78,12 +76,10 @@ struct ItemList<Empty: View, Header: View>: View {
 
     @ViewBuilder private var rows: some View {
         #if os(iOS)
-        if Header.self != EmptyView.self {
-            header
-                .listRowBackground(Color(palette.ground))
-                .listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets(top: Space.tight, leading: Space.page, bottom: Space.near, trailing: Space.page))
-        }
+        header
+            .listRowBackground(Color(palette.ground))
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: Space.near, leading: Space.page, bottom: Space.near, trailing: Space.page))
         #endif
         ForEach(groups.filter { !$0.items.isEmpty }, id: \.title) { group in
             if group.title.isEmpty {
@@ -106,6 +102,8 @@ struct ItemList<Empty: View, Header: View>: View {
     private func row(_ item: Item, hideTopSeparator: Bool = false) -> some View {
         #if os(macOS)
         ItemRow(item: item)
+            // The picture stands clear of the selection's edge.
+            .padding(.leading, 6)
             .tag(item.id)
             .contextMenu { actions(item) }
             .listRowSeparatorTint(Color(palette.hairline))
@@ -223,7 +221,7 @@ struct ArchiveUndo: View {
                 .foregroundStyle(Color(palette.surface))
                 .background(Color(palette.ink), in: .rect(cornerRadius: Corner.card))
                 .padding(.horizontal, Space.inset)
-                .padding(.bottom, navigator.searching ? Space.near : PhoneTabDock.reservedHeight + Space.near)
+                .padding(.bottom, navigator.searching ? Space.near : PhoneTabDock.tabClearance + Space.near)
                 .transition(.opacity)
             }
         }

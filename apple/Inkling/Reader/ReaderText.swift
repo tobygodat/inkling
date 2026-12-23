@@ -253,7 +253,6 @@ struct ReaderText: UIViewRepresentable {
     /// Whether the reader's tab is the one showing. A hidden one lays out and recolours nothing.
     let isActive: Bool
     let controls: ReaderControls
-    let compactReader: Bool
 
     func makeCoordinator() -> Coordinator { Coordinator(model: model, palette: palette) }
 
@@ -280,7 +279,7 @@ struct ReaderText: UIViewRepresentable {
             view = fresh
         }
         view.column = column
-        view.footerClearance = PhoneTabDock.readingClearance(compact: compactReader)
+        view.footerClearance = PhoneTabDock.readingClearance
         view.backgroundColor = palette.ground
         view.tintColor = palette.link
         view.alpha = 1
@@ -361,7 +360,7 @@ struct ReaderText: UIViewRepresentable {
         context.coordinator.isTabActive = isActive
         context.coordinator.controls = controls
         view.tabHidden = !isActive
-        view.footerClearance = PhoneTabDock.readingClearance(compact: compactReader)
+        view.footerClearance = PhoneTabDock.readingClearance
         if palette != context.coordinator.palette { context.coordinator.repaper(palette) }
         if model.rendered.text !== context.coordinator.coloured { context.coordinator.recolour() }
         context.coordinator.repaint()

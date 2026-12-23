@@ -38,7 +38,6 @@ struct ReadingTracker: View {
 /// The bar's way to the reading details: how long is left, under the title once the headline has
 /// scrolled away.
 struct Place: View {
-    @AppStorage("inkling.compactReader") private var compactReader = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.pageEnd) private var end
     @Environment(Shelf.self) private var shelf
@@ -64,7 +63,7 @@ struct Place: View {
                     .lineLimit(1)
                     .contentTransition(reduceMotion ? .opacity : .numericText())
                     .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.touch, value: text)
-                    if compactReader && model?.highlights.isEmpty == false {
+                    if model?.highlights.isEmpty == false {
                         Image(systemName: "highlighter")
                             .font(.inter(.small, weight: .medium))
                             .accessibilityHidden(true)

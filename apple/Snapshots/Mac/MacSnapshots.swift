@@ -48,7 +48,7 @@ final class MacSnapshots {
         #expect(shelf.archive.map(\.title) == ["Resistance to Civil Government"])
         #expect(shelf.books.count == 3)
         let walking = try #require(shelf.inbox.first)
-        #expect(walking.picture.map { FileManager.default.fileExists(atPath: $0) } == true, "an article's first picture is its row's")
+        #expect(walking.picture.map { FileManager.default.fileExists(atPath: $0) } == true, "an article keeps its first picture")
         #expect(walking.icon.map { FileManager.default.fileExists(atPath: $0) } == true, "a picture and a site icon coexist")
         #expect(walking.excerpt?.isEmpty == false)
         let selfReliance = try #require(shelf.inbox.first { $0.title == "Self-Reliance" })

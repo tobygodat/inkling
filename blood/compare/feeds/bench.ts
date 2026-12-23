@@ -75,7 +75,26 @@ function make1MbMessage(): Uint8Array {
 
 const wasmPath = path.resolve(process.cwd(), "blood/out/feeds_wasm.wasm");
 const wasmBytes = fs.readFileSync(wasmPath);
-const { instance } = await WebAssembly.instantiate(wasmBytes);
+const charsetDecoders = new Map<string, TextDecoder | null>();
+let wasmInst!: WebAssembly.Instance;
+const { instance } = await WebAssembly.instantiate(wasmBytes, {
+  env: {
+    ink_decode_charset(lp: number, ll: number, bp: number, bl: number, op: number, oc: number): number {
+      const mem = new Uint8Array((wasmInst.exports.memory as WebAssembly.Memory).buffer);
+      const label = dec.decode(mem.subarray(lp >>> 0, (lp >>> 0) + (ll >>> 0)));
+      let td = charsetDecoders.get(label);
+      if (td === undefined) {
+        try { td = new TextDecoder(label, { fatal: false }); } catch { td = null; }
+        charsetDecoders.set(label, td);
+      }
+      if (!td) return -1;
+      const utf8 = enc.encode(td.decode(mem.subarray(bp >>> 0, (bp >>> 0) + (bl >>> 0))));
+      if (utf8.length <= (oc >>> 0)) mem.set(utf8, op >>> 0);
+      return utf8.length;
+    },
+  },
+});
+wasmInst = instance;
 const ex = instance.exports as Record<string, any>;
 if (ex.__wasm_call_ctors) ex.__wasm_call_ctors();
 
