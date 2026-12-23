@@ -534,3 +534,73 @@ a loading spinner, so its full-window numbers include that transient
 state. The writer reset the shared search prompt after list layout.
 I moved the Mac prompt update after that step and adjusted settings
 controls and sidebar baselines for a second comparison.
+
+### Phone after the reader merge
+
+[51271118496](https://github.com/tobygodat/apple-cloud/actions/runs/51271118496)
+at f192099 passed 10/11 unchanged methods. Sign-in, sync, feeds and
+Readwise, Profile from every tab, pin editing, interrupted import,
+following and filing, sharing from other sources and Library filters
+and Archive passed. So did the missing-icon, reading-line and reversible
+swipe methods. All 40 images were inspected. The remaining method got
+through filter scrubbing, unread and site selection and chip removal,
+then failed ListJourneys.swift:64. A 14-point rolling tap on Ask did
+not leave the panel open. Keeping the button alive during a dock pan
+made it possible to open the composer on the pan and then immediately
+toggle it off on touch-up. At c4fb575 both paths call the same phone
+open action and only the first call collects the selection.
+
+[51270789497](https://github.com/tobygodat/apple-cloud/actions/runs/51270789497)
+at c794c66 passed 4/8 methods. Readwise backfill and refresh, tab return
+without flitter, ShellPictures and SettingsPictures passed. Search
+accepted typing, returned with Walking still filtered, and cleared on
+close. I inspected 86 images, including 20 against the Swift captures
+from 51265906302. A spare magnifier was visible beside All until search
+opened. At 02e5821 the text field owns that view from the start.
+
+These are the four failures in the unchanged PhoneSnapshots.swift file.
+
+| Method | Last verified | Stop |
+| --- | --- | --- |
+| testEveryScreenInLightAndDark | List, Profile, Customize, Archive, Appearance and Highlights in both tones | 227, the reader's Match tabs to reading paper switch was not hittable |
+| testImportReaderBooksAndFiles | Imported the book and files, opened Walden and marked it finished | 2024, reader archive label did not change to Bring back to Library |
+| testReadSourceNotesAndPreview | Long press restored the picture and icon under the original ID and added date. Offline retry, following a preview link and returning from the browser worked | 1188, Back after opening the external site did not restore the Tide preview title |
+| testReceiveSharedArticle | Extension, offline queue, Details with Copy link, retry and opening the downloaded article worked | 1049, reader archive label did not change to Bring back to Inbox |
+
+Both archive assertions expect the destination. The reader uses the
+shorter “Bring back” label. Those assertions leave the later persistence
+and finish checks unverified. Reader controls and navigation belong to
+the reader implementation. The Swift methods were not changed.
+
+### Mac after the search and settings adjustments
+
+[51273127895](https://github.com/tobygodat/apple-cloud/actions/runs/51273127895)
+at ffb0024 passed 284/284 workspace tests, the two Swift Mac methods and
+the Blood settings, account and list proof. I inspected all 59 PNGs,
+including 23 native-size Swift/Blood pairs. The table shows pairs of list
+columns without the reader and entire frames for the independent panels.
+The links open examples with Swift on the left.
+
+| Screen | Pixels | Differing Light | Differing Dark |
+| --- | ---: | ---: | ---: |
+| Inbox | 462,400 | 33,236 | 38,412 |
+| Feeds in Inbox | 462,400 | 32,838 | 38,013 |
+| Library | 462,400 | 32,604 | 50,532 |
+| Comfortable Inbox | 462,400 | 45,664 | — |
+| [Reading](images/lists/mac-settings-ffb0024.png) | 277,200 | 24,311 | 35,243 |
+| Profile | 303,600 | 24,308 | 24,578 |
+| [Account](images/lists/mac-settings-account-ffb0024.png) | 298,320 | 29,280 | 29,858 |
+| [Archive](images/lists/mac-settings-archive-ffb0024.png) | 289,280 | 19,585 | 19,370 |
+| [Feeds](images/lists/mac-settings-feeds-ffb0024.png) | 290,400 | 36,796 | 37,436 |
+| Highlights | 276,480 | 32,863 | 33,056 |
+| Sign in | 298,320 | 22,769 | 23,043 |
+| Save Link | 92,000 | 9,412 | 25,381 |
+
+The Inbox window including the reader differed at 241,291/1,024,000
+pixels in Light and 245,532 in Dark. The Swift Dark Feeds and Library
+reader captures still showed loading states. The correct search prompt
+is now visible and Highlights has the filled field. Mac text appears
+heavier, the title bar buttons sit higher, the selected sidebar fill
+differs and the field focus, stepper, swatch and segment edges differ.
+Archive has an extra final separator. Swift captured the window server
+and Blood cached AppKit views without ordering a window onscreen.
