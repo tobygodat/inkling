@@ -25,6 +25,45 @@ priv fn reader_paint(db:native.Obj,m:native.Obj,start:u64,end:u64) needs { nativ
     }
 }
 
+priv fn reader_moving(v:native.Obj) -> bool needs { native.Apple } {
+    native.get(v,c"isDragging").bits()!=0 || native.get(v,c"isDecelerating").bits()!=0 || native.get(v,c"isTracking").bits()!=0
+}
+
+priv fn reader_hold_paint(db:native.Obj,m:native.Obj,start:u64,end:u64) needs { native.Apple } {
+    let view=node(db,"reader")
+    let lm=native.get(view,c"textLayoutManager")
+    let offset=bounds(view).y
+    let held=reader_anchor(lm,offset+80.0)
+    let screen=if held is .Some((at,f)) { reader_top(lm,at,f)-offset } else { 0.0 }
+    let layout=value(db,"layout")
+    save(db,"layout",1.0)
+    defer save(db,"layout",layout)
+    reader_paint(db,m,start,end)
+    reader_ensure_layout(lm,start,end)
+    let _=native.get(view,c"setNeedsLayout")
+    let _=native.get(view,c"layoutIfNeeded")
+    if held is .Some((at,f)) && !reader_moving(view) {
+        let y=reader_top(lm,at,f)-screen
+        let drift=std.f64.abs(y-bounds(view).y)
+        if drift>0.05 && drift<60.0 { native.Apple.size(view,native.Apple.sel(c"setContentOffset:"),native.Size { w:0.0,h:y }) }
+    }
+}
+
+pub fn reader_paint_target(db:native.Obj,m:native.Obj,at:u64) needs { native.Apple } {
+    if node(db,"reader.sweep")==native.nil() { return }
+    let len=native.get(node(m,"reader.text"),c"length").bits()
+    let lo=std.num.max(at,3000u64)-3000
+    let hi=std.num.min(len,at+6000)
+    let old_lo=value(m,"reader.lo").to_u64()
+    let old_hi=value(m,"reader.hi").to_u64()
+    if old_lo<=lo && hi<=old_hi { return }
+    reader_paint(db,m,lo,hi)
+    if lo<=old_hi && hi>=old_lo {
+        save(m,"reader.lo",std.num.min(lo,old_lo).to_f64())
+        save(m,"reader.hi",std.num.max(hi,old_hi).to_f64())
+    }
+}
+
 pub fn reader_stop_sweep(db:native.Obj) needs { native.Apple } {
     let _=native.get(node(db,"reader.sweep"),c"invalidate")
     reader_drop(db,"reader.sweep")
@@ -32,6 +71,7 @@ pub fn reader_stop_sweep(db:native.Obj) needs { native.Apple } {
 
 pub fn reader_sweep(db:native.Obj) needs { native.Apple } {
     let m=node(db,"reader.model")
+    if value(db,"tab")==2.0 || value(db,"page")!=1.0 || node(m,"reader.goal")!=native.nil() || reader_moving(node(db,"reader")) { return }
     let lo=value(m,"reader.lo").to_u64()
     let hi=value(m,"reader.hi").to_u64()
     let len=native.get(node(m,"reader.text"),c"length").bits()
@@ -41,7 +81,7 @@ pub fn reader_sweep(db:native.Obj) needs { native.Apple } {
         save(m,"reader.hi",end.to_f64())
     } else if lo>0 {
         let start=std.num.max(lo,6000u64)-6000
-        reader_paint(db,m,start,lo)
+        reader_hold_paint(db,m,start,lo)
         save(m,"reader.lo",start.to_f64())
     } else { reader_stop_sweep(db) }
 }
@@ -58,15 +98,17 @@ pub fn reader_recolor(root:native.Obj,m:native.Obj,p:native.Palette) needs { nat
     save(m,"reader.ink",p.ink.to_f64())
     let at=value(m,"reader.anchor").to_u64()
     let len=native.get(node(m,"reader.text"),c"length").bits()
-    let lo=std.num.max(at,3000u64)-3000
-    let hi=std.num.min(len,at+6000)
-    reader_paint(db,m,lo,hi)
+    let lo=std.num.max(at,6000u64)-6000
+    let hi=std.num.min(len,at+10000)
+    reader_hold_paint(db,m,lo,hi)
     if lo==0 && hi==len { return }
     save(m,"reader.lo",lo.to_f64())
     save(m,"reader.hi",hi.to_f64())
     let link=native.msg_two(native.Apple.cls(c"CADisplayLink"),native.Apple.sel(c"displayLinkWithTarget:selector:"),root,native.Apple.sel(c"readerSweep:"))
     native.put(db,"reader.sweep",link)
+    native.set(link,c"setPaused:",native.num(1))
     let _=native.msg_two(link,native.Apple.sel(c"addToRunLoop:forMode:"),native.get(native.Apple.cls(c"NSRunLoop"),c"mainRunLoop"),native.common_modes())
+    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerResumeSweep:"),link,0.8)
 }
 
 pub fn reader_wash(db:native.Obj,snapshot:native.Obj) needs { native.Apple,native.Graphics } {

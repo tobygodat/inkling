@@ -1,7 +1,7 @@
 namespace app
 
 pub fn reader_register(cls:native.Obj) -> bool needs { native.Apple,ReaderEvents } {
-    for selector in [c"readerActivityItem:",c"readerCheckpoint:",c"readerBackground:",c"readerActive:",c"readerSpoke:",c"readerStop:",c"readerTouched:",c"readerSample:",c"readerFrame:",c"readerPick:",c"readerSlice:",c"readerScroll:",c"readerTap:",c"scrollViewWillBeginDragging:",c"readerSweep:",c"readerWash:"] {
+    for selector in [c"readerActivityItem:",c"readerCheckpoint:",c"readerBackground:",c"readerActive:",c"readerSpoke:",c"readerStop:",c"readerTouched:",c"readerSample:",c"readerFrame:",c"readerPick:",c"readerSlice:",c"readerScroll:",c"readerTap:",c"scrollViewWillBeginDragging:",c"readerSweep:",c"readerResumeSweep:",c"readerWash:"] {
         if !native.method(cls,selector,ReaderEvents.event(),c"v@:@") { return false }
     }
     if !reader_register_pictures() { return false }
@@ -45,18 +45,15 @@ pub fn reader_edit_mark(db:native.Obj,r:native.Range) -> bool needs { native.App
         let bytes=std.sys.Fs.read(path) ?? return false
         all=books.highlights.decode_file_bytes(bytes.view_of()) ?? return false
     }
-    all.sort_by(|a:books.highlights.Highlight,b:books.highlights.Highlight| -> Ordering {
-        if a.chapter<b.chapter { .Less } else if a.chapter>b.chapter { .Greater }
-        else if a.start<b.start { .Less } else if a.start>b.start { .Greater }
-        else if a.made<b.made { .Less } else if a.made>b.made { .Greater } else { .Equal }
-    })
     let keep:Vec<books.highlights.Highlight> = []
     let covered=reader_covers(m,r)
+    let removed=false
     for i in 0u64..all.len() {
         let h=all[i]
         if reader_mark(doc,idx,h,lib.moved_chapter(id,h.chapter)) is .Some(old) {
             if covered is .Some(n) {
-                if i==n && old.location<=r.location && old.location+old.length>=r.location+r.length { continue }
+                if reader_identity(h)==native.text(node(m,"reader.identity$n")) && h.words==native.text(node(m,"reader.quote$n"))
+                    && old.location<=r.location && old.location+old.length>=r.location+r.length { removed=true; continue }
             } else if old.location<draw.location+draw.length && draw.location<old.location+old.length { continue }
         }
         keep.push(h.clone())
@@ -64,6 +61,12 @@ pub fn reader_edit_mark(db:native.Obj,r:native.Range) -> bool needs { native.App
     if covered is .None {
         keep.push(books.highlights.Highlight { chapter:mark.chapter.to_u64(),start:mark.start,end:mark.end,words:mark.words.clone(),made })
     }
+    if covered is .Some(_) && !removed { return false }
+    keep.sort_by(|a:books.highlights.Highlight,b:books.highlights.Highlight| -> Ordering {
+        if a.chapter<b.chapter { .Less } else if a.chapter>b.chapter { .Greater }
+        else if a.start<b.start { .Less } else if a.start>b.start { .Greater }
+        else if a.made<b.made { .Less } else if a.made>b.made { .Greater } else { .Equal }
+    })
     lib.set_highlights(id,keep.view_of()) ?? return false
     true
 }
@@ -80,6 +83,7 @@ pub fn reader_menu(move root:native.Obj,move cmd:native.Obj,move view:native.Obj
         for i in 0u64..3 {
             let a=native.ui_action([title.clone(),"Explain","Ask"][i],ReaderEvents.select())
             native.Apple.associate(a,native.Apple.sel(c"readerRoot"),root,1)
+            native.Apple.associate(a,native.Apple.sel(c"readerTicket"),node(db,"reader.ticket"),1)
             native.Apple.associate(a,native.Apple.sel(c"readerChoice"),native.number(i.to_f64()),1)
             native.Apple.associate(a,native.Apple.sel(c"readerRange"),native.get(ranges,c"firstObject"),1)
             native.set(menu,c"addObject:",a)
@@ -93,6 +97,7 @@ pub fn reader_select(move a:native.Obj) {
     provide { Services,native.Apple,Events } {
         let root=native.Apple.associated(a,native.Apple.sel(c"readerRoot"))
         let db=store(root)
+        if native.Apple.associated(a,native.Apple.sel(c"readerTicket"))!=node(db,"reader.ticket") { return }
         let r=native.text_range(native.Apple.associated(a,native.Apple.sel(c"readerRange")),c"rangeValue")
         let i=native.get(native.Apple.associated(a,native.Apple.sel(c"readerChoice")),c"integerValue").bits()
         let view=node(db,"reader")
@@ -198,6 +203,15 @@ pub fn reader_action(root:native.Obj,tag:u64) needs { native.Apple,Library } {
     let db=store(root)
     let item=node(db,"reader.item")
     let i=value(item,"chapter").to_u64()
+    if tag==251 && native.phone() {
+        let source=native.text(node(node(db,"reader.model"),"reader.source"))
+        let .Some(link)=sources.SharedArticle.parse(source) else { return }
+        let items=native.send(native.Apple.cls(c"NSArray"),c"arrayWithObject:",native.url(link.url))
+        let sheet=native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIActivityViewController"),c"alloc"),native.Apple.sel(c"initWithActivityItems:applicationActivities:"),items,native.nil()))
+        native.set(native.get(sheet,c"popoverPresentationController"),c"setSourceView:",node(db,"reader.share"))
+        native.Apple.present(native.get(root,c"nextResponder"),native.Apple.sel(c"presentViewController:animated:completion:"),sheet,true,native.nil())
+        return
+    }
     if tag>=246 && tag<=250 {
         let ref=node(db,"reader.reference")
         let url=native.text(if tag==250 { node(node(db,"reader.model"),"reader.source") } else { node(ref,"reader.url") })
@@ -285,7 +299,48 @@ pub fn reader_event(move root:native.Obj,move cmd:native.Obj,move sender:native.
         else if cmd==native.Apple.sel(c"readerScroll:") { reader_scrolled(root) }
         else if cmd==native.Apple.sel(c"readerTap:") { reader_tap(root,sender) }
         else if cmd==native.Apple.sel(c"scrollViewWillBeginDragging:") && sender==node(store(root),"reader") { reader_cancel_layout(store(root)); reader_interact(store(root)) }
+        else if cmd==native.Apple.sel(c"readerResumeSweep:") && sender==node(store(root),"reader.sweep") { native.set(sender,c"setPaused:",native.nil()) }
         else if cmd==native.Apple.sel(c"readerSweep:") { reader_sweep(store(root)) }
         else if cmd==native.Apple.sel(c"readerWash:") { reader_wash(store(root),sender) }
     }
 }
+
+/// Profile passes the saved passage, never a filtered row number or a
+/// rendered offset. A reparse can move it to a different chapter.
+pub fn reader_open_passage(root:native.Obj,id:str,h:books.highlights.Highlight) -> bool needs { native.Apple,Library,Settings } {
+    let db=store(root)
+    for tab in 0u64..2 {
+        for row in 0u64..native.get(node(db,"items$tab"),c"count").bits() {
+            let item=entry(db,tab,row)
+            if native.text(node(item,"id"))!=id { continue }
+            native.put(db,"reader.destination",item)
+            native.put(db,"reader.passage",native.string(reader_identity(h)))
+            switch_tab(root,tab+1)
+            save(db,"reader.opening",1.0)
+            open_row(root,1000+row)
+            reader_drop(db,"reader.opening")
+            return true
+        }
+    }
+    false
+}
+
+pub fn reader_destination(root:native.Obj,m:native.Obj) -> bool needs { native.Apple,Library } {
+    let db=store(root)
+    if node(db,"reader.destination")==native.nil() { return false }
+    let target=native.text(node(db,"reader.passage"))
+    let matches=node(db,"reader.destination")==node(db,"reader.item")
+    reader_drop(db,"reader.destination")
+    reader_drop(db,"reader.passage")
+    if !matches { return false }
+    for i in 0u64..value(m,"reader.marks").to_u64() {
+        if target==native.text(node(m,"reader.identity$i")) && value(m,"reader.length$i")>0.0 {
+            reader_jump(root,value(m,"reader.mark$i").to_u64(),0.0,true)
+            return true
+        }
+    }
+    issue(db,"Couldn’t locate this highlight in the current copy.")
+    false
+}
+
+pub fn reader_identity(h:books.highlights.Highlight) -> str { "${h.chapter}/${h.start}/${h.end}/${h.made}" }
