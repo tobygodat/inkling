@@ -21,6 +21,8 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
     provide { Services, native.Apple, Events } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
+        if cmd == native.Apple.sel(c"providerChanged:") { provider_changed(root,native.get(sender,c"object")); return }
+        if cmd == native.Apple.sel(c"modelEnded:") || cmd == native.Apple.sel(c"commitModel:") { flush_model(store(root)); return }
         if cmd == native.Apple.sel(c"profileSearch:") { profile_search(native.get(sender,c"object")); return }
         if cmd == native.Apple.sel(c"rowSwipe:") { row_swipe(root,sender); return }
         if cmd == native.Apple.sel(c"linkChanged:") { link_changed(store(root)); return }
@@ -28,9 +30,9 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
         if cmd == native.Apple.sel(c"itemSearch:") { filter_source(store(root)); return }
         if cmd == native.Apple.sel(c"samplePan:") {
             if native.get(sender,c"state").bits() == 3 {
-                let x = native.Apple.point(sender,native.Apple.sel(c"locationInView:"),native.get(sender,c"view")).w+12.0
+                let x = native.Apple.point(sender,native.Apple.sel(c"locationInView:"),native.get(sender,c"view")).w
                 let n = value(store(root),"slotCount").to_u64()
-                for i in 0u64..n { let (left,w) = dock_cell(bounds(root).w,n,i); if x >= left && x < left+w { dispatch(root,670+i); break } }
+                for i in 0u64..n { let (left,w) = dock_cell(bounds(native.get(sender,c"view")).w,n,i); if x >= left && x < left+w { dispatch(root,670+i); break } }
             }
             return
         }
@@ -39,6 +41,13 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
             let arg = native.Apple.associated(sender,native.Apple.sel(c"inkValue"))
             if arg != native.nil() { native.put(store(root),"profile.value",arg) }
         }
+        if cmd == native.Apple.sel(c"accountInactive:") {
+            flush_model(store(root))
+            save(store(root),"sources.background",1.0)
+            let _ = native.get(node(store(root),"sources.shareTask"),c"cancel")
+            return
+        }
+        if cmd == native.Apple.sel(c"accountActive:") { save(store(root),"sources.background",0.0) }
         if cmd == native.Apple.sel(c"accountTick:") || cmd == native.Apple.sel(c"accountActive:") { account_tick(root,cmd == native.Apple.sel(c"accountActive:")); return }
         if cmd == native.Apple.sel(c"reviewTapped:") { review_tapped(root,sender); return }
         if cmd == native.Apple.sel(c"writerSwipe:") { writer_swipe(store(root),sender); return }
@@ -135,7 +144,7 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
     if cls == native.nil() {
         cls = native.subclass(if native.phone() { c"UIView" } else { c"NSView" }, c"InkShell")
         if cls != native.nil() {
-            for selector in [c"profileSearch:",c"rowSwipe:",c"linkChanged:",c"sourceChanged:",c"itemSearch:",c"samplePan:",c"profileHold:",c"accountTick:",c"accountActive:",c"askScrollBegin:",c"askScroll:",c"writerPaint:",c"writerUndo:",c"reviewTapped:",c"writerSwipe:",c"askChanged:",c"writerFlush:",c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:"] {
+            for selector in [c"providerChanged:",c"commitModel:",c"modelEnded:",c"profileSearch:",c"rowSwipe:",c"linkChanged:",c"sourceChanged:",c"itemSearch:",c"samplePan:",c"profileHold:",c"accountTick:",c"accountActive:",c"accountInactive:",c"askScrollBegin:",c"askScroll:",c"writerPaint:",c"writerUndo:",c"reviewTapped:",c"writerSwipe:",c"askChanged:",c"writerFlush:",c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:"] {
                 if !native.method(cls, selector, Events.event(), c"v@:@") { return native.nil() }
             }
             if !native.phone() && !native.method(cls,c"textView:doCommandBySelector:",Events.review_command(),c"B@:@:") { return native.nil() }
@@ -166,7 +175,6 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
     Settings.load(db,dir)
     reload(db)
     start_account(root)
-    if native.text(node(env,"INKLING_FINISH_ARTICLES")) == "1" || (signed_in(db) && !isolated()) { submit(root,"refresh","") }
     let pace = value(env, "INKLING_PAGE_PACE")
     save(db, "pace", if pace > 0.0 { pace } else { 1.0 })
     if !native.phone() {

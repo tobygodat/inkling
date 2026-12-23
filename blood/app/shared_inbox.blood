@@ -15,68 +15,156 @@ pub fn share_defaults(db: native.Obj) needs { native.Apple } {
     let dest = source_catalog(db).defaults.get_cloned("share") ?? .Inbox
     native.put(defaults,"sharedLinksGoToLibrary",native.number(if dest == .Library { 1.0 } else { 0.0 }))
 }
-pub fn receive(job: native.Obj) needs { IndexGuard,host.Http,native.Apple,std.sys.Clock,sources.Cancellation,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } fails { sources.SourceFailure } {
-    let path = native.text(native.get(native.group(),c"path"))
-    if path.is_empty() { return }
-    let queue = sources.SharedArticleQueue.new("$path/PendingArticles")
-    let failure = sources.SourceFailure { message: "Your shared links couldn’t be opened." }
-    let links = queue.pending() ?? fail failure
-    let dir = directory(job)
+
+pub struct SharedPass {
+    failures: Vec<(str,str)> = []
+    rescan: bool = false
+    received: bool = false
+    stopped: bool = false
+}
+
+/// Each file is a receipt for an outstanding save. A failed fetch, parse,
+/// index write or routing update must leave the original receipt intact.
+pub fn receive_pending(dir: str,queue: sources.SharedArticleQueue) -> SharedPass needs { IndexGuard,Pages,ArticleEvents,std.sys.Clock,sources.Cancellation,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } fails { sources.SourceFailure } {
+    let error = sources.SourceFailure { message: "Your shared links couldn’t be opened." }
+    let links = queue.pending() ?? fail error
     let catalog = sources.SourceCatalog.load(dir)?
+    let pass = SharedPass {}
     for link in links {
-        if native.text(node(job,"sources.op")) == "discard" && native.text(node(job,"sources.url")) == link.url {
-            queue.remove(link) ?? fail failure
-            continue
-        }
+        if sources.Cancellation.is_cancelled() { pass.stopped = true; return pass }
+        ArticleEvents.downloading(link.url)
         let reason = ""
         let .Some(saved) = save_link("$dir/library",link.url,mut reason) else {
-            if node(job,"sources.failed") == native.nil() {
-                native.put(job,"sources.failed",native.string(link.url))
-                native.put(job,"sources.reason",native.string(if reason.is_empty() { "Couldn’t download this article." } else { reason.clone() }))
-            }
+            pass.failures.push((link.url.clone(),if reason.is_empty() { "Couldn’t download this article." } else { reason.clone() }))
             continue
         }
-        if saved.added && catalog.defaults.get_cloned("share") is .Some(dest) && dest != .Automatic && catalog.destinations.get_cloned(saved.id) is .None {
+        let dest = catalog.defaults.get_cloned("share") ?? .Automatic
+        if saved.added && dest != .Automatic && catalog.destinations.get_cloned(saved.id) is .None {
             catalog.destinations.insert(saved.id,dest)
             catalog.save(dir)?
         }
-        save(job,"sources.received",1.0)
-        queue.remove(link) ?? fail failure
+        pass.received = true
+        ArticleEvents.changed()
+        queue.remove(link) ?? fail error
     }
+    // A share can arrive while a previous URL is still in flight. Compare
+    // against the outstanding failures so we do not immediately retry them.
+    let remaining = queue.pending() ?? fail error
+    pass.rescan = remaining.len() > pass.failures.len()
+    pass
 }
+
+pub fn receive(job: native.Obj) needs { IndexGuard,Pages,ArticleEvents,native.Apple,std.sys.Clock,sources.Cancellation,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } fails { sources.SourceFailure } {
+    let path = native.text(native.get(native.group(),c"path"))
+    if path.is_empty() { return }
+    let queue = sources.SharedArticleQueue.new("$path/PendingArticles")
+    if native.text(node(job,"sources.op")) == "discard" {
+        let .Some(link) = sources.SharedArticle.parse(native.text(node(job,"sources.url"))) else { return }
+        queue.remove(link) ?? fail sources.SourceFailure { message: "Your shared links couldn’t be opened." }
+        return
+    }
+    let pass = receive_pending(directory(job),queue)?
+    if pass.received { save(job,"sources.received",1.0) }
+    if pass.stopped { return }
+    if pass.rescan { save(job,"sources.rescan",1.0) }
+    let errors = native.make(c"NSMutableArray")
+    for (url,reason) in pass.failures {
+        let row = native.make(c"NSMutableDictionary")
+        native.put(row,"url",native.string(url))
+        native.put(row,"reason",native.string(reason))
+        native.set(errors,c"addObject:",row)
+    }
+    native.put(job,"sources.failures",errors)
+}
+
+pub fn finished_receiving(db: native.Obj,job: native.Obj) needs { native.Apple } {
+    native.set(db,c"removeObjectForKey:",native.string("sources.importing"))
+    native.set(db,c"removeObjectForKey:",native.string("sources.shareTask"))
+    if node(job,"sources.error") != native.nil() { issue(db,native.text(node(job,"sources.error"))); return }
+    if node(job,"sources.failures") != native.nil() { native.put(db,"sources.failures",node(job,"sources.failures")) }
+    let errors = node(db,"sources.failures")
+    if native.text(node(job,"sources.op")) == "discard" && native.get(errors,c"count").bits() > 0 {
+        native.set(errors,c"removeObjectAtIndex:",native.nil())
+    }
+    let first = native.get(errors,c"firstObject")
+    native.put(db,"sources.url",native.string(native.text(node(first,"url"))))
+    native.put(db,"sources.reason",native.string(native.text(node(first,"reason"))))
+    if value(job,"sources.rescan") > 0.0 { save(db,"sources.rescan",1.0) }
+}
+
 pub fn share_status(root: native.Obj,mount: bool,l: Layout,p: native.Palette) -> f64 needs { native.Apple } {
     let db = store(root)
     if mount {
         let panel = box(db,node(db,"list"),"sources.banner")
+        let _ = label(db,panel,"sources.queueTitle","")
         let _ = label(db,panel,"sources.reasonLabel","")
+        let spin = native.make(c"UIActivityIndicatorView")
+        native.add(panel,spin)
+        native.put(db,"sources.spinner",spin)
         for i in 0u64..3 {
-            let _ = button(root,panel,["share-failure","share-retry","share-remove"][i],["Details","Retry","Remove"][i],781+i)
+            let _ = button(root,panel,["share-retry","share-failure","share-remove"][i],["Retry","Details  ›","Remove"][i],[782u64,781,783][i])
         }
     }
     let panel = node(db,"sources.banner")
-    let active = !native.text(node(db,"sources.url")).is_empty() && value(db,"tab") == 0.0
+    let progress = node(db,"sources.importing")
+    let count = native.get(node(db,"sources.failures"),c"count").bits()
+    let busy = progress != native.nil()
+    let active = (busy || count > 0) && value(db,"tab") == 0.0
     hidden(panel,!active)
     if !active { return 0.0 }
-    place(panel,12.0,value(db,"start")+8.0,l.list-24.0,114.0)
-    native.fill(panel,p.segment,16.0)
+    let address = if busy { progress } else { node(db,"sources.url") }
+    let site = native.text(native.get(native.url(native.text(address)),c"host"))
+    let name = if site.is_empty() { "shared link" } else { site }
+    let tall = l.size > 25.0
+    let width = l.list-24.0
+    let h = if busy { 50.0 } else if tall { 274.0 } else { 132.0 }
+    place(panel,12.0,value(db,"start")+8.0,width,h)
+    native.fill(panel,if busy { p.ground } else { p.segment },16.0)
+    let spin = node(db,"sources.spinner")
+    hidden(spin,!busy)
+    place(spin,6.0,9.0,32.0,32.0)
+    let _ = native.get(spin,if busy { c"startAnimating" } else { c"stopAnimating" })
+    let title = node(db,"sources.queueTitle")
+    let heading = if busy { "Downloading from $name…" } else if count == 1 { "Article still queued" } else { "$count articles still queued" }
+    text(title,native.string(heading))
+    native.identify(title,if busy { "share-importing" } else { "share-queued" },heading)
+    style(title,if busy { "Inter-Regular" } else { "SourceSerif4-Semibold" },if busy { 15.0 } else { 18.0 },if busy { p.muted } else { p.ink })
+    native.set(title,c"setNumberOfLines:",native.num(2))
+    place(title,if busy { 44.0 } else { 16.0 },if busy { 0.0 } else { 6.0 },width-60.0,if busy { 50.0 } else { 30.0 })
     let label = node(db,"sources.reasonLabel")
-    text(label,node(db,"sources.reason"))
-    native.set(label,c"setNumberOfLines:",native.num(2))
-    style(label,"Inter-Medium",16.0,p.ink)
-    place(label,16.0,6.0,l.list-56.0,56.0)
-    let w = (l.list-48.0)/3.0
+    hidden(label,busy)
+    text(label,native.string("$name · ${native.text(node(db,"sources.reason"))}"))
+    native.set(label,c"setNumberOfLines:",native.num(if tall { 4 } else { 2 }))
+    style(label,"Inter-Regular",15.0,p.muted)
+    place(label,16.0,36.0,width-32.0,if tall { 84.0 } else { 44.0 })
+    let w = (width-16.0)/3.0
     for i in 0u64..3 {
-        let b = node(db,["share-failure","share-retry","share-remove"][i])
-        place(b,8.0+w*i.to_f64(),62.0,w,44.0)
+        let b = node(db,["share-retry","share-failure","share-remove"][i])
+        hidden(b,busy)
+        if i == 0 {
+            let retry = if count == 1 { "Retry" } else { "Retry all" }
+            let _ = native.msg_two(b,native.Apple.sel(c"setTitle:forState:"),native.string(retry),native.nil())
+            native.identify(b,"share-retry",retry)
+        }
+        if tall { place(b,8.0,124.0+48.0*i.to_f64(),width-16.0,44.0) }
+        else { place(b,8.0+w*i.to_f64(),82.0,w,44.0) }
         tint(b,p,false)
+        native.fill(b,p.segment,0.0)
     }
-    130.0
+    h+16.0
 }
 pub fn share_action(root: native.Obj,tag: u64) needs { native.Apple,Events } {
     let db = store(root)
     let url = native.text(node(db,"sources.url"))
-    if tag == 781 { choices(root,native.text(node(db,"sources.reason")),url,["Keep for later"],785) }
+    if tag == 781 {
+        native.put(db,"sources.detailURL",native.string(url))
+        choices(root,"Shared link","$url\n\n${native.text(node(db,"sources.reason"))}",["Copy link"],785)
+    }
     if tag == 782 { request_import(root,"receive") }
-    if tag == 783 { choices(root,"Remove this link?",url,["Remove from queue"],784) }
+    if tag == 783 { choices(root,"Remove this link from the queue?",url,["Remove from queue"],784) }
     if tag == 784 { request_import(root,"discard") }
+    if tag == 785 {
+        let address = native.url(native.text(node(db,"sources.detailURL")))
+        native.set(native.get(native.Apple.cls(c"UIPasteboard"),c"generalPasteboard"),c"setURL:",address)
+    }
 }

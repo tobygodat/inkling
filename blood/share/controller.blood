@@ -32,9 +32,17 @@ priv fn detect(text: native.Obj) -> native.Obj needs { native.Apple,Callbacks } 
     let detector = native.msg_two(native.Apple.cls(c"NSDataDetector"),native.Apple.sel(c"dataDetectorWithTypes:error:"),native.num(32),native.nil())
     let matches = Callbacks.matches(detector,native.Apple.sel(c"matchesInString:options:range:"),text,0,native.Range { location: 0,length: n })
     if native.get(matches,c"count").bits() != 1 { return native.nil() }
-    // Use the detector's resolved URL to include domains without a scheme.
-    let link = native.get(native.get(native.get(matches,c"firstObject"),c"URL"),c"absoluteString")
+    // NSDataDetector infers http for a bare domain. Inspect its original
+    // UTF-16 range to distinguish that default from an explicit http link.
+    let found = native.get(matches,c"firstObject")
+    let link = native.get(native.get(found,c"URL"),c"absoluteString")
     let .Some(a) = sources.SharedArticle.parse(native.text(link)) else { return native.nil() }
+    let original = native.text(text)
+    let .Some(r) = native.convert_range(original,native.Apple.selection(found,native.Apple.sel(c"range")),true) else { return native.nil() }
+    let raw = original[r.location..r.location+r.length]
+    if a.url.starts_with("http://") && !std.text.lower(raw).starts_with("http:") {
+        return native.string("https:${a.url[5..a.url.len()]}")
+    }
     native.string(a.url)
 }
 priv fn read(c: native.Obj,first: u64) needs { native.Apple,Callbacks } {
@@ -206,7 +214,9 @@ test "the system detector resolves one schemeless domain and rejects ambiguous o
         let pool = native.pool()
         defer native.Apple.pop(pool)
         let detected = native.text(detect(native.string("Worth reading — example.com/notes.")))
-        assert detected == "http://example.com/notes" || detected == "https://example.com/notes"
+        assert detected == "https://example.com/notes"
+        assert native.text(detect(native.string("🔎 Check http://example.com/notes."))) == "http://example.com/notes"
+        assert native.text(detect(native.string("🔎 Check example.com/notes."))) == "https://example.com/notes"
         assert detect(native.string("example.com and https://www.example.org")) == native.nil()
         assert detect(native.string("mailto:reader@example.com")) == native.nil()
         assert detect(native.string("https://reader:token@example.com/")) == native.nil()

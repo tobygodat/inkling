@@ -37,6 +37,7 @@ pub fn catalog(db: native.Obj) needs { native.Apple, std.sys.Fs } fails { std.sy
     native.put(db,"sources.all",all)
     let sites = native.make(c"NSMutableOrderedSet")
     native.put(db,"allSites",sites)
+    let recent = Vec.new<ArchivedRow>()
     for e in lib.entries() {
         let article = e.format == .Article
         let destination = catalog.destinations.get_cloned(e.id.value) ?? (if e.inbox { catalog.defaults.get_cloned(if e.newsletter { "newsletters" } else { "feeds" }) ?? .Automatic } else { .Automatic })
@@ -44,9 +45,11 @@ pub fn catalog(db: native.Obj) needs { native.Apple, std.sys.Fs } fails { std.sy
         let item = native.make(c"NSMutableDictionary")
         native.put(item,"id",native.string(e.id.value))
         save(item,"settings.article",if article { 1.0 } else { 0.0 })
+        save(item,"sources.restore",if article && !e.newsletter { 1.0 } else { 0.0 })
+        save(item,"sources.library",if library { 1.0 } else { 0.0 })
         native.put(item,"title",native.string(e.title))
         native.set(all,c"addObject:",item)
-        if e.archived != 0 { native.set(archive,c"addObject:",item) }
+        if e.archived != 0 { recent.push(ArchivedRow { stamp: e.archived,index: native.get(all,c"count").bits()-1 }) }
         if e.archived == 0 || (library && native.phone()) { native.set(node(db,if library { "items1" } else { "items0" }),c"addObject:",item) }
         for mark in lib.highlights(e.id) {
             let m = native.make(c"NSMutableDictionary")
@@ -71,6 +74,8 @@ pub fn catalog(db: native.Obj) needs { native.Apple, std.sys.Fs } fails { std.sy
         save(item,"channel",if channel == .Some(.Newsletter) { 3.0 } else if channel == .Some(.Feed) { 4.0 } else if e.inbox && e.newsletter { 3.0 } else if e.inbox { 4.0 } else { 2.0 })
         native.put(item,"kind",native.string(if e.format == .Pdf { "PDF" } else { "Book" }))
     }
+    archive_order(mut recent)
+    for row in recent { native.set(archive,c"addObject:",native.send(all,c"objectAtIndex:",native.num(row.index))) }
     let total = native.get(marks,c"count").bits()
     for id in catalog.notebooks.keys_view() {
         if catalog.notebooks.get_view(id) is .Some(book) { total += book.marks.len() }
@@ -126,4 +131,14 @@ test "an unreadable library index is never a new shelf" {
         assert (try open_library("library")) is .Err(_)
         assert std.sys.Fs.read_text("library/library.json")? == "{"
     }
+}
+
+@derive(Copy) priv struct ArchivedRow { stamp: u64,index: u64 }
+priv fn archive_order(mut rows: Vec<ArchivedRow>) {
+    rows.sort_by { a,b => if a.stamp == b.stamp { a.index.cmp(b.index) } else { b.stamp.cmp(a.stamp) } }
+}
+test "Archive puts recent actions first, keeping library order within the same second" {
+    let rows: Vec<ArchivedRow> = [ArchivedRow { stamp: 3,index: 0 },ArchivedRow { stamp: 5,index: 2 },ArchivedRow { stamp: 5,index: 3 }]
+    archive_order(mut rows)
+    assert rows[0].index == 2 && rows[1].index == 3 && rows[2].index == 0
 }

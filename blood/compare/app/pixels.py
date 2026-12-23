@@ -15,6 +15,7 @@ def srgb(path):
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--pairs", type=Path, help="Also write side-by-side PNGs with Swift on the left")
 parser.add_argument("--run", type=Path, help="Compare both Inbox tones in a paired runner output directory")
+parser.add_argument("--mac-lists", type=Path, help="Compare list columns and full frames from INKLING_MAC_LISTS=1")
 parser.add_argument("--phone-settings", type=Path, help="Compare ShellPictures and SettingsPictures from a paired phone run")
 parser.add_argument("files", nargs="*", type=Path, help="Alternating reference and Blood screenshots")
 args = parser.parse_args()
@@ -31,6 +32,25 @@ if args.run:
         args.files.extend(args.run / side / f"{tone}-inbox.png" for side in ("swift", "mac"))
         args.files.extend(phone(args.run / "iphone" / side, tone + "-shell") for side in ("reference", "shots"))
 names = {}
+list_frames = set()
+if args.mac_lists:
+    for tone in ("light", "dark"):
+        views = ["inbox", "inbox-feeds", "library", "save-link", "settings", "settings-profile",
+                 "settings-account", "settings-archive", "settings-feeds", "settings-highlights", "sign-in"]
+        if tone == "light":
+            views.append("inbox-comfortable")
+        for screen in views:
+            pair = screen
+            if screen == "sign-in":
+                pair = "settings-account"
+            elif screen in ("settings-account", "settings-archive", "settings-feeds", "settings-highlights"):
+                pair = screen.replace("settings-", "signed-")
+            name = f"{tone}-{screen}"
+            ref = args.mac_lists / "swift" / f"{name}.png"
+            args.files.extend((ref, args.mac_lists / "mac" / f"{tone}-{pair}.png"))
+            names[ref] = name
+            if screen.startswith("inbox") or screen == "library":
+                list_frames.add(ref)
 if args.phone_settings:
     for tone in ("light", "dark"):
         for screen in ("shell", "library", "profile", "customize-tab-bar", "sources", "provider",
@@ -45,7 +65,15 @@ for left, right in zip(args.files[::2], args.files[1::2], strict=True):
     a, b = (srgb(path) for path in (left, right))
     if a.size != b.size:
         raise ValueError(f"{left} {a.size} != {right} {b.size}")
-    r, g, blue = ImageChops.difference(a, b).split()
+    delta = ImageChops.difference(a, b)
+    if left in list_frames:
+        # Both offscreen shells use a 218 pt sidebar and a 360 pt list.
+        columns = delta.crop((0, 0, 578, a.height))
+        red, green, blue = columns.split()
+        same = ImageChops.lighter(ImageChops.lighter(red, green), blue).histogram()[0]
+        area = columns.width * columns.height
+        print(f"{names[left]} columns {area-same}/{area} RGB pixels differ")
+    r, g, blue = delta.split()
     unchanged = ImageChops.lighter(ImageChops.lighter(r, g), blue).histogram()[0]
     pixels = a.width * a.height
     label = names.get(left, left.stem)

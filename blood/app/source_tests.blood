@@ -4,6 +4,19 @@ priv layer NoPDF: books.import.PdfParser {
     fn parse(bytes: [u8]) -> books.import.PdfParsed fails { books.import.PdfError } { fail books.import.PdfError.NoText }
 }
 
+priv layer ProgressRequests(sent: std.sync.Shared<std.sync.Mutex<Vec<str>>>): host.Http {
+    fn send(req: host.Request) -> host.Response fails { host.HttpError } { fail .Offline }
+    fn open(req: host.Request) -> host.Opened fails { host.HttpError } {
+        if req.method == "PATCH" {
+            std.sync.Shared.with_mutex(sent) { mut requests => requests.push(req.url.clone()) }
+            return host.Opened { id: 1,status: 204 }
+        }
+        fail .Offline
+    }
+    fn read(id: u64) -> Vec<u8> fails { host.HttpError } { [] }
+    fn close(id: u64) {}
+}
+
 test "Readwise resumes the saved page before repairing a skipped document" {
     provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,NoPDF,books.import.NoImages,importing.Article,sources.NeverCancelled } {
         let stream = std.sync.Shared.new_mutex(Vec.new<u8>())
@@ -34,7 +47,23 @@ test "Readwise resumes the saved page before repairing a skipped document" {
             assert done.catalog.connections[0].retry_reader_ids is .None
             assert done.catalog.connections[0].problem is .None
             assert done.catalog.items_for("readwise").len() == 3
-            assert open_library("data/library")?.entries().len == 3
+            let library = open_library("data/library")?
+            assert library.entries().len == 3
+            let open = books.import.article_id("https://coast.example/1")
+            let closed = books.import.article_id("https://coast.example/2")
+            library.set_position(open,books.book.Position { fraction: 0.6f32 })?
+            library.set_position(closed,books.book.Position { fraction: 0.3f32 })?
+            let sent = std.sync.Shared.new_mutex(Vec.new<str>())
+            defer std.sync.Shared.release_mutex(move sent)
+            provide { ProgressRequests(sent) } {
+                let updating = import_pass("data",open.value)?
+                updating.catalog.connections[0].send_progress = true
+                updating.update(0,"fixture",.Some(sources.SourcePage { entries: [] }),false)?
+                assert std.sync.Shared.with_mutex(sent) { mut requests => requests.clone() } == ["https://readwise.io/api/v3/update/second/"]
+                let after = import_pass("data","")?
+                after.update(0,"fixture",.Some(sources.SourcePage { entries: [] }),false)?
+                assert std.sync.Shared.with_mutex(sent) { mut requests => requests.clone() } == ["https://readwise.io/api/v3/update/second/","https://readwise.io/api/v3/update/first/"]
+            }
         }
     }
 }
@@ -59,8 +88,16 @@ test "two providers share an offline copy while keeping their tags and highlight
             std.sys.write_text("fixtures/bookmarks.json",r#"{"result":true,"count":1,"items":[{"_id":21,"link":"https://coast.example/river#section","type":"article","title":"Walk","tags":["Water"],"highlights":[{"_id":"44","text":"The river winds its way to the sea"}]}]}"#)?
             let second = import_pass("data","")?
             second.catalog.connections.push(sources.SourceConnection.new(.Raindrop,"Raindrop",.None,.Automatic))
-            second.update(1,"fixture",.None,false)?
+            // Without per-document retries a skipped bookmark must leave
+            // the watermark alone. Reopening and refreshing can then recover it.
+            let broken = sources.SourceEntry { id: "21",title: "Walk" }
+            second.update(1,"fixture",.Some(sources.SourcePage { entries: [broken] }),false)?
+            let retry = import_pass("data","")?
+            assert retry.catalog.connections[1].problem is .Some(_)
+            assert retry.catalog.connections[1].since is .None
+            retry.update(1,"fixture",.None,false)?
             let catalog = sources.SourceCatalog.load("data")?
+            assert catalog.connections[1].since is .Some(_)
             assert catalog.items_for("raindrop") == ids
             assert catalog.notebooks.len() == 1
             assert catalog.tags_for("raindrop",ids[0]).contains("Water")
@@ -87,5 +124,112 @@ test "a re-shared article returns from Archive with its place and canonical ID i
         assert reopened.entries().len == 1
         let .Some(entry) = reopened.entry(id) else { assert false; return }
         assert entry.archived == 0 && entry.position.fraction == 0.43f32
+    }
+}
+
+// Redirection, status failure and a second share arriving while the first
+// is in flight, using the real on-disk queue contract in a memory filesystem.
+priv layer QueuePages(queue: sources.SharedArticleQueue): Pages needs { std.sys.Fs,host.Hash } {
+    fn load(link: sources.SharedArticle,preview: bool) -> ArticlePage fails { PageError } {
+        if link.url.ends_with("/failed") { fail PageError.Failed { message: "The site returned an error (503)." } }
+        if link.url.ends_with("/short") {
+            queue.enqueue(sources.SharedArticle { url: "https://coast.example/late" }) ?? fail PageError.Offline
+        }
+        if link.url.ends_with("/offline") { fail PageError.Offline }
+        let canonical = if link.url.ends_with("/short") { "https://coast.example/shore" } else { link.url.clone() }
+        ArticlePage { link: sources.SharedArticle { url: canonical },html: "<html><head><title>On the shore</title></head><body><article><p>Between the last two headlands lies a long, quiet stretch of beach. We spent the morning following the tide and watching the small boats on the horizon as the sea mist cleared.</p></article></body></html>" }
+    }
+}
+priv layer QueueEvents(downloads: std.sync.Shared<std.sync.Mutex<Vec<str>>>): ArticleEvents {
+    fn downloading(url: str) { std.sync.Shared.with_mutex(downloads) { mut events => events.push(url.clone()) } }
+    fn changed() {}
+}
+priv layer PauseAfterOne(downloads: std.sync.Shared<std.sync.Mutex<Vec<str>>>): sources.Cancellation {
+    fn is_cancelled() -> bool { std.sync.Shared.with_mutex(downloads) { mut events => !events.is_empty() } }
+}
+test "shared receipt remains on failure and is removed only after indexing the redirect target" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled } {
+        let queue = sources.SharedArticleQueue.new("group/PendingArticles")
+        let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move downloads)
+        provide { QueuePages(queue),QueueEvents(downloads) } {
+            let failed = sources.SharedArticle { url: "https://coast.example/failed" }
+            let short = sources.SharedArticle { url: "https://coast.example/short" }
+            let canonical = sources.SharedArticle { url: "https://coast.example/shore" }
+            queue.enqueue(failed)?
+            let first = receive_pending("data",queue)?
+            assert first.failures.len() == 1 && !first.rescan && !first.received
+            assert queue.pending()? == [failed.clone()]
+            queue.enqueue(short)?
+            queue.enqueue(canonical)?
+            let second = receive_pending("data",queue)?
+            let remaining = queue.pending()?
+            assert remaining.len() == 2 && remaining.contains(failed)
+            assert !remaining.contains(short) && !remaining.contains(canonical)
+            assert second.received && second.rescan && second.failures.len() == 1
+            let library = open_library("data/library")?
+            assert library.entries().len == 1 && library.entry(books.import.article_id(canonical.url)) is .Some(_)
+            let third = receive_pending("data",queue)?
+            assert !third.rescan && third.received && queue.pending()? == [failed.clone()]
+            assert open_library("data/library")?.entries().len == 2
+            // A corrupt index is a failed save even if the server returned 200.
+            std.sys.write_text("data/library/library.json","broken")?
+            queue.enqueue(canonical)?
+            let broken = receive_pending("data",queue)?
+            assert broken.failures.len() == 2 && queue.pending()?.contains(canonical)
+            std.sync.Shared.with_mutex(downloads) { mut events => events = [] }
+            provide { PauseAfterOne(downloads) } {
+                let paused = receive_pending("data",queue)?
+                assert paused.stopped && paused.failures.len() == 1
+                assert queue.pending()?.len() == 2
+            }
+        }
+    }
+}
+
+test "offline article finishing defers the site, failed pages do not retry, and the reading place survives" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled } {
+        let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move downloads)
+        let queue = sources.SharedArticleQueue.new("group")
+        provide { QueuePages(queue),QueueEvents(downloads) } {
+            let html = Pages.load(sources.SharedArticle { url: "https://coast.example/page" },false)?.html
+            for path in ["offline","failed"] {
+                let link = sources.SharedArticle { url: "https://coast.example/$path" }
+                let .Some(item) = store_page(path,link,html) else { assert false; return }
+                let id = books.book.BookId.new(item.id)
+                let library = open_library(path)?
+                library.set_position(id,books.book.Position { fraction: 0.48f32 })?
+                library.set_archived(id,true)?
+                assert !library.unfinished().is_empty()
+                finish_articles(path)
+                let after = open_library(path)?
+                assert after.unfinished().is_empty() == (path == "failed")
+                assert after.entries()[0].position == library.entries()[0].position
+                assert after.entries()[0].archived == library.entries()[0].archived
+            }
+        }
+    }
+}
+
+test "restoring notes uses the saved HTML without visiting the site or reopening an archived item" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,books.import.NoImages,importing.Article } {
+        let queue = sources.SharedArticleQueue.new("group")
+        provide { QueuePages(queue) } {
+            let html = Pages.load(sources.SharedArticle { url: "https://coast.example/page" },false)?.html
+            let link = sources.SharedArticle { url: "https://coast.example/failed" }
+            let .Some(saved) = store_page("shelf",link,html) else { assert false; return }
+            let library = open_library("shelf")?
+            let id = books.book.BookId.new(saved.id)
+            library.set_position(id,books.book.Position { fraction: 0.58f32 })?
+            library.set_archived(id,true)?
+            let before = library.entries()[0].clone()
+            assert restore_article("shelf",id).is_empty()
+            let after = open_library("shelf")?
+            assert after.entries().len == 1 && after.entries()[0].archived == before.archived
+            assert after.entries()[0].position == before.position && after.entries()[0].added == before.added
+            std.sys.Fs.remove(books.library.original_path("shelf",id,.Article))?
+            assert restore_article("shelf",id).contains("503")
+        }
     }
 }

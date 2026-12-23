@@ -3,7 +3,15 @@ namespace app
 /// Queue an immutable input snapshot. Only the completion callback may dereference root.
 pub fn submit(root: native.Obj, kind: str, input: str) needs { native.Apple, Events, Library } {
     let db = store(root)
-    if directory(db).is_empty() || value(db,"working") != 0.0 { return }
+    let finishing = kind == "refresh"
+    if directory(db).is_empty() { return }
+    let restoring = kind == "restore"
+    if restoring {
+        if node(db,"sources.restoring") == native.nil() { native.put(db,"sources.restoring",native.make(c"NSMutableSet")) }
+        let active = node(db,"sources.restoring")
+        if native.send(active,c"containsObject:",native.string(input)).bits() != 0 { return }
+        native.set(active,c"addObject:",native.string(input))
+    } else if value(db,if finishing { "sources.finishing" } else { "working" }) != 0.0 { return }
     let job = native.make(c"NSMutableDictionary")
     native.put(job,"root",root)
     native.put(job,"directory",node(db,"directory"))
@@ -15,7 +23,12 @@ pub fn submit(root: native.Obj, kind: str, input: str) needs { native.Apple, Eve
         native.put(job,"body",Library.content(db,tab,row))
         native.put(job,"title",native.string(Library.name(db,tab,row)))
     }
-    save(db,"working",1.0)
+    if finishing {
+        let progress = native.send(native.Apple.cls(c"NSProgress"),c"progressWithTotalUnitCount:",native.num(1))
+        native.put(db,"sources.repairTask",progress)
+        native.put(job,"sources.repairTask",progress)
+        save(db,"sources.finishing",1.0)
+    } else if !restoring { save(db,"working",1.0) }
     native.Apple.post(native.Apple.background(0,0),native.get(job,c"copy"),Events.worker())
 }
 pub layer Answer(output: native.Obj): core.ai.Events needs { native.Apple } {
@@ -43,9 +56,15 @@ pub fn worker(move job: native.Obj) {
                 Asking.answer(dir,native.text(node(job,"title")),native.text(node(job,"body")),input)
             }
         } else {
-            provide { IndexLock, sources.NeverCancelled, LinkImages, importing.Article } {
-                if kind == "refresh" { refresh_icons("$dir/library") }
-                else {
+            provide { IndexLock, sources.NeverCancelled, NetworkPages(isolated()), TimedLinkImages(if kind == "refresh" || kind == "restore" { 6000 } else { 15000 }), importing.Article } {
+                if kind == "refresh" {
+                    provide { native.StopFlag,SourceProgress(node(job,"sources.repairTask"),native.Apple.sel(c"isCancelled")),ArticleUpdates(node(job,"root")) } {
+                        finish_articles("$dir/library")
+                    }
+                } else if kind == "restore" {
+                    let reason = restore_article("$dir/library",books.book.BookId.new(input))
+                    native.set(output,c"setString:",native.string(reason))
+                } else {
                     let reason = ""
                     if save_link("$dir/library",input,mut reason) is .None {
                         native.set(output,c"setString:",native.string(if reason.is_empty() { "Couldn’t save this link. Check the address and try again." } else { reason.clone() }))
@@ -64,6 +83,12 @@ pub fn complete(move job: native.Obj) {
         defer native.Apple.release(job)
         let root = node(job,"root")
         let db = store(root)
+        if native.text(node(job,"kind")) == "restore" { restored_article(root,job); return }
+        if native.text(node(job,"kind")) == "refresh" {
+            save(db,"sources.finishing",0.0)
+            native.set(db,c"removeObjectForKey:",native.string("sources.repairTask"))
+            return
+        }
         save(db,"working",0.0)
         let output = node(job,"output")
         if native.text(node(job,"kind")) == "ask" { text(node(db,"answer"),output) }
@@ -92,31 +117,23 @@ test "shared page fixtures cannot change hosts" {
     assert !fixture_url("http://127.0.0.1:8123@example.com/guide")
     assert !fixture_url("https://example.com/guide")
 }
-pub fn download(url: str, limit: u64) -> Option<Vec<u8>> needs { host.Http, native.Apple, std.sys.Clock, sources.Cancellation } {
-    let req = host.Request { url: url.clone(), max_bytes: limit, timeout_ms: 15000, total_ms: 30000 }
-    if isolated() {
-        if !fixture_url(url) { return .None }
+pub layer TimedLinkImages(timeout: u64): books.import.ImageFetcher needs { host.Http,native.Apple,sources.Cancellation } {
+    fn fetch(url: str) -> Option<Vec<u8>> {
+        if sources.Cancellation.is_cancelled() { return .None }
+        let .Some(address) = sources.SharedArticle.parse(url) else { return .None }
+        let local = isolated()
+        if local && !fixture_url(address.url) { return .None }
+        let req = host.Request { url: address.url,headers: [host.Header { name: "User-Agent",value: sources.PICTURE_FETCHER_USER_AGENT }], max_bytes: 26214400,answer_ms: timeout,timeout_ms: timeout,total_ms: timeout,redirects: !local }
         let response = host.Http.send(req) ?? return .None
-        if response.status != 200 { return .None }
-        return .Some(response.body)
+        if response.status < 200 || response.status >= 300 { return .None }
+        .Some(response.body)
     }
-    req.redirects = true
-    .Some(sources.source_network_send(req) ?? return .None)
 }
-pub layer LinkImages: books.import.ImageFetcher needs { host.Http, native.Apple, std.sys.Clock, sources.Cancellation } {
-    fn fetch(url: str) -> Option<Vec<u8>> { download(url,26214400) }
-}
-pub fn save_link(dir: str,input: str,mut reason: str) -> Option<SavedLink> needs { IndexGuard,host.Http,native.Apple,std.sys.Clock,sources.Cancellation,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
+pub fn save_link(dir: str,input: str,mut reason: str) -> Option<SavedLink> needs { IndexGuard,Pages,std.sys.Clock,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
     let text = core.words.trim(input)
     let .Some(link) = sources.SharedArticle.parse(if text.contains("://") { text.clone() } else { "https://$text" }) else { reason = "“$text” isn’t a web address."; return .None }
-    let bytes = if isolated() {
-        if !fixture_url(link.url) { return .None }
-        let r = host.Http.send(host.Request { url: link.url.clone(),max_bytes: 16777216,timeout_ms: 15000,total_ms: 30000 }) ?? return .None
-        if r.status != 200 { reason = "The website returned HTTP ${r.status}."; return .None }
-        r.body
-    } else { download(link.url,16777216) ?? return .None }
-    let html = std.text.from_utf8(bytes) ?? return .None
-    store_page(dir,link,html)
+    let page = try { Pages.load(link,false)? } catch { e => { reason = page_problem(e); return .None } }
+    store_page(dir,page.link,page.html)
 }
 pub struct SavedLink { id: str,added: bool }
 pub fn store_page(dir: str,link: sources.SharedArticle,html: str) -> Option<SavedLink> needs { IndexGuard,std.sys.Clock,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
@@ -131,23 +148,9 @@ pub fn store_page(dir: str,link: sources.SharedArticle,html: str) -> Option<Save
     if saved.archived != 0 { lib.set_archived(saved.id,false) ?? return .None }
     .Some(SavedLink { id: saved.id.value,added })
 }
-pub fn refresh_icons(dir: str) needs { IndexGuard, std.sys.Fs, std.sys.Clock, host.Hash, books.import.ArticleParser, books.import.ImageFetcher } {
-    let lib = open_library(dir) ?? return
-    let ids: Vec<books.book.BookId> = []
-    for e in lib.entries() {
-        if e.format == .Article && e.icon is .None { ids.push(e.id.clone()) }
-        if ids.len() == 32 { break }
-    }
-    for id in ids {
-        let book = lib.load(id) ?? continue
-        let .Some(source) = book.source else { continue }
-        let html = core.files.read(books.library.original_path(dir,id,.Article)) ?? continue
-        let prepared = books.library.prepare_article(dir,source.url,html) ?? continue
-        if prepared.id == id && prepared.icon is .Some(_) {
-            IndexGuard.acquire()
-            defer IndexGuard.release()
-            let current = open_library(dir) ?? continue
-            if current.entry(id) is .Some(_) { let _ = current.add(prepared) ?? continue }
-        }
+
+pub layer LinkImages: books.import.ImageFetcher needs { host.Http,native.Apple,sources.Cancellation } {
+    fn fetch(url: str) -> Option<Vec<u8>> {
+        provide { TimedLinkImages(15000) } { books.import.ImageFetcher.fetch(url) }
     }
 }

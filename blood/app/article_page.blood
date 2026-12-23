@@ -1,0 +1,213 @@
+namespace app
+
+pub struct ArticlePage { link: sources.SharedArticle,html: str }
+pub enum PageError { Offline, Failed { message: str } }
+pub fn page_problem(error: PageError) -> str {
+    match error {
+        .Offline => "The Internet connection appears to be offline.",
+        .Failed { message } => message.clone(),
+    }
+}
+pub service Pages {
+    fn load(link: sources.SharedArticle,preview: bool) -> ArticlePage fails { PageError };
+}
+
+priv const UNREACHABLE: str = "This page couldn’t be reached."
+priv const TOO_LARGE: str = "This page is too large to load here."
+
+priv fn page_headers(response: host.Response,limit: u64) -> str fails { PageError } {
+    if response.status < 200 || response.status >= 300 {
+        fail PageError.Failed { message: "The site returned an error (${response.status})." }
+    }
+    let charset = "utf-8"
+    if sources.header_value(response.headers,"Content-Type") is .Some(raw) {
+        if raw.len() > 8192 { fail PageError.Failed { message: UNREACHABLE } }
+        let fields = raw.split(";")
+        let mime = std.text.lower(std.text.trim(fields[0]))
+        if !mime.is_empty() && mime != "text/html" && mime != "application/xhtml+xml" && mime != "text/plain" {
+            fail PageError.Failed { message: "This link doesn’t lead to a web page." }
+        }
+        for i in 1u64..fields.len() {
+            let pair = fields[i].split("=")
+            if pair.len() != 2 || std.text.lower(std.text.trim(pair[0])) != "charset" { continue }
+            charset = std.text.trim(pair[1])
+            if charset.len() >= 2 && charset.starts_with("\"") && charset.ends_with("\"") {
+                charset = charset[1..charset.len()-1].clone()
+            }
+            break
+        }
+    }
+    let length = sources.header_value(response.headers,"Content-Length") ?? "0"
+    if (std.num.parse_u64(std.text.trim(length)) ?? 0) > limit || response.body.len() > limit {
+        fail PageError.Failed { message: TOO_LARGE }
+    }
+    charset
+}
+
+pub layer NetworkPages(local: bool): Pages needs { native.Apple,host.Http } {
+    fn load(link: sources.SharedArticle,preview: bool) -> ArticlePage fails { PageError } {
+        let limit = if preview { 6291456u64 } else { 26214400u64 }
+        let timeout = if preview { 10000u64 } else { 20000u64 }
+        let req = host.Request {
+            url: link.url.clone(),headers: [host.Header { name: "User-Agent",value: sources.PICTURE_FETCHER_USER_AGENT }],
+            answer_ms: timeout,timeout_ms: timeout,max_bytes: limit,redirects: !local,
+        }
+        // In a proof session inspect every hop before opening it. A fixture
+        // redirect must never take the test off the loopback interface.
+        for _ in 0u64..16 {
+            if local && !fixture_url(req.url) { fail PageError.Failed { message: UNREACHABLE } }
+            let response = try { host.Http.send(req)? } catch {
+                host.HttpError.Offline => fail PageError.Offline,
+                host.HttpError.TimedOut => fail PageError.Failed { message: "The request timed out." },
+                host.HttpError.Cancelled => fail PageError.Failed { message: UNREACHABLE },
+                host.HttpError.Failed { message } => fail PageError.Failed { message: if message == "Response is too large" { TOO_LARGE } else { message.clone() } },
+            }
+            let .Some(final) = sources.SharedArticle.parse(response.url) else { fail PageError.Failed { message: UNREACHABLE } }
+            if local && !fixture_url(final.url) { fail PageError.Failed { message: UNREACHABLE } }
+            if local && (response.status == 301 || response.status == 302 || response.status == 303 || response.status == 307 || response.status == 308) && sources.header_value(response.headers,"Location") is .Some(location) {
+                let .Some(base) = sources.UrlParts.parse(final.url) else { fail PageError.Failed { message: UNREACHABLE } }
+                let .Some(to) = sources.resolve_relative_url(location,base) else { fail PageError.Failed { message: UNREACHABLE } }
+                let .Some(next) = sources.SharedArticle.parse(to.to_string()) else { fail PageError.Failed { message: UNREACHABLE } }
+                req.url = next.url
+                continue
+            }
+            let encoding = page_headers(response,limit)?
+            let .Some(html) = native.page_text(response.body,encoding) else { fail PageError.Failed { message: "The page couldn’t be read as text." } }
+            return ArticlePage { link: final,html }
+        }
+        fail PageError.Failed { message: UNREACHABLE }
+    }
+}
+
+/// Read live editor and reader state only on the main queue. A worker
+/// sends either the next shared address or the news of a durable update.
+pub service ArticleEvents {
+    fn downloading(url: str);
+    fn changed();
+}
+pub layer ArticleUpdates(root: native.Obj): ArticleEvents needs { native.Apple,Events } {
+    fn downloading(url: str) {
+        let notice = native.make(c"NSMutableDictionary")
+        native.put(notice,"root",root)
+        native.put(notice,"sources.importing",native.string(url))
+        native.post(notice,Events.article_update())
+    }
+    fn changed() {
+        let notice = native.make(c"NSMutableDictionary")
+        native.put(notice,"root",root)
+        native.post(notice,Events.article_update())
+    }
+}
+@c_fn("ink_article_update")
+pub fn article_update(move notice: native.Obj) {
+    provide { native.Apple,Services } {
+        defer native.Apple.release(notice)
+        let root = node(notice,"root")
+        let db = store(root)
+        let url = node(notice,"sources.importing")
+        if url != native.nil() { native.put(db,"sources.importing",url) }
+        else {
+            reload(db)
+            sync_soon(db)
+        }
+        refresh(root,false)
+    }
+}
+
+/// A connection failure leaves the item unasked. Other page failures still
+/// permit an icon lookup. The library records each attempt in finish_article.
+pub fn finish_articles(dir: str) needs { Pages,ArticleEvents,IndexGuard,sources.Cancellation,std.sys.Fs,std.sys.Clock,books.import.ArticleParser,books.import.ImageFetcher } {
+    let lib = open_library(dir) ?? return
+    for (id,url) in lib.unfinished() {
+        if sources.Cancellation.is_cancelled() { return }
+        let .Some(link) = sources.SharedArticle.parse(url) else { continue }
+        let page = try Pages.load(link,false)
+        let html = match page {
+            .Ok(loaded) => loaded.html.clone(),
+            .Err(.Offline) => return,
+            .Err(.Failed { .. }) => "", // Try the icon even without new text.
+        }
+        if sources.Cancellation.is_cancelled() { return }
+        let prepared = books.library.finish_article(dir,id,html) ?? continue
+        IndexGuard.acquire()
+        defer IndexGuard.release()
+        let current = open_library(dir) ?? continue
+        let .Some(before) = current.entry(id) else { continue }
+        let after = current.add(prepared) ?? continue
+        let icons = current.share_icons() ?? false
+        if before.words != after.words || before.icon != after.icon || icons { ArticleEvents.changed() }
+    }
+}
+
+pub fn schedule_finish(root: native.Obj) needs { Library,native.Apple,Events } {
+    let db = store(root)
+    let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"),c"processInfo"),c"environment")
+    if isolated() {
+        if native.text(node(env,"INKLING_FINISH_ARTICLES")) != "1" { return }
+    } else if !signed_in(db) { return }
+    submit(root,"refresh","")
+}
+
+test "page rejection distinguishes status, media type and declared or streamed size" {
+    let response = host.Response { status: 503,headers: [],body: [] }
+    let status = try page_headers(response,7)
+    let .Err(a) = status else { assert false; return }
+    assert page_problem(a) == "The site returned an error (503)."
+    response.status = 200
+    response.headers = [host.Header { name: "content-type",value: "application/pdf" }]
+    let .Err(b) = try page_headers(response,7) else { assert false; return }
+    assert page_problem(b) == "This link doesn’t lead to a web page."
+    response.headers = [host.Header { name: "Content-Type",value: "Text/HTML; CHARSET=\"shift_jis\"" }]
+    response.body = Vec.zeroed_u8(7)
+    assert page_headers(response,7)? == "shift_jis"
+    response.body.push(0)
+    let .Err(c) = try page_headers(response,7) else { assert false; return }
+    assert page_problem(c) == TOO_LARGE
+    response.body = []
+    response.headers.push(host.Header { name: "Content-Length",value: "8" })
+    let .Err(d) = try page_headers(response,7) else { assert false; return }
+    assert page_problem(d) == TOO_LARGE
+}
+
+/// Restore an existing item in place. Saving as a new link would adopt a
+/// redirect's address and bring an archived article back into the Inbox.
+pub fn restore_article(dir: str,id: books.book.BookId) -> str needs { IndexGuard,Pages,std.sys.Clock,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
+    let missing = "This article has no web source."
+    let failed = "Couldn’t restore this article."
+    let book = books.library.load(dir,id) ?? return failed
+    let .Some(source) = book.source else { return missing }
+    let .Some(link) = sources.SharedArticle.parse(source.url) else { return missing }
+    if books.import.article_id(source.url) != id { return missing }
+    let original = books.library.original_path(dir,id,.Article)
+    let html = if (std.sys.Fs.exists(original) ?? return failed) {
+        std.sys.Fs.read_text(original) ?? return failed
+    } else {
+        try { Pages.load(link,false)?.html } catch { error => return page_problem(error) }
+    }
+    let prepared = books.library.prepare_article(dir,source.url,html) ?? return failed
+    IndexGuard.acquire()
+    defer IndexGuard.release()
+    let library = open_library(dir) ?? return failed
+    let .Some(before) = library.entry(id) else { return failed }
+    if before.newsletter || before.format != .Article { return missing }
+    let _ = library.add(prepared) ?? return failed
+    ""
+}
+
+pub fn restored_article(root: native.Obj,job: native.Obj) needs { native.Apple,Library } {
+    let db = store(root)
+    let id = node(job,"input")
+    native.set(node(db,"sources.restoring"),c"removeObject:",id)
+    let reason = native.text(node(job,"output"))
+    if reason.is_empty() {
+        reload(db)
+        sync_soon(db)
+        if route(root) == "archive" { redraw(root) }
+        refresh(root,false)
+    } else {
+        let alert = native.msg_three(native.Apple.cls(c"UIAlertController"),native.Apple.sel(c"alertControllerWithTitle:message:preferredStyle:"),native.string("Something went wrong"),native.string(reason),native.num(1))
+        let ok = native.msg_three(native.Apple.cls(c"UIAlertAction"),native.Apple.sel(c"actionWithTitle:style:handler:"),native.string("OK"),native.nil(),native.nil())
+        native.set(alert,c"addAction:",ok)
+        native.sheet(top(root),alert)
+    }
+}

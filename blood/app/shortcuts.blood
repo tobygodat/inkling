@@ -60,6 +60,7 @@ pub fn shortcut_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palet
 pub fn switch_tab(root: native.Obj, tag: u64) needs { Library, Settings, native.Apple } {
     let db = store(root)
     let old = value(db,"tab").to_u64()
+    if native.phone() && value(db,"searching") > 0.0 { let _ = native.get(node(db,"search"),c"resignFirstResponder") }
     // A dock drag and a pinned shortcut can both bypass the button dispatcher.
     if old == 2 && value(db,"pin") == 0.0 {
         let _ = native.get(node(db,"writer.editor"),c"resignFirstResponder")
@@ -125,8 +126,9 @@ pub fn dock_drag(root: native.Obj, gesture: native.Obj) needs { Library, Setting
     // A rolling tap can finish outside the round button but still in
     // Ask's slot. Never preview a tab or hand that gesture to the page.
     if phase == -2.0 {
-        if state == 3 && std.f64.abs(point.w-width/2.0) <= 32.0 && dy < 32.0 {
-            save(db,"asking",1.0)
+        let distance = if native.get(gesture,c"numberOfTouches").bits() == 0 { dx } else { std.f64.abs(point.w-width/2.0) }
+        if state == 3 && distance <= 32.0 && dy < 32.0 {
+            dock_ask(db)
             refresh(root,false)
         }
         return
@@ -145,6 +147,11 @@ pub fn dock_drag(root: native.Obj, gesture: native.Obj) needs { Library, Setting
         let (x,w) = dock_cell(width,count,i)
         let distance = std.f64.abs(x+w/2.0-point.w)-(if i+1 == previous { 8.0 } else { 0.0 })
         if distance < best { best = distance; nearest = i }
+    }
+    // After lift UIKit can report no remaining touches. Commit the last
+    // tracked slot in that case instead of hit-testing an empty centroid.
+    if state == 3 && previous > 0 && previous <= count && native.get(gesture,c"numberOfTouches").bits() == 0 {
+        nearest = previous-1
     }
     save(db,"preview",(nearest+1).to_f64())
     if state == 3 {

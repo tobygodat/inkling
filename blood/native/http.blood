@@ -53,7 +53,7 @@ pub fn on_chunk(move delegate: Obj, move cmd: Obj, move session: Obj, move task:
         let lock = stream_lock(d)
         defer wake(lock)
         let buffer = lookup(d, "buffer")
-        if get(buffer, c"length").raw + get(chunk, c"length").raw > 16777216 {
+        if get(buffer, c"length").raw + get(chunk, c"length").raw > get(lookup(d,"bufferLimit"),c"unsignedLongLongValue").raw {
             put(d, "overflow", string("overflow"))
             let _ = get(task, c"cancel")
         } else { set(buffer, c"appendData:", chunk) }
@@ -109,17 +109,17 @@ priv fn delegate_class() -> Obj needs { Apple, Session } {
     c
 }
 priv fn failure(d: Obj) -> host.HttpError needs { Apple, Session } {
-    if lookup(d, "overflow") != nil() { return .Failed { message: "Response buffer exceeded 16 MiB" } }
+    if lookup(d, "overflow") != nil() { return .Failed { message: "Response is too large" } }
     let e = lookup(d, "error")
     if e == nil() { return .Cancelled }
     match Session.error(e, Apple.sel(c"code")) {
         -1001 => .TimedOut
         -999 => .Cancelled
-        -1009 => .Offline
+        -1009 | -1005 | -1020 => .Offline
         _ => .Failed { message: text(get(e, c"localizedDescription")) }
     }
 }
-priv fn start(req: host.Request) -> host.Opened needs { Apple, Session } fails { host.HttpError } {
+priv fn start(req: host.Request, limit: u64) -> host.Opened needs { Apple, Session } fails { host.HttpError } {
     let u = url(req.url)
     let scheme = text(get(get(u, c"scheme"), c"lowercaseString"))
     if (scheme != "http" && scheme != "https") || get(u, c"host") == nil() {
@@ -138,9 +138,13 @@ priv fn start(req: host.Request) -> host.Opened needs { Apple, Session } fails {
     let d = make(c"NSMutableDictionary")
     put(d, "condition", make(c"NSCondition"))
     put(d, "buffer", make(c"NSMutableData"))
+    put(d,"bufferLimit",send(Apple.cls(c"NSNumber"),c"numberWithUnsignedLongLong:",num(limit)))
     if req.redirects { put(d, "redirects", string("redirects")) }
     Session.associate(delegate, stream_key(), d, 1)
     let config = get(Apple.cls(c"NSURLSessionConfiguration"), c"ephemeralSessionConfiguration")
+    set(config,c"setHTTPCookieStorage:",nil())
+    set(config,c"setURLCredentialStorage:",nil())
+    set(config,c"setURLCache:",nil())
     let _ = Apple.scalar(config, Apple.sel(c"setTimeoutIntervalForResource:"), req.total_ms.to_f64() / 1000.0)
     let session = msg_three(Apple.cls(c"NSURLSession"), Apple.sel(c"sessionWithConfiguration:delegate:delegateQueue:"), config, delegate, nil())
     let task = send(session, c"dataTaskWithRequest:", r)
@@ -207,7 +211,7 @@ pub layer URLSession: host.Http needs { Apple, Session } {
     fn open(req: host.Request) -> host.Opened fails { host.HttpError } {
         let p = pool()
         defer Apple.pop(p)
-        start(req)?
+        start(req,16777216)?
     }
     fn response_headers(id: u64) -> Vec<host.Header> {
         let p = pool()
@@ -219,13 +223,16 @@ pub layer URLSession: host.Http needs { Apple, Session } {
     fn send(req: host.Request) -> host.Response fails { host.HttpError } {
         let p = pool()
         defer Apple.pop(p)
-        let opened = start(req)?
+        let opened = start(req,std.num.max(16777216,std.num.min(req.max_bytes,67108864)))?
         defer cancel(opened.id)
         let d = registry(opened.id, nil(), false)
         let lock = stream_lock(d)
-        let from = text(get(get(lookup(d, "response"), c"URL"), c"absoluteString"))
+        let response = lookup(d,"response")
+        let from = text(get(get(response,c"URL"),c"absoluteString"))
+        let expected = Session.error(response,Apple.sel(c"expectedContentLength"))
         let _ = get(lock, c"unlock")
         let headers = received_headers(opened.id)
+        if expected > 0 && expected.to_u64() > req.max_bytes { fail host.HttpError.Failed { message: "Response is too large" } }
         let b = std.bytes.Bytes.new()
         loop {
             let chunk = read_chunk(opened.id)?
