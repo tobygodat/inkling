@@ -138,7 +138,8 @@ pub fn sync(
             && here.is_none_or(|l| l.saved_at != r.saved_at || here_hash.get_or_insert_with(|| hash(&l.text)).as_str() != b.hash)
         {
             let r = get(api, id)?;
-            if r.deleted || hash(&r.text) != b.hash {
+            // A newer one is another device's change since the list, which the next sync sees.
+            if r.version == b.version && (r.deleted || hash(&r.text) != b.hash) {
                 base = None;
             }
         }
