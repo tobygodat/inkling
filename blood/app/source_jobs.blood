@@ -1,0 +1,161 @@
+namespace app
+
+priv fn source_job(job: native.Obj) needs { native.Apple,host.Secrets,host.Http,host.Hash,std.sys.Fs,std.sys.Clock,std.sys.Random,sources.LibraryStore,sources.Cancellation } fails { sources.SourceFailure } {
+    let folder = directory(job)
+    let pass = import_pass(folder,native.text(node(job,"sources.reading")))?
+    let op = native.text(node(job,"sources.op"))
+    let id = native.text(node(job,"sources.id"))
+    let kind = source_kinds()[value(job,"sources.kind").to_u64()]
+    let address = native.text(node(job,"sources.address"))
+    let dest: sources.SourceDestination = if value(job,"sources.dest") == 2.0 { .Library } else if value(job,"sources.dest") == 1.0 { .Inbox } else { .Automatic }
+    let automatic = value(job,"sources.manual") == 0.0
+    let progress = value(job,"sources.progress") > 0.0
+    if op == "file" {
+        let saved = sources.LibraryStore.import_source(.File { path: address },0.0f32,false)?
+        if saved.added && pass.catalog.defaults.get_cloned("files") is .Some(route) {
+            pass.catalog.destinations.insert(saved.item.id,route)
+            pass.catalog.save(folder)?
+        }
+        return
+    }
+    if op == "default" { pass.catalog.defaults.insert(kind.raw(),dest); pass.catalog.save(folder)?; return }
+    if op == "connect" {
+        let token = native.text(node(job,"sources.token"))
+        if kind.needs_token() {
+            if token.is_empty() { fail sources.SourceFailure { message: "Enter an access token." } }
+            for i in 0u64..token.len() { let b = token.byte(i); if b <= 32 || b >= 127 { fail sources.SourceFailure { message: "Enter an access token without spaces." } } }
+        }
+        let source = sources.SourceConnection.new(kind,kind.title(),if address.is_empty() || kind == .Bookmarks { .None } else { .Some(address.clone()) },dest)
+        let first = if kind.subscription() {
+            let kinds: Vec<sources.SubscriptionFeedKind> = [.Curated,.Frontpage,.Author,.Topic]
+            let feed = pass.importer.subscription(address,if kind == .Rss { .Rss } else if kind == .Substack { .Substack } else { kinds[value(job,"sources.feed").to_u64()] })?
+            source = sources.SourceConnection.new(kind,feed.name,.Some(feed.address),dest)
+            sources.SourcePage { entries: feed.entries }
+        } else if kind == .Bookmarks {
+            let bytes = std.sys.Fs.read(address) ?? fail sources.SourceFailure { message: "Couldn’t read the bookmarks." }
+            let entries = sources.bookmark_export_parse(bytes) ?? fail sources.SourceFailure { message: "Choose an HTML or UTF-8 export under 25 MB." }
+            if entries.is_empty() { fail sources.SourceFailure { message: "There are no web links in this file." } }
+            sources.SourcePage { entries }
+        } else { pass.importer.page(source,token,false,.None)? }
+        source.automatic = automatic
+        source.send_progress = progress
+        for i in 0u64..pass.catalog.connections.len() {
+            if pass.catalog.connections[i].id != source.id { continue }
+            if kind.subscription() { fail sources.SourceFailure { message: "You already follow this feed." } }
+            let _ = pass.catalog.connections.remove(i) ?? return
+            break
+        }
+        if kind.needs_token() { host.Secrets.set("source:${source.id}",token) ?? fail sources.SourceFailure { message: "Couldn’t keep the access token in Keychain." } }
+        pass.catalog.connections.push(source)
+        pass.catalog.save(folder)?
+        pass.update(pass.catalog.connections.len()-1,token,.Some(first),false)?
+        return
+    }
+    for i in 0u64..pass.catalog.connections.len() {
+        let s = pass.catalog.connections[i].clone()
+        if op != "all" && op != "automatic" && id != s.id { continue }
+        if op == "disconnect" {
+            if s.kind.needs_token() { host.Secrets.remove("source:$id") ?? fail sources.SourceFailure { message: "Couldn’t disconnect. Try again when the iPhone is unlocked." } }
+            let _ = pass.catalog.connections.remove(i) ?? return
+            pass.catalog.save(folder)?
+            return
+        }
+        if op == "configure" {
+            pass.catalog.connections[i].automatic = automatic
+            pass.catalog.connections[i].destination = dest
+            pass.catalog.connections[i].send_progress = progress
+            pass.catalog.save(folder)?
+            return
+        }
+        if !s.kind.refreshable() || (op == "automatic" && !s.automatic) { continue }
+        let token = ""
+        if s.kind.needs_token() {
+            let stored = host.Secrets.get("source:${s.id}") ?? .None
+            if stored is .Some(t) { token = t.clone() }
+            else if isolated() { token = "fixture" }
+            else { pass.catalog.connections[i].problem = .Some("Reconnect this source to continue importing."); pass.catalog.save(folder)?; continue }
+        }
+        pass.update(i,token,.None,op != "automatic")?
+    }
+}
+
+@c_fn("ink_source_work")
+pub fn source_work(move job: native.Obj) {
+    provide { native.Apple,Services,Events,importing.Pdf,sources.NeverCancelled } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        let dir = directory(job)
+        let url = node(job,"sources.file")
+        let scoped = native.get(url,c"startAccessingSecurityScopedResource").bits() != 0
+        defer { if scoped { let _ = native.get(url,c"stopAccessingSecurityScopedResource") } }
+        let result = if isolated() {
+            let stream = std.sync.Shared.new_mutex(Vec.new<u8>())
+            defer std.sync.Shared.release_mutex(move stream)
+            provide { Fixtures("$dir/SourceFixtures",stream),DemoKeys(node(job,"sources.keys")),books.import.NoImages,importing.Article,SourceStore("$dir/library") } { try source_job(job) }
+        } else {
+            provide { importing.SafeImages(6000),importing.Article,SourceStore("$dir/library") } { try source_job(job) }
+        }
+        if result is .Err(e) { native.put(job,"sources.error",native.string(e.message)) }
+        native.post(job,Events.source_done())
+    }
+}
+
+@c_fn("ink_source_done")
+pub fn source_done(move job: native.Obj) {
+    provide { native.Apple,Services,Events } {
+        defer native.Apple.release(job)
+        let root = node(job,"root")
+        let db = store(root)
+        let op = native.text(node(job,"sources.op"))
+        save(db,"sources.busy",0.0)
+        reload(db)
+        let error = native.text(node(job,"sources.error"))
+        native.put(db,"sources.problem",native.string(error))
+        if error.is_empty() {
+            sync_soon(db)
+            if op == "disconnect" && route(root) == "configure" {
+                let controllers = native.get(navigator(root),c"viewControllers")
+                let count = native.get(controllers,c"count").bits()
+                if count >= 3 { let _ = native.msg_two(navigator(root),native.Apple.sel(c"popToViewController:animated:"),native.send(controllers,c"objectAtIndex:",native.num(count-3)),native.num(1)) }
+            } else if (op == "connect" && route(root) == "setup") || (op == "configure" && route(root) == "configure") { pop_form(root) }
+        }
+        if !error.is_empty() && route(root) == "setup" {
+            let label = node(db,"sources.errorLabel")
+            text(label,native.string(error))
+            native.identify(label,"source-error",error)
+            native.set(node(db,"sources.submit"),c"setEnabled:",native.num(1))
+        } else if route(root) == "sources" || route(root) == "items" || route(root) == "routing" { redraw(root) }
+        refresh(root,false)
+    }
+}
+
+pub fn request_import(root: native.Obj,op: str) needs { native.Apple,Events } {
+    let db = store(root)
+    if value(db,"sources.busy") > 0.0 || directory(db).is_empty() { return }
+    if op == "automatic" {
+        if native.get(node(db,"sources.connections"),c"count").bits() == 0 { return }
+        let now = native.Apple.d(native.Apple.cls(c"NSDate"),native.Apple.sel(c"timeIntervalSinceReferenceDate"))
+        if now-value(db,"sources.last") < 30.0 { return }
+        save(db,"sources.last",now)
+    }
+    let job = native.make(c"NSMutableDictionary")
+    native.put(job,"root",root)
+    native.put(job,"sources.op",native.string(op))
+    for key in ["directory","sources.keys","sources.id","sources.kind","sources.manual","sources.dest","sources.progress","sources.feed"] {
+        if node(db,key) != native.nil() { native.put(job,key,node(db,key)) }
+    }
+    if value(db,"tab") < 2.0 && value(db,"page") > 0.0 && node(node(db,"loaded"),"id") != native.nil() { native.put(job,"sources.reading",node(node(db,"loaded"),"id")) }
+    if op == "connect" || op == "file" {
+        native.put(job,"sources.token",native.string(input_text(db,"source-token")))
+        native.put(job,"sources.address",native.string(input_text(db,"source-address")))
+        if op == "file" || value(db,"sources.kind") == 3.0 {
+            let file = node(db,"sources.file")
+            if file == native.nil() { return }
+            native.put(job,"sources.file",file)
+            native.put(job,"sources.address",native.get(file,c"path"))
+        }
+    }
+    save(db,"sources.busy",1.0)
+    native.Apple.post(native.Apple.background(0,0),native.Apple.retain(job),Events.source_work())
+}

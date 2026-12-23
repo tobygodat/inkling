@@ -3,10 +3,28 @@ namespace app
 pub fn source_kinds() -> Vec<sources.SourceKind> { [.Readwise,.Notion,.Raindrop,.Bookmarks,.Files,.LessWrong,.Substack,.Rss,.Newsletters,.Share,.Feeds] }
 pub fn source_form(f: Form) -> f64 needs { native.Apple } {
     let kinds = source_kinds()
+    let cat = source_catalog(f.db)
+    let nav = native.get(top(f.root),c"navigationItem")
+    native.set(nav,c"setRightBarButtonItem:",if !cat.connections.is_empty() && value(f.db,"sources.busy") == 0.0 { bar_button(f.root,"sources-refresh","Refresh sources","arrow.clockwise",740) } else { native.nil() })
     let y = 8.0f64
+    let problem = native.text(node(f.db,"sources.problem"))
+    if !problem.is_empty() { let _ = f.words(problem,y,58.0,true); y += 58.0 }
+    if !cat.connections.is_empty() {
+        let _ = f.words("Your sources",y,36.0,true)
+        y += 36.0
+        for c in cat.connections {
+            let count = cat.items_for(c.id).len()
+            let detail = c.problem.clone() ?? (if count == 1 { "1 item" } else { "$count items" })
+            let b = f.row(c.name,"square.stack.3d.up",detail,"source-open-${c.kind.raw()}",741,y)
+            native.Apple.associate(b,native.Apple.sel(c"inkValue"),native.string(c.id),1)
+            y += 52.0
+        }
+    }
+    if !cat.notebooks.is_empty() { let _ = f.row("Imported highlights","quote.opening","","imported-highlights",749,y); y += 52.0 }
     for i in 0u64..9 {
         if i == 0 || i == 5 { let _ = f.words(if i == 0 { "Import" } else { "Follow" },y,40.0,true); y += 40.0 }
         let kind = kinds[i]
+        if kind.needs_token() && native.send(node(f.db,"sources.connections"),c"containsObject:",native.string(kind.raw())).bits() != 0 { continue }
         let symbol = ["books.vertical","tablecells","drop","bookmark","folder","lightbulb","newspaper","dot.radiowaves.left.and.right","envelope"][i].clone()
         let _ = f.row(kind.title(),symbol,"","source-add-${kind.raw()}",730+i,y)
         y += 52.0
@@ -32,5 +50,142 @@ pub fn reading_form(f: Form,key: str) -> f64 needs { native.Apple } {
         y += 52.0
     }
     if y == 12.0 { let _ = f.words(if key == "archive" { "Nothing archived yet" } else { "No highlights yet" },30.0,52.0,true) }
+    y
+}
+pub fn source_catalog(db: native.Obj) -> sources.SourceCatalog needs { native.Apple } {
+    sources.SourceCatalog.from_json(native.text(node(db,"sources.catalog"))) ?? sources.SourceCatalog.new()
+}
+pub fn selected_source(db: native.Obj) -> Option<sources.SourceConnection> needs { native.Apple } {
+    let id = native.text(node(db,"sources.id"))
+    let cat = source_catalog(db)
+    for c in cat.connections { if c.id == id { return .Some(c.clone()) } }
+    .None
+}
+pub fn setup_form(f: Form,edit: bool) -> f64 needs { native.Apple } {
+    let db = f.db
+    let kind = source_kinds()[value(db,"sources.kind").to_u64()]
+    let y = 14.0f64
+    if edit { f.done() }
+    else {
+        if kind == .LessWrong { let _ = f.row("Feed","","Curated","source-feed-type",760,y); y += 52.0 }
+        if kind == .Bookmarks { let _ = f.action("Choose bookmarks","choose-bookmarks",765,y); y += 52.0 }
+        if kind == .Notion || kind == .Substack || kind == .Rss || (kind == .LessWrong && value(db,"sources.feed") >= 2.0) {
+            let field = f.field(if kind == .Notion { "Database link or ID" } else { "Site or feed address" },"source-address",false,y)
+            native.observe(f.root,c"sourceChanged:","UITextFieldTextDidChangeNotification",field)
+            y += 56.0
+        }
+        if kind.needs_token() {
+            let field = f.field("Access token","source-token",true,y)
+            native.observe(f.root,c"sourceChanged:","UITextFieldTextDidChangeNotification",field)
+            y += 56.0
+            let _ = f.words(if kind == .Readwise { "Import all saved Reader items and highlights, including Kindle highlights. Archived items stay archived. Your token stays in this iPhone’s Keychain." } else { "Inkling imports web links and keeps your access token in Keychain." },y,92.0,true)
+            y += 106.0
+        }
+    }
+    let picker = f.row(if edit { "New items" } else { "Save to" },"",["By type","Inbox","Library"][value(db,"sources.dest").to_u64()],"source-destination",742,y)
+    native.put(db,"sources.picker",picker)
+    y += 52.0
+    if kind.refreshable() { f.toggle("Update on open","source-automatic",746,value(db,"sources.manual") == 0.0,y); y += 52.0 }
+    if kind == .Readwise { f.toggle("Send progress to Reader","source-send-progress",747,value(db,"sources.progress") > 0.0,y); y += 52.0 }
+    if edit {
+        let _ = f.action(if kind.subscription() { "Unfollow" } else { "Disconnect" },"source-disconnect",752,y+16.0)
+        let message = "Saved items and highlights stay in Inkling."
+        native.identify(f.words(message,y+68.0,52.0,true),"disconnect-explanation",message)
+        return y+126.0
+    }
+    let submit = f.action(if kind.subscription() { "Follow" } else { "Import" },"source-connect",748,y+18.0)
+    native.put(db,"sources.submit",submit)
+    native.put(db,"sources.errorLabel",f.words("",y+72.0,88.0,true))
+    validate_source(db)
+    y+168.0
+}
+pub fn validate_source(db: native.Obj) needs { native.Apple } {
+    let kind = source_kinds()[value(db,"sources.kind").to_u64()]
+    let address = kind == .Rss || kind == .Substack || kind == .Notion || (kind == .LessWrong && value(db,"sources.feed") >= 2.0)
+    let valid = (!kind.needs_token() || !input_text(db,"source-token").is_empty()) && (!address || !input_text(db,"source-address").is_empty()) && (kind != .Bookmarks || node(db,"sources.file") != native.nil())
+    native.set(node(db,"sources.submit"),c"setEnabled:",native.num(if valid && value(db,"sources.busy") == 0.0 { 1 } else { 0 }))
+}
+
+pub fn source_items(f: Form) -> f64 needs { native.Apple } {
+    let db = f.db
+    let cat = source_catalog(db)
+    let .Some(c) = selected_source(db) else { return 0.0 }
+    let bar = native.make(c"NSMutableArray")
+    native.set(bar,c"addObject:",bar_button(f.root,"source-settings","Source settings","slider.horizontal.3",750))
+    native.set(bar,c"addObject:",bar_button(f.root,"source-search","Search","magnifyingglass",754))
+    native.set(native.get(top(f.root),c"navigationItem"),c"setRightBarButtonItems:",bar)
+    let y = 8.0f64
+    if value(db,"sources.search") > 0.0 {
+        let field = f.field("Titles, authors and tags","list-search",false,y)
+        place(field,20.0,y,f.w-135.0,44.0)
+        place(f.action("Close","close-search",755,y),f.w-104.0,y,84.0,44.0)
+        native.observe(f.root,c"itemSearch:","UITextFieldTextDidChangeNotification",field)
+        y += 52.0
+    }
+    if c.problem is .Some(issue) { let _ = f.words(issue,y,64.0,true); y += 66.0 }
+    let tag = native.text(node(db,"sources.tag"))
+    let tags = native.make(c"NSMutableOrderedSet")
+    let ids = cat.items_for(c.id)
+    for id in ids { for label in cat.tags_for(c.id,id) { native.set(tags,c"addObject:",native.string(label)) } }
+    native.put(db,"sources.tags",tags)
+    if native.get(tags,c"count").bits() > 0 { place(f.action(if tag.is_empty() { "All tags" } else { tag.clone() },"source-tags",756,y),20.0,y,145.0,44.0) }
+    if c.kind.refreshable() { place(f.action("Refresh","source-refresh",751,y),f.w-145.0,y,125.0,44.0) }
+    y += 54.0
+    if !cat.notebooks.is_empty() { let _ = f.row("Imported highlights","quote.opening","","imported-highlights",749,y); y += 52.0 }
+    let all = node(db,"sources.all")
+    let rows = native.make(c"NSMutableArray")
+    native.put(db,"sources.rows",rows)
+    save(db,"sources.rowY",y)
+    for status in 0u64..2 {
+        for i in 0u64..native.get(all,c"count").bits() {
+            let item = native.send(all,c"objectAtIndex:",native.num(i))
+            let id = native.text(node(item,"id"))
+            if !ids.contains(id) || value(item,"archived") != status.to_f64() { continue }
+            let labels = cat.tags_for(c.id,id)
+            if !tag.is_empty() && !labels.contains(tag) { continue }
+            let title = native.text(node(item,"title"))
+            let row = f.action(title,"item-$title",757,y)
+            native.Apple.associate(row,native.Apple.sel(c"inkValue"),node(item,"id"),1)
+            native.Apple.associate(row,native.Apple.sel(c"inkSearch"),native.string("$title ${native.text(node(item,"author"))} ${native.text(node(item,"source"))} ${std.text.join(labels," ")}"),1)
+            native.set(rows,c"addObject:",row)
+            y += 52.0
+        }
+    }
+    y
+}
+pub fn filter_source(db: native.Obj) needs { native.Apple } {
+    let needle = native.string(input_text(db,"list-search"))
+    let rows = node(db,"sources.rows")
+    let y = value(db,"sources.rowY")
+    for i in 0u64..native.get(rows,c"count").bits() {
+        let row = native.send(rows,c"objectAtIndex:",native.num(i))
+        let show = native.get(needle,c"length").bits() == 0 || native.send(native.Apple.associated(row,native.Apple.sel(c"inkSearch")),c"localizedStandardContainsString:",needle).bits() != 0
+        hidden(row,!show)
+        if show { place(row,20.0,y,bounds(row).w,44.0); y += 52.0 }
+    }
+}
+
+pub fn notebooks(f: Form,single: bool) -> f64 needs { native.Apple } {
+    let cat = source_catalog(f.db)
+    let y = 12.0f64
+    for id in cat.notebooks.keys_view() {
+        let .Some(book) = cat.notebooks.get_cloned(id) else { continue }
+        if !single {
+            let row = f.row(book.title,"quote.opening","${book.marks.len()} highlights","notebook",758,y)
+            native.Apple.associate(row,native.Apple.sel(c"inkValue"),native.string(id),1)
+            y += 52.0
+        } else if native.text(node(f.db,"sources.book")) == id {
+            style(f.words(book.title,y,66.0,false),"SourceSerif4-Semibold",25.0,f.p.ink)
+            y += 76.0
+            for mark in book.marks {
+                if cat.references.get_cloned(book.id) is .Some(ref) {
+                    let jump = f.action(mark.text,"imported-passage",757,y)
+                    native.Apple.associate(jump,native.Apple.sel(c"inkValue"),native.string(ref.item_id),1)
+                } else { style(f.words(mark.text,y,60.0,false),"SourceSerif4-Regular",18.0,f.p.ink) }
+                y += 66.0
+                if mark.note is .Some(note) { let _ = f.words(note,y,56.0,true); y += 60.0 }
+            }
+        }
+    }
     y
 }

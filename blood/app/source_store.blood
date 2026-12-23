@@ -1,0 +1,106 @@
+namespace app
+
+// A new Library instance reads the current index on each mutation. Keep that
+// read and its replacement together across link, source and sync workers.
+pub fn lock_index() needs { native.Apple } { let _ = native.Apple.enter(native.bundle()) }
+pub fn unlock_index() needs { native.Apple } { let _ = native.Apple.exit(native.bundle()) }
+priv fn kind_of(format: books.book.Format) -> sources.BookKind {
+    if format == .Article { .Article } else if format == .Pdf { .Pdf } else { .Epub }
+}
+priv fn source_item(e: books.library.Entry) -> sources.LibraryItem {
+    sources.LibraryItem { id: e.id.value.clone(),title: e.title.clone(),kind: kind_of(e.format),chapters: e.chapters.to_u32(),progress: e.progress(),archived: e.archived }
+}
+priv fn storage_error() -> sources.SourceFailure { sources.SourceFailure { message: "Couldn’t save this item. Check storage and try again." } }
+
+pub layer SourceStore(dir: str): sources.LibraryStore needs { native.Apple, std.sys.Fs, std.sys.Random, std.sys.Clock, host.Hash, books.import.ImageFetcher, books.import.ArticleParser, books.import.PdfParser } {
+    fn article_identifier(url: str) -> str { books.import.article_id(url).value }
+    fn existing_item(id: str) -> Option<sources.LibraryItem> {
+        let lib = open_library(dir) ?? return .None
+        let .Some(item) = lib.entry(books.book.BookId.new(id)) else { return .None }
+        .Some(source_item(item))
+    }
+    fn items() -> Vec<sources.LibraryItem> {
+        let lib = open_library(dir) ?? return []
+        let out: Vec<sources.LibraryItem> = []
+        for e in lib.entries() { out.push(source_item(e)) }
+        out
+    }
+    fn book(id: str) -> sources.Book fails { sources.SourceFailure } {
+        let b = books.library.load(dir,books.book.BookId.new(id)) ?? fail storage_error()
+        let src: Option<sources.BookSource> = .None
+        if b.source is .Some(s) { src = .Some(sources.BookSource { url: s.url.clone(),site: s.site.clone(),published: s.published.clone(),excerpt: s.excerpt.clone() }) }
+        let chapters: Vec<sources.Chapter> = []
+        for c in b.chapters { chapters.push(sources.Chapter { title: c.title.clone(),label: c.title.clone() ?? "",text: c.text.clone() }) }
+        sources.Book { id: id.clone(),title: b.title,kind: kind_of(b.format),author: b.author,source: src,chapters }
+    }
+    fn import_source(input: sources.SourceInput, progress: f32, archived: bool) -> sources.SourceAddition fails { sources.SourceFailure } {
+        let prepared = match input {
+            .File { path } => books.library.prepare(dir,path) ?? fail sources.SourceFailure { message: "Couldn’t read this book." },
+            .Page { url,html } => books.library.prepare_article(dir,url,html) ?? fail sources.SourceFailure { message: "There was no readable copy to save." },
+        }
+        lock_index()
+        defer unlock_index()
+        let lib = open_library(dir) ?? fail storage_error()
+        let added = lib.entry(prepared.id) is .None
+        let entry = lib.add_from_source(prepared,progress,archived) ?? fail storage_error()
+        sources.SourceAddition { item: source_item(entry),added }
+    }
+    fn set_position(id: str,chapter: u32,fraction: f32) fails { sources.SourceFailure } {
+        lock_index()
+        defer unlock_index()
+        let lib = open_library(dir) ?? fail storage_error()
+        lib.set_position(books.book.BookId.new(id),books.book.Position { chapter: chapter.to_u64(),fraction }) ?? fail storage_error()
+    }
+}
+
+pub fn fixture_file(req: host.Request) -> Option<str> {
+    let u = req.url
+    if u.starts_with("https://readwise.io/") {
+        if u.contains("/export") { return .Some("marks.json") }
+        if u.contains("id=") { return .Some("repair.json") }
+        if u.contains("pageCursor=") { return .Some("page2.json") }
+        if u.contains("updatedAfter=") { return .Some("updates.json") }
+        return .Some("reader.json")
+    }
+    if u.starts_with("https://api.notion.com/") { return .Some(if u.contains("/databases/") { "database.json" } else { "notion.json" }) }
+    if u.starts_with("https://api.raindrop.io/") { return .Some(if u.contains("/collections") { "collections.json" } else { "bookmarks.json" }) }
+    if u.starts_with("https://www.lesswrong.com/") { return .Some("posts.xml") }
+    if u.starts_with("https://coast.example/") && sources.header_value(req.headers,"Authorization") is .None {
+        let .Some(parts) = sources.UrlParts.parse(u) else { return .None }
+        return .Some(if parts.path.ends_with(".pdf") { "rfc2616.pdf" } else if parts.path.ends_with(".epub") { "walden.epub" } else { "article.html" })
+    }
+    .None
+}
+test "provider fixtures separate checkpoints, retries, and uncredentialed book links" {
+    assert fixture_file(host.Request { url: "https://readwise.io/api/v3/list/?pageCursor=abc" }) == .Some("page2.json")
+    assert fixture_file(host.Request { url: "https://readwise.io/api/v3/list/?id=book" }) == .Some("repair.json")
+    let req = host.Request { url: "https://coast.example/book.epub?temporary=value" }
+    assert fixture_file(req) == .Some("walden.epub")
+    req.headers.push(host.Header { name: "authorization",value: "test" })
+    assert fixture_file(req) is .None
+}
+pub layer Fixtures(folder: str,stream: std.sync.Shared<std.sync.Mutex<Vec<u8>>>): host.Http needs { std.sys.Fs } {
+    fn send(req: host.Request) -> host.Response fails { host.HttpError } {
+        let .Some(name) = fixture_file(req) else { fail host.HttpError.Offline }
+        let body = std.sys.Fs.read("$folder/$name") ?? fail host.HttpError.Offline
+        host.Response { status: 200,headers: [],body }
+    }
+    fn open(req: host.Request) -> host.Opened fails { host.HttpError } {
+        let .Some(name) = fixture_file(req) else { fail host.HttpError.Offline }
+        let data = std.sys.Fs.read("$folder/$name") ?? fail host.HttpError.Failed { message: "Couldn’t reach this source. Check your connection and try again." }
+        std.sync.Shared.with_mutex(stream) { mut b => b = data.clone() }
+        host.Opened { status: 200,id: 1 }
+    }
+    fn read(id: u64) -> Vec<u8> fails { host.HttpError } { std.sync.Shared.with_mutex(stream) { mut b => std.mem.take(mut b) } }
+    fn close(id: u64) {}
+}
+
+pub service IndexGuard { fn acquire(); fn release(); }
+pub layer IndexLock: IndexGuard needs { native.Apple } {
+    fn acquire() { lock_index() }
+    fn release() { unlock_index() }
+}
+pub layer SingleWriter: IndexGuard {
+    fn acquire() {}
+    fn release() {}
+}

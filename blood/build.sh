@@ -44,7 +44,7 @@ else
   key UIApplicationSceneManifest json '{"UIApplicationSupportsMultipleScenes":false,"UISceneConfigurations":{"UIWindowSceneSessionRoleApplication":[{"UISceneConfigurationName":"Inkling","UISceneDelegateClassName":"InkScene"}]}}'
   blood build scene --emit staticlib --target "$target" -o "$out/phone.a"
   xcrun --sdk "$sdk" clang -target "$triple" -fblocks native/phone/main.c native/image_info.c "$out/phone.a" \
-    -framework AuthenticationServices -framework Foundation -framework UIKit -framework QuartzCore -framework CoreText -framework CoreGraphics \
+    -framework UniformTypeIdentifiers -framework AuthenticationServices -framework Foundation -framework UIKit -framework QuartzCore -framework CoreText -framework CoreGraphics \
     -framework ImageIO -framework Security -lobjc -o "$bin/Inkling"
 fi
 echo "$app"

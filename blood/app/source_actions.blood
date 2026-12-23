@@ -1,0 +1,98 @@
+namespace app
+
+pub fn routing_form(f: Form) -> f64 needs { native.Apple } {
+    f.done()
+    let cat = source_catalog(f.db)
+    let y = 20.0f64
+    for i in [9u64,4,8,10] {
+        let kind = source_kinds()[i]
+        let dest = cat.defaults.get_cloned(kind.raw()) ?? (if i == 4 { .Library } else { .Inbox })
+        let _ = f.row(kind.title(),"",if dest == .Library { "Library" } else { "Inbox" },"source-route-${kind.raw()}",770+i,y)
+        y += 52.0
+    }
+    let message = "Feed and newsletter changes also move past issues on this iPhone. Other changes apply to new saves."
+    native.identify(f.words(message,y,96.0,true),"routing-explanation",message)
+    y+100.0
+}
+pub fn source_action(root: native.Obj,tag: u64) needs { native.Apple,Events,Library,Settings } {
+    let db = store(root)
+    if tag >= 730 && tag <= 738 {
+        let kind = source_kinds()[tag-730]
+        if kind == .Newsletters { push_form(root,"account","Account & Feeds"); return }
+        for key in ["sources.manual","sources.progress","sources.dest","sources.feed"] { save(db,key,0.0) }
+        for key in ["settings.source-token","settings.source-address","sources.file"] { native.set(db,c"removeObjectForKey:",native.string(key)) }
+        save(db,"sources.kind",(tag-730).to_f64())
+        if kind == .Files { pick_file(root,false); return }
+        push_form(root,"setup",kind.title())
+    }
+    if tag == 739 { push_form(root,"routing","Where saves go") }
+    if tag == 740 || tag == 751 { request_import(root,if tag == 740 { "all" } else { "refresh" }); redraw(root) }
+    if tag == 741 {
+        native.put(db,"sources.id",node(db,"profile.value"))
+        native.put(db,"sources.tag",native.string(""))
+        save(db,"sources.search",0.0)
+        let .Some(c) = selected_source(db) else { return }
+        push_form(root,"items",c.name)
+    }
+    if tag == 742 { choices(root,"Save to","",["By type","Inbox","Library"],743) }
+    if tag >= 743 && tag <= 745 {
+        save(db,"sources.dest",(tag-743).to_f64())
+        if route(root) == "routing" { request_import(root,"default") }
+        else {
+            let detail = native.Apple.associated(node(db,"sources.picker"),native.Apple.sel(c"inkDetail"))
+            text(detail,native.string(["By type  ›","Inbox  ›","Library  ›"][tag-743]))
+        }
+    }
+    if tag == 746 || tag == 747 {
+        let key = if tag == 746 { "sources.manual" } else { "sources.progress" }
+        save(db,key,1.0-value(db,key))
+    }
+    if tag == 748 {
+        native.set(native.get(top(root),c"view"),c"endEditing:",native.num(1))
+        request_import(root,"connect")
+        validate_source(db)
+    }
+    if tag == 749 { push_form(root,"notebooks","Imported highlights") }
+    if tag == 750 {
+        let .Some(s) = selected_source(db) else { return }
+        let kinds = source_kinds()
+        for i in 0u64..kinds.len() { if s.kind == kinds[i] { save(db,"sources.kind",i.to_f64()) } }
+        save(db,"sources.dest",if s.destination == .Library { 2.0 } else if s.destination == .Inbox { 1.0 } else { 0.0 })
+        save(db,"sources.manual",if s.automatic { 0.0 } else { 1.0 })
+        save(db,"sources.progress",if s.send_progress { 1.0 } else { 0.0 })
+        push_form(root,"configure",s.name)
+    }
+    if tag == 752 { choices(root,"Stop importing?","Saved items and highlights stay in Inkling.",["Stop importing"],753) }
+    if tag == 753 { request_import(root,"disconnect") }
+    if tag == 754 || tag == 755 {
+        save(db,"sources.search",if tag == 754 { 1.0 } else { 0.0 })
+        redraw(root)
+        if tag == 754 { let _ = native.get(node(db,"settings.list-search"),c"becomeFirstResponder") }
+    }
+    if tag == 756 {
+        let labels: Vec<str> = ["All"]
+        let tags = node(db,"sources.tags")
+        for i in 0u64..std.num.min(99u64,native.get(tags,c"count").bits()) { labels.push(native.text(native.send(tags,c"objectAtIndex:",native.num(i)))) }
+        choices(root,"Collection or tag","",labels,800)
+    }
+    if tag >= 800 {
+        native.put(db,"sources.tag",if tag == 800 { native.string("") } else { native.send(node(db,"sources.tags"),c"objectAtIndex:",native.num(tag-801)) })
+        redraw(root)
+    }
+    if tag == 757 {
+        for tab in 0u64..2 {
+            for i in 0u64..native.get(node(db,"items$tab"),c"count").bits() {
+                if native.text(node(entry(db,tab,i),"id")) == native.text(node(db,"profile.value")) {
+                    switch_tab(root,tab+1)
+                    open_row(root,1000+i)
+                    return
+                }
+            }
+        }
+    }
+    if tag == 758 { native.put(db,"sources.book",node(db,"profile.value")); push_form(root,"notebook","Highlights") }
+    if tag == 760 { choices(root,"Feed","",["Curated","Frontpage","Author","Topic"],761) }
+    if tag >= 761 && tag <= 764 { save(db,"sources.feed",(tag-761).to_f64()); redraw(root) }
+    if tag == 765 { pick_file(root,true) }
+    if tag >= 770 && tag <= 780 { save(db,"sources.kind",(tag-770).to_f64()); choices(root,"Save to","",["Inbox","Library"],744) }
+}

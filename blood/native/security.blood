@@ -3,6 +3,8 @@ namespace native
 pub extern service Security {
     fn hash(@ptr input: [u8], n: u32, @ptr mut digest: [u8]) -> u64 = "CC_SHA256";
     fn random(source: u64, n: u64, @ptr mut out: [u8]) -> i32 = "SecRandomCopyBytes";
+    @c_symbol("kSecAttrAccessible") fn accessibility() -> std.ffi.Ptr<u8>;
+    @c_symbol("kSecAttrAccessibleWhenUnlockedThisDeviceOnly") fn local_only() -> std.ffi.Ptr<u8>;
     @c_symbol("kSecClass") fn kind() -> std.ffi.Ptr<u8>;
     @c_symbol("kSecClassGenericPassword") fn password() -> std.ffi.Ptr<u8>;
     @c_symbol("kSecAttrService") fn service_key() -> std.ffi.Ptr<u8>;
@@ -44,8 +46,10 @@ priv fn attribute(q: Obj, key: std.ffi.Ptr<u8>, value: Obj) needs { Apple } {
 priv fn query(name: str) -> Obj needs { Apple, Security } {
     let q = make(c"NSMutableDictionary")
     attribute(q, Security.kind(), constant(Security.password()))
-    attribute(q, Security.service_key(), string("com.tobygodat.inkling"))
-    attribute(q, Security.account(), string(name))
+    let source = name.starts_with("source:")
+    let service = if source { "${text(get(bundle(),c"bundleIdentifier"))}.sources" } else { "com.tobygodat.inkling" }
+    attribute(q, Security.service_key(), string(service))
+    attribute(q, Security.account(), string(if source { name[7..name.len()].clone() } else { name.clone() }))
     q
 }
 pub service Items {
@@ -83,6 +87,7 @@ pub layer Keychain: host.Secrets needs { Apple, Security, Items } {
         let p = pool()
         defer Apple.pop(p)
         let fields = make(c"NSMutableDictionary")
+        if name.starts_with("source:") { attribute(fields,Security.accessibility(),constant(Security.local_only())) }
         attribute(fields, Security.value(), data(std.text.trim(value)))
         check_status(Items.write(query(name), fields))?
     }
