@@ -133,17 +133,22 @@ pub fn reader_slice(root:native.Obj) needs { native.Apple,Library } {
     }
     let y=if at==0 && value(m,"reader.into")==0.0 { 0.0 } else { reader_top(lm,at,value(m,"reader.into")) }
     let used=native.Apple.bounds(lm,native.Apple.sel(c"usageBoundsForTextContainer")).h
+    let finished=false
     if phone {
         let _=native.get(view,c"layoutIfNeeded")
         let height=std.f64.max(native.Apple.dimensions(view,native.Apple.sel(c"contentSize")).h,used+100.0)
-        y=std.f64.max(0.0,std.f64.min(y,height-bounds(view).h))
+        let (offset,last)=reader_landing(y,height,bounds(view).h)
+        y=offset
+        finished=last
         native.Apple.size(view,native.Apple.sel(c"setContentOffset:"),native.Size { w:0.0,h:y })
     } else {
         let paper=node(db,"paper")
         let clip=native.get(paper,c"contentView")
         let height=std.f64.max(used+80.0,std.f64.max(bounds(clip).h,bounds(view).h))
         native.Apple.size(view,native.Apple.sel(c"setFrameSize:"),native.Size { w:bounds(clip).w,h:height })
-        y=std.f64.max(0.0,std.f64.min(y,height-bounds(clip).h))
+        let (offset,last)=reader_landing(y,height,bounds(clip).h)
+        y=offset
+        finished=last
         native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w:0.0,h:y })
         native.set(paper,c"reflectScrolledClipView:",clip)
     }
@@ -152,7 +157,8 @@ pub fn reader_slice(root:native.Obj) needs { native.Apple,Library } {
     save(m,"reader.anchor",at.to_f64())
     save(m,"reader.within",value(m,"reader.into"))
     if value(m,"reader.jump")==1.0 {
-        reader_position(db,at,false)
+        save(m,"reader.end",if finished { 1.0 } else { 0.0 })
+        reader_report(db,at,finished)
         native.animate(native.get(view,c"layer"),"opacity",0.0,1.0,0.16,true)
         remember(db)
     } else { reader_status(db) }
@@ -203,6 +209,12 @@ pub fn reader_position(db:native.Obj,at:u64,end:bool) needs { native.Apple } {
     reader_status(db)
 }
 
+priv fn reader_report(db:native.Obj,at:u64,end:bool) needs { native.Apple,Library } {
+    let was=value(db,"read")
+    reader_position(db,at,end)
+    if native.phone() && was<0.98 && value(db,"read")>=0.98 { let _=Library.reader_change(db,217) }
+}
+
 pub fn reader_scrolled(root:native.Obj) needs { native.Apple,Library } {
     let db=store(root)
     let m=node(db,"reader.model")
@@ -223,9 +235,7 @@ pub fn reader_scrolled(root:native.Obj) needs { native.Apple,Library } {
             changed=true
             reader_prefetch(m,at)
             if phone { reader_paint_target(db,m,at) }
-            let was=value(db,"read")
-            reader_position(db,at,end)
-            if phone && was<0.98 && value(db,"read")>=0.98 { let _=Library.reader_change(db,217) }
+            reader_report(db,at,end)
         }
         save(m,"reader.within",within)
     }
