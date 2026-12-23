@@ -202,9 +202,15 @@ pub struct Moved {
     pub from: f32,
     pub to: f32,
     /// The share of the older chapter that is there: a title or notes it began or ended with may
-    /// be gone or elsewhere.
+    /// be gone or elsewhere. Parser 2 kept neither, and took all of it to be there.
+    #[serde(default)]
     pub start: f32,
+    #[serde(default = "whole")]
     pub end: f32,
+}
+
+fn whole() -> f32 {
+    1.0
 }
 
 /// The letters of chapters' [`Chapter::shown`] text, and where in that text each byte of them is.

@@ -1089,6 +1089,16 @@ mod tests {
         let entry = &lib.entries()[0];
         assert_eq!((entry.position, entry.position_at), (Position { chapter: 2, fraction: 0.5 }, read), "following \"Three\" isn't reading, so no other device moves");
 
+        // Parser 2 kept where chapters moved without the share of each that did.
+        let index = data.join("library.json");
+        let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+        for moved in json["books"][0]["moved"].as_array_mut().unwrap() {
+            let moved = moved.as_object_mut().unwrap();
+            assert!(moved.remove("start").is_some() && moved.remove("end").is_some());
+        }
+        fs::write(&index, json.to_string()).unwrap();
+        assert_eq!(Library::open(&data).unwrap().entries(), lib.entries());
+
         // A PDF reads the same as it did, so only an EPUB is parsed again.
         let mut last = Book { parser: PARSER - 1, ..book };
         assert!(!last.is_current());
