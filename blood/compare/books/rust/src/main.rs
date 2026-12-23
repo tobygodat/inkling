@@ -245,8 +245,13 @@ fn gen_inlines(rng: &mut Rng, allow_link: bool) -> Vec<ref_markdown::Inline> {
     out
 }
 
+/// `SEED` in the environment, or the seed the usual run has.
+fn seed(usual: u64) -> u64 {
+    std::env::var("SEED").map_or(usual, |s| s.parse().expect("SEED is a whole number"))
+}
+
 fn compare_markdown(bin: &Path) -> (usize, usize) {
-    let mut rng = Rng(0xDEADBEEF_CAFEBABEu64);
+    let mut rng = Rng(seed(0xDEADBEEF_CAFEBABE));
     let mut cases_json = Vec::new();
     let mut rust_outputs = Vec::new();
 
@@ -379,7 +384,7 @@ fn compare_searches(bin: &Path, pride_path: &Path) -> (usize, usize) {
         "DARCY", "Elizabeth", "MR.", "Mrs.", "café", "CAFÉ", "istanbul", "i\u{0307}stanbul",
         "kelvin", "Kelvin", "naïve", "résumé", "nonexistentxyz", "", "the", "of", "and",
     ];
-    let mut rng = Rng(0x1234_5678_9ABC_DEF0u64);
+    let mut rng = Rng(seed(0x1234_5678_9ABC_DEF0));
     let mut queries_json = Vec::new();
     let mut rust_results = Vec::new();
 

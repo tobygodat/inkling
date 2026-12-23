@@ -478,3 +478,42 @@ test "a symbolic link is not read and pixel bombs are not pictures" {
         assert books.epub.image_extension(webp_bomb) is .None
     }
 }
+
+priv fn one_page_epub(body: str) -> Vec<u8> fails { zip.Error } {
+    build_epub([
+        ("META-INF/container.xml", r#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#),
+        ("c.opf", r#"<package><manifest><item id="a" href="a.html"/></manifest><spine><itemref idref="a"/></spine></package>"#),
+        ("a.html", "<html><body>$body</body></html>"),
+    ])?
+}
+
+test "a paragraph in very many pieces is read in time that follows its length" {
+    provide { std.sys.Random.Fixed } {
+        let words = "${std.text.repeat("abcdefgh ", 11)}x"
+        let epub = one_page_epub("<p>${std.text.repeat("<span>$words </span>", 150_000)}</p>")?
+        let p = books.epub.parse(epub.view_of(), "")?
+        assert p.chapters[0].text.len() == 150_000 * (words.len() + 1)
+    }
+}
+
+test "a file with millions of tags keeps its last paragraph" {
+    provide { std.sys.Random.Fixed } {
+        let count: u64 = 420_000
+        let epub = one_page_epub(std.text.repeat("<p>a<i>b</i></p>", count))?
+        let p = books.epub.parse(epub.view_of(), "")?
+        assert p.chapters[0].text.len() == count * "a*b*\n\n".len() - 1
+    }
+}
+
+test "tags nested past any real book keep their paragraphs and hide their scripts" {
+    provide { std.sys.Random.Fixed } {
+        let open = one_page_epub(std.text.repeat("<p>Never closed.", 1_500))?
+        let p = books.epub.parse(open.view_of(), "")?
+        assert p.chapters[0].text == "${std.text.repeat("Never closed.\n\n", 1_499)}Never closed.\n"
+        for depth in [600u64, 50_000] {
+            let deep = one_page_epub("<p>Before.</p>${std.text.repeat("<div>", depth)}<script>var hidden = 1;</script><p>Inside.</p>${std.text.repeat("</div>", depth)}<p>After.</p>")?
+            let q = books.epub.parse(deep.view_of(), "")?
+            assert q.chapters[0].text == "Before.\n\nInside.\n\nAfter.\n"
+        }
+    }
+}
