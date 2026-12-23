@@ -168,3 +168,46 @@ test "page rejection distinguishes status, media type and declared or streamed s
     let .Err(d) = try page_headers(response,7) else { assert false; return }
     assert page_problem(d) == TOO_LARGE
 }
+
+/// Restore an existing item in place. Saving as a new link would adopt a
+/// redirect's address and bring an archived article back into the Inbox.
+pub fn restore_article(dir: str,id: books.book.BookId) -> str needs { IndexGuard,Pages,std.sys.Clock,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
+    let missing = "This article has no web source."
+    let failed = "Couldn’t restore this article."
+    let book = books.library.load(dir,id) ?? return failed
+    let .Some(source) = book.source else { return missing }
+    let .Some(link) = sources.SharedArticle.parse(source.url) else { return missing }
+    if books.import.article_id(source.url) != id { return missing }
+    let original = books.library.original_path(dir,id,.Article)
+    let html = if (std.sys.Fs.exists(original) ?? return failed) {
+        std.sys.Fs.read_text(original) ?? return failed
+    } else {
+        try { Pages.load(link,false)?.html } catch { error => return page_problem(error) }
+    }
+    let prepared = books.library.prepare_article(dir,source.url,html) ?? return failed
+    IndexGuard.acquire()
+    defer IndexGuard.release()
+    let library = open_library(dir) ?? return failed
+    let .Some(before) = library.entry(id) else { return failed }
+    if before.newsletter || before.format != .Article { return missing }
+    let _ = library.add(prepared) ?? return failed
+    ""
+}
+
+pub fn restored_article(root: native.Obj,job: native.Obj) needs { native.Apple,Library } {
+    let db = store(root)
+    let id = node(job,"input")
+    native.set(node(db,"sources.restoring"),c"removeObject:",id)
+    let reason = native.text(node(job,"output"))
+    if reason.is_empty() {
+        reload(db)
+        sync_soon(db)
+        if route(root) == "archive" { redraw(root) }
+        refresh(root,false)
+    } else {
+        let alert = native.msg_three(native.Apple.cls(c"UIAlertController"),native.Apple.sel(c"alertControllerWithTitle:message:preferredStyle:"),native.string("Something went wrong"),native.string(reason),native.num(1))
+        let ok = native.msg_three(native.Apple.cls(c"UIAlertAction"),native.Apple.sel(c"actionWithTitle:style:handler:"),native.string("OK"),native.nil(),native.nil())
+        native.set(alert,c"addAction:",ok)
+        native.sheet(top(root),alert)
+    }
+}

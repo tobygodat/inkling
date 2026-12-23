@@ -211,3 +211,25 @@ test "offline article finishing defers the site, failed pages do not retry, and 
         }
     }
 }
+
+test "restoring notes uses the saved HTML without visiting the site or reopening an archived item" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,books.import.NoImages,importing.Article } {
+        let queue = sources.SharedArticleQueue.new("group")
+        provide { QueuePages(queue) } {
+            let html = Pages.load(sources.SharedArticle { url: "https://coast.example/page" },false)?.html
+            let link = sources.SharedArticle { url: "https://coast.example/failed" }
+            let .Some(saved) = store_page("shelf",link,html) else { assert false; return }
+            let library = open_library("shelf")?
+            let id = books.book.BookId.new(saved.id)
+            library.set_position(id,books.book.Position { fraction: 0.58f32 })?
+            library.set_archived(id,true)?
+            let before = library.entries()[0].clone()
+            assert restore_article("shelf",id).is_empty()
+            let after = open_library("shelf")?
+            assert after.entries().len == 1 && after.entries()[0].archived == before.archived
+            assert after.entries()[0].position == before.position && after.entries()[0].added == before.added
+            std.sys.Fs.remove(books.library.original_path("shelf",id,.Article))?
+            assert restore_article("shelf",id).contains("503")
+        }
+    }
+}

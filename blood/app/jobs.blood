@@ -4,7 +4,14 @@ namespace app
 pub fn submit(root: native.Obj, kind: str, input: str) needs { native.Apple, Events, Library } {
     let db = store(root)
     let finishing = kind == "refresh"
-    if directory(db).is_empty() || value(db,if finishing { "sources.finishing" } else { "working" }) != 0.0 { return }
+    if directory(db).is_empty() { return }
+    let restoring = kind == "restore"
+    if restoring {
+        if node(db,"sources.restoring") == native.nil() { native.put(db,"sources.restoring",native.make(c"NSMutableSet")) }
+        let active = node(db,"sources.restoring")
+        if native.send(active,c"containsObject:",native.string(input)).bits() != 0 { return }
+        native.set(active,c"addObject:",native.string(input))
+    } else if value(db,if finishing { "sources.finishing" } else { "working" }) != 0.0 { return }
     let job = native.make(c"NSMutableDictionary")
     native.put(job,"root",root)
     native.put(job,"directory",node(db,"directory"))
@@ -21,7 +28,7 @@ pub fn submit(root: native.Obj, kind: str, input: str) needs { native.Apple, Eve
         native.put(db,"sources.repairTask",progress)
         native.put(job,"sources.repairTask",progress)
         save(db,"sources.finishing",1.0)
-    } else { save(db,"working",1.0) }
+    } else if !restoring { save(db,"working",1.0) }
     native.Apple.post(native.Apple.background(0,0),native.get(job,c"copy"),Events.worker())
 }
 pub layer Answer(output: native.Obj): core.ai.Events needs { native.Apple } {
@@ -49,13 +56,15 @@ pub fn worker(move job: native.Obj) {
                 Asking.answer(dir,native.text(node(job,"title")),native.text(node(job,"body")),input)
             }
         } else {
-            provide { IndexLock, sources.NeverCancelled, NetworkPages(isolated()), TimedLinkImages(if kind == "refresh" { 6000 } else { 15000 }), importing.Article } {
+            provide { IndexLock, sources.NeverCancelled, NetworkPages(isolated()), TimedLinkImages(if kind == "refresh" || kind == "restore" { 6000 } else { 15000 }), importing.Article } {
                 if kind == "refresh" {
                     provide { native.StopFlag,SourceProgress(node(job,"sources.repairTask"),native.Apple.sel(c"isCancelled")),ArticleUpdates(node(job,"root")) } {
                         finish_articles("$dir/library")
                     }
-                }
-                else {
+                } else if kind == "restore" {
+                    let reason = restore_article("$dir/library",books.book.BookId.new(input))
+                    native.set(output,c"setString:",native.string(reason))
+                } else {
                     let reason = ""
                     if save_link("$dir/library",input,mut reason) is .None {
                         native.set(output,c"setString:",native.string(if reason.is_empty() { "Couldn’t save this link. Check the address and try again." } else { reason.clone() }))
@@ -74,6 +83,7 @@ pub fn complete(move job: native.Obj) {
         defer native.Apple.release(job)
         let root = node(job,"root")
         let db = store(root)
+        if native.text(node(job,"kind")) == "restore" { restored_article(root,job); return }
         if native.text(node(job,"kind")) == "refresh" {
             save(db,"sources.finishing",0.0)
             native.set(db,c"removeObjectForKey:",native.string("sources.repairTask"))
