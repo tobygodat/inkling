@@ -10,7 +10,7 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
         let pool = native.pool()
         defer native.Apple.pop(pool)
         if cmd == native.Apple.sel(c"remember:") || cmd == native.Apple.sel(c"scrollViewDidEndDecelerating:") {
-            let _ = try Library.remember(store(root))
+            remember(store(root))
         } else if cmd == native.Apple.sel(c"searchChanged:") {
             save(store(root),"dirty",1.0)
             refresh(root,false)
@@ -37,6 +37,7 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
                 travel(root)
             }
         }
+        else if cmd == native.Apple.sel(c"dockDrag:") { dock_drag(root,sender) }
         else if cmd == native.Apple.sel(c"scrub:") {
             let strip = node(store(root), "filters")
             let x = native.Apple.point(sender,native.Apple.sel(c"locationInView:"),strip).w
@@ -72,61 +73,15 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { Library, Settings, native.Ap
     let db = store(root)
     if filter_action(db,tag) { refresh(root,false); return }
     if tag == 70 { save(db,"sidebarHidden",1.0-value(db,"sidebarHidden")) }
-    if tag == 43 { save(db,"showOptions",0.0); save(db,"asking",0.0) }
-    if tag == 20 { save(db, "folded", 0.0); go(root, 0.0); return }
-    if tag >= 1000 || (tag >= 10 && tag <= 12) {
-        let index = if tag >= 1000 { tag-1000 } else { tag-10 }
-        if entry(db,value(db,"tab").to_u64(),index) == native.nil() { return }
-        save(db,"selection",index.to_f64())
-        refresh(root, false)
-        go(root, 1.0)
-        return
-    }
-    if tag >= 1 && tag <= 3 {
-        let _ = try Library.remember(db)
-        stop(db)
-        if native.phone() && enabled("inkling.tabHaptics") {
-            let _ = native.get(native.make(c"UISelectionFeedbackGenerator"), c"selectionChanged")
-        }
-        save(db,"dirty",1.0)
-        save(db, "tab", (tag - 1).to_f64())
-        Settings.load(db,directory(db))
-        save(db, "page", 0.0)
-        save(db, "selection", 0.0)
-        save(db,"target",0.0)
-        save(db,"pin",0.0)
-        save(db,"folded",0.0)
-    }
-    if tag >= 64 && tag <= 66 {
-        stop(db)
-        save(db,"pin",(tag-60).to_f64())
-        save(db,"page",0.0)
-        save(db,"target",0.0)
-    }
-    if tag == 21 {
-        save(db, "paperTone", if value(db, "paperDark") == 1.0 { 1.0 } else { 2.0 })
-        let _ = Settings.save_look(db, true)
-    }
-    if tag == 5 || tag == 46 { push(root, tag == 46); return }
-    if tag == 22 || tag == 23 { save(db, "zoom", std.f64.max(-6.0, std.f64.min(11.0, value(db, "zoom") + (if tag == 22 { 1.0 } else { -1.0 })))) }
-    if tag == 22 || tag == 23 { let _ = Settings.save_look(db, false) }
-    if tag == 25 {
-        native.Apple.size(node(db, "reader"), native.Apple.sel(c"setContentOffset:"), native.Size { w: 0.0, h: 0.0 })
-    }
+    if tag == 20 || tag >= 1000 || (tag >= 10 && tag <= 12) { open_row(root,tag); return }
+    if tag == 5 || tag == 46 || tag == 71 { profile_action(root,tag); return }
+    if tag <= 3 || (tag >= 64 && tag <= 66) { switch_tab(root,tag) }
+    if (tag >= 21 && tag <= 23) || tag == 25 { page_action(root,tag) }
+    if tag == 4 || tag == 40 || tag == 43 || tag == 47 || tag == 48 { overlay_action(root,tag) }
     if tag == 24 { native.set(node(db, "settings"), c"makeKeyAndOrderFront:", native.nil()) }
     if tag >= 30 && tag <= 32 {
         save(db, "tone", (tag - 30).to_f64())
         if !native.snapshots() { native.put(native.preferences(), "appearance", native.string(["system", "light", "dark"][tag - 30])) }
-    }
-    if tag == 40 { save(db,"adding",1.0); text(node(db,"problem"),native.string("")) }
-    if tag == 43 { save(db,"adding",0.0); let _ = native.get(node(db,"link"),c"resignFirstResponder") }
-    if tag == 47 || tag == 48 {
-        let field = node(db,if tag == 47 { "link" } else { "question" })
-        let input = native.text(native.get(field,if native.phone() { c"text" } else { c"stringValue" }))
-        if !input.is_empty() { submit(root,if tag == 47 { "save" } else { "ask" },input) }
-    }
-    if tag == 4 {
-        save(db, "asking", 1.0 - value(db, "asking"))
     }
     refresh(root, false)
 }
@@ -135,7 +90,7 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
     if cls == native.nil() {
         cls = native.subclass(if native.phone() { c"UIView" } else { c"NSView" }, c"InkShell")
         if cls != native.nil() {
-            for selector in [c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:"] {
+            for selector in [c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:"] {
                 if !native.method(cls, selector, Events.event(), c"v@:@") { return native.nil() }
             }
             if native.phone() && !native.method(cls, c"gestureRecognizerShouldBegin:", Events.begin(), c"B@:@") { return native.nil() }
@@ -153,7 +108,7 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
     native.put(db,"directory",native.string(dir))
     Library.start(db,env)
     Settings.load(db,dir)
-    let _ = try Library.reload(db)
+    reload(db)
     if native.text(node(env,"INKLING_FINISH_ARTICLES")) == "1" || !native.snapshots() { submit(root,"refresh","") }
     let pace = value(env, "INKLING_PAGE_PACE")
     save(db, "pace", if pace > 0.0 { pace } else { 1.0 })
@@ -168,6 +123,9 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
         native.observe(root,c"remember:","UIApplicationWillResignActiveNotification",native.nil())
         native.observe(root, c"changed:", "UIKeyboardDidChangeFrameNotification", native.nil())
         let gesture = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIPanGestureRecognizer"), c"alloc"), native.Apple.sel(c"initWithTarget:action:"), root, native.Apple.sel(c"pan:")))
+        let scrub = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIPanGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),root,native.Apple.sel(c"dockDrag:")))
+        native.set(node(db,"tab-bar"),c"addGestureRecognizer:",scrub)
+        native.set(gesture,c"requireGestureRecognizerToFail:",scrub)
         native.set(gesture, c"setDelegate:", root)
         native.set(root,c"addGestureRecognizer:",gesture)
         native.set(native.get(node(db,"reader"),c"panGestureRecognizer"),c"requireGestureRecognizerToFail:",gesture)

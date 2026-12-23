@@ -6,6 +6,7 @@ dir=$INKLING_DATA_DIR
 export INKLING_DEMO="$dir/resources"
 mkdir "$INKLING_DEMO"
 cp ../apple/Demo/{demo.json,*.html,pictures/*} "$INKLING_DEMO/"
+sed -n '/case "\/guide":/,/<\/article><\/body><\/html>/p' ../apple/Snapshots/Phone/SharedPageServer.swift | tail -n +3 > "$INKLING_DEMO/guide.html"
 "$HOME/.blood/bin/blood" build travelproof --emit cdylib -o "$dir/libtravel.dylib"
 cat ../apple/Inkling/Views/PageStage.swift > "$dir/stage"
 {
@@ -14,6 +15,10 @@ sed '/^#if os(iOS)/,$d' ../apple/Inkling/Model/ScrollIntent.swift
 cat <<'SWIFT'
 @_silgen_name("ink_seed") func seedFiles() -> UInt8
 precondition(seedFiles() == 0)
+@_silgen_name("ink_artwork") func checkArtwork() -> UInt8
+let artworkResult = checkArtwork()
+print("SharedPageServer artwork restore, status \(artworkResult)")
+if artworkResult != 0 { exit(1) }
 @_silgen_name("ink_center") func center(_ width: Double, _ slots: UInt64, _ index: UInt64) -> Double
 @_silgen_name("ink_fold") func fold(_ distance: inout Double, _ delta: Double, _ hidden: UInt8) -> UInt8
 @_silgen_name("ink_drag") func drag(_ start: Double, _ dx: Double, _ w: Double) -> Double

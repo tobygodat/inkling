@@ -38,15 +38,15 @@ pub layer Shelf: Library needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sy
         if dir.is_empty() { return }
         if native.snapshots() && node(env,"INKLING_DEMO") != native.nil() {
             let resources = native.text(native.get(native.bundle(),c"resourcePath"))
-            let _: Option<()> = try demo("$dir/library",resources,native.text(node(env,"INKLING_FIXTURES")))
-            let _ = try samples(dir)
+            demo("$dir/library",resources,native.text(node(env,"INKLING_FIXTURES"))) ?? issue(db,"Couldn’t prepare the demo library.")
+            samples(dir) ?? issue(db,"Couldn’t prepare the demo drafts.")
         }
     }
     fn remember(db: native.Obj) fails { std.sys.IoError } {
         let item = node(db,"loaded")
         let dir = directory(db)
         if item == native.nil() || dir.is_empty() || value(db,"tab") == 2.0 || value(db,"movedReader") == 0.0 { return }
-        let lib = books.library.Library.open("$dir/library")?
+        let lib = open_library("$dir/library")?
         let id = books.book.BookId.new(native.text(node(item,"id")))
         let position = books.book.Position { chapter: value(item,"chapter").to_u64(),fraction: value(item,"fraction").to_f32() }
         lib.set_position(id,position)?
@@ -58,8 +58,12 @@ pub layer Shelf: Library needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sy
     fn name(db: native.Obj, tab: u64, row: u64) -> str { native.text(node(entry(db,tab,row),"title")) }
     fn content(db: native.Obj, tab: u64, row: u64) -> native.Obj {
         let item = entry(db,tab,row)
-        if item == native.nil() { return native.string("") }
+        if item == native.nil() {
+            native.set(db,c"removeObjectForKey:",native.string("loaded"))
+            return native.string("")
+        }
         if node(db,"loaded") == item { return node(db,"content") }
+        native.set(db,c"removeObjectForKey:",native.string("loaded"))
         let id = native.text(node(item,"id"))
         let body = ""
         if tab == 2 { body = Documents.read(db,id) ?? return native.string("Unable to read document") }
@@ -74,7 +78,11 @@ pub layer Shelf: Library needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sy
     }
 }
 pub layer Drafts: Documents needs { native.Apple, std.sys.Fs } {
-    fn read(db: native.Obj, id: str) -> str fails { std.sys.IoError } { core.documents.Documents.new(directory(db)).read(id)? }
+    fn read(db: native.Obj, id: str) -> str fails { std.sys.IoError } {
+        let dir = directory(db)
+        if dir.is_empty() { fail std.sys.IoError { kind: .Invalid,path: dir } }
+        core.documents.Documents.new(dir).read(id)?
+    }
     fn write(db: native.Obj, id: str, draft: str) fails { std.sys.IoError } {
         let dir = directory(db)
         if dir.is_empty() { fail std.sys.IoError { kind: .Invalid, path: dir } }
@@ -115,4 +123,14 @@ pub bundle Services = { std.sys.Host, native.Security, native.CommonHash, pdftex
 pub fn enabled(key: str) -> bool needs { native.Apple } {
     let setting = native.lookup(native.preferences(), key)
     setting == native.nil() || native.get(setting, c"boolValue").bits() != 0
+}
+
+pub fn issue(db: native.Obj, message: str) needs { native.Apple } {
+    native.put(db,"issue",native.string(message))
+}
+pub fn remember(db: native.Obj) needs { Library, native.Apple } {
+    Library.remember(db) ?? issue(db,"Couldn’t save your place.")
+}
+pub fn reload(db: native.Obj) needs { Library, native.Apple } {
+    Library.reload(db) ?? issue(db,"Couldn’t open the library.")
 }
