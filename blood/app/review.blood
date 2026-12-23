@@ -104,6 +104,8 @@ pub fn review_mount(root: native.Obj) needs { native.Apple } {
     native.set(view,c"setEditable:",native.nil())
     native.put(db,"review.view",view)
     if native.phone() {
+        let tap = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UITapGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),root,native.Apple.sel(c"reviewTapped:")))
+        native.set(view,c"addGestureRecognizer:",tap)
         native.add(panel,view)
         native.put(db,"review.scroll",view)
     } else {
@@ -132,7 +134,11 @@ priv fn append_span(out: native.Obj, body: str, attrs: native.Obj) needs { nativ
     let span = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSAttributedString"),c"alloc"),native.Apple.sel(c"initWithString:attributes:"),native.string(body),attrs))
     native.set(out,c"appendAttributedString:",span)
 }
-pub fn review_text(db: native.Obj, r: core.review.Review, index: u64, p: native.Palette) needs { native.Apple } {
+pub fn review_text(root: native.Obj, r: core.review.Review, index: u64, p: native.Palette) -> bool needs { native.Apple } {
+    let db = store(root)
+    let slots: Vec<u64> = []
+    let inline = !native.phone() && r.changes.len() <= 256 && r.draft.len() <= 100000
+    save(db,"review.ranges",r.changes.len().to_f64())
     let base = paragraph(db,.Body,p)
     let out = native.make(c"NSMutableAttributedString")
     let selected = native.Range { location: 0,length: 0 }
@@ -155,6 +161,11 @@ pub fn review_text(db: native.Obj, r: core.review.Review, index: u64, p: native.
                 if c.decision != .Accepted { append_span(out,c.removed,old) }
                 if c.decision == .Pending && !c.removed.is_empty() && !c.added.is_empty() { append_span(out," ",base) }
                 if c.decision != .Rejected { append_span(out,c.added,new) }
+                if native.phone() {
+                    save(db,"review.from${c.id}",start.to_f64())
+                    save(db,"review.to${c.id}",native.get(out,c"length").bits().to_f64())
+                }
+                if inline { slots.push(review_slot(out,base,c)) }
                 if c.id == index { selected = native.Range { location: start,length: native.get(out,c"length").bits()-start } }
             },
         }
@@ -162,6 +173,7 @@ pub fn review_text(db: native.Obj, r: core.review.Review, index: u64, p: native.
     let v = node(db,"review.view")
     native.set(native.get(v,c"textStorage"),c"setAttributedString:",out)
     native.Apple.set_range(v,native.Apple.sel(c"scrollRangeToVisible:"),selected)
+    !native.phone() && inline_controls(root,r,slots,p)
 }
 
 pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { native.Apple } {
@@ -215,7 +227,13 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
     native.set(view,c"setBackgroundColor:",native.color(p.ground))
     place(node(db,"review.scroll"),side,64.0,width,bottom-68.0)
     if !native.phone() { native.Apple.size(view,native.Apple.sel(c"setFrameSize:"),native.Size { w: width,h: std.f64.max(1.0,bottom-68.0) }) }
-    review_text(db,r,i,p)
+    let pills = review_text(root,r,i,p)
+    if pills && c.more == 0 && width >= 460.0 {
+        for key in ["review.count","review.b1","review.b2","review.b5","review.b6","review.b7","review.choices"] { hidden(node(db,key),true) }
+        place(node(db,"review.b4"),w-side-258.0,8.0,120.0,46.0)
+        place(node(db,"review.scroll"),side,64.0,width,h-66.0)
+        return
+    }
     let count = node(db,"review.count")
     style(count,"Inter-Medium",13.0,p.muted)
     text(count,native.string("Change ${i+1} of ${s.total}"))
