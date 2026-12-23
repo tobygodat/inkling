@@ -32,7 +32,7 @@ id=$(xcrun simctl create "Inkling-${GITHUB_RUN_ID}" com.apple.CoreSimulator.SimD
 trap 'xcrun simctl delete "$id"' EXIT
 export INKLING_PROOF_DEVICE="$id"
 timeout 120 xcrun simctl boot "$id"
-if [[ $# -gt 0 ]]; then
+if [[ $# -gt 0 && ${INKLING_PHONE_SETTINGS:-} != 1 ]]; then
   if [[ ${INKLING_PROVE_ACCOUNT:-} == 1 ]]; then
     status=0
     blood/app/snap.sh mac || status=$?
@@ -45,17 +45,23 @@ if [[ $# -gt 0 ]]; then
   exit
 fi
 status=0
-INKLING_SNAP_OUT="$RUNNER_TEMP/swift" timeout 420 apple/snap.sh mac 'everyScreenInLightAndDark()' || status=$?
-mkdir -p "$OUT/swift"
-for file in "$RUNNER_TEMP/swift/mac/"{light,dark}-inbox.png target/apple/mac.xcresult; do
-  if [[ -e $file ]]; then ditto "$file" "$OUT/swift/${file##*/}"; fi
-done
+if [[ ${INKLING_PHONE_SETTINGS:-} != 1 ]]; then
+  INKLING_SNAP_OUT="$RUNNER_TEMP/swift" timeout 420 apple/snap.sh mac 'everyScreenInLightAndDark()' || status=$?
+  mkdir -p "$OUT/swift"
+  for file in "$RUNNER_TEMP/swift/mac/"{light,dark}-inbox.png target/apple/mac.xcresult; do
+    if [[ -e $file ]]; then ditto "$file" "$OUT/swift/${file##*/}"; fi
+  done
+fi
 timeout 360 xcodebuild build-for-testing -project apple/Inkling.xcodeproj -scheme PhoneSnapshots \
   -destination 'generic/platform=iOS Simulator' -derivedDataPath target/apple \
   INKLING_BUNDLE_ID=com.tobygodat.inkling.bloodproof CODE_SIGNING_ALLOWED=NO -quiet
 export INKLING_SWIFT_APP="$PWD/target/apple/Build/Products/Debug-iphonesimulator/Inkling.app"
 cd blood
 blood pkg fetch
+if [[ ${INKLING_PHONE_SETTINGS:-} == 1 ]]; then
+  app/snap.sh iphone ShellPictures SettingsPictures "$@"
+  exit
+fi
 app/snap.sh mac || status=$?
 app/snap.sh iphone ShellPictures FoundationJourney \
   PhoneSnapshots/testSlideAlongAndNarrowTheInbox \

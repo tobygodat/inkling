@@ -93,3 +93,59 @@ final class ShellPictures: XCTestCase {
         }
     }
 }
+
+/// Inspect Settings without depending on the painting, annotations or writer
+/// that the full every-screen journey reaches before opening Profile.
+final class SettingsPictures: XCTestCase {
+    @MainActor func testListsAndSettings() {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        for tone in ["light", "dark"] {
+            let app = XCUIApplication()
+            app.launchEnvironment = [
+                "INKLING_SNAPSHOTS": "YES", "INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": tone,
+                "INKLING_DEMO": env["INKLING_DEMO"] ?? "", "INKLING_FIXTURES": env["INKLING_FIXTURES"] ?? "",
+                "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString,
+            ]
+            app.launch()
+            defer { app.terminate() }
+            @MainActor func tap(_ button: XCUIElement) {
+                XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 10))
+                button.tap()
+            }
+            @MainActor func shoot(_ name: String) {
+                sleep(1)
+                let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+                shot.name = "\(tone)-\(name)"
+                shot.lifetime = .keepAlways
+                add(shot)
+            }
+            let dock = app.otherElements["tab-bar"]
+            let openProfile = app.navigationBars.buttons["open-profile"]
+            let back = app.navigationBars.buttons.element(boundBy: 0)
+            tap(dock.buttons["Library"])
+            XCTAssertTrue(app.buttons["library-filter-all"].waitForExistence(timeout: 5))
+            shoot("library")
+            tap(openProfile)
+            shoot("profile")
+            tap(app.buttons["hub-edit-tabs"])
+            shoot("customize-tab-bar")
+            tap(app.navigationBars["Customize Tab Bar"].buttons["Done"])
+            for name in ["sources", "provider", "archive", "highlights"] {
+                tap(app.buttons["profile-\(name)"])
+                shoot(name)
+                tap(back)
+            }
+            tap(app.buttons["profile-appearance"])
+            let density = app.otherElements["list-density"]
+            tap(density.buttons["Comfortable"])
+            shoot("reading-settings")
+            tap(back)
+            tap(dock.buttons["Inbox"])
+            shoot("inbox-comfortable")
+            tap(openProfile)
+            tap(app.buttons["profile-appearance"])
+            tap(density.buttons["Compact"])
+        }
+    }
+}
