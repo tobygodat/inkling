@@ -11,9 +11,9 @@ sed -e 's/-only-testing:Journeys\/ShellPictures/"${only[@]}"/' -e 's/timeout 360
 chmod +x "$script"
 # Both binaries run against the very same generated test bundle.
 sed -e '/^if \[\[ \$# -gt 0/,/^fi$/d' \
-  -e "s/'everyScreenInLightAndDark()'/'everyScreenInLightAndDark()' 'chaptersAndFootnotes()'/" \
-  -e 's/{light,dark}-inbox.png target\/apple\/mac.xcresult/{light,dark}-{inbox,reader-footnotes,reader-chapters}.png/' \
+  -e "s/'everyScreenInLightAndDark()'/'everyScreenInLightAndDark()' 'chaptersAndFootnotes()' 'aLookIsKeptAndRedrawsTheReader()' 'listeningFollowsThePassage()'/" \
+  -e 's/{light,dark}-inbox.png target\/apple\/mac.xcresult/{light,dark}-{inbox,reader-footnotes,reader-chapters,reader-listening,reader-sepia,contents}.png/' \
   -e '/^app\/snap.sh iphone/,$d' blood/compare/app/runner.sh > "$RUNNER_TEMP/reader-build"
 source "$RUNNER_TEMP/reader-build"
-"app/${script##*/}" "$@" || status=$?
+"app/${script##*/}" iphone "$@" || status=$?
 exit "$status"

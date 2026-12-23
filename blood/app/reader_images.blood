@@ -7,6 +7,10 @@ pub fn reader_register_pictures() -> bool needs { native.Apple,ReaderEvents } {
         || !native.method(attachment,c"viewProviderForParentView:location:textContainer:",ReaderEvents.provider(),c"@@:@@@")
         || !native.method(attachment,c"imageForBounds:attributes:location:textContainer:",ReaderEvents.image(),c"@@:{CGRect={CGPoint=dd}{CGSize=dd}}@@@")
         || !native.method(provider,c"loadView",ReaderEvents.image_view(),c"v@:") { return false }
+    for cls in [attachment,provider] {
+        if !native.method(cls,c"attachmentBoundsForAttributes:location:textContainer:proposedLineFragment:position:",ReaderEvents.fit(),
+            c"{CGRect={CGPoint=dd}{CGSize=dd}}@:@@@{CGRect={CGPoint=dd}{CGSize=dd}}{CGPoint=dd}") { return false }
+    }
     native.Apple.register(attachment)
     native.Apple.register(provider)
     true
@@ -56,6 +60,8 @@ pub fn reader_pictures(doc:markup.RenderedDoc,idx:markup.Utf16Index,job:native.O
     let dir=native.text(node(job,"reader.dir"))
     let chapter=value(job,"reader.chapter").to_u64()
     let anchor=reader_offset(value(job,"reader.start$chapter").to_u64(),value(job,"reader.span$chapter").to_u64(),value(job,"reader.fraction"))
+    save(job,"reader.prepared",anchor.to_f64())
+    let index=0u64
     let warmed=0u64
     for pic in doc.pictures.view_of() {
         let pool=native.pool()
@@ -82,6 +88,57 @@ pub fn reader_pictures(doc:markup.RenderedDoc,idx:markup.Utf16Index,job:native.O
         let _=native.Apple.rect(attachment,native.Apple.sel(c"setBounds:"),native.frame(0.0,0.0,size.width,size.height))
         let location=idx.to_utf16(doc.text,pic.location)
         reader_attribute(text,"NSAttachment",attachment,markup.Utf16Range { location,length:1 })
-        if warmed<6 && location+2000>=anchor && location<=anchor+12000 { let _=reader_decode(attachment); warmed+=1 }
+        save(job,"reader.picAt$index",location.to_f64())
+        native.put(job,"reader.picture$index",attachment)
+        index+=1
+        if warmed<8 && location+4000>=anchor && location<=anchor+12000 { let _=reader_decode(attachment); warmed+=1 }
     }
+    save(job,"reader.pictures",index.to_f64())
+}
+
+@c_fn("ink_reader_bounds")
+pub fn reader_bounds(move obj:native.Obj,move cmd:native.Obj,move attrs:native.Obj,move loc:native.Obj,move container:native.Obj,
+    move proposed:native.Rect,move point:native.Size) -> native.Rect {
+    provide { native.Apple } {
+        let attachment=if native.Apple.associated(obj,native.Apple.sel(c"readerPicture"))!=native.nil() { obj } else { native.get(obj,c"textAttachment") }
+        let data=native.Apple.associated(attachment,native.Apple.sel(c"readerPicture"))
+        let natural=value(data,"reader.w")
+        let width=std.f64.max(0.0,std.f64.min(natural,proposed.w))
+        native.frame(0.0,0.0,width,value(data,"reader.h")*width/std.f64.max(1.0,natural))
+    }
+}
+
+pub fn reader_warm(batch:native.Obj) needs { native.Apple } {
+    for i in 0u64..native.get(batch,c"count").bits() {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        let _=reader_decode(native.send(batch,c"objectAtIndex:",native.num(i)))
+    }
+}
+
+/// Look ahead only after another 1,500 characters. The background job gets
+/// retained attachments, never the model being updated on scroll.
+pub fn reader_prefetch(m:native.Obj,at:u64) needs { native.Apple,Library } {
+    let count=value(m,"reader.pictures").to_u64()
+    if count==0 || std.f64.abs(value(m,"reader.prepared")-at.to_f64())<1500.0 { return }
+    save(m,"reader.prepared",at.to_f64())
+    let lo=0u64
+    let hi=count
+    while lo<hi {
+        let mid=(lo+hi)/2
+        if value(m,"reader.picAt$mid")<at.to_f64()-4000.0 { lo=mid+1 } else { hi=mid }
+    }
+    let batch=native.make(c"NSMutableArray")
+    for i in lo..std.num.min(count,lo+64) {
+        if value(m,"reader.picAt$i")>at.to_f64()+12000.0 || native.get(batch,c"count").bits()>=8 { break }
+        let a=node(m,"reader.picture$i")
+        let data=native.Apple.associated(a,native.Apple.sel(c"readerPicture"))
+        if native.send(node(data,"reader.cache"),c"objectForKey:",node(data,"reader.file"))==native.nil() {
+            native.set(batch,c"addObject:",a)
+        }
+    }
+    if native.get(batch,c"count").bits()==0 { return }
+    let job=native.make(c"NSMutableDictionary")
+    native.put(job,"reader.warm",batch)
+    Library.typeset(job,false)
 }
