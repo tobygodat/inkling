@@ -119,7 +119,7 @@ pub fn trim_wsp(s: str) -> str {
 }
 
 /// Decodes a single RFC 2047 encoded word (`=?charset?Q/B?text?=`).
-pub fn decode_word(charset_in: str, encoding: u8, encoded: str) -> str {
+pub fn decode_word(charset_in: str, encoding: u8, encoded: str) -> str needs { feeds.charset.CharsetDecoder } {
     // Strip RFC 2231 language tag (`charset*lang` -> `charset`)
     let cb: [u8] = charset_in
     let star = std.bytes.find_byte(cb, 0, cb.len(), '*')
@@ -315,7 +315,7 @@ fn upper_ascii(b: u8) -> u8 {
     if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
 }
 
-fn render_word_tokens(tokens: Vec<WordToken>, join_words: bool) -> str {
+fn render_word_tokens(tokens: Vec<WordToken>, join_words: bool) -> str needs { feeds.charset.CharsetDecoder } {
     let out = std.text.Builder.new()
     let has_pending = false
     let p_charset = ""
@@ -381,7 +381,7 @@ fn render_word_tokens(tokens: Vec<WordToken>, join_words: bool) -> str {
 
 /// Decodes RFC 2047 encoded words in `s`, joining adjacent same-charset/encoding words
 /// and retrying unjoined if replacement character U+FFFD appears (`postal-mime:decodeWords`).
-pub fn decode_words(s: str) -> str {
+pub fn decode_words(s: str) -> str needs { feeds.charset.CharsetDecoder } {
     let bytes: [u8] = s
     if std.bytes.find(bytes, 0, bytes.len(), "=?") >= bytes.len() {
         return s.clone()
@@ -395,7 +395,7 @@ pub fn decode_words(s: str) -> str {
 }
 
 /// Decodes RFC 2231 `%XX` percent-encoded parameter value in `charset`.
-pub fn decode_uri_component_with_charset(encoded: str, charset: Option<str>) -> str {
+pub fn decode_uri_component_with_charset(encoded: str, charset: Option<str>) -> str needs { feeds.charset.CharsetDecoder } {
     let bytes: [u8] = encoded
     let n = bytes.len()
     let out = std.bytes.Bytes.with_capacity(n)
@@ -533,7 +533,7 @@ struct ContParam {
 
 /// Parses a structured MIME header (`Content-Type`, `Content-Disposition`) including
 /// RFC 822 comment stripping and RFC 2231 parameter value continuations.
-pub fn parse_structured_header(raw: str) -> StructuredHeader {
+pub fn parse_structured_header(raw: str) -> StructuredHeader needs { feeds.charset.CharsetDecoder } {
     let s = strip_comments(raw)
     let bytes: [u8] = s
     let n = bytes.len()
@@ -701,7 +701,7 @@ fn parse_rfc2231_key(key: str) -> Option<(str, u64, bool)> {
     .None
 }
 
-fn decode_rfc2231_continuations(mut params: std.SecureMap<str, str>) {
+fn decode_rfc2231_continuations(mut params: std.SecureMap<str, str>) needs { feeds.charset.CharsetDecoder } {
     let all_keys = params.keys()
     let conts: std.SecureMap<str, ContParam> = std.SecureMap.with_key(make_sip_key(all_keys.len() ^ 0x2231))
     let to_remove: Vec<str> = []
@@ -778,20 +778,22 @@ fn decode_rfc2231_continuations(mut params: std.SecureMap<str, str>) {
 }
 
 test "RFC 2047 encoded words and RFC 2231 structured headers" {
-    assert decode_words("=?UTF-8?B?SGVsbG8gV29ybGQ=?=") == "Hello World"
-    assert decode_words("=?ISO-8859-1?Q?Caf=E9_Latte?=") == "Café Latte"
-    // Split multi-byte UTF-8 char across two adjacent B words:
-    assert decode_words("=?UTF-8?B?w6k=?= =?UTF-8?B?IQ==?=") == "é!"
-    assert decode_words("=?UTF-8?Q?=C3?= =?UTF-8?Q?=A9?=") == "é"
-    assert is_encoded_words_only("=?UTF-8?B?SGVsbG8=?=   =?UTF-8?Q?World?=")
-    assert !is_encoded_words_only("Hello =?UTF-8?B?V29ybGQ=?=")
+    provide { feeds.charset.NoopCharsetDecoder } {
+        assert decode_words("=?UTF-8?B?SGVsbG8gV29ybGQ=?=") == "Hello World"
+        assert decode_words("=?ISO-8859-1?Q?Caf=E9_Latte?=") == "Café Latte"
+        // Split multi-byte UTF-8 char across two adjacent B words:
+        assert decode_words("=?UTF-8?B?w6k=?= =?UTF-8?B?IQ==?=") == "é!"
+        assert decode_words("=?UTF-8?Q?=C3?= =?UTF-8?Q?=A9?=") == "é"
+        assert is_encoded_words_only("=?UTF-8?B?SGVsbG8=?=   =?UTF-8?Q?World?=")
+        assert !is_encoded_words_only("Hello =?UTF-8?B?V29ybGQ=?=")
 
-    let sh = parse_structured_header("multipart/alternative; (comment) boundary=\"b1\"; charset=UTF-8")
-    assert sh.value == "multipart/alternative"
-    assert sh.params.get_cloned_str("boundary") == .Some("b1")
-    assert sh.params.get_cloned_str("charset") == .Some("UTF-8")
+        let sh = parse_structured_header("multipart/alternative; (comment) boundary=\"b1\"; charset=UTF-8")
+        assert sh.value == "multipart/alternative"
+        assert sh.params.get_cloned_str("boundary") == .Some("b1")
+        assert sh.params.get_cloned_str("charset") == .Some("UTF-8")
 
-    let sh2 = parse_structured_header("attachment; filename*0*=utf-8''Caf%C3; filename*1*=%A9.txt")
-    assert sh2.value == "attachment"
-    assert sh2.params.get_cloned_str("filename") == .Some("Café.txt")
+        let sh2 = parse_structured_header("attachment; filename*0*=utf-8''Caf%C3; filename*1*=%A9.txt")
+        assert sh2.value == "attachment"
+        assert sh2.params.get_cloned_str("filename") == .Some("Café.txt")
+    }
 }

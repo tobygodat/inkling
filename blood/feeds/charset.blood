@@ -2,6 +2,21 @@
 /// and XML BOM/declaration encoding detection. Pure Blood, zero FFI.
 namespace feeds.charset
 
+/// Host-provided decoder for multi-byte CJK charsets that `feeds` delegates to the runtime
+/// (`shift_jis`, `euc-jp`, `iso-2022-jp`, `gbk`, `gb18030`, `big5`, `euc-kr`).
+///
+/// Never called for UTF-8, UTF-16, replacement encodings, or any of the 27 WHATWG
+/// single-byte encodings handled directly by `feeds.charset`. Return `.None` for an
+/// unsupported label to trigger the UTF-8 / windows-1252 fallback.
+pub service CharsetDecoder {
+    fn decode(label: str, bytes: [u8]) -> Option<str>;
+}
+
+/// Pure fallback layer for callers/tests without a runtime CJK decoder.
+pub layer NoopCharsetDecoder: CharsetDecoder {
+    fn decode(_label: str, _bytes: [u8]) -> Option<str> { .None }
+}
+
 @derive(Copy, Eq, Show)
 pub enum Encoding {
     Utf8
@@ -37,6 +52,27 @@ pub enum Encoding {
     XMacCyrillic
     Replacement
     XUserDefined
+    ShiftJis
+    EucJp
+    Iso2022Jp
+    Gbk
+    Gb18030
+    Big5
+    EucKr
+}
+
+/// Returns the canonical WHATWG label when `enc` is delegated to `CharsetDecoder`.
+pub fn external_label(enc: Encoding) -> Option<str> {
+    match enc {
+        .ShiftJis => .Some("shift_jis"),
+        .EucJp => .Some("euc-jp"),
+        .Iso2022Jp => .Some("iso-2022-jp"),
+        .Gbk => .Some("gbk"),
+        .Gb18030 => .Some("gb18030"),
+        .Big5 => .Some("big5"),
+        .EucKr => .Some("euc-kr"),
+        _ => .None,
+    }
 }
 
 fn normalize_label(raw: str) -> str {
@@ -188,6 +224,66 @@ fn match_exact_label(label: str) -> Option<Encoding> {
     if label == "x-user-defined" {
         return .Some(.XUserDefined)
     }
+    // GBK
+    if label == "chinese" || label == "csgb2312" || label == "csiso58gb231280"
+        || label == "gb2312" || label == "gb_2312" || label == "gb_2312-80"
+        || label == "gbk" || label == "iso-ir-58" || label == "x-gbk"
+    {
+        return .Some(.Gbk)
+    }
+    // gb18030
+    if label == "gb18030" {
+        return .Some(.Gb18030)
+    }
+    // Big5
+    if label == "big5" || label == "big5-hkscs" || label == "cn-big5"
+        || label == "csbig5" || label == "x-x-big5"
+    {
+        return .Some(.Big5)
+    }
+    // EUC-JP
+    if label == "cseucpkdfmtjapanese" || label == "euc-jp" || label == "x-euc-jp" {
+        return .Some(.EucJp)
+    }
+    // ISO-2022-JP
+    if label == "csiso2022jp" || label == "iso-2022-jp" {
+        return .Some(.Iso2022Jp)
+    }
+    // Shift_JIS
+    if label == "csshiftjis" || label == "ms932" || label == "ms_kanji"
+        || label == "shift-jis" || label == "shift_jis" || label == "sjis"
+        || label == "windows-31j" || label == "x-sjis"
+    {
+        return .Some(.ShiftJis)
+    }
+    // EUC-KR
+    if label == "cseuckr" || label == "csksc56011987" || label == "euc-kr"
+        || label == "iso-ir-149" || label == "korean" || label == "ks_c_5601-1987"
+        || label == "ks_c_5601-1989" || label == "ksc5601" || label == "ksc_5601"
+        || label == "windows-949"
+    {
+        return .Some(.EucKr)
+    }
+    .None
+}
+
+fn match_codepage_alias(norm: str) -> Option<Encoding> {
+    let digits: view str = if norm.starts_with("windows") {
+        norm[7..norm.len()]
+    } else if norm.starts_with("ibm") {
+        norm[3..norm.len()]
+    } else if norm.starts_with("cp") || norm.starts_with("ms") {
+        norm[2..norm.len()]
+    } else {
+        return .None
+    }
+    if digits == "932" { return .Some(.ShiftJis) }
+    if digits == "936" { return .Some(.Gbk) }
+    if digits == "949" { return .Some(.EucKr) }
+    if digits == "950" { return .Some(.Big5) }
+    if digits == "874" { return .Some(.Windows874) }
+    if digits == "51932" { return .Some(.EucJp) }
+    if digits == "50220" || digits == "50221" || digits == "50222" { return .Some(.Iso2022Jp) }
     .None
 }
 
@@ -212,12 +308,19 @@ pub fn resolve_encoding(charset: Option<str>) -> Option<Encoding> {
         return .Some(.Utf16Be)
     }
 
-    // Normalized aliases (x- prefix, cs- prefix, separators stripped)
+    // Normalized aliases (x-ms-/x-/cs prefix and separators stripped)
     let norm = normalize_label(label)
-    if norm == "iso88598i" || norm == "iso88598e" { return .Some(.Iso8859_8) }
-    if norm == "tis620" || norm == "cp874" || norm == "windows874" || norm == "ms874" || norm == "ibm874" {
-        return .Some(.Windows874)
+    if match_codepage_alias(norm) is .Some(enc) {
+        return .Some(enc)
     }
+    if norm == "iso88598i" || norm == "iso88598e" { return .Some(.Iso8859_8) }
+    if norm == "tis620" { return .Some(.Windows874) }
+    if norm == "shiftjis" || norm == "windows31j" || norm == "mskanji" { return .Some(.ShiftJis) }
+    if norm == "eucjp" { return .Some(.EucJp) }
+    if norm == "iso2022jp" || norm == "iso2022jp1" || norm == "iso2022jp2" || norm == "junet" {
+        return .Some(.Iso2022Jp)
+    }
+    if norm == "euckr" || norm == "uhc" { return .Some(.EucKr) }
     match_exact_label(norm)
 }
 
@@ -358,7 +461,17 @@ fn decode_utf16(bytes: [u8], big_endian: bool) -> str {
     out.finish()
 }
 
-pub fn decode_with_encoding(bytes: [u8], enc: Encoding) -> str {
+fn decode_external(label: str, bytes: [u8]) -> str needs { CharsetDecoder } {
+    if bytes.len() == 0 {
+        return ""
+    }
+    match CharsetDecoder.decode(label, bytes) {
+        .Some(text) => text,
+        .None => decode_utf8_or_windows1252(bytes, false),
+    }
+}
+
+pub fn decode_with_encoding(bytes: [u8], enc: Encoding) -> str needs { CharsetDecoder } {
     match enc {
         .Utf8 => decode_utf8(bytes, false),
         .Utf16 => {
@@ -396,6 +509,13 @@ pub fn decode_with_encoding(bytes: [u8], enc: Encoding) -> str {
         .XMacCyrillic => decode_single_byte(bytes, TBL_X_MAC_CYRILLIC),
         .Replacement => if bytes.len() > 0 { "\u{fffd}" } else { "" },
         .XUserDefined => decode_x_user_defined(bytes),
+        .ShiftJis => decode_external("shift_jis", bytes),
+        .EucJp => decode_external("euc-jp", bytes),
+        .Iso2022Jp => decode_external("iso-2022-jp", bytes),
+        .Gbk => decode_external("gbk", bytes),
+        .Gb18030 => decode_external("gb18030", bytes),
+        .Big5 => decode_external("big5", bytes),
+        .EucKr => decode_external("euc-kr", bytes),
     }
 }
 
@@ -410,7 +530,7 @@ pub fn decode_utf8_or_windows1252(bytes: [u8], ignore_bom: bool) -> str {
 
 /// Decodes bytes in a named charset, falling back to UTF-8-or-windows-1252 when unknown.
 /// Matches `postal-mime:decodeCharset`.
-pub fn decode_charset(bytes: [u8], charset: Option<str>) -> str {
+pub fn decode_charset(bytes: [u8], charset: Option<str>) -> str needs { CharsetDecoder } {
     match resolve_encoding(charset) {
         .Some(enc) => decode_with_encoding(bytes, enc),
         .None => decode_utf8_or_windows1252(bytes, false),
@@ -466,7 +586,7 @@ pub fn sniff_html_charset(bytes: [u8]) -> Option<str> {
 /// Decodes a MIME text part: declared charset, else HTML `<meta charset>` prescan
 /// (ignoring UTF-16 and remapping x-user-defined to windows-1252), else UTF-8/windows-1252.
 /// Matches `postal-mime:decodeText`.
-pub fn decode_text_part(bytes: [u8], charset: Option<str>, is_html: bool) -> str {
+pub fn decode_text_part(bytes: [u8], charset: Option<str>, is_html: bool) -> str needs { CharsetDecoder } {
     if charset is .Some(cs) && !cs.is_empty() {
         return decode_charset(bytes, .Some(cs.clone()))
     }
@@ -484,9 +604,10 @@ pub fn decode_text_part(bytes: [u8], charset: Option<str>, is_html: bool) -> str
     decode_utf8_or_windows1252(bytes, false)
 }
 
-/// Decodes raw XML feed bytes by inspecting BOM (UTF-8, UTF-16LE, UTF-16BE) and
-/// `<?xml ... encoding="..."?>` declaration in the first 512 bytes.
-pub fn decode_xml_bytes(bytes: [u8]) -> str {
+/// Decodes raw XML feed bytes by inspecting BOM (UTF-8, UTF-16LE, UTF-16BE),
+/// `<?xml ... encoding="..."?>` declaration in the first 512 bytes, and an optional
+/// HTTP `Content-Type` charset hint.
+pub fn decode_xml_bytes_with_hint(bytes: [u8], http_charset: Option<str>) -> str needs { CharsetDecoder } {
     let n = bytes.len()
     if n >= 3 && bytes[0] == 0xefu8 && bytes[1] == 0xbbu8 && bytes[2] == 0xbfu8 {
         return decode_utf8(bytes[3..n], true)
@@ -512,22 +633,34 @@ pub fn decode_xml_bytes(bytes: [u8]) -> str {
             }
         }
     }
+    if http_charset is .Some(cs) && !cs.is_empty() {
+        if resolve_encoding(.Some(cs.clone())) is .Some(enc) {
+            return decode_with_encoding(bytes, enc)
+        }
+    }
     decode_utf8_or_windows1252(bytes, false)
 }
 
+/// Decodes raw XML feed bytes by inspecting BOM and `<?xml ... encoding="..."?>`.
+pub fn decode_xml_bytes(bytes: [u8]) -> str needs { CharsetDecoder } {
+    decode_xml_bytes_with_hint(bytes, .None)
+}
+
 test "charset resolution and decoding" {
-    assert decode_charset([0xe9u8], .Some("iso-8859-1")) == "é"
-    assert decode_charset([0x80u8, 0x93u8, 0x94u8], .Some("windows-1252")) == "€\u{201c}\u{201d}"
-    assert decode_charset([0xfeu8, 0xffu8, 0x00u8, 0x41u8], .Some("utf-16")) == "A"
-    assert decode_charset([0xffu8, 0xfeu8, 0x41u8, 0x00u8], .Some("utf-16")) == "A"
-    assert decode_charset([0x41u8, 0x42u8], .Some("iso-2022-kr")) == "\u{fffd}"
-    assert decode_charset([], .Some("iso-2022-kr")) == ""
-    assert decode_utf8_or_windows1252([0xc3u8, 0xa9u8], false) == "é"
-    assert decode_utf8_or_windows1252([0xe9u8], false) == "é"
-    let xml_latin1: Vec<u8> = [
-        '<', '?', 'x', 'm', 'l', ' ', 'v', 'e', 'r', 's', 'i', 'o', 'n', '=', '"', '1', '.', '0', '"', ' ',
-        'e', 'n', 'c', 'o', 'd', 'i', 'n', 'g', '=', '"', 'i', 's', 'o', '-', '8', '8', '5', '9', '-', '1', '"', '?', '>',
-        '<', 't', '>', 0xe9u8, '<', '/', 't', '>',
-    ]
-    assert decode_xml_bytes(xml_latin1) == "<?xml version=\"1.0\" encoding=\"iso-8859-1\"?><t>é</t>"
+    provide { NoopCharsetDecoder } {
+        assert decode_charset([0xe9u8], .Some("iso-8859-1")) == "é"
+        assert decode_charset([0x80u8, 0x93u8, 0x94u8], .Some("windows-1252")) == "€\u{201c}\u{201d}"
+        assert decode_charset([0xfeu8, 0xffu8, 0x00u8, 0x41u8], .Some("utf-16")) == "A"
+        assert decode_charset([0xffu8, 0xfeu8, 0x41u8, 0x00u8], .Some("utf-16")) == "A"
+        assert decode_charset([0x41u8, 0x42u8], .Some("iso-2022-kr")) == "\u{fffd}"
+        assert decode_charset([], .Some("iso-2022-kr")) == ""
+        assert decode_utf8_or_windows1252([0xc3u8, 0xa9u8], false) == "é"
+        assert decode_utf8_or_windows1252([0xe9u8], false) == "é"
+        let xml_latin1: Vec<u8> = [
+            '<', '?', 'x', 'm', 'l', ' ', 'v', 'e', 'r', 's', 'i', 'o', 'n', '=', '"', '1', '.', '0', '"', ' ',
+            'e', 'n', 'c', 'o', 'd', 'i', 'n', 'g', '=', '"', 'i', 's', 'o', '-', '8', '8', '5', '9', '-', '1', '"', '?', '>',
+            '<', 't', '>', 0xe9u8, '<', '/', 't', '>',
+        ]
+        assert decode_xml_bytes(xml_latin1) == "<?xml version=\"1.0\" encoding=\"iso-8859-1\"?><t>é</t>"
+    }
 }

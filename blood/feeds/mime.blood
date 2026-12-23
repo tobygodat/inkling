@@ -555,7 +555,7 @@ fn create_node(
     .Ok(idx)
 }
 
-fn end_node_headers(mut nodes: Vec<MimeNode>, node_idx: u64, mut boundaries: BoundaryStack) {
+fn end_node_headers(mut nodes: Vec<MimeNode>, node_idx: u64, mut boundaries: BoundaryStack) needs { feeds.charset.CharsetDecoder } {
     nodes[node_idx].state = .Body
 
     // Group folded continuation lines (SP / HTAB only)
@@ -680,7 +680,7 @@ fn finalize_node(
     raw: [u8],
     mut boundaries: BoundaryStack,
     boundary_ended: bool,
-) {
+) needs { feeds.charset.CharsetDecoder } {
     // Iterative post-order finalization so deep trees never blow the call stack
     let stack: Vec<(u64, bool)> = [(root_idx, false)]
     while !stack.is_empty() {
@@ -716,7 +716,7 @@ fn finalize_children(
     raw: [u8],
     mut boundaries: BoundaryStack,
     boundary_ended: bool,
-) {
+) needs { feeds.charset.CharsetDecoder } {
     let start = nodes[parent_idx].finalized_children
     let clen = nodes[parent_idx].children.len()
     nodes[parent_idx].finalized_children = clen
@@ -726,7 +726,7 @@ fn finalize_children(
     }
 }
 
-fn node_get_text_content(node: MimeNode) -> str {
+fn node_get_text_content(node: MimeNode) -> str needs { feeds.charset.CharsetDecoder } {
     let .Some(bytes) = node.content else { return "" }
     let is_html = node.ct_value == "text/html"
     let decoded = feeds.charset.decode_text_part(bytes, node.ct_charset, is_html)
@@ -857,7 +857,7 @@ fn is_inline_rfc822(node: MimeNode, force_attachments: bool) -> bool {
     node.cd_value.is_empty() || node.cd_value == "inline"
 }
 
-priv fn collect_attachment(node: MimeNode, related: bool, rfc822_depth_exceeded: bool, mut attachments: Vec<Attachment>) {
+priv fn collect_attachment(node: MimeNode, related: bool, rfc822_depth_exceeded: bool, mut attachments: Vec<Attachment>) needs { feeds.charset.CharsetDecoder } {
     let raw_fname: Option<str> = match node.cd_filename {
         .Some(f) if !f.is_empty() => .Some(f.clone()),
         _ => match node.ct_name {
@@ -913,7 +913,7 @@ fn build_email_from_root(
     move html: Option<str>,
     move text: Option<str>,
     move attachments: Vec<Attachment>,
-) -> ParsedEmail {
+) -> ParsedEmail needs { feeds.charset.CharsetDecoder } {
     let from: Option<feeds.address.ParsedAddress> = .None
     let sender: Option<feeds.address.ParsedAddress> = .None
     let delivered_to: Option<str> = .None
@@ -1057,7 +1057,7 @@ fn parse_email_inner(
     limits: ParseLimits,
     mut counters: LimitCounters,
     rfc822_depth: u64,
-) -> Result<(ParsedEmail, CollectedBodies), MimeError> {
+) -> Result<(ParsedEmail, CollectedBodies), MimeError> needs { feeds.charset.CharsetDecoder } {
     let nodes: Vec<MimeNode> = []
     let root_idx = match create_node(mut nodes, mut counters, limits, .None, .None) {
         .Ok(i) => i,
@@ -1264,12 +1264,12 @@ fn parse_email_inner(
 }
 
 /// Parses a raw RFC 5322 / MIME email message with default limits.
-pub fn parse_email(raw: [u8]) -> Result<ParsedEmail, MimeError> {
+pub fn parse_email(raw: [u8]) -> Result<ParsedEmail, MimeError> needs { feeds.charset.CharsetDecoder } {
     parse_email_with_limits(raw, ParseLimits {})
 }
 
 /// Parses a raw RFC 5322 / MIME email message with custom bounds.
-pub fn parse_email_with_limits(raw: [u8], limits: ParseLimits) -> Result<ParsedEmail, MimeError> {
+pub fn parse_email_with_limits(raw: [u8], limits: ParseLimits) -> Result<ParsedEmail, MimeError> needs { feeds.charset.CharsetDecoder } {
     let counters = LimitCounters { header_size: 0, part_count: 0, forwarded_addresses: 0 }
     match parse_email_inner(raw, limits, mut counters, 0) {
         .Ok((email, _)) => .Ok(email),
@@ -1440,22 +1440,24 @@ test "MIME parsing: multipart, base64, QP, folded headers, charsets, CID images"
         "",
     ], "\r\n")
 
-    let .Ok(email) = parse_email(raw) else {
-        assert false
-        return
-    }
-    assert email.subject == .Some("Café and the Edge")
-    assert email.message_id == .Some("<issue-42@stratechery.example>")
-    assert email.date == .Some("2026-11-26T12:00:00.000Z")
-    assert email.from is .Some(f) && f.name == "Stratechery" && f.address == "email@stratechery.example"
-    assert email.text == .Some("Café plain text.")
-    assert email.html == .Some("<html><body><img src=\"cid:pic1@example\"></body></html>")
-    assert email.attachments.len() == 1
-    assert email.attachments[0].related
-    assert email.attachments[0].content_id == .Some("<pic1@example>")
-    assert email.attachments[0].filename == .Some("hero.png")
-    assert find_attachment_by_cid(email.attachments, "cid:pic1@example") == .Some(0)
+    provide { feeds.charset.NoopCharsetDecoder } {
+        let .Ok(email) = parse_email(raw) else {
+            assert false
+            return
+        }
+        assert email.subject == .Some("Café and the Edge")
+        assert email.message_id == .Some("<issue-42@stratechery.example>")
+        assert email.date == .Some("2026-11-26T12:00:00.000Z")
+        assert email.from is .Some(f) && f.name == "Stratechery" && f.address == "email@stratechery.example"
+        assert email.text == .Some("Café plain text.")
+        assert email.html == .Some("<html><body><img src=\"cid:pic1@example\"></body></html>")
+        assert email.attachments.len() == 1
+        assert email.attachments[0].related
+        assert email.attachments[0].content_id == .Some("<pic1@example>")
+        assert email.attachments[0].filename == .Some("hero.png")
+        assert find_attachment_by_cid(email.attachments, "cid:pic1@example") == .Some(0)
 
-    let inlined = resolve_cid_images(email.html ?? "", email.attachments, 1024 * 1024)
-    assert inlined == "<html><body><img src=\"data:image/png;base64,iVBORw0KGgo=\"></body></html>"
+        let inlined = resolve_cid_images(email.html ?? "", email.attachments, 1024 * 1024)
+        assert inlined == "<html><body><img src=\"data:image/png;base64,iVBORw0KGgo=\"></body></html>"
+    }
 }

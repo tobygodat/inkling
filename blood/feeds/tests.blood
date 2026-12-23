@@ -131,39 +131,41 @@ test "newsletter.test.ts fixtures: address matching, multipart HTML, plain text,
         to: "someoneelse@tobygodat.com",
         raw_size: plain.len(),
     }
-    assert feeds.process_newsletter(wrong_env, .None, plain, "2026-12-01T00:00:00Z")
-        == .Reject { reason: "Unknown recipient." }
+    provide { feeds.charset.NoopCharsetDecoder } {
+        assert feeds.process_newsletter(wrong_env, .None, plain, "2026-12-01T00:00:00Z")
+            == .Reject { reason: "Unknown recipient." }
 
-    let html_env = feeds.staging.NewsletterEnvelope {
-        from: "email@stratechery.example",
-        to: "read@tobygodat.com",
-        raw_size: multipart.len(),
-        header_message_id: .Some("<issue-42@stratechery.example>"),
-    }
-    let html_res = feeds.process_newsletter(html_env, .None, multipart, "2026-12-01T00:00:00Z")
-    assert html_res is .Ready { item }
-        && item.title == "Aggregation and the Edge"
-        && item.author == "Stratechery"
-        && item.site == "Stratechery"
-        && item.published == "2026-11-26T12:00:00Z"
-        && item.url.starts_with("https://tobygodat.com/newsletters/")
-        && item.html.contains("This week on the web.")
-        && item.html.contains("<meta property=\"og:site_name\" content=\"Stratechery\">")
+        let html_env = feeds.staging.NewsletterEnvelope {
+            from: "email@stratechery.example",
+            to: "read@tobygodat.com",
+            raw_size: multipart.len(),
+            header_message_id: .Some("<issue-42@stratechery.example>"),
+        }
+        let html_res = feeds.process_newsletter(html_env, .None, multipart, "2026-12-01T00:00:00Z")
+        assert html_res is .Ready { item }
+            && item.title == "Aggregation and the Edge"
+            && item.author == "Stratechery"
+            && item.site == "Stratechery"
+            && item.published == "2026-11-26T12:00:00Z"
+            && item.url.starts_with("https://tobygodat.com/newsletters/")
+            && item.html.contains("This week on the web.")
+            && item.html.contains("<meta property=\"og:site_name\" content=\"Stratechery\">")
 
-    let plain_env = feeds.staging.NewsletterEnvelope {
-        from: "mlevine@bloomberg.example",
-        to: "read+finance@tobygodat.com",
-        raw_size: plain.len(),
-        header_message_id: .Some("<issue-99@bloomberg.example>"),
+        let plain_env = feeds.staging.NewsletterEnvelope {
+            from: "mlevine@bloomberg.example",
+            to: "read+finance@tobygodat.com",
+            raw_size: plain.len(),
+            header_message_id: .Some("<issue-99@bloomberg.example>"),
+        }
+        let plain_res = feeds.process_newsletter(plain_env, .None, plain, "2026-12-01T00:00:00Z")
+        assert plain_res is .Ready { item }
+            && item.title == "Money Stuff: Bonds"
+            && item.author == "Matt Levine"
+            && item.site == "Matt Levine"
+            && item.published == "2026-11-27T14:00:00Z"
+            && item.html.contains("<p>First paragraph of the letter.</p>")
+            && item.html.contains("&lt;tag&gt; &amp; details.")
     }
-    let plain_res = feeds.process_newsletter(plain_env, .None, plain, "2026-12-01T00:00:00Z")
-    assert plain_res is .Ready { item }
-        && item.title == "Money Stuff: Bonds"
-        && item.author == "Matt Levine"
-        && item.site == "Matt Levine"
-        && item.published == "2026-11-27T14:00:00Z"
-        && item.html.contains("<p>First paragraph of the letter.</p>")
-        && item.html.contains("&lt;tag&gt; &amp; details.")
 }
 
 test "save.test.ts fixtures: public URL rules, canonicalization, HTML wrapping, settle validation" {
@@ -214,27 +216,29 @@ test "hostile inputs: deep nesting, excessive parts, excessive headers, broken X
     }
     let deep_str = deep.finish()
     let tight = feeds.mime.ParseLimits { max_nesting_depth: 5 }
-    let res_deep = feeds.mime.parse_email_with_limits(deep_str, tight)
-    assert res_deep is .Err(e) && e.code == "EMAXNESTINGDEPTH"
+    provide { feeds.charset.NoopCharsetDecoder } {
+        let res_deep = feeds.mime.parse_email_with_limits(deep_str, tight)
+        assert res_deep is .Err(e) && e.code == "EMAXNESTINGDEPTH"
 
-    // Many empty parts hit EMAXPARTCOUNT cleanly
-    let many = std.text.Builder.new()
-    many.push_str("Content-Type: multipart/mixed; boundary=\"x\"\r\n\r\n")
-    for _ in 0..30u64 {
-        many.push_str("--x\r\n\r\n")
-    }
-    let many_str = many.finish()
-    let res_many = feeds.mime.parse_email_with_limits(many_str, feeds.mime.ParseLimits { max_part_count: 10 })
-    assert res_many is .Err(e) && e.code == "EMAXPARTCOUNT"
+        // Many empty parts hit EMAXPARTCOUNT cleanly
+        let many = std.text.Builder.new()
+        many.push_str("Content-Type: multipart/mixed; boundary=\"x\"\r\n\r\n")
+        for _ in 0..30u64 {
+            many.push_str("--x\r\n\r\n")
+        }
+        let many_str = many.finish()
+        let res_many = feeds.mime.parse_email_with_limits(many_str, feeds.mime.ParseLimits { max_part_count: 10 })
+        assert res_many is .Err(e) && e.code == "EMAXPARTCOUNT"
 
-    // Header size budget hits EMAXHEADERSIZE cleanly
-    let big_hdr = std.text.Builder.new()
-    for _ in 0..40u64 {
-        big_hdr.push_str("X-H: a\r\n")
+        // Header size budget hits EMAXHEADERSIZE cleanly
+        let big_hdr = std.text.Builder.new()
+        for _ in 0..40u64 {
+            big_hdr.push_str("X-H: a\r\n")
+        }
+        let big_hdr_str = big_hdr.finish()
+        let res_hdr = feeds.mime.parse_email_with_limits(big_hdr_str, feeds.mime.ParseLimits { max_headers_size: 512 })
+        assert res_hdr is .Err(e) && e.code == "EMAXHEADERSIZE"
     }
-    let big_hdr_str = big_hdr.finish()
-    let res_hdr = feeds.mime.parse_email_with_limits(big_hdr_str, feeds.mime.ParseLimits { max_headers_size: 512 })
-    assert res_hdr is .Err(e) && e.code == "EMAXHEADERSIZE"
 
     // Broken/adversarial XML with many unclosed tags parses cleanly without hanging or trapping
     let broken = std.text.Builder.new()
@@ -247,4 +251,131 @@ test "hostile inputs: deep nesting, excessive parts, excessive headers, broken X
     let .Some(pf) = feeds.parse_feed(broken_str, "https://example.com/feed") else { assert false; return }
     assert pf.items.len() == 1
     assert pf.items[0].title == "Still Works"
+}
+
+layer FakeCjkDecoder: feeds.charset.CharsetDecoder {
+    fn decode(label: str, bytes: [u8]) -> Option<str> {
+        // Shift_JIS: 0x83 0x6E -> "ハ", 0x82 0xA0 -> "あ"
+        if label == "shift_jis" {
+            if bytes.len() == 2 && bytes[0] == 0x83u8 && bytes[1] == 0x6eu8 { return .Some("ハ") }
+            if bytes.len() == 2 && bytes[0] == 0x82u8 && bytes[1] == 0xa0u8 { return .Some("あ") }
+            // Full RSS snippet in Shift_JIS where 0x83 0x6E appears inside <title>...</title>
+            let out = std.text.Builder.with_capacity(bytes.len() + 8)
+            let i: u64 = 0
+            while i < bytes.len() {
+                if i + 1 < bytes.len() && bytes[i] == 0x83u8 && bytes[i + 1] == 0x6eu8 {
+                    out.push_str("ハ")
+                    i += 2
+                } else {
+                    let b = bytes[i]
+                    if b < 128u8 {
+                        out.push_byte(b)
+                    } else {
+                        let _ = out.push_scalar(0xfffdu32)
+                    }
+                    i += 1
+                }
+            }
+            return .Some(out.finish())
+        }
+        // ISO-2022-JP: ESC $ B $ " $ $ ESC ( B -> "あい"
+        if label == "iso-2022-jp" {
+            if bytes.len() == 10 && bytes[0] == 0x1bu8 && bytes[1] == '$' && bytes[2] == 'B'
+                && bytes[3] == '$' && bytes[4] == '"' && bytes[5] == '$' && bytes[6] == '$'
+                && bytes[7] == 0x1bu8 && bytes[8] == '(' && bytes[9] == 'B'
+            {
+                return .Some("あい")
+            }
+            return .Some("\u{fffd}")
+        }
+        // EUC-JP: 0xA4 0xA2 -> "あ"
+        if label == "euc-jp" && bytes.len() == 2 && bytes[0] == 0xa4u8 && bytes[1] == 0xa2u8 {
+            return .Some("あ")
+        }
+        // GBK / GB18030 / Big5 / EUC-KR markers
+        if label == "gbk" || label == "gb18030" || label == "big5" || label == "euc-kr" {
+            return .Some("[${label}:${bytes.len()}]")
+        }
+        .None
+    }
+}
+
+test "CJK charset label resolution, pure fake decoder, split QP/base64, encoded words, XML feeds" {
+    // Check all WHATWG labels and postal-mime aliases for all 7 CJK encodings
+    for lbl in ["shift_jis", "shift-jis", "sjis", "x-sjis", "csshiftjis", "ms932", "ms_kanji", "windows-31j", "cp932", "ibm932", "x-shift-jis"] {
+        assert feeds.charset.resolve_encoding(.Some(lbl.clone())) == .Some(.ShiftJis)
+        assert feeds.charset.external_label(.ShiftJis) == .Some("shift_jis")
+    }
+    for lbl in ["euc-jp", "x-euc-jp", "cseucpkdfmtjapanese", "euc_jp", "cp51932", "windows-51932"] {
+        assert feeds.charset.resolve_encoding(.Some(lbl.clone())) == .Some(.EucJp)
+        assert feeds.charset.external_label(.EucJp) == .Some("euc-jp")
+    }
+    for lbl in ["iso-2022-jp", "csiso2022jp", "iso-2022-jp-1", "iso-2022-jp-2", "junet", "cp50220", "cp50221", "cp50222"] {
+        assert feeds.charset.resolve_encoding(.Some(lbl.clone())) == .Some(.Iso2022Jp)
+        assert feeds.charset.external_label(.Iso2022Jp) == .Some("iso-2022-jp")
+    }
+    for lbl in ["gbk", "x-gbk", "gb2312", "gb_2312", "gb_2312-80", "csgb2312", "chinese", "iso-ir-58", "csiso58gb231280", "cp936", "windows-936"] {
+        assert feeds.charset.resolve_encoding(.Some(lbl.clone())) == .Some(.Gbk)
+        assert feeds.charset.external_label(.Gbk) == .Some("gbk")
+    }
+    for lbl in ["gb18030", "x-gb18030", "gb-18030"] {
+        assert feeds.charset.resolve_encoding(.Some(lbl.clone())) == .Some(.Gb18030)
+        assert feeds.charset.external_label(.Gb18030) == .Some("gb18030")
+    }
+    for lbl in ["big5", "big5-hkscs", "cn-big5", "csbig5", "x-x-big5", "x-big5", "cp950", "windows-950"] {
+        assert feeds.charset.resolve_encoding(.Some(lbl.clone())) == .Some(.Big5)
+        assert feeds.charset.external_label(.Big5) == .Some("big5")
+    }
+    for lbl in ["euc-kr", "cseuckr", "csksc56011987", "iso-ir-149", "korean", "ks_c_5601-1987", "ks_c_5601-1989", "ksc5601", "ksc_5601", "windows-949", "cp949", "uhc"] {
+        assert feeds.charset.resolve_encoding(.Some(lbl.clone())) == .Some(.EucKr)
+        assert feeds.charset.external_label(.EucKr) == .Some("euc-kr")
+    }
+
+    provide { FakeCjkDecoder } {
+        // Encoded words (=?ISO-2022-JP?B?...?=) in Subject and From, plus Shift_JIS split across QP soft break
+        // Base64 of `1B 24 42 24 22 24 24 1B 28 42` ("あい" in ISO-2022-JP) is `GyRCJCIkJBsoQg==`
+        let mail = std.text.join([
+            "From: =?ISO-2022-JP?B?GyRCJCIkJBsoQg==?= <jp@example.jp>",
+            "Subject: =?ISO-2022-JP?B?GyRCJCIkJBsoQg==?=",
+            "Content-Type: text/plain; charset=Shift_JIS",
+            "Content-Transfer-Encoding: quoted-printable",
+            "",
+            "=83=",
+            "=6E",
+        ], "\r\n")
+        let .Ok(parsed) = feeds.mime.parse_email(mail) else { assert false; return }
+        assert parsed.subject == .Some("あい")
+        assert parsed.from is .Some(f) && f.name == "あい" && f.address == "jp@example.jp"
+        assert parsed.text == .Some("ハ\n")
+
+        // Shift_JIS XML feed decoded via <?xml encoding="Shift_JIS"?>
+        let sjis_feed = std.bytes.Bytes.new()
+        sjis_feed.push_str("<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><rss><channel><title>")
+        sjis_feed.push_byte(0x83u8)
+        sjis_feed.push_byte(0x6eu8)
+        sjis_feed.push_str("</title><item><title>")
+        sjis_feed.push_byte(0x83u8)
+        sjis_feed.push_byte(0x6eu8)
+        sjis_feed.push_str("</title></item></channel></rss>")
+        let .Some(pf) = feeds.xml.parse_feed_bytes(sjis_feed.view_of(), "https://jp.example/rss.xml") else {
+            assert false
+            return
+        }
+        assert pf.title == "ハ"
+        assert pf.items.len() == 1
+        assert pf.items[0].title == "ハ"
+    }
+}
+
+test "full HTML5 named entities via shared html.named table matching postal-mime rules" {
+    assert feeds.mime_format.decode_html_entities("&ldquo;hi&rdquo; &mdash; &alpha; &Omega; &hearts; &infin; &frac12; &frac34;")
+        == "“hi” — α Ω ♥ ∞ ½ ¾"
+    // Multi-codepoint entity, special delimiter entities, case-sensitivity, semicolon-less legacy entities
+    assert feeds.mime_format.decode_html_entities("&NotEqualTilde; &colon; &dollar; &QUOT; &quot; &copy &copy; &REG &reg;")
+        == "≂̸ : $ \" \" © © ® ®"
+    // postal-mime differs from HTML5 data state: &notit; stays literal, &copy=1 decodes &copy
+    assert feeds.mime_format.decode_html_entities("&notit; &copy=1 &unknown;") == "&notit; ©=1 &unknown;"
+    // C1 Windows-1252 numeric references, uppercase X hex, invalid/zero/surrogate -> U+FFFD
+    assert feeds.mime_format.decode_html_entities("&#146;&#150;&#X41;&#0;&#xD800;&#x110000;&#146")
+        == "\u{2019}\u{2013}A\u{fffd}\u{fffd}\u{fffd}&#146"
 }
