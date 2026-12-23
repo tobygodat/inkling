@@ -402,3 +402,11 @@ Across runs seven of the eleven requested phone methods passed end to
 end. Four stopped inside the reader at the lines recorded above. Three
 of the four shell methods passed end to end. The fourth reached the
 last writer review swipe in 51256522130. No Swift journey was modified.
+
+### Final macOS workspace verification
+
+[51263258687](https://github.com/tobygodat/apple-cloud/actions/runs/51263258687)
+at e0680c6 included the pinned-draft removal regression. Check passed,
+lint completed with 13 advisories, and the workspace reported
+`picked=277 executed=277 passed=277 failed=0 skipped=0 refused=0`.
+This was a workspace test run. It did not recapture screens.
