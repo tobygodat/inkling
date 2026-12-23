@@ -24,21 +24,23 @@ priv layer FakeArticleParser: books.import.ArticleParser needs { host.Hash, book
                 }
             }
         }
-        let body = if html.contains("doc-noteref") {
+        let (title, body) = if html.contains("<p>x</p>") {
+            ("Old title", "# Old title\n\nx\n")
+        } else if html.contains("doc-noteref") {
             let word = if html.contains("Low tide") { "Low tide" } else { "High tide" }
-            "# Notes on the tide\n\nThe tide came in slowly over the flats. ${word}[^1].\n\n[^1]: At [moonrise](https://shore.example/moon).\n"
+            ("Notes on the tide", "# Notes on the tide\n\nThe tide came in slowly over the flats. ${word}[^1].\n\n[^1]: At [moonrise](https://shore.example/moon).\n")
         } else {
             let pic_line = if !images.is_empty() { "![The flats]($dir/1.png)\n\n" } else { "" }
             let filler = std.text.repeat("The tide came in slowly over the flats and birds lifted. ", 12)
-            "# Notes on the tide\n\n$pic_line$filler\n"
+            ("Notes on the tide", "# Notes on the tide\n\n$pic_line$filler\n")
         }
         let book = books.book.Book {
             id,
-            title: "Notes on the tide",
+            title: title.clone(),
             author: .Some("Ana Lima"),
             format: books.book.Format.Article,
             parser: books.book.PARSER,
-            chapters: [books.book.Chapter { title: .Some("Notes on the tide"), text: body }],
+            chapters: [books.book.Chapter { title: .Some(title), text: body }],
             source: .Some(books.book.Source {
                 url: clean_url,
                 site: .Some("The Shore"),
@@ -49,8 +51,29 @@ priv layer FakeArticleParser: books.import.ArticleParser needs { host.Hash, book
         books.import.Parsed { book, images, lead: .None, icon }
     }
 
-    fn head_images(_html: str, _base_url: str) -> books.import.HeadImages {
+    fn head_images(html: str, base_url: str) -> books.import.HeadImages {
+        if html.contains("/mark.png") {
+            let origin = try {
+                let idx = base_url.find("://")?
+                let slash = base_url.find_from("/", idx + 3) ?? base_url.len()
+                base_url[0..slash].clone()
+            } catch {
+                std.NotFound => "https://shore.example"
+            }
+            return books.import.HeadImages { leads: [], icons: ["$origin/mark.png"] }
+        }
+        if html.is_empty() {
+            return books.import.HeadImages { leads: [], icons: [] }
+        }
         books.import.HeadImages { leads: [], icons: ["https://shore.example/favicon.ico"] }
+    }
+}
+
+priv layer RecordingPngFetcher(asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>): books.import.ImageFetcher {
+    fn fetch(url: str) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(asked) { mut list => list.push(url.clone()) }
+        let png: Vec<u8> = [0x89u8, 'P', 'N', 'G', 13u8, 10u8, 26u8, 10u8]
+        .Some(png)
     }
 }
 
@@ -285,19 +308,24 @@ test "a resave can recover a streaming placeholder without unarchiving it" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, host.PureHash, books.import.NoImages, FakeArticleParser } {
         let lib = books.library.Library.open("/data")?
         let url = "https://shore.example/tide"
-        let html = "<html><body><article><h1>Notes on the tide</h1><p>Tide.</p></article></body></html>"
+        let html = "<html><head></head><body><article><h1>Notes on the tide</h1><p>Tide.</p></article></body></html>"
         let cached = books.import.ArticleParser.parse(url, html, false)?.book
         cached.chapters[0].text = "# Old title\n\nx\n"
         cached.title = "Old title"
         let id = cached.id.clone()
         let _ = lib.insert(cached)?
+        // The page kept with it never got further than its placeholder, so its site has to be asked.
+        let loading = books.library.original_path(lib.dir(), id, books.book.Format.Article)
+        std.sys.Fs.make_dir_all(std.path.parent(loading)?)?
+        std.sys.Fs.write(loading, std.bytes.of_str("<html><body><article><h1>Old title</h1><p>x</p></article></body></html>"))?
         lib.set_position(id, books.book.Position { chapter: 0, fraction: 1.0f32 })?
         lib.set_archived(id, true)?
         let .Some(prior) = lib.entry(id) else {
             assert false
             return
         }
-        let repaired = books.library.prepare_article(lib.dir(), url, html)?
+        assert lib.unfinished() == [(id.clone(), url)]
+        let repaired = books.library.finish_article(lib.dir(), id, html)?
         let row = lib.add(repaired)?
         assert row.title == "Notes on the tide"
         assert row.position == prior.position
@@ -305,6 +333,66 @@ test "a resave can recover a streaming placeholder without unarchiving it" {
         assert row.added == prior.added
         assert row.words > 100
         assert lib.load(id)?.chapters[0].text.contains("The tide came in")
+    }
+}
+
+test "articles without an icon ask each site once and change nothing else" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, host.PureHash, books.import.NoImages, FakeArticleParser } {
+        let lib = books.library.Library.open("/data")?
+        let html = "<html><head></head><body><article><h1>Notes on the tide</h1><p>Tide.</p></article></body></html>"
+        let url0 = "https://plain.example/a"
+        let url1 = "https://shore.example/salt"
+        let url2 = "https://www.shore.example/tide"
+        let urls = [url0.clone(), url1.clone(), url2.clone()]
+        for url in urls {
+            let bare = books.import.ArticleParser.parse(url, html, false)?.book
+            let _ = lib.insert(bare)?
+        }
+        let plain = books.import.article_id(url0)
+        let salt = books.import.article_id(url1)
+        let tide = books.import.article_id(url2)
+        lib.set_position(salt, books.book.Position { chapter: 0, fraction: 0.4f32 })?
+        lib.set_archived(salt, true)?
+        lib.set_highlights(tide, [books.highlights.Highlight { chapter: 0, start: 2, end: 9, words: "Notes", made: 1 }])?
+        let before: Vec<books.library.Entry> = []
+        for e in lib.entries() { before.push(e.clone()) }
+        let read0 = lib.load(plain)?
+        let read1 = lib.load(salt)?
+        let read2 = lib.load(tide)?
+        assert !lib.share_icons()?
+        assert lib.unfinished() == [(tide.clone(), url2), (plain.clone(), url0)]
+
+        let asked = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move asked)
+        let page = html.replace("<head>", "<head><link rel=\"icon\" href=\"/mark.png\">")
+        let got = provide { RecordingPngFetcher(asked) } {
+            books.library.finish_article(lib.dir(), tide, page)?
+        }
+        let asked_urls = std.sync.Shared.with_mutex(asked) { mut list => list.clone() }
+        assert asked_urls == ["https://www.shore.example/mark.png"]
+        let _ = lib.add(got)?
+        assert lib.share_icons()?
+        let nothing = books.library.finish_article(lib.dir(), plain, "")?
+        let _ = lib.add(nothing)?
+        assert lib.unfinished().is_empty()
+
+        let icons: Vec<bool> = []
+        for e in lib.entries() {
+            icons.push(lib.has_icon(e))
+        }
+        assert icons == [true, true, false]
+        let reopened = books.library.Library.open("/data")?
+        let after: Vec<books.library.Entry> = []
+        for e in reopened.entries() {
+            let copy = e.clone()
+            copy.icon = .None
+            after.push(copy)
+        }
+        assert after == before
+        assert lib.load(plain)? == read0
+        assert lib.load(salt)? == read1
+        assert lib.load(tide)? == read2
+        assert lib.highlights(tide).len() == 1
     }
 }
 

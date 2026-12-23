@@ -5,7 +5,8 @@
 ///   write the same.
 /// - `originals/<id>.epub` or `.pdf` or `.html`: the file as it was added, so a newer parser can
 ///   read it again without the reader adding the book again.
-/// - `images/<id>/<n>.<ext>`: the images the chapters show.
+/// - `images/<id>/<n>.<ext>`: the images the chapters show, `icon.<ext>` for an article's site, and
+///   `asked` once that site has been asked for what the article lacks.
 /// - `covers/<id>.<ext>`: the cover image an EPUB names.
 /// - `highlights/<id>.json`: the passages the reader highlighted (`books.highlights`).
 ///
@@ -123,6 +124,14 @@ priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
 priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
     } catch {
         std.sys.IoError { .. } => false
     }
@@ -739,6 +748,121 @@ pub fn Library.take_position(mut lib: Library, id: books.book.BookId, position: 
     true
 }
 
+priv fn entry_site(lib: Library, e: Entry) -> Option<str> needs { std.sys.Fs } {
+    let book_opt: Option<books.book.Book> = try {
+        .Some(lib.load(e.id)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match book_opt {
+        .Some(book) => match book.source {
+            .Some(s) => url_host(s.url)
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// The articles to ask their sites about for `finish_article`, with their addresses: the first
+/// of each site whose icon no article has yet, and each one kept only as a placeholder. An article
+/// is asked about once, so what a site won't give is left alone.
+pub fn Library.unfinished(lib: Library) -> Vec<(books.book.BookId, str)> needs { std.sys.Fs } {
+    let sites: Set<str> = Set.new<str>()
+    let out: Vec<(books.book.BookId, str)> = []
+    for e in lib.entries {
+        if e.format != books.book.Format.Article || e.newsletter || path_exists(asked_path(lib.dir, e.id)) {
+            continue
+        }
+        let missing_icon = !lib.has_icon(e)
+        if !missing_icon && e.words >= 20 {
+            continue
+        }
+        let book_opt: Option<books.book.Book> = try {
+            .Some(lib.load(e.id)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(book) = book_opt else { continue }
+        let url_opt: Option<str> = match book.source {
+            .Some(s) if s.url.starts_with("http") => .Some(s.url.clone())
+            _ => .None
+        }
+        let .Some(url) = url_opt else { continue }
+        let .Some(site) = url_host(url) else { continue }
+        let include = if is_placeholder(book) {
+            true
+        } else if missing_icon {
+            sites.insert(move site)
+        } else {
+            false
+        }
+        if include {
+            out.push((e.id.clone(), url))
+        }
+    }
+    out
+}
+
+/// Gives each article without its site's icon the one another article from that site has.
+/// Returns whether any got one.
+pub fn Library.share_icons(mut lib: Library) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let with_idx: Vec<u64> = []
+    let without_idx: Vec<u64> = []
+    let i: u64 = 0
+    while i < lib.entries.len() {
+        let e = lib.entries[i]
+        if e.format == books.book.Format.Article && !e.newsletter {
+            if lib.has_icon(e) {
+                with_idx.push(i)
+            } else {
+                without_idx.push(i)
+            }
+        }
+        i += 1
+    }
+    if with_idx.is_empty() || without_idx.is_empty() {
+        return false
+    }
+    let icons: Map<str, str> = Map.new<str, str>()
+    let k = with_idx.len()
+    while k > 0 {
+        k -= 1
+        let e = lib.entries[with_idx[k]]
+        if entry_site(lib, e) is .Some(site) {
+            if lib.icon_path(e) is .Some(icon) {
+                icons.insert(move site, move icon)
+            }
+        }
+    }
+    let given: Vec<(books.book.BookId, str)> = []
+    for wi in without_idx {
+        let e = lib.entries[wi]
+        let .Some(site) = entry_site(lib, e) else { continue }
+        let .Some(icon) = icons.lookup(site) else { continue }
+        let bytes = std.sys.Fs.read(icon)?
+        if store_artwork(lib.dir, e.id, books.import.Artwork.Icon, bytes.view_of())? is .Some(path) {
+            given.push((e.id.clone(), path))
+        }
+    }
+    for g in given {
+        if find_entry_index(lib, g.0) is .Some(at) {
+            lib.entries[at].icon = .Some(g.1.clone())
+        }
+    }
+    if !given.is_empty() {
+        save_index(lib)?
+        return true
+    }
+    false
+}
+
+pub fn Library.has_icon(lib: Library, entry: Entry) -> bool needs { std.sys.Fs } {
+    match lib.icon_path(entry) {
+        .Some(path) => is_file(path)
+        .None => false
+    }
+}
+
 /// A book's highlights, in reading order.
 pub fn Library.highlights(lib: Library, id: books.book.BookId) -> Vec<books.highlights.Highlight> needs { std.sys.Fs } {
     books.highlights.load(lib.dir, id)
@@ -1085,36 +1209,61 @@ priv fn book_shown_len(book: books.book.Book) -> f32 {
     clamped.to_f32()
 }
 
-/// Recover the streaming placeholder or bring back missing notes. Only add notes when removing
-/// their markup gives back exactly the saved prose.
-priv fn recover_article(dir: str, book: books.book.Book, url: str, html: str) -> Option<books.book.Book> needs { std.sys.Fs, books.import.ArticleParser } fails { books.import.ImportError } {
-    if book.chapters.len() != 1 { return .None }
-    let old_text = book.chapters[0].text.clone()
-    let placeholder = try {
-        let nl = old_text.find("\n")?
-        old_text[nl + 1..old_text.len()].trim() == "x"
-    } catch {
-        std.NotFound => false
+priv fn count_ws_words(text: str) -> u64 {
+    let n: u64 = 0
+    let in_word = false
+    for c in text.chars() {
+        if std.text.is_whitespace(c) {
+            if in_word { n += 1 }
+            in_word = false
+        } else {
+            in_word = true
+        }
     }
-    let has_note_hint = html.contains("footnote") || html.contains("doc-noteref") || html.contains("sidenote") || html.contains("marginnote")
-    if !placeholder && (old_text.contains("\n[^1]:") || !has_note_hint) {
-        return .None
-    }
-    let hl_path = std.path.join(std.path.join(dir, "highlights"), "${book.id.value}.json")
-    let has_highlights = try {
+    if in_word { n += 1 }
+    n
+}
+
+/// Says that an article's site has been asked for what the article lacks.
+pub fn asked_path(dir: str, id: books.book.BookId) -> str {
+    std.path.join(std.path.join(dir, books.import.image_dir(id)), "asked")
+}
+
+/// Whether all that was kept of an article is what its page shows while it loads.
+pub fn is_placeholder(book: books.book.Book) -> bool {
+    if book.chapters.len() != 1 { return false }
+    let text = book.chapters[0].text
+    let nl = text.find("\n") ?? return false
+    text[nl + 1..text.len()].trim() == "x"
+}
+
+/// Highlights hold places in the text, so an article with any keeps the text it has.
+priv fn has_highlights(dir: str, id: books.book.BookId) -> bool needs { std.sys.Fs } {
+    let hl_path = std.path.join(std.path.join(dir, "highlights"), "${id.value}.json")
+    try {
         std.sys.Fs.exists(hl_path)?
     } catch {
         std.sys.IoError { .. } => true
     }
-    if has_highlights {
+}
+
+/// The text of an article kept only as a placeholder: from the page saved with it, or else as the
+/// site serves it now.
+priv fn recover_text(dir: str, book: books.book.Book, url: str, html: str) -> Option<books.book.Book> needs { std.sys.Fs, books.import.ArticleParser } fails { books.import.ImportError } {
+    if !is_placeholder(book) || has_highlights(dir, book.id) {
         return .None
     }
-    if placeholder {
-        let source = try {
-            std.sys.Fs.read_text(original_path(dir, book.id, books.book.Format.Article))?
-        } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => html.clone()
-        }
+    let sources: Vec<str> = []
+    let orig_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(original_path(dir, book.id, books.book.Format.Article))?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+    if orig_opt is .Some(orig) {
+        sources.push(orig)
+    }
+    sources.push(html.clone())
+    for source in sources {
         let parsed_opt: Option<books.import.Parsed> = try {
             .Some(books.import.ArticleParser.parse(url, source, true)?)
         } catch {
@@ -1123,69 +1272,180 @@ priv fn recover_article(dir: str, book: books.book.Book, url: str, html: str) ->
                 | books.import.ImportError.BadArticle { .. } | books.import.ImportError.Scanned => .None
         }
         if parsed_opt is .Some(new_parsed) {
-            if !new_parsed.book.chapters.is_empty() && std.text.split_whitespace(new_parsed.book.chapters[0].text).len() > 20 {
+            if !new_parsed.book.chapters.is_empty() && count_ws_words(new_parsed.book.chapters[0].text) > 20 {
                 let src_bytes = std.bytes.of_str(source)
                 return .Some(store_parsed(dir, move new_parsed, src_bytes.view_of())?)
             }
         }
-    } else {
-        let parsed_opt: Option<books.import.Parsed> = try {
-            .Some(books.import.ArticleParser.parse(url, html, false)?)
-        } catch {
-            books.import.ImportError.Unsupported { .. } | books.import.ImportError.Unreadable { .. }
-                | books.import.ImportError.BadEpub { .. } | books.import.ImportError.BadPdf { .. }
-                | books.import.ImportError.BadArticle { .. } | books.import.ImportError.Scanned => .None
-        }
-        if parsed_opt is .Some(new_parsed) {
-            if new_parsed.book.chapters.len() == 1 {
-                let ch_text = new_parsed.book.chapters[0].text.clone()
-                let split_at = ch_text.find("\n\n[^1]: ") ?? std.u64.MAX
-                if split_at < ch_text.len() {
-                    let prose = ch_text[0..split_at].clone()
-                    let plain = std.text.Builder.new()
-                    let pos: u64 = 0
-                    let plen = prose.len()
-                    let valid = true
-                    while pos < plen {
-                        let mark = prose.find_from("[^", pos) ?? plen
-                        plain.push_str_range(prose, pos, mark - pos)
-                        if mark == plen { break }
-                        let close = prose.find_from("]", mark + 2) ?? {
-                            valid = false
-                            break
-                        }
-                        let num_s = prose[mark + 2..close].clone()
-                        let parsed_num = try {
-                            let v = std.num.parse_u64(num_s)?
-                            v <= 4294967295
-                        } catch {
-                            std.Malformed { .. } | std.Overflow { .. } => false
-                        }
-                        if !parsed_num {
-                            valid = false
-                            break
-                        }
-                        plain.push_str(num_s)
-                        pos = close + 1
+    }
+    .None
+}
+
+/// Brings back missing notes. A fresh copy of the site may have changed since the reader saved it,
+/// so notes are only added when removing their markup gives back exactly the saved prose.
+priv fn recover_notes(dir: str, book: books.book.Book, url: str, html: str) -> Option<books.book.Book> needs { std.sys.Fs, books.import.ArticleParser } fails { books.import.ImportError } {
+    if book.chapters.len() != 1 { return .None }
+    let old_text = book.chapters[0].text.clone()
+    let has_note_hint = html.contains("footnote") || html.contains("doc-noteref") || html.contains("sidenote") || html.contains("marginnote")
+    if old_text.contains("\n[^1]:") || !has_note_hint || has_highlights(dir, book.id) {
+        return .None
+    }
+    let parsed_opt: Option<books.import.Parsed> = try {
+        .Some(books.import.ArticleParser.parse(url, html, false)?)
+    } catch {
+        books.import.ImportError.Unsupported { .. } | books.import.ImportError.Unreadable { .. }
+            | books.import.ImportError.BadEpub { .. } | books.import.ImportError.BadPdf { .. }
+            | books.import.ImportError.BadArticle { .. } | books.import.ImportError.Scanned => .None
+    }
+    if parsed_opt is .Some(new_parsed) {
+        if new_parsed.book.chapters.len() == 1 {
+            let ch_text = new_parsed.book.chapters[0].text.clone()
+            let split_at = ch_text.find("\n\n[^1]: ") ?? std.u64.MAX
+            if split_at < ch_text.len() {
+                let prose = ch_text[0..split_at].clone()
+                let plain = std.text.Builder.new()
+                let pos: u64 = 0
+                let plen = prose.len()
+                let valid = true
+                while pos < plen {
+                    let mark = prose.find_from("[^", pos) ?? plen
+                    plain.push_str_range(prose, pos, mark - pos)
+                    if mark == plen { break }
+                    let close = prose.find_from("]", mark + 2) ?? {
+                        valid = false
+                        break
                     }
-                    if valid {
-                        plain.push_byte('\n')
-                        if plain.finish() == old_text {
-                            let enriched = book.clone()
-                            enriched.chapters[0].text = ch_text
-                            try {
-                                store_book(dir, enriched)?
-                            } catch {
-                                std.sys.IoError { kind, path: p } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path: p }) }
-                            }
-                            return .Some(enriched)
+                    let num_s = prose[mark + 2..close].clone()
+                    let parsed_num = try {
+                        let v = std.num.parse_u64(num_s)?
+                        v <= 4294967295
+                    } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => false
+                    }
+                    if !parsed_num {
+                        valid = false
+                        break
+                    }
+                    plain.push_str(num_s)
+                    pos = close + 1
+                }
+                if valid {
+                    plain.push_byte('\n')
+                    if plain.finish() == old_text {
+                        let enriched = book.clone()
+                        enriched.chapters[0].text = ch_text
+                        try {
+                            store_book(dir, enriched)?
+                        } catch {
+                            std.sys.IoError { kind, path: p } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path: p }) }
                         }
+                        return .Some(enriched)
                     }
                 }
             }
         }
     }
     .None
+}
+
+/// What the library records of a stored article once `upgrade` has taken `book`'s place, with the
+/// artwork of `kinds` it lacks fetched from the page.
+priv fn restored(
+    dir: str,
+    book: books.book.Book,
+    upgrade: Option<books.book.Book>,
+    url: str,
+    html: str,
+    kinds: [books.import.Artwork],
+) -> Prepared needs { std.sys.Fs, books.import.ArticleParser, books.import.ImageFetcher } fails { books.import.ImportError } {
+    let prepared = match upgrade {
+        .Some(up) => {
+            let p = Prepared.of(up)
+            p.before = .Some(book_titles(book))
+            let ratio = book_shown_len(book) / book_shown_len(up)
+            p.kept = if ratio < 1.0f32 { ratio } else { 1.0f32 }
+            p
+        }
+        .None => Prepared.of(book)
+    }
+    if prepared.picture is .Some(p) {
+        if !is_file(std.path.join(dir, p)) {
+            prepared.picture = .None
+        }
+    }
+    let head = books.import.ArticleParser.head_images(html, url)
+    for kind in kinds {
+        match kind {
+            .Lead => {
+                if prepared.picture is .None {
+                    prepared.picture = stored_image(dir, book.id, books.import.Artwork.Lead)
+                    if prepared.picture is .None {
+                        if head.fetch(books.import.Artwork.Lead) is .Some((_, img_bytes)) {
+                            prepared.picture = try {
+                                store_artwork(dir, book.id, books.import.Artwork.Lead, img_bytes.view_of())?
+                            } catch {
+                                std.sys.IoError { kind: k, path: p } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind: k, path: p }) }
+                            }
+                        }
+                    }
+                }
+            }
+            .Icon => {
+                if prepared.icon is .None {
+                    prepared.icon = stored_image(dir, book.id, books.import.Artwork.Icon)
+                    if prepared.icon is .None {
+                        if head.fetch(books.import.Artwork.Icon) is .Some((_, img_bytes)) {
+                            prepared.icon = try {
+                                store_artwork(dir, book.id, books.import.Artwork.Icon, img_bytes.view_of())?
+                            } catch {
+                                std.sys.IoError { kind: k, path: p } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind: k, path: p }) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    prepared
+}
+
+priv fn finish_article_inner(dir: str, book: books.book.Book, url: str, html: str) -> Prepared needs { std.sys.Fs, books.import.ArticleParser, books.import.ImageFetcher } fails { books.import.ImportError } {
+    let text = recover_text(dir, book, url, html)?
+    let kinds: Vec<books.import.Artwork> = [books.import.Artwork.Icon]
+    restored(dir, book, text, url, html, kinds.view_of())?
+}
+
+/// Gives an article what it was saved without: its site's icon, or its words when only the page's
+/// loading placeholder was kept. `html` is the page as it is served now, or nothing when it can't be
+/// had. Nothing else about the article changes, and `Library.unfinished` never names it again.
+pub fn finish_article(dir: str, id: books.book.BookId, html: str) -> Prepared needs { std.sys.Fs, books.import.ArticleParser, books.import.ImageFetcher } fails { books.import.ImportError } {
+    let book = try {
+        load(dir, id)?
+    } catch {
+        std.sys.IoError { kind, path } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path }) }
+    }
+    let url = match book.source {
+        .Some(s) => s.url.clone()
+        .None => ""
+    }
+    let finished = try finish_article_inner(dir, book, url, html)
+    let asked = asked_path(dir, id)
+    try {
+        let parent = try {
+            std.path.parent(asked)?
+        } catch {
+            std.NotFound => dir.clone()
+        }
+        std.sys.Fs.make_dir_all(parent)?
+        let empty: Vec<u8> = []
+        write_atomic(asked, empty.view_of())?
+    } catch {
+        std.sys.IoError { kind, path } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path }) }
+    }
+    match finished {
+        .Ok(p) => p
+        .Err(e) => fail e
+    }
 }
 
 /// Parses and stores the web page `html`, saved from `url`, under `dir`, as `prepare` does for
@@ -1200,49 +1460,12 @@ pub fn prepare_article(dir: str, url: str, html: str) -> Prepared needs { std.sy
         std.sys.IoError { .. } => .None
     }
     if existing_opt is .Some(existing) {
-        let book = existing
-        let before: Option<Vec<Option<str>>> = .None
-        let kept: f32 = 1.0f32
-        if recover_article(dir, book, url, html)? is .Some(upgrade) {
-            before = .Some(book_titles(book))
-            let ratio = book_shown_len(book) / book_shown_len(upgrade)
-            kept = if ratio < 1.0f32 { ratio } else { 1.0f32 }
-            book = upgrade
+        let upgrade: Option<books.book.Book> = match recover_text(dir, existing, url, html)? {
+            .None => recover_notes(dir, existing, url, html)?
+            .Some(recovered) => .Some(recovered)
         }
-        let prepared = Prepared.of(book)
-        prepared.before = before
-        prepared.kept = kept
-        let head = books.import.ArticleParser.head_images(html, url)
-        if prepared.picture is .Some(p) {
-            if !is_file(std.path.join(dir, p)) {
-                prepared.picture = .None
-            }
-        }
-        if prepared.picture is .None {
-            prepared.picture = stored_image(dir, id, books.import.Artwork.Lead)
-            if prepared.picture is .None {
-                if head.fetch(books.import.Artwork.Lead) is .Some((_, img_bytes)) {
-                    prepared.picture = try {
-                        store_artwork(dir, id, books.import.Artwork.Lead, img_bytes.view_of())?
-                    } catch {
-                        std.sys.IoError { kind, path: p } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path: p }) }
-                    }
-                }
-            }
-        }
-        if prepared.icon is .None {
-            prepared.icon = stored_image(dir, id, books.import.Artwork.Icon)
-            if prepared.icon is .None {
-                if head.fetch(books.import.Artwork.Icon) is .Some((_, img_bytes)) {
-                    prepared.icon = try {
-                        store_artwork(dir, id, books.import.Artwork.Icon, img_bytes.view_of())?
-                    } catch {
-                        std.sys.IoError { kind, path: p } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path: p }) }
-                    }
-                }
-            }
-        }
-        return prepared
+        let kinds: Vec<books.import.Artwork> = [books.import.Artwork.Lead, books.import.Artwork.Icon]
+        return restored(dir, existing, upgrade, url, html, kinds.view_of())?
     }
     let parsed = books.import.ArticleParser.parse(url, html, true)?
     let lead = parsed.lead.clone()
