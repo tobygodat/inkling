@@ -227,13 +227,17 @@ pub fn SyncClient.wait_and_finish_loopback(_c: SyncClient, move session: SignInS
     }
 }
 
-/// Removes the server sign-in from the Keychain (or memory in headless runs).
-pub fn SyncClient.sign_out(_c: SyncClient) needs { host.Secrets } fails { ClientError } {
+/// Removes the server sign-in from the Keychain (or memory in headless runs) and clears synced
+/// document bases and pending settlements so signing into another account never deletes local drafts.
+pub fn SyncClient.sign_out(mut c: SyncClient) needs { host.Secrets, std.sys.Fs } fails { ClientError } {
     try {
         core.store.Secret.ServerSignIn.remove()?
     } catch {
         host.SecretError { message } => fail ClientError.Keychain { message }
     }
+    c.state.documents = Map.new()
+    c.settled = []
+    let _saved = try { save_state(c.data_dir, c.state)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn save_rotated(sign_in: SignIn) needs { host.Secrets } {
@@ -263,6 +267,9 @@ pub fn SyncClient.fetch(mut c: SyncClient) -> PendingSync needs { Transport, hos
     } catch {
         Error.SignedOut => {
             let _ = try core.store.Secret.ServerSignIn.remove()
+            c.state.documents = Map.new()
+            c.settled = []
+            let _saved = try { save_state(c.data_dir, c.state)?; true } catch { std.sys.IoError { .. } => false }
             fail ClientError.SignedOut
         }
         e => {
@@ -291,7 +298,9 @@ priv layer PageDisk(data_dir: str, held: Set<str>, open: Option<str>): Disk need
     }
     fn write(id: str, text: str, saved_at: u64) fails { DiskError } {
         let folder = core.documents.Documents.new(data_dir)
-        let ts = std.time.Timestamp { ns: saved_at.to_i64() * 1_000_000 }
+        // Clamp to i64::MAX / 1_000_000 so a bogus far-future remote timestamp cannot overflow/trap.
+        let clamped_ms = if saved_at > 9_223_372_036_854u64 { 9_223_372_036_854u64 } else { saved_at }
+        let ts = std.time.Timestamp { ns: clamped_ms.to_i64() * 1_000_000 }
         try {
             folder.restore(id, text, ts)?
         } catch {
@@ -326,6 +335,13 @@ pub fn SyncClient.apply(
     let taken = std.mem.take(mut pending.inner)
     let .Some((sign_in, synced)) = taken else {
         fail ClientError.Sync { message: "That sync was already applied." }
+    }
+    // If the user signed out or switched accounts while fetch() was in flight, abort before touching disk.
+    let .Some(active) = SignIn.load() else {
+        fail ClientError.SignedOut
+    }
+    if active.client_id != sign_in.client_id || active.server != sign_in.server {
+        fail ClientError.SignedOut
     }
     save_rotated(sign_in)
 
@@ -370,6 +386,17 @@ pub fn SyncClient.apply(
         }
     }
     for hl_item in move synced.library.highlights {
+        let hl_path = std.path.join(std.path.join(library.dir(), "highlights"), "${hl_item.0.value}.json")
+        if (std.sys.Fs.exists(hl_path) ?? false) {
+            let hl_bytes = try {
+                std.sys.Fs.read(hl_path)?
+            } catch {
+                e => fail ClientError.Io { message: io_err_msg(e) }
+            }
+            if (try books.highlights.decode_file_bytes(hl_bytes.view_of())) is .Err(_) {
+                fail ClientError.Io { message: "Couldn't read existing highlights without overwriting them." }
+            }
+        }
         let merged = library.highlights(hl_item.0)
         let before = merged.len()
         for h in hl_item.1 {

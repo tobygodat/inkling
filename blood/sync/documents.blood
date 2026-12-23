@@ -76,6 +76,19 @@ pub struct DocOutcome {
     pub changes: Vec<DocChange> = []
 }
 
+/// Matches the server's `DOCUMENT_ID = /^[A-Za-z0-9_-]{1,64}$/` (`server/src/http.ts`).
+/// Files outside this set (e.g. user-dropped emoji or `?`/`#` names) stay local instead of
+/// colliding on URL path parsing or bricking sync with HTTP 400.
+pub fn is_valid_doc_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
 /// SHA-256 of `text`'s UTF-8 bytes, as 64 lowercase hex characters.
 pub fn doc_hash(text: str) -> str needs { host.Hash } {
     let bytes = std.bytes.of_str(text)
@@ -146,6 +159,7 @@ pub fn DocState.from_json_bytes(bytes: [u8]) -> DocState fails { std.json.Bad } 
             }
         }
     }
+    if !cur.at_end() { fail json_bad(cur.offset(), "eof") }
     DocState { device, documents }
 }
 
@@ -220,15 +234,18 @@ pub fn documents_sync(
     let remote: Map<str, ListedDoc> = Map.new()
     let taken: Set<str> = Set.new()
     for d in move listed {
+        if !is_valid_doc_id(d.id) { continue }
         let _ = taken.insert(d.id.clone())
         remote.insert(d.id.clone(), move d)
     }
     let local: Map<str, LocalDoc> = Map.new()
     for l in locals {
+        if !is_valid_doc_id(l.id) { continue }
         let _ = taken.insert(l.id.clone())
         local.insert(l.id.clone(), l.clone())
     }
     for k in state.documents.keys_view() {
+        if !is_valid_doc_id(k) { continue }
         let _ = taken.insert(k.clone())
     }
 
