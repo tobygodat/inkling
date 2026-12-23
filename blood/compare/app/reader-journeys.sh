@@ -9,6 +9,12 @@ script=blood/app/reader-journeys-$$.sh
 trap 'rm -rf "$dir"; rm -f "$script"' EXIT
 python3 blood/compare/app/reader-walden.py "$dir/walden.epub"
 export READER_SUITE="$dir/reader.swift"
+export TEST_RUNNER_INKLING_MOTION_DATA="$dir/motion"
+mkdir -p "$TEST_RUNNER_INKLING_MOTION_DATA"
+if [[ ${1:-} == long ]]; then
+    timeout 360 books/fetch-fixtures.sh
+    shift
+fi
 python3 - "$READER_SUITE" <<'PY'
 import re, sys
 from pathlib import Path
@@ -23,8 +29,15 @@ suite = source[start:end]
 for name in methods:
     method, = re.findall(r"^    @MainActor (?:private )?func " + name + r"\(.*?^    }\n", source, re.M | re.S)
     suite += method
-Path(sys.argv[1]).write_text(suite + "}\n")
+start = source.index("    @MainActor func testReaderKeepsItsPlace")
+end = source.index("    @MainActor func testFindHighlights")
+suite += source[start:end]
+Path(sys.argv[1]).write_text(suite + "}\n" + Path("apple/Snapshots/Phone/MotionMetrics.swift").read_text())
 PY
 sed -e 's@cp compare/app/{project.yml,FoundationJourney.swift} "$temp/"@cp compare/app/project.yml "$temp/"; cp "$READER_SUITE" "$temp/FoundationJourney.swift"@' \
-    -e 's@Journeys/\$test@Journeys/PhoneSnapshots@' -e 's/timeout 360 xcodebuild/timeout 720 xcodebuild/' blood/app/snap.sh > "$script"
-timeout 1500 bash "$script" iphone ReaderJourneys
+    -e 's@Journeys/\$test@Journeys/${test/ReaderJourneys/PhoneSnapshots}@' blood/app/snap.sh > "$script"
+if [[ $# == 0 ]]; then
+    set -- ReaderJourneys/testAutoPaperFollowsTheAppearanceChosenWhileReading ReaderJourneys/testChaptersAndFootnotes \
+        ReaderJourneys/testReadingControlsAtLargeType ReaderJourneys/testReadingShortcuts
+fi
+timeout 1500 bash "$script" iphone "$@"

@@ -26,7 +26,9 @@ directly from another surface, or use dispatch. The phone skips hidden pages.
   from PhoneSnapshots to stay inside the 720-second Xcode timeout.
   `blood/compare/app/reader-controls.sh` exercises iPhone controls and a
   selection without the Rust bridge. `reader-journeys.sh` runs the
-  four bridge-free Swift journeys verbatim. Use demo fixtures only.
+  four bridge-free Swift journeys verbatim. Pass `long` followed by
+  `ReaderJourneys/testReaderKeepsItsPlace` or `MotionMetrics/testPaperWash`
+  for the public Pride fixture. Use demo fixtures only.
 
 Highlight edits parse and verify their source on a worker, then repaint just
 the marks. Profile needs its callers wired. The native sheet layout
