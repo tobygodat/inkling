@@ -12,7 +12,7 @@ mod markdown;
 mod pdf;
 pub mod search;
 
-pub use book::{Book, BookId, Chapter, Format, PARSER, Position, Source, display_title};
+pub use book::{Book, BookId, Chapter, Format, Moved, PARSER, Position, Source, display_title};
 pub use highlights::Highlight;
 pub use import::ImportError;
 pub use library::{Entry, Library, Prepared, Removed, load, prepare, prepare_article};

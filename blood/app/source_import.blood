@@ -20,14 +20,14 @@ priv fn ImportPass.checkpoint(mut pass: ImportPass) needs { std.sys.Fs } fails {
     }
     pass.catalog.save(pass.folder)?
 }
-priv fn forget(mut ids: Vec<str>,id: str) {
+priv fn forget_retry(mut ids: Vec<str>,id: str) {
     for i in 0u64..ids.len() { if ids[i] == id { let _ = ids.remove(i) ?? return; return } }
 }
 priv fn ImportPass.accept(mut pass: ImportPass,source: sources.SourceConnection,entry: sources.SourceEntry,token: str)
     needs { host.Http,host.Hash,std.sys.Fs,std.sys.Clock,sources.LibraryStore,sources.Cancellation } fails { sources.SourceFailure } {
     sources.check_cancelled()?
     pass.checked += 1
-    forget(mut pass.remaining,entry.id)
+    forget_retry(mut pass.remaining,entry.id)
     pass.catalog.collect(entry,source)
     let prev = pass.catalog.references.get_cloned(sources.SourceCatalog.key(entry,source))
     let reading = if prev is .Some(p) { pass.reading == p.item_id } else { false }
@@ -36,7 +36,7 @@ priv fn ImportPass.accept(mut pass: ImportPass,source: sources.SourceConnection,
         .Ok(saved) => {
             if saved.added { pass.added += 1 }
             pass.catalog.record(saved,entry,source)
-            forget(mut pass.missing,entry.id)
+            forget_retry(mut pass.missing,entry.id)
         },
         .Err(e) => {
             sources.check_cancelled()?
@@ -81,7 +81,7 @@ priv fn ImportPass.pages(mut pass: ImportPass,source: sources.SourceConnection,t
         for id in rest {
             sources.check_cancelled()?
             if pass.importer.retry_reader_document(id,token)? is .Some(entry) { pass.accept(source,entry,token)? }
-            else { forget(mut pass.missing,id) }
+            else { forget_retry(mut pass.missing,id) }
         }
     }
 }

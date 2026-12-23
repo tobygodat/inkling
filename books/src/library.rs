@@ -21,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::article::Artwork;
-use crate::book::{Book, BookId, Format, PARSER, Position};
+use crate::book::{Book, BookId, Format, Moved, Position};
 use crate::highlights::{self, Highlight};
 use crate::import::{self, ImportError};
 
@@ -72,6 +72,10 @@ pub struct Entry {
     /// Whether it came by email: the Worker keeps a newsletter at `/newsletters/<id>` (TOB-554).
     #[serde(default)]
     pub newsletter: bool,
+    /// Where each chapter the book was added with is now, once a newer parse divided it into other
+    /// chapters. The server and other devices may still have it as it was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved: Vec<Moved>,
 }
 
 /// How far through counts as finished, as in the app's `Item.isFinished`.
@@ -80,11 +84,52 @@ const FINISHED: f32 = 0.98;
 impl Entry {
     /// How far through the whole book, in `0.0..=1.0`, counting chapters as equal.
     pub fn progress(&self) -> f32 {
-        if self.chapters == 0 {
-            return 0.0;
-        }
-        ((self.position.chapter as f32 + self.position.fraction) / self.chapters as f32).clamp(0.0, 1.0)
+        progress(self.position, self.chapters)
     }
+
+    /// The place to give a copy of the book that has `chapters` of them.
+    pub fn position_among(&self, chapters: usize) -> Position {
+        match chapters {
+            n if n == self.chapters => self.position,
+            n if n == self.moved.len() => still_finished(self.position, self.chapters, self.position.before(&self.moved), n),
+            n => scaled(self.position, self.chapters, n),
+        }
+    }
+
+    /// Where `position`, in a copy of the book that has `chapters` of them, is in this one.
+    fn position_from(&self, position: Position, chapters: usize) -> Position {
+        match chapters {
+            n if n == self.chapters => position,
+            n if n == self.moved.len() => still_finished(position, n, position.after(&self.moved), self.chapters),
+            n => scaled(position, n, self.chapters),
+        }
+    }
+}
+
+fn progress(position: Position, chapters: usize) -> f32 {
+    if chapters == 0 {
+        return 0.0;
+    }
+    ((position.chapter as f32 + position.fraction) / chapters as f32).clamp(0.0, 1.0)
+}
+
+/// `to`, or the end when `from` was as good as there: a book finished in one copy, by its number
+/// of chapters, is finished in the other.
+fn still_finished(from: Position, chapters: usize, to: Position, among: usize) -> Position {
+    if progress(from, chapters) >= FINISHED && progress(to, among) < FINISHED {
+        return Position { chapter: among.saturating_sub(1), fraction: 1.0 };
+    }
+    to
+}
+
+/// The same share of the whole book, for two copies whose chapters can't be matched.
+fn scaled(position: Position, from: usize, to: usize) -> Position {
+    if from == 0 || to == 0 {
+        return position;
+    }
+    let at = (position.chapter as f32 + position.fraction) / from as f32 * to as f32;
+    let chapter = (at as usize).min(to - 1);
+    Position { chapter, fraction: (at - chapter as f32).min(1.0) }
 }
 
 #[derive(Debug)]
@@ -141,7 +186,7 @@ impl Library {
     }
 
     /// Records a book [`prepare`] wrote. The same book again keeps its entry and its place, which
-    /// follows its chapter when a newer parse changed the chapters.
+    /// follows its words when a newer parse changed the chapters.
     pub fn add(&mut self, book: &Prepared) -> io::Result<&Entry> {
         self.add_from_source(book, 0.0, false)
     }
@@ -172,20 +217,17 @@ impl Library {
                     entry.icon = book.icon.clone();
                 }
                 entry.newsletter |= book.newsletter;
-                if let Some(old) = &book.before {
+                if let Some(moved) = &book.moved {
+                    if !entry.moved.is_empty() {
+                        entry.moved = Moved::again(&entry.moved, moved);
+                    } else if entry.chapters != book.chapters {
+                        entry.moved = moved.clone();
+                    }
+                    // It isn't a new place, so its time stays and no other device moves.
+                    entry.position = still_finished(entry.position, entry.chapters, entry.position.after(moved), book.chapters);
                     (entry.title, entry.author, entry.chapters) = (book.title.clone(), book.author.clone(), book.chapters);
                     entry.words = book.words;
                     entry.excerpt = book.excerpt.clone();
-                    let carried = entry.position.carried(old, &book.titles);
-                    if carried != entry.position {
-                        entry.position = carried;
-                        entry.position_at = now_millis().max(entry.position_at + 1);
-                    }
-                    // Notes join the end, so the same words are now a smaller share of the text. It
-                    // isn't a new place, so its time stays and other devices keep theirs.
-                    if entry.progress() < FINISHED {
-                        entry.position.fraction *= book.kept;
-                    }
                 }
                 if *entry != before {
                     self.save()?;
@@ -216,9 +258,14 @@ impl Library {
                     icon: book.icon.clone(),
                     inbox: book.inbox,
                     newsletter: book.newsletter,
+                    moved: vec![],
                 };
                 self.entries.insert(0, entry);
-                self.save()?;
+                if let Err(e) = self.save() {
+                    // Listed only in memory, it would look added already the next time and never be saved.
+                    self.entries.remove(0);
+                    return Err(e);
+                }
                 0
             }
         };
@@ -358,12 +405,12 @@ impl Library {
     }
 
     /// Takes a place read on another device, if it was read there after here. Returns whether it did.
-    pub fn take_position(&mut self, id: &BookId, position: Position, at: u64) -> io::Result<bool> {
+    pub fn take_position(&mut self, id: &BookId, position: Position, chapters: usize, at: u64) -> io::Result<bool> {
         let Some(entry) = self.entries.iter_mut().find(|e| &e.id == id) else { return Ok(false) };
         if at <= entry.position_at {
             return Ok(false);
         }
-        entry.position = position;
+        entry.position = entry.position_from(position, chapters);
         entry.position_at = at;
         self.save()?;
         Ok(true)
@@ -452,12 +499,8 @@ pub struct Prepared {
     pub format: Format,
     pub chapters: usize,
     pub cover: Option<String>,
-    /// Each chapter's title, so a place can follow its chapter.
-    pub titles: Vec<Option<String>>,
-    /// The chapter titles of the parse this one replaced, when it replaced one.
-    pub before: Option<Vec<Option<String>>>,
-    /// How long the text it replaced was beside this one, when an article got its notes back.
-    pub kept: f32,
+    /// Where the chapters of the text this one replaced are now, when it replaced one.
+    pub moved: Option<Vec<Moved>>,
     pub site: Option<String>,
     pub words: usize,
     pub excerpt: Option<String>,
@@ -475,15 +518,19 @@ pub fn prepare(dir: &Path, path: &Path) -> Result<Prepared, ImportError> {
     let bytes = fs::read(path).map_err(unreadable)?;
     let id = import::book_id(&bytes);
     let stored = load(dir, &id).ok();
-    let (book, before) = match stored {
-        Some(book) if book.parser >= PARSER => {
+    let (book, moved) = match stored {
+        Some(book) if book.is_current() => {
             keep_original(dir, &book, &bytes).map_err(unreadable)?;
             (book, None)
         }
-        old => (parse_and_store(dir, path, &bytes)?, old.map(|b| titles(&b))),
+        old => {
+            let book = parse_and_store(dir, path, &bytes)?;
+            let moved = old.map(|old| Moved::all(&old, &book));
+            (book, moved)
+        }
     };
     let mut prepared = Prepared::of(&book);
-    prepared.before = before;
+    prepared.moved = moved;
     if book.format == Format::Epub {
         prepared.cover = store_cover(dir, &id, &bytes);
     }
@@ -545,11 +592,7 @@ fn restored(
     fetch: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
 ) -> Result<Prepared, ImportError> {
     let mut prepared = Prepared::of(upgrade.as_ref().unwrap_or(book));
-    if let Some(upgrade) = &upgrade {
-        let length = |book: &Book| book.chapters.iter().map(|c| shown(&c.text)).sum::<usize>().max(1) as f32;
-        prepared.before = Some(titles(book));
-        prepared.kept = (length(book) / length(upgrade)).min(1.0);
-    }
+    prepared.moved = upgrade.as_ref().map(|upgrade| Moved::all(book, upgrade));
     prepared.picture = prepared.picture.filter(|path| dir.join(path).is_file());
     let head = crate::article::head_images(html, url);
     for &kind in kinds {
@@ -666,18 +709,15 @@ pub fn open(dir: &Path, id: &BookId) -> io::Result<(Book, Option<Prepared>)> {
     let book = load(dir, id)?;
     // An article's pictures were fetched when it was saved, and parsing it again would fetch them
     // again, so it reads as it was stored.
-    if book.parser >= PARSER || book.format == Format::Article {
+    if book.is_current() || book.format == Format::Article {
         return Ok((book, None));
     }
     let original = original_path(dir, id, book.format);
-    if !original.is_file() {
-        return Ok((book, None));
-    }
-    let bytes = fs::read(&original)?;
+    let Ok(bytes) = fs::read(&original) else { return Ok((book, None)) };
     match parse_and_store(dir, &original, &bytes) {
         Ok(new) => {
             let mut prepared = Prepared::of(&new);
-            prepared.before = Some(titles(&book));
+            prepared.moved = Some(Moved::all(&book, &new));
             Ok((new, Some(prepared)))
         }
         Err(_) => Ok((book, None)),
@@ -692,10 +732,6 @@ pub fn original_path(dir: &Path, id: &BookId, format: Format) -> PathBuf {
         Format::Article => "html",
     };
     dir.join("originals").join(format!("{}.{extension}", id.0))
-}
-
-fn titles(book: &Book) -> Vec<Option<String>> {
-    book.chapters.iter().map(|c| c.title.clone()).collect()
 }
 
 /// Parses the file and stores everything it needs: the original, its images, then the book.
@@ -746,9 +782,7 @@ impl Prepared {
             format: book.format,
             chapters: book.chapters.len(),
             cover: None,
-            titles: titles(book),
-            before: None,
-            kept: 1.0,
+            moved: None,
             site: book.source.as_ref().and_then(|s| s.site.clone().or_else(|| host(&s.url))),
             words: book.chapters.iter().map(|c| c.text.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count()).sum(),
             excerpt: book.source.as_ref().and_then(|s| s.excerpt.clone()),
@@ -769,14 +803,6 @@ fn first_picture(markdown: &str) -> Option<String> {
         let path = target.split([')', ' ']).next()?;
         (!path.is_empty() && !path.contains("://")).then(|| path.to_string())
     })
-}
-
-/// About how many of `markdown`'s characters show on the page, which its links' addresses don't.
-fn shown(markdown: &str) -> usize {
-    let count = |text: &str| text.chars().filter(|c| !matches!(c, '\\' | '[' | '*')).count();
-    let mut links = markdown.split("](");
-    let first = links.next().map_or(0, count);
-    first + links.filter_map(|link| link.split_once(')')).map(|(_, text)| count(text)).sum::<usize>()
 }
 
 /// The host of a web address, without `www.`.
@@ -811,8 +837,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path).inspect_err(|_| {
+    fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path)).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })
 }
@@ -820,6 +845,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Chapter, PARSER};
 
     #[test]
     fn older_article_notes_require_an_exact_prose_match_and_no_highlights() {
@@ -849,15 +875,15 @@ mod tests {
         lib.set_position(&id, Position { chapter: 0, fraction: 0.6 }).unwrap();
         let prior = lib.entry(&id).unwrap().clone();
         let enriched_row = repair(&html);
-        assert!(enriched_row.before.is_some());
+        assert!(enriched_row.moved.is_some());
         assert_eq!(lib.load(&id).unwrap().chapters[0].text, enriched);
         let row = lib.add(&enriched_row).unwrap().clone();
-        let (short, long) = (shown(&old.chapters[0].text) as f32, shown(&enriched) as f32);
+        let (short, long) = (old.chapters[0].shown().len() as f32, Chapter { title: None, text: enriched.clone() }.shown().len() as f32);
         assert!((10.0..30.0).contains(&(long - short)), "the note counts as its text, without its address: {short} then {long}");
         assert!((row.position.fraction * long - 0.6 * short).abs() < 1.0, "the place stays on the same words: {:?}", row.position);
         assert_eq!(row.position_at, prior.position_at, "restoring notes isn't reading, so no other device moves");
         let again = repair(&html);
-        assert!(again.before.is_none(), "a second repair is a no-op");
+        assert!(again.moved.is_none(), "a second repair is a no-op");
         assert_eq!(lib.add(&again).unwrap(), &row);
     }
 
@@ -1053,7 +1079,7 @@ mod tests {
         assert_eq!(lib.entries()[0].position, place);
 
         let prepared = prepare(&data, &file).unwrap();
-        assert!(prepared.before.is_some(), "adding the same file again parses it anew");
+        assert!(prepared.moved.is_some(), "adding the same file again parses it anew");
         lib.add(&prepared).unwrap();
         let entry = &lib.entries()[0];
         assert_eq!((lib.entries().len(), entry.chapters), (1, 3));
@@ -1065,8 +1091,39 @@ mod tests {
         fs::write(book_path(&data, &id), &old).unwrap();
         let (book, upgrade) = open(&data, &id).unwrap();
         assert_eq!((book.parser, book.chapters.len()), (PARSER, 3));
-        assert!(upgrade.as_ref().is_some_and(|u| u.before.as_ref().is_some_and(|b| b.len() == 2)));
+        assert!(upgrade.as_ref().is_some_and(|u| u.moved.as_ref().is_some_and(|m| m.len() == 2)));
         assert_eq!(load(&data, &id).unwrap(), book, "and stores what it read");
+        let stamped = lib.entries()[0].position_at;
+        lib.set_position(&id, Position { chapter: 1, fraction: 0.5 }).unwrap();
+        let read = lib.entries()[0].position_at;
+        assert!(read > stamped);
+        lib.add(&upgrade.unwrap()).unwrap();
+        let entry = &lib.entries()[0];
+        assert_eq!((entry.position, entry.position_at), (Position { chapter: 2, fraction: 0.5 }, read), "following \"Three\" isn't reading, so no other device moves");
+
+        // Its last chapter's notes are elsewhere now, and a book finished here is finished there.
+        let mut entry = entry.clone();
+        entry.moved[1].end = 0.9;
+        entry.position = Position { chapter: 2, fraction: 1.0 };
+        assert_eq!(entry.position_among(2), Position { chapter: 1, fraction: 1.0 });
+        entry.moved[1] = Moved { to: 0.8, end: 1.0, ..entry.moved[1] };
+        assert_eq!(entry.position_from(Position { chapter: 1, fraction: 1.0 }, 2), Position { chapter: 2, fraction: 1.0 });
+
+        // Parser 2 kept where chapters moved without the share of each that did.
+        let index = data.join("library.json");
+        let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+        for moved in json["books"][0]["moved"].as_array_mut().unwrap() {
+            let moved = moved.as_object_mut().unwrap();
+            assert!(moved.remove("start").is_some() && moved.remove("end").is_some());
+        }
+        fs::write(&index, json.to_string()).unwrap();
+        assert_eq!(Library::open(&data).unwrap().entries(), lib.entries());
+
+        // A PDF reads the same as it did, so only an EPUB is parsed again.
+        let mut last = Book { parser: PARSER - 1, ..book };
+        assert!(!last.is_current());
+        last.format = Format::Pdf;
+        assert!(last.is_current());
     }
 
     #[test]

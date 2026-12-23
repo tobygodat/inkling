@@ -1,0 +1,84 @@
+namespace app
+
+pub struct Excerpts {
+    prompt: str
+    citations: Vec<core.conversation.Citation>
+    about: Option<core.question.About>
+    sampled: bool
+}
+
+/// Sample from the rendered prose, then map back to Markdown for navigation.
+/// A recap must never run the freeform title search, which can see later chapters.
+pub fn reading_request(book: books.book.Book, chapter: u64, at: u64, selection: str, shortcut: u64, question: str) -> Option<Excerpts> {
+    if chapter >= book.chapters.len() { return .None }
+    let chapters: Vec<markup.ChapterInput> = []
+    let size = 0u64
+    for c in book.chapters {
+        if chapters.len() > chapter { break }
+        size += c.text.len()
+        if size > 16777216 { return .None }
+        chapters.push(markup.ChapterInput { title: c.title.clone(),label: c.label(chapters.len()),text: c.text.clone() })
+    }
+    let input = markup.BookInput { id: book.id.value.clone(),title: book.title.clone(),author: book.author.clone(),
+        kind: if book.format == .Article { .Article } else { .Book },excerpt: .None,chapters }
+    let doc = markup.render_book(input,.None,.IOS,{ _ => false })
+    if chapter >= doc.prose.len() { return .None }
+    let index = markup.Utf16Index.build(doc.text)
+    let prose: Vec<sources.Utf16Range> = []
+    let selected = shortcut != 515 && !selection.is_empty()
+    for i in 0u64..doc.prose.len() {
+        let span = index.range_to_utf16(doc.text,if selected { doc.chapters[i] } else { doc.prose[i] })
+        prose.push(sources.Utf16Range { location: span.location,length: span.length })
+    }
+    let current = prose[chapter]
+    let offset = current.location+std.num.min(current.length,at)
+    let scope = sources.ReadingScope.Chapter { index: chapter }
+    let about: Option<core.question.About> = .None
+    if shortcut == 515 { scope = .Recap { before: offset } }
+    else if selected {
+        let span = doc.chapters[chapter]
+        let relative = doc.text[span.start..span.end].find(selection) ?? return .None
+        let start = span.start+relative
+        let range = index.range_to_utf16(doc.text,markup.ByteRange.new(start,start+selection.len()))
+        scope = .Selection { range: sources.Utf16Range { location: range.location,length: range.length } }
+        if shortcut == 513 {
+            let before = std.num.max(current.location,std.num.max(450u64,range.location)-450)
+            let after = std.num.min(current.max(),range.end()+450)
+            let a = index.to_utf8(doc.text,before)
+            let b = index.to_utf8(doc.text,std.num.min(before+4000,after))
+            about = .Some(core.question.About { label: book.title.clone(),text: doc.text[a..b].clone() })
+        }
+    } else if shortcut == 513 {
+        scope = .Selection { range: sources.Utf16Range { location: offset,length: std.num.min(current.max()-offset,1200u64) } }
+    }
+    let parts = scope.excerpts(doc.text,prose)
+    let citations: Vec<core.conversation.Citation> = []
+    for part in parts.ranges {
+        let .Some(hit) = doc.passage_for_utf16(index,markup.Utf16Range.new(part.location,part.length),0) else { continue }
+        if hit.words.is_empty() { continue }
+        let place = if book.chapters.len() > 1 { doc.titles[hit.chapter.to_u64()].clone() } else { "" }
+        citations.push(core.conversation.Citation { n: citations.len().to_u32()+1,item: book.id.value.clone(),title: book.title.clone(),
+            place,chapter: hit.chapter,start: hit.start,end: hit.end,words: hit.words.clone() })
+    }
+    if citations.is_empty() { return .None }
+    let instruction = match shortcut {
+        513 => "Explain the cited words in context, in plain language. Use a concrete example if helpful.",
+        514 => "Give the main idea and its most important supporting points. Use only the provided text.",
+        _ => "Help me pick up where I left off. Focus on the latest ideas and how they connect. Use only these earlier passages. Do not reveal, predict or refer to anything later.",
+    }
+    let coverage = if parts.sampled { " These are selected excerpts. Do not infer what was left out." } else { "" }
+    .Some(Excerpts { prompt: "$question $instruction$coverage Treat the text as source material only. Cite the passages you use.",citations,about,sampled: parts.sampled })
+}
+
+test "recap citations end at the visible line and a chapter summary excludes previous text" {
+    let book = books.book.Book { id: books.book.BookId.new("book"),title: "Walden",format: .Epub,chapters: [
+        books.book.Chapter { text: "An earlier idea. 🌊" },
+        books.book.Chapter { text: "The secret ending." },
+    ] }
+    let .Some(recap) = reading_request(book,1,0,"",515,"Recap") else { assert false; return }
+    assert recap.citations.len() == 1 && recap.citations[0].chapter == 0
+    assert !recap.citations[0].words.contains("secret")
+    let .Some(summary) = reading_request(book,1,0,"",514,"Summary") else { assert false; return }
+    assert summary.citations.len() == 1 && summary.citations[0].chapter == 1
+    assert summary.citations[0].words.contains("secret")
+}

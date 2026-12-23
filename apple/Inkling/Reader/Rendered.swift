@@ -98,8 +98,33 @@ nonisolated struct Rendered: @unchecked Sendable {
         return Passage(chapter: UInt32(chapter), start: UInt64(start), end: UInt64(stop), words: words, made: made)
     }
 
-    /// Where a highlighted passage is drawn, or nil when its chapter changed under it.
-    func range(of passage: Passage) -> NSRange? {
+    /// Where a highlighted passage is drawn: the bytes it was made at while its words are still
+    /// there, else its words nearest to them, after a new parse of the book moved the text. `moved`
+    /// is where its chapter starts now, when that parse divided the book into other chapters: the
+    /// bytes it was made at are other words then.
+    func range(of passage: Passage, from moved: Int? = nil) -> NSRange? {
+        let made = bytes(of: passage)
+        let string = text.string as NSString
+        guard !passage.words.isEmpty,
+              made.map({ string.substring(with: $0).trimmingCharacters(in: .whitespacesAndNewlines) }) != passage.words
+        else { return made }
+        let chapter = Int(passage.chapter)
+        let from = moved ?? made?.location ?? (chapters.indices.contains(chapter) ? chapters[chapter].location : string.length)
+        let after = string.range(of: passage.words, options: .literal, range: NSRange(location: from, length: string.length - from))
+        let before = string.range(of: passage.words, options: [.literal, .backwards],
+                                  range: NSRange(location: 0, length: min(string.length, from + passage.words.utf16.count)))
+        if moved != nil, after.location != NSNotFound { return after }
+        let found = [before, after].filter { $0.location != NSNotFound }.min { abs($0.location - from) < abs($1.location - from) }
+        if let found { return found }
+        // A footnote mark inside it may have another number now.
+        let numbered = NSRegularExpression.escapedPattern(for: passage.words)
+            .replacingOccurrences(of: "[0-9]+", with: "[0-9]+", options: .regularExpression)
+        let renumbered = [from, 0].lazy.map { string.range(of: numbered, options: .regularExpression, range: NSRange(location: $0, length: string.length - $0)) }
+        return renumbered.first { $0.location != NSNotFound } ?? (moved == nil ? made : nil)
+    }
+
+    /// Where the bytes of a passage's chapter are drawn.
+    private func bytes(of passage: Passage) -> NSRange? {
         let chapter = Int(passage.chapter)
         let (start, end) = (Int(passage.start), Int(passage.end))
         // Binary-search the start of `chapter` in sorted `runs`.

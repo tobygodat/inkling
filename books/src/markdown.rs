@@ -406,21 +406,6 @@ impl Doc {
         self.out.is_empty()
     }
 
-    pub fn raw_len(&self) -> usize {
-        self.out.len()
-    }
-
-    pub fn append_raw(&mut self, text: &str) {
-        let trimmed = text.trim_end_matches('\n');
-        if trimmed.is_empty() {
-            return;
-        }
-        if !self.out.is_empty() {
-            self.out.push_str("\n\n");
-        }
-        self.out.push_str(trimmed);
-    }
-
     fn line_prefix(&mut self) -> String {
         let mut p = String::new();
         for c in &mut self.containers {
