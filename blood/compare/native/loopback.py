@@ -12,12 +12,26 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"world")
 
     def do_GET(self):
+        if self.path == "/away":
+            self.send_response(302)
+            self.send_header("Location", "/landed")
+            self.end_headers()
+            return
+        assert self.headers["x-api-key"] is None, "a credential followed a redirect"
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(b"first")
         self.wfile.flush()
+        # Steady bytes keep the idle timer quiet, so only the total limit can end this one.
+        for _ in range(16 if self.path == "/slow" else 0):
+            time.sleep(0.25)
+            try:
+                self.wfile.write(b".")
+                self.wfile.flush()
+            except OSError:
+                return
         time.sleep(0.5)
         self.wfile.write(b"second")
 

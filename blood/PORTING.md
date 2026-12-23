@@ -53,6 +53,8 @@ Security. Never use Blood's `pkg/tls`, `pkg/http` client or `std.crypto` for the
   the real account, run `apple/testflight.sh`, `apple/ota.sh` or `apple/install.sh`, or touch `main`.
 - Never read or write the real Keychain, `~/Library` data of Inkling, or call a paid API. Tests use
   fakes and temp folders. Never take focus, move the pointer or open `Simulator.app` on this Mac.
+  Any headless run of the Mac app sets `INKLING_SNAPSHOTS=YES` and `INKLING_FAKE_AI=1` at run time,
+  either of which keeps it from opening a window, and runs under a time limit.
 - Text from books, web pages, feeds and mail is untrusted: bound every loop, depth and size, and
   use `std.SecureMap` for keys that come from it. A trap ends the process, so a bad file must be an error.
 - The Mac is shared by about ten agents. Don't run builds in parallel with yourself.

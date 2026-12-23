@@ -6,6 +6,8 @@ pub extern service Session {
     fn associate(move o: Obj, move key: Obj, move value: Obj, policy: u64) = "objc_setAssociatedObject";
     fn associated(move o: Obj, move key: Obj) -> Obj = "objc_getAssociatedObject";
     fn allow(move completion: Obj) = "ink_allow";
+    fn follow(move completion: Obj, move request: Obj) = "ink_follow";
+    @c_symbol("ink_redirect") fn redirect() -> std.ffi.CFn<fn(Obj, Obj, Obj, Obj, Obj, Obj, Obj) -> ()>;
     fn error(move o: Obj, move s: Obj) -> i64 = "objc_msgSend";
     @c_symbol("ink_headers") fn headers() -> std.ffi.CFn<fn(Obj, Obj, Obj, Obj, Obj, Obj) -> ()>;
     @c_symbol("ink_chunk") fn chunk() -> std.ffi.CFn<fn(Obj, Obj, Obj, Obj, Obj) -> ()>;
@@ -31,6 +33,15 @@ pub fn on_headers(move delegate: Obj, move cmd: Obj, move session: Obj, move tas
         put(d, "response", response)
         wake(lock)
         Session.allow(completion)
+    }
+}
+@c_fn("ink_redirect")
+pub fn on_redirect(move delegate: Obj, move cmd: Obj, move session: Obj, move task: Obj, move response: Obj, move request: Obj, move completion: Obj) {
+    provide { Apple, Session } {
+        let p = pool()
+        defer Apple.pop(p)
+        let d = Session.associated(delegate, stream_key())
+        Session.follow(completion, if lookup(d, "redirects") == nil() { nil() } else { request })
     }
 }
 @c_fn("ink_chunk")
@@ -88,6 +99,7 @@ priv fn delegate_class() -> Obj needs { Apple, Session } {
     if c == nil() { return nil() }
     if !Apple.conform(c, Apple.proto(c"NSURLSessionDataDelegate"))
         || !method(c, c"URLSession:dataTask:didReceiveResponse:completionHandler:", Session.headers(), c"v@:@@@@?")
+        || !method(c, c"URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:", Session.redirect(), c"v@:@@@@@?")
         || !method(c, c"URLSession:dataTask:didReceiveData:", Session.chunk(), c"v@:@@@")
         || !method(c, c"URLSession:task:didCompleteWithError:", Session.complete(), c"v@:@@@") {
         Apple.discard(c)
@@ -126,8 +138,10 @@ priv fn start(req: host.Request) -> host.Opened needs { Apple, Session } fails {
     let d = make(c"NSMutableDictionary")
     put(d, "condition", make(c"NSCondition"))
     put(d, "buffer", make(c"NSMutableData"))
+    if req.redirects { put(d, "redirects", string("redirects")) }
     Session.associate(delegate, stream_key(), d, 1)
     let config = get(Apple.cls(c"NSURLSessionConfiguration"), c"ephemeralSessionConfiguration")
+    let _ = Apple.scalar(config, Apple.sel(c"setTimeoutIntervalForResource:"), req.total_ms.to_f64() / 1000.0)
     let session = msg_three(Apple.cls(c"NSURLSession"), Apple.sel(c"sessionWithConfiguration:delegate:delegateQueue:"), config, delegate, nil())
     let task = send(session, c"dataTaskWithRequest:", r)
     put(d, "task", task)
@@ -185,6 +199,7 @@ pub layer URLSession: host.Http needs { Apple, Session } {
         let d = registry(opened.id, nil(), false)
         let lock = stream_lock(d)
         let fields = get(lookup(d, "response"), c"allHeaderFields")
+        let from = text(get(get(lookup(d, "response"), c"URL"), c"absoluteString"))
         let _ = get(lock, c"unlock")
         let keys = get(fields, c"allKeys")
         let headers: Vec<host.Header> = []
@@ -196,10 +211,10 @@ pub layer URLSession: host.Http needs { Apple, Session } {
         loop {
             let chunk = read_chunk(opened.id)?
             if chunk.len() == 0 { break }
-            if b.len() + chunk.len() > 67108864 { fail host.HttpError.Failed { message: "Response exceeds 64 MiB" } }
+            if b.len() + chunk.len() > req.max_bytes { fail host.HttpError.Failed { message: "Response is too large" } }
             b.push_bytes(chunk)
         }
-        host.Response { status: opened.status, headers, body: b.into_vec() }
+        host.Response { status: opened.status, headers, body: b.into_vec(), url: from }
     }
 }
 
@@ -212,6 +227,15 @@ test "loopback send streaming and cancellation" {
         let endpoint = "http://127.0.0.1:$port/"
         let reply = host.Http.send(host.Request { url: endpoint.clone(), method: "POST", body: b"hello", headers: [host.Header { name: "X-Ink", value: "test" }] })?
         assert reply.status == 201 && reply.body == b"world"
+        let away = "${endpoint}away"
+        let refused = host.Http.send(host.Request { url: away.clone(), headers: [host.Header { name: "x-api-key", value: "secret" }] })?
+        assert refused.status == 302 && refused.url == away
+        let followed = host.Http.send(host.Request { url: away, redirects: true })?
+        assert followed.status == 200 && followed.url == "${endpoint}landed"
+        let large: Option<host.Response> = try host.Http.send(host.Request { url: "${endpoint}landed", max_bytes: 4 })
+        assert large is .None
+        let slow: Option<host.Response> = try host.Http.send(host.Request { url: "${endpoint}slow", total_ms: 1000 })
+        assert slow is .None
         let stream = host.Http.open(host.Request { url: endpoint.clone() })?
         defer host.Http.close(stream.id)
         assert stream.status == 200

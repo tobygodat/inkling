@@ -11,3 +11,6 @@ void *ink_block(void (*call)(void *)) {
 
 /* NSURLSessionResponseDisposition is an NSInteger. */
 void ink_allow(void (^completion)(long)) { completion(1); }
+
+/* A null request refuses the redirect and delivers the 3xx response itself. */
+void ink_follow(void (^completion)(void *), void *request) { completion(request); }

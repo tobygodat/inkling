@@ -70,7 +70,8 @@ pub fn save_page(path: str) -> bool needs { native.Apple, native.Graphics } {
 ## Host services
 
 Wire `provide { native.Apple, native.Session, host.Http = native.URLSession }`
-at a root. Call it off the UI thread. `send` limits the total to 64 MiB and the
+at a root. Call it off the UI thread. A redirect is refused unless the request sets
+`redirects`. `send` fails past `max_bytes` and the
 streaming delegate caps unread bytes at 16 MiB. Close each opened stream
 once. Closing cancels its data task and wakes blocked readers.
 
