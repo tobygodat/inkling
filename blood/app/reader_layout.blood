@@ -59,13 +59,14 @@ pub fn reader_anchor(lm:native.Obj,y:f64) -> Option<(u64,f64)> needs { native.Ap
     .Some((start+r.location,(offset-b.y)/std.f64.max(b.h,1.0)))
 }
 
-pub fn reader_jump(root:native.Obj,at:u64,within:f64,move_place:bool) needs { native.Apple,Library } {
+pub fn reader_jump(root:native.Obj,target:u64,within:f64,move_place:bool) needs { native.Apple,Library } {
     let db=store(root)
     let m=node(db,"reader.model")
     if m==native.nil() { return }
-    if move_place { reader_voice_stop(db) }
+    if move_place { reader_voice_stop(db); reader_interact(db) }
     let len=native.get(node(m,"reader.text"),c"length").bits()
-    save(m,"reader.goal",std.num.min(len,at).to_f64())
+    let at=std.num.min(len,target)
+    save(m,"reader.goal",at.to_f64())
     save(m,"reader.into",within)
     save(m,"reader.jump",if move_place { 1.0 } else { 0.0 })
     if !native.phone() || at==0 || value(m,"reader.laid")>=std.num.min(len,at+6000).to_f64() {
@@ -145,6 +146,10 @@ pub fn reader_status(db:native.Obj) needs { native.Apple } {
     let progress=reader_progress(i,value(m,"reader.count").to_u64(),value(item,"fraction"))
     save(db,"read",progress)
     let article=value(db,"tab")==0.0
+    let minute=std.f64.ceil(value(item,"minutes")*(1.0-progress))
+    let status="$i ${(progress*100.0+0.5).to_u64()} $minute ${progress>=0.98} ${value(db,"scrollY")<55.0}"
+    if native.phone() && native.text(node(m,"reader.status"))==status { return }
+    native.put(m,"reader.status",native.string(status))
     let label=reader_place(article,native.text(node(m,"reader.title$i")),value(item,"minutes").to_u64(),progress)
     if native.phone() {
         let v=node(db,"place")
@@ -188,12 +193,14 @@ pub fn reader_scrolled(root:native.Obj) needs { native.Apple,Library } {
     let length=if phone { native.Apple.dimensions(v,native.Apple.sel(c"contentSize")).h } else { bounds(v).h }
     let previous=value(db,"scrollY")
     save(db,"scrollY",y)
+    let changed=false
     let anchor=reader_anchor(native.get(v,c"textLayoutManager"),y)
     if anchor is .Some((at,within)) {
         let end=y>0.0 && y+bounds(clip).h>=length-2.0
         if value(m,"reader.anchor")!=at.to_f64() || end!=(value(m,"reader.end")==1.0) {
             save(m,"reader.anchor",at.to_f64())
             save(m,"reader.end",if end { 1.0 } else { 0.0 })
+            changed=true
             let was=value(db,"read")
             reader_position(db,at,end)
             if phone && was<0.98 && value(db,"read")>=0.98 { let _=Library.reader_change(db,217) }
@@ -205,8 +212,16 @@ pub fn reader_scrolled(root:native.Obj) needs { native.Apple,Library } {
             let distance=value(db,"distance")
             let folded=scroll_intent(mut distance,y-previous,value(db,"folded")==1.0)
             save(db,"distance",distance)
-            save(db,"folded",if folded { 1.0 } else { 0.0 })
+            if folded!=(value(db,"folded")==1.0) {
+                save(db,"folded",if folded { 1.0 } else { 0.0 })
+                travel(root)
+                return
+            }
         }
-        travel(root)
+        if changed && value(db,"progressEnabled")!=0.0 {
+            let line=node(db,"line")
+            let frame=native.Apple.bounds(line,native.Apple.sel(c"frame"))
+            place(line,frame.x,frame.y,std.f64.max(6.0,bounds(root).w*value(db,"read")),frame.h)
+        }
     }
 }
