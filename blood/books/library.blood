@@ -203,23 +203,32 @@ priv fn io_err_msg(e: std.sys.IoError) -> str {
 
 /// Writes `bytes` to a sibling temporary file and renames it over `path`, so a crash leaves
 /// either the old file or the new one. A failed write or rename removes the temporary file.
-@overflow(wrap)
+/// Streams `bytes` directly without copying into a second heap buffer.
 pub fn write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let slash: Option<u64> = try { Option.Some(path.rfind("/")?) } catch { std.NotFound => Option.None }
     let (parent, name) = match slash {
         .Some(at) => (path[0..at].clone(), path[at + 1..path.len()].clone())
         .None => ("", path.clone())
     }
-    let buf: Vec<u8> = Vec.with_capacity<u8>(bytes.len)
-    let h: u64 = 14695981039346656037u64
-    for b in bytes {
-        buf.push(b)
-        h = (h ^ b.to_u64()) * 1099511628211u64
-    }
-    let tmp_name = ".$name.${h}.tmp"
+    let (pid, seq) = std.sys.Fs.temp_seed(name)
+    let tmp_name = ".$name.$pid.$seq.tmp"
     let tmp = if parent.is_empty() { tmp_name } else { "$parent/$tmp_name" }
     try {
-        std.sys.Fs.write(tmp, buf)?
+        let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.Truncate)?
+        let write_res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.write_all(fd, bytes)?
+            Result<(), std.sys.IoError>.Ok(())
+        } catch {
+            e => Result<(), std.sys.IoError>.Err(e)
+        }
+        let close_res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.close(move fd)?
+            Result<(), std.sys.IoError>.Ok(())
+        } catch {
+            e => Result<(), std.sys.IoError>.Err(e)
+        }
+        if write_res is .Err(e) { fail e }
+        if close_res is .Err(e) { fail e }
         std.sys.Fs.rename(tmp, path)?
     } catch {
         std.sys.IoError { kind, path: ep } => {
@@ -1114,40 +1123,156 @@ priv fn store_book(dir: str, book: books.book.Book) needs { std.sys.Fs } fails {
     write_atomic(book_path(dir, book.id), bytes.view_of())?
 }
 
-priv fn keep_original(dir: str, book: books.book.Book, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn keep_original(dir: str, book: books.book.Book, bytes: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = original_path(dir, book.id, book.format)
-    if is_file(path) { return }
+    if is_file(path) { return false }
     std.sys.Fs.make_dir_all(std.path.join(dir, "originals"))?
     write_atomic(path, bytes)?
+    true
+}
+
+priv fn remove_file_if_exists(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn commit_staged_images(dir: str, id: books.book.BookId, staging: str, names: [str]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if names.len == 0 {
+        let _ = remove_tree_if_exists(staging)
+        return false
+    }
+    let img_dir = std.path.join(dir, books.import.image_dir(id))
+    if !is_dir(img_dir) {
+        std.sys.Fs.rename(staging, img_dir)?
+        return true
+    }
+    // Existing book upgrade: move each staged image into place atomically.
+    for name in names {
+        std.sys.Fs.rename(std.path.join(staging, name), std.path.join(img_dir, name))?
+    }
+    let _ = remove_tree_if_exists(staging)
+    false
 }
 
 priv fn store_parsed(dir: str, move parsed: books.import.Parsed, bytes: [u8]) -> books.book.Book needs { std.sys.Fs } fails { books.import.ImportError } {
     let books.import.Parsed { book, images, .. } = move parsed
-    try {
-        keep_original(dir, book, bytes)?
-    } catch {
-        std.sys.IoError { kind, path } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path }) }
-    }
+    let created_orig = false
+    let created_img_dir = false
+    let (pid, seq) = std.sys.Fs.temp_seed(book.id.value)
+    let staging = std.path.join(std.path.join(dir, "images"), ".${book.id.value}.$pid.$seq.tmp")
+    let staged_names: Vec<str> = []
     if !images.is_empty() {
-        let img_dir = std.path.join(dir, books.import.image_dir(book.id))
         try {
-            std.sys.Fs.make_dir_all(img_dir)?
+            std.sys.Fs.make_dir_all(staging)?
             for img in images {
-                write_atomic(std.path.join(img_dir, img.name), img.bytes.view_of())?
+                write_atomic(std.path.join(staging, img.name), img.bytes.view_of())?
+                staged_names.push(img.name.clone())
             }
         } catch {
-            std.sys.IoError { kind, path } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path }) }
+            std.sys.IoError { kind, path } => {
+                let _ = remove_tree_if_exists(staging)
+                fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path }) }
+            }
+        }
+    }
+    try {
+        created_orig = keep_original(dir, book, bytes)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = remove_tree_if_exists(staging)
+            fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path }) }
+        }
+    }
+    if !staged_names.is_empty() {
+        try {
+            created_img_dir = commit_staged_images(dir, book.id, staging, staged_names.view_of())?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                let _ = remove_tree_if_exists(staging)
+                if created_orig { remove_file_if_exists(original_path(dir, book.id, book.format)) }
+                fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path }) }
+            }
         }
     }
     try {
         store_book(dir, book)?
     } catch {
-        std.sys.IoError { kind, path } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path }) }
+        std.sys.IoError { kind, path } => {
+            if created_img_dir {
+                let _ = remove_tree_if_exists(std.path.join(dir, books.import.image_dir(book.id)))
+            }
+            if created_orig { remove_file_if_exists(original_path(dir, book.id, book.format)) }
+            fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path }) }
+        }
     }
     book
 }
 
 priv fn parse_and_store(dir: str, path: str, bytes: [u8]) -> books.book.Book needs { std.sys.Fs, host.Hash, std.sys.Random, books.import.PdfParser } fails { books.import.ImportError } {
+    let format = books.import.sniff(path, bytes)?
+    if format == books.book.Format.Epub {
+        let id = books.import.book_id(bytes)
+        let (pid, seq) = std.sys.Fs.temp_seed(id.value)
+        let staging = std.path.join(std.path.join(dir, "images"), ".${id.value}.$pid.$seq.tmp")
+        let (parsed, staged_names) = try {
+            books.epub.parse_to_dir(bytes, "${books.import.image_dir(id)}/", staging)?
+        } catch {
+            books.epub.EpubError { message } => {
+                let _ = remove_tree_if_exists(staging)
+                if message.starts_with("io: ") {
+                    fail books.import.ImportError.Unreadable { why: message[4..message.len()].clone() }
+                }
+                fail books.import.ImportError.BadEpub { why: message }
+            }
+        }
+        let staging_created = !staged_names.is_empty()
+        let title = parsed.title ?? books.import.title_from_path(path)
+        let book = books.book.Book {
+            id: id.clone(),
+            title,
+            author: parsed.author,
+            format,
+            parser: books.book.PARSER,
+            chapters: parsed.chapters,
+            source: .None,
+        }
+        let created_orig = try {
+            keep_original(dir, book, bytes)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                if staging_created { let _ = remove_tree_if_exists(staging) }
+                fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path: ep }) }
+            }
+        }
+        let created_img_dir = false
+        if staging_created {
+            try {
+                created_img_dir = commit_staged_images(dir, id, staging, staged_names.view_of())?
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    let _ = remove_tree_if_exists(staging)
+                    if created_orig { remove_file_if_exists(original_path(dir, book.id, book.format)) }
+                    fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path: ep }) }
+                }
+            }
+        }
+        try {
+            store_book(dir, book)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                if created_img_dir {
+                    let _ = remove_tree_if_exists(std.path.join(dir, books.import.image_dir(id)))
+                }
+                if created_orig { remove_file_if_exists(original_path(dir, book.id, book.format)) }
+                fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path: ep }) }
+            }
+        }
+        return book
+    }
     let parsed = books.import.parse(path, bytes)?
     store_parsed(dir, move parsed, bytes)?
 }
@@ -1248,7 +1373,7 @@ pub fn prepare(dir: str, path: str) -> Prepared needs { std.sys.Fs, host.Hash, s
     let (book, moved) = match stored {
         .Some(existing) if existing.is_current() => {
             try {
-                keep_original(dir, existing, bytes.view_of())?
+                let _ = keep_original(dir, existing, bytes.view_of())?
             } catch {
                 std.sys.IoError { kind, path: p } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path: p }) }
             }
