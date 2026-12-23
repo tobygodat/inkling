@@ -80,21 +80,70 @@ pub fn source_action(root: native.Obj,tag: u64) needs { native.Apple,Events,Libr
         native.put(db,"sources.tag",if tag == 800 { native.string("") } else { native.send(node(db,"sources.tags"),c"objectAtIndex:",native.num(tag-801)) })
         redraw(root)
     }
-    if tag == 757 {
-        for tab in 0u64..2 {
-            for i in 0u64..native.get(node(db,"items$tab"),c"count").bits() {
-                if native.text(node(entry(db,tab,i),"id")) == native.text(node(db,"profile.value")) {
-                    switch_tab(root,tab+1)
-                    open_row(root,1000+i)
-                    return
-                }
-            }
-        }
-    }
+    if tag == 757 { open_saved(root,native.text(node(db,"profile.value"))) }
     if tag == 758 { native.put(db,"sources.book",node(db,"profile.value")); push_form(root,"notebook","Highlights") }
     if tag == 760 { choices(root,"Feed","",["Curated","Frontpage","Author","Topic"],761) }
     if tag >= 761 && tag <= 764 { save(db,"sources.feed",(tag-761).to_f64()); redraw(root) }
     if tag == 766 { let _ = native.get(node(db,"sources.task"),c"cancel") }
     if tag == 765 { pick_file(root,true) }
     if tag >= 770 && tag <= 780 { save(db,"sources.kind",(tag-770).to_f64()); choices(root,"Save to","",["Inbox","Library"],744) }
+}
+
+/// Opening an archived article must not move it back into the Inbox. Attach
+/// its metadata to the catalog for the reader only. index_rows hides it.
+priv fn open_saved(root: native.Obj,id: str) needs { native.Apple,Library,Settings } {
+    let db = store(root)
+    let tab = 0u64
+    let row = 0u64
+    let found = false
+    for t in 0u64..2 {
+        let items = node(db,"items$t")
+        for i in 0u64..native.get(items,c"count").bits() {
+            if native.text(node(entry(db,t,i),"id")) != id { continue }
+            tab = t
+            row = i
+            found = true
+            break
+        }
+        if found { break }
+    }
+    if !found {
+        let all = node(db,"sources.all")
+        for i in 0u64..native.get(all,c"count").bits() {
+            let item = native.send(all,c"objectAtIndex:",native.num(i))
+            if native.text(node(item,"id")) != id { continue }
+            tab = if value(item,"settings.article") > 0.0 { 0 } else { 1 }
+            let items = node(db,"items$tab")
+            row = native.get(items,c"count").bits()
+            native.set(items,c"addObject:",item)
+            found = true
+            break
+        }
+    }
+    if !found { issue(db,"This item is no longer in your library."); return }
+    let stack = if native.phone() { native.get(navigator(root),c"viewControllers") } else { native.nil() }
+    let count = native.get(stack,c"count").bits()
+    let back = native.make(c"NSMutableArray")
+    if count > 1 {
+        for i in 1u64..count { native.set(back,c"addObject:",native.send(stack,c"objectAtIndex:",native.num(i))) }
+    }
+    switch_tab(root,tab+1)
+    if count > 1 { native.put(db,"profile.back$tab",back); native.put(db,"profile.book$tab",native.string(id)) }
+    open_row(root,1000+row)
+}
+
+/// The native navigation stack was put aside while the reader occupied
+/// the root. Restore it only when the same item has actually closed.
+pub fn return_to_profile(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let tab = value(db,"tab").to_u64()
+    let back = node(db,"profile.back$tab")
+    if back == native.nil() { return }
+    defer native.set(db,c"removeObjectForKey:",native.string("profile.back$tab"))
+    let item = entry(db,tab,value(db,"selection").to_u64())
+    if native.text(node(item,"id")) != native.text(node(db,"profile.book$tab")) || !route(root).is_empty() { return }
+    let list = native.make(c"NSMutableArray")
+    native.set(list,c"addObject:",native.get(root,c"nextResponder"))
+    native.set(list,c"addObjectsFromArray:",back)
+    let _ = native.msg_two(navigator(root),native.Apple.sel(c"setViewControllers:animated:"),list,native.nil())
 }
