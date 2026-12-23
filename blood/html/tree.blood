@@ -78,6 +78,9 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
     d.nodes.push(Node { tag: "#document" })
     let stack: Vec<u64> = []
     let active: Vec<u64> = []
+    let form: u64 = 0
+    let modes: Vec<TemplateMode> = []
+    if context == "template" { modes.push(.Initial) }
     let budget: u64 = 8388608
     let raw = ""
     let mode: u64 = 0
@@ -126,6 +129,16 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
             }
             if n.data.is_empty() { continue }
         }
+        if n.tag == "/template" && !foreign {
+            let at = in_stack(d,stack,"template","")
+            if at > 0 {
+                cut(mut stack,at)
+                end_marker(mut active)
+                let _ = modes.pop() ?? .Initial
+            }
+            continue
+        }
+        if !foreign && !template_token(mut d,mut stack,mut modes,n.tag,n.data)? { continue }
         if stack.is_empty() { implied(mut d,mut stack,"html")? }
         if n.tag == "html" { merge_attrs(mut d,stack[0],n)?; continue }
         if mode == 0 {
@@ -195,6 +208,20 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
             }
             if n.tag == "#skip" { continue }
         }
+        if n.tag == "/form" && modes.is_empty() && !foreign {
+            let prior = form
+            form = 0
+            if prior != 0 {
+                let pos = position(stack,prior)
+                if pos < stack.len() && in_stack(d,stack,"form","table td th caption template object marquee applet") == pos {
+                    let end = stack.len()
+                    while end > pos+1 && one(d.nodes[stack[end-1]].tag,"dd dt li optgroup option p rb rp rt rtc") { end -= 1 }
+                    cut(mut stack,end)
+                    erase(mut stack,pos)
+                }
+            }
+            continue
+        }
         if n.tag == "/br" { n.tag = "br" }
         if n.tag.starts_with("/") {
             close_tag(mut d,mut stack,mut active,n.tag[1..],mut budget)?
@@ -217,6 +244,14 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
             for a in mut n.attrs { a.key = svg_attr(a.key) }
         }
         if n.ns.is_empty() {
+            if n.tag == "form" {
+                if form != 0 && modes.is_empty() { continue }
+                if one(d.nodes[top(stack)].tag,"table tbody tfoot thead tr") {
+                    if modes.is_empty() { form = add(mut d,top(stack),move n,0)? }
+                    continue
+                }
+            }
+            if n.tag == "template" { modes.push(.Initial) }
             if !context.is_empty() && in_stack(d,stack,"table","template") == 0 {
                 if one(context,"tbody thead tfoot tr") && one(n.tag,"caption col colgroup tbody thead tfoot table") { continue }
                 if context == "tr" && n.tag == "tr" { continue }
@@ -291,14 +326,18 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
         }
         let p = top(stack)
         let before: u64 = 0
-        if one(d.nodes[p].tag,"table tbody tfoot thead tr") && !one(n.tag,"caption colgroup col tbody thead tfoot tr td th script style template") && !(n.tag == "#text" && n.data.trim().is_empty()) {
-            let j = in_stack(d,stack,"table","template")
-            if j > 0 { before = stack[j]; p = d.nodes[before].parent }
+        if one(d.nodes[p].tag,"table tbody tfoot thead tr") && !(n.tag == "input" && lower(attr(n,"type")) == "hidden") && !one(n.tag,"caption colgroup col tbody thead tfoot tr td th script style template") && !(n.tag == "#text" && n.data.trim().is_empty()) {
+            let j = in_stack(d,stack,"table template","")
+            if j > 0 {
+                if d.nodes[stack[j]].tag == "template" { p = stack[j] }
+                else { before = stack[j]; p = d.nodes[before].parent }
+            }
         }
         if one(n.tag,"td th template caption applet marquee object") { active.push(0) }
         let push = n.tag != "#text" && (if n.ns.is_empty() { !void_tag(n.tag) } else { !n.closed })
         let id = add(mut d,p,move n,before)?
         if push { stack.push(id) }
+        if d.nodes[id].tag == "form" && modes.is_empty() && d.nodes[id].ns.is_empty() { form = id }
         if d.nodes[id].ns.is_empty() && formatting(d.nodes[id].tag) { remember(d,mut active,id) }
         if active.len() > 4096 { fail Limit { at: i } }
         if stack.len() > 256 { fail Limit { at: i } }
