@@ -291,7 +291,9 @@ priv layer PageDisk(data_dir: str, held: Set<str>, open: Option<str>): Disk need
     }
     fn write(id: str, text: str, saved_at: u64) fails { DiskError } {
         let folder = core.documents.Documents.new(data_dir)
-        let ts = std.time.Timestamp { ns: saved_at.to_i64() * 1_000_000 }
+        // Clamp to i64::MAX / 1_000_000 so a bogus far-future remote timestamp cannot overflow/trap.
+        let clamped_ms = if saved_at > 9_223_372_036_854u64 { 9_223_372_036_854u64 } else { saved_at }
+        let ts = std.time.Timestamp { ns: clamped_ms.to_i64() * 1_000_000 }
         try {
             folder.restore(id, text, ts)?
         } catch {
@@ -327,6 +329,13 @@ pub fn SyncClient.apply(
     let .Some((sign_in, synced)) = taken else {
         fail ClientError.Sync { message: "That sync was already applied." }
     }
+    // If the user signed out or switched accounts while fetch() was in flight, abort before touching disk.
+    let .Some(active) = SignIn.load() else {
+        fail ClientError.SignedOut
+    }
+    if active.client_id != sign_in.client_id || active.server != sign_in.server {
+        fail ClientError.SignedOut
+    }
     save_rotated(sign_in)
 
     let held: Set<str> = Set.new()
@@ -347,6 +356,7 @@ pub fn SyncClient.apply(
     let highlights_updated: u32 = 0u32
     let imported_count: u32 = 0u32
     let artwork_updated: u32 = 0u32
+    let problems = synced.library.problems
 
     for entry in move synced.library.books {
         let existed = library.entry(entry.id) is .Some(_)
@@ -370,6 +380,21 @@ pub fn SyncClient.apply(
         }
     }
     for hl_item in move synced.library.highlights {
+        let hl_path = std.path.join(std.path.join(library.dir(), "highlights"), "${hl_item.0.value}.json")
+        if (std.sys.Fs.exists(hl_path) ?? false) {
+            let readable = match (try std.sys.Fs.read(hl_path)) {
+                .Ok(hl_bytes) => (try books.highlights.decode_file_bytes(hl_bytes.view_of())).is_ok()
+                .Err(_) => false
+            }
+            if !readable {
+                let name = match library.entry(hl_item.0) {
+                    .Some(e) => e.title.clone()
+                    .None => hl_item.0.value.clone()
+                }
+                problems.push("Highlights for $name couldn't be read, so they were left untouched.")
+                continue
+            }
+        }
         let merged = library.highlights(hl_item.0)
         let before = merged.len()
         for h in hl_item.1 {
@@ -417,7 +442,7 @@ pub fn SyncClient.apply(
         positions_updated,
         highlights_updated,
         readwise_connected: synced.readwise,
-        problems: synced.library.problems,
+        problems,
     }
 }
 
