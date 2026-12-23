@@ -1,0 +1,124 @@
+namespace app
+
+pub fn image(db: native.Obj, parent: native.Obj, key: str, name: str, symbol: bool) -> native.Obj needs { native.Apple } {
+    let v = native.view(.Image, native.frame(0.0, 0.0, 20.0, 20.0))
+    let cls = native.platform(c"NSImage", c"UIImage")
+    let asset = native.nil()
+    if symbol {
+        if native.phone() { asset = native.send(cls, c"systemImageNamed:", native.string(name)) }
+        else { asset = native.msg_two(cls, native.Apple.sel(c"imageWithSystemSymbolName:accessibilityDescription:"), native.string(name), native.nil()) }
+    } else {
+        let folder = native.text(native.get(native.bundle(), c"resourcePath"))
+        let path = native.string("$folder/$name")
+        if native.phone() { asset = native.send(cls, c"imageWithContentsOfFile:", path) }
+        else { asset = native.Apple.auto(native.send(native.get(cls, c"alloc"), c"initWithContentsOfFile:", path)) }
+    }
+    native.set(v, c"setImage:", asset)
+    if native.phone() { native.set(v, c"setContentMode:", native.num(if symbol { 1 } else { 2 })) }
+    else { native.set(v, c"setImageScaling:", native.num(if symbol { 3 } else { 1 })) }
+    let layer = native.get(v, c"layer")
+    native.set(layer, c"setMasksToBounds:", native.num(1))
+    if !symbol { let _ = native.Apple.scalar(layer, native.Apple.sel(c"setCornerRadius:"), 8.0) }
+    native.add(parent, v)
+    native.put(db, key, v)
+    v
+}
+
+pub fn header(root: native.Obj, mount: bool, l: Layout, p: native.Palette, section: str) -> f64 needs { native.Apple } {
+    let db = store(root)
+    let panel = node(db, "list")
+    let phone = native.phone()
+    let tab = value(db, "tab").to_u64()
+    if mount {
+        let field = native.view(.Field, native.frame(0.0, 0.0, 200.0, 30.0))
+        native.set(field, if phone { c"setPlaceholder:" } else { c"setPlaceholderString:" }, native.string("Titles, authors and sites"))
+        native.identify(field, "search", "Search")
+        native.put(db, "search", field)
+        native.add(panel, field)
+        if phone {
+            let nav = native.make(c"UINavigationBar")
+            native.add(panel, nav)
+            native.put(db, "nav", nav)
+            let item = native.make(c"UINavigationItem")
+            native.put(db, "navItem", item)
+            let profile = bar_button(root, "open-profile", "Open Profile", "person.crop.circle", 5)
+            native.set(item, c"setLeftBarButtonItem:", profile)
+            let items = native.make(c"NSMutableArray")
+            native.set(items, c"addObject:", bar_button(root, "add", "Save Link", "plus", 40))
+            native.set(items, c"addObject:", bar_button(root, "list-search", "Search", "magnifyingglass", 41))
+            native.set(items, c"addObject:", bar_button(root, "filter", "Filter", "line.3.horizontal.decrease", 42))
+            native.set(item, c"setRightBarButtonItems:", items)
+            let _ = native.msg_two(nav, native.Apple.sel(c"pushNavigationItem:animated:"), item, native.nil())
+        } else { let _ = button(root, panel, "add", "+", 40) }
+        let strip = box(db, panel, "filters")
+        for i in 0u64..5 {
+            let name = ["All","In progress","Saved","Newsletters","Feeds"][i].clone()
+            let id = ["all","progress","saved","newsletters","feeds"][i].clone()
+            let v = button(root, strip, "word$i", name, 50 + i)
+            native.identify(v, "inbox-filter-$id", name)
+            if phone {
+                let pan = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIPanGestureRecognizer"), c"alloc"), native.Apple.sel(c"initWithTarget:action:"), root, native.Apple.sel(c"scrub:")))
+                native.set(v, c"addGestureRecognizer:", pan)
+            }
+        }
+        let _ = box(db, strip, "underline")
+        let _ = box(db, panel, "divider")
+    }
+    let heading = node(db, "page-heading")
+    hidden(heading, phone)
+    if phone {
+        native.set(node(db, "navItem"), c"setTitle:", native.string(section))
+        place(node(db, "nav"), 0.0, 0.0, l.list, 44.0)
+        native.set(node(db, "nav"), c"setTintColor:", native.color(p.ink))
+    } else {
+        style(heading, "Inter-Medium", 14.0, p.muted)
+        place(heading, 18.0, 17.0, l.list - 78.0, 22.0)
+        let add = node(db, "add")
+        place(add, l.list - 44.0, 8.0, 36.0, 36.0)
+        native.fill(add, p.segment, 18.0)
+    }
+    let search = node(db, "search")
+    let searching = !phone || value(db, "searching") == 1.0
+    hidden(search, !searching)
+    place(search, 14.0, if phone { 46.0 } else { 60.0 }, l.list - 28.0, if phone { 44.0 } else { 30.0 })
+    if !phone { native.set(search, c"setBordered:", native.nil()); native.set(search, c"setDrawsBackground:", native.nil()) }
+    native.fill(search, p.segment, 7.0)
+    let y = if phone { if searching { 94.0 } else { 46.0 } } else { 100.0 }
+    let strip = node(db, "filters")
+    hidden(strip, tab != 0)
+    let w = l.list - 30.0
+    place(strip, 15.0, y, w, if phone { 44.0 } else { 20.0 })
+    native.fill(strip, if phone { p.ground } else { p.segment }, 6.0)
+    let x = 0.0f64
+    for i in 0u64..5 {
+        let word = node(db, "word$i")
+        let selected = value(db, "filter") == i.to_f64()
+        let width = if phone { w * [0.11f64, 0.26, 0.17, 0.29, 0.17][i] } else if i == 1 { 0.0 } else { w / 4.0 }
+        hidden(word, width == 0.0)
+        place(word, x, 0.0, width, if phone { 44.0 } else { 20.0 })
+        tint(word, p, selected)
+        native.fill(word, if phone { p.ground } else if selected { p.hairline } else { p.segment }, 4.0)
+        let caption = if phone { native.get(word, c"titleLabel") } else { word }
+        native.set(caption, c"setFont:", measured_font("Inter-Medium", if phone { 13.0 } else { 11.0 }))
+        if phone { native.set(caption, c"setAdjustsFontSizeToFitWidth:", native.num(1)) }
+        if selected {
+            place(node(db, "underline"), x + 5.0, 41.0, width - 10.0, 2.0)
+            native.fill(node(db, "underline"), native.navigation(p), 1.0)
+        }
+        x += width
+    }
+    hidden(node(db, "underline"), !phone)
+    let start = if tab == 0 { y + (if phone { 46.0 } else { 10.0 + 20.0 }) } else { y }
+    place(node(db, "divider"), 0.0, start - 1.0, l.list, 1.0)
+    native.fill(node(db, "divider"), p.hairline, 0.0)
+    save(db, "start", start)
+    start
+}
+
+pub fn bar_button(root: native.Obj, id: str, name: str, symbol: str, tag: u64) -> native.Obj needs { native.Apple } {
+    let icon = native.send(native.Apple.cls(c"UIImage"), c"systemImageNamed:", native.string(symbol))
+    let v = native.Apple.auto(native.msg_four(native.get(native.Apple.cls(c"UIBarButtonItem"), c"alloc"), native.Apple.sel(c"initWithImage:style:target:action:"), icon, native.nil(), root, native.Apple.sel(c"act:")))
+    native.identify(v, id, name)
+    native.set(v, c"setTag:", native.num(tag))
+    v
+}

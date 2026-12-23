@@ -12,7 +12,7 @@ final class FoundationJourney: XCTestCase {
         capture("inbox")
         let dock = app.otherElements["tab-bar"]
         XCTAssertEqual(dock.buttons.count, 5)
-        for id in ["tab-inbox", "tab-library", "ask", "tab-writing", "tab-pin-appearance"] {
+        for id in ["tab-inbox", "tab-library", "ask", "tab-writing", "tab-profile"] {
             let frame = app.buttons[id].frame
             XCTAssertGreaterThanOrEqual(min(frame.width, frame.height), 44)
         }
