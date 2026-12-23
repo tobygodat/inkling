@@ -2,7 +2,8 @@
 
 The reader owns tags 200–251 and 260–280, the `reader.` keys and the shell's
 existing `reader`, `loaded`, `content`, `read` and `place` slots while reading.
-Keep the same TextKit view mounted across tab switches. The writer owns its own editor. Set `reader.opening` while calling `open_row`
+Keep the same TextKit view mounted across tab switches. The writer owns its
+own editor. Set `reader.opening` while calling `open_row`
 directly from another surface, or use dispatch. The phone skips hidden pages.
 
 - Profile can call `reader_activity(root,260)` and
@@ -24,7 +25,8 @@ directly from another surface, or use dispatch. The phone skips hidden pages.
   from the repo root for the paired harness. Run MotionMetrics separately
   from PhoneSnapshots to stay inside the 720-second Xcode timeout.
   `blood/compare/app/reader-controls.sh` exercises iPhone controls and a
-  selection without the Rust bridge. Use demo fixtures only.
+  selection without the Rust bridge. `reader-journeys.sh` runs the
+  four bridge-free Swift journeys verbatim. Use demo fixtures only.
 
 Highlight edits parse and verify their source on a worker, then repaint just
 the marks. Profile needs its callers wired. The native sheet layout

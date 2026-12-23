@@ -1,0 +1,30 @@
+#!/bin/bash
+# Fast subset with no InklingCore dependencies. Include the actual Swift
+# methods and helpers verbatim. The paired harness builds the full suite.
+set -euo pipefail
+export PATH="$HOME/.blood/bin:$PATH"
+dir=$(mktemp -d)
+export INKLING_FIXTURES="$dir" INKLING_SNAPSHOTS=YES INKLING_FAKE_AI=1 INKLING_DATA_DIR="$dir"
+script=blood/app/reader-journeys-$$.sh
+trap 'rm -rf "$dir"; rm -f "$script"' EXIT
+python3 blood/compare/app/reader-walden.py "$dir/walden.epub"
+export READER_SUITE="$dir/reader.swift"
+python3 - "$READER_SUITE" <<'PY'
+import re, sys
+from pathlib import Path
+
+source = Path("apple/Snapshots/Phone/PhoneSnapshots.swift").read_text()
+start = source.index("import XCTest")
+end = source.index("    @MainActor func testEveryScreenInLightAndDark")
+methods = ["testAutoPaperFollowsTheAppearanceChosenWhileReading", "testChaptersAndFootnotes",
+           "testReadingControlsAtLargeType", "testReadingShortcuts", "showChrome", "choose",
+           "ground", "place", "launch", "openProfile", "tapTab", "row", "shoot"]
+suite = source[start:end]
+for name in methods:
+    method, = re.findall(r"^    @MainActor (?:private )?func " + name + r"\(.*?^    }\n", source, re.M | re.S)
+    suite += method
+Path(sys.argv[1]).write_text(suite + "}\n")
+PY
+sed -e 's@cp compare/app/{project.yml,FoundationJourney.swift} "$temp/"@cp compare/app/project.yml "$temp/"; cp "$READER_SUITE" "$temp/FoundationJourney.swift"@' \
+    -e 's@Journeys/\$test@Journeys/PhoneSnapshots@' -e 's/timeout 360 xcodebuild/timeout 720 xcodebuild/' blood/app/snap.sh > "$script"
+timeout 1500 bash "$script" iphone ReaderJourneys
