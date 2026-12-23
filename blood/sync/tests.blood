@@ -846,6 +846,35 @@ test "duplicate or out-of-order 409 server answers preserve all edits on retry" 
     }
 }
 
+priv layer RefuseCopies(f: Fake): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: Method, url: str, headers: [host.Header], _bt: Option<str>, body: [u8]) -> Response fails { Error } {
+        if method == Method.Put && url.contains("/v1/documents/copy") {
+            return Response { status: 409u16, body: b"{\"error\":\"conflict\"}" }
+        }
+        fake_handle_request(f, method, url, headers, body)?
+    }
+}
+
+test "a conflict whose copy is refused leaves both texts where they are" {
+    let fake = Fake.memory()
+    defer fake.close()
+    let rng = std.sync.Shared.new_mutex(89u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), RefuseCopies(fake) } {
+        let api = fake_signed_api()?
+        let a = MemDevice { disk: Map.new(), state: DocState { device: "mac", documents: Map.new() } }
+        let b = MemDevice { disk: Map.new(), state: DocState { device: "phone", documents: Map.new() } }
+        a.disk.insert("doc1", "From the Mac")
+        b.disk.insert("doc1", "From the phone")
+        let first = run_mem_doc_sync(api, a)?
+        apply_mem_doc(move first, mut a, false)
+        let second = run_mem_doc_sync(api, b)?
+        apply_mem_doc(move second, mut b, false)
+        fake.with { st => assert st.documents.lookup("doc1") is .Some(d) && d.text == "From the Mac" }
+        assert b.disk.lookup("doc1") == .Some("From the phone")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. Library & artwork sync tests (ported from `sync/src/library.rs`)
 // ---------------------------------------------------------------------------
@@ -1714,3 +1743,267 @@ test "a refused settlement holds up nothing and is sent again" {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// 7. Fault-injection & boundary regression tests for sync safety fixes
+// ---------------------------------------------------------------------------
+
+test "expired sign-in preserves bases so re-sign-in has no extra copies and resurrects no deletes" {
+    let server = Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(901u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys_a = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys_a)
+    let keys_b = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys_b)
+
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), FakeTransport(server), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let ta = std.r#test.TempDir.with_prefix("inkling-exp-a")?
+        defer { let _ = try ta.close() }
+        let tb = std.r#test.TempDir.with_prefix("inkling-exp-b")?
+        defer { let _ = try tb.close() }
+        let da = ta.path()
+        let db = tb.path()
+        let docs_a = core.documents.Documents.new(da)
+        let docs_b = core.documents.Documents.new(db)
+        let lib_a = books.library.Library.open(std.path.join(da, "library"))?
+        let lib_b = books.library.Library.open(std.path.join(db, "library"))?
+        let ca = SyncClient.open_fake(da, "mac")
+        let cb = SyncClient.open_fake(db, "phone")
+
+        provide { core.store.MemoryKeys(keys_a) } {
+            let s = ca.begin_sign_in("inkling://callback", "mac")?
+            defer s.close()
+            let .Some(u) = ca.fake_callback_url(s.url()) else { assert false; return }
+            ca.finish_sign_in(s, u)?
+            docs_a.write("d1", "Draft one")?
+            docs_a.write("d2", "Draft two")?
+            docs_a.write("d3", "Draft three")?
+            let p = ca.fetch()?
+            let _ = ca.apply(mut p, mut lib_a, .None, [])?
+        }
+        provide { core.store.MemoryKeys(keys_b) } {
+            let s = cb.begin_sign_in("inkling://callback", "phone")?
+            defer s.close()
+            let .Some(u) = cb.fake_callback_url(s.url()) else { assert false; return }
+            cb.finish_sign_in(s, u)?
+            let p = cb.fetch()?
+            let _ = cb.apply(mut p, mut lib_b, .None, [])?
+        }
+
+        // Device A's sign-in expires (revoked refresh token -> 400 invalid_grant -> SignedOut).
+        provide { core.store.MemoryKeys(keys_a) } {
+            let expired = SignIn { server: FAKE_SERVER, client_id: "fake-client-1", refresh_token: "expired-refresh" }
+            expired.save()?
+            assert (try ca.fetch()) is .Err(ClientError.SignedOut)
+            assert !ca.is_signed_in()
+        }
+
+        // While A is expired, Device B edits d1 and deletes d2 (d3 stays untouched).
+        docs_b.write("d1", "Draft one edited on phone")?
+        docs_b.remove("d2")?
+        provide { core.store.MemoryKeys(keys_b) } {
+            let p = cb.fetch()?
+            let _ = cb.apply(mut p, mut lib_b, .None, [])?
+        }
+
+        // Device A signs in again (same server, fresh client handle from disk) and syncs.
+        let ca2 = SyncClient.open_fake(da, "mac")
+        provide { core.store.MemoryKeys(keys_a) } {
+            let s = ca2.begin_sign_in("inkling://callback", "mac")?
+            defer s.close()
+            let .Some(u) = ca2.fake_callback_url(s.url()) else { assert false; return }
+            ca2.finish_sign_in(s, u)?
+            let p = ca2.fetch()?
+            let _ = ca2.apply(mut p, mut lib_a, .None, [])?
+        }
+
+        // Exact convergence: NO extra conflict copy, d2 NOT resurrected, d3 NOT lost!
+        assert docs_a.list().len() == 2
+        assert docs_a.read("d1")? == "Draft one edited on phone"
+        assert !std.sys.Fs.exists(docs_a.path("d2")?)?
+        assert docs_a.read("d3")? == "Draft three"
+    }
+}
+
+test "emptied server never deletes local drafts and sign_out mid-apply aborts" {
+    let server = Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(903u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), TestRandom(rng), FakeTransport(server), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-sync-emptied-reg")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let docs = core.documents.Documents.new(dir)
+        let lib = books.library.Library.open(std.path.join(dir, "library"))?
+
+        let client = SyncClient.open_fake(dir, "mac")
+        let s = client.begin_sign_in("inkling://callback", "mac")?
+        defer s.close()
+        let .Some(cb) = client.fake_callback_url(s.url()) else { assert false; return }
+        client.finish_sign_in(s, cb)?
+
+        docs.write("keep_me", "Survives emptied server")?
+        docs.write("gone_local", "Deleted locally before reset")?
+        let p0 = client.fetch()?
+        let _ = client.apply(mut p0, mut lib, .None, [])?
+
+        // 1. Sign out between fetch and apply aborts without touching disk.
+        server.with { mut st =>
+            let d = st.documents.get_cloned("keep_me") ?? FakeDoc {}
+            d.version += 1; d.deleted = true
+            st.documents.insert("keep_me", d)
+        }
+        let pending = client.fetch()?
+        client.sign_out()?
+        assert (try client.apply(mut pending, mut lib, .None, [])) == .Err(ClientError.SignedOut)
+        assert docs.read("keep_me")? == "Survives emptied server"
+
+        // Re-sign-in and empty the server's documents table (rows missing, not tombstoned).
+        let s2 = client.begin_sign_in("inkling://callback", "mac")?
+        defer s2.close()
+        let .Some(cb2) = client.fake_callback_url(s2.url()) else { assert false; return }
+        client.finish_sign_in(s2, cb2)?
+
+        docs.remove("gone_local")?
+        server.with { mut st => st.documents = Map.new() }
+
+        let p2 = client.fetch()?
+        let _ = client.apply(mut p2, mut lib, .None, [])?
+
+        // keep_me MUST NOT be deleted and is re-uploaded with base 0; gone_local's stale base is forgotten!
+        assert docs.read("keep_me")? == "Survives emptied server"
+        assert !std.sys.Fs.exists(docs.path("gone_local")?)?
+        assert client.state.documents.lookup("gone_local") is .None
+        assert client.state.documents.lookup("keep_me") is .Some(Base { version: 1, .. })
+        server.with { st =>
+            assert st.documents.lookup("keep_me") is .Some(d) && !d.deleted && d.text == "Survives emptied server"
+            assert st.documents.lookup("gone_local") is .None
+        }
+    }
+}
+
+test "damaged highlights file skips only that book, reports problem, and applies later books and imports" {
+    let server = Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(904u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), TestRandom(rng), FakeTransport(server), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-sync-bad-hl")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let lib = books.library.Library.open(std.path.join(dir, "library"))?
+        let client = SyncClient.open_fake(dir, "mac")
+        let s = client.begin_sign_in("inkling://callback", "mac")?
+        defer s.close()
+        let .Some(cb) = client.fake_callback_url(s.url()) else { assert false; return }
+        client.finish_sign_in(s, cb)?
+
+        let b1_id = "1111111111111111111111111111111111111111111111111111111111111111"
+        let b2_id = "2222222222222222222222222222222222222222222222222222222222222222"
+        let b1 = books.book.Book {
+            id: books.book.BookId.new(b1_id), title: "Damaged HL Book", author: .None, format: .Epub, parser: books.book.PARSER,
+            chapters: [books.book.Chapter { title: .Some("Ch1"), text: "# Ch1\n\nAlpha words." }], source: .None,
+        }
+        let b2 = books.book.Book {
+            id: books.book.BookId.new(b2_id), title: "Healthy HL Book", author: .None, format: .Epub, parser: books.book.PARSER,
+            chapters: [books.book.Chapter { title: .Some("Ch1"), text: "# Ch1\n\nBeta words." }], source: .None,
+        }
+        let _ = lib.insert(b1)?
+        let _ = lib.insert(b2)?
+        let p0 = client.fetch()?
+        let _ = client.apply(mut p0, mut lib, .None, [])?
+
+        // Corrupt ONLY b1's highlights file; stage remote highlights on BOTH b1 and b2 plus an incoming article!
+        std.sys.Fs.make_dir_all(std.path.join(dir, "library/highlights"))?
+        std.sys.write_text(std.path.join(dir, "library/highlights/$b1_id.json"), "{ damaged")?
+        server.with { mut st =>
+            st.highlights.insert(b1_id.clone(), [FakeHighlightRow { chapter: 0, start: 0, end: 5, words: "Alpha", made: 100 }])
+            st.highlights.insert(b2_id.clone(), [FakeHighlightRow { chapter: 0, start: 0, end: 4, words: "Beta", made: 200 }])
+        }
+        let html = "<html><head><title>Still Imported</title></head><body><article><p>Enough words to import cleanly alongside a damaged highlights file on another book.</p></article></body></html>"
+        let _ = server.stage_incoming("save", "queue", "https://shore.example/still-imported", .Some("Still Imported"), std.bytes.of_str(html).view_of())
+
+        let p1 = client.fetch()?
+        // The server used up the old refresh token, and the reader marked b2 while the fetch ran.
+        let .Some((sign_in, synced)) = std.mem.take(mut p1.inner) else { assert false; return }
+        sign_in.refresh_token = "rotated"
+        p1.inner = .Some((sign_in, synced))
+        lib.set_highlights(books.book.BookId.new(b2_id), [books.highlights.Highlight { chapter: 0, start: 5, end: 10, words: "words", made: 300 }])?
+        let report = client.apply(mut p1, mut lib, .None, [])?
+        assert SignIn.load() is .Some(kept) && kept.refresh_token == "rotated"
+
+        // b1's damaged file is untouched and reported in problems; b2's highlight, the import, and settled all succeeded!
+        assert std.sys.Fs.read_text(std.path.join(dir, "library/highlights/$b1_id.json"))? == "{ damaged"
+        assert !report.problems.is_empty()
+        assert report.highlights_updated == 1u32
+        assert lib.highlights(books.book.BookId.new(b2_id)).len() == 2
+        assert report.imported_count == 1u32
+        assert !client.settled.is_empty()
+    }
+}
+
+test "unreadable synced doc, invalid doc ids, trailing JSON garbage, and extreme saved_at are handled safely" {
+    assert is_valid_doc_id("1700000000001")
+    assert is_valid_doc_id("quiet-desk_1")
+    assert !is_valid_doc_id("")
+    assert !is_valid_doc_id("📝-notes")
+    assert !is_valid_doc_id("a?b")
+    assert !is_valid_doc_id("a#b")
+    assert !is_valid_doc_id("a b")
+    assert (try DocState.from_json_bytes(b"{\"device\":\"mac\",\"documents\":{}} trailing")).is_err()
+
+    let server = Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(902u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), TestRandom(rng), FakeTransport(server), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-sync-safety-reg")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let docs = core.documents.Documents.new(dir)
+        let lib = books.library.Library.open(std.path.join(dir, "library"))?
+        let client = SyncClient.open_fake(dir, "mac")
+        let s = client.begin_sign_in("inkling://callback", "mac")?
+        defer s.close()
+        let .Some(cb) = client.fake_callback_url(s.url()) else { assert false; return }
+        client.finish_sign_in(s, cb)?
+
+        docs.write("safe1", "Good text")?
+        let p0 = client.fetch()?
+        let _ = client.apply(mut p0, mut lib, .None, [])?
+
+        // Corrupt local safe1.md with invalid UTF-8: fetch MUST fail Local instead of deleting safe1 on server!
+        std.sys.Fs.write(std.path.join(dir, "documents/safe1.md"), [0xFFu8, 0xFEu8])?
+        assert (try client.fetch()).is_err()
+        server.with { st =>
+            assert st.documents.lookup("safe1") is .Some(d) && !d.deleted && d.text == "Good text"
+        }
+
+        // Restore safe1.md, stage an extreme saved_at remote doc, and verify PageDisk.write clamps without trapping.
+        docs.write("safe1", "Good text")?
+        server.with { mut st =>
+            st.documents.insert("far_future", FakeDoc {
+                text: "Clamped timestamp doc",
+                saved_at: 9_999_999_999_999u64,
+                device: "skewed",
+                version: 1,
+                deleted: false,
+            })
+        }
+        let p1 = client.fetch()?
+        let _ = client.apply(mut p1, mut lib, .None, [])?
+        assert docs.read("far_future")? == "Clamped timestamp doc"
+    }
+}
