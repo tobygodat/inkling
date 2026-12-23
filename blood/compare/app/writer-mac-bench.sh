@@ -11,7 +11,7 @@ export TEST_RUNNER_INKLING_SNAPSHOTS=YES TEST_RUNNER_INKLING_FAKE_AI=1
 export TEST_RUNNER_INKLING_DATA_DIR="$INKLING_DATA_DIR"
 export TEST_RUNNER_INKLING_DEMO="$PWD/apple/Demo" TEST_RUNNER_INKLING_FIXTURES="$INKLING_FIXTURES"
 export TEST_RUNNER_INKLING_SNAP_OUT="$INKLING_DATA_DIR/snap"
-if [[ ${1:-} == verify ]]; then export INKLING_CORE_TARGETS="aarch64-apple-darwin aarch64-apple-ios-sim"; fi
+if [[ ${1:-} == verify || ${1:-} == paired ]]; then export INKLING_CORE_TARGETS="aarch64-apple-darwin aarch64-apple-ios-sim"; fi
 timeout 180 rustup toolchain install
 timeout 1000 apple/core.sh
 mkdir -p target/fixtures

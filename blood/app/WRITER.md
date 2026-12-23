@@ -26,6 +26,7 @@ Run `compare/app/writer.sh` from blood for the portable Swift replay. On the
 hosted writer lane run `timeout 820 blood/compare/app/writer-run.sh quick`
 from the root for Mac snapshots, native replay, exits, a hard kill and sync during typing.
 `timeout 3400 blood/compare/app/writer-bench.sh verify` runs the paired
-three-round benchmark and the Mac and iPhone proofs with demo data.
+benchmark with five Mac rounds and three iPhone rounds. Both platforms
+alternate the order and use fresh demo data.
 Use `writer-mac-bench.sh verify` for five alternating Mac rounds before
 booting the Simulator.
