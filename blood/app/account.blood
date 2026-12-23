@@ -102,7 +102,6 @@ pub fn account_worker(move job: native.Obj) {
 priv fn apply_delivery(db: native.Obj, mut d: Delivery) needs { native.Apple, host.Hash, host.Secrets, std.sys.Fs, std.sys.Clock } fails { sync.ClientError } {
     lock_index()
     defer unlock_index()
-    let lib = open_library("${directory(db)}/library") ?? fail sync.ClientError.Io { message: "Couldn’t open the library." }
     // Inspect TextKit only on the main queue, after the fetch. A keystroke,
     // marked text, review or question may have started while it was away.
     let id = native.text(node(db,"writer.id"))
@@ -114,11 +113,14 @@ priv fn apply_delivery(db: native.Obj, mut d: Delivery) needs { native.Apple, ho
         reviewing: value(db,"review.active") > 0.0,
         asking: node(db,"ask.token") != native.nil(),
     }
-    let report = apply_with_writer(mut d.client,mut d.pending,mut lib,draft)?
-    if report.touched_docs.contains(id) { save(db,"writer.reload",1.0) }
+    // Drafts first: a library that can't be opened holds up only the library.
+    let touched = apply_drafts(mut d.client,mut d.pending,draft)?
+    if touched.contains(id) { save(db,"writer.reload",1.0) }
     let changed = native.make(c"NSMutableArray")
-    for id in report.touched_docs { native.set(changed,c"addObject:",native.string(id)) }
+    for id in touched { native.set(changed,c"addObject:",native.string(id)) }
     native.put(db,"account.touched",changed)
+    let lib = open_library("${directory(db)}/library") ?? fail sync.ClientError.Io { message: "Couldn’t open the library." }
+    let report = d.client.apply_library(mut d.pending,mut lib)?
     // Only a successful apply has durably indexed the incoming articles. Carry
     // refusals and new receipts over to the next fetch, never the interim list.
     let settled = native.make(c"NSMutableArray")
@@ -299,10 +301,16 @@ pub struct SyncDraft {
 }
 
 pub fn apply_with_writer(mut client: sync.SyncClient,mut pending: sync.PendingSync,mut lib: books.library.Library,draft: SyncDraft) -> sync.SyncReport needs { host.Hash, host.Secrets, std.sys.Fs, std.sys.Clock } fails { sync.ClientError } {
+    let touched = apply_drafts(mut client,mut pending,draft)?
+    let report = client.apply_library(mut pending,mut lib)?
+    report.touched_docs = touched
+    report
+}
+pub fn apply_drafts(mut client: sync.SyncClient,mut pending: sync.PendingSync,draft: SyncDraft) -> Vec<str> needs { host.Hash, host.Secrets, std.sys.Fs, std.sys.Clock } fails { sync.ClientError } {
     let open: Option<str> = if draft.open && !draft.id.is_empty() { .Some(draft.id.clone()) } else { .None }
     let held: Vec<str> = []
     if !draft.id.is_empty() && (draft.dirty || draft.marked || draft.reviewing || draft.asking) {
         held.push(draft.id.clone())
     }
-    client.apply(mut pending,mut lib,open,held)?
+    client.apply_documents(mut pending,open,held)?
 }

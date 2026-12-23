@@ -259,7 +259,7 @@ pub fn SyncClient.fetch(mut c: SyncClient) -> PendingSync needs { Transport, hos
     }
     let to_settle = c.settled.clone()
     let synced = try {
-        run(mut sign_in, c.state, c.data_dir, to_settle.view_of())?
+        run(mut sign_in, mut c.state, c.data_dir, to_settle.view_of())?
     } catch {
         Error.SignedOut => {
             let _ = try core.store.Secret.ServerSignIn.remove()
@@ -325,6 +325,21 @@ pub fn SyncClient.apply(
     open_doc: Option<str>,
     held_docs: [str],
 ) -> SyncReport needs { host.Secrets, host.Hash, std.sys.Fs, std.sys.Clock } fails { ClientError } {
+    let touched = c.apply_documents(mut pending, open_doc, held_docs)?
+    let report = c.apply_library(mut pending, mut library)?
+    report.touched_docs = touched
+    report
+}
+
+/// The first half of `apply`, which needs no library. It returns the drafts written or removed. The
+/// page showing one must read it again even if the second half fails, or its next save would put the
+/// old text over the new.
+pub fn SyncClient.apply_documents(
+    mut c: SyncClient,
+    mut pending: PendingSync,
+    open_doc: Option<str>,
+    held_docs: [str],
+) -> Vec<str> needs { host.Secrets, host.Hash, std.sys.Fs, std.sys.Clock } fails { ClientError } {
     let taken = std.mem.take(mut pending.inner)
     let .Some((sign_in, synced)) = taken else {
         fail ClientError.Sync { message: "That sync was already applied." }
@@ -342,13 +357,26 @@ pub fn SyncClient.apply(
     for h in held_docs {
         let _ = held.insert(h.clone())
     }
-    let touched_docs = provide { PageDisk(c.data_dir.clone(), held, open_doc.clone()) } {
-        documents_apply(move synced.documents, mut c.state)
+    let documents = synced.documents.clone()
+    synced.documents = DocOutcome {}
+    let touched = provide { PageDisk(c.data_dir.clone(), held, open_doc.clone()) } {
+        documents_apply(move documents, mut c.state)
     }
-    try {
-        save_state(c.data_dir, c.state)?
-    } catch {
-        e => fail ClientError.Io { message: io_err_msg(e) }
+    pending.inner = .Some((sign_in, synced))
+    // A base that isn't saved is only behind: the next sync finds the same text on both sides.
+    let _ = try save_state(c.data_dir, c.state)
+    touched
+}
+
+/// The second half of `apply`: books, places, highlights and what was imported.
+pub fn SyncClient.apply_library(
+    mut c: SyncClient,
+    mut pending: PendingSync,
+    mut library: books.library.Library,
+) -> SyncReport needs { host.Secrets, host.Hash, std.sys.Fs, std.sys.Clock } fails { ClientError } {
+    let taken = std.mem.take(mut pending.inner)
+    let .Some((_sign_in, synced)) = taken else {
+        fail ClientError.Sync { message: "That sync was already applied." }
     }
 
     let books_added: u32 = 0u32
@@ -435,7 +463,7 @@ pub fn SyncClient.apply(
     }
 
     SyncReport {
-        touched_docs,
+        touched_docs: [],
         imported_count,
         artwork_updated,
         books_added,

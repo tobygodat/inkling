@@ -62,12 +62,12 @@ pub fn doc_unread(folder: core.documents.Documents, id: str) -> bool needs { std
 }
 
 /// One sync of everything: the documents in `data_dir`, its library, and Readwise's state.
-/// It runs off the UI thread and changes nothing the app owns: `documents_apply` and the
-/// library's own methods record the outcome. `sign_in` may come back with a new refresh token,
+/// It runs off the UI thread and changes nothing the app owns but `state`, which it saves as the
+/// server takes each document: `documents_apply` and the library's own methods record the rest. `sign_in` may come back with a new refresh token,
 /// to keep. `settled` is what earlier runs imported and the app has recorded since.
 pub fn run(
     mut sign_in: SignIn,
-    state: DocState,
+    mut state: DocState,
     data_dir: str,
     settled: [Settled],
 ) -> Synced needs { Transport, host.Hash, std.sys.Random, books.import.PdfParser, books.import.ArticleParser, books.import.ImageFetcher, std.sys.Fs, std.sys.Clock } fails { Error } {
@@ -88,13 +88,23 @@ pub fn run(
         let saved_at: u64 = if stat.modified.ns > 0 { (stat.modified.ns / 1_000_000).to_u64() } else { 0 }
         locals.push(LocalDoc { id, text, saved_at })
     }
-    let documents = documents_sync(api, state, locals.view_of(), { id => doc_unread(folder, id) }, { taken =>
+    // What the server takes is written down at once. If the app forgot it, because of a dropped
+    // network or a damaged library later on, the next edit would look like another device's and
+    // leave a copy. So nothing goes up while sync.json can't be written.
+    let blocked = try save_state(data_dir, state)
+    if blocked is .Err(e) { fail Error.Local { message: "The sync record couldn't be saved (${io_err_msg(e)})." } }
+    let documents = DocOutcome {}
+    let done = try documents_sync_into(mut documents, api, state, locals.view_of(), { id => doc_unread(folder, id) }, { taken =>
         let n = now_millis()
         while taken.contains("$n") || doc_exists(folder, "$n") {
             n += 1
         }
         "$n"
-    })?
+    })
+    documents_agree(documents.agreed.view_of(), mut state)
+    // A failure here only costs the copy: `apply` saves it again.
+    let _ = try save_state(data_dir, state)
+    done?
     let rw_bytes = api.send(Method.Get, "/v1/readwise", Body.None)?
     let readwise = try {
         parse_readwise_connected(rw_bytes.view_of())?

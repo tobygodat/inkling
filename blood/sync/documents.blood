@@ -234,6 +234,21 @@ pub fn documents_sync(
     unread: (str) -> bool,
     fresh: (Set<str>) -> str,
 ) -> DocOutcome needs { Transport, host.Hash, std.sys.Clock } fails { Error } {
+    let out = DocOutcome {}
+    documents_sync_into(mut out, api, state, locals, unread, fresh)?
+    out
+}
+
+/// `documents_sync`, leaving in `out` what was done before a failure. The server has taken what
+/// `out.agreed` holds, so it is worth recording even then.
+pub fn documents_sync_into(
+    mut out: DocOutcome,
+    api: Api,
+    state: DocState,
+    locals: [LocalDoc],
+    unread: (str) -> bool,
+    fresh: (Set<str>) -> str,
+) needs { Transport, host.Hash, std.sys.Clock } fails { Error } {
     let listed_bytes = api.send(Method.Get, "/v1/documents", Body.None)?
     let listed = try {
         parse_listed_docs(listed_bytes.view_of())?
@@ -265,8 +280,6 @@ pub fn documents_sync(
         ids.push(k.clone())
     }
     ids.sort()
-
-    let out = DocOutcome {}
 
     for id in ids {
         let here = local.lookup(id)
@@ -435,7 +448,6 @@ pub fn documents_sync(
             }
         }
     }
-    out
 }
 
 /// Puts `r` up under a new id, as the device that saved it. A few tries, in case another device
@@ -534,17 +546,22 @@ pub service Disk {
     fn open_to_sync(id: str) -> bool;
 }
 
-/// Makes `outcome`'s changes on `Disk` and records the bases in `state`. Returns the ids written
-/// or removed, for the app to show.
-pub fn documents_apply(move outcome: DocOutcome, mut state: DocState) -> Vec<str> needs { Disk, host.Hash } {
-    for pair in move outcome.agreed {
+/// Records bases the server has already taken.
+pub fn documents_agree(agreed: [(str, Option<Base>)], mut state: DocState) {
+    for pair in agreed {
         match pair.1 {
-            .Some(base) => state.documents.insert(pair.0, base)
+            .Some(base) => state.documents.insert(pair.0.clone(), base.clone())
             .None => {
                 let _ = state.documents.remove(pair.0)
             }
         }
     }
+}
+
+/// Makes `outcome`'s changes on `Disk` and records the bases in `state`. Returns the ids written
+/// or removed, for the app to show.
+pub fn documents_apply(move outcome: DocOutcome, mut state: DocState) -> Vec<str> needs { Disk, host.Hash } {
+    documents_agree(outcome.agreed.view_of(), mut state)
     let touched: Vec<str> = []
     for change in move outcome.changes {
         match change {
