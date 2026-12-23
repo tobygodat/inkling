@@ -409,9 +409,10 @@ describe("Security parity & hardening (Blood vs TypeScript Worker)", () => {
     expect(missingSecretPost[0]).toBe("response");
     expect(missingSecretPost[2][0]).toBe(503);
 
-    // Trigger a malformed JWT from Google token endpoint and verify no sensitive claims appear in error reply or logs
+    // Neither a malformed JWT nor a reply that isn't JSON may put its words in the error page or logs
     const sensitiveEmail = "secret-owner-leak-check@example.com";
     const badToken = `e30.${b64url(new TextEncoder().encode(`{"email":"${sensitiveEmail}" BROKEN`))}.sig`;
+    for (const reply of [() => Response.json({ id_token: badToken }), () => new Response("secret-own")]) {
     const reg = await bloodWorker.fetch(
       new Request(`${ORIGIN}/oauth/register`, {
         method: "POST",
@@ -443,7 +444,7 @@ describe("Security parity & hardening (Blood vs TypeScript Worker)", () => {
     const realFetch = globalThis.fetch;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const u = input instanceof Request ? input.url : String(input);
-      if (u === "https://oauth2.googleapis.com/token") return Response.json({ id_token: badToken });
+      if (u === "https://oauth2.googleapis.com/token") return reply();
       return realFetch(input, init);
     });
     const cb = await bloodWorker.fetch(
@@ -459,9 +460,10 @@ describe("Security parity & hardening (Blood vs TypeScript Worker)", () => {
     expect(body).not.toContain("test-secret");
     expect(body).not.toContain("secret-google-code");
     const logged = errSpy.mock.calls.flat().map((x) => String(x?.message ?? x)).join("\n");
-    expect(logged).not.toContain(sensitiveEmail);
+    expect(logged).not.toContain("secret-own");
     expect(logged).not.toContain("test-secret");
     expect(logged).not.toContain("secret-google-code");
+    }
   });
 
   it("rejects overflowing 20-digit expires and sorts R2 build timestamps numerically", async () => {
@@ -647,6 +649,80 @@ describe("Security parity & hardening (Blood vs TypeScript Worker)", () => {
     expect(blCursor).toEqual(tsCursor);
   });
 
+  it("takes at most ten Readwise files in a poll and leaves the cursor before the eleventh", async () => {
+    // The twelfth was saved before Readwise was connected, so it is only passed over. That must
+    // not move the cursor past the eleventh, which waits for the next poll.
+    const day = (n) => new Date(Date.UTC(2026, 0, n)).toISOString();
+    const docs = Array.from({ length: 13 }, (_, i) => ({
+      id: `d${i + 1}`, title: `Book ${i + 1}`, author: null, category: "epub", updated_at: day(i + 2), saved_at: day(i === 11 ? 0 : i + 2), raw_source_url: null,
+    })).toReversed();
+    const runPoll = async (worker, pollFn) => {
+      await clearStorage();
+      const sync = await signInWith(worker, { scope: "sync", tick: ["sync"], resource: `${ORIGIN}/v1` });
+      const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        if (url.pathname === "/api/v2/auth/") return new Response(null, { status: 204 });
+        const id = url.searchParams.get("id");
+        if (id) return Response.json({ results: docs.filter((d) => d.id === id) });
+        return Response.json({ results: url.searchParams.get("category") === "epub" ? docs : [] });
+      });
+      await worker.fetch(
+        new Request(`${ORIGIN}/v1/readwise`, {
+          method: "PUT",
+          headers: { authorization: `Bearer ${sync.token}`, "content-type": "application/json" },
+          body: JSON.stringify({ token: "rw-tok" }),
+        }),
+        env,
+        makeCtx(),
+      );
+      await env.DB.prepare("UPDATE readwise SET connected_at = ?1, since = ?1 WHERE id = 1").bind(day(1)).run();
+      const after = async () => {
+        await pollFn(env);
+        return {
+          since: (await env.DB.prepare("SELECT since FROM readwise").first()).since,
+          inbox: (await env.DB.prepare("SELECT readwise_id, state FROM inbox ORDER BY readwise_id").all()).results,
+        };
+      };
+      const polls = [await after(), await after()];
+      spy.mockRestore();
+      return polls;
+    };
+    const blood = await runPoll(bloodWorker, pollBlood);
+    expect(blood).toEqual(await runPoll(tsWorker, pollTs));
+    expect(blood[0].since).toBe(day(11));
+    expect(blood[0].inbox).toHaveLength(10);
+  });
+
+  it("refuses a body over 25 MB that came without a length", () => {
+    const put = (bytes) =>
+      transition(wasm, { kind: "sync", scope: ["sync"], method: "PUT", path: `/v1/covers/${BOOK_A}.png`, length: null, phase: "bytes", bytes });
+    expect(put(26214401)[2][0]).toBe(413);
+    expect(put(26214400)[0]).toBe("put");
+  });
+
+  it("keeps the first of two places with the same time", async () => {
+    const kept = [];
+    for (const worker of [tsWorker, bloodWorker]) {
+      await clearStorage();
+      const sync = await signInWith(worker, { scope: "sync", tick: ["sync"], resource: `${ORIGIN}/v1` });
+      await env.DB.prepare("INSERT INTO books (id, title, author, format, chapters, added) VALUES (?, 'T', NULL, 'Epub', 9, 1)").bind(BOOK_A).run();
+      for (const chapter of [3, 4]) {
+        await worker.fetch(
+          new Request(`${ORIGIN}/v1/books/${BOOK_A}/position`, {
+            method: "PUT",
+            headers: { authorization: `Bearer ${sync.token}`, "content-type": "application/json" },
+            body: JSON.stringify({ chapter, fraction: 0.5, at: 1000 }),
+          }),
+          env,
+          makeCtx(),
+        );
+      }
+      kept.push(await env.DB.prepare("SELECT * FROM books").first());
+    }
+    expect(kept[1]).toEqual(kept[0]);
+    expect(Object.values(kept[1])).toContain(3);
+  });
+
   it("enforces full OAuth, PKCE, state, scope, audience, token replay/revocation, and XSS escaping", async () => {
     for (const [label, worker] of [
       ["ts", tsWorker],
@@ -656,10 +732,26 @@ describe("Security parity & hardening (Blood vs TypeScript Worker)", () => {
       const ctx = makeCtx();
 
       // 1. Non-owner Google accounts are always denied
-      for (const badEmail of ["attacker@example.com", "owner+tag@example.com", "owner@example.com.evil.com", "owner@evil.com"]) {
+      for (const badEmail of ["attacker@example.com", "owner+tag@example.com", "owner@example.com.evil.com", "owner@evil.com", "notowner@example.com"]) {
         const res = await signInWith(worker, { scope: "library:read", tick: ["library:read"], email: badEmail });
         expect(res.token, `${label}: ${badEmail} must not get a token`).toBeUndefined();
         expect(res.landed?.searchParams.get("error")).toBe("access_denied");
+      }
+
+      // A token for /v1 without the sync scope reads and writes nothing there
+      const unscoped = await signInWith(worker, { scope: "library:read", tick: ["library:read"], resource: `${ORIGIN}/v1` });
+      expect(unscoped.token).toBeTruthy();
+      for (const [method, path] of [["GET", "/v1/library"], ["GET", "/v1/documents"], ["PUT", "/v1/documents/doc-1"]]) {
+        const res = await worker.fetch(
+          new Request(`${ORIGIN}${path}`, {
+            method,
+            headers: { authorization: `Bearer ${unscoped.token}` },
+            body: method === "PUT" ? JSON.stringify({ text: "x", device: "d", saved_at: 1, base: 0 }) : undefined,
+          }),
+          env,
+          ctx,
+        );
+        expect(res.status, `${label}: ${method} ${path}`).toBe(403);
       }
 
       // 2. Unverified email claim rejected (500)

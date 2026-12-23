@@ -846,6 +846,35 @@ test "duplicate or out-of-order 409 server answers preserve all edits on retry" 
     }
 }
 
+priv layer RefuseCopies(f: Fake): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: Method, url: str, headers: [host.Header], _bt: Option<str>, body: [u8]) -> Response fails { Error } {
+        if method == Method.Put && url.contains("/v1/documents/copy") {
+            return Response { status: 409u16, body: b"{\"error\":\"conflict\"}" }
+        }
+        fake_handle_request(f, method, url, headers, body)?
+    }
+}
+
+test "a conflict whose copy is refused leaves both texts where they are" {
+    let fake = Fake.memory()
+    defer fake.close()
+    let rng = std.sync.Shared.new_mutex(89u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), RefuseCopies(fake) } {
+        let api = fake_signed_api()?
+        let a = MemDevice { disk: Map.new(), state: DocState { device: "mac", documents: Map.new() } }
+        let b = MemDevice { disk: Map.new(), state: DocState { device: "phone", documents: Map.new() } }
+        a.disk.insert("doc1", "From the Mac")
+        b.disk.insert("doc1", "From the phone")
+        let first = run_mem_doc_sync(api, a)?
+        apply_mem_doc(move first, mut a, false)
+        let second = run_mem_doc_sync(api, b)?
+        apply_mem_doc(move second, mut b, false)
+        fake.with { st => assert st.documents.lookup("doc1") is .Some(d) && d.text == "From the Mac" }
+        assert b.disk.lookup("doc1") == .Some("From the phone")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. Library & artwork sync tests (ported from `sync/src/library.rs`)
 // ---------------------------------------------------------------------------
@@ -1904,13 +1933,19 @@ test "damaged highlights file skips only that book, reports problem, and applies
         let _ = server.stage_incoming("save", "queue", "https://shore.example/still-imported", .Some("Still Imported"), std.bytes.of_str(html).view_of())
 
         let p1 = client.fetch()?
+        // The server used up the old refresh token, and the reader marked b2 while the fetch ran.
+        let .Some((sign_in, synced)) = std.mem.take(mut p1.inner) else { assert false; return }
+        sign_in.refresh_token = "rotated"
+        p1.inner = .Some((sign_in, synced))
+        lib.set_highlights(books.book.BookId.new(b2_id), [books.highlights.Highlight { chapter: 0, start: 5, end: 10, words: "words", made: 300 }])?
         let report = client.apply(mut p1, mut lib, .None, [])?
+        assert SignIn.load() is .Some(kept) && kept.refresh_token == "rotated"
 
         // b1's damaged file is untouched and reported in problems; b2's highlight, the import, and settled all succeeded!
         assert std.sys.Fs.read_text(std.path.join(dir, "library/highlights/$b1_id.json"))? == "{ damaged"
         assert !report.problems.is_empty()
         assert report.highlights_updated == 1u32
-        assert lib.highlights(books.book.BookId.new(b2_id)).len() == 1
+        assert lib.highlights(books.book.BookId.new(b2_id)).len() == 2
         assert report.imported_count == 1u32
         assert !client.settled.is_empty()
     }
