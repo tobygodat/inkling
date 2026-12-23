@@ -16,6 +16,7 @@ res="$base"
 if [[ $1 = mac ]]; then base="$app/Contents"; bin="$base/MacOS"; res="$base/Resources"; fi
 mkdir -p "$bin" "$res/fonts"
 cp ../apple/fonts/* "$res/fonts/"
+cp ../apple/Demo/*.html "$res/"
 id=${INKLING_BUNDLE_ID:-com.tobygodat.inkling.native}
 plist="$base/Info.plist"
 sed "s/\$(INKLING_BUNDLE_ID)/$id/g" ../apple/Info.plist > "$plist"
@@ -32,14 +33,14 @@ key ITSAppUsesNonExemptEncryption bool NO
 key InklingSnapshots bool "${INKLING_SNAPSHOTS:-NO}"
 if [[ $1 = mac ]]; then
   key LSMinimumSystemVersion string 26.0
-  blood build native -o "$bin/Inkling"
+  blood build app -o "$bin/Inkling"
 else
   key MinimumOSVersion string 26.0
   key UIDeviceFamily json '[1]'
   key UILaunchScreen json '{}'
   key UISupportedInterfaceOrientations json '["UIInterfaceOrientationPortrait"]'
   key UIApplicationSceneManifest json '{"UIApplicationSupportsMultipleScenes":false,"UISceneConfigurations":{"UIWindowSceneSessionRoleApplication":[{"UISceneConfigurationName":"Inkling","UISceneDelegateClassName":"InkScene"}]}}'
-  blood build phone --emit staticlib --target "$target" -o "$out/phone.a"
+  blood build scene --emit staticlib --target "$target" -o "$out/phone.a"
   xcrun --sdk "$sdk" clang -target "$triple" -fblocks native/phone/main.c native/image_info.c "$out/phone.a" \
     -framework Foundation -framework UIKit -framework QuartzCore -framework CoreText -framework CoreGraphics \
     -framework ImageIO -framework Security -lobjc -o "$bin/Inkling"

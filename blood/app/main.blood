@@ -1,0 +1,106 @@
+namespace app
+
+@c_fn("ink_layout")
+pub fn layout(move root: native.Obj, move cmd: native.Obj) {
+    provide { native.Apple } { refresh(root, false) }
+}
+@c_fn("ink_event")
+pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Obj) {
+    provide { native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        if cmd == native.Apple.sel(c"tick:") { tick(root, sender) }
+        else if cmd == native.Apple.sel(c"pan:") { pan(root, sender) }
+        else if cmd == native.Apple.sel(c"changed:") { refresh(root, false) }
+        else { dispatch(root, native.get(sender, c"tag").bits()) }
+    }
+}
+/// A worker posts a retained immutable pair [window root, NSNumber action].
+pub fn post(pair: native.Obj) needs { native.Apple, Events } {
+    native.post(pair, Events.result())
+}
+@c_fn("ink_result")
+pub fn result(move pair: native.Obj) {
+    provide { native.Apple } {
+        defer native.Apple.release(pair)
+        dispatch(native.get(pair, c"firstObject"), native.get(native.get(pair, c"lastObject"), c"unsignedLongLongValue").bits())
+    }
+}
+pub fn dispatch(root: native.Obj, tag: u64) needs { native.Apple } {
+    if native.Apple.main_thread() == 0 { return }
+    let db = store(root)
+    if tag == 20 { go(root, 0.0); return }
+    if tag >= 10 && tag <= 12 {
+        save(db, "selection", (tag - 10).to_f64())
+        refresh(root, false)
+        go(root, 1.0)
+        return
+    }
+    if tag >= 1 && tag <= 3 {
+        stop(db)
+        save(db, "tab", (tag - 1).to_f64())
+        save(db, "page", 0.0)
+        save(db, "selection", 0.0)
+        save(db, "invert", 0.0)
+    }
+    if tag == 21 { save(db, "invert", 1.0 - value(db, "invert")) }
+    if tag == 22 || tag == 23 { save(db, "zoom", std.f64.max(-6.0, std.f64.min(24.0, value(db, "zoom") + (if tag == 22 { 1.0 } else { -1.0 })))) }
+    if tag == 24 { native.set(node(db, "settings"), c"makeKeyAndOrderFront:", native.nil()) }
+    if tag >= 30 && tag <= 32 {
+        save(db, "tone", (tag - 30).to_f64())
+        if !native.snapshots() { native.put(native.preferences(), "appearance", native.string(["system", "light", "dark"][tag - 30])) }
+    }
+    if tag == 4 {
+        let answer = ask(db, value(db, "tab").to_u64(), value(db, "selection").to_u64(), "What opens this piece?")
+        let v = node(db, "answer")
+        text(v, native.string(answer))
+        hidden(v, native.get(v, c"isHidden").bits() == 0)
+    }
+    refresh(root, false)
+}
+pub fn shell(r: native.Rect) -> native.Obj needs { native.Apple, Events } {
+    let cls = native.Apple.cls(c"InkShell")
+    if cls == native.nil() {
+        cls = native.subclass(if native.phone() { c"UIView" } else { c"NSView" }, c"InkShell")
+        if cls != native.nil() {
+            for selector in [c"act:", c"pan:", c"tick:", c"changed:"] {
+                if !native.method(cls, selector, Events.event(), c"v@:@") { return native.nil() }
+            }
+            if native.phone() && !native.method(cls, c"layoutSubviews", Events.layout(), c"v@:") { return native.nil() }
+        }
+        native.Apple.register(cls)
+    }
+    let root = native.Apple.auto(native.Apple.rect(native.get(cls, c"alloc"), native.Apple.sel(c"initWithFrame:"), r))
+    let db = native.make(c"NSMutableDictionary")
+    native.Apple.associate(root, native.Apple.sel(c"inkStore"), db, 1)
+    seed(db)
+    let choice = mode()
+    save(db, "tone", if choice == "dark" { 2.0 } else if choice == "light" { 1.0 } else { 0.0 })
+    let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), c"environment")
+    let pace = value(env, "INKLING_PAGE_PACE")
+    save(db, "pace", if pace > 0.0 { pace } else { 1.0 })
+    if !native.phone() {
+        native.set(root, c"setWantsLayer:", native.num(1))
+        save(db, "page", 1.0)
+        native.set(root, c"setPostsFrameChangedNotifications:", native.num(1))
+        native.observe(root, c"changed:", "NSViewFrameDidChangeNotification", root)
+    }
+    refresh(root, true)
+    if native.phone() {
+        let gesture = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIPanGestureRecognizer"), c"alloc"), native.Apple.sel(c"initWithTarget:action:"), root, native.Apple.sel(c"pan:")))
+        native.set(node(db, "detail"), c"addGestureRecognizer:", gesture)
+        native.observe(root, c"changed:", "UIContentSizeCategoryDidChangeNotification", native.nil())
+    }
+    root
+}
+pub fn main() -> u8 {
+    provide { native.Apple, native.Graphics, Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        native.register_fonts()
+        if native.snapshots() { return snapshots() }
+        if native.get(native.bundle(), c"bundleIdentifier") == native.nil() { return 2 }
+        desktop()
+        0
+    }
+}
