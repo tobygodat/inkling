@@ -13,6 +13,10 @@ fn in_stack(d: Dom, stack: Vec<u64>, tags: str, stop: str) -> u64 {
     while j > 0 {
         j -= 1
         let t = d.nodes[stack[j]].tag.clone()
+        if !d.nodes[stack[j]].ns.is_empty() {
+            if one(t,stop) && integration(d.nodes[stack[j]]) { break }
+            continue
+        }
         if one(t,tags) { return j }
         if one(t,stop) { break }
     }
@@ -42,7 +46,7 @@ fn close_tag(mut d: Dom, mut stack: Vec<u64>, mut active: Vec<u64>, t: str, mut 
     if formatting(t) { adopt(mut d,mut stack,mut active,t,mut budget)?; return }
     let headings = "h1 h2 h3 h4 h5 h6"
     let tags = if one(t,headings) { headings.clone() } else { t.clone() }
-    let j = in_stack(d,stack,tags,if t == "table" { "template" } else if t == "p" { "table template td th button marquee object applet mi mo mn ms mtext foreignObject desc title" } else if t == "li" { "ol ul table template" } else { "table template" })
+    let j = in_stack(d,stack,tags,if t == "table" { "template" } else if t == "p" { "table template td th button marquee object applet mi mo mn ms mtext foreignObject desc title" } else if t == "li" { "ol ul table template" } else if block(t) || t == "button" { "applet caption table td th marquee object select template mi mo mn ms mtext annotation-xml foreignObject desc title" } else { "table template" })
     if j == 0 {
         if t == "p" {
             let table = in_stack(d,stack,"table","template")
@@ -88,10 +92,17 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
     if !context.is_empty() {
         implied(mut d,mut stack,"html")?
         mode = if context == "html" { 0 } else { 3 }
-        if one(context,"title style script textarea xmp iframe noembed noframes plaintext") { raw = context.clone() }
+        if one(context,"title style script textarea xmp iframe noembed noframes plaintext") {
+            let plain = s[i..].clone().replace("\0","�")
+            if !plain.is_empty() {
+                let data = if one(context,"title textarea") { decode(plain,false) } else { move plain }
+                let _ = add(mut d,top(stack),Node { tag: "#text", data: move data },0)?
+            }
+            return move d
+        }
     }
-    let frames_ok = context.is_empty()
-    let frames = false
+    let frames_ok = context.is_empty() || context == "html"
+    let frames = context == "frameset"
     let after_body: u64 = 0
     let late_head = false
     let quirks = true
@@ -107,7 +118,7 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
         newline = false
         if n.tag == "#skip" { continue }
         if n.tag == "#comment" {
-            let parent = if after_body == 2 { 0 } else if after_body == 1 && !stack.is_empty() { stack[0] } else { current }
+            let parent = if after_body == 2 && context.is_empty() { 0 } else if after_body != 0 && !stack.is_empty() { stack[0] } else { current }
             let _ = add(mut d,parent,move n,0)?
             continue
         }
@@ -197,7 +208,7 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
             after_body = if n.tag == "/body" { 1 } else { 2 }
             continue
         }
-        if n.tag != "#text" || !n.data.trim().is_empty() { after_body = 0 }
+        if !frames && (n.tag != "#text" || !n.data.trim().is_empty()) { after_body = 0 }
         if n.tag == "frameset" && !frames {
             if !frames_ok || stack.len() < 2 { continue }
             detach(mut d,stack[1])
@@ -231,8 +242,25 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
             }
             if n.tag == "#skip" { continue }
         }
-        if d.nodes[top(stack)].tag == "colgroup" && !one(n.tag,"col template /template /colgroup /col") {
-            if n.tag != "#text" || !n.data.trim().is_empty() { let _ = stack.pop() ?? 0 }
+        if (d.nodes[top(stack)].tag == "colgroup" || context == "colgroup" && stack.len() == 1) && !one(n.tag,"col template /template /colgroup /col") {
+            if n.tag == "#text" {
+                let a: u64 = 0
+                while a < n.data.len() && space(n.data.byte(a)) { a += 1 }
+                if a > 0 {
+                    let _ = add(mut d,top(stack),Node { tag: "#text", data: n.data[..a].clone() },0)?
+                    n.data = n.data[a..].clone()
+                }
+                if n.data.is_empty() { continue }
+            }
+            if stack.len() == 1 { continue }
+            let _ = stack.pop() ?? 0
+        }
+        if n.tag == "#text" && one(d.nodes[top(stack)].tag,"table tbody thead tfoot tr") {
+            let white = for c in n.data.chars() { if c >= 128 || !space(c.to_u8()) { break false } } else { true }
+            if white {
+                let _ = add(mut d,top(stack),move n,0)?
+                continue
+            }
         }
         if n.tag == "/form" && modes.is_empty() && !foreign {
             let prior = form
@@ -268,7 +296,7 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
                         let _ = stack.pop() ?? 0
                     }
                 } else if one(n.tag,"option optgroup") && d.nodes[top(stack)].tag == "option" { let _ = stack.pop() ?? 0 }
-                if n.tag == "select" && context == "select" { continue }
+                if one(n.tag,"select input") && context == "select" { continue }
             }
             if n.tag == "form" {
                 if form != 0 && modes.is_empty() { continue }
@@ -279,7 +307,8 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
             }
             if n.tag == "template" { modes.push(.Initial) }
             if !context.is_empty() && in_stack(d,stack,"table","template") == 0 {
-                if one(context,"tbody thead tfoot tr") && one(n.tag,"caption col colgroup tbody thead tfoot table") { continue }
+                if one(context,"tbody thead tfoot") && n.tag == "tr" { cut(mut stack,1) }
+                if one(context,"tbody thead tfoot tr") && in_stack(d,stack,"td th","") == 0 && one(n.tag,"caption col colgroup tbody thead tfoot table") { continue }
                 if context == "tr" && n.tag == "tr" { continue }
                 if context == "table" && n.tag == "table" { continue }
                 if context == "table" && one(n.tag,"caption colgroup tbody tfoot thead") { cut(mut stack,1) }
