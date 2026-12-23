@@ -8,6 +8,7 @@ case "${1:-}" in
   device) sdk=iphoneos; target=ios-arm64; triple=arm64-apple-ios26.0 ;;
   *) echo 'usage: build.sh mac|sim|device' >&2; exit 2 ;;
 esac
+[[ $(uname) != Linux ]] || . ./linux.sh
 out="$PWD/out/$1"
 app="$out/Inkling.app"
 base="$app"

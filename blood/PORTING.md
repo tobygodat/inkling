@@ -76,6 +76,10 @@ Security. Never use Blood's `pkg/tls`, `pkg/http` client or `std.crypto` for the
 - `@export("main")` is reserved. The iPhone's `main` is one line of C that calls `ink_main`.
 - iPhone: `blood build PKG --emit staticlib --target ios-arm64` (or `ios-sim-arm64`), then link with
   `xcrun clang`. `build.sh sim|device` does this.
+- Linux builds the same three bundles, unsigned: `build.sh` sources `linux.sh`, which uses the Darwin
+  SDK from omarchy-apple-dev, `llvm-libtool-darwin` and `bwrap`. If `swift sdk list` shows nothing, an
+  empty `~/.swiftpm` is hiding `~/.config/swiftpm`. Run `blood pkg fetch` once in a new checkout.
+  Tests that call Apple frameworks (`native`, `pdftext`), and running the app, still need a Mac.
 - WebAssembly needs `BLOOD_WASM_LD` set to
   `~/.rustup/toolchains/1.99.1-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/wasm-ld`,
   target `wasm32-unknown-unknown`, `--emit cdylib`.
