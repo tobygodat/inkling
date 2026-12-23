@@ -305,18 +305,54 @@ test "webp images, ruby rt skipping, cover page fallback, and doc-noteref role w
         assert p.chapters[0].text.contains("[^1]: A note.")
         assert p.chapters[0].text.contains("![Photo](images/x/1.webp)")
 
-        // Path traversal ("..") is rejected both directly and in archive entries.
+        // A path that climbs out is never read.
         assert !books.epub.is_safe_archive_path("OEBPS/../secret.txt")
-        let bad = zip.Archive.new()
-        bad.put("OEBPS/../secret.txt", std.bytes.of_str("nope").view_of(), zip.Method.Stored)?
-        let bad_bytes = bad.to_bytes()
-        let climbed = try {
-            let _ = books.epub.parse(bad_bytes.view_of(), "")?
-            false
-        } catch {
-            books.epub.EpubError { message } => message.contains("climbs out")
+    }
+}
+
+priv fn small_epub(extra: [str]) -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    a.put("META-INF/container.xml", std.bytes.of_str(r#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#).view_of(), zip.Method.Stored)?
+    a.put("c.opf", std.bytes.of_str(r#"<package><manifest><item id="a" href="a.xhtml"/><item id="b" href="b.xhtml"/></manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>"#).view_of(), zip.Method.Stored)?
+    a.put("a.xhtml", std.bytes.of_str("<html><body><p>Kept.</p></body></html>").view_of(), zip.Method.Deflated)?
+    for name in extra { a.put(name, std.bytes.of_str("x").view_of(), zip.Method.Stored)? }
+    a.to_bytes()
+}
+
+priv fn chapter_texts(epub: Vec<u8>) -> str needs { std.sys.Random } {
+    try {
+        let p = books.epub.parse(epub.view_of(), "")?
+        let out = std.text.Builder.new()
+        for c in p.chapters { out.push_str(c.text) }
+        out.finish()
+    } catch {
+        books.epub.EpubError { message } => "refused: $message"
+    }
+}
+
+test "an odd or unusable entry costs only itself, not the book" {
+    provide { std.sys.Random.Fixed } {
+        let plain = small_epub([])?
+        // Bytes before and after the archive, as some shops and mail programs leave.
+        let wrapped = std.bytes.of_str("junk before")
+        for b in plain { wrapped.push(b) }
+        for b in std.bytes.of_str("\r\n\0\0") { wrapped.push(b) }
+        assert chapter_texts(wrapped) == "Kept.\n"
+
+        // Entries nothing reads: a climbing path, an unknown method and a name that isn't UTF-8.
+        let unused = small_epub(["../secret.txt", "fontXX.otf"])?
+        let i: u64 = 0
+        while i + 6 < unused.len() {
+            if unused[i] == 'f' && unused[i + 1] == 'o' && unused[i + 2] == 'n' && unused[i + 3] == 't' && unused[i + 4] == 'X' {
+                unused[i + 4] = 0xE9u8
+            }
+            i += 1
         }
-        assert climbed
+        // The last central record is the font's; method 12 is bzip2.
+        let last: u64 = unused.len() - 22 - 46 - 10
+        assert unused[last] == 'P' && unused[last + 2] == 1u8
+        unused[last + 10] = 12u8
+        assert chapter_texts(unused) == "Kept.\n"
     }
 }
 
@@ -351,7 +387,7 @@ test "a link back classed as a marker leaves the prose it points at" {
     }
 }
 
-test "rejects unix symlink entries and oversized pixel-bomb images" {
+test "a symbolic link is not read and pixel bombs are not pictures" {
     provide { std.sys.Random.Fixed } {
         // 1. UNIX symlink entry (S_IFLNK = 0o120000 in upper 16 bits of external_attrs).
         let a = zip.Archive.new()
@@ -371,13 +407,7 @@ test "rejects unix symlink entries and oversized pixel-bomb images" {
             external_attrs: 0xA1FF_0000u32,
         })?
         let sym_bytes = a.to_bytes()
-        let rejected = try {
-            let _ = books.epub.parse(sym_bytes.view_of(), "")?
-            false
-        } catch {
-            books.epub.EpubError { message } => message.contains("symbolic link")
-        }
-        assert rejected
+        assert chapter_texts(sym_bytes) == "refused: it has no readable text"
 
         // 2. Pixel bombs declaring 100,000 x 100,000 (PNG/WebP) or 65,535 x 65,535 (GIF/JPEG).
         let png_bomb: [u8; 24] = [
@@ -392,7 +422,7 @@ test "rejects unix symlink entries and oversized pixel-bomb images" {
             0x89u8, 'P', 'N', 'G', 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
             0u8, 0u8, 0u8, 13u8, 'I', 'H', 'D', 'R',
             0u8, 0u8, 0u8, 64u8,
-            0u8, 0u8, 0u8, 64u8,
+            0u8, 0u8, 78u8, 32u8, // 20,000 tall, as a long scanned strip is
         ]
         assert books.epub.image_extension(png_ok) == .Some("png")
 

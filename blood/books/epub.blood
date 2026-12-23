@@ -8,13 +8,12 @@ namespace books.epub
 priv const MAX_ENTRIES: u64 = 16_384
 priv const MAX_ARCHIVE_BYTES: u64 = 268_435_456
 priv const MAX_ENTRY_BYTES: u64 = 67_108_864
-priv const MAX_TOTAL_UNCOMPRESSED: u64 = 134_217_728
+priv const MAX_TOTAL_TEXT: u64 = 134_217_728
+priv const MAX_TOTAL_DECODED: u64 = 1_073_741_824
 priv const MAX_STACK_DEPTH: u64 = 512
 priv const MAX_EVENTS: u64 = 2_000_000
-priv const MAX_IMAGE_DIM: u64 = 16_384
+/// A bigger picture takes over 400 MB to draw, so it is left out.
 priv const MAX_IMAGE_PIXELS: u64 = 100_000_000
-priv const ZIP_RATIO_MAX: u64 = 1_032
-priv const ZIP_MAX_U32: u64 = 4_294_967_295
 priv const XML_CHUNK_BYTES: u64 = 65_536
 
 @derive(Eq, Show)
@@ -46,7 +45,7 @@ pub struct Cover {
 }
 
 priv fn valid_image_dims(w: u64, h: u64) -> bool {
-    w > 0 && h > 0 && w <= MAX_IMAGE_DIM && h <= MAX_IMAGE_DIM && w * h <= MAX_IMAGE_PIXELS
+    w > 0 && h > 0 && w <= MAX_IMAGE_PIXELS / h
 }
 
 priv fn jpeg_dims_ok(bytes: [u8]) -> bool {
@@ -396,34 +395,30 @@ priv fn decode_text(bytes: [u8]) -> str {
 }
 
 // --- Zero-copy bounded ZIP index over input bytes ---
+//
+// Only an archive whose index can't be found is refused. A single odd entry (an unknown method, a
+// damaged header, a symbolic link) is unreadable on its own, so it can't cost the reader the book.
+// Paths are lookup keys and never reach the disk.
 
 priv const SIG_LOCAL: u32 = 0x0403_4b50u32
 priv const SIG_CENTRAL: u32 = 0x0201_4b50u32
 priv const SIG_EOCD: u32 = 0x0605_4b50u32
 priv const SIG_ZIP64_EOCD: u32 = 0x0606_4b50u32
 priv const SIG_ZIP64_LOCATOR: u32 = 0x0706_4b50u32
-
-priv const FLAG_ENCRYPTED: u16 = 0x0001u16
-priv const FLAG_OPTIONS: u16 = 0x0006u16
-priv const FLAG_DESCRIPTOR: u16 = 0x0008u16
-priv const FLAG_STRONG: u16 = 0x0040u16
-priv const FLAG_UTF8: u16 = 0x0800u16
-priv const FLAG_CENTRAL_ENCRYPTED: u16 = 0x2000u16
-priv const SUPPORTED_FLAGS: u16 = FLAG_OPTIONS | FLAG_DESCRIPTOR | FLAG_UTF8
+/// Encrypted, strongly encrypted, or with a masked index.
+priv const FLAGS_ENCRYPTED: u16 = 0x2041u16
+/// How far from the end of the file the index's end record may be: a full comment, then padding.
+priv const EOCD_WINDOW: u64 = 1_048_576
 
 @derive(Copy)
-priv struct ZipSpan {
-    start: u64
-    end: u64
-}
-
 priv struct ZipEntry {
-    path: str
+    usable: bool
     method: u16
     crc32: u32
     compressed_size: u64
     uncompressed_size: u64
-    data_start: u64
+    /// Where its local header starts in the file.
+    local: u64
 }
 
 priv struct EpubZip {
@@ -431,93 +426,78 @@ priv struct EpubZip {
     by_exact: std.SecureMap<str, u64>
     by_lower: std.SecureMap<str, u64>
     counted: Vec<bool>
-    total_read: u64
-    cumulative_decoded: u64
+    /// The text of every file read as text, counted once each.
+    total_text: u64
+    /// Every byte decoded, counted each time.
+    total_decoded: u64
+    /// A file the book needs went past a limit.
+    too_big: bool
 }
 
-priv fn ratio_impossible(plain: u64, compressed: u64) -> bool {
-    plain > 0 && (compressed == 0 || (plain - 1) / ZIP_RATIO_MAX >= compressed)
+priv fn not_a_zip() -> EpubError {
+    EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
 }
 
-priv fn parse_zip64_extra(extra: [u8], mut plain: u64, mut comp: u64, mut off: u64, mut disk: u64) fails { EpubError } {
+/// Where an archive's index starts, its entry count, and how many bytes come before the archive.
+@derive(Copy)
+priv struct ZipIndex {
+    start: u64
+    count: u64
+    shift: u64
+}
+
+priv fn is_index(bytes: [u8], at: u64, count: u64) -> bool {
+    count == 0 || (at + 46 <= bytes.len && std.bytes.load_u32_le(bytes, at) == SIG_CENTRAL)
+}
+
+/// Reads the end record at `ep`, if it is one that points to an index.
+priv fn index_at(bytes: [u8], ep: u64) -> Option<ZipIndex> {
+    let comment = std.bytes.load_u16_le(bytes, ep + 20).to_u64()
+    if comment > bytes.len - ep - 22 { return .None }
+    let count = std.bytes.load_u16_le(bytes, ep + 10).to_u64()
+    let size = std.bytes.load_u32_le(bytes, ep + 12).to_u64()
+    let start = std.bytes.load_u32_le(bytes, ep + 16).to_u64()
+    if ep >= 76 && std.bytes.load_u32_le(bytes, ep - 20) == SIG_ZIP64_LOCATOR {
+        let at = std.bytes.load_u64_le(bytes, ep - 12)
+        if at > ep - 76 || std.bytes.load_u32_le(bytes, at) != SIG_ZIP64_EOCD { return .None }
+        let count64 = std.bytes.load_u64_le(bytes, at + 32)
+        let start64 = std.bytes.load_u64_le(bytes, at + 48)
+        if start64 > at || !is_index(bytes, start64, count64) { return .None }
+        return .Some(ZipIndex { start: start64, count: count64, shift: 0 })
+    }
+    if size > ep || start > ep - size { return .None }
+    // Bytes put before the archive move the index, and every entry, by as much.
+    if is_index(bytes, ep - size, count) {
+        return .Some(ZipIndex { start: ep - size, count, shift: ep - size - start })
+    }
+    if is_index(bytes, start, count) { return .Some(ZipIndex { start, count, shift: 0 }) }
+    .None
+}
+
+/// The sizes and offset a ZIP64 extra field holds, for the values that don't fit the plain record.
+priv fn zip64_sizes(extra: [u8], plain: u64, comp: u64, local: u64) -> Option<(u64, u64, u64)> {
+    let full: u64 = 4_294_967_295
     let p: u64 = 0
-    let n = extra.len
-    while p + 4 <= n {
+    while p + 4 <= extra.len {
         let tag = std.bytes.load_u16_le(extra, p)
-        let sz = std.bytes.load_u16_le(extra, p + 2).to_u64()
+        let size = std.bytes.load_u16_le(extra, p + 2).to_u64()
         p += 4
-        if sz > n - p { fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" } }
+        if size > extra.len - p { return .None }
         if tag == 1u16 {
-            let q = p
-            let end = p + sz
-            if plain == ZIP_MAX_U32 {
-                if q + 8 > end { fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" } }
-                plain = std.bytes.load_u64_le(extra, q)
-                q += 8
+            let end = p + size
+            let sizes = [plain, comp, local]
+            for i in 0..3u64 {
+                if sizes[i] == full {
+                    if p + 8 > end { return .None }
+                    sizes[i] = std.bytes.load_u64_le(extra, p)
+                    p += 8
+                }
             }
-            if comp == ZIP_MAX_U32 {
-                if q + 8 > end { fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" } }
-                comp = std.bytes.load_u64_le(extra, q)
-                q += 8
-            }
-            if off == ZIP_MAX_U32 {
-                if q + 8 > end { fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" } }
-                off = std.bytes.load_u64_le(extra, q)
-                q += 8
-            }
-            if disk == 65_535u64 {
-                if q + 4 > end { fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" } }
-                disk = std.bytes.load_u32_le(extra, q).to_u64()
-                q += 4
-            }
-            return
+            return .Some((sizes[0], sizes[1], sizes[2]))
         }
-        p += sz
+        p += size
     }
-    fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-}
-
-priv fn sort_spans_by_start(mut spans: Vec<ZipSpan>) {
-    let n = spans.len()
-    if n < 2 { return }
-    // Heap sort in place (O(N log N) worst-case, zero extra allocation).
-    let start = n / 2
-    while start > 0 {
-        start -= 1
-        let root = start
-        loop {
-            let child = root * 2 + 1
-            if child >= n { break }
-            let swap_i = root
-            if spans[swap_i].start < spans[child].start { swap_i = child }
-            if child + 1 < n && spans[swap_i].start < spans[child + 1].start { swap_i = child + 1 }
-            if swap_i == root { break }
-            let tmp = spans[root]
-            spans[root] = spans[swap_i]
-            spans[swap_i] = tmp
-            root = swap_i
-        }
-    }
-    let end = n
-    while end > 1 {
-        end -= 1
-        let tmp = spans[end]
-        spans[end] = spans[0]
-        spans[0] = tmp
-        let root: u64 = 0
-        loop {
-            let child = root * 2 + 1
-            if child >= end { break }
-            let swap_i = root
-            if spans[swap_i].start < spans[child].start { swap_i = child }
-            if child + 1 < end && spans[swap_i].start < spans[child + 1].start { swap_i = child + 1 }
-            if swap_i == root { break }
-            let t2 = spans[root]
-            spans[root] = spans[swap_i]
-            spans[swap_i] = t2
-            root = swap_i
-        }
-    }
+    .None
 }
 
 priv fn EpubZip.open(bytes: [u8]) -> EpubZip needs { std.sys.Random } fails { EpubError } {
@@ -525,212 +505,70 @@ priv fn EpubZip.open(bytes: [u8]) -> EpubZip needs { std.sys.Random } fails { Ep
     if n > MAX_ARCHIVE_BYTES {
         fail EpubError { message: "it exceeds the maximum supported EPUB size" }
     }
-    if n < 22 {
-        fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-    }
-    let min_eocd = if n > 65_557 { n - 65_557 } else { 0u64 }
-    let eocd_pos: Option<u64> = .None
-    let pos = n - 22
+    if n < 22 { fail not_a_zip() }
+    let index: Option<ZipIndex> = .None
+    let ep = n - 22
+    let lowest = if ep > EOCD_WINDOW { ep - EOCD_WINDOW } else { 0u64 }
     loop {
-        if std.bytes.load_u32_le(bytes, pos) == SIG_EOCD {
-            let comment_len = std.bytes.load_u16_le(bytes, pos + 20).to_u64()
-            if pos + 22 + comment_len == n {
-                eocd_pos = .Some(pos)
-                break
-            }
+        if std.bytes.load_u32_le(bytes, ep) == SIG_EOCD {
+            index = index_at(bytes, ep)
+            if index is .Some(_) { break }
         }
-        if pos == min_eocd { break }
-        pos -= 1
+        if ep == lowest { break }
+        ep -= 1
     }
-    let .Some(ep) = eocd_pos else {
-        fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-    }
-    let disk = std.bytes.load_u16_le(bytes, ep + 4).to_u64()
-    let cd_disk = std.bytes.load_u16_le(bytes, ep + 6).to_u64()
-    let disk_entries = std.bytes.load_u16_le(bytes, ep + 8).to_u64()
-    let total_entries = std.bytes.load_u16_le(bytes, ep + 10).to_u64()
-    let cd_size = std.bytes.load_u32_le(bytes, ep + 12).to_u64()
-    let cd_off = std.bytes.load_u32_le(bytes, ep + 16).to_u64()
-
-    let need_z64 = disk == 65_535u64 || cd_disk == 65_535u64
-        || disk_entries == 65_535u64 || total_entries == 65_535u64
-        || cd_size == ZIP_MAX_U32 || cd_off == ZIP_MAX_U32
-    if need_z64 {
-        if ep < 20 || std.bytes.load_u32_le(bytes, ep - 20) != SIG_ZIP64_LOCATOR {
-            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-        }
-        let loc_disk = std.bytes.load_u32_le(bytes, ep - 16).to_u64()
-        let z64_off = std.bytes.load_u64_le(bytes, ep - 12)
-        let z64_disks = std.bytes.load_u32_le(bytes, ep - 4).to_u64()
-        if loc_disk != 0 || z64_disks > 1 || z64_off > ep - 20 || ep - 20 - z64_off < 56 {
-            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-        }
-        if std.bytes.load_u32_le(bytes, z64_off) != SIG_ZIP64_EOCD {
-            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-        }
-        disk = std.bytes.load_u32_le(bytes, z64_off + 16).to_u64()
-        cd_disk = std.bytes.load_u32_le(bytes, z64_off + 20).to_u64()
-        disk_entries = std.bytes.load_u64_le(bytes, z64_off + 24)
-        total_entries = std.bytes.load_u64_le(bytes, z64_off + 32)
-        cd_size = std.bytes.load_u64_le(bytes, z64_off + 40)
-        cd_off = std.bytes.load_u64_le(bytes, z64_off + 48)
-    }
-    if disk != 0 || cd_disk != 0 || disk_entries != total_entries {
-        fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-    }
-    if total_entries > MAX_ENTRIES {
+    let .Some(found) = index else { fail not_a_zip() }
+    if found.count > MAX_ENTRIES {
         fail EpubError { message: "it exceeds the maximum supported EPUB size" }
     }
-    if cd_off > ep || cd_size > ep - cd_off {
-        fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-    }
-    let cd_end = cd_off + cd_size
-    let entries: Vec<ZipEntry> = Vec.with_capacity<ZipEntry>(total_entries)
-    let counted: Vec<bool> = Vec.with_capacity<bool>(total_entries)
-    let spans: Vec<ZipSpan> = Vec.with_capacity<ZipSpan>(total_entries)
+    let entries: Vec<ZipEntry> = Vec.with_capacity<ZipEntry>(found.count)
+    let counted: Vec<bool> = Vec.with_capacity<bool>(found.count)
     let by_exact = new_smap<u64>()?
     let by_lower = new_smap<u64>()?
-
-    let p = cd_off
-    let total_plain: u64 = 0
-    let prev_end: u64 = 0
-    let in_order = true
+    let p = found.start
     let idx: u64 = 0
-    while idx < total_entries {
-        if cd_end - p < 46 || std.bytes.load_u32_le(bytes, p) != SIG_CENTRAL {
-            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-        }
-        let ver_made_by = std.bytes.load_u16_le(bytes, p + 4)
+    while idx < found.count {
+        if p + 46 > n || std.bytes.load_u32_le(bytes, p) != SIG_CENTRAL { fail not_a_zip() }
         let flags = std.bytes.load_u16_le(bytes, p + 8)
         let method = std.bytes.load_u16_le(bytes, p + 10)
-        let crc32 = std.bytes.load_u32_le(bytes, p + 16)
         let comp = std.bytes.load_u32_le(bytes, p + 20).to_u64()
         let plain = std.bytes.load_u32_le(bytes, p + 24).to_u64()
         let name_len = std.bytes.load_u16_le(bytes, p + 28).to_u64()
         let extra_len = std.bytes.load_u16_le(bytes, p + 30).to_u64()
         let comment_len = std.bytes.load_u16_le(bytes, p + 32).to_u64()
-        let entry_disk = std.bytes.load_u16_le(bytes, p + 34).to_u64()
-        let ext_attrs = std.bytes.load_u32_le(bytes, p + 38)
-        let local_off = std.bytes.load_u32_le(bytes, p + 42).to_u64()
-
-        let tail = name_len + extra_len + comment_len
-        if tail > cd_end - (p + 46) {
-            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-        }
-        if (flags & (FLAG_ENCRYPTED | FLAG_STRONG | FLAG_CENTRAL_ENCRYPTED)) != 0u16
-            || (flags & (0xFFFFu16 ^ SUPPORTED_FLAGS)) != 0u16
-            || (method != 0u16 && method != 8u16)
-        {
-            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-        }
-        // Reject UNIX symbolic links (`S_IFLNK = 0o120000 = 0xA000` in upper 16 bits of external_attrs).
-        let made_by_os = ver_made_by >> 8u16
-        let unix_mode = (ext_attrs >> 16u32) & 0xF000u32
-        if (made_by_os == 3u16 || (ext_attrs >> 16u32) != 0u32) && unix_mode == 0xA000u32 {
-            fail EpubError { message: "it contains a symbolic link" }
-        }
-        if name_len == 0 {
-            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-        }
+        let unix_kind = (std.bytes.load_u32_le(bytes, p + 38) >> 16u32) & 0xF000u32
+        let local = std.bytes.load_u32_le(bytes, p + 42).to_u64()
         let name_start = p + 46
-        let name_bytes = bytes[name_start..name_start + name_len]
-        let path = try {
-            std.text.from_utf8_slice(name_bytes)?
-        } catch {
-            std.Malformed { .. } => fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-        }
-        if !is_safe_archive_path(path) {
-            fail EpubError { message: "it contains a path that climbs out of the archive" }
-        }
-        if by_exact.contains_str(path) {
-            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-        }
+        if name_len + extra_len + comment_len > n - name_start { fail not_a_zip() }
         let extra_start = name_start + name_len
-        let extra_bytes = bytes[extra_start..extra_start + extra_len]
-        if plain == ZIP_MAX_U32 || comp == ZIP_MAX_U32 || local_off == ZIP_MAX_U32 || entry_disk == 65_535u64 {
-            parse_zip64_extra(extra_bytes, mut plain, mut comp, mut local_off, mut entry_disk)?
+        // A symbolic link's bytes are a path, not a chapter.
+        let usable = (flags & FLAGS_ENCRYPTED) == 0u16 && (method == 0u16 || method == 8u16) && unix_kind != 0xA000u32
+        if zip64_sizes(bytes[extra_start..extra_start + extra_len], plain, comp, local) is .Some((plain64, comp64, local64)) {
+            plain = plain64
+            comp = comp64
+            local = local64
         }
-        if entry_disk != 0 {
-            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+        if local > n - found.shift {
+            usable = false
+            local = 0
         }
-        if plain > MAX_ENTRY_BYTES || plain > MAX_TOTAL_UNCOMPRESSED - total_plain {
-            fail EpubError { message: "it exceeds the maximum supported EPUB size" }
-        }
-        total_plain += plain
-        if method == 8u16 && ratio_impossible(plain, comp) {
-            fail EpubError { message: "it exceeds the maximum supported EPUB size" }
-        }
-        // Validate local header without copying compressed bytes.
-        if local_off > cd_off || cd_off - local_off < 30 || std.bytes.load_u32_le(bytes, local_off) != SIG_LOCAL {
-            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-        }
-        let l_flags = std.bytes.load_u16_le(bytes, local_off + 6)
-        let l_method = std.bytes.load_u16_le(bytes, local_off + 8)
-        let l_crc = std.bytes.load_u32_le(bytes, local_off + 14)
-        let l_comp = std.bytes.load_u32_le(bytes, local_off + 18).to_u64()
-        let l_plain = std.bytes.load_u32_le(bytes, local_off + 22).to_u64()
-        let l_nlen = std.bytes.load_u16_le(bytes, local_off + 26).to_u64()
-        let l_elen = std.bytes.load_u16_le(bytes, local_off + 28).to_u64()
-        if l_method != method || (l_flags & FLAG_DESCRIPTOR) != (flags & FLAG_DESCRIPTOR) || l_nlen != name_len {
-            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-        }
-        if 30 + l_nlen + l_elen > cd_off - local_off {
-            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-        }
-        let l_name_start = local_off + 30
-        if !std.bytes.eq(bytes[l_name_start..l_name_start + l_nlen], name_bytes) {
-            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-        }
-        if (flags & FLAG_DESCRIPTOR) == 0u16 {
-            if l_crc != crc32 {
-                fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-            }
-            if l_comp != ZIP_MAX_U32 && l_comp != comp {
-                fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-            }
-            if l_plain != ZIP_MAX_U32 && l_plain != plain {
-                fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-            }
-        }
-        let data_start = l_name_start + l_nlen + l_elen
-        if comp > cd_off - data_start {
-            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-        }
-        let data_end = data_start + comp
-        if local_off < prev_end { in_order = false }
-        prev_end = data_end
-        spans.push(ZipSpan { start: local_off, end: data_end })
-        let lower_path = std.text.ascii_lower_str(path)
-        by_exact.insert(path.clone(), idx)
-        if !by_lower.contains_str(lower_path) {
-            by_lower.insert(move lower_path, idx)
-        }
+        let path = std.text.from_utf8_lossy(bytes[name_start..extra_start])
+        let lower = std.text.ascii_lower_str(path)
+        if !by_lower.contains_str(lower) { by_lower.insert(move lower, idx) }
+        by_exact.insert(move path, idx)
         entries.push(ZipEntry {
-            path,
+            usable,
             method,
-            crc32,
+            crc32: std.bytes.load_u32_le(bytes, p + 16),
             compressed_size: comp,
             uncompressed_size: plain,
-            data_start,
+            local: local + found.shift,
         })
         counted.push(false)
         p = extra_start + extra_len + comment_len
         idx += 1
     }
-    if p != cd_end {
-        fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-    }
-    if !in_order {
-        sort_spans_by_start(mut spans)
-        let s_i: u64 = 1
-        while s_i < spans.len() {
-            if spans[s_i].start < spans[s_i - 1].end {
-                fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
-            }
-            s_i += 1
-        }
-    }
-    EpubZip { entries, by_exact, by_lower, counted, total_read: 0, cumulative_decoded: 0 }
+    EpubZip { entries, by_exact, by_lower, counted, total_text: 0, total_decoded: 0, too_big: false }
 }
 
 priv fn EpubZip.find_index(z: EpubZip, path: str) -> Option<u64> {
@@ -751,28 +589,26 @@ priv fn EpubZip.with_entry_bytes<T>(
 ) -> Option<T> {
     let .Some(idx) = z.find_index(path) else { return .None }
     let e = z.entries[idx]
+    let n = archive_bytes.len
+    if !e.usable || e.local > n || n - e.local < 30 { return .None }
+    if std.bytes.load_u32_le(archive_bytes, e.local) != SIG_LOCAL { return .None }
+    let start = e.local + 30 + std.bytes.load_u16_le(archive_bytes, e.local + 26).to_u64()
+        + std.bytes.load_u16_le(archive_bytes, e.local + 28).to_u64()
+    if start > n || e.compressed_size > n - start { return .None }
+    let raw = archive_bytes[start..start + e.compressed_size]
     let plain = e.uncompressed_size
-    if !z.counted[idx] {
-        if plain > MAX_TOTAL_UNCOMPRESSED || z.total_read > MAX_TOTAL_UNCOMPRESSED - plain {
-            return .None
-        }
-    }
-    let max_cum = MAX_TOTAL_UNCOMPRESSED * 4
-    if plain > max_cum || z.cumulative_decoded > max_cum - plain {
+    if e.method == 0u16 && raw.len != plain { return .None }
+    if plain > MAX_TOTAL_DECODED - z.total_decoded {
+        z.too_big = true
         return .None
     }
-    let raw = archive_bytes[e.data_start..e.data_start + e.compressed_size]
     if e.method == 0u16 {
-        if raw.len != plain || std.hash.crc32(raw) != e.crc32 {
-            return .None
-        }
-        if !z.counted[idx] {
-            z.counted[idx] = true
-            z.total_read += plain
-        }
-        z.cumulative_decoded += plain
+        z.total_decoded += plain
+        if std.hash.crc32(raw) != e.crc32 { return .None }
         return f(raw)
     }
+    if plain > MAX_ENTRY_BYTES { return .None }
+    z.total_decoded += plain
     let inflated = try {
         std.compress.deflate.inflate_consumed(
             raw,
@@ -784,18 +620,9 @@ priv fn EpubZip.with_entry_bytes<T>(
             | std.compress.deflate.Error.Malformed | std.compress.deflate.Error.ChecksumMismatch
             | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => return .None
     }
-    if inflated.consumed != raw.len || inflated.bytes.len() != plain {
-        return .None
-    }
-    if std.hash.crc32(inflated.bytes.view_of()) != e.crc32 {
-        return .None
-    }
-    if !z.counted[idx] {
-        z.counted[idx] = true
-        z.total_read += plain
-    }
-    z.cumulative_decoded += plain
-    f(inflated.bytes.view_of())
+    let out = inflated.bytes.view_of()
+    if out.len != plain || std.hash.crc32(out) != e.crc32 { return .None }
+    f(out)
 }
 
 priv fn EpubZip.read_bytes(mut z: EpubZip, archive_bytes: [u8], path: str) -> Option<Vec<u8>> {
@@ -806,10 +633,26 @@ priv fn EpubZip.read_bytes(mut z: EpubZip, archive_bytes: [u8], path: str) -> Op
     })
 }
 
+/// A file the book needs, as text. Past a limit it sets `too_big`, so the book is refused
+/// rather than opened with chapters missing.
 priv fn EpubZip.read_text(mut z: EpubZip, archive_bytes: [u8], path: str) -> Option<str> {
-    z.with_entry_bytes<str>(archive_bytes, path, |slice: [u8]| -> Option<str> {
-        .Some(decode_text(slice))
-    })
+    let .Some(idx) = z.find_index(path) else { return .None }
+    let plain = z.entries[idx].uncompressed_size
+    if z.entries[idx].usable && (plain > MAX_ENTRY_BYTES || (!z.counted[idx] && plain > MAX_TOTAL_TEXT - z.total_text)) {
+        z.too_big = true
+        return .None
+    }
+    let text = z.with_entry_bytes<str>(archive_bytes, path, |slice: [u8]| -> Option<str> { .Some(decode_text(slice)) })
+    if text is .Some(_) && !z.counted[idx] {
+        z.counted[idx] = true
+        z.total_text += plain
+    }
+    text
+}
+
+/// Why the book can't open: the limit it went past, or `why`.
+priv fn EpubZip.refuse(z: EpubZip, why: str) -> EpubError {
+    EpubError { message: if z.too_big { "it exceeds the maximum supported EPUB size" } else { why.clone() } }
 }
 
 // --- Forgiving XML/XHTML event scanner backed by Blood's `xml` package ---
@@ -2586,7 +2429,7 @@ priv fn parse_core(
 ) -> (Parsed, Vec<str>) needs { std.sys.Random, std.sys.Fs } fails { EpubError } {
     let zip = EpubZip.open(bytes)?
     let .Some(container) = zip.read_text(bytes, "META-INF/container.xml") else {
-        fail EpubError { message: "it has no META-INF/container.xml" }
+        fail zip.refuse("it has no META-INF/container.xml")
     }
     let .Some(opf_path) = first_attr(container, "rootfile", "full-path") else {
         fail EpubError { message: "its container.xml names no package file" }
@@ -2595,7 +2438,7 @@ priv fn parse_core(
         fail EpubError { message: "its package file path climbs out of the archive" }
     }
     let .Some(opf) = zip.read_text(bytes, opf_path) else {
-        fail EpubError { message: "its package file $opf_path is missing" }
+        fail zip.refuse("its package file $opf_path is missing")
     }
     let pkg = parse_package(opf, dir_of(opf_path))?
 
@@ -2724,9 +2567,10 @@ priv fn parse_core(
             fail e.clone()
         }
     }
+    if zip.too_big { fail zip.refuse("") }
     let chapters = finish_walker(move walker)
     if chapters.is_empty() {
-        fail EpubError { message: "it has no readable text" }
+        fail zip.refuse("it has no readable text")
     }
     (Parsed { title: pkg.title, author: pkg.author, chapters, images }, staged_names)
 }
