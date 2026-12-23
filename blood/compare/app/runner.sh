@@ -55,15 +55,20 @@ fi
 if [[ ${INKLING_PHONE_SETTINGS:-} == 1 ]]; then
   timeout 90 xcodegen generate --spec apple/project.yml --project apple --quiet
 fi
-timeout 360 xcodebuild build-for-testing -project apple/Inkling.xcodeproj -scheme PhoneSnapshots \
+# Proof provides both sets of UI tests. The reference needs only the app.
+if timeout 650 xcodebuild build -project apple/Inkling.xcodeproj -scheme Inkling -configuration Debug ARCHS=arm64 \
   -destination 'generic/platform=iOS Simulator' -derivedDataPath target/apple \
-  INKLING_BUNDLE_ID=com.tobygodat.inkling.bloodproof CODE_SIGNING_ALLOWED=NO -quiet
-export INKLING_SWIFT_APP="$PWD/target/apple/Build/Products/Debug-iphonesimulator/Inkling.app"
+  INKLING_BUNDLE_ID=com.tobygodat.inkling.bloodproof CODE_SIGNING_ALLOWED=NO -quiet; then
+  export INKLING_SWIFT_APP="$PWD/target/apple/Build/Products/Debug-iphonesimulator/Inkling.app"
+else
+  status=$?
+  echo "Swift reference build failed ($status). Continuing with Blood only."
+fi
 cd blood
 blood pkg fetch
 if [[ ${INKLING_PHONE_SETTINGS:-} == 1 ]]; then
-  app/snap.sh iphone ShellPictures SettingsPictures "$@"
-  exit
+  app/snap.sh iphone ShellPictures SettingsPictures "$@" || status=$?
+  exit "$status"
 fi
 app/snap.sh mac || status=$?
 app/snap.sh iphone ShellPictures FoundationJourney \

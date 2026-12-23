@@ -13,7 +13,7 @@ collect() {
       if [[ -e $file ]]; then
         if [[ ${INKLING_STILLS:-} == 1 && -d $file ]]; then
           mkdir -p "$dest/${file##*/}"
-          for shot in "$file"/*.png "$file"/manifest.json; do
+          for shot in "$file"/*.png "$file"/*.txt "$file"/manifest.json; do
             if [[ -f $shot ]]; then cp "$shot" "$dest/${file##*/}/"; fi
           done
         else
