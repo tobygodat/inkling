@@ -90,6 +90,9 @@ pub fn exit_proof(root: native.Obj) -> bool needs { Library,Settings,Events,nati
             if kind == "review" { dispatch(root,410) }
         }
     }
+    let conflict = conflict_proof(root)
+    report.push("remote replacement, matching update, blocked write, quit and retry: $conflict\n")
+    if !conflict { ok = false }
     let _ = native.msg_two(native.data(report),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/exits.txt"),native.num(1))
     ok
 }
@@ -119,4 +122,37 @@ pub fn phone_exits(root: native.Obj) needs { native.Apple } {
         }
     }
     let _ = native.msg_two(native.data(log),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/phone-exits.txt"),native.num(1))
+}
+
+/// Force an incoming file replacement during the idle timer, then a failed
+/// atomic write. Neither the catalog reload nor a failed quit can take the
+/// editor away from the local draft.
+priv fn conflict_proof(root: native.Obj) -> bool needs { Library,Settings,Events,native.Apple } {
+    let db = store(root)
+    dispatch(root,400)
+    let editor = node(db,"writer.editor")
+    let old = native.text(node(db,"writer.id"))
+    let dir = "${directory(db)}/documents"
+    proof_type(editor,"local",false)
+    let path = native.string("$dir/$old.md")
+    if native.msg_two(native.data("remote"),native.Apple.sel(c"writeToFile:atomically:"),path,native.num(1)).bits() == 0 { return false }
+    save(db,"writer.reload",1.0)
+    refresh(root,false)
+    let id = native.text(node(db,"writer.id"))
+    if old == id || saved_draft(db,old) != .Some("remote") || saved_draft(db,id) != .Some("local") || writer_body(db) != .Some("local") { return false }
+    let rows = native.get(node(db,"items2"),c"count").bits()
+    proof_type(editor," again",false)
+    let local = native.string("$dir/$id.md")
+    if native.msg_two(native.data("local again"),native.Apple.sel(c"writeToFile:atomically:"),local,native.num(1)).bits() == 0 { return false }
+    if !writer_flush(db) || native.text(node(db,"writer.id")) != id || native.get(node(db,"items2"),c"count").bits() != rows { return false }
+    let files = native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager")
+    let temp = native.string("$dir/$id.tmp")
+    if native.msg_four(files,native.Apple.sel(c"createDirectoryAtPath:withIntermediateDirectories:attributes:error:"),temp,native.nil(),native.nil(),native.nil()).bits() == 0 { return false }
+    proof_type(editor,"!",false)
+    dispatch(root,1)
+    if value(db,"tab") != 2.0 || writer_body(db) != .Some("local again!") || saved_draft(db,id) != .Some("local again") { return false }
+    if native.send(root,c"applicationShouldTerminate:",native.get(native.Apple.cls(c"NSApplication"),c"sharedApplication")).bits() != 0 { return false }
+    if native.msg_two(files,native.Apple.sel(c"removeItemAtPath:error:"),temp,native.nil()).bits() == 0 { return false }
+    dispatch(root,402)
+    saved_draft(db,id) == .Some("local again!") && saved_draft(db,old) == .Some("remote") && value(db,"writer.dirty") == 0.0
 }
