@@ -34,4 +34,32 @@ nonisolated final class WriterFiles: XCTestCase {
             print("iPhone roundtrip", name, files.count, bytes.count)
         }
     }
+
+    @MainActor func testLifecycle() throws {
+        let parent = try XCTUnwrap(ProcessInfo.processInfo.environment["INKLING_SNAP_DATA"])
+        let base = URL(fileURLWithPath: parent).appendingPathComponent("phone-exits")
+        let folder = base.appendingPathComponent("documents")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let path = folder.appendingPathComponent("draft.md")
+        try Data("Desk".utf8).write(to: path)
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_DATA_DIR": base.path, "INKLING_SNAPSHOTS":"YES", "INKLING_FAKE_AI":"1", "INKLING_WRITER_EXITS":"1"]
+        app.launch()
+        let tab = app.otherElements["tab-bar"].buttons["Writing"]
+        XCTAssertTrue(tab.waitForExistence(timeout: 10))
+        tab.tap()
+        let doc = app.buttons["doc-Desk"]
+        XCTAssertTrue(doc.waitForExistence(timeout: 6))
+        doc.tap()
+        let editor = app.textViews["editor"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 6))
+        editor.tap()
+        let report = base.appendingPathComponent("phone-exits.txt")
+        for _ in 0..<60 where !FileManager.default.fileExists(atPath: report.path) { usleep(100_000) }
+        let log = try String(contentsOf: report, encoding: .utf8)
+        print(log)
+        XCTAssertEqual(log.components(separatedBy: "pending true kept true").count, 7, log)
+        XCTAssertEqual(try String(contentsOf: path, encoding: .utf8), "Deskinkinkinkにほんにほんにほん")
+        app.terminate()
+    }
 }

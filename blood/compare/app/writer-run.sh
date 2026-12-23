@@ -51,7 +51,11 @@ export TEST_RUNNER_INKLING_BENCH_DATA="$RUNNER_TEMP/bench" TEST_RUNNER_INKLING_P
 mkdir -p "$RUNNER_TEMP/bench/documents"
 awk 'BEGIN {print "# Benchmark\n"; for(p=0;p<100;p++){for(w=0;w<50;w++) printf "%s ",(w%9==4?"**river**":"light"); print "\n"}}' > "$RUNNER_TEMP/bench/documents/bench.md"
 tests=(testWritingPage testAskAnswersWithACitationAcrossTabs testRetryUnreadableDraft testCaretKeepsOneSizeOnANewLine testTypingBenchmark5000Words testSwipeAPageBackAndTurnItRound)
-timeout 1200 blood/app/snap.sh iphone "${tests[@]/#/PhoneSnapshots/}" || status=$?
+export INKLING_REFERENCE="$RUNNER_TEMP/shipping"
+mkdir -p "$INKLING_REFERENCE/Snapshots"
+cp -R apple/Snapshots/Phone "$INKLING_REFERENCE/Snapshots/"
+cp blood/compare/app/WriterFiles.swift "$INKLING_REFERENCE/Snapshots/Phone/"
+timeout 1200 blood/app/snap.sh iphone "${tests[@]/#/PhoneSnapshots/}" WriterFiles/testRoundTrip WriterFiles/testLifecycle || status=$?
 if [[ -e "$RUNNER_TEMP/probe" ]]; then cp "$RUNNER_TEMP/probe" "$OUT/iphone/typing.txt"; fi
 if [[ ${1:-} == verify ]]; then exit "$status"; fi
 # The reference gets its own demo folder and product, on the same disposable device.
