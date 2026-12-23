@@ -1,6 +1,7 @@
 namespace app
 
 pub extern service ReaderEvents {
+    @c_symbol("ink_reader_event") fn event() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> ()>;
     @c_symbol("ink_reader_spoken") fn spoken() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Range,native.Obj) -> ()>;
     @c_symbol("ink_reader_finished") fn finished() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj) -> ()>;
     @c_symbol("ink_reader_provider") fn provider() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj,native.Obj) -> native.Obj>;
@@ -47,6 +48,10 @@ pub fn reader_look(db:native.Obj,s:core.store.Settings) needs { native.Apple } {
     save(db,"reader.tone",tone.to_f64())
 }
 
+pub fn reader_valid_id(id:str) -> bool {
+    !id.is_empty() && id!="." && id!=".." && !id.contains("/") && !id.contains("\u{0}")
+}
+
 pub fn reader_render(dir:str, book:books.book.Book, mins:u64, phone:bool) -> markup.RenderedDoc
     needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let byline:Option<str> = .None
@@ -80,6 +85,7 @@ pub fn reader_marks(lib:books.library.Library,id:books.book.BookId,doc:markup.Re
         if reader_mark(doc,idx,h,moved) is .Some(r) {
             save(job,"reader.mark$i",r.location.to_f64())
             save(job,"reader.length$i",r.length.to_f64())
+            reader_attribute(storage,"InkMarked",native.number(1.0),r)
             reader_attribute(storage,"NSBackgroundColor",native.color(p.highlight),r)
         }
     }
@@ -88,9 +94,10 @@ pub fn reader_marks(lib:books.library.Library,id:books.book.BookId,doc:markup.Re
 priv fn reader_prepare(job:native.Obj) -> bool needs { native.Apple,std.sys.Fs,std.sys.Random,host.Hash } {
     let dir=native.text(node(job,"reader.dir"))
     let id=books.book.BookId.new(native.text(node(job,"reader.id")))
+    if !reader_valid_id(id.value) { return false }
     let lib=open_library(dir) ?? return false
     let book=lib.load(id) ?? return false
-    if book.chapters.is_empty() { return false }
+    if book.chapters.is_empty() || book.id!=id { return false }
     let doc=reader_render(dir,book,value(job,"reader.minutes").to_u64(),native.phone()) ?? return false
     let idx=markup.Utf16Index.build(doc.text)
     save(job,"reader.count",doc.chapters.len().to_f64())
@@ -142,6 +149,7 @@ pub fn reader_ready(move job:native.Obj) {
         let db=store(root)
         reader_drop(job,"reader.root")
         if value(job,"reader.preview")==1.0 {
+            if value(job,"reader.save")==1.0 && value(job,"reader.saved")==1.0 { save(db,"reader.reload",1.0) }
             if node(node(db,"reader.reference"),"reader.token")==node(job,"reader.token") {
                 native.put(db,"reader.reference",job)
                 refresh(root,false)
@@ -157,11 +165,13 @@ pub fn reader_ready(move job:native.Obj) {
 
 pub fn reader_request(root:native.Obj,item:native.Obj,w:f64,p:native.Palette) needs { native.Apple,Library } {
     let db=store(root)
+    if native.phone() && value(db,"page")==0.0 && value(db,"target")==0.0 && value(db,"reader.opening")==0.0 { return }
     let size=native.scaled_size(21.0+value(db,"zoom"))
     let face=native.text(node(db,"reader.face"))
     let spacing=value(db,"reader.spacing")
     if spacing==0.0 { spacing=175.0 }
-    let key="$size $spacing $face $w ${p.ground} ${p.ink}"
+    let metrics="$size $spacing $face $w"
+    let key="$metrics ${p.ground} ${p.ink}"
     if item!=native.nil() && node(db,"reader.item")==item && native.text(node(db,"reader.key"))==key {
         if node(db,"loaded")!=item && node(db,"reader.model")!=native.nil() {
             native.put(db,"loaded",item)
@@ -169,6 +179,14 @@ pub fn reader_request(root:native.Obj,item:native.Obj,w:f64,p:native.Palette) ne
         }
         return
     }
+    let model=node(db,"reader.model")
+    if native.phone() && item!=native.nil() && item==node(db,"reader.item") && node(db,"reader.key")!=native.nil()
+        && model!=native.nil() && node(model,"reader.ticket")==node(db,"reader.ticket") && native.text(node(model,"reader.metrics"))==metrics {
+        native.put(db,"reader.key",native.string(key))
+        reader_recolor(root,model,p)
+        return
+    }
+    reader_stop_sweep(db)
     if item!=node(db,"reader.item") {
         reader_voice_stop(db)
         remember(db)
@@ -187,6 +205,9 @@ pub fn reader_request(root:native.Obj,item:native.Obj,w:f64,p:native.Palette) ne
     let ticket=native.make(c"NSObject")
     native.put(db,"reader.ticket",ticket)
     native.put(job,"reader.ticket",ticket)
+    native.put(job,"reader.metrics",native.string(metrics))
+    save(job,"reader.chapter",value(item,"chapter"))
+    save(job,"reader.fraction",value(item,"fraction"))
     native.put(job,"reader.id",node(item,"id"))
     native.put(job,"reader.home",native.string(directory(db)))
     native.put(job,"reader.dir",native.string("${directory(db)}/library"))

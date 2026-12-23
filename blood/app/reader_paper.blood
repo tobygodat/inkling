@@ -1,0 +1,91 @@
+namespace app
+
+/// Read style boundaries from the unchanging attributed string. Only colour
+/// attributes change in live storage, so line metrics and attachments survive.
+priv fn reader_paint(db:native.Obj,m:native.Obj,start:u64,end:u64) needs { native.Apple } {
+    let storage=native.get(node(db,"reader"),c"textStorage")
+    let source=node(m,"reader.text")
+    if end>native.get(storage,c"length").bits() || end>native.get(source,c"length").bits() { return }
+    let i=start
+    let _=native.get(storage,c"beginEditing")
+    defer { let _=native.get(storage,c"endEditing") }
+    while i<end {
+        let r=native.Range { location:0,length:0 }
+        let attrs=native.Apple.attributes(source,native.Apple.sel(c"attributesAtIndex:effectiveRange:"),i,mut r)
+        if attrs==native.nil() || r.length==0 || r.location>i || r.length<=i-r.location { return }
+        let stop=std.num.min(end,r.location+r.length)
+        let role=value(attrs,"InkRole").to_u64()
+        let span=markup.Utf16Range { location:i,length:stop-i }
+        reader_attribute(storage,"NSColor",node(m,"reader.color$role"),span)
+        if node(attrs,"NSUnderlineColor")!=native.nil() { reader_attribute(storage,"NSUnderlineColor",node(m,"reader.underline"),span) }
+        if node(attrs,"NSBackgroundColor")!=native.nil() {
+            reader_attribute(storage,"NSBackgroundColor",node(m,if value(attrs,"InkMarked")==1.0 { "reader.highlight" } else { "reader.code" }),span)
+        }
+        i=stop
+    }
+}
+
+pub fn reader_stop_sweep(db:native.Obj) needs { native.Apple } {
+    let _=native.get(node(db,"reader.sweep"),c"invalidate")
+    reader_drop(db,"reader.sweep")
+}
+
+pub fn reader_sweep(db:native.Obj) needs { native.Apple } {
+    let m=node(db,"reader.model")
+    let lo=value(m,"reader.lo").to_u64()
+    let hi=value(m,"reader.hi").to_u64()
+    let len=native.get(node(m,"reader.text"),c"length").bits()
+    if hi<len {
+        let end=std.num.min(len,hi+6000)
+        reader_paint(db,m,hi,end)
+        save(m,"reader.hi",end.to_f64())
+    } else if lo>0 {
+        let start=std.num.max(lo,6000u64)-6000
+        reader_paint(db,m,start,lo)
+        save(m,"reader.lo",start.to_f64())
+    } else { reader_stop_sweep(db) }
+}
+
+pub fn reader_recolor(root:native.Obj,m:native.Obj,p:native.Palette) needs { native.Apple } {
+    let db=store(root)
+    reader_stop_sweep(db)
+    native.put(m,"reader.color0",native.color(p.ink))
+    native.put(m,"reader.color1",native.color(p.muted))
+    native.put(m,"reader.color2",native.color(p.link))
+    native.put(m,"reader.highlight",native.color(p.highlight))
+    native.put(m,"reader.code",native.color(p.segment))
+    native.put(m,"reader.underline",native.Apple.scalar(native.color(p.link),native.Apple.sel(c"colorWithAlphaComponent:"),0.45))
+    save(m,"reader.ink",p.ink.to_f64())
+    let at=value(m,"reader.anchor").to_u64()
+    let len=native.get(node(m,"reader.text"),c"length").bits()
+    let lo=std.num.max(at,3000u64)-3000
+    let hi=std.num.min(len,at+6000)
+    reader_paint(db,m,lo,hi)
+    if lo==0 && hi==len { return }
+    save(m,"reader.lo",lo.to_f64())
+    save(m,"reader.hi",hi.to_f64())
+    let link=native.msg_two(native.Apple.cls(c"CADisplayLink"),native.Apple.sel(c"displayLinkWithTarget:selector:"),root,native.Apple.sel(c"readerSweep:"))
+    native.put(db,"reader.sweep",link)
+    let _=native.msg_two(link,native.Apple.sel(c"addToRunLoop:forMode:"),native.get(native.Apple.cls(c"NSRunLoop"),c"mainRunLoop"),native.common_modes())
+}
+
+pub fn reader_wash(db:native.Obj,snapshot:native.Obj) needs { native.Apple,native.Graphics } {
+    let r=bounds(snapshot)
+    if r.w>0.0 && r.h>0.0 {
+        native.soak(native.get(snapshot,c"layer"),native.frame(value(db,"reader.origin"),r.h,r.w,r.h),native.blot(false),native.blot(true),value(db,"reduced")==1.0)
+    }
+    native.Apple.later(snapshot,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.58)
+}
+
+pub fn reader_capture(root:native.Obj,tag:u64) needs { native.Apple } {
+    if !native.phone() { return }
+    let db=store(root)
+    let page=node(db,"detail")
+    let snapshot=native.send(page,c"snapshotViewAfterScreenUpdates:",native.nil())
+    if snapshot==native.nil() { return }
+    let w=bounds(page).w
+    save(db,"reader.origin",if tag>=226 { w/2.0 } else { 12.0+(tag.to_f64()-219.5)*(w-24.0)/6.0 })
+    native.set(snapshot,c"setUserInteractionEnabled:",native.nil())
+    native.add(page,snapshot)
+    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerWash:"),snapshot,0.0)
+}

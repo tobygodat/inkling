@@ -17,6 +17,7 @@ pub fn reader_update(db:native.Obj,tag:u64) -> bool needs { native.Apple,std.sys
         if tag==210 || tag==212 {
             let flag=tag==212 || value(item,"archived")==0.0
             lib.set_archived(id,flag) ?? return false
+            save(db,"reader.reload",1.0)
             save(item,"archived",if flag { 1.0 } else { 0.0 })
         }
         if tag!=210 {
@@ -38,6 +39,19 @@ pub fn reader_update(db:native.Obj,tag:u64) -> bool needs { native.Apple,std.sys
         let n=tag-226
         save(db,"tone",n.to_f64())
         if !native.snapshots() { native.put(native.preferences(),"appearance",native.string(["system","light","dark"][n])) }
+        return true
+    }
+    if tag==235 {
+        let next=(value(db,"reader.controls").to_u64()+1)%3
+        save(db,"reader.controls",next.to_f64())
+        save(db,"folded",0.0)
+        if !native.snapshots() { native.put(native.preferences(),"inkling.readerControls",native.string(["automatic","tap","visible"][next])) }
+        return true
+    }
+    if tag==236 || tag==237 {
+        let key=if tag==236 { "progressEnabled" } else { "reader.match" }
+        save(db,key,1.0-value(db,key))
+        if !native.snapshots() { native.put(native.preferences(),if tag==236 { "inkling.readerProgress" } else { "inkling.matchReadingPaper" },node(db,key)) }
         return true
     }
     let s=core.store.Settings.load(dir)
@@ -63,6 +77,9 @@ pub fn reader_update(db:native.Obj,tag:u64) -> bool needs { native.Apple,std.sys
         save(db,"reader.margin",if margin==24.0 { 36.0 } else if margin==36.0 { 16.0 } else { 24.0 })
         if !native.snapshots() { native.put(native.preferences(),"inkling.readerMargin",node(db,"reader.margin")) }
         return true
+    } else if tag==238 || tag==239 {
+        key="page_width"
+        raw="${std.num.clamp(a.page_width+(if tag==239 { 80u64 } else { 0u64 })-40,360u64,1200u64)}"
     } else { return false }
     let .Some(next)=change_setting(old,false,key,raw) else { return false }
     core.files.atomic(core.files.Destination { dir,leaf:"settings.json",temp:"settings.tmp" },next) ?? return false
@@ -100,7 +117,7 @@ pub fn reader_panel(root:native.Obj,l:Layout,p:native.Palette) needs { native.Ap
     let marks=std.num.max(local,value(m,"reader.total").to_u64())
     let phone=native.phone()
     let w=if phone { l.width } else { 380.0 }
-    let height=if mode==200 { 62.0+48.0*count.to_f64() } else if mode==204 { 310.0+56.0*marks.to_f64()+40.0*(marks-local).to_f64() } else { 458.0 }
+    let height=if mode==200 { 62.0+48.0*count.to_f64() } else if mode==204 { 310.0+56.0*marks.to_f64()+40.0*(marks-local).to_f64() } else if mode==21 && phone { 564.0 } else { 458.0 }
     let h=std.f64.min(l.height-l.top-8.0,std.f64.min(height,if l.size>24.0 { l.height } else { 454.0 }))
     let overlay=box(db,root,"reader.overlay")
     place(overlay,0.0,0.0,l.width,l.height)
@@ -179,7 +196,18 @@ pub fn reader_panel(root:native.Obj,l:Layout,p:native.Palette) needs { native.Ap
             let unit=(w-24.0)/6.0
             let name=["Auto","Paper","Sepia","Sage","Dusk","Night"][i].clone()
             let b=reader_button(root,page,p,native.frame(12.0+unit*i.to_f64(),145.0,unit,54.0),"tone-${name.lower()}",name,220+i)
-            tint(b,p,value(db,"reader.tone")==i.to_f64())
+            let sample=if i==0 { if value(db,"tone")==2.0 { native.DARK.ground } else { native.LIGHT.ground } }
+                else { core.appearance.Appearance { mode:core.appearance.modes()[i+2] }.tokens().ground.to_u64() }
+            let active=value(db,"reader.tone")==i.to_f64()
+            tint(b,p,active)
+            native.fill(b,sample,12.0)
+            let layer=native.get(b,c"layer")
+            native.set(layer,c"setBorderColor:",native.get(native.color(if active { p.ink } else { p.hairline }),c"CGColor"))
+            let _=native.Apple.scalar(layer,native.Apple.sel(c"setBorderWidth:"),if active { 2.0 } else { 0.5 })
+            if phone {
+                let _=native.msg_two(b,native.Apple.sel(c"setTitleColor:forState:"),native.color(if i>=4 || (i==0 && value(db,"tone")==2.0) { native.DARK.ink } else { native.LIGHT.ink }),native.nil())
+                native.set(native.get(b,c"titleLabel"),c"setAdjustsFontSizeToFitWidth:",native.num(1))
+            }
         }
         let _=reader_button(root,page,p,native.frame(20.0,205.0,w-40.0,44.0),"reader-face","Face    ${native.text(node(db,"reader.face"))}",233)
         for i in 0u64..2 {
@@ -188,6 +216,18 @@ pub fn reader_panel(root:native.Obj,l:Layout,p:native.Palette) needs { native.Ap
             reader_label(page,p,native.frame(20.0,y,w-136.0,44.0),"",title,15.0)
             for j in 0u64..2 { let _=reader_button(root,page,p,native.frame(w-110.0+j.to_f64()*46.0,y,44.0,44.0),"",if j==0 { "−" } else { "+" },229+i*2+j) }
         }
-        let _=reader_button(root,page,p,native.frame(20.0,350.0,w-40.0,44.0),"reader-margin","Margins    ${value(db,"reader.margin").to_u64()}",234)
+        if phone {
+            let _=reader_button(root,page,p,native.frame(20.0,350.0,w-40.0,44.0),"reader-margin","Margins    ${value(db,"reader.margin").to_u64()}",234)
+            let mode=["Automatic","Tap only","Always visible"][value(db,"reader.controls").to_u64()].clone()
+            let _=reader_button(root,page,p,native.frame(20.0,398.0,w-40.0,44.0),"reader-controls","Controls    $mode",235)
+            for i in 0u64..2 {
+                let on=value(db,if i==0 { "progressEnabled" } else { "reader.match" })==1.0
+                let title=if i==0 { "Show reading progress" } else { "Match tabs to reading paper" }
+                let _=reader_button(root,page,p,native.frame(20.0,446.0+i.to_f64()*48.0,w-40.0,44.0),if i==0 { "reader-progress" } else { "match-paper" },"$title    ${if on { "On" } else { "Off" }}",236+i)
+            }
+        } else {
+            reader_label(page,p,native.frame(20.0,350.0,w-136.0,44.0),"","Page width    ${value(db,"reader.width").to_u64()}",15.0)
+            for j in 0u64..2 { let _=reader_button(root,page,p,native.frame(w-110.0+j.to_f64()*46.0,350.0,44.0,44.0),"",if j==0 { "−" } else { "+" },238+j) }
+        }
     }
 }
