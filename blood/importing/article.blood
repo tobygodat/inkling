@@ -1,0 +1,158 @@
+/// A web page saved by its address. `html.article` runs Readability, React streaming moves,
+/// note extraction, and metadata extraction; `books.epub.page` walks the cleaned HTML into
+/// Markdown, fetching inline pictures, lead artwork, and site icons through `ImageFetcher`.
+namespace importing
+
+priv fn encode_html_text(s: str) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.finish()
+}
+
+priv fn tidy_opt(s: str) -> Option<str> {
+    let collapsed = books.epub.collapse(s)
+    if collapsed.is_empty() { .None } else { .Some(collapsed) }
+}
+
+priv fn is_full_web_url(url: str) -> bool {
+    if url.len() > 8192 { return false }
+    if !url.starts_with("https://") && !url.starts_with("http://") { return false }
+    let a = (url.find("://") ?? 0) + 3
+    let i = a
+    while i < url.len() && url.byte(i) != '/' && url.byte(i) != '?' && url.byte(i) != '#' {
+        i += 1
+    }
+    if i == a { return false }
+    if url[a..i].contains("@") || url[..i].contains(" ") || url[..i].contains("\\") {
+        return false
+    }
+    true
+}
+
+/// Parses an HTML web page saved from `raw_url` into a single-chapter Markdown `Parsed` book.
+/// When `fetch_images` is false, no remote pictures are requested (previews and note recovery).
+pub fn parse_article(
+    raw_url: str,
+    html_str: str,
+    fetch_images: bool,
+) -> books.import.Parsed needs { host.Hash, std.sys.Random, books.import.ImageFetcher } fails { books.import.ImportError } {
+    let url = books.import.canonical_url(raw_url)
+    if !is_full_web_url(url) {
+        fail books.import.ImportError.BadArticle { why: "“$url” isn’t a full web address" }
+    }
+    let art = try {
+        html.article(html_str, url)?
+    } catch {
+        html.Limit { .. } | std.sys.IoError { .. } => {
+            fail books.import.ImportError.BadArticle { why: "Inkling found no article in it" }
+        }
+    }
+    let id = books.import.article_id(url)
+    let title = art.title.clone()
+    let body_html = html.inner(art.dom, art.root)
+    let src = "<h1>${encode_html_text(title)}</h1>$body_html"
+    let dir = books.import.image_dir(id)
+    let page = try {
+        books.epub.page(src, "$dir/", |img_url: str| -> Option<Vec<u8>> {
+            if fetch_images {
+                books.import.ImageFetcher.fetch(img_url)
+            } else {
+                .None
+            }
+        })?
+    } catch {
+        books.epub.EpubError { message } => fail books.import.ImportError.BadArticle { why: message }
+    }
+
+    let has_readable = false
+    for c in page.chapters {
+        let non_empty_lines: u64 = 0
+        for line in c.text.lines() {
+            if !books.book.trim_unicode_ws(line).is_empty() {
+                non_empty_lines += 1
+                if non_empty_lines >= 2 {
+                    has_readable = true
+                    break
+                }
+            }
+        }
+        if has_readable { break }
+    }
+    if !has_readable {
+        fail books.import.ImportError.BadArticle { why: "it has no text to read" }
+    }
+
+    let head = books.import.HeadImages {
+        leads: art.images.leads,
+        icons: art.images.icons,
+    }
+    let lead: Option<str> = .None
+    let icon: Option<str> = .None
+    if fetch_images {
+        if page.images.is_empty() {
+            if head.fetch(books.import.Artwork.Lead) is .Some((name, bytes)) {
+                lead = .Some("$dir/$name")
+                page.images.push(books.epub.ImageData { name, bytes })
+            }
+        }
+        if head.fetch(books.import.Artwork.Icon) is .Some((name, bytes)) {
+            icon = .Some("$dir/$name")
+            page.images.push(books.epub.ImageData { name, bytes })
+        }
+    }
+
+    let source = books.book.Source {
+        url: url.clone(),
+        site: tidy_opt(art.site),
+        published: tidy_opt(art.published),
+        excerpt: tidy_opt(art.excerpt),
+    }
+    let author = tidy_opt(art.byline)
+    let book = books.book.Book {
+        id,
+        title,
+        author,
+        format: books.book.Format.Article,
+        parser: books.book.PARSER,
+        chapters: page.chapters,
+        source: .Some(source),
+    }
+    books.import.Parsed { book, images: page.images, lead, icon }
+}
+
+/// Candidate lead image and site icon URLs extracted from a page's `<head>`.
+pub fn head_images(html_str: str, base_url: str) -> books.import.HeadImages {
+    let base = books.import.canonical_url(base_url)
+    let doc = try {
+        html.parse(html_str)?
+    } catch {
+        html.Limit { .. } => return books.import.HeadImages {}
+    }
+    let imgs = html.head_images(doc, base)
+    books.import.HeadImages { leads: imgs.leads, icons: imgs.icons }
+}
+
+/// Real `books.import.ArticleParser` layer backed by `html` and `books.epub.page`.
+pub layer Article: books.import.ArticleParser needs { host.Hash, std.sys.Random, books.import.ImageFetcher } {
+    fn parse(url: str, html_str: str, fetch_images: bool) -> books.import.Parsed fails { books.import.ImportError } {
+        parse_article(url, html_str, fetch_images)?
+    }
+
+    fn head_images(html_str: str, base_url: str) -> books.import.HeadImages {
+        head_images(html_str, base_url)
+    }
+}

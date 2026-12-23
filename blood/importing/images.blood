@@ -1,0 +1,55 @@
+/// Fetches article pictures through `host.Http` without credentials, checking every redirect hop
+/// and the final address against `sources.source_address_allowed` via `sources.source_network_send`.
+namespace importing
+
+/// Default timeout for interactive article image fetches (15s, matching `PictureFetcher.swift`).
+pub const PICTURE_TIMEOUT_MS: u64 = 15_000u64
+
+/// Max bytes accepted for a single public picture download (25 MiB, matching `SourceNetwork`).
+priv const MAX_PICTURE_BYTES: u64 = 25u64 * 1024u64 * 1024u64
+
+/// Fetches one article picture by URL through `host.Http`.
+/// - Validates `url` as a public http(s) address with no credentials and port 80/443 only.
+/// - Reuses `sources.source_network_send`'s safe redirect loop so every redirect hop and the
+///   final destination pass `source_address_allowed` before any connection is opened.
+/// - Sends no credentials and bounds the response size.
+/// - Returns `.None` on any invalid address, redirect refusal, non-2xx status, or network error.
+pub fn fetch_picture(
+    url: str,
+    timeout_ms: u64,
+) -> Option<Vec<u8>> needs { host.Http, std.sys.Clock, sources.Cancellation } {
+    let .Some(article) = sources.SharedArticle.parse(url) else { return .None }
+    if !sources.source_address_allowed(article.url) {
+        return .None
+    }
+    let req = host.Request {
+        method: "GET",
+        url: article.url,
+        headers: [host.Header { name: "User-Agent", value: sources.PICTURE_FETCHER_USER_AGENT }],
+        body: [],
+        timeout_ms,
+        redirects: true,
+        max_bytes: MAX_PICTURE_BYTES,
+    }
+    try {
+        .Some(sources.source_network_send(req)?)
+    } catch {
+        sources.SourceFailure { .. } => .None
+    }
+}
+
+/// `books.import.ImageFetcher` layer with configurable timeout and cancellation support.
+pub layer SafeImages(timeout_ms: u64): books.import.ImageFetcher needs { host.Http, std.sys.Clock, sources.Cancellation } {
+    fn fetch(url: str) -> Option<Vec<u8>> {
+        fetch_picture(url, timeout_ms)
+    }
+}
+
+/// Default `books.import.ImageFetcher` layer (15s timeout, non-cancelling).
+pub layer Images: books.import.ImageFetcher needs { host.Http, std.sys.Clock } {
+    fn fetch(url: str) -> Option<Vec<u8>> {
+        provide { sources.NeverCancelled } {
+            fetch_picture(url, PICTURE_TIMEOUT_MS)
+        }
+    }
+}

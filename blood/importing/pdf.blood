@@ -1,0 +1,44 @@
+/// Text PDFs: turns `pdftext`'s sections into Markdown `Chapter`s with the same titles,
+/// labels, and escaping as `books/src/pdf.rs`.
+namespace importing
+
+/// Parses PDF bytes into chapters using `pdftext` and `books.markdown.Doc`.
+pub fn parse_pdf(bytes: [u8]) -> books.import.PdfParsed needs { pdftext.CG } fails { books.import.PdfError } {
+    let parsed = try {
+        pdftext.parse(bytes)?
+    } catch {
+        pdftext.PdfError.NoText => fail books.import.PdfError.NoText
+        pdftext.PdfError.Unreadable => fail books.import.PdfError.Unreadable { why: "its text couldn't be read" }
+    }
+    let chapters: Vec<books.book.Chapter> = []
+    for sec in parsed.sections {
+        if sec.paragraphs.is_empty() {
+            continue
+        }
+        let doc = books.markdown.Doc.new()
+        if sec.title is .Some(t) {
+            let heading = [books.markdown.Inline.text(books.book.display_title(t))]
+            let _ = doc.heading(1u8, heading)
+        }
+        for p in sec.paragraphs {
+            let para = [books.markdown.Inline.text(p)]
+            let _ = doc.paragraph(para)
+        }
+        chapters.push(books.book.Chapter { title: sec.title.clone(), text: doc.finish() })
+    }
+    if chapters.is_empty() {
+        fail books.import.PdfError.NoText
+    }
+    books.import.PdfParsed {
+        title: parsed.title,
+        author: parsed.author,
+        chapters,
+    }
+}
+
+/// Real `books.import.PdfParser` layer backed by `pdftext`.
+pub layer Pdf: books.import.PdfParser needs { pdftext.CG } {
+    fn parse(bytes: [u8]) -> books.import.PdfParsed fails { books.import.PdfError } {
+        parse_pdf(bytes)?
+    }
+}
