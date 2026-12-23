@@ -191,3 +191,35 @@ test "table fragments and raw script context" {
     let t = fragment("<!-- inside </script> -->","script")?
     assert text(t,1) == "<!-- inside </script> -->"
 }
+test "page titles come from head and normalize nonbreaking spaces" {
+    assert page_title(parse("<body><title>Outside head</title>")?) == ""
+    assert page_title(parse("<body><title>Ignored</title><h1>A better headline with five words</h1>")?) == "A better headline with five words"
+    assert page_title(parse("<title>Long&nbsp;heading with several more words | Site</title>")?) == "Long heading with several more words"
+}
+test "heading overlap counts ideographs and hiragana as separate words" {
+    assert similar("新聞の整理方法について | 新聞社","新聞の整理方法は")
+}
+test "empty siblings are removed after simplifying nested sections" {
+    let d = parse("<div><section><p>Text</p></section><div></div></div>")?
+    collapse_nested(mut d,0)?
+    assert inner(d,0).contains("<div><section>")
+}
+test "template placeholders survive extraction" {
+    provide { std.sys.Host } {
+        let a = article("<article><p>Some text before a component template.</p><dom-if><template is=dom-if></template></dom-if></article>","https://shore.example/page")?
+        assert inner(a.dom,a.root).contains("<template")
+    }
+}
+test "initialize an unscored common ancestor before comparing its parents" {
+    let d = parse("<main><section><div><p>A<p>B<p>C<p>D</div></section><aside></aside></main>")?
+    let scores: Vec<f32> = []
+    for _ in d.nodes { scores.push(0.0) }
+    let ranked = select(d,"p")
+    for i in ranked { scores[i] = 10.0 }
+    let outer = select(d,"main")[0]
+    scores[outer] = 7.0
+    scores[select(d,"section")[0]] = 2.0
+    // The common div starts at five. Two clears its one-third threshold,
+    // then seven signals a rise. Starting at zero stops at the section.
+    assert choose(d,select(d,"body")[0],scores,ranked,true) == outer
+}
