@@ -6,12 +6,22 @@ pub fn ask_input(db: native.Obj) -> str needs { native.Apple } {
 
 pub fn ask_selection(db: native.Obj) needs { native.Apple } {
     forget(db,"ask.selection")
+    save(db,"ask.offset",0.0)
+    save(db,"ask.answered",0.0)
     save(db,"ask.start",0.0)
     save(db,"ask.end",0.0)
     if value(db,"page") == 0.0 { return }
     let writing = value(db,"tab") == 2.0
     let view = node(db,if writing { "writer.editor" } else { "reader" })
     let body = native.text(native.get(native.get(view,c"textStorage"),c"string"))
+    if native.phone() && !writing {
+        let scroll = native.Apple.dimensions(view,native.Apple.sel(c"contentOffset"))
+        let pos = native.Apple.at_point(view,native.Apple.sel(c"closestPositionToPoint:"),native.Size { w: 1.0,h: scroll.h })
+        if pos != native.nil() {
+            let offset = native.msg_two(view,native.Apple.sel(c"offsetFromPosition:toPosition:"),native.get(view,c"beginningOfDocument"),pos).bits()
+            save(db,"ask.offset",std.num.min(offset,markup.utf16_len(body)).to_f64())
+        }
+    }
     let .Some(r) = selected_bytes(view,body) else { return }
     save(db,"ask.start",r.start.to_f64())
     save(db,"ask.end",r.end.to_f64())
@@ -47,8 +57,10 @@ pub fn ask_action(root: native.Obj, tag: u64) needs { Library,Settings,Events,na
     }
     if tag >= 510 && tag <= 515 {
         save(db,"ask.add",0.0)
-        let prompt = ["Fix grammar","Find a word","Next line","Explain this passage.","Summarize this passage.","Recap what I’ve read so far."][tag-510].clone()
-        ask_job(root,prompt,if tag <= 512 { tag-509 } else { 0 })
+        let selected = node(db,"ask.selection") != native.nil()
+        let summary = if selected { "Summarize this selection." } else if value(db,"tab") == 0.0 { "Summarize this article." } else { "Summarize this chapter." }
+        let prompt = ["Fix grammar","Find a word","Next line",if selected { "Explain this selection." } else { "Explain this passage." },summary,"Recap what I’ve read so far."][tag-510].clone()
+        ask_job(root,prompt,if tag <= 512 { tag-509 } else if native.phone() { tag } else { 0 })
     }
     if tag == 520 {
         let .Ok(c) = (try std.json.decode<core.conversation.Citation>(native.text(node(db,"ask.chosen")))) else { return }
@@ -215,7 +227,9 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     let blank = core.words.trim(ask_input(db)).is_empty()
     let problem = node(db,"ask.problem")
     let selection = node(db,"ask.selection") != native.nil()
-    let suggestions = page && !picker && (!phone || !adding) && node(db,"ask.attached") == native.nil() && value(db,"review.active") == 0.0
+    let recap = !selection && phone && (value(node(db,"loaded"),"chapter") > 0.0 || value(db,"ask.offset") > 0.0)
+    let typing = phone && native.get(field,c"isFirstResponder").bits() != 0
+    let suggestions = page && !busy && !picker && (if phone { !adding && (if typing { blank } else { value(db,"ask.answered") == 0.0 }) } else { adding }) && node(db,"ask.attached") == native.nil() && value(db,"review.active") == 0.0
     let width = if phone { l.width } else { std.f64.min(620.0,l.width-32.0) }
     let w = width-32.0
     let bottom = if phone { l.foot+60.0 } else { l.height-14.0 }
@@ -245,12 +259,14 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     }
     for i in 0u64..6 {
         let b = node(db,"ask.s$i")
-        let show = suggestions && (if writing { i < 3 } else { i == 3 || i == 4 })
+        let show = suggestions && (if writing { i < 3 } else { if recap { i == 4 || i == 5 } else { i == 3 || i == 4 } })
         hidden(b,!show)
         if show {
             let cell = w/(if writing { 3.0 } else { 2.0 })
             tint(b,p,true)
-            place(b,16.0+cell*(if writing { i } else { i-3 }).to_f64(),y,cell-4.0,44.0)
+            if i == 3 { caption(b,if selection { "Explain selection" } else { "Explain passage" },p.ink) }
+            if i == 4 { caption(b,if selection { "Summarize" } else if value(db,"tab") == 0.0 { "Summarize article" } else { "Summarize chapter" },p.ink) }
+            place(b,16.0+cell*(if writing { i } else if recap { i-4 } else { i-3 }).to_f64(),y,cell-4.0,44.0)
             native.set(b,c"setEnabled:",native.num(if busy { 0 } else { 1 }))
         }
     }

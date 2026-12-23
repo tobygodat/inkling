@@ -61,7 +61,15 @@ pub fn ask_job(root: native.Obj, question: str, kind: u64) needs { Library,nativ
     let row = value(db,"selection").to_u64()
     let page = value(db,"page") > 0.0 && value(db,"pin") == 0.0 && node(db,"loaded") != native.nil()
     let writing = page && tab == 2
-    let edit = kind
+    let edit = if kind >= 513 { 0u64 } else { kind }
+    if kind >= 513 {
+        if !page || writing { return }
+        native.put(job,"ask.book",node(node(db,"loaded"),"id"))
+        save(job,"ask.chapter",value(node(db,"loaded"),"chapter"))
+        save(job,"ask.shortcut",kind.to_f64())
+        save(job,"ask.offset",value(db,"ask.offset"))
+        native.put(job,"ask.selection",native.string(native.text(node(db,"ask.selection"))))
+    }
     if writing && kind == 0 {
         let titles: Vec<str> = []
         for t in 0u64..2 {
@@ -153,10 +161,25 @@ pub fn ask_work(job: native.Obj, output: native.Obj) needs { native.Apple,core.a
     let asked = native.text(node(job,"ask.question"))
     let about: Option<core.question.About> = if body.is_empty() { .None } else { .Some(core.question.About { label: native.text(node(job,"ask.context")),text: body.clone() }) }
     let attached = std.json.decode<Vec<str>>(native.text(node(job,"ask.attached"))) ?? []
-    let citations = passages(dir,asked,body,attached)
+    let prompt = asked.clone()
+    let shortcut = value(job,"ask.shortcut").to_u64()
+    let citations: Vec<core.conversation.Citation> = []
+    if shortcut == 0 { citations = passages(dir,asked,body,attached) }
+    else {
+        let id = books.book.BookId.new(native.text(node(job,"ask.book")))
+        let book = books.library.load("$dir/library",id) ?? { native.put(output,"ask.problem",native.string("Couldn’t read this source.")); return }
+        let .Some(request) = reading_request(book,value(job,"ask.chapter").to_u64(),value(job,"ask.offset").to_u64(),native.text(node(job,"ask.selection")),shortcut,asked) else {
+            native.put(output,"ask.problem",native.string("There’s no text here yet. Move a little further down the page."))
+            return
+        }
+        prompt = request.prompt.clone()
+        citations = request.citations.clone()
+        about = request.about.clone()
+        if request.sampled { native.put(output,"ask.context",native.string("From excerpts · ${native.text(node(job,"ask.context"))}")) }
+    }
     let sources: Vec<core.question.Source> = []
     for c in citations { sources.push(core.question.Source { title: c.title.clone(),chapter: c.place.clone(),text: c.words.clone() }) }
-    let q = core.question.Question.new(asked,about,sources)?
+    let q = core.question.Question.new(prompt,about,sources)?
     let backend = if fake { core.ai.Backend.Fake { text: q.fake_answer(),delay_ms: 0 } } else { core.store.backend_for(settings,{ => q.fake_answer() })? }
     core.ai.start(q.prompt(),backend)
     let used: Vec<core.conversation.Citation> = []
@@ -218,8 +241,9 @@ pub fn ask_reply(move job: native.Obj) {
                 citations: std.json.decode<Vec<core.conversation.Citation>>(native.text(node(job,"ask.cited"))) ?? [],made: value(job,"ask.made").to_u64() }
             native.put(db,"ask.turn",native.string(std.json.encode(turn)))
             if !Library.writer(db,.Append) { native.put(db,"ask.problem",native.string("Couldn’t save this conversation.")) }
-            forget(db,"ask.attached")
-            if value(job,"ask.kind") == 0.0 || value(job,"ask.kind") == 4.0 { text(node(db,"ask.field"),native.string("")) }
+            save(db,"ask.answered",1.0)
+            if value(job,"ask.shortcut") == 0.0 { forget(db,"ask.attached") }
+            if value(job,"ask.shortcut") == 0.0 && (value(job,"ask.kind") == 0.0 || value(job,"ask.kind") == 4.0) { text(node(db,"ask.field"),native.string("")) }
         }
         refresh(root,false)
     }
