@@ -410,3 +410,46 @@ at e0680c6 included the pinned-draft removal regression. Check passed,
 lint completed with 13 advisories, and the workspace reported
 `picked=277 executed=277 passed=277 failed=0 skipped=0 refused=0`.
 This was a workspace test run. It did not recapture screens.
+
+### Link saves, repair and queue follow-up
+
+[51265508287](https://github.com/tobygodat/apple-cloud/actions/runs/51265508287)
+at 683ac93 compared Swift's ArticlePage.load directly with the Blood
+loader on a disposable hosted Mac. Each made 20 requests to the same
+loopback server, in the same order with the same user agent. All 19
+outputs matched byte for byte, including the resolved URL or error.
+
+| Case | Compared | Mismatches |
+| --- | ---: | ---: |
+| UTF-8, Windows-1252, ISO Latin-1, Shift JIS, EUC-KR, GB2312, GBK | 7 | 0 |
+| Wrong, unknown or invalid encoding | 3 | 0 |
+| Short URL and redirect destination | 2 | 0 |
+| HTTP 503 and PDF | 2 | 0 |
+| Over 6 MiB in preview, over 16 MiB on save, exactly 25 MiB, over 25 MiB declared and streamed | 5 | 0 |
+
+The release app tests now exercise the following mutations. Each change
+was made independently, run against the tests and removed. All four
+caused a failing assertion.
+
+| Temporary change | Failure |
+| --- | --- |
+| Advance a bookmark watermark after skipping an item | Reopened Raindrop source had a nonempty `since` |
+| Send the open book's progress | Fake Readwise recorded an extra outbound update |
+| Leave a saved share in the queue | Too many receipts after saving the short and direct links |
+| Remove a failed share | Missing receipt after HTTP 503 |
+
+The queue test also covers interruption between links, a new arrival
+during a pass, duplicate destinations and an unreadable library index.
+A separate offline test checks the repair attempt marker and preserves
+archive status and reading position. Archive ordering failed first with
+the previous library order, then passed with the most recently archived
+items first and original order for ties.
+
+Linux passed `blood check` and `blood lint` (13 advisories after
+81664fc). Release tests passed 26/26 app, 42/42 sources and 26/26 sync.
+All three unsigned builds succeeded at fd751c8. The two iPhone bundles
+contain the extension. The portable Swift comparison at 81664fc reported
+zero mismatches across 10,000 drags, 10,000 dock centers, 10,000 scroll
+steps, four article records and three drafts. The artwork test passed
+with the original page pointing to a missing image and only the new
+page supplying a usable icon URL.

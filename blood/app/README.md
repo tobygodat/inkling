@@ -53,7 +53,7 @@ one reload. Use its stable `id` across reloads.
 | account.blood, account_form.blood, oauth.blood | Serialized account operations, sync and system sign-in |
 | source_jobs.blood, source_import.blood, source_store.blood | Worker, pagination, native library adapter and fixture transport |
 | preferences.blood, mac_settings.blood, portrait.blood | Settings screens and device-local profile portrait |
-| shared_inbox.blood, ../share | App Group queue consumer and extension |
+| article_page.blood, shared_inbox.blood, ../share | Page downloads, article repair, App Group queue and extension |
 | list.blood, catalog.blood | Visible rows, filtering and on-disk metadata |
 | detail.blood, writer.blood, writer_model.blood | Chapter preview, native editor and document storage |
 | overlays.blood, jobs.blood, ask.blood, ask_model.blood | Save Link, Ask and request completion |
@@ -97,8 +97,11 @@ preserves both bodies in a conflict. A remote change to the clean open
 draft sets `writer.reload`. Applied IDs are also in `account.touched`.
 
 Ask's provider and missing-key controls go directly to AI Provider in
-Settings. The offscreen account proof exercises that path with fake keys
-and delivers a remote edit before the native editor's checkpoint.
+Settings. Save appears only after entering a key. Model edits are written
+after 300 ms or at the end of editing. Switching providers flushes the
+pending model to the provider that owned the field. The offscreen account
+proof checks this with fake keys and delivers a remote edit before the
+native editor's checkpoint.
 
 `request_import` serializes local source catalog writes. Each page saves
 its cursor and the set of missing Readwise documents. A manual refresh
@@ -107,14 +110,32 @@ in the temporary folder. Source imports and sync reopen the library under
 the same lock before modifying its index. Automatic live source updates
 require sign-in. A user can still request imports or refreshes directly.
 Local fixture reads can resume interrupted imports without a live account.
+If a source has no per-item retry list, a skipped document holds back
+its import timestamp. The open book is excluded from progress uploads.
+
+Save Link and the App Group consumer both use `NetworkPages`. A worker
+checks the HTTP status, type, 25 MiB size limit and final web address,
+then uses Foundation's IANA charset conversion and Latin-1 fallback.
+The page's final URL determines its library ID. Headless downloads
+validate every hop against the loopback fixture before following it.
+
+On launch and foreground entry, signed-in sessions schedule at most
+one article repair pass. It asks the library for unfinished articles,
+visits sites serially, stops on an offline error and reopens the index
+under the lock before applying a change. Sign-out cancels the pass.
+Isolated runs require `INKLING_FINISH_ARTICLES=1` to exercise it.
 
 The iPhone build embeds InklingShare. Both bundles use the app's
 `InklingAppGroup` value. The build renders a shared
 entitlement file beside the unsigned products and embeds the group in
 both Simulator executables. The device app and its extension require
 the same group when provisioned.
-The extension queues one validated web URL. The app downloads it and
-removes the queue file after saving. Temporary runs only consume the
+The extension queues one validated web URL. A bare domain detected in
+plain text defaults to HTTPS. An explicit HTTP scheme is preserved.
+The foreground app removes the receipt only after saving the article
+and its routing. It checks cancellation between links and rescans for
+new arrivals. Failed links stay queued for retry. Details offers Copy
+link without discarding the receipt. Temporary runs only consume the
 isolated proof bundle's group with `INKLING_TEST_SHARE=1`.
 
 Ask adds a request-local `core.ai.Events` sink on the worker.
@@ -134,6 +155,9 @@ main queue. Never inspect the root or window store from a worker.
 - `compare/app/compare.sh` runs Swift/Blood travel, dock and folding
   comparisons, checks the demo against Swift and exercises missing artwork
   offline. The portable driver uses a test hash. The app uses CommonCrypto.
+- On a hosted Mac, `compare/app/pages.sh` compiles the Swift loader from
+  the checkout and compares each response, resolved URL or error to Blood
+  against the same ephemeral loopback server.
 - `INKLING_PROVE_ACCOUNT=1 app/snap.sh mac` also stages two demo feeds, a
   newsletter and a saved link. It exercises sign-in, settlement, feeds,
   Readwise and sign-out against the temporary fake server.
