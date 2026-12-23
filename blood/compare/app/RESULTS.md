@@ -172,3 +172,42 @@ The demo still had seven Inbox rows where Swift's separate account
 fixture had four. This fast run lacked the three fixture books. Settings
 showed the new Account, Profile, Reading and Feeds layouts and the Save
 Link footer. The Archive and Highlights windows changed after this run.
+
+### Mac at 143aef9
+
+[51247171079](https://github.com/tobygodat/apple-cloud/actions/runs/51247171079)
+passed `blood check`, `blood lint` with advice and 272/272 workspace tests.
+Swift's two MacSnapshots methods and the Blood offscreen harness passed.
+All 59 PNGs were inspected, including the separate Archive and Highlights
+windows, toolbar, settings, account, feeds and the Save Link sheet.
+
+The first column of counts isolates the sidebar and list, the leftmost
+578 × 800 pixels of each native-resolution sRGB image. The second
+includes the entire 1,280 × 800 frame. The reader shows the text preview
+in Blood. Swift shows the painting in Inbox and a loading spinner in
+both Library captures. The Swift comfortable capture caught a fade.
+
+| Mac screen | Sidebar and list differing / 462,400 | Full frame differing / 1,024,000 |
+| --- | ---: | ---: |
+| [Inbox Light](images/lists/mac-light.png) | 34,364 | 248,302 |
+| [Inbox Dark](images/lists/mac-dark.png) | 39,669 | 248,972 |
+| Feeds Light | 33,745 | 186,462 |
+| Feeds Dark | 39,021 | 183,177 |
+| Library Light | 32,705 | 115,593 |
+| Library Dark | 50,583 | 161,550 |
+| Comfortable Light | 46,465 | 261,737 |
+
+The row artwork, bylines, filter labels and selections are close. Title
+bar tint, traffic lights, row baselines, separators, progress marks and
+search focus differ. The settings backgrounds, controls and weights
+differ visibly. Reading Settings differed at 266,812 / 277,200 pixels in
+Light and 274,531 in Dark. Save Link differed at 9,412 / 92,000 and
+25,381 / 92,000. The Archive has a permanent Bring Back action. Some
+panels use different heights. There is no pixel parity claim.
+
+At the same revision Linux passed check, lint, the 85 release tests,
+the 30,008 comparisons and all three unsigned builds. The Linux
+development workspace run passed 254 with 18 linker refusals as before.
+Both iOS bundles and their embedded extension declare the same app group
+as the generated entitlements. Signing and provisioning were outside
+this run.
