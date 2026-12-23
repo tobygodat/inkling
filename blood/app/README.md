@@ -31,7 +31,7 @@ pub fn example_action(db: native.Obj) needs { native.Apple } {
 }
 ```
 
-Reserve tags 100–999 for new actions. Tags 1000 and above open catalog
+Tags 600–899 belong to Profile, Settings, Sources and Account. Tags 1000 and above open catalog
 rows. `place` uses a top-left origin on both platforms. Use `baseline` for
 label/value pairs. `Layout` includes Dynamic Type, safe areas, keyboard and
 dock. Mount once, update on state changes and hide inactive views. A
@@ -48,7 +48,12 @@ one reload. Use its stable `id` across reloads.
 | registry.blood, sidebar.blood | Screen order, phone dock and Mac sidebar |
 | state.blood, layout.blood | Page transition, scroll intent and geometry |
 | header.blood, narrowing.blood | Root navigation item, search, filters and removable chips |
-| shortcuts.blood, profile.blood | Pinned destinations, tab state and native pushes |
+| shortcuts.blood, profile.blood, customize.blood | Pinned destinations, tab state and native pushes |
+| collection.blood, scrub.blood, archive.blood | UIKit collection document, adjacent filter pages and row actions |
+| account.blood, account_form.blood, oauth.blood | Serialized account operations, sync and system sign-in |
+| source_jobs.blood, source_import.blood, source_store.blood | Worker, pagination, native library adapter and fixture transport |
+| preferences.blood, mac_settings.blood, portrait.blood | Settings screens and device-local profile portrait |
+| shared_inbox.blood, ../share | App Group queue consumer and extension |
 | list.blood, catalog.blood | Visible rows, filtering and on-disk metadata |
 | detail.blood | Single-chapter or document preview for later reader and writer work |
 | overlays.blood, jobs.blood | Save Link and Ask controls, request submission and completion |
@@ -65,8 +70,37 @@ the shell. Keep those pushes out of the custom page pan.
 `services.blood` owns the `Services` bundle. Library projects
 `books.library` and `core.documents` into window-owned metadata arrays.
 `Documents.read/write` propagate file errors. Settings uses `core.store`
-and patches only the changed JSON fields on a fresh read. Sync still uses
-`Offline`. Ask adds a request-local `core.ai.Events` sink on the worker.
+and patches only the changed JSON fields on a fresh read. API keys and
+source tokens use `native.Keychain`. Source tokens use a separate service
+and stay on the device. A temporary data directory, snapshots, fake AI or
+memory keys select isolated credentials and fake transports.
+
+`account_job` serializes operations on a dispatch worker. `SyncClient.fetch`
+prepares a delivery there. `landed` takes ownership on the main queue,
+reopens the latest library under the index lock and calls `apply`. Only
+successful applies can add receipts to `account.settled`. The next fetch
+offers them to the server. Unacknowledged receipts survive for retry.
+While signed out, the account worker only accepts a sign-in request.
+
+The writer can call `writer_sync_state(db,open,held)` on the main thread
+when its active document, dirty state, review or Ask state changes.
+Supply an empty list and no open ID when closing. Until the writer supplies
+this state, the shell holds the open document conservatively. Applied
+document IDs are in `account.touched`. Call `sync_soon(db)` after saving.
+
+`request_import` serializes local source catalog writes. Each page saves
+its cursor and the set of missing Readwise documents. A manual refresh
+also retries skipped IDs. The fixture transport reads only SourceFixtures
+in the temporary folder. Source imports and sync reopen the library under
+the same lock before modifying its index.
+
+The iPhone build embeds InklingShare. Both bundles use the app's
+`InklingAppGroup` value. Provision the same group on both when signing.
+The extension queues one validated web URL. The app downloads it and
+removes the queue file after saving. Temporary runs only consume the
+isolated proof bundle's group with `INKLING_TEST_SHARE=1`.
+
+Ask adds a request-local `core.ai.Events` sink on the worker.
 Opening the composer does not send anything. Live submission uses the
 selected provider, native Keychain and URLSession. Headless submission
 uses a fake answer. Headless link fetches accept only loopback fixtures.
@@ -83,6 +117,9 @@ main queue. Never inspect the root or window store from a worker.
 - `compare/app/compare.sh` runs Swift/Blood travel, dock and folding
   comparisons, checks the demo against Swift and exercises missing artwork
   offline. The portable driver uses a test hash. The app uses CommonCrypto.
+- `INKLING_PROVE_ACCOUNT=1 app/snap.sh mac` also stages a demo feed, a
+  newsletter and a saved link. It exercises sign-in, settlement, feeds,
+  Readwise and sign-out against the temporary fake server.
 - `app/snap.sh mac stress` renders Light, Dark, Settings and a compact resize,
   then runs 1,000 cycles with zombies and leaks on macOS.
 - With `../books/fetch-fixtures.sh` complete, `app/snap.sh iphone` runs
