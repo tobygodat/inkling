@@ -1053,9 +1053,106 @@ priv fn handle_worker_bridge(line: str, reader_slot: std.sync.Shared<std.sync.Mu
         }
         apply_lib_outcome(mut lib1, move dn_out)
         if lib1.entries().len != 1 { return "{\"ok\":false,\"step\":\"lib_dn_count\"}" }
-        if lib1.highlights(bid) != [hl] { return "{\"ok\":false,\"step\":\"lib_dn_hl\"}" }
+        if lib1.highlights(bid) != [hl.clone()] { return "{\"ok\":false,\"step\":\"lib_dn_hl\"}" }
         let loaded_img = std.sys.Fs.read(std.path.join(std.path.join(lib1_dir, books.import.image_dir(bid)), "1.png")) ?? []
         if loaded_img != b"\x89PNG\r\n\x1a\npng" { return "{\"ok\":false,\"step\":\"lib_dn_img\"}" }
+
+        // Step 5b: 505 highlights batching (500 + 5) + Article with artwork (0.lead + 0.icon) + artwork_repair against real Worker!
+        let big_hls: Vec<books.highlights.Highlight> = [hl.clone()]
+        for i in 1u64..505u64 {
+            big_hls.push(books.highlights.Highlight {
+                chapter: 0,
+                start: i,
+                end: i + 1,
+                words: "H$i",
+                made: 1_700_000_200_000 + i,
+            })
+        }
+        let _ = try lib0.set_highlights(bid, big_hls.view_of())
+
+        let art_url = "https://shore.example/worker-art"
+        let aid = books.import.book_id(std.bytes.of_str(art_url).view_of())
+        let art_book = books.book.Book {
+            id: aid.clone(),
+            title: "Worker Article",
+            author: .Some("Ana"),
+            format: books.book.Format.Article,
+            parser: books.book.PARSER,
+            chapters: [books.book.Chapter { title: .None, text: "# Worker Article\n\nWaves rolled in.\n" }],
+            source: .Some(books.book.Source { url: art_url, site: .Some("Shore"), published: .None, excerpt: .Some("Lead") }),
+        }
+        let _ = try store_book_json(lib0_dir, art_book)
+        let lead_res = try books.library.store_artwork(lib0_dir, aid, books.import.Artwork.Lead, b"\xff\xd8\xfflead")
+        let lead_rel: Option<str> = match lead_res { .Ok(v) => v, .Err(_) => .None }
+        let icon_res = try books.library.store_artwork(lib0_dir, aid, books.import.Artwork.Icon, b"\x89PNG\r\n\x1a\nicon")
+        let icon_rel: Option<str> = match icon_res { .Ok(v) => v, .Err(_) => .None }
+        let _ = try lib0.record(books.library.Entry {
+            id: aid.clone(),
+            title: "Worker Article",
+            author: .Some("Ana"),
+            format: books.book.Format.Article,
+            position: books.book.Position { chapter: 0, fraction: 0.0f32 },
+            added: 1_700_000_005,
+            chapters: 1,
+            cover: .None,
+            position_at: 0,
+            site: .Some("Shore"),
+            words: 5,
+            excerpt: .Some("Lead"),
+            picture: lead_rel,
+            icon: icon_rel,
+            inbox: true,
+        })
+
+        let up2_res = try sync.library_sync(api, lib0_dir)
+        let up2_out = match up2_res {
+            .Ok(o) => o
+            .Err(e) => return "{\"ok\":false,\"step\":\"lib_up2\",\"error\":${std.json.encode(e.display())}}"
+        }
+        if !up2_out.problems.is_empty() {
+            return "{\"ok\":false,\"step\":\"lib_up2_problems\",\"problems\":${std.json.encode(up2_out.problems)}}"
+        }
+
+        let dn2_res = try sync.library_sync(api, lib1_dir)
+        let dn2_out = match dn2_res {
+            .Ok(o) => o
+            .Err(e) => return "{\"ok\":false,\"step\":\"lib_dn2\",\"error\":${std.json.encode(e.display())}}"
+        }
+        apply_lib_outcome(mut lib1, move dn2_out)
+        if lib1.highlights(bid).len() != 505 {
+            return "{\"ok\":false,\"step\":\"lib_dn2_hl_count\",\"n\":${lib1.highlights(bid).len()}}"
+        }
+        let .Some(art1) = lib1.entry(aid) else {
+            return "{\"ok\":false,\"step\":\"lib_dn2_art_missing\"}"
+        }
+        let .Some(icon1_path) = lib1.icon_path(art1) else {
+            return "{\"ok\":false,\"step\":\"lib_dn2_icon_missing\"}"
+        }
+        if (std.sys.Fs.read(icon1_path) ?? []) != b"\x89PNG\r\n\x1a\nicon" {
+            return "{\"ok\":false,\"step\":\"lib_dn2_icon_bytes\"}"
+        }
+        // Delete icon on dev1 and prove artwork_repair recovers it from real Worker!
+        let _ = try std.sys.Fs.remove(icon1_path)
+        let rep_res = try sync.library_sync(api, lib1_dir)
+        let rep_out = match rep_res {
+            .Ok(o) => o
+            .Err(e) => return "{\"ok\":false,\"step\":\"lib_repair\",\"error\":${std.json.encode(e.display())}}"
+        }
+        if rep_out.artwork.len() != 1 || (std.sys.Fs.read(icon1_path) ?? []) != b"\x89PNG\r\n\x1a\nicon" {
+            return "{\"ok\":false,\"step\":\"lib_repair_verify\"}"
+        }
+        apply_lib_outcome(mut lib1, move rep_out)
+
+        // Step 5c: Full SyncClient.fetch() + SyncClient.apply() (exercises sync.run + /v1/readwise + refresh rotation).
+        let fetch_res = try client0.fetch()
+        let pending = match fetch_res {
+            .Ok(p) => p
+            .Err(e) => return "{\"ok\":false,\"step\":\"client_fetch\",\"error\":${std.json.encode(client_err_msg(e))}}"
+        }
+        let apply_res = try client0.apply(mut pending, mut lib0, .None, [])
+        if apply_res is .Err(e) {
+            return "{\"ok\":false,\"step\":\"client_apply\",\"error\":${std.json.encode(client_err_msg(e))}}"
+        }
 
         // Step 6: Save URL -> incoming sync imports & settles it on dev1!
         let save_res = try client0.save_url("https://example.com/blood-worker-test", .Some("<!doctype html><html><head><title>Saved</title></head><body><article><p>Hello from Blood client to real Worker.</p></article></body></html>"))
@@ -1116,6 +1213,19 @@ priv fn handle_worker_bridge(line: str, reader_slot: std.sync.Shared<std.sync.Mu
             if !(list_res is .Ok(_)) { return "{\"ok\":false,\"step\":\"feeds\"}" }
         }
 
+        // Step 8b: Verify real Worker 401 on invalid bearer token maps to Error.SignedOut,
+        // and invalid refresh token maps to Error.SignedOut.
+        let bad_api = sync.Api.new(server, "invalid-bearer-token")
+        let bad_res = try bad_api.send(sync.Method.Get, "/v1/documents", sync.Body.None)
+        if bad_res != .Err(sync.Error.SignedOut) {
+            return "{\"ok\":false,\"step\":\"bad_bearer_not_signed_out\"}"
+        }
+        let bad_sign_in = sync.SignIn { server: server.clone(), client_id: sign_in.client_id.clone(), refresh_token: "revoked-refresh-token" }
+        let bad_ref = try bad_sign_in.token()
+        if bad_ref != .Err(sync.Error.SignedOut) {
+            return "{\"ok\":false,\"step\":\"bad_refresh_not_signed_out\"}"
+        }
+
         // Step 9: Sign-out clears credentials and subsequent operations fail SignedOut without hitting network.
         let so_res = try client0.sign_out()
         if so_res is .Err(e) {
@@ -1134,7 +1244,7 @@ priv fn handle_worker_bridge(line: str, reader_slot: std.sync.Shared<std.sync.Mu
         out_w.field_bool("ok", true)
         out_w.field_u64("docs", 1)
         out_w.field_u64("books", lib1.entries().len)
-        out_w.field_u64("highlights", 1)
+        out_w.field_u64("highlights", lib1.highlights(bid).len())
         out_w.field_str("saved_id", saved.id)
         out_w.field_bool("readwise_tested", rw_connected)
         out_w.field_str("followed_title", followed_title)
