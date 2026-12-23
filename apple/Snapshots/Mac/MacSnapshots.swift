@@ -344,6 +344,39 @@ final class MacSnapshots {
         #expect(endTop > newTop)
     }
 
+    /// Walden as an older parser stored it, its first chapter in two, and read to the middle of the second.
+    @Test func aBookReadAgainOpensAtItsWords() async throws {
+        let id = try #require(shelf.books.first { $0.title == "Walden" }).id
+        let folder = URL(filePath: shelf.library.folder())
+        let (stored, index) = (folder.appending(path: "books/\(id).json"), folder.appending(path: "library.json"))
+        let object = { (url: URL) throws -> [String: Any] in try #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]) }
+
+        var book = try object(stored)
+        var chapters = try #require(book["chapters"] as? [[String: Any]])
+        let paragraphs = try #require(chapters[0]["text"] as? String).components(separatedBy: "\n\n")
+        let half = paragraphs.count / 2
+        let second = paragraphs[half...].joined(separator: "\n\n")
+        chapters[0]["text"] = paragraphs[..<half].joined(separator: "\n\n") + "\n"
+        chapters.insert(["title": "Further On", "text": second], at: 1)
+        (book["chapters"], book["parser"]) = (chapters, 1)
+        try JSONSerialization.data(withJSONObject: book).write(to: stored)
+        var library = try object(index)
+        var entries = try #require(library["books"] as? [[String: Any]])
+        let at = try #require(entries.firstIndex { $0["id"] as? String == id })
+        (entries[at]["chapters"], entries[at]["position"]) = (3, ["chapter": 1, "fraction": 0.5])
+        library["books"] = entries
+        try JSONSerialization.data(withJSONObject: library).write(to: index)
+
+        let relaunched = try Shelf(folder: data)
+        #expect(relaunched.item(id)?.chapters == 3)
+        let read = try await relaunched.open(id)
+        let item = try #require(relaunched.item(id))
+        #expect(read.chapters.count == 2 && item.chapters == 2 && item.chapter == 0)
+        let whole = Double(paragraphs.joined(separator: "\n\n").count)
+        let expected = 1 - Double(second.count) / whole / 2
+        #expect(abs(Double(item.fraction) - expected) < 0.01, "the item the reader opens with is at the same words")
+    }
+
     @Test func chaptersAndFootnotes() async throws {
         let walden = try #require(shelf.books.first { $0.title == "Walden" })
         let book = try await shelf.open(walden.id)

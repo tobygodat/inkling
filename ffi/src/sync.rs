@@ -279,8 +279,8 @@ impl SyncClient {
                     books_added += 1;
                 }
             }
-            for (id, position, at) in synced.library.positions {
-                if lib.take_position(&id, position, at)? {
+            for (id, position, chapters, at) in synced.library.positions {
+                if lib.take_position(&id, position, chapters, at)? {
                     positions_updated += 1;
                 }
             }

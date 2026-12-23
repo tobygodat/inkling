@@ -3,7 +3,8 @@
 //! A book's id is the hash of its file (or canonical URL for an article) and books are only added,
 //! so books never conflict: each device sends up what the server lacks and brings down what it
 //! lacks. A position carries when it moved, and the later one wins in both directions, so it
-//! follows the device read last. Incoming raw HTML pages (saved URLs, feed items and newsletters)
+//! follows the device read last. It is sent as a place in the chapters the server has, which may
+//! be those of an older parse. Incoming raw HTML pages (saved URLs, feed items and newsletters)
 //! are parsed here with `inkling-books` (`prepare_article`, TOB-534) so there is only one parser.
 //!
 //! [`sync`] runs off the UI thread. It stores the parsed files and covers it brings down (they
@@ -92,8 +93,8 @@ struct ServerHighlight {
 pub struct Outcome {
     /// Books another device added. Their parsed files and covers are already stored.
     pub books: Vec<Entry>,
-    /// Places read on another device after this one, and when.
-    pub positions: Vec<(BookId, Position, u64)>,
+    /// Places read on another device after this one, how many chapters the server's copy has, and when.
+    pub positions: Vec<(BookId, Position, usize, u64)>,
     /// Readwise uploads, saved URLs, feed items and newsletters, parsed and stored.
     pub imported: Vec<Prepared>,
     /// Missing artwork found for existing articles. Never count it as a new import.
@@ -140,10 +141,11 @@ pub fn sync(api: &Api, dir: &Path) -> Result<Outcome, Error> {
         }
         match there {
             Some(b) if b.position_at > entry.position_at => {
-                out.positions.push((entry.id.clone(), Position { chapter: b.chapter, fraction: b.fraction }, b.position_at));
+                out.positions.push((entry.id.clone(), Position { chapter: b.chapter, fraction: b.fraction }, b.chapters, b.position_at));
             }
             _ if entry.position_at > there.map_or(0, |b| b.position_at) => {
-                let position = json!({ "chapter": entry.position.chapter, "fraction": entry.position.fraction, "at": entry.position_at });
+                let place = entry.position_among(there.map_or(entry.chapters, |b| b.chapters));
+                let position = json!({ "chapter": place.chapter, "fraction": place.fraction, "at": entry.position_at });
                 api.send(Method::Put, &format!("/v1/books/{}/position", entry.id.0), Body::Json(position))?;
             }
             _ => {}
@@ -432,6 +434,7 @@ fn download(api: &Api, dir: &Path, row: &Row, problems: &mut Vec<String>) -> Res
         icon: meta.icon,
         inbox: row.inbox,
         newsletter: meta.newsletter,
+        moved: vec![],
     })
 }
 
@@ -456,7 +459,7 @@ fn images(book: &Book) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::Fake;
-    use inkling_books::Chapter;
+    use inkling_books::{Chapter, Moved};
 
     fn book(title: &str) -> Book {
         let id = import::book_id(title.as_bytes());
@@ -553,12 +556,57 @@ mod tests {
 
         // Read further on the phone: the Mac takes that place, and doesn't send its older one back.
         let later = library.entry(&walden.id).unwrap().position_at + 10;
-        on_phone.take_position(&walden.id, Position { chapter: 0, fraction: 0.75 }, later).unwrap();
+        on_phone.take_position(&walden.id, Position { chapter: 0, fraction: 0.75 }, 1, later).unwrap();
         assert_eq!(sync(&api, phone.path()).unwrap(), Outcome::default());
         let back = sync(&api, mac.path()).unwrap();
-        assert_eq!(back.positions, vec![(walden.id.clone(), Position { chapter: 0, fraction: 0.75 }, later)]);
-        assert!(library.take_position(&walden.id, Position { chapter: 0, fraction: 0.75 }, later).unwrap());
-        assert!(!library.take_position(&walden.id, Position { chapter: 0, fraction: 0.1 }, later).unwrap());
+        assert_eq!(back.positions, vec![(walden.id.clone(), Position { chapter: 0, fraction: 0.75 }, 1, later)]);
+        assert!(library.take_position(&walden.id, Position { chapter: 0, fraction: 0.75 }, 1, later).unwrap());
+        assert!(!library.take_position(&walden.id, Position { chapter: 0, fraction: 0.1 }, 1, later).unwrap());
+        assert_eq!(sync(&api, mac.path()).unwrap(), Outcome::default());
+    }
+
+    #[test]
+    fn a_place_crosses_between_two_parses_of_a_book() {
+        let fake = Fake::memory();
+        let api = signed_api(&fake);
+        let (mac, phone) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let text = |n: usize| format!("Part {n} begins here, and goes on.\n");
+        let chapter = |text: String| Chapter { title: None, text };
+        let old = Book { chapters: (0..6).map(|n| chapter(text(n))).collect(), ..book("Parts") };
+        let new = Book { chapters: vec![chapter([text(0), text(1), text(2), text(3)].join("\n")), chapter([text(4), text(5)].join("\n"))], ..old.clone() };
+
+        let mut on_mac = Library::open(mac.path()).unwrap();
+        on_mac.insert(&old).unwrap();
+        on_mac.set_position(&old.id, Position { chapter: 4, fraction: 0.5 }).unwrap();
+        sync(&api, mac.path()).unwrap();
+        let mut on_phone = Library::open(phone.path()).unwrap();
+        on_phone.record(sync(&api, phone.path()).unwrap().books[0].clone()).unwrap();
+
+        // The Mac has the file, so it reads the book again. The phone keeps the text it was sent.
+        let mut upgrade = Prepared::of(&new);
+        upgrade.moved = Some(Moved::all(&old, &new));
+        let mac_entry = on_mac.add(&upgrade).unwrap().clone();
+        assert_eq!((mac_entry.chapters, mac_entry.position.chapter), (2, 1));
+        assert!((mac_entry.position.fraction - 0.25).abs() < 0.02, "the middle of Part 4: {:?}", mac_entry.position);
+        assert_eq!(sync(&api, phone.path()).unwrap(), Outcome::default(), "reading it again moves no other device");
+
+        on_mac.set_position(&old.id, Position { chapter: 0, fraction: 0.875 }).unwrap();
+        sync(&api, mac.path()).unwrap();
+        let (id, place, chapters, at) = sync(&api, phone.path()).unwrap().positions.remove(0);
+        assert!(on_phone.take_position(&id, place, chapters, at).unwrap());
+        let phone_place = on_phone.entry(&id).unwrap().position;
+        assert!(phone_place.chapter == 3 && (phone_place.fraction - 0.5).abs() < 0.03, "the middle of Part 3: {phone_place:?}");
+
+        on_phone.set_position(&id, Position { chapter: 5, fraction: 0.5 }).unwrap();
+        sync(&api, phone.path()).unwrap();
+        let (id, place, chapters, at) = sync(&api, mac.path()).unwrap().positions.remove(0);
+        assert!(on_mac.take_position(&id, place, chapters, at).unwrap());
+        let mac_place = on_mac.entry(&id).unwrap().position;
+        assert!(mac_place.chapter == 1 && (mac_place.fraction - 0.75).abs() < 0.02, "the middle of Part 5: {mac_place:?}");
+
+        // Once the phone has the file too, each still sends the same places.
+        assert_eq!(on_phone.add(&upgrade).unwrap().position, mac_place);
+        assert_eq!(sync(&api, phone.path()).unwrap(), Outcome::default());
         assert_eq!(sync(&api, mac.path()).unwrap(), Outcome::default());
     }
 

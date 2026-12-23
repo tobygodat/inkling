@@ -137,7 +137,17 @@ final class ReaderModel {
         item.minutes.map { max(0, Int((Double($0) * (1 - progress)).rounded(.up))) }
     }
 
-    var highlightRanges: [NSRange] { highlights.compactMap(rendered.range(of:)) }
+    var highlightRanges: [NSRange] { highlights.compactMap(range(of:)) }
+
+    /// Where each highlight is drawn, found once: one that moved is searched for through the book.
+    @ObservationIgnored private var ranges: [Passage: NSRange?] = [:]
+
+    private func range(of passage: Passage) -> NSRange? {
+        if let known = ranges[passage] { return known }
+        let found = rendered.range(of: passage)
+        ranges[passage] = .some(found)
+        return found
+    }
 
     /// The reader's place from the first character on screen; `atEnd` when the text's end shows.
     func scrolled(to line: Anchor, atEnd: Bool) {
@@ -145,6 +155,8 @@ final class ReaderModel {
         anchor = line
         // At a new width the restored line can start earlier than the saved character.
         guard ready else { return }
+        // Its file was added while it was open, which divided it into other chapters.
+        if let now = shelf.item(item.id), now.chapters != item.chapters { return }
         let character = line.character
         let chapterNow = atEnd ? rendered.chapters.count - 1 : rendered.chapter(at: character)
         let span = rendered.chapters[chapterNow]
@@ -189,14 +201,14 @@ final class ReaderModel {
     /// The highlight that covers the whole of `selection`, if one does.
     func highlight(covering selection: NSRange) -> Passage? {
         highlights.first { passage in
-            rendered.range(of: passage).map { NSIntersectionRange($0, selection).length == selection.length && selection.length > 0 } ?? false
+            range(of: passage).map { NSIntersectionRange($0, selection).length == selection.length && selection.length > 0 } ?? false
         }
     }
 
     func highlight(_ selection: NSRange) {
         let made = UInt64(Date().timeIntervalSince1970 * 1000)
-        guard let passage = rendered.passage(for: selection, made: made), let drawn = rendered.range(of: passage) else { return }
-        let overlapped = highlights.filter { rendered.range(of: $0).map { NSIntersectionRange($0, drawn).length > 0 } ?? false }
+        guard let passage = rendered.passage(for: selection, made: made), let drawn = range(of: passage) else { return }
+        let overlapped = highlights.filter { range(of: $0).map { NSIntersectionRange($0, drawn).length > 0 } ?? false }
         shelf.addHighlight(passage, over: overlapped, for: item.id)
     }
 
@@ -224,7 +236,7 @@ final class ReaderModel {
     #endif
 
     func go(to passage: Passage) {
-        guard let location = rendered.range(of: passage)?.location else { return }
+        guard let location = range(of: passage)?.location else { return }
         #if os(macOS)
         narration.stop()
         #else
