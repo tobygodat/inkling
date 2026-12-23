@@ -351,7 +351,10 @@ pub fn style_changes(db: native.Obj) needs { native.Apple } {
     }
     let current = line_span(string,sel)
     let spans: Vec<native.Range> = []
-    if edited != native.nil() { spans.push(line_span(string,span_of(edited))) }
+    // The dictionary owns this NSValue. Copy the range before clearing
+    // writer.edited, which can release its last reference on a keystroke.
+    let change: Option<native.Range> = if edited == native.nil() { .None } else { .Some(span_of(edited)) }
+    if change is .Some(r) { spans.push(line_span(string,r)) }
     if old != native.nil() {
         let last = line_span(string,span_of(old))
         if !reveal || last != current { spans.push(last) }
@@ -360,9 +363,11 @@ pub fn style_changes(db: native.Obj) needs { native.Apple } {
     if reveal { keep_span(db,"writer.revealed",sel) } else { forget(db,"writer.revealed") }
     forget(db,"writer.edited")
     let full = value(db,"writer.full") == 1.0
-    if !full && edited != native.nil() && spans.len() == 1 && spans[0] == current && sel.length == 0 &&
-        sel.location == span_of(edited).location+1 && value(db,"writer.insertion") == 1.0 &&
-        inherited(db,storage,current,sel.location-1) { return }
+    if change is .Some(r) {
+        if !full && spans.len() == 1 && spans[0] == current && sel.length == 0 &&
+            sel.location == r.location+1 && value(db,"writer.insertion") == 1.0 &&
+            inherited(db,storage,current,r.location) { return }
+    }
     save(db,"writer.styling",1.0)
     let done: Vec<native.Range> = []
     for span in spans {
