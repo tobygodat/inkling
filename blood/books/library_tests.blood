@@ -444,3 +444,92 @@ test "a damaged index opens as empty and failed import leaves nothing behind" {
         assert std.sys.Fs.list("/clean/books")?.is_empty()
     }
 }
+
+test "take_position rejects equal timestamp, record tie-breaks newest first, and icon/placeholder edge cases hold" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, host.PureHash, books.import.NoImages, FakeArticleParser } {
+        let lib = books.library.Library.open("/edge")?
+        let b1 = books.book.Book {
+            id: books.book.BookId { value: std.text.repeat("1", 64) },
+            title: "First",
+            author: .None,
+            format: books.book.Format.Epub,
+            parser: books.book.PARSER,
+            chapters: [books.book.Chapter { title: .Some("Ch 1"), text: "One.\n" }],
+            source: .None,
+        }
+        let _ = lib.insert(b1)?
+        assert lib.take_position(b1.id, books.book.Position { chapter: 0, fraction: 0.4f32 }, 1, 1000u64)?
+        // Equal timestamp must be rejected so a stale/replayed sync never overwrites a local place.
+        assert !lib.take_position(b1.id, books.book.Position { chapter: 0, fraction: 0.9f32 }, 1, 1000u64)?
+        assert lib.entry(b1.id) is .Some(e1) && e1.position == books.book.Position { chapter: 0, fraction: 0.4f32 }
+
+        // record with equal `added` inserts before the existing entry with the same timestamp.
+        let e_old = books.library.Entry {
+            id: books.book.BookId { value: std.text.repeat("2", 64) },
+            title: "OldTie",
+            format: books.book.Format.Epub,
+            added: 500u64,
+            chapters: 1,
+        }
+        let e_new = books.library.Entry {
+            id: books.book.BookId { value: std.text.repeat("3", 64) },
+            title: "NewTie",
+            format: books.book.Format.Epub,
+            added: 500u64,
+            chapters: 1,
+        }
+        lib.record(move e_old)?
+        lib.record(move e_new)?
+        let idx_old: u64 = 999
+        let idx_new: u64 = 999
+        let i: u64 = 0
+        while i < lib.entries().len {
+            if lib.entries()[i].title == "OldTie" { idx_old = i }
+            if lib.entries()[i].title == "NewTie" { idx_new = i }
+            i += 1
+        }
+        assert idx_new < idx_old
+
+        // share_icons prefers the newest article's icon on the same site.
+        let html = "<html><head></head><body><article><h1>Notes</h1><p>Body.</p></article></body></html>"
+        let u_old = "https://same.example/old"
+        let u_new = "https://same.example/new"
+        let u_dst = "https://same.example/dst"
+        let a_old = books.import.ArticleParser.parse(u_old, html, false)?.book
+        let a_new = books.import.ArticleParser.parse(u_new, html, false)?.book
+        let a_dst = books.import.ArticleParser.parse(u_dst, html, false)?.book
+        let _ = lib.insert(a_old)?
+        let _ = lib.insert(a_new)?
+        let _ = lib.insert(a_dst)?
+        let png: Vec<u8> = [0x89u8, 'P', 'N', 'G', 13u8, 10u8, 26u8, 10u8]
+        let jpg: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 1u8, 2u8]
+        let p_old = books.library.store_artwork(lib.dir(), a_old.id, books.import.Artwork.Icon, png.view_of())?
+        let p_new = books.library.store_artwork(lib.dir(), a_new.id, books.import.Artwork.Icon, jpg.view_of())?
+        let prep_old = books.library.Prepared.of(a_old)
+        prep_old.icon = p_old
+        let _ = lib.add(prep_old)?
+        let prep_new = books.library.Prepared.of(a_new)
+        prep_new.icon = p_new
+        let _ = lib.add(prep_new)?
+        assert lib.share_icons()?
+        let .Some(dst_entry) = lib.entry(a_dst.id) else { assert false; return }
+        assert dst_entry.icon == .Some("images/${a_dst.id.value}/icon.jpg")
+
+        // unfinished includes a placeholder even when it already has an icon on disk.
+        let u_ph = "https://placeholder.example/post"
+        let ph = books.import.ArticleParser.parse(u_ph, html, false)?.book
+        ph.chapters[0].text = "# Loading\n\nx\n"
+        let _ = lib.insert(ph)?
+        let p_ph = books.library.store_artwork(lib.dir(), ph.id, books.import.Artwork.Icon, png.view_of())?
+        let prep_ph = books.library.Prepared.of(ph)
+        prep_ph.icon = p_ph
+        let _ = lib.add(prep_ph)?
+        let un = lib.unfinished()
+        let found_ph = for item in un {
+            if item.0 == ph.id { break true }
+        } else {
+            false
+        }
+        assert found_ph
+    }
+}

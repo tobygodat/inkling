@@ -280,3 +280,42 @@ test "files the contents list leaves out carry on the chapter before" {
         assert p.chapters[1].title == .Some("Act Two")
     }
 }
+
+test "webp images, ruby rt skipping, cover page fallback, and doc-noteref role work" {
+    provide { std.sys.Random.Fixed } {
+        let webp: Vec<u8> = ['R', 'I', 'F', 'F', 12u8, 0u8, 0u8, 0u8, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' ']
+        let a = zip.Archive.new()
+        a.put("META-INF/container.xml", std.bytes.of_str(r#"<container><rootfiles><rootfile full-path="b.opf"/></rootfiles></container>"#).view_of(), zip.Method.Stored)?
+        a.put("b.opf", std.bytes.of_str(r#"<package><manifest><item id="c" href="cover.xhtml"/><item id="ch" href="ch1.xhtml"/><item id="w" href="pic.webp" media-type="image/webp"/></manifest><spine><itemref idref="c"/><itemref idref="ch"/></spine></package>"#).view_of(), zip.Method.Stored)?
+        a.put("cover.xhtml", std.bytes.of_str(r#"<html><body><img src="pic.webp"/></body></html>"#).view_of(), zip.Method.Stored)?
+        a.put("ch1.xhtml", std.bytes.of_str(r##"<html><body><p><ruby>漢<rt>かん</rt></ruby><a role="doc-noteref" href="#fn1">1</a></p><img src="pic.webp" alt="Photo"/><aside id="fn1"><p>A note.</p></aside></body></html>"##).view_of(), zip.Method.Stored)?
+        a.put("pic.webp", webp.view_of(), zip.Method.Stored)?
+        let epub = a.to_bytes()
+
+        // First spine file named cover.xhtml is skipped from chapters and provides cover().
+        let .Some(cov) = books.epub.cover(epub.view_of()) else { assert false; return }
+        assert cov.extension == "webp"
+
+        let p = books.epub.parse(epub.view_of(), "images/x/")?
+        assert p.chapters.len() == 1
+        assert p.images.len() == 1
+        assert p.images[0].name == "1.webp"
+        assert p.chapters[0].text.contains("漢[^1]")
+        assert !p.chapters[0].text.contains("かん")
+        assert p.chapters[0].text.contains("[^1]: A note.")
+        assert p.chapters[0].text.contains("![Photo](images/x/1.webp)")
+
+        // Path traversal ("..") is rejected both directly and in archive entries.
+        assert !books.epub.is_safe_archive_path("OEBPS/../secret.txt")
+        let bad = zip.Archive.new()
+        bad.put("OEBPS/../secret.txt", std.bytes.of_str("nope").view_of(), zip.Method.Stored)?
+        let bad_bytes = bad.to_bytes()
+        let climbed = try {
+            let _ = books.epub.parse(bad_bytes.view_of(), "")?
+            false
+        } catch {
+            books.epub.EpubError { message } => message.contains("climbs out")
+        }
+        assert climbed
+    }
+}

@@ -612,3 +612,77 @@ test "fragment links inside footnotes survive into markdown" {
     }
 }
 
+test "article parser rejects credentials and single-line pages, escapes title entities, and skips lead when inline image exists" {
+    let fetched = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move fetched)
+    provide { host.PureHash, std.sys.Random.Fixed, RecordingPngFetcher(fetched) } {
+        // 1. URL with userinfo `@` is refused.
+        let bad_cred = try {
+            let _ = importing.parse_article("https://user:pass@shore.example/page", sample_page(), false)?
+            false
+        } catch {
+            books.import.ImportError.BadArticle { why } => why.contains("full web address")
+            books.import.ImportError.Unsupported { .. } => false
+            books.import.ImportError.Unreadable { .. } => false
+            books.import.ImportError.BadEpub { .. } => false
+            books.import.ImportError.BadPdf { .. } => false
+            books.import.ImportError.Scanned => false
+        }
+        assert bad_cred
+
+        // 2. Single-line page (< 2 non-empty lines) is refused with "it has no text to read".
+        //    A scene-break title (`***`) is dropped at chapter start, leaving only the one body line.
+        let one_line_body = std.text.repeat("The tide came in slowly over the flats, and the birds lifted as it reached them. ", 8)
+        let title_only = "<html><head><title>***</title></head><body><article><p>${one_line_body}</p></article></body></html>"
+        let no_body = try {
+            let _ = importing.parse_article("https://shore.example/empty", title_only, false)?
+            false
+        } catch {
+            books.import.ImportError.BadArticle { why } => why == "it has no text to read"
+            books.import.ImportError.Unsupported { .. } => false
+            books.import.ImportError.Unreadable { .. } => false
+            books.import.ImportError.BadEpub { .. } => false
+            books.import.ImportError.BadPdf { .. } => false
+            books.import.ImportError.Scanned => false
+        }
+        assert no_body
+
+        // 3. Entity-like text in `<title>` is escaped once for `<h1>` (not double-decoded as HTML tags).
+        let amp_page = sample_page()
+            .replace("<meta property=\"og:title\" content=\"Notes on the tide\">", "<meta property=\"og:title\" content=\"Salt &amp;amp;lt;b&amp;amp;gt; Tide\">")
+            .replace("<h1>Notes on the tide</h1>", "<h1>Salt &amp;amp;lt;b&amp;amp;gt; Tide</h1>")
+        let parsed_amp = importing.parse_article("https://shore.example/amp", amp_page, false)?
+        assert parsed_amp.book.title == "Salt &lt;b&gt; Tide"
+        assert parsed_amp.book.chapters[0].text.starts_with("# Salt \\&lt;b\\&gt; Tide\n")
+
+        // 4. When an inline image is already fetched, `og:image` lead is NOT fetched.
+        let with_inline_and_og = sample_page().replace(
+            "<meta property=\"og:site_name\" content=\"The Shore\">",
+            "<meta property=\"og:site_name\" content=\"The Shore\"><meta property=\"og:image\" content=\"/unused-lead.png\">",
+        )
+        let parsed_img = importing.parse_article("https://shore.example/inline-and-og", with_inline_and_og, true)?
+        assert parsed_img.lead is .None
+        let seen = std.sync.Shared.with_mutex(fetched) { mut list => list.clone() }
+        let fetched_lead = for u in seen {
+            if u.contains("unused-lead.png") { break true }
+        } else {
+            false
+        }
+        assert !fetched_lead
+    }
+}
+
+test "picture fetcher sends GET with default timeout and strips url fragments" {
+    let state = std.sync.Shared.new_mutex(FakeHttpState {})
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.sys.Clock.Live, host.Http = ScriptedHttp(state), sources.NeverCancelled } {
+        let got = importing.fetch_picture("https://cdn.example/photo.png#frag", importing.PICTURE_TIMEOUT_MS)
+        assert got == .Some(png_bytes())
+        let reqs = std.sync.Shared.with_mutex(state) { mut st => st.calls.clone() }
+        assert reqs.len() == 1
+        assert reqs[0].method == "GET"
+        assert reqs[0].url == "https://cdn.example/photo.png"
+        assert reqs[0].timeout_ms == 15_000u64
+    }
+}
+

@@ -337,3 +337,86 @@ test "hostile or damaged library files return errors without trapping or writing
         assert maps_equal(before, snapshot_tree(dir))
     }
 }
+
+test "mcp enforces dotfile guard, highlight ordering, size cap, search limit clamp, rfc3339 offset, and passage context" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let id = setup_library("/edge")?
+        std.sys.Fs.make_dir_all("/edge/documents")?
+        std.sys.Fs.write("/edge/documents/.secret.md", std.bytes.of_str("top secret"))?
+
+        // Unsorted highlights where chapter 0 has a LARGER start than chapter 1 (catches chapter vs start sort bugs).
+        let lib = books.library.Library.open("/edge/library")?
+        let h_ch1 = books.highlights.Highlight { chapter: 1, start: 5, end: 10, words: "ch1", made: 100 }
+        let h_ch0_b = books.highlights.Highlight { chapter: 0, start: 50, end: 60, words: "ch0_later", made: 50 }
+        let h_ch0_a = books.highlights.Highlight { chapter: 0, start: 50, end: 60, words: "ch0_earlier", made: 10 }
+        lib.set_highlights(books.book.BookId { value: id.clone() }, [h_ch1, h_ch0_b, h_ch0_a])?
+
+        // 0. Missing library/ directory lists as empty [] instead of failing.
+        provide { mcp.Folder("/empty-no-lib") } {
+            let empty_res = call_tool_json("list_books", "{}")?
+            assert !result_is_error(empty_res)
+            assert result_text(empty_res)? == "[]"
+        }
+
+        provide { mcp.Folder("/edge") } {
+            // 1. Dotfile document is rejected even when it exists on disk.
+            assert result_is_error(call_tool_json("read_document", "{\"document_id\":\".secret\"}")?)
+
+            // 2. Highlights sort by (chapter, start, made).
+            let hl_txt = result_text(call_tool_json("list_highlights", "{\"book_id\":\"$id\"}")?)?
+            let arr = std.json.Cursor.new(hl_txt)
+            let words: Vec<str> = []
+            while arr.next_elem()? is .Some(elem) {
+                words.push(elem.field("words")?.as_str()?)
+            }
+            assert words == ["ch0_earlier", "ch0_later", "ch1"]
+
+            // 3. search_library limit=0 clamps up to 1 hit (not 0).
+            let hit_txt = result_text(call_tool_json("search_library", "{\"query\":\"the\",\"limit\":0}")?)?
+            assert std.json.Cursor.new(hit_txt).index(0)?.field("book_id")?.as_str()? == id
+        }
+
+        // 4. RFC 3339 at UTC offset 0 uses "+00:00", never "Z".
+        let ts = mcp.format_local_rfc3339(std.time.Timestamp { ns: 0i64 })
+        assert ts == "1970-01-01T00:00:00+00:00"
+
+        // 5. passage keeps exact CONTEXT (120) chars on each side with ellipses.
+        let left = std.text.repeat("a", 150)
+        let right = std.text.repeat("b", 150)
+        let long_text = "${left}HIT${right}"
+        let p = mcp.passage(long_text, 150u64, 153u64)
+        assert p == "…${std.text.repeat("a", 120)}HIT${std.text.repeat("b", 120)}…"
+    }
+
+    // 6. Oversized sparse file (> 64 MiB) is rejected as an error before reading it into memory.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp-oversize-")?
+        let tmp_dir = tmp.path()
+        let ok_err = try {
+            let docs_dir = std.path.join(tmp_dir, "documents")
+            std.sys.Fs.make_dir_all(docs_dir)?
+            let huge = std.path.join(docs_dir, "huge.md")
+            let fd = std.sys.Fs.open(huge, std.sys.OpenHow.ReadWriteCreateTrunc)?
+            let trunc_ok = try {
+                std.sys.Fs.truncate(fd, 65u64 * 1024u64 * 1024u64)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            std.sys.Fs.close(move fd)?
+            if !trunc_ok {
+                false
+            } else {
+                provide { mcp.Folder(tmp_dir) } {
+                    let res = call_tool_json("read_document", "{\"document_id\":\"huge\"}")?
+                    result_is_error(res) && result_text(res)?.contains("size limit")
+                }
+            }
+        } catch {
+            std.sys.IoError { .. } => false
+            std.json.Bad { .. } => false
+        }
+        tmp.close()?
+        assert ok_err
+    }
+}
