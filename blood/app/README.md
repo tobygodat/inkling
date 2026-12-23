@@ -94,3 +94,10 @@ main queue. Never inspect the root or window store from a worker.
   runner supplies `OUT`. `app/snap.sh` copies PNGs, attachments and result
   bundles there on exit, including after a test failure. Only demo data
   belongs in these public results.
+
+After collecting a paired run, use
+`uv run --no-project --with pillow python compare/app/pixels.py --run out/mac-run/RUN_ID --pairs out/pairs`.
+Swift is on the left. The script reads Xcode's attachment manifests and
+compares every RGB pixel in sRGB without scaling or cropping. It fails for
+missing captures or differing sizes. For partial runs pass individual
+Swift and Blood PNG paths in pairs instead of `--run`.

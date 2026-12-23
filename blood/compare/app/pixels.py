@@ -1,5 +1,6 @@
 """Count changed RGB pixels at native resolution. No resizing or alignment."""
 import argparse
+import json
 from pathlib import Path
 from io import BytesIO
 from PIL import Image, ImageChops, ImageCms
@@ -13,9 +14,22 @@ def srgb(path):
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--pairs", type=Path, help="Also write side-by-side PNGs with Swift on the left")
-parser.add_argument("files", nargs="+", type=Path, help="Alternating reference and Blood screenshots")
+parser.add_argument("--run", type=Path, help="Compare both Inbox tones in a paired runner output directory")
+parser.add_argument("files", nargs="*", type=Path, help="Alternating reference and Blood screenshots")
 args = parser.parse_args()
-if len(args.files) % 2:
+def phone(folder, tone):
+    manifest = json.loads((folder / "manifest.json").read_text())
+    for test in manifest:
+        for item in test["attachments"]:
+            if item["suggestedHumanReadableName"].startswith(tone + "-shell_"):
+                return folder / item["exportedFileName"]
+    raise ValueError(f"Missing {tone} shell capture in {folder}")
+
+if args.run:
+    for tone in ("light", "dark"):
+        args.files.extend(args.run / side / f"{tone}-inbox.png" for side in ("swift", "mac"))
+        args.files.extend(phone(args.run / "iphone" / side, tone) for side in ("reference", "shots"))
+if not args.files or len(args.files) % 2:
     parser.error("expected a Blood screenshot after every Swift screenshot")
 
 for left, right in zip(args.files[::2], args.files[1::2], strict=True):
