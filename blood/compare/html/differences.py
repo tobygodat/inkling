@@ -16,6 +16,7 @@ for index,line in enumerate(open('target/suites.jsonl'),1):
     group=f.split('/')[-1]
     if isinstance(actual,str) and actual in ('surrogate','scripted'):stage=actual
     elif 'tokenizer/' in f:stage='XML compatibility'
+    elif '<selectedcontent>' in source:stage='selectedcontent cloning'
     elif state:stage='context '+state
     elif '<template' in source:stage='template'
     elif '<noscript' in source:stage='scripting mode'
