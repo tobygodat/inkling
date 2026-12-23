@@ -98,6 +98,7 @@ priv fn native_trace(db: native.Obj, trace: str) -> u8 needs { Library,native.Ap
     let editor = node(db,"writer.editor")
     let manager = native.get(editor,c"undoManager")
     if manager == native.nil() || steps.is_empty() { return 38 }
+    let detail = ""
     let first = 0u64
     let seen = 0u64
     let bad = 0u64
@@ -123,7 +124,10 @@ priv fn native_trace(db: native.Obj, trace: str) -> u8 needs { Library,native.Ap
             if step.op == 1 {
                 native.Apple.marked(editor,native.Apple.sel(c"setMarkedText:selectedRange:replacementRange:"),native.string("かん"),native.Range { location: 2,length: 0 },range)
                 if composing(editor) { composed += 1 }
-                if native.text(node(db,"writer.disk")) != original { bad += 1 }
+                if native.text(node(db,"writer.disk")) != original {
+                    bad += 1
+                    detail.push("\n$seen provisional text checkpointed")
+                }
             }
             let dest = if step.op == 1 { native.Apple.selection(editor,native.Apple.sel(c"markedRange")) } else { range }
             native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),native.string(step.fragment),dest)
@@ -131,10 +135,15 @@ priv fn native_trace(db: native.Obj, trace: str) -> u8 needs { Library,native.Ap
         }
         let path = "${directory(db)}/documents/${native.text(node(db,"writer.id"))}.md"
         let disk = native.send(native.Apple.cls(c"NSData"),c"dataWithContentsOfFile:",native.string(path))
-        if disk == native.nil() || std.text.from_utf8_lossy(native.bytes(disk)) != step.expected { bad += 1 }
+        let saved = std.text.from_utf8_lossy(native.bytes(disk))
+        let live = writer_body(db) ?? return 51
+        if disk == native.nil() || saved != step.expected || live != step.expected {
+            bad += 1
+            detail.push("\n$seen op ${step.op} marked ${composing(editor)} dirty ${value(db,"writer.dirty")} undo ${native.get(manager,c"canUndo").bits()} expected ${std.json.encode(step.expected)} live ${std.json.encode(live)} saved ${std.json.encode(saved)}")
+        }
         if bad > 0 && first == 0 { first = seen }
     }
-    let summary = "Native TextKit disk comparisons ${steps.len()}, marked compositions $composed, mismatches $bad (first $first)"
+    let summary = "Native TextKit disk comparisons ${steps.len()}, marked compositions $composed, mismatches $bad (first $first)$detail"
     let _ = native.msg_two(native.data(summary),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/trace.txt"),native.num(1))
     if bad == 0 && composed > 0 { 0 } else { 41 }
 }
