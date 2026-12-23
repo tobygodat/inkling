@@ -5,12 +5,14 @@
 //!   write the same.
 //! - `originals/<id>.epub` or `.pdf`: the file as it was added, so a newer parser can read it
 //!   again without the reader adding the book again.
-//! - `images/<id>/<n>.<ext>`: the images the chapters show.
+//! - `images/<id>/<n>.<ext>`: the images the chapters show, `icon.<ext>` for an article's site, and
+//!   `asked` once that site has been asked for what the article lacks.
 //! - `covers/<id>.<ext>`: the cover image an EPUB names.
 //! - `highlights/<id>.json`: the passages the reader highlighted (`crate::highlights`).
 //!
 //! Every write goes to a temporary file first and is renamed into place, the parsed book last.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -367,6 +369,54 @@ impl Library {
         Ok(true)
     }
 
+    /// The articles to ask their sites about for [`finish_article`], with their addresses: the first
+    /// of each site whose icon no article has yet, and each one kept only as a placeholder. An article
+    /// is asked about once, so what a site won't give is left alone.
+    pub fn unfinished(&self) -> Vec<(BookId, String)> {
+        let mut sites = HashSet::new();
+        let articles = self.entries.iter().filter(|e| e.format == Format::Article && !e.newsletter && !asked_path(&self.dir, &e.id).exists());
+        articles
+            .filter(|e| !self.has_icon(e) || e.words < 20)
+            .filter_map(|e| {
+                let book = self.load(&e.id).ok()?;
+                let url = book.source.as_ref().map(|s| s.url.clone()).filter(|url| url.starts_with("http"))?;
+                let site = host(&url)?;
+                (is_placeholder(&book) || (!self.has_icon(e) && sites.insert(site))).then(|| (e.id.clone(), url))
+            })
+            .collect()
+    }
+
+    /// Gives each article without its site's icon the one another article from that site has.
+    /// Returns whether any got one.
+    pub fn share_icons(&mut self) -> io::Result<bool> {
+        let (with, without): (Vec<_>, Vec<_>) = self.entries.iter().filter(|e| e.format == Format::Article && !e.newsletter).partition(|e| self.has_icon(e));
+        if with.is_empty() || without.is_empty() {
+            return Ok(false);
+        }
+        let site = |e: &Entry| self.load(&e.id).ok().and_then(|book| host(&book.source.as_ref()?.url));
+        let icons: HashMap<String, PathBuf> = with.iter().rev().filter_map(|e| Some((site(e)?, self.icon_path(e)?))).collect();
+        let mut given = vec![];
+        for entry in without {
+            let Some(icon) = site(entry).and_then(|site| icons.get(&site)) else { continue };
+            if let Some(path) = store_artwork(&self.dir, &entry.id, Artwork::Icon, &fs::read(icon)?)? {
+                given.push((entry.id.clone(), path));
+            }
+        }
+        for (id, path) in &given {
+            if let Some(entry) = self.entries.iter_mut().find(|e| &e.id == id) {
+                entry.icon = Some(path.clone());
+            }
+        }
+        if !given.is_empty() {
+            self.save()?;
+        }
+        Ok(!given.is_empty())
+    }
+
+    fn has_icon(&self, entry: &Entry) -> bool {
+        self.icon_path(entry).is_some_and(|path| path.is_file())
+    }
+
     /// A book's highlights, in reading order.
     pub fn highlights(&self, id: &BookId) -> Vec<Highlight> {
         highlights::load(&self.dir, id)
@@ -446,32 +496,12 @@ pub fn prepare(dir: &Path, path: &Path) -> Result<Prepared, ImportError> {
 /// stored keeps its prose and reading state when missing images and notes are restored.
 pub fn prepare_article(dir: &Path, url: &str, html: &str, fetch: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Result<Prepared, ImportError> {
     let id = crate::article::article_id(url);
-    if let Ok(mut book) = load(dir, &id) {
-        let mut before = None;
-        let mut kept = 1.0;
-        if let Some(upgrade) = recover_article(dir, &book, url, html, fetch)? {
-            before = Some(titles(&book));
-            let length = |book: &Book| book.chapters.iter().map(|c| shown(&c.text)).sum::<usize>().max(1) as f32;
-            kept = (length(&book) / length(&upgrade)).min(1.0);
-            book = upgrade;
-        }
-        let mut prepared = Prepared::of(&book);
-        prepared.before = before;
-        prepared.kept = kept;
-        let head = crate::article::head_images(html, url);
-        prepared.picture = prepared.picture.filter(|path| dir.join(path).is_file());
-        for (kind, slot) in [(Artwork::Lead, &mut prepared.picture), (Artwork::Icon, &mut prepared.icon)] {
-            if slot.is_some() {
-                continue;
-            }
-            *slot = stored_image(dir, &id, kind);
-            if slot.is_none()
-                && let Some((_, bytes)) = head.fetch(kind, fetch)
-            {
-                *slot = store_artwork(dir, &id, kind, &bytes).map_err(|e| ImportError::Unreadable(e.to_string()))?;
-            }
-        }
-        return Ok(prepared);
+    if let Ok(book) = load(dir, &id) {
+        let upgrade = match recover_text(dir, &book, url, html, fetch)? {
+            None => recover_notes(dir, &book, url, html)?,
+            recovered => recovered,
+        };
+        return restored(dir, &book, upgrade, url, html, &[Artwork::Lead, Artwork::Icon], fetch);
     }
     let parsed = crate::article::parse(url, html, fetch)?;
     let lead = parsed.lead.clone();
@@ -485,27 +515,96 @@ pub fn prepare_article(dir: &Path, url: &str, html: &str, fetch: &mut dyn FnMut(
     Ok(prepared)
 }
 
-/// Recover the streaming placeholder or bring back missing notes. A fresh
-/// copy of the site may have changed since the reader saved it. Only add
-/// notes when removing their markup gives back exactly the saved prose.
-fn recover_article(dir: &Path, book: &Book, url: &str, html: &str, fetch: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Result<Option<Book>, ImportError> {
-    let [old] = book.chapters.as_slice() else { return Ok(None) };
-    let placeholder = old.text.split_once('\n').is_some_and(|(_, text)| text.trim() == "x");
-    if !placeholder && (old.text.contains("\n[^1]:") || !["footnote", "doc-noteref", "sidenote", "marginnote"].iter().any(|s| html.contains(s))) {
+/// Gives an article what it was saved without: its site's icon, or its words when only the page's
+/// loading placeholder was kept. `html` is the page as it is served now, or nothing when it can't be
+/// had. Nothing else about the article changes, and [`Library::unfinished`] never names it again.
+pub fn finish_article(dir: &Path, id: &BookId, html: &str, fetch: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Result<Prepared, ImportError> {
+    let unreadable = |e: io::Error| ImportError::Unreadable(e.to_string());
+    let book = load(dir, id).map_err(unreadable)?;
+    let url = book.source.as_ref().map(|s| s.url.clone()).unwrap_or_default();
+    let finished = recover_text(dir, &book, &url, html, fetch).and_then(|text| restored(dir, &book, text, &url, html, &[Artwork::Icon], fetch));
+    let asked = asked_path(dir, id);
+    fs::create_dir_all(asked.parent().unwrap_or(dir)).and_then(|()| write_atomic(&asked, b"")).map_err(unreadable)?;
+    finished
+}
+
+/// Says that an article's site has been asked for what the article lacks.
+fn asked_path(dir: &Path, id: &BookId) -> PathBuf {
+    dir.join(import::image_dir(id)).join("asked")
+}
+
+/// What the library records of a stored article once `upgrade` has taken `book`'s place, with the
+/// artwork of `kinds` it lacks fetched from the page.
+fn restored(
+    dir: &Path,
+    book: &Book,
+    upgrade: Option<Book>,
+    url: &str,
+    html: &str,
+    kinds: &[Artwork],
+    fetch: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
+) -> Result<Prepared, ImportError> {
+    let mut prepared = Prepared::of(upgrade.as_ref().unwrap_or(book));
+    if let Some(upgrade) = &upgrade {
+        let length = |book: &Book| book.chapters.iter().map(|c| shown(&c.text)).sum::<usize>().max(1) as f32;
+        prepared.before = Some(titles(book));
+        prepared.kept = (length(book) / length(upgrade)).min(1.0);
+    }
+    prepared.picture = prepared.picture.filter(|path| dir.join(path).is_file());
+    let head = crate::article::head_images(html, url);
+    for &kind in kinds {
+        let slot = match kind {
+            Artwork::Lead => &mut prepared.picture,
+            Artwork::Icon => &mut prepared.icon,
+        };
+        if slot.is_some() {
+            continue;
+        }
+        *slot = stored_image(dir, &book.id, kind);
+        if slot.is_none()
+            && let Some((_, bytes)) = head.fetch(kind, fetch)
+        {
+            *slot = store_artwork(dir, &book.id, kind, &bytes).map_err(|e| ImportError::Unreadable(e.to_string()))?;
+        }
+    }
+    Ok(prepared)
+}
+
+/// Whether all that was kept of an article is what its page shows while it loads.
+fn is_placeholder(book: &Book) -> bool {
+    matches!(book.chapters.as_slice(), [only] if only.text.split_once('\n').is_some_and(|(_, text)| text.trim() == "x"))
+}
+
+/// Highlights hold places in the text, so an article with any keeps the text it has.
+fn has_highlights(dir: &Path, id: &BookId) -> bool {
+    dir.join("highlights").join(format!("{}.json", id.0)).try_exists().unwrap_or(true)
+}
+
+/// The text of an article kept only as a placeholder: from the page saved with it, or else as the
+/// site serves it now.
+fn recover_text(dir: &Path, book: &Book, url: &str, html: &str, fetch: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Result<Option<Book>, ImportError> {
+    if !is_placeholder(book) || has_highlights(dir, &book.id) {
         return Ok(None);
     }
-    if dir.join("highlights").join(format!("{}.json", book.id.0)).try_exists().unwrap_or(true) {
-        return Ok(None);
-    }
-    if placeholder {
-        let original = fs::read_to_string(original_path(dir, &book.id, Format::Article)).ok();
-        let source = original.as_deref().unwrap_or(html);
+    let original = fs::read_to_string(original_path(dir, &book.id, Format::Article)).ok();
+    for source in original.as_deref().into_iter().chain([html]) {
         if let Ok(new) = crate::article::parse(url, source, fetch)
             && new.book.chapters.first().is_some_and(|chapter| chapter.text.split_whitespace().count() > 20)
         {
             return store_parsed(dir, new, source.as_bytes()).map(Some);
         }
-    } else if let Ok(new) = crate::article::parse(url, html, &mut |_| None)
+    }
+    Ok(None)
+}
+
+/// Brings back missing notes. A fresh copy of the site may have changed since the reader saved it,
+/// so notes are only added when removing their markup gives back exactly the saved prose.
+fn recover_notes(dir: &Path, book: &Book, url: &str, html: &str) -> Result<Option<Book>, ImportError> {
+    let [old] = book.chapters.as_slice() else { return Ok(None) };
+    if old.text.contains("\n[^1]:") || !["footnote", "doc-noteref", "sidenote", "marginnote"].iter().any(|s| html.contains(s)) || has_highlights(dir, &book.id) {
+        return Ok(None);
+    }
+    if let Ok(new) = crate::article::parse(url, html, &mut |_| None)
         && let [chapter] = new.book.chapters.as_slice()
         && let Some((prose, _)) = chapter.text.split_once("\n\n[^1]: ")
     {
@@ -773,15 +872,63 @@ mod tests {
         cached.title = "Old title".into();
         let id = cached.id.clone();
         lib.insert(&cached).unwrap();
+        // The page kept with it never got further than its placeholder, so its site has to be asked.
+        let loading = original_path(dir.path(), &id, Format::Article);
+        fs::create_dir_all(loading.parent().unwrap()).unwrap();
+        fs::write(&loading, "<html><body><article><h1>Old title</h1><p>x</p></article></body></html>").unwrap();
         lib.set_position(&id, Position { chapter: 0, fraction: 1.0 }).unwrap();
         lib.set_archived(&id, true).unwrap();
         let prior = lib.entry(&id).unwrap().clone();
-        let repaired = prepare_article(dir.path(), url, &html, &mut |_| None).unwrap();
+        assert_eq!(lib.unfinished(), [(id.clone(), url.to_string())]);
+        let repaired = finish_article(dir.path(), &id, &html, &mut |_| None).unwrap();
         let row = lib.add(&repaired).unwrap();
         assert_eq!(row.title, "Notes on the tide");
         assert_eq!((row.position, row.archived, row.added), (prior.position, prior.archived, prior.added));
         assert!(row.words > 100);
         assert!(lib.load(&id).unwrap().chapters[0].text.contains("The tide came in"));
+    }
+
+    #[test]
+    fn articles_without_an_icon_ask_each_site_once_and_change_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lib = Library::open(dir.path()).unwrap();
+        let html = crate::article::tests::page();
+        let urls = ["https://plain.example/a", "https://shore.example/salt", "https://www.shore.example/tide"];
+        for url in urls {
+            let bare = crate::article::parse(url, &html, &mut |_| None).unwrap().book;
+            lib.insert(&bare).unwrap();
+        }
+        let [plain, salt, tide] = urls.map(crate::article::article_id);
+        lib.set_position(&salt, Position { chapter: 0, fraction: 0.4 }).unwrap();
+        lib.set_archived(&salt, true).unwrap();
+        lib.set_highlights(&tide, &[Highlight { chapter: 0, start: 2, end: 9, words: "Notes".into(), made: 1 }]).unwrap();
+        let before = lib.entries().to_vec();
+        let texts = |lib: &Library| [&plain, &salt, &tide].map(|id| lib.load(id).unwrap());
+        let read = texts(&lib);
+        assert!(!lib.share_icons().unwrap(), "no article has an icon to give yet");
+        assert_eq!(lib.unfinished(), [(tide.clone(), urls[2].to_string()), (plain.clone(), urls[0].to_string())], "one article speaks for its site");
+
+        let mut asked = vec![];
+        let page = html.replace("<head>", r#"<head><link rel="icon" href="/mark.png">"#);
+        let got = finish_article(dir.path(), &tide, &page, &mut |url| {
+            asked.push(url.to_string());
+            Some(crate::article::tests::PNG.to_vec())
+        })
+        .unwrap();
+        assert_eq!(asked, ["https://www.shore.example/mark.png"], "only the icon is fetched");
+        lib.add(&got).unwrap();
+        assert!(lib.share_icons().unwrap());
+        let nothing = finish_article(dir.path(), &plain, "", &mut |_| None).unwrap();
+        lib.add(&nothing).unwrap();
+        assert_eq!(lib.unfinished(), [], "a site that gave nothing isn't asked again");
+
+        let icons = lib.entries().iter().map(|e| lib.has_icon(e)).collect::<Vec<_>>();
+        assert_eq!(icons, [true, true, false]);
+        let mut after = Library::open(dir.path()).unwrap().entries().to_vec();
+        after.iter_mut().for_each(|e| e.icon = None);
+        assert_eq!(after, before, "the order, the places and the Archive stay as they were");
+        assert_eq!(texts(&lib), read);
+        assert_eq!(lib.highlights(&tide).len(), 1);
     }
 
     #[test]

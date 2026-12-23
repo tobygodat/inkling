@@ -1,8 +1,8 @@
 #!/bin/bash
 # Measures how smoothly the iPhone app moves on a booted Simulator: hitches and frame rate from the
 # app's frame probe, and the app's CPU from XCTest, while the reader scrolls a long book and an
-# article with pictures, the lists scroll, a row swipes, screens push and pop, sheets open and
-# close, and the reader's gestures run. The idle journey, where nothing moves, is the floor the
+# article with pictures, the lists scroll and slide, a row swipes, screens push and pop, sheets open
+# and close, and the reader's gestures run. The idle journey, where nothing moves, is the floor the
 # machine's own load sets.
 #
 #   apple/motion.sh <udid> [test…]

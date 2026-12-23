@@ -2,13 +2,13 @@ import Foundation
 import InklingCore
 import Observation
 
-/// What the Ask bar is asked about: the screen on show.
+/// What Ask is asked about: the screen on show.
 enum AskPlace {
     case screen(Section)
     case reading(ReaderModel)
     case writing(WritingModel)
 
-    /// The bar's own words: what it would be asked about.
+    /// Ask's own words: what it would be asked about.
     var prompt: String {
         switch self {
         case .screen: "Ask"
@@ -18,7 +18,7 @@ enum AskPlace {
     }
 }
 
-/// What the + sheet offers to do with the screen, besides attaching.
+/// What Ask offers to do with the screen, besides a question.
 enum AskSuggestion: String, Identifiable, CaseIterable {
     case fixGrammar, findWord, nextLine, explain, summarize, recap
 
@@ -47,7 +47,7 @@ enum AskSuggestion: String, Identifiable, CaseIterable {
     }
 }
 
-/// The Ask bar on every screen and its one conversation (TOB-559). A question goes to the
+/// Ask on every screen and its one conversation (TOB-559). A question goes to the
 /// provider with what is on screen and the passages of the books it names, and its answer cites
 /// them. In Writing, an instruction to change the draft goes to the inline review instead. Every
 /// turn is kept on disk through core's `Conversation`, so it carries across tabs and launches.
@@ -63,9 +63,9 @@ final class Asker {
     private(set) var problem: String?
     private(set) var missingKey = false
     var draft = ""
-    /// The composer is open: the bar grown upward, above the keyboard on iPhone.
+    /// The composer is open.
     var composing = false
-    /// The composer has the prompt and the keyboard, from opening until both are back down.
+    /// The composer has the keyboard, from opening until both are back down.
     var raised = false
     /// How much of the screen the keyboard is taking.
     var keyboard: CGFloat = 0
@@ -122,8 +122,10 @@ final class Asker {
         if explain { run(.explain) }
     }
 
-    var readingShortcuts: [AskSuggestion] {
-        guard case .reading(let model) = place, attached.isEmpty else { return [] }
+    /// What fits the screen, ready to ask from the composer.
+    var shortcuts: [AskSuggestion] {
+        guard attached.isEmpty else { return [] }
+        guard case .reading(let model) = place else { return suggestions }
         if withSelection, selected != nil { return [.explain, .summarize] }
         return model.canRecap ? [.summarize, .recap] : [.summarize, .explain]
     }
@@ -175,12 +177,7 @@ final class Asker {
     var suggestions: [AskSuggestion] {
         switch place {
         case .screen: []
-        case .reading:
-            #if os(iOS)
-            []
-            #else
-            [.explain, .summarize]
-            #endif
+        case .reading: [.explain, .summarize]
         case .writing: [.fixGrammar, .findWord, .nextLine]
         }
     }

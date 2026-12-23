@@ -134,16 +134,15 @@ final class TabLineView: UIView {
     private func aim() -> Ink? {
         guard let setting, bounds.width > 0, let index = setting.slots.firstIndex(of: setting.slot) else { return nil }
         let palette = setting.palette
-        if setting.asking { return Ink(left: 0, right: bounds.width, color: palette.ask, wash: 0) }
-        let row = min(bounds.width, PhoneTabDock.maxWidth) - 2 * setting.inset
-        let cell = row / CGFloat(setting.slots.count)
-        var middle = (CGFloat(index) + 0.5) * cell
+        if setting.asking { return Ink(left: 0, right: bounds.width, color: palette.muted, wash: 0) }
+        let row = TabRow(width: min(bounds.width, PhoneTabDock.maxWidth) - 2 * setting.inset, count: setting.slots.count)
+        var middle = row.middle(index)
         var width = Self.markWidth
         if let finger = setting.finger, !setting.still {
-            middle = min(row - cell / 2, max(cell / 2, finger))
+            middle = row.held(finger)
             width = Self.heldWidth
         }
-        middle += (bounds.width - row) / 2
+        middle += (bounds.width - row.width) / 2
         var ink = Ink(left: middle - width / 2, right: middle + width / 2, color: palette.navigation, wash: 1)
         guard setting.finger == nil, let page = pages[setting.slot], let position = navigator?.travel[setting.slot] else { return ink }
         let t = position.page
@@ -182,17 +181,9 @@ final class TabLineView: UIView {
         guard let old = ink, new != old else { return }
         let shown = mark.presentation()?.backgroundColor ?? old.color.cgColor
         place(new)
-        if setting?.still == true {
-            let fade = CATransition()
-            fade.type = .fade
-            fade.duration = 0.15
-            layer.add(fade, forKey: "still")
-            return
-        }
+        if setting?.still == true { return layer.crossfade() }
         let l = old.left - new.left, r = old.right - new.right
-        mark.settle("position.x", by: l, left)
-        mark.settle("bounds.size.width", by: -l, left)
-        mark.settle("bounds.size.width", by: r, right)
+        mark.settle(left: l, left, right: r, right)
         wash.settle("position.x", by: l / 2, left)
         wash.settle("position.x", by: r / 2, right)
         wash.settle("opacity", by: old.wash - new.wash, left)
@@ -239,6 +230,21 @@ extension CALayer {
         move.duration = move.settlingDuration
         move.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         add(move, forKey: key)
+    }
+
+    /// The same for the two edges of a layer placed by its left one, each with a spring of its own.
+    func settle(left: CGFloat, _ first: Spring, right: CGFloat, _ second: Spring) {
+        settle("position.x", by: left, first)
+        settle("bounds.size.width", by: -left, first)
+        settle("bounds.size.width", by: right, second)
+    }
+
+    /// Reduce Motion's way to what this layer now shows.
+    func crossfade() {
+        let fade = CATransition()
+        fade.type = .fade
+        fade.duration = InklingMotion.reducedDuration
+        add(fade, forKey: "still")
     }
 }
 

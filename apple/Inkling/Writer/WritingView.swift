@@ -2,7 +2,7 @@ import InklingCore
 import SwiftUI
 
 /// The native writing page: TextKit 2 live Markdown on Inkling's paper, and inline review over the
-/// same column when the writer asks the Ask bar for changes.
+/// same column when the writer asks for changes.
 struct WritingView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(Shelf.self) private var shelf
@@ -110,7 +110,7 @@ struct WritingView: View {
         .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.place, value: model?.isReviewing)
         .animation(reduceMotion ? InklingMotion.reduced : InklingMotion.place, value: model?.isAsking)
         #if os(iOS)
-        .overlay(alignment: .bottom) { PhonePageFooter(place: model.map(AskPlace.writing)) }
+        .overlay(alignment: .bottom) { PhonePageFooter() }
         #endif
         .environment(\.palette, palette)
         #if os(iOS)
@@ -485,7 +485,7 @@ struct ProviderPanel: View {
         }
         .settingsForm(palette)
         #if os(iOS)
-        .contentMargins(.bottom, PhoneTabDock.reservedHeight + Space.row, for: .scrollContent)
+        .contentMargins(.bottom, PhoneTabDock.tabClearance + Space.row, for: .scrollContent)
         #endif
         .onAppear { load() }
         .onDisappear {

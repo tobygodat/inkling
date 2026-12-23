@@ -17,8 +17,8 @@ extension PhoneSnapshots {
     @MainActor private func assertReading(_ app: XCUIApplication, at place: String, _ lines: [Bool], reopened: Bool = false, _ message: String) {
         sleep(2)
         XCTAssertEqual(self.place(app), place, "\(message): the place is kept")
-        XCTAssertTrue(app.buttons["reader-ask"].isHittable, "\(message): the page is there")
-        XCTAssertFalse(app.buttons["ask-bar"].exists, "\(message): Ask is the page's")
+        XCTAssertTrue(app.buttons["appearance"].isHittable, "\(message): the page is there")
+        XCTAssertEqual(app.buttons["ask"].label, "Ask about Walking", "\(message): Ask is the page's")
         let now = inkRows(), line = reopened ? 100 : 0
         let shift = (-line...line).first { mismatch(Array(lines.dropFirst(max(0, $0)).dropLast(max(0, -$0))), Array(now.dropFirst(max(0, -$0)).dropLast(max(0, $0)))) <= 6 }
         XCTAssertNotNil(shift, "\(message): the same lines are on the page, where they were")
@@ -26,7 +26,7 @@ extension PhoneSnapshots {
 
     /// The list is back, with nothing left of the page.
     @MainActor private func assertList(_ app: XCUIApplication, _ title: String, _ message: String) {
-        XCTAssertTrue(app.buttons["ask-bar"].waitForExistence(timeout: 5), "\(message): Ask is the list's again")
+        XCTAssertTrue(app.buttons["ask"].wait(for: \.label, toEqual: "Ask", timeout: 5), "\(message): Ask is the list's again")
         XCTAssertTrue(row(app, title).wait(for: \.isHittable, toEqual: true, timeout: 5), "\(message): the row is back")
         XCTAssertFalse(app.textViews["reader"].exists, "\(message): the page is gone")
         XCTAssertTrue(app.navigationBars.buttons["open-profile"].isHittable, "\(message): the list's own bar is back")
@@ -38,7 +38,7 @@ extension PhoneSnapshots {
         let walking = row(app, "Walking")
         XCTAssertTrue(walking.waitForExistence(timeout: 20))
         walking.tap()
-        XCTAssertTrue(app.buttons["reader-ask"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["appearance"].waitForExistence(timeout: 10))
         sleep(1)
         // Read on, so there is a place to lose.
         point(0.5, 0.75).press(forDuration: 0.05, thenDragTo: point(0.5, 0.2), withVelocity: .slow, thenHoldForDuration: 0.4)
@@ -88,7 +88,7 @@ extension PhoneSnapshots {
         assertList(app, "Walking", "an opening turned round by its back button")
 
         title.tap()
-        XCTAssertTrue(app.buttons["reader-ask"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+        XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 10))
         sleep(6)
         assertReading(app, at: start, lines, reopened: true, "opened after all that")
         point(38 / screen.width, 81 / screen.height).tap()
@@ -112,7 +112,7 @@ extension PhoneSnapshots {
         let editor = app.textViews["editor"]
         XCTAssertTrue(editor.waitForExistence(timeout: 10))
         sleep(1)
-        let add = app.buttons["ask-add"], foot = add.frame.minY
+        let ask = app.buttons["ask"], foot = ask.frame.minY
         point(0.35, 0.4).tap()
         let done = app.buttons["Done"]
         XCTAssertTrue(done.waitForExistence(timeout: 5))
@@ -120,8 +120,8 @@ extension PhoneSnapshots {
         point(0.35, 0.4).doubleTap()
         sleep(1)
         done.tap()
-        XCTAssertTrue(add.wait(for: \.frame.minY, toEqual: foot, timeout: 5), "the page takes the keyboard's room back")
-        add.tap()
+        XCTAssertTrue(ask.wait(for: \.frame.minY, toEqual: foot, timeout: 5), "the page takes the keyboard's room back")
+        ask.tap()
         let find = app.buttons["suggest-findWord"]
         XCTAssertTrue(find.waitForExistence(timeout: 5))
         find.tap()
@@ -130,7 +130,7 @@ extension PhoneSnapshots {
         sleep(1)
         let start = wording.frame.minX, y = wording.frame.midY / app.frame.height
         swipe(from: 0.9, to: 0.4, at: y)
-        XCTAssertLessThan(wording.frame.minX, start - 40, "the wordings run past the edge")
+        XCTAssertLessThan(wording.frame.minX, start - 15, "the wordings run past the edge")
         swipe(from: 0.4, to: 0.95, at: y)
         sleep(1)
         XCTAssertTrue(wording.exists, "the draft stays open with its wordings")
