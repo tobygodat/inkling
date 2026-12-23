@@ -21,6 +21,10 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
     provide { Services, native.Apple, Events } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
+        if cmd == native.Apple.sel(c"writerFlush:") { let _ = writer_flush(store(root)); return }
+        for name in [c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:"] {
+            if cmd == native.Apple.sel(name) { writer_event(root,cmd); return }
+        }
         if cmd == native.Apple.sel(c"remember:") || cmd == native.Apple.sel(c"scrollViewDidEndDecelerating:") {
             remember(store(root))
         } else if cmd == native.Apple.sel(c"searchChanged:") {
@@ -83,7 +87,16 @@ pub fn result(move pair: native.Obj) {
 pub fn dispatch(root: native.Obj, tag: u64) needs { Library, Settings, native.Apple, Events } {
     if native.Apple.main_thread() == 0 { return }
     let db = store(root)
-    if filter_action(db,tag) { refresh(root,false); return }
+    if tag >= 400 && tag <= 405 { writer_action(root,tag); refresh(root,false); return }
+    if value(db,"tab") == 2.0 && (tag <= 4 || tag >= 1000 || tag == 20) {
+        let _ = native.get(node(db,"writer.editor"),c"resignFirstResponder")
+        if !writer_flush(db) { return }
+    }
+    if filter_action(db,tag) {
+        refresh(root,false)
+        if tag == 41 && value(db,"searching") == 1.0 { let _ = native.get(node(db,"search"),c"becomeFirstResponder") }
+        return
+    }
     if tag == 70 { save(db,"sidebarHidden",1.0-value(db,"sidebarHidden")) }
     if tag == 20 || tag >= 1000 || (tag >= 10 && tag <= 12) { open_row(root,tag); return }
     if tag == 5 || tag == 46 || tag == 71 { profile_action(root,tag); return }
@@ -102,7 +115,7 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
     if cls == native.nil() {
         cls = native.subclass(if native.phone() { c"UIView" } else { c"NSView" }, c"InkShell")
         if cls != native.nil() {
-            for selector in [c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:"] {
+            for selector in [c"writerFlush:",c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:"] {
                 if !native.method(cls, selector, Events.event(), c"v@:@") { return native.nil() }
             }
             if native.phone() && !native.method(cls, c"gestureRecognizerShouldBegin:", Events.begin(), c"B@:@") { return native.nil() }
@@ -139,6 +152,7 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
         native.set(gesture,c"requireGestureRecognizerToFail:",scrub)
         native.set(gesture, c"setDelegate:", root)
         native.set(root,c"addGestureRecognizer:",gesture)
+        native.set(native.get(node(db,"writer.editor"),c"panGestureRecognizer"),c"requireGestureRecognizerToFail:",gesture)
         native.set(native.get(node(db,"reader"),c"panGestureRecognizer"),c"requireGestureRecognizerToFail:",gesture)
         native.observe(root, c"changed:", "UIContentSizeCategoryDidChangeNotification", native.nil())
     }

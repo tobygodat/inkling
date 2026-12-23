@@ -1,0 +1,304 @@
+namespace app
+
+pub fn writer_mount(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let page = box(db,node(db,"detail"),"writer.page")
+    let editor = native.send(native.platform(c"NSTextView",c"UITextView"),c"textViewUsingTextLayoutManager:",native.num(1))
+    native.put(db,"writer.editor",editor)
+    native.identify(editor,"editor","Editor")
+    native.set(editor,c"setSelectable:",native.num(1))
+    let container = native.get(editor,c"textContainer")
+    let _ = native.Apple.scalar(container,native.Apple.sel(c"setLineFragmentPadding:"),0.0)
+    let status = label(db,page,"writer.status","")
+    native.identify(status,"writing-status","Saved")
+    if native.phone() {
+        native.add(page,editor)
+        native.put(db,"writer.scroll",editor)
+        native.set(editor,c"setKeyboardDismissMode:",native.num(2))
+        native.set(editor,c"setSmartQuotesType:",native.num(1))
+        native.set(editor,c"setSmartDashesType:",native.num(1))
+        native.set(editor,c"setFindInteractionEnabled:",native.num(1))
+        native.set(editor,c"setContentInsetAdjustmentBehavior:",native.num(2))
+        let _ = native.get(status,c"removeFromSuperview")
+        native.set(status,c"setAdjustsFontSizeToFitWidth:",native.num(1))
+        native.set(status,c"setTextAlignment:",native.num(1))
+        let done = native.Apple.auto(native.msg_four(native.get(native.Apple.cls(c"UIBarButtonItem"),c"alloc"),native.Apple.sel(c"initWithTitle:style:target:action:"),native.string("Done"),native.num(2),root,native.Apple.sel(c"act:")))
+        native.identify(done,"done-typing","Done")
+        native.set(done,c"setTag:",native.num(401))
+        native.put(db,"writer.done",done)
+        native.put(db,"writer.look",bar_button(root,"writing-appearance","Appearance","textformat.size",21))
+        let buttons = native.make(c"NSMutableArray")
+        native.set(buttons,c"addObject:",bar_button(root,"new-document","New Document","square.and.pencil",400))
+        native.set(buttons,c"addObject:",native.send(node(db,"listButtons"),c"objectAtIndex:",native.num(1)))
+        native.put(db,"writer.buttons",buttons)
+        let close = button(root,node(db,"list"),"writer.close","Done",403)
+        native.identify(close,"close-search","Close search")
+    } else {
+        let scroll = native.view(.Scroll,native.frame(0.0,0.0,400.0,400.0))
+        native.add(page,scroll)
+        native.put(db,"writer.scroll",scroll)
+        native.set(editor,c"setRichText:",native.num(1))
+        native.set(editor,c"setImportsGraphics:",native.nil())
+        native.set(editor,c"setAllowsUndo:",native.num(1))
+        native.set(editor,c"setUsesFindBar:",native.num(1))
+        native.set(editor,c"setVerticallyResizable:",native.num(1))
+        native.set(editor,c"setHorizontallyResizable:",native.nil())
+        native.set(editor,c"setAutoresizingMask:",native.num(2))
+        native.set(container,c"setWidthTracksTextView:",native.num(1))
+        for sel in [c"setAutomaticQuoteSubstitutionEnabled:",c"setAutomaticDashSubstitutionEnabled:",c"setAutomaticTextReplacementEnabled:"] { native.set(editor,sel,native.nil()) }
+        native.Apple.size(editor,native.Apple.sel(c"setMaxSize:"),native.Size { w: 1e7,h: 1e7 })
+        native.scroll(scroll,editor,native.Size { w: 400.0,h: 400.0 })
+        native.set(scroll,c"setHasVerticalScroller:",native.num(1))
+        native.set(scroll,c"setAutohidesScrollers:",native.num(1))
+        let _ = label(db,page,"writer.title","")
+    }
+    let placeholder = label(db,page,"writer.placeholder","Start writing…")
+    if native.phone() { native.set(placeholder,c"setUserInteractionEnabled:",native.nil()) }
+    let _ = label(db,page,"writer.error","Couldn’t open this draft")
+    let _ = label(db,page,"writer.detail","Inkling couldn’t read the file. Your draft hasn’t been changed.")
+    let retry = button(root,page,"writer.retry","Retry",402)
+    native.identify(retry,"retry-draft","Retry")
+    let notice = label(db,page,"writer.message","")
+    native.identify(notice,"writing-notice","")
+    let undo = button(root,node(db,"list"),"writer.undo","Document deleted    Undo",405)
+    native.identify(undo,"undo-delete-doc","Undo")
+    native.set(editor,c"setDelegate:",root)
+    for name in if native.phone() { ["UIApplicationWillResignActiveNotification","UIApplicationDidEnterBackgroundNotification","UIApplicationWillTerminateNotification"] }
+        else { ["NSApplicationWillTerminateNotification","NSWindowWillCloseNotification","NSApplicationWillResignActiveNotification"] } {
+        native.observe(root,c"writerFlush:",name,native.nil())
+    }
+}
+
+pub fn writer_body(db: native.Obj) -> Option<str> needs { native.Apple } {
+    let string = native.get(native.get(node(db,"writer.editor"),c"textStorage"),c"string")
+    let data = native.send(string,c"dataUsingEncoding:",native.num(4))
+    if data == native.nil() { return .None }
+    .Some(std.text.from_utf8(native.bytes(data)) ?? return .None)
+}
+
+priv fn status_line(db: native.Obj, body: str, saved: bool) needs { native.Apple } {
+    let count = draft_words(body)
+    let state = if saved { "Saved" } else { "Couldn’t save" }
+    let line = if count == 1 { "$state · 1 word" } else { "$state · $count words" }
+    let v = node(db,"writer.status")
+    text(v,native.string(line))
+    native.identify(v,"writing-status",line)
+    text(node(db,"writer.title"),native.string(draft_title(body)))
+}
+
+/// Keep the pending immutable string alive until rename succeeds. Never read a
+/// marked range as committed text, or write a review preview to the draft.
+pub fn writer_flush(db: native.Obj) -> bool needs { Library,native.Apple } {
+    if value(db,"writer.dirty") == 0.0 { return true }
+    if composing(node(db,"writer.editor")) { return false }
+    let .Some(body) = writer_body(db) else { return false }
+    native.put(db,"writer.pending",native.string(body))
+    let ok = Library.writer(db,.Save)
+    status_line(db,body,ok)
+    if ok {
+        save(db,"writer.dirty",0.0)
+        forget(db,"writer.pending")
+        let id = native.text(node(db,"writer.id"))
+        for i in 0u64..native.get(node(db,"items2"),c"count").bits() {
+            let item = entry(db,2,i)
+            if native.text(node(item,"id")) == id {
+                draft_metadata(item,body)
+                save(db,"dirty",1.0)
+                break
+            }
+        }
+        if value(db,"tab") == 2.0 { native.put(db,"content",node(db,"writer.disk")) }
+    }
+    hidden(node(db,"writer.retry"),ok)
+    ok
+}
+
+pub fn writer_event(root: native.Obj, cmd: native.Obj) needs { Library,native.Apple } {
+    let db = store(root)
+    if value(db,"writer.styling") != 0.0 || node(db,"writer.disk") == native.nil() { return }
+    let editor = node(db,"writer.editor")
+    let began = cmd == native.Apple.sel(c"textViewDidBeginEditing:") || cmd == native.Apple.sel(c"textDidBeginEditing:")
+    let ended = cmd == native.Apple.sel(c"textViewDidEndEditing:") || cmd == native.Apple.sel(c"textDidEndEditing:")
+    if began || ended {
+        save(db,"writer.focus",if began { 1.0 } else { 0.0 })
+        if native.phone() { nav_items(db,value(db,"target") == 1.0) }
+    }
+    if cmd == native.Apple.sel(c"textViewDidChange:") || cmd == native.Apple.sel(c"textDidChange:") {
+        save(db,"writer.dirty",1.0)
+    }
+    if composing(editor) { return }
+    let _ = writer_flush(db)
+    if writer_body(db) is .Some(body) { restyle(db,body,false) }
+}
+
+pub fn writer_replace(db: native.Obj, body: str, external: bool) needs { native.Apple,Library } {
+    let editor = node(db,"writer.editor")
+    save(db,"writer.styling",1.0)
+    native.set(editor,if native.phone() { c"setText:" } else { c"setString:" },native.string(body))
+    let _ = native.get(native.get(editor,c"undoManager"),c"removeAllActions")
+    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: 0,length: 0 })
+    native.Apple.set_range(editor,native.Apple.sel(c"scrollRangeToVisible:"),native.Range { location: 0,length: 0 })
+    save(db,"writer.styling",0.0)
+    restyle(db,body,true)
+    if external {
+        save(db,"writer.dirty",1.0)
+        let _ = writer_flush(db)
+    } else { status_line(db,body,true) }
+}
+
+pub fn writer_nav(db: native.Obj, item: native.Obj, page: bool) needs { native.Apple } {
+    forget(db,"navState")
+    native.set(item,c"setTitle:",if page { native.string("") } else { native.string("Writing") })
+    native.set(item,c"setLeftBarButtonItem:",node(db,if page { "backItem" } else { "profileButton" }))
+    let valid = node(db,"writer.disk") != native.nil()
+    native.set(item,c"setTitleView:",if page && valid { node(db,"writer.status") } else { native.nil() })
+    if page {
+        let key = if value(db,"writer.focus") == 1.0 { "writer.done" } else { "writer.look" }
+        native.set(item,c"setRightBarButtonItems:",native.nil())
+        native.set(item,c"setRightBarButtonItem:",if valid { node(db,key) } else { native.nil() })
+    } else { native.set(item,c"setRightBarButtonItems:",node(db,"writer.buttons")) }
+}
+
+pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs { Library,native.Apple } {
+    let db = store(root)
+    if mount { writer_mount(root) }
+    let writing = value(db,"tab") == 2.0
+    let page = node(db,"writer.page")
+    hidden(page,!writing)
+    hidden(node(db,"writer.undo"),!writing || node(db,"writer.deleted") == native.nil())
+    place(node(db,"writer.undo"),16.0,l.foot-l.top-56.0,l.list-32.0,48.0)
+    tint(node(db,"writer.undo"),p,true)
+    let search = node(db,"search")
+    native.identify(search,if writing { "list-search" } else { "search" },"Search")
+    if native.phone() {
+        hidden(node(db,"writer.close"),!writing || value(db,"searching") == 0.0)
+        if writing {
+            place(search,14.0,2.0,l.list-90.0,44.0)
+            place(node(db,"writer.close"),l.list-72.0,2.0,64.0,44.0)
+            tint(node(db,"writer.close"),p,false)
+        }
+    } else {
+        let add = node(db,"add")
+        native.identify(add,if writing { "new-document" } else { "add" },if writing { "New Document" } else { "Save Link" })
+        native.set(add,c"setTag:",native.num(if writing { 400 } else { 40 }))
+    }
+    for key in ["reader","paper","byline","listen","highlights","readerRule"] { hidden(node(db,key),writing) }
+    if !writing { return }
+    let detail = node(db,"detail")
+    let w = bounds(detail).w
+    let h = bounds(detail).h-(if native.phone() { 0.0 } else { 54.0 })
+    place(page,0.0,if native.phone() { 0.0 } else { 54.0 },w,h)
+    native.fill(page,p.ground,0.0)
+    let item = entry(db,2,value(db,"selection").to_u64())
+    let id = native.text(node(item,"id"))
+    let editor = node(db,"writer.editor")
+    let size = (21.0+value(db,"zoom"))*(if native.phone() { l.size/17.0*19.0/21.0 } else { 1.0 })
+    let changed = value(db,"writer.size") != size || value(db,"writer.ink") != p.ink.to_f64()
+    save(db,"writer.size",size)
+    save(db,"writer.ink",p.ink.to_f64())
+    save(db,"writer.paper",p.ground.to_f64())
+    if value(db,"writer.leading") == 0.0 { save(db,"writer.leading",if native.phone() { 1.65 } else { 1.75 }) }
+    let side = std.f64.max(if native.phone() { 22.0 } else { 48.0 },(w-(if value(db,"writer.width") == 0.0 { 700.0 } else { value(db,"writer.width") }))/2.0)
+    let scroll = node(db,"writer.scroll")
+    place(scroll,0.0,0.0,w,h)
+    native.set(editor,c"setBackgroundColor:",native.color(p.ground))
+    native.set(editor,if native.phone() { c"setTintColor:" } else { c"setInsertionPointColor:" },native.color(p.ink))
+    if native.phone() {
+        let _ = native.Apple.rect(editor,native.Apple.sel(c"setTextContainerInset:"),native.frame(20.0,side,160.0,side))
+    } else {
+        native.Apple.size(editor,native.Apple.sel(c"setTextContainerInset:"),native.Size { w: side,h: 44.0 })
+        native.Apple.size(editor,native.Apple.sel(c"setMinSize:"),native.Size { w: 0.0,h })
+        native.Apple.size(editor,native.Apple.sel(c"setFrameSize:"),native.Size { w,h: std.f64.max(h,bounds(editor).h) })
+        place(node(db,"writer.title"),side,0.0,w-side*2.0,26.0)
+        style(node(db,"writer.title"),"SourceSerif4-Semibold",16.0,p.ink)
+    }
+    let status = node(db,"writer.status")
+    place(status,if native.phone() { 0.0 } else { side },if native.phone() { 0.0 } else { 24.0 },if native.phone() { 180.0 } else { w-2.0*side },20.0)
+    style(status,"Inter-Medium",13.0,p.muted)
+    let placeholder = node(db,"writer.placeholder")
+    place(placeholder,side+2.0,if native.phone() { 20.0 } else { 44.0 },w-side*2.0,size*1.5)
+    style(placeholder,"SourceSerif4-Regular",size,p.muted)
+    let different = native.text(node(db,"writer.id")) != id
+    if (different || value(db,"writer.reload") == 1.0 || node(db,"writer.item") != item) && writer_flush(db) && !composing(editor) && (different || value(db,"review.active") == 0.0) {
+        save(db,"writer.reload",0.0)
+        if different {
+            save(db,"review.active",0.0)
+            forget(db,"review.session")
+            forget(db,"writer.notice")
+            save(db,"review.version",1.0)
+        }
+        forget(db,"writer.disk")
+        native.put(db,"writer.id",native.string(id))
+        if item != native.nil() && Library.writer(db,.Load) {
+            native.put(db,"writer.item",item)
+            let body = native.text(node(db,"writer.disk"))
+            if different || writer_body(db) != .Some(body.clone()) { writer_replace(db,body,false) }
+        } else { forget(db,"writer.item") }
+    } else if changed && writer_body(db) is .Some(body) { restyle(db,body,true) }
+    let failed = node(db,"writer.disk") == native.nil()
+    if !failed {
+        native.put(db,"loaded",item)
+        native.put(db,"content",node(db,"writer.disk"))
+    } else { forget(db,"loaded") }
+    hidden(scroll,failed)
+    hidden(placeholder,failed || native.get(native.get(editor,c"textStorage"),c"length").bits() != 0)
+    hidden(status,failed)
+    hidden(node(db,"writer.title"),failed)
+    for key in ["writer.error","writer.detail","writer.retry"] { hidden(node(db,key),!failed || id.is_empty()) }
+    place(node(db,"writer.error"),20.0,h*0.4,w-40.0,38.0)
+    style(node(db,"writer.error"),"SourceSerif4-Semibold",22.0,p.ink)
+    let desc = node(db,"writer.detail")
+    native.set(desc,if native.phone() { c"setNumberOfLines:" } else { c"setMaximumNumberOfLines:" },native.num(3))
+    place(desc,20.0,h*0.4+40.0,w-40.0,62.0)
+    style(desc,"Inter-Regular",15.0,p.muted)
+    let retry = node(db,"writer.retry")
+    if value(db,"writer.dirty") != 0.0 { hidden(retry,false) }
+    place(retry,(w-110.0)/2.0,if failed { h*0.4+106.0 } else { h-48.0 },110.0,44.0)
+    tint(retry,p,true)
+    let message = node(db,"writer.message")
+    hidden(message,node(db,"writer.notice") == native.nil())
+    text(message,node(db,"writer.notice"))
+    style(message,"Inter-Medium",13.0,p.ink)
+    place(message,16.0,h-48.0,w-32.0,44.0)
+    if native.phone() { nav_items(db,value(db,"target") == 1.0) }
+}
+
+pub fn writer_action(root: native.Obj, tag: u64) needs { Library,Settings,native.Apple } {
+    let db = store(root)
+    if tag == 401 { let _ = native.get(node(db,"writer.editor"),c"resignFirstResponder"); return }
+    if tag == 402 {
+        if value(db,"writer.dirty") == 1.0 { let _ = writer_flush(db) }
+        else { save(db,"writer.reload",1.0) }
+        return
+    }
+    if tag == 403 {
+        text(node(db,"search"),native.string(""))
+        let _ = native.get(node(db,"search"),c"resignFirstResponder")
+        save(db,"searching",0.0); save(db,"dirty",1.0)
+        return
+    }
+    if !writer_flush(db) { return }
+    if value(db,"tab") != 2.0 { switch_tab(root,3) }
+    if tag == 404 {
+        if Library.writer(db,.Delete) { save(db,"selection",0.0); go(root,0.0) }
+        else { issue(db,"Couldn’t delete this draft.") }
+    } else if Library.writer(db,if tag == 405 { .Restore } else { .Create }) {
+        text(node(db,"search"),native.string(""))
+        save(db,"searching",0.0)
+        refresh(root,false)
+        go(root,1.0)
+    } else { issue(db,"Couldn’t save this draft.") }
+}
+
+pub fn writer_menu(bar: native.Obj) needs { native.Apple } {
+    let edit = submenu(bar,"Edit")
+    native.set(edit,c"setAutoenablesItems:",native.num(1))
+    for i in 0u64..7 {
+        let sel = [c"undo:",c"redo:",c"cut:",c"copy:",c"pasteAsPlainText:",c"selectAll:",c"performTextFinderAction:"][i]
+        let name = ["Undo","Redo","Cut","Copy","Paste","Select All","Find…"][i].clone()
+        let key = ["z","z","x","c","v","a","f"][i].clone()
+        let menu = native.msg_three(edit,native.Apple.sel(c"addItemWithTitle:action:keyEquivalent:"),native.string(name),native.Apple.sel(sel),native.string(key))
+        if i == 1 { native.set(menu,c"setKeyEquivalentModifierMask:",native.num(1179648)) }
+        if i == 6 { native.set(menu,c"setTag:",native.num(1)) }
+    }
+}
