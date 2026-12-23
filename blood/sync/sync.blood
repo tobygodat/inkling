@@ -66,11 +66,55 @@ pub fn run(
     let unsettled = library_settle(api, settled)?
     let folder = core.documents.Documents.new(data_dir)
     let locals: Vec<LocalDoc> = []
-    for d in folder.list() {
-        let read_res = try folder.read(d.id)
-        if read_res is .Ok(text) {
-            let saved_at: u64 = if d.changed.ns > 0 { (d.changed.ns / 1_000_000).to_u64() } else { 0 }
-            locals.push(LocalDoc { id: d.id.clone(), text: text.clone(), saved_at })
+    let seen_ids: Set<str> = Set.new()
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(folder.dir)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => []
+        e => fail Error.Local { message: "The documents folder couldn't be read (${io_err_msg(e)})." }
+    }
+    for file in entries {
+        if !file.name.ends_with(".md") || file.name.starts_with(".") { continue }
+        let id = file.name[0..file.name.len() - 3].clone()
+        if !is_valid_doc_id(id) { continue }
+        let path = folder.path(id) ?? continue
+        let stat_res = try std.sys.Fs.stat(path)
+        let stat = match stat_res {
+            .Ok(st) => st
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => continue
+            .Err(e) => {
+                if state.documents.contains(id) {
+                    fail Error.Local { message: "A synced document couldn't be read (${io_err_msg(e)})." }
+                }
+                continue
+            }
+        }
+        if stat.kind != .File { continue }
+        let read_res = try folder.read(id)
+        match read_res {
+            .Ok(text) => {
+                let saved_at: u64 = if stat.modified.ns > 0 { (stat.modified.ns / 1_000_000).to_u64() } else { 0 }
+                let _ = seen_ids.insert(id.clone())
+                locals.push(LocalDoc { id: id.clone(), text: text.clone(), saved_at })
+            }
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => continue
+            .Err(e) => {
+                // Never omit an unreadable synced document, or documents_sync would delete it on the server.
+                if state.documents.contains(id) {
+                    fail Error.Local { message: "A synced document couldn't be read (${io_err_msg(e)})." }
+                }
+            }
+        }
+    }
+    // Before allowing documents_sync to treat any tracked document as deleted, verify it is genuinely NotFound.
+    for k in state.documents.keys_view() {
+        if !is_valid_doc_id(k) || seen_ids.contains(k) { continue }
+        let path = folder.path(k) ?? continue
+        let check = try std.sys.Fs.stat(path)
+        match check {
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+            .Err(e) => fail Error.Local { message: "A synced document couldn't be checked (${io_err_msg(e)})." }
+            .Ok(_) => fail Error.Local { message: "A synced document couldn't be read before sync." }
         }
     }
     let documents = documents_sync(api, state, locals.view_of(), { taken =>

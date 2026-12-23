@@ -62,6 +62,7 @@ fn document(r: std.json.Value,id: str,m: str,phase: str,b: std.json.Value) -> st
         return sql("doc","SELECT id, text, saved_at, device, version, deleted FROM documents WHERE id = ?",q(id))
     }
     if m != "PUT" { return missing() }
+    if phase == "" { return cmd("json","body","null") }
     if !(g(b,"text") is .Str(_)) || !(g(b,"device") is .Str(_)) || !whole(b,"saved_at") || !whole(b,"base") || (present(b,"deleted") && !(g(b,"deleted") is .Bool(_))) {
         return bad(r,"A document needs its text, when it was saved, the device and the version it was made on.")
     }
@@ -80,11 +81,12 @@ fn file(r: std.json.Value,m: str,key: str,phase: str) -> str {
         return missing()
     }
     if m!="PUT" { return missing() }
-    if n(r,"length")>26214400 || n(r,"bytes")>26214400 { return refuse(413,"That file is larger than 25 MB, which is as much as the server keeps.") }
+    if over(r,"length",26214400.0) || over(r,"bytes",26214400.0) { return refuse(413,"That file is larger than 25 MB, which is as much as the server keeps.") }
     if phase!="bytes" { return cmd("buffer","bytes","null") }
     cmd("put","done",q(key))
 }
 fn book(r: std.json.Value,id: str,b: std.json.Value,phase: str) -> str {
+    if phase=="" { return cmd("json","body","null") }
     let format = s(b,"format")
     if !(g(b,"title") is .Str(_)) || !(g(b,"author") is .Str(_) | .Null) || !(g(b,"source_url") is .Str(_) | .Null) ||
         (format!="Epub" && format!="Pdf" && format!="Article") || !whole(b,"chapters") || !whole(b,"added") ||
@@ -126,6 +128,7 @@ fn sync(r: std.json.Value,p: str,m: str,phase: str,b: std.json.Value) -> str {
         let key = "$topic/$id"
         if a.len()==5 && sub=="file" && m=="GET" { return file(r,m,key,phase) }
         if a.len()==4 && m=="POST" {
+            if phase=="" { return cmd("json","body","null") }
             if phase=="settle" { return cmd("delete","done",q(key)) }
             let column = if topic=="incoming" { "id" } else { "readwise_id" }
             if s(b,"state")=="imported" && hex(s(b,"book_id"),64) {
@@ -153,10 +156,14 @@ fn sync(r: std.json.Value,p: str,m: str,phase: str,b: std.json.Value) -> str {
         return file(r,m,"image/$id/${a[5]}",phase)
     }
     if chapter {
+        let cn = std.num.parse_u64(a[5]) ?? 9007199254740992
+        if cn>9007199254740991 { return refuse(400,"That isn’t a chapter number.") }
+        if phase=="" { return cmd("json","body","null") }
         if !(g(b,"title") is .Str(_)) || !(g(b,"text") is .Str(_)) { return bad(r,"A chapter needs a title and text.") }
-        return sql("done","INSERT INTO chapters (book_id, n, title, text) VALUES (?, ?, ?, ?) ON CONFLICT(book_id, n) DO UPDATE SET title = excluded.title, text = excluded.text","${q(id)},${q(a[5])},${field(b,"title")},${field(b,"text")}")
+        return sql("done","INSERT INTO chapters (book_id, n, title, text) VALUES (?, ?, ?, ?) ON CONFLICT(book_id, n) DO UPDATE SET title = excluded.title, text = excluded.text","${q(id)},$cn,${field(b,"title")},${field(b,"text")}")
     }
     if m=="PUT" && a.len()==5 && sub=="position" {
+        if phase=="" { return cmd("json","body","null") }
         if phase=="position" { return json(200,"{\"ok\":true,\"kept\":${n(g(g(r,phase),"meta"),"changes")==1}}") }
         let fraction = f(b,"fraction",-1.0)
         if !whole(b,"chapter") || !whole(b,"at") || fraction<0.0 || fraction>1.0 { return bad(r,"A position needs a chapter, a fraction from 0 to 1, and when it changed.") }

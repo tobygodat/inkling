@@ -21,7 +21,10 @@ const repoRoot = path.resolve(__dirname, "../../..");
 const targetDir = path.join(__dirname, "target");
 const driverBin = path.join(targetDir, "sync-driver");
 
-const serverRequire = createRequire(path.join(repoRoot, "server/package.json"));
+const mfPkgPath = fs.existsSync(path.join(repoRoot, "server/node_modules/miniflare"))
+  ? path.join(repoRoot, "server/package.json")
+  : path.join(targetDir, "mf-deps/package.json");
+const serverRequire = createRequire(mfPkgPath);
 const { Miniflare, Response: MfResponse } = serverRequire("miniflare");
 
 const ORIGIN = "http://localhost";
@@ -59,18 +62,29 @@ function bundleWorkers() {
 
   // 1. Bundle TS/JS Worker (`server/src/index.ts`)
   const jsWorkerOut = path.join(targetDir, "js-worker.mjs");
+  let jsEntry = path.join(repoRoot, "server/src/index.ts");
+  let jsCwd = path.join(repoRoot, "server");
+  if (!fs.existsSync(path.join(repoRoot, "server/node_modules"))) {
+    const jsStage = path.join(targetDir, "mf-deps/src");
+    fs.rmSync(jsStage, { recursive: true, force: true });
+    fs.cpSync(path.join(repoRoot, "server/src"), jsStage, { recursive: true });
+    fs.mkdirSync(path.join(targetDir, "mcp"), { recursive: true });
+    fs.copyFileSync(path.join(repoRoot, "mcp/tools.json"), path.join(targetDir, "mcp/tools.json"));
+    jsEntry = path.join(jsStage, "index.ts");
+    jsCwd = path.join(targetDir, "mf-deps");
+  }
   execFileSync(
     "bun",
     [
       "build",
-      path.join(repoRoot, "server/src/index.ts"),
+      jsEntry,
       "--target=browser",
       "--format=esm",
       "--external=cloudflare:*",
       "--outfile",
       jsWorkerOut,
     ],
-    { cwd: path.join(repoRoot, "server"), stdio: "pipe" },
+    { cwd: jsCwd, stdio: "pipe" },
   );
 
   // 2. Build Blood+Wasm Worker (`blood/server/worker.js` + `worker.wasm`)
@@ -112,7 +126,10 @@ function bundleWorkers() {
   fs.mkdirSync(bloodSrcDir, { recursive: true });
   fs.copyFileSync(path.join(repoRoot, "blood/server/worker.js"), path.join(bloodSrcDir, "worker.js"));
   fs.copyFileSync(path.join(repoRoot, "blood/server/runtime.js"), path.join(bloodSrcDir, "runtime.js"));
-  fs.symlinkSync(path.join(repoRoot, "server/node_modules"), path.join(bloodSrcDir, "node_modules"));
+  const nmSource = fs.existsSync(path.join(repoRoot, "server/node_modules"))
+    ? path.join(repoRoot, "server/node_modules")
+    : path.join(targetDir, "mf-deps/node_modules");
+  fs.symlinkSync(nmSource, path.join(bloodSrcDir, "node_modules"));
 
   const bloodWorkerDir = path.join(targetDir, "blood-worker");
   fs.mkdirSync(bloodWorkerDir, { recursive: true });
@@ -421,19 +438,176 @@ async function runAgainstWorker(label, manifest) {
   }
 }
 
+async function runFaultsAgainstWorker(label, manifest) {
+  let pendingGoogle = null;
+  const makeMf = (suffix) =>
+    new Miniflare({
+      workers: [
+        {
+          config: {
+            name: `${label}-f${suffix}`,
+            compatibilityDate: "2026-04-01",
+            compatibilityFlags: ["global_fetch_strictly_public"],
+            manifest,
+            env: {
+              DB: { type: "d1", id: `${label}-f${suffix}-db` },
+              OAUTH_KV: { type: "kv", id: `${label}-f${suffix}-oauth` },
+              FILES: { type: "kv", id: `${label}-f${suffix}-files` },
+              BUILDS: { type: "r2", name: `${label}-f${suffix}-builds` },
+              PUBLIC_URL: { type: "text", value: ORIGIN },
+              SECRET_KEY: { type: "text", value: "dGVzdC1rZXktdGVzdC1rZXktdGVzdC1rZXktdGVzdC0=" },
+              OWNER_EMAIL: { type: "text", value: "Owner@Example.com" },
+              GOOGLE_CLIENT_ID: { type: "text", value: GOOGLE_CLIENT_ID },
+              GOOGLE_CLIENT_SECRET: { type: "text", value: GOOGLE_CLIENT_SECRET },
+              BUILD_UPLOAD_TOKEN: { type: "text", value: "test-upload-token" },
+              SAVE_TOKEN: { type: "text", value: "test-save-token" },
+              NEWSLETTER_ADDRESS: { type: "text", value: "read@tobygodat.com" },
+            },
+          },
+          dev: {
+            outboundService: {
+              type: "fetcher",
+              handler: async (request) => {
+                const url = new URL(request.url);
+                if (url.href === "https://oauth2.googleapis.com/token") {
+                  const form = new URLSearchParams(await request.text());
+                  const verifier = form.get("code_verifier") ?? "";
+                  const digest = crypto.createHash("sha256").update(verifier).digest();
+                  if (!pendingGoogle || b64url(digest) !== pendingGoogle.challenge) {
+                    return new MfResponse(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
+                  }
+                  const claims = {
+                    iss: "https://accounts.google.com",
+                    aud: GOOGLE_CLIENT_ID,
+                    exp: Math.floor(Date.now() / 1000) + 600,
+                    sub: `sub-${suffix}`,
+                    email: "owner@example.com",
+                    email_verified: true,
+                    nonce: pendingGoogle.nonce,
+                  };
+                  return new MfResponse(JSON.stringify({ id_token: `e30.${b64url(Buffer.from(JSON.stringify(claims)))}.sig` }), {
+                    status: 200,
+                    headers: { "content-type": "application/json" },
+                  });
+                }
+                return new MfResponse(JSON.stringify({ error: `blocked: ${url.href}` }), { status: 502 });
+              },
+            },
+          },
+        },
+      ],
+    });
+
+  const mf1 = makeMf("1");
+  const activeMf = mf1;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `blood-sync-faults-${label}-`));
+  let child;
+  try {
+    const db1 = await applyMigrations(mf1);
+
+    child = spawn(driverBin, [], { stdio: ["pipe", "pipe", "inherit"] });
+    const rl = readline.createInterface({ input: child.stdout });
+    const lineIter = rl[Symbol.asyncIterator]();
+    const nextLine = async () => {
+      const { value, done } = await lineIter.next();
+      if (done) throw new Error(`[${label}-faults] sync-driver closed stdout unexpectedly`);
+      return JSON.parse(value);
+    };
+
+    child.stdin.write(`${JSON.stringify({ mode: "worker_faults", server: ORIGIN, root: tmpDir })}\n`);
+
+    let dropRule = null;
+    let droppedReplies = 0;
+    let httpCount = 0;
+    let finalResult = null;
+
+    while (true) {
+      const msg = await nextLine();
+      if (msg.rpc === "http") {
+        httpCount += 1;
+        const headers = new Headers();
+        for (const [k, v] of msg.headers ?? []) headers.append(k, v);
+        if (msg.body_type) headers.set("content-type", msg.body_type);
+        const bodyBuf = msg.body_b64 ? Buffer.from(msg.body_b64, "base64") : null;
+        const init = { method: msg.method, headers, redirect: "manual" };
+        if ((msg.method === "POST" || msg.method === "PUT") && bodyBuf) init.body = bodyBuf;
+        // Dispatch to REAL Worker FIRST so D1/KV commits the mutation!
+        const resp = await activeMf.dispatchFetch(msg.url, init);
+        const respBuf = Buffer.from(await resp.arrayBuffer());
+        if (dropRule && msg.method === dropRule.method && msg.url.includes(dropRule.substr)) {
+          dropRule = null;
+          droppedReplies += 1;
+          child.stdin.write(`${JSON.stringify({ status: 0, body_b64: "", offline: true })}\n`);
+        } else {
+          child.stdin.write(`${JSON.stringify({ status: resp.status, body_b64: respBuf.toString("base64"), offline: false })}\n`);
+        }
+      } else if (msg.rpc === "authorize") {
+        const consentResp = await activeMf.dispatchFetch(msg.url, { redirect: "manual" });
+        assert.equal(consentResp.status, 200);
+        const html = await consentResp.text();
+        const match = html.match(/name="handle" value="([^"]+)"/u);
+        assert.ok(match);
+        const form = new URLSearchParams({ handle: match[1], decision: "allow", scope: "sync" });
+        const toGoogle = await activeMf.dispatchFetch(`${ORIGIN}/authorize`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded", cookie: extractCookies(consentResp) },
+          body: form.toString(),
+          redirect: "manual",
+        });
+        const googleUrl = new URL(toGoogle.headers.get("location"));
+        pendingGoogle = {
+          challenge: googleUrl.searchParams.get("code_challenge"),
+          nonce: googleUrl.searchParams.get("nonce"),
+        };
+        const back = await activeMf.dispatchFetch(
+          `${ORIGIN}/google/callback?code=google-code&state=${encodeURIComponent(googleUrl.searchParams.get("state"))}`,
+          { headers: { cookie: extractCookies(toGoogle) }, redirect: "manual" },
+        );
+        child.stdin.write(`${JSON.stringify({ callback_url: back.headers.get("location") })}\n`);
+      } else if (msg.rpc === "drop_next_reply") {
+        dropRule = { method: msg.method, substr: msg.substr };
+        child.stdin.write(`${JSON.stringify({ ok: true })}\n`);
+      } else if (msg.rpc === "empty_server_docs") {
+        await db1.prepare("DELETE FROM documents").run();
+        child.stdin.write(`${JSON.stringify({ ok: true })}\n`);
+      } else {
+        finalResult = msg;
+        break;
+      }
+    }
+
+    child.stdin.end();
+    await new Promise((resolve) => child.on("close", resolve));
+
+    assert.equal(finalResult.ok, true, `[${label}-faults] failed: ${JSON.stringify(finalResult)}`);
+    assert.equal(droppedReplies, 3, `[${label}-faults] expected 3 dropped replies after Worker commit`);
+
+    // Verify D1 received all re-uploaded local drafts after DELETE FROM documents (none deleted!).
+    const liveDocs = (await db1.prepare("SELECT id, deleted FROM documents").all()).results;
+    assert.ok(liveDocs.filter((d) => d.deleted === 0).length >= 6, `[${label}-faults] D1 should have >=6 re-uploaded live docs`);
+    const acct1Hls = (await db1.prepare("SELECT words FROM highlights").all()).results;
+    assert.equal(acct1Hls.length, 1, `[${label}-faults] D1 highlight count`);
+
+    console.log(`PASS [${label}-faults]: ${httpCount} HTTP requests, ${droppedReplies} post-commit replies dropped, emptied D1 recovery verified`);
+  } finally {
+    if (child && !child.killed) child.kill();
+    await mf1.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const { jsWorkerOut, bloodWorkerDir, bloodWorkerOut } = bundleWorkers();
 
-  await runAgainstWorker("server-ts", {
+  const tsManifest = {
     mainModule: "entry.mjs",
     modulesRoot: "/",
     modules: {
       "entry.mjs": { type: "esm", contents: 'export { default } from "./worker.mjs";\n' },
       "worker.mjs": { type: "esm", contents: fs.readFileSync(jsWorkerOut, "utf8") },
     },
-  });
-
-  await runAgainstWorker("blood-server-wasm", {
+  };
+  const wasmManifest = {
     mainModule: "entry.mjs",
     modulesRoot: "/",
     modules: {
@@ -441,7 +615,12 @@ async function main() {
       "worker.mjs": { type: "esm", contents: fs.readFileSync(bloodWorkerOut, "utf8") },
       "worker.wasm": { type: "wasm", contents: new Uint8Array(fs.readFileSync(path.join(bloodWorkerDir, "worker.wasm"))) },
     },
-  });
+  };
+
+  await runAgainstWorker("server-ts", tsManifest);
+  await runAgainstWorker("blood-server-wasm", wasmManifest);
+  await runFaultsAgainstWorker("server-ts", tsManifest);
+  await runFaultsAgainstWorker("blood-server-wasm", wasmManifest);
 }
 
 main().catch((err) => {

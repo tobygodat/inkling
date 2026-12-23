@@ -8,6 +8,7 @@ function getCharsetDecoder(label) {
   let td = charsetDecoders.get(label)
   if (td === undefined) {
     try { td = new TextDecoder(label, { fatal: false }) } catch { td = null }
+    if (charsetDecoders.size >= 32) charsetDecoders.clear()
     charsetDecoders.set(label, td)
   }
   return td
