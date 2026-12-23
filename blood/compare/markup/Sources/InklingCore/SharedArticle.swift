@@ -1,0 +1,1 @@
+../../../../../apple/InklingCore/Sources/InklingCore/SharedArticle.swift

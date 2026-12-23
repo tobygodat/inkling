@@ -1,0 +1,855 @@
+namespace markup.md
+
+@derive(Copy)
+priv enum Output {
+    Html { opts: Options }
+    Events
+}
+
+/// One drained batch of completed top-level block events delivered by `EventStream`.
+pub struct Batch {
+    pub events: [Block]
+    pub text: [u8]
+    pub columns: [TableColumn]
+    pub sources: [Span]
+    priv runs: [SourceRun]
+}
+
+/// Map a normalized half-open `Span` indexing `batch.text` back to its covering half-open byte
+/// range in the original input stream.
+pub fn Batch.source_span(batch: Batch, span: Span) -> Span {
+    let fallback: u64 = if batch.sources.len > 0u64 { batch.sources[0u64].start } else { 0u64 }
+    runs_map_span(batch.runs, span, fallback)
+}
+
+@derive(Copy)
+priv enum Pass {
+    Streaming
+    Deferred
+    Index
+    Indexed
+}
+
+priv struct Document {
+    priv output: Output
+    priv pass: Pass
+    priv blocks: Blocks
+    priv scratch: HtmScratch
+    priv first: bool
+}
+
+pub struct Renderer {
+    priv doc: Document
+    priv partial: std.bytes.Bytes
+    priv after_cr: bool
+    priv pending_cr: bool
+    priv src_pos: u64
+    priv partial_start: u64
+}
+
+priv fn renderer(output: Output, flavor: Flavor, bare_autolinks: bool, smart: bool) -> Renderer {
+    let scratch = htm_scratch_new()
+    scratch.blk.inl.flavor = flavor
+    scratch.blk.inl.bare_autolinks = bare_autolinks
+    scratch.blk.inl.smart = smart
+    let doc = Document { output, pass: .Streaming, blocks: blocks_new(flavor, output is .Events), scratch, first: true }
+    Renderer { doc, partial: std.bytes.Bytes.new(), after_cr: false, pending_cr: false, src_pos: 0u64, partial_start: 0u64 }
+}
+
+pub fn Renderer.html(opts: Options) -> Renderer {
+    renderer(.Html { opts }, opts.flavor, opts.flavor is .Gfm, false)
+}
+
+priv fn may_need_definition(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len {
+        let open = std.bytes.find_byte(s, i, s.len, '[')
+        if open == s.len { break }
+        let close = inl_special_at_b(s, open + 1, s.len)
+        if close == s.len { break }
+        if s[close] != ']' || close + 1 == s.len || s[close + 1] != '(' {
+            return std.bytes.find_byte(s, close, s.len, ']') < s.len
+        }
+        let .Some(found) = inline_target_spans(s, close + 1) else { return true }
+        let (_, _, end) = found
+        if std.bytes.find_byte(s, close + 2, end, '[') < end { return true }
+        i = end + 1
+    }
+    false
+}
+
+priv fn maybe_reference(events: [Block], s: [u8]) -> bool {
+    if std.bytes.find_byte(s, 0, s.len, '[') == s.len { return false }
+    for event in events {
+        match event {
+            .Para { text, .. } | .Heading { text, .. } => {
+                if may_need_definition(s[text.start..text.end]) { return true }
+            }
+            .Table { text, .. } => {
+                let open = std.bytes.find_byte(s, text.start, text.end, '[')
+                if open < text.end && std.bytes.find_byte(s, open + 1, text.end, ']') < text.end { return true }
+            }
+            _ => (),
+        }
+    }
+    false
+}
+
+@inline(always)
+priv fn clear_blocks(mut b: Blocks) {
+    b.events.clear()
+    b.columns.clear()
+    b.text.clear()
+    if b.track_offsets {
+        b.sources.clear()
+        b.runs.clear()
+        b.open_events.clear()
+        b.last_content_end = 0u64
+    }
+}
+
+priv fn drain_blocks(mut d: Document, mut o: Out, on_batch: (Batch, mut Inlines) -> ()) {
+    if d.pass is .Deferred { return }
+    let s = d.blocks.text.view_of()
+    let events = d.blocks.events.view_of()
+    if d.pass is .Streaming && maybe_reference(events, s) {
+        d.pass = .Deferred
+        return
+    }
+    if !(d.pass is .Index) && events.len > 0 {
+        let columns = d.blocks.columns.view_of()
+        match d.output {
+            .Html { opts } => htm_blocks(mut o, events, s, columns, opts, mut d.scratch),
+            .Events => on_batch(Batch {
+                events,
+                text: s,
+                columns,
+                sources: d.blocks.sources.view_of(),
+                runs: d.blocks.runs.view_of(),
+            }, mut d.scratch.blk),
+        }
+    }
+    clear_blocks(mut d.blocks)
+}
+
+priv const PLAIN_LINE_START: [u8; 256] = [
+    1,1,1,1,1,1,1,1,1,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+    0,1,1,0,1,1,1,1,1,1,0,0,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,1,
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,
+    0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,1,0,1,
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+]
+
+@inline(always)
+priv fn feed_line(mut d: Document, s: [u8], mut o: Out, on_batch: (Batch, mut Inlines) -> ()) {
+    parse_line(mut d, s, mut o, on_batch)
+}
+
+priv fn parse_line_slow(mut d: Document, s: [u8], mut o: Out, on_batch: (Batch, mut Inlines) -> ()) {
+    if scan_line(mut d.blocks, s, mut d.scratch.blk) is .Some(root) {
+        drain_blocks(mut d, mut o, on_batch)
+        let frontier = root.ruled_out
+        begin_blocks(mut d.blocks, s, Column {}, root.first, root.open, false, mut frontier)
+    }
+    if d.blocks.path.len() == 0 && d.blocks.leaf is .Idle {
+        drain_blocks(mut d, mut o, on_batch)
+    }
+}
+
+priv fn parse_line(mut d: Document, s: [u8], mut o: Out, on_batch: (Batch, mut Inlines) -> ()) {
+    if d.blocks.path.len() == 0 {
+        match d.blocks.leaf {
+            .Idle => {
+                if !d.blocks.first_line && (d.blocks.events.len() == 0 || d.pass is .Deferred) {
+                    if s.len == 0 {
+                        d.blocks.separated = false
+                        return
+                    }
+                    let b0: u8 = s[0]
+                    if PLAIN_LINE_START[b0.to_u64()] != 0u8 {
+                        let st = out_len(d.blocks.text)
+                        d.blocks.start = st
+                        append_full_line(mut d.blocks, s)
+                        if d.blocks.track_offsets { d.blocks.last_content_end = d.blocks.line_end }
+                        d.blocks.leaf = .Para { last: st }
+                        d.blocks.separated = false
+                        return
+                    }
+                    if !d.blocks.track_offsets && (b0 == 96u8 || b0 == '~') && fence_open_b(s, 0u64) is .Some(f) {
+                        let info = store_text_at(mut d.blocks, s[f.info.start..f.info.end], f.info.start)
+                        d.blocks.start = out_len(d.blocks.text)
+                        d.blocks.leaf = .Fence { ch: f.ch, count: f.run, indent: 0u64, info }
+                        d.blocks.separated = false
+                        return
+                    }
+                    if d.pass is .Deferred && !d.blocks.track_offsets && b0 == '#' && atx_open_b(s, 0u64) is .Some(h) {
+                        let text = store_text_at(mut d.blocks, s[h.st..h.en], h.st)
+                        d.blocks.events.push(.Heading { level: h.level, text })
+                        d.blocks.separated = false
+                        return
+                    }
+                }
+            }
+            .Para { .. } => {
+                if s.len > 0 && PLAIN_LINE_START[s[0].to_u64()] != 0u8 {
+                    let last = out_len(d.blocks.text)
+                    append_full_line(mut d.blocks, s)
+                    if d.blocks.track_offsets { d.blocks.last_content_end = d.blocks.line_end }
+                    d.blocks.leaf = .Para { last }
+                    return
+                }
+                if s.len == 0 && !d.blocks.track_offsets && d.pass is .Deferred {
+                    let _ = finish_para(mut d.blocks, out_len(d.blocks.text), 0u64, mut d.scratch.blk.inl.refs)
+                    d.blocks.separated = false
+                    return
+                }
+            }
+            .Fence { ch, count, indent: 0, info } => {
+                let k: u64 = 0u64
+                while k < 3u64 && k < s.len && s[k] == ' ' { k += 1u64 }
+                if k >= s.len || s[k] != ch {
+                    if !(d.pass is .Index) {
+                        append_full_line(mut d.blocks, s)
+                        if d.blocks.track_offsets {
+                            d.blocks.leaf_src_end = d.blocks.line_end
+                            d.blocks.last_content_end = d.blocks.line_end
+                        }
+                    }
+                    return
+                }
+                if !d.blocks.track_offsets {
+                    let n = run_len_b(s, k, s.len, ch)
+                    if n >= count && blank_between_b(s, k + n, s.len) {
+                        d.blocks.events.push(.Code { info, text: Span { start: d.blocks.start, end: out_len(d.blocks.text) } })
+                        d.blocks.leaf = .Idle
+                        if !(d.pass is .Deferred) { drain_blocks(mut d, mut o, on_batch) }
+                        return
+                    }
+                }
+            }
+            .Table { .. } => {
+                if s.len > 0 && s[0] == '|' {
+                    if !(d.pass is .Index) {
+                        append_full_line(mut d.blocks, s)
+                        if d.blocks.track_offsets {
+                            d.blocks.leaf_src_end = d.blocks.line_end
+                            d.blocks.last_content_end = d.blocks.line_end
+                        }
+                    }
+                    return
+                }
+            }
+            _ => (),
+        }
+    }
+    parse_line_slow(mut d, s, mut o, on_batch)
+}
+
+priv const LF_CR_SEEN: u64 = 0xffff_ffff_ffff_ffffu64
+
+@inline(always) @overflow(wrap)
+priv fn lf_refill(s: [u8], start_ahead: u64) -> (u64, u64, u64) {
+    let n: u64 = s.len
+    let ahead: u64 = start_ahead
+    let nl = std.simd.u8x32.splat(10u8)
+    let cr = std.simd.u8x32.splat(13u8)
+    if n >= 64u64 {
+        let lim64: u64 = n - 64u64
+        while ahead <= lim64 {
+            let v0 = std.simd.u8x32.load(s, ahead)
+            let v1 = std.simd.u8x32.load(s, ahead + 32u64)
+            if ((v0 == cr) | (v1 == cr)).any() { return (ahead, 0u64, LF_CR_SEEN) }
+            let m0: u64 = (v0 == nl).bitmask().to_u64()
+            let m1: u64 = (v1 == nl).bitmask().to_u64()
+            let m: u64 = m0 | (m1 << 32u64)
+            if m != 0u64 { return (ahead, m, ahead + 64u64) }
+            ahead += 64u64
+        }
+    }
+    let m: u64 = 0u64
+    let j: u64 = ahead
+    while j < n {
+        let b: u8 = s[j]
+        if b == 13u8 { return (ahead, 0u64, LF_CR_SEEN) }
+        if b == 10u8 { m = m | (1u64 << (j - ahead)) }
+        j += 1u64
+    }
+    (ahead, m, n)
+}
+
+@overflow(wrap)
+priv fn flush_para_to_blocks(mut b: Blocks, chunk: [u8], para_st: u64, last_line_st: u64, last_hit: u64) {
+    let st0: u64 = out_len(b.text)
+    b.start = st0
+    out_bytes(mut b.text, chunk[para_st..last_hit + 1u64])
+    b.leaf = .Para { last: st0 + (last_line_st - para_st) }
+    b.separated = false
+}
+
+priv fn emit_top_para_markup(mut d: Document, chunk: [u8], para_st: u64, last_line_st: u64, last_hit: u64, para: [u8], opts: Options, at_eof: bool, mut out: Out) {
+    if at_eof || !(d.pass is .Streaming) || !may_need_definition(para) {
+        out_reserve(mut out, para.len + 8u64)
+        out_bytes(mut out, b"<p>")
+        htm_inline_b(mut out, para, opts, mut d.scratch.blk.inl)
+        out_bytes(mut out, b"</p>\n")
+        d.blocks.separated = false
+        return
+    }
+    flush_para_to_blocks(mut d.blocks, chunk, para_st, last_line_st, last_hit)
+    parse_line_slow(mut d, chunk[0u64..0u64], mut out, { _, mut _ => {} })
+}
+
+@overflow(wrap)
+priv fn emit_top_para_direct(mut d: Document, chunk: [u8], para_st: u64, last_line_st: u64, last_hit: u64, has_trailing_ws: bool, opts: Options, at_eof: bool, mut out: Out) {
+    let en: u64 = last_hit
+    while en > para_st && md_is_ascii_space(chunk[en - 1u64]) { en -= 1u64 }
+    if en == para_st {
+        d.blocks.separated = false
+        return
+    }
+    let para: [u8] = chunk[para_st..en]
+    let is_gfm: bool = opts.flavor is .Gfm
+    let xhtml: bool = !(opts.flavor is .Document)
+    if !has_trailing_ws && (if is_gfm { is_plain_para_gfm(para) } else { is_plain_para_noauto(para, xhtml) }) {
+        out_wrap_para(mut out, para)
+        d.blocks.separated = false
+        return
+    }
+    emit_top_para_markup(mut d, chunk, para_st, last_line_st, last_hit, para, opts, at_eof, mut out)
+}
+
+priv fn reserve_deferred_tail(mut b: Blocks, remaining: u64) {
+    if remaining == 0u64 { return }
+    out_reserve(mut b.text, remaining)
+    if remaining >= 256u64 { b.events.reserve(remaining >> 7u64) }
+}
+
+@overflow(wrap)
+priv fn feed_fence_bulk(mut r: Renderer, chunk: [u8], start: u64, first_hit: u64, ch: u8, lim: u64, mut lb: u64, mut lm: u64, mut la: u64) -> u64 {
+    let k0: u64 = start; let klim0: u64 = if first_hit - start > 3u64 { start + 3u64 } else { first_hit }
+    while k0 < klim0 && chunk[k0] == ' ' { k0 += 1u64 }
+    if k0 < first_hit && chunk[k0] == ch { return 0u64 }
+    let scan: [u8] = chunk[0u64..lim]; let end: u64 = first_hit + 1u64
+    let flag: u64 = 0u64
+    if lim < chunk.len { lb = end; lm = 0u64; la = end }
+    while end < lim {
+        if lm == 0u64 {
+            let (nb, nm, na) = lf_refill(scan, la)
+            if na == LF_CR_SEEN { flag = 0x8000_0000_0000_0000u64; break }
+            lb = nb; lm = nm; la = na
+            if lm == 0u64 { break }
+        }
+        let nhit: u64 = lb + lm.trailing_zeros()
+        let kk: u64 = end; let kkl: u64 = if nhit - end > 3u64 { end + 3u64 } else { nhit }
+        while kk < kkl && scan[kk] == ' ' { kk += 1u64 }
+        if kk < nhit && scan[kk] == ch { break }
+        lm = lm & (lm - 1u64); end = nhit + 1u64
+    }
+    if !(r.doc.pass is .Index) { out_bytes(mut r.doc.blocks.text, chunk[start..end]) }
+    if lim < chunk.len { lm = 0u64; la = end }
+    end | flag
+}
+
+priv fn feed_crlf(mut r: Renderer, chunk: [u8], start: u64, base: u64, mut out: Out, on_batch: (Batch, mut Inlines) -> ()) {
+    let i: u64 = start
+    let deferred_reserved: bool = !(r.doc.pass is .Streaming)
+    let track: bool = r.doc.blocks.track_offsets
+    while i < chunk.len {
+        if !deferred_reserved && r.doc.pass is .Deferred {
+            deferred_reserved = true
+            reserve_deferred_tail(mut r.doc.blocks, chunk.len - i)
+        }
+        let hit: u64 = std.bytes.find_byte2(chunk, i, chunk.len, '\n', '\r')
+        if hit == chunk.len {
+            if track && r.partial.len() == 0u64 { r.partial_start = base + i }
+            r.partial.push_bytes(chunk[i..hit])
+            break
+        }
+        let next: u64 = hit + 1u64
+        if chunk[hit] == '\r' {
+            if next == chunk.len {
+                if track {
+                    if r.partial.len() == 0u64 { r.partial_start = base + i }
+                    r.partial.push_bytes(chunk[i..hit])
+                    r.pending_cr = true
+                    break
+                }
+                r.after_cr = true
+            } else if chunk[next] == '\n' {
+                next += 1u64
+            }
+        }
+        if r.partial.len() == 0u64 {
+            if track { set_line_span(mut r.doc.blocks, base + i, base + hit, base + next) }
+            feed_line(mut r.doc, chunk[i..hit], mut out, on_batch)
+        } else {
+            if track { set_line_span(mut r.doc.blocks, r.partial_start, base + hit, base + next) }
+            r.partial.push_bytes(chunk[i..hit])
+            feed_line(mut r.doc, r.partial.view_of(), mut out, on_batch)
+            r.partial.clear()
+        }
+        i = next
+    }
+}
+
+@overflow(wrap)
+priv fn feed_lf_only(mut r: Renderer, chunk: [u8], start: u64, base: u64, eof: bool, mut out: Out, on_batch: (Batch, mut Inlines) -> ()) {
+    let n: u64 = chunk.len
+    let i: u64 = start
+    let lbase: u64 = i
+    let lmask: u64 = 0u64
+    let lahead: u64 = i
+    let is_html: bool = r.doc.output is .Html { .. }
+    let deferred_reserved: bool = !(r.doc.pass is .Streaming)
+    while i < n {
+        if !deferred_reserved && r.doc.pass is .Deferred {
+            deferred_reserved = true
+            reserve_deferred_tail(mut r.doc.blocks, n - i)
+        }
+        if lmask == 0u64 {
+            let (nb, nm, na) = lf_refill(chunk, lahead)
+            if na == LF_CR_SEEN { feed_crlf(mut r, chunk, i, base, mut out, on_batch); return }
+            lbase = nb; lmask = nm; lahead = na
+            if lmask == 0u64 {
+                if !eof || r.partial.len() != 0u64 {
+                    if r.doc.blocks.track_offsets && r.partial.len() == 0u64 { r.partial_start = base + i }
+                    r.partial.push_bytes(chunk[i..n])
+                    break
+                }
+                lmask = 1u64
+                lbase = n
+            }
+        }
+        let tz: u64 = lmask.trailing_zeros()
+        lmask = lmask & (lmask - 1u64)
+        let hit: u64 = lbase + tz
+        if r.partial.len() == 0u64 {
+            if is_html && r.doc.blocks.path.len() == 0u64 && r.doc.blocks.events.len() == 0u64 && r.doc.blocks.leaf is .Idle && !(r.doc.pass is .Deferred) {
+                let line_st: u64 = i
+                if r.doc.blocks.first_line {
+                    r.doc.blocks.first_line = false
+                    if hit - i >= 3u64 && chunk[i] == 0xefu8 && chunk[i + 1u64] == 0xbbu8 && chunk[i + 2u64] == 0xbfu8 {
+                        line_st = i + 3u64
+                    }
+                }
+                if hit == line_st {
+                    r.doc.blocks.separated = false
+                    i = if hit < n { hit + 1u64 } else { n }
+                    continue
+                }
+                let b0: u8 = chunk[line_st]
+                if PLAIN_LINE_START[b0.to_u64()] != 0u8 && b0 != '[' {
+                    let para_st: u64 = line_st
+                    let last_line_st: u64 = line_st
+                    let last_hit: u64 = hit
+                    let has_tws: bool = ascii_whitespace(chunk[hit - 1u64])
+                    let next_st: u64 = if hit < n { hit + 1u64 } else { n }
+                    loop {
+                        if next_st >= n {
+                            if eof {
+                                if r.doc.pass is .Index { r.doc.blocks.separated = false }
+                                else if r.doc.output is .Html { opts } { emit_top_para_direct(mut r.doc, chunk, para_st, last_line_st, last_hit, has_tws, opts, true, mut out) }
+                            } else {
+                                flush_para_to_blocks(mut r.doc.blocks, chunk, para_st, last_line_st, last_hit)
+                            }
+                            i = n
+                            break
+                        }
+                        if lmask == 0u64 {
+                            let (nb, nm, na) = lf_refill(chunk, lahead)
+                            if na == LF_CR_SEEN {
+                                flush_para_to_blocks(mut r.doc.blocks, chunk, para_st, last_line_st, last_hit)
+                                feed_crlf(mut r, chunk, next_st, base, mut out, { _, mut _ => {} })
+                                return
+                            }
+                            lbase = nb; lmask = nm; lahead = na
+                            if lmask == 0u64 {
+                                if eof && PLAIN_LINE_START[chunk[next_st].to_u64()] != 0u8 {
+                                    last_line_st = next_st
+                                    last_hit = n
+                                    if !has_tws && ascii_whitespace(chunk[n - 1u64]) { has_tws = true }
+                                    if r.doc.pass is .Index { r.doc.blocks.separated = false }
+                                    else if r.doc.output is .Html { opts } { emit_top_para_direct(mut r.doc, chunk, para_st, last_line_st, last_hit, has_tws, opts, true, mut out) }
+                                    i = n
+                                    break
+                                }
+                                flush_para_to_blocks(mut r.doc.blocks, chunk, para_st, last_line_st, last_hit)
+                                r.partial.push_bytes(chunk[next_st..n])
+                                i = n
+                                break
+                            }
+                        }
+                        let ntz: u64 = lmask.trailing_zeros()
+                        lmask = lmask & (lmask - 1u64)
+                        let next_hit: u64 = lbase + ntz
+                        if next_hit == next_st {
+                            if r.doc.pass is .Index { r.doc.blocks.separated = false }
+                            else if r.doc.output is .Html { opts } { emit_top_para_direct(mut r.doc, chunk, para_st, last_line_st, last_hit, has_tws, opts, eof && next_hit + 1u64 >= n, mut out) }
+                            i = next_hit + 1u64
+                            break
+                        }
+                        if PLAIN_LINE_START[chunk[next_st].to_u64()] != 0u8 {
+                            last_line_st = next_st
+                            last_hit = next_hit
+                            if !has_tws && ascii_whitespace(chunk[next_hit - 1u64]) { has_tws = true }
+                            next_st = next_hit + 1u64
+                            continue
+                        }
+                        flush_para_to_blocks(mut r.doc.blocks, chunk, para_st, last_line_st, last_hit)
+                        parse_line(mut r.doc, chunk[next_st..next_hit], mut out, { _, mut _ => {} })
+                        i = next_hit + 1u64
+                        break
+                    }
+                    continue
+                }
+                if b0 == '#' && atx_open_b(chunk[line_st..hit], 0u64) is .Some(h) {
+                    let htext = chunk[line_st + h.st..line_st + h.en]
+                    if !(r.doc.pass is .Streaming) || !may_need_definition(htext) {
+                        if !(r.doc.pass is .Index) && r.doc.output is .Html { opts } {
+                            htm_emit_heading(mut out, h.level, htext, opts, mut r.doc.scratch)
+                        }
+                        r.doc.blocks.separated = false
+                        i = if hit < n { hit + 1u64 } else { n }
+                        continue
+                    }
+                }
+                parse_line(mut r.doc, chunk[line_st..hit], mut out, { _, mut _ => {} })
+                i = if hit < n { hit + 1u64 } else { n }
+                continue
+            }
+            if is_html {
+                if hit < n && r.doc.blocks.path.len() == 0u64 {
+                    if i == hit && r.doc.blocks.leaf is .Idle && !r.doc.blocks.first_line && r.doc.pass is .Deferred {
+                        r.doc.blocks.separated = false; i = hit + 1u64; continue
+                    }
+                    if r.doc.blocks.leaf is .Fence { ch, indent: 0, .. } {
+                        if n > hit {
+                            let fb: u64 = lbase; let fm: u64 = lmask; let fa: u64 = lahead
+                            let res: u64 = feed_fence_bulk(mut r, chunk, i, hit, ch, n, mut fb, mut fm, mut fa)
+                            if res != 0u64 {
+                                lbase = fb; lmask = fm; lahead = fa
+                                let run_end: u64 = res & 0x7fff_ffff_ffff_ffffu64
+                                if (res & 0x8000_0000_0000_0000u64) != 0u64 { feed_crlf(mut r, chunk, run_end, base, mut out, { _, mut _ => {} }); return }
+                                i = run_end; continue
+                            }
+                        }
+                    }
+                }
+                parse_line(mut r.doc, chunk[i..hit], mut out, { _, mut _ => {} })
+            } else {
+                let nx: u64 = if hit < n { base + hit + 1u64 } else { base + hit }
+                set_line_span(mut r.doc.blocks, base + i, base + hit, nx)
+                parse_line(mut r.doc, chunk[i..hit], mut out, on_batch)
+            }
+        } else {
+            if r.doc.blocks.track_offsets {
+                let nx: u64 = if hit < n { base + hit + 1u64 } else { base + hit }
+                set_line_span(mut r.doc.blocks, r.partial_start, base + hit, nx)
+            }
+            r.partial.push_bytes(chunk[i..hit])
+            feed_line(mut r.doc, r.partial.view_of(), mut out, on_batch)
+            r.partial.clear()
+        }
+        i = if hit < n { hit + 1u64 } else { n }
+    }
+}
+
+pub fn Renderer.feed(mut r: Renderer, chunk: [u8], mut out: Out) {
+    if chunk.len == 0 { return }
+    let i: u64 = if r.after_cr && chunk[0] == '\n' { 1 } else { 0 }
+    r.after_cr = false
+    feed_lf_only(mut r, chunk, i, 0u64, false, mut out, { _, mut _ => {} })
+}
+
+priv fn finish_scan(mut r: Renderer, mut out: Out, on_batch: (Batch, mut Inlines) -> ()) {
+    if r.pending_cr || r.partial.len() > 0u64 {
+        let was_cr: bool = r.pending_cr
+        r.pending_cr = false
+        if r.doc.blocks.track_offsets {
+            let st: u64 = r.partial_start
+            let en: u64 = st + r.partial.len()
+            set_line_span(mut r.doc.blocks, st, en, if was_cr { en + 1u64 } else { en })
+        }
+        feed_line(mut r.doc, r.partial.view_of(), mut out, on_batch)
+        r.partial.clear()
+    }
+    r.after_cr = false
+    close_leaf(mut r.doc.blocks, mut r.doc.scratch.blk.inl.refs)
+    close_path(mut r.doc.blocks, 0, 0)
+}
+
+pub struct Bookmark {
+    priv blocks: Blocks
+    priv partial: std.bytes.Bytes
+    priv after_cr: bool
+    priv pending_cr: bool
+    priv src_pos: u64
+    priv partial_start: u64
+}
+
+pub fn begin_index(mut r: Renderer) -> Bookmark {
+    r.doc.pass = .Index
+    Bookmark {
+        blocks: r.doc.blocks.clone(),
+        partial: r.partial.clone(),
+        after_cr: r.after_cr,
+        pending_cr: r.pending_cr,
+        src_pos: r.src_pos,
+        partial_start: r.partial_start,
+    }
+}
+
+pub fn rewind(mut r: Renderer, move point: Bookmark) {
+    assert point.blocks.track_offsets == r.doc.blocks.track_offsets
+    let sink = Out.new(0)
+    finish_scan(mut r, mut sink, { _, mut _ => {} })
+    let Bookmark { blocks, partial, after_cr, pending_cr, src_pos, partial_start } = move point
+    r.doc.blocks = blocks
+    r.partial = partial
+    r.after_cr = after_cr
+    r.pending_cr = pending_cr
+    r.src_pos = src_pos
+    r.partial_start = partial_start
+    r.doc.pass = .Indexed
+}
+
+pub fn Renderer.deferred_bytes(r: Renderer) -> u64 {
+    if !(r.doc.pass is .Deferred) { return 0 }
+    let extra: u64 = if r.doc.blocks.track_offsets {
+        r.doc.blocks.sources.len() * std.mem.size_of<Span>()
+            + r.doc.blocks.runs.len() * std.mem.size_of<SourceRun>()
+            + r.doc.blocks.open_events.len() * std.mem.size_of<u64>()
+            + (if r.pending_cr { 1u64 } else { 0u64 })
+    } else { 0u64 }
+    out_len(r.doc.blocks.text)
+        + r.partial.len()
+        + ref_book_bytes(r.doc.scratch.blk.inl.refs)
+        + r.doc.blocks.events.len() * std.mem.size_of<Block>()
+        + r.doc.blocks.columns.len() * std.mem.size_of<TableColumn>()
+        + r.doc.blocks.path.len() * std.mem.size_of<Frame>()
+        + extra
+}
+
+priv fn blocks_reset(mut b: Blocks) {
+    b.path.clear()
+    b.events.clear()
+    b.columns.clear()
+    b.sources.clear()
+    b.runs.clear()
+    b.open_events.clear()
+    b.text.clear()
+    b.leaf = .Idle
+    b.start = 0u64
+    b.quote_depth = 0u64
+    b.separated = false
+    b.first_line = true
+    b.line_start = 0u64
+    b.line_end = 0u64
+    b.line_next = 0u64
+    b.leaf_src_start = 0u64
+    b.leaf_src_end = 0u64
+    b.last_content_end = 0u64
+}
+
+priv fn htm_scratch_reset(mut sc: HtmScratch) {
+    ref_book_reset(mut sc.blk.inl.refs)
+    sc.blk.inl.brackets.clear()
+    sc.blk.inl.links.clear()
+    sc.blk.inl.toks.clear()
+    sc.blk.inl.tok_spans.clear()
+    sc.blk.inl.delims.clear()
+    sc.blk.inl.tags.clear()
+    dstack_clear(mut sc.blk.inl.dstack)
+    tw_reset(mut sc.blk.inl.html_tags)
+    sc.blk.inl.html_tags.mode = .Html
+    sc.blk.inl.html_tags.compact = false
+    sc.blk.inl.pool.clear()
+    sc.blk.cell_buf.clear()
+    sc.blk.cell_unesc.clear()
+    sc.blk.dspans.clear()
+    sc.blk.rspans.clear()
+    if sc.slugs.capacity() > 256u64 {
+        sc.slugs = std.Map.new()
+    } else {
+        sc.slugs.clear()
+    }
+    if sc.first_slug.len() != 0u64 { sc.first_slug = "" }
+}
+
+pub fn Renderer.reset(mut r: Renderer) {
+    r.doc.pass = .Streaming
+    blocks_reset(mut r.doc.blocks)
+    r.doc.blocks.flavor = r.doc.scratch.blk.inl.flavor
+    htm_scratch_reset(mut r.doc.scratch)
+    r.doc.first = true
+    r.partial.clear()
+    r.after_cr = false
+    r.pending_cr = false
+    r.src_pos = 0u64
+    r.partial_start = 0u64
+}
+
+pub fn Renderer.finish_into(mut r: Renderer, mut out: Out) {
+    finish_scan(mut r, mut out, { _, mut _ => {} })
+    r.doc.pass = .Indexed
+    drain_blocks(mut r.doc, mut out, { _, mut _ => {} })
+}
+
+/// Streaming Markdown parser that delivers completed block batches directly to a caller callback.
+pub struct EventStream {
+    priv inner: Renderer
+}
+
+pub fn EventStream.new(flavor: Flavor) -> EventStream {
+    EventStream { inner: renderer(.Events, flavor, flavor is .Gfm, false) }
+}
+
+pub fn EventStream.new_with(flavor: Flavor, bare_autolinks: bool, smart: bool) -> EventStream {
+    EventStream { inner: renderer(.Events, flavor, bare_autolinks, smart) }
+}
+
+pub fn EventStream.reset(mut s: EventStream) {
+    s.inner.reset()
+}
+
+pub fn EventStream.feed(mut s: EventStream, chunk: [u8], on_batch: (Batch, mut Inlines) -> ()) {
+    if chunk.len == 0 { return }
+    let base: u64 = s.inner.src_pos
+    s.inner.src_pos = base + chunk.len
+    let sink = Out.new(0)
+    let i: u64 = 0u64
+    if s.inner.pending_cr {
+        s.inner.pending_cr = false
+        let st: u64 = s.inner.partial_start
+        let en: u64 = st + s.inner.partial.len()
+        let nx: u64 = if chunk[0] == '\n' { i = 1u64; base + 1u64 } else { base }
+        set_line_span(mut s.inner.doc.blocks, st, en, nx)
+        parse_line(mut s.inner.doc, s.inner.partial.view_of(), mut sink, on_batch)
+        s.inner.partial.clear()
+    }
+    if i < chunk.len {
+        feed_lf_only(mut s.inner, chunk, i, base, false, mut sink, on_batch)
+    }
+}
+
+pub fn EventStream.finish(mut s: EventStream, on_batch: (Batch, mut Inlines) -> ()) {
+    let sink = Out.new(0)
+    finish_scan(mut s.inner, mut sink, on_batch)
+    s.inner.doc.pass = .Indexed
+    drain_blocks(mut s.inner.doc, mut sink, on_batch)
+}
+
+pub fn parse_events(src: str, flavor: Flavor, on_batch: (Batch, mut Inlines) -> ()) {
+    let stream = EventStream.new(flavor)
+    stream.feed(src, on_batch)
+    stream.finish(on_batch)
+}
+
+pub fn parse_events_with(src: str, flavor: Flavor, bare_autolinks: bool, smart: bool, on_batch: (Batch, mut Inlines) -> ()) {
+    let stream = EventStream.new_with(flavor, bare_autolinks, smart)
+    stream.feed(src, on_batch)
+    stream.finish(on_batch)
+}
+
+pub struct HtmlStream {
+    priv inner: Renderer
+}
+
+pub fn HtmlStream.new(opts: Options) -> HtmlStream {
+    HtmlStream { inner: Renderer.html(opts) }
+}
+
+pub fn HtmlStream.render(mut s: HtmlStream, src: str) -> str {
+    let out = Out.new(src.len + 64)
+    s.inner.feed(src, mut out)
+    out.finish()
+}
+
+pub fn HtmlStream.finish(mut s: HtmlStream) -> str {
+    let out = Out.new(256)
+    s.inner.finish_into(mut out)
+    out.finish()
+}
+
+priv const TEXT_CHUNK: u64 = 65_536u64
+
+priv fn has_ref_def_marker(s: [u8], from: u64) -> bool {
+    let n = s.len
+    if n < 2u64 || from >= n - 1u64 { return false }
+    let lim = n - 1u64
+    let i = from
+    while i < lim {
+        let hit = std.bytes.find_byte(s, i, lim, ']')
+        if hit == lim { return false }
+        if s[hit + 1u64] == ':' { return true }
+        i = hit + 1u64
+    }
+    false
+}
+
+priv fn feed_tail_eof(mut r: Renderer, bs: [u8], from: u64, mut out: Out) {
+    if from >= bs.len { return }
+    let tail = bs[from..bs.len]
+    let i: u64 = if r.after_cr && tail[0] == '\n' { 1u64 } else { 0u64 }
+    r.after_cr = false
+    feed_lf_only(mut r, tail, i, 0u64, true, mut out, { _, mut _ => {} })
+}
+
+priv fn render_text(src: str, move r: Renderer) -> str {
+    let out = Out.new(src.len + (src.len >> 1) + 64)
+    let bs: [u8] = src
+    if bs.len > 0u64 {
+        if bs.len <= TEXT_CHUNK {
+            feed_lf_only(mut r, bs, 0u64, 0u64, true, mut out, { _, mut _ => {} })
+        } else {
+            let at: u64 = 0u64
+            let is_html = r.doc.output is .Html { .. }
+            while at < bs.len {
+                if bs.len - at <= TEXT_CHUNK || r.doc.pass is .Indexed {
+                    feed_tail_eof(mut r, bs, at, mut out)
+                    break
+                }
+                let end = at + TEXT_CHUNK
+                let scan_end = if bs.len - end > 4096u64 { end + 4096u64 } else { bs.len }
+                let nl = std.bytes.find_byte(bs, end, scan_end, '\n')
+                if nl < scan_end { end = nl + 1u64 }
+                if end == bs.len {
+                    feed_tail_eof(mut r, bs, at, mut out)
+                    break
+                }
+                r.feed(bs[at..end], mut out)
+                at = end
+                if r.doc.pass is .Deferred {
+                    if is_html && r.partial.len() == 0u64 && !has_ref_def_marker(bs, at) {
+                        r.doc.pass = .Indexed
+                    } else if bs.len - at > TEXT_CHUNK {
+                        let point = begin_index(mut r)
+                        let sink = Out.new(0)
+                        feed_tail_eof(mut r, bs, at, mut sink)
+                        rewind(mut r, move point)
+                        feed_tail_eof(mut r, bs, at, mut out)
+                        break
+                    } else {
+                        feed_tail_eof(mut r, bs, at, mut out)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if r.partial.len() > 0u64 || r.doc.blocks.path.len() > 0u64 || r.doc.blocks.events.len() > 0u64 || !(r.doc.blocks.leaf is .Idle) {
+        r.finish_into(mut out)
+    }
+    out.finish()
+}
+
+pub fn to_html(src: str) -> str {
+    to_html_with(src, Options.plain())
+}
+
+pub fn to_html_with(src: str, opts: Options) -> str {
+    render_text(src, Renderer.html(opts))
+}

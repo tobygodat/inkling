@@ -1,0 +1,1035 @@
+/// Semantic live Markdown styler ported from `apple/Inkling/Writer/LiveMarkdown.swift`.
+///
+/// Pure Blood with no platform calls: decides block decorations, inline semantic styles, which
+/// syntax marks hide/reveal around the selection, typing attributes, and the smallest range to
+/// restyle after an edit. All offsets are UTF-8 byte offsets; callers convert to UTF-16 via
+/// `utf16.blood` when applying to `NSTextStorage`.
+namespace markup
+
+/// Semantic block classification for a styled line in the live editor.
+@derive(Copy, Eq, Show)
+pub enum LiveBlockKind {
+    Blank
+    Body
+    Heading { level: u8, is_first: bool }
+    ThematicBreak
+    Blockquote
+    ListItem { indent_level: u8, is_ordered: bool }
+    CodeBlock { top: bool, bottom: bool, is_fence: bool }
+}
+
+/// Which Markdown syntax token a mark represents.
+@derive(Copy, Eq, Show)
+pub enum LiveMarkKind {
+    HeadingPrefix
+    BlockquotePrefix
+    ListMarker
+    FenceLine
+    Escape
+    CodeTicks
+    LinkOpen
+    LinkTail
+    StrikethroughDelim
+    EmphasisDelim
+}
+
+/// Semantic font-style weight/slant state inside an inline context.
+@derive(Copy, Eq, Show)
+pub enum LiveEmphasis {
+    Regular
+    Bold
+    Italic
+    BoldItalic
+}
+
+/// Semantic inline styling overlay applied to a sub-range of a line.
+/// Runs are emitted in exact application order (matching `NSTextStorage.addAttribute` layering
+/// in `LiveMarkdown.swift`), so applying them in order yields the exact final semantic state
+/// of every byte.
+@derive(Copy, Eq, Show)
+pub enum LiveStyleOp {
+    /// Quiet or hidden Markdown syntax mark.
+    Mark { kind: LiveMarkKind, hidden: bool }
+    /// Unhidden list bullet or ordinal marker (`- `, `1. `).
+    ListMarker
+    /// Emphasis change (bold / italic / bold-italic / upright-in-quote).
+    Emphasis { style: LiveEmphasis }
+    /// Inline code span (monospace + segment background).
+    InlineCode
+    /// Strikethrough text (strikethrough + muted ink).
+    Strikethrough
+    /// Link label (`[label](target)`), carrying the target's byte span and whether preceded by `!`.
+    LinkLabel { target: ByteRange, is_image: bool }
+}
+
+/// One semantic style operation over UTF-8 byte `range`.
+@derive(Copy, Eq, Show)
+pub struct LiveStyleRun {
+    pub range: ByteRange
+    pub op: LiveStyleOp
+}
+
+/// Complete semantic styling decision for one source line.
+pub struct LiveStyledLine {
+    pub line_range: ByteRange
+    pub content_range: ByteRange
+    pub block: LiveBlockKind
+    pub hiding_syntax: bool
+    pub runs: Vec<LiveStyleRun>
+}
+
+/// Result of `restyle_all`, `restyle_edited`, or `reveal`.
+pub struct LiveRestyleResult {
+    /// Exact UTF-8 byte range that was restyled (smallest affected range on incremental edits).
+    pub restyled_range: ByteRange
+    /// True when the edit touched or introduced a fence delimiter and triggered a full pass.
+    pub full_restyle: bool
+    pub lines: Vec<LiveStyledLine>
+}
+
+/// Semantic typing attributes for the caret position (mirrors `LiveMarkdownStyler.typingAttributes`).
+@derive(Copy, Eq, Show)
+pub enum LiveTypingStyle {
+    Body
+    Heading { level: u8, is_first: bool }
+    Blockquote
+    CodeBlock { top: bool, bottom: bool }
+    ThematicBreak
+}
+
+/// Incremental, line-scoped live Markdown styler matching `LiveMarkdownStyler`.
+pub struct LiveStyler {
+    pub hides_syntax: bool
+    priv revealed: Option<ByteRange>
+    priv fence_blocks: Vec<ByteRange>
+    priv last_line_in_fence: bool
+    priv cached_line_count: u64
+}
+
+pub fn LiveStyler.new(hides_syntax: bool) -> LiveStyler {
+    LiveStyler {
+        hides_syntax,
+        revealed: .None,
+        fence_blocks: [],
+        last_line_in_fence: false,
+        cached_line_count: 0u64,
+    }
+}
+
+pub fn LiveStyler.revealed_selection(s: LiveStyler) -> Option<ByteRange> {
+    s.revealed
+}
+
+pub fn LiveStyler.fence_block_count(s: LiveStyler) -> u64 {
+    s.fence_blocks.len()
+}
+
+pub fn LiveStyler.line_count(s: LiveStyler) -> u64 {
+    s.cached_line_count
+}
+
+// MARK: - Line Boundary Helpers (Matching `NSString.lineRange(for:)`)
+
+/// Length in UTF-8 bytes of a line terminator starting at `bytes[at]`, or 0 if not a terminator.
+/// Matches Foundation's `NSString.lineRange(for:)`: LF, CR, CRLF, NEL (U+0085), LS (U+2028), PS (U+2029).
+@inline(always) @overflow(wrap)
+priv fn line_term_len(bytes: [u8], at: u64) -> u64 {
+    let n: u64 = bytes.len
+    if at >= n { return 0u64 }
+    let b: u8 = bytes[at]
+    if b == 0x0au8 { return 1u64 }
+    if b == 0x0du8 {
+        if at + 1u64 < n && bytes[at + 1u64] == 0x0au8 { return 2u64 }
+        return 1u64
+    }
+    if b == 0xc2u8 && at + 1u64 < n && bytes[at + 1u64] == 0x85u8 { return 2u64 }
+    if b == 0xe2u8 && at + 2u64 < n && bytes[at + 1u64] == 0x80u8 && (bytes[at + 2u64] == 0xa8u8 || bytes[at + 2u64] == 0xa9u8) {
+        return 3u64
+    }
+    0u64
+}
+
+/// True if a line terminator ends right before `pos` (i.e. `bytes[pos - k..pos]` is a terminator).
+@inline(always) @overflow(wrap)
+priv fn ends_with_line_term(bytes: [u8], pos: u64) -> bool {
+    if pos == 0u64 { return false }
+    let prev: u8 = bytes[pos - 1u64]
+    if prev == 0x0au8 || prev == 0x0du8 { return true }
+    if prev == 0x85u8 && pos >= 2u64 && bytes[pos - 2u64] == 0xc2u8 { return true }
+    if (prev == 0xa8u8 || prev == 0xa9u8) && pos >= 3u64 && bytes[pos - 2u64] == 0x80u8 && bytes[pos - 3u64] == 0xe2u8 {
+        return true
+    }
+    false
+}
+
+/// Exact UTF-8 equivalent of `(string as NSString).lineRange(for: range)`.
+@overflow(wrap)
+pub fn line_range_for(bytes: [u8], range: ByteRange) -> ByteRange {
+    let n: u64 = bytes.len
+    if n == 0u64 { return ByteRange { start: 0u64, end: 0u64 } }
+    let loc: u64 = if range.start <= n { range.start } else { n }
+    let end: u64 = if range.end < loc { loc } else if range.end <= n { range.end } else { n }
+
+    // Walk backward to start of line containing `loc`.
+    // Note: if `loc` sits between `\r` and `\n` of a CRLF pair, NSString treats CRLF as one
+    // line terminator belonging to the preceding line.
+    let start: u64 = loc
+    if start > 0u64 && start < n && bytes[start - 1u64] == 0x0du8 && bytes[start] == 0x0au8 {
+        start -= 1u64
+    }
+    while start > 0u64 && !ends_with_line_term(bytes, start) {
+        start -= 1u64
+    }
+
+    // Determine end of line(s) covering `[loc, end)`.
+    // When `end > loc` and `end` already sits right after a line terminator (not split mid-CRLF),
+    // NSString stops at `end` without including the following line.
+    let line_end: u64 = end
+    let already_ended: bool = end > loc && ends_with_line_term(bytes, end)
+        && !(end < n && bytes[end - 1u64] == 0x0du8 && bytes[end] == 0x0au8)
+    if !already_ended {
+        // If `line_end` is right after `\r` and before `\n`, consume `\n` to finish the CRLF line.
+        if line_end > 0u64 && line_end < n && bytes[line_end - 1u64] == 0x0du8 && bytes[line_end] == 0x0au8 {
+            line_end += 1u64
+        } else {
+            // Scan forward for the next line terminator using fast byte scan for ASCII cases.
+            while line_end < n {
+                let b: u8 = bytes[line_end]
+                if b == 0x0au8 || b == 0x0du8 || b == 0xc2u8 || b == 0xe2u8 {
+                    let tlen: u64 = line_term_len(bytes, line_end)
+                    if tlen > 0u64 {
+                        line_end += tlen
+                        break
+                    }
+                }
+                line_end += 1u64
+            }
+        }
+    }
+    ByteRange { start, end: line_end }
+}
+
+/// Fast forward scan for the single line starting at `pos` (where `pos` is a line start).
+@inline @overflow(wrap)
+priv fn next_line_range(bytes: [u8], pos: u64) -> ByteRange {
+    let n: u64 = bytes.len
+    let p: u64 = pos
+    while p < n {
+        let b: u8 = bytes[p]
+        if b == 0x0au8 { return ByteRange { start: pos, end: p + 1u64 } }
+        if b == 0x0du8 {
+            if p + 1u64 < n && bytes[p + 1u64] == 0x0au8 {
+                return ByteRange { start: pos, end: p + 2u64 }
+            }
+            return ByteRange { start: pos, end: p + 1u64 }
+        }
+        if b == 0xc2u8 && p + 1u64 < n && bytes[p + 1u64] == 0x85u8 {
+            return ByteRange { start: pos, end: p + 2u64 }
+        }
+        if b == 0xe2u8 && p + 2u64 < n && bytes[p + 1u64] == 0x80u8 && (bytes[p + 2u64] == 0xa8u8 || bytes[p + 2u64] == 0xa9u8) {
+            return ByteRange { start: pos, end: p + 3u64 }
+        }
+        p += 1u64
+    }
+    ByteRange { start: pos, end: n }
+}
+
+/// Strip trailing `\n` (`0x0A`) and `\r` (`0x0D`) from `line_range` (exact match to `LiveMarkdown.trimmedNewline`).
+@inline(always) @overflow(wrap)
+priv fn trimmed_newline(bytes: [u8], line_range: ByteRange) -> ByteRange {
+    let end: u64 = line_range.end
+    while end > line_range.start {
+        let c: u8 = bytes[end - 1u64]
+        if c == 0x0au8 || c == 0x0du8 { end -= 1u64 } else { break }
+    }
+    ByteRange { start: line_range.start, end }
+}
+
+// MARK: - Public Styler Operations
+
+/// Show syntax on the line(s) `selection` touches and hide it on the rest; `.None` hides it on
+/// every line. Returns restyle results only for the lines whose visibility changed.
+pub fn LiveStyler.reveal(mut s: LiveStyler, text: [u8], selection: Option<ByteRange>) -> Vec<LiveRestyleResult> {
+    let results: Vec<LiveRestyleResult> = []
+    if !s.hides_syntax { return results }
+    let before = revealed_line_range(text, s.revealed)
+    let after = revealed_line_range(text, selection)
+    s.revealed = selection
+    if before == after { return results }
+    if before is .Some(b) {
+        results.push(restyle_edited_impl(mut s, text, b, 0i64, false))
+    }
+    if after is .Some(a) {
+        results.push(restyle_edited_impl(mut s, text, a, 0i64, false))
+    }
+    results
+}
+
+priv fn revealed_line_range(text: [u8], range: Option<ByteRange>) -> Option<ByteRange> {
+    if text.len == 0u64 { return .None }
+    match range {
+        .None => .None,
+        .Some(r) => {
+            let loc: u64 = if r.start < text.len { r.start } else { text.len - 1u64 }
+            let end: u64 = if r.end <= text.len { r.end } else { text.len }
+            let clamped_end: u64 = if end >= loc { end } else { loc }
+            .Some(line_range_for(text, ByteRange { start: loc, end: clamped_end }))
+        }
+    }
+}
+
+@derive(Copy)
+priv struct CodeLineItem {
+    priv line_range: ByteRange
+    priv content_range: ByteRange
+    priv is_fence: bool
+}
+
+/// Re-style the entire document in one linear pass.
+@overflow(wrap)
+pub fn LiveStyler.restyle_all(mut s: LiveStyler, text: [u8]) -> LiveRestyleResult {
+    let n: u64 = text.len
+    s.fence_blocks.clear()
+    s.last_line_in_fence = false
+    if n == 0u64 {
+        s.cached_line_count = 0u64
+        return LiveRestyleResult {
+            restyled_range: ByteRange { start: 0u64, end: 0u64 },
+            full_restyle: true,
+            lines: [],
+        }
+    }
+
+    let lines: Vec<LiveStyledLine> = []
+    let pos: u64 = 0u64
+    let line_index: u64 = 0u64
+    let in_fence: bool = false
+    let fence_char: u8 = 0u8
+    let fence_len: u64 = 0u64
+    let code_runs: Vec<CodeLineItem> = []
+
+    while pos < n {
+        let lr = next_line_range(text, pos)
+        let cr = trimmed_newline(text, lr)
+        let is_first: bool = line_index == 0u64
+
+        if parse_fence(text, cr) is .Some(fence) {
+            if !in_fence {
+                in_fence = true
+                fence_char = fence.ch
+                fence_len = fence.count
+                code_runs.push(CodeLineItem { line_range: lr, content_range: cr, is_fence: true })
+            } else if fence.ch == fence_char && fence.count >= fence_len && fence.rest_is_blank {
+                code_runs.push(CodeLineItem { line_range: lr, content_range: cr, is_fence: true })
+                emit_code_block(mut s.fence_blocks, code_runs.view_of(), mut lines)
+                code_runs.clear()
+                in_fence = false
+                fence_char = 0u8
+                fence_len = 0u64
+            } else {
+                code_runs.push(CodeLineItem { line_range: lr, content_range: cr, is_fence: false })
+            }
+        } else if in_fence {
+            code_runs.push(CodeLineItem { line_range: lr, content_range: cr, is_fence: false })
+        } else {
+            lines.push(style_non_code_line(s, text, lr, cr, is_first))
+        }
+
+        pos = lr.end
+        line_index += 1u64
+    }
+
+    if code_runs.len() > 0u64 {
+        emit_code_block(mut s.fence_blocks, code_runs.view_of(), mut lines)
+    }
+    s.last_line_in_fence = in_fence
+    s.cached_line_count = line_index
+
+    LiveRestyleResult {
+        restyled_range: ByteRange { start: 0u64, end: n },
+        full_restyle: true,
+        lines,
+    }
+}
+
+/// Re-style only the affected line(s) after an edit, falling back to `restyle_all` only when
+/// the edit overlaps a tracked fenced code block or introduces a fence delimiter (` ``` ` or `~~~`).
+/// `edited` is the post-edit byte range in `text`, and `delta` is `new_len - old_len`.
+@overflow(wrap)
+pub fn LiveStyler.restyle_edited(mut s: LiveStyler, text: [u8], edited: ByteRange, delta: i64) -> LiveRestyleResult {
+    restyle_edited_impl(mut s, text, edited, delta, true)
+}
+
+@overflow(wrap)
+priv fn restyle_edited_impl(mut s: LiveStyler, text: [u8], edited: ByteRange, delta: i64, extend_split: bool) -> LiveRestyleResult {
+    let n: u64 = text.len
+    if n == 0u64 {
+        s.fence_blocks.clear()
+        s.last_line_in_fence = false
+        s.cached_line_count = 0u64
+        return LiveRestyleResult {
+            restyled_range: ByteRange { start: 0u64, end: 0u64 },
+            full_restyle: false,
+            lines: [],
+        }
+    }
+
+    let safe_loc: u64 = if edited.start < n { edited.start } else { n - 1u64 }
+    let safe_end: u64 = if edited.end <= n { edited.end } else { n }
+    let safe_range = ByteRange { start: safe_loc, end: if safe_end >= safe_loc { safe_end } else { safe_loc } }
+    let block_range = line_range_for(text, safe_range)
+    // When an edit ends with a line terminator (e.g. pressing Return mid-line or inserting a
+    // newline at offset 0), `line_range_for` stops right after that terminator. Include the
+    // following line too so the split tail (or shifted line 0 heading) is restyled in sync.
+    if extend_split && block_range.end < n && edited.end > edited.start && block_range.end == edited.end && ends_with_line_term(text, edited.end) {
+        block_range = ByteRange { start: block_range.start, end: next_line_range(text, block_range.end).end }
+    }
+
+    // Pre-edit overlap check against tracked fenced code blocks before shifting them.
+    let old_edit_start: u64 = edited.start
+    let raw_old_end: i64 = edited.end.to_i64() - delta
+    let old_edit_end: u64 = if raw_old_end > old_edit_start.to_i64() { raw_old_end.to_u64() } else { old_edit_start }
+
+    let overlaps_fence: bool = false
+    for block in s.fence_blocks.view_of() {
+        if old_edit_start <= block.end && old_edit_end >= block.start {
+            overlaps_fence = true
+            break
+        }
+    }
+    let touches_fence: bool = contains_fence_marker(text, block_range.start, block_range.end)
+
+    if overlaps_fence || touches_fence {
+        return s.restyle_all(text)
+    }
+
+    if delta != 0i64 && s.fence_blocks.len() > 0u64 {
+        for i in 0..s.fence_blocks.len() {
+            let b = s.fence_blocks[i]
+            if b.start >= old_edit_end {
+                let ns: i64 = b.start.to_i64() + delta
+                let ne: i64 = b.end.to_i64() + delta
+                s.fence_blocks[i] = ByteRange {
+                    start: if ns >= 0i64 { ns.to_u64() } else { 0u64 },
+                    end: if ne >= 0i64 { ne.to_u64() } else { 0u64 },
+                }
+            }
+        }
+    }
+
+    let lines: Vec<LiveStyledLine> = []
+    let pos: u64 = block_range.start
+    while pos < block_range.end {
+        let lr = next_line_range(text, pos)
+        let cr = trimmed_newline(text, lr)
+        lines.push(style_non_code_line(s, text, lr, cr, lr.start == 0u64))
+        pos = lr.end
+    }
+
+    LiveRestyleResult {
+        restyled_range: block_range,
+        full_restyle: false,
+        lines,
+    }
+}
+
+/// Return semantic typing attributes for the caret position `at` in `text`.
+/// Mirrors `LiveMarkdownStyler.typingAttributes(in:at:)`.
+@overflow(wrap)
+pub fn LiveStyler.typing_style(s: LiveStyler, text: [u8], at: u64) -> LiveTypingStyle {
+    let n: u64 = text.len
+    if n == 0u64 { return .Body }
+    let probe: u64 = if at <= n { at } else { n }
+
+    // A caret after the draft's last newline is on a new, empty line of body text (or code
+    // inside an open fence), not on the line before it.
+    if probe == n && text[n - 1u64] == 0x0au8 && !s.last_line_in_fence {
+        return .Body
+    }
+
+    let clamped: u64 = if probe < n { probe } else { n - 1u64 }
+    let lr = line_range_for(text, ByteRange { start: clamped, end: clamped })
+    let cr = trimmed_newline(text, lr)
+
+    if parse_heading(text, cr) is .Some(h) {
+        if probe > cr.start + h.prefix_len {
+            return .Heading { level: h.level, is_first: lr.start == 0u64 }
+        }
+    }
+
+    if probe > 0u64 {
+        let prev_pos: u64 = probe - 1u64
+        // Check if prev_pos sits inside a tracked fenced code block.
+        for block in s.fence_blocks.view_of() {
+            if prev_pos >= block.start && prev_pos < block.end {
+                let prev_lr = line_range_for(text, ByteRange { start: prev_pos, end: prev_pos })
+                let is_top: bool = prev_lr.start == block.start
+                let is_bottom: bool = prev_lr.end == block.end
+                return .CodeBlock { top: is_top, bottom: is_bottom }
+            }
+        }
+        // Otherwise check if prev_pos's line is a thematic break or blockquote (the other two
+        // `BlockDecoration` cases in `LiveMarkdown.swift`).
+        let prev_lr = line_range_for(text, ByteRange { start: prev_pos, end: prev_pos })
+        let prev_cr = trimmed_newline(text, prev_lr)
+        if prev_cr.end > prev_cr.start {
+            if parse_heading(text, prev_cr) is .None {
+                if is_thematic_break(text, prev_cr) {
+                    return .ThematicBreak
+                }
+                if parse_blockquote(text, prev_cr) is .Some(_) {
+                    return .Blockquote
+                }
+            }
+        }
+    }
+
+    .Body
+}
+
+// MARK: - Internal Line & Inline Styling
+
+priv fn contains_fence_marker(bytes: [u8], from: u64, to: u64) -> bool {
+    std.bytes.find(bytes, from, to, b"```") < to || std.bytes.find(bytes, from, to, b"~~~") < to
+}
+
+priv fn emit_code_block(mut fence_blocks: Vec<ByteRange>, code_runs: [CodeLineItem], mut lines: Vec<LiveStyledLine>) {
+    let count: u64 = code_runs.len
+    if count == 0u64 { return }
+    let first = code_runs[0u64].line_range
+    let last = code_runs[count - 1u64].line_range
+    fence_blocks.push(ByteRange { start: first.start, end: last.end })
+    for idx in 0..count {
+        let item = code_runs[idx]
+        let is_top: bool = idx == 0u64
+        let is_bottom: bool = idx == count - 1u64
+        let runs: Vec<LiveStyleRun> = []
+        if item.is_fence {
+            runs.push(LiveStyleRun {
+                range: item.line_range,
+                op: .Mark { kind: .FenceLine, hidden: false },
+            })
+        }
+        lines.push(LiveStyledLine {
+            line_range: item.line_range,
+            content_range: item.content_range,
+            block: .CodeBlock { top: is_top, bottom: is_bottom, is_fence: item.is_fence },
+            hiding_syntax: false,
+            runs,
+        })
+    }
+}
+
+@derive(Copy)
+priv struct InlineContext {
+    priv base: LiveEmphasis
+    priv bold: LiveEmphasis
+    priv italic: LiveEmphasis
+    priv bold_italic: LiveEmphasis
+}
+
+priv const BODY_CTX: InlineContext = InlineContext {
+    base: .Regular, bold: .Bold, italic: .Italic, bold_italic: .BoldItalic,
+}
+
+priv const HEADING_CTX: InlineContext = InlineContext {
+    base: .Bold, bold: .Bold, italic: .BoldItalic, bold_italic: .BoldItalic,
+}
+
+priv const QUOTE_CTX: InlineContext = InlineContext {
+    base: .Italic, bold: .BoldItalic, italic: .Regular, bold_italic: .Bold,
+}
+
+priv fn style_non_code_line(s: LiveStyler, bytes: [u8], line_range: ByteRange, content_range: ByteRange, is_first: bool) -> LiveStyledLine {
+    let revealed_touches: bool = match s.revealed {
+        .Some(rev) => rev.start <= content_range.end && rev.end >= line_range.start,
+        .None => false,
+    }
+    let hiding: bool = s.hides_syntax && !revealed_touches
+    let runs: Vec<LiveStyleRun> = []
+
+    if content_range.is_empty() {
+        return LiveStyledLine {
+            line_range, content_range, block: .Blank, hiding_syntax: hiding, runs,
+        }
+    }
+
+    // 1. ATX Heading (# .. ######)
+    if parse_heading(bytes, content_range) is .Some(heading) {
+        let prefix = ByteRange { start: content_range.start, end: content_range.start + heading.prefix_len }
+        push_mark(mut runs, prefix, .HeadingPrefix, hiding)
+        let text_start: u64 = content_range.start + heading.prefix_len
+        if content_range.end > text_start {
+            style_inlines(bytes, ByteRange { start: text_start, end: content_range.end }, HEADING_CTX, hiding, mut runs, 0u64)
+        }
+        return LiveStyledLine {
+            line_range, content_range,
+            block: .Heading { level: heading.level, is_first },
+            hiding_syntax: hiding, runs,
+        }
+    }
+
+    // 2. Thematic break (---, ***, ___)
+    if is_thematic_break(bytes, content_range) {
+        return LiveStyledLine {
+            line_range, content_range, block: .ThematicBreak, hiding_syntax: hiding, runs,
+        }
+    }
+
+    // 3. Blockquote (> ...)
+    if parse_blockquote(bytes, content_range) is .Some(quote_prefix) {
+        let prefix = ByteRange { start: content_range.start, end: content_range.start + quote_prefix }
+        push_mark(mut runs, prefix, .BlockquotePrefix, hiding)
+        let text_start: u64 = content_range.start + quote_prefix
+        if content_range.end > text_start {
+            style_inlines(bytes, ByteRange { start: text_start, end: content_range.end }, QUOTE_CTX, hiding, mut runs, 0u64)
+        }
+        return LiveStyledLine {
+            line_range, content_range, block: .Blockquote, hiding_syntax: hiding, runs,
+        }
+    }
+
+    // 4. Unordered or ordered list (- , * , + , 1. )
+    if parse_list(bytes, content_range) is .Some(list) {
+        let indent_level: u8 = std.num.min<u64>(list.leading_spaces / 2u64, 4u64).to_u8()
+        let marker_start: u64 = content_range.start + list.leading_spaces
+        let marker_end: u64 = marker_start + list.marker_len
+        runs.push(LiveStyleRun {
+            range: ByteRange { start: marker_start, end: marker_end },
+            op: .ListMarker,
+        })
+        if content_range.end > marker_end {
+            style_inlines(bytes, ByteRange { start: marker_end, end: content_range.end }, BODY_CTX, hiding, mut runs, 0u64)
+        }
+        return LiveStyledLine {
+            line_range, content_range,
+            block: .ListItem { indent_level, is_ordered: list.is_ordered },
+            hiding_syntax: hiding, runs,
+        }
+    }
+
+    // 5. Ordinary body paragraph
+    style_inlines(bytes, content_range, BODY_CTX, hiding, mut runs, 0u64)
+    LiveStyledLine {
+        line_range, content_range, block: .Body, hiding_syntax: hiding, runs,
+    }
+}
+
+@inline(always)
+priv fn push_mark(mut runs: Vec<LiveStyleRun>, range: ByteRange, kind: LiveMarkKind, hiding: bool) {
+    if range.end > range.start {
+        runs.push(LiveStyleRun { range, op: .Mark { kind, hidden: hiding } })
+    }
+}
+
+/// Advance past one UTF-8 scalar starting at `i` (at least 1 byte).
+@inline(always) @overflow(wrap)
+priv fn next_scalar(bytes: [u8], i: u64, end: u64) -> u64 {
+    if i >= end { return end }
+    let b: u8 = bytes[i]
+    let step: u64 = if b < 0x80u8 { 1u64 }
+        else if b < 0xe0u8 { 2u64 }
+        else if b < 0xf0u8 { 3u64 }
+        else { 4u64 }
+    let next: u64 = i + step
+    if next <= end { next } else { end }
+}
+
+priv const MAX_LIVE_NESTING: u64 = 16u64
+
+@overflow(wrap)
+priv fn style_inlines(bytes: [u8], range: ByteRange, ctx: InlineContext, hiding: bool, mut runs: Vec<LiveStyleRun>, depth: u64) {
+    if depth >= MAX_LIVE_NESTING { return }
+    let end: u64 = range.end
+    let i: u64 = range.start
+
+    while i < end {
+        let ch: u8 = bytes[i]
+
+        // Backslash escape: mute/hide the backslash, skip the escaped ASCII punctuation.
+        if ch == 0x5cu8 && i + 1u64 < end {
+            let next: u8 = bytes[i + 1u64]
+            if is_ascii_punct(next) {
+                push_mark(mut runs, ByteRange { start: i, end: i + 1u64 }, .Escape, hiding)
+                i += 2u64
+                continue
+            }
+        }
+
+        // Inline code: `...`
+        if ch == 0x60u8 {
+            let ticks: u64 = 1u64
+            while i + ticks < end && bytes[i + ticks] == 0x60u8 { ticks += 1u64 }
+            if find_matching_ticks(bytes, i + ticks, end, ticks) is .Some(close) {
+                let full = ByteRange { start: i, end: close + ticks }
+                runs.push(LiveStyleRun { range: full, op: .InlineCode })
+                push_mark(mut runs, ByteRange { start: i, end: i + ticks }, .CodeTicks, hiding)
+                push_mark(mut runs, ByteRange { start: close, end: close + ticks }, .CodeTicks, hiding)
+                i = close + ticks
+                continue
+            }
+            i += ticks
+            continue
+        }
+
+        // Link (and image's `[alt](url)`): [label](destination)
+        if ch == 0x5bu8 {
+            if parse_live_link(bytes, i, end) is .Some(link) {
+                let is_image: bool = i > range.start && bytes[i - 1u64] == '!'
+                push_mark(mut runs, ByteRange { start: i, end: i + 1u64 }, .LinkOpen, hiding)
+                if link.label.end > link.label.start {
+                    runs.push(LiveStyleRun {
+                        range: link.label,
+                        op: .LinkLabel { target: link.target, is_image },
+                    })
+                }
+                push_mark(mut runs, link.tail, .LinkTail, hiding)
+                i = link.tail.end
+                continue
+            }
+        }
+
+        // Strikethrough: ~~text~~
+        if ch == 0x7eu8 && i + 1u64 < end && bytes[i + 1u64] == 0x7eu8 {
+            if find_pair(bytes, 0x7eu8, i + 2u64, end) is .Some(close) {
+                push_mark(mut runs, ByteRange { start: i, end: i + 2u64 }, .StrikethroughDelim, hiding)
+                if close > i + 2u64 {
+                    runs.push(LiveStyleRun {
+                        range: ByteRange { start: i + 2u64, end: close },
+                        op: .Strikethrough,
+                    })
+                }
+                push_mark(mut runs, ByteRange { start: close, end: close + 2u64 }, .StrikethroughDelim, hiding)
+                i = close + 2u64
+                continue
+            }
+        }
+
+        // Bold / Italic / Bold-Italic: *** / ** / * / ___ / __ / _
+        if ch == 0x2au8 || ch == 0x5fu8 {
+            // Respect word boundaries for `_` so identifiers like foo_bar_baz stay plain.
+            if ch == 0x5fu8 && i > range.start && is_word_byte(bytes[i - 1u64]) {
+                i += 1u64
+                continue
+            }
+            let run: u64 = 1u64
+            while run < 3u64 && i + run < end && bytes[i + run] == ch { run += 1u64 }
+            if run == 3u64 {
+                if find_delim_run(bytes, ch, 3u64, i + 3u64, end) is .Some(close) {
+                    if close > i + 3u64 {
+                        push_mark(mut runs, ByteRange { start: i, end: i + 3u64 }, .EmphasisDelim, hiding)
+                        runs.push(LiveStyleRun {
+                            range: ByteRange { start: i + 3u64, end: close },
+                            op: .Emphasis { style: ctx.bold_italic },
+                        })
+                        push_mark(mut runs, ByteRange { start: close, end: close + 3u64 }, .EmphasisDelim, hiding)
+                        i = close + 3u64
+                        continue
+                    }
+                }
+            }
+            if run >= 2u64 {
+                if find_delim_run(bytes, ch, 2u64, i + 2u64, end) is .Some(close) {
+                    if close > i + 2u64 {
+                        push_mark(mut runs, ByteRange { start: i, end: i + 2u64 }, .EmphasisDelim, hiding)
+                        let inner = ByteRange { start: i + 2u64, end: close }
+                        runs.push(LiveStyleRun {
+                            range: inner,
+                            op: .Emphasis { style: ctx.bold },
+                        })
+                        let nested = InlineContext {
+                            base: ctx.bold,
+                            bold: ctx.bold,
+                            italic: ctx.bold_italic,
+                            bold_italic: ctx.bold_italic,
+                        }
+                        style_inlines(bytes, inner, nested, hiding, mut runs, depth + 1u64)
+                        push_mark(mut runs, ByteRange { start: close, end: close + 2u64 }, .EmphasisDelim, hiding)
+                        i = close + 2u64
+                        continue
+                    }
+                }
+            }
+            if run == 1u64 {
+                if find_single_delim(bytes, ch, i + 1u64, end) is .Some(close) {
+                    if close > i + 1u64 {
+                        push_mark(mut runs, ByteRange { start: i, end: i + 1u64 }, .EmphasisDelim, hiding)
+                        runs.push(LiveStyleRun {
+                            range: ByteRange { start: i + 1u64, end: close },
+                            op: .Emphasis { style: ctx.italic },
+                        })
+                        push_mark(mut runs, ByteRange { start: close, end: close + 1u64 }, .EmphasisDelim, hiding)
+                        i = close + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+
+        i += 1u64
+    }
+}
+
+// MARK: - Lightweight Byte Scanners (Exact Port of `LiveMarkdown.swift`)
+
+@derive(Copy)
+priv struct FenceMatch {
+    priv ch: u8
+    priv count: u64
+    priv rest_is_blank: bool
+}
+
+@overflow(wrap)
+priv fn parse_fence(bytes: [u8], range: ByteRange) -> Option<FenceMatch> {
+    if range.len() < 3u64 { return .None }
+    let p: u64 = range.start
+    let end: u64 = range.end
+    let spaces: u64 = 0u64
+    while p < end && spaces < 3u64 && bytes[p] == 0x20u8 { p += 1u64; spaces += 1u64 }
+    if p >= end { return .None }
+    let ch: u8 = bytes[p]
+    if ch != 0x60u8 && ch != 0x7eu8 { return .None }
+    let count: u64 = 0u64
+    while p + count < end && bytes[p + count] == ch { count += 1u64 }
+    if count < 3u64 { return .None }
+    let q: u64 = p + count
+    let blank: bool = true
+    while q < end {
+        let c: u8 = bytes[q]
+        if c != 0x20u8 && c != 0x09u8 { blank = false; break }
+        q += 1u64
+    }
+    .Some(FenceMatch { ch, count, rest_is_blank: blank })
+}
+
+@derive(Copy)
+priv struct HeadingMatch {
+    priv level: u8
+    priv prefix_len: u64
+}
+
+@overflow(wrap)
+priv fn parse_heading(bytes: [u8], range: ByteRange) -> Option<HeadingMatch> {
+    let end: u64 = range.end
+    let p: u64 = range.start
+    let level: u8 = 0u8
+    while p < end && level < 6u8 && bytes[p] == 0x23u8 {
+        level += 1u8
+        p += 1u64
+    }
+    if level == 0u8 { return .None }
+    if p < end {
+        if bytes[p] != 0x20u8 && bytes[p] != 0x09u8 { return .None }
+        p += 1u64
+    }
+    .Some(HeadingMatch { level, prefix_len: p - range.start })
+}
+
+@overflow(wrap)
+priv fn parse_blockquote(bytes: [u8], range: ByteRange) -> Option<u64> {
+    let end: u64 = range.end
+    let p: u64 = range.start
+    let spaces: u64 = 0u64
+    while p < end && spaces < 3u64 && bytes[p] == 0x20u8 { p += 1u64; spaces += 1u64 }
+    if p >= end || bytes[p] != 0x3eu8 { return .None }
+    p += 1u64
+    if p < end && bytes[p] == 0x20u8 { p += 1u64 }
+    .Some(p - range.start)
+}
+
+@derive(Copy)
+priv struct ListMatch {
+    priv leading_spaces: u64
+    priv marker_len: u64
+    priv is_ordered: bool
+}
+
+@overflow(wrap)
+priv fn parse_list(bytes: [u8], range: ByteRange) -> Option<ListMatch> {
+    let end: u64 = range.end
+    let p: u64 = range.start
+    while p < end && bytes[p] == 0x20u8 { p += 1u64 }
+    let leading: u64 = p - range.start
+    if p + 1u64 >= end { return .None }
+    let c: u8 = bytes[p]
+    if (c == 0x2du8 || c == 0x2au8 || c == 0x2bu8) && (bytes[p + 1u64] == 0x20u8 || bytes[p + 1u64] == 0x09u8) {
+        return .Some(ListMatch { leading_spaces: leading, marker_len: 2u64, is_ordered: false })
+    }
+    if c >= 0x30u8 && c <= 0x39u8 {
+        let q: u64 = p
+        while q < end && q - p < 9u64 {
+            let d: u8 = bytes[q]
+            if d >= 0x30u8 && d <= 0x39u8 { q += 1u64 } else { break }
+        }
+        if q + 1u64 < end && (bytes[q] == 0x2eu8 || bytes[q] == 0x29u8) && (bytes[q + 1u64] == 0x20u8 || bytes[q + 1u64] == 0x09u8) {
+            return .Some(ListMatch { leading_spaces: leading, marker_len: (q + 2u64) - p, is_ordered: true })
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn is_thematic_break(bytes: [u8], range: ByteRange) -> bool {
+    if range.len() < 3u64 { return false }
+    let marker: u8 = 0u8
+    let count: u64 = 0u64
+    for idx in range.start..range.end {
+        let c: u8 = bytes[idx]
+        if c == 0x20u8 || c == 0x09u8 { continue }
+        if c == 0x2du8 || c == 0x2au8 || c == 0x5fu8 {
+            if marker == 0u8 { marker = c }
+            else if marker != c { return false }
+            count += 1u64
+        } else {
+            return false
+        }
+    }
+    count >= 3u64
+}
+
+@overflow(wrap)
+priv fn find_matching_ticks(bytes: [u8], start: u64, end: u64, count: u64) -> Option<u64> {
+    let i: u64 = start
+    while i < end {
+        if bytes[i] == 0x60u8 {
+            let n: u64 = 1u64
+            while i + n < end && bytes[i + n] == 0x60u8 { n += 1u64 }
+            if n == count { return .Some(i) }
+            i += n
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct LiveLinkMatch {
+    priv label: ByteRange
+    priv tail: ByteRange
+    priv target: ByteRange
+}
+
+@overflow(wrap)
+priv fn parse_live_link(bytes: [u8], start: u64, end: u64) -> Option<LiveLinkMatch> {
+    let i: u64 = start + 1u64
+    let depth: u64 = 0u64
+    while i < end {
+        let c: u8 = bytes[i]
+        if c == 0x5cu8 && i + 1u64 < end { i = next_scalar(bytes, i + 1u64, end); continue }
+        if c == 0x5bu8 { depth += 1u64 }
+        else if c == 0x5du8 {
+            if depth == 0u64 { break }
+            depth -= 1u64
+        }
+        i += 1u64
+    }
+    if i >= end || bytes[i] != 0x5du8 { return .None }
+    let close_bracket: u64 = i
+    if close_bracket + 1u64 >= end || bytes[close_bracket + 1u64] != 0x28u8 { return .None }
+    let j: u64 = close_bracket + 2u64
+    let paren_depth: u64 = 0u64
+    while j < end {
+        let c: u8 = bytes[j]
+        if c == 0x5cu8 && j + 1u64 < end { j = next_scalar(bytes, j + 1u64, end); continue }
+        if c == 0x28u8 { paren_depth += 1u64 }
+        else if c == 0x29u8 {
+            if paren_depth == 0u64 { break }
+            paren_depth -= 1u64
+        }
+        j += 1u64
+    }
+    if j >= end || bytes[j] != 0x29u8 { return .None }
+    .Some(LiveLinkMatch {
+        label: ByteRange { start: start + 1u64, end: close_bracket },
+        tail: ByteRange { start: close_bracket, end: j + 1u64 },
+        target: ByteRange { start: close_bracket + 2u64, end: j },
+    })
+}
+
+@overflow(wrap)
+priv fn find_pair(bytes: [u8], ch: u8, start: u64, end: u64) -> Option<u64> {
+    if start >= end || bytes[start] == 0x20u8 { return .None }
+    let i: u64 = start
+    while i + 1u64 < end {
+        let c: u8 = bytes[i]
+        if c == 0x5cu8 && i + 1u64 < end { i = next_scalar(bytes, i + 1u64, end); continue }
+        if c == ch && bytes[i + 1u64] == ch && i > 0u64 && bytes[i - 1u64] != 0x20u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn find_delim_run(bytes: [u8], ch: u8, count: u64, start: u64, end: u64) -> Option<u64> {
+    if start >= end || bytes[start] == 0x20u8 { return .None }
+    let i: u64 = start
+    while i + count <= end {
+        let c: u8 = bytes[i]
+        if c == 0x5cu8 && i + 1u64 < end { i = next_scalar(bytes, i + 1u64, end); continue }
+        if c == 0x60u8 {
+            i += 1u64
+            while i < end && bytes[i] != 0x60u8 { i += 1u64 }
+            i += 1u64
+            continue
+        }
+        if c == ch {
+            let matched: bool = true
+            for k in 1..count {
+                if bytes[i + k] != ch { matched = false; break }
+            }
+            if matched && i > start && bytes[i - 1u64] != 0x20u8 {
+                if ch == 0x5fu8 && i + count < end && is_word_byte(bytes[i + count]) {
+                    i += count
+                    continue
+                }
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn find_single_delim(bytes: [u8], ch: u8, start: u64, end: u64) -> Option<u64> {
+    if start >= end || bytes[start] == 0x20u8 { return .None }
+    let i: u64 = start
+    while i < end {
+        let c: u8 = bytes[i]
+        if c == 0x5cu8 && i + 1u64 < end { i = next_scalar(bytes, i + 1u64, end); continue }
+        if c == 0x60u8 {
+            i += 1u64
+            while i < end && bytes[i] != 0x60u8 { i += 1u64 }
+            i += 1u64
+            continue
+        }
+        if c == ch {
+            if i + 1u64 < end && bytes[i + 1u64] == ch {
+                i += 2u64
+                continue
+            }
+            if i > start && bytes[i - 1u64] != 0x20u8 {
+                if ch == 0x5fu8 && i + 1u64 < end && is_word_byte(bytes[i + 1u64]) {
+                    i += 1u64
+                    continue
+                }
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@inline(always)
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 0x30u8 && c <= 0x39u8) || (c >= 0x41u8 && c <= 0x5au8) || (c >= 0x61u8 && c <= 0x7au8)
+}
+
+@inline(always)
+priv fn is_ascii_punct(c: u8) -> bool {
+    (c >= 0x21u8 && c <= 0x2fu8) || (c >= 0x3au8 && c <= 0x40u8) || (c >= 0x5bu8 && c <= 0x60u8) || (c >= 0x7bu8 && c <= 0x7eu8)
+}

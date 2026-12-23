@@ -1,0 +1,227 @@
+/// Unit tests for `blood/markup`: UTF-8/UTF-16 conversion, CommonMark/GFM AST + spans,
+/// LiveMarkdown semantic styling + incremental edits, and Reader / ReferenceSheet logic.
+namespace markup
+
+test "utf8 to utf16 conversion handles ascii, emoji, combining marks, and crlf" {
+    // "A" (1B, 1u16), "é" U+00E9 (2B, 1u16), "e\u{301}" (3B, 2u16), "🌲" U+1F332 (4B, 2u16), "\r\n" (2B, 2u16)
+    let s: str = "A\u{00e9}e\u{0301}\u{1f332}\r\n"
+    let bs: [u8] = s
+    assert bs.len == 12u64
+    assert utf16_len(bs) == 8u64
+
+    assert utf8_to_utf16(bs, 0u64) == 0u64
+    assert utf8_to_utf16(bs, 1u64) == 1u64 // after A
+    assert utf8_to_utf16(bs, 3u64) == 2u64 // after é (2B)
+    assert utf8_to_utf16(bs, 4u64) == 3u64 // after e
+    assert utf8_to_utf16(bs, 6u64) == 4u64 // after combining acute (2B)
+    assert utf8_to_utf16(bs, 10u64) == 6u64 // after 🌲 (4B -> 2 UTF-16 units)
+    assert utf8_to_utf16(bs, 11u64) == 7u64 // after \r
+    assert utf8_to_utf16(bs, 12u64) == 8u64 // after \n
+
+    // Mid-scalar byte snaps down cleanly without trapping
+    assert utf8_to_utf16(bs, 2u64) == 1u64
+    assert utf8_to_utf16(bs, 7u64) == 4u64
+    assert utf8_to_utf16(bs, 8u64) == 4u64
+    assert utf8_to_utf16(bs, 9u64) == 4u64
+
+    // Inverse UTF-16 -> UTF-8 (including mid-surrogate at 5 snapping to 6)
+    assert utf16_to_utf8(bs, 0u64) == 0u64
+    assert utf16_to_utf8(bs, 1u64) == 1u64
+    assert utf16_to_utf8(bs, 2u64) == 3u64
+    assert utf16_to_utf8(bs, 3u64) == 4u64
+    assert utf16_to_utf8(bs, 4u64) == 6u64
+    assert utf16_to_utf8(bs, 5u64) == 6u64 // low surrogate snaps to emoji start
+    assert utf16_to_utf8(bs, 6u64) == 10u64
+    assert utf16_to_utf8(bs, 7u64) == 11u64
+    assert utf16_to_utf8(bs, 8u64) == 12u64
+
+    // Indexed lookup agrees across a long mixed string (> 128 bytes)
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..40 {
+        buf.push_str("We followed the café path along the river. 🌿👩‍👩‍👧‍👦\r\n")
+    }
+    let big = buf.view_of()
+    let idx = Utf16Index.build(big)
+    assert idx.utf16_length() == utf16_len(big)
+    let pos: u64 = 0u64
+    while pos <= big.len {
+        let u16 = utf8_to_utf16(big, pos)
+        assert idx.to_utf16(big, pos) == u16
+        assert idx.to_utf8(big, u16) == utf16_to_utf8(big, u16)
+        pos += 17u64
+    }
+}
+
+test "ast parser produces exact source byte ranges for blocks, inlines, and delimiters" {
+    let src: str = "# Title\n\nRead **bold** and *italic* and `code` and [link](https://example.com) and ~~gone~~.\n"
+    let doc = parse(src, .SwiftMarkdown)
+    assert doc.blocks.len() == 2u64
+
+    match doc.blocks[0u64] {
+        .Heading { level, range, open_delim, content_range, is_setext, inlines, .. } => {
+            assert level == 1u8
+            assert !is_setext
+            assert range == ByteRange { start: 0u64, end: 7u64 }
+            assert open_delim == ByteRange { start: 0u64, end: 2u64 }
+            assert content_range == ByteRange { start: 2u64, end: 7u64 }
+            assert inlines.len() == 1u64
+        }
+        _ => assert false,
+    }
+
+    match doc.blocks[1u64] {
+        .Paragraph { inlines, .. } => {
+            // Expect: Text("Read "), Strong, Text(" and "), Emphasis, Text(" and "), InlineCode, Text(" and "), Link, Text(" and "), Strikethrough, Text(".")
+            assert inlines.len() == 11u64
+            match inlines[1u64] {
+                .Strong { range, open_delim, close_delim, .. } => {
+                    assert src[range.start..range.end] == "**bold**"
+                    assert src[open_delim.start..open_delim.end] == "**"
+                    assert src[close_delim.start..close_delim.end] == "**"
+                }
+                _ => assert false,
+            }
+            match inlines[3u64] {
+                .Emphasis { range, open_delim, close_delim, .. } => {
+                    assert src[range.start..range.end] == "*italic*"
+                    assert src[open_delim.start..open_delim.end] == "*"
+                    assert src[close_delim.start..close_delim.end] == "*"
+                }
+                _ => assert false,
+            }
+            match inlines[5u64] {
+                .InlineCode { range, open_delim, close_delim, code } => {
+                    assert src[range.start..range.end] == "`code`"
+                    assert src[open_delim.start..open_delim.end] == "`"
+                    assert src[close_delim.start..close_delim.end] == "`"
+                    assert code == "code"
+                }
+                _ => assert false,
+            }
+            match inlines[7u64] {
+                .Link { range, open_delim, close_delim, destination, .. } => {
+                    assert src[range.start..range.end] == "[link](https://example.com)"
+                    assert src[open_delim.start..open_delim.end] == "["
+                    assert src[close_delim.start..close_delim.end] == "](https://example.com)"
+                    assert destination == "https://example.com"
+                }
+                _ => assert false,
+            }
+            match inlines[9u64] {
+                .Strikethrough { range, open_delim, close_delim, .. } => {
+                    assert src[range.start..range.end] == "~~gone~~"
+                    assert src[open_delim.start..open_delim.end] == "~~"
+                    assert src[close_delim.start..close_delim.end] == "~~"
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+}
+
+test "smart punctuation matches cmark-gfm" {
+    let doc = parse("\"Hello,\" said 'Jane's' friend -- well---really...", .SwiftMarkdown)
+    assert doc.blocks.len() == 1u64
+    match doc.blocks[0u64] {
+        .Paragraph { inlines, .. } => {
+            assert inlines.len() == 1u64
+            match inlines[0u64] {
+                .Text { text, .. } => {
+                    assert text == "\u{201c}Hello,\u{201d} said \u{2018}Jane\u{2019}s\u{2019} friend \u{2013} well\u{2014}really\u{2026}"
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+}
+
+test "live styler hides and reveals syntax and restyles incrementally" {
+    let draft: str = "# Heading\n\nSome **bold** text.\n\n```swift\nlet x = 1\n```\n"
+    let bs: [u8] = draft
+    let styler = LiveStyler.new(true)
+    let all = styler.restyle_all(bs)
+    assert all.full_restyle
+    assert all.lines.len() == 7u64
+    assert all.lines[0u64].hiding_syntax
+    assert all.lines[0u64].block == .Heading { level: 1u8, is_first: true }
+    assert all.lines[0u64].runs[0u64].op == .Mark { kind: .HeadingPrefix, hidden: true }
+
+    // Reveal line 0 -> only line 0 restyles and its `# ` mark is no longer hidden.
+    let rev = styler.reveal(bs, .Some(ByteRange { start: 3u64, end: 3u64 }))
+    assert rev.len() == 1u64
+    assert !rev[0u64].full_restyle
+    assert rev[0u64].lines.len() == 1u64
+    assert !rev[0u64].lines[0u64].hiding_syntax
+    assert rev[0u64].lines[0u64].runs[0u64].op == .Mark { kind: .HeadingPrefix, hidden: false }
+
+    // Typing attributes inside heading vs after trailing newline.
+    assert styler.typing_style(bs, 3u64) == .Heading { level: 1u8, is_first: true }
+    assert styler.typing_style(bs, bs.len) == .Body
+
+    // Incremental edit on line 2 does NOT trigger full restyle.
+    let edited: str = "# Heading\n\nSome **bolder** text.\n\n```swift\nlet x = 1\n```\n"
+    let ebs: [u8] = edited
+    let inc = styler.restyle_edited(ebs, ByteRange { start: 18u64, end: 20u64 }, 2i64)
+    assert !inc.full_restyle
+    assert inc.lines.len() == 1u64
+    assert inc.restyled_range == ByteRange { start: 11u64, end: 33u64 }
+}
+
+test "reader footnotes, offset maps, links, and reference sheet excerpt" {
+    let ch0 = ChapterInput {
+        title: .Some("Where I Lived"),
+        label: "Where I Lived",
+        text: "# Where I Lived\n\nTo see if I could not learn what it had to teach.[^1]\n\n[^1]: Written at the pond in the spring of 1846.\n",
+    }
+    let ch1 = ChapterInput {
+        title: .Some("Economy"),
+        label: "Economy",
+        text: "# Economy\n\nNear the pond.\n",
+    }
+    let chs: Vec<ChapterInput> = []
+    chs.push(move ch0)
+    chs.push(move ch1)
+    let book = BookInput {
+        id: "walden",
+        title: "Walden",
+        author: .Some("Henry David Thoreau"),
+        kind: .Book,
+        excerpt: .None,
+        chapters: chs,
+    }
+    let rendered = render_book(book, .None, .IOS, { _ => false })
+    assert rendered.titles.len() == 2u64
+    assert !rendered.text.contains("[^")
+    assert rendered.text.contains("teach.1")
+    assert rendered.text.contains("1\tWritten at the pond in the spring of 1846.")
+    assert rendered.text.contains("Next: Economy")
+    assert rendered.text.contains("Mark as Finished")
+
+    // Verify highlight passage roundtrip maps back to exact original Markdown bytes!
+    let needle = "Written at the pond"
+    let pos = rendered.text.find(needle) ?? 0u64
+    let sel = ByteRange { start: pos, end: pos + needle.len }
+    let pass_opt = rendered.passage_for(sel, 123u64)
+    assert pass_opt.is_some()
+    if pass_opt is .Some(p) {
+        assert p.chapter == 0u32
+        assert book.chapters[0u64].text[p.start..p.end] == needle
+        let back = rendered.range_of(p)
+        assert back == .Some(sel)
+    }
+
+    // ReferenceSheet note lookup & excerpt
+    assert lookup_note(book.chapters[0u64].text, 1u64) == .Some("Written at the pond in the spring of 1846.")
+    assert lookup_note(book.chapters[0u64].text, 2u64) is .None
+    let ex = build_excerpt(book)
+    assert ex.paragraphs.len() == 1u64
+    assert ex.paragraphs[0u64].text == "To see if I could not learn what it had to teach."
+
+    // Destination validation
+    assert parse_destination("#2:145") == .Some(.Location { chapter: 2u64, byte: 145u64 })
+    assert parse_destination("HTTPS://Example.COM/path#frag") == .Some(.External { url: "https://example.com/path" })
+    assert parse_destination("javascript:alert(1)") is .None
+    assert parse_destination("https://user:pass@example.com/") is .None
+}
