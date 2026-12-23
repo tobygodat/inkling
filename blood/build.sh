@@ -46,5 +46,24 @@ else
   xcrun --sdk "$sdk" clang -target "$triple" -fblocks native/phone/main.c native/image_info.c "$out/phone.a" \
     -framework UniformTypeIdentifiers -framework AuthenticationServices -framework Foundation -framework UIKit -framework QuartzCore -framework CoreText -framework CoreGraphics \
     -framework ImageIO -framework Security -lobjc -o "$bin/Inkling"
+  extension="$app/PlugIns/InklingShare.appex"
+  mkdir -p "$extension/fonts"
+  cp ../apple/fonts/* "$extension/fonts/"
+  plist="$extension/Info.plist"
+  sed -e "s/\$(INKLING_BUNDLE_ID)/$id/g" -e 's/$(PRODUCT_MODULE_NAME).ShareViewController/InkShareController/' \
+    ../apple/ShareExtension/Info.plist > "$plist"
+  key CFBundleIdentifier string "$id.share"
+  key CFBundleName string InklingShare
+  key CFBundleDisplayName string "${INKLING_DISPLAY_NAME:-Inkling}"
+  key CFBundleExecutable string InklingShare
+  key CFBundlePackageType string 'XPC!'
+  key CFBundleVersion string 1
+  key CFBundleShortVersionString string 0.1.0
+  key MinimumOSVersion string 26.0
+  key UIDeviceFamily json '[1]'
+  blood build share --emit staticlib --target "$target" -o "$out/share.a"
+  xcrun --sdk "$sdk" clang -target "$triple" -fapplication-extension -fblocks -Wl,-e,_NSExtensionMain \
+    share/bootstrap.c native/image_info.c "$out/share.a" -framework Foundation -framework UIKit -framework QuartzCore \
+    -framework CoreText -framework CoreGraphics -framework ImageIO -framework Security -lobjc -o "$extension/InklingShare"
 fi
 echo "$app"

@@ -33,8 +33,10 @@ mac)
   fi
   ;;
 iphone)
-  ./build.sh sim
+  INKLING_DISPLAY_NAME="Inkling QA" ./build.sh sim
   cp compare/app/{project.yml,FoundationJourney.swift} "$temp/"
+  cp -R ../apple/Snapshots/ShareSource "$temp/"
+
   shift
   [[ $# -gt 0 ]] || set -- FoundationJourney
   if [[ "$*" != *PhoneSnapshots* ]]; then

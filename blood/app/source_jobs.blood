@@ -89,7 +89,10 @@ pub fn source_work(move job: native.Obj) {
         let url = node(job,"sources.file")
         let scoped = native.get(url,c"startAccessingSecurityScopedResource").bits() != 0
         defer { if scoped { let _ = native.get(url,c"stopAccessingSecurityScopedResource") } }
-        let result = if isolated() {
+        let op = native.text(node(job,"sources.op"))
+        let result = if op == "receive" || op == "discard" {
+            provide { LinkImages,importing.Article } { try receive(job) }
+        } else if isolated() {
             let stream = std.sync.Shared.new_mutex(Vec.new<u8>())
             defer std.sync.Shared.release_mutex(move stream)
             provide { Fixtures("$dir/SourceFixtures",stream),DemoKeys(node(job,"sources.keys")),books.import.NoImages,importing.Article,SourceStore("$dir/library") } { try source_job(job) }
@@ -110,6 +113,11 @@ pub fn source_done(move job: native.Obj) {
         let op = native.text(node(job,"sources.op"))
         save(db,"sources.busy",0.0)
         reload(db)
+        if op == "receive" || op == "discard" {
+            native.put(db,"sources.url",native.string(native.text(node(job,"sources.failed"))))
+            native.put(db,"sources.reason",native.string(native.text(node(job,"sources.reason"))))
+        }
+        if op == "default" || op == "receive" { share_defaults(db) }
         let error = native.text(node(job,"sources.error"))
         native.put(db,"sources.problem",native.string(error))
         if error.is_empty() {
@@ -127,12 +135,17 @@ pub fn source_done(move job: native.Obj) {
             native.set(node(db,"sources.submit"),c"setEnabled:",native.num(1))
         } else if route(root) == "sources" || route(root) == "items" || route(root) == "routing" { redraw(root) }
         refresh(root,false)
+        if value(db,"sources.rescan") > 0.0 { save(db,"sources.rescan",0.0); request_import(root,"receive") }
+        else if op == "receive" { request_import(root,"automatic") }
     }
 }
 
 pub fn request_import(root: native.Obj,op: str) needs { native.Apple,Events } {
     let db = store(root)
-    if value(db,"sources.busy") > 0.0 || directory(db).is_empty() { return }
+    if value(db,"sources.busy") > 0.0 || directory(db).is_empty() {
+        if op == "receive" { save(db,"sources.rescan",1.0) }
+        return
+    }
     if op == "automatic" {
         if native.get(node(db,"sources.connections"),c"count").bits() == 0 { return }
         let now = native.Apple.d(native.Apple.cls(c"NSDate"),native.Apple.sel(c"timeIntervalSinceReferenceDate"))
@@ -142,7 +155,7 @@ pub fn request_import(root: native.Obj,op: str) needs { native.Apple,Events } {
     let job = native.make(c"NSMutableDictionary")
     native.put(job,"root",root)
     native.put(job,"sources.op",native.string(op))
-    for key in ["directory","sources.keys","sources.id","sources.kind","sources.manual","sources.dest","sources.progress","sources.feed"] {
+    for key in ["directory","sources.url","sources.keys","sources.id","sources.kind","sources.manual","sources.dest","sources.progress","sources.feed"] {
         if node(db,key) != native.nil() { native.put(job,key,node(db,key)) }
     }
     if value(db,"tab") < 2.0 && value(db,"page") > 0.0 && node(node(db,"loaded"),"id") != native.nil() { native.put(job,"sources.reading",node(node(db,"loaded"),"id")) }
