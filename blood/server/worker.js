@@ -38,19 +38,53 @@ export function checkIdToken(config,token,nonce,now=Math.floor(Date.now()/1000))
 }
 export const authorizeUrl = (env,uri,state,verifier,nonce) => dispatch("google",env,null,null,{google:{uri,state,verifier,nonce}})
 const statement = (env,[text,args]) => args.length ? env.DB.prepare(text).bind(...args) : env.DB.prepare(text)
+function extractCharset(contentType) {
+  if (!contentType) return ""
+  const match = /;\s*charset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s;]+))/i.exec(contentType)
+  return (match?.[1] ?? match?.[2] ?? match?.[3] ?? "").trim()
+}
+
+function packFeedFrame(url, charset, rawBytes) {
+  const u = encoder.encode(url)
+  const c = encoder.encode(charset)
+  const out = new Uint8Array(8 + u.length + c.length + rawBytes.length)
+  const dv = new DataView(out.buffer)
+  dv.setUint32(0, u.length, true)
+  dv.setUint32(4, c.length, true)
+  out.set(u, 8)
+  out.set(c, 8 + u.length)
+  out.set(rawBytes, 8 + u.length + c.length)
+  return out
+}
+
+function concatBytes(chunks, total) {
+  if (chunks.length === 1) return chunks[0]
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.length
+  }
+  return out
+}
+
 async function dispatch(kind,env,req,ctx,extra={}) {
   const url = req && new URL(req.url)
-  const {message,...fields}=extra
+  const {message,_rawFeed,...fields}=extra
   const state={kind,path:url?.pathname,method:req?.method,query:url && firstValues(url.searchParams),
     origin:env.PUBLIC_URL,owner:env.OWNER_EMAIL,client:env.GOOGLE_CLIENT_ID,secret:env.GOOGLE_CLIENT_SECRET,
     scope:ctx?.auth?.scope,now:Date.now(),iso:new Date().toISOString(),jitter:Math.floor(Math.random()*1000),length:Number(req?.headers.get("content-length")),
     authorization:req?.headers.get("authorization"),hasBody:!!req?.body,type:req?.headers.get("content-type"),...fields}
   let headers=new Headers(), approved, resumed, buffer, stream
+  let rawFeed=_rawFeed ?? null
   const api=()=>servers(env).auth.getOAuthApi(env)
   async function host(op,data) {
     switch(op) {
       case "mime": return invokeWasm(wasm,"ink_mail",new Uint8Array(await new Response(message.raw).arrayBuffer()))
       case "parse": {
+        if (data[0]==="feed" && rawFeed && rawFeed.url===data[2]) {
+          return invokeWasm(wasm,"ink_feed",packFeedFrame(data[2],rawFeed.charset,rawFeed.bytes))
+        }
         const value=transition(wasm,{kind:"parser",input:data})
         if(Array.isArray(value)) throw Error("Parser unavailable")
         return value
@@ -69,26 +103,45 @@ async function dispatch(kind,env,req,ctx,extra={}) {
       case "fetch": {
         const res=await fetch(...data)
         stream=res.body
+        if (extra._rawFeed) {
+          extra._rawFeed.url=data[0]
+          extra._rawFeed.charset=extractCharset(res.headers.get("content-type"))
+          extra._rawFeed.bytes=null
+        }
         return {status:res.status,headers:Object.fromEntries(res.headers),bytes:Number(res.headers.get("content-length")??NaN)}
       }
       case "read": {
         if(!stream) return ""
         const reader=stream.getReader()
-        const decoder=new TextDecoder()
-        let total=0,text=""
+        const chunks=[]
+        let total=0
         try {
           while(total<=data) {
             const {done,value}=await reader.read()
-            if(done) return text+decoder.decode()
+            if(done) {
+              const all=concatBytes(chunks,total)
+              if (extra._rawFeed) extra._rawFeed.bytes=all
+              return new TextDecoder().decode(all)
+            }
             total+=value.length
-            if(total<=data) text+=decoder.decode(value,{stream:true})
+            if(total<=data) chunks.push(value)
           }
           await reader.cancel()
           return null
         } finally { reader.releaseLock() }
       }
-      case "child": return dispatch(data[0],env,req,ctx,data[1])
-      case "attempt": return dispatch(data[0],env,req,ctx,data[1]).catch(()=>null)
+      case "child": {
+        const slot={url:null,charset:"",bytes:null}
+        const res=await dispatch(data[0],env,req,ctx,{...data[1],_rawFeed:data[0]==="public"?slot:undefined})
+        if (data[0]==="public" && slot.bytes) rawFeed=slot
+        return res
+      }
+      case "attempt": {
+        const slot={url:null,charset:"",bytes:null}
+        const res=await dispatch(data[0],env,req,ctx,{...data[1],_rawFeed:data[0]==="public"?slot:undefined}).catch(()=>null)
+        if (data[0]==="public" && slot.bytes) rawFeed=slot
+        return res
+      }
       case "sequence":
         for(const item of data[2]) await dispatch(data[0],env,req,ctx,{...data[1],item})
         return data[3]

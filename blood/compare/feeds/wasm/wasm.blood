@@ -1,7 +1,37 @@
 /// WebAssembly comparison & benchmark harness for `blood/feeds`.
 /// Built with:
-///   BLOOD_WASM_LD=... blood build feeds_wasm --target wasm32-unknown-unknown --emit cdylib -o out/feeds_wasm.wasm
+///   BLOOD_WASM_LD=... blood build feeds_wasm --release --opt 3 --target wasm32-unknown-unknown --emit cdylib -o out/feeds_wasm.wasm
 namespace feeds_wasm
+
+extern service CharsetHost {
+    fn decode(label: [u8], bytes: [u8], mut out: [u8]) -> i32 = "ink_decode_charset";
+}
+
+layer WasmCharsetDecoder: feeds.charset.CharsetDecoder needs { CharsetHost } {
+    fn decode(label: str, bytes: [u8]) -> Option<str> {
+        let cap = bytes.len() * 3 + 16
+        if cap > 32 * 1024 * 1024 { cap = 32 * 1024 * 1024 }
+        let buf = std.bytes.Bytes.zeroed(cap)
+        let got = CharsetHost.decode(label, bytes, mut buf.slice_mut(0, cap))
+        if got < 0 { return .None }
+        let need = got.to_u64()
+        if need > cap {
+            if need > 32 * 1024 * 1024 { return .None }
+            buf.resize(need, 0u8)
+            let got2 = CharsetHost.decode(label, bytes, mut buf.slice_mut(0, need))
+            if got2 < 0 || got2.to_u64() > need { return .None }
+            buf.resize(got2.to_u64(), 0u8)
+        } else {
+            buf.resize(need, 0u8)
+        }
+        let text = try {
+            std.bytes.Bytes.into_str(move buf)?
+        } catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    }
+}
 
 fn write_str_out(s: str, mut out: [u8]) -> u32 {
     let bytes: [u8] = s
@@ -35,6 +65,15 @@ pub fn feeds_parse_feed(xml_bytes: [u8], url_bytes: [u8], mut out: [u8]) -> u32 
     write_str_out(std.json.encode(parsed), mut out)
 }
 
+@export("feeds_parse_feed_bytes")
+pub fn feeds_parse_feed_bytes(raw: [u8], url_bytes: [u8], mut out: [u8]) -> u32 {
+    let url = bytes_to_str_lossy(url_bytes)
+    let parsed = provide { CharsetHost, WasmCharsetDecoder } {
+        feeds.xml.parse_feed_bytes(raw, url)
+    }
+    write_str_out(std.json.encode(parsed), mut out)
+}
+
 @export("feeds_parse_feed_bench")
 pub fn feeds_parse_feed_bench(xml_bytes: [u8], url_bytes: [u8]) -> u32 {
     let xml = bytes_to_str_lossy(xml_bytes)
@@ -51,6 +90,12 @@ pub fn feeds_discover_url(html_bytes: [u8], url_bytes: [u8], mut out: [u8]) -> u
     let url = bytes_to_str_lossy(url_bytes)
     let found = feeds.xml.discover_feed_url(html, url)
     write_str_out(std.json.encode(found), mut out)
+}
+
+@export("feeds_decode_html_entities")
+pub fn feeds_decode_html_entities(raw: [u8], mut out: [u8]) -> u32 {
+    let s = bytes_to_str_lossy(raw)
+    write_str_out(feeds.mime_format.decode_html_entities(s), mut out)
 }
 
 @derive(std.Json)
@@ -91,7 +136,10 @@ struct WasmEmailSummary {
 
 @export("feeds_parse_email")
 pub fn feeds_parse_email(raw: [u8], mut out: [u8]) -> u32 {
-    let summary = match feeds.mime.parse_email(raw) {
+    let result = provide { CharsetHost, WasmCharsetDecoder } {
+        feeds.mime.parse_email(raw)
+    }
+    let summary = match result {
         .Ok(email) => {
             let atts: Vec<WasmAttachmentSummary> = []
             for a in move email.attachments {
@@ -157,7 +205,10 @@ pub fn feeds_parse_email(raw: [u8], mut out: [u8]) -> u32 {
 
 @export("feeds_parse_email_bench")
 pub fn feeds_parse_email_bench(raw: [u8]) -> u32 {
-    match feeds.mime.parse_email(raw) {
+    let result = provide { CharsetHost, WasmCharsetDecoder } {
+        feeds.mime.parse_email(raw)
+    }
+    match result {
         .Ok(email) => (1 + email.attachments.len()).to_u32(),
         .Err(_) => 0u32,
     }
@@ -187,7 +238,9 @@ pub fn feeds_process_newsletter(meta_json: [u8], raw_mail: [u8], mut out: [u8]) 
         raw_size: req.raw_size,
         header_message_id: req.header_message_id,
     }
-    let dec = feeds.staging.process_newsletter(env, req.configured, raw_mail, req.now_iso)
+    let dec = provide { CharsetHost, WasmCharsetDecoder } {
+        feeds.staging.process_newsletter(env, req.configured, raw_mail, req.now_iso)
+    }
     write_str_out(std.json.encode(dec), mut out)
 }
 

@@ -1,5 +1,42 @@
 namespace server
 
+extern service CharsetHost {
+    fn decode(label: [u8], bytes: [u8], mut out: [u8]) -> i32 = "ink_decode_charset";
+}
+
+layer WasmCharsetDecoder: feeds.charset.CharsetDecoder needs { CharsetHost } {
+    fn decode(label: str, bytes: [u8]) -> Option<str> {
+        let cap = bytes.len() * 3 + 16
+        if cap > 32 * 1024 * 1024 { cap = 32 * 1024 * 1024 }
+        let buf = std.bytes.Bytes.zeroed(cap)
+        let got = CharsetHost.decode(label, bytes, mut buf.slice_mut(0, cap))
+        if got < 0 { return .None }
+        let need = got.to_u64()
+        if need > cap {
+            if need > 32 * 1024 * 1024 { return .None }
+            buf.resize(need, 0u8)
+            let got2 = CharsetHost.decode(label, bytes, mut buf.slice_mut(0, need))
+            if got2 < 0 || got2.to_u64() > need { return .None }
+            buf.resize(got2.to_u64(), 0u8)
+        } else {
+            buf.resize(need, 0u8)
+        }
+        let text = try {
+            std.bytes.Bytes.into_str(move buf)?
+        } catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    }
+}
+
+fn read_u32_le(b: [u8], at: u64) -> u64 {
+    b[at].to_u64()
+        | (b[at + 1].to_u64() << 8)
+        | (b[at + 2].to_u64() << 16)
+        | (b[at + 3].to_u64() << 24)
+}
+
 fn parse_external(input: std.json.Value) -> str {
     let mode = string(at(input,0))
     let text = string(at(input,1))
@@ -12,4 +49,38 @@ fn parse_external(input: std.json.Value) -> str {
         return "{\"length\":$length,\"html\":${feeds.html.looks_like_html(text)}}"
     }
     "[\"unavailable\"]"
+}
+
+// Raw feed bytes bypass JSON UTF-8 decoding so BOM, <?xml encoding="..."?> and HTTP charset hints work.
+// Frame: [url_len: u32_le][charset_len: u32_le][url bytes][charset bytes][xml bytes]
+@export("ink_feed")
+pub fn ink_feed(raw: [u8], mut output: [u8]) -> u64 {
+    if raw.len() < 8 { return 0 }
+    let url_len = read_u32_le(raw, 0)
+    let cs_len = read_u32_le(raw, 4)
+    if 8 + url_len > raw.len() || 8 + url_len + cs_len > raw.len() { return 0 }
+    let url = try {
+        std.text.from_utf8_slice(raw[8..8 + url_len])?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(raw[8..8 + url_len])
+    }
+    let hint: Option<str> = if cs_len == 0 {
+        .None
+    } else {
+        let cs = try {
+            std.text.from_utf8_slice(raw[8 + url_len..8 + url_len + cs_len])?
+        } catch {
+            std.Malformed { .. } => ""
+        }
+        if cs.is_empty() { .None } else { .Some(cs) }
+    }
+    let xml_bytes = raw[8 + url_len + cs_len..raw.len()]
+    let parsed = provide { CharsetHost, WasmCharsetDecoder } {
+        feeds.xml.parse_feed_bytes_with_hint(xml_bytes, hint, url)
+    }
+    let out = std.json.encode(parsed)
+    if out.len() <= output.len() {
+        for i in 0..out.len() { output[i] = out.byte(i) }
+    }
+    out.len()
 }
