@@ -60,11 +60,24 @@ pub struct Entry {
 
 /// How far through the whole book, in `0.0..=1.0`, counting chapters as equal.
 pub fn Entry.progress(e: Entry) -> f32 {
-    if e.chapters == 0 {
+    progress_of(e.position, e.chapters)
+}
+
+priv fn progress_of(position: books.book.Position, chapters: u64) -> f32 {
+    if chapters == 0 {
         return 0.0f32
     }
-    let raw = (e.position.chapter.to_f32() + e.position.fraction) / e.chapters.to_f32()
+    let raw = (position.chapter.to_f32() + position.fraction) / chapters.to_f32()
     if raw < 0.0f32 { 0.0f32 } else if raw > 1.0f32 { 1.0f32 } else { raw }
+}
+
+/// `to`, or the end when `from` was as good as there: a book finished in one copy, by its number
+/// of chapters, is finished in the other.
+priv fn still_finished(from: books.book.Position, chapters: u64, to: books.book.Position, among: u64) -> books.book.Position {
+    if progress_of(from, chapters) >= FINISHED && progress_of(to, among) < FINISHED {
+        return books.book.Position { chapter: if among > 0 { among - 1 } else { 0u64 }, fraction: 1.0f32 }
+    }
+    to
 }
 
 /// The same share of the whole book, for two copies whose chapters can't be matched.
@@ -84,7 +97,7 @@ pub fn Entry.position_among(e: Entry, chapters: u64) -> books.book.Position {
     if chapters == e.chapters {
         e.position
     } else if chapters == e.moved.len() {
-        e.position.before(e.moved.view_of())
+        still_finished(e.position, e.chapters, e.position.before(e.moved.view_of()), chapters)
     } else {
         scaled(e.position, e.chapters, chapters)
     }
@@ -95,7 +108,7 @@ priv fn Entry.position_from(e: Entry, position: books.book.Position, chapters: u
     if chapters == e.chapters {
         position
     } else if chapters == e.moved.len() {
-        position.after(e.moved.view_of())
+        still_finished(position, chapters, position.after(e.moved.view_of()), e.chapters)
     } else {
         scaled(position, chapters, e.chapters)
     }
@@ -572,23 +585,18 @@ pub fn Library.add_from_source(mut lib: Library, book: Prepared, progress: f32, 
                 entry.newsletter = true
             }
             if book.moved is .Some(moved) {
-                let finished = entry.progress() >= FINISHED
                 if !entry.moved.is_empty() {
                     entry.moved = books.book.Moved.again(entry.moved.view_of(), moved.view_of())
                 } else if entry.chapters != book.chapters {
                     entry.moved = moved.clone()
                 }
+                // It isn't a new place, so its time stays and no other device moves.
+                entry.position = still_finished(entry.position, entry.chapters, entry.position.after(moved.view_of()), book.chapters)
                 entry.title = book.title.clone()
                 entry.author = book.author.clone()
                 entry.chapters = book.chapters
                 entry.words = book.words
                 entry.excerpt = book.excerpt.clone()
-                // It isn't a new place, so its time stays and no other device moves.
-                entry.position = entry.position.after(moved.view_of())
-                if finished && entry.progress() < FINISHED {
-                    let last_ch = if book.chapters > 0 { book.chapters - 1 } else { 0u64 }
-                    entry.position = books.book.Position { chapter: last_ch, fraction: 1.0f32 }
-                }
             }
             let changed = entry != before
             lib.entries[at] = entry.clone()

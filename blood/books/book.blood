@@ -112,7 +112,7 @@ pub struct Moved {
     pub from: f32
     pub to: f32
     /// The share of the older chapter that is there: a title or notes it began or ended with may
-    /// be gone or elsewhere.
+    /// be gone or elsewhere. Parser 2 kept neither, and took all of it to be there.
     pub start: f32 = 0.0f32
     pub end: f32 = 1.0f32
 }
@@ -252,6 +252,9 @@ priv fn letters_before(at: [u64], target: u64) -> u64 {
 
 priv const LEAD: u64 = 64u64
 
+/// How many of a chapter's paragraphs to look for it by.
+priv const PARAGRAPHS: u64 = 8u64
+
 priv fn first_line_len(s: str) -> Option<(u64, bool)> {
     let n = s.len()
     if n == 0 { return .None }
@@ -308,6 +311,25 @@ priv fn ends_matching(letters_text: str, words_text: str, from: u64, skip: u64, 
     }
 }
 
+/// A chapter's first words may have had others put back among them, so it is looked for by its
+/// later paragraphs too.
+priv fn find_paragraph(letters_text: str, words_text: str, words_at: [u64], shown: str, title: u64, notes: u64, from: u64) -> Option<(u64, u64)> {
+    let pos: u64 = 0
+    let tried: u64 = 0
+    while tried < PARAGRAPHS {
+        let at = shown.find_from("\n\n", pos) ?? return .None
+        pos = at + 2
+        let skip = letters_before(words_at, at)
+        if skip <= title { continue }
+        if skip + LEAD >= notes { return .None }
+        if find_lead_match(letters_text, words_text, skip, from) is .Some(found) {
+            return .Some(found)
+        }
+        tried += 1
+    }
+    .None
+}
+
 /// Where each chapter of `old` is in `new`, by its words.
 pub fn Moved.all(old: Book, new: Book) -> Vec<Moved> {
     let new_text_b = std.text.Builder.new()
@@ -349,10 +371,13 @@ pub fn Moved.all(old: Book, new: Book) -> Vec<Moved> {
         )
         let m_found: Option<(u64, u64)> = match m_after {
             .Some(p) => .Some(p)
-            .None => min_match(
+            .None => match min_match(
                 find_lead_match(letters_text, words_text, 0u64, last),
                 find_lead_match(letters_text, words_text, title, last),
-            )
+            ) {
+                .Some(p) => .Some(p)
+                .None => find_paragraph(letters_text, words_text, w_at.view_of(), shown, title, notes, after)
+            }
         }
         let (from, skip) = match m_found {
             .Some(p) => p
@@ -759,8 +784,8 @@ pub fn read_moved_json(c: std.json.Cursor) -> Moved fails { std.json.Bad } {
     let chapter: Option<u64> = .None
     let from: Option<f32> = .None
     let to: Option<f32> = .None
-    let start: Option<f32> = .None
-    let end: Option<f32> = .None
+    let start: f32 = 0.0f32
+    let end: f32 = 1.0f32
     while cur.next_field()? is .Some(f) {
         if f.key_eq("chapter") {
             chapter = .Some(f.value.as_u64()?)
@@ -769,17 +794,15 @@ pub fn read_moved_json(c: std.json.Cursor) -> Moved fails { std.json.Bad } {
         } else if f.key_eq("to") {
             to = .Some(f.value.as_f64()?.to_f32())
         } else if f.key_eq("start") {
-            start = .Some(f.value.as_f64()?.to_f32())
+            start = f.value.as_f64()?.to_f32()
         } else if f.key_eq("end") {
-            end = .Some(f.value.as_f64()?.to_f32())
+            end = f.value.as_f64()?.to_f32()
         }
     }
     let .Some(ch) = chapter else { fail json_bad(c.offset(), "chapter") }
     let .Some(fr) = from else { fail json_bad(c.offset(), "from") }
     let .Some(t) = to else { fail json_bad(c.offset(), "to") }
-    let .Some(st) = start else { fail json_bad(c.offset(), "start") }
-    let .Some(en) = end else { fail json_bad(c.offset(), "end") }
-    Moved { chapter: ch, from: fr, to: t, start: st, end: en }
+    Moved { chapter: ch, from: fr, to: t, start, end }
 }
 
 pub fn write_source_json(s: Source, mut w: std.json.Writer) {

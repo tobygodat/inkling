@@ -735,6 +735,33 @@ priv fn rfind_opt(s: str, needle: str) -> Option<u64> {
     try { Option.Some(s.rfind(needle)?) } catch { std.NotFound => Option.None }
 }
 
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Where `words` are from `from` on, whatever numbers are in them.
+@overflow(wrap)
+priv fn find_renumbered(tb: [u8], words: [u8], from: u64) -> Option<ByteRange> {
+    let start = from
+    while start < tb.len {
+        let at = start
+        let w: u64 = 0
+        let same = true
+        while same && w < words.len {
+            if is_digit(words[w]) {
+                while w < words.len && is_digit(words[w]) { w += 1 }
+                same = at < tb.len && is_digit(tb[at])
+                while at < tb.len && is_digit(tb[at]) { at += 1 }
+            } else {
+                same = at < tb.len && tb[at] == words[w]
+                at += 1
+                w += 1
+            }
+        }
+        if same { return .Some(ByteRange { start, end: at }) }
+        start += 1
+    }
+    .None
+}
+
 /// Where a highlighted `passage` is drawn in UTF-8 bytes of `doc.text`: the bytes it was made at
 /// while its words are still there, else its words nearest to them, after a new parse moved the
 /// text. `moved` is where its chapter starts now (UTF-8 byte offset), when that parse divided the
@@ -779,10 +806,13 @@ pub fn RenderedDoc.range_of_from(doc: RenderedDoc, passage: Passage, moved: Opti
         (.None, .Some(a)) => .Some(a)
         (.None, .None) => .None
     }
-    match chosen {
-        .Some(at) => .Some(ByteRange { start: at, end: at + wlen })
-        .None => made
-    }
+    if chosen is .Some(at) { return .Some(ByteRange { start: at, end: at + wlen }) }
+    // A footnote mark inside it may have another number now.
+    let wb: [u8] = passage.words
+    if find_renumbered(tb, wb, from) is .Some(found) { return .Some(found) }
+    if find_renumbered(tb, wb, 0u64) is .Some(found) { return .Some(found) }
+    // The bytes it was made at are other words once its chapter moved.
+    if moved is .Some(_) { .None } else { made }
 }
 
 /// Where a highlighted `passage` is drawn in UTF-8 bytes of `doc.text`.
@@ -880,10 +910,17 @@ pub fn RenderedDoc.range_of_utf16_from(doc: RenderedDoc, idx: Utf16Index, passag
         (.None, .Some(a)) => .Some(a)
         (.None, .None) => .None
     }
-    match chosen {
-        .Some(loc) => .Some(Utf16Range { location: loc, length: words_u16 })
-        .None => made
+    if chosen is .Some(loc) { return .Some(Utf16Range { location: loc, length: words_u16 }) }
+    let wb: [u8] = passage.words
+    let renumbered: Option<ByteRange> = match find_renumbered(tb, wb, from_u8) {
+        .Some(found) => .Some(found)
+        .None => find_renumbered(tb, wb, 0u64)
     }
+    if renumbered is .Some(found) {
+        let location = idx.to_utf16(tb, found.start)
+        return .Some(Utf16Range { location, length: idx.to_utf16(tb, found.end) - location })
+    }
+    if moved is .Some(_) { .None } else { made }
 }
 
 /// Exact UTF-16 `Rendered.range(of:)` matching `Rendered.swift`.
