@@ -149,7 +149,13 @@ priv fn start(req: host.Request) -> host.Opened needs { Apple, Session } fails {
     let _ = get(session, c"finishTasksAndInvalidate")
     let lock = stream_lock(d)
     defer { let _ = get(lock, c"unlock") }
-    while lookup(d, "response") == nil() && lookup(d, "done") == nil() { let _ = get(lock, c"wait") }
+    let until = Apple.scalar(Apple.cls(c"NSDate"), Apple.sel(c"dateWithTimeIntervalSinceNow:"), req.answer_ms.to_f64() / 1000.0)
+    while lookup(d, "response") == nil() && lookup(d, "done") == nil() {
+        if send(lock, c"waitUntilDate:", until).bits() & 255 == 0 {
+            let _ = get(task, c"cancel")
+            fail .TimedOut
+        }
+    }
     let response = lookup(d, "response")
     if response == nil() { fail failure(d) }
     let id = d.raw
@@ -234,6 +240,8 @@ test "loopback send streaming and cancellation" {
         assert followed.status == 200 && followed.url == "${endpoint}landed"
         let large: Option<host.Response> = try host.Http.send(host.Request { url: "${endpoint}landed", max_bytes: 4 })
         assert large is .None
+        let silent: Result<host.Opened, host.HttpError> = try host.Http.open(host.Request { url: "${endpoint}silent", answer_ms: 300 })
+        assert silent is .Err(.TimedOut)
         let slow: Option<host.Response> = try host.Http.send(host.Request { url: "${endpoint}slow", total_ms: 1000 })
         assert slow is .None
         let stream = host.Http.open(host.Request { url: endpoint.clone() })?

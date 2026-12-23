@@ -17,6 +17,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Location", "/landed")
             self.end_headers()
             return
+        if self.path == "/silent":
+            time.sleep(1)
+            return
         assert self.headers["x-api-key"] is None, "a credential followed a redirect"
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
