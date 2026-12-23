@@ -189,11 +189,30 @@ priv fn cancel(id: u64) needs { Apple, Session } {
     wake(lock)
     let _ = get(task, c"cancel")
 }
+priv fn received_headers(id: u64) -> Vec<host.Header> needs { Apple, Session } {
+    let out: Vec<host.Header> = []
+    let d = registry(id, nil(), false)
+    if d == nil() { return out }
+    let lock = stream_lock(d)
+    let fields = get(lookup(d, "response"), c"allHeaderFields")
+    let _ = get(lock, c"unlock")
+    let keys = get(fields, c"allKeys")
+    for i in 0u64..get(keys, c"count").raw {
+        let key = send(keys, c"objectAtIndex:", num(i))
+        out.push(host.Header { name: text(key), value: text(send(fields, c"objectForKey:", key)) })
+    }
+    out
+}
 pub layer URLSession: host.Http needs { Apple, Session } {
     fn open(req: host.Request) -> host.Opened fails { host.HttpError } {
         let p = pool()
         defer Apple.pop(p)
         start(req)?
+    }
+    fn response_headers(id: u64) -> Vec<host.Header> {
+        let p = pool()
+        defer Apple.pop(p)
+        received_headers(id)
     }
     fn read(id: u64) -> Vec<u8> fails { host.HttpError } { read_chunk(id)? }
     fn close(id: u64) { cancel(id) }
@@ -204,15 +223,9 @@ pub layer URLSession: host.Http needs { Apple, Session } {
         defer cancel(opened.id)
         let d = registry(opened.id, nil(), false)
         let lock = stream_lock(d)
-        let fields = get(lookup(d, "response"), c"allHeaderFields")
         let from = text(get(get(lookup(d, "response"), c"URL"), c"absoluteString"))
         let _ = get(lock, c"unlock")
-        let keys = get(fields, c"allKeys")
-        let headers: Vec<host.Header> = []
-        for i in 0u64..get(keys, c"count").raw {
-            let key = send(keys, c"objectAtIndex:", num(i))
-            headers.push(host.Header { name: text(key), value: text(send(fields, c"objectForKey:", key)) })
-        }
+        let headers = received_headers(opened.id)
         let b = std.bytes.Bytes.new()
         loop {
             let chunk = read_chunk(opened.id)?
@@ -247,6 +260,7 @@ test "loopback send streaming and cancellation" {
         let stream = host.Http.open(host.Request { url: endpoint.clone() })?
         defer host.Http.close(stream.id)
         assert stream.status == 200
+        assert host.Http.response_headers(stream.id).contains(host.Header { name: "Content-Type", value: "text/event-stream" })
         assert host.Http.read(stream.id)? == b"first"
         assert host.Http.read(stream.id)? == b"second"
         assert host.Http.read(stream.id)?.len() == 0
