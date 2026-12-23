@@ -350,3 +350,68 @@ test "a link back classed as a marker leaves the prose it points at" {
         assert p.chapters[0].text == "# One\n\nThe first[^1] stays.\n\nThe second[^2] stays.\n\n[^1]: A note.\n\n[^2]: Another.\n"
     }
 }
+
+test "rejects unix symlink entries and oversized pixel-bomb images" {
+    provide { std.sys.Random.Fixed } {
+        // 1. UNIX symlink entry (S_IFLNK = 0o120000 in upper 16 bits of external_attrs).
+        let a = zip.Archive.new()
+        a.put("META-INF/container.xml", std.bytes.of_str(r#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#).view_of(), zip.Method.Stored)?
+        a.put("c.opf", std.bytes.of_str(r#"<package><manifest><item id="a" href="a.xhtml"/></manifest><spine><itemref idref="a"/></spine></package>"#).view_of(), zip.Method.Stored)?
+        let target = std.bytes.of_str("/etc/passwd")
+        let raw: Vec<u8> = Vec.with_capacity<u8>(target.len())
+        raw.items.copy_from_slice(0u64, target.view_of(), 0u64, target.len())
+        let crc = std.hash.crc32(raw.view_of())
+        a.put_entry(zip.Entry {
+            path: "a.xhtml",
+            method: zip.Method.Stored,
+            crc32: crc,
+            uncompressed_size: raw.len(),
+            raw_compressed: raw,
+            version_made_by: 0x031Eu16,
+            external_attrs: 0xA1FF_0000u32,
+        })?
+        let sym_bytes = a.to_bytes()
+        let rejected = try {
+            let _ = books.epub.parse(sym_bytes.view_of(), "")?
+            false
+        } catch {
+            books.epub.EpubError { message } => message.contains("symbolic link")
+        }
+        assert rejected
+
+        // 2. Pixel bombs declaring 100,000 x 100,000 (PNG/WebP) or 65,535 x 65,535 (GIF/JPEG).
+        let png_bomb: [u8; 24] = [
+            0x89u8, 'P', 'N', 'G', 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+            0u8, 0u8, 0u8, 13u8, 'I', 'H', 'D', 'R',
+            0x00u8, 0x01u8, 0x86u8, 0xA0u8, // width = 100000
+            0x00u8, 0x01u8, 0x86u8, 0xA0u8, // height = 100000
+        ]
+        assert books.epub.image_extension(png_bomb) is .None
+
+        let png_ok: [u8; 24] = [
+            0x89u8, 'P', 'N', 'G', 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+            0u8, 0u8, 0u8, 13u8, 'I', 'H', 'D', 'R',
+            0u8, 0u8, 0u8, 64u8,
+            0u8, 0u8, 0u8, 64u8,
+        ]
+        assert books.epub.image_extension(png_ok) == .Some("png")
+
+        let gif_bomb: [u8; 14] = [
+            'G', 'I', 'F', '8', '9', 'a',
+            0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+            0x00u8, 0x00u8, 0x00u8, 0x3Bu8,
+        ]
+        assert books.epub.image_extension(gif_bomb) is .None
+
+        let jpeg_bomb: [u8; 11] = [0xFFu8, 0xD8u8, 0xFFu8, 0xC0u8, 0x00u8, 0x07u8, 0x08u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+        assert books.epub.image_extension(jpeg_bomb) is .None
+
+        let webp_bomb: [u8; 30] = [
+            'R', 'I', 'F', 'F', 22u8, 0u8, 0u8, 0u8, 'W', 'E', 'B', 'P',
+            'V', 'P', '8', 'X', 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0x9Fu8, 0x86u8, 0x01u8, // width - 1 = 99999
+            0x9Fu8, 0x86u8, 0x01u8, // height - 1 = 99999
+        ]
+        assert books.epub.image_extension(webp_bomb) is .None
+    }
+}

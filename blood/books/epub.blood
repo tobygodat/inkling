@@ -11,6 +11,11 @@ priv const MAX_ENTRY_BYTES: u64 = 67_108_864
 priv const MAX_TOTAL_UNCOMPRESSED: u64 = 134_217_728
 priv const MAX_STACK_DEPTH: u64 = 512
 priv const MAX_EVENTS: u64 = 2_000_000
+priv const MAX_IMAGE_DIM: u64 = 16_384
+priv const MAX_IMAGE_PIXELS: u64 = 100_000_000
+priv const ZIP_RATIO_MAX: u64 = 1_032
+priv const ZIP_MAX_U32: u64 = 4_294_967_295
+priv const XML_CHUNK_BYTES: u64 = 65_536
 
 @derive(Eq, Show)
 pub struct EpubError {
@@ -40,21 +45,102 @@ pub struct Cover {
     pub extension: str
 }
 
+priv fn valid_image_dims(w: u64, h: u64) -> bool {
+    w > 0 && h > 0 && w <= MAX_IMAGE_DIM && h <= MAX_IMAGE_DIM && w * h <= MAX_IMAGE_PIXELS
+}
+
+priv fn jpeg_dims_ok(bytes: [u8]) -> bool {
+    let n = bytes.len
+    let pos: u64 = 2
+    let steps: u64 = 0
+    while pos + 1 < n && steps < 1024 {
+        steps += 1
+        while pos < n && bytes[pos] == 0xFFu8 {
+            pos += 1
+        }
+        if pos >= n { break }
+        let marker = bytes[pos]
+        pos += 1
+        if marker == 0x00u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD8u8) {
+            continue
+        }
+        if marker == 0xD9u8 || marker == 0xDAu8 {
+            break
+        }
+        if pos + 2 > n { break }
+        let seg_len = std.bytes.load_u16_be(bytes, pos).to_u64()
+        if seg_len < 2 || pos + seg_len > n { break }
+        if marker >= 0xC0u8 && marker <= 0xCFu8 && marker != 0xC4u8 && marker != 0xC8u8 && marker != 0xCCu8 {
+            if seg_len >= 7 {
+                let h = std.bytes.load_u16_be(bytes, pos + 3).to_u64()
+                let w = std.bytes.load_u16_be(bytes, pos + 5).to_u64()
+                return valid_image_dims(w, h)
+            }
+            break
+        }
+        pos += seg_len
+    }
+    true
+}
+
 pub fn image_extension(bytes: [u8]) -> Option<str> {
     let n = bytes.len
     if n >= 3 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 && bytes[2] == 0xFFu8 {
+        if !jpeg_dims_ok(bytes) { return .None }
         return .Some("jpg")
     }
     if n >= 4 && bytes[0] == 0x89u8 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G' {
+        if n >= 24 && bytes[12] == 'I' && bytes[13] == 'H' && bytes[14] == 'D' && bytes[15] == 'R' {
+            let w = std.bytes.load_u32_be(bytes, 16).to_u64()
+            let h = std.bytes.load_u32_be(bytes, 20).to_u64()
+            if !valid_image_dims(w, h) { return .None }
+        }
         return .Some("png")
     }
     if n >= 4 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8' {
+        if n >= 14 && (bytes[4] == '7' || bytes[4] == '9') && bytes[5] == 'a' {
+            let packed = bytes[10]
+            let gct: u64 = if (packed & 0x80u8) != 0u8 {
+                3u64 * (1u64 << ((packed & 0x07u8).to_u64() + 1u64))
+            } else {
+                0u64
+            }
+            let next = 13u64 + gct
+            let has_gif_block = next < n && (
+                (bytes[next] == 0x3Bu8 && next + 1 == n)
+                || (bytes[next] == 0x2Cu8 && next + 10 <= n)
+                || (bytes[next] == 0x21u8 && next + 2 < n
+                    && (bytes[next + 1] == 0xF9u8 || bytes[next + 1] == 0xFFu8
+                        || bytes[next + 1] == 0xFEu8 || bytes[next + 1] == 0x01u8))
+            )
+            if has_gif_block {
+                let w = std.bytes.load_u16_le(bytes, 6).to_u64()
+                let h = std.bytes.load_u16_le(bytes, 8).to_u64()
+                if !valid_image_dims(w, h) { return .None }
+            }
+        }
         return .Some("gif")
     }
     if n >= 12
         && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
         && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P'
     {
+        if n >= 30 && bytes[12] == 'V' && bytes[13] == 'P' && bytes[14] == '8' && bytes[15] == 'X' {
+            let w = 1u64 + bytes[24].to_u64() + (bytes[25].to_u64() << 8u64) + (bytes[26].to_u64() << 16u64)
+            let h = 1u64 + bytes[27].to_u64() + (bytes[28].to_u64() << 8u64) + (bytes[29].to_u64() << 16u64)
+            if !valid_image_dims(w, h) { return .None }
+        } else if n >= 25 && bytes[12] == 'V' && bytes[13] == 'P' && bytes[14] == '8' && bytes[15] == 'L' && bytes[20] == 0x2Fu8 {
+            let bits = std.bytes.load_u32_le(bytes, 21).to_u64()
+            let w = 1u64 + (bits & 0x3FFFu64)
+            let h = 1u64 + ((bits >> 14u64) & 0x3FFFu64)
+            if !valid_image_dims(w, h) { return .None }
+        } else if n >= 30 && bytes[12] == 'V' && bytes[13] == 'P' && bytes[14] == '8' && bytes[15] == ' '
+            && bytes[23] == 0x9Du8 && bytes[24] == 0x01u8 && bytes[25] == 0x2Au8
+        {
+            let w = (std.bytes.load_u16_le(bytes, 26).to_u64()) & 0x3FFFu64
+            let h = (std.bytes.load_u16_le(bytes, 28).to_u64()) & 0x3FFFu64
+            if !valid_image_dims(w, h) { return .None }
+        }
         return .Some("webp")
     }
     .None
@@ -309,89 +395,421 @@ priv fn decode_text(bytes: [u8]) -> str {
     }
 }
 
-// --- Bounded ZIP wrapper ---
+// --- Zero-copy bounded ZIP index over input bytes ---
+
+priv const SIG_LOCAL: u32 = 0x0403_4b50u32
+priv const SIG_CENTRAL: u32 = 0x0201_4b50u32
+priv const SIG_EOCD: u32 = 0x0605_4b50u32
+priv const SIG_ZIP64_EOCD: u32 = 0x0606_4b50u32
+priv const SIG_ZIP64_LOCATOR: u32 = 0x0706_4b50u32
+
+priv const FLAG_ENCRYPTED: u16 = 0x0001u16
+priv const FLAG_OPTIONS: u16 = 0x0006u16
+priv const FLAG_DESCRIPTOR: u16 = 0x0008u16
+priv const FLAG_STRONG: u16 = 0x0040u16
+priv const FLAG_UTF8: u16 = 0x0800u16
+priv const FLAG_CENTRAL_ENCRYPTED: u16 = 0x2000u16
+priv const SUPPORTED_FLAGS: u16 = FLAG_OPTIONS | FLAG_DESCRIPTOR | FLAG_UTF8
+
+@derive(Copy)
+priv struct ZipSpan {
+    start: u64
+    end: u64
+}
+
+priv struct ZipEntry {
+    path: str
+    method: u16
+    crc32: u32
+    compressed_size: u64
+    uncompressed_size: u64
+    data_start: u64
+}
 
 priv struct EpubZip {
-    archive: zip.Archive
-    opts: zip.Options
+    entries: Vec<ZipEntry>
+    by_exact: std.SecureMap<str, u64>
+    by_lower: std.SecureMap<str, u64>
+    counted: Vec<bool>
     total_read: u64
+    cumulative_decoded: u64
 }
 
-priv fn epub_zip_opts() -> zip.Options {
-    zip.Options {
-        max_entries: MAX_ENTRIES,
-        max_archive_bytes: MAX_ARCHIVE_BYTES,
-        max_entry_bytes: MAX_ENTRY_BYTES,
-        max_inflated_bytes: MAX_TOTAL_UNCOMPRESSED,
-        max_inflate_bytes: MAX_ENTRY_BYTES,
+priv fn ratio_impossible(plain: u64, compressed: u64) -> bool {
+    plain > 0 && (compressed == 0 || (plain - 1) / ZIP_RATIO_MAX >= compressed)
+}
+
+priv fn parse_zip64_extra(extra: [u8], mut plain: u64, mut comp: u64, mut off: u64, mut disk: u64) fails { EpubError } {
+    let p: u64 = 0
+    let n = extra.len
+    while p + 4 <= n {
+        let tag = std.bytes.load_u16_le(extra, p)
+        let sz = std.bytes.load_u16_le(extra, p + 2).to_u64()
+        p += 4
+        if sz > n - p { fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" } }
+        if tag == 1u16 {
+            let q = p
+            let end = p + sz
+            if plain == ZIP_MAX_U32 {
+                if q + 8 > end { fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" } }
+                plain = std.bytes.load_u64_le(extra, q)
+                q += 8
+            }
+            if comp == ZIP_MAX_U32 {
+                if q + 8 > end { fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" } }
+                comp = std.bytes.load_u64_le(extra, q)
+                q += 8
+            }
+            if off == ZIP_MAX_U32 {
+                if q + 8 > end { fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" } }
+                off = std.bytes.load_u64_le(extra, q)
+                q += 8
+            }
+            if disk == 65_535u64 {
+                if q + 4 > end { fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" } }
+                disk = std.bytes.load_u32_le(extra, q).to_u64()
+                q += 4
+            }
+            return
+        }
+        p += sz
+    }
+    fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+}
+
+priv fn sort_spans_by_start(mut spans: Vec<ZipSpan>) {
+    let n = spans.len()
+    if n < 2 { return }
+    // Heap sort in place (O(N log N) worst-case, zero extra allocation).
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        let root = start
+        loop {
+            let child = root * 2 + 1
+            if child >= n { break }
+            let swap_i = root
+            if spans[swap_i].start < spans[child].start { swap_i = child }
+            if child + 1 < n && spans[swap_i].start < spans[child + 1].start { swap_i = child + 1 }
+            if swap_i == root { break }
+            let tmp = spans[root]
+            spans[root] = spans[swap_i]
+            spans[swap_i] = tmp
+            root = swap_i
+        }
+    }
+    let end = n
+    while end > 1 {
+        end -= 1
+        let tmp = spans[end]
+        spans[end] = spans[0]
+        spans[0] = tmp
+        let root: u64 = 0
+        loop {
+            let child = root * 2 + 1
+            if child >= end { break }
+            let swap_i = root
+            if spans[swap_i].start < spans[child].start { swap_i = child }
+            if child + 1 < end && spans[swap_i].start < spans[child + 1].start { swap_i = child + 1 }
+            if swap_i == root { break }
+            let t2 = spans[root]
+            spans[root] = spans[swap_i]
+            spans[swap_i] = t2
+            root = swap_i
+        }
     }
 }
 
-priv fn EpubZip.open(bytes: [u8]) -> EpubZip fails { EpubError } {
-    let opts = epub_zip_opts()
-    let archive = try {
-        zip.Archive.from_bytes_with(bytes, opts)?
-    } catch {
-        zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } | zip.Error.TooManyEntries { .. } => {
-            fail EpubError { message: "it exceeds the maximum supported EPUB size" }
+priv fn EpubZip.open(bytes: [u8]) -> EpubZip needs { std.sys.Random } fails { EpubError } {
+    let n = bytes.len
+    if n > MAX_ARCHIVE_BYTES {
+        fail EpubError { message: "it exceeds the maximum supported EPUB size" }
+    }
+    if n < 22 {
+        fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+    }
+    let min_eocd = if n > 65_557 { n - 65_557 } else { 0u64 }
+    let eocd_pos: Option<u64> = .None
+    let pos = n - 22
+    loop {
+        if std.bytes.load_u32_le(bytes, pos) == SIG_EOCD {
+            let comment_len = std.bytes.load_u16_le(bytes, pos + 20).to_u64()
+            if pos + 22 + comment_len == n {
+                eocd_pos = .Some(pos)
+                break
+            }
         }
-        _ => {
+        if pos == min_eocd { break }
+        pos -= 1
+    }
+    let .Some(ep) = eocd_pos else {
+        fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+    }
+    let disk = std.bytes.load_u16_le(bytes, ep + 4).to_u64()
+    let cd_disk = std.bytes.load_u16_le(bytes, ep + 6).to_u64()
+    let disk_entries = std.bytes.load_u16_le(bytes, ep + 8).to_u64()
+    let total_entries = std.bytes.load_u16_le(bytes, ep + 10).to_u64()
+    let cd_size = std.bytes.load_u32_le(bytes, ep + 12).to_u64()
+    let cd_off = std.bytes.load_u32_le(bytes, ep + 16).to_u64()
+
+    let need_z64 = disk == 65_535u64 || cd_disk == 65_535u64
+        || disk_entries == 65_535u64 || total_entries == 65_535u64
+        || cd_size == ZIP_MAX_U32 || cd_off == ZIP_MAX_U32
+    if need_z64 {
+        if ep < 20 || std.bytes.load_u32_le(bytes, ep - 20) != SIG_ZIP64_LOCATOR {
             fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
         }
+        let loc_disk = std.bytes.load_u32_le(bytes, ep - 16).to_u64()
+        let z64_off = std.bytes.load_u64_le(bytes, ep - 12)
+        let z64_disks = std.bytes.load_u32_le(bytes, ep - 4).to_u64()
+        if loc_disk != 0 || z64_disks > 1 || z64_off > ep - 20 || ep - 20 - z64_off < 56 {
+            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+        }
+        if std.bytes.load_u32_le(bytes, z64_off) != SIG_ZIP64_EOCD {
+            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+        }
+        disk = std.bytes.load_u32_le(bytes, z64_off + 16).to_u64()
+        cd_disk = std.bytes.load_u32_le(bytes, z64_off + 20).to_u64()
+        disk_entries = std.bytes.load_u64_le(bytes, z64_off + 24)
+        total_entries = std.bytes.load_u64_le(bytes, z64_off + 32)
+        cd_size = std.bytes.load_u64_le(bytes, z64_off + 40)
+        cd_off = std.bytes.load_u64_le(bytes, z64_off + 48)
     }
-    for entry in archive.entries() {
-        if !is_safe_archive_path(entry.path) {
+    if disk != 0 || cd_disk != 0 || disk_entries != total_entries {
+        fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+    }
+    if total_entries > MAX_ENTRIES {
+        fail EpubError { message: "it exceeds the maximum supported EPUB size" }
+    }
+    if cd_off > ep || cd_size > ep - cd_off {
+        fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+    }
+    let cd_end = cd_off + cd_size
+    let entries: Vec<ZipEntry> = Vec.with_capacity<ZipEntry>(total_entries)
+    let counted: Vec<bool> = Vec.with_capacity<bool>(total_entries)
+    let spans: Vec<ZipSpan> = Vec.with_capacity<ZipSpan>(total_entries)
+    let by_exact = new_smap<u64>()?
+    let by_lower = new_smap<u64>()?
+
+    let p = cd_off
+    let total_plain: u64 = 0
+    let prev_end: u64 = 0
+    let in_order = true
+    let idx: u64 = 0
+    while idx < total_entries {
+        if cd_end - p < 46 || std.bytes.load_u32_le(bytes, p) != SIG_CENTRAL {
+            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+        }
+        let ver_made_by = std.bytes.load_u16_le(bytes, p + 4)
+        let flags = std.bytes.load_u16_le(bytes, p + 8)
+        let method = std.bytes.load_u16_le(bytes, p + 10)
+        let crc32 = std.bytes.load_u32_le(bytes, p + 16)
+        let comp = std.bytes.load_u32_le(bytes, p + 20).to_u64()
+        let plain = std.bytes.load_u32_le(bytes, p + 24).to_u64()
+        let name_len = std.bytes.load_u16_le(bytes, p + 28).to_u64()
+        let extra_len = std.bytes.load_u16_le(bytes, p + 30).to_u64()
+        let comment_len = std.bytes.load_u16_le(bytes, p + 32).to_u64()
+        let entry_disk = std.bytes.load_u16_le(bytes, p + 34).to_u64()
+        let ext_attrs = std.bytes.load_u32_le(bytes, p + 38)
+        let local_off = std.bytes.load_u32_le(bytes, p + 42).to_u64()
+
+        let tail = name_len + extra_len + comment_len
+        if tail > cd_end - (p + 46) {
+            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+        }
+        if (flags & (FLAG_ENCRYPTED | FLAG_STRONG | FLAG_CENTRAL_ENCRYPTED)) != 0u16
+            || (flags & (0xFFFFu16 ^ SUPPORTED_FLAGS)) != 0u16
+            || (method != 0u16 && method != 8u16)
+        {
+            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+        }
+        // Reject UNIX symbolic links (`S_IFLNK = 0o120000 = 0xA000` in upper 16 bits of external_attrs).
+        let made_by_os = ver_made_by >> 8u16
+        let unix_mode = (ext_attrs >> 16u32) & 0xF000u32
+        if (made_by_os == 3u16 || (ext_attrs >> 16u32) != 0u32) && unix_mode == 0xA000u32 {
+            fail EpubError { message: "it contains a symbolic link" }
+        }
+        if name_len == 0 {
+            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+        }
+        let name_start = p + 46
+        let name_bytes = bytes[name_start..name_start + name_len]
+        let path = try {
+            std.text.from_utf8_slice(name_bytes)?
+        } catch {
+            std.Malformed { .. } => fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+        }
+        if !is_safe_archive_path(path) {
             fail EpubError { message: "it contains a path that climbs out of the archive" }
         }
-    }
-    EpubZip { archive, opts, total_read: 0 }
-}
-
-priv fn EpubZip.read_bytes(mut z: EpubZip, path: str) -> Option<Vec<u8>> {
-    if !is_safe_archive_path(path) {
-        return .None
-    }
-    let idx = match z.archive.find(path) {
-        .Some(i) => i
-        .None => {
-            let entries = z.archive.entries()
-            let found: Option<u64> = .None
-            let i: u64 = 0
-            while i < entries.len {
-                if std.text.eq_ignore_ascii_case(entries[i].path, path) {
-                    found = .Some(i)
-                    break
-                }
-                i += 1
+        if by_exact.contains_str(path) {
+            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+        }
+        let extra_start = name_start + name_len
+        let extra_bytes = bytes[extra_start..extra_start + extra_len]
+        if plain == ZIP_MAX_U32 || comp == ZIP_MAX_U32 || local_off == ZIP_MAX_U32 || entry_disk == 65_535u64 {
+            parse_zip64_extra(extra_bytes, mut plain, mut comp, mut local_off, mut entry_disk)?
+        }
+        if entry_disk != 0 {
+            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+        }
+        if plain > MAX_ENTRY_BYTES || plain > MAX_TOTAL_UNCOMPRESSED - total_plain {
+            fail EpubError { message: "it exceeds the maximum supported EPUB size" }
+        }
+        total_plain += plain
+        if method == 8u16 && ratio_impossible(plain, comp) {
+            fail EpubError { message: "it exceeds the maximum supported EPUB size" }
+        }
+        // Validate local header without copying compressed bytes.
+        if local_off > cd_off || cd_off - local_off < 30 || std.bytes.load_u32_le(bytes, local_off) != SIG_LOCAL {
+            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+        }
+        let l_flags = std.bytes.load_u16_le(bytes, local_off + 6)
+        let l_method = std.bytes.load_u16_le(bytes, local_off + 8)
+        let l_crc = std.bytes.load_u32_le(bytes, local_off + 14)
+        let l_comp = std.bytes.load_u32_le(bytes, local_off + 18).to_u64()
+        let l_plain = std.bytes.load_u32_le(bytes, local_off + 22).to_u64()
+        let l_nlen = std.bytes.load_u16_le(bytes, local_off + 26).to_u64()
+        let l_elen = std.bytes.load_u16_le(bytes, local_off + 28).to_u64()
+        if l_method != method || (l_flags & FLAG_DESCRIPTOR) != (flags & FLAG_DESCRIPTOR) || l_nlen != name_len {
+            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+        }
+        if 30 + l_nlen + l_elen > cd_off - local_off {
+            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+        }
+        let l_name_start = local_off + 30
+        if !std.bytes.eq(bytes[l_name_start..l_name_start + l_nlen], name_bytes) {
+            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+        }
+        if (flags & FLAG_DESCRIPTOR) == 0u16 {
+            if l_crc != crc32 {
+                fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
             }
-            let .Some(fi) = found else { return .None }
-            fi
+            if l_comp != ZIP_MAX_U32 && l_comp != comp {
+                fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+            }
+            if l_plain != ZIP_MAX_U32 && l_plain != plain {
+                fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+            }
+        }
+        let data_start = l_name_start + l_nlen + l_elen
+        if comp > cd_off - data_start {
+            fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+        }
+        let data_end = data_start + comp
+        if local_off < prev_end { in_order = false }
+        prev_end = data_end
+        spans.push(ZipSpan { start: local_off, end: data_end })
+        let lower_path = std.text.ascii_lower_str(path)
+        by_exact.insert(path.clone(), idx)
+        if !by_lower.contains_str(lower_path) {
+            by_lower.insert(move lower_path, idx)
+        }
+        entries.push(ZipEntry {
+            path,
+            method,
+            crc32,
+            compressed_size: comp,
+            uncompressed_size: plain,
+            data_start,
+        })
+        counted.push(false)
+        p = extra_start + extra_len + comment_len
+        idx += 1
+    }
+    if p != cd_end {
+        fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+    }
+    if !in_order {
+        sort_spans_by_start(mut spans)
+        let s_i: u64 = 1
+        while s_i < spans.len() {
+            if spans[s_i].start < spans[s_i - 1].end {
+                fail EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+            }
+            s_i += 1
         }
     }
-    let entries = z.archive.entries()
-    let declared = entries[idx].uncompressed_size
-    if declared > MAX_TOTAL_UNCOMPRESSED || z.total_read > MAX_TOTAL_UNCOMPRESSED - declared {
-        return .None
-    }
-    let data = try {
-        z.archive.bytes_at(idx, z.opts)?
-    } catch {
-        zip.Error.Truncated | zip.Error.Malformed | zip.Error.InvalidName { .. } | zip.Error.DuplicateEntry | zip.Error.Overlap
-            | zip.Error.Unsupported { .. } | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. }
-            | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. }
-            | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => return .None
-    }
-    let got = data.len()
-    if got > MAX_TOTAL_UNCOMPRESSED || z.total_read > MAX_TOTAL_UNCOMPRESSED - got {
-        return .None
-    }
-    z.total_read += got
-    .Some(data)
+    EpubZip { entries, by_exact, by_lower, counted, total_read: 0, cumulative_decoded: 0 }
 }
 
-priv fn EpubZip.read_text(mut z: EpubZip, path: str) -> Option<str> {
-    let .Some(bytes) = z.read_bytes(path) else { return .None }
-    .Some(decode_text(bytes.view_of()))
+priv fn EpubZip.find_index(z: EpubZip, path: str) -> Option<u64> {
+    if !is_safe_archive_path(path) { return .None }
+    match z.by_exact.get_cloned_str(path) {
+        .Some(i) => .Some(i)
+        .None => z.by_lower.get_cloned_str(std.text.ascii_lower_str(path))
+    }
+}
+
+/// Decodes `path` from `archive_bytes` and passes its verified uncompressed bytes to `f`
+/// without copying stored entries.
+priv fn EpubZip.with_entry_bytes<T>(
+    mut z: EpubZip,
+    archive_bytes: [u8],
+    path: str,
+    f: |[u8]| -> Option<T>,
+) -> Option<T> {
+    let .Some(idx) = z.find_index(path) else { return .None }
+    let e = z.entries[idx]
+    let plain = e.uncompressed_size
+    if !z.counted[idx] {
+        if plain > MAX_TOTAL_UNCOMPRESSED || z.total_read > MAX_TOTAL_UNCOMPRESSED - plain {
+            return .None
+        }
+    }
+    let max_cum = MAX_TOTAL_UNCOMPRESSED * 4
+    if plain > max_cum || z.cumulative_decoded > max_cum - plain {
+        return .None
+    }
+    let raw = archive_bytes[e.data_start..e.data_start + e.compressed_size]
+    if e.method == 0u16 {
+        if raw.len != plain || std.hash.crc32(raw) != e.crc32 {
+            return .None
+        }
+        if !z.counted[idx] {
+            z.counted[idx] = true
+            z.total_read += plain
+        }
+        z.cumulative_decoded += plain
+        return f(raw)
+    }
+    let inflated = try {
+        std.compress.deflate.inflate_consumed(
+            raw,
+            std.compress.deflate.Options { max_out: plain, size_hint: plain },
+            std.compress.deflate.WINDOW,
+        )?
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.Truncated
+            | std.compress.deflate.Error.Malformed | std.compress.deflate.Error.ChecksumMismatch
+            | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => return .None
+    }
+    if inflated.consumed != raw.len || inflated.bytes.len() != plain {
+        return .None
+    }
+    if std.hash.crc32(inflated.bytes.view_of()) != e.crc32 {
+        return .None
+    }
+    if !z.counted[idx] {
+        z.counted[idx] = true
+        z.total_read += plain
+    }
+    z.cumulative_decoded += plain
+    f(inflated.bytes.view_of())
+}
+
+priv fn EpubZip.read_bytes(mut z: EpubZip, archive_bytes: [u8], path: str) -> Option<Vec<u8>> {
+    z.with_entry_bytes<Vec<u8>>(archive_bytes, path, |slice: [u8]| -> Option<Vec<u8>> {
+        let out = Vec.with_capacity<u8>(slice.len)
+        out.items.copy_from_slice(0u64, slice, 0u64, slice.len)
+        .Some(out)
+    })
+}
+
+priv fn EpubZip.read_text(mut z: EpubZip, archive_bytes: [u8], path: str) -> Option<str> {
+    z.with_entry_bytes<str>(archive_bytes, path, |slice: [u8]| -> Option<str> {
+        .Some(decode_text(slice))
+    })
 }
 
 // --- Forgiving XML/XHTML event scanner backed by Blood's `xml` package ---
@@ -552,26 +970,27 @@ priv fn recover_one_token(bytes: [u8], pos: u64, mut out: Vec<XmlEvent>) -> u64 
     pos + 1
 }
 
-/// Scans every XML/XHTML event in `src` using Blood's `xml.Scanner`, recovering cleanly from
-/// HTML-style non-XML tokens so real EPUB chapters open without dropping text.
-priv fn scan_events(src: str) -> Vec<XmlEvent> {
-    let bytes = std.bytes.of_str(src)
-    let slice = bytes.view_of()
+/// Streams XML/XHTML events in `src` using Blood's `xml.Scanner` fed in 64 KiB chunks,
+/// recovering cleanly from HTML-style non-XML tokens without rescanning the tail of the file.
+/// Stops early if `on_event` returns `false`.
+priv fn for_each_event(src: str, on_event: |XmlEvent| -> bool) {
+    let slice: [u8] = src
     let total = slice.len
-    let out: Vec<XmlEvent> = []
     let xml_opts = xml.Options {
         max_token_bytes: 16_777_216,
         max_attributes: 65_536,
         max_buffer_bytes: 0,
         reject_duplicate_attrs: false,
     }
+    let count: u64 = 0
     let base: u64 = 0
-    while base < total && out.len() < MAX_EVENTS {
+    while base < total && count < MAX_EVENTS {
         let scanner = xml.Scanner.with_options(xml_opts)
-        scanner.push(slice[base..total])
-        scanner.finish()
+        let fed = base
+        let finished = false
         let hit_err = false
-        while out.len() < MAX_EVENTS {
+        let stopped = false
+        while count < MAX_EVENTS {
             let step = try {
                 scanner.next()?
             } catch {
@@ -583,24 +1002,54 @@ priv fn scan_events(src: str) -> Vec<XmlEvent> {
             match step {
                 .Token { token } => {
                     let buf = scanner.buffer()
-                    match token.kind {
-                        .StartTag => out.push(XmlEvent.Open { tag: local_name(token.local(buf)), attrs: extract_xml_attrs(token, buf) })
-                        .EmptyTag => out.push(XmlEvent.Empty { tag: local_name(token.local(buf)), attrs: extract_xml_attrs(token, buf) })
-                        .EndTag => out.push(XmlEvent.Close { tag: local_name(token.local(buf)) })
-                        .Text => out.push(XmlEvent.Text { text: books.entities.decode_bytes(token.content(buf)) })
-                        .Cdata => out.push(XmlEvent.Text { text: std.text.from_utf8_lossy(token.content(buf)) })
-                        .Comment | .Pi | .Declaration => {}
+                    let ev_opt: Option<XmlEvent> = match token.kind {
+                        .StartTag => .Some(XmlEvent.Open { tag: local_name(token.local(buf)), attrs: extract_xml_attrs(token, buf) })
+                        .EmptyTag => .Some(XmlEvent.Empty { tag: local_name(token.local(buf)), attrs: extract_xml_attrs(token, buf) })
+                        .EndTag => .Some(XmlEvent.Close { tag: local_name(token.local(buf)) })
+                        .Text => .Some(XmlEvent.Text { text: books.entities.decode_bytes(token.content(buf)) })
+                        .Cdata => .Some(XmlEvent.Text { text: std.text.from_utf8_lossy(token.content(buf)) })
+                        .Comment | .Pi | .Declaration => .None
+                    }
+                    if ev_opt is .Some(ev) {
+                        count += 1
+                        if !on_event(ev) {
+                            stopped = true
+                            break
+                        }
                     }
                 }
-                .NeedMore | .Eof => {
+                .NeedMore => {
+                    if fed < total {
+                        let step_end = if total - fed > XML_CHUNK_BYTES { fed + XML_CHUNK_BYTES } else { total }
+                        scanner.push(slice[fed..step_end])
+                        fed = step_end
+                        if fed >= total {
+                            scanner.finish()
+                            finished = true
+                        }
+                    } else if !finished {
+                        scanner.finish()
+                        finished = true
+                    } else {
+                        base = total
+                        break
+                    }
+                }
+                .Eof => {
                     base = total
                     break
                 }
             }
         }
+        if stopped { return }
         if hit_err {
             let err_pos = base + scanner.offset()
-            let next_pos = recover_one_token(slice, err_pos, mut out)
+            let recovered: Vec<XmlEvent> = []
+            let next_pos = recover_one_token(slice, err_pos, mut recovered)
+            for ev in move recovered {
+                count += 1
+                if !on_event(ev) { return }
+            }
             if next_pos <= err_pos {
                 base = err_pos + 1
             } else {
@@ -608,7 +1057,6 @@ priv fn scan_events(src: str) -> Vec<XmlEvent> {
             }
         }
     }
-    out
 }
 
 priv fn get_attr(attrs: [Attr], name: str) -> Option<str> {
@@ -621,17 +1069,20 @@ priv fn get_attr(attrs: [Attr], name: str) -> Option<str> {
 }
 
 priv fn first_attr(src: str, tag: str, attr_name: str) -> Option<str> {
-    for ev in scan_events(src) {
+    let found: Option<str> = .None
+    for_each_event(src, |ev: XmlEvent| -> bool {
         match ev {
             .Open { tag: t, attrs } | .Empty { tag: t, attrs } if t == tag => {
                 if get_attr(attrs.view_of(), attr_name) is .Some(v) {
-                    return .Some(v)
+                    found = .Some(v)
+                    return false
                 }
             }
             _ => {}
         }
-    }
-    .None
+        true
+    })
+    found
 }
 
 // --- OPF Package, Nav, and NCX ---
@@ -679,7 +1130,7 @@ priv fn parse_package(src: str, base: str) -> Package needs { std.sys.Random } f
     let guide_cover: Option<str> = .None
     let capture: Option<str> = .None
     let buf = std.text.Builder.new()
-    for ev in scan_events(src) {
+    for_each_event(src, |ev: XmlEvent| -> bool {
         match ev {
             .Open { tag, attrs } | .Empty { tag, attrs } if tag == "item" => {
                 let id = get_attr(attrs.view_of(), "id") ?? ""
@@ -724,8 +1175,8 @@ priv fn parse_package(src: str, base: str) -> Package needs { std.sys.Random } f
             .Close { tag } => {
                 let expected = if tag == "title" { "title" } else if tag == "creator" { "creator" } else { "" }
                 if !expected.is_empty() && capture == .Some(expected) {
-                    let val = collapse(buf.finish())
-                    buf = std.text.Builder.new()
+                    let val = collapse(buf.to_str())
+                    buf.clear()
                     if !val.is_empty() {
                         if tag == "title" { title = .Some(val) } else { author = .Some(val) }
                     }
@@ -734,7 +1185,8 @@ priv fn parse_package(src: str, base: str) -> Package needs { std.sys.Random } f
             }
             _ => {}
         }
-    }
+        true
+    })
     let spine: Vec<str> = []
     for id in spine_ids {
         if manifest_idx.get_cloned_str(id) is .Some(idx) {
@@ -831,24 +1283,23 @@ priv struct Target {
     label: str
 }
 
-priv fn push_target(mut out: Vec<Target>, base: str, href: str, label: str) {
+priv fn push_target(mut out: Vec<Target>, mut seen: std.SecureMap<str, bool>, base: str, href: str, label: str) {
     let .Some((file, fragment)) = resolve_safe(base, href) else { return }
-    for existing in out {
-        if existing.file == file && existing.fragment == fragment {
-            return
-        }
-    }
+    let key = pair_key(file, fragment ?? "")
+    if seen.contains_str(key) { return }
+    seen.insert(move key, true)
     out.push(Target { file, fragment, label: collapse(label) })
 }
 
-priv fn nav_targets(src: str, base: str) -> Vec<Target> {
+priv fn nav_targets(src: str, base: str) -> Vec<Target> needs { std.sys.Random } fails { EpubError } {
     let out: Vec<Target> = []
+    let seen = new_smap<bool>()?
     let depth: u64 = 0
     let in_toc = false
     let has_link = false
     let link_href = ""
     let link_label = std.text.Builder.new()
-    for ev in scan_events(src) {
+    for_each_event(src, |ev: XmlEvent| -> bool {
         match ev {
             .Open { tag, attrs } if tag == "nav" => {
                 depth += 1
@@ -862,7 +1313,7 @@ priv fn nav_targets(src: str, base: str) -> Vec<Target> {
             .Close { tag } if tag == "nav" => {
                 if depth > 0 { depth -= 1 }
                 if depth == 0 && in_toc {
-                    break
+                    return false
                 }
             }
             .Open { tag, attrs } if tag == "a" && in_toc => {
@@ -879,41 +1330,44 @@ priv fn nav_targets(src: str, base: str) -> Vec<Target> {
             }
             .Close { tag } if tag == "a" => {
                 if has_link {
-                    let lbl = link_label.finish()
-                    link_label = std.text.Builder.new()
-                    push_target(mut out, base, link_href, lbl)
+                    let lbl = link_label.to_str()
+                    link_label.clear()
+                    push_target(mut out, mut seen, base, link_href, lbl)
                     has_link = false
                 }
             }
             _ => {}
         }
-    }
+        true
+    })
     out
 }
 
 /// EPUB 2: `navPoint`s in document order, each a `navLabel/text` and a `content src`. The page
 /// numbers and lists of figures that can follow the `navMap` are not chapters.
-priv fn ncx_targets(src: str, base: str) -> Vec<Target> {
+priv fn ncx_targets(src: str, base: str) -> Vec<Target> needs { std.sys.Random } fails { EpubError } {
     let out: Vec<Target> = []
+    let seen = new_smap<bool>()?
     let label = std.text.Builder.new()
     let in_text = false
-    for ev in scan_events(src) {
+    for_each_event(src, |ev: XmlEvent| -> bool {
         match ev {
             .Open { tag, .. } if tag == "navPoint" => label.clear()
-            .Close { tag } if tag == "navMap" => break
+            .Close { tag } if tag == "navMap" => return false
             .Open { tag, .. } if tag == "text" => in_text = true
             .Close { tag } if tag == "text" => in_text = false
             .Text { text } if in_text => label.push_str(text)
             .Open { tag, attrs } | .Empty { tag, attrs } if tag == "content" => {
                 if get_attr(attrs.view_of(), "src") is .Some(href) {
-                    let lbl = label.finish()
-                    label = std.text.Builder.new()
-                    push_target(mut out, base, href, lbl)
+                    let lbl = label.to_str()
+                    label.clear()
+                    push_target(mut out, mut seen, base, href, lbl)
                 }
             }
             _ => {}
         }
-    }
+        true
+    })
     out
 }
 
@@ -1103,65 +1557,76 @@ priv fn is_scene_break(text: str) -> bool {
     has_ink
 }
 
-priv struct ParsedDoc {
-    path: str
-    events: Vec<XmlEvent>
+priv struct RefScanner {
+    ids: std.SecureMap<str, bool>
+    files: std.SecureMap<str, bool>
+    linked: std.SecureMap<str, bool>
+    noterefs: std.SecureMap<str, bool>
+    markers: std.SecureMap<str, bool>
+    has_notes: bool
 }
 
-priv fn scan_references(docs: [ParsedDoc]) -> References needs { std.sys.Random } fails { EpubError } {
-    let ids = new_smap<bool>()?
-    let files = new_smap<bool>()?
-    let linked = new_smap<bool>()?
-    let noterefs = new_smap<bool>()?
-    // Where each marker is, by the last id before it, and what it points at.
-    let markers = new_smap<bool>()?
-    let has_notes = false
-    for d in docs {
-        files.insert(d.path.clone(), true)
-        let base = dir_of(d.path)
-        let last_id: Option<str> = .None
-        for ev in d.events {
-            match ev {
-                .Open { tag, attrs } | .Empty { tag, attrs } => {
-                    if !has_notes && is_note(attrs.view_of()) {
-                        has_notes = true
+priv fn RefScanner.new() -> RefScanner needs { std.sys.Random } fails { EpubError } {
+    RefScanner {
+        ids: new_smap<bool>()?,
+        files: new_smap<bool>()?,
+        linked: new_smap<bool>()?,
+        noterefs: new_smap<bool>()?,
+        markers: new_smap<bool>()?,
+        has_notes: false,
+    }
+}
+
+priv fn RefScanner.scan_doc(mut s: RefScanner, path: str, src: str) {
+    s.files.insert(path.clone(), true)
+    let base = dir_of(path)
+    let last_id: Option<str> = .None
+    for_each_event(src, |ev: XmlEvent| -> bool {
+        match ev {
+            .Open { tag, attrs } | .Empty { tag, attrs } => {
+                if !s.has_notes && is_note(attrs.view_of()) {
+                    s.has_notes = true
+                }
+                for a in attrs {
+                    if a.name == "id" || (a.name == "name" && tag == "a") {
+                        let id = pair_key(path, a.value)
+                        s.ids.insert(id.clone(), true)
+                        last_id = .Some(id)
                     }
-                    for a in attrs {
-                        if a.name == "id" || (a.name == "name" && tag == "a") {
-                            let id = pair_key(d.path, a.value)
-                            ids.insert(id.clone(), true)
-                            last_id = .Some(id)
-                        }
-                    }
-                    if tag == "a" {
-                        if get_attr(attrs.view_of(), "href") is .Some(href) {
-                            if !is_external(href) {
-                                let (to_file, to_id) = resolve_target(d.path, base, href)
-                                let key = pair_key(to_file, to_id)
-                                if is_noteref(attrs.view_of()) {
-                                    has_notes = true
-                                    // A note's link back to its marker is often classed as a marker itself.
-                                    // Taken for one, it would make a note of the prose it points at.
-                                    let back = match last_id {
-                                        .Some(id) => markers.contains_str(pair_key(key, id))
-                                        .None => false
-                                    }
-                                    if !back {
-                                        if last_id is .Some(id) {
-                                            markers.insert(pair_key(id, key), true)
-                                        }
-                                        noterefs.insert(key.clone(), true)
-                                    }
+                }
+                if tag == "a" {
+                    if get_attr(attrs.view_of(), "href") is .Some(href) {
+                        if !is_external(href) {
+                            let (to_file, to_id) = resolve_target(path, base, href)
+                            let key = pair_key(to_file, to_id)
+                            if is_noteref(attrs.view_of()) {
+                                s.has_notes = true
+                                // A note's link back to its marker is often classed as a marker itself.
+                                // Taken for one, it would make a note of the prose it points at.
+                                let back = match last_id {
+                                    .Some(id) => s.markers.contains_str(pair_key(key, id))
+                                    .None => false
                                 }
-                                linked.insert(key, true)
+                                if !back {
+                                    if last_id is .Some(id) {
+                                        s.markers.insert(pair_key(id, key), true)
+                                    }
+                                    s.noterefs.insert(key.clone(), true)
+                                }
                             }
+                            s.linked.insert(key, true)
                         }
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
-    }
+        true
+    })
+}
+
+priv fn RefScanner.finish(move s: RefScanner) -> References {
+    let RefScanner { ids, files, linked, noterefs, has_notes, .. } = move s
     References { ids, files, linked, noterefs, has_notes }
 }
 
@@ -1311,12 +1776,12 @@ priv fn start_chapter(mut w: Walker, label: Option<str>) {
     }
 }
 
-priv fn walk_doc(
+priv fn walk_doc_str(
     mut w: Walker,
     refs: References,
     file: str,
-    evs: [XmlEvent],
-    targets: std.SecureMap<str, str>,
+    src: str,
+    targets_by_file: std.SecureMap<str, std.SecureMap<str, str>>,
     has_targets: bool,
     image: |str| -> Option<str>,
 ) {
@@ -1325,11 +1790,13 @@ priv fn walk_doc(
     w.stack.clear()
     w.skipping = 0
     w.waiting.push(pair_key(file, ""))
-    for ev in evs {
+    for_each_event(src, |ev: XmlEvent| -> bool {
         match ev {
             .Open { tag, attrs } => {
                 if has_targets {
-                    check_target(mut w, attrs.view_of(), targets)
+                    if targets_by_file.get_view_str(file) is .Some(targets) {
+                        check_target(mut w, attrs.view_of(), targets)
+                    }
                 }
                 if is_void(tag) {
                     handle_empty(mut w, refs, tag, attrs.view_of(), image)
@@ -1339,14 +1806,17 @@ priv fn walk_doc(
             }
             .Empty { tag, attrs } => {
                 if has_targets {
-                    check_target(mut w, attrs.view_of(), targets)
+                    if targets_by_file.get_view_str(file) is .Some(targets) {
+                        check_target(mut w, attrs.view_of(), targets)
+                    }
                 }
                 handle_empty(mut w, refs, tag, attrs.view_of(), image)
             }
             .Close { tag } => handle_close(mut w, tag)
             .Text { text } => push_text(mut w, text)
         }
-    }
+        true
+    })
     while !w.stack.is_empty() {
         let last_tag = w.stack[w.stack.len() - 1].tag.clone()
         handle_close(mut w, last_tag)
@@ -2004,17 +2474,38 @@ priv fn resolve_links(mut chapters: Vec<books.book.Chapter>, targets: [Option<(u
     }
     let round: u64 = 0
     while round < 8 {
-        let next: Vec<str> = []
+        // Precompute prefix sums of byte-length deltas per chapter for O(log L) link offset shifting.
+        let prefix: Vec<Vec<i64>> = Vec.with_capacity<Vec<i64>>(chapters.len())
+        let pc: u64 = 0
+        while pc < chapters.len() {
+            let pls = found[pc].view_of()
+            let ps: Vec<i64> = Vec.with_capacity<i64>(pls.len + 1)
+            let acc: i64 = 0
+            ps.push(0i64)
+            for pl in pls {
+                acc += written[pl.link_idx].len().to_i64() - pl.len.to_i64()
+                ps.push(acc)
+            }
+            prefix.push(move ps)
+            pc += 1
+        }
+        let next: Vec<str> = Vec.with_capacity<str>(targets.len)
         let ti: u64 = 0
         while ti < targets.len {
             let s = match targets[ti] {
                 .Some((c, o)) => {
-                    let delta: i64 = 0
-                    for pl in found[c] {
-                        if pl.at < o {
-                            delta += written[pl.link_idx].len().to_i64() - pl.len.to_i64()
+                    let pls = found[c].view_of()
+                    let lo: u64 = 0
+                    let hi = pls.len
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2
+                        if pls[mid].at < o {
+                            lo = mid + 1
+                        } else {
+                            hi = mid
                         }
                     }
+                    let delta = prefix[c][lo]
                     let shifted_i = o.to_i64() + delta
                     let shifted: u64 = if shifted_i > 0 { shifted_i.to_u64() } else { 0 }
                     "#$c:$shifted"
@@ -2070,9 +2561,31 @@ priv fn finalize_notes(move notes: Notes, refs: References) -> Notes {
 
 // --- Public entry points ---
 
+/// Parses an EPUB archive, streaming extracted images straight into `staging_dir` on disk
+/// (without holding every image in memory at once) and returning `(Parsed, staged_file_names)`.
+/// `Parsed.images` is empty because every image is already written to `staging_dir`.
+pub fn parse_to_dir(
+    bytes: [u8],
+    image_dir: str,
+    staging_dir: str,
+) -> (Parsed, Vec<str>) needs { std.sys.Random, std.sys.Fs } fails { EpubError } {
+    parse_core(bytes, image_dir, .Some(staging_dir.clone()))?
+}
+
 pub fn parse(bytes: [u8], image_dir: str) -> Parsed needs { std.sys.Random } fails { EpubError } {
+    provide { std.sys.MemFs } {
+        let (parsed, _) = parse_core(bytes, image_dir, .None)?
+        parsed
+    }
+}
+
+priv fn parse_core(
+    bytes: [u8],
+    image_dir: str,
+    staging_opt: Option<str>,
+) -> (Parsed, Vec<str>) needs { std.sys.Random, std.sys.Fs } fails { EpubError } {
     let zip = EpubZip.open(bytes)?
-    let .Some(container) = zip.read_text("META-INF/container.xml") else {
+    let .Some(container) = zip.read_text(bytes, "META-INF/container.xml") else {
         fail EpubError { message: "it has no META-INF/container.xml" }
     }
     let .Some(opf_path) = first_attr(container, "rootfile", "full-path") else {
@@ -2081,41 +2594,45 @@ pub fn parse(bytes: [u8], image_dir: str) -> Parsed needs { std.sys.Random } fai
     if !is_safe_archive_path(opf_path) {
         fail EpubError { message: "its package file path climbs out of the archive" }
     }
-    let .Some(opf) = zip.read_text(opf_path) else {
+    let .Some(opf) = zip.read_text(bytes, opf_path) else {
         fail EpubError { message: "its package file $opf_path is missing" }
     }
     let pkg = parse_package(opf, dir_of(opf_path))?
 
     let targets: Vec<Target> = []
     if pkg.nav is .Some(nav_path) {
-        if zip.read_text(nav_path) is .Some(nav_src) {
-            targets = nav_targets(nav_src, dir_of(nav_path))
+        if zip.read_text(bytes, nav_path) is .Some(nav_src) {
+            targets = nav_targets(nav_src, dir_of(nav_path))?
         }
     }
     if targets.is_empty() {
         if pkg.ncx is .Some(ncx_path) {
-            if zip.read_text(ncx_path) is .Some(ncx_src) {
-                targets = ncx_targets(ncx_src, dir_of(ncx_path))
+            if zip.read_text(bytes, ncx_path) is .Some(ncx_src) {
+                targets = ncx_targets(ncx_src, dir_of(ncx_path))?
             }
         }
     }
 
-    let parsed_docs: Vec<ParsedDoc> = []
+    let spine_paths: Vec<str> = []
+    let ref_scanner = RefScanner.new()?
     for doc_path in pkg.spine {
         if pkg.cover_page is .Some(cp) {
             if cp == doc_path { continue }
         }
-        if zip.read_text(doc_path) is .Some(src) {
-            parsed_docs.push(ParsedDoc { path: doc_path.clone(), events: scan_events(src) })
+        if zip.read_text(bytes, doc_path) is .Some(src) {
+            ref_scanner.scan_doc(doc_path, src)
+            spine_paths.push(doc_path.clone())
         }
     }
-    let refs = scan_references(parsed_docs.view_of())?
+    let refs = ref_scanner.finish()
 
+    let empty_targets_by_file = new_smap<std.SecureMap<str, str>>()?
     let notes = if refs.has_notes {
         let note_walker = Walker.new(true, Notes.empty()?)?
-        let empty_targets = new_smap<str>()?
-        for d in parsed_docs {
-            walk_doc(mut note_walker, refs, d.path, d.events.view_of(), empty_targets, false, |_p: str| -> Option<str> { .None })
+        for doc_path in spine_paths {
+            if zip.read_text(bytes, doc_path) is .Some(src) {
+                walk_doc_str(mut note_walker, refs, doc_path, src, empty_targets_by_file, false, |_p: str| -> Option<str> { .None })
+            }
         }
         let Walker { notes: collected, .. } = move note_walker
         finalize_notes(move collected, refs)
@@ -2142,14 +2659,18 @@ pub fn parse(bytes: [u8], image_dir: str) -> Parsed needs { std.sys.Random } fai
 
     // One file at a time, in order: a chapter can run on into files the contents list leaves out.
     let images: Vec<ImageData> = []
+    let staged_names: Vec<str> = []
+    let staging_created = false
+    let img_count: u64 = 0
+    let img_err: Option<EpubError> = .None
     let named = new_smap<Option<str>>()?
     let walker = Walker.new(false, move notes)?
-    let empty_targets = new_smap<str>()?
     let targets_empty = targets.is_empty()
-    for d in parsed_docs {
-        let has_here = targets_by_file.contains_str(d.path)
+    for doc_path in spine_paths {
+        let .Some(src) = zip.read_text(bytes, doc_path) else { continue }
+        let has_here = targets_by_file.contains_str(doc_path)
         let here_start: Option<str> = if has_here {
-            match targets_by_file.get_view_str(d.path) {
+            match targets_by_file.get_view_str(doc_path) {
                 .Some(m) => m.get_cloned_str("")
                 .None => .None
             }
@@ -2161,51 +2682,53 @@ pub fn parse(bytes: [u8], image_dir: str) -> Parsed needs { std.sys.Random } fai
         } else if here_start is .Some(lbl) {
             start_chapter(mut walker, .Some(lbl))
         }
-        if targets_by_file.get_view_str(d.path) is .Some(here) {
-            walk_doc(mut walker, refs, d.path, d.events.view_of(), here, true, |path: str| -> Option<str> {
-                if named.get_cloned_str(path) is .Some(cached) {
-                    return cached
-                }
-                let result: Option<str> = match zip.read_bytes(path) {
-                    .Some(img_bytes) => match image_extension(img_bytes.view_of()) {
-                        .Some(ext) => {
-                            let name = "${images.len() + 1}.$ext"
-                            images.push(ImageData { name: name.clone(), bytes: img_bytes })
-                            .Some("$image_dir$name")
+        walk_doc_str(mut walker, refs, doc_path, src, targets_by_file, has_here, |path: str| -> Option<str> {
+            if img_err is .Some(_) { return .None }
+            if named.get_cloned_str(path) is .Some(cached) {
+                return cached
+            }
+            let result: Option<str> = zip.with_entry_bytes<str>(bytes, path, |img_slice: [u8]| -> Option<str> {
+                let .Some(ext) = image_extension(img_slice) else { return .None }
+                let name = "${img_count + 1}.$ext"
+                match staging_opt {
+                    .Some(sdir) => {
+                        let ok = try {
+                            if !staging_created {
+                                std.sys.Fs.make_dir_all(sdir)?
+                                staging_created = true
+                            }
+                            books.library.write_atomic(std.path.join(sdir, name), img_slice)?
+                            staged_names.push(name.clone())
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                img_err = .Some(EpubError { message: "io: failed to write image" })
+                                false
+                            }
                         }
-                        .None => .None
+                        if !ok { return .None }
                     }
-                    .None => .None
-                }
-                named.insert(path.clone(), result.clone())
-                result
-            })
-        } else {
-            walk_doc(mut walker, refs, d.path, d.events.view_of(), empty_targets, false, |path: str| -> Option<str> {
-                if named.get_cloned_str(path) is .Some(cached) {
-                    return cached
-                }
-                let result: Option<str> = match zip.read_bytes(path) {
-                    .Some(img_bytes) => match image_extension(img_bytes.view_of()) {
-                        .Some(ext) => {
-                            let name = "${images.len() + 1}.$ext"
-                            images.push(ImageData { name: name.clone(), bytes: img_bytes })
-                            .Some("$image_dir$name")
-                        }
-                        .None => .None
+                    .None => {
+                        let v = Vec.with_capacity<u8>(img_slice.len)
+                        v.items.copy_from_slice(0u64, img_slice, 0u64, img_slice.len)
+                        images.push(ImageData { name: name.clone(), bytes: v })
                     }
-                    .None => .None
                 }
-                named.insert(path.clone(), result.clone())
-                result
+                img_count += 1
+                .Some("$image_dir$name")
             })
+            named.insert(path.clone(), result.clone())
+            result
+        })
+        if img_err is .Some(e) {
+            fail e.clone()
         }
     }
     let chapters = finish_walker(move walker)
     if chapters.is_empty() {
         fail EpubError { message: "it has no readable text" }
     }
-    Parsed { title: pkg.title, author: pkg.author, chapters, images }
+    (Parsed { title: pkg.title, author: pkg.author, chapters, images }, staged_names)
 }
 
 /// A web page's article, already cleaned to HTML, as chapters: one document and no contents
@@ -2213,13 +2736,14 @@ pub fn parse(bytes: [u8], image_dir: str) -> Parsed needs { std.sys.Random } fai
 /// address, and kept by its file name under the article's image folder.
 pub fn page(src: str, image_dir: str, fetch: |str| -> Option<Vec<u8>>) -> Parsed needs { std.sys.Random } fails { EpubError } {
     let doc_name = "page.html"
-    let parsed_docs = [ParsedDoc { path: doc_name.clone(), events: scan_events(src) }]
-    let refs = scan_references(parsed_docs)?
-    let empty_targets = new_smap<str>()?
+    let ref_scanner = RefScanner.new()?
+    ref_scanner.scan_doc(doc_name, src)
+    let refs = ref_scanner.finish()
+    let empty_targets = new_smap<std.SecureMap<str, str>>()?
     let notes = if refs.has_notes {
         let note_walker = Walker.new(true, Notes.empty()?)?
         note_walker.web = true
-        walk_doc(mut note_walker, refs, doc_name, parsed_docs[0].events.view_of(), empty_targets, false, |_u: str| -> Option<str> { .None })
+        walk_doc_str(mut note_walker, refs, doc_name, src, empty_targets, false, |_u: str| -> Option<str> { .None })
         let Walker { notes: collected, .. } = move note_walker
         finalize_notes(move collected, refs)
     } else {
@@ -2230,7 +2754,7 @@ pub fn page(src: str, image_dir: str, fetch: |str| -> Option<Vec<u8>>) -> Parsed
     let walker = Walker.new(false, move notes)?
     walker.web = true
     start_chapter(mut walker, .None)
-    walk_doc(mut walker, refs, doc_name, parsed_docs[0].events.view_of(), empty_targets, false, |url: str| -> Option<str> {
+    walk_doc_str(mut walker, refs, doc_name, src, empty_targets, false, |url: str| -> Option<str> {
         if named.get_cloned_str(url) is .Some(cached) {
             return cached
         }
@@ -2256,18 +2780,18 @@ pub fn page(src: str, image_dir: str, fetch: |str| -> Option<Vec<u8>>) -> Parsed
 /// image named like a cover, then the first image of a cover page.
 pub fn cover(bytes: [u8]) -> Option<Cover> needs { std.sys.Random } {
     let zip = try { EpubZip.open(bytes)? } catch { EpubError { .. } => return .None }
-    let .Some(container) = zip.read_text("META-INF/container.xml") else { return .None }
+    let .Some(container) = zip.read_text(bytes, "META-INF/container.xml") else { return .None }
     let .Some(opf_path) = first_attr(container, "rootfile", "full-path") else { return .None }
     if !is_safe_archive_path(opf_path) { return .None }
-    let .Some(opf) = zip.read_text(opf_path) else { return .None }
+    let .Some(opf) = zip.read_text(bytes, opf_path) else { return .None }
     let pkg = try { parse_package(opf, dir_of(opf_path))? } catch { EpubError { .. } => return .None }
     let image_path: Option<str> = match pkg.cover {
         .Some(p) => .Some(p)
         .None => match pkg.cover_page {
             .Some(pg) => {
-                let .Some(pg_src) = zip.read_text(pg) else { return .None }
+                let .Some(pg_src) = zip.read_text(bytes, pg) else { return .None }
                 let found: Option<str> = .None
-                for ev in scan_events(pg_src) {
+                for_each_event(pg_src, |ev: XmlEvent| -> bool {
                     match ev {
                         .Open { tag, attrs } | .Empty { tag, attrs } if tag == "img" || tag == "image" => {
                             let s = match get_attr(attrs.view_of(), "src") {
@@ -2276,12 +2800,13 @@ pub fn cover(bytes: [u8]) -> Option<Cover> needs { std.sys.Random } {
                             }
                             if s is .Some(v) {
                                 found = .Some(v)
-                                break
+                                return false
                             }
                         }
                         _ => {}
                     }
-                }
+                    true
+                })
                 match found {
                     .Some(img_href) => match resolve_safe(dir_of(pg), img_href) {
                         .Some((p, _)) => .Some(p)
@@ -2294,7 +2819,7 @@ pub fn cover(bytes: [u8]) -> Option<Cover> needs { std.sys.Random } {
         }
     }
     let .Some(ip) = image_path else { return .None }
-    let .Some(img_bytes) = zip.read_bytes(ip) else { return .None }
+    let .Some(img_bytes) = zip.read_bytes(bytes, ip) else { return .None }
     let .Some(ext) = image_extension(img_bytes.view_of()) else { return .None }
     .Some(Cover { bytes: img_bytes, extension: ext })
 }
