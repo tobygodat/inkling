@@ -13,6 +13,10 @@ pub fn route(root: native.Obj) -> str needs { native.Apple } {
 pub fn push_form(root: native.Obj, key: str, title: str) needs { native.Apple } {
     let db = store(root)
     if !native.phone() {
+        if key == "archive" || key == "highlights" {
+            mac_collection(root,key)
+            return
+        }
         native.put(db,"settings.route",native.string(key))
         redraw(root)
         return
@@ -186,9 +190,14 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
     let db = f.db
     if !native.phone() { return mac_profile(f) }
     let y = 10.0f64
-    if native.phone() {
-        native.set(native.get(top(f.root),c"navigationItem"),c"setRightBarButtonItem:",photo_editor(f))
-    }
+    let catalog = source_catalog(db)
+    let refreshable = 0u64
+    for c in catalog.connections { if c.kind.refreshable() { refreshable += 1 } }
+    let mode = native.text(node(db,"settings.reading.mode"))
+    let paper = if mode == "Light" || mode == "Dark" { "Auto" } else { mode.clone() }
+    let points = (value(db,"settings.reading.size")*190.0/21.0+0.5).to_u64()
+    let size = if points%10 == 0 { "${points/10}" } else { "${points/10}.${points%10}" }
+    native.set(native.get(top(f.root),c"navigationItem"),c"setRightBarButtonItem:",photo_editor(f))
     for i in 0u64..7 {
         if i == 6 && !signed_in(db) { break }
         if i == 5 && native.phone() { let _ = f.row("Tabs & haptics","slider.horizontal.3","","hub-edit-tabs",607,y); y += 52.0 }
@@ -196,13 +205,14 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
         let key = destination(i)
         let (title,_,icon) = shortcut(key)
         let count = native.get(node(db,"account.feeds"),c"count").bits()
+        let feeds = if count == 1 { "1 feed" } else { "$count feeds" }
         let detail = match i {
             1 => "${value(db,"profile.marks").to_u64()}",
             2 => "${native.get(node(db,"profile.archive"),c"count").bits()}",
-            3 => "Import",
-            4 => "${value(db,"settings.reading.size").to_i64()} pt",
+            3 => if value(db,"sources.busy") != 0.0 { "Updating…" } else if refreshable == 0 { "Import" } else { "$refreshable connected" },
+            4 => "$paper · $size pt",
             5 => native.text(node(db,"settings.provider")),
-            6 => if count == 1 { "1 feed" } else { "$count feeds" },
+            6 => if value(db,"account.connected") != 0.0 { "$feeds · Readwise" } else { feeds.clone() },
             _ => "",
         }
         let row = f.row(title,icon,detail,if i == 6 { "settings" } else { "profile-$key" },600+i,y)

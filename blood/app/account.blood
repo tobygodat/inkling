@@ -87,7 +87,10 @@ pub fn account_worker(move job: native.Obj) {
             defer fake.close()
             provide { DemoKeys(node(job,"account.keys")), sync.FakeTransport(fake), sync.TransportImageFetcher, importing.Article } { try perform(job) }
         } else { provide { sync.Net, sync.TransportImageFetcher, importing.Article } { try perform(job) } }
-        if result is .Err(e) { native.put(job,"account.error",native.string(problem(e))) }
+        if result is .Err(e) {
+            native.put(job,"account.error",native.string(problem(e)))
+            if e is .SignedOut { save(job,"account.expired",1.0) }
+        }
         let signed = if isolated() { provide { DemoKeys(node(job,"account.keys")) } { core.store.Secret.ServerSignIn.has() } }
             else { core.store.Secret.ServerSignIn.has() }
         save(job,"account.signed",if signed { 1.0 } else { 0.0 })
@@ -150,7 +153,8 @@ pub fn landed(move job: native.Obj) {
         let db = store(root)
         let op = native.text(node(job,"account.op"))
         save(db,"account.busy",0.0)
-        save(db,"account.signed",value(job,"account.signed"))
+        let expired = value(job,"account.expired") != 0.0
+        save(db,"account.signed",if expired { 0.0 } else { value(job,"account.signed") })
         if node(job,"account.delivery") != native.nil() {
             let handle = native.get(node(job,"account.delivery"),c"unsignedLongLongValue").bits()
             let d: Delivery = std.hot.box_into_inner(handle)
@@ -160,18 +164,25 @@ pub fn landed(move job: native.Obj) {
             reload(db)
         }
         let error = node(job,"account.error")
-        if op == "sync" || op == "in" || op == "out" {
-            save(db,"account.stopped",if error != native.nil() && (op == "sync" || signed_in(db)) { 1.0 } else { 0.0 })
+        if expired || op == "sync" || op == "in" || op == "out" {
+            save(db,"account.stopped",if expired || (error != native.nil() && (op == "sync" || signed_in(db))) { 1.0 } else { 0.0 })
         }
         if !signed_in(db) {
-            save(db,"account.connected",0.0)
+            for key in ["account.connected","account.token","account.copied","account.agents","account.due"] { save(db,key,0.0) }
+            text(node(db,"settings.readwise-token-field"),native.string(""))
             native.put(db,"account.feeds",native.make(c"NSArray"))
             native.put(db,"account.settled",native.make(c"NSArray"))
         }
         for key in ["account.feeds","account.connected"] {
             if node(job,key) != native.nil() { native.put(db,key,node(job,key)) }
         }
-        native.put(db,"account.problem",native.string(if op == "sync" { "" } else { native.text(error) }))
+        // A scheduled sync must not clear feedback from an explicit operation.
+        // Swift shows sync failure as a stopped notice and keeps feed errors local.
+        let feed = op == "feeds" || op == "follow" || op == "unfollow"
+        if op != "sync" {
+            native.put(db,if feed && !expired { "account.feedProblem" } else { "account.problem" },native.string(native.text(error)))
+        }
+        if !signed_in(db) { native.put(db,"account.feedProblem",native.string("")) }
         let queue = node(db,"account.queue")
         if !signed_in(db) {
             let _ = native.get(queue,c"removeAllObjects")
