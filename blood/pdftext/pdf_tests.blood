@@ -40,9 +40,9 @@ test "page numbers are recognised" {
 }
 
 test "glyphs and embedded Type 1 encoding" {
-    assert glyph("Euro") == 8364
+    assert glyph("Euro",false) == 8364
     let codes: Vec<u64> = [0,0,0]
-    type1("/Encoding 256 array dup 1 /Euro put dup 2 /alpha put readonly def",mut codes)
+    type1("/Encoding 256 array dup 1 /Euro put dup 2 /alpha put readonly def",mut codes,false)
     assert codes[1] == 8364 && codes[2] == 945
 }
 
@@ -59,32 +59,38 @@ test "CFF custom charset and supplemental encoding" {
         1,0,4,4, 0,1,1,1,2,65, 0,1,1,1,5,160,15,163,16, 0,0,
         0,0,34, 128,1,70,1,71,0,35
     ]
-    let map = std.SecureMap.with_key<u64,str>(std.crypto.SipKey.from_bytes([0u8;16]))
-    cff(bytes,mut map)?
-    assert (map.get_cloned(70) ?? "") == "A"
-    assert (map.get_cloned(71) ?? "") == "B"
+    let f = Font.new()
+    cff(bytes,mut f)?
+    f.unicode.seal()
+    assert (font_unicode(f,70) ?? "") == "A"
+    assert (font_unicode(f,71) ?? "") == "B"
 }
 
-// Construct a single-page file in memory. Use real xref offsets so these
-// regressions do not depend on Quartz repairing a malformed fixture.
-fn built_pdf(fonts: str,ops: str) -> str {
+// Construct files in memory. Use real xref offsets so these regressions do not
+// depend on Quartz repairing a malformed fixture.
+fn assembled(objects: [str]) -> str {
     let pdf = "%PDF-1.4\n"
-    let xref = "xref\n0 5\n0000000000 65535 f \n"
-    let objects = [
-        "<</Type/Catalog/Pages 2 0 R>>",
-        "<</Type/Pages/Kids[3 0 R]/Count 1>>",
-        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<<$fonts>>>>/Contents 4 0 R>>",
-        "<</Length ${ops.len()}>>\nstream\n$ops\nendstream"
-    ]
-    for i in 0..4 {
+    let xref = "xref\n0 ${objects.len()+1}\n0000000000 65535 f \n"
+    for i in 0..objects.len() {
         let offset = "${pdf.len()}"
         for _ in offset.len()..10 { xref.push("0") }
         xref.push("$offset 00000 n \n")
         pdf.push("${i+1} 0 obj\n${objects[i]}\nendobj\n")
     }
     let start = pdf.len()
-    pdf.push("${xref}trailer\n<</Root 1 0 R/Size 5>>\nstartxref\n$start\n%%EOF\n")
+    pdf.push("${xref}trailer\n<</Root 1 0 R/Size ${objects.len()+1}>>\nstartxref\n$start\n%%EOF\n")
     pdf
+}
+fn stream_object(dict: str,data: str) -> str { "<<$dict/Length ${data.len()}>>\nstream\n$data\nendstream" }
+fn page_object(more: str) -> str { "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]$more>>" }
+
+fn built_pdf(fonts: str,ops: str) -> str {
+    assembled([
+        "<</Type/Catalog/Pages 2 0 R>>",
+        "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        page_object("/Resources<</Font<<$fonts>>>>/Contents 4 0 R"),
+        stream_object("",ops)
+    ])
 }
 
 priv const LATIN: str = "/L<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"
@@ -115,55 +121,208 @@ test "CID singleton range advances like its equivalent width array" {
     }
 }
 
-test "compact bfrange and cid_map handle full 16-bit ranges without expanding into maps" {
-    let key = std.crypto.SipKey.from_bytes([0u8;16])
-    let f = Font {
-        horizontal: "",vertical: "",legacy: "",spaces: [],
-        cids: std.SecureMap.with_key<u64,(u64,u64)>(key),cid_ranges: [],cid_seq: 0,
-        composite: true,encoding: "Identity-H",codes: [],
-        unicode: std.SecureMap.with_key<u64,(u64,str)>(key),bf_ranges: [],bf_seq: 0,
-        widths: std.SecureMap.with_key<u64,(u64,f64)>(key),width_ranges: [],width_seq: 0,
-        fallback: 1000.0
-    }
-    let budget = 65536u64
-    let cm = "1 beginbfrange <0000> <ffff> <0000> endbfrange 1 beginbfchar <0041> <005A> endbfchar"
-    cmap(std.bytes.of_str(cm).view_of(),mut f,mut budget)?
-    assert f.bf_ranges.len() == 1
-    assert f.unicode.len() == 1
+test "bfrange and cid_map handle full 16-bit ranges without expanding them" {
+    let f = Font.new()
+    cmap("1 beginbfrange <0000> <ffff> <0000> endbfrange 1 beginbfchar <0041> <005A> endbfchar",mut f)
+    f.unicode.seal()
+    assert f.unicode.entries.len() == 2
     assert (font_unicode(f,0x0041) ?? "") == "Z"
     assert (font_unicode(f,0x0042) ?? "") == "B"
-    let cid_src = "1 begincidrange <0000> <ffff> 0 endcidrange"
-    cid_map(std.bytes.of_str(cid_src).view_of(),mut f,mut budget)?
-    assert f.cid_ranges.len() == 1
-    assert f.cids.len() == 0
+    cid_map("1 begincidrange <0000> <ffff> 0 endcidrange",mut f)
+    f.cids.seal()
+    assert f.cids.entries.len() == 1
     assert (font_cid(f,0x1234) ?? 0) == 0x1234
 }
 
-test "branching self-referential Form XObject fails cleanly instead of exploding" {
+test "the last of the overlapping entries wins" {
+    let seed = 2616u64
+    for size in [0u64,1,2,5,40,300] {
+        let t = Table.new()
+        for i in 0..size {
+            seed = (seed*48271)%2147483647
+            let first = seed%500
+            t.add(first,first+seed/500%(if i%3 == 0 { 200u64 } else { 3 }),i)
+        }
+        t.seal()
+        for n in 0..720 {
+            let want = size
+            for e in t.entries { if n >= e.first && n <= e.last { want = e.value } }
+            let got = if t.get(n) is .Some(e) { e.value } else { size }
+            assert got == want
+        }
+    }
+}
+
+test "branching self-referential Form XObject ends at once" {
     provide { CG } {
-        let pdf = "%PDF-1.4\n"
-        let xref = "xref\n0 6\n0000000000 65535 f \n"
-        let form_ops = "/Fm1 Do /Fm1 Do /Fm1 Do /Fm1 Do"
-        let page_ops = "/Fm1 Do"
+        let form = "/Subtype/Form/BBox[0 0 100 100]/Resources<</XObject<</Fm1 4 0 R>>>>"
         let objects = [
             "<</Type/Catalog/Pages 2 0 R>>",
             "<</Type/Pages/Kids[3 0 R]/Count 1>>",
-            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</XObject<</Fm1 4 0 R>>>>/Contents 5 0 R>>",
-            "<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Resources<</XObject<</Fm1 4 0 R>>>>/Length ${form_ops.len()}>>\nstream\n$form_ops\nendstream",
-            "<</Length ${page_ops.len()}>>\nstream\n$page_ops\nendstream"
+            page_object("/Resources<</XObject<</Fm1 4 0 R>>$LATIN_ONLY>>/Contents 5 0 R"),
+            stream_object(form,"/Fm1 Do /Fm1 Do /Fm1 Do /Fm1 Do"),
+            stream_object("","/Fm1 Do $PREFIX ET")
         ]
-        for i in 0..5 {
-            let offset = "${pdf.len()}"
-            for _ in offset.len()..10 { xref.push("0") }
-            xref.push("$offset 00000 n \n")
-            pdf.push("${i+1} 0 obj\n${objects[i]}\nendobj\n")
+        assert all_text(assembled(objects)) == "This paragraph has enough printed letters for import."
+    }
+}
+
+priv const LATIN_ONLY: str = "/Font<</L<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>"
+
+fn all_text(pdf: [u8]) -> str needs { CG } {
+    let p = try { parse(pdf)? } catch { PdfError.NoText => return "NoText", PdfError.Unreadable => return "Unreadable" }
+    let all: Vec<str> = []
+    for s in p.sections { for t in s.paragraphs { all.push(t.clone()) } }
+    std.text.join(all," ")
+}
+test "thousands of form draws on one page keep its text" {
+    provide { CG } {
+        let ops = PREFIX.clone()
+        for _ in 0..5000 { ops.push("/Fm1 Do ") }
+        ops.push("(After.) Tj ET")
+        let objects = [
+            "<</Type/Catalog/Pages 2 0 R>>",
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            page_object("/Resources<</XObject<</Fm1 4 0 R>>$LATIN_ONLY>>/Contents 5 0 R"),
+            stream_object("/Subtype/Form/BBox[0 0 9 9]","0 0 m 5 5 l S"),
+            stream_object("",ops)
+        ]
+        assert all_text(assembled(objects)) == "This paragraph has enough printed letters for import. After."
+    }
+}
+
+test "forms nested twenty deep are read" {
+    provide { CG } {
+        let objects: Vec<str> = [
+            "<</Type/Catalog/Pages 2 0 R>>",
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            page_object("/Resources<</XObject<</F 5 0 R>>$LATIN_ONLY>>/Contents 4 0 R"),
+            stream_object("","/F Do")
+        ]
+        for i in 0..20 {
+            let next = if i < 19 { "/F Do" } else { "$PREFIX ET" }
+            objects.push(stream_object("/Subtype/Form/BBox[0 0 9 9]/Resources<</XObject<</F ${i+6} 0 R>>$LATIN_ONLY>>",next))
         }
-        let start = pdf.len()
-        pdf.push("${xref}trailer\n<</Root 1 0 R/Size 6>>\nstartxref\n$start\n%%EOF\n")
-        let failed = try { let _ = parse(pdf)?; false } catch {
-            PdfError.Unreadable => true,
-            PdfError.NoText => false
+        assert all_text(assembled(objects)) == "This paragraph has enough printed letters for import."
+    }
+}
+
+test "Type 3 glyph names like a34 are not Dingbats" {
+    provide { CG } {
+        let font = "/S<</Type/Font/Subtype/Type3/FontBBox[0 0 1 1]/FontMatrix[1 0 0 1 0 0]/CharProcs<<>>/Encoding<</Differences[65/a34/a35/alpha]>>/FirstChar 65/LastChar 67/Widths[500 500 500]>>"
+        let dingbats = "/Z<</Type/Font/Subtype/Type1/BaseFont/ZapfDingbats/Encoding<</Differences[65/a1]>>>>"
+        assert all_text(built_pdf("$LATIN $font $dingbats","$PREFIX /S 10 Tf (ABC) Tj /Z 10 Tf (A) Tj ET")) == "This paragraph has enough printed letters for import. ABα✁"
+    }
+}
+
+test "an odd token costs itself and not the book" {
+    provide { CG } {
+        let deep = ""
+        for _ in 0..300 { deep.push("q ") }
+        for _ in 0..300 { deep.push("Q ") }
+        let long = "["
+        for _ in 0..70000 { long.push("0 ") }
+        long.push("(After.)] TJ")
+        for odd in [
+            "--12.5 Tc 0 Tc (After.) Tj","0.5.1 g (After.) Tj","0.00-35 Tw 0 Tw (After.) Tj","1.2e-5 0 Td (After.) Tj","- 0 Td (After.) Tj",
+            ") (After.) Tj","> (After.) Tj","[(Af) ) (ter.)] TJ","[(Af) null (ter.)] TJ","(After.) Tj (cut off","(After.) Tj <41","<4166zz7465722e> Tj",
+            "/#zz gs (After.) Tj","$deep (After.) Tj",long,"BI /W 8 /H 2 /BPC 8 /CS /G ID abc EI )>>(1.2.3 EI (After.) Tj",
+            "BI /W 8 /H 2 /BPC 8 /CS /G /F /RL ID abc EI \u{e9}\u{e9})>(1.2.3 EI (After.) Tj"
+        ] {
+            let text = all_text(built_pdf(LATIN,"$PREFIX $odd ET"))
+            assert "${odd[0..std.num.min(odd.len(),24)]}: $text" == "${odd[0..std.num.min(odd.len(),24)]}: This paragraph has enough printed letters for import. After."
         }
-        assert failed
+    }
+}
+
+test "an odd font entry costs itself and not the book" {
+    provide { CG } {
+        let long = "<"
+        for _ in 0..200 { long.push("0078") }
+        long.push(">")
+        let xs = ""
+        for _ in 0..200 { xs.push("x") }
+        for (entries,want) in [
+            ("2 beginbfrange <0009> <0003> <0061> <0005> <0006> <0041> endbfrange","AB"),
+            ("2 beginbfrange <0009> <0003> [<0005> <0061>] <0005> <0006> <0041> endbfrange","AB"),
+            ("2 beginbfchar <0005> <0041> <00zz> <0061> <0006> <0042> endbfchar","AB"),
+            ("/Registry (Adobe def 2 beginbfchar <0005> <0041> <0006> <0042> endbfchar","AB"),
+            ("2 beginbfchar <0005> $long <0006> <0042> endbfchar","${xs}B")
+        ] {
+            for widths in ["5 [500 500]","70000 [500] 80000 90000 500 5 [500 500]","5 6 500 9 3 200","null 5 [500 500]"] {
+                let objects = [
+                    "<</Type/Catalog/Pages 2 0 R>>",
+                    "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+                    page_object("/Resources<</Font<<$LATIN /C<</Type/Font/Subtype/Type0/BaseFont/E/Encoding/Identity-H/ToUnicode 5 0 R/DescendantFonts[<</Type/Font/Subtype/CIDFontType0/DW 0/W[$widths]>>]>>>>>>/Contents 4 0 R"),
+                    stream_object("","$PREFIX /C 10 Tf <00050006> Tj 0 -20 Td /L 10 Tf (After ) Tj /C 10 Tf <0005000600> Tj 10 0 Td /L 10 Tf (.) Tj ET"),
+                    stream_object("",entries)
+                ]
+                assert all_text(assembled(objects)) == "This paragraph has enough printed letters for import. $want After $want."
+            }
+        }
+    }
+}
+
+test "a damaged page costs itself and not the book" {
+    provide { CG } {
+        let resources = "/Resources<<$LATIN_ONLY>>"
+        let objects = [
+            "<</Type/Catalog/Pages 2 0 R>>",
+            "<</Type/Pages/Kids[3 0 R 4 0 R 5 0 R]/Count 3>>",
+            page_object("$resources/Contents 6 0 R"),
+            page_object("$resources/Contents[null 7 0 R null]"),
+            page_object("$resources/Contents 8 0 R"),
+            stream_object("/Filter/FlateDecode","this was never compressed"),
+            stream_object("","$PREFIX $PREFIX $PREFIX ET"),
+            stream_object("/Filter[/ASCIIHexDecode/FlateDecode/FlateDecode]",BOMB)
+        ]
+        let p = parse(assembled(objects))?
+        assert p.sections.len() == 1 && p.sections[0].paragraphs.len() == 1
+        assert p.sections[0].paragraphs[0].ends_with("This paragraph has enough printed letters for import.")
+        assert all_text(assembled([
+            "<</Type/Catalog/Pages 2 0 R>>",
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            page_object("$resources/Contents 4 0 R"),
+            stream_object("/Filter/FlateDecode","this was never compressed")
+        ])) == "NoText"
+    }
+}
+
+// 200 MB of spaces, deflated twice.
+priv const BOMB: str = "78daeddc2d4e03611486d12114838022080233b6065dd3f023d02480265d00b2491d43082b202834820560703876c08f620128425090a11d76f1bde7a8abafbcb979a66f1f8fe7d54c535fff0e36ee962b000000a070cdebc5e2c27ca8dbe7fd8363000000a074e3d5955e7714f839d9dcb50e00000028dee568d8ef3e043ecf4e7bd601000000c55bff7edfe96e014fedfdda917d00000040f15e0403000000208a600000000064110c000000802c820100000010463000000000b208060000004016c100000000c8221800000000610403000000208b600000000064110c000000802c820100000010463000000000b208060000004016c100000000c8221800000000610403000000208b600000000064110c000000802c820100000010463000000000b208060000004016c100000000c8221800000000610403000000208b600000000064110c000000802c820100000010463000000000b208060000004016c100000000c8221800000000610403000000208b600000000064110c000000802c820100000010463000000000b208060000004016c100000000c8221800000000610403000000208b600000000064b91d0debf96340ffab9d6cef2d5500fc6baeaa87ad9bc33f296414b6>"
+
+test "a document with thousands of fonts is read" {
+    provide { CG } {
+        let fonts = LATIN.clone()
+        let ops = PREFIX.clone()
+        for i in 0..9000 {
+            fonts.push("/F$i<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>")
+            ops.push("/F$i 10 Tf (x) Tj ")
+        }
+        ops.push("/L 10 Tf ( After.) Tj ET")
+        let text = all_text(built_pdf(fonts,ops))
+        assert text.len() == 53+1+9000+7
+        assert text.starts_with("This paragraph has enough printed letters for import. xxx") && text.ends_with("xxx After.")
+    }
+}
+
+test "an outline of twenty thousand items keeps its chapters" {
+    provide { CG } {
+        let kids = ""
+        let objects: Vec<str> = ["<</Type/Catalog/Pages 2 0 R/Outlines<</First 15 0 R>>>>",""]
+        let names = ["Apple","Birch","Cedar","Damson","Elder","Fig"]
+        for i in 0..6 {
+            kids.push("${i*2+3} 0 R ")
+            objects.push(page_object("/Resources<<$LATIN_ONLY>>/Contents ${i*2+4} 0 R"))
+            objects.push(stream_object("","BT /L 10 Tf 50 700 Td (${names[i]} has enough printed letters for it to be imported.) Tj ET"))
+        }
+        objects[1] = "<</Type/Pages/Kids[$kids]/Count 6>>"
+        for i in 0..20000 {
+            let next = if i < 19999 { "/Next ${i+16} 0 R" } else { "" }
+            objects.push("<</Title(Item $i)/Dest[${i*6/20000*2+3} 0 R/Fit]$next>>")
+        }
+        let p = parse(assembled(objects))?
+        assert p.sections.len() == 6
+        assert (p.sections[1].title ?? "") == "Item 3334"
     }
 }

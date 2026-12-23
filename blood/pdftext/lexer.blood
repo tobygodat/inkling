@@ -35,10 +35,11 @@ priv fn is_pdf_regular(b: u8) -> bool {
 pub struct Lexer {
     priv pos: u64,
     priv end: u64,
+    priv torn: u64,
 }
 
 pub fn Lexer.new(start: u64, end: u64) -> Lexer {
-    Lexer { pos: start, end }
+    Lexer { pos: start, end, torn: 0 }
 }
 
 @derive(Copy, Eq, Show)
@@ -61,8 +62,6 @@ priv struct Token {
     pub kind: TokKind,
     pub start: u64,
     pub end: u64,
-    pub tok_start: u64,
-    pub tok_end: u64,
 }
 
 @inline(always)
@@ -94,55 +93,47 @@ priv fn skip_ws_at(src: [u8], p0: u64, lim: u64) -> u64 {
     p
 }
 
+/// Reads the next token. A stray `)`, `>` or `(` without its end is skipped, so this never fails.
+@overflow(wrap)
+priv fn token(src: [u8], mut lex: Lexer) -> Token {
+    let lim = std.num.min<u64>(lex.end, src.len())
+    let p = lex.pos
+    while true {
+        p = skip_ws_at(src, p, lim)
+        if p >= lim { break }
+        let b = src[p]
+        if b == '/' { return lex_name(src, p, lim, mut lex) }
+        if (b - 48u8) < 10u8 || b == '-' || b == '+' || b == '.' { return lex_number(src, p, lim, mut lex) }
+        if b == '[' { return lex_mark(.LBracket, p, 1u64, mut lex) }
+        if b == ']' { return lex_mark(.RBracket, p, 1u64, mut lex) }
+        if b == '<' {
+            if p + 1u64 < lim && src[p + 1u64] == '<' { return lex_mark(.LDict, p, 2u64, mut lex) }
+            return lex_hex_str(src, p, lim, mut lex)
+        }
+        if b == '>' && p + 1u64 < lim && src[p + 1u64] == '>' { return lex_mark(.RDict, p, 2u64, mut lex) }
+        if b == '(' {
+            if lex_lit_str(src, p, lim, mut lex) is .Some(t) { return t }
+            // Each such search runs to the end, so give up on a stream full of them.
+            if lex.torn == MAX_TORN { p = lim; break }
+            lex.torn += 1u64
+        }
+        if b == '>' || b == ')' || b == '(' { p += 1u64; continue }
+        if b == '{' || b == '}' { return lex_mark(.Kw, p, 1u64, mut lex) }
+        let start = p
+        p += 1u64
+        while p < lim && CHAR_CLASS[src[p].to_u64()] == 0u8 { p += 1u64 }
+        lex.pos = p
+        return Token { kind: .Kw, start, end: p }
+    }
+    lex.pos = p
+    Token { kind: .Eof, start: p, end: p }
+}
+
 @inline(always)
 @overflow(wrap)
-priv fn skip_ws_comments(src: [u8], mut lex: Lexer) {
-    let lim = std.num.min<u64>(lex.end, src.len())
-    lex.pos = skip_ws_at(src, lex.pos, lim)
-}
-
-priv fn peek_token(src: [u8], lex: Lexer) -> Token fails { Error } {
-    let copy = lex
-    next_token(src, mut copy)?
-}
-
-@overflow(wrap)
-priv fn next_token(src: [u8], mut lex: Lexer) -> Token fails { Error } {
-    let lim = std.num.min<u64>(lex.end, src.len())
-    let p = skip_ws_at(src, lex.pos, lim)
-    if p >= lim {
-        lex.pos = p
-        return Token { kind: .Eof, start: p, end: p, tok_start: p, tok_end: p }
-    }
-    errdefer lex.pos = p
-    let b = src[p]
-    if b == '/' { return lex_name(src, p, lim, mut lex) }
-    if (b - 48u8) < 10u8 { return lex_number(src, p, lim, mut lex)? }
-    if b == '[' { lex.pos = p + 1u64; return Token { kind: .LBracket, start: p, end: p + 1u64, tok_start: p, tok_end: p + 1u64 } }
-    if b == ']' { lex.pos = p + 1u64; return Token { kind: .RBracket, start: p, end: p + 1u64, tok_start: p, tok_end: p + 1u64 } }
-    if b == '<' {
-        if p + 1u64 < lim && src[p + 1u64] == '<' {
-            lex.pos = p + 2u64
-            return Token { kind: .LDict, start: p, end: p + 2u64, tok_start: p, tok_end: p + 2u64 }
-        }
-        return lex_hex_str(src, p, lim, mut lex)?
-    }
-    if b == '>' {
-        if p + 1u64 < lim && src[p + 1u64] == '>' {
-            lex.pos = p + 2u64
-            return Token { kind: .RDict, start: p, end: p + 2u64, tok_start: p, tok_end: p + 2u64 }
-        }
-        fail .Syntax { at: p, msg: "unexpected '>'" }
-    }
-    if b == '(' { return lex_lit_str(src, p, lim, mut lex)? }
-    if b == '-' || b == '+' || b == '.' { return lex_number(src, p, lim, mut lex)? }
-    if b == ')' { fail .Syntax { at: p, msg: "unexpected ')'" } }
-    if b == '{' || b == '}' { lex.pos = p + 1u64; return Token { kind: .Kw, start: p, end: p + 1u64, tok_start: p, tok_end: p + 1u64 } }
-    let start = p
-    p += 1u64
-    while p < lim && CHAR_CLASS[src[p].to_u64()] == 0u8 { p += 1u64 }
-    lex.pos = p
-    Token { kind: .Kw, start, end: p, tok_start: start, tok_end: p }
+priv fn lex_mark(kind: TokKind, start: u64, len: u64, mut lex: Lexer) -> Token {
+    lex.pos = start + len
+    Token { kind, start, end: start + len }
 }
 
 @inline(always)
@@ -157,7 +148,7 @@ priv fn lex_name(src: [u8], start: u64, lim: u64, mut lex: Lexer) -> Token {
         p += 1u64
     }
     lex.pos = p
-    Token { kind: .Name { has_hash }, start: start + 1u64, end: p, tok_start: start, tok_end: p }
+    Token { kind: .Name { has_hash }, start: start + 1u64, end: p }
 }
 
 /// Scans from `p0` to the first `\`, `(`, `)`, `\r`, or `lim` with fused SIMD bitmasks.
@@ -185,10 +176,10 @@ priv fn find_lit_stop(src: [u8], p0: u64, lim: u64) -> u64 {
     lim
 }
 
-/// Finishes lexing a literal string starting at `start` given its first stop byte at `first`.
+@inline(always)
 @overflow(wrap)
-priv fn lex_lit_str_from(src: [u8], start: u64, first: u64, lim: u64, mut lex: Lexer) -> Token fails { Error } {
-    let p = first
+priv fn lex_lit_str(src: [u8], start: u64, lim: u64, mut lex: Lexer) -> Option<Token> {
+    let p = find_lit_stop(src, start + 1u64, lim)
     let depth: u64 = 1u64
     let needs_decode = false
     while p < lim {
@@ -197,76 +188,54 @@ priv fn lex_lit_str_from(src: [u8], start: u64, first: u64, lim: u64, mut lex: L
             depth -= 1u64
             if depth == 0u64 {
                 lex.pos = p + 1u64
-                return Token { kind: .LitStr { needs_decode }, start: start + 1u64, end: p, tok_start: start, tok_end: p + 1u64 }
+                return .Some(Token { kind: .LitStr { needs_decode }, start: start + 1u64, end: p })
             }
-            p += 1u64
-        } else if b == '\\' {
-            needs_decode = true; p += 1u64
-            if p >= lim { fail .UnexpectedEof { at: p } }
-            p += 1u64
-        } else if b == '(' {
+        } else if b == '\\' { needs_decode = true; p += 1u64 }
+        else if b == '(' {
             depth += 1u64
-            if depth > MAX_PAREN_DEPTH { fail .DepthLimitExceeded }
-            p += 1u64
-        } else { needs_decode = true; p += 1u64 }
-        p = find_lit_stop(src, p, lim)
+            if depth > MAX_PAREN_DEPTH { return .None }
+        } else { needs_decode = true }
+        p += 1u64
+        if p < lim { p = find_lit_stop(src, p, lim) }
     }
-    fail .UnexpectedEof { at: lim }
+    .None
 }
 
-@inline(always)
+/// A hex string whose `>` is missing ends at the next delimiter.
 @overflow(wrap)
-priv fn lex_lit_str(src: [u8], start: u64, lim: u64, mut lex: Lexer) -> Token fails { Error } {
-    let first = find_lit_stop(src, start + 1u64, lim)
-    if first < lim && src[first] == ')' {
-        lex.pos = first + 1u64
-        return Token { kind: .LitStr { needs_decode: false }, start: start + 1u64, end: first, tok_start: start, tok_end: first + 1u64 }
-    }
-    lex_lit_str_from(src, start, first, lim, mut lex)?
+priv fn lex_hex_str(src: [u8], start: u64, lim: u64, mut lex: Lexer) -> Token {
+    let p = start + 1u64
+    while p < lim && CHAR_CLASS[src[p].to_u64()] != 2u8 { p += 1u64 }
+    lex.pos = if p < lim && src[p] == '>' { p + 1u64 } else { p }
+    Token { kind: .HexStr, start: start + 1u64, end: p }
 }
 
-@overflow(wrap)
-priv fn lex_hex_str(src: [u8], start: u64, lim: u64, mut lex: Lexer) -> Token fails { Error } {
-    let close = std.bytes.find_byte(src, start + 1u64, lim, '>')
-    if close >= lim { fail .UnexpectedEof { at: lim } }
-    lex.pos = close + 1u64
-    Token { kind: .HexStr, start: start + 1u64, end: close, tok_start: start, tok_end: close + 1u64 }
-}
-
+/// Keeps the longest number at the start of a run such as `0.5.1` or `0.00-35` and drops the rest.
+/// Repeated signs count once, and an exponent is read although PDF has none.
 @cold
-priv fn lex_number_slow(src: [u8], start: u64, lim: u64, mut lex: Lexer) -> Token fails { Error } {
+@overflow(wrap)
+priv fn lex_number_slow(src: [u8], start: u64, lim: u64, mut lex: Lexer) -> Token {
     let p = start
-    let neg = src[p] == '-'
-    if neg || src[p] == '+' { p += 1u64 }
-    let has_dot = false; let digits: u64 = 0u64; let acc: u64 = 0u64; let overflow = false
-    while p < lim {
-        let b = src[p]
-        if b >= '0' && b <= '9' {
-            digits += 1u64
-            if !has_dot && !overflow {
-                let d = (b - '0').to_u64()
-                if acc > 922_337_203_685_477_580u64 || (acc == 922_337_203_685_477_580u64 && d > 8u64) { overflow = true }
-                else { acc = acc * 10u64 + d }
-            }
-            p += 1u64
-        } else if b == '.' && !has_dot { has_dot = true; p += 1u64 }
-        else if CHAR_CLASS[b.to_u64()] != 0u8 { break }
-        else { fail .Syntax { at: p, msg: "malformed number token" } }
+    while p < lim && (src[p] == '-' || src[p] == '+') { p += 1u64 }
+    while p < lim && (src[p] - 48u8) < 10u8 { p += 1u64 }
+    if p < lim && src[p] == '.' {
+        p += 1u64
+        while p < lim && (src[p] - 48u8) < 10u8 { p += 1u64 }
     }
-    if digits == 0u64 { fail .Syntax { at: start, msg: "number has no digits" } }
+    if p < lim && (src[p] | 32u8) == 'e' {
+        let e = p + 1u64
+        if e < lim && (src[e] == '-' || src[e] == '+') { e += 1u64 }
+        while e < lim && (src[e] - 48u8) < 10u8 { e += 1u64; p = e }
+    }
+    let end = p
+    while p < lim && ((src[p] - 48u8) < 10u8 || src[p] == '-' || src[p] == '+' || src[p] == '.') { p += 1u64 }
     lex.pos = p
-    if has_dot || overflow || (!neg && acc > 9_223_372_036_854_775_807u64) {
-        return Token { kind: .Real, start, end: p, tok_start: start, tok_end: p }
-    }
-    let val: i64 = if neg {
-        if acc == 9_223_372_036_854_775_808u64 { -9_223_372_036_854_775_807i64 - 1i64 } else { 0i64 - acc.to_i64() }
-    } else { acc.to_i64() }
-    Token { kind: .Int(val), start, end: p, tok_start: start, tok_end: p }
+    Token { kind: .Real, start, end }
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn lex_number(src: [u8], start: u64, lim: u64, mut lex: Lexer) -> Token fails { Error } {
+priv fn lex_number(src: [u8], start: u64, lim: u64, mut lex: Lexer) -> Token {
     let p = start
     let neg = src[p] == '-'
     if neg || src[p] == '+' { p += 1u64 }
@@ -281,17 +250,17 @@ priv fn lex_number(src: [u8], start: u64, lim: u64, mut lex: Lexer) -> Token fai
     if p > dstart && (p == lim || CHAR_CLASS[src[p].to_u64()] != 0u8) {
         lex.pos = p
         let val: i64 = if neg { 0i64 - acc.to_i64() } else { acc.to_i64() }
-        return Token { kind: .Int(val), start, end: p, tok_start: start, tok_end: p }
+        return Token { kind: .Int(val), start, end: p }
     }
     if p < lim && src[p] == '.' {
         let f0 = p + 1u64; p = f0
         while p < lim && (src[p] - 48u8) < 10u8 { p += 1u64 }
         if (p > f0 || f0 - 1u64 > dstart) && (p == lim || CHAR_CLASS[src[p].to_u64()] != 0u8) {
             lex.pos = p
-            return Token { kind: .Real, start, end: p, tok_start: start, tok_end: p }
+            return Token { kind: .Real, start, end: p }
         }
     }
-    lex_number_slow(src, start, lim, mut lex)?
+    lex_number_slow(src, start, lim, mut lex)
 }
 
 @overflow(wrap)
@@ -484,17 +453,12 @@ priv fn decode_hex_into_bounded(src: [u8], start: u64, end: u64, mut out: std.by
 priv fn decode_hex_str_into(src: [u8], start: u64, end: u64, mut out: std.bytes.Bytes) fails { Error } {
     decode_hex_into_bounded(src, start, end, mut out, 0xFFFF_FFFF_FFFF_FFFFu64, false)?
 }
-/// Fast ASCII decimal float parser for PDF `Td`/`TD`/`Tm` coordinates (no exponent in PDF reals).
+/// Fast ASCII decimal float parser for PDF `Td`/`TD`/`Tm` coordinates (and the exponents some writers add).
 priv fn parse_pdf_real(src: [u8], start: u64, end: u64) -> f64 {
     if start >= end || end > src.len() { return 0.0 }
     let p = start
-    let neg = false
-    if src[p] == '-' {
-        neg = true
-        p += 1
-    } else if src[p] == '+' {
-        p += 1
-    }
+    let neg = src[p] == '-'
+    while p < end && (src[p] == '-' || src[p] == '+') { p += 1 }
     let val: f64 = 0.0
     while p < end && src[p] >= '0' && src[p] <= '9' {
         val = val * 10.0 + (src[p] - '0').to_f64()
@@ -509,8 +473,17 @@ priv fn parse_pdf_real(src: [u8], start: u64, end: u64) -> f64 {
             p += 1
         }
     }
+    if p < end && (src[p] == 'e' || src[p] == 'E') {
+        p += 1
+        let step: f64 = if p < end && src[p] == '-' { 0.1 } else { 10.0 }
+        if p < end && (src[p] == '-' || src[p] == '+') { p += 1 }
+        let power = 0u64
+        while p < end && power < 100 { power = power*10+(src[p] - '0').to_u64(); p += 1 }
+        for _ in 0..power { val = val * step }
+    }
     if neg { 0.0 - val } else { val }
 }
 
 priv const MAX_PAREN_DEPTH: u64 = 256
-priv enum Error { Syntax { at: u64, msg: str }, DepthLimitExceeded, UnexpectedEof { at: u64 }, LimitExceeded { what: str } }
+priv const MAX_TORN: u64 = 8
+priv enum Error { Syntax { at: u64, msg: str }, UnexpectedEof { at: u64 }, LimitExceeded { what: str } }
