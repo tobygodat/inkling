@@ -341,10 +341,11 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     let width = if sheet { l.width-16.0 } else if phone { l.width } else { std.f64.min(620.0,l.width-left-32.0) }
     let w = width-32.0
     let bottom = if sheet { std.f64.min(l.height-8.0,l.foot+90.0) } else if phone { l.foot+60.0 } else { l.height-14.0 }
-    if !phone || !composing(field) { style(field,"Inter-Regular",if phone { 17.0 } else { 16.0 },p.ink) }
-    let depth = ask_height(field,width,blank || adding)
+    if !phone || !composing(field) { style(field,"Inter-Regular",if phone { l.size } else { 16.0 },p.ink) }
+    let depth = std.f64.max(if phone && !adding { l.size*1.2+20.0 } else { 44.0 },ask_height(field,width,blank || adding))
     let bar = if adding { if picker { if sheet { 92.0 } else { 60.0 } } else if sheet { 210.0 } else { 116.0 } } else if phone { 68.0+depth } else { 92.0+depth }
-    let shortcuts = if phone { 52.0 } else { 86.0 }
+    let plan = if phone && suggestions { phone_shortcuts(db,p,w,writing,selection,recap) } else { ShortcutLayout { keys: [], widths: [], stack: false, height: 44.0, fill: 32.0 } }
+    let shortcuts = if !phone { 86.0 } else if plan.stack { (plan.height+4.0)*plan.keys.len().to_f64()+4.0 } else { plan.height+8.0 }
     let extra = (if attached { 48.0 } else { 0.0 }) + (if suggestions { shortcuts } else { 0.0 }) + (if problem != native.nil() && !adding { 48.0 } else { 0.0 })
     let limit = std.f64.max(44.0,std.f64.min(390.0,bottom-l.top-bar-extra-16.0))
     let rows = if mode == 1.0 { 0.0 } else { transcript(root,p,w,limit,picker) }
@@ -391,30 +392,22 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     }
     for i in 0u64..6 {
         let b = node(db,"ask.s$i")
-        let show = suggestions && (if writing { i < 3 } else { if recap { i == 4 || i == 5 } else { i == 3 || i == 4 } })
+        let show = suggestions && (if phone { plan.keys.contains(i) } else if writing { i < 3 } else { i == 3 || i == 4 })
         hidden(b,!show)
-        if show {
-            let cell = w/(if writing { 3.0 } else { 2.0 })
-            tint(b,p,true)
-            if i == 3 { caption(b,if selection { "Explain selection" } else { "Explain passage" },p.ink) }
-            if i == 4 { caption(b,if selection { "Summarize" } else if value(db,"tab") == 0.0 { "Summarize article" } else { "Summarize chapter" },p.ink) }
-            let symbol = ["checkmark.circle","character.book.closed","text.append","lightbulb","text.alignleft","clock.arrow.circlepath"][i].clone()
-            if phone {
-                let asset = native.send(native.Apple.cls(c"UIImage"),c"systemImageNamed:",native.string(symbol))
-                let _ = native.msg_two(b,native.Apple.sel(c"setImage:forState:"),asset,native.nil())
-                native.set(b,c"setTintColor:",native.color(p.ink))
-                native.set(native.get(b,c"titleLabel"),c"setFont:",measured_font("Inter-Medium",13.0))
-                native.set(native.get(b,c"titleLabel"),c"setAdjustsFontSizeToFitWidth:",native.num(1))
-                native.fill(b,p.segment,22.0)
-            } else {
-                let asset = native.msg_two(native.Apple.cls(c"NSImage"),native.Apple.sel(c"imageWithSystemSymbolName:accessibilityDescription:"),native.string(symbol),native.nil())
-                native.set(b,c"setImage:",asset)
-                native.set(b,c"setImagePosition:",native.num(5))
-            }
-            place(b,16.0+cell*(if writing { i } else if recap { i-4 } else { 4-i }).to_f64(),y,cell-4.0,if phone { 44.0 } else { 76.0 })
-            native.set(b,c"setEnabled:",native.num(if busy { 0 } else { 1 }))
-        }
+        if !show { continue }
+        native.set(b,c"setEnabled:",native.num(if busy { 0 } else { 1 }))
+        if phone { continue }
+        let cell = w/(if writing { 3.0 } else { 2.0 })
+        tint(b,p,true)
+        if i == 3 { caption(b,if selection { "Explain selection" } else { "Explain passage" },p.ink) }
+        if i == 4 { caption(b,if selection { "Summarize" } else if value(db,"tab") == 0.0 { "Summarize article" } else { "Summarize chapter" },p.ink) }
+        let symbol = ["checkmark.seal","character.textbox","text.append","lightbulb","text.alignleft","clock.arrow.circlepath"][i].clone()
+        let asset = native.msg_two(native.Apple.cls(c"NSImage"),native.Apple.sel(c"imageWithSystemSymbolName:accessibilityDescription:"),native.string(symbol),native.nil())
+        native.set(b,c"setImage:",asset)
+        native.set(b,c"setImagePosition:",native.num(5))
+        place(b,16.0+cell*(if writing { i } else { 4-i }).to_f64(),y,cell-4.0,76.0)
     }
+    if phone && suggestions { lay_shortcuts(db,plan,p,y) }
     if suggestions { y += shortcuts }
     let chip = node(db,"ask.chip")
     hidden(chip,!attached)
@@ -434,8 +427,8 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     hidden(field,adding)
     if phone {
         let placeholder = node(db,"ask.placeholder")
-        text(placeholder,native.string(prompt))
-        style(placeholder,"Inter-Regular",17.0,p.muted)
+        text(placeholder,native.string(if l.size > 23.0 { "Ask a question" } else { prompt }))
+        style(placeholder,"Inter-Regular",l.size,p.muted)
         hidden(placeholder,adding || !ask_input(db).is_empty())
         native.set(field,c"setEditable:",native.num(if busy { 0 } else { 1 }))
     } else {

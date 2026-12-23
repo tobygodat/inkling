@@ -64,11 +64,19 @@ if [[ ${1:-} == verify ]]; then
   export TEST_RUNNER_INKLING_SNAP_DATA="$(mktemp -d)" TEST_RUNNER_INKLING_DEMO="$PWD/apple/Demo"
   export TEST_RUNNER_INKLING_FIXTURES="$INKLING_FIXTURES"
   xcrun simctl status_bar "$id" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
+  # Capture the shipping and ported Ask panel under the identical
+  # Accessibility Medium launch argument in the unchanged journey.
+  TEST_RUNNER_INKLING_SNAP_DATA="$(mktemp -d)" timeout 240 xcodebuild test-without-building "${swift[@]}" -resultBundlePath "$temp/swift-large.xcresult" \
+    -only-testing:InklingPhoneSnapshots/PhoneSnapshots/testReadingControlsAtLargeType >"$temp/swift-large.log" 2>&1 || {
+      status=$?; tail -24 "$temp/swift-large.log"
+    }
+  grep -E 'Test Case .*passed' "$temp/swift-large.log" || true
+  xcrun xcresulttool export attachments --path "$temp/swift-large.xcresult" --output-path "$OUT/swift-large" || status=$?
   only=()
-  for name in testWritingPage testAskAnswersWithACitationAcrossTabs testRetryUnreadableDraft testCaretKeepsOneSizeOnANewLine testSwipeAPageBackAndTurnItRound; do
+  for name in testReadingControlsAtLargeType testWritingPage testAskAnswersWithACitationAcrossTabs testRetryUnreadableDraft testCaretKeepsOneSizeOnANewLine testSwipeAPageBackAndTurnItRound; do
     only+=("-only-testing:Journeys/PhoneSnapshots/$name")
   done
-  timeout 780 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/journeys.xcresult" "${only[@]}" >"$temp/journeys.log" 2>&1 || status=$?
+  timeout 1020 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/journeys.xcresult" "${only[@]}" >"$temp/journeys.log" 2>&1 || status=$?
   grep -E 'Test Case |error:|Failure|Executed |failed \(' "$temp/journeys.log" | cut -c1-220 || true
   mkdir -p "$OUT/iphone"
   cp "$temp/journeys.log" "$OUT/iphone/"

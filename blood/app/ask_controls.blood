@@ -39,10 +39,19 @@ pub fn ask_toolbar(db: native.Obj, p: native.Palette, width: f64, y: f64, state:
     let paper = if phone { p.ground } else { p.surface }
     let muted = !busy && blank
     let label = native.text(node(db,"ask.providerName"))
-    caption(provider,if label.is_empty() { "Claude  ⌄" } else { "$label  ⌄" },p.ink)
+    caption(provider,if label.is_empty() { "Claude  ⌄" } else { "$label  ⌄" },p.muted)
     hidden(provider,adding)
-    native.fill(provider,p.segment,size/2.0)
-    place(provider,if phone { 12.0 } else { 54.0 },bottom,100.0,size)
+    let trailing = 116.0f64
+    if phone {
+        let fit = pill_size(provider,small_type())
+        let span = std.f64.min(fit.w,width-(if toggle { 202.0 } else { 136.0 }))
+        place(provider,20.0,bottom,span,size)
+        pill(provider,p,span,size,32.0)
+        trailing = 24.0+span
+    } else {
+        native.fill(provider,p.segment,size/2.0)
+        place(provider,54.0,bottom,100.0,size)
+    }
     native.set(send,c"setEnabled:",native.num(if muted { 0 } else { 1 }))
     ask_icon(send,if busy { "stop.fill" } else { "arrow.up" },if busy { "Stop" } else { "Send" },if muted { p.muted } else { p.surface },if muted { p.segment } else { p.ink },size/2.0)
     ask_icon(close,if phone { "chevron.down" } else { "xmark" },"Close Ask",p.muted,paper,size/2.0)
@@ -56,7 +65,7 @@ pub fn ask_toolbar(db: native.Obj, p: native.Palette, width: f64, y: f64, state:
     native.fill(field,paper,0.0)
     let field_width = width-x-12.0-(if blank { 0.0 } else { size })
     place(field,x,if phone { y } else { y+10.0 },field_width,state.depth-(if phone { 0.0 } else { 10.0 }))
-    if phone { place(node(db,"ask.placeholder"),x+5.0,y+6.0,field_width-8.0,26.0) }
+    if phone { place(node(db,"ask.placeholder"),x+5.0,y+4.0,field_width-8.0,state.depth-8.0) }
     let context = node(db,"ask.screen")
     hidden(context,phone || adding || toggle)
     if !phone {
@@ -73,7 +82,7 @@ pub fn ask_toolbar(db: native.Obj, p: native.Palette, width: f64, y: f64, state:
         place(icon,8.0,5.0,14.0,16.0)
         place(context,39.0,y-25.0,cw-28.0,18.0)
     }
-    place(node(db,"ask.b6"),if phone { 116.0 } else { 16.0 },if phone { bottom } else { y-32.0 },if phone { width-228.0 } else { 122.0 },size)
+    place(node(db,"ask.b6"),if phone { trailing } else { 16.0 },if phone { bottom } else { y-32.0 },if phone { width-trailing-112.0 } else { 122.0 },size)
 }
 
 /// Frame restoration also moves a clip view. Only live scroll notifications
@@ -121,4 +130,77 @@ pub fn citation_card(button: native.Obj, citation: core.conversation.Citation, t
     place(arrow,w-24.0,10.0,18.0,18.0)
     place(excerpt_view,34.0,30.0,w-56.0,40.0)
     native.set(button,c"setAccessibilityLabel:",native.string("${citation.n}. $title. $quote"))
+}
+
+/// Inter.small in AskBar scales relative to footnote, including in the
+/// accessibility categories. Derive both the icon and the text from it.
+priv fn small_type() -> f64 needs { native.Apple } {
+    let metrics = native.send(native.Apple.cls(c"UIFontMetrics"),c"metricsForTextStyle:",native.string("UICTFontTextStyleFootnote"))
+    if metrics == native.nil() { return native.scaled_size(12.5) }
+    native.Apple.scaled(metrics,native.Apple.sel(c"scaledValueForValue:"),12.5)
+}
+
+/// Swift puts the capsule inside the tappable area. The background never
+/// receives the tap and the actual button remains at least 44 points tall.
+priv fn pill(b: native.Obj, p: native.Palette, width: f64, height: f64, fill: f64) needs { native.Apple } {
+    let key = native.Apple.sel(c"askPlate")
+    let plate = native.Apple.associated(b,key)
+    if plate == native.nil() {
+        plate = native.view(.Box,native.frame(0.0,0.0,1.0,1.0))
+        native.set(plate,c"setUserInteractionEnabled:",native.nil())
+        native.Apple.associate(b,key,plate,1)
+        let _ = native.msg_two(b,native.Apple.sel(c"insertSubview:atIndex:"),plate,native.nil())
+    }
+    native.fill(b,p.ground,0.0)
+    native.fill(plate,p.segment,fill/2.0)
+    place(plate,0.0,(height-fill)/2.0,width,fill)
+}
+
+priv fn pill_size(b: native.Obj, size: f64) -> native.Size needs { native.Apple } {
+    let label = native.get(b,c"titleLabel")
+    native.set(label,c"setFont:",measured_font("Inter-Medium",size))
+    let _ = native.Apple.rect(b,native.Apple.sel(c"setContentEdgeInsets:"),native.frame(0.0,12.0,0.0,12.0))
+    let fit = native.Apple.fit(b,native.Apple.sel(c"sizeThatFits:"),native.Size { w: 10000.0,h: 10000.0 })
+    native.Size { w: std.f64.max(44.0,fit.w+2.0),h: std.f64.max(32.0,fit.h+16.0) }
+}
+
+pub struct ShortcutLayout { keys: Vec<u64>, widths: Vec<f64>, stack: bool, height: f64, fill: f64 }
+
+/// Measure before positioning the panel. As in ViewThatFits, wrap the
+/// entire group to a leading-aligned column when the row would clip.
+pub fn phone_shortcuts(db: native.Obj,p: native.Palette,w: f64,writing: bool,selection: bool,recap: bool) -> ShortcutLayout needs { native.Apple } {
+    let keys: Vec<u64> = if writing { [0,1,2] } else if selection { [3,4] } else if recap { [4,5] } else { [4,3] }
+    let widths: Vec<f64> = []
+    let size = small_type()
+    let fill = 32.0f64
+    let sum = 0.0f64
+    let config = native.Apple.scalar(native.Apple.cls(c"UIImageSymbolConfiguration"),native.Apple.sel(c"configurationWithPointSize:"),size)
+    for i in keys {
+        let b = node(db,"ask.s$i")
+        let title = ["Fix grammar","Find a word","Next line",if selection { "Explain selection" } else { "Explain passage" },
+            if selection { "Summarize" } else if value(db,"tab") == 0.0 { "Summarize article" } else { "Summarize chapter" },"Recap so far"][i].clone()
+        let symbol = ["checkmark.seal","character.textbox","text.append","lightbulb","text.alignleft","clock.arrow.circlepath"][i].clone()
+        let icon = native.msg_two(native.Apple.cls(c"UIImage"),native.Apple.sel(c"systemImageNamed:withConfiguration:"),native.string(symbol),config)
+        let _ = native.msg_two(b,native.Apple.sel(c"setImage:forState:"),icon,native.nil())
+        native.set(b,c"setTintColor:",native.color(p.ink))
+        caption(b,"  $title",p.ink)
+        native.set(b,c"setAccessibilityLabel:",native.string(title))
+        let fit = pill_size(b,size)
+        fill = std.f64.max(fill,fit.h)
+        widths.push(std.f64.min(w,fit.w))
+        sum += fit.w+8.0
+    }
+    ShortcutLayout { keys,widths,stack: sum-8.0 > w,height: std.f64.max(44.0,fill),fill }
+}
+
+pub fn lay_shortcuts(db: native.Obj, plan: ShortcutLayout, p: native.Palette, y: f64) needs { native.Apple } {
+    let x = 16.0f64
+    let top = y
+    for i in 0u64..plan.keys.len() {
+        let b = node(db,"ask.s${plan.keys[i]}")
+        let width = plan.widths[i]
+        place(b,x,top,width,plan.height)
+        pill(b,p,width,plan.height,plan.fill)
+        if plan.stack { top += plan.height+4.0 } else { x += width+8.0 }
+    }
 }
