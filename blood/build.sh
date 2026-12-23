@@ -46,6 +46,9 @@ else
   xcrun --sdk "$sdk" clang -target "$triple" -fblocks native/phone/main.c native/image_info.c "$out/phone.a" \
     -framework PhotosUI -framework UniformTypeIdentifiers -framework AuthenticationServices -framework Foundation -framework UIKit -framework QuartzCore -framework CoreText -framework CoreGraphics \
     -framework ImageIO -framework Security -lobjc -o "$bin/Inkling"
+  # The app and extension share the same entitlement when provisioned.
+  # Keep it beside the unsigned products, outside the bundles.
+  sed "s/\$(INKLING_BUNDLE_ID)/$id/g" ../apple/Inkling.entitlements > "$out/Inkling.entitlements"
   extension="$app/PlugIns/InklingShare.appex"
   mkdir -p "$extension/fonts"
   cp ../apple/fonts/* "$extension/fonts/"

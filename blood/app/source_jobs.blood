@@ -36,6 +36,10 @@ priv fn source_job(job: native.Obj) needs { native.Apple,host.Secrets,host.Http,
             source = sources.SourceConnection.new(kind,feed.name,.Some(feed.address),dest)
             sources.SourcePage { entries: feed.entries }
         } else if kind == .Bookmarks {
+            let stat = std.sys.Fs.stat(address) ?? fail sources.SourceFailure { message: "Couldn’t open the bookmarks." }
+            if stat.kind != .File || stat.len > sources.BOOKMARK_MAX_BYTES {
+                fail sources.SourceFailure { message: "Choose an HTML or UTF-8 export under 25 MB." }
+            }
             let bytes = std.sys.Fs.read(address) ?? fail sources.SourceFailure { message: "Couldn’t read the bookmarks." }
             let entries = sources.bookmark_export_parse(bytes) ?? fail sources.SourceFailure { message: "Choose an HTML or UTF-8 export under 25 MB." }
             if entries.is_empty() { fail sources.SourceFailure { message: "There are no web links in this file." } }
@@ -127,6 +131,7 @@ pub fn source_done(move job: native.Obj) {
         if op == "default" || op == "receive" { share_defaults(db) }
         let error = native.text(node(job,"sources.error"))
         native.put(db,"sources.problem",native.string(error))
+        if op == "file" && !error.is_empty() { issue(db,error) }
         if error.is_empty() {
             if value(job,"sources.received") > 0.0 || (op != "receive" && op != "discard" && op != "default") { sync_soon(db) }
             if op == "connect" {
