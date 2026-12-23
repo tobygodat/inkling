@@ -26,11 +26,15 @@ pub fn demo(lib_path: str, resources: str, fixtures: str) needs { std.sys.Fs, st
             }
         }
     }
+    seed_articles(lib_path,resources)?
+}
+pub fn seed_articles(lib_path: str, resources: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash } fails { std.sys.IoError, std.json.Bad } {
+    let lib = books.library.Library.open(lib_path)?
     let manifest = core.files.read("$resources/demo.json")?
     let articles = std.json.Cursor.new(manifest).field("articles")?
     let rows: Vec<(str,str,f32,bool)> = []
     while articles.next_elem()? is .Some(a) {
-        rows.push((a.field("url")?.as_str()?, a.field("file")?.as_str()?, ((a.field("fraction") ?? std.json.Cursor.new("0")).as_f64() ?? 0.0).to_f32(), a.bool_or("archived",false)?))
+        rows.push((a.field("url")?.as_str()?, a.field("file")?.as_str()?, a.f64_or("fraction",0.0)?.to_f32(), a.bool_or("archived",false)?))
     }
     provide { Pictures(resources), importing.Article } {
         while !rows.is_empty() {
@@ -54,5 +58,17 @@ pub fn samples(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoE
     if !std.sys.Fs.exists("$dir/settings.json")? {
         let settings = core.store.Settings.decode(r#"{"provider":"Claude","document":"quiet-desk"}"#)
         let _: Option<()> = try settings.save(dir)
+    }
+}
+
+test "demo seeds all documents once and remembers the initial draft" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        samples("data")?
+        let docs = core.documents.Documents.new("data")
+        assert docs.list().len() == 3
+        assert core.store.Settings.load("data").document == .Some("quiet-desk")
+        docs.write("quiet-desk","Revised")?
+        samples("data")?
+        assert docs.read("quiet-desk")? == "Revised"
     }
 }

@@ -18,6 +18,10 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
             if value(store(root),"layout") == 0.0 { render_rows(root,false) }
         } else if cmd == native.Apple.sel(c"scrollViewDidScroll:") {
             let db = store(root)
+            if sender == node(db,"sites") || sender == node(db,"chips") {
+                if value(db,"layout") == 0.0 { site_rows(root,sender == node(db,"chips")) }
+                return
+            }
             if value(db, "layout") == 0.0 && value(db,"page") == 1.0 {
                 let y = native.Apple.dimensions(sender, native.Apple.sel(c"contentOffset")).h
                 let length = native.Apple.dimensions(sender, native.Apple.sel(c"contentSize")).h - bounds(sender).h
@@ -35,9 +39,16 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
         }
         else if cmd == native.Apple.sel(c"scrub:") {
             let strip = node(store(root), "filters")
-            let x = native.Apple.point(sender, native.Apple.sel(c"locationInView:"), strip).w / bounds(strip).w
-            let index = if x < 0.11 { 0u64 } else if x < 0.37 { 1 } else if x < 0.54 { 2 } else if x < 0.83 { 3 } else { 4 }
-            if value(store(root), "filter") != index.to_f64() { dispatch(root, 50 + index) }
+            let x = native.Apple.point(sender,native.Apple.sel(c"locationInView:"),strip).w
+            let db = store(root)
+            let nearest = 0u64
+            let distance = 1e8f64
+            for i in 0u64..5 {
+                let frame = native.Apple.bounds(node(db,"word$i"),native.Apple.sel(c"frame"))
+                let d = std.f64.abs(x-frame.x-frame.w/2.0)
+                if frame.w > 0.0 && d < distance { nearest = i; distance = d }
+            }
+            if value(db,if value(db,"tab") == 1.0 { "bookFilter" } else { "filter" }) != nearest.to_f64() { dispatch(root,50+nearest) }
         }
         else if cmd == native.Apple.sel(c"tick:") { tick(root, sender) }
         else if cmd == native.Apple.sel(c"pan:") { pan(root, sender) }
@@ -59,14 +70,9 @@ pub fn result(move pair: native.Obj) {
 pub fn dispatch(root: native.Obj, tag: u64) needs { Library, Settings, native.Apple, Events } {
     if native.Apple.main_thread() == 0 { return }
     let db = store(root)
-    if tag == 41 || tag == 44 || tag == 45 || tag == 49 || (tag >= 50 && tag < 55) || (tag >= 1 && tag <= 3) { save(db,"dirty",1.0) }
-    if tag == 49 { save(db,"short",1.0-value(db,"short")) }
-    if tag >= 50 && tag < 55 { save(db, "filter", (tag - 50).to_f64()) }
-    if tag == 41 { save(db, "searching", 1.0 - value(db, "searching")) }
-    if tag == 42 { save(db, "options", 1.0) }
-    if tag == 43 { save(db, "options", 0.0); save(db, "asking", 0.0) }
-    if tag == 44 { save(db, "unread", 1.0 - value(db, "unread")) }
-    if tag == 45 { save(db, "source", 1.0 - value(db, "source")) }
+    if filter_action(db,tag) { refresh(root,false); return }
+    if tag == 70 { save(db,"sidebarHidden",1.0-value(db,"sidebarHidden")) }
+    if tag == 43 { save(db,"showOptions",0.0); save(db,"asking",0.0) }
     if tag == 20 { save(db, "folded", 0.0); go(root, 0.0); return }
     if tag >= 1000 || (tag >= 10 && tag <= 12) {
         let index = if tag >= 1000 { tag-1000 } else { tag-10 }
@@ -82,6 +88,7 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { Library, Settings, native.Ap
         if native.phone() && enabled("inkling.tabHaptics") {
             let _ = native.get(native.make(c"UISelectionFeedbackGenerator"), c"selectionChanged")
         }
+        save(db,"dirty",1.0)
         save(db, "tab", (tag - 1).to_f64())
         Settings.load(db,directory(db))
         save(db, "page", 0.0)

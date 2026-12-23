@@ -1,0 +1,96 @@
+namespace app
+
+pub fn narrowed(db: native.Obj) -> bool needs { native.Apple } {
+    value(db,"unread")+value(db,"short") > 0.0 || native.get(node(db,"chosen"),c"count").bits() > 0
+}
+
+pub fn filter_action(db: native.Obj, tag: u64) -> bool needs { native.Apple } {
+    if tag == 42 { save(db,"showOptions",1.0); return true }
+    if tag == 41 { save(db,"searching",1.0-value(db,"searching")) }
+    else if tag == 44 || tag == 49 {
+        let key = if tag == 44 { "unread" } else { "short" }
+        save(db,key,1.0-value(db,key))
+    } else if tag >= 50 && tag < 55 {
+        save(db,if value(db,"tab") == 1.0 { "bookFilter" } else { "filter" },(tag-50).to_f64())
+    } else if tag >= 80 && tag < 98 {
+        let site = node(db,"boundSite$tag")
+        let chosen = node(db,"chosen")
+        if site == native.nil() { return true }
+        native.set(chosen,if native.send(chosen,c"containsObject:",site).bits() == 0 { c"addObject:" } else { c"removeObject:" },site)
+    } else { return false }
+    save(db,"dirty",1.0)
+    true
+}
+
+/// Both scrolling strips recycle buttons. Slot tags refer to the current site
+/// even when the catalog is reordered or a chip is removed.
+pub fn site_rows(root: native.Obj, chips: bool) needs { native.Apple } {
+    let db = store(root)
+    let parent = node(db,if chips { "chips" } else { "sites" })
+    let chosen = node(db,"chosen")
+    let sites = if chips { chosen } else { node(db,"allSites") }
+    let count = native.get(sites,c"count").bits()
+    let offset = native.Apple.dimensions(parent,native.Apple.sel(c"contentOffset"))
+    let start = value(db,"chipStart")
+    let first = window_start(if chips { offset.w-start } else { offset.h },if chips { 146.0 } else { 52.0 },count)
+    let base = if chips { 89u64 } else { 80u64 }
+    let p = if value(db,"night") == 1.0 { native.DARK } else { native.LIGHT }
+    for i in 0u64..9 {
+        let tag = base+i
+        let index = first+i
+        let v = node(db,"site$tag")
+        if index >= count { hidden(v,true); continue }
+        if v == native.nil() { v = button(root,parent,"site$tag","",tag) }
+        hidden(v,false)
+        let site = native.send(sites,c"objectAtIndex:",native.num(index))
+        native.put(db,"boundSite$tag",site)
+        let name = native.text(site)
+        let caption = if chips { "$name ×" } else { name.clone() }
+        let _ = native.msg_two(v,native.Apple.sel(c"setTitle:forState:"),native.string(caption),native.nil())
+        native.identify(v,if chips { "filter-chip-$name" } else { "filter-source-$name" },name)
+        tint(v,p,native.send(chosen,c"containsObject:",site).bits() != 0)
+        if chips { place(v,start+index.to_f64()*146.0,0.0,140.0,44.0) }
+        else { place(v,16.0,index.to_f64()*52.0,bounds(parent).w-32.0,48.0) }
+    }
+}
+pub fn narrowing(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs { native.Apple } {
+    let db = store(root)
+    if mount {
+        let panel = box(db,root,"optionsPanel")
+        native.put(db,"chosen",native.make(c"NSMutableOrderedSet"))
+        for key in ["sites","chips"] {
+            let scroll = native.view(.Scroll,native.frame(0.0,0.0,100.0,44.0))
+            native.put(db,key,scroll)
+            native.add(if key == "sites" { panel } else { node(db,"list") },scroll)
+            native.set(scroll,c"setDelegate:",root)
+        }
+        let _ = button(root,panel,"filter-unread","Unread",44)
+        let _ = button(root,panel,"filter-short","Under 10 min",49)
+        let _ = button(root,node(db,"chips"),"filter-chip-Unread","Unread ×",44)
+        let _ = button(root,node(db,"chips"),"filter-chip-Under 10 min","Under 10 min ×",49)
+    }
+    let panel = node(db,"optionsPanel")
+    let chips = node(db,"chips")
+    hidden(panel,value(db,"showOptions") == 0.0)
+    native.fill(panel,p.ground,24.0)
+    place(panel,0.0,l.height-320.0,l.width,320.0)
+    hidden(chips,value(db,"tab") != 0.0 || !narrowed(db))
+    place(chips,12.0,value(db,"start")-46.0,l.width-24.0,44.0)
+    let x = 0.0f64
+    for i in 0u64..2 {
+        let v = node(db,["filter-unread","filter-short"][i])
+        let chip = node(db,["filter-chip-Unread","filter-chip-Under 10 min"][i])
+        let active = value(db,["unread","short"][i]) == 1.0
+        place(v,16.0+i.to_f64()*(l.width/2.0-12.0),20.0,l.width/2.0-20.0,48.0)
+        tint(v,p,active)
+        hidden(chip,!active)
+        if active { place(chip,x,0.0,134.0,44.0); tint(chip,p,true); x += 140.0 }
+    }
+    save(db,"chipStart",x)
+    let sites = node(db,"sites")
+    place(sites,0.0,78.0,l.width,214.0)
+    native.Apple.size(sites,native.Apple.sel(c"setContentSize:"),native.Size { w: l.width,h: native.get(node(db,"allSites"),c"count").bits().to_f64()*52.0 })
+    native.Apple.size(chips,native.Apple.sel(c"setContentSize:"),native.Size { w: x+native.get(node(db,"chosen"),c"count").bits().to_f64()*146.0,h: 44.0 })
+    site_rows(root,false)
+    site_rows(root,true)
+}

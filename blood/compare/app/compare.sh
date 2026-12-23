@@ -3,12 +3,17 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 export INKLING_SNAPSHOTS=YES INKLING_FAKE_AI=1 INKLING_DATA_DIR="$(mktemp -d)"
 dir=$INKLING_DATA_DIR
+export INKLING_DEMO="$dir/resources"
+mkdir "$INKLING_DEMO"
+cp ../apple/Demo/{demo.json,*.html,pictures/*} "$INKLING_DEMO/"
 "$HOME/.blood/bin/blood" build travelproof --emit cdylib -o "$dir/libtravel.dylib"
 cat ../apple/Inkling/Views/PageStage.swift > "$dir/stage"
 {
 sed '/^\/\/\/ Decide the axis/,$d' ../apple/Inkling/Model/TabScrub.swift
 sed '/^#if os(iOS)/,$d' ../apple/Inkling/Model/ScrollIntent.swift
 cat <<'SWIFT'
+@_silgen_name("ink_seed") func seedFiles() -> UInt8
+precondition(seedFiles() == 0)
 @_silgen_name("ink_center") func center(_ width: Double, _ slots: UInt64, _ index: UInt64) -> Double
 @_silgen_name("ink_fold") func fold(_ distance: inout Double, _ delta: Double, _ hidden: UInt8) -> UInt8
 @_silgen_name("ink_drag") func drag(_ start: Double, _ dx: Double, _ w: Double) -> Double
@@ -50,3 +55,23 @@ SWIFT
 } > "$dir/main.swift"
 swiftc "$dir/main.swift" "$dir/libtravel.dylib" -Xlinker -rpath -Xlinker "$dir" -o "$dir/check"
 perl -e 'alarm 20; exec @ARGV or die $!' "$dir/check"
+python3 - "$dir" <<'PY'
+import json, pathlib, re, sys, textwrap
+folder = pathlib.Path(sys.argv[1])
+swift = pathlib.Path("../apple/Inkling/Model/Demo.swift").read_text()
+docs = re.findall(r'"([^"]+)",\s*(?:0|day(?: \* 4)?),\s*"""\n(.*?)\n +"""', swift, re.S)
+assert len(docs) == 3
+bad = sum((folder / "documents" / (key + ".md")).read_text() != textwrap.dedent(body) for key, body in docs)
+articles = json.loads((folder / "resources/demo.json").read_text())["articles"]
+lib = folder / "library"
+items = json.loads((lib / "library.json").read_text())["books"]
+assert len(items) == len(articles) == 4
+for item, reference in zip(items, articles):
+    book = json.loads((lib / "books" / (item["id"] + ".json")).read_text())
+    bad += not (book["source"]["url"] == reference["url"]
+                and item["position"]["fraction"] == reference.get("fraction", 0)
+                and bool(item["archived"]) == reference.get("archived", False)
+                and item["words"] > 0 and (lib / item["icon"]).is_file())
+print(f"{len(articles)} article records and {len(docs)} complete drafts, {bad} mismatches")
+sys.exit(bool(bad))
+PY
