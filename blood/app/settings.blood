@@ -1,0 +1,48 @@
+namespace app
+
+/// Only an explicitly routed app directory may hold the port's settings during development.
+/// Keep provider, models, last document and unknown keys intact. Never replace broken JSON.
+pub fn load_settings(db: native.Obj, dir: str) needs { native.Apple } {
+    if dir.len() == 0 { return }
+    let path = native.string("$dir/settings.json")
+    let data = native.send(native.Apple.cls(c"NSData"), c"dataWithContentsOfFile:", path)
+    let settings = native.make(c"NSMutableDictionary")
+    if data != native.nil() {
+        settings = native.msg_three(native.Apple.cls(c"NSJSONSerialization"), native.Apple.sel(c"JSONObjectWithData:options:error:"), data, native.num(1), native.nil())
+        if !dictionary(settings) { return }
+    } else {
+        if native.send(native.get(native.Apple.cls(c"NSFileManager"), c"defaultManager"), c"fileExistsAtPath:", path).bits() != 0 { return }
+        native.put(settings, "provider", native.string("Claude"))
+    }
+    let look = node(settings, "appearance")
+    if look == native.nil() { look = native.make(c"NSMutableDictionary"); native.put(settings, "appearance", look) }
+    if !dictionary(look) { return }
+    let reading = node(settings, "reading")
+    if dictionary(reading) && node(reading, "synced") != native.nil() && native.get(node(reading, "synced"), c"boolValue").bits() == 0 {
+        look = node(reading, "look")
+        if !dictionary(look) { return }
+    }
+    native.put(db, "file", path)
+    native.put(db, "json", settings)
+    native.put(db, "look", look)
+    let size = node(look, "text_size")
+    if native.send(size, c"isKindOfClass:", native.Apple.cls(c"NSNumber")).bits() != 0 {
+        save(db, "zoom", std.f64.max(15.0, std.f64.min(32.0, value(look, "text_size"))) - 21.0)
+    }
+    let mode = node(look, "mode")
+    if native.send(mode, c"isKindOfClass:", native.Apple.cls(c"NSString")).bits() != 0 {
+        let name = native.text(mode)
+        if name == "dark" || name == "light" { save(db, "paperTone", if name == "dark" { 2.0 } else { 1.0 }) }
+    }
+}
+priv fn dictionary(v: native.Obj) -> bool needs { native.Apple } {
+    native.send(v, c"isKindOfClass:", native.Apple.cls(c"NSMutableDictionary")).bits() != 0
+}
+pub fn persist(db: native.Obj, paper: bool) -> bool needs { native.Apple } {
+    let look = node(db, "look")
+    if look == native.nil() { return false }
+    if paper { native.put(look, "mode", native.string(if value(db, "paperTone") == 2.0 { "dark" } else { "light" })) }
+    else { save(look, "text_size", 21.0 + value(db, "zoom")) }
+    let data = native.msg_three(native.Apple.cls(c"NSJSONSerialization"), native.Apple.sel(c"dataWithJSONObject:options:error:"), node(db, "json"), native.nil(), native.nil())
+    native.msg_two(data, native.Apple.sel(c"writeToFile:atomically:"), node(db, "file"), native.num(1)).bits() != 0
+}

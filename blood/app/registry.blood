@@ -1,0 +1,100 @@
+namespace app
+
+pub fn refresh(root: native.Obj, mount: bool) needs { Library, native.Apple } {
+    let db = store(root)
+    if db == native.nil() || value(db, "layout") != 0.0 { return }
+    save(db, "layout", 1.0)
+    defer save(db, "layout", 0.0)
+    let r = bounds(root)
+    let top = 0.0
+    let bottom = 0.0
+    if native.phone() {
+        let safe = native.Apple.bounds(root, native.Apple.sel(c"safeAreaInsets"))
+        top = safe.x
+        bottom = safe.w
+        let keyboard = native.Apple.bounds(native.get(root, c"keyboardLayoutGuide"), native.Apple.sel(c"layoutFrame"))
+        if keyboard.h > bottom { bottom = keyboard.h }
+    }
+    let l = measure(r.w, r.h, top, bottom, native.scaled_size(17.0), native.phone())
+    let night = value(db, "tone") == 2.0 || (value(db, "tone") == 0.0 && native.system_dark(root))
+    let p = if night { native.DARK } else { native.LIGHT }
+    let paper = if value(db, "paperTone") == 0.0 { p } else if value(db, "paperTone") == 1.0 { native.LIGHT } else { native.DARK }
+    save(db, "paperDark", if native.dark(paper) { 1.0 } else { 0.0 })
+    native.fill(root, p.ground, 0.0)
+    if node(db, "preferences") != native.nil() {
+        let tone = value(db, "tone").to_u64()
+        native.fill(node(db, "preferences"), p.ground, 0.0)
+        text(node(db, "modeValue"), native.string(["System", "Light", "Dark"][tone]))
+        for key in ["modeValue", "modeLabel"] { native.set(node(db, key), c"setTextColor:", native.color(p.ink)) }
+        for i in 0u64..3 { tint(node(db, "tone$i"), p, i == tone) }
+    }
+    list_screen(root, mount, l, p)
+    detail_screen(root, mount, l, paper)
+    dock(root, mount, l, p)
+    if mount { hidden(label(db, root, "answer", ""), true) }
+    let answer = node(db, "answer")
+    native.fill(answer, p.surface, 8.0)
+    style(answer, "SourceSerif4-Regular", l.size, p.ink)
+    place(answer, 12.0, l.foot - 164.0, l.width - 24.0, 156.0)
+    travel(root)
+}
+
+pub fn dock(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs { native.Apple } {
+    let db = store(root)
+    if mount {
+        let _ = box(db, root, "tab-bar")
+        let _ = box(db, root, "line")
+    }
+    let bar = node(db, "tab-bar")
+    native.identify(bar, "tab-bar", "Sections")
+    let width = if l.compact { l.width } else { l.side }
+    place(bar, 0.0, if l.compact { l.foot } else { 0.0 }, width, if l.compact { 60.0 } else { l.height })
+    native.fill(bar, if native.phone() { p.ground } else { p.surface }, 0.0)
+    let tab = value(db, "tab").to_u64()
+    let count = if native.phone() { 5u64 } else { 4u64 }
+    for i in 0u64..count {
+        let id = ["tab-inbox", "tab-library", "tab-writing", "ask", "tab-pin-appearance"][i].clone()
+        let name = ["Inbox", "Library", "Writing", "Ask", "Appearance"][i].clone()
+        if mount { let _ = button(root, bar, id, name, i + 1) }
+        let v = node(db, id)
+        let slot = if native.phone() { [0u64, 1, 3, 2, 4][i] } else { i }
+        if l.compact { place(v, width * slot.to_f64() / count.to_f64(), 2.0, width / count.to_f64(), 54.0) }
+        else { place(v, 10.0, 48.0 + i.to_f64() * 44.0, width - 20.0, 40.0) }
+        tint(v, p, tab == i)
+        if native.phone() {
+            let cell = width / count.to_f64()
+            let x = slot.to_f64() * cell
+            let color = if tab == i { native.navigation(p) } else { p.muted }
+            if mount {
+                let image = native.view(.Image, native.frame(0.0, 0.0, 24.0, 24.0))
+                native.set(image, c"setContentMode:", native.num(1))
+                native.add(bar, image)
+                native.put(db, "icon$i", image)
+                let caption = label(db, bar, "caption$i", name)
+                native.set(caption, c"setTextAlignment:", native.num(1))
+                native.set(caption, c"setAdjustsFontSizeToFitWidth:", native.num(1))
+                native.set(caption, c"setIsAccessibilityElement:", native.nil())
+                let _ = native.msg_two(v, native.Apple.sel(c"setTitle:forState:"), native.string(""), native.nil())
+            }
+            let image = node(db, "icon$i")
+            let symbol = if tab == i { ["tray.fill", "books.vertical.fill", "doc.text.fill"][tab].clone() }
+                else { ["tray", "books.vertical", "doc.text", "bubble.left", "textformat.size"][i].clone() }
+            native.set(image, c"setImage:", native.send(native.Apple.cls(c"UIImage"), c"systemImageNamed:", native.string(symbol)))
+            native.set(image, c"setTintColor:", native.color(color))
+            let labels = enabled("inkling.tabLabels") && i != 3
+            place(image, x + cell / 2.0 - 12.0, if labels { 8.0 } else { 17.0 }, 24.0, 24.0)
+            let caption = node(db, "caption$i")
+            hidden(caption, !labels)
+            style(caption, "Inter-Medium", 11.0, color)
+            place(caption, x + 2.0, 34.0, cell - 4.0, 18.0)
+            native.fill(v, if i == 3 { p.segment } else { p.ground }, if i == 3 { 24.0 } else { 0.0 })
+            if i == 3 { place(v, x + cell / 2.0 - 24.0, 5.0, 48.0, 48.0) }
+        }
+    }
+    native.fill(node(db, "line"), native.navigation(p), 1.0)
+    hidden(node(db, "line"), !l.compact)
+    save(db, "foot", l.foot)
+    save(db, "compact", if l.compact { 1.0 } else { 0.0 })
+    save(db, "top", l.top)
+    save(db, "size", l.size)
+}
