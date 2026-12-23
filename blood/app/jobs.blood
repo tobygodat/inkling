@@ -47,9 +47,9 @@ pub fn worker(move job: native.Obj) {
                 if kind == "refresh" { refresh_icons("$dir/library") }
                 else {
                     let reason = ""
-                    if save_link("$dir/library",input,mut reason).is_empty() {
-                    native.set(output,c"setString:",native.string("Couldn’t save this link. Check the address and try again."))
-                }
+                    if save_link("$dir/library",input,mut reason) is .None {
+                        native.set(output,c"setString:",native.string(if reason.is_empty() { "Couldn’t save this link. Check the address and try again." } else { reason.clone() }))
+                    }
                 }
             }
         }
@@ -106,26 +106,30 @@ pub fn download(url: str, limit: u64) -> Option<Vec<u8>> needs { host.Http, nati
 pub layer LinkImages: books.import.ImageFetcher needs { host.Http, native.Apple, std.sys.Clock, sources.Cancellation } {
     fn fetch(url: str) -> Option<Vec<u8>> { download(url,26214400) }
 }
-pub fn save_link(dir: str,input: str,mut reason: str) -> str needs { host.Http,native.Apple,std.sys.Clock,sources.Cancellation,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
+pub fn save_link(dir: str,input: str,mut reason: str) -> Option<SavedLink> needs { IndexGuard,host.Http,native.Apple,std.sys.Clock,sources.Cancellation,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
     let text = core.words.trim(input)
-    let .Some(link) = sources.SharedArticle.parse(if text.contains("://") { text.clone() } else { "https://$text" }) else { return "" }
+    let .Some(link) = sources.SharedArticle.parse(if text.contains("://") { text.clone() } else { "https://$text" }) else { reason = "“$text” isn’t a web address."; return .None }
     let bytes = if isolated() {
-        if !fixture_url(link.url) { return "" }
-        let r = host.Http.send(host.Request { url: link.url.clone(),max_bytes: 16777216,timeout_ms: 15000,total_ms: 30000 }) ?? return ""
-        if r.status != 200 { reason = "The website returned HTTP ${r.status}."; return "" }
+        if !fixture_url(link.url) { return .None }
+        let r = host.Http.send(host.Request { url: link.url.clone(),max_bytes: 16777216,timeout_ms: 15000,total_ms: 30000 }) ?? return .None
+        if r.status != 200 { reason = "The website returned HTTP ${r.status}."; return .None }
         r.body
-    } else { download(link.url,16777216) ?? return "" }
-    let html = std.text.from_utf8(bytes) ?? return ""
-    let current = open_library(dir) ?? return ""
+    } else { download(link.url,16777216) ?? return .None }
+    let html = std.text.from_utf8(bytes) ?? return .None
+    store_page(dir,link,html)
+}
+pub struct SavedLink { id: str,added: bool }
+pub fn store_page(dir: str,link: sources.SharedArticle,html: str) -> Option<SavedLink> needs { IndexGuard,std.sys.Clock,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
+    let current = open_library(dir) ?? return .None
     let url = if current.entry(books.import.article_id(link.url)) is .Some(_) { link.url.clone() } else { sources.source_address_cleaned(link.url) ?? link.url.clone() }
-    let book = books.library.prepare_article(dir,url,html) ?? return ""
-    lock_index()
-    defer unlock_index()
-    let lib = open_library(dir) ?? return ""
+    let book = books.library.prepare_article(dir,url,html) ?? return .None
+    IndexGuard.acquire()
+    defer IndexGuard.release()
+    let lib = open_library(dir) ?? return .None
     let added = lib.entry(book.id) is .None
-    let saved = lib.add(book) ?? return ""
-    if saved.archived != 0 { lib.set_archived(saved.id,false) ?? return "" }
-    if added { saved.id.value } else { "-" }
+    let saved = lib.add(book) ?? return .None
+    if saved.archived != 0 { lib.set_archived(saved.id,false) ?? return .None }
+    .Some(SavedLink { id: saved.id.value,added })
 }
 pub fn refresh_icons(dir: str) needs { IndexGuard, std.sys.Fs, std.sys.Clock, host.Hash, books.import.ArticleParser, books.import.ImageFetcher } {
     let lib = open_library(dir) ?? return

@@ -15,7 +15,7 @@ pub fn share_defaults(db: native.Obj) needs { native.Apple } {
     let dest = source_catalog(db).defaults.get_cloned("share") ?? .Inbox
     native.put(defaults,"sharedLinksGoToLibrary",native.number(if dest == .Library { 1.0 } else { 0.0 }))
 }
-pub fn receive(job: native.Obj) needs { host.Http,native.Apple,std.sys.Clock,sources.Cancellation,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } fails { sources.SourceFailure } {
+pub fn receive(job: native.Obj) needs { IndexGuard,host.Http,native.Apple,std.sys.Clock,sources.Cancellation,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } fails { sources.SourceFailure } {
     let path = native.text(native.get(native.group(),c"path"))
     if path.is_empty() { return }
     let queue = sources.SharedArticleQueue.new("$path/PendingArticles")
@@ -29,18 +29,18 @@ pub fn receive(job: native.Obj) needs { host.Http,native.Apple,std.sys.Clock,sou
             continue
         }
         let reason = ""
-        let id = save_link("$dir/library",link.url,mut reason)
-        if id.is_empty() {
+        let .Some(saved) = save_link("$dir/library",link.url,mut reason) else {
             if node(job,"sources.failed") == native.nil() {
                 native.put(job,"sources.failed",native.string(link.url))
                 native.put(job,"sources.reason",native.string(if reason.is_empty() { "Couldn’t download this article." } else { reason.clone() }))
             }
             continue
         }
-        if id != "-" && catalog.defaults.get_cloned("share") is .Some(dest) && dest != .Automatic && catalog.destinations.get_cloned(id) is .None {
-            catalog.destinations.insert(id,dest)
+        if saved.added && catalog.defaults.get_cloned("share") is .Some(dest) && dest != .Automatic && catalog.destinations.get_cloned(saved.id) is .None {
+            catalog.destinations.insert(saved.id,dest)
             catalog.save(dir)?
         }
+        save(job,"sources.received",1.0)
         queue.remove(link) ?? fail failure
     }
 }

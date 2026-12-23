@@ -68,3 +68,24 @@ test "two providers share an offline copy while keeping their tags and highlight
         }
     }
 }
+
+test "a re-shared article returns from Archive with its place and canonical ID intact" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,books.import.NoImages,importing.Article } {
+        let dir = "library"
+        let html = "<html><head><title>On the shore</title></head><body><article><p>Between the last two headlands lies a long, quiet stretch of beach. We spent the morning following the tide and watching the small boats on the horizon as the sea mist cleared.</p></article></body></html>"
+        let .Some(link) = sources.SharedArticle.parse("https://coast.example/shore?utm_source=sample#notes") else { assert false; return }
+        let .Some(first) = store_page(dir,link,html) else { assert false; return }
+        assert first.added
+        let id = books.book.BookId.new(first.id)
+        let library = open_library(dir)?
+        library.set_position(id,books.book.Position { fraction: 0.43f32 })?
+        library.set_archived(id,true)?
+        let .Some(clean) = sources.SharedArticle.parse("https://coast.example/shore") else { assert false; return }
+        let .Some(second) = store_page(dir,clean,html) else { assert false; return }
+        assert !second.added && second.id == first.id
+        let reopened = open_library(dir)?
+        assert reopened.entries().len == 1
+        let .Some(entry) = reopened.entry(id) else { assert false; return }
+        assert entry.archived == 0 && entry.position.fraction == 0.43f32
+    }
+}
