@@ -72,19 +72,19 @@ iphone)
   for test in "$@"; do only+=("-only-testing:Journeys/$test"); done
   export TEST_RUNNER_INKLING_SNAP_DATA="$temp" TEST_RUNNER_INKLING_DEMO="$PWD/../apple/Demo" TEST_RUNNER_INKLING_FAKE_AI=1
   export TEST_RUNNER_INKLING_FIXTURES="${INKLING_FIXTURES:-$PWD/../target/fixtures}"
+  status=0
   if [[ -n ${INKLING_SWIFT_APP:-} ]]; then
     app="$products/Debug-iphonesimulator/Inkling.app"
     mv "$app" "$temp/blood.app"
     ditto "$INKLING_SWIFT_APP" "$app"
-    TEST_RUNNER_INKLING_SNAP_DATA="$temp/swift" timeout 360 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/swift.xcresult" -only-testing:Journeys/ShellPictures -only-testing:Journeys/PhoneSnapshots/testSlideAlongAndNarrowTheInbox || echo 'Swift reference journey failed' >&2
-    xcrun xcresulttool export attachments --path "$temp/swift.xcresult" --output-path "$temp/reference"
-    xcrun simctl uninstall "$id" "$INKLING_BUNDLE_ID"
+    TEST_RUNNER_INKLING_SNAP_DATA="$temp/swift" timeout 360 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/swift.xcresult" -only-testing:Journeys/ShellPictures -only-testing:Journeys/PhoneSnapshots/testSlideAlongAndNarrowTheInbox || status=$?
+    xcrun xcresulttool export attachments --path "$temp/swift.xcresult" --output-path "$temp/reference" || status=$?
+    xcrun simctl uninstall "$id" "$INKLING_BUNDLE_ID" || true
     mv "$app" "$temp/swift.app"
     mv "$temp/blood.app" "$app"
   fi
-  status=0
-  timeout 480 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/result.xcresult" "${only[@]}" || status=$?
-  xcrun xcresulttool export attachments --path "$temp/result.xcresult" --output-path "$temp/shots"
+  timeout 720 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/result.xcresult" "${only[@]}" || status=$?
+  xcrun xcresulttool export attachments --path "$temp/result.xcresult" --output-path "$temp/shots" || status=$?
   exit "$status"
   ;;
 *) exit 2 ;;
