@@ -1,0 +1,884 @@
+/// CommonMark 0.31.2 and GFM AST parser with exact UTF-8 source byte ranges for every block,
+/// inline, and delimiter.
+namespace markup
+
+/// Parsing dialect selecting CommonMark, full GFM, or `swift-markdown` (`cmark-gfm`) behavior.
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    /// Strict CommonMark 0.31.2 (no GFM extensions, no smart punctuation).
+    CommonMark
+    /// Full GitHub Flavored Markdown (tables, strikethrough, task lists, bare autolinks, tagfilter).
+    Gfm
+    /// Matches Apple's `swift-markdown` default `Document(parsing:)`: GFM tables, strikethrough,
+    /// and task lists, no bare autolinks, with `CMARK_OPT_SMART` smart punctuation enabled.
+    SwiftMarkdown
+    /// Matches `swift-markdown` with `.disableSmartOpts`.
+    SwiftMarkdownNoSmart
+}
+
+/// Pipe table column alignment.
+@derive(Copy, Eq, Show)
+pub enum TableAlign {
+    None
+    Left
+    Right
+    Center
+}
+
+/// Parsed Markdown document with exact UTF-8 byte ranges.
+pub struct Document {
+    pub range: ByteRange
+    pub blocks: Vec<BlockNode>
+}
+
+/// Block-level AST node with exact source byte range and delimiter byte ranges.
+pub enum BlockNode {
+    Heading {
+        level: u8
+        range: ByteRange
+        open_delim: ByteRange
+        close_delim: Option<ByteRange>
+        content_range: ByteRange
+        is_setext: bool
+        inlines: Vec<InlineNode>
+    }
+    Paragraph {
+        range: ByteRange
+        inlines: Vec<InlineNode>
+        tight: bool
+    }
+    BlockQuote {
+        range: ByteRange
+        children: Vec<BlockNode>
+    }
+    UnorderedList {
+        range: ByteRange
+        tight: bool
+        items: Vec<ListItemNode>
+    }
+    OrderedList {
+        range: ByteRange
+        start_index: u64
+        tight: bool
+        items: Vec<ListItemNode>
+    }
+    CodeBlock {
+        range: ByteRange
+        open_delim: Option<ByteRange>
+        close_delim: Option<ByteRange>
+        info: str
+        info_range: Option<ByteRange>
+        code: str
+        is_fenced: bool
+    }
+    ThematicBreak {
+        range: ByteRange
+    }
+    HtmlBlock {
+        range: ByteRange
+        html: str
+    }
+    Table {
+        range: ByteRange
+        alignments: Vec<TableAlign>
+        head: TableRowNode
+        body: Vec<TableRowNode>
+    }
+}
+
+/// One list item inside an `UnorderedList` or `OrderedList`.
+pub struct ListItemNode {
+    pub range: ByteRange
+    pub marker_range: ByteRange
+    pub checkbox: Option<bool>
+    pub children: Vec<BlockNode>
+}
+
+/// One header or body row inside a GFM `Table`.
+pub struct TableRowNode {
+    pub range: ByteRange
+    pub cells: Vec<TableCellNode>
+}
+
+/// One cell inside a `TableRowNode`.
+pub struct TableCellNode {
+    pub range: ByteRange
+    pub inlines: Vec<InlineNode>
+}
+
+/// Inline-level AST node with exact source byte range and delimiter byte ranges.
+pub enum InlineNode {
+    Text {
+        range: ByteRange
+        text: str
+    }
+    SoftBreak {
+        range: ByteRange
+    }
+    LineBreak {
+        range: ByteRange
+    }
+    InlineCode {
+        range: ByteRange
+        open_delim: ByteRange
+        close_delim: ByteRange
+        code: str
+    }
+    InlineHtml {
+        range: ByteRange
+        html: str
+    }
+    Emphasis {
+        range: ByteRange
+        open_delim: ByteRange
+        close_delim: ByteRange
+        children: Vec<InlineNode>
+    }
+    Strong {
+        range: ByteRange
+        open_delim: ByteRange
+        close_delim: ByteRange
+        children: Vec<InlineNode>
+    }
+    Strikethrough {
+        range: ByteRange
+        open_delim: ByteRange
+        close_delim: ByteRange
+        children: Vec<InlineNode>
+    }
+    Link {
+        range: ByteRange
+        open_delim: ByteRange
+        close_delim: ByteRange
+        destination: str
+        title: Option<str>
+        dest_range: Option<ByteRange>
+        title_range: Option<ByteRange>
+        safe: bool
+        is_autolink: bool
+        children: Vec<InlineNode>
+    }
+    Image {
+        range: ByteRange
+        open_delim: ByteRange
+        close_delim: ByteRange
+        source: str
+        title: Option<str>
+        dest_range: Option<ByteRange>
+        title_range: Option<ByteRange>
+        safe: bool
+        children: Vec<InlineNode>
+    }
+}
+
+/// Return the source byte range of any `BlockNode`.
+pub fn BlockNode.source_range(node: BlockNode) -> ByteRange {
+    match node {
+        .Heading { range, .. } => range,
+        .Paragraph { range, .. } => range,
+        .BlockQuote { range, .. } => range,
+        .UnorderedList { range, .. } => range,
+        .OrderedList { range, .. } => range,
+        .CodeBlock { range, .. } => range,
+        .ThematicBreak { range } => range,
+        .HtmlBlock { range, .. } => range,
+        .Table { range, .. } => range,
+    }
+}
+
+/// Return the source byte range of any `InlineNode`.
+pub fn InlineNode.source_range(node: InlineNode) -> ByteRange {
+    match node {
+        .Text { range, .. } => range,
+        .SoftBreak { range } => range,
+        .LineBreak { range } => range,
+        .InlineCode { range, .. } => range,
+        .InlineHtml { range, .. } => range,
+        .Emphasis { range, .. } => range,
+        .Strong { range, .. } => range,
+        .Strikethrough { range, .. } => range,
+        .Link { range, .. } => range,
+        .Image { range, .. } => range,
+    }
+}
+
+/// Extract plain text from a slice of `InlineNode`s, matching `swift-markdown`'s `plainText`
+/// (used for image captions and alt text).
+pub fn inlines_plain_text(nodes: [InlineNode]) -> str {
+    let buf = std.bytes.Bytes.new()
+    push_plain_text(nodes, mut buf, 0u64)
+    buf.into_str_lossy()
+}
+
+priv const MAX_AST_DEPTH: u64 = 128u64
+
+priv fn push_plain_text(nodes: [InlineNode], mut buf: std.bytes.Bytes, depth: u64) {
+    if depth >= MAX_AST_DEPTH { return }
+    for n in nodes {
+        match n {
+            .Text { text, .. } => buf.push_str(text),
+            .InlineCode { code, .. } => {
+                buf.push_byte('`')
+                buf.push_str(code)
+                buf.push_byte('`')
+            }
+            .SoftBreak { .. } => buf.push_byte(' '),
+            .LineBreak { .. } => buf.push_byte('\n'),
+            .Emphasis { children, .. } => push_plain_text(children.view_of(), mut buf, depth + 1u64),
+            .Strong { children, .. } => push_plain_text(children.view_of(), mut buf, depth + 1u64),
+            .Strikethrough { children, .. } => push_plain_text(children.view_of(), mut buf, depth + 1u64),
+            .Link { children, .. } => push_plain_text(children.view_of(), mut buf, depth + 1u64),
+            .Image { children, .. } => push_plain_text(children.view_of(), mut buf, depth + 1u64),
+            .InlineHtml { html, .. } => buf.push_str(html),
+        }
+    }
+}
+
+/// Render Markdown to HTML using the underlying CommonMark 0.31.2 / GFM engine.
+pub fn to_html(src: str, dialect: Dialect, unsafe_html: bool) -> str {
+    let opts = match dialect {
+        .CommonMark => markup.md.Options { flavor: .CommonMark, unsafe_html, heading_ids: false },
+        .Gfm => markup.md.Options { flavor: .Gfm, unsafe_html, heading_ids: false },
+        .SwiftMarkdown | .SwiftMarkdownNoSmart => markup.md.Options { flavor: .Gfm, unsafe_html, heading_ids: false },
+    }
+    markup.md.to_html_with(src, opts)
+}
+
+@inline(always)
+priv fn span_to_range(sp: markup.md.Span) -> ByteRange {
+    ByteRange { start: sp.start, end: sp.end }
+}
+
+@inline(always)
+priv fn opt_span_to_range(batch: markup.md.Batch, base: u64, opt: Option<markup.md.Span>) -> Option<ByteRange> {
+    match opt {
+        .Some(sp) => .Some(span_to_range(batch.source_span(markup.md.Span { start: base + sp.start, end: base + sp.end }))),
+        .None => .None,
+    }
+}
+
+@inline(always)
+priv fn map_rel(batch: markup.md.Batch, base: u64, sp: markup.md.Span) -> ByteRange {
+    span_to_range(batch.source_span(markup.md.Span { start: base + sp.start, end: base + sp.end }))
+}
+
+priv enum InlineFrameKind {
+    Em { open_delim: ByteRange }
+    Strong { open_delim: ByteRange }
+    Strike { open_delim: ByteRange }
+    Link {
+        range: ByteRange
+        open_delim: ByteRange
+        close_delim: ByteRange
+        destination: str
+        title: Option<str>
+        dest_range: Option<ByteRange>
+        title_range: Option<ByteRange>
+        safe: bool
+    }
+    Image {
+        range: ByteRange
+        open_delim: ByteRange
+        close_delim: ByteRange
+        source: str
+        title: Option<str>
+        dest_range: Option<ByteRange>
+        title_range: Option<ByteRange>
+        safe: bool
+    }
+}
+
+priv struct InlineFrame {
+    priv kind: InlineFrameKind
+    priv children: Vec<InlineNode>
+}
+
+@inline(always)
+priv fn pop_opt<T>(mut v: Vec<T>) -> Option<T> {
+    try { .Some(v.pop()?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Append an `InlineNode` to `out`, consolidating adjacent `Text` nodes just like cmark's
+/// `cmark_consolidate_text_nodes` so text ranges span the full merged run.
+priv fn push_inline(mut out: Vec<InlineNode>, move node: InlineNode) {
+    match move node {
+        .Text { range, text } => {
+            let len: u64 = out.len()
+            if len > 0u64 {
+                let last_idx: u64 = len - 1u64
+                let is_text: bool = match out[last_idx] {
+                    .Text { .. } => true,
+                    _ => false,
+                }
+                if is_text {
+                    if pop_opt(mut out) is .Some(prev) {
+                        match move prev {
+                            .Text { range: pr, text: pt } => {
+                                let merged = std.bytes.Bytes.with_capacity(pt.len + text.len)
+                                merged.push_str(pt)
+                                merged.push_str(text)
+                                let end: u64 = if range.end >= pr.end { range.end } else { pr.end }
+                                out.push(.Text { range: ByteRange { start: pr.start, end }, text: merged.into_str_lossy() })
+                                return
+                            }
+                            other => {
+                                out.push(move other)
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(.Text { range, text })
+        }
+        other => {
+            out.push(move other)
+        }
+    }
+}
+
+priv fn push_to_inline_stack(mut root: Vec<InlineNode>, mut stack: Vec<InlineFrame>, move node: InlineNode) {
+    let d: u64 = stack.len()
+    if d == 0u64 {
+        push_inline(mut root, move node)
+    } else {
+        push_inline(mut stack[d - 1u64].children, move node)
+    }
+}
+
+priv fn build_inlines_from_span(
+    batch: markup.md.Batch,
+    norm_span: markup.md.Span,
+    is_cell: bool,
+    mut inlines: markup.md.Inlines,
+) -> Vec<InlineNode> {
+    let slice: [u8] = norm_span.slice(batch.text)
+    if slice.len == 0u64 { return [] }
+    let base: u64 = norm_span.start
+    let root: Vec<InlineNode> = []
+    let stack: Vec<InlineFrame> = []
+    if is_cell {
+        inlines.parse_cell_spanned(slice) { ev =>
+            handle_spanned_inline(batch, base, ev, mut root, mut stack)
+        }
+    } else {
+        inlines.parse_spanned(slice) { ev =>
+            handle_spanned_inline(batch, base, ev, mut root, mut stack)
+        }
+    }
+    // Unwind any unclosed frames defensively (should never occur on balanced output).
+    while stack.len() > 0u64 {
+        if pop_opt(mut stack) is .Some(frame) {
+            for ch in move frame.children {
+                push_to_inline_stack(mut root, mut stack, move ch)
+            }
+        } else {
+            break
+        }
+    }
+    root
+}
+
+priv fn handle_spanned_inline(
+    batch: markup.md.Batch,
+    base: u64,
+    ev: markup.md.SpannedInline,
+    mut root: Vec<InlineNode>,
+    mut stack: Vec<InlineFrame>,
+) {
+    match ev {
+        .Text { text, span } => {
+            let r = map_rel(batch, base, span)
+            push_to_inline_stack(mut root, mut stack, .Text { range: r, text: std.text.from_utf8_lossy(text) })
+        }
+        .Code { text, span, open_delim, close_delim } => {
+            let r = map_rel(batch, base, span)
+            let od = map_rel(batch, base, open_delim)
+            let cd = map_rel(batch, base, close_delim)
+            push_to_inline_stack(mut root, mut stack, .InlineCode {
+                range: r, open_delim: od, close_delim: cd, code: std.text.from_utf8_lossy(text),
+            })
+        }
+        .Html { text, span } => {
+            let r = map_rel(batch, base, span)
+            push_to_inline_stack(mut root, mut stack, .InlineHtml { range: r, html: std.text.from_utf8_lossy(text) })
+        }
+        .Autolink { kind, text, safe, span, angle } => {
+            let r = map_rel(batch, base, span)
+            let label_str: str = std.text.from_utf8_lossy(text)
+            let dest_buf = std.bytes.Bytes.with_capacity(text.len + 8u64)
+            match kind {
+                .Email => { dest_buf.push_str("mailto:"); dest_buf.push_bytes(text) }
+                .Www => { dest_buf.push_str("http://"); dest_buf.push_bytes(text) }
+                .Uri | .Address => dest_buf.push_bytes(text),
+            }
+            let open_delim = if angle { ByteRange { start: r.start, end: r.start + 1u64 } } else { ByteRange { start: r.start, end: r.start } }
+            let close_delim = if angle && r.end > r.start { ByteRange { start: r.end - 1u64, end: r.end } } else { ByteRange { start: r.end, end: r.end } }
+            let inner_range = if angle && r.end >= r.start + 2u64 {
+                ByteRange { start: r.start + 1u64, end: r.end - 1u64 }
+            } else { r }
+            let children: Vec<InlineNode> = []
+            children.push(.Text { range: inner_range, text: label_str })
+            push_to_inline_stack(mut root, mut stack, .Link {
+                range: r,
+                open_delim,
+                close_delim,
+                destination: dest_buf.into_str_lossy(),
+                title: .None,
+                dest_range: .Some(inner_range),
+                title_range: .None,
+                safe,
+                is_autolink: true,
+                children,
+            })
+        }
+        .Break { kind, span } => {
+            let r = map_rel(batch, base, span)
+            match kind {
+                .Soft => push_to_inline_stack(mut root, mut stack, .SoftBreak { range: r }),
+                .Hard => push_to_inline_stack(mut root, mut stack, .LineBreak { range: r }),
+            }
+        }
+        .Open { tag, delim } => {
+            let od = map_rel(batch, base, delim)
+            let kind: InlineFrameKind = match tag {
+                .Em => .Em { open_delim: od },
+                .Strong => .Strong { open_delim: od },
+                .Del => .Strike { open_delim: od },
+            }
+            stack.push(InlineFrame { kind, children: [] })
+        }
+        .Close { delim, .. } => {
+            let cd = map_rel(batch, base, delim)
+            if pop_opt(mut stack) is .Some(frame) {
+                let InlineFrame { kind, children } = move frame
+                let node: InlineNode = match move kind {
+                    .Em { open_delim } => .Emphasis {
+                        range: ByteRange { start: open_delim.start, end: cd.end },
+                        open_delim, close_delim: cd, children,
+                    },
+                    .Strong { open_delim } => .Strong {
+                        range: ByteRange { start: open_delim.start, end: cd.end },
+                        open_delim, close_delim: cd, children,
+                    },
+                    .Strike { open_delim } => .Strikethrough {
+                        range: ByteRange { start: open_delim.start, end: cd.end },
+                        open_delim, close_delim: cd, children,
+                    },
+                    other => {
+                        let _ = move other
+                        for ch in move children { push_to_inline_stack(mut root, mut stack, move ch) }
+                        return
+                    }
+                }
+                push_to_inline_stack(mut root, mut stack, move node)
+            }
+        }
+        .Link { dest, title, safe, span, open_delim, close_delim, dest_span, title_span } => {
+            let r = map_rel(batch, base, span)
+            let od = map_rel(batch, base, open_delim)
+            let cd = map_rel(batch, base, close_delim)
+            let dr = opt_span_to_range(batch, base, dest_span)
+            let tr = opt_span_to_range(batch, base, title_span)
+            let title_str: Option<str> = match title {
+                .Some(tb) => .Some(std.text.from_utf8_lossy(tb)),
+                .None => .None,
+            }
+            stack.push(InlineFrame {
+                kind: .Link {
+                    range: r, open_delim: od, close_delim: cd,
+                    destination: std.text.from_utf8_lossy(dest),
+                    title: title_str, dest_range: dr, title_range: tr, safe,
+                },
+                children: [],
+            })
+        }
+        .EndLink { .. } => {
+            if pop_opt(mut stack) is .Some(frame) {
+                let InlineFrame { kind, children } = move frame
+                if kind is .Link { range, open_delim, close_delim, destination, title, dest_range, title_range, safe } {
+                    push_to_inline_stack(mut root, mut stack, .Link {
+                        range, open_delim, close_delim, destination, title, dest_range, title_range, safe,
+                        is_autolink: false, children,
+                    })
+                }
+            }
+        }
+        .Image { dest, title, safe, span, open_delim, close_delim, dest_span, title_span } => {
+            let r = map_rel(batch, base, span)
+            let od = map_rel(batch, base, open_delim)
+            let cd = map_rel(batch, base, close_delim)
+            let dr = opt_span_to_range(batch, base, dest_span)
+            let tr = opt_span_to_range(batch, base, title_span)
+            let title_str: Option<str> = match title {
+                .Some(tb) => .Some(std.text.from_utf8_lossy(tb)),
+                .None => .None,
+            }
+            stack.push(InlineFrame {
+                kind: .Image {
+                    range: r, open_delim: od, close_delim: cd,
+                    source: std.text.from_utf8_lossy(dest),
+                    title: title_str, dest_range: dr, title_range: tr, safe,
+                },
+                children: [],
+            })
+        }
+        .EndImage { .. } => {
+            if pop_opt(mut stack) is .Some(frame) {
+                let InlineFrame { kind, children } = move frame
+                if kind is .Image { range, open_delim, close_delim, source, title, dest_range, title_range, safe } {
+                    push_to_inline_stack(mut root, mut stack, .Image {
+                        range, open_delim, close_delim, source, title, dest_range, title_range, safe, children,
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv enum ContainerFrame {
+    Quote {
+        range: ByteRange
+        children: Vec<BlockNode>
+    }
+    List {
+        range: ByteRange
+        is_ordered: bool
+        start_index: u64
+        tight: bool
+        items: Vec<ListItemNode>
+    }
+    Item {
+        range: ByteRange
+        marker_range: ByteRange
+        checkbox: Option<bool>
+        children: Vec<BlockNode>
+    }
+}
+
+priv fn push_block(mut root: Vec<BlockNode>, mut stack: Vec<ContainerFrame>, move block: BlockNode) {
+    let d: u64 = stack.len()
+    if d == 0u64 {
+        root.push(move block)
+        return
+    }
+    let br = block.source_range()
+    if pop_opt(mut stack) is .Some(frame) {
+        match move frame {
+            .Quote { range, children } => {
+                let nr = ByteRange { start: range.start, end: if br.end > range.end { br.end } else { range.end } }
+                children.push(move block)
+                stack.push(.Quote { range: nr, children })
+            }
+            .Item { range, marker_range, checkbox, children } => {
+                let nr = ByteRange { start: range.start, end: if br.end > range.end { br.end } else { range.end } }
+                children.push(move block)
+                stack.push(.Item { range: nr, marker_range, checkbox, children })
+            }
+            .List { range, is_ordered, start_index, tight, items } => {
+                stack.push(.List { range, is_ordered, start_index, tight, items })
+                root.push(move block)
+            }
+        }
+    }
+}
+
+priv fn close_current_item(mut root: Vec<BlockNode>, mut stack: Vec<ContainerFrame>) {
+    let d: u64 = stack.len()
+    if d == 0u64 { return }
+    let is_item: bool = match stack[d - 1u64] { .Item { .. } => true, _ => false }
+    if !is_item { return }
+    if pop_opt(mut stack) is .Some(frame) {
+        if frame is .Item { range, marker_range, checkbox, children } {
+            let item = ListItemNode { range, marker_range, checkbox, children }
+            if pop_opt(mut stack) is .Some(lframe) {
+                match move lframe {
+                    .List { range: lr, is_ordered, start_index, tight, items } => {
+                        let nr = ByteRange { start: lr.start, end: if item.range.end > lr.end { item.range.end } else { lr.end } }
+                        items.push(move item)
+                        stack.push(.List { range: nr, is_ordered, start_index, tight, items })
+                    }
+                    other => {
+                        stack.push(move other)
+                    }
+                }
+            }
+        }
+    }
+    let _ = root.len()
+}
+
+/// Extract marker range at the beginning of a list item in `src`.
+@overflow(wrap)
+priv fn detect_list_marker(src: [u8], start: u64, end: u64) -> ByteRange {
+    let lim: u64 = if end <= src.len { end } else { src.len }
+    if start >= lim { return ByteRange { start, end: start } }
+    let b: u8 = src[start]
+    if b == '-' || b == '*' || b == '+' {
+        return ByteRange { start, end: start + 1u64 }
+    }
+    let p: u64 = start
+    while p < lim && src[p] >= '0' && src[p] <= '9' { p += 1u64 }
+    if p < lim && (src[p] == '.' || src[p] == ')') { p += 1u64 }
+    ByteRange { start, end: p }
+}
+
+/// Detect heading open/close delimiters and whether it's ATX or Setext from `src[range]`.
+@overflow(wrap)
+priv fn detect_heading_delims(src: [u8], range: ByteRange, content_range: ByteRange, level: u8) -> (ByteRange, Option<ByteRange>, bool) {
+    let lim: u64 = if range.end <= src.len { range.end } else { src.len }
+    let st: u64 = if range.start <= lim { range.start } else { lim }
+    // Check ATX: starts with `level` `#` bytes.
+    let hashes: u64 = 0u64
+    while st + hashes < lim && hashes < 6u64 && src[st + hashes] == '#' { hashes += 1u64 }
+    if hashes == level.to_u64() && (st + hashes == lim || src[st + hashes] == ' ' || src[st + hashes] == '\t') {
+        let open_end: u64 = st + hashes
+        if open_end < lim && (src[open_end] == ' ' || src[open_end] == '\t') { open_end += 1u64 }
+        let open_delim = ByteRange { start: st, end: open_end }
+        // Optional closing `#` sequence after content_range.end
+        let cend: u64 = if content_range.end >= open_end && content_range.end <= lim { content_range.end } else { open_end }
+        let p: u64 = cend
+        while p < lim && (src[p] == ' ' || src[p] == '\t') { p += 1u64 }
+        let close_delim: Option<ByteRange> = if p < lim && src[p] == '#' {
+            .Some(ByteRange { start: p, end: lim })
+        } else {
+            .None
+        }
+        return (open_delim, close_delim, false)
+    }
+    // Otherwise Setext: last line of `range` is the `===` or `---` underline.
+    let p: u64 = lim
+    while p > st && src[p - 1u64] != '\n' && src[p - 1u64] != '\r' { p -= 1u64 }
+    let ul_st: u64 = p
+    while ul_st < lim && (src[ul_st] == ' ' || src[ul_st] == '\t') { ul_st += 1u64 }
+    (ByteRange { start: st, end: st }, .Some(ByteRange { start: ul_st, end: lim }), true)
+}
+
+/// Detect whether a code block in `src[range]` is fenced, and return `(is_fenced, open_delim, close_delim)`.
+@overflow(wrap)
+priv fn detect_code_delims(src: [u8], range: ByteRange) -> (bool, Option<ByteRange>, Option<ByteRange>) {
+    let lim: u64 = if range.end <= src.len { range.end } else { src.len }
+    let st: u64 = if range.start <= lim { range.start } else { lim }
+    if st + 3u64 > lim { return (false, .None, .None) }
+    let b: u8 = src[st]
+    if b != 96u8 && b != '~' { return (false, .None, .None) }
+    let run: u64 = 0u64
+    while st + run < lim && src[st + run] == b { run += 1u64 }
+    if run < 3u64 { return (false, .None, .None) }
+    let line1_end: u64 = st + run
+    while line1_end < lim && src[line1_end] != '\n' && src[line1_end] != '\r' { line1_end += 1u64 }
+    let open_delim = ByteRange { start: st, end: line1_end }
+    // Check if the final line is a closing fence of at least `run` copies of `b`.
+    let close_delim: Option<ByteRange> = .None
+    if line1_end < lim {
+        let last_st: u64 = lim
+        while last_st > line1_end && src[last_st - 1u64] != '\n' && src[last_st - 1u64] != '\r' { last_st -= 1u64 }
+        let p: u64 = last_st
+        while p < lim && (src[p] == ' ' || src[p] == '\t' || src[p] == '>') { p += 1u64 }
+        let crun: u64 = 0u64
+        while p + crun < lim && src[p + crun] == b { crun += 1u64 }
+        if crun >= run {
+            let q: u64 = p + crun
+            while q < lim && (src[q] == ' ' || src[q] == '\t') { q += 1u64 }
+            if q == lim { close_delim = .Some(ByteRange { start: p, end: lim }) }
+        }
+    }
+    (true, .Some(open_delim), close_delim)
+}
+
+priv fn convert_align(a: markup.md.Align) -> TableAlign {
+    match a {
+        .None => .None,
+        .Left => .Left,
+        .Right => .Right,
+        .Center => .Center,
+    }
+}
+
+@overflow(wrap)
+priv fn build_table(
+    batch: markup.md.Batch,
+    src_range: ByteRange,
+    table_span: markup.md.Span,
+    layout: markup.md.TableLayout,
+    mut inlines: markup.md.Inlines,
+) -> BlockNode {
+    let table_bytes: [u8] = table_span.slice(batch.text)
+    let col_count: u64 = layout.end - layout.start
+    let alignments: Vec<TableAlign> = Vec.with_capacity(col_count)
+    let head_cells: Vec<TableCellNode> = Vec.with_capacity(col_count)
+    for ci in layout.start..layout.end {
+        let col = batch.columns[ci]
+        alignments.push(convert_align(col.align))
+        let abs_cell = markup.md.Span { start: table_span.start + col.cell.start, end: table_span.start + col.cell.end }
+        let cell_range = span_to_range(batch.source_span(abs_cell))
+        let cell_inlines = build_inlines_from_span(batch, abs_cell, true, mut inlines)
+        head_cells.push(TableCellNode { range: cell_range, inlines: cell_inlines })
+    }
+    let head_nl: u64 = std.bytes.find_byte(table_bytes, 0u64, table_bytes.len, 10u8)
+    let head_range = span_to_range(batch.source_span(markup.md.Span { start: table_span.start, end: table_span.start + head_nl }))
+    let head = TableRowNode { range: head_range, cells: head_cells }
+
+    let body: Vec<TableRowNode> = []
+    let cell_spans: Vec<markup.md.Span> = []
+    let pos: u64 = layout.body
+    while pos < table_bytes.len {
+        let nl: u64 = std.bytes.find_byte(table_bytes, pos, table_bytes.len, 10u8)
+        let row_bytes = table_bytes[pos..nl]
+        if row_bytes.len > 0u64 {
+            markup.md.split_table_row(row_bytes, mut cell_spans)
+            let row_range = span_to_range(batch.source_span(markup.md.Span { start: table_span.start + pos, end: table_span.start + nl }))
+            let row_cells: Vec<TableCellNode> = Vec.with_capacity(col_count)
+            let present: u64 = cell_spans.len()
+            for ci in 0..col_count {
+                if ci < present {
+                    let csp = cell_spans[ci]
+                    let abs_cell = markup.md.Span { start: table_span.start + pos + csp.start, end: table_span.start + pos + csp.end }
+                    let cell_range = span_to_range(batch.source_span(abs_cell))
+                    let cell_inlines = build_inlines_from_span(batch, abs_cell, true, mut inlines)
+                    row_cells.push(TableCellNode { range: cell_range, inlines: cell_inlines })
+                } else {
+                    row_cells.push(TableCellNode { range: ByteRange { start: row_range.end, end: row_range.end }, inlines: [] })
+                }
+            }
+            body.push(TableRowNode { range: row_range, cells: row_cells })
+        }
+        pos = if nl < table_bytes.len { nl + 1u64 } else { table_bytes.len }
+    }
+
+    BlockNode.Table { range: src_range, alignments, head, body }
+}
+
+/// Parse `src` according to `dialect` and return a complete AST with exact UTF-8 byte ranges
+/// for every block, inline, and delimiter.
+pub fn parse(src: str, dialect: Dialect) -> Document {
+    let flavor: markup.md.Flavor = match dialect {
+        .CommonMark => .CommonMark,
+        .Gfm | .SwiftMarkdown | .SwiftMarkdownNoSmart => .Gfm,
+    }
+    let bare_autolinks: bool = dialect is .Gfm
+    let smart: bool = dialect is .SwiftMarkdown
+    let src_bytes: [u8] = src
+    let root: Vec<BlockNode> = []
+    let stack: Vec<ContainerFrame> = []
+
+    let cfg = markup.md.StreamConfig { flavor, bare_autolinks, smart }
+    markup.md.parse_events_with(src, cfg) { batch, mut inlines =>
+        let evs = batch.events
+        let srcs = batch.sources
+        for i in 0..evs.len {
+            let ev = evs[i]
+            let sp = span_to_range(srcs[i])
+            match ev {
+                .Quote { count } => {
+                    for _ in 0..count {
+                        stack.push(.Quote { range: sp, children: [] })
+                    }
+                }
+                .EndQuote { count } => {
+                    for _ in 0..count {
+                        if pop_opt(mut stack) is .Some(frame) {
+                            if frame is .Quote { range, children } {
+                                push_block(mut root, mut stack, .BlockQuote { range, children })
+                            }
+                        }
+                    }
+                }
+                .Item { kind, position, task } => {
+                    let checkbox: Option<bool> = match task {
+                        .None => .None,
+                        .Unchecked => .Some(false),
+                        .Checked => .Some(true),
+                    }
+                    let marker_range = detect_list_marker(src_bytes, sp.start, sp.end)
+                    match position {
+                        .First { fit } => {
+                            let (is_ordered, start_index): (bool, u64) = match kind {
+                                .Bullet => (false, 1u64),
+                                .Ordered { start } => (true, start),
+                            }
+                            stack.push(.List {
+                                range: sp,
+                                is_ordered,
+                                start_index,
+                                tight: fit is .Tight,
+                                items: [],
+                            })
+                            stack.push(.Item { range: sp, marker_range, checkbox, children: [] })
+                        }
+                        .Next => {
+                            stack.push(.Item { range: sp, marker_range, checkbox, children: [] })
+                        }
+                    }
+                }
+                .EndItem => {
+                    close_current_item(mut root, mut stack)
+                }
+                .EndList { count, .. } => {
+                    for _ in 0..count {
+                        close_current_item(mut root, mut stack)
+                        if pop_opt(mut stack) is .Some(frame) {
+                            if frame is .List { range, is_ordered, start_index, tight, items } {
+                                let node: BlockNode = if is_ordered {
+                                    .OrderedList { range, start_index, tight, items }
+                                } else {
+                                    .UnorderedList { range, tight, items }
+                                }
+                                push_block(mut root, mut stack, move node)
+                            }
+                        }
+                    }
+                }
+                .Heading { level, text } => {
+                    let content_range = span_to_range(batch.source_span(text))
+                    let (open_delim, close_delim, is_setext) = detect_heading_delims(src_bytes, sp, content_range, level.to_u8())
+                    let inl = build_inlines_from_span(batch, text, false, mut inlines)
+                    push_block(mut root, mut stack, .Heading {
+                        level: level.to_u8(),
+                        range: sp,
+                        open_delim,
+                        close_delim,
+                        content_range,
+                        is_setext,
+                        inlines: inl,
+                    })
+                }
+                .Para { text, .. } => {
+                    let tight: bool = markup.md.is_tight_para(evs, i)
+                    let inl = build_inlines_from_span(batch, text, false, mut inlines)
+                    push_block(mut root, mut stack, .Paragraph { range: sp, inlines: inl, tight })
+                }
+                .Rule => {
+                    push_block(mut root, mut stack, .ThematicBreak { range: sp })
+                }
+                .Code { info, text } => {
+                    let (is_fenced, open_delim, close_delim) = detect_code_delims(src_bytes, sp)
+                    let info_bytes = info.slice(batch.text)
+                    let info_str: str = std.text.from_utf8_lossy(info_bytes)
+                    let info_range: Option<ByteRange> = if info_bytes.len > 0u64 {
+                        .Some(span_to_range(batch.source_span(info)))
+                    } else {
+                        .None
+                    }
+                    let code_str: str = std.text.from_utf8_lossy(text.slice(batch.text))
+                    push_block(mut root, mut stack, .CodeBlock {
+                        range: sp, open_delim, close_delim,
+                        info: info_str, info_range, code: code_str, is_fenced,
+                    })
+                }
+                .Raw { text } => {
+                    let html_str: str = std.text.from_utf8_lossy(text.slice(batch.text))
+                    push_block(mut root, mut stack, .HtmlBlock { range: sp, html: html_str })
+                }
+                .Table { text, layout } => {
+                    let tbl = build_table(batch, sp, text, layout, mut inlines)
+                    push_block(mut root, mut stack, move tbl)
+                }
+            }
+        }
+    }
+
+    Document {
+        range: ByteRange { start: 0u64, end: src_bytes.len },
+        blocks: root,
+    }
+}

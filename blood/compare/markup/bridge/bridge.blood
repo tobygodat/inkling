@@ -1,0 +1,924 @@
+/// C-ABI staticlib bridge for comparing `blood/markup` against Apple's `swift-markdown`,
+/// `LiveMarkdown.swift`, `Rendered.swift`, and `ReferenceSheet.swift`.
+namespace markup_bridge
+
+priv fn write_out(src: [u8], mut out: [u8]) -> i64 {
+    if src.len > out.len { return -1i64 }
+    for i in 0..src.len {
+        out[i] = src[i]
+    }
+    src.len.to_i64()
+}
+
+priv fn decode_dialect(d: u32) -> markup.Dialect {
+    if d == 0u32 { .CommonMark }
+    else if d == 1u32 { .Gfm }
+    else if d == 2u32 { .SwiftMarkdown }
+    else { .SwiftMarkdownNoSmart }
+}
+
+/// Render Markdown to HTML for CommonMark 0.31.2 and GFM spec verification.
+@export("mk_to_html")
+pub fn mk_to_html(src: [u8], dialect: u32, unsafe_html: u32, mut out: [u8]) -> i64 {
+    let s = std.text.from_utf8_lossy(src)
+    let html = markup.to_html(s, decode_dialect(dialect), unsafe_html != 0u32)
+    write_out(html, mut out)
+}
+
+/// Escape string for single-line deterministic dump.
+priv fn push_escaped(mut b: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    for c in bs {
+        if c == '\n' { b.push_str("\\n") }
+        else if c == '\r' { b.push_str("\\r") }
+        else if c == '\t' { b.push_str("\\t") }
+        else if c == '\\' { b.push_str("\\\\") }
+        else if c == '|' { b.push_str("\\p") }
+        else { b.push_byte(c) }
+    }
+}
+
+priv fn push_range(mut b: std.bytes.Bytes, r: markup.ByteRange) {
+    b.push_u64(r.start)
+    b.push_byte(':')
+    b.push_u64(r.end)
+}
+
+priv fn dump_inlines(nodes: [markup.InlineNode], depth: u64, mut b: std.bytes.Bytes) {
+    if depth > 64u64 { return }
+    for n in nodes {
+        for _ in 0..depth { b.push_byte(' ') }
+        match n {
+            .Text { range, text } => {
+                b.push_str("TEXT ")
+                push_range(mut b, range)
+                b.push_byte(' ')
+                push_escaped(mut b, text)
+                b.push_byte('\n')
+            }
+            .SoftBreak { range } => {
+                b.push_str("SOFTBREAK ")
+                push_range(mut b, range)
+                b.push_byte('\n')
+            }
+            .LineBreak { range } => {
+                b.push_str("LINEBREAK ")
+                push_range(mut b, range)
+                b.push_byte('\n')
+            }
+            .InlineCode { range, open_delim, close_delim, code } => {
+                b.push_str("CODE ")
+                push_range(mut b, range)
+                b.push_byte(' ')
+                push_range(mut b, open_delim)
+                b.push_byte(' ')
+                push_range(mut b, close_delim)
+                b.push_byte(' ')
+                push_escaped(mut b, code)
+                b.push_byte('\n')
+            }
+            .InlineHtml { range, html } => {
+                b.push_str("IHTML ")
+                push_range(mut b, range)
+                b.push_byte(' ')
+                push_escaped(mut b, html)
+                b.push_byte('\n')
+            }
+            .Emphasis { range, open_delim, close_delim, children } => {
+                b.push_str("EMPH ")
+                push_range(mut b, range)
+                b.push_byte(' ')
+                push_range(mut b, open_delim)
+                b.push_byte(' ')
+                push_range(mut b, close_delim)
+                b.push_byte('\n')
+                dump_inlines(children.view_of(), depth + 1u64, mut b)
+            }
+            .Strong { range, open_delim, close_delim, children } => {
+                b.push_str("STRONG ")
+                push_range(mut b, range)
+                b.push_byte(' ')
+                push_range(mut b, open_delim)
+                b.push_byte(' ')
+                push_range(mut b, close_delim)
+                b.push_byte('\n')
+                dump_inlines(children.view_of(), depth + 1u64, mut b)
+            }
+            .Strikethrough { range, open_delim, close_delim, children } => {
+                b.push_str("STRIKE ")
+                push_range(mut b, range)
+                b.push_byte(' ')
+                push_range(mut b, open_delim)
+                b.push_byte(' ')
+                push_range(mut b, close_delim)
+                b.push_byte('\n')
+                dump_inlines(children.view_of(), depth + 1u64, mut b)
+            }
+            .Link { range, open_delim, close_delim, destination, children, .. } => {
+                b.push_str("LINK ")
+                push_range(mut b, range)
+                b.push_byte(' ')
+                push_range(mut b, open_delim)
+                b.push_byte(' ')
+                push_range(mut b, close_delim)
+                b.push_byte(' ')
+                push_escaped(mut b, destination)
+                b.push_byte('\n')
+                dump_inlines(children.view_of(), depth + 1u64, mut b)
+            }
+            .Image { range, open_delim, close_delim, source, children, .. } => {
+                b.push_str("IMAGE ")
+                push_range(mut b, range)
+                b.push_byte(' ')
+                push_range(mut b, open_delim)
+                b.push_byte(' ')
+                push_range(mut b, close_delim)
+                b.push_byte(' ')
+                push_escaped(mut b, source)
+                b.push_byte('\n')
+                dump_inlines(children.view_of(), depth + 1u64, mut b)
+            }
+        }
+    }
+}
+
+priv fn dump_blocks(blocks: [markup.BlockNode], depth: u64, mut b: std.bytes.Bytes) {
+    if depth > 64u64 { return }
+    for blk in blocks {
+        for _ in 0..depth { b.push_byte(' ') }
+        match blk {
+            .Heading { level, range, open_delim, inlines, .. } => {
+                b.push_str("H")
+                b.push_u64(level.to_u64())
+                b.push_byte(' ')
+                push_range(mut b, range)
+                b.push_byte(' ')
+                push_range(mut b, open_delim)
+                b.push_byte('\n')
+                dump_inlines(inlines.view_of(), depth + 1u64, mut b)
+            }
+            .Paragraph { range, inlines, .. } => {
+                b.push_str("PARA ")
+                push_range(mut b, range)
+                b.push_byte('\n')
+                dump_inlines(inlines.view_of(), depth + 1u64, mut b)
+            }
+            .BlockQuote { range, children } => {
+                b.push_str("QUOTE ")
+                push_range(mut b, range)
+                b.push_byte('\n')
+                dump_blocks(children.view_of(), depth + 1u64, mut b)
+            }
+            .UnorderedList { range, items, .. } => {
+                b.push_str("UL ")
+                push_range(mut b, range)
+                b.push_byte('\n')
+                for it in items.view_of() {
+                    for _ in 0..(depth + 1u64) { b.push_byte(' ') }
+                    b.push_str("LI ")
+                    push_range(mut b, it.range)
+                    b.push_byte(' ')
+                    match it.checkbox {
+                        .None => b.push_byte('-'),
+                        .Some(false) => b.push_byte('U'),
+                        .Some(true) => b.push_byte('C'),
+                    }
+                    b.push_byte('\n')
+                    dump_blocks(it.children.view_of(), depth + 2u64, mut b)
+                }
+            }
+            .OrderedList { range, start_index, items, .. } => {
+                b.push_str("OL ")
+                b.push_u64(start_index)
+                b.push_byte(' ')
+                push_range(mut b, range)
+                b.push_byte('\n')
+                for it in items.view_of() {
+                    for _ in 0..(depth + 1u64) { b.push_byte(' ') }
+                    b.push_str("LI ")
+                    push_range(mut b, it.range)
+                    b.push_byte(' ')
+                    match it.checkbox {
+                        .None => b.push_byte('-'),
+                        .Some(false) => b.push_byte('U'),
+                        .Some(true) => b.push_byte('C'),
+                    }
+                    b.push_byte('\n')
+                    dump_blocks(it.children.view_of(), depth + 2u64, mut b)
+                }
+            }
+            .CodeBlock { range, code, .. } => {
+                b.push_str("CODEBLOCK ")
+                push_range(mut b, range)
+                b.push_byte(' ')
+                push_escaped(mut b, code)
+                b.push_byte('\n')
+            }
+            .ThematicBreak { range } => {
+                b.push_str("RULE ")
+                push_range(mut b, range)
+                b.push_byte('\n')
+            }
+            .HtmlBlock { range, html } => {
+                b.push_str("HTML ")
+                push_range(mut b, range)
+                b.push_byte(' ')
+                push_escaped(mut b, html)
+                b.push_byte('\n')
+            }
+            .Table { range, head, body, .. } => {
+                b.push_str("TABLE ")
+                push_range(mut b, range)
+                b.push_byte('\n')
+                for _ in 0..(depth + 1u64) { b.push_byte(' ') }
+                b.push_str("THEAD\n")
+                for c in head.cells.view_of() {
+                    for _ in 0..(depth + 2u64) { b.push_byte(' ') }
+                    b.push_str("CELL ")
+                    push_range(mut b, c.range)
+                    b.push_byte('\n')
+                    dump_inlines(c.inlines.view_of(), depth + 3u64, mut b)
+                }
+                for row in body.view_of() {
+                    for _ in 0..(depth + 1u64) { b.push_byte(' ') }
+                    b.push_str("TROW\n")
+                    for c in row.cells.view_of() {
+                        for _ in 0..(depth + 2u64) { b.push_byte(' ') }
+                        b.push_str("CELL ")
+                        push_range(mut b, c.range)
+                        b.push_byte('\n')
+                        dump_inlines(c.inlines.view_of(), depth + 3u64, mut b)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Parse Markdown into AST and dump structure + byte ranges.
+@export("mk_parse_ast")
+pub fn mk_parse_ast(src: [u8], dialect: u32, mut out: [u8]) -> i64 {
+    let s = std.text.from_utf8_lossy(src)
+    let doc = markup.parse(s, decode_dialect(dialect))
+    let b = std.bytes.Bytes.with_capacity(src.len * 2u64 + 64u64)
+    dump_blocks(doc.blocks.view_of(), 0u64, mut b)
+    write_out(b.view_of(), mut out)
+}
+
+priv fn push_u16_range(mut b: std.bytes.Bytes, r: markup.Utf16Range) {
+    b.push_u64(r.location)
+    b.push_byte(':')
+    b.push_u64(r.location + r.length)
+}
+
+priv fn push_block_kind(mut b: std.bytes.Bytes, k: markup.LiveBlockKind) {
+    match k {
+        .Blank => b.push_str("BLANK"),
+        .Body => b.push_str("BODY"),
+        .Heading { level, is_first } => {
+            b.push_str("H")
+            b.push_u64(level.to_u64())
+            b.push_str(if is_first { "F" } else { "N" })
+        }
+        .ThematicBreak => b.push_str("RULE"),
+        .Blockquote => b.push_str("QUOTE"),
+        .ListItem { indent_level, is_ordered } => {
+            b.push_str(if is_ordered { "OL" } else { "UL" })
+            b.push_u64(indent_level.to_u64())
+        }
+        .CodeBlock { top, bottom, is_fence } => {
+            b.push_str("CODE")
+            b.push_byte(if top { 'T' } else { '-' })
+            b.push_byte(if bottom { 'B' } else { '-' })
+            b.push_byte(if is_fence { 'F' } else { 'C' })
+        }
+    }
+}
+
+priv fn push_live_line(mut b: std.bytes.Bytes, idx: markup.Utf16Index, src: [u8], ln: markup.LiveStyledLine) {
+    b.push_str("L ")
+    push_u16_range(mut b, idx.range_to_utf16(src, ln.line_range))
+    b.push_byte(' ')
+    push_block_kind(mut b, ln.block)
+    b.push_byte(' ')
+    b.push_byte(if ln.hiding_syntax { '1' } else { '0' })
+    b.push_byte('\n')
+    for run in ln.runs.view_of() {
+        b.push_str("R ")
+        push_u16_range(mut b, idx.range_to_utf16(src, run.range))
+        b.push_byte(' ')
+        match run.op {
+            .Mark { kind, hidden } => {
+                b.push_str(if hidden { "MH " } else { "MV " })
+                match kind {
+                    .HeadingPrefix => b.push_str("HP"),
+                    .BlockquotePrefix => b.push_str("QP"),
+                    .ListMarker => b.push_str("LM"),
+                    .FenceLine => b.push_str("FL"),
+                    .Escape => b.push_str("ES"),
+                    .CodeTicks => b.push_str("CT"),
+                    .LinkOpen => b.push_str("LO"),
+                    .LinkTail => b.push_str("LT"),
+                    .StrikethroughDelim => b.push_str("SD"),
+                    .EmphasisDelim => b.push_str("ED"),
+                }
+            }
+            .ListMarker => b.push_str("LM"),
+            .Emphasis { style } => match style {
+                .Regular => b.push_str("ER"),
+                .Bold => b.push_str("EB"),
+                .Italic => b.push_str("EI"),
+                .BoldItalic => b.push_str("EBI"),
+            },
+            .InlineCode => b.push_str("IC"),
+            .Strikethrough => b.push_str("ST"),
+            .LinkLabel { .. } => b.push_str("LL"),
+        }
+        b.push_byte('\n')
+    }
+}
+
+priv fn push_typing(mut b: std.bytes.Bytes, t: markup.LiveTypingStyle) {
+    match t {
+        .Body => b.push_str("BODY"),
+        .Heading { level, is_first } => {
+            b.push_str("H")
+            b.push_u64(level.to_u64())
+            b.push_str(if is_first { "F" } else { "N" })
+        }
+        .Blockquote => b.push_str("QUOTE"),
+        .CodeBlock { top, bottom } => {
+            b.push_str("CODE")
+            b.push_byte(if top { 'T' } else { '-' })
+            b.push_byte(if bottom { 'B' } else { '-' })
+        }
+        .ThematicBreak => b.push_str("RULE"),
+    }
+}
+
+/// Run `LiveStyler` on `src` (with optional UTF-8 selection reveal) and dump UTF-16 ranges & semantic styles.
+@export("mk_live_style")
+pub fn mk_live_style(src: [u8], hides_syntax: u32, sel_has: u32, sel_start: u64, sel_end: u64, mut out: [u8]) -> i64 {
+    let styler = markup.LiveStyler.new(hides_syntax != 0u32)
+    let lines = styler.restyle_all(src).lines
+    let idx = markup.Utf16Index.build(src)
+    if sel_has != 0u32 {
+        let revs = styler.reveal(src, .Some(markup.ByteRange { start: sel_start, end: sel_end }))
+        for rev in move revs {
+            if rev.full_restyle {
+                lines = move rev.lines
+            } else {
+                let rstart: u64 = rev.restyled_range.start
+                let rend: u64 = rev.restyled_range.end
+                let head: Vec<markup.LiveStyledLine> = []
+                let tail: Vec<markup.LiveStyledLine> = []
+                for ln in move lines {
+                    if ln.line_range.end <= rstart { head.push(move ln) }
+                    else if ln.line_range.start >= rend { tail.push(move ln) }
+                }
+                let updated: Vec<markup.LiveStyledLine> = []
+                for ln in move head { updated.push(move ln) }
+                for il in move rev.lines { updated.push(move il) }
+                for ln in move tail { updated.push(move ln) }
+                lines = move updated
+            }
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(src.len * 2u64 + 64u64)
+    for ln in lines.view_of() {
+        push_live_line(mut b, idx, src, ln)
+    }
+    b.push_str("T ")
+    push_typing(mut b, styler.typing_style(src, 0u64))
+    b.push_byte(' ')
+    push_typing(mut b, styler.typing_style(src, sel_start))
+    b.push_byte(' ')
+    push_typing(mut b, styler.typing_style(src, src.len))
+    b.push_byte('\n')
+    write_out(b.view_of(), mut out)
+}
+
+priv fn lines_equal(a: markup.LiveStyledLine, b: markup.LiveStyledLine) -> bool {
+    if a.line_range != b.line_range || a.content_range != b.content_range || a.block != b.block || a.hiding_syntax != b.hiding_syntax {
+        return false
+    }
+    if a.runs.len() != b.runs.len() { return false }
+    for i in 0..a.runs.len() {
+        if a.runs[i] != b.runs[i] { return false }
+    }
+    true
+}
+
+/// Apply incremental edit `(old_src -> new_src)` at post-edit byte range `[edit_start, edit_end)`
+/// with length change `delta`, splice incremental result into previous lines, and verify exact
+/// equality against a fresh `restyle_all(new_src)`.
+/// Returns: 1 if exact match, 0 if mismatch.
+@export("mk_live_check_incremental")
+pub fn mk_live_check_incremental(
+    old_src: [u8],
+    new_src: [u8],
+    edit_start: u64,
+    edit_end: u64,
+    delta: i64,
+    hides_syntax: u32,
+    sel_has: u32,
+    sel_start: u64,
+    sel_end: u64,
+) -> i32 {
+    let inc_styler = markup.LiveStyler.new(hides_syntax != 0u32)
+    if sel_has != 0u32 {
+        let _ = inc_styler.reveal(old_src, .Some(markup.ByteRange { start: sel_start, end: sel_end }))
+    }
+    let before = inc_styler.restyle_all(old_src)
+    let inc = inc_styler.restyle_edited(new_src, markup.ByteRange { start: edit_start, end: edit_end }, delta)
+
+    let full_styler = markup.LiveStyler.new(hides_syntax != 0u32)
+    if sel_has != 0u32 {
+        let _ = full_styler.reveal(new_src, .Some(markup.ByteRange { start: sel_start, end: sel_end }))
+    }
+    let full = full_styler.restyle_all(new_src)
+
+    if inc.full_restyle {
+        if inc.lines.len() != full.lines.len() { return 0i32 }
+        for i in 0..inc.lines.len() {
+            if !lines_equal(inc.lines[i], full.lines[i]) { return 0i32 }
+        }
+        return 1i32
+    }
+
+    // Splice `inc.lines` into `before.lines` (shifting lines after edit by `delta`) and compare every line to `full.lines`!
+    let rstart: u64 = inc.restyled_range.start
+    let rend: u64 = inc.restyled_range.end
+    let old_rend: u64 = (rend.to_i64() - delta).to_u64()
+
+    let head: Vec<markup.LiveStyledLine> = []
+    let tail: Vec<markup.LiveStyledLine> = []
+    for ln in move before.lines {
+        if ln.line_range.end <= rstart {
+            head.push(move ln)
+        } else if ln.line_range.start >= old_rend {
+            let nl = shift_line(move ln, delta)
+            tail.push(move nl)
+        }
+    }
+    let final_lines: Vec<markup.LiveStyledLine> = []
+    for ln in move head { final_lines.push(move ln) }
+    for il in move inc.lines { final_lines.push(move il) }
+    for ln in move tail { final_lines.push(move ln) }
+
+    if final_lines.len() != full.lines.len() { return 0i32 }
+    for i in 0..final_lines.len() {
+        if !lines_equal(final_lines[i], full.lines[i]) { return 0i32 }
+    }
+    1i32
+}
+
+@overflow(wrap)
+priv fn shift_range(r: markup.ByteRange, delta: i64) -> markup.ByteRange {
+    markup.ByteRange {
+        start: (r.start.to_i64() + delta).to_u64(),
+        end: (r.end.to_i64() + delta).to_u64(),
+    }
+}
+
+priv fn shift_line(move ln: markup.LiveStyledLine, delta: i64) -> markup.LiveStyledLine {
+    let shifted_runs: Vec<markup.LiveStyleRun> = Vec.with_capacity(ln.runs.len())
+    for r in move ln.runs {
+        let op: markup.LiveStyleOp = match r.op {
+            .LinkLabel { target, is_image } => .LinkLabel { target: shift_range(target, delta), is_image },
+            other => other,
+        }
+        shifted_runs.push(markup.LiveStyleRun { range: shift_range(r.range, delta), op })
+    }
+    markup.LiveStyledLine {
+        line_range: shift_range(ln.line_range, delta),
+        content_range: shift_range(ln.content_range, delta),
+        block: ln.block,
+        hiding_syntax: ln.hiding_syntax,
+        runs: shifted_runs,
+    }
+}
+
+/// Run a multi-edit sequence of `edit_count` random edits in Blood and return number of mismatches
+/// against a fresh `restyle_all` after EVERY single edit!
+@overflow(wrap)
+@export("mk_live_fuzz_edits")
+pub fn mk_live_fuzz_edits(seed: u64, edit_count: u64) -> u64 {
+    let rng: u64 = seed ^ 0x9e37_79b9_7f4a_7c15u64
+    let doc = std.bytes.Bytes.new()
+    doc.push_str("# Initial Heading\n\nSome **bold** and *italic* and `code` with [link](https://example.com).\n\n> Quoted *text*\n\n- item one\n- item two\n\n```\nlet a = 1\n```\n")
+    let styler = markup.LiveStyler.new(false)
+    let current = styler.restyle_all(doc.view_of()).lines
+    let mismatches: u64 = 0u64
+
+    let atoms: [str; 20] = [
+        "a", " ", "\n", "*", "_", "`", "~", "#", ">", "-", "[", "]", "(u)", "```", "~~~", "🌲",
+        "e\u{0301}", "# Pasted Heading\n\n> quoted *text*\n", "\n```swift\nlet x = 1\n```\n",
+        "\r\n- item **one**\r\n- item ~~two~~\r\n"
+    ]
+
+    for step in 0..edit_count {
+        rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+        let old_len: u64 = doc.len()
+        // Pick an edit point on a UTF-8 char boundary
+        let raw_pos: u64 = if old_len == 0u64 { 0u64 } else { (rng >> 16u64) % (old_len + 1u64) }
+        let dview = doc.view_of()
+        let pos: u64 = raw_pos
+        while pos > 0u64 && pos < old_len && (dview[pos] & 0xc0u8) == 0x80u8 { pos -= 1u64 }
+
+        rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+        let op_kind: u64 = (rng >> 32u64) % 3u64
+        let next_doc = std.bytes.Bytes.with_capacity(old_len + 64u64)
+        let edit_start: u64 = pos
+        let edit_end: u64 = pos
+        let delta: i64 = 0i64
+
+        if op_kind == 0u64 || old_len < 16u64 {
+            // Insert atom (single char or multi-line paste)
+            let atom = atoms[((rng >> 8u64) % 20u64)]
+            let abs: [u8] = atom
+            if pos > 0u64 { next_doc.push_bytes(dview[0u64..pos]) }
+            next_doc.push_bytes(abs)
+            if pos < old_len { next_doc.push_bytes(dview[pos..old_len]) }
+            edit_end = pos + abs.len
+            delta = abs.len.to_i64()
+        } else if op_kind == 1u64 && pos < old_len {
+            // Delete 1..24 bytes snapped to char boundary
+            let del_max: u64 = std.num.min<u64>(24u64, old_len - pos)
+            let del_end: u64 = pos + 1u64 + ((rng >> 8u64) % del_max)
+            while del_end < old_len && (dview[del_end] & 0xc0u8) == 0x80u8 { del_end += 1u64 }
+            if pos > 0u64 { next_doc.push_bytes(dview[0u64..pos]) }
+            if del_end < old_len { next_doc.push_bytes(dview[del_end..old_len]) }
+            edit_end = pos
+            delta = -((del_end - pos).to_i64())
+        } else {
+            // Replace 1..16 bytes with an atom or multi-line paste
+            let rep_end: u64 = if pos < old_len {
+                let rm: u64 = std.num.min<u64>(16u64, old_len - pos)
+                let re: u64 = pos + 1u64 + ((rng >> 8u64) % rm)
+                while re < old_len && (dview[re] & 0xc0u8) == 0x80u8 { re += 1u64 }
+                re
+            } else { pos }
+            let atom = atoms[((rng >> 20u64) % 20u64)]
+            let abs: [u8] = atom
+            if pos > 0u64 { next_doc.push_bytes(dview[0u64..pos]) }
+            next_doc.push_bytes(abs)
+            if rep_end < old_len { next_doc.push_bytes(dview[rep_end..old_len]) }
+            edit_end = pos + abs.len
+            delta = abs.len.to_i64() - (rep_end - pos).to_i64()
+        }
+
+        // Keep doc bounded around 20..800 bytes so we exercise many lines & fences rapidly
+        if next_doc.len() > 800u64 {
+            doc.clear()
+            doc.push_str("# Reset\n\n**alpha** _beta_ `gamma`\n\n```\ncode\n```\n")
+            current = styler.restyle_all(doc.view_of()).lines
+            continue
+        }
+
+        doc = move next_doc
+        let nview = doc.view_of()
+        let inc = styler.restyle_edited(nview, markup.ByteRange { start: edit_start, end: edit_end }, delta)
+
+        // Update `current` incrementally
+        let is_full: bool = inc.full_restyle
+        let rstart: u64 = inc.restyled_range.start
+        let rend: u64 = inc.restyled_range.end
+        let inc_lines = move inc.lines
+        if is_full {
+            current = move inc_lines
+        } else {
+            let old_rend: u64 = (rend.to_i64() - delta).to_u64()
+            let head: Vec<markup.LiveStyledLine> = []
+            let tail: Vec<markup.LiveStyledLine> = []
+            for ln in move current {
+                if ln.line_range.end <= rstart {
+                    head.push(move ln)
+                } else if ln.line_range.start >= old_rend {
+                    let shifted = shift_line(move ln, delta)
+                    tail.push(move shifted)
+                }
+            }
+            let updated: Vec<markup.LiveStyledLine> = []
+            for ln in move head { updated.push(move ln) }
+            for il in move inc_lines { updated.push(move il) }
+            for ln in move tail { updated.push(move ln) }
+            current = move updated
+        }
+
+        let check_styler = markup.LiveStyler.new(false)
+        let full = check_styler.restyle_all(nview)
+        let ok: bool = current.len() == full.lines.len()
+        if ok {
+            for i in 0..current.len() {
+                if !lines_equal(current[i], full.lines[i]) { ok = false; break }
+            }
+        }
+        if !ok {
+            mismatches += 1u64
+            current = move full.lines
+        }
+        let _ = step
+    }
+    mismatches
+}
+
+/// Apply an incremental edit `(old_src -> new_src)` at post-edit byte range `[edit_start, edit_end)`
+/// with length change `delta`, splice the incremental result into the prior lines, and serialize the
+/// resulting UTF-16 line/run dump so Swift can compare Blood incremental directly against Swift's
+/// `LiveMarkdownStyler.restyleEdited` cell-by-cell in UTF-16 units!
+@overflow(wrap)
+@export("mk_live_apply_edit")
+pub fn mk_live_apply_edit(
+    old_src: [u8],
+    new_src: [u8],
+    edit_start: u64,
+    edit_end: u64,
+    delta: i64,
+    hides_syntax: u32,
+    mut out: [u8],
+) -> i64 {
+    let styler = markup.LiveStyler.new(hides_syntax != 0u32)
+    let before = styler.restyle_all(old_src)
+    let inc = styler.restyle_edited(new_src, markup.ByteRange { start: edit_start, end: edit_end }, delta)
+    let final_lines: Vec<markup.LiveStyledLine> = if inc.full_restyle {
+        move inc.lines
+    } else {
+        let rstart: u64 = inc.restyled_range.start
+        let rend: u64 = inc.restyled_range.end
+        let old_rend: u64 = (rend.to_i64() - delta).to_u64()
+        let head: Vec<markup.LiveStyledLine> = []
+        let tail: Vec<markup.LiveStyledLine> = []
+        for ln in move before.lines {
+            if ln.line_range.end <= rstart { head.push(move ln) }
+            else if ln.line_range.start >= old_rend {
+                let nl = shift_line(move ln, delta)
+                tail.push(move nl)
+            }
+        }
+        let merged: Vec<markup.LiveStyledLine> = []
+        for ln in move head { merged.push(move ln) }
+        for il in move inc.lines { merged.push(move il) }
+        for ln in move tail { merged.push(move ln) }
+        move merged
+    }
+    let idx = markup.Utf16Index.build(new_src)
+    let b = std.bytes.Bytes.with_capacity(new_src.len * 2u64 + 64u64)
+    for ln in final_lines.view_of() {
+        push_live_line(mut b, idx, new_src, ln)
+    }
+    write_out(b.view_of(), mut out)
+}
+
+/// Benchmark Blood `LiveStyler.restyle_edited` on single-character keystrokes at offset 0 of
+/// a draft (e.g. 5,000-word or 50,000-word), returning fastest/median/worst in nanoseconds
+/// packed as 3 little-endian u64s in `out`.
+@export("mk_live_bench_5000")
+pub fn mk_live_bench_5000(draft: [u8], typed: [u8], mut out: [u8]) -> i64 {
+    if out.len < 24u64 { return -1i64 }
+    let samples: Vec<u64> = Vec.with_capacity(typed.len)
+    provide { std.sys.Host } {
+        let doc = std.bytes.Bytes.with_capacity(draft.len + typed.len)
+        doc.push_bytes(draft)
+        let styler = markup.LiveStyler.new(true)
+        let _ = styler.restyle_all(doc.view_of())
+
+        for k in 0..typed.len {
+            let ch: u8 = typed[k]
+            // Insert single character at position `k` (exact mirror of `MacSnapshots.swift`)
+            let cur = doc.view_of()
+            let next = std.bytes.Bytes.with_capacity(cur.len + 1u64)
+            if k > 0u64 { next.push_bytes(cur[0u64..k]) }
+            next.push_byte(ch)
+            next.push_bytes(cur[k..cur.len])
+            doc = move next
+            let view = doc.view_of()
+            let timer = std.time.Timer.start()
+            let _ = styler.restyle_edited(view, markup.ByteRange { start: k, end: k + 1u64 }, 1i64)
+            samples.push(timer.elapsed_ns())
+        }
+    }
+    samples.sort()
+    let n: u64 = samples.len()
+    let fastest: u64 = if n > 0u64 { samples[0u64] } else { 0u64 }
+    let median: u64 = if n > 0u64 { samples[n / 2u64] } else { 0u64 }
+    let worst: u64 = if n > 0u64 { samples[n - 1u64] } else { 0u64 }
+    std.bytes.store_u64_le_slice(mut out, 0u64, fastest)
+    std.bytes.store_u64_le_slice(mut out, 8u64, median)
+    std.bytes.store_u64_le_slice(mut out, 16u64, worst)
+    24i64
+}
+
+/// Render a single-chapter or multi-chapter book (chapters packed in `ch_payload` as
+/// `[u32 title_len (0xffffffff=none), title_bytes, u32 label_len, label_bytes, u32 text_len, text_bytes]...`)
+/// and serialize rendered text, chapters/prose UTF-16 spans, style spans, source runs, note lookup,
+/// and excerpt for exact comparison against `Rendered.swift` & `ReferenceSheet.swift`.
+@overflow(wrap)
+@export("mk_render_reader")
+pub fn mk_render_reader(
+    is_article: u32,
+    platform: u32,
+    title: [u8],
+    byline_has: u32,
+    byline: [u8],
+    ch_payload: [u8],
+    pic_allow_all: u32,
+    mut out: [u8],
+) -> i64 {
+    let chapters: Vec<markup.ChapterInput> = []
+    let p: u64 = 0u64
+    let n: u64 = ch_payload.len
+    while p + 4u64 <= n {
+        let tlen: u32 = std.bytes.load_u32_le(ch_payload, p)
+        p += 4u64
+        let ctitle: Option<str> = if tlen == 0xffff_ffffu32 {
+            .None
+        } else {
+            let tl: u64 = tlen.to_u64()
+            if p + tl > n { break }
+            let s = std.text.from_utf8_lossy(ch_payload[p..p + tl])
+            p += tl
+            .Some(s)
+        }
+        if p + 4u64 > n { break }
+        let llen: u64 = std.bytes.load_u32_le(ch_payload, p).to_u64()
+        p += 4u64
+        if p + llen > n { break }
+        let clabel = std.text.from_utf8_lossy(ch_payload[p..p + llen])
+        p += llen
+        if p + 4u64 > n { break }
+        let xlen: u64 = std.bytes.load_u32_le(ch_payload, p).to_u64()
+        p += 4u64
+        if p + xlen > n { break }
+        let ctext = std.text.from_utf8_lossy(ch_payload[p..p + xlen])
+        p += xlen
+        chapters.push(markup.ChapterInput { title: ctitle, label: clabel, text: ctext })
+    }
+    let book = markup.BookInput {
+        id: "cmp",
+        title: std.text.from_utf8_lossy(title),
+        author: .None,
+        kind: if is_article != 0u32 { .Article } else { .Book },
+        excerpt: .None,
+        chapters,
+    }
+    let by: Option<str> = if byline_has != 0u32 { .Some(std.text.from_utf8_lossy(byline)) } else { .None }
+    let plat: markup.ReaderPlatform = if platform != 0u32 { .IOS } else { .MacOS }
+    let allow_pics: bool = pic_allow_all != 0u32
+    let rendered = markup.render_book(book, by, plat, { _ => allow_pics })
+    let tb: [u8] = rendered.text
+    let idx = markup.Utf16Index.build(tb)
+
+    let b = std.bytes.Bytes.with_capacity(tb.len * 2u64 + 256u64)
+    b.push_str("TEXT ")
+    push_escaped(mut b, rendered.text)
+    b.push_byte('\n')
+    for cr in rendered.chapters.view_of() {
+        b.push_str("CHAP ")
+        push_u16_range(mut b, idx.range_to_utf16(tb, cr))
+        b.push_byte('\n')
+    }
+    for pr in rendered.prose.view_of() {
+        b.push_str("PROSE ")
+        push_u16_range(mut b, idx.range_to_utf16(tb, pr))
+        b.push_byte('\n')
+    }
+    for sp in rendered.styles.view_of() {
+        b.push_str("STY ")
+        push_u16_range(mut b, idx.range_to_utf16(tb, sp.range))
+        b.push_byte(' ')
+        match sp.face {
+            .Reading => b.push_byte('R'),
+            .Interface => b.push_byte('I'),
+            .Monospace => b.push_byte('M'),
+        }
+        match sp.color {
+            .Ink => b.push_byte('I'),
+            .Muted => b.push_byte('M'),
+            .Link => b.push_byte('L'),
+        }
+        b.push_byte(if sp.bold { 'B' } else { '-' })
+        b.push_byte(if sp.italic { 'I' } else { '-' })
+        b.push_byte(if sp.strike { 'S' } else { '-' })
+        b.push_byte(if sp.code { 'C' } else { '-' })
+        b.push_byte(if sp.link_styled { 'U' } else { '-' })
+        b.push_byte(if sp.superscript { '^' } else { '-' })
+        if sp.link is .Some(lt) {
+            b.push_byte(' ')
+            match lt {
+                .Chapter { index } => { b.push_str("inkling-chapter:"); b.push_u64(index) }
+                .Done => b.push_str("inkling-done:"),
+                .Finish => b.push_str("inkling-finish:"),
+                .Note { chapter, number } => { b.push_str("inkling-note:"); b.push_u64(chapter); b.push_byte(':'); b.push_u64(number) }
+                .Location { chapter, byte } => { b.push_str("inkling-location:"); b.push_u64(chapter); b.push_byte(':'); b.push_u64(byte) }
+                .External { url } => push_escaped(mut b, url),
+            }
+        }
+        b.push_byte('\n')
+    }
+    for run in rendered.runs.view_of() {
+        b.push_str("RUN ")
+        b.push_u64(run.chapter.to_u64())
+        b.push_byte(' ')
+        push_u16_range(mut b, idx.range_to_utf16(tb, run.rendered))
+        b.push_byte(' ')
+        push_range(mut b, run.source)
+        b.push_byte(' ')
+        push_escaped(mut b, run.text)
+        b.push_byte('\n')
+    }
+    for pic in rendered.pictures.view_of() {
+        b.push_str("PIC ")
+        b.push_u64(pic.chapter.to_u64())
+        b.push_byte(' ')
+        b.push_u64(idx.to_utf16(tb, pic.location))
+        b.push_byte(' ')
+        push_escaped(mut b, pic.source)
+        b.push_byte('|')
+        push_escaped(mut b, pic.caption)
+        b.push_byte('\n')
+    }
+    // Also dump ReferenceSheet note(1) and build_excerpt
+    if book.chapters.len() > 0u64 {
+        if markup.lookup_note(book.chapters[0u64].text, 1u64) is .Some(n1) {
+            b.push_str("NOTE1 ")
+            push_escaped(mut b, n1)
+            b.push_byte('\n')
+        }
+    }
+    let ex = markup.build_excerpt(book)
+    for ep in ex.paragraphs.view_of() {
+        b.push_str("EX ")
+        push_escaped(mut b, ep.text)
+        b.push_byte('\n')
+    }
+    // Highlight passage/range roundtrip probes at 3 positions across the rendered text
+    let u16_total: u64 = idx.to_utf16(tb, tb.len)
+    if u16_total >= 12u64 {
+        let probes: [u64; 3] = [u16_total / 5u64, u16_total / 2u64, (u16_total * 4u64) / 5u64]
+        for ploc in probes {
+            let plen: u64 = std.num.min<u64>(24u64, u16_total - ploc)
+            if plen > 0u64 {
+                let pr = markup.Utf16Range { location: ploc, length: plen }
+                if rendered.passage_for_utf16(idx, pr, 0u64) is .Some(pas) {
+                    b.push_str("HPROBE ")
+                    b.push_u64(ploc)
+                    b.push_byte(':')
+                    b.push_u64(plen)
+                    b.push_byte(' ')
+                    b.push_u64(pas.chapter.to_u64())
+                    b.push_byte(':')
+                    b.push_u64(pas.start)
+                    b.push_byte(':')
+                    b.push_u64(pas.end)
+                    if rendered.range_of_utf16(idx, pas) is .Some(back) {
+                        b.push_byte(' ')
+                        b.push_u64(back.location)
+                        b.push_byte(':')
+                        b.push_u64(back.length)
+                    } else {
+                        b.push_str(" NONE")
+                    }
+                    b.push_byte('\n')
+                }
+            }
+        }
+    }
+    write_out(b.view_of(), mut out)
+}
+
+/// Compute `picture_fit_metrics` and serialize `(width, height, decode_pixels)` as 3 f64 LEs.
+@export("mk_picture_metrics")
+pub fn mk_picture_metrics(
+    pixel_w: f64,
+    pixel_h: f64,
+    orientation: u32,
+    dpi_w: f64,
+    dpi_h: f64,
+    col_w: f64,
+    scale: f64,
+    is_ios: u32,
+    mut out: [u8],
+) -> i64 {
+    if out.len < 24u64 { return -1i64 }
+    let plat: markup.ReaderPlatform = if is_ios != 0u32 { .IOS } else { .MacOS }
+    let m = markup.picture_fit_metrics(pixel_w, pixel_h, orientation, dpi_w, dpi_h, col_w, scale, plat)
+    std.bytes.store_u64_le_slice(mut out, 0u64, m.width.to_bits())
+    std.bytes.store_u64_le_slice(mut out, 8u64, m.height.to_bits())
+    std.bytes.store_u64_le_slice(mut out, 16u64, m.decode_pixels.to_bits())
+    24i64
+}
+
+/// Check UTF-8 <-> UTF-16 conversions (both direct and `Utf16Index`) on `src` for `u8_off` and `u16_off`.
+/// Writes 5 little-endian u64s into `out`: [utf16_len, direct_u8_to_u16, idx_u8_to_u16, direct_u16_to_u8, idx_u16_to_u8].
+@export("mk_utf16_check")
+pub fn mk_utf16_check(src: [u8], u8_off: u64, u16_off: u64, mut out: [u8]) -> i64 {
+    if out.len < 40u64 { return -1i64 }
+    let idx = markup.Utf16Index.build(src)
+    std.bytes.store_u64_le_slice(mut out, 0u64, markup.utf16_len(src))
+    std.bytes.store_u64_le_slice(mut out, 8u64, markup.utf8_to_utf16(src, u8_off))
+    std.bytes.store_u64_le_slice(mut out, 16u64, idx.to_utf16(src, u8_off))
+    std.bytes.store_u64_le_slice(mut out, 24u64, markup.utf16_to_utf8(src, u16_off))
+    std.bytes.store_u64_le_slice(mut out, 32u64, idx.to_utf8(src, u16_off))
+    40i64
+}
