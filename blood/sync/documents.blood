@@ -47,6 +47,7 @@ pub struct LocalDoc {
 priv struct ListedDoc {
     id: str
     version: u64
+    saved_at: u64
     deleted: bool
 }
 
@@ -172,19 +173,22 @@ priv fn parse_listed_docs(bytes: [u8]) -> Vec<ListedDoc> fails { std.json.Bad } 
         if !(ecur.kind()? is .Object) { fail json_bad(ecur.offset(), "ListedDoc") }
         let id: Option<str> = .None
         let version: Option<u64> = .None
+        let saved_at: u64 = 0
         let deleted = false
         while ecur.next_field()? is .Some(f) {
             if f.key_eq("id") {
                 id = .Some(f.value.as_str()?)
             } else if f.key_eq("version") {
                 version = .Some(f.value.as_u64()?)
+            } else if f.key_eq("saved_at") {
+                saved_at = f.value.as_u64()?
             } else if f.key_eq("deleted") {
                 deleted = f.value.as_bool()?
             }
         }
         let .Some(id_s) = id else { fail json_bad(0, "id") }
         let .Some(v) = version else { fail json_bad(0, "version") }
-        out.push(ListedDoc { id: id_s, version: v, deleted })
+        out.push(ListedDoc { id: id_s, version: v, saved_at, deleted })
     }
     out
 }
@@ -221,7 +225,8 @@ priv fn parse_stored_doc(bytes: [u8]) -> StoredDoc fails { std.json.Bad } {
 /// conflict's second copy, from the ids already taken.
 ///
 /// Only a delete deletes. A document the server has no record of, or has at a version older than
-/// the base, was lost there, and is compared anew. One whose file can't be read is left alone.
+/// the base, was lost there, and is compared anew. So is one at the base's version with another
+/// text: the server lost it and counted back up. One whose file can't be read is left alone.
 pub fn documents_sync(
     api: Api,
     state: DocState,
@@ -279,6 +284,20 @@ pub fn documents_sync(
         }
 
         let here_hash: Option<str> = .None
+        // The same version can be another text after such a loss. It is read before anything here
+        // goes over it, and when its date isn't the file's, which sync keeps the same.
+        if there is .Some(r) && base is .Some(b) && b.version == version {
+            let doubt = true
+            if here is .Some(l) {
+                let h = doc_hash(l.text)
+                doubt = l.saved_at != r.saved_at || h != b.hash
+                here_hash = .Some(h)
+            }
+            if doubt {
+                let now = doc_get(api, id)?
+                if now.deleted || doc_hash(now.text) != b.hash { base = .None }
+            }
+        }
 
         let changed_here = match (here.clone(), base.clone()) {
             (.Some(l), .Some(b)) => {
@@ -307,7 +326,7 @@ pub fn documents_sync(
         } else if changed_here && !changed_there {
             match here {
                 .Some(l) => {
-                    if doc_put_past(api, state.device, l, version, known)? is .Some(v) {
+                    if doc_put(api, state.device, id, l.text, l.saved_at, version, false)? is .Some(v) {
                         let h = here_hash ?? doc_hash(l.text)
                         out.agreed.push((id.clone(), .Some(Base { version: v, hash: h })))
                     }
@@ -328,7 +347,9 @@ pub fn documents_sync(
                     let expect = here_hash ?? doc_hash(l.text)
                     out.changes.push(DocChange.Remove { id: id.clone(), expect })
                 }
-                (.None, false) => {}
+                (.None, false) => {
+                    if known is .Some(_) { out.agreed.push((id.clone(), .None)) }
+                }
                 (maybe_here, true) => {
                     let r = doc_get(api, id)?
                     let new_base = Base { version: r.version, hash: doc_hash(r.text) }
@@ -407,7 +428,7 @@ pub fn documents_sync(
                             base: Base { version: v, hash: rh },
                         })
                     }
-                    if doc_put_past(api, state.device, l, mut_version, known)? is .Some(v) {
+                    if doc_put(api, state.device, id, l.text, l.saved_at, mut_version, false)? is .Some(v) {
                         out.agreed.push((id.clone(), .Some(Base { version: v, hash: local_hash })))
                     }
                 }
@@ -433,16 +454,6 @@ priv fn keep_copy(
         }
     }
     .None
-}
-
-/// Puts `l` up. A document the server lost starts again at 1, so one that was at 1 before goes up
-/// twice: another device still at 1 would otherwise take the new text for the one it has.
-priv fn doc_put_past(api: Api, device: str, l: LocalDoc, version: u64, known: Option<Base>) -> Option<u64> needs { Transport } fails { Error } {
-    let .Some(v) = doc_put(api, device, l.id, l.text, l.saved_at, version, false)? else { return .None }
-    if known is .Some(b) && b.version == v {
-        return doc_put(api, device, l.id, l.text, l.saved_at, v, false)?
-    }
-    .Some(v)
 }
 
 /// The new version, or `.None` when the server has moved on since `base`: the next sync sorts it out.

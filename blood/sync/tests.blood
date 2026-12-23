@@ -561,11 +561,18 @@ priv fn sorted_values(m: Map<str, str>) -> Vec<str> {
     vs
 }
 
+/// The date of a file holding `text`, as `Documents` keeps it: each "text N" here is written once.
+priv fn written_at(text: str) -> u64 {
+    let n: u64 = 0
+    for c in std.bytes.of_str(text) { if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u64() } }
+    n
+}
+
 priv fn run_mem_doc_sync(api: Api, dev: MemDevice) -> DocOutcome needs { Transport, host.Hash, std.sys.Clock } fails { Error } {
     let locals: Vec<LocalDoc> = []
     for id in sorted_keys(dev.disk) {
         if dev.disk.lookup(id) is .Some(text) {
-            locals.push(LocalDoc { id: id.clone(), text, saved_at: 1 })
+            locals.push(LocalDoc { id: id.clone(), text, saved_at: written_at(text) })
         }
     }
     let counter = std.sync.Shared.new_mutex(0u64)
@@ -763,9 +770,10 @@ priv fn mem_step(api: Api, mut dev: MemDevice) needs { Transport, host.Hash, std
     apply_mem_doc(move out, mut dev, false)
 }
 
-/// Two devices in step, whose server then goes back `back` steps, as after an empty or restored
-/// database. With any writing since, both end up the same and hold every text either of them has.
-priv fn run_lost_server(before: [(u64, u64)], since: [(u64, u64)], back: u64, first: u64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+/// Two devices, in step or not, whose server then goes back to before step `back`, as after an
+/// empty or restored database. With any writing since, both end up the same and hold every text
+/// either of them has that no writing replaced. In `before`: device, document, and which sync after.
+priv fn run_lost_server(before: [(u64, u64, u64)], since: [(u64, u64)], back: u64, first: u64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let fake = Fake.memory()
     defer fake.close()
     let rng = std.sync.Shared.new_mutex(78u64)
@@ -775,35 +783,30 @@ priv fn run_lost_server(before: [(u64, u64)], since: [(u64, u64)], back: u64, fi
         let a = MemDevice { disk: Map.new(), state: DocState { device: "mac", documents: Map.new() } }
         let b = MemDevice { disk: Map.new(), state: DocState { device: "phone", documents: Map.new() } }
         let written: u64 = 0
-        let at: u64 = back % before.len()
+        let replaced: Set<str> = Set.new()
         let copy: Map<str, FakeDoc> = Map.new()
         for i in 0u64..before.len() {
             let op = before[i]
-            if i == at { copy = fake.with { st => st.documents.clone() } }
+            if i == back % before.len() { copy = fake.with { st => st.documents.clone() } }
             written += 1
             if op.0 == 0 {
-                a.disk.insert("doc${op.1}", "text $written")
-                mem_step(api, mut a)?
-                mem_step(api, mut b)?
+                write_mem(mut a, op.1, written, mut replaced)
+                if op.2 % 2 == 1 { mem_step(api, mut a)? }
+                if op.2 / 2 == 1 { mem_step(api, mut b)? }
             } else {
-                b.disk.insert("doc${op.1}", "text $written")
-                mem_step(api, mut b)?
-                mem_step(api, mut a)?
+                write_mem(mut b, op.1, written, mut replaced)
+                if op.2 % 2 == 1 { mem_step(api, mut b)? }
+                if op.2 / 2 == 1 { mem_step(api, mut a)? }
             }
         }
-        if sorted_values(a.disk) != sorted_values(b.disk) { fail Error.Local { message: "not in step before the loss" } }
         fake.with { mut st => st.documents = copy.clone() }
-        let kept: Set<str> = Set.new()
-        for t in sorted_values(a.disk) { let _ = kept.insert(t.clone()) }
         for op in since {
             written += 1
-            let text = "text $written"
-            let id = "doc${op.1}"
-            let old = if op.0 == 0 { a.disk.lookup(id) } else { b.disk.lookup(id) }
-            if old is .Some(o) { let _ = kept.remove(o) }
-            if op.0 == 0 { a.disk.insert(id, text.clone()) } else { b.disk.insert(id, text.clone()) }
-            let _ = kept.insert(text)
+            if op.0 == 0 { write_mem(mut a, op.1, written, mut replaced) } else { write_mem(mut b, op.1, written, mut replaced) }
         }
+        let kept: Set<str> = Set.new()
+        for t in sorted_values(a.disk) { if !replaced.contains(t) { let _ = kept.insert(t.clone()) } }
+        for t in sorted_values(b.disk) { if !replaced.contains(t) { let _ = kept.insert(t.clone()) } }
         for round in 0u64..6u64 {
             if (first + round) % 2 == 0 { mem_step(api, mut a)? } else { mem_step(api, mut b)? }
         }
@@ -818,14 +821,20 @@ priv fn run_lost_server(before: [(u64, u64)], since: [(u64, u64)], back: u64, fi
     }
 }
 
+priv fn write_mem(mut dev: MemDevice, k: u64, n: u64, mut replaced: Set<str>) {
+    let id = "doc$k"
+    if dev.disk.lookup(id) is .Some(old) { let _ = replaced.insert(old) }
+    dev.disk.insert(id, "text $n")
+}
+
 test "a server put back loses nothing" {
     provide { std.sys.Host } {
         let seed: u64 = 0x51ab_90c4_7e21_d3f7u64
-        for _ in 0..400 {
-            let before: Vec<(u64, u64)> = []
+        for _ in 0..1000 {
+            let before: Vec<(u64, u64, u64)> = []
             for _ in 0u64..1 + (lcg_next(mut seed) >> 32u64) % 11 {
                 let r = lcg_next(mut seed) >> 32u64
-                before.push((r % 2, (r / 2) % 4))
+                before.push((r % 2, (r / 2) % 4, (r / 8) % 4))
             }
             let since: Vec<(u64, u64)> = []
             for _ in 0u64..(lcg_next(mut seed) >> 32u64) % 6 {
@@ -835,6 +844,56 @@ test "a server put back loses nothing" {
             let r = lcg_next(mut seed) >> 32u64
             run_lost_server(before.view_of(), since.view_of(), r / 2, r % 2)?
         }
+    }
+}
+
+test "the same version of another text is a conflict, and a deleted draft leaves no base behind" {
+    let rng = std.sync.Shared.new_mutex(79u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    for deleted in [false, true] {
+        let fake = Fake.memory()
+        defer fake.close()
+        provide { std.sys.Host, host.PureHash, TestRandom(rng), FakeTransport(fake) } {
+            let api = fake_signed_api()?
+            let mac = MemDevice { disk: Map.new(), state: DocState { device: "mac", documents: Map.new() } }
+            let phone = MemDevice { disk: Map.new(), state: DocState { device: "phone", documents: Map.new() } }
+            mac.disk.insert("doc", "text 1")
+            mem_step(api, mut mac)?
+            mem_step(api, mut phone)?
+            phone.disk.insert("doc", "text 2")
+            mem_step(api, mut phone)?
+            if deleted { let _ = phone.disk.remove("doc") } else { phone.disk.insert("doc", "text 3") }
+            fake.with { mut st => st.documents = Map.new() }
+            for t in ["text 4", "text 5"] {
+                mac.disk.insert("doc", t.clone())
+                mem_step(api, mut mac)?
+            }
+            fake.with { st => assert st.documents.lookup("doc") is .Some(d) && d.version == 2 }
+            for _ in 0..3 {
+                mem_step(api, mut phone)?
+                mem_step(api, mut mac)?
+            }
+            assert sorted_values(mac.disk) == sorted_values(phone.disk)
+            assert sorted_values(mac.disk).contains("text 5")
+            assert deleted || sorted_values(mac.disk).contains("text 3")
+        }
+    }
+    let fake = Fake.memory()
+    defer fake.close()
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), FakeTransport(fake) } {
+        let api = fake_signed_api()?
+        let phone = MemDevice { disk: Map.new(), state: DocState { device: "phone", documents: Map.new() } }
+        phone.disk.insert("doc", "text 1")
+        mem_step(api, mut phone)?
+        phone.disk = Map.new()
+        mem_step(api, mut phone)?
+        let copy = fake.with { st => st.documents.clone() }
+        phone.disk.insert("doc", "text 2")
+        mem_step(api, mut phone)?
+        phone.disk = Map.new()
+        fake.with { mut st => st.documents = copy.clone() }
+        mem_step(api, mut phone)?
+        assert phone.state.documents.lookup("doc") is .None
     }
 }
 
@@ -1957,11 +2016,11 @@ test "emptied server never deletes local drafts and sign_out mid-apply aborts" {
         let p2 = client.fetch()?
         let _ = client.apply(mut p2, mut lib, .None, [])?
 
-        // keep_me MUST NOT be deleted and is uploaded past its old version; gone_local's stale base is forgotten!
+        // keep_me MUST NOT be deleted and is uploaded again; gone_local's stale base is forgotten!
         assert docs.read("keep_me")? == "Survives emptied server"
         assert !std.sys.Fs.exists(docs.path("gone_local")?)?
         assert client.state.documents.lookup("gone_local") is .None
-        assert client.state.documents.lookup("keep_me") is .Some(Base { version: 2, .. })
+        assert client.state.documents.lookup("keep_me") is .Some(Base { version: 1, .. })
         server.with { st =>
             assert st.documents.lookup("keep_me") is .Some(d) && !d.deleted && d.text == "Survives emptied server"
             assert st.documents.lookup("gone_local") is .None
