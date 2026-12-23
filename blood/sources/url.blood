@@ -126,15 +126,12 @@ pub fn UrlParts.parse(input: str) -> Option<UrlParts> {
     let n = b.len
     if n == 0u64 { return .Some(UrlParts {}) }
 
-    // Reject ASCII control characters, whitespace, and characters Foundation URLComponents refuses
-    // in raw URL strings (unless percent-encoded).
+    // Reject ASCII control characters and whitespace (Foundation URLComponents(string:)
+    // percent-encodes invalid characters in path/query/fragment on macOS 14+).
     let chk: u64 = 0u64
     while chk < n {
         let ch = b[chk]
         if ch <= 0x20u8 || ch == 0x7fu8 { return .None }
-        if ch == '<' || ch == '>' || ch == '"' || ch == '`' || ch == '{' || ch == '}' || ch == '|' || ch == '\\' || ch == '^' {
-            return .None
-        }
         chk += 1u64
     }
 
@@ -249,13 +246,12 @@ pub fn UrlParts.parse(input: str) -> Option<UrlParts> {
         }
     }
 
-    // 3. Path
+    // 3. Path (percent-encoding invalid characters matching Foundation URLComponents(string:))
     let path_start = pos
     while pos < n && b[pos] != '?' && b[pos] != '#' {
-        if !validate_path_char(b, pos, n) { return .None }
         pos += 1u64
     }
-    let path = input[path_start..pos].clone()
+    let path = encode_invalid_path(b[path_start..pos])
 
     // 4. Optional query
     let query: Option<str> = .None
@@ -263,10 +259,9 @@ pub fn UrlParts.parse(input: str) -> Option<UrlParts> {
         pos += 1u64
         let q_start = pos
         while pos < n && b[pos] != '#' {
-            if !validate_qf_char(b, pos, n) { return .None }
             pos += 1u64
         }
-        query = .Some(input[q_start..pos].clone())
+        query = .Some(encode_invalid_qf(b[q_start..pos]))
     }
 
     // 5. Optional fragment
@@ -275,10 +270,9 @@ pub fn UrlParts.parse(input: str) -> Option<UrlParts> {
         pos += 1u64
         let f_start = pos
         while pos < n {
-            if !validate_qf_char(b, pos, n) { return .None }
             pos += 1u64
         }
-        fragment = .Some(input[f_start..pos].clone())
+        fragment = .Some(encode_invalid_qf(b[f_start..pos]))
     }
 
     .Some(UrlParts {
@@ -326,7 +320,7 @@ pub fn UrlParts.to_string(u: UrlParts) -> str {
         if u.port is .Some(p) {
             out.push_byte(':')
             out.push_u64(p)
-        } else if u.has_empty_port {
+        } else if u.is_ipv6_host && u.has_empty_port {
             out.push_byte(':')
         }
     }
@@ -519,6 +513,13 @@ fn validate_host_bytes(b: [u8], start: u64, end: u64) -> bool {
         let c = b[i]
         if c == '%' {
             if !is_valid_pct(b, i, end) { return false }
+            let hi = std.enc.hex_nibble(b[i + 1u64]) ?? 0u8
+            let lo = std.enc.hex_nibble(b[i + 2u64]) ?? 0u8
+            let dec = (hi << 4u8) | lo
+            if dec <= 0x20u8 || dec == 0x7fu8 || dec == '/' || dec == '\\' || dec == '?'
+                || dec == '#' || dec == '@' || dec == ':' || dec == '<' || dec == '>' || dec == '"' {
+                return false
+            }
             i += 3u64
             continue
         }
@@ -580,27 +581,59 @@ fn parse_port(b: [u8], start: u64, end: u64) -> Option<(Option<u64>, bool)> {
     while i < end {
         let c = b[i]
         if c < '0' || c > '9' { return .None }
+        if acc > 922_337_203_685_477_580u64 { return .None }
         acc = acc * 10u64 + (c - '0').to_u64()
-        if acc > 65535u64 { return .None }
         i += 1u64
     }
     .Some((.Some(acc), false))
 }
 
-fn validate_path_char(b: [u8], at: u64, end: u64) -> bool {
-    let c = b[at]
-    if c == '%' { return is_valid_pct(b, at, end) }
-    if c >= 0x80u8 { return true }
-    if c == '[' || c == ']' { return false }
-    is_unreserved(c) || is_sub_delim(c) || c == ':' || c == '@' || c == '/'
+fn encode_invalid_path(slice: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(slice.len)
+    let i: u64 = 0u64
+    while i < slice.len {
+        let c = slice[i]
+        if c == '%' && is_valid_pct(slice, i, slice.len) {
+            out.push_byte('%')
+            out.push_byte(slice[i + 1u64])
+            out.push_byte(slice[i + 2u64])
+            i += 3u64
+            continue
+        }
+        if is_unreserved(c) || is_sub_delim(c) || c == ':' || c == '@' || c == '/' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((c >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c & 0x0fu8).to_u64()))
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
-fn validate_qf_char(b: [u8], at: u64, end: u64) -> bool {
-    let c = b[at]
-    if c == '%' { return is_valid_pct(b, at, end) }
-    if c >= 0x80u8 { return true }
-    if c == '[' || c == ']' { return false }
-    is_unreserved(c) || is_sub_delim(c) || c == ':' || c == '@' || c == '/' || c == '?'
+fn encode_invalid_qf(slice: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(slice.len)
+    let i: u64 = 0u64
+    while i < slice.len {
+        let c = slice[i]
+        if c == '%' && is_valid_pct(slice, i, slice.len) {
+            out.push_byte('%')
+            out.push_byte(slice[i + 1u64])
+            out.push_byte(slice[i + 2u64])
+            i += 3u64
+            continue
+        }
+        if is_unreserved(c) || is_sub_delim(c) || c == ':' || c == '@' || c == '/' || c == '?' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((c >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c & 0x0fu8).to_u64()))
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 // MARK: - Darwin `inet_aton` IPv4 Parser

@@ -292,7 +292,7 @@ fn collect_collection_nodes(
 }
 
 /// Encodes `RaindropCursorState` in Swift `JSONEncoder` format (with `collections: [Int: String]`
-/// serialized as an alternating JSON array `[k1, v1, k2, v2, ...]`) + base64url without padding.
+/// serialized as a JSON object with stringified integer keys) + base64url without padding.
 fn encode_raindrop_cursor(c: RaindropCursorState) -> str {
     let out = std.bytes.Bytes.new()
     out.push_byte('{')
@@ -301,18 +301,18 @@ fn encode_raindrop_cursor(c: RaindropCursorState) -> str {
     json_push_key(mut out, false, "fetchedCount")
     json_push_i64(mut out, c.fetched_count)
     json_push_key(mut out, false, "collections")
-    out.push_byte('[')
+    out.push_byte('{')
     let ckeys = c.collections.keys_view()
     let ci: u64 = 0u64
     while ci < ckeys.len {
-        if ci > 0u64 { out.push_byte(',') }
-        json_push_i64(mut out, ckeys[ci])
-        out.push_byte(',')
+        let ks = ""
+        std.text.push_i64(mut ks, ckeys[ci])
+        json_push_key(mut out, ci == 0u64, ks)
         let val = c.collections.get_cloned(ckeys[ci]) ?? ""
         json_push_str(mut out, val)
         ci += 1u64
     }
-    out.push_byte(']')
+    out.push_byte('}')
     json_push_key(mut out, false, "seenIDs")
     out.push_byte('[')
     let si: u64 = 0u64
@@ -355,6 +355,21 @@ fn decode_raindrop_cursor(value: str) -> RaindropCursorState fails { RaindropErr
         fail RaindropError.InvalidCursor { value: value.clone() }
     }
     match cols_v {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let k = try {
+                    std.num.parse_i64(keys[i])?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail RaindropError.InvalidCursor { value: value.clone() },
+                }
+                let .Some(v) = json_str(values[i]) else {
+                    fail RaindropError.InvalidCursor { value: value.clone() }
+                }
+                collections.insert(k, v)
+                i += 1u64
+            }
+        },
         .List { items } => {
             if items.len() % 2u64 != 0u64 {
                 fail RaindropError.InvalidCursor { value: value.clone() }
