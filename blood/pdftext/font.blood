@@ -26,12 +26,84 @@ fn glyph(s: str) -> u64 {
 
 @derive(Copy)
 struct CodeSpace { first: u64,last: u64,size: u64 }
+struct BfRange { start: u64,end: u64,base: Vec<u8>,seq: u64 }
+@derive(Copy)
+struct CidRange { first: u64,last: u64,base: u64,seq: u64 }
+@derive(Copy)
+struct WidthRange { first: u64,last: u64,width: f64,seq: u64 }
 struct Font {
     horizontal: str,vertical: str,legacy: str,
-    spaces: Vec<CodeSpace>,cids: std.SecureMap<u64,u64>,
+    spaces: Vec<CodeSpace>,
+    cids: std.SecureMap<u64,(u64,u64)>,cid_ranges: Vec<CidRange>,cid_seq: u64,
     composite: bool, encoding: str, codes: Vec<u64>,
-    unicode: std.SecureMap<u64,str>, widths: std.SecureMap<u64,f64>,
+    unicode: std.SecureMap<u64,(u64,str)>,bf_ranges: Vec<BfRange>,bf_seq: u64,
+    widths: std.SecureMap<u64,(u64,f64)>,width_ranges: Vec<WidthRange>,width_seq: u64,
     fallback: f64
+}
+
+fn font_unicode(f: Font,n: u64) -> Option<str> {
+    let best_seq = 0u64
+    let range_idx: Option<u64> = .None
+    if f.unicode.get_view(n) is .Some(entry) {
+        best_seq = entry.0
+    }
+    let i = f.bf_ranges.len()
+    while i > 0 {
+        i -= 1
+        let r = f.bf_ranges[i]
+        if r.seq <= best_seq { break }
+        if n >= r.start && n <= r.end {
+            best_seq = r.seq
+            range_idx = .Some(i)
+            break
+        }
+    }
+    if range_idx is .Some(idx) {
+        let r = f.bf_ranges[idx]
+        return .Some(utf16(r.base.view_of(),n-r.start))
+    }
+    if f.unicode.get_view(n) is .Some(entry) {
+        return .Some(entry.1.clone())
+    }
+    .None
+}
+
+fn font_cid(f: Font,n: u64) -> Option<u64> {
+    let best_seq = 0u64
+    let best_val: Option<u64> = .None
+    if f.cids.get_cloned(n) is .Some(entry) {
+        best_seq = entry.0
+        best_val = .Some(entry.1)
+    }
+    let i = f.cid_ranges.len()
+    while i > 0 {
+        i -= 1
+        let r = f.cid_ranges[i]
+        if r.seq <= best_seq { break }
+        if n >= r.first && n <= r.last {
+            return .Some(r.base+n-r.first)
+        }
+    }
+    best_val
+}
+
+fn font_width(f: Font,cid: u64) -> f64 {
+    let best_seq = 0u64
+    let best_val = f.fallback
+    if f.widths.get_cloned(cid) is .Some(entry) {
+        best_seq = entry.0
+        best_val = entry.1
+    }
+    let i = f.width_ranges.len()
+    while i > 0 {
+        i -= 1
+        let r = f.width_ranges[i]
+        if r.seq <= best_seq { break }
+        if cid >= r.first && cid <= r.last {
+            return r.width
+        }
+    }
+    best_val
 }
 
 fn token_bytes(src: [u8],t: Token) -> std.bytes.Bytes fails { PdfError } {
@@ -90,6 +162,16 @@ fn cmap(src: [u8],mut f: Font,mut budget: u64) fails { PdfError } {
         if end < start || end-start > 65535 { fail .Unreadable }
         let value = token(src,mut l)?
         let list = value.kind is .LBracket
+        if !list && end > start {
+            if !(value.kind is .HexStr) || value.end-value.start > 512 || budget < 512 || f.bf_ranges.len() >= 16384 { fail .Unreadable }
+            let bytes = token_bytes(src,value)?
+            let base: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+            base.items.copy_from_slice(0u64,bytes.view_of(),0u64,bytes.len())
+            budget -= 256+base.len()
+            f.bf_seq += 1
+            f.bf_ranges.push(BfRange { start,end,base,seq: f.bf_seq })
+            continue
+        }
         let bytes = std.bytes.Bytes.new()
         for n in start..end+1 {
             if list { value = token(src,mut l)? }
@@ -97,7 +179,8 @@ fn cmap(src: [u8],mut f: Font,mut budget: u64) fails { PdfError } {
             if list || n == start { bytes = token_bytes(src,value)? }
             let s = utf16(bytes.view_of(),if list { 0u64 } else { n-start })
             budget -= 128+s.len()
-            f.unicode.insert(n,move s)
+            f.bf_seq += 1
+            f.unicode.insert(n,(f.bf_seq,move s))
         }
     }
 }
@@ -122,9 +205,20 @@ fn cid_widths(a: u64,mut f: Font,mut budget: u64) needs { CG } fails { PdfError 
             i += 1
             width = at(a,i)
         }
+        if list == 0 && last > first {
+            if f.width_ranges.len() >= 16384 || budget < 128 { fail .Unreadable }
+            budget -= 64
+            f.width_seq += 1
+            f.width_ranges.push(WidthRange { first: first.to_u64(),last: last.to_u64(),width,seq: f.width_seq })
+            i += 1
+            continue
+        }
         if n > 65536 || budget < (n+1)*48 { fail .Unreadable }
         budget -= (n+1)*48
-        for j in 0..n { f.widths.insert(first.to_u64()+j,if list == 0 { width } else { at(list,j) }) }
+        for j in 0..n {
+            f.width_seq += 1
+            f.widths.insert(first.to_u64()+j,(f.width_seq,if list == 0 { width } else { at(list,j) }))
+        }
         i += 1
     }
 }
@@ -133,14 +227,22 @@ fn read_font(o: u64,key: std.crypto.SipKey,mut budget: u64) -> Font needs { CG }
     if o == 0 || budget < 32768 { fail .Unreadable }
     budget -= 32768
     let kind = name(o,c"Subtype")
-    let f = Font { horizontal: "",vertical: "",legacy: "",spaces: [],cids: std.SecureMap.with_key<u64,u64>(key),composite: kind == "Type0", encoding: name(o,c"Encoding"), codes: [],
-        unicode: std.SecureMap.with_key<u64,str>(key),widths: std.SecureMap.with_key<u64,f64>(key),
+    let f = Font { horizontal: "",vertical: "",legacy: "",spaces: [],
+        cids: std.SecureMap.with_key<u64,(u64,u64)>(key),cid_ranges: [],cid_seq: 0,
+        composite: kind == "Type0", encoding: name(o,c"Encoding"), codes: [],
+        unicode: std.SecureMap.with_key<u64,(u64,str)>(key),bf_ranges: [],bf_seq: 0,
+        widths: std.SecureMap.with_key<u64,(u64,f64)>(key),width_ranges: [],width_seq: 0,
         fallback: number(dict(o,c"FontDescriptor"),c"MissingWidth",0.0) }
     let stream = 0u64
     let descriptor = dict(o,c"FontDescriptor")
     if !f.composite && descriptor != 0 && CG.stream(descriptor,c"FontFile3",mut stream) && stream != 0 && name(CG.properties(stream),c"Subtype") == "Type1C" {
         let b = stream_bytes(stream,mut budget)?
-        cff(b.view_of(),mut f.unicode)?
+        let cff_map = std.SecureMap.with_key<u64,str>(key)
+        cff(b.view_of(),mut cff_map)?
+        for k_i in 0..cff_map.len() {
+            f.bf_seq += 1
+            f.unicode.insert(cff_map.keys_view()[k_i],(f.bf_seq,cff_map.values_view()[k_i].clone()))
+        }
     }
     if CG.stream(o,c"ToUnicode",mut stream) {
         let b = stream_bytes(stream,mut budget)?
@@ -200,7 +302,10 @@ fn read_font(o: u64,key: std.crypto.SipKey,mut budget: u64) -> Font needs { CG }
     if widths != 0 {
         let first = number(o,c"FirstChar",0.0)
         if !(first >= 0.0 && first <= 255.0) { fail .Unreadable }
-        for i in 0..std.num.min(256u64,CG.count(widths)) { f.widths.insert(first.to_u64()+i,at(widths,i)) }
+        for i in 0..std.num.min(256u64,CG.count(widths)) {
+            f.width_seq += 1
+            f.widths.insert(first.to_u64()+i,(f.width_seq,at(widths,i)))
+        }
     } else {
         let m = metrics(base)
         for i in 0..256 {
@@ -209,7 +314,11 @@ fn read_font(o: u64,key: std.crypto.SipKey,mut budget: u64) -> Font needs { CG }
             while lo < hi {
                 let mid = (lo+hi)/2
                 let cp = packed(m,mid*2)
-                if cp == f.codes[i] { f.widths.insert(i,packed(m,mid*2+1).to_f64()); break }
+                if cp == f.codes[i] {
+                    f.width_seq += 1
+                    f.widths.insert(i,(f.width_seq,packed(m,mid*2+1).to_f64()))
+                    break
+                }
                 if cp < f.codes[i] { lo = mid+1 } else { hi = mid }
             }
         }
@@ -277,9 +386,18 @@ fn cid_map(src: [u8],mut f: Font,mut budget: u64) fails { PdfError } {
                 f.spaces.push(CodeSpace { first,last,size: token_bytes(src,t)?.len() })
             } else {
                 let .Int(base) = token(src,mut l)?.kind else { fail .Unreadable }
-                if base < 0 || base > 65535 || last < first || last-first > 65535 || budget < (last-first+1)*48 { fail .Unreadable }
-                budget -= (last-first+1)*48
-                for n in first..last+1 { f.cids.insert(n,base.to_u64()+n-first) }
+                if base < 0 || base > 65535 || last < first || last-first > 65535 { fail .Unreadable }
+                if last > first {
+                    if f.cid_ranges.len() >= 16384 || budget < 128 { fail .Unreadable }
+                    budget -= 64
+                    f.cid_seq += 1
+                    f.cid_ranges.push(CidRange { first,last,base: base.to_u64(),seq: f.cid_seq })
+                } else {
+                    if budget < 96 { fail .Unreadable }
+                    budget -= 48
+                    f.cid_seq += 1
+                    f.cids.insert(first,(f.cid_seq,base.to_u64()))
+                }
             }
         }
     }
