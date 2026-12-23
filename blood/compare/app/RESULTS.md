@@ -301,3 +301,43 @@ typing samples had a 14,562 µs median and 29,562 µs maximum. I inspected
 all 46 PNGs, pairing them with the Swift Mac captures from 51247171079
 where available. This run omitted the fixture books. The settings weights,
 spacing and archive controls differ, and the reader is still a preview.
+
+### Phone after merging the writer at 86d7787
+
+[51256522130](https://github.com/tobygodat/apple-cloud/actions/runs/51256522130)
+passed seven of nine methods. All 47 PNGs were inspected. The bar now
+has one heading. testProfileFromEveryTab passed on Inbox, Library,
+Writing and Appearance. testSignInSyncInboxFeedsAndReadwise passed,
+including entering a new draft on iPhone and checking its text on the
+fake server. testAMissingIconComesByItself, testSlideAlongAndNarrowTheInbox,
+testOneLineForTabsReadingAndAsk, SettingsPictures and ShellPictures passed.
+
+The two failures were in gestures.
+
+- testPinShortcutToTabBar stopped at PhoneSnapshots line 1621. The drag
+  from pinned Highlights to Library left Highlights selected. This had
+  passed in both 51245804396 and 51251752011. The failure left a sixth
+  tab visible in the subsequent captures.
+- testSwipeAPageBackAndTurnItRound advanced through the reader, editor,
+  keyboard, Ask and the horizontal list of wordings. The last rightward
+  drag at the start of the wordings did not return to the drafts list
+  at PageJourneys line 139. This is inside writer review.
+
+The following measurements compare the preceding run's Swift UI to this
+Blood run. The extra Marks shortcut affects both appearances, including
+the condensed dock and the pin indicator on Profile. The default reading
+size and spacing now agree. Appearance, Provider, Archive and Highlights
+still show differences in spacing, controls or styling.
+
+| Differing / 3,162,132 | Light | Dark |
+| --- | ---: | ---: |
+| Inbox | 217,802 | 178,303 |
+| Library | 272,601 | 233,048 |
+| Profile | 313,773 | 193,401 |
+| Customize Tab Bar | 582,122 | 527,211 |
+| Sources | 232,718 | 194,001 |
+| AI Provider | 375,924 | 357,042 |
+| Archive | 204,524 | 165,796 |
+| Highlights | 130,046 | 90,608 |
+| Appearance | 457,392 | 448,575 |
+| Comfortable Inbox | 289,929 | 250,367 |
