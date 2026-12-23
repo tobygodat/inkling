@@ -9,7 +9,17 @@ collect() {
     local dest="$OUT/${1:-mac}" file
     mkdir -p "$dest"
     for file in "$temp"/*.png "$temp"/*.xcresult "$temp"/{shots,reference}; do
-      if [[ -e $file ]]; then ditto "$file" "$dest/${file##*/}"; fi
+      if [[ ${INKLING_STILLS:-} == 1 && $file == *.xcresult ]]; then continue; fi
+      if [[ -e $file ]]; then
+        if [[ ${INKLING_STILLS:-} == 1 && -d $file ]]; then
+          mkdir -p "$dest/${file##*/}"
+          for shot in "$file"/*.png "$file"/manifest.json; do
+            if [[ -f $shot ]]; then cp "$shot" "$dest/${file##*/}/"; fi
+          done
+        else
+          ditto "$file" "$dest/${file##*/}"
+        fi
+      fi
     done
   fi
 }
