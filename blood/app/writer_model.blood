@@ -56,9 +56,33 @@ pub fn forget(db: native.Obj, key: str) needs { native.Apple } {
 pub fn draft_metadata(item: native.Obj, body: str) needs { native.Apple } {
     let title = draft_title(body)
     native.put(item,"title",native.string(title))
-    let start = body.find("\n") ?? body.len()
-    let end = body.floor_char_boundary(std.num.min(body.len(),start+500))
-    native.put(item,"excerpt",native.string(core.words.trim(body[start..end]).replace("\n"," ")))
+    let sample = body[0..body.floor_char_boundary(std.num.min(2048u64,body.len()))]
+    native.put(item,"excerpt",native.string(draft_excerpt(sample)))
+}
+
+pub fn draft_excerpt(sample: str) -> str {
+    let title = false
+    let at = 0u64
+    while at < sample.len() {
+        let stop = sample.find_from("\n",at) ?? sample.len()
+        let line = core.words.trim(sample[at..stop])
+        at = stop+1
+        if line.is_empty() { continue }
+        if !title { title = true; continue }
+        let raw = line.replace("__","").replace("*","").replace("`","")
+        let a = 0u64
+        let b = raw.len()
+        while a < b && excerpt_mark(raw.byte(a)) { a += 1 }
+        while b > a && excerpt_mark(raw.byte(b-1)) { b -= 1 }
+        return raw[a..b].clone()
+    }
+    ""
+}
+priv fn excerpt_mark(b: u8) -> bool { b == '#' || b == '>' || b == '-' || b == ' ' }
+
+test "the document list shows the second nonempty line without emphasis" {
+    assert draft_excerpt("\n# Title\n \n> **A** __quiet__ `desk`.\nNext") == "A quiet desk."
+    assert draft_excerpt("Title\n---\nNext") == ""
 }
 
 pub fn draft_items(db: native.Obj, dir: str) needs { std.sys.Fs,native.Apple } {
@@ -69,7 +93,8 @@ pub fn draft_items(db: native.Obj, dir: str) needs { std.sys.Fs,native.Apple } {
     for doc in docs.list() {
         let item = append_item(db,2,doc.id,if doc.title.is_empty() { "Untitled" } else { doc.title })
         let when = native.date(doc.changed.ns.to_f64()/1e9)
-        native.set(formatter,c"setDateFormat:",native.string("d MMM yyyy"))
+        let same = native.msg_three(cal,native.Apple.sel(c"isDate:equalToDate:toUnitGranularity:"),when,native.get(native.Apple.cls(c"NSDate"),c"date"),native.num(4)).bits() != 0
+        native.set(formatter,c"setDateFormat:",native.string(if same { "d MMM" } else { "d MMM yyyy" }))
         let day = if native.send(cal,c"isDateInToday:",when).bits() != 0 { "Today" }
             else if native.send(cal,c"isDateInYesterday:",when).bits() != 0 { "Yesterday" }
             else { native.text(native.send(formatter,c"stringFromDate:",when)) }
