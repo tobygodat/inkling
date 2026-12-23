@@ -68,6 +68,7 @@ pub fn ask_action(root: native.Obj, tag: u64) needs { Library,Settings,Events,na
             for i in 0u64..native.get(node(db,"items$t"),c"count").bits() {
                 let item = entry(db,t,i)
                 if native.text(node(item,"id")) != c.item { continue }
+                if !writer_flush(db) { return }
                 ask_close(db)
                 if value(db,"tab") != t.to_f64() || value(db,"pin") != 0.0 { switch_tab(root,t+1) }
                 save(db,"selection",i.to_f64())
@@ -80,6 +81,7 @@ pub fn ask_action(root: native.Obj, tag: u64) needs { Library,Settings,Events,na
                 native.put(item,"ask.passage",node(db,"ask.chosen"))
                 refresh(root,false)
                 go(root,1.0)
+                reveal_citation(db,raw,c)
                 return
             }
         }
@@ -303,4 +305,27 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     caption(send,if busy { "Stop" } else { "Send" },if blank && !busy { p.muted } else { p.ink })
     native.set(send,c"setEnabled:",native.num(if busy || !blank { 1 } else { 0 }))
     place(send,width-88.0,y+50.0,72.0,44.0)
+}
+
+pub fn citation_place(item: native.Obj) -> str needs { native.Apple } {
+    if node(item,"ask.passage") == native.nil() { return "" }
+    let c = std.json.decode<core.conversation.Citation>(native.text(node(item,"ask.passage"))) ?? return ""
+    if value(item,"chapter").to_u64() == c.chapter.to_u64() { c.place } else { "" }
+}
+
+/// The shell reader shows a single chapter. Hand off the original source
+/// offsets on the item as well, for a reader rendering all chapters together.
+priv fn reveal_citation(db: native.Obj, raw: str, c: core.conversation.Citation) needs { native.Apple } {
+    let view = node(db,"reader")
+    let body = native.text(native.get(native.get(view,c"textStorage"),c"string"))
+    let start = c.start
+    let end = c.end
+    if raw != body || !core.review.valid(raw,start,end) {
+        if c.words.is_empty() { return }
+        start = body.find(c.words) ?? return
+        end = start+c.words.len()
+    }
+    let .Some(range) = native.convert_range(body,native.Range { location: start,length: end-start },false) else { return }
+    native.Apple.set_range(view,native.Apple.sel(c"scrollRangeToVisible:"),range)
+    save(db,"movedReader",1.0)
 }

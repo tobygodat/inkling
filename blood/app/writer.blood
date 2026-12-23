@@ -14,6 +14,7 @@ pub fn writer_mount(root: native.Obj) needs { native.Apple } {
     if native.phone() {
         native.add(page,editor)
         native.put(db,"writer.scroll",editor)
+        native.set(editor,c"setAlwaysBounceVertical:",native.num(1))
         native.set(editor,c"setKeyboardDismissMode:",native.num(2))
         native.set(editor,c"setSmartQuotesType:",native.num(1))
         native.set(editor,c"setSmartDashesType:",native.num(1))
@@ -89,8 +90,8 @@ priv fn status_line(db: native.Obj, body: str, saved: bool) needs { native.Apple
 /// Keep the pending immutable string alive until rename succeeds. Never read a
 /// marked range as committed text, or write a review preview to the draft.
 pub fn writer_flush(db: native.Obj) -> bool needs { Library,native.Apple } {
-    if value(db,"writer.dirty") == 0.0 { return true }
     if composing(node(db,"writer.editor")) { return false }
+    if value(db,"writer.dirty") == 0.0 { return true }
     let .Some(body) = writer_body(db) else { return false }
     native.put(db,"writer.pending",native.string(body))
     let ok = Library.writer(db,.Save)
@@ -147,13 +148,15 @@ pub fn writer_replace(db: native.Obj, body: str, external: bool) needs { native.
 }
 
 pub fn writer_nav(db: native.Obj, item: native.Obj, page: bool) needs { native.Apple } {
-    forget(db,"navState")
+    let valid = node(db,"writer.disk") != native.nil()
+    let key = if value(db,"writer.focus") == 1.0 { "writer.done" } else { "writer.look" }
+    let desired = if !page { node(db,"writer.buttons") } else if valid { node(db,key) } else { node(db,"writer.retry") }
+    if desired != native.nil() && desired == node(db,"navState") { return }
+    native.put(db,"navState",desired)
     native.set(item,c"setTitle:",if page { native.string("") } else { native.string("Writing") })
     native.set(item,c"setLeftBarButtonItem:",node(db,if page { "backItem" } else { "profileButton" }))
-    let valid = node(db,"writer.disk") != native.nil()
     native.set(item,c"setTitleView:",if page && valid { node(db,"writer.status") } else { native.nil() })
     if page {
-        let key = if value(db,"writer.focus") == 1.0 { "writer.done" } else { "writer.look" }
         native.set(item,c"setRightBarButtonItems:",native.nil())
         native.set(item,c"setRightBarButtonItem:",if valid { node(db,key) } else { native.nil() })
     } else { native.set(item,c"setRightBarButtonItems:",node(db,"writer.buttons")) }
@@ -230,14 +233,18 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
         }
         forget(db,"writer.disk")
         native.put(db,"writer.id",native.string(id))
+        if item == native.nil() { forget(db,"writer.item") } else { native.put(db,"writer.item",item) }
         if item != native.nil() && Library.writer(db,.Load) {
-            native.put(db,"writer.item",item)
             let body = native.text(node(db,"writer.disk"))
             if different || writer_body(db) != .Some(body.clone()) { writer_replace(db,body,false) }
-        } else { forget(db,"writer.item") }
+            else { status_line(db,body,true) }
+        }
     } else if changed && writer_body(db) is .Some(body) { restyle(db,body,true) }
     let failed = node(db,"writer.disk") == native.nil()
     if !failed {
+        if !native.phone() || value(db,"target") != 0.0 {
+            let _ = Library.writer(db,.Remember)
+        }
         native.put(db,"loaded",item)
         native.put(db,"content",node(db,"writer.disk"))
     } else { forget(db,"loaded") }

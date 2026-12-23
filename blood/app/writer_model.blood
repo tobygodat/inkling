@@ -86,7 +86,7 @@ pub fn draft_items(db: native.Obj, dir: str) needs { std.sys.Fs,native.Apple } {
 }
 
 @derive(Copy)
-pub enum WriterIO { Load, Save, Create, Delete, Restore, History, Append, Clear }
+pub enum WriterIO { Load, Remember, Save, Create, Delete, Restore, History, Append, Clear }
 pub fn writer_store(db: native.Obj, op: WriterIO) -> bool needs { std.sys.Fs,std.sys.Clock,native.Apple } {
     let dir = directory(db)
     if dir.is_empty() { return false }
@@ -96,10 +96,17 @@ pub fn writer_store(db: native.Obj, op: WriterIO) -> bool needs { std.sys.Fs,std
         .Load => {
             let file = docs.read(id) ?? return false
             native.put(db,"writer.disk",native.string(file))
+        },
+        .Remember => {
+            if id.is_empty() || native.text(node(db,"writer.remembered")) == id { return true }
             let path = "$dir/settings.json"
             let raw = if std.sys.Fs.exists(path) ?? true { core.files.read(path) ?? return true } else { "{}" }
+            let cursor = std.json.Cursor.new(raw)
+            cursor.skip_value() ?? return false
+            if !cursor.at_end() { return false }
             if patch(std.json.Cursor.new(raw),"document",std.json.encode(id)) is .Some(next) {
-                core.files.atomic(core.files.Destination { dir: dir.clone(),leaf: "settings.json",temp: "settings.tmp" },next) ?? issue(db,"Couldn’t remember the open draft.")
+                core.files.atomic(core.files.Destination { dir: dir.clone(),leaf: "settings.json",temp: "settings.tmp" },next) ?? { issue(db,"Couldn’t remember the open draft."); return false }
+                native.put(db,"writer.remembered",native.string(id))
             }
         },
         .Save => {
