@@ -604,3 +604,59 @@ heavier, the title bar buttons sit higher, the selected sidebar fill
 differs and the field focus, stepper, swatch and segment edges differ.
 Archive has an extra final separator. Swift captured the window server
 and Blood cached AppKit views without ordering a window onscreen.
+
+### Repeated dock verification
+
+[51276318752](https://github.com/tobygodat/apple-cloud/actions/runs/51276318752)
+at 5752937 passed six unchanged executions in 497.397 seconds.
+testSlideAlongAndNarrowTheInbox passed 3/3, covering the two directions
+of rolling taps on Ask and returning to the same article each time.
+testPinShortcutToTabBar passed 3/3, in addition to the earlier ten
+consecutive passes. I inspected the 27 captures. These still show the
+extra search accessory that was removed in the next commit.
+
+### Final paired phone verification
+
+[51276447093](https://github.com/tobygodat/apple-cloud/actions/runs/51276447093)
+at 02e5821 passed Swift 2/2 and Blood 3/3. I inspected all 41 images,
+including the extra search-return capture. The magnifier is gone from
+the filter strip. Search accepts typing, keeps the query across the
+reader and two other tabs, and closes back to the full list. The pairs
+below are the original 1,206 × 2,622 captures side by side, Swift first.
+Each count compares one full frame without alignment or resizing.
+
+| Differing RGB pixels / 3,162,132 | Light | Dark |
+| --- | ---: | ---: |
+| Inbox | 208,488 | 168,896 |
+| [Library](images/lists/iphone-library-02e5821.png) | 214,397 | 174,785 |
+| Profile | 283,661 | 161,858 |
+| [Customize Tab Bar](images/lists/iphone-customize-tab-bar-02e5821.png) | 162,759 | 394,286 |
+| Sources | 198,331 | 159,537 |
+| [AI Provider](images/lists/iphone-provider-02e5821.png) | 132,794 | 120,036 |
+| [Archive](images/lists/iphone-archive-02e5821.png) | 118,627 | 80,130 |
+| Highlights | 118,610 | 79,095 |
+| Appearance | 281,600 | 289,201 |
+| Comfortable Inbox | 273,271 | 233,616 |
+
+The preview, Library filters, provider fields and Archive row now have
+the Swift structure. Remaining differences include list and settings
+baselines, title and symbol weights, the Profile badge, row rules, dark
+sheet and back-button tint, switch and menu styling, and Comfortable
+excerpt wrapping. The first dark Customize image also differs in the
+area behind the top of the sheet. There are no pixel-identical pairs.
+
+Across the merged runs, 8/11 original phone methods passed end to end,
+as did all four shell methods and the additional tab-return method.
+The additional restoration method got through the original-image checks.
+The four remaining reader stops are listed above. I did not exercise a
+real account, OAuth provider, paid API, production Keychain, a signed
+App Group or physical hardware. The share journey ran with a local
+fixture and an isolated Simulator group. No Swift journeys changed.
+
+Linux check, lint (13 advisories), app release tests (29/29), the 30,008
+shell comparisons (zero mismatches) and all three unsigned builds were
+repeated at 02e5821. The final Mac workspace and screenshot run preceded
+the last two phone-specific changes. There was no server, host service,
+sync protocol or on-disk schema change. The app and extension must have
+matching App Group entitlements when provisioned. A link detected in
+text without a scheme uses HTTPS. Explicit HTTP remains HTTP.
