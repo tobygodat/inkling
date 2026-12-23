@@ -221,6 +221,8 @@ Compare the 20 corresponding phone captures with
 The script fails if either run lacks a requested screen.
 
 Set `INKLING_LARGE_SETTINGS=1` to use XXXL for both halves of the
-comparison. Set `INKLING_EXTRA_SETTINGS=1` to add Where saves go and
+comparison. With `INKLING_LARGE_SETTINGS=both`, a single run records
+both default and XXXL. Add `--xxxl` to the comparison command to select
+the larger set and use a separate pairs folder. Set `INKLING_EXTRA_SETTINGS=1` to add Where saves go and
 Readwise setup in each tone. For those 24 pairs add `--extra-settings`
 to the comparison command. The flags only affect the paired harness.

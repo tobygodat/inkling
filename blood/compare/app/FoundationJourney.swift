@@ -69,13 +69,22 @@ final class FoundationJourney: XCTestCase {
     }
 }
 
+/// Reuse one reference build and one simulator for both Dynamic Type sizes.
+private func settingsVariants(_ size: String?) -> [(String, Bool, String)] {
+    let sizes = size == "both" ? [false, true] : [size == "1"]
+    return sizes.flatMap { large in
+        ["light", "dark"].map { tone in
+            (tone, large, (size == "both" && large ? "xxxl-" : "") + tone)
+        }
+    }
+}
+
 /// The same shell-only captures run against both executables on one simulator.
 final class ShellPictures: XCTestCase {
     @MainActor func testInbox() {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
-        let large = env["INKLING_LARGE_SETTINGS"] == "1"
-        for tone in ["light", "dark"] {
+        for (tone, large, label) in settingsVariants(env["INKLING_LARGE_SETTINGS"]) {
             let app = XCUIApplication()
             if large { app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryXXXL"] }
             app.launchEnvironment = [
@@ -88,7 +97,7 @@ final class ShellPictures: XCTestCase {
             XCTAssertTrue(row.waitForExistence(timeout: 30))
             sleep(1)
             let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-            shot.name = "\(tone)-shell"
+            shot.name = "\(label)-shell"
             shot.lifetime = .keepAlways
             add(shot)
             app.terminate()
@@ -102,8 +111,7 @@ final class SettingsPictures: XCTestCase {
     @MainActor func testListsAndSettings() {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
-        let large = env["INKLING_LARGE_SETTINGS"] == "1"
-        for tone in ["light", "dark"] {
+        for (tone, large, label) in settingsVariants(env["INKLING_LARGE_SETTINGS"]) {
             let app = XCUIApplication()
             if large { app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryXXXL"] }
             app.launchEnvironment = [
@@ -120,7 +128,7 @@ final class SettingsPictures: XCTestCase {
             @MainActor func shoot(_ name: String) {
                 sleep(1)
                 let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-                shot.name = "\(tone)-\(name)"
+                shot.name = "\(label)-\(name)"
                 shot.lifetime = .keepAlways
                 add(shot)
             }

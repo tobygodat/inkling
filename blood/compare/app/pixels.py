@@ -17,6 +17,7 @@ parser.add_argument("--pairs", type=Path, help="Also write side-by-side PNGs wit
 parser.add_argument("--run", type=Path, help="Compare both Inbox tones in a paired runner output directory")
 parser.add_argument("--mac-lists", type=Path, help="Compare list columns and full frames from INKLING_MAC_LISTS=1")
 parser.add_argument("--phone-settings", type=Path, help="Compare ShellPictures and SettingsPictures from a paired phone run")
+parser.add_argument("--xxxl", action="store_true", help="Select the XXXL pairs from a run using INKLING_LARGE_SETTINGS=both")
 parser.add_argument("--extra-settings", action="store_true", help="Include routing and Readwise setup in a paired phone run")
 parser.add_argument("files", nargs="*", type=Path, help="Alternating reference and Blood screenshots")
 args = parser.parse_args()
@@ -60,7 +61,8 @@ if args.phone_settings:
             screens += ("routing", "readwise-setup")
         for screen in screens:
             name = f"{tone}-{screen}"
-            args.files.extend(phone(args.phone_settings / "iphone" / side, name) for side in ("reference", "shots"))
+            caption = "xxxl-" + name if args.xxxl else name
+            args.files.extend(phone(args.phone_settings / "iphone" / side, caption) for side in ("reference", "shots"))
             names[args.files[-2]] = name
 if not args.files or len(args.files) % 2:
     parser.error("expected a Blood screenshot after every Swift screenshot")
