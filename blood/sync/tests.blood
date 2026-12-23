@@ -570,7 +570,7 @@ priv fn run_mem_doc_sync(api: Api, dev: MemDevice) -> DocOutcome needs { Transpo
     }
     let counter = std.sync.Shared.new_mutex(0u64)
     defer std.sync.Shared.release_mutex(move counter)
-    documents_sync(api, dev.state, locals.view_of(), { taken =>
+    documents_sync(api, dev.state, locals.view_of(), { _id => false }, { taken =>
         loop {
             let n = std.sync.Shared.with_mutex(counter) { mut c => c += 1; c }
             let id = "copy$n"
@@ -753,6 +753,87 @@ test "documents property test: no saved text is lost across 200 random sequences
                 else { ops.push(DocOp.SyncWhileTyping { d, k }) }
             }
             run_doc_sequence(ops.view_of())?
+        }
+    }
+}
+
+/// One step of the lost-server property: a device syncs and takes what came.
+priv fn mem_step(api: Api, mut dev: MemDevice) needs { Transport, host.Hash, std.sys.Clock } fails { Error } {
+    let out = run_mem_doc_sync(api, dev)?
+    apply_mem_doc(move out, mut dev, false)
+}
+
+/// Two devices in step, whose server then goes back `back` steps, as after an empty or restored
+/// database. With any writing since, both end up the same and hold every text either of them has.
+priv fn run_lost_server(before: [(u64, u64)], since: [(u64, u64)], back: u64, first: u64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let fake = Fake.memory()
+    defer fake.close()
+    let rng = std.sync.Shared.new_mutex(78u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    provide { host.PureHash, TestRandom(rng), FakeTransport(fake) } {
+        let api = fake_signed_api()?
+        let a = MemDevice { disk: Map.new(), state: DocState { device: "mac", documents: Map.new() } }
+        let b = MemDevice { disk: Map.new(), state: DocState { device: "phone", documents: Map.new() } }
+        let written: u64 = 0
+        let at: u64 = back % before.len()
+        let copy: Map<str, FakeDoc> = Map.new()
+        for i in 0u64..before.len() {
+            let op = before[i]
+            if i == at { copy = fake.with { st => st.documents.clone() } }
+            written += 1
+            if op.0 == 0 {
+                a.disk.insert("doc${op.1}", "text $written")
+                mem_step(api, mut a)?
+                mem_step(api, mut b)?
+            } else {
+                b.disk.insert("doc${op.1}", "text $written")
+                mem_step(api, mut b)?
+                mem_step(api, mut a)?
+            }
+        }
+        if sorted_values(a.disk) != sorted_values(b.disk) { fail Error.Local { message: "not in step before the loss" } }
+        fake.with { mut st => st.documents = copy.clone() }
+        let kept: Set<str> = Set.new()
+        for t in sorted_values(a.disk) { let _ = kept.insert(t.clone()) }
+        for op in since {
+            written += 1
+            let text = "text $written"
+            let id = "doc${op.1}"
+            let old = if op.0 == 0 { a.disk.lookup(id) } else { b.disk.lookup(id) }
+            if old is .Some(o) { let _ = kept.remove(o) }
+            if op.0 == 0 { a.disk.insert(id, text.clone()) } else { b.disk.insert(id, text.clone()) }
+            let _ = kept.insert(text)
+        }
+        for round in 0u64..6u64 {
+            if (first + round) % 2 == 0 { mem_step(api, mut a)? } else { mem_step(api, mut b)? }
+        }
+        if sorted_keys(a.disk) != sorted_keys(b.disk) || sorted_values(a.disk) != sorted_values(b.disk) {
+            fail Error.Local { message: "devices diverged after the loss" }
+        }
+        let left: Set<str> = Set.new()
+        for t in sorted_values(a.disk) { let _ = left.insert(t.clone()) }
+        for t in kept.items_view() {
+            if !left.contains(t) { fail Error.Local { message: "lost $t" } }
+        }
+    }
+}
+
+test "a server put back loses nothing" {
+    provide { std.sys.Host } {
+        let seed: u64 = 0x51ab_90c4_7e21_d3f7u64
+        for _ in 0..400 {
+            let before: Vec<(u64, u64)> = []
+            for _ in 0u64..1 + (lcg_next(mut seed) >> 32u64) % 11 {
+                let r = lcg_next(mut seed) >> 32u64
+                before.push((r % 2, (r / 2) % 4))
+            }
+            let since: Vec<(u64, u64)> = []
+            for _ in 0u64..(lcg_next(mut seed) >> 32u64) % 6 {
+                let r = lcg_next(mut seed) >> 32u64
+                since.push((r % 2, (r / 2) % 4))
+            }
+            let r = lcg_next(mut seed) >> 32u64
+            run_lost_server(before.view_of(), since.view_of(), r / 2, r % 2)?
         }
     }
 }
@@ -1876,11 +1957,11 @@ test "emptied server never deletes local drafts and sign_out mid-apply aborts" {
         let p2 = client.fetch()?
         let _ = client.apply(mut p2, mut lib, .None, [])?
 
-        // keep_me MUST NOT be deleted and is re-uploaded with base 0; gone_local's stale base is forgotten!
+        // keep_me MUST NOT be deleted and is uploaded past its old version; gone_local's stale base is forgotten!
         assert docs.read("keep_me")? == "Survives emptied server"
         assert !std.sys.Fs.exists(docs.path("gone_local")?)?
         assert client.state.documents.lookup("gone_local") is .None
-        assert client.state.documents.lookup("keep_me") is .Some(Base { version: 1, .. })
+        assert client.state.documents.lookup("keep_me") is .Some(Base { version: 2, .. })
         server.with { st =>
             assert st.documents.lookup("keep_me") is .Some(d) && !d.deleted && d.text == "Survives emptied server"
             assert st.documents.lookup("gone_local") is .None
@@ -1981,18 +2062,47 @@ test "unreadable synced doc, invalid doc ids, trailing JSON garbage, and extreme
         client.finish_sign_in(s, cb)?
 
         docs.write("safe1", "Good text")?
+        docs.write("gone", "Deleted here")?
         let p0 = client.fetch()?
         let _ = client.apply(mut p0, mut lib, .None, [])?
 
-        // Corrupt local safe1.md with invalid UTF-8: fetch MUST fail Local instead of deleting safe1 on server!
+        // One draft can't be read and the other really was deleted.
         std.sys.Fs.write(std.path.join(dir, "documents/safe1.md"), [0xFFu8, 0xFEu8])?
-        assert (try client.fetch()).is_err()
+        docs.remove("gone")?
+        let p_bad = client.fetch()?
+        let _ = client.apply(mut p_bad, mut lib, .None, [])?
         server.with { st =>
             assert st.documents.lookup("safe1") is .Some(d) && !d.deleted && d.text == "Good text"
+            assert st.documents.lookup("gone") is .Some(g) && g.deleted
         }
 
-        // Restore safe1.md, stage an extreme saved_at remote doc, and verify PageDisk.write clamps without trapping.
+        // Another device's newer text waits rather than replace what is in the file.
+        server.with { mut st =>
+            let d = st.documents.get_cloned("safe1") ?? FakeDoc {}
+            d.version += 1
+            d.text = "Edited on the Mac."
+            st.documents.insert("safe1", d)
+        }
+        let p_wait = client.fetch()?
+        let _ = client.apply(mut p_wait, mut lib, .None, [])?
+        assert std.sys.Fs.read(std.path.join(dir, "documents/safe1.md"))? == [0xFFu8, 0xFEu8]
+
+        // Nor is the whole folder deleted when it can't be opened.
+        std.sys.Fs.rename(docs.dir, std.path.join(dir, "away"))?
+        std.sys.Fs.write(docs.dir, b"")?
+        let p_shut = client.fetch()?
+        let _ = client.apply(mut p_shut, mut lib, .None, [])?
+        server.with { st => assert st.documents.lookup("safe1") is .Some(d) && !d.deleted }
+        std.sys.Fs.remove(docs.dir)?
+        std.sys.Fs.rename(std.path.join(dir, "away"), docs.dir)?
+
+        // Readable again, it syncs as before.
         docs.write("safe1", "Good text")?
+        let p_back = client.fetch()?
+        let _ = client.apply(mut p_back, mut lib, .None, [])?
+        assert docs.read("safe1")? == "Edited on the Mac."
+
+        // An extreme saved_at from another device clamps rather than traps.
         server.with { mut st =>
             st.documents.insert("far_future", FakeDoc {
                 text: "Clamped timestamp doc",

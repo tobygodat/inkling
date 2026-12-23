@@ -51,6 +51,16 @@ pub struct Synced {
     pub readwise: bool
 }
 
+/// Whether `id` may be on disk though it wasn't read. iOS locks files with the phone, and a file can
+/// hold broken UTF-8. Only one that is surely not there was deleted.
+pub fn doc_unread(folder: core.documents.Documents, id: str) -> bool needs { std.sys.Fs } {
+    let path = folder.path(id) ?? return true
+    let found = try std.sys.Fs.stat(path)
+    if !(found is .Err(std.sys.IoError { kind: .NotFound, .. })) { return true }
+    // A link to somewhere missing is still there.
+    (try std.sys.Fs.read_link(path)).is_ok()
+}
+
 /// One sync of everything: the documents in `data_dir`, its library, and Readwise's state.
 /// It runs off the UI thread and changes nothing the app owns: `documents_apply` and the
 /// library's own methods record the outcome. `sign_in` may come back with a new refresh token,
@@ -66,58 +76,19 @@ pub fn run(
     let unsettled = library_settle(api, settled)?
     let folder = core.documents.Documents.new(data_dir)
     let locals: Vec<LocalDoc> = []
-    let seen_ids: Set<str> = Set.new()
-    let entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(folder.dir)?
-    } catch {
-        std.sys.IoError { kind: .NotFound, .. } => []
-        e => fail Error.Local { message: "The documents folder couldn't be read (${io_err_msg(e)})." }
-    }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(folder.dir) ?? []
     for file in entries {
         if !file.name.ends_with(".md") || file.name.starts_with(".") { continue }
         let id = file.name[0..file.name.len() - 3].clone()
         if !is_valid_doc_id(id) { continue }
         let path = folder.path(id) ?? continue
-        let stat_res = try std.sys.Fs.stat(path)
-        let stat = match stat_res {
-            .Ok(st) => st
-            .Err(std.sys.IoError { kind: .NotFound, .. }) => continue
-            .Err(e) => {
-                if state.documents.contains(id) {
-                    fail Error.Local { message: "A synced document couldn't be read (${io_err_msg(e)})." }
-                }
-                continue
-            }
-        }
+        let stat = std.sys.Fs.stat(path) ?? continue
         if stat.kind != .File { continue }
-        let read_res = try folder.read(id)
-        match read_res {
-            .Ok(text) => {
-                let saved_at: u64 = if stat.modified.ns > 0 { (stat.modified.ns / 1_000_000).to_u64() } else { 0 }
-                let _ = seen_ids.insert(id.clone())
-                locals.push(LocalDoc { id: id.clone(), text: text.clone(), saved_at })
-            }
-            .Err(std.sys.IoError { kind: .NotFound, .. }) => continue
-            .Err(e) => {
-                // Never omit an unreadable synced document, or documents_sync would delete it on the server.
-                if state.documents.contains(id) {
-                    fail Error.Local { message: "A synced document couldn't be read (${io_err_msg(e)})." }
-                }
-            }
-        }
+        let text = folder.read(id) ?? continue
+        let saved_at: u64 = if stat.modified.ns > 0 { (stat.modified.ns / 1_000_000).to_u64() } else { 0 }
+        locals.push(LocalDoc { id, text, saved_at })
     }
-    // Before allowing documents_sync to treat any tracked document as deleted, verify it is genuinely NotFound.
-    for k in state.documents.keys_view() {
-        if !is_valid_doc_id(k) || seen_ids.contains(k) { continue }
-        let path = folder.path(k) ?? continue
-        let check = try std.sys.Fs.stat(path)
-        match check {
-            .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
-            .Err(e) => fail Error.Local { message: "A synced document couldn't be checked (${io_err_msg(e)})." }
-            .Ok(_) => fail Error.Local { message: "A synced document couldn't be read before sync." }
-        }
-    }
-    let documents = documents_sync(api, state, locals.view_of(), { taken =>
+    let documents = documents_sync(api, state, locals.view_of(), { id => doc_unread(folder, id) }, { taken =>
         let n = now_millis()
         while taken.contains("$n") || doc_exists(folder, "$n") {
             n += 1
