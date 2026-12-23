@@ -49,3 +49,8 @@ with tempfile.TemporaryDirectory() as location:
     for key, text in samples.items():
         assert (docs / (key + '.md')).read_bytes() == (text + 'z').encode(), key
     assert result.returncode == 0 and burst_ok
+
+with tempfile.TemporaryDirectory() as location:
+    result = subprocess.run([binary], env=dict(os.environ, INKLING_DATA_DIR=location, INKLING_WRITER_SYNC='1'), timeout=45)
+    print('Sync inside autosave delay, followed by local and remote disk comparison', result.returncode)
+    assert result.returncode == 0
