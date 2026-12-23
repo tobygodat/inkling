@@ -1095,15 +1095,15 @@ priv fn rb_inline(mut b: ReaderBuilder, node: InlineNode, style: ReaderInlineSty
         }
         .Emphasis { children, .. } => {
             st.italic = !st.italic
-            for ch in children.view_of() { rb_inline(mut b, ch, st, active_link.clone(), depth + 1u64) }
+            for ch in children.view_of() { rb_inline(mut b, ch, st, active_link, depth + 1u64) }
         }
         .Strong { children, .. } => {
             st.bold = true
-            for ch in children.view_of() { rb_inline(mut b, ch, st, active_link.clone(), depth + 1u64) }
+            for ch in children.view_of() { rb_inline(mut b, ch, st, active_link, depth + 1u64) }
         }
         .Strikethrough { children, .. } => {
             st.strike = true
-            for ch in children.view_of() { rb_inline(mut b, ch, st, active_link.clone(), depth + 1u64) }
+            for ch in children.view_of() { rb_inline(mut b, ch, st, active_link, depth + 1u64) }
         }
         .Link { destination, children, .. } => {
             let link_target: Option<LinkTarget> = match b.platform {
@@ -1118,7 +1118,7 @@ priv fn rb_inline(mut b: ReaderBuilder, node: InlineNode, style: ReaderInlineSty
                 }
             }
             if st.link_styled { st.color = .Link }
-            for ch in children.view_of() { rb_inline(mut b, ch, st, link_target.clone(), depth + 1u64) }
+            for ch in children.view_of() { rb_inline(mut b, ch, st, link_target, depth + 1u64) }
         }
         .Image { children, .. } => {
             rb_append_styled(mut b, inlines_plain_text(children.view_of()), st, active_link, .None)
@@ -1168,16 +1168,16 @@ priv fn rb_marked_text(mut b: ReaderBuilder, text: str, range: ByteRange, st: Re
                 .Some(br) => .Some(ByteRange { start: br.start + at, end: br.start + hit }),
                 .None => .None,
             }
-            rb_append_styled(mut b, words, st, active_link.clone(), wsrc)
+            rb_append_styled(mut b, words, st, active_link, wsrc)
         }
         let label_bytes = slice[hit + 2u64..close]
         let label_str = std.text.from_utf8_lossy(label_bytes)
         let mark_link: Option<LinkTarget> = match b.platform {
             .IOS => match parse_ascii_u64(label_bytes, 0u64, label_bytes.len) {
                 .Some(num) => .Some(.Note { chapter: b.chapter.to_u64(), number: num }),
-                .None => active_link.clone(),
+                .None => active_link,
             },
-            .MacOS => active_link.clone(),
+            .MacOS => active_link,
         }
         rb_append(
             mut b, label_str, st.paragraph, .Reading, .Link, st.size_scale * 0.64,
@@ -1337,8 +1337,9 @@ pub fn lookup_note(chapter_text: str, number: u64) -> Option<str> {
     let n: u64 = bs.len
     while i < n {
         let nl: u64 = std.bytes.find_byte(bs, i, n, '\n')
-        if nl > i {
-            let line = bs[i..nl]
+        let line_end: u64 = if nl > i && bs[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        if line_end > i {
+            let line = bs[i..line_end]
             if line.len >= pbs.len && std.bytes.eq(line[0u64..pbs.len], pbs) {
                 return .Some(std.text.from_utf8_lossy(line[pbs.len..line.len]))
             }
@@ -1356,8 +1357,6 @@ pub fn render_inline_note(text: str) -> InlineMarkdownText {
     }
     let out = std.bytes.Bytes.with_capacity(bs.len)
     let runs: Vec<InlineStyleRun> = []
-    let inlines = markup.md.EventStream.new_with(.Gfm, false, false)
-    let _ = move inlines
     // Parse inline syntax directly on the whole string without block interpretation so
     // leading whitespace, `#`, `-`, `>`, etc. are preserved verbatim (matching Foundation's
     // `.inlineOnlyPreservingWhitespace`).
@@ -1547,11 +1546,11 @@ priv fn emit_inline_note_nodes(
                 out.push_byte('\n')
                 runs.push(InlineStyleRun { range: ByteRange { start: st, end: st + 1u64 }, bold, italic, strike, code, link: link.clone() })
             }
-            .Emphasis { children, .. } => emit_inline_note_nodes(children.view_of(), bold, !italic, strike, code, link.clone(), mut out, mut runs, depth + 1u64),
-            .Strong { children, .. } => emit_inline_note_nodes(children.view_of(), true, italic, strike, code, link.clone(), mut out, mut runs, depth + 1u64),
-            .Strikethrough { children, .. } => emit_inline_note_nodes(children.view_of(), bold, italic, true, code, link.clone(), mut out, mut runs, depth + 1u64),
+            .Emphasis { children, .. } => emit_inline_note_nodes(children.view_of(), bold, !italic, strike, code, link, mut out, mut runs, depth + 1u64),
+            .Strong { children, .. } => emit_inline_note_nodes(children.view_of(), true, italic, strike, code, link, mut out, mut runs, depth + 1u64),
+            .Strikethrough { children, .. } => emit_inline_note_nodes(children.view_of(), bold, italic, true, code, link, mut out, mut runs, depth + 1u64),
             .Link { destination, children, .. } => emit_inline_note_nodes(children.view_of(), bold, italic, strike, code, .Some(destination.clone()), mut out, mut runs, depth + 1u64),
-            .Image { children, .. } => emit_inline_note_nodes(children.view_of(), bold, italic, strike, code, link.clone(), mut out, mut runs, depth + 1u64),
+            .Image { children, .. } => emit_inline_note_nodes(children.view_of(), bold, italic, strike, code, link, mut out, mut runs, depth + 1u64),
             .InlineHtml { html, .. } => {
                 let st: u64 = out.len()
                 out.push_str(html)

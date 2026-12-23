@@ -224,4 +224,69 @@ test "reader footnotes, offset maps, links, and reference sheet excerpt" {
     assert parse_destination("HTTPS://Example.COM/path#frag") == .Some(.External { url: "https://example.com/path" })
     assert parse_destination("javascript:alert(1)") is .None
     assert parse_destination("https://user:pass@example.com/") is .None
+    assert normalize_shared_article_url("  https://Example.COM/a#top ") == .Some("https://example.com/a")
+    assert is_own_link(.Chapter { index: 2u64 })
+    assert is_own_link(.Done)
+    assert is_own_link(.Finish)
+    assert !is_own_link(.Note { chapter: 0u64, number: 1u64 })
+    assert !is_own_link(.External { url: "https://example.com" })
+}
+
+test "incremental live styler handles crlf splits and heading shifts" {
+    // Splitting a CRLF line by inserting between `\r` and `\n` must include the preceding `\r` line.
+    let old_doc: str = "foo\r\nbar\n"
+    let new_doc: str = "foo\rx\nbar\n"
+    let styler = LiveStyler.new(false)
+    let _ = styler.restyle_all(old_doc)
+    let inc = styler.restyle_edited(new_doc, ByteRange { start: 4u64, end: 5u64 }, 1i64)
+    assert !inc.full_restyle
+    assert inc.restyled_range == ByteRange { start: 0u64, end: 6u64 }
+    assert inc.lines.len() == 2u64
+    assert inc.lines[0u64].line_range == ByteRange { start: 0u64, end: 4u64 }
+    assert inc.lines[1u64].line_range == ByteRange { start: 4u64, end: 6u64 }
+
+    // Inserting a newline before an H1 at offset 0 must restyle the shifted H1 with is_first = false.
+    let h_old: str = "# Title\nbody\n"
+    let h_new: str = "\n# Title\nbody\n"
+    let s2 = LiveStyler.new(false)
+    let _ = s2.restyle_all(h_old)
+    let inc2 = s2.restyle_edited(h_new, ByteRange { start: 0u64, end: 1u64 }, 1i64)
+    assert inc2.lines.len() == 2u64
+    assert inc2.lines[0u64].block == .Blank
+    assert inc2.lines[1u64].block == .Heading { level: 1u8, is_first: false }
+}
+
+test "image plain text, headline, inline note, and picture fit metrics" {
+    // Image alt text with inline code preserves backticks (matching swift-markdown Image.plainText)
+    let doc = parse("[![`#wgpu:matrix.org`](badge.svg)](https://matrix.to)", .SwiftMarkdown)
+    assert doc.blocks.len() == 1u64
+    match doc.blocks[0u64] {
+        .Paragraph { inlines, .. } => {
+            assert inlines_plain_text(inlines.view_of()) == "`#wgpu:matrix.org`"
+        }
+        _ => assert false,
+    }
+
+    // Headline rendering sets literal title text (matching `Heading(level: 1, Markdown.Text(title))`) and trims trailing newline
+    let hl = render_headline("Read *The River* now")
+    assert hl.text == "Read *The River* now"
+    assert hl.styles.len() == 1u64
+    assert hl.styles[0u64].bold
+
+    // Inline note preserves leading `# ` without treating it as a heading
+    let note = render_inline_note("# not a heading, *italic* & `code`")
+    assert note.text == "# not a heading, italic & code"
+
+    // Picture fit metrics: EXIF orientation 6 swaps width/height; macOS applies 72/DPI
+    let m_mac = picture_fit_metrics(400.0, 1200.0, 6u32, 144.0, 144.0, 700.0, 2.0, .MacOS)
+    assert m_mac.width == 600.0
+    assert m_mac.height == 200.0
+    assert m_mac.decode_pixels == 1200.0
+
+    let m_ios = picture_fit_metrics(1600.0, 900.0, 1u32, 72.0, 72.0, 350.0, 3.0, .IOS)
+    assert m_ios.width > 349.9 && m_ios.width < 350.1
+    assert m_ios.decode_pixels == 1050.0
+
+    // CRLF footnote lookup trims trailing CR
+    assert lookup_note("Line one\r\n[^1]: Note body\r\n", 1u64) == .Some("Note body")
 }

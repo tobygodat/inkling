@@ -511,8 +511,10 @@ pub fn mk_live_fuzz_edits(seed: u64, edit_count: u64) -> u64 {
     let current = styler.restyle_all(doc.view_of()).lines
     let mismatches: u64 = 0u64
 
-    let atoms: [str; 16] = [
-        "a", " ", "\n", "*", "_", "`", "~", "#", ">", "-", "[", "]", "(u)", "```", "~~~", "🌲"
+    let atoms: [str; 20] = [
+        "a", " ", "\n", "*", "_", "`", "~", "#", ">", "-", "[", "]", "(u)", "```", "~~~", "🌲",
+        "e\u{0301}", "# Pasted Heading\n\n> quoted *text*\n", "\n```swift\nlet x = 1\n```\n",
+        "\r\n- item **one**\r\n- item ~~two~~\r\n"
     ]
 
     for step in 0..edit_count {
@@ -526,14 +528,14 @@ pub fn mk_live_fuzz_edits(seed: u64, edit_count: u64) -> u64 {
 
         rng = rng * 6364136223846793005u64 + 1442695040888963407u64
         let op_kind: u64 = (rng >> 32u64) % 3u64
-        let next_doc = std.bytes.Bytes.with_capacity(old_len + 16u64)
+        let next_doc = std.bytes.Bytes.with_capacity(old_len + 64u64)
         let edit_start: u64 = pos
         let edit_end: u64 = pos
         let delta: i64 = 0i64
 
         if op_kind == 0u64 || old_len < 16u64 {
-            // Insert atom
-            let atom = atoms[((rng >> 8u64) % 16u64)]
+            // Insert atom (single char or multi-line paste)
+            let atom = atoms[((rng >> 8u64) % 20u64)]
             let abs: [u8] = atom
             if pos > 0u64 { next_doc.push_bytes(dview[0u64..pos]) }
             next_doc.push_bytes(abs)
@@ -541,8 +543,8 @@ pub fn mk_live_fuzz_edits(seed: u64, edit_count: u64) -> u64 {
             edit_end = pos + abs.len
             delta = abs.len.to_i64()
         } else if op_kind == 1u64 && pos < old_len {
-            // Delete 1..8 bytes snapped to char boundary
-            let del_max: u64 = std.num.min<u64>(8u64, old_len - pos)
+            // Delete 1..24 bytes snapped to char boundary
+            let del_max: u64 = std.num.min<u64>(24u64, old_len - pos)
             let del_end: u64 = pos + 1u64 + ((rng >> 8u64) % del_max)
             while del_end < old_len && (dview[del_end] & 0xc0u8) == 0x80u8 { del_end += 1u64 }
             if pos > 0u64 { next_doc.push_bytes(dview[0u64..pos]) }
@@ -550,14 +552,14 @@ pub fn mk_live_fuzz_edits(seed: u64, edit_count: u64) -> u64 {
             edit_end = pos
             delta = -((del_end - pos).to_i64())
         } else {
-            // Replace 1..4 bytes with an atom
+            // Replace 1..16 bytes with an atom or multi-line paste
             let rep_end: u64 = if pos < old_len {
-                let rm: u64 = std.num.min<u64>(4u64, old_len - pos)
+                let rm: u64 = std.num.min<u64>(16u64, old_len - pos)
                 let re: u64 = pos + 1u64 + ((rng >> 8u64) % rm)
                 while re < old_len && (dview[re] & 0xc0u8) == 0x80u8 { re += 1u64 }
                 re
             } else { pos }
-            let atom = atoms[((rng >> 20u64) % 16u64)]
+            let atom = atoms[((rng >> 20u64) % 20u64)]
             let abs: [u8] = atom
             if pos > 0u64 { next_doc.push_bytes(dview[0u64..pos]) }
             next_doc.push_bytes(abs)
@@ -621,8 +623,55 @@ pub fn mk_live_fuzz_edits(seed: u64, edit_count: u64) -> u64 {
     mismatches
 }
 
-/// Benchmark Blood `LiveStyler.restyle_edited` on 50 single-character keystrokes at offset 0 of
-/// the 5,000-word draft from `MacSnapshots.swift`, returning fastest/median/worst in nanoseconds
+/// Apply an incremental edit `(old_src -> new_src)` at post-edit byte range `[edit_start, edit_end)`
+/// with length change `delta`, splice the incremental result into the prior lines, and serialize the
+/// resulting UTF-16 line/run dump so Swift can compare Blood incremental directly against Swift's
+/// `LiveMarkdownStyler.restyleEdited` cell-by-cell in UTF-16 units!
+@overflow(wrap)
+@export("mk_live_apply_edit")
+pub fn mk_live_apply_edit(
+    old_src: [u8],
+    new_src: [u8],
+    edit_start: u64,
+    edit_end: u64,
+    delta: i64,
+    hides_syntax: u32,
+    mut out: [u8],
+) -> i64 {
+    let styler = markup.LiveStyler.new(hides_syntax != 0u32)
+    let before = styler.restyle_all(old_src)
+    let inc = styler.restyle_edited(new_src, markup.ByteRange { start: edit_start, end: edit_end }, delta)
+    let final_lines: Vec<markup.LiveStyledLine> = if inc.full_restyle {
+        move inc.lines
+    } else {
+        let rstart: u64 = inc.restyled_range.start
+        let rend: u64 = inc.restyled_range.end
+        let old_rend: u64 = (rend.to_i64() - delta).to_u64()
+        let head: Vec<markup.LiveStyledLine> = []
+        let tail: Vec<markup.LiveStyledLine> = []
+        for ln in move before.lines {
+            if ln.line_range.end <= rstart { head.push(move ln) }
+            else if ln.line_range.start >= old_rend {
+                let nl = shift_line(move ln, delta)
+                tail.push(move nl)
+            }
+        }
+        let merged: Vec<markup.LiveStyledLine> = []
+        for ln in move head { merged.push(move ln) }
+        for il in move inc.lines { merged.push(move il) }
+        for ln in move tail { merged.push(move ln) }
+        move merged
+    }
+    let idx = markup.Utf16Index.build(new_src)
+    let b = std.bytes.Bytes.with_capacity(new_src.len * 2u64 + 64u64)
+    for ln in final_lines.view_of() {
+        push_live_line(mut b, idx, new_src, ln)
+    }
+    write_out(b.view_of(), mut out)
+}
+
+/// Benchmark Blood `LiveStyler.restyle_edited` on single-character keystrokes at offset 0 of
+/// a draft (e.g. 5,000-word or 50,000-word), returning fastest/median/worst in nanoseconds
 /// packed as 3 little-endian u64s in `out`.
 @export("mk_live_bench_5000")
 pub fn mk_live_bench_5000(draft: [u8], typed: [u8], mut out: [u8]) -> i64 {
@@ -803,7 +852,61 @@ pub fn mk_render_reader(
         push_escaped(mut b, ep.text)
         b.push_byte('\n')
     }
+    // Highlight passage/range roundtrip probes at 3 positions across the rendered text
+    let u16_total: u64 = idx.to_utf16(tb, tb.len)
+    if u16_total >= 12u64 {
+        let probes: [u64; 3] = [u16_total / 5u64, u16_total / 2u64, (u16_total * 4u64) / 5u64]
+        for ploc in probes {
+            let plen: u64 = std.num.min<u64>(24u64, u16_total - ploc)
+            if plen > 0u64 {
+                let pr = markup.Utf16Range { location: ploc, length: plen }
+                if rendered.passage_for_utf16(idx, pr, 0u64) is .Some(pas) {
+                    b.push_str("HPROBE ")
+                    b.push_u64(ploc)
+                    b.push_byte(':')
+                    b.push_u64(plen)
+                    b.push_byte(' ')
+                    b.push_u64(pas.chapter.to_u64())
+                    b.push_byte(':')
+                    b.push_u64(pas.start)
+                    b.push_byte(':')
+                    b.push_u64(pas.end)
+                    if rendered.range_of_utf16(idx, pas) is .Some(back) {
+                        b.push_byte(' ')
+                        b.push_u64(back.location)
+                        b.push_byte(':')
+                        b.push_u64(back.length)
+                    } else {
+                        b.push_str(" NONE")
+                    }
+                    b.push_byte('\n')
+                }
+            }
+        }
+    }
     write_out(b.view_of(), mut out)
+}
+
+/// Compute `picture_fit_metrics` and serialize `(width, height, decode_pixels)` as 3 f64 LEs.
+@export("mk_picture_metrics")
+pub fn mk_picture_metrics(
+    pixel_w: f64,
+    pixel_h: f64,
+    orientation: u32,
+    dpi_w: f64,
+    dpi_h: f64,
+    col_w: f64,
+    scale: f64,
+    is_ios: u32,
+    mut out: [u8],
+) -> i64 {
+    if out.len < 24u64 { return -1i64 }
+    let plat: markup.ReaderPlatform = if is_ios != 0u32 { .IOS } else { .MacOS }
+    let m = markup.picture_fit_metrics(pixel_w, pixel_h, orientation, dpi_w, dpi_h, col_w, scale, plat)
+    std.bytes.store_u64_le_slice(mut out, 0u64, m.width.to_bits())
+    std.bytes.store_u64_le_slice(mut out, 8u64, m.height.to_bits())
+    std.bytes.store_u64_le_slice(mut out, 16u64, m.decode_pixels.to_bits())
+    24i64
 }
 
 /// Check UTF-8 <-> UTF-16 conversions (both direct and `Utf16Index`) on `src` for `u8_off` and `u16_off`.

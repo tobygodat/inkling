@@ -355,7 +355,6 @@ pub fn LiveStyler.restyle_all(mut s: LiveStyler, text: [u8]) -> LiveRestyleResul
 /// Re-style only the affected line(s) after an edit, falling back to `restyle_all` only when
 /// the edit overlaps a tracked fenced code block or introduces a fence delimiter (` ``` ` or `~~~`).
 /// `edited` is the post-edit byte range in `text`, and `delta` is `new_len - old_len`.
-@overflow(wrap)
 pub fn LiveStyler.restyle_edited(mut s: LiveStyler, text: [u8], edited: ByteRange, delta: i64) -> LiveRestyleResult {
     restyle_edited_impl(mut s, text, edited, delta, true)
 }
@@ -378,6 +377,16 @@ priv fn restyle_edited_impl(mut s: LiveStyler, text: [u8], edited: ByteRange, de
     let safe_end: u64 = if edited.end <= n { edited.end } else { n }
     let safe_range = ByteRange { start: safe_loc, end: if safe_end >= safe_loc { safe_end } else { safe_loc } }
     let block_range = line_range_for(text, safe_range)
+    // When an edit starts immediately after `\r` (e.g. splitting a former `\r\n` pair by inserting
+    // between `\r` and `\n` or deleting `\n`), the preceding `\r`-terminated line changed length
+    // and must be included in `block_range`.
+    if extend_split && block_range.start > 0u64 && text[block_range.start - 1u64] == 0x0du8 {
+        let prev_start: u64 = block_range.start - 1u64
+        while prev_start > 0u64 && !ends_with_line_term(text, prev_start) {
+            prev_start -= 1u64
+        }
+        block_range = ByteRange { start: prev_start, end: block_range.end }
+    }
     // When an edit ends with a line terminator (e.g. pressing Return mid-line or inserting a
     // newline at offset 0), `line_range_for` stops right after that terminator. Include the
     // following line too so the split tail (or shifted line 0 heading) is restyled in sync.
@@ -390,12 +399,10 @@ priv fn restyle_edited_impl(mut s: LiveStyler, text: [u8], edited: ByteRange, de
     let raw_old_end: i64 = edited.end.to_i64() - delta
     let old_edit_end: u64 = if raw_old_end > old_edit_start.to_i64() { raw_old_end.to_u64() } else { old_edit_start }
 
-    let overlaps_fence: bool = false
-    for block in s.fence_blocks.view_of() {
-        if old_edit_start <= block.end && old_edit_end >= block.start {
-            overlaps_fence = true
-            break
-        }
+    let overlaps_fence: bool = for block in s.fence_blocks.view_of() {
+        if old_edit_start <= block.end && old_edit_end >= block.start { break true }
+    } else {
+        false
     }
     let touches_fence: bool = contains_fence_marker(text, block_range.start, block_range.end)
 
@@ -976,9 +983,10 @@ priv fn find_delim_run(bytes: [u8], ch: u8, count: u64, start: u64, end: u64) ->
             continue
         }
         if c == ch {
-            let matched: bool = true
-            for k in 1..count {
-                if bytes[i + k] != ch { matched = false; break }
+            let matched: bool = for k in 1..count {
+                if bytes[i + k] != ch { break false }
+            } else {
+                true
             }
             if matched && i > start && bytes[i - 1u64] != 0x20u8 {
                 if ch == 0x5fu8 && i + count < end && is_word_byte(bytes[i + count]) {

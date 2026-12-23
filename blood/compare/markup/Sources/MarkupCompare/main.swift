@@ -68,6 +68,38 @@ func bloodLiveStyle(_ src: String, hides: Bool, sel: Range<Int>?) -> String {
     return String(decoding: res, as: UTF8.self)
 }
 
+func bloodLiveApplyEdit(_ oldSrc: String, _ newSrc: String, editStart: Int, editEnd: Int, delta: Int, hides: Bool) -> String {
+    let ob = Array(oldSrc.utf8)
+    let nb = Array(newSrc.utf8)
+    let res = callBridge { ptr, cap in
+        ob.withUnsafeBufferPointer { o in
+            nb.withUnsafeBufferPointer { n in
+                mk_live_apply_edit(
+                    o.baseAddress, o.count,
+                    n.baseAddress, n.count,
+                    UInt64(editStart), UInt64(editEnd), Int64(delta),
+                    hides ? 1 : 0,
+                    ptr, cap
+                )
+            }
+        }
+    }
+    return String(decoding: res, as: UTF8.self)
+}
+
+func bloodPictureMetrics(pxW: Double, pxH: Double, orient: UInt32, dpiW: Double, dpiH: Double, colW: Double, scale: Double, isIOS: Bool) -> (Double, Double, Double) {
+    var out = [UInt8](repeating: 0, count: 24)
+    _ = out.withUnsafeMutableBufferPointer { ob in
+        mk_picture_metrics(pxW, pxH, orient, dpiW, dpiH, colW, scale, isIOS ? 1 : 0, ob.baseAddress!, ob.count)
+    }
+    func readF64(_ off: Int) -> Double {
+        var bits: UInt64 = 0
+        for k in 0..<8 { bits |= UInt64(out[off + k]) << (k * 8) }
+        return Double(bitPattern: bits)
+    }
+    return (readF64(0), readF64(8), readF64(16))
+}
+
 func bloodRenderReader(book: Book, byline: String?, platformIOS: Bool, allowPics: Bool) -> String {
     let titleBytes = Array(book.title.utf8)
     let bylineBytes = Array((byline ?? "").utf8)
@@ -700,12 +732,14 @@ func extractSwiftReaderDump(_ rendered: Rendered, set: Typesetting) -> (text: St
     return (text, rendered.chapters, rendered.prose, cells, runs)
 }
 
-func parseBloodReaderDump(_ dump: String) -> (text: String, chapters: [NSRange], prose: [NSRange], cells: [ReaderCell], runs: [String], note1: String?, excerpt: [String]) {
+func parseBloodReaderDump(_ dump: String) -> (text: String, chapters: [NSRange], prose: [NSRange], cells: [ReaderCell], runs: [String], pics: [String], hprobes: [String], note1: String?, excerpt: [String]) {
     var text = ""
     var chapters: [NSRange] = []
     var prose: [NSRange] = []
     var styLines: [Substring] = []
     var runs: [String] = []
+    var pics: [String] = []
+    var hprobes: [String] = []
     var note1: String? = nil
     var excerpt: [String] = []
 
@@ -747,6 +781,10 @@ func parseBloodReaderDump(_ dump: String) -> (text: String, chapters: [NSRange],
             styLines.append(line.dropFirst(4))
         } else if line.hasPrefix("RUN ") {
             runs.append(String(line.dropFirst(4)))
+        } else if line.hasPrefix("PIC ") {
+            pics.append(String(line.dropFirst(4)))
+        } else if line.hasPrefix("HPROBE ") {
+            hprobes.append(String(line.dropFirst(7)))
         } else if line.hasPrefix("NOTE1 ") {
             note1 = unesc(line.dropFirst(6))
         } else if line.hasPrefix("EX ") {
@@ -770,7 +808,7 @@ func parseBloodReaderDump(_ dump: String) -> (text: String, chapters: [NSRange],
         )
         for i in a..<min(b, u16Len) { cells[i] = c }
     }
-    return (text, chapters, prose, cells, runs, note1, excerpt)
+    return (text, chapters, prose, cells, runs, pics, hprobes, note1, excerpt)
 }
 
 // MARK: - Random Document Generator
@@ -973,28 +1011,38 @@ struct Driver {
         blood_thread_enter()
         defer { blood_thread_leave() }
 
+        let args = Array(CommandLine.arguments.dropFirst())
+        let mode = args.first ?? "--all"
+        let runSpecs = (mode == "--all" || mode == "--specs")
+        let runReal = (mode == "--all" || mode == "--real")
+        let runRand = (mode == "--all" || mode == "--rand")
+        let runEdits = (mode == "--all" || mode == "--edits")
+        let runBench = (mode == "--all" || mode == "--bench")
+
         let style = makeTestWritingStyle()
         let set = Typesetting(face: "Georgia", size: 21, lineHeight: 1.75, titleSize: 36, palette: makeTestPalette(), column: 700)
         let emptyFolder = URL(filePath: "/nonexistent-inkling-compare-dir")
 
         // 1. CommonMark 0.31.2 & GFM 0.29 specs
-        runCommonMarkSpec(path: "/tmp/cm-0.31.2-spec.json")
         let cmarkBase = "/Users/tobygodat/Library/Developer/Xcode/DerivedData/Inkling-cbmghabtkhxtvggemprzqodbdgtv/SourcePackages/checkouts/swift-cmark/test"
-        runGfmSpec(specPath: "\(cmarkBase)/spec.txt", extPath: "\(cmarkBase)/extensions.txt")
+        if runSpecs {
+            runCommonMarkSpec(path: "/tmp/cm-0.31.2-spec.json")
+            runGfmSpec(specPath: "\(cmarkBase)/spec.txt", extPath: "\(cmarkBase)/extensions.txt")
 
-        // Also check smart punctuation spec against swift-markdown!
-        let smartExs = parseCmarkSpecFile(path: "\(cmarkBase)/smart_punct.txt")
-        var smartExact = 0
-        var smartStruct = 0
-        for ex in smartExs {
-            let swiftDoc = Document(parsing: ex.md)
-            let swDump = SwiftAstDump(ex.md).dump(swiftDoc)
-            let (blDump, derr) = normalizeBloodAstForSwiftCompare(bloodParseAst(ex.md, dialect: 2))
-            if swDump == blDump && derr == 0 { smartExact += 1 }
-            if stripAstRanges(swDump) == stripAstRanges(blDump) && derr == 0 { smartStruct += 1 }
-            else { print("  SMART_STRUCT_MISMATCH #\(ex.idx): md=\(esc(ex.md))\n    SW: \(esc(swDump))\n    BL: \(esc(blDump))") }
+            // Also check smart punctuation spec against swift-markdown!
+            let smartExs = parseCmarkSpecFile(path: "\(cmarkBase)/smart_punct.txt")
+            var smartExact = 0
+            var smartStruct = 0
+            for ex in smartExs {
+                let swiftDoc = Document(parsing: ex.md)
+                let swDump = SwiftAstDump(ex.md).dump(swiftDoc)
+                let (blDump, derr) = normalizeBloodAstForSwiftCompare(bloodParseAst(ex.md, dialect: 2))
+                if swDump == blDump && derr == 0 { smartExact += 1 }
+                if stripAstRanges(swDump) == stripAstRanges(blDump) && derr == 0 { smartStruct += 1 }
+                else { print("  SMART_STRUCT_MISMATCH #\(ex.idx): md=\(esc(ex.md))\n    SW: \(esc(swDump))\n    BL: \(esc(blDump))") }
+            }
+            print("SMART_PUNCT_VS_SWIFT_MARKDOWN: struct_match=\(smartStruct)/\(smartExs.count) exact_range_match=\(smartExact)/\(smartExs.count)")
         }
-        print("SMART_PUNCT_VS_SWIFT_MARKDOWN: struct_match=\(smartStruct)/\(smartExs.count) exact_range_match=\(smartExact)/\(smartExs.count)")
 
         // Helper to compare ONE document across LiveMarkdown, Rendered, AST, and UTF-16!
         var liveMismatches = 0
@@ -1074,12 +1122,17 @@ struct Driver {
                     } else { tbytes.append(arr[i]); i += 1 }
                 }
                 if b >= a && b <= mdBytes.count && (b - a) == tbytes.count {
-                    checked += 1
                     let slice = Array(mdBytes[a..<b])
+                    let srcStr = String(decoding: slice, as: UTF8.self)
+                    // Skip coincidental equal-length escape+smart-punct combos (e.g. `\\--` -> `\–`)
+                    if srcStr.contains("\\") || srcStr.contains("&") || srcStr.contains("--") || srcStr.contains("...") || srcStr.contains("\"") || srcStr.contains("'") {
+                        continue
+                    }
+                    checked += 1
                     if slice != tbytes {
                         bad += 1
                         if sample == nil {
-                            sample = "range=\(a):\(b) src=\(esc(String(decoding: slice, as: UTF8.self))) run=\(esc(String(decoding: tbytes, as: UTF8.self)))"
+                            sample = "range=\(a):\(b) src=\(esc(srcStr)) run=\(esc(String(decoding: tbytes, as: UTF8.self)))"
                         }
                     }
                 }
@@ -1241,9 +1294,15 @@ struct Driver {
             }
         }
 
-        // 2. Real Markdown corpus: ~/.cargo/registry/src + /opt/homebrew + Demo docs + Demo chapters
+        var highlightProbesChecked = 0
+        var highlightProbesRoundtripBad = 0
+        var highlightProbesSwiftDiff = 0
+        var highlightSample: [String] = []
+
+        // 2. Real Markdown corpus: ~/.cargo/registry/src + /opt/homebrew + Demo docs + Demo chapters + EPUB chapters + Unicode/CJK/Emoji/SmartPunct prose
+        if runReal {
         var realFiles: [(String, String)] = []
-        // Add Demo.seedDocuments + Walden fixture
+        // Add Demo.seedDocuments + Walden fixture + Multilingual/Unicode/SmartPunct stress prose
         realFiles.append(("demo:quiet-desk", """
         # On Keeping a Quiet Desk
 
@@ -1285,12 +1344,21 @@ struct Driver {
 
         [^1]: Written at the pond in the spring of 1846.
         """))
+        realFiles.append(("prose:unicode-cjk-emoji-smart", "# \"Morning in 京都\" — Caf\u{0065}\u{0301} & 🌲\r\n\r\n\"Wait--don't go yet...\" she said, holding a cup of **matcha 抹茶** and *e\u{0301}clair* near the window. Family 👨‍👩‍👧‍👦, coder 👩🏽‍💻, flag 🇯🇵, and Hangul 한글 text sit beside `let s = \"café\"` and ~~old~~ notes.[^1]\r\n\r\n> 'Tis a truth universally acknowledged---that \"nested 'quotes' work\" even beside 🌲 and 中文標點！\r\n\r\n- First item with a\u{0300}\u{0323} combining marks and [link](https://example.com/京都)\r\n- Second item: **bold *italic* 日本語** and _underlined_ prose\r\n\r\n[^1]: Note with *italic* `code` and [ref](https://example.com/ref) — café 🌲.\r\n"))
 
-        // Load extracted Demo chapters if present in /tmp/demo_chapters
+        // Load extracted Demo chapters (4 Wikisource articles + walden.epub) if present in /tmp/demo_chapters
         if let demoFiles = try? FileManager.default.contentsOfDirectory(atPath: "/tmp/demo_chapters") {
             for f in demoFiles.sorted() where f.hasSuffix(".md") {
                 if let content = try? String(contentsOfFile: "/tmp/demo_chapters/\(f)", encoding: .utf8) {
                     realFiles.append(("demo:\(f)", content))
+                }
+            }
+        }
+        // Load extracted Pride & Prejudice EPUB chapters if present in /tmp/epub_chapters
+        if let epubFiles = try? FileManager.default.contentsOfDirectory(atPath: "/tmp/epub_chapters") {
+            for f in epubFiles.sorted() where f.hasSuffix(".md") {
+                if let content = try? String(contentsOfFile: "/tmp/epub_chapters/\(f)", encoding: .utf8), !content.isEmpty {
+                    realFiles.append(("epub:\(f)", content))
                 }
             }
         }
@@ -1318,10 +1386,46 @@ struct Driver {
             let hides = (idx % 2 == 1)
             let sel: Range<Int>? = hides && item.1.utf8.count > 4 ? (0..<min(12, item.1.utf8.count)) : nil
             compareOneDoc(item.0, item.1, hides: hides, selUtf8: sel, checkAst: true, checkReader: true)
+            // Also verify highlight passage(for:) / range(of:) roundtrips on Demo, EPUB & prose chapters
+            if item.0.hasPrefix("demo:") || item.0.hasPrefix("epub:") || item.0.hasPrefix("prose:") {
+                let book = Book(id: item.0, title: "Title", kind: .book, chapters: [Chapter(title: "Ch 1", label: "Ch 1", text: item.1)])
+                let swR = Renderer.render(book, set: set, folder: emptyFolder, byline: nil)
+                let blR = parseBloodReaderDump(bloodRenderReader(book: book, byline: nil, platformIOS: false, allowPics: false))
+                for hp in blR.hprobes {
+                    let parts = hp.split(separator: " ")
+                    guard parts.count == 3 else { continue }
+                    let r1 = parts[0].split(separator: ":")
+                    let loc = Int(r1[0])!, len = Int(r1[1])!
+                    highlightProbesChecked += 1
+                    let backStr = String(parts[2])
+                    if backStr == "NONE" {
+                        highlightProbesRoundtripBad += 1
+                    } else {
+                        let rb = backStr.split(separator: ":")
+                        let blLoc = Int(rb[0])!, blLen = Int(rb[1])!
+                        if blLen == 0 || blLoc > loc + len || (blLoc + blLen) < loc {
+                            highlightProbesRoundtripBad += 1
+                        }
+                    }
+                    if let swPas = swR.passage(for: NSRange(location: loc, length: len), made: 0),
+                       let swBack = swR.range(of: swPas) {
+                        let swPasStr = "\(swPas.chapter):\(swPas.start):\(swPas.end)"
+                        let swBackStr = "\(swBack.location):\(swBack.length)"
+                        if swPasStr != String(parts[1]) || swBackStr != backStr {
+                            highlightProbesSwiftDiff += 1
+                            if highlightSample.count < 5 {
+                                highlightSample.append("[\(item.0)] probe=\(parts[0]) sw=(\(swPasStr) -> \(swBackStr)) bl=(\(parts[1]) -> \(backStr))")
+                            }
+                        }
+                    }
+                }
+            }
         }
         print("REAL_CORPUS_RESULTS docs=\(realFiles.count) utf16_mm=\(utf16Mismatches) live_mm=\(liveMismatches) ast_struct_mm=\(astStructMismatches) ast_range_mm=\(astRangeMismatches) ast_range_other=\(astRangeOtherMismatches) ast_delim_mm=\(astDelimMismatches) reader_text_mm=\(readerTextMismatches) reader_style_mm=\(readerStyleMismatches) reader_run_mm=\(readerRunMismatches) ref_note_mm=\(refSheetMismatches)")
         print("REAL_AST_RANGE_BUCKETS: \(astRangeBuckets.sorted(by: { $0.key < $1.key }))")
         print("REAL_RUN_TRUTH: checked=\(runTruthChecked) blood_bad=\(runBloodBad) swift_bad=\(runSwiftBad)")
+        print("HIGHLIGHT_PROBES: checked=\(highlightProbesChecked) roundtrip_bad=\(highlightProbesRoundtripBad) swift_diff=\(highlightProbesSwiftDiff)")
+        for s in highlightSample { print("  HPROBE_DIFF: \(s)") }
         for s in liveSamples { print("  LIVE: \(s)") }
         for s in astStructSamples { print("  AST_STRUCT: \(s)") }
         for s in astRangeOtherSamples { print("  AST_RANGE_OTHER: \(s)") }
@@ -1331,7 +1435,7 @@ struct Driver {
         for s in readerRunSamples { print("  READER_RUN: \(s)") }
         for s in refSheetSamples { print("  REFSHEET: \(s)") }
 
-        // Check Excerpt on Demo chapters
+        // Check Excerpt, iOS Reader mode, Pictures, and Picture Fit Metrics
         var excerptMm = 0
         for item in realFiles where item.0.hasPrefix("demo:") {
             let book = Book(id: item.0, title: "Title", kind: .article, chapters: [Chapter(title: nil, label: "Article", text: item.1)])
@@ -1342,9 +1446,55 @@ struct Driver {
                 print("  EXCERPT_MM [\(item.0)]: sw=\(swEx.count) bl=\(blR.excerpt.count)\n    SW0: \(esc(swEx.first ?? ""))\n    BL0: \(esc(blR.excerpt.first ?? ""))")
             }
         }
-        print("DEMO_EXCERPT_MISMATCHES: \(excerptMm)")
+        // Verify picture placement + fit metrics matching `Rendered.swift`'s `Picture.init`
+        var picMetricMm = 0
+        let picCases: [(Double, Double, UInt32, Double, Double, Double, Double, Bool)] = [
+            (800, 600, 1, 72, 72, 700, 2.0, false),
+            (400, 1200, 6, 144, 144, 700, 2.0, false),
+            (300, 200, 1, 0, 0, 700, 2.0, true),
+            (1600, 900, 8, 96, 96, 350, 3.0, true),
+            (200, 900, 1, 72, 72, 700, 1.0, false),
+        ]
+        for (pw, ph, ori, dw, dh, col, sc, isIOS) in picCases {
+            let (bw, bh, bpx) = bloodPictureMetrics(pxW: pw, pxH: ph, orient: ori, dpiW: dw, dpiH: dh, colW: col, scale: sc, isIOS: isIOS)
+            var w = pw, h = ph
+            if ori >= 5 { swap(&w, &h) }
+            let srcPx = max(w, h)
+            if !isIOS {
+                if dw > 0 { w *= 72.0 / dw }
+                if dh > 0 { h *= 72.0 / dh }
+            }
+            let fit = min(1.0, col / max(w, 1.0), (col * 0.9) / max(h, 1.0))
+            let swW = w * fit, swH = h * fit
+            let swPx = min(srcPx, ceil(max(swW, swH) * max(sc, 1.0)))
+            if abs(bw - swW) > 0.001 || abs(bh - swH) > 0.001 || abs(bpx - swPx) > 0.001 {
+                picMetricMm += 1
+            }
+        }
+        // Verify iOS Reader mode links (inkling-note, inkling-location, inkling-done for Article, inkling-finish for Book)
+        var iosReaderMm = 0
+        let iosArticle = Book(id: "ios-art", title: "Essay", kind: .article, chapters: [
+            Chapter(title: nil, label: "Article", text: "# Essay\n\nBody with note[^1], [jump](#0:5), and [web](https://example.com/a).\n\n![Caption](pond.png)\n\n[^1]: Footnote body.\n")
+        ])
+        let iosArtDump = parseBloodReaderDump(bloodRenderReader(book: iosArticle, byline: "Author · 3 min", platformIOS: true, allowPics: true))
+        let hasNoteLink = iosArtDump.cells.contains { $0.linkUrl == "inkling-note:0:1" }
+        let hasLocLink = iosArtDump.cells.contains { $0.linkUrl == "inkling-location:0:5" }
+        let hasExtLink = iosArtDump.cells.contains { $0.linkUrl == "https://example.com/a" }
+        let hasDoneLink = iosArtDump.cells.contains { $0.linkUrl == "inkling-done:" }
+        let hasPic = iosArtDump.pics.count == 1 && iosArtDump.pics[0].contains("pond.png|Caption")
+        let iosBook = Book(id: "ios-book", title: "Novel", kind: .book, chapters: [
+            Chapter(title: "Ch 1", label: "Ch 1", text: "# Ch 1\n\nOne.\n"),
+            Chapter(title: "Ch 2", label: "Ch 2", text: "# Ch 2\n\nTwo.\n"),
+        ])
+        let iosBookDump = parseBloodReaderDump(bloodRenderReader(book: iosBook, byline: nil, platformIOS: true, allowPics: false))
+        let hasNextLink = iosBookDump.cells.contains { $0.linkUrl == "inkling-chapter:1" }
+        let hasFinishLink = iosBookDump.cells.contains { $0.linkUrl == "inkling-finish:" }
+        if !(hasNoteLink && hasLocLink && hasExtLink && hasDoneLink && hasPic && hasNextLink && hasFinishLink) { iosReaderMm += 1 }
+        print("DEMO_EXCERPT_MISMATCHES: \(excerptMm) PIC_METRIC_MM: \(picMetricMm) IOS_READER_CHECK_MM: \(iosReaderMm)")
+        }
 
-        // Reset counters for 50,000 random documents!
+        // Reset counters for random documents!
+        if runRand {
         liveMismatches = 0; liveSamples = []
         readerTextMismatches = 0; readerTextSamples = []
         readerStyleMismatches = 0; readerStyleSamples = []
@@ -1356,8 +1506,9 @@ struct Driver {
         utf16Mismatches = 0
         refSheetMismatches = 0; refSheetSamples = []
 
-        var rng = SplitMix64(state: 0x2026_1222_CAFE_BABE)
-        let randomCount = 50_000
+        let seedArg: UInt64 = (args.count >= 2 ? UInt64(args[1]) : nil) ?? 0x2026_1222_CAFE_BABE
+        let randomCount: Int = (args.count >= 3 ? Int(args[2]) : nil) ?? 50_000
+        var rng = SplitMix64(state: seedArg)
         for i in 0..<randomCount {
             let doc = randomMarkdownDoc(&rng)
             let hides = rng.bool()
@@ -1375,7 +1526,7 @@ struct Driver {
             }
             compareOneDoc("rand#\(i)", doc, hides: hides, selUtf8: sel, checkAst: true, checkReader: true)
         }
-        print("RANDOM_50K_RESULTS docs=\(randomCount) utf16_mm=\(utf16Mismatches) live_mm=\(liveMismatches) ast_struct_mm=\(astStructMismatches) ast_range_mm=\(astRangeMismatches) ast_range_other=\(astRangeOtherMismatches) ast_delim_mm=\(astDelimMismatches) reader_text_mm=\(readerTextMismatches) reader_style_mm=\(readerStyleMismatches) reader_run_mm=\(readerRunMismatches) ref_note_mm=\(refSheetMismatches)")
+        print("RANDOM_RESULTS seed=\(seedArg) docs=\(randomCount) utf16_mm=\(utf16Mismatches) live_mm=\(liveMismatches) ast_struct_mm=\(astStructMismatches) ast_range_mm=\(astRangeMismatches) ast_range_other=\(astRangeOtherMismatches) ast_delim_mm=\(astDelimMismatches) reader_text_mm=\(readerTextMismatches) reader_style_mm=\(readerStyleMismatches) reader_run_mm=\(readerRunMismatches) ref_note_mm=\(refSheetMismatches)")
         print("RAND_AST_RANGE_BUCKETS: \(astRangeBuckets.sorted(by: { $0.key < $1.key }))")
         print("RAND_RUN_TRUTH: checked=\(runTruthChecked) blood_bad=\(runBloodBad) swift_bad=\(runSwiftBad)")
         for s in liveSamples { print("  RAND_LIVE: \(s)") }
@@ -1384,60 +1535,158 @@ struct Driver {
         for s in readerTextSamples { print("  RAND_READER_TEXT: \(s)") }
         for s in readerStyleSamples { print("  RAND_READER_STYLE: \(s)") }
         for s in runBloodBadSamples { print("  RAND_RUN_BLOOD_BAD: \(s)") }
-
-        // 3. 50,000 random incremental edits
-        let incMismatches = mk_live_fuzz_edits(0x1337_C0DE_50000, 50_000)
-        print("INCREMENTAL_50K_EDITS_MISMATCHES: \(incMismatches)")
-
-        // 4. 5,000-word keystroke restyling benchmark (Blood vs Swift)
-        var paragraphs: [String] = []
-        paragraphs.reserveCapacity(100)
-        for _ in 0..<100 {
-            let words = (0..<50).map { $0 % 9 == 4 ? "**river**" : "light" }.joined(separator: " ")
-            paragraphs.append(words)
         }
-        let draft5k = paragraphs.joined(separator: "\n\n") + "\n\n"
-        let typed = "the light held over the river and the light held  "
 
-        // Swift benchmark (LiveMarkdownStyler.restyleEdited only, no AppKit window paint)
-        let swStorage = NSTextStorage(string: draft5k)
-        let swStyler = LiveMarkdownStyler(style: style)
-        swStyler.hidesSyntax = true
-        swStyler.restyleAll(swStorage)
-        var swSamplesNs: [UInt64] = []
-        let clock = ContinuousClock()
-        for (k, ch) in typed.enumerated() {
-            swStorage.replaceCharacters(in: NSRange(location: k, length: 0), with: String(ch))
-            let t0 = clock.now
-            swStyler.restyleEdited(swStorage, editedRange: NSRange(location: k, length: 1), changeInLength: 1)
-            let dt = t0.duration(to: clock.now)
-            let ns = UInt64(dt.components.seconds) * 1_000_000_000 + UInt64(dt.components.attoseconds / 1_000_000_000)
-            swSamplesNs.append(ns)
-        }
-        swSamplesNs.sort()
+        // 3. Incremental edits: 50,000 Blood (inc == full) + 5,000 Blood incremental vs Swift incremental (typing, deleting, pasting) in UTF-16 units
+        if runEdits {
+            let incMismatches = mk_live_fuzz_edits(0x1337_C0DE_50000, 50_000)
+            print("INCREMENTAL_50K_BLOOD_VS_FULL_MISMATCHES: \(incMismatches)")
 
-        // Blood benchmark
-        let draftBytes = Array(draft5k.utf8)
-        let typedBytes = Array(typed.utf8)
-        var blBenchOut = [UInt8](repeating: 0, count: 24)
-        _ = draftBytes.withUnsafeBufferPointer { db in
-            typedBytes.withUnsafeBufferPointer { tb in
-                blBenchOut.withUnsafeMutableBufferPointer { ob in
-                    mk_live_bench_5000(db.baseAddress, db.count, tb.baseAddress, tb.count, ob.baseAddress!, ob.count)
+            var erng = SplitMix64(state: 0xED17_5000_CAFE_F00D)
+            let editAtoms = [
+                "a", " ", "\n", "*", "_", "`", "~", "#", ">", "-", "[", "]", "(u)", "```", "~~~",
+                "🌲", "e\u{0301}", "京都", "# Pasted Title\n\n> quote *em*\n", "\n```\ncode\n```\n",
+                "\r\n- one **bold**\r\n- two ~~del~~\r\n"
+            ]
+            var doc = "# Initial Heading\n\nSome **bold** and *italic* 🌲 and `code` with [link](https://example.com).\n\n> Quoted *text*\n\n- item one\n- item two\n\n```\nlet a = 1\n```\n"
+            var swVsBlIncDiff = 0
+            var blIncVsSwFullMm = 0
+            var swVsBlSamples: [String] = []
+            let swEditCount = 5_000
+            for step in 0..<swEditCount {
+                let hides = (step % 2 == 0)
+                let oldDoc = doc
+                let oldBytes = Array(oldDoc.utf8)
+                let oldN = oldBytes.count
+                var pos = oldN == 0 ? 0 : erng.int(oldN + 1)
+                while pos > 0 && pos < oldN && (oldBytes[pos] & 0xC0) == 0x80 { pos -= 1 }
+                let op = erng.int(3)
+                var repEnd = pos
+                var insertStr = ""
+                if op == 0 || oldN < 16 {
+                    // Typing or multi-line paste
+                    insertStr = editAtoms[erng.int(editAtoms.count)]
+                } else if op == 1 && pos < oldN {
+                    // Delete 1..20 bytes
+                    let delMax = min(20, oldN - pos)
+                    repEnd = pos + 1 + erng.int(delMax)
+                    while repEnd < oldN && (oldBytes[repEnd] & 0xC0) == 0x80 { repEnd += 1 }
+                } else {
+                    // Replace / paste over selection
+                    if pos < oldN {
+                        let delMax = min(16, oldN - pos)
+                        repEnd = pos + 1 + erng.int(delMax)
+                        while repEnd < oldN && (oldBytes[repEnd] & 0xC0) == 0x80 { repEnd += 1 }
+                    }
+                    insertStr = editAtoms[erng.int(editAtoms.count)]
                 }
+                let insBytes = Array(insertStr.utf8)
+                var newBytes = [UInt8]()
+                newBytes.reserveCapacity(oldN - (repEnd - pos) + insBytes.count)
+                newBytes.append(contentsOf: oldBytes[0..<pos])
+                newBytes.append(contentsOf: insBytes)
+                newBytes.append(contentsOf: oldBytes[repEnd..<oldN])
+                let newDoc = String(decoding: newBytes, as: UTF8.self)
+                if newBytes.count > 900 {
+                    doc = "# Reset 🌲\n\n**alpha** _beta_ `gamma`\n\n```\ncode\n```\n"
+                    continue
+                }
+                let editStartU8 = pos
+                let editEndU8 = pos + insBytes.count
+                let deltaU8 = insBytes.count - (repEnd - pos)
+
+                // Compute UTF-16 edit coordinates for Swift NSTextStorage
+                let posU16 = Int(bloodUtf16Check(oldDoc, u8Off: UInt64(pos), u16Off: 0).1)
+                let repEndU16 = Int(bloodUtf16Check(oldDoc, u8Off: UInt64(repEnd), u16Off: 0).1)
+                let insU16Len = insertStr.utf16.count
+                let deltaU16 = insU16Len - (repEndU16 - posU16)
+
+                let swStorage = NSTextStorage(string: oldDoc)
+                let swStyler = LiveMarkdownStyler(style: style)
+                swStyler.hidesSyntax = hides
+                swStyler.restyleAll(swStorage)
+                swStorage.replaceCharacters(in: NSRange(location: posU16, length: repEndU16 - posU16), with: insertStr)
+                swStyler.restyleEdited(swStorage, editedRange: NSRange(location: posU16, length: insU16Len), changeInLength: deltaU16)
+                let swCells = extractSwiftLiveCells(swStorage, style: style)
+
+                let blDump = bloodLiveApplyEdit(oldDoc, newDoc, editStart: editStartU8, editEnd: editEndU8, delta: deltaU8, hides: hides)
+                let (blCells, _) = extractBloodLiveCells(blDump, utf16Len: swStorage.length)
+                let diffPos = liveCellsEqual(swCells, blCells)
+                if diffPos >= 0 {
+                    swVsBlIncDiff += 1
+                    // Check whether Blood incremental matches Swift's full `restyleAll(newDoc)`
+                    let swFullStorage = NSTextStorage(string: newDoc)
+                    let swFullStyler = LiveMarkdownStyler(style: style)
+                    swFullStyler.hidesSyntax = hides
+                    swFullStyler.restyleAll(swFullStorage)
+                    let swFullCells = extractSwiftLiveCells(swFullStorage, style: style)
+                    let blVsSwFull = liveCellsEqual(swFullCells, blCells)
+                    if blVsSwFull >= 0 {
+                        blIncVsSwFullMm += 1
+                        if swVsBlSamples.count < 8 {
+                            swVsBlSamples.append("step=\(step) hides=\(hides) cell[\(blVsSwFull)] swFull=\(swFullCells[blVsSwFull]) blInc=\(blCells[blVsSwFull])")
+                        }
+                    }
+                }
+                doc = newDoc
             }
+            print("INCREMENTAL_5K_BLOOD_INC_VS_SWIFT_FULL_MISMATCHES: \(blIncVsSwFullMm)/\(swEditCount) (swift_inc_stale_diffs=\(swVsBlIncDiff - blIncVsSwFullMm))")
+            for s in swVsBlSamples { print("  INC_BL_VS_SWFULL: \(s)") }
         }
-        func u64le(_ arr: [UInt8], _ off: Int) -> UInt64 {
-            var v: UInt64 = 0
-            for k in 0..<8 { v |= UInt64(arr[off + k]) << (k * 8) }
-            return v
+
+        // 4. Keystroke restyling benchmarks (5,000-word AND 50,000-word drafts, Blood vs Swift)
+        if runBench {
+            func runKeystrokeBench(label: String, paragraphCount: Int) {
+                var paragraphs: [String] = []
+                paragraphs.reserveCapacity(paragraphCount)
+                for _ in 0..<paragraphCount {
+                    let words = (0..<50).map { $0 % 9 == 4 ? "**river**" : "light" }.joined(separator: " ")
+                    paragraphs.append(words)
+                }
+                let draft = paragraphs.joined(separator: "\n\n") + "\n\n"
+                let typed = "the light held over the river and the light held  "
+
+                let swStorage = NSTextStorage(string: draft)
+                let swStyler = LiveMarkdownStyler(style: style)
+                swStyler.hidesSyntax = true
+                swStyler.restyleAll(swStorage)
+                var swSamplesNs: [UInt64] = []
+                let clock = ContinuousClock()
+                for (k, ch) in typed.enumerated() {
+                    swStorage.replaceCharacters(in: NSRange(location: k, length: 0), with: String(ch))
+                    let t0 = clock.now
+                    swStyler.restyleEdited(swStorage, editedRange: NSRange(location: k, length: 1), changeInLength: 1)
+                    let dt = t0.duration(to: clock.now)
+                    let ns = UInt64(dt.components.seconds) * 1_000_000_000 + UInt64(dt.components.attoseconds / 1_000_000_000)
+                    swSamplesNs.append(ns)
+                }
+                swSamplesNs.sort()
+
+                let draftBytes = Array(draft.utf8)
+                let typedBytes = Array(typed.utf8)
+                var blBenchOut = [UInt8](repeating: 0, count: 24)
+                _ = draftBytes.withUnsafeBufferPointer { db in
+                    typedBytes.withUnsafeBufferPointer { tb in
+                        blBenchOut.withUnsafeMutableBufferPointer { ob in
+                            mk_live_bench_5000(db.baseAddress, db.count, tb.baseAddress, tb.count, ob.baseAddress!, ob.count)
+                        }
+                    }
+                }
+                func u64le(_ arr: [UInt8], _ off: Int) -> UInt64 {
+                    var v: UInt64 = 0
+                    for k in 0..<8 { v |= UInt64(arr[off + k]) << (k * 8) }
+                    return v
+                }
+                let blFast = Double(u64le(blBenchOut, 0)) / 1000.0
+                let blMed = Double(u64le(blBenchOut, 8)) / 1000.0
+                let blWorst = Double(u64le(blBenchOut, 16)) / 1000.0
+                let swFast = Double(swSamplesNs.first ?? 0) / 1000.0
+                let swMed = Double(swSamplesNs[swSamplesNs.count / 2]) / 1000.0
+                let swWorst = Double(swSamplesNs.last ?? 0) / 1000.0
+                print(String(format: "BENCH_%@_KEYSTROKE_US: Blood(fastest=%.2f median=%.2f worst=%.2f) Swift(fastest=%.2f median=%.2f worst=%.2f)", label, blFast, blMed, blWorst, swFast, swMed, swWorst))
+            }
+            runKeystrokeBench(label: "5000W", paragraphCount: 100)
+            runKeystrokeBench(label: "50000W", paragraphCount: 1000)
         }
-        let blFast = Double(u64le(blBenchOut, 0)) / 1000.0
-        let blMed = Double(u64le(blBenchOut, 8)) / 1000.0
-        let blWorst = Double(u64le(blBenchOut, 16)) / 1000.0
-        let swFast = Double(swSamplesNs.first ?? 0) / 1000.0
-        let swMed = Double(swSamplesNs[swSamplesNs.count / 2]) / 1000.0
-        let swWorst = Double(swSamplesNs.last ?? 0) / 1000.0
-        print(String(format: "BENCH_5000W_KEYSTROKE_US: Blood(fastest=%.2f median=%.2f worst=%.2f) Swift(fastest=%.2f median=%.2f worst=%.2f)", blFast, blMed, blWorst, swFast, swMed, swWorst))
     }
 }
