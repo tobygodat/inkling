@@ -211,3 +211,28 @@ development workspace run passed 254 with 18 linker refusals as before.
 Both iOS bundles and their embedded extension declare the same app group
 as the generated entitlements. Signing and provisioning were outside
 this run.
+
+### iPhone at feeb15e
+
+[51245804396](https://github.com/tobygodat/apple-cloud/actions/runs/51245804396)
+ran ten tests and passed six. All 26 PNGs were inspected. FoundationJourney,
+ShellPictures, testOneLineForTabsReadingAndAsk, testSlideAlongAndNarrowTheInbox,
+testAMissingIconComesByItself and testPinShortcutToTabBar passed. That includes
+the Highlights drag, unpin, Activity, tab preview and persistence after relaunch.
+
+- testEveryScreenInLightAndDark reached reader chrome at line 66.
+- testSwipeAPageBackAndTurnItRound reached the editor at PageJourneys line 113.
+- testProfileFromEveryTab still counted two copies of Inbox at line 1577.
+- testReceiveSharedArticle passed the safe area and Save assertions, then
+  missed Retry in the foreground app at line 1014.
+
+The phone Inbox differed from the Swift reference in run 51239396336
+at 207,259 / 3,162,132 RGB pixels in Light and 167,672 in Dark.
+The Profile symbol, title, word spacing, trailing controls, progress marks,
+rule contrast, dock symbols and Ask circle still differed. The row pitch
+and site artwork were much closer than the first shell capture.
+
+[51246652354](https://github.com/tobygodat/apple-cloud/actions/runs/51246652354)
+did not reach tests. The phone-only comparison skipped the Mac script
+that generated the reference Xcode project. The runner now invokes
+XcodeGen for the phone reference directly.

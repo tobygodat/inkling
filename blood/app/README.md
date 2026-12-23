@@ -100,8 +100,10 @@ require sign-in. A user can still request imports or refreshes directly.
 Local fixture reads can resume interrupted imports without a live account.
 
 The iPhone build embeds InklingShare. Both bundles use the app's
-`InklingAppGroup` value. The build renders a shared entitlement file beside the unsigned products.
-Provision the same group on both when signing.
+`InklingAppGroup` value. The build renders a shared
+entitlement file beside the unsigned products and embeds the group in
+both Simulator executables. The device app and its extension require
+the same group when provisioned.
 The extension queues one validated web URL. The app downloads it and
 removes the queue file after saving. Temporary runs only consume the
 isolated proof bundle's group with `INKLING_TEST_SHARE=1`.
