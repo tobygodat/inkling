@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 /// Which parser wrote a stored book. A book written by an older one is parsed again from its
 /// original file, kept in `originals/`, when there is one. Bump it when a parse would come out
 /// meaningfully different.
-pub const PARSER: u32 = 1;
+pub const PARSER: u32 = 2;
 
 /// A book's identity: a hex digest of the imported file's bytes, so importing the same file
 /// twice finds the existing book.
@@ -50,6 +50,14 @@ pub struct Book {
     /// so a book carried around whole by the reading view doesn't grow for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Box<Source>>,
+}
+
+impl Book {
+    /// Whether [`PARSER`] would read the book as it is stored. Only EPUBs read differently since 1,
+    /// so a PDF from then isn't parsed again.
+    pub fn is_current(&self) -> bool {
+        self.parser >= if self.format == Format::Epub { PARSER } else { 1 }
+    }
 }
 
 /// One chapter. A place in it is a byte offset into `text`, on a char boundary.
@@ -180,17 +188,22 @@ pub struct Position {
 
 impl Position {
     /// The same place in a book whose chapters are now `new`, after they were `old`: the chapter
-    /// with the same title, counting repeats in order, else the same index.
+    /// with the same title, counting repeats in order, else the same index. A titled chapter that is
+    /// gone was folded into the one before it, so the place goes on into that one.
     pub fn carried(self, old: &[Option<String>], new: &[Option<String>]) -> Position {
-        let clamp = |chapter: usize| chapter.min(new.len().saturating_sub(1));
-        let Some(title) = old.get(self.chapter).and_then(Option::as_ref) else {
-            return Position { chapter: clamp(self.chapter), ..self };
+        let find = |at: usize| {
+            let title = old[at].as_ref()?;
+            let nth = old[..at].iter().filter(|t| t.as_ref() == Some(title)).count();
+            new.iter().enumerate().filter(|(_, t)| t.as_ref() == Some(title)).nth(nth).map(|(at, _)| at)
         };
-        let nth = old[..self.chapter].iter().filter(|t| t.as_ref() == Some(title)).count();
-        match new.iter().enumerate().filter(|(_, t)| t.as_ref() == Some(title)).nth(nth) {
-            Some((at, _)) => Position { chapter: at, ..self },
-            None => Position { chapter: clamp(self.chapter), ..self },
-        }
+        let folded = |at: &usize| old[*at].is_some() && find(*at).is_none();
+        let kept = (0..old.len().min(self.chapter + 1)).rev().find(|at| !folded(at));
+        let Some((from, chapter)) = kept.filter(|_| self.chapter < old.len()).and_then(|from| Some((from, find(from)?))) else {
+            return Position { chapter: self.chapter.min(new.len().saturating_sub(1)), ..self };
+        };
+        // The chapter now holds this many of the old ones, counted as equal.
+        let holds = 1 + (from + 1..old.len()).take_while(folded).count();
+        Position { chapter, fraction: ((self.chapter - from) as f32 + self.fraction) / holds as f32 }
     }
 }
 
@@ -276,5 +289,10 @@ mod tests {
         assert_eq!(at(3).carried(&old, &new), at(4), "the second chapter of a repeated title");
         assert_eq!(at(2).carried(&old, &new), at(2), "an untitled chapter keeps its index");
         assert_eq!(at(3).carried(&old, &new[..2]), at(1), "clamped to the chapters there are");
+
+        let split = [t("Act One"), t("Scene Two"), t("Scene Three"), t("Act Two")];
+        let whole = [t("Act One"), t("Act Two")];
+        assert_eq!(Position { chapter: 2, fraction: 0.5 }.carried(&split, &whole), Position { chapter: 0, fraction: 2.5 / 3.0 }, "folded into the chapter before it");
+        assert_eq!(at(3).carried(&split, &whole), at(1));
     }
 }

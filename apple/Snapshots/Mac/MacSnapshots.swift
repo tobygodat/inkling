@@ -283,6 +283,13 @@ final class MacSnapshots {
         #expect(abs(item.fraction - 0.5) < 0.01, "the place is kept")
         let again = ReaderModel(item: item, rendered: rendered, shelf: relaunched)
         #expect(again.highlightRanges == [at], "the highlight is drawn where it was made")
+        var moved = passage
+        (moved.start, moved.end) = (passage.start + 40, passage.end + 40)
+        #expect(rendered.range(of: moved) == at, "after a new parse moved the text, a highlight is drawn at its words")
+        moved.chapter = 7
+        #expect(rendered.range(of: moved) == at, "and when its chapter was folded into another")
+        moved.words = "words the book no longer has"
+        #expect(rendered.range(of: moved) == nil)
         #expect(again.jump.map { abs($0 - middle) <= 1 } == true, "the reader opens at the place, to the character a stored f32 fraction keeps")
 
         let heading = "A walk 🌲\n"

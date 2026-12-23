@@ -21,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::article::Artwork;
-use crate::book::{Book, BookId, Format, PARSER, Position};
+use crate::book::{Book, BookId, Format, Position};
 use crate::highlights::{self, Highlight};
 use crate::import::{self, ImportError};
 
@@ -176,13 +176,10 @@ impl Library {
                     (entry.title, entry.author, entry.chapters) = (book.title.clone(), book.author.clone(), book.chapters);
                     entry.words = book.words;
                     entry.excerpt = book.excerpt.clone();
-                    let carried = entry.position.carried(old, &book.titles);
-                    if carried != entry.position {
-                        entry.position = carried;
-                        entry.position_at = now_millis().max(entry.position_at + 1);
-                    }
-                    // Notes join the end, so the same words are now a smaller share of the text. It
-                    // isn't a new place, so its time stays and other devices keep theirs.
+                    // It isn't a new place, so its time stays: another device may still have the old
+                    // chapters, and keeps its own.
+                    entry.position = entry.position.carried(old, &book.titles);
+                    // Notes join the end, so the same words are now a smaller share of the text.
                     if entry.progress() < FINISHED {
                         entry.position.fraction *= book.kept;
                     }
@@ -476,7 +473,7 @@ pub fn prepare(dir: &Path, path: &Path) -> Result<Prepared, ImportError> {
     let id = import::book_id(&bytes);
     let stored = load(dir, &id).ok();
     let (book, before) = match stored {
-        Some(book) if book.parser >= PARSER => {
+        Some(book) if book.is_current() => {
             keep_original(dir, &book, &bytes).map_err(unreadable)?;
             (book, None)
         }
@@ -666,7 +663,7 @@ pub fn open(dir: &Path, id: &BookId) -> io::Result<(Book, Option<Prepared>)> {
     let book = load(dir, id)?;
     // An article's pictures were fetched when it was saved, and parsing it again would fetch them
     // again, so it reads as it was stored.
-    if book.parser >= PARSER || book.format == Format::Article {
+    if book.is_current() || book.format == Format::Article {
         return Ok((book, None));
     }
     let original = original_path(dir, id, book.format);
@@ -820,6 +817,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PARSER;
 
     #[test]
     fn older_article_notes_require_an_exact_prose_match_and_no_highlights() {
@@ -1067,6 +1065,19 @@ mod tests {
         assert_eq!((book.parser, book.chapters.len()), (PARSER, 3));
         assert!(upgrade.as_ref().is_some_and(|u| u.before.as_ref().is_some_and(|b| b.len() == 2)));
         assert_eq!(load(&data, &id).unwrap(), book, "and stores what it read");
+        let stamped = lib.entries()[0].position_at;
+        lib.set_position(&id, Position { chapter: 1, fraction: 0.5 }).unwrap();
+        let read = lib.entries()[0].position_at;
+        assert!(read > stamped);
+        lib.add(&upgrade.unwrap()).unwrap();
+        let entry = &lib.entries()[0];
+        assert_eq!((entry.position, entry.position_at), (Position { chapter: 2, fraction: 0.5 }, read), "following \"Three\" isn't reading, so no other device moves");
+
+        // A PDF reads the same as it did, so only an EPUB is parsed again.
+        let mut last = Book { parser: PARSER - 1, ..book };
+        assert!(!last.is_current());
+        last.format = Format::Pdf;
+        assert!(last.is_current());
     }
 
     #[test]

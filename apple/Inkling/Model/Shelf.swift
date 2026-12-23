@@ -762,9 +762,9 @@ final class Shelf {
         return read
     }
 
-    /// Keeps `passage` among the item's highlights in place of any it overlaps.
-    func addHighlight(_ passage: Passage, for id: String) {
-        var all = highlights(id).filter { $0.chapter != passage.chapter || $0.end <= passage.start || $0.start >= passage.end }
+    /// Keeps `passage` among the item's highlights in place of the ones it is drawn over.
+    func addHighlight(_ passage: Passage, over overlapped: [Passage], for id: String) {
+        var all = highlights(id).filter { !overlapped.contains($0) }
         all.append(passage)
         all.sort { ($0.chapter, $0.start) < ($1.chapter, $1.start) }
         setHighlights(id, all)

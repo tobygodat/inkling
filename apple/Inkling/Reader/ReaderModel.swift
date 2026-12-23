@@ -195,8 +195,9 @@ final class ReaderModel {
 
     func highlight(_ selection: NSRange) {
         let made = UInt64(Date().timeIntervalSince1970 * 1000)
-        guard let passage = rendered.passage(for: selection, made: made) else { return }
-        shelf.addHighlight(passage, for: item.id)
+        guard let passage = rendered.passage(for: selection, made: made), let drawn = rendered.range(of: passage) else { return }
+        let overlapped = highlights.filter { rendered.range(of: $0).map { NSIntersectionRange($0, drawn).length > 0 } ?? false }
+        shelf.addHighlight(passage, over: overlapped, for: item.id)
     }
 
     /// Highlights the selection, or removes the highlight it is inside.
