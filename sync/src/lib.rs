@@ -101,7 +101,10 @@ pub fn run(
             Some(documents::Local { id: d.id, text, saved_at })
         })
         .collect();
-    let documents = documents::sync(&api, state, &locals, |taken| {
+    // iOS locks files with the phone, and a file can hold broken UTF-8. Only one that is surely not
+    // there was deleted.
+    let unread = |id: &str| std::fs::symlink_metadata(folder.path(id)).map_or_else(|e| e.kind() != std::io::ErrorKind::NotFound, |_| true);
+    let documents = documents::sync(&api, state, &locals, unread, |taken| {
         let mut n = now_millis();
         while taken.contains(&n.to_string()) || folder.path(&n.to_string()).exists() {
             n += 1;
@@ -241,6 +244,54 @@ mod tests {
         let recovered = run(&flaky, &mut sign_in, &state, &paths, &[]).unwrap();
         assert_eq!(recovered.library.imported.len(), 1);
         assert_eq!(recovered.library.imported[0].title, "Safe Save");
+    }
+
+    #[test]
+    fn a_draft_that_cannot_be_read_is_not_a_deleted_one() {
+        let fake = Fake::memory();
+        let begun = account::begin(&fake, FAKE_SERVER, "inkling://callback", "test").unwrap();
+        let mut sign_in = begun.finish(&fake, &fake_way_back(&begun.url).unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = inkling_core::Paths { dir: dir.path().to_path_buf() };
+        let folder = inkling_core::Documents::new(&paths);
+        let mut state = load_state(&paths, "phone");
+        let mut sync = || {
+            let documents = run(&fake, &mut sign_in, &state, &paths, &[]).unwrap().documents;
+            let changes = documents.changes.clone();
+            documents::apply(documents, &mut state, &mut std::collections::BTreeMap::new());
+            changes
+        };
+        let deleted = |id: &str| fake.with(|s| s.documents[id].deleted);
+        for id in ["note", "gone"] {
+            folder.write(id, "Kept on every device.").unwrap();
+        }
+        sync();
+
+        // One draft can't be read and the other really was deleted.
+        std::fs::write(folder.path("note"), b"\xff\xfe").unwrap();
+        folder.remove("gone").unwrap();
+        assert_eq!(sync(), []);
+        assert!(!deleted("note") && deleted("gone"));
+
+        // Another device's newer text waits rather than replace what is in the file.
+        fake.with(|s| {
+            let doc = s.documents.get_mut("note").unwrap();
+            (doc.version, doc.text) = (doc.version + 1, "Edited on the Mac.".into());
+        });
+        assert_eq!(sync(), []);
+
+        // Nor is the whole folder deleted when it can't be opened.
+        let away = paths.dir.join("away");
+        std::fs::rename(folder.dir(), &away).unwrap();
+        std::fs::write(folder.dir(), "").unwrap();
+        assert_eq!(sync(), []);
+        assert!(!deleted("note"));
+
+        // Readable again, it syncs as before.
+        std::fs::remove_file(folder.dir()).unwrap();
+        std::fs::rename(away, folder.dir()).unwrap();
+        folder.write("note", "Kept on every device.").unwrap();
+        assert!(matches!(&sync()[..], [documents::Change::Write { id, text, .. }] if id == "note" && text == "Edited on the Mac."));
     }
 
     #[test]
