@@ -114,33 +114,57 @@ fn paragraphs(lines: [Line], counts: std.SecureMap<str,u64>, threshold: u64) -> 
     blocks
 }
 
+fn page_lines(page: str,mut out: Vec<Line>) {
+    let base = out.len()
+    let nonempty: Vec<u64> = []
+    for raw in page.lines() {
+        let t = trim_edges(raw,false)
+        if !t.is_empty() { nonempty.push(out.len()) }
+        out.push(Line { text: move t, edge: "" })
+    }
+    let k = nonempty.len()
+    for i in 0..k {
+        if i < 2 || i+2 >= k {
+            let idx = nonempty[i]
+            out[idx].edge = shape(out[idx].text)
+        }
+    }
+    let _ = base
+}
+
 fn sections(pages: Vec<str>, move starts: Vec<Start>, key: std.crypto.SipKey) -> Vec<Section> needs { CG } fails { PdfError } {
     let counts = std.SecureMap.with_key<str,u64>(key)
-    let lines: Vec<Line> = []
-    let offsets: Vec<u64> = []
     let ink = 0u64
     let line_count = 0u64
     for page in pages {
-        let base = lines.len()
-        offsets.push(base)
-        let nonempty: Vec<u64> = []
         line_count += 1
         for c in page.chars() {
             if !space(c) { ink += 1 }
             if c == 10 { line_count += 1 }
         }
         if line_count > 1000000 { fail .Unreadable }
+        let head1 = ""
+        let head2 = ""
+        let tail1 = ""
+        let tail2 = ""
+        let n_nonempty = 0u64
         for raw in page.lines() {
             let t = trim_edges(raw,false)
-            if !t.is_empty() { nonempty.push(lines.len()) }
-            lines.push(Line { text: move t, edge: "" })
+            if t.is_empty() { continue }
+            if n_nonempty == 0 { head1 = t.clone() }
+            else if n_nonempty == 1 { head2 = t.clone() }
+            tail1 = move tail2
+            tail2 = move t
+            n_nonempty += 1
         }
+        let edges: Vec<str> = []
+        if n_nonempty >= 1 { edges.push(move head1) }
+        if n_nonempty >= 2 { edges.push(move head2) }
+        if n_nonempty >= 4 { edges.push(move tail1) }
+        if n_nonempty >= 3 { edges.push(move tail2) }
         let seen: Vec<str> = []
-        for i in 0..nonempty.len() {
-            if i >= 2 && i+2 < nonempty.len() { continue }
-            let idx = nonempty[i]
-            let e = shape(lines[idx].text)
-            lines[idx].edge = e.clone()
+        for edge_text in move edges {
+            let e = shape(edge_text)
             if !seen.contains(e) {
                 let n = counts.get_cloned(e) ?? 0
                 counts.insert(e.clone(),n+1)
@@ -148,7 +172,6 @@ fn sections(pages: Vec<str>, move starts: Vec<Start>, key: std.crypto.SipKey) ->
             }
         }
     }
-    offsets.push(lines.len())
     if pages.is_empty() || ink < 40*std.num.min(pages.len(),5) { fail .NoText }
     if starts.len() < 2 {
         starts.clear()
@@ -160,12 +183,17 @@ fn sections(pages: Vec<str>, move starts: Vec<Start>, key: std.crypto.SipKey) ->
             p = end
         }
     }
+    let threshold = std.num.max(3u64,pages.len()/2)
     let result: Vec<Section> = []
     let p = 0u64
     for i in 0..starts.len()+1 {
         let end = if i < starts.len() { starts[i].page } else { pages.len() }
         if end > p && end <= pages.len() {
-            let blocks = paragraphs(lines.view_of()[offsets[p]..offsets[end]],counts,std.num.max(3u64,pages.len()/2))
+            let sec_lines: Vec<Line> = []
+            for j in p..end {
+                page_lines(pages[j],mut sec_lines)
+            }
+            let blocks = paragraphs(sec_lines.view_of(),counts,threshold)
             if !blocks.is_empty() {
                 let title: Option<str> = if i == 0 { .None } else { starts[i-1].title.clone() }
                 result.push(Section { title: move title, paragraphs: move blocks })

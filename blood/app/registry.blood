@@ -42,22 +42,16 @@ pub fn refresh(root: native.Obj, mount: bool) needs { Library, native.Apple } {
     save(db, "paperDark", if native.dark(paper) { 1.0 } else { 0.0 })
     native.fill(root, chrome.ground, 0.0)
     if node(db, "preferences") != native.nil() {
-        let section = route(root)
-        for i in 0u64..7 {
-            let b = node(db,"settings.tab$i")
-            let active = section == settings_tab(i) || (i == 0 && (section == "archive" || section == "highlights"))
-            native.fill(b,if active { p.segment } else { p.ground },14.0)
-            mac_caption(b,native.text(native.get(b,c"title")),"Inter-Regular",13.0,if active { p.ink } else { p.muted })
-        }
-        native.fill(node(db, "preferences"), p.ground, 0.0)
+        mac_toolbar(root,route(root),p)
     }
     list_screen(root, mount, l, p)
     detail_screen(root, mount, l, paper)
+    list_search(root,mount,l,p)
     if native.phone() { shortcut_screen(root,mount,l,p) }
     dock(root, mount, l, chrome)
     overlay(root, mount, l, p)
     reader_track(root)
-    reader_panel(root,l,paper)
+    if native.phone() { reader_panel(root,l,paper) } else { reader_mac_popovers(root,l,p,paper) }
     travel(root)
 }
 
@@ -74,60 +68,8 @@ pub fn dock(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs {
     let width = if l.compact { l.width } else { l.side }
     place(bar, 0.0, if l.compact { l.foot } else { 0.0 }, width, if l.compact { 60.0 } else { l.height })
     native.fill(bar, if native.phone() { p.ground } else { p.surface }, 0.0)
-    let tab = value(db, "tab").to_u64()
-    let count = if native.phone() { value(db,"slotCount").to_u64() } else { 4u64 }
     if !native.phone() { sidebar(root,mount,l,p) }
-    else {
-        let showLabels = enabled("inkling.tabLabels")
-        for i in 0u64..count {
-            let key = native.text(node(db,"pin$i"))
-            let (title,captionName,symbolName) = shortcut(key)
-            let id = if i < 4 { ["tab-inbox","tab-library","tab-writing","ask"][i].clone() } else { "tab-pin-$key" }
-            let name = if i < 4 { ["Inbox","Library","Writing","Ask"][i].clone() } else { title }
-            let active = if value(db,"pin") > 0.0 { value(db,"pin") == i.to_f64() } else { tab == i }
-            let create = mount || (i >= 4 && value(db,"profile.repin") > 0.0)
-            if create {
-                let item = button(root,bar,id,"",if i < 4 { i+1 } else { 60+i })
-                native.identify(item,id,name)
-            }
-            let v = node(db,id)
-            tint(v,p,active)
-            let (x,cell) = dock_cell(width,count,i)
-            place(v, x, 2.0, cell, 54.0)
-            let color = if i == 3 { p.ink } else if active { native.navigation(p) } else { p.muted }
-            if create {
-                if i >= 4 { hold(root,v) }
-                // A button's title label survives clearing its title, so the
-                // button has an accessibility name but never a second caption.
-                if i != 3 {
-                    let _ = native.msg_three(v,native.Apple.sel(c"addTarget:action:forControlEvents:"),root,native.Apple.sel(c"dockRelease:event:"),native.num(128))
-                }
-                let image = native.view(.Image, native.frame(0.0, 0.0, 24.0, 24.0))
-                native.set(image, c"setContentMode:", native.num(1))
-                native.add(bar, image)
-                native.put(db, "icon$i", image)
-                let caption = label(db,v,"caption$i",if i < 4 { name } else { captionName })
-                native.set(caption, c"setTextAlignment:", native.num(1))
-                native.set(caption, c"setAdjustsFontSizeToFitWidth:", native.num(1))
-                native.set(caption, c"setIsAccessibilityElement:", native.nil())
-                native.set(caption,c"setAccessibilityLabel:",native.string("$name tab"))
-                native.set(caption,c"setAccessibilityElementsHidden:",native.num(1))
-            }
-            let image = node(db, "icon$i")
-            let symbol = if i >= 4 { symbolName } else if active { ["tray.fill", "books.vertical.fill", "doc.text.fill"][tab].clone() }
-                else { ["tray", "books.vertical", "doc.text", "text.bubble"][i].clone() }
-            native.set(image, c"setImage:", native.send(native.Apple.cls(c"UIImage"), c"systemImageNamed:", native.string(symbol)))
-            native.set(image, c"setTintColor:", native.color(color))
-            let labels = showLabels && i != 3
-            place(image, x + cell / 2.0 - 12.0, if labels { 8.0 } else { 17.0 }, 24.0, 24.0)
-            let caption = node(db, "caption$i")
-            hidden(caption, !labels)
-            style(caption, if active { "Inter-SemiBold" } else { "Inter-Medium" }, 11.0, color)
-            place(caption, 2.0, 31.0, cell - 4.0, 18.0)
-            native.fill(v, if i == 3 { p.segment } else { p.ground }, if i == 3 { 24.0 } else { 0.0 })
-            if i == 3 { place(v,x+cell/2.0-24.0,4.0,48.0,48.0); outline(v,p.hairline,1.0) }
-        }
-    }
+    else { phone_slots(root,bar,width,p,if mount { .Mount } else { .Update }) }
     save(db,"profile.repin",0.0)
     save(db,"lineInk",0.0)
     hidden(node(db, "line"), !l.compact)
@@ -135,4 +77,75 @@ pub fn dock(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs {
     save(db, "compact", if l.compact { 1.0 } else { 0.0 })
     save(db, "top", l.top)
     save(db, "size", l.size)
+}
+
+pub fn active_symbol(key: str,symbol: str,active: bool) -> str {
+    if active && key != "appearance" && key != "provider" { "$symbol.fill" } else { symbol.clone() }
+}
+
+/// The editor shares the dock's glyphs, labels, spacing and selection line.
+/// Its controls only change the sample selection and leave the live tabs alone.
+@derive(Copy) pub enum DockRender { Mount,Update,Preview }
+pub fn phone_slots(root: native.Obj,bar: native.Obj,width: f64,p: native.Palette,render: DockRender) needs { native.Apple } {
+    let preview = render is .Preview
+    let mount = !(render is .Update)
+    let db = store(root)
+    let count = value(db,"slotCount").to_u64()
+    let tab = value(db,"tab").to_u64()
+    let prefix = if preview { "profile.sample" } else { "" }
+    let showLabels = enabled("inkling.tabLabels")
+    for i in 0u64..count {
+        let key = native.text(node(db,"pin$i"))
+        let (title,captionName,symbolName) = shortcut(key)
+        let id = if preview { "profile.preview-$i" } else if i < 4 { ["tab-inbox","tab-library","tab-writing","ask"][i].clone() } else { "tab-pin-$key" }
+        let name = if i < 4 { ["Inbox","Library","Writing","Ask"][i].clone() } else { title }
+        let active = if preview { value(db,"profile.sample") == i.to_f64() } else if value(db,"pin") > 0.0 { value(db,"pin") == i.to_f64() } else { tab == i }
+        let create = mount || (i >= 4 && value(db,"profile.repin") > 0.0)
+        if create {
+            let item = button(root,bar,id,"",if preview { 670+i } else if i < 4 { i+1 } else { 60+i })
+            native.identify(item,id,name)
+        }
+        let v = node(db,id)
+        tint(v,p,active)
+        let (x,cell) = dock_cell(width,count,i)
+        place(v, x, 2.0, cell, 54.0)
+        if preview && active && i != 3 {
+            let mark = box(db,bar,"profile.sampleMark")
+            native.fill(mark,native.navigation(p),1.0)
+            native.set(mark,c"setUserInteractionEnabled:",native.nil())
+            place(mark,x+cell/2.0-17.0,0.0,34.0,3.0)
+        }
+        let color = if i == 3 { p.ink } else if active { native.navigation(p) } else { p.muted }
+        if create {
+            if i >= 4 && !preview { hold(root,v) }
+            // A button's title label survives clearing its title, so the
+            // button has an accessibility name but never a second caption.
+            if i != 3 && !preview {
+                let _ = native.msg_three(v,native.Apple.sel(c"addTarget:action:forControlEvents:"),root,native.Apple.sel(c"dockRelease:event:"),native.num(128))
+            }
+            let image = native.view(.Image, native.frame(0.0, 0.0, 24.0, 24.0))
+            native.set(image, c"setContentMode:", native.num(1))
+            native.add(bar, image)
+            native.put(db, "${prefix}icon$i", image)
+            let caption = label(db,v,"${prefix}caption$i",if i < 4 { name } else { captionName })
+            native.set(caption, c"setTextAlignment:", native.num(1))
+            native.set(caption, c"setAdjustsFontSizeToFitWidth:", native.num(1))
+            native.set(caption, c"setIsAccessibilityElement:", native.nil())
+            native.set(caption,c"setAccessibilityLabel:",native.string("$name tab"))
+            native.set(caption,c"setAccessibilityElementsHidden:",native.num(1))
+        }
+        let image = node(db, "${prefix}icon$i")
+        let symbol = if i >= 4 { active_symbol(key,symbolName,active) } else if active && i < 3 { ["tray.fill", "books.vertical.fill", "doc.text.fill"][i].clone() }
+            else { ["tray", "books.vertical", "doc.text", "text.bubble"][i].clone() }
+        native.set(image, c"setImage:", native.send(native.Apple.cls(c"UIImage"), c"systemImageNamed:", native.string(symbol)))
+        native.set(image, c"setTintColor:", native.color(color))
+        let labels = showLabels && i != 3
+        place(image, x + cell / 2.0 - 12.0, if labels { 8.0 } else { 17.0 }, 24.0, 24.0)
+        let caption = node(db, "${prefix}caption$i")
+        hidden(caption, !labels)
+        style(caption, if active { "Inter-SemiBold" } else { "Inter-Medium" }, 11.0, color)
+        place(caption, 2.0, 31.0, cell - 4.0, 18.0)
+        native.fill(v, if i == 3 { p.segment } else { p.ground }, if i == 3 { 24.0 } else { 0.0 })
+        if i == 3 { place(v,x+cell/2.0-24.0,4.0,48.0,48.0); outline(v,p.hairline,1.0) }
+    }
 }

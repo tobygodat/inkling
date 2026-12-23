@@ -17,6 +17,11 @@ struct State {
 }
 struct Output { text: std.text.Builder, height: f64, last_y: f64, last_end: f64 }
 
+struct FontCache {
+    fonts: Vec<Font>,
+    ids: std.SecureMap<u64,u64>
+}
+
 // A zero table entry denotes an absent glyph. PDFDocEncoding also has
 // control-code placeholders. Keep their advances but emit no text for them.
 fn emit_glyph(mut text: std.text.Builder,cp: u32) {
@@ -29,8 +34,8 @@ fn show(bytes: [u8],mut g: State,f: Font,mut out: Output) fails { PdfError } {
         let first = i == 0
         let start = i
         let n = next_code(bytes,mut i,f)?
-        let cid = f.cids.get_cloned(n) ?? mapped(f.vertical,n) ?? mapped(f.horizontal,n) ?? n
-        let width = (f.widths.get_cloned(cid) ?? f.fallback)/1000.0
+        let cid = font_cid(f,n) ?? mapped(f.vertical,n) ?? mapped(f.horizontal,n) ?? n
+        let width = font_width(f,cid)/1000.0
         let m = then(g.tm,g.ctm)
         let x = g.rise*m.c+m.x
         let y = out.height-(g.rise*m.d+m.y)
@@ -45,13 +50,13 @@ fn show(bytes: [u8],mut g: State,f: Font,mut out: Output) fails { PdfError } {
             if x < out.last_end && gap > size*0.5 { out.text.push_byte(10) }
             if x > out.last_end+size*0.1 { out.text.push_byte(32) }
         }
-        if f.unicode.get_view(n) is .Some(s) {
+        if font_unicode(f,n) is .Some(s) {
             // Explicit whitespace mappings carry layout (including line breaks).
             for cp in s.chars() {
                 if space(cp) { let _ = out.text.push_scalar(cp) } else { emit_glyph(mut out.text,cp) }
             }
         }
-        else if !f.composite {
+        else if !f.composite && n < f.codes.len() {
             let cp = f.codes[n]
             // Symbol braceex is a vertical stroke (Adobe PUA F8F4).
             // In plain text use the bar, keeping the original glyph width.
@@ -85,13 +90,21 @@ fn resource(src: [u8],t: Token,o: u64,xobj: bool) -> u64 needs { CG } fails { Pd
     if ok { v } else { 0 }
 }
 
-fn content(src: [u8],resources: u64,key: std.crypto.SipKey,mut budget: u64,mut out: Output,depth: u64) needs { CG } fails { PdfError } {
+fn content(
+    src: [u8],
+    resources: u64,
+    key: std.crypto.SipKey,
+    mut cache: FontCache,
+    mut active_forms: Vec<u64>,
+    mut form_calls: u64,
+    mut budget: u64,
+    mut out: Output,
+    depth: u64,
+) needs { CG } fails { PdfError } {
     if depth > 16 { fail .Unreadable }
     let g = State { tm: ID,ctm: ID,size: 0.0,scale: 1.0,rise: 0.0,leading: 0.0,word: 0.0,tracking: 0.0,font: 0 }
     let line = ID
     let stack: Vec<State> = []
-    let fonts: Vec<Font> = []
-    let ids = std.SecureMap.with_key<u64,u64>(key)
     let args: Vec<Token> = []
     let l = Lexer.new(0,src.len())
     let font_dict = dict(resources,c"Font")
@@ -119,11 +132,16 @@ fn content(src: [u8],resources: u64,key: std.crypto.SipKey,mut budget: u64,mut o
         else if op == "TL" { g.leading = x }
         else if op == "Tf" && n == 2 {
             let id = resource(src,args[0],font_dict,false)?
-            if ids.get_cloned(id) is .Some(idx) { g.font = idx }
+            if cache.ids.get_cloned(id) is .Some(idx) { g.font = idx }
             else {
-                fonts.push(read_font(id,key,mut budget)?)
-                g.font = fonts.len()
-                ids.insert(id,g.font)
+                if cache.fonts.len() >= 1024 {
+                    cache.fonts.clear()
+                    cache.ids = std.SecureMap.with_key<u64,u64>(key)
+                    g.font = 0
+                }
+                cache.fonts.push(read_font(id,key,mut budget)?)
+                g.font = cache.fonts.len()
+                cache.ids.insert(id,g.font)
             }
             g.size = y
         } else if (op == "Tm" || op == "cm") && n == 6 {
@@ -134,12 +152,12 @@ fn content(src: [u8],resources: u64,key: std.crypto.SipKey,mut budget: u64,mut o
             if op == "T*" { translate(mut line,0.0,-g.leading) } else { translate(mut line,x,y) }
             g.tm = line
         } else if op == "Tj" || op == "TJ" {
-            if g.font == 0 || g.font > fonts.len() { fail .Unreadable }
+            if g.font == 0 || g.font > cache.fonts.len() { fail .Unreadable }
             for a in args {
                 if a.kind is .HexStr || a.kind is .LitStr { .. } {
                     let b = token_bytes(src,a)?
                     let idx = g.font-1
-                    show(b.view_of(),mut g,fonts[idx],mut out)?
+                    show(b.view_of(),mut g,cache.fonts[idx],mut out)?
                 } else if op == "TJ" {
                     translate(mut g.tm,-numeric(src,a)/1000.0*g.size*g.scale,0.0)
                 }
@@ -149,9 +167,13 @@ fn content(src: [u8],resources: u64,key: std.crypto.SipKey,mut budget: u64,mut o
             if s != 0 {
                 let props = CG.properties(s)
                 if name(props,c"Subtype") == "Form" {
+                    if active_forms.contains(s) || form_calls >= 1024 { fail .Unreadable }
+                    form_calls += 1
                     let b = stream_bytes(s,mut budget)?
                     let nested = dict(props,c"Resources")
-                    content(b.view_of(),if nested == 0 { resources } else { nested },key,mut budget,mut out,depth+1)?
+                    active_forms.push(s)
+                    content(b.view_of(),if nested == 0 { resources } else { nested },key,mut cache,mut active_forms,mut form_calls,mut budget,mut out,depth+1)?
+                    let _ = active_forms.pop() ?? 0
                 }
             }
         } else if op == "ID" {

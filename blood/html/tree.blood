@@ -72,12 +72,19 @@ fn close_tag(mut d: Dom, mut stack: Vec<u64>, mut active: Vec<u64>, t: str, mut 
     if one(t,"td th template caption applet marquee object") { end_marker(mut active) }
 }
 pub fn parse(input: str) -> Dom fails { Limit } {
-    fragment(input,"")?
+    fragment_impl(input,"",false)?
+}
+fn parse_for_article(input: str) -> Dom fails { Limit } {
+    fragment_impl(input,"",true)?
 }
 /// Nonempty context uses a synthetic html root. Its children are the fragment.
 pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
-    if input.len() > 8388608 { fail Limit { at: input.len() } }
-    let s = input.replace("\r\n","\n").replace("\r","\n")
+    fragment_impl(input,context,false)?
+}
+fn fragment_impl(input: str, context: str, drop_unused_raw: bool) -> Dom fails { Limit } {
+    if input.len() > 33554432 { fail Limit { at: input.len() } }
+    let normalized_buf = if input.contains("\r") { input.replace("\r\n","\n").replace("\r","\n") } else { "" }
+    let s = if normalized_buf.is_empty() { input } else { normalized_buf }
     let d = Dom {}
     d.nodes.push(Node { tag: "#document" })
     let stack: Vec<u64> = []
@@ -112,7 +119,8 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
         let current = top(stack)
         let fragment_ns = if stack.len() == 1 && context.starts_with("svg ") && !one(context[4..],"foreignObject desc title") { "svg" } else if stack.len() == 1 && context.starts_with("math ") && !one(context[5..],"mi mo mn ms mtext") { "math" } else { "" }
         let foreign = !fragment_ns.is_empty() || !d.nodes[current].ns.is_empty() && !integration(d.nodes[current])
-        let n = token(s,mut i,raw,foreign)?
+        let skip_raw = drop_unused_raw && (raw == "style" || (raw == "script" && attr(d.nodes[current],"type") != "application/ld+json"))
+        let n = token_ex(s,mut i,raw,foreign,skip_raw)?
         raw = ""
         if newline && n.data.starts_with("\n") { n.data = n.data[1..].clone() }
         newline = false
