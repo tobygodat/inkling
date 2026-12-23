@@ -162,6 +162,7 @@ struct SectionView: View {
                 SearchField(query: $query, prompt: "Titles, authors and sites")
                 InklingSegmentedControl(selection: $navigator.filter, options: InboxFilter.allCases, title: \.title, compact: true)
                     .accessibilityIdentifier("inbox-filter")
+                if sendersWait(navigator.filter) { WaitingSendersLink() }
             }
         }
         #else
@@ -174,6 +175,7 @@ struct SectionView: View {
                 inboxEmpty(filter)
             } header: {
                 if receiving { SharedLinkStatus() }
+                if sendersWait(filter) { WaitingSendersLink() }
             }
         }
         .phoneSearch(text: $query, prompt: "Titles, authors and sites")
@@ -194,6 +196,10 @@ struct SectionView: View {
     /// A link shared to the app is on its way, or couldn't be had.
     private var receiving: Bool { shelf.sharedInbox.importing != nil || !shelf.sharedInbox.failures.isEmpty }
     #endif
+
+    private func sendersWait(_ filter: InboxFilter) -> Bool {
+        query.isEmpty && (filter == .all || filter == .newsletters) && !shelf.account.waitingSenders.isEmpty
+    }
 
     @ViewBuilder private func inboxEmpty(_ filter: InboxFilter) -> some View {
         #if os(iOS)

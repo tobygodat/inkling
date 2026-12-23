@@ -13,9 +13,10 @@ import { serveMcp } from "./mcp";
 import { receiveNewsletter } from "./newsletter";
 import { poll } from "./readwise";
 import { serveSave } from "./save";
+import { dropExpiredLetters } from "./senders";
 import { serveSync } from "./sync";
 
-/** The daily cron that runs the OAuth store's cleanup; must match `triggers.crons` in wrangler.jsonc. */
+/** The daily cron that runs the OAuth store's cleanup and drops newsletters nobody let in; must match `triggers.crons` in wrangler.jsonc. */
 export const PURGE_CRON = "17 9 * * *";
 
 /** Everything a client can be granted. `offline_access` lets a client stay signed in. */
@@ -127,6 +128,7 @@ export default {
     // runs once a day on its own cron; the polls keep the half-hourly one.
     if (controller.cron === PURGE_CRON) {
       ctx.waitUntil(servers(env).auth.purgeExpiredData(env).then(() => undefined));
+      ctx.waitUntil(dropExpiredLetters(env));
 
       return;
     }
@@ -137,7 +139,8 @@ export default {
     ctx.waitUntil(readwise.catch(() => undefined).then(() => pollFeeds(env)));
   },
 
-  async email(message: ForwardableEmailMessage, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(receiveNewsletter(message, env));
+  // Awaited, so a rejection or an error reaches the sender before Cloudflare says the mail arrived.
+  async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
+    await receiveNewsletter(message, env);
   },
 } satisfies ExportedHandler<Env>;

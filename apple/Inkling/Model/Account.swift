@@ -31,10 +31,15 @@ final class Account {
     private(set) var feeds: [FeedInfo] = []
     private(set) var feedsLoading = false
     private(set) var feedBusy = false
+    /// Who sends newsletters: those waiting for a decision first, then the approved and the blocked.
+    private(set) var senders: [NewsletterSender] = []
+    private(set) var sendersFull = false
+    private(set) var senderBusy = false
     var copiedAgents = false
     var copiedNewsletter = false
     var problem: String?
     var feedProblem: String?
+    private(set) var senderProblem: String?
 
     @ObservationIgnored private var again = false
     @ObservationIgnored private var syncTask: Task<Void, Never>?
@@ -157,6 +162,7 @@ final class Account {
             if let writer = shelf.activeWriter, applied.touchedDocs.contains(writer.id) {
                 writer.reloadFromSync(try shelf.readDocument(writer.id))
             }
+            if let list = try? await Shelf.offMain({ try client.newsletterSenders() }) { take(list) }
             if applied.importedCount > 0 {
                 // Upload newly parsed articles right away so other devices download them without re-parsing.
                 syncSoon()
@@ -166,6 +172,7 @@ final class Account {
                 signedIn = false
                 readwiseConnected = false
                 feeds = []
+                senders = []
                 syncStopped = true
             } else {
                 syncStopped = true
@@ -270,6 +277,8 @@ final class Account {
             syncStopped = false
             readwiseConnected = false
             feeds = []
+            senders = []
+            senderProblem = nil
             copiedAgents = false
             copiedNewsletter = false
             problem = nil
@@ -412,11 +421,50 @@ final class Account {
         }
     }
 
+    // MARK: - Newsletter senders
+
+    var waitingSenders: [NewsletterSender] { senders.filter { $0.state == .waiting } }
+
+    func refreshSenders() async {
+        let client = client
+        await updateSenders { try client.newsletterSenders() }
+    }
+
+    /// Approving brings the sender's waiting letters in on the sync it starts.
+    func decide(_ sender: NewsletterSender, approve: Bool) async {
+        let client = client
+        senderBusy = true
+        defer { senderBusy = false }
+        if await updateSenders({ try client.decideSender(sender: sender, approve: approve) }), approve { syncNow() }
+    }
+
+    @discardableResult
+    private func updateSenders(_ ask: @escaping @Sendable () throws -> NewsletterSenders) async -> Bool {
+        guard signedIn else { return false }
+        senderProblem = nil
+        do {
+            take(try await Shelf.offMain(ask))
+            return true
+        } catch let error as InklingError {
+            if case .SignedOut = error { handleAccountError(error) } else { senderProblem = Shelf.words(error) }
+        } catch {
+            senderProblem = Shelf.words(error)
+        }
+        return false
+    }
+
+    private func take(_ list: NewsletterSenders) {
+        guard signedIn else { return }
+        if senders != list.senders { senders = list.senders }
+        sendersFull = list.full
+    }
+
     private func handleAccountError(_ error: InklingError) {
         if case .SignedOut = error {
             signedIn = false
             readwiseConnected = false
             feeds = []
+            senders = []
             syncStopped = true
         }
         problem = Shelf.words(error)

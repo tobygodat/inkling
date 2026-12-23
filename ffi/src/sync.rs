@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, UNIX_EPOCH};
 
 use inkling_core::{Documents, KeyStore, MemoryKeys, Paths, Secret};
-use inkling_sync::{self as sync, Begun, Disk, FAKE_SERVER, Fake, Feed, Loopback, SignIn, Synced, Transport};
+use inkling_sync::{self as sync, Begun, Disk, FAKE_SERVER, Fake, Feed, Loopback, NewsletterSender, NewsletterSenders, SenderState, SignIn, Synced, Transport};
 
 use crate::{DocumentStore, InklingError, Library};
 
@@ -39,6 +39,33 @@ impl From<Feed> for FeedInfo {
             last_error: f.last_error,
         }
     }
+}
+
+/// What the owner has said about someone who sends newsletters.
+#[uniffi::remote(Enum)]
+pub enum SenderState {
+    Waiting,
+    Approved,
+    Blocked,
+}
+
+/// Someone who sent a newsletter. `verified` is whether their mail proved it came from the address's
+/// domain; mail that only claims an address is decided on separately.
+#[uniffi::remote(Record)]
+pub struct NewsletterSender {
+    pub address: String,
+    pub verified: bool,
+    pub name: String,
+    pub state: SenderState,
+    pub letters: u32,
+    pub subject: Option<String>,
+}
+
+/// Everyone who sent a newsletter: those waiting first, latest first, then those decided on by name.
+#[uniffi::remote(Record)]
+pub struct NewsletterSenders {
+    pub senders: Vec<NewsletterSender>,
+    pub full: bool,
 }
 
 /// Summary of what one sync applied locally, so the UI refreshes only what changed.
@@ -108,6 +135,12 @@ pub fn stage_fake_incoming(
 ) -> String {
     let fake = Fake::at(PathBuf::from(server_file));
     fake.stage_incoming(&source, &destination, &url, title.as_deref(), html.as_bytes())
+}
+
+/// Sends a newsletter to a fake server JSON file: held until its sender is approved.
+#[uniffi::export]
+pub fn stage_fake_letter(server_file: String, name: String, address: String, verified: bool, subject: String, html: String) {
+    Fake::at(PathBuf::from(server_file)).stage_letter(sync::HeldLetter { address, verified, name, subject, html });
 }
 
 /// Account sign-in, sync, feeds and Readwise over `inkling-sync`.
@@ -357,6 +390,16 @@ impl SyncClient {
     pub fn unfollow_feed(&self, id: String) -> Result<(), InklingError> {
         self.with_sign_in(|transport, sign_in| sync::unfollow_feed(transport, sign_in, &id))
     }
+
+    /// Lists who sends newsletters: those waiting for a decision, approved and blocked.
+    pub fn newsletter_senders(&self) -> Result<NewsletterSenders, InklingError> {
+        self.with_sign_in(sync::newsletter_senders)
+    }
+
+    /// Approves a sender, which sends its waiting letters to the Inbox, or blocks it, which deletes them.
+    pub fn decide_sender(&self, sender: NewsletterSender, approve: bool) -> Result<NewsletterSenders, InklingError> {
+        self.with_sign_in(|transport, sign_in| sync::decide_sender(transport, sign_in, &sender.address, sender.verified, approve))
+    }
 }
 
 impl SyncClient {
@@ -515,6 +558,26 @@ mod tests {
         assert_eq!(mac_sync.feeds().unwrap().len(), 1);
         mac_sync.unfollow_feed(feed.id).unwrap();
         assert!(mac_sync.feeds().unwrap().is_empty());
+
+        // A new sender's letters wait until one device approves them, then reach the Inbox from then on.
+        let letter = |subject: &str, verified| {
+            let html = format!("<html><head><title>{subject}</title></head><body><article><h1>{subject}</h1><p>{words}</p></article></body></html>");
+            stage_fake_letter(server_file.clone(), "Shore Letter".into(), "ana@shore.example".into(), verified, subject.into(), html);
+        };
+        let sync_phone = || phone_sync.apply(phone_sync.fetch().unwrap(), phone_lib.clone(), phone_docs.clone(), None, vec![]).unwrap();
+        letter("First Tide", true);
+        letter("Forged Tide", false);
+        assert_eq!(sync_phone().imported_count, 0);
+        let waiting = phone_sync.newsletter_senders().unwrap().senders;
+        assert_eq!(waiting.iter().map(|s| (s.verified, s.state, s.letters)).collect::<Vec<_>>(), [(false, SenderState::Waiting, 1), (true, SenderState::Waiting, 1)]);
+        phone_sync.decide_sender(waiting[0].clone(), false).unwrap();
+        let decided = phone_sync.decide_sender(waiting[1].clone(), true).unwrap().senders;
+        assert_eq!(decided.iter().map(|s| (s.verified, s.state)).collect::<Vec<_>>(), [(false, SenderState::Blocked), (true, SenderState::Approved)]);
+        letter("Second Tide", true);
+        letter("Forged Again", false);
+        assert_eq!(sync_phone().imported_count, 2);
+        let titles: Vec<String> = phone_lib.items().into_iter().filter(|i| i.newsletter).map(|i| i.title).collect();
+        assert!(titles.contains(&"First Tide".into()) && titles.contains(&"Second Tide".into()) && titles.len() == 2, "{titles:?}");
 
         // Connect Readwise and prove the token is never written to the device's folder.
         let secret_token = "rw-super-secret-token-never-on-disk";

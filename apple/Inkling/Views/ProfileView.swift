@@ -188,12 +188,12 @@ struct ProfileView: View {
 
     @ViewBuilder private var newsletter: some View {
         if let address = account.newsletterAddress {
-            Button { account.copyNewsletterAddress() } label: {
-                label("Newsletters", icon: "envelope", detail: account.copiedNewsletter ? "Copied" : address, mark: "doc.on.doc")
+            let waiting = account.waitingSenders.count
+            NavigationLink(value: PhoneRoute.newsletters) {
+                label("Newsletters", icon: "envelope", detail: waiting > 0 ? "\(waiting) waiting" : address)
             }
             .buttonStyle(InklingRowPressStyle())
-            .accessibilityHint("Copies your newsletter address")
-            .accessibilityIdentifier("copy-newsletter-address")
+            .accessibilityIdentifier("profile-newsletters")
         }
     }
 
@@ -410,7 +410,7 @@ private struct CustomizeTabBarSheet: View {
     }
 }
 #else
-/// Profile in the Mac's Settings: where newsletters go, and the highlights and the archive.
+/// Profile in the Mac's Settings: where newsletters go and who may send them, and the highlights and the archive.
 struct ProfileSettingsView: View {
     @Environment(Shelf.self) private var shelf
     @Environment(\.palette) private var palette
@@ -419,9 +419,7 @@ struct ProfileSettingsView: View {
         NavigationStack {
             Form {
                 if shelf.account.signedIn {
-                    SwiftUI.Section { SettingsCard { NewsletterRow() } } header: {
-                        palette.heading("Newsletters")
-                    }
+                    NewsletterSections()
                 }
                 SwiftUI.Section {
                     SettingsCard {
@@ -432,6 +430,7 @@ struct ProfileSettingsView: View {
                 }
             }
             .settingsForm(palette)
+            .task { await shelf.account.refreshSenders() }
         }
     }
 }

@@ -14,7 +14,7 @@ use std::fmt;
 
 pub use account::{Begun, Loopback, SignIn};
 pub use api::Api;
-pub use fake::{FAKE_SERVER, Fake, fake_way_back};
+pub use fake::{FAKE_SERVER, Fake, fake_way_back, HeldLetter};
 pub use transport::{Method, Net, Response, Transport};
 pub use documents::{Disk, State};
 
@@ -184,6 +184,51 @@ pub fn unfollow_feed(transport: &dyn Transport, sign_in: &mut SignIn, id: &str) 
     let access = sign_in.token(transport)?;
     let api = Api::new(transport, &sign_in.server, access);
     api.send(Method::Delete, &format!("/v1/feeds/{id}"), api::Body::None).map(drop)
+}
+
+/// What the owner has said about someone who sends newsletters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SenderState {
+    Waiting,
+    Approved,
+    Blocked,
+}
+
+/// Someone who sent a newsletter. `verified` is whether their mail proved it came from the address's
+/// domain; mail that only claims an address is decided on separately.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NewsletterSender {
+    pub address: String,
+    pub verified: bool,
+    pub name: String,
+    pub state: SenderState,
+    /// How many letters wait for the decision, and the latest one's subject.
+    pub letters: u32,
+    pub subject: Option<String>,
+}
+
+/// Everyone who sent a newsletter: those waiting first, latest first, then those decided on by name.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct NewsletterSenders {
+    pub senders: Vec<NewsletterSender>,
+    /// No more letters fit until some of those waiting are decided on.
+    pub full: bool,
+}
+
+/// Lists who sends newsletters.
+pub fn newsletter_senders(transport: &dyn Transport, sign_in: &mut SignIn) -> Result<NewsletterSenders, Error> {
+    let access = sign_in.token(transport)?;
+    let api = Api::new(transport, &sign_in.server, access);
+    api.json(Method::Get, "/v1/newsletters", api::Body::None)
+}
+
+/// Approves a sender, which sends its waiting letters to the Inbox, or blocks it, which deletes them.
+pub fn decide_sender(transport: &dyn Transport, sign_in: &mut SignIn, address: &str, verified: bool, approve: bool) -> Result<NewsletterSenders, Error> {
+    let access = sign_in.token(transport)?;
+    let api = Api::new(transport, &sign_in.server, access);
+    let state = if approve { SenderState::Approved } else { SenderState::Blocked };
+    api.json(Method::Post, "/v1/newsletters", api::Body::Json(serde_json::json!({ "address": address, "verified": verified, "state": state })))
 }
 
 /// A name for this install, as the server records which device saved a document: the kind of

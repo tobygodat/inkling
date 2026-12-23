@@ -7,6 +7,7 @@ import SwiftUI
 enum PhoneRoute: Hashable {
     case profile
     case destination(PinnedShortcut)
+    case newsletters
     case sourceItems(String)
     case notebooks
     case notebook(String)
@@ -162,6 +163,12 @@ final class Navigator {
     func openProfile() {
         guard activePath.isEmpty else { return }
         setPath([.profile], for: activeTabSlot)
+    }
+
+    /// Who may send newsletters, from the Inbox's own stack.
+    func openNewsletters() {
+        guard activePath.isEmpty else { return }
+        setPath([.newsletters], for: activeTabSlot)
     }
 
     // MARK: Pins

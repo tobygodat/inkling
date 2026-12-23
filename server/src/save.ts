@@ -121,6 +121,7 @@ export async function settleIncoming(request: Request, env: Env, id: string): Pr
   }
 
   await env.FILES.delete(`incoming/${id}`);
+  await env.DB.prepare("DELETE FROM newsletter_held WHERE id = ?").bind(id).run();
 
   return json({ ok: true });
 }

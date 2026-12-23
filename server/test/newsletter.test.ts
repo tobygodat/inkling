@@ -1,54 +1,10 @@
-import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
-import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import worker from "../src/index";
 import { matchesNewsletterAddress } from "../src/newsletter";
-import { bearer, call, signIn } from "./signin";
-
-function fakeEmail(options: { from: string; to: string; raw: string; headers?: Record<string, string> }) {
-  const bytes = new TextEncoder().encode(options.raw);
-  let rejected: string | null = null;
-  const headers = new Headers(options.headers);
-
-  const message: ForwardableEmailMessage = {
-    from: options.from,
-    to: options.to,
-    headers,
-    canBeForwarded: false,
-    raw: new ReadableStream({
-      start(controller) {
-        controller.enqueue(bytes);
-        controller.close();
-      },
-    }),
-    rawSize: bytes.byteLength,
-    setReject(reason: string) {
-      rejected = reason;
-    },
-    async forward() {
-      return { messageId: "" };
-    },
-    async reply() {
-      return { messageId: "" };
-    },
-  };
-
-  return { message, rejected: () => rejected };
-}
-
-async function deliver(message: ForwardableEmailMessage) {
-  const ctx = createExecutionContext();
-  await worker.email(message, env, ctx);
-  await waitOnExecutionContext(ctx);
-}
-
-async function syncToken() {
-  const { token } = await signIn({ scope: "sync offline_access", tick: ["sync"], resource: "http://localhost/v1" });
-
-  return token!;
-}
+import { decide, deliver, fakeEmail, syncToken } from "./mail";
+import { bearer, call } from "./signin";
 
 const MULTIPART_NEWSLETTER = [
+  "Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=stratechery.example",
   'From: "Stratechery" <email@stratechery.example>',
   "To: read@tobygodat.com",
   "Subject: Aggregation and the Edge",
@@ -69,6 +25,7 @@ const MULTIPART_NEWSLETTER = [
 ].join("\r\n");
 
 const PLAIN_NEWSLETTER = [
+  "Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=bloomberg.example",
   'From: "Matt Levine" <mlevine@bloomberg.example>',
   "To: read+finance@tobygodat.com",
   "Subject: Money Stuff: Bonds",
@@ -91,6 +48,10 @@ describe("newsletters via Cloudflare Email Routing", () => {
   });
 
   it("rejects mail to other addresses and stages HTML and plain-text newsletters in the Inbox without duplicates", async () => {
+    const token = await syncToken();
+    await decide(token, "email@stratechery.example", "approved");
+    await decide(token, "mlevine@bloomberg.example", "approved");
+
     const wrong = fakeEmail({ from: "spam@example.com", to: "someoneelse@tobygodat.com", raw: PLAIN_NEWSLETTER });
     await deliver(wrong.message);
     expect(wrong.rejected()).toBe("Unknown recipient.");
@@ -126,14 +87,13 @@ describe("newsletters via Cloudflare Email Routing", () => {
     await deliver(plainMail.message);
     expect(plainMail.rejected()).toBeNull();
 
-    const token = await syncToken();
-
     const library = await (await call("/v1/library", bearer(token))).json<{
       incoming: { id: string; source: string; destination: string; title: string; author: string; site: string; state: string; url: string }[];
     }>();
 
-    expect(library.incoming).toHaveLength(2);
-    const byTitle = Object.fromEntries(library.incoming.map((item) => [item.title, item]));
+    const arrived = library.incoming.filter((item) => ["Stratechery", "Matt Levine"].includes(item.author));
+    expect(arrived).toHaveLength(2);
+    const byTitle = Object.fromEntries(arrived.map((item) => [item.title, item]));
 
     expect(byTitle["Aggregation and the Edge"]).toMatchObject({
       source: "newsletter",

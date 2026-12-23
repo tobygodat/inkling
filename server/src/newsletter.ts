@@ -1,15 +1,24 @@
 // Newsletters by Cloudflare Email Routing (TOB-554): mail addressed to `NEWSLETTER_ADDRESS`
 // (default `read@tobygodat.com`) reaches the Worker's `email()` handler, is unpacked with
 // postal-mime, and lands in `incoming` (`destination = 'inbox'`) for a syncing device to parse
-// with `inkling-books`.
+// with `inkling-books`, once the owner has approved its sender (`senders.ts`).
+//
+// Mail there is no room for yet is an error and not a rejection: Cloudflare answers it with a
+// temporary failure, so the sender tries again instead of giving up on the address.
 
 import PostalMime from "postal-mime";
 import type { Env } from "./env";
 import { plainTextToHtml, prepareArticleHtml } from "./fetch";
 import { MAX_ARTICLE_BYTES, sha256Hex } from "./http";
+import { isVerified } from "./mail-proof";
+import { decisionOn, hold, unverifiedDayIsFull, type Letter } from "./senders";
 
 export const DEFAULT_NEWSLETTER_ADDRESS = "read@tobygodat.com";
 const MAX_EMAIL_BYTES = 10 * 1024 * 1024;
+const MAX_ADDRESS = 320;
+
+/** A sender's words for a list row: on one line, without marks that hide or reorder what follows. */
+const oneLine = (text: string, most: number) => text.replaceAll(/[\p{C}\p{Z}]+/gu, " ").trim().slice(0, most);
 
 function splitAddress(address: string): [local: string, domain: string] | null {
   const trimmed = address.trim().toLowerCase();
@@ -34,7 +43,7 @@ export function matchesNewsletterAddress(recipient: string, configured: string):
 }
 
 function cleanName(name: string | undefined, address: string): string {
-  const trimmed = (name ?? "").trim().replaceAll(/^["']|["']$/gu, "").trim();
+  const trimmed = oneLine((name ?? "").trim().replaceAll(/^["']|["']$/gu, ""), 200);
 
   if (trimmed) return trimmed;
   const parts = splitAddress(address);
@@ -81,8 +90,8 @@ export async function receiveNewsletter(message: ForwardableEmailMessage, env: E
 
   const raw = await new Response(message.raw).arrayBuffer();
   const parsed = await new PostalMime().parse(raw);
-  const subject = (parsed.subject ?? "").trim() || "Untitled newsletter";
-  const senderAddress = parsed.from?.address || message.from;
+  const subject = oneLine(parsed.subject ?? "", 500) || "Untitled newsletter";
+  const senderAddress = (parsed.from?.address || message.from).trim().toLowerCase();
   const senderName = cleanName(parsed.from?.name, senderAddress);
   const published = normalizeDate(parsed.date);
   const htmlBody = (parsed.html ?? "").trim();
@@ -92,8 +101,23 @@ export async function receiveNewsletter(message: ForwardableEmailMessage, env: E
     return;
   }
 
+  if (!splitAddress(senderAddress) || senderAddress.length > MAX_ADDRESS || /[\p{C}\p{Z}]/u.test(senderAddress)) {
+    message.setReject("That newsletter doesn’t say who it is from.");
+
+    return;
+  }
+
+  const sender = { address: senderAddress, verified: isVerified(parsed.headers, senderAddress) };
+  const decision = await decisionOn(env, sender);
+
+  if (decision === "blocked") {
+    message.setReject("This address doesn’t take mail from that sender.");
+
+    return;
+  }
+
   const messageId = (parsed.messageId ?? message.headers.get("message-id") ?? "").trim();
-  const fingerprint = messageId || `${senderAddress.toLowerCase()}\n${subject}\n${published}\n${(htmlBody || textBody).slice(0, 1024)}`;
+  const fingerprint = messageId || `${senderAddress}\n${subject}\n${published}\n${(htmlBody || textBody).slice(0, 1024)}`;
   const dedupKey = `newsletter:${await sha256Hex(fingerprint)}`;
   const existing = await env.DB.prepare("SELECT state FROM incoming WHERE dedup_key = ?").bind(dedupKey).first<{ state: string }>();
 
@@ -101,45 +125,49 @@ export async function receiveNewsletter(message: ForwardableEmailMessage, env: E
     return;
   }
 
-  const id = await sha256Hex(dedupKey);
+  // A stranger's copy of a letter gets an id of its own, so it never stands in for the real one.
+  const id = await sha256Hex(decision ? dedupKey : `held:${sender.verified}:${sender.address}:${dedupKey}`);
   const domain = splitAddress(configured)?.[1] ?? "tobygodat.com";
-  const url = `https://${domain}/newsletters/${id}`;
   const meta = { title: subject, author: senderName, site: senderName, published };
-  const articleHtml = htmlBody ? prepareArticleHtml(htmlBody, meta, { overrideHead: true }) : plainTextToHtml(textBody, meta);
-  const bytes = new TextEncoder().encode(articleHtml);
-  const now = Date.now();
+  const html = htmlBody ? prepareArticleHtml(htmlBody, meta, { overrideHead: true }) : plainTextToHtml(textBody, meta);
+  const file = new TextEncoder().encode(html);
+  const url = `https://${domain}/newsletters/${id}`;
+  const letter = { id, name: senderName, subject, published, url, dedupKey, html, bytes: file.byteLength };
 
-  if (bytes.byteLength > MAX_ARTICLE_BYTES) {
-    await env.DB.prepare(
-      `INSERT INTO incoming (id, source, destination, url, title, author, site, published, dedup_key, state, bytes, error, received_at)
-       VALUES (?, 'newsletter', 'inbox', ?, ?, ?, ?, ?, ?, 'too_large', ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET state = 'too_large', bytes = excluded.bytes, error = excluded.error, received_at = excluded.received_at`,
-    )
-      .bind(
-        id,
-        url,
-        subject,
-        senderName,
-        senderName,
-        published,
-        dedupKey,
-        bytes.byteLength,
-        "That newsletter is larger than 5 MB, which is as much as the server keeps.",
-        now,
-      )
-      .run();
+  if (decision === null) {
+    if (!(await hold(env, sender, letter))) throw new Error("No room for a letter from a new sender.");
 
     return;
   }
 
-  await env.FILES.put(`incoming/${id}`, bytes);
+  if (!sender.verified && (await unverifiedDayIsFull(env))) throw new Error("No room today for mail that can’t be verified.");
+  await deliver(env, letter, file);
+}
 
-  await env.DB.prepare(
-    `INSERT INTO incoming (id, source, destination, url, title, author, site, published, dedup_key, state, bytes, received_at)
-     VALUES (?, 'newsletter', 'inbox', ?, ?, ?, ?, ?, ?, 'waiting', ?, ?)
-     ON CONFLICT(id) DO UPDATE SET url = excluded.url, title = excluded.title, author = excluded.author, site = excluded.site,
-       published = excluded.published, state = 'waiting', bytes = excluded.bytes, error = NULL, received_at = excluded.received_at`,
-  )
-    .bind(id, url, subject, senderName, senderName, published, dedupKey, bytes.byteLength, now)
-    .run();
+/** Puts an approved sender's letter in the Inbox. */
+async function deliver(env: Env, letter: Letter, file: Uint8Array): Promise<void> {
+  const tooLarge = letter.bytes > MAX_ARTICLE_BYTES;
+
+  if (!tooLarge) await env.FILES.put(`incoming/${letter.id}`, file);
+
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM incoming WHERE dedup_key = ? AND state = 'failed'").bind(letter.dedupKey),
+    env.DB.prepare(
+      `INSERT INTO incoming (id, source, destination, url, title, author, site, published, dedup_key, state, bytes, error, received_at)
+       VALUES (?, 'newsletter', 'inbox', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT DO NOTHING`,
+    ).bind(
+      letter.id,
+      letter.url,
+      letter.subject,
+      letter.name,
+      letter.name,
+      letter.published,
+      letter.dedupKey,
+      tooLarge ? "too_large" : "waiting",
+      letter.bytes,
+      tooLarge ? "That newsletter is larger than 5 MB, which is as much as the server keeps." : null,
+      Date.now(),
+    ),
+  ]);
 }
