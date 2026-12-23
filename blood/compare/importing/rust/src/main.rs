@@ -624,8 +624,13 @@ fn classify_known_pdf_diff(rdir: &Path, bdir: &Path, id: &BookId, file_path: &Pa
         return None;
     }
     let stem = file_path.file_stem()?.to_string_lossy();
-    // 1. Indirect Info /Title resolved by Quartz (Rust fell back to filename stem).
-    if rbook.chapters == bbook.chapters && rbook.title == stem && !bbook.title.is_empty() && bbook.title != rbook.title {
+    let stem_title = stem.replace(['-', '_'], " ");
+    // 1. Indirect Info /Title resolved by Quartz (Rust fell back to filename stem on prepare or book id on open).
+    if rbook.chapters == bbook.chapters
+        && (rbook.title == stem || rbook.title == stem_title || rbook.title == id.0)
+        && !bbook.title.is_empty()
+        && bbook.title != rbook.title
+    {
         return Some("indirect-title");
     }
     if rbook.title != bbook.title || rbook.chapters.len() != bbook.chapters.len() {
@@ -638,15 +643,15 @@ fn classify_known_pdf_diff(rdir: &Path, bdir: &Path, id: &BookId, file_path: &Pa
     if all_apple_logo && bbook.chapters.iter().any(|c| c.text.contains('\u{f8ff}')) {
         return Some("apple-logo");
     }
-    // 3. Symbol alias glyphs in bash.pdf / rose94.pdf.
+    // 3. Symbol alias glyphs in bash.pdf / rose94.pdf (Markdown escapes `|` as `\|`).
     let all_symbol = rbook.chapters.iter().zip(&bbook.chapters).all(|(rc, bc)| {
         rc.title == bc.title
             && rc
                 .text
-                .replace('ï', "|")
-                .replace('\u{f8f4}', "|")
+                .replace('ï', "\\|")
+                .replace('\u{f8f4}', "\\|")
                 .replace('³', "≥")
-                .replace("|| ,and", "||,and")
+                .replace("\\|\\| ,and", "\\|\\|,and")
                 == bc.text
     });
     if all_symbol {
@@ -661,6 +666,150 @@ fn classify_known_pdf_diff(rdir: &Path, bdir: &Path, id: &BookId, file_path: &Pa
         return Some("cid-w-singleton");
     }
     None
+}
+
+#[cfg(feature = "moved-compare")]
+fn run_epub_moved_check(files: &[(String, PathBuf)], bin: &Path) -> (usize, usize, usize, Vec<(String, String)>) {
+    use inkling_books::book::Moved;
+    let start = Instant::now();
+    let mut worker = BloodWorker::spawn(bin);
+    let mut epubs_checked = 0usize;
+    let mut moved_entries_checked = 0usize;
+    let mut pos_checks = 0usize;
+    let mut mismatches = Vec::new();
+
+    for (name, file_path) in files {
+        let tmp = tempfile::tempdir().unwrap();
+        let rdir = tmp.path().join("rust");
+        let Ok(prep) = prepare(&rdir, file_path) else { continue };
+        let Ok(new_book) = inkling_books::load(&rdir, &prep.id) else { continue };
+        epubs_checked += 1;
+
+        // Build multiple realistic "old parse" variants for this EPUB:
+        // (a) identical old == new
+        // (b) chapters split in half (simulating old split files now folded into one chapter)
+        // (c) subset / dropped first chapter / truncated chapters with added link markup
+        let mut variants: Vec<(&str, Book)> = vec![("identity", new_book.clone())];
+
+        // Variant B: split chapters that have multiple paragraphs into two older chapters
+        let mut split_chs = Vec::new();
+        for ch in &new_book.chapters {
+            if let Some(mid) = ch.text.find("\n\n") {
+                if mid > 20 && mid + 2 < ch.text.len() {
+                    split_chs.push(inkling_books::Chapter { title: ch.title.clone(), text: format!("{}\n", &ch.text[..mid]) });
+                    split_chs.push(inkling_books::Chapter { title: None, text: ch.text[mid + 2..].to_string() });
+                    continue;
+                }
+            }
+            split_chs.push(ch.clone());
+        }
+        let mut b_split = new_book.clone();
+        b_split.chapters = split_chs;
+        variants.push(("split-folded", b_split));
+
+        // Variant C: drop first chapter (simulating a new cover/front-matter chapter added in new parse)
+        if new_book.chapters.len() >= 2 {
+            let mut b_drop = new_book.clone();
+            b_drop.chapters = new_book.chapters[1..].to_vec();
+            variants.push(("front-added", b_drop));
+        }
+
+        let new_path = tmp.path().join("new.json");
+        fs::write(&new_path, serde_json::to_vec(&new_book).unwrap()).unwrap();
+
+        let fracs: [f32; 7] = [0.0, 0.1, 0.25, 0.3, 0.5, 0.75, 1.0];
+        for (vlabel, old_book) in variants {
+            let old_path = tmp.path().join(format!("old_{vlabel}.json"));
+            fs::write(&old_path, serde_json::to_vec(&old_book).unwrap()).unwrap();
+
+            let r_moved = Moved::all(&old_book, &new_book);
+            let max_ch = old_book.chapters.len().max(new_book.chapters.len());
+            let mut test_positions = Vec::new();
+            let step = (max_ch / 8).max(1);
+            let mut c = 0;
+            while c < max_ch {
+                for &f in &fracs {
+                    test_positions.push(Position { chapter: c, fraction: f });
+                }
+                c += step;
+            }
+            if max_ch > 0 {
+                test_positions.push(Position { chapter: max_ch - 1, fraction: 0.99 });
+            }
+            test_positions.push(Position { chapter: max_ch + 2, fraction: 0.4 });
+
+            let pos_json: Vec<Value> = test_positions
+                .iter()
+                .map(|p| json!({"chapter": p.chapter, "fraction_bits": p.fraction.to_bits()}))
+                .collect();
+
+            let resp = worker.call(&json!({
+                "op": "moved_check",
+                "old_book_path": old_path.to_str().unwrap(),
+                "new_book_path": new_path.to_str().unwrap(),
+                "positions": pos_json,
+            }));
+            if resp["ok"] != true {
+                mismatches.push((format!("{name}/{vlabel}"), format!("blood moved_check failed: {resp}")));
+                continue;
+            }
+
+            let b_moved = resp["moved"].as_array().unwrap();
+            if b_moved.len() != r_moved.len() {
+                mismatches.push((format!("{name}/{vlabel}"), format!("moved len rust={} blood={}", r_moved.len(), b_moved.len())));
+                continue;
+            }
+            for (i, (rm, bm)) in r_moved.iter().zip(b_moved.iter()).enumerate() {
+                moved_entries_checked += 1;
+                let bch = bm["chapter"].as_u64().unwrap() as usize;
+                let bfrom = bm["from_bits"].as_u64().unwrap() as u32;
+                let bto = bm["to_bits"].as_u64().unwrap() as u32;
+                if bch != rm.chapter || bfrom != rm.from.to_bits() || bto != rm.to.to_bits() {
+                    mismatches.push((
+                        format!("{name}/{vlabel}/moved[{i}]"),
+                        format!(
+                            "rust=(ch={}, from={} [0x{:08x}], to={} [0x{:08x}]) vs blood=(ch={}, from=0x{:08x}, to=0x{:08x})",
+                            rm.chapter, rm.from, rm.from.to_bits(), rm.to, rm.to.to_bits(), bch, bfrom, bto
+                        ),
+                    ));
+                    break;
+                }
+            }
+
+            let b_carried = resp["carried"].as_array().unwrap();
+            for (i, (p, bc)) in test_positions.iter().zip(b_carried.iter()).enumerate() {
+                pos_checks += 1;
+                let r_after = p.after(&r_moved);
+                let r_back = r_after.before(&r_moved);
+                let r_before = p.before(&r_moved);
+                let ok = bc["after_ch"].as_u64().unwrap() as usize == r_after.chapter
+                    && bc["after_bits"].as_u64().unwrap() as u32 == r_after.fraction.to_bits()
+                    && bc["back_ch"].as_u64().unwrap() as usize == r_back.chapter
+                    && bc["back_bits"].as_u64().unwrap() as u32 == r_back.fraction.to_bits()
+                    && bc["before_ch"].as_u64().unwrap() as usize == r_before.chapter
+                    && bc["before_bits"].as_u64().unwrap() as u32 == r_before.fraction.to_bits();
+                if !ok {
+                    mismatches.push((
+                        format!("{name}/{vlabel}/pos[{i}]"),
+                        format!(
+                            "pos={p:?} rust=(after=({},0x{:08x}), back=({},0x{:08x}), before=({},0x{:08x})) blood={bc}",
+                            r_after.chapter, r_after.fraction.to_bits(),
+                            r_back.chapter, r_back.fraction.to_bits(),
+                            r_before.chapter, r_before.fraction.to_bits(),
+                        ),
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+
+    println!(
+        "[EPUB Moved bit-for-bit] {epubs_checked} EPUBs, {moved_entries_checked} Moved entries, {pos_checks} Position::after/before checks ({} mismatches) in {:.1}s",
+        mismatches.len(),
+        start.elapsed().as_secs_f64()
+    );
+    (epubs_checked, moved_entries_checked, pos_checks, mismatches)
 }
 
 fn run_files(
@@ -1354,6 +1503,14 @@ fn main() {
             }
         }
         println!("[Public EPUBs summary] {matched}/{total} exact folder match ({expected_bitmap_diffs} asserted bitmap-in-spine diffs, {} unexpected)", mm.len() - expected_bitmap_diffs);
+        #[cfg(feature = "moved-compare")]
+        {
+            let (_, _, _, mmm) = run_epub_moved_check(&files, &bin);
+            for (name, d) in &mmm {
+                println!("  DIFF moved/{name}: {d}");
+                unexpected_mismatches += 1;
+            }
+        }
     }
 
     println!("Total elapsed: {:.1}s", total_start.elapsed().as_secs_f64());

@@ -368,16 +368,17 @@ priv fn run_prepare_article(
     }
 }
 
-priv fn handle_finish(dir: str, id_str: str, html_path: str, port: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, LoopbackClient } {
-    let html_str = if html_path.is_empty() {
-        ""
-    } else {
-        let raw_bytes = try {
-            std.sys.Fs.read(html_path)?
-        } catch {
-            std.sys.IoError { .. } => return err_json("could not read html file")
+priv fn handle_finish(dir: str, id_str: str, html_path: Option<str>, port: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, LoopbackClient } {
+    let html_str = match html_path {
+        .Some(p) if !p.is_empty() => {
+            let raw_bytes = try {
+                std.sys.Fs.read(p)?
+            } catch {
+                std.sys.IoError { .. } => return err_json("could not read html file")
+            }
+            std.text.from_utf8_lossy(raw_bytes.view_of())
         }
-        std.text.from_utf8_lossy(raw_bytes.view_of())
+        _ => ""
     }
     let id = books.book.BookId { value: id_str.clone() }
     if port > 0 {
@@ -591,6 +592,63 @@ priv fn handle_open(dir: str, id_str: str) -> str needs { std.sys.Fs, std.sys.Cl
     }
 }
 
+priv fn handle_moved_check(cur: std.json.Cursor) -> str needs { std.sys.Fs } {
+    let old_path = try { cur.field("old_book_path")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing old_book_path") }
+    let new_path = try { cur.field("new_book_path")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing new_book_path") }
+    let old_bytes = try { std.sys.Fs.read(old_path)? } catch { std.sys.IoError { .. } => return err_json("read old_book failed") }
+    let new_bytes = try { std.sys.Fs.read(new_path)? } catch { std.sys.IoError { .. } => return err_json("read new_book failed") }
+    let old_book = try { books.book.Book.from_json_bytes(old_bytes.view_of())? } catch { std.json.Bad { .. } => return err_json("parse old_book failed") }
+    let new_book = try { books.book.Book.from_json_bytes(new_bytes.view_of())? } catch { std.json.Bad { .. } => return err_json("parse new_book failed") }
+    let moved = books.book.Moved.all(old_book, new_book)
+
+    let positions: Vec<books.book.Position> = []
+    let pos_ok = try {
+        let arr = cur.field("positions")?
+        while arr.next_elem()? is .Some(elem) {
+            let ch = elem.field("chapter")?.as_u64()?
+            let bits = elem.field("fraction_bits")?.as_u64()?
+            let frac = std.f32.from_bits(bits.to_u32())
+            positions.push(books.book.Position { chapter: ch, fraction: frac })
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    let _ = pos_ok
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.key("moved")
+    w.begin_array()
+    for m in moved {
+        w.begin_object()
+        w.field_u64("chapter", m.chapter)
+        w.field_u64("from_bits", std.f32.to_bits(m.from).to_u64())
+        w.field_u64("to_bits", std.f32.to_bits(m.to).to_u64())
+        w.end_object()
+    }
+    w.end_array()
+    w.key("carried")
+    w.begin_array()
+    for p in positions {
+        let after = p.after(moved.view_of())
+        let back = after.before(moved.view_of())
+        let before_direct = p.before(moved.view_of())
+        w.begin_object()
+        w.field_u64("after_ch", after.chapter)
+        w.field_u64("after_bits", std.f32.to_bits(after.fraction).to_u64())
+        w.field_u64("back_ch", back.chapter)
+        w.field_u64("back_bits", std.f32.to_bits(back.fraction).to_u64())
+        w.field_u64("before_ch", before_direct.chapter)
+        w.field_u64("before_bits", std.f32.to_bits(before_direct.fraction).to_u64())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
 priv fn handle_line(line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, books.import.PdfParser, LoopbackClient } {
     let cur = std.json.Cursor.new(line)
     let op = try { cur.field("op")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing op") }
@@ -607,7 +665,7 @@ priv fn handle_line(line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys
     if op == "finish" {
         let dir = try { cur.field("dir")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing dir") }
         let id = try { cur.field("id")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing id") }
-        let html_path = try { cur.field("html_path")?.as_str()? } catch { std.json.Bad { .. } => "" }
+        let html_path: Option<str> = try { .Some(cur.field("html_path")?.as_str()?) } catch { std.json.Bad { .. } => .None }
         let port = try { cur.field("picture_port")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
         return handle_finish(dir, id, html_path, port)
     }
@@ -633,6 +691,9 @@ priv fn handle_line(line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys
         let dir = try { cur.field("dir")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing dir") }
         let id = try { cur.field("id")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing id") }
         return handle_open(dir, id)
+    }
+    if op == "moved_check" {
+        return handle_moved_check(cur)
     }
     err_json("unknown op: $op")
 }

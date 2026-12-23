@@ -53,6 +53,9 @@ pub struct Entry {
     pub inbox: bool = false
     /// Whether it came by email: the Worker keeps a newsletter at `/newsletters/<id>` (TOB-554).
     pub newsletter: bool = false
+    /// Where each chapter the book was added with is now, once a newer parse divided it into other
+    /// chapters. The server and other devices may still have it as it was.
+    pub moved: Vec<books.book.Moved> = []
 }
 
 /// How far through the whole book, in `0.0..=1.0`, counting chapters as equal.
@@ -62,6 +65,40 @@ pub fn Entry.progress(e: Entry) -> f32 {
     }
     let raw = (e.position.chapter.to_f32() + e.position.fraction) / e.chapters.to_f32()
     if raw < 0.0f32 { 0.0f32 } else if raw > 1.0f32 { 1.0f32 } else { raw }
+}
+
+/// The same share of the whole book, for two copies whose chapters can't be matched.
+priv fn scaled(position: books.book.Position, from: u64, to: u64) -> books.book.Position {
+    if from == 0 || to == 0 {
+        return position
+    }
+    let at = (position.chapter.to_f32() + position.fraction) / from.to_f32() * to.to_f32()
+    let ch_raw = if at > 0.0f32 { at.to_u64() } else { 0u64 }
+    let chapter = if ch_raw < to - 1 { ch_raw } else { to - 1 }
+    let frac = at - chapter.to_f32()
+    books.book.Position { chapter, fraction: if frac < 1.0f32 { frac } else { 1.0f32 } }
+}
+
+/// The place to give a copy of the book that has `chapters` of them.
+pub fn Entry.position_among(e: Entry, chapters: u64) -> books.book.Position {
+    if chapters == e.chapters {
+        e.position
+    } else if chapters == e.moved.len() {
+        e.position.before(e.moved.view_of())
+    } else {
+        scaled(e.position, e.chapters, chapters)
+    }
+}
+
+/// Where `position`, in a copy of the book that has `chapters` of them, is in this one.
+priv fn Entry.position_from(e: Entry, position: books.book.Position, chapters: u64) -> books.book.Position {
+    if chapters == e.chapters {
+        position
+    } else if chapters == e.moved.len() {
+        position.after(e.moved.view_of())
+    } else {
+        scaled(position, chapters, e.chapters)
+    }
 }
 
 /// A book taken out of the library, which can still come back.
@@ -81,12 +118,8 @@ pub struct Prepared {
     pub format: books.book.Format
     pub chapters: u64 = 0
     pub cover: Option<str> = .None
-    /// Each chapter's title, so a place can follow its chapter.
-    pub titles: Vec<Option<str>> = []
-    /// The chapter titles of the parse this one replaced, when it replaced one.
-    pub before: Option<Vec<Option<str>>> = .None
-    /// How long the text it replaced was beside this one, when an article got its notes back.
-    pub kept: f32 = 1.0f32
+    /// Where the chapters of the text this one replaced are now, when it replaced one.
+    pub moved: Option<Vec<books.book.Moved>> = .None
     pub site: Option<str> = .None
     pub words: u64 = 0
     pub excerpt: Option<str> = .None
@@ -205,6 +238,14 @@ priv fn write_entry_json(e: Entry, mut w: std.json.Writer) {
     write_opt_str_field(mut w, "icon", e.icon)
     w.field_bool("inbox", e.inbox)
     w.field_bool("newsletter", e.newsletter)
+    if !e.moved.is_empty() {
+        w.key("moved")
+        w.begin_array()
+        for m in e.moved {
+            books.book.write_moved_json(m, mut w)
+        }
+        w.end_array()
+    }
     w.end_object()
 }
 
@@ -247,6 +288,7 @@ priv fn read_entry_json(c: std.json.Cursor) -> Entry fails { std.json.Bad } {
     let icon: Option<str> = .None
     let inbox = false
     let newsletter = false
+    let moved: Vec<books.book.Moved> = []
     while cur.next_field()? is .Some(f) {
         if f.key_eq("id") {
             id = .Some(f.value.as_str()?)
@@ -284,6 +326,12 @@ priv fn read_entry_json(c: std.json.Cursor) -> Entry fails { std.json.Bad } {
             inbox = f.value.as_bool()?
         } else if f.key_eq("newsletter") {
             newsletter = f.value.as_bool()?
+        } else if f.key_eq("moved") {
+            let mcur = f.value
+            if !(mcur.kind()? is .Array) { fail books.book.json_bad(mcur.offset(), "moved") }
+            while mcur.next_elem()? is .Some(elem) {
+                moved.push(books.book.read_moved_json(elem)?)
+            }
         }
     }
     let .Some(id_s) = id else { fail books.book.json_bad(c.offset(), "id") }
@@ -309,6 +357,7 @@ priv fn read_entry_json(c: std.json.Cursor) -> Entry fails { std.json.Bad } {
         icon,
         inbox,
         newsletter,
+        moved,
     }
 }
 
@@ -495,21 +544,21 @@ pub fn Library.add_from_source(mut lib: Library, book: Prepared, progress: f32, 
             if book.newsletter {
                 entry.newsletter = true
             }
-            if book.before is .Some(old) {
+            if book.moved is .Some(moved) {
+                let finished = entry.progress() >= FINISHED
+                if entry.chapters != book.chapters {
+                    entry.moved = moved.clone()
+                }
                 entry.title = book.title.clone()
                 entry.author = book.author.clone()
                 entry.chapters = book.chapters
                 entry.words = book.words
                 entry.excerpt = book.excerpt.clone()
-                // It isn't a new place, so its time stays: another device may still have the old
-                // chapters, and keeps its own.
-                entry.position = entry.position.carried(old.view_of(), book.titles.view_of())
-                // Notes join the end, so the same words are now a smaller share of the text.
-                if entry.progress() < FINISHED {
-                    entry.position = books.book.Position {
-                        chapter: entry.position.chapter,
-                        fraction: entry.position.fraction * book.kept,
-                    }
+                // It isn't a new place, so its time stays and no other device moves.
+                entry.position = entry.position.after(moved.view_of())
+                if finished && entry.progress() < FINISHED {
+                    let last_ch = if book.chapters > 0 { book.chapters - 1 } else { 0u64 }
+                    entry.position = books.book.Position { chapter: last_ch, fraction: 1.0f32 }
                 }
             }
             let changed = entry != before
@@ -548,6 +597,7 @@ pub fn Library.add_from_source(mut lib: Library, book: Prepared, progress: f32, 
                 icon: book.icon.clone(),
                 inbox: book.inbox,
                 newsletter: book.newsletter,
+                moved: [],
             }
             let ret = entry.clone()
             vec_insert_entry(mut lib.entries, 0, move entry)
@@ -737,10 +787,10 @@ pub fn Library.record(mut lib: Library, move entry: Entry) needs { std.sys.Fs } 
 }
 
 /// Takes a place read on another device, if it was read there after here. Returns whether it did.
-pub fn Library.take_position(mut lib: Library, id: books.book.BookId, position: books.book.Position, at_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Library.take_position(mut lib: Library, id: books.book.BookId, position: books.book.Position, chapters: u64, at_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(idx) = find_entry_index(lib, id) else { return false }
     if at_ms <= lib.entries[idx].position_at { return false }
-    lib.entries[idx].position = position
+    lib.entries[idx].position = lib.entries[idx].position_from(position, chapters)
     lib.entries[idx].position_at = at_ms
     save_index(lib)?
     true
@@ -872,14 +922,6 @@ pub fn Library.set_highlights(lib: Library, id: books.book.BookId, all: [books.h
 
 // --- Free storage & prepare functions ---
 
-priv fn book_titles(book: books.book.Book) -> Vec<Option<str>> {
-    let out: Vec<Option<str>> = []
-    for c in book.chapters {
-        out.push(c.title.clone())
-    }
-    out
-}
-
 priv fn count_words(text: str) -> u64 {
     let n: u64 = 0
     let in_word = false
@@ -923,35 +965,6 @@ priv fn first_picture(markdown: str) -> Option<str> {
         pos = at + 2
     }
     .None
-}
-
-/// About how many of `markdown`'s characters show on the page, which its links' addresses don't.
-pub fn shown(markdown: str) -> u64 {
-    let total: u64 = 0
-    let pos: u64 = 0
-    let n = markdown.len()
-    let first = true
-    loop {
-        let next_link = markdown.find_from("](", pos) ?? n
-        let seg_start = if first {
-            pos
-        } else {
-            let close = markdown.find_from(")", pos) ?? break
-            close + 1
-        }
-        first = false
-        if seg_start <= next_link {
-            let seg = markdown[seg_start..next_link].clone()
-            for c in seg.chars() {
-                if c != 92u32 && c != 91u32 && c != 42u32 {
-                    total += 1
-                }
-            }
-        }
-        if next_link == n { break }
-        pos = next_link + 2
-    }
-    total
 }
 
 /// The host of a web address, without `www.`.
@@ -1021,9 +1034,7 @@ pub fn Prepared.of(book: books.book.Book) -> Prepared {
         format: book.format,
         chapters: book.chapters.len(),
         cover: .None,
-        titles: book_titles(book),
-        before: .None,
-        kept: 1.0f32,
+        moved: .None,
         site,
         words,
         excerpt,
@@ -1128,17 +1139,18 @@ pub fn load(dir: str, id: books.book.BookId) -> books.book.Book needs { std.sys.
 
 /// Loads a book to read it, first parsing it again from its original when an older parser stored
 /// it. The upgrade comes back for `Library.add` to record, which moves the place to follow its
-/// chapter. A book with no original kept loads as it is.
+/// words. A book with no readable original loads as it is.
 pub fn open(dir: str, id: books.book.BookId) -> (books.book.Book, Option<Prepared>) needs { std.sys.Fs, host.Hash, std.sys.Random, books.import.PdfParser } fails { std.sys.IoError } {
     let book = load(dir, id)?
     if book.is_current() || book.format == books.book.Format.Article {
         return (book, .None)
     }
     let orig = original_path(dir, id, book.format)
-    if !is_file(orig) {
-        return (book, .None)
+    let bytes = try {
+        std.sys.Fs.read(orig)?
+    } catch {
+        std.sys.IoError { .. } => return (book, .None)
     }
-    let bytes = std.sys.Fs.read(orig)?
     let upgraded: Option<books.book.Book> = try {
         .Some(parse_and_store(dir, orig, bytes.view_of())?)
     } catch {
@@ -1149,7 +1161,7 @@ pub fn open(dir: str, id: books.book.BookId) -> (books.book.Book, Option<Prepare
     match upgraded {
         .Some(new_book) => {
             let prep = Prepared.of(new_book)
-            prep.before = .Some(book_titles(book))
+            prep.moved = .Some(books.book.Moved.all(book, new_book))
             (new_book, .Some(prep))
         }
         .None => (book, .None)
@@ -1171,40 +1183,31 @@ pub fn prepare(dir: str, path: str) -> Prepared needs { std.sys.Fs, host.Hash, s
     } catch {
         std.sys.IoError { .. } => .None
     }
-    let (book, before) = match stored {
+    let (book, moved) = match stored {
         .Some(existing) if existing.is_current() => {
             try {
                 keep_original(dir, existing, bytes.view_of())?
             } catch {
                 std.sys.IoError { kind, path: p } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path: p }) }
             }
-            (existing, Option<Vec<Option<str>>>.None)
+            (existing, Option<Vec<books.book.Moved>>.None)
         }
         .Some(old) => {
-            let old_titles = book_titles(old)
             let new_book = parse_and_store(dir, path, bytes.view_of())?
-            (new_book, Option<Vec<Option<str>>>.Some(old_titles))
+            let m = books.book.Moved.all(old, new_book)
+            (new_book, Option<Vec<books.book.Moved>>.Some(m))
         }
         .None => {
             let new_book = parse_and_store(dir, path, bytes.view_of())?
-            (new_book, Option<Vec<Option<str>>>.None)
+            (new_book, Option<Vec<books.book.Moved>>.None)
         }
     }
     let prepared = Prepared.of(book)
-    prepared.before = before
+    prepared.moved = moved
     if book.format == books.book.Format.Epub {
         prepared.cover = store_cover(dir, id, bytes.view_of())
     }
     prepared
-}
-
-priv fn book_shown_len(book: books.book.Book) -> f32 {
-    let total: u64 = 0
-    for c in book.chapters {
-        total += shown(c.text)
-    }
-    let clamped: u64 = if total > 0 { total } else { 1 }
-    clamped.to_f32()
 }
 
 priv fn count_ws_words(text: str) -> u64 {
@@ -1359,9 +1362,7 @@ priv fn restored(
     let prepared = match upgrade {
         .Some(up) => {
             let p = Prepared.of(up)
-            p.before = .Some(book_titles(book))
-            let ratio = book_shown_len(book) / book_shown_len(up)
-            p.kept = if ratio < 1.0f32 { ratio } else { 1.0f32 }
+            p.moved = .Some(books.book.Moved.all(book, up))
             p
         }
         .None => Prepared.of(book)
