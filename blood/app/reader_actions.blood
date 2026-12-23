@@ -92,7 +92,9 @@ priv fn reader_build_edit_menu(root:native.Obj,view:native.Obj,r_in:native.Range
         native.Apple.associate(a,native.Apple.sel(c"readerTicket"),node(db,"reader.ticket"),1)
         native.Apple.associate(a,native.Apple.sel(c"readerChoice"),native.number(i.to_f64()),1)
         native.Apple.associate(a,native.Apple.sel(c"readerRange"),boxed,1)
-        native.set(menu,c"addObject:",reader_ui_action([title.clone(),"Explain","Ask"][i],a))
+        let action=reader_ui_action([title.clone(),"Explain","Ask"][i],a)
+        native.set(action,c"setImage:",native.send(native.Apple.cls(c"UIImage"),c"systemImageNamed:",native.string(["highlighter","lightbulb","text.bubble"][i].clone())))
+        native.set(menu,c"addObject:",action)
     }
     native.set(menu,c"addObjectsFromArray:",actions)
     native.send(native.Apple.cls(c"UIMenu"),c"menuWithChildren:",menu)
@@ -152,7 +154,12 @@ pub fn reader_select(move a:native.Obj) {
         }
         if native.Apple.associated(a,native.Apple.sel(c"readerTicket"))!=node(db,"reader.ticket") { return }
         let link=native.Apple.associated(a,native.Apple.sel(c"readerLink"))
-        if link!=native.nil() { reader_follow_url(root,native.text(link)); return }
+        if link!=native.nil() {
+            let words=native.Apple.associated(a,native.Apple.sel(c"readerWords"))
+            if words!=native.nil() { native.put(db,"reader.linkLabel",words) }
+            reader_follow_url(root,native.text(link))
+            return
+        }
         let r=native.text_range(native.Apple.associated(a,native.Apple.sel(c"readerRange")),c"rangeValue")
         let i=native.get(native.Apple.associated(a,native.Apple.sel(c"readerChoice")),c"integerValue").bits()
         let view=node(db,"reader")
@@ -231,6 +238,11 @@ pub fn reader_item(move root:native.Obj,move cmd:native.Obj,move view:native.Obj
         native.Apple.associate(action,native.Apple.sel(c"readerRoot"),root,1)
         native.Apple.associate(action,native.Apple.sel(c"readerTicket"),node(store(root),"reader.ticket"),1)
         native.Apple.associate(action,native.Apple.sel(c"readerLink"),url,1)
+        if view==node(store(root),"reader") {
+            let at=native.text_range(item,c"range")
+            let words=native.msg_two(native.get(native.get(view,c"textStorage"),c"string"),native.Apple.sel(c"substringWithRange:"),native.num(at.location),native.num(at.length))
+            native.Apple.associate(action,native.Apple.sel(c"readerWords"),words,1)
+        }
         reader_ui_action(native.text(native.get(standard,c"title")),action)
     }
 }
@@ -269,28 +281,28 @@ pub fn reader_tap(root:native.Obj,sender:native.Obj) needs { native.Apple,Librar
 pub fn reader_follow_url(root:native.Obj,url:str) needs { native.Apple,Library } {
     let db=store(root)
     if url.starts_with("inkling-chapter:") {
-        reader_chapter(root,std.num.parse_u64(url[16..url.len()]) ?? return)
+        reader_chapter(root,std.num.parse_u64(url[16..url.len()]) ?? return,.Glide)
     } else if url.starts_with("inkling-location:") {
-        reader_jump(root,std.num.parse_u64(url[17..url.len()]) ?? return,0.0,true)
+        reader_jump(root,std.num.parse_u64(url[17..url.len()]) ?? return,0.0,.Dip)
     } else if url=="inkling-done:" || url=="inkling-finish:" {
         if Library.reader_change(db,if url=="inkling-done:" { 212 } else { 213 }) { go(root,0.0) }
     } else if url.starts_with("inkling-note:") || sources.SharedArticle.parse(url) is .Some(_) {
         reader_reference(root,url,.Push)
     }
 }
-pub fn reader_chapter(root:native.Obj,i:u64) needs { native.Apple,Library } {
+pub fn reader_chapter(root:native.Obj,i:u64,motion:ReaderMotion) needs { native.Apple,Library } {
     let m=node(store(root),"reader.model")
-    if i<value(m,"reader.count").to_u64() { reader_jump(root,value(m,"reader.start$i").to_u64(),0.0,true) }
+    if i<value(m,"reader.count").to_u64() { reader_jump(root,value(m,"reader.start$i").to_u64(),0.0,motion) }
 }
 pub fn reader_pick(root:native.Obj,sender:native.Obj) needs { native.Apple,Library } {
     let db=store(root)
     let i=native.get(sender,c"tag").bits()
     let panel=value(db,"reader.panel")
     save(db,"reader.panel",0.0)
-    if panel==200.0 { reader_chapter(root,i) }
+    if panel==200.0 { reader_chapter(root,i,.Dip) }
     else if panel==204.0 {
         let m=node(db,"reader.model")
-        if value(m,"reader.length$i")>0.0 { reader_jump(root,value(m,"reader.mark$i").to_u64(),0.0,true) }
+        if value(m,"reader.length$i")>0.0 { reader_jump(root,value(m,"reader.mark$i").to_u64(),0.0,.Dip) }
     }
     refresh(root,false)
 }
@@ -338,12 +350,12 @@ pub fn reader_action(root:native.Obj,tag:u64) needs { native.Apple,Library } {
     save(db,"reader.panel",0.0)
     if tag==200 || tag==204 || tag==21 || tag==25 {
         save(db,"reader.panel",if tag==25 { 204.0 } else { tag.to_f64() })
-    } else if tag==201 && i>0 { reader_chapter(root,i-1) }
-    else if tag==202 { reader_chapter(root,i+1) }
+    } else if tag==201 && i>0 { reader_chapter(root,i-1,.Arrive) }
+    else if tag==202 { reader_chapter(root,i+1,.Arrive) }
     else if tag>=210 && tag<=240 {
         if tag>=220 && tag<=228 && !reader_pinned(db) { reader_capture(root,tag) }
         if !Library.reader_change(db,tag) { issue(db,"Couldn’t save the change.") }
-        if tag==211 && value(item,"fraction")==0.0 { reader_jump(root,0,0.0,true) }
+        if tag==211 && value(item,"fraction")==0.0 { reader_jump(root,0,0.0,.Arrive) }
         if tag>=220 { if !reader_pinned(db) { save(db,"reader.panel",21.0) } }
         else { save(db,"reader.panel",204.0) }
     }
@@ -394,7 +406,7 @@ pub fn reader_event(move root:native.Obj,move cmd:native.Obj,move sender:native.
         else if cmd==native.Apple.sel(c"readerStop:") { reader_voice_stop(store(root)); refresh(root,false) }
         else if cmd==native.Apple.sel(c"readerTouched:") { save(store(root),"reader.follow",0.0) }
         else if cmd==native.Apple.sel(c"readerPick:") { reader_pick(root,sender) }
-        else if cmd==native.Apple.sel(c"readerSlice:") { reader_slice(root); reader_warm_selection(store(root)) }
+        else if cmd==native.Apple.sel(c"readerSlice:") { reader_slice(root) }
         else if cmd==native.Apple.sel(c"readerScroll:") { reader_scrolled(root) }
         else if cmd==native.Apple.sel(c"readerPan:") { reader_pan(root,sender) }
         else if cmd==native.Apple.sel(c"readerTap:") { reader_tap(root,sender) }
@@ -402,27 +414,6 @@ pub fn reader_event(move root:native.Obj,move cmd:native.Obj,move sender:native.
         else if cmd==native.Apple.sel(c"readerResumeSweep:") && sender==node(store(root),"reader.sweep") { native.set(sender,c"setPaused:",native.nil()) }
         else if cmd==native.Apple.sel(c"readerSweep:") { reader_sweep(store(root)) }
         else if cmd==native.Apple.sel(c"readerWash:") { reader_wash(store(root),sender) }
-    }
-}
-
-/// Pre-warm UIKit's text-selection / input-system first-responder setup once the reading
-/// page is frontmost and laid out. Otherwise on iOS 26 the first long press on a cold
-/// process can stall >1.2s inside UITextView's lazy text-interaction startup, turning a
-/// press-and-hold into a tap before UIVariableDelayLoupeGesture's timer can fire.
-pub fn reader_warm_selection(db:native.Obj) needs { native.Apple } {
-    if !native.phone() { return }
-    let m=node(db,"reader.model")
-    if value(db,"page")!=1.0 || value(db,"target")!=1.0 || value(db,"tab")==2.0 ||
-        value(db,"reader.panel")!=0.0 || value(db,"asking")!=0.0 || value(db,"adding")!=0.0 ||
-        m==native.nil() || node(m,"reader.goal")!=native.nil() { return }
-    let view=node(db,"reader")
-    if view==native.nil() || native.get(view,c"window")==native.nil() || native.get(view,c"isFirstResponder").bits()!=0 { return }
-    native.set(view,c"setAutocorrectionType:",native.num(1))
-    native.set(view,c"setSpellCheckingType:",native.num(1))
-    let y=bounds(view).y
-    let _=native.get(view,c"becomeFirstResponder")
-    if std.f64.abs(bounds(view).y-y)>0.5 {
-        native.Apple.size(view,native.Apple.sel(c"setContentOffset:"),native.Size { w:0.0,h:y })
     }
 }
 
@@ -514,7 +505,7 @@ pub fn reader_destination(root:native.Obj,m:native.Obj) -> bool needs { native.A
     let total=std.num.max(local,value(m,"reader.total").to_u64())
     for i in 0u64..total {
         if target==native.text(node(m,"reader.identity$i")) && value(m,"reader.length$i")>0.0 {
-            reader_jump(root,value(m,"reader.mark$i").to_u64(),0.0,true)
+            reader_jump(root,value(m,"reader.mark$i").to_u64(),0.0,.Arrive)
             return true
         }
     }
