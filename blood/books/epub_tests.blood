@@ -256,3 +256,27 @@ test "decodes full WHATWG HTML5 named and numeric entities and encodings" {
         assert p.chapters[0].text == "Café\n"
     }
 }
+
+test "files the contents list leaves out carry on the chapter before" {
+    provide { std.sys.Random.Fixed } {
+        let png: Vec<u8> = [0x89u8, 'P', 'N', 'G', 13u8, 10u8]
+        let a = zip.Archive.new()
+        a.put("META-INF/container.xml", std.bytes.of_str(r#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#).view_of(), zip.Method.Stored)?
+        a.put("c.opf", std.bytes.of_str(r#"<package><manifest><item id="nav" href="nav.html" properties="nav"/><item id="a" href="a.html"/><item id="b" href="b.html"/><item id="c" href="c.html"/><item id="d" href="d.html"/><item id="e" href="e.html"/></manifest><spine><itemref idref="a"/><itemref idref="b"/><itemref idref="c"/><itemref idref="d"/><itemref idref="e"/></spine></package>"#).view_of(), zip.Method.Stored)?
+        a.put("nav.html", std.bytes.of_str(r#"<html><body><nav epub:type="toc"><ol><li><a href="a.html">Act One</a></li><li><a href="e.html">Act Two</a></li></ol></nav></body></html>"#).view_of(), zip.Method.Stored)?
+        a.put("a.html", std.bytes.of_str("<html><body><h1>Act One</h1><p>Before the rule.</p><hr/></body></html>").view_of(), zip.Method.Stored)?
+        a.put("b.html", std.bytes.of_str(r##"<html><body><p>After the rule.</p><p>See <a href="d.html">the interval</a>.</p><hr/></body></html>"##).view_of(), zip.Method.Stored)?
+        a.put("c.html", std.bytes.of_str(r#"<html><body><img src="p.png" alt="The stage"/></body></html>"#).view_of(), zip.Method.Stored)?
+        a.put("d.html", std.bytes.of_str("<html><body><h1>The interval</h1></body></html>").view_of(), zip.Method.Stored)?
+        a.put("e.html", std.bytes.of_str("<html><body><h1>Act Two</h1><p>The end.</p></body></html>").view_of(), zip.Method.Stored)?
+        a.put("p.png", png.view_of(), zip.Method.Stored)?
+        let epub = a.to_bytes()
+        let p = books.epub.parse(epub.view_of(), "")?
+        let text = p.chapters[0].text
+        let interval = text.find("## The interval")?
+        assert text == "# Act One\n\nBefore the rule.\n\n* * *\n\nAfter the rule.\n\nSee [the interval](#0:$interval).\n\n* * *\n\n![The stage](1.png)\n\n## The interval\n"
+        assert p.chapters.len() == 2
+        assert p.chapters[0].title == .Some("Act One")
+        assert p.chapters[1].title == .Some("Act Two")
+    }
+}

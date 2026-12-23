@@ -5,7 +5,7 @@ namespace books.book
 /// Which parser wrote a stored book. A book written by an older one is parsed again from its
 /// original file, kept in `originals/`, when there is one. Bump it when a parse would come out
 /// meaningfully different.
-pub const PARSER: u32 = 1u32
+pub const PARSER: u32 = 2u32
 
 /// A book's identity: a hex digest of the imported file's bytes, so importing the same file
 /// twice finds the existing book.
@@ -76,6 +76,13 @@ pub struct Book {
     pub chapters: Vec<Chapter>
     /// Where an article came from. `None` for a book, and left out of the stored file then.
     pub source: Option<Source> = .None
+}
+
+/// Whether `PARSER` would read the book as it is stored. Only EPUBs read differently since 1,
+/// so a PDF from then isn't parsed again.
+pub fn Book.is_current(b: Book) -> bool {
+    let needed = if b.format == Format.Epub { PARSER } else { 1u32 }
+    b.parser >= needed
 }
 
 /// One chapter. A place in it is a byte offset into `text`, on a char boundary.
@@ -360,20 +367,11 @@ pub fn Chapter.label(c: Chapter, index: u64) -> str {
     title
 }
 
-/// The same place in a book whose chapters are now `new`, after they were `old`: the chapter
-/// with the same title, counting repeats in order, else the same index.
-pub fn Position.carried(p: Position, old: [Option<str>], new: [Option<str>]) -> Position {
-    let max_ch: u64 = if new.len > 0 { new.len - 1 } else { 0 }
-    let clamped = if p.chapter < max_ch { p.chapter } else { max_ch }
-    if p.chapter >= old.len {
-        return Position { chapter: clamped, fraction: p.fraction }
-    }
-    let .Some(title) = old[p.chapter] else {
-        return Position { chapter: clamped, fraction: p.fraction }
-    }
+priv fn find_carried_chapter(at: u64, old: [Option<str>], new: [Option<str>]) -> Option<u64> {
+    let .Some(title) = old[at] else { return .None }
     let nth: u64 = 0
     let i: u64 = 0
-    while i < p.chapter {
+    while i < at {
         if old[i] is .Some(t) {
             if t == title { nth += 1 }
         }
@@ -385,14 +383,52 @@ pub fn Position.carried(p: Position, old: [Option<str>], new: [Option<str>]) -> 
         if new[j] is .Some(t) {
             if t == title {
                 if seen == nth {
-                    return Position { chapter: j, fraction: p.fraction }
+                    return .Some(j)
                 }
                 seen += 1
             }
         }
         j += 1
     }
-    Position { chapter: clamped, fraction: p.fraction }
+    .None
+}
+
+priv fn is_folded_chapter(at: u64, old: [Option<str>], new: [Option<str>]) -> bool {
+    (old[at] is .Some(_)) && (find_carried_chapter(at, old, new) is .None)
+}
+
+/// The same place in a book whose chapters are now `new`, after they were `old`: the chapter
+/// with the same title, counting repeats in order, else the same index. A titled chapter that is
+/// gone was folded into the one before it, so the place goes on into that one.
+pub fn Position.carried(p: Position, old: [Option<str>], new: [Option<str>]) -> Position {
+    let max_ch: u64 = if new.len > 0 { new.len - 1 } else { 0 }
+    let clamped = if p.chapter < max_ch { p.chapter } else { max_ch }
+    if p.chapter >= old.len {
+        return Position { chapter: clamped, fraction: p.fraction }
+    }
+    let kept: Option<u64> = .None
+    let k = p.chapter + 1
+    while k > 0 {
+        k -= 1
+        if !is_folded_chapter(k, old, new) {
+            kept = .Some(k)
+            break
+        }
+    }
+    let .Some(from) = kept else {
+        return Position { chapter: clamped, fraction: p.fraction }
+    }
+    let .Some(chapter) = find_carried_chapter(from, old, new) else {
+        return Position { chapter: clamped, fraction: p.fraction }
+    }
+    // The chapter now holds this many of the old ones, counted as equal.
+    let holds: u64 = 1
+    let m = from + 1
+    while m < old.len && is_folded_chapter(m, old, new) {
+        holds += 1
+        m += 1
+    }
+    Position { chapter, fraction: ((p.chapter - from).to_f32() + p.fraction) / holds.to_f32() }
 }
 
 // --- Serde-compatible JSON encoding and decoding ---
