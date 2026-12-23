@@ -54,7 +54,7 @@ Security. Never use Blood's `pkg/tls`, `pkg/http` client or `std.crypto` for the
   text without an error is the worst failure this app can have.
 - Edit only your package, `blood/compare/<lane>/`, and one line in `workspace.blood` if you add a
   package. Never edit files outside `blood/`.
-- Commit on your worktree's branch as you go. Never push, open a PR, deploy, run `wrangler` against
+- Commit on your worktree's branch as you go. Never push (`ci/mac-run.sh` pushes its own work branch), open a PR, deploy, run `wrangler` against
   the real account, run `apple/testflight.sh`, `apple/ota.sh` or `apple/install.sh`, or touch `main`.
 - Never read or write the real Keychain, `~/Library` data of Inkling, or call a paid API. Tests use
   fakes and temp folders. Never take focus, move the pointer or open `Simulator.app` on this Mac.
@@ -79,7 +79,11 @@ Security. Never use Blood's `pkg/tls`, `pkg/http` client or `std.crypto` for the
 - Linux builds the same three bundles, unsigned: `build.sh` sources `linux.sh`, which uses the Darwin
   SDK from omarchy-apple-dev, `llvm-libtool-darwin` and `bwrap`. If `swift sdk list` shows nothing, an
   empty `~/.swiftpm` is hiding `~/.config/swiftpm`. Run `blood pkg fetch` once in a new checkout.
-  Tests that call Apple frameworks (`native`, `pdftext`), and running the app, still need a Mac.
+  Tests that call Apple frameworks (`native`, `pdftext`), and running the app, need macOS: commit, then
+  `blood/ci/mac-run.sh LANE 'COMMAND'` runs the command on a GitHub-hosted Mac and brings back its log
+  and what it left in `$OUT`. Toby's own Mac is off. Everything sent there is public.
+- On Linux `blood test host` fails to link (`__blood_heap_allocs: TLS definition`), a Blood bug.
+  The Rust toolchain is in `~/.cargo/bin`, and `wasm-ld` in the 1.99.1 toolchain's `gcc-ld` folder.
 - WebAssembly needs `BLOOD_WASM_LD` set to
   `~/.rustup/toolchains/1.99.1-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/wasm-ld`,
   target `wasm32-unknown-unknown`, `--emit cdylib`.
