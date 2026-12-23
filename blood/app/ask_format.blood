@@ -5,6 +5,12 @@ namespace app
 pub fn ask_fade(db: native.Obj, l: Layout, p: native.Palette, top: f64) needs { native.Apple } {
     let parent = node(db,"detail")
     let r = bounds(parent)
+    let ground = if value(db,"tab") == 2.0 { writer_palette(db).ground } else { p.ground }
+    let opaque = native.color(ground)
+    let clear = native.Apple.scalar(opaque,native.Apple.sel(c"colorWithAlphaComponent:"),0.0)
+    let fade = if native.phone() { 38.0 } else { 62.0 }
+    let y = std.f64.max(0.0,top-l.top-fade)
+    if !native.phone() { mac_fade(db,parent,opaque,y); return }
     let layer = node(db,"ask.fade")
     let transaction = native.Apple.cls(c"CATransaction")
     let _ = native.get(transaction,c"begin")
@@ -18,21 +24,15 @@ pub fn ask_fade(db: native.Obj, l: Layout, p: native.Palette, top: f64) needs { 
     let editing = writing_immersed(db) && value(db,"asking") == 0.0
     hidden(layer,editing || (native.phone() && value(db,"review.active") > 0.0))
     if editing { return }
-    let ground = if value(db,"tab") == 2.0 { writer_palette(db).ground } else { p.ground }
-    let opaque = native.color(ground)
-    let clear = native.Apple.scalar(opaque,native.Apple.sel(c"colorWithAlphaComponent:"),0.0)
-    let fade = if native.phone() { 38.0 } else { 62.0 }
-    let y = std.f64.max(0.0,top-l.top-fade)
     let colors = native.make(c"NSMutableArray")
     let stops = native.make(c"NSMutableArray")
     for v in [clear,opaque,opaque] { native.set(colors,c"addObject:",native.get(v,c"CGColor")) }
     for v in [0.0f64,std.f64.min(1.0,fade/std.f64.max(1.0,r.h-y)),1.0] { native.set(stops,c"addObject:",native.number(v)) }
     native.set(layer,c"setColors:",colors)
     native.set(layer,c"setLocations:",stops)
-    let flipped = native.phone() || native.get(native.get(parent,c"layer"),c"isGeometryFlipped").bits() != 0
-    native.Apple.size(layer,native.Apple.sel(c"setStartPoint:"),native.Size { w: 0.5,h: if flipped { 0.0 } else { 1.0 } })
-    native.Apple.size(layer,native.Apple.sel(c"setEndPoint:"),native.Size { w: 0.5,h: if flipped { 1.0 } else { 0.0 } })
-    let _ = native.Apple.rect(layer,native.Apple.sel(c"setFrame:"),native.frame(0.0,if flipped { y } else { 0.0 },r.w,std.f64.max(0.0,r.h-y)))
+    native.Apple.size(layer,native.Apple.sel(c"setStartPoint:"),native.Size { w: 0.5,h: 0.0 })
+    native.Apple.size(layer,native.Apple.sel(c"setEndPoint:"),native.Size { w: 0.5,h: 1.0 })
+    let _ = native.Apple.rect(layer,native.Apple.sel(c"setFrame:"),native.frame(0.0,y,r.w,std.f64.max(0.0,r.h-y)))
 }
 
 pub fn ask_answer(view: native.Obj, words: str, size: f64, ink: u64) needs { native.Apple } {
@@ -68,4 +68,47 @@ pub fn ask_height(field: native.Obj, width: f64, blank: bool) -> f64 needs { nat
         native.Apple.cell_size(native.get(field,c"cell"),native.Apple.sel(c"cellSizeForBounds:"),native.frame(0.0,0.0,width-60.0,1000.0))
     }
     std.f64.min(128.0,std.f64.max(44.0,fit.h+4.0))
+}
+
+/// AppKit's cacheDisplay traverses views and can omit a loose compositing
+/// sublayer. This noninteractive view works both live and in print/snapshots.
+@c_fn("ink_fade_hit")
+pub fn fade_hit(move view: native.Obj, move cmd: native.Obj, move point: native.Size) -> native.Obj { native.nil() }
+
+@c_fn("ink_draw_fade")
+pub fn draw_fade(move view: native.Obj, move cmd: native.Obj, move rect: native.Rect) {
+    provide { native.Apple } {
+        let r = bounds(view)
+        let paper = native.Apple.associated(view,native.Apple.sel(c"fadePaper"))
+        let gradient = native.Apple.associated(view,native.Apple.sel(c"fadeGradient"))
+        let h = std.f64.min(62.0,r.h)
+        let _ = native.get(paper,c"setFill")
+        let _ = native.Apple.rect(native.Apple.cls(c"NSBezierPath"),native.Apple.sel(c"fillRect:"),native.frame(0.0,0.0,r.w,r.h-h))
+        native.Apple.gradient(gradient,native.Apple.sel(c"drawInRect:angle:"),native.frame(0.0,r.h-h,r.w,h),90.0)
+    }
+}
+
+priv fn mac_fade(db: native.Obj, parent: native.Obj, paper: native.Obj, y: f64) needs { native.Apple } {
+    let view = node(db,"ask.fade")
+    if view == native.nil() {
+        let cls = native.Apple.cls(c"InklingFade")
+        if cls == native.nil() {
+            cls = native.Apple.create(native.Apple.cls(c"NSView"),c"InklingFade",0)
+            if !native.method(cls,c"drawRect:",native.Apple.draw_fade(),c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}") ||
+                !native.method(cls,c"hitTest:",native.Apple.fade_hit(),c"@@:{CGPoint=dd}") {
+                native.Apple.discard(cls)
+                return
+            }
+            native.Apple.register(cls)
+        }
+        view = native.Apple.auto(native.get(cls,c"new"))
+        native.put(db,"ask.fade",view)
+        native.add(parent,view)
+    }
+    let clear = native.Apple.scalar(paper,native.Apple.sel(c"colorWithAlphaComponent:"),0.0)
+    let gradient = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSGradient"),c"alloc"),native.Apple.sel(c"initWithStartingColor:endingColor:"),paper,clear))
+    native.Apple.associate(view,native.Apple.sel(c"fadeGradient"),gradient,1)
+    native.Apple.associate(view,native.Apple.sel(c"fadePaper"),paper,1)
+    place(view,0.0,y,bounds(parent).w,bounds(parent).h-y)
+    native.set(view,c"setNeedsDisplay:",native.num(1))
 }
