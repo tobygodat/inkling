@@ -344,7 +344,8 @@ export default {
   },
   async fetch(req,env,ctx) {
     try { return await dispatch("request",env,req,ctx) }
-    catch(e) { console.error(e instanceof Error ? e.name : "Error"); return dispatch("error",env,null,null,{failedPath:new URL(req.url).pathname}) }
+    // A JSON parse error quotes the text it stopped at, which can be a reply from Google.
+    catch(e) { console.error(e instanceof SyntaxError ? e.name : e); return dispatch("error",env,null,null,{failedPath:new URL(req.url).pathname}) }
   }
 }
 export const pushHighlightsToReadwise=(env,token)=>dispatch("push",env,null,null,{token})
