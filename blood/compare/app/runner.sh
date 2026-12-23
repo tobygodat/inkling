@@ -20,6 +20,11 @@ id=$(xcrun simctl create "Inkling-${GITHUB_RUN_ID}" com.apple.CoreSimulator.SimD
 trap 'xcrun simctl delete "$id"' EXIT
 export INKLING_PROOF_DEVICE="$id"
 timeout 120 xcrun simctl boot "$id"
+if [[ $# -gt 0 ]]; then
+  cd blood
+  app/snap.sh iphone "$@"
+  exit
+fi
 status=0
 INKLING_SNAP_OUT="$RUNNER_TEMP/swift" timeout 420 apple/snap.sh mac 'everyScreenInLightAndDark()' || status=$?
 mkdir -p "$OUT/swift"
