@@ -30,7 +30,17 @@ pub service Settings {
     fn save_look(db: native.Obj, paper: bool) -> bool;
 }
 pub layer Shelf: Library needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, host.Secrets, Documents, host.Hash, pdftext.CG } {
-    fn writer(db: native.Obj, operation: WriterIO) -> bool { writer_store(db,operation) }
+    fn writer(db: native.Obj, operation: WriterIO) -> bool {
+        // Hold the same lock as apply_delivery from the base comparison through
+        // the atomic rename. A server change cannot slip between those steps.
+        let changes = operation is .Save || operation is .Create || operation is .Delete || operation is .Restore
+        if !changes { return writer_store(db,operation) }
+        lock_index()
+        defer unlock_index()
+        let ok = writer_store(db,operation)
+        if ok { sync_soon(db) }
+        ok
+    }
     fn start(db: native.Obj, env: native.Obj) {
         let dir = native.text(node(env,"INKLING_DATA_DIR"))
         if !native.snapshots() && !core.store.headless() && node(env,"INKLING_DATA_DIR") == native.nil() {
@@ -95,6 +105,8 @@ pub layer Drafts: Documents needs { native.Apple, std.sys.Fs } {
     fn write(db: native.Obj, id: str, draft: str) fails { std.sys.IoError } {
         let dir = directory(db)
         if dir.is_empty() { fail std.sys.IoError { kind: .Invalid, path: dir } }
+        lock_index()
+        defer unlock_index()
         core.documents.Documents.new(dir).write(id,draft)?
         sync_soon(db)
         native.set(db,c"removeObjectForKey:",native.string("loaded"))

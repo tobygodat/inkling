@@ -99,35 +99,24 @@ pub fn account_worker(move job: native.Obj) {
     }
 }
 
-/// The writer can publish a stable ID and any drafts with unsaved text,
-/// outstanding questions or active review. The shell falls back to holding
-/// the entire open draft until a writer supplies that finer-grained state.
-pub fn writer_sync_state(db: native.Obj,open: Option<str>,held: [str]) needs { native.Apple } {
-    let list = native.make(c"NSMutableArray")
-    for id in held { native.set(list,c"addObject:",native.string(id)) }
-    native.put(db,"account.held",list)
-    native.put(db,"account.open",native.string(open ?? ""))
-}
-
 priv fn apply_delivery(db: native.Obj, mut d: Delivery) needs { native.Apple, host.Hash, host.Secrets, std.sys.Fs, std.sys.Clock } fails { sync.ClientError } {
     lock_index()
     defer unlock_index()
     let lib = open_library("${directory(db)}/library") ?? fail sync.ClientError.Io { message: "Couldn’t open the library." }
-    // Read the active document AFTER fetch, in the same turn as apply. A review or a
-    // keystroke may have begun since the request left. Hold the open draft conservatively.
-    let open: Option<str> = .None
-    let held: Vec<str> = []
+    // Inspect TextKit only on the main queue, after the fetch. A keystroke,
+    // marked text, review or question may have started while it was away.
+    let id = native.text(node(db,"writer.id"))
     let writing = value(db,"tab") == 2.0
-    if node(db,"account.held") != native.nil() {
-        let id = native.text(node(db,"account.open"))
-        if !id.is_empty() { open = .Some(id) }
-        let list = node(db,"account.held")
-        for i in 0u64..native.get(list,c"count").bits() { held.push(native.text(native.send(list,c"objectAtIndex:",native.num(i)))) }
-    } else if (writing && value(db,"page") > 0.0) || (!writing && value(db,"page2") > 0.0) {
-        let id = native.text(node(entry(db,2,value(db,if writing { "selection" } else { "selection2" }).to_u64()),"id"))
-        if !id.is_empty() { open = .Some(id.clone()); held.push(id) }
+    let draft = SyncDraft {
+        id: id.clone(),
+        open: value(db,if writing { "page" } else { "page2" }) > 0.0,
+        dirty: value(db,"writer.dirty") > 0.0,
+        marked: composing(node(db,"writer.editor")),
+        reviewing: value(db,"review.active") > 0.0,
+        asking: node(db,"ask.token") != native.nil(),
     }
-    let report = d.client.apply(mut d.pending,mut lib,open,held)?
+    let report = apply_with_writer(mut d.client,mut d.pending,mut lib,draft)?
+    if report.touched_docs.contains(id) { save(db,"writer.reload",1.0) }
     let changed = native.make(c"NSMutableArray")
     for id in report.touched_docs { native.set(changed,c"addObject:",native.string(id)) }
     native.put(db,"account.touched",changed)
@@ -279,4 +268,22 @@ pub fn finish_pull(root: native.Obj) needs { native.Apple,Events } {
     }
     save(db,"account.pulling",0.0)
     let _ = native.get(node(db,"account.refresh"),c"endRefreshing")
+}
+
+pub struct SyncDraft {
+    id: str
+    open: bool
+    dirty: bool = false
+    marked: bool = false
+    reviewing: bool = false
+    asking: bool = false
+}
+
+pub fn apply_with_writer(mut client: sync.SyncClient,mut pending: sync.PendingSync,mut lib: books.library.Library,draft: SyncDraft) -> sync.SyncReport needs { host.Hash, host.Secrets, std.sys.Fs, std.sys.Clock } fails { sync.ClientError } {
+    let open: Option<str> = if draft.open && !draft.id.is_empty() { .Some(draft.id.clone()) } else { .None }
+    let held: Vec<str> = []
+    if !draft.id.is_empty() && (draft.dirty || draft.marked || draft.reviewing || draft.asking) {
+        held.push(draft.id.clone())
+    }
+    client.apply(mut pending,mut lib,open,held)?
 }
