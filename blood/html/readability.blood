@@ -98,12 +98,21 @@ pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails {
     for attempt in 0..4 {
         let doc = original.clone()
         strip(mut doc,body,title,attempt == 0)?
-        join_candidates(mut doc,body,attempt < 2)?
+        let fallback = join_candidates(mut doc,body,attempt < 2)?
+        if fallback {
+            // Readability reparents body children into a synthetic div.
+            doc.nodes[body].tag = "div"
+            doc.nodes[body].attrs.clear()
+        }
         prepare(mut doc,body,attempt < 2,attempt < 3)?
+        if fallback {
+            if attempt < 3 && discard_block(doc,body,attempt < 2) { continue }
+            doc.nodes[body].tag = "body"
+        }
         trim_paragraphs(mut doc,body)
         tables(mut doc,body)?
         let size = length(doc,body)
-        if attempt == 0 || size > longest {
+        if winner.nodes.is_empty() || size > longest {
             longest = size
             winner = move doc
         }
@@ -161,7 +170,11 @@ fn collapse_nested(mut d: Dom, root: u64) fails { Limit } {
         k -= 1
         let i = nodes[k]
         if !one(d.nodes[i].tag,"div section") { continue }
-        let only = only_element(d,i)
+        let only = if element_count(d,i) == 1 {
+            let j = d.nodes[i].first
+            while j != 0 && d.nodes[j].tag.starts_with("#") { j = d.nodes[j].next }
+            j
+        } else { 0 }
         if element_count(d,i) == 0 && length(d,i) == 0 { detach(mut d,i); continue }
         let p = d.nodes[i].parent
         if p == 0 { continue }
@@ -232,9 +245,16 @@ fn replace_breaks(mut d: Dom) fails { Limit } {
 }
 fn inline_content(d: Dom, i: u64) -> bool {
     if !one(d.nodes[i].tag,"a del ins") { return phrasing(d.nodes[i]) }
-    if d.nodes[i].first == 0 { return false }
-    for j in descendants(d,i) {
-        if !phrasing(d.nodes[j]) && !one(d.nodes[j].tag,"del ins") { return false }
+    let todo: Vec<u64> = [i]
+    while !todo.is_empty() {
+        let next = todo.pop() ?? 0
+        let j = d.nodes[next].first
+        if j == 0 { return false }
+        while j != 0 {
+            if one(d.nodes[j].tag,"a del ins") { todo.push(j) }
+            else if !phrasing(d.nodes[j]) { return false }
+            j = d.nodes[j].next
+        }
     }
     true
 }
@@ -244,7 +264,10 @@ fn trim_paragraphs(mut d: Dom, root: u64) {
         if d.nodes[i].tag == "p" && length(d,i) == 0 {
             let media = for k in descendants(d,i) { if one(d.nodes[k].tag,"img object embed iframe") { break true } } else { false }
             if !media { detach(mut d,i) }
-        } else if d.nodes[i].tag == "br" {
+        }
+    }
+    for i in descendants(d,root) {
+        if d.nodes[i].tag == "br" {
             let j = d.nodes[i].next
             while j != 0 && d.nodes[j].tag.starts_with("#") { j = d.nodes[j].next }
             if d.nodes[j].tag == "p" { detach(mut d,i) }
