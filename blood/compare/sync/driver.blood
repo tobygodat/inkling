@@ -1,6 +1,6 @@
 /// Differential comparison and local-Worker test driver for `blood/sync`.
 /// Reads newline-delimited JSON commands from stdin and writes JSON responses to stdout.
-namespace sync
+namespace compare_sync
 
 // ---------------------------------------------------------------------------
 // Line-oriented stdio reader/writer
@@ -22,7 +22,7 @@ priv fn StdinReader.read_line(mut r: StdinReader) -> Option<str> needs { std.sys
         while i < r.buf.len() {
             if r.buf[i] == 10u8 {
                 let end = if i > r.pos && r.buf[i - 1] == 13u8 { i - 1 } else { i }
-                let line = utf8_lossy(r.buf.view_of()[r.pos..end])
+                let line = sync.utf8_lossy(r.buf.view_of()[r.pos..end])
                 r.pos = i + 1
                 if r.pos >= r.buf.len() {
                     r.buf = []
@@ -34,7 +34,7 @@ priv fn StdinReader.read_line(mut r: StdinReader) -> Option<str> needs { std.sys
         }
         if r.eof {
             if r.pos < r.buf.len() {
-                let line = utf8_lossy(r.buf.view_of()[r.pos..r.buf.len()])
+                let line = sync.utf8_lossy(r.buf.view_of()[r.pos..r.buf.len()])
                 r.buf = []
                 r.pos = 0
                 return .Some(line)
@@ -71,12 +71,12 @@ priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
 // Recording + fault-injecting Transport over Fake
 // ---------------------------------------------------------------------------
 
-priv struct RecordedReq {
-    method: str
-    url: str
-    auth: Option<str>
-    ct: Option<str>
-    body_b64: str
+pub struct RecordedReq {
+    pub method: str
+    pub url: str
+    pub auth: Option<str>
+    pub ct: Option<str>
+    pub body_b64: str
 }
 
 priv struct RecorderState {
@@ -85,13 +85,18 @@ priv struct RecorderState {
     step_count: u64 = 0
     dup409: bool = false
     dup409_fired: bool = false
+    /// Out-of-order answer injection: after `GET /v1/documents`, another device sneaks a write
+    /// onto `interleave_doc` with `interleave_text`, causing stale listing / 409 skew.
+    interleave_doc: Option<str> = .None
+    interleave_text: Option<str> = .None
+    interleave_fired: bool = false
 }
 
 priv layer RecordingTransport(
-    fake: Fake,
+    fake: sync.Fake,
     rec: std.sync.Shared<std.sync.Mutex<RecorderState>>,
-): Transport needs { Sha256, std.sys.Fs, std.sys.Clock } {
-    fn send(method: Method, url: str, headers: [host.Header], body_type: Option<str>, body: [u8]) -> Response fails { Error } {
+): sync.Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: sync.Method, url: str, headers: [host.Header], body_type: Option<str>, body: [u8]) -> sync.Response fails { sync.Error } {
         let auth: Option<str> = .None
         for h in headers {
             if std.text.ascii_lower_str(h.name.clone()) == "authorization" {
@@ -104,35 +109,62 @@ priv layer RecordingTransport(
             url: url.clone(),
             auth,
             ct: body_type.clone(),
-            body_b64: base64_encode(body),
+            body_b64: sync.base64_encode(body),
         }
-        let (should_fail, should_dup409) = std.sync.Shared.with_mutex(rec) { mut st =>
+        let (should_fail, should_dup409, interleave_pair) = std.sync.Shared.with_mutex(rec) { mut st =>
             st.reqs.push(entry)
             st.step_count += 1
             let sf = st.fail_step > 0 && st.step_count == st.fail_step
-            let sd = !sf && st.dup409 && !st.dup409_fired && method == Method.Put && url.contains("/v1/documents/")
+            let sd = !sf && st.dup409 && !st.dup409_fired && method == sync.Method.Put && url.contains("/v1/documents/")
             if sd { st.dup409_fired = true }
-            (sf, sd)
+            let ip: Option<(str, str)> = if !sf && !st.interleave_fired && method == sync.Method.Get && url.ends_with("/v1/documents") {
+                match (st.interleave_doc.clone(), st.interleave_text.clone()) {
+                    (.Some(did), .Some(dtxt)) => {
+                        st.interleave_fired = true
+                        .Some((did, dtxt))
+                    }
+                    _ => .None
+                }
+            } else {
+                .None
+            }
+            (sf, sd, ip)
         }
         if should_fail {
-            fail Error.Offline
+            fail sync.Error.Offline
         }
         if should_dup409 {
-            let _ = fake_handle_request(fake, method, url, headers, body)?
-            return Response { status: 409u16, body: b"{\"error\":\"conflict\"}" }
+            let _ = sync.fake_handle_request(fake, method, url, headers, body)?
+            return sync.Response { status: 409u16, body: b"{\"error\":\"conflict\"}" }
         }
-        fake_handle_request(fake, method, url, headers, body)?
+        let resp = sync.fake_handle_request(fake, method, url, headers, body)?
+        if interleave_pair is .Some((did, dtxt)) {
+            fake.with { mut s =>
+                let cur_ver: u64 = match s.documents.lookup(did) {
+                    .Some(existing) => existing.version
+                    .None => 0
+                }
+                s.documents.insert(did.clone(), sync.FakeDoc {
+                    text: dtxt.clone(),
+                    saved_at: 999,
+                    device: "remote-skew",
+                    version: cur_ver + 1,
+                    deleted: false,
+                })
+            }
+        }
+        resp
     }
 }
 
-priv fn write_recorded_reqs(reqs: [RecordedReq], mut w: std.json.Writer) {
+pub fn write_recorded_reqs(reqs: [RecordedReq], mut w: std.json.Writer) {
     w.begin_array()
     for r in reqs {
         w.begin_object()
         w.field_str("method", r.method)
         w.field_str("url", r.url)
-        write_opt_str(mut w, "auth", r.auth)
-        write_opt_str(mut w, "ct", r.ct)
+        sync.write_opt_str(mut w, "auth", r.auth)
+        sync.write_opt_str(mut w, "ct", r.ct)
         w.field_str("body_b64", r.body_b64)
         w.end_object()
     }
@@ -150,7 +182,7 @@ priv struct CmpDisk {
     full_disk: bool
 }
 
-priv layer CmpDiskLayer(d: std.sync.Shared<std.sync.Mutex<CmpDisk>>): Disk {
+priv layer CmpDiskLayer(d: std.sync.Shared<std.sync.Mutex<CmpDisk>>): sync.Disk {
     fn read(id: str) -> Option<str> {
         std.sync.Shared.with_mutex(d) { st =>
             match st.files.lookup(id) {
@@ -159,21 +191,21 @@ priv layer CmpDiskLayer(d: std.sync.Shared<std.sync.Mutex<CmpDisk>>): Disk {
             }
         }
     }
-    fn write(id: str, text: str, saved_at: u64) fails { DiskError } {
+    fn write(id: str, text: str, saved_at: u64) fails { sync.DiskError } {
         let ok = std.sync.Shared.with_mutex(d) { mut st =>
             if st.full_disk { return false }
             st.files.insert(id.clone(), (text.clone(), saved_at))
             true
         }
-        if !ok { fail DiskError { message: "disk full" } }
+        if !ok { fail sync.DiskError { message: "disk full" } }
     }
-    fn remove(id: str) fails { DiskError } {
+    fn remove(id: str) fails { sync.DiskError } {
         let ok = std.sync.Shared.with_mutex(d) { mut st =>
             if st.full_disk || st.open == .Some(id.clone()) { return false }
             let _ = st.files.remove(id)
             true
         }
-        if !ok { fail DiskError { message: "blocked" } }
+        if !ok { fail sync.DiskError { message: "blocked" } }
     }
     fn open_to_sync(id: str) -> bool {
         std.sync.Shared.with_mutex(d) { st => !st.held.contains(id) }
@@ -182,7 +214,7 @@ priv layer CmpDiskLayer(d: std.sync.Shared<std.sync.Mutex<CmpDisk>>): Disk {
 
 priv struct CmpDev {
     files: Map<str, (str, u64)>
-    state: DocState
+    state: sync.DocState
 }
 
 priv fn cmp_sorted_file_keys(m: Map<str, (str, u64)>) -> Vec<str> {
@@ -192,34 +224,43 @@ priv fn cmp_sorted_file_keys(m: Map<str, (str, u64)>) -> Vec<str> {
     ks
 }
 
+priv struct SyncOpts {
+    fail_step: u64 = 0
+    dup409: bool = false
+    interleave_doc: Option<str> = .None
+    interleave_text: Option<str> = .None
+    full_disk: bool = false
+    held: Set<str> = Set.new()
+    open: Option<str> = .None
+    typing_k: Option<u64> = .None
+    typing_text: Option<str> = .None
+    typing_saved_at: u64 = 1
+}
+
 priv fn cmp_run_one_sync(
-    api: Api,
+    api: sync.Api,
     mut dev: CmpDev,
     rec: std.sync.Shared<std.sync.Mutex<RecorderState>>,
-    fail_step: u64,
-    dup409: bool,
-    full_disk: bool,
-    held: Set<str>,
-    open: Option<str>,
-    typing_k: Option<u64>,
-    typing_text: Option<str>,
-    typing_saved_at: u64,
-) needs { Transport, Sha256, std.sys.Clock } {
+    opts: SyncOpts,
+) needs { sync.Transport, host.Hash, std.sys.Clock } {
     std.sync.Shared.with_mutex(rec) { mut st =>
-        st.fail_step = fail_step
+        st.fail_step = opts.fail_step
         st.step_count = 0
-        st.dup409 = dup409
+        st.dup409 = opts.dup409
         st.dup409_fired = false
+        st.interleave_doc = opts.interleave_doc.clone()
+        st.interleave_text = opts.interleave_text.clone()
+        st.interleave_fired = false
     }
-    let locals: Vec<LocalDoc> = []
+    let locals: Vec<sync.LocalDoc> = []
     for id in cmp_sorted_file_keys(dev.files) {
         if dev.files.lookup(id) is .Some(p) {
-            locals.push(LocalDoc { id: id.clone(), text: p.0, saved_at: p.1 })
+            locals.push(sync.LocalDoc { id: id.clone(), text: p.0, saved_at: p.1 })
         }
     }
     let counter = std.sync.Shared.new_mutex(0u64)
     defer std.sync.Shared.release_mutex(move counter)
-    let out_res = try documents_sync(api, dev.state, locals.view_of(), { taken =>
+    let out_res = try sync.documents_sync(api, dev.state, locals.view_of(), { taken =>
         loop {
             let n = std.sync.Shared.with_mutex(counter) { mut c => c += 1; c }
             let id = "copy$n"
@@ -229,34 +270,36 @@ priv fn cmp_run_one_sync(
     std.sync.Shared.with_mutex(rec) { mut st =>
         st.fail_step = 0
         st.dup409 = false
+        st.interleave_doc = .None
+        st.interleave_text = .None
     }
     // Simulate typing concurrently before `apply` (even if sync failed, no change to apply).
-    if typing_k is .Some(tk) {
-        if typing_text is .Some(tt) {
+    if opts.typing_k is .Some(tk) {
+        if opts.typing_text is .Some(tt) {
             let ks = cmp_sorted_file_keys(dev.files)
             if !ks.is_empty() {
                 let id = ks[tk % ks.len()].clone()
-                dev.files.insert(id, (tt, typing_saved_at))
+                dev.files.insert(id, (tt.clone(), opts.typing_saved_at))
             }
         }
     }
     if out_res is .Ok(outcome) {
         let disk = std.sync.Shared.new_mutex(CmpDisk {
             files: dev.files.clone(),
-            held,
-            open,
-            full_disk,
+            held: opts.held.clone(),
+            open: opts.open.clone(),
+            full_disk: opts.full_disk,
         })
         provide { CmpDiskLayer(disk) } {
-            let _ = documents_apply(move outcome, mut dev.state)
+            let _ = sync.documents_apply(move outcome, mut dev.state)
         }
         dev.files = std.sync.Shared.with_mutex(disk) { st => st.files.clone() }
         std.sync.Shared.release_mutex(move disk)
     }
 }
 
-priv fn handle_doc_seq(line: str) -> str needs { Sha256, Random, std.sys.Fs, std.sys.Clock } {
-    let fake = Fake.memory()
+priv fn handle_doc_seq(line: str) -> str needs { host.Hash, host.Random, std.sys.Fs, std.sys.Clock } {
+    let fake = sync.Fake.memory()
     defer fake.close()
     let rec = std.sync.Shared.new_mutex(RecorderState {})
     defer std.sync.Shared.release_mutex(move rec)
@@ -271,7 +314,7 @@ priv fn handle_doc_seq(line: str) -> str needs { Sha256, Random, std.sys.Fs, std
             } else if f.key_eq("ops") {
                 let acur = f.value
                 while acur.next_elem()? is .Some(elem) {
-                    ops_raw.push(utf8_lossy(elem.raw()?))
+                    ops_raw.push(sync.utf8_lossy(elem.raw()?))
                 }
             }
         }
@@ -284,11 +327,11 @@ priv fn handle_doc_seq(line: str) -> str needs { Sha256, Random, std.sys.Fs, std
     let devs: Vec<CmpDev> = []
     for i in 0..num_devices {
         let name = if i < 3 { names[i].clone() } else { "dev$i" }
-        devs.push(CmpDev { files: Map.new(), state: DocState { device: name, documents: Map.new() } })
+        devs.push(CmpDev { files: Map.new(), state: sync.DocState { device: name, documents: Map.new() } })
     }
 
     provide { RecordingTransport(fake, rec) } {
-        let api = Api.new(FAKE_SERVER, "fake-access")
+        let api = sync.Api.new(sync.FAKE_SERVER, "fake-access")
         for op_json in ops_raw {
             let ocur = std.json.Cursor.new(std.bytes.of_str(op_json).view_of())
             let op_kind = ""
@@ -297,14 +340,7 @@ priv fn handle_doc_seq(line: str) -> str needs { Sha256, Random, std.sys.Fs, std
             let doc_id = ""
             let text = ""
             let saved_at: u64 = 1
-            let fail_step: u64 = 0
-            let dup409 = false
-            let full_disk = false
-            let held: Set<str> = Set.new()
-            let open: Option<str> = .None
-            let typing_k: Option<u64> = .None
-            let typing_text: Option<str> = .None
-            let typing_saved_at: u64 = 1
+            let opts = SyncOpts {}
 
             let _ = try {
                 while ocur.next_field()? is .Some(f) {
@@ -314,22 +350,24 @@ priv fn handle_doc_seq(line: str) -> str needs { Sha256, Random, std.sys.Fs, std
                     else if f.key_eq("id") { doc_id = f.value.as_str()? }
                     else if f.key_eq("text") { text = f.value.as_str()? }
                     else if f.key_eq("saved_at") { saved_at = f.value.as_u64()? }
-                    else if f.key_eq("fail_step") { fail_step = f.value.as_u64()? }
-                    else if f.key_eq("dup409") { dup409 = f.value.as_bool()? }
-                    else if f.key_eq("full_disk") { full_disk = f.value.as_bool()? }
+                    else if f.key_eq("fail_step") { opts.fail_step = f.value.as_u64()? }
+                    else if f.key_eq("dup409") { opts.dup409 = f.value.as_bool()? }
+                    else if f.key_eq("interleave_doc") { opts.interleave_doc = sync.read_opt_str(f.value)? }
+                    else if f.key_eq("interleave_text") { opts.interleave_text = sync.read_opt_str(f.value)? }
+                    else if f.key_eq("full_disk") { opts.full_disk = f.value.as_bool()? }
                     else if f.key_eq("held") {
                         let hcur = f.value
                         while hcur.next_elem()? is .Some(he) {
-                            let _ = held.insert(he.as_str()?)
+                            let _ = opts.held.insert(he.as_str()?)
                         }
                     } else if f.key_eq("open") {
-                        open = read_opt_str(f.value)?
+                        opts.open = sync.read_opt_str(f.value)?
                     } else if f.key_eq("typing_k") {
-                        if !(f.value.kind()? is .Null) { typing_k = .Some(f.value.as_u64()?) }
+                        if !(f.value.kind()? is .Null) { opts.typing_k = .Some(f.value.as_u64()?) }
                     } else if f.key_eq("typing_text") {
-                        typing_text = read_opt_str(f.value)?
+                        opts.typing_text = sync.read_opt_str(f.value)?
                     } else if f.key_eq("typing_saved_at") {
-                        typing_saved_at = f.value.as_u64()?
+                        opts.typing_saved_at = f.value.as_u64()?
                     }
                 }
                 true
@@ -358,17 +396,17 @@ priv fn handle_doc_seq(line: str) -> str needs { Sha256, Random, std.sys.Fs, std
                 devs[d].state.documents = Map.new()
             } else if op_kind == "sync" {
                 let dev = devs[d].clone()
-                cmp_run_one_sync(api, mut dev, rec, fail_step, dup409, full_disk, held, open, typing_k, typing_text, typing_saved_at)
+                cmp_run_one_sync(api, mut dev, rec, opts)
                 devs[d] = dev
             }
         }
 
-        // Converge all devices (3 rounds, matching proptest).
-        for _ in 0..3 {
+        // Converge all devices (4 rounds, handles 3-device cascades cleanly).
+        for _ in 0..4 {
             let i: u64 = 0
             while i < devs.len() {
                 let dev = devs[i].clone()
-                cmp_run_one_sync(api, mut dev, rec, 0, false, false, Set.new(), .None, .None, .None, 0)
+                cmp_run_one_sync(api, mut dev, rec, SyncOpts {})
                 devs[i] = dev
                 i += 1
             }
@@ -422,16 +460,85 @@ priv fn handle_doc_seq(line: str) -> str needs { Sha256, Random, std.sys.Fs, std
 // Mode B: Full-stack real-disk sequence (`disk_seq`)
 // ---------------------------------------------------------------------------
 
-priv layer DummyParser: BookParser {
-    fn prepare(_dir: str, _path: str) -> Prepared fails { ImportFailed } {
-        fail ImportFailed { message: "unused" }
-    }
-    fn prepare_article(_dir: str, _url: str, _html: str) -> Prepared fails { ImportFailed } {
-        fail ImportFailed { message: "unused" }
+priv layer DummyPdfParser: books.import.PdfParser {
+    fn parse(_bytes: [u8]) -> books.import.PdfParsed fails { books.import.PdfError } {
+        fail books.import.PdfError.NoText
     }
 }
 
-priv fn handle_disk_seq(line: str) -> str needs { Sha256, Random, std.sys.Fs, std.sys.Clock } {
+priv layer SimpleArticleParser: books.import.ArticleParser needs { host.Hash } {
+    fn parse(url: str, html_str: str, _fetch_images: bool) -> books.import.Parsed fails { books.import.ImportError } {
+        let canon = books.import.canonical_url(url)
+        let id = books.import.article_id(canon)
+        let title = extract_tag_between(html_str, "<title>", "</title>") ?? "Untitled"
+        let body = extract_tag_between(html_str, "<article>", "</article>") ?? html_str.clone()
+        let book = books.book.Book {
+            id,
+            title: title.clone(),
+            author: .None,
+            format: books.book.Format.Article,
+            parser: books.book.PARSER,
+            chapters: [books.book.Chapter { title: .None, text: "# $title\n\n$body\n" }],
+            source: .Some(books.book.Source { url: canon, site: .None, published: .None, excerpt: .None }),
+        }
+        books.import.Parsed { book, images: [], lead: .None, icon: .None }
+    }
+    fn head_images(_html: str, _base_url: str) -> books.import.HeadImages {
+        books.import.HeadImages {}
+    }
+}
+
+priv fn extract_tag_between(html: str, open: str, close: str) -> Option<str> {
+    let s_res = try html.find(open)
+    let s = match s_res {
+        .Ok(i) => i + open.len()
+        .Err(_) => return .None
+    }
+    let e_res = try html.find_from(close, s)
+    let e = match e_res {
+        .Ok(i) => i
+        .Err(_) => return .None
+    }
+    .Some(html[s..e].trim())
+}
+
+priv layer FolderDisk(data_dir: str): sync.Disk needs { std.sys.Fs } {
+    fn read(id: str) -> Option<str> {
+        let folder = core.documents.Documents.new(data_dir)
+        let res = try folder.read(id)
+        match res {
+            .Ok(text) => .Some(text)
+            .Err(_) => .None
+        }
+    }
+    fn write(id: str, text: str, saved_at: u64) fails { sync.DiskError } {
+        let folder = core.documents.Documents.new(data_dir)
+        let ts = std.time.Timestamp { ns: saved_at.to_i64() * 1_000_000 }
+        try {
+            folder.restore(id, text, ts)?
+        } catch {
+            e => fail sync.DiskError { message: sync.io_err_msg(e) }
+        }
+    }
+    fn remove(id: str) fails { sync.DiskError } {
+        let folder = core.documents.Documents.new(data_dir)
+        try {
+            folder.remove(id)?
+        } catch {
+            e => fail sync.DiskError { message: sync.io_err_msg(e) }
+        }
+    }
+    fn open_to_sync(_id: str) -> bool { true }
+}
+
+pub fn store_book_json(dir: str, book: books.book.Book) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, "books"))?
+    let json = book.to_json_str()
+    let bytes = std.bytes.of_str(json)
+    books.library.write_atomic(books.library.book_path(dir, book.id), bytes.view_of())?
+}
+
+priv fn handle_disk_seq(line: str) -> str needs { host.Hash, host.Random, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
     let root = ""
     let seed: u64 = 0
@@ -450,45 +557,45 @@ priv fn handle_disk_seq(line: str) -> str needs { Sha256, Random, std.sys.Fs, st
     let lib0_dir = std.path.join(d0, "library")
     let lib1_dir = std.path.join(d1, "library")
 
-    let fake = Fake.memory()
+    let fake = sync.Fake.memory()
     defer fake.close()
     let rec = std.sync.Shared.new_mutex(RecorderState {})
     defer std.sync.Shared.release_mutex(move rec)
 
-    provide { RecordingTransport(fake, rec), FsDocumentFolder, DummyParser } {
-        let api = Api.new(FAKE_SERVER, "fake-access")
+    provide { RecordingTransport(fake, rec), DummyPdfParser, SimpleArticleParser, books.import.NoImages } {
+        let api = sync.Api.new(sync.FAKE_SERVER, "fake-access")
 
         // 1. Seed a deterministic book with chapters, inline image, cover, position, and highlights on dev0.
-        let lib0 = Library.open(lib0_dir) ?? return "{\"error\":\"lib0\"}"
-        let lib1 = Library.open(lib1_dir) ?? return "{\"error\":\"lib1\"}"
+        let lib0 = books.library.Library.open(lib0_dir) ?? return "{\"error\":\"lib0\"}"
+        let lib1 = books.library.Library.open(lib1_dir) ?? return "{\"error\":\"lib1\"}"
         let book_title = "Book $seed"
-        let bid = book_id(std.bytes.of_str(book_title).view_of())
+        let bid = books.import.book_id(std.bytes.of_str(book_title).view_of())
         let ch0_text = "Chapter one of $book_title.\n\n![Pic](images/${bid.value}/1.png \"Fig\")\n"
         let ch1_text = "Chapter two of $book_title with more prose.\n"
-        let book = Book {
+        let book = books.book.Book {
             id: bid.clone(),
             title: book_title.clone(),
             author: .Some("Author $seed"),
-            format: Format.Epub,
-            parser: BOOK_PARSER,
+            format: books.book.Format.Epub,
+            parser: books.book.PARSER,
             chapters: [
-                Chapter { title: .Some("One"), text: ch0_text },
-                Chapter { title: .None, text: ch1_text },
+                books.book.Chapter { title: .Some("One"), text: ch0_text },
+                books.book.Chapter { title: .None, text: ch1_text },
             ],
             source: .None,
         }
-        let _ = try store_book(lib0_dir, book)
-        let img_dir0 = std.path.join(lib0_dir, image_dir(bid))
+        let _ = try store_book_json(lib0_dir, book)
+        let img_dir0 = std.path.join(lib0_dir, books.import.image_dir(bid))
         let _ = try std.sys.Fs.make_dir_all(img_dir0)
-        let _ = try write_atomic(std.path.join(img_dir0, "1.png"), b"\x89PNG\r\n\x1a\nimg")
+        let _ = try books.library.write_atomic(std.path.join(img_dir0, "1.png"), b"\x89PNG\r\n\x1a\nimg")
         let cov_name = "${bid.value}.jpg"
-        let _ = try write_atomic(std.path.join(std.path.join(lib0_dir, "covers"), cov_name), b"\xff\xd8\xffcov")
-        let entry0 = Entry {
+        let _ = try sync.write_atomic_mkdir(std.path.join(std.path.join(lib0_dir, "covers"), cov_name), b"\xff\xd8\xffcov")
+        let entry0 = books.library.Entry {
             id: bid.clone(),
             title: book_title.clone(),
             author: .Some("Author $seed"),
-            format: Format.Epub,
-            position: Position { chapter: 0, fraction: 0.25f32 },
+            format: books.book.Format.Epub,
+            position: books.book.Position { chapter: 0, fraction: 0.25f32 },
             added: 1_700_000_000 + seed,
             chapters: 2,
             cover: .Some(cov_name),
@@ -507,33 +614,41 @@ priv fn handle_disk_seq(line: str) -> str needs { Sha256, Random, std.sys.Fs, st
 
         // Add highlights (505 highlights every 25th seed to stress multi-batch pagination!).
         let hl_count: u64 = if seed % 25 == 0 { 505 } else { (seed % 4) + 1 }
-        let hls0: Vec<Highlight> = []
+        let hls0: Vec<books.highlights.Highlight> = []
         for i in 0..hl_count {
-            hls0.push(Highlight { chapter: 0, start: i * 3, end: i * 3 + 2, words: "w$i", made: 1_700_000_000_000 + i })
+            hls0.push(books.highlights.Highlight { chapter: 0, start: i * 3, end: i * 3 + 2, words: "w$i", made: 1_700_000_000_000 + i })
         }
         let _ = try lib0.set_highlights(bid, hls0.view_of())
 
         // Also seed an Article with artwork (lead + icon) on dev0.
         let art_url = "https://shore.example/art-$seed"
-        let aid = book_id(std.bytes.of_str(art_url).view_of())
-        let art_book = Book {
+        let aid = books.import.book_id(std.bytes.of_str(art_url).view_of())
+        let art_book = books.book.Book {
             id: aid.clone(),
             title: "Article $seed",
             author: .Some("Ana"),
-            format: Format.Article,
-            parser: BOOK_PARSER,
-            chapters: [Chapter { title: .None, text: "# Article $seed\n\nWaves rolled back out to sea.\n" }],
-            source: .Some(Source { url: art_url, site: .Some("The Shore"), published: .None, excerpt: .Some("Summary $seed") }),
+            format: books.book.Format.Article,
+            parser: books.book.PARSER,
+            chapters: [books.book.Chapter { title: .None, text: "# Article $seed\n\nWaves rolled back out to sea.\n" }],
+            source: .Some(books.book.Source { url: art_url, site: .Some("The Shore"), published: .None, excerpt: .Some("Summary $seed") }),
         }
-        let _ = try store_book(lib0_dir, art_book)
-        let lead_rel = (try store_artwork(lib0_dir, aid, Artwork.Lead, b"\xff\xd8\xfflead")) ?? .None
-        let icon_rel = (try store_artwork(lib0_dir, aid, Artwork.Icon, b"\x89PNG\r\n\x1a\nicon")) ?? .None
-        let art_entry = Entry {
+        let _ = try store_book_json(lib0_dir, art_book)
+        let lead_res = try books.library.store_artwork(lib0_dir, aid, books.import.Artwork.Lead, b"\xff\xd8\xfflead")
+        let lead_rel: Option<str> = match lead_res {
+            .Ok(v) => v
+            .Err(_) => .None
+        }
+        let icon_res = try books.library.store_artwork(lib0_dir, aid, books.import.Artwork.Icon, b"\x89PNG\r\n\x1a\nicon")
+        let icon_rel: Option<str> = match icon_res {
+            .Ok(v) => v
+            .Err(_) => .None
+        }
+        let art_entry = books.library.Entry {
             id: aid.clone(),
             title: "Article $seed",
             author: .Some("Ana"),
-            format: Format.Article,
-            position: Position { chapter: 0, fraction: 0.0f32 },
+            format: books.book.Format.Article,
+            position: books.book.Position { chapter: 0, fraction: 0.0f32 },
             added: 1_700_000_500 + seed,
             chapters: 1,
             cover: .None,
@@ -550,50 +665,66 @@ priv fn handle_disk_seq(line: str) -> str needs { Sha256, Random, std.sys.Fs, st
         }
         let _ = try lib0.record(move art_entry)
 
-        // 2. Documents on dev0 and dev1 with deterministic timestamps & a conflict!
-        let st0 = DocState { device: "mac", documents: Map.new() }
-        let st1 = DocState { device: "phone", documents: Map.new() }
-        let _ = try DocumentFolder.restore(d0, "note1", "# Note $seed\n\nFrom Mac.", std.time.Timestamp { ns: (1_700_000_001_000 + seed).to_i64() * 1_000_000 })
-        let _ = try DocumentFolder.restore(d1, "note1", "# Note $seed\n\nFrom Phone.", std.time.Timestamp { ns: (1_700_000_002_000 + seed).to_i64() * 1_000_000 })
+        // 2. Documents on dev0 and dev1 with deterministic timestamps & a conflict + a deletion!
+        let docs0 = core.documents.Documents.new(d0)
+        let docs1 = core.documents.Documents.new(d1)
+        let st0 = sync.DocState { device: "mac", documents: Map.new() }
+        let st1 = sync.DocState { device: "phone", documents: Map.new() }
+        let _ = try docs0.restore("note1", "# Note $seed\n\nFrom Mac.", std.time.Timestamp { ns: (1_700_000_001_000 + seed).to_i64() * 1_000_000 })
+        let _ = try docs0.restore("ephemeral", "# Temp $seed\n\nWill be removed.", std.time.Timestamp { ns: (1_700_000_001_500 + seed).to_i64() * 1_000_000 })
+        let _ = try docs1.restore("note1", "# Note $seed\n\nFrom Phone.", std.time.Timestamp { ns: (1_700_000_002_000 + seed).to_i64() * 1_000_000 })
 
         // Sync dev0 -> server (documents + library).
         let _ = disk_sync_docs(api, d0, mut st0)
-        let lo0 = try library_sync(api, lib0_dir)
+        let lo0 = try sync.library_sync(api, lib0_dir)
         if lo0 is .Ok(out) { apply_lib_outcome(mut lib0, move out) }
 
         // Sync dev1 <-> server (resolves document conflict + downloads books + artwork + highlights).
         let _ = disk_sync_docs(api, d1, mut st1)
-        let lo1 = try library_sync(api, lib1_dir)
+        let lo1 = try sync.library_sync(api, lib1_dir)
         if lo1 is .Ok(out) { apply_lib_outcome(mut lib1, move out) }
 
-        // Dev1 advances reading position and adds a highlight, then syncs back.
+        // Dev1 advances reading position, adds a highlight, and deletes `ephemeral`, then syncs back.
         let later = 1_700_000_000_500 + seed
-        let _ = try lib1.take_position(bid, Position { chapter: 1, fraction: 0.6f32 }, later)
+        let _ = try lib1.take_position(bid, books.book.Position { chapter: 1, fraction: 0.6f32 }, later)
         let hls1 = lib1.highlights(bid)
-        hls1.push(Highlight { chapter: 1, start: 0, end: 7, words: "Chapter", made: 1_700_000_009_000 + seed })
+        hls1.push(books.highlights.Highlight { chapter: 1, start: 0, end: 7, words: "Chapter", made: 1_700_000_009_000 + seed })
         let _ = try lib1.set_highlights(bid, hls1.view_of())
+        let _ = try docs1.remove("ephemeral")
 
-        let lo1b = try library_sync(api, lib1_dir)
+        let _ = disk_sync_docs(api, d1, mut st1)
+        let lo1b = try sync.library_sync(api, lib1_dir)
         if lo1b is .Ok(out) { apply_lib_outcome(mut lib1, move out) }
 
-        // Dev0 syncs again to pull conflict copy, new position, and new highlight.
+        // Dev0 syncs again to pull conflict copy, ephemeral deletion, new position, and new highlight.
         let _ = disk_sync_docs(api, d0, mut st0)
-        let lo0b = try library_sync(api, lib0_dir)
+        let lo0b = try sync.library_sync(api, lib0_dir)
         if lo0b is .Ok(out) { apply_lib_outcome(mut lib0, move out) }
 
-        let _ = try save_state(d0, st0)
-        let _ = try save_state(d1, st1)
+        // Every 10th seed, delete icon on dev1 to exercise artwork_repair!
+        if seed % 10 == 0 {
+            if lib1.entry(aid) is .Some(ae) {
+                if lib1.icon_path(ae) is .Some(ip) {
+                    let _ = try std.sys.Fs.remove(ip)
+                    let lo1c = try sync.library_sync(api, lib1_dir)
+                    if lo1c is .Ok(out) { apply_lib_outcome(mut lib1, move out) }
+                }
+            }
+        }
+
+        let _ = try sync.save_state(d0, st0)
+        let _ = try sync.save_state(d1, st1)
 
         // Also exercise feeds, readwise, save_url via SignIn.
-        let sign_in = SignIn { server: FAKE_SERVER, client_id: "fake-client-1", refresh_token: "fake-refresh" }
-        let _ = try readwise(mut sign_in, .Some("rw-tok-$seed"))
-        let f_res = try follow_feed(mut sign_in, "https://example.com/feed-$seed.xml")
-        let _ = try feeds(mut sign_in)
+        let sign_in = sync.SignIn { server: sync.FAKE_SERVER, client_id: "fake-client-1", refresh_token: "fake-refresh" }
+        let _ = try sync.readwise(mut sign_in, .Some("rw-tok-$seed"))
+        let f_res = try sync.follow_feed(mut sign_in, "https://example.com/feed-$seed.xml")
+        let _ = try sync.feeds(mut sign_in)
         if f_res is .Ok(feed) {
-            let _ = try unfollow_feed(mut sign_in, feed.id)
+            let _ = try sync.unfollow_feed(mut sign_in, feed.id)
         }
-        let _ = try save_url(mut sign_in, "https://example.com/save-$seed", .Some("<html><title>S</title></html>"))
-        let _ = try readwise(mut sign_in, .None)
+        let _ = try sync.save_url(mut sign_in, "https://example.com/save-$seed", .Some("<html><title>S</title></html>"))
+        let _ = try sync.readwise(mut sign_in, .None)
     }
 
     let w = std.json.Writer.new()
@@ -605,28 +736,34 @@ priv fn handle_disk_seq(line: str) -> str needs { Sha256, Random, std.sys.Fs, st
     w.finish()
 }
 
-priv fn disk_sync_docs(api: Api, data_dir: str, mut state: DocState) -> bool needs { Transport, Sha256, DocumentFolder, std.sys.Clock } {
-    let locals: Vec<LocalDoc> = []
-    for d in DocumentFolder.list(data_dir) {
-        let r = try DocumentFolder.read(data_dir, d.id)
+priv fn disk_sync_docs(api: sync.Api, data_dir: str, mut state: sync.DocState) -> bool needs { sync.Transport, host.Hash, std.sys.Fs, std.sys.Clock } {
+    let folder = core.documents.Documents.new(data_dir)
+    let locals: Vec<sync.LocalDoc> = []
+    for d in folder.list() {
+        let r = try folder.read(d.id)
         if r is .Ok(text) {
             let saved_at: u64 = if d.changed.ns > 0 { (d.changed.ns / 1_000_000).to_u64() } else { 0 }
-            locals.push(LocalDoc { id: d.id.clone(), text: text.clone(), saved_at })
+            locals.push(sync.LocalDoc { id: d.id.clone(), text: text.clone(), saved_at })
         }
     }
     let counter = std.sync.Shared.new_mutex(0u64)
     defer std.sync.Shared.release_mutex(move counter)
-    let res = try documents_sync(api, state, locals.view_of(), { taken =>
+    let res = try sync.documents_sync(api, state, locals.view_of(), { taken =>
         loop {
             let n = std.sync.Shared.with_mutex(counter) { mut c => c += 1; c }
             let id = "copy$n"
-            if !taken.contains(id) && !DocumentFolder.exists(data_dir, id) { break id }
+            let p_res = try folder.path(id)
+            let on_disk = match p_res {
+                .Ok(p) => std.sys.Fs.exists(p) ?? false
+                .Err(_) => false
+            }
+            if !taken.contains(id) && !on_disk { break id }
         }
     })
     match res {
         .Ok(outcome) => {
-            provide { PageDisk(data_dir.clone(), Set.new(), .None) } {
-                let _ = documents_apply(move outcome, mut state)
+            provide { FolderDisk(data_dir.clone()) } {
+                let _ = sync.documents_apply(move outcome, mut state)
             }
             true
         }
@@ -634,7 +771,7 @@ priv fn disk_sync_docs(api: Api, data_dir: str, mut state: DocState) -> bool nee
     }
 }
 
-priv fn apply_lib_outcome(mut lib: Library, move out: LibraryOutcome) needs { std.sys.Fs, std.sys.Clock } {
+pub fn apply_lib_outcome(mut lib: books.library.Library, move out: sync.LibraryOutcome) needs { std.sys.Fs, std.sys.Clock } {
     for e in move out.books {
         let _ = try lib.record(move e)
     }
@@ -656,7 +793,7 @@ priv fn apply_lib_outcome(mut lib: Library, move out: LibraryOutcome) needs { st
 // Mode C: Cross-read a Rust-created data folder (`cross_read`)
 // ---------------------------------------------------------------------------
 
-priv fn handle_cross_read(line: str) -> str needs { Random, std.sys.Fs } {
+priv fn handle_cross_read(line: str) -> str needs { host.Random, std.sys.Fs } {
     let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
     let dir = ""
     let _ = try {
@@ -667,18 +804,40 @@ priv fn handle_cross_read(line: str) -> str needs { Random, std.sys.Fs } {
     } catch {
         std.json.Bad { .. } => false
     }
-    let state = load_state(dir, "mac")
+    let state = sync.load_state(dir, "mac")
+    let docs_folder = core.documents.Documents.new(dir)
+    let docs_list = docs_folder.list()
     let lib_dir = std.path.join(dir, "library")
-    let lib = Library.open(lib_dir) ?? return "{\"error\":\"open_lib\"}"
+    let lib = books.library.Library.open(lib_dir) ?? return "{\"error\":\"open_lib\"}"
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("device", state.device)
     w.field_u64("doc_bases", state.documents.len())
-    w.field_u64("books", lib.entries().len)
-    let hl_total: u64 = 0
-    for e in lib.entries() {
-        hl_total += lib.highlights(e.id).len()
+    w.key("docs")
+    w.begin_object()
+    let doc_ids: Vec<str> = []
+    for d in docs_list { doc_ids.push(d.id.clone()) }
+    doc_ids.sort()
+    for id in doc_ids {
+        let text = docs_folder.read(id) ?? ""
+        w.field_str(id, text)
     }
+    w.end_object()
+    w.field_u64("books", lib.entries().len)
+    w.key("book_ids")
+    w.begin_array()
+    let hl_total: u64 = 0
+    let chapters_total: u64 = 0
+    for e in lib.entries() {
+        w.str(e.id.value)
+        hl_total += lib.highlights(e.id).len()
+        let b_res = try lib.load(e.id)
+        if b_res is .Ok(b) {
+            chapters_total += b.chapters.len()
+        }
+    }
+    w.end_array()
+    w.field_u64("chapters", chapters_total)
     w.field_u64("highlights", hl_total)
     w.end_object()
     w.finish()
@@ -688,8 +847,8 @@ priv fn handle_cross_read(line: str) -> str needs { Random, std.sys.Fs } {
 // Mode D: Live HTTP bridge against real local Cloudflare Worker (`worker_bridge`)
 // ---------------------------------------------------------------------------
 
-priv layer BridgeTransport(reader_slot: std.sync.Shared<std.sync.Mutex<StdinReader>>): Transport needs { std.sys.Stdio } {
-    fn send(method: Method, url: str, headers: [host.Header], body_type: Option<str>, body: [u8]) -> Response fails { Error } {
+priv layer BridgeTransport(reader_slot: std.sync.Shared<std.sync.Mutex<StdinReader>>): sync.Transport needs { std.sys.Stdio } {
+    fn send(method: sync.Method, url: str, headers: [host.Header], body_type: Option<str>, body: [u8]) -> sync.Response fails { sync.Error } {
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_str("rpc", "http")
@@ -704,13 +863,13 @@ priv layer BridgeTransport(reader_slot: std.sync.Shared<std.sync.Mutex<StdinRead
             w.end_array()
         }
         w.end_array()
-        write_opt_str(mut w, "body_type", body_type)
-        w.field_str("body_b64", base64_encode(body))
+        sync.write_opt_str(mut w, "body_type", body_type)
+        w.field_str("body_b64", sync.base64_encode(body))
         w.end_object()
         write_stdout_line(w.finish())
 
         let resp_line_opt = std.sync.Shared.with_mutex(reader_slot) { mut r => r.read_line() }
-        let .Some(resp_line) = resp_line_opt else { fail Error.Offline }
+        let .Some(resp_line) = resp_line_opt else { fail sync.Error.Offline }
         let cur = std.json.Cursor.new(std.bytes.of_str(resp_line).view_of())
         let status: u16 = 0u16
         let body_b64 = ""
@@ -725,122 +884,160 @@ priv layer BridgeTransport(reader_slot: std.sync.Shared<std.sync.Mutex<StdinRead
         } catch {
             std.json.Bad { .. } => false
         }
-        if offline { fail Error.Offline }
-        let body_bytes = base64_decode(body_b64) ?? []
-        Response { status, body: body_bytes }
+        if offline { fail sync.Error.Offline }
+        let body_bytes = sync.base64_decode(body_b64) ?? []
+        sync.Response { status, body: body_bytes }
     }
 }
 
-priv fn handle_worker_bridge(line: str, reader_slot: std.sync.Shared<std.sync.Mutex<StdinReader>>) -> str needs { Sha256, Random, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+priv fn client_err_msg(e: sync.ClientError) -> str {
+    match e {
+        .SignedOut => "SignedOut"
+        .Cancelled => "Cancelled"
+        .Keychain { message } => "Keychain: $message"
+        .Io { message } => "Io: $message"
+        .Sync { message } => "Sync: $message"
+    }
+}
+
+priv fn handle_worker_bridge(line: str, reader_slot: std.sync.Shared<std.sync.Mutex<StdinReader>>) -> str needs { host.Hash, host.Random, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
     let server = ""
     let root = ""
+    let feed_url = ""
+    let readwise_token = ""
     let _ = try {
         while cur.next_field()? is .Some(f) {
             if f.key_eq("server") { server = f.value.as_str()? }
             else if f.key_eq("root") { root = f.value.as_str()? }
+            else if f.key_eq("feed_url") { feed_url = f.value.as_str()? }
+            else if f.key_eq("readwise_token") { readwise_token = f.value.as_str()? }
         }
         true
     } catch {
         std.json.Bad { .. } => false
     }
 
-    provide { BridgeTransport(reader_slot), FsDocumentFolder, DummyParser } {
-        // Step 1: OAuth discovery, registration, and PKCE S256 authorize URL.
-        let begun_res = try begin_sign_in(server, "inkling://callback", "Inkling Blood Test")
-        let begun = match begun_res {
-            .Ok(b) => b
-            .Err(e) => return "{\"ok\":false,\"step\":\"begin\",\"error\":${std.json.encode(e.display())}}"
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+
+    provide { BridgeTransport(reader_slot), core.store.MemoryKeys(keys), DummyPdfParser, SimpleArticleParser, books.import.NoImages } {
+        // Step 1: OAuth discovery, registration, and PKCE S256 authorize URL via SyncClient.
+        let d0 = std.path.join(root, "wdev0")
+        let d1 = std.path.join(root, "wdev1")
+        let client0 = sync.SyncClient.open_with_server(d0, "mac", server, false)
+        let session_res = try client0.begin_sign_in("inkling://callback", "Inkling Blood Test")
+        let session = match session_res {
+            .Ok(s) => s
+            .Err(e) => return "{\"ok\":false,\"step\":\"begin\",\"error\":${std.json.encode(client_err_msg(e))}}"
         }
 
         // Ask the Worker test harness to perform consent + mocked Google callback and return the redirect URL.
         let ask = std.json.Writer.new()
         ask.begin_object()
         ask.field_str("rpc", "authorize")
-        ask.field_str("url", begun.url)
+        ask.field_str("url", session.url())
         ask.end_object()
         write_stdout_line(ask.finish())
 
         let cb_line_opt = std.sync.Shared.with_mutex(reader_slot) { mut r => r.read_line() }
-        let .Some(cb_line) = cb_line_opt else { return "{\"ok\":false,\"step\":\"cb_eof\"}" }
+        let .Some(cb_line) = cb_line_opt else {
+            session.close()
+            return "{\"ok\":false,\"step\":\"cb_eof\"}"
+        }
         let cb_url = json_str_field_pub(std.bytes.of_str(cb_line).view_of(), "callback_url") ?? ""
 
-        // Step 2: Trade authorization code + PKCE verifier for real OAuth tokens from Worker.
-        let sign_in_res = try begun.finish(cb_url)
-        let sign_in = match sign_in_res {
-            .Ok(s) => s
-            .Err(e) => return "{\"ok\":false,\"step\":\"finish\",\"error\":${std.json.encode(e.display())}}"
+        // Step 2: Trade authorization code + PKCE verifier for real OAuth tokens from Worker and store in MemoryKeys.
+        let fin_res = try client0.finish_sign_in(session, cb_url)
+        session.close()
+        if fin_res is .Err(e) {
+            return "{\"ok\":false,\"step\":\"finish\",\"error\":${std.json.encode(client_err_msg(e))}}"
+        }
+        if !client0.is_signed_in() {
+            return "{\"ok\":false,\"step\":\"not_signed_in\"}"
         }
 
         // Step 3: Refresh token exchange against real Worker.
+        let .Some(sign_in) = sync.SignIn.load() else {
+            return "{\"ok\":false,\"step\":\"load_sign_in\"}"
+        }
         let tok_res = try sign_in.token()
         let access_token = match tok_res {
             .Ok(t) => t
             .Err(e) => return "{\"ok\":false,\"step\":\"refresh\",\"error\":${std.json.encode(e.display())}}"
         }
-        let api = Api.new(sign_in.server, access_token)
+        let _ = try sign_in.save()
+        let api = sync.Api.new(sign_in.server, access_token)
 
         // Step 4: Two-device document sync (create, edit, conflict, delete) against real D1.
-        let d0 = std.path.join(root, "wdev0")
-        let d1 = std.path.join(root, "wdev1")
-        let st0 = DocState { device: "mac", documents: Map.new() }
-        let st1 = DocState { device: "phone", documents: Map.new() }
+        let docs0 = core.documents.Documents.new(d0)
+        let docs1 = core.documents.Documents.new(d1)
+        let st0 = sync.DocState { device: "mac", documents: Map.new() }
+        let st1 = sync.DocState { device: "phone", documents: Map.new() }
 
-        let _ = try DocumentFolder.write(d0, "1700000000001", "# First Draft\n\nWritten in Blood.")
+        let _ = try docs0.write("1700000000001", "# First Draft\n\nWritten in Blood.")
         if !disk_sync_docs(api, d0, mut st0) { return "{\"ok\":false,\"step\":\"doc_up_0\"}" }
         if !disk_sync_docs(api, d1, mut st1) { return "{\"ok\":false,\"step\":\"doc_down_1\"}" }
-        let d1_text = DocumentFolder.read(d1, "1700000000001") ?? ""
+        let d1_text = docs1.read("1700000000001") ?? ""
         if d1_text != "# First Draft\n\nWritten in Blood." {
             return "{\"ok\":false,\"step\":\"doc_verify_1\"}"
         }
 
         // Create concurrent conflict on both devices and verify BOTH texts survive.
-        let _ = try DocumentFolder.write(d0, "1700000000001", "# Mac Edit\n\nMac paragraph.")
-        let _ = try DocumentFolder.write(d1, "1700000000001", "# Phone Edit\n\nPhone paragraph.")
+        let _ = try docs0.write("1700000000001", "# Mac Edit\n\nMac paragraph.")
+        let _ = try docs1.write("1700000000001", "# Phone Edit\n\nPhone paragraph.")
         if !disk_sync_docs(api, d0, mut st0) { return "{\"ok\":false,\"step\":\"conflict_0\"}" }
         if !disk_sync_docs(api, d1, mut st1) { return "{\"ok\":false,\"step\":\"conflict_1\"}" }
         if !disk_sync_docs(api, d0, mut st0) { return "{\"ok\":false,\"step\":\"conflict_0b\"}" }
-        let d0_docs = DocumentFolder.list(d0)
-        let d1_docs = DocumentFolder.list(d1)
+        let d0_docs = docs0.list()
+        let d1_docs = docs1.list()
         if d0_docs.len() != 2 || d1_docs.len() != 2 {
             return "{\"ok\":false,\"step\":\"conflict_count\",\"d0\":${d0_docs.len()},\"d1\":${d1_docs.len()}}"
+        }
+
+        // Delete one doc on dev0, sync to dev1.
+        let _ = try docs0.remove("1700000000001")
+        if !disk_sync_docs(api, d0, mut st0) { return "{\"ok\":false,\"step\":\"doc_del_0\"}" }
+        if !disk_sync_docs(api, d1, mut st1) { return "{\"ok\":false,\"step\":\"doc_del_1\"}" }
+        if docs1.list().len() != 1 {
+            return "{\"ok\":false,\"step\":\"doc_del_verify\",\"d1\":${docs1.list().len()}}"
         }
 
         // Step 5: Book upload (file + chapters + image + cover + row) + position + highlights -> dev1 downloads all!
         let lib0_dir = std.path.join(d0, "library")
         let lib1_dir = std.path.join(d1, "library")
-        let lib0 = Library.open(lib0_dir) ?? return "{\"ok\":false,\"step\":\"lib0_open\"}"
-        let lib1 = Library.open(lib1_dir) ?? return "{\"ok\":false,\"step\":\"lib1_open\"}"
-        let bid = book_id(b"Worker Book")
-        let book = Book {
+        let lib0 = books.library.Library.open(lib0_dir) ?? return "{\"ok\":false,\"step\":\"lib0_open\"}"
+        let lib1 = books.library.Library.open(lib1_dir) ?? return "{\"ok\":false,\"step\":\"lib1_open\"}"
+        let bid = books.import.book_id(b"Worker Book")
+        let book = books.book.Book {
             id: bid.clone(),
             title: "Worker Book",
             author: .Some("Toby"),
-            format: Format.Epub,
-            parser: BOOK_PARSER,
-            chapters: [Chapter { title: .Some("Intro"), text: "Hello Worker.\n\n![Img](images/${bid.value}/1.png \"Pic\")\n" }],
+            format: books.book.Format.Epub,
+            parser: books.book.PARSER,
+            chapters: [books.book.Chapter { title: .Some("Intro"), text: "Hello Worker.\n\n![Img](images/${bid.value}/1.png \"Pic\")\n" }],
             source: .None,
         }
-        let _ = try store_book(lib0_dir, book)
-        let _ = try std.sys.Fs.make_dir_all(std.path.join(lib0_dir, image_dir(bid)))
-        let _ = try write_atomic(std.path.join(std.path.join(lib0_dir, image_dir(bid)), "1.png"), b"\x89PNG\r\n\x1a\npng")
+        let _ = try store_book_json(lib0_dir, book)
+        let _ = try std.sys.Fs.make_dir_all(std.path.join(lib0_dir, books.import.image_dir(bid)))
+        let _ = try books.library.write_atomic(std.path.join(std.path.join(lib0_dir, books.import.image_dir(bid)), "1.png"), b"\x89PNG\r\n\x1a\npng")
         let cov = "${bid.value}.jpg"
-        let _ = try write_atomic(std.path.join(std.path.join(lib0_dir, "covers"), cov), b"\xff\xd8\xffcov")
-        let _ = try lib0.record(Entry {
+        let _ = try sync.write_atomic_mkdir(std.path.join(std.path.join(lib0_dir, "covers"), cov), b"\xff\xd8\xffcov")
+        let _ = try lib0.record(books.library.Entry {
             id: bid.clone(),
             title: "Worker Book",
             author: .Some("Toby"),
-            format: Format.Epub,
-            position: Position { chapter: 0, fraction: 0.4f32 },
+            format: books.book.Format.Epub,
+            position: books.book.Position { chapter: 0, fraction: 0.4f32 },
             added: 1_700_000_000,
             chapters: 1,
             cover: .Some(cov),
             position_at: 1_700_000_100_000,
         })
-        let hl = Highlight { chapter: 0, start: 0, end: 13, words: "Hello Worker.", made: 1_700_000_200_000 }
+        let hl = books.highlights.Highlight { chapter: 0, start: 0, end: 13, words: "Hello Worker.", made: 1_700_000_200_000 }
         let _ = try lib0.set_highlights(bid, [hl.clone()])
 
-        let up_res = try library_sync(api, lib0_dir)
+        let up_res = try sync.library_sync(api, lib0_dir)
         let up_out = match up_res {
             .Ok(o) => o
             .Err(e) => return "{\"ok\":false,\"step\":\"lib_up\",\"error\":${std.json.encode(e.display())}}"
@@ -849,34 +1046,214 @@ priv fn handle_worker_bridge(line: str, reader_slot: std.sync.Shared<std.sync.Mu
             return "{\"ok\":false,\"step\":\"lib_up_problems\",\"problems\":${std.json.encode(up_out.problems)}}"
         }
 
-        let dn_res = try library_sync(api, lib1_dir)
+        let dn_res = try sync.library_sync(api, lib1_dir)
         let dn_out = match dn_res {
             .Ok(o) => o
             .Err(e) => return "{\"ok\":false,\"step\":\"lib_dn\",\"error\":${std.json.encode(e.display())}}"
         }
         apply_lib_outcome(mut lib1, move dn_out)
         if lib1.entries().len != 1 { return "{\"ok\":false,\"step\":\"lib_dn_count\"}" }
-        if lib1.highlights(bid) != [hl] { return "{\"ok\":false,\"step\":\"lib_dn_hl\"}" }
-        let loaded_img = std.sys.Fs.read(std.path.join(std.path.join(lib1_dir, image_dir(bid)), "1.png")) ?? []
+        if lib1.highlights(bid) != [hl.clone()] { return "{\"ok\":false,\"step\":\"lib_dn_hl\"}" }
+        let loaded_img = std.sys.Fs.read(std.path.join(std.path.join(lib1_dir, books.import.image_dir(bid)), "1.png")) ?? []
         if loaded_img != b"\x89PNG\r\n\x1a\npng" { return "{\"ok\":false,\"step\":\"lib_dn_img\"}" }
 
-        // Step 6: Readwise status + feeds list + save_url with HTML against real Worker!
-        let rw_res = try readwise(mut sign_in, .None)
-        if rw_res != .Ok(false) { return "{\"ok\":false,\"step\":\"readwise\"}" }
-        let feeds_res = try feeds(mut sign_in)
-        if !(feeds_res is .Ok(_)) { return "{\"ok\":false,\"step\":\"feeds\"}" }
-        let save_res = try save_url(mut sign_in, "https://example.com/blood-worker-test", .Some("<!doctype html><html><title>Saved</title><body><article><p>Hello from Blood client to real Worker.</p></article></body></html>"))
+        // Step 5b: 505 highlights batching (500 + 5) + Article with artwork (0.lead + 0.icon) + artwork_repair against real Worker!
+        let big_hls: Vec<books.highlights.Highlight> = [hl.clone()]
+        for i in 1u64..505u64 {
+            big_hls.push(books.highlights.Highlight {
+                chapter: 0,
+                start: i,
+                end: i + 1,
+                words: "H$i",
+                made: 1_700_000_200_000 + i,
+            })
+        }
+        let _ = try lib0.set_highlights(bid, big_hls.view_of())
+
+        let art_url = "https://shore.example/worker-art"
+        let aid = books.import.book_id(std.bytes.of_str(art_url).view_of())
+        let art_book = books.book.Book {
+            id: aid.clone(),
+            title: "Worker Article",
+            author: .Some("Ana"),
+            format: books.book.Format.Article,
+            parser: books.book.PARSER,
+            chapters: [books.book.Chapter { title: .None, text: "# Worker Article\n\nWaves rolled in.\n" }],
+            source: .Some(books.book.Source { url: art_url, site: .Some("Shore"), published: .None, excerpt: .Some("Lead") }),
+        }
+        let _ = try store_book_json(lib0_dir, art_book)
+        let lead_res = try books.library.store_artwork(lib0_dir, aid, books.import.Artwork.Lead, b"\xff\xd8\xfflead")
+        let lead_rel: Option<str> = match lead_res { .Ok(v) => v, .Err(_) => .None }
+        let icon_res = try books.library.store_artwork(lib0_dir, aid, books.import.Artwork.Icon, b"\x89PNG\r\n\x1a\nicon")
+        let icon_rel: Option<str> = match icon_res { .Ok(v) => v, .Err(_) => .None }
+        let _ = try lib0.record(books.library.Entry {
+            id: aid.clone(),
+            title: "Worker Article",
+            author: .Some("Ana"),
+            format: books.book.Format.Article,
+            position: books.book.Position { chapter: 0, fraction: 0.0f32 },
+            added: 1_700_000_005,
+            chapters: 1,
+            cover: .None,
+            position_at: 0,
+            site: .Some("Shore"),
+            words: 5,
+            excerpt: .Some("Lead"),
+            picture: lead_rel,
+            icon: icon_rel,
+            inbox: true,
+        })
+
+        let up2_res = try sync.library_sync(api, lib0_dir)
+        let up2_out = match up2_res {
+            .Ok(o) => o
+            .Err(e) => return "{\"ok\":false,\"step\":\"lib_up2\",\"error\":${std.json.encode(e.display())}}"
+        }
+        if !up2_out.problems.is_empty() {
+            return "{\"ok\":false,\"step\":\"lib_up2_problems\",\"problems\":${std.json.encode(up2_out.problems)}}"
+        }
+
+        let dn2_res = try sync.library_sync(api, lib1_dir)
+        let dn2_out = match dn2_res {
+            .Ok(o) => o
+            .Err(e) => return "{\"ok\":false,\"step\":\"lib_dn2\",\"error\":${std.json.encode(e.display())}}"
+        }
+        apply_lib_outcome(mut lib1, move dn2_out)
+        if lib1.highlights(bid).len() != 505 {
+            return "{\"ok\":false,\"step\":\"lib_dn2_hl_count\",\"n\":${lib1.highlights(bid).len()}}"
+        }
+        let .Some(art1) = lib1.entry(aid) else {
+            return "{\"ok\":false,\"step\":\"lib_dn2_art_missing\"}"
+        }
+        let .Some(icon1_path) = lib1.icon_path(art1) else {
+            return "{\"ok\":false,\"step\":\"lib_dn2_icon_missing\"}"
+        }
+        if (std.sys.Fs.read(icon1_path) ?? []) != b"\x89PNG\r\n\x1a\nicon" {
+            return "{\"ok\":false,\"step\":\"lib_dn2_icon_bytes\"}"
+        }
+        // Delete icon on dev1 and prove artwork_repair recovers it from real Worker!
+        let _ = try std.sys.Fs.remove(icon1_path)
+        let rep_res = try sync.library_sync(api, lib1_dir)
+        let rep_out = match rep_res {
+            .Ok(o) => o
+            .Err(e) => return "{\"ok\":false,\"step\":\"lib_repair\",\"error\":${std.json.encode(e.display())}}"
+        }
+        if rep_out.artwork.len() != 1 || (std.sys.Fs.read(icon1_path) ?? []) != b"\x89PNG\r\n\x1a\nicon" {
+            return "{\"ok\":false,\"step\":\"lib_repair_verify\"}"
+        }
+        apply_lib_outcome(mut lib1, move rep_out)
+
+        // Step 5c: Full SyncClient.fetch() + SyncClient.apply() (exercises sync.run + /v1/readwise + refresh rotation).
+        let fetch_res = try client0.fetch()
+        let pending = match fetch_res {
+            .Ok(p) => p
+            .Err(e) => return "{\"ok\":false,\"step\":\"client_fetch\",\"error\":${std.json.encode(client_err_msg(e))}}"
+        }
+        let apply_res = try client0.apply(mut pending, mut lib0, .None, [])
+        if apply_res is .Err(e) {
+            return "{\"ok\":false,\"step\":\"client_apply\",\"error\":${std.json.encode(client_err_msg(e))}}"
+        }
+
+        // Step 6: Save URL -> incoming sync imports & settles it on dev1!
+        let save_res = try client0.save_url("https://example.com/blood-worker-test", .Some("<!doctype html><html><head><title>Saved</title></head><body><article><p>Hello from Blood client to real Worker.</p></article></body></html>"))
         let saved = match save_res {
             .Ok(s) => s
-            .Err(e) => return "{\"ok\":false,\"step\":\"save_url\",\"error\":${std.json.encode(e.display())}}"
+            .Err(e) => return "{\"ok\":false,\"step\":\"save_url\",\"error\":${std.json.encode(client_err_msg(e))}}"
         }
         if saved.status != "waiting" { return "{\"ok\":false,\"step\":\"save_status\"}" }
 
-        "{\"ok\":true,\"docs\":2,\"books\":1,\"highlights\":1,\"saved_id\":${std.json.encode(saved.id)}}"
+        let inc_res = try sync.library_sync(api, lib1_dir)
+        let inc_out = match inc_res {
+            .Ok(o) => o
+            .Err(e) => return "{\"ok\":false,\"step\":\"inc_sync\",\"error\":${std.json.encode(e.display())}}"
+        }
+        if inc_out.imported.len() != 1 {
+            return "{\"ok\":false,\"step\":\"inc_count\",\"n\":${inc_out.imported.len()}}"
+        }
+        apply_lib_outcome(mut lib1, move inc_out)
+
+        // Step 7: Readwise connect + status + disconnect (with mocked upstream Readwise API in Worker harness).
+        let rw_connected = false
+        if !readwise_token.is_empty() {
+            let rw_conn = try client0.connect_readwise(readwise_token)
+            match rw_conn {
+                .Ok(c) if c => { rw_connected = true }
+                .Ok(_) => return "{\"ok\":false,\"step\":\"rw_connect_false\"}"
+                .Err(e) => return "{\"ok\":false,\"step\":\"rw_connect\",\"error\":${std.json.encode(client_err_msg(e))}}"
+            }
+        }
+        let rw_disc = try client0.disconnect_readwise()
+        if rw_disc != .Ok(false) { return "{\"ok\":false,\"step\":\"rw_disconnect\"}" }
+
+        // Step 8: Feeds follow + list + unfollow (with mocked upstream feed in Worker harness).
+        let followed_title = ""
+        if !feed_url.is_empty() {
+            let f_res = try client0.follow_feed(feed_url)
+            let feed = match f_res {
+                .Ok(f) => f
+                .Err(e) => return "{\"ok\":false,\"step\":\"follow_feed\",\"error\":${std.json.encode(client_err_msg(e))}}"
+            }
+            followed_title = feed.title.clone()
+            let list_res = try client0.feeds()
+            match list_res {
+                .Ok(list) if list.len() == 1 && list[0].id == feed.id => {}
+                _ => return "{\"ok\":false,\"step\":\"feeds_list_after_follow\"}"
+            }
+            let unf_res = try client0.unfollow_feed(feed.id)
+            if unf_res is .Err(e) {
+                return "{\"ok\":false,\"step\":\"unfollow_feed\",\"error\":${std.json.encode(client_err_msg(e))}}"
+            }
+            let after_res = try client0.feeds()
+            match after_res {
+                .Ok(list) if list.is_empty() => {}
+                _ => return "{\"ok\":false,\"step\":\"feeds_list_after_unfollow\"}"
+            }
+        } else {
+            let list_res = try client0.feeds()
+            if !(list_res is .Ok(_)) { return "{\"ok\":false,\"step\":\"feeds\"}" }
+        }
+
+        // Step 8b: Verify real Worker 401 on invalid bearer token maps to Error.SignedOut,
+        // and invalid refresh token maps to Error.SignedOut.
+        let bad_api = sync.Api.new(server, "invalid-bearer-token")
+        let bad_res = try bad_api.send(sync.Method.Get, "/v1/documents", sync.Body.None)
+        if bad_res != .Err(sync.Error.SignedOut) {
+            return "{\"ok\":false,\"step\":\"bad_bearer_not_signed_out\"}"
+        }
+        let bad_sign_in = sync.SignIn { server: server.clone(), client_id: sign_in.client_id.clone(), refresh_token: "revoked-refresh-token" }
+        let bad_ref = try bad_sign_in.token()
+        if bad_ref != .Err(sync.Error.SignedOut) {
+            return "{\"ok\":false,\"step\":\"bad_refresh_not_signed_out\"}"
+        }
+
+        // Step 9: Sign-out clears credentials and subsequent operations fail SignedOut without hitting network.
+        let so_res = try client0.sign_out()
+        if so_res is .Err(e) {
+            return "{\"ok\":false,\"step\":\"sign_out\",\"error\":${std.json.encode(client_err_msg(e))}}"
+        }
+        if client0.is_signed_in() {
+            return "{\"ok\":false,\"step\":\"still_signed_in\"}"
+        }
+        let after_so = try client0.feeds()
+        if after_so != .Err(sync.ClientError.SignedOut) {
+            return "{\"ok\":false,\"step\":\"post_sign_out\"}"
+        }
+
+        let out_w = std.json.Writer.new()
+        out_w.begin_object()
+        out_w.field_bool("ok", true)
+        out_w.field_u64("docs", 1)
+        out_w.field_u64("books", lib1.entries().len)
+        out_w.field_u64("highlights", lib1.highlights(bid).len())
+        out_w.field_str("saved_id", saved.id)
+        out_w.field_bool("readwise_tested", rw_connected)
+        out_w.field_str("followed_title", followed_title)
+        out_w.end_object()
+        out_w.finish()
     }
 }
 
-priv fn json_str_field_pub(bytes: [u8], key: str) -> Option<str> {
+pub fn json_str_field_pub(bytes: [u8], key: str) -> Option<str> {
     let cur = std.json.Cursor.new(bytes)
     try {
         if !(cur.kind()? is .Object) { return .None }
@@ -895,14 +1272,14 @@ priv fn json_str_field_pub(bytes: [u8], key: str) -> Option<str> {
 // Entry point
 // ---------------------------------------------------------------------------
 
-pub fn compare_main() -> u8 {
+pub fn main() -> u8 {
     provide { std.sys.Host } {
         let rng = std.sync.Shared.new_mutex(0x5eed_cafe_1234_5678u64)
         defer std.sync.Shared.release_mutex(move rng)
         let reader_slot = std.sync.Shared.new_mutex(StdinReader.new())
         defer std.sync.Shared.release_mutex(move reader_slot)
 
-        provide { PureSha256, TestRandom(rng) } {
+        provide { host.PureHash, sync.TestRandom(rng) } {
             loop {
                 let line_opt = std.sync.Shared.with_mutex(reader_slot) { mut r => r.read_line() }
                 let .Some(line) = line_opt else { break }
@@ -912,6 +1289,12 @@ pub fn compare_main() -> u8 {
                     handle_doc_seq(line)
                 } else if mode == "disk_seq" {
                     handle_disk_seq(line)
+                } else if mode == "lib_seq" {
+                    handle_lib_seq(line)
+                } else if mode == "account_seq" {
+                    handle_account_seq(line)
+                } else if mode == "client_seq" {
+                    handle_client_seq(line)
                 } else if mode == "cross_read" {
                     handle_cross_read(line)
                 } else if mode == "worker_bridge" {

@@ -87,7 +87,7 @@ pub struct StagedIncoming {
 }
 
 /// Stages a raw HTML article (from `/save`, a feed, or a newsletter) into a fake server JSON file.
-pub fn stage_fake_incoming(server_file: str, item: StagedIncoming) -> str needs { Sha256, std.sys.Fs } {
+pub fn stage_fake_incoming(server_file: str, item: StagedIncoming) -> str needs { host.Hash, std.sys.Fs } {
     let fake = Fake.at(server_file)
     let html_bytes = std.bytes.of_str(item.html)
     let id = fake.stage_incoming(item.source, item.destination, item.url, item.title, html_bytes.view_of())
@@ -103,19 +103,19 @@ pub struct SyncClient {
     pub headless: bool
 }
 
-pub fn SyncClient.open(data_dir: str, device_kind: str) -> SyncClient needs { std.sys.Env, std.sys.Fs, Random } {
-    let is_headless = headless()
+pub fn SyncClient.open(data_dir: str, device_kind: str) -> SyncClient needs { std.sys.Env, std.sys.Fs, host.Random } {
+    let is_headless = core.store.headless()
     let server = if is_headless { FAKE_SERVER } else { SERVER }
     let state = load_state(data_dir, device_kind)
     SyncClient { data_dir: data_dir.clone(), server, state, headless: is_headless }
 }
 
-pub fn SyncClient.open_fake(data_dir: str, device_kind: str) -> SyncClient needs { std.sys.Fs, Random } {
+pub fn SyncClient.open_fake(data_dir: str, device_kind: str) -> SyncClient needs { std.sys.Fs, host.Random } {
     let state = load_state(data_dir, device_kind)
     SyncClient { data_dir: data_dir.clone(), server: FAKE_SERVER, state, headless: true }
 }
 
-pub fn SyncClient.open_with_server(data_dir: str, device_kind: str, server: str, is_headless: bool) -> SyncClient needs { std.sys.Fs, Random } {
+pub fn SyncClient.open_with_server(data_dir: str, device_kind: str, server: str, is_headless: bool) -> SyncClient needs { std.sys.Fs, host.Random } {
     let state = load_state(data_dir, device_kind)
     SyncClient { data_dir: data_dir.clone(), server: server.clone(), state, headless: is_headless }
 }
@@ -123,10 +123,7 @@ pub fn SyncClient.open_with_server(data_dir: str, device_kind: str, server: str,
 pub fn SyncClient.is_headless(c: SyncClient) -> bool { c.headless }
 
 pub fn SyncClient.is_signed_in(_c: SyncClient) -> bool needs { host.Secrets } {
-    match host.Secrets.get(SECRET_SERVER_SIGN_IN) ?? .None {
-        .Some(v) => !v.trim().is_empty()
-        .None => false
-    }
+    core.store.Secret.ServerSignIn.has()
 }
 
 /// The MCP endpoint URL for external agents (`<server>/mcp`), while signed in.
@@ -151,7 +148,7 @@ pub fn SyncClient.fake_callback_url(c: SyncClient, authorize_url: str) -> Option
 }
 
 /// Starts OAuth sign-in with an explicit redirect URI (iPhone: `inkling://callback`).
-pub fn SyncClient.begin_sign_in(c: SyncClient, redirect_uri: str, client_name: str) -> SignInSession needs { Transport, Sha256, Random } fails { ClientError } {
+pub fn SyncClient.begin_sign_in(c: SyncClient, redirect_uri: str, client_name: str) -> SignInSession needs { Transport, host.Hash, host.Random } fails { ClientError } {
     let begun = try {
         sync.begin_sign_in(c.server, redirect_uri, client_name)?
     } catch {
@@ -165,7 +162,7 @@ pub fn SyncClient.begin_sign_in(c: SyncClient, redirect_uri: str, client_name: s
 }
 
 /// Starts OAuth sign-in with a one-time localhost listener (Mac: system browser).
-pub fn SyncClient.begin_loopback_sign_in(c: SyncClient, client_name: str) -> SignInSession needs { Transport, Sha256, Random, std.sys.Net } fails { ClientError } {
+pub fn SyncClient.begin_loopback_sign_in(c: SyncClient, client_name: str) -> SignInSession needs { Transport, host.Hash, host.Random, std.sys.Net } fails { ClientError } {
     let listener = try {
         Loopback.bind()?
     } catch {
@@ -231,7 +228,7 @@ pub fn SyncClient.wait_and_finish_loopback(_c: SyncClient, move session: SignInS
 /// Removes the server sign-in from the Keychain (or memory in headless runs).
 pub fn SyncClient.sign_out(_c: SyncClient) needs { host.Secrets } fails { ClientError } {
     try {
-        host.Secrets.remove(SECRET_SERVER_SIGN_IN)?
+        core.store.Secret.ServerSignIn.remove()?
     } catch {
         host.SecretError { message } => fail ClientError.Keychain { message }
     }
@@ -247,7 +244,7 @@ priv fn save_rotated(sign_in: SignIn) needs { host.Secrets } {
 
 /// Runs one sync pass off the main thread without touching the app's live index or open document.
 /// Signed out, nothing leaves the device.
-pub fn SyncClient.fetch(c: SyncClient) -> PendingSync needs { Transport, host.Secrets, Sha256, DocumentFolder, BookParser, std.sys.Fs, std.sys.Clock } fails { ClientError } {
+pub fn SyncClient.fetch(c: SyncClient) -> PendingSync needs { Transport, host.Secrets, host.Hash, std.sys.Random, books.import.PdfParser, books.import.ArticleParser, books.import.ImageFetcher, std.sys.Fs, std.sys.Clock } fails { ClientError } {
     let .Some(sign_in) = SignIn.load() else {
         fail ClientError.SignedOut
     }
@@ -255,7 +252,7 @@ pub fn SyncClient.fetch(c: SyncClient) -> PendingSync needs { Transport, host.Se
         run(mut sign_in, c.state, c.data_dir)?
     } catch {
         Error.SignedOut => {
-            let _ = try host.Secrets.remove(SECRET_SERVER_SIGN_IN)
+            let _ = try core.store.Secret.ServerSignIn.remove()
             fail ClientError.SignedOut
         }
         e => {
@@ -266,18 +263,20 @@ pub fn SyncClient.fetch(c: SyncClient) -> PendingSync needs { Transport, host.Se
     PendingSync { inner: .Some((sign_in, synced)) }
 }
 
-priv layer PageDisk(data_dir: str, held: Set<str>, open: Option<str>): Disk needs { DocumentFolder } {
+priv layer PageDisk(data_dir: str, held: Set<str>, open: Option<str>): Disk needs { std.sys.Fs } {
     fn read(id: str) -> Option<str> {
-        let res = try DocumentFolder.read(data_dir, id)
+        let folder = core.documents.Documents.new(data_dir)
+        let res = try folder.read(id)
         match res {
             .Ok(text) => .Some(text)
             .Err(_) => .None
         }
     }
     fn write(id: str, text: str, saved_at: u64) fails { DiskError } {
+        let folder = core.documents.Documents.new(data_dir)
         let ts = std.time.Timestamp { ns: saved_at.to_i64() * 1_000_000 }
         try {
-            DocumentFolder.restore(data_dir, id, text, ts)?
+            folder.restore(id, text, ts)?
         } catch {
             e => fail DiskError { message: io_err_msg(e) }
         }
@@ -286,8 +285,9 @@ priv layer PageDisk(data_dir: str, held: Set<str>, open: Option<str>): Disk need
         if open == .Some(id.clone()) {
             fail DiskError { message: "open" }
         }
+        let folder = core.documents.Documents.new(data_dir)
         try {
-            DocumentFolder.remove(data_dir, id)?
+            folder.remove(id)?
         } catch {
             e => fail DiskError { message: io_err_msg(e) }
         }
@@ -302,10 +302,10 @@ priv layer PageDisk(data_dir: str, held: Set<str>, open: Option<str>): Disk need
 pub fn SyncClient.apply(
     mut c: SyncClient,
     mut pending: PendingSync,
-    mut library: Library,
+    mut library: books.library.Library,
     open_doc: Option<str>,
     held_docs: [str],
-) -> SyncReport needs { host.Secrets, Sha256, DocumentFolder, std.sys.Fs, std.sys.Clock } fails { ClientError } {
+) -> SyncReport needs { host.Secrets, host.Hash, std.sys.Fs, std.sys.Clock } fails { ClientError } {
     let taken = std.mem.take(mut pending.inner)
     let .Some((sign_in, synced)) = taken else {
         fail ClientError.Sync { message: "That sync was already applied." }
@@ -401,7 +401,7 @@ pub fn SyncClient.apply(
     }
 }
 
-priv fn has_highlight_in(list: [Highlight], h: Highlight) -> bool {
+priv fn has_highlight_in(list: [books.highlights.Highlight], h: books.highlights.Highlight) -> bool {
     for x in list {
         if highlight_same(x, h) { return true }
     }
@@ -419,7 +419,7 @@ priv fn with_sign_in<T: std.Clone>(op: (mut SignIn) -> Result<T, Error> from {})
             value.clone()
         }
         .Err(Error.SignedOut) => {
-            let _ = try host.Secrets.remove(SECRET_SERVER_SIGN_IN)
+            let _ = try core.store.Secret.ServerSignIn.remove()
             fail ClientError.SignedOut
         }
         .Err(e) => {

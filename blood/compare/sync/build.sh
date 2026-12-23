@@ -1,28 +1,49 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-export PATH="$HOME/.blood/bin:/opt/homebrew/opt/rustup/bin:$PATH"
+export PATH="$HOME/.blood/bin:$HOME/.cargo/bin:$PATH"
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 
-mkdir -p target/runner/host target/runner/sync
-cp ../../host/package.blood ../../host/host.blood target/runner/host/
-cp ../../sync/contracts.blood \
-   ../../sync/transport.blood \
-   ../../sync/api.blood \
-   ../../sync/account.blood \
-   ../../sync/documents.blood \
-   ../../sync/artwork.blood \
-   ../../sync/library.blood \
-   ../../sync/fake.blood \
-   ../../sync/sync.blood \
-   ../../sync/client.blood \
-   driver.blood \
-   target/runner/sync/
-cat > target/runner/sync/package.blood <<'EOF'
-Package { name: "sync", version: "0.1.0", entry: "sync.compare_main", deps: [Dep { name: "host" }] }
+ROOT="$(cd ../.. && pwd)"
+rm -rf target/runner
+mkdir -p target/runner/compare_sync target/runner/importing
+for pkg in host core books html sync; do
+    mkdir -p "target/runner/$pkg"
+    cp "$ROOT/$pkg"/*.blood "target/runner/$pkg/"
+done
+cp "$ROOT/importing/article.blood" target/runner/importing/article.blood
+cp "$ROOT/package.lock" target/runner/package.lock
+cp driver.blood lib_driver.blood target/runner/compare_sync/
+
+cat > target/runner/importing/package.blood <<'EOF'
+Package {
+    name: "importing"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "host" }
+        Dep { name: "books" }
+        Dep { name: "html" }
+    ]
+}
+EOF
+cat > target/runner/compare_sync/package.blood <<'EOF'
+Package {
+    name: "compare_sync"
+    version: "0.1.0"
+    entry: "compare_sync.main"
+    deps: [
+        Dep { name: "host" }
+        Dep { name: "core" }
+        Dep { name: "books" }
+        Dep { name: "importing" }
+        Dep { name: "sync" }
+    ]
+}
 EOF
 cat > target/runner/workspace.blood <<'EOF'
-Workspace { members: ["host", "sync"] }
+Workspace { members: ["host", "core", "books", "html", "importing", "sync", "compare_sync"] }
 EOF
 
-(cd target/runner && blood build sync.compare_main -o ../sync-driver)
-cargo build --release -q -j 2
+(cd target/runner && blood build compare_sync.main -o ../sync-driver)
+cargo build --release -q
