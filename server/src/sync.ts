@@ -15,6 +15,7 @@ import { listBookHighlights, listHighlights, upsertHighlights } from "./highligh
 import { BOOK_ID, COVER_NAME, DOCUMENT_ID, FEED_ID, IMAGE_NAME, INCOMING_ID, MAX_FILE_BYTES, Refused, json, readJson, whole } from "./http";
 import { connectReadwise, disconnectReadwise, readwiseStatus } from "./readwise";
 import { saveFromSync, settleIncoming } from "./save";
+import { decideSender, incomingFile, listSenders } from "./senders";
 
 type Captures = [path: string, first: string, second: string];
 
@@ -93,7 +94,7 @@ export async function serveSync(request: Request, env: Env, ctx: OAuthResourceCo
 
   if ((m = at(/^\/v1\/inbox\/([^/]+)$/u)) && method === "POST") return settleInbox(request, env, m[1]);
 
-  if ((m = at(/^\/v1\/incoming\/([^/]+)\/file$/u)) && method === "GET") return getFile(env, `incoming/${incomingId(m[1])}`);
+  if ((m = at(/^\/v1\/incoming\/([^/]+)\/file$/u)) && method === "GET") return incomingFile(env, incomingId(m[1]));
 
   if ((m = at(/^\/v1\/incoming\/([^/]+)$/u)) && method === "POST") return settleIncoming(request, env, incomingId(m[1]));
 
@@ -106,6 +107,12 @@ export async function serveSync(request: Request, env: Env, ctx: OAuthResourceCo
   }
 
   if ((m = at(/^\/v1\/feeds\/([^/]+)$/u)) && method === "DELETE") return unfollowFeed(env, feedId(m[1]));
+
+  if (pathname === "/v1/newsletters") {
+    if (method === "GET") return listSenders(env);
+
+    if (method === "POST") return decideSender(request, env);
+  }
 
   if (pathname === "/v1/readwise") {
     if (method === "GET") return json(await readwiseStatus(env));

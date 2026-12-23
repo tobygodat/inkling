@@ -9,6 +9,7 @@ enum SettingsTab: Hashable {
 /// sync, RSS/Atom feeds, reading/writing looks, AI provider and library.
 struct SettingsView: View {
     @Environment(Shelf.self) private var shelf
+    @Environment(Navigator.self) private var navigator
     @Environment(\.colorScheme) private var scheme
     @State private var tab: SettingsTab
 
@@ -69,6 +70,11 @@ struct SettingsView: View {
             }
         }
         .environment(\.palette, palette)
+        .onChange(of: navigator.settingsTab, initial: true) { _, asked in
+            guard let asked else { return }
+            tab = asked
+            navigator.settingsTab = nil
+        }
     }
 }
 #endif

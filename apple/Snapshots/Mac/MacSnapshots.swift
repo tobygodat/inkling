@@ -802,6 +802,30 @@ final class MacSnapshots {
         #expect(macShelf.inbox(.newsletters).map(\.title) == ["Sunday Reading Dispatch"], "a newsletter lands in the Inbox as a Newsletter")
         #expect(macShelf.inbox(.saved).map(\.title) == ["A Field Guide to Quiet Tools"], "a saved link lands in the Inbox as Saved")
 
+        // A new sender's letters wait until approved; mail that only claims the address is decided on by itself.
+        let letter = { (name: String, address: String, verified: Bool, title: String) in
+            stageFakeLetter(serverFile: serverFile.path, name: name, address: address, verified: verified, subject: title,
+                            html: newsletter.replacing("Sunday Reading Dispatch", with: title))
+        }
+        letter("The Evening Paper", "editor@paper.example", false, "Your account needs attention")
+        letter("Letters from the Shore", "ana@shore.example", true, "The Tide Table")
+        letter("Letters from the Shore", "ana@shore.example", true, "The Long Beach")
+        _ = await macShelf.account.syncNowAsync()
+        #expect(macShelf.inbox(.newsletters).count == 1 && macShelf.account.waitingSenders.map(\.letters) == [2, 1], "new senders' letters wait")
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            try await shoot(SettingsView(initialTab: .profile).environment(macShelf).environment(Navigator()), "\(name)-settings-newsletters", appearance, size: CGSize(width: 660, height: 560))
+            let navigator = Navigator()
+            navigator.section = .inbox
+            navigator.filter = .newsletters
+            try await shoot(RootView().environment(macShelf).environment(navigator), "\(name)-inbox-waiting-senders", appearance)
+        }
+        let ana = try #require(macShelf.account.waitingSenders.first { $0.address == "ana@shore.example" })
+        await macShelf.account.decide(ana, approve: true)
+        _ = await macShelf.account.syncNowAsync()
+        #expect(Set(macShelf.inbox(.newsletters).map(\.title)) == ["Sunday Reading Dispatch", "The Tide Table", "The Long Beach"], "approving brings in the letters that waited")
+        for sender in macShelf.account.waitingSenders { await macShelf.account.decide(sender, approve: false) }
+        #expect(macShelf.account.waitingSenders.isEmpty && macShelf.account.senders.map(\.state) == [.approved, .blocked])
+
         // 4. Render Inbox with feed items in Light and Dark.
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             let navigator = Navigator()
@@ -846,7 +870,7 @@ final class MacSnapshots {
 
         #expect(await phoneShelf.account.signInAsync())
         #expect(try phoneShelf.readDocument(docId) == firstDraft, "document written on device A arrives on device B")
-        #expect(phoneShelf.inbox(.feeds).count == 2 && phoneShelf.inbox(.newsletters).count == 1, "Inbox articles sync across devices as feeds and newsletters")
+        #expect(phoneShelf.inbox(.feeds).count == 2 && phoneShelf.inbox(.newsletters).count == 3, "Inbox articles sync across devices as feeds and newsletters")
         let phoneArticle = try #require(phoneShelf.inbox(.saved).first { $0.id == savedArticle.id })
         #expect(abs(phoneArticle.fraction - 0.45) < 0.01, "reading position syncs across devices")
         #expect(phoneShelf.highlights(savedArticle.id) == [passage], "highlights sync across devices")

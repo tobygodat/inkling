@@ -7,6 +7,7 @@ import SwiftUI
 enum PhoneRoute: Hashable {
     case profile
     case destination(PinnedShortcut)
+    case newsletters
     case sourceItems(String)
     case notebooks
     case notebook(String)
@@ -36,6 +37,10 @@ final class Navigator {
     var selection: String?
     /// The document open in Writing on the Mac, which the documents list highlights.
     var document: String?
+    #if os(macOS)
+    /// The tab Settings should open on, until it has.
+    var settingsTab: SettingsTab?
+    #endif
     #if os(iOS)
     var narrowing = InboxNarrowing()
     private var paths: [TabSlot: [PhoneRoute]] = [:]
@@ -162,6 +167,12 @@ final class Navigator {
     func openProfile() {
         guard activePath.isEmpty else { return }
         setPath([.profile], for: activeTabSlot)
+    }
+
+    /// Who may send newsletters, from the Inbox's own stack.
+    func openNewsletters() {
+        guard activePath.isEmpty else { return }
+        setPath([.newsletters], for: activeTabSlot)
     }
 
     // MARK: Pins

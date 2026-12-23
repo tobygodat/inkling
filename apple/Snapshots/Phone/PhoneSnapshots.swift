@@ -742,10 +742,28 @@ nonisolated final class PhoneSnapshots: XCTestCase {
 
             // 2. Sign in against the fake server (auto-syncs staged articles and remote doc).
             signIn.tap()
-            let newsletter = app.buttons["copy-newsletter-address"]
-            XCTAssertTrue(newsletter.waitForExistence(timeout: 10), "signed in, Profile has the newsletter address and Copy")
+            let newsletters = app.buttons["profile-newsletters"]
+            XCTAssertTrue(newsletters.waitForExistence(timeout: 10), "signed in, Profile has the newsletter address")
             sleep(1)
             shoot("\(name)-profile-signed-in")
+
+            // A new sender waits: approving lets their letter in, and mail that only claims an address is its own choice.
+            newsletters.tap()
+            let approve = app.buttons["approve-ana@shore.example"]
+            XCTAssertTrue(approve.waitForExistence(timeout: 10), "a new sender waits for approval")
+            XCTAssertTrue(app.buttons["copy-newsletter-address"].exists, "the address is here to copy")
+            sleep(1)
+            shoot("\(name)-newsletters")
+            for control in [approve, app.buttons["block-ana@shore.example"]] {
+                XCTAssertGreaterThanOrEqual(control.frame.height, 44, "\(control.label) has room for a finger")
+            }
+            app.buttons["block-unconfirmed editor@paper.example"].tap()
+            XCTAssertTrue(app.buttons["approve-unconfirmed editor@paper.example"].waitForExistence(timeout: 5))
+            approve.tap()
+            XCTAssertTrue(approve.waitForNonExistence(timeout: 10) && app.buttons["block-ana@shore.example"].exists, "approved, the sender moves to the approved ones")
+            sleep(1)
+            shoot("\(name)-newsletters-decided")
+            app.navigationBars.buttons.element(boundBy: 0).tap()
             app.buttons["settings"].tap()
             let signOut = app.buttons["sign-out"]
             XCTAssertTrue(signOut.waitForExistence(timeout: 10), "Sign in succeeds and shows signed-in settings")
@@ -805,6 +823,13 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             // 5. Feed posts, the newsletter and the saved link are in the Inbox, each under its filter.
             tapTab(app, "Inbox")
             XCTAssertTrue(row(app, "Notes on Local-First Software").waitForExistence(timeout: 10), "feed item lands in Inbox")
+            XCTAssertTrue(row(app, "Letters from the Shore").waitForExistence(timeout: 10), "the approved sender's letter lands in Inbox")
+            let waiting = app.buttons["waiting-senders"]
+            XCTAssertTrue(waiting.waitForExistence(timeout: 5), "the Inbox says someone still waits")
+            shoot("\(name)-inbox-waiting-sender")
+            waiting.tap()
+            XCTAssertTrue(app.buttons["approve-mara@field.example"].waitForExistence(timeout: 5), "and opens who")
+            app.navigationBars.buttons.element(boundBy: 0).tap()
             XCTAssertTrue(row(app, "Sunday Reading Dispatch").exists, "newsletter lands in Inbox")
             XCTAssertTrue(row(app, "A Field Guide to Quiet Tools").exists, "saved link lands in Inbox")
             let filter = app.otherElements["inbox-filter"]
@@ -875,6 +900,12 @@ nonisolated final class PhoneSnapshots: XCTestCase {
                 "incoming/feed-local-first": Data(feedHTML.utf8).base64EncodedString(),
                 "incoming/newsletter-sunday": Data(newsletterHTML.utf8).base64EncodedString(),
                 "incoming/save-quiet-tools": Data(savedHTML.utf8).base64EncodedString(),
+            ],
+            "held": [
+                ["address": "mara@field.example", "verified": true, "name": "Field Notes Weekly", "subject": "Please confirm your subscription", "html": newsletterHTML],
+                ["address": "editor@paper.example", "verified": false, "name": "The Evening Paper", "subject": "Your account needs attention", "html": newsletterHTML],
+                ["address": "ana@shore.example", "verified": true, "name": "Letters from the Shore", "subject": "Letters from the Shore",
+                 "html": newsletterHTML.replacing("Sunday Reading Dispatch", with: "Letters from the Shore")],
             ],
             "incoming": [
                 [

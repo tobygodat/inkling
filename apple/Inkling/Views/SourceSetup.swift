@@ -56,7 +56,7 @@ struct SourceSetup: View {
         NavigationStack {
             Form {
                 if kind == .newsletters {
-                    newsletters
+                    if shelf.account.signedIn { NewsletterSections() } else { newsletterSignIn }
                 } else {
                     inputs
                     filing
@@ -217,20 +217,12 @@ struct SourceSetup: View {
         .disabled(submitting)
     }
 
-    private var newsletters: some View {
+    private var newsletterSignIn: some View {
         SettingsCard {
-            if let address = shelf.account.newsletterAddress {
-                Text(address).textSelection(.enabled)
-                Button { shelf.account.copyNewsletterAddress() } label: {
-                    Label(shelf.account.copiedNewsletter ? "Copied" : "Copy address", systemImage: "doc.on.doc")
-                        .frame(minHeight: 44)
-                }
-            } else {
-                Button { shelf.account.signIn() } label: {
-                    Text("Sign in with Google").frame(maxWidth: .infinity)
-                }
-                .buttonStyle(InklingPrimaryButtonStyle())
+            Button { shelf.account.signIn() } label: {
+                Text("Sign in with Google").frame(maxWidth: .infinity)
             }
+            .buttonStyle(InklingPrimaryButtonStyle())
         }
     }
 

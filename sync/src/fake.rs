@@ -5,7 +5,7 @@
 
 use crate::account::{params, query};
 use crate::transport::{Method, Response, Transport};
-use crate::Error;
+use crate::{Error, NewsletterSender, SenderState};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,9 @@ pub struct State {
     pub inbox: Vec<InboxItem>,
     pub incoming: Vec<IncomingItem>,
     pub feeds: Vec<FeedRow>,
+    /// Senders the owner has decided on, and letters from those they haven't.
+    pub senders: Vec<NewsletterSender>,
+    pub held: Vec<HeldLetter>,
     pub highlights: BTreeMap<String, Vec<HighlightRow>>,
     pub readwise: bool,
 }
@@ -108,6 +111,17 @@ pub struct FeedRow {
     pub last_error: Option<String>,
 }
 
+/// A newsletter from a sender nobody has decided on.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeldLetter {
+    pub address: String,
+    pub verified: bool,
+    pub name: String,
+    pub subject: String,
+    pub html: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HighlightRow {
@@ -163,6 +177,18 @@ impl Fake {
             });
         });
         id
+    }
+
+    /// A newsletter arrives: in the Inbox from an approved sender, and held from anyone new.
+    pub fn stage_letter(&self, letter: HeldLetter) {
+        self.with(|state| {
+            let decided = state.senders.iter().find(|s| s.address == letter.address && s.verified == letter.verified).map(|s| s.state);
+            match decided {
+                Some(SenderState::Approved) => deliver(state, letter),
+                Some(_) => {}
+                None => state.held.push(letter),
+            }
+        });
     }
 
     /// Stages an EPUB or PDF as one sent from Readwise.
@@ -379,6 +405,27 @@ fn sync(s: &mut State, method: Method, parts: &[&str], body: &[u8]) -> Response 
                 ok(json!({ "ok": true }))
             }
         }
+        (Method::Get, ["newsletters"]) => ok(senders(s)),
+        (Method::Post, ["newsletters"]) => {
+            let (Some(address), Some(verified), Some(state)) =
+                (input["address"].as_str(), input["verified"].as_bool(), serde_json::from_value::<SenderState>(input["state"].clone()).ok())
+            else {
+                return status(400, json!({ "error": "Say which sender, and whether it is approved or blocked." }));
+            };
+            let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut s.held).into_iter().partition(|l| l.address == address && l.verified == verified);
+            s.held = rest;
+            match s.senders.iter_mut().find(|d| d.address == address && d.verified == verified) {
+                Some(decided) => decided.state = state,
+                None => {
+                    let name = mine.last().map_or(address, |l| &l.name).to_string();
+                    s.senders.push(NewsletterSender { address: address.into(), verified, name, state, letters: 0, subject: None });
+                }
+            }
+            if state == SenderState::Approved {
+                mine.into_iter().for_each(|letter| deliver(s, letter));
+            }
+            ok(senders(s))
+        }
         (Method::Get, ["documents"]) => {
             let list: Vec<Value> = s
                 .documents
@@ -426,6 +473,43 @@ fn sync(s: &mut State, method: Method, parts: &[&str], body: &[u8]) -> Response 
         }
         _ => status(404, json!({ "error": "Not found." })),
     }
+}
+
+/// Those waiting first, latest first, then those decided on by name.
+fn senders(s: &State) -> Value {
+    let mut waiting: Vec<NewsletterSender> = Vec::new();
+    for letter in s.held.iter().rev() {
+        match waiting.iter_mut().find(|w| w.address == letter.address && w.verified == letter.verified) {
+            Some(sender) => sender.letters += 1,
+            None => waiting.push(NewsletterSender {
+                address: letter.address.clone(),
+                verified: letter.verified,
+                name: letter.name.clone(),
+                state: SenderState::Waiting,
+                letters: 1,
+                subject: Some(letter.subject.clone()),
+            }),
+        }
+    }
+    let mut decided = s.senders.clone();
+    decided.sort_by_key(|d| d.name.to_lowercase());
+    waiting.extend(decided);
+    json!({ "senders": waiting, "full": s.held.len() >= 100 })
+}
+
+fn deliver(s: &mut State, letter: HeldLetter) {
+    let id = inkling_books::import::book_id(format!("{}\n{}", letter.address, letter.subject).as_bytes()).0;
+    s.files.insert(format!("incoming/{id}"), STANDARD.encode(&letter.html));
+    s.incoming.push(IncomingItem {
+        url: format!("https://tobygodat.com/newsletters/{id}"),
+        id,
+        source: "newsletter".into(),
+        destination: "inbox".into(),
+        title: Some(letter.subject),
+        author: Some(letter.name.clone()),
+        site: Some(letter.name),
+        state: "waiting".into(),
+    });
 }
 
 fn document(id: &str, d: &Doc) -> Value {

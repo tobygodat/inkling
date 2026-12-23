@@ -266,7 +266,7 @@ private struct AskPlaceSync: View {
         switch navigator.activePath.last {
         case .reader, .document:
             break
-        case .profile, .destination, .sourceItems, .notebooks, .notebook:
+        case .profile, .destination, .newsletters, .sourceItems, .notebooks, .notebook:
             shelf.asker.place = .screen(.profile)
         case nil:
             shelf.asker.place = .screen(navigator.activeShortcut == nil ? navigator.section : .profile)
@@ -367,6 +367,7 @@ private struct StageEnvironment: ViewModifier {
 }
 
 private struct PhoneDestination: View {
+    @Environment(Navigator.self) private var navigator
     let route: PhoneRoute
     let slot: TabSlot
 
@@ -380,6 +381,10 @@ private struct PhoneDestination: View {
                 .phoneListPage(root: nil, depth: 1)
         case .destination(let destination):
             HubDestination(route: destination)
+        case .newsletters:
+            // Opened from the Inbox or from Profile.
+            NewslettersView()
+                .phoneListPage(root: nil, depth: (navigator.lists(for: slot).firstIndex(of: .newsletters) ?? 1) + 1)
         case .sourceItems(let id):
             SourceItems(id: id)
                 .phoneListPage(root: nil, depth: 3)
