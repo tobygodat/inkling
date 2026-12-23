@@ -6,6 +6,7 @@ pub fn reader_register(cls:native.Obj) -> bool needs { native.Apple,ReaderEvents
         return native.method(cls,c"textView:editMenuForTextInRanges:suggestedActions:",ReaderEvents.menu(),c"@@:@@@")
             && native.method(cls,c"textView:shouldInteractWithURL:inRange:interaction:",ReaderEvents.follow(),c"B@:@@{_NSRange=QQ}q")
     }
+    if !reader_voice_methods(cls) { return false }
     native.method(cls,c"textView:clickedOnLink:atIndex:",ReaderEvents.click(),c"B@:@@Q")
         && native.method(cls,c"textView:menu:forEvent:atIndex:",ReaderEvents.context(),c"@@:@@@Q")
 }
@@ -161,9 +162,7 @@ pub fn reader_follow_url(root:native.Obj,url:str) needs { native.Apple,Library }
     } else if url=="inkling-done:" || url=="inkling-finish:" {
         if Library.reader_change(db,if url=="inkling-done:" { 212 } else { 213 }) { go(root,0.0) }
     } else if url.starts_with("inkling-note:") || sources.SharedArticle.parse(url) is .Some(_) {
-        native.put(db,"reader.url",native.string(url))
-        save(db,"reader.panel",206.0)
-        refresh(root,false)
+        reader_reference(root,url,.Push)
     }
 }
 pub fn reader_chapter(root:native.Obj,i:u64) needs { native.Apple,Library } {
@@ -186,6 +185,21 @@ pub fn reader_action(root:native.Obj,tag:u64) needs { native.Apple,Library } {
     let db=store(root)
     let item=node(db,"reader.item")
     let i=value(item,"chapter").to_u64()
+    if tag>=246 && tag<=250 {
+        let ref=node(db,"reader.reference")
+        let url=native.text(if tag==250 { node(node(db,"reader.model"),"reader.source") } else { node(ref,"reader.url") })
+        if tag==247 || tag==250 {
+            if sources.SharedArticle.parse(url) is .Some(link) && (!native.snapshots() || fixture_url(link.url)) {
+                let _=native.msg_three(native.get(native.Apple.cls(c"UIApplication"),c"sharedApplication"),native.Apple.sel(c"openURL:options:completionHandler:"),native.url(link.url),native.make(c"NSDictionary"),native.nil())
+            }
+        } else if tag==249 {
+            let back=node(ref,"reader.back")
+            if back!=native.nil() { native.put(db,"reader.reference",back); refresh(root,false) }
+        } else { reader_reference(root,url,if tag==248 { .Save } else { .Retry }) }
+        return
+    }
+    if tag==209 { reader_drop(db,"reader.reference") }
+    if tag==203 || tag==207 { reader_voice_action(root,tag); refresh(root,false); return }
     if tag==205 { reader_toggle(root,native.text_range(node(db,"reader"),c"selectedRange")); return }
     save(db,"reader.panel",0.0)
     if tag==200 || tag==204 || tag==21 || tag==25 {

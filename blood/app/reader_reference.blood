@@ -1,0 +1,181 @@
+namespace app
+
+/// A preview never adds an item, records an open, or asks for its images.
+/// Only explicit Save goes through the importing layer with images enabled.
+pub fn reader_fetch(url:str,headless:bool) -> Option<(str,str)> needs { host.Http,native.Apple } {
+    let link=sources.SharedArticle.parse(url)?
+    if headless && !fixture_url(link.url) { return .None }
+    let response=host.Http.send(host.Request { url:link.url.clone(),max_bytes:6291456,answer_ms:10000,timeout_ms:10000,total_ms:10000,
+        headers:[host.Header { name:"User-Agent",value:"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15" }],redirects:!headless }) ?? return .None
+    if response.status<200 || response.status>=300 { return .None }
+    let page=if response.url.is_empty() { link.url.clone() } else { sources.SharedArticle.parse(response.url)?.url }
+    if headless && !fixture_url(page) { return .None }
+    let enc=4u64
+    for header in response.headers.view_of() {
+        if header.name.lower()!="content-type" { continue }
+        let mime=header.value.lower()
+        let kind=core.words.trim(mime[0..(mime.find(";") ?? mime.len())])
+        if kind!="text/html" && kind!="application/xhtml+xml" && kind!="text/plain" { return .None }
+        if mime.contains("iso-8859-1") { enc=5 }
+        if mime.contains("windows-1252") { enc=12 }
+    }
+    let data=native.data(response.body.view_of())
+    for encoding in [enc,5u64] {
+        let raw=native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSString"),c"alloc"),native.Apple.sel(c"initWithData:encoding:"),data,native.num(encoding)))
+        if raw!=native.nil() { return .Some((page,native.text(raw))) }
+    }
+    .None
+}
+
+pub fn reader_preview(job:native.Obj) -> bool needs { native.Apple,host.Hash,host.Http,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Env,books.import.ImageFetcher,books.import.ArticleParser } {
+    let dir=native.text(node(job,"reader.dir"))
+    let url=native.text(node(job,"reader.url"))
+    let id=books.import.article_id(url)
+    let save_page=value(job,"reader.save")==1.0
+    let book=if (try books.library.load(dir,id)) is .Ok(local) {
+        save(job,"reader.saved",1.0)
+        local
+    } else {
+        let (page,html)=if node(job,"reader.html")!=native.nil() {
+            (native.text(node(job,"reader.final")),native.text(node(job,"reader.html")))
+        } else { reader_fetch(url,native.snapshots() || core.store.headless()) ?? return false }
+        let parsed=importing.parse_article(page,html,false) ?? return false
+        native.put(job,"reader.html",native.string(html))
+        native.put(job,"reader.final",native.string(page))
+        if save_page {
+            let prepared=books.library.prepare_article(dir,page,html) ?? return false
+            let lib=open_library(dir) ?? return false
+            let _=lib.add(prepared) ?? return false
+            save(job,"reader.saved",1.0)
+        } else if (try books.library.load(dir,parsed.book.id)) is .Ok(_) { save(job,"reader.saved",1.0) }
+        parsed.book
+    }
+    let excerpt=markup.build_excerpt(reader_book(book))
+    native.put(job,"reader.head",native.string(excerpt.title))
+    native.put(job,"reader.author",native.string(excerpt.author.clone() ?? ""))
+    save(job,"reader.paragraphs",excerpt.paragraphs.len().to_f64())
+    for i in 0u64..excerpt.paragraphs.len() {
+        reader_reference_text(job,i,excerpt.paragraphs[i])
+    }
+    true
+}
+pub fn reader_reference_text(job:native.Obj,i:u64,part:markup.InlineMarkdownText) needs { native.Apple } {
+    let idx=markup.Utf16Index.build(part.text)
+    let text=native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSMutableAttributedString"),c"alloc"),c"initWithString:",native.string(part.text)))
+    let size=value(job,"reader.font")
+    let full=markup.Utf16Range { location:0,length:idx.utf16_length() }
+    reader_attribute(text,"NSColor",native.color(value(job,"reader.ink").to_u64()),full)
+    reader_attribute(text,"NSFont",measured_font("SourceSerif4-Regular",size),full)
+    for run in part.runs.view_of() {
+        let r=idx.range_to_utf16(part.text,run.range)
+        if run.link is .Some(raw) && sources.SharedArticle.parse(raw) is .Some(link) { reader_attribute(text,"NSLink",native.url(link.url),r) }
+        if run.bold || run.italic { reader_attribute(text,"NSFont",measured_font(if run.bold { "SourceSerif4-Semibold" } else { "SourceSerif4-It" },size),r) }
+        if run.strike { reader_attribute(text,"NSStrikethrough",native.number(1.0),r) }
+    }
+    native.put(job,"reader.part$i",text)
+}
+
+@derive(Copy,Eq) pub enum ReaderReferenceAction { Push, Save, Retry }
+pub fn reader_reference(root:native.Obj,url:str,action:ReaderReferenceAction) needs { native.Apple,Library } {
+    let db=store(root)
+    let m=node(db,"reader.model")
+    let saving=action==.Save
+    let push=action==.Push
+    let previous=node(db,"reader.reference")
+    let job=native.make(c"NSMutableDictionary")
+    native.put(job,"reader.url",native.string(url))
+    native.put(job,"reader.dir",node(m,"reader.dir"))
+    save(job,"reader.font",std.f64.max(15.0,19.0*value(m,"reader.size")/21.0))
+    save(job,"reader.ink",value(m,"reader.ink"))
+    if previous!=native.nil() {
+        let back=if push { previous } else { node(previous,"reader.back") }
+        if back!=native.nil() {
+            if value(back,"reader.depth")>=32.0 { return }
+            save(job,"reader.depth",value(back,"reader.depth")+1.0)
+            native.put(job,"reader.back",back)
+        }
+        if saving && node(previous,"reader.html")!=native.nil() {
+            for key in ["reader.html","reader.final"] { native.put(job,key,node(previous,key)) }
+        }
+    }
+    let note=url.starts_with("inkling-note:")
+    if note {
+        let parts=url.split(":")
+        if parts.len()!=3 { return }
+        let chapter=std.num.parse_u64(parts[1]) ?? return
+        let number=std.num.parse_u64(parts[2]) ?? return
+        if chapter>=value(m,"reader.count").to_u64() { return }
+        let raw=native.text(node(m,"reader.raw$chapter"))
+        let words=markup.lookup_note(raw,number) ?? "This note isn’t in the saved copy."
+        reader_reference_text(job,0,markup.render_inline_note(words))
+        native.put(job,"reader.host",native.string("Note $number"))
+        save(job,"reader.note",1.0)
+        save(job,"reader.paragraphs",1.0)
+    } else {
+        if sources.SharedArticle.parse(url) is .None { return }
+        native.put(job,"reader.host",native.get(native.url(url),c"host"))
+        save(job,"reader.preview",1.0)
+        save(job,"reader.save",if saving { 1.0 } else { 0.0 })
+        native.put(job,"reader.root",root)
+    }
+    let ticket=native.make(c"NSObject")
+    native.put(job,"reader.token",ticket)
+    if note { native.put(db,"reader.reference",job) }
+    else {
+        let pending=native.Apple.auto(native.get(job,c"mutableCopy"))
+        reader_drop(pending,"reader.root")
+        save(pending,"reader.busy",1.0)
+        native.put(db,"reader.reference",pending)
+        Library.typeset(job,false)
+    }
+    save(db,"reader.panel",206.0)
+    refresh(root,false)
+}
+pub fn reader_reference_panel(root:native.Obj,page:native.Obj,p:native.Palette,w:f64,h:f64) needs { native.Apple } {
+    let ref=node(store(root),"reader.reference")
+    let note=value(ref,"reader.note")==1.0
+    let busy=value(ref,"reader.busy")==1.0
+    let saved=value(ref,"reader.saved")==1.0
+    if node(ref,"reader.back")!=native.nil() {
+        let _=reader_button(root,page,p,native.frame(w-116.0,8.0,56.0,44.0),"Back","Back",249)
+    }
+    let y=56.0f64
+    if !note {
+        if busy { reader_label(page,p,native.frame(20.0,y,w-40.0,60.0),"","Loading preview",15.0) }
+        else if value(ref,"reader.failed")==1.0 {
+            reader_label(page,p,native.frame(20.0,y,w-40.0,48.0),"",native.text(node(ref,"reader.url")),14.0)
+            reader_label(page,p,native.frame(20.0,y+52.0,w-40.0,48.0),"","This page couldn’t be previewed.",17.0)
+            let _=reader_button(root,page,p,native.frame(20.0,y+102.0,w-40.0,48.0),"preview-retry","Try again",246)
+        } else {
+            reader_label(page,p,native.frame(20.0,y,w-40.0,54.0),"preview-title",native.text(node(ref,"reader.head")),24.0)
+            y+=58.0
+            let author=native.text(node(ref,"reader.author"))
+            if !author.is_empty() { reader_label(page,p,native.frame(20.0,y,w-40.0,38.0),"",author,15.0); y+=40.0 }
+        }
+    }
+    for i in 0u64..value(ref,"reader.paragraphs").to_u64() {
+        let view=native.view(.Editor,native.frame(0.0,0.0,w-32.0,60.0))
+        native.set(view,c"setEditable:",native.nil())
+
+        native.set(view,c"setScrollEnabled:",native.nil())
+        native.set(view,c"setDelegate:",root)
+        native.set(view,c"setBackgroundColor:",native.color(p.surface))
+        let part=node(ref,"reader.part$i")
+        native.set(view,c"setAttributedText:",part)
+        native.identify(view,if note { "reference-note" } else if i==0 { "preview-body" } else { "preview-paragraph-$i" },native.text(native.get(part,c"string")))
+        native.set(view,c"setAccessibilityTraits:",native.num(1<<6))
+        native.add(page,view)
+        let height=native.Apple.fit(view,native.Apple.sel(c"sizeThatFits:"),native.Size { w:w-32.0,h:50000.0 }).h
+        place(view,16.0,y,w-32.0,height)
+        y+=height+8.0
+    }
+    let bottom=std.f64.max(y,h-78.0)
+    if !note {
+        let _=reader_button(root,page,p,native.frame(16.0,bottom,w/2.0-24.0,48.0),"preview-open","Open",247)
+        let b=reader_button(root,page,p,native.frame(w/2.0+6.0,bottom,w/2.0-24.0,48.0),"preview-save",if saved { "Saved" } else { "Save" },248)
+        if saved || busy { native.set(b,c"setEnabled:",native.nil()) }
+    }
+    let size=native.Size { w,h:bottom+78.0 }
+    place(page,0.0,0.0,w,size.h)
+    native.Apple.size(native.get(page,c"superview"),native.Apple.sel(c"setContentSize:"),size)
+}
