@@ -53,13 +53,21 @@ export const checked = (domain: string, dmarc = "pass") =>
 
 let sent = 0;
 
+interface Extra {
+  body?: string;
+  /** Its Message-ID, when that is not one of its own. */
+  id?: string;
+  /** The From line, when it says something else than `address`, which is then the envelope's. */
+  from?: string;
+}
+
 /** A letter from `address`; `proof` is the headers above it. */
-export function letter(address: string, subject: string, proof: string, body = "A quiet week.") {
+export function letter(address: string, subject: string, proof: string, { body = "A quiet week.", id, from }: Extra = {}) {
   sent += 1;
+  const messageId = id ?? `<${sent}@letters.example>`;
+  const raw = `${proof}From: ${from ?? `"The Letter" <${address}>`}\r\nTo: read@tobygodat.com\r\nSubject: ${subject}\r\nMessage-ID: ${messageId}\r\nContent-Type: text/plain\r\n\r\n${body}\r\n`;
 
-  const raw = `${proof}From: "The Letter" <${address}>\r\nTo: read@tobygodat.com\r\nSubject: ${subject}\r\nMessage-ID: <${sent}@letters.example>\r\nContent-Type: text/plain\r\n\r\n${body}\r\n`;
-
-  return fakeEmail({ from: `bounce-${sent}@mailer.example`, to: "read@tobygodat.com", raw, headers: { "message-id": `<${sent}@letters.example>` } });
+  return fakeEmail({ from: from ? address : `bounce-${sent}@mailer.example`, to: "read@tobygodat.com", raw, headers: { "message-id": messageId } });
 }
 
 const Listing = z.object({

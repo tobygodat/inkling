@@ -37,6 +37,10 @@ final class Navigator {
     var selection: String?
     /// The document open in Writing on the Mac, which the documents list highlights.
     var document: String?
+    #if os(macOS)
+    /// The tab Settings should open on, until it has.
+    var settingsTab: SettingsTab?
+    #endif
     #if os(iOS)
     var narrowing = InboxNarrowing()
     private var paths: [TabSlot: [PhoneRoute]] = [:]

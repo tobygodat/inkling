@@ -203,7 +203,7 @@ pub struct NewsletterSender {
     pub verified: bool,
     pub name: String,
     pub state: SenderState,
-    /// How many letters wait for the decision, and the latest one's subject.
+    /// How many letters are kept for the decision, none if they were too large, and the latest one's subject.
     pub letters: u32,
     pub subject: Option<String>,
 }

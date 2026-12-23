@@ -42,6 +42,8 @@ final class Account {
     private(set) var senderProblem: String?
 
     @ObservationIgnored private var again = false
+    /// Counts decisions about senders, so a list asked for before one can't undo it on screen.
+    @ObservationIgnored private var senderDecisions = 0
     @ObservationIgnored private var syncTask: Task<Void, Never>?
     @ObservationIgnored private var settleTask: Task<Void, Never>?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
@@ -162,7 +164,8 @@ final class Account {
             if let writer = shelf.activeWriter, applied.touchedDocs.contains(writer.id) {
                 writer.reloadFromSync(try shelf.readDocument(writer.id))
             }
-            if let list = try? await Shelf.offMain({ try client.newsletterSenders() }) { take(list) }
+            let decisions = senderDecisions
+            if let list = try? await Shelf.offMain({ try client.newsletterSenders() }) { take(list, asOf: decisions) }
             if applied.importedCount > 0 {
                 // Upload newly parsed articles right away so other devices download them without re-parsing.
                 syncSoon()
@@ -434,7 +437,11 @@ final class Account {
     func decide(_ sender: NewsletterSender, approve: Bool) async {
         let client = client
         senderBusy = true
-        defer { senderBusy = false }
+        senderDecisions += 1
+        defer {
+            senderBusy = false
+            senderDecisions += 1
+        }
         if await updateSenders({ try client.decideSender(sender: sender, approve: approve) }), approve { syncNow() }
     }
 
@@ -442,8 +449,9 @@ final class Account {
     private func updateSenders(_ ask: @escaping @Sendable () throws -> NewsletterSenders) async -> Bool {
         guard signedIn else { return false }
         senderProblem = nil
+        let decisions = senderDecisions
         do {
-            take(try await Shelf.offMain(ask))
+            take(try await Shelf.offMain(ask), asOf: decisions)
             return true
         } catch let error as InklingError {
             if case .SignedOut = error { handleAccountError(error) } else { senderProblem = Shelf.words(error) }
@@ -453,8 +461,8 @@ final class Account {
         return false
     }
 
-    private func take(_ list: NewsletterSenders) {
-        guard signedIn else { return }
+    private func take(_ list: NewsletterSenders, asOf decisions: Int) {
+        guard signedIn, decisions == senderDecisions else { return }
         if senders != list.senders { senders = list.senders }
         sendersFull = list.full
     }

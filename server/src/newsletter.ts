@@ -11,11 +11,15 @@ import type { Env } from "./env";
 import { plainTextToHtml, prepareArticleHtml } from "./fetch";
 import { MAX_ARTICLE_BYTES, sha256Hex } from "./http";
 import { isVerified } from "./mail-proof";
-import { decisionOn, hold, unverifiedDayIsFull, type Letter } from "./senders";
+import { decisionOn, hold, type Letter } from "./senders";
 
 export const DEFAULT_NEWSLETTER_ADDRESS = "read@tobygodat.com";
 const MAX_EMAIL_BYTES = 10 * 1024 * 1024;
 const MAX_ADDRESS = 320;
+
+/** Newsletters taken in a day before mail that can't be verified is put off: anyone can send that as an approved address. */
+const MAX_UNVERIFIED_A_DAY = 50;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** A sender's words for a list row: on one line, without marks that hide or reorder what follows. */
 const oneLine = (text: string, most: number) => text.replaceAll(/[\p{C}\p{Z}]+/gu, " ").trim().slice(0, most);
@@ -76,18 +80,6 @@ export async function receiveNewsletter(message: ForwardableEmailMessage, env: E
     return;
   }
 
-  // Fast-path dedup on the envelope Message-ID before buffering/parsing up to 10 MB of MIME.
-  const headerMessageId = (message.headers.get("message-id") ?? "").trim();
-
-  if (headerMessageId) {
-    const quickDedupKey = `newsletter:${await sha256Hex(headerMessageId)}`;
-    const quickExisting = await env.DB.prepare("SELECT state FROM incoming WHERE dedup_key = ?").bind(quickDedupKey).first<{ state: string }>();
-
-    if (quickExisting && quickExisting.state !== "failed") {
-      return;
-    }
-  }
-
   const raw = await new Response(message.raw).arrayBuffer();
   const parsed = await new PostalMime().parse(raw);
   const subject = oneLine(parsed.subject ?? "", 500) || "Untitled newsletter";
@@ -118,14 +110,15 @@ export async function receiveNewsletter(message: ForwardableEmailMessage, env: E
 
   const messageId = (parsed.messageId ?? message.headers.get("message-id") ?? "").trim();
   const fingerprint = messageId || `${senderAddress}\n${subject}\n${published}\n${(htmlBody || textBody).slice(0, 1024)}`;
-  const dedupKey = `newsletter:${await sha256Hex(fingerprint)}`;
+  // By sender, since anyone can put another letter's Message-ID on theirs.
+  const dedupKey = `newsletter:${await sha256Hex(`${senderAddress}\n${fingerprint}`)}`;
   const existing = await env.DB.prepare("SELECT state FROM incoming WHERE dedup_key = ?").bind(dedupKey).first<{ state: string }>();
 
   if (existing && existing.state !== "failed") {
     return;
   }
 
-  // A stranger's copy of a letter gets an id of its own, so it never stands in for the real one.
+  // Mail that only claims the address gets an id of its own, so it never stands in for the real letter.
   const id = await sha256Hex(decision ? dedupKey : `held:${sender.verified}:${sender.address}:${dedupKey}`);
   const domain = splitAddress(configured)?.[1] ?? "tobygodat.com";
   const meta = { title: subject, author: senderName, site: senderName, published };
@@ -134,40 +127,44 @@ export async function receiveNewsletter(message: ForwardableEmailMessage, env: E
   const url = `https://${domain}/newsletters/${id}`;
   const letter = { id, name: senderName, subject, published, url, dedupKey, html, bytes: file.byteLength };
 
-  if (decision === null) {
-    if (!(await hold(env, sender, letter))) throw new Error("No room for a letter from a new sender.");
-
-    return;
-  }
-
-  if (!sender.verified && (await unverifiedDayIsFull(env))) throw new Error("No room today for mail that can’t be verified.");
-  await deliver(env, letter, file);
+  if (decision === null ? await hold(env, sender, letter) : await deliver(env, letter, file, sender.verified)) return;
+  throw new Error("No room for that newsletter now.");
 }
 
-/** Puts an approved sender's letter in the Inbox. */
-async function deliver(env: Env, letter: Letter, file: Uint8Array): Promise<void> {
+/** Puts an approved sender's letter in the Inbox. False when mail that can't be verified has used up its day. */
+async function deliver(env: Env, letter: Letter, file: Uint8Array, verified: boolean): Promise<boolean> {
   const tooLarge = letter.bytes > MAX_ARTICLE_BYTES;
 
-  if (!tooLarge) await env.FILES.put(`incoming/${letter.id}`, file);
-
-  await env.DB.batch([
+  // The row comes first and is one statement, so letters that arrive together can't pass the limit
+  // together. It is `failed` until the file is there, so a letter that never got that far is taken again.
+  const [, placed] = await env.DB.batch([
     env.DB.prepare("DELETE FROM incoming WHERE dedup_key = ? AND state = 'failed'").bind(letter.dedupKey),
     env.DB.prepare(
       `INSERT INTO incoming (id, source, destination, url, title, author, site, published, dedup_key, state, bytes, error, received_at)
-       VALUES (?, 'newsletter', 'inbox', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       SELECT ?1, 'newsletter', 'inbox', ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+       WHERE ?11 OR (SELECT count(*) FROM incoming WHERE source = 'newsletter' AND received_at > ?10 - ${DAY_MS}) < ${MAX_UNVERIFIED_A_DAY}
        ON CONFLICT DO NOTHING`,
     ).bind(
       letter.id,
       letter.url,
       letter.subject,
       letter.name,
-      letter.name,
       letter.published,
       letter.dedupKey,
-      tooLarge ? "too_large" : "waiting",
+      tooLarge ? "too_large" : "failed",
       letter.bytes,
-      tooLarge ? "That newsletter is larger than 5 MB, which is as much as the server keeps." : null,
+      tooLarge ? "That newsletter is larger than 5 MB, which is as much as the server keeps." : "Not stored yet.",
       Date.now(),
+      verified ? 1 : 0,
     ),
   ]);
+
+  // Nothing placed: a copy sent at the same moment was, or there is no room today.
+  if (!placed?.meta.changes) return (await env.DB.prepare("SELECT 1 FROM incoming WHERE dedup_key = ?").bind(letter.dedupKey).first()) !== null;
+
+  if (tooLarge) return true;
+  await env.FILES.put(`incoming/${letter.id}`, file);
+  await env.DB.prepare("UPDATE incoming SET state = 'waiting', error = NULL WHERE id = ?").bind(letter.id).run();
+
+  return true;
 }

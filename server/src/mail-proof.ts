@@ -31,12 +31,12 @@ function parts(value: string): string[] | null {
   return quoted || comments > 0 ? null : found.map((part) => part.trim());
 }
 
-/** `headers` are the mail's own, first to last, and `address` is the one in From. */
+/** `headers` are the mail's own, first to last. The pass is for `address` only if From names it and no one else. */
 export function isVerified(headers: readonly { key: string; value: string }[], address: string): boolean {
   const from = headers.filter((h) => h.key.trim() === "from");
   const writers = from.flatMap((h) => addressParser(h.value, { flatten: true }));
 
-  if (from.length !== 1 || writers.length !== 1) return false;
+  if (from.length !== 1 || writers.length !== 1 || writers[0]?.address?.trim().toLowerCase() !== address) return false;
 
   // Only the first is Cloudflare's: one further down came with the mail.
   const results = parts(headers.find((h) => h.key === "authentication-results")?.value ?? "");
@@ -45,7 +45,7 @@ export function isVerified(headers: readonly { key: string; value: string }[], a
   const dmarc = results.slice(1).filter((part) => /^dmarc\b/iu.test(part));
 
   if (dmarc.length !== 1 || !/^dmarc\s*=\s*pass(?:\s|$)/iu.test(dmarc[0] ?? "")) return false;
-  const domain = address.slice(address.lastIndexOf("@") + 1).toLowerCase();
+  const domain = address.slice(address.lastIndexOf("@") + 1);
 
   return [...(dmarc[0] ?? "").matchAll(/\bheader\.from\s*=\s*(\S+)/giu)].every((m) => m[1]?.toLowerCase() === domain);
 }

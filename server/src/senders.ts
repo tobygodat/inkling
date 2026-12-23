@@ -5,20 +5,18 @@ import { z } from "zod";
 import type { Env } from "./env";
 import { json, readJson } from "./http";
 
-/** What can wait at once. A letter leaves by a decision or after 30 days, so this also bounds what strangers write. */
-const MAX_HELD = 100;
+/**
+ * What can wait at once, once for verified mail and once for the rest, so forgeries can't take the
+ * room a real new sender needs. A letter leaves by a decision or after 30 days, so this also bounds
+ * what strangers write.
+ */
+const MAX_HELD = 50;
+const MAX_HELD_BYTES = 12.5 * 1024 * 1024;
 const MAX_HELD_EACH = 10;
-const MAX_HELD_BYTES = 25 * 1024 * 1024;
 const HELD_MS = 30 * 24 * 60 * 60 * 1000;
 
-/** The largest letter kept while it waits: a D1 row holds 2 MB. */
+/** The largest letter kept while it waits: a D1 row holds 2 MB. The sender of a larger one is asked to send it again later. */
 const MAX_HELD_LETTER_BYTES = 1024 * 1024;
-
-/** Newsletters taken in a day before mail that can't be verified is put off: anyone can send that as an approved address. */
-const MAX_UNVERIFIED_A_DAY = 50;
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-const TOO_LARGE = "That newsletter was larger than 1 MB, which is as much as the server keeps from a new sender.";
 
 export interface Sender {
   address: string;
@@ -55,30 +53,20 @@ export async function decisionOn(env: Env, { address, verified }: Sender): Promi
   return decided(true) === "blocked" ? "blocked" : null;
 }
 
-/** Whether mail that can't be verified has used up its day. */
-export async function unverifiedDayIsFull(env: Env): Promise<boolean> {
-  const row = await env.DB.prepare("SELECT count(*) AS n FROM incoming WHERE source = 'newsletter' AND received_at > ?")
-    .bind(Date.now() - DAY_MS)
-    .first<{ n: number }>();
+const KEPT_BYTES = "COALESCE(SUM(CASE WHEN html IS NULL THEN 0 ELSE bytes END), 0)";
 
-  return (row?.n ?? 0) >= MAX_UNVERIFIED_A_DAY;
-}
-
-const STORED = "SELECT COALESCE(SUM(CASE WHEN html IS NULL THEN 0 ELSE bytes END), 0) FROM newsletter_held WHERE released = 0";
-
-/** Keeps a new sender's letter. False when there is no room, or the owner has just decided about the sender. */
+/** Keeps a new sender's letter. False when it has to be sent again: there is no room, it is too large, or its sender was just decided on. */
 export async function hold(env: Env, { address, verified }: Sender, letter: Letter): Promise<boolean> {
   const html = letter.bytes > MAX_HELD_LETTER_BYTES ? null : letter.html;
   const as = verified ? 1 : 0;
 
-  // One statement, so letters that arrive together can't pass the limits together.
+  // A sender whose letter is too large is still listed. One statement, so letters that arrive together can't pass the limits together.
   const { meta } = await env.DB.prepare(
     `INSERT INTO newsletter_held (id, address, verified, name, subject, published, url, dedup_key, html, bytes, received_at)
      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
-     WHERE (SELECT count(*) FROM newsletter_held WHERE released = 0) < ?12
+     WHERE (SELECT count(*) < ?12 AND ${KEPT_BYTES} + ?14 <= ?15 FROM newsletter_held WHERE released = 0 AND verified = ?3)
        AND (SELECT count(*) FROM newsletter_held WHERE released = 0 AND address = ?2 AND verified = ?3) < ?13
-       AND (${STORED}) + ?14 <= ?15
-       AND NOT EXISTS (SELECT 1 FROM newsletter_senders WHERE address = ?2 AND verified = ?3)
+       AND NOT EXISTS (SELECT 1 FROM newsletter_senders WHERE address = ?2 AND (verified = ?3 OR ?3 = (state = 'approved')))
      ON CONFLICT DO NOTHING`,
   )
     .bind(
@@ -100,6 +88,8 @@ export async function hold(env: Env, { address, verified }: Sender, letter: Lett
     )
     .run();
 
+  if (html === null) return false;
+
   if (meta.changes > 0) return true;
 
   // Sent again: it is already waiting.
@@ -116,28 +106,26 @@ const Row = z.object({
   at: z.number(),
 });
 
-/** Everyone waiting, latest first, then everyone decided on by name. */
+/** Everyone waiting, latest first, then everyone decided on by name. `letters` is how many are kept: none, if they were too large. */
 export async function listSenders(env: Env): Promise<Response> {
-  const [waiting, decided, room] = await env.DB.batch([
+  const [waiting, decided, full] = await env.DB.batch([
     // SQLite takes the other columns from the row that has the max.
     env.DB.prepare(
-      `SELECT address, verified, name, 'waiting' AS state, count(*) AS letters, subject, max(received_at) AS at
+      `SELECT address, verified, name, 'waiting' AS state, count(html) AS letters, subject, max(received_at) AS at
        FROM newsletter_held WHERE released = 0 GROUP BY address, verified ORDER BY at DESC`,
     ),
     env.DB.prepare(
       `SELECT address, verified, name, state, 0 AS letters, NULL AS subject, decided_at AS at
        FROM newsletter_senders ORDER BY name COLLATE NOCASE, address`,
     ),
-    env.DB.prepare(`SELECT (SELECT count(*) FROM newsletter_held WHERE released = 0) >= ? OR (${STORED}) >= ? AS taken`).bind(
-      MAX_HELD,
-      MAX_HELD_BYTES - MAX_HELD_LETTER_BYTES,
-    ),
+    env.DB.prepare(
+      `SELECT verified FROM newsletter_held WHERE released = 0 GROUP BY verified HAVING count(*) >= ? OR ${KEPT_BYTES} >= ?`,
+    ).bind(MAX_HELD, MAX_HELD_BYTES - MAX_HELD_LETTER_BYTES),
   ]);
 
   const senders = z.array(Row).parse([...(waiting?.results ?? []), ...(decided?.results ?? [])]);
-  const taken = z.array(z.object({ taken: z.number() })).parse(room?.results ?? []);
 
-  return json({ senders, full: taken[0]?.taken === 1 });
+  return json({ senders, full: (full?.results.length ?? 0) > 0 });
 }
 
 const Decided = z.object({ address: z.string().trim().toLowerCase().min(3).max(320), verified: z.boolean(), state: z.enum(["approved", "blocked"]) });
@@ -146,7 +134,9 @@ const Decided = z.object({ address: z.string().trim().toLowerCase().min(3).max(3
 export async function decideSender(request: Request, env: Env): Promise<Response> {
   const { address, verified, state } = await readJson(request, Decided, "Say which sender, and whether it is approved or blocked.");
   const as = verified ? 1 : 0;
-  const mine = "address = ?1 AND verified = ?2 AND released = 0";
+
+  // As in `decisionOn`, approving without proof covers mail with it, and blocking with proof covers mail without.
+  const mine = `address = ?1 AND verified ${state === "approved" ? ">=" : "<="} ?2 AND released = 0`;
 
   const decide = env.DB.prepare(
     `INSERT INTO newsletter_senders (address, verified, state, name, decided_at)
@@ -166,13 +156,12 @@ export async function decideSender(request: Request, env: Env): Promise<Response
   await env.DB.batch([
     decide,
     onMine(`DELETE FROM incoming WHERE state = 'failed' AND dedup_key IN (SELECT dedup_key FROM newsletter_held WHERE ${mine})`),
-    env.DB.prepare(
-      `INSERT INTO incoming (id, source, destination, url, title, author, site, published, dedup_key, state, bytes, error, received_at)
-       SELECT id, 'newsletter', 'inbox', url, subject, name, name, published, dedup_key,
-         CASE WHEN html IS NULL THEN 'too_large' ELSE 'waiting' END, bytes, CASE WHEN html IS NULL THEN ?3 END, received_at
-       FROM newsletter_held WHERE ${mine}
+    onMine(
+      `INSERT INTO incoming (id, source, destination, url, title, author, site, published, dedup_key, state, bytes, received_at)
+       SELECT id, 'newsletter', 'inbox', url, subject, name, name, published, dedup_key, 'waiting', bytes, received_at
+       FROM newsletter_held WHERE ${mine} AND html IS NOT NULL
        ON CONFLICT DO NOTHING`,
-    ).bind(address, as, TOO_LARGE),
+    ),
     onMine(`DELETE FROM newsletter_held WHERE ${mine} AND (html IS NULL OR id NOT IN (SELECT id FROM incoming))`),
     onMine(`UPDATE newsletter_held SET released = 1 WHERE ${mine}`),
   ]);

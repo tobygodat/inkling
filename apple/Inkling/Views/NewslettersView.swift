@@ -33,13 +33,13 @@ struct NewsletterSections: View {
             }
         }
         group("Waiting for you", .waiting, footer: waitingFooter)
-        group("Approved", .approved, footer: "Mail that uses one of these addresses but can’t be confirmed waits for you separately.")
+        group("Approved", .approved, footer: "Unless it says otherwise, mail that claims one of these addresses without proof waits for you separately.")
         group("Blocked", .blocked)
     }
 
     private var waitingFooter: String {
-        let full = account.sendersFull ? "The list is full, so new senders are asked to try again later. " : ""
-        return full + "Approve someone once and their letters go to your Inbox. Blocking deletes the ones waiting. Undecided letters go after 30 days."
+        let full = account.sendersFull ? "The list is full, so some new senders are asked to try again later. " : ""
+        return full + "Approve someone once and their letters go to your Inbox. Blocking deletes the ones waiting. Letters you haven’t decided about are deleted after 30 days."
     }
 
     @ViewBuilder private func group(_ title: String, _ state: SenderState, footer: String = "") -> some View {
@@ -77,13 +77,13 @@ private struct SenderRow: View {
                 if sender.state != .approved {
                     Button("Approve") { decide(true) }
                         .modifier(Prominence(primary: waiting && sender.verified))
-                        .accessibilityLabel("Approve \(sender.name)")
+                        .accessibilityLabel("Approve \(spoken)")
                         .accessibilityIdentifier("approve-\(sender.id)")
                 }
                 if sender.state != .blocked {
                     Button("Block") { decide(false) }
                         .modifier(Prominence(primary: false))
-                        .accessibilityLabel("Block \(sender.name)")
+                        .accessibilityLabel("Block \(spoken)")
                         .accessibilityIdentifier("block-\(sender.id)")
                 }
             }
@@ -91,6 +91,9 @@ private struct SenderRow: View {
         }
         .settingsRow()
     }
+
+    /// The name alone could be anyone's.
+    private var spoken: String { "\(sender.name), \(sender.address)\(sender.verified ? "" : ", unconfirmed")" }
 
     private var words: some View {
         VStack(alignment: .leading, spacing: Space.tight.mac(2)) {
@@ -100,15 +103,28 @@ private struct SenderRow: View {
             // The name is whatever the sender typed, so the address always shows, its domain above all.
             small(sender.address).truncationMode(.head)
             if let subject = sender.subject {
-                small(sender.letters == 1 ? subject : "\(sender.letters) letters · \(subject)")
+                small(sender.letters <= 1 ? subject : "\(sender.letters) letters · \(subject)")
             }
-            if !sender.verified {
-                Text(waiting ? "This mail doesn’t prove it’s from that address. Approve it only if you expected it." : "Mail that can’t be confirmed")
-                    .font(.inter(.small, mac: 12))
-                    .fixedSize(horizontal: false, vertical: true)
+            if waiting, sender.letters == 0 {
+                note("Too large to keep until you approve them, so it only arrives if it’s sent again.")
             }
+            if !sender.verified { note(unconfirmed) }
         }
         .accessibilityElement(children: .combine)
+    }
+
+    private var unconfirmed: String {
+        switch sender.state {
+        case .waiting: "This mail doesn’t prove it’s from that address. If you approve it, anyone who uses the address can reach your Inbox."
+        case .approved: "Mail from here doesn’t prove who sent it, so anyone who uses the address can reach your Inbox."
+        case .blocked: "Only mail that doesn’t prove it’s from that address"
+        }
+    }
+
+    private func note(_ words: String) -> some View {
+        Text(words)
+            .font(.inter(.small, mac: 12))
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func small(_ words: String) -> some View {
@@ -147,9 +163,8 @@ private struct SenderRow: View {
 struct WaitingSendersLink: View {
     @Environment(Shelf.self) private var shelf
     @Environment(\.palette) private var palette
-    #if os(iOS)
     @Environment(Navigator.self) private var navigator
-    #else
+    #if os(macOS)
     @Environment(\.openSettings) private var openSettings
     #endif
 
@@ -159,6 +174,7 @@ struct WaitingSendersLink: View {
             #if os(iOS)
             navigator.openNewsletters()
             #else
+            navigator.settingsTab = .profile
             openSettings()
             #endif
         } label: {
