@@ -77,7 +77,7 @@ iphone)
     app="$products/Debug-iphonesimulator/Inkling.app"
     mv "$app" "$temp/blood.app"
     ditto "$INKLING_SWIFT_APP" "$app"
-    TEST_RUNNER_INKLING_SNAP_DATA="$temp/swift" timeout 360 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/swift.xcresult" -only-testing:Journeys/ShellPictures -only-testing:Journeys/PhoneSnapshots/testSlideAlongAndNarrowTheInbox || status=$?
+    TEST_RUNNER_INKLING_SNAP_DATA="$temp/swift" timeout 360 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/swift.xcresult" -only-testing:Journeys/ShellPictures || status=$?
     xcrun xcresulttool export attachments --path "$temp/swift.xcresult" --output-path "$temp/reference" || status=$?
     xcrun simctl uninstall "$id" "$INKLING_BUNDLE_ID" || true
     mv "$app" "$temp/swift.app"

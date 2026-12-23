@@ -7,14 +7,19 @@ export INKLING_SNAPSHOTS=YES INKLING_FAKE_AI=1 INKLING_DATA_DIR="$(mktemp -d)"
 export INKLING_CORE_TARGETS="aarch64-apple-darwin aarch64-apple-ios-sim"
 export PROFILE=ci
 timeout 180 rustup toolchain install
+timeout 1100 apple/core.sh
+# Use the exact profile and target of the Mac slice instead of rebuilding
+# Rust dependencies for the default profile on the cold hosted machine.
+mkdir -p target/fixtures
+MACOSX_DEPLOYMENT_TARGET=26.0 timeout 420 cargo run -q -p inkling-books --profile ci \
+  --target aarch64-apple-darwin --example walden -- target/fixtures/walden.epub
+timeout 420 books/fetch-fixtures.sh
 # First boot migrates the runtime. Overlap it with the reference build.
 export INKLING_RUNTIME=${INKLING_RUNTIME:-com.apple.CoreSimulator.SimRuntime.iOS-26-5}
 id=$(xcrun simctl create "Inkling-${GITHUB_RUN_ID}" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$INKLING_RUNTIME")
 trap 'xcrun simctl delete "$id"' EXIT
 export INKLING_PROOF_DEVICE="$id"
 timeout 120 xcrun simctl boot "$id"
-timeout 780 apple/core.sh
-timeout 300 books/fetch-fixtures.sh
 status=0
 INKLING_SNAP_OUT="$RUNNER_TEMP/swift" timeout 420 apple/snap.sh mac 'everyScreenInLightAndDark()' || status=$?
 mkdir -p "$OUT/swift"
