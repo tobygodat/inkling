@@ -712,3 +712,116 @@ with the same regular Inter face and 15 pt size. Remaining differences
 include segment shadows and edges, search focus and the sidebar selection.
 The capture paths differ, so the cause of the remaining weight difference
 is unconfirmed. No pair is pixel-identical.
+
+### iPhone
+
+These are full-frame counts of different sRGB pixels out of 3,162,132
+(1,206 × 2,622). The linked images put Swift on the left. The default
+baseline is 02e5821 above. The first paired captures of Where saves go
+and Readwise setup at default size are from 6f1dd1b. The XXXL baseline
+is 3714465, including both source sheets. XXXL is the largest ordinary
+Dynamic Type size. These numbers do not cover the larger accessibility
+categories.
+
+| Run | Revision | Size | Swift | Blood |
+| --- | --- | --- | ---: | ---: |
+| [51284970795](https://github.com/tobygodat/apple-cloud/actions/runs/51284970795) | 3714465 | XXXL baseline | 2/2 | 2/2 |
+| [51285847028](https://github.com/tobygodat/apple-cloud/actions/runs/51285847028) | 6f1dd1b | Default | 2/2 | 7/7 |
+| [51285896083](https://github.com/tobygodat/apple-cloud/actions/runs/51285896083) | 6f1dd1b | XXXL | 2/2 | 2/2 |
+| [51290347375](https://github.com/tobygodat/apple-cloud/actions/runs/51290347375) | b3bdf61 | XXXL | 2/2 | 2/2 |
+| [51290385179](https://github.com/tobygodat/apple-cloud/actions/runs/51290385179) | b3bdf61 | Default | 2/2 | 9/9 |
+| [51297057345](https://github.com/tobygodat/apple-cloud/actions/runs/51297057345) | ca74be1 | XXXL | 1/2 | 2/2 |
+| [51297121928](https://github.com/tobygodat/apple-cloud/actions/runs/51297121928) | ca74be1 | Default | 2/2 | 2/2 |
+| [51302424459](https://github.com/tobygodat/apple-cloud/actions/runs/51302424459) | c87279c | Both, including ab19c9a | 2/2 | 5/5 |
+
+Each suite includes the two capture tests. The nine Blood tests at
+b3bdf61 include seven unchanged PhoneSnapshots journeys covering pinning,
+narrowing the Inbox, following and filing, Library filters and Archive,
+sharing between sources, Readwise backfill and refresh, and interrupted
+Readwise resume. The Swift settings test at ca74be1 failed on its first
+Library activation point. The paired harness now waits for the first
+Inbox item before asking for that tab. No original Swift journey changed.
+
+The new counts come from c87279c. I inspected all 48 Swift/Blood pairs
+and all 15 additional journey screenshots. The latter show following
+and filing, pinning shortcuts and narrowing the Inbox. Those three
+unchanged journeys passed again after the merge. All 48 pairs had fewer
+differing pixels than their respective baselines.
+
+#### Default
+
+| View | Light, old → new | Dark, old → new |
+| --- | ---: | ---: |
+| Inbox | 208,488 → 136,369 | 168,896 → 97,812 |
+| [Library](images/lists/iphone-library-c87279c.png) | 214,397 → 133,660 | 174,785 → 94,994 |
+| Profile | 283,661 → 253,682 | 161,858 → 131,192 |
+| [Customize Tab Bar](images/lists/iphone-customize-tab-bar-c87279c.png) | 162,759 → 132,978 | 394,286 → 368,946 |
+| Sources | 198,331 → 107,883 | 159,537 → 69,991 |
+| AI Provider | 132,794 → 119,374 | 120,036 → 107,501 |
+| Archive | 118,627 → 102,972 | 80,130 → 65,382 |
+| Highlights | 118,610 → 105,936 | 79,095 → 67,306 |
+| Appearance | 281,600 → 271,974 | 289,201 → 279,397 |
+| Comfortable Inbox | 273,271 → 180,213 | 233,616 → 141,616 |
+| [Where saves go](images/lists/iphone-routing-dark-c87279c.png) | 1,550,003 → 102,064 | 1,549,488 → 1,485,617 |
+| Readwise setup | 793,920 → 302,758 | 733,443 → 528,753 |
+
+#### XXXL
+
+| View | Light, old → new | Dark, old → new |
+| --- | ---: | ---: |
+| Inbox | 270,471 → 227,465 | 230,824 → 188,686 |
+| [Library](images/lists/iphone-library-xxxl-c87279c.png) | 316,873 → 225,951 | 277,158 → 187,186 |
+| Profile | 357,212 → 343,940 | 233,704 → 222,916 |
+| Customize Tab Bar | 202,118 → 185,438 | 431,964 → 419,748 |
+| Sources | 272,352 → 187,696 | 233,548 → 149,751 |
+| AI Provider | 163,064 → 150,506 | 149,427 → 137,732 |
+| Archive | 180,964 → 142,223 | 142,100 → 104,308 |
+| Highlights | 143,799 → 132,982 | 104,269 → 94,315 |
+| Appearance | 438,374 → 419,895 | 438,558 → 421,808 |
+| Comfortable Inbox | 356,489 → 316,571 | 316,789 → 277,774 |
+| Where saves go | 1,088,899 → 173,395 | 1,089,730 → 1,013,772 |
+| Readwise setup | 865,103 → 395,242 | 801,974 → 619,889 |
+
+#### What changed and what remains
+
+At default size, measured from the light Library frames, the first
+title starts at x = 74.3 pt in both apps. Blood previously started at
+76.3 pt. The first subtitle starts at y = 213.7 pt in both, previously
+217.7 pt in Blood. The filter captions span 20.3–271.0 pt in Swift and
+20.7–270.3 pt in Blood. The list now measures both filter font weights
+and wraps titles using the available text width. At XXXL the long PDF
+title in Library and the Archive title take two lines. The Archive line
+break still differs. The dock and its sample use the same hairline and
+selection glow. Row rules, symbol size and Comfortable excerpts still
+differ.
+
+In Customize Tab Bar the title spans x = 129.7–272 pt and both switch
+tracks span 321–383.7 pt in both apps. The switches use their intrinsic
+size centered within a 48 pt tap row. The sample and rows start about
+2 pt higher in Blood. Its controls are positioned in a scroll document
+below a native navigation bar. Shortcut marks remain smaller at XXXL.
+Other differences include the Profile badge, back button, segmented
+control title weights, Readwise help wrapping and button spacing.
+
+The large dark Where saves go count mostly comes from the dimmed
+Sources screen behind the sheet. Its most common background pixel is
+RGB (11, 12, 14) in Swift and (17, 18, 21) in Blood. The sheet itself
+uses (21, 23, 26) in both apps. The counts include those differences
+and all system chrome. No phone pair is pixel-identical.
+
+### Verification after the reader merge
+
+Linux at e5f7ee1 passed check, lint with 17 advisories, 69/69 app release
+tests, unsigned mac, sim and device builds, and 30,008 shell comparisons
+with zero mismatches. That set covers 10,000 drag positions, 10,000 dock
+centers, 10,000 scroll steps, four article records, three drafts and an
+artwork restore. Only the comparison harness and its instructions changed
+between e5f7ee1 and c87279c. Hosted run 51302424459 passed check, lint
+with 17 advisories and 337/337 workspace tests before the UI runs.
+
+The merge keeps the reader navigation bar styling and shares the native
+detent block. No reader implementation or original Swift test changed in
+this pass. The earlier Mac comparisons and the other original journeys
+were not rerun at c87279c. This pass used demo data, fixtures and the
+journeys’ loopback services. It did not test signed provisioning, real
+accounts, the system Keychain or physical hardware.
