@@ -1,5 +1,9 @@
 namespace app
 
+pub layer SourceProgress(progress: native.Obj,selector: native.Obj): sources.Cancellation needs { native.StopFlag } {
+    fn is_cancelled() -> bool { native.StopFlag.cancelled(progress,selector) }
+}
+
 priv fn source_job(job: native.Obj) needs { native.Apple,host.Secrets,host.Http,host.Hash,std.sys.Fs,std.sys.Clock,std.sys.Random,sources.LibraryStore,sources.Cancellation } fails { sources.SourceFailure } {
     let folder = directory(job)
     let pass = import_pass(folder,native.text(node(job,"sources.reading")))?
@@ -52,6 +56,7 @@ priv fn source_job(job: native.Obj) needs { native.Apple,host.Secrets,host.Http,
         return
     }
     for i in 0u64..pass.catalog.connections.len() {
+        if sources.Cancellation.is_cancelled() { break }
         let s = pass.catalog.connections[i].clone()
         if op != "all" && op != "automatic" && id != s.id { continue }
         if op == "disconnect" {
@@ -81,7 +86,7 @@ priv fn source_job(job: native.Obj) needs { native.Apple,host.Secrets,host.Http,
 
 @c_fn("ink_source_work")
 pub fn source_work(move job: native.Obj) {
-    provide { native.Apple,Services,Events,importing.Pdf,sources.NeverCancelled } {
+    provide { native.StopFlag,native.Apple,Services,Events,importing.Pdf,sources.NeverCancelled } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
         defer native.Apple.release(job)
@@ -90,16 +95,18 @@ pub fn source_work(move job: native.Obj) {
         let scoped = native.get(url,c"startAccessingSecurityScopedResource").bits() != 0
         defer { if scoped { let _ = native.get(url,c"stopAccessingSecurityScopedResource") } }
         let op = native.text(node(job,"sources.op"))
+        let progress = node(job,"sources.task")
         let result = if op == "receive" || op == "discard" {
             provide { LinkImages,importing.Article } { try receive(job) }
         } else if isolated() {
             let stream = std.sync.Shared.new_mutex(Vec.new<u8>())
             defer std.sync.Shared.release_mutex(move stream)
-            provide { Fixtures("$dir/SourceFixtures",stream),DemoKeys(node(job,"sources.keys")),books.import.NoImages,importing.Article,SourceStore("$dir/library") } { try source_job(job) }
+            provide { SourceProgress(progress,native.Apple.sel(c"isCancelled")),Fixtures("$dir/SourceFixtures",stream),DemoKeys(node(job,"sources.keys")),books.import.NoImages,importing.Article,SourceStore("$dir/library") } { try source_job(job) }
         } else {
-            provide { importing.SafeImages(6000),importing.Article,SourceStore("$dir/library") } { try source_job(job) }
+            provide { SourceProgress(progress,native.Apple.sel(c"isCancelled")),importing.SafeImages(6000),importing.Article,SourceStore("$dir/library") } { try source_job(job) }
         }
         if result is .Err(e) { native.put(job,"sources.error",native.string(e.message)) }
+        native.set(job,c"removeObjectForKey:",native.string("sources.token"))
         native.post(job,Events.source_done())
     }
 }
@@ -121,7 +128,11 @@ pub fn source_done(move job: native.Obj) {
         let error = native.text(node(job,"sources.error"))
         native.put(db,"sources.problem",native.string(error))
         if error.is_empty() {
-            sync_soon(db)
+            if op != "receive" && op != "discard" && op != "default" { sync_soon(db) }
+            if op == "connect" {
+                text(node(db,"settings.source-token"),native.string(""))
+                native.set(db,c"removeObjectForKey:",native.string("settings.source-token"))
+            }
             if op == "disconnect" && route(root) == "configure" {
                 let controllers = native.get(navigator(root),c"viewControllers")
                 let count = native.get(controllers,c"count").bits()
@@ -169,6 +180,9 @@ pub fn request_import(root: native.Obj,op: str) needs { native.Apple,Events } {
             native.put(job,"sources.address",native.get(file,c"path"))
         }
     }
+    let task = native.send(native.Apple.cls(c"NSProgress"),c"progressWithTotalUnitCount:",native.num(1))
+    native.put(db,"sources.task",task)
+    native.put(job,"sources.task",task)
     save(db,"sources.busy",1.0)
     native.Apple.post(native.Apple.background(0,0),native.Apple.retain(job),Events.source_work())
 }

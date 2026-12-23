@@ -50,6 +50,16 @@ priv fn composer(root: native.Obj, mount: bool, l: Layout, p: native.Palette, ad
             native.set(field,if native.phone() { c"setPlaceholder:" } else { c"setPlaceholderString:" },native.string(name))
             native.add(if key == "link" { link } else { node(db,"ask-panel") },field)
             native.put(db,key,field)
+            if key == "link" {
+                native.observe(root,c"linkChanged:",if native.phone() { "UITextFieldTextDidChangeNotification" } else { "NSControlTextDidChangeNotification" },field)
+                if native.phone() {
+                    native.set(field,c"setAutocorrectionType:",native.num(1))
+                    native.set(field,c"setAutocapitalizationType:",native.nil())
+                    native.set(field,c"setKeyboardType:",native.num(3))
+                    native.set(field,c"setReturnKeyType:",native.num(1))
+                    native.set(field,c"setDelegate:",root)
+                }
+            }
         }
     }
     let panel = node(db,"addPanel")
@@ -69,12 +79,28 @@ priv fn composer(root: native.Obj, mount: bool, l: Layout, p: native.Palette, ad
         tint(node(db,key),p,key != "cancel")
         native.set(node(db,key),c"setEnabled:",native.num(if value(db,"working") == 0.0 { 1 } else { 0 }))
     }
-    for key in ["problem","addTitle"] { style(node(db,key),"Inter-Medium",14.0,p.ink) }
+    style(node(db,"addTitle"),"SourceSerif4-Semibold",18.0,p.ink)
+    style(node(db,"problem"),"Inter-Medium",14.0,p.ink)
+    outline(node(db,"link"),p.hairline,0.5)
+    if adding { link_changed(db) }
 }
 
 pub fn overlay_action(root: native.Obj, tag: u64) needs { Library, native.Apple, Events } {
     let db = store(root)
-    if tag == 40 { save(db,"adding",1.0); text(node(db,"problem"),native.string("")) }
+    if tag == 40 {
+        save(db,"adding",1.0)
+        text(node(db,"problem"),native.string(""))
+        let link = node(db,"link")
+        text(link,native.string(""))
+        if !isolated() {
+            let paste = native.get(native.platform(c"NSPasteboard",c"UIPasteboard"),c"generalPasteboard")
+            let raw = if native.phone() { native.get(native.get(paste,c"URL"),c"absoluteString") } else { native.send(paste,c"stringForType:",native.string("public.url")) }
+            if sources.SharedArticle.parse(native.text(raw)) is .Some(url) { text(link,native.string(url.url)) }
+        }
+        refresh(root,false)
+        if native.phone() { let _ = native.get(link,c"becomeFirstResponder") }
+        else { native.set(native.get(root,c"window"),c"makeFirstResponder:",link) }
+    }
     if tag == 43 { save(db,"showOptions",0.0); save(db,"asking",0.0); save(db,"adding",0.0); let _ = native.get(node(db,"link"),c"resignFirstResponder") }
     if tag == 47 || tag == 48 {
         let field = node(db,if tag == 47 { "link" } else { "question" })
@@ -84,4 +110,10 @@ pub fn overlay_action(root: native.Obj, tag: u64) needs { Library, native.Apple,
     if tag == 4 {
         save(db, "asking", 1.0 - value(db, "asking"))
     }
+}
+
+pub fn link_changed(db: native.Obj) needs { native.Apple } {
+    let url = native.text(native.get(node(db,"link"),if native.phone() { c"text" } else { c"stringValue" }))
+    let active = value(db,"working") == 0.0 && !core.words.trim(url).is_empty()
+    native.set(node(db,"save"),c"setEnabled:",native.num(if active { 1 } else { 0 }))
 }
