@@ -206,7 +206,9 @@ impl Library {
                 entry.newsletter |= book.newsletter;
                 if let Some(moved) = &book.moved {
                     let finished = entry.progress() >= FINISHED;
-                    if entry.chapters != book.chapters {
+                    if !entry.moved.is_empty() {
+                        entry.moved = Moved::again(&entry.moved, moved);
+                    } else if entry.chapters != book.chapters {
                         entry.moved = moved.clone();
                     }
                     (entry.title, entry.author, entry.chapters) = (book.title.clone(), book.author.clone(), book.chapters);

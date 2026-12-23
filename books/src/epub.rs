@@ -397,7 +397,8 @@ fn nav_targets(src: &str, base: &str) -> Vec<Target> {
     out
 }
 
-/// EPUB 2: `navPoint`s in document order, each a `navLabel/text` and a `content src`.
+/// EPUB 2: `navPoint`s in document order, each a `navLabel/text` and a `content src`. The page
+/// numbers and lists of figures that can follow the `navMap` are not chapters.
 fn ncx_targets(src: &str, base: &str) -> Vec<Target> {
     let mut out = Vec::new();
     let mut label = String::new();
@@ -405,6 +406,7 @@ fn ncx_targets(src: &str, base: &str) -> Vec<Target> {
     for ev in events(src) {
         match ev {
             Xml::Open(tag, _) if tag == "navPoint" => label.clear(),
+            Xml::Close(tag) if tag == "navMap" => break,
             Xml::Open(tag, _) if tag == "text" => in_text = true,
             Xml::Close(tag) if tag == "text" => in_text = false,
             Xml::Text(t) if in_text => label.push_str(&t),
@@ -1444,6 +1446,34 @@ pub(crate) mod tests {
         assert_eq!(p.chapters[0].text, "# Chapter\u{a0}One\n\nIt was a bright cold day—and the clocks\\\nwere striking.\n\n* * *\n\n> A quoted line.\n");
         assert_eq!(p.chapters[1].text, "# Chapter Two\n\nThe second & last “part”.\n\nBefore the anchor.\n");
         assert_eq!(p.chapters[2].text, "# Three\n\nThird text.\n", "no scene break at a chapter's end");
+    }
+
+    #[test]
+    fn an_epub_2_contents_list_gives_chapters_and_its_pages_and_figures_give_none() {
+        let epub = build(&[
+            ("META-INF/container.xml", r#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#),
+            (
+                "c.opf",
+                r#"<package><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="a" href="a.html"/><item id="b" href="b.html"/></manifest>
+                <spine toc="ncx"><itemref idref="a"/><itemref idref="b"/></spine></package>"#,
+            ),
+            (
+                "toc.ncx",
+                r##"<ncx><docTitle><text>A Small Book</text></docTitle><navMap>
+                <navPoint><navLabel><text>Part One</text></navLabel><content src="a.html"/>
+                <navPoint><navLabel><text>The Pond</text></navLabel><content src="a.html#pond"/></navPoint></navPoint>
+                <navPoint><navLabel><text>Winter</text></navLabel><content src="b.html"/></navPoint></navMap>
+                <pageList><navLabel><text>Pages</text></navLabel>
+                <pageTarget><navLabel><text>[Pg 1]</text></navLabel><content src="a.html#p1"/></pageTarget>
+                <pageTarget><navLabel><text>[Pg 2]</text></navLabel><content src="b.html#p2"/></pageTarget></pageList>
+                <navList><navLabel><text>Figures</text></navLabel><navTarget><navLabel><text>Ice</text></navLabel><content src="b.html#ice"/></navTarget></navList></ncx>"##,
+            ),
+            ("a.html", r#"<html><body><p>One.</p><p><a id="p1"/>Two.</p><p id="pond">Three.</p></body></html>"#),
+            ("b.html", r#"<html><body><p>Four.</p><p><a id="p2"/>Five.</p><p id="ice">Six.</p></body></html>"#),
+        ]);
+        let chapters: Vec<_> = parse(&epub, "").unwrap().chapters.into_iter().map(|c| (c.title.unwrap(), c.text)).collect();
+        let expected = [("Part One", "# Part One\n\nOne.\n\nTwo.\n"), ("The Pond", "# The Pond\n\nThree.\n"), ("Winter", "# Winter\n\nFour.\n\nFive.\n\nSix.\n")];
+        assert_eq!(chapters, expected.map(|(title, text)| (title.to_string(), text.to_string())));
     }
 
     #[test]

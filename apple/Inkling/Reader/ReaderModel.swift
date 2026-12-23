@@ -144,7 +144,9 @@ final class ReaderModel {
 
     private func range(of passage: Passage) -> NSRange? {
         if let known = ranges[passage] { return known }
-        let found = rendered.range(of: passage)
+        let moved = shelf.library.movedChapter(id: item.id, chapter: passage.chapter)
+            .flatMap { rendered.chapters.indices.contains(Int($0.chapter)) ? character(chapter: Int($0.chapter), fraction: Double($0.fraction)) : nil }
+        let found = rendered.range(of: passage, from: moved)
         ranges[passage] = .some(found)
         return found
     }

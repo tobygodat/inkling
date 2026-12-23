@@ -370,6 +370,8 @@ final class MacSnapshots {
 
         let relaunched = try Shelf(folder: data)
         #expect(relaunched.item(id)?.chapters == 3)
+        let marked = Passage(chapter: 1, start: 9_000, end: 9_003, words: "the", made: 1)
+        relaunched.setHighlights(id, [marked])
         let read = try await relaunched.open(id)
         let item = try #require(relaunched.item(id))
         #expect(read.chapters.count == 2 && item.chapters == 2 && item.chapter == 0)
@@ -378,8 +380,12 @@ final class MacSnapshots {
         let from = (rendered.text.string as NSString).range(of: "Two or three affairs").location
         #expect(from != NSNotFound)
         let middle = (from + NSMaxRange(rendered.chapters[0])) / 2
-        let jump = try #require(ReaderModel(item: item, rendered: rendered, shelf: relaunched).jump)
+        let model = ReaderModel(item: item, rendered: rendered, shelf: relaunched)
+        let jump = try #require(model.jump)
         #expect(abs(jump - middle) < 25, "the reader opens within a few words of the middle of what was the second chapter")
+        let text = rendered.text.string as NSString
+        let mark = text.range(of: marked.words, range: NSRange(location: from, length: text.length - from))
+        #expect(model.highlightRanges == [mark], "a highlight is looked for from where its old chapter starts now")
     }
 
     @Test func chaptersAndFootnotes() async throws {
