@@ -100,11 +100,29 @@ pub fn ready(move result: native.Obj) {
 @c_fn("ink_share_layout")
 pub fn layout(move c: native.Obj,move cmd: native.Obj) {
     provide { native.Apple,Callbacks } {
-        if state(c) != native.nil() { return }
+        if state(c) != native.nil() {
+            let card = native.lookup(state(c),"card")
+            if card != native.nil() {
+                let r = native.Apple.bounds(card,native.Apple.sel(c"bounds"))
+                position_card(native.get(c,c"view"),card,r.w,r.h)
+            }
+            return
+        }
         native.Apple.associate(c,native.Apple.sel(c"inkShare"),native.make(c"NSMutableDictionary"),1)
         native.register_fonts()
         draw(c,"Reading link…")
         read(c,0)
+    }
+}
+// The extension host can shrink its presentation after loading an item.
+// Re-read the available height as the system sheet settles.
+priv fn position_card(view: native.Obj,card: native.Obj,w: f64,h: f64) needs { native.Apple } {
+    let r = native.Apple.bounds(view,native.Apple.sel(c"bounds"))
+    let safe = native.Apple.bounds(view,native.Apple.sel(c"safeAreaInsets"))
+    let y = std.f64.max(safe.x+12.0,r.h-h-std.f64.max(100.0,safe.w+20.0))
+    let before = native.Apple.bounds(card,native.Apple.sel(c"frame"))
+    if y != before.y || before.x != (r.w-w)/2.0 {
+        let _ = native.Apple.rect(card,native.Apple.sel(c"setFrame:"),native.frame((r.w-w)/2.0,y,w,h))
     }
 }
 priv fn draw(c: native.Obj,problem: str) needs { native.Apple } {
@@ -114,7 +132,6 @@ priv fn draw(c: native.Obj,problem: str) needs { native.Apple } {
     let dark = native.get(native.get(view,c"traitCollection"),c"userInterfaceStyle").bits() == 2
     let p = if dark { native.DARK } else { native.LIGHT }
     let r = native.Apple.bounds(view,native.Apple.sel(c"bounds"))
-    let safe = native.Apple.bounds(view,native.Apple.sel(c"safeAreaInsets"))
     let w = std.f64.min(480.0,r.w-24.0)
     let url = native.text(native.lookup(db,"link"))
     let available = !url.is_empty() && problem.is_empty()
@@ -127,8 +144,9 @@ priv fn draw(c: native.Obj,problem: str) needs { native.Apple } {
         native.set(bg,c"setIsAccessibilityElement:",native.nil())
         native.wire(bg,target,600)
     }
-    let card = native.box(view,native.frame((r.w-w)/2.0,r.h-height-std.f64.max(44.0,safe.w+20.0),w,height),p.ground,24.0)
+    let card = native.box(view,native.frame(0.0,0.0,w,height),p.ground,24.0)
     native.put(db,"card",card)
+    position_card(view,card,w,height)
     let _ = native.label(card,native.frame(20.0,12.0,w-90.0,44.0),"Inkling","SourceSerif4-Semibold",26.0,p.ink)
     let close = native.button(card,native.frame(w-58.0,12.0,44.0,44.0),"×",p.segment,p.ink,"Inter-Medium",20.0)
     native.identify(close,"share-cancel","Cancel")
