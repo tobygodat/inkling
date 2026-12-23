@@ -16,6 +16,15 @@ pub fn layout(move root: native.Obj, move cmd: native.Obj) {
         }
     }
 }
+/// The system turned light or dark while the app was open.
+@c_fn("ink_appearance")
+pub fn appearance_changed(move root: native.Obj, move cmd: native.Obj) {
+    provide { Services, native.Apple, Events } {
+        let db = store(root)
+        if db == native.nil() || node(db,"systemDark") == native.nil() { return }
+        if value(db,"systemDark") != (if reader_system_dark(root) { 1.0 } else { 0.0 }) { refresh(root,false); redraw(root) }
+    }
+}
 @c_fn("ink_event")
 pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Obj) {
     provide { Services, native.Apple, Events } {
@@ -57,7 +66,13 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
         if cmd == native.Apple.sel(c"writerUndo:") { writer_undo(root,sender); return }
         if cmd == native.Apple.sel(c"writerEdit:") { writer_edited(root,native.get(sender,c"object")); return }
         if cmd == native.Apple.sel(c"writerCount:") { writer_count(store(root)); return }
-        if cmd == native.Apple.sel(c"writerSave:") { writer_save(store(root)); return }
+        if cmd == native.Apple.sel(c"writerSave:") {
+            let db = store(root)
+            writer_save(db)
+            // The Mac shows the list beside the page, with the draft's title and first words.
+            if !native.phone() && value(db,"dirty") == 1.0 { refresh(root,false) }
+            return
+        }
         if cmd == native.Apple.sel(c"writerFlush:") {
             if sender == root && native.phone() && native.snapshots() { phone_exits(root); return }
             let _ = writer_flush(store(root))
@@ -165,6 +180,7 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
                 if !native.method(cls, selector, Events.event(), c"v@:@") { return native.nil() }
             }
             if !native.phone() && !native.method(cls,c"textView:doCommandBySelector:",Events.review_command(),c"B@:@:") { return native.nil() }
+            if !native.method(cls,if native.phone() { c"traitCollectionDidChange:" } else { c"viewDidChangeEffectiveAppearance" },Events.appearance(),c"v@:") { return native.nil() }
             if !native.phone() && !native.method(cls,c"applicationShouldHandleReopen:hasVisibleWindows:",Events.reopen(),c"B@:@B") { return native.nil() }
             if !native.phone() && (!native.method(cls,c"applicationShouldTerminate:",Events.writer_close(),c"Q@:@") || !native.method(cls,c"windowShouldClose:",Events.writer_close(),c"B@:@")) { return native.nil() }
             if native.phone() && !native.method(cls,c"textView:shouldChangeTextInRange:replacementText:",Events.writer_probe(),c"B@:@{_NSRange=QQ}@") { return native.nil() }

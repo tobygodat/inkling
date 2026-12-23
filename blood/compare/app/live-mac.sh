@@ -58,8 +58,8 @@ press , 'command down' 2; shot 11-settings; press w
 osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true'; sleep 2; shot 12-dark
 osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to false'
 press 3 'command down' 2
-press n 'command down' 2; types 'Last words'; press q 'command down' 3
-expect 'quitting saves what was just typed' '[[ $(drafts) == *"Last words"* ]]'
+press n 'command down' 2; types 'Last words'; sleep 2; shot 12b-list; types ' again'; press q 'command down' 3
+expect 'quitting saves what was just typed' '[[ $(drafts) == *"Last words again"* ]]'
 expect 'it quits' '! pgrep -qx Inkling'
 open "$app"; sleep 5; press 3 'command down' 2; shot 13-relaunched
 expect 'the draft is still there' '[[ $(drafts) == *"A quiet harbour"*"their lamps still lit."* ]]'
