@@ -22,6 +22,6 @@ directly from another surface, or use dispatch. The phone skips hidden pages.
   offscreen smoke tests or `blood/compare/app/reader.sh PhoneSnapshots/testChaptersAndFootnotes`
   from the repo root for the paired harness. Use demo fixtures only.
 
-Unfinished work includes matching the native sheet layout and exact motion,
-connecting the Profile and Ask surfaces, and avoiding a synchronous reparse
-on highlight edits. The Mac harness uses silent speech.
+Highlight edits parse and verify their source on a worker, then repaint just
+the marks. Profile and Ask need their callers wired. The native sheet layout
+and motion still differ. The Mac harness uses silent speech.

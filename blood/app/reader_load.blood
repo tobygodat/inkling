@@ -76,10 +76,9 @@ pub fn reader_render(dir:str, book:books.book.Book, mins:u64, phone:bool) -> mar
 }
 
 pub fn reader_marks(lib:books.library.Library,id:books.book.BookId,doc:markup.RenderedDoc,idx:markup.Utf16Index,job:native.Obj,
-    storage:native.Obj,p:native.Palette) needs { native.Apple, std.sys.Fs } {
-    let all=lib.highlights(id)
-    save(job,"reader.marks",all.len().to_f64())
-    for i in 0u64..all.len() {
+    all:[books.highlights.Highlight]) needs { native.Apple } {
+    save(job,"reader.marks",all.len.to_f64())
+    for i in 0u64..all.len {
         let h=all[i]
         native.put(job,"reader.identity$i",native.string(reader_identity(h)))
         native.put(job,"reader.quote$i",native.string(h.words))
@@ -87,8 +86,6 @@ pub fn reader_marks(lib:books.library.Library,id:books.book.BookId,doc:markup.Re
         if reader_mark(doc,idx,h,moved) is .Some(r) {
             save(job,"reader.mark$i",r.location.to_f64())
             save(job,"reader.length$i",r.length.to_f64())
-            reader_attribute(storage,"InkMarked",native.number(1.0),r)
-            reader_attribute(storage,"NSBackgroundColor",native.color(p.highlight),r)
         }
     }
 }
@@ -122,7 +119,11 @@ priv fn reader_prepare(job:native.Obj) -> bool needs { native.Apple,std.sys.Fs,s
     let storage=reader_typeset(doc,idx,job,p)
     reader_pictures(doc,idx,job,storage)
     if native.get(storage,c"length").bits()!=idx.utf16_length() { return false }
-    reader_marks(lib,id,doc,idx,job,storage,p)
+    let all=lib.highlights(id)
+    reader_marks(lib,id,doc,idx,job,all.view_of())
+    native.put(job,"reader.highlight",native.color(p.highlight))
+    native.put(job,"reader.code",native.color(p.segment))
+    reader_highlight_ink(job,storage,true)
     reader_imports(job,book,lib,doc,idx)
     native.put(job,"reader.text",storage)
     true
@@ -135,7 +136,10 @@ pub fn reader_load(move job:native.Obj) {
         defer native.Apple.pop(pool)
         defer native.Apple.release(job)
         if node(job,"reader.warm")!=native.nil() { reader_warm(node(job,"reader.warm")); return }
-        if value(job,"reader.preview")==1.0 {
+        if node(job,"reader.editLength")!=native.nil() {
+            let r=native.Range { location:value(job,"reader.editStart").to_u64(),length:value(job,"reader.editLength").to_u64() }
+            if !Library.reader_edit(job,r) { save(job,"reader.failed",1.0) }
+        } else if value(job,"reader.preview")==1.0 {
             provide { sources.NeverCancelled,LinkImages,importing.Article } {
                 if !reader_preview(job) { save(job,"reader.failed",1.0) }
             }
@@ -152,6 +156,14 @@ pub fn reader_ready(move job:native.Obj) {
         defer native.Apple.release(root)
         let db=store(root)
         reader_drop(job,"reader.root")
+        if node(job,"reader.editLength")!=native.nil() {
+            let same=native.text(node(db,"reader.editing"))==native.text(node(node(db,"reader.item"),"id"))
+            reader_drop(db,"reader.editing")
+            if value(job,"reader.failed")==1.0 { issue(db,"Couldn’t save this highlight.") }
+            else if same { reader_merge_highlights(db,job) }
+            refresh(root,false)
+            return
+        }
         if value(job,"reader.preview")==1.0 {
             if value(job,"reader.save")==1.0 && value(job,"reader.saved")==1.0 { save(db,"reader.reload",1.0) }
             if node(node(db,"reader.reference"),"reader.token")==node(job,"reader.token") {

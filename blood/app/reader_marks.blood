@@ -1,0 +1,64 @@
+namespace app
+
+pub fn reader_highlight_ink(m:native.Obj,storage:native.Obj,apply:bool) needs { native.Apple } {
+    let n=native.get(storage,c"length").bits()
+    let _=native.get(storage,c"beginEditing")
+    defer { let _=native.get(storage,c"endEditing") }
+    for i in 0u64..value(m,"reader.marks").to_u64() {
+        let start=value(m,"reader.mark$i").to_u64()
+        let length=value(m,"reader.length$i").to_u64()
+        if start>=n || length==0 || length>n-start { continue }
+        if apply {
+            let span=markup.Utf16Range { location:start,length }
+            reader_attribute(storage,"InkMarked",native.number(1.0),span)
+            reader_attribute(storage,"NSBackgroundColor",node(m,"reader.highlight"),span)
+        } else {
+            for key in ["NSBackgroundColor","InkMarked"] {
+                let _=native.msg_three(storage,native.Apple.sel(c"removeAttribute:range:"),native.string(key),native.num(start),native.num(length))
+            }
+            // A removed mark must reveal the code block's own fill.
+            let at=start
+            while at<start+length {
+                let r=native.Range { location:0,length:0 }
+                let attrs=native.Apple.attributes(storage,native.Apple.sel(c"attributesAtIndex:effectiveRange:"),at,mut r)
+                if attrs==native.nil() || r.location>at || r.length<=at-r.location { break }
+                let end=std.num.min(start+length,r.location+r.length)
+                if node(attrs,"InkCode")!=native.nil() { reader_attribute(storage,"NSBackgroundColor",node(m,"reader.code"),markup.Utf16Range { location:at,length:end-at }) }
+                at=end
+            }
+        }
+    }
+}
+
+pub fn reader_merge_highlights(db:native.Obj,job:native.Obj) needs { native.Apple } {
+    let old=node(job,"reader.model")
+    let m=node(db,"reader.model")
+    if m==native.nil() || node(old,"reader.ticket")!=node(db,"reader.ticket") || node(m,"reader.ticket")!=node(db,"reader.ticket") {
+        reader_drop(db,"reader.key")
+        return
+    }
+    let local=value(old,"reader.marks").to_u64()
+    let incoming=value(job,"reader.marks").to_u64()
+    let total=std.num.max(local,value(old,"reader.total").to_u64())
+    let imported=total-local
+    let storage=native.get(node(db,"reader"),c"textStorage")
+    let source=node(m,"reader.text")
+    let layout=value(db,"layout")
+    save(db,"layout",1.0)
+    defer save(db,"layout",layout)
+    let _=native.get(storage,c"beginEditing")
+    defer { let _=native.get(storage,c"endEditing") }
+    for text in [source,storage] { reader_highlight_ink(m,text,false) }
+    for i in 0u64..std.num.max(total,incoming+imported) {
+        let from=if i<incoming { job } else { old }
+        let j=if i<incoming { i } else { i-incoming+local }
+        for stem in ["identity","quote","mark","length","note"] {
+            let key="reader.$stem$i"
+            let v=node(from,"reader.$stem$j")
+            if i<incoming+imported && v!=native.nil() { native.put(m,key,v) } else { reader_drop(m,key) }
+        }
+    }
+    save(m,"reader.marks",incoming.to_f64())
+    save(m,"reader.total",(incoming+imported).to_f64())
+    for text in [source,storage] { reader_highlight_ink(m,text,true) }
+}
