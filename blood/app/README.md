@@ -2,9 +2,10 @@
 
 Run from `blood/` with Blood 0.0.19 on PATH. `blood pkg fetch` prepares a
 new checkout. `./build.sh mac`, `./build.sh sim` and `./build.sh device`
-produce unsigned bundles under `out/`. The shell currently requires an
-explicit `INKLING_DATA_DIR` for storage. For tests use only a temporary
-directory with `INKLING_SNAPSHOTS=YES` and `INKLING_FAKE_AI=1`.
+produce unsigned bundles under `out/`. Normal launches use `core.store.mac()`, the same
+Application Support location as Swift. Headless launches require an
+explicit temporary `INKLING_DATA_DIR` and never fall back to that folder.
+Run tests with `INKLING_SNAPSHOTS=YES` and `INKLING_FAKE_AI=1`.
 
 ## Add a screen
 
