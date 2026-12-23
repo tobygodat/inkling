@@ -1,6 +1,6 @@
-import random,subprocess,json
+import os,random,subprocess,json
 from pathlib import Path
-rng=random.Random(117)
+rng=random.Random(int(os.environ.get('SEED',117)))
 tags='p a table template html head body title script style textarea svg math frameset frame li b i tr td th div form input select button footer br pre ruby rt'.split()
 parts=['<'+t+'>' for t in tags]+['</'+t+'>' for t in tags]+['\0','🎵','<','>','<!','<!--é-->',"'",'&é;','</','é','','<!doctype html>','¿','&','#','☂','\n','ééé']
 for batch in range(100):

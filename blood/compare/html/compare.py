@@ -95,7 +95,7 @@ def suites():
     if matched!=len(remaining):sys.exit(1)
 
 def fixtures():
-    rng=random.Random(12345)
+    rng=random.Random(int(os.environ.get('SEED',12345)))
     tags='div a p li ul table tr th td b i em section main br img span h2 article'.split()
     for i in range(500):
         yield 'random',str(i),''.join(rng.choice(['<'+t+'>','</'+t+'>','a &amp; b ']) for t in rng.choices(tags,k=rng.randrange(2,30)))

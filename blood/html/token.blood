@@ -77,10 +77,10 @@ fn skip(s: str, mut i: u64) {
     while i < s.len() && space(s.byte(i)) { i += 1 }
 }
 fn delim(c: u8) -> bool { space(c) || c == '/' || c == '>' }
-pub fn token(s: str, mut i: u64, raw: str, foreign: bool) -> Node fails { Limit } {
-    token_ex(s, mut i, raw, foreign, false)?
+pub fn token(s: str, mut i: u64, raw: str, foreign: bool) -> Node {
+    token_ex(s, mut i, raw, foreign, false)
 }
-priv fn token_ex(s: str, mut i: u64, raw: str, foreign: bool, drop_unused_raw: bool) -> Node fails { Limit } {
+priv fn token_ex(s: str, mut i: u64, raw: str, foreign: bool, drop_unused_raw: bool) -> Node {
     let start = i
     if i >= s.len() { return Node { tag: "#eof" } }
     if !raw.is_empty() {
@@ -153,7 +153,7 @@ priv fn token_ex(s: str, mut i: u64, raw: str, foreign: bool, drop_unused_raw: b
             let b = i
             if i < s.len() { i += 1 }
             if !close && byte(s,a-1) == '!' && b-a >= 7 && s.is_char_boundary(a+7) && lower(s[a..a+7]) == "doctype" {
-                return doctype(s[a+7..b],b < s.len())?
+                return doctype(s[a+7..b],b < s.len())
             }
             return Node { tag: "#comment", data: s[a..b].clone().replace("\0","�") }
         }
@@ -170,7 +170,7 @@ priv fn token_ex(s: str, mut i: u64, raw: str, foreign: bool, drop_unused_raw: b
             if byte(s,i) == '>' { n.closed = true }
             continue
         }
-        if byte(s,i) == '>' { i += 1; return move n }
+        if byte(s,i) == '>' { i += 1; first_attrs(mut n); return move n }
         if i == s.len() { break }
         let k = i
         i += 1
@@ -193,13 +193,36 @@ priv fn token_ex(s: str, mut i: u64, raw: str, foreign: bool, drop_unused_raw: b
             value = decode(s[v..i],true).replace("\0","�")
             if quoted && i < s.len() { i += 1 }
         }
-        if !has(n,key) { set(mut n,key,value)? }
+        if n.attrs.len() >= 32 || !has(n,key) { n.attrs.push(Attr { key: move key, value: move value }) }
     }
     Node { tag: "#eof" }
 }
+/// Attributes in order of their names, a repeated one's first use before its others.
+fn by_key(attrs: Vec<Attr>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for j in 0..attrs.len() { order.push(j) }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let c = std.Ord.cmp(attrs[a].key, attrs[b].key)
+        if c == .Equal { std.Ord.cmp(a, b) } else { c }
+    })
+    order
+}
+/// Drops an attribute's later uses, which a long list keeps until its tag ends.
+fn first_attrs(mut n: Node) {
+    if n.attrs.len() <= 32 { return }
+    let order = by_key(n.attrs)
+    let repeated: Vec<bool> = []
+    for _ in n.attrs { repeated.push(false) }
+    for j in 1..order.len() { repeated[order[j]] = n.attrs[order[j]].key == n.attrs[order[j-1]].key }
+    let j: u64 = 0
+    for a in move std.mem.take(mut n.attrs) {
+        if !repeated[j] { n.attrs.push(move a) }
+        j += 1
+    }
+}
 // The tokenizer preserves missing versus empty identifiers. closed records
 // force-quirks for doctypes, self-closing for start tags.
-fn doctype(s: str, terminated: bool) -> Node fails { Limit } {
+fn doctype(s: str, terminated: bool) -> Node {
     let i: u64 = 0
     skip(s,mut i)
     let a = i
@@ -219,7 +242,7 @@ fn doctype(s: str, terminated: bool) -> Node fails { Limit } {
         i += 1
         let start = i
         while i < s.len() && s.byte(i) != q { i += 1 }
-        set(mut n,key,s[start..i].clone().replace("\0","�"))?
+        set(mut n,key,s[start..i].clone().replace("\0","�"))
         if i == s.len() { n.closed = true; break }
         i += 1
         skip(s,mut i)
