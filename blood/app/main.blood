@@ -34,21 +34,13 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
                 if value(db,"layout") == 0.0 { site_rows(root,sender == node(db,"chips")) }
                 return
             }
-            if value(db, "layout") == 0.0 && value(db,"page") == 1.0 {
-                let y = native.Apple.dimensions(sender, native.Apple.sel(c"contentOffset")).h
-                let length = native.Apple.dimensions(sender, native.Apple.sel(c"contentSize")).h - bounds(sender).h
-                let prev = value(db, "scrollY")
-                let distance = value(db,"distance")
-                let folded = scroll_intent(mut distance,y-prev,value(db,"folded") == 1.0)
-                save(db,"distance",distance)
-                save(db,"folded",if folded { 1.0 } else { 0.0 })
-                save(db, "scrollY", y)
-                save(db, "read", clamp(y / std.f64.max(length, 1.0)))
-                save(db,"movedReader",1.0)
-                save(entry(db,value(db,"tab").to_u64(),value(db,"selection").to_u64()),"fraction",value(db,"read"))
-                travel(root)
-            }
+            if sender==node(db,"reader") { reader_scrolled(root) }
         }
+        else if cmd==native.Apple.sel(c"readerPick:") { reader_pick(root,sender) }
+        else if cmd==native.Apple.sel(c"readerSlice:") { reader_slice(root) }
+        else if cmd==native.Apple.sel(c"readerScroll:") { reader_scrolled(root) }
+        else if cmd==native.Apple.sel(c"readerTap:") { reader_tap(root,sender) }
+        else if cmd==native.Apple.sel(c"scrollViewWillBeginDragging:") && sender==node(store(root),"reader") { reader_cancel_layout(store(root)) }
         else if cmd == native.Apple.sel(c"dockDrag:") { dock_drag(root,sender) }
         else if cmd == native.Apple.sel(c"scrub:") {
             let strip = node(store(root), "filters")
@@ -83,6 +75,8 @@ pub fn result(move pair: native.Obj) {
 pub fn dispatch(root: native.Obj, tag: u64) needs { Library, Settings, native.Apple, Events } {
     if native.Apple.main_thread() == 0 { return }
     let db = store(root)
+    if value(db,"tab")!=2.0 && ((tag>=200 && tag<400) || tag==21 || tag==25) { reader_action(root,tag); return }
+    if tag>=1000 || (tag>=10 && tag<=12) || tag<=3 { remember(db) }
     if filter_action(db,tag) { refresh(root,false); return }
     if tag == 70 { save(db,"sidebarHidden",1.0-value(db,"sidebarHidden")) }
     if tag == 20 || tag >= 1000 || (tag >= 10 && tag <= 12) { open_row(root,tag); return }
@@ -102,12 +96,13 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
     if cls == native.nil() {
         cls = native.subclass(if native.phone() { c"UIView" } else { c"NSView" }, c"InkShell")
         if cls != native.nil() {
-            for selector in [c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:"] {
+            for selector in [c"readerPick:",c"readerSlice:",c"readerScroll:",c"readerTap:",c"scrollViewWillBeginDragging:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:"] {
                 if !native.method(cls, selector, Events.event(), c"v@:@") { return native.nil() }
             }
             if native.phone() && !native.method(cls, c"gestureRecognizerShouldBegin:", Events.begin(), c"B@:@") { return native.nil() }
             if native.phone() && !native.method(cls, c"layoutSubviews", Events.layout(), c"v@:") { return native.nil() }
         }
+        if !Library.reader_methods(cls) { return native.nil() }
         native.Apple.register(cls)
     }
     let root = native.Apple.auto(native.Apple.rect(native.get(cls, c"alloc"), native.Apple.sel(c"initWithFrame:"), r))

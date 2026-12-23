@@ -4,28 +4,43 @@ pub fn detail_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     let db = store(root)
     if mount {
         let page = box(db, root, "detail")
+        let margin=value(native.preferences(),"inkling.readerMargin")
+        save(db,"reader.margin",if margin==16.0 || margin==36.0 { margin } else { 24.0 })
         let _ = button(root, page, "BackButton", "‹", 20)
         let _ = button(root, page, "appearance", "Aa", 21)
         if native.phone() {
             let v = button(root,page,"place","0%",25)
             let _ = native.get(v,c"removeFromSuperview")
         }
-        let editor = native.view(.Editor, native.frame(0.0, 0.0, 100.0, 100.0))
+        let editor = native.send(native.platform(c"NSTextView",c"UITextView"),c"textViewUsingTextLayoutManager:",native.num(1))
         native.set(editor, c"setEditable:", native.nil())
         native.identify(editor, "reader", "Reader")
         native.put(db, "reader", editor)
+        native.set(editor,c"setSelectable:",native.num(1))
+        native.set(editor,c"setLinkTextAttributes:",native.make(c"NSDictionary"))
+        native.set(editor,c"setDelegate:",root)
+        let _=native.Apple.scalar(native.get(editor,c"textContainer"),native.Apple.sel(c"setLineFragmentPadding:"),0.0)
+        if native.phone() {
+            native.set(editor,c"setContentInsetAdjustmentBehavior:",native.num(2))
+            native.set(editor,c"setAlwaysBounceVertical:",native.num(1))
+            let tap=native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UITapGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),root,native.Apple.sel(c"readerTap:")))
+            native.set(tap,c"setCancelsTouchesInView:",native.nil())
+            native.set(tap,c"requireGestureRecognizerToFail:",native.get(editor,c"panGestureRecognizer"))
+            native.set(editor,c"addGestureRecognizer:",tap)
+            native.put(db,"reader.contents",bar_button(root,"contents","Contents","list.bullet",200))
+        }
         if native.phone() { native.add(page, editor); native.set(editor, c"setDelegate:", root) }
         else {
-            // Reserve the reader's native toolbar slots for playback and highlights.
+            let _ = button(root,page,"reader.contents","☰",200)
             for i in 0u64..2 {
                 let key = ["listen","highlights"][i].clone()
-                let v = button(root,page,key,"",0)
+                let v = button(root,page,key,"",203+i)
                 native.identify(v,key,if i == 0 { "Listen" } else { "Highlights" })
-                native.set(v,c"setEnabled:",native.nil())
+
                 let _ = image(db,v,"readerIcon$i",if i == 0 { "headphones" } else { "highlighter" },true)
             }
             let _ = box(db,page,"readerRule")
-            let _ = label(db,page,"byline","")
+            let _ = box(db,page,"reader.progress")
             let scroll = native.view(.Scroll, native.frame(0.0, 0.0, 100.0, 100.0))
             native.add(page, scroll)
             native.put(db, "paper", scroll)
@@ -33,6 +48,11 @@ pub fn detail_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
             native.set(editor, c"setAutoresizingMask:", native.num(2))
             native.set(native.get(editor, c"textContainer"), c"setWidthTracksTextView:", native.num(1))
             native.scroll(scroll, editor, native.Size { w: 100.0, h: 100.0 })
+            let clip=native.get(scroll,c"contentView")
+            native.set(clip,c"setPostsBoundsChangedNotifications:",native.num(1))
+            native.observe(root,c"readerScroll:","NSViewBoundsDidChangeNotification",clip)
+            native.observe(root,c"remember:","NSScrollViewDidEndLiveScrollNotification",scroll)
+            native.observe(root,c"remember:","NSApplicationWillTerminateNotification",native.nil())
         }
         let _ = label(db, root, "carried", "")
     }
@@ -75,59 +95,43 @@ pub fn detail_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
         let rule = node(db,"readerRule")
         place(rule,0.0,52.0,w,1.0)
         native.fill(rule,p.hairline,0.0)
-        let item = entry(db,tab,row)
-        let parts: Vec<str> = []
-        for key in ["author","source"] {
-            let part = native.text(node(item,key))
-            if !part.is_empty() && !parts.contains(part) { parts.push(part) }
-        }
-        let time = length(value(item,"minutes").to_u64())
-        if !time.is_empty() { parts.push(time) }
-        let byline = node(db,"byline")
-        text(byline,native.string(std.text.join(parts,"  ·  ")))
-        style(byline,"Inter-Regular",14.0,p.muted)
-        place(byline,inset,154.0,w-2.0*inset,26.0)
+        native.fill(node(db,"reader.progress"),p.ink,0.0)
+        let contents=node(db,"reader.contents")
+        place(contents,x+115.0,8.0,36.0,36.0)
+        tint(contents,p,false)
+        hidden(contents,tab==2 || value(node(db,"reader.model"),"reader.count")<=1.0)
     }
     let editor = node(db, "reader")
-    let size = l.size + value(db,"zoom") + 4.0
-    let start = if native.phone() { 64.0+l.size*2.7 } else { 214.0 }
-    if native.phone() {
-        let carried = node(db, "carried")
-        native.set(carried, c"setNumberOfLines:", native.num(2))
-        native.set(carried, c"setAdjustsFontSizeToFitWidth:", native.num(1))
-        if l.size > 25.0 { start = 64.0 + l.size * 3.3 }
-    }
-    let content = Library.content(db, tab, row)
-    let changed = node(db,"shown") != content
-    if changed {
-        let shown = if tab == 0 && content != native.nil() {
-            native.string(preview_text(native.text(content),Library.name(db,tab,row),if native.phone() { .IOS } else { .MacOS }))
-        } else { content }
-        native.set(editor, if native.phone() { c"setText:" } else { c"setString:" }, shown)
-        native.put(db, "shown", content)
-    }
-    native.set(editor, c"setBackgroundColor:", native.color(p.ground))
-    style(editor, "SourceSerif4-Regular", size, p.ink)
-    if !native.phone() {
-        let para = native.make(c"NSMutableParagraphStyle")
-        let _ = native.Apple.scalar(para,native.Apple.sel(c"setMinimumLineHeight:"),size*1.66)
-        native.set(editor,c"setDefaultParagraphStyle:",para)
-    }
     let holder = if native.phone() { editor } else { node(db, "paper") }
-    place(holder, inset, start, w - inset * 2.0, h - start - 12.0)
-    if native.phone() && (changed || value(db,"readerHeight") != bounds(editor).h) {
-        save(db,"readerHeight",bounds(editor).h)
-        save(db,"lastPercent",0.0)
-        let _ = native.get(editor,c"layoutIfNeeded")
-        let fraction = value(entry(db,tab,row),"fraction")
-        let range = std.f64.max(0.0,native.Apple.dimensions(editor,native.Apple.sel(c"contentSize")).h-bounds(editor).h)
-        native.Apple.size(editor,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: fraction*range })
-        save(db,"read",fraction)
-        save(db,"scrollY",fraction*range)
+    native.set(editor,c"setBackgroundColor:",native.color(p.ground))
+    native.set(holder,c"setBackgroundColor:",native.color(p.ground))
+    if tab != 2 {
+        let margin=if native.phone() { std.f64.max(16.0,value(db,"reader.margin")) } else { 56.0 }
+        let column=std.f64.max(1.0,std.f64.min(w-margin*2.0,std.f64.max(1.0,value(db,"reader.width"))))
+        let side=std.f64.max(margin,std.f64.floor((w-column)/2.0+0.5))
+        let y=if native.phone() { 0.0 } else { 54.0 }
+        place(holder,0.0,y,w,h-y)
+        if native.phone() {
+            let _=native.Apple.rect(editor,native.Apple.sel(c"setTextContainerInset:"),native.frame(16.0,side,84.0,side))
+            native.set(native.get(node(db,"place"),c"titleLabel"),c"setNumberOfLines:",native.num(2))
+        } else {
+            native.Apple.size(editor,native.Apple.sel(c"setTextContainerInset:"),native.Size { w:side,h:40.0 })
+        }
+        reader_request(root,entry(db,tab,row),column,p)
+        if node(db,"reader.model")!=native.nil() { reader_status(db) }
+    } else {
+        let content=Library.content(db,tab,row)
+        if node(db,"shown")!=content {
+            native.set(editor,if native.phone() { c"setText:" } else { c"setString:" },content)
+            native.put(db,"shown",content)
+            style(editor,"SourceSerif4-Regular",l.size+4.0,p.ink)
+        }
+        place(holder,inset,160.0,w-2.0*inset,h-172.0)
     }
     let carried = node(db, "carried")
     text(carried, native.string(Library.name(db, tab, row)))
     if l.compact {
+        if native.phone() { native.set(carried,c"setNumberOfLines:",native.num(2)) }
         if value(db,"flightSize") != l.size {
             for i in 0u64..33 {
                 let size = l.size * (1.0+i.to_f64()/32.0*(if l.size > 25.0 { 0.2 } else { 0.65 }))
@@ -154,22 +158,3 @@ pub fn page_action(root: native.Obj, tag: u64) needs { Settings, native.Apple } 
     }
 }
 
-/// Keep Markdown in the service contract. The shell displays only the
-/// chapter's prose until the reader installs its attributed text and images.
-pub fn preview_text(raw: str, title: str, platform: markup.ReaderPlatform) -> str {
-    let markdown = raw.clone()
-    let heading = "# $title\n"
-    if !title.is_empty() && markdown.starts_with(heading) {
-        markdown = markdown[heading.len()..markdown.len()].clone()
-    }
-    let chapter = markup.ChapterInput { title: .None,label: title.clone(),text: markdown }
-    let book = markup.BookInput { id: "",title: title.clone(),author: .None,kind: .Article,excerpt: .None,chapters: [chapter] }
-    let doc = markup.render_book(book,.None,platform,{ _ => false })
-    if doc.prose.is_empty() { return raw.clone() }
-    let r = doc.prose[0]
-    doc.text[r.start..r.end].clone()
-}
-test "plain preview keeps prose without repeating the carried title" {
-    let preview = preview_text("# Walking\n\nA **quiet** page.\n\nAnother paragraph.","Walking",.MacOS)
-    assert !preview.contains("Walking") && preview.contains("A quiet page.") && preview.contains("Another paragraph.")
-}

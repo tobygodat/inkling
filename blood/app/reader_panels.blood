@@ -1,0 +1,175 @@
+namespace app
+
+pub fn reader_update(db:native.Obj,tag:u64) -> bool needs { native.Apple,std.sys.Fs,std.sys.Clock } {
+    let item=node(db,"reader.item")
+    let dir=directory(db)
+    if dir.is_empty() { return false }
+    if tag<220 {
+        if item==native.nil() { return false }
+        let id=books.book.BookId.new(native.text(node(item,"id")))
+        let lib=open_library("$dir/library") ?? return false
+        if tag==210 || tag==212 {
+            let flag=tag==212 || value(item,"archived")==0.0
+            lib.set_archived(id,flag) ?? return false
+            save(item,"archived",if flag { 1.0 } else { 0.0 })
+        }
+        if tag!=210 {
+            let done=tag!=211 || value(db,"read")<0.98
+            let count=value(node(db,"reader.model"),"reader.count").to_u64()
+            if count==0 { return false }
+            let pos=books.book.Position { chapter:if done { count-1 } else { 0 }, fraction:if done { 1.0f32 } else { 0.0f32 } }
+            lib.set_position(id,pos) ?? return false
+            save(item,"chapter",pos.chapter.to_f64())
+            save(item,"fraction",pos.fraction.to_f64())
+            save(item,"progress",pos.fraction.to_f64())
+            reader_status(db)
+        }
+        save(db,"dirty",1.0)
+        return true
+    }
+    if tag>=226 && tag<=228 {
+        let n=tag-226
+        save(db,"tone",n.to_f64())
+        if !native.snapshots() { native.put(native.preferences(),"appearance",native.string(["system","light","dark"][n])) }
+        return true
+    }
+    let s=core.store.Settings.load(dir)
+    let a=s.look(.Reading)
+    let path="$dir/settings.json"
+    let old=if std.sys.Fs.exists(path) ?? return false { core.files.read(path) ?? return false } else { "{}" }
+    let key="mode"
+    let raw=""
+    if tag<=225 { raw="\"${["light","paper","sepia","sage","dusk","night"][tag-220]}\"" }
+    else if tag==229 || tag==230 {
+        key="text_size"
+        raw="${std.num.clamp(a.text_size+(if tag==230 { 2u64 } else { 0u64 })-1,15u64,32u64)}"
+    } else if tag==231 || tag==232 {
+        key="line_spacing"
+        raw="${std.num.clamp(a.line_spacing+(if tag==232 { 10u64 } else { 0u64 })-5,120u64,220u64)}"
+    } else if tag==233 {
+        key="face"
+        let faces=core.appearance.faces()
+        let index=for i in 0u64..faces.len() { if faces[i]==a.face { break (i+1)%faces.len() } } else { 0u64 }
+        raw="\"${faces[index]}\""
+    } else if tag==234 {
+        let margin=value(db,"reader.margin")
+        save(db,"reader.margin",if margin==24.0 { 36.0 } else if margin==36.0 { 16.0 } else { 24.0 })
+        if !native.snapshots() { native.put(native.preferences(),"inkling.readerMargin",node(db,"reader.margin")) }
+        return true
+    } else { return false }
+    let .Some(next)=change_setting(old,false,key,raw) else { return false }
+    core.files.atomic(core.files.Destination { dir,leaf:"settings.json",temp:"settings.tmp" },next) ?? return false
+    let settings=core.store.Settings.decode(next)
+    reader_look(db,settings)
+    save(db,"zoom",settings.look(.Reading).text_size.to_f64()-21.0)
+    save(db,"paperTone",0.0)
+    true
+}
+
+pub fn reader_button(root:native.Obj,parent:native.Obj,p:native.Palette,r:native.Rect,id:str,title:str,tag:u64) -> native.Obj needs { native.Apple } {
+    let b=native.button(parent,r,title,p.surface,p.ink,"Inter-Medium",15.0)
+    native.identify(b,id,title)
+    native.action(b,root,c"act:")
+    native.set(b,c"setTag:",native.num(tag))
+    place(b,r.x,r.y,r.w,r.h)
+    b
+}
+pub fn reader_label(parent:native.Obj,p:native.Palette,r:native.Rect,id:str,title:str,size:f64) needs { native.Apple } {
+    let v=native.label(parent,r,title,if size>16.0 { "SourceSerif4-Semibold" } else { "Inter-Regular" },size,p.ink)
+    if !id.is_empty() { native.identify(v,id,title) }
+    place(v,r.x,r.y,r.w,r.h)
+}
+pub fn reader_panel(root:native.Obj,l:Layout,p:native.Palette) needs { native.Apple } {
+    let db=store(root)
+    let _=native.get(node(db,"reader.overlay"),c"removeFromSuperview")
+    reader_drop(db,"reader.overlay")
+    let mode=value(db,"reader.panel").to_u64()
+    if mode==0 || value(db,"tab")==2.0 { return }
+    let m=node(db,"reader.model")
+    let item=node(db,"reader.item")
+    let count=value(m,"reader.count").to_u64()
+    let chapter=value(item,"chapter").to_u64()
+    let marks=value(m,"reader.marks").to_u64()
+    let phone=native.phone()
+    let w=if phone { l.width } else { 380.0 }
+    let height=if mode==200 { 62.0+48.0*count.to_f64() } else if mode==204 { 310.0+56.0*marks.to_f64() } else { 458.0 }
+    let h=std.f64.min(l.height-l.top-8.0,std.f64.min(height,if l.size>24.0 { l.height } else { 454.0 }))
+    let overlay=box(db,root,"reader.overlay")
+    place(overlay,0.0,0.0,l.width,l.height)
+    let outside=native.button(overlay,native.frame(0.0,0.0,l.width,l.height),"",p.ground,p.ink,"Inter-Regular",14.0)
+    native.set(outside,c"setTag:",native.num(209))
+    native.action(outside,root,c"act:")
+    alpha(outside,0.02)
+    let scroll=native.view(.Scroll,native.frame(0.0,0.0,w,h))
+    native.add(overlay,scroll)
+    place(scroll,if phone { 0.0 } else { l.width-w-14.0 },if phone { l.height-h } else { 54.0 },w,h)
+    native.fill(scroll,p.surface,if phone { 26.0 } else { 12.0 })
+    let page=native.view(.Box,native.frame(0.0,0.0,w,height))
+    native.fill(page,p.surface,12.0)
+    native.scroll(scroll,page,native.Size { w,h:height })
+    let title=if mode==200 { "Contents" } else if mode==204 { native.text(node(item,"title")) } else if mode==21 { "App appearance" } else { "Reference" }
+    reader_label(page,p,native.frame(20.0,10.0,w-128.0,44.0),"",title,19.0)
+    if mode==200 {
+        for i in 0u64..2 {
+            let b=reader_button(root,page,p,native.frame(w-100.0+44.0*i.to_f64(),8.0,44.0,44.0),"",if i==0 { "‹" } else { "›" },201+i)
+            native.identify(b,"",if i==0 { "Previous Chapter" } else { "Next Chapter" })
+            if (i==0 && chapter==0) || (i==1 && chapter+1>=count) { native.set(b,c"setEnabled:",native.nil()) }
+        }
+    } else {
+        let _=reader_button(root,page,p,native.frame(w-56.0,8.0,44.0,44.0),if mode==204 { "close-reading-details" } else if mode==206 { "close-reference" } else { "close-appearance" },"×",209)
+    }
+    if mode==204 {
+        let progress=value(db,"read")
+        reader_label(page,p,native.frame(20.0,56.0,w-40.0,34.0),"",native.text(node(m,"reader.title$chapter")),16.0)
+        let _=native.box(page,native.frame(20.0,94.0,(w-40.0)*progress,3.0),native.progress(p),1.5)
+        reader_label(page,p,native.frame(20.0,100.0,w-40.0,36.0),"","${(progress*100.0+0.5).to_u64()}% · ${std.f64.ceil(value(item,"minutes")*(1.0-progress)).to_u64()} min left",14.0)
+        let article=value(db,"tab")==0.0
+        let archive=if value(item,"archived")==1.0 { "Bring back" } else if article { "Archive article" } else { "Archive book" }
+        let _=reader_button(root,page,p,native.frame(12.0,142.0,w/2.0-12.0,48.0),"archive-from-reader",archive,210)
+        if !article {
+            let _=reader_button(root,page,p,native.frame(w/2.0,142.0,w/2.0-12.0,48.0),"toggle-finished-from-reader",if progress>=0.98 { "Mark as Unread" } else { "Mark as Finished" },211)
+        }
+        reader_label(page,p,native.frame(20.0,194.0,w-40.0,44.0),"","Highlights",19.0)
+        if marks==0 { reader_label(page,p,native.frame(20.0,238.0,w-40.0,44.0),"","Select a passage and choose Highlight",14.0) }
+    }
+    if mode==204 || mode==200 {
+        let contents=mode==200
+        let total=if contents { count } else { marks }
+        for i in 0u64..total {
+            let name=native.text(node(m,if contents { "reader.title$i" } else { "reader.quote$i" }))
+            let y=if contents { 56.0+48.0*i.to_f64() } else { 238.0+56.0*i.to_f64() }
+            let r=native.frame(12.0,y,w-24.0,48.0)
+            let b=native.button(page,r,name,p.surface,p.ink,if contents { "Inter-Regular" } else { "SourceSerif4-Regular" },16.0)
+            native.action(b,root,c"readerPick:")
+            native.set(b,c"setTag:",native.num(i))
+            native.identify(b,if contents { name } else { "passage" },name)
+            if phone { native.set(b,c"setContentHorizontalAlignment:",native.num(1)) }
+            if contents && i==chapter { tint(b,p,true) }
+            place(b,r.x,r.y,r.w,r.h)
+        }
+    } else if mode==21 {
+        let modes=box(db,page,"reader.modes")
+        native.identify(modes,"appearance-mode","App appearance")
+        place(modes,16.0,54.0,w-32.0,44.0)
+        for i in 0u64..3 {
+            let unit=(w-32.0)/3.0
+            let b=reader_button(root,modes,p,native.frame(unit*i.to_f64(),0.0,unit,44.0),"",["System","Light","Dark"][i],226+i)
+            tint(b,p,value(db,"tone")==i.to_f64())
+        }
+        reader_label(page,p,native.frame(20.0,110.0,w-40.0,30.0),"","Reading paper",19.0)
+        for i in 0u64..6 {
+            let unit=(w-24.0)/6.0
+            let name=["Auto","Paper","Sepia","Sage","Dusk","Night"][i].clone()
+            let b=reader_button(root,page,p,native.frame(12.0+unit*i.to_f64(),145.0,unit,54.0),"tone-${name.lower()}",name,220+i)
+            tint(b,p,value(db,"reader.tone")==i.to_f64())
+        }
+        let _=reader_button(root,page,p,native.frame(20.0,205.0,w-40.0,44.0),"reader-face","Face    ${native.text(node(db,"reader.face"))}",233)
+        for i in 0u64..2 {
+            let y=252.0+48.0*i.to_f64()
+            let title=if i==0 { "Size    ${(21.0+value(db,"zoom")).to_u64()}" } else { "Line height    ${value(db,"reader.spacing").to_u64()}%" }
+            reader_label(page,p,native.frame(20.0,y,w-136.0,44.0),"",title,15.0)
+            for j in 0u64..2 { let _=reader_button(root,page,p,native.frame(w-110.0+j.to_f64()*46.0,y,44.0,44.0),"",if j==0 { "−" } else { "+" },229+i*2+j) }
+        }
+        let _=reader_button(root,page,p,native.frame(20.0,350.0,w-40.0,44.0),"reader-margin","Margins    ${value(db,"reader.margin").to_u64()}",234)
+    }
+}
