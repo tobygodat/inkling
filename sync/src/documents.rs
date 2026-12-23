@@ -12,6 +12,8 @@
 //!   own date, and this device's text goes up on the original id. The same text on both is no
 //!   conflict.
 //! - A delete is a write too, so a delete on one device and an edit on another keeps the edit.
+//! - Only a delete deletes. A document the server has no record of, or has at a version older than
+//!   the base, was lost there, and is compared anew. One whose file can't be read is left alone.
 //!
 //! [`sync`] runs off the UI thread: it reads the files, talks to the server and returns what to
 //! change on disk. [`apply`] makes those changes on the UI thread, each only while the file still
@@ -98,9 +100,16 @@ pub fn hash(text: &str) -> String {
     std::str::from_utf8(&out).expect("hex is ASCII").to_owned()
 }
 
-/// Brings this device and the server into step for every document either has. `fresh` makes a
-/// new document id, for a conflict's second copy, from the ids already taken.
-pub fn sync(api: &Api, state: &State, locals: &[Local], mut fresh: impl FnMut(&BTreeSet<String>) -> String) -> Result<Outcome, Error> {
+/// Brings this device and the server into step for every document either has. `unread` says whether
+/// a document missing from `locals` may still be on disk. `fresh` makes a new document id, for a
+/// conflict's second copy, from the ids already taken.
+pub fn sync(
+    api: &Api,
+    state: &State,
+    locals: &[Local],
+    unread: impl Fn(&str) -> bool,
+    mut fresh: impl FnMut(&BTreeSet<String>) -> String,
+) -> Result<Outcome, Error> {
     let remote: Vec<Listed> = api.json(Method::Get, "/v1/documents", Body::None)?;
     let remote: BTreeMap<String, Listed> = remote.into_iter().map(|d| (d.id.clone(), d)).collect();
     let local: BTreeMap<&str, &Local> = locals.iter().map(|l| (l.id.as_str(), l)).collect();
@@ -110,23 +119,32 @@ pub fn sync(api: &Api, state: &State, locals: &[Local], mut fresh: impl FnMut(&B
 
     for id in &ids {
         let here = local.get(id.as_str()).copied();
-        let base = state.documents.get(id);
+        if here.is_none() && unread(id) {
+            continue;
+        }
         let there = remote.get(id);
+        let version = there.map_or(0, |r| r.version);
+        let known = state.documents.get(id);
+        // The server only counts up, so a version behind the base means it lost what was agreed.
+        let base = known.filter(|b| b.version <= version);
         let mut here_hash: Option<String> = None;
         let changed_here = match (here, base) {
             (Some(l), Some(b)) => here_hash.get_or_insert_with(|| hash(&l.text)).as_str() != b.hash,
             (Some(_), None) | (None, Some(_)) => true,
             (None, None) => false,
         };
-        let version = there.map_or(0, |r| r.version);
         let changed_there = version != base.map_or(0, |b| b.version);
         let live_there = there.is_some_and(|r| !r.deleted);
 
         match (changed_here, changed_there) {
-            (false, false) => {}
+            (false, false) => {
+                if here.is_none() && known.is_some() {
+                    out.agreed.push((id.clone(), None));
+                }
+            }
             (true, false) => match here {
                 Some(l) => {
-                    if let Some(v) = put(api, &state.device, id, &l.text, l.saved_at, version, false)? {
+                    if let Some(v) = put_past(api, &state.device, l, version, known)? {
                         let h = here_hash.unwrap_or_else(|| hash(&l.text));
                         out.agreed.push((id.clone(), Some(Base { version: v, hash: h })));
                     }
@@ -184,7 +202,7 @@ pub fn sync(api: &Api, state: &State, locals: &[Local], mut fresh: impl FnMut(&B
                                 saved_at: r.saved_at,
                             });
                         }
-                        if let Some(v) = put(api, &state.device, id, &l.text, l.saved_at, version, false)? {
+                        if let Some(v) = put_past(api, &state.device, l, version, known)? {
                             out.agreed.push((id.clone(), Some(Base { version: v, hash: local_hash })));
                         }
                     }
@@ -206,6 +224,15 @@ fn keep_copy(api: &Api, r: &Stored, taken: &mut BTreeSet<String>, fresh: &mut im
         }
     }
     Ok(None)
+}
+
+/// Puts `l` up. A document the server lost starts again at 1, so one that was at 1 before goes up
+/// twice: another device still at 1 would otherwise take the new text for the one it has.
+fn put_past(api: &Api, device: &str, l: &Local, version: u64, known: Option<&Base>) -> Result<Option<u64>, Error> {
+    match put(api, device, &l.id, &l.text, l.saved_at, version, false)? {
+        Some(v) if known.is_some_and(|b| b.version == v) => put(api, device, &l.id, &l.text, l.saved_at, v, false),
+        v => Ok(v),
+    }
 }
 
 /// The new version, or `None` when the server has moved on since `base`: the next sync sorts it out.
@@ -300,7 +327,7 @@ mod tests {
         let api = Api::new(fake, crate::FAKE_SERVER, token.to_string());
         let locals: Vec<Local> = device.disk.iter().map(|(id, text)| Local { id: id.clone(), text: text.clone(), saved_at: 1 }).collect();
         let mut n = 0;
-        sync(&api, &device.state, &locals, |taken| loop {
+        sync(&api, &device.state, &locals, |_| false, |taken| loop {
             n += 1;
             let id = format!("copy{n}");
             if !taken.contains(&id) {
@@ -397,6 +424,52 @@ mod tests {
             prop_assert_eq!(texts(&devices[0]).len(), on_both.len(), "a text is on a device twice");
             let live = fake.with(|s| s.documents.values().filter(|d| !d.deleted).count());
             prop_assert_eq!(live, devices[0].disk.len());
+        }
+
+        /// A server emptied, or put back from an older copy, has deleted nothing. Two devices in
+        /// step before that, with any writing since, end up with the same documents and every text
+        /// either of them holds.
+        #[test]
+        fn a_server_put_back_loses_nothing(
+            before in proptest::collection::vec((0..2usize, 0..4usize), 1..12),
+            since in proptest::collection::vec((0..2usize, 0..4usize), 0..6),
+            back in 0..12usize,
+            first in 0..2usize,
+        ) {
+            let fake = Fake::memory();
+            let token = token(&fake);
+            let mut devices = [Device::default(), Device::default()];
+            fn step(fake: &Fake, token: &str, device: &mut Device) {
+                let outcome = run(fake, token, device);
+                apply(outcome, &mut device.state, &mut device.disk);
+            }
+            let mut written = 0;
+            let mut copies = Vec::new();
+            for (d, k) in before {
+                copies.push(fake.with(|s| s.documents.clone()));
+                written += 1;
+                devices[d].disk.insert(format!("doc{k}"), format!("text {written}"));
+                step(&fake, &token, &mut devices[d]);
+                step(&fake, &token, &mut devices[1 - d]);
+            }
+            prop_assert_eq!(&devices[0].disk, &devices[1].disk);
+
+            fake.with(|s| s.documents = copies.swap_remove(back % copies.len()));
+            let mut kept: BTreeSet<String> = devices[0].disk.values().cloned().collect();
+            for (d, k) in since {
+                written += 1;
+                let text = format!("text {written}");
+                if let Some(old) = devices[d].disk.insert(format!("doc{k}"), text.clone()) {
+                    kept.remove(&old);
+                }
+                kept.insert(text);
+            }
+            for round in 0..6 {
+                step(&fake, &token, &mut devices[(first + round) % 2]);
+            }
+            prop_assert_eq!(&devices[0].disk, &devices[1].disk);
+            let left: BTreeSet<String> = devices[0].disk.values().cloned().collect();
+            prop_assert!(left.is_superset(&kept), "lost {:?}", kept.difference(&left).collect::<Vec<_>>());
         }
     }
 }
