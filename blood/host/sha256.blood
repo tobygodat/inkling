@@ -1,8 +1,8 @@
 /// Pure FIPS 180-4 SHA-256 for tests and non-Apple hosts, implementing `host.Hash`.
 /// On Apple platforms `native` provides `host.Hash` through CommonCrypto.
-namespace books.sha256
+namespace host
 
-priv const K: [u32; 64] = [
+priv const SHA256_K: [u32; 64] = [
     0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
     0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
     0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
@@ -27,12 +27,12 @@ priv const HEX_DIGITS: [u8; 16] = [
 ]
 
 @inline(always) @overflow(wrap)
-priv fn rotr(x: u32, n: u32) -> u32 {
+priv fn rotr32(x: u32, n: u32) -> u32 {
     (x >> n) | (x << (32u32 - n))
 }
 
 @overflow(wrap)
-priv fn compress(mut h: [u32; 8], block: [u8]) {
+priv fn sha256_compress(mut h: [u32; 8], block: [u8]) {
     let w: [u32; 64] = [0u32; 64]
     let i: u64 = 0
     while i < 16 {
@@ -44,8 +44,8 @@ priv fn compress(mut h: [u32; 8], block: [u8]) {
         i += 1
     }
     while i < 64 {
-        let s0 = rotr(w[i - 15], 7u32) ^ rotr(w[i - 15], 18u32) ^ (w[i - 15] >> 3u32)
-        let s1 = rotr(w[i - 2], 17u32) ^ rotr(w[i - 2], 19u32) ^ (w[i - 2] >> 10u32)
+        let s0 = rotr32(w[i - 15], 7u32) ^ rotr32(w[i - 15], 18u32) ^ (w[i - 15] >> 3u32)
+        let s1 = rotr32(w[i - 2], 17u32) ^ rotr32(w[i - 2], 19u32) ^ (w[i - 2] >> 10u32)
         w[i] = w[i - 16] + s0 + w[i - 7] + s1
         i += 1
     }
@@ -59,10 +59,10 @@ priv fn compress(mut h: [u32; 8], block: [u8]) {
     let hh = h[7]
     let r: u64 = 0
     while r < 64 {
-        let s1 = rotr(e, 6u32) ^ rotr(e, 11u32) ^ rotr(e, 25u32)
+        let s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
         let ch = (e & f) ^ ((e ^ 0xFFFF_FFFFu32) & g)
-        let temp1 = hh + s1 + ch + K[r] + w[r]
-        let s0 = rotr(a, 2u32) ^ rotr(a, 13u32) ^ rotr(a, 22u32)
+        let temp1 = hh + s1 + ch + SHA256_K[r] + w[r]
+        let s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
         let maj = (a & b) ^ (a & c) ^ (b & c)
         let temp2 = s0 + maj
         hh = g
@@ -85,8 +85,9 @@ priv fn compress(mut h: [u32; 8], block: [u8]) {
     h[7] = h[7] + hh
 }
 
+/// Computes the FIPS 180-4 SHA-256 digest of `bytes`.
 @overflow(wrap)
-pub fn digest(bytes: [u8]) -> [u8; 32] {
+pub fn sha256_digest(bytes: [u8]) -> [u8; 32] {
     let h: [u32; 8] = [
         0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
         0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
@@ -94,7 +95,7 @@ pub fn digest(bytes: [u8]) -> [u8; 32] {
     let n = bytes.len
     let off: u64 = 0
     while off + 64 <= n {
-        compress(mut h, bytes[off..off + 64])
+        sha256_compress(mut h, bytes[off..off + 64])
         off += 64
     }
     let rem = n - off
@@ -115,9 +116,9 @@ pub fn digest(bytes: [u8]) -> [u8; 32] {
     tail[total_len - 3] = ((bit_len >> 16u64) & 0xFFu64).to_u8()
     tail[total_len - 2] = ((bit_len >> 8u64) & 0xFFu64).to_u8()
     tail[total_len - 1] = (bit_len & 0xFFu64).to_u8()
-    compress(mut h, tail[0..64])
+    sha256_compress(mut h, tail[0..64])
     if total_len == 128 {
-        compress(mut h, tail[64..128])
+        sha256_compress(mut h, tail[64..128])
     }
     let out: [u8; 32] = [0u8; 32]
     let wi: u64 = 0
@@ -132,7 +133,7 @@ pub fn digest(bytes: [u8]) -> [u8; 32] {
     out
 }
 
-pub fn hex(d: [u8; 32]) -> str {
+pub fn hex32(d: [u8; 32]) -> str {
     let out = std.text.Builder.new()
     let i: u64 = 0
     while i < 32 {
@@ -144,13 +145,13 @@ pub fn hex(d: [u8; 32]) -> str {
     out.finish()
 }
 
-pub fn hex_digest(bytes: [u8]) -> str needs { host.Hash } {
-    hex(host.Hash.sha256(bytes))
+pub fn sha256_hex(bytes: [u8]) -> str needs { host.Hash } {
+    hex32(host.Hash.sha256(bytes))
 }
 
-/// Pure-Blood SHA-256 provider for tests.
-pub layer Pure: host.Hash {
-    fn sha256(bytes: [u8]) -> [u8; 32] {
-        books.sha256.digest(bytes)
+/// Pure-Blood SHA-256 provider for tests and headless drivers.
+pub layer PureHash: host.Hash {
+    fn sha256(data: [u8]) -> [u8; 32] {
+        sha256_digest(data)
     }
 }

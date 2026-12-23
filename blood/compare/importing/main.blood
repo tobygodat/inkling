@@ -1,0 +1,316 @@
+/// Persistent JSONL worker for end-to-end Rust-vs-Blood comparison of `prepare_article`,
+/// `prepare`, and `open` across articles (with local fake picture server), PDFs, and EPUBs.
+namespace compare_importing
+
+priv const HEX_UPPER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+]
+
+priv fn percent_encode(s: str) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        let unreserved = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(HEX_UPPER[((b >> 4u8) & 0x0Fu8).to_u64()])
+            out.push_byte(HEX_UPPER[(b & 0x0Fu8).to_u64()])
+        }
+        i += 1
+    }
+    out.finish()
+}
+
+priv fn rewrite_to_local(req: host.Request, port: u64) -> host.Request {
+    let out = req.clone()
+    out.url = "http://127.0.0.1:$port/fetch?url=${percent_encode(req.url)}"
+    out
+}
+
+/// Routes validated public URLs from `importing.Images` / `sources.source_network_send` to a
+/// local loopback fake server via `native.URLSession`, never touching the external network.
+priv layer LocalFakeServerHttp(port: u64): host.Http needs { native.Apple, native.Session } {
+    fn send(req: host.Request) -> host.Response fails { host.HttpError } {
+        let local = rewrite_to_local(req, port)
+        provide { host.Http = native.URLSession } {
+            host.Http.send(local)?
+        }
+    }
+
+    fn open(req: host.Request) -> host.Opened fails { host.HttpError } {
+        let local = rewrite_to_local(req, port)
+        provide { host.Http = native.URLSession } {
+            host.Http.open(local)?
+        }
+    }
+
+    fn response_headers(id: u64) -> Vec<host.Header> {
+        provide { host.Http = native.URLSession } {
+            host.Http.response_headers(id)
+        }
+    }
+
+    fn read(id: u64) -> Vec<u8> fails { host.HttpError } {
+        provide { host.Http = native.URLSession } {
+            host.Http.read(id)?
+        }
+    }
+
+    fn close(id: u64) {
+        provide { host.Http = native.URLSession } {
+            host.Http.close(id)
+        }
+    }
+}
+
+priv fn err_json(msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("error", msg)
+    w.end_object()
+    w.finish()
+}
+
+priv fn handle_article(dir: str, url: str, html_path: str, port: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, native.Apple, native.Session } {
+    let raw_bytes = try {
+        std.sys.Fs.read(html_path)?
+    } catch {
+        std.sys.IoError { .. } => return err_json("could not read html file")
+    }
+    let html_str = std.text.from_utf8_lossy(raw_bytes.view_of())
+
+    if port > 0 {
+        provide { host.Http = LocalFakeServerHttp(port), importing.Images, importing.Article } {
+            run_prepare_article(dir, url, html_str)
+        }
+    } else {
+        provide { books.import.NoImages, importing.Article } {
+            run_prepare_article(dir, url, html_str)
+        }
+    }
+}
+
+priv fn run_prepare_article(
+    dir: str,
+    url: str,
+    html_str: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, host.Hash, books.import.ArticleParser, books.import.ImageFetcher } {
+    let res: Result<books.library.Entry, str> = try {
+        let lib = try {
+            books.library.Library.open(dir)?
+        } catch {
+            std.sys.IoError { .. } => fail books.import.ImportError.Unreadable { why: "library open failed" }
+        }
+        let prep = books.library.prepare_article(dir, url, html_str)?
+        let entry = try {
+            lib.add(prep)?
+        } catch {
+            std.sys.IoError { .. } => fail books.import.ImportError.Unreadable { why: "library add failed" }
+        }
+        Result<books.library.Entry, str>.Ok(entry)
+    } catch {
+        books.import.ImportError.Unsupported { name } => Result<books.library.Entry, str>.Err(books.import.ImportError.Unsupported { name }.display())
+        books.import.ImportError.Unreadable { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.Unreadable { why }.display())
+        books.import.ImportError.BadEpub { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.BadEpub { why }.display())
+        books.import.ImportError.BadPdf { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.BadPdf { why }.display())
+        books.import.ImportError.BadArticle { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.BadArticle { why }.display())
+        books.import.ImportError.Scanned => Result<books.library.Entry, str>.Err(books.import.ImportError.Scanned.display())
+    }
+    match res {
+        .Ok(entry) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("id", entry.id.value)
+            w.field_str("title", entry.title)
+            w.field_u64("words", entry.words)
+            w.field_u64("chapters", entry.chapters)
+            match entry.picture {
+                .Some(p) => w.field_str("picture", p)
+                .None => w.field_null("picture")
+            }
+            match entry.icon {
+                .Some(ic) => w.field_str("icon", ic)
+                .None => w.field_null("icon")
+            }
+            w.end_object()
+            w.finish()
+        }
+        .Err(msg) => err_json(msg)
+    }
+}
+
+priv fn handle_prepare(dir: str, file_path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, pdftext.CG } {
+    provide { importing.Pdf } {
+        let res: Result<books.library.Entry, str> = try {
+            let lib = try {
+                books.library.Library.open(dir)?
+            } catch {
+                std.sys.IoError { .. } => fail books.import.ImportError.Unreadable { why: "library open failed" }
+            }
+            let prep = books.library.prepare(dir, file_path)?
+            let entry = try {
+                lib.add(prep)?
+            } catch {
+                std.sys.IoError { .. } => fail books.import.ImportError.Unreadable { why: "library add failed" }
+            }
+            Result<books.library.Entry, str>.Ok(entry)
+        } catch {
+            books.import.ImportError.Unsupported { name } => Result<books.library.Entry, str>.Err(books.import.ImportError.Unsupported { name }.display())
+            books.import.ImportError.Unreadable { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.Unreadable { why }.display())
+            books.import.ImportError.BadEpub { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.BadEpub { why }.display())
+            books.import.ImportError.BadPdf { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.BadPdf { why }.display())
+            books.import.ImportError.BadArticle { why } => Result<books.library.Entry, str>.Err(books.import.ImportError.BadArticle { why }.display())
+            books.import.ImportError.Scanned => Result<books.library.Entry, str>.Err(books.import.ImportError.Scanned.display())
+        }
+        match res {
+            .Ok(entry) => {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_str("id", entry.id.value)
+                w.field_str("title", entry.title)
+                w.field_u64("words", entry.words)
+                w.field_u64("chapters", entry.chapters)
+                w.end_object()
+                w.finish()
+            }
+            .Err(msg) => err_json(msg)
+        }
+    }
+}
+
+priv fn handle_open(dir: str, id_str: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, pdftext.CG } {
+    provide { importing.Pdf } {
+        let id = books.book.BookId { value: id_str.clone() }
+        let res: Result<(books.book.Book, bool), str> = try {
+            let (book, upgraded) = books.library.open(dir, id)?
+            let did_upgrade = match upgraded {
+                .Some(prep) => {
+                    let lib = books.library.Library.open(dir)?
+                    let _ = lib.add(prep)?
+                    true
+                }
+                .None => false
+            }
+            Result<(books.book.Book, bool), str>.Ok((book, did_upgrade))
+        } catch {
+            std.sys.IoError { .. } => Result<(books.book.Book, bool), str>.Err("open io error")
+        }
+        match res {
+            .Ok((book, did_upgrade)) => {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_bool("upgraded", did_upgrade)
+                w.field_u64("parser", book.parser.to_u64())
+                w.field_u64("chapters", book.chapters.len())
+                w.end_object()
+                w.finish()
+            }
+            .Err(msg) => err_json(msg)
+        }
+    }
+}
+
+priv fn handle_line(line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, pdftext.CG, native.Apple, native.Session } {
+    let cur = std.json.Cursor.new(line)
+    let op = try { cur.field("op")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing op") }
+    if op == "ping" {
+        return "{\"ok\":true}"
+    }
+    if op == "article" {
+        let dir = try { cur.field("dir")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing dir") }
+        let url = try { cur.field("url")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing url") }
+        let html_path = try { cur.field("html_path")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing html_path") }
+        let port = try { cur.field("picture_port")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+        return handle_article(dir, url, html_path, port)
+    }
+    if op == "prepare" {
+        let dir = try { cur.field("dir")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing dir") }
+        let file_path = try { cur.field("file_path")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing file_path") }
+        return handle_prepare(dir, file_path)
+    }
+    if op == "open" {
+        let dir = try { cur.field("dir")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing dir") }
+        let id = try { cur.field("id")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing id") }
+        return handle_open(dir, id)
+    }
+    err_json("unknown op: $op")
+}
+
+pub fn main() {
+    provide { std.sys.Host, host.PureHash, pdftext.CG, native.Apple, native.Session } {
+        let buf = std.bytes.Bytes.new()
+        let pos: u64 = 0
+        loop {
+            let n = try {
+                std.sys.Stdio.read_in(mut buf)?
+            } catch {
+                std.sys.IoError { .. } => break
+            }
+            if n == 0 {
+                if pos < buf.len() {
+                    let rem = std.text.from_utf8_lossy(buf.view_of()[pos..buf.len()]).trim()
+                    if !rem.is_empty() {
+                        let reply = handle_line(rem)
+                        let out = "$reply\n"
+                        try {
+                            std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+                        } catch {
+                            std.sys.IoError { .. } => std.sys.Stdio.eprintln("compare_importing: write_out failed")
+                        }
+                    }
+                }
+                break
+            }
+            while pos < buf.len() {
+                let nl = buf.len()
+                let i = pos
+                while i < buf.len() {
+                    if buf.view_of()[i] == '\n' {
+                        nl = i
+                        break
+                    }
+                    i += 1
+                }
+                if nl == buf.len() {
+                    break
+                }
+                let line = std.text.from_utf8_lossy(buf.view_of()[pos..nl]).trim()
+                pos = nl + 1
+                if !line.is_empty() {
+                    let reply = handle_line(line)
+                    let out = "$reply\n"
+                    let wrote = try {
+                        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if !wrote { return }
+                }
+            }
+            if pos > 0 {
+                if pos == buf.len() {
+                    buf.clear()
+                    pos = 0
+                } else if pos >= 65536 {
+                    let tail = std.bytes.Bytes.new()
+                    tail.push_bytes(buf.view_of()[pos..buf.len()])
+                    buf = move tail
+                    pos = 0
+                }
+            }
+        }
+    }
+}
