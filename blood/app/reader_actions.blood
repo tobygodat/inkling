@@ -33,54 +33,17 @@ pub fn reader_edit_mark(db:native.Obj,r:native.Range) -> bool needs { native.App
     let m=node(db,"reader.model")
     if r.length==0 || m==native.nil() { return false }
     let id=books.book.BookId.new(native.text(node(m,"reader.id")))
-    if !reader_valid_id(id.value) { return false }
     let dir=native.text(node(m,"reader.dir"))
-    let lib=open_library(dir) ?? return false
-    let book=lib.load(id) ?? return false
-    let doc=reader_render(dir,book,value(m,"reader.minutes").to_u64(),native.phone()) ?? return false
-    if doc.text!=native.text(native.get(node(m,"reader.text"),c"string")) { return false }
-    let idx=markup.Utf16Index.build(doc.text)
-    if r.location>=idx.utf16_length() || r.length>idx.utf16_length()-r.location { return false }
+    let shown=native.text(native.get(node(m,"reader.text"),c"string"))
+    let covered:Option<books.highlights.Highlight> = if reader_covers(m,r) is .Some(n) {
+        reader_parse_identity(native.text(node(m,"reader.identity$n")),native.text(node(m,"reader.quote$n")))
+    } else { .None }
     let range=markup.Utf16Range { location:r.location,length:r.length }
     let made=(std.sys.Clock.wall().ns/1000000).to_u64()
-    let .Some(mark)=doc.passage_for_utf16(idx,range,made) else { return false }
-    let .Some(draw)=doc.range_of_utf16(idx,mark) else { return false }
-    // Rendering is slow, so only the read, change and write hold the lock
-    // that sync takes. A reparse in between must not get stale offsets.
-    lock_index()
-    defer unlock_index()
-    lib=open_library(dir) ?? return false
-    let .Some(current)=lib.entry(id) else { return false }
-    if current.chapters!=book.chapters.len() { return false }
-    let path="$dir/highlights/${id.value}.json"
-    let all:Vec<books.highlights.Highlight> = []
-    if std.sys.Fs.exists(path) ?? return false {
-        let bytes=std.sys.Fs.read(path) ?? return false
-        all=books.highlights.decode_file_bytes(bytes.view_of()) ?? return false
+    let edited=provide { IndexLock } {
+        reader_edit_book_mark(dir,id,shown,value(m,"reader.minutes").to_u64(),native.phone(),range,covered,made)
     }
-    let keep:Vec<books.highlights.Highlight> = []
-    let covered=reader_covers(m,r)
-    let removed=false
-    for i in 0u64..all.len() {
-        let h=all[i]
-        if reader_mark(doc,idx,h,lib.moved_chapter(id,h.chapter)) is .Some(old) {
-            if covered is .Some(n) {
-                if reader_identity(h)==native.text(node(m,"reader.identity$n")) && h.words==native.text(node(m,"reader.quote$n"))
-                    && old.location<=r.location && old.location+old.length>=r.location+r.length { removed=true; continue }
-            } else if old.location<draw.location+draw.length && draw.location<old.location+old.length { continue }
-        }
-        keep.push(h.clone())
-    }
-    if covered is .None {
-        keep.push(books.highlights.Highlight { chapter:mark.chapter.to_u64(),start:mark.start,end:mark.end,words:mark.words.clone(),made })
-    }
-    if covered is .Some(_) && !removed { return false }
-    keep.sort_by(|a:books.highlights.Highlight,b:books.highlights.Highlight| -> Ordering {
-        if a.chapter<b.chapter { .Less } else if a.chapter>b.chapter { .Greater }
-        else if a.start<b.start { .Less } else if a.start>b.start { .Greater }
-        else if a.made<b.made { .Less } else if a.made>b.made { .Greater } else { .Equal }
-    })
-    lib.set_highlights(id,keep.view_of()) ?? return false
+    let .Some((lib,doc,idx,keep))=edited else { return false }
     reader_marks(lib,id,doc,idx,db,keep.view_of())
     true
 }

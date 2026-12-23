@@ -62,3 +62,269 @@ pub fn reader_merge_highlights(db:native.Obj,job:native.Obj) needs { native.Appl
     save(m,"reader.total",(incoming+imported).to_f64())
     for text in [source,storage] { reader_highlight_ink(m,text,true) }
 }
+
+/// Parses `"chapter/start/end/made"` produced by `reader_identity` back into a `Highlight`.
+pub fn reader_parse_identity(identity: str, words: str) -> Option<books.highlights.Highlight> {
+    let parts = identity.split("/")
+    if parts.len() != 4 { return .None }
+    let chapter = std.num.parse_u64(parts[0]) ?? return .None
+    let start = std.num.parse_u64(parts[1]) ?? return .None
+    let end = std.num.parse_u64(parts[2]) ?? return .None
+    let made = std.num.parse_u64(parts[3]) ?? return .None
+    .Some(books.highlights.Highlight { chapter, start, end, words: words.clone(), made })
+}
+
+priv fn moved_for(moved: [books.book.Position], chapter: u64) -> Option<books.book.Position> {
+    if chapter < moved.len { .Some(moved[chapter]) } else { .None }
+}
+
+pub fn reader_moved_positions(lib: books.library.Library, id: books.book.BookId) -> Vec<books.book.Position> {
+    let out: Vec<books.book.Position> = []
+    let .Some(entry) = lib.entry(id) else { return out }
+    for m in entry.moved.view_of() {
+        out.push(books.book.Position { chapter: m.chapter, fraction: m.from })
+    }
+    out
+}
+
+/// The first highlight whose rendered UTF-16 range covers all of `selection`.
+/// Mirrors `ReaderModel.highlight(covering:)`.
+pub fn reader_highlight_covering(
+    all: [books.highlights.Highlight],
+    doc: markup.RenderedDoc,
+    idx: markup.Utf16Index,
+    selection: markup.Utf16Range,
+    moved: [books.book.Position],
+) -> Option<books.highlights.Highlight> {
+    let total = idx.utf16_length()
+    if selection.length == 0 || selection.location >= total || selection.length > total - selection.location {
+        return .None
+    }
+    let sel_end = selection.location + selection.length
+    for i in 0u64..all.len {
+        let h = all[i]
+        if reader_mark(doc, idx, h, moved_for(moved, h.chapter)) is .Some(r) {
+            if r.location <= selection.location && r.location + r.length >= sel_end {
+                return .Some(h.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Pure highlight edit decision, independent of TextKit and disk I/O.
+/// Mirrors `ReaderModel.toggleHighlight`, `Shelf.addHighlight`, and `Shelf.removeHighlight`.
+///
+/// - When `covered` is `.Some(target)`, removes `target` if it is still in `all`; returns `.None`
+///   if `target` is absent so a stale removal never rewrites the file.
+/// - When `covered` is `.None`, maps `range` to a `Highlight`, drops only highlights whose drawn
+///   UTF-16 range strictly overlaps the new highlight's drawn range (touching highlights stay),
+///   appends the new highlight, and sorts in reading order.
+pub fn reader_decide_mark(
+    all: [books.highlights.Highlight],
+    doc: markup.RenderedDoc,
+    idx: markup.Utf16Index,
+    range: markup.Utf16Range,
+    covered: Option<books.highlights.Highlight>,
+    made: u64,
+    moved: [books.book.Position],
+) -> Option<Vec<books.highlights.Highlight>> {
+    let total = idx.utf16_length()
+    if range.length == 0 || range.location >= total || range.length > total - range.location {
+        return .None
+    }
+    if covered is .Some(target) {
+        let keep: Vec<books.highlights.Highlight> = []
+        let removed = false
+        for i in 0u64..all.len {
+            let h = all[i]
+            if h == target {
+                removed = true
+                continue
+            }
+            keep.push(h.clone())
+        }
+        if !removed { return .None }
+        return .Some(keep)
+    }
+    let .Some(mark) = doc.passage_for_utf16(idx, range, made) else { return .None }
+    let added = books.highlights.Highlight {
+        chapter: mark.chapter.to_u64(),
+        start: mark.start,
+        end: mark.end,
+        words: mark.words.clone(),
+        made,
+    }
+    let .Some(draw) = reader_mark(doc, idx, added, moved_for(moved, added.chapter)) else { return .None }
+    let draw_end = draw.location + draw.length
+    let keep: Vec<books.highlights.Highlight> = []
+    for i in 0u64..all.len {
+        let h = all[i]
+        if reader_mark(doc, idx, h, moved_for(moved, h.chapter)) is .Some(old) {
+            if old.location < draw_end && draw.location < old.location + old.length {
+                continue
+            }
+        }
+        keep.push(h.clone())
+    }
+    keep.push(added)
+    keep.sort_by(|a: books.highlights.Highlight, b: books.highlights.Highlight| -> Ordering {
+        if a.chapter < b.chapter { .Less } else if a.chapter > b.chapter { .Greater }
+        else if a.start < b.start { .Less } else if a.start > b.start { .Greater }
+        else if a.made < b.made { .Less } else if a.made > b.made { .Greater } else { .Equal }
+    })
+    .Some(keep)
+}
+
+/// Pure toggle matching `ReaderModel.toggleHighlight`: removes the covering highlight if any,
+/// otherwise adds a highlight for `range` replacing any overlapping highlights.
+pub fn reader_toggle_mark(
+    all: [books.highlights.Highlight],
+    doc: markup.RenderedDoc,
+    idx: markup.Utf16Index,
+    range: markup.Utf16Range,
+    made: u64,
+    moved: [books.book.Position],
+) -> Option<Vec<books.highlights.Highlight>> {
+    let covered = reader_highlight_covering(all, doc, idx, range, moved)
+    reader_decide_mark(all, doc, idx, range, covered, made, moved)
+}
+
+/// Verified on-disk highlight edit: checks that the rendered saved copy still matches `shown_text`,
+/// refuses an unreadable highlights file without overwriting it, holds `IndexGuard`, and writes
+/// only when `reader_decide_mark` produces a new list.
+pub fn reader_edit_book_mark(
+    dir: str,
+    id: books.book.BookId,
+    shown_text: str,
+    minutes: u64,
+    phone: bool,
+    range: markup.Utf16Range,
+    covered: Option<books.highlights.Highlight>,
+    made: u64,
+) -> Option<(books.library.Library, markup.RenderedDoc, markup.Utf16Index, Vec<books.highlights.Highlight>)>
+    needs { IndexGuard, std.sys.Fs, std.sys.Random } {
+    if range.length == 0 || !reader_valid_id(id.value) { return .None }
+    let lib = open_library(dir) ?? return .None
+    let book = lib.load(id) ?? return .None
+    let doc = reader_render(dir, book, minutes, phone) ?? return .None
+    if doc.text != shown_text { return .None }
+    let idx = markup.Utf16Index.build(doc.text)
+    if range.location >= idx.utf16_length() || range.length > idx.utf16_length() - range.location { return .None }
+    // Rendering is slow, so only the read, change and write hold the lock
+    // that sync takes. A reparse in between must not get stale offsets.
+    IndexGuard.acquire()
+    defer IndexGuard.release()
+    lib = open_library(dir) ?? return .None
+    let .Some(current) = lib.entry(id) else { return .None }
+    if current.chapters != book.chapters.len() { return .None }
+    let path = "$dir/highlights/${id.value}.json"
+    let all: Vec<books.highlights.Highlight> = []
+    let exists = std.sys.Fs.exists(path) ?? return .None
+    if exists {
+        let bytes = std.sys.Fs.read(path) ?? return .None
+        all = books.highlights.decode_file_bytes(bytes.view_of()) ?? return .None
+    }
+    let moved = reader_moved_positions(lib, id)
+    let .Some(keep) = reader_decide_mark(all.view_of(), doc, idx, range, covered, made, moved.view_of()) else {
+        return .None
+    }
+    lib.set_highlights(id, keep.view_of()) ?? return .None
+    .Some((lib, doc, idx, keep))
+}
+
+priv fn escape_quote_line(raw: str) -> str {
+    let out = ""
+    let first = true
+    for c in raw.chars() {
+        let special = c == '\\' || c == '*' || c == '[' || c == ']' || c == '_' || c == '`'
+            || c == '<' || c == '>' || c == '#' || c == '|' || c == '~'
+            || (first && (c == '-' || c == '+' || c == '='))
+        if special { out.push("\\") }
+        if c == '\n' || c == '\r' { out.push(" ") } else { std.text.push_char(mut out, c) }
+        first = false
+    }
+    out
+}
+
+/// Formats a highlighted passage as a Markdown block quote, matching Swift `SectionView.quote`.
+pub fn reader_copy_quote(words: str, author: str, site: str, title: str) -> str {
+    let by = core.words.trim(author)
+    if by.is_empty() { by = core.words.trim(site) }
+    let credit = if by.is_empty() { "*${escape_quote_line(title)}*" } else { "${escape_quote_line(by)}, *${escape_quote_line(title)}*" }
+    let blocks: Vec<str> = []
+    for line in words.lines() {
+        if !line.is_empty() { blocks.push("> ${escape_quote_line(line)}") }
+    }
+    blocks.push("> — $credit")
+    std.text.join(blocks, "\n>\n")
+}
+
+test "touching highlights survive while overlapping ones are replaced" {
+    let book = markup.BookInput { id: "b", title: "T", author: .None, excerpt: .None, kind: .Book,
+        chapters: [markup.ChapterInput { title: .None, label: "One", text: "AlphaBetaGammaDelta" }] }
+    let doc = markup.render_book(book, .None, .IOS, { _ => false })
+    let idx = markup.Utf16Index.build(doc.text)
+    let none_moved: Vec<books.book.Position> = []
+    // Highlight "Alpha" [0, 5)
+    let .Some(s1) = reader_toggle_mark([], doc, idx, markup.Utf16Range.new(0, 5), 1, none_moved.view_of()) else { assert false; return }
+    assert s1.len() == 1 && s1[0].words == "Alpha"
+    // Add right-touching "Beta" [5, 9): "Alpha" must NOT be deleted.
+    let .Some(s2) = reader_toggle_mark(s1.view_of(), doc, idx, markup.Utf16Range.new(5, 4), 2, none_moved.view_of()) else { assert false; return }
+    assert s2.len() == 2 && s2[0].words == "Alpha" && s2[1].words == "Beta"
+    // Add right-touching "Delta" [14, 19), then "Gamma" [9, 14) touching both sides.
+    let .Some(s3) = reader_toggle_mark(s2.view_of(), doc, idx, markup.Utf16Range.new(14, 5), 3, none_moved.view_of()) else { assert false; return }
+    let .Some(s4) = reader_toggle_mark(s3.view_of(), doc, idx, markup.Utf16Range.new(9, 5), 4, none_moved.view_of()) else { assert false; return }
+    assert s4.len() == 4 && s4[0].words == "Alpha" && s4[1].words == "Beta" && s4[2].words == "Gamma" && s4[3].words == "Delta"
+    // Overlapping [4, 10) ("aBetaG") replaces Alpha, Beta, Gamma, leaving Delta untouched.
+    let .Some(s5) = reader_toggle_mark(s4.view_of(), doc, idx, markup.Utf16Range.new(4, 6), 5, none_moved.view_of()) else { assert false; return }
+    assert s5.len() == 2 && s5[0].words == "aBetaG" && s5[1].words == "Delta"
+    // Selecting inside "aBetaG" removes it.
+    let .Some(s6) = reader_toggle_mark(s5.view_of(), doc, idx, markup.Utf16Range.new(5, 4), 6, none_moved.view_of()) else { assert false; return }
+    assert s6.len() == 1 && s6[0].words == "Delta"
+}
+
+test "stale removal refuses without rewriting and unreadable highlights files are never wiped" {
+    provide { std.sys.Host, SingleWriter } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-marks-guard")?
+        defer { let _ = try temp.close() }
+        let dir = "${temp.path()}/library"
+        let lib = open_library(dir)?
+        let id = books.book.BookId.new("book1")
+        let book = books.book.Book { id: id.clone(), title: "Essays", format: .Epub, chapters: [
+            books.book.Chapter { text: "First sentence here. Second sentence follows." },
+        ] }
+        let _ = lib.insert(book.clone())?
+        let doc = reader_render(dir, book.clone(), 0, true)?
+        let idx = markup.Utf16Index.build(doc.text)
+        let first_start = idx.to_utf16(doc.text, doc.text.find("First")?)
+        // Add a real highlight first.
+        let .Some((_, _, _, added)) = reader_edit_book_mark(dir, id.clone(), doc.text, 0, true, markup.Utf16Range.new(first_start, 5), .None, 10) else {
+            assert false; return
+        }
+        assert added.len() == 1 && added[0].words == "First"
+        // Write a distinctive formatting of the highlights file so any rewrite is detectable.
+        let path = "$dir/highlights/${id.value}.json"
+        let sentinel = "{\"highlights\":[{\"chapter\":0,\"start\":0,\"end\":5,\"words\":\"First\",\"made\":10}]}"
+        std.sys.write_text(path, sentinel)?
+        // Stale removal targeting a highlight that is not in the file must refuse and NOT rewrite.
+        let stale = books.highlights.Highlight { chapter: 0, start: 0, end: 5, words: "First", made: 999 }
+        assert reader_edit_book_mark(dir, id.clone(), doc.text, 0, true, markup.Utf16Range.new(first_start, 5), .Some(stale), 11) is .None
+        assert std.sys.Fs.read_text(path)? == sentinel
+        // Editing when the shown page no longer matches the saved copy must refuse and NOT touch the file.
+        let second_start = idx.to_utf16(doc.text, doc.text.find("Second")?)
+        assert reader_edit_book_mark(dir, id.clone(), "${doc.text} stale", 0, true, markup.Utf16Range.new(second_start, 6), .None, 12) is .None
+        assert std.sys.Fs.read_text(path)? == sentinel
+        // Unreadable / corrupt highlights file must refuse and NEVER be wiped or overwritten.
+        let corrupt = "{not valid json"
+        std.sys.write_text(path, corrupt)?
+        assert reader_edit_book_mark(dir, id.clone(), doc.text, 0, true, markup.Utf16Range.new(second_start, 6), .None, 13) is .None
+        assert std.sys.Fs.read_text(path)? == corrupt
+    }
+}
+
+test "copy quote formats Markdown blockquote matching Swift" {
+    assert reader_copy_quote("First *line*\n- second", "Henry Thoreau", "", "Walden") == "> First \\*line\\*\n>\n> \\- second\n>\n> — Henry Thoreau, *Walden*"
+    assert reader_copy_quote("Just words", "", "example.org", "Essay") == "> Just words\n>\n> — example.org, *Essay*"
+    assert reader_copy_quote("Solo", "", "", "Book") == "> Solo\n>\n> — *Book*"
+}

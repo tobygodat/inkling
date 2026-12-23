@@ -1,17 +1,61 @@
 namespace app
 
-priv fn notebook_belongs(nb:sources.SourceNotebook,cat:sources.SourceCatalog,lib:books.library.Library,book:books.book.Book) -> bool needs { host.Hash } {
+/// Finds the single saved copy of `nb` in `lib`, matching Swift `Shelf.savedCopy(of:)`.
+/// Explicit reference wins, then cleaned URL id, then unique `(title, author)` match.
+pub fn saved_copy_id(nb:sources.SourceNotebook,cat:sources.SourceCatalog,lib:books.library.Library) -> Option<books.book.BookId> needs { host.Hash } {
+    if cat.references.get_view(nb.id) is .Some(ref) {
+        let id = books.book.BookId.new(ref.item_id)
+        return if lib.entry(id) is .Some(_) { .Some(id) } else { .None }
+    }
+    if nb.url is .Some(link) && sources.source_address_cleaned(link) is .Some(cleaned) {
+        let id = books.import.article_id(cleaned)
+        if lib.entry(id) is .Some(_) { return .Some(id) }
+    }
+    if nb.author is .None { return .None }
+    let matched: Option<books.book.BookId> = .None
+    for e in lib.entries() {
+        if e.title == nb.title && e.author == nb.author {
+            if matched is .Some(_) { return .None }
+            matched = .Some(e.id.clone())
+        }
+    }
+    matched
+}
+
+pub fn notebook_belongs(nb:sources.SourceNotebook,cat:sources.SourceCatalog,lib:books.library.Library,book:books.book.Book) -> bool needs { host.Hash } {
     if cat.references.get_view(nb.id) is .Some(ref) { return ref.item_id==book.id.value }
     if nb.title!=book.title { return false }
-    if nb.url is .Some(link) && sources.source_address_cleaned(link) is .Some(cleaned) {
-        let id=books.import.article_id(cleaned)
-        if lib.entry(id) is .Some(_) { return id==book.id }
+    if saved_copy_id(nb,cat,lib) is .Some(id) { id == book.id } else { false }
+}
+
+priv fn source_book_copy(book:books.book.Book) -> sources.Book {
+    let chapters:Vec<sources.Chapter> = []
+    for c in book.chapters.view_of() { chapters.push(sources.Chapter { label:c.label(chapters.len()),title:c.title.clone(),text:c.text.clone() }) }
+    sources.Book { id:book.id.value.clone(), title:book.title.clone(),author:book.author.clone(),chapters,
+        kind:if book.format==.Article { .Article } else if book.format==.Pdf { .Pdf } else { .Epub } }
+}
+
+/// Resolves each imported mark in `nb` to a read-only passage in its single saved copy,
+/// returning `.Some(h)` only when the saved copy exists and the quotation matches once.
+pub fn imported_notebook_passages(dir:str,cat:sources.SourceCatalog,nb:sources.SourceNotebook)
+    -> (Option<str>,Vec<Option<books.highlights.Highlight>>) needs { std.sys.Fs,host.Hash } {
+    let empty:Vec<Option<books.highlights.Highlight>> = []
+    for _ in 0u64..nb.marks.len() { empty.push(.None) }
+    let lib = open_library(dir) ?? return (.None,empty)
+    let .Some(id) = saved_copy_id(nb,cat,lib) else { return (.None,empty) }
+    let book = lib.load(id) ?? return (.Some(id.value),empty)
+    let copy = source_book_copy(book)
+    let out:Vec<Option<books.highlights.Highlight>> = []
+    provide { sources.NeverCancelled } {
+        for mark in nb.marks.view_of() {
+            if mark.passage(copy) is .Some(h) {
+                out.push(.Some(books.highlights.Highlight {
+                    chapter:h.chapter.to_u64(),start:h.start,end:h.end,words:h.words.clone(),made:h.made
+                }))
+            } else { out.push(.None) }
+        }
     }
-    if nb.author is .None || nb.author!=book.author { return false }
-    for e in lib.entries() {
-        if e.title==book.title && e.author==book.author && e.id!=book.id { return false }
-    }
-    true
+    (.Some(id.value),out)
 }
 
 /// Source notes stay read-only. Only unique matches lead to a passage.
@@ -26,10 +70,7 @@ pub fn reader_imports(job:native.Obj,book:books.book.Book,lib:books.library.Libr
     }
     if ids.is_empty() { return }
     ids.sort()
-    let chapters:Vec<sources.Chapter> = []
-    for c in book.chapters.view_of() { chapters.push(sources.Chapter { label:c.label(chapters.len()),title:c.title.clone(),text:c.text.clone() }) }
-    let copy=sources.Book { id:book.id.value.clone(), title:book.title.clone(),author:book.author.clone(),chapters,
-        kind:if book.format==.Article { .Article } else if book.format==.Pdf { .Pdf } else { .Epub } }
+    let copy=source_book_copy(book)
     let i=value(job,"reader.marks").to_u64()
     for id in ids.view_of() {
         let .Some(nb)=cat.notebooks.get_view(id) else { continue }
@@ -38,8 +79,10 @@ pub fn reader_imports(job:native.Obj,book:books.book.Book,lib:books.library.Libr
             if mark.note is .Some(note) { native.put(job,"reader.note$i",native.string(note)) }
             provide { sources.NeverCancelled } {
                 if mark.passage(copy) is .Some(h) {
+                    let hl=books.highlights.Highlight { chapter:h.chapter.to_u64(),start:h.start,end:h.end,words:h.words.clone(),made:h.made }
                     let passage=markup.Passage { chapter:h.chapter,start:h.start,end:h.end,words:h.words.clone(),made:h.made }
                     if doc.range_of_utf16(idx,passage) is .Some(r) {
+                        native.put(job,"reader.identity$i",native.string(reader_identity(hl)))
                         save(job,"reader.mark$i",r.location.to_f64())
                         save(job,"reader.length$i",r.length.to_f64())
                     }
@@ -49,4 +92,56 @@ pub fn reader_imports(job:native.Obj,book:books.book.Book,lib:books.library.Libr
         }
     }
     save(job,"reader.total",i.to_f64())
+}
+
+test "a notebook matching two books by title and author is never attached" {
+    provide { std.sys.Host, host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-nb-match")?
+        defer { let _ = try temp.close() }
+        let dir = "${temp.path()}/library"
+        let lib = open_library(dir)?
+        let b1 = books.book.Book {
+            id: books.book.BookId.new("copy1"), title: "Walden", author: .Some("Thoreau"), format: .Epub,
+            chapters: [books.book.Chapter { text: "Unique line here. Repeated word and Repeated word." }],
+        }
+        let b2 = books.book.Book {
+            id: books.book.BookId.new("copy2"), title: "Walden", author: .Some("Thoreau"), format: .Pdf,
+            chapters: [books.book.Chapter { text: "Another edition." }],
+        }
+        let unique = books.book.Book {
+            id: books.book.BookId.new("solo"), title: "Walking", author: .Some("Thoreau"), format: .Epub,
+            chapters: [books.book.Chapter { text: "Unique line here. Repeated word and Repeated word." }],
+        }
+        let _ = lib.insert(b1.clone())?
+        let _ = lib.insert(b2.clone())?
+        let _ = lib.insert(unique.clone())?
+        let cat = sources.SourceCatalog.new()
+        let ambiguous_nb = sources.SourceNotebook {
+            id: "nb-ambig", title: "Walden", author: .Some("Thoreau"), url: .None,
+            marks: [sources.SourceMark { id: "m1", text: "Unique line here.", note: .None }],
+        }
+        // Two books share title+author: neither copy gets the notebook.
+        assert !notebook_belongs(ambiguous_nb, cat, lib, b1)
+        assert !notebook_belongs(ambiguous_nb, cat, lib, b2)
+        assert saved_copy_id(ambiguous_nb, cat, lib) is .None
+        // Without an author, a notebook never matches by title alone.
+        let no_author_nb = sources.SourceNotebook {
+            id: "nb-noauth", title: "Walking", author: .None, url: .None, marks: [],
+        }
+        assert !notebook_belongs(no_author_nb, cat, lib, unique)
+        // Unique title+author attaches, and imported passages only resolve single matches.
+        let unique_nb = sources.SourceNotebook {
+            id: "nb-uniq", title: "Walking", author: .Some("Thoreau"), url: .None,
+            marks: [
+                sources.SourceMark { id: "m1", text: "Unique line here.", note: .Some("Note") },
+                sources.SourceMark { id: "m2", text: "Repeated word", note: .None },
+                sources.SourceMark { id: "m3", text: "Absent quote", note: .None },
+            ],
+        }
+        assert notebook_belongs(unique_nb, cat, lib, unique)
+        let (copy_id, passages) = imported_notebook_passages(dir, cat, unique_nb)
+        assert copy_id == .Some("solo")
+        assert passages.len() == 3
+        assert passages[0] is .Some(_) && passages[1] is .None && passages[2] is .None
+    }
 }
