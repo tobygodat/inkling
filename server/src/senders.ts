@@ -159,7 +159,7 @@ export async function decideSender(request: Request, env: Env): Promise<Response
     onMine(
       `INSERT INTO incoming (id, source, destination, url, title, author, site, published, dedup_key, state, bytes, received_at)
        SELECT id, 'newsletter', 'inbox', url, subject, name, name, published, dedup_key, 'waiting', bytes, received_at
-       FROM newsletter_held WHERE ${mine} AND html IS NOT NULL
+       FROM newsletter_held WHERE ${mine} AND html IS NOT NULL ORDER BY verified DESC
        ON CONFLICT DO NOTHING`,
     ),
     onMine(`DELETE FROM newsletter_held WHERE ${mine} AND (html IS NULL OR id NOT IN (SELECT id FROM incoming))`),

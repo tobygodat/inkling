@@ -3,6 +3,7 @@ import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import worker, { PURGE_CRON } from "../src/index";
 import { isVerified } from "../src/mail-proof";
+import { hold } from "../src/senders";
 import { checked, decide, deliver, inbox, letter, sender, senders, syncToken } from "./mail";
 import { bearer, call } from "./signin";
 
@@ -117,13 +118,53 @@ describe("senders waiting for the owner", () => {
     const token = await syncToken();
     const same = { id: "<shared@letters.example>" };
     await deliver(letter("a@copy.example", "From A", checked("copy.example"), same).message);
-    await deliver(letter("b@copy.example", "From B", checked("copy.example"), same).message);
     await deliver(letter("b@copy.example", "From a forger", "", same).message);
+    await deliver(letter("b@copy.example", "From B", checked("copy.example"), same).message);
     await decide(token, "a@copy.example", "approved");
     await decide(token, "b@copy.example", "approved");
     const titles = (await inbox(token)).map((i) => i.title);
     expect(titles).toEqual(expect.arrayContaining(["From A", "From B"]));
     expect(titles).not.toContain("From a forger");
+
+    // Approved without proof, both are let in, and the real one is the one kept.
+    await deliver(letter("c@copy.example", "Claims to be C", "", same).message);
+    await deliver(letter("c@copy.example", "From C", checked("copy.example"), same).message);
+    await decide(token, "c@copy.example", "approved", false);
+    const later = (await inbox(token)).map((i) => i.title);
+    expect(later).toContain("From C");
+    expect(later).not.toContain("Claims to be C");
+  });
+
+  it("takes an approved letter again when its file couldn't be stored, and never brings back one a device has", async () => {
+    const token = await syncToken();
+    const address = "slow@store.example";
+    await decide(token, address, "approved");
+
+    const send = (store: Pick<KVNamespace, "put">) =>
+      worker.email(letter(address, "Kept", checked("store.example"), { id: "<kept@store.example>" }).message, { ...env, FILES: { ...env.FILES, ...store } });
+
+    const kept = async () => (await inbox(token)).filter((i) => i.title === "Kept");
+
+    await expect(send({ put: () => Promise.reject(new Error("No writes left today.")) })).rejects.toThrow("No writes left");
+    expect(await kept()).toMatchObject([{ state: "failed" }]);
+
+    // The copy sent again is slow to store, and a device has another by the time it is.
+    await send({
+      put: async () => {
+        await env.DB.prepare("UPDATE incoming SET state = 'imported' WHERE title = 'Kept'").run();
+      },
+    });
+    expect(await kept()).toMatchObject([{ state: "imported" }]);
+  });
+
+  it("doesn't keep a letter waiting for a decision just made", async () => {
+    const token = await syncToken();
+    const just = { address: "just@decided.example", verified: true };
+    const late = { id: "late", name: "J", subject: "Late", published: "", url: "", dedupKey: "late", html: "<p>", bytes: 3 };
+    await decide(token, just.address, "approved", false);
+    expect(await hold(env, just, late)).toBe(false);
+    await decide(token, just.address, "blocked", true);
+    expect(await hold(env, just, late)).toBe(false);
   });
 
   it("decides for the letters waiting as for the ones to come", async () => {

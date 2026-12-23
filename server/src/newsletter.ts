@@ -164,7 +164,8 @@ async function deliver(env: Env, letter: Letter, file: Uint8Array, verified: boo
 
   if (tooLarge) return true;
   await env.FILES.put(`incoming/${letter.id}`, file);
-  await env.DB.prepare("UPDATE incoming SET state = 'waiting', error = NULL WHERE id = ?").bind(letter.id).run();
+  // Unless a device has taken another copy meanwhile.
+  await env.DB.prepare("UPDATE incoming SET state = 'waiting', error = NULL WHERE id = ? AND state = 'failed'").bind(letter.id).run();
 
   return true;
 }
