@@ -14,9 +14,10 @@ mac() {
     echo "Mac writer failed $status"
   }
   mkdir -p "$OUT/mac"
-  for f in "$INKLING_DATA_DIR"/*.png "$INKLING_DATA_DIR"/trace.txt; do
+  for f in "$INKLING_DATA_DIR"/*.png "$INKLING_DATA_DIR"/{trace,mac-typing}.txt; do
     if [[ -e $f ]]; then cp "$f" "$OUT/mac/"; fi
   done
+  if [[ -e "$OUT/mac/mac-typing.txt" ]]; then sort -n "$OUT/mac/mac-typing.txt" | awk '{t[NR]=$1} END {print "Mac typing samples",NR,"median",t[26],"worst",t[NR],"us"}'; fi
   if [[ -e "$OUT/mac/trace.txt" ]]; then cat "$OUT/mac/trace.txt"; fi
 }
 if [[ ${1:-} == quick ]]; then export INKLING_WRITER_QUICK=1; mac; exit "$status"; fi
@@ -46,6 +47,7 @@ mkdir -p "$RUNNER_TEMP/bench/documents"
 awk 'BEGIN {print "# Benchmark\n"; for(p=0;p<100;p++){for(w=0;w<50;w++) printf "%s ",(w%9==4?"**river**":"light"); print "\n"}}' > "$RUNNER_TEMP/bench/documents/bench.md"
 tests=(testWritingPage testAskAnswersWithACitationAcrossTabs testRetryUnreadableDraft testCaretKeepsOneSizeOnANewLine testTypingBenchmark5000Words testSwipeAPageBackAndTurnItRound)
 timeout 1200 blood/app/snap.sh iphone "${tests[@]/#/PhoneSnapshots/}" || status=$?
+if [[ -e "$RUNNER_TEMP/probe" ]]; then cp "$RUNNER_TEMP/probe" "$OUT/iphone/typing.txt"; fi
 # The reference gets its own demo folder and product, on the same disposable device.
 timeout 800 apple/snap.sh iphone "$id" testWritingPage testAskAnswersWithACitationAcrossTabs testRetryUnreadableDraft || status=$?
 if [[ -d "$INKLING_SNAP_OUT/iphone" ]]; then ditto "$INKLING_SNAP_OUT/iphone" "$OUT/reference"; fi
