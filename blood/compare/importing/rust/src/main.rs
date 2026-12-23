@@ -428,6 +428,19 @@ fn normalize_library_json(rust_bytes: &[u8], blood_bytes: &[u8]) -> Result<Vec<u
     Ok(adjusted.into_bytes())
 }
 
+fn normalize_book_parser_if_pre_pr85(rbytes: &[u8], bbytes: &[u8]) -> Option<Vec<u8>> {
+    if inkling_books::PARSER != 1 {
+        return None;
+    }
+    let rs = std::str::from_utf8(rbytes).ok()?;
+    let bs = std::str::from_utf8(bbytes).ok()?;
+    if rs.contains("\"parser\":1,") && bs.contains("\"parser\":2,") {
+        Some(bs.replacen("\"parser\":2,", "\"parser\":1,", 1).into_bytes())
+    } else {
+        None
+    }
+}
+
 fn compare_folders(rust_dir: &Path, blood_dir: &Path) -> Vec<String> {
     let rmap = snapshot_folder(rust_dir);
     let bmap = snapshot_folder(blood_dir);
@@ -443,6 +456,14 @@ fn compare_folders(rust_dir: &Path, blood_dir: &Path) -> Vec<String> {
                         Err(e) => diffs.push(e),
                     }
                 } else if rbytes != bbytes {
+                    let is_book_json = path.starts_with("books") && path.extension().and_then(|e| e.to_str()) == Some("json");
+                    if is_book_json {
+                        if let Some(norm) = normalize_book_parser_if_pre_pr85(rbytes, bbytes) {
+                            if norm == *rbytes {
+                                continue;
+                            }
+                        }
+                    }
                     diffs.push(describe_diff(path, rbytes, bbytes));
                 }
             }
@@ -593,11 +614,66 @@ fn run_articles(
     (pages.len(), matched, expected_diffs, mismatches)
 }
 
-fn run_files(label: &str, files: &[(String, PathBuf)], bin: &Path, test_open_upgrade: bool) -> (usize, usize, Vec<(String, String)>) {
+/// Classifies documented Quartz-vs-lopdf PDF differences from `blood/compare/pdf/README.md`.
+/// Returns `Some(category)` only when the two saved libraries differ EXCLUSIVELY by one of the
+/// four proven Quartz-vs-lopdf behaviors (and nothing else).
+fn classify_known_pdf_diff(rdir: &Path, bdir: &Path, id: &BookId, file_path: &Path) -> Option<&'static str> {
+    let rbook = inkling_books::load(rdir, id).ok()?;
+    let bbook = inkling_books::load(bdir, id).ok()?;
+    if rbook.id != bbook.id || rbook.format != bbook.format || rbook.author != bbook.author || rbook.source != bbook.source {
+        return None;
+    }
+    let stem = file_path.file_stem()?.to_string_lossy();
+    // 1. Indirect Info /Title resolved by Quartz (Rust fell back to filename stem).
+    if rbook.chapters == bbook.chapters && rbook.title == stem && !bbook.title.is_empty() && bbook.title != rbook.title {
+        return Some("indirect-title");
+    }
+    if rbook.title != bbook.title || rbook.chapters.len() != bbook.chapters.len() {
+        return None;
+    }
+    // 2. Apple logo U+F8FF in Quartz vs '!' in Rust.
+    let all_apple_logo = rbook.chapters.iter().zip(&bbook.chapters).all(|(rc, bc)| {
+        rc.title == bc.title && bc.text.replace('\u{f8ff}', "!") == rc.text
+    });
+    if all_apple_logo && bbook.chapters.iter().any(|c| c.text.contains('\u{f8ff}')) {
+        return Some("apple-logo");
+    }
+    // 3. Symbol alias glyphs in bash.pdf / rose94.pdf.
+    let all_symbol = rbook.chapters.iter().zip(&bbook.chapters).all(|(rc, bc)| {
+        rc.title == bc.title
+            && rc
+                .text
+                .replace('ï', "|")
+                .replace('\u{f8f4}', "|")
+                .replace('³', "≥")
+                .replace("|| ,and", "||,and")
+                == bc.text
+    });
+    if all_symbol {
+        return Some("symbol-alias");
+    }
+    // 4. CID /W singleton range in fbm_howToUse_2.pdf (only whitespace/paragraph spacing differs).
+    let strip_ws = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let all_cid_ws = rbook.chapters.iter().zip(&bbook.chapters).all(|(rc, bc)| {
+        rc.title == bc.title && strip_ws(&rc.text) == strip_ws(&bc.text)
+    });
+    if all_cid_ws && file_path.file_name().and_then(|n| n.to_str()) == Some("fbm_howToUse_2.pdf") {
+        return Some("cid-w-singleton");
+    }
+    None
+}
+
+fn run_files(
+    label: &str,
+    files: &[(String, PathBuf)],
+    bin: &Path,
+    test_open_upgrade: bool,
+    classify_pdf: bool,
+) -> (usize, usize, BTreeMap<&'static str, usize>, Vec<(String, String)>) {
     let start = Instant::now();
     let workers = 4.min(files.len().max(1));
     let chunk_size = files.len().div_ceil(workers);
-    let results: Vec<Vec<(String, Option<String>)>> = thread::scope(|s| {
+    let results: Vec<Vec<(String, Result<Option<&'static str>, String>)>> = thread::scope(|s| {
         let handles: Vec<_> = files
             .chunks(chunk_size)
             .map(|chunk| {
@@ -619,19 +695,26 @@ fn run_files(label: &str, files: &[(String, PathBuf)], bin: &Path, test_open_upg
                             "file_path": file_path.to_str().unwrap(),
                         }));
 
-                        let mismatch = match (rres, bres["ok"].as_bool().unwrap_or(false)) {
+                        let outcome = match (rres, bres["ok"].as_bool().unwrap_or(false)) {
                             (Err(re), false) => {
                                 // Both refused the file; check scanned vs unreadable category match.
                                 let rs = re.to_string();
                                 let bs = bres["error"].as_str().unwrap_or("");
                                 let r_scan = rs.contains("looks scanned");
                                 let b_scan = bs.contains("looks scanned");
-                                if r_scan == b_scan { None } else { Some(format!("error kind differs: rust={rs:?} blood={bs:?}")) }
+                                if r_scan == b_scan { Ok(None) } else { Err(format!("error kind differs: rust={rs:?} blood={bs:?}")) }
                             }
-                            (Err(re), true) => Some(format!("Rust errored ({re}) while Blood succeeded")),
-                            (Ok(_), false) => Some(format!("Blood errored ({:?}) while Rust succeeded", bres["error"].as_str())),
+                            (Err(re), true) => Err(format!("Rust errored ({re}) while Blood succeeded")),
+                            (Ok(_), false) => Err(format!("Blood errored ({:?}) while Rust succeeded", bres["error"].as_str())),
                             (Ok(entry), true) => {
                                 let mut diffs = compare_folders(&rdir, &bdir);
+                                let mut known_cat: Option<&'static str> = None;
+                                if !diffs.is_empty() && classify_pdf {
+                                    if let Some(cat) = classify_known_pdf_diff(&rdir, &bdir, &entry.id, file_path) {
+                                        known_cat = Some(cat);
+                                        diffs.clear();
+                                    }
+                                }
                                 if diffs.is_empty() && test_open_upgrade {
                                     downgrade_parser_for_open(&rdir, &entry.id);
                                     downgrade_parser_for_open(&bdir, &entry.id);
@@ -648,13 +731,18 @@ fn run_files(label: &str, files: &[(String, PathBuf)], bin: &Path, test_open_upg
                                     if b_up["ok"] != true || b_up["upgraded"] != true {
                                         diffs.push(format!("open upgrade failed in Blood: {b_up}"));
                                     } else {
-                                        diffs.extend(compare_folders(&rdir, &bdir));
+                                        let up_diffs = compare_folders(&rdir, &bdir);
+                                        if !up_diffs.is_empty() {
+                                            if !(classify_pdf && known_cat.is_some() && classify_known_pdf_diff(&rdir, &bdir, &entry.id, file_path) == known_cat) {
+                                                diffs.extend(up_diffs);
+                                            }
+                                        }
                                     }
                                 }
-                                if diffs.is_empty() { None } else { Some(diffs.join(" | ")) }
+                                if diffs.is_empty() { Ok(known_cat) } else { Err(diffs.join(" | ")) }
                             }
                         };
-                        out.push((name.clone(), mismatch));
+                        out.push((name.clone(), outcome));
                     }
                     out
                 })
@@ -664,16 +752,24 @@ fn run_files(label: &str, files: &[(String, PathBuf)], bin: &Path, test_open_upg
     });
     let mut mismatches = Vec::new();
     let mut matched = 0;
+    let mut known_cats: BTreeMap<&'static str, usize> = BTreeMap::new();
     for chunk in results {
-        for (name, diff) in chunk {
-            match diff {
-                None => matched += 1,
-                Some(d) => mismatches.push((name, d)),
+        for (name, outcome) in chunk {
+            match outcome {
+                Ok(None) => matched += 1,
+                Ok(Some(cat)) => *known_cats.entry(cat).or_default() += 1,
+                Err(d) => mismatches.push((name, d)),
             }
         }
     }
-    println!("[{label}] {matched}/{} exact folder match ({} mismatches) in {:.1}s", files.len(), mismatches.len(), start.elapsed().as_secs_f64());
-    (files.len(), matched, mismatches)
+    let known_total: usize = known_cats.values().sum();
+    println!(
+        "[{label}] {matched}/{} exact folder match ({known_total} known Quartz diffs {known_cats:?}, {} unexpected mismatches) in {:.1}s",
+        files.len(),
+        mismatches.len(),
+        start.elapsed().as_secs_f64()
+    );
+    (files.len(), matched, known_cats, mismatches)
 }
 
 fn run_lifecycle(bin: &Path, server_port: u16) -> (usize, usize, Vec<(String, String)>) {
@@ -1225,7 +1321,7 @@ fn main() {
             .map(|(i, p)| (format!("{i}:{}", p.display()), p.clone()))
             .collect();
         println!("[System PDFs] {}/{} files from system.list exist on this machine", files.len(), all.len());
-        let (_, _, mm) = run_files("System PDFs", &files, &bin, true);
+        let (_, _, _, mm) = run_files("System PDFs", &files, &bin, true, true);
         for (name, d) in &mm {
             println!("  DIFF pdf/{name}: {d}");
             unexpected_mismatches += 1;
@@ -1242,7 +1338,7 @@ fn main() {
             .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
             .collect();
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        let (total, matched, mm) = run_files("Public EPUBs", &files, &bin, true);
+        let (total, matched, _, mm) = run_files("Public EPUBs", &files, &bin, true, false);
         let mut expected_bitmap_diffs = 0usize;
         for (name, d) in &mm {
             // Two IDPF fixed-layout bitmap-in-spine EPUBs put raw JPEG/PNG binaries directly in
