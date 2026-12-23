@@ -11,6 +11,7 @@ export TEST_RUNNER_INKLING_SNAPSHOTS=YES TEST_RUNNER_INKLING_FAKE_AI=1
 export TEST_RUNNER_INKLING_DATA_DIR="$INKLING_DATA_DIR"
 export TEST_RUNNER_INKLING_DEMO="$PWD/apple/Demo" TEST_RUNNER_INKLING_FIXTURES="$INKLING_FIXTURES"
 export TEST_RUNNER_INKLING_SNAP_OUT="$INKLING_DATA_DIR/snap"
+if [[ ${1:-} == verify ]]; then export INKLING_CORE_TARGETS="aarch64-apple-darwin aarch64-apple-ios-sim"; fi
 timeout 180 rustup toolchain install
 timeout 1000 apple/core.sh
 mkdir -p target/fixtures
@@ -41,4 +42,7 @@ for r in 1 2 3 4 5; do
 done
 timeout 520 blood/compare/app/writer-run.sh mac || status=$?
 (cd blood; blood check && blood test && blood lint) || status=$?
+if [[ ${1:-} == verify ]]; then
+  timeout 1500 blood/compare/app/writer-run.sh phone || status=$?
+fi
 exit "$status"

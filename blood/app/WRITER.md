@@ -13,7 +13,7 @@ kill can lose the unsaved burst. Keep `draft_items` in catalog reloads, select
 by id and serialize sync writes with saves. A changed or missing base forks
 the local draft. The disk comparison and atomic rename are separate operations.
 
-Actions 400–405 are documents, 410–499 review and 500–523 Ask. Only matching
+Actions 400–406 are documents, 410–499 review and 500–523 Ask. Only matching
 worker replies reach the UI. Review edits remain separate until confirmed.
 `ask.passage` holds a core citation in chapter-local Markdown bytes. The
 shell's editor selection is UTF-16, converted to bytes in `ask_selection`.

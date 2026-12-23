@@ -62,4 +62,34 @@ nonisolated final class WriterFiles: XCTestCase {
         XCTAssertEqual(try String(contentsOf: path, encoding: .utf8), "Deskinkinkinkにほんにほんにほん")
         app.terminate()
     }
+
+    @MainActor func testClearDraftSearch() throws {
+        let parent = try XCTUnwrap(ProcessInfo.processInfo.environment["INKLING_SNAP_DATA"])
+        let base = URL(fileURLWithPath: parent).appendingPathComponent("clear-search")
+        let folder = base.appendingPathComponent("documents")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("# Desk".utf8).write(to: folder.appendingPathComponent("draft.md"))
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_DATA_DIR": base.path, "INKLING_SNAPSHOTS":"YES", "INKLING_FAKE_AI":"1"]
+        app.launch()
+        defer { app.terminate() }
+        let tab = app.otherElements["tab-bar"].buttons["Writing"]
+        XCTAssertTrue(tab.waitForExistence(timeout: 10))
+        tab.tap()
+        let doc = app.buttons["doc-Desk"]
+        XCTAssertTrue(doc.waitForExistence(timeout: 6))
+        app.navigationBars["Writing"].buttons["Search"].tap()
+        let field = app.textFields["list-search"]
+        XCTAssertTrue(field.waitForExistence(timeout: 4))
+        field.typeText("zzz")
+        XCTAssertTrue(doc.waitForNonExistence(timeout: 4))
+        let clear = app.buttons["clear-draft-search"]
+        XCTAssertTrue(clear.waitForExistence(timeout: 4))
+        XCTAssertGreaterThanOrEqual(clear.frame.height, 43.999)
+        clear.tap()
+        XCTAssertTrue(doc.waitForExistence(timeout: 4))
+        XCTAssertTrue(field.exists)
+        app.buttons["close-search"].tap()
+        XCTAssertTrue(field.waitForNonExistence(timeout: 4))
+    }
 }
