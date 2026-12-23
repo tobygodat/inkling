@@ -3,6 +3,28 @@ import XCTest
 /// The reader portion of the journeys, independent of the other lanes'
 /// Profile, Inbox and Ask UI. Keep the original journeys as the full proof.
 final class ReaderControls: XCTestCase {
+    @MainActor func testLinkedFootnote() throws {
+        let app = XCUIApplication()
+        app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": "light",
+            "INKLING_SNAPSHOTS": "YES", "INKLING_DEMO": "bundled",
+            "INKLING_FIXTURES": try XCTUnwrap(ProcessInfo.processInfo.environment["INKLING_FIXTURES"]),
+            "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString]
+        app.launch()
+        defer { app.terminate() }
+        let library = app.otherElements["tab-bar"].buttons["Library"]
+        XCTAssertTrue(library.waitForExistence(timeout: 12))
+        library.tap()
+        app.buttons["item-Walden"].tap()
+        let mark = app.textViews["reader"].links["1"].firstMatch
+        XCTAssertTrue(mark.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        mark.tap()
+        let note = app.descendants(matching: .any)["reference-note"].firstMatch
+        XCTAssertTrue(note.waitForExistence(timeout: 5))
+        XCTAssertTrue(note.label.contains("Written at the pond in the spring of 1846."))
+        app.buttons["close-reference"].tap()
+        XCTAssertTrue(note.waitForNonExistence(timeout: 3))
+    }
+
     @MainActor func testReaderControls() throws {
         let app = XCUIApplication()
         app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": "light",

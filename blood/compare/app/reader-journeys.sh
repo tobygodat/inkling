@@ -32,7 +32,8 @@ for name in methods:
 start = source.index("    @MainActor func testReaderKeepsItsPlace")
 end = source.index("    @MainActor func testFindHighlights")
 suite += source[start:end]
-Path(sys.argv[1]).write_text(suite + "}\n" + Path("apple/Snapshots/Phone/MotionMetrics.swift").read_text())
+Path(sys.argv[1]).write_text(suite + "}\n" + Path("apple/Snapshots/Phone/MotionMetrics.swift").read_text()
+                             + "\n" + Path("blood/compare/app/ReaderControls.swift").read_text())
 PY
 sed -e 's@cp compare/app/{project.yml,FoundationJourney.swift} "$temp/"@cp compare/app/project.yml "$temp/"; cp "$READER_SUITE" "$temp/FoundationJourney.swift"@' \
     -e 's/timeout 720 xcodebuild/timeout 1050 xcodebuild/' -e 's@Journeys/\$test@Journeys/${test/ReaderJourneys/PhoneSnapshots}@' blood/app/snap.sh > "$script"
