@@ -55,8 +55,8 @@ one reload. Use its stable `id` across reloads.
 | preferences.blood, mac_settings.blood, portrait.blood | Settings screens and device-local profile portrait |
 | shared_inbox.blood, ../share | App Group queue consumer and extension |
 | list.blood, catalog.blood | Visible rows, filtering and on-disk metadata |
-| detail.blood | Single-chapter or document preview for later reader and writer work |
-| overlays.blood, jobs.blood | Save Link and Ask controls, request submission and completion |
+| detail.blood, writer.blood, writer_model.blood | Chapter preview, native editor and document storage |
+| overlays.blood, jobs.blood, ask.blood, ask_model.blood | Save Link, Ask and request completion |
 | settings.blood, demo.blood | Lossless settings edits and opt-in demo imports |
 
 Use `go(root,1.0)` to open a page and `go(root,0.0)` to return. `travel`
@@ -85,11 +85,18 @@ A rejected session clears the connection and feeds. A background sync
 error sets the Ink stopped indicator in the sidebar or Profile. Feed
 and Readwise actions have separate error messages.
 
-The writer can call `writer_sync_state(db,open,held)` on the main thread
-when its active document, dirty state, review or Ask state changes.
-Supply an empty list and no open ID when closing. Until the writer supplies
-this state, the shell holds the open document conservatively. Applied
-document IDs are in `account.touched`. Call `sync_soon(db)` after saving.
+The editor and sync share the index lock. `Shelf.writer` holds it across
+the disk comparison and atomic rename, then schedules sync after a save,
+creation, deletion or restore. Before applying, the main queue reads the
+current editor ID and open page, dirty flag, marked text, review state
+and active Ask request. An open draft is protected from deletion. Unsaved
+or busy drafts defer replacement. The next sync reconciles edits and
+preserves both bodies in a conflict. A remote change to the clean open
+draft sets `writer.reload`. Applied IDs are also in `account.touched`.
+
+Ask's provider and missing-key controls go directly to AI Provider in
+Settings. The offscreen account proof exercises that path with fake keys
+and delivers a remote edit before the native editor's checkpoint.
 
 `request_import` serializes local source catalog writes. Each page saves
 its cursor and the set of missing Readwise documents. A manual refresh

@@ -20,8 +20,8 @@ navigation bar. Do not change the Swift journeys to accept the port.
 - Library loads the current chapter. Documents reads and writes Markdown.
   Settings edits settings.json without dropping fields. Ask uses a worker
   and request-local sink. Sync uses SyncClient on a serial worker. The
-  writer should publish active and protected document IDs through
-  `writer_sync_state` as described in README.md. The live
+  writer and sync now share the comparison and rename lock. Apply reads
+  the live editor state on the main queue as described in README.md. The live
   Keychain, real data and paid providers were deliberately never tested.
 - Only the isolated runner may upload a work branch. From the repository
   root use `blood/ci/mac-run.sh app 'blood/compare/app/runner.sh'` if
