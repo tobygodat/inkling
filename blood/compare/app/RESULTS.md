@@ -132,3 +132,43 @@ The Mac controls, row insets and baselines and the phone metadata and
 separators were adjusted after these captures. The Mac reader was missing
 the painting and had different wrapping. The largest phone size displayed
 both metadata lines, with a truncated second title.
+
+### Source, sync and share journeys
+
+[51240651574](https://github.com/tobygodat/apple-cloud/actions/runs/51240651574)
+at 0163491 ran 11 unchanged phone methods. Four passed, three reached an
+unimplemented surface, and four failed in the shell. The Mac proof in
+this run still had the newsletter fixture error. I inspected all 46
+exported PNGs and the recordings of the pin and share failures.
+
+| Phone method | Observed result in this run |
+| --- | --- |
+| testFollowAndFileInLibrary | Passed, including both appearances and unfollow |
+| testLibraryFiltersAndArchive | Passed in both appearances |
+| testOtherSourcesShareAnArticle | Passed |
+| testReadwiseResumesAnInterruptedImport | Passed, including an app restart and retrying a missing item |
+| testImportReaderBooksAndFiles | Imported EPUB and PDF, verified positions and filters, opened reader. Stopped at line 2019 on `toggle-finished-from-reader` |
+| testReadwiseBackfillAndRefresh | Recovered from an invalid token, imported, searched tags, configured the source and opened a passage. Stopped at line 1809 on the second reader jump |
+| testSignInSyncInboxFeedsAndReadwise | Signed in, cancelled sign-out, connected Readwise, followed and removed feeds, checked all three Inbox channels and received a document. Stopped at line 822 on `new-document` |
+| testEveryScreenInLightAndDark | Line 51, Search hidden in More |
+| testProfileFromEveryTab | Line 1577, three accessible copies of Inbox |
+| testPinShortcutToTabBar | Line 1621, drag from Highlights to Library |
+| testReceiveSharedArticle | Line 1005, Save extended below the safe area |
+
+### Mac comparisons and follow-up
+
+[51242919196](https://github.com/tobygodat/apple-cloud/actions/runs/51242919196)
+at 659de0a passed the paired Mac methods. I inspected 25 Swift and 34
+Blood PNGs. The 1,280 × 800 Inbox frames differed at 248,258 pixels in
+Light and 248,985 in Dark. The feed fixture had different metadata and
+no selected article. Settings had an extra persistent appearance control,
+and Archive and Highlights were embedded in the settings panel.
+
+[51246395681](https://github.com/tobygodat/apple-cloud/actions/runs/51246395681)
+at 66a4d22 passed check, lint, all 272 workspace tests and the account
+harness. I compared all 32 Blood PNGs against the preceding references
+where available. The feed selection, byline and metadata now agreed.
+The demo still had seven Inbox rows where Swift's separate account
+fixture had four. This fast run lacked the three fixture books. Settings
+showed the new Account, Profile, Reading and Feeds layouts and the Save
+Link footer. The Archive and Highlights windows changed after this run.

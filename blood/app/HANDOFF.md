@@ -19,14 +19,19 @@ navigation bar. Do not change the Swift journeys to accept the port.
   recognizer delegate before handling page turns.
 - Library loads the current chapter. Documents reads and writes Markdown.
   Settings edits settings.json without dropping fields. Ask uses a worker
-  and request-local sink. Sync remains Offline. Connect the sync service
-  in services.blood when its implementation is available. The live
+  and request-local sink. Sync uses SyncClient on a serial worker. The
+  writer should publish active and protected document IDs through
+  `writer_sync_state` as described in README.md. The live
   Keychain, real data and paid providers were deliberately never tested.
 - Only the isolated runner may upload a work branch. From the repository
   root use `blood/ci/mac-run.sh app 'blood/compare/app/runner.sh'` if
   authorized. This builds both references without any old Mac paths or
   cached bindings. Only publish demo data. Mac stress is a separate run
   with `books/fetch-fixtures.sh && cd blood && app/snap.sh mac stress`.
+
+- The Sources and Profile stack, pin editor, settings, account, shared
+  link queue and list gestures now have Blood implementations. See
+  compare/app/RESULTS.md for the scope of the journey and visual checks.
 
 ## Remaining work
 
@@ -39,18 +44,13 @@ navigation bar. Do not change the Swift journeys to accept the port.
   the editor at scrollARowUnderTheSwipe. That portion needs editing,
   keyboard Done, text selection, Ask suggestions and the horizontal
   wordings row. Do not alias a preview as an editor.
-- Profile and Sources provide native navigation and section rows. Only
-  Sources and Appearance open from Profile. Pinned screens other than
-  Appearance still need their own views. Full settings, pin editing,
-  provider configuration and source imports belong to those screens.
-  Ask shows a composer and response. Conversation history, citations
+- Ask shows a composer and response. Conversation history, citations
   and suggestion rows are still outstanding.
-- Filter scrubbing follows the nearest word. It does not interpolate
-  adjacent lists continuously. The native title, control groups, row
-  spacing, line motion, glass and typography still need visual work.
-  The AppKit screenshot includes a real window kept off screen.
+- Filter scrubbing now interpolates adjacent lists. Native controls, row
+  metrics, type weights and artwork still differ from Swift. The AppKit
+  harness captures windows offscreen.
 
-## Final phone run
+## Original shell phone run
 
 On 140bb79 the four unchanged journeys reached all the shell assertions.
 Inbox narrowing, the tab line and missing artwork passed end to end.

@@ -81,6 +81,9 @@ reopens the latest library under the index lock and calls `apply`. Only
 successful applies can add receipts to `account.settled`. The next fetch
 offers them to the server. Unacknowledged receipts survive for retry.
 While signed out, the account worker only accepts a sign-in request.
+A rejected session clears the connection and feeds. A background sync
+error sets the Ink stopped indicator in the sidebar or Profile. Feed
+and Readwise actions have separate error messages.
 
 The writer can call `writer_sync_state(db,open,held)` on the main thread
 when its active document, dirty state, review or Ask state changes.
@@ -92,7 +95,9 @@ document IDs are in `account.touched`. Call `sync_soon(db)` after saving.
 its cursor and the set of missing Readwise documents. A manual refresh
 also retries skipped IDs. The fixture transport reads only SourceFixtures
 in the temporary folder. Source imports and sync reopen the library under
-the same lock before modifying its index.
+the same lock before modifying its index. Automatic live source updates
+require sign-in. A user can still request imports or refreshes directly.
+Local fixture reads can resume interrupted imports without a live account.
 
 The iPhone build embeds InklingShare. Both bundles use the app's
 `InklingAppGroup` value. The build renders a shared entitlement file beside the unsigned products.
@@ -145,3 +150,11 @@ For paired Mac captures, set `INKLING_MAC_LISTS=1` on
 Mac slice and runs Swift's screen and account methods plus the Blood
 offscreen harness. On phone runs, `INKLING_STILLS=1` keeps the attachment
 manifest and PNGs without transferring recordings or result bundles.
+
+
+Set `INKLING_PHONE_SETTINGS=1` on the same runner to run ShellPictures
+and SettingsPictures against both executables. This covers Profile,
+tab editing, Sources, Provider, Archive, Highlights, density, Library
+and Inbox before opening a reader. Supply additional unmodified
+PhoneSnapshots methods as arguments for the Blood half. The standalone
+captures are separate from the main every-screen journey.
