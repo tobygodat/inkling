@@ -363,3 +363,42 @@ The artwork restore also passed. Writer replay had zero mismatches in 4,812
 disk comparisons. All three unsigned builds succeeded. Both iPhone app
 and extension plists agreed with the generated App Group entitlement, and
 both Simulator executables contained the rendered entitlement.
+
+### Pin rerun and restored phone defaults at 0c3cf1c
+
+[51260398134](https://github.com/tobygodat/apple-cloud/actions/runs/51260398134)
+passed all three methods. testPinShortcutToTabBar completed both horizontal
+drags, unpinning, Activity, preview gestures, labels, haptics, three pins,
+relaunch and restoration. Keeping button tracking alive during the pan
+allows the outside release to complete a switch. This was one successful
+rerun after an intermittent failure. ShellPictures and SettingsPictures
+both passed. I inspected the three pin captures and all 20 pairs with the
+unmodified Swift reference from 51251752011. The Writing checkpoint change
+at 271aedd came after this Simulator build.
+
+| Differing / 3,162,132 | Light | Dark |
+| --- | ---: | ---: |
+| Inbox | 207,259 | 167,672 |
+| Library | 259,167 | 219,536 |
+| Profile | 298,477 | 179,572 |
+| Customize Tab Bar | 591,289 | 537,291 |
+| Sources | 219,284 | 180,489 |
+| AI Provider | 362,490 | 343,530 |
+| Archive | 191,090 | 152,284 |
+| Highlights | 116,612 | 77,096 |
+| Appearance | [443,958](images/lists/iphone-appearance-light.png) | [435,063](images/lists/iphone-appearance-dark.png) |
+| Comfortable Inbox | 279,386 | 239,736 |
+
+Inbox row pitch, site artwork and the dock are close. Title and control
+weights, separators, progress symbols and Library filter spacing still
+differ. The Profile and Sources rows are taller. Customize Tab Bar uses
+a navigation screen with a compact preview and different shortcut order.
+Swift presents a sheet. Provider has explicit save buttons. Archive has
+a persistent Bring Back button and lacks the usual site artwork and
+metadata. The Automatic paper sample, stepper and settings spacing differ.
+These are visual differences on both backgrounds.
+
+Across runs seven of the eleven requested phone methods passed end to
+end. Four stopped inside the reader at the lines recorded above. Three
+of the four shell methods passed end to end. The fourth reached the
+last writer review swipe in 51256522130. No Swift journey was modified.
