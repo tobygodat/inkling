@@ -939,13 +939,76 @@ test "a book crosses once and the place read last wins both ways" {
 
         let .Some(mac_entry) = library.entry(walden.id) else { assert false; return }
         let later = mac_entry.position_at + 10
-        assert on_phone.take_position(walden.id, books.book.Position { chapter: 0, fraction: 0.75f32 }, later)?
+        assert on_phone.take_position(walden.id, books.book.Position { chapter: 0, fraction: 0.75f32 }, 1, later)?
         assert library_sync(api, phone.path())? == LibraryOutcome {}
 
         let back = library_sync(api, mac.path())?
-        assert back.positions == [(walden.id.clone(), books.book.Position { chapter: 0, fraction: 0.75f32 }, later)]
-        assert library.take_position(walden.id, books.book.Position { chapter: 0, fraction: 0.75f32 }, later)?
-        assert !library.take_position(walden.id, books.book.Position { chapter: 0, fraction: 0.1f32 }, later)?
+        assert back.positions == [(walden.id.clone(), books.book.Position { chapter: 0, fraction: 0.75f32 }, 1, later)]
+        assert library.take_position(walden.id, books.book.Position { chapter: 0, fraction: 0.75f32 }, 1, later)?
+        assert !library.take_position(walden.id, books.book.Position { chapter: 0, fraction: 0.1f32 }, 1, later)?
+        assert library_sync(api, mac.path())? == LibraryOutcome {}
+    }
+}
+
+priv fn part(n: u64) -> str { "Part $n begins here, and goes on.\n" }
+
+priv fn near(p: books.book.Position, chapter: u64, fraction: f32) -> bool {
+    p.chapter == chapter && p.fraction > fraction - 0.03f32 && p.fraction < fraction + 0.03f32
+}
+
+test "a place crosses between two parses of a book" {
+    let fake = Fake.memory()
+    defer fake.close()
+    let rng = std.sync.Shared.new_mutex(44u64)
+    defer std.sync.Shared.release_mutex(move rng)
+
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), FakeTransport(fake), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let api = fake_signed_api()?
+        let mac = std.r#test.TempDir.with_prefix("sync-parse-mac")?
+        defer { let _ = try mac.close() }
+        let phone = std.r#test.TempDir.with_prefix("sync-parse-phone")?
+        defer { let _ = try phone.close() }
+        let old = make_test_book("Parts")
+        old.chapters = []
+        for n in 0u64..6u64 { old.chapters.push(books.book.Chapter { title: .None, text: part(n) }) }
+        let new = old.clone()
+        new.chapters = [
+            books.book.Chapter { title: .None, text: "${part(0)}\n${part(1)}\n${part(2)}\n${part(3)}" },
+            books.book.Chapter { title: .None, text: "${part(4)}\n${part(5)}" },
+        ]
+
+        let on_mac = books.library.Library.open(mac.path())?
+        let _ = on_mac.insert(old)?
+        on_mac.set_position(old.id, books.book.Position { chapter: 4, fraction: 0.5f32 })?
+        let _ = library_sync(api, mac.path())?
+        let on_phone = books.library.Library.open(phone.path())?
+        on_phone.record(library_sync(api, phone.path())?.books[0].clone())?
+
+        // The Mac has the file, so it reads the book again. The phone keeps the text it was sent.
+        let upgrade = books.library.Prepared.of(new)
+        upgrade.moved = .Some(books.book.Moved.all(old, new))
+        let mac_entry = on_mac.add(upgrade)?
+        assert mac_entry.chapters == 2
+        assert near(mac_entry.position, 1, 0.25f32)
+        assert library_sync(api, phone.path())? == LibraryOutcome {}
+
+        on_mac.set_position(old.id, books.book.Position { chapter: 0, fraction: 0.875f32 })?
+        let _ = library_sync(api, mac.path())?
+        let to_phone = library_sync(api, phone.path())?.positions[0].clone()
+        assert on_phone.take_position(to_phone.0, to_phone.1, to_phone.2, to_phone.3)?
+        let .Some(phone_entry) = on_phone.entry(old.id) else { assert false; return }
+        assert near(phone_entry.position, 3, 0.5f32)
+
+        on_phone.set_position(old.id, books.book.Position { chapter: 5, fraction: 0.5f32 })?
+        let _ = library_sync(api, phone.path())?
+        let to_mac = library_sync(api, mac.path())?.positions[0].clone()
+        assert on_mac.take_position(to_mac.0, to_mac.1, to_mac.2, to_mac.3)?
+        let .Some(back) = on_mac.entry(old.id) else { assert false; return }
+        assert near(back.position, 1, 0.75f32)
+
+        // Once the phone has the file too, each still sends the same places.
+        assert on_phone.add(upgrade)?.position == back.position
+        assert library_sync(api, phone.path())? == LibraryOutcome {}
         assert library_sync(api, mac.path())? == LibraryOutcome {}
     }
 }
