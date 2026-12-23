@@ -3,6 +3,18 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 temp=$(mktemp -d)
 echo "$temp"
+collect() {
+  if [[ -n ${id:-} ]]; then xcrun simctl delete "$id" || true; fi
+  if [[ -n ${OUT:-} ]]; then
+    local dest="$OUT/${1:-mac}" file
+    mkdir -p "$dest"
+    for file in "$temp"/*.png "$temp"/*.xcresult "$temp"/{shots,reference}; do
+      if [[ -e $file ]]; then ditto "$file" "$dest/${file##*/}"; fi
+    done
+  fi
+}
+trap 'collect "${platform:-mac}"' EXIT
+platform=${1:-mac}
 export INKLING_DATA_DIR="$temp" INKLING_FAKE_AI=1 INKLING_SNAPSHOTS=YES INKLING_BUNDLE_ID=com.tobygodat.inkling.bloodproof
 if ! command -v timeout >/dev/null; then
   timeout() { perl -e 'alarm shift; exec @ARGV or die $!' "$@"; }
@@ -45,10 +57,13 @@ iphone)
   if [[ -z ${INKLING_RUNTIME:-} ]]; then
     INKLING_RUNTIME=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; print(max((r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and ".iOS-" in r["identifier"]),key=lambda r:tuple(map(int,r["version"].split("."))))["identifier"])')
   fi
-  id=$(xcrun simctl create "Inkling-proof-${temp##*/}" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "${INKLING_RUNTIME:-com.apple.CoreSimulator.SimRuntime.iOS-27-2}")
-  trap 'xcrun simctl delete "$id"' EXIT
+  id=$(xcrun simctl create "Inkling-proof-${temp##*/}" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$INKLING_RUNTIME")
   xcrun simctl boot "$id"
   timeout 120 xcrun simctl bootstatus "$id"
+  xcrun simctl status_bar "$id" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
+  for domain in com.apple.Preferences com.apple.keyboard.preferences; do
+    xcrun simctl spawn "$id" defaults write "$domain" DidShowContinuousPathIntroduction -bool true
+  done
   only=()
   for test in "$@"; do only+=("-only-testing:Journeys/$test"); done
   export TEST_RUNNER_INKLING_SNAP_DATA="$temp" TEST_RUNNER_INKLING_DEMO="$PWD/../apple/Demo" TEST_RUNNER_INKLING_FAKE_AI=1
