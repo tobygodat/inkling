@@ -160,3 +160,6 @@ tab editing, Sources, Provider, Archive, Highlights, density, Library
 and Inbox before opening a reader. Supply additional unmodified
 PhoneSnapshots methods as arguments for the Blood half. The standalone
 captures are separate from the main every-screen journey.
+Compare the 20 corresponding phone captures with
+`uv run --no-project --with pillow python compare/app/pixels.py --phone-settings out/mac-run/RUN_ID --pairs out/phone-pairs`.
+The script fails if either run lacks a requested screen.
