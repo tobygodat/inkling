@@ -71,7 +71,7 @@ final class ReaderModel {
     var ready = false
     /// How the text gets to `jump`.
     var motion = Motion.instant
-    /// The text selected, for Highlight in the menu bar and for the Ask bar.
+    /// The text selected, for Highlight in the menu bar and for Ask.
     var selection = NSRange()
     /// Whether the bars are out of the way: on iPhone they hide as the reader scrolls on and come
     /// back on a scroll back or a tap.

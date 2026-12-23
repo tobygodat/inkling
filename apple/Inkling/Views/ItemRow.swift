@@ -5,12 +5,15 @@ import SwiftUI
 import UIKit
 #endif
 
-/// The site mark stays beside the name even when an article also has a photo.
+/// The picture says where an item is from, and the titles all start at one edge beside it.
 struct ItemRow: View {
     @Environment(Shelf.self) private var shelf
     @Environment(\.palette) private var palette
     @Environment(\.dynamicTypeSize) private var typeSize
     let item: Item
+
+    /// How wide the pictures are on iPhone, which the page's own name lines up with too.
+    static let picture: CGFloat = 42
 
     var body: some View {
         let compact = shelf.density == .compact
@@ -22,12 +25,18 @@ struct ItemRow: View {
         let rowPadding: CGFloat = compact ? 10 : 14
         let titleLines = compact ? 1 : 2
         #endif
-        HStack(alignment: compact ? .center : .top, spacing: Space.row.mac(14)) {
+        HStack(alignment: compact && !typeSize.isAccessibilitySize ? .center : .top, spacing: Space.row) {
+            RowPicture(
+                path: item.kind == .article ? item.icon : item.cover,
+                letter: RowPicture.letter(of: item.kind == .article ? item.source ?? item.title : item.title),
+                side: Self.picture.mac(compact ? 32 : 40),
+                book: item.kind != .article,
+                busy: restoring
+            )
             VStack(alignment: .leading, spacing: 0) {
                 #if os(iOS)
                 TitleText(words: item.title, size: .title, ink: palette.ink, lines: titleLines, route: .reader(item.id))
                     .accessibilityRepresentation { Text(item.title) }
-                    .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
                 #else
                 Text(item.title)
                     .font(.serif(titleSize, weight: .semibold, relativeTo: .headline))
@@ -46,18 +55,6 @@ struct ItemRow: View {
                 }
 
                 HStack(alignment: typeSize.isAccessibilitySize ? .lastTextBaseline : .center, spacing: Space.near) {
-                    if item.kind == .article {
-                        #if os(iOS)
-                        if shelf.restoringArticles.contains(item.id) {
-                            ProgressView().controlSize(.mini).frame(width: 16, height: 16)
-                                .accessibilityLabel("Restoring images and notes")
-                        } else {
-                            SiteMark(path: item.icon, initial: initial(of: source ?? item.title))
-                        }
-                        #else
-                        SiteMark(path: item.icon, initial: initial(of: source ?? item.title))
-                        #endif
-                    }
                     Text(meta)
                         .font(.inter(.small))
                         .foregroundStyle(Color(palette.muted))
@@ -73,30 +70,20 @@ struct ItemRow: View {
                 .padding(.top, compact ? Space.tight : Space.near)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-
-            if item.kind == .article {
-                if let path = item.picture {
-                    ArticlePicture(path: path, side: compact ? 44 : 68)
-                }
-            } else {
-                BookCover(coverPath: item.cover, letter: initial(of: item.title), compact: compact)
-            }
+            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+            .alignmentGuide(.listRowSeparatorTrailing) { $0[.trailing] }
         }
         .padding(.vertical, rowPadding)
         .contentShape(.rect)
         .accessibilityElement(children: .combine)
     }
 
-    private func initial(of text: String) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.first(where: { $0.isLetter || $0.isNumber }).map { String($0).uppercased() } ?? "I"
-    }
-
-    /// The website, blog or author name for an article, or a book's author.
-    private var source: String? {
-        let raw = item.kind == .article ? (item.site ?? item.author) : item.author
-        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (trimmed?.isEmpty == false) ? trimmed : nil
+    private var restoring: Bool {
+        #if os(iOS)
+        shelf.restoringArticles.contains(item.id)
+        #else
+        false
+        #endif
     }
 
     private var excerpt: String? {
@@ -112,23 +99,30 @@ struct ItemRow: View {
             #if os(iOS)
             let time = item.inProgress
                 ? item.remainingTime(at: Double(item.progress)) : item.readingLength
-            parts = [source, time].compactMap(\.self)
+            parts = [item.source, time].compactMap(\.self)
             #else
-            parts = [source, item.readingLength].compactMap(\.self)
+            parts = [item.source, item.readingLength].compactMap(\.self)
             #endif
         case .epub:
-            parts = [source, item.readingLength ?? "Book"].compactMap(\.self)
+            parts = [item.source, item.readingLength ?? "Book"].compactMap(\.self)
         case .pdf:
-            parts = [source ?? "PDF", item.readingLength].compactMap(\.self)
+            parts = [item.source ?? "PDF", item.readingLength].compactMap(\.self)
         }
         guard !parts.isEmpty else { return item.kind == .pdf ? "PDF" : "Book" }
         return parts.joined(separator: typeSize.isAccessibilitySize ? "\n" : " · ")
     }
 }
 
-private extension Item {
+extension Item {
+    /// The website, blog or author name for an article, or a book's author.
+    var source: String? {
+        let raw = kind == .article ? (site ?? author) : author
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+
     /// Human-readable reading time: "4 min" under an hour, "2h 15m" or "2 hr" at an hour or more.
-    var readingLength: String? {
+    fileprivate var readingLength: String? {
         guard let minutes else { return nil }
         if minutes < 60 { return "\(minutes) min" }
         let hours = minutes / 60
@@ -184,120 +178,71 @@ private struct Progress: View {
     }
 }
 
-private struct SiteMark: View {
+/// What a row starts with: a book's cover or the icon of an article's site, or else a letter.
+struct RowPicture: View {
     @Environment(\.palette) private var palette
-    @ScaledMetric(relativeTo: .caption) private var size: CGFloat = 16
+    @Environment(\.displayScale) private var displayScale
     let path: String?
-    let initial: String
+    let letter: String
+    let side: CGFloat
+    var book = false
+    var busy = false
+
+    static func letter(of name: String) -> String {
+        name.first { $0.isLetter || $0.isNumber }.map { String($0).uppercased() } ?? "I"
+    }
 
     var body: some View {
         let slot = path.map(ThumbnailStore.shared.slot(for:))
-        let side = min(24, size)
-        let shape = RoundedRectangle(cornerRadius: side / 4, style: .continuous)
+        // As round as an app's icon at any size.
+        let corner = book ? Corner.mark : side * 2 / 7
+        let shape = RoundedRectangle(cornerRadius: corner, style: .continuous)
         ZStack {
-            if case .loaded(let image) = slot?.state {
-                Color.white
-                Image(decorative: image, scale: 1).resizable().scaledToFit()
+            Color(palette.segment)
+            if busy {
+                ProgressView().controlSize(.small).accessibilityLabel("Restoring images and notes")
             } else {
-                Color(palette.navigation).opacity(0.12)
-                Text(initial)
-                    .font(.custom(Fonts.interSemibold, fixedSize: side * 0.68))
-                    .foregroundStyle(Color(palette.navigation))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.65)
+                switch slot?.state {
+                case .loading:
+                    EmptyView()
+                case .loaded(let picture):
+                    drawn(picture)
+                case .missing, nil:
+                    Text(letter)
+                        .font(.custom(Fonts.serifSemibold, fixedSize: side * 0.45))
+                        .foregroundStyle(Color(palette.ink))
+                }
             }
         }
-        .frame(width: side, height: side)
+        .frame(width: book ? side - 2 : side, height: book ? (side * 1.3).rounded() : side)
         .clipShape(shape)
         .overlay { shape.strokeBorder(Color(palette.hairline), lineWidth: 0.5) }
-        .accessibilityHidden(true)
+        .frame(width: side)
+        .accessibilityHidden(!busy)
         .task(id: slot?.needsLoad == true ? path : nil) {
             if let path, slot?.needsLoad == true { await ThumbnailStore.shared.loadIfNeeded(path) }
         }
     }
-}
 
-private struct ArticlePicture: View {
-    @Environment(\.palette) private var palette
-    let path: String
-    let side: CGFloat
-
-    var body: some View {
-        let slot = ThumbnailStore.shared.slot(for: path)
-        let radius = side > 44 ? Corner.card.mac(10) : Corner.card - Space.tight
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        Group {
-            switch slot.state {
-            case .loaded(let image):
-                #if os(iOS)
-                RowPicture(path: path, image: image, radius: radius, edge: palette.hairline)
-                    .frame(width: side, height: side)
-                #else
-                Image(decorative: image, scale: 1).resizable().scaledToFill()
-                    .frame(width: side, height: side)
-                    .clipShape(shape)
-                    .overlay { shape.strokeBorder(Color(palette.hairline), lineWidth: 0.5) }
-                #endif
-            case .loading:
-                shape.fill(Color(palette.segment)).frame(width: side, height: side)
-            case .missing:
-                EmptyView()
-            }
-        }
-        .accessibilityHidden(true)
-        .task(id: slot.needsLoad ? path : nil) {
-            if slot.needsLoad { await ThumbnailStore.shared.loadIfNeeded(path) }
+    @ViewBuilder private func drawn(_ picture: Thumbnail) -> some View {
+        let image = Image(decorative: picture.image, scale: 1).resizable()
+        if book {
+            image.scaledToFill()
+        } else {
+            // Most sites draw their icon for white. A small one isn't blown up until it blurs, and
+            // one with nothing behind it keeps off the edge.
+            let most = picture.fills ? side : side * 0.7
+            let size = min(most, max(side / 2, 2 * CGFloat(picture.image.width) / displayScale))
+            Color.white
+            image.scaledToFit().frame(width: size, height: size)
         }
     }
 }
 
-private struct BookCover: View {
-    @Environment(\.palette) private var palette
-    let coverPath: String?
-    let letter: String
-    let compact: Bool
-
-    var body: some View {
-        let width: CGFloat = compact ? 34 : 48
-        let height: CGFloat = compact ? 46 : 68
-        let radius: CGFloat = 4
-        let coverSlot = coverPath.map(ThumbnailStore.shared.slot(for:))
-        Group {
-            if case .loaded(let image) = coverSlot?.state {
-                Image(decorative: image, scale: 1)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: width, height: height)
-                    .clipShape(.rect(cornerRadius: radius))
-                    .overlay { RoundedRectangle(cornerRadius: radius).strokeBorder(Color(palette.hairline), lineWidth: 0.5) }
-                    .shadow(color: .black.opacity(0.1), radius: 2, y: 1)
-            } else {
-                placeholder(width: width, height: height, radius: radius, fontSize: compact ? 16 : 22)
-            }
-        }
-        .task(id: coverSlot?.needsLoad == true ? coverPath : nil) {
-            if let coverPath, coverSlot?.needsLoad == true {
-                await ThumbnailStore.shared.loadIfNeeded(coverPath)
-            }
-        }
-    }
-
-    private func placeholder(width: CGFloat, height: CGFloat, radius: CGFloat, fontSize: CGFloat) -> some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        return ZStack {
-            shape.fill(palette.isDark ? Color.white.opacity(0.09) : Color(palette.segment))
-            Text(letter)
-                .font(.serif(fontSize, weight: .semibold, relativeTo: .headline))
-                .foregroundStyle(Color(palette.ink))
-        }
-        .frame(width: width, height: height)
-        .overlay {
-            shape.strokeBorder(
-                palette.isDark ? Color.white.opacity(0.14) : Color(palette.hairline),
-                lineWidth: 0.5
-            )
-        }
-    }
+nonisolated struct Thumbnail: Sendable {
+    let image: CGImage
+    /// Whether it reaches its own edges, as a photo does and a mark cut out of nothing doesn't.
+    let fills: Bool
 }
 
 /// Per-path observable state so each row tracks only its own decoded thumbnail (or negative miss).
@@ -305,7 +250,7 @@ private struct BookCover: View {
 final class ThumbnailSlot {
     enum State {
         case loading
-        case loaded(CGImage)
+        case loaded(Thumbnail)
         case missing
     }
 
@@ -376,9 +321,9 @@ final class ThumbnailStore {
         for path in pending { inflight.insert(path) }
         Task.detached(priority: .utility) {
             for path in pending {
-                let cgImage = Thumbnails.decode(path)
+                let thumbnail = Thumbnails.decode(path)
                 await MainActor.run {
-                    ThumbnailStore.shared.finish(path: path, cgImage: cgImage)
+                    ThumbnailStore.shared.finish(path: path, thumbnail: thumbnail)
                 }
             }
         }
@@ -389,10 +334,10 @@ final class ThumbnailStore {
         guard case .loading = slot.state, !inflight.contains(path) else { return }
         inflight.insert(path)
         defer { inflight.remove(path) }
-        let cgImage = await Task.detached(priority: .utility) {
+        let thumbnail = await Task.detached(priority: .utility) {
             Thumbnails.decode(path)
         }.value
-        finish(path: path, cgImage: cgImage)
+        finish(path: path, thumbnail: thumbnail)
     }
 
     /// A repair can put the file back at the very same path.
@@ -412,12 +357,12 @@ final class ThumbnailStore {
         loadedOrder.removeAll()
     }
 
-    private func finish(path: String, cgImage: CGImage?) {
+    private func finish(path: String, thumbnail: Thumbnail?) {
         inflight.remove(path)
         let slot = slot(for: path)
         guard case .loading = slot.state else { return }
-        if let cgImage {
-            slot.state = .loaded(cgImage)
+        if let thumbnail {
+            slot.state = .loaded(thumbnail)
             touchLoaded(path)
             evictIfNeeded()
         } else {
@@ -451,9 +396,26 @@ enum Thumbnails {
         ThumbnailStore.shared.warm(paths)
     }
 
-    nonisolated static func decode(_ path: String) -> CGImage? {
+    nonisolated static func decode(_ path: String) -> Thumbnail? {
         let options = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceShouldCacheImmediately: true, kCGImageSourceThumbnailMaxPixelSize: 300] as CFDictionary
         guard let source = CGImageSourceCreateWithURL(URL(filePath: path) as CFURL, nil) else { return nil }
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options)
+        // An .ico holds the same icon at several sizes.
+        let width = { (index: Int) in (CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any])?[kCGImagePropertyPixelWidth] as? Int ?? 0 }
+        let largest = (0..<CGImageSourceGetCount(source)).max { width($0) < width($1) } ?? 0
+        return CGImageSourceCreateThumbnailAtIndex(source, largest, options).map { Thumbnail(image: $0, fills: fills($0)) }
+    }
+
+    /// Whether the middle of each edge is painted.
+    nonisolated private static func fills(_ image: CGImage) -> Bool {
+        guard ![.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo) else { return true }
+        let side = 32
+        var alpha = [UInt8](repeating: 0, count: side * side)
+        return alpha.withUnsafeMutableBytes { bytes in
+            guard let context = CGContext(data: bytes.baseAddress, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side,
+                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue) else { return true }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+            let middle = side / 2, far = side - 2
+            return [(middle, 1), (middle, far), (1, middle), (far, middle)].allSatisfy { bytes[$0.1 * side + $0.0] > 200 }
+        }
     }
 }

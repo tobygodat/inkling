@@ -3,7 +3,7 @@ import XCTest
 /// The tab bar's line, read off the screen: over the tab you are in, as long as what is read of an
 /// open page, down at the foot while reading, gone in a draft, and edge to edge over Ask.
 extension PhoneSnapshots {
-    private enum Ink { case blue, amber, violet }
+    private enum Ink { case blue, amber, gray }
 
     @MainActor func testOneLineForTabsReadingAndAsk() throws {
         guard let base = ProcessInfo.processInfo.environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
@@ -47,12 +47,12 @@ extension PhoneSnapshots {
         sleep(1)
         XCTAssertNotNil(line(.amber, in: onBar), "and it comes back up with the tabs")
 
-        app.buttons["reader-ask"].tap()
+        app.buttons["ask"].tap()
         let panel = app.otherElements["ask-panel"]
         XCTAssertTrue(panel.waitForExistence(timeout: 3))
         sleep(1)
         XCTAssertFalse(tabs.exists)
-        let edge = try XCTUnwrap(line(.violet, in: panel.frame.minY - 24...panel.frame.minY), "the line is the composer's top edge")
+        let edge = try XCTUnwrap(line(.gray, in: panel.frame.minY - 24...panel.frame.minY), "the line is the composer's top edge")
         XCTAssertEqual(edge.width, width, accuracy: 2)
         attach("light-line-ask")
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)).tap()
@@ -61,14 +61,14 @@ extension PhoneSnapshots {
         XCTAssertNotNil(line(.amber, in: onBar), "closing Ask gives the page its line back")
 
         app.navigationBars.buttons.element(boundBy: 0).tap()
-        let prompt = app.buttons["ask-bar"]
+        let prompt = app.buttons["ask"]
         XCTAssertTrue(prompt.waitForExistence(timeout: 5))
         sleep(1)
         let returned = try XCTUnwrap(line(.blue, in: onBar))
         XCTAssertEqual(returned.midX, tabs.buttons["Inbox"].frame.midX, accuracy: 1.5)
         prompt.tap()
         XCTAssertTrue(panel.waitForExistence(timeout: 3))
-        XCTAssertFalse(prompt.isHittable, "the composer covers the page's prompt")
+        XCTAssertFalse(prompt.isHittable, "the composer covers it")
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)).tap()
         XCTAssertTrue(prompt.wait(for: \.isHittable, toEqual: true, timeout: 3), "and hands it back")
 
@@ -76,7 +76,7 @@ extension PhoneSnapshots {
         app.buttons["doc-On Keeping a Quiet Desk"].tap()
         XCTAssertTrue(app.textViews.firstMatch.waitForExistence(timeout: 5))
         sleep(1)
-        for ink in [Ink.blue, .amber, .violet] { XCTAssertNil(line(ink, in: onBar), "a draft has no line") }
+        for ink in [Ink.blue, .amber] { XCTAssertNil(line(ink, in: onBar), "a draft has no line") }
         app.terminate()
     }
 
@@ -100,7 +100,7 @@ extension PhoneSnapshots {
                 let matches = switch ink {
                 case .blue: b > r + 60 && g > r + 15
                 case .amber: r > b + 60 && g > b + 15
-                case .violet: b > g + 50 && r > g + 15
+                case .gray: max(r, g, b) < 150 && max(r, g, b) - min(r, g, b) < 30
                 }
                 if x < width, matches { start = start ?? x; continue }
                 if let from = start, CGFloat(x - from) >= 4 * scale {

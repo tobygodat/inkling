@@ -327,14 +327,16 @@ final class PageStageController: UIViewController, UIGestureRecognizerDelegate {
                 continue
             }
             guard grid.window != nil else { continue }
-            // The prompt's paper starts to fade the list 36 points above itself.
-            let frame = grid.convert(grid.bounds.inset(by: grid.safeAreaInsets), to: view), foot = max(frame.minY, frame.maxY - 36)
+            let frame = grid.convert(grid.bounds.inset(by: grid.safeAreaInsets), to: view)
+            // The lists of the words not on show wait beside the screen.
+            guard view.bounds.minX...view.bounds.maxX ~= frame.midX else { continue }
+            // The bar's paper starts to fade the list 36 points above itself.
+            let foot = max(frame.minY, frame.maxY - 36)
             for cell in grid.visibleCells {
                 guard let title = cell.first(TitleView.self, where: { $0.route == route }), let shot = title.shot else { continue }
                 let at = title.convert(title.bounds, to: view)
                 guard at.intersection(frame).height > at.height * 0.4 else { continue }
-                return TitleRow(title: title, shot: shot, picture: cell.first(RowPictureView.self) { $0.image != nil }, cell: cell, grid: grid,
-                                shows: frame.minY...foot)
+                return TitleRow(title: title, shot: shot, cell: cell, grid: grid, shows: frame.minY...foot)
             }
         }
         return nil

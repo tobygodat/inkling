@@ -13,18 +13,21 @@ struct SectionView: View {
     let section: Section
     @State private var query = ""
     #if os(iOS)
-    @State private var bookFilter: BookFilter = .all
+    @State private var filtering = false
     #endif
 
     var body: some View {
         content
             .navigationTitle(section.title)
             #if os(iOS)
-            .phoneListPage(root: .section(section), place: .screen(section))
+            .phoneListPage(root: .section(section))
             #endif
             .toolbar {
                 if section == .inbox || section == .library {
                     ToolbarItem(placement: .primaryAction) { AddMenu(section: section) }
+                        #if os(iOS)
+                        .sharedBackgroundVisibility(.hidden)
+                        #endif
                 }
             }
             #if os(iOS)
@@ -57,30 +60,33 @@ struct SectionView: View {
     private var library: some View {
         #if os(macOS)
         ItemList(groups: [("", Self.found(shelf.books, query))], empty: {
-            libraryEmpty
+            libraryEmpty()
         }, header: {
             SearchField(query: $query, prompt: "Titles and authors")
         })
         #else
-        ItemList(groups: [("", Self.found(shelf.library(bookFilter), query))]) {
-            libraryEmpty
-        } header: {
-            BookFilterPicker(filter: $bookFilter)
+        FilterPages(selection: \.bookFilter, name: "library-filter", title: \.title) {
+        } page: { filter in
+            ItemList(groups: [("", Self.found(shelf.library(filter), query))]) { libraryEmpty(filter) }
         }
         .phoneSearch(text: $query, prompt: "Titles and authors")
         #endif
     }
 
-    @ViewBuilder private var libraryEmpty: some View {
+    private var noResults: some View {
+        EmptyState(
+            "No Results for “\(query)”",
+            systemImage: "magnifyingglass",
+            description: "Check the spelling or try a new search."
+        )
+    }
+
+    #if os(iOS)
+    @ViewBuilder private func libraryEmpty(_ filter: BookFilter) -> some View {
         if !query.isEmpty {
-            EmptyState(
-                "No Results for “\(query)”",
-                systemImage: "magnifyingglass",
-                description: "Check the spelling or try a new search."
-            )
+            noResults
         } else {
-            #if os(iOS)
-            switch bookFilter {
+            switch filter {
             case .all:
                 EmptyState(
                     "Your library is empty",
@@ -97,7 +103,7 @@ struct SectionView: View {
                     description: "Books you start reading appear here until you finish them."
                 ) {
                     if !shelf.books.isEmpty {
-                        Button("Show All") { bookFilter = .all }
+                        Button("Show All") { navigator.bookFilter = .all }
                             .buttonStyle(InklingPrimaryButtonStyle())
                             .accessibilityIdentifier("library-show-all")
                     }
@@ -109,7 +115,7 @@ struct SectionView: View {
                     description: "Finish reading a book, or mark one as finished, and it stays here."
                 ) {
                     if !shelf.books.isEmpty {
-                        Button("Show All") { bookFilter = .all }
+                        Button("Show All") { navigator.bookFilter = .all }
                             .buttonStyle(InklingPrimaryButtonStyle())
                             .accessibilityIdentifier("library-show-all")
                     }
@@ -121,13 +127,19 @@ struct SectionView: View {
                     description: "Swipe a book to archive it. You can bring it back anytime."
                 ) {
                     if !shelf.books.isEmpty {
-                        Button("Show All") { bookFilter = .all }
+                        Button("Show All") { navigator.bookFilter = .all }
                             .buttonStyle(InklingPrimaryButtonStyle())
                             .accessibilityIdentifier("library-show-all")
                     }
                 }
             }
-            #else
+        }
+    }
+    #else
+    @ViewBuilder private func libraryEmpty() -> some View {
+        if !query.isEmpty {
+            noResults
+        } else {
             EmptyState(
                 "Your library is empty",
                 systemImage: "books.vertical",
@@ -136,99 +148,108 @@ struct SectionView: View {
                 Button("Add a Book") { navigator.addingBook = true }
                     .buttonStyle(InklingPrimaryButtonStyle())
             }
-            #endif
         }
     }
-
-    private var showingInProgress: Bool {
-        #if os(iOS)
-        navigator.filter == .inProgress
-        #else
-        false
-        #endif
-    }
-
-    private var emptyInboxDescription: String {
-        #if os(iOS)
-        "Choose Inkling in the share sheet or save a link here to read offline."
-        #else
-        "Save a link and it waits here, newest first, until you’re done with it."
-        #endif
-    }
-
-    private var showingImport: Bool {
-        #if os(iOS)
-        navigator.filter == .all && (shelf.sharedInbox.importing != nil || !shelf.sharedInbox.failures.isEmpty)
-        #else
-        false
-        #endif
-    }
+    #endif
 
     private var inbox: some View {
+        #if os(macOS)
         @Bindable var navigator = navigator
-        let items = Self.found(shelf.inbox(navigator.filter), query)
-        return ItemList(groups: [("", items)]) {
-            if !query.isEmpty {
-                EmptyState(
-                    "No Results for “\(query)”",
-                    systemImage: "magnifyingglass",
-                    description: "Check the spelling or try a new search."
-                )
-            } else if showingImport {
-                Color.clear
-            } else if showingInProgress {
-                EmptyState(
-                    "No unfinished articles",
-                    systemImage: "book",
-                    description: "Articles you start reading appear here until you finish them."
-                ) {
-                    Button("Show All") { navigator.filter = .all }
-                        .buttonStyle(InklingPrimaryButtonStyle())
-                }
-            } else if navigator.filter == .saved || (navigator.filter == .all && !shelf.account.signedIn) {
-                EmptyState(
-                    "Nothing to read yet",
-                    systemImage: "tray",
-                    description: emptyInboxDescription
-                ) {
-                    Button("Save a Link") { navigator.savingLink = true }
-                        .buttonStyle(InklingPrimaryButtonStyle())
-                }
-            } else {
-                EmptyState(
-                    shelf.account.signedIn ? "All caught up" : "Newsletters and feeds",
-                    systemImage: "tray",
-                    description: shelf.account.signedIn
-                        ? "New posts from your feeds and newsletters arrive here on sync."
-                        : "Sign in with Google in Profile to follow feeds and receive newsletters here."
-                ) {
-                    if !shelf.account.signedIn {
-                        Button("Open Profile") {
-                            #if os(macOS)
-                            openSettings()
-                            #else
-                            navigator.openProfile()
-                            #endif
-                        }
-                        .buttonStyle(InklingPrimaryButtonStyle())
-                        .accessibilityIdentifier("inbox-settings")
-                    }
-                }
-            }
+        return ItemList(groups: [("", Self.found(shelf.inbox(navigator.filter), query))]) {
+            inboxEmpty(navigator.filter)
         } header: {
-            VStack(spacing: Space.near.mac(10)) {
-                #if os(macOS)
+            VStack(spacing: 10) {
                 SearchField(query: $query, prompt: "Titles, authors and sites")
-                #endif
-                FilterPicker(filter: $navigator.filter)
-                #if os(iOS)
-                SharedLinkStatus()
-                #endif
+                InklingSegmentedControl(selection: $navigator.filter, options: InboxFilter.allCases, title: \.title, compact: true)
+                    .accessibilityIdentifier("inbox-filter")
             }
         }
-        #if os(iOS)
+        #else
+        // Searched once for every word's list.
+        let items = Self.found(shelf.inbox.filter(navigator.narrowing.keeps), query)
+        return FilterPages(selection: \.filter, name: "inbox-filter", title: \.title) {
+            ChosenFilters()
+        } page: { filter in
+            ItemList(groups: [("", shelf.inbox(filter, of: items))]) {
+                inboxEmpty(filter)
+            } header: {
+                if receiving { SharedLinkStatus() }
+            }
+        }
         .phoneSearch(text: $query, prompt: "Titles, authors and sites")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Filter", systemImage: "line.3.horizontal.decrease") { filtering = true }
+                    .tint(Color(navigator.narrowing.isOn ? palette.navigation : palette.ink))
+                    .accessibilityAddTraits(navigator.narrowing.isOn ? .isSelected : [])
+                    .accessibilityIdentifier("filter")
+            }
+            .sharedBackgroundVisibility(.hidden)
+        }
+        .sheet(isPresented: $filtering) { InboxFilters().environment(\.palette, palette) }
         #endif
+    }
+
+    #if os(iOS)
+    /// A link shared to the app is on its way, or couldn't be had.
+    private var receiving: Bool { shelf.sharedInbox.importing != nil || !shelf.sharedInbox.failures.isEmpty }
+    #endif
+
+    @ViewBuilder private func inboxEmpty(_ filter: InboxFilter) -> some View {
+        #if os(iOS)
+        let receiving = receiving, narrowed = navigator.narrowing.isOn, unfinished = filter == .inProgress
+        let description = "Choose Inkling in the share sheet or save a link here to read offline."
+        #else
+        let receiving = false, narrowed = false, unfinished = false
+        let description = "Save a link and it waits here, newest first, until you’re done with it."
+        #endif
+        if !query.isEmpty {
+            noResults
+        } else if narrowed {
+            EmptyState("Nothing matches", systemImage: "line.3.horizontal.decrease") {
+                #if os(iOS)
+                Button("Clear Filters") { navigator.narrowing = InboxNarrowing() }
+                    .buttonStyle(InklingPrimaryButtonStyle())
+                    .accessibilityIdentifier("clear-filters")
+                #endif
+            }
+        } else if receiving, filter == .all {
+            Color.clear
+        } else if unfinished {
+            EmptyState(
+                "No unfinished articles",
+                systemImage: "book",
+                description: "Articles you start reading appear here until you finish them."
+            ) {
+                Button("Show All") { navigator.filter = .all }
+                    .buttonStyle(InklingPrimaryButtonStyle())
+            }
+        } else if filter == .saved || (filter == .all && !shelf.account.signedIn) {
+            EmptyState("Nothing to read yet", systemImage: "tray", description: description) {
+                Button("Save a Link") { navigator.savingLink = true }
+                    .buttonStyle(InklingPrimaryButtonStyle())
+            }
+        } else {
+            EmptyState(
+                shelf.account.signedIn ? "All caught up" : "Newsletters and feeds",
+                systemImage: "tray",
+                description: shelf.account.signedIn
+                    ? "New posts from your feeds and newsletters arrive here on sync."
+                    : "Sign in with Google in Profile to follow feeds and receive newsletters here."
+            ) {
+                if !shelf.account.signedIn {
+                    Button("Open Profile") {
+                        #if os(macOS)
+                        openSettings()
+                        #else
+                        navigator.openProfile()
+                        #endif
+                    }
+                    .buttonStyle(InklingPrimaryButtonStyle())
+                    .accessibilityIdentifier("inbox-settings")
+                }
+            }
+        }
     }
 
     /// The items whose title, author, site or summary hold `query`.
@@ -272,8 +293,8 @@ private struct SearchField: View {
 }
 #else
 extension View {
-    func phoneListPage(root: TabSlot?, place: AskPlace?, depth: Int = 0) -> some View {
-        modifier(PhoneListPage(root: root, place: place, depth: depth))
+    func phoneListPage(root: TabSlot?, depth: Int = 0) -> some View {
+        modifier(PhoneListPage(root: root, depth: depth))
     }
 
     func phoneSearch(text: Binding<String>, prompt: String) -> some View {
@@ -287,7 +308,6 @@ private struct PhoneListPage: ViewModifier {
     @Environment(Navigator.self) private var navigator
     @Environment(\.phoneSlot) private var slot
     let root: TabSlot?
-    let place: AskPlace?
     let depth: Int
 
     func body(content: Content) -> some View {
@@ -299,7 +319,7 @@ private struct PhoneListPage: ViewModifier {
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
                 .modifier(TabArrival(root: depth == 0))
                 .clipped()
-            PhonePageFooter(place: place, folds: false)
+            PhonePageFooter(folds: false)
                 .opacity(covered ? 0 : 1)
                 .animation(fade, value: covered)
         }
@@ -309,23 +329,20 @@ private struct PhoneListPage: ViewModifier {
         .toolbar {
             if let root {
                 ToolbarItem(placement: .topBarLeading) {
-                    ProfileButton()
-                        .opacity(covered ? 0 : 1)
-                        .animation(fade, value: covered)
-                }
-                .sharedBackgroundVisibility(.hidden)
-                ToolbarItem(placement: .topBarLeading) {
-                    Text(root.title)
-                        .font(.serif(.page))
-                        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-                        .foregroundStyle(Color(palette.ink))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .accessibilityAddTraits(.isHeader)
-                        .accessibilityIdentifier("page-heading")
-                        .opacity(covered ? 0 : 1)
-                        .animation(fade, value: covered)
-                        .modifier(TabArrival(root: true, moves: false))
+                    HStack(spacing: ProfileButton.gap) {
+                        ProfileButton()
+                        Text(root.title)
+                            .font(.serif(.page))
+                            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                            .foregroundStyle(Color(palette.ink))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .accessibilityAddTraits(.isHeader)
+                            .accessibilityIdentifier("page-heading")
+                            .modifier(TabArrival(root: true, moves: false))
+                    }
+                    .opacity(covered ? 0 : 1)
+                    .animation(fade, value: covered)
                 }
                 .sharedBackgroundVisibility(.hidden)
             }
@@ -379,6 +396,7 @@ private struct PhoneSearch: ViewModifier {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Search", systemImage: "magnifyingglass") { presented = true }
                 }
+                .sharedBackgroundVisibility(.hidden)
             }
             .toolbarVisibility(presented ? .hidden : .visible, for: .navigationBar)
             .onChange(of: presented) {
@@ -443,58 +461,6 @@ private struct PhoneSearch: ViewModifier {
     }
 }
 #endif
-
-/// Source filters, plus a way to pick up unfinished articles on iPhone.
-struct FilterPicker: View {
-    @Binding var filter: InboxFilter
-
-    #if os(iOS)
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 0) {
-                ForEach(InboxFilter.allCases) { option in
-                    if option != .all { Spacer(minLength: 8) }
-                    let selected = filter == option
-                    Button {
-                        filter = option
-                    } label: {
-                        FilterLabel(title: option.title, selected: selected)
-                    }
-                    .buttonStyle(InklingPressStyle())
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                }
-            }
-            // A single labelled menu keeps the full names available at large type sizes.
-            Menu {
-                Picker("Filter", selection: $filter) {
-                    ForEach(InboxFilter.allCases) { Text($0.title).tag($0) }
-                }
-            } label: {
-                Label(filter.title, systemImage: "line.3.horizontal.decrease")
-                    .foregroundStyle(Color(palette.navigation))
-                    .font(.inter(.body, weight: .medium))
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .contentShape(.rect)
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("inbox-filter")
-        .selectionFeedback(trigger: filter)
-    }
-    #else
-    var body: some View {
-        InklingSegmentedControl(
-            selection: $filter,
-            options: InboxFilter.allCases,
-            title: \.title,
-            compact: true
-        )
-        .accessibilityIdentifier("inbox-filter")
-    }
-    #endif
-}
 
 /// Save Link in the Inbox, Add Book in the Library.
 struct AddMenu: View {

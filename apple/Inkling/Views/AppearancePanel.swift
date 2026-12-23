@@ -371,7 +371,6 @@ private struct ReaderOptions: View {
     @Environment(\.palette) private var palette
     @AppStorage("inkling.readerControls") private var controls = ReaderControls.automatic
     @AppStorage("inkling.readerProgress") private var showsProgress = true
-    @AppStorage("inkling.compactReader") private var compactReader = true
 
     var body: some View {
         settingsMenu("Reader controls", value: controls.title, palette: palette) {
@@ -380,14 +379,10 @@ private struct ReaderOptions: View {
             }
         }
         .accessibilityIdentifier("reader-controls")
-        Group {
-            Toggle("Compact toolbar", isOn: $compactReader)
-                .accessibilityIdentifier("compact-reader")
-            Toggle("Progress line", isOn: $showsProgress)
-                .accessibilityIdentifier("reader-progress")
-        }
-        .tint(palette.switchTint)
-        .settingsRow()
+        Toggle("Progress line", isOn: $showsProgress)
+            .accessibilityIdentifier("reader-progress")
+            .tint(palette.switchTint)
+            .settingsRow()
     }
 }
 #endif

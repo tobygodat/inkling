@@ -58,6 +58,7 @@ final class ProfilePhoto {
 private struct Portrait: View {
     @Environment(Shelf.self) private var shelf
     @Environment(\.palette) private var palette
+    var side: CGFloat = 32
 
     var body: some View {
         ZStack {
@@ -70,7 +71,7 @@ private struct Portrait: View {
                     .foregroundStyle(Color(palette.navigation))
             }
         }
-        .frame(width: 32, height: 32)
+        .frame(width: side, height: side)
         .clipShape(Circle())
         .accessibilityHidden(true)
     }
@@ -81,10 +82,14 @@ struct ProfileButton: View {
     @Environment(Navigator.self) private var navigator
     @Environment(\.palette) private var palette
 
+    private static let portrait: CGFloat = 36
+    /// From its trailing edge to where the rows' titles start. The portrait begins where their pictures do.
+    static let gap = ItemRow.picture + Space.row - (44 + portrait) / 2
+
     var body: some View {
         let stopped = shelf.account.syncStopped
         Button(action: navigator.openProfile) {
-            Portrait()
+            Portrait(side: Self.portrait)
                 .overlay(alignment: .topTrailing) {
                     if stopped {
                         Circle().fill(Color(palette.ink))

@@ -1,8 +1,5 @@
 import Foundation
 import InklingCore
-#if os(iOS)
-import UIKit
-#endif
 
 /// Only the page itself is requested for a preview. Images are fetched on Save.
 nonisolated struct ArticlePage: Sendable {
@@ -50,6 +47,38 @@ nonisolated struct ArticlePage: Sendable {
     }
 }
 
+extension Shelf {
+    /// Asks the sites of saved articles, once each, for the icon or the words an article was saved
+    /// without. One at a time, and it stops while there is no connection. A headless run asks nobody
+    /// unless it says so.
+    func finishArticles() async {
+        let environment = ProcessInfo.processInfo.environment
+        guard !finishingArticles, environment["INKLING_DATA_DIR"] == nil || environment["INKLING_FINISH_ARTICLES"] == "1" else { return }
+        finishingArticles = true
+        defer { finishingArticles = false }
+        let library = library
+        guard let unfinished = try? await Self.offMain({ library.unfinishedArticles() }), !unfinished.isEmpty else { return }
+        let session = ArticlePage.ephemeralSession()
+        defer { session.finishTasksAndInvalidate() }
+        for article in unfinished {
+            guard let address = SharedArticle(article.url) else { continue }
+            var html = ""
+            do { html = try await ArticlePage.load(address.url, session: session).html }
+            catch let error as URLError where [.notConnectedToInternet, .networkConnectionLost, .dataNotAllowed].contains(error.code) { return }
+            catch {}
+            let page = html
+            guard (try? await Self.offMain {
+                try library.finishArticle(id: article.id, html: page, fetcher: PictureFetcher(session: session, timeout: 6))
+            }) == true else { continue }
+            let words = item(article.id)?.words
+            ThumbnailStore.shared.retryMissing()
+            reloadImportedItems()
+            if item(article.id)?.words != words { readerCache.discard(article.id) }
+            account.syncSoon()
+        }
+    }
+}
+
 #if os(iOS)
 extension Shelf {
     /// Restore in place. A redirect must not create a duplicate, move an
@@ -76,18 +105,6 @@ extension Shelf {
         ThumbnailStore.shared.retryMissing()
         reload()
         if restored.picture != item.picture || restored.icon != item.icon { account.syncSoon() }
-    }
-
-    func restoreMissingArtwork() async {
-        let background = UIApplication.shared.beginBackgroundTask(withName: "Restore article images")
-        defer { if background != .invalid { UIApplication.shared.endBackgroundTask(background) } }
-        let missing = items.filter { $0.kind == .article && !$0.newsletter && ($0.icon == nil || $0.picture == nil) }
-        await withTaskGroup(of: Void.self) { group in
-            for (index, item) in missing.enumerated() {
-                if index >= 3 { await group.next() }
-                group.addTask { try? await self.restoreArticle(item) }
-            }
-        }
     }
 }
 #endif

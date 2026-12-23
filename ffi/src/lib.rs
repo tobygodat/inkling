@@ -138,6 +138,12 @@ pub struct Item {
     pub newsletter: bool,
 }
 
+#[derive(uniffi::Record)]
+pub struct UnfinishedArticle {
+    pub id: String,
+    pub url: String,
+}
+
 #[derive(uniffi::Enum)]
 pub enum SourceInput {
     Page { url: String, html: String },
@@ -305,6 +311,30 @@ impl Library {
         let mut library = self.lock();
         let entry = library.add(&prepared)?.clone();
         Ok(item(&library, &entry))
+    }
+
+    /// The articles to ask their sites about once, for the icon or the words they were saved without.
+    pub fn unfinished_articles(&self) -> Vec<UnfinishedArticle> {
+        self.lock().unfinished().into_iter().map(|(id, url)| UnfinishedArticle { id: id.0, url }).collect()
+    }
+
+    /// Gives an article what it was saved without, from `html`, its page as it is served now, or
+    /// from nothing when the page has gone. Other articles from its site get its icon too, and no
+    /// place, highlight or date changes. Returns whether the library did.
+    pub fn finish_article(&self, id: String, html: String, fetcher: Arc<dyn Fetcher>) -> Result<bool, InklingError> {
+        let (dir, id, before) = {
+            let library = self.lock();
+            let id = known(&library, id)?;
+            (library.dir().to_path_buf(), id.clone(), library.entry(&id).cloned())
+        };
+        let prepared = books::library::finish_article(&dir, &id, &html, &mut |at| fetcher.fetch(at.to_string()))?;
+        let mut library = self.lock();
+        // It can be removed while its site is asked.
+        if library.entry(&id).is_none() {
+            return Ok(false);
+        }
+        let changed = Some(library.add(&prepared)?) != before.as_ref();
+        Ok(library.share_icons()? || changed)
     }
 
     /// Keeps the reader's place: the chapter, from 0, and how far through it, from 0 to 1.
