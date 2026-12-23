@@ -453,3 +453,21 @@ zero mismatches across 10,000 drags, 10,000 dock centers, 10,000 scroll
 steps, four article records and three drafts. The artwork test passed
 with the original page pointing to a missing image and only the new
 page supplying a usable icon URL.
+
+### Ten consecutive pin journeys
+
+[51264302302](https://github.com/tobygodat/apple-cloud/actions/runs/51264302302)
+at 608717f ran the unchanged `testPinShortcutToTabBar` ten times in
+one xcodebuild invocation with `INKLING_TEST_ITERATIONS=10`. All ten
+passed in 972.858 seconds, with zero failures or retries. I inspected
+all 30 exported screenshots of pinned Highlights, icons-only Profile
+and the six-tab preview. They exercise the live dock, sheet, relaunch
+and restored switches. They are Blood captures without a corresponding
+Swift run for these three states.
+
+The earlier failure occurred during the first drag from Highlights to
+Library. The dock now keeps button tracking through the pan and can
+finish an outside release. When UIKit reports zero touches at lift,
+the pan commits the last tracked slot instead of selecting again
+from an empty touch centroid. The original failing run lacked gesture
+coordinates, so its exact cause remains unconfirmed.
