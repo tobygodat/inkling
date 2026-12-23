@@ -1,0 +1,160 @@
+// HTML active formatting list and adoption agency, following html5ever
+// tree_builder/mod.rs (LICENSE.html5ever). Zero is a marker, never an element.
+namespace html
+
+fn position(ids: Vec<u64>, id: u64) -> u64 {
+    let j = ids.len()
+    while j > 0 {
+        j -= 1
+        if ids[j] == id { return j }
+    }
+    ids.len()
+}
+fn erase(mut ids: Vec<u64>, at: u64) {
+    if at >= ids.len() { return }
+    for j in at+1..ids.len() {
+        let next = ids[j]
+        ids[j-1] = next
+    }
+    let _ = ids.pop() ?? 0
+}
+fn place(mut ids: Vec<u64>, at: u64, id: u64) {
+    let j = ids.len()
+    ids.push(id)
+    while j > at {
+        let prev = ids[j-1]
+        ids[j] = prev
+        j -= 1
+    }
+    if at < ids.len() { ids[at] = id }
+}
+fn active_named(d: Dom, active: Vec<u64>, tag: str) -> u64 {
+    let j = active.len()
+    while j > 0 {
+        j -= 1
+        if active[j] == 0 { break }
+        if d.nodes[active[j]].tag == tag { return active[j] }
+    }
+    0
+}
+fn equivalent(a: Node, b: Node) -> bool {
+    if a.tag != b.tag || a.ns != b.ns || a.attrs.len() != b.attrs.len() { return false }
+    for x in a.attrs { if !has(b,x.key) || attr(b,x.key) != x.value { return false } }
+    true
+}
+fn remember(d: Dom, mut active: Vec<u64>, id: u64) {
+    let j = active.len()
+    let count: u64 = 0
+    while j > 0 {
+        j -= 1
+        if active[j] == 0 { break }
+        if equivalent(d.nodes[active[j]],d.nodes[id]) {
+            count += 1
+            if count == 3 { erase(mut active,j); break }
+        }
+    }
+    active.push(id)
+}
+fn duplicate(mut d: Dom, old: u64, mut budget: u64) -> u64 fails { Limit } {
+    for a in d.nodes[old].attrs {
+        if a.value.len()+a.key.len() > budget { fail Limit { at: old } }
+        budget -= a.value.len()+a.key.len()
+    }
+    let copy = copy_element(d,old)
+    let id = d.nodes.len()
+    if id >= 100000 { fail Limit { at: id } }
+    d.nodes.push(move copy)
+    id
+}
+fn adopt_insert(mut d: Dom, stack: Vec<u64>, parent: u64, id: u64) fails { Limit } {
+    let p = parent
+    let before: u64 = 0
+    if one(d.nodes[p].tag,"table tbody thead tfoot tr") {
+        let j = in_stack(d,stack,"table template","")
+        if j > 0 {
+            if d.nodes[stack[j]].tag == "template" { p = stack[j] }
+            else { before = stack[j]; p = d.nodes[before].parent }
+        }
+    }
+    insert(mut d,p,id,before)?
+}
+fn reopen(mut d: Dom, mut stack: Vec<u64>, mut active: Vec<u64>, mut budget: u64) fails { Limit } {
+    let j = active.len()
+    while j > 0 && active[j-1] != 0 && !stack.contains(active[j-1]) { j -= 1 }
+    while j < active.len() {
+        let id = duplicate(mut d,active[j],mut budget)?
+        adopt_insert(mut d,stack,top(stack),id)?
+        stack.push(id)
+        active[j] = id
+        j += 1
+    }
+}
+fn special(n: Node) -> bool {
+    if n.ns == "svg" { return one(n.tag,"foreignObject desc title") }
+    if n.ns == "math" { return one(n.tag,"mi mo mn ms mtext annotation-xml") }
+    block(n.tag) || one(n.tag,"applet area base basefont bgsound body br button caption col colgroup embed frame frameset head html iframe img input keygen link marquee meta noembed noframes noscript object param script select source style table tbody td template textarea tfoot th thead title tr track wbr")
+}
+fn adopt(mut d: Dom, mut stack: Vec<u64>, mut active: Vec<u64>, tag: str, mut budget: u64) fails { Limit } {
+    if d.nodes[top(stack)].tag == tag && !active.contains(top(stack)) { let _ = stack.pop() ?? 0; return }
+    for _ in 0..8 {
+        let f = active_named(d,active,tag)
+        if f == 0 {
+            let j = stack.len()
+            while j > 1 {
+                j -= 1
+                if d.nodes[stack[j]].tag == tag { cut(mut stack,j); break }
+                if special(d.nodes[stack[j]]) { break }
+            }
+            return
+        }
+        let j = position(stack,f)
+        if j == stack.len() { erase(mut active,position(active,f)); return }
+        if j == 0 { return }
+        let k = stack.len()
+        for idx in j+1..stack.len() {
+            let t = d.nodes[stack[idx]].tag.clone()
+            if one(t,"applet caption html table td th marquee object template mi mo mn ms mtext annotation-xml foreignObject desc title") { return }
+            if k == stack.len() && special(d.nodes[stack[idx]]) { k = idx }
+        }
+        if k == stack.len() {
+            cut(mut stack,j)
+            erase(mut active,position(active,f))
+            return
+        }
+        let furthest = stack[k]
+        let common = stack[j-1]
+        let bookmark: u64 = 0
+        let last = furthest
+        let count: u64 = 0
+        while k > j+1 {
+            k -= 1
+            count += 1
+            let node = stack[k]
+            let idx = position(active,node)
+            if count > 3 || idx == active.len() {
+                erase(mut active,idx)
+                erase(mut stack,k)
+                continue
+            }
+            let copy = duplicate(mut d,node,mut budget)?
+            stack[k] = copy
+            active[idx] = copy
+            if last == furthest { bookmark = copy }
+            insert(mut d,copy,last,0)?
+            last = copy
+        }
+        adopt_insert(mut d,stack,common,last)?
+        let wrap = duplicate(mut d,f,mut budget)?
+        transfer(mut d,furthest,wrap,0)?
+        insert(mut d,furthest,wrap,0)?
+        let at = position(active,f)
+        if at == active.len() { fail Limit { at: f } }
+        if bookmark == 0 { active[at] = wrap }
+        else {
+            erase(mut active,at)
+            place(mut active,position(active,bookmark)+1,wrap)
+        }
+        erase(mut stack,j)
+        place(mut stack,position(stack,furthest)+1,wrap)
+    }
+}

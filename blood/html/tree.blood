@@ -32,31 +32,14 @@ fn merge_attrs(mut d: Dom, i: u64, n: Node) fails { Limit } {
 fn copy_element(d: Dom, i: u64) -> Node {
     Node { tag: d.nodes[i].tag.clone(), attrs: d.nodes[i].attrs.clone(), ns: d.nodes[i].ns.clone() }
 }
-fn reopen(mut d: Dom, mut stack: Vec<u64>, mut pending: Vec<u64>, mut budget: u64) fails { Limit } {
-    while !pending.is_empty() && top(pending) != 0 {
-        let old = pending.pop() ?? 0
-        let n = copy_element(d,old)
-        for a in n.attrs {
-            if a.value.len()+a.key.len() > budget { fail Limit { at: old } }
-            budget -= a.value.len()+a.key.len()
-        }
-        let p = top(stack)
-        let before: u64 = 0
-        if one(d.nodes[p].tag,"table tbody thead tfoot tr") {
-            let j = in_stack(d,stack,"table","template")
-            if j > 0 { before = stack[j]; p = d.nodes[before].parent }
-        }
-        let i = add(mut d,p,move n,before)?
-        stack.push(i)
+fn end_marker(mut active: Vec<u64>) {
+    while !active.is_empty() {
+        if (active.pop() ?? 0) == 0 { break }
     }
 }
-fn end_marker(mut pending: Vec<u64>) {
-    while !pending.is_empty() {
-        if (pending.pop() ?? 0) == 0 { break }
-    }
-}
-fn close_tag(mut d: Dom, mut stack: Vec<u64>, mut pending: Vec<u64>, t: str, mut budget: u64) fails { Limit } {
+fn close_tag(mut d: Dom, mut stack: Vec<u64>, mut active: Vec<u64>, t: str, mut budget: u64) fails { Limit } {
     if one(t,"html body head") { return }
+    if formatting(t) { adopt(mut d,mut stack,mut active,t,mut budget)?; return }
     let headings = "h1 h2 h3 h4 h5 h6"
     let tags = if one(t,headings) { headings.clone() } else { t.clone() }
     let j = in_stack(d,stack,tags,if t == "table" { "template" } else if t == "li" { "ol ul table template" } else { "table template" })
@@ -69,12 +52,6 @@ fn close_tag(mut d: Dom, mut stack: Vec<u64>, mut pending: Vec<u64>, t: str, mut
                 let _ = add(mut d,parent,Node { tag: "p" },before)?
             } else { implied(mut d,mut stack,"p")?; cut(mut stack,stack.len()-1) }
         }
-        let k = pending.len()
-        while k > 0 {
-            k -= 1
-            if pending[k] == 0 { break }
-            if d.nodes[pending[k]].tag == t { cut(mut pending,k); break }
-        }
         return
     }
     if !block(t) && !formatting(t) && !one(t,"table caption tr tbody td th thead tfoot colgroup template button select frameset") {
@@ -82,45 +59,13 @@ fn close_tag(mut d: Dom, mut stack: Vec<u64>, mut pending: Vec<u64>, t: str, mut
             if block(d.nodes[stack[k]].tag) { return }
         }
     }
-    // Adoption agency: move the furthest block outside the misnested formatting
-    // element, then wrap the block's existing children in a copy of it.
-    if formatting(t) {
-        let attempts: u64 = 0
-        while attempts < 8 {
-            attempts += 1
-            let k = j+1
-            while k < stack.len() && !block(d.nodes[stack[k]].tag) { k += 1 }
-            if k == stack.len() { break }
-            let b = stack[k]
-            let f = stack[j]
-            let parent = d.nodes[f].parent
-            let after = d.nodes[f].next
-            insert(mut d,parent,b,after)?
-            let n = copy_element(d,f)
-            for a in n.attrs {
-                if a.value.len()+a.key.len() > budget { fail Limit { at: f } }
-                budget -= a.value.len()+a.key.len()
-            }
-            let wrap = add(mut d,b,move n,0)?
-            while d.nodes[b].first != wrap {
-                let child = d.nodes[b].first
-                insert(mut d,wrap,child,0)?
-            }
-            let tail = stack.slice(k+1,stack.len())
-            cut(mut stack,j)
-            stack.push(b)
-            stack.push(wrap)
-            for item in tail { stack.push(item) }
-            j += 1
-        }
-    }
     while stack.len() > j+1 {
         let old = stack.pop() ?? 0
-        if formatting(d.nodes[old].tag) { pending.push(old) }
-        if one(d.nodes[old].tag,"td th template caption") { end_marker(mut pending) }
+
+        if one(d.nodes[old].tag,"td th template caption applet marquee object") { end_marker(mut active) }
     }
     cut(mut stack,j)
-    if one(t,"td th template caption") { end_marker(mut pending) }
+    if one(t,"td th template caption applet marquee object") { end_marker(mut active) }
 }
 pub fn parse(input: str) -> Dom fails { Limit } {
     fragment(input,"")?
@@ -132,7 +77,7 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
     let d = Dom {}
     d.nodes.push(Node { tag: "#document" })
     let stack: Vec<u64> = []
-    let pending: Vec<u64> = []
+    let active: Vec<u64> = []
     let budget: u64 = 8388608
     let raw = ""
     let mode: u64 = 0
@@ -252,7 +197,7 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
         }
         if n.tag == "/br" { n.tag = "br" }
         if n.tag.starts_with("/") {
-            close_tag(mut d,mut stack,mut pending,n.tag[1..],mut budget)?
+            close_tag(mut d,mut stack,mut active,n.tag[1..],mut budget)?
             continue
         }
         if n.tag == "#text" && !foreign {
@@ -286,8 +231,8 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
                     implied(mut d,mut stack,"tr")?
                 }
             }
-            if n.tag == "table" && in_stack(d,stack,"table","td th template caption") > 0 {
-                close_tag(mut d,mut stack,mut pending,"table",mut budget)?
+            if n.tag == "table" && in_stack(d,stack,"table","td th template caption applet marquee object") > 0 {
+                close_tag(mut d,mut stack,mut active,"table",mut budget)?
             }
             if n.tag == "image" { n.tag = "img" }
             if one(n.tag,"rb rtc rp rt") && in_stack(d,stack,"ruby","table template") != 0 {
@@ -298,11 +243,11 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
             }
             if block(n.tag) || (n.tag == "table" && !quirks) {
                 let j = in_stack(d,stack,"p","button table td th template")
-                if j > 0 { close_tag(mut d,mut stack,mut pending,"p",mut budget)? }
+                if j > 0 { close_tag(mut d,mut stack,mut active,"p",mut budget)? }
             }
             let group = match n.tag {
                 "li" => "li", "dd" | "dt" => "dd dt", "option" => "option",
-                "optgroup" => "optgroup", "button" => "button", "a" => "a",
+                "optgroup" => "optgroup", "button" => "button",
                 "tr" => "tr", "td" | "th" => "td th",
                 "tbody" | "thead" | "tfoot" => "tbody thead tfoot",
                 _ => "",
@@ -311,7 +256,7 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
                 let j = in_stack(d,stack,group,if n.tag == "li" { "ol ul table article section main h1 h2 h3 h4 h5 h6" } else if group == "dd dt" { "dl table" } else { "table template" })
                 if j > 0 {
                     let old = d.nodes[stack[j]].tag.clone()
-                    close_tag(mut d,mut stack,mut pending,old,mut budget)?
+                    close_tag(mut d,mut stack,mut active,old,mut budget)?
                 }
             }
             let headings = "h1 h2 h3 h4 h5 h6"
@@ -321,15 +266,26 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
                 let container = in_stack(d,stack,"table tbody thead tfoot tr template","td th")
                 if container > 0 && one(n.tag,"tr td th") {
                     while stack.len() > container+1 {
-                        let old = stack.pop() ?? 0
-                        if formatting(d.nodes[old].tag) { pending.push(old) }
+                        let _ = stack.pop() ?? 0
                     }
                 }
                 if one(n.tag,"tr td th") && d.nodes[top(stack)].tag == "table" { implied(mut d,mut stack,"tbody")? }
                 if one(n.tag,"td th") && one(d.nodes[top(stack)].tag,"tbody tfoot thead") { implied(mut d,mut stack,"tr")? }
                 if n.tag == "col" && d.nodes[top(stack)].tag == "table" { implied(mut d,mut stack,"colgroup")? }
             }
-            if !block(n.tag) && !one(n.tag,"table tbody tr td th thead tfoot") { reopen(mut d,mut stack,mut pending,mut budget)? }
+            if n.tag == "a" {
+                let old = active_named(d,active,"a")
+                if old != 0 {
+                    adopt(mut d,mut stack,mut active,"a",mut budget)?
+                    erase(mut active,position(active,old))
+                    erase(mut stack,position(stack,old))
+                }
+            }
+            if !block(n.tag) && !one(n.tag,"table tbody tr td th thead tfoot caption colgroup col template title script style base link meta textarea") { reopen(mut d,mut stack,mut active,mut budget)? }
+            if n.tag == "nobr" && in_stack(d,stack,"nobr","table template") > 0 {
+                adopt(mut d,mut stack,mut active,"nobr",mut budget)?
+                reopen(mut d,mut stack,mut active,mut budget)?
+            }
             if one(n.tag,"title style script textarea xmp iframe noembed noframes plaintext") { raw = n.tag.clone() }
             newline = one(n.tag,"pre textarea listing")
         }
@@ -339,10 +295,12 @@ pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
             let j = in_stack(d,stack,"table","template")
             if j > 0 { before = stack[j]; p = d.nodes[before].parent }
         }
-        if one(n.tag,"td th template caption") { pending.push(0) }
+        if one(n.tag,"td th template caption applet marquee object") { active.push(0) }
         let push = n.tag != "#text" && (if n.ns.is_empty() { !void_tag(n.tag) } else { !n.closed })
         let id = add(mut d,p,move n,before)?
         if push { stack.push(id) }
+        if d.nodes[id].ns.is_empty() && formatting(d.nodes[id].tag) { remember(d,mut active,id) }
+        if active.len() > 4096 { fail Limit { at: i } }
         if stack.len() > 256 { fail Limit { at: i } }
     }
     validate_depth(d)?
