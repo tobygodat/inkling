@@ -103,5 +103,53 @@ export async function readJson<T>(request: Request, schema: z.ZodType<T>, refusa
   return parsed.data;
 }
 
+const READ_BYTES = 256 * 1024;
+
+/** A body read whole, or null as soon as it passes `maxBytes`. The sender may not say how long it is. */
+export async function readUpTo(body: ReadableStream<Uint8Array> | null, maxBytes: number): Promise<Uint8Array | null> {
+  if (!body) return new Uint8Array();
+
+  const reader = body.getReader({ mode: "byob" });
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+
+  // In large pieces: a few megabytes in the usual 4 KB ones costs most of a request's CPU.
+  for (let done = false; !done; ) {
+    const read = await reader.readAtLeast(READ_BYTES, new Uint8Array(READ_BYTES));
+    done = read.done;
+
+    if (!read.value) continue;
+    bytes += read.value.byteLength;
+
+    if (bytes > maxBytes) {
+      await reader.cancel();
+
+      return null;
+    }
+
+    chunks.push(read.value);
+  }
+
+  const whole = new Uint8Array(bytes);
+  let at = 0;
+
+  for (const chunk of chunks) {
+    whole.set(chunk, at);
+    at += chunk.byteLength;
+  }
+
+  return whole;
+}
+
+/** A form anyone can send, refused once it is over `maxBytes` rather than read to its end. */
+export async function readForm(request: Request, maxBytes: number): Promise<FormData> {
+  const declared = Number(request.headers.get("content-length") ?? 0);
+  const body = declared > maxBytes ? null : await readUpTo(request.body, maxBytes);
+
+  if (!body) throw new Refused(413, "That form is larger than the server takes.");
+
+  return new Response(body, { headers: { "content-type": request.headers.get("content-type") ?? "" } }).formData();
+}
+
 /** A count or a time in milliseconds. */
 export const whole = z.int().nonnegative();

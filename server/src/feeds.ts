@@ -5,7 +5,7 @@
 import { z } from "zod";
 import type { Env } from "./env";
 import { discoverFeedUrl, parseFeed, stripTags, type ParsedFeedItem } from "./feed-xml";
-import { canonicalUrl, fetchPublicText, plainTextToHtml, prepareArticleHtml, requirePublicUrl } from "./fetch";
+import { canonicalUrl, fetchPublicText, plainTextToHtml, prepareArticleHtml, requirePublicUrl, type FetchedText } from "./fetch";
 import { MAX_ARTICLE_BYTES, Refused, json, readJson, sha256Hex } from "./http";
 
 const FEED_ACCEPT = "application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9, text/html;q=0.5, */*;q=0.1";
@@ -149,58 +149,27 @@ export async function pollFeeds(env: Env): Promise<{ checked: number; added: num
   let checked = 0;
   let added = 0;
 
-  for (const feed of feeds) {
-    if (fetches >= MAX_FETCHES_PER_POLL) break;
-    fetches++;
-    checked++;
-
-    let fetched;
-
-    try {
-      fetched = await fetchPublicText(feed.url, { accept: FEED_ACCEPT, etag: feed.etag, lastModified: feed.last_modified });
-    } catch (e) {
-      const message = e instanceof Error ? e.message : "The feed couldn’t be fetched.";
-      await env.DB.prepare("UPDATE feeds SET checked_at = ?, last_error = ? WHERE id = ?").bind(Date.now(), message.slice(0, 500), feed.id).run();
-      continue;
-    }
-
-    if (fetched.status === 304) {
-      await env.DB.prepare("UPDATE feeds SET checked_at = ?, last_error = NULL WHERE id = ?").bind(Date.now(), feed.id).run();
-      continue;
-    }
-
-    if (fetched.status < 200 || fetched.status >= 300) {
-      await env.DB.prepare("UPDATE feeds SET checked_at = ?, last_error = ? WHERE id = ?")
-        .bind(Date.now(), `Feed answered ${fetched.status}.`, feed.id)
-        .run();
-      continue;
-    }
-
+  const takeIn = async (feed: FeedRow, fetched: FetchedText) => {
     const parsed = parseFeed(fetched.text, fetched.url);
 
-    if (!parsed) {
-      await env.DB.prepare("UPDATE feeds SET checked_at = ?, last_error = ? WHERE id = ?")
-        .bind(Date.now(), "Response wasn’t a valid RSS or Atom feed.", feed.id)
-        .run();
-      continue;
-    }
+    if (!parsed) throw new Refused(502, "Response wasn’t a valid RSS or Atom feed.");
+    const keys = await Promise.all(parsed.items.map((item) => sha256Hex(item.guid)));
 
-    const { results: seenRows } = await env.DB.prepare("SELECT item_key FROM feed_seen WHERE feed_id = ?").bind(feed.id).all<{ item_key: string }>();
-    const seenKeys = new Set(seenRows.map((r) => r.item_key));
+    const lookup = env.DB.prepare("SELECT item_key FROM feed_seen WHERE feed_id = ? AND item_key IN (SELECT value FROM json_each(?))");
+    const { results: seen } = await lookup.bind(feed.id, JSON.stringify(keys)).all<{ item_key: string }>();
+    const seenKeys = new Set(seen.map((row) => row.item_key));
     let queuedForFeed = 0;
     let complete = true;
 
-    for (const item of parsed.items) {
+    for (const [i, item] of parsed.items.entries()) {
       if (queuedForFeed >= MAX_ITEMS_PER_FEED) {
         complete = false;
         break;
       }
 
-      const itemKey = await sha256Hex(item.guid);
+      const itemKey = keys[i]!;
 
-      if (seenKeys.has(itemKey)) {
-        continue;
-      }
+      if (seenKeys.has(itemKey)) continue;
 
       const itemBookId = item.link ? await sha256Hex(canonicalUrl(item.link)) : null;
 
@@ -291,9 +260,39 @@ export async function pollFeeds(env: Env): Promise<{ checked: number; added: num
 
     // A 304 on the next poll would hide items deferred by either limit.
     const { etag, lastModified } = complete ? fetched : { etag: null, lastModified: null };
-    await env.DB.prepare("UPDATE feeds SET title = ?, site_url = ?, etag = ?, last_modified = ?, checked_at = ?, last_error = NULL WHERE id = ?")
-      .bind(parsed.title || feed.title, parsed.siteUrl ?? feed.site_url, etag, lastModified, Date.now(), feed.id)
-      .run();
+    const title = parsed.title || feed.title;
+    const siteUrl = parsed.siteUrl ?? feed.site_url;
+
+    // Most polls find nothing new, and a run on the free plan has 50 queries for every feed together.
+    if (title === feed.title && siteUrl === feed.site_url && etag === feed.etag && lastModified === feed.last_modified && !feed.last_error) return;
+    const update = env.DB.prepare("UPDATE feeds SET title = ?, site_url = ?, etag = ?, last_modified = ?, last_error = NULL WHERE id = ?");
+    await update.bind(title, siteUrl, etag, lastModified, feed.id).run();
+  };
+
+  for (const feed of feeds) {
+    if (fetches >= MAX_FETCHES_PER_POLL) break;
+    fetches++;
+    checked++;
+
+    // Before the feed is fetched: if reading it stops the Worker, the next poll starts with the others.
+    const followed = await env.DB.prepare("UPDATE feeds SET checked_at = ? WHERE id = ? RETURNING id").bind(Date.now(), feed.id).first();
+
+    if (!followed) continue;
+
+    try {
+      const fetched = await fetchPublicText(feed.url, { accept: FEED_ACCEPT, etag: feed.etag, lastModified: feed.last_modified });
+
+      if (fetched.status === 304) {
+        if (feed.last_error) await env.DB.prepare("UPDATE feeds SET last_error = NULL WHERE id = ?").bind(feed.id).run();
+        continue;
+      }
+
+      if (fetched.status < 200 || fetched.status >= 300) throw new Refused(502, `Feed answered ${fetched.status}.`);
+      await takeIn(feed, fetched);
+    } catch (e) {
+      const message = e instanceof Error ? e.message : "The feed couldn’t be fetched.";
+      await env.DB.prepare("UPDATE feeds SET last_error = ? WHERE id = ?").bind(message.slice(0, 500), feed.id).run();
+    }
   }
 
   return { checked, added };

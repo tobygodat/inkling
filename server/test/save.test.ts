@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { requirePublicUrl } from "../src/fetch";
 import { sha256Hex } from "../src/http";
 import { bearer, call, signIn, tool } from "./signin";
 
@@ -46,7 +47,7 @@ describe("save from anywhere", () => {
 
     expect(wrong.status).toBe(401);
 
-    for (const bad of ["http://127.0.0.1/secret", "http://localhost:8787/", "http://169.254.169.254/latest", "http://[::ffff:127.0.0.1]/", "file:///etc/passwd"]) {
+    for (const bad of ["http://127.0.0.1/secret", "http://localhost:8787/", "http://169.254.169.254/latest", "http://[::ffff:127.0.0.1]/", "http://localhost./", "http://db.internal./", "http://198.18.0.1/", "http://224.0.0.1/", "http://[febf::1]/", "http://[64:ff9b::7f00:1]/", "http://[2002:7f00:1::]/", "file:///etc/passwd"]) {
       const res = await call("/save", {
         method: "POST",
         headers: { authorization: `Bearer ${SAVE_TOKEN}`, "content-type": "application/json" },
@@ -55,6 +56,8 @@ describe("save from anywhere", () => {
 
       expect(res.status).toBe(400);
     }
+
+    for (const okay of ["https://fcc.gov/", "https://232.example/", "http://198.20.0.1/", "http://[2606:4700::1111]/"]) expect(requirePublicUrl(okay).toString()).toBe(okay);
 
     fakePages({
       "https://fda.gov/news": () => new Response(ARTICLE_HTML, { headers: { "content-type": "text/html" } }),
@@ -195,5 +198,28 @@ describe("save from anywhere", () => {
     const stored = await (await call(`/v1/incoming/${id}/file`, bearer(token))).text();
     expect(stored).toContain("<title>Private Essay</title>");
     expect(stored).toContain("Subscriber text.");
+  });
+
+  it("turns down a form larger than any page it keeps, whether or not it says its size", async () => {
+    const chunk = new Uint8Array(1024 * 1024).fill(97);
+
+    for (const [path, megabytes] of [
+      ["/save", 17],
+      ["/authorize", 1],
+    ] as const) {
+      const body = () =>
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("token=nope&html="));
+
+            for (let i = 0; i < megabytes; i++) controller.enqueue(chunk);
+            controller.close();
+          },
+        });
+
+      const headers = { "content-type": "application/x-www-form-urlencoded" };
+      expect((await call(path, { method: "POST", headers, body: body() })).status).toBe(413);
+      expect((await call(path, { method: "POST", headers, body: await new Response(body()).arrayBuffer() })).status).toBe(413);
+    }
   });
 });

@@ -40,18 +40,21 @@ describe("server architecture invariants", () => {
 
     const { client_id } = z.object({ client_id: z.string() }).parse(await registered.json());
 
-    const query = new URLSearchParams({
+    const consentFor = (scope: string, resource: string) => call(`/authorize?${new URLSearchParams({
       response_type: "code",
       client_id,
       redirect_uri: REDIRECT,
       code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
       code_challenge_method: "S256",
       state: "s",
-      scope: "library:read draft:read",
-      resource: `${ORIGIN}/mcp`,
-    });
+      scope,
+      resource,
+    })}`);
 
-    const consent = await call(`/authorize?${query}`);
+    // A client that can change and delete must never be described as one that only reads.
+    expect(await (await consentFor("sync", `${ORIGIN}/v1`)).text()).toMatch(/change[^<]*delete/u);
+
+    const consent = await consentFor("library:read draft:read", `${ORIGIN}/mcp`);
 
     expect(consent.status).toBe(200);
     const html = await consent.text();

@@ -1,3 +1,4 @@
+import { applyD1Migrations, reset } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { poll } from "../src/readwise";
@@ -12,6 +13,8 @@ interface Doc {
   saved_at: string;
   updated_at: string;
   bytes?: number;
+  /** Where its file is, when not on S3. */
+  file?: string;
 }
 
 /** Readwise's API and its S3 links, answering from `docs`. */
@@ -34,16 +37,17 @@ function fakeReadwise(docs: Doc[]) {
 
       const results = docs.flatMap((d) =>
         (id ? d.id === id : d.category === category && Date.parse(d.updated_at) > Date.parse(after ?? ""))
-          ? [{ ...d, raw_source_url: raw ? `https://s3.example/${d.id}` : undefined }]
+          ? [{ ...d, raw_source_url: raw ? (d.file ?? `https://s3.example/${d.id}`) : undefined }]
           : [],
       );
 
       return Response.json({ count: results.length, nextPageCursor: null, results });
     }
 
-    if (url.hostname === "s3.example") {
-      const doc = docs.find((d) => url.pathname === `/${d.id}`)!;
-      const bytes = doc.bytes ?? 11;
+    if (url.pathname === "/moved") return new Response(null, { status: 302, headers: { location: "http://127.0.0.1/private" } });
+
+    if (url.hostname === "s3.example" || url.hostname === "127.0.0.1") {
+      const bytes = docs.find((d) => url.pathname === `/${d.id}`)?.bytes ?? 11;
 
       return new Response(bytes > 1000 ? "x" : "epub-bytes!", { headers: { "content-length": String(bytes) } });
     }
@@ -101,5 +105,28 @@ describe("Readwise", () => {
     const since = await env.DB.prepare("SELECT since FROM readwise").first<{ since: string }>();
     // Past both, so neither is looked at again.
     expect(since!.since).toBe(after);
+  });
+
+  it("takes files only from public addresses, and carries on with the rest", async () => {
+    await reset();
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+    const { token } = await signIn({ scope: "sync", tick: ["sync"], resource: "http://localhost/v1" });
+    const later = new Date(Date.now() + 60_000).toISOString();
+    const doc = { title: "A book", category: "epub", saved_at: later, updated_at: later };
+
+    fakeReadwise([
+      { ...doc, id: "private", file: "http://127.0.0.1/private" },
+      { ...doc, id: "moved", file: "https://s3.example/moved" },
+      { ...doc, id: "public" },
+    ]);
+    await call("/v1/readwise", bearer(token!, { method: "PUT", body: JSON.stringify({ token: TOKEN }) }));
+    await poll(env);
+
+    const { results } = await env.DB.prepare("SELECT readwise_id, state FROM inbox WHERE readwise_id IN ('private', 'moved', 'public') ORDER BY readwise_id").all();
+    expect(results).toEqual([
+      { readwise_id: "moved", state: "failed" },
+      { readwise_id: "private", state: "failed" },
+      { readwise_id: "public", state: "waiting" },
+    ]);
   });
 });

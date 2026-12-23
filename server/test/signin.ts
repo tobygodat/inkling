@@ -34,7 +34,7 @@ export const GOOGLE_CLIENT = "test-client.apps.googleusercontent.com";
  * Google's token endpoint: it hands out an ID token for `email` only for the PKCE verifier that
  * matches the challenge the browser was sent with, as Google does. The signature isn't checked.
  */
-export function fakeGoogle(email: string, sent: URL) {
+export function fakeGoogle(email: string, sent: URL, reply?: string) {
   const claims = {
     iss: "https://accounts.google.com",
     aud: GOOGLE_CLIENT,
@@ -52,6 +52,8 @@ export function fakeGoogle(email: string, sent: URL) {
     const url = input instanceof Request ? input.url : String(input);
 
     if (url !== "https://oauth2.googleapis.com/token") return real(input, init);
+
+    if (reply !== undefined) return new Response(reply);
     const form = new URLSearchParams(String(init?.body));
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(form.get("code_verifier") ?? "")));
 
@@ -70,7 +72,7 @@ export interface Signed {
   scope?: string;
 }
 
-export async function signIn(options: { scope: string; tick: string[]; resource?: string; email?: string }): Promise<Signed> {
+export async function signIn(options: { scope: string; tick: string[]; resource?: string; email?: string; googleReply?: string }): Promise<Signed> {
   const registered = await call("/oauth/register", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -112,7 +114,7 @@ export async function signIn(options: { scope: string; tick: string[]; resource?
 
   if (google.origin !== "https://accounts.google.com") throw new Error(`expected Google, went to ${google}`);
 
-  const spy = fakeGoogle(options.email ?? "owner@example.com", google);
+  const spy = fakeGoogle(options.email ?? "owner@example.com", google, options.googleReply);
 
   const back = await call(`/google/callback?code=google-code&state=${encodeURIComponent(google.searchParams.get("state")!)}`, {
     headers: { cookie: cookies(toGoogle) },

@@ -5,10 +5,13 @@
 import { z } from "zod";
 import type { Env } from "./env";
 import { canonicalUrl, fetchPublicText, prepareArticleHtml, requirePublicUrl } from "./fetch";
-import { MAX_ARTICLE_BYTES, Refused, escapeHtml, json, page, readJson, sha256Hex, tokenMatches, BOOK_ID } from "./http";
+import { MAX_ARTICLE_BYTES, Refused, escapeHtml, json, page, readForm, readJson, sha256Hex, tokenMatches, BOOK_ID } from "./http";
 
 const HTML_ACCEPT = "text/html, application/xhtml+xml, application/xml;q=0.9, */*;q=0.8";
 const HTML_TYPE = /^(text\/html|application\/xhtml\+xml|text\/plain)\b/u;
+
+/** Room for the largest page kept, at three characters for each byte a form escapes. */
+const MAX_FORM_BYTES = 16 * 1024 * 1024;
 
 export const SaveInput = z.object({
   url: z.string().trim().min(1),
@@ -146,7 +149,7 @@ export async function serveSave(request: Request, env: Env): Promise<Response> {
 
   try {
     if (isForm) {
-      const form = await request.formData();
+      const form = await readForm(request, MAX_FORM_BYTES);
 
       const field = (key: string): string | undefined => {
         const value = form.get(key);
