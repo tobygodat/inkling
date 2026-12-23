@@ -17,17 +17,20 @@ pub fn draft_words(body: str) -> u64 {
     count
 }
 
+pub struct DraftChange { id: str, base: str, body: str }
+
 /// Never turn an error into an empty document. If sync has replaced the base,
 /// preserve both versions and continue editing under the new local identity.
-pub fn checkpoint(dir: str, id: str, base: str, body: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+pub fn checkpoint(dir: str, change: DraftChange) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let id = change.id
     if dir.is_empty() || id.is_empty() { fail std.sys.IoError { kind: .Invalid,path: dir.clone() } }
     let docs = core.documents.Documents.new(dir)
     let dest = if std.sys.Fs.exists(docs.path(id)?)? {
         let current = docs.read(id)?
-        if current == body { return id.clone() }
-        if current == base { id.clone() } else { docs.new_id()? }
+        if current == change.body { return id.clone() }
+        if current == change.base { id.clone() } else { docs.new_id()? }
     } else { docs.new_id()? }
-    docs.write(dest,body)?
+    docs.write(dest,change.body)?
     dest
 }
 
@@ -37,14 +40,14 @@ test "sync during typing forks a draft and subsequent edits follow the local cop
         docs.write("a","remote")?
         docs.write("removed","base")?
         docs.remove("removed")?
-        let recovered = checkpoint("data","removed","base","typing")?
+        let recovered = checkpoint("data",DraftChange { id: "removed",base: "base",body: "typing" })?
         assert recovered != "removed" && docs.read(recovered)? == "typing"
-        let id = checkpoint("data","a","base","local")?
+        let id = checkpoint("data",DraftChange { id: "a",base: "base",body: "local" })?
         assert id != "a"
-        assert checkpoint("data",id,"local","local again")? == id
+        assert checkpoint("data",DraftChange { id: id.clone(),base: "local",body: "local again" })? == id
         assert docs.read("a")? == "remote" && docs.read(id)? == "local again"
         std.sys.Fs.make_dir_all("data/documents/$id.tmp")?
-        assert (try checkpoint("data",id,"local again","retry")) is .Err(_)
+        assert (try checkpoint("data",DraftChange { id: id.clone(),base: "local again",body: "retry" })) is .Err(_)
         assert docs.read(id)? == "local again"
     }
 }
@@ -149,7 +152,7 @@ pub fn writer_store(db: native.Obj, op: WriterIO) -> bool needs { std.sys.Fs,std
         .Save => {
             let edited = node(db,"writer.pending")
             if edited == native.nil() { return false }
-            let key = checkpoint(dir,id,native.text(node(db,"writer.disk")),native.text(edited)) ?? return false
+            let key = checkpoint(dir,DraftChange { id: id.clone(),base: native.text(node(db,"writer.disk")),body: native.text(edited) }) ?? return false
             native.put(db,"writer.disk",edited)
             if key == id {
                 let item = node(db,"writer.item")
@@ -228,6 +231,6 @@ pub fn replay_edit(dir: str, start: u64, length: u64, replacement: str, action: 
         let .Some(copy) = unpack_review(pack_review(review)) else { return 4 }
         next = copy.result()
     }
-    let _ = checkpoint(dir,"draft",base,next) ?? return 5
+    let _ = checkpoint(dir,DraftChange { id: "draft",base,body: next }) ?? return 5
     0
 }
