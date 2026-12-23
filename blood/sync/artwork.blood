@@ -48,19 +48,19 @@ priv fn remember_artwork(folder: str, picture: Option<str>, icon: Option<str>) n
     let bytes = std.bytes.of_str(w.finish())
     let mk = try std.sys.Fs.make_dir_all(folder)
     if mk is .Ok(_) {
-        let _ = try write_atomic(std.path.join(folder, "artwork-sync.json"), bytes.view_of())
+        let _ = try books.library.write_atomic(std.path.join(folder, "artwork-sync.json"), bytes.view_of())
     }
 }
 
-priv fn artwork_send(api: Api, dir: str, entry: Entry, kind: Artwork) needs { Transport, std.sys.Fs } fails { Error } {
-    let .Some(rel) = stored_image(dir, entry.id, kind) else { return }
+priv fn artwork_send(api: Api, dir: str, entry: books.library.Entry, kind: books.import.Artwork) needs { Transport, std.sys.Fs } fails { Error } {
+    let .Some(rel) = books.library.stored_image(dir, entry.id, kind) else { return }
     let bytes = std.sys.Fs.read(std.path.join(dir, rel)) ?? return
     if kind.filename(bytes.view_of()) is .Some(_) {
         let _ = api.send(Method.Put, "/v1/books/${entry.id.value}/images/0.${kind.stem()}", Body.Bytes { data: bytes })?
     }
 }
 
-priv fn artwork_get(api: Api, dir: str, mut book: Prepared, kind: Artwork) needs { Transport, std.sys.Fs } fails { Error } {
+priv fn artwork_get(api: Api, dir: str, mut book: books.library.Prepared, kind: books.import.Artwork) needs { Transport, std.sys.Fs } fails { Error } {
     let already = match kind {
         .Icon => book.icon is .Some(_)
         .Lead => book.picture is .Some(_)
@@ -75,7 +75,7 @@ priv fn artwork_get(api: Api, dir: str, mut book: Prepared, kind: Artwork) needs
     }
     let .Some(bytes) = bytes_opt else { return }
     let stored = try {
-        store_artwork(dir, book.id, kind, bytes.view_of())?
+        books.library.store_artwork(dir, book.id, kind, bytes.view_of())?
     } catch {
         std.sys.IoError { kind: ik, path: ip } => fail Error.Local { message: io_err_msg(std.sys.IoError { kind: ik, path: ip }) }
     }
@@ -85,22 +85,22 @@ priv fn artwork_get(api: Api, dir: str, mut book: Prepared, kind: Artwork) needs
     }
 }
 
-pub fn artwork_upload(api: Api, dir: str, entry: Entry) needs { Transport, std.sys.Fs, std.sys.Clock } fails { Error } {
-    artwork_send(api, dir, entry, Artwork.Lead)?
-    artwork_send(api, dir, entry, Artwork.Icon)?
-    remember_artwork(std.path.join(dir, image_dir(entry.id)), entry.picture, entry.icon)
+pub fn artwork_upload(api: Api, dir: str, entry: books.library.Entry) needs { Transport, std.sys.Fs, std.sys.Clock } fails { Error } {
+    artwork_send(api, dir, entry, books.import.Artwork.Lead)?
+    artwork_send(api, dir, entry, books.import.Artwork.Icon)?
+    remember_artwork(std.path.join(dir, books.import.image_dir(entry.id)), entry.picture, entry.icon)
 }
 
-pub fn artwork_download(api: Api, dir: str, mut book: Prepared) needs { Transport, std.sys.Fs, std.sys.Clock } fails { Error } {
-    artwork_get(api, dir, mut book, Artwork.Lead)?
-    artwork_get(api, dir, mut book, Artwork.Icon)?
-    remember_artwork(std.path.join(dir, image_dir(book.id)), book.picture, book.icon)
+pub fn artwork_download(api: Api, dir: str, mut book: books.library.Prepared) needs { Transport, std.sys.Fs, std.sys.Clock } fails { Error } {
+    artwork_get(api, dir, mut book, books.import.Artwork.Lead)?
+    artwork_get(api, dir, mut book, books.import.Artwork.Icon)?
+    remember_artwork(std.path.join(dir, books.import.image_dir(book.id)), book.picture, book.icon)
 }
 
 /// Older uploads don't announce their artwork. Exchange just the missing
 /// files, never replacing the synced chapters or their highlight offsets.
-pub fn artwork_repair(api: Api, dir: str, entry: Entry, mut budget: u64, mut out: LibraryOutcome) needs { Transport, std.sys.Fs, std.sys.Clock } {
-    let folder = std.path.join(dir, image_dir(entry.id))
+pub fn artwork_repair(api: Api, dir: str, entry: books.library.Entry, mut budget: u64, mut out: LibraryOutcome) needs { Transport, std.sys.Fs, std.sys.Clock } {
+    let folder = std.path.join(dir, books.import.image_dir(entry.id))
     let last = read_receipt(std.path.join(folder, "artwork-sync.json"))
     let picture: Option<str> = match entry.picture {
         .Some(p) => if is_file(std.path.join(dir, p)) { .Some(p.clone()) } else { .None }
@@ -116,17 +116,17 @@ pub fn artwork_repair(api: Api, dir: str, entry: Entry, mut budget: u64, mut out
         return
     }
     budget -= 1
-    let book = load_book(dir, entry.id) ?? return
-    let prepared = Prepared.of(book)
+    let book = books.library.load(dir, entry.id) ?? return
+    let prepared = books.library.Prepared.of(book)
     prepared.picture = picture.clone()
     prepared.icon = icon.clone()
 
-    let lead_err = sync_one_artwork(api, dir, entry, mut prepared, Artwork.Lead, picture, last.picture)
+    let lead_err = sync_one_artwork(api, dir, entry, mut prepared, books.import.Artwork.Lead, picture, last.picture)
     if lead_err is .Some(msg) {
         out.problems.push("Couldn't sync artwork for ${entry.title}: $msg")
         return
     }
-    let icon_err = sync_one_artwork(api, dir, entry, mut prepared, Artwork.Icon, icon, last.icon)
+    let icon_err = sync_one_artwork(api, dir, entry, mut prepared, books.import.Artwork.Icon, icon, last.icon)
     if icon_err is .Some(msg) {
         out.problems.push("Couldn't sync artwork for ${entry.title}: $msg")
         return
@@ -140,9 +140,9 @@ pub fn artwork_repair(api: Api, dir: str, entry: Entry, mut budget: u64, mut out
 priv fn sync_one_artwork(
     api: Api,
     dir: str,
-    entry: Entry,
-    mut prepared: Prepared,
-    kind: Artwork,
+    entry: books.library.Entry,
+    mut prepared: books.library.Prepared,
+    kind: books.import.Artwork,
     local: Option<str>,
     prior: Option<str>,
 ) -> Option<str> needs { Transport, std.sys.Fs } {

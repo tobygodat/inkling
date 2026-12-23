@@ -145,7 +145,7 @@ priv fn fake_save_disk(path: Option<str>, state: FakeState) needs { std.sys.Fs }
     if path is .Some(p) {
         let json = state.to_pretty_json()
         let bytes = std.bytes.of_str(json)
-        let _ = try write_atomic(p, bytes.view_of())
+        let _ = try write_atomic_mkdir(p, bytes.view_of())
     }
 }
 
@@ -160,9 +160,9 @@ pub fn Fake.with<R>(f: Fake, body: (mut FakeState) -> R from {}) -> R needs { st
 }
 
 /// Stages a raw HTML article (from `/save`, a feed or a newsletter) in the fake server.
-pub fn Fake.stage_incoming(f: Fake, source: str, destination: str, url: str, title: Option<str>, html: [u8]) -> str needs { Sha256, std.sys.Fs } {
+pub fn Fake.stage_incoming(f: Fake, source: str, destination: str, url: str, title: Option<str>, html: [u8]) -> str needs { host.Hash, std.sys.Fs } {
     let key_bytes = std.bytes.of_str("$source:$url")
-    let id = book_id(key_bytes.view_of()).value
+    let id = books.import.book_id(key_bytes.view_of()).value
     let encoded = base64_encode(html)
     f.with { mut state =>
         state.files.insert("incoming/$id", encoded.clone())
@@ -181,13 +181,13 @@ pub fn Fake.stage_incoming(f: Fake, source: str, destination: str, url: str, tit
 }
 
 /// `Transport` layer backed by `Fake`.
-pub layer FakeTransport(fake: Fake): Transport needs { Sha256, std.sys.Fs, std.sys.Clock } {
+pub layer FakeTransport(fake: Fake): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
     fn send(method: Method, url: str, headers: [host.Header], _body_type: Option<str>, body: [u8]) -> Response fails { Error } {
         fake_handle_request(fake, method, url, headers, body)?
     }
 }
 
-pub fn fake_handle_request(fake: Fake, method: Method, url: str, headers: [host.Header], body: [u8]) -> Response needs { Sha256, std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn fake_handle_request(fake: Fake, method: Method, url: str, headers: [host.Header], body: [u8]) -> Response needs { host.Hash, std.sys.Fs, std.sys.Clock } fails { Error } {
     if !url.starts_with(FAKE_SERVER) {
         fail Error.Offline
     }
@@ -261,7 +261,7 @@ pub fn fake_handle_request(fake: Fake, method: Method, url: str, headers: [host.
     }
 }
 
-priv fn fake_sync_route(mut s: FakeState, method: Method, parts: [str], body: [u8], now_ms: u64) -> Response needs { Sha256 } {
+priv fn fake_sync_route(mut s: FakeState, method: Method, parts: [str], body: [u8], now_ms: u64) -> Response needs { host.Hash } {
     // GET /v1/library
     if method == Method.Get && parts.len == 1 && parts[0] == "library" {
         let w = std.json.Writer.new()
@@ -497,7 +497,7 @@ priv fn fake_sync_route(mut s: FakeState, method: Method, parts: [str], body: [u
             return fake_error(400u16, "Send a JSON body with a web address in `url`.")
         }
         let key_bytes = std.bytes.of_str("save:$url")
-        let id = book_id(key_bytes.view_of()).value
+        let id = books.import.book_id(key_bytes.view_of()).value
         if json_str_field(body, "html") is .Some(html) {
             let hb = std.bytes.of_str(html)
             s.files.insert("incoming/$id", base64_encode(hb.view_of()))
@@ -573,7 +573,7 @@ priv fn fake_sync_route(mut s: FakeState, method: Method, parts: [str], body: [u
         if host.is_empty() || !host.contains(".") {
             return fake_error(400u16, "That doesn’t look like a web address.")
         }
-        let full_id = book_id(std.bytes.of_str(url).view_of()).value
+        let full_id = books.import.book_id(std.bytes.of_str(url).view_of()).value
         let id = full_id[0..32].clone()
         for existing in s.feeds {
             if existing.id == id {

@@ -1,0 +1,106 @@
+/// Thin helpers and test layers for `blood/sync` over `host`, `core`, and `books`.
+namespace sync
+
+// ---------------------------------------------------------------------------
+// Test layers for `host.Random` (production wires `native.random_bytes`)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn splitmix64_step(mut s: u64) -> u64 {
+    s = s + 0x9e3779b97f4a7c15u64
+    let z = s
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+/// Test-only deterministic PRNG layer implementing `host.Random`.
+pub layer TestRandom(state: std.sync.Shared<std.sync.Mutex<u64>>): host.Random {
+    fn fill(mut out: [u8]) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let i: u64 = 0
+            while i < out.len {
+                let z = splitmix64_step(mut s)
+                let b: u64 = 0
+                while b < 8 && i < out.len {
+                    out[i] = ((z >> (b * 8)) & 0xFFu64).to_u8()
+                    b += 1
+                    i += 1
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Test-only failing `host.Random` layer to verify graceful error handling when CSPRNG fails.
+pub layer FailingRandom: host.Random {
+    fn fill(mut _out: [u8]) -> bool { false }
+}
+
+// ---------------------------------------------------------------------------
+// Small internal helpers not exported by `books` / `core`
+// ---------------------------------------------------------------------------
+
+pub fn json_bad(at: u64, expected: str) -> std.json.Bad {
+    books.book.json_bad(at, expected)
+}
+
+pub fn read_opt_str(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if c.kind()? is .Null { .None } else { .Some(c.as_str()?) }
+}
+
+pub fn write_opt_str(mut w: std.json.Writer, name: str, val: Option<str>) {
+    match val {
+        .Some(v) => w.field_str(name, v)
+        .None => w.field_null(name)
+    }
+}
+
+pub fn io_err_msg(e: std.sys.IoError) -> str {
+    let kind_s = match e.kind {
+        .NotFound => "no such file or directory"
+        .Denied => "permission denied"
+        .Exists => "file already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid argument"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected eof"
+        .WouldBlock => "would block"
+        .Other { code } => "os error $code"
+    }
+    if e.path.is_empty() { kind_s } else { "$kind_s (${e.path})" }
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.kind == std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn write_atomic_mkdir(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_res = try std.path.parent(path)
+    if parent_res is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    books.library.write_atomic(path, bytes)?
+}
+
+pub fn sort_highlights(mut all: Vec<books.highlights.Highlight>) {
+    all.sort_by { a, b =>
+        if a.chapter != b.chapter {
+            a.chapter.cmp(b.chapter)
+        } else if a.start != b.start {
+            a.start.cmp(b.start)
+        } else {
+            a.made.cmp(b.made)
+        }
+    }
+}

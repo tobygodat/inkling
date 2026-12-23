@@ -24,7 +24,7 @@ priv struct ServerBookRow {
     id: str
     title: str
     author: Option<str>
-    format: Format
+    format: books.book.Format
     chapters: u64
     cover: Option<str>
     added: u64
@@ -63,15 +63,15 @@ priv struct ServerHighlight {
 @derive(Eq, Show)
 pub struct LibraryOutcome {
     /// Books another device added. Their parsed files and covers are already stored.
-    pub books: Vec<Entry> = []
+    pub books: Vec<books.library.Entry> = []
     /// Places read on another device after this one, and when.
-    pub positions: Vec<(BookId, Position, u64)> = []
+    pub positions: Vec<(books.book.BookId, books.book.Position, u64)> = []
     /// Readwise uploads, saved URLs, feed items and newsletters, parsed and stored.
-    pub imported: Vec<Prepared> = []
+    pub imported: Vec<books.library.Prepared> = []
     /// Missing artwork found for existing articles. Never count it as a new import.
-    pub artwork: Vec<Prepared> = []
+    pub artwork: Vec<books.library.Prepared> = []
     /// Merged highlights to save for books that received highlights from another device.
-    pub highlights: Vec<(BookId, Vec<Highlight>)> = []
+    pub highlights: Vec<(books.book.BookId, Vec<books.highlights.Highlight>)> = []
     /// Books that couldn't go up or come down, with why. The rest carry on.
     pub problems: Vec<str> = []
 }
@@ -115,7 +115,7 @@ priv fn parse_book_row(c: std.json.Cursor) -> ServerBookRow fails { std.json.Bad
     let id: Option<str> = .None
     let title: Option<str> = .None
     let author: Option<str> = .None
-    let format: Option<Format> = .None
+    let format: Option<books.book.Format> = .None
     let chapters: Option<u64> = .None
     let cover: Option<str> = .None
     let added: Option<u64> = .None
@@ -127,7 +127,7 @@ priv fn parse_book_row(c: std.json.Cursor) -> ServerBookRow fails { std.json.Bad
         if f.key_eq("id") { id = .Some(f.value.as_str()?) }
         else if f.key_eq("title") { title = .Some(f.value.as_str()?) }
         else if f.key_eq("author") { author = read_opt_str(f.value)? }
-        else if f.key_eq("format") { format = .Some(Format.parse(f.value.as_str()?)?) }
+        else if f.key_eq("format") { format = .Some(books.book.Format.parse(f.value.as_str()?)?) }
         else if f.key_eq("chapters") { chapters = .Some(f.value.as_u64()?) }
         else if f.key_eq("cover") { cover = read_opt_str(f.value)? }
         else if f.key_eq("added") { added = .Some(f.value.as_u64()?) }
@@ -235,7 +235,7 @@ priv fn find_server_row(rows: [ServerBookRow], id: str) -> Option<ServerBookRow>
     .None
 }
 
-priv fn has_entry_id(entries: [Entry], id: str) -> bool {
+priv fn has_entry_id(entries: [books.library.Entry], id: str) -> bool {
     for e in entries {
         if e.id.value == id { return true }
     }
@@ -244,7 +244,7 @@ priv fn has_entry_id(entries: [Entry], id: str) -> bool {
 
 /// Brings the library in `dir` and the server into step. A book that can't move is a problem
 /// and the rest go on; being offline or signed out stops it.
-pub fn library_sync(api: Api, dir: str) -> LibraryOutcome needs { Transport, Sha256, BookParser, std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn library_sync(api: Api, dir: str) -> LibraryOutcome needs { Transport, host.Hash, std.sys.Random, books.import.PdfParser, books.import.ArticleParser, books.import.ImageFetcher, std.sys.Fs, std.sys.Clock } fails { Error } {
     let listing_bytes = api.send(Method.Get, "/v1/library", Body.None)?
     let listing = try {
         parse_listing(listing_bytes.view_of())?
@@ -253,13 +253,13 @@ pub fn library_sync(api: Api, dir: str) -> LibraryOutcome needs { Transport, Sha
     }
 
     let lib = try {
-        Library.open(dir)?
+        books.library.Library.open(dir)?
     } catch {
         std.sys.IoError { kind, path } => fail Error.Local {
             message: "The library couldn't be read (${io_err_msg(std.sys.IoError { kind, path })}).",
         }
     }
-    let entries: Vec<Entry> = []
+    let entries: Vec<books.library.Entry> = []
     for e in lib.entries() {
         entries.push(e.clone())
     }
@@ -303,7 +303,7 @@ pub fn library_sync(api: Api, dir: str) -> LibraryOutcome needs { Transport, Sha
         if there is .None {
             on_server.push(entry.id.value.clone())
         }
-        if (there is .Some(_)) && entry.format == Format.Article && repairs > 0 {
+        if (there is .Some(_)) && entry.format == books.book.Format.Article && repairs > 0 {
             artwork_repair(api, dir, entry, mut repairs, mut out)
         }
         let remote_pos_at: u64 = match there {
@@ -312,7 +312,7 @@ pub fn library_sync(api: Api, dir: str) -> LibraryOutcome needs { Transport, Sha
         }
         match there {
             .Some(b) if b.position_at > entry.position_at => {
-                out.positions.push((entry.id.clone(), Position { chapter: b.chapter, fraction: b.fraction }, b.position_at))
+                out.positions.push((entry.id.clone(), books.book.Position { chapter: b.chapter, fraction: b.fraction }, b.position_at))
             }
             _ if entry.position_at > remote_pos_at => {
                 let w = std.json.Writer.new()
@@ -329,7 +329,7 @@ pub fn library_sync(api: Api, dir: str) -> LibraryOutcome needs { Transport, Sha
 
     for row in listing.books {
         if has_entry_id(entries.view_of(), row.id) { continue }
-        let dl_opt: Option<Entry> = try {
+        let dl_opt: Option<books.library.Entry> = try {
             Option.Some(download_book(api, dir, row, mut out.problems)?)
         } catch {
             Error.Refused { message, .. } => {
@@ -443,23 +443,23 @@ pub fn library_sync(api: Api, dir: str) -> LibraryOutcome needs { Transport, Sha
 }
 
 /// Parses a Readwise upload into the library's folder, as Add would.
-priv fn import_upload(dir: str, item: ServerInboxItem, bytes: [u8]) -> Result<Prepared, str> needs { Sha256, BookParser, std.sys.Fs } {
+priv fn import_upload(dir: str, item: ServerInboxItem, bytes: [u8]) -> Result<books.library.Prepared, str> needs { host.Hash, std.sys.Random, books.import.PdfParser, std.sys.Fs } {
     let ext = if item.category == "pdf" { "pdf" } else { "epub" }
     let incoming = std.path.join(dir, "incoming")
     let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(incoming)
     if mk is .Err(e) { return .Err(io_err_msg(e)) }
-    let file = std.path.join(incoming, "${book_id(bytes).value}.$ext")
-    let wr: Result<(), std.sys.IoError> = try write_atomic(file, bytes)
+    let file = std.path.join(incoming, "${books.import.book_id(bytes).value}.$ext")
+    let wr: Result<(), std.sys.IoError> = try books.library.write_atomic(file, bytes)
     if wr is .Err(e) { return .Err(io_err_msg(e)) }
-    let res: Result<Prepared, ImportFailed> = try BookParser.prepare(dir, file)
+    let res: Result<books.library.Prepared, books.import.ImportError> = try books.library.prepare(dir, file)
     let _ = try std.sys.Fs.remove(file)
     match res {
         .Ok(p) => .Ok(p)
-        .Err(ImportFailed { message }) => .Err(message)
+        .Err(e) => .Err(e.display())
     }
 }
 
-pub layer TransportImageFetcher: ImageFetcher needs { Transport } {
+pub layer TransportImageFetcher: books.import.ImageFetcher needs { Transport } {
     fn fetch(url: str) -> Option<Vec<u8>> {
         if !url.starts_with("https://") && !url.starts_with("http://") {
             return .None
@@ -477,13 +477,13 @@ pub layer TransportImageFetcher: ImageFetcher needs { Transport } {
     }
 }
 
-/// Parses a staged HTML article (from `/save`, a feed, or a newsletter) through `BookParser`.
-priv fn import_incoming(dir: str, item: ServerIncomingItem, bytes: [u8]) -> Result<Prepared, str> needs { BookParser } {
+/// Parses a staged HTML article (from `/save`, a feed, or a newsletter) through `books.library.prepare_article`.
+priv fn import_incoming(dir: str, item: ServerIncomingItem, bytes: [u8]) -> Result<books.library.Prepared, str> needs { host.Hash, books.import.ArticleParser, books.import.ImageFetcher, std.sys.Fs } {
     let html = utf8_lossy(bytes)
-    let res: Result<Prepared, ImportFailed> = try BookParser.prepare_article(dir, item.url, html)
+    let res: Result<books.library.Prepared, books.import.ImportError> = try books.library.prepare_article(dir, item.url, html)
     let prepared = match res {
         .Ok(p) => p
-        .Err(ImportFailed { message }) => return .Err(message)
+        .Err(e) => return .Err(e.display())
     }
     if prepared.author is .None {
         prepared.author = item.author.clone()
@@ -500,11 +500,11 @@ priv fn import_incoming(dir: str, item: ServerIncomingItem, bytes: [u8]) -> Resu
     .Ok(prepared)
 }
 
-pub fn highlight_same(a: Highlight, b: Highlight) -> bool {
+pub fn highlight_same(a: books.highlights.Highlight, b: books.highlights.Highlight) -> bool {
     a.chapter == b.chapter && a.start == b.start && a.end == b.end && a.words == b.words
 }
 
-priv fn has_highlight(list: [Highlight], h: Highlight) -> bool {
+priv fn has_highlight(list: [books.highlights.Highlight], h: books.highlights.Highlight) -> bool {
     for x in list {
         if highlight_same(x, h) { return true }
     }
@@ -516,10 +516,10 @@ priv fn has_highlight(list: [Highlight], h: Highlight) -> bool {
 priv fn sync_highlights(
     api: Api,
     dir: str,
-    local_entries: [Entry],
-    downloaded: [Entry],
+    local_entries: [books.library.Entry],
+    downloaded: [books.library.Entry],
     on_server: [str],
-    mut out: Vec<(BookId, Vec<Highlight>)>,
+    mut out: Vec<(books.book.BookId, Vec<books.highlights.Highlight>)>,
 ) needs { Transport, std.sys.Fs } fails { Error } {
     let listed_res: Result<Vec<u8>, Error> = try api.send(Method.Get, "/v1/highlights", Body.None)
     let listed_bytes = match listed_res {
@@ -534,10 +534,10 @@ priv fn sync_highlights(
         std.json.Bad { at, expected, found } => fail bad_answer(std.json.Bad { at, expected, found })
     }
 
-    let remote_by_book: Map<str, Vec<Highlight>> = Map.new()
+    let remote_by_book: Map<str, Vec<books.highlights.Highlight>> = Map.new()
     for h in listed {
         let cur_list = remote_by_book.lookup(h.book_id) ?? []
-        cur_list.push(Highlight {
+        cur_list.push(books.highlights.Highlight {
             chapter: h.chapter,
             start: h.start,
             end: h.end,
@@ -547,12 +547,12 @@ priv fn sync_highlights(
         remote_by_book.insert(h.book_id.clone(), move cur_list)
     }
 
-    let all_entries: Vec<Entry> = []
+    let all_entries: Vec<books.library.Entry> = []
     for e in local_entries { all_entries.push(e.clone()) }
     for e in downloaded { all_entries.push(e.clone()) }
 
     for entry in all_entries {
-        let local = highlights_load(dir, entry.id)
+        let local = books.highlights.load(dir, entry.id)
         let remote = remote_by_book.lookup(entry.id.value) ?? []
 
         let is_on_server = for id in on_server {
@@ -562,7 +562,7 @@ priv fn sync_highlights(
         }
 
         if is_on_server {
-            let missing: Vec<Highlight> = []
+            let missing: Vec<books.highlights.Highlight> = []
             for h in local {
                 if !has_highlight(remote.view_of(), h) {
                     missing.push(h.clone())
@@ -612,9 +612,9 @@ priv fn sync_highlights(
 /// The parsed file, every chapter, its images, the cover, then the row: the server refuses the
 /// row until the file and chapters are there, so a sync cut short leaves no half book in an
 /// agent's list.
-priv fn upload_book(api: Api, dir: str, entry: Entry, mut problems: Vec<str>) needs { Transport, std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn upload_book(api: Api, dir: str, entry: books.library.Entry, mut problems: Vec<str>) needs { Transport, std.sys.Fs, std.sys.Clock } fails { Error } {
     let bytes = try {
-        std.sys.Fs.read(book_path(dir, entry.id))?
+        std.sys.Fs.read(books.library.book_path(dir, entry.id))?
     } catch {
         std.sys.IoError { kind, path } => fail Error.Local {
             message: "its file couldn't be read (${io_err_msg(std.sys.IoError { kind, path })})",
@@ -624,7 +624,7 @@ priv fn upload_book(api: Api, dir: str, entry: Entry, mut problems: Vec<str>) ne
         fail Error.Local { message: "it is larger than the 25 MB the server keeps" }
     }
     let book = try {
-        Book.from_json_bytes(bytes.view_of())?
+        books.book.Book.from_json_bytes(bytes.view_of())?
     } catch {
         std.json.Bad { at, expected, found } => {
             let b = std.json.Bad { at, expected, found }
@@ -643,12 +643,12 @@ priv fn upload_book(api: Api, dir: str, entry: Entry, mut problems: Vec<str>) ne
         let _ = api.send(Method.Put, "/v1/books/${entry.id.value}/chapters/$at", Body.Json { text: w.finish() })?
         at += 1
     }
-    let img_folder = std.path.join(dir, image_dir(entry.id))
+    let img_folder = std.path.join(dir, books.import.image_dir(entry.id))
     for name in book_images(book) {
         let img_bytes = std.sys.Fs.read(std.path.join(img_folder, name)) ?? continue
         let _ = api.send(Method.Put, "/v1/books/${entry.id.value}/images/$name", Body.Bytes { data: img_bytes })?
     }
-    if entry.format == Format.Article {
+    if entry.format == books.book.Format.Article {
         let art_res: Result<(), Error> = try artwork_upload(api, dir, entry)
         if art_res is .Err(e) {
             problems.push("Couldn't send artwork for ${entry.title}: ${e.display()}")
@@ -662,7 +662,7 @@ priv fn upload_book(api: Api, dir: str, entry: Entry, mut problems: Vec<str>) ne
     send_row(api, dir, entry, src_url)?
 }
 
-priv fn send_cover(api: Api, dir: str, entry: Entry) needs { Transport, std.sys.Fs } fails { Error } {
+priv fn send_cover(api: Api, dir: str, entry: books.library.Entry) needs { Transport, std.sys.Fs } fails { Error } {
     let .Some(name) = entry.cover else { return }
     let bytes = try {
         std.sys.Fs.read(std.path.join(std.path.join(dir, "covers"), name))?
@@ -674,11 +674,11 @@ priv fn send_cover(api: Api, dir: str, entry: Entry) needs { Transport, std.sys.
     let _ = api.send(Method.Put, "/v1/covers/$name", Body.Bytes { data: bytes })?
 }
 
-priv fn send_row(api: Api, dir: str, entry: Entry, source_url: Option<str>) needs { Transport, std.sys.Fs } fails { Error } {
+priv fn send_row(api: Api, dir: str, entry: books.library.Entry, source_url: Option<str>) needs { Transport, std.sys.Fs } fails { Error } {
     let src_url: Option<str> = match source_url {
         .Some(u) => Option.Some(u.clone())
         .None => {
-            let loaded = try load_book(dir, entry.id)
+            let loaded = try books.library.load(dir, entry.id)
             match loaded {
                 .Ok(b) => match b.source {
                     .Some(s) => Option.Some(s.url)
@@ -704,11 +704,11 @@ priv fn send_row(api: Api, dir: str, entry: Entry, source_url: Option<str>) need
 }
 
 /// Stores a book another device added: its parsed file, checked to be one, and its cover.
-priv fn download_book(api: Api, dir: str, row: ServerBookRow, mut problems: Vec<str>) -> Entry needs { Transport, std.sys.Fs, std.sys.Clock } fails { Error } {
-    let id = BookId { value: row.id.clone() }
+priv fn download_book(api: Api, dir: str, row: ServerBookRow, mut problems: Vec<str>) -> books.library.Entry needs { Transport, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let id = books.book.BookId { value: row.id.clone() }
     let bytes = api.send(Method.Get, "/v1/books/${row.id}/file", Body.None)?
     let book = try {
-        Book.from_json_bytes(bytes.view_of())?
+        books.book.Book.from_json_bytes(bytes.view_of())?
     } catch {
         std.json.Bad { at, expected, found } => {
             let b = std.json.Bad { at, expected, found }
@@ -718,14 +718,14 @@ priv fn download_book(api: Api, dir: str, row: ServerBookRow, mut problems: Vec<
     if book.id != id {
         fail Error.Local { message: "its file is another book" }
     }
-    let folder = std.path.join(dir, image_dir(id))
+    let folder = std.path.join(dir, books.import.image_dir(id))
     for name in book_images(book) {
         let img_res: Result<Vec<u8>, Error> = try api.send(Method.Get, "/v1/books/${row.id}/images/$name", Body.None)
         match img_res {
             .Ok(image) => {
                 try {
                     std.sys.Fs.make_dir_all(folder)?
-                    write_atomic(std.path.join(folder, name), image.view_of())?
+                    books.library.write_atomic(std.path.join(folder, name), image.view_of())?
                 } catch {
                     std.sys.IoError { kind, path } => fail Error.Local { message: io_err_msg(std.sys.IoError { kind, path }) }
                 }
@@ -736,7 +736,7 @@ priv fn download_book(api: Api, dir: str, row: ServerBookRow, mut problems: Vec<
         }
     }
     try {
-        write_atomic(book_path(dir, id), bytes.view_of())?
+        books.library.write_atomic(books.library.book_path(dir, id), bytes.view_of())?
     } catch {
         std.sys.IoError { kind, path } => fail Error.Local { message: io_err_msg(std.sys.IoError { kind, path }) }
     }
@@ -745,7 +745,7 @@ priv fn download_book(api: Api, dir: str, row: ServerBookRow, mut problems: Vec<
             let image = api.send(Method.Get, "/v1/covers/$name", Body.None)?
             let saved = try {
                 std.sys.Fs.make_dir_all(std.path.join(dir, "covers"))?
-                write_atomic(std.path.join(std.path.join(dir, "covers"), name), image.view_of())?
+                books.library.write_atomic(std.path.join(std.path.join(dir, "covers"), name), image.view_of())?
                 true
             } catch {
                 std.sys.IoError { .. } => false
@@ -754,19 +754,19 @@ priv fn download_book(api: Api, dir: str, row: ServerBookRow, mut problems: Vec<
         }
         _ => .None
     }
-    let meta = Prepared.of(book)
-    if book.format == Format.Article {
+    let meta = books.library.Prepared.of(book)
+    if book.format == books.book.Format.Article {
         let art_res: Result<(), Error> = try artwork_download(api, dir, mut meta)
         if art_res is .Err(e) {
             problems.push("Couldn't get artwork for ${row.title}: ${e.display()}")
         }
     }
-    Entry {
+    books.library.Entry {
         id,
         title: row.title.clone(),
         author: row.author.clone(),
         format: row.format,
-        position: Position { chapter: row.chapter, fraction: row.fraction },
+        position: books.book.Position { chapter: row.chapter, fraction: row.fraction },
         added: row.added,
         chapters: row.chapters,
         cover,
@@ -788,8 +788,8 @@ priv fn is_ascii_alnum(b: u8) -> bool {
 }
 
 /// The file names of the pictures a book's chapters show, as `images/<id>/<n>.<ext>` links name them.
-pub fn book_images(book: Book) -> Vec<str> {
-    let prefix = "${image_dir(book.id)}/"
+pub fn book_images(book: books.book.Book) -> Vec<str> {
+    let prefix = "${books.import.image_dir(book.id)}/"
     let names: Vec<str> = []
     for c in book.chapters {
         let pos: u64 = 0

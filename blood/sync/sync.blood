@@ -57,12 +57,13 @@ pub fn run(
     mut sign_in: SignIn,
     state: DocState,
     data_dir: str,
-) -> Synced needs { Transport, Sha256, DocumentFolder, BookParser, std.sys.Fs, std.sys.Clock } fails { Error } {
+) -> Synced needs { Transport, host.Hash, std.sys.Random, books.import.PdfParser, books.import.ArticleParser, books.import.ImageFetcher, std.sys.Fs, std.sys.Clock } fails { Error } {
     let tok = sign_in.token()?
     let api = Api.new(sign_in.server, tok)
+    let folder = core.documents.Documents.new(data_dir)
     let locals: Vec<LocalDoc> = []
-    for d in DocumentFolder.list(data_dir) {
-        let read_res = try DocumentFolder.read(data_dir, d.id)
+    for d in folder.list() {
+        let read_res = try folder.read(d.id)
         if read_res is .Ok(text) {
             let saved_at: u64 = if d.changed.ns > 0 { (d.changed.ns / 1_000_000).to_u64() } else { 0 }
             locals.push(LocalDoc { id: d.id.clone(), text: text.clone(), saved_at })
@@ -70,7 +71,7 @@ pub fn run(
     }
     let documents = documents_sync(api, state, locals.view_of(), { taken =>
         let n = now_millis()
-        while taken.contains("$n") || DocumentFolder.exists(data_dir, "$n") {
+        while taken.contains("$n") || doc_exists(folder, "$n") {
             n += 1
         }
         "$n"
@@ -262,14 +263,14 @@ pub fn unfollow_feed(mut sign_in: SignIn, id: str) needs { Transport } fails { E
 
 /// A name for this install, as the server records which device saved a document: the kind of
 /// device and a few random letters.
-pub fn new_device(kind: str) -> str needs { Random } fails { Error } {
+pub fn new_device(kind: str) -> str needs { host.Random } fails { Error } {
     let tok = random_token()?
     "$kind-${tok[0..8]}"
 }
 
 /// `sync.json`: what this device last agreed with the server on. Missing or unreadable, it starts
 /// again, which costs nothing but a comparison of every document with the server's.
-pub fn load_state(data_dir: str, kind: str) -> DocState needs { std.sys.Fs, Random } {
+pub fn load_state(data_dir: str, kind: str) -> DocState needs { std.sys.Fs, host.Random } {
     let read_res = try std.sys.Fs.read(std.path.join(data_dir, "sync.json"))
     let state = match read_res {
         .Ok(bytes) => DocState.from_json_bytes(bytes.view_of()) ?? DocState {}
@@ -284,5 +285,10 @@ pub fn load_state(data_dir: str, kind: str) -> DocState needs { std.sys.Fs, Rand
 pub fn save_state(data_dir: str, state: DocState) needs { std.sys.Fs } fails { std.sys.IoError } {
     let json = state.to_pretty_json()
     let bytes = std.bytes.of_str(json)
-    write_atomic(std.path.join(data_dir, "sync.json"), bytes.view_of())?
+    write_atomic_mkdir(std.path.join(data_dir, "sync.json"), bytes.view_of())?
+}
+
+priv fn doc_exists(folder: core.documents.Documents, id: str) -> bool needs { std.sys.Fs } {
+    let p = folder.path(id) ?? return false
+    std.sys.Fs.exists(p) ?? false
 }

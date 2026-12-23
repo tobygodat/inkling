@@ -13,9 +13,9 @@ namespace sync
 // Test helpers & mock layers
 // ---------------------------------------------------------------------------
 
-/// Minimal test `BookParser` that parses simple HTML articles (title, og:site_name,
-/// author, description, og:image, icon, paragraphs) and EPUB/PDF placeholders into
-/// the exact `Library` on-disk layout so library & incoming sync tests run end-to-end.
+/// Minimal test `ArticleParser` and `PdfParser` implementing `books.import`'s services
+/// so `books.library.prepare` and `books.library.prepare_article` run end-to-end on Linux
+/// without linking Apple frameworks (`pdftext`).
 priv fn extract_tag(html: str, open: str, close: str) -> Option<str> {
     let s_res = try html.find(open)
     let s = match s_res {
@@ -76,120 +76,91 @@ priv fn resolve_test_url(base: str, rel: str) -> str {
     rel.clone()
 }
 
-priv fn canonical_test_url(url: str) -> str {
-    let t = url.trim()
-    let hash = t.find("#") ?? t.len()
-    t[0..hash].clone()
-}
-
-priv fn test_prepare_article(dir: str, url: str, html: str) -> Prepared needs { Sha256, ImageFetcher, std.sys.Fs } fails { ImportFailed } {
-    let canon = canonical_test_url(url)
-    let id = book_id(std.bytes.of_str(canon).view_of())
-    let existing = try load_book(dir, id)
-    let book = match existing {
-        .Ok(b) => b
-        .Err(_) => {
-            let title = extract_tag(html, "<title>", "</title>") ?? ""
-            let site = extract_meta(html, "og:site_name")
-            let author = extract_meta(html, "author")
-            let excerpt = extract_meta(html, "description")
-            let body_text = extract_tag(html, "<article>", "</article>") ?? html.clone()
-            let ch = Chapter { title: .None, text: "# $title\n\n$body_text\n" }
-            let b = Book {
-                id: id.clone(),
-                title,
-                author,
-                format: Format.Article,
-                parser: BOOK_PARSER,
-                chapters: [ch],
-                source: .Some(Source { url: canon, site, published: .None, excerpt }),
-            }
-            let st = try store_book(dir, b)
-            if st is .Err(e) { fail ImportFailed { message: io_err_msg(e) } }
-            b
-        }
-    }
-    let prepared = Prepared.of(book)
-    if prepared.picture is .None {
-        prepared.picture = stored_image(dir, id, Artwork.Lead)
-        if prepared.picture is .None {
-            if extract_meta(html, "og:image") is .Some(img_rel) {
-                let img_url = resolve_test_url(url, img_rel)
-                if ImageFetcher.fetch(img_url) is .Some(bytes) {
-                    prepared.picture = try {
-                        store_artwork(dir, id, Artwork.Lead, bytes.view_of())?
-                    } catch {
-                        e => fail ImportFailed { message: io_err_msg(e) }
-                    }
-                }
-            }
-        }
-    }
-    if prepared.icon is .None {
-        prepared.icon = stored_image(dir, id, Artwork.Icon)
-        if prepared.icon is .None {
-            if extract_icon_href(html) is .Some(icon_rel) {
-                let icon_url = resolve_test_url(url, icon_rel)
-                if ImageFetcher.fetch(icon_url) is .Some(bytes) {
-                    prepared.icon = try {
-                        store_artwork(dir, id, Artwork.Icon, bytes.view_of())?
-                    } catch {
-                        e => fail ImportFailed { message: io_err_msg(e) }
-                    }
-                }
-            }
-        }
-    }
-    prepared
-}
-
-priv layer TestBookParser: BookParser needs { Sha256, ImageFetcher, std.sys.Fs } {
-    fn prepare(dir: str, path: str) -> Prepared fails { ImportFailed } {
-        let bytes = try {
-            std.sys.Fs.read(path)?
-        } catch {
-            e => fail ImportFailed { message: io_err_msg(e) }
-        }
-        let id = book_id(bytes.view_of())
-        let fmt = if path.ends_with(".pdf") { Format.Pdf } else { Format.Epub }
-        let b = Book {
-            id: id.clone(),
-            title: "Uploaded Book",
+priv layer TestPdfParser: books.import.PdfParser {
+    fn parse(bytes: [u8]) -> books.import.PdfParsed fails { books.import.PdfError } {
+        books.import.PdfParsed {
+            title: .Some("Uploaded Book"),
             author: .None,
-            format: fmt,
-            parser: BOOK_PARSER,
-            chapters: [Chapter { title: .None, text: utf8_lossy(bytes.view_of()) }],
-            source: .None,
+            chapters: [books.book.Chapter { title: .None, text: utf8_lossy(bytes) }],
         }
-        let st = try store_book(dir, b)
-        if st is .Err(e) { fail ImportFailed { message: io_err_msg(e) } }
-        Prepared.of(b)
-    }
-
-    fn prepare_article(dir: str, url: str, html: str) -> Prepared fails { ImportFailed } {
-        test_prepare_article(dir, url, html)?
     }
 }
 
-priv layer NoImagesFetcher: ImageFetcher {
-    fn fetch(_url: str) -> Option<Vec<u8>> { .None }
+priv layer TestArticleParser: books.import.ArticleParser needs { host.Hash, books.import.ImageFetcher } {
+    fn parse(url: str, html: str, fetch_images: bool) -> books.import.Parsed fails { books.import.ImportError } {
+        let canon = books.import.canonical_url(url)
+        let id = books.import.article_id(canon)
+        let dir = books.import.image_dir(id)
+        let title = extract_tag(html, "<title>", "</title>") ?? ""
+        let site = extract_meta(html, "og:site_name")
+        let author = extract_meta(html, "author")
+        let excerpt = extract_meta(html, "description")
+        let body_text = extract_tag(html, "<article>", "</article>") ?? html.clone()
+        let ch = books.book.Chapter { title: .None, text: "# $title\n\n$body_text\n" }
+        let book = books.book.Book {
+            id: id.clone(),
+            title,
+            author,
+            format: books.book.Format.Article,
+            parser: books.book.PARSER,
+            chapters: [ch],
+            source: .Some(books.book.Source { url: canon, site, published: .None, excerpt }),
+        }
+        let images: Vec<books.epub.ImageData> = []
+        let lead: Option<str> = .None
+        let icon: Option<str> = .None
+        if fetch_images {
+            let head = books.import.HeadImages {
+                leads: match extract_meta(html, "og:image") {
+                    .Some(r) => [resolve_test_url(url, r)]
+                    .None => []
+                },
+                icons: match extract_icon_href(html) {
+                    .Some(r) => [resolve_test_url(url, r)]
+                    .None => []
+                },
+            }
+            if head.fetch(books.import.Artwork.Lead) is .Some((name, bytes)) {
+                lead = .Some("$dir/$name")
+                images.push(books.epub.ImageData { name, bytes })
+            }
+            if head.fetch(books.import.Artwork.Icon) is .Some((name, bytes)) {
+                icon = .Some("$dir/$name")
+                images.push(books.epub.ImageData { name, bytes })
+            }
+        }
+        books.import.Parsed { book, images, lead, icon }
+    }
+
+    fn head_images(html: str, base_url: str) -> books.import.HeadImages {
+        books.import.HeadImages {
+            leads: match extract_meta(html, "og:image") {
+                .Some(r) => [resolve_test_url(base_url, r)]
+                .None => []
+            },
+            icons: match extract_icon_href(html) {
+                .Some(r) => [resolve_test_url(base_url, r)]
+                .None => []
+            },
+        }
+    }
 }
 
-priv fn make_test_book(title: str) -> Book needs { Sha256 } {
-    let id = book_id(std.bytes.of_str(title).view_of())
+priv fn make_test_book(title: str) -> books.book.Book needs { host.Hash } {
+    let id = books.import.book_id(std.bytes.of_str(title).view_of())
     let text = "$title, page one.\n\n![The pond](images/${id.value}/1.png \"In winter\")\n"
-    Book {
+    books.book.Book {
         id,
         title: title.clone(),
         author: .None,
-        format: Format.Epub,
-        parser: BOOK_PARSER,
-        chapters: [Chapter { title: .None, text }],
+        format: books.book.Format.Epub,
+        parser: books.book.PARSER,
+        chapters: [books.book.Chapter { title: .None, text }],
         source: .None,
     }
 }
 
-priv fn fake_signed_api() -> Api needs { Transport, Sha256, Random } fails { Error } {
+priv fn fake_signed_api() -> Api needs { Transport, host.Hash, host.Random } fails { Error } {
     let begun = begin_sign_in(FAKE_SERVER, "inkling://callback", "test")?
     let .Some(back) = fake_way_back(begun.url) else {
         fail Error.Local { message: "no fake_way_back" }
@@ -222,7 +193,7 @@ priv fn walk_all_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
 // ---------------------------------------------------------------------------
 
 test "PKCE S256 challenge matches RFC 7636" {
-    provide { PureSha256 } {
+    provide { host.PureHash } {
         assert pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
     }
 }
@@ -240,7 +211,7 @@ test "signing in asks for the devices scope and checks the state" {
     defer fake.close()
     let rng = std.sync.Shared.new_mutex(42u64)
     defer std.sync.Shared.release_mutex(move rng)
-    provide { std.sys.Host, PureSha256, TestRandom(rng), FakeTransport(fake) } {
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), FakeTransport(fake) } {
         let begun = begin_sign_in(FAKE_SERVER, "inkling://callback", "Inkling for iPhone")?
         let asked = parse_params(begun.url)
         assert begun.url.starts_with("$FAKE_SERVER/authorize?")
@@ -271,7 +242,7 @@ test "signing in asks for the devices scope and checks the state" {
 test "failing random source produces graceful local error" {
     let fake = Fake.memory()
     defer fake.close()
-    provide { std.sys.Host, PureSha256, FailingRandom, FakeTransport(fake) } {
+    provide { std.sys.Host, host.PureHash, FailingRandom, FakeTransport(fake) } {
         let res = try begin_sign_in(FAKE_SERVER, "inkling://callback", "test")
         assert res is .Err(Error.Local { .. })
     }
@@ -334,7 +305,7 @@ priv layer FailAtStep(
     f: Fake,
     target: std.sync.Shared<std.sync.Mutex<u64>>,
     counter: std.sync.Shared<std.sync.Mutex<u64>>,
-): Transport needs { Sha256, std.sys.Fs, std.sys.Clock } {
+): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
     fn send(method: Method, url: str, headers: [host.Header], _bt: Option<str>, body: [u8]) -> Response fails { Error } {
         let t = std.sync.Shared.with_mutex(target) { v => v }
         let n = std.sync.Shared.with_mutex(counter) { mut v => v += 1; v }
@@ -345,7 +316,7 @@ priv layer FailAtStep(
     }
 }
 
-priv layer Spurious409(f: Fake, armed: std.sync.Shared<std.sync.Mutex<bool>>): Transport needs { Sha256, std.sys.Fs, std.sys.Clock } {
+priv layer Spurious409(f: Fake, armed: std.sync.Shared<std.sync.Mutex<bool>>): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
     fn send(method: Method, url: str, headers: [host.Header], _bt: Option<str>, body: [u8]) -> Response fails { Error } {
         if method == Method.Put && url.contains("/v1/documents/") {
             let fire = std.sync.Shared.with_mutex(armed) { mut b => let was = b; b = false; was }
@@ -358,7 +329,7 @@ priv layer Spurious409(f: Fake, armed: std.sync.Shared<std.sync.Mutex<bool>>): T
     }
 }
 
-priv layer ArtImageFetcher: ImageFetcher {
+priv layer ArtImageFetcher: books.import.ImageFetcher {
     fn fetch(url: str) -> Option<Vec<u8>> {
         if url.ends_with("jpg") {
             .Some([0xFFu8, 0xD8u8, 0xFFu8, 'i', 'm', 'a', 'g', 'e'])
@@ -368,7 +339,7 @@ priv layer ArtImageFetcher: ImageFetcher {
     }
 }
 
-priv layer DropSecondBatch(f: Fake, sz: std.sync.Shared<std.sync.Mutex<Vec<u64>>>): Transport needs { Sha256, std.sys.Fs, std.sys.Clock } {
+priv layer DropSecondBatch(f: Fake, sz: std.sync.Shared<std.sync.Mutex<Vec<u64>>>): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
     fn send(method: Method, url: str, headers: [host.Header], _bt: Option<str>, body: [u8]) -> Response fails { Error } {
         if method == Method.Post && url.ends_with("/highlights") {
             let batch = parse_fake_highlight_batch(body)
@@ -382,7 +353,7 @@ priv layer DropSecondBatch(f: Fake, sz: std.sync.Shared<std.sync.Mutex<Vec<u64>>
     }
 }
 
-priv layer DropSecondIncoming(f: Fake, sid: str, d: std.sync.Shared<std.sync.Mutex<bool>>): Transport needs { Sha256, std.sys.Fs, std.sys.Clock } {
+priv layer DropSecondIncoming(f: Fake, sid: str, d: std.sync.Shared<std.sync.Mutex<bool>>): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
     fn send(method: Method, url: str, headers: [host.Header], _bt: Option<str>, body: [u8]) -> Response fails { Error } {
         if method == Method.Get && url.contains("/v1/incoming/$sid/file") {
             let should_drop = std.sync.Shared.with_mutex(d) { mut v => let was = !v; v = true; was }
@@ -392,7 +363,7 @@ priv layer DropSecondIncoming(f: Fake, sid: str, d: std.sync.Shared<std.sync.Mut
     }
 }
 
-priv layer DropReadwiseOnce(f: Fake, d: std.sync.Shared<std.sync.Mutex<bool>>): Transport needs { Sha256, std.sys.Fs, std.sys.Clock } {
+priv layer DropReadwiseOnce(f: Fake, d: std.sync.Shared<std.sync.Mutex<bool>>): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
     fn send(method: Method, url: str, headers: [host.Header], _bt: Option<str>, body: [u8]) -> Response fails { Error } {
         if method == Method.Get && url.ends_with("/v1/readwise") {
             let fire = std.sync.Shared.with_mutex(d) { mut v => let was = !v; v = true; was }
@@ -408,7 +379,7 @@ test "refresh token rotation, invalid_grant sign-out, and save_rotated guard" {
     let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
     defer std.sync.Shared.release_mutex(move keys)
 
-    provide { std.sys.Host, PureSha256, MemoryKeys(keys), RotatingServer(calls) } {
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), RotatingServer(calls) } {
         let s = SignIn { server: "https://s.invalid", client_id: "cid-1", refresh_token: "rt-old-secret" }
         s.save()?
         let tok = s.token()?
@@ -474,7 +445,7 @@ test "signed out, nothing leaves the device" {
     let rng = std.sync.Shared.new_mutex(123u64)
     defer std.sync.Shared.release_mutex(move rng)
 
-    provide { std.sys.Host, PureSha256, TestRandom(rng), MemoryKeys(keys), CountingTransport(sent_count), FsDocumentFolder, NoImagesFetcher, TestBookParser } {
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), core.store.MemoryKeys(keys), CountingTransport(sent_count), books.import.NoImages, TestPdfParser, TestArticleParser } {
         let tmp = std.r#test.TempDir.with_prefix("sync-signedout")?
         defer { let _ = try tmp.close() }
         let client = SyncClient.open_fake(tmp.path(), "mac")
@@ -586,7 +557,7 @@ priv fn sorted_values(m: Map<str, str>) -> Vec<str> {
     vs
 }
 
-priv fn run_mem_doc_sync(api: Api, dev: MemDevice) -> DocOutcome needs { Transport, Sha256, std.sys.Clock } fails { Error } {
+priv fn run_mem_doc_sync(api: Api, dev: MemDevice) -> DocOutcome needs { Transport, host.Hash, std.sys.Clock } fails { Error } {
     let locals: Vec<LocalDoc> = []
     for id in sorted_keys(dev.disk) {
         if dev.disk.lookup(id) is .Some(text) {
@@ -604,7 +575,7 @@ priv fn run_mem_doc_sync(api: Api, dev: MemDevice) -> DocOutcome needs { Transpo
     })?
 }
 
-priv fn apply_mem_doc(move outcome: DocOutcome, mut dev: MemDevice, fail_writes: bool) needs { Sha256 } {
+priv fn apply_mem_doc(move outcome: DocOutcome, mut dev: MemDevice, fail_writes: bool) needs { host.Hash } {
     let disk_shared = std.sync.Shared.new_mutex(dev.disk.clone())
     provide { MemDisk(disk_shared, fail_writes) } {
         let _ = documents_apply(move outcome, mut dev.state)
@@ -627,7 +598,7 @@ priv fn run_doc_sequence(ops: [DocOp]) needs { std.sys.Fs, std.sys.Clock } fails
     defer fake.close()
     let rng = std.sync.Shared.new_mutex(77u64)
     defer std.sync.Shared.release_mutex(move rng)
-    provide { PureSha256, TestRandom(rng), FakeTransport(fake) } {
+    provide { host.PureHash, TestRandom(rng), FakeTransport(fake) } {
         let api = fake_signed_api()?
         let dev0 = MemDevice { disk: Map.new(), state: DocState { device: "mac", documents: Map.new() } }
         let dev1 = MemDevice { disk: Map.new(), state: DocState { device: "phone", documents: Map.new() } }
@@ -793,7 +764,7 @@ test "full disk during apply, crash before save_state, and step-by-step interrup
     let req_num = std.sync.Shared.new_mutex(0u64)
     defer std.sync.Shared.release_mutex(move req_num)
 
-    provide { std.sys.Host, PureSha256, TestRandom(rng), FailAtStep(fake, fail_at, req_num) } {
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), FailAtStep(fake, fail_at, req_num) } {
         let api = fake_signed_api()?
         let dev0 = MemDevice { disk: Map.new(), state: DocState { device: "mac", documents: Map.new() } }
         let dev1 = MemDevice { disk: Map.new(), state: DocState { device: "phone", documents: Map.new() } }
@@ -856,7 +827,7 @@ test "duplicate or out-of-order 409 server answers preserve all edits on retry" 
     let inject_409 = std.sync.Shared.new_mutex(true)
     defer std.sync.Shared.release_mutex(move inject_409)
 
-    provide { std.sys.Host, PureSha256, TestRandom(rng), Spurious409(fake, inject_409) } {
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), Spurious409(fake, inject_409) } {
         let api = fake_signed_api()?
         let dev = MemDevice { disk: Map.new(), state: DocState { device: "mac", documents: Map.new() } }
         dev.disk.insert("doc1", "Saved once")
@@ -884,19 +855,19 @@ test "article artwork survives sync and legacy resave without replacing text" {
     let pic_bytes: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 'i', 'm', 'a', 'g', 'e']
     let icon_bytes: Vec<u8> = [0x89u8, 'P', 'N', 'G', 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 'i', 'c', 'o', 'n']
 
-    provide { std.sys.Host, PureSha256, TestRandom(rng), FakeTransport(fake), ArtImageFetcher, TestBookParser } {
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), FakeTransport(fake), ArtImageFetcher, TestPdfParser, TestArticleParser } {
         let api = fake_signed_api()?
         let mac = std.r#test.TempDir.with_prefix("sync-art-mac")?
         defer { let _ = try mac.close() }
         let phone = std.r#test.TempDir.with_prefix("sync-art-phone")?
         defer { let _ = try phone.close() }
-        let source = Library.open(mac.path())?
-        let reader = Library.open(phone.path())?
+        let source = books.library.Library.open(mac.path())?
+        let reader = books.library.Library.open(phone.path())?
         let url = "https://shore.example/waves"
         let words = repeat_str("Waves rolled back out to sea. ", 40)
         let html = "<html><head><title>The waves</title><meta property=\"og:image\" content=\"/lead.jpg\"><link rel=\"icon\" href=\"/shore.png\"></head><body><article><p>$words</p></article></body></html>"
 
-        let saved = test_prepare_article(mac.path(), url, html)?
+        let saved = books.library.prepare_article(mac.path(), url, html)?
         let _ = source.add(saved)?
         let original = source.load(saved.id)?
         assert library_sync(api, mac.path())? == LibraryOutcome {}
@@ -924,7 +895,7 @@ test "article artwork survives sync and legacy resave without replacing text" {
         // Legacy device that only inserted the book gets artwork repaired cleanly.
         let restored = std.r#test.TempDir.with_prefix("sync-art-restored")?
         defer { let _ = try restored.close() }
-        let old_phone = Library.open(restored.path())?
+        let old_phone = books.library.Library.open(restored.path())?
         let _ = old_phone.insert(original)?
         let repair = library_sync(api, restored.path())?
         assert repair.imported.is_empty()
@@ -942,7 +913,7 @@ test "a book crosses once and the place read last wins both ways" {
     let rng = std.sync.Shared.new_mutex(22u64)
     defer std.sync.Shared.release_mutex(move rng)
 
-    provide { std.sys.Host, PureSha256, TestRandom(rng), FakeTransport(fake), NoImagesFetcher, TestBookParser } {
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), FakeTransport(fake), books.import.NoImages, TestPdfParser, TestArticleParser } {
         let api = fake_signed_api()?
         let mac = std.r#test.TempDir.with_prefix("sync-pos-mac")?
         defer { let _ = try mac.close() }
@@ -950,31 +921,31 @@ test "a book crosses once and the place read last wins both ways" {
         defer { let _ = try phone.close() }
         let walden = make_test_book("Walden")
 
-        let library = Library.open(mac.path())?
+        let library = books.library.Library.open(mac.path())?
         let _ = library.insert(walden)?
-        let pictures = std.path.join(mac.path(), image_dir(walden.id))
+        let pictures = std.path.join(mac.path(), books.import.image_dir(walden.id))
         std.sys.Fs.make_dir_all(pictures)?
-        write_atomic(std.path.join(pictures, "1.png"), b"png")?
-        library.set_position(walden.id, Position { chapter: 0, fraction: 0.25f32 })?
+        books.library.write_atomic(std.path.join(pictures, "1.png"), b"png")?
+        library.set_position(walden.id, books.book.Position { chapter: 0, fraction: 0.25f32 })?
         assert library_sync(api, mac.path())? == LibraryOutcome {}
 
         let came = library_sync(api, phone.path())?
         assert came.books.len() == 1
-        assert came.books[0].position == Position { chapter: 0, fraction: 0.25f32 }
-        let on_phone = Library.open(phone.path())?
+        assert came.books[0].position == books.book.Position { chapter: 0, fraction: 0.25f32 }
+        let on_phone = books.library.Library.open(phone.path())?
         on_phone.record(came.books[0].clone())?
         assert on_phone.load(walden.id)? == walden
-        assert std.sys.Fs.read(std.path.join(std.path.join(phone.path(), image_dir(walden.id)), "1.png"))? == b"png"
+        assert std.sys.Fs.read(std.path.join(std.path.join(phone.path(), books.import.image_dir(walden.id)), "1.png"))? == b"png"
 
         let .Some(mac_entry) = library.entry(walden.id) else { assert false; return }
         let later = mac_entry.position_at + 10
-        assert on_phone.take_position(walden.id, Position { chapter: 0, fraction: 0.75f32 }, later)?
+        assert on_phone.take_position(walden.id, books.book.Position { chapter: 0, fraction: 0.75f32 }, later)?
         assert library_sync(api, phone.path())? == LibraryOutcome {}
 
         let back = library_sync(api, mac.path())?
-        assert back.positions == [(walden.id.clone(), Position { chapter: 0, fraction: 0.75f32 }, later)]
-        assert library.take_position(walden.id, Position { chapter: 0, fraction: 0.75f32 }, later)?
-        assert !library.take_position(walden.id, Position { chapter: 0, fraction: 0.1f32 }, later)?
+        assert back.positions == [(walden.id.clone(), books.book.Position { chapter: 0, fraction: 0.75f32 }, later)]
+        assert library.take_position(walden.id, books.book.Position { chapter: 0, fraction: 0.75f32 }, later)?
+        assert !library.take_position(walden.id, books.book.Position { chapter: 0, fraction: 0.1f32 }, later)?
         assert library_sync(api, mac.path())? == LibraryOutcome {}
     }
 }
@@ -985,7 +956,7 @@ test "incoming saves, feeds, newsletters and highlights sync across devices" {
     let rng = std.sync.Shared.new_mutex(33u64)
     defer std.sync.Shared.release_mutex(move rng)
 
-    provide { std.sys.Host, PureSha256, TestRandom(rng), FakeTransport(fake), NoImagesFetcher, TestBookParser } {
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), FakeTransport(fake), books.import.NoImages, TestPdfParser, TestArticleParser } {
         let api = fake_signed_api()?
         let mac = std.r#test.TempDir.with_prefix("sync-inc-mac")?
         defer { let _ = try mac.close() }
@@ -999,27 +970,27 @@ test "incoming saves, feeds, newsletters and highlights sync across devices" {
         let _ = fake.stage_incoming("save", "queue", "https://shore.example/tide", .Some("Notes on the tide"), std.bytes.of_str(article_html).view_of())
         let _ = fake.stage_incoming("newsletter", "inbox", "https://tobygodat.com/newsletters/abc", .Some("Sunday Dispatch"), std.bytes.of_str(newsletter_html).view_of())
 
-        let mac_lib = Library.open(mac.path())?
+        let mac_lib = books.library.Library.open(mac.path())?
         let first = library_sync(api, mac.path())?
         assert first.imported.len() == 2
         for p in first.imported { let _ = mac_lib.add(p)? }
 
-        let saved_opt: Option<Entry> = .None
-        let letter_opt: Option<Entry> = .None
+        let saved_opt: Option<books.library.Entry> = .None
+        let letter_opt: Option<books.library.Entry> = .None
         for e in mac_lib.entries() {
             if e.title == "Notes on the tide" { saved_opt = .Some(e.clone()) }
             if e.title == "Sunday Dispatch" { letter_opt = .Some(e.clone()) }
         }
         let .Some(saved) = saved_opt else { assert false; return }
         let .Some(letter) = letter_opt else { assert false; return }
-        assert saved.format == Format.Article && !saved.inbox && !saved.newsletter && saved.site == .Some("The Shore")
-        assert letter.format == Format.Article && letter.inbox && letter.newsletter && letter.site == .Some("Weekly Letters")
+        assert saved.format == books.book.Format.Article && !saved.inbox && !saved.newsletter && saved.site == .Some("The Shore")
+        assert letter.format == books.book.Format.Article && letter.inbox && letter.newsletter && letter.site == .Some("Weekly Letters")
 
-        let h_mac = Highlight { chapter: 0, start: 2, end: 19, words: "Notes on the tide", made: 1_700_000_000_000 }
+        let h_mac = books.highlights.Highlight { chapter: 0, start: 2, end: 19, words: "Notes on the tide", made: 1_700_000_000_000 }
         mac_lib.set_highlights(saved.id, [h_mac.clone()])?
         assert library_sync(api, mac.path())? == LibraryOutcome {}
 
-        let phone_lib = Library.open(phone.path())?
+        let phone_lib = books.library.Library.open(phone.path())?
         let on_phone = library_sync(api, phone.path())?
         assert on_phone.imported.is_empty()
         assert on_phone.books.len() == 2
@@ -1032,7 +1003,7 @@ test "incoming saves, feeds, newsletters and highlights sync across devices" {
         assert pl.inbox && pl.newsletter
         assert phone_lib.highlights(saved.id) == [h_mac.clone()]
 
-        let h_phone = Highlight { chapter: 0, start: 25, end: 45, words: "The tide came in", made: 1_700_000_005_000 }
+        let h_phone = books.highlights.Highlight { chapter: 0, start: 25, end: 45, words: "The tide came in", made: 1_700_000_005_000 }
         phone_lib.set_highlights(saved.id, [h_mac.clone(), h_phone.clone()])?
         assert library_sync(api, phone.path())? == LibraryOutcome {}
         let back = library_sync(api, mac.path())?
@@ -1048,7 +1019,7 @@ test "retry sends only the missing highlight batch then imports waiting article"
     let sizes = std.sync.Shared.new_mutex(Vec.new<u64>())
     defer std.sync.Shared.release_mutex(move sizes)
 
-    provide { std.sys.Host, PureSha256, TestRandom(rng), DropSecondBatch(fake, sizes), NoImagesFetcher, TestBookParser } {
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), DropSecondBatch(fake, sizes), books.import.NoImages, TestPdfParser, TestArticleParser } {
         let api = fake_signed_api()?
         let words = repeat_str("The tide came in slowly over the flats, and the birds lifted as it reached them. ", 8)
         let html = "<html><head><title>Tide</title></head><body><article><h1>Tide</h1><p>$words</p></article></body></html>"
@@ -1059,13 +1030,13 @@ test "retry sends only the missing highlight batch then imports waiting article"
         let phone = std.r#test.TempDir.with_prefix("sync-hl-phone")?
         defer { let _ = try phone.close() }
 
-        let library = Library.open(mac.path())?
+        let library = books.library.Library.open(mac.path())?
         let tides = make_test_book("Tides")
         tides.chapters[0].text = repeat_str("Sea ", 501)
         let _ = library.insert(tides)?
-        let all: Vec<Highlight> = []
+        let all: Vec<books.highlights.Highlight> = []
         for i in 0u64..501u64 {
-            all.push(Highlight { chapter: 0, start: 4 * i, end: 4 * i + 3, words: "Sea", made: i + 1 })
+            all.push(books.highlights.Highlight { chapter: 0, start: 4 * i, end: 4 * i + 3, words: "Sea", made: i + 1 })
         }
         library.set_highlights(tides.id, all.view_of())?
 
@@ -1095,16 +1066,16 @@ test "network failure after settling an incoming item never loses it" {
     let html2 = "<!doctype html><html><head><title>Second</title></head><body><article><h1>Second</h1><p>$words</p></article></body></html>"
 
     let second_id = ""
-    provide { std.sys.Host, PureSha256 } {
+    provide { std.sys.Host, host.PureHash } {
         let _ = fake.stage_incoming("save", "queue", "https://shore.example/one", .Some("First"), std.bytes.of_str(html1).view_of())
         second_id = fake.stage_incoming("save", "queue", "https://shore.example/two", .Some("Second"), std.bytes.of_str(html2).view_of())
     }
 
-    provide { std.sys.Host, PureSha256, TestRandom(rng), DropSecondIncoming(fake, second_id, dropped), NoImagesFetcher, TestBookParser } {
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), DropSecondIncoming(fake, second_id, dropped), books.import.NoImages, TestPdfParser, TestArticleParser } {
         let api = fake_signed_api()?
         let dir = std.r#test.TempDir.with_prefix("sync-drop-inc")?
         defer { let _ = try dir.close() }
-        let library = Library.open(dir.path())?
+        let library = books.library.Library.open(dir.path())?
 
         let partial = library_sync(api, dir.path())?
         assert partial.imported.len() == 1
@@ -1132,7 +1103,7 @@ test "readwise status offline in run never loses an incoming article" {
     let dropped = std.sync.Shared.new_mutex(false)
     defer std.sync.Shared.release_mutex(move dropped)
 
-    provide { std.sys.Host, PureSha256, TestRandom(rng), DropReadwiseOnce(fake, dropped), FsDocumentFolder, NoImagesFetcher, TestBookParser } {
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), DropReadwiseOnce(fake, dropped), books.import.NoImages, TestPdfParser, TestArticleParser } {
         let words = repeat_str("The tide came in slowly over the flats, and the birds lifted as it reached them. ", 8)
         let html = "<!doctype html><html><head><title>Safe Save</title></head><body><article><h1>Safe Save</h1><p>$words</p></article></body></html>"
         let _ = fake.stage_incoming("save", "queue", "https://shore.example/safe", .Some("Safe Save"), std.bytes.of_str(html).view_of())
@@ -1165,15 +1136,17 @@ test "two devices sync documents, articles, positions, highlights, feeds and rea
     let phone_keys = std.sync.Shared.new_mutex(Map.new<str, str>())
     defer std.sync.Shared.release_mutex(move phone_keys)
 
-    provide { std.sys.Host, PureSha256, TestRandom(rng), FsDocumentFolder, NoImagesFetcher, TestBookParser } {
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), books.import.NoImages, TestPdfParser, TestArticleParser } {
         let root = std.r#test.TempDir.with_prefix("sync-e2e")?
         defer { let _ = try root.close() }
         let server_file = std.path.join(root.path(), "fake-server.json")
         let mac_dir = std.path.join(root.path(), "mac")
         let phone_dir = std.path.join(root.path(), "phone")
 
-        let mac_lib = Library.open(std.path.join(mac_dir, "library"))?
-        let phone_lib = Library.open(std.path.join(phone_dir, "library"))?
+        let mac_lib = books.library.Library.open(std.path.join(mac_dir, "library"))?
+        let phone_lib = books.library.Library.open(std.path.join(phone_dir, "library"))?
+        let mac_docs = core.documents.Documents.new(mac_dir)
+        let phone_docs = core.documents.Documents.new(phone_dir)
         let mac_sync = SyncClient.open_fake(mac_dir, "mac")
         let phone_sync = SyncClient.open_fake(phone_dir, "phone")
 
@@ -1183,7 +1156,7 @@ test "two devices sync documents, articles, positions, highlights, feeds and rea
         defer fake_phone.close()
 
         // Sign in both devices.
-        provide { MemoryKeys(mac_keys), FakeTransport(fake_mac) } {
+        provide { core.store.MemoryKeys(mac_keys), FakeTransport(fake_mac) } {
             assert !mac_sync.is_signed_in()
             let session = mac_sync.begin_sign_in("inkling://callback", "Inkling Test")?
             defer session.close()
@@ -1193,7 +1166,7 @@ test "two devices sync documents, articles, positions, highlights, feeds and rea
             assert mac_sync.agents_address() == .Some("https://inkling.invalid/mcp")
             assert mac_sync.newsletter_address() == .Some(NEWSLETTER_ADDRESS)
         }
-        provide { MemoryKeys(phone_keys), FakeTransport(fake_phone) } {
+        provide { core.store.MemoryKeys(phone_keys), FakeTransport(fake_phone) } {
             let session = phone_sync.begin_sign_in("inkling://callback", "Inkling Test")?
             defer session.close()
             let .Some(cb) = phone_sync.fake_callback_url(session.url()) else { assert false; return }
@@ -1211,9 +1184,9 @@ test "two devices sync documents, articles, positions, highlights, feeds and rea
         // Mac writes a document and syncs.
         let doc_id = "1700000000001"
         let doc_text = "# Morning Notes\n\nWritten on the Mac and synced across."
-        DocumentFolder.write(mac_dir, doc_id, doc_text)?
+        mac_docs.write(doc_id, doc_text)?
 
-        provide { MemoryKeys(mac_keys), FakeTransport(fake_mac) } {
+        provide { core.store.MemoryKeys(mac_keys), FakeTransport(fake_mac) } {
             let pending = mac_sync.fetch()?
             let report = mac_sync.apply(mut pending, mut mac_lib, .None, [])?
             assert report.imported_count == 2u32
@@ -1223,8 +1196,8 @@ test "two devices sync documents, articles, positions, highlights, feeds and rea
             let again = try mac_sync.apply(mut pending, mut mac_lib, .None, [])
             assert again is .Err(ClientError.Sync { .. })
 
-            let dispatch_opt: Option<Entry> = .None
-            let saved_opt: Option<Entry> = .None
+            let dispatch_opt: Option<books.library.Entry> = .None
+            let saved_opt: Option<books.library.Entry> = .None
             for i in mac_lib.entries() {
                 if i.title == "Dispatch from the Coast" { dispatch_opt = .Some(i.clone()) }
                 if i.title == "Saved Essay" { saved_opt = .Some(i.clone()) }
@@ -1234,24 +1207,24 @@ test "two devices sync documents, articles, positions, highlights, feeds and rea
             assert dispatch.inbox
             assert !saved.inbox
 
-            mac_lib.set_position(saved.id, Position { chapter: 0, fraction: 0.5f32 })?
-            let passage = Highlight { chapter: 0, start: 2, end: 13, words: "Saved Essay", made: 1_700_000_000_000 }
+            mac_lib.set_position(saved.id, books.book.Position { chapter: 0, fraction: 0.5f32 })?
+            let passage = books.highlights.Highlight { chapter: 0, start: 2, end: 13, words: "Saved Essay", made: 1_700_000_000_000 }
             mac_lib.set_highlights(saved.id, [passage])?
             let p2 = mac_sync.fetch()?
             let _ = mac_sync.apply(mut p2, mut mac_lib, .None, [])?
         }
 
         // Phone syncs and receives document, both articles, position, highlight.
-        provide { MemoryKeys(phone_keys), FakeTransport(fake_phone) } {
+        provide { core.store.MemoryKeys(phone_keys), FakeTransport(fake_phone) } {
             let pending = phone_sync.fetch()?
             let phone_report = phone_sync.apply(mut pending, mut phone_lib, .None, [])?
             assert phone_report.touched_docs == [doc_id.clone()]
             assert phone_report.books_added == 2u32
             assert phone_report.highlights_updated == 1u32
-            assert DocumentFolder.read(phone_dir, doc_id)? == doc_text
+            assert phone_docs.read(doc_id)? == doc_text
 
-            let pd_opt: Option<Entry> = .None
-            let ps_opt: Option<Entry> = .None
+            let pd_opt: Option<books.library.Entry> = .None
+            let ps_opt: Option<books.library.Entry> = .None
             for i in phone_lib.entries() {
                 if i.title == "Dispatch from the Coast" { pd_opt = .Some(i.clone()) }
                 if i.title == "Saved Essay" { ps_opt = .Some(i.clone()) }
@@ -1262,12 +1235,12 @@ test "two devices sync documents, articles, positions, highlights, feeds and rea
             assert !ps.inbox
             let diff = if ps.position.fraction >= 0.5f32 { ps.position.fraction - 0.5f32 } else { 0.5f32 - ps.position.fraction }
             assert diff < 0.01f32
-            assert phone_lib.highlights(ps.id) == [Highlight { chapter: 0, start: 2, end: 13, words: "Saved Essay", made: 1_700_000_000_000 }]
+            assert phone_lib.highlights(ps.id) == [books.highlights.Highlight { chapter: 0, start: 2, end: 13, words: "Saved Essay", made: 1_700_000_000_000 }]
         }
 
         // Follow/unfollow feeds and connect/disconnect Readwise; verify token never touches disk.
         let secret_token = "rw-super-secret-token-never-on-disk"
-        provide { MemoryKeys(mac_keys), FakeTransport(fake_mac) } {
+        provide { core.store.MemoryKeys(mac_keys), FakeTransport(fake_mac) } {
             let feed = mac_sync.follow_feed("https://daringfireball.net/feeds/main")?
             assert feed.title == "daringfireball.net"
             assert mac_sync.feeds()?.len() == 1
@@ -1275,7 +1248,7 @@ test "two devices sync documents, articles, positions, highlights, feeds and rea
             assert mac_sync.feeds()?.is_empty()
             assert mac_sync.connect_readwise(secret_token)?
         }
-        provide { MemoryKeys(phone_keys), FakeTransport(fake_phone) } {
+        provide { core.store.MemoryKeys(phone_keys), FakeTransport(fake_phone) } {
             let p = phone_sync.fetch()?
             let status = phone_sync.apply(mut p, mut phone_lib, .None, [])?
             assert status.readwise_connected
@@ -1292,7 +1265,7 @@ test "two devices sync documents, articles, positions, highlights, feeds and rea
             assert !text.contains("fake-access")
         }
 
-        provide { MemoryKeys(mac_keys), FakeTransport(fake_mac) } {
+        provide { core.store.MemoryKeys(mac_keys), FakeTransport(fake_mac) } {
             assert !mac_sync.disconnect_readwise()?
             mac_sync.sign_out()?
             assert !mac_sync.is_signed_in()
@@ -1310,23 +1283,25 @@ test "SyncClient.apply protects open_doc from removal and skips held_docs" {
     let k1 = std.sync.Shared.new_mutex(Map.new<str, str>())
     defer std.sync.Shared.release_mutex(move k1)
 
-    provide { std.sys.Host, PureSha256, TestRandom(rng), FakeTransport(fake), FsDocumentFolder, NoImagesFetcher, TestBookParser } {
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), FakeTransport(fake), books.import.NoImages, TestPdfParser, TestArticleParser } {
         let root = std.r#test.TempDir.with_prefix("sync-protect")?
         defer { let _ = try root.close() }
         let d0 = std.path.join(root.path(), "d0")
         let d1 = std.path.join(root.path(), "d1")
-        let l0 = Library.open(std.path.join(d0, "library"))?
-        let l1 = Library.open(std.path.join(d1, "library"))?
+        let l0 = books.library.Library.open(std.path.join(d0, "library"))?
+        let l1 = books.library.Library.open(std.path.join(d1, "library"))?
+        let docs0 = core.documents.Documents.new(d0)
+        let docs1 = core.documents.Documents.new(d1)
         let c0 = SyncClient.open_fake(d0, "mac")
         let c1 = SyncClient.open_fake(d1, "phone")
 
-        provide { MemoryKeys(k0) } {
+        provide { core.store.MemoryKeys(k0) } {
             let s = c0.begin_sign_in("inkling://cb", "mac")?
             defer s.close()
             let .Some(cb) = c0.fake_callback_url(s.url()) else { assert false; return }
             c0.finish_sign_in(s, cb)?
         }
-        provide { MemoryKeys(k1) } {
+        provide { core.store.MemoryKeys(k1) } {
             let s = c1.begin_sign_in("inkling://cb", "phone")?
             defer s.close()
             let .Some(cb) = c1.fake_callback_url(s.url()) else { assert false; return }
@@ -1334,46 +1309,46 @@ test "SyncClient.apply protects open_doc from removal and skips held_docs" {
         }
 
         // Create docA and docB on d0, sync both to d1.
-        DocumentFolder.write(d0, "docA", "Alpha")?
-        DocumentFolder.write(d0, "docB", "Beta")?
-        provide { MemoryKeys(k0) } {
+        docs0.write("docA", "Alpha")?
+        docs0.write("docB", "Beta")?
+        provide { core.store.MemoryKeys(k0) } {
             let p = c0.fetch()?
             let _ = c0.apply(mut p, mut l0, .None, [])?
         }
-        provide { MemoryKeys(k1) } {
+        provide { core.store.MemoryKeys(k1) } {
             let p = c1.fetch()?
             let _ = c1.apply(mut p, mut l1, .None, [])?
         }
-        assert DocumentFolder.read(d1, "docA")? == "Alpha"
-        assert DocumentFolder.read(d1, "docB")? == "Beta"
+        assert docs1.read("docA")? == "Alpha"
+        assert docs1.read("docB")? == "Beta"
 
         // Delete docA and edit docB on d0.
-        DocumentFolder.remove(d0, "docA")?
-        DocumentFolder.write(d0, "docB", "Beta v2")?
-        provide { MemoryKeys(k0) } {
+        docs0.remove("docA")?
+        docs0.write("docB", "Beta v2")?
+        provide { core.store.MemoryKeys(k0) } {
             let p = c0.fetch()?
             let _ = c0.apply(mut p, mut l0, .None, [])?
         }
 
         // On d1, docA is open and docB is held (under review): neither changes!
-        provide { MemoryKeys(k1) } {
+        provide { core.store.MemoryKeys(k1) } {
             let p = c1.fetch()?
             let r = c1.apply(mut p, mut l1, .Some("docA"), ["docB"])?
             assert r.touched_docs.is_empty()
-            assert DocumentFolder.read(d1, "docA")? == "Alpha"
-            assert DocumentFolder.read(d1, "docB")? == "Beta"
+            assert docs1.read("docA")? == "Alpha"
+            assert docs1.read("docB")? == "Beta"
 
             // Once closed / unheld, next sync applies both.
             let p2 = c1.fetch()?
             let r2 = c1.apply(mut p2, mut l1, .None, [])?
             assert r2.touched_docs.len() == 2
-            assert !DocumentFolder.exists(d1, "docA")
-            assert DocumentFolder.read(d1, "docB")? == "Beta v2"
+            assert !std.sys.Fs.exists(docs1.path("docA")?)?
+            assert docs1.read("docB")? == "Beta v2"
         }
     }
 }
 
-priv layer NoHighlightsServer(f: Fake): Transport needs { Sha256, std.sys.Fs, std.sys.Clock } {
+priv layer NoHighlightsServer(f: Fake): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
     fn send(method: Method, url: str, headers: [host.Header], _bt: Option<str>, body: [u8]) -> Response fails { Error } {
         if method == Method.Get && url.ends_with("/v1/highlights") {
             return Response { status: 404u16, body: b"{\"error\":\"Not found.\"}" }
@@ -1388,7 +1363,7 @@ test "readwise inbox epub/pdf, cover backfill, older server 404 highlights, bad 
     let rng = std.sync.Shared.new_mutex(202u64)
     defer std.sync.Shared.release_mutex(move rng)
 
-    provide { std.sys.Host, PureSha256, TestRandom(rng), FakeTransport(fake), NoImagesFetcher, TestBookParser } {
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), FakeTransport(fake), books.import.NoImages, TestPdfParser, TestArticleParser } {
         let api = fake_signed_api()?
         let mac = std.r#test.TempDir.with_prefix("sync-edge-mac")?
         defer { let _ = try mac.close() }
@@ -1402,10 +1377,10 @@ test "readwise inbox epub/pdf, cover backfill, older server 404 highlights, bad 
             s.inbox.push(FakeInboxItem { readwise_id: "rw-1", title: "Paper", category: "pdf", state: "waiting" })
             s.inbox.push(FakeInboxItem { readwise_id: "rw-gone", title: "Gone", category: "epub", state: "waiting" })
         }
-        let mac_lib = Library.open(mac.path())?
+        let mac_lib = books.library.Library.open(mac.path())?
         let out1 = library_sync(api, mac.path())?
         assert out1.imported.len() == 1
-        assert out1.imported[0].format == Format.Pdf
+        assert out1.imported[0].format == books.book.Format.Pdf
         let _ = mac_lib.add(out1.imported[0])?
 
         // 2. Cover backfill: upload book without cover, then add cover locally and re-sync.
@@ -1413,8 +1388,8 @@ test "readwise inbox epub/pdf, cover backfill, older server 404 highlights, bad 
         let _ = mac_lib.insert(b)?
         let _ = library_sync(api, mac.path())?
         let cover_name = "${b.id.value}.jpg"
-        write_atomic(std.path.join(std.path.join(mac.path(), "covers"), cover_name), [0xFFu8, 0xD8u8, 0xFFu8, 1u8])?
-        let prep_cov = Prepared.of(b)
+        write_atomic_mkdir(std.path.join(std.path.join(mac.path(), "covers"), cover_name), [0xFFu8, 0xD8u8, 0xFFu8, 1u8])?
+        let prep_cov = books.library.Prepared.of(b)
         prep_cov.cover = .Some(cover_name.clone())
         let _ = mac_lib.add(prep_cov)?
         assert library_sync(api, mac.path())? == LibraryOutcome {}
@@ -1446,14 +1421,14 @@ test "readwise inbox epub/pdf, cover backfill, older server 404 highlights, bad 
     }
 
     // 5. Older server returning 404 for /v1/highlights leaves local highlights intact.
-    provide { std.sys.Host, PureSha256, TestRandom(rng), NoHighlightsServer(fake), NoImagesFetcher, TestBookParser } {
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), NoHighlightsServer(fake), books.import.NoImages, TestPdfParser, TestArticleParser } {
         let api = fake_signed_api()?
         let dir = std.r#test.TempDir.with_prefix("sync-old-srv")?
         defer { let _ = try dir.close() }
-        let lib = Library.open(dir.path())?
+        let lib = books.library.Library.open(dir.path())?
         let b = make_test_book("Legacy")
         let _ = lib.insert(b)?
-        let h = Highlight { chapter: 0, start: 0, end: 6, words: "Legacy", made: 1 }
+        let h = books.highlights.Highlight { chapter: 0, start: 0, end: 6, words: "Legacy", made: 1 }
         lib.set_highlights(b.id, [h.clone()])?
         let _ = library_sync(api, dir.path())?
         assert lib.highlights(b.id) == [h]
@@ -1463,7 +1438,7 @@ test "readwise inbox epub/pdf, cover backfill, older server 404 highlights, bad 
 test "save_rotated never overwrites a signed-out or different-client sign-in" {
     let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
     defer std.sync.Shared.release_mutex(move keys)
-    provide { MemoryKeys(keys) } {
+    provide { core.store.MemoryKeys(keys) } {
         // Signed out: save_rotated must NOT re-insert credentials.
         let rotated = SignIn { server: FAKE_SERVER, client_id: "c1", refresh_token: "rt-new" }
         save_rotated(rotated)
