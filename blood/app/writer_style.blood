@@ -100,6 +100,22 @@ priv fn draw_lines(db: native.Obj, storage: native.Obj, body: str, index: markup
         let base = paragraph(db,kind,p)
         native.Apple.attributes(storage,native.Apple.sel(c"setAttributes:range:"),base,native.Range { location: offset+range.location,length: range.length })
         for run in line.runs {
+            // TextKit copies the values. Reuse the identical dictionaries for
+            // repeated markers and bold prose on a line, including on edits.
+            let r = index.range_to_utf16(body,run.range)
+            let target = native.Range { location: offset+r.location,length: r.length }
+            let cache = match run.op {
+                .Mark { hidden: true,.. } => "writer.maskAttrs",
+                .Emphasis { style: .Bold } if kind is .Body => "writer.strongAttrs",
+                _ => "",
+            }
+            if !cache.is_empty() {
+                let known = node(db,cache)
+                if known != native.nil() {
+                    native.Apple.attributes(storage,native.Apple.sel(c"addAttributes:range:"),known,target)
+                    continue
+                }
+            }
             let a = native.make(c"NSMutableDictionary")
             match run.op {
                 .Mark { kind,hidden } => {
@@ -130,8 +146,8 @@ priv fn draw_lines(db: native.Obj, storage: native.Obj, body: str, index: markup
                     native.put(a,"NSUnderline",native.number(1.0))
                 },
             }
-            let r = index.range_to_utf16(body,run.range)
-            native.Apple.attributes(storage,native.Apple.sel(c"addAttributes:range:"),a,native.Range { location: offset+r.location,length: r.length })
+            if !cache.is_empty() { native.put(db,cache,a) }
+            native.Apple.attributes(storage,native.Apple.sel(c"addAttributes:range:"),a,target)
         }
     }
 }
@@ -219,6 +235,7 @@ pub fn restyle(db: native.Obj, body: str) needs { native.Apple } {
     let index = markup.Utf16Index.build(body)
     if index.utf16_length() != native.get(storage,c"length").bits() { return }
     forget(db,"writer.proseAttrs")
+    forget(db,"writer.strongAttrs")
     save(db,"writer.length",index.utf16_length().to_f64())
     save(db,"writer.full",0.0)
     forget(db,"writer.edited")

@@ -65,3 +65,35 @@ pub fn quote_bounds(move part: native.Obj, move cmd: native.Obj) -> native.Rect 
         native.frame(x,y,std.f64.max(base.w,base.x+base.w)-x,std.f64.max(frame.h,base.y+base.h)-y)
     }
 }
+
+/// Like WritingNSTextView, pin the origin to the column insets and always
+/// paste plain Markdown, including paste from the contextual menu.
+pub fn writer_class() -> native.Obj needs { native.Apple } {
+    let base = native.platform(c"NSTextView",c"UITextView")
+    if native.phone() {
+        if !native.snapshots() { return base }
+        let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"),c"processInfo"),c"environment")
+        if node(env,"INKLING_PROBE_OUT") == native.nil() { return base }
+    }
+    let cls = native.Apple.cls(c"InklingWriterView")
+    if cls != native.nil() { return cls }
+    cls = native.Apple.create(base,c"InklingWriterView",0)
+    if cls == native.nil() { return base }
+    let ok = if native.phone() {
+        let insert = native.send(base,c"instanceMethodForSelector:",native.Apple.sel(c"insertText:"))
+        native.Apple.method(cls,native.Apple.sel(c"insertOriginal:"),insert.bits(),c"v@:@") &&
+            native.method(cls,c"insertText:",native.Apple.writer_insert(),c"v@:@")
+    } else {
+        let paste = native.send(base,c"instanceMethodForSelector:",native.Apple.sel(c"pasteAsPlainText:"))
+        native.Apple.method(cls,native.Apple.sel(c"paste:"),paste.bits(),c"v@:@") &&
+            native.method(cls,c"textContainerOrigin",native.Apple.writer_origin(),c"{CGPoint=dd}@:")
+    }
+    if !ok { native.Apple.discard(cls); return base }
+    native.Apple.register(cls)
+    cls
+}
+
+@c_fn("ink_writer_origin")
+pub fn writer_origin(move view: native.Obj, move cmd: native.Obj) -> native.Size {
+    provide { native.Apple } { native.Apple.dimensions(view,native.Apple.sel(c"textContainerInset")) }
+}

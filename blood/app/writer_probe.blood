@@ -4,8 +4,18 @@ priv fn now() -> f64 needs { native.Apple } {
     native.Apple.d(native.get(native.Apple.cls(c"NSProcessInfo"),c"processInfo"),native.Apple.sel(c"systemUptime"))
 }
 
-/// Only the explicit simulator benchmark supplies this path. Take one sample
-/// per displayed frame, starting at the first edit that reached it.
+/// Match the shipping probe at the start of insertText, before UIKit
+/// invokes shouldChangeText. Only the explicit Simulator run installs it.
+@c_fn("ink_writer_insert")
+pub fn writer_insert(move editor: native.Obj, move cmd: native.Obj, move text: native.Obj) {
+    provide { native.Apple } {
+        let begin = now()
+        let db = store(native.get(editor,c"delegate"))
+        if db != native.nil() && value(db,"writer.begin") == 0.0 { save(db,"writer.begin",begin) }
+        native.set(editor,c"insertOriginal:",text)
+    }
+}
+
 @c_fn("ink_writer_probe")
 pub fn writer_probe(move root: native.Obj, move cmd: native.Obj, move view: native.Obj, move range: native.Range, move text: native.Obj) -> bool {
     provide { Services, native.Apple, Events } {
@@ -13,9 +23,6 @@ pub fn writer_probe(move root: native.Obj, move cmd: native.Obj, move view: nati
         if view == node(db,"ask.field") && native.text(text) == "\n" && !composing(view) {
             dispatch(root,502)
             return false
-        }
-        if view == node(db,"writer.editor") && node(db,"writer.probe") != native.nil() && value(db,"writer.begin") == 0.0 {
-            save(db,"writer.begin",now())
         }
         true
     }
@@ -71,13 +78,13 @@ pub fn mac_typing(db: native.Obj) -> bool needs { native.Apple,Library,Events } 
         let _ = native.Apple.rect(scroll,native.Apple.sel(c"setFrame:"),old)
         let _ = native.get(win,c"close")
     }
-    writer_replace(db,draft,true)
     let typed = "the light held over the river and the light held  "
     let transaction = native.Apple.cls(c"CATransaction")
     let run_loop = native.get(native.Apple.cls(c"NSRunLoop"),c"currentRunLoop")
     native.Apple.size(win,native.Apple.sel(c"setFrameOrigin:"),native.Size { w: -40000.0,h: -40000.0 })
     let _ = native.get(win,c"orderFrontRegardless")
     defer native.set(win,c"orderOut:",native.nil())
+    writer_replace(db,draft,true)
     let _ = native.get(win,c"displayIfNeeded")
     let times: Vec<u64> = []
     let output = ""

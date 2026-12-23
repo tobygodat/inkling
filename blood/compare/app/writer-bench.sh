@@ -49,7 +49,7 @@ phone_round() {
   else
     run_phone PhoneSnapshots/testTypingBenchmark5000Words "phone-$r" || status=$?
   fi
-  sort -n "$probe" | awk -v app="$app" -v n="$r" '{t[NR]=$1} END { print "iPhone",app,n,"samples",NR,"median",t[int((NR+1)/2)],"worst",t[NR],"us"; if(NR==0)exit 1 }'
+  sort -n "$probe" | awk -v app="$app" -v n="$r" '{t[NR]=$1} END { print "iPhone",app,n,"samples",NR,"median",t[int((NR+1)/2)],"worst",t[NR],"us"; if(NR==0)exit 1 }' || status=$?
 }
 for r in 1 2 3; do
   uptime
