@@ -222,6 +222,7 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     if (different || value(db,"writer.reload") == 1.0 || node(db,"writer.item") != item) && writer_flush(db) && !composing(editor) && (different || value(db,"review.active") == 0.0) {
         save(db,"writer.reload",0.0)
         if different {
+            if value(db,"review.active") == 1.0 { ask_stop(db) }
             save(db,"review.active",0.0)
             forget(db,"review.session")
             forget(db,"writer.notice")
@@ -280,6 +281,7 @@ pub fn writer_action(root: native.Obj, tag: u64) needs { Library,Settings,native
     if !writer_flush(db) { return }
     if value(db,"tab") != 2.0 { switch_tab(root,3) }
     if tag == 404 {
+        if node(db,"writer.delete") == native.nil() || native.send(node(db,"items2"),c"indexOfObjectIdenticalTo:",node(db,"writer.delete")).bits() >= native.get(node(db,"items2"),c"count").bits() { return }
         if Library.writer(db,.Delete) { save(db,"selection",0.0); go(root,0.0) }
         else { issue(db,"Couldn’t delete this draft.") }
     } else if Library.writer(db,if tag == 405 { .Restore } else { .Create }) {
@@ -300,5 +302,51 @@ pub fn writer_menu(bar: native.Obj) needs { native.Apple } {
         let menu = native.msg_three(edit,native.Apple.sel(c"addItemWithTitle:action:keyEquivalent:"),native.string(name),native.Apple.sel(sel),native.string(key))
         if i == 1 { native.set(menu,c"setKeyEquivalentModifierMask:",native.num(1179648)) }
         if i == 6 { native.set(menu,c"setTag:",native.num(1)) }
+    }
+}
+
+/// Row instances are recycled. Bind the action to this catalog object each
+/// time, so opening a menu and then reordering cannot delete a different row.
+pub fn writer_row(root: native.Obj, row: native.Obj, item: native.Obj, slot: u64, width: f64, height: f64, p: native.Palette) needs { native.Apple } {
+    let db = store(root)
+    let name = "writer.delete$slot"
+    let action = node(db,name)
+    let writing = value(db,"tab") == 2.0
+    if !writing {
+        if native.phone() { hidden(action,true) }
+        else { native.set(row,c"setMenu:",native.nil()) }
+        return
+    }
+    if action == native.nil() {
+        if native.phone() {
+            action = button(root,native.get(row,c"superview"),name,"Delete",404)
+            for dir in 1u64..3 {
+                let swipe = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UISwipeGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),root,native.Apple.sel(c"writerSwipe:")))
+                native.set(swipe,c"setDirection:",native.num(dir))
+                native.set(row,c"addGestureRecognizer:",swipe)
+            }
+            native.Apple.associate(row,native.Apple.sel(c"writerAction"),action,1)
+        } else {
+            let menu = native.make(c"NSMenu")
+            action = native.msg_three(menu,native.Apple.sel(c"addItemWithTitle:action:keyEquivalent:"),native.string("Delete"),native.Apple.sel(c"act:"),native.string(""))
+            native.set(action,c"setTag:",native.num(404))
+            native.set(action,c"setTarget:",root)
+            native.put(db,name,action)
+            native.put(db,"writer.menu$slot",menu)
+        }
+    }
+    if native.phone() {
+        hidden(action,true)
+        tint(action,p,true)
+        place(action,width-84.0,(height-48.0)/2.0,80.0,48.0)
+    } else { native.set(row,c"setMenu:",node(db,"writer.menu$slot")) }
+    native.Apple.associate(action,native.Apple.sel(c"writerItem"),item,1)
+}
+
+pub fn writer_swipe(db: native.Obj, sender: native.Obj) needs { native.Apple } {
+    if value(db,"tab") != 2.0 { return }
+    for i in 0u64..value(db,"cells").to_u64() { hidden(node(db,"writer.delete$i"),true) }
+    if native.get(sender,c"direction").bits() == 2 {
+        hidden(native.Apple.associated(native.get(sender,c"view"),native.Apple.sel(c"writerAction")),false)
     }
 }
