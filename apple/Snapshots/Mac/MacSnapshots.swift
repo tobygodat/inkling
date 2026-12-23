@@ -356,6 +356,7 @@ final class MacSnapshots {
         let paragraphs = try #require(chapters[0]["text"] as? String).components(separatedBy: "\n\n")
         let half = paragraphs.count / 2
         let second = paragraphs[half...].joined(separator: "\n\n")
+        #expect(second.hasPrefix("- Two or three affairs"))
         chapters[0]["text"] = paragraphs[..<half].joined(separator: "\n\n") + "\n"
         chapters.insert(["title": "Further On", "text": second], at: 1)
         (book["chapters"], book["parser"]) = (chapters, 1)
@@ -372,9 +373,13 @@ final class MacSnapshots {
         let read = try await relaunched.open(id)
         let item = try #require(relaunched.item(id))
         #expect(read.chapters.count == 2 && item.chapters == 2 && item.chapter == 0)
-        let whole = Double(paragraphs.joined(separator: "\n\n").count)
-        let expected = 1 - Double(second.count) / whole / 2
-        #expect(abs(Double(item.fraction) - expected) < 0.01, "the item the reader opens with is at the same words")
+        let set = Typesetting(face: "Source Serif 4", size: 21, lineHeight: 1.75, titleSize: 36, palette: palette(.aqua), column: 700)
+        let rendered = Renderer.render(read, set: set, folder: folder, byline: nil)
+        let from = (rendered.text.string as NSString).range(of: "Two or three affairs").location
+        #expect(from != NSNotFound)
+        let middle = (from + NSMaxRange(rendered.chapters[0])) / 2
+        let jump = try #require(ReaderModel(item: item, rendered: rendered, shelf: relaunched).jump)
+        #expect(abs(jump - middle) < 25, "the reader opens within a few words of the middle of what was the second chapter")
     }
 
     @Test func chaptersAndFootnotes() async throws {
