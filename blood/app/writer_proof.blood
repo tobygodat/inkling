@@ -34,34 +34,55 @@ pub fn writer_proof(root: native.Obj, frame: native.Obj, env: native.Obj) -> u8 
     go(root,1.0)
     let editor = node(db,"writer.editor")
     if native.get(editor,c"textLayoutManager") == native.nil() || !pair(root,frame,"writing") { return 24 }
+    let original = writer_body(db) ?? return 42
+    if !check_style(editor,original) { return 43 }
     dispatch(root,4); dispatch(root,503)
     if !pair(root,frame,"ask-add") { return 25 }
     dispatch(root,510)
     if !settle_ask(db) || value(db,"review.active") != 2.0 { return 26 }
+    let r = unpack_review(native.text(node(db,"review.session"))) ?? return 44
+    if r.changes.len() < 3 || r.changes[0].removed != "teh" || r.changes[0].added != "the" { return 45 }
     dispatch(root,412)
     if !pair(root,frame,"writing-review") { return 27 }
+    if writer_body(db) != .Some(original.clone()) { return 46 }
     dispatch(root,411); dispatch(root,413)
     let .Some(body) = writer_body(db) else { return 28 }
     if !body.contains("crosses the grain") || !body.contains("i dont want") || !body.contains("which holds") || body != native.text(node(db,"writer.disk")) { return 29 }
     dispatch(root,507)
-    dispatch(root,2)
-    for i in 0u64..native.get(node(db,"items1"),c"count").bits() {
-        if Library.name(db,1,i) == "Walden" { dispatch(root,1000+i); break }
+    let quick = node(env,"INKLING_WRITER_QUICK") != native.nil()
+    let title = if quick { "Walking" } else { "Walden" }
+    let term = if quick { "wildness" } else { "simplicity" }
+    let tab = if quick { 0u64 } else { 1u64 }
+    dispatch(root,tab+1)
+    for i in 0u64..native.get(node(db,"items$tab"),c"count").bits() {
+        if Library.name(db,tab,i) == title { dispatch(root,1000+i); break }
     }
     dispatch(root,4)
     text(node(db,"ask.field"),native.string("Cancelled question"))
     dispatch(root,502); dispatch(root,502)
     if ask_input(db) != "Cancelled question" { return 30 }
-    text(node(db,"ask.field"),native.string("What does Walden say about simplicity?"))
+    text(node(db,"ask.field"),native.string("What does $title say about $term?"))
     dispatch(root,502)
     if !settle_ask(db) || !Library.writer(db,.History) { return 31 }
     let history = std.json.decode<core.conversation.Conversation>(native.text(node(db,"ask.history"))) ?? return 32
     if history.turns.len() != 1 || history.turns[0].citations.is_empty() { return 33 }
     let c = history.turns[0].citations[0]
-    if !core.words.lower(c.words).contains("simplicity") { return 34 }
+    if !core.words.lower(c.words).contains(term) { return 34 }
     dispatch(root,500); dispatch(root,1); dispatch(root,10); dispatch(root,4)
     if !pair(root,frame,"ask-answer") { return 35 }
-    dispatch(root,500)
+    native.put(db,"ask.chosen",native.string(std.json.encode(c)))
+    dispatch(root,520)
+    let source = native.text(node(db,"content"))
+    if native.text(node(node(db,"loaded"),"id")) != c.item || !core.review.valid(source,c.start,c.end) || source[c.start..c.end] != c.words { return 47 }
+    dispatch(root,400)
+    let new_id = native.text(node(db,"writer.id"))
+    if new_id.is_empty() || new_id == "quiet-desk" { return 48 }
+    writer_replace(db,"# Scratchpad\n\nSaved through core.",true)
+    native.put(db,"writer.delete",node(db,"writer.item"))
+    dispatch(root,404)
+    if node(db,"writer.deleted") == native.nil() { return 49 }
+    dispatch(root,405)
+    if native.text(node(db,"writer.id")) != new_id || writer_body(db) != .Some("# Scratchpad\n\nSaved through core.") { return 50 }
     dispatch(root,400)
     if native.text(node(db,"writer.id")) == "quiet-desk" { return 36 }
     let trace = native.text(node(env,"INKLING_WRITER_TRACE"))
@@ -77,11 +98,14 @@ priv fn native_trace(db: native.Obj, trace: str) -> u8 needs { Library,native.Ap
     let editor = node(db,"writer.editor")
     let manager = native.get(editor,c"undoManager")
     if manager == native.nil() || steps.is_empty() { return 38 }
+    let first = 0u64
+    let seen = 0u64
     let bad = 0u64
     let composed = 0u64
     for step in steps {
         let pool = native.pool()
         defer native.Apple.pop(pool)
+        seen += 1
         let original = writer_body(db) ?? return 39
         let range = native.Range { location: native.get(native.get(editor,c"textStorage"),c"length").bits(),length: 0 }
         native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),range)
@@ -108,8 +132,29 @@ priv fn native_trace(db: native.Obj, trace: str) -> u8 needs { Library,native.Ap
         let path = "${directory(db)}/documents/${native.text(node(db,"writer.id"))}.md"
         let disk = native.send(native.Apple.cls(c"NSData"),c"dataWithContentsOfFile:",native.string(path))
         if disk == native.nil() || std.text.from_utf8_lossy(native.bytes(disk)) != step.expected { bad += 1 }
+        if bad > 0 && first == 0 { first = seen }
     }
-    let summary = "Native TextKit disk comparisons ${steps.len()}, marked compositions $composed, mismatches $bad"
+    let summary = "Native TextKit disk comparisons ${steps.len()}, marked compositions $composed, mismatches $bad (first $first)"
     let _ = native.msg_two(native.data(summary),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/trace.txt"),native.num(1))
     if bad == 0 && composed > 0 { 0 } else { 41 }
+}
+
+priv fn check_style(editor: native.Obj, body: str) -> bool needs { native.Apple } {
+    let attrs: Vec<native.Obj> = []
+    let store = native.get(editor,c"textStorage")
+    for word in ["# On Keeping","On Keeping","for rhythm","for clarity","plain.md","small note on craft","> Good tools","let prose"] {
+        let byte = body.find(word) ?? return false
+        let at = markup.utf16_len(body[0..byte])
+        attrs.push(native.msg_two(store,native.Apple.sel(c"attributesAtIndex:effectiveRange:"),native.num(at),native.nil()))
+    }
+    let name = c"fontName"
+    let key = "com.tobygodat.inkling.block"
+    native.Apple.d(node(attrs[1],"NSFont"),native.Apple.sel(c"pointSize")) == 36.0
+        && node(attrs[0],"NSColor") != node(attrs[1],"NSColor")
+        && native.text(native.get(node(attrs[2],"NSFont"),name)).contains("Semibold")
+        && native.text(native.get(node(attrs[3],"NSFont"),name)).contains("It")
+        && node(attrs[4],"NSBackgroundColor") != native.nil()
+        && value(attrs[5],"NSUnderline") == 1.0
+        && native.text(node(attrs[6],key)) == "blockquote"
+        && native.text(node(attrs[7],key)) == "code"
 }
