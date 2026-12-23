@@ -74,8 +74,10 @@ final class ShellPictures: XCTestCase {
     @MainActor func testInbox() {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
+        let large = env["INKLING_LARGE_SETTINGS"] == "1"
         for tone in ["light", "dark"] {
             let app = XCUIApplication()
+            if large { app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryXXXL"] }
             app.launchEnvironment = [
                 "INKLING_SNAPSHOTS": "YES", "INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": tone,
                 "INKLING_DEMO": env["INKLING_DEMO"] ?? "", "INKLING_FIXTURES": env["INKLING_FIXTURES"] ?? "",
@@ -100,8 +102,10 @@ final class SettingsPictures: XCTestCase {
     @MainActor func testListsAndSettings() {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
+        let large = env["INKLING_LARGE_SETTINGS"] == "1"
         for tone in ["light", "dark"] {
             let app = XCUIApplication()
+            if large { app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryXXXL"] }
             app.launchEnvironment = [
                 "INKLING_SNAPSHOTS": "YES", "INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": tone,
                 "INKLING_DEMO": env["INKLING_DEMO"] ?? "", "INKLING_FIXTURES": env["INKLING_FIXTURES"] ?? "",
@@ -124,7 +128,11 @@ final class SettingsPictures: XCTestCase {
             let openProfile = app.navigationBars.buttons["open-profile"]
             let back = app.navigationBars.buttons.element(boundBy: 0)
             tap(dock.buttons["Library"])
-            XCTAssertTrue(app.buttons["library-filter-all"].waitForExistence(timeout: 5))
+            if large {
+                XCTAssertTrue(app.buttons["item-Walden"].waitForExistence(timeout: 8))
+            } else {
+                XCTAssertTrue(app.buttons["library-filter-all"].waitForExistence(timeout: 5))
+            }
             shoot("library")
             tap(openProfile)
             shoot("profile")
@@ -146,6 +154,15 @@ final class SettingsPictures: XCTestCase {
             tap(openProfile)
             tap(app.buttons["profile-appearance"])
             tap(density.buttons["Compact"])
+            if env["INKLING_EXTRA_SETTINGS"] == "1" {
+                tap(back)
+                tap(app.buttons["profile-sources"])
+                tap(app.buttons["sources-routing"])
+                shoot("routing")
+                tap(app.navigationBars["Where saves go"].buttons["Done"])
+                tap(app.buttons["source-add-readwise"])
+                shoot("readwise-setup")
+            }
         }
     }
 }

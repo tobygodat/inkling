@@ -83,6 +83,8 @@ iphone)
   only=()
   for test in "$@"; do only+=("-only-testing:Journeys/$test"); done
   export TEST_RUNNER_INKLING_SNAP_DATA="$temp" TEST_RUNNER_INKLING_DEMO="$PWD/../apple/Demo" TEST_RUNNER_INKLING_FAKE_AI=1
+  export TEST_RUNNER_INKLING_LARGE_SETTINGS="${INKLING_LARGE_SETTINGS:-0}"
+  export TEST_RUNNER_INKLING_EXTRA_SETTINGS="${INKLING_EXTRA_SETTINGS:-0}"
   export TEST_RUNNER_INKLING_FIXTURES="${INKLING_FIXTURES:-$PWD/../target/fixtures}"
   status=0
   if [[ -n ${INKLING_SWIFT_APP:-} ]]; then
