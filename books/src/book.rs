@@ -238,6 +238,9 @@ impl Letters {
 /// How many letters are enough to know a passage by.
 const LEAD: usize = 64;
 
+/// How many of a chapter's paragraphs to look for it by.
+const PARAGRAPHS: usize = 8;
+
 impl Moved {
     /// Where each chapter of `old` is in `new`, by its words.
     pub fn all(old: &Book, new: &Book) -> Vec<Moved> {
@@ -262,6 +265,7 @@ impl Moved {
                 let title = shown.lines().next().filter(|line| line.contains('#')).map_or(0, |line| words.before(line.len()));
                 let notes = shown.match_indices("\n^").find(|(at, _)| shown[at + 2..].trim_start_matches(|c: char| c.is_ascii_digit()).starts_with("]: "));
                 let notes = notes.map_or(all, |(at, _)| words.before(at));
+                let paragraphs = || shown.match_indices("\n\n").map(|(at, _)| words.before(at)).filter(|at| (title + 1..notes.saturating_sub(LEAD)).contains(at));
 
                 // With its title if that is still there, else from the words after it.
                 let find = |skip: usize, from: usize| {
@@ -270,7 +274,9 @@ impl Moved {
                     (!lead.is_empty()).then(|| letters.text[from..].find(lead)).flatten().map(|at| (from + at, skip))
                 };
                 let first = |from: usize| [find(0, from), find(title, from)].into_iter().flatten().min();
-                let (from, skip) = first(after).or_else(|| first(last)).unwrap_or((after, title));
+                // Its first words may have had others put back among them, so its later paragraphs too.
+                let later = || paragraphs().take(PARAGRAPHS).find_map(|skip| find(skip, after));
+                let (from, skip) = first(after).or_else(|| first(last)).or_else(later).unwrap_or((after, title));
 
                 // To its last note if they still follow, else to the end of its prose.
                 let ends = |upto: usize| {
@@ -452,6 +458,17 @@ mod tests {
             assert!(back.chapter == chapter && off(&pages, back, word) < 4.0, "{word} came back as {back:?}");
         }
         assert_eq!(at(2, 0.0).after(&moved).chapter, 0, "a title that is gone is where its words are");
+
+        // Paragraphs an older parse took for notes are back among those it left.
+        let long = "This paragraph was always prose, and has letters enough to be known by them wherever it is.";
+        let taken = book(&["# One\n\nIt began.\n", &format!("# Two\n\nShort.\n\n{long}\n\n[^1]: Taken.\n")]);
+        let whole = book(&["# One\n\nIt began.\n", &format!("# Two\n\nShort.\n\nTaken[^1] back.\n\n{long}\n\n[^1]: A note.\n")]);
+        let restored = Moved::all(&taken, &whole);
+        for word in ["Two", "always", "wherever"] {
+            let shown = taken.chapters[1].shown();
+            let there = at(1, shown.find(word).unwrap() as f32 / shown.len() as f32).after(&restored);
+            assert!(there.chapter == 1 && (word == "Two" || off(&whole, there, word) < 4.0), "{word}: {there:?}");
+        }
 
         // Read again twice, a place in the first parse is where one reading would have put it.
         let covered = book(&["A cover.\n", &acts.chapters[0].text, &acts.chapters[1].text]);
