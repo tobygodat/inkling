@@ -1,0 +1,126 @@
+/// Library insertion, chapter position mapping, and HTML wrapping, ported from `SourceLibrary.swift`.
+namespace sources
+
+@derive(Eq, Show)
+pub struct SourceImported {
+    id: str
+    added: bool
+    progress: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChapterPosition {
+    chapter: u32
+    fraction: f32
+}
+
+/// Maps a 0..1 overall progress fraction onto `(chapter, fraction)` across `chapters`.
+pub fn source_library_position(progress: f64, chapters: u32) -> ChapterPosition {
+    let count = if chapters < 1u32 { 1u32 } else { chapters }
+    let clamped = if is_finite_f64(progress) {
+        if progress < 0.0 { 0.0 } else if progress > 1.0 { 1.0 } else { progress }
+    } else {
+        0.0
+    }
+    let at = clamped * count.to_f64()
+    let raw_ch = at.to_u32()
+    let chapter = if raw_ch > count - 1u32 { count - 1u32 } else { raw_ch }
+    let fraction = (at - chapter.to_f64()).to_f32()
+    ChapterPosition { chapter, fraction }
+}
+
+pub fn source_library_existing(url: str) -> Option<SourceImported> needs { LibraryStore } {
+    let id = LibraryStore.article_identifier(url)
+    let .Some(item) = LibraryStore.existing_item(id) else { return .None }
+    .Some(SourceImported { id: item.id, added: false, progress: item.progress })
+}
+
+pub fn source_library_insert(
+    entry: SourceEntry,
+    source: SourceConnection,
+    file_path: Option<str>,
+) -> SourceImported needs { LibraryStore } fails { SourceFailure } {
+    let input: SourceInput = match entry.format {
+        .Article => {
+            let .Some(link) = entry.url else {
+                fail SourceFailure { message: "This entry doesn’t have a public web address." }
+            }
+            let .Some(url) = source_address_cleaned(link) else {
+                fail SourceFailure { message: "This entry doesn’t have a public web address." }
+            }
+            if source_library_existing(url) is .Some(stored) { return stored }
+            if source_library_existing(link) is .Some(stored) { return stored }
+            let .Some(html) = entry.html else {
+                fail SourceFailure { message: "This page had no readable text." }
+            }
+            if trim_ws(html).is_empty() {
+                fail SourceFailure { message: "This page had no readable text." }
+            }
+            SourceInput.Page { url, html: wrap_article_html(html, entry, source) }
+        },
+        .Pdf | .Epub => {
+            let .Some(path) = file_path else {
+                fail SourceFailure { message: "This file isn’t available for download." }
+            }
+            if path.is_empty() {
+                fail SourceFailure { message: "This file isn’t available for download." }
+            }
+            SourceInput.File { path: path.clone() }
+        },
+        .Highlights => fail SourceFailure { message: "Save highlights to the notebook." },
+    }
+    let progress = match entry.progress {
+        .Some(p) => p.to_f32(),
+        .None => 0.0f32,
+    }
+    let added = LibraryStore.import_source(input, progress, entry.archived)?
+    SourceImported { id: added.item.id, added: added.added, progress: added.item.progress }
+}
+
+/// Wraps an HTML fragment in a minimal HTML document with title/author/site metadata,
+/// preserving full HTML documents (`<html` or `<!doctype` in the first 8192 scalars/bytes).
+pub fn wrap_article_html(html: str, entry: SourceEntry, source: SourceConnection) -> str {
+    let prefix_len = if html.len() < 8192u64 { html.len() } else { 8192u64 }
+    let bound = html.floor_char_boundary(prefix_len)
+    let beginning = std.text.ascii_lower_str(html[0..bound].clone())
+    if beginning.contains("<html") || beginning.contains("<!doctype") {
+        return html.clone()
+    }
+    let title = escape_html_attr(entry.title)
+    let byline = match entry.author {
+        .Some(a) => {
+            let ea = escape_html_attr(a)
+            "<meta name=\"citation_author\" content=\"${ea}\">"
+        },
+        .None => "",
+    }
+    let publisher = if source.kind.subscription() {
+        let en = escape_html_attr(source.name)
+        "<meta property=\"og:site_name\" content=\"${en}\">"
+    } else {
+        ""
+    }
+    let body = if html.contains("<") {
+        html.clone()
+    } else {
+        let eh = escape_html_attr(html)
+        "<p>${eh}</p>"
+    }
+    "<!doctype html><html><head><title>${title}</title><meta name=\"citation_title\" content=\"${title}\">\n${byline}${publisher}</head><body><article class=\"instapaper_body\">${body}</article></body></html>"
+}
+
+fn escape_html_attr(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0u64
+    while i < b.len {
+        let c = b[i]
+        if c == '&' { out.push_str("&amp;") }
+        else if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else if c == '"' { out.push_str("&quot;") }
+        else { out.push_byte(c) }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}

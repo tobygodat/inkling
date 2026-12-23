@@ -1,0 +1,178 @@
+namespace pdftext
+
+@derive(std.Json)
+pub struct Parsed { pub title: Option<str>, pub author: Option<str>, pub sections: Vec<Section> }
+@derive(std.Json)
+pub struct Section { pub title: Option<str>, pub paragraphs: Vec<str> }
+struct Start { page: u64, title: Option<str> }
+@derive(Copy) pub enum PdfError { NoText, Unreadable }
+
+fn space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 ||
+    (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+
+fn collapse(s: str) -> str {
+    let b = std.text.Builder.new()
+    let pending = false
+    for c in s.chars() {
+        if space(c) && c != 160 { pending = !b.is_empty(); continue }
+        if pending { b.push_byte(32); pending = false }
+        let _ = b.push_scalar(c)
+    }
+    b.finish()
+}
+
+fn trim_edges(s: str, marks: bool) -> str {
+    let start = s.len()
+    let end = 0u64
+    let i = 0u64
+    for c in s.chars() {
+        let skip = space(c) || (marks && (c == 45 || c == 8211 || c == 8212 || c == 91 || c == 93 || c == 40 || c == 41))
+        if !skip && start == s.len() { start = i }
+        i += std.text.scalar_len(s.byte(i))
+        if !skip { end = i }
+    }
+    if end == 0 { "" } else { s[start..end].clone() }
+}
+
+fn digits(s: str) -> bool {
+    for c in s.chars() { if c < 48 || c > 57 { return false } }
+    true
+}
+
+fn page_number(s: str) -> bool {
+    let t = trim_edges(s,true)
+    if t.starts_with("Page") || t.starts_with("page") { t = trim_edges(t[4..],false) }
+    if t.is_empty() { return false }
+    if t.len() <= 4 && digits(t) { return true }
+    if t.len() <= 6 {
+        let roman = true
+        let lower = std.text.ascii_lower_str(t)
+        for c in lower.chars() {
+            if c != 105 && c != 118 && c != 120 && c != 108 && c != 99 { roman = false }
+        }
+        if roman { return true }
+    }
+    let of = t.split(" of ")
+    of.len() == 2 && digits(of[0].trim()) && digits(of[1].trim())
+}
+
+fn shape(s: str) -> str {
+    let b = std.text.Builder.new()
+    let lower = std.text.ascii_lower_str(s)
+    for c in lower.chars() {
+        if c >= 48 && c <= 57 {
+            if b.is_empty() || b.byte(b.len()-1) != 35 { b.push_byte(35) }
+        } else { let _ = b.push_scalar(c) }
+    }
+    collapse(b.finish())
+}
+
+struct Line { text: str, edge: str }
+
+fn flush(mut para: std.text.Builder, mut blocks: Vec<str>) {
+    let s = collapse(para.to_str())
+    if !s.is_empty() { blocks.push(move s) }
+    para.clear()
+}
+
+fn paragraphs(lines: [Line], counts: std.SecureMap<str,u64>, threshold: u64) -> Vec<str> needs { CG } {
+    let lengths: Vec<u64> = []
+    let keep: Vec<u64> = []
+    for i in 0..lines.len() {
+        let e = lines[i].edge
+        if !e.is_empty() && (page_number(lines[i].text) || (counts.get_cloned(e) ?? 0) >= threshold) { continue }
+        keep.push(i)
+        let n = std.text.char_count(lines[i].text)
+        if n > 0 { lengths.push(n) }
+    }
+    lengths.sort()
+    let typical = if lengths.is_empty() { 60u64 } else { lengths[lengths.len()*3/4] }
+    let blocks: Vec<str> = []
+    let para = std.text.Builder.new()
+    let cut = 0u64
+    for i in keep {
+        let t = lines[i].text
+        if t.is_empty() { flush(mut para,mut blocks); cut = 0; continue }
+        if cut == 2 || (cut == 1 && member(std.text.decode_char(t,0).c,6)) {
+            para.truncate(para.len()-cut)
+        } else if !para.is_empty() { para.push_byte(32) }
+        para.push_str(t)
+        cut = 0
+        if t.ends_with("­") { cut = 2 }
+        if t.ends_with("-") && para.len() > 1 {
+            let j = para.floor_char_boundary(para.len()-2)
+            let prev = std.text.from_utf8_slice(para.view_of()[j..para.len()-1]) ?? ""
+            for c in prev.chars() { if member(c,5) { cut = 1 } }
+        }
+        if (t.ends_with(".") || t.ends_with("!") || t.ends_with("?") || t.ends_with(":") || t.ends_with("\"") || t.ends_with("”") || t.ends_with("’") || t.ends_with(")")) && std.text.char_count(t)*10 < typical*8 {
+            flush(mut para,mut blocks)
+        }
+    }
+    flush(mut para,mut blocks)
+    blocks
+}
+
+fn sections(pages: Vec<str>, move starts: Vec<Start>, key: std.crypto.SipKey) -> Vec<Section> needs { CG } fails { PdfError } {
+    let counts = std.SecureMap.with_key<str,u64>(key)
+    let lines: Vec<Line> = []
+    let offsets: Vec<u64> = []
+    let ink = 0u64
+    let line_count = 0u64
+    for page in pages {
+        let base = lines.len()
+        offsets.push(base)
+        let nonempty: Vec<u64> = []
+        line_count += 1
+        for c in page.chars() {
+            if !space(c) { ink += 1 }
+            if c == 10 { line_count += 1 }
+        }
+        if line_count > 1000000 { fail .Unreadable }
+        for raw in page.lines() {
+            let t = trim_edges(raw,false)
+            if !t.is_empty() { nonempty.push(lines.len()) }
+            lines.push(Line { text: move t, edge: "" })
+        }
+        let seen: Vec<str> = []
+        for i in 0..nonempty.len() {
+            if i >= 2 && i+2 < nonempty.len() { continue }
+            let idx = nonempty[i]
+            let e = shape(lines[idx].text)
+            lines[idx].edge = e.clone()
+            if !seen.contains(e) {
+                let n = counts.get_cloned(e) ?? 0
+                counts.insert(e.clone(),n+1)
+                seen.push(move e)
+            }
+        }
+    }
+    offsets.push(lines.len())
+    if pages.is_empty() || ink < 40*std.num.min(pages.len(),5) { fail .NoText }
+    if starts.len() < 2 {
+        starts.clear()
+        let p = 0u64
+        while p < pages.len() {
+            let end = std.num.min(p+10,pages.len())
+            let title: Option<str> = if pages.len() > 10 { .Some("Pages ${p+1}–$end") } else { .None }
+            starts.push(Start { page: p, title: move title })
+            p = end
+        }
+    }
+    let result: Vec<Section> = []
+    let p = 0u64
+    for i in 0..starts.len()+1 {
+        let end = if i < starts.len() { starts[i].page } else { pages.len() }
+        if end > p && end <= pages.len() {
+            let blocks = paragraphs(lines.view_of()[offsets[p]..offsets[end]],counts,std.num.max(3u64,pages.len()/2))
+            if !blocks.is_empty() {
+                let title: Option<str> = if i == 0 { .None } else { starts[i-1].title.clone() }
+                result.push(Section { title: move title, paragraphs: move blocks })
+            }
+        }
+        p = end
+    }
+    if result.is_empty() { fail .NoText }
+    result
+}

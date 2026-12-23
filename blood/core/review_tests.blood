@@ -1,0 +1,46 @@
+namespace core.review_tests
+
+test "word diff joins horizontal gaps only" {
+    for (draft,version,removed,added) in [
+        ("It was the work of moving house.","It was the moving house.","work of",""),
+        ("the quick brown fox","the slow red fox","quick brown","slow red"),
+        ("我喜欢猫。","我讨厌狗。","喜欢猫","讨厌狗"),
+        ("one  two three","one deux three","  two"," deux")
+    ] {
+        let r = core.review.Review.new(draft,version)
+        assert r.changes.len() == 1
+        assert r.changes[0].removed.trim() == removed.trim()
+        assert r.changes[0].added.trim() == added.trim()
+    }
+    assert core.review.Review.new("one\ntwo","uno\ndos").changes.len() == 2
+}
+
+test "stats count every chosen wording" {
+    let r = core.review.Review.new("The cat sat on the mat.","A big cat sat on the rug.")
+    r.accept(0)
+    assert r.stats() == core.review.Stats { words_added: 3, words_removed: 2, accepted: 1, pending: 1, total: 2 }
+}
+
+test "alternatives retain decision and reject bad UTF-8 offsets" {
+    assert core.review.alternatives("café",3,4,["x"]).is_none()
+    assert core.review.alternatives("café",0,3,[]).is_none()
+    let .Some(r) = core.review.alternatives("The house was quiet.",14,19,["hushed","still","silent"]) else { assert false; return }
+    assert r.changes[0].more == 2
+    r.choose(0,2)
+    r.choose(0,9)
+    assert r.result() == r.draft
+    r.accept(0)
+    assert r.result() == "The house was silent."
+    assert r.edits()[0] == core.review.Edit { start: 14, end: 19, text: "silent" }
+}
+
+test "undo, wrap and accept rest preserve rejection" {
+    let r = core.review.Review.new("a b c","x b y")
+    r.reject(0)
+    r.accept(1)
+    r.undo(1)
+    assert r.next_pending(.Some(1)) == .Some(1)
+    r.accept_rest()
+    assert r.result() == "a b y"
+    assert r.next_pending(.None).is_none()
+}

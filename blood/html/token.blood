@@ -1,0 +1,217 @@
+namespace html
+
+fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 65 && c <= 90 { c+32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+fn space(c: u8) -> bool { c == 32 || c == 9 || c == 10 || c == 12 || c == 13 }
+fn letter(c: u8) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+fn byte(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+fn decode(s: str, attribute: bool) -> str { references(s,attribute,false) }
+priv fn references(s: str, attribute: bool, strict: bool) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let at = s.find_from("&", i) ?? s.len()
+        out.push(s[i..at])
+        if at == s.len() { break }
+        i = at+1
+        let j = i
+        if byte(s, j) == '#' {
+            j += 1
+            let radix: u64 = 10
+            if byte(s, j) == 'x' || byte(s, j) == 'X' { j += 1; radix = 16 }
+            let first = j
+            let v: u64 = 0
+            while j < s.len() {
+                let c = s.byte(j)
+                let n = if digit(c) { c-48 } else if c >= 65 && c <= 70 { c-55 } else if c >= 97 && c <= 102 { c-87 } else { break }
+                if n.to_u64() >= radix { break }
+                if v <= 1114111 { v = v*radix+n.to_u64() }
+                j += 1
+            }
+            if strict && (byte(s,j) != 59 || (v < 32 && !space(v.to_u8())) || v > 1114111 || (v >= 55296 && v <= 57343)) {
+                out.push("&")
+                continue
+            }
+            if j != first {
+                if v == 0 || v > 1114111 || (v >= 55296 && v <= 57343) { v = 65533 }
+                if !strict && v >= 128 && v < 160 { out.push(std.text.from_scalar(std.text.windows_1252_char(v.to_u8()))) }
+                else { out.push(std.text.from_scalar(v.to_u32())) }
+                i = j
+                if byte(s, i) == ';' { i += 1 }
+                continue
+            }
+        } else {
+            while j < s.len() && j-i < 32 && (letter(s.byte(j)) || digit(s.byte(j))) { j += 1 }
+            if byte(s, j) == ';' { j += 1 }
+            while j > i {
+                if strict && byte(s,j-1) != 59 { break }
+                let v = named(s[i..j])
+                if !v.is_empty() {
+                    let c = byte(s, j)
+                    if attribute && byte(s, j-1) != ';' && (letter(c) || digit(c) || c == '=') { break }
+                    out.push(v)
+                    i = j
+                    break
+                }
+                j -= 1
+            }
+            if i > at+1 { continue }
+        }
+        out.push("&")
+    }
+    out
+}
+fn skip(s: str, mut i: u64) {
+    while i < s.len() && space(s.byte(i)) { i += 1 }
+}
+fn delim(c: u8) -> bool { space(c) || c == '/' || c == '>' }
+pub fn token(s: str, mut i: u64, raw: str, foreign: bool) -> Node fails { Limit } {
+    let start = i
+    if i >= s.len() { return Node { tag: "#eof" } }
+    if !raw.is_empty() {
+        if raw == "#cdata" {
+            let stop = s.find_from("]]>",i) ?? s.len()
+            i = if stop == s.len() { stop } else { stop+3 }
+            return Node { tag: "#text", data: s[start..stop].clone() }
+        }
+        let rc = raw.starts_with("#rc:")
+        let end = if rc { "</${raw[4..]}" } else { "</${raw}" }
+        let escaped = false
+        let double = false
+        while i < s.len() {
+            if raw == "script" {
+                if s.byte(i) == 45 && s[i..].starts_with("-->") { escaped = false; double = false }
+                if s.byte(i) == 60 && s[i..].starts_with("<!--") { escaped = true }
+                if escaped && s.byte(i) == 60 && i+7 < s.len() && delim(s.byte(i+7)) && s.is_char_boundary(i+7) && lower(s[i..i+7]) == "<script" { double = true }
+            }
+            if s.byte(i) != 60 { i += 1; continue }
+            if raw != "plaintext" && i+end.len() < s.len() && delim(s.byte(i+end.len())) && s.is_char_boundary(i+end.len()) && lower(s[i..i+end.len()]) == end { if !double { break }; double = false }
+            i += 1
+        }
+        if i > start {
+            let t = s[start..i].clone().replace("\0", "�")
+            return Node { tag: "#text", data: if rc || one(raw,"title textarea") { decode(t,false) } else { move t } }
+        }
+    }
+    if s.byte(i) != '<' {
+        i = s.find_from("<", i) ?? s.len()
+        return Node { tag: "#text", data: decode(s[start..i], false) }
+    }
+    i += 1
+    let close = byte(s,i) == '/'
+    if close { i += 1 }
+    if !letter(byte(s,i)) {
+        if s[i..].starts_with("!--") {
+            i += 3
+            let a = i
+            if byte(s,i) == '>' { i += 1; return Node { tag: "#comment" } }
+            if s[i..].starts_with("->") { i += 2; return Node { tag: "#comment" } }
+            while i < s.len() && (s.byte(i) != 45 || (!s[i..].starts_with("-->") && !s[i..].starts_with("--!>"))) { i += 1 }
+            let b = i
+            if b == s.len() {
+                if s[a..].ends_with("--!") { b -= 3 }
+                else if s[a..].ends_with("--") { b -= 2 }
+                else if s[a..].ends_with("-") { b -= 1 }
+            }
+            if i < s.len() { i += if byte(s,i+2) == '!' { 4 } else { 3 } }
+            return Node { tag: "#comment", data: s[a..b].clone().replace("\0","�") }
+        }
+        if foreign && s[i..].starts_with("![CDATA[") {
+            i += 8
+            let a = i
+            i = s.find_from("]]>", i) ?? s.len()
+            let b = i
+            if i < s.len() { i += 3 }
+            return Node { tag: "#text", data: s[a..b].clone() }
+        }
+        if close || byte(s,i) == '!' || byte(s,i) == '?' {
+            if close && i == s.len() { return Node { tag: "#text", data: "</" } }
+            if close && byte(s,i) == '>' { i += 1; return Node { tag: "#skip" } }
+            if byte(s,i) == '!' && !close { i += 1 }
+            let a = i
+            i = s.find_from(">",i) ?? s.len()
+            let b = i
+            if i < s.len() { i += 1 }
+            if !close && byte(s,a-1) == '!' && b-a >= 7 && s.is_char_boundary(a+7) && lower(s[a..a+7]) == "doctype" {
+                return doctype(s[a+7..b],b < s.len())?
+            }
+            return Node { tag: "#comment", data: s[a..b].clone().replace("\0","�") }
+        }
+        return Node { tag: "#text", data: "<" }
+    }
+    let a = i
+    while i < s.len() && !delim(s.byte(i)) { i += 1 }
+    let name = lower(s[a..i]).replace("\0","�")
+    let n = Node { tag: if close { "/${name}" } else { move name } }
+    while i < s.len() {
+        skip(s,mut i)
+        if byte(s,i) == '/' {
+            i += 1
+            if byte(s,i) == '>' { n.closed = true }
+            continue
+        }
+        if byte(s,i) == '>' { i += 1; return move n }
+        if i == s.len() { break }
+        let k = i
+        i += 1
+        while i < s.len() && !delim(s.byte(i)) && s.byte(i) != '=' { i += 1 }
+        let key = lower(s[k..i]).replace("\0","�")
+        skip(s,mut i)
+        let value = ""
+        if byte(s,i) == '=' {
+            i += 1
+            skip(s,mut i)
+            let q = byte(s,i)
+            let quoted = q == 34 || q == 39
+            if quoted { i += 1 }
+            let v = i
+            while i < s.len() {
+                let c = s.byte(i)
+                if (if quoted { c == q } else { space(c) || c == '>' }) { break }
+                i += 1
+            }
+            value = decode(s[v..i],true).replace("\0","�")
+            if quoted && i < s.len() { i += 1 }
+        }
+        if !has(n,key) { set(mut n,key,value)? }
+    }
+    Node { tag: "#eof" }
+}
+// The tokenizer preserves missing versus empty identifiers. closed records
+// force-quirks for doctypes, self-closing for start tags.
+fn doctype(s: str, terminated: bool) -> Node fails { Limit } {
+    let i: u64 = 0
+    skip(s,mut i)
+    let a = i
+    while i < s.len() && !space(s.byte(i)) { i += 1 }
+    let n = Node { tag: "#doctype", data: lower(s[a..i]).replace("\0","�"), closed: !terminated || i == a }
+    skip(s,mut i)
+    if i == s.len() { return move n }
+    if i+6 > s.len() || !s.is_char_boundary(i+6) { n.closed = true; return move n }
+    let kind = lower(s[i..i+6])
+    if kind != "system" && kind != "public" { n.closed = true; return move n }
+    i += 6
+    for key in ["public","system"] {
+        if key == "public" && kind == "system" { continue }
+        skip(s,mut i)
+        let q = byte(s,i)
+        if q != 34 && q != 39 { n.closed = true; break }
+        i += 1
+        let start = i
+        while i < s.len() && s.byte(i) != q { i += 1 }
+        set(mut n,key,s[start..i].clone().replace("\0","�"))?
+        if i == s.len() { n.closed = true; break }
+        i += 1
+        skip(s,mut i)
+        if i == s.len() { break }
+        if key == "system" { n.closed = false }
+    }
+    move n
+}

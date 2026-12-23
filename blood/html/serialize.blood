@@ -1,0 +1,47 @@
+namespace html
+
+fn escape(s: str, attribute: bool) -> str {
+    let a = s.replace("&","&amp;").replace(" ","&nbsp;")
+    if attribute { a.replace("\"","&quot;").replace("<","&lt;").replace(">","&gt;") } else { a.replace("<","&lt;").replace(">","&gt;") }
+}
+pub fn inner(d: Dom, root: u64) -> str {
+    let out = ""
+    let i = d.nodes[root].first
+    while i != 0 {
+        let t = d.nodes[i].tag.clone()
+        let data = d.nodes[i].data.clone()
+        if t == "#text" {
+            if one(d.nodes[d.nodes[i].parent].tag,"script style xmp iframe noembed noframes plaintext") { out.push(data) }
+            else { out.push(escape(data,false)) }
+        } else if t == "#comment" { out.push("<!--${data}-->") }
+        else if t == "#doctype" { out.push("<!DOCTYPE ${data}>") }
+        else {
+            out.push("<${t}")
+            for a in d.nodes[i].attrs { out.push(" ${a.key}=\"${escape(a.value,true)}\"") }
+            out.push(">")
+            if d.nodes[i].first != 0 { i = d.nodes[i].first; continue }
+        }
+        while i != root {
+            let name = d.nodes[i].tag.clone()
+            if !name.starts_with("#") && (!void_tag(name) || !d.nodes[i].ns.is_empty()) { out.push("</${name}>") }
+            if d.nodes[i].next != 0 { break }
+            i = d.nodes[i].parent
+        }
+        if i == root { break }
+        i = d.nodes[i].next
+    }
+    out
+}
+test "implied tags and character references" {
+    let d = parse("<p>é&amp;&#x80;&colon;&NotEqualTilde;<p>x")?
+    assert inner(d,0) == "<html><head></head><body><p>é&amp;€:≂̸</p><p>x</p></body></html>"
+}
+test "foster and formatting reconstruction" {
+    let d = parse("<table>bad<tr><td>x</table><b><i>1</b>2</i>")?
+    assert inner(d,0).contains("bad<table><tbody><tr><td>x</td></tr></tbody></table><b><i>1</i></b><i>2</i>")
+}
+test "selectors and raw text" {
+    let d = parse("<script>a<b && c</script><aside class=x><a href=q rel='other footnote'>a")?
+    assert select(d,".x a[href][rel~=footnote]").len() == 1
+    assert inner(d,0).contains("a<b && c")
+}

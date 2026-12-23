@@ -1,0 +1,201 @@
+/// Core entry, highlight, page, and library contract types, ported from `SourceEntry.swift`.
+namespace sources
+
+/// Optional cooperative cancellation check service (defaults to never cancelled).
+pub shareable service Cancellation default NeverCancelled {
+    fn is_cancelled() -> bool;
+}
+
+pub layer NeverCancelled: Cancellation {
+    fn is_cancelled() -> bool { false }
+}
+
+pub fn check_cancelled() needs { Cancellation } fails { SourceFailure } {
+    if Cancellation.is_cancelled() {
+        fail SourceFailure { message: "Cancelled." }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SourceChannel {
+    Feed
+    Newsletter
+}
+
+pub fn SourceChannel.raw(c: SourceChannel) -> str {
+    match c {
+        .Feed => "feed",
+        .Newsletter => "newsletter",
+    }
+}
+
+pub fn SourceChannel.from_raw(s: str) -> Option<SourceChannel> {
+    if s == "feed" { .Some(.Feed) }
+    else if s == "newsletter" { .Some(.Newsletter) }
+    else { .None }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SourceFormat {
+    Article
+    Pdf
+    Epub
+    Highlights
+}
+
+pub fn SourceFormat.raw(f: SourceFormat) -> str {
+    match f {
+        .Article => "article",
+        .Pdf => "pdf",
+        .Epub => "epub",
+        .Highlights => "highlights",
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub struct SourceMark {
+    id: str
+    text: str
+    note: Option<str> = .None
+    made: Option<Date> = .None
+}
+
+@derive(Eq, Show)
+pub struct SourceEntry {
+    id: str
+    title: str
+    url: Option<str> = .None
+    format: SourceFormat = .Article
+    channel: Option<SourceChannel> = .None
+    author: Option<str> = .None
+    html: Option<str> = .None
+    file_url: Option<str> = .None
+    collection: Option<str> = .None
+    tags: Vec<str> = []
+    archived: bool = false
+    progress: Option<f64> = .None
+    highlights: Vec<SourceMark> = []
+}
+
+@derive(Eq, Show)
+pub struct SourcePage {
+    entries: Vec<SourceEntry>
+    next: Option<str> = .None
+}
+
+// MARK: - Library Interface Types (matching InklingFFI / books)
+
+@derive(Copy, Eq, Show)
+pub enum BookKind {
+    Article
+    Epub
+    Pdf
+}
+
+@derive(Eq, Show)
+pub struct BookSource {
+    url: str
+    site: Option<str> = .None
+    published: Option<str> = .None
+    excerpt: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct Chapter {
+    title: Option<str> = .None
+    label: str
+    text: str
+}
+
+@derive(Eq, Show)
+pub struct Book {
+    id: str
+    title: str
+    author: Option<str> = .None
+    kind: BookKind
+    source: Option<BookSource> = .None
+    chapters: Vec<Chapter>
+}
+
+@derive(Eq, Show)
+pub struct Passage {
+    chapter: u32
+    start: u64
+    end: u64
+    words: str
+    made: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct LibraryItem {
+    id: str
+    title: str
+    kind: BookKind
+    chapters: u32 = 1u32
+    progress: f32 = 0.0f32
+    archived: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub enum SourceInput {
+    Page { url: str, html: str }
+    File { path: str }
+}
+
+@derive(Eq, Show)
+pub struct SourceAddition {
+    item: LibraryItem
+    added: bool
+}
+
+/// Picture fetcher service called while saving an article.
+pub service PictureFetch {
+    fn fetch(url: str) -> Option<Vec<u8>>;
+}
+
+pub layer NoPictures: PictureFetch {
+    fn fetch(_url: str) -> Option<Vec<u8>> { .None }
+}
+
+/// Small service contract for the library calls made by `SourceLibrary` and `SourceImporter`.
+/// Implemented by `books` in production and by a fake layer in tests.
+pub service LibraryStore {
+    fn article_identifier(url: str) -> str;
+    fn existing_item(id: str) -> Option<LibraryItem>;
+    fn items() -> Vec<LibraryItem>;
+    fn book(id: str) -> Book fails { SourceFailure };
+    fn import_source(input: SourceInput, progress: f32, archived: bool) -> SourceAddition fails { SourceFailure };
+    fn set_position(id: str, chapter: u32, fraction: f32) fails { SourceFailure };
+}
+
+/// Reader and Kindle positions are not byte offsets into Inkling's saved
+/// Markdown. Only offer a jump when the quotation identifies one passage.
+pub fn SourceMark.passage(mark: SourceMark, book: Book) -> Option<Passage> needs { Cancellation } {
+    if mark.text.is_empty() { return .None }
+    let matched: Option<Passage> = .None
+    let index: u64 = 0u64
+    while index < book.chapters.len() {
+        if Cancellation.is_cancelled() { return .None }
+        let body = book.chapters[index].text
+        let first_opt: Option<u64> = try { .Some(body.find(mark.text)?) } catch { NotFound => .None }
+        if first_opt is .Some(offset) {
+            if matched is .Some(_) { return .None }
+            let next_start = offset + std.text.decode_char(body, offset).len
+            let dup_opt: Option<u64> = if next_start <= body.len() {
+                try { .Some(body.find_from(mark.text, next_start)?) } catch { NotFound => .None }
+            } else {
+                .None
+            }
+            if dup_opt is .Some(_) { return .None }
+            matched = .Some(Passage {
+                chapter: index.to_u32(),
+                start: offset,
+                end: offset + mark.text.len(),
+                words: mark.text.clone(),
+                made: 0u64,
+            })
+        }
+        index += 1u64
+    }
+    matched
+}

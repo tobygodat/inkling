@@ -1,0 +1,273 @@
+/// WebAssembly comparison & benchmark harness for `blood/feeds`.
+/// Built with:
+///   BLOOD_WASM_LD=... blood build feeds_wasm --target wasm32-unknown-unknown --emit cdylib -o out/feeds_wasm.wasm
+namespace feeds_wasm
+
+fn write_str_out(s: str, mut out: [u8]) -> u32 {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    if n <= out.len() {
+        for i in 0..n {
+            out[i] = bytes[i]
+        }
+    }
+    n.to_u32()
+}
+
+fn bytes_to_str_lossy(b: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(b)?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b)
+    }
+}
+
+@export("feeds_version")
+pub fn feeds_version(mut out: [u8]) -> u32 {
+    write_str_out(feeds.VERSION, mut out)
+}
+
+@export("feeds_parse_feed")
+pub fn feeds_parse_feed(xml_bytes: [u8], url_bytes: [u8], mut out: [u8]) -> u32 {
+    let xml = bytes_to_str_lossy(xml_bytes)
+    let url = bytes_to_str_lossy(url_bytes)
+    let parsed = feeds.xml.parse_feed(xml, url)
+    write_str_out(std.json.encode(parsed), mut out)
+}
+
+@export("feeds_parse_feed_bench")
+pub fn feeds_parse_feed_bench(xml_bytes: [u8], url_bytes: [u8]) -> u32 {
+    let xml = bytes_to_str_lossy(xml_bytes)
+    let url = bytes_to_str_lossy(url_bytes)
+    match feeds.xml.parse_feed(xml, url) {
+        .Some(f) => f.items.len().to_u32(),
+        .None => 0u32,
+    }
+}
+
+@export("feeds_discover_url")
+pub fn feeds_discover_url(html_bytes: [u8], url_bytes: [u8], mut out: [u8]) -> u32 {
+    let html = bytes_to_str_lossy(html_bytes)
+    let url = bytes_to_str_lossy(url_bytes)
+    let found = feeds.xml.discover_feed_url(html, url)
+    write_str_out(std.json.encode(found), mut out)
+}
+
+@derive(std.Json)
+struct WasmAttachmentSummary {
+    filename: Option<str>
+    mime_type: str
+    disposition: Option<str>
+    content_id: Option<str>
+    description: Option<str>
+    related: bool
+    rfc822_depth_exceeded: bool
+    method: Option<str>
+    content_len: u64
+    content_sha256: str
+}
+
+@derive(std.Json)
+struct WasmEmailSummary {
+    ok: bool
+    error_code: Option<str>
+    from: Option<feeds.address.ParsedAddress>
+    sender: Option<feeds.address.ParsedAddress>
+    to: Vec<feeds.address.ParsedAddress>
+    cc: Vec<feeds.address.ParsedAddress>
+    bcc: Vec<feeds.address.ParsedAddress>
+    reply_to: Vec<feeds.address.ParsedAddress>
+    delivered_to: Option<str>
+    return_path: Option<str>
+    subject: Option<str>
+    message_id: Option<str>
+    in_reply_to: Option<str>
+    references: Option<str>
+    date: Option<str>
+    html: Option<str>
+    text: Option<str>
+    attachments: Vec<WasmAttachmentSummary>
+}
+
+@export("feeds_parse_email")
+pub fn feeds_parse_email(raw: [u8], mut out: [u8]) -> u32 {
+    let summary = match feeds.mime.parse_email(raw) {
+        .Ok(email) => {
+            let atts: Vec<WasmAttachmentSummary> = []
+            for a in move email.attachments {
+                let clen = a.content.len()
+                let csha = feeds.sha256.hex_bytes(a.content)
+                atts.push(WasmAttachmentSummary {
+                    filename: a.filename,
+                    mime_type: a.mime_type,
+                    disposition: a.disposition,
+                    content_id: a.content_id,
+                    description: a.description,
+                    related: a.related,
+                    rfc822_depth_exceeded: a.rfc822_depth_exceeded,
+                    method: a.method,
+                    content_len: clen,
+                    content_sha256: csha,
+                })
+            }
+            WasmEmailSummary {
+                ok: true,
+                error_code: .None,
+                from: email.from,
+                sender: email.sender,
+                to: email.to,
+                cc: email.cc,
+                bcc: email.bcc,
+                reply_to: email.reply_to,
+                delivered_to: email.delivered_to,
+                return_path: email.return_path,
+                subject: email.subject,
+                message_id: email.message_id,
+                in_reply_to: email.in_reply_to,
+                references: email.references,
+                date: email.date,
+                html: email.html,
+                text: email.text,
+                attachments: atts,
+            }
+        }
+        .Err(err) => WasmEmailSummary {
+            ok: false,
+            error_code: .Some(err.code),
+            from: .None,
+            sender: .None,
+            to: [],
+            cc: [],
+            bcc: [],
+            reply_to: [],
+            delivered_to: .None,
+            return_path: .None,
+            subject: .None,
+            message_id: .None,
+            in_reply_to: .None,
+            references: .None,
+            date: .None,
+            html: .None,
+            text: .None,
+            attachments: [],
+        },
+    }
+    write_str_out(std.json.encode(summary), mut out)
+}
+
+@export("feeds_parse_email_bench")
+pub fn feeds_parse_email_bench(raw: [u8]) -> u32 {
+    match feeds.mime.parse_email(raw) {
+        .Ok(email) => (1 + email.attachments.len()).to_u32(),
+        .Err(_) => 0u32,
+    }
+}
+
+@derive(std.Json)
+struct WasmNewsletterReq {
+    from: str
+    to: str
+    raw_size: u64
+    header_message_id: Option<str>
+    configured: Option<str>
+    now_iso: str
+}
+
+@export("feeds_process_newsletter")
+pub fn feeds_process_newsletter(meta_json: [u8], raw_mail: [u8], mut out: [u8]) -> u32 {
+    let meta_str = bytes_to_str_lossy(meta_json)
+    let req = try {
+        std.json.decode<WasmNewsletterReq>(meta_str)?
+    } catch {
+        std.json.Bad { .. } => return write_str_out("{\"error\":\"bad_meta_json\"}", mut out)
+    }
+    let env = feeds.staging.NewsletterEnvelope {
+        from: req.from,
+        to: req.to,
+        raw_size: req.raw_size,
+        header_message_id: req.header_message_id,
+    }
+    let dec = feeds.staging.process_newsletter(env, req.configured, raw_mail, req.now_iso)
+    write_str_out(std.json.encode(dec), mut out)
+}
+
+@derive(std.Json)
+struct WasmSaveReq {
+    url: str
+    title: Option<str>
+    html: Option<str>
+}
+
+@derive(std.Json)
+struct WasmSaveResp {
+    ok: bool
+    status: u16
+    error: Option<str>
+    canonical_url: Option<str>
+    book_id: Option<str>
+    dedup_key: Option<str>
+    incoming_id: Option<str>
+    prepared_html: Option<str>
+    prepared_bytes: Option<u64>
+}
+
+@export("feeds_validate_save")
+pub fn feeds_validate_save(req_json: [u8], mut out: [u8]) -> u32 {
+    let req_str = bytes_to_str_lossy(req_json)
+    let req = try {
+        std.json.decode<WasmSaveReq>(req_str)?
+    } catch {
+        std.json.Bad { .. } => return write_str_out("{\"ok\":false,\"status\":400}", mut out)
+    }
+    let resp = match feeds.staging.validate_save_input(req.url, req.title, req.html) {
+        .Err(r) => WasmSaveResp {
+            ok: false,
+            status: r.status,
+            error: .Some(r.message),
+            canonical_url: .None,
+            book_id: .None,
+            dedup_key: .None,
+            incoming_id: .None,
+            prepared_html: .None,
+            prepared_bytes: .None,
+        },
+        .Ok(v) => match v.html {
+            .Some(raw_h) => match feeds.staging.prepare_saved_html(raw_h, v.title) {
+                .Err(r) => WasmSaveResp {
+                    ok: false,
+                    status: r.status,
+                    error: .Some(r.message),
+                    canonical_url: .Some(v.canonical_url),
+                    book_id: .Some(v.book_id),
+                    dedup_key: .Some(v.dedup_key),
+                    incoming_id: .Some(v.incoming_id),
+                    prepared_html: .None,
+                    prepared_bytes: .None,
+                },
+                .Ok(p) => WasmSaveResp {
+                    ok: true,
+                    status: 200,
+                    error: .None,
+                    canonical_url: .Some(v.canonical_url),
+                    book_id: .Some(v.book_id),
+                    dedup_key: .Some(v.dedup_key),
+                    incoming_id: .Some(v.incoming_id),
+                    prepared_html: .Some(p.html),
+                    prepared_bytes: .Some(p.bytes),
+                },
+            },
+            .None => WasmSaveResp {
+                ok: true,
+                status: 200,
+                error: .None,
+                canonical_url: .Some(v.canonical_url),
+                book_id: .Some(v.book_id),
+                dedup_key: .Some(v.dedup_key),
+                incoming_id: .Some(v.incoming_id),
+                prepared_html: .None,
+                prepared_bytes: .None,
+            },
+        },
+    }
+    write_str_out(std.json.encode(resp), mut out)
+}

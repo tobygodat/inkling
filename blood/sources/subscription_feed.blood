@@ -1,0 +1,795 @@
+/// RSS, Atom, RDF, Substack, and LessWrong feed resolution, discovery, and bounded XML parsing,
+/// ported from `SubscriptionFeed.swift`.
+namespace sources
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SubscriptionFeedKind {
+    Curated
+    Frontpage
+    Author
+    Topic
+    Substack
+    Rss
+}
+
+@derive(Eq, Show)
+pub struct SubscriptionFeedResult {
+    name: str
+    address: str
+    entries: Vec<SourceEntry>
+}
+
+pub fn subscription_feed_resolve(
+    input: str,
+    kind: SubscriptionFeedKind,
+) -> str needs { host.Http, std.sys.Clock, Cancellation } fails { SourceFailure } {
+    let value = trim_ws(input)
+    match kind {
+        .Curated => "https://www.lesswrong.com/feed.xml?view=curated",
+        .Frontpage => "https://www.lesswrong.com/feed.xml?view=frontpage",
+        .Rss | .Substack => {
+            if value.is_empty() {
+                fail SourceFailure { message: "Paste a public site or feed address." }
+            }
+            let link = value.clone()
+            if kind == SubscriptionFeedKind.Substack && !value.contains(".") {
+                link = "${link}.substack.com"
+            }
+            if !link.contains("://") {
+                link = "https://${link}"
+            }
+            let .Some(cleaned) = source_address_cleaned(link) else {
+                fail SourceFailure { message: "Paste a public site or feed address." }
+            }
+            if kind == SubscriptionFeedKind.Rss {
+                return cleaned
+            }
+            let .Some(parts) = UrlParts.parse(cleaned) else {
+                fail SourceFailure { message: "Check the publication address." }
+            }
+            parts.query = .None
+            parts.path = "/feed"
+            parts.to_string()
+        },
+        .Author | .Topic => {
+            let is_author = kind == SubscriptionFeedKind.Author
+            let err_msg = if is_author { "Paste a LessWrong author profile." } else { "Paste a LessWrong topic page." }
+            let slug: str = if value.contains("/") {
+                let link = if value.contains("://") { value.clone() } else { "https://${value}" }
+                let .Some(cleaned) = source_address_cleaned(link) else {
+                    fail SourceFailure { message: err_msg }
+                }
+                let .Some(parts) = UrlParts.parse(cleaned) else {
+                    fail SourceFailure { message: err_msg }
+                }
+                let h = parts.host ?? ""
+                if h != "www.lesswrong.com" && h != "lesswrong.com" {
+                    fail SourceFailure { message: err_msg }
+                }
+                let comps = url_path_components(parts.path)
+                if comps.len() != 3u64 {
+                    fail SourceFailure { message: err_msg }
+                }
+                let seg1 = comps[1]
+                let valid_prefix = if is_author { seg1 == "users" } else { seg1 == "w" || seg1 == "tag" }
+                if !valid_prefix {
+                    fail SourceFailure { message: err_msg }
+                }
+                url_last_path_component(parts.path)
+            } else {
+                std.text.lower(value).replace(" ", "-")
+            }
+
+            if slug.is_empty() || slug.len() > 160u64 || !is_valid_lw_slug(slug) {
+                fail SourceFailure { message: err_msg }
+            }
+
+            let kind_seg = if is_author { "users" } else { "w" }
+            let page_url = "https://www.lesswrong.com/${kind_seg}/${slug}"
+            let req = host.Request { url: page_url, redirects: false }
+            let data = source_network_send(req)?
+            let html = std.text.from_utf8_lossy(data)
+
+            // The advertised RSS URL is for the whole site. Use the matching
+            // profile's own ID, never the adjacent userId of a topic's author.
+            let .Some(id) = find_lesswrong_id(html, slug) else {
+                let what = if is_author { "author" } else { "topic" }
+                fail SourceFailure { message: "Couldn’t find that LessWrong ${what}. Check the address." }
+            }
+            if is_author {
+                "https://www.lesswrong.com/feed.xml?userId=${id}"
+            } else {
+                "https://www.lesswrong.com/feed.xml?view=tagRelevance&tagId=${id}"
+            }
+        },
+    }
+}
+
+fn is_valid_lw_slug(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let dec = std.text.decode_char(s, i)
+        i += dec.len
+        let c = dec.c
+        if !(is_unicode_alnum(c) || c == 0x2du32 || c == 0x5fu32) {
+            return false
+        }
+    }
+    true
+}
+
+/// Matches `"_id"\s*:\s*"([a-zA-Z0-9]{17})"[^{}]{0,512}?"slug"\s*:\s*"([^"]{1,160})"`
+/// and returns the first captured 17-char ID whose slug matches `target_slug` case-insensitively.
+pub fn find_lesswrong_id(html: str, target_slug: str) -> Option<str> {
+    let b: [u8] = html
+    let n = b.len
+    let target_lower = std.text.lower(target_slug)
+    let pos: u64 = 0u64
+
+    while pos + 5u64 < n {
+        // Find `"_id"`
+        let found = try { html.find_from("\"_id\"", pos)? } catch { NotFound => return .None }
+        pos = found + 5u64
+        let cur = skip_ws_bytes(b, pos)
+        if cur >= n || b[cur] != ':' { continue }
+        cur = skip_ws_bytes(b, cur + 1u64)
+        if cur >= n || b[cur] != '"' { continue }
+        cur += 1u64
+        if cur + 17u64 >= n { continue }
+        let id_start = cur
+        let ok_id = true
+        let k: u64 = 0u64
+        while k < 17u64 {
+            if !std.text.is_ascii_alnum(b[cur + k]) {
+                ok_id = false
+                break
+            }
+            k += 1u64
+        }
+        if !ok_id || b[cur + 17u64] != '"' { continue }
+        let id_str = html[id_start..id_start + 17u64].clone()
+        cur = id_start + 18u64
+
+        // Scan up to 512 scalars without crossing '{' or '}' for `"slug"\s*:\s*"([^"]{1,160})"`.
+        let steps: u64 = 0u64
+        let matched_slug = false
+        while cur < n && steps <= 512u64 {
+            if b[cur] == '{' || b[cur] == '}' { break }
+            if b[cur] == '"' && bytes_starts_with(b, cur, "\"slug\"") {
+                let s_cur = skip_ws_bytes(b, cur + 6u64)
+                if s_cur < n && b[s_cur] == ':' {
+                    s_cur = skip_ws_bytes(b, s_cur + 1u64)
+                    if s_cur < n && b[s_cur] == '"' {
+                        s_cur += 1u64
+                        let slug_start = s_cur
+                        let slug_scalars: u64 = 0u64
+                        while s_cur < n && b[s_cur] != '"' && slug_scalars <= 160u64 {
+                            let dec = std.text.decode_char(html, s_cur)
+                            s_cur += dec.len
+                            slug_scalars += 1u64
+                        }
+                        if s_cur < n && b[s_cur] == '"' && slug_scalars >= 1u64 && slug_scalars <= 160u64 {
+                            let found_slug = html[slug_start..s_cur].clone()
+                            if std.text.lower(found_slug) == target_lower {
+                                matched_slug = true
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            let dec = std.text.decode_char(html, cur)
+            cur += dec.len
+            steps += 1u64
+        }
+        if matched_slug {
+            return .Some(id_str)
+        }
+    }
+    .None
+}
+
+fn skip_ws_bytes(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i < b.len && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+        i += 1u64
+    }
+    i
+}
+
+pub fn subscription_feed_read(
+    url: str,
+) -> SubscriptionFeedResult needs { host.Http, std.sys.Clock, Cancellation, std.sys.Random } fails { SourceFailure } {
+    let address = url.clone()
+    let step: u64 = 0u64
+    while step <= 1u64 {
+        if !source_address_allowed(address) { break }
+        let req = host.Request {
+            method: "GET",
+            url: address.clone(),
+            headers: [host.Header {
+                name: "Accept",
+                value: "application/rss+xml, application/atom+xml, application/xml, text/xml, text/html",
+            }],
+            redirects: false,
+        }
+        let body = source_network_send(req)?
+        if feed_parse(body, address) is .Some(feed) {
+            return feed
+        }
+        if step == 0u64 {
+            if feed_discover(body, address) is .Some(discovered) {
+                address = discovered
+                step += 1u64
+                continue
+            }
+        }
+        break
+    }
+    fail SourceFailure { message: "No readable RSS or Atom feed was found at this address." }
+}
+
+/// Discovers `<link rel="alternate" type="application/rss+xml|atom+xml" href="...">` in the first 512 KiB.
+pub fn feed_discover(data: [u8], base_url: str) -> Option<str> {
+    let .Some(base) = UrlParts.parse(base_url) else { return .None }
+    let limit = if data.len < 512u64 * 1024u64 { data.len } else { 512u64 * 1024u64 }
+    let head = std.text.from_utf8_lossy(data[0..limit])
+    let b: [u8] = head
+    let n = b.len
+    let pos: u64 = 0u64
+
+    while pos < n {
+        if b[pos] != '<' {
+            pos += 1u64
+            continue
+        }
+        if pos + 5u64 < n && equals_ascii_lower(b[pos + 1u64..pos + 5u64], "link") {
+            let after_name = pos + 5u64
+            if after_name < n && !is_word_byte(b[after_name]) {
+                let end = after_name
+                let steps: u64 = 0u64
+                while end < n && b[end] != '>' && steps < 4096u64 {
+                    end += 1u64
+                    steps += 1u64
+                }
+                if end < n && b[end] == '>' && steps >= 1u64 && steps <= 4096u64 {
+                    let tag_str = head[pos..end + 1u64].clone()
+                    let lower = std.text.lower(tag_str)
+                    if lower.contains("alternate") && (lower.contains("rss+xml") || lower.contains("atom+xml")) {
+                        if extract_href_attr(tag_str) is .Some(raw_href) {
+                            let unescaped = raw_href.replace("&amp;", "&")
+                            if resolve_relative_url(unescaped, base) is .Some(resolved) {
+                                let abs_url = resolved.to_string()
+                                if source_address_allowed(abs_url) {
+                                    return .Some(abs_url)
+                                }
+                            }
+                        }
+                    }
+                    pos = end + 1u64
+                    continue
+                }
+            }
+        }
+        pos += 1u64
+    }
+    .None
+}
+
+fn is_word_byte(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '_'
+}
+
+fn extract_href_attr(tag: str) -> Option<str> {
+    let b: [u8] = tag
+    let n = b.len
+    let i: u64 = 0u64
+    while i + 4u64 < n {
+        let boundary_before = i == 0u64 || !is_word_byte(b[i - 1u64])
+        if boundary_before && equals_ascii_lower(b[i..i + 4u64], "href") {
+            let j = skip_ws_bytes(b, i + 4u64)
+            if j < n && b[j] == '=' {
+                j = skip_ws_bytes(b, j + 1u64)
+                if j < n && (b[j] == '"' || b[j] == '\'') {
+                    let q = b[j]
+                    j += 1u64
+                    let start = j
+                    while j < n && b[j] != q { j += 1u64 }
+                    if j < n && j > start {
+                        return .Some(tag[start..j].clone())
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// MARK: - Bounded XML 1.0 RSS / Atom / RDF Feed Parser (matching Foundation `XMLParser`)
+
+const MAX_XML_DEPTH: u64 = 60u64
+const MAX_XML_BUFFER: u64 = 25u64 * 1024u64 * 1024u64
+
+struct FeedParserState {
+    url: str
+    base_parts: UrlParts
+    path: Vec<str>
+    valid: bool
+    name: str
+    current: Option<std.SecureMap<str, str>>
+    entries: Vec<SourceEntry>
+    seen: std.SecureMap<str, bool>
+    buffer: std.bytes.Bytes
+    aborted: bool
+}
+
+fn make_str_str_map() -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {
+    std.SecureMap.new<str, str>()?
+}
+
+/// Parses RSS 2.0, Atom 1.0, or RDF 1.0 XML bytes matching `FeedParser.parse(_:url:)`.
+pub fn feed_parse(data: [u8], url: str) -> Option<SubscriptionFeedResult> needs { std.sys.Random } {
+    try {
+        feed_parse_inner(data, url)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn feed_parse_inner(data: [u8], url: str) -> Option<SubscriptionFeedResult> needs { std.sys.Random } fails { std.sys.IoError } {
+    let .Some(base_parts) = UrlParts.parse(url) else { return .None }
+    let prefix_len = if data.len < 8192u64 { data.len } else { 8192u64 }
+    let prefix = std.text.lower(std.text.from_utf8_lossy(data[0..prefix_len]))
+    if !(prefix.contains("<rss") || prefix.contains("<feed") || prefix.contains("<rdf:rdf")) {
+        return .None
+    }
+    if prefix.contains("<!entity") {
+        return .None
+    }
+
+    // Strict UTF-8 (or BOM-prefixed UTF-8) as XMLParser expects.
+    let start_off: u64 = if data.len >= 3u64 && data[0] == 0xefu8 && data[1] == 0xbbu8 && data[2] == 0xbfu8 {
+        3u64
+    } else {
+        0u64
+    }
+    let slice = data[start_off..data.len]
+    let valid_utf8 = try { std.bytes.validate_utf8(slice)?; true } catch { std.Malformed { .. } => false }
+    if !valid_utf8 { return .None }
+
+    let st = FeedParserState {
+        url: url.clone(),
+        base_parts,
+        path: [],
+        valid: false,
+        name: "",
+        current: .None,
+        entries: [],
+        seen: make_str_set()?,
+        buffer: std.bytes.Bytes.new(),
+        aborted: false,
+    }
+
+    if !parse_xml_document(slice, mut st)? || st.aborted || !st.valid {
+        return .None
+    }
+    let feed_name = if st.name.is_empty() {
+        st.base_parts.host ?? "Feed"
+    } else {
+        st.name
+    }
+    .Some(SubscriptionFeedResult {
+        name: feed_name,
+        address: url.clone(),
+        entries: st.entries,
+    })
+}
+
+fn parse_xml_document(b: [u8], mut st: FeedParserState) -> bool needs { std.sys.Random } fails { std.sys.IoError } {
+    let n = b.len
+    let pos: u64 = 0u64
+    let seen_root = false
+    let root_closed = false
+
+    while pos < n && !st.aborted {
+        let ch = b[pos]
+        if ch == 0u8 { return false }
+
+        if ch != '<' {
+            let text_start = pos
+            while pos < n && b[pos] != '<' {
+                let c = b[pos]
+                if c == 0u8 { return false }
+                // XML 1.0 forbids "]]>" inside text content.
+                if c == ']' && pos + 2u64 < n && b[pos + 1u64] == ']' && b[pos + 2u64] == '>' {
+                    return false
+                }
+                pos += 1u64
+            }
+            if st.path.is_empty() {
+                // Only XML whitespace allowed outside the root element.
+                if !is_all_xml_ws(b[text_start..pos]) { return false }
+            } else {
+                if !append_xml_text_decoded(b[text_start..pos], mut st.buffer) { return false }
+            }
+            continue
+        }
+
+        // Reject stray '<' at EOF.
+        if pos + 1u64 >= n { return false }
+        let next = b[pos + 1u64]
+
+        if next == '?' {
+            // Processing instruction / XML declaration: <?target ...?>
+            let pi_end = find_bytes_pair(b, pos + 2u64, '?', '>')
+            let .Some(end_idx) = pi_end else { return false }
+            pos = end_idx + 2u64
+            continue
+        }
+
+        if next == '!' {
+            if bytes_starts_with(b, pos, "<!--") {
+                let c_pos = pos + 4u64
+                let found_end = false
+                while c_pos + 2u64 < n {
+                    if b[c_pos] == '-' && b[c_pos + 1u64] == '-' {
+                        if b[c_pos + 2u64] == '>' {
+                            pos = c_pos + 3u64
+                            found_end = true
+                            break
+                        }
+                        // "--" inside XML comment is ill-formed in XML 1.0.
+                        return false
+                    }
+                    c_pos += 1u64
+                }
+                if !found_end { return false }
+                continue
+            }
+            if bytes_starts_with(b, pos, "<![CDATA[") {
+                if st.path.is_empty() { return false }
+                let cd_start = pos + 9u64
+                let cd_end = find_cdata_end(b, cd_start)
+                let .Some(end_idx) = cd_end else { return false }
+                let cdata = b[cd_start..end_idx]
+                if st.buffer.len() + cdata.len <= MAX_XML_BUFFER {
+                    st.buffer.push_bytes(cdata)
+                }
+                pos = end_idx + 3u64
+                continue
+            }
+            if bytes_starts_with(b, pos, "<!DOCTYPE") {
+                if seen_root { return false }
+                let d_pos = pos + 9u64
+                let depth: u64 = 1u64
+                let in_quote: u8 = 0u8
+                while d_pos < n && depth > 0u64 {
+                    let c = b[d_pos]
+                    if in_quote != 0u8 {
+                        if c == in_quote { in_quote = 0u8 }
+                    } else if c == '"' || c == '\'' {
+                        in_quote = c
+                    } else if c == '<' {
+                        // Reject any <!ENTITY inside DOCTYPE internal subset.
+                        if d_pos + 8u64 <= n && equals_ascii_lower(b[d_pos..d_pos + 8u64], "<!entity") {
+                            return false
+                        }
+                        depth += 1u64
+                    } else if c == '>' {
+                        depth -= 1u64
+                    }
+                    d_pos += 1u64
+                }
+                if depth != 0u64 { return false }
+                pos = d_pos
+                continue
+            }
+            return false
+        }
+
+        if next == '/' {
+            // Closing tag: </name ws*>
+            let name_start = pos + 2u64
+            let cur = scan_xml_name(b, name_start)
+            if cur == name_start { return false }
+            let raw_name = std.text.from_utf8_lossy(b[name_start..cur])
+            cur = skip_xml_ws(b, cur)
+            if cur >= n || b[cur] != '>' { return false }
+            pos = cur + 1u64
+
+            let tag_lower = std.text.lower(raw_name)
+            if st.path.is_empty() { return false }
+            let expected = st.path[st.path.len() - 1u64].clone()
+            if expected != tag_lower { return false }
+            feed_did_end_element(mut st)
+            if st.path.is_empty() { root_closed = true }
+            continue
+        }
+
+        // Opening tag: <name attrs... [/]>
+        if root_closed { return false }
+        let name_start = pos + 1u64
+        let cur = scan_xml_name(b, name_start)
+        if cur == name_start { return false }
+        let raw_name = std.text.from_utf8_lossy(b[name_start..cur])
+        let attrs = make_str_str_map()?
+        let self_closing = false
+
+        while true {
+            let ws_start = cur
+            cur = skip_xml_ws(b, cur)
+            if cur >= n { return false }
+            if b[cur] == '>' {
+                cur += 1u64
+                break
+            }
+            if b[cur] == '/' {
+                if cur + 1u64 >= n || b[cur + 1u64] != '>' { return false }
+                self_closing = true
+                cur += 2u64
+                break
+            }
+            if cur == ws_start { return false }
+            let a_start = cur
+            cur = scan_xml_name(b, cur)
+            if cur == a_start { return false }
+            let a_name = std.text.from_utf8_lossy(b[a_start..cur])
+            cur = skip_xml_ws(b, cur)
+            if cur >= n || b[cur] != '=' { return false }
+            cur = skip_xml_ws(b, cur + 1u64)
+            if cur >= n || (b[cur] != '"' && b[cur] != '\'') { return false }
+            let quote = b[cur]
+            cur += 1u64
+            let v_start = cur
+            while cur < n && b[cur] != quote {
+                if b[cur] == '<' || b[cur] == 0u8 { return false }
+                cur += 1u64
+            }
+            if cur >= n { return false }
+            let val_buf = std.bytes.Bytes.new()
+            if !append_xml_text_decoded(b[v_start..cur], mut val_buf) { return false }
+            let a_val = std.text.from_utf8_lossy(val_buf.view_of())
+            cur += 1u64
+            if attrs.contains_str(a_name) { return false }
+            attrs.insert(move a_name, move a_val)
+        }
+
+        pos = cur
+        seen_root = true
+        feed_did_start_element(mut st, raw_name, attrs)?
+        if st.aborted { return false }
+        if self_closing {
+            feed_did_end_element(mut st)
+            if st.path.is_empty() { root_closed = true }
+        }
+    }
+
+    seen_root && st.path.is_empty()
+}
+
+fn feed_did_start_element(
+    mut st: FeedParserState,
+    name: str,
+    attrs: std.SecureMap<str, str>,
+) needs { std.sys.Random } fails { std.sys.IoError } {
+    let tag = std.text.lower(name)
+    if st.path.is_empty() {
+        st.valid = tag == "rss" || tag == "rdf:rdf" || tag == "feed"
+    }
+    if st.path.len() > MAX_XML_DEPTH {
+        st.aborted = true
+        return
+    }
+    if tag == "entry" || tag == "item" {
+        st.current = .Some(make_str_str_map()?)
+    }
+    if tag == "link" {
+        if attrs.get_cloned_str("href") is .Some(link) {
+            let rel = attrs.get_cloned_str("rel")
+            let ok_rel = match rel {
+                .None => true,
+                .Some(r) => r == "alternate",
+            }
+            if ok_rel {
+                let cur_opt = std.mem.replace(mut st.current, .None)
+                if cur_opt is .Some(row) {
+                    row.insert("link", move link)
+                    st.current = .Some(row)
+                }
+            }
+        }
+    }
+    st.path.push(tag)
+    st.buffer.clear()
+}
+
+fn feed_did_end_element(mut st: FeedParserState) {
+    let tag = try { st.path.pop()? } catch { NotFound => return }
+    let value = trim_ws(std.text.from_utf8_lossy(st.buffer.view_of()))
+    st.buffer.clear()
+
+    if tag == "item" || tag == "entry" {
+        let row_opt = std.mem.replace(mut st.current, .None)
+        let .Some(row) = row_opt else { return }
+        let link_opt: Option<str> = match row.get_cloned_str("link") {
+            .Some(v) => .Some(v),
+            .None => match row.get_cloned_str("guid") {
+                .Some(v) => .Some(v),
+                .None => row.get_cloned_str("id"),
+            },
+        }
+        let .Some(link) = link_opt else { return }
+        let .Some(expanded_parts) = resolve_relative_url(link, st.base_parts) else { return }
+        let .Some(article) = source_address_cleaned(expanded_parts.to_string()) else { return }
+        if article == st.url { return }
+        if st.seen.contains_str(article) { return }
+        st.seen.insert(article.clone(), true)
+
+        let body: Option<str> = match row.get_cloned_str("content:encoded") {
+            .Some(v) => .Some(v),
+            .None => match row.get_cloned_str("content") {
+                .Some(v) => .Some(v),
+                .None => match row.get_cloned_str("description") {
+                    .Some(v) => .Some(v),
+                    .None => row.get_cloned_str("summary"),
+                },
+            },
+        }
+        let host_fallback = match UrlParts.parse(article) {
+            .Some(p) => p.host ?? "Article",
+            .None => "Article",
+        }
+        let title = match row.get_cloned_str("title") {
+            .Some(t) => t,
+            .None => host_fallback,
+        }
+        let author: Option<str> = match row.get_cloned_str("dc:creator") {
+            .Some(a) => .Some(a),
+            .None => row.get_cloned_str("author"),
+        }
+        st.entries.push(SourceEntry {
+            id: article.clone(),
+            title,
+            url: .Some(article),
+            author,
+            html: body,
+        })
+    } else if !value.is_empty() {
+        let parent: str = if st.path.is_empty() { "" } else { st.path[st.path.len() - 1u64].clone() }
+        if st.current is .None && tag == "title" && st.name.is_empty()
+            && (parent == "feed" || parent == "channel") {
+            st.name = value
+        } else if tag == "name" && parent == "author" {
+            let cur_opt = std.mem.replace(mut st.current, .None)
+            if cur_opt is .Some(row) {
+                row.insert("author", move value)
+                st.current = .Some(row)
+            }
+        } else if parent == "item" || parent == "entry" {
+            let cur_opt = std.mem.replace(mut st.current, .None)
+            if cur_opt is .Some(row) {
+                row.insert(move tag, move value)
+                st.current = .Some(row)
+            }
+        }
+    }
+}
+
+fn is_xml_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+fn skip_xml_ws(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i < b.len && is_xml_ws_byte(b[i]) { i += 1u64 }
+    i
+}
+
+fn is_all_xml_ws(slice: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < slice.len {
+        if !is_xml_ws_byte(slice[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn scan_xml_name(b: [u8], start: u64) -> u64 {
+    let n = b.len
+    if start >= n { return start }
+    let first = b[start]
+    if !(is_ascii_letter(first) || first == '_' || first == ':' || first >= 0x80u8) {
+        return start
+    }
+    let i = start + 1u64
+    while i < n {
+        let c = b[i]
+        if is_ascii_letter(c) || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '-' || c == '.' || c >= 0x80u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+fn find_bytes_pair(b: [u8], start: u64, c1: u8, c2: u8) -> Option<u64> {
+    let i = start
+    while i + 1u64 < b.len {
+        if b[i] == c1 && b[i + 1u64] == c2 { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn find_cdata_end(b: [u8], start: u64) -> Option<u64> {
+    let i = start
+    while i + 2u64 < b.len {
+        if b[i] == ']' && b[i + 1u64] == ']' && b[i + 2u64] == '>' { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn append_xml_text_decoded(slice: [u8], mut out: std.bytes.Bytes) -> bool {
+    let n = slice.len
+    let i: u64 = 0u64
+    while i < n {
+        let c = slice[i]
+        if c == '\r' {
+            // XML 1.0 Section 2.11 normalizes \r\n and standalone \r to \n.
+            if out.len() < MAX_XML_BUFFER { out.push_byte('\n') }
+            if i + 1u64 < n && slice[i + 1u64] == '\n' { i += 2u64 } else { i += 1u64 }
+            continue
+        }
+        if c != '&' {
+            if out.len() < MAX_XML_BUFFER { out.push_byte(c) }
+            i += 1u64
+            continue
+        }
+        let semi = i + 1u64
+        while semi < n && slice[semi] != ';' && semi - i <= 16u64 {
+            semi += 1u64
+        }
+        if semi >= n || slice[semi] != ';' { return false }
+        let ent = slice[i + 1u64..semi]
+        let .Some(cp) = resolve_xml_entity(ent) else { return false }
+        let s = std.text.from_scalar(cp)
+        if out.len() + s.len() <= MAX_XML_BUFFER {
+            out.push_str(s)
+        }
+        i = semi + 1u64
+    }
+    true
+}
+
+fn resolve_xml_entity(ent: [u8]) -> Option<u32> {
+    if ent.len == 0u64 { return .None }
+    if ent[0] == '#' {
+        if ent.len < 2u64 { return .None }
+        let cp_opt: Option<u32> = if ent[1] == 'x' {
+            parse_entity_radix(ent[2..ent.len], 16u64)
+        } else {
+            parse_entity_radix(ent[1..ent.len], 10u64)
+        }
+        let .Some(cp) = cp_opt else { return .None }
+        if !is_valid_xml_char(cp) { return .None }
+        return .Some(cp)
+    }
+    let name = std.text.from_utf8_lossy(ent)
+    if name == "amp" { .Some(0x26u32) }
+    else if name == "lt" { .Some(0x3cu32) }
+    else if name == "gt" { .Some(0x3eu32) }
+    else if name == "quot" { .Some(0x22u32) }
+    else if name == "apos" { .Some(0x27u32) }
+    else { .None }
+}
+
+fn is_valid_xml_char(cp: u32) -> bool {
+    cp == 0x9u32 || cp == 0xau32 || cp == 0xdu32
+        || (cp >= 0x20u32 && cp <= 0xd7ffu32)
+        || (cp >= 0xe000u32 && cp <= 0xfffdu32)
+        || (cp >= 0x10000u32 && cp <= 0x10ffffu32)
+}

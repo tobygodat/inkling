@@ -1,0 +1,118 @@
+namespace compare_core
+
+pub fn main() {
+    provide { std.sys.Host } {
+        try {
+            let bytes = std.bytes.Bytes.new()
+            while std.sys.Stdio.read_in(mut bytes)? > 0 {}
+            let input = bytes.to_str()?
+            let output = std.bytes.Bytes.new()
+            for line in input.lines() {
+                let row = std.json.decode<Vec<str>>(line)?
+                let result = match row.len() {
+                    1 => std.json.encode(core.words.split(row[0])),
+                    2 => match row[0] {
+                        "disk" => disk(row)?,
+                        "words" => std.json.encode<Vec<Vec<str>>>([core.words.split(row[1]),core.words.unicode_words(row[1])]),
+                        "settings" => std.json.encode(core.store.Settings.decode(row[1]).encode()?),
+                        _ => prompt(row),
+                    },
+                    3 => review(row),
+                    4 => provider(row),
+                    _ => "null",
+                }
+                output.push_str(result)
+                output.push_byte(10)
+            }
+            std.sys.Stdio.write_out(output)?
+        } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => std.sys.Stdio.eprintln("invalid comparison input") }
+    }
+}
+
+@derive(std.Json)
+struct Compared {
+    all: Vec<core.review.Edit>, mixed: Vec<core.review.Edit>
+    added: u64, removed: u64, result: str
+}
+
+fn review(row: Vec<str>) -> str {
+    let r = core.review.Review.new(row[0],row[1])
+    let old = ""
+    let new = ""
+    let previous: Option<u64> = .None
+    for segment in r.segments() {
+        match segment {
+            .Unchanged(t) => { assert !t.is_empty(); old.push(t); new.push(t) },
+            .Change(c) => {
+                assert core.review.valid(r.draft,c.start,c.end)
+                assert !c.removed.is_empty() || !c.added.is_empty()
+                if previous is .Some(end) { assert end < c.start }
+                previous = .Some(c.end)
+                old.push(c.removed)
+                new.push(c.added)
+            },
+        }
+    }
+    assert old == row[0] && new == row[1] && r.result() == old && r.edits().is_empty()
+    let rejected = r.clone()
+    for i in 0..rejected.changes.len() { rejected.reject(i) }
+    rejected.accept_rest()
+    assert rejected.result() == old
+    let all = r.clone()
+    all.accept_rest()
+    assert all.result() == row[1]
+    let decisions = std.num.parse_u64(row[2]) ?? 0
+    for i in 0..r.changes.len() {
+        let d = (decisions >> (i % 16)) % 3
+        if d == 0 { r.accept(i) } else if d == 1 { r.reject(i) }
+    }
+    let mixed = r.edits()
+    let applied = old.clone()
+    for e in mixed { applied = "${applied[0..e.start]}${e.text}${applied[e.end..applied.len()]}" }
+    assert applied == r.result()
+    let s = r.stats()
+    assert s.accepted+s.pending+s.rejected == s.total
+    r.accept_rest()
+    std.json.encode(Compared { all: all.edits(), mixed, added: s.words_added, removed: s.words_removed, result: r.result() })
+}
+
+@derive(std.Json)
+struct Wire { body: str, pieces: Vec<str>, error: str }
+
+fn provider(row: Vec<str>) -> str {
+    let p: core.ai.Provider = match row[0] { "Claude" => .Claude, "Gemini" => .Gemini, _ => .ChatGpt }
+    let state = core.mock.run(.Live { provider: p, model: row[1].clone(), key: "test-key" },
+        core.mock.State { status: (std.num.parse_u64(row[2]) ?? 200).to_u16(), chunks: [std.bytes.of_str(row[3])] })
+    let req = state.seen ?? return "null"
+    let pieces: Vec<str> = []
+    let error = ""
+    for event in state.events {
+        match event {
+            .Delta(s) => { pieces.push(s.clone()) },
+            .Failed(e) => { error = e.clone() },
+            .Done => (),
+        }
+    }
+    std.json.encode(Wire { body: std.text.from_utf8(req.body) ?? "", pieces, error })
+}
+
+fn disk(row: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let dir = "target/roundtrip"
+    core.store.Settings.load(dir).save(dir)?
+    core.conversation.Conversation.load(dir).save(dir)?
+    let docs = core.documents.Documents.new(dir)
+    docs.write("doc",docs.read("doc")?)?
+    std.json.encode(row)
+}
+
+fn prompt(row: Vec<str>) -> str {
+    let ask: core.ask.Ask = match row[0] {
+        "fix" => .FixGrammar,
+        "word" => .FindWord { start: 0, end: 4 },
+        "next" => .NextLine(4),
+        _ => .Freeform("  tighten  "),
+    }
+    let r = core.ask.Request.new(row[1],ask) ?? return "null"
+    let p = r.prompt()
+    std.json.encode<Vec<str>>([p.system,p.user,r.fake_answer()])
+}

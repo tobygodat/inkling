@@ -1,0 +1,99 @@
+namespace server
+
+fn child(next: str,kind: str,args: str) -> str { cmd("child",next,"[${q(kind)},{$args}]") }
+fn result(raw: str) -> str { "[\"return\",$raw]" }
+fn carry(command: str,data: str) -> str { "${command[0..command.len()-1]},{$data}]" }
+fn batch(next: str,items: Vec<str>) -> str { cmd("batch",next,"[${std.text.join(items,",")}]") }
+fn clip(x: str,limit: u64) -> str {
+    let units: u64 = 0
+    let bytes: u64 = 0
+    for c in x.chars() {
+        units+=if c>65535 { 2 } else { 1 }
+        if units>limit { break }
+        bytes+=if c>65535 { 4 } else if c>2047 { 3 } else if c>127 { 2 } else { 1 }
+    }
+    x[0..bytes].clone()
+}
+fn highlights(r: std.json.Value,id: str,m: str,phase: str,b: std.json.Value) -> str {
+    if m=="GET" {
+        if phase!="marks" {
+            let base = "SELECT id, book_id, chapter, start_byte AS start, end_byte AS end, words, note, made, readwise_sent_at IS NOT NULL AS readwise_sent FROM highlights"
+            if id=="" { return sql("marks","$base ORDER BY book_id, chapter, start_byte, made","") }
+            return sql("marks","$base WHERE book_id = ? ORDER BY chapter, start_byte, made",q(id))
+        }
+        return json(200,"{\"highlights\":${flags(rows(r,"marks"),"readwise_sent")}}")
+    }
+    if m!="POST" || id=="" { return missing() }
+    if phase=="pushed" { return json(200,"{\"ok\":true,\"added\":${n(g(r,"memo"),"added")},\"readwise_sent\":${n(g(r,"pushed"),"sent")}}") }
+    let list = g(b,"highlights")
+    let invalid = "Send `{ highlights: [...] }` with each highlight’s chapter, start, end, words and made."
+    if !(list is .List(_)) || count(list)>500 { return bad(r,invalid) }
+    let hashes: Vec<str> = []
+    let inserts: Vec<str> = []
+    let updates: Vec<str> = []
+    let added: u64 = 0
+    let ids = g(r,"hashes")
+    let written = g(r,"inserted")
+    for i in 0..count(list) {
+        let h = at(list,i)
+        if phase=="body" {
+            if !whole(h,"chapter") || !whole(h,"start") || !whole(h,"end") || !whole(h,"made") || s(h,"words")=="" || !(g(h,"note") is .Str(_) | .Null) { return bad(r,invalid) }
+            hashes.push("$id\n${n(h,"chapter")}\n${n(h,"start")}\n${n(h,"end")}\n${s(h,"words")}")
+        } else {
+            let key = enc(at(ids,i))
+            let note = if s(h,"note").trim()=="" { "null" } else { field(h,"note") }
+            if phase=="hashes" {
+                inserts.push("[\"INSERT INTO highlights (id, book_id, chapter, start_byte, end_byte, words, note, made) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING\",[$key,\"$id\",${n(h,"chapter")},${n(h,"start")},${n(h,"end")},${field(h,"words")},$note,${n(h,"made")}]]")
+            } else if n(g(at(written,i),"meta"),"changes")>0 { added+=1 }
+            else if note!="null" && phase=="inserted" {
+                updates.push("[\"UPDATE highlights SET note = ? WHERE id = ? AND (note IS NULL OR trim(note) = '')\",[$note,$key]]")
+            }
+        }
+    }
+    if hashes.len()>0 { return cmd("hashes","hashes",std.json.encode(hashes)) }
+    if inserts.len()>0 { return batch("inserted",inserts) }
+    if updates.len()>0 { return batch("updated",updates) }
+    carry(cmd("attempt","pushed","[\"push\",{}]"),"\"added\":$added")
+}
+fn payload(h: std.json.Value) -> str {
+    let title = if g(h,"title") is .Null { "Inkling" } else { s(h,"title") }
+    let category = if s(h,"format")=="Article" { "articles" } else { "books" }
+    let extra = ""
+    let url = s(h,"source_url")
+    if s(h,"author")!="" { extra.push(",\"author\":${q(clip(s(h,"author"),1024))}") }
+    if url.starts_with("https://") || url.starts_with("http://") { extra.push(",\"source_url\":${q(clip(url,2047))}") }
+    if s(h,"note")!="" { extra.push(",\"note\":${q(clip(s(h,"note"),4095))}") }
+    "{\"text\":${q(clip(s(h,"words"),8191))},\"title\":${q(clip(title,511))},\"source_type\":\"inkling\",\"category\":\"$category\",\"location\":${field(h,"location")},\"location_type\":\"order\",\"highlighted_at\":${field(h,"date")}$extra}"
+}
+fn push_marks(r: std.json.Value,phase: str) -> str {
+    if phase=="" && s(r,"token")=="" { return sql("link","SELECT token FROM readwise WHERE id = 1","") }
+    if phase=="link" {
+        if first(r,phase) is .Null { return result("{\"sent\":0}") }
+        return unseal(s(first(r,phase),"token"))
+    }
+    let memo = g(r,"memo")
+    let sent = n(memo,"sent")
+    let claim = n(memo,"claim")
+    let list = rows(r,"unsent")
+    if phase=="released" || (phase=="unsent" && count(list)==0) || (phase=="marked" && (count(list)<50 || sent>=250)) {
+        return result("{\"sent\":$sent}")
+    }
+    if phase=="claimed" {
+        return sql("unsent","SELECT h.words,h.note,h.chapter*1000000+h.start_byte AS location,strftime('%Y-%m-%dT%H:%M:%SZ',h.made/1000,'unixepoch') AS date,b.title,b.author,b.format,b.source_url FROM highlights h LEFT JOIN books b ON b.id=h.book_id WHERE h.readwise_sending=? ORDER BY h.made ASC,h.id ASC","$claim")
+    }
+    if phase=="unsent" {
+        let items: Vec<str> = []
+        for i in 0..count(list) { items.push(payload(at(list,i))) }
+        return cmd("send","sent","[\"https://readwise.io/api/v2/highlights/\",{\"authorization\":${q("Token ${s(r,"token")}")},\"content-type\":\"application/json\"},{\"highlights\":[${std.text.join(items,",")}]}]")
+    }
+    if phase=="sent" {
+        if !flag(r,"sent") { return sql("released","UPDATE highlights SET readwise_sending = NULL WHERE readwise_sending = ?","$claim") }
+        return carry(sql("marked","UPDATE highlights SET readwise_sent_at = ?, readwise_sending = NULL WHERE readwise_sending = ?","${n(r,"now")},$claim"),"\"sent\":${sent+count(list)}")
+    }
+    // Claim before sending, and reclaim abandoned attempts after five minutes.
+    let now = n(r,"now")
+    let key = now*1000+n(r,"jitter")
+    let stale = (std.num.max(now,300000)-300000)*1000
+    carry(sql("claimed","UPDATE highlights SET readwise_sending = ? WHERE id IN (SELECT id FROM highlights WHERE readwise_sent_at IS NULL AND (readwise_sending IS NULL OR readwise_sending < ?) ORDER BY made ASC,id ASC LIMIT 50) AND readwise_sent_at IS NULL AND (readwise_sending IS NULL OR readwise_sending < ?)","$key,$stale,$stale"),"\"sent\":$sent,\"claim\":$key")
+}
+

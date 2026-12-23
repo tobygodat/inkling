@@ -1,0 +1,77 @@
+namespace books.highlights_tests
+
+priv fn at(start: u64, words: str) -> books.highlights.Highlight {
+    books.highlights.Highlight { chapter: 0, start, end: start + words.len(), words: words.clone(), made: 1 }
+}
+
+priv fn plain_source(text: str, from: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i <= text.len() {
+        out.push(from + i)
+        i += 1
+    }
+    out
+}
+
+test "a highlight follows its words across reparses and disappears when gone" {
+    let before = "hello world "
+    let words = "Walden Pond"
+    let after = " in winter"
+    let text = "$before$words$after"
+    let h = at(5 + before.len(), words)
+    let src1 = plain_source(text, 5)
+    assert h.locate(text, src1.view_of()) == .Some(books.highlights.Span { start: before.len(), end: before.len() + words.len() })
+
+    let moved = "An added preface paragraph. "
+    let reparsed = "$moved$before$words$after"
+    let src2 = plain_source(reparsed, 0)
+    let .Some(found) = h.locate(reparsed, src2.view_of()) else {
+        assert false
+        return
+    }
+    assert reparsed[found.start..found.end] == words
+
+    let gone = "$before$after"
+    let src3 = plain_source(gone, 0)
+    assert h.locate(gone, src3.view_of()) is .None
+}
+
+test "of two copies of its words it takes the one nearest where it was" {
+    let text = "Simplicity. Then much later, simplicity again: Simplicity."
+    let h = at(48, "Simplicity")
+    let src = plain_source(text, 3)
+    assert h.locate(text, src.view_of()) == .Some(books.highlights.Span { start: 47, end: 57 })
+}
+
+test "highlights are kept per book in reading order" {
+    provide { std.sys.MemFs } {
+        let dir = "/lib"
+        let id = books.book.BookId { value: std.text.repeat("a", 64) }
+        assert books.highlights.load(dir, id).is_empty()
+        let later = books.highlights.Highlight { chapter: 2, start: 0, end: 5, words: "Later", made: 1 }
+        let earlier = at(9, "Earlier")
+        books.highlights.save(dir, id, [later.clone(), earlier.clone()])?
+        let loaded = books.highlights.load(dir, id)
+        assert loaded.len() == 2
+        assert loaded[0] == earlier
+        assert loaded[1] == later
+        let other = books.book.BookId { value: std.text.repeat("b", 64) }
+        assert books.highlights.load(dir, other).is_empty()
+    }
+}
+
+test "a quote keeps its italics and names its book" {
+    let p1: Vec<books.highlights.Run> = [
+        books.highlights.Run { text: "I went to the woods because I wished to live " },
+        books.highlights.Run { text: "deliberately", em: true },
+        books.highlights.Run { text: ", for $5 *a day*." },
+    ]
+    let p2: Vec<books.highlights.Run> = [
+        books.highlights.Run { text: "Simplicity, simplicity, simplicity!" },
+    ]
+    assert books.highlights.quote([p1, p2.clone()], .Some("Henry David Thoreau"), "Walden")
+        == "> I went to the woods because I wished to live *deliberately*, for \\$5 \\*a day\\*.\n>\n> Simplicity, simplicity, simplicity!\n>\n> — Henry David Thoreau, *Walden*"
+    assert books.highlights.quote([p2], .None, "Walden")
+        == "> Simplicity, simplicity, simplicity!\n>\n> — *Walden*"
+}

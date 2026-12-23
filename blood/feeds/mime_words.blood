@@ -1,0 +1,797 @@
+/// RFC 2047 encoded-word decoding, RFC 2231 parameter continuations, structured MIME header
+/// parsing, and lenient base64 decoding. Ported from `postal-mime/src/decode-strings.ts`
+/// and `postal-mime/src/mime-node.ts`.
+namespace feeds.mime_words
+
+pub fn is_wsp(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8
+}
+
+pub fn hex_nibble(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_i32() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_i32() + 10 }
+    -1
+}
+
+fn b64_val(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i32() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_i32() + 26 }
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() + 52 }
+    if b == '+' { return 62 }
+    if b == '/' { return 63 }
+    -1
+}
+
+/// Decodes a clean base64 payload (without embedded `=`) into `out`, matching
+/// `postal-mime:decodeBase64`.
+pub fn decode_base64_chunk_into(clean: [u8], mut out: std.bytes.Bytes) {
+    let len = clean.len()
+    while len > 0 && clean[len - 1] == '=' {
+        len -= 1
+    }
+    if len % 4 == 1 {
+        len -= 1
+    }
+    let rem = len % 4
+    let out_len = (len / 4) * 3 + (if rem > 0 { rem - 1 } else { 0 })
+    let written: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        let e1 = b64_val(clean[i])
+        let e2 = if i + 1 < len { b64_val(clean[i + 1]) } else { 0 }
+        let e3 = if i + 2 < len { b64_val(clean[i + 2]) } else { 0 }
+        let e4 = if i + 3 < len { b64_val(clean[i + 3]) } else { 0 }
+        let v1 = if e1 >= 0 { e1 } else { 0 }
+        let v2 = if e2 >= 0 { e2 } else { 0 }
+        let v3 = if e3 >= 0 { e3 } else { 0 }
+        let v4 = if e4 >= 0 { e4 } else { 0 }
+
+        out.push_byte(((v1 << 2) | (v2 >> 4)).to_u8())
+        written += 1
+        if written < out_len {
+            out.push_byte((((v2 & 15) << 4) | (v3 >> 2)).to_u8())
+            written += 1
+        }
+        if written < out_len {
+            out.push_byte((((v3 & 3) << 6) | (v4 & 63)).to_u8())
+            written += 1
+        }
+        i += 4
+    }
+}
+
+/// Lenient base64 decoder that strips non-base64 characters (like `postal-mime:decodeWord`).
+pub fn decode_base64_filtered(raw: [u8]) -> Vec<u8> {
+    let clean = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b64_val(b) >= 0 || b == '=' {
+            clean.push_byte(b)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity((clean.len() / 4) * 3 + 3)
+    decode_base64_chunk_into(clean, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Replaces every run of CR/LF with a single ASCII space (`postal-mime:foldLineBreaks`).
+pub fn fold_line_breaks(s: str) -> str {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let has_br = for i in 0..n {
+        if bytes[i] == '\r' || bytes[i] == '\n' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_br {
+        return s.clone()
+    }
+    let out = std.text.Builder.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] == '\r' || bytes[i] == '\n' {
+            out.push_byte(' ')
+            while i < n && (bytes[i] == '\r' || bytes[i] == '\n') {
+                i += 1
+            }
+        } else {
+            let start = i
+            while i < n && bytes[i] != '\r' && bytes[i] != '\n' {
+                i += 1
+            }
+            out.push_str(s[start..i])
+        }
+    }
+    out.finish()
+}
+
+/// Trims SP and HTAB from both ends of `s` (RFC 5322 WSP only, matching `mime-node.ts:trimWsp`).
+pub fn trim_wsp(s: str) -> str {
+    let bytes: [u8] = s
+    let start: u64 = 0
+    let end = bytes.len()
+    while start < end && is_wsp(bytes[start]) { start += 1 }
+    while end > start && is_wsp(bytes[end - 1]) { end -= 1 }
+    s[start..end].clone()
+}
+
+/// Decodes a single RFC 2047 encoded word (`=?charset?Q/B?text?=`).
+pub fn decode_word(charset_in: str, encoding: u8, encoded: str) -> str {
+    // Strip RFC 2231 language tag (`charset*lang` -> `charset`)
+    let cb: [u8] = charset_in
+    let star = std.bytes.find_byte(cb, 0, cb.len(), '*')
+    let charset = if star < cb.len() { charset_in[0..star].clone() } else { charset_in.clone() }
+
+    let enc = if encoding >= 'a' && encoding <= 'z' { encoding - 32u8 } else { encoding }
+    let bytes: Vec<u8> = if enc == 'Q' {
+        // First normalize `=\s+([0-9a-fA-F])` -> `=$1` and `[_\s]` -> ' ', then decode =XX
+        let eb: [u8] = encoded
+        let en = eb.len()
+        let cleaned = std.bytes.Bytes.with_capacity(en)
+        let i: u64 = 0
+        while i < en {
+            let b = eb[i]
+            if b == '=' {
+                // Check for =\s+[hex]
+                let j = i + 1
+                while j < en && (eb[j] == ' ' || (eb[j] >= 9u8 && eb[j] <= 13u8)) {
+                    j += 1
+                }
+                if j > i + 1 && j < en && hex_nibble(eb[j]) >= 0 {
+                    cleaned.push_byte('=')
+                    cleaned.push_byte(eb[j])
+                    i = j + 1
+                    continue
+                }
+                cleaned.push_byte('=')
+                i += 1
+            } else if b == '_' || b == ' ' || (b >= 9u8 && b <= 13u8) {
+                cleaned.push_byte(' ')
+                i += 1
+            } else if b >= 0x80u8 {
+                let dec = std.text.decode_char(encoded, i)
+                if feeds.text.is_js_ws_scalar(dec.c) {
+                    cleaned.push_byte(' ')
+                } else {
+                    cleaned.push_bytes(eb[i..i + dec.len])
+                }
+                i += dec.len
+            } else {
+                cleaned.push_byte(b)
+                i += 1
+            }
+        }
+        let cb2 = cleaned.view_of()
+        let cn = cb2.len()
+        let out = std.bytes.Bytes.with_capacity(cn)
+        let k: u64 = 0
+        while k < cn {
+            if k + 2 < cn && cb2[k] == '=' {
+                let hi = hex_nibble(cb2[k + 1])
+                let lo = hex_nibble(cb2[k + 2])
+                if hi >= 0 && lo >= 0 {
+                    out.push_byte(((hi << 4) | lo).to_u8())
+                    k += 3
+                    continue
+                }
+            }
+            out.push_byte(cb2[k])
+            k += 1
+        }
+        std.bytes.Bytes.into_vec(move out)
+    } else if enc == 'B' {
+        decode_base64_filtered(encoded)
+    } else {
+        std.bytes.of_str(encoded)
+    }
+
+    fold_line_breaks(feeds.charset.decode_charset(bytes, .Some(charset)))
+}
+
+enum WordToken {
+    Text { text: str }
+    Word { charset: str, encoding: u8, encoded: str }
+}
+
+fn is_word_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+fn is_word_separator(s: str) -> bool {
+    if s.is_empty() { return false }
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        if !is_word_ws_byte(bytes[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Scans `s` at `pos` (where `s[pos..pos+2] == "=?"`) for `=\?([^?\s]+)\?([QqBb])\?([^?]*)\?=`.
+/// Returns `Some((charset, encoding, encoded, end_pos))`.
+fn match_encoded_word_at(s: str, pos: u64) -> Option<(str, u8, str, u64)> {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    if pos + 7 > n || bytes[pos] != '=' || bytes[pos + 1] != '?' {
+        return .None
+    }
+    let cs_start = pos + 2
+    let p = cs_start
+    while p < n {
+        let b = bytes[p]
+        if b == '?' { break }
+        if b == ' ' || (b >= 9u8 && b <= 13u8) { return .None }
+        if b >= 0x80u8 {
+            let dec = std.text.decode_char(s, p)
+            if feeds.text.is_js_ws_scalar(dec.c) { return .None }
+            p += dec.len
+        } else {
+            p += 1
+        }
+    }
+    if p == cs_start || p + 4 >= n || bytes[p] != '?' {
+        return .None
+    }
+    let enc = bytes[p + 1]
+    if enc != 'Q' && enc != 'q' && enc != 'B' && enc != 'b' {
+        return .None
+    }
+    if bytes[p + 2] != '?' {
+        return .None
+    }
+    let text_start = p + 3
+    let q = std.bytes.find_byte(bytes, text_start, n, '?')
+    if q + 1 >= n || bytes[q + 1] != '=' {
+        return .None
+    }
+    .Some((s[cs_start..p].clone(), enc, s[text_start..q].clone(), q + 2))
+}
+
+fn split_encoded_words(s: str) -> Vec<WordToken> {
+    let tokens: Vec<WordToken> = []
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let copied: u64 = 0
+    let search: u64 = 0
+    while search < n {
+        let eq = std.bytes.find(bytes, search, n, "=?")
+        if eq >= n {
+            break
+        }
+        if match_encoded_word_at(s, eq) is .Some((charset, encoding, encoded, end_pos)) {
+            if eq > copied {
+                tokens.push(.Text { text: s[copied..eq].clone() })
+            }
+            tokens.push(.Word { charset, encoding, encoded })
+            copied = end_pos
+            search = end_pos
+        } else {
+            search = eq + 2
+        }
+    }
+    if copied < n {
+        tokens.push(.Text { text: s[copied..n].clone() })
+    }
+    tokens
+}
+
+/// Returns true if `s` consists solely of one or more RFC 2047 encoded words separated by `\s*`.
+pub fn is_encoded_words_only(s: str) -> bool {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let pos: u64 = 0
+    let count: u64 = 0
+    while pos < n {
+        let .Some((_, _, _, end_pos)) = match_encoded_word_at(s, pos) else {
+            return false
+        }
+        count += 1
+        pos = end_pos
+        while pos < n {
+            let b = bytes[pos]
+            if b < 0x80u8 {
+                if b == ' ' || (b >= 9u8 && b <= 13u8) {
+                    pos += 1
+                    continue
+                }
+                break
+            }
+            let dec = std.text.decode_char(s, pos)
+            if feeds.text.is_js_ws_scalar(dec.c) {
+                pos += dec.len
+                continue
+            }
+            break
+        }
+    }
+    count > 0
+}
+
+fn upper_ascii(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+fn render_word_tokens(tokens: Vec<WordToken>, join_words: bool) -> str {
+    let out = std.text.Builder.new()
+    let has_pending = false
+    let p_charset = ""
+    let p_encoding: u8 = 0
+    let p_encoded = std.text.Builder.new()
+    let p_padded = false
+
+    let n = tokens.len()
+    for i in 0..n {
+        match tokens[i] {
+            .Text { text } => {
+                let next_is_word = if i + 1 < n {
+                    match tokens[i + 1] {
+                        .Word { .. } => true,
+                        .Text { .. } => false,
+                    }
+                } else {
+                    false
+                }
+                if has_pending && next_is_word && is_word_separator(text) {
+                    continue
+                }
+                if has_pending {
+                    let acc = std.mem.replace(mut p_encoded, std.text.Builder.new()).finish()
+                    out.push_str(decode_word(p_charset, p_encoding, acc))
+                    has_pending = false
+                }
+                out.push_str(text)
+            }
+            .Word { charset, encoding, encoded } => {
+                let can_join = has_pending
+                    && join_words
+                    && p_charset == charset
+                    && upper_ascii(p_encoding) == upper_ascii(encoding)
+                    && (if upper_ascii(p_encoding) == 'B' {
+                        p_encoded.len() % 4 == 0 && !p_padded
+                    } else {
+                        true
+                    })
+                if can_join {
+                    p_encoded.push_str(encoded)
+                    p_padded = encoded.ends_with("=")
+                } else {
+                    if has_pending {
+                        let acc = std.mem.replace(mut p_encoded, std.text.Builder.new()).finish()
+                        out.push_str(decode_word(p_charset, p_encoding, acc))
+                    }
+                    has_pending = true
+                    p_charset = charset.clone()
+                    p_encoding = encoding
+                    p_encoded = std.text.Builder.from_str(encoded)
+                    p_padded = encoded.ends_with("=")
+                }
+            }
+        }
+    }
+    if has_pending {
+        let acc = p_encoded.finish()
+        out.push_str(decode_word(p_charset, p_encoding, acc))
+    }
+    out.finish()
+}
+
+/// Decodes RFC 2047 encoded words in `s`, joining adjacent same-charset/encoding words
+/// and retrying unjoined if replacement character U+FFFD appears (`postal-mime:decodeWords`).
+pub fn decode_words(s: str) -> str {
+    let bytes: [u8] = s
+    if std.bytes.find(bytes, 0, bytes.len(), "=?") >= bytes.len() {
+        return s.clone()
+    }
+    let tokens = split_encoded_words(s)
+    let joined = render_word_tokens(tokens, true)
+    if !joined.contains("\u{fffd}") {
+        return joined
+    }
+    render_word_tokens(tokens, false)
+}
+
+/// Decodes RFC 2231 `%XX` percent-encoded parameter value in `charset`.
+pub fn decode_uri_component_with_charset(encoded: str, charset: Option<str>) -> str {
+    let bytes: [u8] = encoded
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] == '%' && i + 2 < n {
+            let hi = hex_nibble(bytes[i + 1])
+            let lo = hex_nibble(bytes[i + 2])
+            if hi >= 0 && lo >= 0 {
+                out.push_byte(((hi << 4) | lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    let cs: Option<str> = match charset {
+        .Some(c) if !c.is_empty() => .Some(c.clone()),
+        _ => .Some("utf-8"),
+    }
+    feeds.charset.decode_charset(out.view_of(), cs)
+}
+
+/// Strips RFC 822 comments `(...)` from structured header values, matching `mime-node.ts:stripComments`.
+pub fn strip_comments(s: str) -> str {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    if std.bytes.find_byte(bytes, 0, n, '(') >= n {
+        return s.clone()
+    }
+
+    let out = std.text.Builder.with_capacity(n)
+    let depth: u64 = 0
+    let escaped = false
+    let in_quote = false
+    let comment_start: u64 = n
+    let in_param_val = false
+    let run_start: u64 = 0
+    let kept_any = false
+    let ends_with_wsp = false
+
+    for i in 0..n {
+        let b = bytes[i]
+        if escaped {
+            escaped = false
+        } else if b == '\\' {
+            escaped = true
+        } else if b == '"' && depth == 0 {
+            in_quote = !in_quote
+        } else if !in_quote {
+            if b == '(' && (!in_param_val || !kept_any || ends_with_wsp) {
+                if depth == 0 {
+                    comment_start = i
+                }
+                depth += 1
+                if i > run_start {
+                    out.push_str(s[run_start..i])
+                }
+                run_start = i + 1
+                continue
+            }
+            if b == ')' && depth > 0 {
+                depth -= 1
+                if i > run_start {
+                    out.push_str(s[run_start..i])
+                }
+                run_start = i + 1
+                continue
+            }
+            if depth == 0 {
+                if b == '=' {
+                    in_param_val = true
+                } else if b == ';' {
+                    in_param_val = false
+                }
+            }
+        }
+
+        if depth == 0 {
+            kept_any = true
+            ends_with_wsp = is_wsp(b)
+        } else {
+            if i > run_start {
+                out.push_str(s[run_start..i])
+            }
+            run_start = i + 1
+        }
+    }
+
+    if depth == 0 {
+        if run_start < n {
+            out.push_str(s[run_start..n])
+        }
+        return out.finish()
+    }
+    // Unbalanced `(`: only discard dangling comment if no `;` follows it
+    if std.bytes.find_byte(bytes, comment_start, n, ';') >= n {
+        if run_start < n {
+            out.push_str(s[run_start..n])
+        }
+        return out.finish()
+    }
+    s.clone()
+}
+
+pub struct StructuredHeader {
+    value: str
+    params: std.SecureMap<str, str>
+}
+
+pub fn make_sip_key(seed: u64) -> std.crypto.SipKey {
+    let key_bytes: [u8; 16] = [
+        (seed & 0xff).to_u8(),
+        ((seed >> 8) & 0xff).to_u8(),
+        ((seed >> 16) & 0xff).to_u8(),
+        ((seed >> 24) & 0xff).to_u8(),
+        0x4du8, 0x49u8, 0x4du8, 0x45u8,
+        0x53u8, 0x69u8, 0x70u8, 0x4bu8,
+        0x65u8, 0x79u8, 0x31u8, 0x39u8,
+    ]
+    std.crypto.SipKey.from_bytes(key_bytes)
+}
+
+struct ContSection {
+    nr: u64
+    value: str
+    encoded: bool
+}
+
+struct ContParam {
+    charset: Option<str>
+    values: Vec<ContSection>
+}
+
+/// Parses a structured MIME header (`Content-Type`, `Content-Disposition`) including
+/// RFC 822 comment stripping and RFC 2231 parameter value continuations.
+pub fn parse_structured_header(raw: str) -> StructuredHeader {
+    let s = strip_comments(raw)
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let params: std.SecureMap<str, str> = std.SecureMap.with_key(make_sip_key(n ^ 0x51a7))
+    let main_value = ""
+    let has_key = false
+    let cur_key = ""
+    let in_key_stage = false
+
+    let val_buf = std.text.Builder.new()
+    let pending_ws = std.text.Builder.new()
+    let quote_closed = false
+    let in_quote = false
+    let escaped = false
+    let run_start: u64 = n
+
+    for i in 0..n {
+        let b = bytes[i]
+        if in_key_stage {
+            if b == '=' {
+                if run_start < n {
+                    val_buf.push_str(s[run_start..i])
+                    run_start = n
+                }
+                let raw_k = std.mem.replace(mut val_buf, std.text.Builder.new()).finish()
+                pending_ws.clear()
+                quote_closed = false
+                cur_key = std.text.ascii_lower_str(feeds.text.js_trim(raw_k))
+                has_key = true
+                in_key_stage = false
+            } else if b == ';' {
+                if run_start < n {
+                    val_buf.push_str(s[run_start..i])
+                    run_start = n
+                }
+                let raw_k = std.mem.replace(mut val_buf, std.text.Builder.new()).finish()
+                pending_ws.clear()
+                quote_closed = false
+                let empty_k = std.text.ascii_lower_str(feeds.text.js_trim(raw_k))
+                if !empty_k.is_empty() && !params.contains_str(empty_k) {
+                    params.insert(move empty_k, "")
+                }
+            } else if run_start == n {
+                run_start = i
+            }
+        } else {
+            if quote_closed && b != ';' {
+                escaped = false
+                continue
+            }
+            if escaped {
+                if run_start == n {
+                    if !val_buf.is_empty() && !pending_ws.is_empty() {
+                        val_buf.push_str(pending_ws.to_str())
+                    }
+                    pending_ws.clear()
+                    run_start = i
+                }
+                escaped = false
+            } else if in_quote && b == '\\' {
+                if run_start < n {
+                    val_buf.push_str(s[run_start..i])
+                    run_start = n
+                }
+                escaped = true
+            } else if in_quote && b == '"' {
+                if run_start < n {
+                    val_buf.push_str(s[run_start..i])
+                    run_start = n
+                }
+                in_quote = false
+                quote_closed = true
+            } else if !in_quote && b == '"' {
+                if run_start < n {
+                    val_buf.push_str(s[run_start..i])
+                    run_start = n
+                }
+                in_quote = true
+                if !val_buf.is_empty() && !pending_ws.is_empty() {
+                    val_buf.push_str(pending_ws.to_str())
+                }
+                pending_ws.clear()
+            } else if !in_quote && b == ';' {
+                if run_start < n {
+                    val_buf.push_str(s[run_start..i])
+                    run_start = n
+                }
+                let taken = std.mem.replace(mut val_buf, std.text.Builder.new()).finish()
+                pending_ws.clear()
+                quote_closed = false
+                if !has_key {
+                    main_value = taken
+                } else if !cur_key.is_empty() && !params.contains_str(cur_key) {
+                    params.insert(cur_key.clone(), move taken)
+                }
+                in_key_stage = true
+            } else if !in_quote && (b == ' ' || b == '\t') {
+                if run_start < n {
+                    val_buf.push_str(s[run_start..i])
+                    run_start = n
+                }
+                pending_ws.push_byte(b)
+            } else {
+                if run_start == n {
+                    if !val_buf.is_empty() && !pending_ws.is_empty() {
+                        val_buf.push_str(pending_ws.to_str())
+                    }
+                    pending_ws.clear()
+                    run_start = i
+                }
+            }
+        }
+    }
+
+    if run_start < n {
+        val_buf.push_str(s[run_start..n])
+    }
+    let remainder = val_buf.finish()
+    if !in_key_stage {
+        if !has_key {
+            main_value = remainder
+        } else if !cur_key.is_empty() && !params.contains_str(cur_key) {
+            params.insert(cur_key.clone(), move remainder)
+        }
+    } else {
+        let empty_k = std.text.ascii_lower_str(feeds.text.js_trim(remainder))
+        if !empty_k.is_empty() && !params.contains_str(empty_k) {
+            params.insert(move empty_k, "")
+        }
+    }
+
+    main_value = std.text.ascii_lower_str(main_value)
+    decode_rfc2231_continuations(mut params)
+    StructuredHeader { value: main_value, params }
+}
+
+/// Checks if `key` matches `/\*((\d+)\*?)?$/` and returns `(actual_key, nr, encoded)`.
+fn parse_rfc2231_key(key: str) -> Option<(str, u64, bool)> {
+    let bytes: [u8] = key
+    let n = bytes.len()
+    if n == 0 { return .None }
+    let encoded = bytes[n - 1] == '*'
+    let end = if encoded { n - 1 } else { n }
+    // Look backwards over digits
+    let d_start = end
+    while d_start > 0 && bytes[d_start - 1] >= '0' && bytes[d_start - 1] <= '9' {
+        d_start -= 1
+    }
+    if d_start < end {
+        // Must have '*' immediately before digits
+        if d_start == 0 || bytes[d_start - 1] != '*' {
+            return .None
+        }
+        let nr = try {
+            std.num.parse_u64(key[d_start..end].clone())?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => 0
+        }
+        return .Some((std.text.ascii_lower_str(key[0..d_start - 1].clone()), nr, encoded))
+    }
+    // No digits: only valid if the string ended with `*` (`key*`)
+    if encoded {
+        return .Some((std.text.ascii_lower_str(key[0..n - 1].clone()), 0, true))
+    }
+    .None
+}
+
+fn decode_rfc2231_continuations(mut params: std.SecureMap<str, str>) {
+    let all_keys = params.keys()
+    let conts: std.SecureMap<str, ContParam> = std.SecureMap.with_key(make_sip_key(all_keys.len() ^ 0x2231))
+    let to_remove: Vec<str> = []
+
+    for k in all_keys {
+        let .Some((actual_key, nr, encoded)) = parse_rfc2231_key(k) else { continue }
+        let raw_val = params.get_cloned_str(k) ?? ""
+        to_remove.push(k.clone())
+
+        let val = raw_val
+        let section_charset: Option<str> = .None
+        if nr == 0 && encoded {
+            let vb: [u8] = val
+            let q1 = std.bytes.find_byte(vb, 0, vb.len(), '\'')
+            if q1 < vb.len() {
+                let q2 = std.bytes.find_byte(vb, q1 + 1, vb.len(), '\'')
+                if q2 < vb.len() {
+                    let cs = val[0..q1].clone()
+                    section_charset = .Some(if cs.is_empty() { "utf-8" } else { cs })
+                    val = val[q2 + 1..vb.len()].clone()
+                }
+            }
+        }
+
+        if conts.index_of_str_opt(actual_key) is .Some(idx) {
+            let cs_copy = section_charset
+            let sec = ContSection { nr, value: val, encoded }
+            conts.with_value_mut(idx) { mut cp =>
+                if cs_copy is .Some(cs) {
+                    cp.charset = .Some(cs.clone())
+                }
+                cp.values.push(ContSection { nr: sec.nr, value: sec.value.clone(), encoded: sec.encoded })
+            }
+        } else {
+            let vec: Vec<ContSection> = [ContSection { nr, value: val, encoded }]
+            conts.insert(move actual_key, ContParam { charset: section_charset, values: vec })
+        }
+    }
+
+    for rk in to_remove {
+        let _ = params.remove(rk)
+    }
+
+    let ckeys = conts.keys()
+    for actual_key in ckeys {
+        if params.contains_str(actual_key) {
+            continue
+        }
+        let .Some(idx) = conts.index_of_str_opt(actual_key) else { continue }
+        let resolved = ""
+        conts.with_value_mut(idx) { mut cp =>
+            cp.values.sort_by { (a: ContSection, b: ContSection) -> std.Ordering => a.nr.cmp(b.nr) }
+            let out = std.text.Builder.new()
+            let pending = std.text.Builder.new()
+            for part in cp.values {
+                if part.encoded {
+                    pending.push_str(part.value)
+                } else {
+                    if !pending.is_empty() {
+                        let p = std.mem.replace(mut pending, std.text.Builder.new()).finish()
+                        out.push_str(decode_uri_component_with_charset(p, cp.charset))
+                    }
+                    out.push_str(part.value)
+                }
+            }
+            if !pending.is_empty() {
+                let p = pending.finish()
+                out.push_str(decode_uri_component_with_charset(p, cp.charset))
+            }
+            resolved = out.finish()
+        }
+        params.insert(actual_key.clone(), move resolved)
+    }
+}
+
+test "RFC 2047 encoded words and RFC 2231 structured headers" {
+    assert decode_words("=?UTF-8?B?SGVsbG8gV29ybGQ=?=") == "Hello World"
+    assert decode_words("=?ISO-8859-1?Q?Caf=E9_Latte?=") == "Café Latte"
+    // Split multi-byte UTF-8 char across two adjacent B words:
+    assert decode_words("=?UTF-8?B?w6k=?= =?UTF-8?B?IQ==?=") == "é!"
+    assert decode_words("=?UTF-8?Q?=C3?= =?UTF-8?Q?=A9?=") == "é"
+    assert is_encoded_words_only("=?UTF-8?B?SGVsbG8=?=   =?UTF-8?Q?World?=")
+    assert !is_encoded_words_only("Hello =?UTF-8?B?V29ybGQ=?=")
+
+    let sh = parse_structured_header("multipart/alternative; (comment) boundary=\"b1\"; charset=UTF-8")
+    assert sh.value == "multipart/alternative"
+    assert sh.params.get_cloned_str("boundary") == .Some("b1")
+    assert sh.params.get_cloned_str("charset") == .Some("UTF-8")
+
+    let sh2 = parse_structured_header("attachment; filename*0*=utf-8''Caf%C3; filename*1*=%A9.txt")
+    assert sh2.value == "attachment"
+    assert sh2.params.get_cloned_str("filename") == .Some("Café.txt")
+}

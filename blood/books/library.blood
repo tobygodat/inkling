@@ -1,0 +1,1251 @@
+/// The books on disk, in the data dir:
+/// - `library.json`: one entry per book (id, title, author, format, position, added time).
+/// - `books/<id>.json`: the parsed book, its chapters in Markdown. Named by the hash of the file
+///   it came from, so importing the same file again reuses it, and two imports writing it at once
+///   write the same.
+/// - `originals/<id>.epub` or `.pdf` or `.html`: the file as it was added, so a newer parser can
+///   read it again without the reader adding the book again.
+/// - `images/<id>/<n>.<ext>`: the images the chapters show.
+/// - `covers/<id>.<ext>`: the cover image an EPUB names.
+/// - `highlights/<id>.json`: the passages the reader highlighted (`books.highlights`).
+///
+/// Every write goes to a temporary file first and is renamed into place, the parsed book last.
+namespace books.library
+
+/// How far through counts as finished, as in the app's `Item.isFinished`.
+priv const FINISHED: f32 = 0.98f32
+
+/// Where a removed book's files wait for an undo.
+pub const REMOVED: str = ".removed"
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub id: books.book.BookId
+    pub title: str
+    pub author: Option<str> = .None
+    pub format: books.book.Format
+    pub position: books.book.Position = books.book.Position {}
+    /// Seconds since the Unix epoch.
+    pub added: u64
+    /// How many chapters the book has, for the progress line on its cover.
+    pub chapters: u64 = 0
+    /// The cover's file name in `covers/`, for a book that has one.
+    pub cover: Option<str> = .None
+    /// When the book was last opened, in seconds since the Unix epoch, or 0 if never.
+    pub opened: u64 = 0
+    /// When `position` last changed, in milliseconds since the Unix epoch, or 0 if never. Sync
+    /// keeps the later of two devices' positions by this.
+    pub position_at: u64 = 0
+    /// When it was archived, in seconds since the Unix epoch, or 0 while it is still to read.
+    pub archived: u64 = 0
+    /// An article's site for its row: the site's own name, else its address's host.
+    pub site: Option<str> = .None
+    /// How many words it has, for how long it takes to read. 0 for one added before this was kept.
+    pub words: u64 = 0
+    /// An article's summary of itself, for its row.
+    pub excerpt: Option<str> = .None
+    /// An article's first picture, its path relative to the library's folder, for its row.
+    pub picture: Option<str> = .None
+    /// An article's site icon, its path relative to the library's folder, independent of the article picture.
+    pub icon: Option<str> = .None
+    /// Whether this item landed in the Inbox (from a feed or newsletter) rather than the Queue.
+    pub inbox: bool = false
+    /// Whether it came by email: the Worker keeps a newsletter at `/newsletters/<id>` (TOB-554).
+    pub newsletter: bool = false
+}
+
+/// How far through the whole book, in `0.0..=1.0`, counting chapters as equal.
+pub fn Entry.progress(e: Entry) -> f32 {
+    if e.chapters == 0 {
+        return 0.0f32
+    }
+    let raw = (e.position.chapter.to_f32() + e.position.fraction) / e.chapters.to_f32()
+    if raw < 0.0f32 { 0.0f32 } else if raw > 1.0f32 { 1.0f32 } else { raw }
+}
+
+/// A book taken out of the library, which can still come back.
+@derive(Eq, Show)
+pub struct Removed {
+    pub entry: Entry
+    /// Its place in the list.
+    priv at: u64
+}
+
+/// What an import leaves for the library to record: the book is already on disk.
+@derive(Eq, Show)
+pub struct Prepared {
+    pub id: books.book.BookId
+    pub title: str
+    pub author: Option<str> = .None
+    pub format: books.book.Format
+    pub chapters: u64 = 0
+    pub cover: Option<str> = .None
+    /// Each chapter's title, so a place can follow its chapter.
+    pub titles: Vec<Option<str>> = []
+    /// The chapter titles of the parse this one replaced, when it replaced one.
+    pub before: Option<Vec<Option<str>>> = .None
+    /// How long the text it replaced was beside this one, when an article got its notes back.
+    pub kept: f32 = 1.0f32
+    pub site: Option<str> = .None
+    pub words: u64 = 0
+    pub excerpt: Option<str> = .None
+    pub picture: Option<str> = .None
+    pub icon: Option<str> = .None
+    pub inbox: bool = false
+    pub newsletter: bool = false
+}
+
+pub struct Library {
+    priv dir: str
+    priv entries: Vec<Entry>
+}
+
+// --- Time & filesystem helpers ---
+
+priv fn now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0 { (ns / 1_000_000_000).to_u64() } else { 0 }
+}
+
+priv fn now_millis() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0 { (ns / 1_000_000).to_u64() } else { 0 }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.kind == std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn io_err_msg(e: std.sys.IoError) -> str {
+    let kind_s = match e.kind {
+        .NotFound => "no such file or directory"
+        .Denied => "permission denied"
+        .Exists => "file already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid argument"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected eof"
+        .WouldBlock => "would block"
+        .Other { code } => "os error $code"
+    }
+    if e.path.is_empty() { kind_s } else { "$kind_s (${e.path})" }
+}
+
+/// Writes `bytes` to a sibling temporary file and renames it over `path`, so a crash leaves
+/// either the old file or the new one.
+pub fn write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+pub fn book_path(dir: str, id: books.book.BookId) -> str {
+    std.path.join(std.path.join(dir, "books"), "${id.value}.json")
+}
+
+/// The file a book was added from, as the library keeps it.
+pub fn original_path(dir: str, id: books.book.BookId, format: books.book.Format) -> str {
+    let ext = match format {
+        .Epub => "epub"
+        .Pdf => "pdf"
+        .Article => "html"
+    }
+    std.path.join(std.path.join(dir, "originals"), "${id.value}.$ext")
+}
+
+// --- Serde-compatible JSON for `library.json` ---
+
+priv fn write_opt_str_field(mut w: std.json.Writer, name: str, val: Option<str>) {
+    match val {
+        .Some(v) => w.field_str(name, v)
+        .None => w.field_null(name)
+    }
+}
+
+priv fn write_entry_json(e: Entry, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", e.id.value)
+    w.field_str("title", e.title)
+    write_opt_str_field(mut w, "author", e.author)
+    w.field_str("format", e.format.as_str())
+    w.key("position")
+    books.book.write_position_json(e.position, mut w)
+    w.field_u64("added", e.added)
+    w.field_u64("chapters", e.chapters)
+    write_opt_str_field(mut w, "cover", e.cover)
+    w.field_u64("opened", e.opened)
+    w.field_u64("position_at", e.position_at)
+    w.field_u64("archived", e.archived)
+    write_opt_str_field(mut w, "site", e.site)
+    w.field_u64("words", e.words)
+    write_opt_str_field(mut w, "excerpt", e.excerpt)
+    write_opt_str_field(mut w, "picture", e.picture)
+    write_opt_str_field(mut w, "icon", e.icon)
+    w.field_bool("inbox", e.inbox)
+    w.field_bool("newsletter", e.newsletter)
+    w.end_object()
+}
+
+pub fn encode_index_pretty(entries: [Entry]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("books")
+    w.begin_array()
+    for e in entries {
+        write_entry_json(e, mut w)
+    }
+    w.end_array()
+    w.end_object()
+    let compact = w.finish()
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact
+    }
+}
+
+priv fn read_entry_json(c: std.json.Cursor) -> Entry fails { std.json.Bad } {
+    let cur = c
+    if !(cur.kind()? is .Object) { fail books.book.json_bad(cur.offset(), "Entry") }
+    let id: Option<str> = .None
+    let title: Option<str> = .None
+    let author: Option<str> = .None
+    let format: Option<books.book.Format> = .None
+    let position = books.book.Position {}
+    let added: Option<u64> = .None
+    let chapters: u64 = 0
+    let cover: Option<str> = .None
+    let opened: u64 = 0
+    let position_at: u64 = 0
+    let archived: u64 = 0
+    let site: Option<str> = .None
+    let words: u64 = 0
+    let excerpt: Option<str> = .None
+    let picture: Option<str> = .None
+    let icon: Option<str> = .None
+    let inbox = false
+    let newsletter = false
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("id") {
+            id = .Some(f.value.as_str()?)
+        } else if f.key_eq("title") {
+            title = .Some(f.value.as_str()?)
+        } else if f.key_eq("author") {
+            author = books.book.read_opt_str_cursor(f.value)?
+        } else if f.key_eq("format") {
+            format = .Some(books.book.Format.parse(f.value.as_str()?)?)
+        } else if f.key_eq("position") {
+            position = books.book.read_position_json(f.value)?
+        } else if f.key_eq("added") {
+            added = .Some(f.value.as_u64()?)
+        } else if f.key_eq("chapters") {
+            chapters = f.value.as_u64()?
+        } else if f.key_eq("cover") {
+            cover = books.book.read_opt_str_cursor(f.value)?
+        } else if f.key_eq("opened") {
+            opened = f.value.as_u64()?
+        } else if f.key_eq("position_at") {
+            position_at = f.value.as_u64()?
+        } else if f.key_eq("archived") {
+            archived = f.value.as_u64()?
+        } else if f.key_eq("site") {
+            site = books.book.read_opt_str_cursor(f.value)?
+        } else if f.key_eq("words") {
+            words = f.value.as_u64()?
+        } else if f.key_eq("excerpt") {
+            excerpt = books.book.read_opt_str_cursor(f.value)?
+        } else if f.key_eq("picture") {
+            picture = books.book.read_opt_str_cursor(f.value)?
+        } else if f.key_eq("icon") {
+            icon = books.book.read_opt_str_cursor(f.value)?
+        } else if f.key_eq("inbox") {
+            inbox = f.value.as_bool()?
+        } else if f.key_eq("newsletter") {
+            newsletter = f.value.as_bool()?
+        }
+    }
+    let .Some(id_s) = id else { fail books.book.json_bad(c.offset(), "id") }
+    let .Some(title_s) = title else { fail books.book.json_bad(c.offset(), "title") }
+    let .Some(fmt) = format else { fail books.book.json_bad(c.offset(), "format") }
+    let .Some(add) = added else { fail books.book.json_bad(c.offset(), "added") }
+    Entry {
+        id: books.book.BookId { value: id_s },
+        title: title_s,
+        author,
+        format: fmt,
+        position,
+        added: add,
+        chapters,
+        cover,
+        opened,
+        position_at,
+        archived,
+        site,
+        words,
+        excerpt,
+        picture,
+        icon,
+        inbox,
+        newsletter,
+    }
+}
+
+pub fn decode_index_bytes(bytes: [u8]) -> Vec<Entry> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) { fail books.book.json_bad(cur.offset(), "Index") }
+    let entries: Vec<Entry> = []
+    let found = false
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("books") {
+            found = true
+            let acur = f.value
+            if !(acur.kind()? is .Array) { fail books.book.json_bad(acur.offset(), "books") }
+            while acur.next_elem()? is .Some(elem) {
+                entries.push(read_entry_json(elem)?)
+            }
+        }
+    }
+    if !found {
+        fail books.book.json_bad(0, "books")
+    }
+    entries
+}
+
+// --- Library operations ---
+
+/// Opens the library in `dir`, creating it if needed. A missing or damaged index reads as
+/// an empty library rather than failing the launch.
+pub fn Library.open(dir: str) -> Library needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, "books"))?
+    let entries = try {
+        let bytes = std.sys.Fs.read(std.path.join(dir, "library.json"))?
+        decode_index_bytes(bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. } => []
+    }
+    Library { dir: dir.clone(), entries }
+}
+
+pub fn Library.dir(lib: Library) -> str {
+    lib.dir.clone()
+}
+
+/// Newest first.
+pub fn Library.entries(lib: Library) -> [Entry] {
+    lib.entries.view_of()
+}
+
+/// Where a book's cover image is on disk, if it has one.
+pub fn Library.cover_path(lib: Library, entry: Entry) -> Option<str> {
+    match entry.cover {
+        .Some(name) => .Some(std.path.join(std.path.join(lib.dir, "covers"), name))
+        .None => .None
+    }
+}
+
+/// Where an article's first picture is on disk, if it has one.
+pub fn Library.picture_path(lib: Library, entry: Entry) -> Option<str> {
+    match entry.picture {
+        .Some(p) => .Some(std.path.join(lib.dir, p))
+        .None => .None
+    }
+}
+
+/// Where an article's site icon is on disk, if it has one.
+pub fn Library.icon_path(lib: Library, entry: Entry) -> Option<str> {
+    match entry.icon {
+        .Some(p) => .Some(std.path.join(lib.dir, p))
+        .None => .None
+    }
+}
+
+pub fn Library.entry(lib: Library, id: books.book.BookId) -> Option<Entry> {
+    for e in lib.entries {
+        if e.id == id {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+priv fn save_index(lib: Library) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let json = encode_index_pretty(lib.entries.view_of())
+    let bytes = std.bytes.of_str(json)
+    write_atomic(std.path.join(lib.dir, "library.json"), bytes.view_of())?
+}
+
+priv fn find_entry_index(lib: Library, id: books.book.BookId) -> Option<u64> {
+    let i: u64 = 0
+    while i < lib.entries.len() {
+        if lib.entries[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn vec_insert_entry(mut vec: Vec<Entry>, at: u64, move item: Entry) {
+    let old = std.mem.take(mut vec)
+    let n = old.len()
+    let idx = if at <= n { at } else { n }
+    let out: Vec<Entry> = Vec.with_capacity<Entry>(n + 1)
+    let pending: Option<Entry> = .Some(move item)
+    let i: u64 = 0
+    for e in move old {
+        if i == idx {
+            let take = std.mem.replace(mut pending, Option<Entry>.None)
+            if take is .Some(it) {
+                out.push(move it)
+            }
+        }
+        out.push(move e)
+        i += 1
+    }
+    let rem = std.mem.replace(mut pending, Option<Entry>.None)
+    if rem is .Some(it) {
+        out.push(move it)
+    }
+    vec = move out
+}
+
+priv fn vec_remove_entry(mut vec: Vec<Entry>, at: u64) -> Option<Entry> {
+    if at >= vec.len() { return .None }
+    let old = std.mem.take(mut vec)
+    let out: Vec<Entry> = Vec.with_capacity<Entry>(old.len() - 1)
+    let removed: Option<Entry> = .None
+    let i: u64 = 0
+    for e in move old {
+        if i == at {
+            removed = .Some(move e)
+        } else {
+            out.push(move e)
+        }
+        i += 1
+    }
+    vec = move out
+    removed
+}
+
+priv fn is_finite_f32(x: f32) -> bool {
+    x == x && (x - x) == 0.0f32
+}
+
+/// Records a book `prepare` wrote. The same book again keeps its entry and its place, which
+/// follows its chapter when a newer parse changed the chapters.
+pub fn Library.add(mut lib: Library, book: Prepared) -> Entry needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    lib.add_from_source(book, 0.0f32, false)?
+}
+
+/// Import the reading state in the same index write as a new item. Another
+/// provider offering the same book never gets to change the reader's place.
+pub fn Library.add_from_source(mut lib: Library, book: Prepared, progress: f32, archived: bool) -> Entry needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    match find_entry_index(lib, book.id) {
+        .Some(at) => {
+            let before = lib.entries[at].clone()
+            let entry = lib.entries[at].clone()
+            if (entry.cover is .None) && (book.cover is .Some(_)) {
+                entry.cover = book.cover.clone()
+            }
+            if entry.site is .None {
+                entry.site = book.site.clone()
+            }
+            if entry.words == 0 {
+                entry.words = book.words
+            }
+            if entry.excerpt is .None {
+                entry.excerpt = book.excerpt.clone()
+            }
+            let need_pic = match entry.picture {
+                .None => true
+                .Some(p) => !is_file(std.path.join(lib.dir, p))
+            }
+            if need_pic && (book.picture is .Some(_)) {
+                entry.picture = book.picture.clone()
+            }
+            let need_icon = match entry.icon {
+                .None => true
+                .Some(p) => !is_file(std.path.join(lib.dir, p))
+            }
+            if need_icon && (book.icon is .Some(_)) {
+                entry.icon = book.icon.clone()
+            }
+            if book.newsletter {
+                entry.newsletter = true
+            }
+            if book.before is .Some(old) {
+                entry.title = book.title.clone()
+                entry.author = book.author.clone()
+                entry.chapters = book.chapters
+                entry.words = book.words
+                entry.excerpt = book.excerpt.clone()
+                let carried = entry.position.carried(old.view_of(), book.titles.view_of())
+                if carried != entry.position {
+                    entry.position = carried
+                    let nm = now_millis()
+                    entry.position_at = if nm > entry.position_at + 1 { nm } else { entry.position_at + 1 }
+                }
+                if entry.progress() < FINISHED {
+                    entry.position = books.book.Position {
+                        chapter: entry.position.chapter,
+                        fraction: entry.position.fraction * book.kept,
+                    }
+                }
+            }
+            let changed = entry != before
+            lib.entries[at] = entry.clone()
+            if changed {
+                save_index(lib)?
+            }
+            entry
+        }
+        .None => {
+            let chapters: u64 = if book.chapters > 0 { book.chapters } else { 1 }
+            let overall = if is_finite_f32(progress) {
+                if progress < 0.0f32 { 0.0f32 } else if progress > 1.0f32 { 1.0f32 } else { progress }
+            } else {
+                0.0f32
+            }
+            let at_f = overall * chapters.to_f32()
+            let ch_raw = at_f.to_u64()
+            let chapter = if ch_raw < chapters - 1 { ch_raw } else { chapters - 1 }
+            let entry = Entry {
+                id: book.id.clone(),
+                title: book.title.clone(),
+                author: book.author.clone(),
+                format: book.format,
+                position: books.book.Position { chapter, fraction: at_f - chapter.to_f32() },
+                added: now_secs(),
+                chapters: book.chapters,
+                cover: book.cover.clone(),
+                opened: 0,
+                position_at: if overall > 0.0f32 { now_millis() } else { 0 },
+                archived: if archived { now_secs() } else { 0 },
+                site: book.site.clone(),
+                words: book.words,
+                excerpt: book.excerpt.clone(),
+                picture: book.picture.clone(),
+                icon: book.icon.clone(),
+                inbox: book.inbox,
+                newsletter: book.newsletter,
+            }
+            let ret = entry.clone()
+            vec_insert_entry(mut lib.entries, 0, move entry)
+            save_index(lib)?
+            ret
+        }
+    }
+}
+
+/// Stores an already parsed book and records it, as an import of its file would.
+pub fn Library.insert(mut lib: Library, book: books.book.Book) -> Entry needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    store_book(lib.dir, book)?
+    lib.add(Prepared.of(book))?
+}
+
+pub fn Library.load(lib: Library, id: books.book.BookId) -> books.book.Book needs { std.sys.Fs } fails { std.sys.IoError } {
+    books.library.load(lib.dir, id)?
+}
+
+/// The book opened most recently, for going back to it.
+pub fn Library.last_opened(lib: Library) -> Option<Entry> {
+    let best: Option<Entry> = .None
+    let best_time: u64 = 0
+    for e in lib.entries {
+        if e.opened > 0 && e.opened >= best_time {
+            best_time = e.opened
+            best = .Some(e.clone())
+        }
+    }
+    best
+}
+
+/// Records that the book was opened now.
+pub fn Library.opened(mut lib: Library, id: books.book.BookId) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let latest: u64 = 0
+    for e in lib.entries {
+        if e.opened > latest { latest = e.opened }
+    }
+    let .Some(at) = find_entry_index(lib, id) else { return }
+    let now = now_secs()
+    lib.entries[at].opened = if now > latest + 1 { now } else { latest + 1 }
+    save_index(lib)?
+}
+
+priv fn aside_dir(dir: str, id: books.book.BookId) -> str {
+    std.path.join(std.path.join(dir, REMOVED), id.value)
+}
+
+priv fn name_stem(name: str) -> str {
+    let dot = name.rfind(".") ?? return name.clone()
+    if dot == 0 { return name.clone() }
+    name[0..dot].clone()
+}
+
+priv fn stored_under(id: books.book.BookId, from: str, to: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<(str, str)> = []
+    let top = std.sys.Fs.list(from)?
+    for folder in top {
+        if folder.name == REMOVED || folder.kind != std.sys.FileKind.Dir {
+            continue
+        }
+        let folder_path = std.path.join(from, folder.name)
+        let items = try {
+            std.sys.Fs.list(folder_path)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for item in items {
+            if name_stem(item.name) == id.value {
+                let src = std.path.join(folder_path, item.name)
+                let dst = std.path.join(std.path.join(to, folder.name), item.name)
+                found.push((src, dst))
+            }
+        }
+    }
+    found
+}
+
+priv fn remove_tree_if_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Takes the book out of the library: its entry, and every file kept under its id move to
+/// `.removed/<id>/` until `Library.restore` puts them back or `Library.forget` deletes them.
+pub fn Library.remove(mut lib: Library, id: books.book.BookId) -> Removed needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(at) = find_entry_index(lib, id) else {
+        fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: id.value.clone() }
+    }
+    let aside = aside_dir(lib.dir, id)
+    let _ = remove_tree_if_exists(aside)
+    let pairs = stored_under(id, lib.dir, aside)?
+    for p in pairs {
+        try {
+            let parent = std.path.parent(p.1)?
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.NotFound => std.sys.Fs.make_dir_all(aside)?
+            _ => ?
+        }
+        std.sys.Fs.rename(p.0, p.1)?
+    }
+    let .Some(entry) = vec_remove_entry(mut lib.entries, at) else {
+        fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: id.value.clone() }
+    }
+    save_index(lib)?
+    Removed { entry, at }
+}
+
+/// Puts a removed book back where it was, with everything it had.
+pub fn Library.restore(mut lib: Library, move removed: Removed) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let Removed { entry, at } = move removed
+    let aside = aside_dir(lib.dir, entry.id)
+    if is_dir(aside) {
+        let pairs = stored_under(entry.id, aside, lib.dir)?
+        for p in pairs {
+            try {
+                let parent = std.path.parent(p.1)?
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.NotFound => std.sys.Fs.make_dir_all(lib.dir)?
+                _ => ?
+            }
+            std.sys.Fs.rename(p.0, p.1)?
+        }
+        let _ = remove_tree_if_exists(aside)
+    }
+    vec_insert_entry(mut lib.entries, at, move entry)
+    save_index(lib)?
+}
+
+/// Deletes what a removed book left aside, once it can no longer come back.
+pub fn Library.forget(lib: Library, move removed: Removed) needs { std.sys.Fs } {
+    let Removed { entry, .. } = move removed
+    let _ = remove_tree_if_exists(aside_dir(lib.dir, entry.id))
+}
+
+/// Deletes what books removed before the last quit left aside: they can no longer come back.
+pub fn Library.forget_removed(lib: Library) needs { std.sys.Fs } {
+    let _ = remove_tree_if_exists(std.path.join(lib.dir, REMOVED))
+}
+
+pub fn Library.set_position(mut lib: Library, id: books.book.BookId, position: books.book.Position) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(at) = find_entry_index(lib, id) else { return }
+    if lib.entries[at].position == position { return }
+    lib.entries[at].position = position
+    let nm = now_millis()
+    lib.entries[at].position_at = if nm > lib.entries[at].position_at + 1 { nm } else { lib.entries[at].position_at + 1 }
+    save_index(lib)?
+}
+
+/// Archives the book, or brings it back to read when `archived` is false.
+pub fn Library.set_archived(mut lib: Library, id: books.book.BookId, archived: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(at) = find_entry_index(lib, id) else { return }
+    if (lib.entries[at].archived > 0) == archived { return }
+    lib.entries[at].archived = if archived { now_secs() } else { 0 }
+    save_index(lib)?
+}
+
+/// Marks an item as in the Inbox, or moves it out to the Queue when `inbox` is false.
+pub fn Library.set_inbox(mut lib: Library, id: books.book.BookId, inbox: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(at) = find_entry_index(lib, id) else { return }
+    if lib.entries[at].inbox == inbox { return }
+    lib.entries[at].inbox = inbox
+    save_index(lib)?
+}
+
+/// Records a book another device added, whose parsed file is already stored here. A book
+/// already in the library is left as it is.
+pub fn Library.record(mut lib: Library, move entry: Entry) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if find_entry_index(lib, entry.id) is .Some(_) { return }
+    let at = lib.entries.len()
+    let i: u64 = 0
+    while i < lib.entries.len() {
+        if lib.entries[i].added <= entry.added {
+            at = i
+            break
+        }
+        i += 1
+    }
+    vec_insert_entry(mut lib.entries, at, move entry)
+    save_index(lib)?
+}
+
+/// Takes a place read on another device, if it was read there after here. Returns whether it did.
+pub fn Library.take_position(mut lib: Library, id: books.book.BookId, position: books.book.Position, at_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(idx) = find_entry_index(lib, id) else { return false }
+    if at_ms <= lib.entries[idx].position_at { return false }
+    lib.entries[idx].position = position
+    lib.entries[idx].position_at = at_ms
+    save_index(lib)?
+    true
+}
+
+/// A book's highlights, in reading order.
+pub fn Library.highlights(lib: Library, id: books.book.BookId) -> Vec<books.highlights.Highlight> needs { std.sys.Fs } {
+    books.highlights.load(lib.dir, id)
+}
+
+pub fn Library.set_highlights(lib: Library, id: books.book.BookId, all: [books.highlights.Highlight]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    books.highlights.save(lib.dir, id, all)?
+}
+
+// --- Free storage & prepare functions ---
+
+priv fn book_titles(book: books.book.Book) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    for c in book.chapters {
+        out.push(c.title.clone())
+    }
+    out
+}
+
+priv fn count_words(text: str) -> u64 {
+    let n: u64 = 0
+    for w in std.text.split_whitespace(text) {
+        let has_alnum = for c in w.chars() {
+            if std.text.Char.check(c) is .Some(ch) {
+                if std.text.is_alphanumeric(ch) { break true }
+            }
+        } else {
+            false
+        }
+        if has_alnum { n += 1 }
+    }
+    n
+}
+
+/// The path of the first picture a chapter's Markdown shows from the library's folder: the
+/// `![alt](path)` of a picture that was fetched, not the address of one that wasn't.
+priv fn first_picture(markdown: str) -> Option<str> {
+    let pos: u64 = 0
+    let n = markdown.len()
+    while pos < n {
+        let at = markdown.find_from("![", pos) ?? break
+        let rest_start = at + 2
+        let mid = markdown.find_from("](", rest_start) ?? break
+        let target_start = mid + 2
+        let end = target_start
+        while end < n && markdown.byte(end) != ')' && markdown.byte(end) != ' ' {
+            end += 1
+        }
+        let path = markdown[target_start..end].clone()
+        if !path.is_empty() && !path.contains("://") {
+            return .Some(path)
+        }
+        pos = at + 2
+    }
+    .None
+}
+
+/// About how many of `markdown`'s characters show on the page, which its links' addresses don't.
+pub fn shown(markdown: str) -> u64 {
+    let total: u64 = 0
+    let pos: u64 = 0
+    let n = markdown.len()
+    let first = true
+    loop {
+        let next_link = markdown.find_from("](", pos) ?? n
+        let seg_start = if first {
+            pos
+        } else {
+            let close = markdown.find_from(")", pos) ?? break
+            close + 1
+        }
+        first = false
+        if seg_start <= next_link {
+            let seg = markdown[seg_start..next_link].clone()
+            for c in seg.chars() {
+                if c != 92u32 && c != 91u32 && c != 42u32 {
+                    total += 1
+                }
+            }
+        }
+        if next_link == n { break }
+        pos = next_link + 2
+    }
+    total
+}
+
+/// The host of a web address, without `www.`.
+priv fn url_host(url: str) -> Option<str> {
+    let scheme_end = url.find("://") ?? return .None
+    let rest = url[scheme_end + 3..url.len()].clone()
+    let end = rest.len()
+    let i: u64 = 0
+    while i < end {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+        i += 1
+    }
+    let auth = rest[0..end].clone()
+    let host_start = try {
+        let a = auth.rfind("@")?
+        a + 1
+    } catch {
+        std.NotFound => 0u64
+    }
+    let host_part = auth[host_start..auth.len()].clone()
+    let colon = host_part.find(":") ?? host_part.len()
+    let h = host_part[0..colon].clone()
+    let clean = if h.starts_with("www.") { h[4..h.len()].clone() } else { h }
+    if clean.is_empty() { .None } else { .Some(std.text.lower(clean)) }
+}
+
+pub fn Prepared.of(book: books.book.Book) -> Prepared {
+    let words: u64 = 0
+    for c in book.chapters {
+        words += count_words(c.text)
+    }
+    let site: Option<str> = match book.source {
+        .Some(s) => match s.site {
+            .Some(sn) => .Some(sn.clone())
+            .None => url_host(s.url)
+        }
+        .None => .None
+    }
+    let excerpt: Option<str> = match book.source {
+        .Some(s) => s.excerpt.clone()
+        .None => .None
+    }
+    let picture: Option<str> = if book.format == books.book.Format.Article {
+        let found: Option<str> = .None
+        for c in book.chapters {
+            if first_picture(c.text) is .Some(p) {
+                found = .Some(p)
+                break
+            }
+        }
+        found
+    } else {
+        .None
+    }
+    let newsletter = match book.source {
+        .Some(s) => s.url.contains("/newsletters/")
+        .None => false
+    }
+    Prepared {
+        id: book.id.clone(),
+        title: book.title.clone(),
+        author: book.author.clone(),
+        format: book.format,
+        chapters: book.chapters.len(),
+        cover: .None,
+        titles: book_titles(book),
+        before: .None,
+        kept: 1.0f32,
+        site,
+        words,
+        excerpt,
+        picture,
+        icon: .None,
+        inbox: false,
+        newsletter,
+    }
+}
+
+priv fn store_book(dir: str, book: books.book.Book) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, "books"))?
+    let json = book.to_json_str()
+    let bytes = std.bytes.of_str(json)
+    write_atomic(book_path(dir, book.id), bytes.view_of())?
+}
+
+priv fn keep_original(dir: str, book: books.book.Book, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = original_path(dir, book.id, book.format)
+    if is_file(path) { return }
+    std.sys.Fs.make_dir_all(std.path.join(dir, "originals"))?
+    write_atomic(path, bytes)?
+}
+
+priv fn store_parsed(dir: str, move parsed: books.import.Parsed, bytes: [u8]) -> books.book.Book needs { std.sys.Fs } fails { books.import.ImportError } {
+    let books.import.Parsed { book, images, .. } = move parsed
+    try {
+        keep_original(dir, book, bytes)?
+    } catch {
+        std.sys.IoError { kind, path } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path }) }
+    }
+    if !images.is_empty() {
+        let img_dir = std.path.join(dir, books.import.image_dir(book.id))
+        try {
+            std.sys.Fs.make_dir_all(img_dir)?
+            for img in images {
+                write_atomic(std.path.join(img_dir, img.name), img.bytes.view_of())?
+            }
+        } catch {
+            std.sys.IoError { kind, path } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path }) }
+        }
+    }
+    try {
+        store_book(dir, book)?
+    } catch {
+        std.sys.IoError { kind, path } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path }) }
+    }
+    book
+}
+
+priv fn parse_and_store(dir: str, path: str, bytes: [u8]) -> books.book.Book needs { std.sys.Fs, host.Hash, std.sys.Random, books.import.PdfParser } fails { books.import.ImportError } {
+    let parsed = books.import.parse(path, bytes)?
+    store_parsed(dir, move parsed, bytes)?
+}
+
+priv fn store_cover(dir: str, id: books.book.BookId, bytes: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let .Some(cov) = books.epub.cover(bytes) else { return .None }
+    let name = "${id.value}.${cov.extension}"
+    let covers_dir = std.path.join(dir, "covers")
+    try {
+        std.sys.Fs.make_dir_all(covers_dir)?
+        write_atomic(std.path.join(covers_dir, name), cov.bytes.view_of())?
+        .Some(name)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+pub fn store_artwork(dir: str, id: books.book.BookId, kind: books.import.Artwork, bytes: [u8]) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(name) = kind.filename(bytes) else { return .None }
+    let rel_dir = books.import.image_dir(id)
+    let rel = "$rel_dir/$name"
+    std.sys.Fs.make_dir_all(std.path.join(dir, rel_dir))?
+    write_atomic(std.path.join(dir, rel), bytes)?
+    .Some(rel)
+}
+
+pub fn stored_image(dir: str, id: books.book.BookId, kind: books.import.Artwork) -> Option<str> needs { std.sys.Fs } {
+    let stem = kind.stem()
+    let rel_dir = books.import.image_dir(id)
+    let exts = ["png", "jpg", "webp", "gif", "ico"]
+    for ext in exts {
+        let rel = "$rel_dir/$stem.$ext"
+        if is_file(std.path.join(dir, rel)) {
+            return .Some(rel)
+        }
+    }
+    .None
+}
+
+/// Reads a stored book from the library in `dir`, without the index and without writing.
+/// A book stored before chapters were Markdown reads as Markdown.
+pub fn load(dir: str, id: books.book.BookId) -> books.book.Book needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = book_path(dir, id)
+    let bytes = std.sys.Fs.read(path)?
+    try {
+        books.book.Book.from_json_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path }
+    }
+}
+
+/// Loads a book to read it, first parsing it again from its original when an older parser stored
+/// it. The upgrade comes back for `Library.add` to record, which moves the place to follow its
+/// chapter. A book with no original kept loads as it is.
+pub fn open(dir: str, id: books.book.BookId) -> (books.book.Book, Option<Prepared>) needs { std.sys.Fs, host.Hash, std.sys.Random, books.import.PdfParser } fails { std.sys.IoError } {
+    let book = load(dir, id)?
+    if book.parser >= books.book.PARSER || book.format == books.book.Format.Article {
+        return (book, .None)
+    }
+    let orig = original_path(dir, id, book.format)
+    if !is_file(orig) {
+        return (book, .None)
+    }
+    let bytes = std.sys.Fs.read(orig)?
+    let upgraded: Option<books.book.Book> = try {
+        .Some(parse_and_store(dir, orig, bytes.view_of())?)
+    } catch {
+        books.import.ImportError.Unsupported { .. } | books.import.ImportError.Unreadable { .. }
+            | books.import.ImportError.BadEpub { .. } | books.import.ImportError.BadPdf { .. }
+            | books.import.ImportError.BadArticle { .. } | books.import.ImportError.Scanned => .None
+    }
+    match upgraded {
+        .Some(new_book) => {
+            let prep = Prepared.of(new_book)
+            prep.before = .Some(book_titles(book))
+            (new_book, .Some(prep))
+        }
+        .None => (book, .None)
+    }
+}
+
+/// Reads, parses and stores the book at `path` under `dir`, without touching the index.
+/// A book already stored by this parser is read back instead of parsed again;
+/// one stored by an older parser is parsed again, which upgrades it in place.
+pub fn prepare(dir: str, path: str) -> Prepared needs { std.sys.Fs, host.Hash, std.sys.Random, books.import.PdfParser } fails { books.import.ImportError } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path: p }) }
+    }
+    let id = books.import.book_id(bytes.view_of())
+    let stored: Option<books.book.Book> = try {
+        .Some(load(dir, id)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let (book, before) = match stored {
+        .Some(existing) if existing.parser >= books.book.PARSER => {
+            try {
+                keep_original(dir, existing, bytes.view_of())?
+            } catch {
+                std.sys.IoError { kind, path: p } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path: p }) }
+            }
+            (existing, Option<Vec<Option<str>>>.None)
+        }
+        .Some(old) => {
+            let old_titles = book_titles(old)
+            let new_book = parse_and_store(dir, path, bytes.view_of())?
+            (new_book, Option<Vec<Option<str>>>.Some(old_titles))
+        }
+        .None => {
+            let new_book = parse_and_store(dir, path, bytes.view_of())?
+            (new_book, Option<Vec<Option<str>>>.None)
+        }
+    }
+    let prepared = Prepared.of(book)
+    prepared.before = before
+    if book.format == books.book.Format.Epub {
+        prepared.cover = store_cover(dir, id, bytes.view_of())
+    }
+    prepared
+}
+
+priv fn book_shown_len(book: books.book.Book) -> f32 {
+    let total: u64 = 0
+    for c in book.chapters {
+        total += shown(c.text)
+    }
+    let clamped: u64 = if total > 0 { total } else { 1 }
+    clamped.to_f32()
+}
+
+/// Recover the streaming placeholder or bring back missing notes. Only add notes when removing
+/// their markup gives back exactly the saved prose.
+priv fn recover_article(dir: str, book: books.book.Book, url: str, html: str) -> Option<books.book.Book> needs { std.sys.Fs, books.import.ArticleParser } fails { books.import.ImportError } {
+    if book.chapters.len() != 1 { return .None }
+    let old_text = book.chapters[0].text.clone()
+    let placeholder = try {
+        let nl = old_text.find("\n")?
+        old_text[nl + 1..old_text.len()].trim() == "x"
+    } catch {
+        std.NotFound => false
+    }
+    let has_note_hint = html.contains("footnote") || html.contains("doc-noteref") || html.contains("sidenote") || html.contains("marginnote")
+    if !placeholder && (old_text.contains("\n[^1]:") || !has_note_hint) {
+        return .None
+    }
+    let hl_path = std.path.join(std.path.join(dir, "highlights"), "${book.id.value}.json")
+    let has_highlights = try {
+        std.sys.Fs.exists(hl_path)?
+    } catch {
+        std.sys.IoError { .. } => true
+    }
+    if has_highlights {
+        return .None
+    }
+    if placeholder {
+        let source = try {
+            std.sys.Fs.read_text(original_path(dir, book.id, books.book.Format.Article))?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => html.clone()
+        }
+        let parsed_opt: Option<books.import.Parsed> = try {
+            .Some(books.import.ArticleParser.parse(url, source, true)?)
+        } catch {
+            books.import.ImportError.Unsupported { .. } | books.import.ImportError.Unreadable { .. }
+                | books.import.ImportError.BadEpub { .. } | books.import.ImportError.BadPdf { .. }
+                | books.import.ImportError.BadArticle { .. } | books.import.ImportError.Scanned => .None
+        }
+        if parsed_opt is .Some(new_parsed) {
+            if !new_parsed.book.chapters.is_empty() && std.text.split_whitespace(new_parsed.book.chapters[0].text).len() > 20 {
+                let src_bytes = std.bytes.of_str(source)
+                return .Some(store_parsed(dir, move new_parsed, src_bytes.view_of())?)
+            }
+        }
+    } else {
+        let parsed_opt: Option<books.import.Parsed> = try {
+            .Some(books.import.ArticleParser.parse(url, html, false)?)
+        } catch {
+            books.import.ImportError.Unsupported { .. } | books.import.ImportError.Unreadable { .. }
+                | books.import.ImportError.BadEpub { .. } | books.import.ImportError.BadPdf { .. }
+                | books.import.ImportError.BadArticle { .. } | books.import.ImportError.Scanned => .None
+        }
+        if parsed_opt is .Some(new_parsed) {
+            if new_parsed.book.chapters.len() == 1 {
+                let ch_text = new_parsed.book.chapters[0].text.clone()
+                let split_at = ch_text.find("\n\n[^1]: ") ?? std.u64.MAX
+                if split_at < ch_text.len() {
+                    let prose = ch_text[0..split_at].clone()
+                    let plain = std.text.Builder.new()
+                    let pos: u64 = 0
+                    let plen = prose.len()
+                    let valid = true
+                    while pos < plen {
+                        let mark = prose.find_from("[^", pos) ?? plen
+                        plain.push_str_range(prose, pos, mark - pos)
+                        if mark == plen { break }
+                        let close = prose.find_from("]", mark + 2) ?? {
+                            valid = false
+                            break
+                        }
+                        let num_s = prose[mark + 2..close].clone()
+                        let parsed_num = try {
+                            let v = std.num.parse_u64(num_s)?
+                            v <= 4294967295
+                        } catch {
+                            std.Malformed { .. } | std.Overflow { .. } => false
+                        }
+                        if !parsed_num {
+                            valid = false
+                            break
+                        }
+                        plain.push_str(num_s)
+                        pos = close + 1
+                    }
+                    if valid {
+                        plain.push_byte('\n')
+                        if plain.finish() == old_text {
+                            let enriched = book.clone()
+                            enriched.chapters[0].text = ch_text
+                            try {
+                                store_book(dir, enriched)?
+                            } catch {
+                                std.sys.IoError { kind, path: p } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path: p }) }
+                            }
+                            return .Some(enriched)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Parses and stores the web page `html`, saved from `url`, under `dir`, as `prepare` does for
+/// a file: without touching the index. The page's HTML is kept in `originals/` and its pictures
+/// in `images/<id>/`. An article already stored keeps its prose and reading state when missing
+/// images and notes are restored.
+pub fn prepare_article(dir: str, url: str, html: str) -> Prepared needs { std.sys.Fs, host.Hash, books.import.ArticleParser, books.import.ImageFetcher } fails { books.import.ImportError } {
+    let id = books.import.article_id(url)
+    let existing_opt: Option<books.book.Book> = try {
+        .Some(load(dir, id)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if existing_opt is .Some(existing) {
+        let book = existing
+        let before: Option<Vec<Option<str>>> = .None
+        let kept: f32 = 1.0f32
+        if recover_article(dir, book, url, html)? is .Some(upgrade) {
+            before = .Some(book_titles(book))
+            let ratio = book_shown_len(book) / book_shown_len(upgrade)
+            kept = if ratio < 1.0f32 { ratio } else { 1.0f32 }
+            book = upgrade
+        }
+        let prepared = Prepared.of(book)
+        prepared.before = before
+        prepared.kept = kept
+        let head = books.import.ArticleParser.head_images(html, url)
+        if prepared.picture is .Some(p) {
+            if !is_file(std.path.join(dir, p)) {
+                prepared.picture = .None
+            }
+        }
+        if prepared.picture is .None {
+            prepared.picture = stored_image(dir, id, books.import.Artwork.Lead)
+            if prepared.picture is .None {
+                if head.fetch(books.import.Artwork.Lead) is .Some((_, img_bytes)) {
+                    prepared.picture = try {
+                        store_artwork(dir, id, books.import.Artwork.Lead, img_bytes.view_of())?
+                    } catch {
+                        std.sys.IoError { kind, path: p } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path: p }) }
+                    }
+                }
+            }
+        }
+        if prepared.icon is .None {
+            prepared.icon = stored_image(dir, id, books.import.Artwork.Icon)
+            if prepared.icon is .None {
+                if head.fetch(books.import.Artwork.Icon) is .Some((_, img_bytes)) {
+                    prepared.icon = try {
+                        store_artwork(dir, id, books.import.Artwork.Icon, img_bytes.view_of())?
+                    } catch {
+                        std.sys.IoError { kind, path: p } => fail books.import.ImportError.Unreadable { why: io_err_msg(std.sys.IoError { kind, path: p }) }
+                    }
+                }
+            }
+        }
+        return prepared
+    }
+    let parsed = books.import.ArticleParser.parse(url, html, true)?
+    let lead = parsed.lead.clone()
+    let icon = parsed.icon.clone()
+    let html_bytes = std.bytes.of_str(html)
+    let book = store_parsed(dir, move parsed, html_bytes.view_of())?
+    let prepared = Prepared.of(book)
+    if prepared.picture is .None {
+        prepared.picture = lead
+    }
+    prepared.icon = icon
+    prepared
+}

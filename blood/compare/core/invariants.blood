@@ -1,0 +1,198 @@
+/// Cross-language invariants from core/tests/repo_invariants.rs. Run from blood/
+/// while the Swift, Worker and Rust implementations still ship.
+namespace compare_core.invariants
+
+priv fn files(root: str, suffix: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let todo: Vec<str> = [root.clone()]
+    let out: Vec<str> = []
+    while !todo.is_empty() {
+        let dir = todo.pop() ?? break
+        for item in std.sys.Fs.list(dir)? {
+            let path = std.path.join(dir,item.name)
+            if item.kind == .Dir { todo.push(path) }
+            else if item.kind == .File && path.ends_with(suffix) { out.push(path) }
+        }
+    }
+    assert !out.is_empty()
+    out
+}
+
+priv fn code(line: str) -> str { line[0..line.find("//") ?? line.len()].clone() }
+
+test "headless crates stay independent of UI and UniFFI stays in ffi" {
+    provide { std.sys.Host } {
+        let graph = Map.new<str,Vec<str>>()
+        for block in std.sys.Fs.read_text("../Cargo.lock")?.split("[[package]]") {
+            let name = ""
+            let deps: Vec<str> = []
+            let reading = false
+            for raw in block.lines() {
+                let line = raw.trim()
+                if line.starts_with("name = \"") && line.ends_with("\"") { name = line[8..line.len()-1].clone() }
+                if line == "dependencies = [" { reading = true }
+                if line == "]" { reading = false }
+                if reading && line.starts_with("\"") { deps.push(line.split("\"")[1].split(" ")[0].clone()) }
+            }
+            if !name.is_empty() { graph.insert(name,deps) }
+        }
+        for root in ["inkling-core","inkling-books","inkling-mcp","inkling-sync","inkling-ffi"] {
+            assert graph.contains(root)
+            let seen = Set.new<str>()
+            let todo: Vec<str> = [root.clone()]
+            while !todo.is_empty() {
+                let name = todo.pop() ?? break
+                for dep in graph.get(name) ?? [] {
+                    if !seen.insert(dep.clone()) { continue }
+                    assert dep != "gpui" && dep != "cocoa" && dep != "objc2-app-kit" && dep != "objc2-ui-kit"
+                    assert root == "inkling-ffi" || dep != "uniffi"
+                    todo.push(dep.clone())
+                }
+            }
+        }
+        let manifest = std.sys.Fs.read_text("core/package.blood")?
+        assert manifest.contains("name: \"host\"") && !manifest.contains("native") && !manifest.contains("ui")
+    }
+}
+
+test "MCP reads without writing to the data folder" {
+    provide { std.sys.Host } {
+        for path in files("../mcp/src",".rs")? {
+            for raw in std.sys.Fs.read_text(path)?.lines() {
+                if raw.trim() == "#[cfg(test)]" { break }
+                let line = code(raw)
+                for bad in ["fs::write","fs::create_dir","fs::remove_file","fs::remove_dir","File::create","OpenOptions","inkling_books::open","inkling_books::prepare",".set_position(",".set_archived(",".set_inbox(",".set_highlights(",".add("] {
+                    assert !line.contains(bad)
+                }
+            }
+        }
+    }
+}
+
+@derive(std.Json)
+struct Tool { name: str }
+test "local and Worker tools and protocol versions stay in sync" {
+    provide { std.sys.Host } {
+        let tools = std.json.decode<Vec<Tool>>(std.sys.Fs.read_text("../mcp/tools.json")?)?
+        let local = std.sys.Fs.read_text("../mcp/src/tools.rs")?
+        let worker = std.sys.Fs.read_text("../server/src/mcp.ts")?
+        assert !tools.is_empty()
+        for tool in tools {
+            assert local.contains("\"${tool.name}\" =>")
+            assert worker.contains("case \"${tool.name}\"") == (tool.name != "list_highlights")
+        }
+        let versions = std.sys.Fs.read_text("../mcp/src/lib.rs")?.split("pub const VERSIONS")[1].split("=")[1].split(";")[0].replace("&","").trim()
+        assert worker.split("export const VERSIONS")[1].split("=")[1].split(";")[0].trim() == versions
+    }
+}
+
+test "native palette, destructive actions, and named snapshot steps" {
+    provide { std.sys.Host } {
+        for path in files("../apple/Inkling",".swift")? {
+            for raw in std.sys.Fs.read_text(path)?.lines() {
+                let line = code(raw)
+                if !path.ends_with("/Palette.swift") {
+                    for bad in ["Color.red","Color.green","Color.blue","Color.orange","Color.pink","Color.purple","Color.yellow","Color.accentColor","#colorLiteral","UIColor.system","NSColor.system"] {
+                        assert !line.contains(bad)
+                    }
+                }
+                if path.ends_with("/AccountSettingsView.swift") || path.ends_with("/SettingsView.swift") || path.ends_with("/ProfileView.swift") {
+                    assert !line.contains("role: .destructive")
+                }
+            }
+        }
+        for path in files("../apple/Snapshots",".swift")? {
+            for raw in std.sys.Fs.read_text(path)?.lines() {
+                let line = code(raw)
+                for prefix in ["\"light-","\"dark-","\"\\(name)-"] {
+                    let i = 0u64
+                    while i < line.len() {
+                        let start = line.find_from(prefix,i) ?? break
+                        i = start + prefix.len()
+                        assert i == line.len() || line.byte(i) < 48 || line.byte(i) > 57
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn argument(text: str, whole: bool) -> str {
+    let depth = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '(' || b == '[' { depth += 1 }
+        if b == ')' || b == ']' {
+            if depth == 0 { return text[0..i].clone() }
+            depth -= 1
+        }
+        if b == ',' && !whole && depth == 0 { return text[0..i].clone() }
+    }
+    text.clone()
+}
+
+priv fn raw_number(raw: str) -> bool {
+    let text = raw.clone()
+    for mac in [".mac(","mac: "] {
+        while text.contains(mac) {
+            let i = text.find(mac) ?? break
+            let end = i
+            while end < text.len() && text.byte(end) != ',' && text.byte(end) != ')' { end += 1 }
+            text = "${text[0..i]}${text[end..text.len()]}"
+        }
+    }
+    let i = 0u64
+    let prev = std.text.Char(0)
+    while i < text.len() {
+        let d = std.text.decode_char(text,i)
+        if d.c < 48 || d.c > 57 || core.words.alphanumeric(prev) || prev == 95 || prev == 46 || prev == 36 {
+            prev = d.c
+            i += d.len
+            continue
+        }
+        let j = i
+        while j > 0 && (text.byte(j-1) == ' ' || text.byte(j-1) == '(') { j -= 1 }
+        let shared = j > 0 && (text.byte(j-1) == '*' || text.byte(j-1) == '/' || text.byte(j-1) == '<' || text.byte(j-1) == '>' || text.byte(j-1) == '=')
+        let start = i
+        while i < text.len() && ((text.byte(i) >= 48 && text.byte(i) <= 57) || text.byte(i) == '.') { i += 1 }
+        if !shared && (std.num.parse_f64(text[start..i]) ?? 0.0) != 0.0 { return true }
+        prev = std.text.Char(48)
+    }
+    false
+}
+
+test "iPhone uses design sizes, gaps, corners and motion" {
+    provide { std.sys.Host } {
+        for root in ["../apple/Inkling","../apple/ShareExtension"] {
+            for path in files(root,".swift")? {
+                if path.contains("/Inkling/Design/") || path.contains("/Inkling/Mac/") { continue }
+                let open: Vec<i64> = []
+                for raw in std.sys.Fs.read_text(path)?.lines() {
+                    let line = code(raw).trim()
+                    if line.starts_with("#if ") || line.starts_with("#elseif ") {
+                        if line.starts_with("#elseif ") { let _ = open.pop() ?? 0 }
+                        let condition = line[(line.find(" ")?+1)..line.len()].clone()
+                        open.push(match condition {
+                            "os(macOS)" | "!os(iOS)" | "canImport(AppKit)" => -1,
+                            "os(iOS)" | "!os(macOS)" | "canImport(UIKit)" => 1,
+                            _ => 0,
+                        })
+                    } else if line.starts_with("#else") {
+                        if !open.is_empty() { let i = open.len()-1; open[i] = -open[i] }
+                    } else if line.starts_with("#endif") { let _ = open.pop() ?? 0 }
+                    else if !open.contains(-1) {
+                        for curve in [".snappy",".bouncy",".smooth",".spring(",".linear(",".easeIn",".easeOut"] { assert !line.contains(curve) }
+                        for call in [".inter(",".serif(",".system(size: ","cornerRadius: ","cornerRadius = ","spacing: ",".padding("," EdgeInsets(","(EdgeInsets(",".contentMargins(",".listSectionSpacing(","duration: ","withDuration: "] {
+                            let whole = call == ".padding(" || call.contains("EdgeInsets") || call == ".contentMargins(" || call == ".listSectionSpacing("
+                            let at = 0u64
+                            while at < line.len() {
+                                let start = line.find_from(call,at) ?? break
+                                at = start + call.len()
+                                assert !raw_number(argument(line[at..line.len()].clone(),whole))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

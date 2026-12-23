@@ -1,0 +1,141 @@
+namespace core.question
+
+pub struct About { label: str, text: str }
+pub struct Source { title: str, author: Option<str> = .None, chapter: str, text: str }
+pub struct Question { asked: str, about: Option<About>, sources: Vec<Source> }
+
+pub fn Question.new(asked: str, about: Option<About>, sources: Vec<Source>) -> Question fails { core.ask.BadRequest } {
+    let text = core.words.trim(asked)
+    if text.is_empty() { fail .EmptyInstruction }
+    Question { asked: text, about: about.clone(), sources: sources.clone() }
+}
+pub fn Question.prompt(q: Question) -> core.ai.Prompt {
+    let system = "You answer questions inside a quiet app for reading and writing. Answer in a few short paragraphs of plain prose, without headings or lists. When passages from the reader's library are given, ground the answer in them and cite each one you use with its number in square brackets, like [1], right after the sentence it supports. Never cite a number you weren't given."
+    let user = ""
+    if q.about is .Some(a) { user.push("The reader is looking at ${a.label}:\n<on_screen>\n${core.words.trim(a.text)}\n</on_screen>\n\n") }
+    if !q.sources.is_empty() {
+        user.push("Passages from the reader's library:\n")
+        let n = 0u64
+        for s in q.sources {
+            n += 1
+            let by = if s.author is .Some(name) { " by $name" } else { "" }
+            user.push("<passage n=\"$n\" from=\"${s.title}$by, ${s.chapter}\">\n${core.words.trim(s.text)}\n</passage>\n")
+        }
+        user.push("\n")
+    }
+    user.push("Question: ${q.asked}")
+    core.ai.Prompt { system, user }
+}
+
+fn pieces(text: str, keywords_only: bool, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.chars() {
+        if out.len() == most { break }
+        if (keywords_only && !core.words.alphanumeric(c) && c != 39) || (!keywords_only && std.text.is_whitespace(c)) {
+            if !word.is_empty() { out.push(word); word = "" }
+        } else { std.text.push_char(mut word,c) }
+    }
+    if !word.is_empty() && out.len() < most { out.push(word) }
+    out
+}
+fn opening(text: str) -> str { std.text.join(pieces(text,false,14)," ") }
+pub fn Question.fake_answer(q: Question) -> str {
+    if q.sources.is_empty() {
+        if q.about is .Some(a) { return "${a.label} turns on this: “${opening(a.text)}…” Name a book in your library and I'll bring its passages." }
+        return "Name a book or an article in your library and I'll answer from its passages."
+    }
+    let out = "${q.sources[0].title} speaks to this directly: “${opening(q.sources[0].text)}…” [1]"
+    if q.sources.len() > 1 { out.push("\n\nIt comes back to the thought later, more plainly: “${opening(q.sources[1].text)}…” [2]") }
+    out
+}
+
+/// Passage numbers are one-based, results are distinct indexes in first-cited order.
+pub fn cited(answer: str, sources: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let parts = answer.split("[")
+    for i in 1..parts.len() {
+        let end = parts[i].find("]") ?? continue
+        let number = core.words.trim(parts[i][0..end])
+        let start = if number.starts_with("+") { 1u64 } else { 0u64 }
+        let n = std.num.parse_u64(number[start..number.len()]) ?? continue
+        if n > 0 && n <= sources && !out.contains(n-1) { out.push(n-1) }
+    }
+    out
+}
+
+fn trim_marks(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b {
+        let d = std.text.decode_char(s,a)
+        if core.words.alphanumeric(d.c) { break }
+        a += d.len
+    }
+    while b > a {
+        let i = s.floor_char_boundary(b-1)
+        if core.words.alphanumeric(std.text.decode_char(s,i).c) { break }
+        b = i
+    }
+    s[a..b].clone()
+}
+pub fn keywords(text: str, most: u64) -> Vec<str> {
+    let common: Vec<str> = [
+    "about", "after", "again", "also", "because", "been", "before", "being", "could", "does", "doing", "each", "from",
+    "have", "here", "into", "just", "like", "make", "more", "most", "much", "only", "other", "over", "said", "same",
+    "says", "should", "some", "such", "than", "that", "their", "them", "then", "there", "these", "they", "thing",
+    "think", "this", "those", "through", "very", "what", "when", "where", "which", "while", "with", "would", "your",
+]
+    let out: Vec<str> = []
+    for part in pieces(text,true,text.len()) {
+        if out.len() == most { break }
+        let word = core.words.lower(trim_marks(part))
+        let count = 0u64
+        for _ in word.chars() { count += 1 }
+        if count >= 4 && !common.contains(word) && !out.contains(word) { out.push(word) }
+    }
+    out
+}
+fn fold(text: str) -> str { core.words.lower(text).replace("’","'") }
+fn has_words(text: str, raw: str) -> bool {
+    let name = core.words.trim(raw)
+    let count = 0u64
+    for c in name.chars() { if core.words.alphanumeric(c) { count += 1 } }
+    if count < 3 { return false }
+    let from = 0u64
+    while from < text.len() {
+        let at = text.find_from(name,from) ?? break
+        from = at + name.len()
+        if at > 0 && core.words.alphanumeric(std.text.decode_char(text,text.floor_char_boundary(at-1)).c) { continue }
+        if from == text.len() || !core.words.alphanumeric(std.text.decode_char(text,from).c) { return true }
+    }
+    false
+}
+pub fn named(asked: str, titles: Vec<str>) -> Vec<u64> {
+    let text = fold(asked)
+    let out: Vec<u64> = []
+    for i in 0..titles.len() {
+        let whole = fold(titles[i])
+        let end = whole.len()
+        for sep in [";",":","(","—"] { end = std.num.min(end,whole.find(sep) ?? end) }
+        if has_words(text,whole) || has_words(text,whole[0..end]) { out.push(i) }
+    }
+    out
+}
+pub fn is_edit(asked: str, names_a_book: bool) -> bool {
+    let changes: Vec<str> = [
+        "add", "change", "cut", "edit", "expand", "fix", "make", "polish", "rephrase", "remove", "replace", "rewrite",
+        "reword", "shorten", "simplify", "tighten", "trim", "turn", "write", "continue", "finish", "correct",
+    ]
+    let asks: Vec<str> = [
+        "what", "why", "how", "who", "whom", "where", "when", "which", "does", "do", "did", "is", "are", "was", "were",
+        "explain", "summarize", "summarise", "tell", "compare", "define",
+    ]
+    let polite: Vec<str> = ["can","could","would","will","please","you"]
+    let first = ""
+    for part in pieces(fold(asked),false,asked.len()) {
+        first = trim_marks(part)
+        if !polite.contains(first) { break }
+    }
+    changes.contains(first) || !(core.words.trim(asked).ends_with("?") || asks.contains(first) || names_a_book)
+}

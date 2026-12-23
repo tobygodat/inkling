@@ -1,0 +1,365 @@
+/// HTML escaping and article wrapping ported from `server/src/http.ts` and `server/src/fetch.ts`.
+namespace feeds.html
+
+/// Metadata embedded into staged article HTML `<head>` so `inkling-books` preserves it.
+@derive(Eq, Show, std.Json)
+pub struct ArticleMeta {
+    title: Option<str> = .None
+    author: Option<str> = .None
+    site: Option<str> = .None
+    published: Option<str> = .None
+    excerpt: Option<str> = .None
+}
+
+/// Escapes `&`, `<`, `>`, `"`, `'` for HTML text and double-quoted attributes
+/// (matches `server/src/http.ts:escapeHtml`).
+pub fn escape_html(text: str) -> str {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let needs = for i in 0..n {
+        let b = bytes[i]
+        if b == '&' || b == '<' || b == '>' || b == '"' || b == '\'' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs {
+        return text.clone()
+    }
+    let out = std.text.Builder.with_capacity(n + 16)
+    let start: u64 = 0
+    for i in 0..n {
+        let b = bytes[i]
+        let rep: str = if b == '&' {
+            "&amp;"
+        } else if b == '<' {
+            "&lt;"
+        } else if b == '>' {
+            "&gt;"
+        } else if b == '"' {
+            "&quot;"
+        } else if b == '\'' {
+            "&#39;"
+        } else {
+            ""
+        }
+        if !rep.is_empty() {
+            if i > start {
+                out.push_str(text[start..i])
+            }
+            out.push_str(rep)
+            start = i + 1
+        }
+    }
+    if start < n {
+        out.push_str(text[start..n])
+    }
+    out.finish()
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+fn is_space(b: u8) -> bool {
+    b == ' ' || (b >= 9u8 && b <= 13u8)
+}
+
+fn eq_lower(bytes: [u8], at: u64, lit: str) -> bool {
+    if at + lit.len() > bytes.len() { return false }
+    for i in 0..lit.len() {
+        if ascii_lower(bytes[at + i]) != lit.byte(i) { return false }
+    }
+    true
+}
+
+/// Finds `/<tag[\s>]/i` in `s`, returning the byte offset of `<` or `s.len()`.
+fn find_open_tag(s: view str, tag: str) -> u64 {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let tlen = tag.len()
+    let pos = std.bytes.find_byte(bytes, 0, n, '<')
+    while pos < n {
+        if pos + 1 + tlen < n && eq_lower(bytes, pos + 1, tag) {
+            let next = bytes[pos + 1 + tlen]
+            if next == '>' || is_space(next) {
+                return pos
+            }
+            if next >= 0x80u8 {
+                let dec = std.text.decode_char(s, pos + 1 + tlen)
+                if feeds.text.is_js_ws_scalar(dec.c) {
+                    return pos
+                }
+            }
+        }
+        pos = std.bytes.find_byte(bytes, pos + 1, n, '<')
+    }
+    n
+}
+
+/// Finds `/<tag[\s>][^>]*>/i` in `s`, returning `(start, end_exclusive)` if found.
+fn find_full_open_tag(s: view str, tag: str) -> Option<(u64, u64)> {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let tlen = tag.len()
+    let pos = std.bytes.find_byte(bytes, 0, n, '<')
+    while pos < n {
+        if pos + 1 + tlen < n && eq_lower(bytes, pos + 1, tag) {
+            let next = bytes[pos + 1 + tlen]
+            let ok = if next == '>' || is_space(next) {
+                true
+            } else if next >= 0x80u8 {
+                let dec = std.text.decode_char(s, pos + 1 + tlen)
+                feeds.text.is_js_ws_scalar(dec.c)
+            } else {
+                false
+            }
+            if ok {
+                let gt = if next == '>' {
+                    pos + 1 + tlen
+                } else {
+                    std.bytes.find_byte(bytes, pos + 1 + tlen, n, '>')
+                }
+                if gt < n {
+                    return .Some((pos, gt + 1))
+                }
+            }
+        }
+        pos = std.bytes.find_byte(bytes, pos + 1, n, '<')
+    }
+    .None
+}
+
+/// Matches `/attr\s*=\s*["']val["']/iu` inside `head_slice`.
+fn has_meta_attr(s: view str, attr_name: str, val: str) -> bool {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let alen = attr_name.len()
+    let vlen = val.len()
+    let i: u64 = 0
+    while i + alen + 3 + vlen <= n {
+        if eq_lower(bytes, i, attr_name) {
+            let p = i + alen
+            while p < n && is_space(bytes[p]) { p += 1 }
+            if p < n && bytes[p] == '=' {
+                p += 1
+                while p < n && is_space(bytes[p]) { p += 1 }
+                if p < n && (bytes[p] == '"' || bytes[p] == '\'') {
+                    p += 1
+                    if p + vlen < n && eq_lower(bytes, p, val) {
+                        let q = bytes[p + vlen]
+                        if q == '"' || q == '\'' {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Ensures an HTML fragment or document carries `<head>` metadata (`<title>`, `og:title`,
+/// `author`, `og:site_name`, `article:published_time`, `description`).
+/// Matches `server/src/fetch.ts:prepareArticleHtml`.
+pub fn prepare_article_html(raw_html: str, meta: ArticleMeta, override_head: bool) -> str {
+    let trimmed: view str = feeds.text.js_trim_view(raw_html)
+    let n = trimmed.len()
+    let has_html = find_open_tag(trimmed, "html") < n
+    let head_end = if has_html {
+        std.bytes.find(trimmed, 0, n, "</head>")
+    } else {
+        n
+    }
+    let head_slice: view str = if has_html {
+        if head_end == n { trimmed } else { trimmed[0..head_end] }
+    } else {
+        ""
+    }
+
+    let tags: Vec<str> = []
+    if meta.title is .Some(t) && !t.is_empty() {
+        let escaped = escape_html(t)
+        if !has_html || override_head || find_open_tag(head_slice, "title") == head_slice.len() {
+            tags.push("<title>${escaped}</title>")
+        }
+        if !has_html || override_head || !has_meta_attr(head_slice, "property", "og:title") {
+            tags.push("<meta property=\"og:title\" content=\"${escaped}\">")
+        }
+    }
+    if meta.author is .Some(a) && !a.is_empty() {
+        if !has_html || override_head || !has_meta_attr(head_slice, "name", "author") {
+            let escaped = escape_html(a)
+            tags.push("<meta name=\"author\" content=\"${escaped}\">")
+        }
+    }
+    if meta.site is .Some(s) && !s.is_empty() {
+        if !has_html || override_head || !has_meta_attr(head_slice, "property", "og:site_name") {
+            let escaped = escape_html(s)
+            tags.push("<meta property=\"og:site_name\" content=\"${escaped}\">")
+        }
+    }
+    if meta.published is .Some(p) && !p.is_empty() {
+        if !has_html || override_head || !has_meta_attr(head_slice, "property", "article:published_time") {
+            let escaped = escape_html(p)
+            tags.push("<meta property=\"article:published_time\" content=\"${escaped}\">")
+        }
+    }
+    if meta.excerpt is .Some(e) && !e.is_empty() {
+        if !has_html || override_head || !has_meta_attr(head_slice, "name", "description") {
+            let escaped = escape_html(e)
+            tags.push("<meta name=\"description\" content=\"${escaped}\">")
+        }
+    }
+
+    let joined_tags = std.text.join(tags, "\n")
+
+    if has_html {
+        if tags.is_empty() {
+            return trimmed.to_owned()
+        }
+        if find_full_open_tag(head_slice, "head") is .Some((_, at)) {
+            let out = std.text.Builder.with_capacity(n + joined_tags.len() + 2)
+            out.push_str(trimmed[0..at])
+            out.push_byte('\n')
+            out.push_str(joined_tags)
+            out.push_byte('\n')
+            out.push_str(trimmed[at..n])
+            return out.finish()
+        }
+        if find_full_open_tag(trimmed, "html") is .Some((_, end_at)) {
+            let out = std.text.Builder.with_capacity(n + joined_tags.len() + 40)
+            out.push_str(trimmed[0..end_at])
+            out.push_str("\n<head>\n<meta charset=\"utf-8\">\n")
+            out.push_str(joined_tags)
+            out.push_str("\n</head>")
+            out.push_str(trimmed[end_at..n])
+            return out.finish()
+        }
+        return trimmed.to_owned()
+    }
+
+    let out = std.text.Builder.with_capacity(n + joined_tags.len() + 128)
+    out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
+    out.push_str(joined_tags)
+    out.push_str("\n</head>\n<body>\n<article>\n")
+    if meta.title is .Some(t) && !t.is_empty() {
+        out.push_str("<h1>")
+        out.push_str(escape_html(t))
+        out.push_str("</h1>\n")
+    }
+    out.push_str(trimmed)
+    out.push_str("\n</article>\n</body>\n</html>")
+    out.finish()
+}
+
+/// Turns a plain-text email or feed body into paragraphs wrapped for `inkling-books`
+/// (matches `server/src/fetch.ts:plainTextToHtml`).
+pub fn plain_text_to_html(text: str, meta: ArticleMeta) -> str {
+    // Normalize \r\n -> \n
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let norm = std.text.Builder.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] == '\r' && i + 1 < n && bytes[i + 1] == '\n' {
+            norm.push_byte('\n')
+            i += 2
+        } else {
+            let next_cr = std.bytes.find_byte(bytes, i, n, '\r')
+            if next_cr == i {
+                norm.push_byte('\r')
+                i += 1
+            } else {
+                norm.push_str(text[i..next_cr])
+                i = next_cr
+            }
+        }
+    }
+    let normalized = norm.finish()
+
+    // Split on /\n{2,}/
+    let nb: [u8] = normalized
+    let nn = nb.len()
+    let paras = std.text.Builder.with_capacity(nn + 32)
+    let p_count: u64 = 0
+    let start: u64 = 0
+    let pos: u64 = 0
+    while pos <= nn {
+        let is_break = pos == nn || (nb[pos] == '\n' && pos + 1 < nn && nb[pos + 1] == '\n')
+        if is_break {
+            let block: view str = feeds.text.js_trim_view(normalized[start..pos])
+            if !block.is_empty() {
+                if p_count > 0 {
+                    paras.push_byte('\n')
+                }
+                paras.push_str("<p>")
+                let escaped = escape_html(block.to_owned())
+                // Replace '\n' with "<br>\n"
+                let eb: [u8] = escaped
+                let en = eb.len()
+                let epos: u64 = 0
+                let nl = std.bytes.find_byte(eb, 0, en, '\n')
+                while nl < en {
+                    if nl > epos {
+                        paras.push_str(escaped[epos..nl])
+                    }
+                    paras.push_str("<br>\n")
+                    epos = nl + 1
+                    nl = std.bytes.find_byte(eb, epos, en, '\n')
+                }
+                if epos < en {
+                    paras.push_str(escaped[epos..en])
+                }
+                paras.push_str("</p>")
+                p_count += 1
+            }
+            if pos == nn {
+                break
+            }
+            while pos < nn && nb[pos] == '\n' {
+                pos += 1
+            }
+            start = pos
+        } else {
+            pos += 1
+        }
+    }
+    prepare_article_html(paras.finish(), meta, false)
+}
+
+/// Returns true if `raw` contains an HTML-like tag `/<[a-z][^>]*>/i` (used by `feeds.ts:buildInlineArticle`).
+pub fn looks_like_html(raw: str) -> bool {
+    let bytes: [u8] = raw
+    let n = bytes.len()
+    let pos = std.bytes.find_byte(bytes, 0, n, '<')
+    while pos + 2 < n {
+        let c = bytes[pos + 1]
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            if std.bytes.find_byte(bytes, pos + 2, n, '>') < n {
+                return true
+            }
+            return false
+        }
+        pos = std.bytes.find_byte(bytes, pos + 1, n, '<')
+    }
+    false
+}
+
+test "html escaping and article wrapping" {
+    assert escape_html("a < b & \"c\" 'd'") == "a &lt; b &amp; &quot;c&quot; &#39;d&#39;"
+    let meta = ArticleMeta {
+        title: .Some("Money Stuff: Bonds"),
+        author: .Some("Matt Levine"),
+        site: .Some("Matt Levine"),
+        published: .Some("2026-11-27T14:00:00Z"),
+    }
+    let wrapped = plain_text_to_html("First paragraph.\r\n\r\nSecond <tag> & line\nnext line.", meta)
+    assert wrapped.contains("<p>First paragraph.</p>")
+    assert wrapped.contains("<p>Second &lt;tag&gt; &amp; line<br>\nnext line.</p>")
+    assert wrapped.contains("<meta property=\"og:site_name\" content=\"Matt Levine\">")
+    assert looks_like_html("<p>hello</p>")
+    assert !looks_like_html("1 < 2 and 3 > 2")
+}

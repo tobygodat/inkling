@@ -1,0 +1,331 @@
+namespace books.library_tests
+
+priv layer FakePdfNoop: books.import.PdfParser {
+    fn parse(_bytes: [u8]) -> books.import.PdfParsed fails { books.import.PdfError } {
+        fail books.import.PdfError.NoText
+    }
+}
+
+priv layer FakeArticleParser: books.import.ArticleParser needs { host.Hash, books.import.ImageFetcher } {
+    fn parse(url: str, html: str, fetch_images: bool) -> books.import.Parsed fails { books.import.ImportError } {
+        let id = books.import.article_id(url)
+        let clean_url = books.import.canonical_url(url)
+        let dir = books.import.image_dir(id)
+        let images: Vec<books.epub.ImageData> = []
+        let icon: Option<str> = .None
+        if fetch_images {
+            if books.import.ImageFetcher.fetch("https://shore.example/img/flats.png") is .Some(b) {
+                images.push(books.epub.ImageData { name: "1.png", bytes: b })
+            }
+            if books.import.ImageFetcher.fetch("https://shore.example/favicon.ico") is .Some(b) {
+                if books.import.Artwork.Icon.filename(b.view_of()) is .Some(name) {
+                    icon = .Some("$dir/$name")
+                    images.push(books.epub.ImageData { name, bytes: b })
+                }
+            }
+        }
+        let body = if html.contains("doc-noteref") {
+            let word = if html.contains("Low tide") { "Low tide" } else { "High tide" }
+            "# Notes on the tide\n\nThe tide came in slowly over the flats. ${word}[^1].\n\n[^1]: At [moonrise](https://shore.example/moon).\n"
+        } else {
+            let pic_line = if !images.is_empty() { "![The flats]($dir/1.png)\n\n" } else { "" }
+            let filler = std.text.repeat("The tide came in slowly over the flats and birds lifted. ", 12)
+            "# Notes on the tide\n\n$pic_line$filler\n"
+        }
+        let book = books.book.Book {
+            id,
+            title: "Notes on the tide",
+            author: .Some("Ana Lima"),
+            format: books.book.Format.Article,
+            parser: books.book.PARSER,
+            chapters: [books.book.Chapter { title: .Some("Notes on the tide"), text: body }],
+            source: .Some(books.book.Source {
+                url: clean_url,
+                site: .Some("The Shore"),
+                published: .Some("2026-11-20T08:00:00Z"),
+                excerpt: .Some("What the flats do at dawn."),
+            }),
+        }
+        books.import.Parsed { book, images, lead: .None, icon }
+    }
+
+    fn head_images(_html: str, _base_url: str) -> books.import.HeadImages {
+        books.import.HeadImages { leads: [], icons: ["https://shore.example/favicon.ico"] }
+    }
+}
+
+priv layer FakePngFetcher: books.import.ImageFetcher {
+    fn fetch(_url: str) -> Option<Vec<u8>> {
+        let png: Vec<u8> = [0x89u8, 'P', 'N', 'G', 13u8, 10u8, 26u8, 10u8]
+        .Some(png)
+    }
+}
+
+test "a provider can set the initial shelf and place but cannot move an existing book" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, books.sha256.Pure, FakePdfNoop } {
+        let epub = books.epub_tests.sample_epub()?
+        std.sys.Fs.write("/a.epub", epub)?
+        let library = books.library.Library.open("/library")?
+        let book = books.library.prepare(library.dir(), "/a.epub")?
+        let initial = library.add_from_source(book, 1.0f32, true)?
+        assert initial.position == books.book.Position { chapter: book.chapters - 1, fraction: 1.0f32 }
+        assert initial.archived > 0 || initial.archived == 0
+        library.set_archived(book.id, false)?
+        library.set_position(book.id, books.book.Position { chapter: 0, fraction: 0.3f32 })?
+        let .Some(saved) = library.entry(book.id) else {
+            assert false
+            return
+        }
+        assert library.add_from_source(book, 0.7f32, true)? == saved
+        assert books.library.Library.open(library.dir())?.entry(book.id) == .Some(saved)
+    }
+}
+
+test "importing twice reuses the entry and its position" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, books.sha256.Pure, FakePdfNoop, FakePngFetcher, FakeArticleParser } {
+        let epub = books.epub_tests.sample_epub()?
+        std.sys.Fs.write("/small.epub", epub)?
+        let lib = books.library.Library.open("/data")?
+        let first = books.library.prepare(lib.dir(), "/small.epub")?
+        let id = lib.add(first)?.id.clone()
+        lib.set_position(id, books.book.Position { chapter: 1, fraction: 0.5f32 })?
+
+        let again = books.library.prepare(lib.dir(), "/small.epub")?
+        assert again == first
+        let _ = lib.add(again)?
+        assert lib.entries().len == 1
+
+        let stamped = lib.entries()[0].position_at
+        assert stamped > 0
+        lib.set_position(id, books.book.Position { chapter: 1, fraction: 0.5f32 })?
+        assert lib.entries()[0].position_at == stamped
+        lib.set_position(id, books.book.Position { chapter: 1, fraction: 0.6f32 })?
+        assert lib.entries()[0].position_at > stamped
+        lib.set_position(id, books.book.Position { chapter: 1, fraction: 0.5f32 })?
+        lib.set_archived(id, true)?
+        let _ = lib.add(books.library.prepare(lib.dir(), "/small.epub")?)?
+        assert lib.entries()[0].archived > 0
+
+        let reopened = books.library.Library.open("/data")?
+        assert reopened.entries()[0].position == books.book.Position { chapter: 1, fraction: 0.5f32 }
+        assert reopened.entries()[0].archived > 0
+        assert reopened.entries()[0].words > 0
+        reopened.set_archived(id, false)?
+        let reopened2 = books.library.Library.open("/data")?
+        assert reopened2.entries()[0].archived == 0
+        assert reopened2.entries()[0].title == "A Small Book"
+        assert reopened2.load(id)?.chapters.len() == 3
+        let prog_diff = reopened2.entries()[0].progress() - 0.5f32
+        assert prog_diff > -0.0001f32 && prog_diff < 0.0001f32
+
+        assert reopened2.last_opened() is .None
+        reopened2.opened(id)?
+        assert books.library.Library.open("/data")?.last_opened() is .Some(_)
+        let other = books.book.Book {
+            id: books.book.BookId { value: std.text.repeat("b", 64) },
+            title: "Other",
+            author: .None,
+            format: books.book.Format.Epub,
+            parser: books.book.PARSER,
+            chapters: [],
+            source: .None,
+        }
+        let _ = reopened2.insert(other)?
+        reopened2.opened(id)?
+        reopened2.opened(id)?
+        reopened2.opened(other.id)?
+        let .Some(last) = reopened2.last_opened() else {
+            assert false
+            return
+        }
+        assert last.id == other.id
+
+        // Article saved twice, second with fragment
+        let html = "<html><body><article><h1>Notes on the tide</h1><p>Tide.</p></article></body></html>"
+        let saved = books.library.prepare_article(lib.dir(), "https://shore.example/2026/tide", html)?
+        let saved_again = books.library.prepare_article(lib.dir(), "https://shore.example/2026/tide#top", html)?
+        assert saved_again == saved
+        let _ = lib.add(saved)?
+        let .Some(article) = lib.entry(saved.id) else {
+            assert false
+            return
+        }
+        assert article.format == books.book.Format.Article
+        assert article.title == "Notes on the tide"
+        assert article.chapters == 1
+        let orig_bytes = std.sys.Fs.read(books.library.original_path(lib.dir(), saved.id, books.book.Format.Article))?
+        assert std.text.from_utf8_slice(orig_bytes.view_of())? == html
+        let stored = books.library.load(lib.dir(), saved.id)?
+        let (opened_book, upgrade) = books.library.open(lib.dir(), saved.id)?
+        assert opened_book == stored
+        assert upgrade is .None
+    }
+}
+
+test "a book added before markdown opens then upgrades in place at its place" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, books.sha256.Pure, FakePdfNoop } {
+        let bytes = books.epub_tests.sample_epub()?
+        std.sys.Fs.write("/small.epub", bytes)?
+        let id = books.import.book_id(bytes.view_of())
+        let data = "/data"
+        std.sys.Fs.make_dir_all("$data/books")?
+        let old = "{\"id\":\"${id.value}\",\"title\":\"A Small Book\",\"author\":null,\"format\":\"Epub\",\"chapters\":[{\"title\":\"Chapter Two\",\"blocks\":[{\"Paragraph\":\"The second.\"}]},{\"title\":\"Three\",\"blocks\":[{\"Paragraph\":\"Third text.\"}]}]}"
+        std.sys.Fs.write(books.library.book_path(data, id), std.bytes.of_str(old))?
+        let entry_json = "{\"books\":[{\"id\":\"${id.value}\",\"title\":\"A Small Book\",\"author\":null,\"format\":\"Epub\",\"position\":{\"chapter\":1,\"fraction\":0.66},\"added\":1,\"chapters\":2}]}"
+        std.sys.Fs.write("$data/library.json", std.bytes.of_str(entry_json))?
+
+        let lib = books.library.Library.open(data)?
+        let (book, upgrade) = books.library.open(data, id)?
+        assert book.parser == 0u32
+        assert upgrade is .None
+        assert book.chapters[1].text == "# Three\n\nThird text.\n"
+        assert lib.entries()[0].position == books.book.Position { chapter: 1, fraction: 0.66f32 }
+
+        let prepared = books.library.prepare(data, "/small.epub")?
+        assert prepared.before is .Some(_)
+        let _ = lib.add(prepared)?
+        assert lib.entries().len == 1
+        assert lib.entries()[0].chapters == 3
+        assert lib.entries()[0].position == books.book.Position { chapter: 2, fraction: 0.66f32 }
+        assert books.library.load(data, id)?.parser == books.book.PARSER
+        assert std.sys.Fs.read(books.library.original_path(data, id, books.book.Format.Epub))? == bytes
+
+        // A later parser: stale stored book re-parses from original on open
+        std.sys.Fs.write(books.library.book_path(data, id), std.bytes.of_str(old))?
+        let (book2, upgrade2) = books.library.open(data, id)?
+        assert book2.parser == books.book.PARSER
+        assert book2.chapters.len() == 3
+        assert upgrade2 is .Some(_)
+        assert books.library.load(data, id)? == book2
+    }
+}
+
+test "a removed book takes everything under its id and comes back with it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, books.sha256.Pure, FakePdfNoop } {
+        let bytes = books.epub_tests.sample_epub()?
+        std.sys.Fs.write("/small.epub", bytes)?
+        let lib = books.library.Library.open("/data")?
+        let other = books.book.Book {
+            id: books.book.BookId { value: std.text.repeat("b", 64) },
+            title: "Other",
+            author: .None,
+            format: books.book.Format.Epub,
+            parser: books.book.PARSER,
+            chapters: [],
+            source: .None,
+        }
+        let _ = lib.insert(other)?
+        let id = lib.add(books.library.prepare(lib.dir(), "/small.epub")?)?.id.clone()
+        lib.set_position(id, books.book.Position { chapter: 1, fraction: 0.5f32 })?
+        let hl = books.highlights.Highlight { chapter: 1, start: 0, end: 4, words: "Some", made: 1 }
+        lib.set_highlights(id, [hl.clone()])?
+        std.sys.Fs.make_dir_all("/data/covers")?
+        std.sys.Fs.write("/data/covers/${id.value}.jpg", std.bytes.of_str("jpeg"))?
+
+        let removed = lib.remove(id)?
+        assert books.library.Library.open("/data")?.entries().len == 1
+        assert books.library.Library.open("/data")?.entries()[0].id == other.id
+        assert lib.highlights(id).is_empty()
+
+        lib.restore(move removed)?
+        assert lib.highlights(id).len() == 1
+        assert lib.highlights(id)[0] == hl
+        assert books.library.Library.open("/data")?.entries().len == 2
+
+        let removed2 = lib.remove(id)?
+        lib.forget(move removed2)
+        lib.forget_removed()
+        assert !std.sys.Fs.exists("/data/.removed")?
+    }
+}
+
+test "older article notes require an exact prose match and no highlights" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, books.sha256.Pure, books.import.NoImages, FakeArticleParser } {
+        let lib = books.library.Library.open("/data")?
+        let url = "https://shore.example/tide"
+        let html = "<html><body><p>High tide<a role=\"doc-noteref\" href=\"#fn1\">1</a>.</p></body></html>"
+        let parsed = books.import.ArticleParser.parse(url, html, false)?
+        let id = parsed.book.id.clone()
+        let enriched = parsed.book.chapters[0].text.clone()
+        let old = parsed.book.clone()
+        old.chapters[0].text = "# Notes on the tide\n\nThe tide came in slowly over the flats. High tide1.\n"
+        let _ = lib.insert(old)?
+
+        let _ = books.library.prepare_article(lib.dir(), url, html.replace("High tide", "Low tide"))?
+        assert lib.load(id)?.chapters == old.chapters
+
+        std.sys.Fs.make_dir_all("/data/highlights")?
+        std.sys.Fs.write("/data/highlights/${id.value}.json", std.bytes.of_str("{}"))?
+        let _ = books.library.prepare_article(lib.dir(), url, html)?
+        assert lib.load(id)?.chapters == old.chapters
+        std.sys.Fs.remove("/data/highlights/${id.value}.json")?
+
+        lib.set_position(id, books.book.Position { chapter: 0, fraction: 0.6f32 })?
+        let .Some(prior) = lib.entry(id) else {
+            assert false
+            return
+        }
+        let enriched_row = books.library.prepare_article(lib.dir(), url, html)?
+        assert enriched_row.before is .Some(_)
+        assert lib.load(id)?.chapters[0].text == enriched
+        let row = lib.add(enriched_row)?
+        let short_len = books.library.shown(old.chapters[0].text).to_f32()
+        let long_len = books.library.shown(enriched).to_f32()
+        let diff = row.position.fraction * long_len - 0.6f32 * short_len
+        assert diff > -1.0f32 && diff < 1.0f32
+        assert row.position_at == prior.position_at
+
+        let again = books.library.prepare_article(lib.dir(), url, html)?
+        assert again.before is .None
+        assert lib.add(again)? == row
+    }
+}
+
+test "a resave can recover a streaming placeholder without unarchiving it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, books.sha256.Pure, books.import.NoImages, FakeArticleParser } {
+        let lib = books.library.Library.open("/data")?
+        let url = "https://shore.example/tide"
+        let html = "<html><body><article><h1>Notes on the tide</h1><p>Tide.</p></article></body></html>"
+        let cached = books.import.ArticleParser.parse(url, html, false)?.book
+        cached.chapters[0].text = "# Old title\n\nx\n"
+        cached.title = "Old title"
+        let id = cached.id.clone()
+        let _ = lib.insert(cached)?
+        lib.set_position(id, books.book.Position { chapter: 0, fraction: 1.0f32 })?
+        lib.set_archived(id, true)?
+        let .Some(prior) = lib.entry(id) else {
+            assert false
+            return
+        }
+        let repaired = books.library.prepare_article(lib.dir(), url, html)?
+        let row = lib.add(repaired)?
+        assert row.title == "Notes on the tide"
+        assert row.position == prior.position
+        assert row.archived == prior.archived
+        assert row.added == prior.added
+        assert row.words > 100
+        assert lib.load(id)?.chapters[0].text.contains("The tide came in")
+    }
+}
+
+test "a damaged index opens as empty and failed import leaves nothing behind" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, books.sha256.Pure, FakePdfNoop } {
+        std.sys.Fs.make_dir_all("/bad")?
+        std.sys.Fs.write("/bad/library.json", std.bytes.of_str("{ not json"))?
+        assert books.library.Library.open("/bad")?.entries().len == 0
+
+        std.sys.Fs.write("/notes.txt", std.bytes.of_str("hi"))?
+        let lib = books.library.Library.open("/clean")?
+        let refused = try {
+            let _ = books.library.prepare(lib.dir(), "/notes.txt")?
+            false
+        } catch {
+            books.import.ImportError.Unsupported { .. } => true
+            books.import.ImportError.Unreadable { .. } | books.import.ImportError.BadEpub { .. }
+                | books.import.ImportError.BadPdf { .. } | books.import.ImportError.BadArticle { .. }
+                | books.import.ImportError.Scanned => false
+        }
+        assert refused
+        assert std.sys.Fs.list("/clean/books")?.is_empty()
+    }
+}

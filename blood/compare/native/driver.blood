@@ -1,0 +1,65 @@
+namespace parity
+
+@export("ink_blot")
+pub fn masks(spread: u8, mut pixels: [u8], points: [f64], mut distances: [f64]) {
+    let b = native.blot(spread != 0)
+    for i in 0u64..pixels.len() { pixels[i] = b.pixels[i] }
+    for i in 0u64..distances.len() {
+        let a = i * 4
+        distances[i] = native.reach(b, native.frame(points[a], points[a+1], points[a+2], points[a+3]))
+    }
+}
+@export("ink_range")
+pub fn ranges(bytes: [u8], a: u64, n: u64, mut out: u64) -> u64 {
+    let s = std.bytes.to_str(bytes) ?? ""
+    let r = native.Range { location: a, length: n }
+    let .Some(u) = native.convert_range(s, r, false) else { return 0xffffffffffffffff }
+    if native.convert_range(s, u, true) != .Some(r) { return 0xffffffffffffffff }
+    out = u.length
+    u.location
+}
+
+@export("ink_hash")
+pub fn hash(bytes: [u8], mut out: [u8]) -> bool {
+    provide { native.Security } {
+        let .Some(d) = native.sha256(bytes) else { return false }
+        if out.len() != 32 { return false }
+        for i in 0u64..32u64 { out[i] = d[i] }
+        true
+    }
+}
+@export("ink_random")
+pub fn random(mut out: [u8]) -> bool {
+    provide { native.Security } { native.random_bytes(mut out) }
+}
+@export("ink_url")
+pub fn absolute(bytes: [u8]) -> u64 {
+    provide { native.Apple } {
+        let outer = native.pool()
+        defer native.Apple.pop(outer)
+        let inner = native.pool()
+        let saved = native.keep(native.url(std.bytes.to_str(bytes) ?? ""))
+        native.Apple.pop(inner)
+        defer native.drop_owned(move saved)
+        native.text(native.get(native.borrow(saved), c"absoluteString")).len()
+    }
+}
+
+pub extern service Callbacks {
+    @c_symbol("ink_receive") fn receive() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+}
+@c_fn("ink_receive")
+pub fn receive(move payload: native.Obj) {
+    provide { native.Apple } {
+        defer native.Apple.release(payload)
+        if native.Apple.main_thread() != 0 { native.notify("InkResult", payload) }
+    }
+}
+@export("ink_post")
+pub fn enqueue() {
+    provide { native.Apple, Callbacks } {
+        let p = native.pool()
+        defer native.Apple.pop(p)
+        native.post(native.string("background result"), Callbacks.receive())
+    }
+}

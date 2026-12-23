@@ -1,0 +1,80 @@
+namespace core.appearance_tests
+
+test "hex shorthand, rejected digits and HSL round trips" {
+    assert core.appearance.parse("#abc") == .Some(0xAABBCC)
+    for s in ["","#","#12345","#1234567","#ggg000","#12 345"] { assert core.appearance.parse(s).is_none() }
+    for i in 0..150 {
+        let color = ((i*7823451)%16777216).to_u32()
+        let hex = core.appearance.hex(color)
+        assert core.appearance.parse(hex) == .Some(color)
+        assert core.appearance.parse(" ${core.words.lower(hex[1..7])} ") == .Some(color)
+        let (h,s,l) = core.appearance.hsl(color)
+        assert core.appearance.from_hsl(h,s,l) == color
+    }
+}
+
+test "all text and labels meet WCAG 4.5 in light dark and paper tones" {
+    for mode in core.appearance.modes() {
+        let a = core.appearance.Appearance { mode }
+        let t = a.tokens()
+        for (fg,bg) in [(t.ink,t.ground),(t.ink,t.surface),(t.ink,t.segment),(t.ink,t.selection),
+            (t.muted,t.ground),(t.muted,t.surface),(t.muted,t.segment),(t.surface,t.ink),
+            (t.added_text,t.added_fill),(t.added_text,t.ground),(t.removed_text,t.removed_fill),
+            (t.added_count,t.surface),(t.removed_line,t.surface),(t.link,t.ground),(t.link,t.surface)] {
+            assert core.appearance.contrast(fg,bg) >= 4.5
+        }
+    }
+}
+test "each appearance field falls back independently and paint starts from visible palette" {
+    let t = core.appearance.light()
+    let actual = [t.ground,t.surface,t.ink,t.muted,t.hairline,t.added_text,t.added_fill,t.added_line,t.added_count,
+        t.removed_text,t.removed_fill,t.removed_line,t.link,t.selection,t.segment]
+    let design: [u32;15] = [0xFBFBF9,0xFFFFFF,0x1F2328,0x5C6168,0xDEDFDA,0x116329,0xDAFBE1,0x8DD6A0,0x1A7F37,
+        0x82071E,0xFFEBE9,0xCF222E,0x0969DA,0xB6D4FE,0xEEEFEB]
+    assert actual == design
+    let modes = core.appearance.modes()
+    for i in 0..150 {
+        let mode = core.words.lower(modes[i%8].label())
+        let size = i.to_i64()-40
+        let raw = "{\"provider\":\"Gemini\",\"models\":{\"Gemini\":\"custom-model\"},\"appearance\":{\"mode\":\"$mode\",\"custom\":{\"text\":\"#abc\",\"accent\":\"bad-color\"},\"text_size\":$size,\"line_spacing\":123.6,\"page_width\":9999,\"markdown\":null,\"maths\":false,\"face\":\"Comic Sans\"}}"
+        let s = core.store.Settings.decode(raw)
+        assert s.provider == .Gemini && s.model(.Gemini) == "custom-model"
+        assert s.appearance.mode == modes[i%8] && s.appearance.custom == core.appearance.Palette {}
+        assert s.appearance.face == "Source Serif 4" && s.appearance.markdown && !s.appearance.maths
+        assert s.appearance.text_size == std.num.clamp(size,15,32).to_u64()
+        assert s.appearance.line_spacing == 124 && s.appearance.page_width == 960
+        assert core.store.Settings.decode(s.encode()?) == s
+        let a = s.appearance.clone()
+        let p = a.palette()
+        a.paint(.Text,i.to_u32())
+        assert a.mode == .Custom && a.palette() == core.appearance.Palette { text: i.to_u32(), ..p }
+    }
+}
+
+test "sync keeps switches and reading layout and takes the visible look" {
+    let modes = core.appearance.modes()
+    for i in 0..150 {
+        let s = core.store.Settings.decode(r#"{"provider":"Claude","appearance":{"mode":"dark","markdown":false},"reading":{"pages":"paged","density":"comfortable"}}"#)
+        for j in 0..(1+i%23) {
+            let v = if (i+j)%2 == 0 { core.appearance.View.Writing } else { core.appearance.View.Reading }
+            let other = if v == .Writing { core.appearance.View.Reading } else { core.appearance.View.Writing }
+            let old = s.look(other)
+            let mode = modes[(i+j)%8]
+            s.change_look(v) { mut a => a.mode = mode; a.text_size = 15 + (i+j)%18 }
+            assert s.look(v).mode == mode
+            if !s.reading.synced { assert s.look(other) == old }
+            s.set_synced((i+3*j)%3 != 0,v)
+            if s.reading.synced { assert s.reading.look.same_look(s.appearance) }
+            assert !s.appearance.markdown && s.reading.look.markdown
+            assert s.reading.pages == .Paged && s.reading.density == .Comfortable
+        }
+        assert core.store.Settings.decode(s.encode()?) == s
+    }
+}
+test "old and malformed reading fields keep writing intact" {
+    for reading in ["null","[]","{\"synced\":3}","{\"look\":false}","{\"synced\":false,\"look\":{\"mode\":\"sepia\"}}"] {
+        let s = core.store.Settings.decode("{\"provider\":\"Claude\",\"appearance\":{\"mode\":\"dark\",\"markdown\":false},\"reading\":$reading}")
+        assert s.appearance.mode == .Dark && !s.appearance.markdown
+        if s.reading.synced { assert s.reading.look.same_look(s.appearance) } else { assert s.reading.look.mode == .Sepia }
+    }
+}

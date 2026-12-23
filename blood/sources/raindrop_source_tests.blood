@@ -1,0 +1,164 @@
+/// Port of `RaindropSourceTests.swift`.
+namespace sources.tests
+
+test "raindropFetchesBookmarksAcrossPagesPreservingCollectionsTagsTimestampsAndDedupingStableIDs" {
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/rest/v1/collections",
+            reply: fake_ok("{\"result\":true,\"items\":[{\"_id\":100,\"title\":\"Reading\"},{\"_id\":200,\"title\":\"Research\"}]}"),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/rest/v1/collections/childrens",
+            reply: fake_ok("{\"result\":true,\"items\":[{\"_id\":101,\"title\":\"Essays\",\"parent\":{\"$$id\":100}},{\"_id\":102,\"title\":\"Longform\",\"parent\":{\"$$id\":101}}]}"),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/rest/v1/raindrops/0",
+            match_query_contains: "page=0",
+            reply: fake_ok("{\"result\":true,\"count\":3,\"items\":[{\"_id\":5001,\"link\":\"https://EXAMPLE.com/essay#section\",\"title\":\"First Essay\",\"type\":\"article\",\"tags\":[\"swift\",\"Swift\",\"  systems  \",\"\"],\"collection\":{\"$$id\":102},\"created\":\"2026-06-15T10:18:29.955Z\",\"lastUpdate\":\"2026-06-15T10:20:00.000Z\",\"highlights\":[{\"_id\":\"hl-1\",\"text\":\"Important quote\",\"note\":\"Remember this\",\"created\":\"2026-06-15T10:19:00.500Z\"},{\"_id\":\"hl-1\",\"text\":\"Duplicate highlight ID\",\"created\":\"2026-06-15T10:19:00.500Z\"},{\"_id\":\"hl-2\",\"text\":\"Second quote\",\"note\":\"   \",\"created\":\"2026-06-15T10:19:30Z\"}]},{\"_id\":5001,\"link\":\"https://example.com/essay\",\"title\":\"Duplicate On Same Page\",\"type\":\"article\",\"tags\":[],\"collection\":{\"$$id\":102},\"created\":\"2026-06-15T10:18:29.955Z\",\"lastUpdate\":\"2026-06-15T10:20:00.000Z\"}]}"),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/rest/v1/raindrops/0",
+            match_query_contains: "page=1",
+            reply: fake_ok("{\"result\":true,\"count\":3,\"items\":[{\"_id\":5001,\"link\":\"https://example.com/essay\",\"title\":\"Shifted Duplicate From Page 0\",\"type\":\"article\",\"tags\":[],\"collection\":{\"$$id\":102},\"created\":\"2026-06-15T10:18:29.955Z\",\"lastUpdate\":\"2026-06-15T10:20:00.000Z\"},{\"_id\":5002,\"link\":\"https://example.org/unsorted\",\"title\":\"Unsorted Link\",\"type\":\"link\",\"tags\":[\"inbox\"],\"collectionId\":-1,\"created\":\"2026-06-14T08:00:00Z\",\"lastUpdate\":\"2026-06-14T08:00:00Z\"}]}"),
+        })
+
+        let src = sources.RaindropSource.new("raindrop_secret")
+        let page0 = src.page(.None, .None)?
+
+        assert page0.entries.len() == 1u64
+        let first = page0.entries[0]
+        assert first.id == "raindrop:5001"
+        assert first.title == "First Essay"
+        assert first.url == .Some("https://example.com/essay")
+        assert first.collection == .Some("Reading / Essays / Longform")
+        assert first.tags == ["swift", "systems"]
+        assert first.format == sources.SourceFormat.Article
+        assert first.highlights.len() == 2u64
+        assert first.highlights[0].id == "raindrop:5001:hl-1"
+        assert first.highlights[0].text == "Important quote"
+        assert first.highlights[0].note == .Some("Remember this")
+        assert first.highlights[0].made is .Some(_)
+        assert first.highlights[1].id == "raindrop:5001:hl-2"
+        assert first.highlights[1].note == .None
+        assert first.highlights[1].made is .Some(_)
+
+        let .Some(next_cursor) = page0.next else { assert false; return }
+        let page1 = src.page(.None, .Some(next_cursor))?
+        assert page1.entries.len() == 1u64
+        assert page1.entries[0].id == "raindrop:5002"
+        assert page1.entries[0].collection == .None
+        assert page1.entries[0].tags == ["inbox"]
+        assert page1.next == .None
+
+        let records = FakeHttpControl.requests()
+        // 2 collection calls on page 0 + 2 raindrops calls; page 1 does NOT re-fetch collections
+        assert records.len() == 4u64
+        let col_calls: u64 = 0u64
+        let i: u64 = 0u64
+        while i < records.len() {
+            let r = records[i]
+            assert r.method == "GET"
+            let .Some(parts) = sources.UrlParts.parse(r.url) else { assert false; return }
+            assert parts.scheme == .Some("https")
+            assert parts.host == .Some("api.raindrop.io")
+            assert sources.header_value(r.headers, "Authorization") == .Some("Bearer raindrop_secret")
+            if parts.path.starts_with("/rest/v1/collections") { col_calls += 1u64 }
+            i += 1u64
+        }
+        assert col_calls == 2u64
+    }
+}
+
+test "raindropHandlesKindFallbackBadOrMissingURLsTrashAndSinceTimestamps" {
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        let .Some(since) = sources.parse_iso8601("2026-06-10T00:00:00Z") else { assert false; return }
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/rest/v1/collections",
+            reply: fake_ok("{\"result\":true,\"items\":[{\"_id\":10,\"title\":\"Papers\"}]}"),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/rest/v1/collections/childrens",
+            reply: fake_ok("{\"result\":true,\"items\":[]}"),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/rest/v1/raindrops/0",
+            reply: fake_ok("{\"result\":true,\"count\":7,\"items\":[{\"_id\":1,\"link\":\"https://example.com/old-untouched\",\"title\":\"Old Untouched\",\"type\":\"article\",\"collectionId\":10,\"created\":\"2026-06-01T00:00:00Z\",\"lastUpdate\":\"2026-06-09T23:59:59Z\"},{\"_id\":2,\"link\":\"https://example.com/old-but-updated\",\"title\":\"Updated After Since\",\"type\":\"unknown_future_type\",\"collectionId\":10,\"created\":\"2026-05-01T00:00:00Z\",\"lastUpdate\":\"2026-06-10T00:00:00.000Z\"},{\"_id\":3,\"link\":\"https://example.com/download/42\",\"title\":\"PDF By Mime\",\"type\":\"document\",\"file\":{\"name\":\"whitepaper\",\"type\":\"application/pdf\"},\"collectionId\":10,\"created\":\"2026-06-11T00:00:00Z\"},{\"_id\":4,\"link\":\"https://example.com/novel.epub\",\"title\":\"\",\"type\":\"document\",\"collectionId\":10,\"created\":\"2026-06-12T00:00:00+02:00\"},{\"_id\":5,\"link\":\"javascript:alert(1)\",\"title\":\"Bad Scheme\",\"type\":\"link\",\"collectionId\":10,\"created\":\"2026-06-12T00:00:00Z\"},{\"_id\":6,\"title\":\"Missing URL\",\"type\":\"article\",\"collectionId\":10,\"created\":\"2026-06-12T00:00:00Z\"},{\"_id\":7,\"link\":\"https://example.com/trashed\",\"title\":\"Trashed Item\",\"type\":\"article\",\"collectionId\":-99,\"created\":\"2026-06-12T00:00:00Z\"}]}"),
+        })
+
+        let src = sources.RaindropSource.new("tok")
+        let page = src.page(.Some(since), .None)?
+        assert page.next == .None
+        assert page.entries.len() == 3u64
+
+        assert page.entries[0].id == "raindrop:2"
+        assert page.entries[0].format == sources.SourceFormat.Article
+        assert page.entries[0].collection == .Some("Papers")
+
+        assert page.entries[1].id == "raindrop:3"
+        assert page.entries[1].format == sources.SourceFormat.Pdf
+
+        assert page.entries[2].id == "raindrop:4"
+        assert page.entries[2].format == sources.SourceFormat.Epub
+        assert page.entries[2].title == "example.com"
+    }
+}
+
+test "raindropHandlesCyclicParentCollectionsSafelyAndSurfacesCleanAPIErrors" {
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/rest/v1/collections",
+            reply: fake_ok("{\"result\":true,\"items\":[]}"),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/rest/v1/collections/childrens",
+            reply: fake_ok("{\"result\":true,\"items\":[{\"_id\":1,\"title\":\"Loop A\",\"parent\":{\"$$id\":2}},{\"_id\":2,\"title\":\"Loop B\",\"parent\":{\"$$id\":1}}]}"),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/rest/v1/raindrops/0",
+            reply: fake_ok("{\"result\":true,\"count\":1,\"items\":[{\"_id\":99,\"link\":\"https://example.com/cyclic\",\"title\":\"Cyclic Collection Item\",\"collectionId\":1,\"created\":\"2026-06-15T00:00:00Z\"}]}"),
+        })
+
+        let cyclic = sources.RaindropSource.new("tok")
+        let page = cyclic.page(.None, .None)?
+        assert page.entries.len() == 1u64
+        assert page.entries[0].collection == .Some("Loop B / Loop A")
+    }
+
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        FakeHttpControl.set_default(fake_ok("{\"result\":false,\"errorMessage\":\"Invalid token\"}"))
+        let failing = sources.RaindropSource.new("tok")
+        let got_err = try {
+            let _ = failing.page(.None, .None)?
+            false
+        } catch {
+            sources.RaindropError.ApiError { message } => message == "Invalid token",
+            _ => ?,
+        }
+        assert got_err
+    }
+}
+
+test "raindropRejectsEmptyTokenAndBadCursorWithoutCallingTransport" {
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        let empty = sources.RaindropSource.new("\n ")
+        let empty_err = try {
+            let _ = empty.page(.None, .None)?
+            false
+        } catch {
+            sources.RaindropError.EmptyToken => true,
+            _ => ?,
+        }
+        assert empty_err
+
+        let valid = sources.RaindropSource.new("tok")
+        let bad_cur = try {
+            let _ = valid.page(.None, .Some("not-a-cursor"))?
+            false
+        } catch {
+            sources.RaindropError.InvalidCursor { .. } => true,
+            _ => ?,
+        }
+        assert bad_cur
+        assert FakeHttpControl.requests().is_empty()
+    }
+}

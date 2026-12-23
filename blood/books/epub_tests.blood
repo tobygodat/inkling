@@ -1,0 +1,258 @@
+namespace books.epub_tests
+
+pub fn build_epub(files: [(str, str)]) -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    a.put("mimetype", std.bytes.of_str("application/epub+zip").view_of(), zip.Method.Stored)?
+    for f in files {
+        a.put(f.0, std.bytes.of_str(f.1).view_of(), zip.Method.Stored)?
+    }
+    a.to_bytes()
+}
+
+pub fn build_epub_bytes(files: [(str, [u8])]) -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    for f in files {
+        a.put(f.0, f.1, zip.Method.Stored)?
+    }
+    a.to_bytes()
+}
+
+pub fn sample_epub() -> Vec<u8> fails { zip.Error } {
+    build_epub([
+        (
+            "META-INF/container.xml",
+            r#"<?xml version="1.0"?><container><rootfiles><rootfile full-path="OPS/book.opf"/></rootfiles></container>"#,
+        ),
+        (
+            "OPS/book.opf",
+            r#"<package xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata><dc:title>A Small Book</dc:title><dc:creator>Ann Author</dc:creator></metadata>
+            <manifest><item id="nav" href="nav.xhtml" properties="nav"/><item id="a" href="text/one.xhtml"/><item id="b" href="text/two%20b.xhtml"/></manifest>
+            <spine><itemref idref="a"/><itemref idref="b"/></spine></package>"#,
+        ),
+        (
+            "OPS/nav.xhtml",
+            r#"<html><body><nav epub:type="toc"><ol><li><a href="text/one.xhtml">Opening</a></li>
+            <li><a href="text/one.xhtml#c2">Second</a><ol><li><a href="text/two%20b.xhtml#c3">Third</a></li></ol></li></ol></nav></body></html>"#,
+        ),
+        (
+            "OPS/text/one.xhtml",
+            r#"<html><head><title>x</title><style>p{}</style></head><body>
+            <h1>Chapter&nbsp;One</h1><p>It was a  bright
+            cold day&mdash;and the clocks<br>were striking.</p>
+            <div class="caption"><p>An image caption</p></div>
+            <p>* * *</p><blockquote><p>A quoted line.</p></blockquote>
+            <h2 id="c2">Chapter Two</h2><p><img alt="T" src="t.png"/>he second &amp; last &#8220;part&#8221;.</p></body></html>"#,
+        ),
+        (
+            "OPS/text/two b.xhtml",
+            r#"<html><body><p>Before the anchor.</p><h2><a id="c3"/>Three</h2><p>Third text.</p><hr/></body></html>"#,
+        ),
+    ])?
+}
+
+test "splits chapters at nav anchors and reads blocks" {
+    provide { std.sys.Random.Fixed } {
+        let epub = sample_epub()?
+        let p = books.epub.parse(epub.view_of(), "images/x/")?
+        assert p.title == .Some("A Small Book")
+        assert p.author == .Some("Ann Author")
+        assert p.chapters.len() == 3
+        assert p.chapters[0].title == .Some("Chapter\u{00a0}One")
+        assert p.chapters[1].title == .Some("Chapter Two")
+        assert p.chapters[2].title == .Some("Three")
+        assert p.chapters[0].text == "# Chapter\u{00a0}One\n\nIt was a bright cold day—and the clocks\\\nwere striking.\n\n* * *\n\n> A quoted line.\n"
+        assert p.chapters[1].text == "# Chapter Two\n\nThe second & last “part”.\n\nBefore the anchor.\n"
+        assert p.chapters[2].text == "# Three\n\nThird text.\n"
+    }
+}
+
+test "falls back to one chapter per spine file without a toc" {
+    provide { std.sys.Random.Fixed } {
+        let epub = build_epub([
+            ("META-INF/container.xml", r#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#),
+            ("c.opf", r#"<package><manifest><item id="a" href="a.html"/><item id="b" href="b.html"/></manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>"#),
+            ("a.html", "<html><body><h1>First</h1><p>One &hellip; &copy;</body></html>"),
+            ("b.html", "<html><body><p>Two</p></body></html>"),
+        ])?
+        let p = books.epub.parse(epub.view_of(), "")?
+        assert p.title == .None
+        assert p.chapters.len() == 2
+        assert p.chapters[0].title == .Some("First")
+        assert p.chapters[0].text == "# First\n\nOne … ©\n"
+        assert p.chapters[1].title == .None
+        assert p.chapters[1].text == "Two\n"
+    }
+}
+
+test "keeps emphasis images lists notes and links" {
+    provide { std.sys.Random.Fixed } {
+        let png: [u8; 6] = [0x89u8, 'P', 'N', 'G', 13u8, 10u8]
+        let a = zip.Archive.new()
+        a.put("META-INF/container.xml", std.bytes.of_str(r#"<container><rootfiles><rootfile full-path="OPS/book.opf"/></rootfiles></container>"#).view_of(), zip.Method.Stored)?
+        a.put("OPS/book.opf", std.bytes.of_str(r#"<package><metadata><dc:title>Walden</dc:title></metadata><manifest><item id="nav" href="nav.xhtml" properties="nav"/>
+            <item id="a" href="text/a.xhtml"/><item id="n" href="text/notes.xhtml"/><item id="p" href="img/pond.png" media-type="image/png"/></manifest>
+            <spine><itemref idref="a"/><itemref idref="n"/></spine></package>"#).view_of(), zip.Method.Stored)?
+        a.put("OPS/nav.xhtml", std.bytes.of_str(r#"<html><body><nav epub:type="toc"><ol><li><a href="text/a.xhtml">Economy</a></li><li><a href="text/notes.xhtml">Notes</a></li></ol></nav></body></html>"#).view_of(), zip.Method.Stored)?
+        a.put("OPS/text/a.xhtml", std.bytes.of_str(r##"<html><body><h1>Economy</h1>
+            <p>I went to the woods because I wished to live <em>deliberately</em>, to front only the essential facts of life.<a epub:type="noteref" href="notes.xhtml#n1" id="r1">1</a></p>
+            <figure><img src="../img/pond.png" alt="The pond"/><figcaption>The pond in <i>winter</i>.</figcaption></figure>
+            <ul><li>Simplicity,</li><li>simplicity!</li></ul>
+            <ol start="3"><li>one</li><li>two</li></ol>
+            <p># 1. *Not* a heading: 50_000 $ and $5 &amp; more</p>
+            <p>See <a href="#lived">below</a>, <a href="https://example.com/a b">the web</a> and <a href="missing.xhtml">nowhere</a>.</p>
+            <blockquote><p>Quoted</p></blockquote>
+            <h2 id="lived">Where I Lived</h2><p>Text.</p></body></html>"##).view_of(), zip.Method.Stored)?
+        a.put("OPS/text/notes.xhtml", std.bytes.of_str(r#"<html><body><h1>Notes</h1><aside epub:type="footnote" id="n1"><p><a href="a.xhtml#r1">1</a> Written at the pond in the spring of <b>1846</b>.</p></aside></body></html>"#).view_of(), zip.Method.Stored)?
+        a.put("OPS/img/pond.png", png, zip.Method.Stored)?
+        let epub = a.to_bytes()
+        let p = books.epub.parse(epub.view_of(), "images/w/")?
+        assert p.chapters.len() == 1
+        assert p.images.len() == 1
+        assert p.images[0].name == "1.png"
+        let text = p.chapters[0].text.clone()
+        let lived = text.find("## Where I Lived")?
+        let expected = "# Economy\n\nI went to the woods because I wished to live *deliberately*, to front only the essential facts of life.[^1]\n\n![The pond](images/w/1.png \"The pond in winter.\")\n\n- Simplicity,\n- simplicity!\n\n3. one\n4. two\n\n\\# 1. \\*Not\\* a heading: 50\\_000 \\$ and \\$5 & more\n\nSee [below](#0:$lived), [the web](https://example.com/a%20b) and nowhere.\n\n> Quoted\n\n## Where I Lived\n\nText.\n\n[^1]: Written at the pond in the spring of **1846**.\n"
+        assert text == expected
+    }
+}
+
+test "finds the cover each way a book can name it" {
+    provide { std.sys.Random.Fixed } {
+        let png: [u8; 6] = [0x89u8, 'P', 'N', 'G', 1u8, 2u8]
+        let text_item = r#"<item id="a" href="a.html" media-type="application/xhtml+xml"/>"#
+        let cases = [
+            "<package xmlns:dc=\"dc\"><metadata><dc:title>T</dc:title></metadata><manifest>$text_item<item id=\"x\" href=\"i/c.png\" media-type=\"image/png\" properties=\"cover-image\"/><item id=\"y\" href=\"i/d.png\" media-type=\"image/png\"/></manifest><spine><itemref idref=\"a\"/></spine></package>",
+            "<package xmlns:dc=\"dc\"><metadata><dc:title>T</dc:title><meta name=\"cover\" content=\"pic\"/></metadata><manifest>$text_item<item id=\"pic\" href=\"i/c.png\" media-type=\"image/png\"/><item id=\"y\" href=\"i/d.png\" media-type=\"image/png\"/></manifest><spine><itemref idref=\"a\"/></spine></package>",
+            "<package xmlns:dc=\"dc\"><metadata><dc:title>T</dc:title></metadata><manifest>$text_item<item id=\"y\" href=\"i/cover.png\" media-type=\"image/png\"/><item id=\"z\" href=\"i/d.png\" media-type=\"image/png\"/></manifest><spine><itemref idref=\"a\"/></spine></package>",
+        ]
+        for opf in cases {
+            let a = zip.Archive.new()
+            a.put("META-INF/container.xml", std.bytes.of_str(r#"<container><rootfiles><rootfile full-path="o/b.opf"/></rootfiles></container>"#).view_of(), zip.Method.Stored)?
+            a.put("o/b.opf", std.bytes.of_str(opf).view_of(), zip.Method.Stored)?
+            a.put("o/i/c.png", png, zip.Method.Stored)?
+            a.put("o/i/cover.png", png, zip.Method.Stored)?
+            a.put("o/i/d.png", std.bytes.of_str("not this").view_of(), zip.Method.Stored)?
+            let epub = a.to_bytes()
+            let .Some(found) = books.epub.cover(epub.view_of()) else {
+                assert false
+                return
+            }
+            assert found.extension == "png"
+            assert found.bytes.len() == 6
+        }
+    }
+}
+
+test "finds the image on a cover page and ignores books without one" {
+    provide { std.sys.Random.Fixed } {
+        let png: [u8; 6] = [0x89u8, 'P', 'N', 'G', 1u8, 2u8]
+        let opf_guide = r#"<package><manifest><item id="a" href="a.html" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a"/></spine><guide><reference type="cover" href="front.html"/></guide></package>"#
+        let a = zip.Archive.new()
+        a.put("META-INF/container.xml", std.bytes.of_str(r#"<container><rootfiles><rootfile full-path="o/b.opf"/></rootfiles></container>"#).view_of(), zip.Method.Stored)?
+        a.put("o/b.opf", std.bytes.of_str(opf_guide).view_of(), zip.Method.Stored)?
+        a.put("o/front.html", std.bytes.of_str(r#"<html><body><img src="i/f.png"/></body></html>"#).view_of(), zip.Method.Stored)?
+        a.put("o/i/f.png", png, zip.Method.Stored)?
+        let epub = a.to_bytes()
+        let .Some(found) = books.epub.cover(epub.view_of()) else {
+            assert false
+            return
+        }
+        assert found.extension == "png"
+        assert found.bytes.len() == 6
+
+        let b = zip.Archive.new()
+        b.put("META-INF/container.xml", std.bytes.of_str(r#"<container><rootfiles><rootfile full-path="o/b.opf"/></rootfiles></container>"#).view_of(), zip.Method.Stored)?
+        b.put("o/b.opf", std.bytes.of_str(r#"<package><manifest><item id="a" href="a.html" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a"/></spine></package>"#).view_of(), zip.Method.Stored)?
+        assert books.epub.cover(b.to_bytes().view_of()) is .None
+    }
+}
+
+test "rejects files that are not epubs and refuses climbing archive paths" {
+    provide { std.sys.Random.Fixed } {
+        let bad = try {
+            let _ = books.epub.parse(std.bytes.of_str("not a zip").view_of(), "")?
+            false
+        } catch {
+            books.epub.EpubError { .. } => true
+        }
+        assert bad
+
+        let no_container = build_epub([("x.txt", "hi")])?
+        let msg = try {
+            let _ = books.epub.parse(no_container.view_of(), "")?
+            ""
+        } catch {
+            books.epub.EpubError { message } => message
+        }
+        assert msg.contains("container.xml")
+
+        // Path climbing out of archive in entry name
+        let evil = build_epub([
+            ("META-INF/container.xml", r#"<container><rootfiles><rootfile full-path="OPS/book.opf"/></rootfiles></container>"#),
+            ("../escape.txt", "evil"),
+        ])?
+        let refused_entry = try {
+            let _ = books.epub.parse(evil.view_of(), "")?
+            false
+        } catch {
+            books.epub.EpubError { .. } => true
+        }
+        assert refused_entry
+
+        // Path climbing out of archive in container.xml full-path
+        let evil_opf = build_epub([
+            ("META-INF/container.xml", r#"<container><rootfiles><rootfile full-path="../../etc/passwd"/></rootfiles></container>"#),
+        ])?
+        let refused_opf = try {
+            let _ = books.epub.parse(evil_opf.view_of(), "")?
+            false
+        } catch {
+            books.epub.EpubError { .. } => true
+        }
+        assert refused_opf
+    }
+}
+
+test "handles non-XML HTML quirks and NCX tables of contents" {
+    provide { std.sys.Random.Fixed } {
+        let epub = build_epub([
+            ("META-INF/container.xml", r#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#),
+            ("book.opf", r#"<package><metadata><dc:title>Messy</dc:title></metadata><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="c1" href="ch1.html"/></manifest><spine toc="ncx"><itemref idref="c1"/></spine></package>"#),
+            ("toc.ncx", r#"<ncx><navMap><navPoint><navLabel><text>Part One</text></navLabel><content src="ch1.html"/></navPoint></navMap></ncx>"#),
+            ("ch1.html", r#"<html><body><h1 class=big>Part One</h1><!-- bad -- comment --><p id="p1"class="lead">Hello < 5 &amp; <em>world</em><br>next line.</p></body></html>"#),
+        ])?
+        let p = books.epub.parse(epub.view_of(), "")?
+        assert p.title == .Some("Messy")
+        assert p.chapters.len() == 1
+        assert p.chapters[0].text == "# Part One\n\nHello \\< 5 & *world*\\\nnext line.\n"
+    }
+}
+
+test "resolves relative hrefs" {
+    assert books.epub.resolve("OPS/text", "../img/a%20b.png#x") == ("OPS/img/a b.png", Option<str>.Some("x"))
+    assert books.epub.resolve("", "a.html") == ("a.html", Option<str>.None)
+    assert books.epub.resolve_safe("OPS", "../../outside") is .None
+}
+
+test "decodes full WHATWG HTML5 named and numeric entities and encodings" {
+    assert books.entities.decode_str("&AElig;&fjlig;&NotEqualTilde;&zwnj;") == "Æfj\u{2242}\u{0338}\u{200c}"
+    assert books.entities.decode_str("&#x2014;&#X2013;&#146;&#147;&#148;") == "—–’“”"
+    assert books.entities.decode_str("&unknown; &amp") == "&unknown; &amp"
+
+    // UTF-16LE and ISO-8859-1 chapter decoding inside an EPUB
+    provide { std.sys.Random.Fixed } {
+        let a = zip.Archive.new()
+        a.put("META-INF/container.xml", std.bytes.of_str(r#"<container><rootfiles><rootfile full-path="b.opf"/></rootfiles></container>"#).view_of(), zip.Method.Stored)?
+        a.put("b.opf", std.bytes.of_str(r#"<package><manifest><item id="a" href="a.xhtml"/></manifest><spine><itemref idref="a"/></spine></package>"#).view_of(), zip.Method.Stored)?
+        // ISO-8859-1 declared document containing 0xE9 (é)
+        let latin1 = std.bytes.Bytes.new()
+        latin1.push_str("<?xml version=\"1.0\" encoding=\"iso-8859-1\"?><html><body><p>Caf")
+        latin1.push_byte(0xE9u8)
+        latin1.push_str("</p></body></html>")
+        a.put("a.xhtml", latin1.view_of(), zip.Method.Stored)?
+        let epub = a.to_bytes()
+        let p = books.epub.parse(epub.view_of(), "")?
+        assert p.chapters.len() == 1
+        assert p.chapters[0].text == "Café\n"
+    }
+}

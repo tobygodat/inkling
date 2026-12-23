@@ -1,0 +1,671 @@
+/// Pure decision, ID, validation, and HTML staging logic ported from
+/// `server/src/newsletter.ts`, `server/src/save.ts`, `server/src/feeds.ts`, and `server/src/http.ts`.
+///
+/// Designed as a plain-record API for `blood/server`, which owns D1, KV, HTTP fetches,
+/// scheduling, and the Cloudflare `email` handler.
+namespace feeds.staging
+
+pub const DEFAULT_NEWSLETTER_ADDRESS: str = "read@tobygodat.com"
+pub const MAX_ARTICLE_BYTES: u64 = 5 * 1024 * 1024
+pub const MAX_EMAIL_BYTES: u64 = 10 * 1024 * 1024
+pub const MAX_FETCHES_PER_POLL: u64 = 20
+pub const MAX_ITEMS_PER_FEED: u64 = 10
+pub const FULL_CONTENT_CHARS: u64 = 400
+pub const FEED_ACCEPT: str = "application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9, text/html;q=0.5, */*;q=0.1"
+pub const HTML_ACCEPT: str = "text/html, application/xhtml+xml, application/xml;q=0.9, */*;q=0.8"
+
+// =============================================================================
+// ID & content-type validators (from server/src/http.ts & save.ts & feeds.ts)
+// =============================================================================
+
+fn is_lower_hex_len(s: str, want: u64) -> bool {
+    if s.len() != want { return false }
+    for i in 0..want {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+/// `^[0-9a-f]{64}$`
+pub fn is_book_id(s: str) -> bool {
+    is_lower_hex_len(s, 64)
+}
+
+/// `^[0-9a-f]{64}$`
+pub fn is_incoming_id(s: str) -> bool {
+    is_lower_hex_len(s, 64)
+}
+
+/// `^[0-9a-f]{32}$`
+pub fn is_feed_id(s: str) -> bool {
+    is_lower_hex_len(s, 32)
+}
+
+/// `^[A-Za-z0-9_-]{1,64}$`
+pub fn is_document_id(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 64 { return false }
+    for i in 0..n {
+        let b = s.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// `^[0-9]+\.[a-z0-9]{1,5}$`
+pub fn is_image_name(s: str) -> bool {
+    let n = s.len()
+    let dot = std.bytes.find_byte(s, 0, n, '.')
+    if dot == 0 || dot >= n { return false }
+    for i in 0..dot {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    let ext_len = n - (dot + 1)
+    if ext_len == 0 || ext_len > 5 { return false }
+    for i in dot + 1..n {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) {
+            return false
+        }
+    }
+    true
+}
+
+/// `^[0-9a-f]{64}\.(jpg|png|gif|webp)$`
+pub fn is_cover_name(s: str) -> bool {
+    if s.len() < 68 || s.byte(64) != '.' { return false }
+    if !is_lower_hex_len(s[0..64].clone(), 64) { return false }
+    let ext = s[65..s.len()].clone()
+    ext == "jpg" || ext == "png" || ext == "gif" || ext == "webp"
+}
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+/// Matches `/^(text\/html|application\/xhtml\+xml|text\/plain)\b/u` (on lowercased content-type).
+pub fn is_html_content_type(content_type: str) -> bool {
+    let lower = std.text.ascii_lower_str(content_type)
+    for prefix in ["text/html", "application/xhtml+xml", "text/plain"] {
+        if lower.starts_with(prefix) {
+            let plen = prefix.len()
+            if lower.len() == plen || !is_word_byte(lower.byte(plen)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Truncates `s` to at most `max_utf16_units` UTF-16 code units (matching JS `String.prototype.slice(0, max)`).
+pub fn truncate_utf16(s: str, max_utf16_units: u64) -> str {
+    let n = s.len()
+    let units: u64 = 0
+    let pos: u64 = 0
+    while pos < n {
+        let b = s.byte(pos)
+        if b < 0x80u8 {
+            if units + 1 > max_utf16_units { break }
+            units += 1
+            pos += 1
+        } else {
+            let dec = std.text.decode_char(s, pos)
+            let cost: u64 = if dec.c > 0xffffu32 { 2 } else { 1 }
+            if units + cost > max_utf16_units { break }
+            units += cost
+            pos += dec.len
+        }
+    }
+    s[0..pos].clone()
+}
+
+// =============================================================================
+// Newsletters (from server/src/newsletter.ts)
+// =============================================================================
+
+/// Splits an email address into `(local, domain)` lowercased and trimmed.
+pub fn split_address(address: str) -> Option<(str, str)> {
+    let trimmed = std.text.ascii_lower_str(feeds.text.js_trim(address))
+    let bytes: [u8] = trimmed
+    let n = bytes.len()
+    let at_opt: Option<u64> = for k in 0..n {
+        let idx = n - 1 - k
+        if bytes[idx] == '@' { break .Some(idx) }
+    } else {
+        .None
+    }
+    let .Some(at) = at_opt else { return .None }
+    if at == 0 || at == n - 1 {
+        return .None
+    }
+    .Some((trimmed[0..at].clone(), trimmed[at + 1..n].clone()))
+}
+
+/// Matches the configured address or a `+tag` variant at the same domain
+/// (e.g. `read+tech@tobygodat.com` matches `read@tobygodat.com`).
+pub fn matches_newsletter_address(recipient: str, configured: str) -> bool {
+    let .Some((got_local, got_domain)) = split_address(recipient) else { return false }
+    let .Some((want_local, want_domain)) = split_address(configured) else { return false }
+    if got_domain != want_domain {
+        return false
+    }
+    if got_local == want_local {
+        return true
+    }
+    let plus = std.bytes.find_byte(got_local, 0, got_local.len(), '+')
+    let base_local = if plus < got_local.len() { got_local[0..plus].clone() } else { got_local }
+    base_local == want_local
+}
+
+/// Cleans sender display name, falling back to the sender's email domain (or raw address).
+pub fn clean_sender_name(name: Option<str>, address: str) -> str {
+    let raw = match name {
+        .Some(n) => feeds.text.js_trim(n),
+        .None => "",
+    }
+    let start: u64 = 0
+    let end = raw.len()
+    if end > 0 && (raw.byte(0) == '"' || raw.byte(0) == '\'') {
+        start = 1
+    }
+    if end > start && (raw.byte(end - 1) == '"' || raw.byte(end - 1) == '\'') {
+        end -= 1
+    }
+    let cleaned = feeds.text.js_trim(raw[start..end].clone())
+    if !cleaned.is_empty() {
+        return cleaned
+    }
+    match split_address(address) {
+        .Some((_, domain)) => domain,
+        .None => address.clone(),
+    }
+}
+
+/// Normalizes a newsletter `Date` to `YYYY-MM-DDTHH:MM:SSZ`, falling back to `now_iso`.
+pub fn normalize_newsletter_date(raw: Option<str>, now_iso: str) -> str {
+    if raw is .Some(s) && !s.is_empty() {
+        if feeds.date.parse_date_ms(s) is .Some(ms) {
+            return feeds.date.format_iso_seconds(ms)
+        }
+    }
+    if feeds.date.parse_date_ms(now_iso) is .Some(ms) {
+        return feeds.date.format_iso_seconds(ms)
+    }
+    now_iso.clone()
+}
+
+/// Envelope metadata provided by the Cloudflare `email` handler.
+@derive(Eq, Show, std.Json)
+pub struct NewsletterEnvelope {
+    from: str
+    to: str
+    raw_size: u64
+    header_message_id: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub enum EnvelopeCheck {
+    Reject { reason: str }
+    Accept {
+        configured: str
+        quick_dedup_key: Option<str>
+    }
+}
+
+/// Fast-path envelope validation and Message-ID dedup key before buffering/parsing MIME.
+pub fn check_newsletter_envelope(envelope: NewsletterEnvelope, configured: Option<str>) -> EnvelopeCheck {
+    let cfg = match configured {
+        .Some(c) if !feeds.text.js_trim(c).is_empty() => std.text.ascii_lower_str(feeds.text.js_trim(c)),
+        _ => DEFAULT_NEWSLETTER_ADDRESS,
+    }
+    if !matches_newsletter_address(envelope.to, cfg) {
+        return .Reject { reason: "Unknown recipient." }
+    }
+    if envelope.raw_size > MAX_EMAIL_BYTES {
+        return .Reject { reason: "That newsletter is larger than 10 MB." }
+    }
+    let quick: Option<str> = match envelope.header_message_id {
+        .Some(mid) => {
+            let t = feeds.text.js_trim(mid)
+            if t.is_empty() { .None } else { .Some("newsletter:${feeds.sha256.hex(t)}") }
+        }
+        .None => .None,
+    }
+    .Accept { configured: cfg, quick_dedup_key: quick }
+}
+
+/// Staged newsletter record ready to store in KV (`incoming/<id>`) and D1 (`incoming`).
+@derive(Eq, Show, std.Json)
+pub struct StagedNewsletter {
+    id: str
+    dedup_key: str
+    url: str
+    title: str
+    author: str
+    site: str
+    published: str
+    html: str
+    bytes: u64
+    error: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub enum NewsletterDecision {
+    Reject { reason: str }
+    Empty
+    TooLarge { item: StagedNewsletter }
+    Ready { item: StagedNewsletter }
+}
+
+/// Pure end-to-end newsletter staging: validates envelope, parses MIME, computes dedup keys
+/// and synthetic URL, wraps HTML/plain text with `<head>` metadata, and enforces size limits.
+pub fn process_newsletter(
+    envelope: NewsletterEnvelope,
+    configured: Option<str>,
+    raw_mail: [u8],
+    now_iso: str,
+) -> NewsletterDecision {
+    let effective_size = if raw_mail.len() > envelope.raw_size { raw_mail.len() } else { envelope.raw_size }
+    let env_checked = NewsletterEnvelope {
+        from: envelope.from.clone(),
+        to: envelope.to.clone(),
+        raw_size: effective_size,
+        header_message_id: envelope.header_message_id.clone(),
+    }
+    let cfg = match check_newsletter_envelope(env_checked, configured) {
+        .Reject { reason } => return .Reject { reason },
+        .Accept { configured: c, .. } => c,
+    }
+
+    let parsed = match feeds.mime.parse_email(raw_mail) {
+        .Ok(email) => email,
+        .Err(err) => return .Reject { reason: err.message },
+    }
+
+    let raw_subj = match parsed.subject {
+        .Some(s) => feeds.text.js_trim(s),
+        .None => "",
+    }
+    let subject = if raw_subj.is_empty() { "Untitled newsletter" } else { raw_subj }
+
+    let sender_address = match parsed.from {
+        .Some(f) if !f.address.is_empty() => f.address.clone(),
+        _ => envelope.from.clone(),
+    }
+    let sender_name_opt: Option<str> = match parsed.from {
+        .Some(f) if !f.name.is_empty() => .Some(f.name.clone()),
+        _ => .None,
+    }
+    let sender_name = clean_sender_name(sender_name_opt, sender_address)
+    let published = normalize_newsletter_date(parsed.date, now_iso)
+
+    let html_body = match parsed.html {
+        .Some(h) => feeds.text.js_trim(h),
+        .None => "",
+    }
+    let text_body = match parsed.text {
+        .Some(t) => feeds.text.js_trim(t),
+        .None => "",
+    }
+    if html_body.is_empty() && text_body.is_empty() {
+        return .Empty
+    }
+
+    let raw_mid = match parsed.message_id {
+        .Some(m) => feeds.text.js_trim(m),
+        .None => match envelope.header_message_id {
+            .Some(hm) => feeds.text.js_trim(hm),
+            .None => "",
+        },
+    }
+    let fingerprint = if !raw_mid.is_empty() {
+        raw_mid
+    } else {
+        let lower_sender = std.text.ascii_lower_str(sender_address)
+        let preview_src = if !html_body.is_empty() { html_body.clone() } else { text_body.clone() }
+        let preview = truncate_utf16(preview_src, 1024)
+        "${lower_sender}\n${subject}\n${published}\n${preview}"
+    }
+
+    let dedup_key = "newsletter:${feeds.sha256.hex(fingerprint)}"
+    let id = feeds.sha256.hex(dedup_key)
+    let domain = match split_address(cfg) {
+        .Some((_, d)) => d,
+        .None => "tobygodat.com",
+    }
+    let url = "https://${domain}/newsletters/${id}"
+
+    let meta = feeds.html.ArticleMeta {
+        title: .Some(subject.clone()),
+        author: .Some(sender_name.clone()),
+        site: .Some(sender_name.clone()),
+        published: .Some(published.clone()),
+        excerpt: .None,
+    }
+    let article_html = if !html_body.is_empty() {
+        feeds.html.prepare_article_html(html_body, meta, true)
+    } else {
+        feeds.html.plain_text_to_html(text_body, meta)
+    }
+    let byte_len = article_html.len()
+
+    if byte_len > MAX_ARTICLE_BYTES {
+        return .TooLarge {
+            item: StagedNewsletter {
+                id,
+                dedup_key,
+                url,
+                title: subject,
+                author: sender_name.clone(),
+                site: sender_name,
+                published,
+                html: "",
+                bytes: byte_len,
+                error: .Some("That newsletter is larger than 5 MB, which is as much as the server keeps."),
+            },
+        }
+    }
+
+    .Ready {
+        item: StagedNewsletter {
+            id,
+            dedup_key,
+            url,
+            title: subject,
+            author: sender_name.clone(),
+            site: sender_name,
+            published,
+            html: article_html,
+            bytes: byte_len,
+            error: .None,
+        },
+    }
+}
+
+// =============================================================================
+// Save from anywhere (from server/src/save.ts)
+// =============================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct ValidatedSave {
+    canonical_url: str
+    book_id: str
+    dedup_key: str
+    incoming_id: str
+    title: Option<str>
+    html: Option<str>
+}
+
+/// Validates a `/save` or `/v1/save` payload and computes canonical URL and deterministic IDs.
+pub fn validate_save_input(
+    raw_url: str,
+    raw_title: Option<str>,
+    raw_html: Option<str>,
+) -> Result<ValidatedSave, feeds.text.Refusal> {
+    let trimmed_url = feeds.text.js_trim(raw_url)
+    if trimmed_url.is_empty() {
+        return .Err(feeds.text.Refusal { status: 400, message: "Send a full web address to save." })
+    }
+    let checked = match feeds.text.require_public_url(trimmed_url) {
+        .Ok(u) => u,
+        .Err(r) => return .Err(r),
+    }
+    let canonical = feeds.text.canonical_url(checked)
+    let book_id = feeds.sha256.hex(canonical)
+    let dedup_key = "save:${book_id}"
+    let incoming_id = feeds.sha256.hex(dedup_key)
+
+    let title: Option<str> = match raw_title {
+        .Some(t) => {
+            let tt = feeds.text.js_trim(t)
+            if tt.is_empty() { .None } else { .Some(tt) }
+        }
+        .None => .None,
+    }
+    .Ok(ValidatedSave {
+        canonical_url: canonical,
+        book_id,
+        dedup_key,
+        incoming_id,
+        title,
+        html: raw_html.clone(),
+    })
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PreparedSaveHtml {
+    html: str
+    bytes: u64
+}
+
+/// Wraps optional title metadata and validates size bounds (non-empty and <= 5 MB).
+pub fn prepare_saved_html(raw_html: str, title: Option<str>) -> Result<PreparedSaveHtml, feeds.text.Refusal> {
+    let html = match title {
+        .Some(t) if !t.is_empty() => feeds.html.prepare_article_html(
+            raw_html,
+            feeds.html.ArticleMeta { title: .Some(t.clone()) },
+            false,
+        ),
+        _ => raw_html.clone(),
+    }
+    let bytes = html.len()
+    if bytes > MAX_ARTICLE_BYTES {
+        return .Err(feeds.text.Refusal {
+            status: 413,
+            message: "That page is larger than 5 MB, which is as much as the server keeps.",
+        })
+    }
+    if bytes == 0 {
+        return .Err(feeds.text.Refusal { status: 422, message: "That page was empty." })
+    }
+    .Ok(PreparedSaveHtml { html, bytes })
+}
+
+@derive(Eq, Show, std.Json)
+pub enum SettledIncoming {
+    Imported { book_id: str }
+    Failed { error: str }
+}
+
+/// Validates a device's `POST /v1/incoming/:id` settlement payload.
+pub fn validate_settle_incoming(
+    state: str,
+    book_id: Option<str>,
+    error: Option<str>,
+) -> Result<SettledIncoming, feeds.text.Refusal> {
+    if state == "imported" {
+        if book_id is .Some(bid) && is_book_id(bid) {
+            return .Ok(.Imported { book_id: bid.clone() })
+        }
+    } else if state == "failed" {
+        if error is .Some(msg) {
+            return .Ok(.Failed { error: truncate_utf16(msg, 500) })
+        }
+    }
+    .Err(feeds.text.Refusal { status: 400, message: "Say imported with the book’s id, or failed with why." })
+}
+
+/// Renders the plain HTML page used by bookmarklet `/save` form responses (matches `http.ts:page`).
+pub fn render_plain_page(title: str, body_html: str) -> str {
+    let esc_title = feeds.html.escape_html(title)
+    "<!doctype html>\n<html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>${esc_title}</title>\n<style>\n  :root { color-scheme: light dark; font: 17px/1.5 -apple-system, system-ui, sans-serif; }\n  body { max-width: 34rem; margin: 3rem auto; padding: 0 1rem; }\n  h1 { font-size: 1.5rem; font-weight: 600; }\n  label { display: block; margin: .5rem 0; }\n  button { font: inherit; padding: .5rem 1.25rem; margin-right: .5rem; border-radius: .5rem; }\n  .note { opacity: .75; font-size: .9rem; }\n</style>\n<h1>${esc_title}</h1>\n${body_html}\n</html>"
+}
+
+pub fn render_save_page(already_saved: bool, url: str) -> str {
+    let heading = if already_saved { "Already in Inkling" } else { "Saved to Inkling" }
+    let note = if already_saved {
+        "This page is already in your library."
+    } else {
+        "It will appear in your library the next time Inkling syncs."
+    }
+    let esc_url = feeds.html.escape_html(url)
+    render_plain_page(heading, "<p>${note}</p><p class=\"note\">${esc_url}</p>")
+}
+
+pub fn render_save_error_page(message: str) -> str {
+    let esc_msg = feeds.html.escape_html(message)
+    render_plain_page("Couldn’t save page", "<p>${esc_msg}</p>")
+}
+
+// =============================================================================
+// Feeds staging helpers (from server/src/feeds.ts)
+// =============================================================================
+
+/// Deterministic 32-char hex feed id from canonical feed URL (`sha256Hex(feedUrl).slice(0, 32)`).
+pub fn feed_id_for_url(feed_url: str) -> str {
+    feeds.sha256.hex(feed_url)[0..32].clone()
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FeedItemKeys {
+    item_key: str
+    book_id: Option<str>
+    dedup_key: str
+    incoming_id: str
+    fallback_url: str
+}
+
+/// Computes deterministic lookup & dedup keys for a single parsed feed item.
+pub fn feed_item_keys(feed_id: str, item: feeds.xml.ParsedFeedItem) -> FeedItemKeys {
+    let item_key = feeds.sha256.hex(item.guid)
+    let book_id: Option<str> = match item.link {
+        .Some(l) if !l.is_empty() => .Some(feeds.sha256.hex(feeds.text.canonical_url(l))),
+        _ => .None,
+    }
+    let dedup_key = "feed:${feed_id}:${item_key}"
+    let incoming_id = feeds.sha256.hex(dedup_key)
+    let fallback_url = "https://feeds.inkling.invalid/${feed_id}/${item_key}"
+    FeedItemKeys { item_key, book_id, dedup_key, incoming_id, fallback_url }
+}
+
+/// Builds an HTML article from a feed item's inline `content_html ?? summary_html`
+/// (matches `server/src/feeds.ts:buildInlineArticle`).
+pub fn build_inline_article(item: feeds.xml.ParsedFeedItem, feed_title: str) -> Option<str> {
+    let raw = match item.content_html {
+        .Some(c) if !c.is_empty() => c,
+        _ => match item.summary_html {
+            .Some(s) if !s.is_empty() => s,
+            _ => return .None,
+        },
+    }
+    let plain = feeds.text.strip_tags(raw)
+    if plain.is_empty() {
+        return .None
+    }
+    let meta = feeds.html.ArticleMeta {
+        title: .Some(item.title.clone()),
+        author: item.author.clone(),
+        site: .Some(feed_title.clone()),
+        published: item.published.clone(),
+        excerpt: .None,
+    }
+    if feeds.html.looks_like_html(raw) {
+        return .Some(feeds.html.prepare_article_html(raw, meta, false))
+    }
+    .Some(feeds.html.plain_text_to_html(raw, meta))
+}
+
+/// Returns true if the item has inline `content_html` of at least `FULL_CONTENT_CHARS`
+/// readable characters, so no extra page fetch is needed.
+pub fn has_full_inline_content(item: feeds.xml.ParsedFeedItem) -> bool {
+    match item.content_html {
+        .Some(c) => feeds.text.strip_tags(c).len() >= FULL_CONTENT_CHARS,
+        .None => false,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StagedFeedItem {
+    id: str
+    dedup_key: str
+    item_key: str
+    url: str
+    title: str
+    author: Option<str>
+    site: str
+    published: Option<str>
+    html: str
+    bytes: u64
+    error: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub enum FeedItemOutcome {
+    Skip { item_key: str }
+    TooLarge { item: StagedFeedItem }
+    Ready { item: StagedFeedItem }
+}
+
+/// Finalizes a feed item's staged HTML (either inline or fetched from `item.link`) and
+/// checks the 5 MB `MAX_ARTICLE_BYTES` limit.
+pub fn finalize_feed_item(
+    feed_id: str,
+    feed_title: str,
+    item: feeds.xml.ParsedFeedItem,
+    fetched_url: Option<str>,
+    fetched_html: Option<str>,
+) -> FeedItemOutcome {
+    let keys = feed_item_keys(feed_id, item)
+    let item_url = match fetched_url {
+        .Some(u) if !u.is_empty() => u.clone(),
+        _ => match item.link {
+            .Some(l) if !l.is_empty() => l.clone(),
+            _ => keys.fallback_url.clone(),
+        },
+    }
+    let html_opt: Option<str> = match fetched_html {
+        .Some(fh) if !fh.is_empty() => {
+            let meta = feeds.html.ArticleMeta {
+                title: .Some(item.title.clone()),
+                author: item.author.clone(),
+                site: .Some(feed_title.clone()),
+                published: item.published.clone(),
+                excerpt: .None,
+            }
+            .Some(feeds.html.prepare_article_html(fh, meta, false))
+        }
+        _ => build_inline_article(item, feed_title),
+    }
+    let .Some(html) = html_opt else {
+        return .Skip { item_key: keys.item_key }
+    }
+    let byte_len = html.len()
+    if byte_len > MAX_ARTICLE_BYTES {
+        return .TooLarge {
+            item: StagedFeedItem {
+                id: keys.incoming_id,
+                dedup_key: keys.dedup_key,
+                item_key: keys.item_key,
+                url: item_url,
+                title: item.title.clone(),
+                author: item.author.clone(),
+                site: feed_title.clone(),
+                published: item.published.clone(),
+                html: "",
+                bytes: byte_len,
+                error: .Some("The article is larger than 5 MB, which is as much as the server keeps."),
+            },
+        }
+    }
+    .Ready {
+        item: StagedFeedItem {
+            id: keys.incoming_id,
+            dedup_key: keys.dedup_key,
+            item_key: keys.item_key,
+            url: item_url,
+            title: item.title.clone(),
+            author: item.author.clone(),
+            site: feed_title.clone(),
+            published: item.published.clone(),
+            html,
+            bytes: byte_len,
+            error: .None,
+        },
+    }
+}

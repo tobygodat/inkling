@@ -1,0 +1,536 @@
+namespace html
+
+fn void_tag(t: str) -> bool {
+    one(t,"area base basefont bgsound br col embed frame hr img input keygen link meta param source track wbr")
+}
+fn formatting(t: str) -> bool { one(t,"a b big code em font i nobr s small strike strong tt u") }
+fn block(t: str) -> bool {
+    one(t,"address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer header hgroup main menu nav ol p search section summary ul h1 h2 h3 h4 h5 h6 pre listing form li dd dt hr xmp plaintext")
+}
+fn top(stack: Vec<u64>) -> u64 { if stack.is_empty() { 0 } else { stack[stack.len()-1] } }
+fn in_stack(d: Dom, stack: Vec<u64>, tags: str, stop: str) -> u64 {
+    let j = stack.len()
+    while j > 0 {
+        j -= 1
+        let t = d.nodes[stack[j]].tag.clone()
+        if !d.nodes[stack[j]].ns.is_empty() {
+            if one(t,stop) && integration(d.nodes[stack[j]]) { break }
+            continue
+        }
+        if one(t,tags) { return j }
+        if one(t,stop) { break }
+    }
+    0
+}
+fn cut(mut stack: Vec<u64>, j: u64) {
+    while stack.len() > j { let _ = stack.pop() ?? 0 }
+}
+fn implied(mut d: Dom, mut stack: Vec<u64>, tag: str) fails { Limit } {
+    let p = top(stack)
+    let i = add(mut d,p,Node { tag: tag.clone() },0)?
+    stack.push(i)
+}
+fn merge_attrs(mut d: Dom, i: u64, n: Node) fails { Limit } {
+    for a in n.attrs { if !has(d.nodes[i],a.key) { set(mut d.nodes[i],a.key,a.value)? } }
+}
+fn copy_element(d: Dom, i: u64) -> Node {
+    Node { tag: d.nodes[i].tag.clone(), attrs: d.nodes[i].attrs.clone(), ns: d.nodes[i].ns.clone() }
+}
+fn end_marker(mut active: Vec<u64>) {
+    while !active.is_empty() {
+        if (active.pop() ?? 0) == 0 { break }
+    }
+}
+fn close_tag(mut d: Dom, mut stack: Vec<u64>, mut active: Vec<u64>, t: str, mut budget: u64) fails { Limit } {
+    if one(t,"html body head") { return }
+    if formatting(t) { adopt(mut d,mut stack,mut active,t,mut budget)?; return }
+    let headings = "h1 h2 h3 h4 h5 h6"
+    let tags = if one(t,headings) { headings.clone() } else { t.clone() }
+    let j = in_stack(d,stack,tags,if t == "table" { "template" } else if t == "p" { "table template td th button marquee object applet mi mo mn ms mtext foreignObject desc title" } else if t == "li" { "ol ul table template" } else if block(t) || t == "button" { "applet caption table td th marquee object select template mi mo mn ms mtext annotation-xml foreignObject desc title" } else { "table template" })
+    if j == 0 {
+        if t == "p" {
+            let table = in_stack(d,stack,"table","template")
+            if table > 0 && one(d.nodes[top(stack)].tag,"table tbody thead tfoot tr") {
+                let before = stack[table]
+                let parent = d.nodes[before].parent
+                let _ = add(mut d,parent,Node { tag: "p" },before)?
+            } else { implied(mut d,mut stack,"p")?; cut(mut stack,stack.len()-1) }
+        }
+        return
+    }
+    if !block(t) && !formatting(t) && !one(t,"table caption tr tbody td th thead tfoot colgroup template button select frameset") {
+        for k in j+1..stack.len() {
+            if special(d.nodes[stack[k]]) { return }
+        }
+    }
+    while stack.len() > j+1 {
+        let old = stack.pop() ?? 0
+
+        if one(d.nodes[old].tag,"td th template caption applet marquee object") { end_marker(mut active) }
+    }
+    cut(mut stack,j)
+    if one(t,"td th template caption applet marquee object") { end_marker(mut active) }
+}
+pub fn parse(input: str) -> Dom fails { Limit } {
+    fragment(input,"")?
+}
+/// Nonempty context uses a synthetic html root. Its children are the fragment.
+pub fn fragment(input: str, context: str) -> Dom fails { Limit } {
+    if input.len() > 8388608 { fail Limit { at: input.len() } }
+    let s = input.replace("\r\n","\n").replace("\r","\n")
+    let d = Dom {}
+    d.nodes.push(Node { tag: "#document" })
+    let stack: Vec<u64> = []
+    let active: Vec<u64> = []
+    let form: u64 = 0
+    let modes: Vec<TemplateMode> = []
+    if context == "template" { modes.push(.Initial) }
+    let budget: u64 = 8388608
+    let raw = ""
+    let mode: u64 = 0
+    let i: u64 = if s.starts_with("﻿") { 3 } else { 0 }
+    if !context.is_empty() {
+        implied(mut d,mut stack,"html")?
+        mode = if context == "html" { 0 } else { 3 }
+        if one(context,"title style script textarea xmp iframe noembed noframes plaintext") {
+            let plain = s[i..].clone().replace("\0","�")
+            if !plain.is_empty() {
+                let data = if one(context,"title textarea") { decode(plain,false) } else { move plain }
+                let _ = add(mut d,top(stack),Node { tag: "#text", data: move data },0)?
+            }
+            return move d
+        }
+    }
+    let frames_ok = context.is_empty() || context == "html"
+    let frames = context == "frameset"
+    let after_body: u64 = 0
+    let late_head = false
+    let quirks = true
+    let newline = false
+    loop {
+        if late_head && stack.len() == 2 { cut(mut stack,1); late_head = false }
+        let current = top(stack)
+        let fragment_ns = if stack.len() == 1 && context.starts_with("svg ") && !one(context[4..],"foreignObject desc title") { "svg" } else if stack.len() == 1 && context.starts_with("math ") && !one(context[5..],"mi mo mn ms mtext") { "math" } else { "" }
+        let foreign = !fragment_ns.is_empty() || !d.nodes[current].ns.is_empty() && !integration(d.nodes[current])
+        let n = token(s,mut i,raw,foreign)?
+        raw = ""
+        if newline && n.data.starts_with("\n") { n.data = n.data[1..].clone() }
+        newline = false
+        if n.tag == "#skip" { continue }
+        if n.tag == "#comment" {
+            let parent = if after_body == 2 && context.is_empty() { 0 } else if after_body != 0 && !stack.is_empty() { stack[0] } else { current }
+            let _ = add(mut d,parent,move n,0)?
+            continue
+        }
+        if n.tag == "#doctype" {
+            if mode == 0 && stack.is_empty() && (d.nodes[0].last == 0 || d.nodes[d.nodes[0].last].tag != "#doctype") {
+                quirks = full_quirks(n)
+                let _ = add(mut d,0,move n,0)?
+            }
+            continue
+        }
+        if foreign && !n.tag.starts_with("/") && n.tag != "#eof" && !breakout(n) {
+            if n.tag == "#text" {
+                if !n.data.replace("\0","").trim().is_empty() { frames_ok = false }
+                n.data = n.data.replace("\0","�")
+            }
+            n.ns = if fragment_ns.is_empty() { d.nodes[current].ns.clone() } else { fragment_ns.clone() }
+            if d.nodes[current].tag == "annotation-xml" && n.tag == "svg" { n.ns = "svg" }
+            adjust_foreign(mut n)
+            let push = !n.closed && n.tag != "#text"
+            let id = add(mut d,current,move n,0)?
+            if push { stack.push(id) }
+            if stack.len() > 256 { fail Limit { at: i } }
+            continue
+        }
+        if foreign && breakout(n) {
+            while !d.nodes[top(stack)].ns.is_empty() && !integration(d.nodes[top(stack)]) { let _ = stack.pop() ?? 0 }
+            foreign = false
+        }
+        if n.tag == "#text" && n.data.contains("\0") {
+            n.data = n.data.replace("\0","")
+            if n.data.is_empty() { continue }
+        }
+        if n.tag == "#text" && mode < 3 && stack.len() <= 2 {
+            let a: u64 = 0
+            while a < n.data.len() && space(n.data.byte(a)) { a += 1 }
+            if mode == 0 || mode == 2 && stack.is_empty() { n.data = n.data[a..].clone() }
+            else if a > 0 {
+                let ws = Node { tag: "#text", data: n.data[..a].clone() }
+                let _ = add(mut d,current,move ws,0)?
+                n.data = n.data[a..].clone()
+            }
+            if n.data.is_empty() { continue }
+        }
+        if n.tag == "/template" && !foreign {
+            let at = in_stack(d,stack,"template","")
+            if at > 0 {
+                cut(mut stack,at)
+                end_marker(mut active)
+                let _ = modes.pop() ?? .Initial
+            }
+            continue
+        }
+        if !foreign && !template_token(mut d,mut stack,mut modes,n.tag,n.data)? { continue }
+        if stack.is_empty() { implied(mut d,mut stack,"html")? }
+        if n.tag == "html" { merge_attrs(mut d,stack[0],n)?; continue }
+        if mode == 0 {
+            if n.tag.starts_with("/") && !one(n.tag,"/head /body /html /br") { continue }
+            implied(mut d,mut stack,"head")?
+            mode = 1
+            if n.tag == "head" { merge_attrs(mut d,top(stack),n)?; continue }
+        }
+        if n.tag == "head" { continue }
+        if mode == 1 && d.nodes[current].tag == "noscript" {
+            if n.tag == "noscript" || (n.tag.starts_with("/") && !one(n.tag,"/noscript /br")) { continue }
+            if !one(n.tag,"/noscript basefont bgsound link meta noframes style") && !(n.tag == "#text" && n.data.trim().is_empty()) { cut(mut stack,2) }
+        }
+        if mode == 1 && (stack.len() == 2 || n.tag == "#eof") && !one(n.tag,"base basefont bgsound link meta title noscript noframes style script template") {
+            if n.tag.starts_with("/") && !one(n.tag,"/head /body /html /br") { continue }
+            cut(mut stack,1)
+            mode = 2
+            if n.tag == "/head" { continue }
+        }
+        if mode == 2 && !late_head && one(n.tag,"base basefont bgsound link meta noframes script style template title") {
+            let head = d.nodes[stack[0]].first
+            let h = head
+            while h != 0 && d.nodes[h].tag != "head" { h = d.nodes[h].next }
+            if h != 0 { stack.push(h); late_head = true }
+        }
+        if mode == 2 && !late_head && n.tag.starts_with("/") && !one(n.tag,"/body /html /br") { continue }
+        if mode == 2 && (!late_head || n.tag == "#eof") {
+            if n.tag == "#eof" { cut(mut stack,1) }
+            implied(mut d,mut stack,"body")?
+            mode = 3
+        }
+        if n.tag == "#eof" { break }
+        if n.tag == "/body" || n.tag == "/html" {
+            after_body = if n.tag == "/body" { 1 } else { 2 }
+            continue
+        }
+        if !frames && (n.tag != "#text" || !n.data.trim().is_empty()) { after_body = 0 }
+        if n.tag == "frameset" && !frames {
+            if !frames_ok || stack.len() < 2 { continue }
+            detach(mut d,stack[1])
+            cut(mut stack,1)
+            frames = true
+        }
+        if frames && d.nodes[top(stack)].tag != "noframes" {
+            if n.tag == "#text" {
+                let ws = ""
+                for c in n.data.chars() { if c < 128 && space(c.to_u8()) { ws.push(std.text.from_scalar(c)) } }
+                n.data = move ws
+            } else if !one(n.tag,"frameset frame /frameset noframes") { continue }
+            else if stack.len() == 1 && n.tag != "noframes" && d.nodes[stack[0]].last != 0 && d.nodes[d.nodes[stack[0]].last].tag == "frameset" { continue }
+        }
+        if !frames && n.tag == "frame" { continue }
+        if one(n.tag,"body pre listing li dd dt button applet marquee object table area br embed img image keygen wbr hr textarea xmp iframe select template") || (n.tag == "input" && lower(attr(n,"type")) != "hidden") || (n.tag == "#text" && !n.data.trim().is_empty()) { frames_ok = false }
+        if n.tag == "body" {
+            if stack.len() >= 2 && d.nodes[stack[1]].tag == "body" { merge_attrs(mut d,stack[1],n)? }
+            continue
+        }
+        if n.tag.starts_with("/") && !d.nodes[current].ns.is_empty() {
+            let k = stack.len()
+            while k > 1 {
+                k -= 1
+                if d.nodes[stack[k]].ns.is_empty() { break }
+                if lower(d.nodes[stack[k]].tag) == n.tag[1..] {
+                    cut(mut stack,k)
+                    n.tag = "#skip"
+                    break
+                }
+            }
+            if n.tag == "#skip" { continue }
+        }
+        if (d.nodes[top(stack)].tag == "colgroup" || context == "colgroup" && stack.len() == 1) && !one(n.tag,"col template /template /colgroup /col") {
+            if n.tag == "#text" {
+                let a: u64 = 0
+                while a < n.data.len() && space(n.data.byte(a)) { a += 1 }
+                if a > 0 {
+                    let _ = add(mut d,top(stack),Node { tag: "#text", data: n.data[..a].clone() },0)?
+                    n.data = n.data[a..].clone()
+                }
+                if n.data.is_empty() { continue }
+            }
+            if stack.len() == 1 { continue }
+            let _ = stack.pop() ?? 0
+        }
+        if n.tag == "#text" && one(d.nodes[top(stack)].tag,"table tbody thead tfoot tr") {
+            let white = for c in n.data.chars() { if c >= 128 || !space(c.to_u8()) { break false } } else { true }
+            if white {
+                let _ = add(mut d,top(stack),move n,0)?
+                continue
+            }
+        }
+        if n.tag == "/form" && modes.is_empty() && !foreign {
+            let prior = form
+            form = 0
+            if prior != 0 {
+                let pos = position(stack,prior)
+                if pos < stack.len() && in_stack(d,stack,"form","table td th caption template object marquee applet") == pos {
+                    let end = stack.len()
+                    while end > pos+1 && one(d.nodes[stack[end-1]].tag,"dd dt li optgroup option p rb rp rt rtc") { end -= 1 }
+                    cut(mut stack,end)
+                    erase(mut stack,pos)
+                }
+            }
+            continue
+        }
+        if n.tag == "/br" { n = Node { tag: "br" } }
+        if n.tag.starts_with("/") {
+            close_tag(mut d,mut stack,mut active,n.tag[1..],mut budget)?
+            continue
+        }
+        if one(n.tag,"svg math") { n.ns = n.tag.clone() }
+        else if one(n.tag,"mglyph malignmark") && (context.starts_with("math ") || d.nodes[current].ns == "math") { n.ns = "math" }
+        adjust_foreign(mut n)
+        if n.ns.is_empty() {
+            if one(n.tag,"select input textarea option optgroup hr") {
+                let sel = in_stack(d,stack,"select","table td th template")
+                if sel > 0 && one(n.tag,"select input textarea") {
+                    cut(mut stack,sel)
+                    if n.tag == "select" { continue }
+                } else if sel > 0 {
+                    while one(d.nodes[top(stack)].tag,"dd dt li optgroup option p rb rp rt rtc") {
+                        if n.tag == "option" && d.nodes[top(stack)].tag == "optgroup" { break }
+                        let _ = stack.pop() ?? 0
+                    }
+                } else if one(n.tag,"option optgroup") && d.nodes[top(stack)].tag == "option" { let _ = stack.pop() ?? 0 }
+                if one(n.tag,"select input") && context == "select" { continue }
+            }
+            if n.tag == "form" {
+                if form != 0 && modes.is_empty() { continue }
+                if one(d.nodes[top(stack)].tag,"table tbody tfoot thead tr") {
+                    if modes.is_empty() { form = add(mut d,top(stack),move n,0)? }
+                    continue
+                }
+            }
+            if n.tag == "template" { modes.push(.Initial) }
+            if !context.is_empty() && in_stack(d,stack,"table","template") == 0 {
+                if one(context,"tbody thead tfoot") && n.tag == "tr" { cut(mut stack,1) }
+                if one(context,"tbody thead tfoot tr") && in_stack(d,stack,"td th","") == 0 && one(n.tag,"caption col colgroup tbody thead tfoot table") { continue }
+                if context == "tr" && n.tag == "tr" { continue }
+                if context == "table" && n.tag == "table" { continue }
+                if context == "table" && one(n.tag,"caption colgroup tbody tfoot thead") { cut(mut stack,1) }
+                if context == "table" && one(n.tag,"tr td th") && in_stack(d,stack,"tbody tfoot thead","") == 0 {
+                    cut(mut stack,1)
+                    implied(mut d,mut stack,"tbody")?
+                }
+                if one(context,"tbody tfoot thead") && one(n.tag,"td th") && in_stack(d,stack,"tr","") == 0 {
+                    cut(mut stack,1)
+                    implied(mut d,mut stack,"tr")?
+                }
+            }
+            if n.tag == "table" && in_stack(d,stack,"table","td th template caption applet marquee object") > 0 {
+                close_tag(mut d,mut stack,mut active,"table",mut budget)?
+            }
+            if n.tag == "image" { n.tag = "img" }
+            if one(n.tag,"rb rtc rp rt") && in_stack(d,stack,"ruby","table template") != 0 {
+                while one(d.nodes[top(stack)].tag,"dd dt li optgroup option p rb rp rt rtc") {
+                    if one(n.tag,"rp rt") && d.nodes[top(stack)].tag == "rtc" { break }
+                    let _ = stack.pop() ?? 0
+                }
+            }
+            if block(n.tag) || (n.tag == "table" && !quirks) {
+                let j = in_stack(d,stack,"p","button table td th template marquee object applet mi mo mn ms mtext foreignObject desc title")
+                if j > 0 { close_tag(mut d,mut stack,mut active,"p",mut budget)? }
+            }
+            let group = match n.tag {
+                "li" => "li", "dd" | "dt" => "dd dt",
+                "button" => "button",
+                "tr" => "tr", "td" | "th" => "td th",
+                "tbody" | "thead" | "tfoot" => "tbody thead tfoot",
+                _ => "",
+            }
+            if !group.is_empty() {
+                let j = in_stack(d,stack,group,if n.tag == "li" { "ol ul table article section main h1 h2 h3 h4 h5 h6" } else if group == "dd dt" { "dl table" } else { "table template" })
+                if j > 0 {
+                    let old = d.nodes[stack[j]].tag.clone()
+                    close_tag(mut d,mut stack,mut active,old,mut budget)?
+                }
+            }
+            let headings = "h1 h2 h3 h4 h5 h6"
+            if one(n.tag,headings) && one(d.nodes[top(stack)].tag,headings) { let _ = stack.pop() ?? 0 }
+            if one(n.tag,"td th tr tbody thead tfoot col colgroup caption") {
+                if !one(context,"table tbody thead tfoot tr colgroup template") && in_stack(d,stack,"table template","") == 0 { continue }
+                if one(n.tag,"caption colgroup tbody thead tfoot") || (n.tag == "col" && d.nodes[top(stack)].tag != "colgroup") {
+                    let pos = in_stack(d,stack,"table","template")
+                    if pos > 0 {
+                        while stack.len() > pos+1 {
+                            let old = stack.pop() ?? 0
+                            if one(d.nodes[old].tag,"td th caption") { end_marker(mut active) }
+                        }
+                    }
+                }
+                let container = in_stack(d,stack,"table tbody thead tfoot tr template","td th")
+                if container > 0 && one(n.tag,"tr td th") {
+                    while stack.len() > container+1 {
+                        let _ = stack.pop() ?? 0
+                    }
+                }
+                if one(n.tag,"tr td th") && d.nodes[top(stack)].tag == "table" { implied(mut d,mut stack,"tbody")? }
+                if one(n.tag,"td th") && one(d.nodes[top(stack)].tag,"tbody tfoot thead") { implied(mut d,mut stack,"tr")? }
+                if n.tag == "col" && d.nodes[top(stack)].tag == "table" { implied(mut d,mut stack,"colgroup")? }
+            }
+            if n.tag == "a" {
+                let old = active_named(d,active,"a")
+                if old != 0 {
+                    adopt(mut d,mut stack,mut active,"a",mut budget)?
+                    erase(mut active,position(active,old))
+                    erase(mut stack,position(stack,old))
+                }
+            }
+            if !block(n.tag) && !one(n.tag,"table tbody tr td th thead tfoot caption colgroup col template title script style base basefont bgsound link meta textarea param source track noembed noframes") { reopen(mut d,mut stack,mut active,mut budget)? }
+            if n.tag == "nobr" && in_stack(d,stack,"nobr","table template") > 0 {
+                adopt(mut d,mut stack,mut active,"nobr",mut budget)?
+                reopen(mut d,mut stack,mut active,mut budget)?
+            }
+            if one(n.tag,"title style script textarea xmp iframe noembed noframes plaintext") { raw = n.tag.clone() }
+            newline = one(n.tag,"pre textarea listing")
+        }
+        let p = top(stack)
+        let before: u64 = 0
+        if one(d.nodes[p].tag,"table tbody tfoot thead tr") && !(n.tag == "input" && lower(attr(n,"type")) == "hidden") && !one(n.tag,"caption colgroup col tbody thead tfoot tr td th script style template") && !(n.tag == "#text" && n.data.trim().is_empty()) {
+            let j = in_stack(d,stack,"table template","")
+            if j > 0 {
+                if d.nodes[stack[j]].tag == "template" { p = stack[j] }
+                else { before = stack[j]; p = d.nodes[before].parent }
+            }
+        }
+        if one(n.tag,"td th template caption applet marquee object") { active.push(0) }
+        let push = n.tag != "#text" && (if n.ns.is_empty() { !void_tag(n.tag) } else { !n.closed })
+        let id = add(mut d,p,move n,before)?
+        if push { stack.push(id) }
+        if d.nodes[id].tag == "form" && modes.is_empty() && d.nodes[id].ns.is_empty() { form = id }
+        if d.nodes[id].ns.is_empty() && formatting(d.nodes[id].tag) { remember(d,mut active,id) }
+        if active.len() > 4096 { fail Limit { at: i } }
+        if stack.len() > 256 { fail Limit { at: i } }
+    }
+    validate_depth(d)?
+    move d
+}
+
+fn svg_name(key: str) -> str {
+    match key {
+        "altglyph" => "altGlyph",
+        "altglyphdef" => "altGlyphDef",
+        "altglyphitem" => "altGlyphItem",
+        "animatecolor" => "animateColor",
+        "animatemotion" => "animateMotion",
+        "animatetransform" => "animateTransform",
+        "clippath" => "clipPath",
+        "feblend" => "feBlend",
+        "fecolormatrix" => "feColorMatrix",
+        "fecomponenttransfer" => "feComponentTransfer",
+        "fecomposite" => "feComposite",
+        "feconvolvematrix" => "feConvolveMatrix",
+        "fediffuselighting" => "feDiffuseLighting",
+        "fedisplacementmap" => "feDisplacementMap",
+        "fedistantlight" => "feDistantLight",
+        "fedropshadow" => "feDropShadow",
+        "feflood" => "feFlood",
+        "fefunca" => "feFuncA",
+        "fefuncb" => "feFuncB",
+        "fefuncg" => "feFuncG",
+        "fefuncr" => "feFuncR",
+        "fegaussianblur" => "feGaussianBlur",
+        "feimage" => "feImage",
+        "femerge" => "feMerge",
+        "femergenode" => "feMergeNode",
+        "femorphology" => "feMorphology",
+        "feoffset" => "feOffset",
+        "fepointlight" => "fePointLight",
+        "fespecularlighting" => "feSpecularLighting",
+        "fespotlight" => "feSpotLight",
+        "fetile" => "feTile",
+        "feturbulence" => "feTurbulence",
+        "foreignobject" => "foreignObject",
+        "glyphref" => "glyphRef",
+        "lineargradient" => "linearGradient",
+        "radialgradient" => "radialGradient",
+        "textpath" => "textPath",
+        _ => key.clone(),
+    }
+}
+
+fn svg_attr(key: str) -> str {
+    match key {
+        "glyphref" => "glyphRef",
+        "attributename" => "attributeName",
+        "attributetype" => "attributeType",
+        "basefrequency" => "baseFrequency",
+        "baseprofile" => "baseProfile",
+        "calcmode" => "calcMode",
+        "clippathunits" => "clipPathUnits",
+        "diffuseconstant" => "diffuseConstant",
+        "edgemode" => "edgeMode",
+        "filterunits" => "filterUnits",
+        "gradienttransform" => "gradientTransform",
+        "gradientunits" => "gradientUnits",
+        "kernelmatrix" => "kernelMatrix",
+        "kernelunitlength" => "kernelUnitLength",
+        "keypoints" => "keyPoints",
+        "keysplines" => "keySplines",
+        "keytimes" => "keyTimes",
+        "lengthadjust" => "lengthAdjust",
+        "limitingconeangle" => "limitingConeAngle",
+        "markerheight" => "markerHeight",
+        "markerunits" => "markerUnits",
+        "markerwidth" => "markerWidth",
+        "maskcontentunits" => "maskContentUnits",
+        "maskunits" => "maskUnits",
+        "numoctaves" => "numOctaves",
+        "pathlength" => "pathLength",
+        "patterncontentunits" => "patternContentUnits",
+        "patterntransform" => "patternTransform",
+        "patternunits" => "patternUnits",
+        "pointsatx" => "pointsAtX",
+        "pointsaty" => "pointsAtY",
+        "pointsatz" => "pointsAtZ",
+        "preservealpha" => "preserveAlpha",
+        "preserveaspectratio" => "preserveAspectRatio",
+        "primitiveunits" => "primitiveUnits",
+        "refx" => "refX",
+        "refy" => "refY",
+        "repeatcount" => "repeatCount",
+        "repeatdur" => "repeatDur",
+        "requiredextensions" => "requiredExtensions",
+        "requiredfeatures" => "requiredFeatures",
+        "specularconstant" => "specularConstant",
+        "specularexponent" => "specularExponent",
+        "spreadmethod" => "spreadMethod",
+        "startoffset" => "startOffset",
+        "stddeviation" => "stdDeviation",
+        "stitchtiles" => "stitchTiles",
+        "surfacescale" => "surfaceScale",
+        "systemlanguage" => "systemLanguage",
+        "tablevalues" => "tableValues",
+        "targetx" => "targetX",
+        "targety" => "targetY",
+        "textlength" => "textLength",
+        "viewbox" => "viewBox",
+        "viewtarget" => "viewTarget",
+        "xchannelselector" => "xChannelSelector",
+        "ychannelselector" => "yChannelSelector",
+        "zoomandpan" => "zoomAndPan",
+        _ => key.clone(),
+    }
+}
+
+fn integration(n: Node) -> bool {
+    if n.ns == "svg" { return one(n.tag,"foreignObject desc title") }
+    one(n.tag,"mi mo mn ms mtext") || (n.tag == "annotation-xml" && one(lower(attr(n,"encoding")),"text/html application/xhtml+xml"))
+}
+fn breakout(n: Node) -> bool {
+    one(n.tag,"b big blockquote body br center code dd div dl dt em embed h1 h2 h3 h4 h5 h6 head hr i img li listing menu meta nobr ol p pre ruby s small span strong strike sub sup table tt u ul var /br /p") ||
+        (n.tag == "font" && (has(n,"size") || has(n,"face") || has(n,"color")))
+}
+fn adjust_foreign(mut n: Node) {
+    if n.ns == "math" {
+        for a in mut n.attrs { if a.key == "definitionurl" { a.key = "definitionURL" } }
+    }
+    if n.ns == "svg" {
+        n.tag = svg_name(n.tag)
+        for a in mut n.attrs { a.key = svg_attr(a.key) }
+    }
+}

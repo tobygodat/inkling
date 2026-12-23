@@ -1,0 +1,258 @@
+/// C-ABI exports calling `sources` directly for differential testing against Apple Swift `InklingCore`.
+namespace compare_sources
+
+fn write_out(src: [u8], mut out: [u8]) -> i64 {
+    if src.len > out.len {
+        return -(src.len.to_i64())
+    }
+    let i: u64 = 0u64
+    while i < src.len {
+        out[i] = src[i]
+        i += 1u64
+    }
+    src.len.to_i64()
+}
+
+fn encode_entries_json(entries: Vec<sources.SourceEntry>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let e = entries[i]
+        b.push_byte('{')
+        sources.json_push_key(mut b, true, "id")
+        sources.json_push_str(mut b, e.id)
+        sources.json_push_key(mut b, false, "title")
+        sources.json_push_str(mut b, e.title)
+        sources.json_push_key(mut b, false, "url")
+        match e.url {
+            .Some(u) => sources.json_push_str(mut b, u),
+            .None => b.push_str("null"),
+        }
+        sources.json_push_key(mut b, false, "format")
+        sources.json_push_str(mut b, e.format.raw())
+        sources.json_push_key(mut b, false, "author")
+        match e.author {
+            .Some(a) => sources.json_push_str(mut b, a),
+            .None => b.push_str("null"),
+        }
+        sources.json_push_key(mut b, false, "html")
+        match e.html {
+            .Some(h) => sources.json_push_str(mut b, h),
+            .None => b.push_str("null"),
+        }
+        sources.json_push_key(mut b, false, "collection")
+        match e.collection {
+            .Some(c) => sources.json_push_str(mut b, c),
+            .None => b.push_str("null"),
+        }
+        sources.json_push_key(mut b, false, "tags")
+        sources.json_push_str_list(mut b, e.tags)
+        sources.json_push_key(mut b, false, "archived")
+        sources.json_push_bool(mut b, e.archived)
+        b.push_byte('}')
+        i += 1u64
+    }
+    b.push_byte(']')
+    std.bytes.Bytes.into_str(move b) ?? "[]"
+}
+
+@export("cmp_sha256")
+pub fn cmp_sha256(input: [u8], mut out: [u8]) -> i64 {
+    provide { sources.PureHash } {
+        let h = sources.sha256_hex(input)
+        write_out(h, mut out)
+    }
+}
+
+@export("cmp_shared_article")
+pub fn cmp_shared_article(input: [u8], mut out: [u8]) -> i64 {
+    let s = std.text.from_utf8_lossy(input)
+    match sources.SharedArticle.parse(s) {
+        .Some(a) => write_out(a.url, mut out),
+        .None => 0i64,
+    }
+}
+
+@export("cmp_shared_article_from_text")
+pub fn cmp_shared_article_from_text(input: [u8], mut out: [u8]) -> i64 {
+    let s = std.text.from_utf8_lossy(input)
+    match sources.SharedArticle.from_text(s) {
+        .Some(a) => write_out(a.url, mut out),
+        .None => 0i64,
+    }
+}
+
+@export("cmp_source_address_allowed")
+pub fn cmp_source_address_allowed(input: [u8]) -> i32 {
+    let s = std.text.from_utf8_lossy(input)
+    if sources.source_address_allowed(s) { 1i32 } else { 0i32 }
+}
+
+@export("cmp_source_address_cleaned")
+pub fn cmp_source_address_cleaned(input: [u8], mut out: [u8]) -> i64 {
+    let s = std.text.from_utf8_lossy(input)
+    match sources.source_address_cleaned(s) {
+        .Some(u) => write_out(u, mut out),
+        .None => 0i64,
+    }
+}
+
+@export("cmp_bookmark_export")
+pub fn cmp_bookmark_export(input: [u8], mut out: [u8]) -> i64 {
+    provide { sources.PureHash, std.sys.Random.Fixed } {
+        let json: str = try {
+            let entries = sources.bookmark_export_parse(input)?
+            let enc = encode_entries_json(entries)
+            "{\"ok\":true,\"entries\":${enc}}"
+        } catch {
+            sources.BookmarkExportError.TooLarge => "{\"ok\":false,\"err\":\"tooLarge\"}",
+            sources.BookmarkExportError.InvalidUtf8 => "{\"ok\":false,\"err\":\"invalidUTF8\"}",
+            std.sys.IoError { .. } => "{\"ok\":false,\"err\":\"io\"}",
+        }
+        write_out(json, mut out)
+    }
+}
+
+@export("cmp_feed_parse")
+pub fn cmp_feed_parse(url_bytes: [u8], data: [u8], mut out: [u8]) -> i64 {
+    provide { std.sys.Random.Fixed } {
+        let url = std.text.from_utf8_lossy(url_bytes)
+        let json: str = match sources.feed_parse(data, url) {
+            .Some(res) => {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"ok\":true,\"name\":")
+                sources.json_push_str(mut b, res.name)
+                b.push_str(",\"address\":")
+                sources.json_push_str(mut b, res.address)
+                b.push_str(",\"entries\":")
+                b.push_str(encode_entries_json(res.entries))
+                b.push_byte('}')
+                std.bytes.Bytes.into_str(move b) ?? "{\"ok\":false}"
+            },
+            .None => "{\"ok\":false}",
+        }
+        write_out(json, mut out)
+    }
+}
+
+@export("cmp_feed_discover")
+pub fn cmp_feed_discover(base_bytes: [u8], data: [u8], mut out: [u8]) -> i64 {
+    let base = std.text.from_utf8_lossy(base_bytes)
+    match sources.feed_discover(data, base) {
+        .Some(u) => write_out(u, mut out),
+        .None => 0i64,
+    }
+}
+
+@export("cmp_notion_db_id")
+pub fn cmp_notion_db_id(input: [u8], mut out: [u8]) -> i64 {
+    let s = std.text.from_utf8_lossy(input)
+    let res: Option<str> = try {
+        .Some(sources.notion_parse_database_id(s)?)
+    } catch {
+        sources.NotionError.EmptyToken | sources.NotionError.InvalidDatabase { .. } | sources.NotionError.NoDataSource { .. } | sources.NotionError.InvalidCursor { .. } | sources.NotionError.InvalidResponse { .. } | sources.NotionError.Transport { .. } => .None,
+    }
+    match res {
+        .Some(uuid) => write_out(uuid, mut out),
+        .None => 0i64,
+    }
+}
+
+@export("cmp_iso8601_parse")
+pub fn cmp_iso8601_parse(input: [u8], mut out: [u8]) -> i64 {
+    let s = std.text.from_utf8_lossy(input)
+    match sources.parse_iso8601(s) {
+        .Some(d) => {
+            let b = std.bytes.Bytes.new()
+            b.push_i64(d.secs)
+            b.push_byte('.')
+            b.push_u64(d.nanos.to_u64())
+            let txt = std.bytes.Bytes.into_str(move b) ?? ""
+            write_out(txt, mut out)
+        },
+        .None => 0i64,
+    }
+}
+
+@export("cmp_reading_scope")
+pub fn cmp_reading_scope(req_bytes: [u8], mut out: [u8]) -> i64 {
+    let json: str = try {
+        let root = sources.json_decode_value(req_bytes)?
+        let text = sources.json_field_str(root, "text") ?? ""
+        let kind = sources.json_field_str(root, "kind") ?? ""
+        let a = sources.json_field_i64(root, "a") ?? 0i64
+        let b_val = sources.json_field_i64(root, "b") ?? 0i64
+        let chapters: Vec<sources.Utf16Range> = []
+        if root.get_view("chapters") is .Some(cv) {
+            match cv {
+                .List { items } => {
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        let loc = sources.json_field_i64(items[i], "loc") ?? 0i64
+                        let len = sources.json_field_i64(items[i], "len") ?? 0i64
+                        chapters.push(sources.Utf16Range { location: loc.to_u64(), length: len.to_u64() })
+                        i += 1u64
+                    }
+                },
+                _ => (),
+            }
+        }
+        let scope = if kind == "chapter" {
+            sources.ReadingScope.Chapter { index: a.to_u64() }
+        } else if kind == "recap" {
+            sources.ReadingScope.Recap { before: a.to_u64() }
+        } else {
+            sources.ReadingScope.Selection { range: sources.Utf16Range { location: a.to_u64(), length: b_val.to_u64() } }
+        }
+        let res = scope.excerpts(text, chapters)
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"sampled\":")
+        sources.json_push_bool(mut buf, res.sampled)
+        buf.push_str(",\"ranges\":[")
+        let ri: u64 = 0u64
+        while ri < res.ranges.len() {
+            if ri > 0u64 { buf.push_byte(',') }
+            buf.push_byte('[')
+            buf.push_u64(res.ranges[ri].location)
+            buf.push_byte(',')
+            buf.push_u64(res.ranges[ri].length)
+            buf.push_byte(']')
+            ri += 1u64
+        }
+        buf.push_str("]}")
+        std.bytes.Bytes.into_str(move buf) ?? "{}"
+    } catch {
+        std.json.Bad { .. } => "{\"error\":true}",
+    }
+    write_out(json, mut out)
+}
+
+@export("cmp_catalog_roundtrip")
+pub fn cmp_catalog_roundtrip(json_in: [u8], mut out: [u8]) -> i64 {
+    let encoded: Option<str> = try {
+        let cat = sources.SourceCatalog.from_json(json_in)?
+        .Some(cat.to_json())
+    } catch {
+        sources.SourceFailure { .. } => .None,
+    }
+    match encoded {
+        .Some(s) => write_out(s, mut out),
+        .None => 0i64,
+    }
+}
+
+@export("cmp_history_roundtrip")
+pub fn cmp_history_roundtrip(json_in: [u8], mut out: [u8]) -> i64 {
+    let encoded: Option<str> = try {
+        let hist = sources.ReadingHistory.from_json(json_in)?
+        .Some(hist.to_json())
+    } catch {
+        sources.SourceFailure { .. } => .None,
+    }
+    match encoded {
+        .Some(s) => write_out(s, mut out),
+        .None => 0i64,
+    }
+}

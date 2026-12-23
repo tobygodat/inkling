@@ -1,0 +1,101 @@
+/// Public web address validation and tracking-parameter stripping, ported from `SourceAddress.swift`.
+namespace sources
+
+@derive(Eq, Show)
+pub struct SourceFailure {
+    message: str
+}
+
+/// The import key keeps parameters that could select a different article.
+pub fn source_address_cleaned(address: str) -> Option<str> {
+    let .Some(article) = SharedArticle.parse(address) else { return .None }
+    if !source_address_allowed(article.url) { return .None }
+    let .Some(parts) = UrlParts.parse(article.url) else { return .None }
+    if parts.query is .Some(q) {
+        let kept: Vec<str> = []
+        let raw_pairs = split_nonempty_byte(q, '&')
+        let i: u64 = 0u64
+        while i < raw_pairs.len() {
+            let pair = raw_pairs[i]
+            let eq = pair.find("=") ?? pair.len()
+            let name = std.text.lower(pair[0..eq].clone())
+            if !name.starts_with("utm_")
+                && name != "fbclid" && name != "gclid" && name != "mc_eid" && name != "mc_cid" {
+                kept.push(pair.clone())
+            }
+            i += 1u64
+        }
+        parts.query = if kept.is_empty() { .None } else { .Some(std.text.join(kept, "&")) }
+    }
+    .Some(parts.to_string())
+}
+
+/// Imports may follow many links without a tap. Accept public web addresses only.
+pub fn source_address_allowed(url: str) -> bool {
+    let .Some(parts) = UrlParts.parse(url) else { return false }
+    let .Some(raw_host) = parts.host else { return false }
+    if parts.user is .Some(_) || parts.password is .Some(_) { return false }
+    let .Some(raw_scheme) = parts.scheme else { return false }
+    let scheme = std.text.lower(raw_scheme)
+    if scheme != "http" && scheme != "https" { return false }
+
+    let host = trim_dots(std.text.lower(raw_host))
+    if !host.contains(".") || host.contains(":") || host.contains("%")
+        || host.ends_with(".local") || host.ends_with(".localhost")
+        || host.ends_with(".internal") || host.ends_with(".home.arpa") {
+        return false
+    }
+    if parts.port is .Some(p) {
+        if p != 443u64 && p != 80u64 { return false }
+    }
+
+    if inet_aton_parse(host) is .Some(ip) {
+        let first = ip >> 24u32
+        let second = (ip >> 16u32) & 255u32
+        return first > 0u32 && first < 224u32 && first != 10u32 && first != 127u32
+            && !(first == 172u32 && second >= 16u32 && second <= 31u32)
+            && !(first == 169u32 && second == 254u32)
+            && !(first == 192u32 && second == 168u32)
+            && !(first == 100u32 && second >= 64u32 && second <= 127u32)
+    }
+
+    let labels = split_nonempty_byte(host, '.')
+    if labels.is_empty() { return false }
+    let last = labels[labels.len() - 1u64]
+    contains_unicode_letter(last)
+}
+
+fn trim_dots(s: str) -> str {
+    let b: [u8] = s
+    let start: u64 = 0u64
+    let end = b.len
+    while start < end && b[start] == '.' { start += 1u64 }
+    while end > start && b[end - 1u64] == '.' { end -= 1u64 }
+    s[start..end].clone()
+}
+
+pub fn split_nonempty_byte(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let n = b.len
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && b[i] == sep { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && b[i] != sep { i += 1u64 }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+fn contains_unicode_letter(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let dec = std.text.decode_char(s, i)
+        if is_unicode_letter(dec.c) { return true }
+        i += dec.len
+    }
+    false
+}
