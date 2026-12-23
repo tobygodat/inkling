@@ -516,3 +516,21 @@ then passed with an offline original, preserved archive status, reading
 position and added date. A missing original falls back to the site and
 reports HTTP 503 in the failure fixture. Inbox and Library now expose
 `list-search` and `close-search` after the shared field is laid out.
+
+After merging the reader, Linux check and lint succeeded (13 advisories).
+Release tests passed 29/29 in app, 42/42 in sources and 26/26 in sync.
+The Swift/Blood shell comparison had zero mismatches in 30,008 cases.
+I rebuilt all three unsigned targets and repeated the app tests at
+ffb0024. The simulator and device bundles both include the extension.
+
+[51271014898](https://github.com/tobygodat/apple-cloud/actions/runs/51271014898)
+at f192099 passed 284/284 workspace tests, all 19 Swift/Blood loader
+comparisons, both Swift Mac methods and the Blood Mac proof. That proof
+includes an incoming draft edit between typing and the editor checkpoint.
+I inspected all 59 PNGs, including 23 pairs. Account and Feeds positions
+are closer, with 28,942 and 36,734 differing pixels in Light. The right
+pane now renders the native reader. The Swift Library reference caught
+a loading spinner, so its full-window numbers include that transient
+state. The writer reset the shared search prompt after list layout.
+I moved the Mac prompt update after that step and adjusted settings
+controls and sidebar baselines for a second comparison.
