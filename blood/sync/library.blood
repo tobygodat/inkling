@@ -368,7 +368,7 @@ pub fn library_sync(api: Api, dir: str) -> LibraryOutcome needs { Transport, hos
             }
         }
         let settled_json = match import_upload(dir, item, bytes.view_of()) {
-            .Ok(prepared) => {
+            .Imported { prepared } => {
                 let w = std.json.Writer.new()
                 w.begin_object()
                 w.field_str("book_id", prepared.id.value)
@@ -377,13 +377,19 @@ pub fn library_sync(api: Api, dir: str) -> LibraryOutcome needs { Transport, hos
                 out.imported.push(prepared)
                 w.finish()
             }
-            .Err(why) => {
+            .BadContent { why } => {
                 let w = std.json.Writer.new()
                 w.begin_object()
                 w.field_str("error", why)
                 w.field_str("state", "failed")
                 w.end_object()
                 w.finish()
+            }
+            // Local disk errors (full disk, read-only FS, permissions) must never settle a
+            // valid server item as `failed`, because the server deletes the staged R2 file.
+            .LocalIo { why } => {
+                out.problems.push("Inbox item couldn't be saved: $why")
+                continue
             }
         }
         let settle_res: Result<Vec<u8>, Error> = try api.send(Method.Post, "/v1/inbox/${item.readwise_id}", Body.Json { text: settled_json })
@@ -411,7 +417,7 @@ pub fn library_sync(api: Api, dir: str) -> LibraryOutcome needs { Transport, hos
             }
         }
         let settled_json = match import_incoming(dir, item, bytes.view_of()) {
-            .Ok(prepared) => {
+            .Imported { prepared } => {
                 let w = std.json.Writer.new()
                 w.begin_object()
                 w.field_str("book_id", prepared.id.value)
@@ -420,13 +426,19 @@ pub fn library_sync(api: Api, dir: str) -> LibraryOutcome needs { Transport, hos
                 out.imported.push(prepared)
                 w.finish()
             }
-            .Err(why) => {
+            .BadContent { why } => {
                 let w = std.json.Writer.new()
                 w.begin_object()
                 w.field_str("error", why)
                 w.field_str("state", "failed")
                 w.end_object()
                 w.finish()
+            }
+            // Local disk errors must leave the staged incoming item `waiting` on the server so
+            // freeing disk space or another device can still import it.
+            .LocalIo { why } => {
+                out.problems.push("Incoming item couldn't be saved: $why")
+                continue
             }
         }
         let settle_res: Result<Vec<u8>, Error> = try api.send(Method.Post, "/v1/incoming/${item.id}", Body.Json { text: settled_json })
@@ -442,20 +454,27 @@ pub fn library_sync(api: Api, dir: str) -> LibraryOutcome needs { Transport, hos
     out
 }
 
+priv enum ImportOutcome {
+    Imported { prepared: books.library.Prepared }
+    BadContent { why: str }
+    LocalIo { why: str }
+}
+
 /// Parses a Readwise upload into the library's folder, as Add would.
-priv fn import_upload(dir: str, item: ServerInboxItem, bytes: [u8]) -> Result<books.library.Prepared, str> needs { host.Hash, std.sys.Random, books.import.PdfParser, std.sys.Fs } {
+priv fn import_upload(dir: str, item: ServerInboxItem, bytes: [u8]) -> ImportOutcome needs { host.Hash, std.sys.Random, books.import.PdfParser, std.sys.Fs } {
     let ext = if item.category == "pdf" { "pdf" } else { "epub" }
     let incoming = std.path.join(dir, "incoming")
     let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(incoming)
-    if mk is .Err(e) { return .Err(io_err_msg(e)) }
+    if mk is .Err(e) { return .LocalIo { why: io_err_msg(e) } }
     let file = std.path.join(incoming, "${books.import.book_id(bytes).value}.$ext")
     let wr: Result<(), std.sys.IoError> = try books.library.write_atomic(file, bytes)
-    if wr is .Err(e) { return .Err(io_err_msg(e)) }
+    if wr is .Err(e) { return .LocalIo { why: io_err_msg(e) } }
     let res: Result<books.library.Prepared, books.import.ImportError> = try books.library.prepare(dir, file)
     let _ = try std.sys.Fs.remove(file)
     match res {
-        .Ok(p) => .Ok(p)
-        .Err(e) => .Err(e.display())
+        .Ok(p) => .Imported { prepared: p }
+        .Err(books.import.ImportError.Unreadable { why }) => .LocalIo { why: why.clone() }
+        .Err(e) => .BadContent { why: e.display() }
     }
 }
 
@@ -478,12 +497,13 @@ pub layer TransportImageFetcher: books.import.ImageFetcher needs { Transport } {
 }
 
 /// Parses a staged HTML article (from `/save`, a feed, or a newsletter) through `books.library.prepare_article`.
-priv fn import_incoming(dir: str, item: ServerIncomingItem, bytes: [u8]) -> Result<books.library.Prepared, str> needs { host.Hash, books.import.ArticleParser, books.import.ImageFetcher, std.sys.Fs } {
+priv fn import_incoming(dir: str, item: ServerIncomingItem, bytes: [u8]) -> ImportOutcome needs { host.Hash, books.import.ArticleParser, books.import.ImageFetcher, std.sys.Fs } {
     let html = utf8_lossy(bytes)
     let res: Result<books.library.Prepared, books.import.ImportError> = try books.library.prepare_article(dir, item.url, html)
     let prepared = match res {
         .Ok(p) => p
-        .Err(e) => return .Err(e.display())
+        .Err(books.import.ImportError.Unreadable { why }) => return .LocalIo { why: why.clone() }
+        .Err(e) => return .BadContent { why: e.display() }
     }
     if prepared.author is .None {
         prepared.author = item.author.clone()
@@ -497,7 +517,7 @@ priv fn import_incoming(dir: str, item: ServerIncomingItem, bytes: [u8]) -> Resu
         }
     }
     prepared.inbox = item.destination == "inbox"
-    .Ok(prepared)
+    .Imported { prepared }
 }
 
 pub fn highlight_same(a: books.highlights.Highlight, b: books.highlights.Highlight) -> bool {

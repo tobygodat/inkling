@@ -5,19 +5,21 @@ export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_WASM_LD="${BLOOD_WASM_LD:-$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/wasm-ld}"
 feeds=${INKLING_FEEDS:-"$PWD/feeds"}
 html_pkg=${INKLING_HTML:-"$PWD/html"}
+host_pkg=${INKLING_HOST:-"$PWD/host"}
 out="$PWD/server/worker.wasm"
 if [ -f "$feeds/xml.blood" ]; then
   # Compile against the sibling parser when available, without modifying
   # either package manifest or adding a dependency to the shipping workspace.
   tmp=$(mktemp -d "$PWD/server/.bridge.XXXXXX")
   trap 'rm -rf "$tmp"' EXIT
-  mkdir "$tmp/server" "$tmp/feeds" "$tmp/html"
+  mkdir "$tmp/server" "$tmp/feeds" "$tmp/html" "$tmp/host"
+  cp "$host_pkg"/*.blood "$tmp/host/"
   cp "$feeds"/*.blood "$tmp/feeds/"
   cp "$html_pkg"/*.blood "$tmp/html/"
   cp server/*.blood "$tmp/server/"
   cp server/feed-adapter.in "$tmp/server/adapter.blood"
   if [ -f "$feeds/mime.blood" ]; then cat server/mail-adapter.in >> "$tmp/server/adapter.blood"; fi
-  echo 'Workspace { members: ["server","feeds","html"] }' > "$tmp/workspace.blood"
+  echo 'Workspace { members: ["host","server","feeds","html"] }' > "$tmp/workspace.blood"
   cat > "$tmp/server/package.blood" <<'EOF'
 Package {
     name: "server"

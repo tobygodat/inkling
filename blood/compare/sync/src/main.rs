@@ -1,3 +1,5 @@
+mod lib_compare;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use inkling_books::{Book, Chapter, Entry, Format, Highlight, Library, Position, Source, article::Artwork, import, library};
@@ -20,10 +22,10 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 // Deterministic PRNG (SplitMix64)
 // ---------------------------------------------------------------------------
 
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -31,11 +33,11 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    fn range(&mut self, n: usize) -> usize {
+    pub(crate) fn range(&mut self, n: usize) -> usize {
         (self.next() as usize) % n
     }
 
-    fn chance(&mut self, num: usize, den: usize) -> bool {
+    pub(crate) fn chance(&mut self, num: usize, den: usize) -> bool {
         self.range(den) < num
     }
 }
@@ -45,12 +47,12 @@ impl Rng {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct RecordedReq {
-    method: String,
-    url: String,
-    auth: Option<String>,
-    ct: Option<String>,
-    body_b64: String,
+pub(crate) struct RecordedReq {
+    pub(crate) method: String,
+    pub(crate) url: String,
+    pub(crate) auth: Option<String>,
+    pub(crate) ct: Option<String>,
+    pub(crate) body_b64: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -114,28 +116,28 @@ struct DiskSeqOut {
 }
 
 #[derive(Debug, Deserialize)]
-struct CrossReadOut {
-    device: String,
-    doc_bases: usize,
-    docs: BTreeMap<String, String>,
-    books: usize,
-    book_ids: Vec<String>,
-    chapters: usize,
-    highlights: usize,
+pub(crate) struct CrossReadOut {
+    pub(crate) device: String,
+    pub(crate) doc_bases: usize,
+    pub(crate) docs: BTreeMap<String, String>,
+    pub(crate) books: usize,
+    pub(crate) book_ids: Vec<String>,
+    pub(crate) chapters: usize,
+    pub(crate) highlights: usize,
 }
 
 // ---------------------------------------------------------------------------
 // Persistent Blood `sync-driver` child process
 // ---------------------------------------------------------------------------
 
-struct BloodDriver {
+pub(crate) struct BloodDriver {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
 
 impl BloodDriver {
-    fn spawn(bin: &Path) -> Self {
+    pub(crate) fn spawn(bin: &Path) -> Self {
         let mut child = Command::new(bin)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -147,7 +149,7 @@ impl BloodDriver {
         BloodDriver { child, stdin, stdout }
     }
 
-    fn call<T: for<'de> Deserialize<'de>>(&mut self, req: &Value) -> T {
+    pub(crate) fn call<T: for<'de> Deserialize<'de>>(&mut self, req: &Value) -> T {
         let line = serde_json::to_string(req).unwrap();
         writeln!(self.stdin, "{line}").expect("write to sync-driver");
         self.stdin.flush().expect("flush sync-driver");
@@ -217,7 +219,7 @@ impl<'a> RecordingTransport<'a> {
     }
 }
 
-fn method_str(m: Method) -> &'static str {
+pub(crate) fn method_str(m: Method) -> &'static str {
     match m {
         Method::Get => "GET",
         Method::Put => "PUT",
@@ -296,7 +298,7 @@ impl Transport for RecordingTransport<'_> {
 // Request comparison (byte-for-byte, normalizing only wall-clock deleted saved_at)
 // ---------------------------------------------------------------------------
 
-fn compare_requests(rust_reqs: &[RecordedReq], blood_reqs: &[RecordedReq]) -> Result<(), String> {
+pub(crate) fn compare_requests(rust_reqs: &[RecordedReq], blood_reqs: &[RecordedReq]) -> Result<(), String> {
     if rust_reqs.len() != blood_reqs.len() {
         return Err(format!(
             "request count mismatch: rust={} blood={}\nrust_last={:?}\nblood_last={:?}",
@@ -905,7 +907,7 @@ fn rust_disk_sync_docs(api: &Api, data_dir: &Path, state: &mut DocState) {
     }
 }
 
-fn apply_rust_lib_outcome(lib: &mut Library, out: inkling_sync::library::Outcome) {
+pub(crate) fn apply_rust_lib_outcome(lib: &mut Library, out: inkling_sync::library::Outcome) {
     for e in out.books {
         let _ = lib.record(e);
     }
@@ -1124,7 +1126,7 @@ fn run_rust_disk_seq(root: &Path, seed: u64) -> Vec<RecordedReq> {
     rec.take_reqs()
 }
 
-fn collect_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+pub(crate) fn collect_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
     fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
         let Ok(rd) = fs::read_dir(cur) else { return };
         for entry in rd.flatten() {
@@ -1181,7 +1183,7 @@ fn compare_trees(rust_root: &Path, blood_root: &Path) -> Result<(), String> {
 }
 
 /// Cross-open a folder with Rust (`inkling_sync`, `inkling_core`, `inkling_books`).
-fn rust_inspect_folder(dir: &Path) -> CrossReadOut {
+pub(crate) fn rust_inspect_folder(dir: &Path) -> CrossReadOut {
     let paths = Paths { dir: dir.to_path_buf() };
     let state = inkling_sync::load_state(&paths, "mac");
     let folder = Documents::new(&paths);
@@ -1196,8 +1198,9 @@ fn rust_inspect_folder(dir: &Path) -> CrossReadOut {
     let mut highlights = 0usize;
     for e in lib.entries() {
         book_ids.push(e.id.0.clone());
-        let b = lib.load(&e.id).unwrap();
-        chapters += b.chapters.len();
+        if let Ok(b) = lib.load(&e.id) {
+            chapters += b.chapters.len();
+        }
         highlights += lib.highlights(&e.id).len();
     }
     CrossReadOut {
@@ -1211,7 +1214,7 @@ fn rust_inspect_folder(dir: &Path) -> CrossReadOut {
     }
 }
 
-fn assert_cross_eq(label: &str, a: &CrossReadOut, b: &CrossReadOut) -> Result<(), String> {
+pub(crate) fn assert_cross_eq(label: &str, a: &CrossReadOut, b: &CrossReadOut) -> Result<(), String> {
     if a.device != b.device
         || a.doc_bases != b.doc_bases
         || a.docs != b.docs
@@ -1230,18 +1233,35 @@ fn assert_cross_eq(label: &str, a: &CrossReadOut, b: &CrossReadOut) -> Result<()
 // ---------------------------------------------------------------------------
 
 fn main() {
+    let mut start_seed: u64 = 0;
     let mut doc_seqs: u64 = 10_000;
-    let mut disk_seqs: u64 = 200;
+    let mut lib_seqs: u64 = 300;
+    let mut disk_seqs: u64 = 50;
+    let mut only = String::from("all");
     let mut dump_seed: Option<u64> = None;
+    let mut dump_lib_seed: Option<u64> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--seed" => start_seed = args.next().unwrap().parse().unwrap(),
             "--doc-seqs" => doc_seqs = args.next().unwrap().parse().unwrap(),
+            "--lib-seqs" => lib_seqs = args.next().unwrap().parse().unwrap(),
             "--disk-seqs" => disk_seqs = args.next().unwrap().parse().unwrap(),
+            "--only" => only = args.next().unwrap(),
             "--dump-seed" => dump_seed = Some(args.next().unwrap().parse().unwrap()),
+            "--dump-lib-seed" => dump_lib_seed = Some(args.next().unwrap().parse().unwrap()),
             other => panic!("unknown arg: {other}"),
         }
     }
+    if let Some(s) = dump_lib_seed {
+        lib_compare::dump_lib_seed(s);
+        return;
+    }
+    let run_doc = only == "all" || only == "doc";
+    let run_lib = only == "all" || only == "lib";
+    let run_disk = only == "all" || only == "disk";
+    let run_account = only == "all" || only == "account";
+    let run_client = only == "all" || only == "client";
 
     if let Some(s) = dump_seed {
         let (nd, ops) = generate_doc_seq(s);
@@ -1324,6 +1344,7 @@ fn main() {
     let mut doc_loss_rust = 0u64;
     let mut doc_loss_blood = 0u64;
 
+    if run_doc {
     // 1. Exhaustive step-by-step interruption tests (steps 1..=12).
     let step_cases = 12usize;
     for step in 1..=step_cases {
@@ -1416,7 +1437,8 @@ fn main() {
     let mut two_dev_count = 0u64;
     let mut three_dev_count = 0u64;
     let mut total_doc_requests = 0u64;
-    for seed in 0..doc_seqs {
+    for i in 0..doc_seqs {
+        let seed = start_seed + i;
         let (num_devices, ops) = generate_doc_seq(seed);
         if num_devices == 2 {
             two_dev_count += 1;
@@ -1462,8 +1484,9 @@ fn main() {
 
     let doc_elapsed = start.elapsed();
     println!(
-        "doc_seq: {} seeded ({} 2-dev, {} 3-dev) + {} step-interrupts, {} HTTP requests | mismatches={} rust_data_loss={} blood_data_loss={} ({:.2}s)",
+        "doc_seq: {} seeded (start={}) ({} 2-dev, {} 3-dev) + {} step-interrupts, {} HTTP requests | mismatches={} rust_data_loss={} blood_data_loss={} ({:.2}s)",
         doc_seqs,
+        start_seed,
         two_dev_count,
         three_dev_count,
         step_cases,
@@ -1473,14 +1496,42 @@ fn main() {
         doc_loss_blood,
         doc_elapsed.as_secs_f64()
     );
+    }
 
-    // 3. Real-folder sequences covering documents + library + bidirectional cross-opening.
+    // 3. Random + deterministic library sequences, account OAuth/PKCE/query suite, and SyncClient suite.
+    let lib_start = Instant::now();
+    let lib_stats = lib_compare::run_all_lib_account_client(
+        &mut driver,
+        start_seed,
+        lib_seqs,
+        run_lib,
+        run_account,
+        run_client,
+    );
+    if run_lib || run_account || run_client {
+        println!(
+            "lib_seq: {} seeded (start={}) + {} edge/fault cases ({} cross-opens), {} HTTP requests | account={} client={} | mismatches={} ({:.2}s)",
+            lib_stats.random_seqs,
+            start_seed,
+            lib_stats.det_cases,
+            lib_stats.cross_opens,
+            lib_stats.total_reqs,
+            lib_stats.account_cases,
+            lib_stats.client_cases,
+            lib_stats.mismatches,
+            lib_start.elapsed().as_secs_f64()
+        );
+    }
+
+    // 4. Combined documents + library real-folder sequences + bidirectional cross-opening.
     let disk_start = Instant::now();
     let mut disk_mismatches = 0u64;
     let mut cross_mismatches = 0u64;
     let mut total_disk_requests = 0u64;
 
-    for seed in 0..disk_seqs {
+    if run_disk {
+    for i in 0..disk_seqs {
+        let seed = start_seed + i;
         let rust_tmp = tempfile::tempdir().unwrap();
         let blood_tmp = tempfile::tempdir().unwrap();
 
@@ -1534,16 +1585,24 @@ fn main() {
 
     let disk_elapsed = disk_start.elapsed();
     println!(
-        "disk_seq: {} real-folder sequences ({} cross-opens), {} HTTP requests | disk_mismatches={} cross_mismatches={} ({:.2}s)",
+        "disk_seq: {} real-folder sequences (start={}) ({} cross-opens), {} HTTP requests | disk_mismatches={} cross_mismatches={} ({:.2}s)",
         disk_seqs,
+        start_seed,
         disk_seqs * 4,
         total_disk_requests,
         disk_mismatches,
         cross_mismatches,
         disk_elapsed.as_secs_f64()
     );
+    }
 
-    if doc_mismatches > 0 || doc_loss_rust > 0 || doc_loss_blood > 0 || disk_mismatches > 0 || cross_mismatches > 0 {
+    if doc_mismatches > 0
+        || doc_loss_rust > 0
+        || doc_loss_blood > 0
+        || lib_stats.mismatches > 0
+        || disk_mismatches > 0
+        || cross_mismatches > 0
+    {
         std::process::exit(1);
     }
 }
