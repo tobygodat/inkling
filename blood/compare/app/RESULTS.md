@@ -29,3 +29,30 @@ leak report, with no suppression applied.
 Hosted run 51213914022 passed the standalone Light and Dark phone capture.
 An earlier paired run timed out in Swift before the Blood tests. These
 results alone do not establish that any unchanged journey passes.
+
+## Native-resolution Inbox pairs
+
+Swift is on the left and Blood on the right. Reference from run 51218590902,
+Blood from 51223485184 at 51771f6, iPhone 17 Pro on iOS 26.5 and macOS 26.
+These are unscaled side-by-side PNGs converted to sRGB by pixels.py.
+All four were inspected. Counts cover the whole image including chrome
+and the read-only article preview.
+
+| Pair | RGB pixels differing |
+| --- | ---: |
+| [Mac Light](images/mac-light.png) | 256,200 / 1,024,000 |
+| [Mac Dark](images/mac-dark.png) | 253,480 / 1,024,000 |
+| [iPhone Light](images/iphone-light.png) | 244,006 / 3,162,132 |
+| [iPhone Dark](images/iphone-dark.png) | 204,521 / 3,162,132 |
+
+The phone shows larger site artwork, a different Profile symbol, different
+text weights and spacings, a final row separator and a different Ask
+circle. At the largest text setting the metadata can truncate. On the Mac,
+the titlebar, search, sidebar selection and filter controls still differ.
+The reader preview shows alt text for the painting. Text leading, wrapping
+and the transition to the Ask pill differ. There is no visual parity claim.
+
+Run 51223485184 passed all 238 workspace tests, FoundationJourney and
+ShellPictures. This includes the interrupted page transition, the five-slot
+dock with the default Appearance pin, a Library round trip and accessibility
+type checks. The tests used no live credentials or personal data.
