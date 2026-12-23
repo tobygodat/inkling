@@ -674,55 +674,112 @@ test "fault cat2: permission denied or bad UTF-8 on synced doc never deletes it 
     }
 }
 
-test "fault cat5: sign out and sign in as another account never deletes local drafts" {
-    let server_a = sync.Fake.memory()
-    defer server_a.close()
-    let server_b = sync.Fake.memory()
-    defer server_b.close()
+test "fault cat5: emptied server uploads local drafts with base 0 and forgets missing bases, never deleting local drafts" {
+    let server = sync.Fake.memory()
+    defer server.close()
     let rng = std.sync.Shared.new_mutex(51u64)
     defer std.sync.Shared.release_mutex(move rng)
     let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
     defer std.sync.Shared.release_mutex(move keys)
 
-    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), sync.TestRandom(rng), books.import.NoImages, NoPDF, importing.Article } {
-        let temp = std.r#test.TempDir.with_prefix("inkling-acct-switch")?
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, NoPDF, importing.Article } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-emptied-srv")?
         defer { let _ = try temp.close() }
         let dir = temp.path()
         let docs = core.documents.Documents.new(dir)
         let lib = books.library.Library.open("$dir/library")?
 
-        // Sync draft "a" and "b" to Account A.
-        let client_a = sync.SyncClient.open_fake(dir, "mac")
-        provide { sync.FakeTransport(server_a) } {
-            sign_in_fake(client_a)?
-            docs.write("a", "Draft belonging to writer")?
-            docs.write("b", "Same id as Account B")?
-            let p = client_a.fetch()?
-            let _ = client_a.apply(mut p, mut lib, .None, [])?
+        let client = sync.SyncClient.open_fake(dir, "mac")
+        sign_in_fake(client)?
+        docs.write("a", "Draft belonging to writer")?
+        docs.write("b", "Draft deleted locally before reset")?
+        let p0 = client.fetch()?
+        let _ = client.apply(mut p0, mut lib, .None, [])?
+
+        // Remove b locally, then empty the server's documents table (rows lost, not tombstoned).
+        docs.remove("b")?
+        server.with { mut s => s.documents = Map.new() }
+
+        let p1 = client.fetch()?
+        let _ = client.apply(mut p1, mut lib, .None, [])?
+
+        // Draft "a" MUST NOT be deleted and is uploaded back to the server with base 0.
+        // Draft "b" stays absent locally and its stale base is forgotten.
+        assert docs.read("a")? == "Draft belonging to writer"
+        assert !std.sys.Fs.exists(docs.path("b")?)?
+        assert client.state.documents.lookup("b") is .None
+        server.with { s =>
+            assert s.documents.lookup("a") is .Some(d) && !d.deleted && d.text == "Draft belonging to writer"
+            assert s.documents.lookup("b") is .None
+        }
+    }
+}
+
+test "fault cat5: expired sign-in keeps bases so re-sign-in creates no extra copies and resurrects nothing" {
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(54u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys_a = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys_a)
+    let keys_b = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys_b)
+
+    provide { std.sys.Host, host.PureHash, sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, NoPDF, importing.Article } {
+        let ta = std.r#test.TempDir.with_prefix("inkling-exp-app-a")?
+        defer { let _ = try ta.close() }
+        let tb = std.r#test.TempDir.with_prefix("inkling-exp-app-b")?
+        defer { let _ = try tb.close() }
+        let da = ta.path()
+        let db = tb.path()
+        let docs_a = core.documents.Documents.new(da)
+        let docs_b = core.documents.Documents.new(db)
+        let lib_a = open_library("$da/library")?
+        let lib_b = open_library("$db/library")?
+        let ca = sync.SyncClient.open_fake(da, "mac")
+        let cb = sync.SyncClient.open_fake(db, "phone")
+
+        provide { core.store.MemoryKeys(keys_a) } {
+            sign_in_fake(ca)?
+            docs_a.write("d1", "First")?
+            docs_a.write("d2", "Second")?
+            docs_a.write("d3", "Third")?
+            let p = ca.fetch()?
+            let _ = ca.apply(mut p, mut lib_a, .None, [])?
+        }
+        provide { core.store.MemoryKeys(keys_b) } {
+            sign_in_fake(cb)?
+            let p = cb.fetch()?
+            let _ = cb.apply(mut p, mut lib_b, .None, [])?
         }
 
-        // Sign out of Account A!
-        client_a.sign_out()?
-
-        // Account B has no "a", and a DIFFERENT "b" at version 1.
-        server_b.with { mut s =>
-            s.documents.insert("b", sync.FakeDoc { text: "Account B text", saved_at: 100, device: "other", version: 1, deleted: false })
+        // Device A's sign-in expires.
+        provide { core.store.MemoryKeys(keys_a) } {
+            let expired = sync.SignIn { server: sync.FAKE_SERVER, client_id: "fake-client-1", refresh_token: "bad-rt" }
+            expired.save()?
+            assert (try ca.fetch()) is .Err(sync.ClientError.SignedOut)
         }
 
-        // Sign in as Account B and sync.
-        let client_b = sync.SyncClient.open_fake(dir, "mac")
-        provide { sync.FakeTransport(server_b) } {
-            sign_in_fake(client_b)?
-            let p = client_b.fetch()?
-            let _ = client_b.apply(mut p, mut lib, .None, [])?
+        // Device B edits d1 and deletes d2.
+        docs_b.write("d1", "First revised")?
+        docs_b.remove("d2")?
+        provide { core.store.MemoryKeys(keys_b) } {
+            let p = cb.fetch()?
+            let _ = cb.apply(mut p, mut lib_b, .None, [])?
         }
 
-        // Draft "a" MUST NOT be deleted, and BOTH versions of "b" MUST survive!
-        let texts: Vec<str> = []
-        for d in docs.list() { texts.push(docs.read(d.id)?) }
-        assert texts.contains("Draft belonging to writer")
-        assert texts.contains("Same id as Account B")
-        assert texts.contains("Account B text")
+        // Device A signs in again and syncs.
+        let ca2 = sync.SyncClient.open_fake(da, "mac")
+        provide { core.store.MemoryKeys(keys_a) } {
+            sign_in_fake(ca2)?
+            let p = ca2.fetch()?
+            let _ = ca2.apply(mut p, mut lib_a, .None, [])?
+        }
+
+        assert docs_a.list().len() == 2
+        assert docs_a.read("d1")? == "First revised"
+        assert !std.sys.Fs.exists(docs_a.path("d2")?)?
+        assert docs_a.read("d3")? == "Third"
     }
 }
 
@@ -1722,7 +1779,7 @@ test "fault cat1+2b: Library.remove rolls back moved files on save_index failure
         assert reopened.load(b1.id)?.title == "Removable"
     }
 
-    // Damaged highlights/<id>.json must NOT be silently overwritten by SyncClient.apply!
+    // Damaged highlights/<id>.json skips only that book, reports a problem, and still applies later books & imports!
     let server = sync.Fake.memory()
     defer server.close()
     let rng = std.sync.Shared.new_mutex(77u64)
@@ -1734,25 +1791,34 @@ test "fault cat1+2b: Library.remove rolls back moved files on save_index failure
         defer { let _ = try temp.close() }
         let dir = temp.path()
         let lib = open_library("$dir/library")?
-        let bid_s = "3333333333333333333333333333333333333333333333333333333333333333"
-        let b = make_sample_book(bid_s, "HL Book", "Some words.")
-        let _ = lib.insert(b)?
+        let bid1 = "3333333333333333333333333333333333333333333333333333333333333333"
+        let bid2 = "3333333333333333333333333333333333333333333333333333333333333334"
+        let _ = lib.insert(make_sample_book(bid1, "Damaged HL Book", "Some words."))?
+        let _ = lib.insert(make_sample_book(bid2, "Good HL Book", "Other words."))?
         let client = sync.SyncClient.open_fake(dir, "mac")
         sign_in_fake(client)?
         let p0 = client.fetch()?
         let _ = client.apply(mut p0, mut lib, .None, [])?
 
-        // Corrupt local highlights/<id>.json and stage a remote highlight.
+        // Corrupt ONLY bid1's highlights; stage remote highlights for BOTH books + an incoming article.
         std.sys.Fs.make_dir_all("$dir/library/highlights")?
-        std.sys.write_text("$dir/library/highlights/$bid_s.json", "{ broken highlights")?
+        std.sys.write_text("$dir/library/highlights/$bid1.json", "{ broken highlights")?
         server.with { mut s =>
-            s.highlights.insert(bid_s.clone(), [sync.FakeHighlightRow { chapter: 0, start: 0, end: 4, words: "Some", made: 500 }])
+            s.highlights.insert(bid1.clone(), [sync.FakeHighlightRow { chapter: 0, start: 0, end: 4, words: "Some", made: 500 }])
+            s.highlights.insert(bid2.clone(), [sync.FakeHighlightRow { chapter: 0, start: 0, end: 5, words: "Other", made: 600 }])
         }
+        let html = sample_article_html("Import Past Bad HL", "harbor")
+        let _ = server.stage_incoming("save", "queue", "https://shore.example/past-bad-hl", .Some("Import Past Bad HL"), std.bytes.of_str(html).view_of())
+
         let p1 = client.fetch()?
-        let res = try client.apply(mut p1, mut lib, .None, [])
-        assert res.is_err()
-        // Damaged file is preserved intact instead of silently wiped!
-        assert std.sys.Fs.read_text("$dir/library/highlights/$bid_s.json")? == "{ broken highlights"
+        let report = client.apply(mut p1, mut lib, .None, [])?
+        // Damaged file is preserved intact and reported; later book's highlights, import, and settled all succeeded!
+        assert std.sys.Fs.read_text("$dir/library/highlights/$bid1.json")? == "{ broken highlights"
+        assert !report.problems.is_empty()
+        assert report.highlights_updated == 1u32
+        assert lib.highlights(books.book.BookId.new(bid2)).len() == 1
+        assert report.imported_count == 1u32
+        assert !client.settled.is_empty()
     }
 }
 

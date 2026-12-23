@@ -227,17 +227,13 @@ pub fn SyncClient.wait_and_finish_loopback(_c: SyncClient, move session: SignInS
     }
 }
 
-/// Removes the server sign-in from the Keychain (or memory in headless runs) and clears synced
-/// document bases and pending settlements so signing into another account never deletes local drafts.
-pub fn SyncClient.sign_out(mut c: SyncClient) needs { host.Secrets, std.sys.Fs } fails { ClientError } {
+/// Removes the server sign-in from the Keychain (or memory in headless runs).
+pub fn SyncClient.sign_out(_c: SyncClient) needs { host.Secrets } fails { ClientError } {
     try {
         core.store.Secret.ServerSignIn.remove()?
     } catch {
         host.SecretError { message } => fail ClientError.Keychain { message }
     }
-    c.state.documents = Map.new()
-    c.settled = []
-    let _saved = try { save_state(c.data_dir, c.state)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn save_rotated(sign_in: SignIn) needs { host.Secrets } {
@@ -267,9 +263,6 @@ pub fn SyncClient.fetch(mut c: SyncClient) -> PendingSync needs { Transport, hos
     } catch {
         Error.SignedOut => {
             let _ = try core.store.Secret.ServerSignIn.remove()
-            c.state.documents = Map.new()
-            c.settled = []
-            let _saved = try { save_state(c.data_dir, c.state)?; true } catch { std.sys.IoError { .. } => false }
             fail ClientError.SignedOut
         }
         e => {
@@ -363,6 +356,7 @@ pub fn SyncClient.apply(
     let highlights_updated: u32 = 0u32
     let imported_count: u32 = 0u32
     let artwork_updated: u32 = 0u32
+    let problems = synced.library.problems
 
     for entry in move synced.library.books {
         let existed = library.entry(entry.id) is .Some(_)
@@ -388,13 +382,17 @@ pub fn SyncClient.apply(
     for hl_item in move synced.library.highlights {
         let hl_path = std.path.join(std.path.join(library.dir(), "highlights"), "${hl_item.0.value}.json")
         if (std.sys.Fs.exists(hl_path) ?? false) {
-            let hl_bytes = try {
-                std.sys.Fs.read(hl_path)?
-            } catch {
-                e => fail ClientError.Io { message: io_err_msg(e) }
+            let readable = match (try std.sys.Fs.read(hl_path)) {
+                .Ok(hl_bytes) => (try books.highlights.decode_file_bytes(hl_bytes.view_of())).is_ok()
+                .Err(_) => false
             }
-            if (try books.highlights.decode_file_bytes(hl_bytes.view_of())) is .Err(_) {
-                fail ClientError.Io { message: "Couldn't read existing highlights without overwriting them." }
+            if !readable {
+                let name = match library.entry(hl_item.0) {
+                    .Some(e) => e.title.clone()
+                    .None => hl_item.0.value.clone()
+                }
+                problems.push("Highlights for $name couldn't be read, so they were left untouched.")
+                continue
             }
         }
         let merged = library.highlights(hl_item.0)
@@ -444,7 +442,7 @@ pub fn SyncClient.apply(
         positions_updated,
         highlights_updated,
         readwise_connected: synced.readwise,
-        problems: synced.library.problems,
+        problems,
     }
 }
 

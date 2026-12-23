@@ -1491,17 +1491,18 @@ priv fn handle_worker_faults(line: str, reader_slot: std.sync.Shared<std.sync.Mu
             return "{\"ok\":false,\"step\":\"mid_signout_failed\"}"
         }
 
-        // 5. Sign into a SECOND fresh Account/Worker after sign_out -> local drafts MUST NOT be deleted!
-        if !rpc_control("switch_worker", "", "", reader_slot) { return "{\"ok\":false,\"step\":\"rpc_switch\"}" }
-        let c0_acct2 = sync.SyncClient.open_with_server(d0, "mac", server, false)
-        let ok_a2 = provide { core.store.MemoryKeys(keys0) } { bridge_sign_in(c0_acct2, "Mac Acct 2", reader_slot) }
-        if !ok_a2 { return "{\"ok\":false,\"step\":\"signin_acct2\"}" }
-        let sync_a2 = provide { core.store.MemoryKeys(keys0) } {
-            try { let p = c0_acct2.fetch()?; let _ = c0_acct2.apply(mut p, mut lib0, .None, [])?; true } catch { _ => false }
+        // 5. Emptied server documents table (DELETE FROM documents on real D1) -> local drafts MUST NOT
+        // be deleted; they are re-uploaded with base 0, while absent local docs have their stale base forgotten!
+        if !rpc_control("empty_server_docs", "", "", reader_slot) { return "{\"ok\":false,\"step\":\"rpc_empty\"}" }
+        let c0_re = sync.SyncClient.open_with_server(d0, "mac", server, false)
+        let ok_re = provide { core.store.MemoryKeys(keys0) } { bridge_sign_in(c0_re, "Mac Re-SignIn", reader_slot) }
+        if !ok_re { return "{\"ok\":false,\"step\":\"signin_re\"}" }
+        let sync_re = provide { core.store.MemoryKeys(keys0) } {
+            try { let p = c0_re.fetch()?; let _ = c0_re.apply(mut p, mut lib0, .None, [])?; true } catch { _ => false }
         }
-        if !sync_a2 { return "{\"ok\":false,\"step\":\"sync_acct2\"}" }
+        if !sync_re { return "{\"ok\":false,\"step\":\"sync_emptied\"}" }
         if !(std.sys.Fs.exists(docs0.path("both_edit") ?? "") ?? false) || (docs0.list().len() < 6) {
-            return "{\"ok\":false,\"step\":\"acct2_deleted_drafts\"}"
+            return "{\"ok\":false,\"step\":\"emptied_deleted_drafts\"}"
         }
 
         "{\"ok\":true,\"fault_checks\":5}"

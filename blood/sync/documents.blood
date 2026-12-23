@@ -262,6 +262,33 @@ pub fn documents_sync(
         let here = local.lookup(id)
         let base = state.documents.lookup(id)
         let there = remote.lookup(id)
+
+        // The server keeps a row for every document, deleted ones too (server/src/documents.ts).
+        // A document with a local base that is missing from the server's listing was never
+        // deleted: the server lost it or is a new/emptied server. Treat it as unsynced (upload
+        // local with base 0, or forget the base if absent locally), never as DocChange.Remove.
+        if (base is .Some(_)) && (there is .None) {
+            match here {
+                .Some(l) => {
+                    match doc_put(api, state.device, id, l.text, l.saved_at, 0, false)? {
+                        .Some(v) => {
+                            let h = doc_hash(l.text)
+                            out.agreed.push((id.clone(), .Some(Base { version: v, hash: h })))
+                        }
+                        .None => {
+                            // Server rejected base 0 (409): forget the stale base so the next
+                            // sync reconciles against the server's current copy without losing text.
+                            out.agreed.push((id.clone(), .None))
+                        }
+                    }
+                }
+                .None => {
+                    out.agreed.push((id.clone(), .None))
+                }
+            }
+            continue
+        }
+
         let here_hash: Option<str> = .None
 
         let changed_here = match (here.clone(), base.clone()) {

@@ -499,13 +499,11 @@ async function runFaultsAgainstWorker(label, manifest) {
     });
 
   const mf1 = makeMf("1");
-  const mf2 = makeMf("2");
-  let activeMf = mf1;
+  const activeMf = mf1;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `blood-sync-faults-${label}-`));
   let child;
   try {
     const db1 = await applyMigrations(mf1);
-    const db2 = await applyMigrations(mf2);
 
     child = spawn(driverBin, [], { stdio: ["pipe", "pipe", "inherit"] });
     const rl = readline.createInterface({ input: child.stdout });
@@ -569,8 +567,8 @@ async function runFaultsAgainstWorker(label, manifest) {
       } else if (msg.rpc === "drop_next_reply") {
         dropRule = { method: msg.method, substr: msg.substr };
         child.stdin.write(`${JSON.stringify({ ok: true })}\n`);
-      } else if (msg.rpc === "switch_worker") {
-        activeMf = mf2;
+      } else if (msg.rpc === "empty_server_docs") {
+        await db1.prepare("DELETE FROM documents").run();
         child.stdin.write(`${JSON.stringify({ ok: true })}\n`);
       } else {
         finalResult = msg;
@@ -584,18 +582,16 @@ async function runFaultsAgainstWorker(label, manifest) {
     assert.equal(finalResult.ok, true, `[${label}-faults] failed: ${JSON.stringify(finalResult)}`);
     assert.equal(droppedReplies, 3, `[${label}-faults] expected 3 dropped replies after Worker commit`);
 
-    // Verify Account 2's D1 received all local drafts (none deleted on account switch!).
-    const acct2Docs = (await db2.prepare("SELECT id, deleted FROM documents").all()).results;
-    assert.ok(acct2Docs.filter((d) => d.deleted === 0).length >= 6, `[${label}-faults] Account 2 D1 should have >=6 live docs`);
-    // Verify Account 1's D1 kept lost_doc tombstoned and 1 highlight!
+    // Verify D1 received all re-uploaded local drafts after DELETE FROM documents (none deleted!).
+    const liveDocs = (await db1.prepare("SELECT id, deleted FROM documents").all()).results;
+    assert.ok(liveDocs.filter((d) => d.deleted === 0).length >= 6, `[${label}-faults] D1 should have >=6 re-uploaded live docs`);
     const acct1Hls = (await db1.prepare("SELECT words FROM highlights").all()).results;
-    assert.equal(acct1Hls.length, 1, `[${label}-faults] Account 1 D1 highlight count`);
+    assert.equal(acct1Hls.length, 1, `[${label}-faults] D1 highlight count`);
 
-    console.log(`PASS [${label}-faults]: ${httpCount} HTTP requests, ${droppedReplies} post-commit replies dropped, 2 Workers verified`);
+    console.log(`PASS [${label}-faults]: ${httpCount} HTTP requests, ${droppedReplies} post-commit replies dropped, emptied D1 recovery verified`);
   } finally {
     if (child && !child.killed) child.kill();
     await mf1.dispose();
-    await mf2.dispose();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
