@@ -37,7 +37,7 @@ iphone)
   cp compare/app/{project.yml,FoundationJourney.swift} "$temp/"
   shift
   [[ $# -gt 0 ]] || set -- FoundationJourney
-  if [[ "$*" == FoundationJourney ]]; then
+  if [[ "$*" != *PhoneSnapshots* ]]; then
     # The foundation journey has no Swift core dependency.
     sed -i '' -e '/^packages:/,/^targets:/{ /^targets:/!d; }' -e '/- package: InklingCore/d' -e 's/Phone, FoundationJourney/FoundationJourney/' "$temp/project.yml"
   else
@@ -60,7 +60,7 @@ iphone)
   fi
   id=$(xcrun simctl create "Inkling-proof-${temp##*/}" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$INKLING_RUNTIME")
   xcrun simctl boot "$id"
-  timeout 120 xcrun simctl bootstatus "$id"
+  timeout 480 xcrun simctl bootstatus "$id"
   xcrun simctl status_bar "$id" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
   for domain in com.apple.Preferences com.apple.keyboard.preferences; do
     xcrun simctl spawn "$id" defaults write "$domain" DidShowContinuousPathIntroduction -bool true

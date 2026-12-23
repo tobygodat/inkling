@@ -16,6 +16,7 @@ pub fn detail_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
         native.put(db, "reader", editor)
         if native.phone() { native.add(page, editor); native.set(editor, c"setDelegate:", root) }
         else {
+            native.set(editor,c"setDefaultParagraphStyle:",native.make(c"NSMutableParagraphStyle"))
             let _ = box(db,page,"readerRule")
             let _ = label(db,page,"byline","")
             let scroll = native.view(.Scroll, native.frame(0.0, 0.0, 100.0, 100.0))
@@ -33,7 +34,7 @@ pub fn detail_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     let row = value(db, "selection").to_u64()
     let left = if l.compact { 0.0 } else { l.side + l.list }
     let w = l.width - left
-    let inset = std.f64.max(16.0, (w - 610.0) / 2.0)
+    let inset = std.f64.max(16.0,(w-(if native.phone() { 610.0 } else { 590.0 }))/2.0)
     let h = l.foot - l.top
     place(page, left, l.top, w, h)
     native.fill(page, p.ground, 0.0)
@@ -69,11 +70,11 @@ pub fn detail_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
         let byline = node(db,"byline")
         text(byline,native.string(std.text.join(parts,"  ·  ")))
         style(byline,"Inter-Regular",14.0,p.muted)
-        place(byline,inset,136.0,w-2.0*inset,26.0)
+        place(byline,inset,154.0,w-2.0*inset,26.0)
     }
     let editor = node(db, "reader")
-    let size = l.size + value(db, "zoom") + 3.0
-    let start = if native.phone() { 64.0+l.size*2.7 } else { 194.0 }
+    let size = l.size + value(db,"zoom") + 4.0
+    let start = if native.phone() { 64.0+l.size*2.7 } else { 214.0 }
     if native.phone() {
         let carried = node(db, "carried")
         native.set(carried, c"setNumberOfLines:", native.num(2))
@@ -83,11 +84,19 @@ pub fn detail_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     let content = Library.content(db, tab, row)
     let changed = node(db,"shown") != content
     if changed {
-        native.set(editor, if native.phone() { c"setText:" } else { c"setString:" }, content)
+        let shown = if tab == 0 && content != native.nil() {
+            native.string(preview_text(native.text(content),Library.name(db,tab,row),if native.phone() { .IOS } else { .MacOS }))
+        } else { content }
+        native.set(editor, if native.phone() { c"setText:" } else { c"setString:" }, shown)
         native.put(db, "shown", content)
     }
     native.set(editor, c"setBackgroundColor:", native.color(p.ground))
     style(editor, "SourceSerif4-Regular", size, p.ink)
+    if !native.phone() {
+        let para = native.make(c"NSMutableParagraphStyle")
+        let _ = native.Apple.scalar(para,native.Apple.sel(c"setMinimumLineHeight:"),size*1.66)
+        native.set(editor,c"setDefaultParagraphStyle:",para)
+    }
     let holder = if native.phone() { editor } else { node(db, "paper") }
     place(holder, inset, start, w - inset * 2.0, h - start - 12.0)
     if native.phone() && (changed || value(db,"readerHeight") != bounds(editor).h) {
@@ -113,7 +122,7 @@ pub fn detail_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
         save(db,"fontStep",0.0)
         native.set(carried,c"setTextColor:",native.color(p.ink))
     } else { style(carried,"SourceSerif4-Semibold",34.0,p.ink) }
-    place(carried, left + inset, l.top + 72.0, w - inset * 2.0, 54.0)
+    place(carried, left + inset, l.top + 84.0, w - inset * 2.0, 54.0)
 }
 
 pub fn page_action(root: native.Obj, tag: u64) needs { Settings, native.Apple } {
@@ -127,4 +136,24 @@ pub fn page_action(root: native.Obj, tag: u64) needs { Settings, native.Apple } 
     if tag == 25 {
         native.Apple.size(node(db, "reader"), native.Apple.sel(c"setContentOffset:"), native.Size { w: 0.0, h: 0.0 })
     }
+}
+
+/// Keep Markdown in the service contract. The shell displays only the
+/// chapter's prose until the reader installs its attributed text and images.
+pub fn preview_text(raw: str, title: str, platform: markup.ReaderPlatform) -> str {
+    let markdown = raw.clone()
+    let heading = "# $title\n"
+    if !title.is_empty() && markdown.starts_with(heading) {
+        markdown = markdown[heading.len()..markdown.len()].clone()
+    }
+    let chapter = markup.ChapterInput { title: .None,label: title.clone(),text: markdown }
+    let book = markup.BookInput { id: "",title: title.clone(),author: .None,kind: .Article,excerpt: .None,chapters: [chapter] }
+    let doc = markup.render_book(book,.None,platform,{ _ => false })
+    if doc.prose.is_empty() { return raw.clone() }
+    let r = doc.prose[0]
+    doc.text[r.start..r.end].clone()
+}
+test "plain preview keeps prose without repeating the carried title" {
+    let preview = preview_text("# Walking\n\nA **quiet** page.\n\nAnother paragraph.","Walking",.MacOS)
+    assert !preview.contains("Walking") && preview.contains("A quiet page.") && preview.contains("Another paragraph.")
 }
