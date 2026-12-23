@@ -18,20 +18,30 @@ mac)
 iphone)
   ./build.sh sim
   cp compare/app/{project.yml,FoundationJourney.swift} "$temp/"
-  cp -R "${INKLING_REFERENCE:-../apple}/Snapshots/Phone" "$temp/"
-  mkdir "$temp/InklingCore"
-  cp -R ../apple/InklingCore/{Sources,Package.swift,Tests} "$temp/InklingCore/"
-  cp -R "${INKLING_CORE:-../apple/InklingCore}/InklingFFI.xcframework" "$temp/InklingCore/"
-  cp "${INKLING_CORE:-../apple/InklingCore}/Sources/InklingCore/InklingFFI.swift" "$temp/InklingCore/Sources/InklingCore/"
+  shift
+  [[ $# -gt 0 ]] || set -- FoundationJourney
+  if [[ "$*" == FoundationJourney ]]; then
+    # The foundation journey has no Swift core dependency.
+    sed -i '' -e '/^packages:/,/^targets:/{ /^targets:/!d; }' -e '/- package: InklingCore/d' -e 's/Phone, FoundationJourney/FoundationJourney/' "$temp/project.yml"
+  else
+    if [[ -n ${INKLING_REFERENCE:-} ]]; then
+      cp -R "$INKLING_REFERENCE/Snapshots/Phone" "$temp/"
+    else
+      git archive origin/t3/TOB-653-line-header apple/Snapshots/Phone | tar -xf - -C "$temp" --strip-components 2
+    fi
+    mkdir "$temp/InklingCore"
+    cp -R ../apple/InklingCore/{Sources,Package.swift,Tests} "$temp/InklingCore/"
+    core=${INKLING_CORE:-../apple/InklingCore}
+    cp -R "$core/InklingFFI.xcframework" "$temp/InklingCore/"
+    cp "$core/Sources/InklingCore/InklingFFI.swift" "$temp/InklingCore/Sources/InklingCore/"
+  fi
   (cd "$temp" && xcodegen generate && xcodebuild build-for-testing -project Proof.xcodeproj -scheme Proof -destination 'generic/platform=iOS Simulator' -derivedDataPath build ARCHS=arm64 -quiet)
   products=$temp/build/Build/Products
   ditto out/sim/Inkling.app "$products/Debug-iphonesimulator/Inkling.app"
-  id=$(xcrun simctl create "Inkling-proof-${temp##*/}" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro com.apple.CoreSimulator.SimRuntime.iOS-27-2)
+  id=$(xcrun simctl create "Inkling-proof-${temp##*/}" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "${INKLING_RUNTIME:-com.apple.CoreSimulator.SimRuntime.iOS-27-2}")
   trap 'xcrun simctl delete "$id"' EXIT
   xcrun simctl boot "$id"
   timeout 120 xcrun simctl bootstatus "$id"
-  shift
-  [[ $# -gt 0 ]] || set -- FoundationJourney
   only=()
   for test in "$@"; do only+=("-only-testing:Journeys/$test"); done
   export TEST_RUNNER_INKLING_SNAP_DATA="$temp" TEST_RUNNER_INKLING_DEMO="$PWD/../apple/Demo" TEST_RUNNER_INKLING_FAKE_AI=1
