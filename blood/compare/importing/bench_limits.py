@@ -421,6 +421,18 @@ def gen_large_html(path: Path, target_mb: int = 25, kind: str = "prose"):
                 f.write(batch)
             f.write(chunk * (reps % 500))
             f.write(tail)
+    elif kind == "long_prose":
+        # 25 MB readable article with ~25,000 paragraphs (~50k DOM nodes, under MAX_NODES=500k)
+        sent = "The tide came in slowly over the flats, and the birds lifted as it reached them across the gray water. "
+        chunk = "<p>" + (sent * 10) + "</p>\n"
+        reps = (target_mb * 1024 * 1024) // len(chunk)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(head)
+            batch = chunk * 200
+            for _ in range(reps // 200):
+                f.write(batch)
+            f.write(chunk * (reps % 200))
+            f.write(tail)
     else:
         # Realistic 25 MB SPA page: 24 MB inline script/state JSON + normal 5 KB article
         art_para = "<p>The tide came in slowly over the flats, and the birds lifted as it reached them. It is never the same twice.</p>\n"
@@ -912,6 +924,7 @@ def main():
                 # Web page cases
                 for label, fn in [
                     ("html:25MB_prose", lambda p: gen_large_html(p, 25, "prose")),
+                    ("html:25MB_long_prose", lambda p: gen_large_html(p, 25, "long_prose")),
                     ("html:25MB_spa_script", lambda p: gen_large_html(p, 25, "spa")),
                     ("html:7MB_prose", lambda p: gen_large_html(p, 7, "prose")),
                 ]:

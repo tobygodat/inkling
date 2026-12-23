@@ -28,10 +28,11 @@ fn run_one(op: &str, path: &str, extra: &str) -> Value {
             }
         }
         "parse_article" => {
-            let html = match fs::read_to_string(path) {
-                Ok(s) => s,
+            let bytes = match fs::read(path) {
+                Ok(b) => b,
                 Err(e) => return json!({"ok": false, "error": e.to_string()}),
             };
+            let html = String::from_utf8_lossy(&bytes);
             let url = if extra.is_empty() { "https://example.com/article" } else { extra };
             match article::parse(url, &html, &mut |_| None) {
                 Ok(p) => json!({"ok": true, "chapters": p.book.chapters.len(), "title": p.book.title}),

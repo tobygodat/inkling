@@ -402,3 +402,61 @@ fn cid_map(src: [u8],mut f: Font,mut budget: u64) fails { PdfError } {
         }
     }
 }
+
+/// Pure-Blood fuzzing entry point (no CoreGraphics dependency): exercises the PDF lexer,
+/// string/hex/number decoders, ToUnicode CMap parser, CID CMap parser, Type1 encoding parser,
+/// CFF1 parser, and text-showing engine on arbitrary untrusted bytes.
+pub fn fuzz_pure(bytes: [u8]) -> u64 {
+    let seen: u64 = 0
+    // 1. Lexer + token decoders
+    let l = Lexer.new(0,bytes.len())
+    let steps: u64 = 0
+    while l.pos < bytes.len() && steps < 50000 {
+        steps += 1
+        let t = token(bytes,mut l) ?? break
+        if t.kind is .LitStr || t.kind is .HexStr || t.kind is .Name { .. } {
+            let _ = token_bytes(bytes,t) ?? std.bytes.Bytes.new()
+        } else {
+            let _ = numeric(bytes,t)
+        }
+        seen += 1
+    }
+    // 2. ToUnicode CMap & CID CMap & Type1 & CFF
+    let codes: Vec<u64> = Vec.with_capacity<u64>(256)
+    for _ in 0..256 { codes.push(0) }
+    type1(bytes,mut codes)
+    let key = std.crypto.SipKey.from_bytes([0u8;16])
+    let f = Font {
+        unicode: std.SecureMap.with_key<u64,(u64,str)>(key),
+        bf_ranges: [],
+        bf_seq: 0,
+        codes: move codes,
+        spaces: [],
+        cids: std.SecureMap.with_key<u64,(u64,u64)>(key),
+        cid_ranges: [],
+        cid_seq: 0,
+        widths: std.SecureMap.with_key<u64,(u64,f64)>(key),
+        width_ranges: [],
+        width_seq: 0,
+        fallback: 1000.0,
+        composite: false,
+        encoding: "",
+        horizontal: "",
+        vertical: "",
+        legacy: "",
+    }
+    let budget: u64 = 1_048_576
+    let _ = try { cmap(bytes,mut f,mut budget)?; true } catch { PdfError.NoText | PdfError.Unreadable => false }
+    let _ = try { cid_map(bytes,mut f,mut budget)?; true } catch { PdfError.NoText | PdfError.Unreadable => false }
+    let cff_map = std.SecureMap.with_key<u64,str>(key)
+    let _ = try { cff(bytes,mut cff_map)?; true } catch { PdfError.NoText | PdfError.Unreadable => false }
+    // 3. Text showing on the bytes using parsed font tables
+    let g = State {
+        tm: ID, ctm: ID, size: 12.0, scale: 1.0, rise: 0.0,
+        leading: 0.0, word: 0.0, tracking: 0.0, font: 0
+    }
+    let out = Output { text: std.text.Builder.new(), height: 792.0, last_y: 0.0, last_end: 0.0 }
+    let lim = if bytes.len() < 4096 { bytes.len() } else { 4096 }
+    let _ = try { show(bytes[0..lim],mut g,f,mut out)?; true } catch { PdfError.NoText | PdfError.Unreadable => false }
+    seen + out.text.finish().len()
+}
