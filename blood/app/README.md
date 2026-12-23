@@ -139,3 +139,9 @@ Swift is on the left. The script reads Xcode's attachment manifests and
 compares every RGB pixel in sRGB without scaling or cropping. It fails for
 missing captures or differing sizes. For partial runs pass individual
 Swift and Blood PNG paths in pairs instead of `--run`.
+
+For paired Mac captures, set `INKLING_MAC_LISTS=1` on
+`blood/compare/app/runner.sh` at the repository root. It builds just the
+Mac slice and runs Swift's screen and account methods plus the Blood
+offscreen harness. On phone runs, `INKLING_STILLS=1` keeps the attachment
+manifest and PNGs without transferring recordings or result bundles.
