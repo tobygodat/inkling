@@ -1,0 +1,52 @@
+namespace app
+
+priv fn notebook_belongs(nb:sources.SourceNotebook,cat:sources.SourceCatalog,lib:books.library.Library,book:books.book.Book) -> bool needs { host.Hash } {
+    if cat.references.get_view(nb.id) is .Some(ref) { return ref.item_id==book.id.value }
+    if nb.title!=book.title { return false }
+    if nb.url is .Some(link) && sources.source_address_cleaned(link) is .Some(cleaned) {
+        let id=books.import.article_id(cleaned)
+        if lib.entry(id) is .Some(_) { return id==book.id }
+    }
+    if nb.author is .None || nb.author!=book.author { return false }
+    for e in lib.entries() {
+        if e.title==book.title && e.author==book.author && e.id!=book.id { return false }
+    }
+    true
+}
+
+/// Source notes stay read-only. Only unique matches lead to a passage.
+pub fn reader_imports(job:native.Obj,book:books.book.Book,lib:books.library.Library,doc:markup.RenderedDoc,idx:markup.Utf16Index)
+    needs { native.Apple,std.sys.Fs,host.Hash } {
+    let cat=sources.SourceCatalog.load(native.text(node(job,"reader.home"))) ?? return
+    let keys=cat.notebooks.keys_view()
+    if keys.len==0 { return }
+    let ids:Vec<str> = []
+    for i in 0u64..keys.len {
+        if cat.notebooks.get_view(keys[i]) is .Some(nb) && notebook_belongs(nb,cat,lib,book) { ids.push(nb.id.clone()) }
+    }
+    if ids.is_empty() { return }
+    ids.sort()
+    let chapters:Vec<sources.Chapter> = []
+    for c in book.chapters.view_of() { chapters.push(sources.Chapter { label:c.label(chapters.len()),title:c.title.clone(),text:c.text.clone() }) }
+    let copy=sources.Book { id:book.id.value.clone(), title:book.title.clone(),author:book.author.clone(),chapters,
+        kind:if book.format==.Article { .Article } else if book.format==.Pdf { .Pdf } else { .Epub } }
+    let i=value(job,"reader.marks").to_u64()
+    for id in ids.view_of() {
+        let .Some(nb)=cat.notebooks.get_view(id) else { continue }
+        for mark in nb.marks.view_of() {
+            native.put(job,"reader.quote$i",native.string(mark.text))
+            if mark.note is .Some(note) { native.put(job,"reader.note$i",native.string(note)) }
+            provide { sources.NeverCancelled } {
+                if mark.passage(copy) is .Some(h) {
+                    let passage=markup.Passage { chapter:h.chapter,start:h.start,end:h.end,words:h.words.clone(),made:h.made }
+                    if doc.range_of_utf16(idx,passage) is .Some(r) {
+                        save(job,"reader.mark$i",r.location.to_f64())
+                        save(job,"reader.length$i",r.length.to_f64())
+                    }
+                }
+            }
+            i+=1
+        }
+    }
+    save(job,"reader.total",i.to_f64())
+}

@@ -1,0 +1,83 @@
+namespace app
+
+/// Describe the values TextKit actually uses. On the phone both differ
+/// from the raw, platform-independent values saved in the look.
+pub fn reader_measurement(type:native.Typography,line:bool) -> str {
+    if line {
+        let n=(type.line_height*100.0+0.5).to_u64()
+        return "${n/100}.${n/10%10}${n%10}"
+    }
+    let n=(type.size*10.0+0.5).to_u64()
+    if n%10==0 { "${n/10}" } else { "${n/10}.${n%10}" }
+}
+
+/// The reader's own choices. The Appearance screen and the reader's panel both
+/// change them, so load them the same way for both.
+pub fn reader_preferences(db:native.Obj) needs { native.Apple } {
+    let controls=native.text(node(native.preferences(),"inkling.readerControls"))
+    save(db,"reader.controls",if controls=="tap" { 1.0 } else if controls=="visible" { 2.0 } else { 0.0 })
+    save(db,"reader.match",if value(native.preferences(),"inkling.matchReadingPaper")>0.0 { 1.0 } else { 0.0 })
+    let margin=value(native.preferences(),"inkling.readerMargin")
+    save(db,"reader.margin",if margin==16.0 || margin==36.0 { margin } else { 24.0 })
+}
+
+test "reading panel reports rendered point size and leading at the chosen scale" {
+    let normal=native.typography(21.0,175.0,true)
+    assert reader_measurement(normal,false)=="19"
+    assert reader_measurement(normal,true)=="1.65"
+    assert reader_measurement(native.typography(32.0,175.0,true),false)=="29"
+    assert reader_measurement(native.typography(21.0,205.0,false),true)=="2.05"
+}
+
+pub fn reader_setting_text(parent:native.Obj,r:native.Rect,title:str,align:u64,rgb:u64) needs { native.Apple } {
+    let label=native.label(parent,r,title,"Inter-Regular",15.0,rgb)
+    native.set(label,c"setTextAlignment:",native.num(align))
+    native.set(label,c"setAdjustsFontSizeToFitWidth:",native.num(1))
+    native.set(label,c"setIsAccessibilityElement:",native.nil())
+}
+
+pub fn reader_step(root:native.Obj,page:native.Obj,p:native.Palette,w:f64,y:f64,i:u64,type:native.Typography) needs { native.Apple } {
+    let name=if i==0 { "Size" } else { "Line height" }
+    let current=reader_measurement(type,i==1)
+    if native.phone() {
+        let row=reader_button(root,page,p,native.frame(20.0,y,w-128.0,44.0),if i==0 { "size" } else { "line-height" },"",230+i*2)
+        native.identify(row,if i==0 { "size" } else { "line-height" },name)
+        native.set(row,c"setAccessibilityValue:",native.string(current))
+        reader_setting_text(row,native.frame(0.0,0.0,w-198.0,44.0),name,0,p.ink)
+        reader_setting_text(row,native.frame(w-194.0,0.0,66.0,44.0),current,2,p.muted)
+    } else { reader_label(page,p,native.frame(20.0,y,w-136.0,44.0),"","$name    $current",15.0) }
+    for j in 0u64..2 {
+        let b=reader_button(root,page,p,native.frame(w-100.0+j.to_f64()*46.0,y,44.0,44.0),"",if j==0 { "−" } else { "+" },229+i*2+j)
+        native.identify(b,"",if j==0 { "Decrease $name" } else { "Increase $name" })
+    }
+}
+
+pub fn reader_swatch(root:native.Obj,page:native.Obj,p:native.Palette,w:f64,y:f64,i:u64,columns:u64,name:str,active:bool) needs { native.Apple } {
+    let width=(w-32.0)/columns.to_f64()
+    let x=16.0+width*(i%columns).to_f64()
+    let b=reader_button(root,page,p,native.frame(x,y,width,75.0),"","",220+i)
+    native.identify(b,"tone-${name.lower()}",name)
+    native.set(b,c"setSelected:",native.num(if active { 1 } else { 0 }))
+    let t=core.appearance.Appearance { mode:core.appearance.modes()[i+2] }.tokens()
+    let circle=native.box(b,native.frame(width/2.0-22.0,5.0,44.0,44.0),if i==0 { native.LIGHT.ground } else { t.ground.to_u64() },22.0)
+    native.set(circle,c"setUserInteractionEnabled:",native.nil())
+    native.set(circle,c"setClipsToBounds:",native.num(1))
+    if i==0 { let _=native.box(circle,native.frame(22.0,0.0,22.0,44.0),native.DARK.ground,0.0) }
+    for n in 0u64..2 {
+        let rgb=if i!=0 { t.ink.to_u64() } else if n==0 { native.LIGHT.ink } else { native.DARK.ink }
+        let letter=native.label(circle,native.frame(n.to_f64()*22.0,0.0,22.0,44.0),if n==0 { "A" } else { "a" },"SourceSerif4-Regular",16.0,rgb)
+        style(letter,"SourceSerif4-Regular",16.0,rgb)
+        native.set(letter,c"setTextAlignment:",native.num(if n==0 { 2 } else { 0 }))
+    }
+    let frame=if active { 52.0 } else { 44.0 }
+    let ring=native.view(.Box,native.frame((width-frame)/2.0,(54.0-frame)/2.0,frame,frame))
+    native.set(ring,c"setUserInteractionEnabled:",native.nil())
+    native.add(b,ring)
+    let layer=native.get(ring,c"layer")
+    let _=native.Apple.scalar(layer,native.Apple.sel(c"setCornerRadius:"),frame/2.0)
+    native.set(layer,c"setBorderColor:",native.get(native.color(if active { native.navigation(p) } else { p.hairline }),c"CGColor"))
+    let _=native.Apple.scalar(layer,native.Apple.sel(c"setBorderWidth:"),if active { 2.0 } else { 0.5 })
+    let label=native.label(b,native.frame(2.0,54.0,width-4.0,20.0),name,if active { "Inter-SemiBold" } else { "Inter-Medium" },11.0,if active { native.navigation(p) } else { p.muted })
+    native.set(label,c"setTextAlignment:",native.num(1))
+    native.set(label,c"setAdjustsFontSizeToFitWidth:",native.num(1))
+}

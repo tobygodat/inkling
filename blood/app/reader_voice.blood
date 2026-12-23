@@ -1,0 +1,185 @@
+namespace app
+
+pub fn reader_voice_methods(cls:native.Obj) -> bool needs { native.Apple,ReaderEvents } {
+    native.method(cls,c"speechSynthesizer:willSpeakRangeOfSpeechString:utterance:",ReaderEvents.spoken(),c"v@:@{_NSRange=QQ}@")
+        && native.method(cls,c"speechSynthesizer:didFinishSpeechUtterance:",ReaderEvents.finished(),c"v@:@@")
+        && native.method(cls,c"speechSynthesizer:didCancelSpeechUtterance:",ReaderEvents.finished(),c"v@:@@")
+}
+
+pub fn reader_voice_controls(db:native.Obj,x:f64,p:native.Palette) needs { native.Apple } {
+    let state=value(db,"reader.speech").to_u64()
+    let symbol=["headphones","pause.fill","play.fill"][state].clone()
+    let img=native.msg_two(native.Apple.cls(c"NSImage"),native.Apple.sel(c"imageWithSystemSymbolName:accessibilityDescription:"),native.string(symbol),native.nil())
+    native.set(node(db,"readerIcon0"),c"setImage:",img)
+    native.identify(node(db,"listen"),["listen","pause-listening","resume-listening"][state],["Listen from here","Pause","Resume"][state])
+    let stop=node(db,"reader.stop")
+    hidden(stop,state==0)
+    tint(stop,p,false)
+    native.identify(stop,"stop-listening","Stop listening")
+    place(stop,x+156.0,8.0,36.0,36.0)
+}
+
+pub fn reader_voice_stop(db:native.Obj) needs { native.Apple } {
+    if native.phone() { return }
+    reader_drop(db,"reader.utterance")
+    let synth=node(db,"reader.synth")
+    native.set(synth,c"setDelegate:",native.nil())
+    native.set(synth,c"stopSpeakingAtBoundary:",native.nil())
+    reader_drop(db,"reader.synth")
+    reader_drop(db,"reader.word")
+    let _=native.get(node(db,"reader.cue"),c"removeFromSuperview")
+    reader_drop(db,"reader.cue")
+    save(db,"reader.speech",0.0)
+}
+
+priv fn reader_find(text:native.Obj,set:native.Obj,start:u64,end:u64,back:bool) -> u64 needs { native.Apple } {
+    native.Apple.search_range(text,native.Apple.sel(c"rangeOfCharacterFromSet:options:range:"),set,if back { 4 } else { 0 },native.Range { location:start,length:end-start }).location
+}
+
+/// Stop at an attachment or at the first navigation link. Each utterance
+/// is contiguous, so adding its start maps a cue back to UTF-16 directly.
+pub fn reader_segment(storage:native.Obj,from:u64) -> Option<native.Range> needs { native.Apple } {
+    let text=native.get(storage,c"string")
+    let n=native.get(text,c"length").bits()
+    let ws=native.get(native.Apple.cls(c"NSCharacterSet"),c"whitespaceAndNewlineCharacterSet")
+    let start=from
+    while start<n {
+        start=reader_find(text,native.get(ws,c"invertedSet"),start,n,false)
+        if start>=n { return .None }
+        let end=std.num.min(n,start+800)
+        let i=start
+        while i<end {
+            let link=native.msg_three(storage,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("NSLink"),native.num(i),native.nil())
+            if (link!=native.nil() && native.text(native.get(link,c"scheme")).starts_with("inkling-")) ||
+                native.msg_three(storage,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("NSAttachment"),native.num(i),native.nil())!=native.nil() {
+                end=i
+                break
+            }
+            i+=1
+        }
+        if end==start { start+=1; continue }
+        let newline=reader_find(text,native.get(native.Apple.cls(c"NSCharacterSet"),c"newlineCharacterSet"),start,end,false)
+        if newline<end { end=newline }
+        else if end-start==800 && end<n {
+            let space=reader_find(text,ws,start,end,true)
+            if space<end { end=space }
+            else {
+                end=native.Apple.composed(text,native.Apple.sel(c"rangeOfComposedCharacterSequenceAtIndex:"),end).location
+                if end<=start { end=start+native.Apple.composed(text,native.Apple.sel(c"rangeOfComposedCharacterSequenceAtIndex:"),start).length }
+            }
+        }
+        if end<=start || end>n { return .None }
+        return .Some(native.Range { location:start,length:end-start })
+    }
+    .None
+}
+
+pub fn reader_voice_action(root:native.Obj,tag:u64) needs { native.Apple } {
+    if native.phone() { return }
+    let db=store(root)
+    if tag==207 { reader_voice_stop(db); return }
+    if value(db,"reader.speech")==1.0 {
+        reader_drop(db,"reader.utterance")
+        save(db,"reader.speech",2.0)
+        native.set(node(db,"reader.synth"),c"stopSpeakingAtBoundary:",native.nil())
+        return
+    }
+    let selection=native.text_range(node(db,"reader"),c"selectedRange")
+    let at=if selection.length>0 { selection.location } else { value(node(db,"reader.model"),"reader.anchor").to_u64() }
+    if value(db,"reader.speech")==2.0 { at=value(db,"reader.word").to_u64() }
+    if selection.length>0 {
+        let _=native.msg_two(node(db,"reader"),native.Apple.sel(c"setSelectedRange:"),native.num(selection.location),native.nil())
+    }
+    save(db,"reader.follow",1.0)
+    reader_speak(root,at)
+}
+
+priv fn reader_speak(root:native.Obj,at:u64) needs { native.Apple } {
+    let db=store(root)
+    let storage=node(node(db,"reader.model"),"reader.text")
+    let .Some(span)=reader_segment(storage,at) else { reader_voice_stop(db); return }
+    let words=native.msg_two(native.get(storage,c"string"),native.Apple.sel(c"substringWithRange:"),native.num(span.location),native.num(span.length))
+    let _=native.get(native.send(native.Apple.cls(c"NSBundle"),c"bundleWithPath:",native.string("/System/Library/Frameworks/AVFAudio.framework")),c"load")
+    let utterance=native.send(native.Apple.cls(c"AVSpeechUtterance"),c"speechUtteranceWithString:",words)
+    if utterance==native.nil() { issue(db,"Speech is unavailable."); reader_voice_stop(db); return }
+    save(db,"reader.speech",1.0)
+    save(db,"reader.segment",span.location.to_f64())
+    save(db,"reader.word",span.location.to_f64())
+    save(db,"reader.next",(span.location+span.length).to_f64())
+    native.put(db,"reader.utterance",utterance)
+    if native.snapshots() {
+        let ws=native.get(native.Apple.cls(c"NSCharacterSet"),c"whitespaceAndNewlineCharacterSet")
+        reader_cue(db,span.location,std.num.min(span.length,reader_find(words,ws,0,span.length,false)))
+        return
+    }
+    if node(db,"reader.synth")==native.nil() {
+        let synth=native.make(c"AVSpeechSynthesizer")
+        native.set(synth,c"setDelegate:",root)
+        native.put(db,"reader.synth",synth)
+    }
+    native.set(node(db,"reader.synth"),c"speakUtterance:",utterance)
+}
+
+priv fn reader_cue(db:native.Obj,start:u64,length:u64) needs { native.Apple } {
+    let v=node(db,"reader")
+    let lm=native.get(v,c"textLayoutManager")
+    let loc=reader_location(lm,start)
+    let frag=native.send(lm,c"textLayoutFragmentForLocation:",loc)
+    let line=native.msg_two(frag,native.Apple.sel(c"textLineFragmentForTextLocation:isUpstreamAffinity:"),loc,native.nil())
+    if line==native.nil() { return }
+    let base=native.msg_two(lm,native.Apple.sel(c"offsetFromLocation:toLocation:"),reader_location(lm,0),native.get(native.get(frag,c"rangeInElement"),c"location")).bits()
+    if base>start { return }
+    let range=native.text_range(line,c"characterRange")
+    let x=native.Apple.character(line,native.Apple.sel(c"locationForCharacterAtIndex:"),start-base).w
+    let end=native.Apple.character(line,native.Apple.sel(c"locationForCharacterAtIndex:"),std.num.min(start-base+length,range.location+range.length)).w
+    let b=native.Apple.bounds(line,native.Apple.sel(c"typographicBounds"))
+    let frame=native.Apple.bounds(frag,native.Apple.sel(c"layoutFragmentFrame"))
+    let inset=native.Apple.dimensions(v,native.Apple.sel(c"textContainerInset"))
+    let y=frame.y+b.y+inset.h
+    let cue=node(db,"reader.cue")
+    if cue==native.nil() { cue=box(db,v,"reader.cue") }
+    native.fill(cue,if value(db,"paperDark")==1.0 { native.DARK.link } else { native.LIGHT.link },0.0)
+    let _=native.Apple.rect(cue,native.Apple.sel(c"setFrame:"),native.frame(inset.w+frame.x+b.x+std.f64.min(x,end),y+b.h-2.0,std.f64.abs(end-x),2.0))
+    let clip=native.get(node(db,"paper"),c"contentView")
+    let rect=bounds(clip)
+    if value(db,"reader.follow")==1.0 && (y<rect.y || y+b.h>rect.y+rect.h-64.0) {
+        native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w:0.0,h:std.f64.max(0.0,y-rect.h/4.0) })
+        native.set(node(db,"paper"),c"reflectScrolledClipView:",clip)
+    }
+}
+
+priv fn reader_voice_post(root:native.Obj,u:native.Obj,kind:u64,r:native.Range) needs { native.Apple } {
+    let data=native.make(c"NSMutableDictionary")
+    native.put(data,"reader.utterance",u)
+    save(data,"reader.kind",kind.to_f64())
+    save(data,"reader.start",r.location.to_f64())
+    save(data,"reader.length",r.length.to_f64())
+    let _=native.msg_three(root,native.Apple.sel(c"performSelectorOnMainThread:withObject:waitUntilDone:"),native.Apple.sel(c"readerSpoke:"),data,native.nil())
+}
+@c_fn("ink_reader_spoken")
+pub fn reader_spoken(move root:native.Obj,move cmd:native.Obj,move synth:native.Obj,move r:native.Range,move u:native.Obj) {
+    provide { native.Apple } { reader_voice_post(root,u,0,r) }
+}
+@c_fn("ink_reader_finished")
+pub fn reader_finished(move root:native.Obj,move cmd:native.Obj,move synth:native.Obj,move u:native.Obj) {
+    provide { native.Apple } {
+        reader_voice_post(root,u,if cmd==native.Apple.sel(c"speechSynthesizer:didCancelSpeechUtterance:") { 2 } else { 1 },native.Range { location:0,length:0 })
+    }
+}
+pub fn reader_voice_delivery(root:native.Obj,data:native.Obj) needs { native.Apple,Library } {
+    let db=store(root)
+    if node(db,"reader.utterance")!=node(data,"reader.utterance") { return }
+    let kind=value(data,"reader.kind")
+    if kind==0.0 {
+        let at=value(db,"reader.segment")+value(data,"reader.start")
+        let count=value(data,"reader.length")
+        if count>0.0 && at+count<=value(db,"reader.next") {
+            save(db,"reader.word",at)
+            reader_cue(db,at.to_u64(),count.to_u64())
+        }
+    } else {
+        if kind==2.0 { reader_voice_stop(db) }
+        else { reader_speak(root,value(db,"reader.next").to_u64()) }
+        refresh(root,false)
+    }
+}
