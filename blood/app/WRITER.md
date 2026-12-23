@@ -13,7 +13,7 @@ writer. The selected draft is keyed by id. Preserve `writer.item` until a reload
 succeeds or the unreadable state is shown. `Library.writer` is the filesystem
 boundary. Review decisions use core.review and the live editor stays separate
 until the writer finishes. Actions 400–405 are documents, 410–499 are review,
-and 500–521 are Ask. The worker sees an immutable request and a cancellation
+and 500–522 are Ask. The worker sees an immutable request and a cancellation
 token. Only matching replies can touch the UI.
 
 The reader handoff is `ask.passage` on the destination item, encoded as

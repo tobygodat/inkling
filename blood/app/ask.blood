@@ -60,7 +60,7 @@ pub fn ask_action(root: native.Obj, tag: u64) needs { Library,Settings,Events,na
             forget(db,"ask.omitted")
         }
     }
-    if tag == 508 {
+    if tag == 508 || tag == 522 {
         ask_close(db)
         dispatch(root,if native.phone() { 5 } else { 24 })
         return
@@ -120,7 +120,11 @@ priv fn ask_mount(root: native.Obj, panel: native.Obj) needs { native.Apple } {
     native.add(panel,field)
     native.put(db,"ask.field",field)
     native.observe(root,c"askChanged:",if native.phone() { "UITextFieldTextDidChangeNotification" } else { "NSControlTextDidChangeNotification" },field)
-    if !native.phone() {
+    if native.phone() {
+        native.set(field,c"setReturnKeyType:",native.num(7))
+        native.set(field,c"setTag:",native.num(502))
+        let _ = native.msg_three(field,native.Apple.sel(c"addTarget:action:forControlEvents:"),root,native.Apple.sel(c"act:"),native.num(524288))
+    } else {
         native.set(field,c"setBordered:",native.nil())
         native.set(field,c"setDrawsBackground:",native.nil())
         native.set(field,c"setTarget:",root)
@@ -137,6 +141,8 @@ priv fn ask_mount(root: native.Obj, panel: native.Obj) needs { native.Apple } {
         let name = ["Fix grammar","Find a word","Next line","Explain","Summarize","Recap so far"][i].clone()
         let _ = tool_button(root,panel,"ask.s$i","suggest-$key",name,510+i)
     }
+    let _ = label(db,panel,"ask.screen","")
+    let _ = tool_button(root,panel,"ask.model","ask-provider","Provider",522)
     let _ = tool_button(root,panel,"ask.provider","ask-add-key","Add key…",508)
     let _ = tool_button(root,panel,"ask.chip","ask-attached","Attached",509)
     let _ = label(db,panel,"ask.heading","Add to question")
@@ -229,6 +235,9 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     let db = store(root)
     let panel = node(db,"ask-panel")
     if mount { ask_mount(root,panel); let _ = Library.writer(db,.History) }
+    if !native.phone() && !l.compact && value(db,"tab") == 2.0 && value(db,"page") != 0.0 {
+        native.set(node(db,"ask"),c"setTitle:",native.string("          Ask about this draft"))
+    }
     let open = value(db,"asking") != 0.0
     hidden(panel,!open)
     let edge = node(db,"askEdge")
@@ -252,17 +261,18 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     let recap = !selection && phone && (value(node(db,"loaded"),"chapter") > 0.0 || value(db,"ask.offset") > 0.0)
     let typing = phone && native.get(field,c"isFirstResponder").bits() != 0
     let suggestions = page && !busy && !picker && (if phone { !adding && (if typing { blank } else { value(db,"ask.answered") == 0.0 }) } else { adding }) && node(db,"ask.attached") == native.nil() && value(db,"review.active") == 0.0
-    let width = if phone { l.width } else { std.f64.min(620.0,l.width-32.0) }
+    let left = if l.compact { 0.0 } else { l.side+l.list }
+    let width = if phone { l.width } else { std.f64.min(620.0,l.width-left-32.0) }
     let w = width-32.0
     let bottom = if phone { l.foot+60.0 } else { l.height-14.0 }
-    let bar = if adding { if picker { 56.0 } else { 116.0 } } else { 112.0 }
+    let bar = if adding { if picker { 56.0 } else { 116.0 } } else if phone { 112.0 } else { 136.0 }
     let extra = (if attached { 48.0 } else { 0.0 }) + (if suggestions { 52.0 } else { 0.0 }) + (if problem != native.nil() && !adding { 48.0 } else { 0.0 })
     let limit = std.f64.max(44.0,std.f64.min(390.0,bottom-l.top-bar-extra-16.0))
     let rows = if mode == 1.0 { 0.0 } else { transcript(root,p,w,limit,picker) }
     let h = bar+extra+rows
-    let x = if phone { 0.0 } else { (l.width-width)/2.0 }
+    let x = if phone { 0.0 } else { left+(l.width-left-width)/2.0 }
     place(panel,x,bottom-h,width,h)
-    native.fill(panel,p.ground,if phone { 0.0 } else { 18.0 })
+    native.fill(panel,if phone { p.ground } else { p.surface },if phone { 0.0 } else { 18.0 })
     native.fill(edge,p.muted,0.0)
     place(edge,x,bottom-h-2.0,width,2.0)
     let scroll = node(db,"ask.transcript")
@@ -272,7 +282,7 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
         let height = native.Apple.dimensions(scroll,native.Apple.sel(c"contentSize")).h
         if !picker { native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: std.f64.max(0.0,height-rows) }) }
     }
-    let y = rows+8.0
+    let y = rows+(if phone || adding { 8.0 } else { 40.0 })
     let error = node(db,"ask.error")
     let key = node(db,"ask.provider")
     let missing = value(db,"ask.missing") == 1.0
@@ -318,8 +328,7 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     native.set(field,if phone { c"setPlaceholder:" } else { c"setPlaceholderString:" },native.string(prompt))
     native.set(field,c"setEnabled:",native.num(if busy { 0 } else { 1 }))
     style(field,"Inter-Regular",16.0,p.ink)
-    native.fill(field,p.surface,10.0)
-    place(field,16.0,y,w-64.0,44.0)
+    native.identify(field,"ask-field",prompt)
     for i in 0u64..8 {
         let b = node(db,"ask.b$i")
         tint(b,p,i == 2 || i == 3)
@@ -338,14 +347,7 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     place(heading,16.0,y,w-80.0,44.0)
     place(node(db,"ask.b4"),width-80.0,y,64.0,44.0)
     place(node(db,"ask.b5"),16.0,y+48.0,w,44.0)
-    place(node(db,"ask.b1"),width-78.0,y,62.0,44.0)
-    place(node(db,"ask.b3"),16.0,y+50.0,44.0,44.0)
-    place(node(db,"ask.b0"),width-156.0,y+50.0,64.0,44.0)
-    for key in ["ask.b6","ask.b7"] { place(node(db,key),66.0,y+50.0,width-224.0,44.0) }
-    let send = node(db,"ask.b2")
-    caption(send,if busy { "Stop" } else { "Send" },if blank && !busy { p.muted } else { p.ink })
-    native.set(send,c"setEnabled:",native.num(if busy || !blank { 1 } else { 0 }))
-    place(send,width-88.0,y+50.0,72.0,44.0)
+    ask_toolbar(db,p,width,y,busy,blank,adding,toggle)
 }
 
 pub fn citation_place(item: native.Obj) -> str needs { native.Apple } {
