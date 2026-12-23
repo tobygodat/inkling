@@ -660,3 +660,55 @@ the last two phone-specific changes. There was no server, host service,
 sync protocol or on-disk schema change. The app and extension must have
 matching App Group entitlements when provisioned. A link detected in
 text without a scheme uses HTTPS. Explicit HTTP remains HTTP.
+
+## Import settings, list spacing and settings controls after 89e4ced
+
+### Import checkpoints
+
+The fixture test for an interrupted Readwise import now changes the Share
+default and the connection’s destination, automatic updates and progress
+sharing while an older catalog is held by the worker. It failed first at
+the next reload (54/55 passed). A second check for a repaired document
+after the next checkpoint failed with 55/56 passing. Both checks now pass
+in 56/56 release app tests. The UI and worker merge under the index lock.
+A running request keeps its original cursor. New items after a checkpoint
+use the latest destination. A busy connect or disconnect shows the
+corresponding inline error. No source schema, sync or host contract changed.
+
+### Mac
+
+[51285184561](https://github.com/tobygodat/apple-cloud/actions/runs/51285184561)
+at 13e5ac5 passed 323/323 workspace tests and the paired Mac harness.
+[51287215064](https://github.com/tobygodat/apple-cloud/actions/runs/51287215064)
+at 4c6d4e4 passed 324/324 including the new row spacing test. The harness
+also checks both Face baselines against the menu using each font’s cap
+height and hit-tests all seven settings tabs. I inspected the 59 captures
+in each run, including 23 Swift and Blood pairs. Source sheets and phone
+wrapping landed after this Mac run.
+
+Counts below compare the ffb0024 baseline with 4c6d4e4. Each list count
+covers the same 578 × 800 sidebar and list area, excluding reader pixels.
+The other counts use whole windows.
+
+| View | Light, old → new | Dark, old → new |
+| --- | ---: | ---: |
+| Inbox | 33,236 → 33,236 | 38,412 → 38,412 |
+| Feeds in Inbox | 32,838 → 32,838 | 38,013 → 38,013 |
+| Library | 32,604 → 32,604 | 50,532 → 50,532 |
+| Comfortable Inbox | 45,664 → 45,664 | — |
+| [Reading](images/lists/mac-settings-4c6d4e4.png) | 24,311 → 22,709 | 35,243 → 30,518 |
+| Profile | 24,308 → 23,528 | 24,578 → 23,790 |
+| Account | 29,280 → 28,500 | 29,858 → 29,070 |
+| Archive | 19,585 → 19,019 | 19,370 → 18,804 |
+| Feeds | 36,796 → 36,016 | 37,436 → 36,648 |
+| Highlights | 32,863 → 32,863 | 33,056 → 33,056 |
+| Sign in | 22,769 → 21,989 | 23,043 → 22,255 |
+| Save Link | 9,412 → 9,412 | 25,381 → 25,381 |
+
+The traffic lights, stepper symbols, label centers and Face value now
+line up in Reading. Archive no longer ends in an extra rule. The cached
+AppKit views still show heavier text than Swift’s window captures, even
+with the same regular Inter face and 15 pt size. Remaining differences
+include segment shadows and edges, search focus and the sidebar selection.
+The capture paths differ, so the cause of the remaining weight difference
+is unconfirmed. No pair is pixel-identical.
