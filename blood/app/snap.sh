@@ -15,6 +15,7 @@ collect() {
 }
 trap 'collect "${platform:-mac}"' EXIT
 platform=${1:-mac}
+blood pkg fetch
 export INKLING_DATA_DIR="$temp" INKLING_FAKE_AI=1 INKLING_SNAPSHOTS=YES INKLING_BUNDLE_ID=com.tobygodat.inkling.bloodproof
 if ! command -v timeout >/dev/null; then
   timeout() { perl -e 'alarm shift; exec @ARGV or die $!' "$@"; }

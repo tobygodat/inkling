@@ -20,6 +20,7 @@ timeout 360 xcodebuild build-for-testing -project apple/Inkling.xcodeproj -schem
   INKLING_BUNDLE_ID=com.tobygodat.inkling.bloodproof CODE_SIGNING_ALLOWED=NO -quiet
 export INKLING_SWIFT_APP="$PWD/target/apple/Build/Products/Debug-iphonesimulator/Inkling.app"
 cd blood
+blood pkg fetch
 app/snap.sh mac || status=$?
 app/snap.sh iphone ShellPictures \
   PhoneSnapshots/testSlideAlongAndNarrowTheInbox \
