@@ -22,6 +22,9 @@ pub fn writer_palette(db: native.Obj) -> native.Palette needs { native.Apple } {
 }
 
 pub fn paragraph(db: native.Obj, block: markup.LiveBlockKind, p: native.Palette) -> native.Obj needs { native.Apple } {
+    // The most common paragraph is also the insertion style. It is read
+    // only and scoped to this editor's appearance, including its chosen face.
+    if block is .Body && node(db,"writer.proseAttrs") != native.nil() { return node(db,"writer.proseAttrs") }
     let attrs = native.make(c"NSMutableDictionary")
     let para = native.make(c"NSMutableParagraphStyle")
     let s = value(db,"writer.size")
@@ -80,6 +83,7 @@ pub fn paragraph(db: native.Obj, block: markup.LiveBlockKind, p: native.Palette)
     native.put(attrs,"NSColor",native.color(color))
     let offset = (h-native.Apple.d(font,native.Apple.sel(c"ascender"))+native.Apple.d(font,native.Apple.sel(c"descender")))/4.0
     native.put(attrs,"NSBaselineOffset",native.number(std.f64.max(0.0,offset)))
+    if block is .Body { native.put(db,"writer.proseAttrs",attrs) }
     attrs
 }
 
@@ -210,6 +214,7 @@ pub fn restyle(db: native.Obj, body: str) needs { native.Apple } {
     let storage = native.get(editor,c"textStorage")
     let index = markup.Utf16Index.build(body)
     if index.utf16_length() != native.get(storage,c"length").bits() { return }
+    forget(db,"writer.proseAttrs")
     save(db,"writer.length",index.utf16_length().to_f64())
     save(db,"writer.full",0.0)
     forget(db,"writer.edited")
@@ -253,8 +258,20 @@ priv fn style_span(db: native.Obj, storage: native.Obj, span: native.Range, sel:
             let run = native.Range { location: 0,length: 0 }
             let attrs = native.Apple.effective(plan,native.Apple.sel(c"attributesAtIndex:effectiveRange:"),offset,mut run)
             if run.length == 0 || run.length > span.length-offset { break }
-            native.Apple.attributes(storage,native.Apple.sel(c"setAttributes:range:"),attrs,native.Range { location: span.location+offset,length: run.length })
-            offset += run.length
+            // TextKit may add a temporary attribute just at the insertion.
+            // Preserve layout for every surrounding run that already matches.
+            let end = offset+run.length
+            while offset < end {
+                let prior = native.Range { location: 0,length: 0 }
+                let current = native.Apple.effective(actual,native.Apple.sel(c"attributesAtIndex:effectiveRange:"),offset,mut prior)
+                let stop = std.num.min(end,prior.location+prior.length)
+                if stop <= offset { break }
+                if native.send(attrs,c"isEqualToDictionary:",current).bits() == 0 {
+                    native.Apple.attributes(storage,native.Apple.sel(c"setAttributes:range:"),attrs,native.Range { location: span.location+offset,length: stop-offset })
+                }
+                offset = stop
+            }
+            offset = end
         }
         let _ = native.get(storage,c"endEditing")
     }
@@ -270,6 +287,11 @@ pub fn style_changes(db: native.Obj) needs { native.Apple } {
     let reveal = value(db,"writer.focus") == 1.0
     let old = node(db,"writer.revealed")
     let edited = node(db,"writer.edited")
+    // AppKit delivers both a selection and a text callback for one edit.
+    if edited == native.nil() && value(db,"writer.full") == 0.0 {
+        if !reveal && old == native.nil() { return }
+        if reveal && old != native.nil() && span_of(old) == sel { return }
+    }
     let current = line_span(string,sel)
     let spans: Vec<native.Range> = []
     if edited != native.nil() { spans.push(line_span(string,span_of(edited))) }
