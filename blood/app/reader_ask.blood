@@ -68,3 +68,66 @@ pub fn reader_citation(book:books.book.Book,doc:markup.RenderedDoc,idx:markup.Ut
     }
     reader_mark(doc,idx,books.highlights.Highlight { chapter,start:c.start,end:c.end,words,made:0 },moved)
 }
+
+test "Ask accepts a selection that includes an article title or section heading" {
+    let article = books.book.Book {
+        id: books.book.BookId.new("art"),
+        title: "On Idlers",
+        author: .Some("R. L. Stevenson"),
+        format: .Article,
+        chapters: [books.book.Chapter { text: "# On Idlers\n\n## First Part\n\nBody prose lives below the heading." }],
+    }
+    let doc = markup.render_book(reader_book(article), .Some("R. L. Stevenson  ·  2 min"), .IOS, { _ => false })
+    let idx = markup.Utf16Index.build(doc.text)
+    // Select the article H1 heading itself (lies before doc.prose[0]).
+    let title_pos = idx.to_utf16(doc.text, doc.text.find("On Idlers")?)
+    let title_sel = markup.Utf16Range.new(title_pos, markup.utf16_len("On Idlers"))
+    let .Some(explain_title) = reading_request(article, doc, 0, 0, .Some(title_sel), 513, "Explain") else {
+        assert false; return
+    }
+    assert explain_title.citations.len() == 1 && explain_title.citations[0].words == "On Idlers"
+    // Select across an H2 heading and the opening body words.
+    let h2_pos = idx.to_utf16(doc.text, doc.text.find("First Part")?)
+    let body_end = idx.to_utf16(doc.text, doc.text.find("Body prose")? + "Body prose".len())
+    let across = markup.Utf16Range.new(h2_pos, body_end - h2_pos)
+    let .Some(explain_heading) = reading_request(article, doc, 0, 0, .Some(across), 513, "Explain") else {
+        assert false; return
+    }
+    assert explain_heading.citations.len() == 1
+    assert explain_heading.citations[0].words.contains("First Part")
+    assert explain_heading.citations[0].words.contains("Body prose")
+}
+
+test "reader_citation recovers moved words instead of trusting stale offsets" {
+    let raw = "Opening preamble. Later comes the **quoted** target."
+    let book = books.book.Book {
+        id: books.book.BookId.new("b1"),
+        title: "Book",
+        format: .Epub,
+        chapters: [books.book.Chapter { text: raw.clone() }],
+    }
+    let doc = markup.render_book(reader_book(book), .None, .IOS, { _ => false })
+    let idx = markup.Utf16Index.build(doc.text)
+    // Case 1: exact Markdown bytes still match -> keep formatted span.
+    let md_start = raw.find("**quoted**")?
+    let md_cite = core.conversation.Citation {
+        n: 1, item: "b1", title: "Book", place: "", chapter: 0,
+        start: md_start, end: md_start + "**quoted**".len(), words: "**quoted**",
+    }
+    let expected_quoted = idx.to_utf16(doc.text, doc.text.find("quoted")?)
+    assert reader_citation(book, doc, idx, md_cite, .None) == .Some(markup.Utf16Range.new(expected_quoted, 6))
+    // Case 2: offsets point at "Opening" (0..7), while words are "target" later in the chapter.
+    // Must NOT trust the stale offsets 0..7; must locate "target".
+    let stale_cite = core.conversation.Citation {
+        n: 2, item: "b1", title: "Book", place: "", chapter: 0,
+        start: 0, end: 7, words: "target",
+    }
+    let expected_target = idx.to_utf16(doc.text, doc.text.find("target")?)
+    assert reader_citation(book, doc, idx, stale_cite, .None) == .Some(markup.Utf16Range.new(expected_target, 6))
+    // Case 3: moved chapter whose words no longer exist returns None.
+    let gone_cite = core.conversation.Citation {
+        n: 3, item: "b1", title: "Book", place: "", chapter: 1,
+        start: 0, end: 7, words: "vanished",
+    }
+    assert reader_citation(book, doc, idx, gone_cite, .Some(books.book.Position { chapter: 0, fraction: 0.0f32 })) is .None
+}

@@ -29,7 +29,16 @@ pub fn reader_install(root:native.Obj,job:native.Obj) needs { native.Apple,Libra
     }
     native.put(db,"reader.model",job)
     save(job,"reader.goal",at.to_f64())
+    if !native.phone() {
+        let clip=native.get(node(db,"paper"),c"contentView")
+        let r=bounds(clip)
+        if r.w>0.0 { native.Apple.size(view,native.Apple.sel(c"setFrameSize:"),native.Size { w:r.w,h:r.h }) }
+    }
     native.set(storage,c"setAttributedString:",formatted)
+    if native.phone() {
+        let _=native.get(view,c"setNeedsLayout")
+        let _=native.get(view,c"layoutIfNeeded")
+    }
     if node(job,"ask.passage")!=native.nil() && node(job,"ask.passage")==node(item,"ask.passage") {
         reader_drop(item,"ask.passage")
         reader_drop(job,"ask.passage")
@@ -49,9 +58,17 @@ pub fn reader_location(lm:native.Obj,at:u64) -> native.Obj needs { native.Apple 
 pub fn reader_top(lm:native.Obj,at:u64,within:f64) -> f64 needs { native.Apple } {
     let loc=reader_location(lm,at)
     if loc==native.nil() { return 0.0 }
+    let end_loc=native.get(native.get(lm,c"documentRange"),c"endLocation")
+    if native.send(loc,c"compare:",end_loc).bits()==0 {
+        let ub=native.Apple.bounds(lm,native.Apple.sel(c"usageBoundsForTextContainer"))
+        return ub.y+ub.h
+    }
     let frag=native.send(lm,c"textLayoutFragmentForLocation:",loc)
     let line=native.msg_two(frag,native.Apple.sel(c"textLineFragmentForTextLocation:isUpstreamAffinity:"),loc,native.nil())
-    if line==native.nil() { return native.Apple.bounds(lm,native.Apple.sel(c"usageBoundsForTextContainer")).h }
+    if line==native.nil() {
+        let ub=native.Apple.bounds(lm,native.Apple.sel(c"usageBoundsForTextContainer"))
+        return ub.y+ub.h
+    }
     let b=native.Apple.bounds(line,native.Apple.sel(c"typographicBounds"))
     native.Apple.bounds(frag,native.Apple.sel(c"layoutFragmentFrame")).y+b.y+within*b.h
 }
@@ -100,6 +117,10 @@ pub fn reader_cancel_layout(db:native.Obj) needs { native.Apple } {
     reader_drop(node(db,"reader.model"),"reader.goal")
     alpha(node(db,"reader"),1.0)
 }
+pub fn reader_cancel_save(db:native.Obj) needs { native.Apple } {
+    let _=native.get(node(db,"reader.saveTimer"),c"invalidate")
+    reader_drop(db,"reader.saveTimer")
+}
 pub fn reader_ensure_layout(lm:native.Obj,start:u64,end:u64) needs { native.Apple } {
         let a=reader_location(lm,start)
         let b=reader_location(lm,end)
@@ -116,11 +137,18 @@ pub fn reader_slice(root:native.Obj) needs { native.Apple,Library } {
     let view=node(db,"reader")
     let lm=native.get(view,c"textLayoutManager")
     let phone=native.phone()
+    if !phone {
+        let clip=native.get(node(db,"paper"),c"contentView")
+        let cw=bounds(clip).w
+        if cw>0.0 && std.f64.abs(bounds(view).w-cw)>0.5 {
+            native.Apple.size(view,native.Apple.sel(c"setFrameSize:"),native.Size { w:cw,h:std.f64.max(bounds(clip).h,bounds(view).h) })
+        }
+    }
     let at=value(m,"reader.goal").to_u64()
     let len=native.get(node(m,"reader.text"),c"length").bits()
     // At the top AppKit still needs enough layout to establish a
     // scrollable document before the first live scroll notification.
-    let end=if !phone { std.num.min(len,at+4000) } else if at==0 { 0u64 } else { std.num.min(len,at+6000) }
+    let end=if !phone { std.num.min(len,at+6000) } else if at==0 { 0u64 } else { std.num.min(len,at+6000) }
     let laid=value(m,"reader.laid").to_u64()
     let clock=native.get(native.Apple.cls(c"NSProcessInfo"),c"processInfo")
     let deadline=native.Apple.d(clock,native.Apple.sel(c"systemUptime"))+0.004
@@ -131,12 +159,18 @@ pub fn reader_slice(root:native.Obj) needs { native.Apple,Library } {
         save(m,"reader.laid",laid.to_f64())
         if phone && laid<end && native.Apple.d(clock,native.Apple.sel(c"systemUptime"))>=deadline { return }
     }
+    if phone {
+        let _=native.get(view,c"setNeedsLayout")
+        let _=native.get(view,c"layoutIfNeeded")
+    }
     let y=if at==0 && value(m,"reader.into")==0.0 { 0.0 } else { reader_top(lm,at,value(m,"reader.into")) }
-    let used=native.Apple.bounds(lm,native.Apple.sel(c"usageBoundsForTextContainer")).h
+    let ub=native.Apple.bounds(lm,native.Apple.sel(c"usageBoundsForTextContainer"))
+    let used=ub.y+ub.h
     let finished=false
     if phone {
-        let _=native.get(view,c"layoutIfNeeded")
-        let height=std.f64.max(native.Apple.dimensions(view,native.Apple.sel(c"contentSize")).h,used+100.0)
+        let inset=native.Apple.bounds(view,native.Apple.sel(c"textContainerInset"))
+        let exact=used+inset.x+inset.w
+        let height=if laid>=len { exact } else { std.f64.max(native.Apple.dimensions(view,native.Apple.sel(c"contentSize")).h,exact) }
         let (offset,last)=reader_landing(y,height,bounds(view).h)
         y=offset
         finished=last
@@ -144,7 +178,9 @@ pub fn reader_slice(root:native.Obj) needs { native.Apple,Library } {
     } else {
         let paper=node(db,"paper")
         let clip=native.get(paper,c"contentView")
-        let height=std.f64.max(used+80.0,std.f64.max(bounds(clip).h,bounds(view).h))
+        let inset=native.Apple.dimensions(view,native.Apple.sel(c"textContainerInset"))
+        let exact=used+inset.h*2.0
+        let height=if laid>=len { std.f64.max(exact,bounds(clip).h) } else { std.f64.max(exact,std.f64.max(bounds(clip).h,bounds(view).h)) }
         native.Apple.size(view,native.Apple.sel(c"setFrameSize:"),native.Size { w:bounds(clip).w,h:height })
         let (offset,last)=reader_landing(y,height,bounds(clip).h)
         y=offset
@@ -153,15 +189,19 @@ pub fn reader_slice(root:native.Obj) needs { native.Apple,Library } {
         native.set(paper,c"reflectScrolledClipView:",clip)
     }
     reader_cancel_layout(db)
-    save(db,"scrollY",y)
+    let landed_y=bounds(if phone { view } else { native.get(node(db,"paper"),c"contentView") }).y
+    save(db,"scrollY",landed_y)
+    save(m,"reader.end",if finished { 1.0 } else { 0.0 })
     save(m,"reader.anchor",at.to_f64())
     save(m,"reader.within",value(m,"reader.into"))
     if value(m,"reader.jump")==1.0 {
-        save(m,"reader.end",if finished { 1.0 } else { 0.0 })
         reader_report(db,at,finished)
         native.animate(native.get(view,c"layer"),"opacity",0.0,1.0,0.16,true)
         remember(db)
-    } else { reader_status(db) }
+    } else {
+        // Opening a book is not reading it: a saved place here would overrule a newer one from sync.
+        reader_status(db)
+    }
     if value(db,"layout")==0.0 { travel(root); reader_track(root) }
 }
 
@@ -220,13 +260,22 @@ pub fn reader_scrolled(root:native.Obj) needs { native.Apple,Library } {
     let m=node(db,"reader.model")
     if value(db,"layout")!=0.0 || value(db,"page")!=1.0 || value(db,"tab")==2.0 || m==native.nil() || node(m,"reader.goal")!=native.nil() { return }
     let v=node(db,"reader")
+    let lm=native.get(v,c"textLayoutManager")
     let phone=native.phone()
     let clip=if phone { v } else { native.get(node(db,"paper"),c"contentView") }
     let y=bounds(clip).y
-    let length=if phone { native.Apple.dimensions(v,native.Apple.sel(c"contentSize")).h } else { bounds(v).h }
+    if std.f64.abs(y-value(db,"scrollY"))<0.25 { return }
+    let length=if phone {
+        let len=native.get(node(m,"reader.text"),c"length").bits()
+        if value(m,"reader.laid").to_u64()>=len {
+            let ub=native.Apple.bounds(lm,native.Apple.sel(c"usageBoundsForTextContainer"))
+            let inset=native.Apple.bounds(v,native.Apple.sel(c"textContainerInset"))
+            ub.y+ub.h+inset.x+inset.w
+        } else { native.Apple.dimensions(v,native.Apple.sel(c"contentSize")).h }
+    } else { bounds(v).h }
     save(db,"scrollY",y)
     let changed=false
-    let anchor=reader_anchor(native.get(v,c"textLayoutManager"),y)
+    let anchor=reader_anchor(lm,y)
     if anchor is .Some((at,within)) {
         let end=y>0.0 && y+bounds(clip).h>=length-2.0
         if value(m,"reader.anchor")!=at.to_f64() || end!=(value(m,"reader.end")==1.0) {
@@ -238,6 +287,11 @@ pub fn reader_scrolled(root:native.Obj) needs { native.Apple,Library } {
             reader_report(db,at,end)
         }
         save(m,"reader.within",within)
+    }
+    if changed {
+        reader_cancel_save(db)
+        let timer=native.Apple.timer(native.Apple.cls(c"NSTimer"),native.Apple.sel(c"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:"),0.6,root,native.Apple.sel(c"remember:"),native.nil(),false)
+        native.put(db,"reader.saveTimer",timer)
     }
     if phone {
         if changed && value(db,"progressEnabled")!=0.0 {

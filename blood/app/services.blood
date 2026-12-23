@@ -12,9 +12,12 @@ pub fn mode() -> str needs { native.Apple } {
 /// with workers. Only immutable copies may leave the main thread.
 pub service Library {
     fn reader_methods(cls:native.Obj) -> bool;
+    fn reader_sheet_methods(cls:native.Obj) -> bool;
     fn reader_option(title:str,context:native.Obj) -> native.Obj;
     fn reader_edit(db:native.Obj,r:native.Range) -> bool;
     fn reader_change(db:native.Obj,tag:u64) -> bool;
+    fn reader_notebook(db:native.Obj,book_id:str);
+    fn reader_saved_highlight(dir:str,id:str,words:str,occurrence:u64) -> Option<books.highlights.Highlight>;
     fn typeset(job:native.Obj, sync:bool);
     fn writer(db: native.Obj, operation: WriterIO) -> bool;
     fn name(db: native.Obj, tab: u64, row: u64) -> str;
@@ -34,10 +37,19 @@ pub service Settings {
     fn load(db: native.Obj, dir: str);
     fn save_look(db: native.Obj, paper: bool) -> bool;
 }
-pub layer Shelf: Library needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, host.Secrets, Documents, host.Hash, pdftext.CG, ReaderEvents, ReaderMacEvents } {
+pub layer Shelf: Library needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, host.Secrets, Documents, host.Hash, pdftext.CG, ReaderEvents, ReaderMenuEvents, ReaderMacEvents, SheetEvents } {
     fn reader_methods(cls:native.Obj) -> bool { reader_register(cls) && (native.phone() || reader_mac_register(cls)) }
+    fn reader_sheet_methods(cls:native.Obj) -> bool { reader_sheet_register(cls) }
     fn reader_option(title:str,context:native.Obj) -> native.Obj { reader_ui_action(title,context) }
     fn reader_edit(db:native.Obj,r:native.Range) -> bool { reader_edit_mark(db,r) }
+    fn reader_notebook(db:native.Obj,book_id:str) { reader_prepare_notebook(db,book_id) }
+    fn reader_saved_highlight(dir:str,id:str,words:str,occurrence:u64) -> Option<books.highlights.Highlight> {
+        let lib=open_library(dir) ?? return .None
+        let all=lib.highlights(books.book.BookId.new(id))
+        if occurrence<all.len() && all[occurrence].words==words { return .Some(all[occurrence].clone()) }
+        for h in all.view_of() { if h.words==words { return .Some(h.clone()) } }
+        .None
+    }
     fn reader_change(db:native.Obj,tag:u64) -> bool {
         if tag<210 || tag>214 { return reader_update(db,tag) }
         // These rewrite the library index, which sync and imports also write.
@@ -74,26 +86,22 @@ pub layer Shelf: Library needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sy
         }
     }
     fn remember(db: native.Obj) fails { std.sys.IoError } {
+        reader_cancel_save(db)
         let item = node(db,"loaded")
         let dir = directory(db)
         if item == native.nil() || item!=node(db,"reader.item") || dir.is_empty() || value(db,"tab") == 2.0 || value(db,"movedReader") == 0.0 { return }
         lock_index()
         defer unlock_index()
-        let lib = open_library("$dir/library")?
         let id = books.book.BookId.new(native.text(node(item,"id")))
-        // A new parse can split chapters while this reader is open. Keep
-        // the migrated position until the newer document has been rendered.
-        let .Some(current)=lib.entry(id) else { return }
-        if current.chapters!=value(node(db,"reader.model"),"reader.count").to_u64() {
-            save(db,"movedReader",0.0)
-            return
-        }
+        let rendered = value(node(db,"reader.model"),"reader.count").to_u64()
         let position = books.book.Position { chapter: value(item,"chapter").to_u64(),fraction: value(item,"fraction").to_f32() }
-        lib.set_position(id,position)?
-        if lib.entry(id) is .Some(e) { save(item,"progress",e.progress().to_f64()) }
+        let saved = remember_position(dir,id,rendered,position)?
         save(db,"movedReader",0.0)
-        sync_soon(db)
-        save(db,"dirty",1.0)
+        if saved is .Some(progress) {
+            save(item,"progress",progress)
+            sync_soon(db)
+            save(db,"dirty",1.0)
+        }
     }
     fn reload(db: native.Obj) fails { std.sys.IoError } { catalog(db)? }
     fn name(db: native.Obj, tab: u64, row: u64) -> str { native.text(node(entry(db,tab,row),"title")) }
@@ -158,7 +166,7 @@ pub layer LocalSettings: Settings needs { native.Apple, std.sys.Fs } {
     fn load(db: native.Obj, dir: str) { load_settings(db, dir) }
     fn save_look(db: native.Obj, paper: bool) -> bool { persist(db, paper) }
 }
-pub bundle Services = { std.sys.Host, native.Security, native.CommonHash, ReaderEvents, ReaderMacEvents, pdftext.CG, Shelf, Drafts, native.Session, native.URLSession, native.SystemItems, native.Keychain, LocalSettings }
+pub bundle Services = { std.sys.Host, native.Security, native.CommonHash, ReaderEvents, ReaderMenuEvents, ReaderMacEvents, SheetEvents, pdftext.CG, Shelf, Drafts, native.Session, native.URLSession, native.SystemItems, native.Keychain, LocalSettings }
 
 pub fn enabled(key: str) -> bool needs { native.Apple } {
     let setting = native.lookup(native.preferences(), key)
@@ -170,6 +178,61 @@ pub fn issue(db: native.Obj, message: str) needs { native.Apple } {
 }
 pub fn remember(db: native.Obj) needs { Library, native.Apple } {
     Library.remember(db) ?? issue(db,"Couldn’t save your place.")
+}
+
+/// Persist a reader position only while the on-disk chapter count matches the
+/// rendered model; a background re-parse that changed chapters keeps its migrated place.
+pub fn remember_position(dir: str, id: books.book.BookId, rendered_chapters: u64, position: books.book.Position)
+    -> Option<f64> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if rendered_chapters == 0 { return .None }
+    let lib = open_library("$dir/library")?
+    let .Some(current) = lib.entry(id) else { return .None }
+    if current.chapters != rendered_chapters { return .None }
+    lib.set_position(id,position)?
+    if lib.entry(id) is .Some(e) { .Some(e.progress().to_f64()) } else { .None }
+}
+
+test "Shelf.remember refuses to overwrite a migrated position after chapters change" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("data/library")?
+        let lib = open_library("data/library")?
+        let id = books.book.BookId.new("walden-reparse")
+        let two = books.library.Prepared {
+            id: id.clone(),
+            title: "Walden",
+            author: .Some("Thoreau"),
+            format: .Epub,
+            chapters: 2,
+            words: 1000,
+        }
+        let _ = lib.add(two)?
+        // Matching chapter count writes the new position and returns progress.
+        let .Some(p1) = remember_position("data",id,2,books.book.Position { chapter: 1, fraction: 0.25f32 })? else { assert false; return }
+        assert std.f64.abs(p1 - 0.625) < 0.001
+
+        // Re-parse the book with four chapters and migrate its place to chapter 2, 50%.
+        let four = books.library.Prepared {
+            id: id.clone(),
+            title: "Walden",
+            author: .Some("Thoreau"),
+            format: .Epub,
+            chapters: 4,
+            moved: .Some([
+                books.book.Moved { chapter: 0, from: 0.0f32, to: 1.0f32 },
+                books.book.Moved { chapter: 2, from: 0.0f32, to: 1.0f32 },
+            ]),
+            words: 1000,
+        }
+        let _ = lib.add(four)?
+        lib.set_position(id,books.book.Position { chapter: 2, fraction: 0.5f32 })?
+
+        // An open reader still rendering the old 2-chapter layout must not overwrite it.
+        assert remember_position("data",id,2,books.book.Position { chapter: 0, fraction: 0.1f32 })? is .None
+        assert remember_position("data",id,0,books.book.Position { chapter: 0, fraction: 0.1f32 })? is .None
+        let reopened = open_library("data/library")?
+        let .Some(kept) = reopened.entry(id) else { assert false; return }
+        assert kept.chapters == 4 && kept.position.chapter == 2 && std.f64.abs(kept.position.fraction.to_f64() - 0.5) < 0.001
+    }
 }
 pub fn reload(db: native.Obj) needs { Library, native.Apple } {
     let current = value(db,"tab").to_u64()

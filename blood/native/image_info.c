@@ -25,7 +25,6 @@ typedef void *InkContext __attribute__((NSObject));
 void *ink_context_block(void (*call)(void *), InkContext context) {
     return Block_copy(^(void *sender){ call(context); });
 }
-/* UISheetPresentationControllerDetent takes a CGFloat-returning block. */
-void *ink_height_block(double height) {
-    return Block_copy(^double(void *context){ return height; });
+void *ink_detent_block(double height) {
+    return Block_copy(^double(void *context){ (void)context; return height; });
 }

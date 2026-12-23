@@ -45,6 +45,10 @@ pub fn header(root: native.Obj, mount: bool, l: Layout, p: native.Palette, secti
             native.put(db,"settings.draftButtons",list_actions(root,2))
             native.put(db,"backItem",bar_button(root,"BackButton","Back","chevron.backward",20))
             native.put(db,"lookItem",bar_button(root,"appearance","Appearance","textformat.size",21))
+            native.put(db,"reader.barContents",reader_bar_item(root,"contents","Contents","list.bullet",200))
+            native.put(db,"reader.barLook",reader_bar_item(root,"appearance","Appearance","textformat.size",21))
+            native.put(db,"reader.barSpace",native.Apple.scalar(native.Apple.cls(c"UIBarButtonItem"),native.Apple.sel(c"fixedSpaceItemOfWidth:"),0.0))
+            let _ = reader_place_mount(root)
         } else {
             native.observe(root,c"searchChanged:","NSControlTextDidChangeNotification",field)
             let _ = button(root, panel, "add", "+", 40)
@@ -74,15 +78,9 @@ pub fn header(root: native.Obj, mount: bool, l: Layout, p: native.Palette, secti
     if phone {
         let nav = native.get(native.get(root,c"nextResponder"),c"navigationController")
         let bar = native.get(nav,c"navigationBar")
-        if bar != native.nil() {
-            let attributes = native.make(c"NSMutableDictionary")
-            native.put(attributes,"NSFont",measured_font("SourceSerif4-Semibold",std.f64.min(24.0,l.size)))
-            native.put(attributes,"NSColor",native.color(p.ink))
-            native.set(bar,c"setTitleTextAttributes:",attributes)
-            native.set(bar,c"setTintColor:",native.color(p.ink))
-        }
         if native.text(node(db,"section")) != section { native.put(db,"section",native.string(section)) }
         nav_items(db,value(db,"target") == 1.0)
+        reader_header_sync(root)
         // A navigation item title makes UIKit synthesize a second static
         // heading even with a custom titleView. Name the bar itself instead.
         if bar != native.nil() && route(root).is_empty() {
@@ -189,12 +187,280 @@ pub fn header(root: native.Obj, mount: bool, l: Layout, p: native.Palette, secti
 pub fn bar_button(root: native.Obj, id: str, name: str, symbol: str, tag: u64) -> native.Obj needs { native.Apple } {
     let icon = native.send(native.Apple.cls(c"UIImage"), c"systemImageNamed:", native.string(symbol))
     let v = native.Apple.auto(native.msg_four(native.get(native.Apple.cls(c"UIBarButtonItem"), c"alloc"), native.Apple.sel(c"initWithImage:style:target:action:"), icon, native.nil(), root, native.Apple.sel(c"act:")))
-    if tag != 20 && tag != 21 { native.set(v,c"setHidesSharedBackground:",native.num(1)) }
+    if tag != 20 && tag != 21 && tag != 200 { native.set(v,c"setHidesSharedBackground:",native.num(1)) }
     native.identify(v, id, name)
     native.set(v, c"setTag:", native.num(tag))
     v
 }
 
+pub fn reader_bar_item(root: native.Obj, id: str, name: str, symbol: str, tag: u64) -> native.Obj needs { native.Apple } {
+    let clear = native.get(native.Apple.cls(c"UIColor"), c"clearColor")
+    let box = native.view(.Box, native.frame(0.0, 0.0, 36.0, 36.0))
+    native.set(box, c"setBackgroundColor:", clear)
+    native.set(box, c"setClipsToBounds:", native.nil())
+    native.set(box, c"setTranslatesAutoresizingMaskIntoConstraints:", native.nil())
+    for axis in [c"widthAnchor", c"heightAnchor"] {
+        let c = native.Apple.scalar(native.get(box, axis), native.Apple.sel(c"constraintEqualToConstant:"), 36.0)
+        native.set(c, c"setActive:", native.num(1))
+    }
+    let b = native.view(.Button, native.frame(-4.0, -4.0, 44.0, 44.0))
+    native.set(b, c"setBackgroundColor:", clear)
+    native.set(b, c"setTranslatesAutoresizingMaskIntoConstraints:", native.nil())
+    for axis in [c"widthAnchor", c"heightAnchor"] {
+        let c = native.Apple.scalar(native.get(b, axis), native.Apple.sel(c"constraintEqualToConstant:"), 44.0)
+        native.set(c, c"setActive:", native.num(1))
+    }
+    let icon = native.send(native.Apple.cls(c"UIImage"), c"systemImageNamed:", native.string(symbol))
+    let _ = native.msg_two(b, native.Apple.sel(c"setImage:forState:"), icon, native.nil())
+    native.identify(b, id, name)
+    native.action(b, root, c"act:")
+    native.set(b, c"setTag:", native.num(tag))
+    native.add(box, b)
+    reader_pin(b, c"centerXAnchor", box, c"centerXAnchor", 0.0)
+    reader_pin(b, c"centerYAnchor", box, c"centerYAnchor", 0.0)
+    native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIBarButtonItem"), c"alloc"), c"initWithCustomView:", box))
+}
+
+pub fn reader_place_short(label: str) -> str {
+    let parts = label.split(" · ")
+    if parts.len() > 1 { parts[parts.len() - 1].clone() } else { label.clone() }
+}
+
+pub fn reader_place_fonts(size: f64) -> (f64, f64) {
+    if size <= 17.0 { return (15.0, 12.5) }
+    let scale = std.f64.min(size, 21.0) / 17.0
+    (std.f64.floor(15.0 * scale + 0.5), std.f64.floor(12.5 * scale * 2.0 + 0.5) / 2.0)
+}
+
+@derive(Copy)
+pub struct ChromeContext {
+    tone: u64,
+    paper_tone: u64,
+    chrome_dark: bool,
+    reading: bool,
+    match_paper: bool,
+}
+
+pub fn reader_chrome_style(ctx: ChromeContext) -> (u64, bool) {
+    let nav_override = if (ctx.reading || ctx.match_paper) && ctx.paper_tone > 0 { if ctx.chrome_dark { 2u64 } else { 1u64 } } else { ctx.tone }
+    (nav_override, ctx.chrome_dark)
+}
+
+pub fn reader_system_dark(root: native.Obj) -> bool needs { native.Apple } {
+    if !native.phone() { return native.system_dark(root) }
+    let screen = native.get(native.Apple.cls(c"UIScreen"), c"mainScreen")
+    native.get(native.get(screen, c"traitCollection"), c"userInterfaceStyle").bits() == 2
+}
+
+pub fn reader_chrome_palette(root: native.Obj) -> (native.Palette, native.Palette, bool) needs { native.Apple } {
+    let db = store(root)
+    let night = value(db, "tone") == 2.0 || (value(db, "tone") == 0.0 && reader_system_dark(root))
+    let p = if night { native.DARK } else { native.LIGHT }
+    let paper = if value(db, "paperTone") == 0.0 { p.clone() } else if value(db, "paperTone") == 1.0 { native.LIGHT } else { native.DARK }
+    if value(db, "paperTone") == 3.0 {
+        let background = value(db, "paperBackground").to_u64()
+        paper.ground = background
+        if !native.dark(paper) { paper = native.LIGHT }
+        paper.ground = background
+        paper.surface = value(db, "paperForeground").to_u64()
+        paper.ink = value(db, "paperText").to_u64()
+    }
+    if value(db, "tab") != 2.0 { paper = reader_palette(db, paper) }
+    if native.phone() && value(db, "reader.match") == 1.0 { p = reader_palette(db, p) }
+    let reading = native.phone() && value(db, "tab") != 2.0 && value(db, "pin") == 0.0
+        && (value(db, "page") > 0.0 || value(db, "target") == 1.0 || value(db, "reader.opening") == 1.0)
+    (p.clone(), if reading { paper } else { p }, reading)
+}
+
+priv fn reader_pin(view: native.Obj, anchor_a: std.ffi.CStr, target: native.Obj, anchor_b: std.ffi.CStr, constant: f64) needs { native.Apple } {
+    let c = native.send(native.get(view, anchor_a), c"constraintEqualToAnchor:", native.get(target, anchor_b))
+    if constant != 0.0 { let _ = native.Apple.scalar(c, native.Apple.sel(c"setConstant:"), constant) }
+    native.set(c, c"setActive:", native.num(1))
+}
+
+pub fn reader_place_mount(root: native.Obj) -> native.Obj needs { native.Apple } {
+    let db = store(root)
+    let existing = node(db, "reader.place")
+    if existing != native.nil() { return existing }
+    let v = native.view(.Button, native.frame(0.0, 0.0, 600.0, 44.0))
+    let clear = native.get(native.Apple.cls(c"UIColor"), c"clearColor")
+    native.set(v, c"setBackgroundColor:", clear)
+    native.set(v, c"setTranslatesAutoresizingMaskIntoConstraints:", native.nil())
+    let h_c = native.Apple.scalar(native.get(v, c"heightAnchor"), native.Apple.sel(c"constraintEqualToConstant:"), 44.0)
+    native.set(h_c, c"setActive:", native.num(1))
+    let min_w = native.Apple.scalar(native.get(v, c"widthAnchor"), native.Apple.sel(c"constraintGreaterThanOrEqualToConstant:"), 44.0)
+    native.set(min_w, c"setActive:", native.num(1))
+    let ideal_w = native.Apple.scalar(native.get(v, c"widthAnchor"), native.Apple.sel(c"constraintEqualToConstant:"), 600.0)
+    native.Apple.float_value(ideal_w, native.Apple.sel(c"setPriority:"), 999.0f32)
+    native.set(ideal_w, c"setActive:", native.num(1))
+    native.set(v, c"setContentHorizontalAlignment:", native.num(1))
+    native.action(v, root, c"act:")
+    native.set(v, c"setTag:", native.num(25))
+    native.identify(v, "place", "0%")
+    native.set(v, c"setAccessibilityHint:", native.string("Shows reading progress and highlights"))
+    let stack = native.view(.Stack, native.frame(0.0, 0.0, 600.0, 44.0))
+    native.set(stack, c"setAxis:", native.num(1))
+    native.set(stack, c"setAlignment:", native.num(1))
+    native.set(stack, c"setUserInteractionEnabled:", native.nil())
+    native.set(stack, c"setTranslatesAutoresizingMaskIntoConstraints:", native.nil())
+    native.add(v, stack)
+    reader_pin(stack, c"leadingAnchor", v, c"leadingAnchor", 0.0)
+    reader_pin(stack, c"trailingAnchor", v, c"trailingAnchor", 0.0)
+    reader_pin(stack, c"centerYAnchor", v, c"centerYAnchor", 0.0)
+    let title = native.view(.Text, native.frame(0.0, 0.0, 600.0, 20.0))
+    native.set(title, c"setNumberOfLines:", native.num(1))
+    native.set(title, c"setLineBreakMode:", native.num(4))
+    native.set(title, c"setTextAlignment:", native.nil())
+    native.set(title, c"setIsAccessibilityElement:", native.nil())
+    native.set(title, c"setUserInteractionEnabled:", native.nil())
+    native.arrange(stack, title)
+    let sub_row = native.view(.Stack, native.frame(0.0, 0.0, 600.0, 18.0))
+    native.set(sub_row, c"setAxis:", native.nil())
+    native.set(sub_row, c"setAlignment:", native.num(3))
+    let _ = native.Apple.scalar(sub_row, native.Apple.sel(c"setSpacing:"), 4.0)
+    native.set(sub_row, c"setUserInteractionEnabled:", native.nil())
+    native.arrange(stack, sub_row)
+    let sub = native.view(.Text, native.frame(0.0, 0.0, 600.0, 18.0))
+    native.set(sub, c"setNumberOfLines:", native.num(1))
+    native.set(sub, c"setLineBreakMode:", native.num(4))
+    native.set(sub, c"setTextAlignment:", native.nil())
+    native.set(sub, c"setIsAccessibilityElement:", native.nil())
+    native.set(sub, c"setUserInteractionEnabled:", native.nil())
+    native.arrange(sub_row, sub)
+    let mark = native.view(.Image, native.frame(0.0, 0.0, 14.0, 14.0))
+    native.set(mark, c"setContentMode:", native.num(1))
+    native.set(mark, c"setIsAccessibilityElement:", native.nil())
+    native.set(mark, c"setUserInteractionEnabled:", native.nil())
+    hidden(mark, true)
+    native.arrange(sub_row, mark)
+    native.put(db, "reader.place", v)
+    native.put(db, "reader.placeTitle", title)
+    native.put(db, "reader.placeSub", sub)
+    native.put(db, "reader.placeMark", mark)
+    v
+}
+
+pub fn reader_header_sync(root: native.Obj) needs { native.Apple } {
+    if !native.phone() { return }
+    let db = store(root)
+    let (_, chrome, reading) = reader_chrome_palette(root)
+    let nav = native.get(native.get(root, c"nextResponder"), c"navigationController")
+    let bar = native.get(nav, c"navigationBar")
+    let size = value(db, "size")
+    if size <= 0.0 { size = native.scaled_size(17.0) }
+    if bar != native.nil() {
+        let dark = native.dark(chrome)
+        let (nav_style, bar_dark) = reader_chrome_style(ChromeContext {
+            tone: value(db, "tone").to_u64(),
+            paper_tone: value(db, "reader.tone").to_u64(),
+            chrome_dark: dark,
+            reading,
+            match_paper: value(db, "reader.match") == 1.0,
+        })
+        // Keep the reader's place size. Inline settings titles follow
+        // InklingApp's 17 pt headline even on an identically colored page.
+        let title_size = std.f64.min(24.0,if reading { size * 18.0 / 17.0 } else { size })
+        let style_key = "${chrome.ink}|${chrome.ground}|$nav_style|$bar_dark|$title_size"
+        if native.text(node(db, "reader.barStyleKey")) != style_key {
+            native.put(db, "reader.barStyleKey", native.string(style_key))
+            native.set(nav, c"setOverrideUserInterfaceStyle:", native.num(nav_style))
+            native.set(bar, c"setOverrideUserInterfaceStyle:", native.num(if bar_dark { 2 } else { 1 }))
+            native.set(bar, c"setBarStyle:", native.num(if bar_dark { 1 } else { 0 }))
+            let ink = native.color(chrome.ink)
+            native.set(bar, c"setTintColor:", ink)
+            let attributes = native.make(c"NSMutableDictionary")
+            native.put(attributes, "NSFont", measured_font("SourceSerif4-Semibold", title_size))
+            native.put(attributes, "NSColor", ink)
+            native.set(bar, c"setTitleTextAttributes:", attributes)
+            let app_bar = native.make(c"UINavigationBarAppearance")
+            let _ = native.get(app_bar, c"configureWithTransparentBackground")
+            native.set(app_bar, c"setTitleTextAttributes:", attributes)
+            native.set(bar, c"setStandardAppearance:", app_bar)
+            native.set(bar, c"setScrollEdgeAppearance:", app_bar)
+            native.set(bar, c"setCompactAppearance:", app_bar)
+            native.set(bar, c"setCompactScrollEdgeAppearance:", app_bar)
+            for key in ["backItem", "reader.barContents", "reader.barLook"] {
+                let btn = node(db, key)
+                if btn != native.nil() {
+                    native.set(btn, c"setTintColor:", ink)
+                    let cv = native.get(btn, c"customView")
+                    if cv != native.nil() {
+                        native.set(cv, c"setTintColor:", ink)
+                        let inner = native.get(native.get(cv, c"subviews"), c"firstObject")
+                        if inner != native.nil() { native.set(inner, c"setTintColor:", ink) }
+                    }
+                }
+            }
+            let _ = native.get(nav, c"setNeedsStatusBarAppearanceUpdate")
+        }
+    }
+    if !reading { return }
+    let v = reader_place_mount(root)
+    let m = node(db, "reader.model")
+    let item = node(db, "reader.item")
+    if item == native.nil() { item = entry(db, value(db, "tab").to_u64(), value(db, "selection").to_u64()) }
+    if item == native.nil() { return }
+    let loaded = m != native.nil()
+    let article = if loaded { value(m, "reader.article") == 1.0 } else { value(item, "chapters") <= 1.0 && value(item, "minutes") > 0.0 }
+    let chapter = value(item, "chapter").to_u64()
+    let count = if loaded { value(m, "reader.count").to_u64() } else { std.num.max(1u64, value(item, "chapters").to_u64()) }
+    let progress = if loaded { value(db, "read") } else { value(item, "progress") }
+    let chapter_title = if loaded { native.text(node(m, "reader.title$chapter")) } else { "" }
+    let label = reader_place(article, chapter_title, value(item, "minutes").to_u64(), progress)
+    let name = native.text(node(item, "title"))
+    let headed = !article || value(db, "scrollY") >= 55.0
+    let has_marks = loaded && value(m, "reader.marks") > 0.0
+    let avail = bounds(v).w
+    let key = "$name|$label|$headed|$has_marks|${chrome.ink}|${chrome.muted}|$size|$loaded|$count|${avail.to_u64()}"
+    if native.text(node(db, "reader.placeKey")) == key { return }
+    native.put(db, "reader.placeKey", native.string(key))
+    let (title_pt, sub_pt) = reader_place_fonts(size)
+    let title_v = node(db, "reader.placeTitle")
+    let sub_v = node(db, "reader.placeSub")
+    let mark_v = node(db, "reader.placeMark")
+    style(title_v, "SourceSerif4-Semibold", title_pt, chrome.ink)
+    text(title_v, native.string(name))
+    hidden(title_v, !headed)
+    style(sub_v, "Inter-Regular", sub_pt, chrome.muted)
+    let shown_sub = label.clone()
+    text(sub_v, native.string(shown_sub))
+    if avail > 44.0 && avail < 580.0 {
+        let room = avail - (if has_marks { 20.0 } else { 0.0 })
+        let needed = native.Apple.fit(sub_v, native.Apple.sel(c"sizeThatFits:"), native.Size { w: 10000.0, h: 44.0 }).w
+        if needed > room {
+            let short = reader_place_short(label)
+            if short != shown_sub { text(sub_v, native.string(short)) }
+        }
+    }
+    hidden(mark_v, !has_marks)
+    if has_marks {
+        let cfg = native.send(native.Apple.cls(c"UIImageSymbolConfiguration"), c"configurationWithFont:", measured_font("Inter-Medium", sub_pt))
+        let img = native.msg_two(native.Apple.cls(c"UIImage"), native.Apple.sel(c"systemImageNamed:withConfiguration:"), native.string("highlighter"), cfg)
+        native.set(mark_v, c"setImage:", img)
+        native.set(mark_v, c"setTintColor:", native.color(chrome.muted))
+    }
+    native.identify(v, "place", label)
+    native.set(v, c"setEnabled:", native.num(if loaded { 1 } else { 0 }))
+    let contents_btn = node(db, "reader.barContents")
+    if contents_btn != native.nil() {
+        native.set(contents_btn, c"setEnabled:", native.num(if loaded { 1 } else { 0 }))
+        let cv = native.get(contents_btn, c"customView")
+        if cv != native.nil() {
+            let inner = native.get(native.get(cv, c"subviews"), c"firstObject")
+            if inner != native.nil() { native.set(inner, c"setEnabled:", native.num(if loaded { 1 } else { 0 })) }
+        }
+    }
+}
+
+pub fn reader_chrome_sync(root: native.Obj) needs { native.Apple } {
+    if !native.phone() { return }
+    let db = store(root)
+    let (_, chrome, _) = reader_chrome_palette(root)
+    native.fill(root, chrome.ground, 0.0)
+    reader_header_sync(root)
+    let bar = node(db, "tab-bar")
+    if bar != native.nil() { native.fill(bar, chrome.ground, 0.0) }
+}
 
 /// UIKit owns the bar and its interactive push/pop stack. The page transition
 /// changes only the root navigation item, leaving Profile and Sources alone.
@@ -202,20 +468,29 @@ pub fn nav_items(db: native.Obj, page: bool) needs { native.Apple } {
     let item = node(db,"navItem")
     if item == native.nil() { return }
     if value(db,"tab") == 2.0 && value(db,"pin") == 0.0 { writer_nav(db,item,page); return }
+    let chapters = page && value(db,"tab") != 2.0 && (value(node(db,"reader.model"),"reader.count") > 1.0 || value(node(db,"reader.item"),"chapters") > 1.0)
     let desired = if page { node(db,"backItem") } else { node(db,"section") }
-    if desired == node(db,"navState") && value(db,"pin") == 0.0 { return }
+    let same_chapters = (if chapters { 1.0 } else { 0.0 }) == value(db,"reader.navChapters")
+    if desired == node(db,"navState") && same_chapters && value(db,"pin") == 0.0 { return }
     if value(db,"pin") > 0.0 { native.set(db,c"removeObjectForKey:",native.string("navState")) }
     else { native.put(db,"navState",desired) }
+    save(db,"reader.navChapters",if chapters { 1.0 } else { 0.0 })
     native.set(item,c"setTitle:",native.string(""))
+    native.set(item,c"setLeftBarButtonItems:",native.nil())
     native.set(item,c"setLeftBarButtonItem:",node(db,if page { "backItem" } else { "profileButton" }))
-    if page && value(db,"tab")!=2.0 && value(node(db,"reader.model"),"reader.count")>1.0 {
+    if chapters {
         let left=native.make(c"NSMutableArray")
-        for key in ["backItem","reader.contents"] { native.set(left,c"addObject:",node(db,key)) }
+        for key in ["backItem","reader.barSpace","reader.barContents"] { native.set(left,c"addObject:",node(db,key)) }
         native.set(item,c"setLeftBarButtonItems:",left)
+        let contents_btn = node(db,"reader.barContents")
+        if contents_btn != native.nil() {
+            native.set(contents_btn,c"setEnabled:",native.num(if node(db,"reader.model") != native.nil() { 1 } else { 0 }))
+        }
     }
     if page {
         native.set(item,c"setRightBarButtonItems:",native.nil())
-        native.set(item,c"setRightBarButtonItem:",node(db,"lookItem"))
+        let look = node(db,"reader.barLook")
+        native.set(item,c"setRightBarButtonItem:",if look != native.nil() { look } else { node(db,"lookItem") })
     } else {
         let tab = value(db,"tab")
         let buttons = node(db,"listButtons")
@@ -223,7 +498,8 @@ pub fn nav_items(db: native.Obj, page: bool) needs { native.Apple } {
         else if tab != 0.0 { buttons = node(db,"settings.draftButtons") }
         native.set(item,c"setRightBarButtonItems:",buttons)
     }
-    native.set(item,c"setTitleView:",if page { node(db,"place") } else { node(db,"profile.placeholder") })
+    let place_v = node(db,"reader.place")
+    native.set(item,c"setTitleView:",if page { if place_v != native.nil() { place_v } else { node(db,"place") } } else { node(db,"profile.placeholder") })
 }
 
 /// The field is shared by the three lists. Install each reading list's

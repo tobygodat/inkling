@@ -24,7 +24,12 @@ pub fn reader_mark(doc: markup.RenderedDoc, idx: markup.Utf16Index, h: books.hig
     if h.chapter > 4294967295 { return .None }
     let from: Option<u64> = .None
     if moved is .Some(m) && m.chapter < doc.chapters.len() {
-        from = .Some(reader_character(idx.range_to_utf16(doc.text,doc.chapters[m.chapter]),m.fraction.to_f64()))
+        let at = reader_character(idx.range_to_utf16(doc.text,doc.chapters[m.chapter]),m.fraction.to_f64())
+        // If a scaled fraction lands on the low surrogate of a non-BMP scalar, NSString's forward
+        // search starts after that scalar rather than snapping back to its high surrogate.
+        let total = idx.utf16_length()
+        if at < total && idx.to_utf16(doc.text,idx.to_utf8(doc.text,at)) < at { at += 1 }
+        from = .Some(at)
     }
     doc.range_of_utf16_from(idx,markup.Passage { chapter:h.chapter.to_u32(),start:h.start,end:h.end,words:h.words.clone(),made:h.made },from)
 }
@@ -55,6 +60,18 @@ test "the nearest repeated words after a chapter split start at the moved UTF16 
     let .Some(mark) = doc.passage_for_utf16(idx,found,1) else { assert false; return }
     assert mark.start == 27 && mark.end == 31 && mark.words == "tree"
     assert reader_character(span,moved.fraction.to_f64()) == 15
+    // A scaled moved fraction landing on the low surrogate of a non-BMP scalar
+    // must search after that scalar, matching NSString.range(of:range:).
+    let book2 = markup.BookInput { id:"",title:"",author:.None,excerpt:.None,kind:.Book,
+        chapters:[markup.ChapterInput { title:.None,label:"One",text:"🌊 first and 🌊 second" }] }
+    let doc2 = markup.render_book(book2,.None,.IOS,{ _ => false })
+    let idx2 = markup.Utf16Index.build(doc2.text)
+    let span2 = idx2.range_to_utf16(doc2.text,doc2.chapters[0])
+    let low_surrogate = books.book.Position { chapter:0, fraction:(1.0/span2.length.to_f64()).to_f32() }
+    assert reader_character(span2,low_surrogate.fraction.to_f64()) == 1
+    let wave = books.highlights.Highlight { chapter:1,start:0,end:4,words:"🌊",made:2 }
+    let .Some(second_wave) = reader_mark(doc2,idx2,wave,.Some(low_surrogate)) else { assert false; return }
+    assert second_wave.location > 2 && second_wave.length == 2
 }
 
 /// Clamp once against the laid-out document. A jump can expose the end
