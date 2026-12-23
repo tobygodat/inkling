@@ -13,6 +13,7 @@ fn readwise(r: std.json.Value,m: str,phase: str,b: std.json.Value) -> str {
     if m=="GET" || phase=="deleted" || phase=="pushed" { return sql("status","SELECT since FROM readwise WHERE id = 1","") }
     if m=="DELETE" { return sql("deleted","DELETE FROM readwise WHERE id = 1","") }
     if m!="PUT" { return missing() }
+    if phase=="" { return cmd("json","body","null") }
     let token = s(b,"token").trim()
     if token=="" { return bad(r,"Paste the token from readwise.io/access_token.") }
     if phase=="body" { return cmd("status","auth","[\"https://readwise.io/api/v2/auth/\",{\"authorization\":${q("Token $token")}}]") }
@@ -41,6 +42,9 @@ fn valid_page(page_data: std.json.Value) -> bool {
     }
     true
 }
+// Past any date JavaScript can hold.
+const UNREACHED: i64 = 9007199254740991
+fn ms(times: std.json.Value,i: u64,fallback: i64) -> i64 { std.num.parse_i64(enc(at(times,i))) ?? fallback }
 fn poll(r: std.json.Value,phase: str) -> str {
     if phase=="" { return sql("link","SELECT token,connected_at,since FROM readwise WHERE id=1","") }
     let link_row = first(r,"link")
@@ -82,18 +86,23 @@ fn poll(r: std.json.Value,phase: str) -> str {
             }
         }
         order.sort()
-        let connected = std.num.parse_i64(enc(at(times,0))) ?? 0
-        let previous = std.num.parse_i64(enc(at(times,1))) ?? 0
+        // A date that doesn't parse never passes a comparison, like NaN in the TypeScript.
+        let connected = ms(times,0,UNREACHED)
+        let previous = ms(times,1,UNREACHED)
         let since = s(link_row,"since")
         let ids: Vec<str> = []
         // Oldest first. Never advance past a document deferred by the subrequest limit.
         for pair in order {
             let doc = docs[pair.1]
-            if (std.num.parse_i64(enc(at(times,3+pair.1*2))) ?? -1)>=connected {
+            if ms(times,3+pair.1*2,-UNREACHED)>=connected {
                 if ids.len()>=10 { break }
                 ids.push(s(doc,"id"))
             }
-            if pair.0>previous { since=s(doc,"updated_at") }
+            let updated = ms(times,2+pair.1*2,-UNREACHED)
+            if updated>previous {
+                since=s(doc,"updated_at")
+                previous=updated
+            }
         }
         return cmd("sequence","received","[\"receive\",{\"token\":${field(r,"token")}},${std.json.encode(ids)},${q(since)}]")
     }
@@ -123,7 +132,7 @@ fn receive(r: std.json.Value,phase: str) -> str {
         error=q("The file couldn’t be downloaded from Readwise (${n(file_info,"status")}).")
     } else {
         bytes=field(file_info,"bytes")
-        if n(file_info,"bytes")>26214400 || (phase=="put" && !flag(r,"put")) {
+        if over(file_info,"bytes",26214400.0) || (phase=="put" && !flag(r,"put")) {
             if phase=="file" { return cmd("cancel","cancelled","null") }
             state="too_large"
             error=q("The file is larger than 25 MB, which is as much as the server keeps.")

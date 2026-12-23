@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
-export BLOOD_WASM_LD="${BLOOD_WASM_LD:-$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/wasm-ld}"
+export BLOOD_WASM_LD="${BLOOD_WASM_LD:-$(ls "$HOME"/.rustup/toolchains/1.99.1-*/lib/rustlib/*/bin/gcc-ld/wasm-ld | head -1)}"
 feeds=${INKLING_FEEDS:-"$PWD/feeds"}
 html_pkg=${INKLING_HTML:-"$PWD/html"}
 host_pkg=${INKLING_HOST:-"$PWD/host"}

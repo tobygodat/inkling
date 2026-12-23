@@ -46,8 +46,11 @@ test "sync during typing forks a draft and subsequent edits follow the local cop
         assert id != "a"
         assert checkpoint("data",DraftChange { id: id.clone(),base: "local",body: "local again" })? == id
         assert docs.read("a")? == "remote" && docs.read(id)? == "local again"
-        std.sys.Fs.make_dir_all("data/documents/$id.tmp")?
-        assert (try checkpoint("data",DraftChange { id: id.clone(),base: "local again",body: "retry" })) is .Err(_)
+        let ctrl = std.sync.Shared.new_mutex(FaultState { watch_prefix: "data", kind: .DiskFull, target_op: 1 })
+        defer std.sync.Shared.release_mutex(move ctrl)
+        provide { FaultFs(ctrl) } {
+            assert (try checkpoint("data",DraftChange { id: id.clone(),base: "local again",body: "retry" })) is .Err(_)
+        }
         assert docs.read(id)? == "local again"
     }
 }
@@ -140,7 +143,7 @@ pub fn writer_store(db: native.Obj, op: WriterIO) -> bool needs { std.sys.Fs,std
         .Remember => {
             if id.is_empty() || native.text(node(db,"writer.remembered")) == id { return true }
             let path = "$dir/settings.json"
-            let raw = if std.sys.Fs.exists(path) ?? true { core.files.read(path) ?? return true } else { "{}" }
+            let raw = if std.sys.Fs.exists(path) ?? true { core.files.read(path) ?? return true } else { r#"{"provider":"Claude"}"# }
             let cursor = std.json.Cursor.new(raw)
             cursor.skip_value() ?? return false
             if !cursor.at_end() { return false }

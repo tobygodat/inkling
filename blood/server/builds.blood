@@ -32,8 +32,8 @@ fn builds(r: std.json.Value,path: str,m: str,phase: str) -> str {
             for i in 0..count(objects) {
                 indices.push(i)
                 let j = indices.len()-1
-                let date = s(g(at(objects,i),"customMetadata"),"at")
-                while j>0 && s(g(at(objects,indices[j-1]),"customMetadata"),"at") < date {
+                let date = std.num.parse_u64(s(g(at(objects,i),"customMetadata"),"at")) ?? 0
+                while j>0 && (std.num.parse_u64(s(g(at(objects,indices[j-1]),"customMetadata"),"at")) ?? 0) < date {
                     indices[j] = indices[j-1]
                     j-=1
                 }
@@ -52,9 +52,10 @@ fn builds(r: std.json.Value,path: str,m: str,phase: str) -> str {
     if !hex(id,32) || (m!="GET" && m!="HEAD") || (parts.len()!=3 && !(parts.len()==4 && (suffix=="manifest.plist" || suffix=="Inkling.ipa"))) {
         return refuse(404,"There’s nothing here.")
     }
-    let expires = std.num.parse_u64(s(query,"expires")) ?? 0
+    let raw_exp = s(query,"expires")
+    let expires = if raw_exp=="" { 0u64 } else if valid(raw_exp,DIGITS) { std.num.parse_u64(raw_exp) ?? 9007199254740992 } else { 9007199254740992 }
     let sig = s(query,"signature")
-    if !hex(sig,64) || expires>9007199254740991 || (s(query,"expires")!="" && !valid(s(query,"expires"),DIGITS)) { return refuse(403,"That link isn’t signed.") }
+    if !hex(sig,64) || expires>9007199254740991 { return refuse(403,"That link isn’t signed.") }
     if phase=="private" { return signature(path,expires,sig) }
     if !flag(r,"verified") { return refuse(403,"That link was changed, so it doesn’t work.") }
     if expires<=now/1000 { return refuse(410,"That link has expired. Make a new build for a new link.") }
@@ -63,6 +64,7 @@ fn builds(r: std.json.Value,path: str,m: str,phase: str) -> str {
     let obj = g(r,"object")
     if obj is .Null { return refuse(404,"That build is gone: only the newest five are kept.") }
     if ipa { return end("stream",r#"{"content-type":"application/octet-stream"}"#) }
+    if !label(s(obj,"version")) || !label(s(obj,"build")) { return refuse(500,"Something went wrong on the server.") }
     let manifest = suffix=="manifest.plist"
     let child = if manifest { "/builds/$id/Inkling.ipa" } else { "/builds/$id/manifest.plist" }
     if phase=="object" { return signature(child,expires,"") }

@@ -24,6 +24,7 @@ export default defineConfig(async () => ({
           BUILD_UPLOAD_TOKEN: "test-upload-token",
           SAVE_TOKEN: "test-save-token",
           NEWSLETTER_ADDRESS: "read@tobygodat.com",
+          SEED: process.env.SEED ?? "1337",
         },
       },
     }),
