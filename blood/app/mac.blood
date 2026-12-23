@@ -37,6 +37,8 @@ pub fn desktop() needs { Library, Settings, Events, native.Apple } {
     settings_content(prefs,settings(root))
     native.put(store(root), "settings", prefs)
     native.set(win, c"makeKeyAndOrderFront:", native.nil())
+    // AppKit would give the search field the keyboard.
+    native.set(win,c"makeFirstResponder:",native.nil())
     let _ = native.get(application, c"run")
 }
 pub fn snapshots() -> u8 needs { host.Http,host.Hash,host.Secrets, std.sys.Clock, std.sys.Fs, Library, Settings, Events, native.Apple, native.Graphics } {
@@ -162,10 +164,29 @@ pub fn command(menu: native.Obj, root: native.Obj, title: str, key: str, tag: u6
     if shift { native.set(item, c"setKeyEquivalentModifierMask:", native.num(1179648)) }
     if tag == 0 { native.set(item, c"setEnabled:", native.nil()) }
 }
+/// A command AppKit answers itself, sent to whatever has the focus.
+priv fn standard(menu: native.Obj, title: str, action: std.ffi.CStr, key: str, modifiers: u64) needs { native.Apple } {
+    let item = native.msg_three(menu, native.Apple.sel(c"addItemWithTitle:action:keyEquivalent:"), native.string(title), native.Apple.sel(action), native.string(key))
+    native.set(item, c"setKeyEquivalentModifierMask:", native.num(modifiers))
+}
+/// Clicking the Dock icon brings back a closed window.
+@c_fn("ink_reopen")
+pub fn reopen(move root: native.Obj, move cmd: native.Obj, move application: native.Obj, visible: bool) -> bool {
+    provide { native.Apple } {
+        if !visible { native.set(native.get(root,c"window"),c"makeKeyAndOrderFront:",native.nil()) }
+        true
+    }
+}
 pub fn menus(application: native.Obj, root: native.Obj) needs { native.Apple } {
     let bar = native.make(c"NSMenu")
     let app_menu = submenu(bar, "Inkling")
+    standard(app_menu, "About Inkling", c"orderFrontStandardAboutPanel:", "", 0)
+    menu_separator(app_menu)
     command(app_menu, root, "Settings…", ",", 24, false)
+    menu_separator(app_menu)
+    standard(app_menu, "Hide Inkling", c"hide:", "h", 1048576)
+    standard(app_menu, "Hide Others", c"hideOtherApplications:", "h", 1572864)
+    standard(app_menu, "Show All", c"unhideAllApplications:", "", 0)
     menu_separator(app_menu)
     command(app_menu, root, "Quit Inkling", "q", 99, false)
     let file = submenu(bar, "File")
@@ -175,6 +196,8 @@ pub fn menus(application: native.Obj, root: native.Obj) needs { native.Apple } {
     command(file, root, "Add Book…", "o", 734, false)
     menu_separator(file)
     command(file, root, "Sync Now", "r", 612, true)
+    menu_separator(file)
+    standard(file, "Close Window", c"performClose:", "w", 1048576)
     writer_menu(bar)
     let item = submenu(bar, "Item")
     command(item, root, "Archive", "e", 794, false)
@@ -195,6 +218,10 @@ pub fn menus(application: native.Obj, root: native.Obj) needs { native.Apple } {
     command(view, root, "Inbox", "1", 1, false)
     command(view, root, "Library", "2", 2, false)
     command(view, root, "Writing", "3", 3, false)
+    let windows = submenu(bar, "Window")
+    standard(windows, "Minimize", c"performMiniaturize:", "m", 1048576)
+    standard(windows, "Zoom", c"performZoom:", "", 0)
+    native.set(application, c"setWindowsMenu:", windows)
     native.put(store(root), "mac.menuBar", bar)
     native.set(application, c"setMainMenu:", bar)
 }
