@@ -1,0 +1,92 @@
+namespace app
+
+pub fn account_form(f: Form) -> f64 needs { native.Apple } {
+    let db = f.db
+    if !signed_in(db) {
+        let _ = f.words("Sign in to Inkling",60.0,44.0,false)
+        let _ = f.words("Sync documents, books, reading places and highlights across your Mac and iPhone, follow RSS feeds, and connect Readwise.",110.0,92.0,true)
+        let _ = f.action("Sign in with Google","sign-in-google",610,220.0)
+        let _ = f.words(native.text(node(db,"account.problem")),270.0,60.0,true)
+        return 340.0
+    }
+    let y = 8.0f64
+    if value(db,"account.stopped") > 0.0 { let _ = f.row("Sync stopped","circle.fill","Try again","sync-try-again",612,y); y += 52.0 }
+    let _ = f.row("Google","","Sign out","sign-out",611,y)
+    let _ = f.row("Sync","","Sync Now","sync-now",612,y+52.0)
+    y += 116.0
+    let _ = f.words("Readwise",y,32.0,true)
+    y += 32.0
+    if value(db,"account.connected") != 0.0 { let _ = f.row("Connected","checkmark.circle.fill","Disconnect","readwise-disconnect",615,y) }
+    else if value(db,"account.token") > 0.0 {
+        let field = f.field("Readwise access token","readwise-token-field",true,y)
+        place(field,20.0,y,f.w-150.0,44.0)
+        place(f.action("Connect","readwise-submit",614,y),f.w-120.0,y,100.0,44.0)
+    } else { let _ = f.row("Readwise","","Connect","readwise-connect",613,y) }
+    y += 54.0
+    let _ = f.words("Your Inkling server uses this token to export highlights and receive new books. To import older saves and Kindle highlights on this iPhone, open Profile → Sources.",y,88.0,true)
+    y += 100.0
+    let _ = f.words("Follow a Feed",y,34.0,true)
+    y += 34.0
+    place(f.field("Feed or site URL","feed-url-field",false,y),20.0,y,f.w-146.0,44.0)
+    place(f.action("Follow","follow-feed",616,y),f.w-116.0,y,96.0,44.0)
+    y += 56.0
+    let error = native.text(node(db,"account.problem"))
+    if !error.is_empty() { native.identify(f.words(error,y,62.0,true),"account-problem",error); y += 62.0 }
+    let _ = f.words("Followed Feeds",y,36.0,true)
+    y += 36.0
+    let feeds = node(db,"account.feeds")
+    let n = native.get(feeds,c"count").bits()
+    if n == 0 { let _ = f.words("No feeds followed yet.",y,44.0,true); y += 44.0 }
+    for i in 0u64..n {
+        let item = native.send(feeds,c"objectAtIndex:",native.num(i))
+        let title = native.text(node(item,"title"))
+        let b = f.row(title,"","Unfollow","unfollow-feed-$title",617,y)
+        native.Apple.associate(b,native.Apple.sel(c"inkValue"),node(item,"id"),1)
+        y += 52.0
+        let message = native.text(node(item,"error"))
+        if !message.is_empty() { let _ = f.words(message,y,44.0,true); y += 44.0 }
+    }
+    let _ = f.words("Unfollowing keeps articles already in your library.",y,48.0,true)
+    let _ = f.row("Agents","",if value(db,"account.agents") > 0.0 { "Copied" } else { "Copy address" },"copy-agents-address",619,y+56.0)
+    y+112.0
+}
+
+pub fn account_action(root: native.Obj,tag: u64) needs { native.Apple, Library, Events } {
+    let db = store(root)
+    if tag == 610 { account_job(root,"in","") }
+    if tag == 611 {
+        if native.phone() { choices(root,"Sign out of Inkling?","Sync will stop. Your library and drafts will stay on this device.",["Sign out"],620) }
+        else { choices(root,"Sign out of Inkling?","Sync will stop. Your library and drafts will stay on this device.",["Sign out"],620) }
+    }
+    if tag == 620 { account_job(root,"out","") }
+    if tag == 612 { account_job(root,"sync","") }
+    if tag == 613 { save(db,"account.token",1.0); redraw(root) }
+    if tag == 614 {
+        let token = input_text(db,"readwise-token-field")
+        if token.is_empty() { return }
+        text(node(db,"settings.readwise-token-field"),native.string(""))
+        save(db,"account.token",0.0)
+        account_job(root,"connect",token)
+    }
+    if tag == 615 { account_job(root,"disconnect","") }
+    if tag == 616 {
+        let raw = input_text(db,"feed-url-field")
+        let url = if raw.contains("://") { raw.clone() } else { "https://$raw" }
+        if (!url.starts_with("https://") && !url.starts_with("http://")) || native.get(native.url(url),c"host") == native.nil() {
+            native.put(db,"account.problem",native.string("“$raw” isn’t a web address.")); redraw(root); return
+        }
+        account_job(root,"follow",url)
+    }
+    if tag == 617 { account_job(root,"unfollow",native.text(node(db,"profile.value"))) }
+    if tag == 618 || tag == 619 {
+        let address = if tag == 618 { sync.NEWSLETTER_ADDRESS } else if isolated() { "${sync.FAKE_SERVER}/mcp" } else { "${sync.SERVER}/mcp" }
+        if native.phone() { native.set(native.get(native.Apple.cls(c"UIPasteboard"),c"generalPasteboard"),c"setString:",native.string(address)) }
+        else {
+            let paste = native.get(native.Apple.cls(c"NSPasteboard"),c"generalPasteboard")
+            let _ = native.get(paste,c"clearContents")
+            let _ = native.msg_two(paste,native.Apple.sel(c"setString:forType:"),native.string(address),native.string("public.utf8-plain-text"))
+        }
+        save(db,if tag == 618 { "account.copied" } else { "account.agents" },1.0)
+        redraw(root)
+    }
+}

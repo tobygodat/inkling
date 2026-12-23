@@ -21,6 +21,19 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
     provide { Services, native.Apple, Events } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
+        if cmd == native.Apple.sel(c"samplePan:") {
+            if native.get(sender,c"state").bits() == 3 {
+                let x = native.Apple.point(sender,native.Apple.sel(c"locationInView:"),native.get(sender,c"view")).w+12.0
+                let n = value(store(root),"slotCount").to_u64()
+                for i in 0u64..n { let (left,w) = dock_cell(bounds(root).w,n,i); if x >= left && x < left+w { dispatch(root,670+i); break } }
+            }
+            return
+        }
+        if cmd == native.Apple.sel(c"profileHold:") { held_action(root,sender); return }
+        if cmd == native.Apple.sel(c"act:") {
+            let arg = native.Apple.associated(sender,native.Apple.sel(c"inkValue"))
+            if arg != native.nil() { native.put(store(root),"profile.value",arg) }
+        }
         if cmd == native.Apple.sel(c"accountTick:") || cmd == native.Apple.sel(c"accountActive:") { account_tick(root,cmd == native.Apple.sel(c"accountActive:")); return }
         if cmd == native.Apple.sel(c"remember:") || cmd == native.Apple.sel(c"scrollViewDidEndDecelerating:") {
             remember(store(root))
@@ -81,13 +94,14 @@ pub fn result(move pair: native.Obj) {
         dispatch(native.get(pair, c"firstObject"), native.get(native.get(pair, c"lastObject"), c"unsignedLongLongValue").bits())
     }
 }
-pub fn dispatch(root: native.Obj, tag: u64) needs { Library, Settings, native.Apple, Events } {
+pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock, std.sys.Fs, Library, Settings, native.Apple, Events } {
     if native.Apple.main_thread() == 0 { return }
     let db = store(root)
     if filter_action(db,tag) { refresh(root,false); return }
     if tag == 70 { save(db,"sidebarHidden",1.0-value(db,"sidebarHidden")) }
     if tag == 20 || tag >= 1000 || (tag >= 10 && tag <= 12) { open_row(root,tag); return }
-    if tag == 5 || tag == 46 || tag == 71 { profile_action(root,tag); return }
+    if tag == 5 { push_form(root,"profile","Profile"); return }
+    if tag >= 600 && tag < 900 { profile_event(root,tag); return }
     if tag <= 3 || (tag >= 64 && tag <= 66) { switch_tab(root,tag) }
     if (tag >= 21 && tag <= 23) || tag == 25 { page_action(root,tag) }
     if tag == 4 || tag == 40 || tag == 43 || tag == 47 || tag == 48 { overlay_action(root,tag) }
@@ -103,12 +117,14 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
     if cls == native.nil() {
         cls = native.subclass(if native.phone() { c"UIView" } else { c"NSView" }, c"InkShell")
         if cls != native.nil() {
-            for selector in [c"accountTick:",c"accountActive:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:"] {
+            for selector in [c"samplePan:",c"profileHold:",c"accountTick:",c"accountActive:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:"] {
                 if !native.method(cls, selector, Events.event(), c"v@:@") { return native.nil() }
             }
             if native.phone() && !native.method(cls, c"gestureRecognizerShouldBegin:", Events.begin(), c"B@:@") { return native.nil() }
             if native.phone() && !native.method(cls, c"layoutSubviews", Events.layout(), c"v@:") { return native.nil() }
             if native.phone() && !native.method(cls,c"presentationAnchorForWebAuthenticationSession:",Events.anchor(),c"@@:@") { return native.nil() }
+            if native.phone() && !native.method(cls,c"navigationController:didShowViewController:animated:",Events.did_show(),c"v@:@@B") { return native.nil() }
+            if native.phone() && !native.method(cls,c"textFieldShouldReturn:",Events.field_return(),c"B@:@") { return native.nil() }
         }
         native.Apple.register(cls)
     }
