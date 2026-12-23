@@ -9,7 +9,77 @@ const random = () => url64(crypto.getRandomValues(new Uint8Array(32)))
 const digest = text => crypto.subtle.digest("SHA-256",encoder.encode(text))
 const hex = bytes => [...new Uint8Array(bytes)].map(b=>b.toString(16).padStart(2,"0")).join("")
 export const sha256Hex = async text => hex(await digest(text))
-const decode = token => JSON.parse(atob(token.split(".")[1].replaceAll("-","+").replaceAll("_","/")))
+const decode = token => {
+  if (typeof token !== "string") throw Error("Invalid ID token.")
+  const part = token.split(".")[1]
+  if (!part) throw Error("Invalid ID token.")
+  try {
+    return JSON.parse(atob(part.replaceAll("-","+").replaceAll("_","/")))
+  } catch {
+    throw Error("Invalid ID token.")
+  }
+}
+
+// Cap untrusted JSON nesting iteratively so deeply nested extra fields never hit Wasm depth limits.
+function capDepth(root, maxDepth = 16) {
+  if (root === null || typeof root !== "object") return root
+  const out = Array.isArray(root) ? [] : {}
+  const stack = [[root, out, 0]]
+  while (stack.length > 0) {
+    const [src, dst, depth] = stack.pop()
+    if (Array.isArray(src)) {
+      for (let i = 0; i < src.length; i++) {
+        const v = src[i]
+        if (v !== null && typeof v === "object") {
+          if (depth >= maxDepth) {
+            dst[i] = null
+          } else {
+            const child = Array.isArray(v) ? [] : {}
+            dst[i] = child
+            stack.push([v, child, depth + 1])
+          }
+        } else {
+          dst[i] = v
+        }
+      }
+    } else {
+      for (const k of Object.keys(src)) {
+        const v = src[k]
+        if (v !== null && typeof v === "object") {
+          if (depth >= maxDepth) {
+            dst[k] = null
+          } else {
+            const child = Array.isArray(v) ? [] : {}
+            dst[k] = child
+            stack.push([v, child, depth + 1])
+          }
+        } else {
+          dst[k] = v
+        }
+      }
+    }
+  }
+  return out
+}
+
+async function readBoundedBytes(body, limit) {
+  if (!body) return new Uint8Array(0)
+  const reader = body.getReader()
+  const chunks = []
+  let total = 0
+  try {
+    while (total <= limit) {
+      const {done, value} = await reader.read()
+      if (done) return concatBytes(chunks, total)
+      total += value.length
+      if (total <= limit) chunks.push(value)
+    }
+    await reader.cancel()
+    return null
+  } finally {
+    reader.releaseLock()
+  }
+}
 
 function firstValues(entries) {
   const out=Object.create(null)
@@ -71,16 +141,21 @@ function concatBytes(chunks, total) {
 async function dispatch(kind,env,req,ctx,extra={}) {
   const url = req && new URL(req.url)
   const {message,_rawFeed,...fields}=extra
+  const needsAuthHeader = kind === "request" && (url?.pathname === "/save" || url?.pathname === "/builds" || url?.pathname.startsWith("/builds/"))
   const state={kind,path:url?.pathname,method:req?.method,query:url && firstValues(url.searchParams),
-    origin:env.PUBLIC_URL,owner:env.OWNER_EMAIL,client:env.GOOGLE_CLIENT_ID,secret:env.GOOGLE_CLIENT_SECRET,
-    scope:ctx?.auth?.scope,now:Date.now(),iso:new Date().toISOString(),jitter:Math.floor(Math.random()*1000),length:Number(req?.headers.get("content-length")),
-    authorization:req?.headers.get("authorization"),hasBody:!!req?.body,type:req?.headers.get("content-type"),...fields}
+    origin:env.PUBLIC_URL,owner:env.OWNER_EMAIL,client:env.GOOGLE_CLIENT_ID,hasSecret:Boolean(env.GOOGLE_CLIENT_SECRET),
+    scope:ctx?.auth?.scope,now:Date.now(),iso:new Date(Date.now()).toISOString(),jitter:Math.floor(Math.random()*1000),length:Number(req?.headers.get("content-length")),
+    authorization:needsAuthHeader ? req?.headers.get("authorization") : undefined,hasBody:!!req?.body,type:req?.headers.get("content-type"),...fields}
   let headers=new Headers(), approved, resumed, buffer, stream
   let rawFeed=_rawFeed ?? null
   const api=()=>servers(env).auth.getOAuthApi(env)
   async function host(op,data) {
     switch(op) {
-      case "mime": return invokeWasm(wasm,"ink_mail",new Uint8Array(await new Response(message.raw).arrayBuffer()))
+      case "mime": {
+        const bytes = await readBoundedBytes(message.raw, 10 * 1024 * 1024)
+        if (!bytes) throw Error("Newsletter exceeded 10 MB.")
+        return invokeWasm(wasm,"ink_mail",bytes)
+      }
       case "parse": {
         if (data[0]==="feed" && rawFeed && rawFeed.url===data[2]) {
           return invokeWasm(wasm,"ink_feed",packFeedFrame(data[2],rawFeed.charset,rawFeed.bytes))
@@ -151,7 +226,7 @@ async function dispatch(kind,env,req,ctx,extra={}) {
       case "times": return data.map(x=>Date.parse(x))
       case "lists": return Promise.all(data.map(async ([url,query,headers])=>{
         const response=await fetch(url+"?"+new URLSearchParams(query),{headers})
-        return response.ok ? response.json() : null
+        return response.ok ? capDepth(await response.json()) : null
       }))
       case "download": {
         const res=await fetch(data)
@@ -230,14 +305,16 @@ async function dispatch(kind,env,req,ctx,extra={}) {
       }
       case "finish": resumed=await api().finishUpstream(req); headers=resumed.headers; return resumed.data
       case "postForm": {
-        const res=await fetch(data[0],{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams(data[1])})
+        const params = new URLSearchParams(data[1])
+        if (env.GOOGLE_CLIENT_SECRET) params.set("client_secret", env.GOOGLE_CLIENT_SECRET)
+        const res=await fetch(data[0],{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:params})
         if(!res.ok) throw Error("exchange failed")
-        return res.json()
+        return capDepth(await res.json())
       }
       case "decode": return decode(data)
       case "denied": return authorizationErrorRedirect(resumed.request,data)
       case "complete": return (await api().completeAuthorization({...data,request:resumed.request,scope:resumed.request.scope})).redirectTo
-      case "json": return req.json().catch(()=>undefined)
+      case "json": return req.json().then(v=>capDepth(v),()=>undefined)
       case "sql": return statement(env,data).all()
       case "batch": return env.DB.batch(data.map(x=>statement(env,x)))
       case "buffer": buffer=await req.arrayBuffer(); return buffer.byteLength
@@ -267,7 +344,7 @@ export default {
   },
   async fetch(req,env,ctx) {
     try { return await dispatch("request",env,req,ctx) }
-    catch(e) { console.error(e); return dispatch("error",env,null,null,{failedPath:new URL(req.url).pathname}) }
+    catch(e) { console.error(e instanceof Error ? e.name : "Error"); return dispatch("error",env,null,null,{failedPath:new URL(req.url).pathname}) }
   }
 }
 export const pushHighlightsToReadwise=(env,token)=>dispatch("push",env,null,null,{token})
