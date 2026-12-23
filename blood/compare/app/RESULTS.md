@@ -410,3 +410,253 @@ at e0680c6 included the pinned-draft removal regression. Check passed,
 lint completed with 13 advisories, and the workspace reported
 `picked=277 executed=277 passed=277 failed=0 skipped=0 refused=0`.
 This was a workspace test run. It did not recapture screens.
+
+### Link saves, repair and queue follow-up
+
+[51265508287](https://github.com/tobygodat/apple-cloud/actions/runs/51265508287)
+at 683ac93 compared Swift's ArticlePage.load directly with the Blood
+loader on a disposable hosted Mac. Each made 20 requests to the same
+loopback server, in the same order with the same user agent. All 19
+outputs matched byte for byte, including the resolved URL or error.
+
+| Case | Compared | Mismatches |
+| --- | ---: | ---: |
+| UTF-8, Windows-1252, ISO Latin-1, Shift JIS, EUC-KR, GB2312, GBK | 7 | 0 |
+| Wrong, unknown or invalid encoding | 3 | 0 |
+| Short URL and redirect destination | 2 | 0 |
+| HTTP 503 and PDF | 2 | 0 |
+| Over 6 MiB in preview, over 16 MiB on save, exactly 25 MiB, over 25 MiB declared and streamed | 5 | 0 |
+
+The release app tests now exercise the following mutations. Each change
+was made independently, run against the tests and removed. All four
+caused a failing assertion.
+
+| Temporary change | Failure |
+| --- | --- |
+| Advance a bookmark watermark after skipping an item | Reopened Raindrop source had a nonempty `since` |
+| Send the open book's progress | Fake Readwise recorded an extra outbound update |
+| Leave a saved share in the queue | Too many receipts after saving the short and direct links |
+| Remove a failed share | Missing receipt after HTTP 503 |
+
+The queue test also covers interruption between links, a new arrival
+during a pass, duplicate destinations and an unreadable library index.
+A separate offline test checks the repair attempt marker and preserves
+archive status and reading position. Archive ordering failed first with
+the previous library order, then passed with the most recently archived
+items first and original order for ties.
+
+Linux passed `blood check` and `blood lint` (13 advisories after
+81664fc). Release tests passed 26/26 app, 42/42 sources and 26/26 sync.
+All three unsigned builds succeeded at fd751c8. The two iPhone bundles
+contain the extension. The portable Swift comparison at 81664fc reported
+zero mismatches across 10,000 drags, 10,000 dock centers, 10,000 scroll
+steps, four article records and three drafts. The artwork test passed
+with the original page pointing to a missing image and only the new
+page supplying a usable icon URL.
+
+### Ten consecutive pin journeys
+
+[51264302302](https://github.com/tobygodat/apple-cloud/actions/runs/51264302302)
+at 608717f ran the unchanged `testPinShortcutToTabBar` ten times in
+one xcodebuild invocation with `INKLING_TEST_ITERATIONS=10`. All ten
+passed in 972.858 seconds, with zero failures or retries. I inspected
+all 30 exported screenshots of pinned Highlights, icons-only Profile
+and the six-tab preview. They exercise the live dock, sheet, relaunch
+and restored switches. They are Blood captures without a corresponding
+Swift run for these three states.
+
+The earlier failure occurred during the first drag from Highlights to
+Library. The dock now keeps button tracking through the pan and can
+finish an outside release. When UIKit reports zero touches at lift,
+the pan commits the last tracked slot instead of selecting again
+from an empty touch centroid. The original failing run lacked gesture
+coordinates, so its exact cause remains unconfirmed.
+
+### Paired settings and lists before the reader merge
+
+[51265906302](https://github.com/tobygodat/apple-cloud/actions/runs/51265906302)
+at 07e7ff1 passed the Swift reference methods (2/2) and Blood methods
+(5/5), including unchanged missing artwork, Library filters and Archive,
+and Profile from every tab. I inspected all 52 captures, including 20
+paired screens and 12 additional journey images. Library filters now
+pack left. The provider name, artwork, completion mark, split Auto
+sample and actual tab preview appear in Light and Dark. The preview
+sat too high in the sheet. Book rows were short and Archive began too
+low. Those offsets were adjusted after this run.
+
+| Differing RGB pixels / 3,162,132 | Light | Dark |
+| --- | ---: | ---: |
+| Inbox | 208,488 | 168,896 |
+| Library | 252,416 | 212,774 |
+| Profile | 289,968 | 168,292 |
+| Customize Tab Bar | 361,878 | 474,307 |
+| Sources | 198,331 | 159,537 |
+| AI Provider | 203,453 | 182,303 |
+| Archive | 151,159 | 112,340 |
+| Highlights | 118,610 | 79,095 |
+| Appearance | 282,966 | 290,567 |
+| Comfortable Inbox | 273,271 | 233,616 |
+
+[51266550239](https://github.com/tobygodat/apple-cloud/actions/runs/51266550239)
+at 81664fc passed 281/281 workspace tests, the 19 loader comparisons,
+Swift's two Mac methods and the Blood settings, account and list harness.
+I inspected 59 PNGs, including 23 pairs. The new `--mac-lists` comparison
+reported 33,501 Light and 38,675 Dark differing pixels in the 578 × 800
+Inbox columns. The 660 × 420 Reading panel differed by 24,318 and 35,250
+pixels respectively. All paired window sizes agreed. Account and Feeds
+still had different insets, title weights and field backgrounds. The
+rendered pages on the right were still the old preview.
+
+### Reader integration
+
+Merged c2ffbf4 at 40e442a. The reader uses the shared loader for web
+previews. Manual restoration uses the saved HTML and the original item
+ID. The new test failed when the code repeated the normal Save Link path,
+then passed with an offline original, preserved archive status, reading
+position and added date. A missing original falls back to the site and
+reports HTTP 503 in the failure fixture. Inbox and Library now expose
+`list-search` and `close-search` after the shared field is laid out.
+
+After merging the reader, Linux check and lint succeeded (13 advisories).
+Release tests passed 29/29 in app, 42/42 in sources and 26/26 in sync.
+The Swift/Blood shell comparison had zero mismatches in 30,008 cases.
+I rebuilt all three unsigned targets and repeated the app tests at
+ffb0024. The simulator and device bundles both include the extension.
+
+[51271014898](https://github.com/tobygodat/apple-cloud/actions/runs/51271014898)
+at f192099 passed 284/284 workspace tests, all 19 Swift/Blood loader
+comparisons, both Swift Mac methods and the Blood Mac proof. That proof
+includes an incoming draft edit between typing and the editor checkpoint.
+I inspected all 59 PNGs, including 23 pairs. Account and Feeds positions
+are closer, with 28,942 and 36,734 differing pixels in Light. The right
+pane now renders the native reader. The Swift Library reference caught
+a loading spinner, so its full-window numbers include that transient
+state. The writer reset the shared search prompt after list layout.
+I moved the Mac prompt update after that step and adjusted settings
+controls and sidebar baselines for a second comparison.
+
+### Phone after the reader merge
+
+[51271118496](https://github.com/tobygodat/apple-cloud/actions/runs/51271118496)
+at f192099 passed 10/11 unchanged methods. Sign-in, sync, feeds and
+Readwise, Profile from every tab, pin editing, interrupted import,
+following and filing, sharing from other sources and Library filters
+and Archive passed. So did the missing-icon, reading-line and reversible
+swipe methods. All 40 images were inspected. The remaining method got
+through filter scrubbing, unread and site selection and chip removal,
+then failed ListJourneys.swift:64. A 14-point rolling tap on Ask did
+not leave the panel open. Keeping the button alive during a dock pan
+made it possible to open the composer on the pan and then immediately
+toggle it off on touch-up. At c4fb575 both paths call the same phone
+open action and only the first call collects the selection.
+
+[51270789497](https://github.com/tobygodat/apple-cloud/actions/runs/51270789497)
+at c794c66 passed 4/8 methods. Readwise backfill and refresh, tab return
+without flitter, ShellPictures and SettingsPictures passed. Search
+accepted typing, returned with Walking still filtered, and cleared on
+close. I inspected 86 images, including 20 against the Swift captures
+from 51265906302. A spare magnifier was visible beside All until search
+opened. At 02e5821 the text field owns that view from the start.
+
+These are the four failures in the unchanged PhoneSnapshots.swift file.
+
+| Method | Last verified | Stop |
+| --- | --- | --- |
+| testEveryScreenInLightAndDark | List, Profile, Customize, Archive, Appearance and Highlights in both tones | 227, the reader's Match tabs to reading paper switch was not hittable |
+| testImportReaderBooksAndFiles | Imported the book and files, opened Walden and marked it finished | 2024, reader archive label did not change to Bring back to Library |
+| testReadSourceNotesAndPreview | Long press restored the picture and icon under the original ID and added date. Offline retry, following a preview link and returning from the browser worked | 1188, Back after opening the external site did not restore the Tide preview title |
+| testReceiveSharedArticle | Extension, offline queue, Details with Copy link, retry and opening the downloaded article worked | 1049, reader archive label did not change to Bring back to Inbox |
+
+Both archive assertions expect the destination. The reader uses the
+shorter “Bring back” label. Those assertions leave the later persistence
+and finish checks unverified. Reader controls and navigation belong to
+the reader implementation. The Swift methods were not changed.
+
+### Mac after the search and settings adjustments
+
+[51273127895](https://github.com/tobygodat/apple-cloud/actions/runs/51273127895)
+at ffb0024 passed 284/284 workspace tests, the two Swift Mac methods and
+the Blood settings, account and list proof. I inspected all 59 PNGs,
+including 23 native-size Swift/Blood pairs. The table shows pairs of list
+columns without the reader and entire frames for the independent panels.
+The links open examples with Swift on the left.
+
+| Screen | Pixels | Differing Light | Differing Dark |
+| --- | ---: | ---: | ---: |
+| Inbox | 462,400 | 33,236 | 38,412 |
+| Feeds in Inbox | 462,400 | 32,838 | 38,013 |
+| Library | 462,400 | 32,604 | 50,532 |
+| Comfortable Inbox | 462,400 | 45,664 | — |
+| [Reading](images/lists/mac-settings-ffb0024.png) | 277,200 | 24,311 | 35,243 |
+| Profile | 303,600 | 24,308 | 24,578 |
+| [Account](images/lists/mac-settings-account-ffb0024.png) | 298,320 | 29,280 | 29,858 |
+| [Archive](images/lists/mac-settings-archive-ffb0024.png) | 289,280 | 19,585 | 19,370 |
+| [Feeds](images/lists/mac-settings-feeds-ffb0024.png) | 290,400 | 36,796 | 37,436 |
+| Highlights | 276,480 | 32,863 | 33,056 |
+| Sign in | 298,320 | 22,769 | 23,043 |
+| Save Link | 92,000 | 9,412 | 25,381 |
+
+The Inbox window including the reader differed at 241,291/1,024,000
+pixels in Light and 245,532 in Dark. The Swift Dark Feeds and Library
+reader captures still showed loading states. The correct search prompt
+is now visible and Highlights has the filled field. Mac text appears
+heavier, the title bar buttons sit higher, the selected sidebar fill
+differs and the field focus, stepper, swatch and segment edges differ.
+Archive has an extra final separator. Swift captured the window server
+and Blood cached AppKit views without ordering a window onscreen.
+
+### Repeated dock verification
+
+[51276318752](https://github.com/tobygodat/apple-cloud/actions/runs/51276318752)
+at 5752937 passed six unchanged executions in 497.397 seconds.
+testSlideAlongAndNarrowTheInbox passed 3/3, covering the two directions
+of rolling taps on Ask and returning to the same article each time.
+testPinShortcutToTabBar passed 3/3, in addition to the earlier ten
+consecutive passes. I inspected the 27 captures. These still show the
+extra search accessory that was removed in the next commit.
+
+### Final paired phone verification
+
+[51276447093](https://github.com/tobygodat/apple-cloud/actions/runs/51276447093)
+at 02e5821 passed Swift 2/2 and Blood 3/3. I inspected all 41 images,
+including the extra search-return capture. The magnifier is gone from
+the filter strip. Search accepts typing, keeps the query across the
+reader and two other tabs, and closes back to the full list. The pairs
+below are the original 1,206 × 2,622 captures side by side, Swift first.
+Each count compares one full frame without alignment or resizing.
+
+| Differing RGB pixels / 3,162,132 | Light | Dark |
+| --- | ---: | ---: |
+| Inbox | 208,488 | 168,896 |
+| [Library](images/lists/iphone-library-02e5821.png) | 214,397 | 174,785 |
+| Profile | 283,661 | 161,858 |
+| [Customize Tab Bar](images/lists/iphone-customize-tab-bar-02e5821.png) | 162,759 | 394,286 |
+| Sources | 198,331 | 159,537 |
+| [AI Provider](images/lists/iphone-provider-02e5821.png) | 132,794 | 120,036 |
+| [Archive](images/lists/iphone-archive-02e5821.png) | 118,627 | 80,130 |
+| Highlights | 118,610 | 79,095 |
+| Appearance | 281,600 | 289,201 |
+| Comfortable Inbox | 273,271 | 233,616 |
+
+The preview, Library filters, provider fields and Archive row now have
+the Swift structure. Remaining differences include list and settings
+baselines, title and symbol weights, the Profile badge, row rules, dark
+sheet and back-button tint, switch and menu styling, and Comfortable
+excerpt wrapping. The first dark Customize image also differs in the
+area behind the top of the sheet. There are no pixel-identical pairs.
+
+Across the merged runs, 8/11 original phone methods passed end to end,
+as did all four shell methods and the additional tab-return method.
+The additional restoration method got through the original-image checks.
+The four remaining reader stops are listed above. I did not exercise a
+real account, OAuth provider, paid API, production Keychain, a signed
+App Group or physical hardware. The share journey ran with a local
+fixture and an isolated Simulator group. No Swift journeys changed.
+
+Linux check, lint (13 advisories), app release tests (29/29), the 30,008
+shell comparisons (zero mismatches) and all three unsigned builds were
+repeated at 02e5821. The final Mac workspace and screenshot run preceded
+the last two phone-specific changes. There was no server, host service,
+sync protocol or on-disk schema change. The app and extension must have
+matching App Group entitlements when provisioned. A link detected in
+text without a scheme uses HTTPS. Explicit HTTP remains HTTP.

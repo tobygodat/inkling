@@ -697,6 +697,61 @@ priv fn handle_line(line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys
     if op == "moved_check" {
         return handle_moved_check(cur)
     }
+    if op == "parse_epub" {
+        let file_path = try { cur.field("file_path")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing file_path") }
+        let raw = try { std.sys.Fs.read(file_path)? } catch { std.sys.IoError { .. } => return err_json("read failed") }
+        let res: Result<(u64, u64), str> = try {
+            let p = books.epub.parse(raw.view_of(), "")?
+            Result<(u64, u64), str>.Ok((p.chapters.len(), p.images.len()))
+        } catch {
+            books.epub.EpubError { message } => Result<(u64, u64), str>.Err(message)
+        }
+        return match res {
+            .Ok((ch, img)) => "{\"ok\":true,\"chapters\":$ch,\"images\":$img}"
+            .Err(msg) => err_json(msg)
+        }
+    }
+    if op == "parse_article" {
+        let html_path = try { cur.field("html_path")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing html_path") }
+        let url = try { cur.field("url")?.as_str()? } catch { std.json.Bad { .. } => "https://example.com/article" }
+        let raw = try { std.sys.Fs.read(html_path)? } catch { std.sys.IoError { .. } => return err_json("read failed") }
+        let html_str = std.text.from_utf8_lossy(raw.view_of())
+        let res: Result<u64, str> = provide { books.import.NoImages, importing.Article } {
+            try {
+                let p = books.import.ArticleParser.parse(url, html_str, false)?
+                Result<u64, str>.Ok(p.book.chapters.len())
+            } catch {
+                books.import.ImportError.BadArticle { why } => Result<u64, str>.Err(why)
+                books.import.ImportError.Unreadable { why } => Result<u64, str>.Err(why)
+                _ => Result<u64, str>.Err("article error")
+            }
+        }
+        return match res {
+            .Ok(ch) => "{\"ok\":true,\"chapters\":$ch}"
+            .Err(msg) => err_json(msg)
+        }
+    }
+    if op == "parse_pdf" {
+        let file_path = try { cur.field("file_path")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing file_path") }
+        let raw = try { std.sys.Fs.read(file_path)? } catch { std.sys.IoError { .. } => return err_json("read failed") }
+        let res: Result<u64, str> = try {
+            let p = books.import.PdfParser.parse(raw.view_of())?
+            Result<u64, str>.Ok(p.chapters.len())
+        } catch {
+            books.import.PdfError.NoText => Result<u64, str>.Err("NoText")
+            books.import.PdfError.Unreadable { why } => Result<u64, str>.Err(why)
+        }
+        return match res {
+            .Ok(ch) => "{\"ok\":true,\"chapters\":$ch}"
+            .Err(msg) => err_json(msg)
+        }
+    }
+    if op == "fuzz_pdf_pure" {
+        let file_path = try { cur.field("file_path")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing file_path") }
+        let raw = try { std.sys.Fs.read(file_path)? } catch { std.sys.IoError { .. } => return err_json("read failed") }
+        let n = pdftext.fuzz_pure(raw.view_of())
+        return "{\"ok\":true,\"tokens\":$n}"
+    }
     err_json("unknown op: $op")
 }
 

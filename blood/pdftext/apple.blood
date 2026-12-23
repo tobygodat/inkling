@@ -13,6 +13,7 @@ pub extern service CG {
     fn length(o: u64) -> u64 = "CFDataGetLength";
     fn copy(o: u64, move range: Range, @ptr mut dst: [u8]) = "CFDataGetBytes";
     fn provider(data: u64) -> u64 = "CGDataProviderCreateWithCFData";
+    fn provider_nocopy(info: u64, bytes: [u8], release_cb: u64) -> u64 = "CGDataProviderCreateWithData";
     fn drop_provider(p: u64) = "CGDataProviderRelease";
     fn document(p: u64) -> u64 = "CGPDFDocumentCreateWithProvider";
     fn close(d: u64) = "CGPDFDocumentRelease";
@@ -115,10 +116,13 @@ fn destinations(root: u64,key: std.crypto.SipKey) -> std.SecureMap<str,u64> need
     if tree == 0 { tree = dict(dict(root,c"Names"),c"Dests") }
     if tree == 0 { return dests }
     let pending: Vec<u64> = [tree]
+    let seen = std.SecureMap.with_key<u64,bool>(key)
     let remaining = 32768u64
     let bytes = 8388608u64
     while !pending.is_empty() {
         let node = pending.pop() ?? break
+        if seen.contains(node) { continue }
+        seen.insert(node,true)
         let kids = array(node,c"Kids")
         if kids != 0 {
             if CG.count(kids) > remaining { break }
@@ -206,7 +210,7 @@ fn outline(d: u64,ids: std.SecureMap<u64,u64>,key: std.crypto.SipKey) -> Vec<Sta
     starts
 }
 
-fn read_page(page: u64,key: std.crypto.SipKey,mut budget: u64) -> str needs { CG } fails { PdfError } {
+fn read_page(page: u64,key: std.crypto.SipKey,mut cache: FontCache,mut budget: u64) -> str needs { CG } fails { PdfError } {
     let media = inherited(page,c"MediaBox",true)
     let out = Output { text: std.text.Builder.new(),height: at(media,3)-at(media,1),last_y: 0.0,last_end: 100000.0 }
     let s = 0u64
@@ -219,11 +223,14 @@ fn read_page(page: u64,key: std.crypto.SipKey,mut budget: u64) -> str needs { CG
         for i in 0..CG.count(parts) {
             if !CG.part(parts,i,mut s) { fail .Unreadable }
             let b = stream_bytes(s,mut budget)?
+            if data.len()+b.len()+1 > 33554432 { fail .Unreadable }
             data.push_bytes(b.view_of())
             data.push_byte(10)
         }
     }
-    content(data.view_of(),inherited(page,c"Resources",false),key,mut budget,mut out,0)?
+    let active_forms: Vec<u64> = []
+    let form_calls = 0u64
+    content(data.view_of(),inherited(page,c"Resources",false),key,mut cache,mut active_forms,mut form_calls,mut budget,mut out,0)?
     if out.text.len() > budget { fail .Unreadable }
     budget -= out.text.len()
     out.text.to_str()
@@ -235,10 +242,7 @@ pub fn parse(bytes: [u8]) -> Parsed needs { CG } fails { PdfError } {
     let seed: [u8;16] = [0u8;16]
     if CG.random(0,16,mut seed) != 0 { fail .Unreadable }
     let key = std.crypto.SipKey.from_bytes(seed)
-    let data = CG.data(0,bytes)
-    if data == 0 { fail .Unreadable }
-    defer CG.release(data)
-    let provider = CG.provider(data)
+    let provider = CG.provider_nocopy(0,bytes,0)
     if provider == 0 { fail .Unreadable }
     defer CG.drop_provider(provider)
     let doc = CG.document(provider)
@@ -248,6 +252,7 @@ pub fn parse(bytes: [u8]) -> Parsed needs { CG } fails { PdfError } {
     let count = CG.pages(doc)
     if count > 32768 { fail .Unreadable }
     let budget = 268435456u64
+    let cache = FontCache { fonts: [], ids: std.SecureMap.with_key<u64,u64>(key) }
     let pages: Vec<str> = []
     let ids = std.SecureMap.with_key<u64,u64>(key)
     for i in 0..count {
@@ -256,7 +261,7 @@ pub fn parse(bytes: [u8]) -> Parsed needs { CG } fails { PdfError } {
         let page = CG.dictionary(p)
         if page == 0 { fail .Unreadable }
         ids.insert(page,i)
-        pages.push(read_page(page,key,mut budget)?)
+        pages.push(read_page(page,key,mut cache,mut budget)?)
     }
     let parts = sections(pages,outline(doc,ids,key),key)?
     let info = CG.info(doc)

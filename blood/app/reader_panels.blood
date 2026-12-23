@@ -1,5 +1,20 @@
 namespace app
 
+priv fn reader_archive_label(article:bool,library:bool,archived:bool) -> str {
+    if archived { if library { "Bring back to Library" } else { "Bring back to Inbox" } }
+    else if article { "Archive article" }
+    else { "Archive book" }
+}
+
+test "archive-from-reader label matches book, library article and inbox article states" {
+    assert reader_archive_label(false,true,false) == "Archive book"
+    assert reader_archive_label(false,true,true) == "Bring back to Library"
+    assert reader_archive_label(true,false,false) == "Archive article"
+    assert reader_archive_label(true,false,true) == "Bring back to Inbox"
+    assert reader_archive_label(true,true,false) == "Archive article"
+    assert reader_archive_label(true,true,true) == "Bring back to Library"
+}
+
 pub fn reader_update(db:native.Obj,tag:u64) -> bool needs { native.Apple,std.sys.Fs,std.sys.Clock } {
     let item=node(db,"reader.item")
     let dir=directory(db)
@@ -28,7 +43,8 @@ pub fn reader_update(db:native.Obj,tag:u64) -> bool needs { native.Apple,std.sys
             lib.set_position(id,pos) ?? return false
             save(item,"chapter",pos.chapter.to_f64())
             save(item,"fraction",pos.fraction.to_f64())
-            save(item,"progress",pos.fraction.to_f64())
+            save(item,"progress",if lib.entry(id) is .Some(e) { e.progress().to_f64() } else { pos.fraction.to_f64() })
+            save(db,"movedReader",0.0)
             if done && native.phone() { let _=reader_record(db,217) }
             reader_status(db)
         }
@@ -57,7 +73,7 @@ pub fn reader_update(db:native.Obj,tag:u64) -> bool needs { native.Apple,std.sys
     let s=core.store.Settings.load(dir)
     let a=s.look(.Reading)
     let path="$dir/settings.json"
-    let old=if std.sys.Fs.exists(path) ?? return false { core.files.read(path) ?? return false } else { "{}" }
+    let old=if std.sys.Fs.exists(path) ?? return false { core.files.read(path) ?? return false } else { r#"{"provider":"Claude"}"# }
     let key="mode"
     let raw=""
     if tag<=225 { raw="\"${["light","paper","sepia","sage","dusk","night"][tag-220]}\"" }
@@ -165,7 +181,8 @@ pub fn reader_panel(root:native.Obj,l:Layout,base:native.Palette) needs { native
         reader_label(page,p,native.frame(20.0,100.0,w-40.0,36.0),"","${(progress*100.0+0.5).to_u64()}% · ${std.f64.ceil(value(item,"minutes")*(1.0-progress)).to_u64()} min left",14.0)
         reader_label(page,p,native.frame(w/2.0,100.0,w/2.0-8.0,36.0),"time-in-item","${reading_duration(value(db,"reader.spent"))} spent reading",13.0)
         let article=value(m,"reader.article")==1.0
-        let archive=if value(item,"archived")==1.0 { "Bring back" } else if article { "Archive article" } else { "Archive book" }
+        let library=!article || value(db,"tab")==1.0 || source_catalog(db).destinations.get_cloned(native.text(node(item,"id")))==.Some(.Library)
+        let archive=reader_archive_label(article,library,value(item,"archived")==1.0)
         let _=reader_button(root,page,p,native.frame(12.0,142.0,w/2.0-12.0,48.0),"archive-from-reader",archive,210)
         if phone && article && node(m,"reader.source")!=native.nil() {
             let share=reader_button(root,page,p,native.frame(w-102.0,8.0,44.0,44.0),"share-article","",251)
