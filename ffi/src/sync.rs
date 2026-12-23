@@ -118,6 +118,8 @@ pub struct SyncClient {
     server: String,
     keys: Box<dyn KeyStore>,
     state: Mutex<sync::State>,
+    /// Imports `library.json` lists that the server still has to hear about, in the next `fetch`.
+    settled: Mutex<Vec<sync::library::Settled>>,
     headless: bool,
 }
 
@@ -136,6 +138,7 @@ impl SyncClient {
             server: server.to_string(),
             keys: inkling_core::default_keys(),
             state: Mutex::new(state),
+            settled: Mutex::default(),
             headless: inkling_core::headless(),
         })
     }
@@ -152,6 +155,7 @@ impl SyncClient {
             server: FAKE_SERVER.to_string(),
             keys: Box::new(MemoryKeys::default()),
             state: Mutex::new(state),
+            settled: Mutex::default(),
             headless: true,
         })
     }
@@ -227,8 +231,12 @@ impl SyncClient {
     pub fn fetch(&self) -> Result<Arc<PendingSync>, InklingError> {
         let mut sign_in = SignIn::load(self.keys.as_ref()).ok_or(InklingError::SignedOut)?;
         let state = self.state_lock().clone();
-        match sync::run(self.transport.as_ref(), &mut sign_in, &state, &self.paths) {
-            Ok(synced) => Ok(Arc::new(PendingSync { inner: Mutex::new(Some((sign_in, synced))) })),
+        let settled = self.settled.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        match sync::run(self.transport.as_ref(), &mut sign_in, &state, &self.paths, &settled) {
+            Ok(synced) => {
+                self.settled.lock().unwrap_or_else(|p| p.into_inner()).retain(|item| !settled.contains(item));
+                Ok(Arc::new(PendingSync { inner: Mutex::new(Some((sign_in, synced))) }))
+            }
             Err(sync::Error::SignedOut) => {
                 let _ = self.keys.remove(Secret::ServerSignIn);
                 Err(InklingError::SignedOut)
@@ -309,6 +317,7 @@ impl SyncClient {
                 imported_count += 1;
             }
         }
+        self.settled.lock().unwrap_or_else(|p| p.into_inner()).extend(synced.library.settled);
 
         Ok(SyncReport {
             touched_docs,
@@ -522,6 +531,42 @@ mod tests {
         assert!(!mac_sync.disconnect_readwise().unwrap());
         mac_sync.sign_out().unwrap();
         assert!(!mac_sync.is_signed_in());
+    }
+
+    #[test]
+    fn an_import_the_index_never_got_comes_back_until_it_does() {
+        let root = tempfile::tempdir().unwrap();
+        let path = |name: &str| root.path().join(name).to_string_lossy().into_owned();
+        let words = "The tide came in slowly over the flats, and the birds lifted as it reached them. ".repeat(8);
+        let html = format!("<html><head><title>Tide</title></head><body><article><h1>Tide</h1><p>{words}</p></article></body></html>");
+        stage_fake_incoming(path("server.json"), "save".into(), "queue".into(), "https://shore.example/tide".into(), Some("Tide".into()), html);
+
+        let lib = Library::open(path("mac")).unwrap();
+        let docs = DocumentStore::open(path("mac")).unwrap();
+        let client = SyncClient::open_fake(path("mac"), "mac".into(), path("server.json"));
+        sign_in_device(&client);
+        let sync = || client.apply(client.fetch().unwrap(), lib.clone(), docs.clone(), None, vec![]);
+
+        // The app quits between the fetch and recording it.
+        drop(client.fetch().unwrap());
+
+        // Then the index can't be written, twice, as on a full disk.
+        let index = root.path().join("mac/library/library.json");
+        for _ in 0..2 {
+            let pending = client.fetch().unwrap();
+            let kept = fs::read(&index).ok();
+            let _ = fs::remove_file(&index);
+            fs::create_dir(&index).unwrap();
+            assert!(client.apply(pending, lib.clone(), docs.clone(), None, vec![]).is_err());
+            fs::remove_dir(&index).unwrap();
+            if let Some(kept) = kept {
+                fs::write(&index, kept).unwrap();
+            }
+        }
+
+        assert_eq!(sync().unwrap().imported_count, 1);
+        assert_eq!(Library::open(path("mac")).unwrap().items().len(), 1, "the index on disk has it");
+        assert_eq!(sync().unwrap().imported_count, 0, "and then the server lets go of its copy");
     }
 
     fn walk_files(dir: &std::path::Path) -> Vec<PathBuf> {

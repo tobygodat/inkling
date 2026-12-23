@@ -218,7 +218,11 @@ impl Library {
                     newsletter: book.newsletter,
                 };
                 self.entries.insert(0, entry);
-                self.save()?;
+                if let Err(e) = self.save() {
+                    // Listed only in memory, it would look added already the next time and never be saved.
+                    self.entries.remove(0);
+                    return Err(e);
+                }
                 0
             }
         };
@@ -811,8 +815,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path).inspect_err(|_| {
+    fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path)).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })
 }

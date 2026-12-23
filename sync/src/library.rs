@@ -13,13 +13,14 @@
 use crate::api::{Api, Body};
 use crate::transport::MAX_FILE_BYTES;
 use crate::{Error, Method};
+use inkling_books::import::ImportError;
 use inkling_books::library::{book_path, write_atomic};
 use inkling_books::{Book, BookId, Entry, Format, Highlight, Library, Position, Prepared, highlights, import};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
+use std::{fs, io};
 
 mod artwork;
 
@@ -96,12 +97,31 @@ pub struct Outcome {
     pub positions: Vec<(BookId, Position, u64)>,
     /// Readwise uploads, saved URLs, feed items and newsletters, parsed and stored.
     pub imported: Vec<Prepared>,
+    /// What to tell the server about `imported`, through [`settle`], once the index has them.
+    pub settled: Vec<Settled>,
     /// Missing artwork found for existing articles. Never count it as a new import.
     pub artwork: Vec<Prepared>,
     /// Merged highlights to save for books that received highlights from another device.
     pub highlights: Vec<(BookId, Vec<Highlight>)>,
     /// Books that couldn't go up or come down, with why. The rest carry on.
     pub problems: Vec<String>,
+}
+
+/// A staged item whose book this device has. The server deletes its only copy when it is told, so
+/// it is told once `library.json` lists the book, never before.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settled {
+    path: String,
+    book: BookId,
+}
+
+/// Tells the server which staged items are safely in this device's library. Told twice, it changes
+/// nothing; never told, the item waits and is imported again.
+pub fn settle(api: &Api, settled: &[Settled]) -> Result<(), Error> {
+    for item in settled {
+        api.send(Method::Post, &item.path, Body::Json(json!({ "state": "imported", "book_id": item.book.0 })))?;
+    }
+    Ok(())
 }
 
 /// Brings the library in `dir` and the server into step. A book that can't move is a problem
@@ -162,81 +182,75 @@ pub fn sync(api: &Api, dir: &Path) -> Result<Outcome, Error> {
     // the server so Readwise always has the book's title, author and source URL.
     sync_highlights(api, dir, &entries, &out.books, &on_server, &mut out.highlights)?;
 
-    // Once any item has been settled on the server, never drop `out` on a later network error:
-    // the server already deleted its staged file, so the app must still record `out.imported`.
     for item in listing.inbox.iter().filter(|i| i.state == "waiting") {
-        let bytes = match api.send(Method::Get, &format!("/v1/inbox/{}/file", item.readwise_id), Body::None) {
-            Ok(bytes) => bytes,
-            // Another device took it first.
-            Err(Error::Refused { status: 404, .. }) => continue,
-            Err(e) if !out.imported.is_empty() => {
-                out.problems.push(format!("Inbox sync stopped early: {e}"));
-                return Ok(out);
-            }
-            Err(e) => return Err(e),
-        };
-        let settled = match import_upload(dir, item, &bytes) {
-            Ok(prepared) => {
-                let settled = json!({ "state": "imported", "book_id": prepared.id.0 });
-                out.imported.push(prepared);
-                settled
-            }
-            Err(why) => json!({ "state": "failed", "error": why }),
-        };
-        if let Err(e) = api.send(Method::Post, &format!("/v1/inbox/{}", item.readwise_id), Body::Json(settled)) {
-            if !out.imported.is_empty() {
-                out.problems.push(format!("Inbox item couldn't be settled: {e}"));
-                return Ok(out);
-            }
-            return Err(e);
+        let path = format!("/v1/inbox/{}", item.readwise_id);
+        if !take(api, path, "Readwise upload", &mut out, |bytes| import_upload(dir, item, bytes))? {
+            return Ok(out);
         }
     }
-
     for item in listing.incoming.iter().filter(|i| i.state == "waiting") {
-        let bytes = match api.send(Method::Get, &format!("/v1/incoming/{}/file", item.id), Body::None) {
-            Ok(bytes) => bytes,
-            // Another device settled it first.
-            Err(Error::Refused { status: 404, .. }) => continue,
-            Err(e) if !out.imported.is_empty() => {
-                out.problems.push(format!("Incoming sync stopped early: {e}"));
-                return Ok(out);
-            }
-            Err(e) => return Err(e),
-        };
-        let settled = match import_incoming(api, dir, item, &bytes) {
-            Ok(prepared) => {
-                let settled = json!({ "state": "imported", "book_id": prepared.id.0 });
-                out.imported.push(prepared);
-                settled
-            }
-            Err(why) => json!({ "state": "failed", "error": why }),
-        };
-        if let Err(e) = api.send(Method::Post, &format!("/v1/incoming/{}", item.id), Body::Json(settled)) {
-            if !out.imported.is_empty() {
-                out.problems.push(format!("Incoming item couldn't be settled: {e}"));
-                return Ok(out);
-            }
-            return Err(e);
+        let path = format!("/v1/incoming/{}", item.id);
+        if !take(api, path, item.title.as_deref().unwrap_or(&item.url), &mut out, |bytes| import_incoming(api, dir, item, bytes))? {
+            return Ok(out);
         }
     }
 
     Ok(out)
 }
 
+/// Imports one staged item, and says whether to go on to the next. An item that can't be read is
+/// settled as failed; one this device couldn't store stays on the server for the next sync. A
+/// network error after an import ends the pass early, so the app still records what it brought.
+fn take(
+    api: &Api,
+    path: String,
+    name: &str,
+    out: &mut Outcome,
+    import: impl FnOnce(&[u8]) -> Result<Prepared, ImportError>,
+) -> Result<bool, Error> {
+    let bytes = match api.send(Method::Get, &format!("{path}/file"), Body::None) {
+        Ok(bytes) => bytes,
+        // Another device took it first.
+        Err(Error::Refused { status: 404, .. }) => return Ok(true),
+        Err(e) if !out.imported.is_empty() => {
+            out.problems.push(format!("Sync stopped before {name}: {e}"));
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    match import(&bytes) {
+        Ok(prepared) => {
+            out.settled.push(Settled { path, book: prepared.id.clone() });
+            out.imported.push(prepared);
+        }
+        Err(ImportError::Unreadable(why)) => out.problems.push(format!("{name} couldn't be stored, so it waits on the server: {why}")),
+        Err(bad) => match api.send(Method::Post, &path, Body::Json(json!({ "state": "failed", "error": bad.to_string() }))) {
+            Ok(_) => {}
+            Err(e) if !out.imported.is_empty() => {
+                out.problems.push(format!("Sync stopped at {name}: {e}"));
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        },
+    }
+    Ok(true)
+}
+
 /// Parses a Readwise upload into the library's folder, as Add would.
-fn import_upload(dir: &Path, item: &InboxItem, bytes: &[u8]) -> Result<Prepared, String> {
+fn import_upload(dir: &Path, item: &InboxItem, bytes: &[u8]) -> Result<Prepared, ImportError> {
+    let unreadable = |e: io::Error| ImportError::Unreadable(e.to_string());
     let extension = if item.category == "pdf" { "pdf" } else { "epub" };
     let incoming = dir.join("incoming");
-    fs::create_dir_all(&incoming).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&incoming).map_err(unreadable)?;
     let file = incoming.join(format!("{}.{extension}", import::book_id(bytes).0));
-    write_atomic(&file, bytes).map_err(|e| e.to_string())?;
-    let prepared = inkling_books::prepare(dir, &file).map_err(|e| e.to_string());
+    write_atomic(&file, bytes).map_err(unreadable)?;
+    let prepared = inkling_books::prepare(dir, &file);
     let _ = fs::remove_file(&file);
     prepared
 }
 
 /// Parses a staged HTML article (from `/save`, a feed, or a newsletter) with `inkling-books`.
-fn import_incoming(api: &Api, dir: &Path, item: &IncomingItem, bytes: &[u8]) -> Result<Prepared, String> {
+fn import_incoming(api: &Api, dir: &Path, item: &IncomingItem, bytes: &[u8]) -> Result<Prepared, ImportError> {
     let html = String::from_utf8_lossy(bytes);
     let transport = api.transport();
     let mut fetch_picture = |url: &str| {
@@ -246,7 +260,7 @@ fn import_incoming(api: &Api, dir: &Path, item: &IncomingItem, bytes: &[u8]) -> 
         let response = transport.send(Method::Get, url, &[], None).ok()?;
         (200..300).contains(&response.status).then_some(response.body)
     };
-    let mut prepared = inkling_books::prepare_article(dir, &item.url, &html, &mut fetch_picture).map_err(|e| e.to_string())?;
+    let mut prepared = inkling_books::prepare_article(dir, &item.url, &html, &mut fetch_picture)?;
     if prepared.author.is_none() {
         prepared.author = item.author.clone();
     }
@@ -590,6 +604,7 @@ mod tests {
         for prepared in first.imported {
             mac_lib.add(&prepared).unwrap();
         }
+        settle(&api, &first.settled).unwrap();
         let saved = mac_lib.entries().iter().find(|e| e.title == "Notes on the tide").unwrap().clone();
         let letter = mac_lib.entries().iter().find(|e| e.title == "Sunday Dispatch").unwrap().clone();
         assert_eq!((saved.format, saved.inbox, saved.newsletter, saved.site.as_deref()), (Format::Article, false, false, Some("The Shore")));
@@ -669,13 +684,14 @@ mod tests {
         let retried = sync(&api, mac.path()).unwrap();
         assert_eq!(retried.imported.len(), 1);
         assert_eq!(retried.imported[0].title, "Tide");
+        settle(&api, &retried.settled).unwrap();
         assert_eq!(sync(&api, mac.path()).unwrap(), Outcome::default());
         assert_eq!(sync(&api, phone.path()).unwrap().highlights, vec![(tides.id, all)]);
         assert_eq!(*flaky.sizes.lock().unwrap(), [500, 1, 1]);
     }
 
     #[test]
-    fn network_failure_after_settling_an_incoming_item_never_loses_it() {
+    fn network_failure_after_importing_an_incoming_item_never_loses_it() {
         use crate::transport::{Response, Transport};
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -708,12 +724,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut library = Library::open(dir.path()).unwrap();
 
-        // First sync settles First, then goes offline on Second: First is STILL returned and recorded.
+        // First sync imports First, then goes offline on Second: First is still returned and recorded.
         let partial = sync(&api, dir.path()).unwrap();
         assert_eq!(partial.imported.len(), 1);
         assert_eq!(partial.imported[0].title, "First");
         assert!(!partial.problems.is_empty());
         library.add(&partial.imported[0]).unwrap();
+        settle(&api, &partial.settled).unwrap();
 
         // Second sync recovers and imports Second as well; neither article is lost.
         let rest = sync(&api, dir.path()).unwrap();
@@ -721,5 +738,37 @@ mod tests {
         assert_eq!(rest.imported[0].title, "Second");
         library.add(&rest.imported[0]).unwrap();
         assert_eq!(library.entries().len(), 2);
+    }
+
+    #[test]
+    fn an_item_this_device_cannot_store_waits_and_one_nobody_can_read_does_not() {
+        let fake = Fake::memory();
+        let api = signed_api(&fake);
+        let words = "The tide came in slowly over the flats, and the birds lifted as it reached them. ".repeat(8);
+        let html = format!("<html><head><title>Tide</title></head><body><article><h1>Tide</h1><p>{words}</p></article></body></html>");
+        fake.stage_incoming("save", "queue", "https://shore.example/tide", Some("Tide"), html.as_bytes());
+        fake.stage_incoming("save", "queue", "https://shore.example/empty", Some("Empty"), b"<html></html>");
+        fake.stage_upload("9", "epub", b"no book");
+
+        // Files where the library's folders belong fail every write, as a full disk would.
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = ["originals", "incoming"].map(|name| dir.path().join(name));
+        for path in &blocked {
+            fs::write(path, b"").unwrap();
+        }
+        let states = || fake.with(|s| (s.inbox[0].state.clone(), s.incoming[0].state.clone(), s.incoming[1].state.clone()));
+        let failed = sync(&api, dir.path()).unwrap();
+        assert!(failed.imported.is_empty() && failed.settled.is_empty());
+        assert_eq!(failed.problems.len(), 2, "{:?}", failed.problems);
+        assert_eq!(states(), ("waiting".into(), "waiting".into(), "failed".into()));
+
+        for path in &blocked {
+            fs::remove_file(path).unwrap();
+        }
+        let stored = sync(&api, dir.path()).unwrap();
+        assert_eq!(stored.imported.len(), 1);
+        assert_eq!(states(), ("failed".into(), "waiting".into(), "failed".into()), "the server keeps its copy until the index has the book");
+        settle(&api, &stored.settled).unwrap();
+        assert_eq!(states().1, "imported");
     }
 }

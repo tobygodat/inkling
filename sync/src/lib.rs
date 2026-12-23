@@ -78,9 +78,17 @@ pub struct Synced {
 /// One sync of everything: the documents in `paths`, its library, and Readwise's state. It runs
 /// off the UI thread and changes nothing the app owns: [`documents::apply`] and the library's own
 /// methods record the outcome. `sign_in` may come back with a new refresh token, to keep.
-pub fn run(transport: &dyn Transport, sign_in: &mut SignIn, state: &documents::State, paths: &inkling_core::Paths) -> Result<Synced, Error> {
+/// `settled` is what earlier runs imported and the app has recorded since.
+pub fn run(
+    transport: &dyn Transport,
+    sign_in: &mut SignIn,
+    state: &documents::State,
+    paths: &inkling_core::Paths,
+    settled: &[library::Settled],
+) -> Result<Synced, Error> {
     let token = sign_in.token(transport)?;
     let api = Api::new(transport, &sign_in.server, token);
+    library::settle(&api, settled)?;
     let folder = inkling_core::Documents::new(paths);
     let locals: Vec<documents::Local> = folder
         .list()
@@ -98,8 +106,6 @@ pub fn run(transport: &dyn Transport, sign_in: &mut SignIn, state: &documents::S
         }
         n.to_string()
     })?;
-    // Readwise status goes before `library::sync` so no network call follows settling inbox or
-    // incoming items (which deletes their staged files on the server).
     let readwise = api.json::<serde_json::Value>(Method::Get, "/v1/readwise", api::Body::None)?["connected"].as_bool().unwrap_or(false);
     let library = library::sync(&api, &paths.dir.join("library"))?;
     Ok(Synced { documents, library, readwise })
@@ -227,10 +233,9 @@ mod tests {
         let state = load_state(&paths, "mac");
 
         let flaky = DropReadwiseOnce { inner: &fake, dropped: AtomicBool::new(false) };
-        assert!(matches!(run(&flaky, &mut sign_in, &state, &paths), Err(Error::Offline)));
+        assert!(matches!(run(&flaky, &mut sign_in, &state, &paths, &[]), Err(Error::Offline)));
 
-        // Because `/v1/readwise` ran before `library::sync`, the staged item wasn't settled yet and imports on retry.
-        let recovered = run(&flaky, &mut sign_in, &state, &paths).unwrap();
+        let recovered = run(&flaky, &mut sign_in, &state, &paths, &[]).unwrap();
         assert_eq!(recovered.library.imported.len(), 1);
         assert_eq!(recovered.library.imported[0].title, "Safe Save");
     }

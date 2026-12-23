@@ -164,6 +164,14 @@ impl Fake {
         });
         id
     }
+
+    /// Stages an EPUB or PDF as one sent from Readwise.
+    pub fn stage_upload(&self, id: &str, category: &str, bytes: &[u8]) {
+        self.with(|state| {
+            state.files.insert(format!("inbox/{id}"), STANDARD.encode(bytes));
+            state.inbox.push(InboxItem { readwise_id: id.into(), category: category.into(), state: "waiting".into(), ..InboxItem::default() });
+        });
+    }
 }
 
 impl Transport for Fake {
