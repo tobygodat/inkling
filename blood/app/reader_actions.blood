@@ -394,7 +394,7 @@ pub fn reader_event(move root:native.Obj,move cmd:native.Obj,move sender:native.
         else if cmd==native.Apple.sel(c"readerStop:") { reader_voice_stop(store(root)); refresh(root,false) }
         else if cmd==native.Apple.sel(c"readerTouched:") { save(store(root),"reader.follow",0.0) }
         else if cmd==native.Apple.sel(c"readerPick:") { reader_pick(root,sender) }
-        else if cmd==native.Apple.sel(c"readerSlice:") { reader_slice(root) }
+        else if cmd==native.Apple.sel(c"readerSlice:") { reader_slice(root); reader_warm_selection(store(root)) }
         else if cmd==native.Apple.sel(c"readerScroll:") { reader_scrolled(root) }
         else if cmd==native.Apple.sel(c"readerPan:") { reader_pan(root,sender) }
         else if cmd==native.Apple.sel(c"readerTap:") { reader_tap(root,sender) }
@@ -402,6 +402,27 @@ pub fn reader_event(move root:native.Obj,move cmd:native.Obj,move sender:native.
         else if cmd==native.Apple.sel(c"readerResumeSweep:") && sender==node(store(root),"reader.sweep") { native.set(sender,c"setPaused:",native.nil()) }
         else if cmd==native.Apple.sel(c"readerSweep:") { reader_sweep(store(root)) }
         else if cmd==native.Apple.sel(c"readerWash:") { reader_wash(store(root),sender) }
+    }
+}
+
+/// Pre-warm UIKit's text-selection / input-system first-responder setup once the reading
+/// page is frontmost and laid out. Otherwise on iOS 26 the first long press on a cold
+/// process can stall >1.2s inside UITextView's lazy text-interaction startup, turning a
+/// press-and-hold into a tap before UIVariableDelayLoupeGesture's timer can fire.
+pub fn reader_warm_selection(db:native.Obj) needs { native.Apple } {
+    if !native.phone() { return }
+    let m=node(db,"reader.model")
+    if value(db,"page")!=1.0 || value(db,"target")!=1.0 || value(db,"tab")==2.0 ||
+        value(db,"reader.panel")!=0.0 || value(db,"asking")!=0.0 || value(db,"adding")!=0.0 ||
+        m==native.nil() || node(m,"reader.goal")!=native.nil() { return }
+    let view=node(db,"reader")
+    if view==native.nil() || native.get(view,c"window")==native.nil() || native.get(view,c"isFirstResponder").bits()!=0 { return }
+    native.set(view,c"setAutocorrectionType:",native.num(1))
+    native.set(view,c"setSpellCheckingType:",native.num(1))
+    let y=bounds(view).y
+    let _=native.get(view,c"becomeFirstResponder")
+    if std.f64.abs(bounds(view).y-y)>0.5 {
+        native.Apple.size(view,native.Apple.sel(c"setContentOffset:"),native.Size { w:0.0,h:y })
     }
 }
 
