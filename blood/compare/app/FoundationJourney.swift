@@ -68,3 +68,28 @@ final class FoundationJourney: XCTestCase {
         add(shot)
     }
 }
+
+/// The same shell-only captures run against both executables on one simulator.
+final class ShellPictures: XCTestCase {
+    @MainActor func testInbox() {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        for tone in ["light", "dark"] {
+            let app = XCUIApplication()
+            app.launchEnvironment = [
+                "INKLING_SNAPSHOTS": "YES", "INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": tone,
+                "INKLING_DEMO": env["INKLING_DEMO"] ?? "", "INKLING_FIXTURES": env["INKLING_FIXTURES"] ?? "",
+                "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString,
+            ]
+            app.launch()
+            let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'item-Walking'")).firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 30))
+            sleep(1)
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = "\(tone)-shell"
+            shot.lifetime = .keepAlways
+            add(shot)
+            app.terminate()
+        }
+    }
+}

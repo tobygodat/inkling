@@ -1,0 +1,29 @@
+#!/bin/bash
+# From the repository root, on the disposable macOS runner only.
+set -euo pipefail
+: "${OUT:?set by mac-run.sh}"
+export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$HOME/.blood/bin:$PATH"
+export INKLING_SNAPSHOTS=YES INKLING_FAKE_AI=1 INKLING_DATA_DIR="$(mktemp -d)"
+export INKLING_CORE_TARGETS="aarch64-apple-darwin aarch64-apple-ios-sim"
+export PROFILE=ci
+timeout 180 rustup toolchain install
+timeout 780 apple/core.sh
+timeout 300 books/fetch-fixtures.sh
+status=0
+INKLING_SNAP_OUT="$RUNNER_TEMP/swift" timeout 420 apple/snap.sh mac 'everyScreenInLightAndDark()' || status=$?
+mkdir -p "$OUT/swift"
+for file in "$RUNNER_TEMP/swift/mac/"{light,dark}-inbox.png target/apple/mac.xcresult; do
+  if [[ -e $file ]]; then ditto "$file" "$OUT/swift/${file##*/}"; fi
+done
+timeout 360 xcodebuild build-for-testing -project apple/Inkling.xcodeproj -scheme PhoneSnapshots \
+  -destination 'generic/platform=iOS Simulator' -derivedDataPath target/apple \
+  INKLING_BUNDLE_ID=com.tobygodat.inkling.bloodproof CODE_SIGNING_ALLOWED=NO -quiet
+export INKLING_SWIFT_APP="$PWD/target/apple/Build/Products/Debug-iphonesimulator/Inkling.app"
+cd blood
+app/snap.sh mac || status=$?
+app/snap.sh iphone ShellPictures \
+  PhoneSnapshots/testSlideAlongAndNarrowTheInbox \
+  PhoneSnapshots/testSwipeAPageBackAndTurnItRound \
+  PhoneSnapshots/testOneLineForTabsReadingAndAsk \
+  PhoneSnapshots/testAMissingIconComesByItself || status=$?
+exit "$status"
