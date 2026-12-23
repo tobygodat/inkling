@@ -142,7 +142,7 @@ pub fn reader_select(move a:native.Obj) {
 pub fn reader_context(move root:native.Obj,move cmd:native.Obj,move view:native.Obj,move menu:native.Obj,move event:native.Obj,index:u64) -> native.Obj {
     provide { native.Apple } {
         let r=native.text_range(view,c"selectedRange")
-        if r.length==0 || value(store(root),"tab")==2.0 { return menu }
+        if view!=node(store(root),"reader") || r.length==0 || value(store(root),"tab")==2.0 { return menu }
         let title=if reader_covers(node(store(root),"reader.model"),r) is .Some(_) { "Remove Highlight" } else { "Highlight" }
         let item=native.msg_four(menu,native.Apple.sel(c"insertItemWithTitle:action:keyEquivalent:atIndex:"),native.string(title),native.Apple.sel(c"act:"),native.string(""),native.nil())
         native.set(item,c"setTarget:",root)
@@ -180,15 +180,23 @@ pub fn reader_simultaneous(move root:native.Obj,move cmd:native.Obj,move gesture
     }
 }
 
+/// Page and active preview links share navigation. Other editors on the
+/// same window delegate retain their system handling.
+priv fn reader_links(db:native.Obj,view:native.Obj) -> bool needs { native.Apple } {
+    if view==node(db,"reader") { return true }
+    let token=native.Apple.associated(view,native.Apple.sel(c"readerPreview"))
+    token!=native.nil() && token==node(node(db,"reader.reference"),"reader.token")
+}
+
 @c_fn("ink_reader_item")
 pub fn reader_item(move root:native.Obj,move cmd:native.Obj,move view:native.Obj,move item:native.Obj,move standard:native.Obj) -> native.Obj {
     provide { Services,native.Apple } {
         let url=native.get(native.get(item,c"link"),c"absoluteString")
         if cmd==native.Apple.sel(c"textView:menuConfigurationForTextItem:defaultMenu:") {
-            if view==node(store(root),"reader") && url!=native.nil() && sources.SharedArticle.parse(native.text(url)) is .None { return native.nil() }
+            if reader_links(store(root),view) && url!=native.nil() && sources.SharedArticle.parse(native.text(url)) is .None { return native.nil() }
             return native.send(native.Apple.cls(c"UITextItemMenuConfiguration"),c"configurationWithMenu:",standard)
         }
-        if view!=node(store(root),"reader") || url==native.nil() { return standard }
+        if !reader_links(store(root),view) || url==native.nil() { return standard }
         let action=native.make(c"NSObject")
         native.Apple.associate(action,native.Apple.sel(c"readerRoot"),root,1)
         native.Apple.associate(action,native.Apple.sel(c"readerTicket"),node(store(root),"reader.ticket"),1)
@@ -199,7 +207,7 @@ pub fn reader_item(move root:native.Obj,move cmd:native.Obj,move view:native.Obj
 @c_fn("ink_reader_click")
 pub fn reader_click(move root:native.Obj,move cmd:native.Obj,move view:native.Obj,move url:native.Obj,index:u64) -> bool {
     provide { Services,native.Apple } {
-        if view!=node(store(root),"reader") { return false }
+        if !reader_links(store(root),view) { return false }
         reader_follow_url(root,native.text(native.get(url,c"absoluteString")))
         true
     }
@@ -263,7 +271,9 @@ pub fn reader_action(root:native.Obj,tag:u64) needs { native.Apple,Library } {
     if tag==251 && native.phone() {
         let source=native.text(node(node(db,"reader.model"),"reader.source"))
         let .Some(link)=sources.SharedArticle.parse(source) else { return }
-        let items=native.send(native.Apple.cls(c"NSArray"),c"arrayWithObject:",native.url(link.url))
+        let address=native.url(link.url)
+        if address==native.nil() { return }
+        let items=native.send(native.Apple.cls(c"NSArray"),c"arrayWithObject:",address)
         let sheet=native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIActivityViewController"),c"alloc"),native.Apple.sel(c"initWithActivityItems:applicationActivities:"),items,native.nil()))
         native.set(native.get(sheet,c"popoverPresentationController"),c"setSourceView:",node(db,"reader.share"))
         native.Apple.present(native.get(root,c"nextResponder"),native.Apple.sel(c"presentViewController:animated:completion:"),sheet,true,native.nil())
@@ -274,8 +284,10 @@ pub fn reader_action(root:native.Obj,tag:u64) needs { native.Apple,Library } {
         let url=native.text(if tag==250 { node(node(db,"reader.model"),"reader.source") } else { node(ref,"reader.url") })
         if tag==247 || tag==250 {
             if sources.SharedArticle.parse(url) is .Some(link) && (!native.snapshots() || fixture_url(link.url)) {
-                if !native.phone() { native.set(native.get(native.Apple.cls(c"NSWorkspace"),c"sharedWorkspace"),c"openURL:",native.url(link.url)); return }
-                let _=native.msg_three(native.get(native.Apple.cls(c"UIApplication"),c"sharedApplication"),native.Apple.sel(c"openURL:options:completionHandler:"),native.url(link.url),native.make(c"NSDictionary"),native.nil())
+                let address=native.url(link.url)
+                if address==native.nil() { return }
+                if !native.phone() { native.set(native.get(native.Apple.cls(c"NSWorkspace"),c"sharedWorkspace"),c"openURL:",address); return }
+                let _=native.msg_three(native.get(native.Apple.cls(c"UIApplication"),c"sharedApplication"),native.Apple.sel(c"openURL:options:completionHandler:"),address,native.make(c"NSDictionary"),native.nil())
             }
         } else if tag==249 {
             let back=node(ref,"reader.back")
