@@ -96,6 +96,16 @@ pub fn account_worker(move job: native.Obj) {
     }
 }
 
+/// The writer can publish a stable ID and any drafts with unsaved text,
+/// outstanding questions or active review. The shell falls back to holding
+/// the entire open draft until a writer supplies that finer-grained state.
+pub fn writer_sync_state(db: native.Obj,open: Option<str>,held: [str]) needs { native.Apple } {
+    let list = native.make(c"NSMutableArray")
+    for id in held { native.set(list,c"addObject:",native.string(id)) }
+    native.put(db,"account.held",list)
+    native.put(db,"account.open",native.string(open ?? ""))
+}
+
 priv fn apply_delivery(db: native.Obj, mut d: Delivery) needs { native.Apple, host.Hash, host.Secrets, std.sys.Fs, std.sys.Clock } fails { sync.ClientError } {
     lock_index()
     defer unlock_index()
@@ -105,11 +115,19 @@ priv fn apply_delivery(db: native.Obj, mut d: Delivery) needs { native.Apple, ho
     let open: Option<str> = .None
     let held: Vec<str> = []
     let writing = value(db,"tab") == 2.0
-    if (writing && value(db,"page") > 0.0) || value(db,"page2") > 0.0 {
+    if node(db,"account.held") != native.nil() {
+        let id = native.text(node(db,"account.open"))
+        if !id.is_empty() { open = .Some(id) }
+        let list = node(db,"account.held")
+        for i in 0u64..native.get(list,c"count").bits() { held.push(native.text(native.send(list,c"objectAtIndex:",native.num(i)))) }
+    } else if (writing && value(db,"page") > 0.0) || (!writing && value(db,"page2") > 0.0) {
         let id = native.text(node(entry(db,2,value(db,if writing { "selection" } else { "selection2" }).to_u64()),"id"))
         if !id.is_empty() { open = .Some(id.clone()); held.push(id) }
     }
     let report = d.client.apply(mut d.pending,mut lib,open,held)?
+    let changed = native.make(c"NSMutableArray")
+    for id in report.touched_docs { native.set(changed,c"addObject:",native.string(id)) }
+    native.put(db,"account.touched",changed)
     // Only a successful apply has durably indexed the incoming articles. Carry
     // refusals and new receipts over to the next fetch, never the interim list.
     let settled = native.make(c"NSMutableArray")
@@ -154,7 +172,16 @@ pub fn landed(move job: native.Obj) {
             if node(job,key) != native.nil() { native.put(db,key,node(job,key)) }
         }
         native.put(db,"account.problem",native.string(if op == "sync" { "" } else { native.text(error) }))
-        if op == "in" && signed_in(db) { account_job(root,"feeds","") }
+        let queue = node(db,"account.queue")
+        if !signed_in(db) {
+            let _ = native.get(queue,c"removeAllObjects")
+            save(db,"account.again",0.0)
+        }
+        if native.get(queue,c"count").bits() > 0 {
+            let next = native.Apple.auto(native.Apple.retain(native.get(queue,c"firstObject")))
+            native.set(queue,c"removeObjectAtIndex:",native.nil())
+            account_job(root,native.text(node(next,"account.op")),native.text(node(next,"account.input")))
+        } else if op == "in" && signed_in(db) { account_job(root,"feeds","") }
         else if value(db,"account.again") > 0.0 { save(db,"account.again",0.0); account_job(root,"sync","") }
         refresh(root,false)
         if route(root) == "account" || route(root) == "profile" || route(root) == "feeds" { redraw(root) }
@@ -165,7 +192,16 @@ pub fn account_job(root: native.Obj, op: str, input: str) needs { native.Apple, 
     let db = store(root)
     if directory(db).is_empty() || (!signed_in(db) && op != "in") { return }
     if value(db,"account.busy") > 0.0 {
+        let queue = node(db,"account.queue")
         if op == "sync" { save(db,"account.again",1.0) }
+        else if op != "in" {
+            if op == "out" { let _ = native.get(queue,c"removeAllObjects"); save(db,"account.again",0.0) }
+            if native.text(node(native.get(queue,c"lastObject"),"account.op")) == "out" { return }
+            let next = native.make(c"NSMutableDictionary")
+            native.put(next,"account.op",native.string(op))
+            native.put(next,"account.input",native.string(input))
+            native.set(queue,c"addObject:",next)
+        }
         return
     }
     save(db,"account.busy",1.0)
@@ -188,6 +224,7 @@ pub fn start_account(root: native.Obj) needs { native.Apple, Events, Library } {
     let db = store(root)
     if directory(db).is_empty() { return }
     native.put(db,"account.keys",native.make(c"NSMutableDictionary"))
+    native.put(db,"account.queue",native.make(c"NSMutableArray"))
     native.put(db,"settings.keys",native.make(c"NSMutableDictionary"))
     native.put(db,"sources.keys",native.make(c"NSMutableDictionary"))
     native.observe(root,c"accountActive:",if native.phone() { "UIApplicationDidBecomeActiveNotification" } else { "NSApplicationDidBecomeActiveNotification" },native.nil())

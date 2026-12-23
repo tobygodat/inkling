@@ -1,0 +1,61 @@
+namespace app
+
+// Let the real dispatch worker and its main-queue completion run. Each
+// operation has a deadline inside the harness's separate process timeout.
+priv fn drain_account(db: native.Obj) -> bool needs { native.Apple } {
+    let runloop = native.get(native.Apple.cls(c"NSRunLoop"),c"currentRunLoop")
+    for _ in 0u64..300 {
+        if value(db,"account.busy") == 0.0 { return native.text(node(db,"account.problem")).is_empty() && value(db,"account.stopped") == 0.0 }
+        let until = native.Apple.scalar(native.Apple.cls(c"NSDate"),native.Apple.sel(c"dateWithTimeIntervalSinceNow:"),0.02)
+        native.set(runloop,c"runUntilDate:",until)
+    }
+    false
+}
+
+pub fn account_proof(root: native.Obj,prefs: native.Obj) -> u8 needs { native.Apple,native.Graphics,Library,Settings,Events,host.Hash,host.Secrets,std.sys.Fs,std.sys.Clock } {
+    let db = store(root)
+    let dir = directory(db)
+    if dir.is_empty() || !native.snapshots() || !isolated() || signed_in(db) { return 30 }
+    let initial = native.get(node(db,"items0"),c"count").bits()
+    for i in 0u64..3 {
+        let title = ["Notes on Local-First Software","Sunday Reading Dispatch","A Field Guide to Quiet Tools"][i].clone()
+        let html = "<html><head><title>$title</title></head><body><article><h1>$title</h1><p>In a quiet place by the shore the waves break over the dark rocks. Walking the long road back, a reader carries a notebook full of observations about the changing tides and the birds in the estuary.</p></article></body></html>"
+        let _ = sync.stage_fake_incoming("$dir/fake-server.json",sync.StagedIncoming {
+            source: ["feed","newsletter","save"][i].clone(),destination: if i == 2 { "queue" } else { "inbox" },
+            title: .Some(title),url: "https://coast.example/notes/$i",html })
+    }
+    account_job(root,"in","")
+    if !drain_account(db) || !signed_in(db) { return 31 }
+    if native.get(node(db,"items0"),c"count").bits() != initial+3 { return 32 }
+    if native.get(node(db,"account.settled"),c"count").bits() != 3 { return 33 }
+    account_job(root,"sync","")
+    if !drain_account(db) || native.get(node(db,"account.settled"),c"count").bits() != 0 { return 34 }
+    for address in ["https://daringfireball.net/feeds/main","https://temporary.example/rss"] {
+        account_job(root,"follow",address)
+        if !drain_account(db) { return 35 }
+    }
+    let feeds = node(db,"account.feeds")
+    if native.get(feeds,c"count").bits() != 2 { return 36 }
+    account_job(root,"unfollow",native.text(node(native.get(feeds,c"lastObject"),"id")))
+    if !drain_account(db) || native.get(node(db,"account.feeds"),c"count").bits() != 1 { return 37 }
+    account_job(root,"connect","fixture-only")
+    if !drain_account(db) || value(db,"account.connected") == 0.0 { return 38 }
+    dispatch(root,20)
+    dispatch(root,54)
+    if native.get(node(db,"visible"),c"count").bits() != 1 { return 39 }
+    for i in 1u64..3 {
+        dispatch(root,30+i)
+        let name = if i == 1 { "light" } else { "dark" }
+        if !native.render(root,i == 2,"$dir/$name-inbox-feeds.png") { return 40 }
+        for key in ["account","feeds","archive","highlights"] {
+            push_form(root,key,key)
+            if !native.render(prefs,i == 2,"$dir/$name-signed-$key.png") { return 41 }
+        }
+    }
+    account_job(root,"disconnect","")
+    if !drain_account(db) || value(db,"account.connected") != 0.0 { return 42 }
+    account_job(root,"out","")
+    if !drain_account(db) || signed_in(db) { return 43 }
+    if native.get(node(db,"items0"),c"count").bits() != initial+3 { return 44 }
+    0
+}
