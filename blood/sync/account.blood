@@ -1,0 +1,805 @@
+/// Signing a device in to Inkling's server, the way any OAuth client of it does (ADR 0004):
+/// it registers itself, the writer allows it and signs in with Google in the browser, and the
+/// browser comes back with a code. On the Mac it comes back to a one-time listener on 127.0.0.1;
+/// on iPhone to `inkling://`, through the system sign-in sheet. The refresh token is kept in
+/// `host.Secrets` (the Keychain), never a file.
+namespace sync
+
+/// The devices' scope, and staying signed in.
+pub const OAUTH_SCOPE: str = "sync offline_access"
+
+/// Maximum size of the HTTP request line accepted by the loopback callback listener.
+priv const LOOPBACK_MAX_LINE: u64 = 8192
+
+/// Per-connection read timeout on the loopback listener (10 seconds, matching `account.rs`).
+priv const LOOPBACK_READ_TIMEOUT_NS: u64 = 10_000_000_000
+
+/// What the key store keeps for this device's sign-in.
+/// Intentionally does not derive `Show` so refresh tokens never appear in logs or errors.
+@derive(Eq)
+pub struct SignIn {
+    pub server: str
+    pub client_id: str
+    pub refresh_token: str
+}
+
+pub fn SignIn.to_json_str(s: SignIn) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("server", s.server)
+    w.field_str("client_id", s.client_id)
+    w.field_str("refresh_token", s.refresh_token)
+    w.end_object()
+    w.finish()
+}
+
+pub fn SignIn.from_json_str(text: str) -> SignIn fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "SignIn") }
+    let server: Option<str> = .None
+    let client_id: Option<str> = .None
+    let refresh_token: Option<str> = .None
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("server") {
+            server = .Some(f.value.as_str()?)
+        } else if f.key_eq("client_id") {
+            client_id = .Some(f.value.as_str()?)
+        } else if f.key_eq("refresh_token") {
+            refresh_token = .Some(f.value.as_str()?)
+        }
+    }
+    let .Some(sv) = server else { fail json_bad(0, "server") }
+    let .Some(cid) = client_id else { fail json_bad(0, "client_id") }
+    let .Some(rt) = refresh_token else { fail json_bad(0, "refresh_token") }
+    SignIn { server: sv, client_id: cid, refresh_token: rt }
+}
+
+pub fn SignIn.load() -> Option<SignIn> needs { host.Secrets } {
+    let raw = host.Secrets.get(SECRET_SERVER_SIGN_IN) ?? return .None
+    let text = raw ?? return .None
+    try {
+        .Some(SignIn.from_json_str(text)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn SignIn.save(s: SignIn) needs { host.Secrets } fails { host.SecretError } {
+    host.Secrets.set(SECRET_SERVER_SIGN_IN, s.to_json_str())?
+}
+
+/// A fresh access token for `/v1`. The server may hand back a new refresh token as well,
+/// and then that one is the one to keep.
+pub fn SignIn.token(mut s: SignIn) -> str needs { Transport } fails { Error } {
+    let metadata = discover(s.server)?
+    let form: Vec<(str, str)> = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", s.refresh_token.clone()),
+        ("client_id", s.client_id.clone()),
+    ]
+    let tokens = exchange_token(metadata.token_endpoint, form.view_of())?
+    if tokens.refresh_token is .Some(rotated) {
+        s.refresh_token = rotated
+    }
+    tokens.access_token
+}
+
+/// Where an agent connects to this account.
+pub fn SignIn.agents_address(s: SignIn) -> str {
+    "${s.server}/mcp"
+}
+
+priv struct OAuthMetadata {
+    authorization_endpoint: str
+    token_endpoint: str
+    registration_endpoint: str
+}
+
+priv struct OAuthTokens {
+    access_token: str
+    refresh_token: Option<str>
+}
+
+/// A sign-in under way: the page to show the writer, and what the answer is checked against.
+/// Intentionally does not derive `Show` so `verifier` and `state` never appear in logs or errors.
+pub struct Begun {
+    /// The server's sign-in page, for the browser or the sign-in sheet.
+    pub url: str
+    priv server: str
+    priv client_id: str
+    priv redirect: str
+    priv state: str
+    priv verifier: str
+}
+
+/// Registers this device with the server, coming back to `redirect`, and builds the sign-in
+/// page's address with PKCE (RFC 7636, S256).
+pub fn begin_sign_in(server: str, redirect: str, client_name: str) -> Begun needs { Transport, Sha256, Random } fails { Error } {
+    let clean_server = trim_trailing_slashes(server)
+    let metadata = discover(clean_server)?
+    // Alphabetical key order matches `serde_json::json!`.
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("client_name", client_name)
+    w.key("grant_types")
+    w.begin_array()
+    w.str("authorization_code")
+    w.str("refresh_token")
+    w.end_array()
+    w.key("redirect_uris")
+    w.begin_array()
+    w.str(redirect)
+    w.end_array()
+    w.key("response_types")
+    w.begin_array()
+    w.str("code")
+    w.end_array()
+    w.field_str("token_endpoint_auth_method", "none")
+    w.end_object()
+    let reg_bytes = std.bytes.of_str(w.finish())
+    let registered = Transport.send(Method.Post, metadata.registration_endpoint, [], .Some("application/json"), reg_bytes.view_of())?
+    let reg_body = oauth_answer(registered)?
+    let client_id = extract_str_field(reg_body.view_of(), "client_id") ?? fail Error.Refused {
+        status: 200u16,
+        message: "The server didn't give this device a client id.",
+    }
+    let verifier = random_token()?
+    let state = random_token()?
+    let chal = pkce_challenge(verifier)
+    let pairs: Vec<(str, str)> = [
+        ("response_type", "code"),
+        ("client_id", client_id.clone()),
+        ("redirect_uri", redirect.clone()),
+        ("scope", OAUTH_SCOPE),
+        ("state", state.clone()),
+        ("code_challenge", chal),
+        ("code_challenge_method", "S256"),
+        ("resource", "$clean_server/v1"),
+    ]
+    let url = "${metadata.authorization_endpoint}?${encode_query(pairs.view_of())}"
+    Begun {
+        url,
+        server: clean_server,
+        client_id,
+        redirect: redirect.clone(),
+        state,
+        verifier,
+    }
+}
+
+/// Takes the address the sign-in page came back to and trades its code for a refresh token.
+/// The `state` it carries must be the one sent, so a page elsewhere can't sign this device in.
+pub fn Begun.finish(b: Begun, came_back: str) -> SignIn needs { Transport } fails { Error } {
+    let qs = parse_params(came_back)
+    let code_opt = find_param(qs.view_of(), "code")
+    let state_opt = find_param(qs.view_of(), "state")
+    let err_opt = find_param(qs.view_of(), "error")
+    let code = match (code_opt, state_opt, err_opt) {
+        (.Some(c), .Some(st), .None) if st == b.state => c
+        (_, _, .Some(e)) if e == "access_denied" => fail Error.Refused {
+            status: 403u16,
+            message: "Signing in was turned down.",
+        }
+        _ => fail Error.Refused {
+            status: 400u16,
+            message: "The sign-in came back without a code this device asked for.",
+        }
+    }
+    let metadata = discover(b.server)?
+    let form: Vec<(str, str)> = [
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", b.redirect.clone()),
+        ("client_id", b.client_id.clone()),
+        ("code_verifier", b.verifier.clone()),
+    ]
+    let tokens = exchange_token(metadata.token_endpoint, form.view_of())?
+    let .Some(refresh_token) = tokens.refresh_token else {
+        fail Error.Refused {
+            status: 200u16,
+            message: "The server signed this device in without a refresh token, so it would be signed out within the hour.",
+        }
+    }
+    SignIn {
+        server: b.server.clone(),
+        client_id: b.client_id.clone(),
+        refresh_token,
+    }
+}
+
+/// The Mac's way back from the browser: a listener on 127.0.0.1 for one request to `/callback`.
+pub linear struct Loopback {
+    priv listener: std.os.Fd
+    priv port: u16
+}
+
+pub fn Loopback.bind() -> Loopback needs { std.sys.Net } fails { Error } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 }
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 })?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Local {
+            message: "No port for the browser to come back to (${io_err_msg(std.sys.IoError { kind, path })}).",
+        }
+    }
+    let port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Net.close_quiet(move listener)
+            fail Error.Local { message: io_err_msg(std.sys.IoError { kind, path }) }
+        }
+    }
+    try {
+        std.sys.Net.set_nonblocking(listener, true)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Net.close_quiet(move listener)
+            fail Error.Local { message: io_err_msg(std.sys.IoError { kind, path }) }
+        }
+    }
+    Loopback { listener, port }
+}
+
+pub fn Loopback.port(lb: Loopback) -> u16 { lb.port }
+
+pub fn Loopback.redirect(lb: Loopback) -> str {
+    "http://127.0.0.1:${lb.port}/callback"
+}
+
+pub fn Loopback.close(move lb: Loopback) needs { std.sys.Net } {
+    let Loopback { listener, .. } = move lb
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Waits for the browser, answering it with a page that says to go back to Inkling, and
+/// gives the address it came back to. Gives up after `limit`, or once `cancelled` is set.
+pub fn Loopback.wait(lb: Loopback, cancelled: std.sync.Atomic<bool>, limit: std.time.Duration) -> str needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let start = std.sys.Clock.now()
+    let limit_ns: u64 = if limit.ns > 0 { limit.ns.to_u64() } else { 0 }
+    let deadline = start.saturating_add(limit_ns)
+    loop {
+        if cancelled.load(std.sync.Ordering.Relaxed) || std.sys.Clock.now() > deadline {
+            fail Error.Unfinished
+        }
+        let accepted: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.accept_nonblocking(lb.listener)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => Option.None
+            std.sys.IoError { kind, path } => fail Error.Local {
+                message: "The browser couldn't come back (${io_err_msg(std.sys.IoError { kind, path })}).",
+            }
+        }
+        let .Some(stream) = accepted else {
+            std.sys.Clock.sleep(std.time.millis(100))
+            continue
+        }
+        let got = handle_loopback_conn(move stream, lb.port, cancelled, deadline)
+        if got is .Some(url) {
+            return url
+        }
+    }
+}
+
+priv fn handle_loopback_conn(move stream: std.os.Fd, port: u16, cancelled: std.sync.Atomic<bool>, overall_deadline: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move stream)
+    let _ = try std.sys.Net.set_nonblocking(stream, true)
+    let conn_deadline = std.sys.Clock.now().saturating_add(LOOPBACK_READ_TIMEOUT_NS)
+    let read_deadline = if conn_deadline < overall_deadline { conn_deadline } else { overall_deadline }
+    let buf = std.bytes.Bytes.new()
+    let found_nl = false
+    loop {
+        if cancelled.load(std.sync.Ordering.Relaxed) || std.sys.Clock.now() > read_deadline {
+            return .None
+        }
+        if buf.len() >= LOOPBACK_MAX_LINE {
+            return .None
+        }
+        let rem = LOOPBACK_MAX_LINE - buf.len()
+        let prev = buf.len()
+        let n_opt: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(stream, mut buf, rem)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => Option.None
+            std.sys.IoError { .. } => return .None
+        }
+        match n_opt {
+            .None => {
+                std.sys.Clock.sleep(std.time.millis(10))
+                continue
+            }
+            .Some(0) => break
+            .Some(_) => {
+                let v = buf.view_of()
+                let i = prev
+                while i < v.len {
+                    if v[i] == 10u8 {
+                        found_nl = true
+                        break
+                    }
+                    i += 1
+                }
+                if found_nl { break }
+            }
+        }
+    }
+    let line_end = buf.len()
+    let v = buf.view_of()
+    let i: u64 = 0
+    while i < v.len {
+        if v[i] == 10u8 {
+            line_end = i
+            break
+        }
+        i += 1
+    }
+    let line = utf8_lossy(v[0..line_end])
+    let parts = std.text.split_whitespace(line)
+    let target_opt: Option<str> = if parts.len() >= 2 && parts[0] == "GET" {
+        let tgt = parts[1].clone()
+        let q = tgt.find("?") ?? tgt.len()
+        if tgt[0..q] == "/callback" { .Some(tgt) } else { .None }
+    } else {
+        .None
+    }
+    let .Some(target) = target_opt else {
+        let _ = try std.sys.Net.send(stream, b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+        return .None
+    }
+    let html = "<!doctype html><meta charset=utf-8><title>Inkling</title><p style=\"font:17px -apple-system,system-ui;margin:3rem\">You can close this tab and go back to Inkling.</p>"
+    let reply = "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: ${html.len()}\r\nconnection: close\r\n\r\n$html"
+    let reply_bytes = std.bytes.of_str(reply)
+    let _ = try std.sys.Net.send(stream, reply_bytes.view_of())
+    .Some("http://127.0.0.1:$port$target")
+}
+
+// ---------------------------------------------------------------------------
+// Query encoding / decoding & Base64 / Base64URL (RFC 4648) & UTF-8 lossy
+// ---------------------------------------------------------------------------
+
+/// The decoded query of an address.
+pub fn parse_params(address: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let q_res = try address.find("?")
+    let q_start = match q_res {
+        .Ok(i) => i + 1
+        .Err(_) => return out
+    }
+    let q_end = address.find_from("#", q_start) ?? address.len()
+    if q_start >= q_end { return out }
+    let q = address[q_start..q_end].clone()
+    let pos: u64 = 0
+    while pos < q.len() {
+        let amp = q.find_from("&", pos) ?? q.len()
+        if amp > pos {
+            let pair = q[pos..amp].clone()
+            let eq_res = try pair.find("=")
+            match eq_res {
+                .Ok(eq) => {
+                    let k = decode_query_component(pair[0..eq].clone())
+                    let v = decode_query_component(pair[eq + 1..pair.len()].clone())
+                    out.push((k, v))
+                }
+                .Err(_) => out.push((decode_query_component(pair), ""))
+            }
+        }
+        if amp == q.len() { break }
+        pos = amp + 1
+    }
+    out
+}
+
+pub fn find_param(pairs: [(str, str)], name: str) -> Option<str> {
+    for p in pairs {
+        if p.0 == name { return .Some(p.1.clone()) }
+    }
+    .None
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+pub fn decode_query_component(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '+' {
+            out.push_byte(' ')
+        } else if b == '%' && i + 2 < n {
+            match (hex_val(text.byte(i + 1)), hex_val(text.byte(i + 2))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 2
+                }
+                _ => out.push_byte('%')
+            }
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    utf8_lossy(out.view_of())
+}
+
+priv const HEX_UPPER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+]
+
+priv fn encode_component(s: str, mut out: std.text.Builder) {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '.' || b == '_' || b == '~'
+        {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(HEX_UPPER[((b >> 4u8) & 0x0Fu8).to_u64()])
+            out.push_byte(HEX_UPPER[(b & 0x0Fu8).to_u64()])
+        }
+        i += 1
+    }
+}
+
+pub fn encode_query(pairs: [(str, str)]) -> str {
+    let out = std.text.Builder.new()
+    let first = true
+    for p in pairs {
+        if !first { out.push_byte('&') }
+        first = false
+        encode_component(p.0, mut out)
+        out.push_byte('=')
+        encode_component(p.1, mut out)
+    }
+    out.finish()
+}
+
+/// UTF-8 lossy decoding matching Rust's `String::from_utf8_lossy` (WHATWG / Unicode maximal subpart).
+pub fn utf8_lossy(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let i: u64 = 0
+    let n = bytes.len
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            out.push_byte(b0)
+            i += 1
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1 < n && (bytes[i + 1] & 0xC0u8) == 0x80u8 {
+                out.push_byte(b0)
+                out.push_byte(bytes[i + 1])
+                i += 2
+            } else {
+                push_fffd(mut out)
+                i += 1
+            }
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            let b1_ok = i + 1 < n && (
+                (b0 == 0xE0u8 && bytes[i + 1] >= 0xA0u8 && bytes[i + 1] <= 0xBFu8)
+                || (b0 == 0xEDu8 && bytes[i + 1] >= 0x80u8 && bytes[i + 1] <= 0x9Fu8)
+                || (b0 != 0xE0u8 && b0 != 0xEDu8 && (bytes[i + 1] & 0xC0u8) == 0x80u8)
+            )
+            if b1_ok && i + 2 < n && (bytes[i + 2] & 0xC0u8) == 0x80u8 {
+                out.push_byte(b0)
+                out.push_byte(bytes[i + 1])
+                out.push_byte(bytes[i + 2])
+                i += 3
+            } else if b1_ok {
+                push_fffd(mut out)
+                i += 2
+            } else {
+                push_fffd(mut out)
+                i += 1
+            }
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            let b1_ok = i + 1 < n && (
+                (b0 == 0xF0u8 && bytes[i + 1] >= 0x90u8 && bytes[i + 1] <= 0xBFu8)
+                || (b0 == 0xF4u8 && bytes[i + 1] >= 0x80u8 && bytes[i + 1] <= 0x8Fu8)
+                || (b0 >= 0xF1u8 && b0 <= 0xF3u8 && (bytes[i + 1] & 0xC0u8) == 0x80u8)
+            )
+            let b2_ok = b1_ok && i + 2 < n && (bytes[i + 2] & 0xC0u8) == 0x80u8
+            if b2_ok && i + 3 < n && (bytes[i + 3] & 0xC0u8) == 0x80u8 {
+                out.push_byte(b0)
+                out.push_byte(bytes[i + 1])
+                out.push_byte(bytes[i + 2])
+                out.push_byte(bytes[i + 3])
+                i += 4
+            } else if b2_ok {
+                push_fffd(mut out)
+                i += 3
+            } else if b1_ok {
+                push_fffd(mut out)
+                i += 2
+            } else {
+                push_fffd(mut out)
+                i += 1
+            }
+        } else {
+            push_fffd(mut out)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_fffd(mut out: std.bytes.Bytes) {
+    out.push_byte(0xEFu8)
+    out.push_byte(0xBFu8)
+    out.push_byte(0xBDu8)
+}
+
+priv const B64_URL: [u8; 64] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+    'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
+    'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+    'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-', '_',
+]
+
+priv const B64_STD: [u8; 64] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+    'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
+    'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+    'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '+', '/',
+]
+
+pub fn base64url_encode(bytes: [u8]) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    let n = bytes.len
+    while i + 3 <= n {
+        let a = bytes[i].to_u32()
+        let b = bytes[i + 1].to_u32()
+        let c = bytes[i + 2].to_u32()
+        let v = (a << 16u32) | (b << 8u32) | c
+        out.push_byte(B64_URL[((v >> 18u32) & 63u32).to_u64()])
+        out.push_byte(B64_URL[((v >> 12u32) & 63u32).to_u64()])
+        out.push_byte(B64_URL[((v >> 6u32) & 63u32).to_u64()])
+        out.push_byte(B64_URL[(v & 63u32).to_u64()])
+        i += 3
+    }
+    let rem = n - i
+    if rem == 1 {
+        let a = bytes[i].to_u32()
+        out.push_byte(B64_URL[((a >> 2u32) & 63u32).to_u64()])
+        out.push_byte(B64_URL[((a << 4u32) & 63u32).to_u64()])
+    } else if rem == 2 {
+        let a = bytes[i].to_u32()
+        let b = bytes[i + 1].to_u32()
+        let v = (a << 8u32) | b
+        out.push_byte(B64_URL[((v >> 10u32) & 63u32).to_u64()])
+        out.push_byte(B64_URL[((v >> 4u32) & 63u32).to_u64()])
+        out.push_byte(B64_URL[((v << 2u32) & 63u32).to_u64()])
+    }
+    out.finish()
+}
+
+pub fn base64_encode(bytes: [u8]) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    let n = bytes.len
+    while i + 3 <= n {
+        let a = bytes[i].to_u32()
+        let b = bytes[i + 1].to_u32()
+        let c = bytes[i + 2].to_u32()
+        let v = (a << 16u32) | (b << 8u32) | c
+        out.push_byte(B64_STD[((v >> 18u32) & 63u32).to_u64()])
+        out.push_byte(B64_STD[((v >> 12u32) & 63u32).to_u64()])
+        out.push_byte(B64_STD[((v >> 6u32) & 63u32).to_u64()])
+        out.push_byte(B64_STD[(v & 63u32).to_u64()])
+        i += 3
+    }
+    let rem = n - i
+    if rem == 1 {
+        let a = bytes[i].to_u32()
+        out.push_byte(B64_STD[((a >> 2u32) & 63u32).to_u64()])
+        out.push_byte(B64_STD[((a << 4u32) & 63u32).to_u64()])
+        out.push_byte('=')
+        out.push_byte('=')
+    } else if rem == 2 {
+        let a = bytes[i].to_u32()
+        let b = bytes[i + 1].to_u32()
+        let v = (a << 8u32) | b
+        out.push_byte(B64_STD[((v >> 10u32) & 63u32).to_u64()])
+        out.push_byte(B64_STD[((v >> 4u32) & 63u32).to_u64()])
+        out.push_byte(B64_STD[((v << 2u32) & 63u32).to_u64()])
+        out.push_byte('=')
+    }
+    out.finish()
+}
+
+priv fn b64_val(b: u8) -> Option<u32> {
+    if b >= 'A' && b <= 'Z' {
+        .Some((b - 'A').to_u32())
+    } else if b >= 'a' && b <= 'z' {
+        .Some((b - 'a' + 26u8).to_u32())
+    } else if b >= '0' && b <= '9' {
+        .Some((b - '0' + 52u8).to_u32())
+    } else if b == '+' {
+        .Some(62u32)
+    } else if b == '/' {
+        .Some(63u32)
+    } else {
+        .None
+    }
+}
+
+pub fn base64_decode(s: str) -> Option<Vec<u8>> {
+    let n = s.len()
+    if n == 0 { return .Some([]) }
+    if n % 4 != 0 { return .None }
+    let out = std.bytes.Bytes.with_capacity((n / 4) * 3)
+    let i: u64 = 0
+    while i < n {
+        let c0 = s.byte(i)
+        let c1 = s.byte(i + 1)
+        let c2 = s.byte(i + 2)
+        let c3 = s.byte(i + 3)
+        let .Some(v0) = b64_val(c0) else { return .None }
+        let .Some(v1) = b64_val(c1) else { return .None }
+        out.push_byte((((v0 << 2u32) | (v1 >> 4u32)) & 0xFFu32).to_u8())
+        if c2 == '=' {
+            if c3 != '=' || i + 4 != n { return .None }
+            break
+        }
+        let .Some(v2) = b64_val(c2) else { return .None }
+        out.push_byte(((((v1 & 0x0Fu32) << 4u32) | (v2 >> 2u32)) & 0xFFu32).to_u8())
+        if c3 == '=' {
+            if i + 4 != n { return .None }
+            break
+        }
+        let .Some(v3) = b64_val(c3) else { return .None }
+        out.push_byte(((((v2 & 0x03u32) << 6u32) | v3) & 0xFFu32).to_u8())
+        i += 4
+    }
+    .Some(out.into_vec())
+}
+
+/// 32 random bytes, base64url no-pad: a PKCE verifier or a state.
+pub fn random_token() -> str needs { Random } fails { Error } {
+    let bytes = Vec.zeroed_u8(32)
+    if !Random.fill(mut bytes.items.slice_mut(0, 32)) {
+        fail Error.Local { message: "The system couldn't produce random bytes." }
+    }
+    base64url_encode(bytes.view_of())
+}
+
+/// PKCE's S256 challenge for `verifier` (RFC 7636).
+pub fn pkce_challenge(verifier: str) -> str needs { Sha256 } {
+    let bytes = std.bytes.of_str(verifier)
+    let digest = Sha256.digest(bytes.view_of())
+    let buf: Vec<u8> = Vec.with_capacity(32)
+    let i: u64 = 0
+    while i < 32 {
+        buf.push(digest[i])
+        i += 1
+    }
+    base64url_encode(buf.view_of())
+}
+
+priv fn discover(server: str) -> OAuthMetadata needs { Transport } fails { Error } {
+    let response = Transport.send(Method.Get, "$server/.well-known/oauth-authorization-server", [], .None, [])?
+    let body = oauth_answer(response)?
+    try {
+        parse_metadata(body.view_of())?
+    } catch {
+        std.json.Bad { at, expected, found } => {
+            let b = std.json.Bad { at, expected, found }
+            fail Error.Refused {
+                status: 200u16,
+                message: "$server doesn't look like Inkling's server (${b.format()}).",
+            }
+        }
+    }
+}
+
+priv fn parse_metadata(bytes: [u8]) -> OAuthMetadata fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "Metadata") }
+    let auth: Option<str> = .None
+    let tok: Option<str> = .None
+    let reg: Option<str> = .None
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("authorization_endpoint") {
+            auth = .Some(f.value.as_str()?)
+        } else if f.key_eq("token_endpoint") {
+            tok = .Some(f.value.as_str()?)
+        } else if f.key_eq("registration_endpoint") {
+            reg = .Some(f.value.as_str()?)
+        }
+    }
+    let .Some(authorization_endpoint) = auth else { fail json_bad(0, "authorization_endpoint") }
+    let .Some(token_endpoint) = tok else { fail json_bad(0, "token_endpoint") }
+    let .Some(registration_endpoint) = reg else { fail json_bad(0, "registration_endpoint") }
+    OAuthMetadata { authorization_endpoint, token_endpoint, registration_endpoint }
+}
+
+priv fn exchange_token(endpoint: str, form: [(str, str)]) -> OAuthTokens needs { Transport } fails { Error } {
+    let encoded = encode_query(form)
+    let bytes = std.bytes.of_str(encoded)
+    let response = Transport.send(Method.Post, endpoint, [], .Some("application/x-www-form-urlencoded"), bytes.view_of())?
+    let body = try {
+        oauth_answer(response)?
+    } catch {
+        Error.Refused { status, message } if (status == 400u16 || status == 401u16) && message.contains("invalid_grant") => {
+            fail Error.SignedOut
+        }
+        _ => ?
+    }
+    try {
+        parse_tokens(body.view_of())?
+    } catch {
+        std.json.Bad { at, expected, found } => {
+            let b = std.json.Bad { at, expected, found }
+            fail Error.Refused {
+                status: 200u16,
+                message: "The server's tokens couldn't be read (${b.format()}).",
+            }
+        }
+    }
+}
+
+priv fn parse_tokens(bytes: [u8]) -> OAuthTokens fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "Tokens") }
+    let access: Option<str> = .None
+    let refresh: Option<str> = .None
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("access_token") {
+            access = .Some(f.value.as_str()?)
+        } else if f.key_eq("refresh_token") {
+            refresh = read_opt_str(f.value)?
+        }
+    }
+    let .Some(access_token) = access else { fail json_bad(0, "access_token") }
+    OAuthTokens { access_token, refresh_token: refresh }
+}
+
+priv fn oauth_answer(response: Response) -> Vec<u8> fails { Error } {
+    if response.status >= 200u16 && response.status < 300u16 {
+        // Verify valid JSON body (same as Rust's `read::<Value>(&response.body)`).
+        let cur = std.json.Cursor.new(response.body.view_of())
+        let _ = try {
+            cur.skip_value()?
+            if !cur.at_end() { fail json_bad(cur.offset(), "eof") }
+        } catch {
+            std.json.Bad { at, expected, found } => fail bad_answer(std.json.Bad { at, expected, found })
+        }
+        return response.body.clone()
+    }
+    let code = extract_str_field(response.body.view_of(), "error")
+    let desc = extract_str_field(response.body.view_of(), "error_description")
+    let message = match (code, desc) {
+        (.Some(c), .Some(why)) => "$why ($c)"
+        (.Some(c), .None) => c
+        _ => fail refused(response)
+    }
+    fail Error.Refused { status: response.status, message }
+}
+
+priv fn extract_str_field(bytes: [u8], key: str) -> Option<str> {
+    let cur = std.json.Cursor.new(bytes)
+    try {
+        if !(cur.kind()? is .Object) { return .None }
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq(key) && f.value.kind()? is .Str {
+                return .Some(f.value.as_str()?)
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}

@@ -1,0 +1,1204 @@
+/// Inkling's server in memory, for every headless run and the tests: the OAuth endpoints a device
+/// uses, without Google, and the sync API with the Worker's rules (`server/src/sync.ts`). With a
+/// path it is kept in a JSON file between requests, so a script can look at what a run sent,
+/// seed what another device would have sent, or set `"down": true` to take it off the network.
+namespace sync
+
+/// The fake's address. `.invalid` never resolves, so nothing meant for it can reach a real host.
+pub const FAKE_SERVER: str = "https://inkling.invalid"
+
+/// The only code the fake's sign-in page hands out.
+pub const FAKE_CODE: str = "fake-code"
+priv const FAKE_ACCESS: str = "fake-access"
+priv const FAKE_REFRESH: str = "fake-refresh"
+
+/// What the browser would come back to from the fake's sign-in page at `authorize`: the
+/// device's own way back, with the code and the state it sent.
+pub fn fake_way_back(authorize: str) -> Option<str> {
+    let asked = parse_params(authorize)
+    let redirect = find_param(asked.view_of(), "redirect_uri")?
+    let state = find_param(asked.view_of(), "state")?
+    let pairs: Vec<(str, str)> = [("code", FAKE_CODE), ("state", state)]
+    .Some("$redirect?${encode_query(pairs.view_of())}")
+}
+
+@derive(Eq, Show)
+pub struct FakeDoc {
+    pub text: str = ""
+    pub saved_at: u64 = 0
+    pub device: str = ""
+    pub version: u64 = 0
+    pub deleted: bool = false
+}
+
+@derive(Eq, Show)
+pub struct FakeBookRow {
+    pub title: str = ""
+    pub author: Option<str> = .None
+    pub format: str = ""
+    pub chapters: u64 = 0
+    pub cover: Option<str> = .None
+    pub added: u64 = 0
+    pub chapter: u64 = 0
+    pub fraction: f64 = 0.0
+    pub position_at: u64 = 0
+    pub source_url: Option<str> = .None
+    pub inbox: bool = false
+}
+
+@derive(Eq, Show)
+pub struct FakeInboxItem {
+    pub readwise_id: str = ""
+    pub title: str = ""
+    pub category: str = ""
+    pub state: str = ""
+}
+
+@derive(Eq, Show)
+pub struct FakeIncomingItem {
+    pub id: str = ""
+    pub source: str = ""
+    pub destination: str = ""
+    pub url: str = ""
+    pub title: Option<str> = .None
+    pub author: Option<str> = .None
+    pub site: Option<str> = .None
+    pub state: str = ""
+}
+
+@derive(Eq, Show)
+pub struct FakeFeedRow {
+    pub id: str = ""
+    pub url: str = ""
+    pub title: str = ""
+    pub site_url: Option<str> = .None
+    pub added_at: u64 = 0
+    pub checked_at: u64 = 0
+    pub last_error: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct FakeHighlightRow {
+    pub chapter: u64 = 0
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub words: str = ""
+    pub made: u64 = 0
+}
+
+pub struct FakeState {
+    /// Every request fails as if offline.
+    pub down: bool = false
+    pub clients: u64 = 0
+    pub documents: Map<str, FakeDoc> = Map.new()
+    pub books: Map<str, FakeBookRow> = Map.new()
+    /// Which chapters of each book are uploaded.
+    pub chapters: Map<str, Vec<u64>> = Map.new()
+    /// Parsed books, covers, inbox files and incoming HTML pages, base64.
+    pub files: Map<str, str> = Map.new()
+    pub inbox: Vec<FakeInboxItem> = []
+    pub incoming: Vec<FakeIncomingItem> = []
+    pub feeds: Vec<FakeFeedRow> = []
+    pub highlights: Map<str, Vec<FakeHighlightRow>> = Map.new()
+    pub readwise: bool = false
+}
+
+/// Handle to a fake server (either purely in memory or persisted to a JSON file).
+/// Uses a 1-slot `Mutex<FakeState>` via a `Channel<FakeState>` so `Fake.with` holds mutual
+/// exclusion across arbitrary caller closures without nesting closures.
+pub linear struct Fake {
+    priv path: Option<str>
+    priv slot: std.sync.Channel<FakeState>
+}
+
+pub fn Fake.memory() -> Fake {
+    let ch = std.sync.Channel.new<FakeState>(1)
+    let _ = ch.try_send(FakeState {})
+    Fake { path: .None, slot: ch }
+}
+
+/// Kept in `path`, read before and written after every request.
+pub fn Fake.at(path: str) -> Fake {
+    let ch = std.sync.Channel.new<FakeState>(1)
+    let _ = ch.try_send(FakeState {})
+    Fake { path: .Some(path.clone()), slot: ch }
+}
+
+pub fn Fake.close(move f: Fake) {
+    let Fake { slot, .. } = move f
+    std.sync.Channel.release(move slot)
+}
+
+priv fn fake_load_disk(path: Option<str>, mut state: FakeState) needs { std.sys.Fs } {
+    if path is .Some(p) {
+        let read_res = try std.sys.Fs.read(p)
+        if read_res is .Ok(bytes) {
+            let parse_res = try FakeState.from_json_bytes(bytes.view_of())
+            if parse_res is .Ok(loaded) {
+                state = loaded
+            }
+        }
+    }
+}
+
+priv fn fake_save_disk(path: Option<str>, state: FakeState) needs { std.sys.Fs } {
+    if path is .Some(p) {
+        let json = state.to_pretty_json()
+        let bytes = std.bytes.of_str(json)
+        let _ = try write_atomic(p, bytes.view_of())
+    }
+}
+
+/// Looks at or changes the server's state, as another device or a script would.
+pub fn Fake.with<R>(f: Fake, body: (mut FakeState) -> R from {}) -> R needs { std.sys.Fs } {
+    let state = f.slot.recv() ?? FakeState {}
+    fake_load_disk(f.path, mut state)
+    let out = body(mut state)
+    fake_save_disk(f.path, state)
+    let _ = f.slot.try_send(move state)
+    out
+}
+
+/// Stages a raw HTML article (from `/save`, a feed or a newsletter) in the fake server.
+pub fn Fake.stage_incoming(f: Fake, source: str, destination: str, url: str, title: Option<str>, html: [u8]) -> str needs { Sha256, std.sys.Fs } {
+    let key_bytes = std.bytes.of_str("$source:$url")
+    let id = book_id(key_bytes.view_of()).value
+    let encoded = base64_encode(html)
+    f.with { mut state =>
+        state.files.insert("incoming/$id", encoded.clone())
+        state.incoming.push(FakeIncomingItem {
+            id: id.clone(),
+            source: source.clone(),
+            destination: destination.clone(),
+            url: url.clone(),
+            title: title.clone(),
+            author: .None,
+            site: .None,
+            state: "waiting",
+        })
+    }
+    id
+}
+
+/// `Transport` layer backed by `Fake`.
+pub layer FakeTransport(fake: Fake): Transport needs { Sha256, std.sys.Fs, std.sys.Clock } {
+    fn send(method: Method, url: str, headers: [host.Header], _body_type: Option<str>, body: [u8]) -> Response fails { Error } {
+        fake_handle_request(fake, method, url, headers, body)?
+    }
+}
+
+pub fn fake_handle_request(fake: Fake, method: Method, url: str, headers: [host.Header], body: [u8]) -> Response needs { Sha256, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !url.starts_with(FAKE_SERVER) {
+        fail Error.Offline
+    }
+    let rest = url[FAKE_SERVER.len()..url.len()].clone()
+    let q = rest.find("?") ?? rest.len()
+    let path = rest[0..q].clone()
+    let now_ms = now_millis()
+    let res: Result<Response, Error> = fake.with { mut state =>
+        if state.down {
+            return Result.Err(Error.Offline)
+        }
+        if path == "/.well-known/oauth-authorization-server" {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("authorization_endpoint", "$FAKE_SERVER/authorize")
+            w.field_str("registration_endpoint", "$FAKE_SERVER/oauth/register")
+            w.field_str("token_endpoint", "$FAKE_SERVER/oauth/token")
+            w.end_object()
+            return Result.Ok(fake_status(200u16, w.finish()))
+        }
+        if path == "/oauth/register" {
+            state.clients += 1
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("client_id", "fake-client-${state.clients}")
+            w.end_object()
+            return Result.Ok(fake_status(200u16, w.finish()))
+        }
+        if path == "/oauth/token" {
+            let form = parse_params("?${utf8_lossy(body)}")
+            let grant = find_param(form.view_of(), "grant_type")
+            let code = find_param(form.view_of(), "code")
+            let refresh = find_param(form.view_of(), "refresh_token")
+            let ok_grant = match (grant, code, refresh) {
+                (.Some(g), .Some(c), _) if g == "authorization_code" && c == FAKE_CODE => true
+                (.Some(g), _, .Some(r)) if g == "refresh_token" && r == FAKE_REFRESH => true
+                _ => false
+            }
+            if ok_grant {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("access_token", FAKE_ACCESS)
+                w.field_str("refresh_token", FAKE_REFRESH)
+                w.field_str("token_type", "bearer")
+                w.end_object()
+                return Result.Ok(fake_status(200u16, w.finish()))
+            }
+            return Result.Ok(fake_error(400u16, "invalid_grant"))
+        }
+        if path.starts_with("/v1/") {
+            let expected_auth = "Bearer $FAKE_ACCESS"
+            let authed = for h in headers {
+                if std.text.ascii_lower_str(h.name.clone()) == "authorization" && h.value == expected_auth {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !authed {
+                return Result.Ok(fake_error(401u16, "invalid_token"))
+            }
+            let sub = path[4..path.len()].clone()
+            let parts = sub.split("/")
+            return Result.Ok(fake_sync_route(mut state, method, parts.view_of(), body, now_ms))
+        }
+        Result.Ok(fake_error(404u16, "Not found."))
+    }
+    match res {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+}
+
+priv fn fake_sync_route(mut s: FakeState, method: Method, parts: [str], body: [u8], now_ms: u64) -> Response needs { Sha256 } {
+    // GET /v1/library
+    if method == Method.Get && parts.len == 1 && parts[0] == "library" {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("books")
+        w.begin_array()
+        for id in sorted_book_keys(s.books) {
+            if s.books.get_view(id) is .Some(b) {
+                w.begin_object()
+                w.field_u64("added", b.added)
+                write_opt_str(mut w, "author", b.author)
+                w.field_u64("chapter", b.chapter)
+                w.field_u64("chapters", b.chapters)
+                write_opt_str(mut w, "cover", b.cover)
+                w.field_str("format", b.format)
+                w.field_f64("fraction", b.fraction)
+                w.field_str("id", id)
+                w.field_bool("inbox", b.inbox)
+                w.field_u64("position_at", b.position_at)
+                write_opt_str(mut w, "source_url", b.source_url)
+                w.field_str("title", b.title)
+                w.end_object()
+            }
+        }
+        w.end_array()
+        w.key("inbox")
+        w.begin_array()
+        for item in s.inbox {
+            write_fake_inbox_item(item, mut w)
+        }
+        w.end_array()
+        w.key("incoming")
+        w.begin_array()
+        for item in s.incoming {
+            write_fake_incoming_item(item, mut w)
+        }
+        w.end_array()
+        w.end_object()
+        return fake_status(200u16, w.finish())
+    }
+
+    // PUT/GET /v1/books/:id/file
+    if parts.len == 3 && parts[0] == "books" && parts[2] == "file" {
+        if method == Method.Put { return fake_file_in(mut s, "book/${parts[1]}", body) }
+        if method == Method.Get { return fake_file_out(s, "book/${parts[1]}") }
+    }
+
+    // PUT/GET /v1/books/:id/images/:name
+    if parts.len == 4 && parts[0] == "books" && parts[2] == "images" {
+        if method == Method.Put { return fake_file_in(mut s, "image/${parts[1]}/${parts[3]}", body) }
+        if method == Method.Get { return fake_file_out(s, "image/${parts[1]}/${parts[3]}") }
+    }
+
+    // PUT/GET /v1/covers/:name
+    if parts.len == 2 && parts[0] == "covers" {
+        if method == Method.Put { return fake_file_in(mut s, "cover/${parts[1]}", body) }
+        if method == Method.Get { return fake_file_out(s, "cover/${parts[1]}") }
+    }
+
+    // GET /v1/inbox/:id/file
+    if method == Method.Get && parts.len == 3 && parts[0] == "inbox" && parts[2] == "file" {
+        return fake_file_out(s, "inbox/${parts[1]}")
+    }
+
+    // GET /v1/incoming/:id/file
+    if method == Method.Get && parts.len == 3 && parts[0] == "incoming" && parts[2] == "file" {
+        return fake_file_out(s, "incoming/${parts[1]}")
+    }
+
+    // PUT /v1/books/:id/chapters/:n
+    if method == Method.Put && parts.len == 4 && parts[0] == "books" && parts[2] == "chapters" {
+        let n = std.num.parse_u64(parts[3]) ?? std.u64.MAX
+        let list = s.chapters.lookup(parts[1]) ?? []
+        if !list.contains(n) {
+            list.push(n)
+        }
+        s.chapters.insert(parts[1].clone(), list)
+        return fake_ok_true()
+    }
+
+    // PUT /v1/books/:id
+    if method == Method.Put && parts.len == 2 && parts[0] == "books" {
+        let id = parts[1].clone()
+        let row = parse_fake_book_row_body(body)
+        let uploaded: u64 = match s.chapters.get_view(id) {
+            .Some(list) => {
+                let c: u64 = 0
+                for n in list.view_of() {
+                    if n < row.chapters { c += 1 }
+                }
+                c
+            }
+            .None => 0
+        }
+        if !s.files.contains("book/$id") || uploaded != row.chapters {
+            return fake_error(409u16, "Upload the book’s file and every chapter first.")
+        }
+        match s.books.lookup(id) {
+            .Some(there) => {
+                if there.cover is .None { there.cover = row.cover }
+                if there.source_url is .None { there.source_url = row.source_url }
+                s.books.insert(id, there)
+            }
+            .None => s.books.insert(id, row)
+        }
+        return fake_ok_true()
+    }
+
+    // PUT /v1/books/:id/position
+    if method == Method.Put && parts.len == 3 && parts[0] == "books" && parts[2] == "position" {
+        let id = parts[1].clone()
+        let at = json_u64_field(body, "at") ?? 0
+        let chapter = json_u64_field(body, "chapter") ?? 0
+        let fraction = json_f64_field(body, "fraction") ?? 0.0
+        let kept = match s.books.lookup(id) {
+            .Some(b) if b.position_at < at => {
+                b.chapter = chapter
+                b.fraction = fraction
+                b.position_at = at
+                s.books.insert(id, b)
+                true
+            }
+            _ => false
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("kept", kept)
+        w.field_bool("ok", true)
+        w.end_object()
+        return fake_status(200u16, w.finish())
+    }
+
+    // GET /v1/highlights
+    if method == Method.Get && parts.len == 1 && parts[0] == "highlights" {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("highlights")
+        w.begin_array()
+        for bid in sorted_hl_keys(s.highlights) {
+            if s.highlights.get_view(bid) is .Some(list) {
+                for h in list.view_of() {
+                    write_server_highlight(bid, h, mut w)
+                }
+            }
+        }
+        w.end_array()
+        w.end_object()
+        return fake_status(200u16, w.finish())
+    }
+
+    // GET/POST /v1/books/:id/highlights
+    if parts.len == 3 && parts[0] == "books" && parts[2] == "highlights" {
+        let id = parts[1].clone()
+        if method == Method.Get {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("highlights")
+            w.begin_array()
+            if s.highlights.get_view(id) is .Some(list) {
+                for h in list.view_of() {
+                    write_server_highlight(id, h, mut w)
+                }
+            }
+            w.end_array()
+            w.end_object()
+            return fake_status(200u16, w.finish())
+        }
+        if method == Method.Post {
+            let batch = parse_fake_highlight_batch(body)
+            if batch.len() > MAX_HIGHLIGHTS_PER_POST {
+                return fake_error(400u16, "Too many highlights in one batch.")
+            }
+            let list = s.highlights.lookup(id) ?? []
+            let added: u64 = 0
+            for h in move batch {
+                let exists = for x in list {
+                    if x.chapter == h.chapter && x.start == h.start && x.end == h.end && x.words == h.words {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !exists {
+                    list.push(move h)
+                    added += 1
+                }
+            }
+            s.highlights.insert(id, list)
+            let rw_sent: u64 = if s.readwise { added } else { 0 }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_u64("added", added)
+            w.field_bool("ok", true)
+            w.field_u64("readwise_sent", rw_sent)
+            w.end_object()
+            return fake_status(200u16, w.finish())
+        }
+    }
+
+    // POST /v1/inbox/:id
+    if method == Method.Post && parts.len == 2 && parts[0] == "inbox" {
+        let id = parts[1].clone()
+        let new_state = json_str_field(body, "state") ?? "failed"
+        for item in mut s.inbox {
+            if item.readwise_id == id {
+                item.state = new_state.clone()
+                break
+            }
+        }
+        let _ = s.files.remove("inbox/$id")
+        return fake_ok_true()
+    }
+
+    // POST /v1/incoming/:id
+    if method == Method.Post && parts.len == 2 && parts[0] == "incoming" {
+        let id = parts[1].clone()
+        let new_state = json_str_field(body, "state") ?? "failed"
+        for item in mut s.incoming {
+            if item.id == id {
+                item.state = new_state.clone()
+                break
+            }
+        }
+        let _ = s.files.remove("incoming/$id")
+        return fake_ok_true()
+    }
+
+    // POST /v1/save
+    if method == Method.Post && parts.len == 1 && parts[0] == "save" {
+        let raw_url = json_str_field(body, "url") ?? ""
+        let url = raw_url.trim()
+        if url.is_empty() {
+            return fake_error(400u16, "Send a JSON body with a web address in `url`.")
+        }
+        let key_bytes = std.bytes.of_str("save:$url")
+        let id = book_id(key_bytes.view_of()).value
+        if json_str_field(body, "html") is .Some(html) {
+            let hb = std.bytes.of_str(html)
+            s.files.insert("incoming/$id", base64_encode(hb.view_of()))
+        }
+        let already = for item in s.incoming {
+            if item.id == id && item.state == "waiting" { break true }
+        } else {
+            false
+        }
+        if !already {
+            s.incoming.push(FakeIncomingItem {
+                id: id.clone(),
+                source: "save",
+                destination: "queue",
+                url: url.clone(),
+                title: json_str_field(body, "title"),
+                author: .None,
+                site: .None,
+                state: "waiting",
+            })
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("id", id)
+        w.field_str("status", "waiting")
+        w.field_str("url", url)
+        w.end_object()
+        return fake_status(201u16, w.finish())
+    }
+
+    // GET /v1/feeds
+    if method == Method.Get && parts.len == 1 && parts[0] == "feeds" {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("feeds")
+        w.begin_array()
+        for f in s.feeds {
+            write_fake_feed_row(f, mut w)
+        }
+        w.end_array()
+        w.end_object()
+        return fake_status(200u16, w.finish())
+    }
+
+    // POST /v1/feeds
+    if method == Method.Post && parts.len == 1 && parts[0] == "feeds" {
+        let raw_url = json_str_field(body, "url") ?? ""
+        let url = raw_url.trim()
+        if url.is_empty() {
+            return fake_error(400u16, "Send a JSON body with the feed’s `url`.")
+        }
+        let sep_res = try url.find("://")
+        let sep = match sep_res {
+            .Ok(i) => i
+            .Err(_) => return fake_error(400u16, "Send a full http(s) feed address.")
+        }
+        let scheme = url[0..sep].clone()
+        if scheme != "http" && scheme != "https" {
+            return fake_error(400u16, "Send a full http(s) feed address.")
+        }
+        let rest = url[sep + 3..url.len()].clone()
+        let host_end = rest.len()
+        let hi: u64 = 0
+        while hi < rest.len() {
+            let b = rest.byte(hi)
+            if b == '/' || b == '?' || b == '#' {
+                host_end = hi
+                break
+            }
+            hi += 1
+        }
+        let host = rest[0..host_end].clone()
+        if host.is_empty() || !host.contains(".") {
+            return fake_error(400u16, "That doesn’t look like a web address.")
+        }
+        let full_id = book_id(std.bytes.of_str(url).view_of()).value
+        let id = full_id[0..32].clone()
+        for existing in s.feeds {
+            if existing.id == id {
+                let w = std.json.Writer.new()
+                write_fake_feed_row(existing, mut w)
+                return fake_status(200u16, w.finish())
+            }
+        }
+        let title = if host.starts_with("www.") { host[4..host.len()].clone() } else { host.clone() }
+        let row = FakeFeedRow {
+            id,
+            url,
+            title,
+            site_url: .Some("$scheme://$host"),
+            added_at: now_ms,
+            checked_at: 0,
+            last_error: .None,
+        }
+        let w = std.json.Writer.new()
+        write_fake_feed_row(row, mut w)
+        s.feeds.push(row)
+        return fake_status(201u16, w.finish())
+    }
+
+    // DELETE /v1/feeds/:id
+    if method == Method.Delete && parts.len == 2 && parts[0] == "feeds" {
+        let id = parts[1].clone()
+        let before = s.feeds.len()
+        let kept: Vec<FakeFeedRow> = []
+        for f in s.feeds {
+            if f.id != id { kept.push(f.clone()) }
+        }
+        s.feeds = kept
+        if s.feeds.len() == before {
+            return fake_error(404u16, "That feed isn’t followed.")
+        }
+        return fake_ok_true()
+    }
+
+    // GET /v1/documents
+    if method == Method.Get && parts.len == 1 && parts[0] == "documents" {
+        let w = std.json.Writer.new()
+        w.begin_array()
+        for id in sorted_doc_keys(s.documents) {
+            if s.documents.get_view(id) is .Some(d) {
+                w.begin_object()
+                w.field_bool("deleted", d.deleted)
+                w.field_str("device", d.device)
+                w.field_str("id", id)
+                w.field_u64("saved_at", d.saved_at)
+                w.field_u64("version", d.version)
+                w.end_object()
+            }
+        }
+        w.end_array()
+        return fake_status(200u16, w.finish())
+    }
+
+    // GET/PUT /v1/documents/:id
+    if parts.len == 2 && parts[0] == "documents" {
+        let id = parts[1].clone()
+        if method == Method.Get {
+            return match s.documents.lookup(id) {
+                .Some(d) => fake_status(200u16, encode_fake_document(id, d))
+                .None => fake_error(404u16, "Not found.")
+            }
+        }
+        if method == Method.Put {
+            let current: u64 = match s.documents.get_view(id) {
+                .Some(d) => d.version
+                .None => 0
+            }
+            let base = json_u64_field(body, "base")
+            if base != .Some(current) {
+                let there = s.documents.lookup(id) ?? FakeDoc {}
+                return fake_status(409u16, encode_fake_document(id, there))
+            }
+            let deleted = json_bool_field(body, "deleted") ?? false
+            let new_text = json_str_field(body, "text") ?? ""
+            let text = if deleted {
+                match s.documents.get_view(id) {
+                    .Some(old) => old.text.clone()
+                    .None => new_text
+                }
+            } else {
+                new_text
+            }
+            let doc = FakeDoc {
+                text,
+                saved_at: json_u64_field(body, "saved_at") ?? 0,
+                device: json_str_field(body, "device") ?? "",
+                version: current + 1,
+                deleted,
+            }
+            s.documents.insert(id, doc)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_u64("version", current + 1)
+            w.end_object()
+            return fake_status(200u16, w.finish())
+        }
+    }
+
+    // GET/PUT/DELETE /v1/readwise
+    if parts.len == 1 && parts[0] == "readwise" {
+        if method == Method.Get {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("connected", s.readwise)
+            w.end_object()
+            return fake_status(200u16, w.finish())
+        }
+        if method == Method.Put {
+            let tok = json_str_field(body, "token") ?? ""
+            if tok.trim().is_empty() {
+                return fake_error(400u16, "Paste the token from readwise.io/access_token.")
+            }
+            s.readwise = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("connected", true)
+            w.end_object()
+            return fake_status(200u16, w.finish())
+        }
+        if method == Method.Delete {
+            s.readwise = false
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("connected", false)
+            w.end_object()
+            return fake_status(200u16, w.finish())
+        }
+    }
+
+    fake_error(404u16, "Not found.")
+}
+
+priv fn fake_file_in(mut s: FakeState, key: str, body: [u8]) -> Response {
+    s.files.insert(key.clone(), base64_encode(body))
+    fake_ok_true()
+}
+
+priv fn fake_file_out(s: FakeState, key: str) -> Response {
+    match s.files.get_view(key) {
+        .Some(encoded) => match base64_decode(encoded.clone()) {
+            .Some(bytes) => Response { status: 200u16, body: bytes }
+            .None => fake_error(404u16, "Not found.")
+        }
+        .None => fake_error(404u16, "Not found.")
+    }
+}
+
+priv fn fake_status(status: u16, json_text: str) -> Response {
+    Response { status, body: std.bytes.of_str(json_text) }
+}
+
+priv fn fake_ok_true() -> Response {
+    fake_status(200u16, "{\"ok\":true}")
+}
+
+priv fn fake_error(status: u16, msg: str) -> Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", msg)
+    w.end_object()
+    fake_status(status, w.finish())
+}
+
+priv fn encode_fake_document(id: str, d: FakeDoc) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("deleted", d.deleted)
+    w.field_str("device", d.device)
+    w.field_str("id", id)
+    w.field_u64("saved_at", d.saved_at)
+    w.field_str("text", d.text)
+    w.field_u64("version", d.version)
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_server_highlight(book_id: str, h: FakeHighlightRow, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("book_id", book_id)
+    w.field_u64("chapter", h.chapter)
+    w.field_u64("end", h.end)
+    w.field_u64("made", h.made)
+    w.field_u64("start", h.start)
+    w.field_str("words", h.words)
+    w.end_object()
+}
+
+priv fn write_fake_inbox_item(item: FakeInboxItem, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("readwise_id", item.readwise_id)
+    w.field_str("title", item.title)
+    w.field_str("category", item.category)
+    w.field_str("state", item.state)
+    w.end_object()
+}
+
+priv fn write_fake_incoming_item(item: FakeIncomingItem, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", item.id)
+    w.field_str("source", item.source)
+    w.field_str("destination", item.destination)
+    w.field_str("url", item.url)
+    write_opt_str(mut w, "title", item.title)
+    write_opt_str(mut w, "author", item.author)
+    write_opt_str(mut w, "site", item.site)
+    w.field_str("state", item.state)
+    w.end_object()
+}
+
+priv fn write_fake_feed_row(f: FakeFeedRow, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", f.id)
+    w.field_str("url", f.url)
+    w.field_str("title", f.title)
+    write_opt_str(mut w, "site_url", f.site_url)
+    w.field_u64("added_at", f.added_at)
+    w.field_u64("checked_at", f.checked_at)
+    write_opt_str(mut w, "last_error", f.last_error)
+    w.end_object()
+}
+
+// --- JSON helpers for Fake ---
+
+priv fn json_str_field(bytes: [u8], key: str) -> Option<str> {
+    let cur = std.json.Cursor.new(bytes)
+    try {
+        if !(cur.kind()? is .Object) { return .None }
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq(key) && f.value.kind()? is .Str {
+                return .Some(f.value.as_str()?)
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn json_u64_field(bytes: [u8], key: str) -> Option<u64> {
+    let cur = std.json.Cursor.new(bytes)
+    try {
+        if !(cur.kind()? is .Object) { return .None }
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq(key) && f.value.kind()? is .Number {
+                return .Some(f.value.as_u64()?)
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn json_f64_field(bytes: [u8], key: str) -> Option<f64> {
+    let cur = std.json.Cursor.new(bytes)
+    try {
+        if !(cur.kind()? is .Object) { return .None }
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq(key) && f.value.kind()? is .Number {
+                return .Some(f.value.as_f64()?)
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn json_bool_field(bytes: [u8], key: str) -> Option<bool> {
+    let cur = std.json.Cursor.new(bytes)
+    try {
+        if !(cur.kind()? is .Object) { return .None }
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq(key) && f.value.kind()? is .Bool {
+                return .Some(f.value.as_bool()?)
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn parse_fake_book_row_body(bytes: [u8]) -> FakeBookRow {
+    let cur = std.json.Cursor.new(bytes)
+    let row = FakeBookRow {}
+    let _ = try {
+        if !(cur.kind()? is .Object) { return row }
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("title") { row.title = f.value.as_str() ?? "" }
+            else if f.key_eq("author") { row.author = read_opt_str(f.value) ?? .None }
+            else if f.key_eq("format") { row.format = f.value.as_str() ?? "" }
+            else if f.key_eq("chapters") { row.chapters = f.value.as_u64() ?? 0 }
+            else if f.key_eq("cover") { row.cover = read_opt_str(f.value) ?? .None }
+            else if f.key_eq("added") { row.added = f.value.as_u64() ?? 0 }
+            else if f.key_eq("chapter") { row.chapter = f.value.as_u64() ?? 0 }
+            else if f.key_eq("fraction") { row.fraction = f.value.as_f64() ?? 0.0 }
+            else if f.key_eq("position_at") { row.position_at = f.value.as_u64() ?? 0 }
+            else if f.key_eq("source_url") { row.source_url = read_opt_str(f.value) ?? .None }
+            else if f.key_eq("inbox") { row.inbox = f.value.as_bool() ?? false }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    row
+}
+
+priv fn parse_fake_highlight_batch(bytes: [u8]) -> Vec<FakeHighlightRow> {
+    let cur = std.json.Cursor.new(bytes)
+    let out: Vec<FakeHighlightRow> = []
+    let _ = try {
+        if !(cur.kind()? is .Object) { return out }
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("highlights") && f.value.kind()? is .Array {
+                let acur = f.value
+                while acur.next_elem()? is .Some(elem) {
+                    let h = FakeHighlightRow {}
+                    let hcur = elem
+                    if hcur.kind()? is .Object {
+                        while hcur.next_field()? is .Some(hf) {
+                            if hf.key_eq("chapter") { h.chapter = hf.value.as_u64() ?? 0 }
+                            else if hf.key_eq("start") { h.start = hf.value.as_u64() ?? 0 }
+                            else if hf.key_eq("end") { h.end = hf.value.as_u64() ?? 0 }
+                            else if hf.key_eq("words") { h.words = hf.value.as_str() ?? "" }
+                            else if hf.key_eq("made") { h.made = hf.value.as_u64() ?? 0 }
+                        }
+                        out.push(h)
+                    }
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    out
+}
+
+priv fn sorted_doc_keys(m: Map<str, FakeDoc>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in m.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    keys
+}
+
+priv fn sorted_book_keys(m: Map<str, FakeBookRow>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in m.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    keys
+}
+
+priv fn sorted_str_keys(m: Map<str, str>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in m.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    keys
+}
+
+priv fn sorted_u64vec_keys(m: Map<str, Vec<u64>>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in m.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    keys
+}
+
+priv fn sorted_hl_keys(m: Map<str, Vec<FakeHighlightRow>>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in m.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    keys
+}
+
+/// Serializes `FakeState` to pretty JSON compatible with Rust's `fake-server.json`.
+pub fn FakeState.to_pretty_json(s: FakeState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("down", s.down)
+    w.field_u64("clients", s.clients)
+    w.key("documents")
+    w.begin_object()
+    for k in sorted_doc_keys(s.documents) {
+        if s.documents.get_view(k) is .Some(d) {
+            w.key(k)
+            w.begin_object()
+            w.field_str("text", d.text)
+            w.field_u64("saved_at", d.saved_at)
+            w.field_str("device", d.device)
+            w.field_u64("version", d.version)
+            w.field_bool("deleted", d.deleted)
+            w.end_object()
+        }
+    }
+    w.end_object()
+    w.key("books")
+    w.begin_object()
+    for k in sorted_book_keys(s.books) {
+        if s.books.get_view(k) is .Some(b) {
+            w.key(k)
+            w.begin_object()
+            w.field_str("title", b.title)
+            write_opt_str(mut w, "author", b.author)
+            w.field_str("format", b.format)
+            w.field_u64("chapters", b.chapters)
+            write_opt_str(mut w, "cover", b.cover)
+            w.field_u64("added", b.added)
+            w.field_u64("chapter", b.chapter)
+            w.field_f64("fraction", b.fraction)
+            w.field_u64("position_at", b.position_at)
+            write_opt_str(mut w, "source_url", b.source_url)
+            w.field_bool("inbox", b.inbox)
+            w.end_object()
+        }
+    }
+    w.end_object()
+    w.key("chapters")
+    w.begin_object()
+    for k in sorted_u64vec_keys(s.chapters) {
+        if s.chapters.get_view(k) is .Some(list) {
+            w.key(k)
+            w.begin_array()
+            for n in list.view_of() { w.u64(n) }
+            w.end_array()
+        }
+    }
+    w.end_object()
+    w.key("files")
+    w.begin_object()
+    for k in sorted_str_keys(s.files) {
+        if s.files.get_view(k) is .Some(v) {
+            w.field_str(k, v.clone())
+        }
+    }
+    w.end_object()
+    w.key("inbox")
+    w.begin_array()
+    for item in s.inbox { write_fake_inbox_item(item, mut w) }
+    w.end_array()
+    w.key("incoming")
+    w.begin_array()
+    for item in s.incoming { write_fake_incoming_item(item, mut w) }
+    w.end_array()
+    w.key("feeds")
+    w.begin_array()
+    for f in s.feeds { write_fake_feed_row(f, mut w) }
+    w.end_array()
+    w.key("highlights")
+    w.begin_object()
+    for k in sorted_hl_keys(s.highlights) {
+        if s.highlights.get_view(k) is .Some(list) {
+            w.key(k)
+            w.begin_array()
+            for h in list.view_of() {
+                w.begin_object()
+                w.field_u64("chapter", h.chapter)
+                w.field_u64("start", h.start)
+                w.field_u64("end", h.end)
+                w.field_str("words", h.words)
+                w.field_u64("made", h.made)
+                w.end_object()
+            }
+            w.end_array()
+        }
+    }
+    w.end_object()
+    w.field_bool("readwise", s.readwise)
+    w.end_object()
+    let compact = w.finish()
+    std.json.format_pretty(compact) ?? compact
+}
+
+/// Parses `fake-server.json` with `#[serde(default)]` semantics.
+pub fn FakeState.from_json_bytes(bytes: [u8]) -> FakeState fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "FakeState") }
+    let s = FakeState {}
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("down") {
+            s.down = f.value.as_bool()?
+        } else if f.key_eq("clients") {
+            s.clients = f.value.as_u64()?
+        } else if f.key_eq("readwise") {
+            s.readwise = f.value.as_bool()?
+        } else if f.key_eq("documents") {
+            let dcur = f.value
+            if !(dcur.kind()? is .Object) { fail json_bad(dcur.offset(), "documents") }
+            while dcur.next_field()? is .Some(df) {
+                let id = df.key_str()?
+                let vcur = df.value
+                if !(vcur.kind()? is .Object) { fail json_bad(vcur.offset(), "FakeDoc") }
+                let doc = FakeDoc {}
+                while vcur.next_field()? is .Some(vf) {
+                    if vf.key_eq("text") { doc.text = vf.value.as_str()? }
+                    else if vf.key_eq("saved_at") { doc.saved_at = vf.value.as_u64()? }
+                    else if vf.key_eq("device") { doc.device = vf.value.as_str()? }
+                    else if vf.key_eq("version") { doc.version = vf.value.as_u64()? }
+                    else if vf.key_eq("deleted") { doc.deleted = vf.value.as_bool()? }
+                }
+                s.documents.insert(id, doc)
+            }
+        } else if f.key_eq("books") {
+            let bcur = f.value
+            if !(bcur.kind()? is .Object) { fail json_bad(bcur.offset(), "books") }
+            while bcur.next_field()? is .Some(bf) {
+                let id = bf.key_str()?
+                let vcur = bf.value
+                if !(vcur.kind()? is .Object) { fail json_bad(vcur.offset(), "FakeBookRow") }
+                let row = FakeBookRow {}
+                while vcur.next_field()? is .Some(vf) {
+                    if vf.key_eq("title") { row.title = vf.value.as_str()? }
+                    else if vf.key_eq("author") { row.author = read_opt_str(vf.value)? }
+                    else if vf.key_eq("format") { row.format = vf.value.as_str()? }
+                    else if vf.key_eq("chapters") { row.chapters = vf.value.as_u64()? }
+                    else if vf.key_eq("cover") { row.cover = read_opt_str(vf.value)? }
+                    else if vf.key_eq("added") { row.added = vf.value.as_u64()? }
+                    else if vf.key_eq("chapter") { row.chapter = vf.value.as_u64()? }
+                    else if vf.key_eq("fraction") { row.fraction = vf.value.as_f64()? }
+                    else if vf.key_eq("position_at") { row.position_at = vf.value.as_u64()? }
+                    else if vf.key_eq("source_url") { row.source_url = read_opt_str(vf.value)? }
+                    else if vf.key_eq("inbox") { row.inbox = vf.value.as_bool()? }
+                }
+                s.books.insert(id, row)
+            }
+        } else if f.key_eq("chapters") {
+            let ccur = f.value
+            if !(ccur.kind()? is .Object) { fail json_bad(ccur.offset(), "chapters") }
+            while ccur.next_field()? is .Some(cf) {
+                let id = cf.key_str()?
+                let acur = cf.value
+                if !(acur.kind()? is .Array) { fail json_bad(acur.offset(), "chapter_list") }
+                let list: Vec<u64> = []
+                while acur.next_elem()? is .Some(elem) {
+                    list.push(elem.as_u64()?)
+                }
+                s.chapters.insert(id, list)
+            }
+        } else if f.key_eq("files") {
+            let fcur = f.value
+            if !(fcur.kind()? is .Object) { fail json_bad(fcur.offset(), "files") }
+            while fcur.next_field()? is .Some(ff) {
+                let k = ff.key_str()?
+                s.files.insert(k, ff.value.as_str()?)
+            }
+        } else if f.key_eq("inbox") {
+            let icur = f.value
+            if !(icur.kind()? is .Array) { fail json_bad(icur.offset(), "inbox") }
+            while icur.next_elem()? is .Some(elem) {
+                let ecur = elem
+                if !(ecur.kind()? is .Object) { fail json_bad(ecur.offset(), "FakeInboxItem") }
+                let item = FakeInboxItem {}
+                while ecur.next_field()? is .Some(ef) {
+                    if ef.key_eq("readwise_id") { item.readwise_id = ef.value.as_str()? }
+                    else if ef.key_eq("title") { item.title = ef.value.as_str()? }
+                    else if ef.key_eq("category") { item.category = ef.value.as_str()? }
+                    else if ef.key_eq("state") { item.state = ef.value.as_str()? }
+                }
+                s.inbox.push(item)
+            }
+        } else if f.key_eq("incoming") {
+            let ncur = f.value
+            if !(ncur.kind()? is .Array) { fail json_bad(ncur.offset(), "incoming") }
+            while ncur.next_elem()? is .Some(elem) {
+                let ecur = elem
+                if !(ecur.kind()? is .Object) { fail json_bad(ecur.offset(), "FakeIncomingItem") }
+                let item = FakeIncomingItem {}
+                while ecur.next_field()? is .Some(ef) {
+                    if ef.key_eq("id") { item.id = ef.value.as_str()? }
+                    else if ef.key_eq("source") { item.source = ef.value.as_str()? }
+                    else if ef.key_eq("destination") { item.destination = ef.value.as_str()? }
+                    else if ef.key_eq("url") { item.url = ef.value.as_str()? }
+                    else if ef.key_eq("title") { item.title = read_opt_str(ef.value)? }
+                    else if ef.key_eq("author") { item.author = read_opt_str(ef.value)? }
+                    else if ef.key_eq("site") { item.site = read_opt_str(ef.value)? }
+                    else if ef.key_eq("state") { item.state = ef.value.as_str()? }
+                }
+                s.incoming.push(item)
+            }
+        } else if f.key_eq("feeds") {
+            let fcur = f.value
+            if !(fcur.kind()? is .Array) { fail json_bad(fcur.offset(), "feeds") }
+            while fcur.next_elem()? is .Some(elem) {
+                let ecur = elem
+                if !(ecur.kind()? is .Object) { fail json_bad(ecur.offset(), "FakeFeedRow") }
+                let row = FakeFeedRow {}
+                while ecur.next_field()? is .Some(ef) {
+                    if ef.key_eq("id") { row.id = ef.value.as_str()? }
+                    else if ef.key_eq("url") { row.url = ef.value.as_str()? }
+                    else if ef.key_eq("title") { row.title = ef.value.as_str()? }
+                    else if ef.key_eq("site_url") { row.site_url = read_opt_str(ef.value)? }
+                    else if ef.key_eq("added_at") { row.added_at = ef.value.as_u64()? }
+                    else if ef.key_eq("checked_at") { row.checked_at = ef.value.as_u64()? }
+                    else if ef.key_eq("last_error") { row.last_error = read_opt_str(ef.value)? }
+                }
+                s.feeds.push(row)
+            }
+        } else if f.key_eq("highlights") {
+            let hcur = f.value
+            if !(hcur.kind()? is .Object) { fail json_bad(hcur.offset(), "highlights") }
+            while hcur.next_field()? is .Some(hf) {
+                let bid = hf.key_str()?
+                let acur = hf.value
+                if !(acur.kind()? is .Array) { fail json_bad(acur.offset(), "highlight_list") }
+                let list: Vec<FakeHighlightRow> = []
+                while acur.next_elem()? is .Some(elem) {
+                    let ecur = elem
+                    if !(ecur.kind()? is .Object) { fail json_bad(ecur.offset(), "FakeHighlightRow") }
+                    let h = FakeHighlightRow {}
+                    while ecur.next_field()? is .Some(ef) {
+                        if ef.key_eq("chapter") { h.chapter = ef.value.as_u64()? }
+                        else if ef.key_eq("start") { h.start = ef.value.as_u64()? }
+                        else if ef.key_eq("end") { h.end = ef.value.as_u64()? }
+                        else if ef.key_eq("words") { h.words = ef.value.as_str()? }
+                        else if ef.key_eq("made") { h.made = ef.value.as_u64()? }
+                    }
+                    list.push(h)
+                }
+                s.highlights.insert(bid, list)
+            }
+        }
+    }
+    s
+}

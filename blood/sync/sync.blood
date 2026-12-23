@@ -1,0 +1,288 @@
+/// Keeping a device in step with Inkling's server (ADR 0004): signing in, then the documents,
+/// the books and the reading positions in both directions, and Readwise uploads into the library.
+/// No UI framework here. Everything that talks to the server goes through `Transport`, which is
+/// `Net` (over `host.Http`) in the app and `FakeTransport` (a server in memory) in headless runs.
+namespace sync
+
+/// Where `server/wrangler.jsonc` deploys the Worker.
+pub const SERVER: str = "https://inkling-server.tobygodat.workers.dev"
+
+/// Where newsletters are sent: the Worker's `NEWSLETTER_ADDRESS` in `server/wrangler.jsonc`.
+pub const NEWSLETTER_ADDRESS: str = "read@tobygodat.com"
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The sign-in has ended or was never made.
+    SignedOut
+    /// The server turned the request down, and said why.
+    Refused { status: u16, message: str }
+    /// The server couldn't be reached.
+    Offline
+    /// Something on this device.
+    Local { message: str }
+    /// The writer closed the sign-in, or it was never finished.
+    Unfinished
+}
+
+pub fn Error.display(e: Error) -> str {
+    match e {
+        .SignedOut => "The sign-in has ended. Sign in again."
+        .Refused { message, .. } => message.clone()
+        .Offline => "Inkling's server couldn't be reached."
+        .Local { message } => message.clone()
+        .Unfinished => "The sign-in wasn't finished."
+    }
+}
+
+/// Milliseconds since the Unix epoch.
+pub fn now_millis() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0 { (ns / 1_000_000).to_u64() } else { 0 }
+}
+
+/// What one sync brought, for the app to record on the UI thread.
+@derive(Eq, Show)
+pub struct Synced {
+    pub documents: DocOutcome
+    pub library: LibraryOutcome
+    /// Whether Readwise is connected on the server.
+    pub readwise: bool
+}
+
+/// One sync of everything: the documents in `data_dir`, its library, and Readwise's state.
+/// It runs off the UI thread and changes nothing the app owns: `documents_apply` and the
+/// library's own methods record the outcome. `sign_in` may come back with a new refresh token,
+/// to keep.
+pub fn run(
+    mut sign_in: SignIn,
+    state: DocState,
+    data_dir: str,
+) -> Synced needs { Transport, Sha256, DocumentFolder, BookParser, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let tok = sign_in.token()?
+    let api = Api.new(sign_in.server, tok)
+    let locals: Vec<LocalDoc> = []
+    for d in DocumentFolder.list(data_dir) {
+        let read_res = try DocumentFolder.read(data_dir, d.id)
+        if read_res is .Ok(text) {
+            let saved_at: u64 = if d.changed.ns > 0 { (d.changed.ns / 1_000_000).to_u64() } else { 0 }
+            locals.push(LocalDoc { id: d.id.clone(), text: text.clone(), saved_at })
+        }
+    }
+    let documents = documents_sync(api, state, locals.view_of(), { taken =>
+        let n = now_millis()
+        while taken.contains("$n") || DocumentFolder.exists(data_dir, "$n") {
+            n += 1
+        }
+        "$n"
+    })?
+    // Readwise status goes before `library_sync` so no network call follows settling inbox or
+    // incoming items (which deletes their staged files on the server).
+    let rw_bytes = api.send(Method.Get, "/v1/readwise", Body.None)?
+    let readwise = try {
+        parse_readwise_connected(rw_bytes.view_of())?
+    } catch {
+        std.json.Bad { at, expected, found } => fail bad_answer(std.json.Bad { at, expected, found })
+    }
+    let library = library_sync(api, std.path.join(data_dir, "library"))?
+    Synced { documents, library, readwise }
+}
+
+priv fn parse_readwise_connected(bytes: [u8]) -> bool fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) {
+        cur.skip_value()?
+        if !cur.at_end() { fail json_bad(cur.offset(), "eof") }
+        return false
+    }
+    let connected = false
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("connected") && f.value.kind()? is .Bool {
+            connected = f.value.as_bool()?
+        } else {
+            f.value.skip_value()?
+        }
+    }
+    connected
+}
+
+/// Connects Readwise with the writer's access token, or disconnects it with `.None`. The token
+/// goes to the server once and is kept only there. Returns whether Readwise is connected.
+pub fn readwise(mut sign_in: SignIn, token: Option<str>) -> bool needs { Transport } fails { Error } {
+    let access = sign_in.token()?
+    let api = Api.new(sign_in.server, access)
+    let bytes = match token {
+        .Some(tok) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("token", tok.trim())
+            w.end_object()
+            api.send(Method.Put, "/v1/readwise", Body.Json { text: w.finish() })?
+        }
+        .None => api.send(Method.Delete, "/v1/readwise", Body.None)?
+    }
+    try {
+        parse_readwise_connected(bytes.view_of())?
+    } catch {
+        std.json.Bad { at, expected, found } => fail bad_answer(std.json.Bad { at, expected, found })
+    }
+}
+
+/// A followed RSS or Atom feed on the server.
+@derive(Eq, Show)
+pub struct Feed {
+    pub id: str
+    pub url: str
+    pub title: str
+    pub site_url: Option<str>
+    pub added_at: u64
+    pub checked_at: u64
+    pub last_error: Option<str>
+}
+
+/// The server's answer after staging a saved web address for sync.
+@derive(Eq, Show)
+pub struct SavedUrl {
+    pub id: str
+    pub url: str
+    pub status: str
+}
+
+priv fn parse_feed(c: std.json.Cursor) -> Feed fails { std.json.Bad } {
+    let cur = c
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "Feed") }
+    let id: Option<str> = .None
+    let url: Option<str> = .None
+    let title: Option<str> = .None
+    let site_url: Option<str> = .None
+    let added_at: Option<u64> = .None
+    let checked_at: Option<u64> = .None
+    let last_error: Option<str> = .None
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("id") { id = .Some(f.value.as_str()?) }
+        else if f.key_eq("url") { url = .Some(f.value.as_str()?) }
+        else if f.key_eq("title") { title = .Some(f.value.as_str()?) }
+        else if f.key_eq("site_url") { site_url = read_opt_str(f.value)? }
+        else if f.key_eq("added_at") { added_at = .Some(f.value.as_u64()?) }
+        else if f.key_eq("checked_at") { checked_at = .Some(f.value.as_u64()?) }
+        else if f.key_eq("last_error") { last_error = read_opt_str(f.value)? }
+    }
+    let .Some(id_s) = id else { fail json_bad(0, "id") }
+    let .Some(url_s) = url else { fail json_bad(0, "url") }
+    let .Some(title_s) = title else { fail json_bad(0, "title") }
+    let .Some(added) = added_at else { fail json_bad(0, "added_at") }
+    let .Some(checked) = checked_at else { fail json_bad(0, "checked_at") }
+    Feed { id: id_s, url: url_s, title: title_s, site_url, added_at: added, checked_at: checked, last_error }
+}
+
+priv fn parse_saved_url(bytes: [u8]) -> SavedUrl fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "SavedUrl") }
+    let id: Option<str> = .None
+    let url: Option<str> = .None
+    let status: Option<str> = .None
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("id") { id = .Some(f.value.as_str()?) }
+        else if f.key_eq("url") { url = .Some(f.value.as_str()?) }
+        else if f.key_eq("status") { status = .Some(f.value.as_str()?) }
+    }
+    let .Some(id_s) = id else { fail json_bad(0, "id") }
+    let .Some(url_s) = url else { fail json_bad(0, "url") }
+    let .Some(status_s) = status else { fail json_bad(0, "status") }
+    SavedUrl { id: id_s, url: url_s, status: status_s }
+}
+
+/// Saves a web address (and optionally the page's HTML) on the server so it reaches every device.
+pub fn save_url(mut sign_in: SignIn, url: str, html: Option<str>) -> SavedUrl needs { Transport } fails { Error } {
+    let access = sign_in.token()?
+    let api = Api.new(sign_in.server, access)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if html is .Some(h) {
+        w.field_str("html", h)
+    }
+    w.field_str("url", url.trim())
+    w.end_object()
+    let bytes = api.send(Method.Post, "/v1/save", Body.Json { text: w.finish() })?
+    try {
+        parse_saved_url(bytes.view_of())?
+    } catch {
+        std.json.Bad { at, expected, found } => fail bad_answer(std.json.Bad { at, expected, found })
+    }
+}
+
+/// Lists the RSS and Atom feeds followed on the server.
+pub fn feeds(mut sign_in: SignIn) -> Vec<Feed> needs { Transport } fails { Error } {
+    let access = sign_in.token()?
+    let api = Api.new(sign_in.server, access)
+    let bytes = api.send(Method.Get, "/v1/feeds", Body.None)?
+    try {
+        let cur = std.json.Cursor.new(bytes.view_of())
+        if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "FeedList") }
+        let out: Option<Vec<Feed>> = .None
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("feeds") {
+                let acur = f.value
+                if !(acur.kind()? is .Array) { fail json_bad(acur.offset(), "feeds") }
+                let list: Vec<Feed> = []
+                while acur.next_elem()? is .Some(elem) {
+                    list.push(parse_feed(elem)?)
+                }
+                out = .Some(list)
+            }
+        }
+        let .Some(res) = out else { fail json_bad(0, "feeds") }
+        res
+    } catch {
+        std.json.Bad { at, expected, found } => fail bad_answer(std.json.Bad { at, expected, found })
+    }
+}
+
+/// Follows an RSS or Atom feed by its feed URL or site URL.
+pub fn follow_feed(mut sign_in: SignIn, url: str) -> Feed needs { Transport } fails { Error } {
+    let access = sign_in.token()?
+    let api = Api.new(sign_in.server, access)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("url", url.trim())
+    w.end_object()
+    let bytes = api.send(Method.Post, "/v1/feeds", Body.Json { text: w.finish() })?
+    try {
+        parse_feed(std.json.Cursor.new(bytes.view_of()))?
+    } catch {
+        std.json.Bad { at, expected, found } => fail bad_answer(std.json.Bad { at, expected, found })
+    }
+}
+
+/// Unfollows a feed on the server. Articles already in the library stay.
+pub fn unfollow_feed(mut sign_in: SignIn, id: str) needs { Transport } fails { Error } {
+    let access = sign_in.token()?
+    let api = Api.new(sign_in.server, access)
+    let _ = api.send(Method.Delete, "/v1/feeds/$id", Body.None)?
+}
+
+/// A name for this install, as the server records which device saved a document: the kind of
+/// device and a few random letters.
+pub fn new_device(kind: str) -> str needs { Random } fails { Error } {
+    let tok = random_token()?
+    "$kind-${tok[0..8]}"
+}
+
+/// `sync.json`: what this device last agreed with the server on. Missing or unreadable, it starts
+/// again, which costs nothing but a comparison of every document with the server's.
+pub fn load_state(data_dir: str, kind: str) -> DocState needs { std.sys.Fs, Random } {
+    let read_res = try std.sys.Fs.read(std.path.join(data_dir, "sync.json"))
+    let state = match read_res {
+        .Ok(bytes) => DocState.from_json_bytes(bytes.view_of()) ?? DocState {}
+        .Err(_) => DocState {}
+    }
+    if state.device.is_empty() {
+        state.device = new_device(kind) ?? "$kind-00000000"
+    }
+    state
+}
+
+pub fn save_state(data_dir: str, state: DocState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let json = state.to_pretty_json()
+    let bytes = std.bytes.of_str(json)
+    write_atomic(std.path.join(data_dir, "sync.json"), bytes.view_of())?
+}

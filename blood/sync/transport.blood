@@ -1,0 +1,81 @@
+/// One HTTP request at a time, so the same client runs over the network (`host.Http`)
+/// or against `Fake`.
+namespace sync
+
+@derive(Copy, Eq, Show)
+pub enum Method {
+    Get
+    Put
+    Post
+    Delete
+}
+
+pub fn Method.as_str(m: Method) -> str {
+    match m {
+        .Get => "GET"
+        .Put => "PUT"
+        .Post => "POST"
+        .Delete => "DELETE"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Response {
+    pub status: u16
+    pub body: Vec<u8>
+}
+
+/// Sends a request and gives back whatever the server answered. Only failing to reach the server
+/// is an error here: every HTTP status (including 3xx, 4xx, 5xx) is a `Response`.
+pub service Transport {
+    /// `body_type` is the `content-type` for `Put`/`Post` requests with a body.
+    fn send(method: Method, url: str, headers: [host.Header], body_type: Option<str>, body: [u8]) -> Response fails { Error };
+}
+
+/// The largest file the server keeps, matching `MAX_FILE_BYTES` in `server/src/http.ts`.
+pub const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024
+
+/// Connect/silence timeout (10s) and total request timeout (120s), matching `sync/src/transport.rs`.
+pub const CONNECT_TIMEOUT_MS: u64 = 10_000
+pub const TOTAL_TIMEOUT_MS: u64 = 120_000
+
+/// HTTPS over `host.Http`: refuses redirects (`redirects: false`), enforces the 10s/120s
+/// timeouts and the 25 MiB file cap (`max_bytes`).
+pub layer Net: Transport needs { host.Http } {
+    fn send(method: Method, url: str, headers: [host.Header], body_type: Option<str>, body: [u8]) -> Response fails { Error } {
+        let req_headers: Vec<host.Header> = []
+        for h in headers {
+            req_headers.push(h.clone())
+        }
+        let req_body: Vec<u8> = []
+        if method == Method.Put || method == Method.Post {
+            if body_type is .Some(kind) {
+                req_headers.push(host.Header { name: "content-type", value: kind.clone() })
+                let b = std.bytes.Bytes.with_capacity(body.len)
+                b.push_bytes(body)
+                req_body = b.into_vec()
+            }
+        }
+        let req = host.Request {
+            method: method.as_str(),
+            url: url.clone(),
+            headers: req_headers,
+            body: req_body,
+            timeout_ms: CONNECT_TIMEOUT_MS,
+            total_ms: TOTAL_TIMEOUT_MS,
+            redirects: false,
+            max_bytes: MAX_FILE_BYTES,
+        }
+        let resp = try {
+            host.Http.send(req)?
+        } catch {
+            host.HttpError.Offline | host.HttpError.TimedOut | host.HttpError.Cancelled | host.HttpError.Failed { .. } => {
+                fail Error.Offline
+            }
+        }
+        if resp.body.len() > MAX_FILE_BYTES {
+            fail Error.Offline
+        }
+        Response { status: resp.status, body: resp.body }
+    }
+}
