@@ -1,0 +1,263 @@
+/// Turning a file or web page into a `Book`: pick the format, hash the bytes, parse.
+/// Defines clean service interfaces (`PdfParser`, `ArticleParser`, `ImageFetcher`) so `pdftext`
+/// and `html` can plug in their implementations and tests can supply fakes.
+namespace books.import
+
+/// Why a file couldn't become a book, in words the reader is shown.
+@derive(Eq, Show)
+pub enum ImportError {
+    Unsupported { name: str }
+    Unreadable { why: str }
+    BadEpub { why: str }
+    BadPdf { why: str }
+    /// A web page with no article in it that could be read.
+    BadArticle { why: str }
+    /// A PDF whose pages are pictures of text, with no text layer to reflow.
+    Scanned
+}
+
+pub fn ImportError.display(e: ImportError) -> str {
+    match e {
+        .Unsupported { name } => "“$name” isn’t an EPUB or a PDF."
+        .Unreadable { why } => "The file couldn’t be read: $why."
+        .BadEpub { why } => "This EPUB couldn’t be opened: $why."
+        .BadPdf { why } => "This PDF couldn’t be opened: $why."
+        .BadArticle { why } => "This page couldn’t be saved as an article: $why."
+        .Scanned => "This PDF has no text to reflow. It looks scanned, and Inkling only opens PDFs with selectable text."
+    }
+}
+
+/// A parsed PDF, as returned by `PdfParser`.
+@derive(Eq, Show)
+pub struct PdfParsed {
+    pub title: Option<str>
+    pub author: Option<str>
+    pub chapters: Vec<books.book.Chapter>
+}
+
+@derive(Eq, Show)
+pub enum PdfError {
+    Unreadable { why: str }
+    NoText
+}
+
+/// Interface for the PDF text parser (`blood/pdftext` provides this; tests provide fakes).
+pub service PdfParser {
+    fn parse(bytes: [u8]) -> PdfParsed fails { PdfError };
+}
+
+/// Separate from numbered, inline images. A site can supply both.
+@derive(Copy, Eq, Show)
+pub enum Artwork {
+    Lead
+    Icon
+}
+
+pub fn Artwork.stem(a: Artwork) -> str {
+    match a {
+        .Lead => "lead"
+        .Icon => "icon"
+    }
+}
+
+priv fn icon_extension(bytes: [u8]) -> Option<str> {
+    if books.epub.image_extension(bytes) is .Some(ext) {
+        return .Some(ext)
+    }
+    if bytes.len >= 4 && bytes[0] == 0u8 && bytes[1] == 0u8 && bytes[2] == 1u8 && bytes[3] == 0u8 {
+        return .Some("ico")
+    }
+    .None
+}
+
+/// Derive a safe local path from the bytes, never from a URL or another device's path.
+pub fn Artwork.filename(a: Artwork, bytes: [u8]) -> Option<str> {
+    let ext = match a {
+        .Lead => {
+            if bytes.len > 8 * 1024 * 1024 { return .None }
+            books.epub.image_extension(bytes)
+        }
+        .Icon => {
+            if bytes.len > 2 * 1024 * 1024 { return .None }
+            icon_extension(bytes)
+        }
+    }
+    match ext {
+        .Some(e) => .Some("${a.stem()}.$e")
+        .None => .None
+    }
+}
+
+/// Candidate lead image and site icon URLs extracted from a page's `<head>`.
+@derive(Eq, Show)
+pub struct HeadImages {
+    pub leads: Vec<str> = []
+    pub icons: Vec<str> = []
+}
+
+/// Fetches a picture by its absolute URL while saving an article. Returning `.None` leaves it out.
+pub service ImageFetcher {
+    fn fetch(url: str) -> Option<Vec<u8>>;
+}
+
+/// Image fetcher that downloads nothing (used for previews and note-only recovery).
+pub layer NoImages: ImageFetcher {
+    fn fetch(_url: str) -> Option<Vec<u8>> { .None }
+}
+
+pub fn HeadImages.fetch(h: HeadImages, kind: Artwork) -> Option<(str, Vec<u8>)> needs { ImageFetcher } {
+    let candidates = match kind {
+        .Lead => h.leads.view_of()
+        .Icon => h.icons.view_of()
+    }
+    let limit = if candidates.len < 5 { candidates.len } else { 5 }
+    let i: u64 = 0
+    while i < limit {
+        if ImageFetcher.fetch(candidates[i]) is .Some(bytes) {
+            if kind.filename(bytes.view_of()) is .Some(name) {
+                return .Some((name, bytes))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// A parsed book and the images its chapters show, each by its file name in `images/<id>/`.
+@derive(Eq, Show)
+pub struct Parsed {
+    pub book: books.book.Book
+    pub images: Vec<books.epub.ImageData>
+    /// Lead image path relative to the library (e.g. `og:image`) when the body has no picture.
+    pub lead: Option<str> = .None
+    /// Site icon path relative to the library independent of the article picture.
+    pub icon: Option<str> = .None
+}
+
+/// Interface for the HTML article parser (`blood/html` provides this; tests provide fakes).
+/// When `fetch_images` is false, the parser must not fetch remote pictures (used for previews
+/// and prose-matching note recovery).
+pub service ArticleParser {
+    fn parse(url: str, html: str, fetch_images: bool) -> Parsed fails { ImportError };
+    fn head_images(html: str, base_url: str) -> HeadImages;
+}
+
+/// SHA-256 hex digest of `bytes` as a `BookId`.
+pub fn book_id(bytes: [u8]) -> books.book.BookId needs { host.Sha256 } {
+    books.book.BookId { value: books.sha256.hex_digest(bytes) }
+}
+
+/// Canonical URL without fragment or surrounding whitespace.
+pub fn canonical_url(url: str) -> str {
+    let t = books.book.trim_unicode_ws(url)
+    let hash = t.find("#") ?? t.len()
+    t[0..hash].clone()
+}
+
+/// An article's identity: the hash of its address without the fragment, so saving the same page
+/// twice finds the article already there.
+pub fn article_id(url: str) -> books.book.BookId needs { host.Sha256 } {
+    let c = canonical_url(url)
+    let bytes = std.bytes.of_str(c)
+    book_id(bytes.view_of())
+}
+
+/// Where a book's images are, relative to the library: what its chapters' image links start with.
+pub fn image_dir(id: books.book.BookId) -> str {
+    "images/${id.value}"
+}
+
+priv fn file_name(path: str) -> str {
+    let slash = path.rfind("/") ?? return path.clone()
+    path[slash + 1..path.len()].clone()
+}
+
+priv fn file_extension(path: str) -> Option<str> {
+    let name = file_name(path)
+    let dot = name.rfind(".") ?? return .None
+    if dot == 0 || dot + 1 >= name.len() { return .None }
+    .Some(std.text.ascii_lower_str(name[dot + 1..name.len()].clone()))
+}
+
+priv fn file_stem(path: str) -> str {
+    let name = file_name(path)
+    if name.is_empty() { return "Untitled" }
+    let dot = name.rfind(".") ?? return name
+    if dot == 0 { return name }
+    name[0..dot].clone()
+}
+
+priv fn title_from_file(path: str) -> str {
+    let stem = file_stem(path)
+    let replaced = stem.replace("_", " ").replace("-", " ")
+    books.epub.collapse(replaced)
+}
+
+/// The format a file is, from its first bytes, falling back to its extension.
+pub fn sniff(path: str, bytes: [u8]) -> books.book.Format fails { ImportError } {
+    if bytes.len >= 4 && bytes[0] == '%' && bytes[1] == 'P' && bytes[2] == 'D' && bytes[3] == 'F' {
+        return books.book.Format.Pdf
+    }
+    if bytes.len >= 4 && bytes[0] == 'P' && bytes[1] == 'K' && bytes[2] == 3u8 && bytes[3] == 4u8 {
+        return books.book.Format.Epub
+    }
+    match file_extension(path) {
+        .Some(ext) if ext == "pdf" => books.book.Format.Pdf
+        .Some(ext) if ext == "epub" => books.book.Format.Epub
+        _ => fail ImportError.Unsupported { name: file_name(path) }
+    }
+}
+
+/// Parses an EPUB or PDF file from its bytes, delegating PDFs to `PdfParser`.
+pub fn parse(path: str, bytes: [u8]) -> Parsed needs { host.Sha256, std.sys.Random, PdfParser } fails { ImportError } {
+    let format = sniff(path, bytes)?
+    let id = book_id(bytes)
+    match format {
+        .Epub => {
+            let p = try {
+                books.epub.parse(bytes, "${image_dir(id)}/")?
+            } catch {
+                books.epub.EpubError { message } => fail ImportError.BadEpub { why: message }
+            }
+            let title = p.title ?? title_from_file(path)
+            Parsed {
+                book: books.book.Book {
+                    id,
+                    title,
+                    author: p.author,
+                    format,
+                    parser: books.book.PARSER,
+                    chapters: p.chapters,
+                    source: .None,
+                },
+                images: p.images,
+                lead: .None,
+                icon: .None,
+            }
+        }
+        .Pdf => {
+            let p = try {
+                PdfParser.parse(bytes)?
+            } catch {
+                PdfError.NoText => fail ImportError.Scanned
+                PdfError.Unreadable { why } => fail ImportError.BadPdf { why }
+            }
+            let title = p.title ?? title_from_file(path)
+            Parsed {
+                book: books.book.Book {
+                    id,
+                    title,
+                    author: p.author,
+                    format,
+                    parser: books.book.PARSER,
+                    chapters: p.chapters,
+                    source: .None,
+                },
+                images: [],
+                lead: .None,
+                icon: .None,
+            }
+        }
+        .Article => fail ImportError.Unsupported { name: title_from_file(path) }
+    }
+}

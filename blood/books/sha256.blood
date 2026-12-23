@@ -1,0 +1,156 @@
+/// Pure FIPS 180-4 SHA-256 for tests and non-Apple hosts, implementing `host.Sha256`.
+/// On Apple platforms `native` provides `host.Sha256` through CommonCrypto.
+namespace books.sha256
+
+priv const K: [u32; 64] = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+]
+
+priv const HEX_DIGITS: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+@inline(always) @overflow(wrap)
+priv fn rotr(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+@overflow(wrap)
+priv fn compress(mut h: [u32; 8], block: [u8]) {
+    let w: [u32; 64] = [0u32; 64]
+    let i: u64 = 0
+    while i < 16 {
+        let j = i * 4
+        w[i] = (block[j].to_u32() << 24u32)
+            | (block[j + 1].to_u32() << 16u32)
+            | (block[j + 2].to_u32() << 8u32)
+            | block[j + 3].to_u32()
+        i += 1
+    }
+    while i < 64 {
+        let s0 = rotr(w[i - 15], 7u32) ^ rotr(w[i - 15], 18u32) ^ (w[i - 15] >> 3u32)
+        let s1 = rotr(w[i - 2], 17u32) ^ rotr(w[i - 2], 19u32) ^ (w[i - 2] >> 10u32)
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1
+        i += 1
+    }
+    let a = h[0]
+    let b = h[1]
+    let c = h[2]
+    let d = h[3]
+    let e = h[4]
+    let f = h[5]
+    let g = h[6]
+    let hh = h[7]
+    let r: u64 = 0
+    while r < 64 {
+        let s1 = rotr(e, 6u32) ^ rotr(e, 11u32) ^ rotr(e, 25u32)
+        let ch = (e & f) ^ ((e ^ 0xFFFF_FFFFu32) & g)
+        let temp1 = hh + s1 + ch + K[r] + w[r]
+        let s0 = rotr(a, 2u32) ^ rotr(a, 13u32) ^ rotr(a, 22u32)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = s0 + maj
+        hh = g
+        g = f
+        f = e
+        e = d + temp1
+        d = c
+        c = b
+        b = a
+        a = temp1 + temp2
+        r += 1
+    }
+    h[0] = h[0] + a
+    h[1] = h[1] + b
+    h[2] = h[2] + c
+    h[3] = h[3] + d
+    h[4] = h[4] + e
+    h[5] = h[5] + f
+    h[6] = h[6] + g
+    h[7] = h[7] + hh
+}
+
+@overflow(wrap)
+pub fn digest(bytes: [u8]) -> [u8; 32] {
+    let h: [u32; 8] = [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+    ]
+    let n = bytes.len
+    let off: u64 = 0
+    while off + 64 <= n {
+        compress(mut h, bytes[off..off + 64])
+        off += 64
+    }
+    let rem = n - off
+    let tail: [u8; 128] = [0u8; 128]
+    let k: u64 = 0
+    while k < rem {
+        tail[k] = bytes[off + k]
+        k += 1
+    }
+    tail[rem] = 0x80u8
+    let total_len: u64 = if rem + 9 <= 64 { 64 } else { 128 }
+    let bit_len = n * 8
+    tail[total_len - 8] = ((bit_len >> 56u64) & 0xFFu64).to_u8()
+    tail[total_len - 7] = ((bit_len >> 48u64) & 0xFFu64).to_u8()
+    tail[total_len - 6] = ((bit_len >> 40u64) & 0xFFu64).to_u8()
+    tail[total_len - 5] = ((bit_len >> 32u64) & 0xFFu64).to_u8()
+    tail[total_len - 4] = ((bit_len >> 24u64) & 0xFFu64).to_u8()
+    tail[total_len - 3] = ((bit_len >> 16u64) & 0xFFu64).to_u8()
+    tail[total_len - 2] = ((bit_len >> 8u64) & 0xFFu64).to_u8()
+    tail[total_len - 1] = (bit_len & 0xFFu64).to_u8()
+    compress(mut h, tail[0..64])
+    if total_len == 128 {
+        compress(mut h, tail[64..128])
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let wi: u64 = 0
+    while wi < 8 {
+        let word = h[wi]
+        out[wi * 4] = ((word >> 24u32) & 0xFFu32).to_u8()
+        out[wi * 4 + 1] = ((word >> 16u32) & 0xFFu32).to_u8()
+        out[wi * 4 + 2] = ((word >> 8u32) & 0xFFu32).to_u8()
+        out[wi * 4 + 3] = (word & 0xFFu32).to_u8()
+        wi += 1
+    }
+    out
+}
+
+pub fn hex(d: [u8; 32]) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    while i < 32 {
+        let b = d[i]
+        out.push_byte(HEX_DIGITS[((b >> 4u8) & 0x0Fu8).to_u64()])
+        out.push_byte(HEX_DIGITS[(b & 0x0Fu8).to_u64()])
+        i += 1
+    }
+    out.finish()
+}
+
+pub fn hex_digest(bytes: [u8]) -> str needs { host.Sha256 } {
+    hex(host.Sha256.digest(bytes))
+}
+
+/// Pure-Blood SHA-256 provider for tests.
+pub layer Pure: host.Sha256 {
+    fn digest(bytes: [u8]) -> [u8; 32] {
+        books.sha256.digest(bytes)
+    }
+}
