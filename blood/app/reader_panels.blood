@@ -102,7 +102,8 @@ pub fn reader_label(parent:native.Obj,p:native.Palette,r:native.Rect,id:str,titl
     if !id.is_empty() { native.identify(v,id,title) }
     place(v,r.x,r.y,r.w,r.h)
 }
-pub fn reader_panel(root:native.Obj,l:Layout,p:native.Palette) needs { native.Apple,Library } {
+pub fn reader_panel(root:native.Obj,l:Layout,base:native.Palette) needs { native.Apple,Library } {
+    let p=base.clone()
     let db=store(root)
     let _=native.get(node(db,"reader.overlay"),c"removeFromSuperview")
     reader_drop(db,"reader.overlay")
@@ -118,7 +119,10 @@ pub fn reader_panel(root:native.Obj,l:Layout,p:native.Palette) needs { native.Ap
     let marks=std.num.max(local,value(m,"reader.total").to_u64())
     let phone=native.phone()
     let w=if phone { l.width } else { 380.0 }
-    let height=if mode==200 { 62.0+48.0*count.to_f64() } else if mode==204 { 310.0+56.0*marks.to_f64()+40.0*(marks-local).to_f64() } else if mode==21 && phone { 564.0 } else { 458.0 }
+    let grid=phone && (l.size>27.0 || w<332.0)
+    let extra=if grid { 80.0 } else { 0.0 }
+    if pin { p.surface=p.ground }
+    let height=if mode==200 { 62.0+48.0*count.to_f64() } else if mode==204 { 310.0+56.0*marks.to_f64()+40.0*(marks-local).to_f64() } else if mode==21 && phone { 564.0+extra } else { 458.0 }
     let h=if pin { l.foot-l.top } else { std.f64.min(l.height-l.top-8.0,std.f64.min(height,if l.size>24.0 { l.height } else { 454.0 })) }
     if pin { height=std.f64.max(height,h) }
     let overlay=box(db,root,"reader.overlay")
@@ -141,7 +145,9 @@ pub fn reader_panel(root:native.Obj,l:Layout,p:native.Palette) needs { native.Ap
     native.fill(page,p.surface,12.0)
     native.scroll(scroll,page,native.Size { w,h:height })
     let title=if mode==200 { "Contents" } else if mode==204 { native.text(node(item,"title")) } else if mode==21 { "App appearance" } else { native.text(node(node(db,"reader.reference"),"reader.host")) }
-    reader_label(page,p,native.frame(20.0,10.0,w-128.0,44.0),"",title,19.0)
+    if phone && mode==21 {
+        let _=native.label(page,native.frame(20.0,6.0,w-40.0,28.0),title,"Inter-SemiBold",13.0,p.muted)
+    } else { reader_label(page,p,native.frame(20.0,10.0,w-128.0,44.0),"",title,19.0) }
     if mode==200 {
         for i in 0u64..2 {
             let b=reader_button(root,page,p,native.frame(w-100.0+44.0*i.to_f64(),8.0,44.0,44.0),"",if i==0 { "‹" } else { "›" },201+i)
@@ -200,16 +206,28 @@ pub fn reader_panel(root:native.Obj,l:Layout,p:native.Palette) needs { native.Ap
     } else if mode==21 {
         let modes=box(db,page,"reader.modes")
         native.identify(modes,"appearance-mode","App appearance")
-        place(modes,16.0,54.0,w-32.0,44.0)
+        place(modes,16.0,if phone { 34.0 } else { 54.0 },w-32.0,44.0)
+        if phone { native.fill(modes,p.segment,22.0) }
         for i in 0u64..3 {
             let unit=(w-32.0)/3.0
             let b=reader_button(root,modes,p,native.frame(unit*i.to_f64(),0.0,unit,44.0),"",["System","Light","Dark"][i],226+i)
-            tint(b,p,value(db,"tone")==i.to_f64())
+            let chosen=value(db,"tone")==i.to_f64()
+            tint(b,p,chosen)
+            if phone {
+                native.fill(b,if chosen { p.selection } else { p.segment },22.0)
+                native.set(native.get(b,c"titleLabel"),c"setAdjustsFontSizeToFitWidth:",native.num(1))
+            }
         }
-        reader_label(page,p,native.frame(20.0,110.0,w-40.0,30.0),"","Reading paper",19.0)
+        if phone {
+            let _=native.label(page,native.frame(20.0,86.0,w-40.0,30.0),"Reading paper","Inter-SemiBold",13.0,p.muted)
+        } else { reader_label(page,p,native.frame(20.0,110.0,w-40.0,30.0),"","Reading paper",19.0) }
         for i in 0u64..6 {
             let unit=(w-24.0)/6.0
             let name=["Auto","Paper","Sepia","Sage","Dusk","Night"][i].clone()
+            if phone {
+                reader_swatch(root,page,p,w,120.0+(if i<3 { 0.0 } else { extra }),i,if grid { 3 } else { 6 },name,value(db,"reader.tone")==i.to_f64())
+                continue
+            }
             let b=reader_button(root,page,p,native.frame(12.0+unit*i.to_f64(),145.0,unit,54.0),"tone-${name.lower()}",name,220+i)
             let sample=if i==0 { if value(db,"tone")==2.0 { native.DARK.ground } else { native.LIGHT.ground } }
                 else { core.appearance.Appearance { mode:core.appearance.modes()[i+2] }.tokens().ground.to_u64() }
@@ -219,29 +237,21 @@ pub fn reader_panel(root:native.Obj,l:Layout,p:native.Palette) needs { native.Ap
             let layer=native.get(b,c"layer")
             native.set(layer,c"setBorderColor:",native.get(native.color(if active { p.ink } else { p.hairline }),c"CGColor"))
             let _=native.Apple.scalar(layer,native.Apple.sel(c"setBorderWidth:"),if active { 2.0 } else { 0.5 })
-            if phone {
-                let _=native.msg_two(b,native.Apple.sel(c"setTitleColor:forState:"),native.color(if i>=4 || (i==0 && value(db,"tone")==2.0) { native.DARK.ink } else { native.LIGHT.ink }),native.nil())
-                native.set(native.get(b,c"titleLabel"),c"setAdjustsFontSizeToFitWidth:",native.num(1))
-            }
         }
         let face=native.text(node(db,"reader.face"))
-        if phone { reader_options(root,page,p,w,205.0,"reader-face","Face",233,face,core.appearance.faces().view_of()) }
+        if phone { reader_options(root,page,p,w,205.0+extra,"reader-face","Face",233,face,core.appearance.faces().view_of()) }
         else { let _=reader_button(root,page,p,native.frame(20.0,205.0,w-40.0,44.0),"reader-face","Face    $face",233) }
-        for i in 0u64..2 {
-            let y=252.0+48.0*i.to_f64()
-            let title=if i==0 { "Size    ${(21.0+value(db,"zoom")).to_u64()}" } else { "Line height    ${value(db,"reader.spacing").to_u64()}%" }
-            reader_label(page,p,native.frame(20.0,y,w-136.0,44.0),"",title,15.0)
-            for j in 0u64..2 { let _=reader_button(root,page,p,native.frame(w-110.0+j.to_f64()*46.0,y,44.0,44.0),"",if j==0 { "−" } else { "+" },229+i*2+j) }
-        }
+        let type=native.typography(native.scaled_size(21.0+value(db,"zoom")),value(db,"reader.spacing"),phone)
+        for i in 0u64..2 { reader_step(root,page,p,w,252.0+extra+48.0*i.to_f64(),i,type) }
         if phone {
             let margin=value(db,"reader.margin")
             let name=if margin==16.0 { "Narrow" } else if margin==36.0 { "Wide" } else { "Standard" }
             let controls:Vec<str> = ["Automatic","Tap only","Always visible"]
             let margins:Vec<str> = ["Narrow","Standard","Wide"]
-            reader_options(root,page,p,w,350.0,"reader-margin","Margins",234,name,margins.view_of())
-            reader_options(root,page,p,w,398.0,"reader-controls","Reader controls",235,controls[value(db,"reader.controls").to_u64()],controls.view_of())
-            reader_switch(root,page,p,w,446.0,"reader-progress","Progress line",236,value(db,"progressEnabled")==1.0)
-            reader_switch(root,page,p,w,494.0,"match-paper","Match tabs to reading paper",237,value(db,"reader.match")==1.0)
+            reader_options(root,page,p,w,350.0+extra,"reader-margin","Margins",234,name,margins.view_of())
+            reader_options(root,page,p,w,398.0+extra,"reader-controls","Reader controls",235,controls[value(db,"reader.controls").to_u64()],controls.view_of())
+            reader_switch(root,page,p,w,446.0+extra,"reader-progress","Progress line",236,value(db,"progressEnabled")==1.0)
+            reader_switch(root,page,p,w,494.0+extra,"match-paper","Match tabs to reading paper",237,value(db,"reader.match")==1.0)
         } else {
             reader_label(page,p,native.frame(20.0,350.0,w-136.0,44.0),"","Page width    ${value(db,"reader.width").to_u64()}",15.0)
             for j in 0u64..2 { let _=reader_button(root,page,p,native.frame(w-110.0+j.to_f64()*46.0,350.0,44.0,44.0),"",if j==0 { "−" } else { "+" },238+j) }
@@ -258,7 +268,13 @@ pub fn reader_pinned(db:native.Obj) -> bool needs { native.Apple } {
 
 priv fn reader_options(root:native.Obj,page:native.Obj,p:native.Palette,w:f64,y:f64,
     key:str,title:str,tag:u64,current:str,options:[str]) needs { native.Apple,Library } {
-    let b=native.button(page,native.frame(20.0,y,w-40.0,44.0),"$title    $current",p.surface,p.ink,"Inter-Medium",15.0)
+    let b=native.button(page,native.frame(20.0,y,w-40.0,44.0),"",p.surface,p.ink,"Inter-Medium",15.0)
+    let split=(w-40.0)*(if tag==235 { 0.56 } else { 0.36 })
+    reader_setting_text(b,native.frame(0.0,0.0,split,44.0),title,0,p.ink)
+    reader_setting_text(b,native.frame(split+4.0,0.0,w-66.0-split,44.0),current,2,p.muted)
+    let chevrons=image(store(root),b,"reader.chevrons$tag","chevron.up.chevron.down",true)
+    native.set(chevrons,c"setTintColor:",native.color(p.muted))
+    place(chevrons,w-54.0,14.0,14.0,16.0)
     native.identify(b,key,title)
     native.set(b,c"setAccessibilityValue:",native.string(current))
     let items=native.make(c"NSMutableArray")
@@ -279,11 +295,11 @@ priv fn reader_switch(root:native.Obj,page:native.Obj,p:native.Palette,w:f64,y:f
     key:str,title:str,tag:u64,on:bool) needs { native.Apple } {
     let row=reader_button(root,page,p,native.frame(16.0,y,w-32.0,48.0),"","",tag)
     native.set(row,c"setIsAccessibilityElement:",native.nil())
-    reader_label(row,p,native.frame(4.0,0.0,w-102.0,48.0),"",title,15.0)
+    reader_setting_text(row,native.frame(4.0,0.0,w-102.0,48.0),title,0,p.ink)
     let control=native.make(c"UISwitch")
     native.set(control,c"setTag:",native.num(tag))
     native.set(control,c"setOn:",native.num(if on { 1 } else { 0 }))
-    native.set(control,c"setOnTintColor:",native.color(native.navigation(p)))
+    native.set(control,c"setOnTintColor:",native.switch_tint(p))
     native.identify(control,key,title)
     let _=native.msg_three(control,native.Apple.sel(c"addTarget:action:forControlEvents:"),root,native.Apple.sel(c"act:"),native.num(4096))
     native.add(page,control)
