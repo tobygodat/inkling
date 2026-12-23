@@ -110,6 +110,7 @@ pub fn ask_job(root: native.Obj, question: str, kind: u64) needs { Library,nativ
     native.put(db,"ask.prompt",native.string(question))
     native.put(db,"ask.stream",native.make(c"NSMutableString"))
     forget(db,"ask.problem")
+    forget(db,"ask.missing")
     if node(db,"ask.attached") != native.nil() { native.put(job,"ask.attached",node(db,"ask.attached")) }
     native.Apple.post(native.Apple.background(0,0),native.get(job,c"copy"),Events.ask_worker())
 }
@@ -197,7 +198,10 @@ pub fn ask_worker(move job: native.Obj) {
         native.put(output,"ask.answer",native.make(c"NSMutableString"))
         provide { Stream(job,output) } {
             try { ask_work(job,output)? } catch {
-                core.ai.Provider.Claude | core.ai.Provider.Gemini | core.ai.Provider.ChatGpt => native.put(output,"ask.problem",native.string("Add your ${native.text(node(output,"ask.provider"))} API key in Settings before asking.")),
+                core.ai.Provider.Claude | core.ai.Provider.Gemini | core.ai.Provider.ChatGpt => {
+                    save(output,"ask.missing",1.0)
+                    native.put(output,"ask.problem",native.string("Add your ${native.text(node(output,"ask.provider"))} API key in Settings."))
+                },
                 core.ask.BadRequest.EmptySelection => native.put(output,"ask.problem",native.string("Select a word or phrase first.")),
                 core.ask.BadRequest.EmptyInstruction | core.ask.BadRequest.OutOfRange => native.put(output,"ask.problem",native.string("The text changed under the request.")),
                 core.ask.AnswerError.Empty => native.put(output,"ask.problem",native.string("The model returned nothing.")),
@@ -238,7 +242,11 @@ pub fn ask_reply(move job: native.Obj) {
             }
         }
         if node(job,"ask.problem") != native.nil() {
-            native.put(db,if edit { "writer.notice" } else { "ask.problem" },node(job,"ask.problem"))
+            if value(job,"ask.missing") == 1.0 {
+                save(db,"ask.missing",1.0)
+                save(db,"asking",1.0)
+            }
+            native.put(db,if edit && value(job,"ask.missing") == 0.0 { "writer.notice" } else { "ask.problem" },node(job,"ask.problem"))
         } else {
             let version = value(db,"review.version").to_u64()
             let answer = if edit { "Version $version is in the draft to review." } else { core.words.trim(native.text(node(job,"ask.answer"))) }
