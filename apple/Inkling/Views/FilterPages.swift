@@ -194,8 +194,10 @@ private struct FilterWords<Option: Hashable & CaseIterable & RawRepresentable<St
         let options = options, chosen = chosen
         let nearest = slide.near ?? chosen
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: Space.inset) {
+            HStack(spacing: 0) {
                 ForEach(Array(options.enumerated()), id: \.element) { index, option in
+                    // Closer together before they give up their line.
+                    if index > 0 { Color.clear.frame(minWidth: Space.near, idealWidth: Space.near, maxWidth: Space.inset, maxHeight: 0) }
                     Button {
                         guard slide.near == nil, letGo.map({ $0.duration(to: .now) > .milliseconds(150) }) ?? true else { return }
                         navigator[keyPath: selection] = option

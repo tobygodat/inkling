@@ -52,6 +52,27 @@ extension PhoneSnapshots {
         XCTAssertTrue(chip.waitForNonExistence(timeout: 3))
         app.buttons["filter-chip-Unread"].tap()
         XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 3))
+
+        // A tap on Ask that rolls to the side is about the page it was on, not a slide to another tab.
+        walking.tap()
+        let ask = app.buttons["ask"], panel = app.otherElements["ask-panel"]
+        XCTAssertTrue(ask.wait(for: \.label, toEqual: "Ask about Walking", timeout: 5))
+        sleep(1)
+        let middle = ask.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        for roll in [14.0, -14] {
+            middle.press(forDuration: 0.05, thenDragTo: middle.withOffset(CGVector(dx: roll, dy: 0)), withVelocity: .slow, thenHoldForDuration: 0.1)
+            XCTAssertTrue(panel.waitForExistence(timeout: 3), "a rolling tap opens Ask")
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)).tap()
+            XCTAssertTrue(panel.waitForNonExistence(timeout: 3))
+            XCTAssertEqual(ask.label, "Ask about Walking", "and leaves the page open")
+        }
+        app.terminate()
+
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryXL"]
+        app.launch()
+        XCTAssertTrue(word("all").waitForExistence(timeout: 20), "one text size up, the words still fit on the line")
+        sleep(1)
+        shoot("light-inbox-line-larger")
         app.terminate()
     }
 

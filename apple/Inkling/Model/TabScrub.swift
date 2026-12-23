@@ -23,6 +23,9 @@ nonisolated struct TabRow: Equatable {
     func held(_ x: CGFloat) -> CGFloat { min(middle(count - 1), max(middle(0), x)) }
 
     func distance(from x: CGFloat, to index: Int) -> CGFloat { abs(x - middle(index)) }
+
+    /// Ask is in the middle, so this is the same read from either side.
+    func isAsk(_ x: CGFloat) -> Bool { abs(x - width / 2) < Self.ask / 2 }
 }
 
 /// Decide the axis once. A thumb can drift across the row, reverse or leave
@@ -41,8 +44,13 @@ struct TabScrub {
         return t * t * (3 - 2 * t)
     }
 
-    mutating func update(translation: CGSize, location: CGFloat, row: TabRow, rtl: Bool, slots: [TabSlot]) {
+    mutating func update(start: CGFloat, translation: CGSize, location: CGFloat, row: TabRow, rtl: Bool, slots: [TabSlot]) {
         guard phase != .cancelled, row.width > 0, !slots.isEmpty else { return }
+        // A finger that came down on Ask is Ask's, however it rolls.
+        if row.isAsk(start) {
+            phase = .cancelled
+            return
+        }
         let dx = abs(translation.width)
         let dy = abs(translation.height)
         if dy >= 72 || (phase == .undecided && dy > 1.15 * dx) {

@@ -284,7 +284,7 @@ struct PhoneTabDock: View {
     private func scrubGesture(slots: [TabSlot], row: TabRow) -> some Gesture {
         func track(_ value: DragGesture.Value) {
             let previous = scrub.slot ?? active
-            scrub.update(translation: value.translation, location: value.location.x,
+            scrub.update(start: value.startLocation.x, translation: value.translation, location: value.location.x,
                          row: row, rtl: layoutDirection == .rightToLeft, slots: slots)
             // Include a last crossing reported only on lift. Returning to the
             // active slot on cancellation never generates an extra tick.
@@ -305,10 +305,7 @@ struct PhoneTabDock: View {
 
     /// Ask, about whatever is on show.
     private var ask: some View {
-        let activate = {
-            guard !dragging else { return }
-            shelf.asker.openComposer()
-        }
+        let activate = { shelf.asker.openComposer() }
         return Button(action: activate) {
             ZStack {
                 Circle().fill(Color(effectivePalette.segment))
