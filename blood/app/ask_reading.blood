@@ -112,3 +112,29 @@ test "both selection shortcuts cite the second occurrence in the selected chapte
         assert c.chapter == 1 && c.start == prefix.len() && c.end == prefix.len()+phrase.len()
     }
 }
+
+/// The shell's article projection omits a repeated title. Use the same
+/// projection, then remove its prose offset to address the text view.
+pub fn article_citation(raw: str, title: str, platform: markup.ReaderPlatform, source: markup.ByteRange) -> Option<markup.ByteRange> {
+    let header = "# $title\n"
+    let skipped = if !title.is_empty() && raw.starts_with(header) { header.len() } else { 0u64 }
+    if source.start < skipped || !core.review.valid(raw,source.start,source.end) { return .None }
+    let chapter = markup.ChapterInput { title: .None,label: title.clone(),text: raw[skipped..raw.len()].clone() }
+    let book = markup.BookInput { id: "",title: title.clone(),author: .None,kind: .Article,excerpt: .None,chapters: [chapter] }
+    let doc = markup.render_book(book,.None,platform,{ _ => false })
+    let span = doc.range_of(markup.Passage { chapter: 0,start: source.start-skipped,end: source.end-skipped,made: 0,words: "" })?
+    if doc.prose.is_empty() || span.start < doc.prose[0].start || span.end > doc.prose[0].end { return .None }
+    .Some(markup.ByteRange.new(span.start-doc.prose[0].start,span.end-doc.prose[0].start))
+}
+
+test "a repeated article selection returns to the same rendered words past the carried title" {
+    let raw = "# Desk\n\nRiver **🌊** and River again."
+    let text = preview_text(raw,"Desk",.IOS)
+    let start = text.find("River again") ?? 0
+    let book = books.book.Book { id: books.book.BookId.new("a"),title: "Desk",format: .Article,chapters: [books.book.Chapter { text: raw.clone() }] }
+    let chosen = markup.ByteRange.new(start,start+5)
+    let .Some(answer) = reading_request(book,0,0,.Some(chosen),513,"Explain") else { assert false; return }
+    let c = answer.citations[0]
+    assert c.start == (raw.find("River again") ?? 0)
+    assert article_citation(raw,"Desk",.IOS,markup.ByteRange.new(c.start,c.end)) == .Some(chosen)
+}

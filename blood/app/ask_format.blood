@@ -1,0 +1,71 @@
+namespace app
+
+/// Start above the dock and reach paper opacity exactly at its top. The
+/// remaining opaque portion keeps the last lines out of the composer.
+pub fn ask_fade(db: native.Obj, l: Layout, p: native.Palette, top: f64) needs { native.Apple } {
+    let parent = node(db,"detail")
+    let r = bounds(parent)
+    let layer = node(db,"ask.fade")
+    let transaction = native.Apple.cls(c"CATransaction")
+    let _ = native.get(transaction,c"begin")
+    native.set(transaction,c"setDisableActions:",native.num(1))
+    defer { let _ = native.get(transaction,c"commit") }
+    if layer == native.nil() {
+        layer = native.get(native.Apple.cls(c"CAGradientLayer"),c"layer")
+        native.put(db,"ask.fade",layer)
+        native.set(native.get(parent,c"layer"),c"addSublayer:",layer)
+    }
+    let editing = writing_immersed(db) && value(db,"asking") == 0.0
+    hidden(layer,editing || (native.phone() && value(db,"review.active") > 0.0))
+    if editing { return }
+    let ground = if value(db,"tab") == 2.0 { writer_palette(db).ground } else { p.ground }
+    let opaque = native.color(ground)
+    let clear = native.Apple.scalar(opaque,native.Apple.sel(c"colorWithAlphaComponent:"),0.0)
+    let fade = if native.phone() { 38.0 } else { 62.0 }
+    let y = std.f64.max(0.0,top-l.top-fade)
+    let colors = native.make(c"NSMutableArray")
+    let stops = native.make(c"NSMutableArray")
+    for v in [clear,opaque,opaque] { native.set(colors,c"addObject:",native.get(v,c"CGColor")) }
+    for v in [0.0f64,std.f64.min(1.0,fade/std.f64.max(1.0,r.h-y)),1.0] { native.set(stops,c"addObject:",native.number(v)) }
+    native.set(layer,c"setColors:",colors)
+    native.set(layer,c"setLocations:",stops)
+    let flipped = native.phone() || native.get(native.get(parent,c"layer"),c"isGeometryFlipped").bits() != 0
+    native.Apple.size(layer,native.Apple.sel(c"setStartPoint:"),native.Size { w: 0.5,h: if flipped { 0.0 } else { 1.0 } })
+    native.Apple.size(layer,native.Apple.sel(c"setEndPoint:"),native.Size { w: 0.5,h: if flipped { 1.0 } else { 0.0 } })
+    let _ = native.Apple.rect(layer,native.Apple.sel(c"setFrame:"),native.frame(0.0,if flipped { y } else { 0.0 },r.w,std.f64.max(0.0,r.h-y)))
+}
+
+pub fn ask_answer(view: native.Obj, words: str, size: f64, ink: u64) needs { native.Apple } {
+    let a = native.make(c"NSMutableAttributedString")
+    let body = native.make(c"NSMutableDictionary")
+    native.put(body,"NSFont",measured_font("SourceSerif4-Regular",size))
+    native.put(body,"NSColor",native.color(ink))
+    let cite = native.make(c"NSMutableDictionary")
+    native.put(cite,"NSFont",measured_font("Inter-Medium",12.0))
+    native.put(cite,"NSBaselineOffset",native.number(6.0))
+    native.put(cite,"NSColor",native.color(if ink == native.DARK.ink { native.DARK.link } else { native.LIGHT.link }))
+    let start = 0u64
+    for i in 0u64..words.len() {
+        if words.byte(i) != '[' { continue }
+        let j = i+1
+        while j < words.len() && words.byte(j) >= '0' && words.byte(j) <= '9' { j += 1 }
+        if j > i+1 && j < words.len() && words.byte(j) == ']' {
+            append_span(a,words[start..i],body)
+            append_span(a,words[i+1..j],cite)
+            start = j+1
+        }
+    }
+    if start == 0 { return }
+    append_span(a,words[start..words.len()],body)
+    native.set(view,if native.phone() { c"setAttributedText:" } else { c"setAttributedStringValue:" },a)
+}
+
+pub fn ask_height(field: native.Obj, width: f64, blank: bool) -> f64 needs { native.Apple } {
+    if blank { return 44.0 }
+    let fit = if native.phone() {
+        native.Apple.fit(field,native.Apple.sel(c"sizeThatFits:"),native.Size { w: width-122.0,h: 1000.0 })
+    } else {
+        native.Apple.cell_size(native.get(field,c"cell"),native.Apple.sel(c"cellSizeForBounds:"),native.frame(0.0,0.0,width-60.0,1000.0))
+    }
+    std.f64.min(128.0,std.f64.max(44.0,fit.h+4.0))
+}
