@@ -19,8 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Instant;
 
-use inkling_books::library::open;
-use inkling_books::{BookId, Library, prepare, prepare_article};
+use inkling_books::article::article_id;
+use inkling_books::library::{book_path, finish_article, open, original_path};
+use inkling_books::{Book, BookId, Format, Highlight, Library, Position, prepare, prepare_article};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -227,8 +228,69 @@ fn source_address_allowed(raw: &str) -> bool {
     host.split('.').next_back().is_some_and(|last| last.chars().any(char::is_alphabetic))
 }
 
+/// Normalizes a picture URL the same way Swift `PictureFetcher` (`SharedArticle(url)?.url` via
+/// Foundation `URLComponents(string:)`) and Blood `importing.fetch_picture` do: rejects whitespace
+/// and ASCII controls, strips fragment, lowercases scheme and host, and percent-encodes non-RFC3986
+/// bytes in path and query.
+fn normalize_picture_url(raw: &str) -> Option<String> {
+    let link = raw.trim();
+    if link.is_empty() || link.chars().any(char::is_whitespace) || link.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let no_frag = link.split('#').next()?;
+    let (scheme_raw, rest) = no_frag.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let auth = &rest[..auth_end];
+    if auth.is_empty() || auth.contains('@') {
+        return None;
+    }
+    let tail = &rest[auth_end..];
+    let (path_raw, query_raw) = match tail.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (tail, None),
+    };
+    let encode_rfc3986 = |s: &str, is_query: bool| -> String {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let bytes = s.as_bytes();
+        let mut out = String::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if c == b'%' && i + 2 < bytes.len() && bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit() {
+                out.push('%');
+                out.push(bytes[i + 1] as char);
+                out.push(bytes[i + 2] as char);
+                i += 3;
+                continue;
+            }
+            let ok = c.is_ascii_alphanumeric()
+                || matches!(c, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' | b'/')
+                || (is_query && c == b'?');
+            if ok {
+                out.push(c as char);
+            } else {
+                out.push('%');
+                out.push(HEX[(c >> 4) as usize] as char);
+                out.push(HEX[(c & 0x0f) as usize] as char);
+            }
+            i += 1;
+        }
+        out
+    };
+    let mut out = format!("{scheme}://{}{}", auth.to_ascii_lowercase(), encode_rfc3986(path_raw, false));
+    if let Some(q) = query_raw {
+        out.push('?');
+        out.push_str(&encode_rfc3986(q, true));
+    }
+    Some(out)
+}
+
 fn fetch_from_fake_server(port: u16, initial_url: &str) -> Option<Vec<u8>> {
-    let mut current = initial_url.trim().split('#').next()?.to_string();
+    let mut current = normalize_picture_url(initial_url)?;
     if !source_address_allowed(&current) {
         return None;
     }
@@ -333,8 +395,9 @@ fn snapshot_folder(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     out
 }
 
-/// Equalizes only the wall-clock `added` millisecond field in `library.json` (after asserting both
-/// are within 60 seconds) so the entire serialized JSON file can be compared byte for byte.
+/// Equalizes only wall-clock timestamp fields (`added`, `archived`, `opened`, `position_at`) in
+/// `library.json` (after asserting zero-vs-nonzero matches and non-zero pairs are within 60s)
+/// so the entire serialized JSON file can be compared byte for byte.
 fn normalize_library_json(rust_bytes: &[u8], blood_bytes: &[u8]) -> Result<Vec<u8>, String> {
     let rust_str = std::str::from_utf8(rust_bytes).map_err(|e| format!("rust library.json utf8: {e}"))?;
     let blood_str = std::str::from_utf8(blood_bytes).map_err(|e| format!("blood library.json utf8: {e}"))?;
@@ -348,11 +411,18 @@ fn normalize_library_json(rust_bytes: &[u8], blood_bytes: &[u8]) -> Result<Vec<u
     }
     let mut adjusted = blood_str.to_string();
     for (re, be) in ra.iter().zip(ba.iter()) {
-        if let (Some(rt), Some(bt)) = (re.get("added").and_then(Value::as_u64), be.get("added").and_then(Value::as_u64)) {
-            if rt.abs_diff(bt) > 60_000 {
-                return Err(format!("library.json added timestamp diverged by >60s: rust={rt} blood={bt}"));
+        for (field, tol) in [("added", 60u64), ("archived", 60u64), ("opened", 60u64), ("position_at", 60_000u64)] {
+            if let (Some(rt), Some(bt)) = (re.get(field).and_then(Value::as_u64), be.get(field).and_then(Value::as_u64)) {
+                if (rt == 0) != (bt == 0) {
+                    return Err(format!("library.json {field} zero/nonzero mismatch: rust={rt} blood={bt}"));
+                }
+                if rt != bt {
+                    if rt.abs_diff(bt) > tol {
+                        return Err(format!("library.json {field} timestamp diverged: rust={rt} blood={bt}"));
+                    }
+                    adjusted = adjusted.replacen(&format!("\"{field}\": {bt}"), &format!("\"{field}\": {rt}"), 1);
+                }
             }
-            adjusted = adjusted.replacen(&format!("\"added\": {bt}"), &format!("\"added\": {rt}"), 1);
         }
     }
     Ok(adjusted.into_bytes())
@@ -568,6 +638,483 @@ fn run_files(label: &str, files: &[(String, PathBuf)], bin: &Path, test_open_upg
     (files.len(), matched, mismatches)
 }
 
+fn run_lifecycle(bin: &Path, server_port: u16) -> (usize, usize, Vec<(String, String)>) {
+    let start = Instant::now();
+    let mut worker = BloodWorker::spawn(bin);
+    let mut mismatches = Vec::new();
+    let mut total = 0usize;
+    let mut matched = 0usize;
+
+    let mut check = |name: &str, err: Option<String>| {
+        total += 1;
+        match err {
+            None => matched += 1,
+            Some(e) => mismatches.push((name.to_string(), e)),
+        }
+    };
+
+    let sample_words = "The tide came in slowly over the flats, and the birds lifted as it reached them. ".repeat(8);
+    let full_page = format!(
+        r#"<html><head><title>Notes on the tide</title><link rel="icon" href="/mark.png"><meta property="og:image" content="/hero.png"></head><body>
+        <article><h1>Notes on the tide</h1><p>{sample_words}High tide reached the reeds.</p><p>Salt dried along the stones before noon.</p></article></body></html>"#
+    );
+    let placeholder_html = "<html><head><title>Old title</title></head><body><article><h1>Old title</h1><p>x</p></article></body></html>";
+
+    let compare_unfinished = |worker: &mut BloodWorker, rdir: &Path, bdir: &Path| -> Option<String> {
+        let rlib = Library::open(rdir).unwrap();
+        let ru: Vec<Value> = rlib.unfinished().into_iter().map(|(id, url)| json!({"id": id.0, "url": url})).collect();
+        let bres = worker.call(&json!({"op": "unfinished", "dir": bdir.to_str().unwrap()}));
+        if bres["ok"] != true {
+            return Some(format!("blood unfinished failed: {bres}"));
+        }
+        let bu = bres["items"].as_array().cloned().unwrap_or_default();
+        if ru != bu {
+            return Some(format!("unfinished differs: rust={ru:?} blood={bu:?}"));
+        }
+        None
+    };
+
+    let compare_share_icons = |worker: &mut BloodWorker, rdir: &Path, bdir: &Path| -> Option<String> {
+        let mut rlib = Library::open(rdir).unwrap();
+        let rs = rlib.share_icons().unwrap();
+        let bres = worker.call(&json!({"op": "share_icons", "dir": bdir.to_str().unwrap()}));
+        if bres["ok"] != true {
+            return Some(format!("blood share_icons failed: {bres}"));
+        }
+        let bs = bres["shared"].as_bool().unwrap_or(false);
+        if rs != bs {
+            return Some(format!("share_icons differs: rust={rs} blood={bs}"));
+        }
+        None
+    };
+
+    let seed_placeholder = |rdir: &Path, bdir: &Path, url: &str, orig_html: &str| -> BookId {
+        let id = article_id(url);
+        let mut book = inkling_books::article::parse(url, &full_page, &mut |_| None).unwrap().book;
+        book.title = "Old title".into();
+        book.chapters[0].title = Some("Old title".into());
+        book.chapters[0].text = "# Old title\n\nx\n".into();
+        for dir in [rdir, bdir] {
+            let mut lib = Library::open(dir).unwrap();
+            lib.insert(&book).unwrap();
+            let orig = original_path(dir, &id, Format::Article);
+            fs::create_dir_all(orig.parent().unwrap()).unwrap();
+            fs::write(&orig, orig_html).unwrap();
+        }
+        id
+    };
+
+    // 1. Placeholder recovery via finish_article when original is also a placeholder (falls back to served html)
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let rdir = tmp.path().join("rust");
+        let bdir = tmp.path().join("blood");
+        let full_path = tmp.path().join("full.html");
+        fs::write(&full_path, &full_page).unwrap();
+        let url = "https://shore.example/tide";
+        let id = seed_placeholder(&rdir, &bdir, url, placeholder_html);
+
+        let mut rlib = Library::open(&rdir).unwrap();
+        rlib.set_position(&id, Position { chapter: 0, fraction: 1.0 }).unwrap();
+        rlib.set_archived(&id, true).unwrap();
+        let st = worker.call(&json!({
+            "op": "set_state",
+            "dir": bdir.to_str().unwrap(),
+            "id": id.0,
+            "position": {"chapter": 0, "fraction": 1.0},
+            "archived": true,
+        }));
+        let mut err = if st["ok"] != true { Some(format!("set_state failed: {st}")) } else { None };
+        if err.is_none() {
+            err = compare_unfinished(&mut worker, &rdir, &bdir);
+        }
+        if err.is_none() {
+            let rp = finish_article(&rdir, &id, &full_page, &mut |u| fetch_from_fake_server(server_port, u)).unwrap();
+            let mut rlib = Library::open(&rdir).unwrap();
+            rlib.add(&rp).unwrap();
+            let bp = worker.call(&json!({
+                "op": "finish",
+                "dir": bdir.to_str().unwrap(),
+                "id": id.0,
+                "html_path": full_path.to_str().unwrap(),
+                "picture_port": server_port,
+            }));
+            if bp["ok"] != true {
+                err = Some(format!("blood finish failed: {bp}"));
+            } else {
+                let diffs = compare_folders(&rdir, &bdir);
+                if !diffs.is_empty() {
+                    err = Some(diffs.join(" | "));
+                } else {
+                    err = compare_unfinished(&mut worker, &rdir, &bdir);
+                }
+            }
+        }
+        check("finish_placeholder_from_served_html", err);
+    }
+
+    // 2. Placeholder recovery via finish_article from saved original when served html is empty
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let rdir = tmp.path().join("rust");
+        let bdir = tmp.path().join("blood");
+        let url = "https://shore.example/from-orig";
+        let id = seed_placeholder(&rdir, &bdir, url, &full_page);
+
+        let mut err = compare_unfinished(&mut worker, &rdir, &bdir);
+        if err.is_none() {
+            let rp = finish_article(&rdir, &id, "", &mut |u| fetch_from_fake_server(server_port, u)).unwrap();
+            let mut rlib = Library::open(&rdir).unwrap();
+            rlib.add(&rp).unwrap();
+            let bp = worker.call(&json!({
+                "op": "finish",
+                "dir": bdir.to_str().unwrap(),
+                "id": id.0,
+                "html_path": "",
+                "picture_port": server_port,
+            }));
+            if bp["ok"] != true {
+                err = Some(format!("blood finish failed: {bp}"));
+            } else {
+                let diffs = compare_folders(&rdir, &bdir);
+                if !diffs.is_empty() {
+                    err = Some(diffs.join(" | "));
+                } else {
+                    err = compare_unfinished(&mut worker, &rdir, &bdir);
+                }
+            }
+        }
+        check("finish_placeholder_from_original", err);
+    }
+
+    // 3. Placeholder with highlights keeps its prose, fetches icon, writes asked
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let rdir = tmp.path().join("rust");
+        let bdir = tmp.path().join("blood");
+        let full_path = tmp.path().join("full.html");
+        fs::write(&full_path, &full_page).unwrap();
+        let url = "https://shore.example/highlighted-placeholder";
+        let id = seed_placeholder(&rdir, &bdir, url, &full_page);
+
+        let hl = Highlight { chapter: 0, start: 0, end: 1, words: "x".into(), made: 10 };
+        let rlib = Library::open(&rdir).unwrap();
+        rlib.set_highlights(&id, &[hl]).unwrap();
+        let _ = worker.call(&json!({
+            "op": "set_state",
+            "dir": bdir.to_str().unwrap(),
+            "id": id.0,
+            "highlights": [{"chapter": 0, "start": 0, "end": 1, "words": "x", "made": 10}],
+        }));
+
+        let rp = finish_article(&rdir, &id, &full_page, &mut |u| fetch_from_fake_server(server_port, u)).unwrap();
+        let mut rlib = Library::open(&rdir).unwrap();
+        rlib.add(&rp).unwrap();
+        let bp = worker.call(&json!({
+            "op": "finish",
+            "dir": bdir.to_str().unwrap(),
+            "id": id.0,
+            "html_path": full_path.to_str().unwrap(),
+            "picture_port": server_port,
+        }));
+        let err = if bp["ok"] != true {
+            Some(format!("blood finish failed: {bp}"))
+        } else {
+            let diffs = compare_folders(&rdir, &bdir);
+            if diffs.is_empty() { None } else { Some(diffs.join(" | ")) }
+        };
+        check("finish_placeholder_blocked_by_highlights", err);
+    }
+
+    // 4. Multi-site icon fetching, share_icons, asked marker, empty site
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let rdir = tmp.path().join("rust");
+        let bdir = tmp.path().join("blood");
+        let base_html = format!(
+            "<html><head><title>Notes on the tide</title></head><body><article><h1>Notes on the tide</h1><p>{sample_words}</p><p>Salt dried along the stones.</p></article></body></html>"
+        );
+        let base_path = tmp.path().join("base.html");
+        let icon_path = tmp.path().join("icon.html");
+        fs::write(&base_path, &base_html).unwrap();
+        fs::write(&icon_path, &full_page).unwrap();
+        let urls = ["https://plain.example/a", "https://shore.example/salt", "https://www.shore.example/tide"];
+        for url in urls {
+            let mut rlib = Library::open(&rdir).unwrap();
+            let rp = prepare_article(&rdir, url, &base_html, &mut |_| None).unwrap();
+            rlib.add(&rp).unwrap();
+            let bp = worker.call(&json!({
+                "op": "article",
+                "dir": bdir.to_str().unwrap(),
+                "url": url,
+                "html_path": base_path.to_str().unwrap(),
+                "picture_port": 0,
+            }));
+            assert_eq!(bp["ok"], true, "seed article failed: {bp}");
+        }
+        let [plain, salt, tide] = urls.map(article_id);
+        let mut rlib = Library::open(&rdir).unwrap();
+        rlib.set_position(&salt, Position { chapter: 0, fraction: 0.4 }).unwrap();
+        rlib.set_archived(&salt, true).unwrap();
+        rlib.set_highlights(&tide, &[Highlight { chapter: 0, start: 2, end: 7, words: "Notes".into(), made: 1 }]).unwrap();
+        let _ = worker.call(&json!({
+            "op": "set_state",
+            "dir": bdir.to_str().unwrap(),
+            "id": salt.0,
+            "position": {"chapter": 0, "fraction": 0.4},
+            "archived": true,
+        }));
+        let _ = worker.call(&json!({
+            "op": "set_state",
+            "dir": bdir.to_str().unwrap(),
+            "id": tide.0,
+            "highlights": [{"chapter": 0, "start": 2, "end": 7, "words": "Notes", "made": 1}],
+        }));
+
+        let mut err = compare_share_icons(&mut worker, &rdir, &bdir);
+        if err.is_none() {
+            err = compare_unfinished(&mut worker, &rdir, &bdir);
+        }
+        if err.is_none() {
+            let rp = finish_article(&rdir, &tide, &full_page, &mut |u| fetch_from_fake_server(server_port, u)).unwrap();
+            let mut rlib = Library::open(&rdir).unwrap();
+            rlib.add(&rp).unwrap();
+            let bp = worker.call(&json!({
+                "op": "finish",
+                "dir": bdir.to_str().unwrap(),
+                "id": tide.0,
+                "html_path": icon_path.to_str().unwrap(),
+                "picture_port": server_port,
+            }));
+            if bp["ok"] != true {
+                err = Some(format!("finish tide failed: {bp}"));
+            }
+        }
+        if err.is_none() {
+            err = compare_share_icons(&mut worker, &rdir, &bdir);
+        }
+        if err.is_none() {
+            let rp = finish_article(&rdir, &plain, "", &mut |_| None).unwrap();
+            let mut rlib = Library::open(&rdir).unwrap();
+            rlib.add(&rp).unwrap();
+            let bp = worker.call(&json!({
+                "op": "finish",
+                "dir": bdir.to_str().unwrap(),
+                "id": plain.0,
+                "html_path": "",
+                "picture_port": 0,
+            }));
+            if bp["ok"] != true {
+                err = Some(format!("finish plain failed: {bp}"));
+            }
+        }
+        if err.is_none() {
+            err = compare_unfinished(&mut worker, &rdir, &bdir);
+        }
+        if err.is_none() {
+            let diffs = compare_folders(&rdir, &bdir);
+            if !diffs.is_empty() {
+                err = Some(diffs.join(" | "));
+            }
+        }
+        check("unfinished_finish_and_share_icons", err);
+    }
+
+    // 5. recover_notes via prepare_article (mismatch rejected, highlight guard, position scaling, no-op repeat)
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let rdir = tmp.path().join("rust");
+        let bdir = tmp.path().join("blood");
+        let url = "https://shore.example/notes";
+        let html = format!(
+            r##"<html><head><title>Notes on the tide</title></head><body>
+            <article><h1>Notes on the tide</h1><p>{sample_words}High tide<a role="doc-noteref" href="#fn1">1</a>.</p>
+            <p id="fn1">At <a href="/moon">moonrise</a>.</p></article></body></html>"##
+        );
+        let alt_html = html.replace("High tide", "Low tide");
+        let html_path = tmp.path().join("notes.html");
+        let alt_path = tmp.path().join("notes_alt.html");
+        fs::write(&html_path, &html).unwrap();
+        fs::write(&alt_path, &alt_html).unwrap();
+
+        let mut old = inkling_books::article::parse(url, &html, &mut |_| None).unwrap().book;
+        let id = old.id.clone();
+        let enriched = old.chapters[0].text.clone();
+        old.chapters[0].text = enriched.split("\n\n[^1]:").next().unwrap().replace("[^1]", "1") + "\n";
+        for dir in [&rdir, &bdir] {
+            let mut lib = Library::open(dir).unwrap();
+            lib.insert(&old).unwrap();
+        }
+
+        // Step 5a: altered prose must not upgrade
+        let mut rlib = Library::open(&rdir).unwrap();
+        let rp = prepare_article(&rdir, url, &alt_html, &mut |_| None).unwrap();
+        rlib.add(&rp).unwrap();
+        let _ = worker.call(&json!({"op": "article", "dir": bdir.to_str().unwrap(), "url": url, "html_path": alt_path.to_str().unwrap(), "picture_port": 0}));
+        let mut err = {
+            let d = compare_folders(&rdir, &bdir);
+            if d.is_empty() { None } else { Some(format!("step 5a: {}", d.join(" | "))) }
+        };
+
+        // Step 5b: highlights block note recovery
+        if err.is_none() {
+            for dir in [&rdir, &bdir] {
+                let marks = dir.join("highlights").join(format!("{}.json", id.0));
+                fs::create_dir_all(marks.parent().unwrap()).unwrap();
+                fs::write(&marks, b"{}").unwrap();
+            }
+            let mut rlib = Library::open(&rdir).unwrap();
+            let rp = prepare_article(&rdir, url, &html, &mut |_| None).unwrap();
+            rlib.add(&rp).unwrap();
+            let _ = worker.call(&json!({"op": "article", "dir": bdir.to_str().unwrap(), "url": url, "html_path": html_path.to_str().unwrap(), "picture_port": 0}));
+            let d = compare_folders(&rdir, &bdir);
+            if !d.is_empty() {
+                err = Some(format!("step 5b: {}", d.join(" | ")));
+            }
+            for dir in [&rdir, &bdir] {
+                let _ = fs::remove_file(dir.join("highlights").join(format!("{}.json", id.0)));
+            }
+        }
+
+        // Step 5c: exact prose upgrades notes and scales position.fraction without bumping position_at
+        if err.is_none() {
+            let mut rlib = Library::open(&rdir).unwrap();
+            rlib.set_position(&id, Position { chapter: 0, fraction: 0.6 }).unwrap();
+            let r_prior_at = rlib.entry(&id).unwrap().position_at;
+            let _ = worker.call(&json!({"op": "set_state", "dir": bdir.to_str().unwrap(), "id": id.0, "position": {"chapter": 0, "fraction": 0.6}}));
+            let b_prior_at = Library::open(&bdir).unwrap().entry(&id).unwrap().position_at;
+
+            let rp = prepare_article(&rdir, url, &html, &mut |_| None).unwrap();
+            rlib.add(&rp).unwrap();
+            let _ = worker.call(&json!({"op": "article", "dir": bdir.to_str().unwrap(), "url": url, "html_path": html_path.to_str().unwrap(), "picture_port": 0}));
+            let r_after_at = Library::open(&rdir).unwrap().entry(&id).unwrap().position_at;
+            let b_after_at = Library::open(&bdir).unwrap().entry(&id).unwrap().position_at;
+            if r_after_at != r_prior_at || b_after_at != b_prior_at {
+                err = Some(format!("position_at changed on note recovery: rust {r_prior_at}->{r_after_at}, blood {b_prior_at}->{b_after_at}"));
+            } else {
+                let d = compare_folders(&rdir, &bdir);
+                if !d.is_empty() {
+                    err = Some(format!("step 5c: {}", d.join(" | ")));
+                }
+            }
+        }
+
+        // Step 5d: second prepare_article is a no-op
+        if err.is_none() {
+            let mut rlib = Library::open(&rdir).unwrap();
+            let rp = prepare_article(&rdir, url, &html, &mut |_| None).unwrap();
+            rlib.add(&rp).unwrap();
+            let _ = worker.call(&json!({"op": "article", "dir": bdir.to_str().unwrap(), "url": url, "html_path": html_path.to_str().unwrap(), "picture_port": 0}));
+            let d = compare_folders(&rdir, &bdir);
+            if !d.is_empty() {
+                err = Some(format!("step 5d: {}", d.join(" | ")));
+            }
+        }
+        check("recover_notes_and_scale_position", err);
+    }
+
+    // 6. Re-save prepare_article restoring missing Lead + Icon artwork
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let rdir = tmp.path().join("rust");
+        let bdir = tmp.path().join("blood");
+        let url = "https://shore.example/artwork";
+        let p = tmp.path().join("art.html");
+        fs::write(&p, &full_page).unwrap();
+
+        let mut rlib = Library::open(&rdir).unwrap();
+        let rp1 = prepare_article(&rdir, url, &full_page, &mut |_| None).unwrap();
+        rlib.add(&rp1).unwrap();
+        let _ = worker.call(&json!({"op": "article", "dir": bdir.to_str().unwrap(), "url": url, "html_path": p.to_str().unwrap(), "picture_port": 0}));
+
+        let rp2 = prepare_article(&rdir, url, &full_page, &mut |u| fetch_from_fake_server(server_port, u)).unwrap();
+        rlib.add(&rp2).unwrap();
+        let bp2 = worker.call(&json!({"op": "article", "dir": bdir.to_str().unwrap(), "url": url, "html_path": p.to_str().unwrap(), "picture_port": server_port}));
+        let err = if bp2["ok"] != true {
+            Some(format!("blood resave failed: {bp2}"))
+        } else {
+            let d = compare_folders(&rdir, &bdir);
+            if d.is_empty() { None } else { Some(d.join(" | ")) }
+        };
+        check("resave_restores_lead_and_icon", err);
+    }
+
+    // 7. Newsletter exclusion + newest-wins icon sharing across same site
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let rdir = tmp.path().join("rust");
+        let bdir = tmp.path().join("blood");
+        let page_icon_a = full_page.replace("/mark.png", "/icon-a.png");
+        let page_icon_b = full_page.replace("/mark.png", "/icon-b.png");
+        let p_a = tmp.path().join("a.html");
+        let p_b = tmp.path().join("b.html");
+        let p_bare = tmp.path().join("bare.html");
+        let bare_html = format!("<html><head><title>Plain</title></head><body><article><h1>Plain</h1><p>{sample_words}</p></article></body></html>");
+        fs::write(&p_a, &page_icon_a).unwrap();
+        fs::write(&p_b, &page_icon_b).unwrap();
+        fs::write(&p_bare, &bare_html).unwrap();
+
+        // Older with icon A, newer with icon B, newest without icon, plus a newsletter without icon
+        let cases: &[(&str, &str, &Path, u16)] = &[
+            ("https://shore.example/older", &page_icon_a, &p_a, server_port),
+            ("https://www.shore.example/newer", &page_icon_b, &p_b, server_port),
+            ("https://shore.example/target", &bare_html, &p_bare, 0),
+            ("https://shore.example/newsletters/42", &bare_html, &p_bare, 0),
+        ];
+        for (url, html, path, port) in cases {
+            let mut rlib = Library::open(&rdir).unwrap();
+            let rp = if *port > 0 {
+                prepare_article(&rdir, url, html, &mut |u| fetch_from_fake_server(*port, u)).unwrap()
+            } else {
+                prepare_article(&rdir, url, html, &mut |_| None).unwrap()
+            };
+            rlib.add(&rp).unwrap();
+            let bp = worker.call(&json!({"op": "article", "dir": bdir.to_str().unwrap(), "url": url, "html_path": path.to_str().unwrap(), "picture_port": port}));
+            assert_eq!(bp["ok"], true, "seed {url} failed: {bp}");
+        }
+        let mut err = compare_unfinished(&mut worker, &rdir, &bdir);
+        if err.is_none() {
+            err = compare_share_icons(&mut worker, &rdir, &bdir);
+        }
+        if err.is_none() {
+            err = compare_unfinished(&mut worker, &rdir, &bdir);
+        }
+        if err.is_none() {
+            let d = compare_folders(&rdir, &bdir);
+            if !d.is_empty() {
+                err = Some(d.join(" | "));
+            }
+        }
+        check("newsletter_exclusion_and_newest_icon_wins", err);
+    }
+
+    // 8. finish_article on nonexistent id fails without writing asked
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let rdir = tmp.path().join("rust");
+        let bdir = tmp.path().join("blood");
+        let _ = Library::open(&rdir).unwrap();
+        let _ = Library::open(&bdir).unwrap();
+        let missing = BookId("0".repeat(64));
+        let rerr = finish_article(&rdir, &missing, "", &mut |_| None).is_err();
+        let bres = worker.call(&json!({"op": "finish", "dir": bdir.to_str().unwrap(), "id": missing.0, "html_path": "", "picture_port": 0}));
+        let berr = bres["ok"] == false;
+        let err = if !rerr || !berr {
+            Some(format!("missing id error mismatch: rust_err={rerr} blood_resp={bres}"))
+        } else {
+            let d = compare_folders(&rdir, &bdir);
+            if d.is_empty() { None } else { Some(d.join(" | ")) }
+        };
+        check("finish_missing_book_leaves_no_asked", err);
+    }
+
+    // Touch unused imports check
+    let _ = (book_path, std::marker::PhantomData::<Book>);
+
+    println!("[Lifecycle] {matched}/{total} exact folder match ({} mismatches) in {:.1}s", mismatches.len(), start.elapsed().as_secs_f64());
+    (total, matched, mismatches)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let bin = PathBuf::from(args.get(1).expect("usage: compare-importing-driver <blood-bin> <target-dir> [suite...]"));
@@ -577,6 +1124,7 @@ fn main() {
 
     let server = FakeServer::start();
     let total_start = Instant::now();
+    let mut unexpected_mismatches = 0usize;
 
     if want("mozilla") {
         let dir = target_dir.join("readability-ab4027a8b37669745016869a37a504727992b2ba/test/test-pages");
@@ -592,6 +1140,7 @@ fn main() {
         let (_, _, mm) = run_articles("Mozilla 130", &pages, &bin, server.port);
         for (name, d) in &mm {
             println!("  DIFF mozilla/{name}: {d}");
+            unexpected_mismatches += 1;
         }
     }
 
@@ -611,10 +1160,19 @@ fn main() {
         let (_, _, mm) = run_articles("Postlight 170", &pages, &bin, server.port);
         for (name, d) in &mm {
             println!("  DIFF postlight/{name}: {d}");
+            unexpected_mismatches += 1;
         }
     }
 
-    if want("pdfs") {
+    if want("lifecycle") {
+        let (_, _, mm) = run_lifecycle(&bin, server.port);
+        for (name, d) in &mm {
+            println!("  DIFF lifecycle/{name}: {d}");
+            unexpected_mismatches += 1;
+        }
+    }
+
+    if want("pdfs") && (cfg!(target_os = "macos") || suites.iter().any(|s| s == "pdfs")) {
         let list_path = target_dir.join("../../pdf/system.list");
         let raw = fs::read_to_string(&list_path).expect("read system.list");
         let files: Vec<(String, PathBuf)> = raw
@@ -626,6 +1184,7 @@ fn main() {
         let (_, _, mm) = run_files("System PDFs 605", &files, &bin, true);
         for (name, d) in &mm {
             println!("  DIFF pdf/{name}: {d}");
+            unexpected_mismatches += 1;
         }
     }
 
@@ -642,8 +1201,12 @@ fn main() {
         let (_, _, mm) = run_files("Public EPUBs", &files, &bin, true);
         for (name, d) in &mm {
             println!("  DIFF epub/{name}: {d}");
+            unexpected_mismatches += 1;
         }
     }
 
     println!("Total elapsed: {:.1}s", total_start.elapsed().as_secs_f64());
+    if unexpected_mismatches > 0 {
+        std::process::exit(1);
+    }
 }
