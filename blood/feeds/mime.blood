@@ -1,0 +1,1461 @@
+/// Single-pass, bounded MIME email parser ported from `postal-mime` v4.2.1.
+/// Covers nested multiparts, base64, quoted-printable, RFC 2047 encoded words,
+/// folded headers, character sets, RFC 2231 filenames, format=flowed, inline message/rfc822,
+/// inline pictures by Content-ID, and choosing HTML vs plain-text bodies.
+namespace feeds.mime
+
+pub const DEFAULT_MAX_NESTING_DEPTH: u64 = 256
+pub const DEFAULT_MAX_HEADERS_SIZE: u64 = 2 * 1024 * 1024
+pub const DEFAULT_MAX_PART_COUNT: u64 = 10000
+pub const DEFAULT_MAX_RFC822_NESTING_DEPTH: u64 = 10
+pub const DEFAULT_MAX_FORWARDED_ADDRESSES: u64 = 10000
+const HEADER_LINE_MIN_COST: u64 = 64
+const BASE64_CHUNK_LIMIT: u64 = 100 * 1024
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ParseLimits {
+    max_nesting_depth: u64 = DEFAULT_MAX_NESTING_DEPTH
+    max_headers_size: u64 = DEFAULT_MAX_HEADERS_SIZE
+    max_part_count: u64 = DEFAULT_MAX_PART_COUNT
+    max_rfc822_nesting_depth: u64 = DEFAULT_MAX_RFC822_NESTING_DEPTH
+    max_forwarded_addresses: u64 = DEFAULT_MAX_FORWARDED_ADDRESSES
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MimeError {
+    code: str
+    message: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Header {
+    key: str
+    original_key: str
+    value: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HeaderLine {
+    key: str
+    line: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Attachment {
+    filename: Option<str>
+    mime_type: str
+    disposition: Option<str>
+    content_id: Option<str>
+    description: Option<str>
+    related: bool
+    rfc822_depth_exceeded: bool
+    method: Option<str>
+    content: Vec<u8>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ParsedEmail {
+    headers: Vec<Header>
+    header_lines: Vec<HeaderLine>
+    from: Option<feeds.address.ParsedAddress>
+    sender: Option<feeds.address.ParsedAddress>
+    reply_to: Vec<feeds.address.ParsedAddress>
+    delivered_to: Option<str>
+    return_path: Option<str>
+    to: Vec<feeds.address.ParsedAddress>
+    cc: Vec<feeds.address.ParsedAddress>
+    bcc: Vec<feeds.address.ParsedAddress>
+    subject: Option<str>
+    message_id: Option<str>
+    in_reply_to: Option<str>
+    references: Option<str>
+    date: Option<str>
+    html: Option<str>
+    text: Option<str>
+    attachments: Vec<Attachment>
+}
+
+@derive(Copy)
+struct LimitCounters {
+    header_size: u64
+    part_count: u64
+    forwarded_addresses: u64
+}
+
+@derive(Copy)
+struct ByteSpan {
+    start: u64
+    end: u64
+    synthetic_lf: bool
+}
+
+@derive(Copy, Eq)
+enum DecoderKind {
+    None
+    PassThrough
+    Base64
+    Qp
+}
+
+struct BodyDecoder {
+    kind: DecoderKind
+    runs: Vec<ByteSpan>
+    has_run: bool
+    run_start: u64
+    run_end: u64
+    has_pending: bool
+    pending: ByteSpan
+    out: std.bytes.Bytes
+    rem: std.bytes.Bytes
+}
+
+@derive(Copy, Eq)
+enum NodeState {
+    Header
+    Body
+    Finished
+}
+
+struct MimeNode {
+    parent: Option<u64>
+    children: Vec<u64>
+    finalized_children: u64
+    depth: u64
+    state: NodeState
+    header_lines: Vec<str>
+    raw_header_lines: Vec<HeaderLine>
+    headers: Vec<Header>
+
+    ct_raw: str
+    ct_value: str
+    ct_charset: Option<str>
+    ct_boundary: Option<str>
+    ct_name: Option<str>
+    ct_format: Option<str>
+    ct_delsp: Option<str>
+    ct_method: Option<str>
+    multipart: Option<str>
+
+    cte_raw: str
+    cte_encoding: str
+
+    cd_raw: str
+    cd_value: str
+    cd_filename: Option<str>
+
+    content_id: Option<str>
+    content_description: Option<str>
+
+    decoder: BodyDecoder
+    content: Option<Vec<u8>>
+}
+
+@derive(Copy)
+struct BoundaryEntry {
+    node_idx: u64
+    order: u64
+}
+
+struct BoundaryStack {
+    by_value: std.SecureMap<str, Vec<BoundaryEntry>>
+    by_node: std.Map<u64, str>
+    lengths: std.Map<u64, u64>
+    next_order: u64
+}
+
+fn new_boundary_stack(seed: u64) -> BoundaryStack {
+    BoundaryStack {
+        by_value: std.SecureMap.with_key(feeds.mime_words.make_sip_key(seed ^ 0x626e64)),
+        by_node: std.Map.new(),
+        lengths: std.Map.new(),
+        next_order: 0,
+    }
+}
+
+fn boundary_push(mut stack: BoundaryStack, val: str, node_idx: u64) {
+    let order = stack.next_order
+    stack.next_order += 1
+    let entry = BoundaryEntry { node_idx, order }
+    if stack.by_value.index_of_str_opt(val) is .Some(idx) {
+        stack.by_value.with_value_mut(idx) { mut vec =>
+            vec.push(entry)
+        }
+    } else {
+        stack.by_value.insert(val.clone(), [entry])
+    }
+    let vlen = val.len()
+    stack.by_node.insert(node_idx, val.clone())
+    let prev_c = stack.lengths.lookup(vlen) ?? 0
+    stack.lengths.insert(vlen, prev_c + 1)
+}
+
+fn boundary_remove(mut stack: BoundaryStack, node_idx: u64) {
+    let .Some(val) = stack.by_node.remove(node_idx) else { return }
+    let vlen = val.len()
+    let remove_key = false
+    if stack.by_value.index_of_str_opt(val) is .Some(idx) {
+        stack.by_value.with_value_mut(idx) { mut vec =>
+            let kept: Vec<BoundaryEntry> = []
+            for e in vec {
+                if e.node_idx != node_idx {
+                    kept.push(e)
+                }
+            }
+            vec = kept
+            if vec.is_empty() {
+                remove_key = true
+            }
+        }
+    }
+    if remove_key {
+        let _ = stack.by_value.remove(val)
+    }
+    let prev_c = stack.lengths.lookup(vlen) ?? 0
+    if prev_c <= 1 {
+        let _ = stack.lengths.remove(vlen)
+    } else {
+        stack.lengths.insert(vlen, prev_c - 1)
+    }
+}
+
+fn boundary_find(stack: BoundaryStack, line: [u8], end: u64) -> Option<BoundaryEntry> {
+    let blen = end - 2
+    if !stack.lengths.contains(blen) {
+        return .None
+    }
+    // Boundaries are strictly ASCII, so any non-ASCII byte in line[2..end] can never match
+    for i in 2..end {
+        if line[i] >= 0x80u8 {
+            return .None
+        }
+    }
+    let key = try {
+        std.text.from_utf8_slice(line[2..end])?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let .Some(idx) = stack.by_value.index_of_str_opt(key) else {
+        return .None
+    }
+    let res: Option<BoundaryEntry> = .None
+    if stack.by_value.get_view_str(key) is .Some(vec) {
+        if !vec.is_empty() {
+            res = .Some(vec[0])
+        }
+    }
+    let _ = idx
+    res
+}
+
+fn boundary_match(stack: BoundaryStack, line: [u8]) -> Option<(u64, bool)> {
+    if stack.by_node.is_empty() || line.len() <= 2 || line[0] != '-' || line[1] != '-' {
+        return .None
+    }
+    let end = line.len()
+    while end > 2 && feeds.mime_words.is_wsp(line[end - 1]) {
+        end -= 1
+    }
+    let delim = boundary_find(stack, line, end)
+    let term: Option<BoundaryEntry> = if end >= 4 && line[end - 1] == '-' && line[end - 2] == '-' {
+        boundary_find(stack, line, end - 2)
+    } else {
+        .None
+    }
+    match (term, delim) {
+        (.Some(t), .Some(d)) => {
+            if t.order < d.order {
+                .Some((t.node_idx, true))
+            } else {
+                .Some((d.node_idx, false))
+            }
+        }
+        (.Some(t), .None) => .Some((t.node_idx, true)),
+        (.None, .Some(d)) => .Some((d.node_idx, false)),
+        (.None, .None) => .None,
+    }
+}
+
+/// Checks `FIELD_START = /^(?:From |[!-9;-~]*[ \t]*:)/` on raw line bytes.
+fn is_field_start(line: [u8]) -> bool {
+    let n = line.len()
+    if n >= 5 && line[0] == 'F' && line[1] == 'r' && line[2] == 'o' && line[3] == 'm' && line[4] == ' ' {
+        return true
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = line[i]
+        if (b >= 0x21u8 && b <= 0x39u8) || (b >= 0x3bu8 && b <= 0x7eu8) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    while i < n && feeds.mime_words.is_wsp(line[i]) {
+        i += 1
+    }
+    i < n && line[i] == ':'
+}
+
+fn is_content_header(lower_key: str) -> bool {
+    lower_key == "content-type"
+        || lower_key == "content-transfer-encoding"
+        || lower_key == "content-disposition"
+        || lower_key == "content-id"
+        || lower_key == "content-description"
+}
+
+fn parse_transfer_encoding(raw: str) -> str {
+    let s = std.text.ascii_lower_str(feeds.mime_words.strip_comments(raw))
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n && feeds.mime_words.is_wsp(bytes[i]) {
+        i += 1
+    }
+    let start = i
+    while i < n {
+        let b = bytes[i]
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    s[start..i].clone()
+}
+
+fn empty_decoder(kind: DecoderKind) -> BodyDecoder {
+    BodyDecoder {
+        kind,
+        runs: [],
+        has_run: false,
+        run_start: 0,
+        run_end: 0,
+        has_pending: false,
+        pending: ByteSpan { start: 0, end: 0, synthetic_lf: false },
+        out: std.bytes.Bytes.new(),
+        rem: std.bytes.Bytes.new(),
+    }
+}
+
+fn make_decoder(encoding: str) -> BodyDecoder {
+    if encoding == "base64" {
+        return empty_decoder(.Base64)
+    }
+    if encoding == "quoted-printable" {
+        return empty_decoder(.Qp)
+    }
+    empty_decoder(.PassThrough)
+}
+
+fn b64_is_valid(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '/'
+}
+
+fn write_span(raw: [u8], sp: ByteSpan, mut out: std.bytes.Bytes) {
+    if sp.synthetic_lf {
+        out.push_byte('\n')
+    } else if sp.end > sp.start {
+        out.push_bytes(raw[sp.start..sp.end])
+    }
+}
+
+fn decoder_update(mut dec: BodyDecoder, raw: [u8], line_start: u64, line_end: u64, brk: ByteSpan) {
+    match dec.kind {
+        .None => ()
+        .PassThrough => {
+            if dec.has_pending && !dec.pending.synthetic_lf && dec.has_run
+                && dec.pending.start == dec.run_end && line_start == dec.pending.end
+            {
+                dec.run_end = line_end
+            } else {
+                if dec.has_run && dec.run_end > dec.run_start {
+                    dec.runs.push(ByteSpan { start: dec.run_start, end: dec.run_end, synthetic_lf: false })
+                }
+                if dec.has_pending {
+                    dec.runs.push(dec.pending)
+                }
+                dec.has_run = true
+                dec.run_start = line_start
+                dec.run_end = line_end
+            }
+            dec.has_pending = true
+            dec.pending = brk
+        }
+        .Base64 => {
+            // Scan raw bytes directly: '=' terminates and flushes a base64 unit
+            for i in line_start..line_end {
+                let b = raw[i]
+                if b == '=' {
+                    if !dec.rem.is_empty() {
+                        feeds.mime_words.decode_base64_chunk_into(dec.rem.view_of(), mut dec.out)
+                        dec.rem.clear()
+                    }
+                } else if b64_is_valid(b) {
+                    dec.rem.push_byte(b)
+                }
+            }
+            if dec.rem.len() >= BASE64_CHUNK_LIMIT {
+                let aligned = (dec.rem.len() / 4) * 4
+                feeds.mime_words.decode_base64_chunk_into(dec.rem.view_range(0, aligned), mut dec.out)
+                dec.rem.consume(aligned)
+            }
+        }
+        .Qp => {
+            if dec.has_pending {
+                write_span(raw, dec.pending, mut dec.out)
+            }
+            let len = line_end
+            while len > line_start && feeds.mime_words.is_wsp(raw[len - 1]) {
+                len -= 1
+            }
+            let soft_break = len > line_start && raw[len - 1] == '='
+            if soft_break {
+                len -= 1
+            }
+            let lit_start = line_start
+            let i = line_start
+            while i < len {
+                if raw[i] == '=' && i + 2 < len {
+                    let hi = feeds.mime_words.hex_nibble(raw[i + 1])
+                    let lo = feeds.mime_words.hex_nibble(raw[i + 2])
+                    if hi >= 0 && lo >= 0 {
+                        if i > lit_start {
+                            dec.out.push_bytes(raw[lit_start..i])
+                        }
+                        dec.out.push_byte(((hi << 4) | lo).to_u8())
+                        i += 3
+                        lit_start = i
+                        continue
+                    }
+                }
+                i += 1
+            }
+            if len > lit_start {
+                dec.out.push_bytes(raw[lit_start..len])
+            }
+            if soft_break {
+                dec.has_pending = false
+            } else {
+                dec.has_pending = true
+                dec.pending = brk
+            }
+        }
+    }
+}
+
+fn decoder_finalize(move dec: BodyDecoder, raw: [u8], boundary_ended: bool) -> Option<Vec<u8>> {
+    match dec.kind {
+        .None => .None
+        .PassThrough => {
+            let extra_pending = false
+            if !boundary_ended && dec.has_pending {
+                if dec.has_run && !dec.pending.synthetic_lf && dec.pending.start == dec.run_end {
+                    dec.run_end = dec.pending.end
+                } else {
+                    extra_pending = true
+                }
+            }
+            if dec.has_run && dec.run_end > dec.run_start {
+                dec.runs.push(ByteSpan { start: dec.run_start, end: dec.run_end, synthetic_lf: false })
+            }
+            if extra_pending {
+                dec.runs.push(dec.pending)
+            }
+            let total: u64 = 0
+            for sp in dec.runs {
+                total += if sp.synthetic_lf { 1 } else { sp.end - sp.start }
+            }
+            let out = std.bytes.Bytes.with_capacity(total)
+            for sp in dec.runs {
+                write_span(raw, sp, mut out)
+            }
+            .Some(std.bytes.Bytes.into_vec(move out))
+        }
+        .Base64 => {
+            if !dec.rem.is_empty() {
+                feeds.mime_words.decode_base64_chunk_into(dec.rem.view_of(), mut dec.out)
+            }
+            .Some(std.bytes.Bytes.into_vec(move dec.out))
+        }
+        .Qp => {
+            if !boundary_ended && dec.has_pending {
+                write_span(raw, dec.pending, mut dec.out)
+            }
+            .Some(std.bytes.Bytes.into_vec(move dec.out))
+        }
+    }
+}
+
+fn create_node(
+    mut nodes: Vec<MimeNode>,
+    mut counters: LimitCounters,
+    limits: ParseLimits,
+    parent: Option<u64>,
+    parent_multipart: Option<str>,
+) -> Result<u64, MimeError> {
+    counters.part_count += 1
+    if counters.part_count > limits.max_part_count {
+        return .Err(MimeError {
+            code: "EMAXPARTCOUNT",
+            message: "Maximum MIME part count of ${limits.max_part_count} parts exceeded",
+        })
+    }
+    let depth: u64 = match parent {
+        .Some(p) => {
+            let d = nodes[p].depth + 1
+            if d > limits.max_nesting_depth {
+                return .Err(MimeError {
+                    code: "EMAXNESTINGDEPTH",
+                    message: "Maximum MIME nesting depth of ${limits.max_nesting_depth} levels exceeded",
+                })
+            }
+            d
+        }
+        .None => 0,
+    }
+
+    let default_ct = match parent_multipart {
+        .Some(mp) if mp == "digest" => "message/rfc822",
+        _ => "text/plain",
+    }
+
+    let idx = nodes.len()
+    nodes.push(MimeNode {
+        parent,
+        children: [],
+        finalized_children: 0,
+        depth,
+        state: .Header,
+        header_lines: [],
+        raw_header_lines: [],
+        headers: [],
+        ct_raw: default_ct.clone(),
+        ct_value: default_ct,
+        ct_charset: .None,
+        ct_boundary: .None,
+        ct_name: .None,
+        ct_format: .None,
+        ct_delsp: .None,
+        ct_method: .None,
+        multipart: .None,
+        cte_raw: "8bit",
+        cte_encoding: "",
+        cd_raw: "",
+        cd_value: "",
+        cd_filename: .None,
+        content_id: .None,
+        content_description: .None,
+        decoder: empty_decoder(.None),
+        content: .None,
+    })
+    if parent is .Some(p) {
+        nodes[p].children.push(idx)
+    }
+    .Ok(idx)
+}
+
+fn end_node_headers(mut nodes: Vec<MimeNode>, node_idx: u64, mut boundaries: BoundaryStack) {
+    nodes[node_idx].state = .Body
+
+    // Group folded continuation lines (SP / HTAB only)
+    let folded: Vec<Vec<str>> = []
+    for line in nodes[node_idx].header_lines {
+        if !folded.is_empty() && line.len() > 0 && feeds.mime_words.is_wsp(line.byte(0)) {
+            let last = folded.len() - 1
+            folded[last].push(line.clone())
+        } else {
+            folded.push([line.clone()])
+        }
+    }
+
+    let seen_content: std.Set<str> = std.Set.new()
+    for parts in folded {
+        let raw_line = std.text.join(parts, "\n")
+        let rb: [u8] = raw_line
+        let sep = std.bytes.find_byte(rb, 0, rb.len(), ':')
+        let raw_key = if sep >= rb.len() { raw_line.clone() } else { raw_line[0..sep].clone() }
+        nodes[node_idx].raw_header_lines.push(HeaderLine {
+            key: std.text.ascii_lower_str(raw_key),
+            line: raw_line,
+        })
+
+        let unfolded = std.text.join(parts, "")
+        let ub: [u8] = unfolded
+        let usep = std.bytes.find_byte(ub, 0, ub.len(), ':')
+        let orig_key = if usep >= ub.len() { unfolded.clone() } else { unfolded[0..usep].clone() }
+        let val = if usep >= ub.len() {
+            ""
+        } else {
+            feeds.mime_words.trim_wsp(feeds.mime_words.fold_line_breaks(unfolded[usep + 1..ub.len()].clone()))
+        }
+        let lower_key = std.text.ascii_lower_str(orig_key)
+        nodes[node_idx].headers.push(Header {
+            key: lower_key.clone(),
+            original_key: orig_key,
+            value: val.clone(),
+        })
+
+        if is_content_header(lower_key) && !seen_content.contains_str(lower_key) {
+            let _ = seen_content.insert(lower_key.clone())
+            if lower_key == "content-type" {
+                nodes[node_idx].ct_raw = val
+            } else if lower_key == "content-transfer-encoding" {
+                nodes[node_idx].cte_raw = val
+            } else if lower_key == "content-disposition" {
+                nodes[node_idx].cd_raw = val
+            } else if lower_key == "content-id" {
+                nodes[node_idx].content_id = .Some(val)
+            } else if lower_key == "content-description" {
+                nodes[node_idx].content_description = .Some(val)
+            }
+        }
+    }
+
+    // Parse Content-Type
+    let ct_parsed = feeds.mime_words.parse_structured_header(nodes[node_idx].ct_raw)
+    nodes[node_idx].ct_value = ct_parsed.value.clone()
+    nodes[node_idx].ct_charset = ct_parsed.params.get_cloned_str("charset")
+    nodes[node_idx].ct_name = ct_parsed.params.get_cloned_str("name")
+    nodes[node_idx].ct_format = ct_parsed.params.get_cloned_str("format")
+    nodes[node_idx].ct_delsp = ct_parsed.params.get_cloned_str("delsp")
+    nodes[node_idx].ct_method = ct_parsed.params.get_cloned_str("method")
+
+    let mp: Option<str> = if ct_parsed.value.starts_with("multipart/") {
+        .Some(ct_parsed.value[10..ct_parsed.value.len()].clone())
+    } else {
+        .None
+    }
+
+    if mp.is_some() {
+        let raw_b = ct_parsed.params.get_cloned_str("boundary") ?? ""
+        // trimEnd (JS whitespace)
+        let bend = raw_b.len()
+        while bend > 0 {
+            let prev = raw_b.floor_char_boundary(bend - 1)
+            let dec = std.text.decode_char(raw_b, prev)
+            if feeds.text.is_js_ws_scalar(dec.c) {
+                bend = prev
+            } else {
+                break
+            }
+        }
+        let bnd = raw_b[0..bend].clone()
+        let ascii_only = for k in 0..bnd.len() {
+            if bnd.byte(k) >= 0x80u8 { break false }
+        } else {
+            true
+        }
+        if !bnd.is_empty() && ascii_only {
+            nodes[node_idx].multipart = mp
+            nodes[node_idx].ct_boundary = .Some(bnd.clone())
+            boundary_push(mut boundaries, bnd, node_idx)
+        } else {
+            nodes[node_idx].ct_value = "text/plain"
+            nodes[node_idx].multipart = .None
+        }
+    }
+
+    // Parse Content-Disposition
+    let cd_parsed = feeds.mime_words.parse_structured_header(nodes[node_idx].cd_raw)
+    let cdv = cd_parsed.value
+    let cd_end: u64 = for k in 0..cdv.len() {
+        if feeds.mime_words.is_wsp(cdv.byte(k)) { break k }
+    } else {
+        cdv.len()
+    }
+    nodes[node_idx].cd_value = cdv[0..cd_end].clone()
+    nodes[node_idx].cd_filename = cd_parsed.params.get_cloned_str("filename")
+
+    // Parse Content-Transfer-Encoding
+    let enc = parse_transfer_encoding(nodes[node_idx].cte_raw)
+    nodes[node_idx].cte_encoding = enc.clone()
+    nodes[node_idx].decoder = make_decoder(enc)
+    nodes[node_idx].header_lines.clear()
+}
+
+fn finalize_node(
+    mut nodes: Vec<MimeNode>,
+    root_idx: u64,
+    raw: [u8],
+    mut boundaries: BoundaryStack,
+    boundary_ended: bool,
+) {
+    // Iterative post-order finalization so deep trees never blow the call stack
+    let stack: Vec<(u64, bool)> = [(root_idx, false)]
+    while !stack.is_empty() {
+        let (idx, children_done) = try { stack.pop()? } catch { NotFound => break }
+        if nodes[idx].state == .Finished {
+            continue
+        }
+        if !children_done {
+            if nodes[idx].state == .Header {
+                end_node_headers(mut nodes, idx, mut boundaries)
+            }
+            boundary_remove(mut boundaries, idx)
+            stack.push((idx, true))
+            let start = nodes[idx].finalized_children
+            let clen = nodes[idx].children.len()
+            nodes[idx].finalized_children = clen
+            let k = clen
+            while k > start {
+                k -= 1
+                stack.push((nodes[idx].children[k], false))
+            }
+        } else {
+            let dec = std.mem.replace(mut nodes[idx].decoder, empty_decoder(.None))
+            nodes[idx].content = decoder_finalize(move dec, raw, boundary_ended)
+            nodes[idx].state = .Finished
+        }
+    }
+}
+
+fn finalize_children(
+    mut nodes: Vec<MimeNode>,
+    parent_idx: u64,
+    raw: [u8],
+    mut boundaries: BoundaryStack,
+    boundary_ended: bool,
+) {
+    let start = nodes[parent_idx].finalized_children
+    let clen = nodes[parent_idx].children.len()
+    nodes[parent_idx].finalized_children = clen
+    for i in start..clen {
+        let child = nodes[parent_idx].children[i]
+        finalize_node(mut nodes, child, raw, mut boundaries, boundary_ended)
+    }
+}
+
+fn node_get_text_content(node: MimeNode) -> str {
+    let .Some(bytes) = node.content else { return "" }
+    let is_html = node.ct_value == "text/html"
+    let decoded = feeds.charset.decode_text_part(bytes, node.ct_charset, is_html)
+    // Normalize CRLF -> LF
+    let db: [u8] = decoded
+    let dn = db.len()
+    let has_crlf = for i in 0..dn {
+        if db[i] == '\r' && i + 1 < dn && db[i + 1] == '\n' { break true }
+    } else {
+        false
+    }
+    let text = if !has_crlf {
+        decoded
+    } else {
+        let bld = std.text.Builder.with_capacity(dn)
+        let i: u64 = 0
+        while i < dn {
+            if db[i] == '\r' && i + 1 < dn && db[i + 1] == '\n' {
+                bld.push_byte('\n')
+                i += 2
+            } else {
+                let next_cr = std.bytes.find_byte(db, i, dn, '\r')
+                if next_cr == i {
+                    bld.push_byte('\r')
+                    i += 1
+                } else {
+                    bld.push_str(decoded[i..next_cr])
+                    i = next_cr
+                }
+            }
+        }
+        bld.finish()
+    }
+    if node.ct_value == "text/plain" {
+        if node.ct_format is .Some(fmt) && std.text.eq_ignore_ascii_case(fmt, "flowed") {
+            let del_sp = match node.ct_delsp {
+                .Some(d) => std.text.eq_ignore_ascii_case(d, "yes"),
+                .None => false,
+            }
+            return feeds.mime_format.decode_flowed_text(text, del_sp)
+        }
+    }
+    text
+}
+
+enum TextEntryItem {
+    Text { value: str }
+    SubMessage {
+        from: Option<feeds.address.ParsedAddress>
+        subject: Option<str>
+        date: Option<str>
+        to: Vec<feeds.address.ParsedAddress>
+        cc: Vec<feeds.address.ParsedAddress>
+        bcc: Vec<feeds.address.ParsedAddress>
+    }
+}
+
+struct TextBucket {
+    plain: Vec<TextEntryItem>
+    html: Vec<TextEntryItem>
+}
+
+struct CollectedBodies {
+    // Ordered list of buckets matching insertion order of `this.textMap` in postal-mime
+    buckets: Vec<TextBucket>
+    // Map from local node index (in current parser) -> bucket index
+    node_to_bucket: std.Map<u64, u64>
+    has_plain: bool
+    has_html: bool
+    attachments: Vec<Attachment>
+}
+
+fn add_text_entry(mut bodies: CollectedBodies, selector: u64, is_html: bool, move item: TextEntryItem) {
+    let bidx = match bodies.node_to_bucket.lookup(selector) {
+        .Some(i) => i,
+        .None => {
+            let ni = bodies.buckets.len()
+            bodies.buckets.push(TextBucket { plain: [], html: [] })
+            bodies.node_to_bucket.insert(selector, ni)
+            ni
+        }
+    }
+    if is_html {
+        bodies.buckets[bidx].html.push(move item)
+        bodies.has_html = true
+    } else {
+        bodies.buckets[bidx].plain.push(move item)
+        bodies.has_plain = true
+    }
+}
+
+fn count_addresses(addrs: [feeds.address.ParsedAddress]) -> u64 {
+    let count: u64 = 0
+    for a in addrs {
+        count += 1
+        if a.group is .Some(ms) {
+            count += ms.len()
+        }
+    }
+    count
+}
+
+fn has_report_parts(nodes: [MimeNode]) -> bool {
+    for node in nodes {
+        if node.multipart.is_none() {
+            if node.ct_value == "message/delivery-status" || node.ct_value == "message/feedback-report" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn is_inline_text_node(node: MimeNode) -> bool {
+    if node.cd_value == "attachment" {
+        return false
+    }
+    node.ct_value == "text/html" || node.ct_value == "text/plain"
+}
+
+fn is_inline_rfc822(node: MimeNode, force_attachments: bool) -> bool {
+    if force_attachments || node.ct_value != "message/rfc822" {
+        return false
+    }
+    if node.cte_encoding == "base64" || node.cte_encoding == "quoted-printable" {
+        return false
+    }
+    node.cd_value.is_empty() || node.cd_value == "inline"
+}
+
+priv fn collect_attachment(node: MimeNode, related: bool, rfc822_depth_exceeded: bool, mut attachments: Vec<Attachment>) {
+    let raw_fname: Option<str> = match node.cd_filename {
+        .Some(f) if !f.is_empty() => .Some(f.clone()),
+        _ => match node.ct_name {
+            .Some(n) if !n.is_empty() => .Some(n.clone()),
+            _ => .None,
+        },
+    }
+    let filename: Option<str> = match raw_fname {
+        .Some(f) => .Some(feeds.mime_words.decode_words(feeds.mime_words.fold_line_breaks(f))),
+        .None => .None,
+    }
+    let disposition: Option<str> = if node.cd_value.is_empty() { .None } else { .Some(node.cd_value.clone()) }
+    let is_related = related && node.content_id.is_some() && !rfc822_depth_exceeded
+    let description: Option<str> = match node.content_description {
+        .Some(d) if !d.is_empty() => .Some(feeds.mime_words.decode_words(d)),
+        _ => .None,
+    }
+
+    let method: Option<str> = .None
+    let content: Vec<u8> = if node.ct_value == "text/calendar" || node.ct_value == "application/ics" {
+        if node.ct_method is .Some(m) && !m.is_empty() {
+            method = .Some(std.text.ascii_upper_str(feeds.text.js_trim(m)))
+        }
+        let decoded = node_get_text_content(node)
+        let end = decoded.len()
+        while end > 0 && decoded.byte(end - 1) == '\n' {
+            end -= 1
+        }
+        let with_nl = "${decoded[0..end]}\n"
+        std.bytes.of_str(with_nl)
+    } else {
+        match node.content {
+            .Some(c) => c.clone(),
+            .None => [],
+        }
+    }
+
+    attachments.push(Attachment {
+        filename,
+        mime_type: node.ct_value.clone(),
+        disposition,
+        content_id: node.content_id.clone(),
+        description,
+        related: is_related,
+        rfc822_depth_exceeded,
+        method,
+        content,
+    })
+}
+
+fn build_email_from_root(
+    root: MimeNode,
+    move html: Option<str>,
+    move text: Option<str>,
+    move attachments: Vec<Attachment>,
+) -> ParsedEmail {
+    let from: Option<feeds.address.ParsedAddress> = .None
+    let sender: Option<feeds.address.ParsedAddress> = .None
+    let delivered_to: Option<str> = .None
+    let return_path: Option<str> = .None
+    let to: Vec<feeds.address.ParsedAddress> = []
+    let cc: Vec<feeds.address.ParsedAddress> = []
+    let bcc: Vec<feeds.address.ParsedAddress> = []
+    let reply_to: Vec<feeds.address.ParsedAddress> = []
+    let subject: Option<str> = .None
+    let message_id: Option<str> = .None
+    let in_reply_to: Option<str> = .None
+    let references: Option<str> = .None
+    let date: Option<str> = .None
+
+    for h in root.headers {
+        if h.key == "from" && from.is_none() && !h.value.is_empty() {
+            let addrs = feeds.address.parse_addresses(h.value)
+            if !addrs.is_empty() { from = .Some(addrs[0].clone()) }
+        } else if h.key == "sender" && sender.is_none() && !h.value.is_empty() {
+            let addrs = feeds.address.parse_addresses(h.value)
+            if !addrs.is_empty() { sender = .Some(addrs[0].clone()) }
+        } else if h.key == "delivered-to" && delivered_to.is_none() && !h.value.is_empty() {
+            let addrs = feeds.address.parse_addresses(h.value)
+            if !addrs.is_empty() && !addrs[0].address.is_empty() {
+                delivered_to = .Some(addrs[0].address.clone())
+            }
+        } else if h.key == "return-path" && return_path.is_none() && !h.value.is_empty() {
+            let addrs = feeds.address.parse_addresses(h.value)
+            if !addrs.is_empty() && !addrs[0].address.is_empty() {
+                return_path = .Some(addrs[0].address.clone())
+            }
+        } else if h.key == "to" && !h.value.is_empty() {
+            for a in feeds.address.parse_addresses(h.value) { to.push(a.clone()) }
+        } else if h.key == "cc" && !h.value.is_empty() {
+            for a in feeds.address.parse_addresses(h.value) { cc.push(a.clone()) }
+        } else if h.key == "bcc" && !h.value.is_empty() {
+            for a in feeds.address.parse_addresses(h.value) { bcc.push(a.clone()) }
+        } else if h.key == "reply-to" && !h.value.is_empty() {
+            for a in feeds.address.parse_addresses(h.value) { reply_to.push(a.clone()) }
+        } else if h.key == "subject" && subject.is_none() && !h.value.is_empty() {
+            subject = .Some(feeds.mime_words.decode_words(h.value))
+        } else if h.key == "message-id" && message_id.is_none() && !h.value.is_empty() {
+            message_id = .Some(feeds.mime_words.decode_words(h.value))
+        } else if h.key == "in-reply-to" && in_reply_to.is_none() && !h.value.is_empty() {
+            in_reply_to = .Some(feeds.mime_words.decode_words(h.value))
+        } else if h.key == "references" && references.is_none() && !h.value.is_empty() {
+            references = .Some(feeds.mime_words.decode_words(h.value))
+        } else if h.key == "date" && date.is_none() {
+            date = .Some(feeds.date.normalize_mail_date(h.value))
+        }
+    }
+
+    ParsedEmail {
+        headers: root.headers.clone(),
+        header_lines: root.raw_header_lines.clone(),
+        from,
+        sender,
+        reply_to,
+        delivered_to,
+        return_path,
+        to,
+        cc,
+        bcc,
+        subject,
+        message_id,
+        in_reply_to,
+        references,
+        date,
+        html,
+        text,
+        attachments,
+    }
+}
+
+priv fn render_text_item(item: TextEntryItem, want_html: bool, convert: bool) -> str {
+    match item {
+        .Text { value } => {
+            if !convert { return value.clone() }
+            if want_html {
+                feeds.mime_format.text_to_html(value)
+            } else {
+                feeds.mime_format.html_to_text(value)
+            }
+        }
+        .SubMessage { from, subject, date, to, cc, bcc } => {
+            if want_html {
+                feeds.mime_format.format_submessage_html_header(from, subject, date, to, cc, bcc)
+            } else {
+                feeds.mime_format.format_submessage_text_header(from, subject, date, to, cc, bcc)
+            }
+        }
+    }
+}
+
+fn render_bodies(bodies: CollectedBodies) -> (Option<str>, Option<str>) {
+    let html_parts: Vec<str> = []
+    let plain_parts: Vec<str> = []
+
+    for bucket in bodies.buckets {
+        if bodies.has_html {
+            if !bucket.html.is_empty() {
+                for item in bucket.html {
+                    html_parts.push(render_text_item(item, true, false))
+                }
+            } else {
+                for item in bucket.plain {
+                    html_parts.push(render_text_item(item, true, true))
+                }
+            }
+        }
+        if bodies.has_plain {
+            if !bucket.plain.is_empty() {
+                for item in bucket.plain {
+                    plain_parts.push(render_text_item(item, false, false))
+                }
+            } else {
+                for item in bucket.html {
+                    plain_parts.push(render_text_item(item, false, true))
+                }
+            }
+        }
+    }
+
+    let html: Option<str> = if bodies.has_html {
+        let joined = std.text.join(html_parts, "\n")
+        if joined.is_empty() { .None } else { .Some(joined) }
+    } else {
+        .None
+    }
+    let text: Option<str> = if bodies.has_plain {
+        let joined = std.text.join(plain_parts, "\n")
+        if joined.is_empty() { .None } else { .Some(joined) }
+    } else {
+        .None
+    }
+    (html, text)
+}
+
+fn parse_email_inner(
+    raw: [u8],
+    limits: ParseLimits,
+    mut counters: LimitCounters,
+    rfc822_depth: u64,
+) -> Result<(ParsedEmail, CollectedBodies), MimeError> {
+    let nodes: Vec<MimeNode> = []
+    let root_idx = match create_node(mut nodes, mut counters, limits, .None, .None) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let current_idx = root_idx
+    let boundaries = new_boundary_stack(raw.len())
+
+    let read_pos: u64 = 0
+    let n = raw.len()
+    while read_pos < n {
+        // Read next line + exact line break slice
+        let line_start = read_pos
+        let line_end = read_pos
+        let found_lf = false
+        while read_pos < n {
+            let c = raw[read_pos]
+            read_pos += 1
+            if c != 0x0du8 && c != 0x0au8 {
+                line_end = read_pos
+            }
+            if c == 0x0au8 {
+                found_lf = true
+                break
+            }
+        }
+        let brk = if found_lf {
+            ByteSpan { start: line_end, end: read_pos, synthetic_lf: false }
+        } else {
+            ByteSpan { start: 0, end: 0, synthetic_lf: true }
+        }
+        let is_final = read_pos >= n
+
+        // Process line (with at most 1 retry when headers end on a non-header line)
+        for _attempt in 0..2u64 {
+            let line = raw[line_start..line_end]
+            if boundary_match(boundaries, line) is .Some((matched_node, is_term)) {
+                if is_term {
+                    finalize_node(mut nodes, matched_node, raw, mut boundaries, true)
+                    current_idx = nodes[matched_node].parent ?? root_idx
+                } else {
+                    finalize_children(mut nodes, matched_node, raw, mut boundaries, true)
+                    let mp = nodes[matched_node].multipart.clone()
+                    match create_node(mut nodes, mut counters, limits, .Some(matched_node), mp) {
+                        .Ok(child) => current_idx = child,
+                        .Err(e) => return .Err(e),
+                    }
+                }
+                if is_final {
+                    finalize_node(mut nodes, root_idx, raw, mut boundaries, false)
+                }
+                break
+            }
+
+            let reprocess = false
+            match nodes[current_idx].state {
+                .Header => {
+                    if line_end == line_start {
+                        end_node_headers(mut nodes, current_idx, mut boundaries)
+                    } else {
+                        let line_len = line_end - line_start
+                        let cost = if line_len > HEADER_LINE_MIN_COST { line_len } else { HEADER_LINE_MIN_COST }
+                        counters.header_size += cost
+                        if counters.header_size > limits.max_headers_size {
+                            return .Err(MimeError {
+                                code: "EMAXHEADERSIZE",
+                                message: "Maximum header size of ${limits.max_headers_size} bytes exceeded",
+                            })
+                        }
+                        if !feeds.mime_words.is_wsp(line[0]) && !is_field_start(line) {
+                            end_node_headers(mut nodes, current_idx, mut boundaries)
+                            reprocess = true
+                        } else {
+                            let htext = feeds.charset.decode_utf8_or_windows1252(line, true)
+                            nodes[current_idx].header_lines.push(move htext)
+                        }
+                    }
+                }
+                .Body => {
+                    decoder_update(mut nodes[current_idx].decoder, raw, line_start, line_end, brk)
+                }
+                .Finished => ()
+            }
+
+            if reprocess {
+                continue
+            }
+            if is_final {
+                finalize_node(mut nodes, root_idx, raw, mut boundaries, false)
+            }
+            break
+        }
+    }
+
+    // Ensure root finalized even on empty input
+    if nodes[root_idx].state != .Finished {
+        finalize_node(mut nodes, root_idx, raw, mut boundaries, false)
+    }
+
+    let force_rfc822_att = has_report_parts(nodes)
+    let bodies = CollectedBodies {
+        buckets: [],
+        node_to_bucket: std.Map.new(),
+        has_plain: false,
+        has_html: false,
+        attachments: [],
+    }
+
+    // Iterative pre-order walk matching `collectNode`
+    let walk: Vec<(u64, Option<u64>, bool)> = [(root_idx, .None, false)]
+    while !walk.is_empty() {
+        let (idx, alt_in, rel_in) = try { walk.pop()? } catch { NotFound => break }
+        let alt = alt_in
+        let rel = rel_in
+
+        if nodes[idx].multipart.is_none() {
+            let inline_822 = is_inline_rfc822(nodes[idx], force_rfc822_att)
+            let depth_exceeded = inline_822 && rfc822_depth >= limits.max_rfc822_nesting_depth
+            if inline_822 && !depth_exceeded {
+                let sub_bytes: Vec<u8> = match nodes[idx].content {
+                    .Some(b) => b.clone(),
+                    .None => [],
+                }
+                let (sub_msg, sub_bodies) = match parse_email_inner(sub_bytes, limits, mut counters, rfc822_depth + 1) {
+                    .Ok(pair) => pair,
+                    .Err(e) => return .Err(e),
+                }
+                let from_count: u64 = match sub_msg.from {
+                    .Some(f) => 1 + match f.group { .Some(ms) => ms.len(), .None => 0 },
+                    .None => 0,
+                }
+                counters.forwarded_addresses += from_count
+                    + count_addresses(sub_msg.to)
+                    + count_addresses(sub_msg.cc)
+                    + count_addresses(sub_msg.bcc)
+                if counters.forwarded_addresses > limits.max_forwarded_addresses {
+                    return .Err(MimeError {
+                        code: "EMAXFORWARDEDADDRESSES",
+                        message: "Maximum forwarded address count of ${limits.max_forwarded_addresses} addresses exceeded",
+                    })
+                }
+                if sub_bodies.has_plain || !sub_bodies.has_html {
+                    add_text_entry(mut bodies, idx, false, .SubMessage {
+                        from: sub_msg.from.clone(),
+                        subject: sub_msg.subject.clone(),
+                        date: sub_msg.date.clone(),
+                        to: sub_msg.to.clone(),
+                        cc: sub_msg.cc.clone(),
+                        bcc: sub_msg.bcc.clone(),
+                    })
+                }
+                if sub_bodies.has_html {
+                    add_text_entry(mut bodies, idx, true, .SubMessage {
+                        from: sub_msg.from.clone(),
+                        subject: sub_msg.subject.clone(),
+                        date: sub_msg.date.clone(),
+                        to: sub_msg.to.clone(),
+                        cc: sub_msg.cc.clone(),
+                        bcc: sub_msg.bcc.clone(),
+                    })
+                }
+                for sb in move sub_bodies.buckets {
+                    if !sb.plain.is_empty() { bodies.has_plain = true }
+                    if !sb.html.is_empty() { bodies.has_html = true }
+                    bodies.buckets.push(move sb)
+                }
+                for att in move sub_bodies.attachments {
+                    bodies.attachments.push(move att)
+                }
+            } else if is_inline_text_node(nodes[idx]) {
+                let is_html = nodes[idx].ct_value == "text/html"
+                let selector = alt ?? idx
+                let txt = node_get_text_content(nodes[idx])
+                add_text_entry(mut bodies, selector, is_html, .Text { value: txt })
+            } else if nodes[idx].content.is_some() {
+                collect_attachment(nodes[idx], rel, depth_exceeded, mut bodies.attachments)
+            }
+        } else if nodes[idx].multipart is .Some(mp) {
+            if mp == "alternative" {
+                alt = .Some(idx)
+            } else if mp == "related" {
+                rel = true
+            }
+        }
+
+        // Push children in reverse so pop visits in document order
+        let clen = nodes[idx].children.len()
+        let k = clen
+        while k > 0 {
+            k -= 1
+            walk.push((nodes[idx].children[k], alt, rel))
+        }
+    }
+
+    if rfc822_depth == 0 {
+        let (html, text) = render_bodies(bodies)
+        let atts = std.mem.replace(mut bodies.attachments, [])
+        let email = build_email_from_root(nodes[root_idx], move html, move text, move atts)
+        return .Ok((email, bodies))
+    }
+
+    let email = build_email_from_root(nodes[root_idx], .None, .None, [])
+    .Ok((email, bodies))
+}
+
+/// Parses a raw RFC 5322 / MIME email message with default limits.
+pub fn parse_email(raw: [u8]) -> Result<ParsedEmail, MimeError> {
+    parse_email_with_limits(raw, ParseLimits {})
+}
+
+/// Parses a raw RFC 5322 / MIME email message with custom bounds.
+pub fn parse_email_with_limits(raw: [u8], limits: ParseLimits) -> Result<ParsedEmail, MimeError> {
+    let counters = LimitCounters { header_size: 0, part_count: 0, forwarded_addresses: 0 }
+    match parse_email_inner(raw, limits, mut counters, 0) {
+        .Ok((email, _)) => .Ok(email),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Normalizes a Content-ID or `cid:` reference by stripping optional `cid:` prefix and `<...>` brackets.
+pub fn normalize_cid(raw: str) -> str {
+    let trimmed = feeds.text.js_trim(raw)
+    let stripped = if trimmed.len() >= 4 && std.text.eq_ignore_ascii_case(trimmed[0..4].clone(), "cid:") {
+        feeds.text.js_trim(trimmed[4..trimmed.len()].clone())
+    } else {
+        trimmed
+    }
+    if stripped.len() >= 2 && stripped.byte(0) == '<' && stripped.byte(stripped.len() - 1) == '>' {
+        return feeds.text.js_trim(stripped[1..stripped.len() - 1].clone())
+    }
+    stripped
+}
+
+/// Finds the attachment index matching `cid` (either `<id>` or `cid:id`), preferring `related == true`.
+pub fn find_attachment_by_cid(attachments: [Attachment], cid: str) -> Option<u64> {
+    let want = normalize_cid(cid)
+    if want.is_empty() {
+        return .None
+    }
+    let fallback: Option<u64> = .None
+    for i in 0..attachments.len() {
+        if attachments[i].content_id is .Some(acid) {
+            if normalize_cid(acid) == want {
+                if attachments[i].related {
+                    return .Some(i)
+                }
+                if fallback.is_none() {
+                    fallback = .Some(i)
+                }
+            }
+        }
+    }
+    fallback
+}
+
+/// Returns the indices of all inline (`multipart/related`) attachments carrying a `Content-ID`.
+pub fn inline_picture_indices(attachments: [Attachment]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..attachments.len() {
+        if attachments[i].related && attachments[i].content_id.is_some() {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Rewrites `src="cid:..."` and `src='cid:...'` references in `html` to inline `data:` URIs
+/// using matching attachments, capping output length at `max_output_bytes`.
+pub fn resolve_cid_images(html: str, attachments: [Attachment], max_output_bytes: u64) -> str {
+    if attachments.is_empty() || html.is_empty() {
+        return html.clone()
+    }
+    let cid_map: std.SecureMap<str, u64> = std.SecureMap.with_key(feeds.mime_words.make_sip_key(attachments.len() ^ 0x434944))
+    for i in 0..attachments.len() {
+        if attachments[i].content_id is .Some(acid) {
+            let norm = normalize_cid(acid)
+            if !norm.is_empty() && (attachments[i].related || !cid_map.contains_str(norm)) {
+                cid_map.insert(move norm, i)
+            }
+        }
+    }
+    if cid_map.is_empty() {
+        return html.clone()
+    }
+
+    let bytes: [u8] = html
+    let n = bytes.len()
+    let out = std.text.Builder.with_capacity(n)
+    let pos: u64 = 0
+    while pos < n {
+        // Find next "cid:" (case-insensitive)
+        let found = n
+        let scan = pos
+        while scan + 4 <= n {
+            let c = bytes[scan]
+            if (c == 'c' || c == 'C')
+                && (bytes[scan + 1] == 'i' || bytes[scan + 1] == 'I')
+                && (bytes[scan + 2] == 'd' || bytes[scan + 2] == 'D')
+                && bytes[scan + 3] == ':'
+            {
+                found = scan
+                break
+            }
+            scan += 1
+        }
+        if found >= n {
+            out.push_str(html[pos..n])
+            break
+        }
+        // Only rewrite when immediately preceded by `"` or `'`
+        let quote: u8 = if found > 0 && (bytes[found - 1] == '"' || bytes[found - 1] == '\'') {
+            bytes[found - 1]
+        } else {
+            0u8
+        }
+        if quote == 0u8 {
+            out.push_str(html[pos..found + 4])
+            pos = found + 4
+            continue
+        }
+        let close_q = std.bytes.find_byte(bytes, found + 4, n, quote)
+        if close_q >= n {
+            out.push_str(html[pos..n])
+            break
+        }
+        let cid_key = normalize_cid(html[found + 4..close_q].clone())
+        let .Some(att_idx) = cid_map.get_cloned_str(cid_key) else {
+            out.push_str(html[pos..close_q])
+            pos = close_q
+            continue
+        }
+        let b64 = std.enc.base64_str(attachments[att_idx].content, .Standard)
+        let mime = attachments[att_idx].mime_type
+        let data_uri = "data:${mime};base64,${b64}"
+        if out.len() + (found - pos) + data_uri.len() + (n - close_q) > max_output_bytes {
+            out.push_str(html[pos..close_q])
+            pos = close_q
+            continue
+        }
+        out.push_str(html[pos..found])
+        out.push_str(data_uri)
+        pos = close_q
+    }
+    out.finish()
+}
+
+test "MIME parsing: multipart, base64, QP, folded headers, charsets, CID images" {
+    let raw = std.text.join([
+        "From: \"Stratechery\" <email@stratechery.example>",
+        "To: read@tobygodat.com",
+        "Subject: =?UTF-8?Q?Caf=C3=A9_and?=",
+        " =?UTF-8?B?IHRoZSBFZGdl?=",
+        "Date: Thu, 26 Nov 2026 12:00:00 +0000",
+        "Message-ID: <issue-42@stratechery.example>",
+        "Content-Type: multipart/alternative; boundary=\"outer\"",
+        "",
+        "--outer",
+        "Content-Type: text/plain; charset=iso-8859-1",
+        "Content-Transfer-Encoding: quoted-printable",
+        "",
+        "Caf=E9 plain=",
+        " text.",
+        "--outer",
+        "Content-Type: multipart/related; boundary=\"inner\"",
+        "",
+        "--inner",
+        "Content-Type: text/html; charset=utf-8",
+        "Content-Transfer-Encoding: base64",
+        "",
+        "PGh0bWw+PGJvZHk+PGltZyBzcmM9ImNpZDpwaWMxQGV4YW1wbGUiPjwvYm9keT48L2h0bWw+",
+        "--inner",
+        "Content-Type: image/png; name=\"hero.png\"",
+        "Content-Transfer-Encoding: base64",
+        "Content-ID: <pic1@example>",
+        "Content-Disposition: inline",
+        "",
+        "iVBORw0KGgo=",
+        "--inner--",
+        "--outer--",
+        "",
+    ], "\r\n")
+
+    let .Ok(email) = parse_email(raw) else {
+        assert false
+        return
+    }
+    assert email.subject == .Some("Café and the Edge")
+    assert email.message_id == .Some("<issue-42@stratechery.example>")
+    assert email.date == .Some("2026-11-26T12:00:00.000Z")
+    assert email.from is .Some(f) && f.name == "Stratechery" && f.address == "email@stratechery.example"
+    assert email.text == .Some("Café plain text.")
+    assert email.html == .Some("<html><body><img src=\"cid:pic1@example\"></body></html>")
+    assert email.attachments.len() == 1
+    assert email.attachments[0].related
+    assert email.attachments[0].content_id == .Some("<pic1@example>")
+    assert email.attachments[0].filename == .Some("hero.png")
+    assert find_attachment_by_cid(email.attachments, "cid:pic1@example") == .Some(0)
+
+    let inlined = resolve_cid_images(email.html ?? "", email.attachments, 1024 * 1024)
+    assert inlined == "<html><body><img src=\"data:image/png;base64,iVBORw0KGgo=\"></body></html>"
+}
