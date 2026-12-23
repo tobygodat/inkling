@@ -4,8 +4,9 @@ final class FoundationJourney: XCTestCase {
     @MainActor func testFoundation() {
         continueAfterFailure = false
         let app = XCUIApplication()
+        let fixtures = ProcessInfo.processInfo.environment["INKLING_FIXTURES"] ?? ""
         app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": "light",
-                                 "INKLING_SNAPSHOTS": "YES", "INKLING_DEMO": "bundled",
+                                 "INKLING_SNAPSHOTS": "YES", "INKLING_DEMO": "bundled", "INKLING_FIXTURES": fixtures,
                                  "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString]
         app.launch()
         let walking = app.buttons["item-Walking"]
@@ -13,7 +14,7 @@ final class FoundationJourney: XCTestCase {
         capture("inbox")
         let dock = app.otherElements["tab-bar"]
         XCTAssertEqual(dock.buttons.count, 5)
-        for id in ["tab-inbox", "tab-library", "ask", "tab-writing", "tab-appearance"] {
+        for id in ["tab-inbox", "tab-library", "ask", "tab-writing", "tab-pin-appearance"] {
             let frame = app.buttons[id].frame
             XCTAssertGreaterThanOrEqual(min(frame.width, frame.height), 44)
         }

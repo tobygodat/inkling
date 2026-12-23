@@ -53,33 +53,47 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
     if compact {
         let s = value(db, "size")
         let offset = if native.phone() { native.Apple.dimensions(node(db, "rows"), native.Apple.sel(c"contentOffset")).h } else { 0.0 }
-        let origin = value(db, "start") + 10.0 + value(db, "origin$row") - offset
+        let origin = value(db, "start") + 10.0 + value(db,"origin") - offset
         let f = if still { 1.0 } else { t * t * (3.0 - 2.0 * t) }
         let inset = std.f64.max(16.0, (w - 610.0) / 2.0)
         place(title_view, 20.0 + (inset - 20.0) * f, value(db, "top") + origin + (48.0 - origin) * f, w - 2.0 * inset, s * (1.5 + f * (if s > 25.0 { 1.8 } else { 1.1 })))
-        native.set(title_view, c"setFont:", measured_font("SourceSerif4-Semibold", s * (1.0 + f * (if s > 25.0 { 0.2 } else { 0.65 }))))
+        let step = (f*32.0).to_u64()
+        if value(db,"fontStep") != step.to_f64()+1.0 {
+            native.set(title_view,c"setFont:",node(db,"flightFont$step"))
+            save(db,"fontStep",step.to_f64()+1.0)
+        }
         let line = node(db, "line")
         let mark = 34.0f64
         let progress = value(db, "read")
-        if native.phone() {
+        if native.phone() && value(db,"lastPercent") != (progress*100.0).to_u64().to_f64()+1.0 {
+            save(db,"lastPercent",(progress*100.0).to_u64().to_f64()+1.0)
             let percent = (progress * 100.0).to_u64()
             let _ = native.msg_two(node(db, "place"), native.Apple.sel(c"setTitle:forState:"), native.string("$percent%"), native.nil())
             native.identify(node(db, "place"), "place", "$percent%")
         }
-        let slot = if native.phone() && tab == 2 { 3.0 } else { tab.to_f64() }
-        let center = 12.0 + (slot + 0.5) * (w - 24.0) / (if native.phone() { 5.0 } else { 4.0 })
-        let blend = if still { t } else { f }
-        let reading = if tab == 2 || !enabled("inkling.readerProgress") { 0.0 } else { std.f64.max(6.0, w * progress) }
+        let slot = if value(db,"pin") > 0.0 { value(db,"pin").to_u64() } else { tab }
+        let (x,cell) = dock_cell(w,if native.phone() { value(db,"slotCount").to_u64() } else { 4 },slot)
+        let center = if native.phone() { x+cell/2.0 } else { (tab.to_f64()+0.5)*w/4.0 }
+        let blend = if tab != 2 && value(db,"progressEnabled") == 0.0 { 0.0 } else { t }
+        let reading = if tab == 2 { 0.0 } else { std.f64.max(6.0,w*progress) }
         let p = if value(db, "paperDark") == 1.0 { native.DARK } else { native.LIGHT }
         let asking = value(db, "asking") == 1.0
         hidden(node(db, "tab-bar"), asking || value(db, "folded") == 1.0)
         hidden(line, asking)
-        native.fill(line, if asking { p.muted } else if t > 0.5 { native.progress(p) } else { native.navigation(p) }, 1.0)
-        place(line, if asking { 0.0 } else { (center - mark / 2.0) * (1.0 - blend) }, if value(db, "folded") == 1.0 { bounds(root).h - 32.0 } else { value(db, "foot") }, if asking { w } else { mark * (1.0 - blend) + reading * blend }, 2.0)
+        let ink = if asking { p.muted } else if blend > 0.5 { native.progress(p) } else { native.navigation(p) }
+        if value(db,"lineInk") != ink.to_f64() {
+            native.fill(line,ink,1.0)
+            save(db,"lineInk",ink.to_f64())
+        }
+        place(line, if asking { 0.0 } else { (center - mark / 2.0) * (1.0 - blend) + (if tab == 2 { center*blend } else { 0.0 }) }, if value(db, "folded") == 1.0 { bounds(root).h - 32.0 } else { value(db, "foot") }, if asking { w } else { mark * (1.0 - blend) + reading * blend }, 2.0)
     }
     alpha(title_view, if still || !compact { t } else if t > 0.0 { 1.0 } else { 0.0 })
-    hidden(node(db, "name$row"), compact && !still && t > 0.0)
-    native.identify(node(db, "ask"), "ask", if t > 0.66 { "Ask about ${Library.name(db, tab, row)}" } else { "Ask" })
+    hidden(node(db,"selectedName"), compact && !still && t > 0.0)
+    let context = if t > 0.66 { node(db,"loaded") } else { node(db,"list") }
+    if context != node(db,"askContext") {
+        native.put(db,"askContext",context)
+        native.identify(node(db,"ask"),"ask",if t > 0.66 { "Ask about ${Library.name(db,tab,row)}" } else { "Ask" })
+    }
 }
 pub fn stop(db: native.Obj) needs { native.Apple } {
     let _ = native.get(node(db, "clock"), c"invalidate")
@@ -87,7 +101,15 @@ pub fn stop(db: native.Obj) needs { native.Apple } {
 }
 pub fn go(root: native.Obj, target: f64) needs { Library, native.Apple } {
     let db = store(root)
+    if target == 0.0 && native.phone() {
+        let _ = try Library.remember(db)
+        if value(db,"dirty") != 0.0 {
+            index_rows(db,value(db,"tab").to_u64())
+            render_rows(root,true)
+        }
+    }
     save(db, "target", target)
+    if native.phone() { nav_items(db,target == 1.0) }
     if !native.phone() { save(db, "page", target); refresh(root, false); return }
     if node(db, "clock") != native.nil() { return }
     let link = native.msg_two(native.Apple.cls(c"CADisplayLink"), native.Apple.sel(c"displayLinkWithTarget:selector:"), root, native.Apple.sel(c"tick:"))

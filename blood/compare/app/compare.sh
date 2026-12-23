@@ -6,20 +6,23 @@ dir=$INKLING_DATA_DIR
 "$HOME/.blood/bin/blood" build travelproof --emit cdylib -o "$dir/libtravel.dylib"
 cat ../apple/Inkling/Views/PageStage.swift > "$dir/stage"
 {
+sed '/^\/\/\/ Decide the axis/,$d' ../apple/Inkling/Model/TabScrub.swift
+sed '/^#if os(iOS)/,$d' ../apple/Inkling/Model/ScrollIntent.swift
 cat <<'SWIFT'
-import Foundation
+@_silgen_name("ink_center") func center(_ width: Double, _ slots: UInt64, _ index: UInt64) -> Double
+@_silgen_name("ink_fold") func fold(_ distance: inout Double, _ delta: Double, _ hidden: UInt8) -> UInt8
 @_silgen_name("ink_drag") func drag(_ start: Double, _ dx: Double, _ w: Double) -> Double
 @_silgen_name("ink_release") func release(_ page: Double, _ speed: Double, _ w: Double, _ ended: UInt8) -> Double
 var mismatches = 0
 var seed: UInt64 = 20261222
-func random() -> Double {
+func sampleUnit() -> Double {
     seed = seed &* 6364136223846793005 &+ 1
     return Double(seed >> 11) / 9007199254740992
 }
 for i in 0..<10000 {
     let w = [320.0, 375, 390, 402, 430][i % 5]
-    let grabbed = random(), dx = (random() - 0.5) * 2 * w
-    let speed = (random() - 0.5) * 4000
+    let grabbed = sampleUnit(), dx = (sampleUnit() - 0.5) * 2 * w
+    let speed = (sampleUnit() - 0.5) * 4000
     let ended = i % 3 != 0
 SWIFT
 sed -n '/let width = view.bounds.width \* 0.92/p; /travel.place(at: grabbed -/p; /let gone = (1 - travel/p; /let back = pan.state/p' "$dir/stage" |
@@ -28,7 +31,21 @@ cat <<'SWIFT'
     if drag(grabbed, dx, w) != page || release(page, speed, w, ended ? 1 : 0) != (back ? 0.0 : 1.0) { mismatches += 1 }
 }
 print("10000 drag/release comparisons, \(mismatches) mismatches")
-exit(mismatches == 0 ? 0 : 1)
+var centers = 0, folds = 0, distance = 0.0, folded = false
+var intent = ScrollIntent()
+for i in 0..<10000 {
+    let width = 320 + sampleUnit() * 500
+    let count = 3 + i % 4, index = (i / 4) % count
+    let row = TabRow(width: min(width, 480) - 24, count: count)
+    let actual = center(width, UInt64(count+1), UInt64(index < 3 ? index : index+1))
+    if abs(actual - (row.middle(index) + (width-row.width)/2)) > 1e-9 { centers += 1 }
+    let delta = (sampleUnit()-0.5)*80
+    let hidden = fold(&distance, delta, folded ? 1 : 0) != 0
+    folded = intent.hidden(after: delta, currently: folded)
+    if hidden != folded { folds += 1 }
+}
+print("10000 dock centers, \(centers) mismatches. 10000 scroll steps, \(folds) mismatches")
+exit(mismatches + centers + folds == 0 ? 0 : 1)
 SWIFT
 } > "$dir/main.swift"
 swiftc "$dir/main.swift" "$dir/libtravel.dylib" -Xlinker -rpath -Xlinker "$dir" -o "$dir/check"

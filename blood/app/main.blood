@@ -9,16 +9,27 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
     provide { Services, native.Apple, Events } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
-        if cmd == native.Apple.sel(c"scrollViewDidScroll:") {
+        if cmd == native.Apple.sel(c"remember:") || cmd == native.Apple.sel(c"scrollViewDidEndDecelerating:") {
+            let _ = try Library.remember(store(root))
+        } else if cmd == native.Apple.sel(c"searchChanged:") {
+            save(store(root),"dirty",1.0)
+            refresh(root,false)
+        } else if cmd == native.Apple.sel(c"scrolled:") || (cmd == native.Apple.sel(c"scrollViewDidScroll:") && sender == node(store(root),"rows")) {
+            if value(store(root),"layout") == 0.0 { render_rows(root,false) }
+        } else if cmd == native.Apple.sel(c"scrollViewDidScroll:") {
             let db = store(root)
-            if value(db, "layout") == 0.0 {
+            if value(db, "layout") == 0.0 && value(db,"page") == 1.0 {
                 let y = native.Apple.dimensions(sender, native.Apple.sel(c"contentOffset")).h
                 let length = native.Apple.dimensions(sender, native.Apple.sel(c"contentSize")).h - bounds(sender).h
                 let prev = value(db, "scrollY")
-                if y > prev + 1.0 && y > 40.0 { save(db, "folded", 1.0) }
-                if y < prev - 1.0 || y <= 0.0 { save(db, "folded", 0.0) }
+                let distance = value(db,"distance")
+                let folded = scroll_intent(mut distance,y-prev,value(db,"folded") == 1.0)
+                save(db,"distance",distance)
+                save(db,"folded",if folded { 1.0 } else { 0.0 })
                 save(db, "scrollY", y)
                 save(db, "read", clamp(y / std.f64.max(length, 1.0)))
+                save(db,"movedReader",1.0)
+                save(entry(db,value(db,"tab").to_u64(),value(db,"selection").to_u64()),"fraction",value(db,"read"))
                 travel(root)
             }
         }
@@ -48,6 +59,8 @@ pub fn result(move pair: native.Obj) {
 pub fn dispatch(root: native.Obj, tag: u64) needs { Library, Settings, native.Apple, Events } {
     if native.Apple.main_thread() == 0 { return }
     let db = store(root)
+    if tag == 41 || tag == 44 || tag == 45 || tag == 49 || (tag >= 50 && tag < 55) || (tag >= 1 && tag <= 3) { save(db,"dirty",1.0) }
+    if tag == 49 { save(db,"short",1.0-value(db,"short")) }
     if tag >= 50 && tag < 55 { save(db, "filter", (tag - 50).to_f64()) }
     if tag == 41 { save(db, "searching", 1.0 - value(db, "searching")) }
     if tag == 42 { save(db, "options", 1.0) }
@@ -55,21 +68,33 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { Library, Settings, native.Ap
     if tag == 44 { save(db, "unread", 1.0 - value(db, "unread")) }
     if tag == 45 { save(db, "source", 1.0 - value(db, "source")) }
     if tag == 20 { save(db, "folded", 0.0); go(root, 0.0); return }
-    if tag >= 10 && tag <= 12 {
-        save(db, "selection", (tag - 10).to_f64())
+    if tag >= 1000 || (tag >= 10 && tag <= 12) {
+        let index = if tag >= 1000 { tag-1000 } else { tag-10 }
+        if entry(db,value(db,"tab").to_u64(),index) == native.nil() { return }
+        save(db,"selection",index.to_f64())
         refresh(root, false)
         go(root, 1.0)
         return
     }
     if tag >= 1 && tag <= 3 {
+        let _ = try Library.remember(db)
         stop(db)
         if native.phone() && enabled("inkling.tabHaptics") {
             let _ = native.get(native.make(c"UISelectionFeedbackGenerator"), c"selectionChanged")
         }
         save(db, "tab", (tag - 1).to_f64())
+        Settings.load(db,directory(db))
         save(db, "page", 0.0)
         save(db, "selection", 0.0)
-        for i in 0u64..3 { hidden(node(db, "name$i"), false) }
+        save(db,"target",0.0)
+        save(db,"pin",0.0)
+        save(db,"folded",0.0)
+    }
+    if tag >= 64 && tag <= 66 {
+        stop(db)
+        save(db,"pin",(tag-60).to_f64())
+        save(db,"page",0.0)
+        save(db,"target",0.0)
     }
     if tag == 21 {
         save(db, "paperTone", if value(db, "paperDark") == 1.0 { 1.0 } else { 2.0 })
@@ -103,7 +128,7 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
     if cls == native.nil() {
         cls = native.subclass(if native.phone() { c"UIView" } else { c"NSView" }, c"InkShell")
         if cls != native.nil() {
-            for selector in [c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:"] {
+            for selector in [c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:"] {
                 if !native.method(cls, selector, Events.event(), c"v@:@") { return native.nil() }
             }
             if native.phone() && !native.method(cls, c"gestureRecognizerShouldBegin:", Events.begin(), c"B@:@") { return native.nil() }
@@ -133,10 +158,12 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
     }
     refresh(root, true)
     if native.phone() {
+        native.observe(root,c"remember:","UIApplicationWillResignActiveNotification",native.nil())
         native.observe(root, c"changed:", "UIKeyboardDidChangeFrameNotification", native.nil())
         let gesture = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIPanGestureRecognizer"), c"alloc"), native.Apple.sel(c"initWithTarget:action:"), root, native.Apple.sel(c"pan:")))
         native.set(gesture, c"setDelegate:", root)
-        native.set(node(db, "detail"), c"addGestureRecognizer:", gesture)
+        native.set(root,c"addGestureRecognizer:",gesture)
+        native.set(native.get(node(db,"reader"),c"panGestureRecognizer"),c"requireGestureRecognizerToFail:",gesture)
         native.observe(root, c"changed:", "UIContentSizeCategoryDidChangeNotification", native.nil())
     }
     root
@@ -157,6 +184,8 @@ pub fn main() -> u8 {
 pub fn begin(move root: native.Obj, move cmd: native.Obj, move gesture: native.Obj) -> bool {
     provide { Services, native.Apple, Events } {
         let speed = native.Apple.point(gesture, native.Apple.sel(c"velocityInView:"), root)
-        speed.w > std.f64.abs(speed.h)
+        let db = store(root)
+        let t = value(db,"page")
+        t > 0.0 && value(db,"asking") == 0.0 && std.f64.abs(speed.w) > std.f64.abs(speed.h) && (t < 1.0 || speed.w > 0.0)
     }
 }

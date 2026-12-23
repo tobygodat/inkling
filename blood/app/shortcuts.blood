@@ -1,0 +1,72 @@
+namespace app
+
+pub fn shortcut(key: str) -> (str,str,str) {
+    match key {
+        "appearance" => ("Appearance","Display","textformat.size"),
+        "highlights" => ("Highlights","Marks","bookmark"),
+        "archive" => ("Archive","Archive","archivebox"),
+        "activity" => ("Reading activity","Activity","chart.bar"),
+        "provider" => ("AI Provider","AI","sparkles"),
+        "account" => ("Account & Feeds","Account","person.text.rectangle"),
+        "sources" => ("Sources","Sources","square.stack.3d.up"),
+        _ => ("","",""),
+    }
+}
+pub fn pins(saved: bool, raw: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if !saved { out.push("appearance") }
+    for key in raw {
+        let (title,_,_) = shortcut(key)
+        if !title.is_empty() && !out.contains(key) { out.push(key.clone()) }
+        if out.len() == 3 { break }
+    }
+    out
+}
+test "explicit unpin survives migration and legacy pins keep order" {
+    assert pins(true,[]).is_empty()
+    assert pins(false,["archive","archive","bad","sources","provider"]) == ["appearance","archive","sources"]
+}
+pub fn load_pins(db: native.Obj) needs { native.Apple } {
+    let defaults = native.preferences()
+    let raw = native.send(defaults,c"stringArrayForKey:",native.string("inkling.tabShortcuts"))
+    let saved = raw != native.nil()
+    if !saved { raw = native.send(defaults,c"stringArrayForKey:",native.string("inkling.pinnedTabs")) }
+    let keys: Vec<str> = []
+    for i in 0u64..native.get(raw,c"count").bits() { keys.push(native.text(native.send(raw,c"objectAtIndex:",native.num(i)))) }
+    let i = 4u64
+    for key in pins(saved,keys) {
+        native.put(db,"pin$i",native.string(key))
+        i += 1
+    }
+    save(db,"slotCount",i.to_f64())
+}
+pub fn shortcut_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs { native.Apple } {
+    let db = store(root)
+    if mount {
+        let panel = box(db,root,"shortcut")
+        let _ = label(db,panel,"shortcutTitle","")
+        let _ = button(root,panel,"smaller","Smaller",23)
+        let _ = button(root,panel,"larger","Larger",22)
+        let _ = button(root,panel,"paperMode","Light / Dark",21)
+    }
+    let pin = value(db,"pin").to_u64()
+    let panel = node(db,"shortcut")
+    hidden(panel,pin == 0)
+    if pin == 0 { return }
+    let key = native.text(node(db,"pin$pin"))
+    let (title,_,_) = shortcut(key)
+    native.set(node(db,"navItem"),c"setTitle:",native.string(title))
+    native.set(node(db,"navItem"),c"setRightBarButtonItems:",native.nil())
+    place(panel,0.0,l.top,l.width,l.foot-l.top)
+    native.fill(panel,p.ground,0.0)
+    let heading = node(db,"shortcutTitle")
+    text(heading,native.string(if key == "appearance" { "Text size · ${21+value(db,"zoom").to_i64()} pt" } else { title }))
+    style(heading,"Inter-Medium",17.0,p.ink)
+    place(heading,18.0,24.0,l.width-36.0,44.0)
+    for i in 0u64..3 {
+        let v = node(db,["smaller","larger","paperMode"][i])
+        hidden(v,key != "appearance")
+        place(v,18.0,80.0+56.0*i.to_f64(),l.width-36.0,48.0)
+        tint(v,p,true)
+    }
+}
