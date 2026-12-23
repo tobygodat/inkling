@@ -55,7 +55,7 @@ pub(crate) struct RecordedReq {
     pub(crate) body_b64: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 struct DocOpJson {
     op: String,
     d: usize,
@@ -405,7 +405,7 @@ fn rust_run_one_sync(
         .map(|(id, (text, saved_at))| Local { id: id.clone(), text: text.clone(), saved_at: *saved_at })
         .collect();
     let mut n = 0usize;
-    let out_res = documents::sync(api, &dev.state, &locals, |taken| loop {
+    let out_res = documents::sync(api, &dev.state, &locals, |_| false, |taken| loop {
         n += 1;
         let id = format!("copy{n}");
         if !taken.contains(&id) {
@@ -457,6 +457,7 @@ fn run_rust_doc_seq(num_devices: usize, ops: &[DocOpJson]) -> (DocSeqOut, BTreeS
     // Independent data-loss oracle: tracks every text typed by any writer that was NOT
     // explicitly overwritten or deleted by a writer on a device holding that text.
     let mut kept: BTreeSet<String> = BTreeSet::new();
+    let mut copy = Default::default();
 
     for op in ops {
         if op.d >= devs.len() {
@@ -504,6 +505,12 @@ fn run_rust_doc_seq(num_devices: usize, ops: &[DocOpJson]) -> (DocSeqOut, BTreeS
             }
             "crash_state" => {
                 devs[op.d].state.documents.clear();
+            }
+            "copy" => copy = fake.with(|s| s.documents.clone()),
+            "restore" => {
+                fake.with(|s| s.documents = copy.clone());
+                // A text no device had yet can't come back from anywhere.
+                kept.retain(|text| devs.iter().any(|d| d.files.values().any(|(t, _)| t == text)));
             }
             "sync" => {
                 // If an out-of-order interleave write fires on an existing server doc, it models
@@ -611,6 +618,10 @@ fn check_data_loss_invariant(label: &str, out: &DocSeqOut, kept: &BTreeSet<Strin
     }
     Ok(())
 }
+
+/// `--server-loss`: an old copy put back can lose text in both, so
+/// only the comparison counts then.
+static SERVER_LOSS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn generate_doc_seq(seed: u64) -> (usize, Vec<DocOpJson>) {
     let mut rng = Rng(seed ^ 0xA5A5_5A5A_1234_9876);
@@ -764,6 +775,13 @@ fn generate_doc_seq(seed: u64) -> (usize, Vec<DocOpJson>) {
         };
         ops.push(op);
     }
+    // The server is put back as it was at "copy", or emptied when that comes later.
+    if SERVER_LOSS.load(std::sync::atomic::Ordering::Relaxed) {
+        for name in ["copy", "restore"] {
+            let at = rng.range(ops.len() + 1);
+            ops.insert(at, DocOpJson { op: name.into(), ..Default::default() });
+        }
+    }
     (num_devices, ops)
 }
 
@@ -895,7 +913,7 @@ fn rust_disk_sync_docs(api: &Api, data_dir: &Path, state: &mut DocState) {
         })
         .collect();
     let mut n = 0usize;
-    if let Ok(outcome) = documents::sync(api, state, &locals, |taken| loop {
+    if let Ok(outcome) = documents::sync(api, state, &locals, |id| folder.path(id).exists(), |taken| loop {
         n += 1;
         let id = format!("copy{n}");
         if !taken.contains(&id) && !folder.path(&id).exists() {
@@ -1249,6 +1267,7 @@ fn main() {
             "--doc-seqs" => doc_seqs = args.next().unwrap().parse().unwrap(),
             "--lib-seqs" => lib_seqs = args.next().unwrap().parse().unwrap(),
             "--disk-seqs" => disk_seqs = args.next().unwrap().parse().unwrap(),
+            "--server-loss" => SERVER_LOSS.store(true, std::sync::atomic::Ordering::Relaxed),
             "--only" => only = args.next().unwrap(),
             "--dump-seed" => dump_seed = Some(args.next().unwrap().parse().unwrap()),
             "--dump-lib-seed" => dump_lib_seed = Some(args.next().unwrap().parse().unwrap()),
@@ -1599,8 +1618,7 @@ fn main() {
     }
 
     if doc_mismatches > 0
-        || doc_loss_rust > 0
-        || doc_loss_blood > 0
+        || (!SERVER_LOSS.load(std::sync::atomic::Ordering::Relaxed) && (doc_loss_rust > 0 || doc_loss_blood > 0))
         || lib_stats.mismatches > 0
         || disk_mismatches > 0
         || cross_mismatches > 0
