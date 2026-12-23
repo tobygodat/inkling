@@ -15,7 +15,7 @@ pub fn swap_choices(root: native.Obj,key: str) needs { native.Apple } {
     choices(root,"Pin to Tab Bar","",titles,660)
 }
 pub fn Form.toggle(f: Form,title: str,id: str,tag: u64,on: bool,y: f64) needs { native.Apple } {
-    let _ = f.words(title,y,52.0,false)
+    let _ = f.words(title,y,48.0,false)
     let v = native.make(c"UISwitch")
     native.set(v,c"setOn:",native.num(if on { 1 } else { 0 }))
     native.set(v,c"setOnTintColor:",native.color(f.p.ink))
@@ -30,39 +30,42 @@ pub fn tabs_form(f: Form) -> f64 needs { native.Apple } {
     native.set(native.get(top(f.root),c"navigationItem"),c"setHidesBackButton:",native.num(1))
     let preview = box(f.db,f.doc,"profile.preview")
     native.identify(preview,"tab-bar-preview","Tab preview")
-    place(preview,12.0,10.0,f.w-24.0,56.0)
-    let n = value(f.db,"slotCount").to_u64()
-    for i in 0u64..n {
-        let (title,_,icon) = shortcut(native.text(node(f.db,"pin$i")))
-        let name = if i < 4 { ["Inbox","Library","Writing","Ask"][i].clone() } else { title }
-        let v = f.action("","preview-$i",670+i,0.0)
-        native.add(preview,v)
-        let (x,w) = dock_cell(f.w,n,i)
-        place(v,x-12.0,0.0,w,54.0)
-        let symbol = if i < 4 { ["tray","books.vertical","doc.text","text.bubble"][i].clone() } else { icon }
-        let _ = native.msg_two(v,native.Apple.sel(c"setImage:forState:"),native.send(native.Apple.cls(c"UIImage"),c"systemImageNamed:",native.string(symbol)),native.nil())
-        native.identify(v,"preview-$i",name)
-        tint(v,f.p,value(f.db,"profile.sample") == i.to_f64())
-    }
+    place(preview,8.0,16.0,f.w-16.0,60.0)
+    phone_slots(f.root,preview,f.w-16.0,f.p,true,true)
     let pan = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIPanGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),f.root,native.Apple.sel(c"samplePan:")))
     native.set(preview,c"addGestureRecognizer:",pan)
-    f.toggle("Show tab names","tab-labels",657,enabled("inkling.tabLabels"),74.0)
-    f.toggle("Haptic feedback","tab-haptics",658,enabled("inkling.tabHaptics"),126.0)
-    let _ = f.words("Shortcuts",194.0,34.0,true)
-    for i in 0u64..7 {
-        let key = destination(i)
+    f.toggle("Show tab names","tab-labels",657,enabled("inkling.tabLabels"),84.0)
+    f.toggle("Haptic feedback","tab-haptics",658,enabled("inkling.tabHaptics"),132.0)
+    let _ = f.words("Shortcuts",195.0,34.0,true)
+    let order = [1u64,2,0,4,5,6,3]
+    for i in 0u64..order.len() {
+        let key = destination(order[i])
         let (title,_,icon) = shortcut(key)
         let pinned = is_pin(f.db,key)
-        let row = f.row(title,icon,if pinned { "✓" } else { "○" },"edit-$key",650+i,228.0+i.to_f64()*52.0)
-        native.set(row,c"setAccessibilityLabel:",native.string(if pinned { "$title, pinned" } else { "$title, not pinned" }))
+        let swap = !pinned && value(f.db,"slotCount") == 7.0
+        let y = 229.0+i.to_f64()*48.0
+        let glyph = image(f.db,f.doc,"profile.sampleGlyph",active_symbol(key,icon,pinned),true)
+        let mark = image(f.db,f.doc,"profile.samplePin",if pinned { "checkmark.circle.fill" } else if swap { "arrow.triangle.2.circlepath" } else { "circle" },true)
+        for v in [glyph,mark] { native.set(v,c"setTintColor:",native.color(if pinned { native.navigation(f.p) } else { f.p.muted })) }
+        place(glyph,20.0,y+14.0,20.0,20.0)
+        place(mark,f.w-39.0,y+15.0,18.0,18.0)
+        let name = f.words(title,y,48.0,false)
+        style(name,if pinned { "Inter-Medium" } else { "Inter-Regular" },15.0,f.p.ink)
+        place(name,54.0,y,f.w-142.0,48.0)
+        if swap { place(f.words("Swap",y,48.0,true),f.w-85.0,y,42.0,48.0) }
+        let row = f.action("","edit-$key",650+order[i],y)
+        native.set(row,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+        place(row,8.0,y,f.w-16.0,48.0)
+        native.set(row,c"setAccessibilityLabel:",native.string(if pinned { "$title, pinned" } else if swap { "$title, replace a pinned tab" } else { "$title, not pinned" }))
     }
-    592.0
+    565.0
 }
 pub fn customize(root: native.Obj,tag: u64) needs { native.Apple } {
     let db = store(root)
     if tag == 657 || tag == 658 {
         let key = if tag == 657 { "inkling.tabLabels" } else { "inkling.tabHaptics" }
         native.put(native.preferences(),key,native.number(if enabled(key) { 0.0 } else { 1.0 }))
+        if tag == 657 { redraw(root) }
         return
     }
     if tag >= 670 { save(db,"profile.sample",(tag-670).to_f64()); redraw(root); return }
@@ -81,6 +84,11 @@ pub fn customize(root: native.Obj,tag: u64) needs { native.Apple } {
     save(db,"pin",0.0)
     load_pins(db)
     save(db,"profile.repin",1.0)
+    if value(db,"profile.sample") >= value(db,"slotCount") { save(db,"profile.sample",value(db,"tab")) }
+    if route(root) == "tabs" {
+        let profile = native.get(navigator(root),c"topViewController")
+        render_form(root,native.get(profile,c"view"),"profile")
+    }
     if from_profile { push_form(root,"profile","Profile"); return }
     redraw(root)
 }
