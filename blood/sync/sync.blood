@@ -45,6 +45,8 @@ pub fn now_millis() -> u64 needs { std.sys.Clock } {
 pub struct Synced {
     pub documents: DocOutcome
     pub library: LibraryOutcome
+    /// What the server refused to settle, to pass to the next `run`.
+    pub unsettled: Vec<Settled> = []
     /// Whether Readwise is connected on the server.
     pub readwise: bool
 }
@@ -52,14 +54,16 @@ pub struct Synced {
 /// One sync of everything: the documents in `data_dir`, its library, and Readwise's state.
 /// It runs off the UI thread and changes nothing the app owns: `documents_apply` and the
 /// library's own methods record the outcome. `sign_in` may come back with a new refresh token,
-/// to keep.
+/// to keep. `settled` is what earlier runs imported and the app has recorded since.
 pub fn run(
     mut sign_in: SignIn,
     state: DocState,
     data_dir: str,
+    settled: [Settled],
 ) -> Synced needs { Transport, host.Hash, std.sys.Random, books.import.PdfParser, books.import.ArticleParser, books.import.ImageFetcher, std.sys.Fs, std.sys.Clock } fails { Error } {
     let tok = sign_in.token()?
     let api = Api.new(sign_in.server, tok)
+    let unsettled = library_settle(api, settled)?
     let folder = core.documents.Documents.new(data_dir)
     let locals: Vec<LocalDoc> = []
     for d in folder.list() {
@@ -76,8 +80,6 @@ pub fn run(
         }
         "$n"
     })?
-    // Readwise status goes before `library_sync` so no network call follows settling inbox or
-    // incoming items (which deletes their staged files on the server).
     let rw_bytes = api.send(Method.Get, "/v1/readwise", Body.None)?
     let readwise = try {
         parse_readwise_connected(rw_bytes.view_of())?
@@ -85,7 +87,8 @@ pub fn run(
         std.json.Bad { at, expected, found } => fail bad_answer(std.json.Bad { at, expected, found })
     }
     let library = library_sync(api, std.path.join(data_dir, "library"))?
-    Synced { documents, library, readwise }
+    library.without(unsettled.view_of())
+    Synced { documents, library, unsettled, readwise }
 }
 
 priv fn parse_readwise_connected(bytes: [u8]) -> bool fails { std.json.Bad } {

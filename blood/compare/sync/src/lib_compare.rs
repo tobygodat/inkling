@@ -964,7 +964,11 @@ fn run_rust_lib_seq(root: &Path, num_devices: usize, ops: &[Value]) -> LibSeqOut
                 sync_results.push(rust_outcome_json(&res));
                 if let Ok(out) = res {
                     if do_apply {
+                        let settled = out.settled.clone();
                         crate::apply_rust_lib_outcome(&mut libs[d], out);
+                        if !settled.is_empty() {
+                            let _ = inkling_sync::library::settle(&api, &settled);
+                        }
                     }
                 }
             }
@@ -1982,14 +1986,42 @@ fn run_deterministic_lib_edges(driver: &mut BloodDriver) -> Result<(usize, usize
             "num_devices": 2,
             "ops": ops,
         }));
-        // Prove Rust loses the staged items:
-        if check_lib_loss_oracle("rust-bug-full-disk (rust)", rust_tmp.path(), 2, &rust_out, &oracle).is_ok() {
-            return Err("expected shipping Rust to exhibit full-disk inbox/incoming import loss bug, but it passed".into());
+        // With PR 86 (`t3/keep-failed-imports`), BOTH Rust and Blood preserve BOTH items across ALL devices with zero data loss and identical server/disk state!
+        check_lib_loss_oracle("full-disk (rust)", rust_tmp.path(), 2, &rust_out, &oracle)?;
+        check_lib_loss_oracle("full-disk (blood)", blood_tmp.path(), 2, &blood_out, &oracle)?;
+        if rust_out.requests != blood_out.requests {
+            return Err(format!("full-disk requests differ:\n  rust ={:?}\n  blood={:?}", rust_out.requests, blood_out.requests));
         }
-        // Prove Blood preserves BOTH items across ALL devices with zero data loss:
-        check_lib_loss_oracle("rust-bug-full-disk (blood)", blood_tmp.path(), 2, &blood_out, &oracle)?;
+        if rust_out.server != blood_out.server {
+            return Err(format!("full-disk server state differs:\n  rust ={}\n  blood={}", rust_out.server, blood_out.server));
+        }
         cases += 1;
         reqs += blood_out.requests.len();
+    }
+
+    // 10. App quits between fetch (`apply: false`) and apply: staged items stay waiting on the server
+    //     and are imported and converged cleanly on the next sync in both Rust and Blood.
+    {
+        let epub = make_minimal_epub("QuitBetweenBook", "Carol", "Chapter one after a crash before apply.");
+        let url = "https://shore.example/quit-between";
+        let html = make_article_html("QuitBetweenArticle", "Ana", "Shore", "Desc", "qb", None, None);
+        let mut oracle = LibOracle::new();
+        oracle.expected_imports.insert(import::book_id(&epub).0);
+        oracle.expected_imports.insert(inkling_books::article::article_id(url).0);
+        let ops = vec![
+            json!({ "op": "stage_server", "kind": "inbox", "id": "rw-qb-1", "title": "QuitBetweenBook", "category": "epub", "state": "waiting", "file_b64": B64.encode(&epub) }),
+            json!({ "op": "stage_server", "kind": "incoming", "id": import::book_id(format!("save:{url}").as_bytes()).0, "source": "save", "destination": "queue", "url": url, "title": "QuitBetweenArticle", "state": "waiting", "file_b64": B64.encode(&html) }),
+            // dev0 fetches and quits before recording in library.json:
+            json!({ "op": "sync", "d": 0, "apply": false }),
+            // dev0 relaunches and completes sync, then converges with dev1:
+            json!({ "op": "sync", "d": 0, "apply": true }),
+            json!({ "op": "sync", "d": 0, "apply": true }),
+            json!({ "op": "sync", "d": 1, "apply": true }),
+        ];
+        let (r, c) = run_one_lib_case(driver, "quit-between-fetch-and-apply", 2, &ops, Some(&oracle), true)?;
+        cases += 1;
+        reqs += r;
+        cross += c;
     }
 
     Ok((cases, reqs, cross))
@@ -2258,6 +2290,33 @@ fn run_client_suite(driver: &mut BloodDriver) -> Result<usize, String> {
             || out["rw_off"] != json!(false)
         {
             return Err(format!("client readwise_offline_and_apis failed: {out}"));
+        }
+        cases += 1;
+    }
+
+    // 4. Keep failed imports, quit between fetch/apply, rollback failed index save, and retry refused settlement.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let out: Value = driver.call(&json!({
+            "mode": "client_seq",
+            "root": tmp.path().to_string_lossy(),
+            "scenario": "keep_failed_imports_and_refused_settle",
+        }));
+        if out["states_after_blocked_dirs"] != json!("waiting,waiting,failed")
+            || out["states_after_quit"] != json!("failed,waiting")
+            || out["index_blocked_errs"] != json!(2)
+            || out["mem_entries_after_failed_index"] != json!(0)
+            || out["tmp_leftovers"] != json!(0)
+            || out["imported_on_unblock"] != json!(1)
+            || out["disk_entries_after_unblock"] != json!(1)
+            || out["state_before_settle_fetch"] != json!("waiting")
+            || out["imported_during_500"] != json!(0)
+            || out["docs_synced_during_500"] != json!(1)
+            || out["state_after_500"] != json!("waiting")
+            || out["imported_final"] != json!(0)
+            || out["state_final"] != json!("imported")
+        {
+            return Err(format!("client keep_failed_imports_and_refused_settle failed: {out}"));
         }
         cases += 1;
     }

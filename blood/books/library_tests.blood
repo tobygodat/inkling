@@ -205,11 +205,20 @@ test "a book added before markdown opens then upgrades in place at its place" {
         assert lib.entries()[0].position == books.book.Position { chapter: 1, fraction: 0.66f32 }
 
         let prepared = books.library.prepare(data, "/small.epub")?
-        assert prepared.moved is .Some(_)
+        let .Some(first_moved) = prepared.moved else {
+            assert false
+            return
+        }
         let _ = lib.add(prepared)?
         assert lib.entries().len == 1
         assert lib.entries()[0].chapters == 3
         assert lib.entries()[0].position == books.book.Position { chapter: 2, fraction: 0.66f32 }
+        assert lib.entries()[0].moved == first_moved
+        assert lib.moved_chapter(id, 1) == .Some(books.book.Position { chapter: 2, fraction: 0.0f32 })
+        assert lib.moved_chapter(id, 9) is .None
+        assert lib.entries()[0].position_among(2) == books.book.Position { chapter: 1, fraction: 0.66f32 }
+        assert lib.take_position(id, books.book.Position { chapter: 1, fraction: 0.75f32 }, 2, 100)?
+        assert lib.entries()[0].position == books.book.Position { chapter: 2, fraction: 0.75f32 }
         assert books.library.load(data, id)?.parser == books.book.PARSER
         assert std.sys.Fs.read(books.library.original_path(data, id, books.book.Format.Epub))? == bytes
 
@@ -236,10 +245,7 @@ test "a book added before markdown opens then upgrades in place at its place" {
         let entry = lib.entries()[0]
         assert entry.position == books.book.Position { chapter: 2, fraction: 0.5f32 }
         assert entry.position_at == read
-        assert entry.moved == up2_moved
-        assert entry.position_among(2) == books.book.Position { chapter: 1, fraction: 0.5f32 }
-        assert lib.take_position(id, books.book.Position { chapter: 1, fraction: 0.75f32 }, 2, read + 1)?
-        assert lib.entries()[0].position == books.book.Position { chapter: 2, fraction: 0.75f32 }
+        assert entry.moved == books.book.Moved.again(first_moved.view_of(), up2_moved.view_of())
 
         // A PDF reads the same as it did, so only an EPUB is parsed again.
         let last = book2.clone()
@@ -531,5 +537,47 @@ test "take_position rejects equal timestamp, record tie-breaks newest first, and
             false
         }
         assert found_ph
+    }
+}
+
+test "failed index save rolls back in-memory entry and failed write_atomic leaves no temp file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lib-rollback-")?
+        let root = tmp.path()
+        let ok = try {
+            let lib = books.library.Library.open(root)?
+            let idx_path = std.path.join(root, "library.json")
+            // Replace library.json with a directory so rename fails.
+            std.sys.Fs.make_dir_all(idx_path)?
+            let b = books.book.Book {
+                id: books.book.BookId { value: std.text.repeat("c", 64) },
+                title: "Rollback Book",
+                format: books.book.Format.Epub,
+                parser: books.book.PARSER,
+                chapters: [books.book.Chapter { title: .Some("One"), text: "# One\n\nSome words.\n" }],
+            }
+            let prep = books.library.Prepared.of(b)
+            let failed_add = (try lib.add(prep)) is .Err(_)
+            let rolled_back = lib.entries().len == 0
+            // No sibling temp files left behind after failed write_atomic.
+            let leftovers: u64 = 0
+            for item in std.sys.Fs.list(root)? {
+                if item.name != "library.json" && item.name != "books" {
+                    leftovers += 1
+                }
+            }
+            assert failed_add
+            assert rolled_back
+            assert leftovers == 0
+            // Once unblocked, adding the same book succeeds and writes library.json.
+            std.sys.Fs.remove_tree(idx_path)?
+            let _ = lib.add(prep)?
+            let reloaded = books.library.Library.open(root)?
+            reloaded.entries().len == 1
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        tmp.close()?
+        assert ok
     }
 }

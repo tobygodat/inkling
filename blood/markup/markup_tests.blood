@@ -290,3 +290,44 @@ test "image plain text, headline, inline note, and picture fit metrics" {
     // CRLF footnote lookup trims trailing CR
     assert lookup_note("Line one\r\n[^1]: Note body\r\n", 1u64) == .Some("Note body")
 }
+
+test "range_of_from locates moved chapter highlight from where its old chapter starts" {
+    let ch0 = ChapterInput {
+        title: .Some("Act One"),
+        label: "Act One",
+        text: "# Act One\n\nFirst the dawn broke over the hill.\n\nTwo or three affairs occupied the morning.\n",
+    }
+    let chs: Vec<ChapterInput> = []
+    chs.push(move ch0)
+    let book = BookInput {
+        id: "test",
+        title: "Test",
+        author: .None,
+        kind: .Book,
+        excerpt: .None,
+        chapters: chs,
+    }
+    let rendered = render_book(book, .None, .MacOS, { _ => false })
+    let idx = Utf16Index.build(rendered.text)
+    let from = rendered.text.find("Two or three affairs")?
+    let moved_u16 = idx.to_utf16(rendered.text, from)
+    // Highlight made in old chapter 1 at stale byte offsets, targeting "the".
+    let marked = Passage { chapter: 1u32, start: 9000u64, end: 9003u64, words: "the", made: 1u64 }
+    let expected_at = rendered.text.find_from("the", from)?
+    let expected_u16 = idx.to_utf16(rendered.text, expected_at)
+
+    // With `moved`, searches forward from `from` and picks "the" in the folded chapter, not "the" in the first paragraph.
+    assert rendered.range_of_from(marked, .Some(from)) == .Some(ByteRange { start: expected_at, end: expected_at + 3u64 })
+    assert rendered.range_of_utf16_from(idx, marked, .Some(moved_u16)) == .Some(Utf16Range { location: expected_u16, length: 3u64 })
+
+    // Without `moved`, searches nearest to chapter end (backwards from end of text).
+    let near_end = rendered.range_of_from(marked, .None)
+    assert near_end == .Some(ByteRange { start: expected_at, end: expected_at + 3u64 })
+    // When `from` is 0 and `moved` is `.None`, picks the first "the" in chapter 0.
+    let stale_ch0 = Passage { chapter: 0u32, start: 0u64, end: 3u64, words: "the", made: 2u64 }
+    let first_the = rendered.text.find("the")?
+    assert rendered.range_of_from(stale_ch0, .None) == .Some(ByteRange { start: first_the, end: first_the + 3u64 })
+    // When `moved` is passed past any occurrence after `from`, falls back to searching backwards.
+    let past_all = rendered.text.len()
+    assert rendered.range_of_from(marked, .Some(past_all)) == .Some(ByteRange { start: expected_at, end: expected_at + 3u64 })
+}

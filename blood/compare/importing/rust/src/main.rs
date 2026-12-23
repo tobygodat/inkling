@@ -764,12 +764,19 @@ fn run_epub_moved_check(files: &[(String, PathBuf)], bin: &Path) -> (usize, usiz
                 let bch = bm["chapter"].as_u64().unwrap() as usize;
                 let bfrom = bm["from_bits"].as_u64().unwrap() as u32;
                 let bto = bm["to_bits"].as_u64().unwrap() as u32;
-                if bch != rm.chapter || bfrom != rm.from.to_bits() || bto != rm.to.to_bits() {
+                let bstart = bm["start_bits"].as_u64().unwrap() as u32;
+                let bend = bm["end_bits"].as_u64().unwrap() as u32;
+                if bch != rm.chapter
+                    || bfrom != rm.from.to_bits()
+                    || bto != rm.to.to_bits()
+                    || bstart != rm.start.to_bits()
+                    || bend != rm.end.to_bits()
+                {
                     mismatches.push((
                         format!("{name}/{vlabel}/moved[{i}]"),
                         format!(
-                            "rust=(ch={}, from={} [0x{:08x}], to={} [0x{:08x}]) vs blood=(ch={}, from=0x{:08x}, to=0x{:08x})",
-                            rm.chapter, rm.from, rm.from.to_bits(), rm.to, rm.to.to_bits(), bch, bfrom, bto
+                            "rust=(ch={}, from=0x{:08x}, to=0x{:08x}, start=0x{:08x}, end=0x{:08x}) vs blood=(ch={}, from=0x{:08x}, to=0x{:08x}, start=0x{:08x}, end=0x{:08x})",
+                            rm.chapter, rm.from.to_bits(), rm.to.to_bits(), rm.start.to_bits(), rm.end.to_bits(), bch, bfrom, bto, bstart, bend
                         ),
                     ));
                     break;

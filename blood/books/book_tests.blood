@@ -79,8 +79,52 @@ test "a place follows its words when the chapters change" {
     assert books.book.Position { chapter: 0, fraction: 0.5f32 }.before(moved.view_of()) == books.book.Position { chapter: 0, fraction: 0.0f32 }
     assert books.book.Position { chapter: 1, fraction: 0.95f32 }.before(moved.view_of()) == books.book.Position { chapter: 1, fraction: 1.0f32 }
     assert books.book.Moved.all(old, old) == [
-        books.book.Moved { chapter: 0, from: 0.0f32, to: 1.0f32 },
-        books.book.Moved { chapter: 1, from: 0.0f32, to: 1.0f32 },
-        books.book.Moved { chapter: 2, from: 0.0f32, to: 1.0f32 },
+        books.book.Moved { chapter: 0, from: 0.0f32, to: 1.0f32, start: 0.0f32, end: 1.0f32 },
+        books.book.Moved { chapter: 1, from: 0.0f32, to: 1.0f32, start: 0.0f32, end: 1.0f32 },
+        books.book.Moved { chapter: 2, from: 0.0f32, to: 1.0f32, start: 0.0f32, end: 1.0f32 },
     ]
+
+    // A list of page numbers cut the book mid-word, titled each piece and gave each its notes.
+    let pages = make_book([
+        "# Act One\n\nAway to the wo",
+        "# Act TwoPages[Pg 1]\n\nods[^1] we went.\n\n[^1]: By coach.\n",
+        "# Act TwoPages[Pg 1][Pg 2]\n\nNight fell[^1].\n\n[^1]: Early.\n",
+        "# Act Two\n\nHome.\n",
+    ])
+    let acts = make_book([
+        "# Act One\n\nAway to the woods[^1] we went.\n\nNight fell[^2].\n\n[^1]: By coach.\n\n[^2]: Early.\n",
+        "# Act Two\n\nHome.\n",
+    ])
+    let moved2 = books.book.Moved.all(pages, acts)
+    let checks: [(u64, str); 4] = [(1, "we went"), (2, "Night"), (2, "fell"), (3, "Home")]
+    for pair in checks {
+        let ch_idx = pair.0
+        let word = pair.1
+        let shown = pages.chapters[ch_idx].shown()
+        let word_at = shown.find(word)?
+        let there = books.book.Position { chapter: ch_idx, fraction: word_at.to_f32() / shown.len().to_f32() }.after(moved2.view_of())
+        let acts_shown = acts.chapters[there.chapter].shown()
+        let acts_at = acts_shown.find(word)?
+        let d_there = there.fraction * acts_shown.len().to_f32() - acts_at.to_f32()
+        assert d_there > -4.0f32 && d_there < 4.0f32
+        let back = there.before(moved2.view_of())
+        let d_back = back.fraction * shown.len().to_f32() - word_at.to_f32()
+        assert back.chapter == ch_idx && d_back > -4.0f32 && d_back < 4.0f32
+    }
+    assert books.book.Position { chapter: 2, fraction: 0.0f32 }.after(moved2.view_of()).chapter == 0
+
+    // Read again twice, a place in the first parse is where one reading would have put it.
+    let covered = make_book(["A cover.\n", acts.chapters[0].text.clone(), acts.chapters[1].text.clone()])
+    assert books.book.Moved.again(moved2.view_of(), books.book.Moved.all(acts, covered).view_of()) == books.book.Moved.all(pages, covered)
+
+    // Parser 3 upgrades parser 2 EPUBs.
+    assert books.book.PARSER == 3u32
+    let p2_epub = books.book.Book {
+        id: books.book.BookId { value: std.text.repeat("a", 64) },
+        title: "T",
+        format: books.book.Format.Epub,
+        parser: 2u32,
+        chapters: [],
+    }
+    assert !p2_epub.is_current()
 }

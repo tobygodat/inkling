@@ -189,9 +189,36 @@ priv fn io_err_msg(e: std.sys.IoError) -> str {
 }
 
 /// Writes `bytes` to a sibling temporary file and renames it over `path`, so a crash leaves
-/// either the old file or the new one.
+/// either the old file or the new one. A failed write or rename removes the temporary file.
+@overflow(wrap)
 pub fn write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write_atomic(path, bytes)?
+    let slash: Option<u64> = try { Option.Some(path.rfind("/")?) } catch { std.NotFound => Option.None }
+    let (parent, name) = match slash {
+        .Some(at) => (path[0..at].clone(), path[at + 1..path.len()].clone())
+        .None => ("", path.clone())
+    }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(bytes.len)
+    let h: u64 = 14695981039346656037u64
+    for b in bytes {
+        buf.push(b)
+        h = (h ^ b.to_u64()) * 1099511628211u64
+    }
+    let tmp_name = ".$name.${h}.tmp"
+    let tmp = if parent.is_empty() { tmp_name } else { "$parent/$tmp_name" }
+    try {
+        std.sys.Fs.write(tmp, buf)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            let _removed = try {
+                std.sys.Fs.remove(tmp)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            fail std.sys.IoError { kind, path: ep }
+        }
+    }
 }
 
 pub fn book_path(dir: str, id: books.book.BookId) -> str {
@@ -546,7 +573,9 @@ pub fn Library.add_from_source(mut lib: Library, book: Prepared, progress: f32, 
             }
             if book.moved is .Some(moved) {
                 let finished = entry.progress() >= FINISHED
-                if entry.chapters != book.chapters {
+                if !entry.moved.is_empty() {
+                    entry.moved = books.book.Moved.again(entry.moved.view_of(), moved.view_of())
+                } else if entry.chapters != book.chapters {
                     entry.moved = moved.clone()
                 }
                 entry.title = book.title.clone()
@@ -601,9 +630,34 @@ pub fn Library.add_from_source(mut lib: Library, book: Prepared, progress: f32, 
             }
             let ret = entry.clone()
             vec_insert_entry(mut lib.entries, 0, move entry)
-            save_index(lib)?
+            try {
+                save_index(lib)?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    // Listed only in memory, it would look added already the next time and never be saved.
+                    let _removed = try {
+                        let _ = lib.entries.remove(0)?
+                        true
+                    } catch {
+                        std.NotFound => false
+                    }
+                    fail std.sys.IoError { kind, path }
+                }
+            }
             ret
         }
+    }
+}
+
+/// Where what was `chapter` starts now, in a book a newer parse divided into other chapters.
+/// A highlight made before that still says the chapter it was in then.
+pub fn Library.moved_chapter(lib: Library, id: books.book.BookId, chapter: u64) -> Option<books.book.Position> {
+    let .Some(entry) = lib.entry(id) else { return .None }
+    if chapter < entry.moved.len() {
+        let m = entry.moved[chapter]
+        .Some(books.book.Position { chapter: m.chapter, fraction: m.from })
+    } else {
+        .None
     }
 }
 

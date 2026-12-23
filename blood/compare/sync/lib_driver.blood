@@ -1029,6 +1029,9 @@ priv fn exec_lib_sync(
                 let lib = libs[d].clone()
                 apply_lib_outcome(mut lib, out.clone())
                 libs[d] = lib
+                if !out.settled.is_empty() {
+                    let _ = try sync.library_settle(api, out.settled.view_of())
+                }
             }
             .Ok(out)
         }
@@ -1232,6 +1235,7 @@ priv struct ClientFaultState {
     rotate_to: Option<str> = .None
     return_401: bool = false
     fail_readwise_once: bool = false
+    fail_settle_once: bool = false
 }
 
 priv layer ClientMockTransport(
@@ -1253,15 +1257,22 @@ priv layer ClientMockTransport(
             ct: body_type.clone(),
             body_b64: sync.base64_encode(body),
         }
-        let (rot, force401, drop_rw) = std.sync.Shared.with_mutex(st) { mut s =>
+        let (rot, force401, drop_rw, fail_settle) = std.sync.Shared.with_mutex(st) { mut s =>
             s.reqs.push(entry)
             let drw = if s.fail_readwise_once && method == sync.Method.Get && url.ends_with("/v1/readwise") {
                 s.fail_readwise_once = false
                 true
             } else { false }
-            (s.rotate_to.clone(), s.return_401, drw)
+            let fset = if s.fail_settle_once && method == sync.Method.Post && url.contains("/v1/incoming/") {
+                s.fail_settle_once = false
+                true
+            } else { false }
+            (s.rotate_to.clone(), s.return_401, drw, fset)
         }
         if drop_rw { fail sync.Error.Offline }
+        if fail_settle {
+            return sync.Response { status: 500u16, body: [] }
+        }
         if force401 && url.contains("/v1/") {
             return sync.Response { status: 401u16, body: b"{\"error\":\"invalid_token\"}" }
         }
@@ -1467,6 +1478,102 @@ pub fn handle_client_seq(line: str) -> str needs { host.Hash, host.Random, std.s
                 w.field_u64("after_unfollow", after_unfollow)
                 w.field_bool("saved_ok", saved is .Ok(_))
                 w.field_bool("rw_off", rw_off)
+            }
+        } else if scenario == "keep_failed_imports_and_refused_settle" {
+            let words = "The tide came in slowly over the flats, and the birds lifted as it reached them. "
+            let body = "$words$words$words$words$words$words$words$words"
+            let html = "<!doctype html><html><head><title>Tide</title></head><body><article><h1>Tide</h1><p>$body</p></article></body></html>"
+            let _ = fake.stage_incoming("save", "queue", "https://shore.example/tide", .Some("Tide"), std.bytes.of_str(html).view_of())
+            let _ = fake.stage_incoming("save", "queue", "https://shore.example/empty", .Some("Empty"), std.bytes.of_str("<html></html>").view_of())
+            fake.stage_upload("9", "epub", std.bytes.of_str("no book").view_of())
+
+            let ldir = std.path.join(d0, "library")
+            let orig_blk = std.path.join(ldir, "originals")
+            let inc_blk = std.path.join(ldir, "incoming")
+            let _ = try std.sys.Fs.write(orig_blk, [])
+            let _ = try std.sys.Fs.write(inc_blk, [])
+
+            provide { core.store.MemoryKeys(k0) } {
+                // 1. Blocked dirs: valid article & upload wait, empty html fails.
+                let f_blk = try c0.fetch()
+                if f_blk is .Ok(p_blk) {
+                    let _ = try c0.apply(mut p_blk, mut lib0, .None, [])
+                }
+                let st_blk = fake.with { s => "${s.inbox[0].state},${s.incoming[0].state},${s.incoming[1].state}" }
+                w.field_str("states_after_blocked_dirs", st_blk)
+
+                let _ = try std.sys.Fs.remove(orig_blk)
+                let _ = try std.sys.Fs.remove(inc_blk)
+
+                // 2. Quit between fetch and apply: drop PendingSync without calling apply.
+                let _dropped = try c0.fetch()
+                let st_after_quit = fake.with { s => "${s.inbox[0].state},${s.incoming[0].state}" }
+                w.field_str("states_after_quit", st_after_quit)
+
+                // 3. Index write blocked twice by directory: apply fails, in-memory entry rolled back, no temp files.
+                let idx_path = std.path.join(ldir, "library.json")
+                let blocked_errs: u64 = 0
+                let max_mem_entries: u64 = 0
+                let tmp_leftovers: u64 = 0
+                for _ in 0u64..2u64 {
+                    let f_i = try c0.fetch()
+                    if f_i is .Ok(p_i) {
+                        let kept: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(idx_path)?) } catch { std.sys.IoError { .. } => .None }
+                        let _ = try std.sys.Fs.remove(idx_path)
+                        let _ = try std.sys.Fs.make_dir_all(idx_path)
+                        let a_i = try c0.apply(mut p_i, mut lib0, .None, [])
+                        if a_i is .Err(_) { blocked_errs += 1 }
+                        if lib0.entries().len > max_mem_entries { max_mem_entries = lib0.entries().len }
+                        let items = try { std.sys.Fs.list(ldir)? } catch { std.sys.IoError { .. } => [] }
+                        for it in items {
+                            if it.name.ends_with(".tmp") { tmp_leftovers += 1 }
+                        }
+                        let _ = try std.sys.Fs.remove_tree(idx_path)
+                        if kept is .Some(kb) { let _ = try std.sys.Fs.write(idx_path, kb) }
+                    }
+                }
+                w.field_u64("index_blocked_errs", blocked_errs)
+                w.field_u64("mem_entries_after_failed_index", max_mem_entries)
+                w.field_u64("tmp_leftovers", tmp_leftovers)
+
+                // 4. Unblocked: fetch + apply succeeds; server STILL has waiting until next fetch.
+                let f_ok = try c0.fetch()
+                let imp1: u64 = 0
+                if f_ok is .Ok(p_ok) {
+                    let a_ok = try c0.apply(mut p_ok, mut lib0, .None, [])
+                    if a_ok is .Ok(rep) { imp1 = rep.imported_count.to_u64() }
+                }
+                w.field_u64("imported_on_unblock", imp1)
+                let dl_res = try books.library.Library.open(ldir)
+                let disk_count = match dl_res {
+                    .Ok(dl) => dl.entries().len
+                    .Err(_) => 0u64
+                }
+                w.field_u64("disk_entries_after_unblock", disk_count)
+                w.field_str("state_before_settle_fetch", fake.with { s => s.incoming[0].state.clone() })
+
+                // 5. Server refuses settlement once with 500: docs still sync, article NOT re-imported.
+                let _ = try docs0.write("note_during_500", "Still syncs.")
+                std.sync.Shared.with_mutex(fst) { mut s => s.fail_settle_once = true }
+                let f_ref = try c0.fetch()
+                let imp_during_500: u64 = 99
+                if f_ref is .Ok(p_ref) {
+                    let a_ref = try c0.apply(mut p_ref, mut lib0, .None, [])
+                    if a_ref is .Ok(rep) { imp_during_500 = rep.imported_count.to_u64() }
+                }
+                w.field_u64("imported_during_500", imp_during_500)
+                w.field_u64("docs_synced_during_500", fake.with { s => s.documents.len() })
+                w.field_str("state_after_500", fake.with { s => s.incoming[0].state.clone() })
+
+                // 6. Next fetch retries settlement and server marks it imported.
+                let f_fin = try c0.fetch()
+                let imp_final: u64 = 99
+                if f_fin is .Ok(p_fin) {
+                    let a_fin = try c0.apply(mut p_fin, mut lib0, .None, [])
+                    if a_fin is .Ok(rep) { imp_final = rep.imported_count.to_u64() }
+                }
+                w.field_u64("imported_final", imp_final)
+                w.field_str("state_final", fake.with { s => s.incoming[0].state.clone() })
             }
         }
     }

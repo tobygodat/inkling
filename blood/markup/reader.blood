@@ -688,9 +688,9 @@ pub fn RenderedDoc.passage_for_utf16(doc: RenderedDoc, idx: Utf16Index, selectio
     .Some(Passage { chapter: ch32, start, end: stop, words, made })
 }
 
-/// Where a highlighted `passage` is drawn in UTF-8 bytes of `doc.text`.
+/// Where the bytes of a passage's chapter are drawn in UTF-8 bytes of `doc.text`.
 @overflow(wrap)
-pub fn RenderedDoc.range_of(doc: RenderedDoc, passage: Passage) -> Option<ByteRange> {
+priv fn bytes_of_passage(doc: RenderedDoc, passage: Passage) -> Option<ByteRange> {
     let ch32: u32 = passage.chapter
     let start: u64 = passage.start
     let end: u64 = passage.end
@@ -727,9 +727,72 @@ pub fn RenderedDoc.range_of(doc: RenderedDoc, passage: Passage) -> Option<ByteRa
     if to > from { .Some(ByteRange { start: from, end: to }) } else { .None }
 }
 
-/// Exact UTF-16 `Rendered.range(of:)` matching `Rendered.swift`.
+priv fn find_from_opt(s: str, needle: str, from: u64) -> Option<u64> {
+    try { Option.Some(s.find_from(needle, from)?) } catch { std.NotFound => Option.None }
+}
+
+priv fn rfind_opt(s: str, needle: str) -> Option<u64> {
+    try { Option.Some(s.rfind(needle)?) } catch { std.NotFound => Option.None }
+}
+
+/// Where a highlighted `passage` is drawn in UTF-8 bytes of `doc.text`: the bytes it was made at
+/// while its words are still there, else its words nearest to them, after a new parse moved the
+/// text. `moved` is where its chapter starts now (UTF-8 byte offset), when that parse divided the
+/// book into other chapters.
 @overflow(wrap)
-pub fn RenderedDoc.range_of_utf16(doc: RenderedDoc, idx: Utf16Index, passage: Passage) -> Option<Utf16Range> {
+pub fn RenderedDoc.range_of_from(doc: RenderedDoc, passage: Passage, moved: Option<u64>) -> Option<ByteRange> {
+    let made = bytes_of_passage(doc, passage)
+    let text_len = doc.text.len()
+    let tb: [u8] = doc.text
+    if passage.words.is_empty() {
+        return made
+    }
+    if made is .Some(mr) {
+        let s0 = if mr.start <= tb.len { mr.start } else { tb.len }
+        let e0 = if mr.end <= tb.len && mr.end >= s0 { mr.end } else { s0 }
+        if trim_ws_and_newlines(tb, s0, e0) == passage.words {
+            return made
+        }
+    }
+    let chapter: u64 = passage.chapter.to_u64()
+    let from: u64 = match moved {
+        .Some(m) => if m <= text_len { m } else { text_len }
+        .None => match made {
+            .Some(mr) => mr.start
+            .None => if chapter < doc.chapters.len() { doc.chapters[chapter].start } else { text_len }
+        }
+    }
+    let wlen = passage.words.len()
+    let after: Option<u64> = find_from_opt(doc.text, passage.words, from)
+    if (moved is .Some(_)) && (after is .Some(at)) {
+        return .Some(ByteRange { start: at, end: at + wlen })
+    }
+    let before_lim: u64 = if from + wlen <= text_len { from + wlen } else { text_len }
+    let before: Option<u64> = rfind_opt(doc.text[0..before_lim].clone(), passage.words)
+    let chosen: Option<u64> = match (before, after) {
+        (.Some(b), .Some(a)) => {
+            let db = if from >= b { from - b } else { b - from }
+            let da = if a >= from { a - from } else { from - a }
+            if db <= da { .Some(b) } else { .Some(a) }
+        }
+        (.Some(b), .None) => .Some(b)
+        (.None, .Some(a)) => .Some(a)
+        (.None, .None) => .None
+    }
+    match chosen {
+        .Some(at) => .Some(ByteRange { start: at, end: at + wlen })
+        .None => made
+    }
+}
+
+/// Where a highlighted `passage` is drawn in UTF-8 bytes of `doc.text`.
+pub fn RenderedDoc.range_of(doc: RenderedDoc, passage: Passage) -> Option<ByteRange> {
+    doc.range_of_from(passage, .None)
+}
+
+/// Exact UTF-16 `Rendered.bytes(of:)` matching `Rendered.swift`.
+@overflow(wrap)
+priv fn bytes_of_passage_utf16(doc: RenderedDoc, idx: Utf16Index, passage: Passage) -> Option<Utf16Range> {
     let ch32: u32 = passage.chapter
     let start: u64 = passage.start
     let end: u64 = passage.end
@@ -765,6 +828,67 @@ pub fn RenderedDoc.range_of_utf16(doc: RenderedDoc, idx: Utf16Index, passage: Pa
     let from: u64 = idx.to_utf16(tb, first.rendered.start) + first.rendered_utf16_of(start)
     let to: u64 = idx.to_utf16(tb, last.rendered.start) + last.rendered_utf16_of(end)
     if to > from { .Some(Utf16Range { location: from, length: to - from }) } else { .None }
+}
+
+/// Exact UTF-16 `Rendered.range(of:from:)` matching `Rendered.swift`.
+@overflow(wrap)
+pub fn RenderedDoc.range_of_utf16_from(doc: RenderedDoc, idx: Utf16Index, passage: Passage, moved: Option<u64>) -> Option<Utf16Range> {
+    let made = bytes_of_passage_utf16(doc, idx, passage)
+    let tb: [u8] = doc.text
+    let total_u16: u64 = idx.to_utf16(tb, doc.text.len())
+    if passage.words.is_empty() {
+        return made
+    }
+    if made is .Some(mr) {
+        let s0 = idx.to_utf8(tb, mr.location)
+        let e0 = idx.to_utf8(tb, mr.location + mr.length)
+        if trim_ws_and_newlines(tb, s0, e0) == passage.words {
+            return made
+        }
+    }
+    let chapter: u64 = passage.chapter.to_u64()
+    let from_u16: u64 = match moved {
+        .Some(m) => if m <= total_u16 { m } else { total_u16 }
+        .None => match made {
+            .Some(mr) => mr.location
+            .None => if chapter < doc.chapters.len() { idx.to_utf16(tb, doc.chapters[chapter].start) } else { total_u16 }
+        }
+    }
+    let from_u8: u64 = idx.to_utf8(tb, from_u16)
+    let words_u16: u64 = utf16_len(passage.words)
+    let after_u8: Option<u64> = find_from_opt(doc.text, passage.words, from_u8)
+    let after_u16: Option<u64> = match after_u8 {
+        .Some(at) => .Some(idx.to_utf16(tb, at))
+        .None => .None
+    }
+    if (moved is .Some(_)) && (after_u16 is .Some(loc)) {
+        return .Some(Utf16Range { location: loc, length: words_u16 })
+    }
+    let before_lim_u16: u64 = if from_u16 + words_u16 <= total_u16 { from_u16 + words_u16 } else { total_u16 }
+    let before_lim_u8: u64 = idx.to_utf8(tb, before_lim_u16)
+    let before_u16: Option<u64> = match rfind_opt(doc.text[0..before_lim_u8].clone(), passage.words) {
+        .Some(at) => .Some(idx.to_utf16(tb, at))
+        .None => .None
+    }
+    let chosen: Option<u64> = match (before_u16, after_u16) {
+        (.Some(b), .Some(a)) => {
+            let db = if from_u16 >= b { from_u16 - b } else { b - from_u16 }
+            let da = if a >= from_u16 { a - from_u16 } else { from_u16 - a }
+            if db <= da { .Some(b) } else { .Some(a) }
+        }
+        (.Some(b), .None) => .Some(b)
+        (.None, .Some(a)) => .Some(a)
+        (.None, .None) => .None
+    }
+    match chosen {
+        .Some(loc) => .Some(Utf16Range { location: loc, length: words_u16 })
+        .None => made
+    }
+}
+
+/// Exact UTF-16 `Rendered.range(of:)` matching `Rendered.swift`.
+pub fn RenderedDoc.range_of_utf16(doc: RenderedDoc, idx: Utf16Index, passage: Passage) -> Option<Utf16Range> {
+    doc.range_of_utf16_from(idx, passage, .None)
 }
 
 // MARK: - Reader Renderer State & Pipeline

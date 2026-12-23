@@ -59,6 +59,63 @@ priv struct ServerHighlight {
     made: u64
 }
 
+/// A staged item whose book this device has. The server deletes its only copy when it is told,
+/// so it is told once `library.json` lists the book, never before.
+@derive(Eq, Show)
+pub struct Settled {
+    pub path: str
+    pub book: books.book.BookId
+}
+
+/// Tells the server which staged items are safely in this device's library. Told twice, it
+/// changes nothing; never told, the item waits and is imported again. Returns those it refused,
+/// to tell it again: one refusal mustn't hold up the rest of the sync.
+pub fn library_settle(api: Api, settled: [Settled]) -> Vec<Settled> needs { Transport } fails { Error } {
+    let refused: Vec<Settled> = []
+    for item in settled {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("book_id", item.book.value)
+        w.field_str("state", "imported")
+        w.end_object()
+        let res: Result<Vec<u8>, Error> = try api.send(Method.Post, item.path, Body.Json { text: w.finish() })
+        match res {
+            .Ok(_) => {}
+            .Err(Error.Refused { .. }) => refused.push(item.clone())
+            .Err(stop) => fail stop
+        }
+    }
+    refused
+}
+
+priv fn settled_contains(list: [Settled], target: Settled) -> bool {
+    for item in list {
+        if item == target { return true }
+    }
+    false
+}
+
+/// Leaves out items imported again only because the server still lists them.
+pub fn LibraryOutcome.without(mut out: LibraryOutcome, recorded: [Settled]) {
+    let kept_imported: Vec<books.library.Prepared> = []
+    let kept_settled: Vec<Settled> = []
+    let i: u64 = 0
+    while i < out.imported.len() {
+        let already = i < out.settled.len() && settled_contains(recorded, out.settled[i])
+        if !already {
+            kept_imported.push(out.imported[i].clone())
+        }
+        i += 1
+    }
+    for s in out.settled {
+        if !settled_contains(recorded, s) {
+            kept_settled.push(s.clone())
+        }
+    }
+    out.imported = kept_imported
+    out.settled = kept_settled
+}
+
 /// What the app records in its library on the UI thread.
 @derive(Eq, Show)
 pub struct LibraryOutcome {
@@ -68,6 +125,8 @@ pub struct LibraryOutcome {
     pub positions: Vec<(books.book.BookId, books.book.Position, u64, u64)> = []
     /// Readwise uploads, saved URLs, feed items and newsletters, parsed and stored.
     pub imported: Vec<books.library.Prepared> = []
+    /// What to tell the server about `imported`, through `library_settle`, once the index has them.
+    pub settled: Vec<Settled> = []
     /// Missing artwork found for existing articles. Never count it as a new import.
     pub artwork: Vec<books.library.Prepared> = []
     /// Merged highlights to save for books that received highlights from another device.
@@ -348,111 +407,83 @@ pub fn library_sync(api: Api, dir: str) -> LibraryOutcome needs { Transport, hos
         }
     }
 
-    // Sync highlights before settling any inbox or incoming items, and only for books already on
+    // Sync highlights before taking any inbox or incoming items, and only for books already on
     // the server so Readwise always has the book's title, author and source URL.
     sync_highlights(api, dir, entries.view_of(), out.books.view_of(), on_server.view_of(), mut out.highlights)?
 
-    // Once any item has been settled on the server, never drop `out` on a later network error:
-    // the server already deleted its staged file, so the app must still record `out.imported`.
     for item in listing.inbox {
         if item.state != "waiting" { continue }
-        let fetch_res: Result<Vec<u8>, Error> = try api.send(Method.Get, "/v1/inbox/${item.readwise_id}/file", Body.None)
-        let bytes = match fetch_res {
-            .Ok(b) => b
-            .Err(Error.Refused { status: 404u16, .. }) => continue
-            .Err(e) => {
-                if !out.imported.is_empty() {
-                    out.problems.push("Inbox sync stopped early: ${e.display()}")
-                    return out
-                }
-                fail e
-            }
-        }
-        let settled_json = match import_upload(dir, item, bytes.view_of()) {
-            .Imported { prepared } => {
-                let w = std.json.Writer.new()
-                w.begin_object()
-                w.field_str("book_id", prepared.id.value)
-                w.field_str("state", "imported")
-                w.end_object()
-                out.imported.push(prepared)
-                w.finish()
-            }
-            .BadContent { why } => {
-                let w = std.json.Writer.new()
-                w.begin_object()
-                w.field_str("error", why)
-                w.field_str("state", "failed")
-                w.end_object()
-                w.finish()
-            }
-            // Local disk errors (full disk, read-only FS, permissions) must never settle a
-            // valid server item as `failed`, because the server deletes the staged R2 file.
-            .LocalIo { why } => {
-                out.problems.push("Inbox item couldn't be saved: $why")
-                continue
-            }
-        }
-        let settle_res: Result<Vec<u8>, Error> = try api.send(Method.Post, "/v1/inbox/${item.readwise_id}", Body.Json { text: settled_json })
-        if settle_res is .Err(e) {
-            if !out.imported.is_empty() {
-                out.problems.push("Inbox item couldn't be settled: ${e.display()}")
-                return out
-            }
-            fail e
-        }
+        let path = "/v1/inbox/${item.readwise_id}"
+        let go_on = take_staged(api, path, "Readwise upload", mut out, |bytes: [u8]| -> ImportOutcome {
+            import_upload(dir, item, bytes)
+        })?
+        if !go_on { return out }
     }
 
     for item in listing.incoming {
         if item.state != "waiting" { continue }
-        let fetch_res: Result<Vec<u8>, Error> = try api.send(Method.Get, "/v1/incoming/${item.id}/file", Body.None)
-        let bytes = match fetch_res {
-            .Ok(b) => b
-            .Err(Error.Refused { status: 404u16, .. }) => continue
-            .Err(e) => {
-                if !out.imported.is_empty() {
-                    out.problems.push("Incoming sync stopped early: ${e.display()}")
-                    return out
-                }
-                fail e
-            }
+        let path = "/v1/incoming/${item.id}"
+        let name = match item.title {
+            .Some(t) => t.clone()
+            .None => item.url.clone()
         }
-        let settled_json = match import_incoming(dir, item, bytes.view_of()) {
-            .Imported { prepared } => {
-                let w = std.json.Writer.new()
-                w.begin_object()
-                w.field_str("book_id", prepared.id.value)
-                w.field_str("state", "imported")
-                w.end_object()
-                out.imported.push(prepared)
-                w.finish()
-            }
-            .BadContent { why } => {
-                let w = std.json.Writer.new()
-                w.begin_object()
-                w.field_str("error", why)
-                w.field_str("state", "failed")
-                w.end_object()
-                w.finish()
-            }
-            // Local disk errors must leave the staged incoming item `waiting` on the server so
-            // freeing disk space or another device can still import it.
-            .LocalIo { why } => {
-                out.problems.push("Incoming item couldn't be saved: $why")
-                continue
-            }
-        }
-        let settle_res: Result<Vec<u8>, Error> = try api.send(Method.Post, "/v1/incoming/${item.id}", Body.Json { text: settled_json })
-        if settle_res is .Err(e) {
+        let go_on = take_staged(api, path, name, mut out, |bytes: [u8]| -> ImportOutcome {
+            import_incoming(dir, item, bytes)
+        })?
+        if !go_on { return out }
+    }
+
+    out
+}
+
+/// Imports one staged item, and says whether to go on to the next. An item that can't be read is
+/// settled as failed; one this device couldn't store stays on the server for the next sync. A
+/// network error after an import ends the pass early, so the app still records what it brought.
+priv fn take_staged(
+    api: Api,
+    path: str,
+    name: str,
+    mut out: LibraryOutcome,
+    import_fn: |[u8]| -> ImportOutcome,
+) -> bool needs { Transport } fails { Error } {
+    let fetch_res: Result<Vec<u8>, Error> = try api.send(Method.Get, "$path/file", Body.None)
+    let bytes = match fetch_res {
+        .Ok(b) => b
+        // Another device took it first.
+        .Err(Error.Refused { status: 404u16, .. }) => return true
+        .Err(e) => {
             if !out.imported.is_empty() {
-                out.problems.push("Incoming item couldn't be settled: ${e.display()}")
-                return out
+                out.problems.push("Sync stopped before $name: ${e.display()}")
+                return false
             }
             fail e
         }
     }
-
-    out
+    match import_fn(bytes.view_of()) {
+        .Imported { prepared } => {
+            out.settled.push(Settled { path: path.clone(), book: prepared.id.clone() })
+            out.imported.push(prepared)
+        }
+        .LocalIo { why } => {
+            out.problems.push("$name couldn't be stored, so it waits on the server: $why")
+        }
+        .BadContent { why } => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("error", why)
+            w.field_str("state", "failed")
+            w.end_object()
+            let settle_res: Result<Vec<u8>, Error> = try api.send(Method.Post, path, Body.Json { text: w.finish() })
+            if settle_res is .Err(e) {
+                if !out.imported.is_empty() {
+                    out.problems.push("Sync stopped at $name: ${e.display()}")
+                    return false
+                }
+                fail e
+            }
+        }
+    }
+    true
 }
 
 priv enum ImportOutcome {

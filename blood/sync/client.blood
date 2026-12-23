@@ -100,6 +100,8 @@ pub struct SyncClient {
     pub data_dir: str
     pub server: str
     pub state: DocState
+    /// Imports `library.json` lists that the server still has to hear about, in the next `fetch`.
+    pub settled: Vec<Settled> = []
     pub headless: bool
 }
 
@@ -242,14 +244,22 @@ priv fn save_rotated(sign_in: SignIn) needs { host.Secrets } {
     }
 }
 
+priv fn has_settled_in(list: [Settled], target: Settled) -> bool {
+    for item in list {
+        if item == target { return true }
+    }
+    false
+}
+
 /// Runs one sync pass off the main thread without touching the app's live index or open document.
 /// Signed out, nothing leaves the device.
-pub fn SyncClient.fetch(c: SyncClient) -> PendingSync needs { Transport, host.Secrets, host.Hash, std.sys.Random, books.import.PdfParser, books.import.ArticleParser, books.import.ImageFetcher, std.sys.Fs, std.sys.Clock } fails { ClientError } {
+pub fn SyncClient.fetch(mut c: SyncClient) -> PendingSync needs { Transport, host.Secrets, host.Hash, std.sys.Random, books.import.PdfParser, books.import.ArticleParser, books.import.ImageFetcher, std.sys.Fs, std.sys.Clock } fails { ClientError } {
     let .Some(sign_in) = SignIn.load() else {
         fail ClientError.SignedOut
     }
+    let to_settle = c.settled.clone()
     let synced = try {
-        run(mut sign_in, c.state, c.data_dir)?
+        run(mut sign_in, c.state, c.data_dir, to_settle.view_of())?
     } catch {
         Error.SignedOut => {
             let _ = try core.store.Secret.ServerSignIn.remove()
@@ -260,6 +270,13 @@ pub fn SyncClient.fetch(c: SyncClient) -> PendingSync needs { Transport, host.Se
             fail map_sync_error(e)
         }
     }
+    let kept: Vec<Settled> = []
+    for item in c.settled {
+        if !has_settled_in(to_settle.view_of(), item) || has_settled_in(synced.unsettled.view_of(), item) {
+            kept.push(item.clone())
+        }
+    }
+    c.settled = kept
     PendingSync { inner: .Some((sign_in, synced)) }
 }
 
@@ -387,6 +404,9 @@ pub fn SyncClient.apply(
             e => fail ClientError.Io { message: io_err_msg(e) }
         }
         imported_count += 1u32
+    }
+    for item in move synced.library.settled {
+        c.settled.push(item)
     }
 
     SyncReport {

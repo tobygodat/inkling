@@ -95,7 +95,11 @@ priv layer TestArticleParser: books.import.ArticleParser needs { host.Hash, book
         let site = extract_meta(html, "og:site_name")
         let author = extract_meta(html, "author")
         let excerpt = extract_meta(html, "description")
-        let body_text = extract_tag(html, "<article>", "</article>") ?? html.clone()
+        let art_body = extract_tag(html, "<article>", "</article>")
+        if (art_body is .None) && title.is_empty() {
+            fail books.import.ImportError.BadArticle { why: "Inkling found no article in it" }
+        }
+        let body_text = art_body ?? html.clone()
         let ch = books.book.Chapter { title: .None, text: "# $title\n\n$body_text\n" }
         let book = books.book.Book {
             id: id.clone(),
@@ -1037,6 +1041,7 @@ test "incoming saves, feeds, newsletters and highlights sync across devices" {
         let first = library_sync(api, mac.path())?
         assert first.imported.len() == 2
         for p in first.imported { let _ = mac_lib.add(p)? }
+        let _ = library_settle(api, first.settled.view_of())?
 
         let saved_opt: Option<books.library.Entry> = .None
         let letter_opt: Option<books.library.Entry> = .None
@@ -1109,6 +1114,7 @@ test "retry sends only the missing highlight batch then imports waiting article"
         let retried = library_sync(api, mac.path())?
         assert retried.imported.len() == 1
         assert retried.imported[0].title == "Tide"
+        let _ = library_settle(api, retried.settled.view_of())?
         assert library_sync(api, mac.path())? == LibraryOutcome {}
         let phone_out = library_sync(api, phone.path())?
         assert phone_out.highlights == [(tides.id.clone(), all)]
@@ -1145,6 +1151,7 @@ test "network failure after settling an incoming item never loses it" {
         assert partial.imported[0].title == "First"
         assert !partial.problems.is_empty()
         let _ = library.add(partial.imported[0])?
+        let _ = library_settle(api, partial.settled.view_of())?
 
         let rest = library_sync(api, dir.path())?
         assert rest.imported.len() == 1
@@ -1178,10 +1185,10 @@ test "readwise status offline in run never loses an incoming article" {
         defer { let _ = try dir.close() }
         let state = load_state(dir.path(), "mac")
 
-        assert (try run(mut sign_in, state, dir.path())) == .Err(Error.Offline)
+        assert (try run(mut sign_in, state, dir.path(), [])) == .Err(Error.Offline)
 
         // Because /v1/readwise ran before library_sync, the staged item wasn't settled yet and imports on retry.
-        let recovered = run(mut sign_in, state, dir.path())?
+        let recovered = run(mut sign_in, state, dir.path(), [])?
         assert recovered.library.imported.len() == 1
         assert recovered.library.imported[0].title == "Safe Save"
     }
@@ -1445,6 +1452,7 @@ test "readwise inbox epub/pdf, cover backfill, older server 404 highlights, bad 
         assert out1.imported.len() == 1
         assert out1.imported[0].format == books.book.Format.Pdf
         let _ = mac_lib.add(out1.imported[0])?
+        let _ = library_settle(api, out1.settled.view_of())?
 
         // 2. Cover backfill: upload book without cover, then add cover locally and re-sync.
         let b = make_test_book("CoverTest")
@@ -1518,6 +1526,190 @@ test "save_rotated never overwrites a signed-out or different-client sign-in" {
         old.save()?
         save_rotated(rotated)
         assert SignIn.load() == .Some(rotated)
+    }
+}
+
+test "an item this device cannot store waits and one nobody can read does not" {
+    let fake = Fake.memory()
+    defer fake.close()
+    let rng = std.sync.Shared.new_mutex(123u64)
+    defer std.sync.Shared.release_mutex(move rng)
+
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), FakeTransport(fake), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let api = fake_signed_api()?
+        let words = repeat_str("The tide came in slowly over the flats, and the birds lifted as it reached them. ", 8)
+        let html = "<html><head><title>Tide</title></head><body><article><h1>Tide</h1><p>$words</p></article></body></html>"
+        let _ = fake.stage_incoming("save", "queue", "https://shore.example/tide", .Some("Tide"), std.bytes.of_str(html).view_of())
+        let _ = fake.stage_incoming("save", "queue", "https://shore.example/empty", .Some("Empty"), std.bytes.of_str("<html></html>").view_of())
+        fake.stage_upload("9", "epub", std.bytes.of_str("no book").view_of())
+
+        let dir = std.r#test.TempDir.with_prefix("sync-blocked-")?
+        defer { let _ = try dir.close() }
+        // Files where the library's folders belong fail every write, as a full disk would.
+        let orig_block = std.path.join(dir.path(), "originals")
+        let inc_block = std.path.join(dir.path(), "incoming")
+        std.sys.Fs.write(orig_block, [])?
+        std.sys.Fs.write(inc_block, [])?
+
+        let failed = library_sync(api, dir.path())?
+        assert failed.imported.is_empty() && failed.settled.is_empty()
+        assert failed.problems.len() == 2
+        let st1 = fake.with { s => (s.inbox[0].state.clone(), s.incoming[0].state.clone(), s.incoming[1].state.clone()) }
+        assert st1 == ("waiting", "waiting", "failed")
+
+        std.sys.Fs.remove(orig_block)?
+        std.sys.Fs.remove(inc_block)?
+        let stored = library_sync(api, dir.path())?
+        assert stored.imported.len() == 1
+        let st2 = fake.with { s => (s.inbox[0].state.clone(), s.incoming[0].state.clone(), s.incoming[1].state.clone()) }
+        assert st2 == ("failed", "waiting", "failed")
+
+        let _ = library_settle(api, stored.settled.view_of())?
+        let st3 = fake.with { s => s.incoming[0].state.clone() }
+        assert st3 == "imported"
+    }
+}
+
+test "an import the index never got comes back until it does" {
+    let rng = std.sync.Shared.new_mutex(456u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), core.store.MemoryKeys(keys), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let root = std.r#test.TempDir.with_prefix("sync-retry-idx-")?
+        defer { let _ = try root.close() }
+        let server_file = std.path.join(root.path(), "server.json")
+        let mac_dir = std.path.join(root.path(), "mac")
+        let lib_dir = std.path.join(mac_dir, "library")
+        let words = repeat_str("The tide came in slowly over the flats, and the birds lifted as it reached them. ", 8)
+        let html = "<html><head><title>Tide</title></head><body><article><h1>Tide</h1><p>$words</p></article></body></html>"
+        let _ = stage_fake_incoming(server_file, StagedIncoming {
+            source: "save",
+            destination: "queue",
+            url: "https://shore.example/tide",
+            title: .Some("Tide"),
+            html,
+        })
+
+        let fake = Fake.at(server_file)
+        defer fake.close()
+        provide { FakeTransport(fake) } {
+            let lib = books.library.Library.open(lib_dir)?
+            let client = SyncClient.open_fake(mac_dir, "mac")
+            let sess = client.begin_sign_in("inkling://callback", "mac")?
+            defer sess.close()
+            let .Some(cb) = client.fake_callback_url(sess.url()) else { assert false; return }
+            client.finish_sign_in(sess, cb)?
+
+            // The app quits between the fetch and recording it.
+            let _dropped = client.fetch()?
+
+            // Then the index can't be written, twice, as on a full disk.
+            let index = std.path.join(lib_dir, "library.json")
+            for _ in 0u64..2u64 {
+                let pending = client.fetch()?
+                let kept: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(index)?) } catch { std.sys.IoError { .. } => .None }
+                let _ = try std.sys.Fs.remove(index)
+                std.sys.Fs.make_dir_all(index)?
+                assert (try client.apply(mut pending, mut lib, .None, [])) is .Err(_)
+                std.sys.Fs.remove_tree(index)?
+                if kept is .Some(b) {
+                    std.sys.Fs.write(index, b)?
+                }
+            }
+
+            let p1 = client.fetch()?
+            let r1 = client.apply(mut p1, mut lib, .None, [])?
+            assert r1.imported_count == 1u32
+            assert books.library.Library.open(lib_dir)?.entries().len == 1
+
+            let p2 = client.fetch()?
+            let r2 = client.apply(mut p2, mut lib, .None, [])?
+            assert r2.imported_count == 0u32
+        }
+    }
+}
+
+priv layer RefuseSettleOnce(fake: Fake, refused: std.sync.Shared<std.sync.Mutex<bool>>): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: Method, url: str, headers: [host.Header], _body_type: Option<str>, body: [u8]) -> Response fails { Error } {
+        if method == Method.Post && url.contains("/v1/incoming/") {
+            let first = std.sync.Shared.with_mutex(refused) { mut r =>
+                if !r { r = true; true } else { false }
+            }
+            if first {
+                return Response { status: 500u16, body: [] }
+            }
+        }
+        fake_handle_request(fake, method, url, headers, body)?
+    }
+}
+
+test "a refused settlement holds up nothing and is sent again" {
+    let fake = Fake.memory()
+    defer fake.close()
+    let rng = std.sync.Shared.new_mutex(789u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let refused = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move refused)
+
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), RefuseSettleOnce(fake, refused), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let words = repeat_str("The tide came in slowly over the flats, and the birds lifted as it reached them. ", 8)
+        let html = "<html><head><title>Tide</title></head><body><article><h1>Tide</h1><p>$words</p></article></body></html>"
+        let _ = fake.stage_incoming("save", "queue", "https://shore.example/tide", .Some("Tide"), std.bytes.of_str(html).view_of())
+
+        let begun = begin_sign_in(FAKE_SERVER, "inkling://callback", "test")?
+        let .Some(cb) = fake_way_back(begun.url) else { assert false; return }
+        let sign_in = begun.finish(cb)?
+        let dir = std.r#test.TempDir.with_prefix("sync-refuse-settle-")?
+        defer { let _ = try dir.close() }
+        let state = load_state(dir.path(), "mac")
+
+        let settled = run(mut sign_in, state, dir.path(), [])?.library.settled
+        assert settled.len() == 1
+        let _ = core.documents.Documents.new(dir.path()).write("note", "Written since.")?
+        let next = run(mut sign_in, state, dir.path(), settled.view_of())?
+        assert fake.with { s => s.documents.len() } == 1
+        assert next.unsettled == settled
+        assert next.library.imported.is_empty()
+        assert next.library.settled.is_empty()
+        assert run(mut sign_in, state, dir.path(), next.unsettled.view_of())?.unsettled.is_empty()
+        assert fake.with { s => s.incoming[0].state.clone() } == "imported"
+    }
+
+    // Same refusal through SyncClient.fetch/apply keeps the unsettled item queued for the next fetch.
+    let fake2 = Fake.memory()
+    defer fake2.close()
+    let refused2 = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move refused2)
+    let keys2 = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys2)
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), RefuseSettleOnce(fake2, refused2), core.store.MemoryKeys(keys2), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let words = repeat_str("The tide came in slowly over the flats, and the birds lifted as it reached them. ", 8)
+        let html = "<html><head><title>Tide2</title></head><body><article><h1>Tide2</h1><p>$words</p></article></body></html>"
+        let _ = fake2.stage_incoming("save", "queue", "https://shore.example/tide2", .Some("Tide2"), std.bytes.of_str(html).view_of())
+        let dir2 = std.r#test.TempDir.with_prefix("sync-client-refuse-")?
+        defer { let _ = try dir2.close() }
+        let lib2 = books.library.Library.open(std.path.join(dir2.path(), "library"))?
+        let client = SyncClient.open_fake(dir2.path(), "mac")
+        let sess = client.begin_sign_in("inkling://callback", "mac")?
+        defer sess.close()
+        let .Some(cb) = client.fake_callback_url(sess.url()) else { assert false; return }
+        client.finish_sign_in(sess, cb)?
+
+        let p1 = client.fetch()?
+        let r1 = client.apply(mut p1, mut lib2, .None, [])?
+        assert r1.imported_count == 1u32
+        // First settle attempt gets HTTP 500: SyncClient must keep it queued and not re-import it.
+        let p2 = client.fetch()?
+        let r2 = client.apply(mut p2, mut lib2, .None, [])?
+        assert r2.imported_count == 0u32
+        assert fake2.with { s => s.incoming[0].state.clone() } == "waiting"
+        // Next fetch retries settlement and server marks it imported.
+        let p3 = client.fetch()?
+        let r3 = client.apply(mut p3, mut lib2, .None, [])?
+        assert r3.imported_count == 0u32
+        assert fake2.with { s => s.incoming[0].state.clone() } == "imported"
     }
 }
 
