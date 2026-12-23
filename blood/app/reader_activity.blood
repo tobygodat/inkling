@@ -12,12 +12,21 @@ priv fn reader_uptime() -> f64 needs { native.Apple } {
     native.Apple.d(native.get(native.Apple.cls(c"NSProcessInfo"),c"processInfo"),native.Apple.sel(c"systemUptime"))
 }
 
+/// Convert the raw 64-bit signed NSInteger returned by `-[NSTimeZone secondsFromGMT]`
+/// into a signed offset in seconds, clamped to +/-24h.
+pub fn reader_tz_offset(raw_seconds:u64) -> i32 {
+    if raw_seconds<=86400 { raw_seconds.to_i32() }
+    else if raw_seconds>18446744073709465215 { -((18446744073709551615u64-raw_seconds).to_i32()+1) }
+    else { 0i32 }
+}
+
+pub fn reader_resolve_timezone(name:str,raw_seconds:u64) -> sources.TimeZone needs { std.sys.Fs } {
+    sources.TimeZone.load_iana(name) ?? sources.TimeZone.fixed(reader_tz_offset(raw_seconds))
+}
+
 pub fn reader_timezone() -> sources.TimeZone needs { native.Apple,std.sys.Fs } {
     let zone=native.get(native.Apple.cls(c"NSTimeZone"),c"localTimeZone")
-    let name=native.text(native.get(zone,c"name"))
-    let seconds=native.get(zone,c"secondsFromGMT").bits()
-    let offset=if seconds<=86400 { seconds.to_i32() } else if seconds>18446744073709465215 { -((18446744073709551615u64-seconds).to_i32()+1) } else { 0i32 }
-    sources.TimeZone.load_iana(name) ?? sources.TimeZone.fixed(offset)
+    reader_resolve_timezone(native.text(native.get(zone,c"name")),native.get(zone,c"secondsFromGMT").bits())
 }
 
 /// Keep monotonic times in the window. The on-disk format, midnight split,
@@ -38,10 +47,21 @@ pub fn reader_record(db:native.Obj,tag:u64) -> bool needs { native.Apple,std.sys
         save(db,"reader.deadline",session.deadline_ns.to_f64()/1e9)
     }
     if tag==217 && !item.is_empty() { history.finish(item,now,tz); changed=true }
-    if changed { history.save(dir) ?? return false }
+    if changed {
+        history.save(dir) ?? return false
+        native.put(db,"profile.history",native.string(history.to_json()))
+    }
     save(db,"reader.spent",history.seconds_for(item))
     if tag==218 { reader_week(db,history,now,tz) }
     true
+}
+
+pub fn reader_stop_tracking(db:native.Obj) needs { native.Apple,Library } {
+    if node(db,"reader.owner")==native.nil() { return }
+    if !Library.reader_change(db,215) { issue(db,"Reading history unavailable.") }
+    let _=native.get(node(db,"reader.timer"),c"invalidate")
+    reader_drop(db,"reader.timer")
+    reader_drop(db,"reader.owner")
 }
 
 pub fn reader_track(root:native.Obj) needs { native.Apple,Library } {
@@ -49,16 +69,13 @@ pub fn reader_track(root:native.Obj) needs { native.Apple,Library } {
     let db=store(root)
     let m=node(db,"reader.model")
     let front=value(db,"page")==1.0 && value(db,"target")==1.0 && value(db,"tab")!=2.0 &&
+        value(db,"pin")==0.0 && route(root).is_empty() &&
         value(db,"reader.panel")==0.0 && value(db,"asking")==0.0 && value(db,"adding")==0.0 &&
         value(db,"reader.paused")==0.0 && m!=native.nil() && node(m,"reader.goal")==native.nil()
     let id=if front { node(node(db,"reader.item"),"id") } else { native.nil() }
-    if node(db,"reader.owner")==id { return }
-    if node(db,"reader.owner")!=native.nil() {
-        if !Library.reader_change(db,215) { issue(db,"Reading history unavailable.") }
-        let _=native.get(node(db,"reader.timer"),c"invalidate")
-        reader_drop(db,"reader.timer")
-        reader_drop(db,"reader.owner")
-    }
+    let current=node(db,"reader.owner")
+    if (current==native.nil() && id==native.nil()) || (current!=native.nil() && id!=native.nil() && native.text(current)==native.text(id)) { return }
+    reader_stop_tracking(db)
     if id==native.nil() { return }
     let now=reader_uptime()
     native.put(db,"reader.owner",id)
@@ -67,15 +84,18 @@ pub fn reader_track(root:native.Obj) needs { native.Apple,Library } {
     let timer=native.Apple.timer(native.Apple.cls(c"NSTimer"),native.Apple.sel(c"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:"),15.0,root,native.Apple.sel(c"readerCheckpoint:"),native.nil(),true)
     native.put(db,"reader.timer",timer)
 }
+
 pub fn reader_interact(db:native.Obj) needs { native.Apple,Library } {
     if node(db,"reader.owner")!=native.nil() { let _=Library.reader_change(db,216) }
 }
+
 priv fn reader_week(db:native.Obj,history:sources.ReadingHistory,now:sources.Date,tz:sources.TimeZone) needs { native.Apple } {
     let end=tz.add_days(tz.start_of_day(now),value(db,"reader.week").to_i64()*7)
     let goal=value(db,"reader.goalMinutes").to_i64()
     let peak=std.f64.max(60.0,goal.to_f64()*60.0)
     let week=0.0f64
     let selected=value(db,"reader.day").to_u64()
+    let finished_all=Set.new<str>()
     let formatter=native.make(c"NSDateFormatter")
     for i in 0u64..7 {
         let date=tz.add_days(end,i.to_i64()-6)
@@ -84,112 +104,434 @@ priv fn reader_week(db:native.Obj,history:sources.ReadingHistory,now:sources.Dat
         week+=seconds
         peak=std.f64.max(peak,seconds)
         save(db,"reader.day$i",seconds)
-        for key in ["EEEEE","MMM d"] {
+        for id in d.finished.items_view() { let _=finished_all.insert(id.clone()) }
+        for key in ["EEEEE","MMM d","EEEE, MMM d","EEEE, d MMM"] {
             native.set(formatter,c"setDateFormat:",native.string(key))
             native.put(db,"reader.$key$i",native.send(formatter,c"stringFromDate:",native.date(date.to_unix_f64())))
         }
         if i!=selected { continue }
-        let entries=native.make(c"NSMutableArray")
-        for tab in 0u64..2 {
-            for index in 0u64..native.get(node(db,"items$tab"),c"count").bits() {
-                let item=entry(db,tab,index)
-                let id=native.text(node(item,"id"))
-                let .Some(time)=d.by_item.get_cloned(id) else { continue }
-                let row=native.make(c"NSMutableDictionary")
-                native.put(row,"reader.name",node(item,"title"))
-                native.put(row,"reader.time",native.string(reading_duration(time)))
-                save(row,"reader.tab",tab.to_f64())
-                save(row,"reader.index",index.to_f64())
-                native.set(entries,c"addObject:",row)
+        let items:Vec<(str,f64,bool)> = []
+        for id in d.by_item.keys_view() {
+            if d.by_item.get_cloned(id) is .Some(t) {
+                items.push((id.clone(),t,d.finished.contains(id)))
             }
+        }
+        for id in d.finished.items_view() {
+            if !d.by_item.contains(id) { items.push((id.clone(),0.0,true)) }
+        }
+        items.sort_by(|a:(str,f64,bool),b:(str,f64,bool)| -> Ordering {
+            if a.1>b.1 { .Less } else if a.1<b.1 { .Greater }
+            else if a.0>b.0 { .Less } else if a.0<b.0 { .Greater } else { .Equal }
+        })
+        let all=node(db,"sources.all")
+        let all_count=native.get(all,c"count").bits()
+        let entries=native.make(c"NSMutableArray")
+        for pair in items {
+            let (id,time,done)=pair
+            let found=native.nil()
+            for j in 0u64..all_count {
+                let cand=native.send(all,c"objectAtIndex:",native.num(j))
+                if native.text(node(cand,"id"))==id { found=cand; break }
+            }
+            let row=native.make(c"NSMutableDictionary")
+            native.put(row,"reader.id",native.string(id))
+            if found!=native.nil() {
+                native.put(row,"reader.name",node(found,"title"))
+                save(row,"reader.article",value(found,"settings.article"))
+                save(row,"reader.exists",1.0)
+            } else {
+                native.put(row,"reader.name",native.string("Removed item"))
+                save(row,"reader.article",0.0)
+                save(row,"reader.exists",0.0)
+            }
+            native.put(row,"reader.time",native.string(reading_duration(time)))
+            save(row,"reader.finished",if done { 1.0 } else { 0.0 })
+            native.set(entries,c"addObject:",row)
         }
         native.put(db,"reader.entries",entries)
     }
     save(db,"reader.peak",peak)
     save(db,"reader.weekTime",week)
     save(db,"reader.streak",history.streak(end,goal,tz).to_f64())
+    save(db,"reader.finishedCount",finished_all.len().to_f64())
 }
 
-/// Entry point for Profile and pinned activity.
+priv fn activity_redraw(root:native.Obj) needs { native.Apple,Library } {
+    if value(store(root),"pin")>0.0 { refresh(root,false) } else { redraw(root) }
+}
+
+priv fn activity_goal_menu(root:native.Obj,current:u64) -> native.Obj needs { native.Apple } {
+    let options=[0u64,5,10,15,20,30,45,60,90,120]
+    let items=native.make(c"NSMutableArray")
+    for i in 0u64..options.len() {
+        let n=options[i]
+        let title=if n==0 { "Off" } else { "$n min" }
+        let ctx=native.make(c"NSObject")
+        native.Apple.associate(ctx,native.Apple.sel(c"inkRoot"),root,1)
+        native.Apple.associate(ctx,native.Apple.sel(c"inkTag"),native.number((271+i).to_f64()),1)
+        let block=native.Apple.auto(native.Apple.context_block(native.Apple.form_callback(),ctx))
+        let action=native.msg_four(native.Apple.cls(c"UIAction"),native.Apple.sel(c"actionWithTitle:image:identifier:handler:"),native.string(title),native.nil(),native.nil(),block)
+        if n==current { native.set(action,c"setState:",native.num(1)) }
+        native.set(items,c"addObject:",action)
+    }
+    native.menu("Daily goal",items)
+}
+
+/// Unified Reading Activity form reached from Profile and from a pinned tab.
+pub fn reader_activity_form(f:Form) -> f64 needs { native.Apple } {
+    let db=f.db
+    let root=f.root
+    let p=f.p
+    let w=f.w
+    let host=if value(db,"pin")>0.0 { node(db,"shortcut") } else { top(root) }
+    if node(db,"reader.activityHost")!=host {
+        native.put(db,"reader.activityHost",host)
+        save(db,"reader.week",0.0)
+        save(db,"reader.day",6.0)
+        save(db,"reader.goalMinutes",std.f64.min(120.0,std.f64.max(0.0,value(native.preferences(),"inkling.dailyReadingMinutes"))))
+    }
+    let raw=native.text(node(db,"profile.history"))
+    let history=if raw.is_empty() { sources.ReadingHistory.new() } else { sources.ReadingHistory.from_json(raw) ?? {
+        let _=f.words("Your reading history couldn’t be opened. The original file is still on this iPhone.",20.0,80.0,false)
+        return 120.0
+    } }
+    let zone=native.get(native.Apple.cls(c"NSTimeZone"),c"localTimeZone")
+    let tz=sources.TimeZone.fixed(reader_tz_offset(native.get(zone,c"secondsFromGMT").bits()))
+    let now=sources.Date.from_unix_f64(native.Apple.d(native.get(native.Apple.cls(c"NSDate"),c"date"),native.Apple.sel(c"timeIntervalSince1970")))
+    if value(db,"reader.weekReady")==0.0 {
+        reader_week(db,history,now,tz)
+    }
+    save(db,"reader.weekReady",0.0)
+    let y=8.0f64
+    let range="${native.text(node(db,"reader.MMM d0"))} – ${native.text(node(db,"reader.MMM d6"))}"
+    let header=native.label(f.doc,native.frame(20.0,y,w-128.0,44.0),range,"SourceSerif4-Semibold",19.0,p.ink)
+    place(header,20.0,y,w-128.0,44.0)
+    let prev=native.button(f.doc,native.frame(w-108.0,y,44.0,44.0),"‹",p.ground,p.ink,"Inter-Medium",20.0)
+    native.wire(prev,native.Target { receiver:root,selector:native.Apple.sel(c"act:") },261)
+    native.identify(prev,"activity-previous","Previous week")
+    place(prev,w-108.0,y,44.0,44.0)
+    let next=native.button(f.doc,native.frame(w-64.0,y,44.0,44.0),"›",p.ground,p.ink,"Inter-Medium",20.0)
+    native.wire(next,native.Target { receiver:root,selector:native.Apple.sel(c"act:") },262)
+    native.identify(next,"activity-next","Next week")
+    place(next,w-64.0,y,44.0,44.0)
+    if value(db,"reader.week")==0.0 {
+        native.set(next,c"setEnabled:",native.nil())
+        alpha(next,native.OPACITY_DISABLED)
+    }
+    y+=44.0
+    let goal=value(db,"reader.goalMinutes").to_u64()
+    if goal>0 {
+        let dash=box(db,f.doc,"reader.goalLegend")
+        native.fill(dash,p.muted,0.0)
+        place(dash,20.0,y+11.0,25.0,1.0)
+        let gl=native.label(f.doc,native.frame(53.0,y,w-73.0,22.0),"$goal min daily goal","Inter-Regular",12.5,p.muted)
+        place(gl,53.0,y,w-73.0,22.0)
+        y+=24.0
+    }
+    y+=12.0
+    let chart_w=std.f64.max(308.0,w-40.0)
+    let chart=box(db,f.doc,"reader.chart")
+    native.fill(chart,p.ground,0.0)
+    place(chart,20.0,y,chart_w,148.0)
+    let pan=native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIPanGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),root,native.Apple.sel(c"readerActivityItem:")))
+    native.set(chart,c"addGestureRecognizer:",pan)
+    let peak=std.f64.max(60.0,value(db,"reader.peak"))
+    let bar_h=102.0f64
+    if goal>0 {
+        let gy=bar_h*(1.0-goal.to_f64()*60.0/peak)
+        let rule=box(db,chart,"reader.goalRule")
+        native.fill(rule,p.muted,0.0)
+        alpha(rule,0.45)
+        native.set(rule,c"setUserInteractionEnabled:",native.nil())
+        place(rule,0.0,gy,chart_w,1.0)
+    }
+    let day=value(db,"reader.day").to_u64()
+    let cell=chart_w/7.0
+    for i in 0u64..7 {
+        let active=i==day
+        let seconds=value(db,"reader.day$i")
+        let b=native.button(chart,native.frame(cell*i.to_f64(),0.0,cell,148.0),"",p.ground,p.ink,"Inter-Medium",14.0)
+        native.wire(b,native.Target { receiver:root,selector:native.Apple.sel(c"act:") },263+i)
+        native.set(b,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+        native.set(b,c"setSelected:",native.num(if active { 1 } else { 0 }))
+        native.identify(b,"activity-day-$i",native.text(node(db,"reader.EEEE, MMM d$i")))
+        native.set(b,c"setAccessibilityValue:",native.string(reading_duration(seconds)))
+        place(b,cell*i.to_f64(),0.0,cell,148.0)
+        native.put(db,"reader.dayBtn$i",b)
+        let track=native.box(b,native.frame((cell-15.0)/2.0,0.0,15.0,bar_h),p.segment,7.5)
+        native.set(track,c"setUserInteractionEnabled:",native.nil())
+        if seconds>0.0 {
+            let bh=std.f64.max(5.0,seconds/peak*bar_h)
+            let fill=native.box(track,native.frame(0.0,bar_h-bh,15.0,bh),native.progress(p),7.5)
+            native.set(fill,c"setUserInteractionEnabled:",native.nil())
+        }
+        let dot=native.box(b,native.frame((cell-31.0)/2.0,bar_h+8.0,31.0,31.0),if active { native.navigation(p) } else { p.ground },15.5)
+        native.set(dot,c"setUserInteractionEnabled:",native.nil())
+        hidden(dot,!active)
+        native.put(db,"reader.dayDot$i",dot)
+        let letter=native.label(b,native.frame((cell-31.0)/2.0,bar_h+8.0,31.0,31.0),native.text(node(db,"reader.EEEEE$i")),"Inter-SemiBold",12.5,if active { p.ground } else { p.muted })
+        native.set(letter,c"setTextAlignment:",native.num(1))
+        native.set(letter,c"setUserInteractionEnabled:",native.nil())
+        native.set(letter,c"setIsAccessibilityElement:",native.nil())
+        place(letter,(cell-31.0)/2.0,bar_h+8.0,31.0,31.0)
+        native.put(db,"reader.dayLbl$i",letter)
+    }
+    y+=148.0+24.0
+    let streak=value(db,"reader.streak").to_u64()
+    let finished_n=value(db,"reader.finishedCount").to_u64()
+    let col_w=(w-40.0)/3.0
+    let values=[reading_duration(value(db,"reader.weekTime")),"$streak ${if streak==1 { "day" } else { "days" }}","$finished_n"]
+    let titles=["Reading time","Streak","Finished"]
+    for i in 0u64..3 {
+        let mx=20.0+col_w*i.to_f64()
+        let mv=native.label(f.doc,native.frame(mx,y,col_w-8.0,26.0),values[i],"SourceSerif4-Semibold",19.0,p.ink)
+        place(mv,mx,y,col_w-8.0,26.0)
+        let mt=native.label(f.doc,native.frame(mx,y+28.0,col_w-8.0,18.0),titles[i],"Inter-Regular",12.5,p.muted)
+        place(mt,mx,y+28.0,col_w-8.0,18.0)
+    }
+    y+=48.0+24.0
+    let div=box(db,f.doc,"reader.actDiv1")
+    native.fill(div,p.hairline,0.0)
+    place(div,20.0,y,w-40.0,0.5)
+    y+=24.0
+    let day_title=if day==6 && value(db,"reader.week")==0.0 { "Today" } else { native.text(node(db,"reader.EEEE, d MMM$day")) }
+    let d_sec=value(db,"reader.day$day")
+    let dh=native.label(f.doc,native.frame(20.0,y,w-150.0,28.0),day_title,"SourceSerif4-Semibold",19.0,p.ink)
+    place(dh,20.0,y,w-150.0,28.0)
+    native.put(db,"reader.dayHeading",dh)
+    let dt=native.label(f.doc,native.frame(w-124.0,y+2.0,104.0,26.0),reading_duration(d_sec),"Inter-Medium",15.0,p.ink)
+    native.set(dt,c"setTextAlignment:",native.num(2))
+    native.identify(dt,"activity-time",reading_duration(d_sec))
+    place(dt,w-124.0,y+2.0,104.0,26.0)
+    native.put(db,"reader.dayTime",dt)
+    y+=36.0
+    if goal>0 {
+        let pct=std.f64.min(1.0,d_sec/(goal.to_f64()*60.0))
+        let gt=box(db,f.doc,"reader.goalTrack")
+        native.fill(gt,p.segment,2.0)
+        place(gt,20.0,y,w-40.0,4.0)
+        let gf=box(db,gt,"reader.goalFill")
+        native.fill(gf,native.progress(p),2.0)
+        place(gf,0.0,0.0,(w-40.0)*pct,4.0)
+        y+=16.0
+    }
+    let entries=node(db,"reader.entries")
+    let entry_count=native.get(entries,c"count").bits()
+    if entry_count==0 {
+        let empty=native.label(f.doc,native.frame(20.0,y,w-40.0,32.0),"No reading recorded.","Inter-Regular",15.0,p.muted)
+        place(empty,20.0,y,w-40.0,32.0)
+        y+=40.0
+    } else {
+        for i in 0u64..entry_count {
+            let row=native.send(entries,c"objectAtIndex:",native.num(i))
+            let id=native.text(node(row,"reader.id"))
+            let name=native.text(node(row,"reader.name"))
+            let time=native.text(node(row,"reader.time"))
+            let done=value(row,"reader.finished")==1.0
+            let is_article=value(row,"reader.article")==1.0
+            let exists=value(row,"reader.exists")==1.0
+            let b=native.button(f.doc,native.frame(20.0,y,w-40.0,48.0),"",p.ground,p.ink,"SourceSerif4-Regular",17.0)
+            native.set(b,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+            native.wire(b,native.Target { receiver:root,selector:native.Apple.sel(c"act:") },757)
+            native.Apple.associate(b,native.Apple.sel(c"inkValue"),native.string(id),1)
+            let acc_id=if exists { "activity-item-$name" } else { "activity-item-$id" }
+            let acc_label=if done { "Finished, $name, $time" } else { "$name, $time" }
+            native.identify(b,acc_id,acc_label)
+            if !exists { native.set(b,c"setEnabled:",native.nil()) }
+            place(b,20.0,y,w-40.0,48.0)
+            let sym=if done { "checkmark" } else if is_article { "doc.text" } else { "book.closed" }
+            let icon=image(db,b,"reader.actIcon$i",sym,true)
+            native.set(icon,c"setTintColor:",native.color(p.muted))
+            native.set(icon,c"setUserInteractionEnabled:",native.nil())
+            place(icon,0.0,14.0,20.0,20.0)
+            let tl=native.label(b,native.frame(32.0,4.0,w-142.0,40.0),name,"SourceSerif4-Regular",17.0,p.ink)
+            native.set(tl,c"setNumberOfLines:",native.num(2))
+            native.set(tl,c"setUserInteractionEnabled:",native.nil())
+            native.set(tl,c"setIsAccessibilityElement:",native.nil())
+            place(tl,32.0,4.0,w-142.0,40.0)
+            let rl=native.label(b,native.frame(w-110.0,4.0,70.0,40.0),time,"Inter-Regular",12.5,p.muted)
+            native.set(rl,c"setTextAlignment:",native.num(2))
+            native.set(rl,c"setUserInteractionEnabled:",native.nil())
+            native.set(rl,c"setIsAccessibilityElement:",native.nil())
+            place(rl,w-110.0,4.0,70.0,40.0)
+            y+=50.0
+        }
+    }
+    f.rule(y)
+    y+=24.0
+    let goal_text=if goal==0 { "Off" } else { "$goal min" }
+    let gb=native.button(f.doc,native.frame(20.0,y,w-40.0,48.0),"",p.ground,p.ink,"Inter-Medium",15.0)
+    native.set(gb,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+    native.identify(gb,"reading-goal","Daily goal, $goal_text")
+    native.set(gb,c"setAccessibilityValue:",native.string(""))
+    native.set(gb,c"setMenu:",activity_goal_menu(root,goal))
+    native.set(gb,c"setShowsMenuAsPrimaryAction:",native.num(1))
+    place(gb,20.0,y,w-40.0,48.0)
+    let g_left=native.label(gb,native.frame(0.0,0.0,(w-40.0)*0.5,48.0),"Daily goal","Inter-Regular",15.0,p.ink)
+    native.set(g_left,c"setUserInteractionEnabled:",native.nil())
+    native.set(g_left,c"setIsAccessibilityElement:",native.nil())
+    place(g_left,0.0,0.0,(w-40.0)*0.5,48.0)
+    let g_right=native.label(gb,native.frame((w-40.0)*0.5,0.0,(w-40.0)*0.5-22.0,48.0),goal_text,"Inter-Regular",15.0,p.muted)
+    native.set(g_right,c"setTextAlignment:",native.num(2))
+    native.set(g_right,c"setUserInteractionEnabled:",native.nil())
+    native.set(g_right,c"setIsAccessibilityElement:",native.nil())
+    place(g_right,(w-40.0)*0.5,0.0,(w-40.0)*0.5-22.0,48.0)
+    let chevrons=image(db,gb,"reader.goalChevrons","chevron.up.chevron.down",true)
+    native.set(chevrons,c"setTintColor:",native.color(p.muted))
+    native.set(chevrons,c"setUserInteractionEnabled:",native.nil())
+    place(chevrons,w-56.0,16.0,14.0,16.0)
+    y+=56.0
+    let note=native.label(f.doc,native.frame(20.0,y,w-40.0,56.0),"Time stays on this iPhone. The timer pauses when you leave the page or after two minutes without interaction.","Inter-Regular",12.5,p.muted)
+    native.set(note,c"setNumberOfLines:",native.nil())
+    place(note,20.0,y,w-40.0,56.0)
+    y+72.0
+}
+
+/// Entry point for Profile, pinned activity, and activity controls (tags 260–280).
 pub fn reader_activity(root:native.Obj,tag:u64) needs { native.Apple,Library } {
     let db=store(root)
-    if tag==260 { save(db,"reader.week",0.0); save(db,"reader.day",6.0); save(db,"reader.goalMinutes",std.f64.min(120.0,std.f64.max(0.0,value(native.preferences(),"inkling.dailyReadingMinutes")))) }
+    if tag==260 {
+        reader_drop(db,"reader.activityHost")
+        push_form(root,"activity","Reading activity")
+        return
+    }
     if tag==261 { save(db,"reader.week",std.f64.max(-5200.0,value(db,"reader.week")-1.0)) }
     if tag==262 { save(db,"reader.week",std.f64.min(0.0,value(db,"reader.week")+1.0)) }
     if tag>=263 && tag<=269 { save(db,"reader.day",(tag-263).to_f64()) }
     let options=[0u64,5,10,15,20,30,45,60,90,120]
     if tag>=271 && tag<=280 {
         save(db,"reader.goalMinutes",options[tag-271].to_f64())
-        if !native.snapshots() { native.put(native.preferences(),"inkling.dailyReadingMinutes",node(db,"reader.goalMinutes")) }
-    }
-    let nav=native.get(native.get(root,c"nextResponder"),c"navigationController")
-    let controller=if tag==260 { native.make(c"UIViewController") } else { native.get(nav,c"topViewController") }
-    let view=native.get(controller,c"view")
-    let _=native.get(native.send(view,c"viewWithTag:",native.num(299)),c"removeFromSuperview")
-    let scroll=native.view(.Scroll,bounds(root))
-    native.set(scroll,c"setTag:",native.num(299))
-    native.set(scroll,c"setAutoresizingMask:",native.num(18))
-    native.add(view,scroll)
-    let p=if native.system_dark(root) { native.DARK } else { native.LIGHT }
-    native.fill(view,p.ground,0.0)
-    native.set(controller,c"setTitle:",native.string("Reading activity"))
-    if tag==260 { let _=native.msg_two(nav,native.Apple.sel(c"pushViewController:animated:"),controller,native.num(1)) }
-    let w=bounds(root).w
-    if !Library.reader_change(db,218) { reader_label(scroll,p,native.frame(20.0,20.0,w-40.0,60.0),"","History unavailable",16.0); return }
-    let range="${native.text(node(db,"reader.MMM d0"))} – ${native.text(node(db,"reader.MMM d6"))}"
-    reader_label(scroll,p,native.frame(20.0,12.0,w-130.0,44.0),"",range,19.0)
-    let _=reader_button(root,scroll,p,native.frame(w-106.0,12.0,44.0,44.0),"activity-previous","‹",261)
-    let next=reader_button(root,scroll,p,native.frame(w-60.0,12.0,44.0,44.0),"activity-next","›",262)
-    if value(db,"reader.week")==0.0 { native.set(next,c"setEnabled:",native.nil()) }
-    let day=value(db,"reader.day").to_u64()
-    for i in 0u64..7 {
-        let cell=std.f64.max(44.0,(w-24.0)/7.0)
-        let x=12.0+cell*i.to_f64()
-        let b=reader_button(root,scroll,p,native.frame(x,65.0,cell,150.0),"activity-day-$i","",263+i)
-        tint(b,p,i==day)
-        let seconds=value(db,"reader.day$i")
-        native.identify(b,"activity-day-$i",native.text(node(db,"reader.MMM d$i")))
-        native.set(b,c"setAccessibilityValue:",native.string(reading_duration(seconds)))
-        let bar=native.box(b,native.frame((cell-15.0)/2.0,4.0,15.0,102.0),p.segment,7.5)
-        native.set(bar,c"setUserInteractionEnabled:",native.nil())
-        let height=std.f64.max(5.0,seconds/value(db,"reader.peak")*102.0)
-        if seconds>0.0 { let _=native.box(bar,native.frame(0.0,102.0-height,15.0,height),native.progress(p),7.5) }
-        reader_label(b,p,native.frame(cell/2.0-6.0,110.0,22.0,32.0),"",native.text(node(db,"reader.EEEEE$i")),14.0)
-    }
-    reader_label(scroll,p,native.frame(20.0,230.0,w-40.0,42.0),"","Reading time   ${reading_duration(value(db,"reader.weekTime"))}     Streak   ${value(db,"reader.streak").to_u64()} days",15.0)
-    reader_label(scroll,p,native.frame(20.0,284.0,w-150.0,44.0),"",if day==6 && value(db,"reader.week")==0.0 { "Today" } else { native.text(node(db,"reader.MMM d$day")) },19.0)
-    reader_label(scroll,p,native.frame(w-120.0,284.0,110.0,44.0),"activity-time",reading_duration(value(db,"reader.day$day")),16.0)
-    let entries=node(db,"reader.entries")
-    let y=334.0f64
-    for i in 0u64..native.get(entries,c"count").bits() {
-        let row=native.send(entries,c"objectAtIndex:",native.num(i))
-        let name=native.text(node(row,"reader.name"))
-        let b=native.button(scroll,native.frame(20.0,y,w-40.0,52.0),"$name   ${native.text(node(row,"reader.time"))}",p.surface,p.ink,"SourceSerif4-Regular",17.0)
-        native.set(b,c"setTag:",native.num(i))
-        native.action(b,root,c"readerActivityItem:")
-        native.identify(b,"activity-item-$name",name)
-        y+=56.0
-    }
-    let goal=value(db,"reader.goalMinutes").to_u64()
-    let _=reader_button(root,scroll,p,native.frame(20.0,y,w-40.0,50.0),"reading-goal",if goal==0 { "Daily goal   Off" } else { "Daily goal   $goal min" },270)
-    y+=54.0
-    if tag==270 {
-        for i in 0u64..10 {
-            let n=options[i]
-            let _=reader_button(root,scroll,p,native.frame(24.0,y,w-48.0,48.0),"",if n==0 { "Off" } else { "$n min" },271+i)
-            y+=48.0
+        if native.phone() || !native.snapshots() {
+            native.put(native.preferences(),"inkling.dailyReadingMinutes",node(db,"reader.goalMinutes"))
         }
     }
-    native.Apple.size(scroll,native.Apple.sel(c"setContentSize:"),native.Size { w,h:y+80.0 })
+    if Library.reader_change(db,218) { save(db,"reader.weekReady",1.0) }
+    activity_redraw(root)
 }
 
-pub fn reader_activity_item(root:native.Obj,sender:native.Obj) needs { native.Apple,Library,Settings } {
-    let entries=node(store(root),"reader.entries")
+/// Handles horizontal day-scrubbing on the 7-day chart as well as direct item taps.
+pub fn reader_activity_item(root:native.Obj,sender:native.Obj) needs { native.Apple,Library } {
+    let db=store(root)
+    if native.send(sender,c"isKindOfClass:",native.Apple.cls(c"UIPanGestureRecognizer")).bits()!=0 {
+        let state=native.get(sender,c"state").bits()
+        if state!=1 && state!=2 && state!=3 { return }
+        let chart=native.get(sender,c"view")
+        let cw=bounds(chart).w
+        if cw<=0.0 { return }
+        let tr=native.Apple.point(sender,native.Apple.sel(c"translationInView:"),chart)
+        if state==1 && std.f64.abs(tr.h)>std.f64.abs(tr.w) { return }
+        let pt=native.Apple.point(sender,native.Apple.sel(c"locationInView:"),chart).w
+        let raw=(pt/cw*7.0).to_i64()
+        let idx=std.num.clamp(raw,0i64,6i64).to_u64()
+        let prev=value(db,"reader.day").to_u64()
+        if idx!=prev {
+            save(db,"reader.day",idx.to_f64())
+            let p=if value(db,"night")>0.0 { native.DARK } else { native.LIGHT }
+            for i in 0u64..7 {
+                let active=i==idx
+                native.set(node(db,"reader.dayBtn$i"),c"setSelected:",native.num(if active { 1 } else { 0 }))
+                hidden(node(db,"reader.dayDot$i"),!active)
+                native.set(node(db,"reader.dayLbl$i"),c"setTextColor:",native.color(if active { p.ground } else { p.muted }))
+            }
+            let d_sec=value(db,"reader.day$idx")
+            let dur=reading_duration(d_sec)
+            let dt=node(db,"reader.dayTime")
+            text(dt,native.string(dur))
+            native.identify(dt,"activity-time",dur)
+        }
+        if state==3 { activity_redraw(root) }
+        return
+    }
+    let entries=node(db,"reader.entries")
     let i=native.get(sender,c"tag")
     if i.bits()>=native.get(entries,c"count").bits() { return }
     let row=native.send(entries,c"objectAtIndex:",i)
-    let nav=native.get(native.get(root,c"nextResponder"),c"navigationController")
-    let _=native.send(nav,c"popToRootViewControllerAnimated:",native.num(1))
-    switch_tab(root,value(row,"reader.tab").to_u64()+1)
-    open_row(root,1000+value(row,"reader.index").to_u64())
+    native.put(db,"profile.value",node(row,"reader.id"))
+    let v=native.make(c"UIButton")
+    native.set(v,c"setTag:",native.num(757))
+    native.set(root,c"act:",v)
+}
+
+test "reader_timezone handles west of Greenwich, half-hour, 45-minute and out-of-range offsets" {
+    assert reader_tz_offset(0u64) == 0i32
+    assert reader_tz_offset(3600u64) == 3600i32
+    // Half-hour and 45-minute east of Greenwich: India (+05:30), Nepal (+05:45)
+    assert reader_tz_offset(19800u64) == 19800i32
+    assert reader_tz_offset(20700u64) == 20700i32
+    assert reader_tz_offset(86400u64) == 86400i32
+    // West of Greenwich (two's-complement negative NSInteger):
+    // UTC-5 (-18000), UTC-8 (-28800), UTC-3:30 Newfoundland (-12600), UTC-9:30 Marquesas (-34200), -86400
+    assert reader_tz_offset(18446744073709533616u64) == -18000i32
+    assert reader_tz_offset(18446744073709522816u64) == -28800i32
+    assert reader_tz_offset(18446744073709539016u64) == -12600i32
+    assert reader_tz_offset(18446744073709517416u64) == -34200i32
+    assert reader_tz_offset(18446744073709465216u64) == -86400i32
+    // Out-of-range values fall back safely to 0
+    assert reader_tz_offset(86401u64) == 0i32
+    assert reader_tz_offset(18446744073709465215u64) == 0i32
+
+    provide { std.sys.MemFs } {
+        // Non-IANA fallback uses the signed fixed offset (west of Greenwich & half-hour zones).
+        let ny_fixed = reader_resolve_timezone("GMT-0500", 18446744073709533616u64)
+        assert ny_fixed.offset_at(1_767_225_600i64) == -18000i64
+        // 2026-01-01 04:59:00 UTC is 2025-12-31 23:59:00 in UTC-5; 05:00:00 UTC is 2026-01-01 00:00:00.
+        let before_ny = sources.Date.from_unix_f64(1_767_243_540.0)
+        let after_ny = sources.Date.from_unix_f64(1_767_243_600.0)
+        assert ny_fixed.day_key(before_ny) == 20251231i64
+        assert ny_fixed.day_key(after_ny) == 20260101i64
+
+        let nfld_fixed = reader_resolve_timezone("GMT-0330", 18446744073709539016u64)
+        assert nfld_fixed.offset_at(1_767_225_600i64) == -12600i64
+        // 2026-01-01 03:29:00 UTC is 2025-12-31 23:59:00 in UTC-3:30; 03:30:00 UTC is 2026-01-01 00:00:00.
+        assert nfld_fixed.day_key(sources.Date.from_unix_f64(1_767_238_140.0)) == 20251231i64
+        assert nfld_fixed.day_key(sources.Date.from_unix_f64(1_767_238_200.0)) == 20260101i64
+
+        let ist_fixed = reader_resolve_timezone("GMT+0530", 19800u64)
+        assert ist_fixed.offset_at(1_767_225_600i64) == 19800i64
+        // 2025-12-31 18:29:00 UTC is 2025-12-31 23:59:00 in UTC+5:30; 18:30:00 UTC is 2026-01-01 00:00:00.
+        assert ist_fixed.day_key(sources.Date.from_unix_f64(1_767_205_740.0)) == 20251231i64
+        assert ist_fixed.day_key(sources.Date.from_unix_f64(1_767_205_800.0)) == 20260101i64
+    }
+
+    provide { std.sys.Host } {
+        // Real system IANA zones west of Greenwich and half-hour zones.
+        let st_johns = reader_resolve_timezone("America/St_Johns", 18446744073709539016u64)
+        assert st_johns.offset_at(1_767_225_600i64) == -12600i64
+        let kolkata = reader_resolve_timezone("Asia/Kolkata", 19800u64)
+        assert kolkata.offset_at(1_767_225_600i64) == 19800i64
+        let chicago = reader_resolve_timezone("America/Chicago", 18446744073709530016u64)
+        assert chicago.offset_at(1_767_225_600i64) == -21600i64
+    }
+}
+
+test "reading sessions split across local midnight in west and half-hour zones and keep two quick books separate" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("hist")?
+        let tz = reader_resolve_timezone("GMT-0330", 18446744073709539016u64)
+        let history = sources.ReadingHistory.load("hist")?
+        // Book A read across local midnight in UTC-3:30:
+        // 2026-01-01 03:29:30 UTC (23:59:30 local) to 03:30:45 UTC (00:00:45 local) = 30s + 45s.
+        let t0 = 1_000_000_000_000i64
+        let a = sources.ReadingSession.new("book-a", t0)
+        let end_a_wall = sources.Date.from_unix_f64(1_767_238_245.0)
+        assert a.record(mut history, t0 + 75_000_000_000i64, end_a_wall, tz, false)
+        history.save("hist")?
+
+        // Book B opened immediately after Book A for 20s on the new day.
+        let b = sources.ReadingSession.new("book-b", t0 + 75_000_000_000i64)
+        let end_b_wall = sources.Date.from_unix_f64(1_767_238_265.0)
+        assert b.record(mut history, t0 + 95_000_000_000i64, end_b_wall, tz, false)
+        history.save("hist")?
+
+        // Reload as after a kill or restart and verify both days and both books.
+        let reloaded = sources.ReadingHistory.load("hist")?
+        let dec31 = reloaded.day(sources.Date.from_unix_f64(1_767_238_140.0), tz)
+        let jan01 = reloaded.day(sources.Date.from_unix_f64(1_767_238_200.0), tz)
+        assert std.f64.abs((dec31.by_item.get_cloned("book-a") ?? 0.0) - 30.0) < 0.01
+        assert std.f64.abs((jan01.by_item.get_cloned("book-a") ?? 0.0) - 45.0) < 0.01
+        assert std.f64.abs((jan01.by_item.get_cloned("book-b") ?? 0.0) - 20.0) < 0.01
+        assert dec31.by_item.get_cloned("book-b") is .None
+        assert std.f64.abs(reloaded.seconds_for("book-a") - 75.0) < 0.01
+        assert std.f64.abs(reloaded.seconds_for("book-b") - 20.0) < 0.01
+    }
 }
