@@ -330,6 +330,39 @@ priv fn chapter_texts(epub: Vec<u8>) -> str needs { std.sys.Random } {
     }
 }
 
+/// Overwrites one byte of the archive index's record for `name`.
+priv fn patch_index(mut epub: Vec<u8>, name: str, offset: u64, value: u8) {
+    let at = epub.len() - 22
+    loop {
+        at -= 1
+        if epub[at] == 'P' && epub[at + 1] == 'K' && epub[at + 2] == 1u8 && epub[at + 3] == 2u8
+            && std.bytes.eq(epub.view_of()[at + 46..at + 46 + name.len()], std.bytes.of_str(name).view_of())
+        { break }
+    }
+    epub[at + offset] = value
+}
+
+test "damaged, locked and oversized chapters are never shown as text" {
+    provide { std.sys.Random.Fixed } {
+        // Bytes 8, 16 and 24 of a record start its flags, checksum and size.
+        let locked = small_epub([])?
+        patch_index(mut locked, "a.xhtml", 8, 1u8)
+        assert chapter_texts(locked) == "refused: it has no readable text"
+        let damaged = small_epub([])?
+        patch_index(mut damaged, "a.xhtml", 16, 0u8)
+        patch_index(mut damaged, "a.xhtml", 17, 0u8)
+        assert chapter_texts(damaged) == "refused: it has no readable text"
+        let damaged_stored = small_epub([])?
+        patch_index(mut damaged_stored, "c.opf", 16, 0u8)
+        patch_index(mut damaged_stored, "c.opf", 17, 0u8)
+        assert chapter_texts(damaged_stored) == "refused: its package file c.opf is missing"
+        // Over a limit the whole book is refused, so no chapter goes missing unseen.
+        let huge = small_epub([])?
+        patch_index(mut huge, "a.xhtml", 27, 0x40u8)
+        assert chapter_texts(huge) == "refused: it exceeds the maximum supported EPUB size"
+    }
+}
+
 test "an odd or unusable entry costs only itself, not the book" {
     provide { std.sys.Random.Fixed } {
         let plain = small_epub([])?
