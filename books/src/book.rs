@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 /// Which parser wrote a stored book. A book written by an older one is parsed again from its
 /// original file, kept in `originals/`, when there is one. Bump it when a parse would come out
 /// meaningfully different.
-pub const PARSER: u32 = 1;
+pub const PARSER: u32 = 2;
 
 /// A book's identity: a hex digest of the imported file's bytes, so importing the same file
 /// twice finds the existing book.
@@ -52,6 +52,14 @@ pub struct Book {
     pub source: Option<Box<Source>>,
 }
 
+impl Book {
+    /// Whether [`PARSER`] would read the book as it is stored. Only EPUBs read differently since 1,
+    /// so a PDF from then isn't parsed again.
+    pub fn is_current(&self) -> bool {
+        self.parser >= if self.format == Format::Epub { PARSER } else { 1 }
+    }
+}
+
 /// One chapter. A place in it is a byte offset into `text`, on a char boundary.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "Stored")]
@@ -66,6 +74,14 @@ pub struct Chapter {
 }
 
 impl Chapter {
+    /// About what shows on the page: the Markdown without its marks or its links' addresses.
+    pub(crate) fn shown(&self) -> String {
+        let mut links = self.text.split("](");
+        let first = links.next().unwrap_or_default();
+        let rest = links.filter_map(|link| link.split_once(')')).map(|(_, text)| text);
+        std::iter::once(first).chain(rest).flat_map(str::chars).filter(|c| !matches!(c, '\\' | '[' | '*')).collect()
+    }
+
     /// What the reader calls the chapter at `index`: its title as a reader would set it, else its
     /// first heading, else "Chapter n". A title that is only a number takes the name from the
     /// heading right after it, as in "1 · The Challenge of the Future".
@@ -178,19 +194,58 @@ pub struct Position {
     pub fraction: f32,
 }
 
+/// Where a chapter of an older parse is in the parse that replaced it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Moved {
+    pub chapter: usize,
+    /// How far through that chapter it starts and ends, in `0.0..=1.0`.
+    pub from: f32,
+    pub to: f32,
+}
+
+impl Moved {
+    /// Where each chapter of `old` is in `new`, by its words: a parse only ever adds some.
+    pub fn all(old: &Book, new: &Book) -> Vec<Moved> {
+        const LEAD: usize = 64;
+        let mut text = String::new();
+        let starts: Vec<usize> = new
+            .chapters
+            .iter()
+            .map(|chapter| {
+                text.push_str(&chapter.shown());
+                text.len() - chapter.shown().len()
+            })
+            .collect();
+        let mut after = 0;
+        old.chapters
+            .iter()
+            .map(|chapter| {
+                let shown = chapter.shown();
+                let lead = shown.char_indices().nth(LEAD).map_or(&shown[..], |(at, _)| &shown[..at]);
+                let from = text[after..].find(lead).map_or(after, |at| after + at);
+                after = text.floor_char_boundary(from + shown.len());
+                let chapter = starts.partition_point(|start| *start <= from).saturating_sub(1);
+                let start = starts.get(chapter).copied().unwrap_or(0);
+                let length = (starts.get(chapter + 1).copied().unwrap_or(text.len()) - start).max(1) as f32;
+                let share = |at: usize| ((at - start) as f32 / length).min(1.0);
+                Moved { chapter, from: share(from), to: share(after) }
+            })
+            .collect()
+    }
+}
+
 impl Position {
-    /// The same place in a book whose chapters are now `new`, after they were `old`: the chapter
-    /// with the same title, counting repeats in order, else the same index.
-    pub fn carried(self, old: &[Option<String>], new: &[Option<String>]) -> Position {
-        let clamp = |chapter: usize| chapter.min(new.len().saturating_sub(1));
-        let Some(title) = old.get(self.chapter).and_then(Option::as_ref) else {
-            return Position { chapter: clamp(self.chapter), ..self };
-        };
-        let nth = old[..self.chapter].iter().filter(|t| t.as_ref() == Some(title)).count();
-        match new.iter().enumerate().filter(|(_, t)| t.as_ref() == Some(title)).nth(nth) {
-            Some((at, _)) => Position { chapter: at, ..self },
-            None => Position { chapter: clamp(self.chapter), ..self },
-        }
+    /// The place in the parse the chapters were `moved` to.
+    pub fn after(self, moved: &[Moved]) -> Position {
+        moved.get(self.chapter).map_or(self, |m| Position { chapter: m.chapter, fraction: m.from + self.fraction * (m.to - m.from) })
+    }
+
+    /// The place in the parse the chapters were `moved` from: [`Position::after`] the other way.
+    pub fn before(self, moved: &[Moved]) -> Position {
+        let next = moved.partition_point(|m| (m.chapter, m.from) <= (self.chapter, self.fraction));
+        let Some((chapter, m)) = next.checked_sub(1).map(|at| (at, moved[at])) else { return Position::default() };
+        let whole = m.chapter < self.chapter || m.to <= m.from;
+        Position { chapter, fraction: if whole { 1.0 } else { ((self.fraction - m.from) / (m.to - m.from)).min(1.0) } }
     }
 }
 
@@ -267,14 +322,30 @@ mod tests {
     }
 
     #[test]
-    fn a_place_follows_its_chapter_when_the_chapters_change() {
-        let t = |s: &str| Some(s.to_string());
-        let old = [t("One"), t("Two"), None, t("Two")];
-        let new = [None, t("One"), t("Two"), t("Notes"), t("Two")];
-        let at = |chapter| Position { chapter, fraction: 0.4 };
-        assert_eq!(at(1).carried(&old, &new), at(2));
-        assert_eq!(at(3).carried(&old, &new), at(4), "the second chapter of a repeated title");
-        assert_eq!(at(2).carried(&old, &new), at(2), "an untitled chapter keeps its index");
-        assert_eq!(at(3).carried(&old, &new[..2]), at(1), "clamped to the chapters there are");
+    fn a_place_follows_its_words_when_the_chapters_change() {
+        let book = |chapters: &[&str]| Book {
+            id: BookId("ab".into()),
+            title: "T".into(),
+            author: None,
+            format: Format::Epub,
+            parser: PARSER,
+            chapters: chapters.iter().map(|text| Chapter { title: None, text: (*text).into() }).collect(),
+            source: None,
+        };
+        let at = |chapter, fraction| Position { chapter, fraction };
+        let old = book(&["# Act One\n\nAway.\n", "[Scene](#7.a) Two.\n", "# Act Two\n\nHome.\n"]);
+        let new = book(&["A cover.\n", "# Act One\n\nAway.\n\n[Scene](#1.a) Two.\n\nLost words.\n", "# Act Two\n\nHome.\n"]);
+        let moved = Moved::all(&old, &new);
+        assert_eq!(at(2, 0.5).after(&moved), at(2, 0.5), "a chapter that only shifted keeps its share");
+        let folded = at(1, 0.0).after(&moved);
+        assert_eq!(folded.chapter, 1, "folded into the chapter before it");
+        assert_eq!(folded.fraction, 18.0 / 42.0, "at its own words, whatever its link points to");
+        for (chapter, fraction) in [(0, 0.0), (0, 0.5), (1, 0.25), (1, 0.9), (2, 0.0), (2, 1.0)] {
+            let back = at(chapter, fraction).after(&moved).before(&moved);
+            assert!(back.chapter == chapter && (back.fraction - fraction).abs() < 1e-4, "{chapter} {fraction} came back as {back:?}");
+        }
+        assert_eq!(at(0, 0.5).before(&moved), at(0, 0.0), "words no older chapter had, before them all");
+        assert_eq!(at(1, 0.95).before(&moved), at(1, 1.0), "and after one");
+        assert_eq!(Moved::all(&old, &old), [0, 1, 2].map(|chapter| Moved { chapter, from: 0.0, to: 1.0 }));
     }
 }

@@ -562,6 +562,7 @@ final class Shelf {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
             let saved = try await Self.offMain { try library.addFile(path: url.path) }
+            if let old = item(saved.id), old.chapters != saved.chapters || old.words != saved.words { readerCache.discard(saved.id) }
             #if os(iOS)
             if item(saved.id) == nil { sources.routeNew(saved.id, from: .files) }
             #endif
@@ -615,11 +616,13 @@ final class Shelf {
             return cached
         }
         let library = libraryStore
-        let book = try await Self.offMain {
+        let (book, read) = try await Self.offMain {
             let book = try library.book(id: id)
             try? library.opened(id: id)
-            return book
+            return (book, library.existingItem(id: id))
         }
+        // An older parse was read again, which moved the place: the reader opens at the item's.
+        if let old = item(id), let read, old.chapters != read.chapters || old.words != read.words { reloadImportedItems() }
         readerCache.store(book: book, for: id)
         return book
     }
@@ -762,9 +765,9 @@ final class Shelf {
         return read
     }
 
-    /// Keeps `passage` among the item's highlights in place of any it overlaps.
-    func addHighlight(_ passage: Passage, for id: String) {
-        var all = highlights(id).filter { $0.chapter != passage.chapter || $0.end <= passage.start || $0.start >= passage.end }
+    /// Keeps `passage` among the item's highlights in place of the ones it is drawn over.
+    func addHighlight(_ passage: Passage, over overlapped: [Passage], for id: String) {
+        var all = highlights(id).filter { !overlapped.contains($0) }
         all.append(passage)
         all.sort { ($0.chapter, $0.start) < ($1.chapter, $1.start) }
         setHighlights(id, all)

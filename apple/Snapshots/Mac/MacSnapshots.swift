@@ -283,6 +283,13 @@ final class MacSnapshots {
         #expect(abs(item.fraction - 0.5) < 0.01, "the place is kept")
         let again = ReaderModel(item: item, rendered: rendered, shelf: relaunched)
         #expect(again.highlightRanges == [at], "the highlight is drawn where it was made")
+        var moved = passage
+        (moved.start, moved.end) = (passage.start + 40, passage.end + 40)
+        #expect(rendered.range(of: moved) == at, "after a new parse moved the text, a highlight is drawn at its words")
+        moved.chapter = 7
+        #expect(rendered.range(of: moved) == at, "and when its chapter was folded into another")
+        moved.words = "words the book no longer has"
+        #expect(rendered.range(of: moved) == nil)
         #expect(again.jump.map { abs($0 - middle) <= 1 } == true, "the reader opens at the place, to the character a stored f32 fraction keeps")
 
         let heading = "A walk 🌲\n"
@@ -335,6 +342,44 @@ final class MacSnapshots {
         #expect(current.pendingPlace(for: item.id)?.fraction == 1)
         let endTop = try #require(Layout.top(of: .init(character: text.length, within: 0), in: layout))
         #expect(endTop > newTop)
+    }
+
+    /// Walden as an older parser stored it, its first chapter in two, and read to the middle of the second.
+    @Test func aBookReadAgainOpensAtItsWords() async throws {
+        let id = try #require(shelf.books.first { $0.title == "Walden" }).id
+        let folder = URL(filePath: shelf.library.folder())
+        let (stored, index) = (folder.appending(path: "books/\(id).json"), folder.appending(path: "library.json"))
+        let object = { (url: URL) throws -> [String: Any] in try #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]) }
+
+        var book = try object(stored)
+        var chapters = try #require(book["chapters"] as? [[String: Any]])
+        let paragraphs = try #require(chapters[0]["text"] as? String).components(separatedBy: "\n\n")
+        let half = paragraphs.count / 2
+        let second = paragraphs[half...].joined(separator: "\n\n")
+        #expect(second.hasPrefix("- Two or three affairs"))
+        chapters[0]["text"] = paragraphs[..<half].joined(separator: "\n\n") + "\n"
+        chapters.insert(["title": "Further On", "text": second], at: 1)
+        (book["chapters"], book["parser"]) = (chapters, 1)
+        try JSONSerialization.data(withJSONObject: book).write(to: stored)
+        var library = try object(index)
+        var entries = try #require(library["books"] as? [[String: Any]])
+        let at = try #require(entries.firstIndex { $0["id"] as? String == id })
+        (entries[at]["chapters"], entries[at]["position"]) = (3, ["chapter": 1, "fraction": 0.5])
+        library["books"] = entries
+        try JSONSerialization.data(withJSONObject: library).write(to: index)
+
+        let relaunched = try Shelf(folder: data)
+        #expect(relaunched.item(id)?.chapters == 3)
+        let read = try await relaunched.open(id)
+        let item = try #require(relaunched.item(id))
+        #expect(read.chapters.count == 2 && item.chapters == 2 && item.chapter == 0)
+        let set = Typesetting(face: "Source Serif 4", size: 21, lineHeight: 1.75, titleSize: 36, palette: palette(.aqua), column: 700)
+        let rendered = Renderer.render(read, set: set, folder: folder, byline: nil)
+        let from = (rendered.text.string as NSString).range(of: "Two or three affairs").location
+        #expect(from != NSNotFound)
+        let middle = (from + NSMaxRange(rendered.chapters[0])) / 2
+        let jump = try #require(ReaderModel(item: item, rendered: rendered, shelf: relaunched).jump)
+        #expect(abs(jump - middle) < 25, "the reader opens within a few words of the middle of what was the second chapter")
     }
 
     @Test func chaptersAndFootnotes() async throws {

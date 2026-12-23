@@ -98,8 +98,25 @@ nonisolated struct Rendered: @unchecked Sendable {
         return Passage(chapter: UInt32(chapter), start: UInt64(start), end: UInt64(stop), words: words, made: made)
     }
 
-    /// Where a highlighted passage is drawn, or nil when its chapter changed under it.
+    /// Where a highlighted passage is drawn: the bytes it was made at while its words are still
+    /// there, else its words nearest to them, after a new parse of the book moved the text.
     func range(of passage: Passage) -> NSRange? {
+        let made = bytes(of: passage)
+        let string = text.string as NSString
+        guard !passage.words.isEmpty,
+              made.map({ string.substring(with: $0).trimmingCharacters(in: .whitespacesAndNewlines) }) != passage.words
+        else { return made }
+        let chapter = Int(passage.chapter)
+        let from = made?.location ?? (chapters.indices.contains(chapter) ? chapters[chapter].location : string.length)
+        let after = string.range(of: passage.words, options: .literal, range: NSRange(location: from, length: string.length - from))
+        let before = string.range(of: passage.words, options: [.literal, .backwards],
+                                  range: NSRange(location: 0, length: min(string.length, from + passage.words.utf16.count)))
+        let found = [before, after].filter { $0.location != NSNotFound }.min { abs($0.location - from) < abs($1.location - from) }
+        return found ?? made
+    }
+
+    /// Where the bytes of a passage's chapter are drawn.
+    private func bytes(of passage: Passage) -> NSRange? {
         let chapter = Int(passage.chapter)
         let (start, end) = (Int(passage.start), Int(passage.end))
         // Binary-search the start of `chapter` in sorted `runs`.
