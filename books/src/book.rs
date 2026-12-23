@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 /// Which parser wrote a stored book. A book written by an older one is parsed again from its
 /// original file, kept in `originals/`, when there is one. Bump it when a parse would come out
 /// meaningfully different.
-pub const PARSER: u32 = 1;
+pub const PARSER: u32 = 3;
 
 /// A book's identity: a hex digest of the imported file's bytes, so importing the same file
 /// twice finds the existing book.
@@ -52,6 +52,14 @@ pub struct Book {
     pub source: Option<Box<Source>>,
 }
 
+impl Book {
+    /// Whether [`PARSER`] would read the book as it is stored. Only EPUBs read differently since 1,
+    /// so a PDF from then isn't parsed again.
+    pub fn is_current(&self) -> bool {
+        self.parser >= if self.format == Format::Epub { PARSER } else { 1 }
+    }
+}
+
 /// One chapter. A place in it is a byte offset into `text`, on a char boundary.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "Stored")]
@@ -66,6 +74,14 @@ pub struct Chapter {
 }
 
 impl Chapter {
+    /// About what shows on the page: the Markdown without its marks or its links' addresses.
+    pub(crate) fn shown(&self) -> String {
+        let mut links = self.text.split("](");
+        let first = links.next().unwrap_or_default();
+        let rest = links.filter_map(|link| link.split_once(')')).map(|(_, text)| text);
+        std::iter::once(first).chain(rest).flat_map(str::chars).filter(|c| !matches!(c, '\\' | '[' | '*')).collect()
+    }
+
     /// What the reader calls the chapter at `index`: its title as a reader would set it, else its
     /// first heading, else "Chapter n". A title that is only a number takes the name from the
     /// heading right after it, as in "1 · The Challenge of the Future".
@@ -178,19 +194,147 @@ pub struct Position {
     pub fraction: f32,
 }
 
-impl Position {
-    /// The same place in a book whose chapters are now `new`, after they were `old`: the chapter
-    /// with the same title, counting repeats in order, else the same index.
-    pub fn carried(self, old: &[Option<String>], new: &[Option<String>]) -> Position {
-        let clamp = |chapter: usize| chapter.min(new.len().saturating_sub(1));
-        let Some(title) = old.get(self.chapter).and_then(Option::as_ref) else {
-            return Position { chapter: clamp(self.chapter), ..self };
-        };
-        let nth = old[..self.chapter].iter().filter(|t| t.as_ref() == Some(title)).count();
-        match new.iter().enumerate().filter(|(_, t)| t.as_ref() == Some(title)).nth(nth) {
-            Some((at, _)) => Position { chapter: at, ..self },
-            None => Position { chapter: clamp(self.chapter), ..self },
+/// Where a chapter of an older parse is in the parse that replaced it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Moved {
+    pub chapter: usize,
+    /// How far through that chapter it starts and ends, in `0.0..=1.0`.
+    pub from: f32,
+    pub to: f32,
+    /// The share of the older chapter that is there: a title or notes it began or ended with may
+    /// be gone or elsewhere. Parser 2 kept neither, and took all of it to be there.
+    #[serde(default)]
+    pub start: f32,
+    #[serde(default = "whole")]
+    pub end: f32,
+}
+
+fn whole() -> f32 {
+    1.0
+}
+
+/// The letters of chapters' [`Chapter::shown`] text, and where in that text each byte of them is.
+/// Two parses that divide, space or number a book differently still have the same letters.
+#[derive(Default)]
+struct Letters {
+    text: String,
+    at: Vec<usize>,
+}
+
+impl Letters {
+    fn push(&mut self, shown: &str, base: usize) {
+        for (at, c) in shown.char_indices().filter(|(_, c)| c.is_alphabetic()) {
+            self.text.push(c);
+            self.at.resize(self.text.len(), base + at);
         }
+    }
+
+    /// How many bytes of letters come before `at` in the shown text.
+    fn before(&self, at: usize) -> usize {
+        self.at.partition_point(|letter| *letter < at)
+    }
+}
+
+/// How many letters are enough to know a passage by.
+const LEAD: usize = 64;
+
+/// How many of a chapter's paragraphs to look for it by.
+const PARAGRAPHS: usize = 8;
+
+impl Moved {
+    /// Where each chapter of `old` is in `new`, by its words.
+    pub fn all(old: &Book, new: &Book) -> Vec<Moved> {
+        let mut letters = Letters::default();
+        let (mut starts, mut length) = (vec![], 0);
+        for chapter in &new.chapters {
+            let shown = chapter.shown();
+            starts.push(length);
+            letters.push(&shown, length);
+            length += shown.len();
+        }
+        let place = |letter: usize| letters.at.get(letter).copied().unwrap_or(length);
+
+        let (mut last, mut after) = (0, 0);
+        old.chapters
+            .iter()
+            .map(|chapter| {
+                let shown = chapter.shown();
+                let mut words = Letters::default();
+                words.push(&shown, 0);
+                let all = words.text.len();
+                let title = shown.lines().next().filter(|line| line.contains('#')).map_or(0, |line| words.before(line.len()));
+                let notes = shown.match_indices("\n^").find(|(at, _)| shown[at + 2..].trim_start_matches(|c: char| c.is_ascii_digit()).starts_with("]: "));
+                let notes = notes.map_or(all, |(at, _)| words.before(at));
+                let paragraphs = || shown.match_indices("\n\n").map(|(at, _)| words.before(at)).filter(|at| (title + 1..notes.saturating_sub(LEAD)).contains(at));
+
+                // With its title if that is still there, else from the words after it.
+                let find = |skip: usize, from: usize| {
+                    let rest = &words.text[skip..];
+                    let lead = rest.char_indices().nth(LEAD).map_or(rest, |(at, _)| &rest[..at]);
+                    (!lead.is_empty()).then(|| letters.text[from..].find(lead)).flatten().map(|at| (from + at, skip))
+                };
+                let first = |from: usize| [find(0, from), find(title, from)].into_iter().flatten().min();
+                // Its first words may have had others put back among them, so its later paragraphs too.
+                let later = || paragraphs().take(PARAGRAPHS).find_map(|skip| find(skip, after));
+                let (from, skip) = first(after).or_else(|| first(last)).or_else(later).unwrap_or((after, title));
+
+                // To its last note if they still follow, else to the end of its prose.
+                let ends = |upto: usize| {
+                    let rest = &words.text[skip..upto];
+                    let tail = rest.char_indices().nth_back(LEAD).map_or(rest, |(at, _)| &rest[at..]);
+                    letters.text.get(..from + rest.len()).is_some_and(|text| text.ends_with(tail))
+                };
+                let upto = if ends(all) { all } else { notes.max(skip) };
+                last = from;
+                after = letters.text.floor_char_boundary(from + upto - skip);
+
+                let lead = words.at.first().copied().unwrap_or(0);
+                let chapter = starts.partition_point(|start| *start <= place(from)).saturating_sub(1);
+                let start = starts.get(chapter).copied().unwrap_or(0);
+                let new_length = (starts.get(chapter + 1).copied().unwrap_or(length) - start).max(1) as f32;
+                let share = |at: usize| (at.saturating_sub(start) as f32 / new_length).min(1.0);
+                let old_share = |letter: usize| words.at.get(letter).map_or(1.0, |at| *at as f32 / shown.len() as f32);
+                let last_letter = |letters: &Letters, end: usize| letters.at[..end].last().copied().unwrap_or(0);
+                Moved {
+                    chapter,
+                    from: share(if skip == 0 { place(from).saturating_sub(lead) } else { place(from) }),
+                    to: share(if upto == all { last_letter(&letters, after) + shown.len() - last_letter(&words, all) } else { place(after) }),
+                    start: if skip == 0 { 0.0 } else { old_share(skip) },
+                    end: old_share(upto),
+                }
+            })
+            .collect()
+    }
+
+    /// Where the chapters `first` moved are once their parse, too, was replaced as `second` says.
+    pub fn again(first: &[Moved], second: &[Moved]) -> Vec<Moved> {
+        let place = |chapter, fraction| Position { chapter, fraction }.after(second);
+        first
+            .iter()
+            .map(|m| {
+                let (from, to) = (place(m.chapter, m.from), place(m.chapter, m.to));
+                Moved { chapter: from.chapter, from: from.fraction, to: if to.chapter == from.chapter { to.fraction } else { 1.0 }, ..*m }
+            })
+            .collect()
+    }
+}
+
+impl Position {
+    /// The place in the parse the chapters were `moved` to.
+    pub fn after(self, moved: &[Moved]) -> Position {
+        moved.get(self.chapter).map_or(self, |m| {
+            let through = if m.end > m.start { ((self.fraction - m.start) / (m.end - m.start)).clamp(0.0, 1.0) } else { 0.0 };
+            Position { chapter: m.chapter, fraction: m.from + through * (m.to - m.from) }
+        })
+    }
+
+    /// The place in the parse the chapters were `moved` from: [`Position::after`] the other way.
+    pub fn before(self, moved: &[Moved]) -> Position {
+        let next = moved.partition_point(|m| (m.chapter, m.from) <= (self.chapter, self.fraction));
+        let Some((chapter, m)) = next.checked_sub(1).map(|at| (at, moved[at])) else { return Position::default() };
+        let whole = m.chapter < self.chapter || m.to <= m.from;
+        let through = if whole { 1.0 } else { ((self.fraction - m.from) / (m.to - m.from)).min(1.0) };
+        Position { chapter, fraction: m.start + through * (m.end - m.start) }
     }
 }
 
@@ -267,14 +411,67 @@ mod tests {
     }
 
     #[test]
-    fn a_place_follows_its_chapter_when_the_chapters_change() {
-        let t = |s: &str| Some(s.to_string());
-        let old = [t("One"), t("Two"), None, t("Two")];
-        let new = [None, t("One"), t("Two"), t("Notes"), t("Two")];
-        let at = |chapter| Position { chapter, fraction: 0.4 };
-        assert_eq!(at(1).carried(&old, &new), at(2));
-        assert_eq!(at(3).carried(&old, &new), at(4), "the second chapter of a repeated title");
-        assert_eq!(at(2).carried(&old, &new), at(2), "an untitled chapter keeps its index");
-        assert_eq!(at(3).carried(&old, &new[..2]), at(1), "clamped to the chapters there are");
+    fn a_place_follows_its_words_when_the_chapters_change() {
+        let book = |chapters: &[&str]| Book {
+            id: BookId("ab".into()),
+            title: "T".into(),
+            author: None,
+            format: Format::Epub,
+            parser: PARSER,
+            chapters: chapters.iter().map(|text| Chapter { title: None, text: (*text).into() }).collect(),
+            source: None,
+        };
+        let at = |chapter, fraction| Position { chapter, fraction };
+        let old = book(&["# Act One\n\nAway.\n", "[Scene](#7.a) Two.\n", "# Act Two\n\nHome.\n"]);
+        let new = book(&["A cover.\n", "# Act One\n\nAway.\n\n[Scene](#1.a) Two.\n\nLost words.\n", "# Act Two\n\nHome.\n"]);
+        let moved = Moved::all(&old, &new);
+        assert_eq!(at(2, 0.5).after(&moved), at(2, 0.5), "a chapter that only shifted keeps its share");
+        let folded = at(1, 0.0).after(&moved);
+        assert_eq!(folded.chapter, 1, "folded into the chapter before it");
+        assert_eq!(folded.fraction, 18.0 / 42.0, "at its own words, whatever its link points to");
+        for (chapter, fraction) in [(0, 0.0), (0, 0.5), (1, 0.25), (1, 0.9), (2, 0.0), (2, 1.0)] {
+            let back = at(chapter, fraction).after(&moved).before(&moved);
+            assert!(back.chapter == chapter && (back.fraction - fraction).abs() < 1e-4, "{chapter} {fraction} came back as {back:?}");
+        }
+        assert_eq!(at(0, 0.5).before(&moved), at(0, 0.0), "words no older chapter had, before them all");
+        assert_eq!(at(1, 0.95).before(&moved), at(1, 1.0), "and after one");
+        assert_eq!(Moved::all(&old, &old), [0, 1, 2].map(|chapter| Moved { chapter, from: 0.0, to: 1.0, start: 0.0, end: 1.0 }));
+
+        // A list of page numbers cut the book mid-word, titled each piece and gave each its notes.
+        let pages = book(&[
+            "# Act One\n\nAway to the wo",
+            "# Act TwoPages[Pg 1]\n\nods[^1] we went.\n\n[^1]: By coach.\n",
+            "# Act TwoPages[Pg 1][Pg 2]\n\nNight fell[^1].\n\n[^1]: Early.\n",
+            "# Act Two\n\nHome.\n",
+        ]);
+        let acts = book(&["# Act One\n\nAway to the woods[^1] we went.\n\nNight fell[^2].\n\n[^1]: By coach.\n\n[^2]: Early.\n", "# Act Two\n\nHome.\n"]);
+        let moved = Moved::all(&pages, &acts);
+        let off = |book: &Book, at: Position, word: &str| {
+            let shown = book.chapters[at.chapter].shown();
+            (at.fraction * shown.len() as f32 - shown.find(word).expect("in that chapter") as f32).abs()
+        };
+        for (chapter, word) in [(1, "we went"), (2, "Night"), (2, "fell"), (3, "Home")] {
+            let shown = pages.chapters[chapter].shown();
+            let there = at(chapter, shown.find(word).unwrap() as f32 / shown.len() as f32).after(&moved);
+            assert!(off(&acts, there, word) < 4.0, "{word}: {there:?}");
+            let back = there.before(&moved);
+            assert!(back.chapter == chapter && off(&pages, back, word) < 4.0, "{word} came back as {back:?}");
+        }
+        assert_eq!(at(2, 0.0).after(&moved).chapter, 0, "a title that is gone is where its words are");
+
+        // Paragraphs an older parse took for notes are back among those it left.
+        let long = "This paragraph was always prose, and has letters enough to be known by them wherever it is.";
+        let taken = book(&["# One\n\nIt began.\n", &format!("# Two\n\nShort.\n\n{long}\n\n[^1]: Taken.\n")]);
+        let whole = book(&["# One\n\nIt began.\n", &format!("# Two\n\nShort.\n\nTaken[^1] back.\n\n{long}\n\n[^1]: A note.\n")]);
+        let restored = Moved::all(&taken, &whole);
+        for word in ["Two", "always", "wherever"] {
+            let shown = taken.chapters[1].shown();
+            let there = at(1, shown.find(word).unwrap() as f32 / shown.len() as f32).after(&restored);
+            assert!(there.chapter == 1 && (word == "Two" || off(&whole, there, word) < 4.0), "{word}: {there:?}");
+        }
+
+        // Read again twice, a place in the first parse is where one reading would have put it.
+        let covered = book(&["A cover.\n", &acts.chapters[0].text, &acts.chapters[1].text]);
+        assert_eq!(Moved::again(&moved, &Moved::all(&acts, &covered)), Moved::all(&pages, &covered));
     }
 }

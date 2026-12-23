@@ -1,0 +1,186 @@
+namespace app
+
+priv fn reading_font(db: native.Obj, size: f64, bold: bool, italic: bool) -> native.Obj needs { native.Apple } {
+    let face = native.text(node(db,"writer.face"))
+    if !face.is_empty() && face != "Source Serif 4" {
+        let desc = native.send(native.Apple.auto(native.get(native.platform(c"NSFontDescriptor",c"UIFontDescriptor"),c"new")),c"fontDescriptorWithFamily:",native.string(face))
+        let traits = (if bold { 2u64 } else { 0 }) + (if italic { 1u64 } else { 0 })
+        let styled = native.send(desc,c"fontDescriptorWithSymbolicTraits:",native.num(traits))
+        if styled != native.nil() {
+            let font = native.Apple.font(native.platform(c"NSFont",c"UIFont"),native.Apple.sel(c"fontWithDescriptor:size:"),styled,size)
+            if font != native.nil() { return font }
+        }
+    }
+    measured_font(if bold { "SourceSerif4-Semibold" } else if italic { "SourceSerif4-It" } else { "SourceSerif4-Regular" },size)
+}
+
+pub fn writer_palette(db: native.Obj) -> native.Palette needs { native.Apple } {
+    let p = if value(db,"paperDark") == 1.0 { native.DARK } else { native.LIGHT }
+    p.ink = value(db,"writer.ink").to_u64()
+    p.ground = value(db,"writer.paper").to_u64()
+    p
+}
+
+pub fn paragraph(db: native.Obj, block: markup.LiveBlockKind, p: native.Palette) -> native.Obj needs { native.Apple } {
+    let attrs = native.make(c"NSMutableDictionary")
+    let para = native.make(c"NSMutableParagraphStyle")
+    let s = value(db,"writer.size")
+    let h = value(db,"writer.leading")*s
+    let font = reading_font(db,s,false,false)
+    let before = 0.0f64
+    let after = 0.0f64
+    let indent = 0.0f64
+    let hanging = 0.0f64
+    let color = p.ink
+    match block {
+        .Heading { level,is_first } => {
+            let i = level.to_u64()-1
+            let points = s*[if native.phone() { 28.0f64/19.0 } else { 36.0f64/21.0 },1.40,1.18,1.06,1.02,1.0][i]
+            h = points*[1.2f64,1.28,1.34,1.40,1.42,1.44][i]
+            if !is_first { before = s*[1.1f64,0.95,0.75,0.55,0.45,0.4][i] }
+            after = s*[0.25f64,0.18,0.12,0.08,0.06,0.06][i]
+            font = reading_font(db,points,true,false)
+            if i < 2 { native.put(attrs,"NSKern",native.number(points*(if i == 0 { -0.018 } else { -0.012 }))) }
+        },
+        .Blank => { h = s*0.68 },
+        .ThematicBreak => {
+            h = s*1.4; before = s*0.4; after = before; color = p.muted
+            native.set(para,c"setAlignment:",native.num(1))
+        },
+        .Blockquote => {
+            indent = 20.0; before = 2.0; after = 2.0
+            font = reading_font(db,s,false,true)
+            native.put(attrs,"com.tobygodat.inkling.block",native.string("blockquote"))
+        },
+        .CodeBlock { top,bottom,is_fence } => {
+            font = measured_font("Menlo-Regular",s*0.78)
+            h = s*0.78*1.48; indent = 16.0
+            if top { before = s*0.45 }
+            if bottom { after = s*0.45 }
+            if is_fence { color = p.muted }
+            native.put(attrs,"NSBackgroundColor",native.color(p.segment))
+            native.put(attrs,"com.tobygodat.inkling.block",native.string("code"))
+        },
+        .ListItem { indent_level,is_ordered } => {
+            indent = indent_level.to_f64()*s
+            hanging = s*(if is_ordered { 1.5 } else { 1.0 })
+            after = s*0.22
+        },
+        .Body => (),
+    }
+    let _ = native.Apple.scalar(para,native.Apple.sel(c"setFirstLineHeadIndent:"),indent)
+    let _ = native.Apple.scalar(para,native.Apple.sel(c"setHeadIndent:"),indent+hanging)
+    let _ = native.Apple.scalar(para,native.Apple.sel(c"setParagraphSpacingBefore:"),before)
+    let _ = native.Apple.scalar(para,native.Apple.sel(c"setParagraphSpacing:"),after)
+    let _ = native.Apple.scalar(para,native.Apple.sel(c"setMinimumLineHeight:"),h)
+    let _ = native.Apple.scalar(para,native.Apple.sel(c"setMaximumLineHeight:"),h)
+    native.put(attrs,"NSParagraphStyle",para)
+    native.put(attrs,"NSFont",font)
+    native.put(attrs,"NSColor",native.color(color))
+    let offset = (h-native.Apple.d(font,native.Apple.sel(c"ascender"))+native.Apple.d(font,native.Apple.sel(c"descender")))/4.0
+    native.put(attrs,"NSBaselineOffset",native.number(std.f64.max(0.0,offset)))
+    attrs
+}
+
+priv fn draw_lines(db: native.Obj, storage: native.Obj, body: str, index: markup.Utf16Index, result: markup.LiveRestyleResult, p: native.Palette) needs { native.Apple } {
+    let s = value(db,"writer.size")
+    for line in result.lines {
+        let range = index.range_to_utf16(body,line.line_range)
+        let base = paragraph(db,line.block,p)
+        native.Apple.attributes(storage,native.Apple.sel(c"setAttributes:range:"),base,native.Range { location: range.location,length: range.length })
+        for run in line.runs {
+            let a = native.make(c"NSMutableDictionary")
+            match run.op {
+                .Mark { kind,hidden } => {
+                    if hidden {
+                        native.put(a,"NSFont",measured_font("SourceSerif4-Regular",0.1))
+                        native.put(a,"NSColor",native.get(native.platform(c"NSColor",c"UIColor"),c"clearColor"))
+                        native.put(a,"NSKern",native.number(0.0))
+                    } else {
+                        native.put(a,"NSColor",native.color(p.muted))
+                        if kind == .LinkTail { native.put(a,"NSFont",measured_font("Inter-Regular",std.f64.max(11.0,s*0.68))) }
+                    }
+                },
+                .ListMarker => native.put(a,"NSColor",native.color(p.muted)),
+                .Emphasis { style } => {
+                    let size = native.Apple.d(node(base,"NSFont"),native.Apple.sel(c"pointSize"))
+                    native.put(a,"NSFont",reading_font(db,size,style == .Bold || style == .BoldItalic,style == .Italic || style == .BoldItalic))
+                },
+                .InlineCode => {
+                    native.put(a,"NSFont",measured_font("Menlo-Regular",s*0.84))
+                    native.put(a,"NSBackgroundColor",native.color(p.segment))
+                },
+                .Strikethrough => {
+                    native.put(a,"NSStrikethrough",native.number(1.0))
+                    native.put(a,"NSColor",native.color(p.muted))
+                },
+                .LinkLabel { .. } => {
+                    native.put(a,"NSColor",native.color(p.link))
+                    native.put(a,"NSUnderline",native.number(1.0))
+                },
+            }
+            let r = index.range_to_utf16(body,run.range)
+            native.Apple.attributes(storage,native.Apple.sel(c"addAttributes:range:"),a,native.Range { location: r.location,length: r.length })
+        }
+    }
+}
+
+pub fn selected_bytes(editor: native.Obj, body: str) -> Option<markup.ByteRange> needs { native.Apple } {
+    let range = native.Apple.selection(editor,native.Apple.sel(c"selectedRange"))
+    let bytes = native.convert_range(body,range,true)?
+    .Some(markup.ByteRange.new(bytes.location,bytes.location+bytes.length))
+}
+
+/// Text storage owns the characters. Restyling only changes attributes. Keep
+/// fence positions and the revealed line local to this editor across callbacks.
+pub fn restyle(db: native.Obj, body: str, all: bool) needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    let storage = native.get(editor,c"textStorage")
+    if value(db,"writer.styling") != 0.0 || composing(editor) { return }
+    save(db,"writer.styling",1.0)
+    defer save(db,"writer.styling",0.0)
+    let index = markup.Utf16Index.build(body)
+    if index.utf16_length() != native.get(storage,c"length").bits() { return }
+    let p = writer_palette(db)
+    let selection = selected_bytes(editor,body)
+    let styler = markup.LiveStyler.new(true)
+    let old = native.text(node(db,"writer.styled"))
+    let full = all
+    if !full {
+        styler = std.json.decode<markup.LiveStyler>(native.text(node(db,"writer.style"))) ?? { full = true; markup.LiveStyler.new(true) }
+    }
+    let _ = native.get(storage,c"beginEditing")
+    if full {
+        draw_lines(db,storage,body,index,styler.restyle_all(body),p)
+    } else if old != body {
+        let n = std.num.min(body.len(),old.len())
+        let a = 0u64
+        while a < n && old.byte(a) == body.byte(a) { a += 1 }
+        a = body.floor_char_boundary(a)
+        let b = 0u64
+        while b < n-a && old.byte(old.len()-1-b) == body.byte(body.len()-1-b) { b += 1 }
+        while b > 0 && !body.is_char_boundary(body.len()-b) { b -= 1 }
+        let part = styler.restyle_edited(body,markup.ByteRange.new(a,body.len()-b),body.len().to_i64()-old.len().to_i64())
+        draw_lines(db,storage,body,index,part,p)
+    }
+    for result in styler.reveal(body,if value(db,"writer.focus") == 1.0 { selection } else { .None }) {
+        draw_lines(db,storage,body,index,result,p)
+    }
+    let _ = native.get(storage,c"endEditing")
+    let caret = if selection is .Some(r) { r.start } else { 0u64 }
+    let block: markup.LiveBlockKind = match styler.typing_style(body,caret) {
+        .Heading { level,is_first } => .Heading { level,is_first },
+        .Blockquote => .Blockquote,
+        .CodeBlock { top,bottom } => .CodeBlock { top,bottom,is_fence: false },
+        .ThematicBreak => .ThematicBreak,
+        .Body => .Body,
+    }
+    native.set(editor,c"setTypingAttributes:",paragraph(db,block,p))
+    native.put(db,"writer.style",native.string(std.json.encode(styler)))
+    native.put(db,"writer.styled",native.string(body))
+    hidden(node(db,"writer.placeholder"),!body.is_empty())
+}
+pub fn composing(editor: native.Obj) -> bool needs { native.Apple } {
+    if native.phone() { native.get(editor,c"markedTextRange") != native.nil() }
+    else { native.get(editor,c"hasMarkedText").bits() != 0 }
+}

@@ -911,8 +911,8 @@ pub(crate) fn apply_rust_lib_outcome(lib: &mut Library, out: inkling_sync::libra
     for e in out.books {
         let _ = lib.record(e);
     }
-    for (id, pos, at) in out.positions {
-        let _ = lib.take_position(&id, pos, at);
+    for (id, pos, chapters, at) in out.positions {
+        let _ = lib.take_position(&id, pos, chapters, at);
     }
     for (id, hls) in out.highlights {
         let _ = lib.set_highlights(&id, &hls);
@@ -982,6 +982,7 @@ fn run_rust_disk_seq(root: &Path, seed: u64) -> Vec<RecordedReq> {
         icon: None,
         inbox: false,
         newsletter: false,
+        moved: vec![],
     };
     lib0.record(entry0).unwrap();
 
@@ -1036,6 +1037,7 @@ fn run_rust_disk_seq(root: &Path, seed: u64) -> Vec<RecordedReq> {
         icon: icon_rel,
         inbox: seed % 2 == 0,
         newsletter: false,
+        moved: vec![],
     };
     lib0.record(art_entry).unwrap();
 
@@ -1070,7 +1072,7 @@ fn run_rust_disk_seq(root: &Path, seed: u64) -> Vec<RecordedReq> {
 
     // Dev1 advances reading position, adds a highlight, deletes `ephemeral`, syncs back.
     let later = 1_700_000_000_500 + seed;
-    let _ = lib1.take_position(&bid, Position { chapter: 1, fraction: 0.6 }, later);
+    let _ = lib1.take_position(&bid, Position { chapter: 1, fraction: 0.6 }, 2, later);
     let mut hls1 = lib1.highlights(&bid);
     hls1.push(Highlight {
         chapter: 1,

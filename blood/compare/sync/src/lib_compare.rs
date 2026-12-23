@@ -291,7 +291,7 @@ fn rust_outcome_json(res: &Result<inkling_sync::library::Outcome, Error>) -> Val
         Ok(out) => json!({
             "ok": true,
             "books": out.books.iter().map(rust_entry_summary).collect::<Vec<_>>(),
-            "positions": out.positions.iter().map(|(id, pos, at)| json!({
+            "positions": out.positions.iter().map(|(id, pos, _, at)| json!({
                 "id": id.0,
                 "chapter": pos.chapter,
                 "fraction": pos.fraction as f64,
@@ -738,6 +738,7 @@ fn run_rust_lib_seq(root: &Path, num_devices: usize, ops: &[Value]) -> LibSeqOut
                     icon: meta.icon,
                     inbox: op["inbox"].as_bool().unwrap_or(false),
                     newsletter: meta.newsletter,
+                    moved: vec![],
                 };
                 let _ = libs[d].record(entry);
             }
@@ -765,7 +766,8 @@ fn run_rust_lib_seq(root: &Path, num_devices: usize, ops: &[Value]) -> LibSeqOut
                     chapter: op["chapter"].as_u64().unwrap_or(0) as usize,
                     fraction: op["fraction"].as_f64().unwrap_or(0.0) as f32,
                 };
-                let _ = libs[d].take_position(&id, pos, op["position_at"].as_u64().unwrap_or(0));
+                let Some(chapters) = libs[d].entry(&id).map(|e| e.chapters) else { continue };
+                let _ = libs[d].take_position(&id, pos, chapters, op["position_at"].as_u64().unwrap_or(0));
             }
             "hl_add" => {
                 let d = op["d"].as_u64().unwrap() as usize;

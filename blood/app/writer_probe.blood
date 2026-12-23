@@ -1,0 +1,64 @@
+namespace app
+
+priv fn now() -> f64 needs { native.Apple } {
+    native.Apple.d(native.get(native.Apple.cls(c"NSProcessInfo"),c"processInfo"),native.Apple.sel(c"systemUptime"))
+}
+
+/// Only the explicit simulator benchmark supplies this path. Take one sample
+/// per displayed frame, starting at the first edit that reached it.
+@c_fn("ink_writer_probe")
+pub fn writer_probe(move root: native.Obj, move cmd: native.Obj, move view: native.Obj, move range: native.Range, move text: native.Obj) -> bool {
+    provide { native.Apple } {
+        let db = store(root)
+        if view == node(db,"writer.editor") && node(db,"writer.probe") != native.nil() && value(db,"writer.begin") == 0.0 {
+            save(db,"writer.begin",now())
+            let link = native.msg_two(native.Apple.cls(c"CADisplayLink"),native.Apple.sel(c"displayLinkWithTarget:selector:"),root,native.Apple.sel(c"writerPaint:"))
+            let _ = native.msg_two(link,native.Apple.sel(c"addToRunLoop:forMode:"),native.get(native.Apple.cls(c"NSRunLoop"),c"mainRunLoop"),native.common_modes())
+        }
+        true
+    }
+}
+pub fn writer_paint(db: native.Obj, link: native.Obj) needs { native.Apple } {
+    let _ = native.get(link,c"invalidate")
+    let _ = native.get(node(db,"writer.editor"),c"layoutIfNeeded")
+    let micros = (std.f64.max(0.0,now()-value(db,"writer.begin"))*1e6).to_u64()
+    save(db,"writer.begin",0.0)
+    let path = node(db,"writer.probe")
+    let handle = native.send(native.Apple.cls(c"NSFileHandle"),c"fileHandleForWritingAtPath:",path)
+    let data = native.data("$micros\n")
+    if handle == native.nil() { let _ = native.msg_two(data,native.Apple.sel(c"writeToFile:atomically:"),path,native.num(1)); return }
+    let _ = native.get(handle,c"seekToEndOfFile")
+    native.set(handle,c"writeData:",data)
+    let _ = native.get(handle,c"closeFile")
+}
+
+pub fn mac_typing(db: native.Obj) -> bool needs { native.Apple,Library } {
+    let draft = ""
+    for _ in 0u64..100 {
+        for j in 0u64..50 {
+            if j != 0 { draft.push(" ") }
+            draft.push(if j%9 == 4 { "**river**" } else { "light" })
+        }
+        draft.push("\n\n")
+    }
+    let editor = node(db,"writer.editor")
+    writer_replace(db,draft,true)
+    let typed = "the light held over the river and the light held  "
+    let times: Vec<u64> = []
+    let output = ""
+    for i in 0u64..typed.len() {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let ch = native.string(typed[i..i+1])
+        let start = now()
+        native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),ch,native.Range { location: i,length: 0 })
+        let _ = native.get(native.get(editor,c"window"),c"displayIfNeeded")
+        let elapsed = (std.f64.max(0.0,now()-start)*1e6).to_u64()
+        times.push(elapsed)
+        output.push("$elapsed\n")
+    }
+    let _ = native.msg_two(native.data(output),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/mac-typing.txt"),native.num(1))
+    times.sort()
+    let body = writer_body(db) ?? return false
+    times.len() == 50 && times[25] < 16600 && body == "$typed$draft" && body == native.text(node(db,"writer.disk"))
+}

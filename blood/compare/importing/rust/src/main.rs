@@ -428,19 +428,6 @@ fn normalize_library_json(rust_bytes: &[u8], blood_bytes: &[u8]) -> Result<Vec<u
     Ok(adjusted.into_bytes())
 }
 
-fn normalize_book_parser_if_pre_pr85(rbytes: &[u8], bbytes: &[u8]) -> Option<Vec<u8>> {
-    if inkling_books::PARSER != 1 {
-        return None;
-    }
-    let rs = std::str::from_utf8(rbytes).ok()?;
-    let bs = std::str::from_utf8(bbytes).ok()?;
-    if rs.contains("\"parser\":1,") && bs.contains("\"parser\":2,") {
-        Some(bs.replacen("\"parser\":2,", "\"parser\":1,", 1).into_bytes())
-    } else {
-        None
-    }
-}
-
 fn compare_folders(rust_dir: &Path, blood_dir: &Path) -> Vec<String> {
     let rmap = snapshot_folder(rust_dir);
     let bmap = snapshot_folder(blood_dir);
@@ -456,14 +443,6 @@ fn compare_folders(rust_dir: &Path, blood_dir: &Path) -> Vec<String> {
                         Err(e) => diffs.push(e),
                     }
                 } else if rbytes != bbytes {
-                    let is_book_json = path.starts_with("books") && path.extension().and_then(|e| e.to_str()) == Some("json");
-                    if is_book_json {
-                        if let Some(norm) = normalize_book_parser_if_pre_pr85(rbytes, bbytes) {
-                            if norm == *rbytes {
-                                continue;
-                            }
-                        }
-                    }
                     diffs.push(describe_diff(path, rbytes, bbytes));
                 }
             }
@@ -668,7 +647,6 @@ fn classify_known_pdf_diff(rdir: &Path, bdir: &Path, id: &BookId, file_path: &Pa
     None
 }
 
-#[cfg(feature = "moved-compare")]
 fn run_epub_moved_check(files: &[(String, PathBuf)], bin: &Path) -> (usize, usize, usize, Vec<(String, String)>) {
     use inkling_books::book::Moved;
     let start = Instant::now();
@@ -1510,7 +1488,6 @@ fn main() {
             }
         }
         println!("[Public EPUBs summary] {matched}/{total} exact folder match ({expected_bitmap_diffs} asserted bitmap-in-spine diffs, {} unexpected)", mm.len() - expected_bitmap_diffs);
-        #[cfg(feature = "moved-compare")]
         {
             let (_, _, _, mmm) = run_epub_moved_check(&files, &bin);
             for (name, d) in &mmm {
