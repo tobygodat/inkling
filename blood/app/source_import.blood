@@ -14,17 +14,17 @@ pub struct ImportPass {
     issues: Vec<str> = []
 }
 
-priv fn ImportPass.checkpoint(mut pass: ImportPass) needs { std.sys.Fs } fails { sources.SourceFailure } {
+priv fn ImportPass.checkpoint(mut pass: ImportPass) needs { IndexGuard,std.sys.Fs } fails { sources.SourceFailure } {
     if pass.catalog.connections[pass.index].kind == .Readwise {
         pass.catalog.connections[pass.index].retry_reader_ids = if pass.missing.is_empty() { .None } else { .Some(pass.missing.clone()) }
     }
-    pass.catalog.save(pass.folder)?
+    pass.persist()?
 }
 priv fn forget_retry(mut ids: Vec<str>,id: str) {
     for i in 0u64..ids.len() { if ids[i] == id { let _ = ids.remove(i) ?? return; return } }
 }
 priv fn ImportPass.accept(mut pass: ImportPass,source: sources.SourceConnection,entry: sources.SourceEntry,token: str)
-    needs { host.Http,host.Hash,std.sys.Fs,std.sys.Clock,sources.LibraryStore,sources.Cancellation } fails { sources.SourceFailure } {
+    needs { IndexGuard,host.Http,host.Hash,std.sys.Fs,std.sys.Clock,sources.LibraryStore,sources.Cancellation } fails { sources.SourceFailure } {
     sources.check_cancelled()?
     pass.checked += 1
     forget_retry(mut pass.remaining,entry.id)
@@ -35,7 +35,10 @@ priv fn ImportPass.accept(mut pass: ImportPass,source: sources.SourceConnection,
     match result {
         .Ok(saved) => {
             if saved.added { pass.added += 1 }
-            pass.catalog.record(saved,entry,source)
+            // Swift records from the connection updated at the last
+            // checkpoint, while the page request keeps its original cursor.
+            let current = pass.catalog.connections[pass.index].clone()
+            pass.catalog.record(saved,entry,current)
             forget_retry(mut pass.missing,entry.id)
         },
         .Err(e) => {
@@ -49,7 +52,7 @@ priv fn ImportPass.accept(mut pass: ImportPass,source: sources.SourceConnection,
     if pass.checked % 20 == 0 { pass.checkpoint()? }
 }
 priv fn ImportPass.pages(mut pass: ImportPass,source: sources.SourceConnection,token: str,first: Option<sources.SourcePage>,marks: bool,retry: bool)
-    needs { host.Http,host.Hash,std.sys.Fs,std.sys.Clock,std.sys.Random,sources.LibraryStore,sources.Cancellation } fails { sources.SourceFailure } {
+    needs { IndexGuard,host.Http,host.Hash,std.sys.Fs,std.sys.Clock,std.sys.Random,sources.LibraryStore,sources.Cancellation } fails { sources.SourceFailure } {
     let tracker = sources.SourcePageCursorTracker.new()?
     let checkpoint = if marks { source.highlights.clone() } else { source.documents.clone() }
     let started = if checkpoint is .Some(cp) { cp.started } else { sources.Date.from_unix_f64(std.sys.Clock.wall().ns.to_f64()/1e9-2.0) }
@@ -86,7 +89,7 @@ priv fn ImportPass.pages(mut pass: ImportPass,source: sources.SourceConnection,t
     }
 }
 pub fn ImportPass.update(mut pass: ImportPass,index: u64,token: str,first: Option<sources.SourcePage>,retry: bool)
-    needs { host.Http,host.Hash,std.sys.Fs,std.sys.Clock,std.sys.Random,sources.LibraryStore,sources.Cancellation } fails { sources.SourceFailure } {
+    needs { IndexGuard,host.Http,host.Hash,std.sys.Fs,std.sys.Clock,std.sys.Random,sources.LibraryStore,sources.Cancellation } fails { sources.SourceFailure } {
     let source = pass.catalog.connections[index].clone()
     pass.index = index
     pass.added = 0

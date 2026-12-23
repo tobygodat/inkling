@@ -1,0 +1,110 @@
+namespace app
+
+pub fn phone_row_height(size: f64) -> f64 {
+    if size > 25.0 { size*7.0+26.0 } else { std.f64.max(70.0,std.f64.ceil(size*2.9+16.0)) }
+}
+
+/// Space.page + ItemRow.picture + Space.row. SwiftUI centers the whole
+/// text stack beside the cover. A taller cover must not enlarge the gap
+/// between the title and its metadata.
+pub const ITEM_TEXT_X: f64 = 20.0+42.0+12.0
+@derive(Copy) pub struct ItemText { top: f64, title: f64, excerpt: f64, subtitle: f64, small: f64 }
+
+@derive(Copy,Eq) pub enum RowDensity { Compact,Comfortable,Excerpt }
+pub fn item_text(height: f64,size: f64,density: RowDensity) -> ItemText {
+    let roomy = density != .Compact
+    let excerpt = density == .Excerpt
+    let accessibility = size > 25.0
+    let small = if accessibility { size*2.5 } else { std.f64.ceil(size*12.5/17.0*1.22) }
+    let gap = if roomy { 8.0 } else { 4.0 }
+    let summary = if excerpt { 4.0+std.f64.ceil(size*15.0/17.0*1.22) } else { 0.0 }
+    let padding = if roomy { 16.0 } else { 12.0 }
+    let available = height-2.0*padding-small-gap-summary
+    let title = if accessibility { available } else { std.f64.min(available,std.f64.ceil(size*19.0/17.0*1.35)) }
+    let top = if roomy || accessibility { padding } else { (height-title-summary-gap-small)/2.0 }
+    ItemText { top,title,excerpt: summary,subtitle: top+title+summary+gap,small }
+}
+
+test "a taller cover centers the text stack without separating the two lines" {
+    let inbox = item_text(70.0,17.0,.Compact)
+    let library = item_text(79.0,17.0,.Compact)
+    assert library.top-inbox.top == 4.5
+    assert library.subtitle-inbox.subtitle == 4.5
+    assert library.subtitle-library.title-library.top == 4.0
+    let large = item_text(260.0,32.0,.Excerpt)
+    assert large.subtitle+large.small <= 244.0 && large.title > 80.0
+}
+
+/// Measure both weights, as FilterLabel does. Adjacent titles keep 8–16
+/// points between them. Only the touch area expands around a short word.
+pub fn filter_metrics(db: native.Obj,books: bool,width: f64,size: f64) -> bool needs { native.Apple } {
+    let n = if books { 4u64 } else { 5u64 }
+    let measure = node(db,"settings.measure")
+    let total = 0.0f64
+    for i in 0u64..n {
+        let name = if books { ["All","Reading","Finished","Archived"][i].clone() } else { ["All","In progress","Saved","Newsletters","Feeds"][i].clone() }
+        text(measure,native.string(name))
+        let extent = 0.0f64
+        for face in ["Inter-Medium","Inter-SemiBold"] {
+            native.set(measure,c"setFont:",measured_font(face,size))
+            extent = std.f64.max(extent,native.Apple.dimensions(measure,native.Apple.sel(c"intrinsicContentSize")).w)
+        }
+        save(db,"settings.wordWidth$i",extent)
+        total += extent
+    }
+    let gap = std.f64.min(16.0,(width-40.0-total)/(n-1).to_f64())
+    save(db,"settings.wordGap",gap)
+    gap < 8.0
+}
+
+/// Each page owns a prefix of measured row bottoms. Extend it as needed
+/// for the viewport, instead of laying out thousands of titles at launch.
+pub fn title_wrap(label: native.Obj,name: native.Obj,width: f64,size: f64,roomy: bool) -> f64 needs { native.Apple } {
+    if size > 25.0 { return 0.0 }
+    let font = measured_font("SourceSerif4-Semibold",native.scaled_size(19.0))
+    text(label,name)
+    native.set(label,c"setFont:",font)
+    native.set(label,c"setNumberOfLines:",native.num(if roomy { 3 } else { 2 }))
+    let fit = native.Apple.fit(label,native.Apple.sel(c"sizeThatFits:"),native.Size { w: std.f64.max(1.0,width-ITEM_TEXT_X-20.0),h: 4096.0 })
+    let line = native.Apple.d(font,native.Apple.sel(c"lineHeight"))
+    if fit.h < line*1.5 { return 0.0 }
+    // A UILabel includes baseline rounding in its proposed height. Adding
+    // a font lineHeight to a shorter, cover-constrained first line can
+    // still leave UIKit just short of the full second line.
+    let h = phone_row_height(size)+(if roomy { 36.0 } else { 0.0 })
+    let single = item_text(h,size,if roomy { .Excerpt } else { .Compact })
+    std.f64.max(0.0,std.f64.ceil(fit.h)-single.title)
+}
+
+pub fn row_top(bottoms: native.Obj,index: u64,pitch: f64) -> f64 needs { native.Apple } {
+    if bottoms == native.nil() { return index.to_f64()*pitch }
+    if index == 0 { return 0.0 }
+    native.Apple.d(native.send(bottoms,c"objectAtIndex:",native.num(index-1)),native.Apple.sel(c"doubleValue"))
+}
+
+pub fn measured_rows(db: native.Obj,visible: native.Obj,width: f64,until: u64) -> native.Obj needs { native.Apple } {
+    let tab = value(db,"tab").to_u64()
+    let size = value(db,"fontSize")
+    if !native.phone() || tab == 2 || size > 25.0 || width <= ITEM_TEXT_X+20.0 { return native.nil() }
+    let pitch = value(db,"pitch")
+    let key = "settings.rowBottoms"
+    if node(db,"settings.rowIndex") != visible || value(db,"settings.rowWidth") != width || value(db,"settings.rowPitch") != pitch || value(db,"settings.rowSize") != size {
+        native.put(db,key,native.make(c"NSMutableArray"))
+        native.put(db,"settings.rowIndex",visible)
+        save(db,"settings.rowPitch",pitch)
+        save(db,"settings.rowSize",size)
+        save(db,"settings.rowWidth",width)
+    }
+    let bottoms = node(db,key)
+    let known = native.get(bottoms,c"count").bits()
+    if known >= until { return bottoms }
+    let label = native.make(c"UILabel")
+    let roomy = value(db,"settings.density") > 0.0
+    let y = row_top(bottoms,known,pitch)
+    for index in known..until {
+        let i = native.get(native.send(visible,c"objectAtIndex:",native.num(index)),c"unsignedLongLongValue").bits()
+        y += pitch+title_wrap(label,node(entry(db,tab,i),"title"),width,size,roomy)
+        native.set(bottoms,c"addObject:",native.number(y))
+    }
+    bottoms
+}

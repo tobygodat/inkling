@@ -69,13 +69,24 @@ final class FoundationJourney: XCTestCase {
     }
 }
 
+/// Reuse one reference build and one simulator for both Dynamic Type sizes.
+private func settingsVariants(_ size: String?) -> [(String, Bool, String)] {
+    let sizes = size == "both" ? [false, true] : [size == "1"]
+    return sizes.flatMap { large in
+        ["light", "dark"].map { tone in
+            (tone, large, (size == "both" && large ? "xxxl-" : "") + tone)
+        }
+    }
+}
+
 /// The same shell-only captures run against both executables on one simulator.
 final class ShellPictures: XCTestCase {
     @MainActor func testInbox() {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
-        for tone in ["light", "dark"] {
+        for (tone, large, label) in settingsVariants(env["INKLING_LARGE_SETTINGS"]) {
             let app = XCUIApplication()
+            if large { app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryXXXL"] }
             app.launchEnvironment = [
                 "INKLING_SNAPSHOTS": "YES", "INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": tone,
                 "INKLING_DEMO": env["INKLING_DEMO"] ?? "", "INKLING_FIXTURES": env["INKLING_FIXTURES"] ?? "",
@@ -86,7 +97,7 @@ final class ShellPictures: XCTestCase {
             XCTAssertTrue(row.waitForExistence(timeout: 30))
             sleep(1)
             let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-            shot.name = "\(tone)-shell"
+            shot.name = "\(label)-shell"
             shot.lifetime = .keepAlways
             add(shot)
             app.terminate()
@@ -100,8 +111,9 @@ final class SettingsPictures: XCTestCase {
     @MainActor func testListsAndSettings() {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
-        for tone in ["light", "dark"] {
+        for (tone, large, label) in settingsVariants(env["INKLING_LARGE_SETTINGS"]) {
             let app = XCUIApplication()
+            if large { app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryXXXL"] }
             app.launchEnvironment = [
                 "INKLING_SNAPSHOTS": "YES", "INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": tone,
                 "INKLING_DEMO": env["INKLING_DEMO"] ?? "", "INKLING_FIXTURES": env["INKLING_FIXTURES"] ?? "",
@@ -116,15 +128,23 @@ final class SettingsPictures: XCTestCase {
             @MainActor func shoot(_ name: String) {
                 sleep(1)
                 let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-                shot.name = "\(tone)-\(name)"
+                shot.name = "\(label)-\(name)"
                 shot.lifetime = .keepAlways
                 add(shot)
             }
+            // The Swift demo installs its library on first launch. Wait for
+            // real Inbox content before querying a tab's activation point.
+            let first = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'item-Walking'")).firstMatch
+            XCTAssertTrue(first.waitForExistence(timeout: 45))
             let dock = app.otherElements["tab-bar"]
             let openProfile = app.navigationBars.buttons["open-profile"]
             let back = app.navigationBars.buttons.element(boundBy: 0)
             tap(dock.buttons["Library"])
-            XCTAssertTrue(app.buttons["library-filter-all"].waitForExistence(timeout: 5))
+            if large {
+                XCTAssertTrue(app.buttons["item-Walden"].waitForExistence(timeout: 8))
+            } else {
+                XCTAssertTrue(app.buttons["library-filter-all"].waitForExistence(timeout: 5))
+            }
             shoot("library")
             tap(openProfile)
             shoot("profile")
@@ -146,6 +166,15 @@ final class SettingsPictures: XCTestCase {
             tap(openProfile)
             tap(app.buttons["profile-appearance"])
             tap(density.buttons["Compact"])
+            if env["INKLING_EXTRA_SETTINGS"] == "1" {
+                tap(back)
+                tap(app.buttons["profile-sources"])
+                tap(app.buttons["sources-routing"])
+                shoot("routing")
+                tap(app.navigationBars["Where saves go"].buttons["Done"])
+                tap(app.buttons["source-add-readwise"])
+                shoot("readwise-setup")
+            }
         }
     }
 }

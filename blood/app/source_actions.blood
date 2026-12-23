@@ -3,18 +3,23 @@ namespace app
 pub fn routing_form(f: Form) -> f64 needs { native.Apple } {
     f.done()
     let cat = source_catalog(f.db)
-    let y = 20.0f64
+    let y = 12.0f64
     for i in [9u64,4,8,10] {
         let kind = source_kinds()[i]
         let dest = cat.defaults.get_cloned(kind.raw()) ?? (if i == 4 { .Library } else { .Inbox })
         let _ = f.row(kind.title(),"",if dest == .Library { "Library" } else { "Inbox" },"source-route-${kind.raw()}",770+i,y)
-        y += 52.0
+        y += 48.0
     }
     let message = "Feed and newsletter changes also move past issues on this iPhone. Other changes apply to new saves."
-    native.identify(f.words(message,y,96.0,true),"routing-explanation",message)
-    y+100.0
+    let caption = f.words(message,y+4.0,96.0,true)
+    native.set(caption,c"setFont:",native.font("Inter-Regular",12.5))
+    let size = native.Apple.fit(caption,native.Apple.sel(c"sizeThatFits:"),native.Size { w: f.w-40.0,h: 4096.0 })
+    place(caption,20.0,y+4.0,f.w-40.0,size.h)
+    native.identify(caption,"routing-explanation",message)
+    native.put(f.db,"sources.errorLabel",f.words("",y+96.0,64.0,true))
+    y+164.0
 }
-pub fn source_action(root: native.Obj,tag: u64) needs { native.Apple,Events,Library,Settings } {
+pub fn source_action(root: native.Obj,tag: u64) needs { native.Apple,Events,Library,Settings,std.sys.Fs } {
     let db = store(root)
     if tag >= 781 && tag < 786 { share_action(root,tag); return }
     if tag >= 730 && tag <= 738 {
@@ -24,6 +29,8 @@ pub fn source_action(root: native.Obj,tag: u64) needs { native.Apple,Events,Libr
         for key in ["settings.source-token","settings.source-address","sources.file"] { native.set(db,c"removeObjectForKey:",native.string(key)) }
         save(db,"sources.kind",(tag-730).to_f64())
         if kind == .Files { pick_file(root,false); return }
+        save(db,"sources.form",value(db,"sources.form")+1.0)
+        save(db,"sources.submitting",0.0)
         push_form(root,"setup",kind.title())
     }
     if tag == 739 { push_form(root,"routing","Where saves go") }
@@ -38,10 +45,12 @@ pub fn source_action(root: native.Obj,tag: u64) needs { native.Apple,Events,Libr
     if tag == 742 { choices(root,"Save to","",["By type","Inbox","Library"],743) }
     if tag >= 743 && tag <= 745 {
         save(db,"sources.dest",(tag-743).to_f64())
-        if route(root) == "routing" { request_import(root,"default") }
+        if route(root) == "routing" { commit_source(root,false) }
         else {
             let detail = native.Apple.associated(node(db,"sources.picker"),native.Apple.sel(c"inkDetail"))
-            text(detail,native.string(["By type  ›","Inbox  ›","Library  ›"][tag-743]))
+            text(detail,native.string(["By type","Inbox","Library"][tag-743]))
+            let r = native.Apple.bounds(detail,native.Apple.sel(c"frame"))
+            place(detail,r.x+r.w-130.0,r.y,130.0,r.h)
         }
     }
     if tag == 746 || tag == 747 {
@@ -61,6 +70,7 @@ pub fn source_action(root: native.Obj,tag: u64) needs { native.Apple,Events,Libr
         save(db,"sources.dest",if s.destination == .Library { 2.0 } else if s.destination == .Inbox { 1.0 } else { 0.0 })
         save(db,"sources.manual",if s.automatic { 0.0 } else { 1.0 })
         save(db,"sources.progress",if s.send_progress { 1.0 } else { 0.0 })
+        save(db,"sources.form",value(db,"sources.form")+1.0)
         push_form(root,"configure",s.name)
     }
     if tag == 752 { choices(root,"Stop importing?","Saved items and highlights stay in Inkling.",["Stop importing"],753) }
@@ -85,6 +95,17 @@ pub fn source_action(root: native.Obj,tag: u64) needs { native.Apple,Events,Libr
     if tag == 759 { open_saved_passage(root,native.text(node(db,"profile.value"))) }
     if tag == 760 { choices(root,"Feed","",["Curated","Frontpage","Author","Topic"],761) }
     if tag >= 761 && tag <= 764 { save(db,"sources.feed",(tag-761).to_f64()); redraw(root) }
+    if tag == 767 {
+        if value(db,"sources.submitting") > 0.0 { let _ = native.get(node(db,"sources.task"),c"cancel") }
+        pop_form(root)
+    }
+    if tag == 768 && !isolated() {
+        let urls = ["https://readwise.io/access_token","https://www.notion.so/my-integrations","https://app.raindrop.io/settings/integrations"]
+        let index = value(db,"sources.kind").to_u64()
+        if index < urls.len() {
+            let _ = native.msg_three(native.get(native.Apple.cls(c"UIApplication"),c"sharedApplication"),native.Apple.sel(c"openURL:options:completionHandler:"),native.url(urls[index]),native.make(c"NSDictionary"),native.nil())
+        }
+    }
     if tag == 766 { let _ = native.get(node(db,"sources.task"),c"cancel") }
     if tag == 765 { pick_file(root,true) }
     if tag >= 770 && tag <= 780 { save(db,"sources.kind",(tag-770).to_f64()); choices(root,"Save to","",["Inbox","Library"],744) }

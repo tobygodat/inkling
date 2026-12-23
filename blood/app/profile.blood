@@ -6,7 +6,7 @@ pub fn navigator(root: native.Obj) -> native.Obj needs { native.Apple } {
 pub fn top(root: native.Obj) -> native.Obj needs { native.Apple } {
     let nav = navigator(root)
     let modal = native.get(nav,c"presentedViewController")
-    if native.Apple.associated(modal,native.Apple.sel(c"inkTabSheet")) != native.nil() {
+    if native.Apple.associated(modal,native.Apple.sel(c"inkFormSheet")) != native.nil() {
         return native.get(modal,c"topViewController")
     }
     native.get(nav,c"topViewController")
@@ -33,11 +33,27 @@ pub fn push_form(root: native.Obj, key: str, title: str) needs { native.Apple } 
     native.set(c,c"setTitle:",native.string(title))
     let p = if value(db,"night") > 0.0 { native.DARK } else { native.LIGHT }
     native.fill(native.get(c,c"view"),p.ground,0.0)
-    if key == "tabs" {
-        save(db,"profile.sample",if value(db,"pin") > 0.0 { value(db,"pin") } else { value(db,"tab") })
+    if key == "tabs" || key == "routing" || key == "setup" {
+        if key == "tabs" { save(db,"profile.sample",if value(db,"pin") > 0.0 { value(db,"pin") } else { value(db,"tab") }) }
         let sheet = native.Apple.auto(native.send(native.get(native.Apple.cls(c"UINavigationController"),c"alloc"),c"initWithRootViewController:",c))
-        native.Apple.associate(sheet,native.Apple.sel(c"inkTabSheet"),native.string("tabs"),1)
+        native.Apple.associate(sheet,native.Apple.sel(c"inkFormSheet"),native.string(key),1)
         native.set(sheet,c"setModalPresentationStyle:",native.num(1))
+        native.appearance(sheet,native.dark(p))
+        if key == "routing" && value(db,"size") <= 25.0 {
+            let detents = native.make(c"NSMutableArray")
+            let cls = native.Apple.cls(c"UISheetPresentationControllerDetent")
+            let height = std.f64.max(476.0,native.scaled_size(496.0))
+            let block = native.Apple.auto(native.Apple.detent_block(height))
+            let first = native.msg_two(cls,native.Apple.sel(c"customDetentWithIdentifier:resolver:"),native.string("sources.routing"),block)
+            native.set(detents,c"addObject:",first)
+            native.set(detents,c"addObject:",native.get(cls,c"largeDetent"))
+            native.set(native.get(sheet,c"sheetPresentationController"),c"setDetents:",detents)
+        }
+        if key == "setup" {
+            let cancel = native.Apple.auto(native.msg_four(native.get(native.Apple.cls(c"UIBarButtonItem"),c"alloc"),native.Apple.sel(c"initWithTitle:style:target:action:"),native.string("Cancel"),native.nil(),root,native.Apple.sel(c"act:")))
+            native.set(cancel,c"setTag:",native.num(767))
+            native.set(native.get(c,c"navigationItem"),c"setLeftBarButtonItem:",cancel)
+        }
         let bar = native.get(sheet,c"navigationBar")
         native.set(bar,c"setTitleTextAttributes:",native.get(native.get(nav,c"navigationBar"),c"titleTextAttributes"))
         native.set(bar,c"setTintColor:",native.color(p.ink))
@@ -62,9 +78,16 @@ pub fn did_show(move root: native.Obj,move cmd: native.Obj,move nav: native.Obj,
     }
 }
 pub fn pop_form(root: native.Obj) needs { native.Apple } {
-    if native.phone() && route(root) == "tabs" {
+    let key = route(root)
+    if native.phone() && (key == "tabs" || key == "routing" || key == "setup") {
         let nav = navigator(root)
         let _ = native.msg_two(nav,native.Apple.sel(c"dismissViewControllerAnimated:completion:"),native.num(1),native.nil())
+        if key == "setup" {
+            let previous = native.get(nav,c"topViewController")
+            if native.text(native.Apple.associated(previous,native.Apple.sel(c"inkRoute"))) == "sources" {
+                render_form(root,native.get(previous,c"view"),"sources")
+            }
+        }
     } else if native.phone() { let _ = native.send(navigator(root),c"popViewControllerAnimated:",native.num(1)) }
     else { push_form(root,"profile","Profile") }
 }
@@ -77,6 +100,10 @@ pub fn Form.words(f: Form, title: str, y: f64, h: f64, muted: bool) -> native.Ob
     place(v,20.0,y,f.w-40.0,h)
     v
 }
+pub fn Form.heading(f: Form,title: str,y: f64,h: f64) needs { native.Apple } {
+    let label = f.words(title,y,h,true)
+    native.set(label,c"setFont:",native.font("Inter-SemiBold",12.5))
+}
 pub fn Form.action(f: Form, title: str, id: str, tag: u64, y: f64) -> native.Obj needs { native.Apple } {
     let v = native.button(f.doc,native.frame(0.0,0.0,1.0,1.0),title,f.p.segment,f.p.ink,"Inter-Medium",15.0)
     native.wire(v,native.Target { receiver: f.root,selector: native.Apple.sel(c"act:") },tag)
@@ -88,11 +115,11 @@ pub fn Form.action(f: Form, title: str, id: str, tag: u64, y: f64) -> native.Obj
 }
 pub fn Form.row(f: Form, name: str, icon: str, detail: str, id: str, tag: u64, y: f64) -> native.Obj needs { native.Apple } {
     let h = if native.phone() { 48.0 } else { 52.0 }
-    let x = if icon.is_empty() { 20.0 } else { 54.0 }
+    let x = if icon.is_empty() { 20.0 } else if native.phone() { 56.0 } else { 54.0 }
     if !icon.is_empty() {
         let glyph = image(f.db,f.doc,"profile.glyph",icon,true)
         native.set(glyph,if native.phone() { c"setTintColor:" } else { c"setContentTintColor:" },native.color(f.p.ink))
-        place(glyph,20.0,y+(h-20.0)/2.0,20.0,20.0)
+        place(glyph,if native.phone() { 22.0 } else { 20.0 },y+(h-20.0)/2.0,20.0,20.0)
     }
     let title = f.words(name,y,h,false)
     place(title,x,y,f.w-x-(if detail.is_empty() { 36.0 } else { 145.0 }),h)
@@ -100,7 +127,13 @@ pub fn Form.row(f: Form, name: str, icon: str, detail: str, id: str, tag: u64, y
     native.set(trailing,if native.phone() { c"setTextAlignment:" } else { c"setAlignment:" },native.num(2))
     place(trailing,f.w-(if native.phone() { 170.0 } else { 150.0 }),y,130.0,h)
     if native.phone() {
-        let menu = tag == 691 || tag == 696 || tag == 697
+        native.set(trailing,c"setFont:",native.font("Inter-Medium",12.5))
+        let end = f.w-40.0
+        let extent = native.Apple.dimensions(trailing,native.Apple.sel(c"intrinsicContentSize")).w
+        let column = if detail.is_empty() { 0.0 } else { std.f64.min((end-x)*0.58,extent+1.0) }
+        place(trailing,end-column,y,column,h)
+        place(title,x,y,end-column-8.0-x,h)
+        let menu = tag == 691 || tag == 696 || tag == 697 || tag == 742 || tag == 760 || (tag >= 770 && tag <= 780)
         let symbol = if tag == 610 { "arrow.up.right" } else if menu { "chevron.up.chevron.down" } else { "chevron.right" }
         let arrow = image(f.db,f.doc,"profile.chevron",symbol,true)
         native.set(arrow,c"setTintColor:",native.color(f.p.muted))
@@ -170,15 +203,17 @@ pub fn render_form(root: native.Obj,parent: native.Obj,key: str) needs { native.
         }
     }
     let pushed = native.phone() && parent != node(db,"shortcut")
-    let w = if pushed { bounds(root).w } else { bounds(parent).w }
-    let y = if key == "tabs" { 116.0 } else if pushed { value(db,"top") } else { 0.0 }
-    let h = if pushed { value(db,"foot")-y } else { bounds(parent).h }
+    let sourceSheet = key == "setup" || key == "routing"
+    let w = if pushed && (!sourceSheet || bounds(parent).w <= 0.0) { bounds(root).w } else { bounds(parent).w }
+    let y = if key == "tabs" { 116.0 } else if sourceSheet { 64.0 } else if pushed { value(db,"top") } else { 0.0 }
+    let h = if sourceSheet { bounds(parent).h-y } else if pushed { value(db,"foot")-y } else { bounds(parent).h }
     let scroll = if native.phone() { collection(root,w,h) } else { native.view(.Scroll,native.frame(0.0,0.0,w,h)) }
     native.Apple.associate(parent,native.Apple.sel(c"inkScroll"),scroll,1)
     native.add(parent,scroll)
     place(scroll,0.0,y,w,h)
     native.fill(parent,p.ground,0.0)
     native.settings_form(scroll,p)
+    if sourceSheet { native.set(scroll,c"setAutoresizingMask:",native.num(18)) }
     if native.phone() {
         native.set(scroll,c"setContentInsetAdjustmentBehavior:",native.num(2))
         native.set(scroll,c"setKeyboardDismissMode:",native.num(2))
@@ -233,7 +268,7 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
     for c in catalog.connections { if c.kind.refreshable() { refreshable += 1 } }
     let mode = native.text(node(db,"settings.reading.mode"))
     let paper = if mode == "Light" || mode == "Dark" { "Auto" } else { mode.clone() }
-    let size = phone_size_label(value(db,"settings.reading.size"))
+    let size = phone_size_label(native.scaled_size(value(db,"settings.reading.size")))
     native.set(native.get(top(f.root),c"navigationItem"),c"setRightBarButtonItem:",photo_editor(f))
     for i in 0u64..7 {
         if i == 6 && !signed_in(db) { break }
@@ -283,6 +318,7 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
 
 pub fn profile_search(field: native.Obj) needs { native.Apple } {
     let rows = native.Apple.associated(field,native.Apple.sel(c"inkGroup"))
+    let last_rule = native.nil()
     let needle = native.get(field,if native.phone() { c"text" } else { c"stringValue" })
     let y = native.Apple.d(native.Apple.associated(native.get(rows,c"firstObject"),native.Apple.sel(c"inkStart")),native.Apple.sel(c"doubleValue"))
     for i in 0u64..native.get(rows,c"count").bits() {
@@ -290,8 +326,16 @@ pub fn profile_search(field: native.Obj) needs { native.Apple } {
         let haystack = native.Apple.associated(v,native.Apple.sel(c"inkSearch"))
         let display = native.get(needle,c"length").bits() == 0 || native.send(haystack,c"localizedStandardContainsString:",needle).bits() != 0
         hidden(v,!display)
-        if display { place(v,0.0,y,bounds(v).w,bounds(v).h); y += bounds(v).h }
+        if display {
+            if !native.phone() {
+                if last_rule != native.nil() { hidden(last_rule,false) }
+                last_rule = native.Apple.associated(v,native.Apple.sel(c"inkArchiveRule"))
+            }
+            place(v,0.0,y,bounds(v).w,bounds(v).h)
+            y += bounds(v).h
+        }
     }
+    if last_rule != native.nil() { hidden(last_rule,true) }
 }
 
 

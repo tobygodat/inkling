@@ -39,7 +39,13 @@ scrolling list owns its document's coordinates. Its cells are reused by
 visible index modulo pool capacity, with three extra slots. Invalidate
 `dirty` when membership changes. Reset every displayed field when rebinding.
 The catalog index, rather than the cell number, identifies a row within
-one reload. Use its stable `id` across reloads.
+one reload. Use its stable `id` across reloads. On iPhone each reading
+list keeps a prefix of measured row bottoms through the visible range.
+The width, font size, base height or visible index changing invalidates
+those measurements. Archive uses the same title wrapping and vertical
+spacing. The two filter font weights share a measured width, including
+during scrubbing. The live tab bar and its preview use the same rule,
+radial wash and label fitting.
 
 | File | Owner |
 | --- | --- |
@@ -51,10 +57,10 @@ one reload. Use its stable `id` across reloads.
 | shortcuts.blood, profile.blood, customize.blood | Pinned destinations, tab state and native pushes |
 | collection.blood, scrub.blood, archive.blood | UIKit collection document, adjacent filter pages and row actions |
 | account.blood, account_form.blood, oauth.blood | Serialized account operations, sync and system sign-in |
-| source_jobs.blood, source_import.blood, source_store.blood | Worker, pagination, native library adapter and fixture transport |
+| source_jobs.blood, source_import.blood, source_settings.blood, source_store.blood | Worker, pagination, concurrent settings, native library adapter and fixture transport |
 | preferences.blood, mac_settings.blood, portrait.blood | Settings screens and device-local profile portrait |
 | article_page.blood, shared_inbox.blood, ../share | Page downloads, article repair, App Group queue and extension |
-| list.blood, catalog.blood | Visible rows, filtering and on-disk metadata |
+| list.blood, list_metrics.blood, catalog.blood | Visible rows, filtering and on-disk metadata |
 | detail.blood, writer.blood, writer_model.blood | Chapter preview, native editor and document storage |
 | overlays.blood, jobs.blood, ask.blood, ask_model.blood | Save Link, Ask and request completion |
 | settings.blood, demo.blood | Lossless settings edits and opt-in demo imports |
@@ -103,8 +109,12 @@ pending model to the provider that owned the field. The offscreen account
 proof checks this with fake keys and delivers a remote edit before the
 native editor's checkpoint.
 
-`request_import` serializes local source catalog writes. Each page saves
-its cursor and the set of missing Readwise documents. A manual refresh
+`request_import` runs one import at a time. Connect and Disconnect show
+an inline message if it is busy. Where saves go and source configuration
+take effect immediately. Under the index lock, `edit_source` updates
+the saved catalog and `ImportPass.persist` reads back those settings
+before writing each page’s cursor and missing Readwise IDs. Items after
+a checkpoint use its updated route. A manual refresh
 also retries skipped IDs. The fixture transport reads only SourceFixtures
 in the temporary folder. Source imports and sync reopen the library under
 the same lock before modifying its index. Automatic live source updates
@@ -209,3 +219,10 @@ captures are separate from the main every-screen journey.
 Compare the 20 corresponding phone captures with
 `uv run --no-project --with pillow python compare/app/pixels.py --phone-settings out/mac-run/RUN_ID --pairs out/phone-pairs`.
 The script fails if either run lacks a requested screen.
+
+Set `INKLING_LARGE_SETTINGS=1` to use XXXL for both halves of the
+comparison. With `INKLING_LARGE_SETTINGS=both`, a single run records
+both default and XXXL. Add `--xxxl` to the comparison command to select
+the larger set and use a separate pairs folder. Set `INKLING_EXTRA_SETTINGS=1` to add Where saves go and
+Readwise setup in each tone. For those 24 pairs add `--extra-settings`
+to the comparison command. The flags only affect the paired harness.

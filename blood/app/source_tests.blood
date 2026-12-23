@@ -35,15 +35,30 @@ test "Readwise resumes the saved page before repairing a skipped document" {
             assert next.catalog.connections[0].since is .None
             assert next.catalog.items_for("readwise").len() == 1
             std.sys.write_text("fixtures/page2.json","{\"results\":[{\"id\":\"second\",\"title\":\"Second Page\",\"source_url\":\"https://coast.example/2\",\"html_content\":\"$text\"},{\"id\":\"third\",\"title\":\"Last Article\",\"source_url\":\"https://coast.example/3\"}]}")?
+            // The UI saves while the worker holds an older snapshot.
+            edit_source("data",.Default { kind: .Share,destination: .Library })?
+            edit_source("data",.Configure { id: "readwise",destination: .Inbox,automatic: false,progress: true })?
+            let live = sources.SourceCatalog.load("data")?
+            assert live.connections[0].send_progress
+            assert live.defaults.get_cloned("share") == .Some(.Library)
             next.update(0,"fixture",.None,false)?
             let retry = import_pass("data","")?
+            assert retry.catalog.defaults.get_cloned("share") == .Some(.Library)
+            assert retry.catalog.connections[0].destination == .Inbox
+            assert !retry.catalog.connections[0].automatic
+            assert retry.catalog.connections[0].send_progress
             assert retry.catalog.connections[0].since is .Some(_)
             assert retry.catalog.connections[0].retry_reader_ids is .Some(_)
             assert retry.catalog.items_for("readwise").len() == 2
             std.sys.write_text("fixtures/updates.json",r#"{"results":[]}"#)?
             std.sys.write_text("fixtures/repair.json","{\"results\":[{\"id\":\"third\",\"title\":\"Last Article\",\"source_url\":\"https://coast.example/3\",\"html_content\":\"$text\"}]}")?
+            // The empty updates page checkpoints before the retry. New
+            // saves after it use the route the checkpoint just picked up.
+            edit_source("data",.Configure { id: "readwise",destination: .Library,automatic: false,progress: true })?
             retry.update(0,"fixture",.None,true)?
             let done = import_pass("data","")?
+            let repaired = books.import.article_id("https://coast.example/3")
+            assert done.catalog.destinations.get_cloned(repaired.value) == .Some(.Library)
             assert done.catalog.connections[0].retry_reader_ids is .None
             assert done.catalog.connections[0].problem is .None
             assert done.catalog.items_for("readwise").len() == 3
@@ -57,7 +72,6 @@ test "Readwise resumes the saved page before repairing a skipped document" {
             defer std.sync.Shared.release_mutex(move sent)
             provide { ProgressRequests(sent) } {
                 let updating = import_pass("data",open.value)?
-                updating.catalog.connections[0].send_progress = true
                 updating.update(0,"fixture",.Some(sources.SourcePage { entries: [] }),false)?
                 assert std.sync.Shared.with_mutex(sent) { mut requests => requests.clone() } == ["https://readwise.io/api/v3/update/second/"]
                 let after = import_pass("data","")?

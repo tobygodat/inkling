@@ -141,11 +141,28 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         else { bounds(doc).h-r.h-bounds(native.get(scroll,c"contentView")).y }
     let visible = node(db,"visible")
     let count = native.get(visible,c"count").bits()
-    let first = window_start(offset,pitch,count)
+    let nominal = pitch
+    let capacity = (r.h/nominal).to_u64()+3
+    let first = window_start(offset,nominal,count)
+    let bottoms = measured_rows(db,visible,r.w,std.num.min(count,first+capacity))
+    if bottoms != native.nil() {
+        let known = native.get(bottoms,c"count").bits()
+        let total = row_top(bottoms,known,nominal)+(count-known).to_f64()*nominal
+        if db == store(root) && total > bounds(doc).h {
+            place(doc,0.0,0.0,r.w,total)
+            cell_size(scroll,doc,r.w,total)
+        }
+        let low = 0u64
+        let high = known
+        while low < high {
+            let middle = (low+high)/2
+            if row_top(bottoms,middle+1,nominal) <= offset { low = middle+1 } else { high = middle }
+        }
+        first = if low == 0 { 0 } else { low-1 }
+    }
     if !force && value(db,"first") == first.to_f64() { return }
     save(db,"first",first.to_f64())
     let _ = native.get(node(db,"profile.reveal"),c"removeFromSuperview")
-    let capacity = (r.h/pitch).to_u64()+3
     let pool = std.num.max(value(db,"cells").to_u64(),capacity)
     save(db,"cells",pool.to_f64())
     let tab = value(db,"tab").to_u64()
@@ -185,7 +202,8 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         let i = native.get(native.send(visible,c"objectAtIndex:",native.num(index)),c"unsignedLongLongValue").bits()
         let item = entry(db,tab,i)
         let name = native.text(node(item,"title"))
-        let y = pitch*index.to_f64()
+        let y = row_top(bottoms,index,nominal)
+        pitch = row_top(bottoms,index+1,nominal)-y
         place(cell,0.0,y,r.w,pitch)
         let row = node(db,"row$slot")
         native.set(row,c"setTag:",native.num(1000+i))
@@ -206,7 +224,7 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         }
         let roomy = value(db,"settings.density") > 0.0
         let side = if native.phone() { 42.0 } else if roomy { 40.0 } else { 32.0 }
-        let x = if tab == 2 { 18.0 } else { side+(if native.phone() { 34.0 } else { 24.0 }) }
+        let x = if tab == 2 { 18.0 } else if native.phone() { ITEM_TEXT_X } else { side+24.0 }
         let thumb = node(db,"thumb$slot")
         let path = node(item,"picture")
         let article = value(item,"settings.article") == 1.0
@@ -255,20 +273,31 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         let title = node(db,"name$slot")
         hidden(title,false)
         text(title,node(item,"title"))
-        style(title,"SourceSerif4-Semibold",if native.phone() { size*19.0/17.0 } else if roomy { 18.0 } else { 16.5 },p.ink)
+        style(title,"SourceSerif4-Semibold",if native.phone() { native.scaled_size(19.0) } else if roomy { 18.0 } else { 16.5 },p.ink)
         let meta_h = if size > 25.0 { size*2.5 } else { size*1.25 }
         let excerpt = node(db,"settings.excerpt$slot")
         let extra = if roomy && native.get(node(item,"excerpt"),c"length").bits() > 0 { size*1.45 } else { 0.0 }
+        let phone_item = native.phone() && tab != 2
+        let stack = item_text(nominal,size,if extra > 0.0 { .Excerpt } else if roomy { .Comfortable } else { .Compact })
+        if phone_item {
+            stack.title += pitch-nominal
+            stack.subtitle += pitch-nominal
+            meta_h = stack.small
+            extra = stack.excerpt
+        }
         hidden(excerpt,extra == 0.0)
-        let title_h = pitch-meta_h-18.0-extra
+        let title_h = if phone_item { stack.title } else { pitch-meta_h-18.0-extra }
         if extra > 0.0 {
             text(excerpt,node(item,"excerpt"))
             style(excerpt,"Inter-Regular",size*0.86,p.muted)
-            place(excerpt,x,7.0+title_h,r.w-x-18.0,extra)
+            if phone_item {
+                style(excerpt,"Inter-Regular",native.scaled_size(15.0),p.muted)
+                place(excerpt,x,stack.top+title_h+4.0,r.w-x-20.0,extra-4.0)
+            } else { place(excerpt,x,7.0+title_h,r.w-x-18.0,extra) }
         }
-        let meta_y = (if native.phone() { 8.0 } else { 9.0 })+title_h+extra
+        let meta_y = if phone_item { stack.subtitle } else { (if native.phone() { 8.0 } else { 9.0 })+title_h+extra }
         if native.phone() { native.set(title,c"setNumberOfLines:",native.num(if size > 25.0 { 0 } else if roomy { 3 } else { 2 })) }
-        place(title,x,if !native.phone() && !roomy { 15.0 } else { 9.0 },r.w-x-16.0,title_h)
+        place(title,x,if phone_item { stack.top } else if !native.phone() && !roomy { 15.0 } else { 9.0 },r.w-x-(if phone_item { 20.0 } else { 16.0 }),title_h)
         let meta = node(db,"meta$slot")
         let source = native.text(node(item,if tab == 2 { "writer.day" } else { "source" }))
         if source.is_empty() && native.text(node(item,"kind")) == "PDF" && value(item,"minutes") > 0.0 { source = "PDF" }
@@ -281,24 +310,26 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         }
         if time.is_empty() { time = if tab == 2 { native.text(node(item,"excerpt")) } else { native.text(node(item,"kind")) } }
         text(meta,native.string(if source.is_empty() { time } else if size > 25.0 { "$source\n$time" } else { "$source · $time" }))
-        style(meta,"Inter-Regular",if native.phone() { size*13.0/17.0 } else { 13.0 },p.muted)
+        style(meta,"Inter-Regular",if phone_item { native.scaled_size(12.5) } else if native.phone() { size*13.0/17.0 } else { 13.0 },p.muted)
         if native.phone() { native.set(meta,c"setNumberOfLines:",native.num(if size > 25.0 { 0 } else { 1 })) }
         place(meta,x,meta_y,r.w-x-60.0,meta_h)
         let fraction = node(db,"fraction$slot")
         let finished = progress >= 0.98
         let underway = progress > 0.005 && !finished
         hidden(fraction,!finished && !(native.phone() && underway))
-        let after = r.w-46.0
+        let after = if phone_item && size > 25.0 { r.w-110.0 } else { r.w-46.0 }
+        if phone_item && size > 25.0 { place(meta,x,meta_y,after-x-8.0,meta_h) }
         if size <= 25.0 {
             let _ = native.get(meta,c"sizeToFit")
-            after = std.f64.min(r.w-60.0,x+bounds(meta).w+6.0)
-            place(meta,x,meta_y,r.w-x-60.0,meta_h)
+            after = std.f64.min(r.w-(if phone_item && underway { 20.0+15.0+size*2.1 } else { 60.0 }),x+bounds(meta).w+(if phone_item { 8.0 } else { 6.0 }))
+            place(meta,x,meta_y,if phone_item && (underway || finished) { after-x-8.0 } else if phone_item { r.w-x-20.0 } else { r.w-x-60.0 },meta_h)
+            if phone_item { native.set(meta,c"setLineBreakMode:",native.num(5)) }
         }
         if native.phone() {
             let ring = node(db,"ring$slot")
             hidden(ring,!underway)
             if underway {
-                place(ring,after,meta_y+meta_h-size*0.625-5.5,11.0,11.0)
+                place(ring,after,meta_y+(if size > 25.0 { meta_h-size*0.625 } else { meta_h/2.0 })-5.5,11.0,11.0)
                 let tx = native.Apple.cls(c"CATransaction")
                 let _ = native.get(tx,c"begin")
                 native.set(tx,c"setDisableActions:",native.num(1))
@@ -312,15 +343,15 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         if finished || (native.phone() && underway) {
             let percent = (progress*100.0+0.5).to_u64()
             text(fraction,native.string(if finished { "✓" } else { "$percent%" }))
-            style(fraction,"Inter-Medium",13.0,native.progress(p))
-            place(fraction,after+(if finished { 0.0 } else { 15.0 }),meta_y+meta_h-size*1.25,44.0,size*1.25)
+            style(fraction,"Inter-Medium",if phone_item { native.scaled_size(12.5) } else { 13.0 },native.progress(p))
+            place(fraction,after+(if finished { 0.0 } else { 15.0 }),meta_y+meta_h-std.f64.min(meta_h,size*1.25),if size > 25.0 { 86.0 } else { 44.0 },std.f64.min(meta_h,size*1.25))
         }
         native.set(meta,if native.phone() { c"setNumberOfLines:" } else { c"setMaximumNumberOfLines:" },native.num(if tab == 2 || (native.phone() && size > 25.0) { 2 } else { 1 }))
         if tab == 2 { writer_labels(db,item,slot,r.w,pitch,size,p) }
         let rule = node(db,"rule$slot")
         hidden(rule,!native.phone() && (index+1 == count || (selected && value(db,"page") == 1.0)))
         native.fill(rule,p.hairline,0.0)
-        place(rule,x,pitch-1.0,r.w-x-(if native.phone() { 20.0 } else { 10.0 }),if native.phone() { 0.5 } else { 1.0 })
+        place(rule,x,pitch-1.0,r.w-x-(if native.phone() { 20.0 } else { 10.0 }),1.0)
         for key in ["mark","track"] {
             let bar = node(db,"$key$slot")
             hidden(bar,native.phone() || !underway)

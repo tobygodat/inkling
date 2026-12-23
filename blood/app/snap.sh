@@ -83,6 +83,8 @@ iphone)
   only=()
   for test in "$@"; do only+=("-only-testing:Journeys/$test"); done
   export TEST_RUNNER_INKLING_SNAP_DATA="$temp" TEST_RUNNER_INKLING_DEMO="$PWD/../apple/Demo" TEST_RUNNER_INKLING_FAKE_AI=1
+  export TEST_RUNNER_INKLING_LARGE_SETTINGS="${INKLING_LARGE_SETTINGS:-0}"
+  export TEST_RUNNER_INKLING_EXTRA_SETTINGS="${INKLING_EXTRA_SETTINGS:-0}"
   export TEST_RUNNER_INKLING_FIXTURES="${INKLING_FIXTURES:-$PWD/../target/fixtures}"
   status=0
   if [[ -n ${INKLING_SWIFT_APP:-} ]]; then
@@ -91,7 +93,9 @@ iphone)
     ditto "$INKLING_SWIFT_APP" "$app"
     reference=(-only-testing:Journeys/ShellPictures)
     if [[ ${INKLING_PHONE_SETTINGS:-} == 1 ]]; then reference+=(-only-testing:Journeys/SettingsPictures); fi
-    TEST_RUNNER_INKLING_SNAP_DATA="$temp/swift" timeout 360 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/swift.xcresult" "${reference[@]}" || status=$?
+    reference_timeout=360
+    if [[ ${INKLING_LARGE_SETTINGS:-} == both ]]; then reference_timeout=720; fi
+    TEST_RUNNER_INKLING_SNAP_DATA="$temp/swift" timeout "$reference_timeout" xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/swift.xcresult" "${reference[@]}" || status=$?
     xcrun xcresulttool export attachments --path "$temp/swift.xcresult" --output-path "$temp/reference" || status=$?
     xcrun simctl uninstall "$id" "$INKLING_BUNDLE_ID" || true
     mv "$app" "$temp/swift.app"

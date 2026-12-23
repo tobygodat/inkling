@@ -20,7 +20,7 @@ pub fn refresh(root: native.Obj, mount: bool) needs { Library, native.Apple } {
     save(db,"layoutTop",top)
     save(db,"layoutBottom",bottom)
     let l = measure(r.w, r.h, top, bottom, native.scaled_size(17.0), native.phone())
-    if native.phone() { l.row = if l.size > 25.0 { l.size*7.0+26.0 } else { std.f64.max(70.0,l.size*2.9+16.0) } }
+    if native.phone() { l.row = phone_row_height(l.size) }
     if value(db,"settings.density") > 0.0 { l.row += 36.0 }
     if !l.compact && value(db,"sidebarHidden") == 1.0 { l.side = 0.0 }
     let night = value(db, "tone") == 2.0 || (value(db, "tone") == 0.0 && reader_system_dark(root))
@@ -111,9 +111,9 @@ pub fn phone_slots(root: native.Obj,bar: native.Obj,width: f64,p: native.Palette
         place(v, x, 2.0, cell, 54.0)
         if preview && active && i != 3 {
             let mark = box(db,bar,"profile.sampleMark")
-            native.fill(mark,native.navigation(p),1.0)
+            native.fill(mark,native.navigation(p),1.5)
             native.set(mark,c"setUserInteractionEnabled:",native.nil())
-            place(mark,x+cell/2.0-17.0,0.0,34.0,3.0)
+            place(mark,x+cell/2.0-17.0,-1.0,34.0,3.0)
         }
         let color = if i == 3 { p.ink } else if active { native.navigation(p) } else { p.muted }
         if create {
@@ -143,9 +143,54 @@ pub fn phone_slots(root: native.Obj,bar: native.Obj,width: f64,p: native.Palette
         place(image, x + cell / 2.0 - 12.0, if labels { 8.0 } else { 17.0 }, 24.0, 24.0)
         let caption = node(db, "${prefix}caption$i")
         hidden(caption, !labels)
-        style(caption, if active { "Inter-SemiBold" } else { "Inter-Medium" }, 11.0, color)
+        let size = std.f64.min(11.5,native.scaled_size(10.5))
+        style(caption,if active { "Inter-SemiBold" } else { "Inter-Medium" },size,color)
+        if i >= 4 {
+            text(caption,native.string(name))
+            if native.Apple.dimensions(caption,native.Apple.sel(c"intrinsicContentSize")).w+8.0 > cell {
+                text(caption,native.string(captionName))
+            }
+        }
         place(caption, 2.0, 31.0, cell - 4.0, 18.0)
         native.fill(v, if i == 3 { p.segment } else { p.ground }, if i == 3 { 24.0 } else { 0.0 })
         if i == 3 { place(v,x+cell/2.0-24.0,4.0,48.0,48.0); outline(v,p.hairline,1.0) }
+    }
+    dock_line(db,bar,width,p,preview,mount)
+}
+
+/// TabLine's hairline and wash are above all tab backgrounds, including newly
+/// pinned buttons. Only the mark moves out of the bar for a folded page.
+priv fn dock_line(db: native.Obj,bar: native.Obj,width: f64,p: native.Palette,preview: bool,mount: bool) needs { native.Apple } {
+    let prefix = if preview { "profile.sample" } else { "settings.tab" }
+    if mount {
+        let rule = box(db,bar,"${prefix}Rule")
+        let wash = box(db,bar,"${prefix}Wash")
+        for v in [rule,wash] { native.set(v,c"setUserInteractionEnabled:",native.nil()) }
+        let gradient = native.make(c"CAGradientLayer")
+        native.set(gradient,c"setType:",native.string("radial"))
+        native.Apple.size(gradient,native.Apple.sel(c"setStartPoint:"),native.Size { w: 0.5,h: 0.0 })
+        native.Apple.size(gradient,native.Apple.sel(c"setEndPoint:"),native.Size { w: 1.0,h: 1.0 })
+        place(gradient,0.0,0.0,62.0,31.0)
+        native.set(native.get(wash,c"layer"),c"addSublayer:",gradient)
+        native.put(db,"${prefix}Gradient",gradient)
+    }
+    let rule = node(db,"${prefix}Rule")
+    let wash = node(db,"${prefix}Wash")
+    let inset = if preview { 12.0 } else { 0.0 }
+    native.fill(rule,p.hairline,0.0)
+    place(rule,inset,0.0,width-2.0*inset,0.5)
+    for v in [rule,wash] { native.set(bar,c"bringSubviewToFront:",v) }
+    let colors = native.make(c"NSMutableArray")
+    for opacity in [0.065f64,0.0] {
+        let c = native.Apple.scalar(native.color(native.navigation(p)),native.Apple.sel(c"colorWithAlphaComponent:"),opacity)
+        native.set(colors,c"addObject:",native.get(c,c"CGColor"))
+    }
+    native.set(node(db,"${prefix}Gradient"),c"setColors:",colors)
+    if preview {
+        let sample = value(db,"profile.sample").to_u64()
+        let (x,w) = dock_cell(width,value(db,"slotCount").to_u64(),sample)
+        place(wash,x+w/2.0-31.0,0.0,62.0,31.0)
+        hidden(wash,sample == 3)
+        if sample != 3 { native.set(bar,c"bringSubviewToFront:",node(db,"profile.sampleMark")) }
     }
 }
