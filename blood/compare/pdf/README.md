@@ -13,6 +13,7 @@ uv pip install --python tmp/venv/bin/python pikepdf==10.18.5 reportlab==5.2.0
 tmp/venv/bin/python generate.py
 python3 reference.py
 python3 compare.py
+python3 limits.py
 python3 fuzz.py
 ```
 
@@ -24,7 +25,19 @@ On this Mac 54 of 61 results matched exactly, including RFC 2616, all three orig
 - damaged.pdf points startxref at byte 1. Rust returns Unreadable. Quartz reconstructs canvas0.
 - The four cid- PDFs use UniJIS-UCS2-H, UniKS-UCS2-H and UniGB-UCS2-H. PdfCIDFont::new panics on named encodings other than Identity-H/V and the Rust wrapper returns Unreadable. Blood returns the eight input lines, including “日本語の文章です”, “한국어 문서입니다”, “简体中文的文章” and “繁體中文的文章”.
 
-The mutation driver uses distinct byte sequences under a three-second per-call alarm. On the final run 60,506 returned Unreadable, 11,059 NoText and 28,435 still contained readable text. No trap or timeout. Counts can change with local PDF generators.
+The mutation driver uses distinct byte sequences under a three-second per-call alarm. On the last run, on a GitHub Mac, 39,619 returned Unreadable, 14,922 NoText and 45,459 still contained readable text. No trap or timeout. Counts can change with local PDF generators.
+
+## Damaged and very large files
+
+A bad token, font entry, font or page costs only itself, and the text around it is kept. A file needing a password is Unreadable and one with no readable page is NoText. content.blood lists the limits. They bound the work done for a page and for the document, and the bytes held at once; at any of them the text read so far is kept.
+
+limits.py downloads five arXiv papers that reached the old limits and compares their words with Rust's. It then generates long, damaged and hostile files, and prints the time and peak memory of each in a process of its own. A file that needs over 500 MB fails the script, apart from the bomb: 1 MB that unpacks to 1 GB. Quartz unpacks a stream before it tells its length, so that takes 1,055 MB until the stream is dropped. The two versions differ on purpose in these ways.
+
+- Rust caches a page's fonts by resource name, so a form whose /F1 is another font than the page's is read with the page's. That garbles figures in three of the papers. Blood goes by the font object.
+- Rust splits 0.5.1 into two numbers. Blood reads 0.5 and drops the rest.
+- Rust stops a page at its first bad operation. Blood goes on after it.
+- Rust returns Unreadable for some fonts with thousands of ranges or an encoding it lacks.
+- A Type 3 or Type 1 name such as /a34 is a dingbat only in a Dingbats font, as in Rust. Rust reads it as one in any Type1C font, and so does Blood.
 
 ## Integration
 

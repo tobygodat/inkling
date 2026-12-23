@@ -1,13 +1,13 @@
 namespace pdftext
 
 // Only the clear-text Encoding array is needed. Never interpret PostScript.
-fn type1(src: [u8],mut codes: Vec<u64>) {
+fn type1(src: [u8],mut codes: Vec<u64>,dingbats: bool) {
     let l = Lexer.new(0,src.len())
     let active = false
     let idx = 256u64
     let cp = 0u64
     while l.pos < src.len() {
-        let t = token(src,mut l) ?? return
+        let t = token(src,mut l)
         if tok_eq(src,t,"eexec") { return }
         if tok_eq(src,t,"Encoding") { active = true; continue }
         if !active { continue }
@@ -16,7 +16,7 @@ fn type1(src: [u8],mut codes: Vec<u64>) {
             idx = if n >= 0 && n < 256 { n.to_u64() } else { 256u64 }
             cp = 0
         } else if t.kind is .Name { .. } {
-            cp = glyph(std.text.from_utf8_slice(src[t.start..t.end]) ?? "")
+            cp = glyph(std.text.from_utf8_slice(src[t.start..t.end]) ?? "",dingbats)
         } else if tok_eq(src,t,"put") && idx < codes.len() && cp != 0 { codes[idx] = cp }
     }
 }
@@ -55,10 +55,11 @@ fn sid_code(src: [u8],strings: Index,sid: u64) -> u64 fails { PdfError } {
     if sid < 391 { return packed(SID_CODES,sid) }
     let (a,b) = bounds(src,strings,sid-391)?
     if b-a > 128 { return 0 }
-    glyph(std.text.from_utf8_slice(src[a..b]) ?? "")
+    // As in the original, a name like a34 is a Dingbat here whatever the font is called.
+    glyph(std.text.from_utf8_slice(src[a..b]) ?? "",true)
 }
 
-fn cff(src: [u8],mut map: std.SecureMap<u64,str>) fails { PdfError } {
+fn cff(src: [u8],mut f: Font) fails { PdfError } {
     if src.len() < 4 || src[0] != 1 { fail .Unreadable }
     let pos = src[2].to_u64()
     let _ = index(src,mut pos)?
@@ -88,8 +89,7 @@ fn cff(src: [u8],mut map: std.SecureMap<u64,str>) fails { PdfError } {
     if enc <= 1 {
         let table = encoding_table(if enc == 0 { "StandardEncoding" } else { "ExpertEncoding" })
         for i in 0..256 {
-            let cp = packed(table,i)
-            if cp != 0 { map.insert(i,std.text.from_scalar(cp.to_u32())) }
+            f.add_char(i,packed(table,i))
         }
         return
     }
@@ -118,15 +118,13 @@ fn cff(src: [u8],mut map: std.SecureMap<u64,str>) fails { PdfError } {
             sid = uint(src,mut charset,2)?
             left = uint(src,mut charset,kind)?
         } else { left -= 1; sid += 1 }
-        let cp = sid_code(src,strings,sid)?
-        if cp > 0 { map.insert(codes[i],std.text.from_scalar(cp.to_u32())) }
+        f.add_char(codes[i],sid_code(src,strings,sid)?)
     }
     if flags >= 128 {
         let supplements = uint(src,mut enc,1)?
         for _ in 0..supplements {
             let c = uint(src,mut enc,1)?
-            let cp = sid_code(src,strings,uint(src,mut enc,2)?)?
-            if cp > 0 { map.insert(c,std.text.from_scalar(cp.to_u32())) }
+            f.add_char(c,sid_code(src,strings,uint(src,mut enc,2)?)?)
         }
     }
 }
