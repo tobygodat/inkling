@@ -135,7 +135,7 @@ pub fn reader_capture(root:native.Obj,tag:u64) needs { native.Apple } {
 /// Keep the fades outside the moving document. Neither edge receives
 /// touches or changes the space available to TextKit.
 pub fn reader_fades(db:native.Obj,page:native.Obj,p:native.Palette,w:f64,h:f64,y:f64) needs { native.Apple } {
-    let phone=native.phone()
+    if !native.phone() { reader_mac_edges(db,page,p,w,h,y); return }
     let layer=native.get(page,c"layer")
     let tx=native.Apple.cls(c"CATransaction")
     let _=native.get(tx,c"begin")
@@ -152,14 +152,14 @@ pub fn reader_fades(db:native.Obj,page:native.Obj,p:native.Palette,w:f64,h:f64,y
         }
         native.set(fade,c"setHidden:",native.num(if value(db,"tab")==2.0 { 1 } else { 0 }))
         let top=i==0
-        let height=if top { 24.0 } else if phone { 18.0 } else { 108.0 }
-        let rect=native.frame(0.0,if phone { if top { y } else { h-height } } else if top { h-y-height } else { 0.0 },w,height)
+        let height=if top { 24.0 } else { 18.0 }
+        let rect=native.frame(0.0,if top { y } else { h-height },w,height)
         let _=native.Apple.rect(fade,native.Apple.sel(c"setFrame:"),rect)
-        let down=phone==top
+        let down=top
         native.Apple.size(fade,native.Apple.sel(c"setStartPoint:"),native.Size { w:0.5,h:if down { 0.0 } else { 1.0 } })
         native.Apple.size(fade,native.Apple.sel(c"setEndPoint:"),native.Size { w:0.5,h:if down { 1.0 } else { 0.0 } })
-        let stops:Vec<f64> = if top && phone { [0.0,0.12,0.42,0.75,1.0] } else if top { [0.0,0.3,0.62,1.0] } else if phone { [0.0,1.0] } else { [0.0,60.0/108.0,1.0] }
-        let opacity:Vec<f64> = if top && phone { [1.0,1.0,0.5,0.08,0.0] } else if top { [1.0,0.7,0.28,0.0] } else if phone { [1.0,0.0] } else { [1.0,1.0,0.0] }
+        let stops:Vec<f64> = if top { [0.0,0.12,0.42,0.75,1.0] } else { [0.0,1.0] }
+        let opacity:Vec<f64> = if top { [1.0,1.0,0.5,0.08,0.0] } else { [1.0,0.0] }
         let colors=native.make(c"NSMutableArray")
         let locations=native.make(c"NSMutableArray")
         for j in 0u64..stops.len() {
@@ -169,5 +169,46 @@ pub fn reader_fades(db:native.Obj,page:native.Obj,p:native.Palette,w:f64,h:f64,y
         }
         native.set(fade,c"setColors:",colors)
         native.set(fade,c"setLocations:",locations)
+    }
+}
+
+/// AppKit's offscreen view cache and the on-screen compositor both draw
+/// these NSViews. A standalone sublayer is skipped by the view cache.
+priv fn reader_mac_edges(db:native.Obj,page:native.Obj,p:native.Palette,w:f64,h:f64,y:f64) needs { native.Apple } {
+    let compact=w==value(db,"layoutWidth")
+    for i in 0u64..2 {
+        let key="reader.edge$i"
+        let v=node(db,key)
+        if v==native.nil() {
+            v=native.make(c"InkReaderEdge")
+            native.put(db,key,v)
+            native.add(page,v)
+        }
+        hidden(v,value(db,"tab")==2.0)
+        let pad=if compact { 0.0 } else { 60.0 }
+        let height=if i==0 { 24.0 } else { pad+48.0 }
+        place(v,0.0,if i==0 { y } else { h-height },w-15.0,height)
+        native.Apple.associate(v,native.Apple.sel(c"readerGround"),native.color(p.ground),1)
+        native.set(v,c"setNeedsDisplay:",native.num(1))
+    }
+}
+
+@c_fn("ink_reader_pass")
+pub fn reader_pass(move v:native.Obj,move cmd:native.Obj,move point:native.Size) -> native.Obj { native.nil() }
+
+@c_fn("ink_reader_edge")
+pub fn reader_edge(move v:native.Obj,move cmd:native.Obj,move dirty:native.Rect) {
+    provide { native.Apple } {
+        let color=native.Apple.associated(v,native.Apple.sel(c"readerGround"))
+        if color==native.nil() { return }
+        let clear=native.Apple.scalar(color,native.Apple.sel(c"colorWithAlphaComponent:"),0.0)
+        let gradient=native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSGradient"),c"alloc"),native.Apple.sel(c"initWithStartingColor:endingColor:"),color,clear))
+        let r=bounds(v)
+        let pad=std.f64.max(0.0,r.h-48.0)
+        if pad>0.0 {
+            let _=native.get(color,c"setFill")
+            let _=native.Apple.rect(native.Apple.cls(c"NSBezierPath"),native.Apple.sel(c"fillRect:"),native.frame(0.0,0.0,r.w,pad))
+        }
+        native.Apple.gradient(gradient,native.Apple.sel(c"drawInRect:angle:"),native.frame(0.0,pad,r.w,r.h-pad),if r.h==24.0 { -90.0 } else { 90.0 })
     }
 }
