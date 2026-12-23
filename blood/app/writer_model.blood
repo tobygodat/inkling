@@ -22,9 +22,11 @@ pub fn draft_words(body: str) -> u64 {
 pub fn checkpoint(dir: str, id: str, base: str, body: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     if dir.is_empty() || id.is_empty() { fail std.sys.IoError { kind: .Invalid,path: dir.clone() } }
     let docs = core.documents.Documents.new(dir)
-    let current = docs.read(id)?
-    if current == body { return id.clone() }
-    let dest = if current == base { id.clone() } else { docs.new_id()? }
+    let dest = if std.sys.Fs.exists(docs.path(id)?)? {
+        let current = docs.read(id)?
+        if current == body { return id.clone() }
+        if current == base { id.clone() } else { docs.new_id()? }
+    } else { docs.new_id()? }
     docs.write(dest,body)?
     dest
 }
@@ -33,6 +35,10 @@ test "sync during typing forks a draft and subsequent edits follow the local cop
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let docs = core.documents.Documents.new("data")
         docs.write("a","remote")?
+        docs.write("removed","base")?
+        docs.remove("removed")?
+        let recovered = checkpoint("data","removed","base","typing")?
+        assert recovered != "removed" && docs.read(recovered)? == "typing"
         let id = checkpoint("data","a","base","local")?
         assert id != "a"
         assert checkpoint("data",id,"local","local again")? == id
