@@ -43,13 +43,28 @@ test "invalid addresses and cyclic stream moves fail safely" {
         assert cycle.is_none()
     }
 }
-test "bounded depth and attributes" {
-    let deep = ""
-    let attrs = "<a"
-    for i in 0..300 { deep.push("<div>"); attrs.push(" a${i}") }
-    attrs.push(">")
-    assert (try parse(deep)).is_err()
-    assert (try parse(attrs)).is_err()
+test "deep trees, long attribute lists and huge pages are read whole" {
+    provide { std.sys.Host } {
+        let story = std.text.repeat("<p>A paragraph long enough to be read, with a comma, and an end.</p>",12)
+        let tag = "<article"
+        for i in 0..300 { tag.push(" a${i}=v${i}") }
+        tag.push(">")
+        let d = parse("$tag</article>")?
+        assert d.nodes[select(d,"article")[0]].attrs.len() == 300
+        assert attr(d.nodes[select(d,"article")[0]],"a299") == "v299"
+        let pages = [
+            "$tag$story</article>",
+            "<article>$story</article>${std.text.repeat("<div class=comment><p>A reply, or so.</p>",400)}",
+            "${std.text.repeat("<div>",20_000)}<article>$story</article>",
+            "<article>$story</article>${std.text.repeat("<font color=red>",300)}",
+            "<article>$story</article><ul>${std.text.repeat("<li><b>x</b></li>",200_000)}</ul>",
+        ]
+        for page in pages {
+            let a = article("<title>Page</title>$page","https://a.test/")?
+            assert text(a.dom,a.root).contains("A paragraph long enough")
+            assert !text(a.dom,a.root).contains("A reply")
+        }
+    }
 }
 test "doctype and foreign integration points" {
     let d = parse(r#"<!DOCTYPE html SYSTEM "about:legacy-compat"><svg viewBox="0 0 1 1"><foreignObject><p>text</p></foreignObject></svg><math><mn>1</mn></math>"#)?
@@ -57,6 +72,14 @@ test "doctype and foreign integration points" {
     assert d.nodes[select(d,"p")[0]].ns == ""
     assert d.nodes[select(d,"mn")[0]].ns == "math"
     assert attr(d.nodes[1],"system") == "about:legacy-compat"
+}
+test "a new item ends the last one only from right inside it" {
+    let d = parse("<ul><li><div>a<li>b<nav><li>c</nav>d</ul><dl><dt>e<dd>f<h3><dd>g</h3>")?
+    assert inner(d,select(d,"body")[0]) == "<ul><li><div>a</div></li><li>b<nav><li>c</li></nav>d</li></ul><dl><dt>e</dt><dd>f<h3><dd>g</dd></h3></dd></dl>"
+}
+test "a dropped end tag doesn't split the text around it" {
+    let d = parse("<div>x</td>&nbsp;</center>y</div>")?
+    assert d.nodes[d.nodes[select(d,"div")[0]].first].data == "x\u{a0}y"
 }
 test "reparenting refuses cycles" {
     let d = parse("<div><span>text</span></div>")?
@@ -201,7 +224,7 @@ test "heading overlap counts ideographs and hiragana as separate words" {
 }
 test "empty siblings are removed after simplifying nested sections" {
     let d = parse("<div><section><p>Text</p></section><div></div></div>")?
-    collapse_nested(mut d,0)?
+    collapse_nested(mut d,0)
     assert inner(d,0).contains("<div><section>")
 }
 test "template placeholders survive extraction" {

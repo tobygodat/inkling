@@ -651,6 +651,19 @@ priv fn handle_moved_check(cur: std.json.Cursor) -> str needs { std.sys.Fs } {
     w.finish()
 }
 
+/// Writes the chapters' titles and text to the file `out` names, if the request names one.
+priv fn dump(cur: std.json.Cursor, chapters: [books.book.Chapter]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = try { cur.field("out")?.as_str()? } catch { std.json.Bad { .. } => return }
+    let out = std.bytes.Bytes.new()
+    for c in chapters {
+        if c.title is .Some(title) { out.push_str(title) }
+        out.push_str("\n\u{1f}\n")
+        out.push_str(c.text)
+        out.push_str("\n\u{1e}\n")
+    }
+    std.sys.Fs.write(path, out.into_vec())?
+}
+
 priv fn handle_line(line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, books.import.PdfParser, LoopbackClient } {
     let cur = std.json.Cursor.new(line)
     let op = try { cur.field("op")?.as_str()? } catch { std.json.Bad { .. } => return err_json("missing op") }
@@ -702,9 +715,11 @@ priv fn handle_line(line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys
         let raw = try { std.sys.Fs.read(file_path)? } catch { std.sys.IoError { .. } => return err_json("read failed") }
         let res: Result<(u64, u64), str> = try {
             let p = books.epub.parse(raw.view_of(), "")?
+            dump(cur, p.chapters)?
             Result<(u64, u64), str>.Ok((p.chapters.len(), p.images.len()))
         } catch {
             books.epub.EpubError { message } => Result<(u64, u64), str>.Err(message)
+            std.sys.IoError { .. } => Result<(u64, u64), str>.Err("dump failed")
         }
         return match res {
             .Ok((ch, img)) => "{\"ok\":true,\"chapters\":$ch,\"images\":$img}"
@@ -719,6 +734,7 @@ priv fn handle_line(line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys
         let res: Result<u64, str> = provide { books.import.NoImages, importing.Article } {
             try {
                 let p = books.import.ArticleParser.parse(url, html_str, false)?
+                dump(cur, p.book.chapters)?
                 Result<u64, str>.Ok(p.book.chapters.len())
             } catch {
                 books.import.ImportError.BadArticle { why } => Result<u64, str>.Err(why)

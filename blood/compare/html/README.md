@@ -17,6 +17,8 @@ python3 stress.py
 python3 differences.py >differences.tsv
 ```
 
+Set SEED to run compare.py rust and stress.py on other random pages.
+
 The last argument to the Rust comparison is the directory populated by
 books/fetch-fixtures.sh. The reported run used the shared checkout's existing
 Pride and Prejudice and Walden archives. The build copies the Blood package
@@ -35,7 +37,7 @@ EPUB importer itself reads quick-xml events.
 | Mozilla Readability | 130 | 130 | 130 | 130 | 130 |
 | Postlight Parser | 170 | 170 | 170 | 170 | 170 |
 | apple/Demo | 4 | 4 | 4 | 4 | 4 |
-| books/src literals | 21 | 21 | 21 | 21 | 21 |
+| books/src literals | 32 | 32 | 32 | 32 | 32 |
 | Pride and Prejudice | 10 | 10 | 10 | 10 | 10 |
 | Walden | 4 | 4 | 4 | 4 | 4 |
 
@@ -120,8 +122,10 @@ Emit Article.title as a heading followed by children of Article.root in
 Article.dom. html.inner(dom,root) serializes those children. Article.images
 holds candidate URLs, not fetched bytes. The port supplies no network client.
 
-The parser caps input at 8 MiB, arena size at 100,000 nodes including the
-document, depth at 256 and retained attributes at 128 per element. Formatting
-copies and rewritten URLs have separate byte budgets. The stream pass limits
+The parser caps input at 32 MiB and the arena at 2,000,000 nodes including the
+document. Depth and attributes have no cap of their own: nothing recurses, and
+the depths of all nodes may add up to 2,000,000,000. Formatting copies and
+rewritten URLs have separate byte budgets. The stream pass limits
 moves to 1,024. Limit also covers rejected URLs, empty extraction and cycles.
 These bounds can reject documents accepted by Rust. No host API changed.
+../importing/limits.py compares the two on pages and books near them.

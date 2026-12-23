@@ -12,7 +12,7 @@ fn char_count(s: str) -> u64 {
     n
 }
 fn normalized(s: str) -> str { tidy_nbsp(s) }
-fn length(d: Dom, i: u64) -> u64 { normalized_len(d, i) }
+fn length(d: Dom, i: u64) -> u64 { length_to(d, i, std.u64.MAX) }
 fn density(d: Dom, i: u64, count: u64) -> f32 {
     if count == 0 { return 0.0 }
     let total: f32 = 0.0
@@ -21,12 +21,9 @@ fn density(d: Dom, i: u64, count: u64) -> f32 {
         if d.nodes[c].tag == "a" {
             let href = attr(d.nodes[c],"href")
             let factor: f32 = if href.len() > 1 && href.starts_with("#") { 0.3 } else { 1.0 }
-            total += normalized_len(d,c).to_f32()*factor
+            total += length(d,c).to_f32()*factor
         }
-        if d.nodes[c].first != 0 { c = d.nodes[c].first; continue }
-        while c != i && d.nodes[c].next == 0 { c = d.nodes[c].parent }
-        if c == i { break }
-        c = d.nodes[c].next
+        c = following(d,c,i)
     }
     total/count.to_f32()
 }
@@ -73,13 +70,15 @@ fn choose(d: Dom, body: u64, scores: Vec<f32>, ranked: Vec<u64>, weigh: bool) ->
     if ranked.is_empty() || ranked[0] == body { return body }
     let best = ranked[0]
     let parent = d.nodes[best].parent
+    let shared: Vec<u8> = []
+    for _ in scores { shared.push(0u8) }
+    for j in 1..ranked.len() {
+        if scores[ranked[j]] < scores[best]*0.75 { continue }
+        let p = d.nodes[ranked[j]].parent
+        while p != 0 { shared[p] += 1; p = d.nodes[p].parent }
+    }
     while parent != 0 && parent != body {
-        let shared: u64 = 0
-        for j in 1..ranked.len() {
-            let alt = ranked[j]
-            if scores[alt] >= scores[best]*0.75 && above(d,parent,alt) { shared += 1 }
-        }
-        if shared >= 3 { best = parent; break }
+        if shared[parent] >= 3 { best = parent; break }
         parent = d.nodes[parent].parent
     }
     parent = d.nodes[best].parent
@@ -127,10 +126,23 @@ fn join_candidates(mut d: Dom, body: u64, weigh: bool) -> bool fails { Limit } {
             p = d.nodes[p].parent
         }
     }
+    let linked: Vec<f32> = []
+    for _ in d.nodes { linked.push(0.0) }
+    let tallies = Tallies {}
+    let nodes = descendants(d,body)
+    let k = nodes.len()
+    while k > 0 {
+        k -= 1
+        let i = nodes[k]
+        let inside = tallies.take(i)
+        if scores[i] > 5.0 { linked[i] = inside.density(d,i) }
+        tallies.add(d,i,inside)
+    }
+    if scores[body] > 5.0 { linked[body] = tallies.take(body).density(d,body) }
     let ranked: Vec<u64> = []
     for i in order {
         if scores[i] <= 0.0 { scores[i] = 0.0; continue }
-        if scores[i] > 5.0 { scores[i] *= 1.0-density(d,i,length(d,i)) }
+        scores[i] *= 1.0-linked[i]
         let j = ranked.len()
         ranked.push(i)
         while j > 0 && scores[i] > scores[ranked[j-1]] {
@@ -173,76 +185,169 @@ priv fn prepare(mut d: Dom, body: u64, weigh: bool, conditional: bool) fails { L
     let order = descendants(d,body)
     for i in order {
         let name = lower("${attr(d.nodes[i],"class")} ${attr(d.nodes[i],"id")}").replace("_"," ")
-        if (one("share",name) || one("sharedaddy",name)) && length(d,i) < 500 { detach(mut d,i) }
-        if d.nodes[i].tag == "table" && data_table(d,i) { set(mut d.nodes[i],"data-readability-table","true")? }
+        if (one("share",name) || one("sharedaddy",name)) && length_to(d,i,500) < 500 { detach(mut d,i) }
+        if d.nodes[i].tag == "table" && data_table(d,i) { set(mut d.nodes[i],"data-readability-table","true") }
         if one(d.nodes[i].tag,"img picture figure") { lazy(mut d,i)? }
     }
-    if conditional {
-        let j = order.len()
-        while j > 0 {
-            j -= 1
-            let i = order[j]
-            if one(d.nodes[i].tag,"form fieldset") && discard_block(d,i,weigh) { detach(mut d,i) }
-        }
-    }
+    if conditional { let _ = discard_blocks(mut d,body,"form fieldset",weigh) }
     for i in order {
         let tag = d.nodes[i].tag.clone()
         if one(tag,"iframe embed object") && video(d.nodes[i]) { continue }
         if one(tag,"footer link aside input textarea select button object embed iframe") || (one(tag,"h1 h2") && class_weight(d.nodes[i],weigh) < 0.0) { detach(mut d,i) }
     }
-    if conditional {
-        let k = order.len()
-        while k > 0 {
-            k -= 1
-            let i = order[k]
-            if one(d.nodes[i].tag,"div table ul") && discard_block(d,i,weigh) { detach(mut d,i) }
-        }
+    if conditional { let _ = discard_blocks(mut d,body,"div table ul",weigh) }
+}
+/// What a tag's descendants add up to. Kept as the page is read backwards, so tags inside tags
+/// aren't read again for each one around them.
+@derive(Copy)
+struct Tally {
+    size: u32 = 0
+    /// Space before the first character, and after the last.
+    lead: bool = false
+    trail: bool = false
+    commas: u32 = 0
+    /// These count a character again for each such tag around it.
+    linked: u64 = 0
+    headings: u64 = 0
+    lists: u64 = 0
+    fragments: bool = false
+    inputs: u32 = 0
+    embeds: u32 = 0
+    images: u32 = 0
+    ps: u32 = 0
+    lis: u32 = 0
+    prose: bool = false
+    pre: bool = false
+    /// A data table or a video, which its block is kept for.
+    keep: bool = false
+}
+fn Tally.before(a: Tally, b: Tally) -> Tally {
+    let joined = a.size > 0 && b.size > 0
+    Tally {
+        size: a.size+b.size+(if joined && (a.trail || b.lead) { 1 } else { 0 }),
+        lead: a.lead || (a.size == 0 && b.lead),
+        trail: b.trail || (b.size == 0 && a.trail),
+        commas: a.commas+b.commas,
+        linked: a.linked+b.linked,
+        fragments: a.fragments || b.fragments,
+        inputs: a.inputs+b.inputs,
+        embeds: a.embeds+b.embeds,
+        images: a.images+b.images,
+        ps: a.ps+b.ps,
+        lis: a.lis+b.lis,
+        headings: a.headings+b.headings,
+        lists: a.lists+b.lists,
+        prose: a.prose || b.prose,
+        pre: a.pre || b.pre,
+        keep: a.keep || b.keep,
     }
 }
-fn discard_block(d: Dom, i: u64, weigh: bool) -> bool {
-    let parent = i
-    while parent != 0 {
-        if has(d.nodes[parent],"data-readability-table") { return false }
-        parent = d.nodes[parent].parent
+/// `density` from the sums, where they are exact; it weighs links within the page in order.
+fn Tally.density(t: Tally, d: Dom, i: u64) -> f32 {
+    if t.size == 0 { return 0.0 }
+    if t.fragments || t.linked > 16_000_000 { return html.density(d,i,t.size.to_u64()) }
+    t.linked.to_f32()/t.size.to_f32()
+}
+/// The tallies of the tags around the node being read, each of what has been read inside it.
+struct Tallies { open: Vec<(u64, Tally)> = [] }
+fn Tallies.take(mut t: Tallies, i: u64) -> Tally {
+    if t.open.is_empty() || t.open[t.open.len()-1].0 != i { return Tally {} }
+    let found = t.open[t.open.len()-1].1
+    t.open.truncate(t.open.len()-1)
+    found
+}
+/// Counts `i`, whose descendants came to `inside`, into its parent.
+fn Tallies.add(mut t: Tallies, d: Dom, i: u64, inside: Tally) {
+    let own = inside
+    let tag: view str = d.nodes[i].tag
+    match tag {
+        "#text" => {
+            let gap = false
+            for c in d.nodes[i].data.chars() {
+                if c == 160u32 || is_tidy_ws(c) { gap = true; continue }
+                if gap {
+                    if own.size == 0 { own.lead = true } else { own.size += 1 }
+                    gap = false
+                }
+                own.size += 1
+                if c == 44u32 { own.commas += 1 }
+            }
+            if own.size == 0 { own.lead = gap }
+            own.trail = gap
+        }
+        "a" => {
+            let href = attr(d.nodes[i],"href")
+            if href.len() > 1 && href.starts_with("#") { own.fragments = true }
+            own.linked += inside.size.to_u64()
+        }
+        "input" => own.inputs += 1
+        "object" | "embed" | "iframe" => {
+            if video(d.nodes[i]) { own.keep = true }
+            own.embeds += 1
+        }
+        "pre" => own.pre = true
+        "img" => own.images += 1
+        "li" => own.lis += 1
+        "p" => own.ps += 1
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => own.headings += inside.size.to_u64()
+        "ul" | "ol" => own.lists += inside.size.to_u64()
+        _ => {}
     }
-    let inputs: u64 = 0
-    let embeds: u64 = 0
+    if inside.size > 0 && one(tag,"blockquote dl div img ol p pre table ul span li td") { own.prose = true }
+    if has(d.nodes[i],"data-readability-table") { own.keep = true }
+    let p = d.nodes[i].parent
+    let rest = t.take(p)
+    t.open.push((p, own.before(rest)))
+}
+/// Drops the `tags` inside `root` that `discard_block` would, and says whether it would drop `root`.
+fn discard_blocks(mut d: Dom, root: u64, tags: str, weigh: bool) -> bool {
+    // Whether a node is in a data table, and whether it is in a figure, itself included.
+    let table: Vec<bool> = []
+    let figure: Vec<bool> = []
+    for _ in d.nodes { table.push(false); figure.push(false) }
+    let p = root
+    while p != 0 {
+        if has(d.nodes[p],"data-readability-table") { table[root] = true }
+        if d.nodes[p].tag == "figure" { figure[root] = true }
+        p = d.nodes[p].parent
+    }
+    let order = descendants(d,root)
+    for i in order {
+        let up = d.nodes[i].parent
+        table[i] = table[up] || has(d.nodes[i],"data-readability-table")
+        figure[i] = figure[up] || d.nodes[i].tag == "figure"
+    }
+    let tallies = Tallies {}
+    let k = order.len()
+    while k > 0 {
+        k -= 1
+        let i = order[k]
+        let inside = tallies.take(i)
+        if one(d.nodes[i].tag,tags) && !table[i] && discard_block(d,i,inside,figure[d.nodes[i].parent],weigh) { detach(mut d,i) }
+        else { tallies.add(d,i,inside) }
+    }
+    !table[root] && discard_block(d,root,tallies.take(root),false,weigh)
+}
+priv fn discard_block(d: Dom, i: u64, inside: Tally, figure: bool, weigh: bool) -> bool {
+    if inside.keep { return false }
     let w = class_weight(d.nodes[i],weigh)
-    let s = normalized(text(d,i))
-    let size = char_count(s)
-    let images: u64 = 0
-    let ps: u64 = 0
-    let lis: u64 = 0
-    let headings: u64 = 0
-    let lists: u64 = 0
-    let prose = false
-    let pre = false
-    for j in descendants(d,i) {
-        let t = d.nodes[j].tag.clone()
-        if has(d.nodes[j],"data-readability-table") { return false }
-        if t == "input" { inputs += 1 }
-        if one(t,"object embed iframe") { if video(d.nodes[j]) { return false }; embeds += 1 }
-        if t == "pre" { pre = true }
-        if t == "img" { images += 1 }
-        if t == "li" { lis += 1 }
-        if t == "p" { ps += 1 }
-        if one(t,"h1 h2 h3 h4 h5 h6") { headings += length(d,j) }
-        if one(t,"ul ol") { lists += length(d,j) }
-        if one(t,"blockquote dl div img ol p pre table ul span li td") && length(d,j) > 0 { prose = true }
+    if w < 0.0 { return !inside.pre }
+    if inside.commas >= 10 { return false }
+    let size = inside.size.to_u64()
+    let Tally { inputs, embeds, images, ps, lis, headings, lists, prose, .. } = inside
+    if size > 0 && size < 1000 {
+        let s = normalized(text(d,i))
+        let end = s.len()
+        while end > 0 {
+            if s.byte(end-1) == 46 { end -= 1 }
+            else if end >= 3 && s.is_char_boundary(end-3) && s[end-3..end] == "…" { end -= 3 }
+            else { break }
+        }
+        if one(lower(s[..end]),"loading 正在加载 загрузка chargement cargando") { return true }
+        if one(lower(s),"ad advertising advertisement pub publicité werb werbung 广告 реклама anuncio loading loading...") { return true }
     }
-    if w < 0.0 { return !pre }
-    if s.split(",").len() > 10 { return false }
-    let end = s.len()
-    while end > 0 {
-        if s.byte(end-1) == 46 { end -= 1 }
-        else if end >= 3 && s.is_char_boundary(end-3) && s[end-3..end] == "…" { end -= 3 }
-        else { break }
-    }
-    if one(lower(s[..end]),"loading 正在加载 загрузка chargement cargando") { return true }
-    if one(lower(s),"ad advertising advertisement pub publicité werb werbung 广告 реклама anuncio loading loading...") { return true }
     let list = one(d.nodes[i].tag,"ul ol") || lists*10 > size*9
-    let figure = ancestor(d,i,"figure",256)
-    let ratio = density(d,i,size)
+    let ratio = inside.density(d,i)
     let remove = inputs > ps/3 || embeds > 1 || (embeds == 1 && size < 75) || (!figure && images > 1 && ps*2 < images) || (!list && lis > ps+100) ||
         (!list && !figure && size < 25 && (images == 0 || images > 2) && ratio > 0.0 && headings*10 < size*9) ||
         (!list && w < 25.0 && ratio > 0.2) || (w >= 25.0 && ratio > 0.5) || (images == 0 && !prose)

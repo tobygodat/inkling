@@ -10,10 +10,11 @@ priv const MAX_ARCHIVE_BYTES: u64 = 268_435_456
 priv const MAX_ENTRY_BYTES: u64 = 67_108_864
 priv const MAX_TOTAL_TEXT: u64 = 134_217_728
 priv const MAX_TOTAL_DECODED: u64 = 1_073_741_824
-priv const MAX_STACK_DEPTH: u64 = 512
-priv const MAX_EVENTS: u64 = 2_000_000
+/// Tags and pieces of text in one file. A book past it is refused, never cut short.
+priv const MAX_EVENTS: u64 = 8_000_000
 /// A bigger picture takes over 400 MB to draw, so it is left out.
 priv const MAX_IMAGE_PIXELS: u64 = 100_000_000
+priv const XML_FIRST_CHUNK_BYTES: u64 = 512
 priv const XML_CHUNK_BYTES: u64 = 65_536
 
 @derive(Eq, Show)
@@ -503,7 +504,7 @@ priv fn zip64_sizes(extra: [u8], plain: u64, comp: u64, local: u64) -> Option<(u
 priv fn EpubZip.open(bytes: [u8]) -> EpubZip needs { std.sys.Random } fails { EpubError } {
     let n = bytes.len
     if n > MAX_ARCHIVE_BYTES {
-        fail EpubError { message: "it exceeds the maximum supported EPUB size" }
+        fail too_big()
     }
     if n < 22 { fail not_a_zip() }
     let index: Option<ZipIndex> = .None
@@ -519,7 +520,7 @@ priv fn EpubZip.open(bytes: [u8]) -> EpubZip needs { std.sys.Random } fails { Ep
     }
     let .Some(found) = index else { fail not_a_zip() }
     if found.count > MAX_ENTRIES {
-        fail EpubError { message: "it exceeds the maximum supported EPUB size" }
+        fail too_big()
     }
     let entries: Vec<ZipEntry> = Vec.with_capacity<ZipEntry>(found.count)
     let counted: Vec<bool> = Vec.with_capacity<bool>(found.count)
@@ -650,9 +651,13 @@ priv fn EpubZip.read_text(mut z: EpubZip, archive_bytes: [u8], path: str) -> Opt
     text
 }
 
+priv fn too_big() -> EpubError {
+    EpubError { message: "it exceeds the maximum supported EPUB size" }
+}
+
 /// Why the book can't open: the limit it went past, or `why`.
 priv fn EpubZip.refuse(z: EpubZip, why: str) -> EpubError {
-    EpubError { message: if z.too_big { "it exceeds the maximum supported EPUB size" } else { why.clone() } }
+    if z.too_big { too_big() } else { EpubError { message: why.clone() } }
 }
 
 // --- Forgiving XML/XHTML event scanner backed by Blood's `xml` package ---
@@ -815,8 +820,8 @@ priv fn recover_one_token(bytes: [u8], pos: u64, mut out: Vec<XmlEvent>) -> u64 
 
 /// Streams XML/XHTML events in `src` using Blood's `xml.Scanner` fed in 64 KiB chunks,
 /// recovering cleanly from HTML-style non-XML tokens without rescanning the tail of the file.
-/// Stops early if `on_event` returns `false`.
-priv fn for_each_event(src: str, on_event: |XmlEvent| -> bool) {
+/// Stops early if `on_event` returns `false`. Returns `false` if the file has over `MAX_EVENTS`.
+priv fn for_each_event(src: str, on_event: |XmlEvent| -> bool) -> bool {
     let slice: [u8] = src
     let total = slice.len
     let xml_opts = xml.Options {
@@ -827,13 +832,14 @@ priv fn for_each_event(src: str, on_event: |XmlEvent| -> bool) {
     }
     let count: u64 = 0
     let base: u64 = 0
-    while base < total && count < MAX_EVENTS {
+    while base < total {
         let scanner = xml.Scanner.with_options(xml_opts)
         let fed = base
+        // Small at first, so a file with a mistake in every tag isn't fed again in whole chunks.
+        let chunk = XML_FIRST_CHUNK_BYTES
         let finished = false
         let hit_err = false
-        let stopped = false
-        while count < MAX_EVENTS {
+        loop {
             let step = try {
                 scanner.next()?
             } catch {
@@ -855,15 +861,14 @@ priv fn for_each_event(src: str, on_event: |XmlEvent| -> bool) {
                     }
                     if ev_opt is .Some(ev) {
                         count += 1
-                        if !on_event(ev) {
-                            stopped = true
-                            break
-                        }
+                        if count > MAX_EVENTS { return false }
+                        if !on_event(ev) { return true }
                     }
                 }
                 .NeedMore => {
                     if fed < total {
-                        let step_end = if total - fed > XML_CHUNK_BYTES { fed + XML_CHUNK_BYTES } else { total }
+                        let step_end = if total - fed > chunk { fed + chunk } else { total }
+                        chunk = if chunk < XML_CHUNK_BYTES { chunk * 2 } else { XML_CHUNK_BYTES }
                         scanner.push(slice[fed..step_end])
                         fed = step_end
                         if fed >= total {
@@ -884,14 +889,14 @@ priv fn for_each_event(src: str, on_event: |XmlEvent| -> bool) {
                 }
             }
         }
-        if stopped { return }
         if hit_err {
             let err_pos = base + scanner.offset()
             let recovered: Vec<XmlEvent> = []
             let next_pos = recover_one_token(slice, err_pos, mut recovered)
             for ev in move recovered {
                 count += 1
-                if !on_event(ev) { return }
+                if count > MAX_EVENTS { return false }
+                if !on_event(ev) { return true }
             }
             if next_pos <= err_pos {
                 base = err_pos + 1
@@ -900,6 +905,7 @@ priv fn for_each_event(src: str, on_event: |XmlEvent| -> bool) {
             }
         }
     }
+    true
 }
 
 priv fn get_attr(attrs: [Attr], name: str) -> Option<str> {
@@ -913,7 +919,7 @@ priv fn get_attr(attrs: [Attr], name: str) -> Option<str> {
 
 priv fn first_attr(src: str, tag: str, attr_name: str) -> Option<str> {
     let found: Option<str> = .None
-    for_each_event(src, |ev: XmlEvent| -> bool {
+    let _ = for_each_event(src, |ev: XmlEvent| -> bool {
         match ev {
             .Open { tag: t, attrs } | .Empty { tag: t, attrs } if t == tag => {
                 if get_attr(attrs.view_of(), attr_name) is .Some(v) {
@@ -973,7 +979,7 @@ priv fn parse_package(src: str, base: str) -> Package needs { std.sys.Random } f
     let guide_cover: Option<str> = .None
     let capture: Option<str> = .None
     let buf = std.text.Builder.new()
-    for_each_event(src, |ev: XmlEvent| -> bool {
+    let whole = for_each_event(src, |ev: XmlEvent| -> bool {
         match ev {
             .Open { tag, attrs } | .Empty { tag, attrs } if tag == "item" => {
                 let id = get_attr(attrs.view_of(), "id") ?? ""
@@ -1030,6 +1036,7 @@ priv fn parse_package(src: str, base: str) -> Package needs { std.sys.Random } f
         }
         true
     })
+    if !whole { fail too_big() }
     let spine: Vec<str> = []
     for id in spine_ids {
         if manifest_idx.get_cloned_str(id) is .Some(idx) {
@@ -1142,7 +1149,7 @@ priv fn nav_targets(src: str, base: str) -> Vec<Target> needs { std.sys.Random }
     let has_link = false
     let link_href = ""
     let link_label = std.text.Builder.new()
-    for_each_event(src, |ev: XmlEvent| -> bool {
+    let whole = for_each_event(src, |ev: XmlEvent| -> bool {
         match ev {
             .Open { tag, attrs } if tag == "nav" => {
                 depth += 1
@@ -1183,6 +1190,7 @@ priv fn nav_targets(src: str, base: str) -> Vec<Target> needs { std.sys.Random }
         }
         true
     })
+    if !whole { fail too_big() }
     out
 }
 
@@ -1193,7 +1201,7 @@ priv fn ncx_targets(src: str, base: str) -> Vec<Target> needs { std.sys.Random }
     let seen = new_smap<bool>()?
     let label = std.text.Builder.new()
     let in_text = false
-    for_each_event(src, |ev: XmlEvent| -> bool {
+    let whole = for_each_event(src, |ev: XmlEvent| -> bool {
         match ev {
             .Open { tag, .. } if tag == "navPoint" => label.clear()
             .Close { tag } if tag == "navMap" => return false
@@ -1211,6 +1219,7 @@ priv fn ncx_targets(src: str, base: str) -> Vec<Target> needs { std.sys.Random }
         }
         true
     })
+    if !whole { fail too_big() }
     out
 }
 
@@ -1420,11 +1429,11 @@ priv fn RefScanner.new() -> RefScanner needs { std.sys.Random } fails { EpubErro
     }
 }
 
-priv fn RefScanner.scan_doc(mut s: RefScanner, path: str, src: str) {
+priv fn RefScanner.scan_doc(mut s: RefScanner, path: str, src: str) fails { EpubError } {
     s.files.insert(path.clone(), true)
     let base = dir_of(path)
     let last_id: Option<str> = .None
-    for_each_event(src, |ev: XmlEvent| -> bool {
+    let whole = for_each_event(src, |ev: XmlEvent| -> bool {
         match ev {
             .Open { tag, attrs } | .Empty { tag, attrs } => {
                 if !s.has_notes && is_note(attrs.view_of()) {
@@ -1466,6 +1475,7 @@ priv fn RefScanner.scan_doc(mut s: RefScanner, path: str, src: str) {
         }
         true
     })
+    if !whole { fail too_big() }
 }
 
 priv fn RefScanner.finish(move s: RefScanner) -> References {
@@ -1493,15 +1503,16 @@ priv enum ElemKind {
     Link
 }
 
+/// Small, as a hostile file can open millions of tags.
+@derive(Copy)
 priv struct OpenElem {
-    tag: str
+    /// Its name's place in `Walker.tags`.
+    tag: u64
     skip: bool
     block: bool
-    heading: Option<u8>
+    heading: bool
     style: books.markdown.Style
     kind: ElemKind
-    key: Option<str>
-    link: Option<(u64, str)>
 }
 
 priv struct ChapterBuild {
@@ -1540,8 +1551,20 @@ priv struct Walker {
     base: str
     chapters: Vec<ChapterBuild>
     stack: Vec<OpenElem>
-    inlines: Vec<books.markdown.Inline>
+    /// What the open elements add up to, kept in step with `stack` so no tag or piece of text
+    /// has to look through it. A link never holds a link, nor a note a note.
+    tag_ids: std.SecureMap<str, u64>
+    open_tags: Vec<u64>
+    em: u64
+    strong: u64
+    headings: Vec<u8>
+    containers: Vec<u64>
+    link: Option<(u64, str)>
+    in_link: bool
+    note: Option<u64>
+    note_key: Option<str>
     skipping: u64
+    inlines: Vec<books.markdown.Inline>
     waiting: Vec<str>
     anchors: std.SecureMap<str, (u64, u64)>
     block_ids: Vec<str>
@@ -1549,6 +1572,11 @@ priv struct Walker {
     images: Vec<(str, str)>
     figure: Option<FigureState>
     links: Vec<(str, str)>
+    /// Each note's chapter and its number there.
+    note_labels: std.SecureMap<str, (u64, u64)>
+    /// Bytes in the chapters before the last, and whether they are more than one book may have.
+    written: u64
+    too_big: bool
 }
 
 priv fn placeholder(n: u64) -> str {
@@ -1568,8 +1596,18 @@ priv fn Walker.new(collect: bool, move notes: Notes) -> Walker needs { std.sys.R
         base: "",
         chapters: [],
         stack: [],
-        inlines: [],
+        tag_ids: new_smap<u64>()?,
+        open_tags: [],
+        em: 0,
+        strong: 0,
+        headings: [],
+        containers: [],
+        link: .None,
+        in_link: false,
+        note: .None,
+        note_key: .None,
         skipping: 0,
+        inlines: [],
         waiting: [],
         anchors: new_smap<(u64, u64)>()?,
         block_ids: [],
@@ -1577,6 +1615,9 @@ priv fn Walker.new(collect: bool, move notes: Notes) -> Walker needs { std.sys.R
         images: [],
         figure: .None,
         links: [],
+        note_labels: new_smap<(u64, u64)>()?,
+        written: 0,
+        too_big: false,
     }
 }
 
@@ -1596,6 +1637,13 @@ priv fn ensure_chapter(mut w: Walker) -> u64 {
 
 priv fn start_chapter(mut w: Walker, label: Option<str>) {
     flush(mut w)
+    if !w.chapters.is_empty() {
+        w.written += w.chapters[w.chapters.len() - 1].doc.raw_len()
+    }
+    // Every quote and list still open is opened again, which counts towards the book's size.
+    w.written += w.containers.len() * 32
+    if w.written > books.markdown.MAX_DOC_BYTES { w.too_big = true }
+    if w.too_big { return }
     w.chapters.push(ChapterBuild {
         label: label.clone(),
         title: .None,
@@ -1606,12 +1654,11 @@ priv fn start_chapter(mut w: Walker, label: Option<str>) {
     })
     let idx = w.chapters.len() - 1
     let i: u64 = 0
-    while i < w.stack.len() {
-        let kind = w.stack[i].kind
-        let ordered = w.stack[i].tag == "ol"
-        match kind {
+    while i < w.containers.len() {
+        let open = w.stack[w.containers[i]]
+        match open.kind {
             .Quote => w.chapters[idx].doc.open_quote()
-            .List => w.chapters[idx].doc.open_list(ordered, 1u32)
+            .List => w.chapters[idx].doc.open_list(w.tag_ids.keys_view()[open.tag] == "ol", 1u32)
             .Item => w.chapters[idx].doc.open_item()
             _ => {}
         }
@@ -1630,10 +1677,9 @@ priv fn walk_doc_str(
 ) {
     w.file = file.clone()
     w.base = dir_of(file)
-    w.stack.clear()
-    w.skipping = 0
     w.waiting.push(pair_key(file, ""))
-    for_each_event(src, |ev: XmlEvent| -> bool {
+    // `RefScanner` has already refused a file with too many events.
+    let _ = for_each_event(src, |ev: XmlEvent| -> bool {
         match ev {
             .Open { tag, attrs } => {
                 if has_targets {
@@ -1658,12 +1704,13 @@ priv fn walk_doc_str(
             .Close { tag } => handle_close(mut w, tag)
             .Text { text } => push_text(mut w, text)
         }
-        true
+        !w.too_big
     })
     while !w.stack.is_empty() {
-        let last_tag = w.stack[w.stack.len() - 1].tag.clone()
-        handle_close(mut w, last_tag)
+        close_last(mut w)
     }
+    w.tag_ids.clear()
+    w.open_tags.clear()
     flush(mut w)
 }
 
@@ -1672,13 +1719,8 @@ priv fn check_target(mut w: Walker, attrs: [Attr], targets: std.SecureMap<str, s
     for a in attrs {
         if a.name == "id" || a.name == "name" {
             if targets.get_cloned_str(a.value) is .Some(label) {
-                let in_heading = for o in w.stack {
-                    if o.heading is .Some(_) { break true }
-                } else {
-                    false
-                }
                 start_chapter(mut w, .Some(label))
-                if in_heading {
+                if !w.headings.is_empty() {
                     w.inlines.clear()
                 }
                 return
@@ -1695,25 +1737,17 @@ priv fn record_ids(mut w: Walker, refs: References, tag: str, attrs: [Attr], blo
         let id_key = pair_key(w.file, a.value)
         w.waiting.push(id_key.clone())
         w.block_ids.push(a.value.clone())
-        let note_idx: Option<u64> = .None
-        let si = w.stack.len()
-        while si > 0 {
-            si -= 1
-            if w.stack[si].kind == ElemKind.Note {
-                note_idx = .Some(si)
-                break
-            }
-        }
-        if note_idx is .Some(ni) {
-            if w.stack[ni].key is .None {
-                w.stack[ni].key = .Some(a.value.clone())
+        if w.note is .Some(_) {
+            if w.note_key is .None {
+                w.note_key = .Some(a.value.clone())
             }
         } else if refs.noterefs.contains_str(id_key) {
             if block && !w.stack.is_empty() {
                 let top = w.stack.len() - 1
                 if w.stack[top].kind == ElemKind.Plain {
                     w.stack[top].kind = ElemKind.Note
-                    w.stack[top].key = .Some(a.value.clone())
+                    w.note = .Some(top)
+                    w.note_key = .Some(a.value.clone())
                     continue
                 }
             }
@@ -1722,32 +1756,19 @@ priv fn record_ids(mut w: Walker, refs: References, tag: str, attrs: [Attr], blo
     }
 }
 
-priv fn current_style(w: Walker) -> books.markdown.Style {
-    let em = false
-    let strong = false
-    for o in w.stack {
-        if o.style.em { em = true }
-        if o.style.strong { strong = true }
-    }
-    books.markdown.Style { em, strong }
-}
-
 priv fn push_text(mut w: Walker, t: str) {
     if w.skipping > 0 { return }
-    let style = current_style(w)
-    let floor: u64 = 0
-    for o in w.stack {
-        if o.link is .Some((start, _)) {
-            if start > floor { floor = start }
-        }
-    }
-    let len = w.inlines.len()
-    if len > floor {
-        if w.inlines[len - 1] is .Text { text: last, style: s } {
+    let style = books.markdown.Style { em: w.em > 0, strong: w.strong > 0 }
+    // Text inside a link stays apart from the text before it.
+    let floor: u64 = match w.link { .Some((start, _)) => start, .None => 0 }
+    if w.inlines.len() > floor {
+        let at = w.inlines.len() - 1
+        if w.inlines[at] is .Text { style: s, .. } {
             if s == style {
-                let merged = last.clone()
-                merged.push(t)
-                w.inlines[len - 1] = books.markdown.Inline.Text { text: merged, style: s }
+                if std.mem.replace(mut w.inlines[at], books.markdown.Inline.Break) is .Text { text, .. } {
+                    text.push(t)
+                    w.inlines[at] = books.markdown.Inline.Text { text, style }
+                }
                 return
             }
         }
@@ -1756,7 +1777,6 @@ priv fn push_text(mut w: Walker, t: str) {
 }
 
 priv fn handle_open(mut w: Walker, refs: References, tag: str, attrs: [Attr]) {
-    if w.stack.len() >= MAX_STACK_DEPTH { return }
     let stray_caption = (w.figure is .None) && has_token(attrs, "class", ["caption"])
     let skip = w.skipping > 0 || skipped(tag, attrs) || stray_caption
     let heading = heading_level(tag)
@@ -1768,26 +1788,13 @@ priv fn handle_open(mut w: Walker, refs: References, tag: str, attrs: [Attr]) {
     if !skip && (tag == "td" || tag == "th") {
         push_text(mut w, " ")
     }
-    let in_link = for o in w.stack {
-        if o.kind == ElemKind.Link || o.kind == ElemKind.NoteRef { break true }
-    } else {
-        false
-    }
-    let has_note_ancestor = for o in w.stack {
-        if o.kind == ElemKind.Note { break true }
-    } else {
-        false
-    }
-    let style = style_of(tag, attrs)
     let open = OpenElem {
-        tag: tag.clone(),
+        tag: tag_id(mut w, tag),
         skip,
         block,
-        heading,
-        style,
+        heading: heading is .Some(_),
+        style: style_of(tag, attrs),
         kind: ElemKind.Plain,
-        key: .None,
-        link: .None,
     }
     if !skip {
         if tag == "blockquote" {
@@ -1796,11 +1803,11 @@ priv fn handle_open(mut w: Walker, refs: References, tag: str, attrs: [Attr]) {
             open.kind = ElemKind.List
         } else if tag == "li" && in_list {
             open.kind = ElemKind.Item
-        } else if tag == "a" && !in_link {
-            open.kind = handle_link(mut w, refs, attrs, mut open)
+        } else if tag == "a" && !w.in_link {
+            open.kind = handle_link(mut w, refs, attrs)
         } else if is_figure(tag, attrs) && (w.figure is .None) {
             open.kind = ElemKind.Figure
-        } else if is_note(attrs) && !has_note_ancestor {
+        } else if is_note(attrs) && (w.note is .None) {
             open.kind = ElemKind.Note
         }
     }
@@ -1839,45 +1846,63 @@ priv fn handle_open(mut w: Walker, refs: References, tag: str, attrs: [Attr]) {
     } else if open.kind == ElemKind.Figure {
         w.figure = .Some(FigureState { images: [], caption: std.text.Builder.new() })
     }
-    w.stack.push(move open)
+    w.open_tags[open.tag] += 1
+    if open.style.em { w.em += 1 }
+    if open.style.strong { w.strong += 1 }
+    if heading is .Some(level) { w.headings.push(level) }
+    match open.kind {
+        .Quote | .List | .Item => w.containers.push(w.stack.len())
+        .Link | .NoteRef => w.in_link = true
+        .Note => {
+            w.note = .Some(w.stack.len())
+            w.note_key = .None
+        }
+        .Plain | .Figure => {}
+    }
+    w.stack.push(open)
     if !skip {
         record_ids(mut w, refs, tag, attrs, block)
     }
 }
 
-priv fn handle_link(mut w: Walker, refs: References, attrs: [Attr], mut open: OpenElem) -> ElemKind {
+priv fn tag_id(mut w: Walker, tag: str) -> u64 {
+    if w.tag_ids.get_cloned_str(tag) is .Some(id) { return id }
+    let id = w.open_tags.len()
+    w.tag_ids.insert(tag.clone(), id)
+    w.open_tags.push(0)
+    id
+}
+
+priv fn handle_link(mut w: Walker, refs: References, attrs: [Attr]) -> ElemKind {
     let .Some(href) = get_attr(attrs, "href") else { return ElemKind.Plain }
     if is_external(href) {
         let web = href.starts_with("http://") || href.starts_with("https://") || href.starts_with("mailto:")
         if web {
-            open.link = .Some((w.inlines.len(), href))
+            w.link = .Some((w.inlines.len(), href))
             return ElemKind.Link
         }
         return ElemKind.Plain
     }
     let (to_file, to_id) = resolve_target(w.file, w.base, href)
     if w.collect {
-        open.link = .Some((w.inlines.len(), ""))
+        w.link = .Some((w.inlines.len(), ""))
         return ElemKind.Link
     }
     let to_key = pair_key(to_file, to_id)
     if w.notes.alias.get_cloned_str(to_key) is .Some(key) {
         if w.notes.referenced.contains_str(key) {
             let ci = ensure_chapter(mut w)
-            let found_at: Option<u64> = .None
-            let ni: u64 = 0
-            while ni < w.chapters[ci].notes.len() {
-                if w.chapters[ci].notes[ni] == key {
-                    found_at = .Some(ni)
-                    break
-                }
-                ni += 1
+            let known: Option<u64> = match w.note_labels.get_cloned_str(key) {
+                .Some((chapter, label)) if chapter == ci => .Some(label)
+                _ => .None
             }
-            let label = match found_at {
-                .Some(at) => at + 1
+            let label = match known {
+                .Some(label) => label
                 .None => {
-                    w.chapters[ci].notes.push(key)
-                    w.chapters[ci].notes.len()
+                    w.chapters[ci].notes.push(key.clone())
+                    let label = w.chapters[ci].notes.len()
+                    w.note_labels.insert(key, (ci, label))
+                    label
                 }
             }
             w.inlines.push(books.markdown.Inline.Note { label: "$label" })
@@ -1889,74 +1914,74 @@ priv fn handle_link(mut w: Walker, refs: References, attrs: [Attr], mut open: Op
     }
     let idx = w.links.len()
     w.links.push((to_file, to_id))
-    open.link = .Some((w.inlines.len(), placeholder(idx)))
+    w.link = .Some((w.inlines.len(), placeholder(idx)))
     ElemKind.Link
 }
 
 priv fn handle_close(mut w: Walker, tag: str) {
-    let at_opt: Option<u64> = .None
-    let i = w.stack.len()
-    while i > 0 {
-        i -= 1
-        if w.stack[i].tag == tag {
-            at_opt = .Some(i)
-            break
-        }
-    }
-    let .Some(at) = at_opt else { return }
-    while w.stack.len() > at {
-        let top_block = w.stack[w.stack.len() - 1].block
-        if top_block {
-            flush(mut w)
-        }
-        let open = w.stack.pop() ?? break
-        if open.skip && w.skipping > 0 {
-            w.skipping -= 1
-        }
-        match open.kind {
-            .Link => close_link(mut w, move open.link)
-            .Quote if !w.collect => {
-                let ci = ensure_chapter(mut w)
-                w.chapters[ci].doc.close_quote()
-            }
-            .List if !w.collect => {
-                let ci = ensure_chapter(mut w)
-                w.chapters[ci].doc.close_list()
-            }
-            .Item if !w.collect => {
-                let ci = ensure_chapter(mut w)
-                w.chapters[ci].doc.close_item()
-            }
-            .Figure => close_figure(mut w)
-            _ => {}
-        }
+    let .Some(id) = w.tag_ids.get_cloned_str(tag) else { return }
+    if w.open_tags[id] == 0 { return }
+    loop {
+        let found = w.stack[w.stack.len() - 1].tag == id
+        close_last(mut w)
+        if found { return }
     }
 }
 
-priv fn close_link(mut w: Walker, move link: Option<(u64, str)>) {
-    let .Some((start, dest)) = move link else { return }
-    if start > w.inlines.len() { return }
-    let children: Vec<books.markdown.Inline> = []
-    let i = start
-    while i < w.inlines.len() {
-        children.push(w.inlines[i].clone())
-        i += 1
+priv fn close_last(mut w: Walker) {
+    if w.stack[w.stack.len() - 1].block {
+        flush(mut w)
     }
-    w.inlines.truncate(start)
-    let text = books.markdown.Inline.plain(children.view_of())
-    if w.collect {
-        if is_external(dest) {
-            w.inlines.push(books.markdown.Inline.Link { href: dest, children })
-        } else if !is_backlink(text) {
-            for c in move children {
-                w.inlines.push(move c)
+    let open = w.stack.pop() ?? return
+    w.open_tags[open.tag] -= 1
+    if open.style.em { w.em -= 1 }
+    if open.style.strong { w.strong -= 1 }
+    if open.heading { w.headings.truncate(w.headings.len() - 1) }
+    if open.skip { w.skipping -= 1 }
+    match open.kind {
+        .Link => {
+            w.in_link = false
+            close_link(mut w)
+        }
+        .NoteRef => w.in_link = false
+        .Note => {
+            w.note = .None
+            w.note_key = .None
+        }
+        .Quote | .List | .Item => {
+            w.containers.truncate(w.containers.len() - 1)
+            if !w.collect {
+                let ci = ensure_chapter(mut w)
+                match open.kind {
+                    .Quote => w.chapters[ci].doc.close_quote()
+                    .List => w.chapters[ci].doc.close_list()
+                    _ => w.chapters[ci].doc.close_item()
+                }
             }
         }
-    } else if books.book.trim_unicode_ws(text).is_empty() {
-        for c in move children {
-            w.inlines.push(move c)
-        }
+        .Figure => close_figure(mut w)
+        .Plain => {}
+    }
+}
+
+priv fn close_link(mut w: Walker) {
+    let .Some((start, dest)) = std.mem.replace(mut w.link, Option<(u64, str)>.None) else { return }
+    if start > w.inlines.len() { return }
+    let text = books.markdown.Inline.plain(w.inlines.view_of()[start..w.inlines.len()])
+    let keep = if w.collect {
+        is_external(dest) || !is_backlink(text)
     } else {
+        true
+    }
+    let link = if w.collect { is_external(dest) } else { !books.book.trim_unicode_ws(text).is_empty() }
+    if !keep {
+        w.inlines.truncate(start)
+    } else if link {
+        let children: Vec<books.markdown.Inline> = []
+        while w.inlines.len() > start {
+            children.push(w.inlines.pop() ?? break)
+        }
+        children.reverse()
         w.inlines.push(books.markdown.Inline.Link { href: dest, children })
     }
 }
@@ -2121,30 +2146,23 @@ priv fn flush(mut w: Walker) {
         }
         return
     }
-    let stack_note: Option<str> = .None
-    let si = w.stack.len()
-    while si > 0 {
-        si -= 1
-        if w.stack[si].kind == ElemKind.Note {
-            stack_note = w.stack[si].key.clone()
-            break
-        }
-    }
-    let note = match stack_note {
-        .Some(k) => Option<str>.Some(k)
+    let note = match w.note_key {
+        .Some(k) => Option<str>.Some(k.clone())
         .None => block_note
     }
     if w.collect {
         if note is .Some(nkey) {
             let key = pair_key(w.file, nkey)
-            let existing = w.notes.text.get_cloned_str(key) ?? []
-            if !existing.is_empty() {
-                existing.push(books.markdown.Inline.text(" "))
+            if w.notes.text.index_of_str_opt(key) is .Some(idx) {
+                w.notes.text.with_value_mut(idx, |mut text: Vec<books.markdown.Inline>| {
+                    if !text.is_empty() {
+                        text.push(books.markdown.Inline.text(" "))
+                    }
+                    text.append_move(std.mem.take(mut inlines))
+                })
+            } else {
+                w.notes.text.insert(key.clone(), move inlines)
             }
-            for it in move inlines {
-                existing.push(move it)
-            }
-            w.notes.text.insert(key.clone(), move existing)
             for id in move ids {
                 w.notes.alias.insert(pair_key(w.file, id), key.clone())
             }
@@ -2161,15 +2179,7 @@ priv fn flush(mut w: Walker) {
         flush_pending_images(mut w)
         return
     }
-    let heading: Option<u8> = .None
-    let hi = w.stack.len()
-    while hi > 0 {
-        hi -= 1
-        if w.stack[hi].heading is .Some(lv) {
-            heading = .Some(lv)
-            break
-        }
-    }
+    let heading = w.headings.get_cloned(w.headings.len().saturating_sub(1))
     if heading is .None && inlines.len() == 1 {
         if inlines[0] is .Text { text, style } {
             if !style.em && !style.strong {
@@ -2223,10 +2233,15 @@ priv struct LinkPlace {
     len: u64
 }
 
-priv fn finish_walker(move w: Walker) -> Vec<books.book.Chapter> {
+priv fn finish_walker(move w: Walker) -> Vec<books.book.Chapter> fails { EpubError } {
     let walker = move w
     flush(mut walker)
+    if walker.too_big { fail too_big() }
+    let written: u64 = 0
     let Walker { chapters: builds, anchors, links, notes, .. } = move walker
+    // A note that many chapters point at is set once.
+    let set: Vec<Option<str>> = []
+    for _ in 0..notes.text.len() { set.push(.None) }
     let kept: Vec<Option<u64>> = []
     let chapters: Vec<books.book.Chapter> = []
     for b in move builds {
@@ -2238,10 +2253,21 @@ priv fn finish_walker(move w: Walker) -> Vec<books.book.Chapter> {
         let ChapterBuild { title, doc, notes: bnotes, .. } = move b
         let n: u64 = 0
         while n < bnotes.len() {
-            let ntext = notes.text.get_cloned_str(bnotes[n]) ?? []
-            doc.note("${n + 1}", ntext.view_of())
+            let label = "${n + 1}"
+            if notes.text.index_of_str_opt(bnotes[n]) is .Some(idx) {
+                if set[idx] is .None {
+                    let inlines: Vec<books.markdown.Inline> = []
+                    notes.text.with_value_mut(idx, |mut v: Vec<books.markdown.Inline>| { inlines = std.mem.take(mut v) })
+                    set[idx] = .Some(books.markdown.inline(inlines.view_of()))
+                }
+                if set[idx] is .Some(text) { doc.note_text(label, text) }
+            } else {
+                doc.note_text(label, "")
+            }
             n += 1
         }
+        written += doc.raw_len()
+        if doc.is_too_big() || written > books.markdown.MAX_DOC_BYTES { fail too_big() }
         chapters.push(books.book.Chapter { title, text: doc.finish() })
     }
     if links.is_empty() {
@@ -2463,7 +2489,7 @@ priv fn parse_core(
             if cp == doc_path { continue }
         }
         if zip.read_text(bytes, doc_path) is .Some(src) {
-            ref_scanner.scan_doc(doc_path, src)
+            ref_scanner.scan_doc(doc_path, src)?
             spine_paths.push(doc_path.clone())
         }
     }
@@ -2568,7 +2594,7 @@ priv fn parse_core(
         }
     }
     if zip.too_big { fail zip.refuse("") }
-    let chapters = finish_walker(move walker)
+    let chapters = finish_walker(move walker)?
     if chapters.is_empty() {
         fail zip.refuse("it has no readable text")
     }
@@ -2581,7 +2607,7 @@ priv fn parse_core(
 pub fn page(src: str, image_dir: str, fetch: |str| -> Option<Vec<u8>>) -> Parsed needs { std.sys.Random } fails { EpubError } {
     let doc_name = "page.html"
     let ref_scanner = RefScanner.new()?
-    ref_scanner.scan_doc(doc_name, src)
+    ref_scanner.scan_doc(doc_name, src)?
     let refs = ref_scanner.finish()
     let empty_targets = new_smap<std.SecureMap<str, str>>()?
     let notes = if refs.has_notes {
@@ -2616,7 +2642,7 @@ pub fn page(src: str, image_dir: str, fetch: |str| -> Option<Vec<u8>>) -> Parsed
         named.insert(url.clone(), result.clone())
         result
     })
-    let chapters = finish_walker(move walker)
+    let chapters = finish_walker(move walker)?
     Parsed { title: .None, author: .None, chapters, images }
 }
 
@@ -2635,7 +2661,7 @@ pub fn cover(bytes: [u8]) -> Option<Cover> needs { std.sys.Random } {
             .Some(pg) => {
                 let .Some(pg_src) = zip.read_text(bytes, pg) else { return .None }
                 let found: Option<str> = .None
-                for_each_event(pg_src, |ev: XmlEvent| -> bool {
+                let _ = for_each_event(pg_src, |ev: XmlEvent| -> bool {
                     match ev {
                         .Open { tag, attrs } | .Empty { tag, attrs } if tag == "img" || tag == "image" => {
                             let s = match get_attr(attrs.view_of(), "src") {

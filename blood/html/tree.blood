@@ -8,17 +8,32 @@ fn block(t: str) -> bool {
     one(t,"address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer header hgroup main menu nav ol p search section summary ul h1 h2 h3 h4 h5 h6 pre listing form li dd dt hr xmp plaintext")
 }
 fn top(stack: Vec<u64>) -> u64 { if stack.is_empty() { 0 } else { stack[stack.len()-1] } }
+fn plain_tag(t: str) -> bool {
+    match t {
+        "a" | "b" | "big" | "code" | "em" | "font" | "i" | "s" | "small" | "span" | "strike" | "strong" | "tt" | "u" | "div" | "details" | "summary" | "aside" | "header" | "footer" | "nav" | "blockquote" | "center" | "figure" | "figcaption" | "address" | "fieldset" => true
+        _ => false
+    }
+}
 fn in_stack(d: Dom, stack: Vec<u64>, tags: str, stop: str) -> u64 {
+    let plain = plain_tag(tags)
+    let paragraph = tags == "p"
     let j = stack.len()
     while j > 0 {
         j -= 1
-        let t = d.nodes[stack[j]].tag.clone()
-        if !d.nodes[stack[j]].ns.is_empty() {
-            if one(t,stop) && integration(d.nodes[stack[j]]) { break }
+        let i = stack[j]
+        if d.nodes[i].plain {
+            if plain && d.nodes[i].tag == tags && d.nodes[i].ns.is_empty() { return j }
             continue
         }
-        if one(t,tags) { return j }
-        if one(t,stop) { break }
+        if !d.nodes[i].ns.is_empty() {
+            if one(d.nodes[i].tag,stop) && integration(d.nodes[i]) { break }
+            continue
+        }
+        if paragraph {
+            if d.nodes[i].tag == "p" { return j }
+            if one(d.nodes[i].tag,"ul ol li section article main") { continue }
+        } else if one(d.nodes[i].tag,tags) { return j }
+        if one(d.nodes[i].tag,stop) { break }
     }
     0
 }
@@ -30,16 +45,29 @@ fn implied(mut d: Dom, mut stack: Vec<u64>, tag: str) fails { Limit } {
     let i = add(mut d,p,Node { tag: tag.clone() },0)?
     stack.push(i)
 }
-fn merge_attrs(mut d: Dom, i: u64, n: Node) fails { Limit } {
-    for a in n.attrs { if !has(d.nodes[i],a.key) { set(mut d.nodes[i],a.key,a.value)? } }
+fn merge_attrs(mut d: Dom, i: u64, n: Node) {
+    if d.nodes[i].attrs.is_empty() { d.nodes[i].attrs = n.attrs.clone(); return }
+    // A page can repeat its `<html>` any number of times.
+    for a in n.attrs { if d.nodes[i].attrs.len() < 1024 && !has(d.nodes[i],a.key) { set(mut d.nodes[i],a.key,a.value) } }
 }
 fn copy_element(d: Dom, i: u64) -> Node {
-    Node { tag: d.nodes[i].tag.clone(), attrs: d.nodes[i].attrs.clone(), ns: d.nodes[i].ns.clone() }
+    Node { tag: d.nodes[i].tag.clone(), attrs: d.nodes[i].attrs.clone(), ns: d.nodes[i].ns.clone(), plain: d.nodes[i].plain }
 }
 fn end_marker(mut active: Vec<u64>) {
     while !active.is_empty() {
         if (active.pop() ?? 0) == 0 { break }
     }
+}
+/// The open tag in `tags` that a new list item ends: one with no other block around the new item.
+fn open_item(d: Dom, stack: Vec<u64>, tags: str) -> u64 {
+    let j = stack.len()
+    while j > 0 {
+        j -= 1
+        let i = stack[j]
+        if d.nodes[i].ns.is_empty() && one(d.nodes[i].tag,tags) { return j }
+        if special(d.nodes[i]) && !one(d.nodes[i].tag,"address div p dialog search") { break }
+    }
+    0
 }
 fn close_tag(mut d: Dom, mut stack: Vec<u64>, mut active: Vec<u64>, t: str, mut budget: u64) fails { Limit } {
     if one(t,"html body head") { return }
@@ -114,13 +142,17 @@ fn fragment_impl(input: str, context: str, drop_unused_raw: bool) -> Dom fails {
     let late_head = false
     let quirks = true
     let newline = false
+    // A tag can look through every one still open, so what that adds up to is what is limited.
+    let climb: u64 = 0
     loop {
+        climb += stack.len()+active.len()
+        if climb > MAX_CLIMB { fail Limit { at: i } }
         if late_head && stack.len() == 2 { cut(mut stack,1); late_head = false }
         let current = top(stack)
         let fragment_ns = if stack.len() == 1 && context.starts_with("svg ") && !one(context[4..],"foreignObject desc title") { "svg" } else if stack.len() == 1 && context.starts_with("math ") && !one(context[5..],"mi mo mn ms mtext") { "math" } else { "" }
         let foreign = !fragment_ns.is_empty() || !d.nodes[current].ns.is_empty() && !integration(d.nodes[current])
         let skip_raw = drop_unused_raw && (raw == "style" || (raw == "script" && attr(d.nodes[current],"type") != "application/ld+json"))
-        let n = token_ex(s,mut i,raw,foreign,skip_raw)?
+        let n = token_ex(s,mut i,raw,foreign,skip_raw)
         raw = ""
         if newline && n.data.starts_with("\n") { n.data = n.data[1..].clone() }
         newline = false
@@ -148,7 +180,6 @@ fn fragment_impl(input: str, context: str, drop_unused_raw: bool) -> Dom fails {
             let push = !n.closed && n.tag != "#text"
             let id = add(mut d,current,move n,0)?
             if push { stack.push(id) }
-            if stack.len() > 256 { fail Limit { at: i } }
             continue
         }
         if foreign && breakout(n) {
@@ -181,12 +212,12 @@ fn fragment_impl(input: str, context: str, drop_unused_raw: bool) -> Dom fails {
         }
         if !foreign && !template_token(mut d,mut stack,mut modes,n.tag,n.data)? { continue }
         if stack.is_empty() { implied(mut d,mut stack,"html")? }
-        if n.tag == "html" { merge_attrs(mut d,stack[0],n)?; continue }
+        if n.tag == "html" { merge_attrs(mut d,stack[0],n); continue }
         if mode == 0 {
             if n.tag.starts_with("/") && !one(n.tag,"/head /body /html /br") { continue }
             implied(mut d,mut stack,"head")?
             mode = 1
-            if n.tag == "head" { merge_attrs(mut d,top(stack),n)?; continue }
+            if n.tag == "head" { merge_attrs(mut d,top(stack),n); continue }
         }
         if n.tag == "head" { continue }
         if mode == 1 && d.nodes[current].tag == "noscript" {
@@ -234,7 +265,7 @@ fn fragment_impl(input: str, context: str, drop_unused_raw: bool) -> Dom fails {
         if !frames && n.tag == "frame" { continue }
         if one(n.tag,"body pre listing li dd dt button applet marquee object table area br embed img image keygen wbr hr textarea xmp iframe select template") || (n.tag == "input" && lower(attr(n,"type")) != "hidden") || (n.tag == "#text" && !n.data.trim().is_empty()) { frames_ok = false }
         if n.tag == "body" {
-            if stack.len() >= 2 && d.nodes[stack[1]].tag == "body" { merge_attrs(mut d,stack[1],n)? }
+            if stack.len() >= 2 && d.nodes[stack[1]].tag == "body" { merge_attrs(mut d,stack[1],n) }
             continue
         }
         if n.tag.starts_with("/") && !d.nodes[current].ns.is_empty() {
@@ -351,7 +382,7 @@ fn fragment_impl(input: str, context: str, drop_unused_raw: bool) -> Dom fails {
                 _ => "",
             }
             if !group.is_empty() {
-                let j = in_stack(d,stack,group,if n.tag == "li" { "ol ul table article section main h1 h2 h3 h4 h5 h6" } else if group == "dd dt" { "dl table" } else { "table template" })
+                let j = if one(n.tag,"li dd dt") { open_item(d,stack,group) } else { in_stack(d,stack,group,"table template") }
                 if j > 0 {
                     let old = d.nodes[stack[j]].tag.clone()
                     close_tag(mut d,mut stack,mut active,old,mut budget)?
@@ -405,16 +436,18 @@ fn fragment_impl(input: str, context: str, drop_unused_raw: bool) -> Dom fails {
                 else { before = stack[j]; p = d.nodes[before].parent }
             }
         }
+        if n.tag == "#text" {
+            // Text either side of a tag that was dropped is one text.
+            let last = if before == 0 { d.nodes[p].last } else { d.nodes[before].prev }
+            if last != 0 && d.nodes[last].tag == "#text" { d.nodes[last].data.push(n.data); continue }
+        }
         if one(n.tag,"td th template caption applet marquee object") { active.push(0) }
         let push = n.tag != "#text" && (if n.ns.is_empty() { !void_tag(n.tag) } else { !n.closed })
         let id = add(mut d,p,move n,before)?
         if push { stack.push(id) }
         if d.nodes[id].tag == "form" && modes.is_empty() && d.nodes[id].ns.is_empty() { form = id }
         if d.nodes[id].ns.is_empty() && formatting(d.nodes[id].tag) { remember(d,mut active,id) }
-        if active.len() > 4096 { fail Limit { at: i } }
-        if stack.len() > 256 { fail Limit { at: i } }
     }
-    validate_depth(d)?
     move d
 }
 

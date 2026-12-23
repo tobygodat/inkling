@@ -27,10 +27,10 @@ fn strip(mut d: Dom, body: u64, title: str, strip_unlikely: bool) fails { Limit 
         } else if strip_unlikely && unlikely(d,i) {
             detach(mut d,i)
             skip = true
-        } else if one(t,"div section header h1 h2 h3 h4 h5 h6") && length(d,i) == 0 {
+        } else if one(t,"div section header h1 h2 h3 h4 h5 h6") && blank(d,i) {
             let children = element_count(d,i)
             let breaks: u64 = 0
-            for k in descendants(d,i) { if one(d.nodes[k].tag,"br hr") { breaks += 1 } }
+            if children != 0 { for k in descendants(d,i) { if one(d.nodes[k].tag,"br hr") { breaks += 1 } } }
             if children == 0 || children == breaks { detach(mut d,i); skip = true }
         }
         if !skip && t == "div" {
@@ -38,15 +38,10 @@ fn strip(mut d: Dom, body: u64, title: str, strip_unlikely: bool) fails { Limit 
             let sole = only_element(d,i)
             if sole != 0 && d.nodes[sole].tag == "p" && density(d,i,length(d,i)) < 0.25 {
                 let p = d.nodes[i].parent
-                insert(mut d,p,sole,i)?
+                place_in(mut d,p,sole,i)
                 detach(mut d,i)
                 i = sole
-            } else {
-                let blocks = for c in descendants(d,i) {
-                    if one(d.nodes[c].tag,"blockquote dl div img ol p pre table ul") { break true }
-                } else { false }
-                if !blocks { d.nodes[i].tag = "p" }
-            }
+            } else if !any_inside(d,i,"blockquote dl div img ol p pre table ul") { d.nodes[i].tag = "p" }
         }
         i = if !skip && d.nodes[i].first != 0 { d.nodes[i].first } else { todo.pop() ?? 0 }
     }
@@ -72,7 +67,7 @@ pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails {
     let d = parse_for_article(input)?
     let images = head_images(d,base)
     stream(mut d)?
-    validate_depth(d)?
+    validate_shape(d)?
     let body = select(d,"body").get(0) ?? 0
     if body == 0 { fail Limit { at: 0 } }
     let budget: u64 = 8388608
@@ -87,7 +82,7 @@ pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails {
     let title = metadata(mut a,base,term)
     d = std.mem.replace(mut a.dom,Dom {})
     fallback_images(mut d)?
-    replace_breaks(mut d)?
+    replace_breaks(mut d)
     for i in descendants(d,body) {
         if d.nodes[i].tag == "#comment" { detach(mut d,i) }
         if d.nodes[i].tag == "font" { d.nodes[i].tag = "span"; d.nodes[i].attrs.clear() }
@@ -106,7 +101,7 @@ pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails {
         }
         prepare(mut doc,body,attempt < 2,attempt < 3)?
         if fallback {
-            if attempt < 3 && discard_block(doc,body,attempt < 2) { continue }
+            if attempt < 3 && discard_blocks(mut doc,body,"",attempt < 2) { continue }
             doc.nodes[body].tag = "body"
         }
         trim_paragraphs(mut doc,body)
@@ -120,12 +115,12 @@ pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails {
     }
     d = move winner
     fix_links(mut d,body)?
-    collapse_nested(mut d,body)?
+    collapse_nested(mut d,body)
     if trimmed(text(d,body)).is_empty() && select(d,"body img").is_empty() { fail Limit { at: body } }
     urls(mut d,body,base,mut budget)?
     let wrapper = add(mut d,0,Node { tag: "div" },0)?
-    set(mut d.nodes[wrapper],"id","readability-page-1")?
-    set(mut d.nodes[wrapper],"class","page")?
+    set(mut d.nodes[wrapper],"id","readability-page-1")
+    set(mut d.nodes[wrapper],"class","page")
     transfer(mut d,body,wrapper,0)?
     insert(mut d,body,wrapper,0)?
     let visible: Vec<bool> = []
@@ -143,11 +138,10 @@ pub fn article(input: str, url: str) -> Article needs { std.sys.Random } fails {
     for j in 0..notes.len() {
         if !visible[j] { continue }
         let i = notes[j]
-        set(mut d.nodes[i],"class","footnote")?
-        set(mut d.nodes[i],"id","inkling-note-${j+1}")?
+        set(mut d.nodes[i],"class","footnote")
+        set(mut d.nodes[i],"id","inkling-note-${j+1}")
         insert(mut d,body,i,0)?
     }
-    validate_depth(d)?
     a.dom = move d
     move a
 }
@@ -163,7 +157,7 @@ fn only_element(d: Dom, parent: u64) -> u64 {
     }
     found
 }
-fn collapse_nested(mut d: Dom, root: u64) fails { Limit } {
+fn collapse_nested(mut d: Dom, root: u64) {
     let nodes = descendants(d,root)
     let k = nodes.len()
     while k > 0 {
@@ -179,14 +173,14 @@ fn collapse_nested(mut d: Dom, root: u64) fails { Limit } {
         if p == 0 { continue }
         if only != 0 && one(d.nodes[only].tag,"div section") {
             let attrs = std.mem.take(mut d.nodes[i].attrs)
-            for a in attrs { set(mut d.nodes[only],a.key,a.value)? }
-            insert(mut d,p,only,i)?
+            for a in attrs { set(mut d.nodes[only],a.key,a.value) }
+            place_in(mut d,p,only,i)
             detach(mut d,i)
         }
     }
     // The :empty selection is a separate pass after all replacements.
     for i in descendants(d,root) {
-        if one(d.nodes[i].tag,"div section") && element_count(d,i) == 0 && length(d,i) == 0 { detach(mut d,i) }
+        if one(d.nodes[i].tag,"div section") && element_count(d,i) == 0 && blank(d,i) { detach(mut d,i) }
     }
 }
 
@@ -203,7 +197,7 @@ fn paragraphs(mut d: Dom, i: u64) fails { Limit } {
         let para = add(mut d,i,Node { tag: "p" },j)?
         while j != 0 && inline_content(d,j) {
             let next = d.nodes[j].next
-            insert(mut d,para,j,0)?
+            place_in(mut d,para,j,0)
             j = next
         }
         let last = d.nodes[para].last
@@ -218,7 +212,7 @@ fn following_break(d: Dom, i: u64) -> u64 {
     while j != 0 && d.nodes[j].tag == "#text" && whitespace(d.nodes[j]) { j = d.nodes[j].next }
     if d.nodes[j].tag == "br" { j } else { 0 }
 }
-fn replace_breaks(mut d: Dom) fails { Limit } {
+fn replace_breaks(mut d: Dom) {
     for i in select(d,"br") {
         let p = d.nodes[i].parent
         if p == 0 { continue }
@@ -235,7 +229,7 @@ fn replace_breaks(mut d: Dom) fails { Limit } {
         while j != 0 && inline_content(d,j) {
             if d.nodes[j].tag == "br" && following_break(d,j) != 0 { break }
             let after = d.nodes[j].next
-            insert(mut d,i,j,0)?
+            place_in(mut d,i,j,0)
             j = after
         }
         let last = d.nodes[i].last
@@ -264,10 +258,7 @@ fn inline_content(d: Dom, i: u64) -> bool {
 fn trim_paragraphs(mut d: Dom, root: u64) {
     for i in descendants(d,root) {
         if d.nodes[i].tag == "h1" { d.nodes[i].tag = "h2" }
-        if d.nodes[i].tag == "p" && length(d,i) == 0 {
-            let media = for k in descendants(d,i) { if one(d.nodes[k].tag,"img object embed iframe") { break true } } else { false }
-            if !media { detach(mut d,i) }
-        }
+        if d.nodes[i].tag == "p" && blank(d,i) && !any_inside(d,i,"img object embed iframe") { detach(mut d,i) }
     }
     for i in descendants(d,root) {
         if d.nodes[i].tag == "br" {
