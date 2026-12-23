@@ -133,10 +133,11 @@ describe("RSS and Atom feeds", () => {
     expect(marshHtml).toContain("curlews called");
 
     // Second poll sends If-None-Match for RSS (gets 304) and re-reads Atom (gets 200) without adding duplicates.
+    await env.DB.prepare("UPDATE feeds SET last_error = 'Feed answered 503.'").run();
     const secondPoll = await pollFeeds(env);
     expect(secondPoll).toEqual({ checked: 2, added: 0 });
     expect(seenRequests.some((r) => r.url === "https://shore.example/rss.xml" && r.etag === rssEtag)).toBe(true);
-    expect(await env.DB.prepare("SELECT last_error FROM feeds WHERE id = ?").bind(rss.id).first()).toEqual({ last_error: null });
+    expect(await env.DB.prepare("SELECT COUNT(last_error) AS n FROM feeds").first()).toEqual({ n: 0 });
 
     // Even when the ETag changes with the same items, feed_seen prevents duplicates.
     rssEtag = '"rss-v2"';
@@ -193,5 +194,49 @@ describe("RSS and Atom feeds", () => {
     expect(await pollFeeds(env)).toEqual({ checked: feeds, added: 0 });
     expect(conditions).toEqual([[null, null], [null, null], [etag, modified]]);
     expect(await env.DB.prepare("SELECT COUNT(DISTINCT url) AS n FROM incoming WHERE state = 'waiting'").first()).toEqual({ n: total });
+  });
+
+  it("moves past a feed it can't take in, and puts it behind the others", async () => {
+    await reset();
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+
+    for (const [i, id] of ["endless", "full", "good"].entries()) {
+      await env.DB.prepare("INSERT INTO feeds (id, url, title, added_at, checked_at) VALUES (?, ?, 'Shore', 0, ?)")
+        .bind(id, `https://shore.example/${id}.xml`, i)
+        .run();
+    }
+
+    const megabyte = new Uint8Array(1024 * 1024).fill(32);
+    let sent = 0;
+    let checkedAt: number | null = null;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input) !== "https://shore.example/endless.xml") return new Response(RSS_FEED);
+
+      // What the queue would look like if the Worker were stopped while it reads this feed.
+      checkedAt = await env.DB.prepare("SELECT checked_at FROM feeds WHERE id = 'endless'").first<number>("checked_at");
+
+      const body = new ReadableStream({
+        type: "bytes",
+        pull(controller) {
+          // Far past the limit, so a reader without one still ends.
+          if (++sent > 40) controller.close();
+          else controller.enqueue(megabyte.slice());
+        },
+      });
+
+      return new Response(body);
+    });
+    vi.spyOn(env.FILES, "put").mockRejectedValueOnce(new Error("KV is full"));
+
+    expect(await pollFeeds(env)).toEqual({ checked: 3, added: 1 });
+    expect(checkedAt).toBeGreaterThan(2);
+    expect(sent).toBeLessThan(10);
+    const { results } = await env.DB.prepare("SELECT id, last_error FROM feeds ORDER BY id").all();
+    expect(results).toEqual([
+      { id: "endless", last_error: "That page is larger than 5 MB, which is as much as the server fetches." },
+      { id: "full", last_error: "KV is full" },
+      { id: "good", last_error: null },
+    ]);
   });
 });

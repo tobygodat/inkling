@@ -115,7 +115,8 @@ export default {
       return await s.auth.fetch(request, env, ctx);
     } catch (e) {
       if (e instanceof Refused) return json({ error: e.message }, e.status);
-      console.error(e);
+      // A JSON error quotes what it was reading, which may be Google's answer to a sign-in.
+      console.error(e instanceof SyntaxError ? "SyntaxError: a reply wasn’t valid JSON" : e);
 
       return json({ error: "Something went wrong on the server." }, 500);
     }
@@ -130,8 +131,10 @@ export default {
       return;
     }
 
-    ctx.waitUntil(poll(env));
-    ctx.waitUntil(pollFeeds(env));
+    // Feeds are other people's files, so they go last: one that stops the Worker stops nothing else.
+    const readwise = poll(env);
+    ctx.waitUntil(readwise);
+    ctx.waitUntil(readwise.catch(() => undefined).then(() => pollFeeds(env)));
   },
 
   async email(message: ForwardableEmailMessage, env: Env, ctx: ExecutionContext): Promise<void> {

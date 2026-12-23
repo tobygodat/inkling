@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { REDIRECT, call, rpc, signIn, tool } from "./signin";
 
@@ -58,5 +58,14 @@ describe("signing in", () => {
     });
 
     expect(notification.status).toBe(202);
+  });
+
+  it("logs a reply from Google it can't read without quoting it", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const signed = await signIn({ scope: "library:read", tick: ["library:read"], googleReply: "secret-token" });
+    expect(signed.token).toBeUndefined();
+    expect(logged).toHaveBeenCalledOnce();
+    expect(String(logged.mock.calls[0])).not.toContain("secret");
+    logged.mockRestore();
   });
 });

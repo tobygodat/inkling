@@ -10,7 +10,7 @@ import {
 } from "@cloudflare/workers-oauth-provider";
 import { authorizeUrl, emailFor, random } from "./google";
 import type { Env, Owner } from "./env";
-import { escapeHtml, page } from "./http";
+import { escapeHtml, page, readForm } from "./http";
 
 /** What each scope lets a client do, as the consent form says it. */
 const SCOPES = {
@@ -23,6 +23,9 @@ type Scope = keyof typeof SCOPES;
 
 /** Scopes every MCP client is offered, whatever it asked for. */
 const OFFERED_TO_AGENTS: Scope[] = ["library:read", "draft:read"];
+
+/** The consent form is a handle, a decision and a few scopes. */
+const MAX_CONSENT_BYTES = 64 * 1024;
 
 export const callbackUrl = (env: Env) => `${env.PUBLIC_URL}/google/callback`;
 
@@ -56,7 +59,12 @@ function consentForm(details: ConsentDescription, handle: string): string {
     ? "<p><strong>This sends access to an app on this computer.</strong> Go on only if you just started signing in from it.</p>"
     : "";
 
-  const offered: Scope[] = details.scope.includes("sync") ? ["sync"] : OFFERED_TO_AGENTS;
+  const syncs = details.scope.includes("sync");
+  const offered: Scope[] = syncs ? ["sync"] : OFFERED_TO_AGENTS;
+
+  const reach = syncs
+    ? "It can read, add and change your books, highlights and documents, delete documents, and set the feeds and Readwise account that fill your Inbox."
+    : "It can only read. Nothing it does changes your books or your documents.";
 
   const boxes = offered
     .map((scope) => {
@@ -72,13 +80,13 @@ ${local}
 <form method="post">
   <input type="hidden" name="handle" value="${escapeHtml(handle)}">
   ${boxes}
-  <p class="note">It can only read. Nothing it does changes your books or your documents.</p>
+  <p class="note">${reach}</p>
   <p><button name="decision" value="allow">Sign in with Google and allow</button><button name="decision" value="deny">Don’t allow</button></p>
 </form>`;
 }
 
 async function decide(request: Request, env: Env, oauth: OAuthHelpers): Promise<Response> {
-  const form = await request.formData();
+  const form = await readForm(request, MAX_CONSENT_BYTES);
   const handle = String(form.get("handle") ?? "");
 
   if (form.get("decision") !== "allow") {

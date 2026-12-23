@@ -4,6 +4,7 @@
 
 import { z } from "zod";
 import type { Env } from "./env";
+import { fetchPublic } from "./fetch";
 import { pushHighlightsToReadwise } from "./highlights";
 import { MAX_FILE_BYTES, Refused, json, readJson } from "./http";
 import { open, seal } from "./secret";
@@ -166,7 +167,17 @@ export async function receive(env: Env, token: string, readwiseId: string): Prom
     return;
   }
 
-  const file = await fetch(doc.raw_source_url);
+  let file: Response;
+
+  try {
+    ({ response: file } = await fetchPublic(doc.raw_source_url, () => new Headers()));
+  } catch (e) {
+    // Trying again won't change a refused address. Anything else is left for the next poll.
+    if (!(e instanceof Refused)) throw e;
+    await record("failed", null, e.message);
+
+    return;
+  }
 
   if (!file.ok || !file.body) {
     await record("failed", null, `The file couldn’t be downloaded from Readwise (${file.status}).`);

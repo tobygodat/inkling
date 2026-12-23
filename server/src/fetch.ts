@@ -1,13 +1,17 @@
 // Safe public URL fetching and lightweight HTML wrapping for pages, feeds, and newsletters
 // before syncing devices parse them with `inkling-books`.
 
-import { MAX_ARTICLE_BYTES, Refused, escapeHtml } from "./http";
+import { MAX_ARTICLE_BYTES, Refused, escapeHtml, readUpTo } from "./http";
 
 const BROWSER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
+/** Matched against whole addresses, so a name such as `232.com` passes. */
 const PRIVATE_IPV4 =
-  /^(127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/u;
+  /^(?=\d+\.\d+\.\d+\.\d+$)(127\.|10\.|0\.|169\.254\.|192\.168\.|192\.0\.0\.|198\.1[89]\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|(22[4-9]|2[34]\d|25[0-5])\.)/u;
+
+/** Loopback, private, link-local and multicast, and the ranges that carry an IPv4 address inside. */
+const PRIVATE_IPV6 = /^(::|f[cd]|fe[89a-f]|ff|64:ff9b:|2002:)/u;
 
 /** Removes any `#fragment`, matching `books/src/article.rs`'s canonical URL rule. */
 export function canonicalUrl(raw: string): string {
@@ -31,7 +35,7 @@ export function requirePublicUrl(raw: string): URL {
     throw new Refused(400, "Only http and https addresses can be saved.");
   }
 
-  const host = parsed.hostname.toLowerCase().replaceAll(/^\[|\]$/gu, "");
+  const host = parsed.hostname.toLowerCase().replaceAll(/^\[|\]$|\.+$/gu, "");
 
   const isIpv6 = host.includes(":");
 
@@ -42,7 +46,7 @@ export function requirePublicUrl(raw: string): URL {
     host.endsWith(".local") ||
     host.endsWith(".internal") ||
     PRIVATE_IPV4.test(host) ||
-    (isIpv6 && (host === "::1" || host === "::" || /^(fc|fd|fe80:|::ffff:)/iu.test(host)))
+    (isIpv6 && PRIVATE_IPV6.test(host))
   ) {
     throw new Refused(400, "Private or local addresses can’t be fetched by the server.");
   }
@@ -60,69 +64,67 @@ export interface FetchedText {
   bytes: number;
 }
 
-/**
- * Fetches a public http(s) URL, following up to five redirects and checking each hop against
- * `requirePublicUrl`. Caps the body at `maxBytes`.
- */
+/** Fetches a public http(s) URL, following up to five redirects and checking each hop against `requirePublicUrl`. */
+export async function fetchPublic(rawUrl: string, headersFor: (hop: number) => Headers): Promise<{ url: URL; response: Response }> {
+  let url = requirePublicUrl(rawUrl);
+
+  for (let hop = 0; hop < 6; hop++) {
+    const response = await fetch(url.toString(), { headers: headersFor(hop), redirect: "manual" });
+
+    if (response.status < 300 || response.status >= 400 || response.status === 304) return { url, response };
+    const location = response.headers.get("location");
+    await response.body?.cancel();
+
+    if (!location) throw new Refused(502, `The site redirected without a target (${response.status}).`);
+    url = requirePublicUrl(new URL(location, url).toString());
+  }
+
+  throw new Refused(502, "That address redirected too many times.");
+}
+
+/** Reads a public page as text through `fetchPublic`. Caps the body at `maxBytes`. */
 export async function fetchPublicText(
   rawUrl: string,
   options: { accept: string; etag?: string | null; lastModified?: string | null; maxBytes?: number },
 ): Promise<FetchedText> {
   const maxBytes = options.maxBytes ?? MAX_ARTICLE_BYTES;
-  let current = requirePublicUrl(rawUrl);
 
-  for (let hop = 0; hop < 6; hop++) {
+  const { url, response } = await fetchPublic(rawUrl, (hop) => {
     const headers = new Headers({ "user-agent": BROWSER_AGENT, accept: options.accept });
 
     if (hop === 0 && options.etag) headers.set("if-none-match", options.etag);
 
     if (hop === 0 && options.lastModified) headers.set("if-modified-since", options.lastModified);
 
-    const response = await fetch(current.toString(), { headers, redirect: "manual" });
-    const etag = response.headers.get("etag");
-    const lastModified = response.headers.get("last-modified");
-    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    return headers;
+  });
 
-    if (response.status === 304) {
-      await response.body?.cancel();
+  const about = {
+    url: canonicalUrl(url.toString()),
+    status: response.status,
+    contentType: (response.headers.get("content-type") ?? "").toLowerCase(),
+    etag: response.headers.get("etag"),
+    lastModified: response.headers.get("last-modified"),
+  };
 
-      return { url: canonicalUrl(current.toString()), status: 304, contentType, etag, lastModified, text: "", bytes: 0 };
-    }
+  if (response.status === 304) {
+    await response.body?.cancel();
 
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get("location");
-
-      if (!location) throw new Refused(502, `The site redirected without a target (${response.status}).`);
-      current = requirePublicUrl(new URL(location, current).toString());
-      await response.body?.cancel();
-      continue;
-    }
-
-    const declared = Number(response.headers.get("content-length") ?? NaN);
-
-    if (declared > maxBytes) {
-      await response.body?.cancel();
-      throw new Refused(413, "That page is larger than 5 MB, which is as much as the server fetches.");
-    }
-
-    const buffer = await response.arrayBuffer();
-
-    if (buffer.byteLength > maxBytes) {
-      throw new Refused(413, "That page is larger than 5 MB, which is as much as the server fetches.");
-    }
-
-    return {
-      url: canonicalUrl(current.toString()),
-      status: response.status,
-      contentType,
-      etag,
-      lastModified,
-      text: new TextDecoder().decode(buffer),
-      bytes: buffer.byteLength,
-    };
+    return { ...about, text: "", bytes: 0 };
   }
 
-  throw new Refused(502, "That address redirected too many times.");
+  const declared = Number(response.headers.get("content-length") ?? NaN);
+
+  if (declared > maxBytes) {
+    await response.body?.cancel();
+    throw new Refused(413, "That page is larger than 5 MB, which is as much as the server fetches.");
+  }
+
+  const body = await readUpTo(response.body, maxBytes);
+
+  if (!body) throw new Refused(413, "That page is larger than 5 MB, which is as much as the server fetches.");
+
+  return { ...about, text: new TextDecoder().decode(body), bytes: body.byteLength };
 }
 
 export interface ArticleMeta {
