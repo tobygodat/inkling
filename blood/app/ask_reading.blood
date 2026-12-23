@@ -9,7 +9,7 @@ pub struct Excerpts {
 
 /// Sample from the rendered prose, then map back to Markdown for navigation.
 /// A recap must never run the freeform title search, which can see later chapters.
-pub fn reading_request(book: books.book.Book, chapter: u64, at: u64, selection: str, shortcut: u64, question: str) -> Option<Excerpts> {
+pub fn reading_request(book: books.book.Book, chapter: u64, at: u64, selection: Option<markup.ByteRange>, shortcut: u64, question: str) -> Option<Excerpts> {
     if chapter >= book.chapters.len() { return .None }
     let chapters: Vec<markup.ChapterInput> = []
     let size = 0u64
@@ -25,7 +25,7 @@ pub fn reading_request(book: books.book.Book, chapter: u64, at: u64, selection: 
     if chapter >= doc.prose.len() { return .None }
     let index = markup.Utf16Index.build(doc.text)
     let prose: Vec<sources.Utf16Range> = []
-    let selected = shortcut != 515 && !selection.is_empty()
+    let selected = shortcut != 515 && selection is .Some(_)
     for i in 0u64..doc.prose.len() {
         let span = index.range_to_utf16(doc.text,if selected { doc.chapters[i] } else { doc.prose[i] })
         prose.push(sources.Utf16Range { location: span.location,length: span.length })
@@ -36,10 +36,25 @@ pub fn reading_request(book: books.book.Book, chapter: u64, at: u64, selection: 
     let about: Option<core.question.About> = .None
     if shortcut == 515 { scope = .Recap { before: offset } }
     else if selected {
-        let span = doc.chapters[chapter]
-        let relative = doc.text[span.start..span.end].find(selection) ?? return .None
-        let start = span.start+relative
-        let range = index.range_to_utf16(doc.text,markup.ByteRange.new(start,start+selection.len()))
+        // Book previews expose chapter Markdown. Article previews expose
+        // rendered prose, after dropping the carried title. Neither uses a
+        // text search: repeated words identify different passages.
+        let chosen = selection ?? return .None
+        let span = if book.format == .Article {
+            let start = doc.prose[chapter].start
+            let title = "# ${book.title}\n"
+            if book.chapters[chapter].text.starts_with(title) {
+                if doc.runs.find({ run => run.chapter.to_u64() == chapter && run.source.start >= title.len() }) is .Some(first) {
+                    start = first.rendered.start
+                }
+            }
+            if chosen.end > doc.prose[chapter].end-start { return .None }
+            markup.ByteRange.new(start+chosen.start,start+chosen.end)
+        } else {
+            doc.range_of(markup.Passage { chapter: chapter.to_u32(),start: chosen.start,end: chosen.end,made: 0,words: "" }) ?? return .None
+        }
+        if span.start < doc.chapters[chapter].start || span.end > doc.chapters[chapter].end { return .None }
+        let range = index.range_to_utf16(doc.text,span)
         scope = .Selection { range: sources.Utf16Range { location: range.location,length: range.length } }
         if shortcut == 513 {
             let before = std.num.max(current.location,std.num.max(450u64,range.location)-450)
@@ -75,10 +90,25 @@ test "recap citations end at the visible line and a chapter summary excludes pre
         books.book.Chapter { text: "An earlier idea. 🌊" },
         books.book.Chapter { text: "The secret ending." },
     ] }
-    let .Some(recap) = reading_request(book,1,0,"",515,"Recap") else { assert false; return }
+    let .Some(recap) = reading_request(book,1,0,.None,515,"Recap") else { assert false; return }
     assert recap.citations.len() == 1 && recap.citations[0].chapter == 0
     assert !recap.citations[0].words.contains("secret")
-    let .Some(summary) = reading_request(book,1,0,"",514,"Summary") else { assert false; return }
+    let .Some(summary) = reading_request(book,1,0,.None,514,"Summary") else { assert false; return }
     assert summary.citations.len() == 1 && summary.citations[0].chapter == 1
     assert summary.citations[0].words.contains("secret")
+}
+
+test "both selection shortcuts cite the second occurrence in the selected chapter" {
+    let prefix = "The same words, 🌊 and then "
+    let phrase = "same words"
+    let book = books.book.Book { id: books.book.BookId.new("repetition"),title: "Repeated",format: .Epub,chapters: [
+        books.book.Chapter { text: "First same words." },
+        books.book.Chapter { text: "$prefix$phrase." },
+    ] }
+    for shortcut in [513u64,514] {
+        let .Some(answer) = reading_request(book,1,0,.Some(markup.ByteRange.new(prefix.len(),prefix.len()+phrase.len())),shortcut,"Question") else { assert false; return }
+        assert answer.citations.len() == 1
+        let c = answer.citations[0]
+        assert c.chapter == 1 && c.start == prefix.len() && c.end == prefix.len()+phrase.len()
+    }
 }
