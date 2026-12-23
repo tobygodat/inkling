@@ -62,5 +62,12 @@ if let target = ProcessInfo.processInfo.environment["INKLING_WRITER_TRACE"] {
     }
     try JSONEncoder().encode(steps).write(to: URL(fileURLWithPath: target))
     print("Swift native TextKit events", steps.count)
+    struct Prefix: Encodable { let input: String, selected: String, draft: String, passage: String }
+    let contexts = ["漢字", "日本語", "🌊", "e\u{301}", "👩🏽‍💻", "🇯🇵", "🌱あ雪"].map { symbol in
+        let text = String(repeating: symbol, count: 8100) + " end"
+        return Prefix(input: text, selected: String(text.prefix(4000)), draft: String(text.prefix(8000)),
+                      passage: (text as NSString).substring(with: NSRange(location: 0, length: 1200)))
+    }
+    try JSONEncoder().encode(contexts).write(to: URL(fileURLWithPath: target + ".contexts"))
 }
 #endif

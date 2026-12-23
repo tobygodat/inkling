@@ -70,6 +70,12 @@ pub fn writer_proof(root: native.Obj, frame: native.Obj, env: native.Obj) -> u8 
     let .Some(body) = writer_body(db) else { return 28 }
     if !body.contains("crosses the grain") || !body.contains("i dont want") || !body.contains("which holds") || body != native.text(node(db,"writer.disk")) { return 29 }
     dispatch(root,507)
+    dispatch(root,4)
+    dispatch(root,511)
+    if !settle_ask(db) || !Library.writer(db,.History) { return 58 }
+    let notices = std.json.decode<core.conversation.Conversation>(native.text(node(db,"ask.history"))) ?? return 59
+    if notices.turns.len() != 1 || !notices.turns[0].edit || notices.turns[0].answer != native.text(node(db,"writer.notice")) { return 60 }
+    dispatch(root,507)
     let quick = node(env,"INKLING_WRITER_QUICK") != native.nil()
     let title = if quick { "Walking" } else { "Walden" }
     let term = if quick { "wildness" } else { "simplicity" }
@@ -108,6 +114,7 @@ pub fn writer_proof(root: native.Obj, frame: native.Obj, env: native.Obj) -> u8 
     if native.text(node(db,"writer.id")) == "quiet-desk" { return 36 }
     let trace = native.text(node(env,"INKLING_WRITER_TRACE"))
     if !trace.is_empty() {
+        if !compare_contexts(db,"$trace.contexts") { return 57 }
         let result = native_trace(db,trace)
         dispatch(root,400)
         let perf = mac_typing(db)
@@ -196,4 +203,21 @@ priv fn check_style(editor: native.Obj, body: str) -> bool needs { native.Apple 
         && value(attrs[5],"NSUnderline") == 1.0
         && native.text(node(attrs[6],key)) == "blockquote"
         && native.text(node(attrs[7],key)) == "code"
+}
+
+@derive(std.Json)
+struct ContextCase { input: str,selected: str,draft: str,passage: str }
+priv fn compare_contexts(db: native.Obj, path: str) -> bool needs { native.Apple } {
+    let data = native.send(native.Apple.cls(c"NSData"),c"dataWithContentsOfFile:",native.string(path))
+    let cases = std.json.decode<Vec<ContextCase>>(std.text.from_utf8_lossy(native.bytes(data))) ?? return false
+    let bad = 0u64
+    for example in cases {
+        let raw = native.string(example.input)
+        if native.text(question_prefix(raw,4000)) != example.selected { bad += 1 }
+        if native.text(question_prefix(raw,8000)) != example.draft { bad += 1 }
+        if question_passage(example.input,0) != example.passage { bad += 1 }
+    }
+    let report = "Swift context comparisons ${cases.len()*3}, mismatches $bad"
+    let _ = native.msg_two(native.data(report),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/context.txt"),native.num(1))
+    bad == 0 && cases.len() == 7
 }

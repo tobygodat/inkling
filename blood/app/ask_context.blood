@@ -1,0 +1,41 @@
+namespace app
+
+/// Swift uses String.prefix for selections and drafts. Walk composed
+/// characters without ever cutting a flag, accent or emoji sequence in half.
+pub fn question_prefix(string: native.Obj, count: u64) -> native.Obj needs { native.Apple } {
+    let length = native.get(string,c"length").bits()
+    if length <= count { return string }
+    let at = 0u64
+    for _ in 0u64..count {
+        if at >= length { return string }
+        let span = native.Apple.composed(string,native.Apple.sel(c"rangeOfComposedCharacterSequenceAtIndex:"),at)
+        if span.location > at || span.length == 0 || span.length > length-span.location || span.location+span.length <= at { break }
+        at = span.location+span.length
+    }
+    native.send(string,c"substringToIndex:",native.num(at))
+}
+
+/// Reader positions and NSString.substring both count UTF-16 units. Swift
+/// bridges a fragment of a surrogate pair to a replacement character.
+pub fn question_passage(body: str, offset: u64) -> str {
+    let index = markup.Utf16Index.build(body)
+    let start = std.num.min(offset,index.utf16_length())
+    let end = std.num.min(start+1200,index.utf16_length())
+    let a = index.to_utf8(body,start)
+    let b = index.to_utf8(body,end)
+    let head = index.to_utf16(body,a) != start
+    let tail = index.to_utf16(body,b) != end
+    let first = if head { index.to_utf8(body,start+1) } else { a }
+    let text = if head { "�" } else { "" }
+    if b > first { text.push(body[first..b]) }
+    if tail { text.push("�") }
+    text
+}
+
+test "a reader excerpt counts UTF-16 units through CJK and emoji" {
+    let words = ""
+    for _ in 0u64..400 { words.push("漢🌊") }
+    assert question_passage("🌊${words}tail",2) == words
+    assert question_passage("🌊${words}tail",1).starts_with("�漢")
+    assert question_passage("x${words}tail",0).ends_with("漢�")
+}
