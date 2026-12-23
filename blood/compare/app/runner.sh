@@ -21,6 +21,13 @@ trap 'xcrun simctl delete "$id"' EXIT
 export INKLING_PROOF_DEVICE="$id"
 timeout 120 xcrun simctl boot "$id"
 if [[ $# -gt 0 ]]; then
+  if [[ ${INKLING_PROVE_ACCOUNT:-} == 1 ]]; then
+    status=0
+    blood/app/snap.sh mac || status=$?
+    echo "Mac account proof exited $status"
+    blood/app/snap.sh iphone "$@" || status=$?
+    exit "$status"
+  fi
   cd blood
   app/snap.sh iphone "$@"
   exit

@@ -85,7 +85,7 @@ iphone)
     mv "$app" "$temp/swift.app"
     mv "$temp/blood.app" "$app"
   fi
-  timeout 720 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/result.xcresult" "${only[@]}" || status=$?
+  timeout "${INKLING_JOURNEY_TIMEOUT:-720}" xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/result.xcresult" "${only[@]}" || status=$?
   xcrun xcresulttool export attachments --path "$temp/result.xcresult" --output-path "$temp/shots" || status=$?
   exit "$status"
   ;;
