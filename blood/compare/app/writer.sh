@@ -35,6 +35,7 @@ sed -n '/^final class WritingModel {/,/MARK: - Inline Review/p' "$model" |
       -e '/scheduleAutosave()/d' -e '/scheduleWordCount()/d'
 sed -n '/    private static func countWords/,/^}/p; /nonisolated enum TextOffsets/,$p' "$model" | sed 's/nonisolated enum/enum/'
 cat compare/app/writer.swift
+cat compare/app/writer-native.swift
 } >"$tmp/main.swift"
 swiftc "$tmp/main.swift" "$tmp/libwriter.$ext" -Xlinker -rpath -Xlinker "$tmp" -o "$tmp/check"
 timeout 90 "$tmp/check"

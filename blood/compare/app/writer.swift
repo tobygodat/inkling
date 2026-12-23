@@ -53,4 +53,4 @@ for _ in 0..<40 {
     }
 }
 print("Edit, composition, accept, reject, undo counts \(counts). Disk comparisons \(checks), mismatches \(errors)")
-exit(errors == 0 ? 0 : 1)
+if errors != 0 { exit(1) }

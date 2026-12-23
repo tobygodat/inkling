@@ -1,0 +1,115 @@
+namespace app
+
+/// Headless, on the disposable Mac only. Capture through the same root,
+/// dispatch, background worker and TextKit delegates as the interactive app.
+priv fn settle_ask(db: native.Obj) -> bool needs { native.Apple } {
+    let run_loop = native.get(native.Apple.cls(c"NSRunLoop"),c"currentRunLoop")
+    for _ in 0u64..500 {
+        if node(db,"ask.token") == native.nil() { return true }
+        let until = native.Apple.scalar(native.Apple.cls(c"NSDate"),native.Apple.sel(c"dateWithTimeIntervalSinceNow:"),0.01)
+        native.set(run_loop,c"runUntilDate:",until)
+    }
+    false
+}
+
+priv fn pair(root: native.Obj, frame: native.Obj, key: str) -> bool needs { Library,Settings,Events,native.Apple,native.Graphics } {
+    for tone in 1u64..3 {
+        native.appearance(native.get(root,c"window"),tone == 2)
+        dispatch(root,30+tone)
+        let name = if tone == 1 { "light" } else { "dark" }
+        if !native.render(frame,tone == 2,"${directory(store(root))}/$name-$key.png") { return false }
+    }
+    true
+}
+
+pub fn writer_proof(root: native.Obj, frame: native.Obj, env: native.Obj) -> u8 needs { Library,Settings,Events,native.Apple,native.Graphics } {
+    let db = store(root)
+    if native.text(node(env,"INKLING_FAKE_AI")) != "1" || !native.snapshots() || directory(db).is_empty() { return 21 }
+    if !pair(root,frame,"ask-bar") { return 22 }
+    dispatch(root,4)
+    if !pair(root,frame,"ask-open") { return 23 }
+    dispatch(root,500)
+    dispatch(root,3)
+    select_draft(db,"quiet-desk")
+    go(root,1.0)
+    let editor = node(db,"writer.editor")
+    if native.get(editor,c"textLayoutManager") == native.nil() || !pair(root,frame,"writing") { return 24 }
+    dispatch(root,4); dispatch(root,503)
+    if !pair(root,frame,"ask-add") { return 25 }
+    dispatch(root,510)
+    if !settle_ask(db) || value(db,"review.active") != 2.0 { return 26 }
+    dispatch(root,412)
+    if !pair(root,frame,"writing-review") { return 27 }
+    dispatch(root,411); dispatch(root,413)
+    let .Some(body) = writer_body(db) else { return 28 }
+    if !body.contains("crosses the grain") || !body.contains("i dont want") || !body.contains("which holds") || body != native.text(node(db,"writer.disk")) { return 29 }
+    dispatch(root,507)
+    dispatch(root,2)
+    for i in 0u64..native.get(node(db,"items1"),c"count").bits() {
+        if Library.name(db,1,i) == "Walden" { dispatch(root,1000+i); break }
+    }
+    dispatch(root,4)
+    text(node(db,"ask.field"),native.string("Cancelled question"))
+    dispatch(root,502); dispatch(root,502)
+    if ask_input(db) != "Cancelled question" { return 30 }
+    text(node(db,"ask.field"),native.string("What does Walden say about simplicity?"))
+    dispatch(root,502)
+    if !settle_ask(db) || !Library.writer(db,.History) { return 31 }
+    let history = std.json.decode<core.conversation.Conversation>(native.text(node(db,"ask.history"))) ?? return 32
+    if history.turns.len() != 1 || history.turns[0].citations.is_empty() { return 33 }
+    let c = history.turns[0].citations[0]
+    if !core.words.lower(c.words).contains("simplicity") { return 34 }
+    dispatch(root,500); dispatch(root,1); dispatch(root,10); dispatch(root,4)
+    if !pair(root,frame,"ask-answer") { return 35 }
+    dispatch(root,500)
+    dispatch(root,400)
+    if native.text(node(db,"writer.id")) == "quiet-desk" { return 36 }
+    let trace = native.text(node(env,"INKLING_WRITER_TRACE"))
+    if !trace.is_empty() { return native_trace(db,trace) }
+    0
+}
+
+@derive(std.Json)
+struct WriterStep { op: u64,fragment: str,expected: str }
+priv fn native_trace(db: native.Obj, trace: str) -> u8 needs { Library,native.Apple } {
+    let data = native.send(native.Apple.cls(c"NSData"),c"dataWithContentsOfFile:",native.string(trace))
+    let steps = std.json.decode<Vec<WriterStep>>(std.text.from_utf8_lossy(native.bytes(data))) ?? return 37
+    let editor = node(db,"writer.editor")
+    let manager = native.get(editor,c"undoManager")
+    if manager == native.nil() || steps.is_empty() { return 38 }
+    let bad = 0u64
+    let composed = 0u64
+    for step in steps {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let original = writer_body(db) ?? return 39
+        let range = native.Range { location: native.get(native.get(editor,c"textStorage"),c"length").bits(),length: 0 }
+        native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),range)
+        if step.op == 4 {
+            let _ = native.get(manager,c"undo")
+        } else if step.op == 2 || step.op == 3 {
+            let .Some(review) = core.review.alternatives(original,original.len(),original.len(),[step.fragment.clone()]) else { return 40 }
+            native.put(db,"review.session",native.string(pack_review(review)))
+            save(db,"review.index",0.0)
+            save(db,"review.active",2.0)
+            review_action(db,if step.op == 2 { 412 } else { 411 })
+        } else {
+            let _ = native.get(editor,c"breakUndoCoalescing")
+            let _ = native.get(manager,c"beginUndoGrouping")
+            if step.op == 1 {
+                native.Apple.marked(editor,native.Apple.sel(c"setMarkedText:selectedRange:replacementRange:"),native.string("かん"),native.Range { location: 2,length: 0 },range)
+                if composing(editor) { composed += 1 }
+                if native.text(node(db,"writer.disk")) != original { bad += 1 }
+            }
+            let dest = if step.op == 1 { native.Apple.selection(editor,native.Apple.sel(c"markedRange")) } else { range }
+            native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),native.string(step.fragment),dest)
+            let _ = native.get(manager,c"endUndoGrouping")
+        }
+        let path = "${directory(db)}/documents/${native.text(node(db,"writer.id"))}.md"
+        let disk = native.send(native.Apple.cls(c"NSData"),c"dataWithContentsOfFile:",native.string(path))
+        if disk == native.nil() || std.text.from_utf8_lossy(native.bytes(disk)) != step.expected { bad += 1 }
+    }
+    let summary = "Native TextKit disk comparisons ${steps.len()}, marked compositions $composed, mismatches $bad"
+    let _ = native.msg_two(native.data(summary),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/trace.txt"),native.num(1))
+    if bad == 0 && composed > 0 { 0 } else { 41 }
+}
