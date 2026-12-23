@@ -42,13 +42,19 @@ else
   key UILaunchScreen json '{}'
   key UISupportedInterfaceOrientations json '["UIInterfaceOrientationPortrait"]'
   key UIApplicationSceneManifest json '{"UIApplicationSupportsMultipleScenes":false,"UISceneConfigurations":{"UIWindowSceneSessionRoleApplication":[{"UISceneConfigurationName":"Inkling","UISceneDelegateClassName":"InkScene"}]}}'
-  blood build scene --emit staticlib --target "$target" -o "$out/phone.a"
-  xcrun --sdk "$sdk" clang -target "$triple" -fblocks native/phone/main.c native/image_info.c "$out/phone.a" \
-    -framework PhotosUI -framework UniformTypeIdentifiers -framework AuthenticationServices -framework Foundation -framework UIKit -framework QuartzCore -framework CoreText -framework CoreGraphics \
-    -framework ImageIO -framework Security -lobjc -o "$bin/Inkling"
   # The app and extension share the same entitlement when provisioned.
   # Keep it beside the unsigned products, outside the bundles.
   sed "s/\$(INKLING_BUNDLE_ID)/$id/g" ../apple/Inkling.entitlements > "$out/Inkling.entitlements"
+  # Simulator reads application groups from the Mach-O entitlement section.
+  # A device build uses the provisioned entitlements at signing time.
+  sim_entitlements=()
+  if [[ $1 = sim ]]; then
+    sim_entitlements=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __entitlements -Xlinker "$out/Inkling.entitlements")
+  fi
+  blood build scene --emit staticlib --target "$target" -o "$out/phone.a"
+  xcrun --sdk "$sdk" clang -target "$triple" ${sim_entitlements[@]+"${sim_entitlements[@]}"} -fblocks native/phone/main.c native/image_info.c "$out/phone.a" \
+    -framework PhotosUI -framework UniformTypeIdentifiers -framework AuthenticationServices -framework Foundation -framework UIKit -framework QuartzCore -framework CoreText -framework CoreGraphics \
+    -framework ImageIO -framework Security -lobjc -o "$bin/Inkling"
   extension="$app/PlugIns/InklingShare.appex"
   mkdir -p "$extension/fonts"
   cp ../apple/fonts/* "$extension/fonts/"
@@ -65,7 +71,7 @@ else
   key MinimumOSVersion string 26.0
   key UIDeviceFamily json '[1]'
   blood build share --emit staticlib --target "$target" -o "$out/share.a"
-  xcrun --sdk "$sdk" clang -target "$triple" -fapplication-extension -fblocks -Wl,-e,_NSExtensionMain \
+  xcrun --sdk "$sdk" clang -target "$triple" ${sim_entitlements[@]+"${sim_entitlements[@]}"} -fapplication-extension -fblocks -Wl,-e,_NSExtensionMain \
     share/bootstrap.c native/image_info.c "$out/share.a" -framework Foundation -framework UIKit -framework QuartzCore \
     -framework CoreText -framework CoreGraphics -framework ImageIO -framework Security -lobjc -o "$extension/InklingShare"
 fi
