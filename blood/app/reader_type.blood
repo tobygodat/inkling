@@ -43,20 +43,7 @@ priv fn reader_style(s: markup.ReaderStyleSpan, type: native.Typography, phone: 
     }
     let font = match s.face {
         .Reading => {
-            let name = if s.bold { "SourceSerif4-Semibold" } else if s.italic { "SourceSerif4-It" } else { "SourceSerif4-Regular" }
-            let f = measured_font(name,size)
-            if face != "Source Serif 4" {
-                let fs = native.platform(c"NSFontDescriptor",c"UIFontDescriptor")
-                let desc = native.Apple.font(fs,native.Apple.sel(c"fontDescriptorWithName:size:"),native.string(face),size)
-                let family = native.send(desc,c"fontDescriptorWithFamily:",native.string(face))
-                let mask=(if s.bold { 2u64 } else { 0u64 })+(if s.italic { 1u64 } else { 0u64 })
-                let styled=native.send(family,c"fontDescriptorWithSymbolicTraits:",native.num(mask))
-                if styled != native.nil() {
-                    let selected=native.Apple.font(native.platform(c"NSFont",c"UIFont"),native.Apple.sel(c"fontWithDescriptor:size:"),styled,size)
-                    if selected != native.nil() { f=selected }
-                }
-            }
-            f
+            reader_face_font(face,s.bold,s.italic,size)
         }
         .Interface => measured_font(if s.bold { "Inter-Medium" } else { "Inter-Regular" },size)
         .Monospace => native.Apple.mono(native.platform(c"NSFont",c"UIFont"),native.Apple.sel(c"monospacedSystemFontOfSize:weight:"),size,0.0)
@@ -75,7 +62,8 @@ priv fn reader_style(s: markup.ReaderStyleSpan, type: native.Typography, phone: 
     native.set(para,c"setLineBreakStrategy:",native.num(1))
     if centered { native.set(para,c"setAlignment:",native.num(1)) }
     let a=native.make(c"NSMutableDictionary")
-    let height=native.Apple.d(font,native.Apple.sel(c"ascender"))-native.Apple.d(font,native.Apple.sel(c"descender"))
+    // A note's mark rises from the baseline of the words around it, so it takes their height.
+    let height=(native.Apple.d(font,native.Apple.sel(c"ascender"))-native.Apple.d(font,native.Apple.sel(c"descender")))/(if s.superscript { 0.64 } else { 1.0 })
     let offset=(line-height)/4.0+(if s.superscript { size*0.36/0.64 } else { 0.0 })
     native.put(a,"NSBaselineOffset",native.number(offset))
     native.put(a,"NSParagraphStyle",para)
@@ -139,4 +127,17 @@ pub fn reader_typeset(doc: markup.RenderedDoc, idx: markup.Utf16Index, job: nati
     }
     let _=native.get(result,c"endEditing")
     result
+}
+
+/// The reading face chosen in Appearance, at a size already scaled for the reader's type size.
+pub fn reader_face_font(face:str,bold:bool,italic:bool,size:f64) -> native.Obj needs { native.Apple } {
+    let own=measured_font(if bold { "SourceSerif4-Semibold" } else if italic { "SourceSerif4-It" } else { "SourceSerif4-Regular" },size)
+    if face.is_empty() || face=="Source Serif 4" { return own }
+    let desc=native.Apple.font(native.platform(c"NSFontDescriptor",c"UIFontDescriptor"),native.Apple.sel(c"fontDescriptorWithName:size:"),native.string(face),size)
+    let family=native.send(desc,c"fontDescriptorWithFamily:",native.string(face))
+    let mask=(if bold { 2u64 } else { 0u64 })+(if italic { 1u64 } else { 0u64 })
+    let styled=native.send(family,c"fontDescriptorWithSymbolicTraits:",native.num(mask))
+    if styled==native.nil() { return own }
+    let chosen=native.Apple.font(native.platform(c"NSFont",c"UIFont"),native.Apple.sel(c"fontWithDescriptor:size:"),styled,size)
+    if chosen==native.nil() { own } else { chosen }
 }

@@ -196,23 +196,33 @@ pub fn bar_button(root: native.Obj, id: str, name: str, symbol: str, tag: u64) -
 
 pub fn reader_bar_item(root: native.Obj, id: str, name: str, symbol: str, tag: u64) -> native.Obj needs { native.Apple } {
     let clear = native.get(native.Apple.cls(c"UIColor"), c"clearColor")
-    let box = native.view(.Box, native.frame(0.0, 0.0, 36.0, 36.0))
+    // Appearance and Close are wider capsules beside the round Back and Contents.
+    let wide = if tag == 21 { 44.0 } else if tag == 209 { 48.0 } else { 36.0 }
+    let box = native.view(.Box, native.frame(0.0, 0.0, wide, 36.0))
     native.set(box, c"setBackgroundColor:", clear)
     native.set(box, c"setClipsToBounds:", native.nil())
     native.set(box, c"setTranslatesAutoresizingMaskIntoConstraints:", native.nil())
-    for axis in [c"widthAnchor", c"heightAnchor"] {
-        let c = native.Apple.scalar(native.get(box, axis), native.Apple.sel(c"constraintEqualToConstant:"), 36.0)
+    for i in 0u64..2 {
+        let c = native.Apple.scalar(native.get(box, if i == 0 { c"widthAnchor" } else { c"heightAnchor" }), native.Apple.sel(c"constraintEqualToConstant:"), if i == 0 { wide } else { 36.0 })
         native.set(c, c"setActive:", native.num(1))
     }
-    let b = native.view(.Button, native.frame(-4.0, -4.0, 44.0, 44.0))
+    let b = native.view(.Button, native.frame((wide - 44.0) / 2.0, -4.0, 44.0, 44.0))
     native.set(b, c"setBackgroundColor:", clear)
     native.set(b, c"setTranslatesAutoresizingMaskIntoConstraints:", native.nil())
     for axis in [c"widthAnchor", c"heightAnchor"] {
         let c = native.Apple.scalar(native.get(b, axis), native.Apple.sel(c"constraintEqualToConstant:"), 44.0)
         native.set(c, c"setActive:", native.num(1))
     }
-    let icon = native.send(native.Apple.cls(c"UIImage"), c"systemImageNamed:", native.string(symbol))
-    let _ = native.msg_two(b, native.Apple.sel(c"setImage:forState:"), icon, native.nil())
+    // Bar symbols are drawn large, and only Appearance grows with the text.
+    let points = if tag == 21 { std.f64.max(17.0, std.f64.min(native.scaled_size(17.0), 21.0)) } else { 17.0 }
+    let kind = native.Apple.cls(c"UIImageSymbolConfiguration")
+    let cfg = native.send(native.Apple.scalar(kind, native.Apple.sel(c"configurationWithPointSize:"), points), c"configurationByApplyingConfiguration:",
+        native.send(kind, c"configurationWithScale:", native.num(3)))
+    if tag == 21 || tag == 209 { cfg = native.send(cfg, c"configurationByApplyingConfiguration:", native.send(kind, c"configurationWithWeight:", native.num(5))) }
+    let icon = native.msg_two(native.Apple.cls(c"UIImage"), native.Apple.sel(c"systemImageNamed:withConfiguration:"), native.string(symbol), cfg)
+    reader_button_symbol(b, icon)
+    // Appearance keeps its ink behind a sheet.
+    if tag == 21 { native.set(b, c"setTintAdjustmentMode:", native.num(1)) }
     native.identify(b, id, name)
     native.action(b, root, c"act:")
     native.set(b, c"setTag:", native.num(tag))
@@ -228,9 +238,8 @@ pub fn reader_place_short(label: str) -> str {
 }
 
 pub fn reader_place_fonts(size: f64) -> (f64, f64) {
-    if size <= 17.0 { return (15.0, 12.5) }
-    let scale = std.f64.min(size, 21.0) / 17.0
-    (std.f64.floor(15.0 * scale + 0.5), std.f64.floor(12.5 * scale * 2.0 + 0.5) / 2.0)
+    // UIFontMetrics' whole points for each text size, which stop growing at the third.
+    if size <= 17.0 { (15.0, 13.0) } else if size <= 19.0 { (16.0, 14.0) } else { (18.0, 15.0) }
 }
 
 @derive(Copy)
@@ -329,7 +338,7 @@ pub fn reader_place_mount(root: native.Obj) -> native.Obj needs { native.Apple }
     native.set(sub, c"setUserInteractionEnabled:", native.nil())
     native.arrange(sub_row, sub)
     let mark = native.view(.Image, native.frame(0.0, 0.0, 14.0, 14.0))
-    native.set(mark, c"setContentMode:", native.num(1))
+    native.set(mark, c"setContentMode:", native.num(4))
     native.set(mark, c"setIsAccessibilityElement:", native.nil())
     native.set(mark, c"setUserInteractionEnabled:", native.nil())
     hidden(mark, true)
@@ -337,6 +346,7 @@ pub fn reader_place_mount(root: native.Obj) -> native.Obj needs { native.Apple }
     native.put(db, "reader.place", v)
     native.put(db, "reader.placeTitle", title)
     native.put(db, "reader.placeSub", sub)
+    native.put(db, "reader.placeRow", sub_row)
     native.put(db, "reader.placeMark", mark)
     v
 }
@@ -360,7 +370,7 @@ pub fn reader_header_sync(root: native.Obj) needs { native.Apple } {
         })
         // Keep the reader's place size. Inline settings titles follow
         // InklingApp's 17 pt headline even on an identically colored page.
-        let title_size = std.f64.min(24.0,if reading { size * 18.0 / 17.0 } else { size })
+        let title_size = if reading { std.f64.min(20.0,size) } else { size }
         let style_key = "${chrome.ink}|${chrome.ground}|$nav_style|$bar_dark|$title_size"
         if native.text(node(db, "reader.barStyleKey")) != style_key {
             native.put(db, "reader.barStyleKey", native.string(style_key))
@@ -371,7 +381,7 @@ pub fn reader_header_sync(root: native.Obj) needs { native.Apple } {
             native.set(bar, c"setTintColor:", ink)
             let attributes = native.make(c"NSMutableDictionary")
             native.put(attributes, "NSFont", measured_font("SourceSerif4-Semibold", title_size))
-            native.put(attributes, "NSColor", ink)
+            native.put(attributes, "NSColor", native.get(native.Apple.cls(c"UIColor"), c"labelColor"))
             native.set(bar, c"setTitleTextAttributes:", attributes)
             let app_bar = native.make(c"UINavigationBarAppearance")
             let _ = native.get(app_bar, c"configureWithTransparentBackground")
@@ -409,10 +419,13 @@ pub fn reader_header_sync(root: native.Obj) needs { native.Apple } {
     let chapter_title = if loaded { native.text(node(m, "reader.title$chapter")) } else { "" }
     let label = reader_place(article, chapter_title, value(item, "minutes").to_u64(), progress)
     let name = native.text(node(item, "title"))
-    let headed = !article || value(db, "scrollY") >= 55.0
+    let headed = if loaded { value(db, "reader.headed") } else if article && value(item, "chapter") == 0.0 && value(item, "fraction") == 0.0 { 0.0 } else { 1.0 }
+    // The place sits where the title will be until the headline has gone under the bar.
+    alpha(node(db, "reader.placeTitle"), headed)
+    let _ = native.msg_two(native.get(node(db, "reader.placeRow"), c"layer"), native.Apple.sel(c"setValue:forKeyPath:"), native.number(-9.0 * (1.0 - headed)), native.string("transform.translation.y"))
     let has_marks = loaded && value(m, "reader.marks") > 0.0
     let avail = bounds(v).w
-    let key = "$name|$label|$headed|$has_marks|${chrome.ink}|${chrome.muted}|$size|$loaded|$count|${avail.to_u64()}"
+    let key = "$name|$label|$has_marks|${chrome.ink}|${chrome.muted}|$size|$loaded|$count|${avail.to_u64()}"
     if native.text(node(db, "reader.placeKey")) == key { return }
     native.put(db, "reader.placeKey", native.string(key))
     let (title_pt, sub_pt) = reader_place_fonts(size)
@@ -421,12 +434,12 @@ pub fn reader_header_sync(root: native.Obj) needs { native.Apple } {
     let mark_v = node(db, "reader.placeMark")
     style(title_v, "SourceSerif4-Semibold", title_pt, chrome.ink)
     text(title_v, native.string(name))
-    hidden(title_v, !headed)
     style(sub_v, "Inter-Regular", sub_pt, chrome.muted)
+    native.set(sub_v, c"setFont:", reader_font("Inter-Regular+digits", sub_pt))
     let shown_sub = label.clone()
     text(sub_v, native.string(shown_sub))
     if avail > 44.0 && avail < 580.0 {
-        let room = avail - (if has_marks { 20.0 } else { 0.0 })
+        let room = avail - (if has_marks { 24.0 } else { 0.0 })
         let needed = native.Apple.fit(sub_v, native.Apple.sel(c"sizeThatFits:"), native.Size { w: 10000.0, h: 44.0 }).w
         if needed > room {
             let short = reader_place_short(label)
@@ -435,7 +448,10 @@ pub fn reader_header_sync(root: native.Obj) needs { native.Apple } {
     }
     hidden(mark_v, !has_marks)
     if has_marks {
-        let cfg = native.send(native.Apple.cls(c"UIImageSymbolConfiguration"), c"configurationWithFont:", measured_font("Inter-Medium", sub_pt))
+        // A bar draws its symbols large.
+        let kind = native.Apple.cls(c"UIImageSymbolConfiguration")
+        let cfg = native.send(native.send(kind, c"configurationWithFont:", measured_font("Inter-Medium", sub_pt)), c"configurationByApplyingConfiguration:",
+            native.send(kind, c"configurationWithScale:", native.num(3)))
         let img = native.msg_two(native.Apple.cls(c"UIImage"), native.Apple.sel(c"systemImageNamed:withConfiguration:"), native.string("highlighter"), cfg)
         native.set(mark_v, c"setImage:", img)
         native.set(mark_v, c"setTintColor:", native.color(chrome.muted))
@@ -468,6 +484,8 @@ pub fn reader_chrome_sync(root: native.Obj) needs { native.Apple } {
 pub fn nav_items(db: native.Obj, page: bool) needs { native.Apple } {
     let item = node(db,"navItem")
     if item == native.nil() { return }
+    // The way back is named for the list it goes to, apart from a sheet's own Back.
+    if page { native.set(node(db,"backItem"),c"setAccessibilityLabel:",native.string(["Inbox","Library","Writing"][std.num.min(value(db,"tab").to_u64(),2u64)].clone())) }
     if value(db,"tab") == 2.0 && value(db,"pin") == 0.0 { writer_nav(db,item,page); return }
     let chapters = page && value(db,"tab") != 2.0 && (value(node(db,"reader.model"),"reader.count") > 1.0 || value(node(db,"reader.item"),"chapters") > 1.0)
     let desired = if page { node(db,"backItem") } else { node(db,"section") }

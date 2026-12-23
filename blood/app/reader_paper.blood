@@ -159,52 +159,86 @@ pub fn reader_capture(root:native.Obj,tag:u64) needs { native.Apple } {
     let snapshot=native.send(page,c"snapshotViewAfterScreenUpdates:",native.nil())
     if snapshot==native.nil() { return }
     let w=bounds(page).w
-    let cols=if value(db,"size")>=28.0 || w<332.0 { 3u64 } else { 6u64 }
-    save(db,"reader.origin",if tag>=226 { w/2.0 } else { 20.0+(((tag-220)%cols).to_f64()+0.5)*(w-40.0)/cols.to_f64() })
+    let cols=if reader_large_type(value(db,"size")) || w<332.0 { 3u64 } else { 6u64 }
+    let (x,width)=reader_swatch_column(w,cols,if tag>=226 { 0 } else { tag-220 })
+    save(db,"reader.origin",if tag>=226 { w/2.0 } else { x+width/2.0 })
     native.set(snapshot,c"setUserInteractionEnabled:",native.nil())
     native.add(page,snapshot)
     native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerWash:"),snapshot,0.0)
 }
 
-/// Keep the fades outside the moving document. Neither edge receives
-/// touches or changes the space available to TextKit.
-pub fn reader_fades(db:native.Obj,page:native.Obj,p:native.Palette,w:f64,h:f64,y:f64) needs { native.Apple } {
-    if !native.phone() { reader_mac_edges(db,page,p,w,h,y); return }
-    let layer=native.get(page,c"layer")
+/// Paper over the text under the bars, and the fades at both ends of the page. They stay outside
+/// the moving document, so they take no touches and no room from TextKit.
+pub fn reader_edges(root:native.Obj,page:native.Obj,l:Layout,p:native.Palette) needs { native.Apple } {
+    let db=store(root)
+    let paper=value(db,"tab")!=2.0
+    let safe=native.Apple.bounds(root,native.Apple.sel(c"safeAreaInsets")).w
+    let status=native.Apple.bounds(native.get(root,c"window"),native.Apple.sel(c"safeAreaInsets")).x
+    save(db,"reader.barsTop",l.top)
+    save(db,"reader.glassTop",if status>0.0 { status } else { l.top })
     let tx=native.Apple.cls(c"CATransaction")
     let _=native.get(tx,c"begin")
     defer { let _=native.get(tx,c"commit") }
     native.set(tx,c"setDisableActions:",native.num(1))
-    for i in 0u64..2 {
-        let key="reader.fade$i"
-        let fade=node(db,key)
-        if fade==native.nil() {
-            fade=native.make(c"CAGradientLayer")
-            native.put(db,key,fade)
-            native.set(layer,c"addSublayer:",fade)
-            let _=native.Apple.scalar(fade,native.Apple.sel(c"setZPosition:"),1.0)
-        }
-        native.set(fade,c"setHidden:",native.num(if value(db,"tab")==2.0 { 1 } else { 0 }))
-        let top=i==0
-        let height=if top { 24.0 } else { 18.0 }
-        let rect=native.frame(0.0,if top { y } else { h-height },w,height)
-        let _=native.Apple.rect(fade,native.Apple.sel(c"setFrame:"),rect)
-        let down=top
-        native.Apple.size(fade,native.Apple.sel(c"setStartPoint:"),native.Size { w:0.5,h:if down { 0.0 } else { 1.0 } })
-        native.Apple.size(fade,native.Apple.sel(c"setEndPoint:"),native.Size { w:0.5,h:if down { 1.0 } else { 0.0 } })
-        let stops:Vec<f64> = if top { [0.0,0.12,0.42,0.75,1.0] } else { [0.0,1.0] }
-        let opacity:Vec<f64> = if top { [1.0,1.0,0.5,0.08,0.0] } else { [1.0,0.0] }
-        let colors=native.make(c"NSMutableArray")
-        let locations=native.make(c"NSMutableArray")
-        for j in 0u64..stops.len() {
-            let color=native.Apple.scalar(native.color(p.ground),native.Apple.sel(c"colorWithAlphaComponent:"),opacity[j])
-            native.set(colors,c"addObject:",native.get(color,c"CGColor"))
-            native.set(locations,c"addObject:",native.number(stops[j]))
-        }
-        native.set(fade,c"setColors:",colors)
-        native.set(fade,c"setLocations:",locations)
-    }
+    let cap=reader_edge_layer(db,page,"reader.cap",c"CALayer",paper)
+    native.set(cap,c"setBackgroundColor:",native.get(native.color(p.ground),c"CGColor"))
+    let _=native.Apple.rect(cap,native.Apple.sel(c"setFrame:"),native.frame(0.0,0.0,l.width,l.top))
+    let top=reader_edge_layer(db,page,"reader.topFade",c"CAGradientLayer",paper)
+    let _=native.Apple.rect(top,native.Apple.sel(c"setFrame:"),native.frame(0.0,l.top,l.width,24.0))
+    reader_gradient(top,p,[0.0,0.12,0.42,0.75,1.0],[1.0,1.0,0.5,0.08,0.0])
+    let glass=reader_edge_layer(db,page,"reader.glassFade",c"CAGradientLayer",paper)
+    let _=native.Apple.rect(glass,native.Apple.sel(c"setFrame:"),native.frame(0.0,l.height-safe-18.0,l.width,safe+18.0))
+    reader_gradient(glass,p,[0.0,18.0/(safe+18.0),1.0],[0.0,1.0,1.0])
+    let foot=reader_edge_layer(db,page,"reader.footFade",c"CAGradientLayer",paper)
+    let _=native.Apple.rect(foot,native.Apple.sel(c"setFrame:"),native.frame(0.0,l.height-safe-96.0,l.width,36.0))
+    reader_gradient(foot,p,[0.0,1.0/3.0,2.0/3.0,1.0],[0.0,0.2,0.8,1.0])
+    reader_place_edges(db,value(db,"reader.hidden")==1.0)
 }
+
+priv fn reader_edge_layer(db:native.Obj,page:native.Obj,key:str,kind:std.ffi.CStr,shown:bool) -> native.Obj needs { native.Apple } {
+    let layer=node(db,key)
+    if layer==native.nil() {
+        layer=native.make(kind)
+        native.put(db,key,layer)
+        native.set(native.get(page,c"layer"),c"addSublayer:",layer)
+        let _=native.Apple.scalar(layer,native.Apple.sel(c"setZPosition:"),1.0)
+    }
+    native.set(layer,c"setHidden:",native.num(if shown { 0 } else { 1 }))
+    layer
+}
+
+priv fn reader_gradient(layer:native.Obj,p:native.Palette,stops:[f64],opacity:[f64]) needs { native.Apple } {
+    let colors=native.make(c"NSMutableArray")
+    let locations=native.make(c"NSMutableArray")
+    for i in 0u64..stops.len() {
+        native.set(colors,c"addObject:",native.get(native.Apple.scalar(native.color(p.ground),native.Apple.sel(c"colorWithAlphaComponent:"),opacity[i]),c"CGColor"))
+        native.set(locations,c"addObject:",native.number(stops[i]))
+    }
+    native.set(layer,c"setColors:",colors)
+    native.set(layer,c"setLocations:",locations)
+}
+
+priv fn reader_place_edges(db:native.Obj,folded:bool) needs { native.Apple } {
+    let y=value(db,if folded { "reader.glassTop" } else { "reader.barsTop" })
+    let w=value(db,"layoutWidth")
+    let _=native.Apple.rect(node(db,"reader.cap"),native.Apple.sel(c"setFrame:"),native.frame(0.0,0.0,w,y))
+    let _=native.Apple.rect(node(db,"reader.topFade"),native.Apple.sel(c"setFrame:"),native.frame(0.0,y,w,24.0))
+    native.Apple.float_value(node(db,"reader.footFade"),native.Apple.sel(c"setOpacity:"),if folded { 0.0f32 } else { 1.0f32 })
+}
+
+/// The paper follows the bars as they fold. Reduce Motion changes both at once.
+pub fn reader_fold_edges(db:native.Obj,folded:bool) needs { native.Apple } {
+    if node(db,"reader.cap")==native.nil() { return }
+    let tx=native.Apple.cls(c"CATransaction")
+    let _=native.get(tx,c"begin")
+    defer { let _=native.get(tx,c"commit") }
+    if value(db,"reduced")==1.0 { native.set(tx,c"setDisableActions:",native.num(1)) }
+    let _=native.Apple.scalar(tx,native.Apple.sel(c"setAnimationDuration:"),native.INKLINGMOTION_PLACESPRING)
+    native.set(tx,c"setAnimationTimingFunction:",native.send(native.Apple.cls(c"CAMediaTimingFunction"),c"functionWithName:",native.string("easeOut")))
+    reader_place_edges(db,folded)
+}
+
+pub fn reader_fades(db:native.Obj,page:native.Obj,p:native.Palette,w:f64,h:f64,y:f64) needs { native.Apple } { reader_mac_edges(db,page,p,w,h,y) }
 
 /// AppKit's offscreen view cache and the on-screen compositor both draw
 /// these NSViews. A standalone sublayer is skipped by the view cache.

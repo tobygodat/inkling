@@ -21,6 +21,8 @@ pub fn detail_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
         let _=native.Apple.scalar(native.get(editor,c"textContainer"),native.Apple.sel(c"setLineFragmentPadding:"),0.0)
         if native.phone() {
             native.set(editor,c"setContentInsetAdjustmentBehavior:",native.num(2))
+            // The page has its own fades. UIKit's would blur the text where the bars were once they fold.
+            for edge in [c"topEdgeEffect",c"bottomEdgeEffect"] { native.set(native.get(editor,edge),c"setHidden:",native.num(1)) }
             native.set(editor,c"setAlwaysBounceVertical:",native.num(1))
             let tap=native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UITapGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),root,native.Apple.sel(c"readerTap:")))
             native.put(db,"reader.tap",tap)
@@ -84,8 +86,10 @@ pub fn detail_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     let left = if l.compact { 0.0 } else { l.side + l.list }
     let w = l.width - left
     let inset = std.f64.max(16.0,(w-(if native.phone() { 610.0 } else { 590.0 }))/2.0)
-    let h = l.foot - l.top + (if writing_immersed(db) { 60.0 } else { 0.0 })
-    place(page, left, l.top, w, h)
+    // The iPhone's reading page fills the glass, so the bars coming and going never move the text.
+    let filled = native.phone() && tab != 2
+    let h = if filled { l.height } else { l.foot - l.top + (if writing_immersed(db) { 60.0 } else { 0.0 }) }
+    place(page, left, if filled { 0.0 } else { l.top }, w, h)
     native.fill(page, p.ground, 0.0)
     let back = node(db, "BackButton")
     place(back, 8.0, 0.0, 48.0, 48.0)
@@ -122,7 +126,7 @@ pub fn detail_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
         if !native.phone() { reader_mac_close_popover(db) }
         reader_voice_stop(db)
         reader_drop(node(db,"reader.model"),"reader.status")
-        reader_fades(db,page,p,w,h,if native.phone() { 0.0 } else { 52.0 })
+        if native.phone() { reader_edges(root,page,l,p) } else { reader_fades(db,page,p,w,h,52.0) }
         return
     }
     let editor = node(db, "reader")
@@ -141,19 +145,28 @@ pub fn detail_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     }
     let margin=if native.phone() { std.f64.max(16.0,value(db,"reader.margin")) } else { 56.0 }
     let y=if native.phone() { 0.0 } else { 52.0 }
-    place(holder,0.0,y,w,h-y)
+    // UITextView answers any frame, even its own, by going back to an earlier offset.
+    let old=native.Apple.bounds(holder,native.Apple.sel(c"frame"))
+    if !native.phone() || old.x!=0.0 || old.y!=y || old.w!=w || old.h!=h-y { place(holder,0.0,y,w,h-y) }
     let viewport=if native.phone() { w } else { bounds(native.get(holder,c"contentView")).w }
     let column=std.f64.max(1.0,std.f64.min(viewport-margin*2.0,std.f64.max(1.0,value(db,"reader.width"))))
     let side=std.f64.max(margin,std.f64.floor((viewport-column)/2.0+0.5))
     if native.phone() {
-        let _=native.Apple.rect(editor,native.Apple.sel(c"setTextContainerInset:"),native.frame(16.0,side,84.0,side))
+        // Room for the bars, the tab bar's 60 points with its 36 point fade, and 12 more.
+        let safe=native.Apple.bounds(root,native.Apple.sel(c"safeAreaInsets")).w
+        save(db,"reader.insetTop",l.top+16.0)
+        save(db,"reader.insetSide",side)
+        save(db,"reader.insetBottom",safe+108.0)
         native.set(native.get(node(db,"place"),c"titleLabel"),c"setNumberOfLines:",native.num(2))
     } else {
         native.Apple.size(editor,native.Apple.sel(c"setTextContainerInset:"),native.Size { w:side,h:40.0 })
     }
     reader_request(root,entry(db,tab,row),column,p)
+    // Text on its way brings its own margins, so the text it replaces never reflows.
+    let model=node(db,"reader.model")
+    if native.phone() && (model==native.nil() || node(model,"reader.ticket")==node(db,"reader.ticket")) { reader_inset(db) }
     if node(db,"reader.model")!=native.nil() && node(db,"reader.item")==entry(db,tab,row) { reader_status(db) }
-    reader_fades(db,page,p,w,h,if native.phone() { 0.0 } else { 52.0 })
+    if native.phone() { reader_edges(root,page,l,p) } else { reader_fades(db,page,p,w,h,52.0) }
     if !native.phone() {
         reader_mac_toolbar(root,page,l,p)
         let has_model=node(db,"reader.model")!=native.nil()
