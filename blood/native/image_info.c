@@ -14,3 +14,8 @@ void ink_allow(void (^completion)(long)) { completion(1); }
 
 /* A null request refuses the redirect and delivers the 3xx response itself. */
 void ink_follow(void (^completion)(void *), void *request) { completion(request); }
+
+/* The escaping Apple completion blocks take two objects plus a captured context. */
+void *ink_pair_block(void *context, void (*call)(void *, void *, void *)) {
+    return Block_copy(^(void *first, void *second){ call(context, first, second); });
+}

@@ -1,6 +1,6 @@
 namespace app
 
-pub fn signed_in(db: native.Obj) -> bool needs { native.Apple } { native.lookup(db, "account") != native.nil() }
+pub fn signed_in(db: native.Obj) -> bool needs { native.Apple } { value(db,"account.signed") == 1.0 }
 pub fn mode() -> str needs { native.Apple } {
     let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), c"environment")
     let override = native.text(native.lookup(env, "INKLING_APPEARANCE"))
@@ -24,15 +24,11 @@ pub service Documents {
 pub service Asking {
     fn answer(dir: str, title: str, body: str, question: str);
 }
-pub service Sync {
-    fn connected(db: native.Obj) -> bool;
-    fn checkpoint(db: native.Obj) -> bool;
-}
 pub service Settings {
     fn load(db: native.Obj, dir: str);
     fn save_look(db: native.Obj, paper: bool) -> bool;
 }
-pub layer Shelf: Library needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Documents, host.Hash, pdftext.CG } {
+pub layer Shelf: Library needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, host.Secrets, Documents, host.Hash, pdftext.CG } {
     fn start(db: native.Obj, env: native.Obj) {
         let dir = native.text(node(env,"INKLING_DATA_DIR"))
         if !native.snapshots() && !core.store.headless() && node(env,"INKLING_DATA_DIR") == native.nil() {
@@ -40,6 +36,7 @@ pub layer Shelf: Library needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sy
         }
         native.put(db,"directory",native.string(dir))
         if dir.is_empty() { return }
+        if !isolated() && core.store.Secret.ServerSignIn.has() { save(db,"account.signed",1.0) }
         if native.snapshots() && node(env,"INKLING_DEMO") != native.nil() {
             let resources = native.text(native.get(native.bundle(),c"resourcePath"))
             demo("$dir/library",resources,native.text(node(env,"INKLING_FIXTURES"))) ?? issue(db,"Couldn’t prepare the demo library.")
@@ -56,6 +53,7 @@ pub layer Shelf: Library needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sy
         lib.set_position(id,position)?
         if lib.entry(id) is .Some(e) { save(item,"progress",e.progress().to_f64()) }
         save(db,"movedReader",0.0)
+        sync_soon(db)
         save(db,"dirty",1.0)
     }
     fn reload(db: native.Obj) fails { std.sys.IoError } { catalog(db)? }
@@ -91,6 +89,7 @@ pub layer Drafts: Documents needs { native.Apple, std.sys.Fs } {
         let dir = directory(db)
         if dir.is_empty() { fail std.sys.IoError { kind: .Invalid, path: dir } }
         core.documents.Documents.new(dir).write(id,draft)?
+        sync_soon(db)
         native.set(db,c"removeObjectForKey:",native.string("loaded"))
     }
 }
@@ -111,18 +110,11 @@ pub layer Questions: Asking needs { native.Apple, std.sys.Fs, std.sys.Env, std.s
         core.ai.start(q.prompt(),backend)
     }
 }
-pub layer Offline: Sync needs { native.Apple } {
-    fn connected(db: native.Obj) -> bool { signed_in(db) }
-    fn checkpoint(db: native.Obj) -> bool {
-        if !signed_in(db) { return false }
-        true
-    }
-}
 pub layer LocalSettings: Settings needs { native.Apple, std.sys.Fs } {
     fn load(db: native.Obj, dir: str) { load_settings(db, dir) }
     fn save_look(db: native.Obj, paper: bool) -> bool { persist(db, paper) }
 }
-pub bundle Services = { std.sys.Host, native.Security, native.CommonHash, pdftext.CG, Shelf, Drafts, native.Session, native.URLSession, native.SystemItems, native.Keychain, Offline, LocalSettings }
+pub bundle Services = { std.sys.Host, native.Security, native.CommonHash, pdftext.CG, Shelf, Drafts, native.Session, native.URLSession, native.SystemItems, native.Keychain, LocalSettings }
 
 pub fn enabled(key: str) -> bool needs { native.Apple } {
     let setting = native.lookup(native.preferences(), key)
