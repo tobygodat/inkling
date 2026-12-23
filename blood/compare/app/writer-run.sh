@@ -37,9 +37,9 @@ export INKLING_PROOF_DEVICE="$id"
 timeout 120 xcrun simctl boot "$id"
 mac
 export INKLING_SNAP_OUT="$RUNNER_TEMP/swift"
-timeout 450 apple/snap.sh mac 'everyScreenInLightAndDark()' 'writingLiveMarkdownDocumentsAndInlineReview()' 'theAskBarAnswersFromTheLibraryAndKeepsOneConversation()' || status=$?
+timeout 450 apple/snap.sh mac 'everyScreenInLightAndDark()' 'theAskBarFoldsWhileThePageScrollsOn()' 'typingStaysSmoothIn5000WordDraft()' 'writingLiveMarkdownDocumentsAndInlineReview()' 'theAskBarAnswersFromTheLibraryAndKeepsOneConversation()' || status=$?
 mkdir -p "$OUT/swift"
-for file in "$INKLING_SNAP_OUT"/mac/{light,dark}-{writing,writing-review,ask-bar,ask-open,ask-add,ask-answer}.png; do
+for file in "$INKLING_SNAP_OUT"/mac/{light,dark}-{writing,writing-review,ask-bar,ask-folded,ask-open,ask-add,ask-answer}.png; do
   if [[ -e $file ]]; then cp "$file" "$OUT/swift/"; fi
 done
 export TEST_RUNNER_INKLING_BENCH_DATA="$RUNNER_TEMP/bench" TEST_RUNNER_INKLING_PROBE_OUT="$RUNNER_TEMP/probe"
