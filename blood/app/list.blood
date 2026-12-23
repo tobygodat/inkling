@@ -141,11 +141,28 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         else { bounds(doc).h-r.h-bounds(native.get(scroll,c"contentView")).y }
     let visible = node(db,"visible")
     let count = native.get(visible,c"count").bits()
-    let first = window_start(offset,pitch,count)
+    let nominal = pitch
+    let capacity = (r.h/nominal).to_u64()+3
+    let first = window_start(offset,nominal,count)
+    let bottoms = measured_rows(db,visible,r.w,std.num.min(count,first+capacity))
+    if bottoms != native.nil() {
+        let known = native.get(bottoms,c"count").bits()
+        let total = row_top(bottoms,known,nominal)+(count-known).to_f64()*nominal
+        if db == store(root) && total > bounds(doc).h {
+            place(doc,0.0,0.0,r.w,total)
+            cell_size(scroll,doc,r.w,total)
+        }
+        let low = 0u64
+        let high = known
+        while low < high {
+            let middle = (low+high)/2
+            if row_top(bottoms,middle+1,nominal) <= offset { low = middle+1 } else { high = middle }
+        }
+        first = if low == 0 { 0 } else { low-1 }
+    }
     if !force && value(db,"first") == first.to_f64() { return }
     save(db,"first",first.to_f64())
     let _ = native.get(node(db,"profile.reveal"),c"removeFromSuperview")
-    let capacity = (r.h/pitch).to_u64()+3
     let pool = std.num.max(value(db,"cells").to_u64(),capacity)
     save(db,"cells",pool.to_f64())
     let tab = value(db,"tab").to_u64()
@@ -185,7 +202,8 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         let i = native.get(native.send(visible,c"objectAtIndex:",native.num(index)),c"unsignedLongLongValue").bits()
         let item = entry(db,tab,i)
         let name = native.text(node(item,"title"))
-        let y = pitch*index.to_f64()
+        let y = row_top(bottoms,index,nominal)
+        pitch = row_top(bottoms,index+1,nominal)-y
         place(cell,0.0,y,r.w,pitch)
         let row = node(db,"row$slot")
         native.set(row,c"setTag:",native.num(1000+i))
@@ -255,13 +273,18 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         let title = node(db,"name$slot")
         hidden(title,false)
         text(title,node(item,"title"))
-        style(title,"SourceSerif4-Semibold",if native.phone() { size*19.0/17.0 } else if roomy { 18.0 } else { 16.5 },p.ink)
+        style(title,"SourceSerif4-Semibold",if native.phone() { native.scaled_size(19.0) } else if roomy { 18.0 } else { 16.5 },p.ink)
         let meta_h = if size > 25.0 { size*2.5 } else { size*1.25 }
         let excerpt = node(db,"settings.excerpt$slot")
         let extra = if roomy && native.get(node(item,"excerpt"),c"length").bits() > 0 { size*1.45 } else { 0.0 }
         let phone_item = native.phone() && tab != 2
-        let stack = item_text(pitch,size,if extra > 0.0 { .Excerpt } else if roomy { .Comfortable } else { .Compact })
-        if phone_item { meta_h = stack.small; extra = stack.excerpt }
+        let stack = item_text(nominal,size,if extra > 0.0 { .Excerpt } else if roomy { .Comfortable } else { .Compact })
+        if phone_item {
+            stack.title += pitch-nominal
+            stack.subtitle += pitch-nominal
+            meta_h = stack.small
+            extra = stack.excerpt
+        }
         hidden(excerpt,extra == 0.0)
         let title_h = if phone_item { stack.title } else { pitch-meta_h-18.0-extra }
         if extra > 0.0 {

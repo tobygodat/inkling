@@ -56,3 +56,49 @@ pub fn filter_metrics(db: native.Obj,books: bool,width: f64,size: f64) -> bool n
     save(db,"settings.wordGap",gap)
     gap < 8.0
 }
+
+/// Each page owns a prefix of measured row bottoms. Extend it as needed
+/// for the viewport, instead of laying out thousands of titles at launch.
+pub fn title_wrap(label: native.Obj,name: native.Obj,width: f64,size: f64,roomy: bool) -> f64 needs { native.Apple } {
+    if size > 25.0 { return 0.0 }
+    let font = measured_font("SourceSerif4-Semibold",native.scaled_size(19.0))
+    text(label,name)
+    native.set(label,c"setFont:",font)
+    native.set(label,c"setNumberOfLines:",native.num(if roomy { 3 } else { 2 }))
+    let fit = native.Apple.fit(label,native.Apple.sel(c"sizeThatFits:"),native.Size { w: std.f64.max(1.0,width-ITEM_TEXT_X-20.0),h: 4096.0 })
+    let line = native.Apple.d(font,native.Apple.sel(c"lineHeight"))
+    if fit.h < line*1.5 { 0.0 } else if fit.h < line*2.5 { std.f64.ceil(line) } else { std.f64.ceil(2.0*line) }
+}
+
+pub fn row_top(bottoms: native.Obj,index: u64,pitch: f64) -> f64 needs { native.Apple } {
+    if bottoms == native.nil() { return index.to_f64()*pitch }
+    if index == 0 { return 0.0 }
+    native.Apple.d(native.send(bottoms,c"objectAtIndex:",native.num(index-1)),native.Apple.sel(c"doubleValue"))
+}
+
+pub fn measured_rows(db: native.Obj,visible: native.Obj,width: f64,until: u64) -> native.Obj needs { native.Apple } {
+    let tab = value(db,"tab").to_u64()
+    let size = value(db,"fontSize")
+    if !native.phone() || tab == 2 || size > 25.0 || width <= ITEM_TEXT_X+20.0 { return native.nil() }
+    let pitch = value(db,"pitch")
+    let key = "settings.rowBottoms"
+    if node(db,"settings.rowIndex") != visible || value(db,"settings.rowWidth") != width || value(db,"settings.rowPitch") != pitch || value(db,"settings.rowSize") != size {
+        native.put(db,key,native.make(c"NSMutableArray"))
+        native.put(db,"settings.rowIndex",visible)
+        save(db,"settings.rowPitch",pitch)
+        save(db,"settings.rowSize",size)
+        save(db,"settings.rowWidth",width)
+    }
+    let bottoms = node(db,key)
+    let known = native.get(bottoms,c"count").bits()
+    if known >= until { return bottoms }
+    let label = native.make(c"UILabel")
+    let roomy = value(db,"settings.density") > 0.0
+    let y = row_top(bottoms,known,pitch)
+    for index in known..until {
+        let i = native.get(native.send(visible,c"objectAtIndex:",native.num(index)),c"unsignedLongLongValue").bits()
+        y += pitch+title_wrap(label,node(entry(db,tab,i),"title"),width,size,roomy)
+        native.set(bottoms,c"addObject:",native.number(y))
+    }
+    bottoms
+}
