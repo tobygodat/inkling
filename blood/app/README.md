@@ -125,6 +125,14 @@ visits sites serially, stops on an offline error and reopens the index
 under the lock before applying a change. Sign-out cancels the pass.
 Isolated runs require `INKLING_FINISH_ARTICLES=1` to exercise it.
 
+A long press on a web article also offers Restore images and notes.
+That explicit operation uses its saved HTML when available and preserves
+the original article ID even across redirects. It restores both the lead
+picture and the icon while retaining the existing archive and reading
+state. The reader uses the same loader with a 6 MiB limit for previews.
+Search is a shared field. Each list stores its own query and restores
+it on tab return, including when the first view back is the reader.
+
 The iPhone build embeds InklingShare. Both bundles use the app's
 `InklingAppGroup` value. The build renders a shared
 entitlement file beside the unsigned products and embeds the group in
@@ -172,6 +180,12 @@ main queue. Never inspect the root or window store from a worker.
   runner supplies `OUT`. `app/snap.sh` copies PNGs, attachments and result
   bundles there on exit, including after a test failure. Only demo data
   belongs in these public results.
+
+For the Mac list comparison, run with `INKLING_MAC_LISTS=1` and compare
+the resulting directory with
+`uv run --no-project --with pillow python compare/app/pixels.py --mac-lists out/mac-run/RUN_ID --pairs out/mac-pairs`.
+This reports the 578 pt sidebar and list area separately from each full
+frame and checks the settings window sizes.
 
 After collecting a paired run, use
 `uv run --no-project --with pillow python compare/app/pixels.py --run out/mac-run/RUN_ID --pairs out/pairs`.

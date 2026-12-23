@@ -471,3 +471,48 @@ finish an outside release. When UIKit reports zero touches at lift,
 the pan commits the last tracked slot instead of selecting again
 from an empty touch centroid. The original failing run lacked gesture
 coordinates, so its exact cause remains unconfirmed.
+
+### Paired settings and lists before the reader merge
+
+[51265906302](https://github.com/tobygodat/apple-cloud/actions/runs/51265906302)
+at 07e7ff1 passed the Swift reference methods (2/2) and Blood methods
+(5/5), including unchanged missing artwork, Library filters and Archive,
+and Profile from every tab. I inspected all 52 captures, including 20
+paired screens and 12 additional journey images. Library filters now
+pack left. The provider name, artwork, completion mark, split Auto
+sample and actual tab preview appear in Light and Dark. The preview
+sat too high in the sheet. Book rows were short and Archive began too
+low. Those offsets were adjusted after this run.
+
+| Differing RGB pixels / 3,162,132 | Light | Dark |
+| --- | ---: | ---: |
+| Inbox | 208,488 | 168,896 |
+| Library | 252,416 | 212,774 |
+| Profile | 289,968 | 168,292 |
+| Customize Tab Bar | 361,878 | 474,307 |
+| Sources | 198,331 | 159,537 |
+| AI Provider | 203,453 | 182,303 |
+| Archive | 151,159 | 112,340 |
+| Highlights | 118,610 | 79,095 |
+| Appearance | 282,966 | 290,567 |
+| Comfortable Inbox | 273,271 | 233,616 |
+
+[51266550239](https://github.com/tobygodat/apple-cloud/actions/runs/51266550239)
+at 81664fc passed 281/281 workspace tests, the 19 loader comparisons,
+Swift's two Mac methods and the Blood settings, account and list harness.
+I inspected 59 PNGs, including 23 pairs. The new `--mac-lists` comparison
+reported 33,501 Light and 38,675 Dark differing pixels in the 578 × 800
+Inbox columns. The 660 × 420 Reading panel differed by 24,318 and 35,250
+pixels respectively. All paired window sizes agreed. Account and Feeds
+still had different insets, title weights and field backgrounds. The
+rendered pages on the right were still the old preview.
+
+### Reader integration
+
+Merged c2ffbf4 at 40e442a. The reader uses the shared loader for web
+previews. Manual restoration uses the saved HTML and the original item
+ID. The new test failed when the code repeated the normal Save Link path,
+then passed with an offline original, preserved archive status, reading
+position and added date. A missing original falls back to the site and
+reports HTTP 503 in the failure fixture. Inbox and Library now expose
+`list-search` and `close-search` after the shared field is laid out.
