@@ -95,7 +95,8 @@ in the temporary folder. Source imports and sync reopen the library under
 the same lock before modifying its index.
 
 The iPhone build embeds InklingShare. Both bundles use the app's
-`InklingAppGroup` value. Provision the same group on both when signing.
+`InklingAppGroup` value. The build renders a shared entitlement file beside the unsigned products.
+Provision the same group on both when signing.
 The extension queues one validated web URL. The app downloads it and
 removes the queue file after saving. Temporary runs only consume the
 isolated proof bundle's group with `INKLING_TEST_SHARE=1`.
@@ -117,7 +118,7 @@ main queue. Never inspect the root or window store from a worker.
 - `compare/app/compare.sh` runs Swift/Blood travel, dock and folding
   comparisons, checks the demo against Swift and exercises missing artwork
   offline. The portable driver uses a test hash. The app uses CommonCrypto.
-- `INKLING_PROVE_ACCOUNT=1 app/snap.sh mac` also stages a demo feed, a
+- `INKLING_PROVE_ACCOUNT=1 app/snap.sh mac` also stages two demo feeds, a
   newsletter and a saved link. It exercises sign-in, settlement, feeds,
   Readwise and sign-out against the temporary fake server.
 - `app/snap.sh mac stress` renders Light, Dark, Settings and a compact resize,
