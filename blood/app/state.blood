@@ -1,6 +1,11 @@
 namespace app
 
 pub extern service Events {
+    @c_symbol("ink_review_command") fn review_command() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj) -> bool>;
+    @c_symbol("ink_writer_probe") fn writer_probe() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Range,native.Obj) -> bool>;
+    @c_symbol("ink_writer_close") fn writer_close() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> u64>;
+    @c_symbol("ink_ask_worker") fn ask_worker() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_ask_reply") fn ask_reply() -> std.ffi.CFn<fn(native.Obj) -> ()>;
     @c_symbol("ink_worker") fn worker() -> std.ffi.CFn<fn(native.Obj) -> ()>;
     @c_symbol("ink_job_complete") fn complete() -> std.ffi.CFn<fn(native.Obj) -> ()>;
     @c_symbol("ink_event") fn event() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
@@ -44,7 +49,7 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
     if t == 0.0 { save(db, "folded", 0.0) }
     hidden(list, compact && t == 1.0)
     hidden(detail, t == 0.0)
-    hidden(title_view, t == 0.0)
+    hidden(title_view, t == 0.0 || tab == 2)
     // Pass through paper so the two bodies never print over one another.
     let gone = if value(db, "reduced") == 1.0 { 0.5 } else { 1.0 / 2.3 }
     alpha(detail, if compact { clamp((t - gone) / (1.0 - gone)) } else { t })
@@ -73,9 +78,10 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
             save(db,"compactTitle",if compactTitle { 1.0 } else { 0.0 })
             save(db,"lastPercent",(progress*100.0).to_u64().to_f64()+1.0)
             let percent = (progress * 100.0).to_u64()
-            let summary = if compactTitle { "${Library.name(db,tab,row)} · $percent%" } else { "$percent%" }
+            let chapter = citation_place(entry(db,tab,row))
+            let summary = if !chapter.is_empty() { "$chapter · $percent%" } else if compactTitle { "${Library.name(db,tab,row)} · $percent%" } else { "$percent%" }
             let _ = native.msg_two(node(db,"place"),native.Apple.sel(c"setTitle:forState:"),native.string(summary),native.nil())
-            native.identify(node(db, "place"), "place", "$percent%")
+            native.identify(node(db, "place"), "place", if chapter.is_empty() { "$percent%" } else { summary })
         }
         let slot = if value(db,"pin") > 0.0 { value(db,"pin").to_u64() } else { tab }
         let (x,cell) = dock_cell(w,if native.phone() { value(db,"slotCount").to_u64() } else { 4 },slot)
@@ -84,8 +90,9 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
         let reading = if tab == 2 { 0.0 } else { std.f64.max(6.0,w*progress) }
         let p = if value(db, "paperDark") == 1.0 { native.DARK } else { native.LIGHT }
         let asking = value(db, "asking") == 1.0
-        hidden(node(db, "tab-bar"), asking || value(db, "folded") == 1.0)
-        hidden(line, asking)
+        let immersed = writing_immersed(db) && t > 0.0
+        hidden(node(db, "tab-bar"), asking || immersed || value(db, "folded") == 1.0)
+        hidden(line, asking || immersed)
         let ink = if asking { p.muted } else if blend > 0.5 { native.progress(p) } else { native.navigation(p) }
         if value(db,"lineInk") != ink.to_f64() {
             native.fill(line,ink,1.0)
@@ -100,7 +107,7 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
     let context = if about { node(db,"loaded") } else { node(db,"list") }
     if context != node(db,"askContext") {
         native.put(db,"askContext",context)
-        native.identify(node(db,"ask"),"ask",if about { "Ask about ${Library.name(db,tab,row)}" } else { "Ask" })
+        native.identify(node(db,"ask"),"ask",if about && tab == 2 { "Ask about this draft" } else if about { "Ask about ${Library.name(db,tab,row)}" } else { "Ask" })
     }
 }
 pub fn stop(db: native.Obj) needs { native.Apple } {
@@ -109,12 +116,19 @@ pub fn stop(db: native.Obj) needs { native.Apple } {
 }
 pub fn go(root: native.Obj, target: f64) needs { Library, native.Apple } {
     let db = store(root)
+    if target == 0.0 && value(db,"tab") == 2.0 {
+        let _ = native.get(node(db,"writer.editor"),c"resignFirstResponder")
+        if !writer_flush(db) { save(db,"page",1.0); travel(root); return }
+    }
     if target == 0.0 && native.phone() {
         remember(db)
         if value(db,"dirty") != 0.0 {
             index_rows(db,value(db,"tab").to_u64())
             render_rows(root,true)
         }
+    }
+    if target == 1.0 && value(db,"tab") == 2.0 && node(db,"writer.disk") != native.nil() {
+        let _ = Library.writer(db,.Remember)
     }
     save(db, "target", target)
     if native.phone() { nav_items(db,target == 1.0) }
