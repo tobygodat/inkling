@@ -8,7 +8,7 @@ export INKLING_WRITER_TRACE="$RUNNER_TEMP/writer.json" INKLING_WRITER_PROOF=1
 export INKLING_FIXTURES="$PWD/target/fixtures" INKLING_DEMO=bundled
 status=0
 mac() {
-  (cd blood; blood pkg fetch && timeout 200 compare/app/writer.sh) || status=$?
+  (cd blood; blood pkg fetch && timeout 480 compare/app/writer.sh) || status=$?
   (cd blood; timeout 300 ./build.sh mac && timeout 75 out/mac/Inkling.app/Contents/MacOS/Inkling) || {
     status=$?
     echo "Mac writer failed $status"
@@ -18,7 +18,7 @@ mac() {
     if [[ -e $f ]]; then cp "$f" "$OUT/mac/"; fi
   done
   if [[ -e "$OUT/mac/mac-typing.txt" ]]; then sort -n "$OUT/mac/mac-typing.txt" | awk '{t[NR]=$1} END {print "Mac typing samples",NR,"median",t[26],"worst",t[NR],"us"}'; fi
-  if [[ -e "$OUT/mac/trace.txt" ]]; then cat "$OUT/mac/trace.txt"; fi
+  if [[ -e "$OUT/mac/trace.txt" ]]; then cat "$OUT/mac/trace.txt"; echo; fi
 }
 if [[ ${1:-} == quick ]]; then export INKLING_WRITER_QUICK=1; mac; exit "$status"; fi
 # Keep the shared proof harness and every published journey untouched.
@@ -30,12 +30,14 @@ MACOSX_DEPLOYMENT_TARGET=26.0 timeout 420 cargo run -q -p inkling-books --profil
   --target aarch64-apple-darwin --example walden -- target/fixtures/walden.epub
 timeout 420 books/fetch-fixtures.sh
 (cd blood; blood pkg fetch && blood check && blood test && blood lint) || status=$?
+# First-boot migration can starve swiftc until the trace generator times out.
+# Compile and replay the trace before starting CoreSimulator.
+mac
 export INKLING_RUNTIME=${INKLING_RUNTIME:-com.apple.CoreSimulator.SimRuntime.iOS-26-5}
 id=$(xcrun simctl create "Inkling-${GITHUB_RUN_ID}" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$INKLING_RUNTIME")
 trap 'xcrun simctl delete "$id"' EXIT
 export INKLING_PROOF_DEVICE="$id"
 timeout 120 xcrun simctl boot "$id"
-mac
 export INKLING_SNAP_OUT="$RUNNER_TEMP/swift"
 if [[ ${1:-} != verify ]]; then
 timeout 450 apple/snap.sh mac 'everyScreenInLightAndDark()' 'theAskBarFoldsWhileThePageScrollsOn()' 'typingStaysSmoothIn5000WordDraft()' 'writingLiveMarkdownDocumentsAndInlineReview()' 'theAskBarAnswersFromTheLibraryAndKeepsOneConversation()' || status=$?
