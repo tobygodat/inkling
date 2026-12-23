@@ -1,127 +1,308 @@
 namespace app
 
-/// Exercise real TextKit layout on the disposable Mac, including a chapter
-/// selected in Contents and highlights persisted in source bytes.
-pub fn reader_snapshots(root:native.Obj,frame:native.Obj,dir:str) -> bool needs { host.Secrets,std.sys.Clock,std.sys.Fs,native.Apple,native.Graphics,Library,Settings,Events } {
-    if !reader_sweep_proof() { return false }
-    let db=store(root)
+priv fn menu_item_by_tag(bar: native.Obj, tag: u64) -> native.Obj needs { native.Apple } {
+    let count = native.get(bar, c"numberOfItems").bits()
+    for i in 0u64..count {
+        let top = native.send(bar, c"itemAtIndex:", native.num(i))
+        let sub = native.get(top, c"submenu")
+        if sub == native.nil() { continue }
+        let _ = native.get(sub, c"update")
+        let found = native.send(sub, c"itemWithTag:", native.num(tag))
+        if found != native.nil() { return found }
+    }
+    native.nil()
+}
+
+priv fn menu_enabled(bar: native.Obj, tag: u64) -> bool needs { native.Apple } {
+    let item = menu_item_by_tag(bar, tag)
+    item != native.nil() && native.get(item, c"isEnabled").bits() != 0
+}
+
+priv fn frame_x(v: native.Obj) -> f64 needs { native.Apple } {
+    native.Apple.bounds(v, native.Apple.sel(c"frame")).x
+}
+
+priv fn top_y(v: native.Obj) -> f64 needs { native.Apple } {
+    let f = native.Apple.bounds(v, native.Apple.sel(c"frame"))
+    bounds(native.get(v, c"superview")).h - f.y - f.h
+}
+
+/// Exercise real TextKit layout on the disposable Mac, including NSPopover
+/// panels, toolbar spacing, overlay scroller, progress line, narration,
+/// right-click selection menu, and menu-command validation. Returns 0 on success.
+pub fn reader_snapshots(root: native.Obj, frame: native.Obj, dir: str) -> u8 needs { host.Secrets, std.sys.Clock, std.sys.Fs, native.Apple, native.Graphics, Library, Settings, Events } {
+    if !reader_sweep_proof() { return 21 }
+    let db = store(root)
+    let bar = node(db, "mac.menuBar")
+    if bar == native.nil() { return 22 }
     reload(db)
-    dispatch(root,2)
-    let items=node(db,"items1")
-    let row=for i in 0u64..native.get(items,c"count").bits() {
-        if Library.name(db,1,i)=="Walden" { break i }
-    } else { return false }
-    dispatch(root,1000+row)
-    let m=node(db,"reader.model")
-    if value(m,"reader.count")!=2.0 || native.text(node(m,"reader.title1"))!="Economy" { return false }
-    let body=native.text(native.get(node(m,"reader.text"),c"string"))
-    if !body.contains("Next: Economy") { return false }
-    let foot=body.find("teach.1") ?? return false
-    let marker=markup.utf8_to_utf16(body,foot+6)
+    dispatch(root, 2)
+    let items = node(db, "items1")
+    let row = for i in 0u64..native.get(items, c"count").bits() {
+        if Library.name(db, 1, i) == "Walden" { break i }
+    } else { return 23 }
+    dispatch(root, 1000 + row)
+    let m = node(db, "reader.model")
+    if value(m, "reader.count") != 2.0 || native.text(node(m, "reader.title1")) != "Economy" { return 24 }
+    let body = native.text(native.get(node(m, "reader.text"), c"string"))
+    if !body.contains("Next: Economy") { return 25 }
+    let foot = body.find("teach.1") ?? return 26
+    let marker = markup.utf8_to_utf16(body, foot + 6)
     // AppKit shows inline notes. Only UIKit links the raised number
     // to a reference sheet (see Rendered.append in the Swift reader).
-    let attr=native.Apple.sel(c"attribute:atIndex:effectiveRange:")
-    let baseline=native.string("NSBaselineOffset")
-    let number=native.msg_three(node(m,"reader.text"),attr,baseline,native.num(marker),native.nil())
-    let preceding=native.msg_three(node(m,"reader.text"),attr,baseline,native.num(marker-1),native.nil())
-    if native.Apple.d(number,native.Apple.sel(c"doubleValue"))<=native.Apple.d(preceding,native.Apple.sel(c"doubleValue")) ||
-        !body.contains("Written at the pond in the spring of 1846.") { return false }
+    let attr = native.Apple.sel(c"attribute:atIndex:effectiveRange:")
+    let baseline = native.string("NSBaselineOffset")
+    let number = native.msg_three(node(m, "reader.text"), attr, baseline, native.num(marker), native.nil())
+    let preceding = native.msg_three(node(m, "reader.text"), attr, baseline, native.num(marker - 1), native.nil())
+    if native.Apple.d(number, native.Apple.sel(c"doubleValue")) <= native.Apple.d(preceding, native.Apple.sel(c"doubleValue")) ||
+        !body.contains("Written at the pond in the spring of 1846.") { return 27 }
+
+    // Verify overlay scroller at page edge and progress line geometry.
+    let paper = node(db, "paper")
+    let detail = node(db, "detail")
+    if native.get(paper, c"scrollerStyle").bits() != 1 { return 28 }
+    if std.f64.abs(bounds(paper).w - bounds(detail).w) > 0.5 { return 29 }
+    let rule = node(db, "readerRule")
+    let prog = node(db, "reader.progress")
+    let host = node(db, "reader.progressHost")
+    if std.f64.abs(top_y(rule) - 52.0) > 0.5 || std.f64.abs(bounds(rule).h - 2.0) > 0.5 || std.f64.abs(bounds(rule).w - bounds(detail).w) > 0.5 { return 30 }
+    if std.f64.abs(top_y(host) + top_y(prog) - 52.0) > 0.5 || std.f64.abs(bounds(prog).h - 2.0) > 0.5 { return 31 }
+    if std.f64.abs(native.Apple.d(prog, native.Apple.sel(c"alphaValue")) - 0.55) > 0.02 { return 32 }
+
+    // Verify Mac toolbar icon spacing and Appearance button (no "Aa" title, has symbol image).
+    let c_btn = node(db, "reader.contents")
+    let l_btn = node(db, "listen")
+    let s_btn = node(db, "reader.stop")
+    let a_btn = node(db, "appearance")
+    let h_btn = node(db, "highlights")
+    if native.get(c_btn, c"isHidden").bits() != 0 || native.get(s_btn, c"isHidden").bits() == 0 { return 33 }
+    if !native.text(native.get(a_btn, c"title")).is_empty() || native.get(a_btn, c"image") == native.nil() { return 34 }
+    if std.f64.abs((frame_x(l_btn) - frame_x(c_btn)) - 38.0) > 0.5 ||
+        std.f64.abs((frame_x(a_btn) - frame_x(l_btn)) - 38.0) > 0.5 ||
+        std.f64.abs((frame_x(h_btn) - frame_x(a_btn)) - 38.0) > 0.5 { return 35 }
+
+    // Verify menu enablement on Walden ch 0.
+    if !menu_enabled(bar, 200) || menu_enabled(bar, 201) || !menu_enabled(bar, 202) ||
+        !menu_enabled(bar, 205) || !menu_enabled(bar, 794) || menu_enabled(bar, 795) ||
+        !menu_enabled(bar, 22) || !menu_enabled(bar, 23) { return 36 }
+
     for tone in 1u64..3 {
-        let name=if tone==1 { "light" } else { "dark" }
-        dispatch(root,30+tone)
-        let page=node(db,"reader.model")
-        reader_chapter(root,0)
-        if !native.render(frame,tone==2,"$dir/$name-reader-footnotes.png") { return false }
-        reader_jump(root,(value(page,"reader.span0")*0.62+0.5).to_u64(),0.0,true)
-        if !native.render(frame,tone==2,"$dir/$name-reader-chapters.png") { return false }
-        dispatch(root,200)
-        if !native.render(frame,tone==2,"$dir/$name-reader-contents.png") { return false }
-        dispatch(root,202)
-        if value(node(db,"reader.item"),"chapter")!=1.0 { return false }
-        dispatch(root,201)
+        let name = if tone == 1 { "light" } else { "dark" }
+        let pal = if tone == 2 { native.DARK } else { native.LIGHT }
+        dispatch(root, 30 + tone)
+        let page = node(db, "reader.model")
+        reader_chapter(root, 0)
+        if !native.render(frame, tone == 2, "$dir/$name-reader-footnotes.png") { return 37 }
+        reader_jump(root, (value(page, "reader.span0") * 0.62 + 0.5).to_u64(), 0.0, true)
+        if std.f64.abs(bounds(node(db, "reader.progress")).w - bounds(detail).w * value(db, "read")) > 1.5 { return 38 }
+        if !native.render(frame, tone == 2, "$dir/$name-reader-chapters.png") { return 39 }
+
+        // Open Contents NSPopover, verify transient behavior, capture standalone 360x420 & live popover view.
+        dispatch(root, 200)
+        let pop = node(db, "reader.popover")
+        let pop_view = node(db, "reader.popoverView")
+        if pop == native.nil() || pop_view == native.nil() || native.get(pop, c"behavior").bits() != 1 { return 40 }
+        if !native.render(pop_view, tone == 2, "$dir/$name-popover-contents.png") { return 41 }
+        let contents_shot = reader_mac_contents_view(root, db, pal, 360.0, 420.0)
+        if !native.render(contents_shot, tone == 2, "$dir/$name-contents.png") { return 42 }
+
+        // Next Chapter moves to chapter 1 and closes Contents popover.
+        dispatch(root, 202)
+        if value(node(db, "reader.item"), "chapter") != 1.0 || node(db, "reader.popover") != native.nil() { return 43 }
+        if !menu_enabled(bar, 201) || menu_enabled(bar, 202) { return 44 }
+        dispatch(root, 201)
+        if value(node(db, "reader.item"), "chapter") != 0.0 { return 45 }
     }
-    for words in ["Written at the pond","see if I could not learn what it had to teach"] {
-        let start=body.find(words) ?? return false
-        let selection=native.Range { location:markup.utf8_to_utf16(body,start),length:words.len() }
-        reader_toggle(root,selection)
-        if value(node(db,"reader.model"),"reader.marks")!=1.0 || native.text(node(node(db,"reader.model"),"reader.quote0"))!=words { return false }
-        reader_toggle(root,selection)
-        if value(node(db,"reader.model"),"reader.marks")!=0.0 { return false }
+
+    // Verify switching chapter stops active narration.
+    dispatch(root, 203)
+    if value(db, "reader.speech") != 1.0 { return 46 }
+    dispatch(root, 202)
+    if value(db, "reader.speech") != 0.0 || node(db, "reader.cue") != native.nil() { return 47 }
+    dispatch(root, 201)
+
+    for words in ["Written at the pond", "see if I could not learn what it had to teach"] {
+        let start = body.find(words) ?? return 48
+        let selection = native.Range { location: markup.utf8_to_utf16(body, start), length: words.len() }
+        reader_toggle(root, selection)
+        if value(node(db, "reader.model"), "reader.marks") != 1.0 || native.text(node(node(db, "reader.model"), "reader.quote0")) != words { return 49 }
+        reader_toggle(root, selection)
+        if value(node(db, "reader.model"), "reader.marks") != 0.0 { return 50 }
     }
+
     // A citation on the same mounted item must still select the source
     // chapter, despite its generated title and the previous chapter's image.
-    let target="the following pages"
-    let source=native.text(node(node(db,"reader.model"),"reader.raw1"))
-    let start=source.find(target) ?? return false
-    let expected=body.find(target) ?? return false
-    let citation=core.conversation.Citation { n:1,item:native.text(node(node(db,"reader.item"),"id")),title:"Walden",place:"Economy",chapter:1,start,end:start+target.len(),words:target }
-    native.put(db,"ask.chosen",native.string(std.json.encode(citation)))
-    dispatch(root,520)
-    if value(node(db,"reader.model"),"reader.anchor").to_u64()!=markup.utf8_to_utf16(body,expected) ||
-        value(node(db,"reader.item"),"chapter")!=1.0 || native.text(node(db,"content"))!=source { return false }
-    dispatch(root,1)
-    let rows=node(db,"items0")
-    let index=for i in 0u64..native.get(rows,c"count").bits() {
-        if Library.name(db,0,i)=="An Apology for Idlers" { break i }
-    } else { return false }
-    dispatch(root,1000+index)
-    let article=native.text(native.get(node(node(db,"reader.model"),"reader.text"),c"string"))
-    let words="the work-house is too good for you"
-    let start=article.find(words) ?? return false
-    let offset=markup.utf8_to_utf16(article,start)
-    let selection=native.Range { location:offset,length:words.len() }
-    reader_toggle(root,selection)
-    let viewer=node(db,"reader")
+    let target = "the following pages"
+    let source = native.text(node(node(db, "reader.model"), "reader.raw1"))
+    let start = source.find(target) ?? return 51
+    let expected = body.find(target) ?? return 52
+    let citation = core.conversation.Citation { n: 1, item: native.text(node(node(db, "reader.item"), "id")), title: "Walden", place: "Economy", chapter: 1, start, end: start + target.len(), words: target }
+    native.put(db, "ask.chosen", native.string(std.json.encode(citation)))
+    dispatch(root, 520)
+    if value(node(db, "reader.model"), "reader.anchor").to_u64() != markup.utf8_to_utf16(body, expected) ||
+        value(node(db, "reader.item"), "chapter") != 1.0 || native.text(node(db, "content")) != source { return 53 }
+
+    // Switch to Inbox -> An Apology for Idlers (1 chapter).
+    dispatch(root, 1)
+    let rows = node(db, "items0")
+    let index = for i in 0u64..native.get(rows, c"count").bits() {
+        if Library.name(db, 0, i) == "An Apology for Idlers" { break i }
+    } else { return 54 }
+    dispatch(root, 1000 + index)
+    if menu_enabled(bar, 200) || menu_enabled(bar, 201) || menu_enabled(bar, 202) || !menu_enabled(bar, 205) { return 55 }
+
+    // Highlights menu when empty shows disabled placeholder.
+    dispatch(root, 204)
+    let empty_menu = node(db, "reader.highlightsMenu")
+    if native.get(empty_menu, c"numberOfItems").bits() != 1 { return 56 }
+    let empty_item = native.send(empty_menu, c"itemAtIndex:", native.num(0))
+    if native.text(native.get(empty_item, c"title")) != "Select a passage and choose Highlight" || native.get(empty_item, c"isEnabled").bits() != 0 { return 57 }
+
+    let article = native.text(native.get(node(node(db, "reader.model"), "reader.text"), c"string"))
+    let words = "the work-house is too good for you"
+    let start = article.find(words) ?? return 58
+    let offset = markup.utf8_to_utf16(article, start)
+    let selection = native.Range { location: offset, length: words.len() }
+    let viewer = node(db, "reader")
+    let del = native.get(viewer, c"delegate")
+
+    // Right-click selection menu: empty selection adds nothing; non-empty adds Highlight + separator.
+    native.Apple.set_range(viewer, native.Apple.sel(c"setSelectedRange:"), native.Range { location: offset, length: 0 })
+    let ctx_empty = native.make(c"NSMenu")
+    let _ = native.msg_four(del, native.Apple.sel(c"textView:menu:forEvent:atIndex:"), viewer, ctx_empty, native.nil(), native.num(offset))
+    if native.get(ctx_empty, c"numberOfItems").bits() != 0 { return 59 }
+
+    native.Apple.set_range(viewer, native.Apple.sel(c"setSelectedRange:"), selection)
+    let ctx_add = native.make(c"NSMenu")
+    let _ = native.msg_four(del, native.Apple.sel(c"textView:menu:forEvent:atIndex:"), viewer, ctx_add, native.nil(), native.num(offset))
+    if native.get(ctx_add, c"numberOfItems").bits() != 2 { return 60 }
+    let first_ctx = native.send(ctx_add, c"itemAtIndex:", native.num(0))
+    let sep_ctx = native.send(ctx_add, c"itemAtIndex:", native.num(1))
+    if native.text(native.get(first_ctx, c"title")) != "Highlight" || native.get(first_ctx, c"image") == native.nil() || native.get(sep_ctx, c"isSeparatorItem").bits() == 0 { return 61 }
+
+    reader_toggle(root, selection)
+
+    // Right-click on highlighted text offers Remove Highlight + separator.
+    native.Apple.set_range(viewer, native.Apple.sel(c"setSelectedRange:"), selection)
+    let ctx_rem = native.make(c"NSMenu")
+    let _ = native.msg_four(del, native.Apple.sel(c"textView:menu:forEvent:atIndex:"), viewer, ctx_rem, native.nil(), native.num(offset))
+    if native.get(ctx_rem, c"numberOfItems").bits() != 2 || native.text(native.get(native.send(ctx_rem, c"itemAtIndex:", native.num(0)), c"title")) != "Remove Highlight" { return 62 }
+
+    // Highlights menu now lists the highlight and jumps on pick.
+    dispatch(root, 204)
+    let hi_menu = node(db, "reader.highlightsMenu")
+    if native.get(hi_menu, c"numberOfItems").bits() != 1 { return 63 }
+    let hi_item = native.send(hi_menu, c"itemAtIndex:", native.num(0))
+    if native.text(native.get(hi_item, c"title")) != words || native.get(hi_item, c"isEnabled").bits() == 0 { return 64 }
+
     for tone in 1u64..3 {
-        let name=if tone==1 { "light" } else { "dark" }
-        dispatch(root,30+tone)
-        let storage=native.get(viewer,c"textStorage")
-        let background=native.msg_three(storage,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("NSBackgroundColor"),native.num(offset),native.nil())
-        if background==native.nil() { return false }
-        let _=native.msg_two(viewer,native.Apple.sel(c"setSelectedRange:"),native.num(offset),native.num(words.len()))
+        let name = if tone == 1 { "light" } else { "dark" }
+        dispatch(root, 30 + tone)
+        let storage = native.get(viewer, c"textStorage")
+        let background = native.msg_three(storage, native.Apple.sel(c"attribute:atIndex:effectiveRange:"), native.string("NSBackgroundColor"), native.num(offset), native.nil())
+        if background == native.nil() { return 65 }
+        native.Apple.set_range(viewer, native.Apple.sel(c"setSelectedRange:"), selection)
         ask_selection(db)
-        if native.text(node(db,"ask.selection"))!=words || value(db,"ask.start")!=offset.to_f64() ||
-            value(db,"ask.end")!=(offset+words.len()).to_f64() { return false }
-        dispatch(root,203)
-        if value(db,"reader.speech")!=1.0 || value(db,"reader.word")!=offset.to_f64() || bounds(node(db,"reader.cue")).w<=10.0 { return false }
-        if !native.render(frame,tone==2,"$dir/$name-reader-listening.png") { return false }
-        dispatch(root,203)
-        if value(db,"reader.speech")!=2.0 { return false }
-        dispatch(root,203)
-        if value(db,"reader.word")!=offset.to_f64() { return false }
-        dispatch(root,207)
-        if value(db,"reader.speech")!=0.0 { return false }
+        if native.text(node(db, "ask.selection")) != words || value(db, "ask.start") != offset.to_f64() ||
+            value(db, "ask.end") != (offset + words.len()).to_f64() { return 66 }
+        dispatch(root, 203)
+        if value(db, "reader.speech") != 1.0 || value(db, "reader.word") != offset.to_f64() || bounds(node(db, "reader.cue")).w <= 10.0 { return 67 }
+        // While listening, Stop sits right beside Pause (between Listen and Appearance).
+        if native.get(s_btn, c"isHidden").bits() != 0 { return 68 }
+        if std.f64.abs((frame_x(s_btn) - frame_x(l_btn)) - 38.0) > 0.5 ||
+            std.f64.abs((frame_x(a_btn) - frame_x(s_btn)) - 38.0) > 0.5 { return 69 }
+        if !native.render(frame, tone == 2, "$dir/$name-reader-listening.png") { return 70 }
+        // Hand scroll disables following without stopping speech.
+        native.set(root, c"readerTouched:", native.nil())
+        if value(db, "reader.speech") != 1.0 || value(db, "reader.follow") != 0.0 { return 71 }
+        dispatch(root, 203)
+        if value(db, "reader.speech") != 2.0 { return 72 }
+        dispatch(root, 203)
+        if value(db, "reader.speech") != 1.0 || value(db, "reader.follow") != 1.0 || value(db, "reader.word") != offset.to_f64() { return 73 }
+        // App resign stops narration cleanly.
+        native.set(root, c"readerStop:", native.nil())
+        if value(db, "reader.speech") != 0.0 || node(db, "reader.cue") != native.nil() { return 74 }
+        // Start again and stop via Stop button (tag 207).
+        native.Apple.set_range(viewer, native.Apple.sel(c"setSelectedRange:"), selection)
+        dispatch(root, 203)
+        if value(db, "reader.speech") != 1.0 { return 75 }
+        dispatch(root, 207)
+        if value(db, "reader.speech") != 0.0 { return 76 }
     }
-    reader_toggle(root,selection)
-    if value(node(db,"reader.model"),"reader.marks")!=0.0 { return false }
-    for tag in [222u64,233,231,231,231] { if !Library.reader_change(db,tag) { return false } }
-    for _ in 0u64..12 { if !Library.reader_change(db,230) { return false } }
-    let check=native.make(c"NSMutableDictionary")
-    Settings.load(check,dir)
-    if native.text(node(check,"reader.face"))!="Charter" || value(check,"reader.spacing")!=160.0 || value(check,"zoom")!=11.0 { return false }
+    reader_toggle(root, selection)
+    if value(node(db, "reader.model"), "reader.marks") != 0.0 { return 77 }
+
+    // Apply Sepia + Charter + 32pt + 1.60 via Appearance controls (matching MacSnapshots).
+    for tag in [222u64, 231, 231, 231] { if !Library.reader_change(db, tag) { return 78 } }
+    if !reader_mac_save_face(db, "Charter") { return 79 }
+    for _ in 0u64..12 { if !Library.reader_change(db, 230) { return 80 } }
+    let check = native.make(c"NSMutableDictionary")
+    Settings.load(check, dir)
+    if native.text(node(check, "reader.face")) != "Charter" || value(check, "reader.spacing") != 160.0 || value(check, "zoom") != 11.0 { return 81 }
     for tone in 1u64..3 {
-        let name=if tone==1 { "light" } else { "dark" }
-        dispatch(root,30+tone)
-        if !native.render(frame,tone==2,"$dir/$name-reader-sepia.png") { return false }
+        let name = if tone == 1 { "light" } else { "dark" }
+        let chrome = if tone == 2 { native.DARK } else { native.LIGHT }
+        dispatch(root, 30 + tone)
+        if !native.render(frame, tone == 2, "$dir/$name-reader-sepia.png") { return 82 }
+        // Open Appearance NSPopover, verify transient behavior, capture live popover & 380x300 paired shot.
+        dispatch(root, 21)
+        let pop = node(db, "reader.popover")
+        let pop_view = node(db, "reader.popoverView")
+        if pop == native.nil() || pop_view == native.nil() || native.get(pop, c"behavior").bits() != 1 { return 83 }
+        if !native.render(pop_view, tone == 2, "$dir/$name-popover-appearance.png") { return 84 }
+        let app_shot = reader_mac_appearance_view(root, db, chrome, 380.0, 300.0)
+        if !native.render(app_shot, tone == 2, "$dir/$name-appearance.png") { return 85 }
+        dispatch(root, 209)
+        if node(db, "reader.popover") != native.nil() { return 86 }
     }
-    true
+
+    // Verify reading commands are disabled and no-op when reader page is not showing (Writing tab & compact list).
+    let before_inbox = native.get(node(db, "items0"), c"count").bits()
+    dispatch(root, 3)
+    for tag in [200u64, 201, 202, 205, 794, 795] {
+        if menu_enabled(bar, tag) { return 87 }
+        dispatch(root, tag)
+    }
+    if node(db, "reader.popover") != native.nil() || native.get(node(db, "items0"), c"count").bits() != before_inbox { return 88 }
+
+    // Switch back to Walden, collapse to compact list (page == 0), and verify Next Chapter does not act.
+    dispatch(root, 2)
+    dispatch(root, 1000 + row)
+    reader_chapter(root, 0)
+    save(db, "page", 0.0)
+    if menu_enabled(bar, 200) || menu_enabled(bar, 202) || menu_enabled(bar, 205) || menu_enabled(bar, 794) { return 89 }
+    dispatch(root, 202)
+    if value(node(db, "reader.item"), "chapter") != 0.0 { return 90 }
+    save(db, "page", 1.0)
+
+    // Verify Archive command (tag 794) archives the open Inbox article.
+    dispatch(root, 1)
+    let idlers_row = for i in 0u64..native.get(node(db, "items0"), c"count").bits() {
+        if Library.name(db, 0, i) == "An Apology for Idlers" { break i }
+    } else { return 91 }
+    dispatch(root, 1000 + idlers_row)
+    let count_before = native.get(node(db, "items0"), c"count").bits()
+    if !menu_enabled(bar, 794) || menu_enabled(bar, 795) { return 92 }
+    dispatch(root, 794)
+    if native.get(node(db, "items0"), c"count").bits() + 1 != count_before { return 93 }
+    0
 }
 
 /// MacSnapshots exercises jumps in both directions before the idle pass.
 priv fn reader_sweep_proof() -> bool needs { native.Apple } {
-    let length=1000000u64
-    let pending=reader_pending(length,44000,60000)
-    let total=16000u64
-    for at in [960000u64,5000,600000,52000,0,length-1] {
-        let before=total
-        for r in reader_approaching(pending,at,length) { total+=r.length }
-        if total-before>20000 || !reader_approaching(pending,at,length).is_empty() { return false }
-        if native.send(pending,c"containsIndex:",native.num(at)).bits()!=0 { return false }
+    let length = 1000000u64
+    let pending = reader_pending(length, 44000, 60000)
+    let total = 16000u64
+    for at in [960000u64, 5000, 600000, 52000, 0, length - 1] {
+        let before = total
+        for r in reader_approaching(pending, at, length) { total += r.length }
+        if total - before > 20000 || !reader_approaching(pending, at, length).is_empty() { return false }
+        if native.send(pending, c"containsIndex:", native.num(at)).bits() != 0 { return false }
     }
     for _ in 0u64..100 {
-        let .Some(chunk)=reader_chunk(pending,600000,length,true) else { break }
-        if chunk.length==0 || chunk.length>12000 { return false }
-        total+=chunk.length
+        let .Some(chunk) = reader_chunk(pending, 600000, length, true) else { break }
+        if chunk.length == 0 || chunk.length > 12000 { return false }
+        total += chunk.length
     }
-    total==length && native.get(pending,c"count").bits()==0
+    total == length && native.get(pending, c"count").bits() == 0
 }
