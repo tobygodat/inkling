@@ -1,12 +1,17 @@
 namespace app
 
-pub fn reader_register(cls:native.Obj) -> bool needs { native.Apple,ReaderEvents } {
+pub extern service ReaderMenuEvents {
+    @c_symbol("ink_reader_menu_range") fn menu_range() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Range,native.Obj) -> native.Obj>;
+}
+
+pub fn reader_register(cls:native.Obj) -> bool needs { native.Apple,ReaderEvents,ReaderMenuEvents } {
     for selector in [c"readerActivityItem:",c"readerCheckpoint:",c"readerBackground:",c"readerActive:",c"readerSpoke:",c"readerStop:",c"readerTouched:",c"readerSample:",c"readerFrame:",c"readerPick:",c"readerSlice:",c"readerScroll:",c"readerTap:",c"readerPan:",c"scrollViewWillBeginDragging:",c"readerSweep:",c"readerResumeSweep:",c"readerWash:"] {
         if !native.method(cls,selector,ReaderEvents.event(),c"v@:@") { return false }
     }
     if !reader_register_pictures() { return false }
     if native.phone() {
         return native.method(cls,c"textView:editMenuForTextInRanges:suggestedActions:",ReaderEvents.menu(),c"@@:@@@")
+            && native.method(cls,c"textView:editMenuForTextInRange:suggestedActions:",ReaderMenuEvents.menu_range(),c"@@:@{_NSRange=QQ}@")
             && native.method(cls,c"textView:primaryActionForTextItem:defaultAction:",ReaderEvents.item(),c"@@:@@@")
             && native.method(cls,c"textView:menuConfigurationForTextItem:defaultMenu:",ReaderEvents.item(),c"@@:@@@")
             && native.method(cls,c"gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:",ReaderEvents.simultaneous(),c"B@:@@")
@@ -55,32 +60,86 @@ pub fn reader_ui_action(title:str,context:native.Obj) -> native.Obj needs { nati
     native.msg_four(native.Apple.cls(c"UIAction"),native.Apple.sel(c"actionWithTitle:image:identifier:handler:"),native.string(title),native.nil(),native.nil(),block)
 }
 
+/// Context menu with one copy action for Profile Highlights and imported notes.
+pub fn reader_copy_menu(title:str,quote:str) -> native.Obj needs { native.Apple } {
+    let a=native.make(c"NSObject")
+    native.Apple.associate(a,native.Apple.sel(c"readerCopy"),native.string(quote),1)
+    let block=native.Apple.auto(native.Apple.context_block(native.Apple.reader_select(),a))
+    let action=native.msg_four(native.Apple.cls(c"UIAction"),native.Apple.sel(c"actionWithTitle:image:identifier:handler:"),native.string(title),native.nil(),native.nil(),block)
+    let items=native.make(c"NSMutableArray")
+    native.set(items,c"addObject:",action)
+    native.send(native.Apple.cls(c"UIMenu"),c"menuWithChildren:",items)
+}
+
+priv fn reader_build_edit_menu(root:native.Obj,view:native.Obj,r_in:native.Range,range_obj:native.Obj,actions:native.Obj)
+    -> native.Obj needs { native.Apple,ReaderEvents } {
+    let db=store(root)
+    if view!=node(db,"reader") || value(db,"tab")==2.0 {
+        return native.send(native.Apple.cls(c"UIMenu"),c"menuWithChildren:",actions)
+    }
+    let r=if r_in.length>0 { r_in } else { native.text_range(view,c"selectedRange") }
+    if r.length==0 { return native.nil() }
+    let boxed=if range_obj!=native.nil() && r_in.length>0 {
+        range_obj
+    } else {
+        native.msg_two(native.Apple.cls(c"NSValue"),native.Apple.sel(c"valueWithRange:"),native.num(r.location),native.num(r.length))
+    }
+    let title=if reader_covers(node(db,"reader.model"),r) is .Some(_) { "Remove Highlight" } else { "Highlight" }
+    let menu=native.make(c"NSMutableArray")
+    for i in 0u64..3 {
+        let a=native.make(c"NSObject")
+        native.Apple.associate(a,native.Apple.sel(c"readerRoot"),root,1)
+        native.Apple.associate(a,native.Apple.sel(c"readerTicket"),node(db,"reader.ticket"),1)
+        native.Apple.associate(a,native.Apple.sel(c"readerChoice"),native.number(i.to_f64()),1)
+        native.Apple.associate(a,native.Apple.sel(c"readerRange"),boxed,1)
+        native.set(menu,c"addObject:",reader_ui_action([title.clone(),"Explain","Ask"][i],a))
+    }
+    native.set(menu,c"addObjectsFromArray:",actions)
+    native.send(native.Apple.cls(c"UIMenu"),c"menuWithChildren:",menu)
+}
+
 @c_fn("ink_reader_menu")
 pub fn reader_menu(move root:native.Obj,move cmd:native.Obj,move view:native.Obj,move ranges:native.Obj,move actions:native.Obj) -> native.Obj {
     provide { Services,native.Apple } {
-        let db=store(root)
-        if view!=node(db,"reader") || value(db,"tab")==2.0 {
-            return native.send(native.Apple.cls(c"UIMenu"),c"menuWithChildren:",actions)
+        let n=native.get(ranges,c"count").bits()
+        let r=native.Range { location:0,length:0 }
+        let first=native.nil()
+        if n>0 {
+            first=native.get(ranges,c"firstObject")
+            r=native.text_range(first,c"rangeValue")
+            if n>1 {
+                let lo=r.location
+                let hi=r.location+r.length
+                for i in 1u64..n {
+                    let sub=native.text_range(native.send(ranges,c"objectAtIndex:",native.num(i)),c"rangeValue")
+                    if sub.length==0 { continue }
+                    if hi==lo { lo=sub.location; hi=sub.location+sub.length }
+                    else {
+                        lo=std.num.min(lo,sub.location)
+                        hi=std.num.max(hi,sub.location+sub.length)
+                    }
+                }
+                r=native.Range { location:lo,length:hi-lo }
+                first=native.nil()
+            }
         }
-        let r=native.text_range(native.get(ranges,c"firstObject"),c"rangeValue")
-        if r.length==0 { return native.nil() }
-        let title=if reader_covers(node(db,"reader.model"),r) is .Some(_) { "Remove Highlight" } else { "Highlight" }
-        let menu=native.make(c"NSMutableArray")
-        for i in 0u64..3 {
-            let a=native.make(c"NSObject")
-            native.Apple.associate(a,native.Apple.sel(c"readerRoot"),root,1)
-            native.Apple.associate(a,native.Apple.sel(c"readerTicket"),node(db,"reader.ticket"),1)
-            native.Apple.associate(a,native.Apple.sel(c"readerChoice"),native.number(i.to_f64()),1)
-            native.Apple.associate(a,native.Apple.sel(c"readerRange"),native.get(ranges,c"firstObject"),1)
-            native.set(menu,c"addObject:",reader_ui_action([title.clone(),"Explain","Ask"][i],a))
-        }
-        native.set(menu,c"addObjectsFromArray:",actions)
-        native.send(native.Apple.cls(c"UIMenu"),c"menuWithChildren:",menu)
+        reader_build_edit_menu(root,view,r,first,actions)
+    }
+}
+@c_fn("ink_reader_menu_range")
+pub fn reader_menu_range(move root:native.Obj,move cmd:native.Obj,move view:native.Obj,move r:native.Range,move actions:native.Obj) -> native.Obj {
+    provide { Services,native.Apple } {
+        reader_build_edit_menu(root,view,r,native.nil(),actions)
     }
 }
 @c_fn("ink_reader_select")
 pub fn reader_select(move a:native.Obj) {
     provide { Services,native.Apple,Events } {
+        let copy=native.Apple.associated(a,native.Apple.sel(c"readerCopy"))
+        if copy!=native.nil() {
+            if native.phone() { native.set(native.get(native.Apple.cls(c"UIPasteboard"),c"generalPasteboard"),c"setString:",copy) }
+            return
+        }
         let root=native.Apple.associated(a,native.Apple.sel(c"readerRoot"))
         let db=store(root)
         let setting=native.Apple.associated(a,native.Apple.sel(c"readerSetting"))
@@ -348,20 +407,78 @@ pub fn reader_event(move root:native.Obj,move cmd:native.Obj,move sender:native.
 
 /// Profile passes the saved passage, never a filtered row number or a
 /// rendered offset. A reparse can move it to a different chapter.
+/// Preserves archived items and the Profile navigation stack just like `open_saved`.
 pub fn reader_open_passage(root:native.Obj,id:str,h:books.highlights.Highlight) -> bool needs { native.Apple,Library,Settings } {
     let db=store(root)
-    for tab in 0u64..2 {
-        for row in 0u64..native.get(node(db,"items$tab"),c"count").bits() {
-            let item=entry(db,tab,row)
-            if native.text(node(item,"id"))!=id { continue }
-            native.put(db,"reader.destination",item)
-            native.put(db,"reader.passage",native.string(reader_identity(h)))
-            switch_tab(root,tab+1)
-            open_row(root,1000+row)
-            return true
+    let tab=0u64
+    let row=0u64
+    let item=native.nil()
+    for t in 0u64..2 {
+        for i in 0u64..native.get(node(db,"items$t"),c"count").bits() {
+            let e=entry(db,t,i)
+            if native.text(node(e,"id"))!=id { continue }
+            tab=t; row=i; item=e; break
+        }
+        if item!=native.nil() { break }
+    }
+    if item==native.nil() {
+        let all=node(db,"sources.all")
+        for i in 0u64..native.get(all,c"count").bits() {
+            let e=native.send(all,c"objectAtIndex:",native.num(i))
+            if native.text(node(e,"id"))!=id { continue }
+            tab=if value(e,"settings.article")>0.0 { 0 } else { 1 }
+            let items=node(db,"items$tab")
+            row=native.get(items,c"count").bits()
+            native.set(items,c"addObject:",e)
+            item=e
+            break
         }
     }
-    false
+    if item==native.nil() { issue(db,"This item is no longer in your library."); return false }
+    save(db,"profile.searching",0.0)
+    if native.phone() {
+        native.set(native.get(top(root),c"view"),c"endEditing:",native.num(1))
+    }
+    let stack=if native.phone() { native.get(navigator(root),c"viewControllers") } else { native.nil() }
+    let count=native.get(stack,c"count").bits()
+    let back=native.make(c"NSMutableArray")
+    if count>1 {
+        for i in 1u64..count { native.set(back,c"addObject:",native.send(stack,c"objectAtIndex:",native.num(i))) }
+    }
+    native.put(db,"reader.destination",item)
+    native.put(db,"reader.passage",native.string(reader_identity(h)))
+    switch_tab(root,tab+1)
+    if count>1 { native.put(db,"profile.back$tab",back); native.put(db,"profile.book$tab",native.string(id)) }
+    open_row(root,1000+row)
+    true
+}
+
+/// Opens a Profile Highlights row or an imported-note row at its exact passage.
+pub fn open_saved_passage(root:native.Obj,raw:str) needs { native.Apple,Library,Settings } {
+    let db=store(root)
+    if reader_parse_imported_payload(raw) is .Some((item_id,h)) {
+        let _=reader_open_passage(root,item_id,h)
+        return
+    }
+    let idx=std.num.parse_u64(raw) ?? return
+    let rows=node(db,"profile.highlights")
+    if idx>=native.get(rows,c"count").bits() { return }
+    let row=native.send(rows,c"objectAtIndex:",native.num(idx))
+    let id=native.text(node(row,"id"))
+    let words=native.text(node(row,"words"))
+    let occurrence=0u64
+    for i in 0u64..idx {
+        let prior=native.send(rows,c"objectAtIndex:",native.num(i))
+        if native.text(node(prior,"id"))==id { occurrence+=1 }
+    }
+    let picked=Library.reader_saved_highlight("${directory(db)}/library",id,words,occurrence)
+    if picked is .Some(h) { let _=reader_open_passage(root,id,h) }
+    else { open_saved_fallback(root,id) }
+}
+
+priv fn open_saved_fallback(root:native.Obj,id:str) needs { native.Apple,Library,Settings } {
+    let dummy=books.highlights.Highlight { chapter:0,start:0,end:0,words:"",made:0 }
+    let _=reader_open_passage(root,id,dummy)
 }
 
 pub fn reader_destination(root:native.Obj,m:native.Obj) -> bool needs { native.Apple,Library } {
@@ -372,7 +489,9 @@ pub fn reader_destination(root:native.Obj,m:native.Obj) -> bool needs { native.A
     reader_drop(db,"reader.destination")
     reader_drop(db,"reader.passage")
     if !matches { return false }
-    for i in 0u64..value(m,"reader.marks").to_u64() {
+    let local=value(m,"reader.marks").to_u64()
+    let total=std.num.max(local,value(m,"reader.total").to_u64())
+    for i in 0u64..total {
         if target==native.text(node(m,"reader.identity$i")) && value(m,"reader.length$i")>0.0 {
             reader_jump(root,value(m,"reader.mark$i").to_u64(),0.0,true)
             return true

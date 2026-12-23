@@ -31,6 +31,7 @@ pub fn reader_highlight_ink(m:native.Obj,storage:native.Obj,apply:bool) needs { 
 }
 
 pub fn reader_merge_highlights(db:native.Obj,job:native.Obj) needs { native.Apple } {
+    save(db,"reader.reload",1.0)
     let old=node(job,"reader.model")
     let m=node(db,"reader.model")
     if m==native.nil() || node(old,"reader.ticket")!=node(db,"reader.ticket") || node(m,"reader.ticket")!=node(db,"reader.ticket") {
@@ -247,11 +248,21 @@ priv fn escape_quote_line(raw: str) -> str {
     out
 }
 
+pub struct QuoteCredit {
+    pub author: str
+    pub site: str
+    pub title: str
+}
+
 /// Formats a highlighted passage as a Markdown block quote, matching Swift `SectionView.quote`.
-pub fn reader_copy_quote(words: str, author: str, site: str, title: str) -> str {
-    let by = core.words.trim(author)
-    if by.is_empty() { by = core.words.trim(site) }
-    let credit = if by.is_empty() { "*${escape_quote_line(title)}*" } else { "${escape_quote_line(by)}, *${escape_quote_line(title)}*" }
+pub fn reader_copy_quote(words: str, credit_info: QuoteCredit) -> str {
+    let by = core.words.trim(credit_info.author)
+    if by.is_empty() { by = core.words.trim(credit_info.site) }
+    let credit = if by.is_empty() {
+        "*${escape_quote_line(credit_info.title)}*"
+    } else {
+        "${escape_quote_line(by)}, *${escape_quote_line(credit_info.title)}*"
+    }
     let blocks: Vec<str> = []
     for line in words.lines() {
         if !line.is_empty() { blocks.push("> ${escape_quote_line(line)}") }
@@ -294,12 +305,12 @@ test "stale removal refuses without rewriting and unreadable highlights files ar
         let book = books.book.Book { id: id.clone(), title: "Essays", format: .Epub, chapters: [
             books.book.Chapter { text: "First sentence here. Second sentence follows." },
         ] }
-        let _ = lib.insert(book.clone())?
-        let doc = reader_render(dir, book.clone(), 0, true)?
+        let _ = lib.insert(book)?
+        let doc = reader_render(dir, book, 0, true)?
         let idx = markup.Utf16Index.build(doc.text)
         let first_start = idx.to_utf16(doc.text, doc.text.find("First")?)
         // Add a real highlight first.
-        let .Some((_, _, _, added)) = reader_edit_book_mark(dir, id.clone(), doc.text, 0, true, markup.Utf16Range.new(first_start, 5), .None, 10) else {
+        let .Some((_, _, _, added)) = reader_edit_book_mark(dir, id, doc.text, 0, true, markup.Utf16Range.new(first_start, 5), .None, 10) else {
             assert false; return
         }
         assert added.len() == 1 && added[0].words == "First"
@@ -309,22 +320,165 @@ test "stale removal refuses without rewriting and unreadable highlights files ar
         std.sys.write_text(path, sentinel)?
         // Stale removal targeting a highlight that is not in the file must refuse and NOT rewrite.
         let stale = books.highlights.Highlight { chapter: 0, start: 0, end: 5, words: "First", made: 999 }
-        assert reader_edit_book_mark(dir, id.clone(), doc.text, 0, true, markup.Utf16Range.new(first_start, 5), .Some(stale), 11) is .None
+        assert reader_edit_book_mark(dir, id, doc.text, 0, true, markup.Utf16Range.new(first_start, 5), .Some(stale), 11) is .None
         assert std.sys.Fs.read_text(path)? == sentinel
         // Editing when the shown page no longer matches the saved copy must refuse and NOT touch the file.
         let second_start = idx.to_utf16(doc.text, doc.text.find("Second")?)
-        assert reader_edit_book_mark(dir, id.clone(), "${doc.text} stale", 0, true, markup.Utf16Range.new(second_start, 6), .None, 12) is .None
+        assert reader_edit_book_mark(dir, id, "${doc.text} stale", 0, true, markup.Utf16Range.new(second_start, 6), .None, 12) is .None
         assert std.sys.Fs.read_text(path)? == sentinel
         // Unreadable / corrupt highlights file must refuse and NEVER be wiped or overwritten.
         let corrupt = "{not valid json"
         std.sys.write_text(path, corrupt)?
-        assert reader_edit_book_mark(dir, id.clone(), doc.text, 0, true, markup.Utf16Range.new(second_start, 6), .None, 13) is .None
+        assert reader_edit_book_mark(dir, id, doc.text, 0, true, markup.Utf16Range.new(second_start, 6), .None, 13) is .None
         assert std.sys.Fs.read_text(path)? == corrupt
     }
 }
 
+/// Parses `"imported\n<item_id>\n<chapter/start/end/made>\n<words>"` where `words` may span lines.
+pub fn reader_parse_imported_payload(raw: str) -> Option<(str, books.highlights.Highlight)> {
+    if !raw.starts_with("imported\n") { return .None }
+    let rest = raw[9..raw.len()]
+    let nl1 = rest.find("\n") ?? return .None
+    let item_id = rest[0..nl1].clone()
+    let after1 = rest[nl1+1..rest.len()]
+    let nl2 = after1.find("\n") ?? return .None
+    let identity = after1[0..nl2].clone()
+    let words = after1[nl2+1..after1.len()].clone()
+    let .Some(h) = reader_parse_identity(identity, words) else { return .None }
+    .Some((item_id, h))
+}
+
+/// Looks up author/site metadata from `sources.all` and formats a Markdown block quote.
+pub fn reader_quote_for_item(db: native.Obj, id: str, title: str, words: str) -> str needs { native.Apple } {
+    let all = node(db, "sources.all")
+    let author = ""
+    let site = ""
+    for i in 0u64..native.get(all, c"count").bits() {
+        let item = native.send(all, c"objectAtIndex:", native.num(i))
+        if native.text(node(item, "id")) == id {
+            author = native.text(node(item, "author"))
+            site = native.text(node(item, "source"))
+            break
+        }
+    }
+    reader_copy_quote(words, QuoteCredit { author, site, title: title.clone() })
+}
+
 test "copy quote formats Markdown blockquote matching Swift" {
-    assert reader_copy_quote("First *line*\n- second", "Henry Thoreau", "", "Walden") == "> First \\*line\\*\n>\n> \\- second\n>\n> — Henry Thoreau, *Walden*"
-    assert reader_copy_quote("Just words", "", "example.org", "Essay") == "> Just words\n>\n> — example.org, *Essay*"
-    assert reader_copy_quote("Solo", "", "", "Book") == "> Solo\n>\n> — *Book*"
+    assert reader_copy_quote("First *line*\n- second", QuoteCredit { author: "Henry Thoreau", site: "", title: "Walden" }) == "> First \\*line\\*\n>\n> \\- second\n>\n> — Henry Thoreau, *Walden*"
+    assert reader_copy_quote("Just words", QuoteCredit { author: "", site: "example.org", title: "Essay" }) == "> Just words\n>\n> — example.org, *Essay*"
+    assert reader_copy_quote("Solo", QuoteCredit { author: "", site: "", title: "Book" }) == "> Solo\n>\n> — *Book*"
+    let .Some((cid, hl)) = reader_parse_imported_payload("imported\nbook-1\n2/10/25/0\nLine one\nLine two") else {
+        assert false; return
+    }
+    assert cid == "book-1" && hl.chapter == 2 && hl.start == 10 && hl.end == 25 && hl.words == "Line one\nLine two"
+    assert reader_parse_imported_payload("42") is .None
+}
+
+priv layer MarksNoPDF: books.import.PdfParser {
+    fn parse(bytes: [u8]) -> books.import.PdfParsed fails { books.import.PdfError } { fail books.import.PdfError.NoText }
+}
+
+test "highlights made during sync apply and while the same book is read again survive" {
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(42u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    provide { std.sys.Host, host.PureHash, SingleWriter, core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, MarksNoPDF, importing.Article } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-hl-sync")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let lib_dir = "$dir/library"
+        let lib = open_library(lib_dir)?
+        let id = books.book.BookId.new("walden-sync")
+        let raw = "I went to the woods because I wished to live deliberately. Simplicity and morning light remain."
+        let book = books.book.Book {
+            id: id.clone(), title: "Walden", author: .Some("Thoreau"), format: .Epub,
+            chapters: [books.book.Chapter { text: raw.clone() }],
+        }
+        let _ = lib.insert(book)?
+        let doc = reader_render(lib_dir, book, 0, true)?
+        let idx = markup.Utf16Index.build(doc.text)
+
+        let client = sync.SyncClient.open_fake(dir, "phone")
+        let session = client.begin_sign_in("inkling://callback", "phone")?
+        defer session.close()
+        let .Some(callback) = client.fake_callback_url(session.url()) else { assert false; return }
+        client.finish_sign_in(session, callback)?
+
+        // Initial sync uploads the book to the fake server.
+        let first = client.fetch()?
+        let _ = apply_with_writer(mut client, mut first, mut lib, SyncDraft { id: "", open: false })?
+
+        // Another device uploads a remote highlight ("Simplicity") on the server.
+        let sim_byte = raw.find("Simplicity")?
+        server.with { mut s =>
+            let list = s.highlights.lookup(id.value) ?? []
+            list.push(sync.FakeHighlightRow {
+                chapter: 0, start: sim_byte, end: sim_byte + "Simplicity".len(), words: "Simplicity", made: 100,
+            })
+            s.highlights.insert(id.value.clone(), list)
+        }
+
+        // Start a sync fetch (reads disk BEFORE the local edit).
+        let incoming = client.fetch()?
+
+        // While sync is in flight / about to apply, the user highlights "deliberately" locally.
+        let delib_u16 = idx.to_utf16(doc.text, doc.text.find("deliberately")?)
+        let .Some((_, _, _, after_local)) = reader_edit_book_mark(
+            lib_dir, id, doc.text, 0, true,
+            markup.Utf16Range.new(delib_u16, markup.utf16_len("deliberately")), .None, 200,
+        ) else { assert false; return }
+        assert after_local.len() == 1 && after_local[0].words == "deliberately"
+
+        // Apply the fetched sync on top of disk: MUST preserve the local highlight AND add the remote one.
+        let report = apply_with_writer(mut client, mut incoming, mut lib, SyncDraft { id: "", open: false })?
+        assert report.highlights_updated == 1
+        let merged = open_library(lib_dir)?.highlights(id)
+        assert merged.len() == 2
+        assert merged[0].words == "deliberately" && merged[1].words == "Simplicity"
+
+        // Simulate two concurrent readers of the same book: a second edit made without
+        // knowing about the earlier ones still re-reads disk under IndexGuard and keeps all of them.
+        let woods_u16 = idx.to_utf16(doc.text, doc.text.find("woods")?)
+        let .Some((_, _, _, after_second)) = reader_edit_book_mark(
+            lib_dir, id, doc.text, 0, true,
+            markup.Utf16Range.new(woods_u16, markup.utf16_len("woods")), .None, 300,
+        ) else { assert false; return }
+        assert after_second.len() == 3
+
+        // Reading the same book again (re-opening, moving reading position, re-adding its Prepared copy,
+        // and syncing with another remote highlight) must keep every highlight intact.
+        lib = open_library(lib_dir)?
+        lib.opened(id)?
+        lib.set_position(id, books.book.Position { chapter: 0, fraction: 0.5f32 })?
+        let _ = lib.add(books.library.Prepared.of(book))?
+
+        let light_byte = raw.find("morning light")?
+        server.with { mut s =>
+            let list = s.highlights.lookup(id.value) ?? []
+            list.push(sync.FakeHighlightRow {
+                chapter: 0, start: light_byte, end: light_byte + "morning light".len(), words: "morning light", made: 400,
+            })
+            s.highlights.insert(id.value.clone(), list)
+        }
+
+        // Next sync uploads both local highlights ("woods", "deliberately") and pulls "morning light".
+        let second_fetch = client.fetch()?
+        let _ = apply_with_writer(mut client, mut second_fetch, mut lib, SyncDraft { id: "", open: false })?
+        let final_local = open_library(lib_dir)?.highlights(id)
+        assert final_local.len() == 4
+        assert final_local[0].words == "woods"
+        assert final_local[1].words == "deliberately"
+        assert final_local[2].words == "Simplicity"
+        assert final_local[3].words == "morning light"
+
+        // Verify the fake server also holds all four highlights.
+        let server_count = server.with { s =>
+            (s.highlights.lookup(id.value) ?? []).len()
+        }
+        assert server_count == 4
+    }
 }
