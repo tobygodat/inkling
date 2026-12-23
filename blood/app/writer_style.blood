@@ -202,6 +202,7 @@ pub fn writer_edited(root: native.Obj, storage: native.Obj) needs { native.Apple
         }
     }
     let before = node(db,"writer.edited")
+    save(db,"writer.insertion",if before == native.nil() && r.length == 1 && n == previous+1 { 1.0 } else { 0.0 })
     if before != native.nil() {
         let old = span_of(before)
         let start = std.num.min(old.location,r.location)
@@ -300,6 +301,41 @@ priv fn style_span(db: native.Obj, storage: native.Obj, span: native.Range, sel:
     true
 }
 
+priv fn letter(c: u64) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+/// A single letter between letters, or a space splitting a word, cannot
+/// open or close Markdown. Keep punctuation, indentation and line changes
+/// on the normal LiveStyler path.
+priv fn inside_prose(left: u64, inserted: u64, right: u64) -> bool {
+    if !letter(right) { return false }
+    if inserted == 32 { return letter(left) }
+    letter(inserted) && (left == 0 || left == 32 || letter(left))
+}
+
+test "inserting plain prose never bypasses a Markdown boundary" {
+    assert inside_prose(0,'a','b') && inside_prose('a',' ','b')
+    assert !inside_prose(0,' ','a') && !inside_prose('a','x','*')
+    assert !inside_prose('_','a','b') && !inside_prose('a','#','b')
+    assert !inside_prose('a',10,'b') && !inside_prose('a','a',0xd83c)
+}
+
+/// The storage already inherited its final attributes. Do not rebuild the
+/// attributed line or touch layout when neither syntax nor reveal changed.
+priv fn inherited(db: native.Obj, storage: native.Obj, line: native.Range, at: u64) -> bool needs { native.Apple } {
+    if at < line.location || at+1 >= line.location+line.length { return false }
+    let text = native.get(storage,c"string")
+    let read = native.Apple.sel(c"characterAtIndex:")
+    let left = if at == line.location { 0u64 } else { native.Apple.one(text,read,native.num(at-1)).bits() & 65535 }
+    let inserted = native.Apple.one(text,read,native.num(at)).bits() & 65535
+    let right = native.Apple.one(text,read,native.num(at+1)).bits() & 65535
+    if !inside_prose(left,inserted,right) { return false }
+    let body = node(db,"writer.proseAttrs")
+    if body == native.nil() { return false }
+    let attrs = native.msg_two(storage,native.Apple.sel(c"attributesAtIndex:effectiveRange:"),native.num(at),native.nil())
+    native.send(body,c"isEqualToDictionary:",attrs).bits() != 0 &&
+        native.send(body,c"isEqualToDictionary:",native.get(node(db,"writer.editor"),c"typingAttributes")).bits() != 0
+}
+
 pub fn style_changes(db: native.Obj) needs { native.Apple } {
     let editor = node(db,"writer.editor")
     let storage = native.get(editor,c"textStorage")
@@ -324,6 +360,9 @@ pub fn style_changes(db: native.Obj) needs { native.Apple } {
     if reveal { keep_span(db,"writer.revealed",sel) } else { forget(db,"writer.revealed") }
     forget(db,"writer.edited")
     let full = value(db,"writer.full") == 1.0
+    if !full && edited != native.nil() && spans.len() == 1 && spans[0] == current && sel.length == 0 &&
+        sel.location == span_of(edited).location+1 && value(db,"writer.insertion") == 1.0 &&
+        inherited(db,storage,current,sel.location-1) { return }
     save(db,"writer.styling",1.0)
     let done: Vec<native.Range> = []
     for span in spans {
