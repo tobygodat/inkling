@@ -1,0 +1,542 @@
+/// The documents in step between devices, with no saved text ever lost.
+///
+/// The server keeps each document with a `version` it counts up on every write it accepts, and
+/// takes a write only when it names the version it was made on (its `base`). This device keeps,
+/// in `sync.json`, the version and the SHA-256 of the text it last agreed with the server on.
+/// So a document has changed here when its text no longer hashes to its base, and on the server
+/// when the version moved on.
+///
+/// - Changed here only: the text goes up.
+/// - Changed there only: the server's text comes down.
+/// - Changed on both: the server's text is kept as a second document under a new id, with its
+///   own date, and this device's text goes up on the original id. The same text on both is no
+///   conflict.
+/// - A delete is a write too, so a delete on one device and an edit on another keeps the edit.
+///
+/// `documents_sync` runs off the UI thread: it reads the files, talks to the server and returns
+/// what to change on disk. `documents_apply` makes those changes on the UI thread, each only while
+/// the file still holds what `documents_sync` read, so a keystroke typed meanwhile is never
+/// written over. A change skipped there is a conflict at the next sync, and both texts are kept
+/// then.
+namespace sync
+
+/// What this device last agreed with the server on, for each document.
+@derive(Eq, Show)
+pub struct DocState {
+    /// This install, as the server records who saved a document.
+    pub device: str = ""
+    pub documents: Map<str, Base> = Map.new()
+}
+
+@derive(Eq, Show)
+pub struct Base {
+    pub version: u64
+    /// SHA-256 of the text, in lowercase hex.
+    pub hash: str
+}
+
+/// A document as it is on this device.
+@derive(Eq, Show)
+pub struct LocalDoc {
+    pub id: str
+    pub text: str
+    /// When its file last changed, in milliseconds since the Unix epoch.
+    pub saved_at: u64
+}
+
+priv struct ListedDoc {
+    id: str
+    version: u64
+    deleted: bool
+}
+
+priv struct StoredDoc {
+    text: str
+    version: u64
+    saved_at: u64
+    device: str
+    deleted: bool
+}
+
+/// A change to make on this device's disk, if the file still holds what sync read.
+@derive(Eq, Show)
+pub enum DocChange {
+    /// Write `text` with the time it was saved. `expect` is the hash the file must still have, or
+    /// `.None` when there must be no file.
+    Write { id: str, text: str, saved_at: u64, expect: Option<str>, base: Base }
+    /// The document was deleted on another device and not changed here.
+    Remove { id: str, expect: str }
+}
+
+/// What a sync did: bases that hold whatever happens on disk, and the changes to make there.
+@derive(Eq, Show)
+pub struct DocOutcome {
+    /// A document's new base, or `.None` to forget it: it is gone everywhere.
+    pub agreed: Vec<(str, Option<Base>)> = []
+    pub changes: Vec<DocChange> = []
+}
+
+/// SHA-256 of `text`'s UTF-8 bytes, as 64 lowercase hex characters.
+pub fn doc_hash(text: str) -> str needs { Sha256 } {
+    let bytes = std.bytes.of_str(text)
+    sha256_hex(bytes.view_of())
+}
+
+/// Sorted keys of a `Map<str, Base>`, matching Rust's `BTreeMap` iteration order.
+priv fn sorted_base_keys(m: Map<str, Base>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in m.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    keys
+}
+
+/// Pretty-printed `sync.json` matching `serde_json::to_vec_pretty` on `sync::documents::State`
+/// byte-for-byte (2-space indent, sorted document keys, `{}` for empty map).
+pub fn DocState.to_pretty_json(s: DocState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("device", s.device)
+    w.key("documents")
+    w.begin_object()
+    for k in sorted_base_keys(s.documents) {
+        if s.documents.get_view(k) is .Some(b) {
+            w.key(k)
+            w.begin_object()
+            w.field_u64("version", b.version)
+            w.field_str("hash", b.hash)
+            w.end_object()
+        }
+    }
+    w.end_object()
+    w.end_object()
+    let compact = w.finish()
+    std.json.format_pretty(compact) ?? compact
+}
+
+/// Parses `sync.json` with `#[serde(default)]` semantics.
+pub fn DocState.from_json_bytes(bytes: [u8]) -> DocState fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "DocState") }
+    let device = ""
+    let documents: Map<str, Base> = Map.new()
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("device") {
+            device = f.value.as_str()?
+        } else if f.key_eq("documents") {
+            let dcur = f.value
+            if !(dcur.kind()? is .Object) { fail json_bad(dcur.offset(), "documents") }
+            while dcur.next_field()? is .Some(df) {
+                let id = df.key_str()?
+                let bcur = df.value
+                if !(bcur.kind()? is .Object) { fail json_bad(bcur.offset(), "Base") }
+                let version: Option<u64> = .None
+                let hash: Option<str> = .None
+                while bcur.next_field()? is .Some(bf) {
+                    if bf.key_eq("version") {
+                        version = .Some(bf.value.as_u64()?)
+                    } else if bf.key_eq("hash") {
+                        hash = .Some(bf.value.as_str()?)
+                    }
+                }
+                let .Some(v) = version else { fail json_bad(0, "version") }
+                let .Some(h) = hash else { fail json_bad(0, "hash") }
+                documents.insert(id, Base { version: v, hash: h })
+            }
+        }
+    }
+    DocState { device, documents }
+}
+
+priv fn parse_listed_docs(bytes: [u8]) -> Vec<ListedDoc> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Array) { fail json_bad(cur.offset(), "ListedDoc[]") }
+    let out: Vec<ListedDoc> = []
+    while cur.next_elem()? is .Some(elem) {
+        let ecur = elem
+        if !(ecur.kind()? is .Object) { fail json_bad(ecur.offset(), "ListedDoc") }
+        let id: Option<str> = .None
+        let version: Option<u64> = .None
+        let deleted = false
+        while ecur.next_field()? is .Some(f) {
+            if f.key_eq("id") {
+                id = .Some(f.value.as_str()?)
+            } else if f.key_eq("version") {
+                version = .Some(f.value.as_u64()?)
+            } else if f.key_eq("deleted") {
+                deleted = f.value.as_bool()?
+            }
+        }
+        let .Some(id_s) = id else { fail json_bad(0, "id") }
+        let .Some(v) = version else { fail json_bad(0, "version") }
+        out.push(ListedDoc { id: id_s, version: v, deleted })
+    }
+    out
+}
+
+priv fn parse_stored_doc(bytes: [u8]) -> StoredDoc fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "StoredDoc") }
+    let text: Option<str> = .None
+    let version: Option<u64> = .None
+    let saved_at: Option<u64> = .None
+    let device = ""
+    let deleted = false
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("text") {
+            text = .Some(f.value.as_str()?)
+        } else if f.key_eq("version") {
+            version = .Some(f.value.as_u64()?)
+        } else if f.key_eq("saved_at") {
+            saved_at = .Some(f.value.as_u64()?)
+        } else if f.key_eq("device") {
+            device = f.value.as_str()?
+        } else if f.key_eq("deleted") {
+            deleted = f.value.as_bool()?
+        }
+    }
+    let .Some(t) = text else { fail json_bad(0, "text") }
+    let .Some(v) = version else { fail json_bad(0, "version") }
+    let .Some(sa) = saved_at else { fail json_bad(0, "saved_at") }
+    StoredDoc { text: t, version: v, saved_at: sa, device, deleted }
+}
+
+/// Brings this device and the server into step for every document either has. `fresh` makes a
+/// new document id, for a conflict's second copy, from the ids already taken.
+pub fn documents_sync(
+    api: Api,
+    state: DocState,
+    locals: [LocalDoc],
+    fresh: (Set<str>) -> str,
+) -> DocOutcome needs { Transport, Sha256, std.sys.Clock } fails { Error } {
+    let listed_bytes = api.send(Method.Get, "/v1/documents", Body.None)?
+    let listed = try {
+        parse_listed_docs(listed_bytes.view_of())?
+    } catch {
+        std.json.Bad { at, expected, found } => fail bad_answer(std.json.Bad { at, expected, found })
+    }
+
+    let remote: Map<str, ListedDoc> = Map.new()
+    let taken: Set<str> = Set.new()
+    for d in move listed {
+        let _ = taken.insert(d.id.clone())
+        remote.insert(d.id.clone(), move d)
+    }
+    let local: Map<str, LocalDoc> = Map.new()
+    for l in locals {
+        let _ = taken.insert(l.id.clone())
+        local.insert(l.id.clone(), l.clone())
+    }
+    for k in state.documents.keys_view() {
+        let _ = taken.insert(k.clone())
+    }
+
+    // Iterate in lexicographical order, matching Rust's `BTreeSet<String>`.
+    let ids: Vec<str> = []
+    for k in taken.items_view() {
+        ids.push(k.clone())
+    }
+    ids.sort()
+
+    let out = DocOutcome {}
+
+    for id in ids {
+        let here = local.lookup(id)
+        let base = state.documents.lookup(id)
+        let there = remote.lookup(id)
+        let here_hash: Option<str> = .None
+
+        let changed_here = match (here.clone(), base.clone()) {
+            (.Some(l), .Some(b)) => {
+                let h = doc_hash(l.text)
+                let diff = h != b.hash
+                here_hash = .Some(h)
+                diff
+            }
+            (.Some(_), .None) | (.None, .Some(_)) => true
+            (.None, .None) => false
+        }
+        let version: u64 = match there {
+            .Some(r) => r.version
+            .None => 0
+        }
+        let base_version: u64 = match base {
+            .Some(b) => b.version
+            .None => 0
+        }
+        let changed_there = version != base_version
+        let live_there = match there {
+            .Some(r) => !r.deleted
+            .None => false
+        }
+
+        if !changed_here && !changed_there {
+            continue
+        } else if changed_here && !changed_there {
+            match here {
+                .Some(l) => {
+                    if doc_put(api, state.device, id, l.text, l.saved_at, version, false)? is .Some(v) {
+                        let h = here_hash ?? doc_hash(l.text)
+                        out.agreed.push((id.clone(), .Some(Base { version: v, hash: h })))
+                    }
+                }
+                .None => {
+                    if live_there {
+                        if doc_put(api, state.device, id, "", now_millis(), version, true)? is .Some(_) {
+                            out.agreed.push((id.clone(), .None))
+                        }
+                    } else {
+                        out.agreed.push((id.clone(), .None))
+                    }
+                }
+            }
+        } else if !changed_here && changed_there {
+            match (here, live_there) {
+                (.Some(l), false) => {
+                    let expect = here_hash ?? doc_hash(l.text)
+                    out.changes.push(DocChange.Remove { id: id.clone(), expect })
+                }
+                (.None, false) => {}
+                (maybe_here, true) => {
+                    let r = doc_get(api, id)?
+                    let new_base = Base { version: r.version, hash: doc_hash(r.text) }
+                    let expect: Option<str> = match maybe_here {
+                        .Some(l) => .Some(here_hash ?? doc_hash(l.text))
+                        .None => .None
+                    }
+                    out.changes.push(DocChange.Write {
+                        id: id.clone(),
+                        text: r.text,
+                        saved_at: r.saved_at,
+                        expect,
+                        base: new_base,
+                    })
+                }
+            }
+        } else {
+            // changed_here && changed_there
+            let remote_doc: Option<StoredDoc> = if there is .Some(_) {
+                .Some(doc_get(api, id)?)
+            } else {
+                .None
+            }
+            match (here, remote_doc) {
+                // Deleted here, edited there: the edit stays.
+                (.None, .Some(r)) if !r.deleted => {
+                    let new_base = Base { version: r.version, hash: doc_hash(r.text) }
+                    out.changes.push(DocChange.Write {
+                        id: id.clone(),
+                        text: r.text,
+                        saved_at: r.saved_at,
+                        expect: .None,
+                        base: new_base,
+                    })
+                }
+                (.None, _) => {
+                    out.agreed.push((id.clone(), .None))
+                }
+                (.Some(l), r_opt) => {
+                    let local_hash = here_hash ?? doc_hash(l.text)
+                    let mut_version: u64 = 0
+                    let theirs: Option<(StoredDoc, str)> = .None
+                    let same_content = false
+                    match r_opt {
+                        .Some(r) if !r.deleted => {
+                            let rh = doc_hash(r.text)
+                            if rh != local_hash {
+                                mut_version = r.version
+                                theirs = .Some((r, rh))
+                            } else {
+                                out.agreed.push((id.clone(), .Some(Base { version: r.version, hash: local_hash.clone() })))
+                                same_content = true
+                            }
+                        }
+                        .Some(r) => {
+                            mut_version = r.version
+                        }
+                        .None => {
+                            mut_version = 0
+                        }
+                    }
+                    if same_content {
+                        continue
+                    }
+                    if theirs is .Some((r, rh)) {
+                        // The other device's copy first, so it is safe on the server before
+                        // this device's text takes the id.
+                        let .Some((copy, v)) = keep_copy(api, r, mut taken, fresh)? else {
+                            continue
+                        }
+                        out.changes.push(DocChange.Write {
+                            id: copy,
+                            text: r.text,
+                            saved_at: r.saved_at,
+                            expect: .None,
+                            base: Base { version: v, hash: rh },
+                        })
+                    }
+                    if doc_put(api, state.device, id, l.text, l.saved_at, mut_version, false)? is .Some(v) {
+                        out.agreed.push((id.clone(), .Some(Base { version: v, hash: local_hash })))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Puts `r` up under a new id, as the device that saved it. A few tries, in case another device
+/// takes the same id at the same moment.
+priv fn keep_copy(
+    api: Api,
+    r: StoredDoc,
+    mut taken: Set<str>,
+    fresh: (Set<str>) -> str,
+) -> Option<(str, u64)> needs { Transport } fails { Error } {
+    for _ in 0..3 {
+        let copy = fresh(taken)
+        let _ = taken.insert(copy.clone())
+        if doc_put(api, r.device, copy, r.text, r.saved_at, 0, false)? is .Some(v) {
+            return .Some((copy, v))
+        }
+    }
+    .None
+}
+
+/// The new version, or `.None` when the server has moved on since `base`: the next sync sorts it out.
+priv fn doc_put(
+    api: Api,
+    device: str,
+    id: str,
+    text: str,
+    saved_at: u64,
+    base: u64,
+    deleted: bool,
+) -> Option<u64> needs { Transport } fails { Error } {
+    // Alphabetical keys matching `serde_json::json!`.
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("base", base)
+    w.field_bool("deleted", deleted)
+    w.field_str("device", device)
+    w.field_u64("saved_at", saved_at)
+    w.field_str("text", text)
+    w.end_object()
+    let response = api.answer(Method.Put, "/v1/documents/$id", Body.Json { text: w.finish() })?
+    if response.status >= 200u16 && response.status <= 299u16 {
+        let version = try {
+            parse_put_version(response.body.view_of(), base + 1)?
+        } catch {
+            std.json.Bad { at, expected, found } => fail bad_answer(std.json.Bad { at, expected, found })
+        }
+        return .Some(version)
+    }
+    if response.status == 409u16 {
+        return .None
+    }
+    fail refused(response)
+}
+
+priv fn parse_put_version(bytes: [u8], fallback: u64) -> u64 fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    let k = cur.kind()?
+    if !(k is .Object) {
+        // Still validate full JSON value, matching `read::<serde_json::Value>`.
+        cur.skip_value()?
+        if !cur.at_end() { fail json_bad(cur.offset(), "eof") }
+        return fallback
+    }
+    let found: Option<u64> = .None
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("version") && f.value.kind()? is .Number {
+            found = try { .Some(f.value.as_u64()?) } catch { std.json.Bad { .. } => .None }
+        } else {
+            f.value.skip_value()?
+        }
+    }
+    found ?? fallback
+}
+
+priv fn doc_get(api: Api, id: str) -> StoredDoc needs { Transport } fails { Error } {
+    let bytes = api.send(Method.Get, "/v1/documents/$id", Body.None)?
+    try {
+        parse_stored_doc(bytes.view_of())?
+    } catch {
+        std.json.Bad { at, expected, found } => fail bad_answer(std.json.Bad { at, expected, found })
+    }
+}
+
+/// Error from a `Disk` write or remove (e.g., full disk or document open).
+@derive(Eq, Show)
+pub struct DiskError {
+    pub message: str
+}
+
+/// The documents on this device's disk, as `documents_apply` changes them.
+pub service Disk {
+    fn read(id: str) -> Option<str>;
+    fn write(id: str, text: str, saved_at: u64) fails { DiskError };
+    fn remove(id: str) fails { DiskError };
+    /// Whether the app lets sync change this document now. One under review, say, is left.
+    fn open_to_sync(id: str) -> bool;
+}
+
+/// Makes `outcome`'s changes on `Disk` and records the bases in `state`. Returns the ids written
+/// or removed, for the app to show.
+pub fn documents_apply(move outcome: DocOutcome, mut state: DocState) -> Vec<str> needs { Disk, Sha256 } {
+    for pair in move outcome.agreed {
+        match pair.1 {
+            .Some(base) => state.documents.insert(pair.0, base)
+            .None => {
+                let _ = state.documents.remove(pair.0)
+            }
+        }
+    }
+    let touched: Vec<str> = []
+    for change in move outcome.changes {
+        match change {
+            .Write { id, text, saved_at, expect, base } => {
+                if Disk.open_to_sync(id) {
+                    let current_hash: Option<str> = match Disk.read(id) {
+                        .Some(t) => .Some(doc_hash(t))
+                        .None => .None
+                    }
+                    if current_hash == expect {
+                        let wrote = try {
+                            Disk.write(id, text, saved_at)?
+                            true
+                        } catch {
+                            DiskError { .. } => false
+                        }
+                        if wrote {
+                            state.documents.insert(id.clone(), base)
+                            touched.push(id)
+                        }
+                    }
+                }
+            }
+            .Remove { id, expect } => {
+                if Disk.open_to_sync(id) {
+                    let current_hash: Option<str> = match Disk.read(id) {
+                        .Some(t) => .Some(doc_hash(t))
+                        .None => .None
+                    }
+                    if current_hash == .Some(expect) {
+                        let removed = try {
+                            Disk.remove(id)?
+                            true
+                        } catch {
+                            DiskError { .. } => false
+                        }
+                        if removed {
+                            let _ = state.documents.remove(id)
+                            touched.push(id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    touched
+}
