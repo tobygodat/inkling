@@ -1,0 +1,250 @@
+/// Port of `NotionSourceTests.swift`.
+namespace sources.tests
+
+const NOTION_TEST_DB: str = "842a0286-cef0-46a8-abba-eac4c8ca644e"
+const NOTION_TEST_DS1: str = "2f26ee68-df30-4251-aad4-8ddc420cba3d"
+const NOTION_TEST_DS2: str = "3a37ff79-ef41-5362-bbe5-9eed531dcb4e"
+
+test "notionAcceptsDatabaseLinksAndIDsAndResolvesDataSource" {
+    let inputs: Vec<str> = [
+        "842a0286-cef0-46a8-abba-eac4c8ca644e",
+        "842A0286CEF046A8ABBAEAC4C8CA644E",
+        "https://www.notion.so/842a0286cef046a8abbaeac4c8ca644e",
+        "https://www.notion.so/toby/Reading-List-842a0286cef046a8abbaeac4c8ca644e?v=11111111111111111111111111111111&pvs=4",
+        "https://myteam.notion.site/Reading-List-842a0286cef046a8abbaeac4c8ca644e?v=22222222222222222222222222222222",
+        "notion://www.notion.so/toby/Reading-842a0286-cef0-46a8-abba-eac4c8ca644e?v=33333333333333333333333333333333",
+    ]
+    let idx: u64 = 0u64
+    while idx < inputs.len() {
+        let input = inputs[idx]
+        idx += 1u64
+        provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+            FakeHttpControl.add_route(FakeRoute {
+                match_path: "/v1/databases/${NOTION_TEST_DB}",
+                reply: fake_ok("{\"object\":\"database\",\"id\":\"${NOTION_TEST_DB}\",\"title\":[{\"plain_text\":\"Reading List\"}],\"data_sources\":[{\"id\":\"${NOTION_TEST_DS1}\",\"name\":\"Articles\"}]}"),
+            })
+            FakeHttpControl.add_route(FakeRoute {
+                match_path: "/v1/data_sources/${NOTION_TEST_DS1}/query",
+                reply: fake_ok("{\"object\":\"list\",\"results\":[{\"object\":\"page\",\"id\":\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\",\"in_trash\":false,\"last_edited_time\":\"2026-06-10T12:00:00.000Z\",\"url\":\"https://www.notion.so/aaaaaaaa\",\"properties\":{\"Name\":{\"type\":\"title\",\"title\":[{\"plain_text\":\"Deep Work Essay\"}]},\"URL\":{\"type\":\"url\",\"url\":\"https://EXAMPLE.org/essay#top\"},\"Tags\":{\"type\":\"multi_select\",\"multi_select\":[{\"name\":\"Focus\"},{\"name\":\"focus\"},{\"name\":\"Writing\"}]},\"Author\":{\"type\":\"rich_text\",\"rich_text\":[{\"plain_text\":\"Jane Writer\"}]}}}],\"has_more\":false,\"next_cursor\":null}"),
+            })
+
+            let src = sources.NotionSource.new("secret_test_token")
+            let page = src.page(input, .None, .None)?
+            assert page.next == .None
+            assert page.entries.len() == 1u64
+            let entry = page.entries[0]
+            assert entry.id == "notion:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+            assert entry.title == "Deep Work Essay"
+            assert entry.url == .Some("https://example.org/essay")
+            assert entry.format == sources.SourceFormat.Article
+            assert entry.author == .Some("Jane Writer")
+            assert entry.collection == .Some("Articles")
+            assert entry.tags == ["Focus", "Writing"]
+            assert entry.html == .None
+            assert !entry.archived
+
+            let records = FakeHttpControl.requests()
+            assert records.len() == 2u64
+            let ri: u64 = 0u64
+            while ri < records.len() {
+                let .Some(parts) = sources.UrlParts.parse(records[ri].url) else { assert false; return }
+                assert parts.scheme == .Some("https")
+                assert parts.host == .Some("api.notion.com")
+                assert sources.header_value(records[ri].headers, "Authorization") == .Some("Bearer secret_test_token")
+                assert sources.header_value(records[ri].headers, "Notion-Version") == .Some(sources.NOTION_API_VERSION)
+                ri += 1u64
+            }
+            assert records[0].method == "GET"
+            assert records[1].method == "POST"
+        }
+    }
+    assert idx == 6u64
+}
+
+test "notionFallsBackToDirectDataSourceIDWhenDatabaseLookupFails" {
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/v1/databases/${NOTION_TEST_DS1}",
+            reply: fake_status(404u16, [], ""),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/v1/data_sources/${NOTION_TEST_DS1}",
+            reply: fake_ok("{\"object\":\"data_source\",\"id\":\"${NOTION_TEST_DS1}\",\"title\":[{\"plain_text\":\"Direct Source\"}]}"),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/v1/data_sources/${NOTION_TEST_DS1}/query",
+            reply: fake_ok("{\"object\":\"list\",\"results\":[{\"object\":\"page\",\"id\":\"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\",\"in_trash\":false,\"properties\":{\"Title\":{\"type\":\"title\",\"title\":[{\"plain_text\":\"Direct Article\"}]},\"Source\":{\"type\":\"url\",\"url\":\"https://example.com/direct\"}}}],\"has_more\":false,\"next_cursor\":null}"),
+        })
+
+        let src = sources.NotionSource.new("secret_token")
+        let page = src.page(NOTION_TEST_DS1, .None, .None)?
+        assert page.entries.len() == 1u64
+        assert page.entries[0].collection == .Some("Direct Source")
+        assert page.entries[0].url == .Some("https://example.com/direct")
+    }
+}
+
+test "notionPaginatesAcrossMultiplePagesAndMultipleDataSourcesWithoutRedundantDatabaseLookups" {
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/v1/databases/${NOTION_TEST_DB}",
+            reply: fake_ok("{\"object\":\"database\",\"id\":\"${NOTION_TEST_DB}\",\"title\":[{\"plain_text\":\"Library\"}],\"data_sources\":[{\"id\":\"${NOTION_TEST_DS1}\",\"name\":\"Essays\"},{\"id\":\"${NOTION_TEST_DS2}\",\"name\":\"Papers\"}]}"),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/v1/data_sources/${NOTION_TEST_DS1}/query",
+            match_body_contains: "cursor-page-2",
+            reply: fake_ok("{\"object\":\"list\",\"results\":[{\"object\":\"page\",\"id\":\"00000000-0000-0000-0000-000000000002\",\"in_trash\":false,\"properties\":{\"Title\":{\"type\":\"title\",\"title\":[{\"plain_text\":\"Essay Two\"}]},\"URL\":{\"type\":\"url\",\"url\":\"https://example.com/essay-2\"}}}],\"has_more\":false,\"next_cursor\":null}"),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/v1/data_sources/${NOTION_TEST_DS1}/query",
+            reply: fake_ok("{\"object\":\"list\",\"results\":[{\"object\":\"page\",\"id\":\"00000000-0000-0000-0000-000000000001\",\"in_trash\":false,\"properties\":{\"Title\":{\"type\":\"title\",\"title\":[{\"plain_text\":\"Essay One\"}]},\"URL\":{\"type\":\"url\",\"url\":\"https://example.com/essay-1\"}}}],\"has_more\":true,\"next_cursor\":\"cursor-page-2\"}"),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/v1/data_sources/${NOTION_TEST_DS2}/query",
+            reply: fake_ok("{\"object\":\"list\",\"results\":[{\"object\":\"page\",\"id\":\"00000000-0000-0000-0000-000000000003\",\"in_trash\":false,\"properties\":{\"Title\":{\"type\":\"title\",\"title\":[{\"plain_text\":\"Paper One\"}]},\"URL\":{\"type\":\"url\",\"url\":\"https://arxiv.org/pdf/2501.00001.pdf\"}}}],\"has_more\":false,\"next_cursor\":null}"),
+        })
+
+        let src = sources.NotionSource.new("tok")
+        let page1 = src.page(NOTION_TEST_DB, .None, .None)?
+        assert page1.entries.len() == 1u64 && page1.entries[0].title == "Essay One"
+        assert page1.entries[0].collection == .Some("Essays")
+        let .Some(cursor1) = page1.next else { assert false; return }
+
+        let page2 = src.page(NOTION_TEST_DB, .None, .Some(cursor1))?
+        assert page2.entries.len() == 1u64 && page2.entries[0].title == "Essay Two"
+        assert page2.entries[0].collection == .Some("Essays")
+        let .Some(cursor2) = page2.next else { assert false; return }
+
+        let page3 = src.page(NOTION_TEST_DB, .None, .Some(cursor2))?
+        assert page3.entries.len() == 1u64 && page3.entries[0].title == "Paper One"
+        assert page3.entries[0].collection == .Some("Papers")
+        assert page3.entries[0].format == sources.SourceFormat.Pdf
+        assert page3.next == .None
+
+        let records = FakeHttpControl.requests()
+        assert records.len() == 4u64
+        let db_calls: u64 = 0u64
+        let i: u64 = 0u64
+        while i < records.len() {
+            if records[i].url.contains("/v1/databases/") { db_calls += 1u64 }
+            i += 1u64
+        }
+        assert db_calls == 1u64
+    }
+}
+
+test "notionFavorsSourceAndTitleLinksOverPersonalFieldsAndHidesPrivatePagesWithoutWebAddress" {
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/v1/databases/${NOTION_TEST_DB}",
+            reply: fake_ok("{\"object\":\"database\",\"id\":\"${NOTION_TEST_DB}\",\"data_sources\":[{\"id\":\"${NOTION_TEST_DS1}\",\"name\":\"Reading\"}]}"),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/v1/data_sources/${NOTION_TEST_DS1}/query",
+            reply: fake_ok("{\"object\":\"list\",\"results\":[{\"object\":\"page\",\"id\":\"11111111-1111-1111-1111-111111111111\",\"in_trash\":false,\"properties\":{\"Title\":{\"type\":\"title\",\"title\":[{\"plain_text\":\"Source Beats Personal\",\"href\":\"https://hn.example/discussion\"}]},\"Personal Website\":{\"type\":\"url\",\"url\":\"https://me.example/private\"},\"Author Twitter\":{\"type\":\"url\",\"url\":\"https://twitter.com/someone\"},\"Source URL\":{\"type\":\"url\",\"url\":\"https://real-article.example/post\"}}},{\"object\":\"page\",\"id\":\"22222222-2222-2222-2222-222222222222\",\"in_trash\":false,\"properties\":{\"Title\":{\"type\":\"title\",\"title\":[{\"plain_text\":\"Linked Title Article\",\"href\":\"https://linked-title.example/read\"}]},\"Author URL\":{\"type\":\"url\",\"url\":\"https://author.example/bio\"},\"Other\":{\"type\":\"url\",\"url\":\"https://other.example/misc\"}}},{\"object\":\"page\",\"id\":\"33333333-3333-3333-3333-333333333333\",\"in_trash\":false,\"properties\":{\"Title\":{\"type\":\"title\",\"title\":[{\"plain_text\":\"Rich Text Link\"}]},\"Link\":{\"type\":\"rich_text\",\"rich_text\":[{\"plain_text\":\"Read here\",\"href\":\"https://richtext.example/article\"}]},\"Notes\":{\"type\":\"rich_text\",\"rich_text\":[{\"plain_text\":\"Private note with https://secret.example/not-article\"}]}}},{\"object\":\"page\",\"id\":\"44444444-4444-4444-4444-444444444444\",\"in_trash\":false,\"properties\":{\"Title\":{\"type\":\"title\",\"title\":[{\"plain_text\":\"Private Journal Entry about https://private.example/title\"}]},\"Notes\":{\"type\":\"rich_text\",\"rich_text\":[{\"plain_text\":\"Personal thoughts https://private.example/diary\"}]},\"Article Summary\":{\"type\":\"rich_text\",\"rich_text\":[{\"plain_text\":\"Private summary https://private.example/summary\"}]},\"Author Twitter\":{\"type\":\"url\",\"url\":\"https://twitter.com/me\"}}},{\"object\":\"page\",\"id\":\"45555555-5555-5555-5555-555555555555\",\"in_trash\":false,\"properties\":{\"Title\":{\"type\":\"title\",\"title\":[{\"plain_text\":\"https://bare-title-url.example/read\"}]}}},{\"object\":\"page\",\"id\":\"55555555-5555-5555-5555-555555555555\",\"in_trash\":false,\"properties\":{\"Title\":{\"type\":\"title\",\"title\":[{\"plain_text\":\"Bad And Internal URLs\"}]},\"URL\":{\"type\":\"url\",\"url\":\"javascript:alert(1)\"},\"Source\":{\"type\":\"url\",\"url\":\"https://www.notion.so/internal-private-page\"},\"Link\":{\"type\":\"rich_text\",\"rich_text\":[{\"plain_text\":\"file:///etc/passwd\"}]}}},{\"object\":\"page\",\"id\":\"66666666-6666-6666-6666-666666666666\",\"in_trash\":true,\"properties\":{\"Title\":{\"type\":\"title\",\"title\":[{\"plain_text\":\"Deleted Page\"}]},\"URL\":{\"type\":\"url\",\"url\":\"https://example.com/deleted\"}}}],\"has_more\":false,\"next_cursor\":null}"),
+        })
+
+        let src = sources.NotionSource.new("tok")
+        let page = src.page(NOTION_TEST_DB, .None, .None)?
+        assert page.entries.len() == 4u64
+        assert page.entries[0].title == "Source Beats Personal"
+        assert page.entries[0].url == .Some("https://real-article.example/post")
+        assert page.entries[1].title == "Linked Title Article"
+        assert page.entries[1].url == .Some("https://linked-title.example/read")
+        assert page.entries[2].title == "Rich Text Link"
+        assert page.entries[2].url == .Some("https://richtext.example/article")
+        assert page.entries[3].url == .Some("https://bare-title-url.example/read")
+        let i: u64 = 0u64
+        while i < page.entries.len() {
+            assert page.entries[i].html == .None
+            i += 1u64
+        }
+    }
+}
+
+test "notionSupportsKindFallbackReadStatusAndDateFiltering" {
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        let .Some(since) = sources.parse_iso8601("2026-06-10T00:00:00Z") else { assert false; return }
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/v1/databases/${NOTION_TEST_DB}",
+            reply: fake_ok("{\"object\":\"database\",\"id\":\"${NOTION_TEST_DB}\",\"data_sources\":[{\"id\":\"${NOTION_TEST_DS1}\",\"name\":\"Reading\"}]}"),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/v1/data_sources/${NOTION_TEST_DS1}/query",
+            reply: fake_ok("{\"object\":\"list\",\"results\":[{\"object\":\"page\",\"id\":\"10000000-0000-0000-0000-000000000001\",\"in_trash\":false,\"last_edited_time\":\"2026-06-09T23:59:59Z\",\"properties\":{\"Title\":{\"type\":\"title\",\"title\":[{\"plain_text\":\"Too Old\"}]},\"URL\":{\"type\":\"url\",\"url\":\"https://example.com/old\"}}},{\"object\":\"page\",\"id\":\"10000000-0000-0000-0000-000000000002\",\"in_trash\":false,\"last_edited_time\":\"2026-06-10T00:00:00.000Z\",\"properties\":{\"Title\":{\"type\":\"title\",\"title\":[{\"plain_text\":\"Book Download\"}]},\"URL\":{\"type\":\"url\",\"url\":\"https://example.com/book.EPUB\"},\"Status\":{\"type\":\"status\",\"status\":{\"name\":\"Read\"}}}},{\"object\":\"page\",\"id\":\"10000000-0000-0000-0000-000000000003\",\"in_trash\":false,\"last_edited_time\":\"2026-06-11T08:30:00Z\",\"properties\":{\"Title\":{\"type\":\"title\",\"title\":[{\"plain_text\":\"Unknown Kind Fallback\"}]},\"URL\":{\"type\":\"url\",\"url\":\"https://example.com/weird\"},\"Type\":{\"type\":\"select\",\"select\":{\"name\":\"Podcast Episode\"}},\"Read\":{\"type\":\"checkbox\",\"checkbox\":false}}},{\"object\":\"page\",\"id\":\"10000000-0000-0000-0000-000000000004\",\"in_trash\":false,\"last_edited_time\":\"2026-06-12T08:30:00.123Z\",\"properties\":{\"Title\":{\"type\":\"title\",\"title\":[{\"plain_text\":\"Explicit PDF\"}]},\"URL\":{\"type\":\"url\",\"url\":\"https://example.com/download?id=9\"},\"Format\":{\"type\":\"select\",\"select\":{\"name\":\"PDF\"}}}}],\"has_more\":false,\"next_cursor\":null}"),
+        })
+
+        let src = sources.NotionSource.new("tok")
+        let page = src.page(NOTION_TEST_DB, .Some(since), .None)?
+        assert page.entries.len() == 3u64
+        assert page.entries[0].title == "Book Download"
+        assert page.entries[0].format == sources.SourceFormat.Epub
+        assert page.entries[0].archived
+        assert page.entries[1].title == "Unknown Kind Fallback"
+        assert page.entries[1].format == sources.SourceFormat.Article
+        assert !page.entries[1].archived
+        assert page.entries[2].title == "Explicit PDF"
+        assert page.entries[2].format == sources.SourceFormat.Pdf
+
+        let records = FakeHttpControl.requests()
+        let last_body = records[records.len() - 1u64].body
+        let json = sources.json_decode_value(last_body)?
+        let .Some(filter) = json.get_view("filter") else { assert false; return }
+        assert sources.json_field_str(filter, "timestamp") == .Some("last_edited_time")
+        let .Some(cond) = filter.get_view("last_edited_time") else { assert false; return }
+        assert sources.json_field_str(cond, "on_or_after") == .Some("2026-06-10T00:00:00.000Z")
+    }
+}
+
+test "notionRejectsInvalidDatabaseInputsWithoutCallingTransport" {
+    let bad_inputs: Vec<str> = [
+        "",
+        "   ",
+        "not-a-database-id",
+        "https://evil.example/842a0286cef046a8abbaeac4c8ca644e",
+        "https://notion.so.evil.example/842a0286cef046a8abbaeac4c8ca644e",
+        "https://www.notion.so/workspace/only-view?v=842a0286cef046a8abbaeac4c8ca644e",
+        "https://user:pass@www.notion.so/842a0286cef046a8abbaeac4c8ca644e",
+    ]
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        let src = sources.NotionSource.new("tok")
+        let i: u64 = 0u64
+        while i < bad_inputs.len() {
+            let threw = try {
+                let _ = src.page(bad_inputs[i], .None, .None)?
+                false
+            } catch {
+                sources.NotionError.InvalidDatabase { .. } => true,
+                _ => ?,
+            }
+            assert threw
+            i += 1u64
+        }
+        assert FakeHttpControl.requests().is_empty()
+    }
+}
+
+test "notionRejectsEmptyTokenAndCorruptedCursorWithoutLeakingCredentials" {
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        let empty = sources.NotionSource.new("   ")
+        let empty_err = try {
+            let _ = empty.page(NOTION_TEST_DB, .None, .None)?
+            false
+        } catch {
+            sources.NotionError.EmptyToken => true,
+            _ => ?,
+        }
+        assert empty_err
+
+        let valid = sources.NotionSource.new("tok")
+        let bad_cur = try {
+            let _ = valid.page(NOTION_TEST_DB, .None, .Some("v1:not-valid-base64!!!"))?
+            false
+        } catch {
+            sources.NotionError.InvalidCursor { .. } => true,
+            _ => ?,
+        }
+        assert bad_cur
+        assert FakeHttpControl.requests().is_empty()
+    }
+}

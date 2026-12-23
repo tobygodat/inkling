@@ -1,0 +1,37 @@
+/// Fetches an article's pictures over HTTPS via `host.Http`, ported from `PictureFetcher.swift`.
+namespace sources
+
+pub const PICTURE_FETCHER_USER_AGENT: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+
+/// Fetches one article picture by URL via `host.Http` with a timeout (default 15s).
+/// Returns `.None` if the URL is not a valid `SharedArticle`, if the request fails,
+/// or if the response status is outside `200..<300`.
+pub fn fetch_picture(url: str, timeout_ms: u64) -> Option<Vec<u8>> needs { host.Http } {
+    let .Some(article) = SharedArticle.parse(url) else { return .None }
+    let req = host.Request {
+        method: "GET",
+        url: article.url,
+        headers: [host.Header { name: "User-Agent", value: PICTURE_FETCHER_USER_AGENT }],
+        body: [],
+        timeout_ms,
+        follow_redirects: true,
+    }
+    let resp_opt: Option<host.Response> = try {
+        .Some(host.Http.send(req)?)
+    } catch {
+        host.HttpError.Offline | host.HttpError.TimedOut | host.HttpError.Cancelled | host.HttpError.Failed { .. } => .None,
+    }
+    let .Some(resp) = resp_opt else { return .None }
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        .Some(resp.body)
+    } else {
+        .None
+    }
+}
+
+/// Default `PictureFetch` layer backed by `host.Http` (15 second timeout).
+pub layer HttpPictureFetch: PictureFetch needs { host.Http } {
+    fn fetch(url: str) -> Option<Vec<u8>> {
+        fetch_picture(url, 15_000u64)
+    }
+}

@@ -1,0 +1,597 @@
+/// Authenticated, read-only upstream client for Readwise Reader v3 (`/api/v3/list/`) and
+/// Readwise highlights export v2 (`/api/v2/export/`), ported from `ReadwiseSource.swift`.
+namespace sources
+
+@derive(Eq, Show)
+pub enum ReadwiseError {
+    InvalidToken
+    InvalidDocumentId
+    InvalidResponse { detail: str }
+    MissingFileUrl { id: str }
+    UnsafeFileUrl { id: str }
+    Transport { failure: SourceFailure }
+}
+
+pub fn ReadwiseError.description(e: ReadwiseError) -> str {
+    match e {
+        .InvalidToken => "Readwise access token is missing or invalid.",
+        .InvalidDocumentId => "Readwise document ID is missing or invalid.",
+        .InvalidResponse { detail } => detail.clone(),
+        .MissingFileUrl { id } => "Readwise did not provide a downloadable file URL for document ${id}.",
+        .UnsafeFileUrl { id } => "Readwise returned an unsafe file URL for document ${id}.",
+        .Transport { failure } => failure.message.clone(),
+    }
+}
+
+const READWISE_API_HOST: str = "readwise.io"
+const READWISE_READER_LIST_PATH: str = "/api/v3/list/"
+const READWISE_HIGHLIGHTS_EXPORT_PATH: str = "/api/v2/export/"
+
+pub struct ReadwiseSource {
+    priv token: str
+}
+
+impl std.Show for ReadwiseSource {
+    fn show(_s: ReadwiseSource, mut out: str) {
+        out.push("ReadwiseSource(redacted)")
+    }
+}
+
+pub fn ReadwiseSource.new(token: str) -> ReadwiseSource {
+    ReadwiseSource { token: trim_ws(token) }
+}
+
+pub fn ReadwiseSource.description(_s: ReadwiseSource) -> str {
+    "ReadwiseSource(redacted)"
+}
+
+/// Fetches one page of saved documents from Readwise Reader v3 (`GET /api/v3/list/`).
+pub fn ReadwiseSource.reader(
+    src: ReadwiseSource,
+    since: Option<Date>,
+    cursor: Option<str>,
+    document_id: Option<str>,
+) -> SourcePage needs { host.Http, std.sys.Clock, Cancellation, std.sys.Random } fails { ReadwiseError } {
+    let norm_cursor = trimmed_non_empty(cursor)
+    let query: Vec<(str, str)> = [("withHtmlContent", "true")]
+    if document_id is .Some(doc_id) {
+        if doc_id.is_empty() || !is_printable_token_ascii(doc_id) {
+            fail ReadwiseError.InvalidDocumentId
+        }
+        query.push(("id", doc_id.clone()))
+    }
+    if since is .Some(d) {
+        query.push(("updatedAfter", format_readwise_iso8601(d)))
+    }
+    if norm_cursor is .Some(c) {
+        query.push(("pageCursor", c.clone()))
+    }
+
+    let req = src.make_request(READWISE_READER_LIST_PATH, query)?
+    let data = send_readwise(req)?
+    let root = decode_readwise_page(data, "Reader list")?
+    let next = validated_readwise_next_cursor(root, norm_cursor)?
+
+    let .Some(results_v) = root.get_view("results") else {
+        fail ReadwiseError.InvalidResponse { detail: "Readwise Reader list response could not be decoded." }
+    }
+    let entries: Vec<SourceEntry> = []
+    match results_v {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                if map_reader_document(items[i])? is .Some(entry) {
+                    entries.push(entry)
+                }
+                i += 1u64
+            }
+        },
+        _ => fail ReadwiseError.InvalidResponse { detail: "Readwise Reader list response could not be decoded." },
+    }
+    SourcePage { entries, next }
+}
+
+/// Resolves a fresh temporary pre-signed HTTPS source file URL for a single Reader document.
+pub fn ReadwiseSource.file_url(
+    src: ReadwiseSource,
+    id: str,
+) -> str needs { host.Http, std.sys.Clock, Cancellation } fails { ReadwiseError } {
+    let trimmed_id = trim_ws(id)
+    if trimmed_id.is_empty() || !is_printable_token_ascii(trimmed_id) {
+        fail ReadwiseError.InvalidDocumentId
+    }
+
+    let req = src.make_request(READWISE_READER_LIST_PATH, [
+        ("id", trimmed_id.clone()),
+        ("withRawSourceUrl", "true"),
+    ])?
+    let data = send_readwise(req)?
+    let root = decode_readwise_page(data, "Reader document")?
+
+    let .Some(results_v) = root.get_view("results") else {
+        fail ReadwiseError.InvalidResponse { detail: "Readwise Reader document response could not be decoded." }
+    }
+    match results_v {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                let row = items[i]
+                i += 1u64
+                if trimmed_non_empty(json_field_str(row, "id")) == .Some(trimmed_id.clone()) {
+                    let .Some(raw) = trimmed_non_empty(json_field_str(row, "raw_source_url")) else {
+                        fail ReadwiseError.MissingFileUrl { id: trimmed_id }
+                    }
+                    let .Some(u) = readwise_safe_https_url(.Some(raw)) else {
+                        fail ReadwiseError.UnsafeFileUrl { id: trimmed_id }
+                    }
+                    return u
+                }
+            }
+        },
+        _ => fail ReadwiseError.InvalidResponse { detail: "Readwise Reader document response could not be decoded." },
+    }
+    fail ReadwiseError.MissingFileUrl { id: trimmed_id }
+}
+
+/// Fetches one page of book-grouped highlights from Readwise v2 (`GET /api/v2/export/`).
+pub fn ReadwiseSource.highlights(
+    src: ReadwiseSource,
+    since: Option<Date>,
+    cursor: Option<str>,
+) -> SourcePage needs { host.Http, std.sys.Clock, Cancellation, std.sys.Random } fails { ReadwiseError } {
+    let norm_cursor = trimmed_non_empty(cursor)
+    let query: Vec<(str, str)> = []
+    if since is .Some(d) {
+        query.push(("updatedAfter", format_readwise_iso8601(d)))
+    }
+    if norm_cursor is .Some(c) {
+        query.push(("pageCursor", c.clone()))
+    }
+
+    let req = src.make_request(READWISE_HIGHLIGHTS_EXPORT_PATH, query)?
+    let data = send_readwise(req)?
+    let root = decode_readwise_page(data, "highlights export")?
+    let next = validated_readwise_next_cursor(root, norm_cursor)?
+
+    let .Some(results_v) = root.get_view("results") else {
+        fail ReadwiseError.InvalidResponse { detail: "Readwise highlights export response could not be decoded." }
+    }
+    let entries: Vec<SourceEntry> = []
+    match results_v {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                if map_export_book(items[i])? is .Some(entry) {
+                    entries.push(entry)
+                }
+                i += 1u64
+            }
+        },
+        _ => fail ReadwiseError.InvalidResponse { detail: "Readwise highlights export response could not be decoded." },
+    }
+    SourcePage { entries, next }
+}
+
+// MARK: - Requests & Validation
+
+fn ReadwiseSource.make_request(
+    src: ReadwiseSource,
+    path: str,
+    query: Vec<(str, str)>,
+) -> host.Request fails { ReadwiseError } {
+    if src.token.is_empty() || !is_printable_token_ascii(src.token) {
+        fail ReadwiseError.InvalidToken
+    }
+    let url_buf = std.bytes.Bytes.new()
+    url_buf.push_str("https://")
+    url_buf.push_str(READWISE_API_HOST)
+    url_buf.push_str(path)
+    if !query.is_empty() {
+        url_buf.push_byte('?')
+        let i: u64 = 0u64
+        while i < query.len() {
+            if i > 0u64 { url_buf.push_byte('&') }
+            url_buf.push_str(percent_encode_query_value(query[i].0))
+            url_buf.push_byte('=')
+            url_buf.push_str(percent_encode_query_value(query[i].1))
+            i += 1u64
+        }
+    }
+    let url = std.bytes.Bytes.into_str(move url_buf) ?? ""
+    host.Request {
+        method: "GET",
+        url,
+        headers: [
+            host.Header { name: "Authorization", value: "Token ${src.token}" },
+            host.Header { name: "Accept", value: "application/json" },
+        ],
+        follow_redirects: false,
+    }
+}
+
+fn send_readwise(req: host.Request) -> Vec<u8> needs { host.Http, std.sys.Clock, Cancellation } fails { ReadwiseError } {
+    try {
+        source_network_send(req)?
+    } catch {
+        SourceFailure { message } => fail ReadwiseError.Transport { failure: SourceFailure { message } },
+    }
+}
+
+fn decode_readwise_page(data: [u8], context: str) -> std.json.Value fails { ReadwiseError } {
+    let root = try {
+        json_decode_value(data)?
+    } catch {
+        std.json.Bad { .. } => fail ReadwiseError.InvalidResponse {
+            detail: "Readwise ${context} response could not be decoded.",
+        },
+    }
+    match root {
+        .Object { .. } => root,
+        _ => fail ReadwiseError.InvalidResponse {
+            detail: "Readwise ${context} response could not be decoded.",
+        },
+    }
+}
+
+fn validated_readwise_next_cursor(root: std.json.Value, current: Option<str>) -> Option<str> fails { ReadwiseError } {
+    let raw: Option<str> = match root.get_view("nextPageCursor") {
+        .Some(v) => if json_is_null(v) {
+            .None
+        } else {
+            match json_flexible_string(v) {
+                .Some(s) => .Some(s),
+                .None => fail ReadwiseError.InvalidResponse { detail: "Invalid nextPageCursor." },
+            }
+        },
+        .None => .None,
+    }
+    let .Some(next) = trimmed_non_empty(raw) else { return .None }
+    if current == .Some(next.clone()) {
+        fail ReadwiseError.InvalidResponse { detail: "Readwise pagination cursor repeated without advancing." }
+    }
+    .Some(next)
+}
+
+fn is_printable_token_ascii(value: str) -> bool {
+    let b: [u8] = value
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] <= 0x20u8 || b[i] >= 0x7fu8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn readwise_safe_web_url(raw: Option<str>) -> Option<str> {
+    readwise_safe_url(raw, false)
+}
+
+fn readwise_safe_https_url(raw: Option<str>) -> Option<str> {
+    readwise_safe_url(raw, true)
+}
+
+fn readwise_safe_url(raw: Option<str>, https_only: bool) -> Option<str> {
+    let .Some(link) = trimmed_non_empty(raw) else { return .None }
+    if contains_unicode_whitespace(link) { return .None }
+    let n = link.len()
+    let ci: u64 = 0u64
+    while ci < n {
+        let dec = std.text.decode_char(link, ci)
+        if dec.c < 0x20u32 || dec.c == 0x7fu32 { return .None }
+        ci += dec.len
+    }
+    let .Some(parts) = UrlParts.parse(link) else { return .None }
+    let .Some(raw_scheme) = parts.scheme else { return .None }
+    let scheme = std.text.lower(raw_scheme)
+    if https_only {
+        if scheme != "https" { return .None }
+    } else {
+        if scheme != "http" && scheme != "https" { return .None }
+    }
+    let .Some(raw_host) = parts.host else { return .None }
+    if raw_host.is_empty() || parts.user is .Some(_) || parts.password is .Some(_) { return .None }
+    parts.scheme = .Some(scheme)
+    parts.host = .Some(std.text.lower(raw_host))
+    .Some(parts.to_string())
+}
+
+fn format_readwise_iso8601(d: Date) -> str {
+    // Floor to whole seconds so incremental syncs never skip records updated within the same second.
+    format_iso8601_utc(Date { secs: d.secs, nanos: 0u32 }, false)
+}
+
+// MARK: - FlexibleTags
+
+fn parse_readwise_flexible_tags(v_opt: Option<view std.json.Value>) -> Vec<str> needs { std.sys.Random } fails { ReadwiseError } {
+    let .Some(v) = v_opt else { return [] }
+    let seen = try {
+        make_str_set()?
+    } catch {
+        std.sys.IoError { .. } => fail ReadwiseError.InvalidResponse { detail: "Entropy error." },
+    }
+    match v {
+        .Object { keys, values } => {
+            let resolved: Vec<str> = []
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let raw_name: Option<str> = match values[i] {
+                    .Object { .. } => trimmed_non_empty(json_field_str(values[i], "name")),
+                    _ => .None,
+                }
+                let fallback = trim_ws(keys[i])
+                let chosen = match raw_name {
+                    .Some(rn) => rn,
+                    .None => fallback,
+                }
+                if !chosen.is_empty() && !seen.contains_str(chosen) {
+                    seen.insert(chosen.clone(), true)
+                    resolved.push(chosen)
+                }
+                i += 1u64
+            }
+            resolved.sort()
+            resolved
+        },
+        .List { items } => {
+            let resolved: Vec<str> = []
+            let i: u64 = 0u64
+            while i < items.len() {
+                let raw: Option<str> = match items[i] {
+                    .Str { value } => .Some(value.clone()),
+                    .Object { .. } => json_field_str(items[i], "name"),
+                    _ => .None,
+                }
+                if trimmed_non_empty(raw) is .Some(trimmed) {
+                    if !seen.contains_str(trimmed) {
+                        seen.insert(trimmed.clone(), true)
+                        resolved.push(trimmed)
+                    }
+                }
+                i += 1u64
+            }
+            resolved
+        },
+        _ => [],
+    }
+}
+
+// MARK: - Reader v3 Mapping
+
+fn map_reader_document(doc: std.json.Value) -> Option<SourceEntry> needs { std.sys.Random } fails { ReadwiseError } {
+    match doc {
+        .Object { .. } => (),
+        _ => return .None,
+    }
+    let .Some(id) = trimmed_non_empty(json_field_str(doc, "id")) else { return .None }
+    if json_field_bool(doc, "is_deleted") == .Some(true) { return .None }
+
+    let category: Option<str> = match trimmed_non_empty(json_field_str(doc, "category")) {
+        .Some(c) => .Some(std.text.lower(c)),
+        .None => .None,
+    }
+    if category == .Some("highlight") || category == .Some("note") { return .None }
+    if trimmed_non_empty(json_field_str(doc, "parent_id")) is .Some(_) { return .None }
+
+    let format: SourceFormat = if category == .Some("pdf") {
+        SourceFormat.Pdf
+    } else if category == .Some("epub") {
+        SourceFormat.Epub
+    } else {
+        SourceFormat.Article
+    }
+
+    let title = trimmed_non_empty(json_field_str(doc, "title")) ?? "Untitled"
+    let url: Option<str> = match readwise_safe_web_url(json_field_str(doc, "source_url")) {
+        .Some(u) => .Some(u),
+        .None => readwise_safe_web_url(json_field_str(doc, "url")),
+    }
+    let author = trimmed_non_empty(json_field_str(doc, "author"))
+    let html: Option<str> = match json_field_str(doc, "html_content") {
+        .Some(h) if !trim_ws(h).is_empty() => .Some(h),
+        _ => .None,
+    }
+    if url is .None && html is .Some(_) && id.len() <= 256u64 && is_valid_reader_id(id) {
+        url = .Some("https://read.readwise.io/read/${id}")
+    }
+    let file_url: Option<str> = if format == SourceFormat.Pdf || format == SourceFormat.Epub {
+        readwise_safe_https_url(json_field_str(doc, "raw_source_url"))
+    } else {
+        .None
+    }
+    let location: Option<str> = match trimmed_non_empty(json_field_str(doc, "location")) {
+        .Some(l) => .Some(std.text.lower(l)),
+        .None => .None,
+    }
+    let archived = location == .Some("archive")
+    let progress: Option<f64> = match json_field_f64(doc, "reading_progress") {
+        .Some(p) if is_finite_f64(p) => {
+            let clamped = if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
+            .Some(clamped)
+        },
+        _ => .None,
+    }
+    let tags = parse_readwise_flexible_tags(doc.get_view("tags"))?
+    let channel: Option<SourceChannel> = if category == .Some("email") {
+        .Some(SourceChannel.Newsletter)
+    } else if category == .Some("rss") || location == .Some("feed") {
+        .Some(SourceChannel.Feed)
+    } else {
+        .None
+    }
+
+    .Some(SourceEntry {
+        id,
+        title,
+        url,
+        format,
+        channel,
+        author,
+        html,
+        file_url,
+        collection: location,
+        tags,
+        archived,
+        progress,
+        highlights: [],
+    })
+}
+
+// MARK: - Highlights v2 Mapping
+
+fn is_inkling_origin(raw: Option<str>) -> bool {
+    let .Some(s) = trimmed_non_empty(raw) else { return false }
+    let norm = std.text.lower(s)
+    norm == "inkling" || norm.starts_with("inkling_") || norm.starts_with("inkling-")
+}
+
+fn reader_document_id_from_url(url_opt: Option<str>) -> Option<str> {
+    let .Some(u) = url_opt else { return .None }
+    let .Some(parts) = UrlParts.parse(u) else { return .None }
+    let .Some(h) = parts.host else { return .None }
+    if std.text.lower(h) != "read.readwise.io" { return .None }
+    let segs = split_nonempty_byte(parts.path, '/')
+    if segs.len() < 2u64 || std.text.lower(segs[0]) != "read" { return .None }
+    let cand = segs[1].clone()
+    if is_printable_token_ascii(cand) { .Some(cand) } else { .None }
+}
+
+fn map_export_book(book: std.json.Value) -> Option<SourceEntry> needs { std.sys.Random } fails { ReadwiseError } {
+    match book {
+        .Object { .. } => (),
+        _ => return .None,
+    }
+    if json_field_bool(book, "is_deleted") == .Some(true) { return .None }
+    if is_inkling_origin(json_field_str(book, "source")) || is_inkling_origin(json_field_str(book, "source_type")) {
+        return .None
+    }
+
+    let norm_source: Option<str> = match trimmed_non_empty(json_field_str(book, "source")) {
+        .Some(s) => .Some(std.text.lower(s)),
+        .None => .None,
+    }
+    let source_url = readwise_safe_web_url(json_field_str(book, "source_url"))
+    let unique_url = readwise_safe_web_url(json_field_str(book, "unique_url"))
+    let readwise_url = readwise_safe_web_url(json_field_str(book, "readwise_url"))
+
+    let reader_doc_id: Option<str> = if trimmed_non_empty(json_field_str(book, "document_id")) is .Some(d) {
+        .Some(d)
+    } else if norm_source == .Some("reader") {
+        match trimmed_non_empty(json_field_str(book, "external_id")) {
+            .Some(e) => .Some(e),
+            .None => match reader_document_id_from_url(unique_url) {
+                .Some(r) => .Some(r),
+                .None => reader_document_id_from_url(source_url),
+            },
+        }
+    } else {
+        .None
+    }
+
+    let user_book_id_raw: Option<str> = match book.get_view("user_book_id") {
+        .Some(v) => json_flexible_string(v),
+        .None => .None,
+    }
+    let entry_id_opt: Option<str> = match reader_doc_id {
+        .Some(rid) => .Some(rid.clone()),
+        .None => trimmed_non_empty(user_book_id_raw),
+    }
+    let .Some(entry_id) = entry_id_opt else { return .None }
+
+    let seen_hl_ids = try {
+        make_str_set()?
+    } catch {
+        std.sys.IoError { .. } => fail ReadwiseError.InvalidResponse { detail: "Entropy error." },
+    }
+    let marks: Vec<SourceMark> = []
+    if book.get_view("highlights") is .Some(hl_v) {
+        match hl_v {
+            .List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let item = items[i]
+                    i += 1u64
+                    match item {
+                        .Object { .. } => (),
+                        _ => continue,
+                    }
+                    if json_field_bool(item, "is_deleted") == .Some(true) { continue }
+                    if is_inkling_origin(json_field_str(item, "source"))
+                        || is_inkling_origin(json_field_str(item, "source_type")) {
+                        continue
+                    }
+                    let id_raw: Option<str> = match item.get_view("id") {
+                        .Some(iv) => json_flexible_string(iv),
+                        .None => .None,
+                    }
+                    let .Some(mark_id) = trimmed_non_empty(id_raw) else { continue }
+                    let .Some(text) = trimmed_non_empty(json_field_str(item, "text")) else { continue }
+                    if seen_hl_ids.contains_str(mark_id) { continue }
+                    seen_hl_ids.insert(mark_id.clone(), true)
+
+                    let made = parse_highlight_timestamp(item)
+                    marks.push(SourceMark {
+                        id: mark_id,
+                        text,
+                        note: trimmed_non_empty(json_field_str(item, "note")),
+                        made,
+                    })
+                }
+            },
+            _ => (),
+        }
+    }
+    if marks.is_empty() { return .None }
+
+    let fallback_reader_url: Option<str> = if norm_source == .Some("reader") {
+        match reader_doc_id {
+            .Some(rid) if is_printable_token_ascii(rid) => readwise_safe_https_url(.Some("https://read.readwise.io/read/${rid}")),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+
+    let url: Option<str> = match source_url {
+        .Some(u) => .Some(u),
+        .None => match unique_url {
+            .Some(u) => .Some(u),
+            .None => match readwise_url {
+                .Some(u) => .Some(u),
+                .None => fallback_reader_url,
+            },
+        },
+    }
+    let title = trimmed_non_empty(json_field_str(book, "title"))
+        ?? trimmed_non_empty(json_field_str(book, "readable_title"))
+        ?? "Untitled"
+    let collection: Option<str> = match trimmed_non_empty(json_field_str(book, "category")) {
+        .Some(c) => .Some(std.text.lower(c)),
+        .None => norm_source,
+    }
+    let tags = parse_readwise_flexible_tags(book.get_view("book_tags"))?
+
+    .Some(SourceEntry {
+        id: entry_id,
+        title,
+        url,
+        format: SourceFormat.Highlights,
+        author: trimmed_non_empty(json_field_str(book, "author")),
+        collection,
+        tags,
+        archived: false,
+        highlights: marks,
+    })
+}
+
+fn parse_highlight_timestamp(item: std.json.Value) -> Option<Date> {
+    if json_field_str(item, "highlighted_at") is .Some(s) {
+        if parse_iso8601(s) is .Some(d) { return .Some(d) }
+    }
+    if json_field_str(item, "created_at") is .Some(s) {
+        if parse_iso8601(s) is .Some(d) { return .Some(d) }
+    }
+    if json_field_str(item, "updated_at") is .Some(s) {
+        return parse_iso8601(s)
+    }
+    .None
+}

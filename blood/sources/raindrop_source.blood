@@ -1,0 +1,559 @@
+/// Read-only Raindrop.io bookmarks and collections client, ported from `RaindropSource.swift`.
+namespace sources
+
+@derive(Eq, Show)
+pub enum RaindropError {
+    EmptyToken
+    InvalidCursor { value: str }
+    ApiError { message: str }
+    InvalidResponse { detail: str }
+    Transport { failure: SourceFailure }
+}
+
+pub fn RaindropError.description(e: RaindropError) -> str {
+    match e {
+        .EmptyToken => "Raindrop.io token is empty.",
+        .InvalidCursor { .. } => "Invalid Raindrop.io pagination cursor.",
+        .ApiError { message } => "Raindrop.io API error: ${message}",
+        .InvalidResponse { detail } => "Unexpected Raindrop.io API response: ${detail}",
+        .Transport { failure } => failure.message.clone(),
+    }
+}
+
+pub const RAINDROP_PAGE_SIZE: i64 = 50i64
+const RAINDROP_API_HOST: str = "api.raindrop.io"
+const RAINDROP_CURSOR_PREFIX: str = "v1:"
+const RAINDROP_TRASH_COLLECTION_ID: i64 = -99i64
+
+@derive(Eq, Show)
+pub struct RaindropSource {
+    priv token: str
+}
+
+pub fn RaindropSource.new(token: str) -> RaindropSource {
+    RaindropSource { token: token.clone() }
+}
+
+struct RaindropCursorState {
+    page: i64
+    fetched_count: i64
+    collections: Map<i64, str>
+    seen_ids: Vec<i64>
+}
+
+pub fn RaindropSource.page(
+    src: RaindropSource,
+    since: Option<Date>,
+    cursor: Option<str>,
+) -> SourcePage needs { host.Http, std.sys.Clock, Cancellation, std.sys.Random } fails { RaindropError } {
+    let trimmed_token = trim_ws(src.token)
+    if trimmed_token.is_empty() {
+        fail RaindropError.EmptyToken
+    }
+
+    let state = resolve_raindrop_state(cursor, trimmed_token)?
+    let page_s = ""
+    std.text.push_i64(mut page_s, state.page)
+    let per_s = ""
+    std.text.push_i64(mut per_s, RAINDROP_PAGE_SIZE)
+    let req = make_raindrop_request(
+        "/rest/v1/raindrops/0?page=${page_s}&perpage=${per_s}&sort=-created",
+        trimmed_token,
+    )
+
+    let data = send_raindrop(req)?
+    let root = decode_raindrop_envelope(data)?
+
+    let items_list: Vec<std.json.Value> = match root.get_view("items") {
+        .Some(v) => match v {
+            .List { items } => {
+                let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                let idx: u64 = 0u64
+                while idx < items.len() {
+                    out.push(items[idx].clone())
+                    idx += 1u64
+                }
+                out
+            },
+            _ => fail RaindropError.InvalidResponse { detail: "Expected items array." },
+        },
+        .None => fail RaindropError.InvalidResponse { detail: "Missing items array." },
+    }
+    let total_count = json_field_i64(root, "count")
+
+    let seen_set: Set<i64> = Set.new<i64>()
+    let si: u64 = 0u64
+    while si < state.seen_ids.len() {
+        let _ = seen_set.insert(state.seen_ids[si])
+        si += 1u64
+    }
+
+    let entries: Vec<SourceEntry> = Vec.with_capacity(items_list.len())
+    let ii: u64 = 0u64
+    while ii < items_list.len() {
+        let item = items_list[ii]
+        ii += 1u64
+        let .Some(item_id) = json_field_i64(item, "_id") else {
+            fail RaindropError.InvalidResponse { detail: "Missing raindrop _id." }
+        }
+        if !seen_set.insert(item_id) { continue }
+
+        let col_from_ref: Option<i64> = match item.get_view("collection") {
+            .Some(cv) => json_field_i64(cv, "$$id"),
+            .None => .None,
+        }
+        let col_id: Option<i64> = match col_from_ref {
+            .Some(cid) => .Some(cid),
+            .None => json_field_i64(item, "collectionId"),
+        }
+        if col_id == .Some(RAINDROP_TRASH_COLLECTION_ID) { continue }
+
+        if since is .Some(since_date) {
+            if raindrop_latest_timestamp(item) is .Some(stamp) {
+                if stamp < since_date { continue }
+            }
+        }
+
+        let .Some(raw_link) = json_field_str(item, "link") else { continue }
+        let .Some(article) = SharedArticle.parse(raw_link) else { continue }
+
+        let url_host: Option<str> = match UrlParts.parse(article.url) {
+            .Some(p) => p.host,
+            .None => .None,
+        }
+        let title = match trimmed_non_empty(json_field_str(item, "title")) {
+            .Some(t) => t,
+            .None => match url_host {
+                .Some(h) => h,
+                .None => article.url.clone(),
+            },
+        }
+        let collection: Option<str> = match col_id {
+            .Some(cid) => state.collections.get_cloned(cid),
+            .None => .None,
+        }
+        let raw_tags = json_field_str_list(item, "tags") ?? []
+        let tags = raindrop_dedupe_tags(raw_tags)?
+        let format = raindrop_resolve_format(item, article.url)
+        let highlights = raindrop_extract_highlights(item, item_id)?
+
+        let id_str = ""
+        std.text.push_i64(mut id_str, item_id)
+        entries.push(SourceEntry {
+            id: "raindrop:${id_str}",
+            title,
+            url: .Some(article.url),
+            format,
+            collection,
+            tags,
+            archived: false,
+            highlights,
+        })
+    }
+
+    let fetched_count = state.fetched_count + items_list.len().to_i64()
+    let has_more = if items_list.is_empty() {
+        false
+    } else if total_count is .Some(tc) {
+        fetched_count < tc
+    } else {
+        items_list.len().to_i64() >= RAINDROP_PAGE_SIZE
+    }
+
+    let next_cursor: Option<str> = if has_more {
+        let sorted_seen: Vec<i64> = []
+        let sv = seen_set.items_view()
+        let k: u64 = 0u64
+        while k < sv.len {
+            sorted_seen.push(sv[k])
+            k += 1u64
+        }
+        sorted_seen.sort()
+        .Some(encode_raindrop_cursor(RaindropCursorState {
+            page: state.page + 1i64,
+            fetched_count,
+            collections: state.collections,
+            seen_ids: sorted_seen,
+        }))
+    } else {
+        .None
+    }
+
+    SourcePage { entries, next: next_cursor }
+}
+
+// MARK: - Collections & Cursor
+
+fn resolve_raindrop_state(
+    cursor: Option<str>,
+    token: str,
+) -> RaindropCursorState needs { host.Http, std.sys.Clock, Cancellation } fails { RaindropError } {
+    if cursor is .Some(c) {
+        if c.starts_with(RAINDROP_CURSOR_PREFIX) {
+            return decode_raindrop_cursor(c)?
+        }
+        let trimmed = trim_ws(c)
+        let page_num: Option<i64> = try {
+            .Some(std.num.parse_i64(trimmed)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None,
+        }
+        let .Some(p) = page_num else {
+            fail RaindropError.InvalidCursor { value: c.clone() }
+        }
+        if p < 0i64 {
+            fail RaindropError.InvalidCursor { value: c.clone() }
+        }
+        let cols = fetch_raindrop_collections(token)?
+        return RaindropCursorState {
+            page: p,
+            fetched_count: p * RAINDROP_PAGE_SIZE,
+            collections: cols,
+            seen_ids: [],
+        }
+    }
+    let cols = fetch_raindrop_collections(token)?
+    RaindropCursorState {
+        page: 0i64,
+        fetched_count: 0i64,
+        collections: cols,
+        seen_ids: [],
+    }
+}
+
+struct RaindropCollectionNode {
+    id: i64
+    title: Option<str>
+    parent_id: Option<i64>
+}
+
+fn fetch_raindrop_collections(token: str) -> Map<i64, str> needs { host.Http, std.sys.Clock, Cancellation } fails { RaindropError } {
+    let root_data = send_raindrop(make_raindrop_request("/rest/v1/collections", token))?
+    let child_data = send_raindrop(make_raindrop_request("/rest/v1/collections/childrens", token))?
+
+    let root_env = decode_raindrop_envelope(root_data)?
+    let child_env = decode_raindrop_envelope(child_data)?
+
+    let by_id: Map<i64, RaindropCollectionNode> = Map.new<i64, RaindropCollectionNode>()
+    collect_collection_nodes(root_env, mut by_id)?
+    collect_collection_nodes(child_env, mut by_id)?
+
+    let resolved: Map<i64, str> = Map.new<i64, str>()
+    let keys = by_id.keys_view()
+    let ki: u64 = 0u64
+    while ki < keys.len {
+        let id = keys[ki]
+        let parts: Vec<str> = []
+        let visited: Set<i64> = Set.new<i64>()
+        let cur: Option<i64> = .Some(id)
+        while cur is .Some(cid) {
+            if !visited.insert(cid) { break }
+            let .Some(node) = by_id.get_cloned(cid) else { break }
+            if trimmed_non_empty(node.title) is .Some(t) {
+                parts.push(t)
+            }
+            cur = node.parent_id
+        }
+        if !parts.is_empty() {
+            parts.reverse()
+            resolved.insert(id, std.text.join(parts, " / "))
+        }
+        ki += 1u64
+    }
+    resolved
+}
+
+fn collect_collection_nodes(
+    env: std.json.Value,
+    mut by_id: Map<i64, RaindropCollectionNode>,
+) fails { RaindropError } {
+    let .Some(items_v) = env.get_view("items") else {
+        fail RaindropError.InvalidResponse { detail: "Missing collections items." }
+    }
+    match items_v {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                let obj = items[i]
+                let .Some(id) = json_field_i64(obj, "_id") else {
+                    fail RaindropError.InvalidResponse { detail: "Missing collection _id." }
+                }
+                let title = json_field_str(obj, "title")
+                let parent_id: Option<i64> = match obj.get_view("parent") {
+                    .Some(pv) => json_field_i64(pv, "$$id"),
+                    .None => .None,
+                }
+                by_id.insert(id, RaindropCollectionNode { id, title, parent_id })
+                i += 1u64
+            }
+        },
+        _ => fail RaindropError.InvalidResponse { detail: "Expected collections array." },
+    }
+}
+
+/// Encodes `RaindropCursorState` in Swift `JSONEncoder` format (with `collections: [Int: String]`
+/// serialized as a JSON object with stringified integer keys) + base64url without padding.
+fn encode_raindrop_cursor(c: RaindropCursorState) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    json_push_key(mut out, true, "page")
+    json_push_i64(mut out, c.page)
+    json_push_key(mut out, false, "fetchedCount")
+    json_push_i64(mut out, c.fetched_count)
+    json_push_key(mut out, false, "collections")
+    out.push_byte('{')
+    let ckeys = c.collections.keys_view()
+    let ci: u64 = 0u64
+    while ci < ckeys.len {
+        let ks = ""
+        std.text.push_i64(mut ks, ckeys[ci])
+        json_push_key(mut out, ci == 0u64, ks)
+        let val = c.collections.get_cloned(ckeys[ci]) ?? ""
+        json_push_str(mut out, val)
+        ci += 1u64
+    }
+    out.push_byte('}')
+    json_push_key(mut out, false, "seenIDs")
+    out.push_byte('[')
+    let si: u64 = 0u64
+    while si < c.seen_ids.len() {
+        if si > 0u64 { out.push_byte(',') }
+        json_push_i64(mut out, c.seen_ids[si])
+        si += 1u64
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+    let encoded = base64url_encode(out.view_of())
+    "${RAINDROP_CURSOR_PREFIX}${encoded}"
+}
+
+fn decode_raindrop_cursor(value: str) -> RaindropCursorState fails { RaindropError } {
+    if !value.starts_with(RAINDROP_CURSOR_PREFIX) {
+        fail RaindropError.InvalidCursor { value: value.clone() }
+    }
+    let payload = value[RAINDROP_CURSOR_PREFIX.len()..value.len()].clone()
+    let .Some(raw) = base64url_decode(payload) else {
+        fail RaindropError.InvalidCursor { value: value.clone() }
+    }
+    let root = try {
+        json_decode_value(raw)?
+    } catch {
+        std.json.Bad { .. } => fail RaindropError.InvalidCursor { value: value.clone() },
+    }
+    let .Some(page) = json_field_i64(root, "page") else {
+        fail RaindropError.InvalidCursor { value: value.clone() }
+    }
+    let .Some(fetched_count) = json_field_i64(root, "fetchedCount") else {
+        fail RaindropError.InvalidCursor { value: value.clone() }
+    }
+    if page < 0i64 || fetched_count < 0i64 {
+        fail RaindropError.InvalidCursor { value: value.clone() }
+    }
+
+    let collections: Map<i64, str> = Map.new<i64, str>()
+    let .Some(cols_v) = root.get_view("collections") else {
+        fail RaindropError.InvalidCursor { value: value.clone() }
+    }
+    match cols_v {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let k = try {
+                    std.num.parse_i64(keys[i])?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail RaindropError.InvalidCursor { value: value.clone() },
+                }
+                let .Some(v) = json_str(values[i]) else {
+                    fail RaindropError.InvalidCursor { value: value.clone() }
+                }
+                collections.insert(k, v)
+                i += 1u64
+            }
+        },
+        .List { items } => {
+            if items.len() % 2u64 != 0u64 {
+                fail RaindropError.InvalidCursor { value: value.clone() }
+            }
+            let i: u64 = 0u64
+            while i < items.len() {
+                let .Some(k) = json_i64(items[i]) else {
+                    fail RaindropError.InvalidCursor { value: value.clone() }
+                }
+                let .Some(v) = json_str(items[i + 1u64]) else {
+                    fail RaindropError.InvalidCursor { value: value.clone() }
+                }
+                collections.insert(k, v)
+                i += 2u64
+            }
+        },
+        _ => fail RaindropError.InvalidCursor { value: value.clone() },
+    }
+
+    let seen_ids: Vec<i64> = []
+    let .Some(seen_v) = root.get_view("seenIDs") else {
+        fail RaindropError.InvalidCursor { value: value.clone() }
+    }
+    match seen_v {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                let .Some(id) = json_i64(items[i]) else {
+                    fail RaindropError.InvalidCursor { value: value.clone() }
+                }
+                seen_ids.push(id)
+                i += 1u64
+            }
+        },
+        _ => fail RaindropError.InvalidCursor { value: value.clone() },
+    }
+
+    RaindropCursorState { page, fetched_count, collections, seen_ids }
+}
+
+// MARK: - Requests & Decoding
+
+fn make_raindrop_request(path_and_query: str, token: str) -> host.Request {
+    host.Request {
+        method: "GET",
+        url: "https://${RAINDROP_API_HOST}${path_and_query}",
+        headers: [
+            host.Header { name: "Authorization", value: "Bearer ${token}" },
+            host.Header { name: "Accept", value: "application/json" },
+        ],
+        follow_redirects: false,
+    }
+}
+
+fn send_raindrop(req: host.Request) -> Vec<u8> needs { host.Http, std.sys.Clock, Cancellation } fails { RaindropError } {
+    try {
+        source_network_send(req)?
+    } catch {
+        SourceFailure { message } => fail RaindropError.Transport { failure: SourceFailure { message } },
+    }
+}
+
+fn decode_raindrop_envelope(data: [u8]) -> std.json.Value fails { RaindropError } {
+    let root = try {
+        json_decode_value(data)?
+    } catch {
+        std.json.Bad { .. } => fail RaindropError.InvalidResponse { detail: "Invalid JSON from Raindrop.io." },
+    }
+    if json_field_bool(root, "result") == .Some(false) {
+        let msg = trimmed_non_empty(json_field_str(root, "errorMessage")) ?? "Raindrop.io returned an error."
+        fail RaindropError.ApiError { message: msg }
+    }
+    root
+}
+
+// MARK: - Mapping Helpers
+
+fn raindrop_resolve_format(item: std.json.Value, url: str) -> SourceFormat {
+    let mime: Option<str> = match item.get_view("file") {
+        .Some(fv) => match trimmed_non_empty(json_field_str(fv, "type")) {
+            .Some(t) => .Some(std.text.lower(t)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    if mime == .Some("application/pdf") { return SourceFormat.Pdf }
+    if mime == .Some("application/epub+zip") { return SourceFormat.Epub }
+
+    let file_ext: str = match item.get_view("file") {
+        .Some(fv) => match json_field_str(fv, "name") {
+            .Some(fname) => std.text.lower(url_path_extension(fname)),
+            .None => "",
+        },
+        .None => "",
+    }
+    let url_ext: str = match UrlParts.parse(url) {
+        .Some(p) => std.text.lower(url_path_extension(p.path)),
+        .None => "",
+    }
+    if url_ext == "pdf" || file_ext == "pdf" { return SourceFormat.Pdf }
+    if url_ext == "epub" || file_ext == "epub" { return SourceFormat.Epub }
+    SourceFormat.Article
+}
+
+fn raindrop_dedupe_tags(raw_tags: Vec<str>) -> Vec<str> needs { std.sys.Random } fails { RaindropError } {
+    let seen = try {
+        make_str_set()?
+    } catch {
+        std.sys.IoError { .. } => fail RaindropError.InvalidResponse { detail: "Entropy error." },
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw_tags.len() {
+        if trimmed_non_empty(.Some(raw_tags[i].clone())) is .Some(trimmed) {
+            let low = std.text.lower(trimmed)
+            if !seen.contains_str(low) {
+                seen.insert(move low, true)
+                out.push(trimmed)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn raindrop_extract_highlights(item: std.json.Value, raindrop_id: i64) -> Vec<SourceMark> needs { std.sys.Random } fails { RaindropError } {
+    let .Some(hl_v) = item.get_view("highlights") else { return [] }
+    let seen = try {
+        make_str_set()?
+    } catch {
+        std.sys.IoError { .. } => fail RaindropError.InvalidResponse { detail: "Entropy error." },
+    }
+    let marks: Vec<SourceMark> = []
+    let id_s = ""
+    std.text.push_i64(mut id_s, raindrop_id)
+    match hl_v {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                let hl = items[i]
+                let idx_str = ""
+                std.text.push_u64(mut idx_str, i)
+                i += 1u64
+                let .Some(text) = trimmed_non_empty(json_field_str(hl, "text")) else { continue }
+                let raw_id = trimmed_non_empty(json_field_str(hl, "_id")) ?? "h${idx_str}"
+                let stable_id = "raindrop:${id_s}:${raw_id}"
+                if seen.contains_str(stable_id) { continue }
+                seen.insert(stable_id.clone(), true)
+
+                let note = trimmed_non_empty(json_field_str(hl, "note"))
+                let made: Option<Date> = match json_field_str(hl, "created") {
+                    .Some(cs) => match parse_iso8601(cs) {
+                        .Some(d) => .Some(d),
+                        .None => match json_field_str(hl, "lastUpdate") {
+                            .Some(us) => parse_iso8601(us),
+                            .None => .None,
+                        },
+                    },
+                    .None => match json_field_str(hl, "lastUpdate") {
+                        .Some(us) => parse_iso8601(us),
+                        .None => .None,
+                    },
+                }
+                marks.push(SourceMark { id: stable_id, text, note, made })
+            }
+        },
+        _ => (),
+    }
+    marks
+}
+
+fn raindrop_latest_timestamp(item: std.json.Value) -> Option<Date> {
+    let c: Option<Date> = match json_field_str(item, "created") {
+        .Some(s) => parse_iso8601(s),
+        .None => .None,
+    }
+    let u: Option<Date> = match json_field_str(item, "lastUpdate") {
+        .Some(s) => parse_iso8601(s),
+        .None => .None,
+    }
+    match (c, u) {
+        (.Some(cd), .Some(ud)) => .Some(if cd >= ud { cd } else { ud }),
+        (.Some(cd), .None) => .Some(cd),
+        (.None, .Some(ud)) => .Some(ud),
+        (.None, .None) => .None,
+    }
+}

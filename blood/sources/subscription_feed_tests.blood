@@ -1,0 +1,110 @@
+/// Port of `SubscriptionFeedTests.swift`.
+namespace sources.tests
+
+test "lessWrongSubscriptionsResolveTheChosenProfileOrTopic" {
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled } {
+        let lw_body = "{\"_id\":\"aaaaaaaaaaaaaaaaa\",\"slug\":\"wrong\"},{\"_id\":\"r7qAjcbfhj2256EHH\",\"userId\":\"XchweonPm2TC7EJES\",\"name\":\"Akrasia\",\"slug\":\"akrasia\"},{\"_id\":\"piR3ZKGHEp6vqTo87\",\"slug\":\"brendan-long\",\"createdAt\":\"2009\"}"
+        FakeHttpControl.set_default(fake_ok(lw_body))
+
+        let topic = sources.subscription_feed_resolve("https://www.lesswrong.com/w/akrasia", sources.SubscriptionFeedKind.Topic)?
+        assert topic == "https://www.lesswrong.com/feed.xml?view=tagRelevance&tagId=r7qAjcbfhj2256EHH"
+
+        let author = sources.subscription_feed_resolve("brendan-long", sources.SubscriptionFeedKind.Author)?
+        assert author == "https://www.lesswrong.com/feed.xml?userId=piR3ZKGHEp6vqTo87"
+
+        let substack = sources.subscription_feed_resolve("coast.substack.com/p/an-essay", sources.SubscriptionFeedKind.Substack)?
+        assert substack == "https://coast.substack.com/feed"
+
+        let bad_host = try {
+            let _ = sources.subscription_feed_resolve("https://bad.example/w/akrasia", sources.SubscriptionFeedKind.Topic)?
+            false
+        } catch {
+            sources.SourceFailure { .. } => true,
+        }
+        assert bad_host
+
+        let unknown = try {
+            let _ = sources.subscription_feed_resolve("unknown", sources.SubscriptionFeedKind.Topic)?
+            false
+        } catch {
+            sources.SourceFailure { .. } => true,
+        }
+        assert unknown
+
+        let reqs = FakeHttpControl.requests()
+        let i: u64 = 0u64
+        while i < reqs.len() {
+            let parts = sources.UrlParts.parse(reqs[i].url)
+            assert parts is .Some(p) && p.host == .Some("www.lesswrong.com")
+            i += 1u64
+        }
+    }
+}
+
+test "feedsKeepThePostAndResolveLinksWithoutFollowingPrivateOrDuplicateAddresses" {
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        let rss = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><channel><title>A &amp; B</title>\n<item><title>Old town</title><dc:creator>J. Taylor</dc:creator><link>/sea?utm_source=feed</link>\n<description><![CDATA[<p>Shore.</p>]]></description></item>\n<item><title>Duplicate</title><link>https://tide.example/sea</link></item>\n<item><title>Inside</title><link>http://127.0.0.1/index</link></item>\n<item><title>Mail</title><link>mailto:test@example.org</link></item>\n</channel></rss>"
+        FakeHttpControl.add_route(FakeRoute { match_path: "/news", reply: fake_ok(rss) })
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/page",
+            reply: fake_ok("<html><head><link type='application/rss+xml' href=\"/news\" rel=\"alternate\"></head></html>"),
+        })
+
+        let found = sources.subscription_feed_read("https://tide.example/page")?
+        let .Some(found_parts) = sources.UrlParts.parse(found.address) else { assert false; return }
+        assert found_parts.path == "/news"
+        assert found.name == "A & B"
+        assert found.entries.len() == 1u64
+        assert found.entries[0].author == .Some("J. Taylor")
+        assert found.entries[0].url == .Some("https://tide.example/sea")
+    }
+
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        let atom = "<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>A</title><entry><link href=\"/self\" rel=\"self\"/><link href=\"/wake\" rel=\"alternate\"/><author><name>Ada</name></author><title>Wake</title><content type=\"html\">&lt;p&gt;Well.&lt;/p&gt;</content></entry></feed>"
+        FakeHttpControl.set_default(fake_ok(atom))
+        let result = sources.subscription_feed_read("https://tide.example/news")?
+        assert result.entries.len() == 1u64
+        assert result.entries[0].author == .Some("Ada")
+        let .Some(u) = result.entries[0].url else { assert false; return }
+        let .Some(up) = sources.UrlParts.parse(u) else { assert false; return }
+        assert up.path == "/wake"
+        let .Some(h) = result.entries[0].html else { assert false; return }
+        assert h.contains("Well.")
+    }
+
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, std.sys.Random.Fixed } {
+        FakeHttpControl.set_default(fake_ok("<html><title>Not a feed</title></html>"))
+        let failed = try {
+            let _ = sources.subscription_feed_read("https://tide.example/news")?
+            false
+        } catch {
+            sources.SourceFailure { .. } => true,
+        }
+        assert failed
+    }
+}
+
+test "sourceIdentityDropsTrackingOnlyAndRejectsLocalDestinations" {
+    let .Some(web) = sources.source_address_cleaned("https://SITE.Example/post?q=beach&utm_source=yes&fbclid=x#abc") else {
+        assert false
+        return
+    }
+    assert web == "https://site.example/post?q=beach"
+
+    let blocked: Vec<str> = [
+        "https://127.0.0.1",
+        "http://10.0.0.1/x",
+        "https://localhost/",
+        "https://[::1]/p",
+        "file:///private/tmp",
+        "https://user:secret@a.com",
+        "https://127.1/a",
+        "https://example.local",
+        "https://169.254.169.254",
+    ]
+    let i: u64 = 0u64
+    while i < blocked.len() {
+        assert sources.source_address_cleaned(blocked[i]) == .None
+        i += 1u64
+    }
+}

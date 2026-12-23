@@ -1,0 +1,493 @@
+/// Port of `SourceCatalogTests.swift`, plus `SourceNetwork` and `PictureFetcher` verification.
+namespace sources.tests
+
+test "syncReadsEveryPageIncludingEmptyOnesAndStopsOnACursorLoop" {
+    provide { sources.PureHash, std.sys.Random.Fixed, sources.NeverCancelled } {
+        let tracker = sources.SourcePageCursorTracker.new()?
+        let ids: Vec<str> = []
+        while true {
+            let page_opt = tracker.next<sources.SourceFailure> { cursor =>
+                match cursor {
+                    .None => sources.SourcePage { entries: [], next: .Some("after-child-notes") },
+                    .Some(c) => sources.SourcePage {
+                        entries: [sources.SourceEntry { id: c.clone(), title: "Article" }],
+                        next: .None,
+                    },
+                }
+            }?
+            let .Some(page) = page_opt else { break }
+            let i: u64 = 0u64
+            while i < page.entries.len() {
+                ids.push(page.entries[i].id.clone())
+                i += 1u64
+            }
+        }
+        assert ids == ["after-child-notes"]
+
+        let loop_tracker = sources.SourcePageCursorTracker.new()?
+        let _: Option<sources.SourcePage> = loop_tracker.next<sources.SourceFailure> { cursor =>
+            sources.SourcePage { entries: [], next: .Some(if cursor == .Some("1") { "2" } else { "1" }) }
+        }?
+        let _: Option<sources.SourcePage> = loop_tracker.next<sources.SourceFailure> { cursor =>
+            sources.SourcePage { entries: [], next: .Some(if cursor == .Some("1") { "2" } else { "1" }) }
+        }?
+        let threw = try {
+            let _: Option<sources.SourcePage> = loop_tracker.next<sources.SourceFailure> { cursor =>
+                sources.SourcePage { entries: [], next: .Some(if cursor == .Some("1") { "2" } else { "1" }) }
+            }?
+            false
+        } catch {
+            sources.SourceFailure { .. } => true,
+        }
+        assert threw
+    }
+}
+
+test "progressWritesRequireOptInAndAreLimitedToTheReadwiseDocument" {
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled, sources.PureHash } {
+        FakeHttpControl.set_default(fake_ok(""))
+        let account = sources.SourceConnection.new(sources.SourceKind.Readwise, "Reader", .None, sources.SourceDestination.Automatic)
+        assert sources.source_progress_push(0.72f32, "xyz", account, "fake")? == false
+
+        account.send_progress = true
+        assert sources.source_progress_push(0.72f32, "xyz", account, "fake")? == true
+
+        let reqs = FakeHttpControl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].url == "https://readwise.io/api/v3/update/xyz/"
+        assert reqs[0].method == "PATCH"
+        assert sources.header_value(reqs[0].headers, "Authorization") == .Some("Token fake")
+        let body_val = sources.json_decode_value(reqs[0].body)?
+        let .Some(rp) = sources.json_field_f64(body_val, "reading_progress") else { assert false; return }
+        assert abs_f64(rp - 0.72) < 0.0001
+
+        let escaped = try {
+            let _ = sources.source_progress_push(1.0f32, "../escape", account, "fake")?
+            false
+        } catch {
+            sources.SourceFailure { .. } => true,
+        }
+        assert escaped
+
+        let unsafe_auth = host.Request {
+            url: "https://untrusted.example/secret",
+            headers: [host.Header { name: "Authorization", value: "Token fake" }],
+        }
+        assert !sources.source_network_permits(unsafe_auth)
+        assert sources.source_network_permits(host.Request { url: "https://untrusted.example/secret" })
+    }
+}
+
+test "restoringAReaderPagePreservesExistingDataAndRoutesOnlyNewCopies" {
+    provide { std.sys.MemFs, sources.PureHash, FakeLibrary } {
+        let folder = "/tmp/catalog-restore"
+        let url = "https://tide.example/shore"
+        let text = std.text.repeat("Sea spray falls far above the high water mark. ", 16u64)
+        let entry = sources.SourceEntry {
+            id: "r1",
+            title: "The shore",
+            url: .Some(url.clone()),
+            html: .Some("<p>${text}</p>"),
+            tags: ["Ocean"],
+            archived: true,
+            progress: .Some(0.42),
+        }
+
+        let index = sources.SourceCatalog.load(folder)?
+        let connection = sources.SourceConnection.new(sources.SourceKind.Readwise, "Reader", .None, sources.SourceDestination.Library)
+        index.connections.push(connection.clone())
+
+        let saved = sources.source_library_insert(entry, connection, .None)?
+        assert saved.added
+        let all_items = sources.LibraryStore.items()
+        assert all_items.len() == 1u64
+        let stored = all_items[0]
+        assert stored.archived > 0u64 && sources.abs_f32(stored.progress - 0.42f32) < 0.001f32
+        assert stored.title == "The shore"
+
+        index.record(saved, entry, connection)
+        FakeLibraryControl.set_archived(stored.id, false)
+        sources.LibraryStore.set_position(stored.id, 0u32, 0.66f32)?
+
+        let other = sources.SourceConnection.new(sources.SourceKind.Raindrop, "Bookmarks", .None, sources.SourceDestination.Inbox)
+        index.connections.push(other.clone())
+        let repeat_save = sources.SourceEntry {
+            id: "b",
+            title: "Different",
+            url: .Some("${url}?utm_medium=reader#footnote"),
+            archived: true,
+            progress: .Some(0.97),
+        }
+        let reused = sources.source_library_insert(repeat_save, other, .None)?
+        assert !reused.added
+        index.record(reused, repeat_save, other)
+        index.save(folder)?
+
+        let after = sources.SourceCatalog.load(folder)?
+        let final_items = sources.LibraryStore.items()
+        assert final_items.len() == 1u64
+        let final_it = final_items[0]
+        assert final_it.id == stored.id && final_it.title == stored.title
+        assert final_it.archived == 0u64 && sources.abs_f32(final_it.progress - 0.66f32) < 0.001f32
+        assert after.destinations.get_cloned(final_it.id) == .Some(sources.SourceDestination.Library)
+        assert after.items_for(connection.id) == [stored.id.clone()]
+        assert after.items_for(other.id) == [stored.id.clone()]
+        assert after.tags_for(connection.id, final_it.id) == ["Ocean"]
+
+        let feed = sources.SourceConnection.new(sources.SourceKind.LessWrong, "Curated", .None, sources.SourceDestination.Automatic)
+        index.record(reused, repeat_save, feed)
+        assert index.channels.get_cloned(final_it.id) == .None
+        index.record(sources.SourceImported { id: "new", added: true, progress: 0.0f32 }, entry, feed)
+        assert index.channels.get_cloned("new") == .Some(sources.SourceChannel.Feed)
+    }
+}
+
+test "importedHighlightsAreDistinctFromLocalMarksAndRetainNotesOffline" {
+    provide { std.sys.MemFs, sources.PureHash, sources.NeverCancelled } {
+        let folder = "/tmp/catalog-highlights"
+        let source = sources.SourceConnection.new(sources.SourceKind.Readwise, "Reader", .None, sources.SourceDestination.Automatic)
+        let index = sources.SourceCatalog.new()
+        let first = sources.SourceMark { id: "1", text: "A sentence", note: .Some("My note") }
+        let second = sources.SourceMark { id: "2", text: "Another passage" }
+        let entry = sources.SourceEntry {
+            id: "book",
+            title: "A Kindle book",
+            format: sources.SourceFormat.Highlights,
+            highlights: [first.clone(), second.clone()],
+        }
+        index.collect(entry, source)
+        entry.highlights = [sources.SourceMark { id: "1", text: first.text.clone(), note: .Some("A revised note") }]
+        index.collect(entry, source)
+        index.save(folder)?
+
+        let saved = sources.SourceCatalog.load(folder)?
+        assert saved.notebooks.len() == 1u64
+        let nb_keys = saved.notebooks.keys_view()
+        let .Some(page) = saved.notebooks.get_cloned(nb_keys[0]) else { assert false; return }
+        assert page.marks.len() == 2u64
+        assert page.marks[0].id == "1" && page.marks[0].note == .Some("A revised note")
+        assert saved.destinations.is_empty()
+
+        let prefix = "A wave 🌊 and a café. "
+        let content = "${prefix}${first.text}\n${second.text}\n${second.text}"
+        let book = sources.Book {
+            id: "b",
+            title: "A Kindle book",
+            kind: sources.BookKind.Epub,
+            chapters: [sources.Chapter { title: .Some("Coast"), label: "Coast", text: content }],
+        }
+        let .Some(passage) = first.passage(book) else { assert false; return }
+        assert passage.start == prefix.len()
+        assert passage.end == prefix.len() + first.text.len()
+        assert second.passage(book) == .None
+        assert (sources.SourceMark { id: "3", text: "Edited since import" }).passage(book) == .None
+    }
+}
+
+test "providerFindsOlderTrackedLinksWithoutRefetchingOrMovingTheReader" {
+    provide { FakeHttp, FakeLibrary, std.sys.MemFs, std.sys.Clock.Fixed, sources.PureHash, sources.NeverCancelled } {
+        let address = "https://shore.example/coast?id=1"
+        let words = std.text.repeat("The tide ebbs, pools remain among the rocks. ", 14u64)
+        let html = "<article><p>${words}</p></article>"
+        let old = FakeLibraryControl.save_article("${address}&utm_medium=social", html)
+        sources.LibraryStore.set_position(old.id, 0u32, 0.41f32)?
+
+        let source = sources.SourceConnection.new(sources.SourceKind.Readwise, "Reader", .None, sources.SourceDestination.Automatic)
+        let imp = sources.SourceImporter.new(Set.new<str>(), "/tmp/imp")
+        let copy = sources.SourceEntry {
+            id: "shore",
+            title: "A newer title",
+            url: .Some(address),
+            html: .Some(html.clone()),
+            archived: true,
+            progress: .Some(0.8),
+        }
+        let result = imp.bring_in(copy, source, "sample", .None, false)?
+        assert result.id == old.id && !result.added
+        assert sources.LibraryStore.items().len() == 1u64
+
+        let catalog = sources.SourceCatalog.new()
+        catalog.record(result, copy, source)
+        let ref_key = sources.SourceCatalog.key(copy, source)
+        let .Some(reference) = catalog.references.get_cloned(ref_key) else { assert false; return }
+
+        let reading = imp.bring_in(copy, source, "sample", .Some(reference.clone()), true)?
+        assert sources.abs_f32(reading.progress - 0.41f32) < 0.001f32
+
+        sources.LibraryStore.set_position(old.id, 0u32, 0.52f32)?
+        let changed = imp.bring_in(copy, source, "sample", .Some(reference.clone()), false)?
+        assert sources.abs_f32(changed.progress - 0.52f32) < 0.001f32
+
+        catalog.record(changed, copy, source)
+        let .Some(saved_ref) = catalog.references.get_cloned(ref_key) else { assert false; return }
+        assert saved_ref.progress == reference.progress
+
+        let repeated = imp.bring_in(copy, source, "sample", .Some(saved_ref), false)?
+        assert sources.abs_f32(repeated.progress - 0.52f32) < 0.001f32
+        assert sources.LibraryStore.existing_item(old.id) is .Some(it) && it.archived == 0u64
+
+        // Reconnecting reads everything again. The place was never the provider's to move.
+        sources.LibraryStore.set_position(old.id, 0u32, 0.41f32)?
+        let reconnected = imp.bring_in(copy, source, "sample", .Some(reference), false)?
+        assert sources.abs_f32(reconnected.progress - 0.41f32) < 0.001f32
+
+        // An article the provider brought in still follows it until it's read here.
+        let theirs = sources.SourceEntry {
+            id: "dune",
+            title: "Dunes",
+            url: .Some("https://shore.example/dunes"),
+            html: .Some(html.clone()),
+            progress: .Some(0.2),
+        }
+        let added = imp.bring_in(theirs, source, "sample", .None, false)?
+        catalog.record(added, theirs, source)
+        let dune_key = sources.SourceCatalog.key(theirs, source)
+        let again = imp.bring_in(theirs, source, "sample", catalog.references.get_cloned(dune_key), false)?
+        catalog.record(again, theirs, source)
+        let .Some(followed) = catalog.references.get_cloned(dune_key) else { assert false; return }
+        let ahead = sources.SourceEntry {
+            id: "dune",
+            title: "Dunes",
+            url: theirs.url.clone(),
+            html: .Some(html.clone()),
+            progress: .Some(0.7),
+        }
+        let pulled = imp.bring_in(ahead, source, "sample", .Some(followed), false)?
+        assert added.added && sources.abs_f32(pulled.progress - 0.7f32) < 0.001f32
+        assert FakeHttpControl.requests().is_empty()
+    }
+}
+
+test "aReaderNewsletterWithoutAnExternalURLStillSavesItsTextOffline" {
+    provide { FakeHttp, FakeLibrary, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sources.PureHash, sources.NeverCancelled } {
+        let json = "{\"results\":[{\"id\":\"letter01\",\"title\":\"Low water\",\"source_url\":\"mailto:letters@example.org\",\"category\":\"email\",\"html_content\":\"<p>The familiar coast looks entirely different at low tide. On the other side of the harbor the ferry is preparing to leave for the islands.</p>\"}]}"
+        FakeHttpControl.set_default(fake_ok(json))
+
+        let source = sources.SourceConnection.new(sources.SourceKind.Readwise, "Reader", .None, sources.SourceDestination.Automatic)
+        let imp = sources.SourceImporter.new(Set.new<str>(), "/tmp/imp-news")
+        let page = imp.page(source, "sample", false, .None)?
+        assert page.entries.len() == 1u64
+        let letter = page.entries[0]
+        let saved = imp.bring_in(letter, source, "sample", .None, false)?
+        let index = sources.SourceCatalog.new()
+        index.record(saved, letter, source)
+        assert index.channels.get_cloned(saved.id) == .Some(sources.SourceChannel.Newsletter)
+
+        let book = sources.LibraryStore.book(saved.id)?
+        assert book.source is .Some(s) && s.url == "https://read.readwise.io/read/letter01"
+        assert book.chapters[0].text.contains("ferry")
+    }
+}
+
+test "providerTokensAndSignedDownloadLinksNeverEnterTheLibraryIndex" {
+    provide { sources.PureHash } {
+        let index = sources.SourceCatalog.new()
+        let link = sources.SourceConnection.new(sources.SourceKind.Readwise, "Reader", .None, sources.SourceDestination.Automatic)
+        let doc = sources.SourceEntry {
+            id: "doc",
+            title: "Reading",
+            format: sources.SourceFormat.Epub,
+            file_url: .Some("https://example.org/book?signature=private"),
+            progress: .Some(0.44),
+        }
+        index.record(sources.SourceImported { id: "book", added: true, progress: 0.44f32 }, doc, link)
+        assert !index.to_json().contains("signature")
+        let rk = sources.SourceCatalog.key(doc, link)
+        assert index.references.get_cloned(rk) is .Some(r) && r.reader_id == .Some("doc")
+
+        let chapters = sources.source_library_position(1.0, 3u32)
+        assert chapters.chapter == 2u32 && chapters.fraction == 1.0f32
+        assert sources.source_library_position(0.5, 3u32).chapter == 1u32
+    }
+}
+
+// MARK: - SourceNetwork strict redirect, rate-limit, size, auth & cancellation tests
+
+test "sourceNetworkEnforcesRedirectsRateLimitsSizeLimitsAndCancellation" {
+    // 1. Public redirect to public succeeds; public redirect to private IP is blocked (returns 302 error).
+    provide { FakeHttp, std.sys.Clock.Test, sources.NeverCancelled } {
+        FakeHttpControl.add_route(FakeRoute {
+            match_url: "https://pub.example/start",
+            reply: fake_status(302u16, [host.Header { name: "Location", value: "https://pub.example/final" }], ""),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_url: "https://pub.example/final",
+            reply: fake_ok("hello"),
+        })
+        let body = sources.source_network_send(host.Request { url: "https://pub.example/start" })?
+        assert std.text.from_utf8_lossy(body) == "hello"
+        assert FakeHttpControl.all_closed()
+
+        // Redirect to private address must NOT be followed.
+        FakeHttpControl.add_route(FakeRoute {
+            match_url: "https://pub.example/ssrf",
+            reply: fake_status(302u16, [host.Header { name: "Location", value: "http://127.0.0.1/secret" }], ""),
+        })
+        let blocked = try {
+            let _ = sources.source_network_send(host.Request { url: "https://pub.example/ssrf" })?
+            false
+        } catch {
+            sources.SourceFailure { .. } => true,
+        }
+        assert blocked
+        let reqs = FakeHttpControl.requests()
+        let i: u64 = 0u64
+        while i < reqs.len() {
+            assert !reqs[i].url.contains("127.0.0.1")
+            i += 1u64
+        }
+
+        // Authenticated request must NEVER follow redirects (even to an allowed host).
+        FakeHttpControl.add_route(FakeRoute {
+            match_url: "https://readwise.io/api/v3/list/",
+            reply: fake_status(302u16, [host.Header { name: "Location", value: "https://pub.example/steal" }], ""),
+        })
+        let auth_redir = try {
+            let _ = sources.source_network_send(host.Request {
+                url: "https://readwise.io/api/v3/list/",
+                headers: [host.Header { name: "Authorization", value: "Token secret" }],
+            })?
+            false
+        } catch {
+            sources.SourceFailure { .. } => true,
+        }
+        assert auth_redir
+        assert FakeHttpControl.all_closed()
+    }
+
+    // 2. HTTP 429 retry honors Retry-After <= 120s and rejects > 120s.
+    provide { FakeHttp, std.sys.Clock.Test, sources.NeverCancelled } {
+        FakeHttpControl.add_route(FakeRoute {
+            match_url: "https://pub.example/rate",
+            once: true,
+            reply: fake_status(429u16, [host.Header { name: "Retry-After", value: "3" }], ""),
+        })
+        FakeHttpControl.add_route(FakeRoute {
+            match_url: "https://pub.example/rate",
+            once: true,
+            reply: fake_ok("ok-after-retry"),
+        })
+        let res = sources.source_network_send(host.Request { url: "https://pub.example/rate" })?
+        assert std.text.from_utf8_lossy(res) == "ok-after-retry"
+        assert std.sys.Clock.TestControl.reading() == 3_000_000_000u64
+
+        FakeHttpControl.add_route(FakeRoute {
+            match_url: "https://pub.example/too-busy",
+            reply: fake_status(429u16, [host.Header { name: "Retry-After", value: "300" }], ""),
+        })
+        let busy = try {
+            let _ = sources.source_network_send(host.Request { url: "https://pub.example/too-busy" })?
+            ""
+        } catch {
+            sources.SourceFailure { message } => message,
+        }
+        assert busy.contains("busy")
+    }
+
+    // 3. Content-Length over limit and auth 401 / Notion 404 messages.
+    provide { FakeHttp, std.sys.Clock.Fixed, sources.NeverCancelled } {
+        FakeHttpControl.add_route(FakeRoute {
+            match_url: "https://pub.example/huge",
+            reply: fake_status(200u16, [host.Header { name: "Content-Length", value: "30000000" }], "x"),
+        })
+        let huge_msg = try {
+            let _ = sources.source_network_send(host.Request { url: "https://pub.example/huge" })?
+            ""
+        } catch {
+            sources.SourceFailure { message } => message,
+        }
+        assert huge_msg.contains("too large")
+
+        FakeHttpControl.add_route(FakeRoute {
+            match_url: "https://api.notion.com/v1/databases/abc",
+            reply: fake_status(404u16, [], ""),
+        })
+        let notion_404 = try {
+            let _ = sources.source_network_send(host.Request {
+                url: "https://api.notion.com/v1/databases/abc",
+                headers: [host.Header { name: "Authorization", value: "Bearer tok" }],
+            })?
+            ""
+        } catch {
+            sources.SourceFailure { message } => message,
+        }
+        assert notion_404.contains("Notion database")
+        assert FakeHttpControl.all_closed()
+    }
+
+    // 4. Cancellation stops before opening request.
+    provide { FakeHttp, std.sys.Clock.Fixed, FakeCancel } {
+        FakeCancelControl.cancel()
+        let cancelled = try {
+            let _ = sources.source_network_send(host.Request { url: "https://pub.example/page" })?
+            false
+        } catch {
+            sources.SourceFailure { .. } => true,
+        }
+        assert cancelled
+        assert FakeHttpControl.requests().is_empty()
+    }
+}
+
+test "pictureFetcherValidatesURLSetsUserAgentAndChecksStatus" {
+    provide { FakeHttp } {
+        let png: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8]
+        FakeHttpControl.add_route(FakeRoute { match_path: "/img.png", reply: fake_ok_bytes(png) })
+        FakeHttpControl.add_route(FakeRoute { match_path: "/missing.png", reply: fake_status(404u16, [], "") })
+
+        let got = sources.fetch_picture("https://EXAMPLE.org/img.png#frag", 15_000u64)
+        assert got == .Some(png)
+        assert sources.fetch_picture("https://example.org/missing.png", 15_000u64) == .None
+        assert sources.fetch_picture("javascript:alert(1)", 15_000u64) == .None
+
+        let reqs = FakeHttpControl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].url == "https://example.org/img.png"
+        assert sources.header_value(reqs[0].headers, "User-Agent") == .Some(sources.PICTURE_FETCHER_USER_AGENT)
+    }
+}
+
+test "sourceImporterSniffsPdfAndEpubAndFallsBackToFeedHtml" {
+    provide { FakeHttp, FakeLibrary, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sources.PureHash, sources.NeverCancelled } {
+        let pdf_bytes: Vec<u8> = ['%', 'P', 'D', 'F', '-', '1', '.', '7']
+        FakeHttpControl.add_route(FakeRoute { match_path: "/paper", reply: fake_ok_bytes(pdf_bytes) })
+        let epub_bytes: Vec<u8> = [0x50u8, 0x4bu8, 0x03u8, 0x04u8, 0x00u8]
+        FakeHttpControl.add_route(FakeRoute { match_path: "/book.epub", reply: fake_ok_bytes(epub_bytes) })
+        FakeHttpControl.add_route(FakeRoute { match_path: "/flaky", reply: fake_status(500u16, [], "") })
+        FakeHttpControl.add_route(FakeRoute {
+            match_path: "/api/v3/list/",
+            match_query_contains: "id=retry-doc",
+            reply: fake_ok("{\"results\":[{\"id\":\"retry-doc\",\"title\":\"Retried\",\"source_url\":\"https://example.org/retried\",\"category\":\"article\",\"html_content\":\"<p>Body</p>\"}]}"),
+        })
+
+        let imp = sources.SourceImporter.new(Set.new<str>(), "/tmp/imp-sniff")
+        let rss_conn = sources.SourceConnection.new(sources.SourceKind.Rss, "Feed", .Some("https://example.org/rss"), sources.SourceDestination.Automatic)
+
+        // PDF sniffed from article URL
+        let pdf_entry = sources.SourceEntry { id: "p1", title: "Paper", url: .Some("https://example.org/paper") }
+        let pdf_res = imp.bring_in(pdf_entry, rss_conn, "", .None, false)?
+        assert pdf_res.added
+        assert sources.LibraryStore.existing_item(pdf_res.id) is .Some(it) && it.kind == sources.BookKind.Pdf
+
+        // EPUB sniffed from .epub URL
+        let epub_entry = sources.SourceEntry { id: "e1", title: "Book", url: .Some("https://example.org/book.epub") }
+        let epub_res = imp.bring_in(epub_entry, rss_conn, "", .None, false)?
+        assert epub_res.added
+        assert sources.LibraryStore.existing_item(epub_res.id) is .Some(it) && it.kind == sources.BookKind.Epub
+
+        // Subscription fallback to feed HTML when live fetch fails
+        let feed_entry = sources.SourceEntry {
+            id: "f1",
+            title: "Flaky Post",
+            url: .Some("https://example.org/flaky"),
+            html: .Some("<p>Cached feed content survives 500 error.</p>"),
+        }
+        let fb_res = imp.bring_in(feed_entry, rss_conn, "", .None, false)?
+        assert fb_res.added
+        assert sources.LibraryStore.book(fb_res.id)?.chapters[0].text.contains("Cached feed content")
+
+        // retry_reader_document
+        let retried = imp.retry_reader_document("retry-doc", "tok")?
+        assert retried is .Some(e) && e.id == "retry-doc" && e.title == "Retried"
+    }
+}
