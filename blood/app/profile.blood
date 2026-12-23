@@ -22,6 +22,7 @@ pub fn push_form(root: native.Obj, key: str, title: str) needs { native.Apple } 
         return
     }
     let nav = navigator(root)
+    native.set(native.get(nav,c"navigationBar"),c"setAccessibilityIdentifier:",native.nil())
     let c = native.make(c"UIViewController")
     native.Apple.associate(c,native.Apple.sel(c"inkRoute"),native.string(key),1)
     native.set(c,c"setTitle:",native.string(title))
@@ -36,9 +37,11 @@ pub fn push_form(root: native.Obj, key: str, title: str) needs { native.Apple } 
 pub fn did_show(move root: native.Obj,move cmd: native.Obj,move nav: native.Obj,move c: native.Obj, animated: bool) {
     provide { native.Apple, Services } {
         let db = store(root)
+        save(db,"profile.searching",0.0)
         let parent = if native.get(c,c"view") == root { root } else { native.get(nav,c"view") }
         for key in ["tab-bar","line"] { native.add(parent,node(db,key)) }
-        if parent == root { refresh(root,false) } else { redraw(root) }
+        refresh(root,false)
+        if parent != root { redraw(root) }
     }
 }
 pub fn pop_form(root: native.Obj) needs { native.Apple } {
@@ -195,8 +198,7 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
     for c in catalog.connections { if c.kind.refreshable() { refreshable += 1 } }
     let mode = native.text(node(db,"settings.reading.mode"))
     let paper = if mode == "Light" || mode == "Dark" { "Auto" } else { mode.clone() }
-    let points = (value(db,"settings.reading.size")*190.0/21.0+0.5).to_u64()
-    let size = if points%10 == 0 { "${points/10}" } else { "${points/10}.${points%10}" }
+    let size = phone_size_label(value(db,"settings.reading.size"))
     native.set(native.get(top(f.root),c"navigationItem"),c"setRightBarButtonItem:",photo_editor(f))
     for i in 0u64..7 {
         if i == 6 && !signed_in(db) { break }
@@ -215,10 +217,25 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
             6 => if value(db,"account.connected") != 0.0 { "$feeds · Readwise" } else { feeds.clone() },
             _ => "",
         }
+        if i == 0 {
+            let row = activity_link(f,y)
+            hold(f.root,row)
+            y += 74.0
+            f.rule(y)
+            y += 18.0
+            continue
+        }
         let row = f.row(title,icon,detail,if i == 6 { "settings" } else { "profile-$key" },600+i,y)
-        if native.phone() { hold(f.root,row) }
-        y += 52.0
-        if i == 0 || i == 3 || i == 5 { f.rule(y); y += 24.0 }
+        hold(f.root,row)
+        if is_pin(db,key) {
+            let t = native.Apple.associated(row,native.Apple.sel(c"inkDetail"))
+            text(t,native.string("$detail           ›"))
+            let pin = image(db,f.doc,"profile.pinned","pin.fill",true)
+            native.set(pin,c"setTintColor:",native.color(native.navigation(f.p)))
+            place(pin,f.w-56.0,y+18.0,14.0,16.0)
+        }
+        y += 50.0
+        if i == 3 || i == 5 { f.rule(y); y += 18.0 }
     }
     if signed_in(db) {
         let _ = f.row("Newsletters","envelope",if value(db,"account.copied") > 0.0 { "Copied" } else { sync.NEWSLETTER_ADDRESS },"copy-newsletter-address",618,y)
@@ -240,4 +257,31 @@ pub fn profile_search(field: native.Obj) needs { native.Apple } {
         hidden(v,!display)
         if display { place(v,0.0,y,bounds(v).w,bounds(v).h); y += bounds(v).h }
     }
+}
+
+
+priv fn activity_link(f: Form,y: f64) -> native.Obj needs { native.Apple } {
+    let history = sources.ReadingHistory.from_json(native.text(node(f.db,"profile.history"))) ?? sources.ReadingHistory.new()
+    let now = sources.Date.from_unix_f64(native.Apple.d(native.get(native.Apple.cls(c"NSDate"),c"date"),native.Apple.sel(c"timeIntervalSince1970")))
+    let tz = sources.TimeZone.fixed(native.get(native.get(native.Apple.cls(c"NSTimeZone"),c"localTimeZone"),c"secondsFromGMT").bits().to_i64().to_i32())
+    let times: Vec<f64> = []
+    let peak = 1.0f64
+    for i in 0u64..7 {
+        let seconds = history.day(now.add_whole_seconds((i.to_i64()-6)*86400),tz).seconds()
+        times.push(seconds)
+        peak = std.f64.max(peak,seconds)
+    }
+    for i in 0u64..7 {
+        let h = std.f64.max(4.0,times[i]/peak*36.0)
+        let v = box(f.db,f.doc,"profile.activity-bar")
+        place(v,f.w-146.0+i.to_f64()*11.0,y+48.0-h,8.0,h)
+        native.fill(v,if times[i] > 0.0 { native.navigation(f.p) } else { f.p.hairline },2.0)
+    }
+    let sec = times[6].to_u64()
+    let summary = if sec < 60 { "$sec sec today" } else if sec < 3600 { "${sec/60} min today" } else { "${sec/3600} hr ${sec%3600/60} min today" }
+    style(f.words("Reading activity",y+4.0,30.0,false),"SourceSerif4-Semibold",19.0,f.p.ink)
+    let _ = f.words(summary,y+34.0,26.0,true)
+    let b = f.row("","","","profile-activity",600,y+4.0)
+    native.identify(b,"profile-activity","Reading activity, $summary")
+    b
 }
