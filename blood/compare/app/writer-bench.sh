@@ -60,7 +60,7 @@ for f in "$OUT"/{mac,ios}-*.txt; do
   sort -n "$f" | awk '{t[NR]=$1} END{print "samples",NR,"median",t[int((NR+1)/2)],"worst",t[NR],"us"}'
 done
 if [[ ${1:-} == verify ]]; then
-  export TEST_RUNNER_INKLING_SNAP_DATA="$temp/phone" TEST_RUNNER_INKLING_DEMO="$PWD/apple/Demo"
+  export TEST_RUNNER_INKLING_SNAP_DATA="$(mktemp -d)" TEST_RUNNER_INKLING_DEMO="$PWD/apple/Demo"
   export TEST_RUNNER_INKLING_FIXTURES="$INKLING_FIXTURES"
   xcrun simctl status_bar "$id" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
   only=()
