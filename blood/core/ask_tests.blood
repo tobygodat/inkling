@@ -1,0 +1,92 @@
+namespace core.ask_tests
+
+test "lists drop blanks duplicates and original and reject junk" {
+    let expected: Vec<str> = ["hushed","still"]
+    for text in [r#"["hushed","still"]"#,"```json\n[\"hushed\", \"still\"]\n```",r#"Here are some options: ["hushed", "still"] Hope that helps!"#,r#"[" hushed ", "", "quiet", "hushed", "still"]"#] {
+        assert core.ask.parse_alternatives(text,"quiet")? == expected
+    }
+    for text in ["hushed, still, silent",r#"["hushed", "still""#,"] backwards [","[1, 2]",r#"{"words":"hushed"}"#] {
+        let result = try core.ask.parse_alternatives(text,"quiet")
+        assert result is .Err(.NotAList)
+    }
+    for text in ["[]",r#"["quiet"]"#] {
+        let result = try core.ask.parse_alternatives(text,"quiet")
+        assert result is .Err(.NoAlternatives)
+    }
+}
+
+test "checked request trims selection and offers all wordings" {
+    let req = core.ask.Request.new("The house was quiet tonight.",.FindWord { start: 13, end: 20 })?
+    assert req.ask() == .FindWord { start: 14, end: 19 }
+    let r = req.review(r#"["hushed","still"]"#)?
+    assert r.changes.len() == 1
+    assert r.changes[0].removed == "quiet" && r.changes[0].added == "hushed" && r.changes[0].more == 1
+    let split = try core.ask.Request.new("café",.NextLine(4))
+    let past = try core.ask.Request.new("café",.FindWord { start: 0, end: 9 })
+    let empty = try core.ask.Request.new("a  b",.FindWord { start: 1, end: 3 })
+    let blank = try core.ask.Request.new("a",.Freeform("　 "))
+    assert split is .Err(.OutOfRange) && past is .Err(.OutOfRange)
+    assert empty is .Err(.EmptySelection) && blank is .Err(.EmptyInstruction)
+    assert core.ask.Request.new("café",.NextLine(5))?.draft() == "café"
+}
+
+test "whole draft keeps ends, next line adds only needed spaces, empty fails" {
+    let req = core.ask.Request.new("\nthe cat sat\n\n",.FixGrammar)?
+    let r = req.review("```\nThe cat sat.\n```")?
+    assert r.changes.len() == 2 && r.changes[0].removed == "the" && r.changes[1].added == "."
+    let empty = try req.review(" \n")
+    assert empty is .Err(.Empty)
+    for (draft,answer,want) in [("Once upon a time","there was a kettle.\n","Once upon a time there was a kettle."),("我喜欢猫。","它很可爱。","我喜欢猫。它很可爱。")] {
+        let next = core.ask.Request.new(draft,.NextLine(draft.len()))?.review(answer)?
+        assert next.changes.len() == 1
+        next.accept_rest()
+        assert next.result() == want
+    }
+}
+
+test "only Done completes a version, failures and late events" {
+    let revision = core.ask.Revision.asking(core.ask.Request.new("a big dog",.Freeform("tighten"))?)
+    revision.apply(.Delta("a vast "))
+    assert revision.is_busy()
+    revision.apply(.Delta("dog"))
+    revision.apply(.Done)
+    revision.apply(.Delta("late"))
+    assert revision is .Reviewing(review) && review.changes.len() == 1
+    revision = core.ask.Revision.asking(core.ask.Request.new("quiet",.FindWord { start: 0, end: 5 })?)
+    revision.apply(.Delta("hushed or still"))
+    revision.apply(.Done)
+    assert revision == .Failed(core.ask.AnswerError.NotAList.message())
+    revision = core.ask.Revision.asking(core.ask.Request.new("x",.FixGrammar)?)
+    revision.apply(.Failed("offline"))
+    assert revision == .Failed("offline")
+}
+
+fn fake(req: core.ask.Request) -> core.ask.Revision {
+    let state = core.mock.run(.Fake { text: req.fake_answer(), delay_ms: 0 },core.mock.State {})
+    let r = core.ask.Revision.asking(req)
+    for e in state.events { r.apply(e) }
+    r
+}
+test "every quick action streams a fake review" {
+    let draft = "i dont think the big house was very quiet that night.\n\nShe walked  to teh door"
+    let actions: Vec<core.ask.Ask> = [.FixGrammar,.Freeform("Make it warmer"),.NextLine(draft.len()),.FindWord { start: 39, end: 44 }]
+    for ask in actions {
+        let rev = fake(core.ask.Request.new(draft,ask)?)
+        assert rev is .Reviewing(r) && !r.is_empty()
+    }
+}
+test "accepting only the rest produces reverse edits" {
+    let draft = "i dont think the house was quiet.\nShe walked  to teh door"
+    let revision = fake(core.ask.Request.new(draft,.FixGrammar)?)
+    let .Reviewing(r) = move revision else { assert false; return }
+    assert r.changes.len() == 4 && r.changes[0].added == "I don't"
+    assert r.changes[1].removed == "  " && r.changes[2].removed == "teh" && r.changes[3].added == "."
+    r.reject(0)
+    r.accept_rest()
+    let expected = "i dont think the house was quiet.\nShe walked to the door."
+    assert r.result() == expected
+    let done = core.ask.Revision.Reviewing(r)
+    let text = draft.clone()
+    for edit in done.finish() { text = "${text[0..edit.start]}${edit.text}${text[edit.end..text.len()]}" }
+    assert done == .Idle && text == expected
+}

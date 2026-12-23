@@ -1,0 +1,154 @@
+namespace core.review
+
+@derive(Copy, Eq, Show)
+pub enum Decision { Pending, Accepted, Rejected }
+@derive(Eq, Show, std.Json)
+pub struct Edit { start: u64, end: u64, text: str }
+@derive(Eq, Show)
+pub struct Change {
+    id: u64, start: u64, end: u64, removed: str, added: str
+    wordings: Vec<str>, chosen: u64 = 0, more: u64, decision: Decision = .Pending
+}
+@derive(Eq, Show)
+pub struct Review { draft: str, changes: Vec<Change> = [] }
+pub enum Segment { Unchanged(str), Change(Change) }
+@derive(Copy, Eq, Show, std.Json)
+pub struct Stats {
+    words_added: u64 = 0, words_removed: u64 = 0, accepted: u64 = 0
+    rejected: u64 = 0, pending: u64 = 0, total: u64
+}
+
+pub fn valid(text: str, start: u64, end: u64) -> bool {
+    start <= end && end <= text.len() && text.is_char_boundary(start) && text.is_char_boundary(end)
+}
+
+fn append(mut r: Review, start: u64, end: u64, move words: Vec<str>) {
+    let change = Change { id: r.changes.len(), start, end, removed: r.draft[start..end].clone(),
+        added: words[0].clone(), more: words.len()-1, wordings: words }
+    r.changes.push(change)
+}
+
+pub fn alternatives(draft: str, start: u64, end: u64, words: Vec<str>) -> Option<Review> {
+    if words.is_empty() || !valid(draft,start,end) { return .None }
+    let r = Review { draft: draft.clone() }
+    append(mut r,start,end,words.clone())
+    .Some(r)
+}
+
+fn lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = 0u64
+    while at < text.len() {
+        let end = std.num.min((text.find_from("\n",at) ?? text.len())+1,text.len())
+        out.push(text[at..end].clone())
+        at = end
+    }
+    out
+}
+
+fn diff_slice(mut r: Review, base: u64, old: str, new: str) {
+    let runs = core.myers.changes(core.words.split(old),core.words.split(new),old,true)
+    for s in runs { append(mut r,base+s.x,base+s.end_x,[new[s.y..s.end_y].clone()]) }
+}
+
+pub fn Review.new(old: str, new: str) -> Review {
+    let r = Review { draft: old.clone() }
+    if old == new { return r }
+    // Strip identical whole lines only, so the cut never divides CRLF or a word.
+    let prefix = 0u64
+    let i = 0u64
+    while i < old.len() && i < new.len() && old.byte(i) == new.byte(i) {
+        i += 1
+        if old.byte(i-1) == '\n' { prefix = i }
+    }
+    let suffix = 0u64
+    i = 0
+    while i < old.len()-prefix && i < new.len()-prefix && old.byte(old.len()-1-i) == new.byte(new.len()-1-i) {
+        if old.byte(old.len()-1-i) == '\n' { suffix = i }
+        i += 1
+    }
+    let a = old[prefix..old.len()-suffix].clone()
+    let b = new[prefix..new.len()-suffix].clone()
+    let left = lines(a)
+    let right = lines(b)
+    if left.len() < 4 && right.len() < 4 {
+        diff_slice(mut r,prefix,a,b)
+    } else {
+        for s in core.myers.changes(left,right,a,false) {
+            diff_slice(mut r,prefix+s.x,a[s.x..s.end_x],b[s.y..s.end_y])
+        }
+    }
+    r
+}
+
+pub fn Review.change(r: Review, id: u64) -> Option<Change> { r.changes.get_cloned(id) }
+pub fn Review.is_empty(r: Review) -> bool { r.changes.is_empty() }
+pub fn Review.next_pending(r: Review, after: Option<u64>) -> Option<u64> {
+    let n = r.changes.len()
+    let start = 0u64
+    if after is .Some(id) && id < n { start = id + 1 }
+    for k in 0..n {
+        let i = (start+k) % n
+        if r.changes[i].decision == .Pending { return .Some(i) }
+    }
+    .None
+}
+pub fn Review.segments(r: Review) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    let at = 0u64
+    for c in r.changes {
+        if at < c.start { out.push(.Unchanged(r.draft[at..c.start].clone())) }
+        out.push(.Change(c.clone()))
+        at = c.end
+    }
+    if at < r.draft.len() { out.push(.Unchanged(r.draft[at..r.draft.len()].clone())) }
+    out
+}
+pub fn Review.stats(r: Review) -> Stats {
+    let s = Stats { total: r.changes.len() }
+    for c in r.changes {
+        s.words_added += core.words.unicode_words(c.added).len()
+        s.words_removed += core.words.unicode_words(c.removed).len()
+        match c.decision {
+            .Accepted => { s.accepted += 1 },
+            .Rejected => { s.rejected += 1 },
+            .Pending => { s.pending += 1 },
+        }
+    }
+    s
+}
+pub fn Review.accept(mut r: Review, id: u64) { if id < r.changes.len() { r.changes[id].decision = .Accepted } }
+pub fn Review.reject(mut r: Review, id: u64) { if id < r.changes.len() { r.changes[id].decision = .Rejected } }
+pub fn Review.undo(mut r: Review, id: u64) { if id < r.changes.len() { r.changes[id].decision = .Pending } }
+pub fn Review.accept_rest(mut r: Review) {
+    for c in mut r.changes { if c.decision == .Pending { c.decision = .Accepted } }
+}
+pub fn Review.choose(mut r: Review, id: u64, wording: u64) {
+    if id < r.changes.len() && wording < r.changes[id].wordings.len() {
+        let value = r.changes[id].wordings[wording].clone()
+        r.changes[id].chosen = wording
+        r.changes[id].added = value
+    }
+}
+pub fn Review.result(r: Review) -> str {
+    let out = ""
+    let at = 0u64
+    for c in r.changes {
+        if c.decision == .Accepted {
+            out.push(r.draft[at..c.start])
+            out.push(c.added)
+            at = c.end
+        }
+    }
+    out.push(r.draft[at..r.draft.len()])
+    out
+}
+/// Last first keeps each UTF-8 range valid until its turn.
+pub fn Review.edits(r: Review) -> Vec<Edit> {
+    let out: Vec<Edit> = []
+    for c in r.changes {
+        if c.decision == .Accepted { out.push(Edit { start: c.start, end: c.end, text: c.added.clone() }) }
+    }
+    out.reverse()
+    out
+}
