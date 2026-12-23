@@ -34,6 +34,7 @@ xcrun() {
   shift 3
   "$shims/clang" -isysroot "$(sdk_path "$name")" "$@"
 }
+actool() { "$sdks/Developer/Platforms/iPhoneOS.platform/Developer/usr/bin/actool" "$@"; }
 # plutil -insert <key> -<type> <value> <file>
 plutil() {
   python3 - "$2" "${3#-}" "$4" "$5" <<'X'
