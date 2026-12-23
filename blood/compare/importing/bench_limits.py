@@ -52,6 +52,7 @@ def run_measured(cmd, stdin_bytes=None, timeout_s=90, mem_cap=MEM_CAP_BYTES):
         stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        start_new_session=True,
     )
     if stdin_bytes is not None:
         try:
@@ -96,9 +97,12 @@ def run_measured(cmd, stdin_bytes=None, timeout_s=90, mem_cap=MEM_CAP_BYTES):
         if time.monotonic() >= deadline:
             timed_out = True
             try:
-                p.kill()
+                os.killpg(p.pid, signal.SIGKILL)
             except ProcessLookupError:
-                pass
+                try:
+                    p.kill()
+                except ProcessLookupError:
+                    pass
             _, st, ru = os.wait4(p.pid, 0)
             status = st
             rusage = ru
