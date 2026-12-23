@@ -1,0 +1,155 @@
+namespace app
+
+pub fn draft_title(body: str) -> str {
+    let heading = core.documents.title(body)
+    if heading.is_empty() { "Untitled" } else { heading }
+}
+
+pub fn draft_words(body: str) -> u64 {
+    let count = 0u64
+    let inside = false
+    for i in 0u64..body.len() {
+        let b = body.byte(i)
+        let space = b == ' ' || b == '\n' || b == '\r' || b == '\t'
+        if !inside && !space { count += 1 }
+        inside = !space
+    }
+    count
+}
+
+/// Never turn an error into an empty document. If sync has replaced the base,
+/// preserve both versions and continue editing under the new local identity.
+pub fn checkpoint(dir: str, id: str, base: str, body: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if dir.is_empty() || id.is_empty() { fail std.sys.IoError { kind: .Invalid,path: dir.clone() } }
+    let docs = core.documents.Documents.new(dir)
+    let current = docs.read(id)?
+    if current == body { return id.clone() }
+    let dest = if current == base { id.clone() } else { docs.new_id()? }
+    docs.write(dest,body)?
+    dest
+}
+
+test "sync during typing forks a draft and subsequent edits follow the local copy" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let docs = core.documents.Documents.new("data")
+        docs.write("a","remote")?
+        let id = checkpoint("data","a","base","local")?
+        assert id != "a"
+        assert checkpoint("data",id,"local","local again")? == id
+        assert docs.read("a")? == "remote" && docs.read(id)? == "local again"
+        std.sys.Fs.make_dir_all("data/documents/$id.tmp")?
+        assert (try checkpoint("data",id,"local again","retry")) is .Err(_)
+        assert docs.read(id)? == "local again"
+    }
+}
+
+pub fn forget(db: native.Obj, key: str) needs { native.Apple } {
+    native.set(db,c"removeObjectForKey:",native.string(key))
+}
+
+pub fn draft_metadata(item: native.Obj, body: str) needs { native.Apple } {
+    let title = draft_title(body)
+    native.put(item,"title",native.string(title))
+    let start = body.find("\n") ?? body.len()
+    let end = body.floor_char_boundary(std.num.min(body.len(),start+500))
+    native.put(item,"excerpt",native.string(core.words.trim(body[start..end]).replace("\n"," ")))
+}
+
+pub fn draft_items(db: native.Obj, dir: str) needs { std.sys.Fs,native.Apple } {
+    native.put(db,"items2",native.make(c"NSMutableArray"))
+    let docs = core.documents.Documents.new(dir)
+    let cal = native.get(native.Apple.cls(c"NSCalendar"),c"currentCalendar")
+    let formatter = native.make(c"NSDateFormatter")
+    for doc in docs.list() {
+        let item = append_item(db,2,doc.id,if doc.title.is_empty() { "Untitled" } else { doc.title })
+        let when = native.date(doc.changed.ns.to_f64()/1e9)
+        native.set(formatter,c"setDateFormat:",native.string("d MMM yyyy"))
+        let day = if native.send(cal,c"isDateInToday:",when).bits() != 0 { "Today" }
+            else if native.send(cal,c"isDateInYesterday:",when).bits() != 0 { "Yesterday" }
+            else { native.text(native.send(formatter,c"stringFromDate:",when)) }
+        native.put(item,"writer.day",native.string(day))
+        native.put(item,"writer.time",native.string("${doc.changed.ns}"))
+        let fd = std.sys.Fs.open(docs.path(doc.id) ?? continue,.ReadNonBlockNoFollow) ?? continue
+        let bytes = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd,0,2048,mut bytes) ?? 0
+        std.sys.Fs.close_quiet(move fd)
+        let part = std.text.from_utf8_lossy(bytes.view_of())
+        if part.contains("\n") { draft_metadata(item,part) }
+    }
+    save(db,"dirty",1.0)
+}
+
+pub enum WriterIO { Load, Save, Create, Delete, Restore, History, Append, Clear }
+pub fn writer_store(db: native.Obj, op: WriterIO) -> bool needs { std.sys.Fs,std.sys.Clock,native.Apple } {
+    let dir = directory(db)
+    if dir.is_empty() { return false }
+    let docs = core.documents.Documents.new(dir)
+    let id = native.text(node(db,"writer.id"))
+    match op {
+        .Load => {
+            let file = docs.read(id) ?? return false
+            native.put(db,"writer.disk",native.string(file))
+            let path = "$dir/settings.json"
+            let raw = if std.sys.Fs.exists(path) ?? true { core.files.read(path) ?? return true } else { "{}" }
+            if patch(std.json.Cursor.new(raw),"document",std.json.encode(id)) is .Some(next) {
+                core.files.atomic(core.files.Destination { dir: dir.clone(),leaf: "settings.json",temp: "settings.tmp" },next) ?? issue(db,"Couldn’t remember the open draft.")
+            }
+        },
+        .Save => {
+            let edited = node(db,"writer.pending")
+            if edited == native.nil() { return false }
+            let key = checkpoint(dir,id,native.text(node(db,"writer.disk")),native.text(edited)) ?? return false
+            native.put(db,"writer.disk",edited)
+            if key != id {
+                native.put(db,"writer.id",native.string(key))
+                native.put(db,"writer.notice",native.string("The original changed. Saved your edits in a separate draft."))
+                draft_items(db,dir)
+                select_draft(db,key)
+            }
+        },
+        .Create => {
+            let key = docs.new_id() ?? return false
+            docs.write(key,"") ?? return false
+            draft_items(db,dir)
+            select_draft(db,key)
+        },
+        .Delete => {
+            let item = node(db,"writer.delete")
+            let key = native.text(node(item,"id"))
+            let old = docs.read(key) ?? return false
+            docs.remove(key) ?? return false
+            native.put(db,"writer.deleted",item)
+            native.put(db,"writer.restore",native.string(old))
+            if key == id { forget(db,"writer.id") }
+            draft_items(db,dir)
+        },
+        .Restore => {
+            let item = node(db,"writer.deleted")
+            let key = native.text(node(item,"id"))
+            if std.sys.Fs.exists(docs.path(key) ?? return false) ?? true { return false }
+            let ns = std.num.parse_i64(native.text(node(item,"writer.time"))) ?? return false
+            docs.restore(key,native.text(node(db,"writer.restore")),std.time.Timestamp { ns }) ?? return false
+            forget(db,"writer.deleted")
+            forget(db,"writer.restore")
+            draft_items(db,dir)
+            select_draft(db,key)
+        },
+        .History | .Append | .Clear => {
+            let history = core.conversation.Conversation.load(dir)
+            if op is .Append {
+                let turn = std.json.decode<core.conversation.Turn>(native.text(node(db,"ask.turn"))) ?? return false
+                history.push(turn)
+            }
+            if op is .Clear { history.turns = [] }
+            if !(op is .History) { history.save(dir) ?? return false }
+            native.put(db,"ask.history",native.string(std.json.encode(history)))
+        },
+    }
+    true
+}
+
+pub fn select_draft(db: native.Obj, id: str) needs { native.Apple } {
+    for i in 0u64..native.get(node(db,"items2"),c"count").bits() {
+        if native.text(node(entry(db,2,i),"id")) == id { save(db,"selection",i.to_f64()); return }
+    }
+}
