@@ -1270,6 +1270,419 @@ pub fn json_str_field_pub(bytes: [u8], key: str) -> Option<str> {
     }
 }
 
+priv layer DriverOffsetClock(offset_ns: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp {
+        let base = std.sys.Clock.wall().ns
+        std.time.Timestamp { ns: base + offset_ns }
+    }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        std.sys.Clock.zone_offset(t)?
+    }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+priv fn rpc_authorize(
+    url: str,
+    reader_slot: std.sync.Shared<std.sync.Mutex<StdinReader>>,
+) -> Option<str> needs { std.sys.Stdio } {
+    let ask = std.json.Writer.new()
+    ask.begin_object()
+    ask.field_str("rpc", "authorize")
+    ask.field_str("url", url)
+    ask.end_object()
+    write_stdout_line(ask.finish())
+    let cb_line = std.sync.Shared.with_mutex(reader_slot) { mut r => r.read_line() }?
+    json_str_field_pub(std.bytes.of_str(cb_line).view_of(), "callback_url")
+}
+
+priv fn rpc_control(
+    rpc: str,
+    method: str,
+    substr: str,
+    reader_slot: std.sync.Shared<std.sync.Mutex<StdinReader>>,
+) -> bool needs { std.sys.Stdio } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("rpc", rpc)
+    w.field_str("method", method)
+    w.field_str("substr", substr)
+    w.end_object()
+    write_stdout_line(w.finish())
+    let resp = std.sync.Shared.with_mutex(reader_slot) { mut r => r.read_line() }
+    resp is .Some(_)
+}
+
+priv fn bridge_sign_in(
+    client: sync.SyncClient,
+    name: str,
+    reader_slot: std.sync.Shared<std.sync.Mutex<StdinReader>>,
+) -> bool needs { sync.Transport, host.Hash, host.Random, host.Secrets, std.sys.Stdio, std.sys.Net } {
+    let sess_res = try client.begin_sign_in("inkling://callback", name)
+    let .Ok(sess) = sess_res else { return false }
+    defer sess.close()
+    let .Some(cb) = rpc_authorize(sess.url(), reader_slot) else { return false }
+    let fin = try client.finish_sign_in(sess, cb)
+    fin.is_ok()
+}
+
+/// Fault scenarios over the real local Cloudflare Workers (`server/` TS and `blood/server/` Wasm):
+/// two devices (both edit, delete vs edit, both rename, +-1 day clock skew), replies lost after
+/// the real Worker committed them to D1/KV, sign out mid-apply, sign out + sign in as another
+/// account (second Worker), and emoji / `?` draft filenames on disk.
+priv fn handle_worker_faults(line: str, reader_slot: std.sync.Shared<std.sync.Mutex<StdinReader>>) -> str needs { host.Hash, host.Random, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let bytes = std.bytes.of_str(line)
+    let server = json_str_field_pub(bytes.view_of(), "server") ?? return "{\"ok\":false,\"step\":\"server\"}"
+    let root = json_str_field_pub(bytes.view_of(), "root") ?? return "{\"ok\":false,\"step\":\"root\"}"
+
+    let keys0 = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys0)
+    let keys1 = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys1)
+    let day_ns: i64 = 86_400_000_000_000i64
+
+    provide { BridgeTransport(reader_slot), DummyPdfParser, importing.Article, books.import.NoImages } {
+        let d0 = std.path.join(root, "fdev0")
+        let d1 = std.path.join(root, "fdev1")
+        let docs0 = core.documents.Documents.new(d0)
+        let docs1 = core.documents.Documents.new(d1)
+        let lib0 = books.library.Library.open(std.path.join(d0, "library")) ?? return "{\"ok\":false,\"step\":\"lib0\"}"
+        let lib1 = books.library.Library.open(std.path.join(d1, "library")) ?? return "{\"ok\":false,\"step\":\"lib1\"}"
+        let c0 = sync.SyncClient.open_with_server(d0, "mac", server, false)
+        let c1 = sync.SyncClient.open_with_server(d1, "phone", server, false)
+
+        let ok0 = provide { core.store.MemoryKeys(keys0) } { bridge_sign_in(c0, "Mac Fault", reader_slot) }
+        if !ok0 { return "{\"ok\":false,\"step\":\"signin0\"}" }
+        let ok1 = provide { core.store.MemoryKeys(keys1) } { bridge_sign_in(c1, "Phone Fault", reader_slot) }
+        if !ok1 { return "{\"ok\":false,\"step\":\"signin1\"}" }
+
+        // 1. Seed docs + book on dev0, sync to dev1.
+        docs0.write("both_edit", "# Shared\nBase") ?? return "{\"ok\":false,\"step\":\"seed1\"}"
+        docs0.write("del_edit", "# Keep1\nBase") ?? return "{\"ok\":false,\"step\":\"seed2\"}"
+        docs0.write("edit_del", "# Keep2\nBase") ?? return "{\"ok\":false,\"step\":\"seed3\"}"
+        docs0.write("both_rename", "# Old Title\nSame body") ?? return "{\"ok\":false,\"step\":\"seed4\"}"
+        // User-left emoji & special-char filenames beside valid docs must NOT brick Worker sync!
+        docs0.write("📝-emoji", "Local emoji draft") ?? return "{\"ok\":false,\"step\":\"seed_emoji\"}"
+        docs0.write("both_edit?sneaky", "Should never overwrite both_edit") ?? return "{\"ok\":false,\"step\":\"seed_q\"}"
+        let bid = books.book.BookId.new("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
+        let book = books.book.Book {
+            id: bid.clone(),
+            title: "Worker Fault Book",
+            author: .Some("Author"),
+            format: .Epub,
+            parser: books.book.PARSER,
+            chapters: [books.book.Chapter { title: .Some("Ch 1"), text: "# Ch 1\n\nBook prose for highlights." }],
+            source: .None,
+        }
+        let _ = lib0.insert(book) ?? return "{\"ok\":false,\"step\":\"ins_book\"}"
+
+        let sync0_a = provide { core.store.MemoryKeys(keys0) } {
+            try { let p = c0.fetch()?; let _ = c0.apply(mut p, mut lib0, .None, [])?; true } catch { _ => false }
+        }
+        if !sync0_a { return "{\"ok\":false,\"step\":\"sync0_a\"}" }
+        let sync1_a = provide { core.store.MemoryKeys(keys1), DriverOffsetClock(-day_ns) } {
+            try { let p = c1.fetch()?; let _ = c1.apply(mut p, mut lib1, .None, [])?; true } catch { _ => false }
+        }
+        if !sync1_a { return "{\"ok\":false,\"step\":\"sync1_a\"}" }
+
+        // 2. Concurrent edits, delete vs edit (both orders), both rename, +-1 day clock skew!
+        docs0.write("both_edit", "# Shared\nFrom Mac") ?? return "{\"ok\":false,\"step\":\"m1\"}"
+        docs1.write("both_edit", "# Shared\nFrom Phone") ?? return "{\"ok\":false,\"step\":\"m2\"}"
+        docs0.remove("del_edit") ?? return "{\"ok\":false,\"step\":\"m3\"}"
+        docs1.write("del_edit", "# Keep1\nPhone edit beats Mac delete") ?? return "{\"ok\":false,\"step\":\"m4\"}"
+        docs0.write("edit_del", "# Keep2\nMac edit beats Phone delete") ?? return "{\"ok\":false,\"step\":\"m5\"}"
+        docs1.remove("edit_del") ?? return "{\"ok\":false,\"step\":\"m6\"}"
+        docs0.write("both_rename", "# Mac Title\nSame body") ?? return "{\"ok\":false,\"step\":\"m7\"}"
+        docs1.write("both_rename", "# Phone Title\nSame body") ?? return "{\"ok\":false,\"step\":\"m8\"}"
+
+        provide { DriverOffsetClock(-day_ns) } {
+            lib1.set_position(bid, books.book.Position { chapter: 0, fraction: 0.25f32 }) ?? return "{\"ok\":false,\"step\":\"pos1\"}"
+        }
+        provide { DriverOffsetClock(day_ns) } {
+            lib0.set_position(bid, books.book.Position { chapter: 0, fraction: 0.75f32 }) ?? return "{\"ok\":false,\"step\":\"pos0\"}"
+        }
+
+        for _ in 0u64..3 {
+            let s0 = provide { core.store.MemoryKeys(keys0), DriverOffsetClock(day_ns) } {
+                try { let p = c0.fetch()?; let _ = c0.apply(mut p, mut lib0, .None, [])?; true } catch { _ => false }
+            }
+            if !s0 { return "{\"ok\":false,\"step\":\"conv0\"}" }
+            let s1 = provide { core.store.MemoryKeys(keys1), DriverOffsetClock(-day_ns) } {
+                try { let p = c1.fetch()?; let _ = c1.apply(mut p, mut lib1, .None, [])?; true } catch { _ => false }
+            }
+            if !s1 { return "{\"ok\":false,\"step\":\"conv1\"}" }
+        }
+
+        let t0: Vec<str> = []
+        for d in docs0.list() { t0.push(docs0.read(d.id) ?? return "{\"ok\":false,\"step\":\"r0\"}") }
+        let t1: Vec<str> = []
+        for d in docs1.list() { t1.push(docs1.read(d.id) ?? return "{\"ok\":false,\"step\":\"r1\"}") }
+        for need in [
+            "# Shared\nFrom Mac", "# Shared\nFrom Phone",
+            "# Keep1\nPhone edit beats Mac delete", "# Keep2\nMac edit beats Phone delete",
+            "# Mac Title\nSame body", "# Phone Title\nSame body",
+        ] {
+            if !t0.contains(need) || !t1.contains(need) {
+                return "{\"ok\":false,\"step\":\"missing_text\",\"need\":${std.json.encode(need)}}"
+            }
+        }
+        if !t0.contains("Local emoji draft") || !t0.contains("Should never overwrite both_edit") {
+            return "{\"ok\":false,\"step\":\"emoji_or_q_lost\"}"
+        }
+        let .Some(e1) = lib1.entry(bid) else { return "{\"ok\":false,\"step\":\"lib1_book\"}" }
+        if e1.position.fraction < 0.7f32 { return "{\"ok\":false,\"step\":\"clock_pos\"}" }
+
+        // 3. Lost replies AFTER real Worker committed them to D1/KV!
+        // 3a. Lost reply on PUT /v1/documents/lost_doc (edit)
+        docs0.write("lost_doc", "Committed before reply dropped") ?? return "{\"ok\":false,\"step\":\"ld_w\"}"
+        if !rpc_control("drop_next_reply", "PUT", "/v1/documents/lost_doc", reader_slot) { return "{\"ok\":false,\"step\":\"rpc1\"}" }
+        let ld_drop = provide { core.store.MemoryKeys(keys0) } { try c0.fetch() }
+        if !ld_drop.is_err() { return "{\"ok\":false,\"step\":\"ld_not_err\"}" }
+        let ld_ok = provide { core.store.MemoryKeys(keys0) } {
+            try { let p = c0.fetch()?; let _ = c0.apply(mut p, mut lib0, .None, [])?; true } catch { _ => false }
+        }
+        if !ld_ok || (docs0.read("lost_doc") ?? "") != "Committed before reply dropped" {
+            return "{\"ok\":false,\"step\":\"ld_retry\"}"
+        }
+
+        // 3b. Lost reply on PUT /v1/documents/lost_doc (delete)
+        docs0.remove("lost_doc") ?? return "{\"ok\":false,\"step\":\"ld_rm\"}"
+        if !rpc_control("drop_next_reply", "PUT", "/v1/documents/lost_doc", reader_slot) { return "{\"ok\":false,\"step\":\"rpc2\"}" }
+        let del_drop = provide { core.store.MemoryKeys(keys0) } { try c0.fetch() }
+        if !del_drop.is_err() { return "{\"ok\":false,\"step\":\"del_not_err\"}" }
+        let del_ok = provide { core.store.MemoryKeys(keys0) } {
+            try { let p = c0.fetch()?; let _ = c0.apply(mut p, mut lib0, .None, [])?; true } catch { _ => false }
+        }
+        if !del_ok || (std.sys.Fs.exists(docs0.path("lost_doc") ?? "") ?? true) {
+            return "{\"ok\":false,\"step\":\"del_retry\"}"
+        }
+
+        // 3c. Lost reply on POST /v1/books/.../highlights
+        lib0.set_highlights(bid, [books.highlights.Highlight { chapter: 0, start: 0, end: 4, words: "Book", made: 7777 }]) ?? return "{\"ok\":false,\"step\":\"hl_set\"}"
+        if !rpc_control("drop_next_reply", "POST", "/highlights", reader_slot) { return "{\"ok\":false,\"step\":\"rpc3\"}" }
+        let hl_drop = provide { core.store.MemoryKeys(keys0) } { try c0.fetch() }
+        if !hl_drop.is_err() { return "{\"ok\":false,\"step\":\"hl_not_err\"}" }
+        let hl_ok = provide { core.store.MemoryKeys(keys0) } {
+            try { let p = c0.fetch()?; let _ = c0.apply(mut p, mut lib0, .None, [])?; true } catch { _ => false }
+        }
+        if !hl_ok { return "{\"ok\":false,\"step\":\"hl_retry\"}" }
+        let hl_sync1 = provide { core.store.MemoryKeys(keys1) } {
+            try { let p = c1.fetch()?; let _ = c1.apply(mut p, mut lib1, .None, [])?; true } catch { _ => false }
+        }
+        if !hl_sync1 || lib1.highlights(bid).len() != 1 { return "{\"ok\":false,\"step\":\"hl_on_dev1\"}" }
+
+        // 4. Sign out in the middle of an apply (between fetch and apply)!
+        docs1.remove("both_edit") ?? return "{\"ok\":false,\"step\":\"mid_rm\"}"
+        let mid_s1 = provide { core.store.MemoryKeys(keys1) } {
+            try { let p = c1.fetch()?; let _ = c1.apply(mut p, mut lib1, .None, [])?; true } catch { _ => false }
+        }
+        if !mid_s1 { return "{\"ok\":false,\"step\":\"mid_s1\"}" }
+        let mid_aborted = provide { core.store.MemoryKeys(keys0) } {
+            let p_res = try c0.fetch()
+            match p_res {
+                .Ok(pending) => {
+                    let _ = try c0.sign_out()
+                    (try c0.apply(mut pending, mut lib0, .None, [])) == .Err(sync.ClientError.SignedOut)
+                }
+                .Err(_) => false
+            }
+        }
+        if !mid_aborted || !(std.sys.Fs.exists(docs0.path("both_edit") ?? "") ?? false) {
+            return "{\"ok\":false,\"step\":\"mid_signout_failed\"}"
+        }
+
+        // 5. Sign into a SECOND fresh Account/Worker after sign_out -> local drafts MUST NOT be deleted!
+        if !rpc_control("switch_worker", "", "", reader_slot) { return "{\"ok\":false,\"step\":\"rpc_switch\"}" }
+        let c0_acct2 = sync.SyncClient.open_with_server(d0, "mac", server, false)
+        let ok_a2 = provide { core.store.MemoryKeys(keys0) } { bridge_sign_in(c0_acct2, "Mac Acct 2", reader_slot) }
+        if !ok_a2 { return "{\"ok\":false,\"step\":\"signin_acct2\"}" }
+        let sync_a2 = provide { core.store.MemoryKeys(keys0) } {
+            try { let p = c0_acct2.fetch()?; let _ = c0_acct2.apply(mut p, mut lib0, .None, [])?; true } catch { _ => false }
+        }
+        if !sync_a2 { return "{\"ok\":false,\"step\":\"sync_acct2\"}" }
+        if !(std.sys.Fs.exists(docs0.path("both_edit") ?? "") ?? false) || (docs0.list().len() < 6) {
+            return "{\"ok\":false,\"step\":\"acct2_deleted_drafts\"}"
+        }
+
+        "{\"ok\":true,\"fault_checks\":5}"
+    }
+}
+
+priv fn pad64_hex(prefix: str) -> str {
+    let out = prefix.clone()
+    while out.len() < 64 { out.push("0") }
+    out[0..64].clone()
+}
+
+priv fn handle_kill_churn(line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, host.Hash, host.Random } {
+    let bytes = std.bytes.of_str(line)
+    let root = json_str_field_pub(bytes.view_of(), "root") ?? return "{\"ok\":false,\"step\":\"root\"}"
+    let server_file = json_str_field_pub(bytes.view_of(), "server_file") ?? return "{\"ok\":false,\"step\":\"server_file\"}"
+    let r = json_str_field_pub(bytes.view_of(), "round") ?? "0"
+
+    let fake = sync.Fake.at(server_file)
+    defer fake.close()
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+
+    provide { core.store.MemoryKeys(keys), sync.FakeTransport(fake), books.import.NoImages, DummyPdfParser, importing.Article } {
+        let docs = core.documents.Documents.new(root)
+        let lib_dir = std.path.join(root, "library")
+        let lib = books.library.Library.open(lib_dir) ?? return "{\"ok\":false,\"step\":\"open_lib\"}"
+        let client = sync.SyncClient.open_fake(root, "mac")
+        let sess = client.begin_sign_in("inkling://callback", "mac") ?? return "{\"ok\":false,\"step\":\"begin\"}"
+        defer sess.close()
+        let .Some(cb) = client.fake_callback_url(sess.url()) else { return "{\"ok\":false,\"step\":\"cb\"}" }
+        client.finish_sign_in(sess, cb) ?? return "{\"ok\":false,\"step\":\"finish\"}"
+
+        // Step 1: Create draft + ephemeral draft and sync to server.
+        docs.write("k_${r}_1", "# Round $r\n\nDurable draft text $r") ?? return "{\"ok\":false,\"step\":\"w1\"}"
+        docs.write("eph_$r", "Ephemeral $r") ?? return "{\"ok\":false,\"step\":\"w_eph\"}"
+        let p1 = client.fetch() ?? return "{\"ok\":false,\"step\":\"f1\"}"
+        let _ = client.apply(mut p1, mut lib, .None, []) ?? return "{\"ok\":false,\"step\":\"a1\"}"
+        write_stdout_line("{\"committed\":\"draft_add\"}")
+
+        // Step 2: Delete ephemeral locally, edit draft locally + remotely (conflict!), sync!
+        docs.remove("eph_$r") ?? return "{\"ok\":false,\"step\":\"rm_eph\"}"
+        docs.write("k_${r}_1", "# Round $r\n\nLocal edit $r") ?? return "{\"ok\":false,\"step\":\"w2\"}"
+        fake.with { mut s =>
+            let doc = s.documents.get_cloned("k_${r}_1") ?? sync.FakeDoc {}
+            doc.version += 1; doc.saved_at += 100; doc.text = "# Round $r\n\nRemote edit $r"
+            s.documents.insert("k_${r}_1", doc)
+        }
+        let p2 = client.fetch() ?? return "{\"ok\":false,\"step\":\"f2\"}"
+        let _ = client.apply(mut p2, mut lib, .None, []) ?? return "{\"ok\":false,\"step\":\"a2\"}"
+        write_stdout_line("{\"committed\":\"conflict_and_del\"}")
+
+        // Step 3: Insert book + highlight, set position & archived, sync!
+        let bid_s = pad64_hex("ab${r}cd")
+        let bid = books.book.BookId.new(bid_s)
+        let book = books.book.Book {
+            id: bid.clone(),
+            title: "Book $r",
+            author: .Some("Writer"),
+            format: .Epub,
+            parser: books.book.PARSER,
+            chapters: [books.book.Chapter { title: .Some("Ch 1"), text: "# Ch 1\n\nProse for round $r." }],
+            source: .None,
+        }
+        let _ = lib.insert(book) ?? return "{\"ok\":false,\"step\":\"ins_book\"}"
+        lib.set_highlights(bid, [books.highlights.Highlight { chapter: 0, start: 0, end: 5, words: "Prose", made: 1000 }]) ?? return "{\"ok\":false,\"step\":\"set_hl\"}"
+        lib.set_position(bid, books.book.Position { chapter: 0, fraction: 0.62f32 }) ?? return "{\"ok\":false,\"step\":\"set_pos\"}"
+        lib.set_archived(bid, true) ?? return "{\"ok\":false,\"step\":\"set_arc\"}"
+        let p3 = client.fetch() ?? return "{\"ok\":false,\"step\":\"f3\"}"
+        let _ = client.apply(mut p3, mut lib, .None, []) ?? return "{\"ok\":false,\"step\":\"a3\"}"
+        write_stdout_line("{\"committed\":\"book_hl_pos_arc\"}")
+
+        // Step 4: Save settings.
+        let settings = core.store.Settings.load(root)
+        settings.provider = .Gemini
+        settings.document = .Some("k_${r}_1")
+        settings.save(root) ?? return "{\"ok\":false,\"step\":\"save_set\"}"
+        write_stdout_line("{\"committed\":\"settings\"}")
+
+        // Step 5: Stage incoming article, fetch, apply, settle.
+        let html = "<!doctype html><html><head><title>Kill Art $r</title></head><body><article><h1>Kill Art $r</h1><p>Long enough article prose for round $r so readability keeps every single paragraph cleanly and without dropping words from the text.</p></article></body></html>"
+        let _ = fake.stage_incoming("save", "queue", "https://kill.example/$r", .Some("Kill Art $r"), std.bytes.of_str(html).view_of())
+        let p4 = client.fetch() ?? return "{\"ok\":false,\"step\":\"f4\"}"
+        let _ = client.apply(mut p4, mut lib, .None, []) ?? return "{\"ok\":false,\"step\":\"a4\"}"
+        let p5 = client.fetch() ?? return "{\"ok\":false,\"step\":\"f5\"}"
+        let _ = client.apply(mut p5, mut lib, .None, []) ?? return "{\"ok\":false,\"step\":\"a5\"}"
+        write_stdout_line("{\"committed\":\"incoming\"}")
+
+        "{\"ok\":true,\"done\":true}"
+    }
+}
+
+priv fn handle_kill_verify(line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, host.Hash, host.Random } {
+    let bytes = std.bytes.of_str(line)
+    let root = json_str_field_pub(bytes.view_of(), "root") ?? return "{\"ok\":false,\"step\":\"root\"}"
+    let server_file = json_str_field_pub(bytes.view_of(), "server_file") ?? return "{\"ok\":false,\"step\":\"server_file\"}"
+    let r = json_str_field_pub(bytes.view_of(), "round") ?? "0"
+    let stage = json_str_field_pub(bytes.view_of(), "stage") ?? ""
+
+    // 1. Every persisted JSON file that exists MUST parse cleanly (zero truncated/corrupt files!).
+    let lib_dir = std.path.join(root, "library")
+    let lib_json_path = std.path.join(lib_dir, "library.json")
+    if std.sys.Fs.exists(lib_json_path) ?? false {
+        let lb = std.sys.Fs.read(lib_json_path) ?? return "{\"ok\":false,\"step\":\"read_lib_json\"}"
+        let _ = books.library.decode_index_bytes(lb.view_of()) ?? return "{\"ok\":false,\"step\":\"corrupt_lib_json\"}"
+    }
+    let sync_json_path = std.path.join(root, "sync.json")
+    if std.sys.Fs.exists(sync_json_path) ?? false {
+        let sb = std.sys.Fs.read(sync_json_path) ?? return "{\"ok\":false,\"step\":\"read_sync_json\"}"
+        let _ = sync.DocState.from_json_bytes(sb.view_of()) ?? return "{\"ok\":false,\"step\":\"corrupt_sync_json\"}"
+    }
+    let set_json_path = std.path.join(root, "settings.json")
+    if std.sys.Fs.exists(set_json_path) ?? false {
+        let st_txt = core.files.read(set_json_path) ?? return "{\"ok\":false,\"step\":\"read_settings_json\"}"
+        let cur = std.json.Cursor.new(st_txt)
+        let ok_json = try { cur.skip_value()?; cur.at_end() } catch { _ => false }
+        if !ok_json { return "{\"ok\":false,\"step\":\"corrupt_settings_json\"}" }
+    }
+    let hl_dir = std.path.join(lib_dir, "highlights")
+    if std.sys.Fs.exists(hl_dir) ?? false {
+        for f in (std.sys.Fs.list(hl_dir) ?? []) {
+            if !f.name.ends_with(".json") { continue }
+            let hb = std.sys.Fs.read(std.path.join(hl_dir, f.name)) ?? return "{\"ok\":false,\"step\":\"read_hl_json\"}"
+            let _ = books.highlights.decode_file_bytes(hb.view_of()) ?? return "{\"ok\":false,\"step\":\"corrupt_hl_json\"}"
+        }
+    }
+
+    // 2. Restart cleanly and run 2 sync passes.
+    let fake = sync.Fake.at(server_file)
+    defer fake.close()
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+
+    provide { core.store.MemoryKeys(keys), sync.FakeTransport(fake), books.import.NoImages, DummyPdfParser, importing.Article } {
+        let docs = core.documents.Documents.new(root)
+        let lib = books.library.Library.open(lib_dir) ?? return "{\"ok\":false,\"step\":\"reopen_lib\"}"
+        let client = sync.SyncClient.open_fake(root, "mac")
+        let sess = client.begin_sign_in("inkling://callback", "mac") ?? return "{\"ok\":false,\"step\":\"v_begin\"}"
+        defer sess.close()
+        let .Some(cb) = client.fake_callback_url(sess.url()) else { return "{\"ok\":false,\"step\":\"v_cb\"}" }
+        client.finish_sign_in(sess, cb) ?? return "{\"ok\":false,\"step\":\"v_finish\"}"
+
+        for _ in 0u64..2 {
+            let p = client.fetch() ?? return "{\"ok\":false,\"step\":\"v_fetch\"}"
+            let _ = client.apply(mut p, mut lib, .None, []) ?? return "{\"ok\":false,\"step\":\"v_apply\"}"
+        }
+
+        // 3. Check invariants for every stage committed before SIGKILL!
+        let texts: Vec<str> = []
+        for d in docs.list() { texts.push(docs.read(d.id) ?? return "{\"ok\":false,\"step\":\"v_read_doc\"}") }
+
+        if stage == "conflict_and_del" || stage == "book_hl_pos_arc" || stage == "settings" || stage == "incoming" {
+            if std.sys.Fs.exists(docs.path("eph_$r") ?? "") ?? true {
+                return "{\"ok\":false,\"step\":\"resurrected_eph_$r\"}"
+            }
+            if !texts.contains("# Round $r\n\nLocal edit $r") || !texts.contains("# Round $r\n\nRemote edit $r") {
+                return "{\"ok\":false,\"step\":\"lost_conflict_$r\"}"
+            }
+        }
+        if stage == "book_hl_pos_arc" || stage == "settings" || stage == "incoming" {
+            let bid = books.book.BookId.new(pad64_hex("ab${r}cd"))
+            let .Some(e) = lib.entry(bid) else { return "{\"ok\":false,\"step\":\"lost_book_$r\"}" }
+            if e.position.fraction < 0.55f32 { return "{\"ok\":false,\"step\":\"lost_pos_$r\"}" }
+            if e.archived == 0 { return "{\"ok\":false,\"step\":\"lost_arc_$r\"}" }
+            let hls = lib.highlights(bid)
+            if hls.is_empty() || hls[0].words != "Prose" { return "{\"ok\":false,\"step\":\"lost_hl_$r\"}" }
+        }
+        if stage == "settings" || stage == "incoming" {
+            let s = core.store.Settings.load(root)
+            if s.provider != .Gemini || s.document != .Some("k_${r}_1") {
+                return "{\"ok\":false,\"step\":\"lost_settings_$r\"}"
+            }
+        }
+        if stage == "incoming" {
+            let art_id = books.import.article_id("https://kill.example/$r")
+            if lib.entry(art_id) is .None { return "{\"ok\":false,\"step\":\"lost_incoming_$r\"}" }
+        }
+    }
+    "{\"ok\":true}"
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -1301,6 +1714,12 @@ pub fn main() -> u8 {
                     handle_cross_read(line)
                 } else if mode == "worker_bridge" {
                     handle_worker_bridge(line, reader_slot)
+                } else if mode == "worker_faults" {
+                    handle_worker_faults(line, reader_slot)
+                } else if mode == "kill_churn" {
+                    handle_kill_churn(line)
+                } else if mode == "kill_verify" {
+                    handle_kill_verify(line)
                 } else {
                     "{\"error\":\"unknown_mode\"}"
                 }
