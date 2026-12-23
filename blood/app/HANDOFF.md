@@ -19,14 +19,19 @@ navigation bar. Do not change the Swift journeys to accept the port.
   recognizer delegate before handling page turns.
 - Library loads the current chapter. Documents reads and writes Markdown.
   Settings edits settings.json without dropping fields. Ask uses a worker
-  and request-local sink. Sync remains Offline. Connect the sync service
-  in services.blood when its implementation is available. The live
+  and request-local sink. Sync uses SyncClient on a serial worker. The
+  writer and sync now share the comparison and rename lock. Apply reads
+  the live editor state on the main queue as described in README.md. The live
   Keychain, real data and paid providers were deliberately never tested.
 - Only the isolated runner may upload a work branch. From the repository
   root use `blood/ci/mac-run.sh app 'blood/compare/app/runner.sh'` if
   authorized. This builds both references without any old Mac paths or
   cached bindings. Only publish demo data. Mac stress is a separate run
   with `books/fetch-fixtures.sh && cd blood && app/snap.sh mac stress`.
+
+- The Sources and Profile stack, pin editor, settings, account, shared
+  link queue and list gestures now have Blood implementations. See
+  compare/app/RESULTS.md for the scope of the journey and visual checks.
 
 ## Remaining work
 
@@ -35,27 +40,20 @@ navigation bar. Do not change the Swift journeys to accept the port.
   attachments on iPhone, images in the Mac prose, playback, highlights,
   chapter navigation and rich gestures. Playback and highlights toolbar
   controls are disabled until those actions exist.
-- Writing opens a read-only document preview. PageJourneys.swift enters
-  the editor at scrollARowUnderTheSwipe. That portion needs editing,
-  keyboard Done, text selection, Ask suggestions and the horizontal
-  wordings row. Do not alias a preview as an editor.
-- Profile and Sources provide native navigation and section rows. Only
-  Sources and Appearance open from Profile. Pinned screens other than
-  Appearance still need their own views. Full settings, pin editing,
-  provider configuration and source imports belong to those screens.
-  Ask shows a composer and response. Conversation history, citations
-  and suggestion rows are still outstanding.
-- Filter scrubbing follows the nearest word. It does not interpolate
-  adjacent lists continuously. The native title, control groups, row
-  spacing, line motion, glass and typography still need visual work.
-  The AppKit screenshot includes a real window kept off screen.
+- Writing now opens the native editor. See WRITER.md for TextKit, Ask,
+  review and citation contracts. At 86d7787 the page journey got through
+  the editor and the wordings carousel. The final rightward drag at the
+  start of the carousel failed at PageJourneys.swift line 139.
+- Filter scrubbing now interpolates adjacent lists. Native controls, row
+  metrics, type weights and artwork still differ from Swift. The AppKit
+  harness captures windows offscreen.
 
-## Final phone run
+## Original shell phone run
 
 On 140bb79 the four unchanged journeys reached all the shell assertions.
 Inbox narrowing, the tab line and missing artwork passed end to end.
 The page journey failed only on PageJourneys.swift line 113, waiting for
-the writer editor. Continue there when the writer and Ask controls exist.
+the writer editor. The newer run is recorded above.
 Keep app job completion named ink_job_complete. The NSURLSession delegate
 already exports ink_complete, which takes five arguments. A duplicate
 export stalled saves despite passing source checks.

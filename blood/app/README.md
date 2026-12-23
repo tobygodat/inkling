@@ -31,7 +31,7 @@ pub fn example_action(db: native.Obj) needs { native.Apple } {
 }
 ```
 
-Reserve tags 100–999 for new actions. Tags 1000 and above open catalog
+Tags 600–899 belong to Profile, Settings, Sources and Account. Tags 1000 and above open catalog
 rows. `place` uses a top-left origin on both platforms. Use `baseline` for
 label/value pairs. `Layout` includes Dynamic Type, safe areas, keyboard and
 dock. Mount once, update on state changes and hide inactive views. A
@@ -48,10 +48,15 @@ one reload. Use its stable `id` across reloads.
 | registry.blood, sidebar.blood | Screen order, phone dock and Mac sidebar |
 | state.blood, layout.blood | Page transition, scroll intent and geometry |
 | header.blood, narrowing.blood | Root navigation item, search, filters and removable chips |
-| shortcuts.blood, profile.blood | Pinned destinations, tab state and native pushes |
+| shortcuts.blood, profile.blood, customize.blood | Pinned destinations, tab state and native pushes |
+| collection.blood, scrub.blood, archive.blood | UIKit collection document, adjacent filter pages and row actions |
+| account.blood, account_form.blood, oauth.blood | Serialized account operations, sync and system sign-in |
+| source_jobs.blood, source_import.blood, source_store.blood | Worker, pagination, native library adapter and fixture transport |
+| preferences.blood, mac_settings.blood, portrait.blood | Settings screens and device-local profile portrait |
+| shared_inbox.blood, ../share | App Group queue consumer and extension |
 | list.blood, catalog.blood | Visible rows, filtering and on-disk metadata |
-| detail.blood | Single-chapter or document preview for later reader and writer work |
-| overlays.blood, jobs.blood | Save Link and Ask controls, request submission and completion |
+| detail.blood, writer.blood, writer_model.blood | Chapter preview, native editor and document storage |
+| overlays.blood, jobs.blood, ask.blood, ask_model.blood | Save Link, Ask and request completion |
 | settings.blood, demo.blood | Lossless settings edits and opt-in demo imports |
 
 Use `go(root,1.0)` to open a page and `go(root,0.0)` to return. `travel`
@@ -65,8 +70,54 @@ the shell. Keep those pushes out of the custom page pan.
 `services.blood` owns the `Services` bundle. Library projects
 `books.library` and `core.documents` into window-owned metadata arrays.
 `Documents.read/write` propagate file errors. Settings uses `core.store`
-and patches only the changed JSON fields on a fresh read. Sync still uses
-`Offline`. Ask adds a request-local `core.ai.Events` sink on the worker.
+and patches only the changed JSON fields on a fresh read. API keys and
+source tokens use `native.Keychain`. Source tokens use a separate service
+and stay on the device. A temporary data directory, snapshots, fake AI or
+memory keys select isolated credentials and fake transports.
+
+`account_job` serializes operations on a dispatch worker. `SyncClient.fetch`
+prepares a delivery there. `landed` takes ownership on the main queue,
+reopens the latest library under the index lock and calls `apply`. Only
+successful applies can add receipts to `account.settled`. The next fetch
+offers them to the server. Unacknowledged receipts survive for retry.
+While signed out, the account worker only accepts a sign-in request.
+A rejected session clears the connection and feeds. A background sync
+error sets the Ink stopped indicator in the sidebar or Profile. Feed
+and Readwise actions have separate error messages.
+
+The editor and sync share the index lock. `Shelf.writer` holds it across
+the disk comparison and atomic rename, then schedules sync after a save,
+creation, deletion or restore. Before applying, the main queue reads the
+current editor ID and open page, dirty flag, marked text, review state
+and active Ask request. A dock drag or pin change runs the same checkpoint
+as a tap. While a shortcut covers Writing, the saved Writing page still
+protects its open draft from deletion. Unsaved or busy drafts defer
+replacement. The next sync reconciles edits and
+preserves both bodies in a conflict. A remote change to the clean open
+draft sets `writer.reload`. Applied IDs are also in `account.touched`.
+
+Ask's provider and missing-key controls go directly to AI Provider in
+Settings. The offscreen account proof exercises that path with fake keys
+and delivers a remote edit before the native editor's checkpoint.
+
+`request_import` serializes local source catalog writes. Each page saves
+its cursor and the set of missing Readwise documents. A manual refresh
+also retries skipped IDs. The fixture transport reads only SourceFixtures
+in the temporary folder. Source imports and sync reopen the library under
+the same lock before modifying its index. Automatic live source updates
+require sign-in. A user can still request imports or refreshes directly.
+Local fixture reads can resume interrupted imports without a live account.
+
+The iPhone build embeds InklingShare. Both bundles use the app's
+`InklingAppGroup` value. The build renders a shared
+entitlement file beside the unsigned products and embeds the group in
+both Simulator executables. The device app and its extension require
+the same group when provisioned.
+The extension queues one validated web URL. The app downloads it and
+removes the queue file after saving. Temporary runs only consume the
+isolated proof bundle's group with `INKLING_TEST_SHARE=1`.
+
+Ask adds a request-local `core.ai.Events` sink on the worker.
 Opening the composer does not send anything. Live submission uses the
 selected provider, native Keychain and URLSession. Headless submission
 uses a fake answer. Headless link fetches accept only loopback fixtures.
@@ -83,6 +134,9 @@ main queue. Never inspect the root or window store from a worker.
 - `compare/app/compare.sh` runs Swift/Blood travel, dock and folding
   comparisons, checks the demo against Swift and exercises missing artwork
   offline. The portable driver uses a test hash. The app uses CommonCrypto.
+- `INKLING_PROVE_ACCOUNT=1 app/snap.sh mac` also stages two demo feeds, a
+  newsletter and a saved link. It exercises sign-in, settlement, feeds,
+  Readwise and sign-out against the temporary fake server.
 - `app/snap.sh mac stress` renders Light, Dark, Settings and a compact resize,
   then runs 1,000 cycles with zombies and leaks on macOS.
 - With `../books/fetch-fixtures.sh` complete, `app/snap.sh iphone` runs
@@ -101,3 +155,19 @@ Swift is on the left. The script reads Xcode's attachment manifests and
 compares every RGB pixel in sRGB without scaling or cropping. It fails for
 missing captures or differing sizes. For partial runs pass individual
 Swift and Blood PNG paths in pairs instead of `--run`.
+
+For paired Mac captures, set `INKLING_MAC_LISTS=1` on
+`blood/compare/app/runner.sh` at the repository root. It builds just the
+Mac slice and runs Swift's screen and account methods plus the Blood
+offscreen harness. On phone runs, `INKLING_STILLS=1` keeps the attachment
+manifest and PNGs without transferring recordings or result bundles.
+
+Set `INKLING_PHONE_SETTINGS=1` on the same runner to run ShellPictures
+and SettingsPictures against both executables. This covers Profile,
+tab editing, Sources, Provider, Archive, Highlights, density, Library
+and Inbox before opening a reader. Supply additional unmodified
+PhoneSnapshots methods as arguments for the Blood half. The standalone
+captures are separate from the main every-screen journey.
+Compare the 20 corresponding phone captures with
+`uv run --no-project --with pillow python compare/app/pixels.py --phone-settings out/mac-run/RUN_ID --pairs out/phone-pairs`.
+The script fails if either run lacks a requested screen.

@@ -1,0 +1,294 @@
+namespace app
+
+pub layer Entropy: host.Random needs { native.Security } {
+    fn fill(mut out: [u8]) -> bool { native.random_bytes(mut out) }
+}
+pub layer DemoKeys(keys: native.Obj): host.Secrets needs { native.Apple } {
+    fn get(name: str) -> Option<str> fails { host.SecretError } {
+        if node(keys,name) == native.nil() { .None } else { .Some(native.text(node(keys,name))) }
+    }
+    fn set(name: str, value: str) fails { host.SecretError } { native.put(keys,name,native.string(value)) }
+    fn remove(name: str) fails { host.SecretError } { native.set(keys,c"removeObjectForKey:",native.string(name)) }
+}
+pub fn isolated() -> bool needs { native.Apple } {
+    let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"),c"processInfo"),c"environment")
+    native.snapshots() || node(env,"INKLING_DATA_DIR") != native.nil() || node(env,"INKLING_FAKE_AI") != native.nil() || node(env,"INKLING_MEMORY_KEYS") != native.nil()
+}
+
+priv struct Delivery { client: sync.SyncClient, pending: sync.PendingSync }
+priv fn problem(e: sync.ClientError) -> str {
+    match e {
+        .SignedOut => "The sign-in has ended. Sign in again."
+        .Cancelled => ""
+        .Keychain { message } => message.clone()
+        .Io { message } => message.clone()
+        .Sync { message } => message.clone()
+    }
+}
+
+priv fn perform(job: native.Obj) needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, host.Random, host.Hash, host.Secrets, sync.Transport, books.import.ArticleParser, books.import.PdfParser, books.import.ImageFetcher, Events } fails { sync.ClientError } {
+    let op = native.text(node(job,"account.op"))
+    let dir = directory(job)
+    let input = native.text(node(job,"account.input"))
+    let client = sync.SyncClient.open_with_server(dir,if native.phone() { "phone" } else { "mac" },if isolated() { sync.FAKE_SERVER } else { sync.SERVER },isolated())
+    if op == "out" { client.sign_out()?; return }
+    if op == "in" {
+        if !client.headless && !native.phone() {
+            let session = client.begin_loopback_sign_in("Inkling for Mac")?
+            native.post(native.url(session.url()),Events.browser())
+            client.wait_and_finish_loopback(move session)?
+        } else {
+            let session = client.begin_sign_in("inkling://callback","Inkling for iPhone")?
+            defer session.close()
+            let callback = client.fake_callback_url(session.url()) ?? authenticate(job,session.url())?
+            client.finish_sign_in(session,callback)?
+        }
+    }
+    if !client.is_signed_in() { fail sync.ClientError.SignedOut }
+    if op == "connect" || op == "disconnect" {
+        let connected = if op == "connect" { client.connect_readwise(input)? } else { client.disconnect_readwise()? }
+        save(job,"account.connected",if connected { 1.0 } else { 0.0 })
+        return
+    }
+    if op == "follow" { let _ = client.follow_feed(input)? }
+    if op == "unfollow" { client.unfollow_feed(input)? }
+    if op == "follow" || op == "unfollow" || op == "feeds" {
+        let feeds = native.make(c"NSMutableArray")
+        for feed in client.feeds()? {
+            let item = native.make(c"NSMutableDictionary")
+            native.put(item,"title",native.string(feed.title))
+            native.put(item,"url",native.string(feed.url))
+            native.put(item,"id",native.string(feed.id))
+            native.put(item,"error",native.string(feed.last_error ?? ""))
+            native.set(feeds,c"addObject:",item)
+        }
+        native.put(job,"account.feeds",feeds)
+        return
+    }
+    let settled = node(job,"account.settled")
+    for i in 0u64..native.get(settled,c"count").bits() {
+        let row = native.send(settled,c"objectAtIndex:",native.num(i))
+        client.settled.push(sync.Settled { path: native.text(node(row,"path")),book: books.book.BookId.new(native.text(node(row,"id"))) })
+    }
+    let pending = client.fetch()?
+    // A shared Blood box crosses the dispatch queue once. Never box credentials in NSNumber.
+    let handle = std.hot.box_new_shared(Delivery { client, pending })
+    native.put(job,"account.delivery",native.send(native.Apple.cls(c"NSNumber"),c"numberWithUnsignedLongLong:",native.num(handle)))
+}
+
+@c_fn("ink_account_worker")
+pub fn account_worker(move job: native.Obj) {
+    provide { Services, native.Apple, Events, Entropy, importing.Pdf } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        let result = if isolated() {
+            let fake = sync.Fake.at("${directory(job)}/fake-server.json")
+            defer fake.close()
+            provide { DemoKeys(node(job,"account.keys")), sync.FakeTransport(fake), sync.TransportImageFetcher, importing.Article } { try perform(job) }
+        } else { provide { sync.Net, sync.TransportImageFetcher, importing.Article } { try perform(job) } }
+        if result is .Err(e) {
+            native.put(job,"account.error",native.string(problem(e)))
+            if e is .SignedOut { save(job,"account.expired",1.0) }
+        }
+        let signed = if isolated() { provide { DemoKeys(node(job,"account.keys")) } { core.store.Secret.ServerSignIn.has() } }
+            else { core.store.Secret.ServerSignIn.has() }
+        save(job,"account.signed",if signed { 1.0 } else { 0.0 })
+        native.set(job,c"removeObjectForKey:",native.string("account.input"))
+        native.post(job,Events.landed())
+    }
+}
+
+priv fn apply_delivery(db: native.Obj, mut d: Delivery) needs { native.Apple, host.Hash, host.Secrets, std.sys.Fs, std.sys.Clock } fails { sync.ClientError } {
+    lock_index()
+    defer unlock_index()
+    let lib = open_library("${directory(db)}/library") ?? fail sync.ClientError.Io { message: "Couldn’t open the library." }
+    // Inspect TextKit only on the main queue, after the fetch. A keystroke,
+    // marked text, review or question may have started while it was away.
+    let id = native.text(node(db,"writer.id"))
+    let draft = SyncDraft {
+        id: id.clone(),
+        open: draft_open(value(db,"tab"),value(db,"pin"),value(db,"page"),value(db,"page2")),
+        dirty: value(db,"writer.dirty") > 0.0,
+        marked: composing(node(db,"writer.editor")),
+        reviewing: value(db,"review.active") > 0.0,
+        asking: node(db,"ask.token") != native.nil(),
+    }
+    let report = apply_with_writer(mut d.client,mut d.pending,mut lib,draft)?
+    if report.touched_docs.contains(id) { save(db,"writer.reload",1.0) }
+    let changed = native.make(c"NSMutableArray")
+    for id in report.touched_docs { native.set(changed,c"addObject:",native.string(id)) }
+    native.put(db,"account.touched",changed)
+    // Only a successful apply has durably indexed the incoming articles. Carry
+    // refusals and new receipts over to the next fetch, never the interim list.
+    let settled = native.make(c"NSMutableArray")
+    for item in d.client.settled {
+        let row = native.make(c"NSMutableDictionary")
+        native.put(row,"path",native.string(item.path))
+        native.put(row,"id",native.string(item.book.value))
+        native.set(settled,c"addObject:",row)
+    }
+    native.put(db,"account.settled",settled)
+    save(db,"account.connected",if report.readwise_connected { 1.0 } else { 0.0 })
+    if report.imported_count > 0 { sync_soon(db) }
+}
+
+@c_fn("ink_account_landed")
+pub fn landed(move job: native.Obj) {
+    provide { Services, native.Apple, Events } {
+        defer native.Apple.release(job)
+        let root = node(job,"root")
+        let db = store(root)
+        let op = native.text(node(job,"account.op"))
+        save(db,"account.busy",0.0)
+        let expired = value(job,"account.expired") != 0.0
+        save(db,"account.signed",if expired { 0.0 } else { value(job,"account.signed") })
+        if node(job,"account.delivery") != native.nil() {
+            let handle = native.get(node(job,"account.delivery"),c"unsignedLongLongValue").bits()
+            let d: Delivery = std.hot.box_into_inner(handle)
+            let applied = if isolated() { provide { DemoKeys(node(job,"account.keys")) } { try apply_delivery(db,mut d) } }
+                else { try apply_delivery(db,mut d) }
+            if applied is .Err(e) { native.put(job,"account.error",native.string(problem(e))) }
+            reload(db)
+        }
+        let error = node(job,"account.error")
+        if expired || op == "sync" || op == "in" || op == "out" {
+            save(db,"account.stopped",if expired || (error != native.nil() && (op == "sync" || signed_in(db))) { 1.0 } else { 0.0 })
+        }
+        if !signed_in(db) {
+            for key in ["account.connected","account.token","account.copied","account.agents","account.due"] { save(db,key,0.0) }
+            text(node(db,"settings.readwise-token-field"),native.string(""))
+            native.put(db,"account.feeds",native.make(c"NSArray"))
+            native.put(db,"account.settled",native.make(c"NSArray"))
+        }
+        for key in ["account.feeds","account.connected"] {
+            if node(job,key) != native.nil() { native.put(db,key,node(job,key)) }
+        }
+        // A scheduled sync must not clear feedback from an explicit operation.
+        // Swift shows sync failure as a stopped notice and keeps feed errors local.
+        let feed = op == "feeds" || op == "follow" || op == "unfollow"
+        if op != "sync" {
+            native.put(db,if feed && !expired { "account.feedProblem" } else { "account.problem" },native.string(native.text(error)))
+        }
+        if !signed_in(db) { native.put(db,"account.feedProblem",native.string("")) }
+        let queue = node(db,"account.queue")
+        if !signed_in(db) {
+            let _ = native.get(queue,c"removeAllObjects")
+            save(db,"account.again",0.0)
+        }
+        if native.get(queue,c"count").bits() > 0 {
+            let next = native.Apple.auto(native.Apple.retain(native.get(queue,c"firstObject")))
+            native.set(queue,c"removeObjectAtIndex:",native.nil())
+            account_job(root,native.text(node(next,"account.op")),native.text(node(next,"account.input")))
+        } else if op == "in" && signed_in(db) { account_job(root,"feeds","") }
+        else if value(db,"account.again") > 0.0 { save(db,"account.again",0.0); account_job(root,"sync","") }
+        finish_pull(root)
+        refresh(root,false)
+        if route(root) == "account" || route(root) == "profile" || route(root) == "feeds" { redraw(root) }
+    }
+}
+
+pub fn account_job(root: native.Obj, op: str, input: str) needs { native.Apple, Events, Library } {
+    let db = store(root)
+    if directory(db).is_empty() || (!signed_in(db) && op != "in") { return }
+    if value(db,"account.busy") > 0.0 {
+        let queue = node(db,"account.queue")
+        if op == "sync" { save(db,"account.again",1.0) }
+        else if op != "in" {
+            if op == "out" { let _ = native.get(queue,c"removeAllObjects"); save(db,"account.again",0.0) }
+            if native.text(node(native.get(queue,c"lastObject"),"account.op")) == "out" { return }
+            let next = native.make(c"NSMutableDictionary")
+            native.put(next,"account.op",native.string(op))
+            native.put(next,"account.input",native.string(input))
+            native.set(queue,c"addObject:",next)
+        }
+        return
+    }
+    save(db,"account.busy",1.0)
+    if op == "sync" { remember(db) }
+    let job = native.make(c"NSMutableDictionary")
+    native.put(job,"root",root)
+    for key in ["directory","account.keys","account.settled"] {
+        if node(db,key) != native.nil() { native.put(job,key,node(db,key)) }
+    }
+    native.put(job,"account.op",native.string(op))
+    native.put(job,"account.input",native.string(input))
+    native.Apple.post(native.Apple.background(0,0),native.Apple.retain(job),Events.account_worker())
+}
+
+pub fn sync_soon(db: native.Obj) needs { native.Apple } {
+    if signed_in(db) { save(db,"account.due",native.Apple.d(native.Apple.cls(c"NSDate"),native.Apple.sel(c"timeIntervalSinceReferenceDate"))+3.0) }
+}
+
+pub fn start_account(root: native.Obj) needs { native.Apple, Events, Library } {
+    let db = store(root)
+    if directory(db).is_empty() { return }
+    native.put(db,"account.keys",native.make(c"NSMutableDictionary"))
+    native.put(db,"account.queue",native.make(c"NSMutableArray"))
+    native.put(db,"settings.keys",native.make(c"NSMutableDictionary"))
+    native.put(db,"sources.keys",native.make(c"NSMutableDictionary"))
+    native.observe(root,c"accountActive:",if native.phone() { "UIApplicationDidBecomeActiveNotification" } else { "NSApplicationDidBecomeActiveNotification" },native.nil())
+    if native.phone() { native.observe(root,c"accountActive:","UISceneDidActivateNotification",native.nil()) }
+    account_tick(root,true)
+}
+
+pub fn account_tick(root: native.Obj, launch: bool) needs { native.Apple, Events, Library } {
+    let db = store(root)
+    let now = native.Apple.d(native.Apple.cls(c"NSDate"),native.Apple.sel(c"timeIntervalSinceReferenceDate"))
+    let due = value(db,"account.due")
+    if launch && native.phone() { request_import(root,if share_enabled() { "receive" } else { "automatic" }) }
+    if launch || now >= value(db,"account.poll") || (due > 0.0 && now >= due) {
+        save(db,"account.due",0.0)
+        save(db,"account.poll",now+300.0)
+        account_job(root,"sync","")
+    }
+    if !launch || value(db,"account.timer") == 0.0 {
+        save(db,"account.timer",1.0)
+        native.Apple.delayed(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"accountTick:"),native.nil(),1.0)
+    }
+}
+
+/// Pull-to-refresh follows ItemList. Finish the account pass before
+/// refreshing connected sources, so each sees the latest library.
+pub fn refresh_shelf(root: native.Obj) needs { native.Apple,Library,Events } {
+    let db = store(root)
+    save(db,"account.pulling",1.0)
+    if signed_in(db) { account_job(root,"sync","") }
+    finish_pull(root)
+}
+pub fn finish_pull(root: native.Obj) needs { native.Apple,Events } {
+    let db = store(root)
+    let step = value(db,"account.pulling")
+    if step == 0.0 || value(db,"account.busy") > 0.0 || value(db,"sources.busy") > 0.0 { return }
+    if step == 1.0 && native.get(node(db,"sources.connections"),c"count").bits() != 0 {
+        save(db,"account.pulling",2.0)
+        request_import(root,"all")
+        if value(db,"sources.busy") > 0.0 { return }
+    }
+    save(db,"account.pulling",0.0)
+    let _ = native.get(node(db,"account.refresh"),c"endRefreshing")
+}
+
+pub fn draft_open(tab: f64,pin: f64,page: f64,writing_page: f64) -> bool {
+    // A pinned destination retains the last tab index. Its page belongs
+    // to the shortcut, while the open draft lives on the saved Writing page.
+    if tab == 2.0 && pin == 0.0 { page > 0.0 } else { writing_page > 0.0 }
+}
+
+pub struct SyncDraft {
+    id: str
+    open: bool
+    dirty: bool = false
+    marked: bool = false
+    reviewing: bool = false
+    asking: bool = false
+}
+
+pub fn apply_with_writer(mut client: sync.SyncClient,mut pending: sync.PendingSync,mut lib: books.library.Library,draft: SyncDraft) -> sync.SyncReport needs { host.Hash, host.Secrets, std.sys.Fs, std.sys.Clock } fails { sync.ClientError } {
+    let open: Option<str> = if draft.open && !draft.id.is_empty() { .Some(draft.id.clone()) } else { .None }
+    let held: Vec<str> = []
+    if !draft.id.is_empty() && (draft.dirty || draft.marked || draft.reviewing || draft.asking) {
+        held.push(draft.id.clone())
+    }
+    client.apply(mut pending,mut lib,open,held)?
+}

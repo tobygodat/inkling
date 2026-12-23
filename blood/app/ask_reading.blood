@@ -9,19 +9,7 @@ pub struct Excerpts {
 
 /// Sample from the rendered prose, then map back to Markdown for navigation.
 /// A recap must never run the freeform title search, which can see later chapters.
-pub fn reading_request(book: books.book.Book, chapter: u64, at: u64, selection: Option<markup.ByteRange>, shortcut: u64, question: str) -> Option<Excerpts> {
-    if chapter >= book.chapters.len() { return .None }
-    let chapters: Vec<markup.ChapterInput> = []
-    let size = 0u64
-    for c in book.chapters {
-        if chapters.len() > chapter { break }
-        size += c.text.len()
-        if size > 16777216 { return .None }
-        chapters.push(markup.ChapterInput { title: c.title.clone(),label: c.label(chapters.len()),text: c.text.clone() })
-    }
-    let input = markup.BookInput { id: book.id.value.clone(),title: book.title.clone(),author: book.author.clone(),
-        kind: if book.format == .Article { .Article } else { .Book },excerpt: .None,chapters }
-    let doc = markup.render_book(input,.None,.IOS,{ _ => false })
+pub fn reading_request(book: books.book.Book, doc: markup.RenderedDoc, chapter: u64, at: u64, selection: Option<markup.Utf16Range>, shortcut: u64, question: str) -> Option<Excerpts> {
     if chapter >= doc.prose.len() { return .None }
     let index = markup.Utf16Index.build(doc.text)
     let prose: Vec<sources.Utf16Range> = []
@@ -31,37 +19,23 @@ pub fn reading_request(book: books.book.Book, chapter: u64, at: u64, selection: 
         prose.push(sources.Utf16Range { location: span.location,length: span.length })
     }
     let current = prose[chapter]
-    let offset = current.location+std.num.min(current.length,at)
+    let offset = std.num.clamp(at,current.location,current.max())
     let scope = sources.ReadingScope.Chapter { index: chapter }
     let about: Option<core.question.About> = .None
     if shortcut == 515 { scope = .Recap { before: offset } }
     else if selected {
-        // Book previews expose chapter Markdown. Article previews expose
-        // rendered prose, after dropping the carried title. Neither uses a
-        // text search: repeated words identify different passages.
-        let chosen = selection ?? return .None
-        let span = if book.format == .Article {
-            let start = doc.prose[chapter].start
-            let title = "# ${book.title}\n"
-            if book.chapters[chapter].text.starts_with(title) {
-                if doc.runs.find({ run => run.chapter.to_u64() == chapter && run.source.start >= title.len() }) is .Some(first) {
-                    start = first.rendered.start
-                }
-            }
-            if chosen.end > doc.prose[chapter].end-start { return .None }
-            markup.ByteRange.new(start+chosen.start,start+chosen.end)
-        } else {
-            doc.range_of(markup.Passage { chapter: chapter.to_u32(),start: chosen.start,end: chosen.end,made: 0,words: "" }) ?? return .None
-        }
-        if span.start < doc.chapters[chapter].start || span.end > doc.chapters[chapter].end { return .None }
-        let range = index.range_to_utf16(doc.text,span)
+        let .Some(range)=selection else { return .None }
+        if range.location>=index.utf16_length() || range.length>index.utf16_length()-range.location { return .None }
         scope = .Selection { range: sources.Utf16Range { location: range.location,length: range.length } }
         if shortcut == 513 {
-            let before = std.num.max(current.location,std.num.max(450u64,range.location)-450)
-            let after = std.num.min(current.max(),range.end()+450)
+            let i=doc.chapter_at(index.to_utf8(doc.text,range.location))
+            if i>=prose.len() { return .None }
+            let frame = index.range_to_utf16(doc.text,doc.prose[i])
+            let before = std.num.max(frame.location,std.num.max(450u64,range.location)-450)
+            let after = std.num.min(frame.end(),range.end()+450)
             let a = index.to_utf8(doc.text,before)
             let b = index.to_utf8(doc.text,std.num.min(before+4000,after))
-            about = .Some(core.question.About { label: book.title.clone(),text: doc.text[a..b].clone() })
+            if b>a { about = .Some(core.question.About { label: book.title.clone(),text: doc.text[a..b].clone() }) }
         }
     } else if shortcut == 513 {
         scope = .Selection { range: sources.Utf16Range { location: offset,length: std.num.min(current.max()-offset,1200u64) } }
@@ -90,51 +64,26 @@ test "recap citations end at the visible line and a chapter summary excludes pre
         books.book.Chapter { text: "An earlier idea. 🌊" },
         books.book.Chapter { text: "The secret ending." },
     ] }
-    let .Some(recap) = reading_request(book,1,0,.None,515,"Recap") else { assert false; return }
+    let doc=markup.render_book(reader_book(book),.None,.IOS,{ _ => false })
+    let .Some(recap) = reading_request(book,doc,1,0,.None,515,"Recap") else { assert false; return }
     assert recap.citations.len() == 1 && recap.citations[0].chapter == 0
     assert !recap.citations[0].words.contains("secret")
-    let .Some(summary) = reading_request(book,1,0,.None,514,"Summary") else { assert false; return }
+    let .Some(summary) = reading_request(book,doc,1,0,.None,514,"Summary") else { assert false; return }
     assert summary.citations.len() == 1 && summary.citations[0].chapter == 1
     assert summary.citations[0].words.contains("secret")
-}
-
-test "both selection shortcuts cite the second occurrence in the selected chapter" {
-    let prefix = "The same words, 🌊 and then "
-    let phrase = "same words"
-    let book = books.book.Book { id: books.book.BookId.new("repetition"),title: "Repeated",format: .Epub,chapters: [
-        books.book.Chapter { text: "First same words." },
-        books.book.Chapter { text: "$prefix$phrase." },
+    let raw="🌊 echo and **echo**."
+    let book2=books.book.Book { id:books.book.BookId.new("book"),title:"Walden",format:.Epub,chapters:[
+        books.book.Chapter { text:"An earlier echo." },books.book.Chapter { text:raw }
     ] }
+    let doc2=markup.render_book(reader_book(book2),.None,.IOS,{ _ => false })
+    let idx=markup.Utf16Index.build(doc2.text)
+    let start=idx.to_utf16(doc2.text,doc2.prose[1].start)+markup.utf16_len("🌊 echo and ")
+    let selected=markup.Utf16Range.new(start,4)
     for shortcut in [513u64,514] {
-        let .Some(answer) = reading_request(book,1,0,.Some(markup.ByteRange.new(prefix.len(),prefix.len()+phrase.len())),shortcut,"Question") else { assert false; return }
-        assert answer.citations.len() == 1
-        let c = answer.citations[0]
-        assert c.chapter == 1 && c.start == prefix.len() && c.end == prefix.len()+phrase.len()
+        let .Some(answer)=reading_request(book2,doc2,1,0,.Some(selected),shortcut,"Question") else { assert false; return }
+        assert answer.citations.len()==1
+        let hit=answer.citations[0]
+        assert reader_citation(book2,doc2,idx,hit,.None)==.Some(selected)
+        assert hit.chapter==1 && hit.start=="🌊 echo and **".len() && hit.end==hit.start+4
     }
-}
-
-/// The shell's article projection omits a repeated title. Use the same
-/// projection, then remove its prose offset to address the text view.
-pub fn article_citation(raw: str, title: str, platform: markup.ReaderPlatform, source: markup.ByteRange) -> Option<markup.ByteRange> {
-    let header = "# $title\n"
-    let skipped = if !title.is_empty() && raw.starts_with(header) { header.len() } else { 0u64 }
-    if source.start < skipped || !core.review.valid(raw,source.start,source.end) { return .None }
-    let chapter = markup.ChapterInput { title: .None,label: title.clone(),text: raw[skipped..raw.len()].clone() }
-    let book = markup.BookInput { id: "",title: title.clone(),author: .None,kind: .Article,excerpt: .None,chapters: [chapter] }
-    let doc = markup.render_book(book,.None,platform,{ _ => false })
-    let span = doc.range_of(markup.Passage { chapter: 0,start: source.start-skipped,end: source.end-skipped,made: 0,words: "" })?
-    if doc.prose.is_empty() || span.start < doc.prose[0].start || span.end > doc.prose[0].end { return .None }
-    .Some(markup.ByteRange.new(span.start-doc.prose[0].start,span.end-doc.prose[0].start))
-}
-
-test "a repeated article selection returns to the same rendered words past the carried title" {
-    let raw = "# Desk\n\nRiver **🌊** and River again."
-    let text = preview_text(raw,"Desk",.IOS)
-    let start = text.find("River again") ?? 0
-    let book = books.book.Book { id: books.book.BookId.new("a"),title: "Desk",format: .Article,chapters: [books.book.Chapter { text: raw.clone() }] }
-    let chosen = markup.ByteRange.new(start,start+5)
-    let .Some(answer) = reading_request(book,0,0,.Some(chosen),513,"Explain") else { assert false; return }
-    let c = answer.citations[0]
-    assert c.start == (raw.find("River again") ?? 0)
-    assert article_citation(raw,"Desk",.IOS,markup.ByteRange.new(c.start,c.end)) == .Some(chosen)
 }

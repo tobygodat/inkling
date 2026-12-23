@@ -76,3 +76,337 @@ Ask suggestion strip beyond that point have no shell implementation.
 The failed assertion remains unchanged. Pass the selected
 `PhoneSnapshots/test…` arguments to compare/app/runner.sh for a
 journey-only run without rebuilding Swift screenshots.
+
+## Lists, Profile, account and sharing
+
+These checks used isolated demo directories and fake credentials. No live
+account, production Keychain, provisioning profile or physical device was
+used. The Swift journeys were unchanged.
+
+- [51239866243](https://github.com/tobygodat/apple-cloud/actions/runs/51239866243)
+  passed all 269 workspace tests at 9248c9a. This includes the extension's
+  NSDataDetector cases with a bare domain, an email, embedded credentials
+  and ambiguous links.
+- [51241810198](https://github.com/tobygodat/apple-cloud/actions/runs/51241810198)
+  passed all 272 workspace tests at a594a8a. The subsequent app harness
+  exited 39 because the demo newsletter URL lacked the Worker’s
+  `/newsletters/` path. The harness now stages all four MacSnapshots URLs.
+- [51242387346](https://github.com/tobygodat/apple-cloud/actions/runs/51242387346)
+  passed the corrected Mac harness at bf70a0b, including provider isolation,
+  density persistence, archiving and restoring, sign-in, four durable
+  receipts, the second sync to settle them, Inbox filters, three follows,
+  one unfollow, Readwise connect/disconnect and sign-out. All 32 exported
+  PNGs were inspected. The fast run had demo articles and no fixture books.
+- On Linux at 659de0a, `compare/app/compare.sh` reproduced the six rows
+  above with zero mismatches. The Linux development linker refused 18
+  workspace tests at a594a8a (Apple frameworks and host TLS). The remaining
+  254 passed. The release app, sources and sync suites passed 17/17,
+  42/42 and 26/26 respectively.
+
+### Earlier phone runs
+
+[51237660191](https://github.com/tobygodat/apple-cloud/actions/runs/51237660191)
+passed Library filters and archiving. Three other tests stopped at the
+heading or the 38-point Profile target. The five source journeys in
+[51238268692](https://github.com/tobygodat/apple-cloud/actions/runs/51238268692)
+stopped at that same target. A custom leading group now holds the title
+and the 44-point Profile button.
+
+[51239396336](https://github.com/tobygodat/apple-cloud/actions/runs/51239396336)
+at 16f01cf passed FoundationJourney, ShellPictures, the tab-line journey
+and Inbox narrowing. PageJourneys reached the editor assertion on line 113.
+The icon recovery journey could not find Add because UIKit had collapsed
+it and Search into More. The header now groups the trailing actions.
+All 40 exported PNGs were inspected, including the four native-size pairs.
+These full-frame counts include the preview reader.
+
+| Inbox at 16f01cf | RGB pixels differing |
+| --- | ---: |
+| Mac Light | 257,469 / 1,024,000 |
+| Mac Dark | 256,611 / 1,024,000 |
+| iPhone Light | 291,187 / 3,162,132 |
+| iPhone Dark | 195,431 / 3,162,132 |
+
+The captures showed higher row text and a wider Mac selection than Swift.
+The Mac controls, row insets and baselines and the phone metadata and
+separators were adjusted after these captures. The Mac reader was missing
+the painting and had different wrapping. The largest phone size displayed
+both metadata lines, with a truncated second title.
+
+### Source, sync and share journeys
+
+[51240651574](https://github.com/tobygodat/apple-cloud/actions/runs/51240651574)
+at 0163491 ran 11 unchanged phone methods. Four passed, three reached an
+unimplemented surface, and four failed in the shell. The Mac proof in
+this run still had the newsletter fixture error. I inspected all 46
+exported PNGs and the recordings of the pin and share failures.
+
+| Phone method | Observed result in this run |
+| --- | --- |
+| testFollowAndFileInLibrary | Passed, including both appearances and unfollow |
+| testLibraryFiltersAndArchive | Passed in both appearances |
+| testOtherSourcesShareAnArticle | Passed |
+| testReadwiseResumesAnInterruptedImport | Passed, including an app restart and retrying a missing item |
+| testImportReaderBooksAndFiles | Imported EPUB and PDF, verified positions and filters, opened reader. Stopped at line 2019 on `toggle-finished-from-reader` |
+| testReadwiseBackfillAndRefresh | Recovered from an invalid token, imported, searched tags, configured the source and opened a passage. Stopped at line 1809 on the second reader jump |
+| testSignInSyncInboxFeedsAndReadwise | Signed in, cancelled sign-out, connected Readwise, followed and removed feeds, checked all three Inbox channels and received a document. Stopped at line 822 on `new-document` |
+| testEveryScreenInLightAndDark | Line 51, Search hidden in More |
+| testProfileFromEveryTab | Line 1577, three accessible copies of Inbox |
+| testPinShortcutToTabBar | Line 1621, drag from Highlights to Library |
+| testReceiveSharedArticle | Line 1005, Save extended below the safe area |
+
+### Mac comparisons and follow-up
+
+[51242919196](https://github.com/tobygodat/apple-cloud/actions/runs/51242919196)
+at 659de0a passed the paired Mac methods. I inspected 25 Swift and 34
+Blood PNGs. The 1,280 × 800 Inbox frames differed at 248,258 pixels in
+Light and 248,985 in Dark. The feed fixture had different metadata and
+no selected article. Settings had an extra persistent appearance control,
+and Archive and Highlights were embedded in the settings panel.
+
+[51246395681](https://github.com/tobygodat/apple-cloud/actions/runs/51246395681)
+at 66a4d22 passed check, lint, all 272 workspace tests and the account
+harness. I compared all 32 Blood PNGs against the preceding references
+where available. The feed selection, byline and metadata now agreed.
+The demo still had seven Inbox rows where Swift's separate account
+fixture had four. This fast run lacked the three fixture books. Settings
+showed the new Account, Profile, Reading and Feeds layouts and the Save
+Link footer. The Archive and Highlights windows changed after this run.
+
+### Mac at 143aef9
+
+[51247171079](https://github.com/tobygodat/apple-cloud/actions/runs/51247171079)
+passed `blood check`, `blood lint` with advice and 272/272 workspace tests.
+Swift's two MacSnapshots methods and the Blood offscreen harness passed.
+All 59 PNGs were inspected, including the separate Archive and Highlights
+windows, toolbar, settings, account, feeds and the Save Link sheet.
+
+The first column of counts isolates the sidebar and list, the leftmost
+578 × 800 pixels of each native-resolution sRGB image. The second
+includes the entire 1,280 × 800 frame. The reader shows the text preview
+in Blood. Swift shows the painting in Inbox and a loading spinner in
+both Library captures. The Swift comfortable capture caught a fade.
+
+| Mac screen | Sidebar and list differing / 462,400 | Full frame differing / 1,024,000 |
+| --- | ---: | ---: |
+| [Inbox Light](images/lists/mac-light.png) | 34,364 | 248,302 |
+| [Inbox Dark](images/lists/mac-dark.png) | 39,669 | 248,972 |
+| Feeds Light | 33,745 | 186,462 |
+| Feeds Dark | 39,021 | 183,177 |
+| Library Light | 32,705 | 115,593 |
+| Library Dark | 50,583 | 161,550 |
+| Comfortable Light | 46,465 | 261,737 |
+
+The row artwork, bylines, filter labels and selections are close. Title
+bar tint, traffic lights, row baselines, separators, progress marks and
+search focus differ. The settings backgrounds, controls and weights
+differ visibly. Reading Settings differed at 266,812 / 277,200 pixels in
+Light and 274,531 in Dark. Save Link differed at 9,412 / 92,000 and
+25,381 / 92,000. The Archive has a permanent Bring Back action. Some
+panels use different heights. There is no pixel parity claim.
+
+At the same revision Linux passed check, lint, the 85 release tests,
+the 30,008 comparisons and all three unsigned builds. The Linux
+development workspace run passed 254 with 18 linker refusals as before.
+Both iOS bundles and their embedded extension declare the same app group
+as the generated entitlements. Signing and provisioning were outside
+this run.
+
+### iPhone at feeb15e
+
+[51245804396](https://github.com/tobygodat/apple-cloud/actions/runs/51245804396)
+ran ten tests and passed six. All 26 PNGs were inspected. FoundationJourney,
+ShellPictures, testOneLineForTabsReadingAndAsk, testSlideAlongAndNarrowTheInbox,
+testAMissingIconComesByItself and testPinShortcutToTabBar passed. That includes
+the Highlights drag, unpin, Activity, tab preview and persistence after relaunch.
+
+- testEveryScreenInLightAndDark reached reader chrome at line 66.
+- testSwipeAPageBackAndTurnItRound reached the editor at PageJourneys line 113.
+- testProfileFromEveryTab still counted two copies of Inbox at line 1577.
+- testReceiveSharedArticle passed the safe area and Save assertions, then
+  missed Retry in the foreground app at line 1014.
+
+The phone Inbox differed from the Swift reference in run 51239396336
+at 207,259 / 3,162,132 RGB pixels in Light and 167,672 in Dark.
+The Profile symbol, title, word spacing, trailing controls, progress marks,
+rule contrast, dock symbols and Ask circle still differed. The row pitch
+and site artwork were much closer than the first shell capture.
+
+[51246652354](https://github.com/tobygodat/apple-cloud/actions/runs/51246652354)
+did not reach tests. The phone-only comparison skipped the Mac script
+that generated the reference Xcode project. The runner now invokes
+XcodeGen for the phone reference directly.
+
+### Paired phone settings and sharing at a08d399
+
+[51249740466](https://github.com/tobygodat/apple-cloud/actions/runs/51249740466)
+reached the six-minute timeout building Swift and produced no images.
+The next run compiled only the arm64 reference app. The Proof target
+provides its tests.
+
+[51251752011](https://github.com/tobygodat/apple-cloud/actions/runs/51251752011)
+passed ShellPictures and SettingsPictures on both apps. All 50 PNGs
+were inspected, including 20 pairs and 10 additional journey images.
+Three of five Blood methods passed, including pin editing. The share
+journey now queued the link, displayed HTTP 503 and Details, preserved
+the queue across restart, retried, downloaded the article and opened
+the reader. It stopped at line 1046 on the reader archive action.
+The later share-as-text and Library actions were beyond this stop.
+The share package test exercises the system detector on a bare domain.
+
+Profile still counted two titles at line 1577. The accessibility dump
+identified the second as a 1 × 1.3 pt UIKit navigation title at the
+center of the bar. The following revision names the bar directly.
+The unchanged main every-screen journey was not used to skip over
+the reader. These separate settings captures start from a fresh demo
+in each appearance. They do not create a reader highlight.
+
+Each column counts differing native sRGB pixels out of 3,162,132.
+Swift appears on the left in the linked pairs.
+
+| iPhone screen | Light | Dark |
+| --- | ---: | ---: |
+| Inbox | [207,259](images/lists/iphone-light.png) | [167,672](images/lists/iphone-dark.png) |
+| Library | 259,167 | 219,536 |
+| Profile | 295,898 | 177,678 |
+| Customize Tab Bar | 600,124 | 545,899 |
+| Sources | 224,292 | 185,497 |
+| AI Provider | 433,917 | 395,064 |
+| Archive | 208,116 | 169,288 |
+| Highlights | 130,418 | 90,948 |
+| Appearance | 759,270 | 750,318 |
+| Comfortable Inbox | 279,386 | 239,736 |
+
+The Profile activity summary, photo and pin indicator, title size,
+Library filter spacing, appearance control geometry, search and empty
+states differed. Swift reports 19 pt and line height 1.65 for the
+default iPhone Look. This capture showed 21 pt and 175%. Later changes
+address the typography, Profile summary, search and settings controls.
+
+### Merged editor at cc4e882
+
+Merged 6be60e0. [51255808457](https://github.com/tobygodat/apple-cloud/actions/runs/51255808457)
+passed check, lint with advice and all 277 workspace tests. The separate
+offscreen account proof exercised the Ask missing-key action, fake key
+save, provider switch and removal, and an incoming sync during uncommitted
+TextKit input. It verified the file stayed at its old base until the
+checkpoint and both edited bodies survived the next sync. The portable
+regression also checks that a subsequent remote revision reaches a clean
+open editor. Holding every open draft failed that last assertion.
+
+The quick Mac writer harness used Walking and passed 4,812 disk comparisons
+across 4,000 edits and review actions. Native TextKit ran 128 comparisons
+including 27 marked compositions. Both reported zero mismatches. The 50
+typing samples had a 14,562 µs median and 29,562 µs maximum. I inspected
+all 46 PNGs, pairing them with the Swift Mac captures from 51247171079
+where available. This run omitted the fixture books. The settings weights,
+spacing and archive controls differ, and the reader is still a preview.
+
+### Phone after merging the writer at 86d7787
+
+[51256522130](https://github.com/tobygodat/apple-cloud/actions/runs/51256522130)
+passed seven of nine methods. All 47 PNGs were inspected. The bar now
+has one heading. testProfileFromEveryTab passed on Inbox, Library,
+Writing and Appearance. testSignInSyncInboxFeedsAndReadwise passed,
+including entering a new draft on iPhone and checking its text on the
+fake server. testAMissingIconComesByItself, testSlideAlongAndNarrowTheInbox,
+testOneLineForTabsReadingAndAsk, SettingsPictures and ShellPictures passed.
+
+The two failures were in gestures.
+
+- testPinShortcutToTabBar stopped at PhoneSnapshots line 1621. The drag
+  from pinned Highlights to Library left Highlights selected. This had
+  passed in both 51245804396 and 51251752011. The failure left a sixth
+  tab visible in the subsequent captures.
+- testSwipeAPageBackAndTurnItRound advanced through the reader, editor,
+  keyboard, Ask and the horizontal list of wordings. The last rightward
+  drag at the start of the wordings did not return to the drafts list
+  at PageJourneys line 139. This is inside writer review.
+
+The following measurements compare the preceding run's Swift UI to this
+Blood run. The extra Marks shortcut affects both appearances, including
+the condensed dock and the pin indicator on Profile. The default reading
+size and spacing now agree. Appearance, Provider, Archive and Highlights
+still show differences in spacing, controls or styling.
+
+| Differing / 3,162,132 | Light | Dark |
+| --- | ---: | ---: |
+| Inbox | 217,802 | 178,303 |
+| Library | 272,601 | 233,048 |
+| Profile | 313,773 | 193,401 |
+| Customize Tab Bar | 582,122 | 527,211 |
+| Sources | 232,718 | 194,001 |
+| AI Provider | 375,924 | 357,042 |
+| Archive | 204,524 | 165,796 |
+| Highlights | 130,046 | 90,608 |
+| Appearance | 457,392 | 448,575 |
+| Comfortable Inbox | 289,929 | 250,367 |
+
+### Writer protection and Linux checks at 271aedd
+
+The sync test now follows the editor conflict with a later remote deletion.
+Opening a pinned shortcut left the tab index on Writing while clearing the
+visible page. The old condition allowed the remote deletion, failing the
+file-exists assertion. The saved Writing page now protects the draft until
+it is closed. Tab switching runs the same save guard on a press, a horizontal
+drag and a pinned shortcut.
+
+Linux passed `blood check` and `blood lint` with 13 advisories. Release
+tests passed 22/22 in app, 42/42 in sources and 26/26 in sync. Workspace
+`blood test` reported 259 passed, zero failed and 18 linker refusals
+(1 host, 3 importing_tests, 7 native, 6 pdftext and 1 share).
+These require Apple frameworks or hit the Blood Linux TLS linker issue.
+
+Shell comparisons had zero mismatches across 10,000 page gestures, 10,000
+dock centers, 10,000 scroll steps, four article records and three drafts.
+The artwork restore also passed. Writer replay had zero mismatches in 4,812
+disk comparisons. All three unsigned builds succeeded. Both iPhone app
+and extension plists agreed with the generated App Group entitlement, and
+both Simulator executables contained the rendered entitlement.
+
+### Pin rerun and restored phone defaults at 0c3cf1c
+
+[51260398134](https://github.com/tobygodat/apple-cloud/actions/runs/51260398134)
+passed all three methods. testPinShortcutToTabBar completed both horizontal
+drags, unpinning, Activity, preview gestures, labels, haptics, three pins,
+relaunch and restoration. Keeping button tracking alive during the pan
+allows the outside release to complete a switch. This was one successful
+rerun after an intermittent failure. ShellPictures and SettingsPictures
+both passed. I inspected the three pin captures and all 20 pairs with the
+unmodified Swift reference from 51251752011. The Writing checkpoint change
+at 271aedd came after this Simulator build.
+
+| Differing / 3,162,132 | Light | Dark |
+| --- | ---: | ---: |
+| Inbox | 207,259 | 167,672 |
+| Library | 259,167 | 219,536 |
+| Profile | 298,477 | 179,572 |
+| Customize Tab Bar | 591,289 | 537,291 |
+| Sources | 219,284 | 180,489 |
+| AI Provider | 362,490 | 343,530 |
+| Archive | 191,090 | 152,284 |
+| Highlights | 116,612 | 77,096 |
+| Appearance | [443,958](images/lists/iphone-appearance-light.png) | [435,063](images/lists/iphone-appearance-dark.png) |
+| Comfortable Inbox | 279,386 | 239,736 |
+
+Inbox row pitch, site artwork and the dock are close. Title and control
+weights, separators, progress symbols and Library filter spacing still
+differ. The Profile and Sources rows are taller. Customize Tab Bar uses
+a navigation screen with a compact preview and different shortcut order.
+Swift presents a sheet. Provider has explicit save buttons. Archive has
+a persistent Bring Back button and lacks the usual site artwork and
+metadata. The Automatic paper sample, stepper and settings spacing differ.
+These are visual differences on both backgrounds.
+
+Across runs seven of the eleven requested phone methods passed end to
+end. Four stopped inside the reader at the lines recorded above. Three
+of the four shell methods passed end to end. The fourth reached the
+last writer review swipe in 51256522130. No Swift journey was modified.
+
+### Final macOS workspace verification
+
+[51263258687](https://github.com/tobygodat/apple-cloud/actions/runs/51263258687)
+at e0680c6 included the pinned-draft removal regression. Check passed,
+lint completed with 13 advisories, and the workspace reported
+`picked=277 executed=277 passed=277 failed=0 skipped=0 refused=0`.
+This was a workspace test run. It did not recapture screens.

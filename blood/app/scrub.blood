@@ -1,0 +1,92 @@
+namespace app
+
+pub fn fraction_at(centers: [f64],x: f64) -> f64 {
+    if centers.len() < 2 || x <= centers[0] { return 0.0 }
+    for i in 1u64..centers.len() {
+        if x < centers[i] { return (i-1).to_f64()+(x-centers[i-1])/(centers[i]-centers[i-1]) }
+    }
+    (centers.len()-1).to_f64()
+}
+test "a drag follows the actual space between words, including the short last interval" {
+    let points = [22.0f64,105.0,178.0,264.0,340.0]
+    assert fraction_at(points,-10.0) == 0.0
+    assert fraction_at(points,302.0) == 3.5
+    assert fraction_at(points,380.0) == 4.0
+}
+
+// Keep only one adjacent page, with its own visible-index map and row pool.
+// The active page keeps its scroll position until a different word wins.
+pub fn scrub(root: native.Obj,pan: native.Obj) needs { native.Apple,Library } {
+    let db = store(root)
+    let strip = node(db,"filters")
+    let state = native.get(pan,c"state").bits()
+    let delta = native.Apple.point(pan,native.Apple.sel(c"translationInView:"),strip)
+    let key = if value(db,"tab") == 1.0 { "bookFilter" } else { "filter" }
+    if state == 1 {
+        save(db,"settings.grip",value(db,key))
+        save(db,"settings.reach",if std.f64.abs(delta.h) > std.f64.abs(delta.w) { -1.0 } else { 0.0 })
+    }
+    if value(db,"settings.reach") < 0.0 { return }
+    let x = native.Apple.point(pan,native.Apple.sel(c"locationInView:"),strip).w
+    let centers: Vec<f64> = []
+    let widths: Vec<f64> = []
+    for i in 0u64..5 {
+        let frame = native.Apple.bounds(node(db,"word$i"),native.Apple.sel(c"frame"))
+        if frame.w <= 0.0 { continue }
+        centers.push(frame.x+frame.w/2.0)
+        widths.push(frame.w*0.46)
+    }
+    if centers.len() == 0 { return }
+    let grip = value(db,"settings.grip")
+    let reach = std.f64.max(value(db,"settings.reach"),clamp(std.f64.abs(delta.w)/60.0))
+    save(db,"settings.reach",reach)
+    let phase = if state > 3 { grip } else { grip+(fraction_at(centers,x)-grip)*reach }
+    let index = std.num.min(centers.len()-1,(phase+0.5).to_u64())
+    let scroll = node(db,"rows")
+    let reduced = value(db,"reduced") != 0.0
+    if index.to_f64() != value(db,key) {
+        let _ = filter_action(db,50+index)
+        refresh(root,false)
+        if reduced { native.animate(native.get(scroll,c"layer"),"opacity",0.25,1.0,0.12,false) }
+        if enabled("inkling.tabHaptics") { let _ = native.get(native.make(c"UISelectionFeedbackGenerator"),c"selectionChanged") }
+    }
+    let shift = phase-index.to_f64()
+    let r = bounds(scroll)
+    let y = value(db,"start")
+    let other = node(db,"settings.adjacent")
+    if state >= 3 || reduced || std.f64.abs(shift) < 0.00001 {
+        let _ = native.get(node(other,"rows"),c"removeFromSuperview")
+        native.set(db,c"removeObjectForKey:",native.string("settings.adjacent"))
+        place(scroll,0.0,y,r.w,r.h)
+        place(node(db,"underline"),centers[index]-widths[index]/2.0,42.0,widths[index],3.0)
+        place(node(db,"empty"),18.0,y+36.0,r.w-36.0,60.0)
+        return
+    }
+    let adjacent = if shift < 0.0 && index > 0 { index-1 } else { std.num.min(index+1,centers.len()-1) }
+    if other == native.nil() || value(other,key) != adjacent.to_f64() {
+        let _ = native.get(node(other,"rows"),c"removeFromSuperview")
+        other = native.make(c"NSMutableDictionary")
+        native.put(db,"settings.adjacent",other)
+        for field in ["items0","items1","tab","search","searching","short","unread","chosen","night","pitch","fontSize","settings.density","bookFilter","filter"] {
+            if node(db,field) != native.nil() { native.put(other,field,node(db,field)) }
+        }
+        save(other,key,adjacent.to_f64())
+        index_rows(other,value(db,"tab").to_u64())
+        let page = native.view(.Scroll,native.frame(0.0,0.0,r.w,r.h))
+        native.put(other,"rows",page)
+        native.set(page,c"setUserInteractionEnabled:",native.nil())
+        native.set(page,c"setAccessibilityElementsHidden:",native.num(1))
+        native.set(page,c"setContentInsetAdjustmentBehavior:",native.num(2))
+        native.add(node(db,"list"),page)
+        let doc = box(other,page,"doc")
+        place(doc,0.0,0.0,r.w,r.h)
+        render_page(root,other,true)
+    }
+    let rest = std.f64.abs(shift)
+    let center = centers[index]+(centers[adjacent]-centers[index])*rest
+    let w = widths[index]+(widths[adjacent]-widths[index])*rest
+    place(node(db,"underline"),center-w/2.0,42.0,w,3.0)
+    place(scroll,-shift*r.w,y,r.w,r.h)
+    place(node(db,"empty"),18.0-shift*r.w,y+36.0,r.w-36.0,60.0)
+    place(node(other,"rows"),(adjacent.to_f64()-phase)*r.w,y,r.w,r.h)
+}

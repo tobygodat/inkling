@@ -69,10 +69,7 @@ pub fn ask_job(root: native.Obj, question: str, kind: u64) needs { Library,nativ
         save(job,"ask.chapter",value(node(db,"loaded"),"chapter"))
         save(job,"ask.shortcut",kind.to_f64())
         save(job,"ask.offset",value(db,"ask.offset"))
-        if node(db,"ask.selection") != native.nil() {
-            save(job,"ask.start",value(db,"ask.start"))
-            save(job,"ask.end",value(db,"ask.end"))
-        }
+        reader_ask_job(db,job)
     }
     if writing && kind == 0 {
         let titles: Vec<str> = []
@@ -98,12 +95,7 @@ pub fn ask_job(root: native.Obj, question: str, kind: u64) needs { Library,nativ
             let selection = node(db,"ask.selection")
             let about = if selection != native.nil() { question_prefix(selection,4000) }
                 else if writing { question_prefix(node(db,"writer.disk"),8000) }
-                else {
-                    let source = native.text(native.get(native.get(node(db,"reader"),c"textStorage"),c"string"))
-                    let at = if native.phone() { value(db,"ask.offset").to_u64() }
-                        else { (clamp(value(db,"read"))*markup.utf16_len(source).to_f64()).to_u64() }
-                    native.string(question_passage(source,at))
-                }
+                else { native.string(reader_ask_body(db)) }
             native.put(job,"ask.body",about)
         }
     }
@@ -153,11 +145,11 @@ pub layer Stream(job: native.Obj, output: native.Obj): core.ai.Events needs { na
     }
 }
 
-pub fn ask_work(job: native.Obj, output: native.Obj) needs { native.Apple,Events,core.ai.Events,std.sys.Fs,std.sys.Clock,std.sys.Env,host.Secrets,host.Http } fails { core.ask.BadRequest,core.ask.AnswerError,core.ai.Provider } {
+pub fn ask_work(job: native.Obj, output: native.Obj) needs { native.Apple,Events,core.ai.Events,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Env,host.Secrets,host.Http } fails { core.ask.BadRequest,core.ask.AnswerError,core.ai.Provider } {
     let dir = directory(job)
     let settings = core.store.Settings.load(dir)
     native.put(output,"ask.provider",native.string(settings.provider.label()))
-    let fake = native.snapshots() || core.store.headless()
+    let fake = isolated() || core.store.headless()
     let body = native.text(node(job,"ask.body"))
     if value(job,"ask.kind") != 0.0 {
         let request = job_request(job)?
@@ -183,9 +175,7 @@ pub fn ask_work(job: native.Obj, output: native.Obj) needs { native.Apple,Events
     else {
         let id = books.book.BookId.new(native.text(node(job,"ask.book")))
         let book = books.library.load("$dir/library",id) ?? { native.put(output,"ask.problem",native.string("Couldn’t read this source.")); return }
-        let selected: Option<markup.ByteRange> = if node(job,"ask.end") == native.nil() { .None }
-            else { .Some(markup.ByteRange.new(value(job,"ask.start").to_u64(),value(job,"ask.end").to_u64())) }
-        let .Some(request) = reading_request(book,value(job,"ask.chapter").to_u64(),value(job,"ask.offset").to_u64(),selected,shortcut,asked) else {
+        let .Some(request) = reader_ask_request(job,book,dir,shortcut,asked) else {
             native.put(output,"ask.problem",native.string("There’s no text here yet. Move a little further down the page."))
             return
         }

@@ -1,0 +1,266 @@
+namespace app
+
+pub extern service ReaderEvents {
+    @c_symbol("ink_reader_edge") fn edge() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Rect) -> ()>;
+    @c_symbol("ink_reader_pass") fn pass() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Size) -> native.Obj>;
+    @c_symbol("ink_reader_event") fn event() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> ()>;
+    @c_symbol("ink_reader_spoken") fn spoken() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Range,native.Obj) -> ()>;
+    @c_symbol("ink_reader_finished") fn finished() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj) -> ()>;
+    @c_symbol("ink_reader_provider") fn provider() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj,native.Obj) -> native.Obj>;
+    @c_symbol("ink_reader_bounds") fn fit() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj,native.Obj,native.Rect,native.Size) -> native.Rect>;
+    @c_symbol("ink_reader_image_view") fn image_view() -> std.ffi.CFn<fn(native.Obj,native.Obj) -> ()>;
+    @c_symbol("ink_reader_uses_view") fn uses_view() -> std.ffi.CFn<fn(native.Obj,native.Obj) -> bool>;
+    @c_symbol("ink_reader_image") fn image() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Rect,native.Obj,native.Obj,native.Obj) -> native.Obj>;
+    @c_symbol("ink_reader_menu") fn menu() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj,native.Obj) -> native.Obj>;
+    @c_symbol("ink_reader_select") fn select() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_reader_item") fn item() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj,native.Obj) -> native.Obj>;
+    @c_symbol("ink_reader_simultaneous") fn simultaneous() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj) -> bool>;
+    @c_symbol("ink_reader_click") fn click() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj,u64) -> bool>;
+    @c_symbol("ink_reader_context") fn context() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj,native.Obj,u64) -> native.Obj>;
+    @c_symbol("ink_reader_load") fn load() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_reader_ready") fn ready() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+}
+
+pub fn reader_drop(db:native.Obj,key:str) needs { native.Apple } {
+    native.set(db,c"removeObjectForKey:",native.string(key))
+}
+
+pub fn reader_palette(db:native.Obj,base:native.Palette) -> native.Palette needs { native.Apple } {
+    let which=value(db,"reader.tone").to_u64()
+    if which == 0 || which > 5 { return base.clone() }
+    let t=core.appearance.Appearance { mode:core.appearance.modes()[which+2] }.tokens()
+    let p=base.clone()
+    p.ground=t.ground.to_u64()
+    p.surface=t.surface.to_u64()
+    p.ink=t.ink.to_u64()
+    p.muted=t.muted.to_u64()
+    p.hairline=t.hairline.to_u64()
+    p.highlight=t.highlight.to_u64()
+    p.link=t.link.to_u64()
+    p.segment=t.segment.to_u64()
+    p.selection=t.selection.to_u64()
+    p
+}
+
+pub fn reader_look(db:native.Obj,s:core.store.Settings) needs { native.Apple } {
+    let a=s.look(.Reading)
+    native.put(db,"reader.face",native.string(a.face))
+    save(db,"reader.spacing",a.line_spacing.to_f64())
+    save(db,"reader.width",a.page_width.to_f64())
+    let modes=core.appearance.modes()
+    let tone=for i in 3u64..modes.len() { if a.mode == modes[i] { break i-2 } } else { 0u64 }
+    save(db,"reader.tone",tone.to_f64())
+}
+
+pub fn reader_valid_id(id:str) -> bool {
+    !id.is_empty() && id!="." && id!=".." && !id.contains("/") && !id.contains("\u{0}")
+}
+
+pub fn reader_render(dir:str, book:books.book.Book, mins:u64, phone:bool) -> markup.RenderedDoc
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let byline:Option<str> = .None
+    if book.format == .Article {
+        let parts:Vec<str> = []
+        if book.author is .Some(a) { parts.push(a.clone()) }
+        if book.source is .Some(s) && s.site is .Some(site) { parts.push(site.clone()) }
+        if mins>0 { parts.push("$mins min") }
+        byline=.Some(std.text.join(parts,"  ·  "))
+    }
+    // Only local files belonging to this book can be attachments. Never
+    // turn an arbitrary Markdown destination into a path or network load.
+    let images=std.SecureMap.new<str,bool>()?
+    let folder=books.import.image_dir(book.id)
+    if !book.id.value.contains("/") && !book.id.value.contains("..") {
+        for file in (std.sys.Fs.list("$dir/$folder") ?? []) {
+            if file.kind == .File { images.insert("$folder/${file.name}",true) }
+        }
+    }
+    markup.render_book(reader_book(book),byline,if phone { .IOS } else { .MacOS },{ source => images.contains(source) })
+}
+
+pub fn reader_marks(lib:books.library.Library,id:books.book.BookId,doc:markup.RenderedDoc,idx:markup.Utf16Index,job:native.Obj,
+    all:[books.highlights.Highlight]) needs { native.Apple } {
+    save(job,"reader.marks",all.len.to_f64())
+    for i in 0u64..all.len {
+        let h=all[i]
+        native.put(job,"reader.identity$i",native.string(reader_identity(h)))
+        native.put(job,"reader.quote$i",native.string(h.words))
+        let moved=lib.moved_chapter(id,h.chapter)
+        if reader_mark(doc,idx,h,moved) is .Some(r) {
+            save(job,"reader.mark$i",r.location.to_f64())
+            save(job,"reader.length$i",r.length.to_f64())
+        }
+    }
+}
+
+priv fn reader_prepare(job:native.Obj) -> bool needs { native.Apple,std.sys.Fs,std.sys.Random,host.Hash } {
+    let dir=native.text(node(job,"reader.dir"))
+    let id=books.book.BookId.new(native.text(node(job,"reader.id")))
+    if !reader_valid_id(id.value) { return false }
+    let lib=open_library(dir) ?? return false
+    let book=lib.load(id) ?? return false
+    if book.chapters.is_empty() || book.id!=id { return false }
+    let doc=reader_render(dir,book,value(job,"reader.minutes").to_u64(),native.phone()) ?? return false
+    let idx=markup.Utf16Index.build(doc.text)
+    save(job,"reader.article",if book.format==.Article { 1.0 } else { 0.0 })
+    save(job,"reader.count",doc.chapters.len().to_f64())
+    if book.source is .Some(src) && sources.SharedArticle.parse(src.url) is .Some(url) {
+        native.put(job,"reader.source",native.string(url.url))
+    }
+    for i in 0u64..doc.chapters.len() {
+        let r=idx.range_to_utf16(doc.text,doc.chapters[i])
+        let prose=idx.range_to_utf16(doc.text,doc.prose[i])
+        save(job,"reader.start$i",r.location.to_f64())
+        save(job,"reader.span$i",r.length.to_f64())
+        save(job,"reader.prose$i",prose.location.to_f64())
+        save(job,"reader.words$i",prose.length.to_f64())
+        native.put(job,"reader.title$i",native.string(doc.titles[i]))
+        native.put(job,"reader.raw$i",native.string(book.chapters[i].text))
+    }
+    let p=reader_palette(job,if value(job,"reader.dark")==1.0 { native.DARK } else { native.LIGHT })
+    p.ink=value(job,"reader.ink").to_u64()
+    let storage=reader_typeset(doc,idx,job,p)
+    reader_pictures(doc,idx,job,storage)
+    if native.get(storage,c"length").bits()!=idx.utf16_length() { return false }
+    if node(job,"ask.passage")!=native.nil() {
+        let raw=native.text(node(job,"ask.passage"))
+        if (try std.json.decode<core.conversation.Citation>(raw)) is .Ok(c) {
+            if reader_citation(book,doc,idx,c,lib.moved_chapter(id,c.chapter.to_u64())) is .Some(r) {
+                save(job,"reader.cited",r.location.to_f64())
+            }
+        }
+    }
+    let all=lib.highlights(id)
+    reader_marks(lib,id,doc,idx,job,all.view_of())
+    native.put(job,"reader.highlight",native.color(p.highlight))
+    native.put(job,"reader.code",native.color(p.segment))
+    reader_highlight_ink(job,storage,true)
+    reader_imports(job,book,lib,doc,idx)
+    native.put(job,"reader.text",storage)
+    true
+}
+
+@c_fn("ink_reader_load")
+pub fn reader_load(move job:native.Obj) {
+    provide { Services, native.Apple } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        if node(job,"reader.warm")!=native.nil() { reader_warm(node(job,"reader.warm")); return }
+        if node(job,"reader.editLength")!=native.nil() {
+            let r=native.Range { location:value(job,"reader.editStart").to_u64(),length:value(job,"reader.editLength").to_u64() }
+            if !Library.reader_edit(job,r) { save(job,"reader.failed",1.0) }
+        } else if value(job,"reader.preview")==1.0 {
+            provide { IndexLock,sources.NeverCancelled,LinkImages,importing.Article } {
+                if !reader_preview(job) { save(job,"reader.failed",1.0) }
+            }
+        } else { let _=reader_prepare(job) }
+        native.post(job,ReaderEvents.ready())
+    }
+}
+
+@c_fn("ink_reader_ready")
+pub fn reader_ready(move job:native.Obj) {
+    provide { Services,native.Apple } {
+        defer native.Apple.release(job)
+        let root=native.Apple.retain(node(job,"reader.root"))
+        defer native.Apple.release(root)
+        let db=store(root)
+        reader_drop(job,"reader.root")
+        if node(job,"reader.editLength")!=native.nil() {
+            let same=native.text(node(db,"reader.editing"))==native.text(node(node(db,"reader.item"),"id"))
+            reader_drop(db,"reader.editing")
+            if value(job,"reader.failed")==1.0 { issue(db,"Couldn’t save this highlight.") }
+            else {
+                sync_soon(db)
+                if same { reader_merge_highlights(db,job) }
+            }
+            refresh(root,false)
+            return
+        }
+        if value(job,"reader.preview")==1.0 {
+            if value(job,"reader.save")==1.0 && value(job,"reader.saved")==1.0 { save(db,"reader.reload",1.0); sync_soon(db) }
+            if node(node(db,"reader.reference"),"reader.token")==node(job,"reader.token") {
+                native.put(db,"reader.reference",job)
+                refresh(root,false)
+            }
+            return
+        }
+        if node(db,"reader.ticket")!=node(job,"reader.ticket") { return }
+        if value(db,"tab")==2.0 { reader_drop(db,"reader.key"); return }
+        reader_install(root,job)
+        refresh(root,false)
+    }
+}
+
+pub fn reader_request(root:native.Obj,item:native.Obj,w:f64,p:native.Palette) needs { native.Apple,Library } {
+    let db=store(root)
+    if native.phone() && value(db,"page")==0.0 && value(db,"target")==0.0 && value(db,"reader.opening")==0.0 { return }
+    let size=native.scaled_size(21.0+value(db,"zoom"))
+    let face=native.text(node(db,"reader.face"))
+    let spacing=value(db,"reader.spacing")
+    if spacing==0.0 { spacing=175.0 }
+    let metrics="$size $spacing $face $w"
+    let key="$metrics ${p.ground} ${p.ink}"
+    if item!=native.nil() && node(db,"reader.item")==item && native.text(node(db,"reader.key"))==key {
+        if node(db,"reader.destination")!=native.nil() && node(db,"reader.model")!=native.nil() { let _=reader_destination(root,node(db,"reader.model")) }
+        if node(db,"loaded")!=item && node(db,"reader.model")!=native.nil() {
+            native.put(db,"loaded",item)
+            native.put(db,"content",node(node(db,"reader.model"),"reader.raw${value(item,"chapter").to_u64()}"))
+        }
+        return
+    }
+    let model=node(db,"reader.model")
+    if native.phone() && item!=native.nil() && item==node(db,"reader.item") && node(db,"reader.key")!=native.nil()
+        && model!=native.nil() && node(model,"reader.ticket")==node(db,"reader.ticket") && native.text(node(model,"reader.metrics"))==metrics {
+        native.put(db,"reader.key",native.string(key))
+        reader_recolor(root,model,p)
+        return
+    }
+    reader_stop_sweep(db)
+    if item!=node(db,"reader.item") {
+        reader_voice_stop(db)
+        remember(db)
+        reader_cancel_layout(db)
+        reader_drop(db,"reader.model")
+        reader_drop(db,"loaded")
+        native.set(native.get(node(db,"reader"),c"textStorage"),c"setAttributedString:",native.make(c"NSAttributedString"))
+        save(db,"read",value(item,"progress"))
+        save(db,"scrollY",0.0)
+    }
+    reader_drop(db,"reader.ticket")
+    if item==native.nil() { reader_drop(db,"reader.item"); return }
+    native.put(db,"reader.item",item)
+    native.put(db,"reader.key",native.string(key))
+    let job=native.make(c"NSMutableDictionary")
+    let ticket=native.make(c"NSObject")
+    native.put(db,"reader.ticket",ticket)
+    native.put(job,"reader.ticket",ticket)
+    native.put(job,"reader.metrics",native.string(metrics))
+    save(job,"reader.chapter",value(item,"chapter"))
+    save(job,"reader.fraction",value(item,"fraction"))
+    native.put(job,"reader.id",node(item,"id"))
+    if node(item,"ask.passage")!=native.nil() { native.put(job,"ask.passage",node(item,"ask.passage")) }
+    native.put(job,"reader.home",native.string(directory(db)))
+    native.put(job,"reader.dir",native.string("${directory(db)}/library"))
+    native.put(job,"reader.face",native.string(if face.is_empty() { "Source Serif 4" } else { face }))
+    save(job,"reader.size",size)
+    save(job,"reader.spacing",spacing)
+    save(job,"reader.column",w)
+    save(job,"reader.minutes",value(item,"minutes"))
+    save(job,"reader.dark",if native.dark(p) { 1.0 } else { 0.0 })
+    save(job,"reader.ink",p.ink.to_f64())
+    save(job,"reader.tone",value(db,"reader.tone"))
+    if !native.phone() && native.snapshots() {
+        Library.typeset(job,true)
+        reader_install(root,job)
+    } else {
+        native.put(job,"reader.root",root)
+        Library.typeset(job,false)
+    }
+}
+
+pub fn reader_submit(job:native.Obj,sync:bool) needs { native.Apple,std.sys.Fs,std.sys.Random,host.Hash,ReaderEvents } {
+    if sync { let _=reader_prepare(job) }
+    else { native.Apple.post(native.Apple.background(25,0),native.Apple.retain(job),ReaderEvents.load()) }
+}

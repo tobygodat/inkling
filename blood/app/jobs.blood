@@ -43,10 +43,13 @@ pub fn worker(move job: native.Obj) {
                 Asking.answer(dir,native.text(node(job,"title")),native.text(node(job,"body")),input)
             }
         } else {
-            provide { sources.NeverCancelled, LinkImages, importing.Article } {
+            provide { IndexLock, sources.NeverCancelled, LinkImages, importing.Article } {
                 if kind == "refresh" { refresh_icons("$dir/library") }
-                else if !save_link("$dir/library",input) {
-                    native.set(output,c"setString:",native.string("Couldn’t save this link. Check the address and try again."))
+                else {
+                    let reason = ""
+                    if save_link("$dir/library",input,mut reason) is .None {
+                        native.set(output,c"setString:",native.string(if reason.is_empty() { "Couldn’t save this link. Check the address and try again." } else { reason.clone() }))
+                    }
                 }
             }
         }
@@ -70,6 +73,7 @@ pub fn complete(move job: native.Obj) {
                 save(db,"adding",0.0)
                 let _ = native.get(node(db,"link"),c"resignFirstResponder")
                 reload(db)
+                sync_soon(db)
             }
         }
         refresh(root,false)
@@ -90,7 +94,7 @@ test "shared page fixtures cannot change hosts" {
 }
 pub fn download(url: str, limit: u64) -> Option<Vec<u8>> needs { host.Http, native.Apple, std.sys.Clock, sources.Cancellation } {
     let req = host.Request { url: url.clone(), max_bytes: limit, timeout_ms: 15000, total_ms: 30000 }
-    if native.snapshots() {
+    if isolated() {
         if !fixture_url(url) { return .None }
         let response = host.Http.send(req) ?? return .None
         if response.status != 200 { return .None }
@@ -102,16 +106,32 @@ pub fn download(url: str, limit: u64) -> Option<Vec<u8>> needs { host.Http, nati
 pub layer LinkImages: books.import.ImageFetcher needs { host.Http, native.Apple, std.sys.Clock, sources.Cancellation } {
     fn fetch(url: str) -> Option<Vec<u8>> { download(url,26214400) }
 }
-pub fn save_link(dir: str, input: str) -> bool needs { host.Http, native.Apple, std.sys.Clock, sources.Cancellation, std.sys.Fs, host.Hash, books.import.ArticleParser, books.import.ImageFetcher } {
-    let .Some(link) = sources.SharedArticle.parse(input) else { return false }
-    let .Some(bytes) = download(link.url,16777216) else { return false }
-    let html = std.text.from_utf8(bytes) ?? return false
-    let book = books.library.prepare_article(dir,link.url,html) ?? return false
-    let lib = open_library(dir) ?? return false
-    let _ = lib.add(book) ?? return false
-    true
+pub fn save_link(dir: str,input: str,mut reason: str) -> Option<SavedLink> needs { IndexGuard,host.Http,native.Apple,std.sys.Clock,sources.Cancellation,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
+    let text = core.words.trim(input)
+    let .Some(link) = sources.SharedArticle.parse(if text.contains("://") { text.clone() } else { "https://$text" }) else { reason = "“$text” isn’t a web address."; return .None }
+    let bytes = if isolated() {
+        if !fixture_url(link.url) { return .None }
+        let r = host.Http.send(host.Request { url: link.url.clone(),max_bytes: 16777216,timeout_ms: 15000,total_ms: 30000 }) ?? return .None
+        if r.status != 200 { reason = "The website returned HTTP ${r.status}."; return .None }
+        r.body
+    } else { download(link.url,16777216) ?? return .None }
+    let html = std.text.from_utf8(bytes) ?? return .None
+    store_page(dir,link,html)
 }
-pub fn refresh_icons(dir: str) needs { std.sys.Fs, std.sys.Clock, host.Hash, books.import.ArticleParser, books.import.ImageFetcher } {
+pub struct SavedLink { id: str,added: bool }
+pub fn store_page(dir: str,link: sources.SharedArticle,html: str) -> Option<SavedLink> needs { IndexGuard,std.sys.Clock,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
+    let current = open_library(dir) ?? return .None
+    let url = if current.entry(books.import.article_id(link.url)) is .Some(_) { link.url.clone() } else { sources.source_address_cleaned(link.url) ?? link.url.clone() }
+    let book = books.library.prepare_article(dir,url,html) ?? return .None
+    IndexGuard.acquire()
+    defer IndexGuard.release()
+    let lib = open_library(dir) ?? return .None
+    let added = lib.entry(book.id) is .None
+    let saved = lib.add(book) ?? return .None
+    if saved.archived != 0 { lib.set_archived(saved.id,false) ?? return .None }
+    .Some(SavedLink { id: saved.id.value,added })
+}
+pub fn refresh_icons(dir: str) needs { IndexGuard, std.sys.Fs, std.sys.Clock, host.Hash, books.import.ArticleParser, books.import.ImageFetcher } {
     let lib = open_library(dir) ?? return
     let ids: Vec<books.book.BookId> = []
     for e in lib.entries() {
@@ -124,6 +144,8 @@ pub fn refresh_icons(dir: str) needs { std.sys.Fs, std.sys.Clock, host.Hash, boo
         let html = core.files.read(books.library.original_path(dir,id,.Article)) ?? continue
         let prepared = books.library.prepare_article(dir,source.url,html) ?? continue
         if prepared.id == id && prepared.icon is .Some(_) {
+            IndexGuard.acquire()
+            defer IndexGuard.release()
             let current = open_library(dir) ?? continue
             if current.entry(id) is .Some(_) { let _ = current.add(prepared) ?? continue }
         }

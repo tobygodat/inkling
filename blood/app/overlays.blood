@@ -29,6 +29,7 @@ priv fn composer(root: native.Obj, mount: bool, l: Layout, p: native.Palette, ad
         let link = box(db,root,"addPanel")
         let _ = label(db,link,"addTitle","Save Link")
         let _ = label(db,link,"problem","")
+        if !native.phone() { let _ = label(db,link,"settings.savedOffline","Saved to read offline, with its pictures.") }
         let _ = button(root,link,"cancel","Cancel",43)
         let _ = button(root,link,"save","Save",47)
         for key in ["link"] {
@@ -38,6 +39,16 @@ priv fn composer(root: native.Obj, mount: bool, l: Layout, p: native.Palette, ad
             native.set(field,if native.phone() { c"setPlaceholder:" } else { c"setPlaceholderString:" },native.string(name))
             native.add(link,field)
             native.put(db,key,field)
+            if key == "link" {
+                native.observe(root,c"linkChanged:",if native.phone() { "UITextFieldTextDidChangeNotification" } else { "NSControlTextDidChangeNotification" },field)
+                if native.phone() {
+                    native.set(field,c"setAutocorrectionType:",native.num(1))
+                    native.set(field,c"setAutocapitalizationType:",native.nil())
+                    native.set(field,c"setKeyboardType:",native.num(3))
+                    native.set(field,c"setReturnKeyType:",native.num(1))
+                    native.set(field,c"setDelegate:",root)
+                }
+            }
         }
     }
     let panel = node(db,"addPanel")
@@ -55,12 +66,45 @@ priv fn composer(root: native.Obj, mount: bool, l: Layout, p: native.Palette, ad
         tint(node(db,key),p,key != "cancel")
         native.set(node(db,key),c"setEnabled:",native.num(if value(db,"working") == 0.0 { 1 } else { 0 }))
     }
-    for key in ["problem","addTitle"] { style(node(db,key),"Inter-Medium",14.0,p.ink) }
+    style(node(db,"addTitle"),"SourceSerif4-Semibold",18.0,p.ink)
+    style(node(db,"problem"),"Inter-Medium",14.0,p.ink)
+    outline(node(db,"link"),p.hairline,0.5)
+    if !native.phone() {
+        place(panel,(l.width-w)/2.0,(l.height-200.0)/2.0,w,200.0)
+        place(node(db,"addTitle"),20.0,50.0,w-40.0,30.0)
+        place(node(db,"link"),20.0,94.0,w-40.0,42.0)
+        place(node(db,"cancel"),304.0,154.0,68.0,28.0)
+        place(node(db,"save"),380.0,154.0,60.0,28.0)
+        for key in ["cancel","save"] {
+            let b = node(db,key)
+            native.fill(b,p.segment,14.0)
+            mac_caption(b,if key == "save" { "Save" } else { "Cancel" },"Inter-Medium",13.0,p.ink)
+        }
+        let hint = node(db,"settings.savedOffline")
+        hidden(hint,native.get(native.get(node(db,"problem"),c"stringValue"),c"length").bits() > 0)
+        style(hint,"Inter-Regular",13.0,p.muted)
+        place(hint,20.0,160.0,280.0,32.0)
+        place(node(db,"problem"),20.0,149.0,280.0,50.0)
+    }
+    if adding { link_changed(db) }
 }
 
 pub fn overlay_action(root: native.Obj, tag: u64) needs { Library, native.Apple, Events } {
     let db = store(root)
-    if tag == 40 { save(db,"adding",1.0); text(node(db,"problem"),native.string("")) }
+    if tag == 40 {
+        save(db,"adding",1.0)
+        text(node(db,"problem"),native.string(""))
+        let link = node(db,"link")
+        text(link,native.string(""))
+        if !isolated() {
+            let paste = native.get(native.platform(c"NSPasteboard",c"UIPasteboard"),c"generalPasteboard")
+            let raw = if native.phone() { native.get(native.get(paste,c"URL"),c"absoluteString") } else { native.send(paste,c"stringForType:",native.string("public.url")) }
+            if sources.SharedArticle.parse(native.text(raw)) is .Some(url) { text(link,native.string(url.url)) }
+        }
+        refresh(root,false)
+        if native.phone() { let _ = native.get(link,c"becomeFirstResponder") }
+        else { native.set(native.get(root,c"window"),c"makeFirstResponder:",link) }
+    }
     if tag == 43 { save(db,"showOptions",0.0); ask_close(db); save(db,"adding",0.0); let _ = native.get(node(db,"link"),c"resignFirstResponder") }
     if tag == 47 {
         let field = node(db,"link")
@@ -71,4 +115,10 @@ pub fn overlay_action(root: native.Obj, tag: u64) needs { Library, native.Apple,
         ask_selection(db)
         save(db, "asking", 1.0 - value(db, "asking"))
     }
+}
+
+pub fn link_changed(db: native.Obj) needs { native.Apple } {
+    let url = native.text(native.get(node(db,"link"),if native.phone() { c"text" } else { c"stringValue" }))
+    let active = value(db,"working") == 0.0 && !core.words.trim(url).is_empty()
+    native.set(node(db,"save"),c"setEnabled:",native.num(if active { 1 } else { 0 }))
 }

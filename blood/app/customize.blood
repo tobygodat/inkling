@@ -1,0 +1,86 @@
+namespace app
+
+pub fn is_pin(db: native.Obj,key: str) -> bool needs { native.Apple } {
+    for i in 4u64..value(db,"slotCount").to_u64() { if native.text(node(db,"pin$i")) == key { return true } }
+    false
+}
+pub fn swap_choices(root: native.Obj,key: str) needs { native.Apple } {
+    let db = store(root)
+    native.put(db,"profile.pin",native.string(key))
+    let titles: Vec<str> = []
+    for i in 4u64..7 {
+        let (name,_,_) = shortcut(native.text(node(db,"pin$i")))
+        titles.push("Replace $name")
+    }
+    choices(root,"Pin to Tab Bar","",titles,660)
+}
+pub fn Form.toggle(f: Form,title: str,id: str,tag: u64,on: bool,y: f64) needs { native.Apple } {
+    let _ = f.words(title,y,52.0,false)
+    let v = native.make(c"UISwitch")
+    native.set(v,c"setOn:",native.num(if on { 1 } else { 0 }))
+    native.set(v,c"setOnTintColor:",native.color(f.p.ink))
+    native.set(v,c"setTag:",native.num(tag))
+    let _ = native.msg_three(v,native.Apple.sel(c"addTarget:action:forControlEvents:"),f.root,native.Apple.sel(c"act:"),native.num(4096))
+    native.identify(v,id,title)
+    native.add(f.doc,v)
+    place(v,f.w-78.0,y+5.0,54.0,44.0)
+}
+pub fn tabs_form(f: Form) -> f64 needs { native.Apple } {
+    f.done()
+    native.set(native.get(top(f.root),c"navigationItem"),c"setHidesBackButton:",native.num(1))
+    let preview = box(f.db,f.doc,"profile.preview")
+    native.identify(preview,"tab-bar-preview","Tab preview")
+    place(preview,12.0,10.0,f.w-24.0,56.0)
+    let n = value(f.db,"slotCount").to_u64()
+    for i in 0u64..n {
+        let (title,_,icon) = shortcut(native.text(node(f.db,"pin$i")))
+        let name = if i < 4 { ["Inbox","Library","Writing","Ask"][i].clone() } else { title }
+        let v = f.action("","preview-$i",670+i,0.0)
+        native.add(preview,v)
+        let (x,w) = dock_cell(f.w,n,i)
+        place(v,x-12.0,0.0,w,54.0)
+        let symbol = if i < 4 { ["tray","books.vertical","doc.text","text.bubble"][i].clone() } else { icon }
+        let _ = native.msg_two(v,native.Apple.sel(c"setImage:forState:"),native.send(native.Apple.cls(c"UIImage"),c"systemImageNamed:",native.string(symbol)),native.nil())
+        native.identify(v,"preview-$i",name)
+        tint(v,f.p,value(f.db,"profile.sample") == i.to_f64())
+    }
+    let pan = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIPanGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),f.root,native.Apple.sel(c"samplePan:")))
+    native.set(preview,c"addGestureRecognizer:",pan)
+    f.toggle("Show tab names","tab-labels",657,enabled("inkling.tabLabels"),74.0)
+    f.toggle("Haptic feedback","tab-haptics",658,enabled("inkling.tabHaptics"),126.0)
+    let _ = f.words("Shortcuts",194.0,34.0,true)
+    for i in 0u64..7 {
+        let key = destination(i)
+        let (title,_,icon) = shortcut(key)
+        let pinned = is_pin(f.db,key)
+        let row = f.row(title,icon,if pinned { "✓" } else { "○" },"edit-$key",650+i,228.0+i.to_f64()*52.0)
+        native.set(row,c"setAccessibilityLabel:",native.string(if pinned { "$title, pinned" } else { "$title, not pinned" }))
+    }
+    592.0
+}
+pub fn customize(root: native.Obj,tag: u64) needs { native.Apple } {
+    let db = store(root)
+    if tag == 657 || tag == 658 {
+        let key = if tag == 657 { "inkling.tabLabels" } else { "inkling.tabHaptics" }
+        native.put(native.preferences(),key,native.number(if enabled(key) { 0.0 } else { 1.0 }))
+        return
+    }
+    if tag >= 670 { save(db,"profile.sample",(tag-670).to_f64()); redraw(root); return }
+    let key = if tag >= 650 && tag <= 656 { destination(tag-650) } else { native.text(node(db,"profile.pin")) }
+    let remove = is_pin(db,key)
+    let from_profile = value(db,"pin") > 0.0 && value(db,"profile.fromHub") > 0.0
+    if !remove && value(db,"slotCount") == 7.0 && tag < 660 { swap_choices(root,key); return }
+    let items = native.make(c"NSMutableArray")
+    for i in 4u64..value(db,"slotCount").to_u64() {
+        let old = native.text(node(db,"pin$i"))
+        for name in ["tab-pin-$old","icon$i","caption$i"] { let _ = native.get(node(db,name),c"removeFromSuperview") }
+        if old != key { native.set(items,c"addObject:",if tag == 656+i { native.string(key) } else { native.string(old) }) }
+    }
+    if !remove && tag < 660 { native.set(items,c"addObject:",native.string(key)) }
+    native.put(native.preferences(),"inkling.tabShortcuts",items)
+    save(db,"pin",0.0)
+    load_pins(db)
+    save(db,"profile.repin",1.0)
+    if from_profile { push_form(root,"profile","Profile"); return }
+    redraw(root)
+}

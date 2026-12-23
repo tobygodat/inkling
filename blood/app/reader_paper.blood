@@ -1,0 +1,247 @@
+namespace app
+
+/// Read style boundaries from the unchanging attributed string. Only colour
+/// attributes change in live storage, so line metrics and attachments survive.
+priv fn reader_paint(db:native.Obj,m:native.Obj,start:u64,end:u64) needs { native.Apple } {
+    let storage=native.get(node(db,"reader"),c"textStorage")
+    let source=node(m,"reader.text")
+    if end>native.get(storage,c"length").bits() || end>native.get(source,c"length").bits() { return }
+    let i=start
+    let _=native.get(storage,c"beginEditing")
+    defer { let _=native.get(storage,c"endEditing") }
+    while i<end {
+        let r=native.Range { location:0,length:0 }
+        let attrs=native.Apple.reader_attributes(source,native.Apple.sel(c"attributesAtIndex:effectiveRange:"),i,mut r)
+        if attrs==native.nil() || r.length==0 || r.location>i || r.length<=i-r.location { return }
+        let stop=std.num.min(end,r.location+r.length)
+        let role=value(attrs,"InkRole").to_u64()
+        let span=markup.Utf16Range { location:i,length:stop-i }
+        reader_attribute(storage,"NSColor",node(m,"reader.color$role"),span)
+        if node(attrs,"NSUnderlineColor")!=native.nil() { reader_attribute(storage,"NSUnderlineColor",node(m,"reader.underline"),span) }
+        if node(attrs,"NSBackgroundColor")!=native.nil() {
+            reader_attribute(storage,"NSBackgroundColor",node(m,if value(attrs,"InkMarked")==1.0 { "reader.highlight" } else { "reader.code" }),span)
+        }
+        i=stop
+    }
+}
+
+priv fn reader_moving(v:native.Obj) -> bool needs { native.Apple } {
+    native.get(v,c"isDragging").bits()!=0 || native.get(v,c"isDecelerating").bits()!=0 || native.get(v,c"isTracking").bits()!=0
+}
+
+priv fn reader_hold_paint(db:native.Obj,m:native.Obj,start:u64,end:u64) needs { native.Apple } {
+    let view=node(db,"reader")
+    let lm=native.get(view,c"textLayoutManager")
+    let offset=bounds(view).y
+    let held=reader_anchor(lm,offset+80.0)
+    let screen=if held is .Some((at,f)) { reader_top(lm,at,f)-offset } else { 0.0 }
+    let layout=value(db,"layout")
+    save(db,"layout",1.0)
+    defer save(db,"layout",layout)
+    reader_paint(db,m,start,end)
+    reader_ensure_layout(lm,start,end)
+    let _=native.get(view,c"setNeedsLayout")
+    let _=native.get(view,c"layoutIfNeeded")
+    if held is .Some((at,f)) && !reader_moving(view) {
+        let y=reader_top(lm,at,f)-screen
+        let drift=std.f64.abs(y-bounds(view).y)
+        if drift>0.05 && drift<60.0 { native.Apple.size(view,native.Apple.sel(c"setContentOffset:"),native.Size { w:0.0,h:y }) }
+    }
+}
+
+/// A jump may leave an unpainted gap on either side. Store just the
+/// disjoint intervals, as Foundation does for Swift's IndexSet.
+pub fn reader_pending(len:u64,lo:u64,hi:u64) -> native.Obj needs { native.Apple } {
+    let pending=native.make(c"NSMutableIndexSet")
+    let _=native.msg_two(pending,native.Apple.sel(c"addIndexesInRange:"),native.nil(),native.num(len))
+    let _=native.msg_two(pending,native.Apple.sel(c"removeIndexesInRange:"),native.num(lo),native.num(hi-lo))
+    pending
+}
+
+pub fn reader_chunk(pending:native.Obj,at:u64,limit:u64,idle:bool) -> Option<native.Range> needs { native.Apple } {
+    let end=limit
+    let start=native.send(pending,c"indexGreaterThanOrEqualToIndex:",native.num(at)).bits()
+    let above=start>=end
+    if above {
+        if !idle { return .None }
+        let last=native.get(pending,c"lastIndex").bits()
+        if last>=end { return .None }
+        end=last+1
+        start=0
+    }
+    let max=if idle { std.num.min(end-start,12000u64) } else { end-start }
+    // NSIndexSet does not expose rangeView to Objective-C. Find the extent
+    // of the contiguous prefix (or suffix) in at most fifteen queries.
+    let lo=1u64
+    let hi=max
+    while lo<hi {
+        let width=(lo+hi+1)/2
+        let x=if above { end-width } else { start }
+        if native.msg_two(pending,native.Apple.sel(c"containsIndexesInRange:"),native.num(x),native.num(width)).bits()!=0 { lo=width }
+        else { hi=width-1 }
+    }
+    let location=if above { end-lo } else { start }
+    let _=native.msg_two(pending,native.Apple.sel(c"removeIndexesInRange:"),native.num(location),native.num(lo))
+    .Some(native.Range { location,length:lo })
+}
+
+pub fn reader_approaching(pending:native.Obj,at:u64,len:u64) -> Vec<native.Range> needs { native.Apple } {
+    let fresh:Vec<native.Range> = []
+    let near=std.num.max(at,6000u64)-6000
+    if native.send(pending,c"indexGreaterThanOrEqualToIndex:",native.num(near)).bits()>=at+10000 { return fresh }
+    let start=std.num.max(at,8000u64)-8000
+    let end=std.num.min(len,at+12000)
+    while start<end {
+        let .Some(r)=reader_chunk(pending,start,end,false) else { break }
+        start=r.location+r.length
+        fresh.push(r)
+    }
+    fresh
+}
+
+pub fn reader_paint_target(db:native.Obj,m:native.Obj,at:u64) needs { native.Apple } {
+    if node(db,"reader.sweep")==native.nil() { return }
+    let len=native.get(node(m,"reader.text"),c"length").bits()
+    for r in reader_approaching(node(m,"reader.pending"),at,len) { reader_paint(db,m,r.location,r.location+r.length) }
+}
+
+pub fn reader_stop_sweep(db:native.Obj) needs { native.Apple } {
+    let _=native.get(node(db,"reader.sweep"),c"invalidate")
+    reader_drop(db,"reader.sweep")
+}
+
+pub fn reader_sweep(db:native.Obj) needs { native.Apple } {
+    let m=node(db,"reader.model")
+    if value(db,"tab")==2.0 || value(db,"page")!=1.0 || node(m,"reader.goal")!=native.nil() || reader_moving(node(db,"reader")) { return }
+    let len=native.get(node(m,"reader.text"),c"length").bits()
+    let at=value(m,"reader.anchor").to_u64()
+    let .Some(r)=reader_chunk(node(m,"reader.pending"),at,len,true) else { reader_stop_sweep(db); return }
+    if r.location<at { reader_hold_paint(db,m,r.location,r.location+r.length) }
+    else { reader_paint(db,m,r.location,r.location+r.length) }
+}
+
+pub fn reader_recolor(root:native.Obj,m:native.Obj,p:native.Palette) needs { native.Apple } {
+    let db=store(root)
+    reader_stop_sweep(db)
+    native.put(m,"reader.color0",native.color(p.ink))
+    native.put(m,"reader.color1",native.color(p.muted))
+    native.put(m,"reader.color2",native.color(p.link))
+    native.put(m,"reader.highlight",native.color(p.highlight))
+    native.put(m,"reader.code",native.color(p.segment))
+    native.put(m,"reader.underline",native.Apple.scalar(native.color(p.link),native.Apple.sel(c"colorWithAlphaComponent:"),0.45))
+    save(m,"reader.ink",p.ink.to_f64())
+    let at=value(m,"reader.anchor").to_u64()
+    let len=native.get(node(m,"reader.text"),c"length").bits()
+    let lo=std.num.max(at,6000u64)-6000
+    let hi=std.num.min(len,at+10000)
+    reader_hold_paint(db,m,lo,hi)
+    if lo==0 && hi==len { return }
+    native.put(m,"reader.pending",reader_pending(len,lo,hi))
+    let link=native.msg_two(native.Apple.cls(c"CADisplayLink"),native.Apple.sel(c"displayLinkWithTarget:selector:"),root,native.Apple.sel(c"readerSweep:"))
+    native.put(db,"reader.sweep",link)
+    native.set(link,c"setPaused:",native.num(1))
+    let _=native.msg_two(link,native.Apple.sel(c"addToRunLoop:forMode:"),native.get(native.Apple.cls(c"NSRunLoop"),c"mainRunLoop"),native.common_modes())
+    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerResumeSweep:"),link,0.8)
+}
+
+pub fn reader_wash(db:native.Obj,snapshot:native.Obj) needs { native.Apple,native.Graphics } {
+    let r=bounds(snapshot)
+    if r.w>0.0 && r.h>0.0 {
+        native.soak(native.get(snapshot,c"layer"),native.frame(value(db,"reader.origin"),r.h,r.w,r.h),native.blot(false),native.blot(true),value(db,"reduced")==1.0)
+    }
+    native.Apple.later(snapshot,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.58)
+}
+
+pub fn reader_capture(root:native.Obj,tag:u64) needs { native.Apple } {
+    if !native.phone() { return }
+    let db=store(root)
+    let page=node(db,"detail")
+    let snapshot=native.send(page,c"snapshotViewAfterScreenUpdates:",native.nil())
+    if snapshot==native.nil() { return }
+    let w=bounds(page).w
+    save(db,"reader.origin",if tag>=226 { w/2.0 } else { 12.0+(tag.to_f64()-219.5)*(w-24.0)/6.0 })
+    native.set(snapshot,c"setUserInteractionEnabled:",native.nil())
+    native.add(page,snapshot)
+    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerWash:"),snapshot,0.0)
+}
+
+/// Keep the fades outside the moving document. Neither edge receives
+/// touches or changes the space available to TextKit.
+pub fn reader_fades(db:native.Obj,page:native.Obj,p:native.Palette,w:f64,h:f64,y:f64) needs { native.Apple } {
+    if !native.phone() { reader_mac_edges(db,page,p,w,h,y); return }
+    let layer=native.get(page,c"layer")
+    let tx=native.Apple.cls(c"CATransaction")
+    let _=native.get(tx,c"begin")
+    defer { let _=native.get(tx,c"commit") }
+    native.set(tx,c"setDisableActions:",native.num(1))
+    for i in 0u64..2 {
+        let key="reader.fade$i"
+        let fade=node(db,key)
+        if fade==native.nil() {
+            fade=native.make(c"CAGradientLayer")
+            native.put(db,key,fade)
+            native.set(layer,c"addSublayer:",fade)
+            let _=native.Apple.scalar(fade,native.Apple.sel(c"setZPosition:"),1.0)
+        }
+        native.set(fade,c"setHidden:",native.num(if value(db,"tab")==2.0 { 1 } else { 0 }))
+        let top=i==0
+        let height=if top { 24.0 } else { 18.0 }
+        let rect=native.frame(0.0,if top { y } else { h-height },w,height)
+        let _=native.Apple.rect(fade,native.Apple.sel(c"setFrame:"),rect)
+        let down=top
+        native.Apple.size(fade,native.Apple.sel(c"setStartPoint:"),native.Size { w:0.5,h:if down { 0.0 } else { 1.0 } })
+        native.Apple.size(fade,native.Apple.sel(c"setEndPoint:"),native.Size { w:0.5,h:if down { 1.0 } else { 0.0 } })
+        let stops:Vec<f64> = if top { [0.0,0.12,0.42,0.75,1.0] } else { [0.0,1.0] }
+        let opacity:Vec<f64> = if top { [1.0,1.0,0.5,0.08,0.0] } else { [1.0,0.0] }
+        let colors=native.make(c"NSMutableArray")
+        let locations=native.make(c"NSMutableArray")
+        for j in 0u64..stops.len() {
+            let color=native.Apple.scalar(native.color(p.ground),native.Apple.sel(c"colorWithAlphaComponent:"),opacity[j])
+            native.set(colors,c"addObject:",native.get(color,c"CGColor"))
+            native.set(locations,c"addObject:",native.number(stops[j]))
+        }
+        native.set(fade,c"setColors:",colors)
+        native.set(fade,c"setLocations:",locations)
+    }
+}
+
+/// AppKit's offscreen view cache and the on-screen compositor both draw
+/// these NSViews. A standalone sublayer is skipped by the view cache.
+priv fn reader_mac_edges(db:native.Obj,page:native.Obj,p:native.Palette,w:f64,h:f64,y:f64) needs { native.Apple } {
+    let compact=w==value(db,"layoutWidth")
+    for i in 0u64..2 {
+        let key="reader.edge$i"
+        let v=node(db,key)
+        if v==native.nil() {
+            v=native.make(c"InkReaderEdge")
+            native.put(db,key,v)
+            native.add(page,v)
+        }
+        hidden(v,value(db,"tab")==2.0)
+        let pad=if compact { 0.0 } else { 60.0 }
+        let height=if i==0 { 24.0 } else { pad+48.0 }
+        place(v,0.0,if i==0 { y } else { h-height },w-15.0,height)
+        native.Apple.associate(v,native.Apple.sel(c"readerGround"),native.color(p.ground),1)
+        native.set(v,c"setNeedsDisplay:",native.num(1))
+    }
+}
+
+@c_fn("ink_reader_pass")
+pub fn reader_pass(move v:native.Obj,move cmd:native.Obj,move point:native.Size) -> native.Obj { native.nil() }
+
+@c_fn("ink_reader_edge")
+pub fn reader_edge(move v:native.Obj,move cmd:native.Obj,move dirty:native.Rect) {
+    provide { native.Apple } {
+        let color=native.Apple.associated(v,native.Apple.sel(c"readerGround"))
+        if color==native.nil() { return }
+        let clear=native.Apple.scalar(color,native.Apple.sel(c"colorWithAlphaComponent:"),0.0)
+        let gradient=native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSGradient"),c"alloc"),native.Apple.sel(c"initWithStartingColor:endingColor:"),color,clear))
+        let r=bounds(v)
+        let pad=std.f64.max(0.0,r.h-48.0)
+        if pad>0.0 {
+            let _=native.get(color,c"setFill")
+            let _=native.Apple.rect(native.Apple.cls(c"NSBezierPath"),native.Apple.sel(c"fillRect:"),native.frame(0.0,0.0,r.w,pad))
+        }
+        native.Apple.gradient(gradient,native.Apple.sel(c"drawInRect:angle:"),native.frame(0.0,pad,r.w,r.h-pad),if r.h==24.0 { -90.0 } else { 90.0 })
+    }
+}

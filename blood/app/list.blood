@@ -29,6 +29,7 @@ pub fn index_rows(db: native.Obj, tab: u64) needs { native.Apple } {
             if filter == 2.0 && progress < 0.98 { continue }
         }
         if tab == 0 {
+            if value(item,"archived") > 0.0 { continue }
             if !keeps(inbox_filter,value(item,"channel").to_u64(),value(item,"progress"),
                 flags,value(item,"minutes").to_u64()) { continue }
             if bySite && native.send(chosen,c"containsObject:",node(item,"source")).bits() == 0 { continue }
@@ -46,14 +47,19 @@ pub fn list_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) 
         let panel = box(db,root,"list")
         let _ = label(db,panel,"page-heading","")
         let _ = label(db,panel,"empty","")
-        let scroll = native.view(.Scroll,native.frame(0.0,0.0,1.0,1.0))
+        let scroll = if native.phone() { collection(root,l.list,l.foot-l.top) } else { native.view(.Scroll,native.frame(0.0,0.0,1.0,1.0)) }
         native.add(panel,scroll)
         native.put(db,"rows",scroll)
         let doc = native.view(.Box,native.frame(0.0,0.0,1.0,1.0))
         native.put(db,"doc",doc)
-        native.scroll(scroll,doc,native.Size { w: 1.0,h: 1.0 })
+        if !native.phone() { native.scroll(scroll,doc,native.Size { w: 1.0,h: 1.0 }) }
         if native.phone() {
             native.set(scroll,c"setDelegate:",root)
+            let pull = native.make(c"UIRefreshControl")
+            native.set(pull,c"setTag:",native.num(798))
+            let _ = native.msg_three(pull,native.Apple.sel(c"addTarget:action:forControlEvents:"),root,native.Apple.sel(c"act:"),native.num(4096))
+            native.set(scroll,c"setRefreshControl:",pull)
+            native.put(db,"account.refresh",pull)
             native.set(scroll,c"setAlwaysBounceVertical:",native.num(1))
             native.set(scroll,c"setContentInsetAdjustmentBehavior:",native.num(2))
         } else {
@@ -71,6 +77,11 @@ pub fn list_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) 
     text(heading,native.string(section))
     native.identify(heading,"page-heading",section)
     let start = header(root,mount,l,p,section)
+    let banner = if native.phone() { share_status(root,mount,l,p) } else { 0.0 }
+    if banner > 0.0 {
+        start += banner
+        save(db,"start",start)
+    }
     let scroll = node(db,"rows")
     let height = std.f64.max(0.0,l.foot-l.top-start)
     place(scroll,0.0,start,l.list,height)
@@ -78,7 +89,7 @@ pub fn list_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) 
     if reset { index_rows(db,tab) }
     let n = native.get(node(db,"visible"),c"count").bits()
     let empty = node(db,"empty")
-    hidden(empty,n > 0)
+    hidden(empty,n > 0 || banner > 0.0)
     if n == 0 {
         let message = if node(db,"issue") != native.nil() { native.text(node(db,"issue")) }
             else if narrowed(db) { "Nothing matches" }
@@ -97,7 +108,7 @@ pub fn list_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) 
     let restore = std.f64.max(0.0,std.f64.min(h-height,value(db,"restoreOffset")))
     save(db,"restoreOffset",0.0)
     if native.phone() {
-        native.Apple.size(scroll,native.Apple.sel(c"setContentSize:"),native.Size { w: l.list,h })
+        cell_size(scroll,node(db,"doc"),l.list,h)
         if reset { native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: restore }) }
     } else if reset {
         native.Apple.size(native.get(scroll,c"contentView"),native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: h-height-restore })
@@ -118,7 +129,9 @@ test "recycle with one leading row including overscroll" {
     assert window_start(72000.0,72.0,0) == 0
 }
 pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } {
-    let db = store(root)
+    render_page(root,store(root),force)
+}
+pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.Apple } {
     let doc = node(db,"doc")
     let scroll = node(db,"rows")
     let r = bounds(scroll)
@@ -131,6 +144,7 @@ pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } {
     let first = window_start(offset,pitch,count)
     if !force && value(db,"first") == first.to_f64() { return }
     save(db,"first",first.to_f64())
+    let _ = native.get(node(db,"profile.reveal"),c"removeFromSuperview")
     let capacity = (r.h/pitch).to_u64()+3
     let pool = std.num.max(value(db,"cells").to_u64(),capacity)
     save(db,"cells",pool.to_f64())
@@ -148,14 +162,22 @@ pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } {
         }
         if cell == native.nil() {
             cell = box(db,doc,"cell$slot")
+            if !native.phone() { let _ = box(db,cell,"settings.selection$slot") }
             let _ = label(db,cell,"name$slot","")
             let _ = label(db,cell,"meta$slot","")
-            let _ = label(db,cell,"initial$slot","")
             let _ = label(db,cell,"fraction$slot","")
             if native.phone() { mount_ring(db,cell,slot) }
+            let _ = box(db,cell,"settings.plate$slot")
+            let _ = label(db,cell,"initial$slot","")
             let _ = image(db,cell,"thumb$slot","book",true)
+            let _ = label(db,cell,"settings.excerpt$slot","")
             for key in ["rule","track","mark"] { let _ = box(db,cell,"$key$slot") }
-            let _ = button(root,cell,"row$slot","",0)
+            let row = native.button(cell,native.frame(0.0,0.0,1.0,1.0),"",p.ground,p.ink,"Inter-Medium",14.0)
+            native.put(db,"row$slot",row)
+            if db == store(root) {
+                native.action(row,root,c"act:")
+                if native.phone() { hold(root,row); swipe_actions(root,row) }
+            }
         }
         hidden(cell,false)
         if !force && value(db,"bound$slot") == index.to_f64()+1.0 { continue }
@@ -175,52 +197,81 @@ pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } {
         else { native.set(native.get(row,c"layer"),c"setBackgroundColor:",native.get(clear,c"CGColor")) }
         let selected = value(db,"selection") == i.to_f64()
         if selected { save(db,"origin",y); native.put(db,"selectedName",node(db,"name$slot")) }
-        native.fill(cell,if !native.phone() && selected && value(db,"page") == 1.0 { p.segment } else { p.ground },8.0)
-        let side = if native.phone() { 42.0 } else { 32.0 }
-        let x = if tab == 2 { 18.0 } else { side+30.0 }
+        native.fill(cell,p.ground,0.0)
+        if !native.phone() {
+            let plate = node(db,"settings.selection$slot")
+            hidden(plate,!selected || value(db,"page") != 1.0)
+            place(plate,8.0,0.0,r.w-16.0,pitch)
+            native.fill(plate,p.segment,8.0)
+        }
+        let roomy = value(db,"settings.density") > 0.0
+        let side = if native.phone() { 42.0 } else if roomy { 40.0 } else { 32.0 }
+        let x = if tab == 2 { 18.0 } else { side+(if native.phone() { 34.0 } else { 24.0 }) }
         let thumb = node(db,"thumb$slot")
         let path = node(item,"picture")
-        if node(db,"asset$slot") != path {
-            let asset = native.nil()
-            if path != native.nil() {
-                asset = if native.phone() { native.send(native.Apple.cls(c"UIImage"),c"imageWithContentsOfFile:",path) }
-                    else { native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSImage"),c"alloc"),c"initWithContentsOfFile:",path)) }
-                native.put(db,"asset$slot",path)
-            } else { native.set(db,c"removeObjectForKey:",native.string("asset$slot")) }
+        let article = value(item,"settings.article") == 1.0
+        if node(db,"asset$slot") != path || value(db,"settings.side$slot") != side {
+            let imageSize = side
+            let asset = if path != native.nil() { native.thumbnail(native.text(path),side,mut imageSize) } else { native.nil() }
+            if path != native.nil() { native.put(db,"asset$slot",path) }
+            else { native.set(db,c"removeObjectForKey:",native.string("asset$slot")) }
+            save(db,"settings.side$slot",side)
+            save(db,"settings.art$slot",imageSize)
             native.set(thumb,c"setImage:",asset)
         }
         let letter = node(db,"initial$slot")
-        let missing = tab != 2 && path == native.nil()
+        let missing = tab != 2 && native.get(thumb,c"image") == native.nil()
         hidden(thumb,tab == 2 || missing)
         hidden(letter,!missing)
+        let plate = node(db,"settings.plate$slot")
+        hidden(plate,tab == 2)
+        let pw = if article { side } else { side-2.0 }
+        let ph = if article { side } else { std.f64.floor(side*1.3+0.5) }
+        let radius = if article { side*2.0/7.0 } else { 4.0 }
+        let cx = x-(if native.phone() { 12.0 } else { 10.0 })-side/2.0
+        let cy = if roomy || size > 25.0 { 16.0+ph/2.0 } else { pitch/2.0 }
+        place(plate,cx-pw/2.0,cy-ph/2.0,pw,ph)
+        native.fill(plate,if article && !missing { 0xffffff } else { p.segment },radius)
+        outline(plate,p.hairline,0.5)
         if missing {
             let source = node(item,"source")
-            let from = if native.get(source,c"length").bits() > 0 { source } else { node(item,"title") }
+            let from = if article && native.get(source,c"length").bits() > 0 { source } else { node(item,"title") }
             let initial = ""
-            for c in native.text(from).chars() { std.text.push_char(mut initial,c); break }
-            text(letter,native.string(initial))
-            style(letter,"SourceSerif4-Semibold",18.0,p.ink)
-            native.fill(letter,p.segment,7.0)
+            for c in native.text(from).chars() {
+                if std.text.is_alphanumeric(c) { std.text.push_char(mut initial,c); break }
+            }
+            text(letter,native.get(native.string(if initial.is_empty() { "I" } else { initial }),c"uppercaseString"))
+            style(letter,"SourceSerif4-Semibold",side*0.45,p.ink)
             native.set(letter,if native.phone() { c"setTextAlignment:" } else { c"setAlignment:" },native.num(1))
-            place(letter,18.0,(pitch-side)/2.0,side,side)
+            if native.phone() { place(letter,cx-pw/2.0,cy-ph/2.0,pw,ph) }
+            else { baseline(letter,cx-pw/2.0,cy+side*0.15,pw,ph) }
         }
-        place(thumb,18.0,(pitch-side)/2.0,side,side)
-        if tab == 0 && path != native.nil() {
-            native.fill(thumb,0xffffff,8.0)
-            if native.phone() { native.set(thumb,c"setContentMode:",native.num(1)) }
-        } else {
-            if native.phone() { native.set(thumb,c"setBackgroundColor:",clear) }
-            else { native.set(native.get(thumb,c"layer"),c"setBackgroundColor:",native.get(clear,c"CGColor")) }
-        }
+        let art = value(db,"settings.art$slot")
+        let tw = if article { art } else { pw }
+        let th = if article { art } else { ph }
+        place(thumb,cx-tw/2.0,cy-th/2.0,tw,th)
+        if native.phone() { native.set(thumb,c"setContentMode:",native.num(if article { 1 } else { 2 })) }
+        let _ = native.Apple.scalar(native.get(thumb,c"layer"),native.Apple.sel(c"setCornerRadius:"),if tw == pw { radius } else { 0.0 })
         let title = node(db,"name$slot")
         hidden(title,false)
         text(title,node(item,"title"))
-        style(title,"SourceSerif4-Semibold",size,p.ink)
-        let title_h = pitch-size*1.25-18.0
-        if native.phone() { native.set(title,c"setNumberOfLines:",native.num(2)) }
-        place(title,x,7.0,r.w-x-16.0,title_h)
+        style(title,"SourceSerif4-Semibold",if native.phone() { size*19.0/17.0 } else if roomy { 18.0 } else { 16.5 },p.ink)
+        let meta_h = if size > 25.0 { size*2.5 } else { size*1.25 }
+        let excerpt = node(db,"settings.excerpt$slot")
+        let extra = if roomy && native.get(node(item,"excerpt"),c"length").bits() > 0 { size*1.45 } else { 0.0 }
+        hidden(excerpt,extra == 0.0)
+        let title_h = pitch-meta_h-18.0-extra
+        if extra > 0.0 {
+            text(excerpt,node(item,"excerpt"))
+            style(excerpt,"Inter-Regular",size*0.86,p.muted)
+            place(excerpt,x,7.0+title_h,r.w-x-18.0,extra)
+        }
+        let meta_y = (if native.phone() { 8.0 } else { 10.0 })+title_h+extra
+        if native.phone() { native.set(title,c"setNumberOfLines:",native.num(if size > 25.0 { 0 } else if roomy { 3 } else { 2 })) }
+        place(title,x,if !native.phone() && !roomy { 15.0 } else { 9.0 },r.w-x-16.0,title_h)
         let meta = node(db,"meta$slot")
         let source = native.text(node(item,if tab == 2 { "writer.day" } else { "source" }))
+        if source.is_empty() && native.text(node(item,"kind")) == "PDF" && value(item,"minutes") > 0.0 { source = "PDF" }
         let mins = value(item,"minutes").to_u64()
         let progress = value(item,"progress")
         let time = length(mins)
@@ -229,9 +280,10 @@ pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } {
             time = "${std.f64.ceil(left).to_u64()} min left"
         }
         if time.is_empty() { time = if tab == 2 { native.text(node(item,"excerpt")) } else { native.text(node(item,"kind")) } }
-        text(meta,native.string(if source.is_empty() { time } else { "$source · $time" }))
-        style(meta,"Inter-Regular",size*0.76,p.muted)
-        place(meta,x,8.0+title_h,r.w-x-56.0,size*1.25)
+        text(meta,native.string(if source.is_empty() { time } else if size > 25.0 { "$source\n$time" } else { "$source · $time" }))
+        style(meta,"Inter-Regular",if native.phone() { size*13.0/17.0 } else { 13.0 },p.muted)
+        if native.phone() { native.set(meta,c"setNumberOfLines:",native.num(if size > 25.0 { 0 } else { 1 })) }
+        place(meta,x,meta_y,r.w-x-60.0,meta_h)
         let fraction = node(db,"fraction$slot")
         let finished = progress >= 0.98
         let underway = progress > 0.005 && !finished
@@ -240,13 +292,13 @@ pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } {
         if size <= 25.0 {
             let _ = native.get(meta,c"sizeToFit")
             after = std.f64.min(r.w-60.0,x+bounds(meta).w+6.0)
-            place(meta,x,8.0+title_h,r.w-x-56.0,size*1.25)
+            place(meta,x,meta_y,r.w-x-60.0,meta_h)
         }
         if native.phone() {
             let ring = node(db,"ring$slot")
             hidden(ring,!underway)
             if underway {
-                place(ring,after,8.0+title_h+size*0.625-5.5,11.0,11.0)
+                place(ring,after,meta_y+meta_h-size*0.625-5.5,11.0,11.0)
                 let tx = native.Apple.cls(c"CATransaction")
                 let _ = native.get(tx,c"begin")
                 native.set(tx,c"setDisableActions:",native.num(1))
@@ -261,18 +313,19 @@ pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } {
             let percent = (progress*100.0+0.5).to_u64()
             text(fraction,native.string(if finished { "✓" } else { "$percent%" }))
             style(fraction,"Inter-Medium",13.0,native.progress(p))
-            place(fraction,after+(if finished { 0.0 } else { 15.0 }),8.0+title_h,44.0,size*1.25)
+            place(fraction,after+(if finished { 0.0 } else { 15.0 }),meta_y+meta_h-size*1.25,44.0,size*1.25)
         }
         native.set(meta,if native.phone() { c"setNumberOfLines:" } else { c"setMaximumNumberOfLines:" },native.num(if tab == 2 { 2 } else { 1 }))
         if tab == 2 { writer_labels(db,item,slot,r.w,pitch,size,p) }
         let rule = node(db,"rule$slot")
+        hidden(rule,!native.phone() && (index+1 == count || (selected && value(db,"page") == 1.0)))
         native.fill(rule,p.hairline,0.0)
-        place(rule,x,pitch-0.5,r.w-x-14.0,0.5)
+        place(rule,x,pitch-0.5,r.w-x-(if native.phone() { 20.0 } else { 10.0 }),if native.phone() { 1.0 } else { 0.5 })
         for key in ["mark","track"] {
             let bar = node(db,"$key$slot")
             hidden(bar,native.phone() || !underway)
             native.fill(bar,if key == "mark" { native.progress(p) } else { p.hairline },1.5)
-            place(bar,after,8.0+title_h+size*0.6,if key == "mark" { std.f64.max(3.0,26.0*progress) } else { 26.0 },3.0)
+            place(bar,after,meta_y+size*0.43,if key == "mark" { std.f64.max(3.0,26.0*progress) } else { 26.0 },3.0)
         }
 
     }
@@ -303,8 +356,11 @@ pub fn open_row(root: native.Obj, tag: u64) needs { Library, native.Apple } {
         let index = if tag >= 1000 { tag-1000 } else { tag-10 }
         if entry(db,value(db,"tab").to_u64(),index) == native.nil() { return }
         save(db,"selection",index.to_f64())
+        // The phone skips a hidden page, so say that this one is on its way in.
+        save(db,"reader.opening",1.0)
         refresh(root, false)
         go(root, 1.0)
+        reader_drop(db,"reader.opening")
         return
     }
 }

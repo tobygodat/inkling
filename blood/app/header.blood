@@ -30,26 +30,24 @@ pub fn header(root: native.Obj, mount: bool, l: Layout, p: native.Palette, secti
     let phone = native.phone()
     let tab = value(db, "tab").to_u64()
     if mount {
-        let field = native.view(.Field, native.frame(0.0, 0.0, 200.0, 30.0))
+        let field = if phone { native.view(.Field, native.frame(0.0, 0.0, 200.0, 30.0)) } else { native.make(c"NSSearchField") }
         native.set(field, if phone { c"setPlaceholder:" } else { c"setPlaceholderString:" }, native.string("Titles, authors and sites"))
         native.identify(field, "search", "Search")
         native.put(db, "search", field)
+        if !phone { let _ = box(db,panel,"settings.searchPlate") }
         native.add(panel, field)
         if phone {
             native.observe(root,c"searchChanged:","UITextFieldTextDidChangeNotification",field)
-            let profile = bar_button(root, "open-profile", "Open Profile", "person.crop.circle", 5)
+            let profile = profile_heading(root)
             native.put(db,"profileButton",profile)
-            let items = native.make(c"NSMutableArray")
-            native.set(items, c"addObject:", bar_button(root, "add", "Save Link", "plus", 40))
-            native.set(items, c"addObject:", bar_button(root, "list-search", "Search", "magnifyingglass", 41))
-            native.set(items, c"addObject:", bar_button(root, "filter", "Filter", "line.3.horizontal.decrease", 42))
-            native.put(db,"listButtons",items)
+            native.put(db,"listButtons",list_actions(root,0))
+            native.put(db,"settings.booksButtons",list_actions(root,1))
+            native.put(db,"settings.draftButtons",list_actions(root,2))
             native.put(db,"backItem",bar_button(root,"BackButton","Back","chevron.backward",20))
             native.put(db,"lookItem",bar_button(root,"appearance","Appearance","textformat.size",21))
         } else {
             native.observe(root,c"searchChanged:","NSControlTextDidChangeNotification",field)
             let _ = button(root, panel, "add", "+", 40)
-            let _ = image(db,panel,"searchIcon","magnifyingglass",true)
         }
         let strip = box(db, panel, "filters")
         for i in 0u64..5 {
@@ -62,30 +60,43 @@ pub fn header(root: native.Obj, mount: bool, l: Layout, p: native.Palette, secti
                 native.set(v, c"addGestureRecognizer:", pan)
             }
         }
+        if phone { let _ = button(root,strip,"settings.filterMenu","",797) }
         let line = box(db,strip,"underline")
         if phone { native.set(line,c"setUserInteractionEnabled:",native.nil()) }
         let _ = box(db, panel, "divider")
     }
     let heading = node(db, "page-heading")
-    hidden(heading, phone)
+    hidden(heading,false)
+    if phone { display_portrait(db,l,p) }
     if phone {
         let nav = native.get(native.get(root,c"nextResponder"),c"navigationController")
         let bar = native.get(nav,c"navigationBar")
         if bar != native.nil() {
             let attributes = native.make(c"NSMutableDictionary")
-            native.put(attributes,"NSFont",measured_font("SourceSerif4-Semibold",std.f64.min(32.0,l.size*1.6)))
+            native.put(attributes,"NSFont",measured_font("SourceSerif4-Semibold",std.f64.min(24.0,l.size)))
             native.put(attributes,"NSColor",native.color(p.ink))
             native.set(bar,c"setTitleTextAttributes:",attributes)
             native.set(bar,c"setTintColor:",native.color(p.ink))
         }
         if native.text(node(db,"section")) != section { native.put(db,"section",native.string(section)) }
         nav_items(db,value(db,"target") == 1.0)
+        // A navigation item title makes UIKit synthesize a second static
+        // heading even with a custom titleView. Name the bar itself instead.
+        if bar != native.nil() && route(root).is_empty() {
+            let pin = value(db,"pin").to_u64()
+            let (title,_,_) = shortcut(native.text(node(db,"pin$pin")))
+            native.set(bar,c"setAccessibilityIdentifier:",if value(db,"target") == 1.0 { native.nil() } else { native.string(if pin == 0 { section.clone() } else { title }) })
+        }
     } else {
         style(heading, "Inter-Medium", 14.0, p.muted)
         place(heading,if l.side == 0.0 && !l.compact { 128.0 } else { 18.0 },17.0,l.list-150.0,22.0)
         let add = node(db, "add")
         place(add, l.list - 44.0, 8.0, 36.0, 36.0)
-        native.fill(add,p.segment,18.0)
+        native.fill(add,p.ground,18.0)
+        native.set(add,c"setFont:",measured_font("Inter-Regular",22.0))
+        let chrome = if native.get(native.get(root,c"window"),c"isKeyWindow").bits() == 0 { 0.52 } else { 1.0 }
+        alpha(heading,chrome)
+        alpha(add,chrome)
         native.set(add,c"setContentTintColor:",native.color(p.ink))
     }
     let search = node(db, "search")
@@ -95,19 +106,36 @@ pub fn header(root: native.Obj, mount: bool, l: Layout, p: native.Palette, secti
     if !phone { style(search,"Inter-Regular",13.0,p.ink); native.set(search, c"setBordered:", native.nil()); native.set(search, c"setDrawsBackground:", native.nil()) }
     native.fill(search, p.segment, 7.0)
     if !phone {
-        let icon = node(db,"searchIcon")
-        native.set(icon,c"setContentTintColor:",native.color(p.muted))
-        place(icon,22.0,67.0,16.0,16.0)
-        native.set(search,c"setPlaceholderString:",native.string("       Titles, authors and sites"))
-        hidden(icon,native.get(native.get(search,c"stringValue"),c"length").bits() != 0)
+        let plate = node(db,"settings.searchPlate")
+        place(plate,14.0,60.0,l.list-28.0,30.0)
+        native.fill(plate,p.segment,8.0)
+        place(search,18.0,66.0,l.list-36.0,18.0)
+        native.prompt(search,if tab == 1 { "Titles and authors" } else if tab == 2 { "Titles and text" } else { "Titles, authors and sites" },p)
     }
-    let y = if phone { if searching { 50.0 } else { 2.0 } } else { 100.0 }
+    let y = if phone { if searching { 50.0 } else { 0.0 } } else { 100.0 }
     let strip = node(db, "filters")
+    if phone { native.identify(strip,if tab == 1 { "library-filter" } else { "inbox-filter" },"") }
     hidden(strip, tab != 0 && !(phone && tab == 1))
-    let w = l.list - 30.0
-    place(strip, 15.0, y, w, if phone { 44.0 } else { 20.0 })
-    native.fill(strip, if phone { p.ground } else { p.segment }, 6.0)
-    let x = 0.0f64
+    let w = l.list - (if phone { 30.0 } else { 28.0 })
+    place(strip, if phone { 15.0 } else { 14.0 }, y, w, if phone { 44.0 } else { 28.0 })
+    native.fill(strip, if phone { p.ground } else { p.segment }, 14.0)
+    let menu = phone && l.size > 23.0
+    if phone {
+        let fallback = node(db,"settings.filterMenu")
+        hidden(fallback,!menu)
+        if menu {
+            let title = if tab == 1 { ["All","Reading","Finished","Archived"][value(db,"bookFilter").to_u64()].clone() }
+                else { ["All","In progress","Saved","Newsletters","Feeds"][value(db,"filter").to_u64()].clone() }
+            let _ = native.msg_two(fallback,native.Apple.sel(c"setTitle:forState:"),native.string("$title  ⌄"),native.nil())
+            native.identify(fallback,if tab == 1 { "library-filter-menu" } else { "inbox-filter-menu" },title)
+            native.set(fallback,c"setContentHorizontalAlignment:",native.num(1))
+            native.set(native.get(fallback,c"titleLabel"),c"setFont:",measured_font("Inter-SemiBold",std.f64.min(l.size,29.0)))
+            place(fallback,4.0,0.0,w-8.0,44.0)
+            tint(fallback,p,true)
+            native.fill(fallback,p.ground,0.0)
+        }
+    }
+    let x = if phone { 0.0f64 } else { 3.0 }
     for i in 0u64..5 {
         let word = node(db, "word$i")
         let books = phone && tab == 1
@@ -118,26 +146,31 @@ pub fn header(root: native.Obj, mount: bool, l: Layout, p: native.Palette, secti
             native.identify(word,if books { "library-filter-$id" } else { "inbox-filter-$id" },name)
         }
         let selected = value(db,if books { "bookFilter" } else { "filter" }) == i.to_f64()
-        let width = if books { if i < 4 { w/4.0 } else { 0.0 } } else if phone { 44.0+(w-220.0)*[0.0f64,0.33,0.12,0.43,0.12][i] } else if i == 1 { 0.0 } else { w / 4.0 }
-        hidden(word, width == 0.0)
-        place(word, x, 0.0, width, if phone { 44.0 } else { 20.0 })
+        let width = if books { if i < 4 { w/4.0 } else { 0.0 } } else if phone { 44.0+(w-220.0)*[0.0f64,0.33,0.12,0.43,0.12][i] } else if i == 1 { 0.0 } else { (w-6.0)/4.0 }
+        hidden(word, menu || width == 0.0)
+        place(word, x, if phone { 0.0 } else { 3.0 }, width, if phone { 44.0 } else { 22.0 })
         tint(word, p, selected)
-        native.fill(word, if phone { p.ground } else if selected { p.hairline } else { p.segment }, 4.0)
+        native.fill(word, if phone { p.ground } else if selected { if native.dark(p) { 0x48484a } else { 0xffffff } } else { p.segment }, if phone { 4.0 } else { 11.0 })
         let caption = if phone { native.get(word, c"titleLabel") } else { word }
-        native.set(caption, c"setFont:", measured_font("Inter-Medium", if phone { 15.0 } else { 11.0 }))
+        native.set(caption, c"setFont:", measured_font(if selected { "Inter-SemiBold" } else { "Inter-Medium" }, if phone { 15.0 } else { 12.0 }))
+        if !phone {
+            mac_caption(word,native.text(native.get(word,c"title")),if selected { "Inter-SemiBold" } else { "Inter-Regular" },12.0,if selected { p.ink } else { p.muted })
+        }
         if phone { native.set(caption, c"setAdjustsFontSizeToFitWidth:", native.num(1)) }
+        if phone { let _ = native.msg_two(word,native.Apple.sel(c"setTitleColor:forState:"),native.color(if selected { native.navigation(p) } else { p.muted }),native.nil()) }
         if selected {
-            place(node(db, "underline"), x + width*0.27, 41.0, width*0.46, 2.0)
+            place(node(db, "underline"), x + width*0.27, 42.0, width*0.46, 3.0)
             native.fill(node(db, "underline"), native.navigation(p), 1.0)
         }
         x += width
     }
-    hidden(node(db, "underline"), !phone)
-    let start = if tab == 0 || (phone && tab == 1) { y + (if phone { 46.0 } else { 36.0 }) } else { y }
+    hidden(node(db, "underline"), !phone || menu)
+    let start = if tab == 0 || (phone && tab == 1) { y + (if phone { 45.0 } else { 39.0 }) } else { y }
     if tab == 2 { start = if phone { 2.0 } else { 52.0 } }
     if phone && tab == 0 && narrowed(db) { start += 48.0 }
     place(node(db, "divider"), 0.0, start - 1.0, l.list, 1.0)
     native.fill(node(db, "divider"), p.hairline, 0.0)
+    if phone && tab < 2 { start += 3.0 }
     save(db, "start", start)
     start
 }
@@ -157,24 +190,27 @@ pub fn bar_button(root: native.Obj, id: str, name: str, symbol: str, tag: u64) -
 pub fn nav_items(db: native.Obj, page: bool) needs { native.Apple } {
     let item = node(db,"navItem")
     if item == native.nil() { return }
-    if value(db,"tab") == 2.0 { writer_nav(db,item,page); return }
+    if value(db,"tab") == 2.0 && value(db,"pin") == 0.0 { writer_nav(db,item,page); return }
     let desired = if page { node(db,"backItem") } else { node(db,"section") }
     if desired == node(db,"navState") && value(db,"pin") == 0.0 { return }
     if value(db,"pin") > 0.0 { native.set(db,c"removeObjectForKey:",native.string("navState")) }
     else { native.put(db,"navState",desired) }
-    native.set(item,c"setTitle:",if page { native.string("") } else { node(db,"section") })
+    native.set(item,c"setTitle:",native.string(""))
     native.set(item,c"setLeftBarButtonItem:",node(db,if page { "backItem" } else { "profileButton" }))
+    if page && value(db,"tab")!=2.0 && value(node(db,"reader.model"),"reader.count")>1.0 {
+        let left=native.make(c"NSMutableArray")
+        for key in ["backItem","reader.contents"] { native.set(left,c"addObject:",node(db,key)) }
+        native.set(item,c"setLeftBarButtonItems:",left)
+    }
     if page {
         native.set(item,c"setRightBarButtonItems:",native.nil())
         native.set(item,c"setRightBarButtonItem:",node(db,"lookItem"))
     } else {
         let tab = value(db,"tab")
         let buttons = node(db,"listButtons")
-        if tab != 0.0 {
-            let search = native.send(buttons,c"objectAtIndex:",native.num(1))
-            buttons = native.send(native.Apple.cls(c"NSArray"),c"arrayWithObject:",search)
-        }
+        if tab == 1.0 { buttons = node(db,"settings.booksButtons") }
+        else if tab != 0.0 { buttons = node(db,"settings.draftButtons") }
         native.set(item,c"setRightBarButtonItems:",buttons)
     }
-    native.set(item,c"setTitleView:",if page { node(db,"place") } else { native.nil() })
+    native.set(item,c"setTitleView:",if page { node(db,"place") } else { node(db,"profile.placeholder") })
 }

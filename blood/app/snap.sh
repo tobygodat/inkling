@@ -9,7 +9,17 @@ collect() {
     local dest="$OUT/${1:-mac}" file
     mkdir -p "$dest"
     for file in "$temp"/*.png "$temp"/*.xcresult "$temp"/{shots,reference}; do
-      if [[ -e $file ]]; then ditto "$file" "$dest/${file##*/}"; fi
+      if [[ ${INKLING_STILLS:-} == 1 && $file == *.xcresult ]]; then continue; fi
+      if [[ -e $file ]]; then
+        if [[ ${INKLING_STILLS:-} == 1 && -d $file ]]; then
+          mkdir -p "$dest/${file##*/}"
+          for shot in "$file"/*.png "$file"/*.txt "$file"/manifest.json; do
+            if [[ -f $shot ]]; then cp "$shot" "$dest/${file##*/}/"; fi
+          done
+        else
+          ditto "$file" "$dest/${file##*/}"
+        fi
+      fi
     done
   fi
 }
@@ -33,8 +43,10 @@ mac)
   fi
   ;;
 iphone)
-  ./build.sh sim
+  INKLING_DISPLAY_NAME="Inkling QA" ./build.sh sim
   cp compare/app/{project.yml,FoundationJourney.swift} "$temp/"
+  cp -R ../apple/Snapshots/ShareSource "$temp/"
+
   shift
   [[ $# -gt 0 ]] || set -- FoundationJourney
   if [[ "$*" != *PhoneSnapshots* ]]; then
@@ -77,13 +89,15 @@ iphone)
     app="$products/Debug-iphonesimulator/Inkling.app"
     mv "$app" "$temp/blood.app"
     ditto "$INKLING_SWIFT_APP" "$app"
-    TEST_RUNNER_INKLING_SNAP_DATA="$temp/swift" timeout 360 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/swift.xcresult" -only-testing:Journeys/ShellPictures || status=$?
+    reference=(-only-testing:Journeys/ShellPictures)
+    if [[ ${INKLING_PHONE_SETTINGS:-} == 1 ]]; then reference+=(-only-testing:Journeys/SettingsPictures); fi
+    TEST_RUNNER_INKLING_SNAP_DATA="$temp/swift" timeout 360 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/swift.xcresult" "${reference[@]}" || status=$?
     xcrun xcresulttool export attachments --path "$temp/swift.xcresult" --output-path "$temp/reference" || status=$?
     xcrun simctl uninstall "$id" "$INKLING_BUNDLE_ID" || true
     mv "$app" "$temp/swift.app"
     mv "$temp/blood.app" "$app"
   fi
-  timeout 720 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/result.xcresult" "${only[@]}" || status=$?
+  timeout "${INKLING_JOURNEY_TIMEOUT:-720}" xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/result.xcresult" "${only[@]}" || status=$?
   xcrun xcresulttool export attachments --path "$temp/result.xcresult" --output-path "$temp/shots" || status=$?
   exit "$status"
   ;;

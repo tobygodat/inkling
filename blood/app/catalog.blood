@@ -18,15 +18,46 @@ pub fn catalog(db: native.Obj) needs { native.Apple, std.sys.Fs } fails { std.sy
     if dir.is_empty() { return }
     let lib = open_library("$dir/library")?
     for tab in 0u64..3 { native.put(db,"items$tab",native.make(c"NSMutableArray")) }
+    if native.phone() {
+        let history = sources.ReadingHistory.load(dir) ?? sources.ReadingHistory.new()
+        native.put(db,"profile.history",native.string(history.to_json()))
+    }
+    let catalog = sources.SourceCatalog.load(dir) ?? {
+        native.put(db,"sources.problem",native.string("Couldn’t open your sources. Your saved copies are still in Inkling."))
+        sources.SourceCatalog.new()
+    }
+    native.put(db,"sources.catalog",native.string(catalog.to_json()))
+    native.put(db,"sources.connections",native.make(c"NSMutableArray"))
+    for s in catalog.connections { native.set(node(db,"sources.connections"),c"addObject:",native.string(s.id)) }
+    let archive = native.make(c"NSMutableArray")
+    let all = native.make(c"NSMutableArray")
+    let marks = native.make(c"NSMutableArray")
+    native.put(db,"profile.archive",archive)
+    native.put(db,"profile.highlights",marks)
+    native.put(db,"sources.all",all)
     let sites = native.make(c"NSMutableOrderedSet")
     native.put(db,"allSites",sites)
     for e in lib.entries() {
-        if e.archived != 0 && (e.format == .Article || !native.phone()) { continue }
         let article = e.format == .Article
-        let item = append_item(db,if article { 0 } else { 1 },e.id.value,e.title)
+        let destination = catalog.destinations.get_cloned(e.id.value) ?? (if e.inbox { catalog.defaults.get_cloned(if e.newsletter { "newsletters" } else { "feeds" }) ?? .Automatic } else { .Automatic })
+        let library = if native.phone() && destination != .Automatic { destination == .Library } else { !article && !e.inbox }
+        let item = native.make(c"NSMutableDictionary")
+        native.put(item,"id",native.string(e.id.value))
+        save(item,"settings.article",if article { 1.0 } else { 0.0 })
+        native.put(item,"title",native.string(e.title))
+        native.set(all,c"addObject:",item)
+        if e.archived != 0 { native.set(archive,c"addObject:",item) }
+        if e.archived == 0 || (library && native.phone()) { native.set(node(db,if library { "items1" } else { "items0" }),c"addObject:",item) }
+        for mark in lib.highlights(e.id) {
+            let m = native.make(c"NSMutableDictionary")
+            native.put(m,"id",node(item,"id"))
+            native.put(m,"title",node(item,"title"))
+            native.put(m,"words",native.string(mark.words))
+            native.set(marks,c"addObject:",m)
+        }
         let source = if article { e.site.clone() ?? (e.author.clone() ?? "") } else { e.author.clone() ?? "" }
         native.put(item,"source",native.string(source))
-        if article && !source.is_empty() { native.set(sites,c"addObject:",node(item,"source")) }
+        if !library && e.archived == 0 && !source.is_empty() { native.set(sites,c"addObject:",node(item,"source")) }
         save(item,"archived",if e.archived == 0 { 0.0 } else { 1.0 })
         native.put(item,"excerpt",native.string(e.excerpt.clone() ?? ""))
         native.put(item,"author",native.string(e.author.clone() ?? ""))
@@ -36,9 +67,15 @@ pub fn catalog(db: native.Obj) needs { native.Apple, std.sys.Fs } fails { std.sy
         save(item,"chapter",e.position.chapter.to_f64())
         save(item,"fraction",e.position.fraction.to_f64())
         save(item,"minutes",minutes(e.words).to_f64())
-        save(item,"channel",if e.inbox && e.newsletter { 3.0 } else if e.inbox { 4.0 } else { 2.0 })
+        let channel = catalog.channels.get_cloned(e.id.value)
+        save(item,"channel",if channel == .Some(.Newsletter) { 3.0 } else if channel == .Some(.Feed) { 4.0 } else if e.inbox && e.newsletter { 3.0 } else if e.inbox { 4.0 } else { 2.0 })
         native.put(item,"kind",native.string(if e.format == .Pdf { "PDF" } else { "Book" }))
     }
+    let total = native.get(marks,c"count").bits()
+    for id in catalog.notebooks.keys_view() {
+        if catalog.notebooks.get_view(id) is .Some(book) { total += book.marks.len() }
+    }
+    save(db,"profile.marks",total.to_f64())
     draft_items(db,dir)
     save(db,"dirty",1.0)
 }

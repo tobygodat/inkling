@@ -21,6 +21,25 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
     provide { Services, native.Apple, Events } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
+        if cmd == native.Apple.sel(c"profileSearch:") { profile_search(native.get(sender,c"object")); return }
+        if cmd == native.Apple.sel(c"rowSwipe:") { row_swipe(root,sender); return }
+        if cmd == native.Apple.sel(c"linkChanged:") { link_changed(store(root)); return }
+        if cmd == native.Apple.sel(c"sourceChanged:") { validate_source(store(root)); return }
+        if cmd == native.Apple.sel(c"itemSearch:") { filter_source(store(root)); return }
+        if cmd == native.Apple.sel(c"samplePan:") {
+            if native.get(sender,c"state").bits() == 3 {
+                let x = native.Apple.point(sender,native.Apple.sel(c"locationInView:"),native.get(sender,c"view")).w+12.0
+                let n = value(store(root),"slotCount").to_u64()
+                for i in 0u64..n { let (left,w) = dock_cell(bounds(root).w,n,i); if x >= left && x < left+w { dispatch(root,670+i); break } }
+            }
+            return
+        }
+        if cmd == native.Apple.sel(c"profileHold:") { held_action(root,sender); return }
+        if cmd == native.Apple.sel(c"act:") {
+            let arg = native.Apple.associated(sender,native.Apple.sel(c"inkValue"))
+            if arg != native.nil() { native.put(store(root),"profile.value",arg) }
+        }
+        if cmd == native.Apple.sel(c"accountTick:") || cmd == native.Apple.sel(c"accountActive:") { account_tick(root,cmd == native.Apple.sel(c"accountActive:")); return }
         if cmd == native.Apple.sel(c"reviewTapped:") { review_tapped(root,sender); return }
         if cmd == native.Apple.sel(c"writerSwipe:") { writer_swipe(store(root),sender); return }
         if cmd == native.Apple.sel(c"askScrollBegin:") || cmd == native.Apple.sel(c"askScroll:") { ask_scrolled(root,cmd,sender); return }
@@ -56,35 +75,10 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
                 if value(db,"layout") == 0.0 { site_rows(root,sender == node(db,"chips")) }
                 return
             }
-            if value(db, "layout") == 0.0 && value(db,"page") == 1.0 {
-                let y = native.Apple.dimensions(sender, native.Apple.sel(c"contentOffset")).h
-                let length = native.Apple.dimensions(sender, native.Apple.sel(c"contentSize")).h - bounds(sender).h
-                let prev = value(db, "scrollY")
-                let distance = value(db,"distance")
-                let folded = scroll_intent(mut distance,y-prev,value(db,"folded") == 1.0)
-                save(db,"distance",distance)
-                save(db,"folded",if folded { 1.0 } else { 0.0 })
-                save(db, "scrollY", y)
-                save(db, "read", clamp(y / std.f64.max(length, 1.0)))
-                save(db,"movedReader",1.0)
-                save(entry(db,value(db,"tab").to_u64(),value(db,"selection").to_u64()),"fraction",value(db,"read"))
-                travel(root)
-            }
+            if sender==node(db,"reader") { reader_scrolled(root) }
         }
         else if cmd == native.Apple.sel(c"dockDrag:") { dock_drag(root,sender) }
-        else if cmd == native.Apple.sel(c"scrub:") {
-            let strip = node(store(root), "filters")
-            let x = native.Apple.point(sender,native.Apple.sel(c"locationInView:"),strip).w
-            let db = store(root)
-            let nearest = 0u64
-            let distance = 1e8f64
-            for i in 0u64..5 {
-                let frame = native.Apple.bounds(node(db,"word$i"),native.Apple.sel(c"frame"))
-                let d = std.f64.abs(x-frame.x-frame.w/2.0)
-                if frame.w > 0.0 && d < distance { nearest = i; distance = d }
-            }
-            if value(db,if value(db,"tab") == 1.0 { "bookFilter" } else { "filter" }) != nearest.to_f64() { dispatch(root,50+nearest) }
-        }
+        else if cmd == native.Apple.sel(c"scrub:") { scrub(root,sender) }
         else if cmd == native.Apple.sel(c"tick:") { tick(root, sender) }
         else if cmd == native.Apple.sel(c"pan:") { pan(root, sender) }
         else if cmd == native.Apple.sel(c"changed:") { refresh(root, false) }
@@ -109,9 +103,12 @@ pub fn result(move pair: native.Obj) {
         dispatch(native.get(pair, c"firstObject"), native.get(native.get(pair, c"lastObject"), c"unsignedLongLongValue").bits())
     }
 }
-pub fn dispatch(root: native.Obj, tag: u64) needs { Library, Settings, native.Apple, Events } {
+pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock, std.sys.Fs, Library, Settings, native.Apple, Events } {
     if native.Apple.main_thread() == 0 { return }
     let db = store(root)
+    if tag>=260 && tag<=280 { reader_activity(root,tag); return }
+    if value(db,"tab")!=2.0 && ((tag>=200 && tag<400) || tag==21 || tag==25) { reader_action(root,tag); return }
+    if tag>=1000 || (tag>=10 && tag<=12) || tag<=3 { remember(db) }
     if tag >= 500 && tag < 600 { ask_action(root,tag); refresh(root,false); return }
     if tag >= 410 && tag < 500 { review_action(db,tag); refresh(root,false); return }
     if tag >= 400 && tag <= 406 { writer_action(root,tag); refresh(root,false); return }
@@ -135,11 +132,13 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { Library, Settings, native.Ap
     }
     if tag == 70 { save(db,"sidebarHidden",1.0-value(db,"sidebarHidden")) }
     if tag == 20 || tag >= 1000 || (tag >= 10 && tag <= 12) { open_row(root,tag); return }
-    if tag == 5 || tag == 46 || tag == 71 { profile_action(root,tag); return }
+    if tag == 40 && value(db,"tab") == 1.0 { profile_event(root,734); return }
+    if tag == 5 { push_form(root,"profile","Profile"); return }
+    if tag >= 600 && tag < 900 { profile_event(root,tag); return }
     if tag <= 3 || (tag >= 64 && tag <= 66) { switch_tab(root,tag) }
     if (tag >= 21 && tag <= 23) || tag == 25 { page_action(root,tag) }
     if tag == 4 || tag == 40 || tag == 43 || tag == 47 || tag == 48 { overlay_action(root,tag) }
-    if tag == 24 { native.set(node(db, "settings"), c"makeKeyAndOrderFront:", native.nil()) }
+    if tag == 24 { redraw(root); native.set(node(db, "settings"), c"makeKeyAndOrderFront:", native.nil()) }
     if tag >= 30 && tag <= 32 {
         save(db, "tone", (tag - 30).to_f64())
         if !native.snapshots() { native.put(native.preferences(), "appearance", native.string(["system", "light", "dark"][tag - 30])) }
@@ -151,7 +150,7 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
     if cls == native.nil() {
         cls = native.subclass(if native.phone() { c"UIView" } else { c"NSView" }, c"InkShell")
         if cls != native.nil() {
-            for selector in [c"writerEdit:",c"writerCount:",c"writerSave:",c"askScrollBegin:",c"askScroll:",c"writerPaint:",c"writerUndo:",c"reviewTapped:",c"writerSwipe:",c"askChanged:",c"writerFlush:",c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:"] {
+            for selector in [c"writerEdit:",c"writerCount:",c"writerSave:",c"profileSearch:",c"rowSwipe:",c"linkChanged:",c"sourceChanged:",c"itemSearch:",c"samplePan:",c"profileHold:",c"accountTick:",c"accountActive:",c"askScrollBegin:",c"askScroll:",c"writerPaint:",c"writerUndo:",c"reviewTapped:",c"writerSwipe:",c"askChanged:",c"writerFlush:",c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:"] {
                 if !native.method(cls, selector, Events.event(), c"v@:@") { return native.nil() }
             }
             if !native.phone() && !native.method(cls,c"textView:doCommandBySelector:",Events.review_command(),c"B@:@:") { return native.nil() }
@@ -159,7 +158,16 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
             if native.phone() && !native.method(cls,c"textView:shouldChangeTextInRange:replacementText:",Events.writer_probe(),c"B@:@{_NSRange=QQ}@") { return native.nil() }
             if native.phone() && !native.method(cls, c"gestureRecognizerShouldBegin:", Events.begin(), c"B@:@") { return native.nil() }
             if native.phone() && !native.method(cls, c"layoutSubviews", Events.layout(), c"v@:") { return native.nil() }
+            if native.phone() && !native.method(cls,c"dockRelease:event:",Events.dock_release(),c"v@:@@") { return native.nil() }
+        if native.phone() && !native.method(cls,c"presentationAnchorForWebAuthenticationSession:",Events.anchor(),c"@@:@") { return native.nil() }
+            if native.phone() && !native.method(cls,c"navigationController:didShowViewController:animated:",Events.did_show(),c"v@:@@B") { return native.nil() }
+            if native.phone() && !native.method(cls,c"textFieldShouldReturn:",Events.field_return(),c"B@:@") { return native.nil() }
+            if native.phone() && !native.method(cls,c"documentPicker:didPickDocumentsAtURLs:",Events.files_picked(),c"v@:@@") { return native.nil() }
+            if native.phone() && !native.method(cls,c"collectionView:numberOfItemsInSection:",Events.item_count(),c"q@:@q") { return native.nil() }
+            if native.phone() && !native.method(cls,c"collectionView:cellForItemAtIndexPath:",Events.item_cell(),c"@@:@@") { return native.nil() }
+            if native.phone() && !native.method(cls,c"picker:didFinishPicking:",Events.photo_picked(),c"v@:@@") { return native.nil() }
         }
+        if !Library.reader_methods(cls) { return native.nil() }
         native.Apple.register(cls)
     }
     let root = native.Apple.auto(native.Apple.rect(native.get(cls, c"alloc"), native.Apple.sel(c"initWithFrame:"), r))
@@ -172,7 +180,8 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
     let dir = directory(db)
     Settings.load(db,dir)
     reload(db)
-    if native.text(node(env,"INKLING_FINISH_ARTICLES")) == "1" || (!native.snapshots() && node(env,"INKLING_DATA_DIR") == native.nil()) { submit(root,"refresh","") }
+    start_account(root)
+    if native.text(node(env,"INKLING_FINISH_ARTICLES")) == "1" || (signed_in(db) && !isolated()) { submit(root,"refresh","") }
     let pace = value(env, "INKLING_PAGE_PACE")
     save(db, "pace", if pace > 0.0 { pace } else { 1.0 })
     if !native.phone() {
@@ -182,11 +191,18 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
         native.observe(root, c"changed:", "NSViewFrameDidChangeNotification", root)
     }
     refresh(root, true)
+    reader_probes(root,env)
     if native.phone() {
+        native.observe(root,c"readerBackground:","UIApplicationWillResignActiveNotification",native.nil())
+        native.observe(root,c"readerActive:","UIApplicationDidBecomeActiveNotification",native.nil())
         native.observe(root,c"remember:","UIApplicationWillResignActiveNotification",native.nil())
         native.observe(root, c"changed:", "UIKeyboardDidChangeFrameNotification", native.nil())
         let gesture = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIPanGestureRecognizer"), c"alloc"), native.Apple.sel(c"initWithTarget:action:"), root, native.Apple.sel(c"pan:")))
         let scrub = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIPanGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),root,native.Apple.sel(c"dockDrag:")))
+        // Keep the button's outside-release event available if UIKit ends
+        // tracking over a different slot after a navigation stack change.
+        native.set(scrub,c"setCancelsTouchesInView:",native.nil())
+        native.set(scrub,c"setDelegate:",root)
         native.set(node(db,"tab-bar"),c"addGestureRecognizer:",scrub)
         native.set(gesture,c"requireGestureRecognizerToFail:",scrub)
         native.set(native.get(node(db,"review.choices"),c"panGestureRecognizer"),c"requireGestureRecognizerToFail:",gesture)
@@ -213,10 +229,15 @@ pub fn main() -> u8 {
 @c_fn("ink_begin")
 pub fn begin(move root: native.Obj, move cmd: native.Obj, move gesture: native.Obj) -> bool {
     provide { Services, native.Apple, Events } {
-        let speed = native.Apple.point(gesture, native.Apple.sel(c"velocityInView:"), root)
         let db = store(root)
+        if gesture==node(db,"reader.tap") { return value(db,"reader.panel")==0.0 }
+        let speed = native.Apple.point(gesture, native.Apple.sel(c"velocityInView:"), root)
+        if value(db,"reader.panel")!=0.0 { return false }
         let point = native.Apple.point(gesture,native.Apple.sel(c"locationInView:"),root)
         let delta = native.Apple.point(gesture,native.Apple.sel(c"translationInView:"),root)
+        if native.get(gesture,c"view") == node(db,"tab-bar") {
+            return std.f64.abs(speed.w) > std.f64.abs(speed.h)
+        }
         if !writing_immersed(db) && value(db,"folded") == 0.0 && point.h-delta.h >= value(db,"foot") { return false }
         if value(db,"review.active") == 2.0 && native.Apple.dimensions(node(db,"review.choices"),native.Apple.sel(c"contentOffset")).w > 0.5 {
             let v = node(db,"review.choices")

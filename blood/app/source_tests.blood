@@ -1,0 +1,91 @@
+namespace app
+
+priv layer NoPDF: books.import.PdfParser {
+    fn parse(bytes: [u8]) -> books.import.PdfParsed fails { books.import.PdfError } { fail books.import.PdfError.NoText }
+}
+
+test "Readwise resumes the saved page before repairing a skipped document" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,NoPDF,books.import.NoImages,importing.Article,sources.NeverCancelled } {
+        let stream = std.sync.Shared.new_mutex(Vec.new<u8>())
+        defer std.sync.Shared.release_mutex(move stream)
+        provide { SourceStore("data/library"),Fixtures("fixtures",stream) } {
+            std.sys.Fs.make_dir_all("data/library")?
+            std.sys.Fs.make_dir_all("fixtures")?
+            let text = "<p>The light on the rocks turns gold as the sun sets. The rising tide fills the rocky pools by the shore. The gulls drift back to the cliffs, where the last rays of sunlight still linger on the sand.</p>"
+            std.sys.write_text("fixtures/marks.json",r#"{"results":[]}"#)?
+            std.sys.write_text("fixtures/reader.json","{\"results\":[{\"id\":\"first\",\"title\":\"First Page\",\"source_url\":\"https://coast.example/1\",\"html_content\":\"$text\"}],\"nextPageCursor\":\"next\"}")?
+            let start = import_pass("data","")?
+            start.catalog.connections.push(sources.SourceConnection.new(.Readwise,"Readwise",.None,.Automatic))
+            start.update(0,"fixture",.None,false)?
+            let next = import_pass("data","")?
+            assert next.catalog.connections[0].documents is .Some(_)
+            assert next.catalog.connections[0].since is .None
+            assert next.catalog.items_for("readwise").len() == 1
+            std.sys.write_text("fixtures/page2.json","{\"results\":[{\"id\":\"second\",\"title\":\"Second Page\",\"source_url\":\"https://coast.example/2\",\"html_content\":\"$text\"},{\"id\":\"third\",\"title\":\"Last Article\",\"source_url\":\"https://coast.example/3\"}]}")?
+            next.update(0,"fixture",.None,false)?
+            let retry = import_pass("data","")?
+            assert retry.catalog.connections[0].since is .Some(_)
+            assert retry.catalog.connections[0].retry_reader_ids is .Some(_)
+            assert retry.catalog.items_for("readwise").len() == 2
+            std.sys.write_text("fixtures/updates.json",r#"{"results":[]}"#)?
+            std.sys.write_text("fixtures/repair.json","{\"results\":[{\"id\":\"third\",\"title\":\"Last Article\",\"source_url\":\"https://coast.example/3\",\"html_content\":\"$text\"}]}")?
+            retry.update(0,"fixture",.None,true)?
+            let done = import_pass("data","")?
+            assert done.catalog.connections[0].retry_reader_ids is .None
+            assert done.catalog.connections[0].problem is .None
+            assert done.catalog.items_for("readwise").len() == 3
+            assert open_library("data/library")?.entries().len == 3
+        }
+    }
+}
+
+test "two providers share an offline copy while keeping their tags and highlights" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,NoPDF,books.import.NoImages,importing.Article,sources.NeverCancelled } {
+        let stream = std.sync.Shared.new_mutex(Vec.new<u8>())
+        defer std.sync.Shared.release_mutex(move stream)
+        provide { SourceStore("data/library"),Fixtures("fixtures",stream) } {
+            std.sys.Fs.make_dir_all("data/library")?
+            std.sys.Fs.make_dir_all("fixtures")?
+            std.sys.write_text("fixtures/article.html","<html><head><title>River Walk</title></head><body><article><p>The river winds its way to the sea through a meadow. Slow walkers watch for herons between the reeds. The next bend in the river leads them to a marsh and then a second valley.</p></article></body></html>")?
+            std.sys.write_text("fixtures/database.json",r#"{"object":"database","data_sources":[{"id":"11111111-1111-1111-1111-111111111111","name":"Reading"}]}"#)?
+            std.sys.write_text("fixtures/notion.json",r#"{"object":"list","results":[{"object":"page","id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","properties":{"URL":{"type":"url","url":"https://coast.example/river?utm_medium=notion"}}}],"has_more":false,"next_cursor":null}"#)?
+            let first = import_pass("data","")?
+            first.catalog.connections.push(sources.SourceConnection.new(.Notion,"Notion",.Some("842a0286cef046a8abbaeac4c8ca644e"),.Automatic))
+            first.update(0,"fixture",.None,false)?
+            let ids = first.catalog.items_for("notion")
+            assert ids.len() == 1
+            std.sys.write_text("fixtures/article.html","")?
+            std.sys.write_text("fixtures/collections.json",r#"{"result":true,"items":[]}"#)?
+            std.sys.write_text("fixtures/bookmarks.json",r#"{"result":true,"count":1,"items":[{"_id":21,"link":"https://coast.example/river#section","type":"article","title":"Walk","tags":["Water"],"highlights":[{"_id":"44","text":"The river winds its way to the sea"}]}]}"#)?
+            let second = import_pass("data","")?
+            second.catalog.connections.push(sources.SourceConnection.new(.Raindrop,"Raindrop",.None,.Automatic))
+            second.update(1,"fixture",.None,false)?
+            let catalog = sources.SourceCatalog.load("data")?
+            assert catalog.items_for("raindrop") == ids
+            assert catalog.notebooks.len() == 1
+            assert catalog.tags_for("raindrop",ids[0]).contains("Water")
+            assert open_library("data/library")?.entries().len == 1
+        }
+    }
+}
+
+test "a re-shared article returns from Archive with its place and canonical ID intact" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,books.import.NoImages,importing.Article } {
+        let dir = "library"
+        let html = "<html><head><title>On the shore</title></head><body><article><p>Between the last two headlands lies a long, quiet stretch of beach. We spent the morning following the tide and watching the small boats on the horizon as the sea mist cleared.</p></article></body></html>"
+        let .Some(link) = sources.SharedArticle.parse("https://coast.example/shore?utm_source=sample#notes") else { assert false; return }
+        let .Some(first) = store_page(dir,link,html) else { assert false; return }
+        assert first.added
+        let id = books.book.BookId.new(first.id)
+        let library = open_library(dir)?
+        library.set_position(id,books.book.Position { fraction: 0.43f32 })?
+        library.set_archived(id,true)?
+        let .Some(clean) = sources.SharedArticle.parse("https://coast.example/shore") else { assert false; return }
+        let .Some(second) = store_page(dir,clean,html) else { assert false; return }
+        assert !second.added && second.id == first.id
+        let reopened = open_library(dir)?
+        assert reopened.entries().len == 1
+        let .Some(entry) = reopened.entry(id) else { assert false; return }
+        assert entry.archived == 0 && entry.position.fraction == 0.43f32
+    }
+}

@@ -5,7 +5,7 @@ pub fn window(w: f64, h: f64) -> native.Obj needs { native.Apple } {
     let _ = native.get(win, c"center")
     win
 }
-priv fn install_content(win: native.Obj, root: native.Obj) needs { native.Apple } {
+pub fn install_content(win: native.Obj, root: native.Obj) needs { native.Apple } {
     native.set(win,c"setStyleMask:",native.num(32783))
     native.set(win,c"setTitlebarAppearsTransparent:",native.num(1))
     native.set(win,c"setTitleVisibility:",native.num(1))
@@ -16,17 +16,19 @@ pub fn desktop() needs { Library, Settings, Events, native.Apple } {
     let win = window(1280.0, 800.0)
     let root = shell(native.frame(0.0, 0.0, 1280.0, 800.0))
     install_content(win,root)
+    native.observe(root,c"changed:","NSWindowDidBecomeKeyNotification",win)
+    native.observe(root,c"changed:","NSWindowDidResignKeyNotification",win)
     menus(application, root)
     native.set(application,c"setDelegate:",root)
     native.set(win,c"setDelegate:",root)
-    let prefs = window(420.0, 164.0)
+    let prefs = window(660.0, 420.0)
     native.set(prefs, c"setTitle:", native.string("Settings"))
-    native.set(prefs, c"setContentView:", settings(root))
+    install_content(prefs,settings(root))
     native.put(store(root), "settings", prefs)
     native.set(win, c"makeKeyAndOrderFront:", native.nil())
     let _ = native.get(application, c"run")
 }
-pub fn snapshots() -> u8 needs { Library, Settings, Events, native.Apple, native.Graphics } {
+pub fn snapshots() -> u8 needs { host.Hash,host.Secrets, std.sys.Clock, std.sys.Fs, Library, Settings, Events, native.Apple, native.Graphics } {
     let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), c"environment")
     let dir = native.text(node(env, "INKLING_DATA_DIR"))
     if dir.len() == 0 { return 2 }
@@ -34,13 +36,18 @@ pub fn snapshots() -> u8 needs { Library, Settings, Events, native.Apple, native
     let root = shell(native.frame(0.0, 0.0, 1280.0, 800.0))
     let db = store(root)
     if value(db,"list") != 0.0 { return 11 }
-    let prefs = settings(root)
+    let panel = settings(root)
+    let preferences = window(660.0,420.0)
+    install_content(preferences,panel)
+    native.Apple.size(preferences,native.Apple.sel(c"setContentSize:"),native.Size { w: 660.0,h: 420.0 })
+    let prefs = native.get(panel,c"superview")
     let reader = node(db, "reader")
-    for key in ["modeLabel", "modeValue"] {
+    dispatch(root,789)
+    for key in ["settings.faceLabel", "settings.faceValue"] {
         let v = node(db, key)
         let frame = native.Apple.bounds(v, native.Apple.sel(c"frame"))
-        let baseline_y = 164.0 - frame.y - frame.h + native.Apple.d(v, native.Apple.sel(c"firstBaselineOffsetFromTop"))
-        if std.f64.abs(baseline_y - 48.0) > 0.5 { return 10 }
+        let baseline_y = bounds(native.get(v,c"superview")).h - frame.y - frame.h + native.Apple.d(v, native.Apple.sel(c"firstBaselineOffsetFromTop"))
+        if std.f64.abs(baseline_y - 193.0) > 0.5 { return 10 }
     }
     dispatch(root, 22)
     let check = native.make(c"NSMutableDictionary")
@@ -69,12 +76,27 @@ pub fn snapshots() -> u8 needs { Library, Settings, Events, native.Apple, native
     if node(env,"INKLING_WRITER_PROOF") != native.nil() { return writer_proof(root,frame,env) }
     for tone in 1u64..3 {
         native.appearance(win,tone == 2)
+        native.appearance(preferences,tone == 2)
         dispatch(root, 30 + tone)
         let name = if tone == 1 { "light" } else { "dark" }
+        for i in 0u64..7 {
+            let key = settings_tab(i)
+            dispatch(root,786+i)
+            if !native.render(prefs,tone == 2,"$dir/$name-settings-$key.png") { return 8 }
+        }
+        dispatch(root,789)
         if !native.render(prefs, tone == 2, "$dir/$name-settings.png") { return 8 }
         if !native.render(frame, tone == 2, "$dir/$name-inbox.png") { return 3 }
     }
+    if value(env,"INKLING_PROVE_ACCOUNT") > 0.0 {
+        let appearance = preferences_proof(root,frame)
+        if appearance != 0 { return appearance }
+        let status = account_proof(root,prefs)
+        if status != 0 { return status }
+        dispatch(root,50)
+    }
     if !check_reuse(root) { return 12 }
+    if value(env,"INKLING_READER_TEST")==1.0 && !reader_snapshots(root,frame,dir) { return 15 }
     0
 }
 
@@ -120,16 +142,16 @@ pub fn menus(application: native.Obj, root: native.Obj) needs { native.Apple } {
     let file = submenu(bar, "File")
     command(file, root, "New Document", "n", 400, false)
     command(file, root, "Save Link…", "l", 40, false)
-    command(file, root, "Add Book…", "o", 0, false)
-    command(file, root, "Sync Now", "r", 0, true)
+    command(file, root, "Add Book…", "o", 734, false)
+    command(file, root, "Sync Now", "r", 612, true)
     writer_menu(bar)
     let item = submenu(bar, "Item")
-    command(item, root, "Archive", "e", 0, false)
-    command(item, root, "Bring Back", "e", 0, true)
-    command(item, root, "Highlight", "h", 0, true)
+    command(item, root, "Archive", "e", 794, false)
+    command(item, root, "Bring Back", "e", 795, true)
+    command(item, root, "Highlight", "h", 205, true)
     let nav = submenu(bar, "Go")
-    command(nav, root, "Previous Chapter", "[", 0, false)
-    command(nav, root, "Next Chapter", "]", 0, false)
+    command(nav, root, "Previous Chapter", "[", 201, false)
+    command(nav, root, "Next Chapter", "]", 202, false)
     let view = submenu(bar, "View")
     command(view,root,"Toggle Sidebar","",70,false)
     command(view, root, "Bigger Text", "+", 22, false)
@@ -141,16 +163,16 @@ pub fn menus(application: native.Obj, root: native.Obj) needs { native.Apple } {
 }
 pub fn settings(root: native.Obj) -> native.Obj needs { Library, native.Apple } {
     let db = store(root)
-    let panel = native.view(.Box, native.frame(0.0, 0.0, 420.0, 164.0))
-    let key = label(db, panel, "modeLabel", "Appearance")
-    let val = label(db, panel, "modeValue", "")
-    native.set(val, c"setFont:", native.font("Inter-Medium", 16.0))
-    baseline(key, 24.0, 48.0, 180.0, 30.0)
-    baseline(val, 232.0, 48.0, 160.0, 30.0)
-    for i in 0u64..3 {
-        let b = button(root, panel, "tone$i", ["System", "Light", "Dark"][i], i + 30)
-        place(b, 24.0 + i.to_f64() * 124.0, 78.0, 118.0, 44.0)
+    let panel = native.view(.Box, native.frame(0.0, 0.0, 660.0, 420.0))
+    let body = box(db,panel,"settings.body")
+    place(body,0.0,52.0,660.0,368.0)
+    for i in 0u64..7 {
+        let name = ["Profile","Account","Feeds","Reading","Writing","Provider","Library"][i].clone()
+        let b = button(root,panel,"settings.tab$i",name,786+i)
+        place(b,94.0+i.to_f64()*79.0,12.0,77.0,28.0)
     }
+    native.put(db,"settings.route",native.string("profile"))
+    redraw(root)
     native.put(db, "preferences", panel)
     refresh(root, false)
     panel

@@ -1,0 +1,129 @@
+namespace app
+
+pub struct ImportPass {
+    folder: str
+    reading: str
+    importer: sources.SourceImporter
+    catalog: sources.SourceCatalog
+    index: u64 = 0
+    missing: Vec<str> = []
+    remaining: Vec<str> = []
+    skipped: u64 = 0
+    checked: u64 = 0
+    added: i64 = 0
+    issues: Vec<str> = []
+}
+
+priv fn ImportPass.checkpoint(mut pass: ImportPass) needs { std.sys.Fs } fails { sources.SourceFailure } {
+    if pass.catalog.connections[pass.index].kind == .Readwise {
+        pass.catalog.connections[pass.index].retry_reader_ids = if pass.missing.is_empty() { .None } else { .Some(pass.missing.clone()) }
+    }
+    pass.catalog.save(pass.folder)?
+}
+priv fn forget_retry(mut ids: Vec<str>,id: str) {
+    for i in 0u64..ids.len() { if ids[i] == id { let _ = ids.remove(i) ?? return; return } }
+}
+priv fn ImportPass.accept(mut pass: ImportPass,source: sources.SourceConnection,entry: sources.SourceEntry,token: str)
+    needs { host.Http,host.Hash,std.sys.Fs,std.sys.Clock,sources.LibraryStore,sources.Cancellation } fails { sources.SourceFailure } {
+    sources.check_cancelled()?
+    pass.checked += 1
+    forget_retry(mut pass.remaining,entry.id)
+    pass.catalog.collect(entry,source)
+    let prev = pass.catalog.references.get_cloned(sources.SourceCatalog.key(entry,source))
+    let reading = if prev is .Some(p) { pass.reading == p.item_id } else { false }
+    let result = try pass.importer.bring_in(entry,source,token,prev,reading)
+    match result {
+        .Ok(saved) => {
+            if saved.added { pass.added += 1 }
+            pass.catalog.record(saved,entry,source)
+            forget_retry(mut pass.missing,entry.id)
+        },
+        .Err(e) => {
+            sources.check_cancelled()?
+            if source.kind == .Readwise {
+                if !pass.missing.contains(entry.id) { pass.missing.push(entry.id.clone()) }
+            } else { pass.skipped += 1 }
+            if pass.issues.is_empty() { pass.issues.push(e.message.clone()) }
+        },
+    }
+    if pass.checked % 20 == 0 { pass.checkpoint()? }
+}
+priv fn ImportPass.pages(mut pass: ImportPass,source: sources.SourceConnection,token: str,first: Option<sources.SourcePage>,marks: bool,retry: bool)
+    needs { host.Http,host.Hash,std.sys.Fs,std.sys.Clock,std.sys.Random,sources.LibraryStore,sources.Cancellation } fails { sources.SourceFailure } {
+    let tracker = sources.SourcePageCursorTracker.new()?
+    let checkpoint = if marks { source.highlights.clone() } else { source.documents.clone() }
+    let started = if checkpoint is .Some(cp) { cp.started } else { sources.Date.from_unix_f64(std.sys.Clock.wall().ns.to_f64()/1e9-2.0) }
+    for _ in 0u64..100000 {
+        sources.check_cancelled()?
+        let next = tracker.next<sources.SourceFailure>({ cursor =>
+            if cursor is .None && first is .Some(page) { page.clone() }
+            else { pass.importer.page(source,token,marks,cursor)? }
+        })?
+        let .Some(page) = next else { break }
+        for entry in page.entries {
+            if marks { pass.catalog.collect(entry,source) }
+            else { pass.accept(source,entry,token)? }
+        }
+        let cp: Option<sources.SourceCheckpoint> = if page.next is .Some(s) { .Some(sources.SourceCheckpoint { cursor: s.clone(),started }) } else { .None }
+        if marks {
+            pass.catalog.connections[pass.index].highlights = cp
+            if page.next is .None { pass.catalog.connections[pass.index].marks_since = .Some(started) }
+        } else {
+            if source.kind == .Readwise { pass.catalog.connections[pass.index].documents = cp }
+            if page.next is .None && pass.skipped == 0 { pass.catalog.connections[pass.index].since = .Some(started) }
+        }
+        pass.checkpoint()?
+        if page.next is .None { break }
+    }
+    if retry && !marks && source.kind == .Readwise {
+        let rest = pass.remaining.clone()
+        rest.sort()
+        for id in rest {
+            sources.check_cancelled()?
+            if pass.importer.retry_reader_document(id,token)? is .Some(entry) { pass.accept(source,entry,token)? }
+            else { forget_retry(mut pass.missing,id) }
+        }
+    }
+}
+pub fn ImportPass.update(mut pass: ImportPass,index: u64,token: str,first: Option<sources.SourcePage>,retry: bool)
+    needs { host.Http,host.Hash,std.sys.Fs,std.sys.Clock,std.sys.Random,sources.LibraryStore,sources.Cancellation } fails { sources.SourceFailure } {
+    let source = pass.catalog.connections[index].clone()
+    pass.index = index
+    pass.added = 0
+    pass.checked = 0
+    pass.skipped = 0
+    pass.issues = []
+    pass.missing = source.retry_reader_ids.clone() ?? []
+    pass.remaining = pass.missing.clone()
+    if source.send_progress && source.kind == .Readwise {
+        let keys: Vec<str> = []
+        for k in pass.catalog.references.keys_view() { keys.push(k.clone()) }
+        for key in keys {
+            let .Some(r) = pass.catalog.references.get_cloned(key) else { continue }
+            if r.connection != source.id || r.item_id == pass.reading { continue }
+            let .Some(id) = r.reader_id else { continue }
+            let .Some(item) = sources.LibraryStore.existing_item(r.item_id) else { continue }
+            if sources.abs_f32(item.progress-r.progress) < 0.001f32 { continue }
+            pass.importer.push(item.progress,id,source,token) ?? { pass.issues.push("Couldn’t send progress. Refresh to retry."); break }
+            r.progress = item.progress
+            pass.catalog.references.insert(key.clone(),r)
+        }
+    }
+    try { pass.pages(source,token,first,false,retry)? } catch { sources.SourceFailure { message } => { pass.issues.push(message) } }
+    let unavailable = pass.skipped+pass.missing.len()
+    if unavailable > 0 { pass.issues.push("$unavailable unavailable. Refresh to retry.") }
+    if source.kind == .Readwise && !sources.Cancellation.is_cancelled() {
+        try { pass.pages(source,token,.None,true,false)? } catch { sources.SourceFailure { message } => { pass.issues.push("Highlights — $message") } }
+    }
+    if sources.Cancellation.is_cancelled() { pass.issues = ["Import stopped. Your saved copies are still here."] }
+    pass.catalog.connections[index].last_added = pass.added
+    pass.catalog.connections[index].last_check = .Some(sources.Date.from_unix_f64(std.sys.Clock.wall().ns.to_f64()/1e9))
+    pass.catalog.connections[index].problem = if pass.issues.is_empty() { .None } else { .Some(std.text.join(pass.issues,"\n")) }
+    pass.checkpoint()?
+}
+pub fn import_pass(folder: str,reading: str) -> ImportPass needs { std.sys.Fs } fails { sources.SourceFailure } {
+    let catalog = sources.SourceCatalog.load(folder)?
+    let indexed = Set.new<str>()
+    for id in catalog.destinations.keys_view() { let _ = indexed.insert(id.clone()) }
+    ImportPass { folder: folder.clone(),reading: reading.clone(),catalog,importer: sources.SourceImporter.new(indexed,"$folder/imports") }
+}
