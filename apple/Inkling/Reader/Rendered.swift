@@ -100,7 +100,8 @@ nonisolated struct Rendered: @unchecked Sendable {
 
     /// Where a highlighted passage is drawn: the bytes it was made at while its words are still
     /// there, else its words nearest to them, after a new parse of the book moved the text. `moved`
-    /// is where its chapter starts now, when that parse divided the book into other chapters.
+    /// is where its chapter starts now, when that parse divided the book into other chapters: the
+    /// bytes it was made at are other words then.
     func range(of passage: Passage, from moved: Int? = nil) -> NSRange? {
         let made = bytes(of: passage)
         let string = text.string as NSString
@@ -114,7 +115,12 @@ nonisolated struct Rendered: @unchecked Sendable {
                                   range: NSRange(location: 0, length: min(string.length, from + passage.words.utf16.count)))
         if moved != nil, after.location != NSNotFound { return after }
         let found = [before, after].filter { $0.location != NSNotFound }.min { abs($0.location - from) < abs($1.location - from) }
-        return found ?? made
+        if let found { return found }
+        // A footnote mark inside it may have another number now.
+        let numbered = NSRegularExpression.escapedPattern(for: passage.words)
+            .replacingOccurrences(of: "[0-9]+", with: "[0-9]+", options: .regularExpression)
+        let renumbered = [from, 0].lazy.map { string.range(of: numbered, options: .regularExpression, range: NSRange(location: $0, length: string.length - $0)) }
+        return renumbered.first { $0.location != NSNotFound } ?? (moved == nil ? made : nil)
     }
 
     /// Where the bytes of a passage's chapter are drawn.

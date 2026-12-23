@@ -440,9 +440,12 @@ struct References {
 impl References {
     fn scan(docs: &[(&str, Vec<Xml<'_>>)]) -> References {
         let mut r = References::default();
+        // Where each marker is, by the last id before it, and what it points at.
+        let mut markers = HashSet::new();
         for (file, evs) in docs {
             r.files.insert((*file).to_string());
             let base = dir_of(file);
+            let mut at = None;
             for ev in evs {
                 let (Xml::Open(tag, attrs) | Xml::Empty(tag, attrs)) = ev else { continue };
                 if !r.has_notes && is_note(attrs) {
@@ -450,7 +453,9 @@ impl References {
                 }
                 for (n, v) in attrs {
                     if *n == "id" || (*n == "name" && *tag == "a") {
-                        r.ids.insert(((*file).to_string(), v.clone()));
+                        let id = ((*file).to_string(), v.clone());
+                        r.ids.insert(id.clone());
+                        at = Some(id);
                     }
                 }
                 if *tag == "a"
@@ -460,7 +465,13 @@ impl References {
                     let to = target(file, &base, href);
                     if is_noteref(attrs) {
                         r.has_notes = true;
-                        r.noterefs.insert(to.clone());
+                        // A note's link back to its marker is often classed as a marker itself.
+                        // Taken for one, it would make a note of the prose it points at.
+                        let back = at.as_ref().is_some_and(|at| markers.contains(&(to.clone(), at.clone())));
+                        if !back {
+                            markers.extend(at.clone().map(|at| (at, to.clone())));
+                            r.noterefs.insert(to.clone());
+                        }
                     }
                     r.linked.insert(to);
                 }
@@ -1474,6 +1485,23 @@ pub(crate) mod tests {
         let chapters: Vec<_> = parse(&epub, "").unwrap().chapters.into_iter().map(|c| (c.title.unwrap(), c.text)).collect();
         let expected = [("Part One", "# Part One\n\nOne.\n\nTwo.\n"), ("The Pond", "# The Pond\n\nThree.\n"), ("Winter", "# Winter\n\nFour.\n\nFive.\n\nSix.\n")];
         assert_eq!(chapters, expected.map(|(title, text)| (title.to_string(), text.to_string())));
+    }
+
+    #[test]
+    fn a_link_back_classed_as_a_marker_leaves_the_prose_it_points_at() {
+        let epub = build(&[
+            ("META-INF/container.xml", r#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#),
+            ("c.opf", r#"<package><manifest><item id="a" href="a.html"/></manifest><spine><itemref idref="a"/></spine></package>"#),
+            (
+                "a.html",
+                r##"<html><body><h1>One</h1>
+                <p>The first<a id="m1"/><a class="fnanchor" href="#n1">[1]</a> stays.</p>
+                <p>The second<a class="fnanchor" id="m2" href="#n2">[2]</a> stays.</p>
+                <p id="n1"><a class="fnanchor" href="#m1">[1]</a> A note.</p>
+                <p><a class="fnanchor" id="n2" href="#m2">[2]</a> Another.</p></body></html>"##,
+            ),
+        ]);
+        assert_eq!(parse(&epub, "").unwrap().chapters[0].text, "# One\n\nThe first[^1] stays.\n\nThe second[^2] stays.\n\n[^1]: A note.\n\n[^2]: Another.\n");
     }
 
     #[test]
