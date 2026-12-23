@@ -2,6 +2,53 @@ namespace app
 
 pub fn settings_tab(i: u64) -> str { ["profile","account","feeds","appearance","writing","provider","library"][i].clone() }
 
+/// Match the different tab heights in SettingsView, including the full-size
+/// content view behind the title bar. Resizing must precede form layout.
+pub fn mac_form_size(body: native.Obj,key: str) needs { native.Apple } {
+    let h = match key {
+        "profile" => 460.0,
+        "account" => 452.0,
+        "feeds" => 440.0,
+        "writing" => 378.0,
+        "provider" => 348.0,
+        _ => 420.0,
+    }
+    let win = native.get(body,c"window")
+    if win != native.nil() && bounds(native.get(body,c"superview")).h != h {
+        native.Apple.size(win,native.Apple.sel(c"setContentSize:"),native.Size { w: 660.0,h })
+    }
+    place(body,0.0,52.0,660.0,h-52.0)
+}
+
+pub fn mac_toolbar(root: native.Obj,key: str,p: native.Palette) needs { native.Apple } {
+    let db = store(root)
+    let panel = node(db,"preferences")
+    let active = native.get(native.get(panel,c"window"),c"isKeyWindow").bits() != 0
+    let dark = native.dark(p)
+    let tint = if dark { 0x141414u64 } else { 0xfafafau64 }
+    native.fill(panel,if dark { 0x1e1e1e } else { 0xffffff },0.0)
+    let line = node(db,"settings.toolbarRule")
+    native.fill(line,p.hairline,0.0)
+    place(line,0.0,51.0,660.0,1.0)
+    let plate = node(db,"settings.tabPlate")
+    native.fill(plate,tint,18.0)
+    place(plate,96.0,8.0,518.0,36.0)
+    for i in 0u64..7 {
+        let b = node(db,"settings.tab$i")
+        let selected = key == settings_tab(i)
+        let x = 99.0+74.0*i.to_f64()
+        place(b,x,12.0,71.0,28.0)
+        native.fill(b,if !selected { tint } else if dark { 0x373737 } else { 0xe1e1e1 },14.0)
+        mac_caption(b,native.text(native.get(b,c"title")),"Inter-Regular",13.0,if active { p.ink } else if dark { 0x606060 } else { 0xb3b3b3 })
+        if i == 0 { continue }
+        let rule = node(db,"settings.tabRule$i")
+        hidden(rule,selected || key == settings_tab(i-1))
+        native.fill(rule,p.hairline,0.0)
+        alpha(rule,0.55)
+        place(rule,x-2.0,16.0,1.0,20.0)
+    }
+}
+
 pub fn mac_settings(root: native.Obj,tag: u64) needs { native.Apple,Events,Library,std.sys.Fs,host.Secrets } {
     let db = store(root)
     if tag == 796 {
@@ -60,74 +107,126 @@ priv fn segments(f: Form, names: [str],tag: u64,selected: u64,x: f64,y: f64,w: f
 pub fn mac_appearance(f: Form, section: str) -> f64 needs { native.Apple } {
     let db = f.db
     let selected = native.text(node(native.preferences(),"appearance"))
-    segments(f,["System","Light","Dark"],680,if selected == "dark" { 2 } else if selected == "light" { 1 } else { 0 },164.0,14.0,332.0)
+    segments(f,["System","Light","Dark"],680,if selected == "dark" { 2 } else if selected == "light" { 1 } else { 0 },170.0,38.0,320.0)
     let mode = native.text(node(db,"settings.$section.mode"))
     for i in 0u64..6 {
         let name = ["Auto","Paper","Sepia","Sage","Dusk","Night"][i].clone()
-        let x = 55.0 + 101.0*i.to_f64()
+        let x = 58.0 + 100.0*i.to_f64()
         let b = f.action("Aa","tone-${core.words.lower(name)}",685+i,0.0)
         let selected = mode == name || (i == 0 && (mode == "Light" || mode == "Dark"))
         let paper = core.appearance.Appearance { mode: core.appearance.modes()[if i == 0 { 0 } else { i+2 }] }.palette()
         native.identify(b,"tone-${core.words.lower(name)}",name)
-        place(b,x,70.0,46.0,46.0)
-        let auto_dark = i == 0 && native.dark(f.p)
-        native.fill(b,if auto_dark { f.p.ground } else { paper.background.to_u64() },23.0)
-        outline(b,if selected { f.p.ink } else { f.p.hairline },if selected { 2.0 } else { 0.5 })
-        mac_caption(b,"Aa","SourceSerif4-Semibold",16.0,if auto_dark { f.p.ink } else { paper.text.to_u64() })
-        let title = f.words(name,124.0,24.0,true)
-        place(title,x-24.0,124.0,94.0,24.0)
+        let disk = box(db,f.doc,"settings.disk")
+        place(disk,x,93.0,44.0,44.0)
+        native.fill(disk,paper.background.to_u64(),22.0)
+        native.set(native.get(disk,c"layer"),c"setMasksToBounds:",native.num(1))
+        outline(disk,f.p.hairline,0.5)
+        if selected {
+            let ring = box(db,f.doc,"settings.ring")
+            place(ring,x-3.0,90.0,50.0,50.0)
+            let _ = native.Apple.scalar(native.get(ring,c"layer"),native.Apple.sel(c"setCornerRadius:"),25.0)
+            outline(ring,f.p.ink,2.0)
+        }
+        if i == 0 {
+            for j in 0u64..2 {
+                let clip = box(db,disk,"settings.half")
+                place(clip,j.to_f64()*22.0,0.0,22.0,44.0)
+                native.fill(clip,if j == 0 { native.LIGHT.ground } else { native.DARK.ground },0.0)
+                native.set(native.get(clip,c"layer"),c"setMasksToBounds:",native.num(1))
+                let sample = label(db,clip,"settings.sample","Aa")
+                style(sample,"SourceSerif4-Regular",14.0,if j == 0 { native.LIGHT.ink } else { native.DARK.ink })
+                native.set(sample,c"setAlignment:",native.num(1))
+                baseline(sample,0.0-j.to_f64()*22.0,27.0,44.0,24.0)
+            }
+        } else {
+            let sample = label(db,disk,"settings.sample","Aa")
+            style(sample,"SourceSerif4-Regular",14.0,paper.text.to_u64())
+            native.set(sample,c"setAlignment:",native.num(1))
+            baseline(sample,0.0,27.0,44.0,24.0)
+        }
+        let title = f.words(name,142.0,24.0,true)
+        style(title,if selected { "Inter-SemiBold" } else { "Inter-Medium" },11.0,if selected { f.p.ink } else { f.p.muted })
         native.set(title,c"setAlignment:",native.num(1))
+        baseline(title,x-25.0,157.0,94.0,24.0)
+        let _ = native.get(b,c"removeFromSuperview")
+        native.add(f.doc,b)
+        mac_caption(b,"","Inter-Regular",13.0,f.p.ink)
+        place(b,x-25.0,88.0,94.0,80.0)
+        native.set(native.get(b,c"layer"),c"setBackgroundColor:",native.nil())
     }
+    let menu = box(db,f.doc,"settings.faceMenu")
+    native.fill(menu,if native.dark(f.p) { 0x303030 } else { 0xededed },6.0)
+    place(menu,488.0,180.0,142.0,24.0)
+    let icon = image(db,f.doc,"settings.faceChevron","chevron.up.chevron.down",true)
+    native.set(icon,c"setContentTintColor:",native.color(f.p.ink))
+    place(icon,610.0,186.0,12.0,12.0)
     let key = label(db,f.doc,"settings.faceLabel","Face")
-    let face = label(db,f.doc,"settings.faceValue","${native.text(node(db,"settings.$section.face"))}  ⌄")
+    let face = label(db,f.doc,"settings.faceValue",native.text(node(db,"settings.$section.face")))
     style(key,"Inter-Regular",16.0,f.p.ink)
-    style(face,"Inter-Regular",14.0,f.p.ink)
-    native.set(face,c"setAlignment:",native.num(2))
+    style(face,"Inter-Regular",13.0,f.p.ink)
+    native.set(face,c"setAlignment:",native.nil())
     baseline(key,28.0,193.0,148.0,28.0)
-    baseline(face,330.0,193.0,302.0,28.0)
+    baseline(face,498.0,193.0,108.0,28.0)
     let pick = f.action("","face",691,167.0)
     native.identify(pick,"face","Face")
     native.set(native.get(pick,c"layer"),c"setBackgroundColor:",native.get(native.get(native.Apple.cls(c"NSColor"),c"clearColor"),c"CGColor"))
     for i in 0u64..2 {
-        let y = 215.0+43.0*i.to_f64()
+        let y = 218.0+42.0*i.to_f64()
         let name = f.words(if i == 0 { "Size" } else { "Line height" },y,28.0,false)
         style(name,"Inter-Regular",16.0,f.p.ink)
         baseline(name,28.0,y+19.0,220.0,28.0)
         let val = f.words(if i == 0 { "${value(db,"settings.$section.size").to_i64()}" } else { line_label(value(db,"settings.$section.spacing"),false) },y,28.0,false)
         native.set(val,c"setAlignment:",native.num(2))
         baseline(val,378.0,y+19.0,170.0,28.0)
-        for j in 0u64..2 { place(f.action(if j == 0 { "−" } else { "+" },"step-$i-$j",692+i*2+j,y),558.0+38.0*j.to_f64(),y,36.0,27.0) }
+        let stepper = box(db,f.doc,"settings.stepper")
+        native.fill(stepper,f.p.segment,14.0)
+        place(stepper,562.0,y,68.0,28.0)
+        let separator = box(db,f.doc,"settings.stepRule")
+        native.fill(separator,f.p.hairline,0.0)
+        place(separator,596.0,y+5.0,1.0,18.0)
+        for j in 0u64..2 {
+            let b = f.action(if j == 0 { "−" } else { "+" },"step-$i-$j",692+i*2+j,y)
+            native.set(native.get(b,c"layer"),c"setBackgroundColor:",native.nil())
+            place(b,562.0+34.0*j.to_f64(),y,34.0,28.0)
+        }
     }
     if section == "reading" {
         let density = f.words("List density",304.0,28.0,false)
         style(density,"Inter-Regular",16.0,f.p.ink)
         baseline(density,28.0,324.0,220.0,28.0)
-        segments(f,["Compact","Comfortable"],683,value(db,"settings.density").to_u64(),395.0,304.0,237.0)
+        segments(f,["Compact","Comfortable"],683,value(db,"settings.density").to_u64(),420.0,302.0,210.0)
     }
     334.0
 }
 
 pub fn mac_profile(f: Form) -> f64 needs { native.Apple } {
-    let _ = f.words("Reading",22.0,24.0,true)
+    baseline(f.words("Reading",22.0,24.0,true),38.0,34.0,300.0,24.0)
     let plate = box(f.db,f.doc,"profile.card")
     native.fill(plate,f.p.surface,12.0)
-    place(plate,20.0,48.0,f.w-40.0,84.0)
+    place(plate,28.0,48.0,f.w-56.0,72.0)
+    mac_divider(f,84.0)
     let count = native.get(node(f.db,"profile.archive"),c"count").bits()
     for i in 0u64..2 {
         let name = if i == 0 { "Highlights" } else { "Archive" }
         let number = if i == 0 { value(f.db,"profile.marks").to_u64() } else { count }
-        let y = 48.0 + 42.0*i.to_f64()
+        let y = 48.0 + 36.0*i.to_f64()
         let title = f.words(name,y,24.0,false)
-        baseline(title,32.0,y+26.0,f.w-150.0,24.0)
+        baseline(title,38.0,y+23.0,f.w-150.0,24.0)
         let val = f.words("$number   ›",y,24.0,true)
         native.set(val,c"setAlignment:",native.num(2))
-        baseline(val,f.w-142.0,y+26.0,110.0,24.0)
+        baseline(val,f.w-148.0,y+23.0,110.0,24.0)
         let b = f.action("","profile-${destination(i+1)}",601+i,y)
         native.identify(b,"profile-${destination(i+1)}",name)
-        place(b,20.0,y,f.w-40.0,42.0)
+        place(b,28.0,y,f.w-56.0,36.0)
         native.set(native.get(b,c"layer"),c"setBackgroundColor:",native.get(native.get(native.Apple.cls(c"NSColor"),c"clearColor"),c"CGColor"))
     }
     132.0
+}
+
+priv fn mac_divider(f: Form,y: f64) needs { native.Apple } {
+    let line = box(f.db,f.doc,"settings.cardRule")
+    native.fill(line,f.p.muted,0.0)
+    place(line,38.0,y,f.w-76.0,1.0)
 }
 
 priv fn mac_card(f: Form,y: f64,h: f64) needs { native.Apple } {
@@ -169,6 +268,7 @@ pub fn mac_account_form(f: Form) -> f64 needs { native.Apple } {
     let _ = f.words("Account",y,24.0,true)
     y += 24.0
     mac_card(f,y,84.0)
+    mac_divider(f,y+42.0)
     baseline(f.words("Google",y,28.0,false),38.0,y+25.0,260.0,28.0)
     let _ = mac_action(f,"Sign out","sign-out",611,y+7.0)
     let stopped = value(db,"account.stopped") != 0.0
@@ -207,10 +307,11 @@ pub fn mac_feeds_form(f: Form) -> f64 needs { native.Apple } {
     let n = native.get(feeds,c"count").bits()
     let y = 170.0f64
     if n == 0 { let _ = f.words("No feeds followed yet.",y,38.0,true); return y+40.0 }
+    mac_card(f,y,n.to_f64()*56.0)
     for i in 0u64..n {
         let item = native.send(feeds,c"objectAtIndex:",native.num(i))
         let title = native.text(node(item,"title"))
-        mac_card(f,y,56.0)
+        if i > 0 { mac_divider(f,y) }
         baseline(f.words(title,y,24.0,false),38.0,y+21.0,f.w-180.0,24.0)
         baseline(f.words(native.text(node(item,"url")),y,24.0,true),38.0,y+41.0,f.w-180.0,24.0)
         let b = mac_action(f,"Unfollow","unfollow-feed-$title",617,y+14.0)
@@ -246,7 +347,9 @@ pub fn mac_collection(root: native.Obj,key: str) needs { native.Apple } {
         native.observe(root,c"profileSearch:","NSControlTextDidChangeNotification",field)
         let body = box(db,panel,"settings.${key}Body")
         if key == "archive" {
-            place(field,190.0,9.0,430.0,30.0)
+            native.set(field,c"setBordered:",native.nil())
+            native.set(field,c"setDrawsBackground:",native.nil())
+            place(field,310.0,16.0,304.0,22.0)
             place(body,0.0,48.0,640.0,h-48.0)
         } else {
             place(field,18.0,48.0,604.0,30.0)
