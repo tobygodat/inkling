@@ -37,17 +37,20 @@ export INKLING_PROOF_DEVICE="$id"
 timeout 120 xcrun simctl boot "$id"
 mac
 export INKLING_SNAP_OUT="$RUNNER_TEMP/swift"
+if [[ ${1:-} != verify ]]; then
 timeout 450 apple/snap.sh mac 'everyScreenInLightAndDark()' 'theAskBarFoldsWhileThePageScrollsOn()' 'typingStaysSmoothIn5000WordDraft()' 'writingLiveMarkdownDocumentsAndInlineReview()' 'theAskBarAnswersFromTheLibraryAndKeepsOneConversation()' || status=$?
 mkdir -p "$OUT/swift"
 for file in "$INKLING_SNAP_OUT"/mac/{light,dark}-{writing,writing-review,ask-bar,ask-folded,ask-open,ask-add,ask-answer}.png; do
   if [[ -e $file ]]; then cp "$file" "$OUT/swift/"; fi
 done
+fi
 export TEST_RUNNER_INKLING_BENCH_DATA="$RUNNER_TEMP/bench" TEST_RUNNER_INKLING_PROBE_OUT="$RUNNER_TEMP/probe"
 mkdir -p "$RUNNER_TEMP/bench/documents"
 awk 'BEGIN {print "# Benchmark\n"; for(p=0;p<100;p++){for(w=0;w<50;w++) printf "%s ",(w%9==4?"**river**":"light"); print "\n"}}' > "$RUNNER_TEMP/bench/documents/bench.md"
 tests=(testWritingPage testAskAnswersWithACitationAcrossTabs testRetryUnreadableDraft testCaretKeepsOneSizeOnANewLine testTypingBenchmark5000Words testSwipeAPageBackAndTurnItRound)
 timeout 1200 blood/app/snap.sh iphone "${tests[@]/#/PhoneSnapshots/}" || status=$?
 if [[ -e "$RUNNER_TEMP/probe" ]]; then cp "$RUNNER_TEMP/probe" "$OUT/iphone/typing.txt"; fi
+if [[ ${1:-} == verify ]]; then exit "$status"; fi
 # The reference gets its own demo folder and product, on the same disposable device.
 timeout 800 apple/snap.sh iphone "$id" testWritingPage testAskAnswersWithACitationAcrossTabs testRetryUnreadableDraft || status=$?
 if [[ -d "$INKLING_SNAP_OUT/iphone" ]]; then ditto "$INKLING_SNAP_OUT/iphone" "$OUT/reference"; fi

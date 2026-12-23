@@ -24,3 +24,4 @@ source map when merging. Settings owns provider configuration.
 Run `compare/app/writer.sh` from blood for portable replay. On the writer
 hosted lane use `timeout 3400 blood/compare/app/writer-run.sh` at the repo root.
 The quick argument runs the Mac checks with Walking instead of Walden.
+Use verify for a rerun against already captured Swift references.
