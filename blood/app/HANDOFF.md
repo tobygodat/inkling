@@ -40,12 +40,10 @@ navigation bar. Do not change the Swift journeys to accept the port.
   attachments on iPhone, images in the Mac prose, playback, highlights,
   chapter navigation and rich gestures. Playback and highlights toolbar
   controls are disabled until those actions exist.
-- Writing opens a read-only document preview. PageJourneys.swift enters
-  the editor at scrollARowUnderTheSwipe. That portion needs editing,
-  keyboard Done, text selection, Ask suggestions and the horizontal
-  wordings row. Do not alias a preview as an editor.
-- Ask shows a composer and response. Conversation history, citations
-  and suggestion rows are still outstanding.
+- Writing now opens the native editor. See WRITER.md for TextKit, Ask,
+  review and citation contracts. At 86d7787 the page journey got through
+  the editor and the wordings carousel. The final rightward drag at the
+  start of the carousel failed at PageJourneys.swift line 139.
 - Filter scrubbing now interpolates adjacent lists. Native controls, row
   metrics, type weights and artwork still differ from Swift. The AppKit
   harness captures windows offscreen.
@@ -55,7 +53,7 @@ navigation bar. Do not change the Swift journeys to accept the port.
 On 140bb79 the four unchanged journeys reached all the shell assertions.
 Inbox narrowing, the tab line and missing artwork passed end to end.
 The page journey failed only on PageJourneys.swift line 113, waiting for
-the writer editor. Continue there when the writer and Ask controls exist.
+the writer editor. The newer run is recorded above.
 Keep app job completion named ink_job_complete. The NSURLSession delegate
 already exports ink_complete, which takes five arguments. A duplicate
 export stalled saves despite passing source checks.
