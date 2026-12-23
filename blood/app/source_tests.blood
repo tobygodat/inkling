@@ -4,6 +4,19 @@ priv layer NoPDF: books.import.PdfParser {
     fn parse(bytes: [u8]) -> books.import.PdfParsed fails { books.import.PdfError } { fail books.import.PdfError.NoText }
 }
 
+priv layer ProgressRequests(sent: std.sync.Shared<std.sync.Mutex<Vec<str>>>): host.Http {
+    fn send(req: host.Request) -> host.Response fails { host.HttpError } { fail .Offline }
+    fn open(req: host.Request) -> host.Opened fails { host.HttpError } {
+        if req.method == "PATCH" {
+            std.sync.Shared.with_mutex(sent) { mut requests => requests.push(req.url.clone()) }
+            return host.Opened { id: 1,status: 204 }
+        }
+        fail .Offline
+    }
+    fn read(id: u64) -> Vec<u8> fails { host.HttpError } { [] }
+    fn close(id: u64) {}
+}
+
 test "Readwise resumes the saved page before repairing a skipped document" {
     provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,NoPDF,books.import.NoImages,importing.Article,sources.NeverCancelled } {
         let stream = std.sync.Shared.new_mutex(Vec.new<u8>())
@@ -34,7 +47,23 @@ test "Readwise resumes the saved page before repairing a skipped document" {
             assert done.catalog.connections[0].retry_reader_ids is .None
             assert done.catalog.connections[0].problem is .None
             assert done.catalog.items_for("readwise").len() == 3
-            assert open_library("data/library")?.entries().len == 3
+            let library = open_library("data/library")?
+            assert library.entries().len == 3
+            let open = books.import.article_id("https://coast.example/1")
+            let closed = books.import.article_id("https://coast.example/2")
+            library.set_position(open,books.book.Position { fraction: 0.6f32 })?
+            library.set_position(closed,books.book.Position { fraction: 0.3f32 })?
+            let sent = std.sync.Shared.new_mutex(Vec.new<str>())
+            defer std.sync.Shared.release_mutex(move sent)
+            provide { ProgressRequests(sent) } {
+                let updating = import_pass("data",open.value)?
+                updating.catalog.connections[0].send_progress = true
+                updating.update(0,"fixture",.Some(sources.SourcePage { entries: [] }),false)?
+                assert std.sync.Shared.with_mutex(sent) { mut requests => requests.clone() } == ["https://readwise.io/api/v3/update/second/"]
+                let after = import_pass("data","")?
+                after.update(0,"fixture",.Some(sources.SourcePage { entries: [] }),false)?
+                assert std.sync.Shared.with_mutex(sent) { mut requests => requests.clone() } == ["https://readwise.io/api/v3/update/second/","https://readwise.io/api/v3/update/first/"]
+            }
         }
     }
 }
@@ -59,8 +88,16 @@ test "two providers share an offline copy while keeping their tags and highlight
             std.sys.write_text("fixtures/bookmarks.json",r#"{"result":true,"count":1,"items":[{"_id":21,"link":"https://coast.example/river#section","type":"article","title":"Walk","tags":["Water"],"highlights":[{"_id":"44","text":"The river winds its way to the sea"}]}]}"#)?
             let second = import_pass("data","")?
             second.catalog.connections.push(sources.SourceConnection.new(.Raindrop,"Raindrop",.None,.Automatic))
-            second.update(1,"fixture",.None,false)?
+            // Without per-document retries a skipped bookmark must leave
+            // the watermark alone. Reopening and refreshing can then recover it.
+            let broken = sources.SourceEntry { id: "21",title: "Walk" }
+            second.update(1,"fixture",.Some(sources.SourcePage { entries: [broken] }),false)?
+            let retry = import_pass("data","")?
+            assert retry.catalog.connections[1].problem is .Some(_)
+            assert retry.catalog.connections[1].since is .None
+            retry.update(1,"fixture",.None,false)?
             let catalog = sources.SourceCatalog.load("data")?
+            assert catalog.connections[1].since is .Some(_)
             assert catalog.items_for("raindrop") == ids
             assert catalog.notebooks.len() == 1
             assert catalog.tags_for("raindrop",ids[0]).contains("Water")
