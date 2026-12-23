@@ -397,7 +397,8 @@ fn nav_targets(src: &str, base: &str) -> Vec<Target> {
     out
 }
 
-/// EPUB 2: `navPoint`s in document order, each a `navLabel/text` and a `content src`.
+/// EPUB 2: `navPoint`s in document order, each a `navLabel/text` and a `content src`. The page
+/// numbers and lists of figures that can follow the `navMap` are not chapters.
 fn ncx_targets(src: &str, base: &str) -> Vec<Target> {
     let mut out = Vec::new();
     let mut label = String::new();
@@ -405,6 +406,7 @@ fn ncx_targets(src: &str, base: &str) -> Vec<Target> {
     for ev in events(src) {
         match ev {
             Xml::Open(tag, _) if tag == "navPoint" => label.clear(),
+            Xml::Close(tag) if tag == "navMap" => break,
             Xml::Open(tag, _) if tag == "text" => in_text = true,
             Xml::Close(tag) if tag == "text" => in_text = false,
             Xml::Text(t) if in_text => label.push_str(&t),
@@ -438,9 +440,12 @@ struct References {
 impl References {
     fn scan(docs: &[(&str, Vec<Xml<'_>>)]) -> References {
         let mut r = References::default();
+        // Where each marker is, by the last id before it, and what it points at.
+        let mut markers = HashSet::new();
         for (file, evs) in docs {
             r.files.insert((*file).to_string());
             let base = dir_of(file);
+            let mut at = None;
             for ev in evs {
                 let (Xml::Open(tag, attrs) | Xml::Empty(tag, attrs)) = ev else { continue };
                 if !r.has_notes && is_note(attrs) {
@@ -448,7 +453,9 @@ impl References {
                 }
                 for (n, v) in attrs {
                     if *n == "id" || (*n == "name" && *tag == "a") {
-                        r.ids.insert(((*file).to_string(), v.clone()));
+                        let id = ((*file).to_string(), v.clone());
+                        r.ids.insert(id.clone());
+                        at = Some(id);
                     }
                 }
                 if *tag == "a"
@@ -458,7 +465,13 @@ impl References {
                     let to = target(file, &base, href);
                     if is_noteref(attrs) {
                         r.has_notes = true;
-                        r.noterefs.insert(to.clone());
+                        // A note's link back to its marker is often classed as a marker itself.
+                        // Taken for one, it would make a note of the prose it points at.
+                        let back = at.as_ref().is_some_and(|at| markers.contains(&(to.clone(), at.clone())));
+                        if !back {
+                            markers.extend(at.clone().map(|at| (at, to.clone())));
+                            r.noterefs.insert(to.clone());
+                        }
                     }
                     r.linked.insert(to);
                 }
@@ -1444,6 +1457,51 @@ pub(crate) mod tests {
         assert_eq!(p.chapters[0].text, "# Chapter\u{a0}One\n\nIt was a bright cold day—and the clocks\\\nwere striking.\n\n* * *\n\n> A quoted line.\n");
         assert_eq!(p.chapters[1].text, "# Chapter Two\n\nThe second & last “part”.\n\nBefore the anchor.\n");
         assert_eq!(p.chapters[2].text, "# Three\n\nThird text.\n", "no scene break at a chapter's end");
+    }
+
+    #[test]
+    fn an_epub_2_contents_list_gives_chapters_and_its_pages_and_figures_give_none() {
+        let epub = build(&[
+            ("META-INF/container.xml", r#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#),
+            (
+                "c.opf",
+                r#"<package><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="a" href="a.html"/><item id="b" href="b.html"/></manifest>
+                <spine toc="ncx"><itemref idref="a"/><itemref idref="b"/></spine></package>"#,
+            ),
+            (
+                "toc.ncx",
+                r##"<ncx><docTitle><text>A Small Book</text></docTitle><navMap>
+                <navPoint><navLabel><text>Part One</text></navLabel><content src="a.html"/>
+                <navPoint><navLabel><text>The Pond</text></navLabel><content src="a.html#pond"/></navPoint></navPoint>
+                <navPoint><navLabel><text>Winter</text></navLabel><content src="b.html"/></navPoint></navMap>
+                <pageList><navLabel><text>Pages</text></navLabel>
+                <pageTarget><navLabel><text>[Pg 1]</text></navLabel><content src="a.html#p1"/></pageTarget>
+                <pageTarget><navLabel><text>[Pg 2]</text></navLabel><content src="b.html#p2"/></pageTarget></pageList>
+                <navList><navLabel><text>Figures</text></navLabel><navTarget><navLabel><text>Ice</text></navLabel><content src="b.html#ice"/></navTarget></navList></ncx>"##,
+            ),
+            ("a.html", r#"<html><body><p>One.</p><p><a id="p1"/>Two.</p><p id="pond">Three.</p></body></html>"#),
+            ("b.html", r#"<html><body><p>Four.</p><p><a id="p2"/>Five.</p><p id="ice">Six.</p></body></html>"#),
+        ]);
+        let chapters: Vec<_> = parse(&epub, "").unwrap().chapters.into_iter().map(|c| (c.title.unwrap(), c.text)).collect();
+        let expected = [("Part One", "# Part One\n\nOne.\n\nTwo.\n"), ("The Pond", "# The Pond\n\nThree.\n"), ("Winter", "# Winter\n\nFour.\n\nFive.\n\nSix.\n")];
+        assert_eq!(chapters, expected.map(|(title, text)| (title.to_string(), text.to_string())));
+    }
+
+    #[test]
+    fn a_link_back_classed_as_a_marker_leaves_the_prose_it_points_at() {
+        let epub = build(&[
+            ("META-INF/container.xml", r#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#),
+            ("c.opf", r#"<package><manifest><item id="a" href="a.html"/></manifest><spine><itemref idref="a"/></spine></package>"#),
+            (
+                "a.html",
+                r##"<html><body><h1>One</h1>
+                <p>The first<a id="m1"/><a class="fnanchor" href="#n1">[1]</a> stays.</p>
+                <p>The second<a class="fnanchor" id="m2" href="#n2">[2]</a> stays.</p>
+                <p id="n1"><a class="fnanchor" href="#m1">[1]</a> A note.</p>
+                <p><a class="fnanchor" id="n2" href="#m2">[2]</a> Another.</p></body></html>"##,
+            ),
+        ]);
+        assert_eq!(parse(&epub, "").unwrap().chapters[0].text, "# One\n\nThe first[^1] stays.\n\nThe second[^2] stays.\n\n[^1]: A note.\n\n[^2]: Another.\n");
     }
 
     #[test]

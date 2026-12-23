@@ -185,6 +185,13 @@ pub struct Book {
     pub chapters: Vec<Chapter>,
 }
 
+/// A place in a book: a chapter, from 0, and how far through it, from 0 to 1.
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct Place {
+    pub chapter: u32,
+    pub fraction: f32,
+}
+
 /// A highlighted passage: where it is in its chapter's Markdown, in bytes, and its words.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Passage {
@@ -367,6 +374,14 @@ impl Library {
         let id = known(&library, id)?;
         library.opened(&id)?;
         Ok(())
+    }
+
+    /// Where what was `chapter` starts now, in a book a newer parse divided into other chapters.
+    /// A highlight made before that still says the chapter it was in then.
+    pub fn moved_chapter(&self, id: String, chapter: u32) -> Option<Place> {
+        let library = self.lock();
+        let moved = library.entry(&BookId(id))?.moved.get(chapter as usize)?;
+        Some(Place { chapter: moved.chapter as u32, fraction: moved.from })
     }
 
     /// A book's highlights, in reading order.

@@ -84,17 +84,14 @@ const FINISHED: f32 = 0.98;
 impl Entry {
     /// How far through the whole book, in `0.0..=1.0`, counting chapters as equal.
     pub fn progress(&self) -> f32 {
-        if self.chapters == 0 {
-            return 0.0;
-        }
-        ((self.position.chapter as f32 + self.position.fraction) / self.chapters as f32).clamp(0.0, 1.0)
+        progress(self.position, self.chapters)
     }
 
     /// The place to give a copy of the book that has `chapters` of them.
     pub fn position_among(&self, chapters: usize) -> Position {
         match chapters {
             n if n == self.chapters => self.position,
-            n if n == self.moved.len() => self.position.before(&self.moved),
+            n if n == self.moved.len() => still_finished(self.position, self.chapters, self.position.before(&self.moved), n),
             n => scaled(self.position, self.chapters, n),
         }
     }
@@ -103,10 +100,26 @@ impl Entry {
     fn position_from(&self, position: Position, chapters: usize) -> Position {
         match chapters {
             n if n == self.chapters => position,
-            n if n == self.moved.len() => position.after(&self.moved),
+            n if n == self.moved.len() => still_finished(position, n, position.after(&self.moved), self.chapters),
             n => scaled(position, n, self.chapters),
         }
     }
+}
+
+fn progress(position: Position, chapters: usize) -> f32 {
+    if chapters == 0 {
+        return 0.0;
+    }
+    ((position.chapter as f32 + position.fraction) / chapters as f32).clamp(0.0, 1.0)
+}
+
+/// `to`, or the end when `from` was as good as there: a book finished in one copy, by its number
+/// of chapters, is finished in the other.
+fn still_finished(from: Position, chapters: usize, to: Position, among: usize) -> Position {
+    if progress(from, chapters) >= FINISHED && progress(to, among) < FINISHED {
+        return Position { chapter: among.saturating_sub(1), fraction: 1.0 };
+    }
+    to
 }
 
 /// The same share of the whole book, for two copies whose chapters can't be matched.
@@ -205,18 +218,16 @@ impl Library {
                 }
                 entry.newsletter |= book.newsletter;
                 if let Some(moved) = &book.moved {
-                    let finished = entry.progress() >= FINISHED;
-                    if entry.chapters != book.chapters {
+                    if !entry.moved.is_empty() {
+                        entry.moved = Moved::again(&entry.moved, moved);
+                    } else if entry.chapters != book.chapters {
                         entry.moved = moved.clone();
                     }
+                    // It isn't a new place, so its time stays and no other device moves.
+                    entry.position = still_finished(entry.position, entry.chapters, entry.position.after(moved), book.chapters);
                     (entry.title, entry.author, entry.chapters) = (book.title.clone(), book.author.clone(), book.chapters);
                     entry.words = book.words;
                     entry.excerpt = book.excerpt.clone();
-                    // It isn't a new place, so its time stays and no other device moves.
-                    entry.position = entry.position.after(moved);
-                    if finished && entry.progress() < FINISHED {
-                        entry.position = Position { chapter: book.chapters.saturating_sub(1), fraction: 1.0 };
-                    }
                 }
                 if *entry != before {
                     self.save()?;
@@ -1086,6 +1097,24 @@ mod tests {
         lib.add(&upgrade.unwrap()).unwrap();
         let entry = &lib.entries()[0];
         assert_eq!((entry.position, entry.position_at), (Position { chapter: 2, fraction: 0.5 }, read), "following \"Three\" isn't reading, so no other device moves");
+
+        // Its last chapter's notes are elsewhere now, and a book finished here is finished there.
+        let mut entry = entry.clone();
+        entry.moved[1].end = 0.9;
+        entry.position = Position { chapter: 2, fraction: 1.0 };
+        assert_eq!(entry.position_among(2), Position { chapter: 1, fraction: 1.0 });
+        entry.moved[1] = Moved { to: 0.8, end: 1.0, ..entry.moved[1] };
+        assert_eq!(entry.position_from(Position { chapter: 1, fraction: 1.0 }, 2), Position { chapter: 2, fraction: 1.0 });
+
+        // Parser 2 kept where chapters moved without the share of each that did.
+        let index = data.join("library.json");
+        let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+        for moved in json["books"][0]["moved"].as_array_mut().unwrap() {
+            let moved = moved.as_object_mut().unwrap();
+            assert!(moved.remove("start").is_some() && moved.remove("end").is_some());
+        }
+        fs::write(&index, json.to_string()).unwrap();
+        assert_eq!(Library::open(&data).unwrap().entries(), lib.entries());
 
         // A PDF reads the same as it did, so only an EPUB is parsed again.
         let mut last = Book { parser: PARSER - 1, ..book };
