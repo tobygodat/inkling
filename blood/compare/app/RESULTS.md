@@ -236,3 +236,68 @@ and site artwork were much closer than the first shell capture.
 did not reach tests. The phone-only comparison skipped the Mac script
 that generated the reference Xcode project. The runner now invokes
 XcodeGen for the phone reference directly.
+
+### Paired phone settings and sharing at a08d399
+
+[51249740466](https://github.com/tobygodat/apple-cloud/actions/runs/51249740466)
+reached the six-minute timeout building Swift and produced no images.
+The next run compiled only the arm64 reference app. The Proof target
+provides its tests.
+
+[51251752011](https://github.com/tobygodat/apple-cloud/actions/runs/51251752011)
+passed ShellPictures and SettingsPictures on both apps. All 50 PNGs
+were inspected, including 20 pairs and 10 additional journey images.
+Three of five Blood methods passed, including pin editing. The share
+journey now queued the link, displayed HTTP 503 and Details, preserved
+the queue across restart, retried, downloaded the article and opened
+the reader. It stopped at line 1046 on the reader archive action.
+The later share-as-text and Library actions were beyond this stop.
+The share package test exercises the system detector on a bare domain.
+
+Profile still counted two titles at line 1577. The accessibility dump
+identified the second as a 1 × 1.3 pt UIKit navigation title at the
+center of the bar. The following revision names the bar directly.
+The unchanged main every-screen journey was not used to skip over
+the reader. These separate settings captures start from a fresh demo
+in each appearance. They do not create a reader highlight.
+
+Each column counts differing native sRGB pixels out of 3,162,132.
+Swift appears on the left in the linked pairs.
+
+| iPhone screen | Light | Dark |
+| --- | ---: | ---: |
+| Inbox | [207,259](images/lists/iphone-light.png) | [167,672](images/lists/iphone-dark.png) |
+| Library | 259,167 | 219,536 |
+| Profile | 295,898 | 177,678 |
+| Customize Tab Bar | 600,124 | 545,899 |
+| Sources | 224,292 | 185,497 |
+| AI Provider | 433,917 | 395,064 |
+| Archive | 208,116 | 169,288 |
+| Highlights | 130,418 | 90,948 |
+| Appearance | 759,270 | 750,318 |
+| Comfortable Inbox | 279,386 | 239,736 |
+
+The Profile activity summary, photo and pin indicator, title size,
+Library filter spacing, appearance control geometry, search and empty
+states differed. Swift reports 19 pt and line height 1.65 for the
+default iPhone Look. This capture showed 21 pt and 175%. Later changes
+address the typography, Profile summary, search and settings controls.
+
+### Merged editor at cc4e882
+
+Merged 6be60e0. [51255808457](https://github.com/tobygodat/apple-cloud/actions/runs/51255808457)
+passed check, lint with advice and all 277 workspace tests. The separate
+offscreen account proof exercised the Ask missing-key action, fake key
+save, provider switch and removal, and an incoming sync during uncommitted
+TextKit input. It verified the file stayed at its old base until the
+checkpoint and both edited bodies survived the next sync. The portable
+regression also checks that a subsequent remote revision reaches a clean
+open editor. Holding every open draft failed that last assertion.
+
+The quick Mac writer harness used Walking and passed 4,812 disk comparisons
+across 4,000 edits and review actions. Native TextKit ran 128 comparisons
+including 27 marked compositions. Both reported zero mismatches. The 50
+typing samples had a 14,562 µs median and 29,562 µs maximum. I inspected
+all 46 PNGs, pairing them with the Swift Mac captures from 51247171079
+where available. This run omitted the fixture books. The settings weights,
+spacing and archive controls differ, and the reader is still a preview.
