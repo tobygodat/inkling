@@ -49,19 +49,60 @@ priv fn reader_hold_paint(db:native.Obj,m:native.Obj,start:u64,end:u64) needs { 
     }
 }
 
+/// A jump may leave an unpainted gap on either side. Store just the
+/// disjoint intervals, as Foundation does for Swift's IndexSet.
+pub fn reader_pending(len:u64,lo:u64,hi:u64) -> native.Obj needs { native.Apple } {
+    let pending=native.make(c"NSMutableIndexSet")
+    let _=native.msg_two(pending,native.Apple.sel(c"addIndexesInRange:"),native.nil(),native.num(len))
+    let _=native.msg_two(pending,native.Apple.sel(c"removeIndexesInRange:"),native.num(lo),native.num(hi-lo))
+    pending
+}
+
+pub fn reader_chunk(pending:native.Obj,at:u64,limit:u64,idle:bool) -> Option<native.Range> needs { native.Apple } {
+    let end=limit
+    let start=native.send(pending,c"indexGreaterThanOrEqualToIndex:",native.num(at)).bits()
+    let above=start>=end
+    if above {
+        if !idle { return .None }
+        let last=native.get(pending,c"lastIndex").bits()
+        if last>=end { return .None }
+        end=last+1
+        start=0
+    }
+    let max=if idle { std.num.min(end-start,12000u64) } else { end-start }
+    // NSIndexSet does not expose rangeView to Objective-C. Find the extent
+    // of the contiguous prefix (or suffix) in at most fifteen queries.
+    let lo=1u64
+    let hi=max
+    while lo<hi {
+        let width=(lo+hi+1)/2
+        let x=if above { end-width } else { start }
+        if native.msg_two(pending,native.Apple.sel(c"containsIndexesInRange:"),native.num(x),native.num(width)).bits()!=0 { lo=width }
+        else { hi=width-1 }
+    }
+    let location=if above { end-lo } else { start }
+    let _=native.msg_two(pending,native.Apple.sel(c"removeIndexesInRange:"),native.num(location),native.num(lo))
+    .Some(native.Range { location,length:lo })
+}
+
+pub fn reader_approaching(pending:native.Obj,at:u64,len:u64) -> Vec<native.Range> needs { native.Apple } {
+    let fresh:Vec<native.Range> = []
+    let near=std.num.max(at,6000u64)-6000
+    if native.send(pending,c"indexGreaterThanOrEqualToIndex:",native.num(near)).bits()>=at+10000 { return fresh }
+    let start=std.num.max(at,8000u64)-8000
+    let end=std.num.min(len,at+12000)
+    while start<end {
+        let .Some(r)=reader_chunk(pending,start,end,false) else { break }
+        start=r.location+r.length
+        fresh.push(r)
+    }
+    fresh
+}
+
 pub fn reader_paint_target(db:native.Obj,m:native.Obj,at:u64) needs { native.Apple } {
     if node(db,"reader.sweep")==native.nil() { return }
     let len=native.get(node(m,"reader.text"),c"length").bits()
-    let lo=std.num.max(at,3000u64)-3000
-    let hi=std.num.min(len,at+6000)
-    let old_lo=value(m,"reader.lo").to_u64()
-    let old_hi=value(m,"reader.hi").to_u64()
-    if old_lo<=lo && hi<=old_hi { return }
-    reader_paint(db,m,lo,hi)
-    if lo<=old_hi && hi>=old_lo {
-        save(m,"reader.lo",std.num.min(lo,old_lo).to_f64())
-        save(m,"reader.hi",std.num.max(hi,old_hi).to_f64())
-    }
+    for r in reader_approaching(node(m,"reader.pending"),at,len) { reader_paint(db,m,r.location,r.location+r.length) }
 }
 
 pub fn reader_stop_sweep(db:native.Obj) needs { native.Apple } {
@@ -72,18 +113,11 @@ pub fn reader_stop_sweep(db:native.Obj) needs { native.Apple } {
 pub fn reader_sweep(db:native.Obj) needs { native.Apple } {
     let m=node(db,"reader.model")
     if value(db,"tab")==2.0 || value(db,"page")!=1.0 || node(m,"reader.goal")!=native.nil() || reader_moving(node(db,"reader")) { return }
-    let lo=value(m,"reader.lo").to_u64()
-    let hi=value(m,"reader.hi").to_u64()
     let len=native.get(node(m,"reader.text"),c"length").bits()
-    if hi<len {
-        let end=std.num.min(len,hi+6000)
-        reader_paint(db,m,hi,end)
-        save(m,"reader.hi",end.to_f64())
-    } else if lo>0 {
-        let start=std.num.max(lo,6000u64)-6000
-        reader_hold_paint(db,m,start,lo)
-        save(m,"reader.lo",start.to_f64())
-    } else { reader_stop_sweep(db) }
+    let at=value(m,"reader.anchor").to_u64()
+    let .Some(r)=reader_chunk(node(m,"reader.pending"),at,len,true) else { reader_stop_sweep(db); return }
+    if r.location<at { reader_hold_paint(db,m,r.location,r.location+r.length) }
+    else { reader_paint(db,m,r.location,r.location+r.length) }
 }
 
 pub fn reader_recolor(root:native.Obj,m:native.Obj,p:native.Palette) needs { native.Apple } {
@@ -102,8 +136,7 @@ pub fn reader_recolor(root:native.Obj,m:native.Obj,p:native.Palette) needs { nat
     let hi=std.num.min(len,at+10000)
     reader_hold_paint(db,m,lo,hi)
     if lo==0 && hi==len { return }
-    save(m,"reader.lo",lo.to_f64())
-    save(m,"reader.hi",hi.to_f64())
+    native.put(m,"reader.pending",reader_pending(len,lo,hi))
     let link=native.msg_two(native.Apple.cls(c"CADisplayLink"),native.Apple.sel(c"displayLinkWithTarget:selector:"),root,native.Apple.sel(c"readerSweep:"))
     native.put(db,"reader.sweep",link)
     native.set(link,c"setPaused:",native.num(1))

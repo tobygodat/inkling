@@ -200,7 +200,6 @@ pub fn reader_scrolled(root:native.Obj) needs { native.Apple,Library } {
     let clip=if phone { v } else { native.get(node(db,"paper"),c"contentView") }
     let y=bounds(clip).y
     let length=if phone { native.Apple.dimensions(v,native.Apple.sel(c"contentSize")).h } else { bounds(v).h }
-    let previous=value(db,"scrollY")
     save(db,"scrollY",y)
     let changed=false
     let anchor=reader_anchor(native.get(v,c"textLayoutManager"),y)
@@ -219,20 +218,42 @@ pub fn reader_scrolled(root:native.Obj) needs { native.Apple,Library } {
         save(m,"reader.within",within)
     }
     if phone {
-        if native.get(v,c"isDragging").bits()!=0 && value(db,"reader.controls")==0.0 {
-            let distance=value(db,"distance")
-            let folded=scroll_intent(mut distance,y-previous,value(db,"folded")==1.0)
-            save(db,"distance",distance)
-            if folded!=(value(db,"folded")==1.0) {
-                save(db,"folded",if folded { 1.0 } else { 0.0 })
-                travel(root)
-                return
-            }
-        }
         if changed && value(db,"progressEnabled")!=0.0 {
             let line=node(db,"line")
             let frame=native.Apple.bounds(line,native.Apple.sel(c"frame"))
             place(line,frame.x,frame.y,std.f64.max(6.0,bounds(root).w*value(db,"read")),frame.h)
         }
+    }
+}
+
+/// Follow the finger even when the scroll view runs out of text and
+/// stops delivering scroll callbacks. A new gesture starts a fresh intent.
+pub fn reader_pan(root:native.Obj,pan:native.Obj) needs { native.Apple,Library } {
+    let db=store(root)
+    let v=node(db,"reader")
+    let state=native.get(pan,c"state").bits()
+    if value(db,"reader.controls")!=0.0 || value(db,"page")!=1.0 || value(db,"tab")==2.0 ||
+        (state!=1 && state!=2) || native.get(pan,c"numberOfTouches").bits()!=1 ||
+        native.Apple.dimensions(v,native.Apple.sel(c"contentSize")).h<=bounds(v).h {
+        reader_drop(db,"reader.finger")
+        return
+    }
+    let window=native.get(v,c"window")
+    let y=native.Apple.point(pan,native.Apple.sel(c"locationInView:"),window).h
+    if state==1 {
+        save(db,"reader.finger",y-native.Apple.point(pan,native.Apple.sel(c"translationInView:"),window).h)
+        save(db,"distance",0.0)
+    }
+    let was=value(db,"folded")==1.0
+    let known=node(db,"reader.finger")!=native.nil()
+    let previous=value(db,"reader.finger")
+    save(db,"reader.finger",y)
+    if !known || (!was && bounds(v).y<=0.0) { return }
+    let distance=value(db,"distance")
+    let folded=scroll_intent(mut distance,previous-y,was)
+    save(db,"distance",distance)
+    if folded!=was {
+        save(db,"folded",if folded { 1.0 } else { 0.0 })
+        travel(root)
     }
 }
