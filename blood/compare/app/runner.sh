@@ -52,6 +52,9 @@ if [[ ${INKLING_PHONE_SETTINGS:-} != 1 ]]; then
     if [[ -e $file ]]; then ditto "$file" "$OUT/swift/${file##*/}"; fi
   done
 fi
+if [[ ${INKLING_PHONE_SETTINGS:-} == 1 ]]; then
+  timeout 90 xcodegen generate --spec apple/project.yml --project apple --quiet
+fi
 timeout 360 xcodebuild build-for-testing -project apple/Inkling.xcodeproj -scheme PhoneSnapshots \
   -destination 'generic/platform=iOS Simulator' -derivedDataPath target/apple \
   INKLING_BUNDLE_ID=com.tobygodat.inkling.bloodproof CODE_SIGNING_ALLOWED=NO -quiet
