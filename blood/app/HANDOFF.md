@@ -49,3 +49,13 @@ navigation bar. Do not change the Swift journeys to accept the port.
   adjacent lists continuously. The native title, control groups, row
   spacing, line motion, glass and typography still need visual work.
   The AppKit screenshot includes a real window kept off screen.
+
+## Final phone run
+
+On 140bb79 the four unchanged journeys reached all the shell assertions.
+Inbox narrowing, the tab line and missing artwork passed end to end.
+The page journey failed only on PageJourneys.swift line 113, waiting for
+the writer editor. Continue there when the writer and Ask controls exist.
+Keep app job completion named ink_job_complete. The NSURLSession delegate
+already exports ink_complete, which takes five arguments. A duplicate
+export stalled saves despite passing source checks.

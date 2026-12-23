@@ -56,3 +56,23 @@ Run 51223485184 passed all 238 workspace tests, FoundationJourney and
 ShellPictures. This includes the interrupted page transition, the five-slot
 dock with the default Appearance pin, a Library round trip and accessibility
 type checks. The tests used no live credentials or personal data.
+
+## Unchanged journeys
+
+Hosted run 51228795966, code 140bb79, passed three of four unchanged
+methods. All twelve exported screenshots were inspected.
+
+| Journey | Result |
+| --- | --- |
+| testSlideAlongAndNarrowTheInbox | Passed, including both directions of the rolling Ask tap and the larger text launch |
+| testOneLineForTabsReadingAndAsk | Passed, including the pixel checks for folding, progress, Ask and the draft |
+| testAMissingIconComesByItself | Passed with a loopback server and Swift reopening the saved Blood library |
+| testSwipeAPageBackAndTurnItRound | Failed only at PageJourneys.swift line 113 waiting for the full writer's editor |
+
+The last method passed partial and full swipes, interrupted navigation,
+restored reading position across launches and both native Profile/Sources
+pops before it opened the draft. The editor keyboard, word selection and
+Ask suggestion strip beyond that point have no shell implementation.
+The failed assertion remains unchanged. Pass the selected
+`PhoneSnapshots/test…` arguments to compare/app/runner.sh for a
+journey-only run without rebuilding Swift screenshots.
