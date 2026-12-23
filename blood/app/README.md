@@ -51,7 +51,7 @@ one reload. Use its stable `id` across reloads.
 | shortcuts.blood, profile.blood, customize.blood | Pinned destinations, tab state and native pushes |
 | collection.blood, scrub.blood, archive.blood | UIKit collection document, adjacent filter pages and row actions |
 | account.blood, account_form.blood, oauth.blood | Serialized account operations, sync and system sign-in |
-| source_jobs.blood, source_import.blood, source_store.blood | Worker, pagination, native library adapter and fixture transport |
+| source_jobs.blood, source_import.blood, source_settings.blood, source_store.blood | Worker, pagination, concurrent settings, native library adapter and fixture transport |
 | preferences.blood, mac_settings.blood, portrait.blood | Settings screens and device-local profile portrait |
 | article_page.blood, shared_inbox.blood, ../share | Page downloads, article repair, App Group queue and extension |
 | list.blood, catalog.blood | Visible rows, filtering and on-disk metadata |
@@ -103,8 +103,12 @@ pending model to the provider that owned the field. The offscreen account
 proof checks this with fake keys and delivers a remote edit before the
 native editor's checkpoint.
 
-`request_import` serializes local source catalog writes. Each page saves
-its cursor and the set of missing Readwise documents. A manual refresh
+`request_import` runs one import at a time. Connect and Disconnect show
+an inline message if it is busy. Where saves go and source configuration
+take effect immediately. Under the index lock, `edit_source` updates
+the saved catalog and `ImportPass.persist` reads back those settings
+before writing each page’s cursor and missing Readwise IDs. Items after
+a checkpoint use its updated route. A manual refresh
 also retries skipped IDs. The fixture transport reads only SourceFixtures
 in the temporary folder. Source imports and sync reopen the library under
 the same lock before modifying its index. Automatic live source updates
