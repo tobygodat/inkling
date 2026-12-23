@@ -1,0 +1,257 @@
+namespace app
+
+/// The window dictionary owns this snapshot. Diffing happens once on the
+/// worker. Restore a core Review for decisions, navigation, and final text.
+@derive(std.Json)
+struct Piece { start: u64,end: u64,words: Vec<str>,choice: u64,decision: u64 }
+@derive(std.Json)
+struct Session { draft: str,pieces: Vec<Piece> }
+
+pub fn pack_review(r: core.review.Review) -> str {
+    let pieces: Vec<Piece> = []
+    for c in r.changes {
+        pieces.push(Piece { start: c.start,end: c.end,words: c.wordings.clone(),choice: c.chosen,
+            decision: match c.decision { .Pending => 0,.Accepted => 1,.Rejected => 2 } })
+    }
+    std.json.encode(Session { draft: r.draft.clone(),pieces })
+}
+
+pub fn unpack_review(raw: str) -> Option<core.review.Review> {
+    let session = std.json.decode<Session>(raw) ?? return .None
+    let r = core.review.Review { draft: session.draft.clone() }
+    let last = 0u64
+    for piece in session.pieces {
+        if piece.start < last || !core.review.valid(r.draft,piece.start,piece.end) || piece.choice >= piece.words.len() { return .None }
+        r.changes.push(core.review.Change { id: r.changes.len(),start: piece.start,end: piece.end,
+            removed: r.draft[piece.start..piece.end].clone(),added: piece.words[piece.choice].clone(),
+            wordings: piece.words.clone(),chosen: piece.choice,more: piece.words.len()-1,
+            decision: match piece.decision { 0 => .Pending,1 => .Accepted,2 => .Rejected,_ => return .None } })
+        last = piece.end
+    }
+    .Some(r)
+}
+
+test "a partial review survives a window update without applying pending changes" {
+    let r = core.review.Review.new("crosses teh grain, i dont want, wich holds","crosses the grain, I don't want, which holds")
+    r.accept(0); r.reject(1)
+    let .Some(s) = unpack_review(pack_review(r)) else { assert false; return }
+    assert s == r && s.result() == "crosses the grain, i dont want, wich holds"
+    s.accept_rest()
+    assert s.result() == "crosses the grain, i dont want, which holds"
+}
+
+pub fn review_action(db: native.Obj, tag: u64) needs { Library,native.Apple } {
+    if tag == 410 {
+        if value(db,"review.active") == 1.0 { ask_stop(db); save(db,"review.active",0.0) }
+        return
+    }
+    let .Some(r) = unpack_review(native.text(node(db,"review.session"))) else { return }
+    let i = value(db,"review.index").to_u64()
+    let n = r.changes.len()
+    if i >= n { return }
+    let next = i
+    match tag {
+        411 => r.reject(i),
+        412 => r.accept(i),
+        413 => r.accept_rest(),
+        414 => (),
+        415 => { next = (i+n-1)%n },
+        416 => { next = (i+1)%n },
+        417 => r.undo(i),
+        _ => if tag >= 420 { r.choose(i,tag-420) },
+    }
+    if tag == 414 || r.next_pending(.None) is .None {
+        forget(db,"review.session")
+        save(db,"review.active",0.0)
+        if writer_body(db) != .Some(r.draft.clone()) {
+            native.put(db,"writer.notice",native.string("The draft changed. Ask again to review it."))
+            return
+        }
+        if r.stats().accepted > 0 { writer_replace(db,r.result(),true) }
+        return
+    }
+    if tag == 411 || tag == 412 { next = r.next_pending(.Some(i)) ?? i }
+    save(db,"review.index",next.to_f64())
+    native.put(db,"review.session",native.string(pack_review(r)))
+}
+
+pub fn caption(v: native.Obj, title: str, ink: u64) needs { native.Apple } {
+    if native.phone() {
+        let _ = native.msg_two(v,native.Apple.sel(c"setTitle:forState:"),native.string(title),native.nil())
+        let _ = native.msg_two(v,native.Apple.sel(c"setTitleColor:forState:"),native.color(ink),native.nil())
+        native.set(native.get(v,c"titleLabel"),c"setAdjustsFontSizeToFitWidth:",native.num(1))
+    } else {
+        native.set(v,c"setTitle:",native.string(title))
+        native.set(v,c"setContentTintColor:",native.color(ink))
+    }
+    native.set(v,c"setAccessibilityLabel:",native.string(title))
+}
+
+pub fn tool_button(root: native.Obj, parent: native.Obj, key: str, id: str, title: str, tag: u64) -> native.Obj needs { native.Apple } {
+    let v = button(root,parent,key,title,tag)
+    native.identify(v,id,title)
+    v
+}
+
+pub fn review_mount(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let parent = node(db,"writer.page")
+    let panel = box(db,parent,"review.panel")
+    native.identify(panel,"version-bar","Version")
+    let _ = label(db,panel,"review.versionLine","")
+    let _ = label(db,panel,"review.stats","")
+    let view = native.send(native.platform(c"NSTextView",c"UITextView"),c"textViewUsingTextLayoutManager:",native.num(1))
+    native.set(view,c"setEditable:",native.nil())
+    native.put(db,"review.view",view)
+    if native.phone() {
+        native.add(panel,view)
+        native.put(db,"review.scroll",view)
+    } else {
+        let scroll = native.view(.Scroll,native.frame(0.0,0.0,400.0,400.0))
+        native.add(panel,scroll)
+        native.put(db,"review.scroll",scroll)
+        native.set(view,c"setVerticallyResizable:",native.num(1))
+        native.set(view,c"setAutoresizingMask:",native.num(2))
+        native.set(native.get(view,c"textContainer"),c"setWidthTracksTextView:",native.num(1))
+        native.scroll(scroll,view,native.Size { w: 400.0,h: 400.0 })
+    }
+    for i in 0u64..8 {
+        let id = ["cancel-review","review-keep","review-use","accept-rest","back-to-draft","previous-change","next-change","review-undo"][i].clone()
+        let name = ["Cancel","Keep","Use","Accept the rest","Back to draft","‹","›","Undo"][i].clone()
+        let _ = tool_button(root,panel,"review.b$i",id,name,410+i)
+    }
+    let _ = label(db,panel,"review.count","")
+    let choices = native.view(.Scroll,native.frame(0.0,0.0,300.0,48.0))
+    native.add(panel,choices)
+    native.put(db,"review.choices",choices)
+    let row = native.view(.Box,native.frame(0.0,0.0,300.0,48.0))
+    native.put(db,"review.row",row)
+    native.scroll(choices,row,native.Size { w: 300.0,h: 48.0 })
+}
+priv fn append_span(out: native.Obj, body: str, attrs: native.Obj) needs { native.Apple } {
+    let span = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSAttributedString"),c"alloc"),native.Apple.sel(c"initWithString:attributes:"),native.string(body),attrs))
+    native.set(out,c"appendAttributedString:",span)
+}
+pub fn review_text(db: native.Obj, r: core.review.Review, index: u64, p: native.Palette) needs { native.Apple } {
+    let base = paragraph(db,.Body,p)
+    let out = native.make(c"NSMutableAttributedString")
+    let selected = native.Range { location: 0,length: 0 }
+    for segment in r.segments() {
+        match segment {
+            .Unchanged(s) => append_span(out,s,base),
+            .Change(c) => {
+                let start = native.get(out,c"length").bits()
+                let old = native.Apple.auto(native.get(base,c"mutableCopy"))
+                let new = native.Apple.auto(native.get(base,c"mutableCopy"))
+                native.put(new,"NSColor",native.color(p.added_text))
+                if c.decision == .Pending {
+                    native.put(old,"NSStrikethrough",native.number(1.0))
+                    native.put(old,"NSColor",native.color(p.removed_text))
+                    native.put(old,"NSBackgroundColor",native.color(p.removed_fill))
+                    native.put(new,"NSBackgroundColor",native.color(p.added_fill))
+                }
+                if c.id == index { native.put(old,"NSUnderline",native.number(1.0)) }
+                if c.id == index || c.decision == .Accepted { native.put(new,"NSUnderline",native.number(1.0)) }
+                if c.decision != .Accepted { append_span(out,c.removed,old) }
+                if c.decision == .Pending && !c.removed.is_empty() && !c.added.is_empty() { append_span(out," ",base) }
+                if c.decision != .Rejected { append_span(out,c.added,new) }
+                if c.id == index { selected = native.Range { location: start,length: native.get(out,c"length").bits()-start } }
+            },
+        }
+    }
+    let v = node(db,"review.view")
+    native.set(native.get(v,c"textStorage"),c"setAttributedString:",out)
+    native.Apple.set_range(v,native.Apple.sel(c"scrollRangeToVisible:"),selected)
+}
+
+pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { native.Apple } {
+    let db = store(root)
+    if mount { review_mount(root) }
+    let panel = node(db,"review.panel")
+    let state = value(db,"review.active")
+    hidden(panel,state == 0.0)
+    let editor = node(db,"writer.editor")
+    if native.get(editor,c"isEditable").bits() != (if state == 0.0 { 1u64 } else { 0u64 }) {
+        native.set(editor,c"setEditable:",native.num(if state == 0.0 { 1 } else { 0 }))
+    }
+    if state == 0.0 || value(db,"tab") != 2.0 { return }
+    let w = bounds(node(db,"writer.page")).w
+    let h = bounds(node(db,"writer.page")).h
+    let side = std.f64.max(14.0,(w-700.0)/2.0)
+    let width = w-2.0*side
+    let waiting = state == 1.0
+    hidden(node(db,"writer.scroll"),!waiting)
+    hidden(node(db,"writer.placeholder"),true)
+    place(panel,0.0,0.0,w,if waiting { 66.0 } else { h })
+    native.fill(panel,p.ground,0.0)
+    for i in 0u64..8 {
+        let b = node(db,"review.b$i")
+        hidden(b,waiting != (i == 0))
+        tint(b,p,i == 3)
+    }
+    let version = value(db,"review.version").to_u64()
+    let line = node(db,"review.versionLine")
+    text(line,native.string("Version $version"))
+    style(line,"Inter-Medium",14.0,p.ink)
+    place(line,side+4.0,6.0,width-145.0,22.0)
+    let stats = node(db,"review.stats")
+    style(stats,"Inter-Regular",12.0,p.muted)
+    place(stats,side+4.0,28.0,width-138.0,28.0)
+    for key in ["review.scroll","review.choices","review.count"] { hidden(node(db,key),waiting) }
+    if waiting {
+        place(node(db,"review.b0"),w-side-96.0,8.0,96.0,46.0)
+        let count = value(db,"review.words").to_u64()
+        text(stats,native.string("Asking… $count words so far"))
+        return
+    }
+    let .Some(r) = unpack_review(native.text(node(db,"review.session"))) else { return }
+    let i = value(db,"review.index").to_u64()
+    let .Some(c) = r.change(i) else { return }
+    let s = r.stats()
+    text(stats,native.string("+${s.words_added}  −${s.words_removed}  ·  ${s.accepted}/${s.total} accepted"))
+    place(node(db,"review.b3"),w-side-132.0,8.0,132.0,46.0)
+    let bottom = h-114.0-(if c.more > 0 { 52.0 } else { 0.0 })-(if c.decision == .Pending { 0.0 } else { 48.0 })
+    let view = node(db,"review.view")
+    native.set(view,c"setBackgroundColor:",native.color(p.ground))
+    place(node(db,"review.scroll"),side,64.0,width,bottom-68.0)
+    if !native.phone() { native.Apple.size(view,native.Apple.sel(c"setFrameSize:"),native.Size { w: width,h: std.f64.max(1.0,bottom-68.0) }) }
+    review_text(db,r,i,p)
+    let count = node(db,"review.count")
+    style(count,"Inter-Medium",13.0,p.muted)
+    text(count,native.string("Change ${i+1} of ${s.total}"))
+    place(count,side,bottom,width-210.0,44.0)
+    place(node(db,"review.b4"),w-side-210.0,bottom,112.0,44.0)
+    place(node(db,"review.b5"),w-side-94.0,bottom,44.0,44.0)
+    place(node(db,"review.b6"),w-side-44.0,bottom,44.0,44.0)
+    let keep = node(db,"review.b1")
+    let use = node(db,"review.b2")
+    let a = core.words.trim(c.removed)
+    let b = core.words.trim(c.added)
+    caption(keep,if a.is_empty() { "✕ Leave it out" } else { "✕ Keep “$a”" },p.removed_text)
+    caption(use,if b.is_empty() { "✓ Cut “$a”" } else { "✓ Use “$b”" },p.added_text)
+    native.fill(keep,p.surface,12.0); native.fill(use,p.added_fill,12.0)
+    place(keep,side,bottom+50.0,width/2.0-4.0,48.0)
+    place(use,w/2.0+4.0,bottom+50.0,width/2.0-4.0,48.0)
+    hidden(node(db,"review.b7"),c.decision == .Pending)
+    place(node(db,"review.b7"),side,h-48.0,width,44.0)
+    let choices = node(db,"review.choices")
+    hidden(choices,c.more == 0)
+    if c.more == 0 { return }
+    let n = std.num.min(80u64,c.wordings.len())
+    let row = node(db,"review.row")
+    let total = 132.0*n.to_f64()
+    place(choices,side,bottom+104.0,width,48.0)
+    place(row,0.0,0.0,total,48.0)
+    if native.phone() { native.Apple.size(choices,native.Apple.sel(c"setContentSize:"),native.Size { w: total,h: 48.0 }) }
+    for k in 0u64..std.num.max(n,value(db,"review.buttons").to_u64()) {
+        let v = node(db,"review.word$k")
+        if k >= n { hidden(v,true); continue }
+        let title = if k == c.chosen { "✓ ${c.wordings[k]}" } else { c.wordings[k].clone() }
+        if v == native.nil() { v = button(root,row,"review.word$k",title,420+k) }
+        hidden(v,false)
+        caption(v,title,if k == c.chosen { p.added_text } else { p.ink })
+        native.fill(v,if k == c.chosen { p.added_fill } else { p.segment },22.0)
+        place(v,k.to_f64()*132.0,0.0,124.0,44.0)
+    }
+    save(db,"review.buttons",n.to_f64())
+}
