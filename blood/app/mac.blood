@@ -5,11 +5,17 @@ pub fn window(w: f64, h: f64) -> native.Obj needs { native.Apple } {
     let _ = native.get(win, c"center")
     win
 }
+priv fn install_content(win: native.Obj, root: native.Obj) needs { native.Apple } {
+    native.set(win,c"setStyleMask:",native.num(32783))
+    native.set(win,c"setTitlebarAppearsTransparent:",native.num(1))
+    native.set(win,c"setTitleVisibility:",native.num(1))
+    native.set(win, c"setContentView:", root)
+}
 pub fn desktop() needs { Library, Settings, Events, native.Apple } {
     let application = native.get(native.Apple.cls(c"NSApplication"), c"sharedApplication")
     let win = window(1280.0, 800.0)
     let root = shell(native.frame(0.0, 0.0, 1280.0, 800.0))
-    native.set(win, c"setContentView:", root)
+    install_content(win,root)
     menus(application, root)
     let prefs = window(420.0, 164.0)
     native.set(prefs, c"setTitle:", native.string("Settings"))
@@ -18,12 +24,14 @@ pub fn desktop() needs { Library, Settings, Events, native.Apple } {
     native.set(win, c"makeKeyAndOrderFront:", native.nil())
     let _ = native.get(application, c"run")
 }
-pub fn snapshots() -> u8 needs { Library, Asking, Settings, Events, native.Apple, native.Graphics } {
+pub fn snapshots() -> u8 needs { Library, Settings, Events, native.Apple, native.Graphics } {
     let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), c"environment")
     let dir = native.text(node(env, "INKLING_DATA_DIR"))
     if dir.len() == 0 { return 2 }
+    let _ = native.get(native.Apple.cls(c"NSApplication"),c"sharedApplication")
     let root = shell(native.frame(0.0, 0.0, 1280.0, 800.0))
     let db = store(root)
+    if value(db,"list") != 0.0 { return 11 }
     let prefs = settings(root)
     let reader = node(db, "reader")
     for key in ["modeLabel", "modeValue"] {
@@ -51,13 +59,38 @@ pub fn snapshots() -> u8 needs { Library, Asking, Settings, Events, native.Apple
     if value(db, "compact") != 1.0 || !native.render(root, false, "$dir/compact.png") { return 6 }
     native.Apple.size(root, native.Apple.sel(c"setFrameSize:"), native.Size { w: 1280.0, h: 800.0 })
     if value(db, "compact") != 0.0 { return 7 }
+    // Include the real titlebar and traffic lights without ordering the window on screen.
+    let win = window(1280.0,800.0)
+    install_content(win,root)
+    native.Apple.size(win,native.Apple.sel(c"setContentSize:"),native.Size { w: 1280.0,h: 800.0 })
+    let frame = native.get(root,c"superview")
     for tone in 1u64..3 {
+        native.appearance(win,tone == 2)
         dispatch(root, 30 + tone)
         let name = if tone == 1 { "light" } else { "dark" }
         if !native.render(prefs, tone == 2, "$dir/$name-settings.png") { return 8 }
-        if !native.render(root, tone == 2, "$dir/$name-inbox.png") { return 3 }
+        if !native.render(frame, tone == 2, "$dir/$name-inbox.png") { return 3 }
     }
+    if !check_reuse(root) { return 12 }
     0
+}
+
+/// Exercise AppKit's real clip-view notifications and recycled row tags.
+priv fn check_reuse(root: native.Obj) -> bool needs { Library, native.Apple } {
+    let db = store(root)
+    let items = node(db,"items0")
+    let first = entry(db,0,0)
+    if first == native.nil() { return false }
+    for _ in 0u64..10000 { native.set(items,c"addObject:",first) }
+    save(db,"dirty",1.0)
+    refresh(root,false)
+    let pool = value(db,"cells").to_u64()
+    if pool < 3 || pool > 20 { return false }
+    let clip = native.get(node(db,"rows"),c"contentView")
+    let mid = bounds(node(db,"doc")).h-bounds(clip).h-value(db,"pitch")*5000.0
+    native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: mid })
+    let slot = 5000u64%pool
+    value(db,"cells").to_u64() == pool && native.get(node(db,"row$slot"),c"tag").bits() == 6000
 }
 
 pub fn submenu(bar: native.Obj, title: str) -> native.Obj needs { native.Apple } {
@@ -83,7 +116,7 @@ pub fn menus(application: native.Obj, root: native.Obj) needs { native.Apple } {
     command(app_menu, root, "Quit Inkling", "q", 99, false)
     let file = submenu(bar, "File")
     command(file, root, "New Document", "n", 0, false)
-    command(file, root, "Save Link…", "l", 0, false)
+    command(file, root, "Save Link…", "l", 40, false)
     command(file, root, "Add Book…", "o", 0, false)
     command(file, root, "Sync Now", "r", 0, true)
     let item = submenu(bar, "Item")
@@ -94,6 +127,7 @@ pub fn menus(application: native.Obj, root: native.Obj) needs { native.Apple } {
     command(nav, root, "Previous Chapter", "[", 0, false)
     command(nav, root, "Next Chapter", "]", 0, false)
     let view = submenu(bar, "View")
+    command(view,root,"Toggle Sidebar","",70,false)
     command(view, root, "Bigger Text", "+", 22, false)
     command(view, root, "Smaller Text", "-", 23, false)
     command(view, root, "Inbox", "1", 1, false)

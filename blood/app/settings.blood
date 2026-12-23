@@ -1,48 +1,79 @@
 namespace app
 
-/// Only an explicitly routed app directory may hold the port's settings during development.
-/// Keep provider, models, last document and unknown keys intact. Never replace broken JSON.
-pub fn load_settings(db: native.Obj, dir: str) needs { native.Apple } {
-    if dir.len() == 0 { return }
-    let path = native.string("$dir/settings.json")
-    let data = native.send(native.Apple.cls(c"NSData"), c"dataWithContentsOfFile:", path)
-    let settings = native.make(c"NSMutableDictionary")
-    if data != native.nil() {
-        settings = native.msg_three(native.Apple.cls(c"NSJSONSerialization"), native.Apple.sel(c"JSONObjectWithData:options:error:"), data, native.num(1), native.nil())
-        if !dictionary(settings) { return }
-    } else {
-        if native.send(native.get(native.Apple.cls(c"NSFileManager"), c"defaultManager"), c"fileExistsAtPath:", path).bits() != 0 { return }
-        native.put(settings, "provider", native.string("Claude"))
+/// Patch one object level at a time. Unknown members retain their original
+/// JSON values, including exact number spellings and escaped strings.
+priv fn patch(obj: std.json.Cursor, key: str, raw: str) -> Option<str> {
+    let cursor = obj
+    let out = "{"
+    while (cursor.next_field() ?? return .None) is .Some(field) {
+        let name = std.text.from_utf8_slice(field.key_raw) ?? return .None
+        let decoded = std.json.Cursor.new("\"$name\"").as_str() ?? return .None
+        if decoded == key { continue }
+        let value = std.text.from_utf8_slice(field.value.raw() ?? return .None) ?? return .None
+        out.push("\"$name\":$value,")
     }
-    let look = node(settings, "appearance")
-    if look == native.nil() { look = native.make(c"NSMutableDictionary"); native.put(settings, "appearance", look) }
-    if !dictionary(look) { return }
-    let reading = node(settings, "reading")
-    if dictionary(reading) && node(reading, "synced") != native.nil() && native.get(node(reading, "synced"), c"boolValue").bits() == 0 {
-        look = node(reading, "look")
-        if !dictionary(look) { return }
+    out.push("\"$key\":$raw}")
+    .Some(out)
+}
+pub fn change_setting(json: str, writing: bool, key: str, raw: str) -> Option<str> {
+    let root = std.json.Cursor.new(json)
+    let check = root
+    check.skip_value() ?? return .None
+    if !check.at_end() { return .None }
+    let reading = root.field("reading") ?? std.json.Cursor.new("{}")
+    let synced = reading.bool_or("synced",true) ?? return .None
+    let result = json.clone()
+    if synced || writing {
+        let appearance = root.field("appearance") ?? std.json.Cursor.new("{}")
+        result = patch(root,"appearance",patch(appearance,key,raw)?)?
     }
-    native.put(db, "file", path)
-    native.put(db, "json", settings)
-    native.put(db, "look", look)
-    let size = node(look, "text_size")
-    if native.send(size, c"isKindOfClass:", native.Apple.cls(c"NSNumber")).bits() != 0 {
-        save(db, "zoom", std.f64.max(15.0, std.f64.min(32.0, value(look, "text_size"))) - 21.0)
+    if synced || !writing {
+        let look = reading.field("look") ?? std.json.Cursor.new("{}")
+        let next = patch(reading,"look",patch(look,key,raw)?)?
+        result = patch(std.json.Cursor.new(result),"reading",next)?
     }
-    let mode = node(look, "mode")
-    if native.send(mode, c"isKindOfClass:", native.Apple.cls(c"NSString")).bits() != 0 {
-        let name = native.text(mode)
-        if name == "dark" || name == "light" { save(db, "paperTone", if name == "dark" { 2.0 } else { 1.0 }) }
+    .Some(result)
+}
+test "settings preserve unrelated, nested and numeric values, and refuse damaged data" {
+    let before = r#"{"provider":"Gemini","future":18446744073709551617,"appearance":{"extra":true},"reading":{"look":{"next":[1,2]}}}"#
+    let .Some(after) = change_setting(before,false,"text_size","26") else { assert false; return }
+    assert after.contains("18446744073709551617") && after.contains("\"extra\":true") && after.contains("\"next\":[1,2]")
+    let s = core.store.Settings.decode(after)
+    assert s.provider == .Gemini && s.appearance.text_size == 26 && s.reading.look.text_size == 26
+    let separate = r#"{"provider":"Claude","reading":{"synced":false}}"#
+    let .Some(changed) = change_setting(separate,false,"mode","\"dark\"") else { assert false; return }
+    let other = core.store.Settings.decode(changed)
+    assert other.appearance.mode == .Light && other.reading.look.mode == .Dark
+    assert change_setting("{}{}",false,"text_size","20") is .None
+    assert change_setting("{",false,"text_size","20") is .None
+    assert change_setting("{\"appearance\":[]}",true,"text_size","20") is .None
+}
+
+pub fn load_settings(db: native.Obj, dir: str) needs { native.Apple, std.sys.Fs } {
+    if dir.is_empty() { return }
+    let json = core.files.read("$dir/settings.json") ?? return
+    let s = core.store.Settings.decode(json)
+    let look = s.look(if value(db,"tab") == 2.0 { .Writing } else { .Reading })
+    save(db,"zoom",look.text_size.to_f64()-21.0)
+    // Swift treats both legacy light and dark as Auto, following the app scheme.
+    save(db,"paperTone",0.0)
+    if look.mode != .Dark && look.mode != .Light {
+        let colors = look.palette()
+        save(db,"paperTone",3.0)
+        save(db,"paperBackground",colors.background.to_f64())
+        save(db,"paperForeground",colors.foreground.to_f64())
+        save(db,"paperText",colors.text.to_f64())
     }
 }
-priv fn dictionary(v: native.Obj) -> bool needs { native.Apple } {
-    native.send(v, c"isKindOfClass:", native.Apple.cls(c"NSMutableDictionary")).bits() != 0
-}
-pub fn persist(db: native.Obj, paper: bool) -> bool needs { native.Apple } {
-    let look = node(db, "look")
-    if look == native.nil() { return false }
-    if paper { native.put(look, "mode", native.string(if value(db, "paperTone") == 2.0 { "dark" } else { "light" })) }
-    else { save(look, "text_size", 21.0 + value(db, "zoom")) }
-    let data = native.msg_three(native.Apple.cls(c"NSJSONSerialization"), native.Apple.sel(c"dataWithJSONObject:options:error:"), node(db, "json"), native.nil(), native.nil())
-    native.msg_two(data, native.Apple.sel(c"writeToFile:atomically:"), node(db, "file"), native.num(1)).bits() != 0
+pub fn persist(db: native.Obj, paper: bool) -> bool needs { native.Apple, std.sys.Fs } {
+    let dir = directory(db)
+    if dir.is_empty() { return false }
+    let path = "$dir/settings.json"
+    let before = if std.sys.Fs.exists(path) ?? return false { core.files.read(path) ?? return false } else { r#"{"provider":"Claude"}"# }
+    let key = if paper { "mode" } else { "text_size" }
+    let size = (21.0+value(db,"zoom")).to_u64()
+    let raw = if paper { if value(db,"paperTone") == 2.0 { "\"dark\"" } else { "\"light\"" } } else { "$size" }
+    let .Some(after) = change_setting(before,value(db,"tab") == 2.0,key,raw) else { return false }
+    core.files.atomic(core.files.Destination { dir,leaf: "settings.json",temp: "settings.tmp" },after) ?? return false
+    true
 }

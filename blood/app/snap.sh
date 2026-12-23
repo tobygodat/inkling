@@ -3,9 +3,26 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 temp=$(mktemp -d)
 echo "$temp"
+collect() {
+  if [[ -n ${id:-} && -z ${INKLING_PROOF_DEVICE:-} ]]; then xcrun simctl delete "$id" || true; fi
+  if [[ -n ${OUT:-} ]]; then
+    local dest="$OUT/${1:-mac}" file
+    mkdir -p "$dest"
+    for file in "$temp"/*.png "$temp"/*.xcresult "$temp"/{shots,reference}; do
+      if [[ -e $file ]]; then ditto "$file" "$dest/${file##*/}"; fi
+    done
+  fi
+}
+trap 'collect "${platform:-mac}"' EXIT
+platform=${1:-mac}
+blood pkg fetch
 export INKLING_DATA_DIR="$temp" INKLING_FAKE_AI=1 INKLING_SNAPSHOTS=YES INKLING_BUNDLE_ID=com.tobygodat.inkling.bloodproof
+if ! command -v timeout >/dev/null; then
+  timeout() { perl -e 'alarm shift; exec @ARGV or die $!' "$@"; }
+fi
 case ${1:-mac} in
 mac)
+  export INKLING_DEMO=bundled INKLING_FIXTURES="${INKLING_FIXTURES:-$PWD/../target/fixtures}"
   ./build.sh mac
   binary=out/mac/Inkling.app/Contents/MacOS/Inkling
   timeout 60 "$binary"
@@ -20,7 +37,7 @@ iphone)
   cp compare/app/{project.yml,FoundationJourney.swift} "$temp/"
   shift
   [[ $# -gt 0 ]] || set -- FoundationJourney
-  if [[ "$*" == FoundationJourney ]]; then
+  if [[ "$*" != *PhoneSnapshots* ]]; then
     # The foundation journey has no Swift core dependency.
     sed -i '' -e '/^packages:/,/^targets:/{ /^targets:/!d; }' -e '/- package: InklingCore/d' -e 's/Phone, FoundationJourney/FoundationJourney/' "$temp/project.yml"
   else
@@ -35,29 +52,39 @@ iphone)
     cp -R "$core/InklingFFI.xcframework" "$temp/InklingCore/"
     cp "$core/Sources/InklingCore/InklingFFI.swift" "$temp/InklingCore/Sources/InklingCore/"
   fi
-  (cd "$temp" && xcodegen generate && xcodebuild build-for-testing -project Proof.xcodeproj -scheme Proof -destination 'generic/platform=iOS Simulator' -derivedDataPath build ARCHS=arm64 -quiet)
+  (cd "$temp" && xcodegen generate && timeout 600 xcodebuild build-for-testing -project Proof.xcodeproj -scheme Proof -destination 'generic/platform=iOS Simulator' -derivedDataPath build ARCHS=arm64 -quiet)
   products=$temp/build/Build/Products
   ditto out/sim/Inkling.app "$products/Debug-iphonesimulator/Inkling.app"
-  id=$(xcrun simctl create "Inkling-proof-${temp##*/}" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "${INKLING_RUNTIME:-com.apple.CoreSimulator.SimRuntime.iOS-27-2}")
-  trap 'xcrun simctl delete "$id"' EXIT
-  xcrun simctl boot "$id"
-  timeout 120 xcrun simctl bootstatus "$id"
+  if [[ -z ${INKLING_RUNTIME:-} ]]; then
+    INKLING_RUNTIME=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; print(max((r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and ".iOS-" in r["identifier"]),key=lambda r:tuple(map(int,r["version"].split("."))))["identifier"])')
+  fi
+  id=${INKLING_PROOF_DEVICE:-}
+  if [[ -z $id ]]; then
+    id=$(xcrun simctl create "Inkling-proof-${temp##*/}" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$INKLING_RUNTIME")
+    xcrun simctl boot "$id"
+  fi
+  timeout 480 xcrun simctl bootstatus "$id"
+  xcrun simctl status_bar "$id" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
+  for domain in com.apple.Preferences com.apple.keyboard.preferences; do
+    xcrun simctl spawn "$id" defaults write "$domain" DidShowContinuousPathIntroduction -bool true
+  done
   only=()
   for test in "$@"; do only+=("-only-testing:Journeys/$test"); done
   export TEST_RUNNER_INKLING_SNAP_DATA="$temp" TEST_RUNNER_INKLING_DEMO="$PWD/../apple/Demo" TEST_RUNNER_INKLING_FAKE_AI=1
   export TEST_RUNNER_INKLING_FIXTURES="${INKLING_FIXTURES:-$PWD/../target/fixtures}"
+  status=0
   if [[ -n ${INKLING_SWIFT_APP:-} ]]; then
     app="$products/Debug-iphonesimulator/Inkling.app"
     mv "$app" "$temp/blood.app"
     ditto "$INKLING_SWIFT_APP" "$app"
-    TEST_RUNNER_INKLING_SNAP_DATA="$temp/swift" timeout 180 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/swift.xcresult" -only-testing:Journeys/PhoneSnapshots/testSlideAlongAndNarrowTheInbox || echo 'Swift reference journey failed' >&2
-    xcrun xcresulttool export attachments --path "$temp/swift.xcresult" --output-path "$temp/reference"
+    TEST_RUNNER_INKLING_SNAP_DATA="$temp/swift" timeout 360 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/swift.xcresult" -only-testing:Journeys/ShellPictures || status=$?
+    xcrun xcresulttool export attachments --path "$temp/swift.xcresult" --output-path "$temp/reference" || status=$?
+    xcrun simctl uninstall "$id" "$INKLING_BUNDLE_ID" || true
     mv "$app" "$temp/swift.app"
     mv "$temp/blood.app" "$app"
   fi
-  status=0
-  timeout 480 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/result.xcresult" "${only[@]}" || status=$?
-  xcrun xcresulttool export attachments --path "$temp/result.xcresult" --output-path "$temp/shots"
+  timeout 720 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/result.xcresult" "${only[@]}" || status=$?
+  xcrun xcresulttool export attachments --path "$temp/result.xcresult" --output-path "$temp/shots" || status=$?
   exit "$status"
   ;;
 *) exit 2 ;;

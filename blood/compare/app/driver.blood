@@ -3,3 +3,55 @@ namespace travelproof
 pub fn drag(start: f64, dx: f64, width: f64) -> f64 { app.drag(start, dx, width) }
 @export("ink_release")
 pub fn release(at: f64, speed: f64, width: f64, ended: u8) -> f64 { app.finish(at, speed, width, ended != 0) }
+@export("ink_center")
+pub fn center(width: f64, slots: u64, index: u64) -> f64 {
+    let (x,w) = app.dock_cell(width,slots,index)
+    x+w/2.0
+}
+@export("ink_fold")
+pub fn fold(mut distance: f64, delta: f64, hidden: u8) -> u8 {
+    if app.scroll_intent(mut distance,delta,hidden != 0) { 1 } else { 0 }
+}
+
+/// Portable fixture driver only. Apple app uses native.CommonHash.
+@export("ink_seed")
+pub fn seed() -> u8 {
+    provide { std.sys.Host, host.PureHash } {
+        let dir = std.sys.Env.var("INKLING_DATA_DIR") ?? return 1
+        let resources = std.sys.Env.var("INKLING_DEMO") ?? return 2
+        if dir.is_empty() || resources.is_empty() { return 3 }
+        app.samples(dir) ?? return 4
+        app.seed_articles("$dir/library",resources) ?? return 5
+        0
+    }
+}
+
+priv layer Artwork(resources: str): books.import.ImageFetcher needs { std.sys.Fs } {
+    fn fetch(url: str) -> Option<Vec<u8>> {
+        let name = if url.ends_with("/logo.png") { "wikisource-icon.png" } else if url.ends_with("/photo.jpg") { "haywain.jpg" } else { return .None }
+        .Some(std.sys.Fs.read("$resources/$name") ?? return .None)
+    }
+}
+@export("ink_artwork")
+pub fn artwork() -> u8 {
+    provide { std.sys.Host, host.PureHash } {
+        let base = std.sys.Env.var("INKLING_DATA_DIR") ?? return 1
+        let resources = std.sys.Env.var("INKLING_DEMO") ?? return 2
+        if base.is_empty() || resources.is_empty() { return 3 }
+        let dir = "$base/icons"
+        let html = std.sys.Fs.read_text("$resources/guide.html") ?? return 4
+        let lib = books.library.Library.open(dir) ?? return 5
+        provide { books.import.NoImages, importing.Article } {
+            let prepared = books.library.prepare_article(dir,"http://127.0.0.1:8123/guide",html) ?? return 6
+            let e = lib.add(prepared) ?? return 7
+            if e.icon is .Some(_) || e.title != "Reading the shore" { return 8 }
+            lib.set_position(e.id,books.book.Position { fraction: 0.42f32 }) ?? return 9
+        }
+        let before = lib.entries()[0].clone()
+        provide { Artwork(resources), importing.Article } { app.refresh_icons(dir) }
+        let after = books.library.Library.open(dir) ?? return 10
+        let .Some(e) = after.entry(before.id) else { return 11 }
+        if e.title != before.title || e.position != before.position || e.added != before.added || e.icon is .None { return 12 }
+        0
+    }
+}

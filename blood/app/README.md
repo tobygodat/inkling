@@ -1,55 +1,103 @@
 # Inkling shell
 
-Run commands from `blood/` with Blood 0.0.19 on PATH. `./build.sh mac` and
-`./build.sh sim` build unsigned bundles. The app uses demo data. Set
-`INKLING_DATA_DIR` to a **temporary** directory to exercise `settings.json`.
-The app currently reads text size and light/dark paper from that file.
-The app-wide appearance uses the Swift key `appearance`.
+Run from `blood/` with Blood 0.0.19 on PATH. `blood pkg fetch` prepares a
+new checkout. `./build.sh mac`, `./build.sh sim` and `./build.sh device`
+produce unsigned bundles under `out/`. Normal launches use `core.store.mac()`, the same
+Application Support location as Swift. Headless launches require an
+explicit temporary `INKLING_DATA_DIR` and never fall back to that folder.
+Run tests with `INKLING_SNAPSHOTS=YES` and `INKLING_FAKE_AI=1`.
 
 ## Add a screen
 
-Add an `app/*.blood` file and one call such as `example(root, mount, l, p)`
-in `registry.blood` after the dock. Use a unique prefix for your view keys.
-Mount once. On updates, change the retained views and hide inactive ones.
+Put one screen's state accessors, retained view and action handler together
+in a file under `app/`. For example, `list.blood` owns the visible index,
+the row pool and `open_row`. Register the screen in `registry.refresh` at its
+desired stacking position and route its tags in `main.dispatch`. Use a
+screen-specific prefix for dictionary keys. Keep the control and its value
+under separate keys. The dictionary is local to one window.
 
 ```blood
 namespace app
 
-pub fn example(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs { Library, native.Apple } {
+pub fn example(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs { native.Apple } {
     let db = store(root)
-    if mount { let _ = label(db, root, "example.title", "") }
-    let v = node(db, "example.title")
-    text(v, native.string(Library.name(0, 0)))
-    style(v, "SourceSerif4-Semibold", l.size, p.ink)
-    place(v, 20.0, l.top, l.width - 40.0, l.size * 1.6)
+    if mount { let _ = button(root,root,"example.toggle","Details",200) }
+    let v = node(db,"example.toggle")
+    tint(v,p,value(db,"example.expanded") == 1.0)
+    place(v,20.0,l.top,120.0,44.0)
+}
+pub fn example_action(db: native.Obj) needs { native.Apple } {
+    save(db,"example.expanded",1.0-value(db,"example.expanded"))
 }
 ```
 
-`place` uses top-left points on both platforms. Use `baseline` with a shared
-y for label/value pairs. Sizes in `Layout` already include Dynamic Type.
-Use `l.foot` as the last usable y above the keyboard and dock.
+Reserve tags 100–999 for new actions. Tags 1000 and above open catalog
+rows. `place` uses a top-left origin on both platforms. Use `baseline` for
+label/value pairs. `Layout` includes Dynamic Type, safe areas, keyboard and
+dock. Mount once, update on state changes and hide inactive views. A
+scrolling list owns its document's coordinates. Its cells are reused by
+visible index modulo pool capacity, with three extra slots. Invalidate
+`dirty` when membership changes. Reset every displayed field when rebinding.
+The catalog index, rather than the cell number, identifies a row within
+one reload. Use its stable `id` across reloads.
 
-`button` routes its tag through `dispatch` on the main thread. Tags 10–12
-open rows and 20 goes back. For worker completion, create an immutable
-NSArray of the root and an NSNumber tag and call `post`. Never inspect the
-view or its store on a worker. Swap implementations in the `Services`
-bundle in `services.blood`. The demo has three rows per section.
+| File | Owner |
+| --- | --- |
+| main.blood | AppKit entry point, common root, native callbacks and dispatch |
+| ios/phone.blood | UIKit scenes and the system navigation controller |
+| registry.blood, sidebar.blood | Screen order, phone dock and Mac sidebar |
+| state.blood, layout.blood | Page transition, scroll intent and geometry |
+| header.blood, narrowing.blood | Root navigation item, search, filters and removable chips |
+| shortcuts.blood, profile.blood | Pinned destinations, tab state and native pushes |
+| list.blood, catalog.blood | Visible rows, filtering and on-disk metadata |
+| detail.blood | Single-chapter or document preview for later reader and writer work |
+| overlays.blood, jobs.blood | Save Link and Ask controls, request submission and completion |
+| settings.blood, demo.blood | Lossless settings edits and opt-in demo imports |
 
-Use `go(root, 1.0)` to open and `go(root, 0.0)` to return. `travel` updates
-only transition properties. Keep writing stationary and respect Reduce Motion.
+Use `go(root,1.0)` to open a page and `go(root,0.0)` to return. `travel`
+uses the same position for the title, bodies and line. Keep defaults reads,
+font construction, file I/O and list indexing out of display ticks.
+Profile and Sources use UIKit's interactive pop on a separate stack above
+the shell. Keep those pushes out of the custom page pan.
+
+## Services
+
+`services.blood` owns the `Services` bundle. Library projects
+`books.library` and `core.documents` into window-owned metadata arrays.
+`Documents.read/write` propagate file errors. Settings uses `core.store`
+and patches only the changed JSON fields on a fresh read. Sync still uses
+`Offline`. Ask adds a request-local `core.ai.Events` sink on the worker.
+Opening the composer does not send anything. Live submission uses the
+selected provider, native Keychain and URLSession. Headless submission
+uses a fake answer. Headless link fetches accept only loopback fixtures.
+
+Native UI handles stay on the main thread. `submit` copies immutable input,
+retains a job for the dispatch queue, and passes the root as an opaque
+return address. `complete` consumes the retain from `native.post` on the
+main queue. Never inspect the root or window store from a worker.
 
 ## Proof
 
-- `blood check && blood test && blood lint`
-- `app/snap.sh mac stress` renders Inbox, Settings and a compact resize,
-  then runs 1,000 cycles each with zombies and leaks.
-- `app/snap.sh iphone` runs the foundation XCUITest on a disposable iPhone
-  17 Pro. Override `INKLING_RUNTIME` for another installed iOS runtime.
-- `app/snap.sh iphone PhoneSnapshots/testSwipeAPageBackAndTurnItRound`
-  runs the unchanged branch journey. This requires generated InklingCore
-  bindings and its XCFramework under `INKLING_CORE` (default
-  `../apple/InklingCore`). Override `INKLING_REFERENCE` with an Apple source
-  directory to use another journey suite. Full screen journeys need later lanes.
-- `compare/app/compare.sh` compares drag and release against Swift.
-  `python3 compare/app/pixels.py reference.png result.png` counts RGB differences
-  with Pillow. Snapshot scripts print their temporary output folder first.
+- `blood check && blood test app --release && blood lint app` works on Linux.
+  The default Linux development linker can fail on Blood runtime TLS.
+- `compare/app/compare.sh` runs Swift/Blood travel, dock and folding
+  comparisons, checks the demo against Swift and exercises missing artwork
+  offline. The portable driver uses a test hash. The app uses CommonCrypto.
+- `app/snap.sh mac stress` renders Light, Dark, Settings and a compact resize,
+  then runs 1,000 cycles with zombies and leaks on macOS.
+- With `../books/fetch-fixtures.sh` complete, `app/snap.sh iphone` runs
+  FoundationJourney on a disposable simulator. It selects the latest
+  installed iOS runtime unless `INKLING_RUNTIME` is set. The unchanged
+  journeys also need the generated InklingCore framework and bindings.
+- `compare/app/runner.sh` batches the native Swift reference build, Mac
+  captures and Simulator comparisons on a disposable hosted Mac. The
+  runner supplies `OUT`. `app/snap.sh` copies PNGs, attachments and result
+  bundles there on exit, including after a test failure. Only demo data
+  belongs in these public results.
+
+After collecting a paired run, use
+`uv run --no-project --with pillow python compare/app/pixels.py --run out/mac-run/RUN_ID --pairs out/pairs`.
+Swift is on the left. The script reads Xcode's attachment manifests and
+compares every RGB pixel in sRGB without scaling or cropping. It fails for
+missing captures or differing sizes. For partial runs pass individual
+Swift and Blood PNG paths in pairs instead of `--run`.

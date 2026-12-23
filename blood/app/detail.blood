@@ -6,13 +6,26 @@ pub fn detail_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
         let page = box(db, root, "detail")
         let _ = button(root, page, "BackButton", "‹", 20)
         let _ = button(root, page, "appearance", "Aa", 21)
-        if native.phone() { let _ = button(root, page, "place", "0%", 25) }
+        if native.phone() {
+            let v = button(root,page,"place","0%",25)
+            let _ = native.get(v,c"removeFromSuperview")
+        }
         let editor = native.view(.Editor, native.frame(0.0, 0.0, 100.0, 100.0))
         native.set(editor, c"setEditable:", native.nil())
         native.identify(editor, "reader", "Reader")
         native.put(db, "reader", editor)
         if native.phone() { native.add(page, editor); native.set(editor, c"setDelegate:", root) }
         else {
+            // Reserve the reader's native toolbar slots for playback and highlights.
+            for i in 0u64..2 {
+                let key = ["listen","highlights"][i].clone()
+                let v = button(root,page,key,"",0)
+                native.identify(v,key,if i == 0 { "Listen" } else { "Highlights" })
+                native.set(v,c"setEnabled:",native.nil())
+                let _ = image(db,v,"readerIcon$i",if i == 0 { "headphones" } else { "highlighter" },true)
+            }
+            let _ = box(db,page,"readerRule")
+            let _ = label(db,page,"byline","")
             let scroll = native.view(.Scroll, native.frame(0.0, 0.0, 100.0, 100.0))
             native.add(page, scroll)
             native.put(db, "paper", scroll)
@@ -28,7 +41,7 @@ pub fn detail_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     let row = value(db, "selection").to_u64()
     let left = if l.compact { 0.0 } else { l.side + l.list }
     let w = l.width - left
-    let inset = std.f64.max(16.0, (w - 610.0) / 2.0)
+    let inset = std.f64.max(16.0,(w-(if native.phone() { 610.0 } else { 590.0 }))/2.0)
     let h = l.foot - l.top
     place(page, left, l.top, w, h)
     native.fill(page, p.ground, 0.0)
@@ -39,14 +52,45 @@ pub fn detail_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     place(appearance, w - 60.0, 0.0, 52.0, 48.0)
     tint(appearance, p, false)
     if native.phone() {
+        hidden(back,true)
+        hidden(appearance,true)
         let position = node(db, "place")
-        place(position, 62.0, 0.0, w - 126.0, 48.0)
+        place(position, 0.0, 0.0, w - 150.0, 44.0)
         tint(position, p, false)
         native.set(native.get(position, c"titleLabel"), c"setFont:", measured_font("Inter-Medium", 15.0))
     }
+    if !native.phone() {
+        hidden(back,!l.compact)
+        let x = if l.compact { 60.0 } else { 10.0 }
+        for i in 0u64..2 {
+            let v = node(db,["listen","highlights"][i])
+            native.fill(v,p.ground,18.0)
+            place(v,x+75.0*i.to_f64(),8.0,36.0,36.0)
+            let icon = node(db,"readerIcon$i")
+            native.set(icon,c"setContentTintColor:",native.color(p.muted))
+            place(icon,8.0,8.0,20.0,20.0)
+        }
+        place(appearance,x+36.0,8.0,38.0,38.0)
+        native.fill(appearance,p.segment,19.0)
+        let rule = node(db,"readerRule")
+        place(rule,0.0,52.0,w,1.0)
+        native.fill(rule,p.hairline,0.0)
+        let item = entry(db,tab,row)
+        let parts: Vec<str> = []
+        for key in ["author","source"] {
+            let part = native.text(node(item,key))
+            if !part.is_empty() && !parts.contains(part) { parts.push(part) }
+        }
+        let time = length(value(item,"minutes").to_u64())
+        if !time.is_empty() { parts.push(time) }
+        let byline = node(db,"byline")
+        text(byline,native.string(std.text.join(parts,"  ·  ")))
+        style(byline,"Inter-Regular",14.0,p.muted)
+        place(byline,inset,154.0,w-2.0*inset,26.0)
+    }
     let editor = node(db, "reader")
-    let size = l.size + value(db, "zoom") + 3.0
-    let start = 64.0 + l.size * 2.7
+    let size = l.size + value(db,"zoom") + 4.0
+    let start = if native.phone() { 64.0+l.size*2.7 } else { 214.0 }
     if native.phone() {
         let carried = node(db, "carried")
         native.set(carried, c"setNumberOfLines:", native.num(2))
@@ -54,16 +98,78 @@ pub fn detail_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
         if l.size > 25.0 { start = 64.0 + l.size * 3.3 }
     }
     let content = Library.content(db, tab, row)
-    if node(db, "shown") != content {
-        native.set(editor, if native.phone() { c"setText:" } else { c"setString:" }, content)
+    let changed = node(db,"shown") != content
+    if changed {
+        let shown = if tab == 0 && content != native.nil() {
+            native.string(preview_text(native.text(content),Library.name(db,tab,row),if native.phone() { .IOS } else { .MacOS }))
+        } else { content }
+        native.set(editor, if native.phone() { c"setText:" } else { c"setString:" }, shown)
         native.put(db, "shown", content)
     }
     native.set(editor, c"setBackgroundColor:", native.color(p.ground))
     style(editor, "SourceSerif4-Regular", size, p.ink)
+    if !native.phone() {
+        let para = native.make(c"NSMutableParagraphStyle")
+        let _ = native.Apple.scalar(para,native.Apple.sel(c"setMinimumLineHeight:"),size*1.66)
+        native.set(editor,c"setDefaultParagraphStyle:",para)
+    }
     let holder = if native.phone() { editor } else { node(db, "paper") }
     place(holder, inset, start, w - inset * 2.0, h - start - 12.0)
+    if native.phone() && (changed || value(db,"readerHeight") != bounds(editor).h) {
+        save(db,"readerHeight",bounds(editor).h)
+        save(db,"lastPercent",0.0)
+        let _ = native.get(editor,c"layoutIfNeeded")
+        let fraction = value(entry(db,tab,row),"fraction")
+        let range = std.f64.max(0.0,native.Apple.dimensions(editor,native.Apple.sel(c"contentSize")).h-bounds(editor).h)
+        native.Apple.size(editor,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: fraction*range })
+        save(db,"read",fraction)
+        save(db,"scrollY",fraction*range)
+    }
     let carried = node(db, "carried")
-    text(carried, native.string(Library.name(tab, row)))
-    style(carried, "SourceSerif4-Semibold", l.size * 1.65, p.ink)
-    place(carried, left + inset, l.top + 48.0, w - inset * 2.0, l.size * 2.6)
+    text(carried, native.string(Library.name(db, tab, row)))
+    if l.compact {
+        if value(db,"flightSize") != l.size {
+            for i in 0u64..33 {
+                let size = l.size * (1.0+i.to_f64()/32.0*(if l.size > 25.0 { 0.2 } else { 0.65 }))
+                native.put(db,"flightFont$i",measured_font("SourceSerif4-Semibold",size))
+            }
+            save(db,"flightSize",l.size)
+        }
+        save(db,"fontStep",0.0)
+        native.set(carried,c"setTextColor:",native.color(p.ink))
+    } else { style(carried,"SourceSerif4-Semibold",34.0,p.ink) }
+    place(carried, left + inset, l.top + 84.0, w - inset * 2.0, 54.0)
+}
+
+pub fn page_action(root: native.Obj, tag: u64) needs { Settings, native.Apple } {
+    let db = store(root)
+    if tag == 21 {
+        save(db, "paperTone", if value(db, "paperDark") == 1.0 { 1.0 } else { 2.0 })
+        if !Settings.save_look(db,true) { issue(db,"Couldn’t save appearance.") }
+    }
+    if tag == 22 || tag == 23 { save(db, "zoom", std.f64.max(-6.0, std.f64.min(11.0, value(db, "zoom") + (if tag == 22 { 1.0 } else { -1.0 })))) }
+    if (tag == 22 || tag == 23) && !Settings.save_look(db,false) { issue(db,"Couldn’t save text size.") }
+    if tag == 25 {
+        native.Apple.size(node(db, "reader"), native.Apple.sel(c"setContentOffset:"), native.Size { w: 0.0, h: 0.0 })
+    }
+}
+
+/// Keep Markdown in the service contract. The shell displays only the
+/// chapter's prose until the reader installs its attributed text and images.
+pub fn preview_text(raw: str, title: str, platform: markup.ReaderPlatform) -> str {
+    let markdown = raw.clone()
+    let heading = "# $title\n"
+    if !title.is_empty() && markdown.starts_with(heading) {
+        markdown = markdown[heading.len()..markdown.len()].clone()
+    }
+    let chapter = markup.ChapterInput { title: .None,label: title.clone(),text: markdown }
+    let book = markup.BookInput { id: "",title: title.clone(),author: .None,kind: .Article,excerpt: .None,chapters: [chapter] }
+    let doc = markup.render_book(book,.None,platform,{ _ => false })
+    if doc.prose.is_empty() { return raw.clone() }
+    let r = doc.prose[0]
+    doc.text[r.start..r.end].clone()
+}
+test "plain preview keeps prose without repeating the carried title" {
+    let preview = preview_text("# Walking\n\nA **quiet** page.\n\nAnother paragraph.","Walking",.MacOS)
+    assert !preview.contains("Walking") && preview.contains("A quiet page.") && preview.contains("Another paragraph.")
 }

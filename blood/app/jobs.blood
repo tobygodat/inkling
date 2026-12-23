@@ -1,0 +1,131 @@
+namespace app
+
+/// Queue an immutable input snapshot. Only the completion callback may dereference root.
+pub fn submit(root: native.Obj, kind: str, input: str) needs { native.Apple, Events, Library } {
+    let db = store(root)
+    if directory(db).is_empty() || value(db,"working") != 0.0 { return }
+    let job = native.make(c"NSMutableDictionary")
+    native.put(job,"root",root)
+    native.put(job,"directory",node(db,"directory"))
+    native.put(job,"input",native.string(input))
+    native.put(job,"kind",native.string(kind))
+    if kind == "ask" && value(db,"page") > 0.0 {
+        let tab = value(db,"tab").to_u64()
+        let row = value(db,"selection").to_u64()
+        native.put(job,"body",Library.content(db,tab,row))
+        native.put(job,"title",native.string(Library.name(db,tab,row)))
+    }
+    save(db,"working",1.0)
+    native.Apple.post(native.Apple.background(0,0),native.get(job,c"copy"),Events.worker())
+}
+pub layer Answer(output: native.Obj): core.ai.Events needs { native.Apple } {
+    fn cancelled() -> bool { false }
+    fn emit(event: core.ai.AiEvent) {
+        match event {
+            .Delta(s) => native.set(output,c"appendString:",native.string(s)),
+            .Failed(s) => native.set(output,c"setString:",native.string(s)),
+            .Done => (),
+        }
+    }
+}
+@c_fn("ink_worker")
+pub fn worker(move job: native.Obj) {
+    provide { Services, native.Apple, Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        let dir = directory(job)
+        let kind = native.text(node(job,"kind"))
+        let input = native.text(node(job,"input"))
+        let output = native.make(c"NSMutableString")
+        if kind == "ask" {
+            provide { Answer(output), Questions } {
+                Asking.answer(dir,native.text(node(job,"title")),native.text(node(job,"body")),input)
+            }
+        } else {
+            provide { sources.NeverCancelled, LinkImages, importing.Article } {
+                if kind == "refresh" { refresh_icons("$dir/library") }
+                else if !save_link("$dir/library",input) {
+                    native.set(output,c"setString:",native.string("Couldn’t save this link. Check the address and try again."))
+                }
+            }
+        }
+        let result = native.Apple.auto(native.get(job,c"mutableCopy"))
+        native.put(result,"output",native.Apple.auto(native.get(output,c"copy")))
+        native.post(native.Apple.auto(native.get(result,c"copy")),Events.complete())
+    }
+}
+@c_fn("ink_job_complete")
+pub fn complete(move job: native.Obj) {
+    provide { Services, native.Apple } {
+        defer native.Apple.release(job)
+        let root = node(job,"root")
+        let db = store(root)
+        save(db,"working",0.0)
+        let output = node(job,"output")
+        if native.text(node(job,"kind")) == "ask" { text(node(db,"answer"),output) }
+        else {
+            text(node(db,"problem"),output)
+            if native.get(output,c"length").bits() == 0 {
+                save(db,"adding",0.0)
+                let _ = native.get(node(db,"link"),c"resignFirstResponder")
+                reload(db)
+            }
+        }
+        refresh(root,false)
+    }
+}
+
+/// SharedPageServer uses a random loopback port. Never follow redirects in fixture mode.
+pub fn fixture_url(url: str) -> bool {
+    if !url.starts_with("http://127.0.0.1:") { return false }
+    let end = url.find_from("/",17) ?? return false
+    let port = std.num.parse_u64(url[17..end]) ?? return false
+    port > 0 && port <= 65535
+}
+test "shared page fixtures cannot change hosts" {
+    assert fixture_url("http://127.0.0.1:8123/guide")
+    assert !fixture_url("http://127.0.0.1:8123@example.com/guide")
+    assert !fixture_url("https://example.com/guide")
+}
+pub fn download(url: str, limit: u64) -> Option<Vec<u8>> needs { host.Http, native.Apple, std.sys.Clock, sources.Cancellation } {
+    let req = host.Request { url: url.clone(), max_bytes: limit, timeout_ms: 15000, total_ms: 30000 }
+    if native.snapshots() {
+        if !fixture_url(url) { return .None }
+        let response = host.Http.send(req) ?? return .None
+        if response.status != 200 { return .None }
+        return .Some(response.body)
+    }
+    req.redirects = true
+    .Some(sources.source_network_send(req) ?? return .None)
+}
+pub layer LinkImages: books.import.ImageFetcher needs { host.Http, native.Apple, std.sys.Clock, sources.Cancellation } {
+    fn fetch(url: str) -> Option<Vec<u8>> { download(url,26214400) }
+}
+pub fn save_link(dir: str, input: str) -> bool needs { host.Http, native.Apple, std.sys.Clock, sources.Cancellation, std.sys.Fs, host.Hash, books.import.ArticleParser, books.import.ImageFetcher } {
+    let .Some(link) = sources.SharedArticle.parse(input) else { return false }
+    let .Some(bytes) = download(link.url,16777216) else { return false }
+    let html = std.text.from_utf8(bytes) ?? return false
+    let book = books.library.prepare_article(dir,link.url,html) ?? return false
+    let lib = open_library(dir) ?? return false
+    let _ = lib.add(book) ?? return false
+    true
+}
+pub fn refresh_icons(dir: str) needs { std.sys.Fs, std.sys.Clock, host.Hash, books.import.ArticleParser, books.import.ImageFetcher } {
+    let lib = open_library(dir) ?? return
+    let ids: Vec<books.book.BookId> = []
+    for e in lib.entries() {
+        if e.format == .Article && e.icon is .None { ids.push(e.id.clone()) }
+        if ids.len() == 32 { break }
+    }
+    for id in ids {
+        let book = lib.load(id) ?? continue
+        let .Some(source) = book.source else { continue }
+        let html = core.files.read(books.library.original_path(dir,id,.Article)) ?? continue
+        let prepared = books.library.prepare_article(dir,source.url,html) ?? continue
+        if prepared.id == id && prepared.icon is .Some(_) {
+            let current = open_library(dir) ?? continue
+            if current.entry(id) is .Some(_) { let _ = current.add(prepared) ?? continue }
+        }
+    }
+}
