@@ -41,6 +41,8 @@ key InklingDataFolder string "$folder"
 key InklingSnapshots bool "${INKLING_SNAPSHOTS:-NO}"
 if [[ $1 = mac ]]; then
   key LSMinimumSystemVersion string 26.0
+  cp ../icon/Inkling.icns "$res/"
+  key CFBundleIconFile string Inkling
   blood build app -o "$bin/Inkling"
 else
   key MinimumOSVersion string 26.0
