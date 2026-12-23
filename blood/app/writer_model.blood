@@ -153,3 +153,22 @@ pub fn select_draft(db: native.Obj, id: str) needs { native.Apple } {
         if native.text(node(entry(db,2,i),"id")) == id { save(db,"selection",i.to_f64()); return }
     }
 }
+
+/// Apply a replacement at TextKit's UTF-16 boundary, for differential replay.
+pub fn replay_edit(dir: str, start: u64, length: u64, replacement: str, action: u64) -> u8 needs { std.sys.Fs,std.sys.Clock } {
+    let docs = core.documents.Documents.new(dir)
+    let base = docs.read("draft") ?? return 1
+    let .Some(r) = native.convert_range(base,native.Range { location: start,length },true) else { return 2 }
+    let end = r.location+r.length
+    let proposed = "${base[0..r.location]}$replacement${base[end..base.len()]}"
+    let next = proposed.clone()
+    if action == 1 { return 0 }
+    if action >= 2 {
+        let .Some(review) = core.review.alternatives(base,r.location,end,[replacement.clone()]) else { return 3 }
+        if action == 2 { review.accept(0) } else { review.reject(0) }
+        let .Some(copy) = unpack_review(pack_review(review)) else { return 4 }
+        next = copy.result()
+    }
+    let _ = checkpoint(dir,"draft",base,next) ?? return 5
+    0
+}
