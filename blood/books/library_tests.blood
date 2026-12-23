@@ -596,3 +596,54 @@ test "failed index save rolls back in-memory entry and failed write_atomic leave
         assert ok
     }
 }
+
+test "failed import leaves no half-written images or stray original behind" {
+    provide { std.sys.Host, host.PureHash, FakePdfNoop } {
+        let tmp = std.r#test.TempDir.with_prefix("lib-import-atomic-")?
+        let root = tmp.path()
+        let ok = try {
+            let lib = books.library.Library.open(root)?
+            let png: [u8; 24] = [
+                0x89u8, 'P', 'N', 'G', 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+                0u8, 0u8, 0u8, 13u8, 'I', 'H', 'D', 'R',
+                0u8, 0u8, 0u8, 16u8, 0u8, 0u8, 0u8, 16u8,
+            ]
+            let a = zip.Archive.new()
+            a.put("META-INF/container.xml", std.bytes.of_str(r#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#).view_of(), zip.Method.Stored)?
+            a.put("c.opf", std.bytes.of_str(r#"<package><manifest><item id="a" href="a.xhtml"/><item id="p" href="p.png" media-type="image/png"/></manifest><spine><itemref idref="a"/></spine></package>"#).view_of(), zip.Method.Stored)?
+            a.put("a.xhtml", std.bytes.of_str(r#"<html><body><h1>Title</h1><p>Some prose.</p><img src="p.png" alt="Pic"/></body></html>"#).view_of(), zip.Method.Stored)?
+            a.put("p.png", png, zip.Method.Stored)?
+            let epub_bytes = a.to_bytes()
+            let src_path = std.path.join(root, "input.epub")
+            std.sys.Fs.write(src_path, epub_bytes)?
+            let id = books.import.book_id(epub_bytes.view_of())
+            // Block books/<id>.json with a directory so store_book fails after images and original are staged.
+            let blocker = books.library.book_path(root, id)
+            std.sys.Fs.make_dir_all(blocker)?
+            let failed = (try books.library.prepare(root, src_path)) is .Err(_)
+            let orig_exists = std.sys.Fs.exists(books.library.original_path(root, id, books.book.Format.Epub))?
+            let img_dir_exists = std.sys.Fs.exists(std.path.join(root, books.import.image_dir(id)))?
+            let tmp_leftovers: u64 = 0
+            if std.sys.Fs.exists(std.path.join(root, "images"))? {
+                for item in std.sys.Fs.list(std.path.join(root, "images"))? {
+                    tmp_leftovers += 1
+                }
+            }
+            assert failed
+            assert !orig_exists
+            assert !img_dir_exists
+            assert tmp_leftovers == 0
+            assert lib.entries().len == 0
+            true
+        } catch {
+            std.sys.IoError { .. } | zip.Error.Truncated | zip.Error.Malformed | zip.Error.InvalidName { .. }
+                | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.Unsupported { .. }
+                | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. }
+                | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. }
+                | zip.Error.InflatedTooLarge { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch
+                | zip.Error.Missing => false
+        }
+        tmp.close()?
+        assert ok
+    }
+}

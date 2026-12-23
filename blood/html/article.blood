@@ -97,8 +97,12 @@ fn transfer(mut d: Dom, from: u64, parent: u64, before: u64) fails { Limit } {
 }
 // React's scripts describe moves. Never evaluate code from a saved page.
 fn stream(mut d: Dom) needs { std.sys.Random } fails { std.sys.IoError, Limit } {
-    let scripts = ""
-    for i in select(d,"script") { scripts.push(text(d,i)) }
+    let scripts_b = std.text.Builder.new()
+    for i in select(d,"script") {
+        let t = text(d,i)
+        if t.contains("$$R") { scripts_b.push_str(t) }
+    }
+    let scripts = scripts_b.finish()
     if !scripts.contains("$$R") { return }
     let map = ids(d)?
     let pos: u64 = 0
@@ -162,10 +166,10 @@ fn clear_children(mut d: Dom, i: u64) {
     }
 }
 fn clean_note(mut d: Dom, i: u64, marker: u64, base: str, mut budget: u64) fails { Limit } {
-    let label = if marker == 0 { 0 } else { std.num.parse_u64(text(d,marker).trim()) ?? 0 }
+    let label = if marker == 0 { 0 } else { std.num.parse_u64(trimmed(text(d,marker))) ?? 0 }
     let prefix = d.nodes[i].first
-    while prefix != 0 && d.nodes[prefix].tag.starts_with("#") && text(d,prefix).trim().is_empty() { prefix = d.nodes[prefix].next }
-    if label > 0 && matches(d,prefix,"span,sup") && (std.num.parse_u64(text(d,prefix).trim()) ?? 0) == label { detach(mut d,prefix) }
+    while prefix != 0 && d.nodes[prefix].tag.starts_with("#") && trimmed(text(d,prefix)).is_empty() { prefix = d.nodes[prefix].next }
+    if label > 0 && matches(d,prefix,"span,sup") && (std.num.parse_u64(trimmed(text(d,prefix))) ?? 0) == label { detach(mut d,prefix) }
     for child in descendants(d,i) {
         if matches(d,child,"[data-footnote-back-link],[role=doc-backlink],.footnote-backref,script,style,form,iframe") { detach(mut d,child); continue }
         if !has(d.nodes[child],"href") { continue }
@@ -188,7 +192,7 @@ fn mark(mut d: Dom, link: u64, number: u64) fails { Limit } {
     set(mut d.nodes[link],"href","#inkling-note-${number}")?
     let classes = attr(d.nodes[link],"class")
     if !one("footnote-ref",classes) { set(mut d.nodes[link],"class","${classes} footnote-ref".trim())? }
-    if text(d,link).trim().is_empty() {
+    if trimmed(text(d,link)).is_empty() {
         clear_children(mut d,link)
         let _ = add(mut d,link,Node { tag: "#text", data: "${number}" },0)?
     }
@@ -214,7 +218,7 @@ fn collect_notes(mut d: Dom, base: str, mut budget: u64) -> Vec<u64> needs { std
         mark(mut d,link,named.get(target) ?? 0)?
     }
     for i in select(d,margins) {
-        if text(d,i).trim().is_empty() || ancestor(d,i,"nav,header,footer,a,.comments",256) { continue }
+        if !ancestor(d,i,"body",256) || trimmed(text(d,i)).is_empty() || ancestor(d,i,"nav,header,footer,a,.comments",256) { continue }
         let p = d.nodes[i].parent
         let link = add(mut d,p,Node { tag: "a" },i)?
         clean_note(mut d,i,0,base,mut budget)?

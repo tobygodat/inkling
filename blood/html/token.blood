@@ -14,11 +14,16 @@ fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
 fn byte(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
 fn decode(s: str, attribute: bool) -> str { references(s,attribute,false) }
 priv fn references(s: str, attribute: bool, strict: bool) -> str {
-    let out = ""
+    if !s.contains("&") {
+        let b = std.text.Builder.new()
+        b.push_str(s)
+        return b.finish()
+    }
+    let out = std.text.Builder.new()
     let i: u64 = 0
     while i < s.len() {
         let at = s.find_from("&", i) ?? s.len()
-        out.push(s[i..at])
+        out.push_str_range(s, i, at - i)
         if at == s.len() { break }
         i = at+1
         let j = i
@@ -36,13 +41,13 @@ priv fn references(s: str, attribute: bool, strict: bool) -> str {
                 j += 1
             }
             if strict && (byte(s,j) != 59 || (v < 32 && !space(v.to_u8())) || v > 1114111 || (v >= 55296 && v <= 57343)) {
-                out.push("&")
+                out.push_byte('&')
                 continue
             }
             if j != first {
                 if v == 0 || v > 1114111 || (v >= 55296 && v <= 57343) { v = 65533 }
-                if !strict && v >= 128 && v < 160 { out.push(std.text.from_scalar(std.text.windows_1252_char(v.to_u8()))) }
-                else { out.push(std.text.from_scalar(v.to_u32())) }
+                if !strict && v >= 128 && v < 160 { let _ = out.push_scalar(std.text.windows_1252_char(v.to_u8())) }
+                else { let _ = out.push_scalar(v.to_u32()) }
                 i = j
                 if byte(s, i) == ';' { i += 1 }
                 continue
@@ -56,7 +61,7 @@ priv fn references(s: str, attribute: bool, strict: bool) -> str {
                 if !v.is_empty() {
                     let c = byte(s, j)
                     if attribute && byte(s, j-1) != ';' && (letter(c) || digit(c) || c == '=') { break }
-                    out.push(v)
+                    out.push_str(v)
                     i = j
                     break
                 }
@@ -64,15 +69,18 @@ priv fn references(s: str, attribute: bool, strict: bool) -> str {
             }
             if i > at+1 { continue }
         }
-        out.push("&")
+        out.push_byte('&')
     }
-    out
+    out.finish()
 }
 fn skip(s: str, mut i: u64) {
     while i < s.len() && space(s.byte(i)) { i += 1 }
 }
 fn delim(c: u8) -> bool { space(c) || c == '/' || c == '>' }
 pub fn token(s: str, mut i: u64, raw: str, foreign: bool) -> Node fails { Limit } {
+    token_ex(s, mut i, raw, foreign, false)?
+}
+priv fn token_ex(s: str, mut i: u64, raw: str, foreign: bool, drop_unused_raw: bool) -> Node fails { Limit } {
     let start = i
     if i >= s.len() { return Node { tag: "#eof" } }
     if !raw.is_empty() {
@@ -96,6 +104,11 @@ pub fn token(s: str, mut i: u64, raw: str, foreign: bool) -> Node fails { Limit 
             i += 1
         }
         if i > start {
+            if drop_unused_raw {
+                if raw == "style" || (raw == "script" && !s[start..i].contains("$$R")) {
+                    return Node { tag: "#text", data: "" }
+                }
+            }
             let t = s[start..i].clone().replace("\0", "�")
             return Node { tag: "#text", data: if rc || one(raw,"title textarea") { decode(t,false) } else { move t } }
         }

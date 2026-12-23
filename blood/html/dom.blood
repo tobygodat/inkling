@@ -45,7 +45,7 @@ pub fn detach(mut d: Dom, i: u64) {
     d.nodes[i].parent = 0
 }
 pub fn insert(mut d: Dom, p: u64, i: u64, before: u64) fails { Limit } {
-    if i == 0 || before == i || (before != 0 && d.nodes[before].parent != p) { fail Limit { at: i } }
+    if i == 0 || before == i || (before != 0 && (d.nodes[before].parent != p || (p == 0 && d.nodes[before].prev == 0 && d.nodes[0].first != before))) { fail Limit { at: i } }
     let a = p
     let depth: u64 = 0
     while a != 0 {
@@ -83,12 +83,17 @@ pub fn descendants(d: Dom, root: u64) -> Vec<u64> {
     out
 }
 pub fn text(d: Dom, root: u64) -> str {
-    let out = ""
     if d.nodes[root].tag == "#text" { return d.nodes[root].data.clone() }
-    for i in descendants(d, root) {
-        if d.nodes[i].tag == "#text" { out.push(d.nodes[i].data) }
+    let out = std.text.Builder.new()
+    let i = d.nodes[root].first
+    while i != 0 {
+        if d.nodes[i].tag == "#text" { out.push_str(d.nodes[i].data) }
+        if d.nodes[i].first != 0 { i = d.nodes[i].first; continue }
+        while i != root && d.nodes[i].next == 0 { i = d.nodes[i].parent }
+        if i == root { break }
+        i = d.nodes[i].next
     }
-    out
+    out.finish()
 }
 fn one(s: str, names: str) -> bool {
     !s.is_empty() && !s.contains(" ") && " ${names} ".contains(" ${s} ")
@@ -146,17 +151,78 @@ pub fn select(d: Dom, css: str) -> Vec<u64> {
     for i in descendants(d, 0) { if matches(d, i, css) { out.push(i) } }
     out
 }
+fn is_tidy_ws(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+/// Trims what Rust's `trim` does, no-break spaces included; `str.trim` stops at ASCII.
+fn trimmed(s: str) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let next = at + std.text.from_scalar(c).len()
+        if c != 160u32 && !is_tidy_ws(c) {
+            if start == s.len() { start = at }
+            end = next
+        }
+        at = next
+    }
+    if end == 0 { "" } else { s[start..end].clone() }
+}
 fn tidy(s: str) -> str {
-    let out = ""
+    let out = std.text.Builder.new()
     let gap = false
     for c in s.chars() {
-        if (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 { gap = !out.is_empty() }
+        if is_tidy_ws(c) { gap = !out.is_empty() }
         else {
-            if gap { out.push(" "); gap = false }
-            out.push(std.text.from_scalar(c))
+            if gap { out.push_byte(' '); gap = false }
+            let _ = out.push_scalar(c)
         }
     }
-    out
+    out.finish()
+}
+fn tidy_nbsp(s: str) -> str {
+    let out = std.text.Builder.new()
+    let gap = false
+    for c in s.chars() {
+        if c == 160u32 || is_tidy_ws(c) { gap = !out.is_empty() }
+        else {
+            if gap { out.push_byte(' '); gap = false }
+            let _ = out.push_scalar(c)
+        }
+    }
+    out.finish()
+}
+fn normalized_len(d: Dom, root: u64) -> u64 {
+    let count: u64 = 0
+    let gap = false
+    if d.nodes[root].tag == "#text" {
+        for c in d.nodes[root].data.chars() {
+            if c == 160u32 || is_tidy_ws(c) { gap = count > 0 }
+            else {
+                if gap { count += 1; gap = false }
+                count += 1
+            }
+        }
+        return count
+    }
+    let i = d.nodes[root].first
+    while i != 0 {
+        if d.nodes[i].tag == "#text" {
+            for c in d.nodes[i].data.chars() {
+                if c == 160u32 || is_tidy_ws(c) { gap = count > 0 }
+                else {
+                    if gap { count += 1; gap = false }
+                    count += 1
+                }
+            }
+        }
+        if d.nodes[i].first != 0 { i = d.nodes[i].first; continue }
+        while i != root && d.nodes[i].next == 0 { i = d.nodes[i].parent }
+        if i == root { break }
+        i = d.nodes[i].next
+    }
+    count
 }
 // Moving an existing subtree can make its deepest descendant exceed the
 // insertion limit even when the new parent itself is shallow enough.

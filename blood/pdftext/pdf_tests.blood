@@ -114,3 +114,56 @@ test "CID singleton range advances like its equivalent width array" {
         }
     }
 }
+
+test "compact bfrange and cid_map handle full 16-bit ranges without expanding into maps" {
+    let key = std.crypto.SipKey.from_bytes([0u8;16])
+    let f = Font {
+        horizontal: "",vertical: "",legacy: "",spaces: [],
+        cids: std.SecureMap.with_key<u64,(u64,u64)>(key),cid_ranges: [],cid_seq: 0,
+        composite: true,encoding: "Identity-H",codes: [],
+        unicode: std.SecureMap.with_key<u64,(u64,str)>(key),bf_ranges: [],bf_seq: 0,
+        widths: std.SecureMap.with_key<u64,(u64,f64)>(key),width_ranges: [],width_seq: 0,
+        fallback: 1000.0
+    }
+    let budget = 65536u64
+    let cm = "1 beginbfrange <0000> <ffff> <0000> endbfrange 1 beginbfchar <0041> <005A> endbfchar"
+    cmap(std.bytes.of_str(cm).view_of(),mut f,mut budget)?
+    assert f.bf_ranges.len() == 1
+    assert f.unicode.len() == 1
+    assert (font_unicode(f,0x0041) ?? "") == "Z"
+    assert (font_unicode(f,0x0042) ?? "") == "B"
+    let cid_src = "1 begincidrange <0000> <ffff> 0 endcidrange"
+    cid_map(std.bytes.of_str(cid_src).view_of(),mut f,mut budget)?
+    assert f.cid_ranges.len() == 1
+    assert f.cids.len() == 0
+    assert (font_cid(f,0x1234) ?? 0) == 0x1234
+}
+
+test "branching self-referential Form XObject fails cleanly instead of exploding" {
+    provide { CG } {
+        let pdf = "%PDF-1.4\n"
+        let xref = "xref\n0 6\n0000000000 65535 f \n"
+        let form_ops = "/Fm1 Do /Fm1 Do /Fm1 Do /Fm1 Do"
+        let page_ops = "/Fm1 Do"
+        let objects = [
+            "<</Type/Catalog/Pages 2 0 R>>",
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</XObject<</Fm1 4 0 R>>>>/Contents 5 0 R>>",
+            "<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Resources<</XObject<</Fm1 4 0 R>>>>/Length ${form_ops.len()}>>\nstream\n$form_ops\nendstream",
+            "<</Length ${page_ops.len()}>>\nstream\n$page_ops\nendstream"
+        ]
+        for i in 0..5 {
+            let offset = "${pdf.len()}"
+            for _ in offset.len()..10 { xref.push("0") }
+            xref.push("$offset 00000 n \n")
+            pdf.push("${i+1} 0 obj\n${objects[i]}\nendobj\n")
+        }
+        let start = pdf.len()
+        pdf.push("${xref}trailer\n<</Root 1 0 R/Size 6>>\nstartxref\n$start\n%%EOF\n")
+        let failed = try { let _ = parse(pdf)?; false } catch {
+            PdfError.Unreadable => true,
+            PdfError.NoText => false
+        }
+        assert failed
+    }
+}
