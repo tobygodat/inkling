@@ -126,3 +126,88 @@ test "a re-shared article returns from Archive with its place and canonical ID i
         assert entry.archived == 0 && entry.position.fraction == 0.43f32
     }
 }
+
+// Redirection, status failure and a second share arriving while the first
+// is in flight, using the real on-disk queue contract in a memory filesystem.
+priv layer QueuePages(queue: sources.SharedArticleQueue): Pages needs { std.sys.Fs,host.Hash } {
+    fn load(link: sources.SharedArticle,preview: bool) -> ArticlePage fails { PageError } {
+        if link.url.ends_with("/failed") { fail PageError.Failed { message: "The site returned an error (503)." } }
+        if link.url.ends_with("/short") {
+            queue.enqueue(sources.SharedArticle { url: "https://coast.example/late" }) ?? fail PageError.Offline
+        }
+        if link.url.ends_with("/offline") { fail PageError.Offline }
+        let canonical = if link.url.ends_with("/short") { "https://coast.example/shore" } else { link.url.clone() }
+        ArticlePage { link: sources.SharedArticle { url: canonical },html: "<html><head><title>On the shore</title></head><body><article><p>Between the last two headlands lies a long, quiet stretch of beach. We spent the morning following the tide and watching the small boats on the horizon as the sea mist cleared.</p></article></body></html>" }
+    }
+}
+priv layer QueueEvents(downloads: std.sync.Shared<std.sync.Mutex<Vec<str>>>): ArticleEvents {
+    fn downloading(url: str) { std.sync.Shared.with_mutex(downloads) { mut events => events.push(url.clone()) } }
+    fn changed() {}
+}
+priv layer PauseAfterOne(downloads: std.sync.Shared<std.sync.Mutex<Vec<str>>>): sources.Cancellation {
+    fn is_cancelled() -> bool { std.sync.Shared.with_mutex(downloads) { mut events => !events.is_empty() } }
+}
+test "shared receipt remains on failure and is removed only after indexing the redirect target" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled } {
+        let queue = sources.SharedArticleQueue.new("group/PendingArticles")
+        let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move downloads)
+        provide { QueuePages(queue),QueueEvents(downloads) } {
+            let failed = sources.SharedArticle { url: "https://coast.example/failed" }
+            let short = sources.SharedArticle { url: "https://coast.example/short" }
+            let canonical = sources.SharedArticle { url: "https://coast.example/shore" }
+            queue.enqueue(failed)?
+            let first = receive_pending("data",queue)?
+            assert first.failures.len() == 1 && !first.rescan && !first.received
+            assert queue.pending()? == [failed.clone()]
+            queue.enqueue(short)?
+            queue.enqueue(canonical)?
+            let second = receive_pending("data",queue)?
+            let remaining = queue.pending()?
+            assert remaining.len() == 2 && remaining.contains(failed)
+            assert !remaining.contains(short) && !remaining.contains(canonical)
+            assert second.received && second.rescan && second.failures.len() == 1
+            let library = open_library("data/library")?
+            assert library.entries().len == 1 && library.entry(books.import.article_id(canonical.url)) is .Some(_)
+            let third = receive_pending("data",queue)?
+            assert !third.rescan && third.received && queue.pending()? == [failed.clone()]
+            assert open_library("data/library")?.entries().len == 2
+            // A corrupt index is a failed save even if the server returned 200.
+            std.sys.write_text("data/library/library.json","broken")?
+            queue.enqueue(canonical)?
+            let broken = receive_pending("data",queue)?
+            assert broken.failures.len() == 2 && queue.pending()?.contains(canonical)
+            std.sync.Shared.with_mutex(downloads) { mut events => events = [] }
+            provide { PauseAfterOne(downloads) } {
+                let paused = receive_pending("data",queue)?
+                assert paused.stopped && paused.failures.len() == 1
+                assert queue.pending()?.len() == 2
+            }
+        }
+    }
+}
+
+test "offline article finishing defers the site, failed pages do not retry, and the reading place survives" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled } {
+        let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move downloads)
+        let queue = sources.SharedArticleQueue.new("group")
+        provide { QueuePages(queue),QueueEvents(downloads) } {
+            let html = Pages.load(sources.SharedArticle { url: "https://coast.example/page" },false)?.html
+            for path in ["offline","failed"] {
+                let link = sources.SharedArticle { url: "https://coast.example/$path" }
+                let .Some(item) = store_page(path,link,html) else { assert false; return }
+                let id = books.book.BookId.new(item.id)
+                let library = open_library(path)?
+                library.set_position(id,books.book.Position { fraction: 0.48f32 })?
+                library.set_archived(id,true)?
+                assert !library.unfinished().is_empty()
+                finish_articles(path)
+                let after = open_library(path)?
+                assert after.unfinished().is_empty() == (path == "failed")
+                assert after.entries()[0].position == library.entries()[0].position
+                assert after.entries()[0].archived == library.entries()[0].archived
+            }
+        }
+    }
+}

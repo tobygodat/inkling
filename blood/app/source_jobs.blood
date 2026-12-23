@@ -101,7 +101,7 @@ pub fn source_work(move job: native.Obj) {
         let op = native.text(node(job,"sources.op"))
         let progress = node(job,"sources.task")
         let result = if op == "receive" || op == "discard" {
-            provide { NetworkPages(isolated()),LinkImages(15000),importing.Article } { try receive(job) }
+            provide { SourceProgress(progress,native.Apple.sel(c"isCancelled")),ArticleUpdates(node(job,"root")),NetworkPages(isolated()),LinkImages(15000),importing.Article } { try receive(job) }
         } else if isolated() {
             let stream = std.sync.Shared.new_mutex(Vec.new<u8>())
             defer std.sync.Shared.release_mutex(move stream)
@@ -124,10 +124,7 @@ pub fn source_done(move job: native.Obj) {
         let op = native.text(node(job,"sources.op"))
         save(db,"sources.busy",0.0)
         reload(db)
-        if op == "receive" || op == "discard" {
-            native.put(db,"sources.url",native.string(native.text(node(job,"sources.failed"))))
-            native.put(db,"sources.reason",native.string(native.text(node(job,"sources.reason"))))
-        }
+        if op == "receive" || op == "discard" { finished_receiving(db,job) }
         if op == "default" || op == "receive" { share_defaults(db) }
         let error = native.text(node(job,"sources.error"))
         native.put(db,"sources.problem",native.string(error))
@@ -159,6 +156,7 @@ pub fn source_done(move job: native.Obj) {
 
 pub fn request_import(root: native.Obj,op: str) needs { native.Apple,Events } {
     let db = store(root)
+    if op == "receive" && (value(db,"sources.background") > 0.0 || !share_enabled()) { return }
     if value(db,"sources.busy") > 0.0 || directory(db).is_empty() {
         if op == "receive" { save(db,"sources.rescan",1.0) }
         return
@@ -190,6 +188,7 @@ pub fn request_import(root: native.Obj,op: str) needs { native.Apple,Events } {
         }
     }
     let task = native.send(native.Apple.cls(c"NSProgress"),c"progressWithTotalUnitCount:",native.num(1))
+    if op == "receive" { native.put(db,"sources.shareTask",task) }
     native.put(db,"sources.task",task)
     native.put(job,"sources.task",task)
     save(db,"sources.busy",1.0)
