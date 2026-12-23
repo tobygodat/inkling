@@ -234,7 +234,7 @@ impl SyncClient {
         let settled = self.settled.lock().unwrap_or_else(|p| p.into_inner()).clone();
         match sync::run(self.transport.as_ref(), &mut sign_in, &state, &self.paths, &settled) {
             Ok(synced) => {
-                self.settled.lock().unwrap_or_else(|p| p.into_inner()).retain(|item| !settled.contains(item));
+                self.settled.lock().unwrap_or_else(|p| p.into_inner()).retain(|item| !settled.contains(item) || synced.unsettled.contains(item));
                 Ok(Arc::new(PendingSync { inner: Mutex::new(Some((sign_in, synced))) }))
             }
             Err(sync::Error::SignedOut) => {

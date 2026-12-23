@@ -71,6 +71,8 @@ pub fn now_millis() -> u64 {
 pub struct Synced {
     pub documents: documents::Outcome,
     pub library: library::Outcome,
+    /// What the server refused to settle, to pass to the next [`run`].
+    pub unsettled: Vec<library::Settled>,
     /// Whether Readwise is connected on the server.
     pub readwise: bool,
 }
@@ -88,7 +90,7 @@ pub fn run(
 ) -> Result<Synced, Error> {
     let token = sign_in.token(transport)?;
     let api = Api::new(transport, &sign_in.server, token);
-    library::settle(&api, settled)?;
+    let unsettled = library::settle(&api, settled)?;
     let folder = inkling_core::Documents::new(paths);
     let locals: Vec<documents::Local> = folder
         .list()
@@ -107,8 +109,9 @@ pub fn run(
         n.to_string()
     })?;
     let readwise = api.json::<serde_json::Value>(Method::Get, "/v1/readwise", api::Body::None)?["connected"].as_bool().unwrap_or(false);
-    let library = library::sync(&api, &paths.dir.join("library"))?;
-    Ok(Synced { documents, library, readwise })
+    let mut library = library::sync(&api, &paths.dir.join("library"))?;
+    library.without(&unsettled);
+    Ok(Synced { documents, library, unsettled, readwise })
 }
 
 /// Connects Readwise with the writer's access token, or disconnects it with `None`. The token
@@ -238,5 +241,42 @@ mod tests {
         let recovered = run(&flaky, &mut sign_in, &state, &paths, &[]).unwrap();
         assert_eq!(recovered.library.imported.len(), 1);
         assert_eq!(recovered.library.imported[0].title, "Safe Save");
+    }
+
+    #[test]
+    fn a_refused_settlement_holds_up_nothing_and_is_sent_again() {
+        struct RefuseOnce<'a> {
+            inner: &'a Fake,
+            refused: AtomicBool,
+        }
+
+        impl Transport for RefuseOnce<'_> {
+            fn send(&self, method: Method, url: &str, headers: &[(&str, &str)], body: Option<(&str, &[u8])>) -> Result<Response, Error> {
+                if method == Method::Post && url.contains("/v1/incoming/") && !self.refused.swap(true, Ordering::Relaxed) {
+                    return Ok(Response { status: 500, body: vec![] });
+                }
+                self.inner.send(method, url, headers, body)
+            }
+        }
+
+        let fake = Fake::memory();
+        let words = "The tide came in slowly over the flats, and the birds lifted as it reached them. ".repeat(8);
+        let html = format!("<html><head><title>Tide</title></head><body><article><h1>Tide</h1><p>{words}</p></article></body></html>");
+        fake.stage_incoming("save", "queue", "https://shore.example/tide", Some("Tide"), html.as_bytes());
+        let begun = account::begin(&fake, FAKE_SERVER, "inkling://callback", "test").unwrap();
+        let mut sign_in = begun.finish(&fake, &fake_way_back(&begun.url).unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = inkling_core::Paths { dir: dir.path().to_path_buf() };
+        let state = load_state(&paths, "mac");
+        let server = RefuseOnce { inner: &fake, refused: AtomicBool::new(false) };
+
+        let settled = run(&server, &mut sign_in, &state, &paths, &[]).unwrap().library.settled;
+        inkling_core::Documents::new(&paths).write("note", "Written since.").unwrap();
+        let next = run(&server, &mut sign_in, &state, &paths, &settled).unwrap();
+        assert_eq!(fake.with(|s| s.documents.len()), 1, "the rest still syncs");
+        assert_eq!(next.unsettled, settled);
+        assert!(next.library.imported.is_empty(), "it isn't imported again meanwhile");
+        assert!(run(&server, &mut sign_in, &state, &paths, &next.unsettled).unwrap().unsettled.is_empty());
+        assert_eq!(fake.with(|s| s.incoming[0].state.clone()), "imported");
     }
 }

@@ -115,13 +115,28 @@ pub struct Settled {
     book: BookId,
 }
 
-/// Tells the server which staged items are safely in this device's library. Told twice, it changes
-/// nothing; never told, the item waits and is imported again.
-pub fn settle(api: &Api, settled: &[Settled]) -> Result<(), Error> {
-    for item in settled {
-        api.send(Method::Post, &item.path, Body::Json(json!({ "state": "imported", "book_id": item.book.0 })))?;
+impl Outcome {
+    /// Leaves out items imported again only because the server still lists them.
+    pub(crate) fn without(&mut self, recorded: &[Settled]) {
+        let mut again = self.settled.iter().map(|item| recorded.contains(item));
+        self.imported.retain(|_| !again.next().unwrap_or(false));
+        self.settled.retain(|item| !recorded.contains(item));
     }
-    Ok(())
+}
+
+/// Tells the server which staged items are safely in this device's library. Told twice, it changes
+/// nothing; never told, the item waits and is imported again. Returns those it refused, to tell it
+/// again: one refusal mustn't hold up the rest of the sync.
+pub fn settle(api: &Api, settled: &[Settled]) -> Result<Vec<Settled>, Error> {
+    let mut refused = vec![];
+    for item in settled {
+        match api.send(Method::Post, &item.path, Body::Json(json!({ "state": "imported", "book_id": item.book.0 }))) {
+            Ok(_) => {}
+            Err(Error::Refused { .. }) => refused.push(item.clone()),
+            Err(stop) => return Err(stop),
+        }
+    }
+    Ok(refused)
 }
 
 /// Brings the library in `dir` and the server into step. A book that can't move is a problem
