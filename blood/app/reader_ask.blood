@@ -1,0 +1,71 @@
+namespace app
+
+/// Capture TextKit coordinates before opening the composer clears selection.
+/// Use the actual layout anchor, including chapter jumps and the last page.
+pub fn reader_ask_selection(db:native.Obj) needs { native.Apple } {
+    let m=node(db,"reader.model")
+    let view=node(db,"reader")
+    let chosen=node(db,"reader.selection")
+    defer reader_drop(db,"reader.selection")
+    if m==native.nil() || node(m,"reader.ticket")!=node(db,"reader.ticket") { return }
+    let r=if chosen==native.nil() { native.text_range(view,c"selectedRange") } else { native.text_range(chosen,c"rangeValue") }
+    let text=native.get(node(m,"reader.text"),c"string")
+    let len=native.get(text,c"length").bits()
+    let at=value(m,"reader.anchor").to_u64()
+    if value(m,"reader.end")==1.0 { at=len }
+    save(db,"ask.offset",std.num.min(at,len).to_f64())
+    if r.length==0 || r.location>len || r.length>len-r.location { return }
+    save(db,"ask.start",r.location.to_f64())
+    save(db,"ask.end",(r.location+r.length).to_f64())
+    native.put(db,"ask.selection",native.msg_two(text,native.Apple.sel(c"substringWithRange:"),native.num(r.location),native.num(r.length)))
+}
+
+/// Bound the freeform context to the actual chapter prose near the held line.
+/// Avoid converting an entire long book to UTF-8 on the main thread.
+pub fn reader_ask_body(db:native.Obj) -> str needs { native.Apple } {
+    let m=node(db,"reader.model")
+    let chapter=value(node(db,"reader.item"),"chapter").to_u64()
+    let text=native.get(node(m,"reader.text"),c"string")
+    let start=value(m,"reader.prose$chapter").to_u64()
+    let end=std.num.min(native.get(text,c"length").bits(),start+value(m,"reader.words$chapter").to_u64())
+    if start>=end { return "" }
+    let offset=std.num.clamp(value(db,"ask.offset").to_u64(),start,std.num.max(start,std.num.max(end,1200u64)-1200))
+    let bytes=native.msg_two(text,native.Apple.sel(c"substringWithRange:"),native.num(offset),native.num(std.num.min(1200u64,end-offset)))
+    native.text(bytes)
+}
+
+pub fn reader_ask_job(db:native.Obj,job:native.Obj) needs { native.Apple } {
+    let m=node(db,"reader.model")
+    native.put(job,"reader.snapshot",native.Apple.auto(native.get(native.get(node(m,"reader.text"),c"string"),c"copy")))
+    save(job,"reader.minutes",value(m,"reader.minutes"))
+    save(job,"reader.phone",if native.phone() { 1.0 } else { 0.0 })
+    if node(db,"ask.selection")!=native.nil() {
+        save(job,"ask.start",value(db,"ask.start"))
+        save(job,"ask.end",value(db,"ask.end"))
+    }
+}
+
+pub fn reader_ask_request(job:native.Obj,book:books.book.Book,dir:str,shortcut:u64,question:str) -> Option<Excerpts>
+    needs { native.Apple,std.sys.Fs,std.sys.Random } {
+    let doc=reader_render("$dir/library",book,value(job,"reader.minutes").to_u64(),value(job,"reader.phone")==1.0) ?? return .None
+    if doc.text!=native.text(node(job,"reader.snapshot")) { return .None }
+    let start=value(job,"ask.start").to_u64()
+    let end=value(job,"ask.end").to_u64()
+    let range:Option<markup.Utf16Range> = if end>start { .Some(markup.Utf16Range.new(start,end-start)) } else { .None }
+    reading_request(book,doc,value(job,"ask.chapter").to_u64(),value(job,"ask.offset").to_u64(),range,shortcut,question)
+}
+
+/// Search returns Markdown, while reading shortcuts return visible words.
+/// If the exact source bytes still match, formatting in the source need not
+/// also match the rendered text. Otherwise use the same recovery as marks.
+pub fn reader_citation(book:books.book.Book,doc:markup.RenderedDoc,idx:markup.Utf16Index,
+    c:core.conversation.Citation,moved:Option<books.book.Position>) -> Option<markup.Utf16Range> {
+    if c.item!=book.id.value || c.start>=c.end { return .None }
+    let chapter=c.chapter.to_u64()
+    let words=c.words.clone()
+    if chapter<book.chapters.len() {
+        let raw=book.chapters[chapter].text
+        if core.review.valid(raw,c.start,c.end) && raw[c.start..c.end]==words { words="" }
+    }
+    reader_mark(doc,idx,books.highlights.Highlight { chapter,start:c.start,end:c.end,words,made:0 },moved)
+}

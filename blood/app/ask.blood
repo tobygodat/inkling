@@ -12,17 +12,9 @@ pub fn ask_selection(db: native.Obj) needs { native.Apple } {
     save(db,"ask.start",0.0)
     save(db,"ask.end",0.0)
     if value(db,"page") == 0.0 { return }
-    let writing = value(db,"tab") == 2.0
-    let view = node(db,if writing { "writer.editor" } else { "reader" })
-    let body = native.text(native.get(native.get(view,c"textStorage"),c"string"))
-    if native.phone() && !writing {
-        let scroll = native.Apple.dimensions(view,native.Apple.sel(c"contentOffset"))
-        let pos = native.Apple.at_point(view,native.Apple.sel(c"closestPositionToPoint:"),native.Size { w: 1.0,h: scroll.h })
-        if pos != native.nil() {
-            let offset = native.msg_two(view,native.Apple.sel(c"offsetFromPosition:toPosition:"),native.get(view,c"beginningOfDocument"),pos).bits()
-            save(db,"ask.offset",std.num.min(offset,markup.utf16_len(body)).to_f64())
-        }
-    }
+    if value(db,"tab")!=2.0 { reader_ask_selection(db); return }
+    let view=node(db,"writer.editor")
+    let body=native.text(native.get(native.get(view,c"textStorage"),c"string"))
     let .Some(r) = selected_bytes(view,body) else { return }
     save(db,"ask.start",r.start.to_f64())
     save(db,"ask.end",r.end.to_f64())
@@ -100,17 +92,9 @@ pub fn ask_action(root: native.Obj, tag: u64) needs { Library,Settings,Events,na
                 if !writer_flush(db) { return }
                 ask_close(db)
                 if value(db,"tab") != t.to_f64() || value(db,"pin") != 0.0 { switch_tab(root,t+1) }
-                save(db,"selection",i.to_f64())
-                save(item,"chapter",c.chapter.to_f64())
-                forget(db,"loaded")
-                let raw = native.text(Library.content(db,t,i))
-                if core.review.valid(raw,c.start,c.end) {
-                    save(item,"fraction",c.start.to_f64()/std.f64.max(1.0,raw.len().to_f64()))
-                }
                 native.put(item,"ask.passage",node(db,"ask.chosen"))
-                refresh(root,false)
-                go(root,1.0)
-                reveal_citation(db,raw,c)
+                reader_drop(db,"reader.key")
+                dispatch(root,1000+i)
                 return
             }
         }
@@ -420,27 +404,4 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     place(node(db,"ask.b4"),width-80.0,header,64.0,44.0)
     place(node(db,"ask.b5"),16.0,if suggestions { y } else { y+48.0 },w,44.0)
     ask_toolbar(db,p,width,y,Composer { busy,blank,adding,toggle })
-}
-
-pub fn citation_place(item: native.Obj) -> str needs { native.Apple } {
-    if node(item,"ask.passage") == native.nil() { return "" }
-    let c = std.json.decode<core.conversation.Citation>(native.text(node(item,"ask.passage"))) ?? return ""
-    if value(item,"chapter").to_u64() == c.chapter.to_u64() { c.place } else { "" }
-}
-
-/// The shell reader shows a single chapter. Hand off the original source
-/// offsets on the item as well, for a reader rendering all chapters together.
-priv fn reveal_citation(db: native.Obj, raw: str, c: core.conversation.Citation) needs { native.Apple } {
-    let view = node(db,"reader")
-    let body = native.text(native.get(native.get(view,c"textStorage"),c"string"))
-    let start = c.start
-    let end = c.end
-    if raw != body || !core.review.valid(raw,start,end) {
-        if c.words.is_empty() { return }
-        start = body.find(c.words) ?? return
-        end = start+c.words.len()
-    }
-    let .Some(range) = native.convert_range(body,native.Range { location: start,length: end-start },false) else { return }
-    native.Apple.set_range(view,native.Apple.sel(c"scrollRangeToVisible:"),range)
-    save(db,"movedReader",1.0)
 }
