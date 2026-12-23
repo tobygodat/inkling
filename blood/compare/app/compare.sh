@@ -4,7 +4,7 @@ cd "$(dirname "$0")/../.."
 export INKLING_SNAPSHOTS=YES INKLING_FAKE_AI=1 INKLING_DATA_DIR="$(mktemp -d)"
 dir=$INKLING_DATA_DIR
 "$HOME/.blood/bin/blood" build travelproof --emit cdylib -o "$dir/libtravel.dylib"
-git show origin/t3/TOB-653-line-header:apple/Inkling/Views/PageStage.swift > "$dir/stage"
+cat ../apple/Inkling/Views/PageStage.swift > "$dir/stage"
 {
 cat <<'SWIFT'
 import Foundation
@@ -32,4 +32,4 @@ exit(mismatches == 0 ? 0 : 1)
 SWIFT
 } > "$dir/main.swift"
 swiftc "$dir/main.swift" "$dir/libtravel.dylib" -Xlinker -rpath -Xlinker "$dir" -o "$dir/check"
-timeout 20 "$dir/check"
+perl -e 'alarm 20; exec @ARGV or die $!' "$dir/check"

@@ -5,14 +5,15 @@ final class FoundationJourney: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchEnvironment = ["INKLING_FAKE_AI": "1", "INKLING_APPEARANCE": "light",
-                                 "INKLING_DATA_DIR": NSTemporaryDirectory()]
+                                 "INKLING_SNAPSHOTS": "YES", "INKLING_DEMO": "bundled",
+                                 "INKLING_DATA_DIR": NSTemporaryDirectory() + UUID().uuidString]
         app.launch()
         let walking = app.buttons["item-Walking"]
         XCTAssertTrue(walking.waitForExistence(timeout: 15))
         capture("inbox")
         let dock = app.otherElements["tab-bar"]
         XCTAssertEqual(dock.buttons.count, 5)
-        for id in ["tab-inbox", "tab-library", "ask", "tab-writing", "tab-profile"] {
+        for id in ["tab-inbox", "tab-library", "ask", "tab-writing", "tab-appearance"] {
             let frame = app.buttons[id].frame
             XCTAssertGreaterThanOrEqual(min(frame.width, frame.height), 44)
         }

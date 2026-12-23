@@ -2,11 +2,11 @@ namespace app
 
 @c_fn("ink_layout")
 pub fn layout(move root: native.Obj, move cmd: native.Obj) {
-    provide { Services, native.Apple } { refresh(root, false) }
+    provide { Services, native.Apple, Events } { refresh(root, false) }
 }
 @c_fn("ink_event")
 pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Obj) {
-    provide { Services, native.Apple } {
+    provide { Services, native.Apple, Events } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
         if cmd == native.Apple.sel(c"scrollViewDidScroll:") {
@@ -40,12 +40,12 @@ pub fn post(pair: native.Obj) needs { native.Apple, Events } {
 }
 @c_fn("ink_result")
 pub fn result(move pair: native.Obj) {
-    provide { Services, native.Apple } {
+    provide { Services, native.Apple, Events } {
         defer native.Apple.release(pair)
         dispatch(native.get(pair, c"firstObject"), native.get(native.get(pair, c"lastObject"), c"unsignedLongLongValue").bits())
     }
 }
-pub fn dispatch(root: native.Obj, tag: u64) needs { Library, Asking, Settings, native.Apple } {
+pub fn dispatch(root: native.Obj, tag: u64) needs { Library, Settings, native.Apple, Events } {
     if native.Apple.main_thread() == 0 { return }
     let db = store(root)
     if tag >= 50 && tag < 55 { save(db, "filter", (tag - 50).to_f64()) }
@@ -86,10 +86,14 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { Library, Asking, Settings, n
         save(db, "tone", (tag - 30).to_f64())
         if !native.snapshots() { native.put(native.preferences(), "appearance", native.string(["system", "light", "dark"][tag - 30])) }
     }
+    if tag == 40 { save(db,"adding",1.0); text(node(db,"problem"),native.string("")) }
+    if tag == 43 { save(db,"adding",0.0); let _ = native.get(node(db,"link"),c"resignFirstResponder") }
+    if tag == 47 || tag == 48 {
+        let field = node(db,if tag == 47 { "link" } else { "question" })
+        let input = native.text(native.get(field,if native.phone() { c"text" } else { c"stringValue" }))
+        if !input.is_empty() { submit(root,if tag == 47 { "save" } else { "ask" },input) }
+    }
     if tag == 4 {
-        let answer = Asking.answer(db, value(db, "tab").to_u64(), value(db, "selection").to_u64(), "What opens this piece?")
-        let v = node(db, "answer")
-        text(v, native.string(answer))
         save(db, "asking", 1.0 - value(db, "asking"))
     }
     refresh(root, false)
@@ -110,11 +114,15 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
     let root = native.Apple.auto(native.Apple.rect(native.get(cls, c"alloc"), native.Apple.sel(c"initWithFrame:"), r))
     let db = native.make(c"NSMutableDictionary")
     native.Apple.associate(root, native.Apple.sel(c"inkStore"), db, 1)
-    seed(db)
     let choice = mode()
     save(db, "tone", if choice == "dark" { 2.0 } else if choice == "light" { 1.0 } else { 0.0 })
     let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), c"environment")
-    Settings.load(db, native.text(node(env, "INKLING_DATA_DIR")))
+    let dir = native.text(node(env,"INKLING_DATA_DIR"))
+    native.put(db,"directory",native.string(dir))
+    Library.start(db,env)
+    Settings.load(db,dir)
+    let _ = try Library.reload(db)
+    if native.text(node(env,"INKLING_FINISH_ARTICLES")) == "1" || !native.snapshots() { submit(root,"refresh","") }
     let pace = value(env, "INKLING_PAGE_PACE")
     save(db, "pace", if pace > 0.0 { pace } else { 1.0 })
     if !native.phone() {
@@ -147,7 +155,7 @@ pub fn main() -> u8 {
 
 @c_fn("ink_begin")
 pub fn begin(move root: native.Obj, move cmd: native.Obj, move gesture: native.Obj) -> bool {
-    provide { Services, native.Apple } {
+    provide { Services, native.Apple, Events } {
         let speed = native.Apple.point(gesture, native.Apple.sel(c"velocityInView:"), root)
         speed.w > std.f64.abs(speed.h)
     }

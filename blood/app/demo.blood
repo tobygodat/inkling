@@ -1,0 +1,54 @@
+namespace app
+
+/// Demo.swift seeds in reverse because the library inserts at the front.
+pub layer Pictures(dir: str): books.import.ImageFetcher needs { std.sys.Fs } {
+    fn fetch(url: str) -> Option<Vec<u8>> {
+        if !url.starts_with("https://demo.inkling/") { return .None }
+        let name = url[21..url.len()].clone()
+        if name.contains("/") || name.contains("..") { return .None }
+        let data = std.sys.Fs.read("$dir/$name") ?? return .None
+        .Some(data)
+    }
+}
+pub fn demo(lib_path: str, resources: str, fixtures: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, pdftext.CG } fails { std.sys.IoError, std.json.Bad } {
+    let lib = books.library.Library.open(lib_path)?
+    if lib.entries().len > 0 { return }
+    if !fixtures.is_empty() {
+        provide { importing.Pdf } {
+            for name in ["pride-and-prejudice.epub", "rfc2616.pdf", "walden.epub"] {
+                let book = books.library.prepare(lib_path, "$fixtures/$name") ?? continue
+                let e = lib.add(book)?
+                if name == "pride-and-prejudice.epub" && e.chapters > 0 {
+                    let through = e.chapters.to_f32() * 0.3f32
+                    let chapter = through.to_u64()
+                    lib.set_position(e.id, books.book.Position { chapter, fraction: through - chapter.to_f32() })?
+                }
+            }
+        }
+    }
+    let manifest = core.files.read("$resources/demo.json")?
+    let articles = std.json.Cursor.new(manifest).field("articles")?
+    let rows: Vec<(str,str,f32,bool)> = []
+    while articles.next_elem()? is .Some(a) {
+        rows.push((a.field("url")?.as_str()?, a.field("file")?.as_str()?, ((a.field("fraction") ?? std.json.Cursor.new("0")).as_f64() ?? 0.0).to_f32(), a.bool_or("archived",false)?))
+    }
+    provide { Pictures(resources), importing.Article } {
+        while !rows.is_empty() {
+            let (url,file,fraction,archived) = rows.pop() ?? break
+            let html = core.files.read("$resources/$file")?
+            let book = books.library.prepare_article(lib_path,url,html) ?? continue
+            let e = lib.add(book)?
+            if fraction > 0.0f32 { lib.set_position(e.id, books.book.Position { fraction })? }
+            if archived { lib.set_archived(e.id,true)? }
+        }
+    }
+}
+
+pub fn samples(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let docs = core.documents.Documents.new(dir)
+    if !docs.list().is_empty() { return }
+    let now = std.sys.Clock.wall().ns
+    docs.restore("quiet-desk", "# On Keeping a Quiet Desk\n\nA good desk holds almost nothing. Morning light crosses teh grain of the oak while the kettle settles in the next room, and i dont want a single chrome bar fighting the sentence I am trying to finish.\n\nWe read **for rhythm** as much as for argument, and we write *for clarity* in the exact same posture. Even a short note in `plain.md` deserves the quiet of a printed page, wich holds a [small note on craft](https://example.com/craft) tucked neatly into the margin.\n\n## Notes from the morning\n\n> Good tools disappear while you work and return only when you ask them to look closely at a draft.\n\n- Clear the table before the first paragraph\n- Keep one warm lamp over the paper\n- Leave every change for the writer to accept or refuse\n\n```swift\nlet prose = Draft.open(\"quiet-desk.md\")\nprose.review(oneChangeAtATime: true)\n```", std.time.Timestamp { ns: now - 0 })?
+    docs.restore("coast-notes", "# Field Notes from the Coast\n\nThe tide stayed low past noon, leaving shallow pools between the basalt shelves where the sky sat still as glass.\n\n## Harbor log\n\n- East pier cleared at 07:30\n- Two trawlers waiting on the outer swell", std.time.Timestamp { ns: now - 86400000000000 })?
+    docs.restore("winter-reading", "# Reading List for Winter\n\nEssays and notebooks to revisit once the evenings draw in early.\n\n1. *Walden* — Henry David Thoreau\n2. *Virginibus Puerisque* — Robert Louis Stevenson\n3. *Self-Reliance* — Ralph Waldo Emerson", std.time.Timestamp { ns: now - 345600000000000 })?
+}

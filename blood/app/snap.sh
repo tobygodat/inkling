@@ -4,8 +4,12 @@ cd "$(dirname "$0")/.."
 temp=$(mktemp -d)
 echo "$temp"
 export INKLING_DATA_DIR="$temp" INKLING_FAKE_AI=1 INKLING_SNAPSHOTS=YES INKLING_BUNDLE_ID=com.tobygodat.inkling.bloodproof
+if ! command -v timeout >/dev/null; then
+  timeout() { perl -e 'alarm shift; exec @ARGV or die $!' "$@"; }
+fi
 case ${1:-mac} in
 mac)
+  export INKLING_DEMO=bundled INKLING_FIXTURES="${INKLING_FIXTURES:-$PWD/../target/fixtures}"
   ./build.sh mac
   binary=out/mac/Inkling.app/Contents/MacOS/Inkling
   timeout 60 "$binary"
@@ -35,9 +39,12 @@ iphone)
     cp -R "$core/InklingFFI.xcframework" "$temp/InklingCore/"
     cp "$core/Sources/InklingCore/InklingFFI.swift" "$temp/InklingCore/Sources/InklingCore/"
   fi
-  (cd "$temp" && xcodegen generate && xcodebuild build-for-testing -project Proof.xcodeproj -scheme Proof -destination 'generic/platform=iOS Simulator' -derivedDataPath build ARCHS=arm64 -quiet)
+  (cd "$temp" && xcodegen generate && timeout 600 xcodebuild build-for-testing -project Proof.xcodeproj -scheme Proof -destination 'generic/platform=iOS Simulator' -derivedDataPath build ARCHS=arm64 -quiet)
   products=$temp/build/Build/Products
   ditto out/sim/Inkling.app "$products/Debug-iphonesimulator/Inkling.app"
+  if [[ -z ${INKLING_RUNTIME:-} ]]; then
+    INKLING_RUNTIME=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; print(max((r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and ".iOS-" in r["identifier"]),key=lambda r:tuple(map(int,r["version"].split("."))))["identifier"])')
+  fi
   id=$(xcrun simctl create "Inkling-proof-${temp##*/}" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "${INKLING_RUNTIME:-com.apple.CoreSimulator.SimRuntime.iOS-27-2}")
   trap 'xcrun simctl delete "$id"' EXIT
   xcrun simctl boot "$id"
@@ -52,6 +59,7 @@ iphone)
     ditto "$INKLING_SWIFT_APP" "$app"
     TEST_RUNNER_INKLING_SNAP_DATA="$temp/swift" timeout 180 xcodebuild test-without-building -xctestrun "$products"/Proof_*.xctestrun -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -resultBundlePath "$temp/swift.xcresult" -only-testing:Journeys/PhoneSnapshots/testSlideAlongAndNarrowTheInbox || echo 'Swift reference journey failed' >&2
     xcrun xcresulttool export attachments --path "$temp/swift.xcresult" --output-path "$temp/reference"
+    xcrun simctl uninstall "$id" "$INKLING_BUNDLE_ID"
     mv "$app" "$temp/swift.app"
     mv "$temp/blood.app" "$app"
   fi
