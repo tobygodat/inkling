@@ -132,6 +132,10 @@ final class SettingsPictures: XCTestCase {
                 shot.lifetime = .keepAlways
                 add(shot)
             }
+            // The Swift demo installs its library on first launch. Wait for
+            // real Inbox content before querying a tab's activation point.
+            let first = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'item-Walking'")).firstMatch
+            XCTAssertTrue(first.waitForExistence(timeout: 45))
             let dock = app.otherElements["tab-bar"]
             let openProfile = app.navigationBars.buttons["open-profile"]
             let back = app.navigationBars.buttons.element(boundBy: 0)
