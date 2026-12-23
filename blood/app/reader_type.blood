@@ -1,0 +1,142 @@
+namespace app
+
+priv fn reader_style(s: markup.ReaderStyleSpan, type: native.Typography, phone: bool, face: str, p: native.Palette)
+    -> native.Obj needs { native.Apple } {
+    let em = type.size
+    let size = em*s.size_scale
+    let line = em*type.line_height
+    let indent = em*1.2*s.indent_depth.to_f64()
+    let hanging = 0.0f64
+    let before = 0.0f64
+    let after = em*0.85
+    let centered = false
+    match s.paragraph {
+        .Title { has_byline } => {
+            size = type.title*s.size_scale
+            line = 1.16*type.title
+            after = em*(if has_byline && phone { 0.3 } else { 0.55 })
+        }
+        .Heading { .. } => { before=em*1.5; after=em*0.6; line=em*1.3 }
+        .ChapterTitle => { after=em*0.9; line=em*1.25 }
+        .Byline => { size=std.f64.max(size,13.0); after=em*(if phone { 0.95 } else { 1.9 }); line=1.4*(if phone { size } else { em }) }
+        .ListItem => { after=em*0.45; hanging=em*1.4 }
+        .CodeBlock => { indent+=em*0.8; line=em*1.45 }
+        .ThematicBreak => { centered=true; before=em*0.6; after=em*1.4 }
+        .Table => { after=em*0.3 }
+        .Footnote { is_first } => {
+            if is_first { before=em*1.6 }
+            after=em*0.5
+            line*=0.82*0.92
+            hanging=em*0.82*1.6
+        }
+        .Picture => { centered=true; before=em*0.4; after=em*0.5; line=em }
+        .Caption => { centered=true; after=em*1.1; line=em*1.4 }
+        _ if s.paragraph == .NextChapter || s.paragraph == .DoneAction || s.paragraph == .FinishAction => {
+            centered=true
+            let action=phone && s.paragraph != .NextChapter
+            before=em*(if action { 1.6 } else { 2.2 })
+            after=em*3.6
+            size=std.f64.max(size,if action { 15.0 } else { 13.0 })
+            line=std.f64.max(1.5*em,if action { 44.0 } else { 0.0 })
+        }
+        _ => ()
+    }
+    let font = match s.face {
+        .Reading => {
+            let name = if s.bold { "SourceSerif4-Semibold" } else if s.italic { "SourceSerif4-It" } else { "SourceSerif4-Regular" }
+            let f = measured_font(name,size)
+            if face != "Source Serif 4" {
+                let fs = native.platform(c"NSFontDescriptor",c"UIFontDescriptor")
+                let desc = native.Apple.font(fs,native.Apple.sel(c"fontDescriptorWithName:size:"),native.string(face),size)
+                let family = native.send(desc,c"fontDescriptorWithFamily:",native.string(face))
+                let mask=(if s.bold { 2u64 } else { 0u64 })+(if s.italic { 1u64 } else { 0u64 })
+                let styled=native.send(family,c"fontDescriptorWithSymbolicTraits:",native.num(mask))
+                if styled != native.nil() {
+                    let selected=native.Apple.font(native.platform(c"NSFont",c"UIFont"),native.Apple.sel(c"fontWithDescriptor:size:"),styled,size)
+                    if selected != native.nil() { f=selected }
+                }
+            }
+            f
+        }
+        .Interface => measured_font(if s.bold { "Inter-Medium" } else { "Inter-Regular" },size)
+        .Monospace => native.Apple.mono(native.platform(c"NSFont",c"UIFont"),native.Apple.sel(c"monospacedSystemFontOfSize:weight:"),size,0.0)
+    }
+    let para=native.make(c"NSMutableParagraphStyle")
+    for sel in [c"setMinimumLineHeight:",c"setMaximumLineHeight:"] { let _=native.Apple.scalar(para,native.Apple.sel(sel),line) }
+    let _=native.Apple.scalar(para,native.Apple.sel(c"setParagraphSpacingBefore:"),before)
+    let _=native.Apple.scalar(para,native.Apple.sel(c"setParagraphSpacing:"),after)
+    let _=native.Apple.scalar(para,native.Apple.sel(c"setFirstLineHeadIndent:"),indent)
+    let _=native.Apple.scalar(para,native.Apple.sel(c"setHeadIndent:"),indent+hanging)
+    if hanging > 0.0 {
+        native.set(para,c"setTabStops:",native.make(c"NSArray"))
+        let _=native.Apple.scalar(para,native.Apple.sel(c"setDefaultTabInterval:"),indent+hanging)
+    }
+    native.Apple.float_value(para,native.Apple.sel(c"setHyphenationFactor:"),0.2f32)
+    native.set(para,c"setLineBreakStrategy:",native.num(1))
+    if centered { native.set(para,c"setAlignment:",native.num(1)) }
+    let a=native.make(c"NSMutableDictionary")
+    let height=native.Apple.d(font,native.Apple.sel(c"ascender"))-native.Apple.d(font,native.Apple.sel(c"descender"))
+    let offset=(line-height)/4.0+(if s.superscript { size*0.36/0.64 } else { 0.0 })
+    native.put(a,"NSBaselineOffset",native.number(offset))
+    native.put(a,"NSParagraphStyle",para)
+    native.put(a,"NSFont",font)
+    native.put(a,"InkRole",native.number(match s.color { .Ink=>0.0,.Muted=>1.0,.Link=>2.0 }))
+    native.put(a,"NSColor",native.color(match s.color { .Ink=>p.ink,.Muted=>p.muted,.Link=>p.link }))
+    if s.code { native.put(a,"InkCode",native.number(1.0)); native.put(a,"NSBackgroundColor",native.color(p.segment)) }
+    if s.link_styled {
+        native.put(a,"NSUnderline",native.number(1.0))
+        native.put(a,"NSUnderlineColor",native.Apple.scalar(native.color(p.link),native.Apple.sel(c"colorWithAlphaComponent:"),0.45))
+    }
+    if s.strike { native.put(a,"NSStrikethrough",native.number(1.0)) }
+    a
+}
+
+pub fn reader_link(doc: markup.RenderedDoc, idx: markup.Utf16Index, link: markup.LinkTarget) -> str {
+    match link {
+        .Chapter { index } => "inkling-chapter:$index"
+        .Done => "inkling-done:"
+        .Finish => "inkling-finish:"
+        .Note { chapter,number } => "inkling-note:$chapter:$number"
+        .Location { chapter,byte } => {
+            for r in doc.runs.view_of() {
+                if r.chapter.to_u64() == chapter && r.source.end > byte {
+                    return "inkling-location:${idx.to_utf16(doc.text,r.rendered.start)+r.rendered_utf16_of(byte)}"
+                }
+            }
+            ""
+        }
+        .External { url } => url.clone()
+    }
+}
+
+pub fn reader_attribute(storage: native.Obj, key: str, attr: native.Obj, r: markup.Utf16Range) needs { native.Apple } {
+    if attr != native.nil() && r.length > 0 {
+        let _=native.msg_four(storage,native.Apple.sel(c"addAttribute:value:range:"),native.string(key),attr,native.num(r.location),native.num(r.length))
+    }
+}
+
+pub fn reader_typeset(doc: markup.RenderedDoc, idx: markup.Utf16Index, job: native.Obj, p: native.Palette)
+    -> native.Obj needs { native.Apple } {
+    let phone=native.phone()
+    let type=native.typography(value(job,"reader.size"),value(job,"reader.spacing"),phone)
+    let face=native.text(node(job,"reader.face"))
+    let result=native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSMutableAttributedString"),c"alloc"),c"initWithString:",native.string(doc.text)))
+    let styles=native.make(c"NSMutableDictionary")
+    let _=native.get(result,c"beginEditing")
+    for s in doc.styles.view_of() {
+        let r=idx.range_to_utf16(doc.text,s.range)
+        if r.length == 0 { continue }
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        let key="${s.paragraph} ${s.face} ${s.color} ${s.size_scale} ${s.bold} ${s.italic} ${s.strike} ${s.code} ${s.link_styled} ${s.superscript} ${s.indent_depth}"
+        let a=node(styles,key)
+        if a == native.nil() { a=reader_style(s,type,phone,face,p); native.put(styles,key,a) }
+        let _=native.msg_three(result,native.Apple.sel(c"addAttributes:range:"),a,native.num(r.location),native.num(r.length))
+        if s.link is .Some(link) {
+            let url=reader_link(doc,idx,link)
+            if !url.is_empty() { reader_attribute(result,"NSLink",native.send(native.Apple.cls(c"NSURL"),c"URLWithString:",native.string(url)),r) }
+        }
+    }
+    let _=native.get(result,c"endEditing")
+    result
+}

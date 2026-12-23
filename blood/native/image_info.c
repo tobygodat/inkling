@@ -19,3 +19,9 @@ void ink_follow(void (^completion)(void *), void *request) { completion(request)
 void *ink_pair_block(void *context, void (*call)(void *, void *, void *)) {
     return Block_copy(^(void *first, void *second){ call(context, first, second); });
 }
+/* UIKit copies actions when it assembles a menu. Carry the action context
+   in its block, where Clang supplies the retain and dispose helpers. */
+typedef void *InkContext __attribute__((NSObject));
+void *ink_context_block(void (*call)(void *), InkContext context) {
+    return Block_copy(^(void *sender){ call(context); });
+}

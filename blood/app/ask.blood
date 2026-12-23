@@ -12,17 +12,9 @@ pub fn ask_selection(db: native.Obj) needs { native.Apple } {
     save(db,"ask.start",0.0)
     save(db,"ask.end",0.0)
     if value(db,"page") == 0.0 { return }
-    let writing = value(db,"tab") == 2.0
-    let view = node(db,if writing { "writer.editor" } else { "reader" })
-    let body = native.text(native.get(native.get(view,c"textStorage"),c"string"))
-    if native.phone() && !writing {
-        let scroll = native.Apple.dimensions(view,native.Apple.sel(c"contentOffset"))
-        let pos = native.Apple.at_point(view,native.Apple.sel(c"closestPositionToPoint:"),native.Size { w: 1.0,h: scroll.h })
-        if pos != native.nil() {
-            let offset = native.msg_two(view,native.Apple.sel(c"offsetFromPosition:toPosition:"),native.get(view,c"beginningOfDocument"),pos).bits()
-            save(db,"ask.offset",std.num.min(offset,markup.utf16_len(body)).to_f64())
-        }
-    }
+    if value(db,"tab")!=2.0 { reader_ask_selection(db); return }
+    let view=node(db,"writer.editor")
+    let body=native.text(native.get(native.get(view,c"textStorage"),c"string"))
     let .Some(r) = selected_bytes(view,body) else { return }
     save(db,"ask.start",r.start.to_f64())
     save(db,"ask.end",r.end.to_f64())
@@ -101,17 +93,9 @@ pub fn ask_action(root: native.Obj, tag: u64) needs { Library,Settings,Events,na
                 if !writer_flush(db) { return }
                 ask_close(db)
                 if value(db,"tab") != t.to_f64() || value(db,"pin") != 0.0 { switch_tab(root,t+1) }
-                save(db,"selection",i.to_f64())
-                save(item,"chapter",c.chapter.to_f64())
-                forget(db,"loaded")
-                let raw = native.text(Library.content(db,t,i))
-                if core.review.valid(raw,c.start,c.end) {
-                    save(item,"fraction",c.start.to_f64()/std.f64.max(1.0,raw.len().to_f64()))
-                }
                 native.put(item,"ask.passage",node(db,"ask.chosen"))
-                refresh(root,false)
-                go(root,1.0)
-                reveal_citation(db,raw,c)
+                reader_drop(db,"reader.key")
+                dispatch(root,1000+i)
                 return
             }
         }
@@ -237,14 +221,27 @@ priv fn transcript(root: native.Obj, p: native.Palette, w: f64, limit: f64, libr
     } else {
         let history = std.json.decode<core.conversation.Conversation>(native.text(node(db,"ask.history"))) ?? core.conversation.Conversation { turns: [] }
         for turn in history.turns {
-            y = ask_label(rows,turn.context,"Inter-Medium",12.0,p.muted,y,w)
-            y = ask_label(rows,turn.asked,"Inter-Medium",15.0,p.ink,y,w)
-            y = ask_label(rows,turn.answer,"SourceSerif4-Regular",18.0,p.ink,y,w)
+            // Keep each question, answer and its own numbered citations
+            // together in the accessibility tree, including repeated numbers.
+            let top=y
+            let group=rows
+            if native.phone() {
+                group=native.view(.Box,native.frame(0.0,top,w,1.0))
+                native.identify(group,"ask-turn","")
+                native.set(group,c"setIsAccessibilityElement:",native.nil())
+                native.set(group,c"setShouldGroupAccessibilityChildren:",native.num(1))
+                native.add(rows,group)
+                y=0.0
+            }
+            y = ask_label(group,turn.context,"Inter-Medium",12.0,p.muted,y,w)
+            y = ask_label(group,turn.asked,"Inter-Medium",15.0,p.ink,y,w)
+            y = ask_label(group,turn.answer,"SourceSerif4-Regular",18.0,p.ink,y,w)
             for c in turn.citations {
                 let label = if c.place.is_empty() { "${c.n}  ${c.title}" } else { "${c.n}  ${c.title} · ${c.place}" }
-                ask_row(root,rows,y,w,label,"citation-${c.n}",std.json.encode(c),520,p)
+                ask_row(root,group,y,w,label,"citation-${c.n}",std.json.encode(c),520,p)
                 y += 80.0
             }
+            if native.phone() { place(group,0.0,top,w,y); y+=top }
             y += 16.0
         }
         if node(db,"ask.stream") != native.nil() {
@@ -315,7 +312,7 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     let toggle = selection || node(db,"ask.omitted") != native.nil()
     let ids = std.json.decode<Vec<str>>(native.text(node(db,"ask.attached"))) ?? []
     let attached = !ids.is_empty() && !adding
-    let recap = !selection && phone && (value(node(db,"loaded"),"chapter") > 0.0 || value(db,"ask.offset") > 0.0)
+    let recap = !selection && phone && value(db,"ask.offset") > value(node(db,"reader.model"),"reader.prose0")
     let typing = phone && native.get(field,c"isFirstResponder").bits() != 0
     let suggestions = page && !busy && !picker && (if phone { !adding && (if typing { blank } else { value(db,"ask.answered") == 0.0 }) } else { adding }) && node(db,"ask.attached") == native.nil() && value(db,"review.active") == 0.0
     let left = if l.compact { 0.0 } else { l.side+l.list }
@@ -421,27 +418,4 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     place(node(db,"ask.b4"),width-80.0,header,64.0,44.0)
     place(node(db,"ask.b5"),16.0,if suggestions { y } else { y+48.0 },w,44.0)
     ask_toolbar(db,p,width,y,Composer { busy,blank,adding,toggle })
-}
-
-pub fn citation_place(item: native.Obj) -> str needs { native.Apple } {
-    if node(item,"ask.passage") == native.nil() { return "" }
-    let c = std.json.decode<core.conversation.Citation>(native.text(node(item,"ask.passage"))) ?? return ""
-    if value(item,"chapter").to_u64() == c.chapter.to_u64() { c.place } else { "" }
-}
-
-/// The shell reader shows a single chapter. Hand off the original source
-/// offsets on the item as well, for a reader rendering all chapters together.
-priv fn reveal_citation(db: native.Obj, raw: str, c: core.conversation.Citation) needs { native.Apple } {
-    let view = node(db,"reader")
-    let body = native.text(native.get(native.get(view,c"textStorage"),c"string"))
-    let start = c.start
-    let end = c.end
-    if raw != body || !core.review.valid(raw,start,end) {
-        if c.words.is_empty() { return }
-        start = body.find(c.words) ?? return
-        end = start+c.words.len()
-    }
-    let .Some(range) = native.convert_range(body,native.Range { location: start,length: end-start },false) else { return }
-    native.Apple.set_range(view,native.Apple.sel(c"scrollRangeToVisible:"),range)
-    save(db,"movedReader",1.0)
 }
