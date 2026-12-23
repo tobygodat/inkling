@@ -341,3 +341,25 @@ still show differences in spacing, controls or styling.
 | Highlights | 130,046 | 90,608 |
 | Appearance | 457,392 | 448,575 |
 | Comfortable Inbox | 289,929 | 250,367 |
+
+### Writer protection and Linux checks at 271aedd
+
+The sync test now follows the editor conflict with a later remote deletion.
+Opening a pinned shortcut left the tab index on Writing while clearing the
+visible page. The old condition allowed the remote deletion, failing the
+file-exists assertion. The saved Writing page now protects the draft until
+it is closed. Tab switching runs the same save guard on a press, a horizontal
+drag and a pinned shortcut.
+
+Linux passed `blood check` and `blood lint` with 13 advisories. Release
+tests passed 22/22 in app, 42/42 in sources and 26/26 in sync. Workspace
+`blood test` reported 259 passed, zero failed and 18 linker refusals
+(1 host, 3 importing_tests, 7 native, 6 pdftext and 1 share).
+These require Apple frameworks or hit the Blood Linux TLS linker issue.
+
+Shell comparisons had zero mismatches across 10,000 page gestures, 10,000
+dock centers, 10,000 scroll steps, four article records and three drafts.
+The artwork restore also passed. Writer replay had zero mismatches in 4,812
+disk comparisons. All three unsigned builds succeeded. Both iPhone app
+and extension plists agreed with the generated App Group entitlement, and
+both Simulator executables contained the rendered entitlement.

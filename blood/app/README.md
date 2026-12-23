@@ -89,8 +89,10 @@ The editor and sync share the index lock. `Shelf.writer` holds it across
 the disk comparison and atomic rename, then schedules sync after a save,
 creation, deletion or restore. Before applying, the main queue reads the
 current editor ID and open page, dirty flag, marked text, review state
-and active Ask request. An open draft is protected from deletion. Unsaved
-or busy drafts defer replacement. The next sync reconciles edits and
+and active Ask request. A dock drag or pin change runs the same checkpoint
+as a tap. While a shortcut covers Writing, the saved Writing page still
+protects its open draft from deletion. Unsaved or busy drafts defer
+replacement. The next sync reconciles edits and
 preserves both bodies in a conflict. A remote change to the clean open
 draft sets `writer.reload`. Applied IDs are also in `account.touched`.
 
@@ -159,7 +161,6 @@ For paired Mac captures, set `INKLING_MAC_LISTS=1` on
 Mac slice and runs Swift's screen and account methods plus the Blood
 offscreen harness. On phone runs, `INKLING_STILLS=1` keeps the attachment
 manifest and PNGs without transferring recordings or result bundles.
-
 
 Set `INKLING_PHONE_SETTINGS=1` on the same runner to run ShellPictures
 and SettingsPictures against both executables. This covers Profile,
