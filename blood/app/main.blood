@@ -54,8 +54,15 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
         if cmd == native.Apple.sel(c"askScrollBegin:") || cmd == native.Apple.sel(c"askScroll:") { ask_scrolled(root,cmd,sender); return }
         if cmd == native.Apple.sel(c"askChanged:") { refresh(root,false); return }
         if cmd == native.Apple.sel(c"writerPaint:") { writer_paint(store(root),sender); return }
-        if cmd == native.Apple.sel(c"writerUndo:") { writer_undo(store(root),sender); return }
-        if cmd == native.Apple.sel(c"writerFlush:") { let _ = writer_flush(store(root)); return }
+        if cmd == native.Apple.sel(c"writerUndo:") { writer_undo(root,sender); return }
+        if cmd == native.Apple.sel(c"writerEdit:") { writer_edited(root,native.get(sender,c"object")); return }
+        if cmd == native.Apple.sel(c"writerCount:") { writer_count(store(root)); return }
+        if cmd == native.Apple.sel(c"writerSave:") { writer_save(store(root)); return }
+        if cmd == native.Apple.sel(c"writerFlush:") {
+            if sender == root && native.phone() && native.snapshots() { phone_exits(root); return }
+            let _ = writer_flush(store(root))
+            return
+        }
         for name in [c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:"] {
             if cmd == native.Apple.sel(name) {
                 let view = if native.phone() { sender } else { native.get(sender,c"object") }
@@ -72,7 +79,7 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
             if value(store(root),"layout") == 0.0 { render_rows(root,false) }
         } else if cmd == native.Apple.sel(c"scrollViewDidScroll:") {
             let db = store(root)
-            if sender == node(db,"writer.editor") { return }
+            if sender == node(db,"writer.editor") || sender == node(db,"ask.field") { return }
             if sender == node(db,"sites") || sender == node(db,"chips") {
                 if value(db,"layout") == 0.0 { site_rows(root,sender == node(db,"chips")) }
                 return
@@ -114,10 +121,20 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock,
     if tag>=1000 || (tag>=10 && tag<=12) || tag<=3 { remember(db) }
     if tag >= 500 && tag < 600 { ask_action(root,tag); refresh(root,false); return }
     if tag >= 410 && tag < 500 { review_action(db,tag); refresh(root,false); return }
-    if tag >= 400 && tag <= 405 { writer_action(root,tag); refresh(root,false); return }
-    if value(db,"tab") == 2.0 && (tag == 4 || tag >= 1000 || tag == 20) {
+    if tag >= 400 && tag <= 406 { writer_action(root,tag); refresh(root,false); return }
+    if value(db,"tab") == 2.0 && (tag <= 5 || tag >= 1000 || tag == 20 || (tag >= 10 && tag <= 12) || (tag >= 64 && tag <= 66)) {
+        // A flush may move the edited row to the top. Capture the destination
+        // by identity before doing anything that can reorder the list.
+        let target = if tag >= 1000 { entry(db,2,tag-1000) } else if tag >= 10 && tag <= 12 { entry(db,2,tag-10) } else { native.nil() }
+        let destination = native.text(node(target,"id"))
+        if !writer_leave(db) { return }
         let _ = native.get(node(db,"writer.editor"),c"resignFirstResponder")
-        if !writer_flush(db) { return }
+        if !destination.is_empty() {
+            select_draft(db,destination)
+            refresh(root,false)
+            go(root,1.0)
+            return
+        }
     }
     if filter_action(db,tag) {
         refresh(root,false)
@@ -144,7 +161,7 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
     if cls == native.nil() {
         cls = native.subclass(if native.phone() { c"UIView" } else { c"NSView" }, c"InkShell")
         if cls != native.nil() {
-            for selector in [c"providerChanged:",c"commitModel:",c"modelEnded:",c"profileSearch:",c"rowSwipe:",c"linkChanged:",c"sourceChanged:",c"itemSearch:",c"samplePan:",c"profileHold:",c"accountTick:",c"accountActive:",c"accountInactive:",c"askScrollBegin:",c"askScroll:",c"writerPaint:",c"writerUndo:",c"reviewTapped:",c"writerSwipe:",c"askChanged:",c"writerFlush:",c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:"] {
+            for selector in [c"writerEdit:",c"writerCount:",c"writerSave:",c"providerChanged:",c"commitModel:",c"modelEnded:",c"profileSearch:",c"rowSwipe:",c"linkChanged:",c"sourceChanged:",c"itemSearch:",c"samplePan:",c"profileHold:",c"accountTick:",c"accountActive:",c"accountInactive:",c"askScrollBegin:",c"askScroll:",c"writerPaint:",c"writerUndo:",c"reviewTapped:",c"writerSwipe:",c"askChanged:",c"writerFlush:",c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:"] {
                 if !native.method(cls, selector, Events.event(), c"v@:@") { return native.nil() }
             }
             if !native.phone() && !native.method(cls,c"textView:doCommandBySelector:",Events.review_command(),c"B@:@:") { return native.nil() }

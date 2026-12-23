@@ -61,9 +61,10 @@ pub fn ask_job(root: native.Obj, question: str, kind: u64) needs { Library,nativ
     let row = value(db,"selection").to_u64()
     let page = value(db,"page") > 0.0 && value(db,"pin") == 0.0 && node(db,"loaded") != native.nil()
     let writing = page && tab == 2
+    if writing && !writer_leave(db) { return }
     let edit = if kind >= 513 { 0u64 } else { kind }
     if kind >= 513 {
-        if !page || writing { return }
+        if !page || writing || node(node(db,"reader.model"),"reader.text") == native.nil() || node(node(db,"reader.model"),"reader.ticket") != node(db,"reader.ticket") { return }
         native.put(job,"ask.book",node(node(db,"loaded"),"id"))
         save(job,"ask.chapter",value(node(db,"loaded"),"chapter"))
         save(job,"ask.shortcut",kind.to_f64())
@@ -77,7 +78,7 @@ pub fn ask_job(root: native.Obj, question: str, kind: u64) needs { Library,nativ
         }
         if core.question.is_edit(question,!core.question.named(question,titles).is_empty()) { edit = 4 }
     }
-    if edit != 0 && (!writing || value(db,"review.active") != 0.0 || !writer_flush(db)) { return }
+    if edit != 0 && (!writing || value(db,"review.active") != 0.0) { return }
     let chapter = native.text(node(node(db,"loaded"),"ask.chapterTitle"))
     let label = if page {
         let title = Library.name(db,tab,row)
@@ -85,26 +86,23 @@ pub fn ask_job(root: native.Obj, question: str, kind: u64) needs { Library,nativ
     } else { ["Inbox","Library","Writing"][tab].clone() }
     native.put(job,"ask.context",native.string(label))
     if page {
-        let body = if writing { native.text(node(db,"content")) } else { reader_ask_body(db) }
         if edit != 0 {
             native.put(job,"ask.body",node(db,"writer.disk"))
             native.put(job,"writer.id",node(db,"writer.id"))
             save(job,"ask.start",value(db,"ask.start"))
             save(job,"ask.end",value(db,"ask.end"))
         } else {
-            let selection = native.text(node(db,"ask.selection"))
-            let about = if selection.is_empty() { body } else { selection.clone() }
-            let limit = if !selection.is_empty() { 4000u64 } else if writing { 8000u64 } else { 1200u64 }
-            let start = 0u64
-            let end = about.floor_char_boundary(std.num.min(about.len(),start+limit))
-            native.put(job,"ask.body",native.string(about[start..end]))
+            let selection = node(db,"ask.selection")
+            let about = if selection != native.nil() { question_prefix(selection,4000) }
+                else if writing { question_prefix(node(db,"writer.disk"),8000) }
+                else { native.string(question_window(native.get(node(node(db,"reader.model"),"reader.text"),c"string"),value(db,"ask.offset").to_u64())) }
+            native.put(job,"ask.body",about)
         }
     }
     save(job,"ask.kind",edit.to_f64())
     if edit != 0 {
         forget(db,"writer.notice")
         save(db,"review.active",1.0)
-        save(db,"review.version",value(db,"review.version")+1.0)
         save(db,"asking",0.0)
         save(db,"review.words",0.0)
         native.set(node(db,"writer.editor"),c"setEditable:",native.nil())
@@ -147,7 +145,7 @@ pub layer Stream(job: native.Obj, output: native.Obj): core.ai.Events needs { na
     }
 }
 
-pub fn ask_work(job: native.Obj, output: native.Obj) needs { native.Apple,core.ai.Events,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Env,host.Secrets,host.Http } fails { core.ask.BadRequest,core.ask.AnswerError,core.ai.Provider } {
+pub fn ask_work(job: native.Obj, output: native.Obj) needs { native.Apple,Events,core.ai.Events,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Env,host.Secrets,host.Http } fails { core.ask.BadRequest,core.ask.AnswerError,core.ai.Provider } {
     let dir = directory(job)
     let settings = core.store.Settings.load(dir)
     native.put(output,"ask.provider",native.string(settings.provider.label()))
@@ -156,6 +154,10 @@ pub fn ask_work(job: native.Obj, output: native.Obj) needs { native.Apple,core.a
     if value(job,"ask.kind") != 0.0 {
         let request = job_request(job)?
         let backend = if fake { core.ai.Backend.Fake { text: request.fake_answer(),delay_ms: 0 } } else { core.store.backend_for_request(settings,request)? }
+        // Swift records the edit when the session opens. Stream failures or
+        // later cancellation must not erase this history or create another turn.
+        save(output,"ask.started",1.0)
+        native.post(native.Apple.auto(native.get(output,c"copy")),Events.ask_reply())
         core.ai.start(request.prompt(),backend)
         if core.ai.Events.cancelled() || node(output,"ask.problem") != native.nil() { return }
         let review = request.review(native.text(node(output,"ask.answer")))?
@@ -200,11 +202,12 @@ pub fn ask_worker(move job: native.Obj) {
         defer native.Apple.release(job)
         let output = native.Apple.auto(native.get(job,c"mutableCopy"))
         native.put(output,"ask.answer",native.make(c"NSMutableString"))
+        save(output,"ask.made",std.sys.Clock.wall().ns.to_f64()/1000000.0)
         provide { Stream(job,output) } {
             try { ask_work(job,output)? } catch {
                 core.ai.Provider.Claude | core.ai.Provider.Gemini | core.ai.Provider.ChatGpt => {
                     save(output,"ask.missing",1.0)
-                    native.put(output,"ask.problem",native.string("Add your ${native.text(node(output,"ask.provider"))} API key in Settings."))
+                    native.put(output,"ask.problem",native.string("Add your ${native.text(node(output,"ask.provider"))} API key in Settings before asking."))
                 },
                 core.ask.BadRequest.EmptySelection => native.put(output,"ask.problem",native.string("Select a word or phrase first.")),
                 core.ask.BadRequest.EmptyInstruction | core.ask.BadRequest.OutOfRange => native.put(output,"ask.problem",native.string("The text changed under the request.")),
@@ -212,7 +215,7 @@ pub fn ask_worker(move job: native.Obj) {
                 core.ask.AnswerError.NoAlternatives | core.ask.AnswerError.NotAList => native.put(output,"ask.problem",native.string("The model found no other words for this.")),
             }
         }
-        save(output,"ask.made",std.sys.Clock.wall().ns.to_f64()/1000000.0)
+        save(output,"ask.finished",1.0)
         native.post(output,Events.ask_reply())
     }
 }
@@ -231,8 +234,17 @@ pub fn ask_reply(move job: native.Obj) {
             refresh(root,false)
             return
         }
+        if edit && value(job,"ask.finished") == 0.0 {
+            let version = value(db,"review.version").to_u64()+1
+            save(db,"review.version",version.to_f64())
+            keep_turn(db,job,"Version $version is in the draft to review.",true)
+            return
+        }
         ask_stop(db)
         if edit {
+            if value(job,"ask.started") == 0.0 && node(job,"ask.problem") != native.nil() {
+                keep_turn(db,job,native.text(node(job,"ask.problem")),true)
+            }
             if native.text(node(job,"writer.id")) != native.text(node(db,"writer.id")) || native.text(node(job,"ask.body")) != native.text(node(db,"writer.disk")) {
                 save(db,"review.active",0.0)
                 native.put(db,"writer.notice",native.string("The draft changed. Ask again to review it."))
@@ -252,17 +264,19 @@ pub fn ask_reply(move job: native.Obj) {
                 save(db,"asking",1.0)
             }
             native.put(db,if edit && value(job,"ask.missing") == 0.0 { "writer.notice" } else { "ask.problem" },node(job,"ask.problem"))
-        } else {
-            let version = value(db,"review.version").to_u64()
-            let answer = if edit { "Version $version is in the draft to review." } else { core.words.trim(native.text(node(job,"ask.answer"))) }
-            let turn = core.conversation.Turn { asked: native.text(node(job,"ask.question")),context: native.text(node(job,"ask.context")),answer,edit,
-                citations: std.json.decode<Vec<core.conversation.Citation>>(native.text(node(job,"ask.cited"))) ?? [],made: value(job,"ask.made").to_u64() }
-            native.put(db,"ask.turn",native.string(std.json.encode(turn)))
-            if !Library.writer(db,.Append) { native.put(db,"ask.problem",native.string("Couldn’t save this conversation.")) }
-            save(db,"ask.answered",1.0)
-            if value(job,"ask.shortcut") == 0.0 { forget(db,"ask.attached") }
-            if value(job,"ask.shortcut") == 0.0 && (value(job,"ask.kind") == 0.0 || value(job,"ask.kind") == 4.0) { text(node(db,"ask.field"),native.string("")) }
+        } else if !edit {
+            keep_turn(db,job,core.words.trim(native.text(node(job,"ask.answer"))),false)
         }
         refresh(root,false)
     }
+}
+
+priv fn keep_turn(db: native.Obj, job: native.Obj, answer: str, edit: bool) needs { Library,native.Apple } {
+    let turn = core.conversation.Turn { asked: native.text(node(job,"ask.question")),context: native.text(node(job,"ask.context")),answer: answer.clone(),edit,
+        citations: std.json.decode<Vec<core.conversation.Citation>>(native.text(node(job,"ask.cited"))) ?? [],made: value(job,"ask.made").to_u64() }
+    native.put(db,"ask.turn",native.string(std.json.encode(turn)))
+    if !Library.writer(db,.Append) { native.put(db,"ask.problem",native.string("Couldn’t save this conversation.")) }
+    save(db,"ask.answered",1.0)
+    if value(job,"ask.shortcut") == 0.0 && !edit { forget(db,"ask.attached") }
+    if value(job,"ask.shortcut") == 0.0 && (value(job,"ask.kind") == 0.0 || value(job,"ask.kind") == 4.0) { text(node(db,"ask.field"),native.string("")) }
 }

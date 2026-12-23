@@ -1,0 +1,167 @@
+namespace app
+
+priv fn saved_draft(db: native.Obj, id: str) -> Option<str> needs { native.Apple } {
+    let path = "${directory(db)}/documents/$id.md"
+    let data = native.send(native.Apple.cls(c"NSData"),c"dataWithContentsOfFile:",native.string(path))
+    if data == native.nil() { return .None }
+    .Some(std.text.from_utf8(native.bytes(data)) ?? return .None)
+}
+
+pub fn proof_type(editor: native.Obj, words: str, marked: bool) needs { native.Apple } {
+    let end = native.Range { location: native.get(native.get(editor,c"textStorage"),c"length").bits(),length: 0 }
+    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),end)
+    if marked {
+        native.Apple.marked(editor,native.Apple.sel(c"setMarkedText:selectedRange:replacementRange:"),native.string(words),native.Range { location: markup.utf16_len(words),length: 0 },end)
+    } else {
+        native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),native.string(words),end)
+    }
+}
+
+pub fn proof_wait(seconds: f64) needs { native.Apple } {
+    let run_loop = native.get(native.Apple.cls(c"NSRunLoop"),c"currentRunLoop")
+    let until = native.Apple.scalar(native.Apple.cls(c"NSDate"),native.Apple.sel(c"dateWithTimeIntervalSinceNow:"),seconds)
+    native.set(run_loop,c"runUntilDate:",until)
+}
+
+/// The parent kills this process after the marker, without running any
+/// shutdown code. Inspect the actual Markdown from outside the process.
+pub fn burst_proof(root: native.Obj) -> u8 needs { Library,Settings,Events,native.Apple,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    dispatch(root,400)
+    let editor = node(db,"writer.editor")
+    let id = native.text(node(db,"writer.id"))
+    proof_type(editor,"kept 🌊",false)
+    if value(db,"writer.dirty") == 0.0 { return 73 }
+    if saved_draft(db,id) != .Some("") { return 77 }
+    proof_wait(0.75)
+    if saved_draft(db,id) != .Some("kept 🌊") { return 74 }
+    for word in [" this"," burst"," may"," be"," lost"] { proof_type(editor,word,false) }
+    let _ = native.msg_two(native.data(id),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/burst"),native.num(1))
+    proof_wait(2.0)
+    75
+}
+
+pub fn exit_proof(root: native.Obj) -> bool needs { Library,Settings,Events,native.Apple,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    let editor = node(db,"writer.editor")
+    let center = native.get(native.Apple.cls(c"NSNotificationCenter"),c"defaultCenter")
+    let report = ""
+    let ok = true
+    dispatch(root,3)
+    for i in 0u64..3 {
+        let id = ["bom","nul","crlf"][i].clone()
+        let before = saved_draft(db,id) ?? return false
+        let rows = native.get(node(db,"items2"),c"count").bits()
+        select_draft(db,id)
+        go(root,1.0)
+        proof_type(editor,"z",false)
+        dispatch(root,20)
+        let pass = saved_draft(db,id) == .Some("${before}z") && native.text(node(db,"writer.id")) == id && native.get(node(db,"items2"),c"count").bits() == rows
+        report.push("roundtrip $id: $pass\n")
+        if !pass { ok = false }
+    }
+    for marked in [false,true] {
+        for kind in ["switch","back","tab","ask","review","resign","terminate","close","quit"] {
+            dispatch(root,400)
+            let id = native.text(node(db,"writer.id"))
+            let words = if marked { "にほん" } else { "ink" }
+            proof_type(editor,words,marked)
+            let disk = saved_draft(db,id) ?? "missing"
+            let pending = value(db,"writer.dirty") == 1.0 && disk.is_empty() && (!marked || composing(editor))
+            if !pending { report.push("before $kind: disk ${std.json.encode(disk)}, dirty ${value(db,"writer.dirty")}\n") }
+            match kind {
+                "switch" => dispatch(root,1001),
+                "back" => dispatch(root,20),
+                "tab" => dispatch(root,1),
+                "ask" => dispatch(root,4),
+                "review" => dispatch(root,510),
+                "close" => { let _ = native.send(root,c"windowShouldClose:",native.get(root,c"window")) },
+                "quit" => { let _ = native.send(root,c"applicationShouldTerminate:",native.get(native.Apple.cls(c"NSApplication"),c"sharedApplication")) },
+                _ => {
+                    let event = if kind == "resign" { "NSApplicationWillResignActiveNotification" } else { "NSApplicationWillTerminateNotification" }
+                    let _ = native.msg_two(center,native.Apple.sel(c"postNotificationName:object:"),native.string(event),native.nil())
+                },
+            }
+            let kept = saved_draft(db,id) == .Some(words.clone())
+            report.push("marked $marked $kind pending $pending kept $kept\n")
+            if !kept || !pending { ok = false }
+            if composing(editor) { let _ = native.get(editor,c"unmarkText") }
+            if kind == "ask" { dispatch(root,500) }
+            if kind == "review" { dispatch(root,410) }
+        }
+    }
+    let conflict = conflict_proof(root)
+    report.push("remote replacement, matching update, blocked write, quit and retry: $conflict\n")
+    if !conflict { ok = false }
+    let _ = native.msg_two(native.data(report),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/exits.txt"),native.num(1))
+    ok
+}
+
+/// Invoked once by the separate Simulator proof. The published journeys
+/// launch without this flag. Run on a focused UIKit editor before autosave.
+pub fn phone_exits(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let editor = node(db,"writer.editor")
+    let id = native.text(node(db,"writer.id"))
+    let expected = saved_draft(db,id) ?? return
+    let log = ""
+    for marked in [false,true] {
+        for name in ["UIApplicationWillResignActiveNotification","UIApplicationDidEnterBackgroundNotification","UIApplicationWillTerminateNotification"] {
+            let end = native.get(native.get(editor,c"textStorage"),c"length").bits()
+            native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: end,length: 0 })
+            let word = if marked { "にほん" } else { "ink" }
+            if marked {
+                native.Apple.attributes(editor,native.Apple.sel(c"setMarkedText:selectedRange:"),native.string(word),native.Range { location: 3,length: 0 })
+            } else { native.set(editor,c"insertText:",native.string(word)) }
+            let pending = value(db,"writer.dirty") == 1.0 && saved_draft(db,id) == .Some(expected.clone()) && (!marked || composing(editor))
+            expected.push(word)
+            native.notify(name,native.get(native.Apple.cls(c"UIApplication"),c"sharedApplication"))
+            let kept = saved_draft(db,id) == .Some(expected.clone())
+            log.push("$name marked $marked pending $pending kept $kept\n")
+            if marked { let _ = native.get(editor,c"unmarkText") }
+        }
+    }
+    let _ = native.msg_two(native.data(log),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/phone-exits.txt"),native.num(1))
+}
+
+/// Force an incoming file replacement during the idle timer, then a failed
+/// atomic write. Neither the catalog reload nor a failed quit can take the
+/// editor away from the local draft.
+priv fn conflict_proof(root: native.Obj) -> bool needs { Library,Settings,Events,native.Apple,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    dispatch(root,400)
+    let editor = node(db,"writer.editor")
+    let old = native.text(node(db,"writer.id"))
+    let dir = "${directory(db)}/documents"
+    proof_type(editor,"local",false)
+    let path = native.string("$dir/$old.md")
+    if native.msg_two(native.data("remote"),native.Apple.sel(c"writeToFile:atomically:"),path,native.num(1)).bits() == 0 { return false }
+    save(db,"writer.reload",1.0)
+    refresh(root,false)
+    let id = native.text(node(db,"writer.id"))
+    if old == id || saved_draft(db,old) != .Some("remote") || saved_draft(db,id) != .Some("local") || writer_body(db) != .Some("local") { return false }
+    let rows = native.get(node(db,"items2"),c"count").bits()
+    proof_type(editor," again",false)
+    let local = native.string("$dir/$id.md")
+    if native.msg_two(native.data("local again"),native.Apple.sel(c"writeToFile:atomically:"),local,native.num(1)).bits() == 0 { return false }
+    if !writer_flush(db) || native.text(node(db,"writer.id")) != id || native.get(node(db,"items2"),c"count").bits() != rows { return false }
+    let files = native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager")
+    // Atomic writes now use unique names. Block creation in this temporary
+    // directory while still allowing the editor to read the original.
+    let folder = native.string(dir)
+    let attrs = native.msg_two(files,native.Apple.sel(c"attributesOfItemAtPath:error:"),folder,native.nil())
+    let mode = node(attrs,"NSFilePosixPermissions")
+    if mode == native.nil() { return false }
+    let changes = native.make(c"NSMutableDictionary")
+    let apply = native.Apple.sel(c"setAttributes:ofItemAtPath:error:")
+    native.put(changes,"NSFilePosixPermissions",native.number(365.0))
+    if native.msg_three(files,apply,changes,folder,native.nil()).bits() == 0 { return false }
+    proof_type(editor,"!",false)
+    dispatch(root,1)
+    let held = value(db,"tab") == 2.0 && writer_body(db) == .Some("local again!") && saved_draft(db,id) == .Some("local again")
+    let refused = native.send(root,c"applicationShouldTerminate:",native.get(native.Apple.cls(c"NSApplication"),c"sharedApplication")).bits() == 0
+    native.put(changes,"NSFilePosixPermissions",mode)
+    if native.msg_three(files,apply,changes,folder,native.nil()).bits() == 0 || !held || !refused { return false }
+    dispatch(root,402)
+    saved_draft(db,id) == .Some("local again!") && saved_draft(db,old) == .Some("remote") && value(db,"writer.dirty") == 0.0
+}

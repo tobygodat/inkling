@@ -3,8 +3,9 @@ namespace app
 pub fn writer_mount(root: native.Obj) needs { native.Apple } {
     let db = store(root)
     let page = box(db,node(db,"detail"),"writer.page")
-    let editor = native.send(native.platform(c"NSTextView",c"UITextView"),c"textViewUsingTextLayoutManager:",native.num(1))
+    let editor = native.send(writer_class(),c"textViewUsingTextLayoutManager:",native.num(1))
     native.put(db,"writer.editor",editor)
+    quote_layout(root,editor)
     native.identify(editor,"editor","Editor")
     native.set(editor,c"setSelectable:",native.num(1))
     let container = native.get(editor,c"textContainer")
@@ -14,6 +15,7 @@ pub fn writer_mount(root: native.Obj) needs { native.Apple } {
     if native.phone() {
         if native.snapshots() {
             let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"),c"processInfo"),c"environment")
+            if node(env,"INKLING_WRITER_EXITS") != native.nil() && node(env,"INKLING_DATA_DIR") != native.nil() { save(db,"writer.prove",1.0) }
             if node(env,"INKLING_PROBE_OUT") != native.nil() { native.put(db,"writer.probe",node(env,"INKLING_PROBE_OUT")) }
         }
         native.add(page,editor)
@@ -34,10 +36,23 @@ pub fn writer_mount(root: native.Obj) needs { native.Apple } {
         native.put(db,"writer.look",bar_button(root,"writing-appearance","Appearance","textformat.size",21))
         let buttons = native.make(c"NSMutableArray")
         native.set(buttons,c"addObject:",bar_button(root,"new-document","New Document","square.and.pencil",400))
-        native.set(buttons,c"addObject:",native.send(node(db,"listButtons"),c"objectAtIndex:",native.num(1)))
+        native.set(buttons,c"addObject:",bar_button(root,"list-search","Search","magnifyingglass",41))
         native.put(db,"writer.buttons",buttons)
-        let close = button(root,node(db,"list"),"writer.close","Done",403)
-        native.identify(close,"close-search","Close search")
+        let slot = native.view(.Box,native.frame(0.0,0.0,300.0,44.0))
+        native.put(db,"writer.searchSlot",slot)
+        let clear = tool_button(root,slot,"writer.clear","clear-draft-search","Clear search",406)
+        hidden(clear,true)
+        native.put(db,"writer.searchPadding",native.view(.Box,native.frame(0.0,0.0,44.0,44.0)))
+        let left = native.view(.Box,native.frame(0.0,0.0,38.0,44.0))
+        native.put(db,"writer.searchLeft",left)
+        let lens = native.view(.Image,native.frame(12.0,12.0,20.0,20.0))
+        native.add(left,lens)
+        native.set(lens,c"setImage:",native.send(native.Apple.cls(c"UIImage"),c"systemImageNamed:",native.string("magnifyingglass")))
+        native.set(lens,c"setContentMode:",native.num(1))
+        native.put(db,"writer.lens",lens)
+        let close = bar_button(root,"close-search","Close search","xmark",403)
+        native.set(close,c"setHidesSharedBackground:",native.nil())
+        native.put(db,"writer.close",close)
     } else {
         let scroll = native.view(.Scroll,native.frame(0.0,0.0,400.0,400.0))
         native.add(page,scroll)
@@ -70,11 +85,16 @@ pub fn writer_mount(root: native.Obj) needs { native.Apple } {
     let undo = button(root,node(db,"list"),"writer.undo","Document deleted    Undo",405)
     native.identify(undo,"undo-delete-doc","Undo")
     native.set(editor,c"setDelegate:",root)
+    native.observe(root,c"writerEdit:","NSTextStorageDidProcessEditingNotification",native.get(editor,c"textStorage"))
+    if native.phone() && node(db,"writer.probe") != native.nil() {
+        let link = native.msg_two(native.Apple.cls(c"CADisplayLink"),native.Apple.sel(c"displayLinkWithTarget:selector:"),root,native.Apple.sel(c"writerPaint:"))
+        let _ = native.msg_two(link,native.Apple.sel(c"addToRunLoop:forMode:"),native.get(native.Apple.cls(c"NSRunLoop"),c"mainRunLoop"),native.common_modes())
+    }
     for event in ["NSUndoManagerDidUndoChangeNotification","NSUndoManagerDidRedoChangeNotification"] {
         native.observe(root,c"writerUndo:",event,native.nil())
     }
     for name in if native.phone() { ["UIApplicationWillResignActiveNotification","UIApplicationDidEnterBackgroundNotification","UIApplicationWillTerminateNotification"] }
-        else { ["NSApplicationWillTerminateNotification","NSWindowWillCloseNotification","NSApplicationWillResignActiveNotification"] } {
+        else { ["NSApplicationWillTerminateNotification","NSApplicationDidResignActiveNotification","NSApplicationWillResignActiveNotification"] } {
         native.observe(root,c"writerFlush:",name,native.nil())
     }
 }
@@ -88,18 +108,67 @@ pub fn writer_body(db: native.Obj) -> Option<str> needs { native.Apple } {
 
 priv fn status_line(db: native.Obj, body: str, saved: bool) needs { native.Apple } {
     let count = draft_words(body)
-    let state = if saved { "Saved" } else { "Couldn’t save" }
+    save(db,"writer.count",count.to_f64())
+    text(node(db,"writer.title"),native.string(draft_title(body)))
+    writer_status(db,if saved { "Saved" } else { "Couldn’t save" })
+}
+
+priv fn writer_status(db: native.Obj, state: str) needs { native.Apple } {
+    let count = value(db,"writer.count").to_u64()
     let line = if count == 1 { "$state · 1 word" } else { "$state · $count words" }
     let v = node(db,"writer.status")
     text(v,native.string(line))
     native.identify(v,"writing-status",line)
-    text(node(db,"writer.title"),native.string(draft_title(body)))
 }
 
-/// Keep the pending immutable string alive until rename succeeds. Never read a
-/// marked range as committed text, or write a review preview to the draft.
+/// Cancel only our own timers. The delayed selectors run on the same main
+/// thread as text storage. A successful synchronous flush makes them no-ops.
+pub fn writer_dirty(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    if value(db,"writer.dirty") == 0.0 || node(db,"writer.pending") != native.nil() {
+        writer_status(db,"Editing")
+        forget(db,"writer.notice")
+        hidden(node(db,"writer.message"),true)
+    }
+    forget(db,"writer.pending")
+    save(db,"writer.dirty",1.0)
+    for i in 0u64..2 {
+        let sel = native.Apple.sel(if i == 0 { c"writerCount:" } else { c"writerSave:" })
+        let _ = native.msg_three(native.Apple.cls(c"NSObject"),native.Apple.sel(c"cancelPreviousPerformRequestsWithTarget:selector:object:"),root,sel,native.nil())
+        native.Apple.delayed(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),sel,native.nil(),if i == 0 { 0.45 } else { 0.5 })
+    }
+}
+
+pub fn writer_count(db: native.Obj) needs { native.Apple } {
+    if value(db,"writer.dirty") == 0.0 { return }
+    let .Some(body) = writer_body(db) else { return }
+    save(db,"writer.count",draft_words(body).to_f64())
+    text(node(db,"writer.title"),native.string(draft_title(body)))
+    writer_status(db,"Editing")
+}
+
+pub fn writer_save(db: native.Obj) needs { Library,native.Apple } {
+    // Never end an input method's session on its timer. Save the same visible
+    // text Swift pulls from TextKit, including provisional input on a pause.
+    let _ = writer_flush(db)
+}
+
+/// Ending a draft or starting a review must leave the input method behind
+/// before the next document takes ownership of this text storage.
+pub fn writer_leave(db: native.Obj) -> bool needs { Library,native.Apple } {
+    let editor = node(db,"writer.editor")
+    if composing(editor) {
+        save(db,"writer.dirty",1.0)
+        let _ = native.get(editor,c"unmarkText")
+    }
+    writer_flush(db)
+}
+
+/// An explicit exit also snapshots marked text, even before the editor's
+/// change callback. Keep the immutable string until the rename succeeds.
 pub fn writer_flush(db: native.Obj) -> bool needs { Library,native.Apple } {
-    if composing(node(db,"writer.editor")) { return false }
+    if node(db,"writer.disk") == native.nil() { return value(db,"writer.dirty") == 0.0 }
+    if composing(node(db,"writer.editor")) { save(db,"writer.dirty",1.0) }
     if value(db,"writer.dirty") == 0.0 { return true }
     let .Some(body) = writer_body(db) else { return false }
     native.put(db,"writer.pending",native.string(body))
@@ -136,15 +205,27 @@ pub fn writer_event(root: native.Obj, cmd: native.Obj) needs { Library,native.Ap
     let began = cmd == native.Apple.sel(c"textViewDidBeginEditing:") || cmd == native.Apple.sel(c"textDidBeginEditing:")
     let ended = cmd == native.Apple.sel(c"textViewDidEndEditing:") || cmd == native.Apple.sel(c"textDidEndEditing:")
     if began || ended {
+        if !native.phone() {
+            // Programmatic insertions can produce a transient begin/end
+            // pair. Like WritingTextView, reveal syntax only for the caret.
+            if began && native.get(native.get(editor,c"window"),c"firstResponder") != editor { return }
+            if ended && value(db,"writer.focus") == 0.0 { return }
+        }
         save(db,"writer.focus",if began { 1.0 } else { 0.0 })
         if native.phone() { nav_items(db,value(db,"target") == 1.0) }
+        if began && value(db,"writer.prove") == 1.0 {
+            save(db,"writer.prove",0.0)
+            native.Apple.delayed(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"writerFlush:"),root,0.1)
+        }
     }
-    if cmd == native.Apple.sel(c"textViewDidChange:") || cmd == native.Apple.sel(c"textDidChange:") {
-        save(db,"writer.dirty",1.0)
+    if value(db,"writer.dirty") == 0.0 && (cmd == native.Apple.sel(c"textViewDidChange:") || cmd == native.Apple.sel(c"textDidChange:")) {
+        writer_dirty(root)
     }
-    if composing(editor) { return }
-    let _ = writer_flush(db)
-    if writer_body(db) is .Some(body) { restyle(db,body,false) }
+    // AppKit ends transient non-first-responder edits immediately, including
+    // each insertText from an automation client. Window/app exits have their
+    // own observers. UIKit's Done ends the actual focused editing session.
+    if ended && native.phone() && !composing(editor) { let _ = writer_flush(db) }
+    if !composing(editor) { style_changes(db) }
 }
 
 pub fn writer_replace(db: native.Obj, body: str, external: bool) needs { native.Apple,Library } {
@@ -155,7 +236,7 @@ pub fn writer_replace(db: native.Obj, body: str, external: bool) needs { native.
     native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: 0,length: 0 })
     native.Apple.set_range(editor,native.Apple.sel(c"scrollRangeToVisible:"),native.Range { location: 0,length: 0 })
     save(db,"writer.styling",0.0)
-    restyle(db,body,true)
+    restyle(db,body)
     if external {
         save(db,"writer.dirty",1.0)
         let _ = writer_flush(db)
@@ -163,6 +244,17 @@ pub fn writer_replace(db: native.Obj, body: str, external: bool) needs { native.
 }
 
 pub fn writer_nav(db: native.Obj, item: native.Obj, page: bool) needs { native.Apple } {
+    if !page && draft_search(db) {
+        let slot = node(db,"writer.searchSlot")
+        if node(db,"navState") == slot { return }
+        native.put(db,"navState",slot)
+        native.set(item,c"setTitle:",native.string(""))
+        native.set(item,c"setLeftBarButtonItem:",native.nil())
+        native.set(item,c"setRightBarButtonItems:",native.nil())
+        native.set(item,c"setRightBarButtonItem:",node(db,"writer.close"))
+        native.set(item,c"setTitleView:",slot)
+        return
+    }
     let valid = node(db,"writer.disk") != native.nil()
     let key = if value(db,"writer.focus") == 1.0 { "writer.done" } else { "writer.look" }
     let desired = if !page { node(db,"writer.buttons") } else if valid { node(db,key) } else { node(db,"writer.retry") }
@@ -194,25 +286,11 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     hidden(start,!writing || native.get(node(db,"items2"),c"count").bits() > 0)
     place(start,(l.list-180.0)/2.0,(l.foot-l.top)/2.0+40.0,180.0,48.0)
     tint(start,p,true)
-    let search = node(db,"search")
-    native.set(search,if native.phone() { c"setPlaceholder:" } else { c"setPlaceholderString:" },native.string(if native.phone() { if writing { "Search drafts" } else { "Titles, authors and sites" } } else { if writing { "       Search drafts" } else { "       Titles, authors and sites" } }))
-    native.identify(search,if writing { "list-search" } else { "search" },"Search")
-    if native.phone() {
-        native.set(search,c"setReturnKeyType:",native.num(if writing { 6 } else { 0 }))
-        hidden(node(db,"writer.close"),!writing || value(db,"searching") == 0.0)
-        if writing {
-            place(search,14.0,2.0,l.list-90.0,44.0)
-            place(node(db,"writer.close"),l.list-72.0,2.0,64.0,44.0)
-            tint(node(db,"writer.close"),p,false)
-        }
-    } else {
-        let add = node(db,"add")
-        native.identify(add,if writing { "new-document" } else { "add" },if writing { "New Document" } else { "Save Link" })
-        native.set(add,c"setTag:",native.num(if writing { 400 } else { 40 }))
-    }
+    writer_search(db,l,p,writing)
     for key in ["reader","paper","byline","listen","highlights","readerRule"] { hidden(node(db,key),writing) }
     if !writing { return }
     let detail = node(db,"detail")
+    if solo_review(db) { place(detail,0.0,l.top,l.width,l.height-l.top) }
     let w = bounds(detail).w
     let h = bounds(detail).h-(if native.phone() { 0.0 } else { 54.0 })
     place(page,0.0,if native.phone() { 0.0 } else { 54.0 },w,h)
@@ -222,6 +300,7 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     let editor = node(db,"writer.editor")
     let size = (21.0+value(db,"zoom"))*(if native.phone() { l.size/17.0*19.0/21.0 } else { 1.0 })
     let changed = value(db,"writer.size") != size || value(db,"writer.ink") != p.ink.to_f64()
+    if changed { forget(db,"writer.proseAttrs"); forget(db,"writer.strongAttrs") }
     save(db,"writer.size",size)
     save(db,"writer.ink",p.ink.to_f64())
     save(db,"writer.paper",p.ground.to_f64())
@@ -240,11 +319,11 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
         native.Apple.size(editor,native.Apple.sel(c"setTextContainerInset:"),native.Size { w: side,h: 44.0 })
         native.Apple.size(editor,native.Apple.sel(c"setMinSize:"),native.Size { w: 0.0,h })
         native.Apple.size(editor,native.Apple.sel(c"setFrameSize:"),native.Size { w,h: std.f64.max(h,bounds(editor).h) })
-        place(node(db,"writer.title"),if l.compact { 104.0 } else { 18.0 },4.0,w-180.0,24.0)
+        place(node(db,"writer.title"),if l.compact || solo_review(db) { 104.0 } else { 18.0 },4.0,w-180.0,24.0)
         style(node(db,"writer.title"),"SourceSerif4-Semibold",16.0,p.ink)
     }
     let status = node(db,"writer.status")
-    place(status,if native.phone() { 0.0 } else if l.compact { 104.0 } else { 18.0 },if native.phone() { 0.0 } else { 26.0 },if native.phone() { 180.0 } else { w-180.0 },20.0)
+    place(status,if native.phone() { 0.0 } else if l.compact || solo_review(db) { 104.0 } else { 18.0 },if native.phone() { 0.0 } else { 26.0 },if native.phone() { 180.0 } else { w-180.0 },20.0)
     style(status,"Inter-Medium",13.0,p.muted)
     let placeholder = node(db,"writer.placeholder")
     place(placeholder,side+2.0,if native.phone() { 20.0 } else { 44.0 },w-side*2.0,size*1.5)
@@ -252,9 +331,16 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     let different = native.text(node(db,"writer.id")) != id
     // A library reload can replace catalog objects in the middle of input.
     // Keep this composition and its base intact until the next checkpoint.
-    let reloaded = node(db,"writer.item") != item && value(db,"writer.focus") == 0.0
-    if (different || value(db,"writer.reload") == 1.0 || reloaded) && writer_flush(db) && !composing(editor) && (different || value(db,"review.active") == 0.0) {
+    let reloaded = node(db,"writer.item") != item && value(db,"writer.focus") == 0.0 && value(db,"writer.dirty") == 0.0
+    if (different || value(db,"writer.reload") == 1.0 || reloaded) && !composing(editor) && (different || value(db,"review.active") == 0.0) && writer_flush(db) {
         save(db,"writer.reload",0.0)
+        // A checkpoint inside this reload can have forked and rebuilt the
+        // catalog. Stay on its local identity unless navigation explicitly
+        // requested another draft before the checkpoint.
+        if !different && native.text(node(db,"writer.id")) != id {
+            id = native.text(node(db,"writer.id"))
+            item = entry(db,2,value(db,"selection").to_u64())
+        }
         if different {
             if value(db,"review.active") == 1.0 { ask_stop(db) }
             save(db,"review.active",0.0)
@@ -270,7 +356,7 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
             if different || writer_body(db) != .Some(body.clone()) { writer_replace(db,body,false) }
             else { status_line(db,body,true) }
         }
-    } else if changed && writer_body(db) is .Some(body) { restyle(db,body,true) }
+    } else if changed && writer_body(db) is .Some(body) { restyle(db,body) }
     let failed = node(db,"writer.disk") == native.nil()
     if !failed {
         if !native.phone() || value(db,"target") != 0.0 {
@@ -296,15 +382,18 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     place(desc,26.0,center+38.0,w-52.0,44.0)
     style(desc,"Inter-Regular",15.0,p.muted)
     let retry = node(db,"writer.retry")
-    if value(db,"writer.dirty") != 0.0 { hidden(retry,false) }
-    place(retry,(w-80.0)/2.0,if failed { center+96.0 } else { h-48.0 },80.0,44.0)
+    if node(db,"writer.pending") != native.nil() { hidden(retry,false) }
+    // Keep the retry action above the dock, including when the keyboard
+    // is up. A failed autosave must be recoverable without leaving the page.
+    let feedback = std.f64.max(0.0,std.f64.min(h-48.0,l.foot-l.top-(if native.phone() { 56.0 } else { 128.0 })))
+    place(retry,(w-80.0)/2.0,if failed { center+96.0 } else { feedback },80.0,44.0)
     native.fill(retry,p.ink,22.0)
     caption(retry,"Retry",p.surface)
     let message = node(db,"writer.message")
     hidden(message,node(db,"writer.notice") == native.nil())
     text(message,native.string(native.text(node(db,"writer.notice"))))
     style(message,"Inter-Medium",13.0,p.ink)
-    place(message,16.0,h-48.0,w-32.0,44.0)
+    place(message,16.0,feedback,w-32.0,44.0)
     if native.phone() { nav_items(db,value(db,"target") == 1.0) }
 }
 
@@ -316,13 +405,19 @@ pub fn writer_action(root: native.Obj, tag: u64) needs { Library,Settings,native
         else { save(db,"writer.reload",1.0) }
         return
     }
+    if tag == 406 {
+        text(node(db,"search"),native.string(""))
+        save(db,"dirty",1.0)
+        let _ = native.get(node(db,"search"),c"becomeFirstResponder")
+        return
+    }
     if tag == 403 {
         text(node(db,"search"),native.string(""))
         let _ = native.get(node(db,"search"),c"resignFirstResponder")
         save(db,"searching",0.0); save(db,"dirty",1.0)
         return
     }
-    if !writer_flush(db) { return }
+    if !writer_leave(db) { return }
     if value(db,"tab") != 2.0 { switch_tab(root,3) }
     if tag == 404 {
         if node(db,"writer.delete") == native.nil() || native.send(node(db,"items2"),c"indexOfObjectIdenticalTo:",node(db,"writer.delete")).bits() >= native.get(node(db,"items2"),c"count").bits() { return }
@@ -406,9 +501,7 @@ pub fn writer_swipe(db: native.Obj, sender: native.Obj) needs { native.Apple } {
 pub fn writer_close(move root: native.Obj, move cmd: native.Obj, move sender: native.Obj) -> u64 {
     provide { Services,native.Apple } {
         let db = store(root)
-        let editor = node(db,"writer.editor")
-        if composing(editor) { let _ = native.get(editor,c"unmarkText") }
-        if writer_flush(db) { return 1 }
+        if writer_leave(db) { return 1 }
         refresh(root,false)
         0
     }
@@ -434,16 +527,13 @@ pub fn writer_labels(db: native.Obj, item: native.Obj, slot: u64, w: f64, h: f64
 
 /// An undo can finish restoring the selection after the last input callback.
 /// Take the completed edit from the manager that owns this text view only.
-pub fn writer_undo(db: native.Obj, notification: native.Obj) needs { Library,native.Apple } {
+pub fn writer_undo(root: native.Obj, notification: native.Obj) needs { native.Apple } {
+    let db = store(root)
     let editor = node(db,"writer.editor")
     if native.get(notification,c"object") != native.get(editor,c"undoManager")
         || node(db,"writer.disk") == native.nil() || composing(editor) || value(db,"writer.styling") != 0.0 { return }
-    let .Some(body) = writer_body(db) else { return }
-    if body != native.text(node(db,"writer.disk")) {
-        save(db,"writer.dirty",1.0)
-        let _ = writer_flush(db)
-    }
-    restyle(db,body,false)
+    writer_dirty(root)
+    style_changes(db)
 }
 
 pub fn writing_immersed(db: native.Obj) -> bool needs { native.Apple } {

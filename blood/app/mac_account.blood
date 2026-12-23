@@ -143,11 +143,27 @@ pub fn preferences_proof(root: native.Obj,frame: native.Obj) -> u8 needs { nativ
     0
 }
 
+/// Inspect the live editor and its file before the run loop can service the
+/// autosave timer. The fetch itself may take longer than the entire delay.
+pub fn record_delivery(db: native.Obj) needs { native.Apple,std.sys.Fs } {
+    forget(db,"writer.testEdit")
+    let id = native.text(node(db,"writer.id"))
+    let docs = core.documents.Documents.new(directory(db))
+    save(db,"writer.testDirty",value(db,"writer.dirty"))
+    native.put(db,"writer.testLive",native.string(writer_body(db) ?? ""))
+    native.put(db,"writer.testDisk",native.string(docs.read(id) ?? ""))
+}
+
 // Deliver the change between a TextKit edit and its checkpoint. This uses the
 // native editor, the account worker and a second copy of the same fake server.
-priv fn sync_typing_proof(root: native.Obj) -> u8 needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
+pub fn sync_typing_proof(root: native.Obj) -> u8 needs { native.Apple,Library,Settings,Events,host.Secrets,std.sys.Fs,std.sys.Clock } {
     let db = store(root)
     let dir = directory(db)
+    if !native.snapshots() || !isolated() || dir.is_empty() { return 70 }
+    if !signed_in(db) {
+        account_job(root,"in","")
+        if !drain_account(db) || !signed_in(db) { return 79 }
+    }
     dispatch(root,3)
     select_draft(db,"quiet-desk")
     go(root,1.0)
@@ -158,7 +174,8 @@ priv fn sync_typing_proof(root: native.Obj) -> u8 needs { native.Apple,Library,S
     let server = sync.Fake.at("$dir/fake-server.json")
     defer server.close()
     let remote = "This paragraph was written on the other device."
-    let local = "This is the text still being typed on the Mac."
+    let addition = " This is the text still being typed on the Mac."
+    let local = "$base$addition"
     server.with { mut state =>
         let doc = state.documents.get_cloned(id) ?? sync.FakeDoc {}
         doc.version += 1
@@ -166,19 +183,19 @@ priv fn sync_typing_proof(root: native.Obj) -> u8 needs { native.Apple,Library,S
         doc.text = remote.clone()
         state.documents.insert(id.clone(),doc)
     }
+    native.put(db,"writer.testEdit",native.string(addition))
     account_job(root,"sync","")
-    writer_replace(db,local,false)
-    save(db,"writer.focus",1.0)
-    save(db,"writer.dirty",1.0)
-    if !drain_account(db) { return 73 }
-    if writer_body(db) != .Some(local.clone()) || (docs.read(id) ?? "") != base { return 74 }
-    if !writer_flush(db) || value(db,"account.due") == 0.0 { return 75 }
+    if !drain_account(db) || node(db,"writer.testEdit") != native.nil() { return 73 }
+    if value(db,"writer.testDirty") != 1.0 { return 74 }
+    if native.text(node(db,"writer.testLive")) != local { return 81 }
+    if native.text(node(db,"writer.testDisk")) != base { return 82 }
+    proof_wait(0.75)
+    if value(db,"writer.dirty") != 0.0 || (docs.read(id) ?? "") != local || value(db,"account.due") == 0.0 { return 75 }
     account_job(root,"sync","")
     if !drain_account(db) { return 76 }
     let texts: Vec<str> = []
     for d in docs.list() { texts.push(docs.read(d.id) ?? return 77) }
     if !texts.contains(local) || !texts.contains(remote) { return 78 }
-    save(db,"writer.focus",0.0)
     dispatch(root,1)
     0
 }

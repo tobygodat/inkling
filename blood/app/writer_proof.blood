@@ -25,6 +25,14 @@ priv fn pair(root: native.Obj, frame: native.Obj, key: str) -> bool needs { Libr
 pub fn writer_proof(root: native.Obj, frame: native.Obj, env: native.Obj) -> u8 needs { Library,Settings,Events,native.Apple,native.Graphics,host.Secrets,std.sys.Fs,std.sys.Clock } {
     let db = store(root)
     if native.text(node(env,"INKLING_FAKE_AI")) != "1" || !native.snapshots() || directory(db).is_empty() { return 21 }
+    if node(env,"INKLING_WRITER_SYNC") != native.nil() { return sync_typing_proof(root) }
+    if node(env,"INKLING_WRITER_BURST") != native.nil() { return burst_proof(root) }
+    if node(env,"INKLING_WRITER_EXITS") != native.nil() { return if exit_proof(root) { 0 } else { 76 } }
+    if node(env,"INKLING_WRITER_BENCH") != native.nil() {
+        dispatch(root,400)
+        if !mac_typing(db) { return 53 }
+        return 0
+    }
     if !pair(root,frame,"ask-bar") { return 22 }
     let paper = node(db,"paper")
     let clip = native.get(paper,c"contentView")
@@ -48,6 +56,7 @@ pub fn writer_proof(root: native.Obj, frame: native.Obj, env: native.Obj) -> u8 
     select_draft(db,"quiet-desk")
     go(root,1.0)
     let editor = node(db,"writer.editor")
+    if native.send(editor,c"isKindOfClass:",writer_class()).bits() == 0 { return 84 }
     if native.get(editor,c"textLayoutManager") == native.nil() || !pair(root,frame,"writing") { return 24 }
     let original = writer_body(db) ?? return 42
     if !check_style(editor,original) { return 43 }
@@ -64,6 +73,12 @@ pub fn writer_proof(root: native.Obj, frame: native.Obj, env: native.Obj) -> u8 
     dispatch(root,411); dispatch(root,413)
     let .Some(body) = writer_body(db) else { return 28 }
     if !body.contains("crosses the grain") || !body.contains("i dont want") || !body.contains("which holds") || body != native.text(node(db,"writer.disk")) { return 29 }
+    dispatch(root,507)
+    dispatch(root,4)
+    dispatch(root,511)
+    if !settle_ask(db) || !Library.writer(db,.History) { return 58 }
+    let notices = std.json.decode<core.conversation.Conversation>(native.text(node(db,"ask.history"))) ?? return 59
+    if notices.turns.len() != 1 || !notices.turns[0].edit || notices.turns[0].answer != native.text(node(db,"writer.notice")) { return 60 }
     dispatch(root,507)
     let quick = node(env,"INKLING_WRITER_QUICK") != native.nil()
     let title = if quick { "Walking" } else { "Walden" }
@@ -103,6 +118,7 @@ pub fn writer_proof(root: native.Obj, frame: native.Obj, env: native.Obj) -> u8 
     if native.text(node(db,"writer.id")) == "quiet-desk" { return 36 }
     let trace = native.text(node(env,"INKLING_WRITER_TRACE"))
     if !trace.is_empty() {
+        if !compare_contexts(db,"$trace.contexts") { return 57 }
         let result = native_trace(db,trace)
         dispatch(root,400)
         let perf = mac_typing(db)
@@ -150,13 +166,14 @@ priv fn native_trace(db: native.Obj, trace: str) -> u8 needs { Library,native.Ap
                 if composing(editor) { composed += 1 }
                 if native.text(node(db,"writer.disk")) != original {
                     bad += 1
-                    detail.push("\n$seen provisional text checkpointed")
+                    detail.push("\n$seen provisional checkpoint expected ${std.json.encode(original)} got ${std.json.encode(native.text(node(db,"writer.disk")))} dirty ${value(db,"writer.dirty")}")
                 }
             }
             let dest = if step.op == 1 { native.Apple.selection(editor,native.Apple.sel(c"markedRange")) } else { range }
             native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),native.string(step.fragment),dest)
             let _ = native.get(manager,c"endUndoGrouping")
         }
+        if !writer_flush(db) { return 56 }
         let path = "${directory(db)}/documents/${native.text(node(db,"writer.id"))}.md"
         let disk = native.send(native.Apple.cls(c"NSData"),c"dataWithContentsOfFile:",native.string(path))
         let saved = std.text.from_utf8_lossy(native.bytes(disk))
@@ -190,4 +207,21 @@ priv fn check_style(editor: native.Obj, body: str) -> bool needs { native.Apple 
         && value(attrs[5],"NSUnderline") == 1.0
         && native.text(node(attrs[6],key)) == "blockquote"
         && native.text(node(attrs[7],key)) == "code"
+}
+
+@derive(std.Json)
+struct ContextCase { input: str,selected: str,draft: str,passage: str }
+priv fn compare_contexts(db: native.Obj, path: str) -> bool needs { native.Apple } {
+    let data = native.send(native.Apple.cls(c"NSData"),c"dataWithContentsOfFile:",native.string(path))
+    let cases = std.json.decode<Vec<ContextCase>>(std.text.from_utf8_lossy(native.bytes(data))) ?? return false
+    let bad = 0u64
+    for example in cases {
+        let raw = native.string(example.input)
+        if native.text(question_prefix(raw,4000)) != example.selected { bad += 1 }
+        if native.text(question_prefix(raw,8000)) != example.draft { bad += 1 }
+        if question_window(raw,0) != example.passage { bad += 1 }
+    }
+    let report = "Swift context comparisons ${cases.len()*3}, mismatches $bad"
+    let _ = native.msg_two(native.data(report),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/context.txt"),native.num(1))
+    bad == 0 && cases.len() == 7
 }

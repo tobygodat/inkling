@@ -34,6 +34,7 @@ sed -n '/^final class WritingModel {/,/MARK: - Inline Review/p' "$model" |
       -e '/    var isAsking:/,/^    \/\/\/ O(1)/d' -e '/    func reloadFromSync/,/^    }/d' \
       -e '/scheduleAutosave()/d' -e '/scheduleWordCount()/d'
 sed -n '/    private static func countWords/,/^}/p; /nonisolated enum TextOffsets/,$p' "$model" | sed 's/nonisolated enum/enum/'
+sed -n '/    nonisolated private static func extractExcerpt/,/^    }/p' ../apple/Inkling/Model/Shelf.swift | sed 's/nonisolated private static func/func/'
 cat compare/app/writer.swift
 cat compare/app/writer-native.swift
 } >"$tmp/main.swift"

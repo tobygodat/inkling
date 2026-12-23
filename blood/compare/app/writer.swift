@@ -54,3 +54,27 @@ for _ in 0..<40 {
 }
 print("Edit, composition, accept, reject, undo counts \(counts). Disk comparisons \(checks), mismatches \(errors)")
 if errors != 0 { exit(1) }
+
+let nativeSeed = seed
+var excerptFailures = 0
+let longTitle = String(repeating: "a", count: 2045)
+let lines = ["", "    ", "### Title", "漢字", "🌊", "\t > **_Words_** -", "e\u{301}", "\u{3000}", "###", "A\0B", "👩🏽‍💻", "no\r\nsplit"]
+for i in 0..<1000 {
+    var input = (0..<pick(12)).map { _ in lines[pick(lines.count)] }.joined(separator: "\n")
+    switch i % 10 {
+    case 0: input = longTitle + "🌊\n" + input
+    case 1: input = "#\n" + longTitle + "漢字 " + input
+    case 2: input = "Title\n" + String(repeating: " ", count: 40000) + input
+    default: break
+    }
+    let expected = extractExcerpt(from: input) ?? ""
+    let result = Data(input.utf8).withUnsafeBytes { step(0, 0, $0.baseAddress, UInt($0.count), 10) }
+    let got = try Data(contentsOf: dir.appendingPathComponent("excerpt"))
+    if result != 0 || got != Data(expected.utf8) {
+        if excerptFailures < 3 { print("Excerpt", i, "error", result, "bytes", got.count, "expected", expected.utf8.count) }
+        excerptFailures += 1
+    }
+}
+print("Swift Shelf excerpt comparisons 1000, mismatches", excerptFailures)
+if excerptFailures != 0 { exit(1) }
+seed = nativeSeed
