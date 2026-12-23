@@ -82,12 +82,17 @@ pub fn paragraph(db: native.Obj, block: markup.LiveBlockKind, p: native.Palette)
     attrs
 }
 
-priv fn draw_lines(db: native.Obj, storage: native.Obj, body: str, index: markup.Utf16Index, result: markup.LiveRestyleResult, p: native.Palette) needs { native.Apple } {
+priv fn draw_lines(db: native.Obj, storage: native.Obj, body: str, index: markup.Utf16Index, result: markup.LiveRestyleResult, p: native.Palette, origin: u64) needs { native.Apple } {
     let s = value(db,"writer.size")
     for line in result.lines {
         let range = index.range_to_utf16(body,line.line_range)
-        let base = paragraph(db,line.block,p)
-        native.Apple.attributes(storage,native.Apple.sel(c"setAttributes:range:"),base,native.Range { location: range.location,length: range.length })
+        let kind = line.block
+        if origin != 0 && kind is .Heading { level,.. } { kind = .Heading { level,is_first: false } }
+        if kind is .CodeBlock { .. } {
+            native.Apple.set_range(node(db,"writer.fences"),native.Apple.sel(c"addIndexesInRange:"),native.Range { location: origin+range.location,length: range.length })
+        }
+        let base = paragraph(db,kind,p)
+        native.Apple.attributes(storage,native.Apple.sel(c"setAttributes:range:"),base,native.Range { location: origin+range.location,length: range.length })
         for run in line.runs {
             let a = native.make(c"NSMutableDictionary")
             match run.op {
@@ -120,7 +125,7 @@ priv fn draw_lines(db: native.Obj, storage: native.Obj, body: str, index: markup
                 },
             }
             let r = index.range_to_utf16(body,run.range)
-            native.Apple.attributes(storage,native.Apple.sel(c"addAttributes:range:"),a,native.Range { location: r.location,length: r.length })
+            native.Apple.attributes(storage,native.Apple.sel(c"addAttributes:range:"),a,native.Range { location: origin+r.location,length: r.length })
         }
     }
 }
@@ -131,56 +136,139 @@ pub fn selected_bytes(editor: native.Obj, body: str) -> Option<markup.ByteRange>
     .Some(markup.ByteRange.new(bytes.location,bytes.location+bytes.length))
 }
 
-/// Text storage owns the characters. Restyling only changes attributes. Keep
-/// fence positions and the revealed line local to this editor across callbacks.
-pub fn restyle(db: native.Obj, body: str, all: bool) needs { native.Apple } {
-    let editor = node(db,"writer.editor")
-    let storage = native.get(editor,c"textStorage")
-    if value(db,"writer.styling") != 0.0 || composing(editor) { return }
-    save(db,"writer.styling",1.0)
-    defer save(db,"writer.styling",0.0)
-    let index = markup.Utf16Index.build(body)
-    if index.utf16_length() != native.get(storage,c"length").bits() { return }
-    let p = writer_palette(db)
-    let selection = selected_bytes(editor,body)
-    let styler = markup.LiveStyler.new(true)
-    let old = native.text(node(db,"writer.styled"))
-    let full = all
-    if !full {
-        styler = std.json.decode<markup.LiveStyler>(native.text(node(db,"writer.style"))) ?? { full = true; markup.LiveStyler.new(true) }
+pub fn composing(editor: native.Obj) -> bool needs { native.Apple } {
+    if native.phone() { native.get(editor,c"markedTextRange") != native.nil() }
+    else { native.get(editor,c"hasMarkedText").bits() != 0 }
+}
+
+priv fn line_span(string: native.Obj, r: native.Range) -> native.Range needs { native.Apple } {
+    let n = native.get(string,c"length").bits()
+    let start = std.num.min(n,r.location)
+    native.Apple.range_for(string,native.Apple.sel(c"lineRangeForRange:"),native.Range { location: start,length: std.num.min(r.length,n-start) })
+}
+
+priv fn keep_span(db: native.Obj, key: str, r: native.Range) needs { native.Apple } {
+    native.put(db,key,native.Apple.substring(native.Apple.cls(c"NSValue"),native.Apple.sel(c"valueWithRange:"),r))
+}
+
+priv fn span_of(value: native.Obj) -> native.Range needs { native.Apple } {
+    native.Apple.selection(value,native.Apple.sel(c"rangeValue"))
+}
+
+/// Capture the actual changed range before NSTextStorage clears it, including
+/// non-caret replacements, undo and IME runs. Never bridge the entire draft
+/// here. Consume the span once TextKit has finished changing the selection.
+pub fn writer_edited(db: native.Obj, storage: native.Obj) needs { native.Apple } {
+    if value(db,"writer.styling") != 0.0 || (native.get(storage,c"editedMask").bits() & 2) == 0 { return }
+    let r = native.Apple.selection(storage,native.Apple.sel(c"editedRange"))
+    let n = native.get(storage,c"length").bits()
+    if r.location > n || r.length > n-r.location { save(db,"writer.full",1.0); return }
+    let previous = value(db,"writer.length").to_u64()
+    save(db,"writer.length",n.to_f64())
+    let fences = node(db,"writer.fences")
+    if native.get(fences,c"count").bits() > 0 {
+        let first = if r.location == 0 { 0u64 } else { r.location-1 }
+        let old_end = previous-std.num.min(previous,n-r.location-r.length)
+        if native.Apple.substring(fences,native.Apple.sel(c"intersectsIndexesInRange:"),native.Range { location: first,length: std.num.max(first,old_end)-first+1 }).bits() != 0 {
+            save(db,"writer.full",1.0)
+        } else if n != previous {
+            native.Apple.shift(fences,native.Apple.sel(c"shiftIndexesStartingAtIndex:by:"),old_end,n.to_i64()-previous.to_i64())
+        }
     }
-    let _ = native.get(storage,c"beginEditing")
-    if full {
-        draw_lines(db,storage,body,index,styler.restyle_all(body),p)
-    } else if old != body {
-        let n = std.num.min(body.len(),old.len())
-        let a = 0u64
-        while a < n && old.byte(a) == body.byte(a) { a += 1 }
-        a = body.floor_char_boundary(a)
-        let b = 0u64
-        while b < n-a && old.byte(old.len()-1-b) == body.byte(body.len()-1-b) { b += 1 }
-        while b > 0 && !body.is_char_boundary(body.len()-b) { b -= 1 }
-        let part = styler.restyle_edited(body,markup.ByteRange.new(a,body.len()-b),body.len().to_i64()-old.len().to_i64())
-        draw_lines(db,storage,body,index,part,p)
+    let before = node(db,"writer.edited")
+    if before != native.nil() {
+        let old = span_of(before)
+        let start = std.num.min(old.location,r.location)
+        let end = std.num.max(r.location+r.length,old.location+old.length+if n > previous { n-previous } else { 0u64 })
+        r = native.Range { location: start,length: end-start }
     }
-    for result in styler.reveal(body,if value(db,"writer.focus") == 1.0 { selection } else { .None }) {
-        draw_lines(db,storage,body,index,result,p)
-    }
-    let _ = native.get(storage,c"endEditing")
-    let caret = if selection is .Some(r) { r.start } else { 0u64 }
+    keep_span(db,"writer.edited",r)
+}
+
+priv fn typing(db: native.Obj, styler: markup.LiveStyler, body: str, caret: u64, origin: u64) needs { native.Apple } {
     let block: markup.LiveBlockKind = match styler.typing_style(body,caret) {
-        .Heading { level,is_first } => .Heading { level,is_first },
+        .Heading { level,is_first } => .Heading { level,is_first: is_first && origin == 0 },
         .Blockquote => .Blockquote,
         .CodeBlock { top,bottom } => .CodeBlock { top,bottom,is_fence: false },
         .ThematicBreak => .ThematicBreak,
         .Body => .Body,
     }
-    native.set(editor,c"setTypingAttributes:",paragraph(db,block,p))
-    native.put(db,"writer.style",native.string(std.json.encode(styler)))
-    native.put(db,"writer.styled",native.string(body))
+    native.set(node(db,"writer.editor"),c"setTypingAttributes:",paragraph(db,block,writer_palette(db)))
+}
+
+pub fn restyle(db: native.Obj, body: str) needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    if value(db,"writer.styling") != 0.0 || composing(editor) { return }
+    save(db,"writer.styling",1.0)
+    defer save(db,"writer.styling",0.0)
+    let storage = native.get(editor,c"textStorage")
+    let index = markup.Utf16Index.build(body)
+    if index.utf16_length() != native.get(storage,c"length").bits() { return }
+    save(db,"writer.length",index.utf16_length().to_f64())
+    save(db,"writer.full",0.0)
+    forget(db,"writer.edited")
+    forget(db,"writer.revealed")
+    native.put(db,"writer.fences",native.make(c"NSMutableIndexSet"))
+    let selection = selected_bytes(editor,body)
+    let styler = markup.LiveStyler.new(true)
+    if value(db,"writer.focus") == 1.0 {
+        let _ = styler.reveal(body,selection)
+        keep_span(db,"writer.revealed",native.Apple.selection(editor,native.Apple.sel(c"selectedRange")))
+    }
+    let _ = native.get(storage,c"beginEditing")
+    draw_lines(db,storage,body,index,styler.restyle_all(body),writer_palette(db),0)
+    let _ = native.get(storage,c"endEditing")
+    typing(db,styler,body,if selection is .Some(r) { r.start } else { 0u64 },0)
     hidden(node(db,"writer.placeholder"),!body.is_empty())
 }
-pub fn composing(editor: native.Obj) -> bool needs { native.Apple } {
-    if native.phone() { native.get(editor,c"markedTextRange") != native.nil() }
-    else { native.get(editor,c"hasMarkedText").bits() != 0 }
+
+priv fn style_span(db: native.Obj, storage: native.Obj, span: native.Range, sel: native.Range, reveal: bool) -> bool needs { native.Apple } {
+    let body = native.text(native.Apple.substring(native.get(storage,c"string"),native.Apple.sel(c"substringWithRange:"),span))
+    if body.contains("```") || body.contains("~~~") || native.Apple.substring(node(db,"writer.fences"),native.Apple.sel(c"intersectsIndexesInRange:"),span).bits() != 0 { return false }
+    let index = markup.Utf16Index.build(body)
+    if index.utf16_length() != span.length { return false }
+    let styler = markup.LiveStyler.new(true)
+    let start = std.num.max(sel.location,span.location)-span.location
+    let end = std.num.max(sel.location+sel.length,span.location)-span.location
+    let caret = index.to_utf8(body,std.num.min(start,span.length))
+    if reveal && start <= span.length && sel.location+sel.length >= span.location {
+        let _ = styler.reveal(body,.Some(markup.ByteRange.new(caret,index.to_utf8(body,std.num.min(end,span.length)))))
+    }
+    let _ = native.get(storage,c"beginEditing")
+    draw_lines(db,storage,body,index,styler.restyle_all(body),writer_palette(db),span.location)
+    let _ = native.get(storage,c"endEditing")
+    if start <= span.length && sel.location >= span.location { typing(db,styler,body,caret,span.location) }
+    true
+}
+
+pub fn style_changes(db: native.Obj) needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    let storage = native.get(editor,c"textStorage")
+    let string = native.get(storage,c"string")
+    let sel = native.Apple.selection(editor,native.Apple.sel(c"selectedRange"))
+    let reveal = value(db,"writer.focus") == 1.0
+    let old = node(db,"writer.revealed")
+    let edited = node(db,"writer.edited")
+    let current = line_span(string,sel)
+    let spans: Vec<native.Range> = []
+    if edited != native.nil() { spans.push(line_span(string,span_of(edited))) }
+    if old != native.nil() {
+        let last = line_span(string,span_of(old))
+        if !reveal || last != current { spans.push(last) }
+        if reveal && last != current { spans.push(current) }
+    } else if reveal { spans.push(current) }
+    if reveal { keep_span(db,"writer.revealed",sel) } else { forget(db,"writer.revealed") }
+    forget(db,"writer.edited")
+    let full = value(db,"writer.full") == 1.0
+    save(db,"writer.styling",1.0)
+    let done: Vec<native.Range> = []
+    for span in spans {
+        if full { break }
+        if done.contains(span) { continue }
+        if !style_span(db,storage,span,sel,reveal) { full = true }
+        done.push(span)
+    }
+    save(db,"writer.styling",0.0)
+    if full && writer_body(db) is .Some(body) { restyle(db,body) }
+    hidden(node(db,"writer.placeholder"),native.get(storage,c"length").bits() != 0)
 }
