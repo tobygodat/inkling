@@ -9,6 +9,7 @@ pub mod highlights;
 pub mod import;
 pub mod library;
 mod markdown;
+pub mod narration;
 mod pdf;
 pub mod search;
 

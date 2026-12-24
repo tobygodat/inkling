@@ -9,7 +9,9 @@ let package = Package(
     products: [.library(name: "InklingCore", targets: ["InklingCore"])],
     targets: [
         .binaryTarget(name: "InklingFFI", path: "InklingFFI.xcframework"),
-        .target(name: "InklingCore", dependencies: ["InklingFFI"]),
+        .target(name: "InklingCore", dependencies: ["InklingFFI"], linkerSettings: [
+            .linkedLibrary("c++"), .linkedFramework("CoreML"),
+        ]),
         .testTarget(name: "InklingCoreTests", dependencies: ["InklingCore"]),
     ]
 )

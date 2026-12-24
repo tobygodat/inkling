@@ -14,12 +14,16 @@ use inkling_books::{self as books, BookId, Entry, Format, Highlight, Position};
 mod ask;
 mod documents;
 mod look;
+#[cfg(target_vendor = "apple")]
+mod kokoro;
+mod narration;
 mod review;
 mod sync;
 
 pub use ask::{AnswerListener, AnswerSession, AnswerState, AskAbout, Citation, Conversation, Turn};
 pub use documents::{DocInfo, DocumentStore, document_title};
 pub use look::{Colors, Look, Looks, Tone, faces};
+pub use narration::{NarrationPhrase, NarrationSpan, narration_phrases};
 pub use review::{
     AiEngine, AiProvider, AskKind, ChangeDecision, ReviewChange, ReviewSegment, ReviewSession,
     ReviewStats, RevisionListener, RevisionSnapshot, RevisionState, TextEdit,

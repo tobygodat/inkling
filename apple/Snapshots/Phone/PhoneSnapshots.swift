@@ -205,7 +205,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             let again = launch(data: dir, demo: false)
             row(again, "An Apology for Idlers").tap()
             XCTAssertTrue(again.textViews["reader"].waitForExistence(timeout: 10))
-            XCTAssertFalse(again.buttons["listen"].exists)
+            XCTAssertTrue(again.buttons["listen"].isHittable)
             XCTAssertEqual(highlights(again), 1, "the highlight is kept through a relaunch")
             showChrome(again)
             again.buttons["appearance"].tap()
@@ -1278,7 +1278,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             row(app, title).tap()
             let reader = app.textViews["reader"]
             XCTAssertTrue(reader.waitForExistence(timeout: 10))
-            XCTAssertFalse(app.buttons["listen"].exists)
+            XCTAssertTrue(app.buttons["listen"].isHittable)
             sleep(1)
             shoot("\(name)-activity-reader")
             let folder = URL(filePath: dir)
@@ -1448,6 +1448,60 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         XCTAssertTrue(menu.wait(for: \.label, toEqual: "Archived", timeout: 5))
         shoot("light-largest-library-archive")
         app.terminate()
+    }
+
+    @MainActor func testListeningFollowsThePassage() throws {
+        guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
+        for name in appearances {
+            appearance = name
+            let app = launch(data: "\(base)/listening-\(name)", demo: true, silentSpeech: true)
+            let article = row(app, "An Apology for Idlers")
+            XCTAssertTrue(article.waitForExistence(timeout: 6))
+            article.tap()
+            let reader = app.textViews["reader"]
+            let listen = app.buttons["listen"]
+            let pause = app.buttons["pause-listening"]
+            let resume = app.buttons["resume-listening"]
+            let stop = app.buttons["stop-listening"]
+            XCTAssertTrue(listen.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            listen.tap()
+            XCTAssertTrue(pause.waitForExistence(timeout: 5))
+            for id in ["previous-sentence", "pause-listening", "next-sentence", "listening-speed", "stop-listening"] {
+                let button = app.buttons[id]
+                XCTAssertTrue(button.isHittable, id)
+                XCTAssertGreaterThanOrEqual(button.frame.height, touchTarget, id)
+                XCTAssertGreaterThanOrEqual(button.frame.width, touchTarget, id)
+            }
+            app.buttons["next-sentence"].tap()
+            app.buttons["previous-sentence"].tap()
+            shoot("\(name)-reader-listening")
+            pause.tap()
+            XCTAssertTrue(resume.waitForExistence(timeout: 3))
+            app.buttons["listening-speed"].tap()
+            let close = app.buttons["close-voice-settings"]
+            XCTAssertTrue(close.waitForExistence(timeout: 3))
+            XCTAssertTrue(app.buttons["download-voices"].isHittable)
+            shoot("\(name)-reader-voices")
+            close.tap()
+            resume.tap()
+            XCTAssertTrue(pause.waitForExistence(timeout: 3))
+            reader.swipeUp(velocity: .slow)
+            let follow = app.buttons["follow-listening"]
+            XCTAssertTrue(follow.wait(for: \.isHittable, toEqual: true, timeout: 4))
+            follow.tap()
+            XCTAssertTrue(follow.waitForNonExistence(timeout: 3))
+            stop.tap()
+            showChrome(app)
+            XCTAssertTrue(listen.isHittable)
+            reader.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.62)).press(forDuration: 1.2)
+            let selected = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Listen")).firstMatch
+            XCTAssertTrue(selected.waitForExistence(timeout: 4))
+            selected.tap()
+            XCTAssertTrue(pause.waitForExistence(timeout: 3))
+            stop.tap()
+            XCTAssertTrue(listen.waitForExistence(timeout: 3))
+            app.terminate()
+        }
     }
 
     @MainActor func testReadingShortcuts() throws {
@@ -2262,7 +2316,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         return tallest
     }
 
-    @MainActor func launch(data: String, demo: Bool, sharing: Bool = false, largeType: Bool = false, pace: Double? = nil, finishing: Bool = false) -> XCUIApplication {
+    @MainActor func launch(data: String, demo: Bool, sharing: Bool = false, largeType: Bool = false, pace: Double? = nil, finishing: Bool = false, silentSpeech: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         if largeType { app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityM"] }
         app.launchEnvironment = [
@@ -2271,6 +2325,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             "INKLING_FAKE_DELAY_MS": environment["INKLING_FAKE_DELAY_MS"] ?? "5",
             "INKLING_APPEARANCE": appearance,
         ]
+        if silentSpeech { app.launchEnvironment["INKLING_SILENT_SPEECH"] = "1" }
         if sharing { app.launchEnvironment["INKLING_TEST_SHARE"] = "1" }
         if finishing { app.launchEnvironment["INKLING_FINISH_ARTICLES"] = "1" }
         if let pace { app.launchEnvironment["INKLING_PAGE_PACE"] = "\(pace)" }

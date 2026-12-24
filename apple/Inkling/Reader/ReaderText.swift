@@ -151,35 +151,72 @@ struct PaperSweep {
     }
 }
 
-#if os(macOS)
-/// A line on this view, independent of the text storage, selection and saved highlights.
+/// Temporary ink on each line of the utterance. Keeping it out of TextKit's storage
+/// preserves selections, link styles and saved highlights underneath the voice.
 final class SpokenCue: PlatformView {
+    private let wash = CAShapeLayer()
+    private let rule = CAShapeLayer()
+
+    #if os(macOS)
+    override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    #endif
 
     func show(_ span: NSRange?, on view: ColumnTextView, color: PlatformColor) -> CGRect? {
-        guard let span, let layout = view.textLayoutManager,
+        guard let span, span.length > 0, let layout = view.textLayoutManager,
               let start = layout.location(layout.documentRange.location, offsetBy: span.location),
               let end = layout.location(start, offsetBy: span.length),
               let range = NSTextRange(location: start, end: end) else {
             if superview != nil { removeFromSuperview() }
             return nil
         }
-        var line: CGRect?
+        var lines: [CGRect] = []
         layout.enumerateTextSegments(in: range, type: .standard, options: .rangeNotRequired) { _, rect, _, _ in
-            line = rect
-            return false
+            if !rect.isEmpty { lines.append(rect) }
+            return true
         }
-        guard let line else { removeFromSuperview(); return nil }
+        guard !lines.isEmpty else { removeFromSuperview(); return nil }
+        let box = lines.reduce(CGRect.null) { $0.union($1) }
+        #if os(macOS)
         let origin = view.textContainerOrigin
         wantsLayer = true
-        layer?.backgroundColor = color.cgColor
-        frame = CGRect(x: line.minX + origin.x, y: line.maxY + origin.y - 2, width: line.width, height: 2)
+        guard let backing = layer else { return nil }
+        #else
+        let origin = CGPoint(x: view.textContainerInset.left, y: view.textContainerInset.top)
+        isUserInteractionEnabled = false
+        let backing = layer
+        #endif
+        let bands = CGMutablePath()
+        let edges = CGMutablePath()
+        for line in lines {
+            let local = line.offsetBy(dx: -box.minX, dy: -box.minY)
+            bands.addRoundedRect(in: local, cornerWidth: Corner.mark, cornerHeight: Corner.mark)
+            edges.addRect(CGRect(x: local.minX, y: local.maxY - 1, width: local.width, height: 1))
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        frame = box.offsetBy(dx: origin.x, dy: origin.y)
+        if wash.superlayer == nil {
+            backing.addSublayer(wash)
+            backing.addSublayer(rule)
+        }
+        wash.frame = bounds
+        wash.path = bands
+        wash.fillColor = color.withAlphaComponent(Opacity.wash).cgColor
+        rule.frame = bounds
+        rule.path = edges
+        rule.fillColor = color.cgColor
+        CATransaction.commit()
         if superview == nil { view.addSubview(self) }
-        return line
+        return frame
+    }
+
+    /// Leave some context above a new sentence, unless it needs the entire page.
+    static func scrollTarget(for box: CGRect, top: CGFloat, height: CGFloat) -> CGFloat? {
+        guard height > 0, box.minY < top - 1 || box.maxY > top + height + 1 else { return nil }
+        return box.minY - min(height / 4, max(0, height - box.height))
     }
 }
-
-#endif
 
 #if os(iOS)
 /// Parks the last two laid-out `ColumnTextView` instances by `rendered.text` identity so
@@ -336,6 +373,7 @@ struct ReaderText: UIViewRepresentable {
 
     static func dismantleUIView(_ view: ColumnTextView, coordinator: Coordinator) {
         coordinator.cancelPendingRecolour()
+        coordinator.spoken.removeFromSuperview()
         view.forgetGoal()
         view.delegate = nil
         view.detachTap()
@@ -360,11 +398,12 @@ struct ReaderText: UIViewRepresentable {
         context.coordinator.isTabActive = isActive
         context.coordinator.controls = controls
         view.tabHidden = !isActive
-        view.footerClearance = PhoneTabDock.readingClearance
+        view.footerClearance = PhoneTabDock.readingClearance + (model.narration.state == .idle ? 0 : ListeningBar.height)
         if palette != context.coordinator.palette { context.coordinator.repaper(palette) }
         if model.rendered.text !== context.coordinator.coloured { context.coordinator.recolour() }
         context.coordinator.repaint()
         view.barsHidden = model.chromeHidden
+        if isActive, model.ready { context.coordinator.updateCue(in: view) }
         if let jump = model.jump {
             let motion = model.motion
             model.jump = nil
@@ -380,6 +419,7 @@ struct ReaderText: UIViewRepresentable {
         /// its paper, so each is taken as it comes.
         var coloured: NSAttributedString
         weak var view: ColumnTextView?
+        let spoken = SpokenCue(frame: .zero)
         private var highlighted: IndexSet?
         private var painted: [NSRange] = [] {
             didSet { highlighted = nil }
@@ -412,6 +452,19 @@ struct ReaderText: UIViewRepresentable {
 
         var paintedRangesSnapshot: [NSRange] { painted }
         var paintedPassagesSnapshot: [Passage] { paintedPassages }
+
+        func updateCue(in view: ColumnTextView) {
+            let voice = model.narration
+            guard let box = spoken.show(voice.cue, on: view, color: palette.link),
+                  voice.follows, !view.isDragging, !view.layingOutPlace else { return }
+            let above = view.adjustedContentInset.top + ColumnTextView.top
+            let below = view.adjustedContentInset.bottom + view.footerClearance
+            guard let y = SpokenCue.scrollTarget(for: box, top: view.bounds.minY + above,
+                                                 height: view.bounds.height - above - below) else { return }
+            let first = -view.adjustedContentInset.top
+            let last = max(first, view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom)
+            view.setContentOffset(CGPoint(x: 0, y: min(max(y - above, first), last)), animated: false)
+        }
 
         /// Paints the highlights when they change. It runs on every update, so it compares the
         /// passages before it maps any of them into the text.
@@ -574,6 +627,7 @@ struct ReaderText: UIViewRepresentable {
 
         /// A finger on the text takes it from wherever a jump has got to.
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            if model.narration.state != .idle { model.narration.follows = false }
             model.touches += 1
             (scrollView as? ColumnTextView)?.forgetGoal()
             stopDip(restoreAlpha: true)
@@ -783,7 +837,11 @@ struct ReaderText: UIViewRepresentable {
                 self?.model.ask(about: range, explain: false)
                 textView.selectedTextRange = nil
             }
-            return UIMenu(children: [action, explain, ask] + suggestedActions)
+            let listen = UIAction(title: "Listen", image: UIImage(systemName: "headphones")) { [weak self] _ in
+                self?.model.listen(from: range)
+                textView.selectedTextRange = nil
+            }
+            return UIMenu(children: [action, explain, ask, listen] + suggestedActions)
         }
     }
 }
@@ -1066,13 +1124,12 @@ struct ReaderText: NSViewRepresentable {
         if model.rendered.text !== context.coordinator.coloured { context.coordinator.recolour() }
         context.coordinator.repaint()
         if let text = context.coordinator.text,
-           let line = context.coordinator.spoken.show(model.narration.cue, on: text, color: palette.link), model.narration.follows {
+           let box = context.coordinator.spoken.show(model.narration.cue, on: text, color: palette.link), model.narration.follows {
             let clip = scroll.contentView
-            let top = clip.bounds.minY + scroll.contentInsets.top
-            let height = clip.bounds.height - scroll.contentInsets.top - scroll.contentInsets.bottom
-            let y = line.minY + text.textContainerOrigin.y
-            if y < top || y + line.height > top + height - 64 {
-                clip.scroll(to: CGPoint(x: 0, y: max(0, y - height / 4) - scroll.contentInsets.top))
+            let above = scroll.contentInsets.top + 24
+            let height = clip.bounds.height - above - scroll.contentInsets.bottom - 64
+            if let y = SpokenCue.scrollTarget(for: box, top: clip.bounds.minY + above, height: height) {
+                clip.scroll(to: CGPoint(x: 0, y: max(-scroll.contentInsets.top, y - above)))
                 scroll.reflectScrolledClipView(clip)
             }
         }
@@ -1206,7 +1263,7 @@ struct ReaderText: NSViewRepresentable {
 
         /// A scroll by hand hurries a paper still spreading, which shows the text as it was.
         @objc func touched() {
-            model.narration.follows = false
+            if model.narration.state != .idle { model.narration.follows = false }
             model.touches += 1
         }
 
@@ -1232,8 +1289,16 @@ struct ReaderText: NSViewRepresentable {
             item.image = NSImage(systemSymbolName: "highlighter", accessibilityDescription: nil)
             item.target = self
             menu.insertItem(item, at: 0)
-            menu.insertItem(.separator(), at: 1)
+            let listen = NSMenuItem(title: "Listen from here", action: #selector(listenHere), keyEquivalent: "")
+            listen.image = NSImage(systemSymbolName: "headphones", accessibilityDescription: nil)
+            listen.target = self
+            menu.insertItem(listen, at: 1)
+            menu.insertItem(.separator(), at: 2)
             return menu
+        }
+
+        @objc func listenHere() {
+            model.listen()
         }
 
         @objc func toggle() {

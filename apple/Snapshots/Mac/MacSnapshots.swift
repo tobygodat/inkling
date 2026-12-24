@@ -1,4 +1,5 @@
 import AppKit
+import AVFAudio
 import InklingCore
 import SwiftUI
 import Testing
@@ -916,8 +917,9 @@ final class MacSnapshots {
         #expect(model.selection == start)
         voice.pause()
         #expect(voice.state == .paused)
+        voice.follows = false
         voice.resume()
-        #expect(voice.state == .playing)
+        #expect(voice.state == .playing && voice.follows)
         voice.stop()
         #expect(voice.cue == nil && voice.state == .idle)
         model.selection = NSRange()
@@ -967,6 +969,112 @@ final class MacSnapshots {
         }
         #expect(words.count > 1 && words.joined(separator: " ").split(separator: " ") == long.split(separator: " "))
         #expect(voice.state == .idle && voice.cue == nil)
+    }
+
+    @Test func offlineListening() async throws {
+        // Decode a real WAV, but never ask the audio device to play it. Returning even after
+        // cancellation reproduces a native render that was already running when the reader moved.
+        final class Voices: NarrationSource {
+            var voicesInstalled = false
+            var spoken: [String] = []
+            var hold = false
+            var broken = false
+            func install() async throws {
+                try Task.checkCancellation()
+                voicesInstalled = true
+            }
+            func remove() async throws { voicesInstalled = false }
+            func synthesize(_ text: String, voice: NarrationVoice) async throws -> Data {
+                spoken.append(text)
+                while hold { await Task.yield() }
+                if broken { throw CocoaError(.fileReadCorruptFile) }
+                // One second of mono 24 kHz, signed 16-bit PCM.
+                return Data(base64Encoded: "UklGRqS7AABXQVZFZm10IBAAAAABAAEAwF0AAIC7AAACABAAZGF0YYC7AAA=")! + Data(count: 48_000)
+            }
+        }
+        func wait(until condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            try #require(condition())
+        }
+        let suite = "inkling-listen-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let source = Voices()
+        let library = NarrationVoices(source: source, defaults: defaults)
+        let voice = Narration(voices: library)
+        let other = Narration(voices: library)
+        voice.silent = true
+        other.silent = true
+        defer {
+            source.hold = false
+            voice.stop()
+            other.stop()
+        }
+        #expect(voice.voice == .system && !voice.installed)
+        voice.install()
+        other.cancelInstall()
+        try await wait { !voice.isInstalling }
+        #expect(!voice.installed && voice.notice == nil)
+        voice.install()
+        try await wait { other.installed }
+        #expect(other.voice == .heart)
+        voice.rate = 1.5
+        voice.voice = .bella
+        let reopened = Narration(voices: NarrationVoices(source: source, defaults: defaults))
+        #expect(reopened.voice == .bella && reopened.rate == 1.5)
+
+        let text = NSAttributedString(string: "The first sentence. The second sentence. The third sentence.")
+        let words = text.string as NSString
+        source.hold = true
+        voice.start(in: text, at: 0)
+        try await wait { !source.spoken.isEmpty }
+        #expect(voice.isPreparing)
+        voice.pause()
+        source.hold = false
+        try await wait { !voice.isPreparing }
+        #expect(voice.state == .paused)
+        voice.resume()
+        try await wait { source.spoken.count >= 2 }
+        let first = try #require(voice.player)
+        #expect(first.enableRate && first.rate == 1.5)
+        #expect(voice.cue == words.range(of: "The first sentence."))
+        #expect(source.spoken == ["The first sentence.", "The second sentence."])
+        voice.pause()
+        other.rate = 1.25
+        voice.resume()
+        #expect(voice.player === first && first.rate == 1.25)
+        voice.finished(first, successfully: true)
+        try await wait { source.spoken.count >= 3 }
+        #expect(voice.cue == words.range(of: "The second sentence."))
+        #expect(source.spoken == ["The first sentence.", "The second sentence.", "The third sentence."])
+        voice.finished(first, successfully: true)
+        voice.pause()
+        voice.previous()
+        #expect(voice.state == .paused && voice.cue?.location == 0)
+        voice.next()
+        #expect(voice.state == .paused && voice.cue == words.range(of: "The second sentence."))
+
+        source.hold = true
+        let count = source.spoken.count
+        voice.resume()
+        try await wait { source.spoken.count > count }
+        other.start(in: text, at: words.range(of: "The third").location)
+        source.hold = false
+        try await wait { other.player != nil }
+        #expect(voice.state == .idle && voice.player == nil && voice.cue == nil)
+        let third = try #require(other.player)
+        other.finished(third, successfully: true)
+        #expect(other.state == .idle && other.cue == nil)
+
+        source.broken = true
+        voice.start(in: text, at: 0)
+        try await wait { voice.current != nil }
+        #expect(voice.voice == .system && voice.notice != nil)
+        #expect(voice.current?.speechString == "The first sentence.")
+        voice.removeVoices()
+        try await wait { !source.voicesInstalled }
+        #expect(!other.installed && other.voice == .system)
     }
 
     private static func allFiles(under folder: URL) -> [URL] {

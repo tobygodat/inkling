@@ -7,9 +7,7 @@ import Observation
 @Observable
 final class ReaderModel {
     let item: Item
-    #if os(macOS)
-    let narration = Narration()
-    #endif
+    let narration: Narration
     private(set) var rendered: Rendered
     /// The item's highlights as the shelf keeps them, shared with every other reader of the item.
     var highlights: [Passage] { shelf.highlights(item.id) }
@@ -50,6 +48,7 @@ final class ReaderModel {
             if match.1 == "note" {
                 reference = .note(chapter: chapter, number: target)
             } else if let run = rendered.runs.first(where: { $0.chapter == chapter && $0.source.upperBound > target }) {
+                narration.stop()
                 motion = .fade
                 jumpWithin = 0
                 jump = run.rendered.location + run.offset(of: target)
@@ -82,8 +81,9 @@ final class ReaderModel {
     @ObservationIgnored var finish: (() -> Void)?
     private let shelf: Shelf
 
-    init(item: Item, rendered: Rendered, shelf: Shelf, at anchor: Anchor? = nil) {
+    init(item: Item, rendered: Rendered, shelf: Shelf, at anchor: Anchor? = nil, narration: Narration = Narration()) {
         self.item = item
+        self.narration = narration
         self.rendered = rendered
         self.shelf = shelf
         let saved = shelf.pendingPlace(for: item.id)
@@ -115,6 +115,7 @@ final class ReaderModel {
     /// Marks the open item finished or unread without archiving or erasing highlights.
     /// Marking unread returns the page to the start so subsequent scrolls don't re-finish it.
     func setFinished(_ finished: Bool) {
+        narration.stop()
         let targetChapter = finished ? max(0, chapters - 1) : 0
         let targetFraction = finished ? 1.0 : 0.0
         chapter = targetChapter
@@ -224,12 +225,16 @@ final class ReaderModel {
         shelf.removeHighlight(passage, for: item.id)
     }
 
-    #if os(macOS)
     func listen() {
-        let start = selection.length > 0 ? selection.location : (anchor?.character ?? jump ?? 0)
-        narration.start(in: rendered.text, at: start)
+        listen(from: selection)
     }
-    #else
+
+    func listen(from range: NSRange) {
+        let start = range.length > 0 ? range.location : (anchor?.character ?? jump ?? 0)
+        narration.start(in: rendered.text, at: start, title: item.title)
+    }
+
+    #if os(iOS)
     func ask(about range: NSRange, explain: Bool) {
         let asker = shelf.asker
         asker.place = .reading(self)
@@ -239,9 +244,8 @@ final class ReaderModel {
 
     func go(to passage: Passage) {
         guard let location = range(of: passage)?.location else { return }
-        #if os(macOS)
         narration.stop()
-        #else
+        #if os(iOS)
         touches += 1
         #endif
         motion = .fade
@@ -253,9 +257,8 @@ final class ReaderModel {
     /// Goes to the start of chapter `index`, if the book has one.
     func go(toChapter index: Int, _ motion: Motion) {
         guard rendered.chapters.indices.contains(index) else { return }
-        #if os(macOS)
         narration.stop()
-        #else
+        #if os(iOS)
         touches += 1
         #endif
         self.motion = motion

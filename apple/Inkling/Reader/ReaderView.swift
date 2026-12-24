@@ -21,6 +21,7 @@ struct ReaderView: View {
     @State private var failed: String?
     @State private var choosing = false
     @State private var listing = false
+    @State private var choosingVoice = false
     @Environment(\.dynamicTypeSize) private var typeSize
     #if os(iOS)
     @AppStorage("inkling.readerControls") private var controls = ReaderControls.automatic
@@ -120,6 +121,9 @@ struct ReaderView: View {
         .overlay(alignment: .top) { TopFade(ground: Color(palette.ground)) }
         #if os(iOS)
         .overlay(alignment: .bottom) { PhonePageFooter() }
+        .overlay(alignment: .bottom) {
+            if let model { ListeningBar(model: model, choosingVoice: $choosingVoice) }
+        }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
             screenWidth = $0
             if $0 > 0 { Self.lastPhoneWidth = $0 }
@@ -172,7 +176,9 @@ struct ReaderView: View {
             if (model?.chapters ?? Int(item.chapters)) > 1 {
                 ToolbarItem(placement: .topBarLeading) { contentsButton.disabled(model == nil) }
             }
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                PhoneListenButton(model: model, choosingVoice: $choosingVoice)
+                    .foregroundStyle(Color((chrome?.palette ?? palette).ink))
                 appearanceButton
                     .buttonStyle(InklingPressStyle())
                     .foregroundStyle(Color((chrome?.palette ?? palette).ink))
@@ -193,7 +199,7 @@ struct ReaderView: View {
                     }
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
-                    playback(model)
+                    playback(model, palette: palette)
                         .foregroundStyle(Color(palette.ink))
                         .environment(\.colorScheme, palette.isDark ? .dark : .light)
                 }
@@ -230,6 +236,18 @@ struct ReaderView: View {
             }
         }
         .onChange(of: choosing) { if !choosing { washFrom = nil } }
+        .sheet(isPresented: $choosingVoice) {
+            if let model {
+                ScrollView { VoiceSettings(voice: model.narration) }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .environment(\.palette, palette)
+                    .preferredColorScheme(palette.isDark ? .dark : .light)
+                    .presentationBackground(Self.sheetBackground(palette))
+                    .presentationDragIndicator(.visible)
+                    .presentationDetents(typeSize >= .xxxLarge ? [.large] : [.height(352), .large])
+                    .tint(Color(palette.ink))
+            }
+        }
         .sheet(isPresented: $details) {
             if let model {
                 let extraRows: CGFloat = (item.kind == .article && shelf.isLibraryItem(item) && opened?.source?.url != nil) ? 44 : 0
@@ -254,7 +272,7 @@ struct ReaderView: View {
         }
         .background {
             if let model {
-                ReadingTracker(model: model, slot: slot, covered: choosing || listing || details || model.reference != nil)
+                ReadingTracker(model: model, slot: slot, covered: choosing || choosingVoice || listing || details || model.reference != nil)
             }
         }
         .sheet(isPresented: $listing) {
@@ -310,13 +328,15 @@ struct ReaderView: View {
         }
         .onChange(of: model?.chromeHidden) { updateReaderBars() }
         .onChange(of: navigator.activeTabSlot) {
-            guard navigator.isActiveSlot(slot), let model else { return }
+            guard let model else { return }
+            guard navigator.isActiveSlot(slot) else { model.narration.pause(); return }
             claimAsk(model)
             showPassage()
         }
         // Back on top without having left: a close turned round, or a page closed above this one.
         .onChange(of: navigator.isTopReader(item.id, in: slot)) { _, top in
-            guard top, let model else { return }
+            guard let model else { return }
+            guard top else { model.narration.stop(); return }
             updateReaderBars()
             claimAsk(model)
         }
@@ -325,10 +345,13 @@ struct ReaderView: View {
         }
         #else
         .onChange(of: scenePhase) { if scenePhase == .background { model?.narration.stop() } }
-        .onChange(of: item.id) { model?.narration.stop() }
-        .onDisappear { model?.narration.stop() }
         #endif
+        .onChange(of: item.id) { model?.narration.stop() }
+        .onChange(of: model?.narration.notice) { _, notice in
+            if isActive, notice != nil { choosingVoice = true }
+        }
         .onDisappear {
+            model?.narration.stop()
             // After the pop's slide, so the list it lands on isn't re-diffed halfway through it.
             Task { [shelf] in
                 try? await Task.sleep(for: .milliseconds(350))
@@ -389,7 +412,7 @@ struct ReaderView: View {
     }
 
     #if os(macOS)
-    @ViewBuilder private func playback(_ model: ReaderModel) -> some View {
+    @ViewBuilder private func playback(_ model: ReaderModel, palette: Palette) -> some View {
         let voice = model.narration
         switch voice.state {
         case .idle:
@@ -397,16 +420,25 @@ struct ReaderView: View {
                 .accessibilityIdentifier("listen")
                 .help("Listen from the selection or the top of the page")
         case .playing, .paused:
-            let paused = voice.state == .paused
-            Button(paused ? "Resume" : "Pause", systemImage: paused ? "play.fill" : "pause.fill") {
-                if paused { voice.resume() } else { voice.pause() }
+            if !voice.follows {
+                Button("Follow narration", systemImage: "scope") { voice.follows = true }
+                    .accessibilityIdentifier("follow-listening")
+                    .help("Return to the spoken passage")
             }
-            .accessibilityIdentifier(paused ? "resume-listening" : "pause-listening")
-            .help(paused ? "Resume" : "Pause")
+            ListeningTransport(voice: voice, palette: palette)
             Button("Stop listening", systemImage: "stop.fill", action: voice.stop)
                 .accessibilityIdentifier("stop-listening")
                 .help("Stop listening")
         }
+        Button("Voice and speed", systemImage: "waveform") { choosingVoice = true }
+            .accessibilityIdentifier("voice-settings")
+            .help("Voice and speed")
+            .popover(isPresented: $choosingVoice, arrowEdge: .bottom) {
+                VoiceSettings(voice: voice)
+                    .environment(\.palette, palette)
+                    .preferredColorScheme(palette.isDark ? .dark : .light)
+                    .frame(width: 340)
+            }
     }
     #endif
 
@@ -439,7 +471,7 @@ struct ReaderView: View {
         }
         if opened?.id != item.id { opened = shelf.readerCache.book(for: item.id) }
         measure = measure(of: look)
-        let reader = reader(for: rendered, at: nil)
+        let reader = reader(for: rendered)
         var still = Transaction()
         still.disablesAnimations = true
         withTransaction(still) {
@@ -533,11 +565,8 @@ struct ReaderView: View {
             }
             guard !Task.isCancelled else { return }
             let old = model
-            #if os(macOS)
-            old?.narration.stop()
-            #endif
             self.measure = nextMeasure
-            let reader = reader(for: rendered, at: old?.item.id == item.id ? old?.anchor : nil)
+            let reader = reader(for: rendered, replacing: old)
             let now = Drawn(tone: look.tone, palette: palette)
             if washes, let before = drawn, before.palette != palette, let snapshot = old?.snapshot?() {
                 spread = Spread(snapshot: snapshot, origin: washOrigin(for: look.tone))
@@ -610,13 +639,13 @@ struct ReaderView: View {
         Measure(face: look.face, textSize: look.textSize, lineSpacing: look.lineSpacing, pageWidth: look.pageWidth, width: width, scale: scale)
     }
 
-    /// The model alone, without `done`, so `init` can build it before the view has a `navigator`.
-    private static func makeModel(item: Item, rendered: Rendered, shelf: Shelf, at anchor: ReaderModel.Anchor?) -> ReaderModel {
-        ReaderModel(item: shelf.item(item.id) ?? item, rendered: rendered, shelf: shelf, at: anchor)
-    }
-
-    private func reader(for rendered: Rendered, at anchor: ReaderModel.Anchor?) -> ReaderModel {
-        let reader = Self.makeModel(item: item, rendered: rendered, shelf: shelf, at: anchor)
+    /// A change of type size or margins reflows the same words. Keep the voice and
+    /// the reading position together when replacing the text view.
+    private func reader(for rendered: Rendered, replacing old: ReaderModel? = nil) -> ReaderModel {
+        let same = old?.item.id == item.id && old?.rendered.text.length == rendered.text.length
+        if !same { old?.narration.stop() }
+        let reader = ReaderModel(item: shelf.item(item.id) ?? item, rendered: rendered, shelf: shelf,
+                                 at: same ? old?.anchor : nil, narration: same ? old?.narration ?? Narration() : Narration())
         wire(reader)
         return reader
     }
