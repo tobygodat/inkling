@@ -1090,18 +1090,83 @@ pub fn voice_fill(root: native.Obj, header: native.Obj, body: native.Obj, p: nat
     let key = voice_sheet_key(root, body, p, w)
     if native.text(node(db, "voice.sheetKey")) == key { return (value(db, "voice.headerH"), value(db, "voice.bodyH"), false, false) }
     let turned = value(db, "voice.shownPage") != page || node(db, "voice.sheetBody") != body
+    // Only a page turned in an open sheet moves. The Mac's changes at once.
+    let turning = native.phone() && turned && node(db, "voice.sheetBody") == body
+    let on = if page == 0.0 { -1.0 } else { 1.0 }
     native.put(db, "voice.sheetBody", body)
-    voice_clear(db, header, false)
+    if turning { voice_page_leaves(db, header, body, on, w) }
+    // The iPhone's title may still be on its way in when the page under it is redrawn.
+    let head = "${page}|$w|${p.ground}|${p.ink}|${header.bits()}"
+    let kept = native.phone() && native.text(node(db, "voice.headKey")) == head
+    if !kept { voice_clear(db, header, false) }
     voice_clear(db, body, !turned)
-    let hh = voice_fill_header(root, header, p, w)
+    let hh = if kept { value(db, "voice.headerH") } else { voice_fill_header(root, header, p, w) }
+    native.put(db, "voice.headKey", native.string(head))
     let ch = voice_fill_body(root, body, p, w) + 16.0
     let left = node(db, "voice.kept")
     if left != native.nil() { let _ = native.get(left, c"removeFromSuperview"); reader_drop(db, "voice.kept") }
+    if turning { voice_page_arrives(db, header, body, on, w) }
     save(db, "voice.shownPage", page)
     save(db, "voice.headerH", hh)
     save(db, "voice.bodyH", ch)
     native.put(db, "voice.sheetKey", native.string(voice_sheet_key(root, body, p, w)))
     (hh, ch, true, turned)
+}
+
+/// Moves what a view shows into a box beside it, out of reach, for the time it takes to leave.
+priv fn voice_leaving(db: native.Obj, view: native.Obj, parent: native.Obj, key: str, x: f64, y: f64) -> native.Obj needs { native.Apple } {
+    // The page before that one stood where the new page is about to.
+    let _ = native.get(node(db, key), c"removeFromSuperview")
+    let r = bounds(view)
+    let out = native.view(.Box, native.frame(x, y, r.w, r.h))
+    native.set(out, c"setBackgroundColor:", native.get(native.Apple.cls(c"UIColor"), c"clearColor"))
+    native.set(out, c"setUserInteractionEnabled:", native.nil())
+    native.set(out, c"setAccessibilityElementsHidden:", native.num(1))
+    let children = native.Apple.auto(native.get(native.get(view, c"subviews"), c"copy"))
+    for i in 0u64..voice_count(children) {
+        let child = voice_at(children, i)
+        if native.text(native.get(child, c"accessibilityIdentifier")) != "close-voice-settings" { native.add(out, child) }
+    }
+    native.add(parent, out)
+    place(out, x, y, r.w, r.h)
+    native.put(db, key, out)
+    native.Apple.later(out, native.Apple.sel(c"performSelector:withObject:afterDelay:"), native.Apple.sel(c"removeFromSuperview"), native.nil(), 0.60)
+    out
+}
+
+/// The page goes off one side as the next comes on from the other, edge to edge, so their
+/// words never cross. Turned back halfway, both go on from where they are.
+priv fn voice_page_leaves(db: native.Obj, header: native.Obj, body: native.Obj, on: f64, w: f64) needs { native.Apple } {
+    if value(db, "reduced") != 0.0 { return }
+    let scroll = native.get(body, c"superview")
+    let out = voice_leaving(db, body, scroll, "voice.bodyOut", -on * w, 0.0)
+    let r = frame_of(out)
+    // The next page starts at its top. This one stays as far down as it was read.
+    place(out, r.x, -bounds(scroll).y, r.w, r.h)
+    native.carry_on(native.get(body, c"layer"), native.get(out, c"layer"), "position.x")
+    for v in [body, out] { native.settle(native.get(v, c"layer"), "position.x", on * w, 0.30) }
+    // The titles go the same way, one after the other, clear of Close.
+    let title = voice_leaving(db, header, native.get(header, c"superview"), "voice.headerOut", -on * w / 4.0, 0.0)
+    let at = frame_of(header)
+    place(title, at.x - on * w / 4.0, at.y, at.w, at.h)
+    alpha(title, 0.0)
+    native.settle(native.get(title, c"layer"), "position.x", on * w / 4.0, 0.30)
+    native.settle(native.get(title, c"layer"), "opacity", 1.0, 0.08)
+}
+
+priv fn voice_page_arrives(db: native.Obj, header: native.Obj, body: native.Obj, on: f64, w: f64) needs { native.Apple } {
+    let still = value(db, "reduced") != 0.0
+    // The old words have gone at once. Only the new ones fade.
+    if still { native.settle(native.get(body, c"layer"), "opacity", -1.0, 0.15) }
+    let children = native.get(header, c"subviews")
+    for i in 0u64..voice_count(children) {
+        let child = voice_at(children, i)
+        if native.text(native.get(child, c"accessibilityIdentifier")) == "close-voice-settings" { continue }
+        let layer = native.get(child, c"layer")
+        if still { native.settle(layer, "opacity", -1.0, 0.15); continue }
+        native.settle(layer, "position.x", on * w / 4.0, 0.30)
+        native.linger(layer, "opacity", -1.0, 0.08, 0.12)
+    }
 }
 
 priv fn voice_clear(db: native.Obj, view: native.Obj, keep: bool) needs { native.Apple } {
@@ -1226,6 +1291,7 @@ pub fn voice_sheet_action(root: native.Obj, tag: u64) needs { native.Apple, Libr
         if tag == 320 {
             voice_audition_stop(root)
             reader_drop(db, "voice.confirm")
+            voice_blur(db)
             save(db, "voice.page", 0.0)
             return
         }
@@ -1342,7 +1408,7 @@ pub fn voice_sheet_action(root: native.Obj, tag: u64) needs { native.Apple, Libr
                 native.put(prefs, "presets", presets)
             }
             voice_edit(root, prefs, base_id)
-            if node(db, "voice.notice") == native.nil() { save(db, "voice.page", 0.0) }
+            if node(db, "voice.notice") == native.nil() { voice_blur(db); save(db, "voice.page", 0.0) }
             return
         }
         if tag == 335 {
