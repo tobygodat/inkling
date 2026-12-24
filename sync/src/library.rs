@@ -16,7 +16,8 @@ use crate::transport::MAX_FILE_BYTES;
 use crate::{Error, Method};
 use inkling_books::import::ImportError;
 use inkling_books::library::{book_path, write_atomic};
-use inkling_books::{Book, BookId, Entry, Format, Highlight, Library, Position, Prepared, highlights, import};
+use inkling_books::highlights::{self, Highlight, Marks, Removed};
+use inkling_books::{Book, BookId, Entry, Format, Library, Position, Prepared, import};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -76,17 +77,16 @@ struct IncomingItem {
 
 #[derive(Deserialize)]
 struct HighlightsListing {
-    highlights: Vec<ServerHighlight>,
+    highlights: Vec<OfBook<Highlight>>,
+    /// Missing from a server too old to keep them.
+    removed: Option<Vec<OfBook<Removed>>>,
 }
 
 #[derive(Deserialize)]
-struct ServerHighlight {
+struct OfBook<T> {
     book_id: String,
-    chapter: usize,
-    start: usize,
-    end: usize,
-    words: String,
-    made: u64,
+    #[serde(flatten)]
+    it: T,
 }
 
 /// What the app records in its library on the UI thread.
@@ -102,8 +102,8 @@ pub struct Outcome {
     pub settled: Vec<Settled>,
     /// Missing artwork found for existing articles. Never count it as a new import.
     pub artwork: Vec<Prepared>,
-    /// Merged highlights to save for books that received highlights from another device.
-    pub highlights: Vec<(BookId, Vec<Highlight>)>,
+    /// The server's highlights and removals, for books where they change this device's.
+    pub highlights: Vec<(BookId, Marks)>,
     /// Books that couldn't go up or come down, with why. The rest carry on.
     pub problems: Vec<String>,
 }
@@ -296,19 +296,15 @@ fn import_incoming(api: &Api, dir: &Path, item: &IncomingItem, bytes: &[u8]) -> 
 // Matches HighlightsBatch in server/src/highlights.ts. Readwise export is a separate step.
 pub(crate) const MAX_HIGHLIGHTS_PER_POST: usize = 500;
 
-fn highlight_key(h: &Highlight) -> (usize, usize, usize, &str) {
-    (h.chapter, h.start, h.end, h.words.as_str())
-}
-
-/// Syncs highlights in both directions for every book on this device. Uploading pushes unsent
-/// highlights to Readwise on the server when connected.
+/// Syncs highlights, and the ones taken away, in both directions for every book on this device.
+/// Uploading pushes unsent highlights to Readwise on the server when connected.
 fn sync_highlights(
     api: &Api,
     dir: &Path,
     local_entries: &[Entry],
     downloaded: &[Entry],
     on_server: &[String],
-    out: &mut Vec<(BookId, Vec<Highlight>)>,
+    out: &mut Vec<(BookId, Marks)>,
 ) -> Result<(), Error> {
     let listed: HighlightsListing = match api.json(Method::Get, "/v1/highlights", Body::None) {
         Ok(listed) => listed,
@@ -316,42 +312,40 @@ fn sync_highlights(
         Err(Error::Refused { status: 404, .. }) => return Ok(()),
         Err(e) => return Err(e),
     };
-    let mut remote_by_book: BTreeMap<String, Vec<Highlight>> = BTreeMap::new();
+    let keeps_removals = listed.removed.is_some();
+    let mut remote_by_book: BTreeMap<String, Marks> = BTreeMap::new();
     for h in listed.highlights {
-        remote_by_book.entry(h.book_id).or_default().push(Highlight {
-            chapter: h.chapter,
-            start: h.start,
-            end: h.end,
-            words: h.words,
-            made: h.made,
-        });
+        remote_by_book.entry(h.book_id).or_default().highlights.push(h.it);
+    }
+    for r in listed.removed.into_iter().flatten() {
+        remote_by_book.entry(r.book_id).or_default().removed.push(r.it);
     }
 
     for entry in local_entries.iter().chain(downloaded.iter()) {
-        let local = highlights::load(dir, &entry.id);
-        let remote = remote_by_book.get(&entry.id.0).map(Vec::as_slice).unwrap_or(&[]);
+        let id = &entry.id;
+        let local = highlights::load(dir, id);
+        let remote = remote_by_book.remove(&id.0).unwrap_or_default();
+        let merged = local.clone().merge(remote.clone(), id);
 
-        if on_server.iter().any(|id| id == &entry.id.0) {
-            let mut missing = local.iter().filter(|h| !remote.iter().any(|r| highlight_key(r) == highlight_key(h)));
-            loop {
-                let batch: Vec<_> = missing.by_ref().take(MAX_HIGHLIGHTS_PER_POST).collect();
-                if batch.is_empty() {
-                    break;
+        if on_server.contains(&id.0) {
+            let path = format!("/v1/books/{}/highlights", id.0);
+            // Removals first: a highlight made again after one is newer than it.
+            if keeps_removals {
+                let known: BTreeMap<&str, u64> = remote.removed.iter().map(|r| (r.id.as_str(), r.at)).collect();
+                let unsent: Vec<_> = merged.removed.iter().filter(|r| known.get(r.id.as_str()).is_none_or(|at| *at < r.at)).collect();
+                for batch in unsent.chunks(MAX_HIGHLIGHTS_PER_POST) {
+                    api.send(Method::Post, &path, Body::Json(json!({ "highlights": [], "removed": batch })))?;
                 }
-                api.send(Method::Post, &format!("/v1/books/{}/highlights", entry.id.0), Body::Json(json!({ "highlights": batch })))?;
+            }
+            let known: BTreeMap<String, u64> = remote.highlights.iter().map(|h| (h.id(id), h.made)).collect();
+            let unsent: Vec<_> = merged.highlights.iter().filter(|h| known.get(&h.id(id)).is_none_or(|made| keeps_removals && *made < h.made)).collect();
+            for batch in unsent.chunks(MAX_HIGHLIGHTS_PER_POST) {
+                api.send(Method::Post, &path, Body::Json(json!({ "highlights": batch })))?;
             }
         }
 
-        let mut merged = local;
-        let before = merged.len();
-        for r in remote {
-            if !merged.iter().any(|h| highlight_key(h) == highlight_key(r)) {
-                merged.push(r.clone());
-            }
-        }
-        if merged.len() > before {
-            merged.sort_by_key(|h| (h.chapter, h.start, h.made));
-            out.push((entry.id.clone(), merged));
+        if merged != local {
+            out.push((id.clone(), remote));
         }
     }
     Ok(())
@@ -675,7 +669,7 @@ mod tests {
 
         // Mac highlights a passage, then syncs up the parsed articles and highlight.
         let h_mac = Highlight { chapter: 0, start: 2, end: 19, words: "Notes on the tide".into(), made: 1_700_000_000_000 };
-        mac_lib.set_highlights(&saved.id, std::slice::from_ref(&h_mac)).unwrap();
+        mac_lib.edit_highlights(&saved.id, vec![h_mac.clone()], &[]).unwrap();
         assert_eq!(sync(&api, mac.path()).unwrap(), Outcome::default());
 
         // Phone syncs: downloads both articles without re-parsing and receives the highlight.
@@ -686,8 +680,8 @@ mod tests {
         for entry in on_phone.books {
             phone_lib.record(entry).unwrap();
         }
-        for (id, hs) in on_phone.highlights {
-            phone_lib.set_highlights(&id, &hs).unwrap();
+        for (id, marks) in on_phone.highlights {
+            phone_lib.join_highlights(&id, marks).unwrap();
         }
         let phone_saved = phone_lib.entry(&saved.id).unwrap();
         assert_eq!((phone_saved.inbox, phone_saved.site.as_deref(), phone_saved.excerpt.as_deref()), (false, Some("The Shore"), Some("Flats at dawn.")));
@@ -698,10 +692,29 @@ mod tests {
 
         // Phone adds a second highlight; Mac receives the merged list without duplicating h_mac.
         let h_phone = Highlight { chapter: 0, start: 25, end: 45, words: "The tide came in".into(), made: 1_700_000_005_000 };
-        phone_lib.set_highlights(&saved.id, &[h_mac.clone(), h_phone.clone()]).unwrap();
+        phone_lib.edit_highlights(&saved.id, vec![h_phone.clone()], &[]).unwrap();
         assert_eq!(sync(&api, phone.path()).unwrap(), Outcome::default());
-        let back = sync(&api, mac.path()).unwrap();
-        assert_eq!(back.highlights, vec![(saved.id.clone(), vec![h_mac, h_phone])]);
+        let land = |lib: &Library, dir: &Path| {
+            for (id, marks) in sync(&api, dir).unwrap().highlights {
+                lib.join_highlights(&id, marks).unwrap();
+            }
+            lib.highlights(&saved.id)
+        };
+        assert_eq!(land(&mac_lib, mac.path()), vec![h_mac.clone(), h_phone.clone()]);
+
+        // Taken away on the Mac, it leaves the server and the phone, and neither brings it back.
+        mac_lib.edit_highlights(&saved.id, vec![], std::slice::from_ref(&h_mac)).unwrap();
+        for _ in 0..2 {
+            assert_eq!(land(&mac_lib, mac.path()), vec![h_phone.clone()]);
+            assert_eq!(land(&phone_lib, phone.path()), vec![h_phone.clone()]);
+        }
+
+        // Made again, it comes back everywhere, though the phone's clock is behind.
+        phone_lib.edit_highlights(&saved.id, vec![h_mac.clone()], &[]).unwrap();
+        for (lib, dir) in [(&phone_lib, phone.path()), (&mac_lib, mac.path())] {
+            let words: Vec<_> = land(lib, dir).into_iter().map(|h| h.words).collect();
+            assert_eq!(words, [h_mac.words.clone(), h_phone.words.clone()]);
+        }
     }
 
     #[test]
@@ -740,7 +753,7 @@ mod tests {
         tides.chapters[0].text = "Sea ".repeat(501);
         library.insert(&tides).unwrap();
         let all: Vec<_> = (0..501).map(|i| Highlight { chapter: 0, start: 4 * i, end: 4 * i + 3, words: "Sea".into(), made: i as u64 + 1 }).collect();
-        library.set_highlights(&tides.id, &all).unwrap();
+        library.edit_highlights(&tides.id, all.clone(), &[]).unwrap();
 
         assert_eq!(sync(&api, mac.path()).unwrap_err(), Error::Offline);
         assert_eq!(*flaky.sizes.lock().unwrap(), [500, 1]);
@@ -749,7 +762,7 @@ mod tests {
         assert_eq!(retried.imported[0].title, "Tide");
         settle(&api, &retried.settled).unwrap();
         assert_eq!(sync(&api, mac.path()).unwrap(), Outcome::default());
-        assert_eq!(sync(&api, phone.path()).unwrap().highlights, vec![(tides.id, all)]);
+        assert_eq!(sync(&api, phone.path()).unwrap().highlights, vec![(tides.id, Marks { highlights: all, removed: vec![] })]);
         assert_eq!(*flaky.sizes.lock().unwrap(), [500, 1, 1]);
     }
 

@@ -193,7 +193,7 @@ mod tests {
         let library = Library::open(dir.path().join("library")).unwrap();
         let later = inkling_books::Highlight { chapter: 1, start: 26, end: 51, words: "indistinguishable".into(), made: 1_700_000_000_000 };
         let earlier = inkling_books::Highlight { chapter: 0, start: 7, end: 14, words: "The sun".into(), made: 1_700_000_100_000 };
-        library.set_highlights(&BookId(id.clone()), &[later, earlier]).unwrap();
+        library.edit_highlights(&BookId(id.clone()), vec![later, earlier], &[]).unwrap();
         for arguments in [json!({}), json!({ "book_id": id })] {
             let listed: Value = serde_json::from_str(text(&call(&server, "list_highlights", arguments))).unwrap();
             let words: Vec<&str> = listed.as_array().unwrap().iter().map(|h| h["words"].as_str().unwrap()).collect();
