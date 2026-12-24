@@ -1,5 +1,5 @@
 // Loaded only by film.sh into the unsigned snapshot build. Drive the same
-// controls as panel_proof. AppKit never orders either window on screen.
+// controls as panel_proof, following moves.txt. AppKit never orders either window on screen.
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -14,46 +14,75 @@ static void save(NSBitmapImageRep *rep, NSString *name) {
           writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES]) abort();
 }
 
+// One line per named view: where it is drawn in this frame and how opaque.
+static void track(NSDictionary *db, NSView *frame, NSInteger i, FILE *out) {
+    CALayer *top = frame.layer.presentationLayer;
+    for (NSString *key in db) {
+        NSView *view = db[key];
+        if (![view isKindOfClass:NSView.class] || view.window!=frame.window || !view.layer) continue;
+        CALayer *layer = view.layer.presentationLayer;
+        if (!layer) continue;
+        CGRect r = [layer convertRect:layer.bounds toLayer:top];
+        double alpha = 1;
+        for (CALayer *l = layer; l && l!=top; l = l.superlayer) alpha *= l.hidden ? 0 : l.opacity;
+        // Beside it, the same inside its own parent. A row in a moving panel is still.
+        CGRect p = layer.frame;
+        fprintf(out,"%ld\t%s\t%.2f\t%.2f\t%.2f\t%.2f\t%.3f\t%.2f\t%.2f\t%.2f\t%.2f\t%.3f\n",(long)i,key.UTF8String,
+            r.origin.x,frame.bounds.size.height-CGRectGetMaxY(r),r.size.width,r.size.height,alpha,
+            p.origin.x,view.superview.bounds.size.height-CGRectGetMaxY(p),p.size.width,p.size.height,layer.hidden ? 0 : layer.opacity);
+    }
+}
+
 @interface InkFilm : NSObject
 @end
 @implementation InkFilm
 + (void)run:(NSMutableDictionary *)db {
-    NSString *move = NSProcessInfo.processInfo.environment[@"INKLING_FILM"];
+    NSDictionary *env = NSProcessInfo.processInfo.environment;
     NSView *root = [db[@"panel"] window].contentView;
-    NSView *frame = ([move isEqual:@"settings"] ? (NSView *)db[@"preferences"] : root).superview;
+    BOOL settings = [env[@"FILM_SIZE"] isEqual:@"settings"];
+    if (!settings) [root.window setContentSize:NSSizeFromString([NSString stringWithFormat:@"{%@}",[env[@"FILM_SIZE"] stringByReplacingOccurrencesOfString:@"x" withString:@","]])];
+    NSView *frame = (settings ? (NSView *)db[@"preferences"] : root).superview;
     CALayer *clock = frame.layer;
-    void (^act)(NSInteger) = ^(NSInteger tag) {
-        NSButton *button = [NSButton new];
-        button.tag = tag;
-        [NSApp sendAction:@selector(act:) to:root from:button];
+    void (^act)(id, NSInteger) = ^(id sender, NSInteger tag) {
+        [sender setTag:tag];
+        [NSApp sendAction:@selector(act:) to:root from:sender];
     };
-    NSDictionary *moves = @{
-        @"panel": @"panel.hide toggleSidebar", @"reverse": @"panel.hide toggleSidebar panel.hide toggleSidebar",
-        @"sections": @"tab-library tab-writing toggleSidebar tab-inbox", @"rapid": @"tab-library tab-writing tab-inbox",
-        @"filters": @"word3 word1 word0", @"search": @"panel.search type panel.search",
-        @"ask": @"ask ask.b3 ask.b4 ask.b0", @"interrupt": @"ask dismiss ask dismiss",
-        @"answer": @"ask send ask.b0", @"rows": @"hover press row1 row0",
-        @"article": @"tab-inbox row1 tab-inbox row0", @"wash": @"night paper",
-        @"settings": @"settings.tab4 settings.tab0 settings.tab3", @"resize": @"resize",
-        @"writer": @"toggleSidebar row0 ask dismiss", @"review": @"ask ask.b3 grammar use keep",
-        @"review-narrow": @"ask ask.b3 grammar use keep",
-        @"keys": @"library inbox", @"appearance": @"appearance appearance",
-        @"contents": @"reader.contents reader.contents"
-    };
-    if (!moves[move]) { fprintf(stderr,"Moves: %s\n",moves.allKeys.description.UTF8String); exit(2); }
-    NSArray *steps = [moves[move] componentsSeparatedByString:@" "];
-    if ([move isEqual:@"writer"] || [move isEqual:@"review"] || [move isEqual:@"review-narrow"]) { act(3); act(1000); }
-    if ([move isEqual:@"review-narrow"]) { [root.window setContentSize:NSMakeSize(520,700)]; }
-    if ([move isEqual:@"contents"]) {
-        act(2);
-        NSUInteger i = 0;
-        for (NSDictionary *book in db[@"items1"]) {
-            if ([book[@"title"] isEqual:@"Walden"]) break;
-            i++;
+    __block NSInteger resizing = -1;
+    void (^play)(NSString *) = ^(NSString *step) {
+        if ([step hasPrefix:@"#"]) { act([NSButton new],[step substringFromIndex:1].integerValue); return; }
+        if ([step hasPrefix:@"="]) { act([NSMenuItem new],[step substringFromIndex:1].integerValue); return; }
+        NSArray *part = [step componentsSeparatedByString:@":"];
+        NSString *verb = part[0];
+        if ([verb isEqual:@"resize"]) { resizing = 0; return; }
+        if ([verb isEqual:@"fold"]) { db[@"ask.folded"] = @([part[1] integerValue]); [root performSelector:@selector(changed:) withObject:nil]; return; }
+        if ([verb isEqual:@"walden"]) {
+            act([NSButton new],2);
+            NSUInteger i = [db[@"items1"] indexOfObjectPassingTest:^BOOL(NSDictionary *book, NSUInteger n, BOOL *stop) { return [book[@"title"] isEqual:@"Walden"]; }];
+            if (i==NSNotFound) { fprintf(stderr,"Set INKLING_FIXTURES to the folder with walden.epub\n"); exit(2); }
+            act([NSButton new],1000+i);
+            return;
         }
-        if (i == [db[@"items1"] count]) { fprintf(stderr,"Set INKLING_FIXTURES to the folder with walden.epub\n"); exit(2); }
-        act(1000+i);
-    }
+        NSButton *view = db[part.count>1 ? part[1] : verb];
+        if (!view) { fprintf(stderr,"No control %s\n",step.UTF8String); exit(2); }
+        if ([verb isEqual:@"type"]) {
+            NSRange rest = [step rangeOfString:part[1]];
+            [(NSTextField *)view setStringValue:[[step substringFromIndex:NSMaxRange(rest)+1] stringByReplacingOccurrencesOfString:@"_" withString:@" "]];
+            [NSNotificationCenter.defaultCenter postNotificationName:NSControlTextDidChangeNotification object:view];
+        } else if ([verb isEqual:@"hover"]) [view.cell mouseEntered:[NSEvent new]];
+        else if ([verb isEqual:@"leave"]) [view.cell mouseExited:[NSEvent new]];
+        else if ([verb isEqual:@"press"]) [view.cell highlight:YES withFrame:view.bounds inView:view];
+        else {
+            if ([verb isEqual:@"click"]) [view.cell highlight:NO withFrame:view.bounds inView:view];
+            if (view.hiddenOrHasHiddenAncestor || !view.enabled) { fprintf(stderr,"Not clickable: %s\n",step.UTF8String); exit(2); }
+            [view sendAction:view.action to:view.target];
+        }
+    };
+    NSArray *(^words)(NSString *) = ^(NSString *name) {
+        return [[env[name] componentsSeparatedByString:@" "] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length>0"]];
+    };
+    for (NSString *step in words(@"FILM_BEFORE")) play(step);
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.6]];
+    NSArray *steps = words(@"FILM_STEPS");
     clock.speed = 0;
     clock.timeOffset = 1;
     [frame layoutSubtreeIfNeeded];
@@ -61,56 +90,40 @@ static void save(NSBitmapImageRep *rep, NSString *name) {
     [frame cacheDisplayInRect:frame.bounds toBitmapImageRep:ref];
     save(ref,@"reference.png");
     [CATransaction flush];
-    NSInteger gap = [@[@"reverse",@"rapid",@"interrupt"] containsObject:move] ? 5 : 24;
+    NSInteger gap = [env[@"FILM_GAP"] integerValue];
     NSInteger end = 32 + gap*(steps.count-1);
     NSSize size = frame.bounds.size;
-    if ([move isEqual:@"settings"]) size.height = 460;
+    if (settings) size.height = 500;
+    FILE *out = fopen([env[@"INKLING_DATA_DIR"] stringByAppendingPathComponent:@"track.tsv"].UTF8String,"w");
     for (NSInteger i=0; i<=end; i++) @autoreleasepool {
         clock.timeOffset = 4+i/60.;
         [CATransaction flush];
         if (i>=3 && (i-3)%gap==0 && (i-3)/gap<steps.count) {
-            NSString *step = steps[(i-3)/gap];
-            NSButton *button = db[step];
-            if ([step isEqual:@"type"]) {
-                [db[@"search"] setStringValue:@"walking"];
-                [NSApp sendAction:@selector(searchChanged:) to:root from:nil];
-            } else if ([step isEqual:@"hover"] || [step isEqual:@"press"] || [step isEqual:@"row1"]) {
-                NSButton *row = db[@"row1"];
-                if ([step isEqual:@"hover"]) [row.cell mouseEntered:[NSEvent new]];
-                else if ([step isEqual:@"press"]) [row.cell highlight:YES withFrame:row.bounds inView:row];
-                else { [row.cell highlight:NO withFrame:row.bounds inView:row]; [row sendAction:row.action to:row.target]; [row.cell mouseExited:[NSEvent new]]; }
-            } else if ([step isEqual:@"night"]) act(225);
-            else if ([step isEqual:@"paper"]) act(221);
-            else if ([step isEqual:@"use"]) act(412);
-            else if ([step isEqual:@"keep"]) act(411);
-            else if ([step isEqual:@"library"] || [step isEqual:@"inbox"]) {
-                NSMenuItem *item = [NSMenuItem new];
-                item.tag = [step isEqual:@"library"] ? 2 : 1;
-                [NSApp sendAction:@selector(act:) to:root from:item];
-            } else if ([step isEqual:@"grammar"] || [step isEqual:@"send"]) {
-                [db[@"ask.field"] setStringValue:@"What does Walking say about nature?"];
-                act([step isEqual:@"send"] ? 502 : 510);
-            } else if (button) [button sendAction:button.action to:button.target];
+            CFTimeInterval start = CACurrentMediaTime();
+            play(steps[(i-3)/gap]);
+            [frame layoutSubtreeIfNeeded];
+            // Off screen the layers alone show nothing late. This is how long the press held the main thread.
+            fprintf(out,"%ld\tstep\t%s\t%.1f\n",(long)i,[steps[(i-3)/gap] UTF8String],(CACurrentMediaTime()-start)*1000);
         }
         if (db[@"ask.token"] && i%gap==10)
             while (db[@"ask.token"]) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
-        if ([move isEqual:@"resize"])
-            [root.window setContentSize:NSMakeSize(1280-40*MIN(i,32-i),800)];
+        // Let worker replies land, as they would between two frames.
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.016]];
+        if (resizing>=0) { [root.window setContentSize:NSMakeSize(1280-40*MIN(resizing,28-resizing),800)]; if (++resizing>28) resizing = -1; }
         // Snapshot mode suppresses NSPopover's own window. Show its actual
         // content at the anchor. Native border and window effects are absent.
         NSView *pop = db[@"reader.popoverView"];
-        if ([move isEqual:@"appearance"] || [move isEqual:@"contents"]) {
-            for (NSView *child in root.subviews)
-                if ([child.identifier isEqual:@"film.pop"] && child!=pop) [child removeFromSuperview];
-            if (pop && !pop.superview) {
-                pop.identifier = @"film.pop";
-                [pop setFrameOrigin:NSMakePoint(size.width-pop.frame.size.width-24,size.height-pop.frame.size.height-62)];
-                [root addSubview:pop];
-            }
+        for (NSView *child in [root.subviews copy])
+            if ([child.identifier isEqual:@"film.pop"] && child!=pop) [child removeFromSuperview];
+        if (pop && !pop.superview) {
+            pop.identifier = @"film.pop";
+            [pop setFrameOrigin:NSMakePoint(size.width-pop.frame.size.width-24,size.height-pop.frame.size.height-62)];
+            [root addSubview:pop];
         }
         [frame layoutSubtreeIfNeeded];
         display(clock);
         [CATransaction flush];
+        track(db,frame,i,out);
         if (i==0) {
             NSBitmapImageRep *still = [frame bitmapImageRepForCachingDisplayInRect:frame.bounds];
             [clock.presentationLayer renderInContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:still].CGContext];
@@ -122,5 +135,6 @@ static void save(NSBitmapImageRep *rep, NSString *name) {
         [clock.presentationLayer renderInContext:ctx];
         save(rep,[NSString stringWithFormat:@"%03ld.png",(long)i]);
     }
+    fclose(out);
 }
 @end
