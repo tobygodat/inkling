@@ -744,13 +744,14 @@ priv fn verify_rich_sync_invariants(
     assert has_local_hl && has_remote_hl
 }
 
-test "fault cat1+2: systematic write-N crash-before/after, disk-full, perm-denied, short-write, failed-rename in SyncClient.apply and fetch" {
+/// Every write of a sync fails in every way. Four tests share the sweep and run side by side.
+priv fn sweep_sync(modes: Vec<FaultKind>, renames: bool, fetches: Vec<FaultKind>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Env, std.test.Asserts } fails { sync.ClientError, std.sys.IoError, std.Malformed, sync.Error } {
     let book_local_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     let book_remote_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     let ctrl = std.sync.Shared.new_mutex(FaultState {})
     defer std.sync.Shared.release_mutex(move ctrl)
 
-    provide { std.sys.Host, host.PureHash, books.import.NoImages, NoPDF, importing.Article } {
+    provide { host.PureHash, books.import.NoImages, NoPDF, importing.Article } {
         // Dry run to measure exact number of mutating FS ops in fetch() and apply().
         let fetch_ops: u64 = 0
         let apply_ops: u64 = 0
@@ -789,7 +790,6 @@ test "fault cat1+2: systematic write-N crash-before/after, disk-full, perm-denie
         assert fetch_ops > 0 && apply_ops > 0 && apply_renames > 0
 
         // Sweep EVERY write N in apply() across CrashBefore, CrashAfter, DiskFull, PermDenied, ShortWrite.
-        let modes: Vec<FaultKind> = [.CrashBefore, .CrashAfter, .DiskFull, .PermDenied, .ShortWrite]
         for mode in modes {
             for n in 1u64..=apply_ops {
                 let server = sync.Fake.memory()
@@ -825,7 +825,7 @@ test "fault cat1+2: systematic write-N crash-before/after, disk-full, perm-denie
         }
 
         // Sweep EVERY rename N in apply() with FailRename.
-        for rn in 1u64..=apply_renames {
+        for rn in 1u64..=(if renames { apply_renames } else { 0 }) {
             let server = sync.Fake.memory()
             defer server.close()
             let rng = std.sync.Shared.new_mutex(300u64 + rn)
@@ -857,7 +857,7 @@ test "fault cat1+2: systematic write-N crash-before/after, disk-full, perm-denie
         }
 
         // Sweep EVERY write N in fetch() with CrashBefore & CrashAfter & ShortWrite.
-        for mode in [FaultKind.CrashBefore, FaultKind.CrashAfter, FaultKind.ShortWrite] {
+        for mode in fetches {
             for n in 1u64..=fetch_ops {
                 let server = sync.Fake.memory()
                 defer server.close()
@@ -890,6 +890,14 @@ test "fault cat1+2: systematic write-N crash-before/after, disk-full, perm-denie
         }
     }
 }
+
+test "fault cat1+2: systematic write-N in SyncClient.apply, crash before and after" { provide { std.sys.Host } { sweep_sync([.CrashBefore, .CrashAfter], false, [])? } }
+
+test "fault cat1+2: systematic write-N in SyncClient.apply, disk full and permission denied" { provide { std.sys.Host } { sweep_sync([.DiskFull, .PermDenied], false, [])? } }
+
+test "fault cat1+2: systematic write-N in SyncClient.apply, short write and failed rename" { provide { std.sys.Host } { sweep_sync([.ShortWrite], true, [])? } }
+
+test "fault cat1+2: systematic write-N in SyncClient.fetch, crash before and after and short write" { provide { std.sys.Host } { sweep_sync([], false, [.CrashBefore, .CrashAfter, .ShortWrite])? } }
 
 // ---------------------------------------------------------------------------
 // Category 3: Real parallel workers on the same data folder (7 threads)
