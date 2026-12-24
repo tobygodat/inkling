@@ -193,14 +193,18 @@ int main(void) {
     void (*set)(int) = lib ? dlsym(lib, "_AXSSetReduceMotionEnabled") : 0;
     int (*get)(void) = lib ? dlsym(lib, "_AXSReduceMotionEnabled") : 0;
     if (!set || !get) return 1;
+    if (get()) return 0;
     set(1);
-    sleep(1);
+    usleep(300000);
     return get() ? 0 : 1;
 }
 OBJC
   xcrun -sdk iphonesimulator clang -target "$(uname -m)-apple-ios17.0-simulator" "$temp/still.m" -o "$temp/still"
   codesign -s - "$temp/still" 2>/dev/null || true
   xcrun simctl spawn "$udid" "$temp/still" || { echo "Reduce Motion did not turn on" >&2; exit 1; }
+  # First boot writes 0 again at a time of its own, and a running process does not
+  # see that. A new one looks every second until the simulator goes.
+  (while xcrun simctl spawn "$udid" "$temp/still"; do sleep 1; done) >/dev/null 2>&1 &
 fi
 xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
 for domain in com.apple.Preferences com.apple.keyboard.preferences; do
