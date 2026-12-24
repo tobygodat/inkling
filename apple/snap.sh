@@ -113,7 +113,7 @@ EOF
           start=$SECONDS
           if TEST_RUNNER_INKLING_SNAP_DATA="$temp/data" TEST_RUNNER_INKLING_SNAP_APPEARANCE="$unit" \
             xcodebuild test-without-building -xctestrun "$xctestrun" -destination "platform=iOS Simulator,id=$udid" \
-            -resultBundlePath "$derived/iphone-$name.xcresult" "${only[@]}" -test-iterations 12 \
+            -resultBundlePath "$derived/iphone-$name.xcresult" "${only[@]}" \
             -test-timeouts-enabled YES -maximum-test-execution-time-allowance 900 >"$logs/$name.log" 2>&1; then
             echo "ok   $unit, $((SECONDS - start))s"
           else
