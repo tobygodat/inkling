@@ -62,6 +62,7 @@ pub fn row_swipe(root: native.Obj,gesture: native.Obj) needs { native.Apple } {
     let delta = native.Apple.point(gesture,native.Apple.sel(c"translationInView:"),root).w
     let speed = native.Apple.point(gesture,native.Apple.sel(c"velocityInView:"),root).w
     if state==1 {
+        haptics_ready()
         if native.get(node(db,"profile.reveal"),c"superview")!=cell {
             close_reveal(db,true)
             let row = native.Apple.associated(gesture,native.Apple.sel(c"inkSwipeRow"))
@@ -80,9 +81,8 @@ pub fn row_swipe(root: native.Obj,gesture: native.Obj) needs { native.Apple } {
     let side = if frame_of(action).x<0.0 { -1.0 } else { 1.0 }
     let full = side>0.0
     let still = value(db,"reduced")!=0.0
-    let depth = if still { (if state<=2 { return } else { std.f64.max(0.0,(value(db,"swipe.start")-delta)*side) }) }
-        else { swipe_depth((value(db,"swipe.start")-delta)*side,w,full) }
-    let armed = full && !still && depth>r.w*0.6
+    let depth = swipe_depth((value(db,"swipe.start")-delta)*side,w,full)
+    let armed = full && depth>r.w*0.6
     if state<=2 {
         let _ = native.Apple.rect(cell,native.Apple.sel(c"setBounds:"),native.frame(depth*side,0.0,r.w,r.h))
         swipe_plate(db,action,depth,r.w)
@@ -95,8 +95,11 @@ pub fn row_swipe(root: native.Obj,gesture: native.Obj) needs { native.Apple } {
     let open = if state>3 { value(db,"swipe.start")*side/w>0.5 } else { (depth+push*0.08)/w>0.45 }
     let target = if acts { r.w } else if open { w } else { 0.0 }
     let _ = native.Apple.rect(cell,native.Apple.sel(c"setBounds:"),native.frame(target*side,0.0,r.w,r.h))
-    if still { native.fade(cell,native.INKLINGMOTION_REDUCEDDURATION) }
-    else {
+    // Under Reduce Motion a row still goes with the finger. Only what it does by itself fades.
+    if still {
+        native.fade(cell,native.INKLINGMOTION_REDUCEDDURATION)
+        swipe_plate(db,action,target,r.w)
+    } else {
         native.glide(layer,"bounds.origin.x",(depth-target)*side,native.INKLINGMOTION_PLACESPRING,if state==3 { -speed } else { 0.0 },0.0)
         let plate = node(db,"swipe.plate")
         let was = bounds(plate).w
@@ -144,7 +147,7 @@ priv fn mount_reveal(root:native.Obj,row:native.Obj,archive:bool) needs { native
         if draft==native.nil() || !archive { return }
         let action = button(root,cell,"profile.reveal","Delete",404)
         native.Apple.associate(action,native.Apple.sel(c"writerItem"),draft,1)
-        tint(action,p,true)
+        shade(action,p,true)
         place(action,bounds(row).w,(bounds(row).h-48.0)/2.0,80.0,48.0)
         mount_plate(db,cell,action,p.segment)
         return
@@ -181,7 +184,7 @@ pub fn show_undo(root: native.Obj) needs { native.Apple } {
     native.fill(b,p.ink,24.0)
     chrome_in(db,b,48.0)
     let _ = native.msg_two(b,native.Apple.sel(c"setTitleColor:forState:"),native.color(p.ground),native.nil())
-    native.Apple.delayed(b,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),6.0)
+    native.Apple.delayed(b,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),if native.Apple.voiceover()!=0 { 20.0 } else { 6.0 })
 }
 
 /// Archive uses the same site plate and two lines as a compact list item.
@@ -242,6 +245,8 @@ pub fn archive_entry(f: Form,item: native.Obj,h: f64) needs { native.Apple } {
         native.Apple.associate(open,native.Apple.sel(c"inkArchive"),item,1)
         press_events(f.root,open)
         hold(f.root,open)
+        for v in [title,subtitle] { quiet(v) }
+        spoken_row(f.root,open,item,spoken_words([name,summary,if value(item,"progress") >= 0.98 { "Finished" } else { "" }]),false)
         swipe_actions(f.root,open)
     } else {
         native.set(native.get(open,c"layer"),c"setBackgroundColor:",native.get(native.get(native.Apple.cls(c"NSColor"),c"clearColor"),c"CGColor"))

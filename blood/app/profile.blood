@@ -67,8 +67,28 @@ pub fn push_form(root: native.Obj, key: str, title: str) needs { native.Apple } 
         for part in ["tab-bar","lineEdge","line","lineGap"] { native.add(native.get(nav,c"view"),node(db,part)) }
     }
     native.set(nav,c"setDelegate:",root)
+    if route(root).is_empty() { late_title(c,native.get(nav,c"navigationBar"),title) }
     let _ = native.msg_two(nav,native.Apple.sel(c"pushViewController:animated:"),c,native.num(1))
     redraw(root)
+}
+
+/// UIKit slides a title in across the list's own buttons while they are still
+/// there. This one shows once they have gone.
+priv fn late_title(c: native.Obj,bar: native.Obj,title: str) needs { native.Apple } {
+    let v = native.label(native.nil(),native.frame(0.0,0.0,1.0,1.0),title,"SourceSerif4-Semibold",17.0,native.LIGHT.ink)
+    native.set(v,c"setTextColor:",native.get(native.Apple.cls(c"UIColor"),c"labelColor"))
+    native.set(v,c"setAccessibilityTraits:",native.num(65536))
+    native.set(native.get(c,c"navigationItem"),c"setTitleView:",v)
+    late_title_size(c,bar)
+    native.glide(native.get(v,c"layer"),"opacity",-1.0,native.INKLINGMOTION_TOUCHSPRING,0.0,0.24)
+}
+/// The bar sizes its own titles with the text size. This one is sized here.
+priv fn late_title_size(c: native.Obj,bar: native.Obj) needs { native.Apple } {
+    let v = native.get(native.get(c,c"navigationItem"),c"titleView")
+    let font = node(native.get(bar,c"titleTextAttributes"),"NSFont")
+    if v == native.nil() || font == native.nil() { return }
+    native.set(v,c"setFont:",font)
+    let _ = native.get(v,c"sizeToFit")
 }
 
 @c_fn("ink_did_show")
@@ -110,9 +130,11 @@ pub fn Form.words(f: Form, title: str, y: f64, h: f64, muted: bool) -> native.Ob
 pub fn Form.heading(f: Form,title: str,y: f64,h: f64) needs { native.Apple } {
     let label = f.words(title,y,h,true)
     native.set(label,c"setFont:",native.font("Inter-SemiBold",12.5))
+    heading_trait(label)
 }
 pub fn Form.action(f: Form, title: str, id: str, tag: u64, y: f64) -> native.Obj needs { native.Apple } {
     let v = native.button(f.doc,native.frame(0.0,0.0,1.0,1.0),title,f.p.segment,f.p.ink,"Inter-Medium",15.0)
+    if tag != 898 { press_events(f.root,v) }
     native.wire(v,native.Target { receiver: f.root,selector: native.Apple.sel(c"act:") },tag)
     native.identify(v,id,title)
     place(v,20.0,y,f.w-40.0,44.0)
@@ -146,6 +168,7 @@ pub fn Form.row(f: Form, name: str, icon: str, detail: str, id: str, tag: u64, y
         native.set(arrow,c"setTintColor:",native.color(f.p.muted))
         place(arrow,f.w-33.0,y+17.0,14.0,14.0)
     }
+    for part in [title,trailing] { quiet(part) }
     let v = f.action("",id,tag,y)
     native.Apple.associate(v,native.Apple.sel(c"inkDetail"),trailing,1)
     native.identify(v,id,if detail.is_empty() { name.clone() } else { "$name, $detail" })
@@ -166,6 +189,7 @@ pub fn Form.field(f: Form, name: str, id: str, secret: bool, y: f64) -> native.O
         native.set(v,c"setAutocapitalizationType:",native.nil())
         native.set(v,c"setDelegate:",f.root)
         native.set(v,c"setReturnKeyType:",native.num(9))
+        if id == "feed-url-field" || id == "source-address" { native.set(v,c"setKeyboardType:",native.num(3)) }
     }
     style(v,"Inter-Regular",16.0,f.p.ink)
     place(v,20.0,y,f.w-40.0,46.0)
@@ -177,7 +201,20 @@ pub fn input_text(db: native.Obj,id: str) -> str needs { native.Apple } {
 }
 @c_fn("ink_field_return")
 pub fn field_return(move root: native.Obj,move cmd: native.Obj,move field: native.Obj) -> bool {
-    provide { native.Apple,Services,Events } { let _ = native.get(field,c"resignFirstResponder"); if field == node(store(root),"link") { dispatch(root,47) }; true }
+    provide { native.Apple,Services,Events } {
+        let db = store(root)
+        // The address leads on to its token, and the keyboard stays up between them.
+        let token = node(db,"settings.source-token")
+        if field == node(db,"settings.source-address") && token != native.nil() && native.get(token,c"window") != native.nil() {
+            let _ = native.get(token,c"becomeFirstResponder")
+            return true
+        }
+        let _ = native.get(field,c"resignFirstResponder")
+        if field == node(db,"link") { dispatch(root,47) }
+        if field == node(db,"settings.feed-url-field") { dispatch(root,616) }
+        if field == node(db,"settings.readwise-token-field") { dispatch(root,614) }
+        true
+    }
 }
 pub fn Form.rule(f: Form,y: f64) needs { native.Apple } {
     let rule = box(f.db,f.doc,"profile.rule")
@@ -194,8 +231,49 @@ pub fn redraw(root: native.Obj) needs { native.Apple } {
     let db = store(root)
     if key.is_empty() { return }
     let parent = if native.phone() { native.get(top(root),c"view") } else { node(db,"settings.body") }
-    if !native.phone() { mac_form_size(parent,key,signed_in(db)) }
+    if !native.phone() { mac_form_size(parent,key,signed_in(db)); render_form(root,parent,key); return }
+    // A sync or a choice redraws the page under someone typing on it. What
+    // they typed and the keyboard stay.
+    let typed = native.make(c"NSMutableArray")
+    let ids: Vec<str> = ["feed-url-field","readwise-token-field","source-address","source-token","profile-search","list-search"]
+    for id in ids {
+        let old = node(db,"settings.$id")
+        if old == native.nil() || native.send(old,c"isDescendantOfView:",parent).bits()&1 == 0 { continue }
+        let kept = native.make(c"NSMutableDictionary")
+        native.put(kept,"id",native.string(id))
+        native.put(kept,"field",old)
+        save(kept,"focused",if native.get(old,c"isFirstResponder").bits()&1 != 0 { 1.0 } else { 0.0 })
+        native.set(typed,c"addObject:",kept)
+        // Never out of the window, the field being typed in keeps its caret and the keyboard.
+        if value(kept,"focused") > 0.0 { native.add(parent,old) }
+    }
     render_form(root,parent,key)
+    // The collection puts the new page in the window when it lays out.
+    let _ = native.get(parent,c"layoutIfNeeded")
+    for i in 0u64..native.get(typed,c"count").bits() {
+        let kept = native.send(typed,c"objectAtIndex:",native.num(i))
+        let id = native.text(node(kept,"id"))
+        let field = node(db,"settings.$id")
+        let old = node(kept,"field")
+        if field == old {
+            // The page no longer has this field.
+            if value(kept,"focused") > 0.0 { let _ = native.get(old,c"removeFromSuperview") }
+            continue
+        }
+        if value(kept,"focused") > 0.0 {
+            native.set(old,c"setTextColor:",native.get(field,c"textColor"))
+            native.set(old,c"setAttributedPlaceholder:",native.get(field,c"attributedPlaceholder"))
+            native.Apple.associate(old,native.Apple.sel(c"inkGroup"),native.Apple.associated(field,native.Apple.sel(c"inkGroup")),1)
+            native.add(native.get(field,c"superview"),old)
+            let _ = native.Apple.rect(old,native.Apple.sel(c"setFrame:"),native.Apple.bounds(field,native.Apple.sel(c"frame")))
+            let _ = native.get(field,c"removeFromSuperview")
+            native.put(db,"settings.$id",old)
+            field = old
+        } else { text(field,native.get(old,c"text")) }
+        if id == "profile-search" { profile_search(field) }
+        if id == "list-search" { filter_source(db) }
+    }
+    if key == "setup" { validate_source(db) }
 }
 pub fn render_form(root: native.Obj,parent: native.Obj,key: str) needs { native.Apple } {
     let db = store(root)
@@ -226,6 +304,15 @@ pub fn render_form(root: native.Obj,parent: native.Obj,key: str) needs { native.
     if native.phone() {
         native.set(scroll,c"setContentInsetAdjustmentBehavior:",native.num(2))
         native.set(scroll,c"setKeyboardDismissMode:",native.num(2))
+        // The page is rebuilt when the check ends, and takes the spinner with it.
+        if key == "sources" || (key == "newsletters" && signed_in(db)) {
+            let pull = native.make(c"UIRefreshControl")
+            native.set(pull,c"setTag:",native.num(798))
+            let _ = native.msg_three(pull,native.Apple.sel(c"addTarget:action:forControlEvents:"),root,native.Apple.sel(c"act:"),native.num(4096))
+            native.set(scroll,c"setRefreshControl:",pull)
+            native.set(scroll,c"setAlwaysBounceVertical:",native.num(1))
+            native.put(db,"form.pull",pull)
+        }
     }
     let doc = native.view(.Box,native.frame(0.0,0.0,w,900.0))
     let f = Form { root,db,doc,w,p }
@@ -265,7 +352,7 @@ pub fn render_form(root: native.Obj,parent: native.Obj,key: str) needs { native.
         native.Apple.size(doc,native.Apple.sel(c"setFrameSize:"),native.Size { w,h: height })
         native.scroll(scroll,doc,native.Size { w,h: height })
     }
-    if native.phone() { native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: std.f64.min(offset,height-h) }) }
+    if native.phone() { native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: std.f64.max(0.0,std.f64.min(offset,height-h)) }) }
     else { native.Apple.size(native.get(scroll,c"contentView"),native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: height-h }) }
 }
 
@@ -280,7 +367,15 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
     let mode = native.text(node(db,"settings.reading.mode"))
     let paper = if mode == "Light" || mode == "Dark" { "Auto" } else { mode.clone() }
     let size = phone_size_label(native.scaled_size(value(db,"settings.reading.size")))
-    native.set(native.get(top(f.root),c"navigationItem"),c"setRightBarButtonItem:",photo_editor(f))
+    // UIKit blurs a new bar item in, so counts arriving after the page has
+    // landed must not bring a new one.
+    let bar_item = native.get(top(f.root),c"navigationItem")
+    late_title_size(top(f.root),native.get(navigator(f.root),c"navigationBar"))
+    let photo = "${native.get(node(db,"profile.portrait"),c"image").bits()}|${f.p.ground}|${native.navigation(f.p)}"
+    if native.get(bar_item,c"rightBarButtonItem") == native.nil() || native.text(node(db,"profile.photoKey")) != photo {
+        native.set(bar_item,c"setRightBarButtonItem:",photo_editor(f))
+        native.put(db,"profile.photoKey",native.string(photo))
+    }
     for i in 0u64..7 {
         if i == 6 && !signed_in(db) { break }
         if i == 5 && native.phone() { let _ = f.row("Tabs & haptics","slider.horizontal.3","","hub-edit-tabs",607,y); y += 48.0 }
@@ -375,8 +470,9 @@ priv fn activity_link(f: Form,y: f64) -> native.Obj needs { native.Apple } {
     }
     let sec = times[6].to_u64()
     let summary = if sec < 60 { "$sec sec today" } else if sec < 3600 { "${sec/60} min today" } else { "${sec/3600} hr ${sec%3600/60} min today" }
-    style(f.words("Reading activity",y+4.0,30.0,false),"SourceSerif4-Semibold",19.0,f.p.ink)
-    let _ = f.words(summary,y+34.0,26.0,true)
+    let name = f.words("Reading activity",y+4.0,30.0,false)
+    style(name,"SourceSerif4-Semibold",19.0,f.p.ink)
+    for v in [name,f.words(summary,y+34.0,26.0,true)] { quiet(v) }
     let b = f.row("","","","profile-activity",600,y+4.0)
     native.identify(b,"profile-activity","Reading activity, $summary")
     place(b,8.0,y,f.w-16.0,64.0)
