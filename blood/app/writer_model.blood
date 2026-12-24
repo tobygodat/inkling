@@ -19,6 +19,149 @@ pub fn draft_words(body: str) -> u64 {
 
 pub struct DraftChange { id: str, base: str, body: str }
 
+/// Shared coordination state held under the index lock between background
+/// autosaves and synchronous flushes (leaving, quitting, backgrounding, retry).
+pub struct WriterGate {
+    epoch: u64 = 0
+    committed_rev: u64 = 0
+    committed_id: str = ""
+    committed_disk: str = ""
+    committed_forked: bool = false
+}
+
+pub enum BackgroundOutcome {
+    Stale
+    Failed
+    Saved { key: str, forked: bool }
+}
+
+/// Background autosave step under the index lock. If a synchronous flush or
+/// draft switch bumped the epoch first, leave disk untouched and report Stale.
+pub fn background_checkpoint(
+    dir: str,
+    mut gate: WriterGate,
+    job_epoch: u64,
+    job_rev: u64,
+    change: DraftChange,
+) -> BackgroundOutcome needs { std.sys.Fs, std.sys.Clock } {
+    if gate.epoch != job_epoch { return .Stale }
+    let active = if gate.committed_rev > 0 {
+        DraftChange { id: gate.committed_id.clone(), base: gate.committed_disk.clone(), body: change.body.clone() }
+    } else { change }
+    let .Ok(key) = try checkpoint(dir,active) else { return .Failed }
+    let forked = key != active.id
+    gate.committed_rev = job_rev
+    gate.committed_id = key.clone()
+    gate.committed_disk = active.body.clone()
+    if forked { gate.committed_forked = true }
+    .Saved { key,forked }
+}
+
+pub struct FlushAbsorbed {
+    id: str
+    base: str
+    saved_rev: u64
+    forked: bool
+}
+
+/// Absorb any background commit that acquired the lock before a synchronous
+/// flush, then bump the epoch so any later worker or reply from the old epoch
+/// becomes a no-op. Even if the subsequent write fails, the caller keeps the
+/// absorbed on-disk identity and base.
+pub fn begin_sync_flush(mut gate: WriterGate, id: str, base: str, saved_rev: u64) -> FlushAbsorbed {
+    let unabsorbed = gate.committed_rev > saved_rev
+    let out = if unabsorbed {
+        FlushAbsorbed {
+            id: gate.committed_id.clone(),
+            base: gate.committed_disk.clone(),
+            saved_rev: gate.committed_rev,
+            forked: gate.committed_forked,
+        }
+    } else {
+        FlushAbsorbed { id: id.clone(), base: base.clone(), saved_rev, forked: false }
+    }
+    gate.epoch += 1
+    gate.committed_rev = 0
+    gate.committed_id = ""
+    gate.committed_disk = ""
+    gate.committed_forked = false
+    out
+}
+
+/// Main-thread state machine for ordering edits, background saves, counts,
+/// sync holds, and synchronous flushes. Holds no document text so replies
+/// settle in O(1) without bridging the body on the main thread.
+pub struct WriterReplyState {
+    epoch: u64 = 0
+    rev: u64 = 0
+    saved_rev: u64 = 0
+    count_gen: u64 = 0
+    saving: bool = false
+    saving_again: bool = false
+    dirty: bool = false
+    failed: bool = false
+    id: str = ""
+    words: u64 = 0
+    status: str = "Saved"
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplyEffect {
+    Ignored
+    Settled
+    SaveAgain
+}
+
+pub fn apply_save_reply(
+    mut st: WriterReplyState,
+    job_epoch: u64,
+    job_rev: u64,
+    job_words: u64,
+    outcome: BackgroundOutcome,
+) -> ReplyEffect {
+    if job_epoch != st.epoch || outcome is .Stale { return .Ignored }
+    st.saving = false
+    match outcome {
+        .Stale => .Ignored,
+        .Saved { key, .. } => {
+            st.id = key.clone()
+            if job_rev > st.saved_rev { st.saved_rev = job_rev }
+            if st.rev <= st.saved_rev {
+                st.dirty = false
+                st.failed = false
+                st.words = job_words
+                st.status = "Saved"
+                return .Settled
+            }
+            if st.saving_again {
+                st.saving_again = false
+                return .SaveAgain
+            }
+            .Settled
+        },
+        .Failed => {
+            if st.rev == job_rev {
+                st.failed = true
+                st.words = job_words
+                st.status = "Couldn’t save"
+                return .Settled
+            }
+            if st.saving_again {
+                st.saving_again = false
+                return .SaveAgain
+            }
+            .Settled
+        },
+    }
+}
+
+pub fn apply_count_reply(mut st: WriterReplyState, job_gen: u64, job_words: u64) -> bool {
+    if job_gen != st.count_gen || !st.dirty { return false }
+    st.words = job_words
+    st.status = "Editing"
+    true
+}
+
 /// Never turn an error into an empty document. If sync has replaced the base,
 /// preserve both versions and continue editing under the new local identity.
 pub fn checkpoint(dir: str, change: DraftChange) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
@@ -54,6 +197,84 @@ test "sync during typing forks a draft and subsequent edits follow the local cop
             assert (try checkpoint("data",DraftChange { id: id.clone(),base: "local again",body: "retry" })) is .Err(_)
         }
         assert docs.read(id)? == "local again"
+    }
+}
+
+test "background save ordering with concurrent typing, forks, sync flush, failures, and stale counts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let docs = core.documents.Documents.new("data")
+        docs.write("a","v0")?
+        let gate = WriterGate {}
+        let disk = "v0"
+        let st = WriterReplyState { id: "a", rev: 1, dirty: true, saving: true, status: "Editing" }
+
+        // 1. User types v2 while v1 is saving in the background; v1 lands cleanly.
+        let r1 = background_checkpoint("data",mut gate,0,1,DraftChange { id: "a", base: disk.clone(), body: "v1" })
+        assert r1 is .Saved { .. }
+        st.rev = 2
+        st.saving_again = true
+        assert apply_save_reply(mut st,0,1,1,r1) == .SaveAgain
+        disk = "v1"
+        assert st.dirty && st.saved_rev == 1 && st.status == "Editing"
+        // Follow-up background save writes v2 without forking.
+        st.saving = true
+        let r2 = background_checkpoint("data",mut gate,0,2,DraftChange { id: st.id.clone(), base: disk.clone(), body: "v2" })
+        assert r2 is .Saved { .. }
+        assert apply_save_reply(mut st,0,2,1,r2) == .Settled
+        disk = "v2"
+        assert !st.dirty && st.status == "Saved" && docs.read("a")? == "v2"
+
+        // 2. Stale count reply arriving after save cleared dirty never reverts status to Editing.
+        st.count_gen = 5
+        assert !apply_count_reply(mut st,5,99)
+        assert st.status == "Saved" && st.words == 1
+        // Stale count from an older edit is also ignored while dirty.
+        st.rev = 3; st.dirty = true; st.count_gen = 6; st.status = "Editing"
+        assert !apply_count_reply(mut st,5,99)
+        assert apply_count_reply(mut st,6,42) && st.words == 42
+
+        // 3. Background save wins lock and forks before synchronous flush (leave/quit) arrives.
+        docs.write("a","remote")?
+        st.saving = true
+        let r3 = background_checkpoint("data",mut gate,0,3,DraftChange { id: "a", base: disk.clone(), body: "v3" })
+        let forked_id = match r3 { .Saved { key, forked } => { assert forked && key != "a"; key }, _ => { assert false; "" } }
+        // Before r3's reply reaches main thread, user types v4 and leaves (sync flush).
+        st.rev = 4
+        let abs = begin_sync_flush(mut gate,st.id,disk,st.saved_rev)
+        assert abs.forked && abs.id == forked_id && abs.base == "v3" && abs.saved_rev == 3
+        st.epoch = gate.epoch; st.id = abs.id.clone(); disk = abs.base.clone(); st.saved_rev = abs.saved_rev
+        let final_id = checkpoint("data",DraftChange { id: st.id.clone(), base: disk.clone(), body: "v4" })?
+        assert final_id == forked_id && docs.read(forked_id)? == "v4" && docs.read("a")? == "remote"
+        st.dirty = false; st.saving = false; st.saved_rev = st.rev; disk = "v4"; st.status = "Saved"
+        // Late reply from r3 has old epoch and is ignored.
+        assert apply_save_reply(mut st,0,3,1,r3) == .Ignored
+        assert !st.dirty && st.id == forked_id
+
+        // 4. Synchronous flush (quit) wins lock BEFORE background save enters lock.
+        st.rev = 5; st.dirty = true; st.saving = true
+        let old_epoch = st.epoch
+        let abs2 = begin_sync_flush(mut gate,st.id,disk,st.saved_rev)
+        assert !abs2.forked && abs2.id == forked_id && abs2.base == "v4"
+        st.epoch = gate.epoch
+        let quit_id = checkpoint("data",DraftChange { id: abs2.id, base: abs2.base, body: "v5-quit" })?
+        assert quit_id == forked_id && docs.read(forked_id)? == "v5-quit"
+        // Now the delayed background worker enters lock: sees bumped epoch and never touches disk.
+        let r4 = background_checkpoint("data",mut gate,old_epoch,5,DraftChange { id: forked_id.clone(), base: "v4", body: "v5-stale" })
+        assert r4 is .Stale
+        assert docs.read(forked_id)? == "v5-quit"
+        assert apply_save_reply(mut st,old_epoch,5,1,r4) == .Ignored
+
+        // 5. Background write failure keeps dirty/failed and preserves disk base for retry.
+        st.rev = 6; st.dirty = true; st.saving = true; disk = "v5-quit"; st.saved_rev = 5
+        let ctrl = std.sync.Shared.new_mutex(FaultState { watch_prefix: "data", kind: .DiskFull, target_op: 1 })
+        defer std.sync.Shared.release_mutex(move ctrl)
+        let r5 = provide { FaultFs(ctrl) } {
+            background_checkpoint("data",mut gate,st.epoch,6,DraftChange { id: forked_id.clone(), base: disk.clone(), body: "v6" })
+        }
+        assert r5 is .Failed
+        assert apply_save_reply(mut st,st.epoch,6,1,r5) == .Settled
+        assert st.dirty && st.failed && st.status == "Couldn’t save"
+        assert docs.read(forked_id)? == "v5-quit"
     }
 }
 
@@ -192,6 +413,80 @@ pub fn draft_items(db: native.Obj, dir: str) needs { std.sys.Fs,native.Apple } {
     save(db,"dirty",1.0)
 }
 
+priv fn read_gate(gate: native.Obj, include_disk: bool) -> WriterGate needs { native.Apple } {
+    if gate == native.nil() { return WriterGate {} }
+    let rev = value(gate,"committedRev").to_u64()
+    WriterGate {
+        epoch: value(gate,"epoch").to_u64(),
+        committed_rev: rev,
+        committed_id: if rev > 0 { native.text(node(gate,"committedId")) } else { "" },
+        committed_disk: if rev > 0 && include_disk { nsstring_utf8(node(gate,"committedDisk")) ?? native.text(node(gate,"committedDisk")) } else { "" },
+        committed_forked: value(gate,"committedForked") != 0.0,
+    }
+}
+
+priv fn write_gate(gate: native.Obj, g: WriterGate, disk_obj: native.Obj) needs { native.Apple } {
+    if gate == native.nil() { return }
+    save(gate,"epoch",g.epoch.to_f64())
+    save(gate,"committedRev",g.committed_rev.to_f64())
+    save(gate,"committedForked",if g.committed_forked { 1.0 } else { 0.0 })
+    if g.committed_rev > 0 {
+        native.put(gate,"committedId",native.string(g.committed_id))
+        native.put(gate,"committedDisk",disk_obj)
+    } else {
+        forget(gate,"committedId")
+        forget(gate,"committedDisk")
+    }
+}
+
+pub fn writer_bump_epoch(db: native.Obj) needs { native.Apple } {
+    lock_index()
+    defer unlock_index()
+    let gate = node(db,"writer.gate")
+    let g = read_gate(gate,false)
+    let next = std.num.max(value(db,"writer.epoch").to_u64(),g.epoch) + 1
+    g.epoch = next
+    g.committed_rev = 0
+    g.committed_forked = false
+    write_gate(gate,g,native.nil())
+    save(db,"writer.epoch",next.to_f64())
+    save(db,"writer.saving",0.0)
+    save(db,"writer.savingAgain",0.0)
+}
+
+/// Run a background autosave off the main thread. UTF-8 decoding, word count,
+/// title and excerpt run outside the index lock; only the gate check and disk
+/// checkpoint hold the shared lock.
+pub fn writer_bg_save(job: native.Obj) needs { std.sys.Fs, std.sys.Clock, native.Apple } {
+    let dir = directory(job)
+    let snap = node(job,"writer.body")
+    if dir.is_empty() || snap == native.nil() { save(job,"writer.ok",0.0); return }
+    let .Some(body) = nsstring_utf8(snap) else { save(job,"writer.ok",0.0); return }
+    save(job,"writer.words",draft_words(body).to_f64())
+    native.put(job,"writer.title",native.string(draft_title(body)))
+    native.put(job,"writer.excerpt",native.string(draft_excerpt(body)))
+    let base_obj = node(job,"writer.base")
+    let base = nsstring_utf8(base_obj) ?? native.text(base_obj)
+    let id = native.text(node(job,"writer.id"))
+    let gate = node(job,"writer.gate")
+    let job_epoch = value(job,"writer.epoch").to_u64()
+    let job_rev = value(job,"writer.rev").to_u64()
+    lock_index()
+    defer unlock_index()
+    let g = read_gate(gate,true)
+    match background_checkpoint(dir,mut g,job_epoch,job_rev,DraftChange { id, base, body }) {
+        .Stale => save(job,"writer.stale",1.0),
+        .Failed => save(job,"writer.ok",0.0),
+        .Saved { key, forked } => {
+            write_gate(gate,g,snap)
+            save(job,"writer.ok",1.0)
+            native.put(job,"writer.key",native.string(key))
+            save(job,"writer.forked",if forked { 1.0 } else { 0.0 })
+            native.put(job,"writer.time",native.string("${std.sys.Clock.wall().ns}"))
+        },
+    }
+}
+
 @derive(Copy)
 pub enum WriterIO { Load, Remember, Save, Create, Delete, Restore, History, Append, Clear }
 pub fn writer_store(db: native.Obj, op: WriterIO) -> bool needs { std.sys.Fs,std.sys.Clock,native.Apple } {
@@ -217,9 +512,36 @@ pub fn writer_store(db: native.Obj, op: WriterIO) -> bool needs { std.sys.Fs,std
             }
         },
         .Save => {
+            let gate = node(db,"writer.gate")
+            let base_obj = node(db,"writer.disk")
+            let base = nsstring_utf8(base_obj) ?? native.text(base_obj)
+            let saved_rev = value(db,"writer.savedRev").to_u64()
+            if gate != native.nil() {
+                let disk_obj = node(gate,"committedDisk")
+                let g = read_gate(gate,value(gate,"committedRev").to_u64() > saved_rev)
+                if value(db,"writer.epoch").to_u64() > g.epoch { g.epoch = value(db,"writer.epoch").to_u64() }
+                let abs = begin_sync_flush(mut g,id,base,saved_rev)
+                write_gate(gate,g,native.nil())
+                save(db,"writer.epoch",g.epoch.to_f64())
+                if abs.saved_rev > saved_rev {
+                    id = abs.id
+                    base = abs.base
+                    native.put(db,"writer.id",native.string(id))
+                    if disk_obj != native.nil() { native.put(db,"writer.disk",disk_obj) }
+                    save(db,"writer.savedRev",abs.saved_rev.to_f64())
+                    if abs.forked {
+                        native.put(db,"writer.notice",native.string("The original changed. Saved your edits in a separate draft."))
+                        draft_items(db,dir)
+                        select_draft(db,id)
+                    }
+                }
+            }
+            save(db,"writer.saving",0.0)
+            save(db,"writer.savingAgain",0.0)
             let edited = node(db,"writer.pending")
             if edited == native.nil() { return false }
-            let key = checkpoint(dir,DraftChange { id: id.clone(),base: native.text(node(db,"writer.disk")),body: native.text(edited) }) ?? return false
+            let body = nsstring_utf8(edited) ?? return false
+            let key = checkpoint(dir,DraftChange { id: id.clone(),base,body }) ?? return false
             native.put(db,"writer.disk",edited)
             if key == id {
                 let item = node(db,"writer.item")

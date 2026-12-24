@@ -25,6 +25,7 @@ pub fn paragraph(db: native.Obj, block: markup.LiveBlockKind, p: native.Palette)
     // The most common paragraph is also the insertion style. It is read
     // only and scoped to this editor's appearance, including its chosen face.
     if block is .Body && node(db,"writer.proseAttrs") != native.nil() { return node(db,"writer.proseAttrs") }
+    if block is .Blank && node(db,"writer.blankAttrs") != native.nil() { return node(db,"writer.blankAttrs") }
     let attrs = native.make(c"NSMutableDictionary")
     let para = native.make(c"NSMutableParagraphStyle")
     let s = value(db,"writer.size")
@@ -84,6 +85,7 @@ pub fn paragraph(db: native.Obj, block: markup.LiveBlockKind, p: native.Palette)
     let offset = (h-native.Apple.d(font,native.Apple.sel(c"ascender"))+native.Apple.d(font,native.Apple.sel(c"descender")))/4.0
     native.put(attrs,"NSBaselineOffset",native.number(std.f64.max(0.0,offset)))
     if block is .Body { native.put(db,"writer.proseAttrs",attrs) }
+    if block is .Blank { native.put(db,"writer.blankAttrs",attrs) }
     attrs
 }
 
@@ -106,6 +108,7 @@ priv fn draw_lines(db: native.Obj, storage: native.Obj, body: str, index: markup
             let target = native.Range { location: offset+r.location,length: r.length }
             let cache = match run.op {
                 .Mark { hidden: true,.. } => "writer.maskAttrs",
+                .Mark { kind,hidden: false } if kind != .LinkTail => "writer.markAttrs",
                 .Emphasis { style: .Bold } if kind is .Body => "writer.strongAttrs",
                 _ => "",
             }
@@ -236,6 +239,8 @@ pub fn restyle(db: native.Obj, body: str) needs { native.Apple } {
     let index = markup.Utf16Index.build(body)
     if index.utf16_length() != native.get(storage,c"length").bits() { return }
     forget(db,"writer.proseAttrs")
+    forget(db,"writer.blankAttrs")
+    forget(db,"writer.markAttrs")
     forget(db,"writer.strongAttrs")
     save(db,"writer.length",index.utf16_length().to_f64())
     save(db,"writer.full",0.0)
@@ -303,31 +308,60 @@ priv fn style_span(db: native.Obj, storage: native.Obj, span: native.Range, sel:
 
 priv fn letter(c: u64) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
 
-/// A single letter between letters, or a space splitting a word, cannot
-/// open or close Markdown. Keep punctuation, indentation and line changes
+/// A single letter between prose characters (including end of word before a
+/// space, end of line, or EOF), or a space after a letter before prose, space
+/// or end of line, cannot open or close Markdown on a non-blank body line.
+/// Keep blank-line first characters, punctuation, indentation and line changes
 /// on the normal LiveStyler path.
 priv fn inside_prose(left: u64, inserted: u64, right: u64) -> bool {
-    if !letter(right) { return false }
+    let right_end = right == 0 || right == 10 || right == 13
+    if !right_end && right != 32 && !letter(right) { return false }
     if inserted == 32 { return letter(left) }
-    letter(inserted) && (left == 0 || left == 32 || letter(left))
+    if !letter(inserted) { return false }
+    if left == 0 { return right == 32 || letter(right) }
+    left == 32 || letter(left)
 }
 
 test "inserting plain prose never bypasses a Markdown boundary" {
-    assert inside_prose(0,'a','b') && inside_prose('a',' ','b')
-    assert !inside_prose(0,' ','a') && !inside_prose('a','x','*')
-    assert !inside_prose('_','a','b') && !inside_prose('a','#','b')
+    assert inside_prose(0,'a','b') && inside_prose(0,'a',' ') && inside_prose('a',' ','b')
+    assert inside_prose('t','t',' ') && inside_prose('a',' ',' ') && inside_prose('a','b',10)
+    assert inside_prose('a','b',13) && inside_prose('a','b',0) && inside_prose('a',' ',10) && inside_prose('a',' ',0)
+    assert !inside_prose(0,'a',0) && !inside_prose(0,'a',10) && !inside_prose(0,'a',13)
+    assert !inside_prose(0,' ','a') && !inside_prose(' ',' ','a') && !inside_prose('a','x','*')
+    assert !inside_prose('_','a','b') && !inside_prose('a','#','b') && !inside_prose('a','_','b')
     assert !inside_prose('a',10,'b') && !inside_prose('a','a',0xd83c)
+    // Verify against LiveStyler that accepted insertions on body lines never change
+    // the block kind or introduce/alter inline style runs around the insertion.
+    let base = "light **river** light "
+    let positions: Vec<u64> = [0, 2, 5, 16, 21]
+    let chars: Vec<str> = ["a", " "]
+    for pos in positions {
+        for ch in chars {
+            let line = "${base[0..pos]}$ch${base[pos..base.len()]}"
+            let left = if pos == 0 { 0u64 } else { line.byte(pos-1).to_u64() }
+            let ins = ch.byte(0).to_u64()
+            let right = if pos+1 >= line.len() { 0u64 } else { line.byte(pos+1).to_u64() }
+            if !inside_prose(left,ins,right) { continue }
+            let s0 = markup.LiveStyler.new(true)
+            let s1 = markup.LiveStyler.new(true)
+            let before = s0.restyle_all(base)
+            let after = s1.restyle_all(line)
+            assert before.lines.len() == 1 && after.lines.len() == 1
+            assert before.lines[0].block == .Body && after.lines[0].block == .Body
+            assert before.lines[0].runs.len() == after.lines[0].runs.len()
+        }
+    }
 }
 
 /// The storage already inherited its final attributes. Do not rebuild the
 /// attributed line or touch layout when neither syntax nor reveal changed.
 priv fn inherited(db: native.Obj, storage: native.Obj, line: native.Range, at: u64) -> bool needs { native.Apple } {
-    if at < line.location || at+1 >= line.location+line.length { return false }
+    if line.length <= 1 || at < line.location || at >= line.location+line.length { return false }
     let text = native.get(storage,c"string")
     let read = native.Apple.sel(c"characterAtIndex:")
     let left = if at == line.location { 0u64 } else { native.Apple.one(text,read,native.num(at-1)).bits() & 65535 }
     let inserted = native.Apple.one(text,read,native.num(at)).bits() & 65535
-    let right = native.Apple.one(text,read,native.num(at+1)).bits() & 65535
+    let right = if at+1 >= line.location+line.length { 0u64 } else { native.Apple.one(text,read,native.num(at+1)).bits() & 65535 }
     if !inside_prose(left,inserted,right) { return false }
     let body = node(db,"writer.proseAttrs")
     if body == native.nil() { return false }
