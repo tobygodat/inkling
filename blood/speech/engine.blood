@@ -1,0 +1,390 @@
+// Voice pack verification, download/staging, style mixing, caching and the real Speaker layer.
+// Ports apple/InklingCore/Sources/InklingCore/NarrationEngine.swift.
+namespace speech
+
+const PACK_BASE_URL: str = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/"
+
+struct Asset {
+    path: str
+    name: str
+    bytes: u64
+    digest: str
+}
+
+fn model_asset() -> Asset {
+    Asset {
+        path: "onnx/model_quantized.onnx"
+        name: "model_quantized.onnx"
+        bytes: 92361116
+        digest: "fbae9257e1e05ffc727e951ef9b9c98418e6d79f1c9b6b13bd59f5c9028a1478"
+    }
+}
+
+fn voice_asset(v: Voice) -> Option<Asset> {
+    match v {
+        .Heart => .Some(Asset {
+            path: "voices/af_heart.bin", name: "af_heart.bin", bytes: 522240
+            digest: "d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b"
+        })
+        .Michael => .Some(Asset {
+            path: "voices/am_michael.bin", name: "am_michael.bin", bytes: 522240
+            digest: "1d1f21dd8da39c30705cd4c75d039d265e9bc4a2a93ed09bc9e1b1225eb95ba1"
+        })
+        .Bella => .Some(Asset {
+            path: "voices/af_bella.bin", name: "af_bella.bin", bytes: 522240
+            digest: "f69d836209b78eb8c66e75e3cda491e26ea838a3674257e9d4e5703cbaf55c8b"
+        })
+        .Sarah => .Some(Asset {
+            path: "voices/af_sarah.bin", name: "af_sarah.bin", bytes: 522240
+            digest: "4409fbc125afabacc615d94db5398d847006a737b0247d6892b7a9a0007a2f0a"
+        })
+        .Fenrir => .Some(Asset {
+            path: "voices/am_fenrir.bin", name: "am_fenrir.bin", bytes: 522240
+            digest: "c27989f741f7ee34d273a39d8a595cc0837d35f5ced9a29b7cc162614616df43"
+        })
+        _ => .None
+    }
+}
+
+fn all_assets() -> Vec<Asset> {
+    let list: Vec<Asset> = [model_asset()]
+    for v in [Voice.Heart, Voice.Michael, Voice.Bella, Voice.Sarah, Voice.Fenrir] {
+        if voice_asset(v) is .Some(a) { list.push(a) }
+    }
+    list
+}
+
+// A second embedding in the same register, never a pitch shift.
+pub fn companion(v: Voice) -> Voice {
+    match v {
+        .System => .System
+        .Inkling | .Bella => .Sarah
+        .Heart => .Bella
+        .Sarah => .Heart
+        .Michael => .Fenrir
+        .Fenrir => .Michael
+    }
+}
+
+fn hex_lower(digest: [u8; 32]) -> str {
+    let digits = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64)
+    for b in digest {
+        out.push_byte(digits[(b >> 4).to_u64()])
+        out.push_byte(digits[(b & 15).to_u64()])
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+fn base64_std(data: [u8]) -> str {
+    let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity(((data.len() + 2) / 3) * 4)
+    let i = 0u64
+    while i < data.len() {
+        let b0 = data[i].to_u64()
+        let has1 = i + 1 < data.len()
+        let has2 = i + 2 < data.len()
+        let b1 = if has1 { data[i + 1].to_u64() } else { 0u64 }
+        let b2 = if has2 { data[i + 2].to_u64() } else { 0u64 }
+        out.push_byte(alpha[(b0 >> 2) & 63])
+        out.push_byte(alpha[((b0 & 3) << 4) | (b1 >> 4)])
+        out.push_byte(if has1 { alpha[((b1 & 15) << 2) | (b2 >> 6)] } else { 61 })
+        out.push_byte(if has2 { alpha[b2 & 63] } else { 61 })
+        i += 3
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+// Changing any pinned voice or model invalidates previously prepared audio.
+// Matches NarrationEngine.packID byte for byte.
+pub fn pack_id() -> str needs { host.Hash } {
+    // Sorted by asset filename (matches Swift: assets.sorted { $0.name < $1.name }).
+    let lines: Vec<str> = []
+    for v in [Voice.Bella, Voice.Heart, Voice.Sarah, Voice.Fenrir, Voice.Michael] {
+        if voice_asset(v) is .Some(a) { lines.push("${a.name}/${a.digest}") }
+    }
+    let m = model_asset()
+    lines.push("${m.name}/${m.digest}")
+    let version = std.text.join(lines, "\n")
+    let digest = host.Hash.sha256(std.bytes.of_str(version))
+    base64_std(digest)
+}
+
+pub fn default_directory() -> str needs { native.Apple } {
+    let p = native.pool()
+    defer native.Apple.pop(p)
+    let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), c"environment")
+    let override_dir = native.lookup(env, "INKLING_DATA_DIR")
+    if override_dir != native.nil() {
+        let dir = native.text(override_dir)
+        if !dir.is_empty() { return std.path.join(dir, "InklingVoices/kokoro-v1") }
+    }
+    // NSApplicationSupportDirectory = 14, NSUserDomainMask = 1
+    let fm = native.get(native.Apple.cls(c"NSFileManager"), c"defaultManager")
+    let urls = native.msg_two(fm, native.Apple.sel(c"URLsForDirectory:inDomains:"), native.num(14), native.num(1))
+    let first = native.get(urls, c"firstObject")
+    let base = if first != native.nil() { native.text(native.get(first, c"path")) } else { "" }
+    std.path.join(base, "InklingVoices/kokoro-v1")
+}
+
+pub fn default_resources() -> str needs { native.Apple, std.sys.Fs } {
+    let p = native.pool()
+    defer native.Apple.pop(p)
+    let res = native.text(native.get(native.bundle(), c"resourcePath"))
+    if !res.is_empty() {
+        let sub = std.path.join(res, "speech")
+        if (std.sys.Fs.exists(std.path.join(sub, "misaki-us_gold.json")) ?? false) { return sub }
+        if (std.sys.Fs.exists(std.path.join(res, "misaki-us_gold.json")) ?? false) { return res }
+    }
+    "speech/resources"
+}
+
+fn verify_file(path: str, asset: Asset) -> Vec<u8> needs { std.sys.Fs, host.Hash } fails { SpeechError } {
+    let st = std.sys.Fs.stat(path) catch { _ => fail .Missing }
+    if st.len != asset.bytes { fail .Damaged }
+    let data = std.sys.Fs.read(path) catch { _ => fail .Damaged }
+    if data.len() != asset.bytes { fail .Damaged }
+    if hex_lower(host.Hash.sha256(data)) != asset.digest { fail .Damaged }
+    data
+}
+
+pub fn pack_ready(directory: str) -> bool needs { std.sys.Fs } {
+    for asset in all_assets() {
+        let st = std.sys.Fs.stat(std.path.join(directory, asset.name)) catch { std.sys.IoError { .. } => return false }
+        if st.len != asset.bytes { return false }
+    }
+    true
+}
+
+fn load_base_style(directory: str, v: Voice) -> Vec<u8> needs { std.sys.Fs, host.Hash } fails { SpeechError } {
+    if v == .Inkling {
+        let a = load_base_style(directory, .Heart)?
+        let b = load_base_style(directory, .Bella)?
+        return mix_styles(a, b, 0.35f32)?
+    }
+    let .Some(asset) = voice_asset(v) else { fail .Missing }
+    verify_file(std.path.join(directory, asset.name), asset)?
+}
+
+pub fn style_for(directory: str, v: Voice, character: i32) -> Vec<u8> needs { std.sys.Fs, host.Hash } fails { SpeechError } {
+    if character > 0 {
+        let clamped = if character > 100 { 100 } else { character }
+        let a = load_base_style(directory, v)?
+        let b = load_base_style(directory, companion(v))?
+        return mix_styles(a, b, clamped.to_f32() * 0.0045f32)?
+    }
+    load_base_style(directory, v)?
+}
+
+fn exclude_from_backup(path: str) needs { native.Apple } {
+    let p = native.pool()
+    defer native.Apple.pop(p)
+    let u = native.file(path)
+    let yes = native.send(native.Apple.cls(c"NSNumber"), c"numberWithBool:", native.num(1))
+    let _ = native.msg_three(u, native.Apple.sel(c"setResourceValue:forKey:error:"), yes, native.string("NSURLIsExcludedFromBackupKey"), native.nil())
+}
+
+fn remove_tree(path: str) needs { std.sys.Fs, native.Apple } fails { SpeechError } {
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { return }
+    let p = native.pool()
+    defer native.Apple.pop(p)
+    let fm = native.get(native.Apple.cls(c"NSFileManager"), c"defaultManager")
+    if (native.msg_two(fm, native.Apple.sel(c"removeItemAtPath:error:"), native.string(path), native.nil()).bits() & 255) == 0 {
+        fail .Failed { message: "The voice files aren’t available." }
+    }
+}
+
+fn download_asset(asset: Asset, dest: str) needs { host.Http, host.Hash, std.sys.Fs } fails { SpeechError } {
+    let req = host.Request {
+        url: "$PACK_BASE_URL${asset.path}"
+        redirects: true
+        answer_ms: 60000
+        timeout_ms: 60000
+        total_ms: 1800000
+        max_bytes: asset.bytes + 1024
+    }
+    let stream = host.Http.open(req) catch {
+        host.HttpError.Offline => fail .Offline
+        _ => fail .Failed { message: "The voice files aren’t available." }
+    }
+    defer host.Http.close(stream.id)
+    if stream.status != 200 {
+        fail .Failed { message: "The voice files aren’t available." }
+    }
+    let buf = std.bytes.Bytes.with_capacity(asset.bytes)
+    loop {
+        let chunk = host.Http.read(stream.id) catch {
+            host.HttpError.Offline => fail .Offline
+            _ => fail .Failed { message: "The voice files aren’t available." }
+        }
+        if chunk.len() == 0 { break }
+        if buf.len() + chunk.len() > asset.bytes { fail .Damaged }
+        buf.push_bytes(chunk)
+    }
+    let data = buf.into_vec()
+    if data.len() != asset.bytes || hex_lower(host.Hash.sha256(data)) != asset.digest {
+        fail .Damaged
+    }
+    std.sys.Fs.write(dest, data) catch { _ => fail .Failed { message: "The voice files aren’t available." } }
+}
+
+struct CachedTake {
+    take: Take
+    data: Vec<u8>
+}
+
+struct CachedBlend {
+    voice: Voice
+    character: i32
+    data: Vec<u8>
+}
+
+struct EngineState {
+    installing: bool = false
+    model: Option<Kokoro> = .None
+    styles: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    blend: Option<CachedBlend> = .None
+    recent: Vec<CachedTake> = []
+}
+
+fn clear_state(mut st: EngineState) needs { Ort, native.Apple } {
+    if st.model.take() is .Some(k) {
+        close_kokoro(move k)
+    }
+    st.styles = Map.new<str, Vec<u8>>()
+    st.blend = .None
+    st.recent = []
+}
+
+fn cached_style(mut st: EngineState, directory: str, v: Voice, character: i32) -> Vec<u8> needs { std.sys.Fs, host.Hash } fails { SpeechError } {
+    if character > 0 {
+        if st.blend is .Some(b) {
+            if b.voice == v && b.character == character { return b.data.clone() }
+        }
+        let clamped = if character > 100 { 100 } else { character }
+        let first = cached_style(mut st, directory, v, 0)?
+        let second = cached_style(mut st, directory, companion(v), 0)?
+        let mixed = mix_styles(first, second, clamped.to_f32() * 0.0045f32)?
+        st.blend = .Some(CachedBlend { voice: v, character, data: mixed.clone() })
+        return mixed
+    }
+    let id = voice_id(v)
+    if st.styles.get_cloned(id) is .Some(existing) { return existing }
+    let data = if v == .Inkling {
+        let a = cached_style(mut st, directory, .Heart, 0)?
+        let b = cached_style(mut st, directory, .Bella, 0)?
+        mix_styles(a, b, 0.35f32)?
+    } else {
+        let .Some(asset) = voice_asset(v) else { fail .Missing }
+        verify_file(std.path.join(directory, asset.name), asset)?
+    }
+    st.styles.insert(id, data.clone())
+    data
+}
+
+pub layer RealSpeaker(directory: str, resources: str): Speaker needs { Ort, Math, host.Http, host.Hash, std.sys.Fs, std.sys.Random, native.Apple } {
+    let lock: std.sync.Mutex<EngineState> = std.sync.Mutex.new(EngineState {})
+
+    fn installed() -> bool {
+        pack_ready(directory)
+    }
+
+    fn install() fails { SpeechError } {
+        let claimed = lock.with(|mut st| {
+            if st.installing { return false }
+            st.installing = true
+            true
+        })
+        if !claimed { fail .Failed { message: "The voice files aren’t available." } }
+        defer { lock.with(|mut st| { st.installing = false }) }
+
+        let parent = std.path.parent(directory) ?? "."
+        let stage = std.path.join(parent, ".installing")
+        remove_tree(stage)?
+        std.sys.Fs.make_dir_all(stage) catch { _ => fail .Failed { message: "The voice files aren’t available." } }
+        defer { let _ = try remove_tree(stage) }
+        exclude_from_backup(stage)
+
+        for asset in all_assets() {
+            download_asset(asset, std.path.join(stage, asset.name))?
+        }
+
+        let res = lock.with(|mut st| -> Result<bool, SpeechError> {
+            clear_state(mut st)
+            try {
+                remove_tree(directory)?
+                std.sys.Fs.rename(stage, directory) catch { _ => fail .Failed { message: "The voice files aren’t available." } }
+                Result<bool, SpeechError>.Ok(true)
+            } catch { e => Result<bool, SpeechError>.Err(e) }
+        })
+        match res {
+            .Ok(_) => ()
+            .Err(e) => fail e
+        }
+    }
+
+    fn remove() fails { SpeechError } {
+        let res = lock.with(|mut st| -> Result<bool, SpeechError> {
+            clear_state(mut st)
+            try {
+                remove_tree(directory)?
+                Result<bool, SpeechError>.Ok(true)
+            } catch { e => Result<bool, SpeechError>.Err(e) }
+        })
+        match res {
+            .Ok(_) => ()
+            .Err(e) => fail e
+        }
+    }
+
+    fn rest() { lock.with(|mut st| clear_state(mut st)) }
+
+    fn speak(t: Take) -> Vec<u8> fails { SpeechError } {
+        if t.voice == .System { fail .Missing }
+        let res = lock.with(|mut st| -> Result<Vec<u8>, SpeechError> {
+            try {
+                let i = st.recent.len()
+                while i > 0 {
+                    i -= 1
+                    if st.recent[i].take == t { return .Ok(st.recent[i].data.clone()) }
+                }
+                if st.model is .None {
+                    let m = model_asset()
+                    let model_path = std.path.join(directory, m.name)
+                    let _ = verify_file(model_path, m)?
+                    st.model = .Some(open_kokoro(model_path, resources)?)
+                }
+                let style = cached_style(mut st, directory, t.voice, t.design.character)?
+                let .Some(k) = st.model else { fail unavailable() }
+                let delivery = Delivery {
+                    pace: t.pace
+                    gain_db: t.gain_db
+                    warmth: t.design.warmth.to_f32() / 100.0f32
+                    brightness: t.design.brightness.to_f32() / 100.0f32
+                    pause_ms: t.pause_ms
+                }
+                let data = kokoro_speak(k, t.text, style, delivery)?
+                st.recent.push(CachedTake { take: t.clone(), data: data.clone() })
+                let total = 0u64
+                for item in st.recent { total += item.data.len() }
+                let drop = 0u64
+                while st.recent.len() - drop > 16 || total > 12 * 1024 * 1024 {
+                    total -= st.recent[drop].data.len()
+                    drop += 1
+                }
+                if drop > 0 {
+                    let kept = Vec.with_capacity<CachedTake>(st.recent.len() - drop)
+                    for idx in drop..st.recent.len() {
+                        kept.push(CachedTake { take: st.recent[idx].take.clone(), data: st.recent[idx].data.clone() })
+                    }
+                    st.recent = move kept
+                }
+                Result<Vec<u8>, SpeechError>.Ok(data)
+            } catch { e => Result<Vec<u8>, SpeechError>.Err(e) }
+        })
+        match res {
+            .Ok(data) => data
+            .Err(e) => fail e
+        }
+    }
+}

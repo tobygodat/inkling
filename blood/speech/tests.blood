@@ -1,0 +1,169 @@
+namespace speech
+
+fn test_plain() -> Delivery {
+    Delivery { pace: 1.0, gain_db: 0.0, warmth: 0.0, brightness: 0.0, pause_ms: 0 }
+}
+
+fn read_pcm(bytes: [u8]) -> Vec<i16> {
+    assert bytes.len() >= 44
+    assert std.bytes.cmp(bytes[0..4], b"RIFF") == .Equal
+    assert std.bytes.cmp(bytes[8..12], b"WAVE") == .Equal
+    let r = std.bytes.Reader.new(bytes[44..])
+    let out = Vec.with_capacity<i16>((bytes.len() - 44) / 2)
+    while r.u16_le() is .Some(u) { out.push(u.to_i16()) }
+    out
+}
+
+test "tokenizer keeps stress, selects unpadded voice row, and formats take_key" {
+    assert encode("həlˈO!") == [0i64, 50, 83, 54, 156, 31, 5, 0]
+    let voice = Vec.zeroed_u8(510 * 1024)
+    let bits = std.f32.to_bits(0.25f32)
+    voice[5 * 1024] = (bits & 255).to_u8()
+    voice[5 * 1024 + 1] = ((bits >> 8) & 255).to_u8()
+    voice[5 * 1024 + 2] = ((bits >> 16) & 255).to_u8()
+    voice[5 * 1024 + 3] = ((bits >> 24) & 255).to_u8()
+    let row = style_row(voice, 6)?
+    assert row.len() == 256 && row[0] == 0.25f32
+    let bad_hi: Result<Vec<f32>, SpeechError> = try style_row(voice, 511)
+    assert bad_hi is .Err(_)
+    let bad_lo: Result<Vec<f32>, SpeechError> = try style_row(voice, 0)
+    assert bad_lo is .Err(_)
+    let bad_len: Result<Vec<f32>, SpeechError> = try style_row(voice[..100], 1)
+    assert bad_len is .Err(_)
+
+    let t = Take {
+        text: "Hello", voice: .Inkling, design: Design { warmth: -10, brightness: 20, character: 35 }
+        pace: 1.0, gain_db: -2.0, pause_ms: 320
+    }
+    assert take_key(t) == "inkling/-10/20/35/1065353216/3221225472/320/Hello"
+}
+
+test "mastering avoids clicks or clipping, keeps soft consonants, and shelves balance" {
+    provide { Math } {
+        // Loud attack and release join silence without steps or clipping.
+        let samples = Vec.with_capacity<f32>(4800)
+        for i in 0u64..4800 { samples.push(0.12f32) }
+        samples[2400] = 1.3f32
+        let data = read_pcm(wav(samples, test_plain())?)
+        assert data[0] == 0 && data[data.len() - 1] == 0
+        for v in data {
+            let av = if v < 0 { -v.to_i32() } else { v.to_i32() }
+            assert av < 30000
+        }
+        assert data[1000] > 1000
+
+        // Retains soft consonants and counts edge padding only once.
+        let take = Vec.with_capacity<f32>(1200 * MS)
+        for i in 0u64..1200 * MS {
+            if i >= 510 * MS && i < 680 * MS { take.push(0.113f32) }
+            else if i >= 400 * MS && i < 800 * MS { take.push(0.002f32) }
+            else { take.push(0.0f32) }
+        }
+        let d = Delivery { pace: 1.0, gain_db: 0.0, warmth: 0.0, brightness: 0.0, pause_ms: 330 }
+        let pcm = read_pcm(wav(take, d)?)
+        assert pcm.len() == 730 * MS
+        assert pcm[35 * MS] > 40 && pcm[420 * MS] > 40
+        for i in 430 * MS..pcm.len() { assert pcm[i] == 0 }
+        let silent: Result<Vec<u8>, SpeechError> = try wav(Vec.with_capacity<f32>(0), test_plain())
+        assert silent is .Err(_)
+
+        // Shelves change tonal balance: quiet direction softens high edge without burying consonants.
+        let test_sig = Vec.with_capacity<f32>(48000)
+        for n in 0u64..24000 {
+            let x = 125.0f32 * 2.0f32 * PI * n.to_f32() / 24000.0f32
+            test_sig.push(std.f32.sin(x))
+        }
+        for n in 0u64..24000 {
+            let x = 5600.0f32 * 2.0f32 * PI * n.to_f32() / 24000.0f32
+            test_sig.push(std.f32.sin(x))
+        }
+        let plain_pcm = read_pcm(wav(test_sig, test_plain())?)
+        let quiet_d = Delivery { pace: 0.94, gain_db: -2.0, warmth: 0.0, brightness: 0.0, pause_ms: 0 }
+        let quiet_pcm = read_pcm(wav(test_sig, quiet_d)?)
+        let bal_plain = {
+            let lo = Vec.with_capacity<f32>(23400)
+            let hi = Vec.with_capacity<f32>(23400)
+            for i in 300u64..23700 { lo.push(plain_pcm[i].to_f32()) }
+            for i in 24300u64..47700 { hi.push(plain_pcm[i].to_f32()) }
+            std.f32.sqrt(energy(lo) / energy(hi))
+        }
+        let bal_quiet = {
+            let lo = Vec.with_capacity<f32>(23400)
+            let hi = Vec.with_capacity<f32>(23400)
+            for i in 300u64..23700 { lo.push(quiet_pcm[i].to_f32()) }
+            for i in 24300u64..47700 { hi.push(quiet_pcm[i].to_f32()) }
+            std.f32.sqrt(energy(lo) / energy(hi))
+        }
+        let ratio = bal_quiet / bal_plain
+        assert ratio > 1.08f32 && ratio < 1.24f32
+    }
+}
+
+priv layer OfflineHttp: host.Http {
+    fn send(req: host.Request) -> host.Response fails { host.HttpError } { fail .Offline }
+    fn open(req: host.Request) -> host.Opened fails { host.HttpError } { fail .Offline }
+    fn read(id: u64) -> Vec<u8> fails { host.HttpError } { fail .Offline }
+    fn close(id: u64) {}
+}
+
+priv layer BadPayloadHttp: host.Http {
+    let sent: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn send(req: host.Request) -> host.Response fails { host.HttpError } {
+        host.Response { status: 200, headers: [], body: b"corrupt" }
+    }
+    fn open(req: host.Request) -> host.Opened fails { host.HttpError } {
+        sent.store(false, .SeqCst)
+        host.Opened { id: 1, status: 200 }
+    }
+    fn read(id: u64) -> Vec<u8> fails { host.HttpError } {
+        if sent.swap(true, .SeqCst) { [] } else { b"corrupt".to_vec() }
+    }
+    fn close(id: u64) {}
+}
+
+test "G2P covers dictionary, heteronyms, numbers, markup, spell-out and neural fallback" {
+    provide { std.sys.Host, native.Apple, Math } {
+        let p = native.pool()
+        defer native.Apple.pop(p)
+        let e = english("speech/resources")?
+        defer close_english(move e)
+        assert phonemes(e, "Hello world.")? == "həlˈO wˈɜɹld."
+        assert phonemes(e, "St. James’s")? == "ˌɛstˈi. ʤˈAmzᵻz"
+        assert phonemes(e, "zorbulate")? == "zˈɔɹbjəlˌAt"
+        assert phonemes(e, "[Kokoro](/kˈOkəɹO/) speaks.")? == "kˈOkəɹO spˈiks."
+        assert phonemes(e, "It costs $5.")? == "ˌɪt kˈɔsts fˈIv dˈɑləɹz."
+    }
+}
+
+test "pack install rejects offline and damaged payloads without marking installed" {
+    provide { std.sys.Host, native.Apple, native.Security, host.Hash = native.CommonHash, Math, Ort } {
+        let p = native.pool()
+        defer native.Apple.pop(p)
+        let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), c"environment")
+        let base_obj = native.lookup(env, "TMPDIR")
+        let base = if base_obj != native.nil() { native.text(base_obj) } else { "/tmp" }
+        let (pid, seq) = std.sys.Fs.temp_seed("inkling-speech-test")
+        let tmp = std.path.join(if base.is_empty() { "/tmp" } else { base }, "inkling-speech-$pid-$seq")
+        std.sys.Fs.make_dir_all(tmp)?
+        defer { let _ = try remove_tree(tmp) }
+        let pack = std.path.join(tmp, "kokoro-v1")
+
+        provide { host.Http = OfflineHttp, Speaker = RealSpeaker(pack.clone(), "speech/resources") } {
+            assert !Speaker.installed()
+            let r: Result<(), SpeechError> = try Speaker.install()
+            assert r is .Err(.Offline)
+            assert !Speaker.installed()
+            let s: Result<Vec<u8>, SpeechError> = try Speaker.speak(Take {
+                text: "Hello", voice: .Heart, design: Design {}, pace: 1.0, gain_db: 0.0, pause_ms: 0
+            })
+            assert s == .Err(.Missing)
+        }
+
+        provide { host.Http = BadPayloadHttp, Speaker = RealSpeaker(pack.clone(), "speech/resources") } {
+            let r: Result<(), SpeechError> = try Speaker.install()
+            assert r is .Err(.Damaged)
+            assert !Speaker.installed()
+            assert !(std.sys.Fs.exists(std.path.join(tmp, ".installing")) ?? true)
+        }
+    }
+}

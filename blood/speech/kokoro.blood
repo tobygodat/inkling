@@ -1,0 +1,64 @@
+// Kokoro v1.0 acoustic session over ONNX Runtime's C API.
+// Ports ffi/src/kokoro.rs.
+namespace speech
+
+pub extern service Ort {
+    fn open(path: [u8]) -> std.ffi.MutPtr<u8> = "ink_ort_open";
+    fn close(handle: std.ffi.MutPtr<u8>) = "ink_ort_close";
+    fn run(handle: std.ffi.MutPtr<u8>, ids: [i64], style: [f32], speed: f32, mut out_buf: [u64]) -> i64 = "ink_ort_run";
+    fn copy_and_free(buf_bits: u64, mut dst: [f32]) = "ink_ort_copy_and_free";
+}
+
+pub struct Kokoro {
+    g2p: English
+    session: std.ffi.MutPtr<u8>
+}
+
+pub fn open_kokoro(model_path: str, resources_path: str) -> Kokoro needs { Ort, std.sys.Fs, std.sys.Random, native.Apple } fails { SpeechError } {
+    let session = Ort.open(std.bytes.of_str(model_path))
+    if session.is_null() { fail unavailable() }
+    let g2p = english(resources_path) catch {
+        e => {
+            Ort.close(session)
+            fail e
+        }
+    }
+    Kokoro { g2p, session }
+}
+
+pub fn close_kokoro(move k: Kokoro) needs { Ort, native.Apple } {
+    if !k.session.is_null() {
+        Ort.close(k.session)
+    }
+    close_english(move k.g2p)
+}
+
+pub fn kokoro_infer(k: Kokoro, text: str, voice: [u8], pace: f32) -> Vec<f32> needs { Ort, Math, native.Apple } fails { SpeechError } {
+    if text.len() > 4096 || !finite(pace) {
+        fail unavailable()
+    }
+    let phones = phonemes(k.g2p, text)?
+    let ids = encode(phones)
+    let unpadded = if ids.len() >= 2 { ids.len() - 2 } else { 0u64 }
+    let style = style_row(voice, unpadded)?
+    let speed = 0.96f32 * clamp_f32(pace, 0.88, 1.12)
+    let buf: Vec<u64> = [0u64]
+    let n = Ort.run(k.session, ids, style, speed, mut buf)
+    if n <= 0 || buf[0] == 0 {
+        if buf[0] != 0 {
+            let empty: Vec<f32> = []
+            Ort.copy_and_free(buf[0], mut empty)
+        }
+        fail unavailable()
+    }
+    let count = n.to_u64()
+    let samples = Vec.with_capacity<f32>(count)
+    for i in 0u64..count { samples.push(0.0f32) }
+    Ort.copy_and_free(buf[0], mut samples)
+    samples
+}
+
+pub fn kokoro_speak(k: Kokoro, text: str, voice: [u8], delivery: Delivery) -> Vec<u8> needs { Ort, Math, native.Apple } fails { SpeechError } {
+    let samples = kokoro_infer(k, text, voice, delivery.pace)?
+    wav(samples, delivery)?
+}

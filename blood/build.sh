@@ -16,10 +16,12 @@ base="$app"
 bin="$base"
 res="$base"
 if [[ $1 = mac ]]; then base="$app/Contents"; bin="$base/MacOS"; res="$base/Resources"; fi
-mkdir -p "$bin" "$res/fonts"
+mkdir -p "$bin" "$res/fonts" "$res/speech"
 cp ../apple/fonts/* "$res/fonts/"
 cp ../apple/Demo/demo.json ../apple/Demo/*.html "$res/"
 cp ../apple/Demo/pictures/* "$res/"
+cp speech/resources/* "$res/speech/"
+./speech/ort.sh "$1"
 id=${INKLING_BUNDLE_ID:-com.tobygodat.inkling.native}
 # The port keeps its own folder and sign-in beside the current app. Only the build that replaces
 # that app passes INKLING_DATA_FOLDER=Inkling.
@@ -72,9 +74,9 @@ X
     sim_entitlements=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __entitlements -Xlinker "$out/Inkling.entitlements")
   fi
   blood build scene --emit staticlib --target "$target" -o "$out/phone.a"
-  xcrun --sdk "$sdk" clang -target "$triple" ${sim_entitlements[@]+"${sim_entitlements[@]}"} -fblocks native/phone/main.c native/image_info.c "$out/phone.a" \
+  xcrun --sdk "$sdk" clang -target "$triple" ${sim_entitlements[@]+"${sim_entitlements[@]}"} -fblocks native/phone/main.c native/image_info.c speech/ort.c "$out/phone.a" "speech/.ort/$1/libonnxruntime.a" \
     -framework PhotosUI -framework UniformTypeIdentifiers -framework AuthenticationServices -framework Foundation -framework UIKit -framework QuartzCore -framework CoreText -framework CoreGraphics \
-    -framework ImageIO -framework Security -lobjc -o "$bin/Inkling"
+    -framework ImageIO -framework Security -framework CoreML -lobjc -lc++ -o "$bin/Inkling"
   # The extension needs an App Group, which only Apple's website can make. INKLING_SHARE=NO leaves it
   # out of a build whose bundle ID has none.
   rm -rf "$app/PlugIns"

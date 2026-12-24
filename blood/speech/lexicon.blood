@@ -1,0 +1,183 @@
+// American branch of misaki 0.9.4 via loqui-g2p 0.4.0. A missing entry
+// and a pronunciation that deliberately produces no sound are distinct.
+namespace speech
+
+const VOWELS:str = "AIOQWYaiuæɑɒɔəɛɜɪʊʌᵻ"
+const PUNCT:str = ";:,.!?—…"
+const JUNK:str = "',-._‘’/"
+@derive(Copy) struct Context { vowel:i32 = -1, to:bool = false }
+struct Lexicon { gold:std.SecureMap<str,str>, silver:std.SecureMap<str,str> }
+
+fn dictionary(data:[u8]) -> std.SecureMap<str,str> needs { std.sys.Random } fails { std.sys.IoError, std.json.Bad } {
+    let words = std.SecureMap.with_capacity<str,str>(230000)?
+    let c = std.json.Cursor.new(data)
+    while c.next_field()? is .Some(f) {
+        let word = f.key_str()?
+        let value = if f.value.kind()? is .Object { std.text.from_utf8_lossy(f.value.raw()?) } else { f.value.as_str()? }
+        let first = prefix(word,1)
+        if first.len() < word.len() {
+            let lower = word.lower()
+            let cap = "${first.upper()}${word[first.len()..].lower()}"
+            if word == lower && word != cap { let _ = words.ensure_str(cap,value.clone()) }
+            else if word == cap { let _ = words.ensure_str(lower,value.clone()) }
+        }
+        words.insert(move word,move value)
+    }
+    words
+}
+fn stress(ps:str,s:f64) -> str {
+    if s == 99.0 { return ps.clone() }
+    if s < -1.0 { return ps.replace("ˈ","").replace("ˌ","") }
+    if s == -1.0 || ((s == 0.0 || s == -0.5) && ps.contains("ˈ")) { return ps.replace("ˌ","").replace("ˈ","ˌ") }
+    if s >= 1.0 && !ps.contains("ˈ") && ps.contains("ˌ") { return ps.replace("ˌ","ˈ") }
+    if (s == 0.0 || s == 0.5 || s >= 1.0) && !ps.contains("ˈ") && !ps.contains("ˌ") {
+        let i = 0u64
+        for c in ps.chars() {
+            if VOWELS.contains(std.text.from_scalar(c)) { return cat(ps[..i],cat(if s>1.0 { "ˈ" } else { "ˌ" },ps[i..])) }
+            i += std.text.scalar_len(ps.byte(i))
+        }
+    }
+    ps.clone()
+}
+fn parent(tag:str) -> str {
+    if tag.starts_with("VB") { return "VERB" }
+    if tag.starts_with("NN") { return "NOUN" }
+    if tag.starts_with("ADV") || tag.starts_with("RB") { return "ADV" }
+    if tag.starts_with("ADJ") || tag.starts_with("JJ") { return "ADJ" }
+    tag.clone()
+}
+fn tagged(entry:str,tag:str,ctx:Context) -> Option<str> {
+    if !entry.starts_with("{") { return .Some(entry.clone()) }
+    let c = std.json.Cursor.new(entry)
+    for key in [if ctx.vowel == -1 { "None" } else { "" },tag.clone(),parent(tag),"DEFAULT"] {
+        if (c.get_field(key) ?? .None) is .Some(field) {
+            if (field.kind() ?? .Null) is .Null { return .None }
+            return .Some(field.as_str() ?? "")
+        }
+    }
+    .None
+}
+fn spell(l:Lexicon,w:str) -> Option<str> {
+    let ps = ""
+    for c in w.chars() {
+        if !std.text.is_alphabetic(c) { continue }
+        let .Some(p) = l.gold.get_view(std.text.from_scalar(c).upper()) else { return .None }
+        if p.starts_with("{") { return .None }
+        ps.push(p)
+    }
+    ps = stress(ps,0.0)
+    let i = ps.len()
+    while i > 0 {
+        i = ps.floor_char_boundary(i-1)
+        if ps[i..].starts_with("ˌ") { return .Some("${ps[..i]}ˈ${ps[i+2..]}") }
+    }
+    .Some(ps)
+}
+fn lookup(l:Lexicon,w:str,tag:str,s:f64,ctx:Context) -> Option<str> {
+    let fold = w == w.upper() && !l.gold.contains(w)
+    let nnp = fold && tag == "NNP"
+    let key = if fold { w.lower() } else { w.clone() }
+    let entry = l.gold.get_cloned(key)
+    if entry.is_none() && !nnp { entry = l.silver.get_cloned(key) }
+    let ps = if entry is .Some(e) { tagged(e,tag,ctx) } else { Option<str>.None }
+    if ps.is_none() || (nnp && !(ps ?? "").contains("ˈ")) {
+        if spell(l,key) is .Some(p) { return .Some(p) }
+    }
+    if ps is .Some(p) { return .Some(stress(p,s)) }
+    .None
+}
+fn symbol(w:str) -> str {
+    match w { "%" => "percent", "&" => "and", "+" => "plus", "@" => "at", _ => "" }
+}
+fn alpha(w:str) -> bool {
+    for c in w.chars() { if !std.text.is_alphabetic(c) { return false } }
+    !w.is_empty()
+}
+fn known(l:Lexicon,w:str) -> bool {
+    if l.gold.contains(w) || l.silver.contains(w) || !symbol(w).is_empty() { return true }
+    if !w.is_ascii() || !alpha(w) { return false }
+    w.len()==1 || (w==w.upper() && l.gold.contains(w.lower())) || w[1..]==w[1..].upper()
+}
+fn ending(ps:str,end:str) -> Option<str> {
+    if ps.is_empty() { return .None }
+    let c = suffix(ps,1)
+    if end=="s" || end=="'s" {
+        return .Some(cat(ps,if "ptkfθ".contains(c) { "s" } else if "szʃʒʧʤ".contains(c) { "ᵻz" } else { "z" }))
+    }
+    let stem = ps[..cut(ps,1)].clone()
+    let flap = c=="t" && !stem.is_empty() && "AIOWYiuæɑəɛɪɹʊʌ".contains(suffix(stem,1))
+    if end=="ing" { return .Some(if flap { cat(stem,"ɾɪŋ") } else { cat(ps,"ɪŋ") }) }
+    if "pkfθʃsʧ".contains(c) { return .Some(cat(ps,"t")) }
+    if c=="d" { return .Some(cat(ps,"ᵻd")) }
+    if c!="t" { return .Some(cat(ps,"d")) }
+    .Some(if flap { cat(stem,"ɾᵻd") } else if stem.is_empty() { cat(ps,"ɪd") } else { cat(ps,"ᵻd") })
+}
+fn inflected(l:Lexicon,w:str,tag:str,s:f64,ctx:Context) -> Option<str> {
+    let n = w.char_count()
+    let stem = ""
+    let end = ""
+    if n>=3 && w.ends_with("s") {
+        end = "s"
+        if !w.ends_with("ss") && known(l,w[..cut(w,1)]) { stem = w[..cut(w,1)].clone() }
+        else if (w.ends_with("'s") || (n>4 && w.ends_with("es") && !w.ends_with("ies"))) && known(l,w[..cut(w,2)]) { stem = w[..cut(w,2)].clone() }
+        else if n>4 && w.ends_with("ies") { stem = cat(w[..cut(w,3)],"y") }
+    } else if n>=4 && w.ends_with("d") {
+        end = "ed"
+        if !w.ends_with("dd") && known(l,w[..cut(w,1)]) { stem = w[..cut(w,1)].clone() }
+        else if n>4 && w.ends_with("ed") && !w.ends_with("eed") { stem = w[..cut(w,2)].clone() }
+    } else if n>=5 && w.ends_with("ing") {
+        end = "ing"
+        let root = w[..cut(w,3)].clone()
+        let c = suffix(root,1)
+        if n>5 && known(l,root) { stem = root.clone() }
+        else if known(l,cat(root,"e")) { stem = cat(root,"e") }
+        else if n>5 && (root.ends_with("ck") || ("bcdgklmnprstvxz".contains(c) && root.ends_with("$c$c"))) { stem = w[..cut(w,4)].clone() }
+    }
+    if stem.is_empty() || !known(l,stem) { return .None }
+    let .Some(ps) = lookup(l,stem,tag,if s==99.0 && end=="ing" { 0.5 } else { s },ctx) else { return .None }
+    ending(ps,end)
+}
+fn is_to(w:str,tag:str) -> bool { w=="to" || w=="To" || (w=="TO" && (tag=="TO" || tag=="IN")) }
+fn word(l:Lexicon,raw:str,tag:str,s:f64,ctx:Context) -> Option<str> {
+    let w = raw.clone()
+    if tag=="ADD" && (w=="." || w=="/") { return lookup(l,if w=="." { "dot" } else { "slash" },"",-0.5,ctx) }
+    if !symbol(w).is_empty() { return lookup(l,symbol(w),"",99.0,ctx) }
+    if w.trim_matches(".").contains(".") && alpha(w.replace(".","")) {
+        let short = true
+        for part in w.split(".") { if part.char_count()>=3 { short=false } }
+        if short { return spell(l,w) }
+    }
+    let lower = w.lower()
+    if lower=="a" { return .Some(if tag=="DT" { "ɐ" } else { "ˈA" }) }
+    if lower=="am" && w!="aM" {
+        if tag.starts_with("NN") { return spell(l,w) }
+        if ctx.vowel<0 || w!="am" || (s!=99.0 && s>0.0) { return l.gold.get_cloned("am") }
+        return .Some("ɐm")
+    }
+    if lower=="an" && w!="aN" {
+        if w=="AN" && tag.starts_with("NN") { return spell(l,w) }
+        return .Some("ɐn")
+    }
+    if w=="I" && tag=="PRP" { return .Some("ˌI") }
+    if lower=="by" && parent(tag)=="ADV" { return .Some("bˈI") }
+    if is_to(w,tag) {
+        if ctx.vowel<0 { return l.gold.get_cloned("to") }
+        return .Some(if ctx.vowel==1 { "tʊ" } else { "tə" })
+    }
+    if w=="in" || w=="In" || (w=="IN" && tag!="NNP") { return .Some(if ctx.vowel<0 || tag!="IN" { "ˈɪn" } else { "ɪn" }) }
+    if w=="the" || w=="The" || (w=="THE" && tag=="DT") { return .Some(if ctx.vowel==1 { "ði" } else { "ðə" }) }
+    if tag=="IN" && (lower=="vs" || lower=="vs.") { return lookup(l,"versus","",99.0,ctx) }
+    if w=="used" || w=="Used" || w=="USED" {
+        return tagged(l.gold.get("used") ?? "",if (tag=="VBD" || tag=="JJ") && ctx.to { "VBD" } else { "DEFAULT" },Context { vowel:0 })
+    }
+    let n = w.char_count()
+    let tail = w[prefix(w,1).len()..].clone()
+    if n>1 && alpha(w.replace("'","")) && w!=lower && (tag!="NNP" || n>7) && !l.gold.contains(w) && !l.silver.contains(w)
+        && (w==w.upper() || tail==tail.lower()) && (l.gold.contains(lower) || l.silver.contains(lower) || inflected(l,lower,tag,s,ctx).is_some()) { w = lower.clone() }
+    if known(l,w) { return lookup(l,w,tag,s,ctx) }
+    if w.ends_with("s'") && known(l,cat(w[..w.len()-2],"'s")) { return lookup(l,cat(w[..w.len()-2],"'s"),tag,s,ctx) }
+    if w.ends_with("'") && known(l,w[..w.len()-1]) { return lookup(l,w[..w.len()-1],tag,s,ctx) }
+    inflected(l,w,tag,s,ctx)
+}
+
+fn cat(a:str,b:str) -> str { "$a$b" }
