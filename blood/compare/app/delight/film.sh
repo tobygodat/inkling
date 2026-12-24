@@ -158,11 +158,12 @@ fi
 # Swap the chosen app bundle into the test runner products.
 rm -rf "$products/Debug-iphonesimulator/Inkling.app"
 ditto "$app_bundle" "$products/Debug-iphonesimulator/Inkling.app"
-# Titles of two and four lines, in the copy this run installs.
+# Unread articles with titles of two and four lines, in the copy this run installs.
 if [[ " ${clips[*]-} " == *" open-long "* ]]; then
   copy="$products/Debug-iphonesimulator/Inkling.app"
   find "$copy" -name idlers.html -exec sed -i '' 's/An Apology for Idlers</An Apology for Idlers and Other Papers for the Young</g' {} +
   find "$copy" -name selfreliance.html -exec sed -i '' 's/>Self-Reliance</>Self-Reliance, and Why We Should Trust the Thought That Comes to Us First Rather Than Wait to Hear It From Someone Else</g' {} +
+  find "$copy" -name demo.json -exec sed -i '' 's/, "fraction": 0.[14]2//' {} +
   codesign -f -s - --preserve-metadata=entitlements "$copy" 2>/dev/null
 fi
 xctestrun=$(ls "$products"/DelightProof_*.xctestrun | head -n 1)
