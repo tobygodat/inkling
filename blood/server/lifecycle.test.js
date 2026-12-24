@@ -62,24 +62,33 @@ it("keeps the daily KV purge separate from both half-hour polls",()=>{
   expect(transition(wasm,{kind:"cron",cron:"*/30 * * * *"})).toEqual(["schedule","",["poll","feeds"]])
 })
 
-it("stages parsed mail and skips duplicate envelopes before reading MIME",async()=>{
+it("verifies and stages approved mail, and skips duplicates for the same sender",async()=>{
   let existing=false
   const ops=[]
-  const request={kind:"mail",to:"read+notes@tobygodat.com",size:100,now:100,messageId:"<first>"}
+  const request={kind:"mail",to:"read+notes@tobygodat.com",from:"sender@shore.example",size:100,now:100,messageId:"<first>"}
   const host=(op,data)=>{
     ops.push(op)
     if(op==="hash") return data.startsWith("newsletter:")?"b".repeat(64):"a".repeat(64)
-    if(op==="mime") return {from:{name:"Sender"},subject:"A & B",text:"first\n\nsecond",published:"2026-12-01T00:00:00Z"}
+    if(op==="mime") return {from:{name:"Sender",address:"sender@shore.example"},subject:"A & B",text:"first\n\nsecond",published:"2026-12-01T00:00:00Z",headers:[{key:"from",value:"Sender <sender@shore.example>"}]}
+    if(op==="parse") return true
     if(op==="store") {
       expect(data[0]).toEqual("incoming/"+"b".repeat(64))
       expect(data[1]).toContain("<p>first</p>\n<p>second</p>")
       expect(data[1]).toContain("<title>A &amp; B</title>")
       return
     }
-    if(op==="sql") {
-      if(data[0].startsWith("SELECT")) return {results:existing?[{state:"waiting"}]:[]}
-      expect(data[1][6]).toBe("newsletter:"+"a".repeat(64))
+    if(op==="batch") {
+      expect(data[1][1][5]).toBe("newsletter:"+"a".repeat(64))
       existing=true
+      return [{meta:{changes:0}},{meta:{changes:1}}]
+    }
+    if(op==="sql") {
+      if(data[0].includes("newsletter_senders")) return {results:[{verified:1,state:"approved"}]}
+      if(data[0].startsWith("SELECT")) return {results:existing?[{state:"waiting"}]:[]}
+      if(data[0].startsWith("UPDATE incoming")) {
+        expect(data[0]).toContain("AND state = 'failed'")
+        return {meta:{changes:1}}
+      }
       return {results:[]}
     }
     throw Error(op)
@@ -88,7 +97,8 @@ it("stages parsed mail and skips duplicate envelopes before reading MIME",async(
   expect(ops).toContain("store")
   ops.length=0
   await run(wasm,request,host)
-  expect(ops).toEqual(["hash","sql"])
+  expect(ops).not.toContain("store")
+  expect(ops).not.toContain("batch")
 })
 
 it("rejects private redirects before the second fetch",async()=>{

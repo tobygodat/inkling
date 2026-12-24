@@ -57,6 +57,8 @@ async function clearStorage() {
     env.DB.prepare("DELETE FROM documents"),
     env.DB.prepare("DELETE FROM inbox"),
     env.DB.prepare("DELETE FROM incoming"),
+    env.DB.prepare("DELETE FROM newsletter_held"),
+    env.DB.prepare("DELETE FROM newsletter_senders"),
     env.DB.prepare("DELETE FROM feed_seen"),
     env.DB.prepare("DELETE FROM feeds"),
     env.DB.prepare("DELETE FROM readwise"),
@@ -83,6 +85,8 @@ async function snapshotStorage() {
     ["feed_seen", "SELECT feed_id, item_key FROM feed_seen ORDER BY feed_id, item_key"],
     ["inbox", "SELECT readwise_id, title, author, category, state, bytes, error, book_id FROM inbox ORDER BY readwise_id"],
     ["incoming", "SELECT id, source, destination, url, title, author, site, published, feed_id, dedup_key, state, bytes, error, book_id FROM incoming ORDER BY id"],
+    ["newsletter_senders", "SELECT address, verified, state, name FROM newsletter_senders ORDER BY address, verified"],
+    ["newsletter_held", "SELECT id, address, verified, name, subject, published, url, dedup_key, bytes, released, html FROM newsletter_held ORDER BY id"],
     ["readwise", "SELECT id, connected_at, since FROM readwise ORDER BY id"],
   ];
   const db = {};
@@ -1040,10 +1044,10 @@ describe("Security parity & hardening (Blood vs TypeScript Worker)", () => {
     expect(blOut.results).toEqual(tsOut.results);
     expect(blOut.snap.db).toEqual(tsOut.snap.db);
     expect(blOut.snap.files).toEqual(tsOut.snap.files);
-    // Verify XSS was escaped in stored HTML
-    const xssFiles = Object.values(blOut.snap.files).filter((v) => v?.includes("&lt;script&gt;"));
-    expect(xssFiles.length).toBeGreaterThan(0);
-    for (const html of xssFiles) {
+    // Verify XSS was escaped in stored held HTML (new senders wait in newsletter_held)
+    const xssHeld = blOut.snap.db.newsletter_held.map((r) => r.html).filter((v) => v?.includes("&lt;script&gt;"));
+    expect(xssHeld.length).toBeGreaterThan(0);
+    for (const html of xssHeld) {
       expect(html).not.toContain("<script>");
     }
 
@@ -1062,10 +1066,194 @@ describe("Security parity & hardening (Blood vs TypeScript Worker)", () => {
       }),
       setReject() {},
     };
-    const ctx = makeCtx();
-    await bloodWorker.email(spoofedMsg, env, ctx);
-    await expect(ctx.flush()).rejects.toThrow("Newsletter exceeded 10 MB.");
+    await expect(bloodWorker.email(spoofedMsg, env)).rejects.toThrow("Newsletter exceeded 10 MB.");
   });
+
+  it("matches TypeScript on randomized and hostile newsletter approval flows", async () => {
+    let seed = Number(env.SEED ?? 2026) >>> 0;
+    const rand = (n) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed % n;
+    };
+    const pick = (arr) => arr[rand(arr.length)];
+
+    const addresses = [
+      "ana@shore.example",
+      "ANA@Shore.Example",
+      "editor@paper.example",
+      "daily@news.example",
+      "spoof@bank.example",
+      "bad address@evil.example",
+      "ctrl\u202e@evil.example",
+      "no-at-sign",
+      `${"a".repeat(315)}@x.example`,
+    ];
+    const authHeaders = [
+      (domain) => `Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=${domain}\r\n`,
+      () => `Authentication-Results: mx.cloudflare.net; dmarc=pass\r\n`,
+      (domain) => `Authentication-Results: mx.cloudflare.net; dmarc=fail header.from=${domain}\r\n`,
+      () => `Authentication-Results: mx.evil.example; dmarc=pass\r\n`,
+      (domain) => `Authentication-Results: mx.cloudflare.net; spf=pass (x; dmarc=pass header.from=${domain})\r\n`,
+      () => "",
+    ];
+    const subjects = [
+      "Morning Tide",
+      "Line 1\r\n\tLine 2\u202eHidden",
+      "<script>alert(1)</script>",
+      "  ",
+      "X".repeat(600),
+    ];
+    const names = [
+      '"Shore Letter"',
+      "Line\u202eBreak\u0007Name",
+      "<b>Bold</b>",
+      "",
+    ];
+    const sharedIds = ["<shared-1@letters.example>", "<shared-2@letters.example>", null];
+
+    const events = [];
+    for (let i = 0; i < 120; i++) {
+      const kind = rand(10);
+      if (kind < 6) {
+        const addr = pick(addresses);
+        const domain = addr.includes("@") ? addr.split("@")[1].toLowerCase() : "evil.example";
+        const auth = pick(authHeaders)(domain);
+        const subj = pick(subjects);
+        const name = pick(names);
+        const mid = pick(sharedIds) ?? `<msg-${i}@letters.example>`;
+        const groupFrom = rand(10) === 0;
+        const twoFrom = rand(12) === 0;
+        const oversizedHeld = rand(18) === 0;
+        const body = oversizedHeld ? "x".repeat(1024 * 1024 + 128) : `Hello from ${i} <em>reader</em>.`;
+        const fromLine = groupFrom
+          ? `From: grp: eve@evil.example;\r\n`
+          : `From: ${name ? `${name} <${addr}>` : addr}\r\n${twoFrom ? `From: extra@evil.example\r\n` : ""}`;
+        const raw = `${auth}${fromLine}To: read@tobygodat.com\r\nSubject: ${subj}\r\nDate: Thu, 26 Nov 2026 12:00:00 +0000\r\nMessage-ID: ${mid}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${body}\r\n`;
+        events.push({ type: "mail", envFrom: groupFrom ? addr : `bounce-${i}@mailer.example`, raw, mid });
+      } else if (kind < 8) {
+        events.push({
+          type: "decide",
+          address: pick(addresses.slice(0, 5)),
+          verified: rand(2) === 0,
+          state: pick(["approved", "blocked", "bogus"]),
+        });
+      } else if (kind === 8) {
+        events.push({ type: "list" });
+      } else {
+        events.push({ type: "settle_first" });
+      }
+    }
+    events.push({ type: "list" });
+
+    await clearStorage();
+    const syncAuth = await signInWith(tsWorker, { scope: "sync", tick: ["sync"], resource: `${ORIGIN}/v1` });
+    const oauthEntries = [];
+    for (const k of (await env.OAUTH_KV.list()).keys) {
+      oauthEntries.push([k.name, await env.OAUTH_KV.get(k.name)]);
+    }
+
+    const runMailScenario = async (worker) => {
+      await clearStorage();
+      await Promise.all(oauthEntries.map(([k, v]) => env.OAUTH_KV.put(k, v)));
+      const enc = new TextEncoder();
+      const fixedNow = 1750000000000;
+      let tick = 0;
+      vi.useFakeTimers({ toFake: ["Date"], now: fixedNow });
+      const trace = [];
+      try {
+        for (const ev of events) {
+          vi.setSystemTime(fixedNow + ++tick * 1000);
+          if (ev.type === "mail") {
+            let rejected = null;
+            let threw = null;
+            const bytes = enc.encode(ev.raw);
+            const msg = {
+              to: "read@tobygodat.com",
+              from: ev.envFrom,
+              headers: new Headers({ "message-id": ev.mid }),
+              rawSize: bytes.byteLength,
+              raw: new ReadableStream({ start(c) { c.enqueue(bytes); c.close(); } }),
+              setReject(reason) { rejected = reason; },
+            };
+            try { await worker.email(msg, env, makeCtx()); }
+            catch (e) { threw = e instanceof Error ? e.message : String(e); }
+            trace.push({ type: "mail", rejected, threw });
+          } else if (ev.type === "decide") {
+            const res = await worker.fetch(
+              new Request(`${ORIGIN}/v1/newsletters`, {
+                method: "POST",
+                headers: { authorization: `Bearer ${syncAuth.token}`, "content-type": "application/json" },
+                body: JSON.stringify({ address: ev.address, verified: ev.verified, state: ev.state }),
+              }),
+              env,
+              makeCtx(),
+            );
+            trace.push({ type: "decide", status: res.status, body: await res.text() });
+          } else if (ev.type === "list") {
+            const res = await worker.fetch(
+              new Request(`${ORIGIN}/v1/newsletters`, { headers: { authorization: `Bearer ${syncAuth.token}` } }),
+              env,
+              makeCtx(),
+            );
+            trace.push({ type: "list", status: res.status, body: await res.text() });
+          } else if (ev.type === "settle_first") {
+            const libRes = await worker.fetch(
+              new Request(`${ORIGIN}/v1/library`, { headers: { authorization: `Bearer ${syncAuth.token}` } }),
+              env,
+              makeCtx(),
+            );
+            const lib = await libRes.json();
+            const waiting = lib.incoming.find((x) => x.state === "waiting");
+            if (waiting) {
+              const fileRes = await worker.fetch(
+                new Request(`${ORIGIN}/v1/incoming/${waiting.id}/file`, { headers: { authorization: `Bearer ${syncAuth.token}` } }),
+                env,
+                makeCtx(),
+              );
+              const fileText = await fileRes.text();
+              const settleRes = await worker.fetch(
+                new Request(`${ORIGIN}/v1/incoming/${waiting.id}`, {
+                  method: "POST",
+                  headers: { authorization: `Bearer ${syncAuth.token}`, "content-type": "application/json" },
+                  body: JSON.stringify({ state: "imported", book_id: BOOK_A }),
+                }),
+                env,
+                makeCtx(),
+              );
+              const afterRes = await worker.fetch(
+                new Request(`${ORIGIN}/v1/incoming/${waiting.id}/file`, { headers: { authorization: `Bearer ${syncAuth.token}` } }),
+                env,
+                makeCtx(),
+              );
+              trace.push({ type: "settle", fileStatus: fileRes.status, fileLen: fileText.length, settleStatus: settleRes.status, afterStatus: afterRes.status });
+            } else {
+              trace.push({ type: "settle", none: true });
+            }
+          }
+        }
+        // Trigger daily purge cron after advancing clock 31 days
+        vi.setSystemTime(fixedNow + 31 * 24 * 60 * 60 * 1000 + tick * 1000);
+        const ctx = makeCtx();
+        await worker.scheduled({ cron: "17 9 * * *", scheduledTime: Date.now(), noRetry() {} }, env, ctx);
+        await ctx.flush();
+      } finally {
+        vi.useRealTimers();
+      }
+      return { trace, snap: await snapshotStorage() };
+    };
+
+    const tsRes = await runMailScenario(tsWorker);
+    const blRes = await runMailScenario(bloodWorker);
+    const mismatches = [];
+    for (let i = 0; i < tsRes.trace.length; i++) {
+      if (JSON.stringify(tsRes.trace[i]) !== JSON.stringify(blRes.trace[i])) {
+        mismatches.push({ i, ev: events[i], ts: tsRes.trace[i], bl: blRes.trace[i] });
+      }
+    }
+    console.log({ mailEvents: events.length, mismatches: mismatches.length });
+    expect(mismatches.slice(0, 5)).toEqual([]);
+    expect(blRes.snap).toEqual(tsRes.snap);
+  }, 120_000);
 
   it("enforces build link path binding, expiry, unset tokens, /save multipart File rejection, and XSS escaping", async () => {
     await clearStorage();

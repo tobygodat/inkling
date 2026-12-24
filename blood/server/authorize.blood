@@ -5,13 +5,19 @@ fn consent(d: std.json.Value) -> str {
     let who = if domain == "" { "This app registered itself, so its name isn’t verified." } else { "Published by <strong>$domain</strong>." }
     let local = if flag(d,"redirectIsLoopback") { "<p><strong>This sends access to an app on this computer.</strong> Go on only if you just started signing in from it.</p>" } else { "" }
     // Writing access must always be opt-in, even when a client requested it.
-    let boxes = if includes(g(d,"scope"),"sync") {
+    let syncs = includes(g(d,"scope"),"sync")
+    let boxes = if syncs {
         r#"<label><input type="checkbox" name="scope" value="sync" checked> Keep this device’s documents and books in step with your others</label>"#
     } else {
         r#"<label><input type="checkbox" name="scope" value="library:read" checked> Read your library: the books, their text and where you are in each</label>
 <label><input type="checkbox" name="scope" value="draft:read"> Read your documents</label>"#
     }
-    let body = "<p>${who} Access goes to <strong>${escape(s(d,"redirectHost"))}</strong>.</p>\n${local}\n<form method=\"post\">\n  <input type=\"hidden\" name=\"handle\" value=\"${escape(s(d,"handle"))}\">\n  ${boxes}\n  <p class=\"note\">It can only read. Nothing it does changes your books or your documents.</p>\n  <p><button name=\"decision\" value=\"allow\">Sign in with Google and allow</button><button name=\"decision\" value=\"deny\">Don’t allow</button></p>\n</form>"
+    let reach = if syncs {
+        "It can read, add and change your books, highlights and documents, delete documents, and set the feeds and Readwise account that fill your Inbox."
+    } else {
+        "It can only read. Nothing it does changes your books or your documents."
+    }
+    let body = "<p>${who} Access goes to <strong>${escape(s(d,"redirectHost"))}</strong>.</p>\n${local}\n<form method=\"post\">\n  <input type=\"hidden\" name=\"handle\" value=\"${escape(s(d,"handle"))}\">\n  ${boxes}\n  <p class=\"note\">${reach}</p>\n  <p><button name=\"decision\" value=\"allow\">Sign in with Google and allow</button><button name=\"decision\" value=\"deny\">Don’t allow</button></p>\n</form>"
     page(200,"Allow ${s(d,"clientName")} to use Inkling?",body)
 }
 
@@ -58,8 +64,9 @@ fn authorize(r: std.json.Value,p: str,method: str,phase: str) -> str {
             return consent(g(r,"details"))
         }
         if method != "POST" { return answer(405,"null","\"allow\":\"GET, POST\"") }
-        if phase == "" { return cmd("form","form","null") }
+        if phase == "" { return cmd("form","form","65536") }
         let form = g(r,"form")
+        if form is .Null { return refuse(413,"That form is larger than the server takes.") }
         if s(form,"decision") != "allow" {
             if phase == "form" { return cmd("deny","denied",q(s(form,"handle"))) }
             return answer(302,"null","")

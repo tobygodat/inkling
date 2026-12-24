@@ -1,0 +1,129 @@
+namespace server
+
+// Who may send newsletters. Mail from someone new waits in `newsletter_held` until the owner
+// approves or blocks them, once, through `/v1/newsletters`.
+// Ported from `server/src/senders.ts`.
+
+const MAX_HELD: u64 = 50
+const MAX_HELD_BYTES: u64 = 13107200
+const MAX_HELD_EACH: u64 = 10
+const MAX_HELD_LETTER_BYTES: u64 = 1048576
+const FULL_HELD_BYTES: u64 = 12058624
+const HELD_MS: i64 = 2592000000
+const KEPT_BYTES_SQL: str = "COALESCE(SUM(CASE WHEN html IS NULL THEN 0 ELSE bytes END), 0)"
+
+/// Resolves the owner's decision about `(address, verified)` from rows of `newsletter_senders` for `address`.
+fn sender_decision(rows_val: std.json.Value, verified: bool) -> str {
+    let ver_state = ""
+    let unv_state = ""
+    for i in 0..count(rows_val) {
+        let row = at(rows_val,i)
+        if n(row,"verified")==1 { ver_state=s(row,"state") } else { unv_state=s(row,"state") }
+    }
+    let own = if verified { ver_state.clone() } else { unv_state.clone() }
+    if own!="" { return own }
+    // Approved unverified, a sender is approved once verified. Blocked verified, its address is blocked for anyone.
+    if verified { if unv_state=="approved" { return "approved" } else { return "" } }
+    if ver_state=="blocked" { "blocked" } else { "" }
+}
+
+/// Keeps a new sender's letter. Returns `false` when it has to be sent again: there is no room,
+/// it is too large, or its sender was just decided on.
+fn hold_letter(r: std.json.Value,phase: str) -> str {
+    let sender = g(r,"sender")
+    let letter = g(r,"letter")
+    let address = s(sender,"address")
+    let verified = flag(sender,"verified")
+    let as_bit = if verified { 1u64 } else { 0u64 }
+    let bytes = n(letter,"bytes")
+    let too_big = bytes>MAX_HELD_LETTER_BYTES
+    let html_param = if too_big { "null" } else { field(letter,"html") }
+    let kept_bytes = if too_big { 0u64 } else { bytes }
+    if phase=="" {
+        // A sender whose letter is too large is still listed. One statement, so letters that arrive together can't pass the limits together.
+        let query = "INSERT INTO newsletter_held (id, address, verified, name, subject, published, url, dedup_key, html, bytes, received_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11 WHERE (SELECT count(*) < ?12 AND $KEPT_BYTES_SQL + ?14 <= ?15 FROM newsletter_held WHERE released = 0 AND verified = ?3) AND (SELECT count(*) FROM newsletter_held WHERE released = 0 AND address = ?2 AND verified = ?3) < ?13 AND NOT EXISTS (SELECT 1 FROM newsletter_senders WHERE address = ?2 AND (verified = ?3 OR ?3 = (state = 'approved'))) ON CONFLICT DO NOTHING"
+        let params = "${field(letter,"id")},${q(address)},$as_bit,${field(letter,"name")},${field(letter,"subject")},${field(letter,"published")},${field(letter,"url")},${field(letter,"dedupKey")},$html_param,$bytes,${n(r,"now")},$MAX_HELD,$MAX_HELD_EACH,$kept_bytes,$MAX_HELD_BYTES"
+        return sql("inserted",query,params)
+    }
+    if phase=="inserted" {
+        if too_big { return result("false") }
+        if n(g(g(r,"inserted"),"meta"),"changes")>0 { return result("true") }
+        // Sent again: it is already waiting.
+        return sql("exists","SELECT 1 FROM newsletter_held WHERE id = ?",field(letter,"id"))
+    }
+    if first(r,"exists") is .Null { result("false") } else { result("true") }
+}
+
+fn list_senders(r: std.json.Value,phase: str) -> str {
+    if phase!="listed" {
+        let q1 = "SELECT address, verified, name, 'waiting' AS state, count(html) AS letters, subject, max(received_at) AS at FROM newsletter_held WHERE released = 0 GROUP BY address, verified ORDER BY at DESC"
+        let q2 = "SELECT address, verified, name, state, 0 AS letters, NULL AS subject, decided_at AS at FROM newsletter_senders ORDER BY name COLLATE NOCASE, address"
+        let q3 = "SELECT verified FROM newsletter_held WHERE released = 0 GROUP BY verified HAVING count(*) >= ? OR $KEPT_BYTES_SQL >= ?"
+        return batch("listed",["[${q(q1)},[]]","[${q(q2)},[]]","[${q(q3)},[$MAX_HELD,$FULL_HELD_BYTES]]"])
+    }
+    let res = g(r,"listed")
+    let waiting = g(at(res,0),"results")
+    let decided = g(at(res,1),"results")
+    let full = count(g(at(res,2),"results"))>0
+    let items: Vec<str> = []
+    for i in 0..count(waiting) { items.push(shown(at(waiting,i),"verified")) }
+    for i in 0..count(decided) { items.push(shown(at(decided,i),"verified")) }
+    json(200,"{\"senders\":[${std.text.join(items,",")}],\"full\":$full}")
+}
+
+fn serve_senders(r: std.json.Value,m: str,phase: str,b: std.json.Value) -> str {
+    if m=="GET" { return list_senders(r,phase) }
+    if m!="POST" { return missing() }
+    if phase=="decided" || phase=="listed" { return list_senders(r,phase) }
+    if phase=="" { return cmd("json","body","null") }
+    let addr = if g(b,"address") is .Str(raw) { std.text.lower(raw.trim()) } else { "" }
+    let state = s(b,"state")
+    if !(g(b,"address") is .Str(_)) || utf16_len(addr)<3 || utf16_len(addr)>320 || !(g(b,"verified") is .Bool(_)) || (state!="approved" && state!="blocked") {
+        return bad(r,"Say which sender, and whether it is approved or blocked.")
+    }
+    let as_bit = bit(b,"verified")
+    // As in `decisionOn`, approving without proof covers mail with it, and blocking with proof covers mail without.
+    let cmp = if state=="approved" { ">=" } else { "<=" }
+    let mine = "address = ?1 AND verified $cmp ?2 AND released = 0"
+    let decide_sql = "INSERT INTO newsletter_senders (address, verified, state, name, decided_at) VALUES (?1, ?2, ?3, COALESCE((SELECT name FROM newsletter_held WHERE $mine ORDER BY received_at DESC LIMIT 1), ?1), ?4) ON CONFLICT(address, verified) DO UPDATE SET state = excluded.state, decided_at = excluded.decided_at"
+    let decide_stmt = "[${q(decide_sql)},[${q(addr)},$as_bit,${q(state)},${n(r,"now")}]]"
+    let pair = "[${q(addr)},$as_bit]"
+    if state=="blocked" {
+        let drop_sql = "DELETE FROM newsletter_held WHERE $mine"
+        return batch("decided",[decide_stmt,"[${q(drop_sql)},$pair]"])
+    }
+    // One transaction, so a letter is always either waiting here or on its way to a device.
+    // ORDER BY verified DESC ensures the real verified letter wins over an unverified copy with the same dedup_key.
+    let del_failed = "DELETE FROM incoming WHERE state = 'failed' AND dedup_key IN (SELECT dedup_key FROM newsletter_held WHERE $mine)"
+    let promote = "INSERT INTO incoming (id, source, destination, url, title, author, site, published, dedup_key, state, bytes, received_at) SELECT id, 'newsletter', 'inbox', url, subject, name, name, published, dedup_key, 'waiting', bytes, received_at FROM newsletter_held WHERE $mine AND html IS NOT NULL ORDER BY verified DESC ON CONFLICT DO NOTHING"
+    let prune = "DELETE FROM newsletter_held WHERE $mine AND (html IS NULL OR id NOT IN (SELECT id FROM incoming))"
+    let mark = "UPDATE newsletter_held SET released = 1 WHERE $mine"
+    batch("decided",[
+        decide_stmt,
+        "[${q(del_failed)},$pair]",
+        "[${q(promote)},$pair]",
+        "[${q(prune)},$pair]",
+        "[${q(mark)},$pair]",
+    ])
+}
+
+/// An incoming page's HTML: in FILES, or still beside the letters that waited.
+fn incoming_file(r: std.json.Value,id: str,phase: str) -> str {
+    if phase=="" { return cmd("get","stream",q("incoming/$id")) }
+    if phase=="stream" {
+        if flag(r,"stream") { return end("stream","{}") }
+        return sql("held_html","SELECT html FROM newsletter_held WHERE id = ? AND released = 1",q(id))
+    }
+    let row = first(r,"held_html")
+    if row is .Null || (g(row,"html") is .Null) { return missing() }
+    answer(200,field(row,"html"),"")
+}
+
+/// Deletes letters nobody decided about in 30 days.
+fn drop_expired_letters(r: std.json.Value,phase: str) -> str {
+    if phase=="" {
+        let cutoff = n(r,"now").to_i64()-HELD_MS
+        return sql("purged","DELETE FROM newsletter_held WHERE released = 0 AND received_at < ?","$cutoff")
+    }
+    result("null")
+}

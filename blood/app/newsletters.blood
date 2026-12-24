@@ -1,0 +1,473 @@
+/// Newsletter sender approval UI and Inbox waiting-senders banner.
+/// Ported from `apple/Inkling/Views/NewslettersView.swift`.
+namespace app
+
+pub fn sender_id(address: str, verified: bool) -> str {
+    if verified { address.clone() } else { "unconfirmed $address" }
+}
+
+pub fn sender_spoken(name: str, address: str, verified: bool) -> str {
+    if verified { "$name, $address" } else { "$name, $address, unconfirmed" }
+}
+
+pub fn encode_decide_input(address: str, verified: bool) -> str {
+    "${if verified { "1" } else { "0" }}:$address"
+}
+
+pub fn parse_decide_input(input: str) -> (bool, str) {
+    if input.len() >= 2 && input.byte(1) == ':' {
+        return (input.byte(0) == '1', input[2..input.len()].clone())
+    }
+    (false, input.clone())
+}
+
+pub fn unconfirmed_note(state: str) -> str {
+    if state == "waiting" {
+        return "This mail doesn’t prove it’s from that address. If you approve it, anyone who uses the address can reach your Inbox."
+    }
+    if state == "approved" {
+        return "Mail from here doesn’t prove who sent it, so anyone who uses the address can reach your Inbox."
+    }
+    "Only mail that doesn’t prove it’s from that address"
+}
+
+pub fn waiting_banner_title(count: u64) -> str {
+    if count == 1 { "1 new sender to approve" } else { "$count new senders to approve" }
+}
+
+pub fn waiting_sender_count(db: native.Obj) -> u64 needs { native.Apple } {
+    let senders = node(db,"account.senders")
+    let total = native.get(senders,c"count").bits()
+    let n = 0u64
+    for i in 0u64..total {
+        let item = native.send(senders,c"objectAtIndex:",native.num(i))
+        if native.text(node(item,"state")) == "waiting" { n += 1 }
+    }
+    n
+}
+
+pub fn senders_wait(db: native.Obj) -> bool needs { native.Apple } {
+    if value(db,"tab") != 0.0 || waiting_sender_count(db) == 0 { return false }
+    let filter = value(db,"filter")
+    if filter != 0.0 && filter != 3.0 { return false }
+    let query = if native.phone() && value(db,"searching") == 0.0 { "" } else {
+        core.words.trim(native.text(native.get(node(db,"search"),if native.phone() { c"text" } else { c"stringValue" })))
+    }
+    query.is_empty()
+}
+
+/// At the top of the Inbox while a new sender waits, or a letter just asked for would seem lost.
+pub fn waiting_senders_banner(root: native.Obj, mount: bool, l: Layout, p: native.Palette, y: f64) -> f64 needs { native.Apple } {
+    let db = store(root)
+    let phone = native.phone()
+    if mount {
+        let panel = box(db,node(db,"list"),"newsletters.banner")
+        let _ = image(db,panel,"newsletters.bannerIcon","envelope",true)
+        let _ = label(db,panel,"newsletters.bannerText","")
+        let _ = image(db,panel,"newsletters.bannerChevron","chevron.right",true)
+        let _ = box(db,panel,"newsletters.bannerRule")
+        let hit = button(root,panel,"waiting-senders","",621)
+        let clear = native.get(native.platform(c"NSColor",c"UIColor"),c"clearColor")
+        if phone { native.set(hit,c"setBackgroundColor:",clear) }
+        else { native.set(native.get(hit,c"layer"),c"setBackgroundColor:",native.get(clear,c"CGColor")) }
+    }
+    let panel = node(db,"newsletters.banner")
+    let show = senders_wait(db)
+    hidden(panel,!show)
+    if !show {
+        if !phone { hidden(node(db,"divider"),false) }
+        return 0.0
+    }
+    let count = waiting_sender_count(db)
+    let caption = waiting_banner_title(count)
+    let h = if phone { std.f64.max(44.0,native.scaled_size(17.0)+27.0) } else { 34.0 }
+    place(panel,0.0,y,l.list,h)
+    native.fill(panel,p.ground,0.0)
+    let icon = node(db,"newsletters.bannerIcon")
+    let title = node(db,"newsletters.bannerText")
+    let chevron = node(db,"newsletters.bannerChevron")
+    let rule = node(db,"newsletters.bannerRule")
+    let hit = node(db,"waiting-senders")
+    native.set(icon,if phone { c"setTintColor:" } else { c"setContentTintColor:" },native.color(p.muted))
+    native.set(chevron,if phone { c"setTintColor:" } else { c"setContentTintColor:" },native.color(p.muted))
+    text(title,native.string(caption))
+    native.identify(hit,"waiting-senders",caption)
+    if phone {
+        style(title,"Inter-Regular",native.scaled_size(16.0),p.muted)
+        place(icon,20.0,(h-18.0)/2.0,20.0,18.0)
+        place(title,48.0,0.0,l.list-82.0,h)
+        place(chevron,l.list-32.0,(h-12.0)/2.0,12.0,12.0)
+        hidden(rule,true)
+    } else {
+        style(title,"Inter-Regular",13.0,p.muted)
+        place(icon,14.0,(h-14.0)/2.0,16.0,14.0)
+        baseline(title,38.0,h/2.0+4.5,l.list-66.0,20.0)
+        place(chevron,l.list-24.0,(h-10.0)/2.0,10.0,10.0)
+        hidden(rule,false)
+        native.fill(rule,p.hairline,0.0)
+        place(rule,0.0,h-1.0,l.list,1.0)
+        // On Mac the divider sits below the waiting banner, not above it.
+        hidden(node(db,"divider"),true)
+    }
+    place(hit,0.0,0.0,l.list,h)
+    if !phone { mac_caption(hit,"","Inter-Regular",13.0,p.muted) }
+    h
+}
+
+pub fn newsletter_action(root: native.Obj, tag: u64) needs { native.Apple, Events, Library } {
+    let db = store(root)
+    if tag == 621 {
+        if native.phone() {
+            push_form(root,"newsletters","Newsletters")
+            account_job(root,"senders","")
+        } else {
+            push_form(root,"profile","Profile")
+            account_job(root,"senders","")
+            if !isolated() { native.set(node(db,"settings"),c"makeKeyAndOrderFront:",native.nil()) }
+        }
+        return
+    }
+    if tag == 624 {
+        push_form(root,"newsletters","Newsletters")
+        account_job(root,"senders","")
+        return
+    }
+    if tag == 622 || tag == 623 {
+        let payload = native.text(node(db,"profile.value"))
+        if payload.is_empty() { return }
+        account_job(root,if tag == 622 { "approve" } else { "block" },payload)
+        redraw(root)
+    }
+}
+
+priv fn fit_height(v: native.Obj, width: f64, fallback: f64) -> f64 needs { native.Apple } {
+    let sz = native.Apple.fit(v,native.Apple.sel(c"sizeThatFits:"),native.Size { w: width,h: 4096.0 })
+    if sz.h > 0.0 { std.f64.ceil(sz.h) } else { fallback }
+}
+
+priv fn newsletter_pill(f: Form, title: str, id: str, spoken_label: str, tag: u64, payload: str, primary: bool, busy: bool, x: f64, y: f64, w: f64, h: f64) needs { native.Apple } {
+    let bg = if primary { f.p.ink } else { f.p.segment }
+    let fg = if primary { f.p.ground } else { f.p.ink }
+    let b = native.button(f.doc,native.frame(0.0,0.0,1.0,1.0),title,bg,fg,if primary { "Inter-SemiBold" } else { "Inter-Medium" },if native.phone() { 15.0 } else { 13.0 })
+    native.wire(b,native.Target { receiver: f.root,selector: native.Apple.sel(c"act:") },tag)
+    native.identify(b,id,spoken_label)
+    native.Apple.associate(b,native.Apple.sel(c"inkValue"),native.string(payload),1)
+    native.set(b,c"setEnabled:",native.num(if busy { 0 } else { 1 }))
+    place(b,x,y,w,h)
+    native.fill(b,bg,h/2.0)
+    if !native.phone() {
+        mac_caption(b,title,if primary { "Inter-SemiBold" } else { "Inter-Medium" },13.0,fg)
+        if !primary { outline(b,f.p.hairline,0.5) }
+    }
+}
+
+priv fn waiting_footer_text(db: native.Obj) -> str needs { native.Apple } {
+    let full = if value(db,"account.sendersFull") > 0.0 { "The list is full, so some new senders are asked to try again later. " } else { "" }
+    "${full}Approve someone once and their letters go to your Inbox. Blocking deletes the ones waiting. Letters you haven’t decided about are deleted after 30 days."
+}
+
+/// iPhone Newsletters screen (`NewslettersView` + `NewsletterSections`).
+pub fn newsletters_form(f: Form) -> f64 needs { native.Apple } {
+    let db = f.db
+    let y = 16.0f64
+    let addr = f.words(sync.NEWSLETTER_ADDRESS,y,44.0,false)
+    style(addr,"Menlo-Regular",native.scaled_size(16.0),f.p.ink)
+    place(addr,20.0,y,f.w-112.0,44.0)
+    let copied = value(db,"account.copied") > 0.0
+    let copy_label = if copied { "Copied" } else { "Copy" }
+    let copy_btn = f.action(copy_label,"copy-newsletter-address",618,y)
+    let clear = native.get(native.Apple.cls(c"UIColor"),c"clearColor")
+    native.set(copy_btn,c"setBackgroundColor:",clear)
+    let _ = native.msg_two(copy_btn,native.Apple.sel(c"setTitleColor:forState:"),native.color(f.p.ink),native.nil())
+    native.set(copy_btn,c"setContentHorizontalAlignment:",native.num(2))
+    place(copy_btn,f.w-96.0,y,76.0,44.0)
+    y += 48.0
+    let problem = native.text(node(db,"account.senderProblem"))
+    if !problem.is_empty() {
+        let lbl = f.words(problem,y,24.0,true)
+        style(lbl,"Inter-Regular",native.scaled_size(13.0),f.p.muted)
+        let ph = fit_height(lbl,f.w-40.0,24.0)
+        place(lbl,20.0,y,f.w-40.0,ph)
+        native.identify(lbl,"sender-problem",problem)
+        y += ph+12.0
+    }
+    if waiting_sender_count(db) == 0 {
+        let cap = f.words("Someone new waits here until you approve them. After that, their letters go straight to your Inbox.",y,44.0,true)
+        style(cap,"Inter-Regular",native.scaled_size(13.0),f.p.muted)
+        let ch = fit_height(cap,f.w-40.0,36.0)
+        place(cap,20.0,y,f.w-40.0,ch)
+        y += ch+20.0
+    } else {
+        y += 12.0
+    }
+    y = phone_sender_group(f,"Waiting for you","waiting",waiting_footer_text(db),y)
+    y = phone_sender_group(f,"Approved","approved","Unless it says otherwise, mail that claims one of these addresses without proof waits for you separately.",y)
+    y = phone_sender_group(f,"Blocked","blocked","",y)
+    y+24.0
+}
+
+priv fn phone_sender_group(f: Form, heading: str, state: str, footer: str, start: f64) -> f64 needs { native.Apple } {
+    let db = f.db
+    let senders = node(db,"account.senders")
+    let total = native.get(senders,c"count").bits()
+    let indices: Vec<u64> = []
+    for i in 0u64..total {
+        let item = native.send(senders,c"objectAtIndex:",native.num(i))
+        if native.text(node(item,"state")) == state { indices.push(i) }
+    }
+    if indices.is_empty() { return start }
+    let y = start
+    let hh = std.f64.ceil(native.scaled_size(13.0)*1.4)
+    f.heading(heading,y,hh)
+    y += hh+12.0
+    let busy = value(db,"account.senderBusy") > 0.0
+    let waiting = state == "waiting"
+    let large = value(db,"size") > 25.0
+    for idx in indices {
+        let item = native.send(senders,c"objectAtIndex:",native.num(idx))
+        let name = native.text(node(item,"name"))
+        let address = native.text(node(item,"address"))
+        let verified = value(item,"verified") > 0.0
+        let letters = value(item,"letters").to_u64()
+        let has_subject = value(item,"hasSubject") > 0.0
+        let subject = native.text(node(item,"subject"))
+        let id = native.text(node(item,"id"))
+        let spoken = sender_spoken(name,address,verified)
+        let payload = encode_decide_input(address,verified)
+        let stacked = waiting || large
+        let text_w = if stacked { f.w-40.0 } else { f.w-152.0 }
+        let row_top = y
+        let name_lbl = f.words(name,y,22.0,false)
+        style(name_lbl,"Inter-Medium",native.scaled_size(16.0),f.p.ink)
+        if !large { native.set(name_lbl,c"setNumberOfLines:",native.num(1)) }
+        let nh = fit_height(name_lbl,text_w,22.0)
+        place(name_lbl,20.0,y,text_w,nh)
+        y += nh+2.0
+        let addr_lbl = f.words(address,y,18.0,true)
+        style(addr_lbl,"Inter-Regular",native.scaled_size(13.5),f.p.muted)
+        if !large {
+            native.set(addr_lbl,c"setNumberOfLines:",native.num(1))
+            native.set(addr_lbl,c"setLineBreakMode:",native.num(3))
+        }
+        let ah = fit_height(addr_lbl,text_w,18.0)
+        place(addr_lbl,20.0,y,text_w,ah)
+        y += ah+2.0
+        if has_subject {
+            let line = if letters <= 1 { subject } else { "$letters letters · $subject" }
+            let subj_lbl = f.words(line,y,18.0,true)
+            style(subj_lbl,"Inter-Regular",native.scaled_size(13.5),f.p.muted)
+            if !large { native.set(subj_lbl,c"setNumberOfLines:",native.num(1)) }
+            let sh = fit_height(subj_lbl,text_w,18.0)
+            place(subj_lbl,20.0,y,text_w,sh)
+            y += sh+2.0
+        }
+        if waiting && letters == 0 {
+            let big_lbl = f.words("Too large to keep until you approve them, so it only arrives if it’s sent again.",y,36.0,false)
+            style(big_lbl,"Inter-Regular",native.scaled_size(13.5),f.p.ink)
+            let bh = fit_height(big_lbl,text_w,36.0)
+            place(big_lbl,20.0,y,text_w,bh)
+            y += bh+4.0
+        }
+        if !verified {
+            let warn = unconfirmed_note(state)
+            let warn_lbl = f.words(warn,y,40.0,false)
+            style(warn_lbl,"Inter-Regular",native.scaled_size(13.5),f.p.ink)
+            let wh = fit_height(warn_lbl,text_w,36.0)
+            place(warn_lbl,20.0,y,text_w,wh)
+            y += wh+4.0
+        }
+        if stacked {
+            y += 8.0
+            let bx = 20.0f64
+            if state != "approved" {
+                newsletter_pill(f,"Approve","approve-$id","Approve $spoken",622,payload,waiting && verified,busy,bx,y,96.0,44.0)
+                bx += 106.0
+            }
+            if state != "blocked" {
+                newsletter_pill(f,"Block","block-$id","Block $spoken",623,payload,false,busy,bx,y,80.0,44.0)
+            }
+            y += 58.0
+        } else {
+            let row_h = std.f64.max(44.0,y-row_top)
+            let by = row_top+(row_h-44.0)/2.0
+            if state != "approved" {
+                newsletter_pill(f,"Approve","approve-$id","Approve $spoken",622,payload,false,busy,f.w-116.0,by,96.0,44.0)
+            } else if state != "blocked" {
+                newsletter_pill(f,"Block","block-$id","Block $spoken",623,payload,false,busy,f.w-100.0,by,80.0,44.0)
+            }
+            y = row_top+row_h+16.0
+        }
+    }
+    if !footer.is_empty() {
+        let cap = f.words(footer,y,48.0,true)
+        style(cap,"Inter-Regular",native.scaled_size(13.0),f.p.muted)
+        let ch = fit_height(cap,f.w-40.0,36.0)
+        place(cap,20.0,y,f.w-40.0,ch)
+        y += ch+22.0
+    } else {
+        y += 14.0
+    }
+    y
+}
+
+priv fn mac_ns_heading(f: Form, title: str, y: f64) needs { native.Apple } {
+    let v = f.words(title,y,24.0,true)
+    style(v,"Inter-SemiBold",12.5,f.p.muted)
+    baseline(v,38.0,y,f.w-76.0,24.0)
+}
+
+priv fn mac_ns_note(f: Form, title: str, y: f64) -> f64 needs { native.Apple } {
+    let v = f.words(title,y,40.0,true)
+    style(v,"Inter-Regular",11.5,f.p.muted)
+    let h = fit_height(v,f.w-76.0,28.0)
+    place(v,38.0,y,f.w-76.0,h)
+    y+h+14.0
+}
+
+/// Mac Profile settings tab Newsletters sections (`NewsletterSections`).
+pub fn mac_newsletter_sections(f: Form) -> f64 needs { native.Apple } {
+    let db = f.db
+    let y = 26.0f64
+    mac_ns_heading(f,"Newsletters",y)
+    y += 12.0
+    let problem = native.text(node(db,"account.senderProblem"))
+    let card_h = if problem.is_empty() { 42.0 } else { 70.0 }
+    let bg = box(db,f.doc,"newsletters.addrCard")
+    native.fill(bg,f.p.surface,12.0)
+    place(bg,30.0,y,f.w-60.0,card_h)
+    let addr = f.words(sync.NEWSLETTER_ADDRESS,y,24.0,false)
+    style(addr,"Menlo-Regular",13.0,f.p.ink)
+    baseline(addr,42.0,y+25.0,f.w-160.0,24.0)
+    let copied = value(db,"account.copied") > 0.0
+    let copy_title = if copied { "Copied" } else { "Copy" }
+    let copy_btn = f.action(copy_title,"copy-newsletter-address",618,y+7.0)
+    let _ = native.get(copy_btn,c"sizeToFit")
+    let cw = std.f64.max(60.0,bounds(copy_btn).w+20.0)
+    place(copy_btn,f.w-cw-40.0,y+7.0,cw,27.0)
+    native.fill(copy_btn,f.p.segment,13.5)
+    outline(copy_btn,f.p.hairline,1.0)
+    if !problem.is_empty() {
+        let p_lbl = f.words(problem,y+40.0,24.0,true)
+        style(p_lbl,"Inter-Regular",12.0,f.p.muted)
+        native.identify(p_lbl,"sender-problem",problem)
+        place(p_lbl,42.0,y+40.0,f.w-84.0,24.0)
+    }
+    y += card_h+10.0
+    if waiting_sender_count(db) == 0 {
+        y = mac_ns_note(f,"Someone new waits here until you approve them. After that, their letters go straight to your Inbox.",y)
+    } else {
+        y += 14.0
+    }
+    y = mac_sender_group(f,"Waiting for you","waiting",waiting_footer_text(db),y)
+    y = mac_sender_group(f,"Approved","approved","Unless it says otherwise, mail that claims one of these addresses without proof waits for you separately.",y)
+    y = mac_sender_group(f,"Blocked","blocked","",y)
+    y+8.0
+}
+
+priv fn mac_sender_group(f: Form, heading: str, state: str, footer: str, start: f64) -> f64 needs { native.Apple } {
+    let db = f.db
+    let senders = node(db,"account.senders")
+    let total = native.get(senders,c"count").bits()
+    let indices: Vec<u64> = []
+    for i in 0u64..total {
+        let item = native.send(senders,c"objectAtIndex:",native.num(i))
+        if native.text(node(item,"state")) == state { indices.push(i) }
+    }
+    if indices.is_empty() { return start }
+    let y = start
+    mac_ns_heading(f,heading,y)
+    y += 12.0
+    let card_top = y
+    let bg = box(db,f.doc,"newsletters.card-$state")
+    native.fill(bg,f.p.surface,12.0)
+    let busy = value(db,"account.senderBusy") > 0.0
+    let waiting = state == "waiting"
+    let btn_area = if waiting { 166.0 } else { 90.0 }
+    let text_w = f.w-60.0-24.0-btn_area
+    for row_i in 0u64..indices.len() {
+        let item = native.send(senders,c"objectAtIndex:",native.num(indices[row_i]))
+        let name = native.text(node(item,"name"))
+        let address = native.text(node(item,"address"))
+        let verified = value(item,"verified") > 0.0
+        let letters = value(item,"letters").to_u64()
+        let has_subject = value(item,"hasSubject") > 0.0
+        let subject = native.text(node(item,"subject"))
+        let id = native.text(node(item,"id"))
+        let spoken = sender_spoken(name,address,verified)
+        let payload = encode_decide_input(address,verified)
+        if row_i > 0 {
+            let line = box(db,f.doc,"newsletters.div")
+            native.fill(line,f.p.hairline,0.0)
+            place(line,40.0,y,f.w-80.0,1.0)
+        }
+        let row_top = y
+        y += 12.0
+        let name_lbl = f.words(name,y,20.0,false)
+        style(name_lbl,"Inter-Medium",14.0,f.p.ink)
+        native.set(name_lbl,c"setMaximumNumberOfLines:",native.num(1))
+        place(name_lbl,42.0,y,text_w,19.0)
+        y += 20.0
+        let addr_lbl = f.words(address,y,17.0,true)
+        style(addr_lbl,"Inter-Regular",12.0,f.p.muted)
+        native.set(addr_lbl,c"setMaximumNumberOfLines:",native.num(1))
+        place(addr_lbl,42.0,y,text_w,17.0)
+        y += 18.0
+        if has_subject {
+            let line = if letters <= 1 { subject } else { "$letters letters · $subject" }
+            let subj_lbl = f.words(line,y,17.0,true)
+            style(subj_lbl,"Inter-Regular",12.0,f.p.muted)
+            native.set(subj_lbl,c"setMaximumNumberOfLines:",native.num(1))
+            place(subj_lbl,42.0,y,text_w,17.0)
+            y += 18.0
+        }
+        if waiting && letters == 0 {
+            let big_lbl = f.words("Too large to keep until you approve them, so it only arrives if it’s sent again.",y,34.0,false)
+            style(big_lbl,"Inter-Regular",12.0,f.p.ink)
+            let bh = fit_height(big_lbl,text_w,32.0)
+            place(big_lbl,42.0,y,text_w,bh)
+            y += bh+4.0
+        }
+        if !verified {
+            let warn = unconfirmed_note(state)
+            let warn_lbl = f.words(warn,y,34.0,false)
+            style(warn_lbl,"Inter-Regular",12.0,f.p.ink)
+            let wh = fit_height(warn_lbl,text_w,32.0)
+            place(warn_lbl,42.0,y,text_w,wh)
+            y += wh+4.0
+        }
+        y += 10.0
+        let row_h = std.f64.max(54.0,y-row_top)
+        let by = row_top+(row_h-30.0)/2.0
+        if waiting {
+            newsletter_pill(f,"Approve","approve-$id","Approve $spoken",622,payload,verified,busy,f.w-42.0-62.0-8.0-86.0,by,86.0,30.0)
+            newsletter_pill(f,"Block","block-$id","Block $spoken",623,payload,false,busy,f.w-42.0-62.0,by,62.0,30.0)
+        } else if state == "approved" {
+            newsletter_pill(f,"Block","block-$id","Block $spoken",623,payload,false,busy,f.w-42.0-62.0,by,62.0,30.0)
+        } else {
+            newsletter_pill(f,"Approve","approve-$id","Approve $spoken",622,payload,false,busy,f.w-42.0-86.0,by,86.0,30.0)
+        }
+        y = row_top+row_h
+    }
+    place(bg,30.0,card_top,f.w-60.0,y-card_top)
+    y += 10.0
+    if !footer.is_empty() {
+        y = mac_ns_note(f,footer,y)
+    } else {
+        y += 12.0
+    }
+    y
+}
+
+test "newsletter sender ids, labels and payloads match Swift" {
+    assert sender_id("ana@shore.example",true) == "ana@shore.example"
+    assert sender_id("editor@paper.example",false) == "unconfirmed editor@paper.example"
+    assert sender_spoken("Letters","ana@shore.example",true) == "Letters, ana@shore.example"
+    assert sender_spoken("Paper","editor@paper.example",false) == "Paper, editor@paper.example, unconfirmed"
+    assert waiting_banner_title(1) == "1 new sender to approve"
+    assert waiting_banner_title(3) == "3 new senders to approve"
+    assert parse_decide_input(encode_decide_input("ana@shore.example",true)) == (true,"ana@shore.example")
+    assert parse_decide_input(encode_decide_input("editor@paper.example",false)) == (false,"editor@paper.example")
+    assert unconfirmed_note("waiting").contains("anyone who uses the address")
+    assert unconfirmed_note("approved").contains("anyone who uses the address")
+    assert unconfirmed_note("blocked") == "Only mail that doesn’t prove it’s from that address"
+}

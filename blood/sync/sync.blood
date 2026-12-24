@@ -289,6 +289,135 @@ pub fn unfollow_feed(mut sign_in: SignIn, id: str) needs { Transport } fails { E
     let _ = api.send(Method.Delete, "/v1/feeds/$id", Body.None)?
 }
 
+/// What the owner has said about someone who sends newsletters.
+@derive(Copy, Eq, Show)
+pub enum SenderState {
+    Waiting
+    Approved
+    Blocked
+}
+
+pub fn SenderState.as_str(s: SenderState) -> str {
+    match s {
+        .Waiting => "waiting"
+        .Approved => "approved"
+        .Blocked => "blocked"
+    }
+}
+
+pub fn parse_sender_state(raw: str) -> Option<SenderState> {
+    if raw == "waiting" { return .Some(SenderState.Waiting) }
+    if raw == "approved" { return .Some(SenderState.Approved) }
+    if raw == "blocked" { return .Some(SenderState.Blocked) }
+    .None
+}
+
+/// Someone who sent a newsletter. `verified` is whether their mail proved it came from the address's
+/// domain; mail that only claims an address is decided on separately.
+@derive(Eq, Show)
+pub struct NewsletterSender {
+    pub address: str
+    pub verified: bool
+    pub name: str
+    pub state: SenderState
+    /// How many letters are kept for the decision, none if they were too large, and the latest one's subject.
+    pub letters: u32
+    pub subject: Option<str>
+}
+
+/// Everyone who sent a newsletter: those waiting first, latest first, then those decided on by name.
+@derive(Eq, Show)
+pub struct NewsletterSenders {
+    pub senders: Vec<NewsletterSender>
+    /// No more letters fit until some of those waiting are decided on.
+    pub full: bool
+}
+
+priv fn parse_newsletter_sender(c: std.json.Cursor) -> NewsletterSender fails { std.json.Bad } {
+    let cur = c
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "NewsletterSender") }
+    let address: Option<str> = .None
+    let verified: Option<bool> = .None
+    let name: Option<str> = .None
+    let state: Option<SenderState> = .None
+    let letters: Option<u32> = .None
+    let subject: Option<str> = .None
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("address") { address = .Some(f.value.as_str()?) }
+        else if f.key_eq("verified") { verified = .Some(f.value.as_bool()?) }
+        else if f.key_eq("name") { name = .Some(f.value.as_str()?) }
+        else if f.key_eq("state") {
+            let st_str = f.value.as_str()?
+            let .Some(st) = parse_sender_state(st_str) else { fail json_bad(0, "SenderState") }
+            state = .Some(st)
+        }
+        else if f.key_eq("letters") { letters = .Some(f.value.as_u64()?.to_u32()) }
+        else if f.key_eq("subject") { subject = read_opt_str(f.value)? }
+        else { f.value.skip_value()? }
+    }
+    let .Some(address_s) = address else { fail json_bad(0, "address") }
+    let .Some(verified_b) = verified else { fail json_bad(0, "verified") }
+    let .Some(name_s) = name else { fail json_bad(0, "name") }
+    let .Some(state_v) = state else { fail json_bad(0, "state") }
+    let .Some(letters_n) = letters else { fail json_bad(0, "letters") }
+    NewsletterSender { address: address_s, verified: verified_b, name: name_s, state: state_v, letters: letters_n, subject }
+}
+
+priv fn parse_newsletter_senders(bytes: [u8]) -> NewsletterSenders fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "NewsletterSenders") }
+    let senders: Option<Vec<NewsletterSender>> = .None
+    let full: Option<bool> = .None
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("senders") {
+            let acur = f.value
+            if !(acur.kind()? is .Array) { fail json_bad(acur.offset(), "senders") }
+            let list: Vec<NewsletterSender> = []
+            while acur.next_elem()? is .Some(elem) {
+                list.push(parse_newsletter_sender(elem)?)
+            }
+            senders = .Some(list)
+        } else if f.key_eq("full") {
+            full = .Some(f.value.as_bool()?)
+        } else {
+            f.value.skip_value()?
+        }
+    }
+    let .Some(senders_v) = senders else { fail json_bad(0, "senders") }
+    let .Some(full_v) = full else { fail json_bad(0, "full") }
+    NewsletterSenders { senders: senders_v, full: full_v }
+}
+
+/// Lists who sends newsletters.
+pub fn newsletter_senders(mut sign_in: SignIn) -> NewsletterSenders needs { Transport } fails { Error } {
+    let access = sign_in.token()?
+    let api = Api.new(sign_in.server, access)
+    let bytes = api.send(Method.Get, "/v1/newsletters", Body.None)?
+    try {
+        parse_newsletter_senders(bytes.view_of())?
+    } catch {
+        std.json.Bad { at, expected, found } => fail bad_answer(std.json.Bad { at, expected, found })
+    }
+}
+
+/// Approves a sender, which sends its waiting letters to the Inbox, or blocks it, which deletes them.
+pub fn decide_sender(mut sign_in: SignIn, address: str, verified: bool, state: SenderState) -> NewsletterSenders needs { Transport } fails { Error } {
+    let access = sign_in.token()?
+    let api = Api.new(sign_in.server, access)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("address", address)
+    w.field_bool("verified", verified)
+    w.field_str("state", state.as_str())
+    w.end_object()
+    let bytes = api.send(Method.Post, "/v1/newsletters", Body.Json { text: w.finish() })?
+    try {
+        parse_newsletter_senders(bytes.view_of())?
+    } catch {
+        std.json.Bad { at, expected, found } => fail bad_answer(std.json.Bad { at, expected, found })
+    }
+}
+
 /// A name for this install, as the server records which device saved a document: the kind of
 /// device and a few random letters.
 pub fn new_device(kind: str) -> str needs { host.Random } fails { Error } {

@@ -26,6 +26,26 @@ priv fn problem(e: sync.ClientError) -> str {
     }
 }
 
+priv fn pack_senders(job: native.Obj, list: sync.NewsletterSenders) needs { native.Apple } {
+    let items = native.make(c"NSMutableArray")
+    for s in list.senders {
+        let row = native.make(c"NSMutableDictionary")
+        native.put(row,"address",native.string(s.address))
+        save(row,"verified",if s.verified { 1.0 } else { 0.0 })
+        native.put(row,"name",native.string(s.name))
+        native.put(row,"state",native.string(s.state.as_str()))
+        save(row,"letters",s.letters.to_f64())
+        match s.subject {
+            .Some(subj) => { native.put(row,"subject",native.string(subj)); save(row,"hasSubject",1.0) }
+            .None => { native.put(row,"subject",native.string("")); save(row,"hasSubject",0.0) }
+        }
+        native.put(row,"id",native.string(sender_id(s.address,s.verified)))
+        native.set(items,c"addObject:",row)
+    }
+    native.put(job,"account.senders",items)
+    save(job,"account.sendersFull",if list.full { 1.0 } else { 0.0 })
+}
+
 priv fn perform(job: native.Obj) needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, host.Random, host.Hash, host.Secrets, sync.Transport, books.import.ArticleParser, books.import.PdfParser, books.import.ImageFetcher, Events } fails { sync.ClientError } {
     let op = native.text(node(job,"account.op"))
     let dir = directory(job)
@@ -65,12 +85,23 @@ priv fn perform(job: native.Obj) needs { native.Apple, std.sys.Fs, std.sys.Clock
         native.put(job,"account.feeds",feeds)
         return
     }
+    if op == "senders" {
+        pack_senders(job,client.newsletter_senders()?)
+        return
+    }
+    if op == "approve" || op == "block" {
+        let (verified,address) = parse_decide_input(input)
+        let target = sync.NewsletterSender { address,verified,name: "",state: sync.SenderState.Waiting,letters: 0u32,subject: .None }
+        pack_senders(job,client.decide_sender(target,op == "approve")?)
+        return
+    }
     let settled = node(job,"account.settled")
     for i in 0u64..native.get(settled,c"count").bits() {
         let row = native.send(settled,c"objectAtIndex:",native.num(i))
         client.settled.push(sync.Settled { path: native.text(node(row,"path")),book: books.book.BookId.new(native.text(node(row,"id"))) })
     }
     let pending = client.fetch()?
+    if (try client.newsletter_senders()) is .Ok(list) { pack_senders(job,list) }
     // A shared Blood box crosses the dispatch queue once. Never box credentials in NSNumber.
     let handle = std.hot.box_new_shared(Delivery { client, pending })
     native.put(job,"account.delivery",native.send(native.Apple.cls(c"NSNumber"),c"numberWithUnsignedLongLong:",native.num(handle)))
@@ -165,26 +196,44 @@ pub fn landed(move job: native.Obj) {
             }
         }
         let error = node(job,"account.error")
+        let deciding = op == "approve" || op == "block"
+        if deciding { save(db,"account.senderBusy",0.0) }
         if expired || op == "sync" || op == "in" || op == "out" {
             save(db,"account.stopped",if expired || (error != native.nil() && (op == "sync" || signed_in(db))) { 1.0 } else { 0.0 })
         }
         if !signed_in(db) {
             if !isolated() { let _ = native.get(node(db,"sources.repairTask"),c"cancel") }
-            for key in ["account.connected","account.token","account.copied","account.agents","account.due"] { save(db,key,0.0) }
+            for key in ["account.connected","account.token","account.copied","account.agents","account.due","account.sendersFull","account.senderBusy"] { save(db,key,0.0) }
             text(node(db,"settings.readwise-token-field"),native.string(""))
             native.put(db,"account.feeds",native.make(c"NSArray"))
+            native.put(db,"account.senders",native.make(c"NSArray"))
             native.put(db,"account.settled",native.make(c"NSArray"))
         }
         for key in ["account.feeds","account.connected"] {
             if node(job,key) != native.nil() { native.put(db,key,node(job,key)) }
         }
-        // A scheduled sync must not clear feedback from an explicit operation.
-        // Swift shows sync failure as a stopped notice and keeps feed errors local.
-        let feed = op == "feeds" || op == "follow" || op == "unfollow"
-        if op != "sync" {
-            native.put(db,if feed && !expired { "account.feedProblem" } else { "account.problem" },native.string(native.text(error)))
+        if signed_in(db) && node(job,"account.senders") != native.nil() {
+            if deciding || value(job,"account.senderDecisions") == value(db,"account.senderDecisions") {
+                native.put(db,"account.senders",node(job,"account.senders"))
+                save(db,"account.sendersFull",value(job,"account.sendersFull"))
+            }
         }
-        if !signed_in(db) { native.put(db,"account.feedProblem",native.string("")) }
+        if deciding {
+            save(db,"account.senderDecisions",value(db,"account.senderDecisions")+1.0)
+            if op == "approve" && error == native.nil() && !expired && signed_in(db) { save(db,"account.again",1.0) }
+        }
+        // A scheduled sync must not clear feedback from an explicit operation.
+        // Swift shows sync failure as a stopped notice and keeps feed and sender errors local.
+        let feed = op == "feeds" || op == "follow" || op == "unfollow"
+        let sender_op = op == "senders" || deciding
+        if op != "sync" {
+            let err_key = if expired { "account.problem" } else if feed { "account.feedProblem" } else if sender_op { "account.senderProblem" } else { "account.problem" }
+            native.put(db,err_key,native.string(native.text(error)))
+        }
+        if !signed_in(db) {
+            native.put(db,"account.feedProblem",native.string(""))
+            native.put(db,"account.senderProblem",native.string(""))
+        }
         let queue = node(db,"account.queue")
         if !signed_in(db) {
             let _ = native.get(queue,c"removeAllObjects")
@@ -198,13 +247,20 @@ pub fn landed(move job: native.Obj) {
         else if value(db,"account.again") > 0.0 { save(db,"account.again",0.0); account_job(root,"sync","") }
         finish_pull(root)
         refresh(root,false)
-        if route(root) == "account" || route(root) == "profile" || route(root) == "feeds" { redraw(root) }
+        let current = route(root)
+        if current == "account" || current == "profile" || current == "feeds" || current == "newsletters" { redraw(root) }
     }
 }
 
 pub fn account_job(root: native.Obj, op: str, input: str) needs { native.Apple, Events, Library } {
     let db = store(root)
     if directory(db).is_empty() || (!signed_in(db) && op != "in") { return }
+    let deciding = op == "approve" || op == "block"
+    if deciding {
+        save(db,"account.senderBusy",1.0)
+        save(db,"account.senderDecisions",value(db,"account.senderDecisions")+1.0)
+        native.put(db,"account.senderProblem",native.string(""))
+    }
     if value(db,"account.busy") > 0.0 {
         let queue = node(db,"account.queue")
         if op == "sync" { save(db,"account.again",1.0) }
@@ -225,6 +281,7 @@ pub fn account_job(root: native.Obj, op: str, input: str) needs { native.Apple, 
     for key in ["directory","account.keys","account.settled"] {
         if node(db,key) != native.nil() { native.put(job,key,node(db,key)) }
     }
+    save(job,"account.senderDecisions",value(db,"account.senderDecisions"))
     native.put(job,"account.op",native.string(op))
     native.put(job,"account.input",native.string(input))
     native.Apple.post(native.Apple.background(0,0),native.Apple.retain(job),Events.account_worker())

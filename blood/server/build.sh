@@ -26,7 +26,7 @@ Package {
     version: "0.1.0"
     deps: [Dep { name: "feeds" }]
     ffi: Ffi {
-        symbols: ["ink_step", "ink_mail", "ink_feed", "ink_decode_charset"]
+        symbols: ["ink_step", "ink_mail", "ink_feed", "ink_verify", "ink_decode_charset"]
         common: Link { ld_flags: ["--allow-undefined"] }
     }
 }
