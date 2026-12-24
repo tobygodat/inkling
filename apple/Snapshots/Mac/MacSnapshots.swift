@@ -932,21 +932,30 @@ final class MacSnapshots {
             let navigator = Navigator()
             navigator.section = .inbox
             navigator.selection = item.id
-            try await shoot(root(navigator), "\(name)-reader-listening", appearance) { window in
+            // A cue can be visible over blank paper if AppKit cropped the text view after a jump.
+            let drawn: (CGImage) -> Bool = {
+                Self.colouredShare(in: $0, region: CGRect(x: 0.48, y: 0.1, width: 0.48, height: 0.75)) > 0.01
+            }
+            let captured = try await shoot(root(navigator), "\(name)-reader-listening", appearance, before: { window in
                 guard case .reading(let active) = shelf.asker.place else { Issue.record("The article did not open"); return }
+                try await wait { active.ready }
                 active.narration.silent = true
                 active.selection = try #require(active.highlightRanges.first)
                 active.listen()
+                // AppKit expands the toolbar after the cue is already visible.
                 try await Task.sleep(for: .milliseconds(400))
                 let view = try #require(Self.scrollViews(in: window.contentView).compactMap { $0.documentView as? NSTextView }.first)
                 let storage = try #require(view.textStorage)
                 let word = try #require(active.narration.cue)
                 let line = try #require(view.subviews.compactMap { $0 as? SpokenCue }.first)
                 #expect(line.frame.width > 10 && view.visibleRect.intersects(line.frame))
+                #expect(view.bounds.contains(line.frame), "the spoken words must fit inside the document")
+                #expect(!active.isFinished, "following the middle of an article must not save it as finished")
                 #expect(storage.attribute(.backgroundColor, at: word.location, effectiveRange: nil) as? NSColor == palette(appearance).highlight)
                 #expect(storage.attribute(.underlineStyle, at: word.location, effectiveRange: nil) == nil)
                 #expect(view.selectedRange().length == 0)
-            }
+            }, until: drawn)
+            #expect(drawn(captured), "the highlighted passage is drawn beneath the cue")
         }
 
         let sample = NSMutableAttributedString(string: "Café 🌊 tide")
@@ -974,28 +983,23 @@ final class MacSnapshots {
     @Test func offlineListening() async throws {
         // Decode a real WAV, but never ask the audio device to play it. Returning even after
         // cancellation reproduces a native render that was already running when the reader moved.
-        final class Voices: NarrationSource {
+        @MainActor final class Voices: NarrationSource {
             var voicesInstalled = false
             var spoken: [String] = []
             var hold = false
             var broken = false
-            func install() async throws {
+            @MainActor func install() async throws {
                 try Task.checkCancellation()
                 voicesInstalled = true
             }
-            func remove() async throws { voicesInstalled = false }
-            func synthesize(_ text: String, voice: NarrationVoice) async throws -> Data {
+            @MainActor func remove() async throws { voicesInstalled = false }
+            @MainActor func synthesize(_ text: String, voice: NarrationVoice) async throws -> Data {
                 spoken.append(text)
                 while hold { await Task.yield() }
                 if broken { throw CocoaError(.fileReadCorruptFile) }
                 // One second of mono 24 kHz, signed 16-bit PCM.
                 return Data(base64Encoded: "UklGRqS7AABXQVZFZm10IBAAAAABAAEAwF0AAIC7AAACABAAZGF0YYC7AAA=")! + Data(count: 48_000)
             }
-        }
-        func wait(until condition: () -> Bool) async throws {
-            let deadline = ContinuousClock.now + .seconds(3)
-            while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
-            try #require(condition())
         }
         let suite = "inkling-listen-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -1075,6 +1079,12 @@ final class MacSnapshots {
         voice.removeVoices()
         try await wait { !source.voicesInstalled }
         #expect(!other.installed && other.voice == .system)
+    }
+
+    private func wait(until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(condition())
     }
 
     private static func allFiles(under folder: URL) -> [URL] {

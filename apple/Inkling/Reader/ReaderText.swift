@@ -1324,6 +1324,12 @@ final class ColumnTextView: NSTextView {
         let side = max(56, ((size.width - column) / 2).rounded())
         let inset = NSSize(width: side, height: 40)
         if textContainerInset != inset { textContainerInset = inset }
+        // A delayed size estimate for the first viewport can arrive after a jump.
+        // Never crop lines TextKit has already laid out at this width.
+        var size = size
+        if size.width == frame.width, size.height < frame.height, let layout = textLayoutManager {
+            size.height = max(size.height, layout.usageBoundsForTextContainer.height + inset.height * 2)
+        }
         super.setFrameSize(size)
         if pending != nil, size.width > 0 {
             DispatchQueue.main.async { [weak self] in self?.onLaidOut?() }
