@@ -5,6 +5,30 @@ pub fn frame_of(v:native.Obj) -> native.Rect needs { native.Apple } {
     native.Apple.bounds(v,native.Apple.sel(c"frame"))
 }
 
+/// The page fading into the paper just above it, as in FooterFade.
+pub fn haze_mount(db:native.Obj,parent:native.Obj,key:str) needs { native.Apple } {
+    let haze = box(db,parent,key)
+    native.set(haze,c"setUserInteractionEnabled:",native.nil())
+    let gradient = native.make(c"CAGradientLayer")
+    native.set(native.get(haze,c"layer"),c"addSublayer:",gradient)
+    native.put(db,"$key.gradient",gradient)
+}
+
+pub fn haze_place(db:native.Obj,key:str,p:native.Palette,w:f64,y:f64) needs { native.Apple } {
+    place(node(db,key),0.0,y,w,36.0)
+    let txn = native.Apple.cls(c"CATransaction")
+    let _ = native.get(txn,c"begin")
+    native.set(txn,c"setDisableActions:",native.num(1))
+    let gradient = node(db,"$key.gradient")
+    let _ = native.Apple.rect(gradient,native.Apple.sel(c"setFrame:"),native.frame(0.0,0.0,w,36.0))
+    let colors = native.make(c"NSMutableArray")
+    for a in [0.0f64,0.2,0.8,1.0] {
+        native.set(colors,c"addObject:",native.get(native.Apple.scalar(native.color(p.ground),native.Apple.sel(c"colorWithAlphaComponent:"),a),c"CGColor"))
+    }
+    native.set(gradient,c"setColors:",colors)
+    let _ = native.get(txn,c"commit")
+}
+
 pub fn impact(amount:f64) needs { native.Apple } {
     if !native.phone() || !enabled("inkling.tabHaptics") { return }
     let gen = native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIImpactFeedbackGenerator"),c"alloc"),c"initWithStyle:",native.nil()))
@@ -56,24 +80,34 @@ pub fn dock_arrival(db:native.Obj,old:native.Rect,slot:f64,asking:bool) needs { 
     let ask = asking != (value(db,"motion.ask")==1.0)
     let released = value(db,"motion.release") != 0.0
     let mounted = node(db,"motion.slot") != native.nil()
+    let line = node(db,"line")
+    let wash = node(db,"settings.tabWash")
+    let was_hidden = value(db,"motion.lineHidden")!=0.0
+    let is_hidden = native.get(line,c"isHidden").bits()!=0
+    save(db,"motion.lineHidden",if is_hidden { 1.0 } else { 0.0 })
     save(db,"motion.slot",slot)
     save(db,"motion.ask",if asking { 1.0 } else { 0.0 })
     save(db,"motion.release",0.0)
+    ask_line(db,line)
     if !mounted || (!changed && !ask && !released && value(db,"motion.pins")==value(db,"slotCount")) {
         save(db,"motion.pins",value(db,"slotCount"))
         return
     }
     save(db,"motion.pins",value(db,"slotCount"))
     let still = value(db,"reduced") != 0.0
-    let line = node(db,"line")
-    let wash = node(db,"settings.tabWash")
-    if still {
+    if is_hidden { return }
+    if value(db,"motion.landed")!=0.0 {
+        save(db,"motion.landed",0.0)
+        native.settle(native.get(line,c"layer"),"opacity",-1.0,0.30)
+        return
+    }
+    if still || was_hidden {
         // The line crosses siblings, so fade their common coordinate space.
-        native.fade(native.get(line,c"superview"),0.15)
+        // Also fade rather than flying from a stale position after Add hid the line.
+        native.fade(if was_hidden { line } else { native.get(line,c"superview") },0.15)
         return
     }
     native.edges(line,wash,old,ask,if released { value(db,"motion.velocity") } else { 0.0 })
-    if ask { native.settle(native.get(line,c"layer"),"position.y",old.y-frame_of(line).y,0.30) }
     // TabArrival belongs to the list. A restored draft or article stays put.
     if !changed || value(db,"page")>0.0 { return }
     let body = node(db,if slot>=4.0 { "shortcut" } else { "list" })
@@ -94,8 +128,13 @@ pub fn dock_lift(db:native.Obj,bar:native.Obj,center:f64,nearest:u64,held:bool) 
     let showing = value(db,"motion.title")==1.0
     if showing != held {
         save(db,"motion.title",if held { 1.0 } else { 0.0 })
-        alpha(title,if held { 1.0 } else { 0.0 })
-        native.settle(native.get(title,c"layer"),"opacity",if held { -1.0 } else { 1.0 },0.12)
+        // The paper comes before the name and goes after it, so the name
+        // never crosses the words of the page.
+        let sheet = node(db,"${prefix}dock.paper")
+        for v in [title,sheet] {
+            alpha(v,if held { 1.0 } else { 0.0 })
+            native.glide(native.get(v,c"layer"),"opacity",if held { -1.0 } else { 1.0 },0.10,0.0,if (v==title)==held { 0.05 } else { 0.0 })
+        }
     }
     if held {
         let (x,cell) = dock_cell(w,count,nearest)

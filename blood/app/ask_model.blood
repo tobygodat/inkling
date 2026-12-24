@@ -107,14 +107,21 @@ pub fn ask_job(root: native.Obj, question: str, kind: u64) needs { Library,nativ
         save(db,"review.words",0.0)
         native.set(node(db,"writer.editor"),c"setEditable:",native.nil())
     }
-    let _ = native.get(node(db,"ask.field"),c"resignFirstResponder")
     native.put(db,"ask.token",token)
     native.put(db,"ask.prompt",native.string(question))
+    native.put(db,"ask.about",native.string(label))
     native.put(db,"ask.stream",native.make(c"NSMutableString"))
     forget(db,"ask.problem")
     forget(db,"ask.missing")
     if node(db,"ask.attached") != native.nil() { native.put(job,"ask.attached",node(db,"ask.attached")) }
+    // The question has gone up into the conversation. It comes back if there is no answer.
+    if native.phone() && edit == 0 && value(job,"ask.shortcut") == 0.0 { text(node(db,"ask.field"),native.string("")) }
+    let _ = native.get(node(db,"ask.field"),c"resignFirstResponder")
     native.Apple.post(native.Apple.background(0,0),native.get(job,c"copy"),Events.ask_worker())
+}
+
+pub fn ask_restore(db: native.Obj, question: str) needs { native.Apple } {
+    if native.phone() && ask_input(db).is_empty() { text(node(db,"ask.field"),native.string(question)) }
 }
 
 pub fn ask_stop(db: native.Obj) needs { native.Apple } {
@@ -145,6 +152,10 @@ pub layer Stream(job: native.Obj, output: native.Obj): core.ai.Events needs { na
     }
 }
 
+/// Films and journeys pace the canned answer, everything else gets it at once.
+/// An edit streams the whole draft, so its words come ten times as fast.
+priv fn fake_delay() -> u64 needs { std.sys.Env } { std.num.parse_u64(std.sys.Env.var("INKLING_FAKE_DELAY_MS") ?? "") ?? 0 }
+
 pub fn ask_work(job: native.Obj, output: native.Obj) needs { native.Apple,Events,core.ai.Events,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Env,host.Secrets,host.Http } fails { core.ask.BadRequest,core.ask.AnswerError,core.ai.Provider } {
     let dir = directory(job)
     let settings = core.store.Settings.load(dir)
@@ -153,7 +164,7 @@ pub fn ask_work(job: native.Obj, output: native.Obj) needs { native.Apple,Events
     let body = native.text(node(job,"ask.body"))
     if value(job,"ask.kind") != 0.0 {
         let request = job_request(job)?
-        let backend = if fake { core.ai.Backend.Fake { text: request.fake_answer(),delay_ms: 0 } } else { core.store.backend_for_request(settings,request)? }
+        let backend = if fake { core.ai.Backend.Fake { text: request.fake_answer(),delay_ms: fake_delay()/10 } } else { core.store.backend_for_request(settings,request)? }
         // Swift records the edit when the session opens. Stream failures or
         // later cancellation must not erase this history or create another turn.
         save(output,"ask.started",1.0)
@@ -187,7 +198,7 @@ pub fn ask_work(job: native.Obj, output: native.Obj) needs { native.Apple,Events
     let sources: Vec<core.question.Source> = []
     for c in citations { sources.push(core.question.Source { title: c.title.clone(),chapter: c.place.clone(),text: c.words.clone() }) }
     let q = core.question.Question.new(prompt,about,sources)?
-    let backend = if fake { core.ai.Backend.Fake { text: q.fake_answer(),delay_ms: 0 } } else { core.store.backend_for(settings,{ => q.fake_answer() })? }
+    let backend = if fake { core.ai.Backend.Fake { text: q.fake_answer(),delay_ms: fake_delay() } } else { core.store.backend_for(settings,{ => q.fake_answer() })? }
     core.ai.start(q.prompt(),backend)
     let used: Vec<core.conversation.Citation> = []
     for i in core.question.cited(native.text(node(output,"ask.answer")),citations.len()) { used.push(citations[i].clone()) }
@@ -259,6 +270,7 @@ pub fn ask_reply(move job: native.Obj) {
             }
         }
         if node(job,"ask.problem") != native.nil() {
+            if !edit && value(job,"ask.shortcut") == 0.0 { ask_restore(db,native.text(node(job,"ask.question"))) }
             if value(job,"ask.missing") == 1.0 {
                 save(db,"ask.missing",1.0)
                 save(db,"asking",1.0)

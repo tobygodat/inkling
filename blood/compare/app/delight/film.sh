@@ -21,6 +21,7 @@ export INKLING_SILENT_SPEECH=1
 export INKLING_BUNDLE_ID=com.tobygodat.inkling.bloodjudge
 export INKLING_DISPLAY_NAME="Inkling Judge"
 
+INKLING_DELIGHT_UDID=${INKLING_DELIGHT_UDID:-${INKLING_DELIGHT_SIM:-}}
 target=blood
 rebuild=0
 clips=()

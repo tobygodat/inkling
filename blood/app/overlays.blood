@@ -1,6 +1,6 @@
 namespace app
 
-pub fn overlay(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs { Library,native.Apple } {
+pub fn overlay(root: native.Obj, mount: bool, l: Layout, p: native.Palette, paper: native.Palette) needs { Library,native.Apple } {
     let db = store(root)
     if mount {
         let _ = button(root, root, "dismiss", "", 43)
@@ -8,13 +8,15 @@ pub fn overlay(root: native.Obj, mount: bool, l: Layout, p: native.Palette) need
         native.identify(ask, "ask-panel", "Ask")
         if native.phone() {
             native.set(node(db,"line"),c"setUserInteractionEnabled:",native.nil())
-            native.set(root,c"bringSubviewToFront:",node(db,"line"))
+            // The tabs fade over Ask's paper, and the line is its top edge.
+            for key in ["tab-bar","line"] { native.set(root,c"bringSubviewToFront:",node(db,key)) }
         }
     }
     let options = value(db, "showOptions") == 1.0
     let asking = value(db, "asking") == 1.0
     let adding = value(db,"adding") == 1.0
     composer(root,mount,l,p,adding)
+    if native.phone() && mount { sheet_mount(root) }
     let dismiss = node(db, "dismiss")
     if !native.phone() {
         // Ask floats over a page that still scrolls and takes clicks.
@@ -28,15 +30,24 @@ pub fn overlay(root: native.Obj, mount: bool, l: Layout, p: native.Palette) need
         if mount { for key in ["panel","toggleSidebar","ask.parking","add.parking"] { native.add(root,node(db,key)) } }
         return
     }
-    hidden(dismiss, !options && !asking && !adding)
+    hidden(dismiss, !options && !asking)
     place(dismiss, 0.0, 0.0, l.width, l.height)
-    native.fill(dismiss, p.ink, 0.0)
-    alpha(dismiss, if asking { 0.02 } else { 0.12 })
+    if asking {
+        // Ask never dims the page.
+        native.set(dismiss,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+        alpha(dismiss,1.0)
+    } else {
+        native.fill(dismiss, p.ink, 0.0)
+        alpha(dismiss, 0.12)
+    }
     narrowing(root,mount,l,p)
-    ask_screen(root,mount,l,p)
-
+    // Under its own sheet Ask keeps to the foot of the page.
+    let under = l.clone()
+    if value(db,"ask.add")>0.0 { under.foot = value(db,"foot") }
+    ask_screen(root,mount,under,paper)
+    ask_sheet(root,l,paper)
+    sheet_shade(root,l)
 }
-
 
 priv fn composer(root: native.Obj, mount: bool, l: Layout, p: native.Palette, adding: bool) needs { native.Apple } {
     let db = store(root)
@@ -76,7 +87,8 @@ priv fn composer(root: native.Obj, mount: bool, l: Layout, p: native.Palette, ad
     }
     let panel = node(db,"addPanel")
     let w = std.f64.min(460.0,l.width)
-    if native.phone() { hidden(panel,!adding) }
+    // On iPhone its paper goes on behind the keyboard.
+    if native.phone() { sheet_place(db,"addPanel",l,native.frame((l.width-w)/2.0,l.foot-150.0,w,610.0)) }
     else {
         // Closing, it fades inside a view that lets clicks through.
         if mount {
@@ -92,8 +104,8 @@ priv fn composer(root: native.Obj, mount: bool, l: Layout, p: native.Palette, ad
             native.add(parent,panel)
         }
         native.set(panel,c"setAccessibilityHidden:",native.num(if adding { 0 } else { 1 }))
+        place(panel,(l.width-w)/2.0,(l.height-210.0)/2.0,w,210.0)
     }
-    place(panel,(l.width-w)/2.0,if native.phone() { l.foot-150.0 } else { (l.height-210.0)/2.0 },w,210.0)
     native.fill(panel,p.ground,20.0)
     place(node(db,"cancel"),8.0,10.0,76.0,44.0)
     place(node(db,"addTitle"),(w-90.0)/2.0,10.0,90.0,44.0)
@@ -140,11 +152,14 @@ pub fn overlay_action(root: native.Obj, tag: u64) needs { Library, native.Apple,
             let raw = if native.phone() { native.get(native.get(paste,c"URL"),c"absoluteString") } else { native.send(paste,c"stringForType:",native.string("public.url")) }
             if sources.SharedArticle.parse(native.text(raw)) is .Some(url) { text(link,native.string(url.url)) }
         }
-        refresh(root,false)
+        // As in dock_ask, the keyboard's notice then finds the sheet open and
+        // both rise at once.
         if native.phone() { let _ = native.get(link,c"becomeFirstResponder") }
-        else { native.set(native.get(root,c"window"),c"makeFirstResponder:",link) }
+        refresh(root,false)
+        if !native.phone() { native.set(native.get(root,c"window"),c"makeFirstResponder:",link) }
     }
-    if tag == 43 { save(db,"showOptions",0.0); ask_close(db); save(db,"adding",0.0); let _ = native.get(node(db,"link"),c"resignFirstResponder") }
+    if tag == 43 && native.phone() && (value(db,"adding")==1.0 || value(db,"ask.add")>0.0) { sheet_close(root) }
+    else if tag == 43 { save(db,"showOptions",0.0); ask_close(db); save(db,"adding",0.0); let _ = native.get(node(db,"link"),c"resignFirstResponder") }
     if tag == 47 {
         let field = node(db,"link")
         let input = native.text(native.get(field,if native.phone() { c"text" } else { c"stringValue" }))
@@ -165,6 +180,14 @@ pub fn dock_ask(db: native.Obj) needs { native.Apple } {
     if value(db,"asking") != 0.0 { return }
     ask_selection(db)
     save(db,"asking",1.0)
+    // Focus before the first layout pass so the keyboard frame arrives
+    // synchronously and Ask rises in one spring instead of colliding with UIKit's.
+    if native.phone() && value(db,"ask.add")==0.0 && node(db,"ask.token")==native.nil() &&
+        (value(db,"page")==0.0 || value(db,"tab")==2.0) {
+        let field = node(db,"ask.field")
+        hidden(field,false)
+        let _ = native.get(field,c"becomeFirstResponder")
+    }
 }
 
 pub fn link_changed(db: native.Obj) needs { native.Apple } {

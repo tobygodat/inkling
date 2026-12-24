@@ -435,6 +435,152 @@ extension PhoneSnapshots {
         }
 
         try filmReader(app, wanted: wanted, spot: spot, norm: norm, film: film)
+        // Only when named: Ask over a list with the keyboard, turned round halfway each way.
+        if wanted.contains("ask-list") {
+            try film("ask-list") {
+                askBtn.tap()
+                usleep(900_000)
+                spot(app.buttons["ask-close"]).tap()
+                usleep(700_000)
+            }
+        }
+        if wanted.contains("ask-reverse") {
+            askBtn.tap()
+            let close = app.buttons["ask-close"]
+            XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            usleep(700_000)
+            let closePt = spot(close)
+            closePt.tap()
+            usleep(700_000)
+            let above = norm(0.5, 0.2)
+            try film("ask-reverse") {
+                askBtn.tap()
+                above.tap()
+                usleep(900_000)
+                askBtn.tap()
+                usleep(900_000)
+                closePt.tap()
+                askBtn.tap()
+                usleep(900_000)
+                above.tap()
+                usleep(500_000)
+            }
+        }
+        // Only when named: the + sheet over Ask, its library, and back.
+        if wanted.contains("ask-add") {
+            askBtn.tap()
+            let add = app.buttons["ask-composer-add"]
+            XCTAssertTrue(add.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            usleep(700_000)
+            try film("ask-add") {
+                spot(add).tap()
+                let attach = app.buttons["attach-item"]
+                XCTAssertTrue(attach.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                usleep(500_000)
+                spot(attach).tap()
+                usleep(900_000)
+                spot(app.buttons["ask-add-close"]).tap()
+                usleep(700_000)
+            }
+            if app.buttons["ask-add-close"].isHittable { app.buttons["ask-add-close"].tap() }
+            if app.buttons["ask-close"].isHittable { app.buttons["ask-close"].tap() }
+            usleep(500_000)
+        }
+        if wanted.contains("save-link") {
+            let addPt = spot(app.navigationBars.buttons["add"].exists ? app.navigationBars.buttons["add"] : app.buttons["add"])
+            try film("save-link") {
+                addPt.tap()
+                usleep(900_000)
+                spot(app.buttons["cancel"]).tap()
+                usleep(700_000)
+            }
+        }
+
+        // Only when named: Ask reopened over an earlier answer.
+        if wanted.contains("ask-again") {
+            askBtn.tap()
+            let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            usleep(700_000)
+            field.typeText("What does Walden say about simplicity?")
+            let sendBtn = app.buttons["ask-send"]
+            XCTAssertTrue(sendBtn.wait(for: \.isEnabled, toEqual: true, timeout: 3))
+            spot(sendBtn).tap()
+            XCTAssertTrue(app.buttons["citation-1"].waitForExistence(timeout: 15))
+            usleep(1_200_000)
+            let closePt = spot(app.buttons["ask-close"])
+            closePt.tap()
+            usleep(700_000)
+            try film("ask-again") {
+                askBtn.tap()
+                usleep(1_000_000)
+                spot(app.buttons["ask-close"]).tap()
+                usleep(700_000)
+            }
+        }
+        // Only when named: Ask's provider, and back.
+        if wanted.contains("ask-provider") {
+            askBtn.tap()
+            let provider = app.buttons["ask-provider"]
+            XCTAssertTrue(provider.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            usleep(700_000)
+            try film("ask-provider") {
+                spot(provider).tap()
+                usleep(1_200_000)
+                spot(app.navigationBars.buttons.element(boundBy: 0)).tap()
+                usleep(800_000)
+            }
+        }
+        // Only when named: the tab bar sheet, a shortcut pinned and unpinned, names off and on.
+        if wanted.contains("customize-tabs") {
+            app.navigationBars.buttons["open-profile"].tap()
+            let row = app.buttons["hub-edit-tabs"]
+            XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            usleep(600_000)
+            try film("customize-tabs") {
+                spot(row).tap()
+                let pin = app.buttons["edit-highlights"]
+                XCTAssertTrue(pin.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                usleep(600_000)
+                let pinPt = spot(pin)
+                pinPt.tap()
+                usleep(700_000)
+                let names = spot(app.switches["tab-labels"])
+                names.tap()
+                usleep(700_000)
+                names.tap()
+                usleep(700_000)
+                pinPt.tap()
+                usleep(700_000)
+                spot(app.buttons["Done"]).tap()
+                usleep(700_000)
+            }
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            usleep(700_000)
+        }
+        // Only when named: tabs changed faster than they land.
+        if wanted.contains("tab-fast") {
+            try film("tab-fast") {
+                tabLibrary.tap(); tabWriting.tap(); tabInbox.tap(); tabWriting.tap(); tabLibrary.tap()
+                usleep(600_000)
+                tabInbox.tap()
+                usleep(600_000)
+            }
+        }
+        // Only when named: a sheet pulled down and let go, then pulled away.
+        if wanted.contains("sheet-drag") {
+            let addPt = spot(app.navigationBars.buttons["add"].exists ? app.navigationBars.buttons["add"] : app.buttons["add"])
+            addPt.tap()
+            XCTAssertTrue(app.buttons["cancel"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+            usleep(700_000)
+            let title = spot(app.staticTexts["Save Link"])
+            try film("sheet-drag") {
+                title.press(forDuration: 0.05, thenDragTo: title.withOffset(CGVector(dx: 0, dy: 60)), withVelocity: 150, thenHoldForDuration: 0.3)
+                usleep(700_000)
+                title.press(forDuration: 0.05, thenDragTo: title.withOffset(CGVector(dx: 0, dy: 160)), withVelocity: 900, thenHoldForDuration: 0)
+                usleep(700_000)
+            }
+        }
 
         // 14. Profile and back.
         if wanted.contains("profile-and-back") {
@@ -475,6 +621,31 @@ extension PhoneSnapshots {
         }
 
         // 16. Write, review, accept and reject.
+        // Only when named: stepping through a review, leaving it, and coming back.
+        if wanted.contains("review-walk") {
+            tabWriting.tap()
+            let doc = app.buttons["doc-On Keeping a Quiet Desk"].firstMatch
+            XCTAssertTrue(doc.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            doc.tap()
+            XCTAssertTrue(app.textViews["editor"].waitForExistence(timeout: 10))
+            usleep(500_000)
+            askBtn.tap()
+            let fix = app.buttons["suggest-fixGrammar"]
+            XCTAssertTrue(fix.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            usleep(500_000)
+            spot(fix).tap()
+            let next = app.buttons["next-change"]
+            XCTAssertTrue(next.wait(for: \.isHittable, toEqual: true, timeout: 15))
+            usleep(700_000)
+            let nextPt = spot(next), backPt = spot(app.buttons["back-to-draft"])
+            try film("review-walk") {
+                for _ in 0..<4 { nextPt.tap(); usleep(600_000) }
+                nextPt.tap(); nextPt.tap(); nextPt.tap()
+                usleep(700_000)
+                backPt.tap()
+                usleep(900_000)
+            }
+        }
         if wanted.contains("write-review") {
             tabWriting.tap()
             let doc = app.buttons["doc-On Keeping a Quiet Desk"].firstMatch
@@ -525,7 +696,7 @@ extension PhoneSnapshots {
             "INKLING_FAKE_AI": "1",
             "INKLING_SILENT_SPEECH": "1",
             "INKLING_FAKE_DELAY_MS": env["INKLING_FAKE_DELAY_MS"] ?? "220",
-            "INKLING_APPEARANCE": "light",
+            "INKLING_APPEARANCE": env["INKLING_APPEARANCE"] ?? "light",
             "INKLING_DEMO": env["INKLING_DEMO"] ?? "",
             "INKLING_FIXTURES": env["INKLING_FIXTURES"] ?? "",
         ]

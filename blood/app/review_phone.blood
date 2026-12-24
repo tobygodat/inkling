@@ -1,0 +1,225 @@
+namespace app
+
+/// On iPhone a review never moves the draft. The changes are set in the
+/// draft's own type, over the draft itself and scrolled with it. Everything
+/// else is on one sheet of paper that comes up from the foot.
+pub fn phone_review_mount(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let panel = node(db,"review.panel")
+    let view = node(db,"review.view")
+    let _ = native.msg_two(node(db,"writer.page"),native.Apple.sel(c"insertSubview:belowSubview:"),view,panel)
+    native.set(view,c"setContentInsetAdjustmentBehavior:",native.num(2))
+    native.set(view,c"setAlwaysBounceVertical:",native.num(1))
+    for edge in [c"topEdgeEffect",c"bottomEdgeEffect"] { native.set(native.get(view,edge),c"setHidden:",native.num(1)) }
+    quote_layout(root,view)
+    alpha(view,0.0)
+    hidden(node(db,"review.card"),true)
+    haze_mount(db,panel,"review.haze")
+}
+
+priv fn units(s: native.Obj) -> u64 needs { native.Apple } { native.get(s,c"length").bits() }
+
+/// Folded Markdown is set in almost no size at all. A change there still shows.
+priv fn legible(attrs: native.Obj, base: native.Obj) -> native.Obj needs { native.Apple } {
+    if native.Apple.d(node(attrs,"NSFont"),native.Apple.sel(c"pointSize")) < 1.0 { base } else { attrs }
+}
+
+priv fn mark(attrs: native.Obj, c: core.review.Change, added: bool, here: bool, p: native.Palette) -> native.Obj needs { native.Apple } {
+    let a = native.Apple.auto(native.get(attrs,c"mutableCopy"))
+    native.put(a,"NSColor",native.color(if added { p.added_text } else if c.decision == .Pending { p.removed_text } else { p.ink }))
+    if c.decision == .Pending {
+        native.put(a,"NSBackgroundColor",native.color(if added { p.added_fill } else { p.removed_fill }))
+        if !added { native.put(a,"NSStrikethrough",native.number(1.0)) }
+    }
+    if added && c.decision == .Accepted {
+        native.put(a,"NSUnderline",native.number(1.0))
+        native.put(a,"NSUnderlineColor",native.color(p.added_line))
+    }
+    if here {
+        native.put(a,"NSUnderline",native.number(2.0))
+        native.put(a,"NSUnderlineColor",native.color(p.ink))
+    }
+    a
+}
+
+/// The draft as the editor has it, with each change written in.
+priv fn changes_in_place(db: native.Obj, r: core.review.Review, index: u64, p: native.Palette) -> native.Range needs { native.Apple } {
+    let draft = native.get(node(db,"writer.editor"),c"textStorage")
+    let base = paragraph(db,.Body,p)
+    let styled = native.text(native.get(draft,c"string")) == r.draft
+    let out = native.make(c"NSMutableAttributedString")
+    let selected = native.Range { location: 0,length: 0 }
+    let at = 0u64
+    let n = units(draft)
+    save(db,"review.ranges",r.changes.len().to_f64())
+    for segment in r.segments() {
+        match segment {
+            .Unchanged(s) => {
+                let span = native.Range { location: at,length: units(native.string(s)) }
+                if styled { native.set(out,c"appendAttributedString:",native.Apple.substring(draft,native.Apple.sel(c"attributedSubstringFromRange:"),span)) }
+                else { append_span(out,s,base) }
+                at += span.length
+            },
+            .Change(c) => {
+                let start = units(out)
+                let attrs = base
+                if styled && n > 0 {
+                    attrs = legible(native.msg_two(draft,native.Apple.sel(c"attributesAtIndex:effectiveRange:"),native.num(std.num.min(at,n-1)),native.nil()),base)
+                }
+                let here = c.id == index
+                if c.decision != .Accepted { append_span(out,c.removed,mark(attrs,c,false,here,p)) }
+                if c.decision == .Pending && !c.removed.is_empty() && !c.added.is_empty() { append_span(out," ",attrs) }
+                if c.decision != .Rejected { append_span(out,c.added,mark(attrs,c,true,here,p)) }
+                at += units(native.string(c.removed))
+                let end = units(out)
+                save(db,"review.from${c.id}",start.to_f64())
+                save(db,"review.to${c.id}",end.to_f64())
+                if here { selected = native.Range { location: start,length: end-start } }
+            },
+        }
+    }
+    native.set(native.get(node(db,"review.view"),c"textStorage"),c"setAttributedString:",out)
+    selected
+}
+
+priv fn offset_of(v: native.Obj) -> native.Size needs { native.Apple } { native.Apple.dimensions(v,native.Apple.sel(c"contentOffset")) }
+
+priv fn scroll_to(v: native.Obj, o: native.Size) needs { native.Apple } { native.Apple.size(v,native.Apple.sel(c"setContentOffset:"),o) }
+
+pub fn phone_review(root: native.Obj, p: native.Palette, state: f64, previous: f64) needs { native.Apple } {
+    let db = store(root)
+    let panel = node(db,"review.panel")
+    let view = node(db,"review.view")
+    let editor = node(db,"writer.editor")
+    let still = value(db,"reduced") != 0.0
+    let w = bounds(node(db,"writer.page")).w
+    let dock = value(db,"foot")-value(db,"top")
+    let old = frame_of(panel)
+    native.set(panel,c"setAccessibilityElementsHidden:",native.num(if state == 0.0 { 1 } else { 0 }))
+    native.set(view,c"setAccessibilityElementsHidden:",native.num(if state == 2.0 { 0 } else { 1 }))
+    native.set(editor,c"setAccessibilityElementsHidden:",native.num(if state == 2.0 { 1 } else { 0 }))
+    alpha(view,if state == 2.0 { 1.0 } else { 0.0 })
+    if previous == 2.0 && state != 2.0 {
+        // Hand the place on the page back with the page.
+        if native.text(node(db,"review.id")) == native.text(node(db,"writer.id")) { scroll_to(editor,offset_of(view)) }
+        native.settle(native.get(view,c"layer"),"opacity",1.0,0.15)
+    }
+    let y = dock+180.0
+    if state == 1.0 { y = dock-56.0 }
+    let r = unpack_review(native.text(node(db,"review.session")))
+    if state == 2.0 && r is .Some(review) {
+        let tall = phone_review_sheet(root,review,w,p,previous)
+        y = dock+60.0-tall
+        phone_review_text(db,review,w,dock+60.0,tall,p,previous)
+    } else if state == 1.0 { phone_review_head(db,w,p,true) }
+    native.fill(panel,p.ground,0.0)
+    haze_place(db,"review.haze",p,w,-36.0)
+    let rule = node(db,"review.rule")
+    native.fill(rule,p.hairline,0.0)
+    place(rule,0.0,0.0,w,0.5)
+    // Its paper goes on past the foot of the screen.
+    place(panel,0.0,y,w,420.0)
+    if state == 0.0 && previous == 0.0 { return }
+    if still { if state != previous { native.fade(panel,0.15) }; return }
+    // It comes out from behind the tabs.
+    let from = if previous == 0.0 { dock } else { old.y }
+    native.settle(native.get(panel,c"layer"),"position.y",from-y,0.30)
+}
+
+priv fn phone_review_head(db: native.Obj, w: f64, p: native.Palette, waiting: bool) needs { native.Apple } {
+    for i in 0u64..8 {
+        let b = node(db,"review.b$i")
+        hidden(b,waiting != (i == 0))
+        tint(b,p,false)
+    }
+    for key in ["review.choices","review.count"] { hidden(node(db,key),waiting) }
+    let line = node(db,"review.versionLine")
+    text(line,native.string("Version ${value(db,"review.version").to_u64()}"))
+    style(line,"Inter-Medium",14.0,p.ink)
+    place(line,16.0,9.0,w-180.0,20.0)
+    let stats = node(db,"review.stats")
+    style(stats,"Inter-Regular",12.0,p.muted)
+    native.set(stats,c"setAdjustsFontSizeToFitWidth:",native.num(1))
+    place(stats,16.0,29.0,w-180.0,18.0)
+    if !waiting { return }
+    text(stats,native.string("Asking… ${value(db,"review.words").to_u64()} words so far"))
+    native.fill(node(db,"review.b0"),p.ground,0.0)
+    place(node(db,"review.b0"),w-92.0,6.0,80.0,44.0)
+}
+
+/// Lays out the sheet and returns how tall it is above the home indicator.
+priv fn phone_review_sheet(root: native.Obj, r: core.review.Review, w: f64, p: native.Palette, previous: f64) -> f64 needs { native.Apple } {
+    let db = store(root)
+    let i = value(db,"review.index").to_u64()
+    let .Some(c) = r.change(i) else { return 0.0 }
+    let s = r.stats()
+    phone_review_head(db,w,p,false)
+    let summary = native.make(c"NSMutableAttributedString")
+    let parts = ["${native.text(node(db,"review.provider"))}  ","+${s.words_added}  ","−${s.words_removed}","  ·  ${s.accepted} of ${s.total} accepted"]
+    for k in 0u64..4 {
+        let attrs = native.make(c"NSMutableDictionary")
+        native.put(attrs,"NSFont",measured_font("Inter-Medium",12.0))
+        native.put(attrs,"NSColor",native.color([p.muted,p.added_count,p.removed_line,p.muted][k]))
+        append_span(summary,parts[k],attrs)
+    }
+    native.set(node(db,"review.stats"),c"setAttributedText:",summary)
+    let accept = node(db,"review.b3")
+    native.fill(accept,p.ink,22.0)
+    caption(accept,"Accept the rest",p.surface)
+    place(accept,w-148.0,6.0,132.0,44.0)
+    if previous != 2.0 { native.settle(native.get(accept,c"layer"),"opacity",-1.0,0.15) }
+    let y = 58.0f64
+    let count = node(db,"review.count")
+    style(count,"Inter-Medium",13.0,p.muted)
+    text(count,native.string("Change ${i+1} of ${s.total}"))
+    place(count,16.0,y,w-242.0,44.0)
+    let back = node(db,"review.b4")
+    native.fill(back,p.ground,0.0)
+    place(back,w-226.0,y,112.0,44.0)
+    ask_icon(node(db,"review.b5"),"chevron.left","Previous change",p.ink,p.segment,22.0)
+    ask_icon(node(db,"review.b6"),"chevron.right","Next change",p.ink,p.segment,22.0)
+    place(node(db,"review.b5"),w-110.0,y,44.0,44.0)
+    place(node(db,"review.b6"),w-60.0,y,44.0,44.0)
+    y += 50.0
+    review_verdict(db,c,p)
+    place(node(db,"review.b1"),16.0,y,w/2.0-20.0,48.0)
+    place(node(db,"review.b2"),w/2.0+4.0,y,w/2.0-20.0,48.0)
+    y += 52.0
+    review_choices(root,c,16.0,y,w-32.0,p)
+    if c.more > 0 { y += 52.0 }
+    let undo = node(db,"review.b7")
+    hidden(undo,c.decision == .Pending)
+    native.fill(undo,p.ground,0.0)
+    place(undo,16.0,y,w-32.0,44.0)
+    if c.decision != .Pending { y += 44.0 }
+    y
+}
+
+priv fn phone_review_text(db: native.Obj, r: core.review.Review, w: f64, h: f64, tall: f64, p: native.Palette, previous: f64) needs { native.Apple } {
+    let view = node(db,"review.view")
+    let editor = node(db,"writer.editor")
+    let i = value(db,"review.index")
+    native.set(view,c"setBackgroundColor:",native.color(p.ground))
+    place(view,0.0,0.0,w,h)
+    let inset = native.Apple.bounds(editor,native.Apple.sel(c"textContainerInset"))
+    let _ = native.Apple.rect(view,native.Apple.sel(c"setTextContainerInset:"),inset)
+    let _ = native.Apple.rect(view,native.Apple.sel(c"setContentInset:"),native.frame(0.0,0.0,std.f64.max(0.0,tall-60.0),0.0))
+    let drawn = native.string("$i ${p.ground} ${p.ink} ${value(db,"writer.size")} ${native.text(node(db,"review.session"))}")
+    let first = previous != 2.0
+    if !first && native.send(drawn,c"isEqualToString:",node(db,"review.drawn")).bits() != 0 { return }
+    native.put(db,"review.drawn",drawn)
+    native.put(db,"review.id",node(db,"writer.id"))
+    let before = offset_of(if first { editor } else { view })
+    let selected = changes_in_place(db,r,i.to_u64(),p)
+    let _ = native.get(view,c"layoutIfNeeded")
+    scroll_to(view,before)
+    let layer = native.get(view,c"layer")
+    if first { native.settle(layer,"opacity",-1.0,0.15) } else { native.fade(view,0.12) }
+    if !first && value(db,"review.shown") == i { return }
+    save(db,"review.shown",i)
+    // Only a change off the page brings the page to it.
+    native.Apple.set_range(view,native.Apple.sel(c"scrollRangeToVisible:"),selected)
+    let moved = before.h-offset_of(view).h
+    if first || value(db,"reduced") != 0.0 || std.f64.abs(moved) > h { return }
+    native.settle(layer,"bounds.origin.y",moved,0.30)
+}
