@@ -166,38 +166,37 @@ pub fn reader_wash(root:native.Obj,snapshot:native.Obj) needs { native.Apple,nat
         reader_soak(db,native.get(snapshot,c"layer"),native.frame(value(db,"reader.origin"),oy,r.w,r.h),reduced)
     }
     let token=node(db,"reader.washToken")
-    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerWashChrome:"),token,if reduced { 0.0 } else { 0.2 })
+    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerWashChrome:"),token,if reduced { 0.0 } else { 0.1 })
     native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerWashEnd:"),snapshot,if reduced { 0.18 } else { 0.58 })
 }
 
+/// A picture of the whole window, sheet and bars included, for the wash to soak away from the
+/// swatch. Everything under it can turn at once, and nothing is seen ahead of the ink.
 pub fn reader_capture(root:native.Obj,tag:u64) needs { native.Apple } {
     if !native.phone() { return }
     let db=store(root)
-    let page=node(db,"detail")
+    let window=native.get(root,c"window")
     let (_,old_paper,_)=reader_chrome_palette(root)
     save(db,"reader.washGround",old_paper.ground.to_f64())
     let prev=node(db,"reader.washSnap")
-    let snapshot=native.send(page,c"snapshotViewAfterScreenUpdates:",native.nil())
+    let snapshot=native.send(window,c"snapshotViewAfterScreenUpdates:",native.nil())
     if prev!=native.nil() { let _=native.get(prev,c"removeFromSuperview") }
     if snapshot==native.nil() { return }
-    let r=bounds(page)
-    let w=r.w
-    let cols=if reader_large_type(value(db,"size")) || w<332.0 { 3u64 } else { 6u64 }
-    let (x,width)=reader_swatch_column(w,cols,if tag>=226 { 0 } else { tag-220 })
-    save(db,"reader.origin",if tag>=226 { w/2.0 } else { x+width/2.0 })
-    let sheet_h=if value(db,"size")>17.0 { 416.0 } else { 404.0 }
-    let origin_y=if value(db,"reader.panel")==21.0 && value(db,"size")<22.0 { std.f64.max(80.0,r.h-sheet_h+16.0) } else { r.h/2.0 }
-    save(db,"reader.originY",origin_y)
+    let r=bounds(window)
+    let from=native.Size { w:r.w/2.0,h:r.h/2.0 }
+    let swatch=native.send(native.get(node(db,"reader.sheetInnerVC"),c"view"),c"viewWithTag:",native.num(tag))
+    if swatch!=native.nil() {
+        let b=bounds(swatch)
+        from=native.Apple.convert_point(swatch,native.Apple.sel(c"convertPoint:toView:"),native.Size { w:b.w/2.0,h:b.h/2.0 },window)
+    }
+    save(db,"reader.origin",from.w)
+    save(db,"reader.originY",from.h)
     native.set(snapshot,c"setUserInteractionEnabled:",native.nil())
-    let _=native.Apple.scalar(native.get(snapshot,c"layer"),native.Apple.sel(c"setZPosition:"),2.0)
-    native.add(page,snapshot)
+    native.add(window,snapshot)
     let token=native.make(c"NSObject")
     native.put(db,"reader.washSnap",snapshot)
     native.put(db,"reader.washToken",token)
     save(db,"reader.washChrome",1.0)
-    // The dock and the sheet stand over the page, outside the wash. They turn with it.
-    reader_turn(db,"reader.turnDock",node(db,"tab-bar"))
-    reader_turn(db,"reader.turnSheet",native.get(node(db,"reader.sheetInnerVC"),c"view"))
     native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerWash:"),snapshot,0.0)
 }
 
@@ -260,7 +259,7 @@ priv fn reader_place_edges(db:native.Obj,folded:bool) needs { native.Apple } {
     native.Apple.float_value(node(db,"reader.footFade"),native.Apple.sel(c"setOpacity:"),if folded { 0.0f32 } else { 1.0f32 })
 }
 
-/// The paper follows the bars as they fold. Reduce Motion changes both at once.
+/// The paper follows the bars as they fold, once their words have gone. Reduce Motion changes both at once.
 pub fn reader_fold_edges(db:native.Obj,folded:bool) needs { native.Apple } {
     if node(db,"reader.cap")==native.nil() { return }
     let tx=native.Apple.cls(c"CATransaction")
@@ -268,7 +267,7 @@ pub fn reader_fold_edges(db:native.Obj,folded:bool) needs { native.Apple } {
     defer { let _=native.get(tx,c"commit") }
     if value(db,"reduced")==1.0 { native.set(tx,c"setDisableActions:",native.num(1)) }
     let _=native.Apple.scalar(tx,native.Apple.sel(c"setAnimationDuration:"),native.INKLINGMOTION_PLACESPRING)
-    native.set(tx,c"setAnimationTimingFunction:",native.send(native.Apple.cls(c"CAMediaTimingFunction"),c"functionWithName:",native.string("easeOut")))
+    native.set(tx,c"setAnimationTimingFunction:",native.send(native.Apple.cls(c"CAMediaTimingFunction"),c"functionWithName:",native.string(if folded { "easeInEaseOut" } else { "easeOut" })))
     reader_place_edges(db,folded)
 }
 
