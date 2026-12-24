@@ -144,26 +144,55 @@ pub fn reader_recolor(root:native.Obj,m:native.Obj,p:native.Palette) needs { nat
     native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerResumeSweep:"),link,0.8)
 }
 
-pub fn reader_wash(db:native.Obj,snapshot:native.Obj) needs { native.Apple,native.Graphics } {
-    let r=bounds(snapshot)
-    if r.w>0.0 && r.h>0.0 {
-        native.soak(native.get(snapshot,c"layer"),native.frame(value(db,"reader.origin"),r.h,r.w,r.h),native.blot(false),native.blot(true),value(db,"reduced")==1.0)
+pub fn reader_wash(root:native.Obj,snapshot:native.Obj) needs { native.Apple,native.Graphics } {
+    let db=store(root)
+    if snapshot!=node(db,"reader.washSnap") {
+        let _=native.get(snapshot,c"removeFromSuperview")
+        return
     }
-    native.Apple.later(snapshot,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.58)
+    let (_,paper,_)=reader_chrome_palette(root)
+    if paper.ground.to_f64()==value(db,"reader.washGround") {
+        reader_wash_end(root,snapshot)
+        return
+    }
+    let r=bounds(snapshot)
+    let reduced=value(db,"reduced")==1.0
+    if r.w>0.0 && r.h>0.0 {
+        let oy=value(db,"reader.originY")
+        if oy<=0.0 || oy>r.h { oy=r.h/2.0 }
+        reader_soak(db,native.get(snapshot,c"layer"),native.frame(value(db,"reader.origin"),oy,r.w,r.h),reduced)
+    }
+    let token=node(db,"reader.washToken")
+    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerWashChrome:"),token,if reduced { 0.08 } else { 0.34 })
+    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerWashEnd:"),snapshot,if reduced { 0.18 } else { 0.58 })
 }
 
-pub fn reader_capture(root:native.Obj,tag:u64) needs { native.Apple } {
+pub fn reader_capture(root:native.Obj,tag:u64) needs { native.Apple,native.Graphics } {
     if !native.phone() { return }
     let db=store(root)
     let page=node(db,"detail")
+    let (_,old_paper,_)=reader_chrome_palette(root)
+    save(db,"reader.washGround",old_paper.ground.to_f64())
+    reader_blot_prepare(db)
+    let prev=node(db,"reader.washSnap")
     let snapshot=native.send(page,c"snapshotViewAfterScreenUpdates:",native.nil())
+    if prev!=native.nil() { let _=native.get(prev,c"removeFromSuperview") }
     if snapshot==native.nil() { return }
-    let w=bounds(page).w
+    let r=bounds(page)
+    let w=r.w
     let cols=if reader_large_type(value(db,"size")) || w<332.0 { 3u64 } else { 6u64 }
     let (x,width)=reader_swatch_column(w,cols,if tag>=226 { 0 } else { tag-220 })
     save(db,"reader.origin",if tag>=226 { w/2.0 } else { x+width/2.0 })
+    let sheet_h=if value(db,"size")>17.0 { 416.0 } else { 404.0 }
+    let origin_y=if value(db,"reader.panel")==21.0 && value(db,"size")<22.0 { std.f64.max(80.0,r.h-sheet_h+16.0) } else { r.h/2.0 }
+    save(db,"reader.originY",origin_y)
     native.set(snapshot,c"setUserInteractionEnabled:",native.nil())
+    let _=native.Apple.scalar(native.get(snapshot,c"layer"),native.Apple.sel(c"setZPosition:"),2.0)
     native.add(page,snapshot)
+    let token=native.make(c"NSObject")
+    native.put(db,"reader.washSnap",snapshot)
+    native.put(db,"reader.washToken",token)
+    save(db,"reader.washChrome",1.0)
     native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerWash:"),snapshot,0.0)
 }
 
