@@ -80,9 +80,9 @@ extension PhoneSnapshots {
         if wants("note-reference") {
             let mark = app.textViews["reader"].links["1"].firstMatch
             shown(mark)
-            let at = spot(mark)
+            let note = at(mark)
             try film("note-reference") {
-                at.tap()
+                Finger.taps([note], apart: 0.8, in: self)
                 let close = app.buttons["close-reference"].firstMatch
                 shown(close)
                 usleep(600_000)
@@ -166,11 +166,14 @@ extension PhoneSnapshots {
         if wants("selection-highlight") {
             let item = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Highlight")).firstMatch
             try film("selection-highlight") {
-                norm(0.35, 0.55).press(forDuration: 1.0)
+                norm(0.35, 0.74).press(forDuration: 0.8)
                 XCTAssertTrue(item.waitForExistence(timeout: 5))
                 usleep(400_000)
                 item.tap()
                 usleep(1_000_000)
+                // Holding the picture lifts it, and letting go leaves the bars alone.
+                norm(0.5, 0.52).press(forDuration: 0.8)
+                usleep(600_000)
             }
         }
         if !appearance.isHittable { norm(0.98, 0.6).tap(); shown(appearance) }
