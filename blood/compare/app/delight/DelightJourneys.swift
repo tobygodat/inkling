@@ -440,7 +440,7 @@ extension PhoneSnapshots {
 
         // Open Walden in Library once for clips 9, 10, 11, 12, 13.
         let needsWalden = !wanted.isDisjoint(with: [
-            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "tab-away-reader", "listen", "voice-sheet", "ask-stop",
+            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "tab-away-reader", "listen", "voice-sheet", "ask-stop", "book-exits",
         ])
         if needsWalden {
             tabLibrary.tap()
@@ -551,6 +551,47 @@ extension PhoneSnapshots {
                 usleep(450_000)
             }
             XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+
+        // Only when named: the header after each way out of an open book.
+        if wanted.contains("book-exits") {
+            let backPt = app.coordinate(withNormalizedOffset: CGVector(dx: 0.09, dy: 0.098))
+            let contents = app.buttons["contents"]
+            func reopen() {
+                row(app, "Walden").tap()
+                XCTAssertTrue(contents.wait(for: \.isHittable, toEqual: true, timeout: 8))
+                usleep(500_000)
+            }
+            try film("book-exits") {
+                askBtn.tap()
+                let close = app.buttons["ask-close"]
+                XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                usleep(500_000)
+                spot(close).tap()
+                usleep(700_000)
+                XCTAssertTrue(contents.exists, "contents stays with the book after Ask")
+                backPt.tap()
+                usleep(800_000)
+                XCTAssertFalse(contents.isHittable, "Library has no contents button")
+                app.navigationBars.buttons["open-profile"].tap()
+                XCTAssertTrue(app.navigationBars["Profile"].waitForExistence(timeout: 5))
+                usleep(500_000)
+                spot(app.navigationBars.buttons.element(boundBy: 0)).tap()
+                usleep(700_000)
+                XCTAssertFalse(contents.isHittable, "nor after Profile")
+                reopen()
+                tabWriting.tap()
+                usleep(700_000)
+                XCTAssertFalse(contents.isHittable, "Writing has no contents button")
+                tabLibrary.tap()
+                usleep(700_000)
+                XCTAssertTrue(contents.isHittable, "the book has it again")
+                tabInbox.tap()
+                usleep(700_000)
+                XCTAssertFalse(contents.isHittable, "Inbox has no contents button")
+            }
+            tabLibrary.tap()
+            usleep(600_000)
         }
 
         // Only when named, with INKLING_FAKE_DELAY_MS=600: Stop returns a typed question, never a suggestion's prompt.
