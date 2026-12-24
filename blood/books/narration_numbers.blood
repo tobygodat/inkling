@@ -1,0 +1,487 @@
+/// Speak unambiguous English quantities here so both voices read the same words.
+/// Leave unfamiliar notation alone. In particular, never guess the order of a slash date.
+namespace books.narration.numbers
+
+priv const SMALL: [str; 20] = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+]
+priv const TENS: [str; 10] = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+priv const MONTHS: [str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+]
+
+priv fn cardinal_depth(n: u64, depth: u64) -> str {
+    if n < 20u64 {
+        return SMALL[n].clone()
+    }
+    if n < 100u64 {
+        let ten = TENS[n / 10u64]
+        let rem = n % 10u64
+        return if rem == 0u64 { ten.clone() } else { "$ten-${SMALL[rem]}" }
+    }
+    if depth >= 8u64 {
+        return "$n"
+    }
+    let (scale, name) = if n < 1_000u64 {
+        (100u64, "hundred")
+    } else if n < 1_000_000u64 {
+        (1_000u64, "thousand")
+    } else if n < 1_000_000_000u64 {
+        (1_000_000u64, "million")
+    } else if n < 1_000_000_000_000u64 {
+        (1_000_000_000u64, "billion")
+    } else {
+        (1_000_000_000_000u64, "trillion")
+    }
+    let out = std.text.Builder.new()
+    out.push_str(cardinal_depth(n / scale, depth + 1u64))
+    out.push_byte(' ')
+    out.push_str(name)
+    if n % scale != 0u64 {
+        out.push_byte(' ')
+        out.push_str(cardinal_depth(n % scale, depth + 1u64))
+    }
+    out.finish()
+}
+
+priv fn cardinal(n: u64) -> str {
+    cardinal_depth(n, 0u64)
+}
+
+priv fn ordinal(n: u64) -> str {
+    let word = cardinal(n)
+    let pairs: [(str, str); 8] = [
+        ("one", "first"),
+        ("two", "second"),
+        ("three", "third"),
+        ("five", "fifth"),
+        ("eight", "eighth"),
+        ("nine", "ninth"),
+        ("twelve", "twelfth"),
+        ("y", "ieth"),
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let ending = pairs[i].0
+        let spoken = pairs[i].1
+        if word.ends_with(ending) {
+            let stem_len = word.len() - ending.len()
+            let stem: view str = word[0..stem_len]
+            return "$stem$spoken"
+        }
+        i += 1u64
+    }
+    word.push("th")
+    word
+}
+
+priv fn year(n: u64) -> str {
+    if (n >= 1000u64 && n <= 1999u64) || (n >= 2010u64 && n <= 2099u64) {
+        let first = cardinal(n / 100u64)
+        let rem = n % 100u64
+        if rem == 0u64 {
+            "$first hundred"
+        } else if rem <= 9u64 {
+            "$first oh ${cardinal(rem)}"
+        } else {
+            "$first ${cardinal(rem)}"
+        }
+    } else {
+        cardinal(n)
+    }
+}
+
+pub fn month(s: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let m = MONTHS[i]
+        let prefix: view str = m[0..3]
+        if m == s || prefix == s || (i == 8u64 && s == "Sept") {
+            return .Some(m.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn digits(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return .None
+        }
+        i += 1u64
+    }
+    try {
+        .Some(std.text.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+priv fn spelled_digits(s: str) -> Option<str> {
+    let n = s.len()
+    if n == 0u64 || n > 15u64 {
+        return .None
+    }
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) {
+            return .None
+        }
+        if i > 0u64 {
+            out.push_byte(' ')
+        }
+        out.push_str(SMALL[(b - '0').to_u64()])
+        i += 1u64
+    }
+    .Some(out.finish())
+}
+
+priv fn iso_date(s: str) -> Option<str> {
+    let p1 = try { std.text.split_once(s, "-")? } catch { NotFound => return .None }
+    let p2 = try { std.text.split_once(p1.after, "-")? } catch { NotFound => return .None }
+    if p1.before.len() != 4u64 || p2.before.len() != 2u64 || p2.after.len() != 2u64 {
+        return .None
+    }
+    let .Some(y) = digits(p1.before) else { return .None }
+    let .Some(m) = digits(p2.before) else { return .None }
+    let .Some(d) = digits(p2.after) else { return .None }
+    let last: u64 = if m == 2u64 {
+        if y % 400u64 == 0u64 || (y % 4u64 == 0u64 && y % 100u64 != 0u64) {
+            29u64
+        } else {
+            28u64
+        }
+    } else if m == 4u64 || m == 6u64 || m == 9u64 || m == 11u64 {
+        30u64
+    } else {
+        31u64
+    }
+    if y == 0u64 || m < 1u64 || m > 12u64 || d < 1u64 || d > last {
+        return .None
+    }
+    .Some("${MONTHS[m - 1u64]} ${ordinal(d)}, ${year(y)}")
+}
+
+pub fn meridiem(s: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(s)
+    if lower == "a.m" || lower == "am" {
+        .Some("A.M")
+    } else if lower == "p.m" || lower == "pm" {
+        .Some("P.M")
+    } else {
+        .None
+    }
+}
+
+priv fn time(s: str, next: str) -> Option<str> {
+    let n = s.len()
+    let end: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if std.text.is_ascii_alpha(s.byte(i)) {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    let clock = s[0..end].clone()
+    let suffix = s[end..n].clone()
+    let period = meridiem(suffix)
+    if !suffix.is_empty() && period.is_none() {
+        return .None
+    }
+    let twelve = period.is_some() || meridiem(next).is_some()
+    let result = if clock.contains(":") {
+        let p = try { std.text.split_once(clock, ":")? } catch { NotFound => return .None }
+        if p.before.len() > 2u64 || p.after.len() != 2u64 {
+            return .None
+        }
+        let .Some(h) = digits(p.before) else { return .None }
+        let .Some(m) = digits(p.after) else { return .None }
+        if h >= 24u64 || m >= 60u64 || (twelve && (h < 1u64 || h > 12u64)) {
+            return .None
+        }
+        if m == 0u64 {
+            if twelve {
+                cardinal(h)
+            } else if h == 0u64 || h > 12u64 {
+                "${cardinal(h)} hundred"
+            } else {
+                "${cardinal(h)} o'clock"
+            }
+        } else if m <= 9u64 {
+            "${cardinal(h)} oh ${cardinal(m)}"
+        } else {
+            "${cardinal(h)} ${cardinal(m)}"
+        }
+    } else {
+        let .Some(h) = digits(clock) else { return .None }
+        if period.is_none() || h < 1u64 || h > 12u64 {
+            return .None
+        }
+        cardinal(h)
+    }
+    if period is .Some(p) {
+        result.push(" ")
+        result.push(p)
+    }
+    .Some(result)
+}
+
+priv fn integer(s: str) -> Option<u64> {
+    if !s.contains(",") {
+        return digits(s)
+    }
+    let groups = std.text.split(s, ",")
+    if groups.is_empty() {
+        return .None
+    }
+    let first_len = groups[0].len()
+    if first_len < 1u64 || first_len > 3u64 {
+        return .None
+    }
+    let i: u64 = 1u64
+    while i < groups.len() {
+        if groups[i].len() != 3u64 {
+            return .None
+        }
+        i += 1u64
+    }
+    digits(s.replace(",", ""))
+}
+
+priv fn quantity(s: str) -> Option<str> {
+    let (digs, decimal) = try {
+        let p = std.text.split_once(s, ".")?
+        (p.before, p.after)
+    } catch {
+        NotFound => (s.clone(), "")
+    }
+    let spoken = if digs.len() > 1u64 && digs.byte(0) == '0' {
+        let .Some(sp) = spelled_digits(digs) else { return .None }
+        sp
+    } else if digs.is_empty() {
+        "zero"
+    } else {
+        let .Some(iv) = integer(digs) else { return .None }
+        cardinal(iv)
+    }
+    if !decimal.is_empty() {
+        let .Some(dec) = spelled_digits(decimal) else { return .None }
+        spoken.push(" point ")
+        spoken.push(dec)
+    }
+    .Some(spoken)
+}
+
+pub fn scaled_price(price: str, scale: str) -> bool {
+    let has_sym = price.starts_with("$") || price.starts_with("£") || price.starts_with("€")
+    has_sym && (scale == "thousand" || scale == "million" || scale == "billion" || scale == "trillion")
+}
+
+priv fn money(s: str, currency: str, fraction: str) -> Option<str> {
+    let space_pair: Option<std.text.Pair> = try {
+        Option<std.text.Pair>.Some(std.text.split_once(s, " ")?)
+    } catch {
+        NotFound => Option<std.text.Pair>.None
+    }
+    if space_pair is .Some(p) {
+        let .Some(q) = quantity(p.before) else { return .None }
+        return .Some("$q ${p.after} ${currency}s")
+    }
+    let (whole, cents) = try {
+        let p = std.text.split_once(s, ".")?
+        (p.before, p.after)
+    } catch {
+        NotFound => (s.clone(), "")
+    }
+    let n: u64 = if whole.is_empty() {
+        0u64
+    } else {
+        let .Some(iv) = integer(whole) else { return .None }
+        iv
+    }
+    let clen = cents.len()
+    let c: u64 = if clen == 0u64 {
+        if whole.is_empty() { return .None }
+        0u64
+    } else if clen == 1u64 {
+        let .Some(dv) = digits(cents) else { return .None }
+        10u64 * dv
+    } else if clen == 2u64 {
+        let .Some(dv) = digits(cents) else { return .None }
+        dv
+    } else {
+        return .None
+    }
+    let out = std.text.Builder.new()
+    if n != 0u64 || c == 0u64 {
+        out.push_str(cardinal(n))
+        out.push_byte(' ')
+        out.push_str(currency)
+        if n != 1u64 {
+            out.push_byte('s')
+        }
+    }
+    if c != 0u64 {
+        if n != 0u64 {
+            out.push_str(" and ")
+        }
+        let unit = if fraction == "penny" {
+            if c == 1u64 { "penny" } else { "pence" }
+        } else {
+            if c == 1u64 { "cent" } else { "cents" }
+        }
+        out.push_str(cardinal(c))
+        out.push_byte(' ')
+        out.push_str(unit)
+    }
+    .Some(out.finish())
+}
+
+priv fn chapter_number(s: str) -> Option<str> {
+    let pairs: [(str, u64); 13] = [
+        ("M", 1000u64), ("CM", 900u64), ("D", 500u64), ("CD", 400u64), ("C", 100u64),
+        ("XC", 90u64), ("L", 50u64), ("XL", 40u64), ("X", 10u64), ("IX", 9u64),
+        ("V", 5u64), ("IV", 4u64), ("I", 1u64),
+    ]
+    let n: u64 = 0u64
+    let pos: u64 = 0u64
+    let slen = s.len()
+    let i: u64 = 0u64
+    while i < 13u64 {
+        let tok = pairs[i].0
+        let unit = pairs[i].1
+        let tlen = tok.len()
+        while pos + tlen <= slen && std.text.matches_at(s, pos, tok) {
+            n += unit
+            pos += tlen
+        }
+        i += 1u64
+    }
+    if pos == slen && n >= 1u64 && n <= 3999u64 {
+        .Some(cardinal(n))
+    } else {
+        .None
+    }
+}
+
+priv fn has_ascii_digit(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if std.text.is_ascii_digit(s.byte(i)) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_chapter_prefix(prev: str) -> bool {
+    prev == "Chapter" || prev == "CHAPTER" || prev == "Book" || prev == "BOOK"
+        || prev == "Part" || prev == "PART" || prev == "Volume" || prev == "VOLUME"
+}
+
+priv fn is_year_preposition(prev: str) -> bool {
+    prev == "in" || prev == "In" || prev == "from" || prev == "since"
+        || prev == "by" || prev == "until" || prev == "of" || prev == "during"
+}
+
+priv fn number_depth(s: str, prev: str, next: str, depth: u64) -> Option<str> {
+    if depth > 24u64 {
+        return .None
+    }
+    if s.len() <= 15u64 && is_chapter_prefix(prev) {
+        if chapter_number(s) is .Some(num) {
+            return .Some(num)
+        }
+    }
+    if s.len() > 24u64 || !has_ascii_digit(s) {
+        return .None
+    }
+    if s.starts_with("+") {
+        let rest = s[1..s.len()].clone()
+        let .Some(inner) = number_depth(rest, prev, next, depth + 1u64) else { return .None }
+        return .Some("plus $inner")
+    }
+    if s.starts_with("-") {
+        let rest = s[1..s.len()].clone()
+        let .Some(inner) = number_depth(rest, prev, next, depth + 1u64) else { return .None }
+        return .Some("minus $inner")
+    }
+    if s.starts_with("−") {
+        let rest = s[3..s.len()].clone()
+        let .Some(inner) = number_depth(rest, prev, next, depth + 1u64) else { return .None }
+        return .Some("minus $inner")
+    }
+    if s.contains("-") {
+        return iso_date(s)
+    }
+    if s.contains(":") || s.ends_with("m") || s.ends_with("M") {
+        return time(s, next)
+    }
+    if s.starts_with("$") {
+        return money(s[1..s.len()].clone(), "dollar", "cent")
+    }
+    if s.starts_with("€") {
+        return money(s[3..s.len()].clone(), "euro", "cent")
+    }
+    if s.starts_with("£") {
+        return money(s[2..s.len()].clone(), "pound", "penny")
+    }
+    if s.ends_with("%") {
+        let part = s[0..s.len() - 1u64].clone()
+        let .Some(q) = quantity(part) else { return .None }
+        return .Some("$q percent")
+    }
+    let endings: [str; 4] = ["st", "nd", "rd", "th"]
+    let ei: u64 = 0u64
+    while ei < 4u64 {
+        let ending = endings[ei]
+        if s.ends_with(ending) {
+            let raw = s[0..s.len() - 2u64].clone()
+            let .Some(n) = integer(raw) else { return .None }
+            let mod100 = n % 100u64
+            let mod10 = n % 10u64
+            let expected = if mod100 >= 11u64 && mod100 <= 13u64 {
+                "th"
+            } else if mod10 == 1u64 {
+                "st"
+            } else if mod10 == 2u64 {
+                "nd"
+            } else if mod10 == 3u64 {
+                "rd"
+            } else {
+                "th"
+            }
+            return if expected == ending { .Some(ordinal(n)) } else { .None }
+        }
+        ei += 1u64
+    }
+    if digits(s) is .Some(n) {
+        if n >= 1u64 && n <= 31u64 && month(prev).is_some() {
+            return .Some(ordinal(n))
+        }
+        if s.len() == 4u64 && n >= 1000u64 && n <= 2099u64
+            && (next.is_empty() || is_year_preposition(prev) || digits(prev).is_some() || month(prev).is_some())
+        {
+            return .Some(year(n))
+        }
+    }
+    quantity(s)
+}
+
+pub fn number(s: str, prev: str, next: str) -> Option<str> {
+    number_depth(s, prev, next, 0u64)
+}

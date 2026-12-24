@@ -1,0 +1,820 @@
+/// Pure narration text processing on a bounded excerpt from the reader.
+/// Public interface matching `ffi/src/narration.rs` and `blood/AUDIOBOOK.md`.
+namespace books
+
+/// Half-open UTF-16 ranges, relative to the input and the utterance respectively.
+@derive(Copy, Eq, Show)
+pub struct NarrationSpan {
+    pub start: u32
+    pub end: u32
+    pub spoken_start: u32
+    pub spoken_end: u32
+    /// An equal-length correction can still put word boundaries in different places.
+    pub verbatim: bool
+}
+
+@derive(Eq, Show)
+pub struct NarrationPhrase {
+    pub spoken: str
+    pub spans: Vec<NarrationSpan>
+    pub speaker: Option<str>
+    pub pace: f32
+    pub gain_db: f32
+    pub pause_ms: u32
+}
+
+pub fn narration_phrases(text: str) -> Vec<NarrationPhrase> {
+    let empty: Map<str, str> = Map.new<str, str>()
+    narration_reading(text, "", "", false, empty)
+}
+
+priv fn is_trim_punct_u16(u: u16) -> bool {
+    u == 0x201Cu16 || u == 0x201Du16 || u == 0x2018u16 || u == 0x2019u16
+        || u == 0x0022u16 || u == 0x0027u16 || u == 0x0028u16 || u == 0x0029u16
+        || u == 0x005Bu16 || u == 0x005Du16 || u == 0x00ABu16 || u == 0x00BBu16
+        || u == 0x002Eu16 || u == 0x002Cu16 || u == 0x003Au16 || u == 0x003Bu16
+        || u == 0x003Fu16 || u == 0x0021u16 || u == 0x2026u16 || u == 0x2014u16
+        || u == 0x2013u16
+}
+
+priv fn u64_to_u32_clamp(v: u64) -> u32 {
+    if v > 4294967295u64 { 4294967295u32 } else { v.to_u32() }
+}
+
+priv fn u16_slices_equal(a: [u16], a_start: u64, a_end: u64, b: [u16], b_start: u64, b_end: u64) -> bool {
+    let alen = a_end - a_start
+    let blen = b_end - b_start
+    if alen != blen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < alen {
+        if a[a_start + i] != b[b_start + i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn narration_reading(
+    text: str,
+    before: str,
+    after: str,
+    cast: bool,
+    readings: Map<str, str>,
+) -> Vec<NarrationPhrase> {
+    let phrases = books.narration.with_pronunciations(text, readings)
+    let original = books.narration.unicode.encode_utf16(text)
+    let orig_view: [u16] = original.view_of()
+    let directed = books.narration.performance.direct(text, before, after, move phrases, cast)
+    let out: Vec<NarrationPhrase> = Vec.with_capacity<NarrationPhrase>(directed.len())
+    for part in move directed {
+        let spoken_u16 = books.narration.unicode.encode_utf16(part.phrase.spoken)
+        let sp_view: [u16] = spoken_u16.view_of()
+        let spans: Vec<NarrationSpan> = Vec.with_capacity<NarrationSpan>(part.phrase.spans.len())
+        for span in part.phrase.spans {
+            let src_start = if span.source_start <= orig_view.len { span.source_start } else { orig_view.len }
+            let src_end = if span.source_end <= orig_view.len { span.source_end } else { orig_view.len }
+            let utt_start = if span.spoken_start <= sp_view.len { span.spoken_start } else { sp_view.len }
+            let utt_end = if span.spoken_end <= sp_view.len { span.spoken_end } else { sp_view.len }
+            let src_len = if src_end >= src_start { src_end - src_start } else { 0u64 }
+            let utt_len = if utt_end >= utt_start { utt_end - utt_start } else { 0u64 }
+            let verbatim = src_end >= src_start && utt_end >= utt_start
+                && u16_slices_equal(orig_view, src_start, src_end, sp_view, utt_start, utt_end)
+            let m_start = u64_to_u32_clamp(span.source_start)
+            let m_end = u64_to_u32_clamp(span.source_end)
+            let m_sp_start = u64_to_u32_clamp(span.spoken_start)
+            let m_sp_end = u64_to_u32_clamp(span.spoken_end)
+            let m_verbatim = verbatim
+
+            // Keep unchanged quotation marks and end punctuation outside
+            // a replacement's word highlight. The complete phrase still
+            // covers them, and the reported offsets remain in UTF-16.
+            if !m_verbatim {
+                let min_len = if src_len < utt_len { src_len } else { utt_len }
+                let lead: u64 = 0u64
+                while lead < min_len {
+                    let l = orig_view[src_start + lead]
+                    let r = sp_view[utt_start + lead]
+                    if l == r && is_trim_punct_u16(l) {
+                        lead += 1u64
+                    } else {
+                        break
+                    }
+                }
+                let trail: u64 = 0u64
+                while trail < min_len {
+                    let l = orig_view[src_end - 1u64 - trail]
+                    let r = sp_view[utt_end - 1u64 - trail]
+                    if l == r && is_trim_punct_u16(l) {
+                        trail += 1u64
+                    } else {
+                        break
+                    }
+                }
+                if lead + trail < min_len {
+                    let lead32 = u64_to_u32_clamp(lead)
+                    let trail32 = u64_to_u32_clamp(trail)
+                    if lead32 != 0u32 {
+                        spans.push(NarrationSpan {
+                            start: m_start,
+                            end: m_start + lead32,
+                            spoken_start: m_sp_start,
+                            spoken_end: m_sp_start + lead32,
+                            verbatim: true,
+                        })
+                        m_start += lead32
+                        m_sp_start += lead32
+                    }
+                    if trail32 != 0u32 {
+                        spans.push(NarrationSpan {
+                            start: m_start,
+                            end: m_end - trail32,
+                            spoken_start: m_sp_start,
+                            spoken_end: m_sp_end - trail32,
+                            verbatim: m_verbatim,
+                        })
+                        m_start = m_end - trail32
+                        m_sp_start = m_sp_end - trail32
+                        m_verbatim = true
+                    }
+                }
+            }
+            spans.push(NarrationSpan {
+                start: m_start,
+                end: m_end,
+                spoken_start: m_sp_start,
+                spoken_end: m_sp_end,
+                verbatim: m_verbatim,
+            })
+        }
+        out.push(NarrationPhrase {
+            spoken: part.phrase.spoken,
+            spans,
+            speaker: part.speaker,
+            pace: part.pace,
+            gain_db: part.gain_db,
+            pause_ms: part.pause_ms,
+        })
+    }
+    out
+}
+
+/// Turn a bounded excerpt into English utterances without losing the connection to the page.
+/// All positions use TextKit's UTF-16 units. A spoken expansion, e.g. “five dollars”, points
+/// back to the single printed token “$5”.
+namespace books.narration
+
+pub const LIMIT: u64 = 210u64
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub source_start: u64
+    pub source_end: u64
+    pub spoken_start: u64
+    pub spoken_end: u64
+}
+
+@derive(Eq, Show)
+pub struct Phrase {
+    pub spoken: str
+    pub spans: Vec<Span>
+}
+
+pub struct Word {
+    pub text: str
+    pub source_start: u64
+    pub source_end: u64
+}
+
+pub fn phrases(text: str) -> Vec<Phrase> {
+    let empty: Map<str, str> = Map.new<str, str>()
+    with_pronunciations(text, empty)
+}
+
+priv fn is_line_sep_char(c: u32) -> bool {
+    c == 0x0Au32 || c == 0x0Du32 || c == 0x2028u32 || c == 0x2029u32 || c == 0xFFFCu32
+}
+
+/// Match before expanding numbers or abbreviations. A correction is a single mapped
+/// token even if either spelling contains several words.
+pub fn with_pronunciations(text: str, corrections: Map<str, str>) -> Vec<Phrase> {
+    let readings = books.narration.readings.Readings.new(corrections)
+    let result: Vec<Phrase> = []
+    let start: u64 = 0u64
+    let tlen = text.len()
+    let line_start: u64 = 0u64
+    while line_start < tlen {
+        let p = line_start
+        while p < tlen {
+            let b = text.byte(p)
+            if b < 128u8 {
+                p += 1u64
+                if b == 0x0Au8 || b == 0x0Du8 {
+                    break
+                }
+            } else {
+                let d = std.text.decode_char(text, p)
+                p += d.len
+                if is_line_sep_char(d.c) {
+                    break
+                }
+            }
+        }
+        let line: view str = text[line_start..p]
+        let raw_words = tokenize(line, start)
+        let words = readings.separate_interruptions(move raw_words)
+        let wview: [Word] = words.view_of()
+        let sentence: Vec<Word> = []
+        let i: u64 = 0u64
+        while i < wview.len {
+            let first_idx = i
+            let (count, reading) = readings.lookup(wview, i)
+            i += count
+            let last_idx = i - 1u64
+            let prev: view str = if i >= 2u64 { core_view(wview[i - 2u64].text) } else { "" }
+            let next: view str = if i < wview.len { core_view(wview[i].text) } else { "" }
+            let (spoken_default, end) = pronounce(wview[last_idx].text, prev, next)
+            let spoken = match reading {
+                .Some(correction) => {
+                    if !end && wview[last_idx].text.ends_with(".") && correction.ends_with(".") {
+                        correction[0..correction.len() - 1u64].clone()
+                    } else {
+                        correction
+                    }
+                }
+                .None => spoken_default
+            }
+            if cost(spoken) <= LIMIT {
+                sentence.push(Word {
+                    text: spoken,
+                    source_start: wview[first_idx].source_start,
+                    source_end: wview[last_idx].source_end,
+                })
+            } else {
+                // An unbroken token (OCR, a serial number) must never stall playback.
+                emit(mut result, sentence.view_of())
+                sentence.clear()
+                split_word(mut result, wview[first_idx])
+            }
+            if end {
+                emit(mut result, sentence.view_of())
+                sentence.clear()
+            }
+        }
+        emit(mut result, sentence.view_of())
+        start += books.narration.unicode.utf16_len(line)
+        line_start = p
+    }
+    result
+}
+
+/// A numeric reference may contain spaces. Keep editorial insertions and bracketed years.
+priv fn citation(text: str, from: u64) -> Option<u64> {
+    let n = text.len()
+    let p = from
+    let chars_seen: u64 = 0u64
+    let found_end: Option<u64> = .None
+    while p < n && chars_seen < 64u64 {
+        let d = std.text.decode_char(text, p)
+        if d.c == 0x5Du32 {
+            found_end = .Some(p)
+            break
+        }
+        p += d.len
+        chars_seen += 1u64
+    }
+    let .Some(end_pos) = found_end else { return .None }
+    let inner_pos = from + 1u64
+    let numeric = false
+    let cur = inner_pos
+    while cur < end_pos {
+        // Skip separators: ',', ';', '–' (U+2013), '-', ' '
+        let part_start = cur
+        while cur < end_pos {
+            let b = text.byte(cur)
+            if b == ',' || b == ';' || b == '-' || b == ' ' {
+                break
+            }
+            if b >= 128u8 {
+                let d = std.text.decode_char(text, cur)
+                if d.c == 0x2013u32 {
+                    break
+                }
+                cur += d.len
+            } else {
+                cur += 1u64
+            }
+        }
+        let part_len = cur - part_start
+        if part_len > 0u64 {
+            if part_len > 3u64 {
+                return .None
+            }
+            let k = part_start
+            while k < cur {
+                if !std.text.is_ascii_digit(text.byte(k)) {
+                    return .None
+                }
+                k += 1u64
+            }
+            numeric = true
+        }
+        if cur < end_pos {
+            let b = text.byte(cur)
+            if b < 128u8 {
+                cur += 1u64
+            } else {
+                cur += std.text.decode_char(text, cur).len
+            }
+        }
+    }
+    if numeric { .Some(end_pos + 1u64 - from) } else { .None }
+}
+
+priv fn parse_rust_usize(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let start: u64 = if s.byte(0) == '+' { 1u64 } else { 0u64 }
+    if start >= s.len() {
+        return false
+    }
+    let i = start
+    while i < s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    let slice: view str = s[start..s.len()]
+    try {
+        let _ = std.text.parse_u64(slice)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+        std.Overflow { .. } => false
+    }
+}
+
+priv fn is_hidden_format_char(c: u32) -> bool {
+    c == 0xADu32 || c == 0x200Bu32 || c == 0x2060u32 || c == 0x2063u32
+        || c == 0xFEFFu32 || c == 0x200Eu32 || c == 0x200Fu32
+}
+
+priv fn tokenize(line: str, base: u64) -> Vec<Word> {
+    let words: Vec<Word> = []
+    let word = std.text.Builder.new()
+    let cursor = base
+    let src_start = base
+    let src_end = base
+    let n = line.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let d = std.text.decode_char(line, pos)
+        let c = d.c
+        if c == 0x5Bu32 {
+            if citation(line, pos) is .Some(bytes) {
+                let cited: view str = line[pos..pos + bytes]
+                cursor += books.narration.unicode.utf16_len(cited)
+                pos += bytes
+                continue
+            }
+        }
+        pos += d.len
+        let u16_c = books.narration.unicode.char_utf16_len(c)
+        if books.narration.unicode.is_whitespace(c) || c == 0xFFFCu32 {
+            if c == 0x09u32 && words.is_empty() && word.len() >= 2u64 && word.byte(word.len() - 1u64) == '.' {
+                let w_str = word.to_str()
+                let stem: view str = w_str[0..w_str.len() - 1u64]
+                if parse_rust_usize(stem) {
+                    word.truncate(word.len() - 1u64)
+                    word.push_byte(',')
+                }
+            }
+            if !word.is_empty() {
+                let w = word.finish()
+                word = std.text.Builder.new()
+                push_word(mut words, move w, src_start, src_end)
+            }
+        } else if !books.narration.unicode.is_control(c) && !is_hidden_format_char(c) {
+            if word.is_empty() {
+                src_start = cursor
+            }
+            let _ = word.push_scalar(c)
+            src_end = cursor + u16_c
+        }
+        cursor += u16_c
+    }
+    if !word.is_empty() {
+        push_word(mut words, word.finish(), src_start, src_end)
+    }
+    words
+}
+
+priv fn starts_with_ignore_ascii_case(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if std.text.ascii_lower(s.byte(i)) != std.text.ascii_lower(prefix.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_url_body(body: str) -> bool {
+    starts_with_ignore_ascii_case(body, "https://")
+        || starts_with_ignore_ascii_case(body, "http://")
+        || starts_with_ignore_ascii_case(body, "www.")
+        || starts_with_ignore_ascii_case(body, "mailto:")
+}
+
+priv fn push_word(mut words: Vec<Word>, move text: str, source_start: u64, source_end: u64) {
+    let body: view str = core_view(text)
+    if is_url_body(body) {
+        // Omit the address, but retain the stop that belongs to the sentence.
+        if !words.is_empty() {
+            if books.narration.unicode.last_char(text) is .Some(c) {
+                if c == '.' || c == '?' || c == '!' || c == ',' || c == ';' {
+                    let last_idx = words.len() - 1u64
+                    let last_txt: view str = words[last_idx].text
+                    if !last_txt.ends_with(".") && !last_txt.ends_with("?") && !last_txt.ends_with("!") {
+                        let new_txt = last_txt.to_owned()
+                        new_txt.push(std.text.from_scalar(c))
+                        let popped: Option<Word> = try {
+                            Option<Word>.Some(words.pop()?)
+                        } catch {
+                            NotFound => Option<Word>.None
+                        }
+                        if popped is .Some(prev) {
+                            words.push(Word {
+                                text: new_txt,
+                                source_start: prev.source_start,
+                                source_end: prev.source_end,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    } else if !words.is_empty() && books.narration.numbers.scaled_price(core_view(words[words.len() - 1u64].text), body) {
+        let popped: Option<Word> = try {
+            Option<Word>.Some(words.pop()?)
+        } catch {
+            NotFound => Option<Word>.None
+        }
+        if popped is .Some(prev) {
+            let combined = prev.text
+            combined.push(" ")
+            combined.push(text)
+            words.push(Word {
+                text: combined,
+                source_start: prev.source_start,
+                source_end,
+            })
+        }
+    } else if text != "•" {
+        words.push(Word { text, source_start, source_end })
+    }
+}
+
+priv fn is_leading_quote_char(c: u32) -> bool {
+    c == 0x201Cu32 || c == 0x2018u32 || c == 0x22u32 || c == 0x27u32
+        || c == 0x28u32 || c == 0x5Bu32 || c == 0xABu32
+}
+
+priv fn is_trailing_core_char(c: u32) -> bool {
+    c == 0x2Eu32 || c == 0x2Cu32 || c == 0x3Bu32 || c == 0x3Au32
+        || c == 0x21u32 || c == 0x3Fu32 || c == 0x2026u32
+        || c == 0x201Du32 || c == 0x2019u32 || c == 0x22u32 || c == 0x27u32
+        || c == 0x29u32 || c == 0x5Du32 || c == 0xBBu32
+}
+
+pub fn unquoted_view(text: str) -> view str {
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(text, i)
+        if is_leading_quote_char(d.c) {
+            i += d.len
+        } else {
+            break
+        }
+    }
+    text[i..n]
+}
+
+pub fn core_view(text: str) -> view str {
+    let u: view str = unquoted_view(text)
+    let e = u.len()
+    while e > 0u64 {
+        let prev = std.text.char_start_before(u, e)
+        let d = std.text.decode_char(u, prev)
+        if is_trailing_core_char(d.c) {
+            e = prev
+        } else {
+            break
+        }
+    }
+    u[0..e]
+}
+
+priv fn starts_with_upper(s: str) -> bool {
+    if books.narration.unicode.first_char(s) is .Some(c) {
+        books.narration.unicode.is_uppercase(c)
+    } else {
+        false
+    }
+}
+
+priv fn starts_with_lower(s: str) -> bool {
+    if books.narration.unicode.first_char(s) is .Some(c) {
+        books.narration.unicode.is_lowercase(c)
+    } else {
+        false
+    }
+}
+
+priv fn starts_with_ascii_digit(s: str) -> bool {
+    !s.is_empty() && std.text.is_ascii_digit(s.byte(0))
+}
+
+priv fn ends_with_ascii_digit(s: str) -> bool {
+    !s.is_empty() && std.text.is_ascii_digit(s.byte(s.len() - 1u64))
+}
+
+priv fn abbreviation(body: str, prev: str, next: str) -> Option<str> {
+    if body == "Dr" { return .Some("Doctor") }
+    if body == "Mr" { return .Some("Mister") }
+    if body == "Mrs" { return .Some("Missus") }
+    if body == "Ms" { return .Some("Miz") }
+    if body == "Prof" { return .Some("Professor") }
+    if body == "Rev" { return .Some("Reverend") }
+    if body == "Capt" { return .Some("Captain") }
+    if body == "Lt" { return .Some("Lieutenant") }
+    if body == "Gen" { return .Some("General") }
+    if body == "Col" { return .Some("Colonel") }
+    if body == "Jr" { return .Some("Junior") }
+    if body == "Sr" { return .Some("Senior") }
+    if body == "St" && starts_with_upper(next) { return .Some("Saint") }
+    if body == "e.g" || body == "E.g" { return .Some("for example") }
+    if body == "i.e" || body == "I.e" { return .Some("that is") }
+    if body == "etc" { return .Some("et cetera") }
+    if body == "vs" { return .Some("versus") }
+    if body == "No" && starts_with_ascii_digit(next) { return .Some("number") }
+    if body == "Fig" && starts_with_ascii_digit(next) { return .Some("figure") }
+    if body == "pp" && starts_with_ascii_digit(next) { return .Some("pages") }
+    if starts_with_ascii_digit(next) {
+        if books.narration.numbers.month(body) is .Some(m) {
+            return .Some(m)
+        }
+    }
+    if ends_with_ascii_digit(prev) {
+        return books.narration.numbers.meridiem(body)
+    }
+    .None
+}
+
+priv fn is_dotted_initialism(body: str) -> bool {
+    if !body.contains(".") {
+        return false
+    }
+    let parts = std.text.split(body, ".")
+    for p in parts {
+        if p.len() != 1u64 || !std.text.is_ascii_upper(p.byte(0)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_sentence_starter_after_initialism(next: str) -> bool {
+    next == "I" || next == "He" || next == "She" || next == "They"
+        || next == "It" || next == "We" || next == "The" || next == "Then"
+        || next == "But" || next == "This"
+}
+
+priv fn is_terminal_abbr(body: str) -> bool {
+    body == "Jr" || body == "Sr" || body == "etc"
+        || body == "a.m" || body == "p.m" || body == "A.M" || body == "P.M"
+}
+
+priv fn contains_stop_punct(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if d.c == 0x2Eu32 || d.c == 0x3Fu32 || d.c == 0x21u32 || d.c == 0x2026u32 {
+            return true
+        }
+        i += d.len
+    }
+    false
+}
+
+priv fn contains_reporting_close(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if d.c == 0x201Du32 || d.c == 0x2019u32 || d.c == 0x22u32 || d.c == 0x27u32 || d.c == 0x2026u32 {
+            return true
+        }
+        i += d.len
+    }
+    false
+}
+
+priv fn ends_with_cjk_stop(s: str) -> bool {
+    if books.narration.unicode.last_char(s) is .Some(c) {
+        c == 0x3002u32 || c == 0xFF1Fu32 || c == 0xFF01u32
+    } else {
+        false
+    }
+}
+
+priv fn pronounce(text: str, prev: str, next: str) -> (str, bool) {
+    let body: view str = core_view(text)
+    let prefix_len = text.len() - unquoted_view(text).len()
+    let after_start = prefix_len + body.len()
+    let after: view str = text[after_start..text.len()]
+    let dot = after.starts_with(".") && !after.starts_with("..")
+    let end = contains_stop_punct(after) || ends_with_cjk_stop(text)
+    let spoken: Option<str> = .None
+    if dot && abbreviation(body, prev, next) is .Some(expansion) {
+        spoken = .Some(expansion)
+        end = next.is_empty() || (is_terminal_abbr(body) && starts_with_upper(next))
+    } else if is_dotted_initialism(body) {
+        // Keep dotted letters as a unit. The voice hears "A I" as an article and a pronoun.
+        end = dot && (next.is_empty() || is_sentence_starter_after_initialism(next))
+    } else if dot && body.len() == 1u64 && starts_with_upper(body) && starts_with_upper(next) {
+        // Initials stay attached to the name and retain their periods for the phonemizer.
+        end = false
+    } else if ends_with_ascii_digit(prev) && books.narration.numbers.meridiem(body) is .Some(period) {
+        spoken = .Some(period)
+    } else if body == "&" {
+        spoken = .Some("and")
+    } else {
+        spoken = books.narration.numbers.number(body, prev, next)
+    }
+    // A reporting clause belongs to the same breath as the dialogue it follows.
+    if starts_with_lower(next) && (contains_reporting_close(after) || after.starts_with("...")) {
+        end = false
+    }
+    match spoken {
+        .Some(sp) => {
+            let final_after: view str = if dot && !end && !sp.contains(".") {
+                after[1..after.len()]
+            } else {
+                after
+            }
+            let prefix: view str = text[0..prefix_len]
+            ("$prefix$sp$final_after", end)
+        }
+        .None => (text.clone(), end)
+    }
+}
+
+/// Reserve extra room for digits and initialisms the voice may expand into many phonemes.
+pub fn cost(text: str) -> u64 {
+    let total: u64 = 0u64
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b < 128u8 {
+            if std.text.is_ascii_digit(b) {
+                total += 5u64
+            } else if std.text.is_ascii_upper(b) {
+                total += 2u64
+            } else {
+                total += 1u64
+            }
+            i += 1u64
+        } else {
+            let d = std.text.decode_char(text, i)
+            total += books.narration.unicode.char_utf16_len(d.c)
+            i += d.len
+        }
+    }
+    total
+}
+
+priv fn ends_with_clause_punct(text: str) -> bool {
+    let e = text.len()
+    while e > 0u64 {
+        let prev = std.text.char_start_before(text, e)
+        let d = std.text.decode_char(text, prev)
+        if d.c == 0x201Du32 || d.c == 0x22u32 || d.c == 0x29u32 {
+            e = prev
+        } else {
+            break
+        }
+    }
+    if e == 0u64 {
+        return false
+    }
+    let last_start = std.text.char_start_before(text, e)
+    let c = std.text.decode_char(text, last_start).c
+    c == 0x2Cu32 || c == 0x3Bu32 || c == 0x3Au32 || c == 0x2014u32 || c == 0x2013u32
+}
+
+priv fn emit(mut result: Vec<Phrase>, words: [Word]) {
+    let offset: u64 = 0u64
+    while offset < words.len {
+        let used: u64 = 0u64
+        let count: u64 = 0u64
+        let clause: Option<u64> = .None
+        let idx = offset
+        while idx < words.len {
+            let add_space: u64 = if count > 0u64 { 1u64 } else { 0u64 }
+            used += add_space + cost(words[idx].text)
+            if used > LIMIT {
+                break
+            }
+            count += 1u64
+            if used >= LIMIT / 3u64 && ends_with_clause_punct(words[idx].text) {
+                clause = .Some(count)
+            }
+            idx += 1u64
+        }
+        // Untrusted safety bound: guarantee forward progress even if a single word somehow exceeded LIMIT.
+        if count == 0u64 {
+            count = 1u64
+        }
+        let remaining = words.len - offset
+        if count < remaining {
+            if clause is .Some(c) {
+                count = c
+            }
+        }
+        let spoken = std.text.Builder.new()
+        let spans: Vec<Span> = Vec.with_capacity<Span>(count)
+        let at: u64 = 0u64
+        let k: u64 = 0u64
+        while k < count {
+            let cur_w = words[offset + k]
+            if k > 0u64 && words[offset + k - 1u64].source_end < cur_w.source_start {
+                spoken.push_byte(' ')
+                at += 1u64
+            }
+            let sp_start = at
+            spoken.push_str(cur_w.text)
+            at += books.narration.unicode.utf16_len(cur_w.text)
+            spans.push(Span {
+                source_start: cur_w.source_start,
+                source_end: cur_w.source_end,
+                spoken_start: sp_start,
+                spoken_end: at,
+            })
+            k += 1u64
+        }
+        let spoken_str = spoken.finish()
+        if books.narration.unicode.has_alphanumeric(spoken_str) {
+            result.push(Phrase { spoken: spoken_str, spans })
+        }
+        offset += count
+    }
+}
+
+priv fn split_word(mut result: Vec<Phrase>, word: Word) {
+    let at = word.source_start
+    let part = std.text.Builder.new()
+    let used: u64 = 0u64
+    let n = word.text.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let next_pos = std.text.next_grapheme(word.text, pos)
+        // Safety bound: guarantee strict progress.
+        let end_pos = if next_pos > pos { next_pos } else { pos + std.text.decode_char(word.text, pos).len }
+        let cluster: view str = word.text[pos..end_pos]
+        let size = cost(cluster)
+        if used + size > LIMIT {
+            let p_str = part.finish()
+            part = std.text.Builder.new()
+            let end = at + books.narration.unicode.utf16_len(p_str)
+            if !p_str.is_empty() {
+                let one: [Word; 1] = [Word { text: p_str, source_start: at, source_end: end }]
+                emit(mut result, one)
+            }
+            at = end
+            used = 0u64
+        }
+        if size > LIMIT {
+            at += books.narration.unicode.utf16_len(cluster)
+        } else {
+            used += size
+            part.push_str(cluster)
+        }
+        pos = end_pos
+    }
+    if !part.is_empty() {
+        let one: [Word; 1] = [Word { text: part.finish(), source_start: at, source_end: word.source_end }]
+        emit(mut result, one)
+    }
+}

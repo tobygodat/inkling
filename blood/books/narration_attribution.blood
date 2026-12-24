@@ -1,0 +1,1328 @@
+/// Dialogue tag recognition and conservative named character attribution across at most one scene.
+namespace books.narration.tags
+
+pub struct TagMatch {
+    pub speaker: Option<str>
+    pub pronoun: Option<books.narration.verbs.PronounFamily>
+    pub tone: books.narration.verbs.DeliveryTone
+    pub range_start: u64
+    pub range_end: u64
+    pub continues_quote: bool
+    pub ambiguous: bool
+}
+
+priv fn has_negation_before(toks: [books.narration.names.Tok], verb_idx: u64) -> bool {
+    let lo = if verb_idx > 3u64 { verb_idx - 3u64 } else { 0u64 }
+    let i = lo
+    while i < verb_idx {
+        if toks[i].trail_punct.is_empty() && books.narration.verbs.is_negation_word(toks[i].core) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_and_or(word: str) -> bool {
+    let l = std.text.ascii_lower_str(word)
+    l == "and" || l == "or"
+}
+
+/// Check whether `toks[name_start..=name_end]` is part of a compound subject (`A and B` or `A or B`).
+priv fn is_compound_subject(para: str, toks: [books.narration.names.Tok], name_start: u64, name_end: u64) -> bool {
+    // Check right side: `<Name> and <Name>`
+    if name_end + 2u64 < toks.len
+        && is_and_or(toks[name_end + 1u64].core)
+        && (books.narration.names.match_name_forward(para, toks, name_end + 2u64).is_some()
+            || books.narration.verbs.pronoun_from_subject(toks[name_end + 2u64].core).is_some())
+    {
+        return true
+    }
+    // Check left side: `<Name> and <Name>`
+    if name_start >= 2u64
+        && is_and_or(toks[name_start - 1u64].core)
+        && toks[name_start - 1u64].trail_punct.is_empty()
+        && toks[name_start - 2u64].trail_punct.is_empty()
+        && (books.narration.names.match_name_backward(para, toks, name_start - 2u64).is_some()
+            || books.narration.verbs.pronoun_from_subject(toks[name_start - 2u64].core).is_some())
+    {
+        return true
+    }
+    false
+}
+
+priv fn contains_any_byte4(s: str, a: u8, b: u8, c: u8, d: u8) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ch = s.byte(i)
+        if ch == a || ch == b || ch == c || ch == d {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn contains_any_byte3(s: str, a: u8, b: u8, c: u8) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ch = s.byte(i)
+        if ch == a || ch == b || ch == c {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Find the byte offset of the first sentence end inside `s` (skipping abbreviation/initial dots).
+priv fn first_sentence_end(s: str, base: u64) -> u64 {
+    let toks = books.narration.names.tokenize_slice(s, base)
+    for tok in toks {
+        if contains_any_byte4(tok.trail_punct, '.', '!', '?', ';') {
+            return tok.end + tok.trail_punct.len()
+        }
+    }
+    base + s.len()
+}
+
+/// Find the byte offset in `s` where the final sentence begins (skipping abbreviation/initial dots).
+priv fn last_sentence_start(s: str, base: u64) -> u64 {
+    let toks = books.narration.names.tokenize_slice(s, base)
+    let len = toks.len()
+    let idx = len
+    while idx > 0u64 {
+        idx -= 1u64
+        if idx + 1u64 < len && contains_any_byte3(toks[idx].trail_punct, '.', '!', '?') {
+            return toks[idx + 1u64].start
+        }
+    }
+    base
+}
+
+priv fn ends_with_dash(s: str) -> bool {
+    s.ends_with("—") || s.ends_with("–")
+}
+
+priv fn starts_with_dash(s: str) -> bool {
+    s.starts_with("—") || s.starts_with("–")
+}
+
+priv fn post_continues_quote(
+    para: str,
+    sent_end: u64,
+    post_end: u64,
+    sent: str,
+    dash_interrupted: bool,
+) -> bool {
+    if dash_interrupted {
+        return true
+    }
+    let rest: view str = books.narration.unicode.trim_unicode_view(para[sent_end..post_end])
+    if !rest.is_empty() {
+        return false
+    }
+    let trimmed: view str = books.narration.unicode.trim_unicode_end_view(sent)
+    trimmed.ends_with(",") || trimmed.ends_with(";") || trimmed.ends_with(":")
+        || trimmed.ends_with("—") || trimmed.ends_with("–") || trimmed.ends_with(".")
+}
+
+pub fn parse_post_tag(
+    para: str,
+    post_start: u64,
+    post_end: u64,
+    quote_end_punct: Option<u32>,
+    followed_by_quote: bool,
+) -> Option<TagMatch> {
+    let slice: view str = para[post_start..post_end]
+    let trimmed_start: view str = books.narration.unicode.trim_unicode_start_view(slice)
+    if trimmed_start.is_empty() {
+        return .None
+    }
+    let trimmed_end: view str = books.narration.unicode.trim_unicode_end_view(slice)
+    let dash_interrupted = followed_by_quote && starts_with_dash(trimmed_start) && ends_with_dash(trimmed_end)
+
+    let raw_sent_end = first_sentence_end(slice, post_start)
+    let sent_end = if raw_sent_end < post_end { raw_sent_end } else { post_end }
+    let sent = para[post_start..sent_end].clone()
+    let toks_vec = books.narration.names.tokenize_slice(sent, post_start)
+    let toks: [books.narration.names.Tok] = toks_vec.view_of()
+    if toks.len == 0u64 {
+        return .None
+    }
+
+    let after_period = quote_end_punct == .Some(0x2Eu32) && !dash_interrupted
+
+    // If the quote ended with a period and the following clause ends with `,` or `:` right
+    // before another quote (e.g. `“First.” Elena said, “Second.”`), that clause introduces
+    // the NEXT quote rather than tagging the previous one.
+    let sent_trim_end: view str = books.narration.unicode.trim_unicode_end_view(sent)
+    let tail_trim: view str = books.narration.unicode.trim_unicode_view(para[sent_end..post_end])
+    if after_period
+        && followed_by_quote
+        && (sent_trim_end.ends_with(",") || sent_trim_end.ends_with(":"))
+        && tail_trim.is_empty()
+    {
+        return .None
+    }
+
+    // Skip up to 2 leading adverbs (e.g. `softly said Elena`)
+    let lead: u64 = 0u64
+    while lead < toks.len
+        && lead < 2u64
+        && books.narration.verbs.is_adverb_modifier(toks[lead].core)
+        && toks[lead].trail_punct.is_empty()
+    {
+        lead += 1u64
+    }
+
+    // Pattern 1: Inverted `<verb> [particle] [adv]* <Name|Pronoun>`
+    if lead < toks.len {
+        let verb_info: Option<books.narration.verbs.VerbInfo> = .None
+        let after_verb = lead + 1u64
+        if lead + 1u64 < toks.len && toks[lead].trail_punct.is_empty() {
+            if books.narration.verbs.is_phrasal_speech_verb(toks[lead].core, toks[lead + 1u64].core) is .Some(phrasal) {
+                verb_info = .Some(phrasal)
+                after_verb = lead + 2u64
+            }
+        }
+        if verb_info.is_none() {
+            verb_info = books.narration.verbs.classify_speech_verb(toks[lead].core)
+        }
+
+        if verb_info is .Some(info) {
+            if info.invertible && (!after_period || info.strict) && !has_negation_before(toks, lead) {
+                let subj_idx = after_verb
+                while subj_idx < toks.len
+                    && subj_idx < after_verb + 2u64
+                    && books.narration.verbs.is_adverb_modifier(toks[subj_idx].core)
+                    && toks[subj_idx].trail_punct.is_empty()
+                {
+                    subj_idx += 1u64
+                }
+                if subj_idx < toks.len {
+                    let tone = info.tone.combine(books.narration.verbs.tone_from_tag_text(sent))
+                    let continues = followed_by_quote
+                        && post_continues_quote(para, sent_end, post_end, sent, dash_interrupted)
+                    if books.narration.names.match_name_forward(para, toks, subj_idx) is .Some(nm) {
+                        let ambiguous = is_compound_subject(para, toks, subj_idx, nm.0 - 1u64)
+                        return .Some(TagMatch {
+                            speaker: if !ambiguous { .Some(nm.1) } else { .None },
+                            pronoun: .None,
+                            tone,
+                            range_start: post_start,
+                            range_end: sent_end,
+                            continues_quote: continues,
+                            ambiguous,
+                        })
+                    }
+                    if books.narration.verbs.pronoun_from_subject(toks[subj_idx].core) is .Some(pron) {
+                        return .Some(TagMatch {
+                            speaker: .None,
+                            pronoun: .Some(pron),
+                            tone,
+                            range_start: post_start,
+                            range_end: sent_end,
+                            continues_quote: continues,
+                            ambiguous: false,
+                        })
+                    }
+                    return .Some(TagMatch {
+                        speaker: .None,
+                        pronoun: .None,
+                        tone,
+                        range_start: post_start,
+                        range_end: sent_end,
+                        continues_quote: continues,
+                        ambiguous: false,
+                    })
+                }
+            }
+        }
+    }
+
+    // Pattern 2: Standard `<Name|Pronoun|Subject> [adv]* <verb> [particle]`
+    let has_subject = false
+    let subj_speaker: Option<str> = .None
+    let subj_pronoun: Option<books.narration.verbs.PronounFamily> = .None
+    let v_idx: u64 = 0u64
+    let subj_ambiguous = false
+
+    if lead < toks.len {
+        if books.narration.names.match_name_forward(para, toks, lead) is .Some(nm) {
+            has_subject = true
+            let ambig = is_compound_subject(para, toks, lead, nm.0 - 1u64)
+            if ambig {
+                let v = nm.0
+                if v + 1u64 < toks.len && is_and_or(toks[v].core) {
+                    v += 1u64
+                    if books.narration.names.match_name_forward(para, toks, v) is .Some(nm2) {
+                        v = nm2.0
+                    } else {
+                        v += 1u64
+                    }
+                }
+                v_idx = v
+                subj_ambiguous = true
+            } else {
+                subj_speaker = .Some(nm.1)
+                v_idx = nm.0
+            }
+        } else if books.narration.verbs.pronoun_from_subject(toks[lead].core) is .Some(pron) {
+            has_subject = true
+            subj_pronoun = .Some(pron)
+            v_idx = lead + 1u64
+        }
+    }
+
+    if has_subject {
+        let negated = false
+        let scan_limit = if v_idx + 3u64 < toks.len { v_idx + 3u64 } else { toks.len }
+        while v_idx < scan_limit {
+            if books.narration.verbs.is_negation_word(toks[v_idx].core) {
+                negated = true
+                break
+            }
+            if books.narration.verbs.is_adverb_modifier(toks[v_idx].core) && toks[v_idx].trail_punct.is_empty() {
+                v_idx += 1u64
+                continue
+            }
+            break
+        }
+        if !negated && v_idx < toks.len {
+            let verb_info: Option<books.narration.verbs.VerbInfo> = .None
+            if v_idx + 1u64 < toks.len && toks[v_idx].trail_punct.is_empty() {
+                if books.narration.verbs.is_phrasal_speech_verb(toks[v_idx].core, toks[v_idx + 1u64].core) is .Some(phrasal) {
+                    verb_info = .Some(phrasal)
+                }
+            }
+            if verb_info.is_none() {
+                if books.narration.verbs.classify_speech_verb(toks[v_idx].core) is .Some(info) {
+                    verb_info = .Some(info)
+                } else if dash_interrupted && books.narration.verbs.is_dash_pause_verb(toks[v_idx].core) {
+                    verb_info = .Some(books.narration.verbs.VerbInfo {
+                        tone: .Hesitant,
+                        strict: true,
+                        invertible: false,
+                        takes_addressee: false,
+                    })
+                }
+            }
+            if verb_info is .Some(info) {
+                if !after_period || info.strict {
+                    let tone = info.tone.combine(books.narration.verbs.tone_from_tag_text(sent))
+                    let continues = followed_by_quote
+                        && post_continues_quote(para, sent_end, post_end, sent, dash_interrupted)
+                    return .Some(TagMatch {
+                        speaker: if subj_ambiguous { .None } else { subj_speaker },
+                        pronoun: if subj_ambiguous { .None } else { subj_pronoun },
+                        tone,
+                        range_start: post_start,
+                        range_end: sent_end,
+                        continues_quote: continues,
+                        ambiguous: subj_ambiguous,
+                    })
+                }
+            }
+        }
+    }
+
+    // Unnamed NP tag like `the captain whispered.` -> no speaker, still captures tag range & tone.
+    if !after_period {
+        let max_idx = if toks.len < 5u64 { toks.len } else { 5u64 }
+        let idx: u64 = 0u64
+        while idx < max_idx {
+            if books.narration.verbs.is_negation_word(toks[idx].core) {
+                return .None
+            }
+            if idx > 0u64 {
+                if books.narration.verbs.classify_speech_verb(toks[idx].core) is .Some(info) {
+                    let tone = info.tone.combine(books.narration.verbs.tone_from_tag_text(sent))
+                    let continues = followed_by_quote
+                        && post_continues_quote(para, sent_end, post_end, sent, dash_interrupted)
+                    return .Some(TagMatch {
+                        speaker: .None,
+                        pronoun: .None,
+                        tone,
+                        range_start: post_start,
+                        range_end: sent_end,
+                        continues_quote: continues,
+                        ambiguous: false,
+                    })
+                }
+            }
+            idx += 1u64
+        }
+    }
+
+    .None
+}
+
+/// Verify that every token between a pre-quote speech verb and the opening quote is
+/// only an allowed addressee, adverb, or short prepositional modifier.
+priv fn valid_pre_tag_tail(
+    para: str,
+    toks: [books.narration.names.Tok],
+    tail_start: u64,
+    info: books.narration.verbs.VerbInfo,
+) -> bool {
+    let i = tail_start
+    if i >= toks.len {
+        return true
+    }
+    if info.takes_addressee {
+        if books.narration.verbs.is_object_pronoun(toks[i].core) {
+            i += 1u64
+        } else if books.narration.names.match_name_forward(para, toks, i) is .Some(nm) {
+            i = nm.0
+        }
+    }
+    while i < toks.len {
+        let w: view str = toks[i].core
+        if books.narration.verbs.is_adverb_modifier(w) {
+            i += 1u64
+            continue
+        }
+        if books.narration.verbs.is_preposition(w) {
+            i += 1u64
+            let obj_len: u64 = 0u64
+            while i < toks.len && obj_len < 4u64 {
+                if books.narration.verbs.is_preposition(toks[i].core) {
+                    break
+                }
+                i += 1u64
+                obj_len += 1u64
+            }
+            if obj_len == 0u64 {
+                return false
+            }
+            continue
+        }
+        return false
+    }
+    true
+}
+
+pub fn parse_pre_tag(
+    para: str,
+    pre_start: u64,
+    pre_end: u64,
+    allow_colon_only_end: bool,
+) -> Option<TagMatch> {
+    let slice: view str = para[pre_start..pre_end]
+    let trimmed: view str = books.narration.unicode.trim_unicode_end_view(slice)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let ends_comma_or_colon = trimmed.ends_with(",") || trimmed.ends_with(":")
+        || trimmed.ends_with("—") || trimmed.ends_with("–")
+    let ends_sentence_stop = trimmed.ends_with(".") || trimmed.ends_with("!") || trimmed.ends_with("?")
+    if ends_sentence_stop {
+        return .None
+    }
+    if allow_colon_only_end && !trimmed.ends_with(":") {
+        return .None
+    }
+
+    let sent_start = last_sentence_start(slice, pre_start)
+    let sent = para[sent_start..pre_end].clone()
+    let toks_vec = books.narration.names.tokenize_slice(sent, sent_start)
+    let toks: [books.narration.names.Tok] = toks_vec.view_of()
+    if toks.len == 0u64 {
+        return .None
+    }
+
+    let found_verb = false
+    let v_idx: u64 = 0u64
+    let v_info = books.narration.verbs.VerbInfo { tone: .Neutral, strict: false, invertible: false, takes_addressee: false }
+    let max_back = if toks.len > 7u64 { toks.len - 7u64 } else { 0u64 }
+
+    let i = toks.len
+    while i > max_back {
+        i -= 1u64
+        if i + 1u64 < toks.len {
+            if books.narration.verbs.is_phrasal_speech_verb(toks[i].core, toks[i + 1u64].core) is .Some(info) {
+                if valid_pre_tag_tail(para, toks, i + 2u64, info) {
+                    found_verb = true
+                    v_idx = i
+                    v_info = info
+                    break
+                }
+            }
+        }
+        if books.narration.verbs.classify_speech_verb(toks[i].core) is .Some(info) {
+            if !ends_comma_or_colon && (!info.strict || i + 1u64 != toks.len) {
+                continue
+            }
+            if valid_pre_tag_tail(para, toks, i + 1u64, info) {
+                found_verb = true
+                v_idx = i
+                v_info = info
+                break
+            }
+        }
+    }
+
+    if !found_verb {
+        return .None
+    }
+    if has_negation_before(toks, v_idx) {
+        return .None
+    }
+    let tone = v_info.tone.combine(books.narration.verbs.tone_from_tag_text(sent))
+
+    // Locate the subject before `v_idx`.
+    let s_end = v_idx
+    while s_end > 0u64
+        && books.narration.verbs.is_adverb_modifier(toks[s_end - 1u64].core)
+        && toks[s_end - 1u64].trail_punct.is_empty()
+    {
+        s_end -= 1u64
+    }
+
+    // Skip optional comma-delimited parenthetical (`Elena, smiling faintly, said,`)
+    if s_end > 0u64 && toks[s_end - 1u64].trail_punct.contains(",") {
+        let p = s_end - 1u64
+        let found_open: Option<u64> = .None
+        while p > 0u64 {
+            p -= 1u64
+            if toks[p].trail_punct.contains(",") {
+                found_open = .Some(p + 1u64)
+                break
+            }
+        }
+        if found_open is .Some(open) {
+            s_end = open
+        }
+    }
+
+    if s_end == 0u64 {
+        return .None
+    }
+
+    // Case A: Direct `<Name>` immediately before verb
+    if books.narration.names.match_name_backward(para, toks, s_end - 1u64) is .Some(nm) {
+        let ambiguous = is_compound_subject(para, toks, nm.0, s_end - 1u64)
+        return .Some(TagMatch {
+            speaker: if !ambiguous { .Some(nm.1) } else { .None },
+            pronoun: .None,
+            tone,
+            range_start: sent_start,
+            range_end: pre_end,
+            continues_quote: false,
+            ambiguous,
+        })
+    }
+
+    // Case B: Pronoun directly before verb (`she whispered,`)
+    if books.narration.verbs.pronoun_from_subject(toks[s_end - 1u64].core) is .Some(pron) {
+        return .Some(TagMatch {
+            speaker: .None,
+            pronoun: .Some(pron),
+            tone,
+            range_start: sent_start,
+            range_end: pre_end,
+            continues_quote: false,
+            ambiguous: false,
+        })
+    }
+
+    // Case C: Coordinated action + speech verb (`Elena turned to Marcus and whispered,`)
+    let prev_lower = std.text.ascii_lower_str(toks[s_end - 1u64].core)
+    if prev_lower == "and" || prev_lower == "then" || prev_lower == "but" {
+        let c: u64 = 0u64
+        let comma_pos: Option<u64> = .None
+        let k: u64 = 0u64
+        while k < s_end - 1u64 {
+            if toks[k].trail_punct.contains(",") {
+                comma_pos = .Some(k)
+                break
+            }
+            k += 1u64
+        }
+        if comma_pos is .Some(cp) {
+            if cp <= 4u64
+                && books.narration.names.match_name_forward(para, toks, 0u64).is_none()
+                && books.narration.verbs.pronoun_from_subject(toks[0].core).is_none()
+            {
+                c = cp + 1u64
+            }
+        }
+        while c < s_end - 1u64 && books.narration.verbs.is_adverb_modifier(toks[c].core) {
+            c += 1u64
+        }
+        if c < s_end - 1u64 {
+            if books.narration.names.match_name_forward(para, toks, c) is .Some(nm) {
+                let ambiguous = is_compound_subject(para, toks, c, nm.0 - 1u64)
+                return .Some(TagMatch {
+                    speaker: if !ambiguous { .Some(nm.1) } else { .None },
+                    pronoun: .None,
+                    tone,
+                    range_start: sent_start,
+                    range_end: pre_end,
+                    continues_quote: false,
+                    ambiguous,
+                })
+            }
+            if books.narration.verbs.pronoun_from_subject(toks[c].core) is .Some(pron) {
+                return .Some(TagMatch {
+                    speaker: .None,
+                    pronoun: .Some(pron),
+                    tone,
+                    range_start: sent_start,
+                    range_end: pre_end,
+                    continues_quote: false,
+                    ambiguous: false,
+                })
+            }
+        }
+    }
+
+    // Unnamed pre-quote tag
+    .Some(TagMatch {
+        speaker: .None,
+        pronoun: .None,
+        tone,
+        range_start: sent_start,
+        range_end: pre_end,
+        continues_quote: false,
+        ambiguous: false,
+    })
+}
+
+/// Attribute only supported names, looking across at most one scene.
+namespace books.narration.attribution
+
+priv struct PronounAnchor {
+    sole_name: Option<str>
+    family: Option<books.narration.verbs.PronounFamily>
+    ambiguous: bool
+}
+
+priv fn PronounAnchor.empty() -> PronounAnchor {
+    PronounAnchor { sole_name: .None, family: .None, ambiguous: false }
+}
+
+priv fn PronounAnchor.resolve(a: PronounAnchor, wanted: books.narration.verbs.PronounFamily) -> Option<str> {
+    if a.ambiguous {
+        return .None
+    }
+    if a.family == .Some(wanted) {
+        a.sole_name.clone()
+    } else {
+        .None
+    }
+}
+
+priv fn PronounAnchor.record_family(mut a: PronounAnchor, fam: books.narration.verbs.PronounFamily) {
+    match a.family {
+        .Some(existing) => {
+            if existing != fam {
+                a.ambiguous = true
+            }
+        }
+        .None => {
+            a.family = .Some(fam)
+        }
+    }
+}
+
+priv const SELF_REF_VERBS: [str; 19] = [
+    "shook", "shakes", "nodded", "nods", "tilted", "turned", "bowed",
+    "raised", "lowered", "rubbed", "closed", "opened", "folded",
+    "shrugged", "cleared", "held", "bit", "clenched", "rolled",
+]
+
+priv const SELF_REF_PARTS: [str; 14] = [
+    "head", "eyes", "hands", "hand", "arms", "fists", "shoulders",
+    "throat", "face", "lip", "lips", "breath", "eyebrows", "voice",
+]
+
+priv fn in_str_list(w: str, items: [str]) -> bool {
+    for it in items {
+        if w == it {
+            return true
+        }
+    }
+    false
+}
+
+/// "Ava shook her head" is useful evidence. "Ava looked at her watch"
+/// could be referring to someone else. Never scan across clauses for a match.
+priv fn self_reference(toks: [books.narration.names.Tok], from: u64) -> Option<books.narration.verbs.PronounFamily> {
+    if from + 2u64 > toks.len {
+        return .None
+    }
+    let verb = toks[from]
+    let pronoun = toks[from + 1u64]
+    let verb_starts_lower = match books.narration.unicode.first_char(verb.core) {
+        .Some(c) => books.narration.unicode.is_lowercase(c)
+        .None => false
+    }
+    if !verb.trail_punct.is_empty() || !verb_starts_lower {
+        return .None
+    }
+    let pronoun_text = std.text.ascii_lower_str(pronoun.core)
+    if pronoun_text == "himself" { return .Some(.He) }
+    if pronoun_text == "herself" { return .Some(.She) }
+    if pronoun_text == "themself" || pronoun_text == "themselves" { return .Some(.They) }
+
+    if !pronoun.trail_punct.is_empty() || !in_str_list(verb.core, SELF_REF_VERBS) {
+        return .None
+    }
+    if from + 2u64 >= toks.len {
+        return .None
+    }
+    if !in_str_list(toks[from + 2u64].core, SELF_REF_PARTS) {
+        return .None
+    }
+    if pronoun_text == "his" {
+        .Some(.He)
+    } else if pronoun_text == "her" {
+        .Some(.She)
+    } else if pronoun_text == "their" {
+        .Some(.They)
+    } else {
+        .None
+    }
+}
+
+priv fn has_sentence_punct(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '.' || b == '!' || b == '?' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn PronounAnchor.observe_text(mut a: PronounAnchor, text: str) {
+    let quotes = books.narration.quotes.parse_quotes(text, .None, .None, false)
+    let cursor: u64 = 0u64
+    let seg_starts: Vec<u64> = []
+    let seg_ends: Vec<u64> = []
+    for q in quotes {
+        if q.start > cursor {
+            seg_starts.push(cursor)
+            seg_ends.push(q.start)
+        }
+        cursor = q.end
+    }
+    if cursor < text.len() {
+        seg_starts.push(cursor)
+        seg_ends.push(text.len())
+    }
+
+    let si: u64 = 0u64
+    while si < seg_starts.len() {
+        let seg = text[seg_starts[si]..seg_ends[si]].clone()
+        let toks_vec = books.narration.names.tokenize_slice(seg, 0u64)
+        let toks: [books.narration.names.Tok] = toks_vec.view_of()
+        let i: u64 = 0u64
+        while i < toks.len {
+            if books.narration.names.match_name_forward(seg, toks, i) is .Some(nm) {
+                let end = nm.0
+                let name = nm.1
+                match a.sole_name {
+                    .Some(existing) => {
+                        if existing != name {
+                            a.ambiguous = true
+                        }
+                    }
+                    .None => {
+                        a.sole_name = .Some(name)
+                    }
+                }
+                if i == 0u64 || has_sentence_punct(toks[i - 1u64].trail_punct) {
+                    if books.narration.names.title_pronoun_family(toks[i].core) is .Some(fam) {
+                        a.record_family(fam)
+                    }
+                    if toks[end - 1u64].trail_punct.is_empty() {
+                        if self_reference(toks, end) is .Some(fam) {
+                            a.record_family(fam)
+                        }
+                    }
+                }
+                i = end
+                continue
+            }
+            i += 1u64
+        }
+        si += 1u64
+    }
+}
+
+pub struct QuoteRegion {
+    pub source_start: u64
+    pub source_end: u64
+    pub speaker: Option<str>
+    pub tone: books.narration.verbs.DeliveryTone
+}
+
+@derive(Copy, Eq, Show)
+pub struct TagRegion {
+    pub source_start: u64
+    pub source_end: u64
+    pub is_pre: bool
+    pub continues_after: bool
+    pub tone: books.narration.verbs.DeliveryTone
+}
+
+pub struct TextAnalysis {
+    pub quotes: Vec<QuoteRegion>
+    pub tags: Vec<TagRegion>
+    pub preceding: books.narration.verbs.DeliveryTone
+    pub following: books.narration.verbs.DeliveryTone
+    pub scene_break_after_text: bool
+    pub mid_paragraph_after: bool
+    pub after_starts_with_tag: bool
+    pub after_starts_with_dialogue: bool
+}
+
+priv struct OpenFromBefore {
+    kind: books.narration.quotes.QuoteKind
+    speaker: Option<str>
+    tone: books.narration.verbs.DeliveryTone
+}
+
+priv struct PreSpeaker {
+    speaker: str
+    tone: books.narration.verbs.DeliveryTone
+}
+
+priv struct AnalyzedQuote {
+    raw: books.narration.quotes.RawQuote
+    speaker: Option<str>
+    tone: books.narration.verbs.DeliveryTone
+    post_tag: Option<books.narration.tags.TagMatch>
+    pre_tag: Option<books.narration.tags.TagMatch>
+}
+
+priv fn replace_quote(mut v: Vec<AnalyzedQuote>, idx: u64, move val: AnalyzedQuote) -> Option<AnalyzedQuote> {
+    try {
+        Option<AnalyzedQuote>.Some(std.Vec.replace(mut v, idx, move val)?)
+    } catch {
+        NotFound => Option<AnalyzedQuote>.None
+    }
+}
+
+priv fn update_quote_speaker(
+    mut analyzed: Vec<AnalyzedQuote>,
+    idx: u64,
+    move new_sp: Option<str>,
+    extra_tone: books.narration.verbs.DeliveryTone,
+    override_speaker: bool,
+) {
+    let placeholder = AnalyzedQuote {
+        raw: analyzed[idx].raw,
+        speaker: .None,
+        tone: .Neutral,
+        post_tag: .None,
+        pre_tag: .None,
+    }
+    if replace_quote(mut analyzed, idx, move placeholder) is .Some(old) {
+        let speaker = if override_speaker { new_sp } else { old.speaker }
+        let updated = AnalyzedQuote {
+            raw: old.raw,
+            speaker,
+            tone: old.tone.combine(extra_tone),
+            post_tag: old.post_tag,
+            pre_tag: old.pre_tag,
+        }
+        let _ = replace_quote(mut analyzed, idx, move updated)
+    }
+}
+
+priv fn analyze_paragraph(
+    para: str,
+    open_from_before: Option<OpenFromBefore>,
+    pre_context_speaker: Option<PreSpeaker>,
+    move anchor_in: PronounAnchor,
+    next_para_first_char: Option<u32>,
+    mid_paragraph_continuation: bool,
+) -> (Vec<AnalyzedQuote>, PronounAnchor) {
+    let anchor = anchor_in
+    let open_kind: Option<books.narration.quotes.QuoteKind> = match open_from_before {
+        .Some(ofb) => .Some(ofb.kind)
+        .None => .None
+    }
+    let raw_quotes = books.narration.quotes.parse_quotes(
+        para,
+        open_kind,
+        next_para_first_char,
+        mid_paragraph_continuation,
+    )
+    let rlen = raw_quotes.len()
+    let analyzed: Vec<AnalyzedQuote> = Vec.with_capacity<AnalyzedQuote>(rlen)
+
+    let idx: u64 = 0u64
+    while idx < rlen {
+        let q = raw_quotes[idx]
+        let pre_start: u64 = if idx > 0u64 { raw_quotes[idx - 1u64].end } else { 0u64 }
+        let pre_end = q.start
+        let post_start = q.end
+        let post_end = if idx + 1u64 < rlen { raw_quotes[idx + 1u64].start } else { para.len() }
+
+        if pre_end > pre_start {
+            let local_seg: view str = para[pre_start..pre_end]
+            let fresh = PronounAnchor.empty()
+            fresh.observe_text(local_seg)
+            if fresh.sole_name.is_some() {
+                anchor = fresh
+            }
+        }
+
+        if q.ambiguous {
+            analyzed.push(AnalyzedQuote {
+                raw: q,
+                speaker: .None,
+                tone: .Neutral,
+                post_tag: .None,
+                pre_tag: .None,
+            })
+            idx += 1u64
+            continue
+        }
+
+        let pre_tag: Option<books.narration.tags.TagMatch> = if pre_end > pre_start {
+            books.narration.tags.parse_pre_tag(para, pre_start, pre_end, false)
+        } else {
+            .None
+        }
+        let post_tag: Option<books.narration.tags.TagMatch> = if post_end > post_start {
+            books.narration.tags.parse_post_tag(
+                para,
+                post_start,
+                post_end,
+                q.end_punct,
+                idx + 1u64 < rlen,
+            )
+        } else {
+            .None
+        }
+
+        let tone = books.narration.verbs.DeliveryTone.Neutral
+        let pre_ambig = false
+        let pre_sp: Option<str> = .None
+        let pre_pron: Option<books.narration.verbs.PronounFamily> = .None
+        if pre_tag is .Some(t) {
+            tone = tone.combine(t.tone)
+            pre_ambig = t.ambiguous
+            pre_sp = t.speaker.clone()
+            pre_pron = t.pronoun
+        }
+        let post_ambig = false
+        let post_sp: Option<str> = .None
+        let post_pron: Option<books.narration.verbs.PronounFamily> = .None
+        if post_tag is .Some(t) {
+            tone = tone.combine(t.tone)
+            post_ambig = t.ambiguous
+            post_sp = t.speaker.clone()
+            post_pron = t.pronoun
+        }
+
+        let speaker: Option<str> = if pre_ambig || post_ambig {
+            .None
+        } else {
+            match (pre_sp, post_sp) {
+                (.Some(a), .Some(b)) => if a == b { .Some(a) } else { .None }
+                (.Some(a), .None) => .Some(a)
+                (.None, .Some(b)) => .Some(b)
+                (.None, .None) => {
+                    let pron = if post_pron.is_some() { post_pron } else { pre_pron }
+                    match pron {
+                        .Some(p) => anchor.resolve(p)
+                        .None => .None
+                    }
+                }
+            }
+        }
+
+        analyzed.push(AnalyzedQuote {
+            raw: q,
+            speaker,
+            tone,
+            post_tag,
+            pre_tag,
+        })
+        idx += 1u64
+    }
+
+    // Apply incoming cross-paragraph continuation on quote 0 if no explicit local attribution.
+    if !analyzed.is_empty() {
+        let lead_ws = books.narration.unicode.trim_whitespace_start_idx(para)
+        if !analyzed[0].raw.ambiguous && analyzed[0].speaker.is_none() && analyzed[0].raw.start <= lead_ws {
+            let new_sp: Option<str> = .None
+            let extra_tone = books.narration.verbs.DeliveryTone.Neutral
+            let matched = false
+            if open_from_before is .Some(ofb) {
+                if ofb.speaker is .Some(sp) {
+                    new_sp = .Some(sp.clone())
+                    extra_tone = ofb.tone
+                    matched = true
+                }
+            }
+            if !matched {
+                if pre_context_speaker is .Some(pcs) {
+                    new_sp = .Some(pcs.speaker.clone())
+                    extra_tone = pcs.tone
+                    matched = true
+                }
+            }
+            if matched {
+                update_quote_speaker(mut analyzed, 0u64, move new_sp, extra_tone, true)
+            }
+        }
+    }
+
+    // Second pass: propagate speaker across interrupted / same-turn dialogue within the paragraph.
+    let alen = analyzed.len()
+    let pi: u64 = 0u64
+    while pi + 1u64 < alen {
+        let cur_continues = match analyzed[pi].post_tag {
+            .Some(t) => t.continues_quote && !t.ambiguous
+            .None => false
+        }
+        let can_propagate = analyzed[pi].speaker.is_some()
+            && !analyzed[pi].raw.ambiguous
+            && cur_continues
+        if can_propagate {
+            let nxt_pre_conflict = match analyzed[pi + 1u64].pre_tag {
+                .Some(t) => t.ambiguous || t.speaker.is_some()
+                .None => false
+            }
+            let nxt_post_conflict = match analyzed[pi + 1u64].post_tag {
+                .Some(t) => t.ambiguous || t.speaker.is_some()
+                .None => false
+            }
+            let next_has_conflict = analyzed[pi + 1u64].raw.ambiguous
+                || analyzed[pi + 1u64].speaker.is_some()
+                || nxt_pre_conflict
+                || nxt_post_conflict
+            if !next_has_conflict {
+                let sp = analyzed[pi].speaker.clone()
+                let t = analyzed[pi].tone
+                update_quote_speaker(mut analyzed, pi + 1u64, move sp, t, true)
+            }
+        }
+        pi += 1u64
+    }
+
+    // Update trailing anchor with narrative after the last quote.
+    let tail_start: u64 = if rlen > 0u64 { raw_quotes[rlen - 1u64].end } else { 0u64 }
+    if tail_start < para.len() {
+        let tail: view str = para[tail_start..para.len()]
+        let fresh = PronounAnchor.empty()
+        fresh.observe_text(tail)
+        if fresh.sole_name.is_some() {
+            anchor = fresh
+        }
+    }
+
+    (analyzed, anchor)
+}
+
+priv struct BeforeContext {
+    open_quote: Option<OpenFromBefore>
+    pre_speaker: Option<PreSpeaker>
+    anchor: PronounAnchor
+}
+
+priv fn analyze_before_context(
+    before: str,
+    mid_paragraph_before: bool,
+    first_para_first_char: Option<u32>,
+) -> BeforeContext {
+    let .Some(last_para) = books.narration.excerpt.last_prose_paragraph(before) else {
+        return BeforeContext { open_quote: .None, pre_speaker: .None, anchor: PronounAnchor.empty() }
+    }
+    let anchor = PronounAnchor.empty()
+    anchor.observe_text(last_para)
+
+    let (analyzed, next_anchor) = analyze_paragraph(
+        last_para,
+        .None,
+        .None,
+        move anchor,
+        first_para_first_char,
+        mid_paragraph_before,
+    )
+
+    // Case 1: `before` ends with an unclosed quote continuing into `text`
+    if !analyzed.is_empty() {
+        let last_i = analyzed.len() - 1u64
+        if analyzed[last_i].raw.unclosed {
+            if mid_paragraph_before {
+                return BeforeContext {
+                    open_quote: .Some(OpenFromBefore {
+                        kind: analyzed[last_i].raw.kind,
+                        speaker: analyzed[last_i].speaker.clone(),
+                        tone: analyzed[last_i].tone,
+                    }),
+                    pre_speaker: .None,
+                    anchor: next_anchor,
+                }
+            }
+            if first_para_first_char is .Some(fc) {
+                if analyzed[last_i].raw.kind.opens_char(fc) {
+                    let pre_sp: Option<PreSpeaker> = match analyzed[last_i].speaker {
+                        .Some(s) => .Some(PreSpeaker { speaker: s.clone(), tone: analyzed[last_i].tone })
+                        .None => .None
+                    }
+                    return BeforeContext {
+                        open_quote: .None,
+                        pre_speaker: pre_sp,
+                        anchor: next_anchor,
+                    }
+                }
+            }
+        }
+    }
+
+    // Case 2: `before` ends with an explicit pre-quote colon or mid-paragraph pre-tag.
+    let tail_start: u64 = if analyzed.is_empty() { 0u64 } else { analyzed[analyzed.len() - 1u64].raw.end }
+    if tail_start < last_para.len() {
+        let allow_colon_only = !mid_paragraph_before
+        if books.narration.tags.parse_pre_tag(last_para, tail_start, last_para.len(), allow_colon_only) is .Some(pre) {
+            if !pre.ambiguous {
+                if pre.speaker is .Some(sp) {
+                    return BeforeContext {
+                        open_quote: .None,
+                        pre_speaker: .Some(PreSpeaker { speaker: sp, tone: pre.tone }),
+                        anchor: next_anchor,
+                    }
+                }
+            }
+        }
+    }
+
+    BeforeContext { open_quote: .None, pre_speaker: .None, anchor: next_anchor }
+}
+
+priv fn lookahead_after_unclosed_quote(
+    after: str,
+    kind: books.narration.quotes.QuoteKind,
+) -> Option<PreSpeaker> {
+    let paras = books.narration.excerpt.first_prose_paragraphs(after)
+    let plen = paras.len()
+    let idx: u64 = 0u64
+    while idx < plen {
+        let p: view str = paras[idx]
+        if !kind.opens_with(p) {
+            break
+        }
+        let next_first: Option<u32> = if idx + 1u64 < plen {
+            books.narration.unicode.first_char(books.narration.unicode.trim_unicode_start_view(paras[idx + 1u64]))
+        } else {
+            .None
+        }
+        let (analyzed, _) = analyze_paragraph(p, .None, .None, PronounAnchor.empty(), next_first, false)
+        if !analyzed.is_empty() {
+            if analyzed[0].speaker is .Some(sp) {
+                return .Some(PreSpeaker { speaker: sp.clone(), tone: analyzed[0].tone })
+            }
+            if !analyzed[0].raw.unclosed {
+                break
+            }
+        } else {
+            break
+        }
+        idx += 1u64
+    }
+    .None
+}
+
+priv fn ends_with_line_break(s: str) -> bool {
+    match books.narration.unicode.last_char(s) {
+        .Some(c) => books.narration.excerpt.is_line_break_char(c)
+        .None => false
+    }
+}
+
+priv fn starts_with_line_break(s: str) -> bool {
+    match books.narration.unicode.first_char(s) {
+        .Some(c) => books.narration.excerpt.is_line_break_char(c)
+        .None => false
+    }
+}
+
+pub fn analyze_text(
+    text: str,
+    before: str,
+    after: str,
+    text_map: books.narration.excerpt.Utf16Map,
+) -> TextAnalysis {
+    let paras = books.narration.excerpt.split_paragraphs(text)
+    let plen = paras.len()
+    let last_scene_after = if plen > 0u64 { paras[plen - 1u64].scene_break_after } else { false }
+    let scene_break_after_text = books.narration.excerpt.after_starts_with_scene_break(after)
+        || last_scene_after
+        || (plen == 0u64 && books.narration.excerpt.gap_has_scene_break(text))
+
+    let mid_paragraph_before = !before.is_empty()
+        && !ends_with_line_break(before)
+        && !starts_with_line_break(text)
+    let mid_paragraph_after = !after.is_empty()
+        && !ends_with_line_break(text)
+        && !starts_with_line_break(after)
+        && !scene_break_after_text
+
+    let first_para_first_char: Option<u32> = if plen > 0u64 {
+        let p0 = paras[0]
+        books.narration.unicode.first_char(books.narration.unicode.trim_unicode_start_view(text[p0.start..p0.end]))
+    } else {
+        .None
+    }
+
+    let first_scene_before = if plen > 0u64 { paras[0].scene_break_before } else { false }
+    let bctx = if first_scene_before {
+        BeforeContext { open_quote: .None, pre_speaker: .None, anchor: PronounAnchor.empty() }
+    } else {
+        analyze_before_context(before, mid_paragraph_before, first_para_first_char)
+    }
+    let open_from_before = bctx.open_quote
+    let pre_ctx_speaker = bctx.pre_speaker
+    let anchor = bctx.anchor
+
+    let after_paras = books.narration.excerpt.first_prose_paragraphs(after)
+    let after_first_para: Option<str> = if after_paras.is_empty() { .None } else { .Some(after_paras[0].clone()) }
+    let after_first_char: Option<u32> = match after_first_para {
+        .Some(p) => books.narration.unicode.first_char(books.narration.unicode.trim_unicode_start_view(p))
+        .None => .None
+    }
+    let after_starts_with_dialogue = match after_first_char {
+        .Some(c) => c == 0x201Cu32 || c == 0x22u32 || c == 0xABu32 || c == 0x2018u32
+        .None => false
+    }
+
+    let quotes: Vec<QuoteRegion> = []
+    let tags: Vec<TagRegion> = []
+    let after_starts_with_tag = false
+
+    let p_idx: u64 = 0u64
+    while p_idx < plen {
+        let para_slice = paras[p_idx]
+        if para_slice.scene_break_before {
+            open_from_before = .None
+            pre_ctx_speaker = .None
+            anchor = PronounAnchor.empty()
+        }
+
+        let para_str: view str = text[para_slice.start..para_slice.end]
+        let next_first: Option<u32> = if p_idx + 1u64 < plen {
+            let next_p = paras[p_idx + 1u64]
+            if next_p.scene_break_before {
+                .None
+            } else {
+                books.narration.unicode.first_char(books.narration.unicode.trim_unicode_start_view(text[next_p.start..next_p.end]))
+            }
+        } else if !scene_break_after_text {
+            after_first_char
+        } else {
+            .None
+        }
+        let mid_after_here = (p_idx + 1u64 == plen) && mid_paragraph_after
+
+        let ofb_arg = std.mem.replace(mut open_from_before, .None)
+        let pre_arg = std.mem.replace(mut pre_ctx_speaker, .None)
+        let (analyzed, next_anchor) = analyze_paragraph(
+            para_str,
+            ofb_arg,
+            pre_arg,
+            move anchor,
+            next_first,
+            mid_after_here,
+        )
+
+        // Look ahead into `after` for the last paragraph of `text` if needed.
+        if p_idx + 1u64 == plen && !scene_break_after_text && !analyzed.is_empty() {
+            let last_i = analyzed.len() - 1u64
+            if analyzed[last_i].raw.unclosed && analyzed[last_i].speaker.is_none() && !mid_paragraph_after {
+                if lookahead_after_unclosed_quote(after, analyzed[last_i].raw.kind) is .Some(la) {
+                    update_quote_speaker(mut analyzed, last_i, .Some(la.speaker), la.tone, true)
+                }
+            } else if mid_paragraph_after && analyzed[last_i].raw.end == para_str.len() {
+                if after_first_para is .Some(after_line) {
+                    if books.narration.tags.parse_post_tag(after_line, 0u64, after_line.len(), analyzed[last_i].raw.end_punct, false) is .Some(post) {
+                        after_starts_with_tag = true
+                        let take_sp = analyzed[last_i].speaker.is_none() && !post.ambiguous
+                        update_quote_speaker(mut analyzed, last_i, move post.speaker, post.tone, take_sp)
+                    }
+                }
+            }
+        }
+
+        // Carry unclosed multi-paragraph quote state to next paragraph inside `text`.
+        if !analyzed.is_empty() && !para_slice.scene_break_after {
+            let last_i = analyzed.len() - 1u64
+            if analyzed[last_i].raw.unclosed {
+                if analyzed[last_i].speaker is .Some(s) {
+                    pre_ctx_speaker = .Some(PreSpeaker { speaker: s.clone(), tone: analyzed[last_i].tone })
+                }
+            }
+        }
+
+        for q in move analyzed {
+            let q_u16 = text_map.byte_range_to_u16(para_slice.start + q.raw.start, para_slice.start + q.raw.end)
+            if q.pre_tag is .Some(pre) {
+                let r_u16 = text_map.byte_range_to_u16(para_slice.start + pre.range_start, para_slice.start + pre.range_end)
+                tags.push(TagRegion {
+                    source_start: r_u16.0,
+                    source_end: r_u16.1,
+                    is_pre: true,
+                    continues_after: false,
+                    tone: pre.tone,
+                })
+            }
+            if q.post_tag is .Some(post) {
+                let r_u16 = text_map.byte_range_to_u16(para_slice.start + post.range_start, para_slice.start + post.range_end)
+                tags.push(TagRegion {
+                    source_start: r_u16.0,
+                    source_end: r_u16.1,
+                    is_pre: false,
+                    continues_after: post.continues_quote,
+                    tone: post.tone,
+                })
+            }
+            quotes.push(QuoteRegion {
+                source_start: q_u16.0,
+                source_end: q_u16.1,
+                speaker: q.speaker,
+                tone: q.tone,
+            })
+        }
+
+        anchor = next_anchor
+        p_idx += 1u64
+    }
+
+    let preceding = if !first_scene_before {
+        match books.narration.excerpt.last_prose_paragraph(before) {
+            .Some(lp) => books.narration.performance.prose_atmospheric_tone(lp)
+            .None => books.narration.verbs.DeliveryTone.Neutral
+        }
+    } else {
+        books.narration.verbs.DeliveryTone.Neutral
+    }
+    let following = match after_first_para {
+        .Some(af) => books.narration.performance.prose_atmospheric_tone(af)
+        .None => books.narration.verbs.DeliveryTone.Neutral
+    }
+
+    TextAnalysis {
+        quotes,
+        tags,
+        preceding,
+        following,
+        scene_break_after_text,
+        mid_paragraph_after,
+        after_starts_with_tag,
+        after_starts_with_dialogue,
+    }
+}
