@@ -408,6 +408,15 @@ extension PhoneSnapshots {
             }
         }
 
+        // Only when named: tabs changed faster than they land.
+        if wanted.contains("tab-fast") {
+            try film("tab-fast") {
+                tabLibrary.tap(); tabWriting.tap(); tabInbox.tap(); tabWriting.tap(); tabLibrary.tap()
+                usleep(600_000)
+                tabInbox.tap()
+                usleep(600_000)
+            }
+        }
         // Only when named: a sheet pulled down and let go, then pulled away.
         if wanted.contains("sheet-drag") {
             let addPt = spot(app.navigationBars.buttons["add"].exists ? app.navigationBars.buttons["add"] : app.buttons["add"])
