@@ -1,0 +1,298 @@
+/// Cross-reading CLI driver for `blood/rendering` vs Swift's `BookRenderStore`/`BookRenderCoordinator`.
+/// Proves folder names, file names, SHA-256 audio containers, and `manifest.json` match both ways.
+namespace compare_rendering
+
+priv const ALPHA_ID: str = "book-alpha"
+priv const BETA_ID: str = "book/\"beta\"\\é"
+priv const STALE_ID: str = "book-stale"
+
+priv fn seg_key(book_id: str, fp: str, ch: u64, off: u64) -> str {
+    "$book_id|$fp|seg-$ch.$off"
+}
+
+priv fn seg_audio(book_id: str, fp: str, ch: u64, off: u64) -> Vec<u8> {
+    // Distinct synthetic audio payload (pretend RIFF/WAV header + text payload).
+    let s = "RIFF-AUDIO:$book_id:$fp:$ch:$off"
+    std.bytes.of_str(s)
+}
+
+priv struct Spec {
+    book_id: str
+    fingerprint: str
+    chapters: Vec<u64>
+}
+
+priv struct Reg {
+    next_h: u64 = 1
+    specs: Map<str, Spec> = Map.new<str, Spec>()
+    handles: Map<u64, str> = Map.new<u64, str>()
+}
+
+priv layer DriverSource(reg: std.sync.Shared<std.sync.Mutex<Reg>>): rendering.BookSource {
+    fn open(book_id: str) -> Option<u64> {
+        std.sync.Shared.with_mutex(reg) { mut r =>
+            if !r.specs.contains(book_id) { return .None }
+            let h = r.next_h
+            r.next_h += 1
+            r.handles.insert(h, book_id.clone())
+            .Some(h)
+        }
+    }
+    fn close(handle: u64) {
+        std.sync.Shared.with_mutex(reg) { mut r => let _ = r.handles.remove(handle) }
+    }
+    fn info(handle: u64) -> Option<rendering.BookInfo> {
+        std.sync.Shared.with_mutex(reg) { r =>
+            let .Some(id) = r.handles.lookup(handle) else { return .None }
+            let .Some(sp) = r.specs.get_view(id) else { return .None }
+            .Some(rendering.BookInfo {
+                book_id: sp.book_id.clone(),
+                fingerprint: sp.fingerprint.clone(),
+                chapter_count: sp.chapters.len(),
+            })
+        }
+    }
+    fn next(handle: u64, chapter: u64, offset: u64) -> Option<rendering.RenderPiece> {
+        std.sync.Shared.with_mutex(reg) { r =>
+            let .Some(id) = r.handles.lookup(handle) else { return .None }
+            let .Some(sp) = r.specs.get_view(id) else { return .None }
+            if chapter >= sp.chapters.len() || offset >= sp.chapters[chapter] { return .None }
+            let key = seg_key(sp.book_id, sp.fingerprint, chapter, offset)
+            let payload = "$chapter:$offset"
+            .Some(rendering.RenderPiece { key, next_offset: offset + 1, needs_synthesis: true, payload })
+        }
+    }
+    fn chapter_length(handle: u64, chapter: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(reg) { r =>
+            let .Some(id) = r.handles.lookup(handle) else { return .None }
+            let .Some(sp) = r.specs.get_view(id) else { return .None }
+            if chapter >= sp.chapters.len() { return .None }
+            .Some(sp.chapters[chapter])
+        }
+    }
+}
+
+priv layer DriverSynth(reg: std.sync.Shared<std.sync.Mutex<Reg>>, made: std.sync.Shared<std.sync.Mutex<Vec<str>>>): rendering.Synthesizer {
+    fn synthesize(book_id: str, piece: rendering.RenderPiece, _cancel: rendering.CancelFlag) -> Vec<u8> fails { rendering.SynthError } {
+        std.sync.Shared.with_mutex(made) { mut m => m.push(piece.key.clone()) }
+        let fp = std.sync.Shared.with_mutex(reg) { r =>
+            match r.specs.get_view(book_id) {
+                .Some(sp) => sp.fingerprint.clone()
+                .None => ""
+            }
+        }
+        let parts = piece.payload.split(":")
+        let ch = std.num.parse_u64(parts[0]) ?? 0u64
+        let off = std.num.parse_u64(parts[1]) ?? 0u64
+        seg_audio(book_id, fp, ch, off)
+    }
+}
+
+priv fn wait_state(c: rendering.Coordinator, book_id: str, want: rendering.RenderState) -> bool needs { std.sys.Clock, host.Hash } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if c.status(book_id, .None) is .Some(st) {
+            if st.state == want { return true }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+    }
+    false
+}
+
+priv fn setup_specs(reg: std.sync.Shared<std.sync.Mutex<Reg>>) {
+    std.sync.Shared.with_mutex(reg) { mut r =>
+        r.specs.insert(ALPHA_ID.clone(), Spec { book_id: ALPHA_ID.clone(), fingerprint: "heart-v1", chapters: [2u64, 3u64] })
+        r.specs.insert(BETA_ID.clone(), Spec { book_id: BETA_ID.clone(), fingerprint: "bella-v2", chapters: [2u64] })
+        r.specs.insert(STALE_ID.clone(), Spec { book_id: STALE_ID.clone(), fingerprint: "old-fp", chapters: [1u64] })
+    }
+}
+
+priv fn write_partial(dir: str) needs { std.sys.Fs, std.sys.Clock, host.Hash } fails { rendering.StoreError } {
+    let ids = std.sync.Shared.new_mutex(100u64)
+    defer std.sync.Shared.release_mutex(move ids)
+    provide { rendering.FixedStorage(.Some(9223372036854775807i64)), rendering.SeqRunIds(ids) } {
+        let store = rendering.Store.new(dir, 10_485_760, 0)
+
+        // 1. ALPHA_ID: 3 of 5 segments rendered, then paused at (1, 1).
+        let a = store.start(ALPHA_ID, "heart-v1", 2)?
+        let _ = store.advance(ALPHA_ID, a.run, 0, 1, 0.5, .Some(rendering.AudioPiece { key: seg_key(ALPHA_ID, "heart-v1", 0, 0), data: seg_audio(ALPHA_ID, "heart-v1", 0, 0) }), .None)?
+        let _ = store.advance(ALPHA_ID, a.run, 0, 2, 1.0, .Some(rendering.AudioPiece { key: seg_key(ALPHA_ID, "heart-v1", 0, 1), data: seg_audio(ALPHA_ID, "heart-v1", 0, 1) }), .None)?
+        let _ = store.advance(ALPHA_ID, a.run, 1, 0, 0.0, .None, .None)?
+        let _ = store.advance(ALPHA_ID, a.run, 1, 1, 1.0 / 3.0, .Some(rendering.AudioPiece { key: seg_key(ALPHA_ID, "heart-v1", 1, 0), data: seg_audio(ALPHA_ID, "heart-v1", 1, 0) }), .None)?
+        let _ = store.set_phase(.Paused, ALPHA_ID, a.run)?
+
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+
+        // 2. BETA_ID (escaped/Unicode bookID): finished with 2 segments.
+        let b = store.start(BETA_ID, "bella-v2", 1)?
+        let _ = store.advance(BETA_ID, b.run, 0, 1, 0.5, .Some(rendering.AudioPiece { key: seg_key(BETA_ID, "bella-v2", 0, 0), data: seg_audio(BETA_ID, "bella-v2", 0, 0) }), .None)?
+        let _ = store.advance(BETA_ID, b.run, 0, 2, 1.0, .Some(rendering.AudioPiece { key: seg_key(BETA_ID, "bella-v2", 0, 1), data: seg_audio(BETA_ID, "bella-v2", 0, 1) }), .None)?
+        let _ = store.advance(BETA_ID, b.run, 1, 0, 0.0, .None, .None)?
+
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+
+        // 3. STALE_ID: paused with old fingerprint so the other side checks stale detection.
+        let s = store.start(STALE_ID, "old-fp", 1)?
+        let _ = store.set_phase(.Paused, STALE_ID, s.run)?
+    }
+}
+
+priv fn verify_and_finish(dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, host.Hash } {
+    let reg = std.sync.Shared.new_mutex(Reg {})
+    defer std.sync.Shared.release_mutex(move reg)
+    setup_specs(reg)
+    let made = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move made)
+    let ids = std.sync.Shared.new_mutex(200u64)
+    defer std.sync.Shared.release_mutex(move ids)
+
+    let mismatches: u64 = 0
+    provide { DriverSource(reg), DriverSynth(reg, made), rendering.FixedStorage(.Some(9223372036854775807i64)), rendering.SeqRunIds(ids), rendering.NoopObserver } {
+        let c = rendering.Coordinator.new(rendering.Config { directory: dir.clone(), limit: 10_485_760, reserve: 0, recheck_ms: 20 })
+        defer c.close()
+        c.set_conditions(rendering.Conditions { external_power: true })
+        let cw = c.share()
+        defer cw.close()
+        scope {
+            let wt = fork { provide { host.PureHash } { cw.run_worker() } }
+            c.restore()
+
+            // Verify book order matches requested timestamps.
+            if c.book_ids() != [ALPHA_ID, BETA_ID, STALE_ID] { mismatches += 1 }
+
+            // Verify ALPHA_ID restored as paused at chapter 1 with 3 intact segments.
+            match c.status(ALPHA_ID, .None) {
+                .Some(st) => {
+                    if st.state != .Paused || st.finished_chapters != 1 || st.chapter_count != 2 { mismatches += 1 }
+                }
+                .None => { mismatches += 1 }
+            }
+            if c.audio(ALPHA_ID, "heart-v1", seg_key(ALPHA_ID, "heart-v1", 0, 0)) != .Some(seg_audio(ALPHA_ID, "heart-v1", 0, 0)) { mismatches += 1 }
+            if c.audio(ALPHA_ID, "heart-v1", seg_key(ALPHA_ID, "heart-v1", 0, 1)) != .Some(seg_audio(ALPHA_ID, "heart-v1", 0, 1)) { mismatches += 1 }
+            if c.audio(ALPHA_ID, "heart-v1", seg_key(ALPHA_ID, "heart-v1", 1, 0)) != .Some(seg_audio(ALPHA_ID, "heart-v1", 1, 0)) { mismatches += 1 }
+            if c.audio(ALPHA_ID, "heart-v1", seg_key(ALPHA_ID, "heart-v1", 1, 1)).is_some() { mismatches += 1 }
+
+            // Verify BETA_ID restored as finished with both segments intact.
+            match c.status(BETA_ID, .None) {
+                .Some(st) => {
+                    if st.state != .Finished || st.fraction != 1.0 { mismatches += 1 }
+                }
+                .None => { mismatches += 1 }
+            }
+            if c.audio(BETA_ID, "bella-v2", seg_key(BETA_ID, "bella-v2", 0, 0)) != .Some(seg_audio(BETA_ID, "bella-v2", 0, 0)) { mismatches += 1 }
+            if c.audio(BETA_ID, "bella-v2", seg_key(BETA_ID, "bella-v2", 0, 1)) != .Some(seg_audio(BETA_ID, "bella-v2", 0, 1)) { mismatches += 1 }
+
+            // Verify STALE_ID detected as stale under new fingerprint.
+            match c.status(STALE_ID, .Some("new-fp")) {
+                .Some(st) => { if st.state != .Stale { mismatches += 1 } }
+                .None => { mismatches += 1 }
+            }
+
+            // Resume ALPHA_ID: must synthesize ONLY the 2 missing segments (1,1) and (1,2)!
+            c.resume(ALPHA_ID)
+            if !wait_state(c, ALPHA_ID, .Finished) { mismatches += 1 }
+            let made_after_alpha = std.sync.Shared.with_mutex(made) { m => m.len() }
+            if made_after_alpha != 2 { mismatches += 1 }
+
+            // Corrupt BETA_ID (0,0) on disk, trigger lookup repair, verify only (0,0) is re-synthesized.
+            let beta_seg = std.path.join(std.path.join(std.path.join(dir, "books"), rendering.hash_text(BETA_ID)), rendering.hash_text(seg_key(BETA_ID, "bella-v2", 0, 0)))
+            let read_res = try std.sys.Fs.read(beta_seg)
+            match read_res {
+                .Ok(raw) => {
+                    raw[raw.len() - 1] = raw[raw.len() - 1] ^ 1u8
+                    if (try std.sys.Fs.write(beta_seg, raw)).is_err() { mismatches += 1 }
+                }
+                .Err(_) => { mismatches += 1 }
+            }
+
+            if c.audio(BETA_ID, "bella-v2", seg_key(BETA_ID, "bella-v2", 0, 0)).is_some() { mismatches += 1 }
+            if !wait_state(c, BETA_ID, .Finished) { mismatches += 1 }
+            let made_total = std.sync.Shared.with_mutex(made) { m => m.len() }
+            if made_total != 3 { mismatches += 1 }
+
+            c.shutdown()
+            std.tasks.Task.join_ok(move wt)
+        }
+    }
+    "blood verify-and-finish mismatches=$mismatches"
+}
+
+priv fn verify_finished(dir: str) -> str needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
+    let ids = std.sync.Shared.new_mutex(300u64)
+    defer std.sync.Shared.release_mutex(move ids)
+    let mismatches: u64 = 0
+    provide { rendering.FixedStorage(.Some(9223372036854775807i64)), rendering.SeqRunIds(ids) } {
+        let c = rendering.Coordinator.new(rendering.Config { directory: dir.clone(), limit: 10_485_760, reserve: 0, recheck_ms: 20 })
+        defer c.close()
+        c.restore()
+        if c.book_ids() != [ALPHA_ID, BETA_ID, STALE_ID] { mismatches += 1 }
+        match c.status(ALPHA_ID, .None) {
+            .Some(st) => { if st.state != .Finished || st.fraction != 1.0 { mismatches += 1 } }
+            .None => { mismatches += 1 }
+        }
+        match c.status(BETA_ID, .None) {
+            .Some(st) => { if st.state != .Finished || st.fraction != 1.0 { mismatches += 1 } }
+            .None => { mismatches += 1 }
+        }
+        let alpha_ch: Vec<u64> = [2u64, 3u64]
+        for ch in 0u64..2 {
+            for off in 0u64..alpha_ch[ch] {
+                if c.audio(ALPHA_ID, "heart-v1", seg_key(ALPHA_ID, "heart-v1", ch, off)) != .Some(seg_audio(ALPHA_ID, "heart-v1", ch, off)) {
+                    mismatches += 1
+                }
+            }
+        }
+        for off in 0u64..2 {
+            if c.audio(BETA_ID, "bella-v2", seg_key(BETA_ID, "bella-v2", 0, off)) != .Some(seg_audio(BETA_ID, "bella-v2", 0, off)) {
+                mismatches += 1
+            }
+        }
+        if std.sys.Fs.exists(std.path.join(dir, "scratch"))? { mismatches += 1 }
+    }
+    "blood verify-finished mismatches=$mismatches"
+}
+
+priv fn check_hashes() -> str needs { host.Hash } {
+    let samples: Vec<str> = [ALPHA_ID, BETA_ID, STALE_ID, "heart-v1", "bella-v2", seg_key(ALPHA_ID, "heart-v1", 0, 0), seg_key(BETA_ID, "bella-v2", 0, 1)]
+    let out = std.text.Builder.new()
+    for s in samples {
+        out.push_str(rendering.hash_text(s))
+        out.push_byte('\n')
+    }
+    out.finish()
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.PureHash } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            std.sys.Stdio.eprintln("usage: compare_rendering <write-partial|verify-and-finish|verify-finished|check-hashes> [dir]")
+            return
+        }
+        let cmd = args[0]
+        let out = try {
+            if cmd == "check-hashes" {
+                check_hashes()
+            } else if cmd == "write-partial" && args.len() >= 2 {
+                write_partial(args[1])?
+                "blood write-partial ok"
+            } else if cmd == "verify-and-finish" && args.len() >= 2 {
+                verify_and_finish(args[1])
+            } else if cmd == "verify-finished" && args.len() >= 2 {
+                verify_finished(args[1])?
+            } else {
+                "bad args"
+            }
+        } catch {
+            std.sys.IoError { path, .. } => "io error: $path"
+            rendering.StoreError.FullLimit => "store error: full limit"
+            rendering.StoreError.FullDisk => "store error: full disk"
+            rendering.StoreError.Io { err } => "store io error: ${err.path}"
+        }
+        let line = if out.ends_with("\n") { out } else { "$out\n" }
+        let written = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
+        if written.is_err() {
+            std.sys.Stdio.eprintln("compare_rendering: failed to write output")
+        }
+    }
+}
