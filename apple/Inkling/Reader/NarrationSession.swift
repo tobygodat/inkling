@@ -3,7 +3,7 @@ import AVFAudio
 import Foundation
 import MediaPlayer
 
-/// Own the phone's audio session and remote commands only while this reader has the floor.
+/// Register remote commands for the active reader and release them when playback stops.
 @MainActor
 final class NarrationSession {
     private weak var narration: Narration?

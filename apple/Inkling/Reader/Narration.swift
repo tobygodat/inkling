@@ -140,7 +140,15 @@ final class Narration: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDeleg
 
     func voiceChanged() {
         guard let segment else { return }
-        select(segment)
+        if gap != nil {
+            // The last sentence has already finished. Discard the old voice's lookahead.
+            guard let next = plan?.next(from: NSMaxRange(segment.range)) else { stop(); return }
+            select(next)
+        } else if current != nil, let cue, let remaining = plan?.next(from: cue.location) {
+            select(remaining)
+        } else {
+            select(segment)
+        }
     }
 
     func rateChanged() {
@@ -282,6 +290,7 @@ final class Narration: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDeleg
         gap = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(seconds)) }
             catch { return }
+            guard !Task.isCancelled else { return }
             self?.advance()
         }
     }

@@ -77,8 +77,8 @@ fn iso_date(s: &str) -> Option<String> {
 
 pub(super) fn meridiem(s: &str) -> Option<&'static str> {
     match s.to_ascii_lowercase().as_str() {
-        "a.m" | "am" => Some("A M"),
-        "p.m" | "pm" => Some("P M"),
+        "a.m" | "am" => Some("A.M"),
+        "p.m" | "pm" => Some("P.M"),
         _ => None,
     }
 }
@@ -140,7 +140,14 @@ fn quantity(s: &str) -> Option<String> {
     Some(spoken)
 }
 
+pub(super) fn scaled_price(price: &str, scale: &str) -> bool {
+    price.starts_with(['$', '£', '€']) && matches!(scale, "thousand" | "million" | "billion" | "trillion")
+}
+
 fn money(s: &str, currency: &str, fraction: &str) -> Option<String> {
+    if let Some((amount, scale)) = s.split_once(' ') {
+        return Some(format!("{} {scale} {currency}s", quantity(amount)?));
+    }
     let (whole, cents) = s.split_once('.').unwrap_or((s, ""));
     let n = if whole.is_empty() { 0 } else { integer(whole)? };
     let c = match cents.len() {
@@ -163,8 +170,29 @@ fn money(s: &str, currency: &str, fraction: &str) -> Option<String> {
     Some(result)
 }
 
+fn chapter_number(mut s: &str) -> Option<String> {
+    let mut n = 0;
+    for (digit, unit) in [
+        ("M", 1000), ("CM", 900), ("D", 500), ("CD", 400), ("C", 100),
+        ("XC", 90), ("L", 50), ("XL", 40), ("X", 10), ("IX", 9), ("V", 5), ("IV", 4), ("I", 1),
+    ] {
+        while let Some(rest) = s.strip_prefix(digit) {
+            n += unit;
+            s = rest;
+        }
+    }
+    (s.is_empty() && (1..=3999).contains(&n)).then(|| cardinal(n))
+}
+
 pub(super) fn number(s: &str, prev: &str, next: &str) -> Option<String> {
+    if s.len() <= 15 && matches!(prev, "Chapter" | "CHAPTER" | "Book" | "BOOK" | "Part" | "PART" | "Volume" | "VOLUME")
+        && let Some(number) = chapter_number(s) {
+        return Some(number);
+    }
     if s.len() > 24 || !s.contains(|c: char| c.is_ascii_digit()) { return None; }
+    if let Some(unsigned) = s.strip_prefix('+') {
+        return Some(format!("plus {}", number(unsigned, prev, next)?));
+    }
     if let Some(unsigned) = s.strip_prefix(['-', '−']) {
         return Some(format!("minus {}", number(unsigned, prev, next)?));
     }

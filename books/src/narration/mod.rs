@@ -82,6 +82,10 @@ fn tokenize(line: &str, base: usize) -> Vec<Word> {
         }
         rest = &rest[c.len_utf8()..];
         if c.is_whitespace() || c == '\u{fffc}' {
+            if c == '\t' && words.is_empty() && word.strip_suffix('.').is_some_and(|s| s.parse::<usize>().is_ok()) {
+                word.pop();
+                word.push(',');
+            }
             if !word.is_empty() { push_word(&mut words, std::mem::take(&mut word), source.clone()); }
         } else if !c.is_control() && !matches!(c, '\u{ad}' | '\u{200b}' | '\u{2060}' | '\u{2063}' | '\u{feff}' | '\u{200e}' | '\u{200f}') {
             if word.is_empty() { source.start = cursor; }
@@ -104,14 +108,22 @@ fn push_word(words: &mut Vec<Word>, text: String, source: Range<usize>) {
             && !last.text.ends_with(['.', '?', '!']) {
             last.text.push(c);
         }
+    } else if let Some(previous) = words.last_mut()
+        && numbers::scaled_price(core(&previous.text), body) {
+        previous.text.push(' ');
+        previous.text.push_str(&text);
+        previous.source.end = source.end;
     } else if text != "•" {
         words.push(Word { text, source });
     }
 }
 
-fn core(text: &str) -> &str {
+fn unquoted(text: &str) -> &str {
     text.trim_start_matches(['“', '‘', '"', '\'', '(', '[', '«'])
-        .trim_end_matches(['.', ',', ';', ':', '!', '?', '…', '”', '’', '"', '\'', ')', ']', '»'])
+}
+
+fn core(text: &str) -> &str {
+    unquoted(text).trim_end_matches(['.', ',', ';', ':', '!', '?', '…', '”', '’', '"', '\'', ')', ']', '»'])
 }
 
 fn abbreviation(body: &str, prev: &str, next: &str) -> Option<&'static str> {
@@ -144,7 +156,7 @@ fn abbreviation(body: &str, prev: &str, next: &str) -> Option<&'static str> {
 
 fn pronounce(text: &str, prev: &str, next: &str) -> (String, bool) {
     let body = core(text);
-    let prefix = text.len() - text.trim_start_matches(['“', '‘', '"', '\'', '(', '[', '«']).len();
+    let prefix = text.len() - unquoted(text).len();
     let mut after = &text[prefix + body.len()..];
     let dot = after.starts_with('.') && !after.starts_with("..");
     let mut end = after.contains(['.', '?', '!', '…']) || text.ends_with(['。', '？', '！']);
@@ -153,7 +165,7 @@ fn pronounce(text: &str, prev: &str, next: &str) -> (String, bool) {
         spoken = Some(expansion.to_owned());
         end = next.is_empty() || matches!(body, "Jr" | "Sr" | "etc" | "a.m" | "p.m" | "A.M" | "P.M") && next.starts_with(char::is_uppercase);
     } else if body.contains('.') && body.split('.').all(|s| s.len() == 1 && s.starts_with(|c: char| c.is_ascii_uppercase())) {
-        spoken = Some(body.replace('.', " "));
+        // Keep dotted letters as a unit. The voice hears "A I" as an article and a pronoun.
         end = dot && (next.is_empty() || matches!(next, "I" | "He" | "She" | "They" | "It" | "We" | "The" | "Then" | "But" | "This"));
     } else if dot && body.len() == 1 && body.starts_with(char::is_uppercase) && next.starts_with(char::is_uppercase) {
         // Initials stay attached to the name and retain their periods for the phonemizer.
@@ -170,7 +182,7 @@ fn pronounce(text: &str, prev: &str, next: &str) -> (String, bool) {
         end = false;
     }
     if let Some(spoken) = spoken {
-        if dot && !end { after = &after[1..]; }
+        if dot && !end && !spoken.contains('.') { after = &after[1..]; }
         (format!("{}{spoken}{after}", &text[..prefix]), end)
     } else {
         (text.to_owned(), end)

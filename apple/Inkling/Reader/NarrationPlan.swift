@@ -79,7 +79,8 @@ final class NarrationPlan {
     }
 
     func previous(before offset: Int) -> NarrationSegment? {
-        if let i = cached.firstIndex(where: { $0.range.location == offset }), i > 0 { return cached[i - 1] }
+        // The first cached sentence may have started at a selection in its middle.
+        if let i = cached.firstIndex(where: { $0.range.location == offset }), i > 1 { return cached[i - 1] }
         var end = min(offset, words.length)
         if end >= 0, end < words.length { end = words.rangeOfComposedCharacterSequence(at: end).location }
         while end > 0 {

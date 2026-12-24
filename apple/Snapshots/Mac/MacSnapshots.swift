@@ -1071,6 +1071,14 @@ final class MacSnapshots {
         other.finished(third, successfully: true)
         #expect(other.state == .idle && other.cue == nil)
 
+        let mixed = NSAttributedString(string: "Тихий вечер.\nThe moon rises.")
+        voice.start(in: mixed, at: 0)
+        let russian = try #require(voice.current)
+        #expect(russian.speechString == "Тихий вечер.")
+        voice.finished(russian)
+        try await wait { voice.player != nil }
+        #expect(voice.voice == .bella && source.spoken.last == "The moon rises.")
+
         source.broken = true
         voice.start(in: text, at: 0)
         try await wait { voice.current != nil }
