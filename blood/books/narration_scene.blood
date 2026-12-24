@@ -1,0 +1,1123 @@
+/// Who speaks each line of a conversation, and whether that person is a man or a woman.
+///
+/// `narration_attribution` reads one tag at a time and never guesses. This follows a whole
+/// conversation: names for one person, "her father", "he", who was just addressed, and turns taken
+/// without a tag. It weighs every way the talk could have gone, and keeps the best one only when
+/// nothing else comes close. When too much of a conversation stays unclear, none of it is cast.
+/// Deliberately better than Rust and Swift, which only have the first part.
+namespace books.narration.people
+
+pub struct Person {
+    pub name: str
+    pub family: Option<books.narration.verbs.PronounFamily>
+    /// The "I" telling the story, when others call them by name.
+    pub narrator: bool = false
+}
+
+/// Every spelling of a name, in lower case, and the person it belongs to.
+pub struct People {
+    pub index: Map<str, u64>
+    pub all: Vec<Person>
+    /// Told by an "I", who may also speak.
+    pub first: bool = false
+    /// Everyone a word is part of the name of.
+    pub words: Map<str, Vec<u64>>
+}
+
+pub fn People.find(p: People, name: str) -> Option<u64> { p.index.get_cloned(key(name)) }
+
+/// "Dr. Watson", "Doctor Watson" and "dr watson" are one name.
+pub fn key(name: str) -> str {
+    let low = name.lower().replace(".", "")
+    for t in ["doctor=dr", "captain=capt", "cap’n=capt", "cap'n=capt", "professor=prof", "colonel=col", "mister=mr"] {
+        let long = t.split("=")[0].clone()
+        if low.starts_with("$long ") { return "${t.split("=")[1]}${low[long.len()..]}" }
+    }
+    low
+}
+
+/// "I’ll" and "Don’t" look like names at the head of a sentence.
+pub fn name_at(text: str, toks: [books.narration.names.Tok], i: u64) -> Option<(u64, str)> {
+    let found = books.narration.names.match_name_forward(text, toks, i) ?? return .None
+    let low = found.1.lower().replace("’", "'")
+    for end in ["'ll", "'m", "'ve", "'d", "'re", "n't", "'s", "'em"] { if low.ends_with(end) || low.contains("$end ") { return .None } }
+    .Some(found)
+}
+
+pub fn among(words: str, w: str) -> bool { !w.is_empty() && words.contains(" $w ") }
+
+const HE_KIN: str = " father husband son brother uncle grandfather nephew papa dad daddy grandpa stepfather godfather master "
+const SHE_KIN: str = " mother wife daughter sister aunt grandmother niece mamma mama mum mom grandma stepmother godmother mistress lady "
+const ANY_KIN: str = " cousin friend companion child guest partner visitor client host "
+const HE_ROLES: str = " man gentleman boy lad fellow king prince duke lord squire butler footman sailor priest monk widower landlord waiter policeman coachman "
+const SHE_ROLES: str = " woman lady girl lass queen princess duchess maid housemaid nurse widow landlady waitress housekeeper governess hostess matron "
+/// Names that settle it when the text itself says nothing. Names used for both are left out.
+const HE_NAMES: str = " adam albert alfred andrew anthony arthur ben benjamin bernard bill bob charles charlie colin daniel david dick donald edgar edmund edward edwin ernest eugene felix finn francis frank fred frederick gabriel geoffrey george gerald gilbert gregory harold harry henry herbert horace howard hugh isaac jack jacob james jim jimmy joe john jonathan joseph joshua julian kenneth lawrence leonard lewis louis luke mark martin matthew maurice michael nathaniel nicholas oliver oscar owen patrick paul peter philip ralph raymond richard robert roger samuel sebastian sherlock simon stephen theodore thomas tim timothy toby tom tommy victor vincent walter wilfred william "
+const SHE_NAMES: str = " ada adelaide agatha agnes alexandra alice amelia amy anna anne annie augusta barbara beatrice bertha bessie betsy bridget caoimhe caroline catherine cecilia charlotte clara constance cora daisy diana dinah dora dorothy edith eleanor eliza elizabeth ella ellen elsie emily emma esther eva eve fanny flora florence georgiana gertrude grace hannah harriet helen henrietta ida irene isabella jane janet jenny jessie joan josephine judith julia kate katharine katherine kitty laura lavinia lily lizzie lizzy louisa lucy lydia mabel margaret maria marianne martha mary matilda maud meg mildred minnie molly nancy nell nellie nora olivia patty peggy penelope phoebe polly rachel rebecca rosamond rose ruth sally sarah sophia sophie susan sylvia ursula victoria violet winifred "
+const SHORT_NAMES: str = " lizzy=elizabeth lizzie=elizabeth eliza=elizabeth beth=elizabeth bessie=elizabeth betsy=elizabeth kitty=catherine kate=katherine tom=thomas tommy=thomas will=william bill=william billy=william dick=richard bob=robert ned=edward ted=edward jim=james jimmy=james jack=john johnny=john joe=joseph harry=henry meg=margaret peggy=margaret molly=mary polly=mary fanny=frances nell=ellen nellie=ellen ben=benjamin sam=samuel fred=frederick charlie=charles jo=josephine amy=amelia laurie=laurence "
+
+pub fn kin_family(w: str) -> Option<books.narration.verbs.PronounFamily> {
+    if among(HE_KIN, w) { .Some(.He) } else if among(SHE_KIN, w) { .Some(.She) } else { .None }
+}
+
+/// Someone named or described at the head of a reporting clause.
+@derive(Copy, Eq, Show)
+pub enum Kind { Nobody, Named, Narrator, Pronoun, Kin, Role, Someone }
+
+pub struct Subject {
+    pub kind: Kind = .Nobody
+    pub name: str = ""
+    pub word: str = ""
+    pub family: Option<books.narration.verbs.PronounFamily> = .None
+    /// "my mother" is always one person. "her mother" depends on her.
+    pub mine: bool = false
+}
+
+pub fn Subject.none() -> Subject { Subject {} }
+
+priv fn lowercase(s: str) -> bool {
+    match books.narration.unicode.first_char(s) { .Some(c) => books.narration.unicode.is_lowercase(c), .None => false }
+}
+
+/// The subject starting at `i`, and the token after it.
+pub fn subject_at(text: str, toks: [books.narration.names.Tok], i: u64) -> (Subject, u64) {
+    if i >= toks.len() { return (Subject.none(), i) }
+    let w = toks[i].core.lower()
+    if toks[i].core == "I" { return (Subject { kind: .Narrator }, i + 1) }
+    if w == "he" { return (Subject { kind: .Pronoun, family: .Some(.He) }, i + 1) }
+    if w == "she" { return (Subject { kind: .Pronoun, family: .Some(.She) }, i + 1) }
+    let owned = among(" his her my our their ", w) || w.ends_with("'s") || w.ends_with("’s")
+    if owned || w == "the" || w == "a" || w == "an" {
+        let noun = ""
+        let end = i + 1
+        let j = i + 1
+        while j < toks.len() && j < i + 6 && toks[j - 1].trail_punct.is_empty() {
+            let n = toks[j].core.lower()
+            if kin_family(n).is_some() || among(ANY_KIN, n) || (person_word(n) && lowercase(toks[j].core)) { noun = n; end = j + 1; break }
+            if books.narration.verbs.classify_speech_verb(n).is_some() || books.narration.verbs.is_preposition(n) || books.narration.verbs.is_adverb_modifier(n) || among(" and who as when while ", n) { break }
+            noun = n
+            end = j + 1
+            j += 1
+        }
+        if noun.is_empty() { return (Subject.none(), i) }
+        let family: Option<books.narration.verbs.PronounFamily> = if among(HE_ROLES, noun) { .Some(.He) } else if among(SHE_ROLES, noun) { .Some(.She) } else if owned { kin_family(noun) } else { .None }
+        let mine = w == "my" || w == "our"
+        let kin = owned && (kin_family(noun).is_some() || among(ANY_KIN, noun))
+        // "a young Lucas" is nobody in particular.
+        if toks[end - 1].core != noun { return (Subject { kind: .Someone, family }, end) }
+        return (Subject { kind: if kin { .Kin } else { .Role }, name: if mine { "My $noun" } else { "The $noun" }, word: noun, family, mine }, end)
+    }
+    if name_at(text, toks, i) is .Some(nm) { return (Subject { kind: .Named, name: nm.1 }, nm.0) }
+    (Subject.none(), i)
+}
+
+/// The verb list is shared with Rust. These only matter for telling who spoke.
+const MORE_VERBS: str = " returned rejoined resumed pursued ejaculated quoth put struck broke went lisped piped croaked grunted sneered remonstrated thought laughed smiled nodded sighed says "
+
+priv fn reports(w: str) -> bool {
+    books.narration.verbs.classify_speech_verb(w).is_some() || among(MORE_VERBS, w) || (w.ends_with("ed") && w.len() > 4)
+}
+
+pub fn person_word(w: str) -> bool { among(HE_ROLES, w) || among(SHE_ROLES, w) || among(" captain doctor professor baronet stranger other ", w) || w.ends_with("man") }
+
+/// Who a reporting clause names. `closed` is false when the quote ended with a comma or dash, which
+/// means the words after it can only be its tag.
+pub fn tag_after(gap: str, stop: Option<u32>) -> Subject {
+    let toks_vec = books.narration.names.tokenize_slice(gap, 0)
+    let toks: [books.narration.names.Tok] = toks_vec.view_of()
+    let i = 0u64
+    while i < toks.len() && i < 2 && books.narration.verbs.is_adverb_modifier(toks[i].core) && lowercase(toks[i].core) && toks[i].trail_punct.is_empty() { i += 1 }
+    if i >= toks.len() { return Subject.none() }
+    let first = toks[i].core.lower()
+    let ended = stop == .Some(0x2Eu32)
+    if lowercase(toks[i].core) && reports(first) && toks[i].trail_punct.is_empty() {
+        let j = i + 1
+        while j < toks.len() && j < i + 3 && (among(" out back in on up ", toks[j].core.lower()) || books.narration.verbs.is_adverb_modifier(toks[j].core)) { j += 1 }
+        return subject_at(gap, toks, j).0
+    }
+    let (who, after) = subject_at(gap, toks, i)
+    if who.kind == .Nobody { return who }
+    let j = after
+    // "Holmes, in a low voice, said": look past the aside.
+    if j > 0 && toks[j - 1].trail_punct == "," {
+        while j < toks.len() && j < after + 8 && !toks[j].trail_punct.contains(",") { j += 1 }
+        j += 1
+    }
+    while j < toks.len() && books.narration.verbs.is_adverb_modifier(toks[j].core) { j += 1 }
+    if j >= toks.len() || books.narration.verbs.is_negation_word(toks[j].core) { return Subject.none() }
+    let verb = toks[j].core.lower()
+    if ended && books.narration.verbs.classify_speech_verb(verb).is_none() { return Subject.none() }
+    let plain = books.narration.verbs.is_preposition(verb) || among(" himself herself and or who of was were had is ", verb)
+    if who.kind == .Role && !person_word(who.word) && books.narration.verbs.classify_speech_verb(verb).is_none() { return Subject.none() }
+    if reports(verb) || (stop == .Some(0x2Cu32) && !plain) { who } else { Subject.none() }
+}
+
+/// A clause that leads into a quote: "Mrs. Bennet said only,".
+pub fn tag_before(gap: str) -> Subject {
+    let trimmed = gap.trim()
+    if !(trimmed.ends_with(",") || trimmed.ends_with(":") || trimmed.ends_with("—")) { return Subject.none() }
+    let toks_vec = books.narration.names.tokenize_slice(gap, 0)
+    let toks: [books.narration.names.Tok] = toks_vec.view_of()
+    let from = 0u64
+    for i in 0u64..toks.len() {
+        if i + 1 < toks.len() && (toks[i].trail_punct.contains(".") || toks[i].trail_punct.contains("!") || toks[i].trail_punct.contains("?") || toks[i].trail_punct.contains(";")) { from = i + 1 }
+    }
+    let verb = toks.len()
+    let i = toks.len()
+    while i > from && i + 9 > toks.len() {
+        i -= 1
+        if books.narration.verbs.classify_speech_verb(toks[i].core).is_some() || among(" returned rejoined resumed pursued went thus ", toks[i].core.lower()) { verb = i; break }
+    }
+    if verb == toks.len() || (verb > from && books.narration.verbs.is_negation_word(toks[verb - 1].core)) { return Subject.none() }
+    // The nearest subject whose own verb this is: right before it, or at the head of the sentence.
+    if verb > from {
+        let k = verb - 1
+        while k > from && books.narration.verbs.is_adverb_modifier(toks[k].core) { k -= 1 }
+        if toks[k].core == "I" || among(" he she ", toks[k].core.lower()) { return subject_at(gap, toks, k).0 }
+        // "Mr. Darcy, drawing near Elizabeth, said to her": Elizabeth is only passed on the way.
+        if books.narration.names.match_name_backward(gap, toks, k) is .Some(nm) {
+            if nm.0 == from || !(books.narration.verbs.is_preposition(toks[nm.0 - 1].core) || among(" near upon beside towards toward and ", toks[nm.0 - 1].core.lower())) { return Subject { kind: .Named, name: nm.1 } }
+        }
+    }
+    let k = from
+    while k < verb && k < from + 6 {
+        let (who, _) = subject_at(gap, toks, k)
+        if who.kind != .Nobody && (who.kind != .Role || person_word(who.word)) {
+            // Somebody else may have taken over by the time the verb comes.
+            for m in k + 1..verb { if among(" he she i ", toks[m].core.lower()) { return Subject.none() } }
+            return who
+        }
+        k += 1
+    }
+    Subject.none()
+}
+
+struct Seen {
+    name: str
+    count: u64 = 1
+    mid: u64 = 0
+    spoke: u64 = 0
+    he: u64 = 0
+    she: u64 = 0
+    called: u64 = 0
+    told: u64 = 0
+    /// "in Vienna", "the Facts".
+    thing: u64 = 0
+}
+
+struct Tally { index: Map<str, u64>, all: Vec<Seen>, first: u64 = 0, words: u64 = 0 }
+
+fn Tally.at(mut t: Tally, name: str) -> u64 {
+    let key = key(name)
+    if t.index.get_cloned(key) is .Some(i) { t.all[i].count += 1; return i }
+    let i = t.all.len()
+    t.index.insert(key, i)
+    t.all.push(Seen { name: name.clone() })
+    i
+}
+
+fn Tally.vote(mut t: Tally, i: u64, family: Option<books.narration.verbs.PronounFamily>, weight: u64) {
+    if family == .Some(.He) { t.all[i].he += weight }
+    if family == .Some(.She) { t.all[i].she += weight }
+}
+
+/// A word that begins an address: "Kitty," or ", my dear Lizzy."
+pub fn led(toks: [books.narration.names.Tok], i: u64) -> bool {
+    i == 0 || !toks[i - 1].trail_punct.is_empty() || among(" dear dearest oh o ah my well yes no come good old poor and thank ", toks[i - 1].core.lower())
+}
+
+/// Names in one stretch, and the pronouns that follow each before another name turns up.
+fn Tally.read(mut t: Tally, text: str, spoken: bool) {
+    let toks_vec = books.narration.names.tokenize_slice(text, 0)
+    let toks: [books.narration.names.Tok] = toks_vec.view_of()
+    if !spoken { t.words += toks.len() }
+    let last: Option<u64> = .None
+    let far = 0u64
+    let ends = 0u64
+    let i = 0u64
+    while i < toks.len() {
+        let c = toks[i].core.byte(0)
+        if !spoken && toks[i].core == "I" { t.first += 1 }
+        if (c >= 'A' && c <= 'Z') || c >= 128 {
+            if name_at(text, toks, i) is .Some(nm) {
+                let who = t.at(nm.1)
+                if i > 0 && toks[i - 1].trail_punct.is_empty() {
+                    t.all[who].mid += 1
+                    if among(" in into near the this these those ", toks[i - 1].core.lower()) { t.all[who].thing += 1 }
+                }
+                if !spoken { t.all[who].told += 1 } else if led(toks, i) && !toks[nm.0 - 1].trail_punct.is_empty() { t.all[who].called += 1 }
+                if i > 0 && toks[i - 1].trail_punct.is_empty() { t.vote(who, kin_family(toks[i - 1].core.lower()), 3) }
+                // Two names together share the pronouns that follow.
+                last = if last.is_some() && far < 3 && ends == 0 { .None } else { .Some(who) }
+                far = 0
+                ends = 0
+                i = nm.0
+                if toks[i - 1].trail_punct.contains(".") { ends += 1 }
+                continue
+            }
+        }
+        if last is .Some(who) {
+            let w = toks[i].core.lower()
+            if w == "he" { t.vote(who, .Some(.He), 2) }
+            else if w == "she" { t.vote(who, .Some(.She), 2) }
+            else if w == "himself" { t.vote(who, .Some(.He), 3) }
+            else if w == "herself" { t.vote(who, .Some(.She), 3) }
+            else if w == "his" { t.vote(who, .Some(.He), 1) }
+            else if w == "her" { t.vote(who, .Some(.She), 1) }
+            if among(" he she his her him himself herself ", w) { last = .None }
+            far += 1
+            if toks[i].trail_punct.contains(".") || toks[i].trail_punct.contains("?") || toks[i].trail_punct.contains("!") { ends += 1 }
+            if far > 14 || ends > 1 { last = .None }
+        }
+        i += 1
+    }
+}
+
+struct Parts { title: str, given: str, last: str }
+
+fn parts(name: str) -> Parts {
+    let words = key(name).split(" ")
+    let i = 0u64
+    let title = ""
+    if words.len() > 1 && (books.narration.names.is_title(words[0]) || among(" capt master ", words[0])) { title = words[0].clone(); i = 1 }
+    let last = words[words.len() - 1].clone()
+    Parts { title, given: if words.len() - i > 1 { words[i].clone() } else { "" }, last }
+}
+
+fn root(of: [u64], i: u64) -> u64 {
+    let r = i
+    while of[r] != r { r = of[r] }
+    r
+}
+
+fn title_family(title: str) -> Option<books.narration.verbs.PronounFamily> {
+    if among(" mr sir lord king prince duke baron count earl father uncle brother monsieur master squire ", title) { .Some(.He) }
+    else if among(" mrs ms miss dame lady queen princess duchess baroness countess mother aunt sister madam madame mistress ", title) { .Some(.She) }
+    else { .None }
+}
+
+fn long_name(short: str) -> str {
+    let mark = " $short="
+    if short.is_empty() || !SHORT_NAMES.contains(mark) { return "" }
+    let k = SHORT_NAMES.find(mark) ?? 0
+    let rest: view str = SHORT_NAMES[k + mark.len()..]
+    rest[0..rest.find(" ") ?? 0].clone()
+}
+
+/// Everyone the text names, with every way it names them.
+pub fn people(text: str) -> People {
+    let t = Tally { index: Map.new<str, u64>(), all: [] }
+    let paras = books.narration.excerpt.split_paragraphs(text)
+    for p in paras {
+        let para: view str = text[p.start..p.end]
+        let at = 0u64
+        let quotes = books.narration.quotes.parse_quotes(para, .None, .None, false)
+        for k in 0u64..quotes.len() {
+            let q = quotes[k]
+            if q.start > at { t.read(para[at..q.start], false) }
+            t.read(para[q.start..q.end], true)
+            let stop = if k + 1 < quotes.len() { quotes[k + 1].start } else { para.len() }
+            let who = tag_after(para[q.end..stop], q.end_punct)
+            if who.kind == .Nobody { who = tag_before(para[at..q.start]) }
+            if who.kind == .Named || who.kind == .Role || (who.kind == .Kin && who.mine) {
+                let i = t.at(who.name)
+                t.all[i].spoke += 1
+                t.vote(i, who.family, 20)
+            }
+            at = q.end
+        }
+        if at < para.len() { t.read(para[at..], false) }
+    }
+    let n = t.all.len()
+    let split: Vec<Parts> = []
+    let of: Vec<u64> = []
+    let real: Vec<bool> = []
+    let by_last = Map.new<str, Vec<u64>>()
+    let by_given = Map.new<str, Vec<u64>>()
+    for i in 0u64..n {
+        let p = parts(t.all[i].name)
+        t.vote(i, title_family(p.title), 1000)
+        let given = if !p.given.is_empty() { p.given.clone() } else if p.title.is_empty() { p.last.clone() } else { "" }
+        if among(HE_NAMES, given) { t.vote(i, .Some(.He), 5) }
+        if among(SHE_NAMES, given) { t.vote(i, .Some(.She), 5) }
+        // A heading run into a name, or a chapter number before one.
+        let junk = t.all[i].name.contains("--") || t.all[i].name.contains("—") || p.given.len() == 1
+        // "Having" is only ever a name at the head of a sentence.
+        let ok = !junk && (!p.title.is_empty() || !p.given.is_empty() && t.all[i].mid > 0 || t.all[i].mid * 6 > t.all[i].told || t.all[i].spoke > 1)
+        real.push(ok)
+        of.push(i)
+        if ok && (!p.title.is_empty() || !p.given.is_empty()) {
+            let same = by_last.remove(p.last) ?? []
+            same.push(i)
+            by_last.insert(p.last.clone(), same)
+        }
+        if ok && !p.given.is_empty() {
+            let same = by_given.remove(p.given) ?? []
+            same.push(i)
+            by_given.insert(p.given.clone(), same)
+        }
+        split.push(p)
+    }
+    // Titled and full names first, so that a first name or a surname alone finds one person.
+    // Twice, because two spellings can turn out to be one person only after a third is placed.
+    for pass in 0u64..8 { let round = pass % 4; for i in 0u64..n {
+        if !real[i] || t.all[i].name.starts_with("The ") || t.all[i].name.starts_with("My ") { continue }
+        let p = split[i]
+        let bare = p.title.is_empty() && p.given.is_empty()
+        if round != (if bare { 3u64 } else if p.title.is_empty() { 1u64 } else if p.given.is_empty() { 2u64 } else { 0u64 }) { continue }
+        let found: Vec<u64> = []
+        let same = by_last.get_cloned(p.last) ?? []
+        let long = long_name(p.last)
+        if bare && !long.is_empty() {
+            // Tom may well be the son of Mr. Thomas Gradgrind, and Kitty isn't Lady Catherine.
+            if t.index.get_cloned(long) is .Some(j) { 
+                let own = real[j]
+                for o in by_last.get_cloned(long) ?? [] { if split[o].title != "miss" { own = false } }
+                for o in by_given.get_cloned(long) ?? [] { if t.index.get_cloned("mr ${split[o].last}").is_some() { own = false } }
+                if own { found.push(j) }
+            }
+        }
+        if bare && found.is_empty() {
+            for j in by_given.get_cloned(p.last) ?? [] { found.push(j) }
+            // "Bingley" is Mr. Bingley, not Miss Bingley. "Holmes" is Sherlock Holmes.
+            if found.is_empty() { for j in same { if t.all[j].he > t.all[j].she { found.push(j) } } }
+            if found.is_empty() { for j in same { if split[j].title.is_empty() { found.push(j) } } }
+            if found.is_empty() { for j in same { found.push(j) } }
+        } else {
+            // "Sir Henry" is Sir Henry Baskerville.
+            if round == 2 { for j in by_given.get_cloned(p.last) ?? [] { if split[j].title == p.title { found.push(j) } } }
+            if round == 1 { for j in by_given.get_cloned(p.given) ?? [] { if split[j].title.is_empty() && key(t.all[j].name).starts_with("${key(t.all[i].name)} ") { found.push(j) } } }
+            for j in same {
+                if j == i { continue }
+                let o = split[j]
+                // "Mr. Bingley" for Charles Bingley, and "Mr. Sherlock Holmes" for Sherlock Holmes.
+                if round == 2 && !o.given.is_empty() && !(o.title.is_empty() && !long_name(o.given).is_empty() && t.index.get_cloned("${long_name(o.given)} ${p.last}").is_some()) && (o.title.is_empty() || o.title == p.title) && p.title != "miss" && p.title != "mrs" { found.push(j) }
+                if round == 0 && o.title.is_empty() && o.given == p.given { found.push(j) }
+                // "Long John" and "John Silver" are both Long John Silver.
+                if round == 1 && o.title.is_empty() && key(t.all[j].name).ends_with(" ${key(t.all[i].name)}") { found.push(j) }
+                if round == 2 && p.title == "mr" && o.given.is_empty() && among(" capt dr prof col sir major squire ", o.title) { found.push(j) }
+                if round == 1 && t.index.get_cloned("mr ${p.last}").is_none() && o.title.is_empty() && !o.given.is_empty() && o.given == long_name(p.given) { found.push(j) }
+            }
+            if round == 2 && found.is_empty() && among(" miss master uncle aunt sir ", p.title) {
+                if t.index.get_cloned(p.last) is .Some(j) { if real[j] { found.push(j) } }
+            }
+        }
+        // More than one person could be meant, unless they already are one or one far outweighs the rest.
+        let me = root(of.view_of(), i)
+        let ways: Vec<(u64, u64)> = []
+        for j in found {
+            let r = root(of.view_of(), j)
+            let a = t.all[i]
+            let b = t.all[j]
+            let clash = (a.he >= 1000 && b.she > b.he) || (a.she >= 1000 && b.he > b.she) || (b.he >= 1000 && a.she > a.he) || (b.she >= 1000 && a.he > a.she)
+            if clash || r == me { continue }
+            let seen = false
+            for w in 0u64..ways.len() { if ways[w].0 == r { ways[w] = (r, ways[w].1 + b.count); seen = true } }
+            if !seen { ways.push((r, b.count)) }
+        }
+        let top = (me, 0u64)
+        let rest = 0u64
+        for w in ways { if w.1 > top.1 { rest = top.1; top = w } else if w.1 > rest { rest = w.1 } }
+        if top.1 >= rest * 3 { of[me] = top.0 }
+    } }
+    // Someone the story never names itself, but everyone calls by name, is the one telling it.
+    let count: Vec<u64> = []
+    let called: Vec<u64> = []
+    let told: Vec<u64> = []
+    for _ in 0u64..n { count.push(0); called.push(0); told.push(0) }
+    for i in 0u64..n {
+        let r = root(of.view_of(), i)
+        count[r] += t.all[i].count
+        called[r] += t.all[i].called
+        told[r] += t.all[i].told
+    }
+    let first = t.first > 0 && t.first * 150 > t.words
+    let myself = n
+    for i in 0u64..n {
+        if of[i] != i || !first || called[i] < 3 || called[i] * 2 < count[i] || told[i] * 10 > count[i] { continue }
+        if myself == n { myself = i } else { of[i] = myself }
+    }
+    let he: Vec<u64> = []
+    let she: Vec<u64> = []
+    let total: Vec<u64> = []
+    let spoke: Vec<u64> = []
+    let thing: Vec<u64> = []
+    let best: Vec<u64> = []
+    for i in 0u64..n { he.push(0); she.push(0); total.push(0); spoke.push(0); thing.push(0); best.push(i) }
+    for i in 0u64..n {
+        let r = root(of.view_of(), i)
+        he[r] += t.all[i].he
+        she[r] += t.all[i].she
+        total[r] += t.all[i].count
+        spoke[r] += t.all[i].spoke
+        thing[r] += t.all[i].thing
+        if t.all[i].count > t.all[best[r]].count { best[r] = i }
+    }
+    let out = People { index: Map.new<str, u64>(), all: [], first, words: Map.new<str, Vec<u64>>() }
+    let slot: Vec<u64> = []
+    for i in 0u64..n {
+        slot.push(n)
+        if of[i] != i || !real[i] || (total[i] < 2 && spoke[i] == 0) { continue }
+        // "the voice" once is nobody.
+        if t.all[i].name.starts_with("The ") && spoke[i] < 2 { continue }
+        // A place or a thing: nothing says it, and it is "in" or "the" too often.
+        if spoke[i] == 0 && he[i] < 1000 && she[i] < 1000 && (thing[i] * 5 > total[i] || (he[i] < 3 && she[i] < 3)) { continue }
+        slot[i] = out.all.len()
+        // One stray pronoun proves nothing, and neither does an even split.
+        let family: Option<books.narration.verbs.PronounFamily> = if he[i] >= 3 && he[i] >= she[i] * 5 / 2 { .Some(books.narration.verbs.PronounFamily.He) } else if she[i] >= 3 && she[i] >= he[i] * 5 / 2 { .Some(books.narration.verbs.PronounFamily.She) } else { .None }
+        out.all.push(Person { name: t.all[best[i]].name.clone(), family, narrator: i == myself })
+    }
+    for i in 0u64..n {
+        let s = slot[root(of.view_of(), i)]
+        if s == n || !real[i] { continue }
+        out.index.insert(key(t.all[i].name), s)
+        for w in [split[i].given.clone(), split[i].last.clone()] {
+            let same = out.words.remove(w) ?? []
+            if !same.contains(s) { same.push(s) }
+            out.words.insert(w.clone(), same)
+        }
+    }
+    out
+}
+
+/// One conversation at a time.
+namespace books.narration.scene
+
+/// Something said, in UTF-16 units of the text it was found in. No `who` means the narrator reads
+/// it. `followed` tells a line that belongs to the narrator from one nobody could place.
+@derive(Eq, Show)
+pub struct Line { pub start: u64, pub end: u64, pub who: Option<str>, pub followed: bool }
+
+struct Member {
+    name: str
+    family: Option<books.narration.verbs.PronounFamily>
+    narrator: bool = false
+    /// Speaks, or is spoken to. Someone only talked about rarely answers.
+    present: bool = false
+    /// Mr. Bennet, when the text also has a Mrs. Bennet.
+    couple: bool = false
+    speaks: bool = false
+    /// The first turn that knows of them.
+    from: u64 = 0
+}
+
+struct Turn {
+    spans: Vec<(u64, u64)>
+    tag: books.narration.people.Subject
+    beat: books.narration.people.Subject
+    /// The member the tag or beat names outright.
+    said: Option<u64> = .None
+    acted: Option<u64> = .None
+    near: Option<u64> = .None
+    to: Vec<u64>
+    about: Vec<u64>
+    hint: Option<books.narration.verbs.PronounFamily> = .None
+    gap: u64
+    continues: bool
+    known: bool = false
+    crowd: bool = false
+    /// "the girl", when only one here is.
+    child: Option<u64> = .None
+    /// A tag that could mean several people here.
+    vague: bool = false
+    /// Who the paragraph of narration just before was about.
+    after: Option<u64> = .None
+    /// It was about someone unnamed.
+    newcomer: bool = false
+}
+
+struct Cast { members: Vec<Member>, index: Map<str, u64>, now: u64 = 0, titled: Vec<str> }
+
+fn family_of(known: books.narration.people.People, p: Option<u64>) -> Option<books.narration.verbs.PronounFamily> {
+    match p { .Some(i) => known.all[i].family, .None => .None }
+}
+
+fn Cast.member(mut c: Cast, known: books.narration.people.People, name: str, family: Option<books.narration.verbs.PronounFamily>) -> u64 {
+    let person = known.find(name)
+    let shown = match person { .Some(i) => known.all[i].name.clone(), .None => name.clone() }
+    if person is .Some(p) { if known.all[p].narrator { return c.narrator() } }
+    let key = shown.lower()
+    if c.index.get_cloned(key) is .Some(i) { return i }
+    // "John", beside Long John Silver, is him.
+    if !name.contains(" ") {
+        let one: Vec<u64> = []
+        for p in known.words.get_cloned(name.lower()) ?? [] {
+            if known.all[p].family.is_some() && family_of(known, person) .is_some() && known.all[p].family != family_of(known, person) { continue }
+            if c.index.get_cloned(known.all[p].name.lower()) is .Some(m) { if c.members[m].speaks { one.push(m) } }
+        }
+        if one.len() == 1 { return one[0] }
+    }
+    let i = c.members.len()
+    let sure = match person { .Some(p) => known.all[p].family, .None => family }
+    c.index.insert(key, i)
+    let low = shown.lower()
+    let couple = (low.starts_with("mr. ") && known.find("mrs. ${low[4..]}").is_some()) || (low.starts_with("mrs. ") && known.find("mr. ${low[5..]}").is_some())
+    c.members.push(Member { name: shown, couple, family: if sure.is_some() { sure } else { family }, from: c.now })
+    i
+}
+
+fn Cast.has(c: Cast, known: books.narration.people.People, name: str) -> bool {
+    let shown = match known.find(name) { .Some(i) => known.all[i].name.clone(), .None => name.clone() }
+    c.index.get_cloned(shown.lower()).is_some()
+}
+
+fn Cast.narrator(mut c: Cast) -> u64 {
+    if c.index.get_cloned("I") is .Some(i) { return i }
+    c.index.insert("I", c.members.len())
+    c.members.push(Member { name: "I", family: .None, narrator: true, from: c.now })
+    c.members.len() - 1
+}
+
+/// "the doctor" for the one doctor this conversation, or the whole book, names.
+/// "the lady" may be anyone here. "the doctor" is one person.
+const VAGUE: str = " girl boy child lad lass man woman lady gentleman fellow stranger other voice one person speaker visitor friend companion "
+
+fn Cast.role(mut c: Cast, known: books.narration.people.People, who: books.narration.people.Subject) -> Option<u64> {
+    if books.narration.people.among(VAGUE, who.word) { return .None }
+    let titles = if who.word == "doctor" { " dr doctor " } else if who.word == "captain" { " captain capt " } else if who.word == "baronet" { " sir " } else if who.word == "professor" { " professor prof " } else { " ${who.word} " }
+    let found: Vec<str> = []
+    for name in c.titled { if titled(name, titles) { found.push(name.clone()) } }
+    if found.len() == 1 { return .Some(c.member(known, found[0], .None)) }
+    if found.is_empty() {
+        let name = ""
+        let many = false
+        for p in known.all { if titled(p.name, titles) { many = !name.is_empty(); name = p.name.clone() } }
+        if !name.is_empty() && !many { return .Some(c.member(known, name, .None)) }
+    }
+    if known.find(who.name).is_none() { return .None }
+    .Some(c.member(known, who.name, who.family))
+}
+
+/// Everyone the conversation names with a title, for telling which captain "the captain" is.
+fn titles_in(text: str, known: books.narration.people.People) -> Vec<str> {
+    let out: Vec<str> = []
+    let toks_vec = books.narration.names.tokenize_slice(text, 0)
+    let toks: [books.narration.names.Tok] = toks_vec.view_of()
+    for i in 0u64..toks.len() {
+        if !books.narration.names.is_title(toks[i].core.lower()) || toks[i].core == toks[i].core.lower() { continue }
+        if books.narration.people.name_at(text, toks, i) is .Some(nm) {
+            if known.find(nm.1) is .Some(p) { if !out.contains(known.all[p].name) { out.push(known.all[p].name.clone()) } }
+        }
+    }
+    out
+}
+
+fn titled(name: str, titles: str) -> bool {
+    let words = name.lower().replace(".", "").split(" ")
+    words.len() > 1 && books.narration.people.among(titles, words[0])
+}
+
+/// "his wife" is Mrs. Bennet when Mr. Bennet is the only husband here.
+fn Cast.spouse(mut c: Cast, known: books.narration.people.People, word: str) -> Option<u64> {
+    let of = if word == "husband" { "mrs. " } else if word == "wife" || word == "lady" { "mr. " } else { return .None }
+    let to = if word == "husband" { "mr. " } else { "mrs. " }
+    let found = ""
+    for m in c.members {
+        let low = m.name.lower()
+        if !m.present || !low.starts_with(of) { continue }
+        let other = "$to${low[of.len()..]}"
+        if known.find(other).is_none() { continue }
+        if !found.is_empty() && found != other { return .None }
+        found = other
+    }
+    if found.is_empty() { .None } else { .Some(c.member(known, found, .None)) }
+}
+
+fn letters(s: str) -> bool {
+    for c in s.chars() { if books.narration.unicode.is_alphabetic(c) { return true } }
+    false
+}
+
+/// A title, a nickname or a word held at arm's length, rather than something said.
+fn mentioned_only(quote: str, before: str, after: str, stop: Option<u32>) -> bool {
+    if stop.is_some() || !letters(before) || !(letters(after) || !after.trim().is_empty()) { return false }
+    let lead = before.trim()
+    !(lead.ends_with(",") || lead.ends_with(":") || lead.ends_with("—")) && quote.split(" ").len() < 7
+}
+
+/// Names in something said: the person addressed, and the people talked about.
+fn listen(mut turn: Turn, mut cast: Cast, known: books.narration.people.People, quote: str) {
+    let toks_vec = books.narration.names.tokenize_slice(quote, 0)
+    let toks: [books.narration.names.Tok] = toks_vec.view_of()
+    let i = 0u64
+    while i < toks.len() {
+        let w = toks[i].core.lower()
+        let led = books.narration.people.led(toks, i)
+        if led && !toks[i].trail_punct.is_empty() {
+            if books.narration.people.among(" sir papa father dad fellow lad gentleman boy ", w) { turn.hint = .Some(.He) }
+            if books.narration.people.among(" ma'am ma’am madam madame miss girl mamma mama mother mum ", w) { turn.hint = .Some(.She) }
+        }
+        let c = toks[i].core.byte(0)
+        if (c >= 'A' && c <= 'Z') || c >= 128 {
+            if books.narration.people.name_at(quote, toks, i) is .Some(nm) {
+                // A capital at the head of a sentence is only a name when the text knows it as one.
+                // Any young woman in the room may be "Miss Bennet".
+                if nm.1.starts_with("Miss ") && !cast.has(known, nm.1) {
+                    if led && !toks[nm.0 - 1].trail_punct.is_empty() { turn.hint = .Some(.She) }
+                } else if known.find(nm.1).is_some() {
+                    let who = cast.member(known, nm.1, .None)
+                    if led && !toks[nm.0 - 1].trail_punct.is_empty() && !toks[nm.0 - 1].trail_punct.starts_with("’") && !(toks.len() == nm.0 - i && toks[nm.0 - 1].trail_punct.starts_with(".")) { turn.to.push(who); cast.members[who].present = true }
+                    else { turn.about.push(who) }
+                }
+                i = nm.0
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+/// The last person a stretch of narration names, and whether the narrator is in it.
+fn watch(mut cast: Cast, known: books.narration.people.People, text: str, near: Option<u64>) -> Option<u64> {
+    let toks_vec = books.narration.names.tokenize_slice(text, 0)
+    let toks: [books.narration.names.Tok] = toks_vec.view_of()
+    let last = near
+    let i = 0u64
+    while i < toks.len() {
+        if toks[i].core == "I" && known.first { let _ = cast.narrator() }
+        if i > 0 && books.narration.people.among(" his her ", toks[i - 1].core.lower()) { if cast.spouse(known, toks[i].core) is .Some(m) { last = .Some(m) } }
+        if i > 0 && toks[i - 1].core.lower() == "the" && books.narration.people.person_word(toks[i].core) {
+            let who = books.narration.people.subject_at(text, toks, i - 1).0
+            if who.kind == .Role { if cast.role(known, who) is .Some(m) { last = .Some(m) } }
+        }
+        let c = toks[i].core.byte(0)
+        if (c >= 'A' && c <= 'Z') || c >= 128 {
+            if books.narration.people.name_at(text, toks, i) is .Some(nm) {
+                if known.find(nm.1).is_some() { last = .Some(cast.member(known, nm.1, .None)) }
+                i = nm.0
+                continue
+            }
+        }
+        i += 1
+    }
+    last
+}
+
+fn named(mut cast: Cast, known: books.narration.people.People, who: books.narration.people.Subject) -> Option<u64> {
+    let i = match who.kind {
+        .Named => cast.member(known, who.name, .None)
+        .Narrator => cast.narrator()
+        .Role => cast.role(known, who) ?? return .None
+        .Kin => if who.mine { cast.member(known, who.name, who.family) } else { cast.spouse(known, who.word) ?? return .None }
+        _ => return .None
+    }
+    cast.members[i].present = true
+    cast.members[i].speaks = true
+    .Some(i)
+}
+
+/// Who a paragraph is about, when it has no tag: "Elena set down the cup. “I know.”"
+fn doing(gap: str, last: bool) -> books.narration.people.Subject {
+    let toks_vec = books.narration.names.tokenize_slice(gap, 0)
+    let toks: [books.narration.names.Tok] = toks_vec.view_of()
+    let from = 0u64
+    if last {
+        for i in 0u64..toks.len() {
+            let p = toks[i].trail_punct
+            if i + 1 < toks.len() && (p.contains(".") || p.contains("!") || p.contains("?")) { from = i + 1 }
+        }
+    }
+    if from < toks.len() && books.narration.people.among(" and but then so again presently here suddenly ", toks[from].core.lower()) { from += 1 }
+    books.narration.people.subject_at(gap, toks, from).0
+}
+
+const NEVER: i64 = -1000000
+
+/// Everything said in one conversation. `text` should run from its first line to its last.
+pub fn follow(text: str, known: books.narration.people.People) -> Vec<Line> {
+    let map = books.narration.excerpt.Utf16Map.new(text)
+    let paras = books.narration.excerpt.split_paragraphs(text)
+    let cast = Cast { members: [], index: Map.new<str, u64>(), titled: titles_in(text, known) }
+    let turns: Vec<Turn> = []
+    let near: Option<u64> = .None
+    let gap = 0u64
+    let doer: Option<u64> = .None
+    let newcomer = false
+    let open = false
+    let lead: books.narration.people.Subject = books.narration.people.Subject.none()
+    for pi in 0u64..paras.len() {
+        let p = paras[pi]
+        let para: view str = text[p.start..p.end]
+        let next: Option<u32> = if pi + 1 < paras.len() { books.narration.unicode.first_char(text[paras[pi + 1].start..paras[pi + 1].end].trim_start()) } else { .None }
+        let quotes = books.narration.quotes.parse_quotes(para, .None, next, false)
+        let begun = turns.len()
+        let at = 0u64
+        for k in 0u64..quotes.len() {
+            let q = quotes[k]
+            let before: view str = para[at..q.start]
+            let stop = if k + 1 < quotes.len() { quotes[k + 1].start } else { para.len() }
+            let after: view str = para[q.end..stop]
+            let said: view str = para[q.start..q.end]
+            near = watch(mut cast, known, before, near)
+            at = q.end
+            let caption = quotes.len() == 1 && !letters(before) && !letters(after) && q.end_punct.is_none() && !q.unclosed
+            if caption || mentioned_only(said, before, after, q.end_punct) || !letters(said) { continue }
+            let trimmed = after.trim()
+            // “First.” Elena said, “Second.” The clause belongs to what follows it.
+            let leads = q.end_punct == .Some(0x2Eu32) && k + 1 < quotes.len() && (trimmed.ends_with(",") || trimmed.ends_with(":"))
+            let tag = if leads { books.narration.people.Subject.none() } else { books.narration.people.tag_after(after, q.end_punct) }
+            if tag.kind == .Nobody { tag = books.narration.people.tag_before(before) }
+            if tag.kind == .Nobody && k == 0 && !letters(before) { tag = std.mem.replace(mut lead, books.narration.people.Subject.none()) }
+            let beat = if tag.kind != .Nobody || k > 0 { books.narration.people.Subject.none() } else if letters(before) { doing(before, true) } else { doing(after, false) }
+            let before_it: Option<u64> = if turns.len() == begun { doer } else { .None }
+            let heard = Turn { spans: [(p.start + q.start, p.start + q.end)], tag, beat, near, to: [], about: [], gap, continues: open && turns.len() == begun && k == 0, after: before_it, newcomer: newcomer && turns.len() == begun }
+            cast.now = turns.len()
+            listen(mut heard, mut cast, known, said)
+            let who = named(mut cast, known, heard.tag)
+            let acted: Option<u64> = if heard.beat.kind == .Named || heard.beat.kind == .Narrator { named(mut cast, known, heard.beat) } else { .None }
+            // Nobody calls themselves by name: the tag was misread.
+            if who is .Some(m) { if heard.to.contains(m) { who = .None; heard.tag = books.narration.people.Subject.none() } }
+            heard.said = who
+            heard.acted = acted
+            // Two quotes side by side, or two different tags, are two people.
+            if turns.len() == begun || !letters(before) || (who.is_some() && turns[turns.len() - 1].said.is_some() && who != turns[turns.len() - 1].said) {
+                turns.push(heard)
+                gap = 0
+            } else {
+                let t = turns.len() - 1
+                turns[t].spans.push((p.start + q.start, p.start + q.end))
+                for m in heard.to { turns[t].to.push(m) }
+                for m in heard.about { turns[t].about.push(m) }
+                if heard.hint.is_some() { turns[t].hint = heard.hint }
+                if turns[t].tag.kind == .Nobody { turns[t].tag = heard.tag; turns[t].said = who }
+            }
+            if who.is_some() { near = who }
+        }
+        near = watch(mut cast, known, para[at..], near)
+        open = !quotes.is_empty() && quotes[quotes.len() - 1].unclosed
+        lead = books.narration.people.Subject.none()
+        if turns.len() > begun { doer = .None; newcomer = false } else {
+            if letters(para) { gap += 1 }
+            lead = books.narration.people.tag_before(para)
+            let who = doing(para, false)
+            newcomer = (who.kind == .Role || who.kind == .Someone) && books.narration.people.person_word(who.word)
+            doer = if who.kind == .Nobody { .None } else { named(mut cast, known, who) }
+            if doer.is_some() { newcomer = false }
+        }
+    }
+    let n = turns.len()
+    let k = cast.members.len() + 1
+    let out: Vec<Line> = []
+    if n == 0 { return out }
+    // The last two people heard or addressed before a turn, and the next one after it.
+    let heard: Vec<Vec<bool>> = []
+    for i in 0u64..n {
+        let row: Vec<bool> = []
+        for _ in 0u64..k { row.push(false) }
+        let j = i
+        let found = 0u64
+        while j > 0 && found < 3 {
+            j -= 1
+            for m in active(turns[j]) { if !row[m + 1] { row[m + 1] = true; found += 1 } }
+        }
+        j = i + 1
+        while j < n {
+            let next = active(turns[j])
+            for m in next { row[m + 1] = true }
+            if !next.is_empty() { break }
+            j += 1
+        }
+        heard.push(row)
+    }
+    for i in 0u64..n {
+        let about: Vec<u64> = []
+        let j = i
+        while j > 0 && i - j < 5 && turns[j].gap == 0 { j -= 1 }
+        while j < n && j < i + 4 && (j <= i || turns[j].gap == 0) {
+            for m in active(turns[j]) { if !about.contains(m) { about.push(m) } }
+            j += 1
+        }
+        turns[i].crowd = about.len() > 2
+    }
+    let fits: Vec<Vec<i64>> = []
+    for i in 0u64..n {
+        let row: Vec<i64> = []
+        // "She said" is one of the women talking, when any is.
+        if turns[i].tag.kind == .Pronoun {
+            for m in 0u64..cast.members.len() {
+                if heard[i][m + 1] && cast.members[m].present && cast.members[m].family.is_some() && cast.members[m].family == turns[i].tag.family { turns[i].known = true; break }
+            }
+        }
+        if turns[i].tag.kind == .Role && turns[i].said.is_none() && books.narration.people.among(" girl boy child lad lass ", turns[i].tag.word) {
+            let one: Vec<u64> = []
+            for m in 0u64..cast.members.len() { if heard[i][m + 1] && (cast.members[m].family == turns[i].tag.family || turns[i].tag.word == "child") { one.push(m + 1) } }
+            if one.len() == 1 { turns[i].child = .Some(one[0]) } else if one.len() > 1 { turns[i].vague = true }
+        } else if turns[i].tag.kind == .Role && turns[i].said.is_none() && books.narration.people.among(VAGUE, turns[i].tag.word) {
+            for m in 0u64..cast.members.len() { if heard[i][m + 1] && cast.members[m].present && (turns[i].tag.family.is_none() || cast.members[m].family == turns[i].tag.family) { turns[i].vague = true } }
+        }
+        for c in 0u64..k { row.push(fit(turns[i], cast, c, heard[i][c]) - (if c > 0 && cast.members[c - 1].from > i { 6 } else { 0 })) }
+        fits.push(row)
+    }
+    // The best total for every pair of neighbouring speakers, from the front and from the back.
+    let front: Vec<Vec<i64>> = []
+    let first: Vec<i64> = []
+    for a in 0u64..k { for b in 0u64..k { first.push(if a == 0 { fits[0][b] } else { NEVER }) } }
+    front.push(first)
+    for i in 1u64..n {
+        let row: Vec<i64> = []
+        for b in 0u64..k {
+            let any = NEVER
+            for a in 0u64..k { any = std.num.max(any, front[i - 1][a * k + b]) }
+            for c in 0u64..k {
+                let best = std.num.max(any, front[i - 1][c * k + b] + again(turns, i, b, c))
+                row.push(best + fits[i][c] + reply(turns, cast, i, b, c))
+            }
+        }
+        front.push(row)
+    }
+    let back: Vec<i64> = []
+    for _ in 0u64..k * k { back.push(0) }
+    let picks: Vec<(u64, bool)> = []
+    let i = n
+    while i > 0 {
+        i -= 1
+        let best = NEVER * 2
+        let who = 0u64
+        let second = NEVER * 2
+        for b in 0u64..k {
+            let top = NEVER * 2
+            for a in 0u64..k { top = std.num.max(top, front[i][a * k + b] + back[a * k + b]) }
+            if top > best { second = best; best = top; who = b } else if top > second { second = top }
+        }
+        let ok = best - second >= 4
+        picks.push((who, ok))
+        if i > 0 {
+            let row: Vec<i64> = []
+            for _ in 0u64..k * k { row.push(0) }
+            for b in 0u64..k {
+                let next: Vec<i64> = []
+                let any = NEVER * 2
+                for c in 0u64..k {
+                    let v = back[b * k + c] + fits[i][c] + reply(turns, cast, i, b, c)
+                    any = std.num.max(any, v)
+                    next.push(v)
+                }
+                for a in 0u64..k { row[a * k + b] = std.num.max(any, next[a] + again(turns, i, b, a)) }
+            }
+            back = row
+        }
+    }
+    let i = 0u64
+    while i < n {
+        // Talk interrupted by a couple of paragraphs is a new scene, with the same people about.
+        let end = i + 1
+        while end < n && turns[end].gap < 2 { end += 1 }
+        let lost = 0u64
+        for j in i..end { if !picks[n - 1 - j].1 { lost += 1 } }
+        // Half a scene in voices is worse than none.
+        let whole = lost * 3 <= end - i
+        for j in i..end {
+            let (who, ok) = picks[n - 1 - j]
+            let good = ok && whole
+            for s in turns[j].spans {
+                let r = map.byte_range_to_u16(s.0, s.1)
+                out.push(Line { start: r.0, end: r.1, who: if good && who > 0 && !cast.members[who - 1].narrator { .Some(cast.members[who - 1].name.clone()) } else { .None }, followed: good })
+            }
+        }
+        i = end
+    }
+    out
+}
+
+fn active(t: Turn) -> Vec<u64> {
+    let out = t.to.clone()
+    if t.said is .Some(m) { out.push(m) } else if t.acted is .Some(m) { out.push(m) }
+    out
+}
+
+/// How well one turn suits one person, taken alone. Zero is someone the text hasn't placed.
+fn fit(turn: Turn, cast: Cast, c: u64, heard: bool) -> i64 {
+    if turn.said is .Some(m) { return if m + 1 == c { 30 } else { -30 } }
+    let bare = turn.tag.kind == .Nobody
+    // A tag for someone unnamed: "said a stranger".
+    if turn.child == .Some(c) { return 30 }
+    if turn.vague { return if c == 0 { 3 } else if turn.tag.family.is_some() && cast.members[c - 1].family != turn.tag.family { -30 } else { 0 } }
+    if turn.tag.kind == .Role || turn.tag.kind == .Someone { return if c == 0 { 30 } else { -30 } }
+    if c == 0 { return if turn.newcomer { 4 } else if turn.known { -8 } else if turn.tag.kind == .Kin { 0 } else { -3 } }
+    let m = cast.members[c - 1]
+    let score = 0i64
+    for x in turn.to { if x + 1 == c { score -= 14; break } }
+    for x in turn.about { if x + 1 == c { score -= 6; break } }
+    if !m.present { score -= 8 } else if !m.speaks { score -= 4 }
+    if !heard { score -= 3 }
+    if !bare {
+        if m.narrator { return -30 }
+        if m.family.is_none() { score -= 4 } else if turn.tag.family.is_some() && m.family != turn.tag.family { return -30 }
+        if turn.near == .Some(c - 1) && turn.tag.kind == .Pronoun { score += 6 }
+        if turn.tag.kind == .Kin { score += kin(turn, cast, m) }
+        return score
+    }
+    if turn.after == .Some(c - 1) { score += 4 }
+    if turn.acted is .Some(x) { score += if x + 1 == c { 8 } else { -4 } }
+    else if turn.beat.kind == .Pronoun && m.family.is_some() && m.family != turn.beat.family { score -= 8 }
+    score
+}
+
+/// "his wife" is Mrs. Bennet beside Mr. Bennet. A parent is someone with a title.
+fn kin(turn: Turn, cast: Cast, m: Member) -> i64 {
+    let low = m.name.lower()
+    let w = turn.tag.word
+    let title = low.starts_with("mrs") || low.starts_with("mr.") || low.starts_with("mr ") || low.starts_with("sir ") || low.starts_with("lady ")
+    if books.narration.people.among(" wife lady husband ", w) {
+        let other = if low.starts_with("mrs. ") { "mr. ${low[5..]}" } else if low.starts_with("mr. ") { "mrs. ${low[4..]}" } else { return -4 }
+        return if cast.index.get_cloned(other).is_some() { 8 } else { -2 }
+    }
+    if books.narration.people.among(" father mother papa mamma mama ", w) { return if m.couple { 12 } else if title { 2 } else { -8 } }
+    0
+}
+
+/// One turn after another: people rarely answer themselves, and answer when spoken to.
+fn reply(turns: [Turn], cast: Cast, i: u64, b: u64, c: u64) -> i64 {
+    let t = turns[i]
+    let was = turns[i - 1]
+    if t.continues { return if b == c { 20 } else { -20 } }
+    let score = 0i64
+    if b == c { score -= if t.gap == 0 { if c == 0 { 2 } else { 8 } } else { 1 } }
+    if c > 0 {
+        for x in was.to { if x + 1 == c { score += if t.gap > 0 { 1 } else if t.tag.kind != .Nobody { 4 } else if cast.members[c - 1].speaks { 9 } else { 3 }; break } }
+        if was.hint.is_some() && cast.members[c - 1].family.is_some() { score += if was.hint == cast.members[c - 1].family { 2 } else { -5 } }
+    }
+    if b > 0 {
+        for x in t.to { if x + 1 == b { score += 4; break } }
+        if t.hint.is_some() && cast.members[b - 1].family.is_some() { score += if t.hint == cast.members[b - 1].family { 2 } else { -5 } }
+    }
+    score
+}
+
+/// Two people talking take turns: `c`, then `b`, then `c` again.
+fn again(turns: [Turn], i: u64, b: u64, c: u64) -> i64 {
+    if c == b || i < 2 || (c == 0 && turns[i - 2].tag.kind != .Role) { return 0 }
+    if turns[i].gap > 0 || turns[i - 1].gap > 0 { return 0 }
+    // With a third voice about, taking turns proves less.
+    if turns[i].crowd { 1 } else { 4 }
+}
+
+/// What a line of the page is to a conversation.
+@derive(Copy, Eq, Show)
+pub enum Beat { Speech, Prose, Blank, Break }
+
+pub fn beat(line: str) -> Beat {
+    if line.trim().is_empty() { return .Blank }
+    if line.contains("“") || line.contains("\"") || line.contains("«") { return .Speech }
+    if line.contains("‘") { return .Speech }
+    if letters(line) { .Prose } else { .Break }
+}
+
+/// A conversation ends after this many paragraphs without a word said.
+pub const QUIET: u64 = 4
+
+/// Every conversation in a text, as byte ranges.
+pub fn conversations(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let paras = books.narration.excerpt.split_paragraphs(text)
+    let from = 0u64
+    let last: Option<u64> = .None
+    let quiet = 0u64
+    for i in 0u64..paras.len() {
+        let kind = beat(text[paras[i].start..paras[i].end])
+        if last is .Some(l) {
+            if paras[i].scene_break_before || kind == .Break || (kind == .Prose && quiet + 1 >= QUIET) {
+                out.push((paras[from].start, paras[l].end))
+                last = .None
+                from = i
+            }
+        } else if paras[i].scene_break_before { from = i }
+        if kind == .Speech { last = .Some(i); quiet = 0 } else { quiet += 1 }
+        if last.is_none() && i - from >= 2 { from = i - 1 }
+    }
+    if last is .Some(l) { out.push((paras[from].start, paras[l].end)) }
+    out
+}
+
+/// Someone with lines of their own.
+pub struct Role {
+    pub name: str
+    pub family: Option<books.narration.verbs.PronounFamily>
+    /// Every spelling of the name.
+    pub keys: Vec<str>
+    pub lines: u64 = 0
+    /// Which of the voices for a man, or for a woman. Never the voice of whoever they mostly talk to,
+    /// while there are enough.
+    pub slot: u64 = 0
+}
+
+/// Something a role says, in UTF-16 units of the whole text.
+@derive(Copy, Eq, Show)
+pub struct Part { pub start: u64, pub end: u64, pub role: u64 }
+
+pub struct Casting { pub roles: Vec<Role>, pub parts: Vec<Part> }
+
+/// Casts a whole book, the most talkative first. Everything left out is the narrator's.
+pub fn casting(text: str, men: u64, women: u64) -> Casting {
+    let known = books.narration.people.people(text)
+    let roles: Vec<Role> = []
+    let index = Map.new<str, u64>()
+    let said: Vec<Part> = []
+    // How often two people follow one another.
+    let pairs = Map.new<u64, u64>()
+    let at = 0u64
+    let units = 0u64
+    for c in conversations(text) {
+        units += books.narration.unicode.utf16_len(text[at..c.0])
+        at = c.0
+        let was: Option<u64> = .None
+        let lines = follow(text[c.0..c.1].clone(), known)
+        for l in move lines {
+            let .Some(name) = l.who.clone() else { was = .None; continue }
+            let key = name.lower()
+            let r = index.get_cloned(key) ?? roles.len()
+            if r == roles.len() {
+                index.insert(key, r)
+                let family: Option<books.narration.verbs.PronounFamily> = match known.find(name) { .Some(p) => known.all[p].family, .None => .None }
+                roles.push(Role { name, family, keys: [] })
+            }
+            roles[r].lines += 1
+            said.push(Part { start: units + l.start, end: units + l.end, role: r })
+            if was is .Some(w) {
+                if w != r {
+                    let pair = std.num.min(w, r) * 1000000 + std.num.max(w, r)
+                    pairs.insert(pair, (pairs.get_cloned(pair) ?? 0) + 1)
+                }
+            }
+            was = .Some(r)
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0u64..roles.len() { order.push(i) }
+    order.sort_by_key(|i| (4294967295 - roles[i].lines, i))
+    for spelling in known.index.keys() {
+        let .Some(p) = known.index.get_cloned(spelling) else { continue }
+        if index.get_cloned(known.all[p].name.lower()) is .Some(r) { roles[r].keys.push(spelling.clone()) }
+    }
+    // "Finn" is Mr. Finn while there is no other.
+    for word in known.words.keys() {
+        let all = known.words.get_cloned(word) ?? []
+        if all.len() != 1 || known.index.get_cloned(books.narration.people.key(word)).is_some() { continue }
+        if index.get_cloned(known.all[all[0]].name.lower()) is .Some(r) { roles[r].keys.push(books.narration.people.key(word)) }
+    }
+    let done: Vec<u64> = []
+    let load: Vec<u64> = []
+    for _ in 0u64..std.num.max(men, women) * 2 { load.push(0) }
+    for r in order {
+        let she = roles[r].family == .Some(.She)
+        let best = (18446744073709551615u64, 0u64)
+        for slot in 0u64..(if she { women } else { men }) {
+            let clash = 0u64
+            for o in done { if roles[o].slot == slot && roles[o].family == roles[r].family { clash += pairs.get_cloned(std.num.min(o, r) * 1000000 + std.num.max(o, r)) ?? 0 } }
+            let lane = slot * 2 + (if she { 1 } else { 0 })
+            // Ties go to the voice heard least.
+            let cost = clash * 1000000 + load[lane]
+            if cost < best.0 { best = (cost, slot) }
+        }
+        roles[r].slot = best.1
+        load[best.1 * 2 + (if she { 1 } else { 0 })] += roles[r].lines
+        done.push(r)
+    }
+    // The order they are listed in.
+    let place: Vec<u64> = []
+    for _ in 0u64..roles.len() { place.push(0) }
+    let sorted: Vec<Role> = []
+    for r in done { place[r] = sorted.len(); sorted.push(Role { keys: roles[r].keys.clone(), name: roles[r].name.clone(), family: roles[r].family, lines: roles[r].lines, slot: roles[r].slot }) }
+    for i in 0u64..said.len() { said[i] = Part { start: said[i].start, end: said[i].end, role: place[said[i].role] } }
+    Casting { roles: sorted, parts: said }
+}

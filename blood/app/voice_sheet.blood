@@ -671,7 +671,8 @@ priv fn voice_fill_cast(root: native.Obj, page: native.Obj, p: native.Palette, w
     if book_id.is_empty() { return y }
     let cast = node(node(node(db, "voice.prefs"), "casts"), book_id)
     let enabled = cast != native.nil() && value(cast, "enabled") == 1.0
-    let names = node(db, "voice.castNames")
+    let casting = voice_open_casting(db)
+    let names = node(casting, "names")
     let ready = names != native.nil()
 
     // Toggle row
@@ -739,8 +740,8 @@ priv fn voice_fill_cast(root: native.Obj, page: native.Obj, p: native.Palette, w
         let name = native.text(voice_at(names, i))
         let key = voice_lower(name)
         if !filter.is_empty() && !key.contains(filter) { continue }
-        let selected = voice_part(cast, name, cur_v)
-        let manual = node(parts, key)
+        let selected = voice_part(cast, casting, name, cur_v)
+        let manual = voice_manual(cast, casting, name)
         let shown = if manual == native.nil() { "Auto · ${voice_name(selected)}" }
             else if voice_part_choice(manual) == "narrator" { "Narrator" }
             else { voice_name(selected) }
@@ -1064,7 +1065,7 @@ priv fn voice_fill_body(root: native.Obj, page: native.Obj, p: native.Palette, w
 priv fn voice_sheet_key(root: native.Obj, body: native.Obj, p: native.Palette, w: f64) -> str needs { native.Apple } {
     let db = store(root)
     let page = value(db, "voice.page").to_u64()
-    let key = "$page|$w|${body.bits()}|${p.ground}|${p.ink}|${node(db, "voice.prefs").bits()}|${node(db, "voice.castNames").bits()}|${node(db, "voice.operation").bits()}|${voice_book(db)}|${voice_speed_text(db)}"
+    let key = "$page|$w|${body.bits()}|${p.ground}|${p.ink}|${node(db, "voice.prefs").bits()}|${voice_open_casting(db).bits()}|${node(db, "voice.operation").bits()}|${voice_book(db)}|${voice_speed_text(db)}"
     for name in ["voice.id", "voice.notice", "voice.confirm", "voice.confirmArg", "voice.auditionId", "voice.draft.base", "voice.draft.name", "voice.pron.term", "voice.pron.sound", "voice.pron.editing", "voice.cast.filter", "voice.focus"] {
         key = "$key|${native.text(node(db, name))}"
     }
@@ -1245,11 +1246,7 @@ pub fn voice_sheet_action(root: native.Obj, tag: u64) needs { native.Apple, Libr
             voice_audition_stop(root)
             reader_drop(db, "voice.cast.filter")
             save(db, "voice.page", 2.0)
-            let bid = voice_book(db)
-            let storage = node(node(db, "reader.model"), "reader.text")
-            if !bid.is_empty() && storage != native.nil() {
-                voice_request_speakers(root, bid, native.text(native.get(storage, c"string")))
-            }
+            voice_cast_book(root)
             return
         }
         if tag == 324 {
@@ -1385,8 +1382,7 @@ pub fn voice_sheet_action(root: native.Obj, tag: u64) needs { native.Apple, Libr
             let cast = if old_cast == native.nil() { voice_cast() } else { voice_copy(old_cast) }
             let was_on = value(cast, "enabled") == 1.0
             if !was_on {
-                let names = node(db, "voice.castNames")
-                if names != native.nil() { voice_enable(cast, names) }
+                native.put(cast, "enabled", voice_bool(true))
             } else {
                 native.put(cast, "enabled", voice_bool(false))
             }
@@ -1414,8 +1410,8 @@ pub fn voice_sheet_action(root: native.Obj, tag: u64) needs { native.Apple, Libr
             let cast = if old_cast == native.nil() { voice_cast() } else { voice_copy(old_cast) }
             let parts = voice_copy(node(cast, "parts"))
             let entry = voice_make_part(chosen)
-            if entry == native.nil() { native.set(parts, c"removeObjectForKey:", native.string(key)) }
-            else { native.put(parts, key, entry) }
+            voice_forget_part(parts, voice_open_casting(db), key)
+            if entry != native.nil() { native.put(parts, key, entry) }
             native.put(cast, "parts", parts)
             native.put(casts, bid, cast)
             native.put(prefs, "casts", casts)
@@ -1429,7 +1425,7 @@ pub fn voice_sheet_action(root: native.Obj, tag: u64) needs { native.Apple, Libr
             if native.text(node(db, "voice.auditionId")) == key { voice_audition_stop(root); return }
             let cast = node(node(node(db, "voice.prefs"), "casts"), voice_book(db))
             let cur_v = voice_current(db)
-            let sel_v = voice_part(cast, name, cur_v)
+            let sel_v = voice_part(cast, voice_open_casting(db), name, cur_v)
             let d = if sel_v == cur_v { voice_design(node(voice_narrator(db), "design")) } else { speech.Design {} }
             let take = speech.Take { text: "I was hoping you would come.", voice: sel_v, design: d, pace: 1.0f32, gain_db: 0.0f32, pause_ms: 0u32 }
             voice_audition_play(root, take, key)

@@ -75,8 +75,8 @@ pub fn voice_segment_needs_system(v: speech.Voice, spoken: str) -> bool needs { 
     v == .System || voice_is_non_latin(spoken)
 }
 
-/// Delegates directly to `books.narration_reading` (real ported Rust narration engine).
-pub fn voice_narration_reading(text: str, before: str, after: str, cast: bool, readings: native.Obj) -> Vec<NarrationPhrase> needs { native.Apple } {
+/// `said` is what characters say here, when the book has a cast.
+pub fn voice_narration_reading(text: str, before: str, after: str, move said: Option<Vec<books.NarrationLine>>, readings: native.Obj) -> Vec<NarrationPhrase> needs { native.Apple } {
     let map: Map<str, str> = Map.new<str, str>()
     if readings != native.nil() {
         let keys = voice_keys(readings)
@@ -86,7 +86,10 @@ pub fn voice_narration_reading(text: str, before: str, after: str, cast: bool, r
             if !k.is_empty() && !v.is_empty() { map.insert(k, v) }
         }
     }
-    let raw = books.narration_reading(text, before, after, cast, map)
+    let raw = match said {
+        .Some(lines) => books.narration_cast_reading(text, before, after, lines, map),
+        .None => books.narration_reading(text, before, after, false, map),
+    }
     let out: Vec<NarrationPhrase> = Vec.with_capacity<NarrationPhrase>(raw.len())
     for ph in move raw {
         let spans: Vec<NarrationSpan> = Vec.with_capacity<NarrationSpan>(ph.spans.len())
@@ -303,13 +306,14 @@ priv fn voice_plan_segments(plan: VoicePlan, loc: u64, len: u64, complete: bool)
     let narrator_voice = voice_named(native.text(node(narrator_dict, "voice")))
     let narrator_design = voice_design(node(narrator_dict, "design"))
     let cast = node(plan.profile, "cast")
-    let uses_cast = value(cast, "enabled") == 1.0 && narrator_voice != .System
+    let casting = if voice_casts(plan.profile) { voice_casting(plan.text) } else { native.nil() }
+    let said: Option<Vec<books.NarrationLine>> = if casting == native.nil() { .None } else { .Some(voice_said(casting, loc, len)) }
     let readings = node(plan.profile, "readings")
     let phrases = voice_narration_reading(
         voice_masked(plan.text, plan.words, loc, len),
         voice_masked(plan.text, plan.words, b_loc, b_len),
         voice_masked(plan.text, plan.words, a_loc, a_len),
-        uses_cast,
+        said,
         readings,
     )
     let out: Vec<VoiceSegment> = []
@@ -326,7 +330,7 @@ priv fn voice_plan_segments(plan: VoicePlan, loc: u64, len: u64, complete: bool)
             native.string("InklingNarrationHeading"), native.num(seg_loc), native.nil()) != native.nil()
         let pause = ph.pause_ms
         if complete && heading && i + 1 == count && pause < 820 { pause = 820 }
-        let v = if ph.speaker is .Some(sp) { voice_part(cast, sp, narrator_voice) } else { narrator_voice }
+        let v = if ph.speaker is .Some(sp) { voice_part(cast, casting, sp, narrator_voice) } else { narrator_voice }
         let design = if v == narrator_voice { narrator_design } else { speech.Design {} }
         let neural = voice_stressed(plan.text, narrator_voice, ph.spoken, ph.spans.view_of(), loc)
         let take = speech.Take { text: neural, voice: v, design, pace: ph.pace, gain_db: ph.gain_db, pause_ms: pause }
@@ -453,71 +457,17 @@ pub fn voice_plan_previous(mut plan: VoicePlan, offset: u64) -> Option<VoiceSegm
     .None
 }
 
-/// Scan full plain text off the main thread for character speakers, sorted by frequency then name.
-pub fn voice_scan_speakers(plain_text: str) -> Vec<str> needs { native.Apple } {
-    let attr = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSAttributedString"), c"alloc"), c"initWithString:", native.string(plain_text)))
-    let profile = voice_dict()
-    let narrator = voice_dict()
-    native.put(narrator, "voice", native.string("inkling"))
-    native.put(narrator, "design", voice_zero())
-    native.put(profile, "narrator", narrator)
-    let cast = voice_cast()
-    native.put(cast, "enabled", voice_bool(true))
-    native.put(profile, "cast", cast)
-    native.put(profile, "readings", voice_dict())
-    let plan = voice_plan_new(attr, profile)
-    let counts = voice_dict()
-    let printed = voice_dict()
-    let offset = 0u64
-    let guard = 0u64
-    while guard < 50000 {
-        guard += 1
-        let .Some(part) = voice_plan_next(mut plan, offset) else { break }
-        let next_off = part.range.location + part.range.length
-        if next_off <= offset { break }
-        offset = next_off
-        let .Some(name) = part.speaker else { continue }
-        let k = voice_lower(name)
-        if node(printed, k) == native.nil() { native.put(printed, k, native.string(name)) }
-        save(counts, k, value(counts, k) + 1.0)
-    }
-    // Sort keys by descending count, then ascending alphabetical order.
-    let keys = voice_keys(counts)
-    let n = voice_count(keys)
-    let order: Vec<str> = []
-    for i in 0u64..n { order.push(native.text(voice_at(keys, i))) }
-    for i in 0u64..order.len() {
-        let best = i
-        for j in (i + 1)..order.len() {
-            let cb = value(counts, order[best])
-            let cj = value(counts, order[j])
-            if cj > cb || (cj == cb && order[j] < order[best]) { best = j }
-        }
-        if best != i {
-            let tmp = order[i].clone()
-            order[i] = order[best].clone()
-            order[best] = tmp
-        }
-    }
-    let out: Vec<str> = []
-    for k in order.view_of() {
-        let p = native.text(node(printed, k))
-        if !p.is_empty() { out.push(p) }
-    }
-    out
-}
-
-test "voice plan cuts sentences, applies pronunciations, maps cues, and scans speakers" {
+test "a cast book gives each person a voice that fits, and the narrator the rest" {
     provide { native.Apple, native.Security, native.CommonHash } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
-        let sample = "“Did you lock it?” Finn whispered. “Caoimhe checked it,” said Caoimhe."
+        let sample = "“Did you lock it, Mrs. Hale?” whispered Mr. Finn.\n“Caoimhe locked it,” said Mrs. Hale.\n“I hope so.”\n“Do sit down, Finn,” she said."
         let attr = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSMutableAttributedString"), c"alloc"), c"initWithString:", native.string(sample)))
         let prefs = voice_empty()
         voice_change_reading(prefs, "", "Caoimhe", "Keeva")
         let profile = voice_dict()
         let narrator = voice_dict()
-        native.put(narrator, "voice", native.string("af_heart"))
+        native.put(narrator, "voice", native.string("af_bella"))
         native.put(narrator, "design", voice_zero())
         native.put(profile, "narrator", narrator)
         let cast = voice_cast()
@@ -526,22 +476,23 @@ test "voice plan cuts sentences, applies pronunciations, maps cues, and scans sp
         native.put(profile, "readings", node(prefs, "readings"))
 
         let plan = voice_plan_new(attr, profile)
-        let .Some(seg1) = voice_plan_next(mut plan, 0) else { assert false; return }
-        assert seg1.speaker == .Some("Finn")
-        assert seg1.take.voice != .Heart && !seg1.needs_system
-        let .Some(seg2) = voice_plan_next(mut plan, seg1.range.location + seg1.range.length) else { assert false; return }
-        assert seg2.spoken == "Finn whispered." && seg2.take.voice == .Heart
-        let .Some(seg3) = voice_plan_next(mut plan, seg2.range.location + seg2.range.length) else { assert false; return }
-        assert seg3.speaker == .Some("Caoimhe") && seg3.spoken.contains("Keeva")
+        let segs: Vec<VoiceSegment> = []
+        let at = 0u64
+        while voice_plan_next(mut plan, at) is .Some(seg) { at = seg.range.location + seg.range.length; segs.push(seg) }
+        let told = std.text.Builder.new()
+        for s in segs { told.push_str("${speech.voice_id(s.take.voice)} ${s.spoken}\n") }
+        // Finn answers without a tag. Bella narrates, so Mrs. Hale has the voice kept for that.
+        assert told.finish() == "am_michael “Did you lock it, Missus Hale?”\naf_bella whispered Mister Finn.\ninkling “Keeva locked it,”\naf_bella said Missus Hale.\nam_michael “I hope so.”\ninkling “Do sit down, Finn,”\naf_bella she said.\n"
         // Starting in the middle keeps attribution and previous jumps back cleanly.
-        let .Some(prev) = voice_plan_previous(mut plan, seg2.range.location) else { assert false; return }
-        assert prev.range.location == seg1.range.location
-        // Speaker scan finds both Finn and Caoimhe.
-        let speakers = voice_scan_speakers(sample)
-        assert speakers.len() == 2
+        let .Some(prev) = voice_plan_previous(mut plan, segs[1].range.location) else { assert false; return }
+        assert prev.range.location == segs[0].range.location
+        // A choice made by hand wins, under any spelling of the name and against any evidence.
+        let casting = voice_casting(attr)
+        native.put(node(cast, "parts"), "finn", voice_make_part("af_sarah"))
+        assert voice_part(cast, casting, "Mr. Finn", .Bella) == .Sarah && voice_part(cast, casting, "A stranger", .Bella) == .Bella
         // Pack ID and fingerprint are deterministic and non-empty.
         let fp1 = voice_fingerprint(profile, "text-1")
         let fp2 = voice_fingerprint(profile, "text-1")
-        assert fp1 == fp2 && fp1.contains("/performance-1/text-1/")
+        assert fp1 == fp2 && fp1.contains("/performance-2/text-1/")
     }
 }

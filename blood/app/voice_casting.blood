@@ -1,0 +1,184 @@
+/// Who reads what in a book with a cast. Casting a whole book takes up to a few hundred
+/// milliseconds, so it happens once, away from main, and stays with the book's text. It depends on
+/// nothing but the words: playback and the recorder reach the same answer without sharing it.
+/// Swift casts one sentence at a time, and picks voices by how often a name comes up. This is
+/// deliberately different: see "Casting" in `AUDIOBOOK.md`.
+namespace app
+
+/// How many voices there are for a man and for a woman, beside the narrator's.
+const MEN: [speech.Voice; 2] = [.Michael, .Fenrir]
+const WOMEN: [speech.Voice; 3] = [.Bella, .Sarah, .Heart]
+
+pub fn voice_casting_make(plain: str) -> native.Obj needs { native.Apple } {
+    let made = books.narration.scene.casting(plain, MEN.len, WOMEN.len)
+    let names = native.make(c"NSMutableArray")
+    let voices = native.make(c"NSMutableArray")
+    let index = voice_dict()
+    for i in 0u64..made.roles.len() {
+        let role = made.roles[i]
+        native.set(names, c"addObject:", native.string(role.name))
+        let voice: Option<speech.Voice> = match role.family {
+            .Some(.He) => .Some(MEN[role.slot]),
+            .Some(.She) => .Some(WOMEN[role.slot]),
+            _ => .None,
+        }
+        native.set(voices, c"addObject:", native.string(if voice is .Some(v) { speech.voice_id(v) } else { "" }))
+        for spelling in role.keys { save(index, spelling, i.to_f64()) }
+        save(index, books.narration.people.key(role.name), i.to_f64())
+    }
+    let parts = std.bytes.Writer.with_capacity(made.parts.len() * 12)
+    for p in made.parts {
+        parts.push_u32_le(p.start.to_u32())
+        parts.push_u32_le(p.end.to_u32())
+        parts.push_u32_le(p.role.to_u32())
+    }
+    let casting = voice_dict()
+    native.put(casting, "names", names)
+    native.put(casting, "voices", voices)
+    native.put(casting, "index", index)
+    native.put(casting, "parts", native.data(parts.into_vec().view_of()))
+    casting
+}
+
+/// Nil until this text has been cast.
+pub fn voice_casting_known(text: native.Obj) -> native.Obj needs { native.Apple } {
+    if text == native.nil() { native.nil() } else { native.Apple.associated(text, native.Apple.sel(c"inkVoiceCasting")) }
+}
+
+pub fn voice_casting_keep(text: native.Obj, casting: native.Obj) needs { native.Apple } {
+    // Atomic, since the text belongs to whichever thread is reading.
+    if text != native.nil() { native.Apple.associate(text, native.Apple.sel(c"inkVoiceCasting"), casting, 769) }
+}
+
+/// Main asks for this ahead of time with `voice_cast_book`.
+pub fn voice_casting(text: native.Obj) -> native.Obj needs { native.Apple } {
+    let known = voice_casting_known(text)
+    if known != native.nil() { return known }
+    let made = voice_casting_make(native.text(native.get(text, c"string")))
+    voice_casting_keep(text, made)
+    made
+}
+
+/// What characters say between `loc` and `loc + len`, from `loc`.
+pub fn voice_said(casting: native.Obj, loc: u64, len: u64) -> Vec<books.NarrationLine> needs { native.Apple } {
+    let out: Vec<books.NarrationLine> = []
+    let parts = node(casting, "parts")
+    let names = node(casting, "names")
+    let bytes = native.bytes(parts)
+    let r = std.bytes.Reader.new(bytes.view_of())
+    while r.u32_le() is .Some(start) {
+        let end = (r.u32_le() ?? 0).to_u64()
+        let role = (r.u32_le() ?? 0).to_u64()
+        if start.to_u64() >= loc + len { break }
+        if end <= loc { continue }
+        out.push(books.NarrationLine {
+            start: std.num.max(start.to_u64(), loc) - loc,
+            end: std.num.min(end, loc + len) - loc,
+            who: native.text(voice_at(names, role)),
+        })
+    }
+    out
+}
+
+priv fn voice_role(casting: native.Obj, name: str) -> Option<u64> needs { native.Apple } {
+    let found = node(node(casting, "index"), books.narration.people.key(name))
+    if found == native.nil() { .None } else { .Some(value(node(casting, "index"), books.narration.people.key(name)).to_u64()) }
+}
+
+/// The voice picked by hand for this person, under any spelling of their name, or nil.
+pub fn voice_manual(cast: native.Obj, casting: native.Obj, name: str) -> native.Obj needs { native.Apple } {
+    let parts = node(cast, "parts")
+    let exact = node(parts, voice_lower(name))
+    if exact != native.nil() { return exact }
+    let .Some(role) = voice_role(casting, name) else { return native.nil() }
+    let keys = voice_keys(parts)
+    for i in 0u64..voice_count(keys) {
+        let key = native.text(voice_at(keys, i))
+        if voice_role(casting, key) == .Some(role) { return node(parts, key) }
+    }
+    native.nil()
+}
+
+/// Takes back what was picked for this person, under every spelling.
+pub fn voice_forget_part(parts: native.Obj, casting: native.Obj, name: str) needs { native.Apple } {
+    native.set(parts, c"removeObjectForKey:", native.string(name))
+    let .Some(role) = voice_role(casting, name) else { return }
+    let keys = voice_keys(parts)
+    for i in 0u64..voice_count(keys) {
+        let key = native.text(voice_at(keys, i))
+        if voice_role(casting, key) == .Some(role) { native.set(parts, c"removeObjectForKey:", native.string(key)) }
+    }
+}
+
+/// A choice made by hand always wins. Otherwise a man gets a man's voice and a woman a woman's, and
+/// someone who could be either keeps the narrator's.
+pub fn voice_part(cast: native.Obj, casting: native.Obj, name: str, narrator: speech.Voice) -> speech.Voice needs { native.Apple } {
+    if value(cast, "enabled") == 0.0 || narrator == .System { return narrator }
+    let manual = voice_manual(cast, casting, name)
+    if manual != native.nil() {
+        let v = voice_named(native.text(node(node(manual, "voice"), "_0")))
+        return if v == .System { narrator } else { v }
+    }
+    let .Some(role) = voice_role(casting, name) else { return narrator }
+    let id = native.text(voice_at(node(casting, "voices"), role))
+    if id.is_empty() { return narrator }
+    let v = voice_named(id)
+    if v != narrator { v } else if v == .Michael { .Fenrir } else if v == .Fenrir { .Michael } else { .Inkling }
+}
+
+/// Casts the open book away from main, unless that's done. `voice_ready` hears back.
+pub fn voice_cast_book(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let model = node(db, "reader.model")
+    let text = node(model, "reader.text")
+    if text == native.nil() || voice_casting_known(text) != native.nil() { return }
+    let id = native.text(node(model, "reader.narrationID"))
+    if native.text(node(db, "voice.casting")) == id { return }
+    native.put(db, "voice.casting", native.string(id))
+    let job = voice_job("speakers")
+    native.put(job, "id", native.string(id))
+    native.put(job, "text", text)
+    native.put(job, "plain", native.string(native.text(native.get(text, c"string"))))
+    if node(db, "voice.scan") == native.nil() { native.put(db, "voice.scan", native.make(c"NSOperationQueue")) }
+    voice_operation(node(db, "voice.scan"), root, c"voiceWork:", job)
+}
+
+@c_fn("ink_voice_work")
+pub fn voice_work(move root: native.Obj, move cmd: native.Obj, move job: native.Obj) {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        native.put(job, "casting", voice_casting_make(native.text(node(job, "plain"))))
+        let _ = native.msg_three(root, native.Apple.sel(c"performSelectorOnMainThread:withObject:waitUntilDone:"),
+            native.Apple.sel(c"voiceReady:"), job, native.nil())
+    }
+}
+
+/// The open book is cast. Its text may have been set again at another size meanwhile.
+pub fn voice_cast_ready(root: native.Obj, job: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    if native.text(node(db, "voice.casting")) == native.text(node(job, "id")) { reader_drop(db, "voice.casting") }
+    let model = node(db, "reader.model")
+    if native.text(node(model, "reader.narrationID")) != native.text(node(job, "id")) { return }
+    voice_casting_keep(node(model, "reader.text"), node(job, "casting"))
+    let waiting = node(db, "voice.startAt")
+    if waiting != native.nil() {
+        let at = value(db, "voice.startAt").to_u64()
+        voice_start_at(root, at, value(db, "voice.startClear") == 1.0)
+    }
+}
+
+/// Whether this book is read by a cast, going by the settings alone.
+pub fn voice_casts(profile: native.Obj) -> bool needs { native.Apple } {
+    value(node(profile, "cast"), "enabled") == 1.0 && native.text(node(node(profile, "narrator"), "voice")) != "system"
+}
+
+/// A book with a cast gets it as soon as it's open, long before anyone presses Listen.
+pub fn voice_warm(root: native.Obj) needs { native.Apple } {
+    if voice_casts(voice_profile(store(root))) { voice_cast_book(root) }
+}
+
+/// The open book's, or nil while it's being cast.
+pub fn voice_open_casting(db: native.Obj) -> native.Obj needs { native.Apple } {
+    voice_casting_known(node(node(db, "reader.model"), "reader.text"))
+}
