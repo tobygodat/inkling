@@ -26,7 +26,7 @@ def trace(movie):
     # presentation times above for the trace and verify the decoded count.
     with subprocess.Popen([
         "ffmpeg", "-v", "error", "-threads", "2", "-i", movie,
-        "-vf", "scale=402:874,setpts=N", "-fps_mode", "passthrough",
+        "-vf", "scale=402:874,setpts=N", "-fps_mode", "passthrough", "-enc_time_base", "1:60000",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-"
     ], stdout=subprocess.PIPE) as video, movie.with_suffix(".csv").open("w") as dest:
         writer = csv.writer(dest)
