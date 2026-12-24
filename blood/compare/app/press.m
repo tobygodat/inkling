@@ -172,7 +172,7 @@ static void display(CALayer *layer) {
         act(220); follow(200);
         // An archived article leaves the Inbox, so put it back and open it again before the next.
         if (want(@"archive")) for (NSInteger i = -warm; i<runs; i++) {
-            NSString *one = db[@"reader.item"][@"id"];
+            NSString *one = db[long_one ? @"items1" : @"items0"][[db[@"selection"] integerValue]][@"id"];
             press(i<0 ? nil : name(@"archive"),[(NSButton *)db[@"reader.archive"] tag],long_one ? 200 : 160);
             if (long_one) continue;
             NSButton *back = [NSButton new];

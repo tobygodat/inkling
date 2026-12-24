@@ -32,7 +32,7 @@ Swift line numbers and Blood baseline are from `6889d5c`. The table groups all 1
 
 - Ask slides up whole over its bar from the window's foot, and back down off it. Its other modes are there at once, and a taller card slides them up. Lengths come to rest within half a point, so text never shifts as it lands.
 - The page's fades keep one size and move with the panel's edge.
-- Sections, filters and lists change at once. Only the filter's line moves. A new article replaces the old one whole, and Save Link is there at once.
+- Sections, filters and lists change at once. Only the filter's line moves. A new article replaces the old one whole: the last screen stays, live, until the worker has typeset the next, then the row, title, progress line, toolbar and text are drawn together. Mouse-down on a row starts the typesetting. Save Link is there at once.
 - One button at a fixed place shows and hides the panel, and nothing passes under it. The panel's title and icons go at once and come back when they are clear of it.
 - Menu commands and window resizing are instant. Reduce Motion fades the panel and Ask, and changes the page at once. Escape fades without movement.
 
