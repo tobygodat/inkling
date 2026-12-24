@@ -27,7 +27,7 @@ pub fn reader_provider(move obj:native.Obj,move cmd:native.Obj,move parent:nativ
     }
 }
 
-priv fn reader_decode(obj:native.Obj) -> native.Obj needs { native.Apple } {
+pub fn reader_decode(obj:native.Obj) -> native.Obj needs { native.Apple } {
     let picture=native.Apple.associated(obj,native.Apple.sel(c"readerPicture"))
     let cache=node(picture,"reader.cache")
     let url=node(picture,"reader.file")
@@ -40,7 +40,11 @@ priv fn reader_decode(obj:native.Obj) -> native.Obj needs { native.Apple } {
 }
 @c_fn("ink_reader_image")
 pub fn reader_image(move obj:native.Obj,move cmd:native.Obj,move r:native.Rect,move attrs:native.Obj,move loc:native.Obj,move container:native.Obj) -> native.Obj {
-    provide { native.Apple } { reader_decode(obj) }
+    provide { native.Apple } {
+        // Left out while the Mac takes a picture of the page, which lays it over instead.
+        if value(native.Apple.associated(obj,native.Apple.sel(c"readerPicture")),"reader.aside")!=0.0 { return native.make(c"NSImage") }
+        reader_decode(obj)
+    }
 }
 @c_fn("ink_reader_image_view")
 pub fn reader_image_view(move obj:native.Obj,move cmd:native.Obj) {
@@ -114,6 +118,40 @@ pub fn reader_warm(batch:native.Obj) needs { native.Apple } {
         defer native.Apple.pop(pool)
         let _=reader_decode(native.send(batch,c"objectAtIndex:",native.num(i)))
     }
+}
+
+/// The pictures on the Mac's page now, and where each is in the text view.
+pub fn reader_shown_pictures(db:native.Obj) -> Vec<(native.Obj,native.Rect)> needs { native.Apple } {
+    let found:Vec<(native.Obj,native.Rect)> = []
+    let m=node(db,"reader.model")
+    let count=value(m,"reader.pictures").to_u64()
+    let view=node(db,"reader")
+    let lm=native.get(view,c"textLayoutManager")
+    let seen=native.Apple.bounds(view,native.Apple.sel(c"visibleRect"))
+    let inset=native.Apple.dimensions(view,native.Apple.sel(c"textContainerInset"))
+    let shown=native.get(native.get(lm,c"textViewportLayoutController"),c"viewportRange")
+    if count==0 || shown==native.nil() || native.get(native.get(view,c"textStorage"),c"length").bits()!=native.get(node(m,"reader.text"),c"length").bits() { return found }
+    // Past the text already laid out, asking where a picture is lays out all of it.
+    let head=native.get(native.get(lm,c"documentRange"),c"location")
+    let from=native.msg_two(lm,native.Apple.sel(c"offsetFromLocation:toLocation:"),head,native.get(shown,c"location")).bits().to_f64()
+    let end=native.msg_two(lm,native.Apple.sel(c"offsetFromLocation:toLocation:"),head,native.get(shown,c"endLocation")).bits().to_f64()
+    let lo=0u64
+    let hi=count
+    while lo<hi {
+        let mid=(lo+hi)/2
+        if value(m,"reader.picAt$mid")<from { lo=mid+1 } else { hi=mid }
+    }
+    for i in lo..count {
+        if value(m,"reader.picAt$i")>=end { break }
+        let loc=reader_location(lm,value(m,"reader.picAt$i").to_u64())
+        let frag=if loc==native.nil() { loc } else { native.send(lm,c"textLayoutFragmentForLocation:",loc) }
+        if frag==native.nil() { break }
+        let f=native.Apple.bounds(frag,native.Apple.sel(c"layoutFragmentFrame"))
+        let r=native.Apple.attachment_frame(frag,native.Apple.sel(c"frameForTextAttachmentAtLocation:"),loc)
+        let (x,y)=(f.x+r.x+inset.w,f.y+r.y+inset.h)
+        if r.w*r.h>0.0 && y+r.h>seen.y && y<seen.y+seen.h { found.push((node(m,"reader.picture$i"),native.frame(x,y,r.w,r.h))) }
+    }
+    found
 }
 
 /// Look ahead only after another 1,500 characters. The background job gets

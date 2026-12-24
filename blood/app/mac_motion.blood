@@ -40,7 +40,7 @@ pub fn mac_panel_motion(db:native.Obj,show:bool,old:native.Rect,l:Layout) needs 
     }
     if !changed || old.w<=1.0 { return }
     if still {
-        if travel!=0.0 && value(db,"tab")!=2.0 && value(db,"page")>0.0 { mac_ghost(node(db,"detail")) }
+        if travel!=0.0 && value(db,"tab")!=2.0 && value(db,"page")>0.0 { mac_ghost(db,node(db,"detail")) }
         if show { mac_settle(panel,"opacity",-1.0,0.16) }
         else { alpha(heading,1.0); mac_depart(panel,dx) }
         return
@@ -147,17 +147,75 @@ pub fn mac_selection(db:native.Obj,row:native.Obj,item:native.Obj,selected:bool)
     row_feedback(cell,same && !mac_direct(db))
 }
 
-/// A picture of a view, laid over it and deaf to clicks, for fading away.
-priv fn mac_picture(view:native.Obj,r:native.Rect) -> native.Obj needs { native.Apple } {
+/// A view's pixels in a rectangle, as a layer.
+priv fn mac_pixels(view:native.Obj,r:native.Rect) -> native.Obj needs { native.Apple } {
     let rep=native.Apple.rect(view,native.Apple.sel(c"bitmapImageRepForCachingDisplayInRect:"),r)
     if rep==native.nil() { return rep }
     native.Apple.cache(view,native.Apple.sel(c"cacheDisplayInRect:toBitmapImageRep:"),r,rep)
+    let image=native.make(c"CALayer")
+    native.set(image,c"setContents:",native.get(rep,c"CGImage"))
+    image
+}
+
+/// A picture of a view, laid over it and deaf to clicks, for fading away.
+priv fn mac_picture(view:native.Obj,r:native.Rect) -> native.Obj needs { native.Apple } {
+    let image=mac_pixels(view,r)
+    if image==native.nil() { return image }
     let over=pass_box(view,r)
     native.set(over,c"setAccessibilityHidden:",native.num(1))
-    let image=native.make(c"CALayer")
     let _=native.Apple.rect(image,native.Apple.sel(c"setFrame:"),native.frame(0.0,0.0,r.w,r.h))
-    native.set(image,c"setContents:",native.get(rep,c"CGImage"))
     native.set(native.get(over,c"layer"),c"addSublayer:",image)
+    over
+}
+
+/// The same for the reading page, in the parts it is made of. Drawn whole,
+/// every round button and clear fade costs a blend of the entire page, and a
+/// photo is scaled in software.
+priv fn mac_page(db:native.Obj) -> native.Obj needs { native.Apple } {
+    let view=node(db,"detail")
+    let r=bounds(view)
+    // Ask's fade is part of the page while it is open.
+    if value(db,"tab")==2.0 || native.Apple.d(node(db,"ask.fade"),native.Apple.sel(c"alphaValue"))>0.0 { return mac_picture(view,r) }
+    let paper=node(db,"paper")
+    let page=frame_of(paper)
+    let reader=node(db,"reader")
+    let found=reader_shown_pictures(db)
+    let mark=native.Apple.sel(c"readerPicture")
+    for (picture,_) in found.view_of() { save(native.Apple.associated(picture,mark),"reader.aside",1.0) }
+    let text=mac_pixels(paper,bounds(paper))
+    for (picture,_) in found.view_of() { save(native.Apple.associated(picture,mark),"reader.aside",0.0) }
+    let head=native.frame(0.0,page.h,r.w,r.h-page.h)
+    let bar=mac_pixels(view,head)
+    if text==native.nil() || bar==native.nil() { return native.nil() }
+    let over=pass_box(view,r)
+    native.set(over,c"setAccessibilityHidden:",native.num(1))
+    let layer=native.get(over,c"layer")
+    let _=native.Apple.rect(text,native.Apple.sel(c"setFrame:"),page)
+    native.set(text,c"setMasksToBounds:",native.num(1))
+    native.set(layer,c"addSublayer:",text)
+    for (picture,b) in found.view_of() {
+        let foot=native.Apple.convert_point(reader,native.Apple.sel(c"convertPoint:toView:"),native.Size { w:b.x,h:b.y+b.h },view)
+        let photo=native.make(c"CALayer")
+        let _=native.Apple.rect(photo,native.Apple.sel(c"setFrame:"),native.frame(foot.w-page.x,foot.h-page.y,b.w,b.h))
+        native.set(photo,c"setContents:",native.Apple.associated(reader_decode(picture),native.Apple.sel(c"inkPixels")))
+        native.set(text,c"addSublayer:",photo)
+    }
+    let ground=native.get(paper,c"backgroundColor")
+    let colors=native.make(c"NSMutableArray")
+    native.set(colors,c"addObject:",native.get(ground,c"CGColor"))
+    native.set(colors,c"addObject:",native.get(native.Apple.scalar(ground,native.Apple.sel(c"colorWithAlphaComponent:"),0.0),c"CGColor"))
+    for i in 0u64..2 {
+        let edge=frame_of(node(db,"reader.edge$i"))
+        let fade=native.make(c"CAGradientLayer")
+        let _=native.Apple.rect(fade,native.Apple.sel(c"setFrame:"),edge)
+        native.set(fade,c"setColors:",colors)
+        // Solid at the page's edge, and for all but the last 48 points at its foot.
+        native.Apple.size(fade,native.Apple.sel(c"setStartPoint:"),native.Size { w:0.5,h:if i==0 { 1.0 } else { 1.0-48.0/std.f64.max(48.0,edge.h) } })
+        native.Apple.size(fade,native.Apple.sel(c"setEndPoint:"),native.Size { w:0.5,h:if i==0 { 0.0 } else { 1.0 } })
+        native.set(layer,c"addSublayer:",fade)
+    }
+    let _=native.Apple.rect(bar,native.Apple.sel(c"setFrame:"),head)
+    native.set(layer,c"addSublayer:",bar)
     over
 }
 
@@ -169,11 +227,11 @@ priv fn mac_dissolve(over:native.Obj,time:f64) needs { native.Apple } {
 
 /// Leave a fading picture of a view where it was, just in front of it. The
 /// list and the page change under it at once.
-priv fn mac_ghost(view:native.Obj) needs { native.Apple } {
+priv fn mac_ghost(db:native.Obj,view:native.Obj) needs { native.Apple } {
     let parent=native.get(view,c"superview")
     let r=frame_of(view)
     if native.get(view,c"window")==native.nil() || native.get(view,c"isHidden").bits()!=0 || r.w*r.h<1.0 || r.w*r.h>6000000.0 { return }
-    let over=mac_picture(view,bounds(view))
+    let over=if view==node(db,"detail") { mac_page(db) } else { mac_picture(view,bounds(view)) }
     if over==native.nil() { return }
     let _=native.msg_three(parent,native.Apple.sel(c"addSubview:positioned:relativeTo:"),over,native.num(1),view)
     let _=native.Apple.rect(over,native.Apple.sel(c"setFrame:"),r)
@@ -184,10 +242,10 @@ priv fn mac_ghost(view:native.Obj) needs { native.Apple } {
 /// common with the last, so they fade across without moving.
 pub fn mac_turn(db:native.Obj,tag:u64) needs { native.Apple } {
     if mac_direct(db) { return }
-    if tag>=50 && tag<55 { mac_ghost(node(db,"rows")); return }
+    if tag>=50 && tag<55 { mac_ghost(db,node(db,"rows")); return }
     if tag==0 || tag>3 || value(db,"tab")==(tag-1).to_f64() { return }
-    mac_ghost(node(db,"list"))
-    if value(db,"page")>0.0 { mac_ghost(node(db,"detail")) }
+    mac_ghost(db,node(db,"list"))
+    if value(db,"page")>0.0 { mac_ghost(db,node(db,"detail")) }
 }
 
 /// Ask's questions, + sheet and picker share one panel. Picture the one that
@@ -316,7 +374,7 @@ pub fn mac_capture(db:native.Obj,wash:bool) needs { native.Apple } {
     let r=bounds(page)
     if mac_direct(db) || value(db,"page")==0.0 || value(db,"tab")==2.0 ||
         native.get(page,c"window")==native.nil() || r.w*r.h>6000000.0 { return }
-    let ink=mac_picture(page,r)
+    let ink=mac_page(db)
     if ink==native.nil() { return }
     native.put(db,"mac.ink",ink)
     save(db,"mac.wash",if wash { 1.0 } else { 0.0 })
