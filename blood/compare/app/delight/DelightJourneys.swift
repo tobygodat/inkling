@@ -845,6 +845,25 @@ extension PhoneSnapshots {
             XCTAssertTrue(app.navigationBars["Inbox"].waitForExistence(timeout: 5))
         }
 
+        // Only when named: a page inside Profile and back, then a swipe back to the list.
+        if wanted.contains("profile-swipe") {
+            try film("profile-swipe") {
+                app.navigationBars.buttons["open-profile"].tap()
+                XCTAssertTrue(app.navigationBars["Profile"].waitForExistence(timeout: 5))
+                XCTAssertFalse(app.navigationBars.buttons["BackButton"].label.isEmpty, "Back has a name for VoiceOver")
+                app.buttons["profile-activity"].tap()
+                XCTAssertTrue(app.buttons["activity-day-6"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+                usleep(400_000)
+                spot(app.navigationBars.buttons.element(boundBy: 0)).tap()
+                XCTAssertTrue(app.buttons["profile-activity"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+                usleep(400_000)
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.005, dy: 0.5))
+                    .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)), withVelocity: 600, thenHoldForDuration: 0.05)
+                usleep(600_000)
+            }
+            XCTAssertTrue(app.navigationBars["Inbox"].waitForExistence(timeout: 5), "the swipe leaves Profile")
+        }
+
         // 15. Activity chart scrub.
         if wanted.contains("activity-chart-scrub") {
             app.navigationBars.buttons["open-profile"].tap()
