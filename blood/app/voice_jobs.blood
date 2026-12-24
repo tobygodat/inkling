@@ -1,0 +1,117 @@
+namespace app
+
+// Operation queues retain the immutable inputs, and only the delivery on
+// the main queue may look up a view or the current playback ticket.
+pub fn voice_enqueue(root:native.Obj,queue:str,job:native.Obj) needs { native.Apple } {
+    let db=store(root)
+    if node(db,queue)==native.nil() {
+        let q=native.make(c"NSOperationQueue")
+        native.set(q,c"setMaxConcurrentOperationCount:",native.num(1))
+        native.put(db,queue,q)
+    }
+    let op=native.Apple.auto(native.msg_three(native.get(native.Apple.cls(c"NSInvocationOperation"),c"alloc"),native.Apple.sel(c"initWithTarget:selector:object:"),root,native.Apple.sel(c"voiceWork:"),job))
+    native.set(node(db,queue),c"addOperation:",op)
+}
+
+pub fn voice_job(kind:str) -> native.Obj needs { native.Apple } {
+    let j=voice_dict()
+    native.put(j,"kind",native.string(kind))
+    j
+}
+pub fn voice_init(root:native.Obj) needs { native.Apple } {
+    let db=store(root)
+    native.put(db,"voice.prefs",voice_empty())
+    native.put(db,"voice.id",native.string("system"))
+    voice_enqueue(root,"voice.files",voice_job("load"))
+}
+
+priv fn voice_preferences(job:native.Obj,kind:str) needs { native.Apple,std.sys.Env,speech.Speaker } {
+    let folder=core.store.support("InklingVoices")
+    if std.sys.Env.var("INKLING_DATA_DIR") is .Some(dir) { folder="$dir/InklingVoices" }
+    let path=native.string("$folder/preferences/narration.json")
+    let fm=native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager")
+    if kind=="load" && native.send(fm,c"fileExistsAtPath:",path).bits()!=0 {
+        let prefs=voice_parse(native.send(native.Apple.cls(c"NSData"),c"dataWithContentsOfFile:",path))
+        if voice_readable(prefs) { native.put(job,"prefs",prefs) }
+        else { save(job,"corrupt",1.0) }
+    }
+    if kind=="save" {
+        let url=native.file("$folder/preferences")
+        let ok=native.msg_four(fm,native.Apple.sel(c"createDirectoryAtURL:withIntermediateDirectories:attributes:error:"),url,native.num(1),native.nil(),native.nil()).bits()!=0 &&
+            native.msg_three(url,native.Apple.sel(c"setResourceValue:forKey:error:"),voice_bool(true),native.string("NSURLIsExcludedFromBackupKey"),native.nil()).bits()!=0 &&
+            native.msg_two(voice_json(node(job,"prefs")),native.Apple.sel(c"writeToFile:atomically:"),path,native.num(1)).bits()!=0
+        if !ok { save(job,"failed",1.0) }
+        return
+    }
+    if kind=="install" { speech.Speaker.install() ?? save(job,"failed",1.0) }
+    if kind=="remove" { speech.Speaker.remove() ?? save(job,"failed",1.0) }
+    if speech.Speaker.installed() { save(job,"installed",1.0) }
+}
+
+@c_fn("ink_voice_work")
+pub fn voice_work(move root:native.Obj,move cmd:native.Obj,move job:native.Obj) {
+    provide { Services,native.Apple,speech.FakeSpeaker } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        let kind=native.text(node(job,"kind"))
+        voice_preferences(job,kind)
+        let _=native.msg_three(root,native.Apple.sel(c"performSelectorOnMainThread:withObject:waitUntilDone:"),native.Apple.sel(c"voiceReady:"),job,native.nil())
+    }
+}
+
+pub fn voice_edit(root:native.Obj,prefs:native.Obj,select:str) needs { native.Apple } {
+    let db=store(root)
+    if value(db,"voice.corrupt")==1.0 || value(db,"voice.loaded")==0.0 {
+        native.put(db,"voice.notice",native.string("Couldn’t save this change. Your previous settings are still in place."))
+        return
+    }
+    if node(db,"voice.edit")!=native.nil() { return }
+    let job=voice_job("save")
+    native.put(job,"prefs",prefs)
+    native.put(job,"select",native.string(select))
+    native.put(db,"voice.edit",job)
+    voice_enqueue(root,"voice.files",job)
+}
+
+pub fn voice_select(db:native.Obj,id:str) needs { native.Apple } {
+    if id!="system" && value(db,"voice.installed")==0.0 { return }
+    native.put(db,"voice.id",native.string(id))
+    native.put(native.preferences(),"inkling.narration.voice",native.string(id))
+}
+
+pub fn voice_ready(root:native.Obj,job:native.Obj) needs { native.Apple,Library } {
+    let db=store(root)
+    let kind=native.text(node(job,"kind"))
+    let before=voice_profile(db)
+    let failed=value(job,"failed")==1.0
+    reader_drop(db,"voice.notice")
+    if kind=="save" {
+        reader_drop(db,"voice.edit")
+        if failed { native.put(db,"voice.notice",native.string("Couldn’t save this change. Your previous settings are still in place.")) }
+        else {
+            native.put(db,"voice.prefs",node(job,"prefs"))
+            let id=native.text(node(job,"select"))
+            if !id.is_empty() { voice_select(db,id); save(db,"voice.page",0.0) }
+        }
+    } else {
+        save(db,"voice.installed",value(job,"installed"))
+        if kind=="load" {
+            save(db,"voice.loaded",1.0)
+            if node(job,"prefs")!=native.nil() { native.put(db,"voice.prefs",node(job,"prefs")) }
+            if value(job,"corrupt")==1.0 {
+                save(db,"voice.corrupt",1.0)
+                native.put(db,"voice.notice",native.string("Couldn’t read your voice settings. The saved file is untouched."))
+            }
+            if value(job,"installed")==1.0 {
+                let id=node(native.preferences(),"inkling.narration.voice")
+                native.put(db,"voice.id",if id==native.nil() { native.string("af_heart") } else { id })
+            }
+        } else {
+            reader_drop(db,"voice.operation")
+            if failed { native.put(db,"voice.notice",native.string(if kind=="install" { "Couldn’t install the voices." } else { "Couldn’t remove the voices." })) }
+            else if kind=="install" && value(db,"voice.cancel")==0.0 { voice_select(db,"af_heart") }
+        }
+    }
+    if native.send(before,c"isEqual:",voice_profile(db)).bits()==0 { voice_changed(root) }
+    if value(db,"reader.panel")==300.0 { refresh(root,false) }
+}
