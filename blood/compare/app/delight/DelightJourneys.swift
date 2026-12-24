@@ -329,7 +329,7 @@ extension PhoneSnapshots {
         if wanted.contains("draft-swipe") {
             tabWriting.tap()
             usleep(700_000)
-            let at = across(row(app, "Field Notes from the Coast"))
+            let at = across(app.buttons["doc-Field Notes from the Coast"].firstMatch)
             try film("draft-swipe") {
                 at(0.92).press(forDuration: 0.05, thenDragTo: at(0.82), withVelocity: 260, thenHoldForDuration: 0.05)
                 usleep(500_000)
