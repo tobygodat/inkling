@@ -55,6 +55,11 @@ impl Kokoro {
             .map_err(unavailable)?
             .with_execution_providers([ep::CPU::default().with_arena_allocator(true).build()])
             .map_err(unavailable)?
+            // Equal input lengths can produce very different audio durations.
+            // A cached allocation pattern can need both its old block and a
+            // larger one when the next line has more acoustic frames.
+            .with_memory_pattern(false)
+            .map_err(unavailable)?
             .with_intra_threads(3)
             .map_err(unavailable)?
             .with_intra_op_spinning(false)
