@@ -27,7 +27,11 @@ pub fn ask_close(db: native.Obj) needs { native.Apple } {
     save(db,"ask.direct",0.0)
     save(db,"ask.add",0.0)
     let _ = native.get(node(db,"ask.field"),c"resignFirstResponder")
-    if !native.phone() { native.set(native.get(node(db,"ask.field"),c"window"),c"makeFirstResponder:",native.nil()) }
+    if !native.phone() {
+        // The caret goes back to where the writer left it.
+        let editor = if value(db,"tab")==2.0 && value(db,"page")>0.0 && value(db,"review.active")==0.0 { node(db,"writer.editor") } else { native.nil() }
+        native.set(native.get(node(db,"ask.field"),c"window"),c"makeFirstResponder:",editor)
+    }
 }
 
 pub fn ask_action(root: native.Obj, tag: u64) needs { Library,Settings,Events,native.Apple,host.Secrets,std.sys.Fs,std.sys.Clock } {
@@ -290,6 +294,7 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     if mount { ask_mount(root,panel); let _ = Library.writer(db,.History) }
     let open = value(db,"asking") != 0.0
     if !native.phone() {
+        mac_ask_turn(db)
         // An AppKit view with zero alpha still intercepts clicks. Keep its
         // closing spring visible inside a non-interactive host until reopened.
         if mount { native.put(db,"ask.parking",pass_box(root,bounds(root))) }
@@ -304,7 +309,7 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
             else { native.put(db,"ask.current",node(db,"loaded")) }
         }
         for key in ["glass","ask"] {
-            hidden(node(db,key),open)
+            hidden(node(db,key),false)
             if solo_review(db) {
                 let width = std.f64.min(460.0,l.width-48.0)
                 place(node(db,key),(l.width-width)/2.0,l.height-68.0,width,46.0)
@@ -313,7 +318,9 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
             }
         }
         let attach = node(db,"ask.attach")
-        hidden(attach,open)
+        hidden(attach,false)
+        native.set(attach,c"setEnabled:",native.num(if open { 0 } else { 1 }))
+        native.set(attach,c"setAccessibilityHidden:",native.num(if open { 1 } else { 0 }))
         if !open {
             let frame = native.Apple.bounds(node(db,"ask"),native.Apple.sel(c"frame"))
             // It ends before the prompt, which its fill would cover.
@@ -322,7 +329,10 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
         }
     }
     let old = frame_of(panel)
-    defer ask_motion(db,l,old,open)
+    defer {
+        if native.phone() { ask_motion(db,l,old,open) }
+        else { mac_ask(db,old,open) }
+    }
     if !open { ask_fade(db,l,p,if native.phone() { l.foot } else { l.height-60.0 }); return }
     let phone = native.phone()
     let page = value(db,"page") > 0.0 && value(db,"pin") == 0.0 && node(db,"loaded") != native.nil()
@@ -403,15 +413,13 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
         if !show { continue }
         native.set(b,c"setEnabled:",native.num(if busy { 0 } else { 1 }))
         if phone { continue }
-        let cell = w/(if writing { 3.0 } else { 2.0 })
-        tint(b,p,true)
-        if i == 3 { caption(b,if selection { "Explain selection" } else { "Explain passage" },p.ink) }
-        if i == 4 { caption(b,if selection { "Summarize" } else if value(db,"tab") == 0.0 { "Summarize article" } else { "Summarize chapter" },p.ink) }
-        let symbol = ["checkmark.seal","character.textbox","text.append","lightbulb","text.alignleft","clock.arrow.circlepath"][i].clone()
-        let asset = native.msg_two(native.Apple.cls(c"NSImage"),native.Apple.sel(c"imageWithSystemSymbolName:accessibilityDescription:"),native.string(symbol),native.nil())
-        native.set(b,c"setImage:",asset)
-        native.set(b,c"setImagePosition:",native.num(5))
+        let cell = (w+4.0)/(if writing { 3.0 } else { 2.0 })
+        let title = ["Fix grammar","Find a word","Next line",if selection { "Explain selection" } else { "Explain passage" },if selection { "Summarize" } else if value(db,"tab") == 0.0 { "Summarize article" } else { "Summarize chapter" },"Recap"][i].clone()
+        caption(b,"",p.ink)
+        native.set(b,c"setAccessibilityLabel:",native.string(title))
+        native.fill(b,p.segment,14.0)
         place(b,16.0+cell*(if writing { i } else { 4-i }).to_f64(),y,cell-4.0,76.0)
+        mac_tile(db,b,"ask.s$i",["checkmark.seal","character.textbox","text.append","lightbulb","text.alignleft","clock.arrow.circlepath"][i],title,p)
     }
     if phone && suggestions { lay_shortcuts(db,plan,p,y) }
     if suggestions { y += shortcuts }
@@ -468,7 +476,8 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     }
     hidden(heading,!adding || picker)
     style(heading,"Inter-Medium",16.0,p.ink)
-    place(heading,16.0,header,w-80.0,44.0)
+    // AppKit draws a label at the top of its frame.
+    if phone { place(heading,16.0,header,w-80.0,44.0) } else { place(heading,16.0,header+12.0,w-80.0,20.0) }
     if adding {
         let close = node(db,"ask.b4")
         ask_icon(close,"xmark","Close",p.muted,p.segment,if phone { 22.0 } else { 16.0 })

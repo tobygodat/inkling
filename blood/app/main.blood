@@ -70,7 +70,15 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
             if cmd == native.Apple.sel(name) {
                 let view = if native.phone() { sender } else { native.get(sender,c"object") }
                 let db = store(root)
-                if view == node(db,"writer.editor") { writer_event(root,cmd) }
+                if view == node(db,"writer.editor") {
+                    writer_event(root,cmd)
+                    // Back in the draft, so the panel floating over it is done.
+                    if !native.phone() && value(db,"panel.overlay")==1.0 && value(db,"layout")==0.0 && value(db,"writer.styling")==0.0 &&
+                        native.get(native.get(view,c"window"),c"firstResponder")==view {
+                        save(db,"panel.overlay",0.0)
+                        refresh(root,false)
+                    }
+                }
                 if cmd==native.Apple.sel(c"textViewDidEndEditing:") && view==node(db,"ask.field") &&
                     value(db,"asking")==1.0 && value(db,"ask.add")==0.0 && node(db,"ask.token")==native.nil() &&
                     node(db,"ask.problem")==native.nil() && native.get(node(db,"ask.transcript"),c"isHidden").bits()!=0 && ask_input(db).is_empty() {
@@ -108,7 +116,11 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
             if index != native.nil() { native.put(store(root),"review.index",index) }
             if tag == 404 { native.put(store(root),"writer.delete",native.Apple.associated(sender,native.Apple.sel(c"writerItem"))) }
             if tag == 520 || tag == 521 { native.put(store(root),"ask.chosen",native.Apple.associated(sender,native.Apple.sel(c"askPayload"))) }
+            let db=store(root)
+            let direct=!native.phone() && native.send(sender,c"isKindOfClass:",native.Apple.cls(c"NSMenuItem")).bits()!=0
+            if direct { save(db,"mac.instant",1.0) }
             dispatch(root,tag)
+            if direct { save(db,"mac.instant",0.0) }
         }
     }
 }
@@ -126,10 +138,17 @@ pub fn result(move pair: native.Obj) {
 pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock, std.sys.Fs, Library, Settings, native.Apple, Events } {
     if native.Apple.main_thread() == 0 { return }
     let db = store(root)
+    if !native.phone() && (tag>=1000 || tag<=3 || tag==20 || tag==400 || (tag>=10 && tag<=12)) {
+        save(db,"panel.overlay",0.0)
+    }
     if tag>=260 && tag<=280 { reader_activity(root,tag); return }
     // A tap on the list puts an open row away before it opens anything.
     if tag>=1000 && native.phone() && node(db,"profile.reveal")!=native.nil() { close_reveal(db,true); return }
-    if !native.phone() && reader_mac_dispatch(root,tag) { return }
+    if !native.phone() {
+        mac_turn(db,tag)
+        if tag==794 || tag==795 { mac_capture(db,false) }
+        if reader_mac_dispatch(root,tag) { return }
+    }
     if value(db,"tab")!=2.0 && ((tag>=200 && tag<400) || tag==21 || tag==25) { reader_action(root,tag); return }
     if tag>=1000 || (tag>=10 && tag<=12) || tag<=3 { remember(db) }
     if tag >= 500 && tag < 600 { ask_action(root,tag); refresh(root,false); return }
@@ -163,12 +182,17 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock,
     if tag == 70 {
         if value(db,"page")==1.0 && (value(db,"compact")==1.0 || value(db,"tab")==2.0) {
             save(db,"sidebarHidden",0.0)
-            go(root,0.0)
+            save(db,"panel.overlay",1.0-value(db,"panel.overlay"))
+            refresh(root,false)
             return
         }
         save(db,"sidebarHidden",1.0-value(db,"sidebarHidden"))
     }
-    if tag == 20 || tag >= 1000 || (tag >= 10 && tag <= 12) { open_row(root,tag); return }
+    if tag == 20 || tag >= 1000 || (tag >= 10 && tag <= 12) {
+        if !native.phone() && tag>=1000 && value(db,"selection")!=(tag-1000).to_f64() { mac_capture(db,false) }
+        open_row(root,tag)
+        return
+    }
     if tag == 40 && value(db,"tab") == 1.0 { profile_event(root,734); return }
     if tag == 5 { push_form(root,"profile","Profile"); return }
     if tag >= 600 && tag < 900 { profile_event(root,tag); return }
