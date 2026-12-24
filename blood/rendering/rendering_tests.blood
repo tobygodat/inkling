@@ -639,6 +639,8 @@ test "damaged audio, leftovers, locked reads, and pre-crash audio reuse" {
             std.sys.Fs.make_dir_all(scratch_dir)?
             let draft = std.path.join(scratch_dir, "draft")
             std.sys.Fs.write(draft, std.bytes.of_str("half"))?
+            let stray = std.path.join(std.path.join(root, "books"), "stray")
+            std.sys.Fs.write(stray, std.bytes.of_str("not a folder"))?
 
             // Locked phone (Denied on manifest read) must NOT delete the folder; later restore succeeds.
             std.sync.Shared.with_mutex(crash_ctrl) { mut c =>
@@ -683,6 +685,7 @@ test "damaged audio, leftovers, locked reads, and pre-crash audio reuse" {
             assert !std.sys.Fs.exists(orphan)?
             assert !std.sys.Fs.exists(bad_json_dir)?
             assert !std.sys.Fs.exists(draft)?
+            assert !std.sys.Fs.exists(stray)?
 
             // Pre-written audio (crash after audio write, before cursor advanced) is not synthesized again.
             let root2 = temp.join("audio2")?
@@ -691,7 +694,7 @@ test "damaged audio, leftovers, locked reads, and pre-crash audio reuse" {
             let rec = early.start("book", "heart", 2)?
             let _ = early.advance("book", rec.run, 0, 0, 0.0, .Some(AudioPiece { key: k00, data: std.bytes.of_str(k00) }), .None)?
 
-            let later = Coordinator.new(Config { directory: root2, limit: 1_048_576, reserve: 0, recheck_ms: 20 })
+            let later = Coordinator.new(Config { directory: root2.clone(), limit: 1_048_576, reserve: 0, recheck_ms: 20 })
             later.set_conditions(Conditions { external_power: true })
             let later_w = later.share()
             scope {
@@ -704,6 +707,26 @@ test "damaged audio, leftovers, locked reads, and pre-crash audio reuse" {
             }
             later_w.close()
             later.close()
+
+            // The disk fills after a new voice's start deleted the old audio, before its manifest
+            // is saved. The old book must not come back as finished once the issue is cleared.
+            let bella = register_book(reg, FakeBookSpec { book_id: "book", fingerprint: "bella", chapters: [2u64, 3u64] })
+            let full = Coordinator.new(Config { directory: root2.clone(), limit: 1_048_576, reserve: 0, recheck_ms: 20 })
+            defer full.close()
+            full.restore()
+            assert full.total_bytes() > 0
+            std.sync.Shared.with_mutex(crash_ctrl) { mut c =>
+                c.watch_prefix = std.path.join(root2, "books")
+                c.kind = .FailRename
+                c.target_op = 1
+                c.rename_count = 0
+            }
+            full.start(bella)
+            std.sync.Shared.with_mutex(crash_ctrl) { mut c => c.kind = .None }
+            assert state_of(full, "book", .None) == .Some(.Failed(.Storage))
+            assert full.total_bytes() == 0
+            full.resume("book")
+            assert full.status("book", .None).is_none()
         }
     }
 }
@@ -1239,8 +1262,15 @@ test "mid-render stale change, external deletion revisit, manifest validation, a
             scope {
                 let wt = fork { provide { host.PureHash } { c_w.run_worker() } }
                 desk.hold(2)
+                c.set_listening(true)
                 c.start(book)
+                let before = c.state_version()
+                c.set_listening(false)
                 desk.wait_arrived()
+                // The app redraws only on a new version: the hold ending, the work starting, and
+                // the first segment.
+                assert state_of(c, "book", .None) == .Some(.Rendering)
+                assert c.state_version() == before + 3
                 // Change the book's live fingerprint while segment 2 is in hand.
                 std.sync.Shared.with_mutex(reg) { mut r =>
                     if r.books.lookup("book") is .Some(spec) {
