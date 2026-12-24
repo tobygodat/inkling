@@ -60,8 +60,15 @@ pub fn mac_panel_motion(db:native.Obj,show:bool,old:native.Rect,l:Layout) needs 
     for key in row {
         mac_wipe(panel,node(db,key))
         let layer=native.get(node(db,key),c"layer")
+        let mask=native.get(layer,c"mask")
+        for part in [layer,mask] { native.set(part,c"removeAnimationForKey:",native.string("glide.position.x.linger")) }
         native.land(layer,"position.x",-dx,t)
-        native.land(native.get(layer,c"mask"),"position.x",dx,t)
+        native.land(mask,"position.x",dx,t)
+        // Leaving, their places have already gone with the panel.
+        if !show {
+            native.linger(layer,"position.x",dx,native.landing(dx,t),0.02)
+            native.linger(mask,"position.x",-dx,native.landing(dx,t),0.02)
+        }
     }
     if travel==0.0 || value(db,"tab")==2.0 { return }
     // AppKit anchors at the lower left. Hold the right edge, including
@@ -169,8 +176,10 @@ pub fn mac_selection(db:native.Obj,row:native.Obj,item:native.Obj,selected:bool)
         native.Apple.associate(cell,native.Apple.sel(c"inkItem"),node(item,"id"),1)
         native.Apple.associate(cell,native.Apple.sel(c"inkHover"),native.nil(),1)
     }
+    // The page changes in this frame, and the row with it.
+    let changed=(native.Apple.associated(cell,native.Apple.sel(c"inkSelected"))!=native.nil())!=selected
     native.Apple.associate(cell,native.Apple.sel(c"inkSelected"),if selected { native.number(1.0) } else { native.nil() },1)
-    row_feedback(cell,same && !mac_direct(db))
+    row_feedback(cell,same && !changed && !mac_direct(db))
 }
 
 /// A view's pixels in a rectangle, as a layer.
@@ -297,10 +306,18 @@ priv fn mac_page(db:native.Obj) -> native.Obj needs { native.Apple } {
     over
 }
 
-/// Save Link comes and goes at once, with its scrim.
+/// Save Link and its scrim come and go in one short fade, without moving.
+/// The card is solid within three frames, so the page's words hardly show
+/// through its own. The dimming behind it takes a little longer.
 pub fn mac_add(db:native.Obj,open:bool) needs { native.Apple } {
-    alpha(node(db,"addPanel"),if open { 1.0 } else { 0.0 })
-    alpha(node(db,"add.scrim"),if open { 0.12 } else { 0.0 })
+    let was=value(db,"motion.link")==1.0
+    save(db,"motion.link",if open { 1.0 } else { 0.0 })
+    for key in ["addPanel","add.scrim"] {
+        let v=node(db,key)
+        let full:f64=if key=="addPanel" { 1.0 } else { 0.12 }
+        alpha(v,if open { full } else { 0.0 })
+        if open!=was && !mac_direct(db) { mac_settle(v,"opacity",if open { -full } else { full },if key=="addPanel" { 0.06 } else { 0.12 }) }
+    }
 }
 
 /// Move Ask's box from one frame to another. Its contents are laid out at full
@@ -346,7 +363,8 @@ pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool,p:native.Palette) needs {
     let boxed=open!=was || (open && turned && rise!=0.0)
     // A line being typed is there at once.
     let grows=open && was && !turned && rise>0.0 && mode==0.0 && rows!=had
-    let landing=native.landing(std.f64.max(std.f64.abs(old.h-bar.h),std.f64.abs(old.w-bar.w)),time)
+    // Two points from the bar the words change, while the box still moves.
+    let landing=native.landing(std.f64.max(std.f64.abs(old.h-bar.h),std.f64.abs(old.w-bar.w))/4.0,time)
 
     for key in ["glass","ask","ask.attach"] {
         let v=node(db,key)
@@ -373,7 +391,11 @@ pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool,p:native.Palette) needs {
     save(db,"motion.fadeTop",top)
     alpha(fade,if open || writing { 1.0 } else { 0.0 })
     if !direct {
-        if open!=was && !writing { mac_settle(fade,"opacity",-sign,time) }
+        // It rides on the box, so half of it never lies over the page.
+        if open!=was && !writing {
+            if open || still { mac_settle(fade,"opacity",-sign,if still { time } else { 0.05 }) }
+            else { native.linger(native.get(fade,c"layer"),"opacity",1.0,landing*0.5,landing*0.5) }
+        }
         if !still && from!=0.0 && from!=top && (boxed || grows) { mac_settle(fade,"position.y",from-top,time) }
     }
 
