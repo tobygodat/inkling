@@ -158,6 +158,14 @@ fi
 # Swap the chosen app bundle into the test runner products.
 rm -rf "$products/Debug-iphonesimulator/Inkling.app"
 ditto "$app_bundle" "$products/Debug-iphonesimulator/Inkling.app"
+# Unread articles with titles of two and four lines, in the copy this run installs.
+if [[ " ${clips[*]-} " == *" open-long "* ]]; then
+  copy="$products/Debug-iphonesimulator/Inkling.app"
+  find "$copy" -name idlers.html -exec sed -i '' 's/An Apology for Idlers</An Apology for Idlers and Other Papers for the Young</g' {} +
+  find "$copy" -name selfreliance.html -exec sed -i '' 's/>Self-Reliance</>Self-Reliance, and Why We Should Trust the Thought That Comes to Us First Rather Than Wait to Hear It From Someone Else</g' {} +
+  find "$copy" -name demo.json -exec sed -i '' 's/, "fraction": 0.[14]2//' {} +
+  codesign -f -s - --preserve-metadata=entitlements "$copy" 2>/dev/null
+fi
 xctestrun=$(ls "$products"/DelightProof_*.xctestrun | head -n 1)
 
 # 3. Boot one disposable headless iPhone 17 Pro simulator and run the recorder + journey.
@@ -218,7 +226,11 @@ int main(int argc, char **argv) {
 OBJC
   xcrun -sdk iphonesimulator clang -target "$(uname -m)-apple-ios17.0-simulator" "$temp/still.m" -o "$temp/still"
   codesign -s - "$temp/still" 2>/dev/null || true
-  xcrun simctl spawn "$udid" "$temp/still" || { echo "Reduce Motion did not turn on" >&2; exit 1; }
+  # It can land after the check. Leaving it on would film the next run on this simulator still.
+  xcrun simctl spawn "$udid" "$temp/still" || { sleep 1; xcrun simctl spawn "$udid" "$temp/still"; } || {
+    xcrun simctl spawn "$udid" "$temp/still" off || true
+    echo "Reduce Motion did not turn on" >&2; exit 1
+  }
   # First boot writes 0 again at a time of its own, and a running process does not
   # see that. A new one looks every second until the simulator goes.
   (while xcrun simctl spawn "$udid" "$temp/still"; do sleep 1; done) >/dev/null 2>&1 &

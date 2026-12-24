@@ -14,6 +14,56 @@ test "a drag follows the actual space between words, including the short last in
     assert fraction_at(points,380.0) == 4.0
 }
 
+/// The words take the line's color as it reaches them, wherever it is.
+priv fn filter_ink(db: native.Obj,phase: f64) needs { native.Apple } {
+    let p = if value(db,"night") != 0.0 { native.DARK } else { native.LIGHT }
+    let now = value(db,if value(db,"tab") == 1.0 { "bookFilter" } else { "filter" })
+    for i in 0u64..5 {
+        let word = node(db,"word$i")
+        let lit = std.f64.max(0.0,1.0-std.f64.abs(phase-i.to_f64()))
+        let _ = native.msg_two(word,native.Apple.sel(c"setTitleColor:forState:"),native.color(blend(p.muted,native.navigation(p),lit)),native.nil())
+        // A word the line only passes keeps its weight.
+        let bold = lit >= 0.5 && (now == i.to_f64() || value(db,"filter.was") == i.to_f64())
+        native.set(native.get(word,c"titleLabel"),c"setFont:",measured_font(if bold { "Inter-SemiBold" } else { "Inter-Medium" },native.scaled_size(15.0)))
+    }
+}
+priv fn blend(a: u64,b: u64,t: f64) -> u64 {
+    let out = 0u64
+    for shift in [16u64,8,0] {
+        let (x,y) = (((a>>shift)&255).to_f64(),((b>>shift)&255).to_f64())
+        out = out*256+(x+(y-x)*t+0.5).to_u64()
+    }
+    out
+}
+priv fn filter_place(db: native.Obj) -> f64 needs { native.Apple } {
+    let layer = native.get(node(db,"underline"),c"layer")
+    let shown = native.get(layer,c"presentationLayer")
+    let centers: Vec<f64> = []
+    for i in 0u64..5 {
+        let r = frame_of(node(db,"word$i"))
+        if r.w > 0.0 { centers.push(r.x+r.w/2.0) }
+    }
+    fraction_at(centers[..],native.Apple.dimensions(if shown == native.nil() { layer } else { shown },native.Apple.sel(c"position")).w)
+}
+priv fn filter_follow(root: native.Obj,phase: f64) needs { native.Apple } {
+    let db = store(root)
+    filter_ink(db,phase)
+    if node(db,"filter.link") != native.nil() { return }
+    let link = native.msg_two(native.Apple.cls(c"CADisplayLink"),native.Apple.sel(c"displayLinkWithTarget:selector:"),root,native.Apple.sel(c"filterTick:"))
+    native.Apple.frame_rate(link,native.Apple.sel(c"setPreferredFrameRateRange:"),native.Rate { minimum:60.0,maximum:120.0,preferred:120.0 })
+    native.put(db,"filter.link",link)
+    let _ = native.msg_two(link,native.Apple.sel(c"addToRunLoop:forMode:"),native.get(native.Apple.cls(c"NSRunLoop"),c"mainRunLoop"),native.common_modes())
+}
+pub fn filter_tick(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    filter_ink(db,filter_place(db))
+    if native.get(native.get(native.get(node(db,"underline"),c"layer"),c"animationKeys"),c"count").bits() == 0 { filter_rest(db) }
+}
+priv fn filter_rest(db: native.Obj) needs { native.Apple } {
+    let _ = native.get(node(db,"filter.link"),c"invalidate")
+    reader_drop(db,"filter.link")
+}
+
 // Keep only one adjacent page, with its own visible-index map and row pool.
 // The active page keeps its scroll position until a different word wins.
 pub fn scrub(root: native.Obj,pan: native.Obj) needs { native.Apple,Library } {
@@ -24,6 +74,7 @@ pub fn scrub(root: native.Obj,pan: native.Obj) needs { native.Apple,Library } {
     let delta = native.Apple.point(pan,native.Apple.sel(c"translationInView:"),strip)
     let key = if value(db,"tab") == 1.0 { "bookFilter" } else { "filter" }
     if state == 1 {
+        filter_rest(db)
         haptics_ready()
         for name in ["underline","rows"] { let _ = native.get(native.get(node(db,name),c"layer"),c"removeAllAnimations") }
         save(db,"settings.grip",value(db,key))
@@ -50,6 +101,7 @@ pub fn scrub(root: native.Obj,pan: native.Obj) needs { native.Apple,Library } {
     let old = frame_of(node(db,"underline"))
     let previous = frame_of(scroll).x
     if index.to_f64() != value(db,key) {
+        save(db,"filter.was",value(db,key))
         let _ = filter_action(db,50+index)
         refresh(root,false)
         if reduced { native.fade(scroll,0.15); native.fade(strip,0.15) }
@@ -77,6 +129,7 @@ pub fn scrub(root: native.Obj,pan: native.Obj) needs { native.Apple,Library } {
         if settle {
             native.glide(native.get(scroll,c"layer"),"position.x",previous,0.30,-speed*r.w/step,0.0)
             native.edges(node(db,"underline"),native.nil(),old,false,speed)
+            filter_follow(root,phase)
         }
         return
     }
@@ -108,6 +161,7 @@ pub fn scrub(root: native.Obj,pan: native.Obj) needs { native.Apple,Library } {
     let center = centers[index]+(centers[adjacent]-centers[index])*rest
     let w = widths[index]+(widths[adjacent]-widths[index])*rest
     place(node(db,"underline"),center-w/2.0,42.0,w,3.0)
+    filter_ink(db,phase)
     place(scroll,-shift*r.w,y,r.w,r.h)
     place(node(other,"rows"),(adjacent.to_f64()-phase)*r.w,y,r.w,r.h)
 }
@@ -139,6 +193,8 @@ pub fn filter_tap(root:native.Obj,tag:u64) needs { native.Apple,Library } {
     let out = if still { native.nil() } else { leaving_page(scroll) }
     let earlier = node(db,"motion.leavingPage")
     let went = value(db,"motion.leavingBy")
+    let from = filter_place(db)
+    save(db,"filter.was",before)
     let _ = filter_action(db,tag)
     refresh(root,false)
     if still {
@@ -164,6 +220,7 @@ pub fn filter_tap(root:native.Obj,tag:u64) needs { native.Apple,Library } {
         native.put(db,"motion.leavingPage",out)
         save(db,"motion.leavingBy",dx)
         native.edges(mark,native.nil(),old,false,0.0)
+        filter_follow(root,from)
     }
     tick_feel()
 }

@@ -247,6 +247,102 @@ extension PhoneSnapshots {
             if !walking.isHittable { app.navigationBars.buttons.element(boundBy: 0).tap() }
             XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
         }
+        // Titles that wrap in the row and on the page. film.sh lengthens them for this clip.
+        if wanted.contains("open-long") {
+            func starting(_ title: String) -> XCUICoordinate {
+                spot(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "item-\(title)")).firstMatch)
+            }
+            let two = starting("An Apology for Idlers and"), four = starting("Self-Reliance, and")
+            try film("open-long") {
+                for at in [two, four] {
+                    at.tap()
+                    XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+                    usleep(600_000)
+                    spot(app.navigationBars.buttons.element(boundBy: 0)).tap()
+                    usleep(700_000)
+                }
+            }
+        }
+        // A page caught while it is still coming, and Back pressed twice.
+        if wanted.contains("open-caught") {
+            let at = CGPoint(x: walking.frame.midX, y: walking.frame.midY), size = app.frame.size
+            func on(_ x: CGFloat) -> CGPoint { CGPoint(x: size.width * x, y: size.height * 0.55) }
+            try film("open-caught") {
+                for wait in [0.02, 0.12] {
+                    Finger.taps([at], apart: wait, in: self)
+                    Finger.send([.drag([(on(0.1), 0), (on(0.1), 0.05), (on(0.6), 0.35), (on(0.62), 0.6)])], in: self)
+                    usleep(900_000)
+                    if app.buttons["appearance"].isHittable { app.navigationBars.buttons.element(boundBy: 0).tap(); usleep(700_000) }
+                }
+            }
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+        if wanted.contains("back-twice") {
+            walking.tap()
+            XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+            usleep(500_000)
+            let f = app.navigationBars.buttons.element(boundBy: 0).frame
+            let back = CGPoint(x: f.midX, y: f.midY)
+            try film("back-twice") {
+                Finger.taps([back, back], apart: 0.05, in: self)
+                usleep(900_000)
+            }
+            if app.navigationBars["Profile"].exists { app.navigationBars.buttons.element(boundBy: 0).tap() }
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+        // The other rows that swipe: Library both ways, Archive, and a draft.
+        func across(_ el: XCUIElement) -> (CGFloat) -> XCUICoordinate {
+            let f = el.frame
+            return { pt(CGPoint(x: f.minX + f.width * $0, y: f.midY)) }
+        }
+        if wanted.contains("library-swipe") {
+            tabLibrary.tap()
+            usleep(600_000)
+            let at = across(row(app, "Walden"))
+            try film("library-swipe") {
+                at(0.12).press(forDuration: 0.05, thenDragTo: at(0.24), withVelocity: 260, thenHoldForDuration: 0.05)
+                usleep(450_000)
+                at(0.12).press(forDuration: 0.05, thenDragTo: at(0.95), withVelocity: 500, thenHoldForDuration: 0.15)
+                usleep(600_000)
+                spot(app.buttons["Mark as Finished"]).tap()
+                usleep(900_000)
+            }
+            tabInbox.tap()
+            usleep(500_000)
+        }
+        if wanted.contains("archive-swipe") {
+            app.navigationBars.buttons["open-profile"].tap()
+            XCTAssertTrue(app.buttons["profile-archive"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+            app.buttons["profile-archive"].tap()
+            let resistance = row(app, "Resistance to Civil Government")
+            XCTAssertTrue(resistance.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            usleep(600_000)
+            let at = across(resistance)
+            try film("archive-swipe") {
+                at(0.92).press(forDuration: 0.05, thenDragTo: at(0.55), withVelocity: 400, thenHoldForDuration: 0.05)
+                usleep(600_000)
+                at(0.4).press(forDuration: 0.05, thenDragTo: at(0.8), withVelocity: 400, thenHoldForDuration: 0.05)
+                usleep(600_000)
+                at(0.92).press(forDuration: 0.05, thenDragTo: at(0.08), withVelocity: 500, thenHoldForDuration: 0.05)
+                usleep(1_200_000)
+            }
+            for _ in 0..<2 { app.navigationBars.buttons.element(boundBy: 0).tap(); usleep(700_000) }
+        }
+        if wanted.contains("draft-swipe") {
+            tabWriting.tap()
+            usleep(700_000)
+            let at = across(app.buttons["doc-Field Notes from the Coast"].firstMatch)
+            try film("draft-swipe") {
+                at(0.92).press(forDuration: 0.05, thenDragTo: at(0.82), withVelocity: 260, thenHoldForDuration: 0.05)
+                usleep(500_000)
+                at(0.92).press(forDuration: 0.05, thenDragTo: at(0.08), withVelocity: 500, thenHoldForDuration: 0.05)
+                usleep(1_200_000)
+                if app.buttons["undo-delete-doc"].exists { spot(app.buttons["undo-delete-doc"]).tap() }
+                usleep(900_000)
+            }
+            tabInbox.tap()
+            usleep(500_000)
+        }
         if wanted.contains("book-and-back") {
             tabLibrary.tap()
             usleep(600_000)
@@ -344,7 +440,7 @@ extension PhoneSnapshots {
 
         // Open Walden in Library once for clips 9, 10, 11, 12, 13.
         let needsWalden = !wanted.isDisjoint(with: [
-            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "tab-away-reader", "listen", "voice-sheet", "ask-stop",
+            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "tab-away-reader", "listen", "voice-sheet", "ask-stop", "book-exits",
         ])
         if needsWalden {
             tabLibrary.tap()
@@ -455,6 +551,47 @@ extension PhoneSnapshots {
                 usleep(450_000)
             }
             XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+
+        // Only when named: the header after each way out of an open book.
+        if wanted.contains("book-exits") {
+            let backPt = app.coordinate(withNormalizedOffset: CGVector(dx: 0.09, dy: 0.098))
+            let contents = app.buttons["contents"]
+            func reopen() {
+                row(app, "Walden").tap()
+                XCTAssertTrue(contents.wait(for: \.isHittable, toEqual: true, timeout: 8))
+                usleep(500_000)
+            }
+            try film("book-exits") {
+                askBtn.tap()
+                let close = app.buttons["ask-close"]
+                XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                usleep(500_000)
+                spot(close).tap()
+                usleep(700_000)
+                XCTAssertTrue(contents.exists, "contents stays with the book after Ask")
+                backPt.tap()
+                usleep(800_000)
+                XCTAssertFalse(contents.isHittable, "Library has no contents button")
+                app.navigationBars.buttons["open-profile"].tap()
+                XCTAssertTrue(app.navigationBars["Profile"].waitForExistence(timeout: 5))
+                usleep(500_000)
+                spot(app.navigationBars.buttons.element(boundBy: 0)).tap()
+                usleep(700_000)
+                XCTAssertFalse(contents.isHittable, "nor after Profile")
+                reopen()
+                tabWriting.tap()
+                usleep(700_000)
+                XCTAssertFalse(contents.isHittable, "Writing has no contents button")
+                tabLibrary.tap()
+                usleep(700_000)
+                XCTAssertTrue(contents.isHittable, "the book has it again")
+                tabInbox.tap()
+                usleep(700_000)
+                XCTAssertFalse(contents.isHittable, "Inbox has no contents button")
+            }
+            tabLibrary.tap()
+            usleep(600_000)
         }
 
         // Only when named, with INKLING_FAKE_DELAY_MS=600: Stop returns a typed question, never a suggestion's prompt.
@@ -706,6 +843,25 @@ extension PhoneSnapshots {
                 usleep(450_000)
             }
             XCTAssertTrue(app.navigationBars["Inbox"].waitForExistence(timeout: 5))
+        }
+
+        // Only when named: a page inside Profile and back, then a swipe back to the list.
+        if wanted.contains("profile-swipe") {
+            try film("profile-swipe") {
+                app.navigationBars.buttons["open-profile"].tap()
+                XCTAssertTrue(app.navigationBars["Profile"].waitForExistence(timeout: 5))
+                XCTAssertFalse(app.navigationBars.buttons["BackButton"].label.isEmpty, "Back has a name for VoiceOver")
+                app.buttons["profile-activity"].tap()
+                XCTAssertTrue(app.buttons["activity-day-6"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+                usleep(400_000)
+                spot(app.navigationBars.buttons.element(boundBy: 0)).tap()
+                XCTAssertTrue(app.buttons["profile-activity"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+                usleep(400_000)
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.005, dy: 0.5))
+                    .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)), withVelocity: 600, thenHoldForDuration: 0.05)
+                usleep(600_000)
+            }
+            XCTAssertTrue(app.navigationBars["Inbox"].waitForExistence(timeout: 5), "the swipe leaves Profile")
         }
 
         // 15. Activity chart scrub.
