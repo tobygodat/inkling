@@ -36,12 +36,14 @@ static void save(NSBitmapImageRep *rep, NSString *name) {
         @"article": @"tab-inbox row1 tab-inbox row0", @"wash": @"night paper",
         @"settings": @"settings.tab4 settings.tab0 settings.tab3", @"resize": @"resize",
         @"writer": @"toggleSidebar row0 ask dismiss", @"review": @"ask ask.b3 grammar use keep",
+        @"review-narrow": @"ask ask.b3 grammar use keep",
         @"keys": @"library inbox", @"appearance": @"appearance appearance",
         @"contents": @"reader.contents reader.contents"
     };
     if (!moves[move]) { fprintf(stderr,"Moves: %s\n",moves.allKeys.description.UTF8String); exit(2); }
     NSArray *steps = [moves[move] componentsSeparatedByString:@" "];
-    if ([move isEqual:@"writer"] || [move isEqual:@"review"]) { act(3); act(1000); }
+    if ([move isEqual:@"writer"] || [move isEqual:@"review"] || [move isEqual:@"review-narrow"]) { act(3); act(1000); }
+    if ([move isEqual:@"review-narrow"]) { [root.window setContentSize:NSMakeSize(520,700)]; }
     if ([move isEqual:@"contents"]) {
         act(2);
         NSUInteger i = 0;
