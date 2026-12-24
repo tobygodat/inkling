@@ -125,9 +125,10 @@ pub fn mac_hover(move cell:native.Obj,move cmd:native.Obj,move event:native.Obj)
 
 @c_fn("ink_row_press")
 pub fn mac_press(move cell:native.Obj,move cmd:native.Obj,down:bool,move rect:native.Rect,move row:native.Obj) {
-    provide { native.Apple } {
+    provide { Services,native.Apple } {
         native.set(cell,c"setHighlighted:",native.num(if down { 1 } else { 0 }))
         row_feedback(cell,true)
+        if down { reader_guess(native.get(row,c"target"),native.get(row,c"tag").bits()) }
     }
 }
 
@@ -350,9 +351,7 @@ pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool,p:native.Palette) needs {
         let now=frame_of(panel)
         // Its top row is on the bar with the press. Caught on its way down,
         // it turns round where it is.
-        let shown=native.get(layer,c"presentationLayer")
-        let resting=shown==native.nil() || frame_of(shown).y+frame_of(shown).h<=1.0
-        let travel=now.y+now.h-(if open && resting { bar.y+bar.h } else { 0.0 })
+        let travel=now.y+now.h-(if open && value(db,"motion.askTop")<=1.0 { bar.y+bar.h } else { 0.0 })
         if !open {
             native.hold(layer,"opacity",1.0,time*1.6)
             let _=native.Apple.rect(panel,native.Apple.sel(c"setFrame:"),native.frame(now.x,-now.h,now.w,now.h))
@@ -375,10 +374,9 @@ pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool,p:native.Palette) needs {
 
 /// Keep the old ink visible until TextKit installs the requested paper.
 /// A late typesetting reply must never paint over a later article or draft.
-pub fn mac_capture(db:native.Obj,wash:bool) needs { native.Apple } {
-    // A second press before the first page has come. There is nothing under
-    // the picture yet, so go on showing it.
-    if node(db,"mac.ink")!=native.nil() && value(db,"mac.waiting")==1.0 && !mac_direct(db) { save(db,"mac.wash",0.0); return }
+pub fn mac_capture(db:native.Obj) needs { native.Apple } {
+    // A second press before the first paper has come goes on showing the picture.
+    if node(db,"mac.ink")!=native.nil() && value(db,"mac.waiting")==1.0 && !mac_direct(db) { return }
     let _=native.get(node(db,"mac.ink"),c"removeFromSuperview")
     forget(db,"mac.ink")
     let page=node(db,"detail")
@@ -388,7 +386,6 @@ pub fn mac_capture(db:native.Obj,wash:bool) needs { native.Apple } {
     let ink=mac_page(db)
     if ink==native.nil() { return }
     native.put(db,"mac.ink",ink)
-    save(db,"mac.wash",if wash { 1.0 } else { 0.0 })
     save(db,"mac.waiting",1.0)
 }
 
@@ -404,15 +401,9 @@ pub fn mac_reveal(root:native.Obj,db:native.Obj) needs { native.Apple } {
     if node(node(db,"reader.model"),"reader.ticket")!=node(db,"reader.ticket") &&
         (node(db,"reader.model")!=native.nil() || native.get(native.get(node(db,"reader"),c"string"),c"length").bits()==0) { return }
     save(db,"mac.waiting",0.0)
-    if value(db,"mac.wash")==1.0 {
-        save(db,"reader.origin",bounds(ink).w-100.0)
-        // reader_wash drops any picture but this one.
-        native.put(db,"reader.washSnap",ink)
-        save(db,"reader.originY",bounds(ink).h)
-        native.set(root,c"readerWash:",ink)
-    } else {
-        // The new article is there whole. Two pages of text never blend.
-        let _=native.get(ink,c"removeFromSuperview")
-        forget(db,"mac.ink")
-    }
+    save(db,"reader.origin",bounds(ink).w-100.0)
+    // reader_wash drops any picture but this one.
+    native.put(db,"reader.washSnap",ink)
+    save(db,"reader.originY",bounds(ink).h)
+    native.set(root,c"readerWash:",ink)
 }
