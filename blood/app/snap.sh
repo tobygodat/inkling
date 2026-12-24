@@ -58,6 +58,7 @@ iphone)
     else
       cp -R ../apple/Snapshots/Phone "$temp/"
     fi
+    cp compare/app/EmptyJourneys.swift "$temp/Phone/"
     mkdir "$temp/InklingCore"
     cp -R ../apple/InklingCore/{Sources,Package.swift,Tests} "$temp/InklingCore/"
     core=${INKLING_CORE:-../apple/InklingCore}
@@ -92,6 +93,7 @@ iphone)
     mv "$app" "$temp/blood.app"
     ditto "$INKLING_SWIFT_APP" "$app"
     reference=(-only-testing:Journeys/ShellPictures)
+    if [[ "$*" == *PhoneSnapshots/testEmptySections* ]]; then reference=(-only-testing:Journeys/PhoneSnapshots/testEmptySections); fi
     if [[ ${INKLING_PHONE_SETTINGS:-} == 1 ]]; then reference+=(-only-testing:Journeys/SettingsPictures); fi
     reference_timeout=360
     if [[ ${INKLING_LARGE_SETTINGS:-} == both ]]; then reference_timeout=720; fi
