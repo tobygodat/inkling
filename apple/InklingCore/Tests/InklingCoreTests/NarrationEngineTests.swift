@@ -41,6 +41,23 @@ struct NarrationEngineTests {
             #expect(seen.insert(data).inserted)
             #expect(try await engine.synthesize(text, voice: voice) == data)
         }
+        let plain = NarrationTake(text, voice: .inkling)
+        let original = try await engine.synthesize(plain)
+        for tone in [VoiceDesign(warmth: 75), VoiceDesign(brightness: 75), VoiceDesign(character: 75)] {
+            let take = NarrationTake(text, voice: .inkling, design: tone)
+            let data = try await engine.synthesize(take)
+            #expect(seen.insert(data).inserted)
+            #expect(take.key != plain.key)
+            #expect(try await engine.synthesize(take) == data)
+        }
+        let unstressed = try await engine.synthesize("I did check twice.", voice: .inkling)
+        let focused = try await engine.synthesize("I [did](+2) [check](-1) twice.", voice: .inkling)
+        #expect(unstressed != focused)
+        let slower = try await engine.synthesize(NarrationTake(text, voice: .inkling, pace: 0.92))
+        #expect(slower.count > original.count)
+        let breath = try await engine.synthesize(NarrationTake(text, voice: .inkling, pauseMS: 490))
+        #expect(breath.count - original.count == 24_000 * 2 * 4 / 10)
+        #expect(try await engine.synthesize(plain) == original)
         try await engine.remove()
         #expect(!NarrationEngine.ready(at: dir))
         await #expect(throws: (any Error).self) { try await engine.synthesize(text, voice: .heart) }

@@ -1,12 +1,25 @@
 //! Kokoro v1.0 with a local US English frontend. Keep one session across utterances.
 //! The caller verifies the immutable model and voice pack before passing them here.
-use std::io::Cursor;
+mod sound;
+
+use sound::wav;
 use std::sync::{Arc, Mutex};
 
 use loqui_g2p::{Dialect, G2p, OovFallback};
 use ort::{ep, session::Session, value::Tensor};
 
 use crate::InklingError;
+
+/// Pace is applied to the acoustic model, independently of playback speed.
+/// The tone controls are bipolar, from -1 to 1. Pause includes model padding.
+#[derive(Clone, Copy, uniffi::Record)]
+pub struct Delivery {
+    pub pace: f32,
+    pub gain_db: f32,
+    pub warmth: f32,
+    pub brightness: f32,
+    pub pause_ms: u32,
+}
 
 #[derive(uniffi::Object)]
 pub struct Kokoro {
@@ -50,8 +63,13 @@ impl Kokoro {
         }))
     }
 
-    pub fn speak(&self, text: String, voice: Vec<u8>) -> Result<Vec<u8>, InklingError> {
-        if text.len() > 4096 {
+    pub fn speak(
+        &self,
+        text: String,
+        voice: Vec<u8>,
+        delivery: Delivery,
+    ) -> Result<Vec<u8>, InklingError> {
+        if text.len() > 4096 || !delivery.pace.is_finite() {
             return Err(unavailable("unbounded input"));
         }
         let phones = self.g2p.phonemize(&text);
@@ -59,7 +77,8 @@ impl Kokoro {
         let style = style_row(&voice, ids.len().saturating_sub(2))?;
         let input = Tensor::from_array(([1, ids.len()], ids)).map_err(unavailable)?;
         let style = Tensor::from_array(([1, 256], style)).map_err(unavailable)?;
-        let speed = Tensor::from_array(([1], vec![0.96_f32])).map_err(unavailable)?;
+        let speed = Tensor::from_array(([1], vec![0.96 * delivery.pace.clamp(0.88, 1.12)]))
+            .map_err(unavailable)?;
         let mut session = self.session.lock().map_err(unavailable)?;
         let outputs = session
             .run(ort::inputs![input, style, speed])
@@ -67,7 +86,7 @@ impl Kokoro {
         let (_, samples) = outputs[0]
             .try_extract_tensor::<f32>()
             .map_err(unavailable)?;
-        wav(samples)
+        wav(samples, delivery)
     }
 }
 
@@ -96,32 +115,6 @@ fn style_row(voice: &[u8], length: usize) -> Result<Vec<f32>, InklingError> {
         .iter()
         .map(|&bytes| f32::from_le_bytes(bytes))
         .collect())
-}
-
-fn wav(samples: &[f32]) -> Result<Vec<u8>, InklingError> {
-    let voiced = |v: &f32| v.abs() > 0.005;
-    let first = samples
-        .iter()
-        .position(voiced)
-        .ok_or_else(|| unavailable("silent"))?;
-    let last = samples.iter().rposition(voiced).unwrap_or(first);
-    // Keep consonant attacks and natural releases, trimming only excess model padding.
-    let clip = &samples[first.saturating_sub(1440)..(last + 3360).min(samples.len())];
-    let mut bytes = Cursor::new(Vec::with_capacity(44 + clip.len() * 2));
-    let format = hound::WavSpec {
-        channels: 1,
-        sample_rate: 24000,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut writer = hound::WavWriter::new(&mut bytes, format).map_err(unavailable)?;
-    for &sample in clip {
-        writer
-            .write_sample((sample * 32767.0) as i16)
-            .map_err(unavailable)?;
-    }
-    writer.finalize().map_err(unavailable)?;
-    Ok(bytes.into_inner())
 }
 
 #[cfg(test)]

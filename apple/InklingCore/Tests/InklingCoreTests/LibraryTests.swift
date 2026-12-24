@@ -35,6 +35,10 @@ final class NoPictures: Fetcher {
     try library.setHighlights(id: item.id, all: [passage])
 
     let reopened = try Library.open(data: data.path)
+    let before = reopened.items()
+    #expect(try reopened.narrationBook(id: item.id) == book)
+    #expect(reopened.items() == before)
+    #expect(throws: InklingError.self) { try reopened.narrationBook(id: "../outside") }
     let sharedAgain = try #require(SharedArticle.fromText("Read this\nhttps://SHORE.example/tide#notes"))
     let duplicate = try reopened.saveArticle(url: sharedAgain.url.absoluteString, html: html, fetcher: NoPictures())
     #expect(duplicate.id == item.id)

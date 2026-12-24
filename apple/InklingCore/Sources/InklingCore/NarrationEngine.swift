@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-public enum NarrationVoice: String, Identifiable, CaseIterable, Sendable {
+public enum NarrationVoice: String, Identifiable, CaseIterable, Codable, Sendable {
     case system, inkling, heart = "af_heart", michael = "am_michael", bella = "af_bella"
     case sarah = "af_sarah", fenrir = "am_fenrir"
 
@@ -16,6 +16,55 @@ public enum NarrationVoice: String, Identifiable, CaseIterable, Sendable {
         case .sarah: "Sarah"
         case .fenrir: "Fenrir"
         }
+    }
+
+    /// A second embedding in the same register, never a pitch shift.
+    public var companion: Self {
+        switch self {
+        case .system: .system
+        case .inkling, .bella: .sarah
+        case .heart: .bella
+        case .sarah: .heart
+        case .michael: .fenrir
+        case .fenrir: .michael
+        }
+    }
+}
+
+public struct VoiceDesign: Codable, Hashable, Sendable {
+    public var warmth: Int
+    public var brightness: Int
+    public var character: Int
+
+    public init(warmth: Int = 0, brightness: Int = 0, character: Int = 0) {
+        self.warmth = warmth
+        self.brightness = brightness
+        self.character = character
+    }
+}
+
+/// Everything that changes one buffer. Transport speed is adjusted by the
+/// player, so a speed change never requires a new copy of the book.
+public struct NarrationTake: Equatable, Sendable {
+    public let text: String
+    public let voice: NarrationVoice
+    public let design: VoiceDesign
+    public let pace: Float
+    public let gainDB: Float
+    public let pauseMS: UInt32
+
+    public init(_ text: String, voice: NarrationVoice, design: VoiceDesign = VoiceDesign(),
+                pace: Float = 1, gainDB: Float = 0, pauseMS: UInt32 = 0) {
+        self.text = text
+        self.voice = voice
+        self.design = design
+        self.pace = pace
+        self.gainDB = gainDB
+        self.pauseMS = pauseMS
+    }
+
+    public var key: String {
+        "\(voice.rawValue)/\(design.warmth)/\(design.brightness)/\(design.character)/\(pace.bitPattern)/\(gainDB.bitPattern)/\(pauseMS)/\(text)"
     }
 }
 
@@ -60,6 +109,13 @@ public actor NarrationEngine {
         .fenrir: Asset(path: "voices/am_fenrir.bin", bytes: 522240, digest: "c27989f741f7ee34d273a39d8a595cc0837d35f5ced9a29b7cc162614616df43")
     ]
 
+    /// Changing any pinned voice or model invalidates previously prepared audio.
+    public static let packID: String = {
+        let assets = ([model] + voices.values).sorted { $0.name < $1.name }
+        let version = assets.map { $0.name + "/" + $0.digest }.joined(separator: "\n")
+        return Data(SHA256.hash(data: Data(version.utf8))).base64EncodedString()
+    }()
+
     private enum VoiceError: LocalizedError {
         case damaged, unavailable
         var errorDescription: String? {
@@ -75,9 +131,10 @@ public actor NarrationEngine {
     private var styles: [NarrationVoice: Data] = [:]
     private var installing = false
     private var release: Task<Void, Never>?
-    private var recent: [(voice: NarrationVoice, text: String, data: Data)] = []
+    private var recent: [(take: NarrationTake, data: Data)] = []
+    private var blend: (voice: NarrationVoice, character: Int, data: Data)?
 
-    init(directory: URL) { self.directory = directory }
+    public init(directory: URL) { self.directory = directory }
 
     static func ready(at directory: URL) -> Bool {
         ([model] + voices.values).allSatisfy { asset in
@@ -132,24 +189,24 @@ public actor NarrationEngine {
     private func clear() {
         model = nil
         styles.removeAll()
+        blend = nil
         recent.removeAll()
         release = nil
     }
 
     /// Interpolate the embeddings for every sentence length once per session.
     /// Both source voices share the same US English phoneme inventory.
-    private func style(for voice: NarrationVoice) throws -> Data {
+    private func style(for voice: NarrationVoice, character: Int = 0) throws -> Data {
+        if character > 0 {
+            if let blend, blend.voice == voice, blend.character == character { return blend.data }
+            let mixed = try mix(voice, voice.companion, amount: Float(min(character, 100)) * 0.0045)
+            blend = (voice, character, mixed)
+            return mixed
+        }
         if let existing = styles[voice] { return existing }
         let data: Data
         if voice == .inkling {
-            let heart = try style(for: .heart)
-            let bella = try style(for: .bella)
-            let values: [Float] = heart.withUnsafeBytes { a in
-                bella.withUnsafeBytes { b in
-                    zip(a.bindMemory(to: Float.self), b.bindMemory(to: Float.self)).map { $0 * 0.65 + $1 * 0.35 }
-                }
-            }
-            data = values.withUnsafeBytes { Data($0) }
+            data = try mix(.heart, .bella, amount: 0.35)
         } else {
             guard let asset = Self.voices[voice] else { throw VoiceError.unavailable }
             data = try asset.verified(at: directory.appending(path: asset.name))
@@ -158,9 +215,23 @@ public actor NarrationEngine {
         return data
     }
 
+    private func mix(_ base: NarrationVoice, _ other: NarrationVoice, amount: Float) throws -> Data {
+        let first = try style(for: base), second = try style(for: other)
+        let values: [Float] = first.withUnsafeBytes { a in
+            second.withUnsafeBytes { b in
+                zip(a.bindMemory(to: Float.self), b.bindMemory(to: Float.self)).map { $0 * (1 - amount) + $1 * amount }
+            }
+        }
+        return values.withUnsafeBytes { Data($0) }
+    }
+
     public func synthesize(_ text: String, voice: NarrationVoice) throws -> Data {
+        try synthesize(NarrationTake(text, voice: voice))
+    }
+
+    public func synthesize(_ take: NarrationTake) throws -> Data {
         try Task.checkCancellation()
-        guard voice != .system else { throw VoiceError.unavailable }
+        guard take.voice != .system else { throw VoiceError.unavailable }
         release?.cancel()
         defer {
             release = Task { [weak self] in
@@ -168,18 +239,22 @@ public actor NarrationEngine {
                 if !Task.isCancelled { await self?.clear() }
             }
         }
-        if let hit = recent.last(where: { $0.voice == voice && $0.text == text }) { return hit.data }
+        if let hit = recent.last(where: { $0.take == take }) { return hit.data }
         if model == nil {
             let file = directory.appending(path: Self.model.name)
             _ = try Self.model.verified(at: file)
             model = try Kokoro.open(path: file.path)
         }
         try Task.checkCancellation()
-        let style = try style(for: voice)
+        let style = try style(for: take.voice, character: take.design.character)
         guard let model else { throw VoiceError.unavailable }
-        let data = try model.speak(text: text, voice: style)
+        let delivery = Delivery(pace: take.pace, gainDb: take.gainDB,
+                                warmth: Float(take.design.warmth) / 100,
+                                brightness: Float(take.design.brightness) / 100,
+                                pauseMs: take.pauseMS)
+        let data = try model.speak(text: take.text, voice: style, delivery: delivery)
         try Task.checkCancellation()
-        recent.append((voice, text, data))
+        recent.append((take, data))
         while recent.count > 16 || recent.reduce(0, { $0 + $1.data.count }) > 12 * 1024 * 1024 {
             recent.removeFirst()
         }
