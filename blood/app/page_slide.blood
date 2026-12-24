@@ -1,0 +1,280 @@
+namespace app
+
+/// Held under Reduce Motion, the list is gone here and the page starts to come.
+pub const PAGE_GONE: f64 = 1.0/2.3
+
+pub fn ramp(t: f64,from: f64,to: f64) -> f64 { clamp((t-from)/(to-from)) }
+
+/// A reading page's bar goes and comes with the page under the finger. The
+/// writing page changes its bar once, with a crossfade, and so does Reduce
+/// Motion when no finger holds the page.
+pub fn bar_follows(db: native.Obj) -> bool needs { native.Apple } {
+    value(db,"tab") != 2.0 && value(db,"pin") == 0.0 && (value(db,"reduced") == 0.0 || value(db,"page.held") == 1.0)
+}
+/// Which of the two bars is up. They change over on the empty paper.
+pub fn bar_page(db: native.Obj) -> bool needs { native.Apple } {
+    // While a page slides, one of the bars is a picture and the other is real.
+    if value(db,"slide") == 1.0 { value(db,"slide.page") == 1.0 } else if bar_follows(db) { value(db,"page") > PAGE_GONE } else { value(db,"target") == 1.0 }
+}
+pub fn bar_travel(root: native.Obj,t: f64) needs { native.Apple } {
+    let db = store(root)
+    let nav = navigator(root)
+    let bar = native.get(nav,c"navigationBar")
+    let page = bar_page(db)
+    if bar_follows(db) && page != (value(db,"bar.page") == 1.0) {
+        save(db,"bar.page",if page { 1.0 } else { 0.0 })
+        nav_items(db,page)
+        if route(root).is_empty() { bar_name(db,bar) }
+        reader_header_sync(root)
+    }
+    let shown = if t <= 0.0 || t >= 1.0 || !bar_follows(db) || value(db,"slide") == 1.0 { 1.0 } else if page { ramp(t,PAGE_GONE,0.86) } else { 1.0-t/PAGE_GONE }
+    // A swipe can begin on folded bars. Their return is an animation that would
+    // hide how far the page has gone, so it runs on top of that instead.
+    let layer = native.get(bar,c"layer")
+    let moving = native.send(layer,c"animationForKey:",native.string("opacity")) != native.nil() || native.send(layer,c"animationForKey:",native.string("glide.opacity.0")) != native.nil()
+    if t > 0.0 && t < 1.0 && bar_follows(db) && moving {
+        let seen = native.get(layer,c"presentationLayer")
+        let now = if seen == native.nil() { 0.0 } else { native.Apple.d(native.send(seen,c"valueForKey:",native.string("opacity")),native.Apple.sel(c"doubleValue")) }
+        native.set(layer,c"removeAnimationForKey:",native.string("opacity"))
+        native.rest(layer,"opacity")
+        native.settle(layer,"opacity",now-shown,native.INKLINGMOTION_PLACESPRING)
+    }
+    // UIKit takes the bar's room off the page if it is ever fully clear.
+    alpha(bar,std.f64.max(0.004,shown))
+}
+
+/// How far the list stands back while a page lies over it.
+priv const LIST_BACK: f64 = 0.3
+
+/// Whether the page can come or go whole. One that is at rest can.
+pub fn slide_ready(db: native.Obj) -> bool needs { native.Apple } {
+    let t = value(db,"page")
+    native.phone() && (t == 0.0 || t == 1.0) && value(db,"slide") == 0.0 && value(db,"compact") == 1.0 &&
+        value(db,"pin") == 0.0 && value(db,"reduced") == 0.0
+}
+/// The picture of the bar that is on screen. One still up from the last slide will do.
+priv fn slide_shot(db: native.Obj,bar: native.Obj,page: bool) -> native.Obj needs { native.Apple } {
+    let last = node(db,"slide.shot")
+    let up = last != native.nil() && native.get(last,c"superview") != native.nil()
+    if up { native.set(native.Apple.cls(c"NSObject"),c"cancelPreviousPerformRequestsWithTarget:",last) }
+    let same = page == (value(db,"slide.shotPage") == 1.0)
+    if up && !same { let _ = native.get(last,c"removeFromSuperview") }
+    let shot = if up && same { last } else { native.send(bar,c"snapshotViewAfterScreenUpdates:",native.nil()) }
+    if shot == native.nil() { return shot }
+    native.set(native.get(shot,c"layer"),c"removeAnimationForKey:",native.string("slide.hold"))
+    alpha(shot,1.0)
+    native.set(shot,c"setAccessibilityElementsHidden:",native.num(1))
+    native.set(shot,c"setUserInteractionEnabled:",native.nil())
+    native.put(db,"slide.shot",shot)
+    save(db,"slide.shotPage",if page { 1.0 } else { 0.0 })
+    if !page { native.put(db,"slide.list",shot); native.put(db,"slide.listKey",native.string(slide_key(db))) }
+    shot
+}
+/// What the list's bar looks like, for a picture kept while its page is read.
+priv fn slide_key(db: native.Obj) -> str needs { native.Apple } {
+    let (p,_,_) = reader_chrome_palette(native.get(node(db,"list"),c"superview"))
+    "${value(db,"tab")}|${p.ground}|${p.ink}|${value(db,"searching")}|${value(db,"size")}"
+}
+/// The list's bar lies on the list, under the page.
+priv fn slide_under(root: native.Obj,bar: native.Obj,shot: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let o = native.Apple.convert_point(bar,native.Apple.sel(c"convertPoint:toView:"),native.Size { w: 0.0,h: 0.0 },root)
+    let _ = native.msg_two(root,native.Apple.sel(c"insertSubview:belowSubview:"),shot,node(db,"detail"))
+    place(shot,o.w,o.h,bounds(bar).w,bounds(bar).h)
+}
+priv fn slide_bar(root: native.Obj,page: bool) needs { native.Apple } {
+    let db = store(root)
+    save(db,"bar.page",if page { 1.0 } else { 0.0 })
+    nav_items(db,page)
+    if route(root).is_empty() { bar_name(db,native.get(navigator(root),c"navigationBar")) }
+    reader_header_sync(root)
+}
+
+/// The whole page comes over the list or goes off it, and takes its bar along.
+/// UIKit has one bar, so the bar on screen is left as a picture and the real one
+/// turns into the other: the page's rides in with it, and the list's shows only
+/// where the page has left.
+pub fn slide_begin(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let detail = node(db,"detail")
+    let bar = native.get(navigator(root),c"navigationBar")
+    let layer = native.get(bar,c"layer")
+    let kept = native.make(c"NSMutableDictionary")
+    let (ground,paper,_) = reader_chrome_palette(root)
+    let coming = value(db,"page") == 0.0
+    let shot = if value(db,"folded") == 1.0 { native.nil() } else { slide_shot(db,bar,!coming) }
+    native.set(layer,c"removeAnimationForKey:",native.string("slide.hold"))
+    if coming {
+        // It may still be settling as the list's.
+        let _ = native.get(layer,c"removeAllAnimations")
+        if shot != native.nil() {
+            let _ = native.Apple.scalar(native.get(shot,c"layer"),native.Apple.sel(c"setZPosition:"),0.0)
+            slide_under(root,bar,shot)
+        }
+    } else {
+        if shot != native.nil() {
+            let o = native.Apple.convert_point(bar,native.Apple.sel(c"convertPoint:toView:"),native.Size { w: 0.0,h: 0.0 },detail)
+            native.add(detail,shot)
+            place(shot,o.w,o.h,bounds(bar).w,bounds(bar).h)
+            // The page's paper under the bars is drawn above its other views.
+            let _ = native.Apple.scalar(native.get(shot,c"layer"),native.Apple.sel(c"setZPosition:"),2.0)
+            // Back still answers in the picture while the page settles.
+            let back = native.button(root,native.frame(0.0,o.h+frame_of(detail).y,64.0,bounds(bar).h),"",ground.ground,ground.ink,"Inter-Medium",14.0)
+            native.set(back,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+            native.set(back,c"setAccessibilityElementsHidden:",native.num(1))
+            native.wire(back,native.Target { receiver:root,selector:native.Apple.sel(c"act:") },20)
+            native.put(kept,"back",back)
+        }
+        let old = native.get(layer,c"mask")
+        if old != native.nil() { native.put(kept,"mask",old) }
+        let mask = native.make(c"CALayer")
+        native.set(mask,c"setBackgroundColor:",native.get(native.color(0),c"CGColor"))
+        native.set(layer,c"setMask:",mask)
+        native.put(kept,"clip",mask)
+    }
+    if shot != native.nil() { native.put(kept,"shot",shot) }
+    // A draft starts under its bar and ends at the keyboard. The sheet of paper
+    // that slides is the whole screen.
+    let top = frame_of(detail).y
+    let tall = bounds(root).h
+    let sheet = native.view(.Box,native.frame(0.0,-top,bounds(root).w,tall))
+    native.fill(sheet,paper.ground,0.0)
+    let _ = native.msg_two(detail,native.Apple.sel(c"insertSubview:atIndex:"),sheet,native.nil())
+    native.put(kept,"sheet",sheet)
+    // Dark paper needs a deeper shade for the page to have an edge at all.
+    let deep = if native.dark(ground) { 0.5 } else { 0.10 }
+    let shade = native.make(c"CAGradientLayer")
+    let colors = native.make(c"NSMutableArray")
+    for a in [0.0f64,deep] { native.set(colors,c"addObject:",native.get(native.Apple.scalar(native.color(0),native.Apple.sel(c"colorWithAlphaComponent:"),a),c"CGColor")) }
+    native.set(shade,c"setColors:",colors)
+    native.Apple.size(shade,native.Apple.sel(c"setStartPoint:"),native.Size { w: 0.0,h: 0.5 })
+    native.Apple.size(shade,native.Apple.sel(c"setEndPoint:"),native.Size { w: 1.0,h: 0.5 })
+    let _ = native.Apple.rect(shade,native.Apple.sel(c"setFrame:"),native.frame(-14.0,-top,14.0,tall))
+    native.set(native.get(detail,c"layer"),c"addSublayer:",shade)
+    native.put(kept,"shade",shade)
+    save(kept,"list",frame_of(node(db,"list")).x)
+    native.put(db,"slide.kept",kept)
+    save(kept,"bar",frame_of(shot).x)
+    save(db,"slide",1.0)
+    save(db,"slide.page",if coming { 1.0 } else { 0.0 })
+    slide_bar(root,coming)
+    native.fill(root,ground.ground,0.0)
+    slide_move(root,value(db,"page"))
+}
+priv fn slide_shift(layer: native.Obj,path: str,by: f64) needs { native.Apple } {
+    let _ = native.msg_two(layer,native.Apple.sel(c"setValue:forKeyPath:"),native.number(by),native.string(path))
+}
+pub fn slide_move(root: native.Obj,t: f64) needs { native.Apple } {
+    let db = store(root)
+    let kept = node(db,"slide.kept")
+    let w = bounds(root).w
+    let edge = (1.0-t)*w
+    let back = -LIST_BACK*w*t
+    let detail = node(db,"detail")
+    let list = node(db,"list")
+    let tx = native.Apple.cls(c"CATransaction")
+    let _ = native.get(tx,c"begin")
+    defer { let _ = native.get(tx,c"commit") }
+    native.set(tx,c"setDisableActions:",native.num(1))
+    // Its shadow is gone before the page is, so the last of a slow spring doesn't hang at the edge.
+    native.Apple.float_value(node(kept,"shade"),native.Apple.sel(c"setOpacity:"),ramp(t,0.0,0.15).to_f32())
+    let d = frame_of(detail)
+    place(detail,edge,d.y,d.w,d.h)
+    let answer = node(kept,"back")
+    if answer != native.nil() { let b = frame_of(answer); place(answer,edge,b.y,b.w,b.h) }
+    let r = frame_of(list)
+    place(list,value(kept,"list")+back,r.y,r.w,r.h)
+    let layer = native.get(native.get(navigator(root),c"navigationBar"),c"layer")
+    let page = value(db,"slide.page") == 1.0
+    slide_shift(layer,"transform.translation.x",if page { edge } else { back })
+    // A bar's own buttons answer once its page or list is on its way in.
+    let wanted = if page { 1.0 } else { 0.0 }
+    native.set(native.get(navigator(root),c"navigationBar"),c"setUserInteractionEnabled:",native.num(if value(db,"target") == wanted && value(db,"page.held") == 0.0 { 1 } else { 0 }))
+    if page {
+        let shot = node(kept,"shot")
+        if shot != native.nil() {
+            let s = frame_of(shot)
+            place(shot,value(kept,"bar")+back,s.y,s.w,s.h)
+        }
+    } else { let _ = native.Apple.rect(node(kept,"clip"),native.Apple.sel(c"setFrame:"),native.frame(-400.0,-400.0,400.0+edge-back,1200.0)) }
+    // A page read without its bars brings the dock back as it leaves.
+    let drop = if value(db,"folded") == 1.0 { (bounds(root).h-21.0-value(db,"foot"))*t } else { 0.0 }
+    slide_shift(native.get(node(db,"tab-bar"),c"layer"),"transform.translation.y",drop)
+}
+priv fn slide_hold(layer: native.Obj,at: f64,seconds: f64) needs { native.Apple } {
+    let hold = native.send(native.Apple.cls(c"CABasicAnimation"),c"animationWithKeyPath:",native.string("opacity"))
+    native.set(hold,c"setFromValue:",native.number(at))
+    native.set(hold,c"setToValue:",native.number(at))
+    native.duration(hold,seconds)
+    let _ = native.msg_two(layer,native.Apple.sel(c"addAnimation:forKey:"),hold,native.string("slide.hold"))
+}
+/// The page is home or gone. Everything goes back to where it is kept.
+pub fn slide_end(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let kept = node(db,"slide.kept")
+    if kept == native.nil() { return }
+    let page = value(db,"slide.page") == 1.0
+    let gone = value(db,"page") <= 0.0
+    save(db,"slide",0.0)
+    // Gone before it is put back in its place.
+    if gone { hidden(node(db,"detail"),true) }
+    let tx = native.Apple.cls(c"CATransaction")
+    let _ = native.get(tx,c"begin")
+    defer { let _ = native.get(tx,c"commit") }
+    native.set(tx,c"setDisableActions:",native.num(1))
+    let d = frame_of(node(db,"detail"))
+    place(node(db,"detail"),0.0,d.y,d.w,d.h)
+    let r = frame_of(node(db,"list"))
+    place(node(db,"list"),value(kept,"list"),r.y,r.w,r.h)
+    let layer = native.get(native.get(navigator(root),c"navigationBar"),c"layer")
+    slide_shift(layer,"transform.translation.x",0.0)
+    if !page { native.set(layer,c"setMask:",node(kept,"mask")) }
+    if page == gone { slide_bar(root,!gone) }
+    slide_shift(native.get(node(db,"tab-bar"),c"layer"),"transform.translation.y",0.0)
+    native.set(native.get(navigator(root),c"navigationBar"),c"setUserInteractionEnabled:",native.num(if value(db,"page") > 0.0 && value(db,"folded") == 1.0 { 0 } else { 1 }))
+    for key in ["back","sheet"] { let _ = native.get(node(kept,key),c"removeFromSuperview") }
+    let shot = node(kept,"shot")
+    if page == gone && shot != native.nil() {
+        // The real bar turns back into the one in the picture. UIKit draws its
+        // buttons a frame after they are set, and the others would show until then. The picture stays up for that long. Both
+        // turn over on one clock, so no frame has neither of them or both.
+        slide_hold(layer,0.0,0.05)
+        if page { let r = frame_of(shot); place(shot,value(kept,"bar"),r.y,r.w,r.h) }
+        alpha(shot,0.0)
+        slide_hold(native.get(shot,c"layer"),1.0,0.05)
+        native.Apple.later(shot,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.15)
+    } else { let _ = native.get(shot,c"removeFromSuperview") }
+    let _ = native.get(node(kept,"shade"),c"removeFromSuperlayer")
+    reader_drop(db,"slide.kept")
+    if value(db,"page") > 0.0 {
+        let (_,paper,_) = reader_chrome_palette(root)
+        native.fill(root,paper.ground,0.0)
+    }
+}
+/// A row was tapped before the page was gone. The list goes on settling from where it is.
+pub fn slide_leave(root: native.Obj) needs { Library,native.Apple } {
+    let db = store(root)
+    let back = -LIST_BACK*bounds(root).w*value(db,"page")
+    stop(db)
+    save(db,"page",0.0)
+    save(db,"speed",0.0)
+    save(db,"target",0.0)
+    let bar = native.get(navigator(root),c"navigationBar")
+    let own = value(db,"slide.page") == 0.0
+    travel(root)
+    // The next page slides over a picture of the whole bar. The real one was
+    // cut off at the page's edge, so the picture from when that page opened will do.
+    let last = node(db,"slide.list")
+    if own && last != native.nil() && native.text(node(db,"slide.listKey")) == slide_key(db) {
+        alpha(last,1.0)
+        slide_under(root,bar,last)
+        native.put(db,"slide.shot",last)
+        save(db,"slide.shotPage",0.0)
+    }
+    for v in [node(db,"list"),bar,node(db,"slide.shot")] { native.settle(native.get(v,c"layer"),"transform.translation.x",back,native.INKLINGMOTION_PLACESPRING) }
+}
+
+/// How much of the page is there when a finger holds it under Reduce Motion.
+pub fn page_shown(db: native.Obj,t: f64) -> f64 needs { native.Apple } {
+    if t >= 1.0 || value(db,"slide") == 1.0 { 1.0 } else { ramp(t,PAGE_GONE,0.89) }
+}
