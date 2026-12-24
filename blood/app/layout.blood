@@ -1,0 +1,109 @@
+namespace app
+
+pub struct Layout { width: f64, height: f64, top: f64, foot: f64, side: f64, list: f64, row: f64, size: f64, compact: bool }
+pub fn measure(w: f64, h: f64, top: f64, bottom: f64, size: f64, phone: bool) -> Layout {
+    let compact = phone || w < 810.0
+    let side = if compact { 0.0 } else { std.f64.min(218.0, w * 0.19) }
+    let list = if compact { w } else { std.f64.min(360.0, w * 0.32) }
+    Layout { width: w, height: h, top, foot: h - bottom - (if compact { 60.0 } else { 0.0 }), side, list, row: std.f64.max(72.0, size * 2.9 + 16.0), size, compact }
+}
+test "resize and accessibility rows clear dock and keyboard" {
+    let a = measure(1280.0, 800.0, 0.0, 0.0, 17.0, false)
+    assert a.width - a.side - a.list == 702.0
+    let b = measure(390.0, 844.0, 59.0, 320.0, 53.0, true)
+    assert b.compact && b.row > 150.0 && b.foot == 464.0
+}
+pub fn bounds(v: native.Obj) -> native.Rect needs { native.Apple } { native.Apple.bounds(v, native.Apple.sel(c"bounds")) }
+pub fn place(v: native.Obj, x: f64, y: f64, w: f64, h: f64) needs { native.Apple } {
+    let top = if native.phone() { y } else { bounds(native.get(v, c"superview")).h - y - h }
+    let _ = native.Apple.rect(v, native.Apple.sel(c"setFrame:"), native.frame(x, top, std.f64.max(0.0, w), std.f64.max(0.0, h)))
+}
+pub fn baseline(v: native.Obj, x: f64, y: f64, w: f64, h: f64) needs { native.Apple } {
+    place(v, x, y, w, h)
+    let offset = native.Apple.d(v, native.Apple.sel(c"firstBaselineOffsetFromTop"))
+    place(v, x, y - offset, w, h)
+}
+pub fn hidden(v: native.Obj, yes: bool) needs { native.Apple } { native.set(v, c"setHidden:", native.num(if yes { 1 } else { 0 })) }
+pub fn alpha(v: native.Obj, a: f64) needs { native.Apple } {
+    let _ = native.Apple.scalar(v, native.Apple.sel(if native.phone() { c"setAlpha:" } else { c"setAlphaValue:" }), a)
+}
+pub fn text(v: native.Obj, s: native.Obj) needs { native.Apple } {
+    native.set(v, if native.phone() { c"setText:" } else { c"setStringValue:" }, s)
+}
+pub fn node(db: native.Obj, key: str) -> native.Obj needs { native.Apple } { native.lookup(db, key) }
+pub fn box(db: native.Obj, parent: native.Obj, key: str) -> native.Obj needs { native.Apple } {
+    let v = native.view(.Box, native.frame(0.0, 0.0, 1.0, 1.0))
+    native.add(parent, v)
+    native.put(db, key, v)
+    v
+}
+pub fn label(db: native.Obj, parent: native.Obj, key: str, name: str) -> native.Obj needs { native.Apple } {
+    let v = native.label(parent, native.frame(0.0, 0.0, 1.0, 1.0), name, "Inter-Regular", 14.0, native.LIGHT.ink)
+    if native.phone() { native.set(v, c"setAdjustsFontForContentSizeCategory:", native.nil()) }
+    native.put(db, key, v)
+    v
+}
+pub fn button(root: native.Obj, parent: native.Obj, id: str, name: str, tag: u64) -> native.Obj needs { native.Apple } {
+    let v = native.button(parent, native.frame(0.0, 0.0, 1.0, 1.0), name, native.LIGHT.ground, native.LIGHT.ink, "Inter-Medium", 14.0)
+    native.identify(v, id, name)
+    native.action(v, root, c"act:")
+    native.set(v, c"setTag:", native.num(tag))
+    native.put(store(root), id, v)
+    v
+}
+pub fn style(v: native.Obj, face: str, size: f64, color: u64) needs { native.Apple } {
+    native.set(v, c"setFont:", measured_font(face, size))
+    native.set(v, c"setTextColor:", native.color(color))
+}
+pub fn tint(v: native.Obj, p: native.Palette, active: bool) needs { native.Apple } {
+    native.fill(v, if active { p.segment } else { p.ground }, 8.0)
+    if native.phone() {
+        let _ = native.msg_two(v, native.Apple.sel(c"setTitleColor:forState:"), native.color(if active { native.navigation(p) } else { p.ink }), native.nil())
+        native.set(v, c"setSelected:", native.num(if active { 1 } else { 0 }))
+    } else { native.set(v, c"setContentTintColor:", native.color(p.ink)) }
+}
+
+/// The layout already used UIFontMetrics. Applying native.font here scales twice.
+pub fn measured_font(face: str, size: f64) -> native.Obj needs { native.Apple } {
+    native.Apple.font(native.platform(c"NSFont", c"UIFont"), native.Apple.sel(c"fontWithName:size:"), native.string(face), size)
+}
+
+/// TabRow keeps Ask centered even when the two sides have different counts.
+/// Index 3 is Ask. Later indices address shortcuts.
+pub fn dock_cell(width: f64, slots: u64, index: u64) -> (f64,f64) {
+    let w = std.f64.min(480.0,width)-24.0
+    let half = std.f64.max(0.0,(w-64.0)/2.0)
+    if index == 3 { return (width/2.0-32.0,64.0) }
+    let before = slots/2
+    let i = if index > 3 { index-1 } else { index }
+    let left = i < before
+    let cell = half/(if left { before } else { slots-1-before }).to_f64()
+    let x = (width-w)/2.0 + (if left { 0.0 } else { half+64.0 })
+    (x+(if left { i } else { i-before }).to_f64()*cell,cell)
+}
+pub fn scroll_intent(mut distance: f64, delta: f64, folded: bool) -> bool {
+    distance = if folded { std.f64.min(0.0,distance+delta) } else { std.f64.max(0.0,distance+delta) }
+    if (folded && distance <= -88.0) || (!folded && distance >= 56.0) {
+        distance = 0.0
+        return !folded
+    }
+    folded
+}
+test "small reversals subtract from the gesture and Ask remains centered" {
+    let d = 0.0
+    assert !scroll_intent(mut d,50.0,false)
+    assert !scroll_intent(mut d,-2.0,false)
+    assert scroll_intent(mut d,8.0,false)
+    assert scroll_intent(mut d,-87.0,true)
+    assert !scroll_intent(mut d,-1.0,true)
+    for n in 4u64..8 {
+        let (x,w) = dock_cell(390.0,n,3)
+        assert x+w/2.0 == 195.0
+    }
+}
+
+pub fn outline(v: native.Obj,color: u64,width: f64) needs { native.Apple } {
+    let layer = native.get(v,c"layer")
+    native.set(layer,c"setBorderColor:",native.get(native.color(color),c"CGColor"))
+    let _ = native.Apple.scalar(layer,native.Apple.sel(c"setBorderWidth:"),width)
+}

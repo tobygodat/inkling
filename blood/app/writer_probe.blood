@@ -1,0 +1,116 @@
+namespace app
+
+priv fn now() -> f64 needs { native.Apple } {
+    native.Apple.d(native.get(native.Apple.cls(c"NSProcessInfo"),c"processInfo"),native.Apple.sel(c"systemUptime"))
+}
+
+/// Match the shipping probe at the start of insertText, before UIKit
+/// invokes shouldChangeText. Only the explicit Simulator run installs it.
+@c_fn("ink_writer_insert")
+pub fn writer_insert(move editor: native.Obj, move cmd: native.Obj, move text: native.Obj) {
+    provide { native.Apple } {
+        let begin = now()
+        let db = store(native.get(editor,c"delegate"))
+        if db != native.nil() && value(db,"writer.begin") == 0.0 { save(db,"writer.begin",begin) }
+        native.set(editor,c"insertOriginal:",text)
+    }
+}
+
+@c_fn("ink_writer_probe")
+pub fn writer_probe(move root: native.Obj, move cmd: native.Obj, move view: native.Obj, move range: native.Range, move text: native.Obj) -> bool {
+    provide { Services, native.Apple, Events } {
+        let db = store(root)
+        if view == node(db,"ask.field") && native.text(text) == "\n" && !composing(view) {
+            dispatch(root,502)
+            return false
+        }
+        true
+    }
+}
+pub fn writer_paint(db: native.Obj, link: native.Obj) needs { native.Apple } {
+    if value(db,"writer.begin") == 0.0 { return }
+    let _ = native.get(node(db,"writer.editor"),c"layoutIfNeeded")
+    let micros = (std.f64.max(0.0,now()-value(db,"writer.begin"))*1e6).to_u64()
+    save(db,"writer.begin",0.0)
+    let path = node(db,"writer.probe")
+    let handle = native.send(native.Apple.cls(c"NSFileHandle"),c"fileHandleForWritingAtPath:",path)
+    let data = native.data("$micros\n")
+    if handle == native.nil() { let _ = native.msg_two(data,native.Apple.sel(c"writeToFile:atomically:"),path,native.num(1)); return }
+    let _ = native.get(handle,c"seekToEndOfFile")
+    native.set(handle,c"writeData:",data)
+    let _ = native.get(handle,c"closeFile")
+}
+
+
+@c_fn("ink_writer_displayed")
+pub fn displayed(move sample: native.Obj) {
+    provide { native.Apple } {
+        let finish = now()
+        save(sample,"writer.elapsed",std.f64.max(0.0,finish-value(sample,"writer.begin"))*1e6)
+        native.Apple.release(sample)
+    }
+}
+
+pub fn mac_typing(db: native.Obj) -> bool needs { native.Apple,Library,Events } {
+    let draft = ""
+    for _ in 0u64..100 {
+        for j in 0u64..50 {
+            if j != 0 { draft.push(" ") }
+            draft.push(if j%9 == 4 { "**river**" } else { "light" })
+        }
+        draft.push("\n\n")
+    }
+    let editor = node(db,"writer.editor")
+    // Use the benchmark's 900 x 760 offscreen scroll view, not a visible
+    // shell relaying out its sidebar, list and compositing materials.
+    let scroll = node(db,"writer.scroll")
+    let parent = native.get(scroll,c"superview")
+    let old = native.Apple.bounds(scroll,native.Apple.sel(c"frame"))
+    let win = window(900.0,760.0)
+    native.set(win,c"setStyleMask:",native.num(32769))
+    let _ = native.get(scroll,c"removeFromSuperview")
+    native.set(win,c"setContentView:",scroll)
+    native.Apple.size(win,native.Apple.sel(c"setContentSize:"),native.Size { w: 900.0,h: 760.0 })
+    native.Apple.size(editor,native.Apple.sel(c"setTextContainerInset:"),native.Size { w: 100.0,h: 44.0 })
+    defer {
+        native.set(win,c"setContentView:",native.nil())
+        native.add(parent,scroll)
+        let _ = native.Apple.rect(scroll,native.Apple.sel(c"setFrame:"),old)
+        let _ = native.get(win,c"close")
+    }
+    let typed = "the light held over the river and the light held  "
+    let transaction = native.Apple.cls(c"CATransaction")
+    let run_loop = native.get(native.Apple.cls(c"NSRunLoop"),c"currentRunLoop")
+    native.Apple.size(win,native.Apple.sel(c"setFrameOrigin:"),native.Size { w: -40000.0,h: -40000.0 })
+    let _ = native.get(win,c"orderFrontRegardless")
+    defer native.set(win,c"orderOut:",native.nil())
+    writer_replace(db,draft,true)
+    let _ = native.get(win,c"displayIfNeeded")
+    let times: Vec<u64> = []
+    let output = ""
+    for i in 0u64..typed.len() {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let ch = native.string(typed[i..i+1])
+        let sample = native.make(c"NSMutableDictionary")
+        save(sample,"writer.begin",now())
+        native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),ch,native.Range { location: 9223372036854775807,length: 0 })
+        let _ = native.get(transaction,c"begin")
+        let block = native.Apple.auto(native.Apple.paint_block(native.Apple.retain(sample),Events.displayed()))
+        native.set(transaction,c"setCompletionBlock:",block)
+        let _ = native.get(editor,c"displayIfNeeded")
+        let _ = native.get(transaction,c"commit")
+        for _ in 0u64..200 {
+            if node(sample,"writer.elapsed") != native.nil() { break }
+            native.set(run_loop,c"runUntilDate:",native.Apple.scalar(native.Apple.cls(c"NSDate"),native.Apple.sel(c"dateWithTimeIntervalSinceNow:"),0.001))
+        }
+        if node(sample,"writer.elapsed") == native.nil() { return false }
+        let elapsed = value(sample,"writer.elapsed").to_u64()
+        times.push(elapsed)
+        output.push("$elapsed\n")
+    }
+    let _ = native.msg_two(native.data(output),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/mac-typing.txt"),native.num(1))
+    times.sort()
+    let body = writer_body(db) ?? return false
+    writer_flush(db) && times.len() == 50 && times[25] < 16600 && body == "$typed$draft" && body == native.text(node(db,"writer.disk"))
+}

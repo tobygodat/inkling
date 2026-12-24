@@ -1,0 +1,193 @@
+/// Complete WHATWG HTML5 named and numeric character entity decoding for EPUB XHTML/HTML.
+/// Reuses the shared WHATWG HTML5 named entity table in `html`, adding decimal (`&#123;`),
+/// hex (`&#x1F;` / `&#X1F;`), and Windows-1252 remapping for numeric references in 0x80..=0x9F.
+namespace books.entities
+
+/// Decode HTML entities in `raw` (a UTF-8 string). Fast-paths strings without `&`.
+pub fn decode_str(raw: str) -> str {
+    if !raw.contains("&") {
+        return raw.clone()
+    }
+    decode_bytes(std.bytes.of_str(raw).view_of())
+}
+
+/// Decode HTML entities in `src` bytes, returning owned UTF-8 (`U+FFFD` for invalid UTF-8).
+pub fn decode_bytes(src: [u8]) -> str {
+    let n = src.len
+    if n == 0 {
+        return ""
+    }
+    let has_amp = false
+    let k: u64 = 0
+    while k < n {
+        if src[k] == '&' {
+            has_amp = true
+            break
+        }
+        k += 1
+    }
+    if !has_amp {
+        return std.text.from_utf8_lossy(src)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if src[i] != '&' {
+            let start = i
+            while i < n && src[i] != '&' {
+                i += 1
+            }
+            out.push_bytes(src[start..i])
+            continue
+        }
+        let semi: u64 = i + 1
+        let limit = if i + 40 < n { i + 40 } else { n }
+        let found_semi = false
+        while semi < limit {
+            let b = src[semi]
+            if b == ';' {
+                found_semi = true
+                break
+            }
+            if b == '&' || b == '<' || b == '>' || b == ' ' || b == '\n' || b == '\r' || b == '\t' {
+                break
+            }
+            semi += 1
+        }
+        if found_semi && semi > i + 1 {
+            let inner = src[i + 1..semi]
+            if inner[0] == '#' {
+                if decode_numeric(inner[1..inner.len]) is .Some(cp) {
+                    push_utf8_scalar(mut out, cp)
+                    i = semi + 1
+                    continue
+                }
+            } else {
+                let name = std.text.from_utf8_lossy(inner)
+                if lookup_named(name) is .Some(rep) {
+                    out.push_str(rep)
+                    i = semi + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte('&')
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Decode a single entity reference name (without leading `&` or trailing `;`).
+pub fn decode_entity_ref(name: str) -> str {
+    if name.is_empty() {
+        return "&;"
+    }
+    if name.byte(0) == '#' {
+        let bytes = std.bytes.of_str(name)
+        if decode_numeric(bytes.view_of()[1..bytes.len()]) is .Some(cp) {
+            let out = std.bytes.Bytes.with_capacity(4)
+            push_utf8_scalar(mut out, cp)
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+    } else if lookup_named(name) is .Some(rep) {
+        return rep.clone()
+    }
+    "&$name;"
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    let s = std.text.from_scalar(cp)
+    out.push_str(s)
+}
+
+/// Decode numeric character reference body (after `&#`, before `;`).
+priv fn decode_numeric(body: [u8]) -> Option<u32> {
+    let n = body.len
+    if n == 0 { return .None }
+    let val: u64 = 0
+    if body[0] == 'x' || body[0] == 'X' {
+        if n == 1 { return .None }
+        let i: u64 = 1
+        while i < n {
+            let b = body[i]
+            let d: u64 = if b >= '0' && b <= '9' {
+                (b - '0').to_u64()
+            } else if b >= 'a' && b <= 'f' {
+                (b - 'a').to_u64() + 10
+            } else if b >= 'A' && b <= 'F' {
+                (b - 'A').to_u64() + 10
+            } else {
+                return .None
+            }
+            if val <= 0x10FFFF {
+                val = val * 16 + d
+            }
+            i += 1
+        }
+    } else {
+        let i: u64 = 0
+        while i < n {
+            let b = body[i]
+            if b < '0' || b > '9' { return .None }
+            if val <= 0x10FFFF {
+                val = val * 10 + (b - '0').to_u64()
+            }
+            i += 1
+        }
+    }
+    if val == 0 || val > 0x10FFFF || (val >= 0xD800 && val <= 0xDFFF) {
+        return .Some(0xFFFDu32)
+    }
+    if val >= 0x80 && val <= 0x9F {
+        return .Some(win1252_c1(val.to_u8()))
+    }
+    .Some(val.to_u32())
+}
+
+priv fn win1252_c1(b: u8) -> u32 {
+    if b == 0x80u8 { 0x20ACu32 }
+    else if b == 0x82u8 { 0x201Au32 }
+    else if b == 0x83u8 { 0x0192u32 }
+    else if b == 0x84u8 { 0x201Eu32 }
+    else if b == 0x85u8 { 0x2026u32 }
+    else if b == 0x86u8 { 0x2020u32 }
+    else if b == 0x87u8 { 0x2021u32 }
+    else if b == 0x88u8 { 0x02C6u32 }
+    else if b == 0x89u8 { 0x2030u32 }
+    else if b == 0x8Au8 { 0x0160u32 }
+    else if b == 0x8Bu8 { 0x2039u32 }
+    else if b == 0x8Cu8 { 0x0152u32 }
+    else if b == 0x8Eu8 { 0x017Du32 }
+    else if b == 0x91u8 { 0x2018u32 }
+    else if b == 0x92u8 { 0x2019u32 }
+    else if b == 0x93u8 { 0x201Cu32 }
+    else if b == 0x94u8 { 0x201Du32 }
+    else if b == 0x95u8 { 0x2022u32 }
+    else if b == 0x96u8 { 0x2013u32 }
+    else if b == 0x97u8 { 0x2014u32 }
+    else if b == 0x98u8 { 0x02DCu32 }
+    else if b == 0x99u8 { 0x2122u32 }
+    else if b == 0x9Au8 { 0x0161u32 }
+    else if b == 0x9Bu8 { 0x203Au32 }
+    else if b == 0x9Cu8 { 0x0153u32 }
+    else if b == 0x9Eu8 { 0x017Eu32 }
+    else if b == 0x9Fu8 { 0x0178u32 }
+    else { b.to_u32() }
+}
+
+/// Look up a named HTML5 entity via the shared table in `html`.
+pub fn lookup_named(name: str) -> Option<str> {
+    let n = name.len()
+    if n == 0 || n > 32 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < n {
+        if !std.text.is_ascii_alnum(name.byte(i)) {
+            return .None
+        }
+        i += 1
+    }
+    let val = html.named("$name;")
+    if val.is_empty() { .None } else { .Some(val) }
+}

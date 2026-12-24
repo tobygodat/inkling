@@ -1,0 +1,284 @@
+/// Excerpt selection and uniform sampling in UTF-16 TextKit coordinates,
+/// ported from `ReadingScope.swift`.
+namespace sources
+
+/// A UTF-16 code-unit range matching Foundation's `NSRange`.
+@derive(Copy, Eq, Show)
+pub struct Utf16Range {
+    location: u64
+    length: u64
+}
+
+pub fn Utf16Range.max(r: Utf16Range) -> u64 {
+    r.location + r.length
+}
+
+pub fn Utf16Range.intersect(a: Utf16Range, b: Utf16Range) -> Utf16Range {
+    let start = if a.location > b.location { a.location } else { b.location }
+    let end_a = a.location + a.length
+    let end_b = b.location + b.length
+    let end = if end_a < end_b { end_a } else { end_b }
+    if end > start {
+        Utf16Range { location: start, length: end - start }
+    } else {
+        Utf16Range { location: 0u64, length: 0u64 }
+    }
+}
+
+/// Ranges in TextKit's UTF-16 coordinates. Intersect with the allowed text
+/// *before* sampling, so a recap cannot pull in the rest of a book by title.
+@derive(Copy, Eq, Show)
+pub enum ReadingScope {
+    Selection { range: Utf16Range }
+    Chapter { index: u64 }
+    Recap { before: u64 }
+}
+
+@derive(Eq, Show)
+pub struct ReadingScopeResult {
+    ranges: Vec<Utf16Range>
+    sampled: bool
+}
+
+/// Encodes UTF-8 `text` into UTF-16 code units and records each unit's scalar and
+/// composed-character-sequence start offset.
+struct Utf16Text {
+    units: Vec<u16>
+    /// For every UTF-16 offset `i`, `cluster_start[i]` is the UTF-16 start offset of the
+    /// composed character sequence containing `i` (matching `NSString.rangeOfComposedCharacterSequence(at:)`).
+    cluster_start: Vec<u64>
+    /// Scalar code point at each UTF-16 offset (high surrogate stores full scalar; low surrogate stores full scalar).
+    scalars: Vec<u32>
+}
+
+fn build_utf16_text(text: str) -> Utf16Text {
+    let units: Vec<u16> = []
+    let cluster_start: Vec<u64> = []
+    let scalars: Vec<u32> = []
+
+    let n = text.len()
+    let i: u64 = 0u64
+    let cur_cluster: u64 = 0u64
+    let prev_cp: u32 = 0u32
+    let has_prev = false
+    let ri_run: u64 = 0u64
+
+    while i < n {
+        let dec = std.text.decode_char(text, i)
+        i += dec.len
+        let cp: u32 = dec.c
+        let u16_pos = units.len()
+
+        let continues = if !has_prev {
+            false
+        } else if prev_cp == 0x0du32 && cp == 0x0au32 {
+            // CRLF
+            true
+        } else if prev_cp == 0x200du32 && is_emoji_like(cp) {
+            // ZWJ sequence
+            true
+        } else if is_combining_or_extend(cp) {
+            true
+        } else if is_regional_indicator(prev_cp) && is_regional_indicator(cp) && (ri_run % 2u64 == 1u64) {
+            true
+        } else {
+            false
+        }
+
+        if !continues {
+            cur_cluster = u16_pos
+        }
+        if is_regional_indicator(cp) {
+            ri_run = if has_prev && is_regional_indicator(prev_cp) { ri_run + 1u64 } else { 1u64 }
+        } else {
+            ri_run = 0u64
+        }
+
+        if cp <= 0xffffu32 {
+            units.push(cp.to_u16())
+            cluster_start.push(cur_cluster)
+            scalars.push(cp)
+        } else {
+            let v = cp - 0x10000u32
+            let hi = (0xd800u32 + (v >> 10u32)).to_u16()
+            let lo = (0xdc00u32 + (v & 0x3ffu32)).to_u16()
+            units.push(hi)
+            cluster_start.push(cur_cluster)
+            scalars.push(cp)
+            units.push(lo)
+            cluster_start.push(cur_cluster)
+            scalars.push(cp)
+        }
+
+        prev_cp = cp
+        has_prev = true
+    }
+
+    Utf16Text { units, cluster_start, scalars }
+}
+
+fn is_combining_or_extend(cp: u32) -> bool {
+    if cp == 0x200du32 { return true }
+    if cp >= 0x0300u32 && cp <= 0x036fu32 { return true }
+    if cp >= 0x1ab0u32 && cp <= 0x1affu32 { return true }
+    if cp >= 0x1dc0u32 && cp <= 0x1dffu32 { return true }
+    if cp >= 0x20d0u32 && cp <= 0x20ffu32 { return true }
+    if cp >= 0xfe00u32 && cp <= 0xfe0fu32 { return true }
+    if cp >= 0xfe20u32 && cp <= 0xfe2fu32 { return true }
+    if cp >= 0x1f3fbu32 && cp <= 0x1f3ffu32 { return true }
+    if cp >= 0xe0020u32 && cp <= 0xe007fu32 { return true }
+    if cp >= 0xe0100u32 && cp <= 0xe01efu32 { return true }
+    false
+}
+
+fn is_regional_indicator(cp: u32) -> bool {
+    cp >= 0x1f1e6u32 && cp <= 0x1f1ffu32
+}
+
+fn is_emoji_like(cp: u32) -> bool {
+    cp >= 0x2000u32
+}
+
+fn Utf16Text.boundary(t: Utf16Text, offset: u64) -> u64 {
+    if offset < t.units.len() {
+        t.cluster_start[offset]
+    } else {
+        t.units.len()
+    }
+}
+
+/// Finds the last UTF-16 index in `[tail_start, tail_end)` matching newlines,
+/// returning `Some(pos + 1)` (matching `NSMaxRange(rangeOfCharacter(from: .newlines, options: .backwards))`).
+fn Utf16Text.find_last_newline_end(t: Utf16Text, tail_start: u64, tail_end: u64) -> Option<u64> {
+    let i = tail_end
+    while i > tail_start {
+        i -= 1u64
+        if is_unicode_newline(t.scalars[i]) {
+            return .Some(i + 1u64)
+        }
+    }
+    .None
+}
+
+/// Finds the last UTF-16 index in `[tail_start, tail_end)` matching horizontal whitespace,
+/// returning `Some(pos + 1)` (matching `NSMaxRange(rangeOfCharacter(from: .whitespaces, options: .backwards))`).
+fn Utf16Text.find_last_whitespace_end(t: Utf16Text, tail_start: u64, tail_end: u64) -> Option<u64> {
+    let i = tail_end
+    while i > tail_start {
+        i -= 1u64
+        if is_unicode_horizontal_ws(t.scalars[i]) {
+            return .Some(i + 1u64)
+        }
+    }
+    .None
+}
+
+pub fn ReadingScope.excerpts(scope: ReadingScope, text: str, chapters: Vec<Utf16Range>) -> ReadingScopeResult {
+    let allowed: Utf16Range = match scope {
+        .Chapter { index } => {
+            if index >= chapters.len() {
+                return ReadingScopeResult { ranges: [], sampled: false }
+            }
+            chapters[index]
+        },
+        .Recap { before } => Utf16Range { location: 0u64, length: before },
+        .Selection { range } => range,
+    }
+
+    let u16 = build_utf16_text(text)
+
+    // Keep excerpts readable and citeable. Never round the end of a
+    // recap up to complete a word or composed character beyond the cutoff.
+    let size: u64 = 2_000u64
+    let limit: u64 = 12u64
+    let pieces: Vec<Utf16Range> = []
+
+    let ci: u64 = 0u64
+    while ci < chapters.len() {
+        let span = Utf16Range.intersect(chapters[ci], allowed)
+        ci += 1u64
+        if span.length == 0u64 { continue }
+        let stop = u16.boundary(span.max())
+        let start = span.location
+        while start < stop {
+            let end = if start + size < stop { start + size } else { stop }
+            if end < stop {
+                let tail_start = end - 360u64
+                let break_at: u64 = match u16.find_last_newline_end(tail_start, end) {
+                    .Some(p) => p,
+                    .None => match u16.find_last_whitespace_end(tail_start, end) {
+                        .Some(p) => p,
+                        .None => end,
+                    },
+                }
+                end = u16.boundary(break_at)
+                if end <= start { break }
+            }
+            pieces.push(Utf16Range { location: start, length: end - start })
+            start = end
+        }
+    }
+
+    // Include the opening and latest passage even in a long book.
+    if pieces.len() <= limit {
+        return ReadingScopeResult { ranges: pieces, sampled: false }
+    }
+    let sampled: Vec<Utf16Range> = Vec.with_capacity(limit)
+    let k: u64 = 0u64
+    while k < limit {
+        let idx = k * (pieces.len() - 1u64) / (limit - 1u64)
+        sampled.push(pieces[idx])
+        k += 1u64
+    }
+    ReadingScopeResult { ranges: sampled, sampled: true }
+}
+
+/// Returns the UTF-16 code-unit length of `text` (matching `NSString.length`).
+pub fn utf16_len(text: str) -> u64 {
+    let total: u64 = 0u64
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let dec = std.text.decode_char(text, i)
+        i += dec.len
+        total += if dec.c <= 0xffffu32 { 1u64 } else { 2u64 }
+    }
+    total
+}
+
+/// Extracts a UTF-16 substring from UTF-8 `text` (matching `NSString.substring(with:)`).
+pub fn utf16_substring(text: str, range: Utf16Range) -> str {
+    let target_start = range.location
+    let target_end = range.location + range.length
+    let out = std.text.Builder.new()
+    let u16_pos: u64 = 0u64
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n && u16_pos < target_end {
+        let dec = std.text.decode_char(text, i)
+        i += dec.len
+        let w: u64 = if dec.c <= 0xffffu32 { 1u64 } else { 2u64 }
+        if u16_pos >= target_start && u16_pos + w <= target_end {
+            let _ = out.push_scalar(dec.c)
+        } else if u16_pos < target_end && u16_pos + w > target_start {
+            // Split surrogate pair -> replacement character U+FFFD
+            let _ = out.push_scalar(0xfffdu32)
+        }
+        u16_pos += w
+    }
+    out.finish()
+}
+
+/// Finds the first UTF-16 range of `needle` in `text` (matching `NSString.range(of:)`).
+pub fn utf16_range_of(text: str, needle: str) -> Option<Utf16Range> {
+    let byte_off: u64 = try { text.find(needle)? } catch { NotFound => return .None }
+    let loc = utf16_len(text[0..byte_off].clone())
+    let len = utf16_len(needle)
+    .Some(Utf16Range { location: loc, length: len })
+}
+
+/// Returns the UTF-16 code unit at `index` in `text` (matching `NSString.character(at:)`).
+pub fn utf16_unit_at(text: str, index: u64) -> Option<u16> {
+    let u16 = build_utf16_text(text)
+    if index < u16.units.len() { .Some(u16.units[index]) } else { .None }
+}

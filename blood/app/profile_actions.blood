@@ -1,0 +1,134 @@
+namespace app
+
+pub fn choices(root: native.Obj,title: str,message: str,options: [str],start: u64) needs { native.Apple } {
+    if !native.phone() {
+        let alert = native.make(c"NSAlert")
+        native.set(alert,c"setMessageText:",native.string(title))
+        native.set(alert,c"setInformativeText:",native.string(message))
+        for option in options { native.set(alert,c"addButtonWithTitle:",native.string(option)) }
+        native.set(alert,c"addButtonWithTitle:",native.string("Cancel"))
+        if isolated() { return }
+        let result = native.get(alert,c"runModal").bits()
+        if result >= 1000 && result < 1000+options.len() { let v = native.make(c"NSButton"); native.set(v,c"setTag:",native.num(start+(result-1000))); native.set(root,c"act:",v) }
+        return
+    }
+    let alert = native.msg_three(native.Apple.cls(c"UIAlertController"),native.Apple.sel(c"alertControllerWithTitle:message:preferredStyle:"),native.string(title),native.string(message),native.num(1))
+    native.set(native.get(alert,c"view"),c"setTintColor:",native.color(if value(store(root),"night") > 0.0 { native.DARK.ink } else { native.LIGHT.ink }))
+    for i in 0u64..options.len()+1 {
+        let cancel = i == options.len()
+        let handler = if cancel { native.nil() } else { native.Apple.auto(native.Apple.block(native.Apple.form_callback())) }
+        let item = native.msg_three(native.Apple.cls(c"UIAlertAction"),native.Apple.sel(c"actionWithTitle:style:handler:"),native.string(if cancel { if start == 785 { "Keep for later" } else { "Cancel" } } else { options[i].clone() }),native.num(if cancel { 1 } else { 0 }),handler)
+        native.Apple.associate(item,native.Apple.sel(c"inkRoot"),root,1)
+        native.Apple.associate(item,native.Apple.sel(c"inkTag"),native.number((start+i).to_f64()),1)
+        native.set(alert,c"addAction:",item)
+    }
+    native.sheet(top(root),alert)
+}
+@c_fn("ink_choice")
+pub fn choice(move action: native.Obj) {
+    provide { native.Apple, Services, Events } {
+        let root = native.Apple.associated(action,native.Apple.sel(c"inkRoot"))
+        let tag = native.get(native.Apple.associated(action,native.Apple.sel(c"inkTag")),c"unsignedLongLongValue").bits()
+        dispatch(root,tag)
+    }
+}
+pub fn hold(root: native.Obj,view: native.Obj) needs { native.Apple } {
+    let press = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UILongPressGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),root,native.Apple.sel(c"profileHold:")))
+    native.set(view,c"addGestureRecognizer:",press)
+}
+pub fn held_action(root: native.Obj,press: native.Obj) needs { native.Apple } {
+    if native.get(press,c"state").bits() != 1 { return }
+    let tag = native.get(native.get(press,c"view"),c"tag").bits()
+    let db = store(root)
+    if tag == 757 || (tag >= 1000 && value(db,"tab") < 2.0) {
+        let item = if tag == 757 { native.Apple.associated(native.get(press,c"view"),native.Apple.sel(c"inkArchive")) }
+            else { entry(db,value(db,"tab").to_u64(),tag-1000) }
+        if item == native.nil() { return }
+        native.put(db,"profile.item",node(item,"id"))
+        let title = native.text(node(item,"title"))
+        let archive = if value(item,"archived") > 0.0 { "Bring Back" } else { "Archive" }
+        let mark = if value(item,"progress") >= 0.98 { "Mark as Unread" } else { "Mark as Finished" }
+        if value(item,"sources.restore") > 0.0 {
+            let actions: Vec<str> = ["Restore images and notes",archive]
+            if value(item,"sources.library") > 0.0 { actions.push(mark) }
+            choices(root,title,"",actions,647)
+        } else if value(item,"sources.library") > 0.0 { choices(root,title,"",[mark,archive],640) }
+        else { choices(root,title,"",[archive],641) }
+        return
+    }
+    let key = if tag >= 600 && tag < 607 { destination(tag-600) } else if tag >= 64 && tag <= 66 { native.text(node(db,"pin${tag-60}")) } else { return }
+    native.put(db,"profile.pin",native.string(key))
+    let (title,_,_) = shortcut(key)
+    if !is_pin(db,key) && value(db,"slotCount") == 7.0 { swap_choices(root,key); return }
+    choices(root,title,"",[if is_pin(db,key) { "Remove from Tab Bar" } else { "Pin to Tab Bar" }],608)
+}
+
+pub fn profile_event(root: native.Obj,tag: u64) needs { Settings, Library,Events,native.Apple,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    if tag >= 600 {
+        let db = store(root)
+        if tag == 898 {
+            let v = node(db,"profile.value")
+            native.set(v,c"setOn:",native.num(if native.get(v,c"isOn").bits() == 0 { 1 } else { 0 }))
+            native.set(v,c"sendActionsForControlEvents:",native.num(4096))
+            return
+        }
+        if tag >= 600 && tag < 607 {
+            let key = destination(tag-600)
+            let (title,_,_) = shortcut(key)
+            if tag == 605 { preferences_action(root,699) }
+            push_form(root,key,title)
+            if tag == 606 && signed_in(db) { account_job(root,"feeds","") }
+        }
+        if tag >= 630 && tag <= 632 { edit_picture(root,tag) }
+        if tag >= 633 && tag <= 639 { save(db,"profile.day",(tag-633).to_f64()); redraw(root) }
+        if tag == 799 && !native.phone() { push_form(root,"account","Account"); native.set(node(db,"settings"),c"makeKeyAndOrderFront:",native.nil()); return }
+        if tag == 798 { refresh_shelf(root); return }
+        if tag == 797 {
+            if value(db,"tab") == 1.0 { choices(root,"Library","",["All","Reading","Finished","Archived"],50) }
+            else { choices(root,"Inbox","",["All","In progress","Saved","Newsletters","Feeds"],50) }
+        }
+        if tag == 647 { submit(root,"restore",native.text(node(db,"profile.item"))); return }
+        if tag == 648 || tag == 649 { profile_event(root,if tag == 648 { 641 } else { 640 }); return }
+        if tag == 646 {
+            let search = value(db,"profile.searching") == 0.0
+            save(db,"profile.searching",if search { 1.0 } else { 0.0 })
+            redraw(root)
+            if search { let _ = native.get(node(db,"settings.profile-search"),c"becomeFirstResponder") }
+        }
+        if tag == 607 { push_form(root,"tabs","Customize Tab Bar") }
+        if tag == 609 { if route(root) == "configure" { commit_source(root,true) } else { pop_form(root) } }
+        if tag >= 786 && tag <= 796 && !native.phone() { mac_settings(root,tag) }
+        if tag >= 730 { source_action(root,tag) }
+        if tag >= 610 && tag <= 620 { account_action(root,tag) }
+        if tag == 608 || (tag >= 650 && tag < 680) { customize(root,tag) }
+        if tag >= 680 && tag < 730 { preferences_action(root,tag) }
+        if tag >= 640 && tag <= 645 {
+            if tag >= 642 { native.put(db,"profile.item",node(db,"profile.value")) }
+            let archive = tag != 640 && tag != 644
+            if tag == 645 { let _ = native.get(node(db,"profile.undo"),c"removeFromSuperview") }
+            let changed = change_item(db,archive,tag == 645) ?? { issue(db,"Couldn’t save this change."); return }
+            if archive && changed && native.phone() { show_undo(root) }
+            reload(db)
+            sync_soon(db)
+            if !native.phone() && node(db,"settings.archiveWindow") != native.nil() { update_collection(root,"archive") }
+            redraw(root)
+        }
+        refresh(root,false)
+    }
+}
+
+priv fn change_item(db: native.Obj,archive: bool,undo: bool) -> bool needs { native.Apple,std.sys.Fs,std.sys.Clock } fails { std.sys.IoError } {
+    lock_index()
+    defer unlock_index()
+    let id = books.book.BookId.new(native.text(node(db,"profile.item")))
+    let lib = open_library("${directory(db)}/library")?
+    let .Some(e) = lib.entry(id) else { return false }
+    if undo && e.archived == 0 { return false }
+    if archive { lib.set_archived(id,e.archived == 0)? }
+    else {
+        let done = e.progress() >= 0.98f32
+        let chapter = if done || e.chapters == 0 { 0u64 } else { e.chapters-1 }
+        lib.set_position(id,books.book.Position { chapter,fraction: if done { 0.0f32 } else { 1.0f32 } })?
+    }
+    e.archived == 0
+}

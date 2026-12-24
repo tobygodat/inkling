@@ -1,0 +1,533 @@
+/// High-level sync client logic ported from `ffi/src/sync.rs` (ADR 0004, ADR 0007, TOB-556):
+/// account sign-in sessions (with Mac loopback or iPhone custom scheme), background `fetch` and
+/// main-thread `apply` with open/held document protection, highlight re-merging under the live
+/// library lock, safe refresh-token rotation (`save_rotated`), Readwise and feeds.
+namespace sync
+
+/// How long the Mac waits for the browser to come back from signing in (10 minutes).
+pub const SIGN_IN_LIMIT_SECS: i64 = 10 * 60
+
+/// Errors from `SyncClient` operations, mirroring `InklingError`'s sync variants.
+@derive(Eq, Show)
+pub enum ClientError {
+    SignedOut
+    Cancelled
+    Keychain { message: str }
+    Io { message: str }
+    Sync { message: str }
+}
+
+pub fn map_sync_error(e: Error) -> ClientError {
+    match e {
+        .SignedOut => ClientError.SignedOut
+        .Unfinished => ClientError.Cancelled
+        other => ClientError.Sync { message: other.display() }
+    }
+}
+
+/// Summary of what one sync applied locally, so the UI refreshes only what changed.
+@derive(Eq, Show)
+pub struct SyncReport {
+    /// Document ids written or removed on disk.
+    pub touched_docs: Vec<str> = []
+    /// Number of staged Worker items (Readwise, saved links, feeds, newsletters) parsed and added.
+    pub imported_count: u32 = 0u32
+    /// Existing articles that gained a site icon or picture.
+    pub artwork_updated: u32 = 0u32
+    /// Number of books or articles downloaded from another device.
+    pub books_added: u32 = 0u32
+    /// Number of reading positions updated from another device.
+    pub positions_updated: u32 = 0u32
+    /// Number of books whose highlights received updates from another device.
+    pub highlights_updated: u32 = 0u32
+    /// Whether Readwise is connected on the server.
+    pub readwise_connected: bool = false
+    /// Non-fatal per-item problems reported by library sync.
+    pub problems: Vec<str> = []
+}
+
+/// An in-flight OAuth sign-in: the authorization URL to open and an optional Mac loopback listener.
+pub linear struct SignInSession {
+    pub begun: Begun
+    priv loopback: Option<Loopback>
+    priv cancelled: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn SignInSession.url(s: SignInSession) -> str {
+    s.begun.url.clone()
+}
+
+pub fn SignInSession.cancel(s: SignInSession) {
+    s.cancelled.with { a => a.store(true, std.sync.Ordering.Relaxed) }
+}
+
+pub fn SignInSession.close(move s: SignInSession) needs { std.sys.Net } {
+    let SignInSession { loopback, cancelled, .. } = move s
+    cancelled.with { a => a.store(true, std.sync.Ordering.Relaxed) }
+    match move loopback {
+        .Some(lb) => lb.close()
+        .None => {}
+    }
+    std.sync.Shared.release_atomic(move cancelled)
+}
+
+/// The fetched outcome of one background sync, waiting to be applied under the app's live locks.
+pub struct PendingSync {
+    priv inner: Option<(SignIn, Synced)>
+}
+
+/// Staged HTML article details for `stage_fake_incoming`.
+@derive(Eq, Show)
+pub struct StagedIncoming {
+    pub source: str
+    pub destination: str
+    pub url: str
+    pub title: Option<str>
+    pub html: str
+}
+
+/// Stages a raw HTML article (from `/save`, a feed, or a newsletter) into a fake server JSON file.
+pub fn stage_fake_incoming(server_file: str, item: StagedIncoming) -> str needs { host.Hash, std.sys.Fs } {
+    let fake = Fake.at(server_file)
+    let html_bytes = std.bytes.of_str(item.html)
+    let id = fake.stage_incoming(item.source, item.destination, item.url, item.title, html_bytes.view_of())
+    fake.close()
+    id
+}
+
+/// Account sign-in, sync, feeds and Readwise over `sync`.
+pub struct SyncClient {
+    pub data_dir: str
+    pub server: str
+    pub state: DocState
+    /// Imports `library.json` lists that the server still has to hear about, in the next `fetch`.
+    pub settled: Vec<Settled> = []
+    pub headless: bool
+}
+
+pub fn SyncClient.open(data_dir: str, device_kind: str) -> SyncClient needs { std.sys.Env, std.sys.Fs, host.Random } {
+    let is_headless = core.store.headless()
+    let server = if is_headless { FAKE_SERVER } else { SERVER }
+    let state = load_state(data_dir, device_kind)
+    SyncClient { data_dir: data_dir.clone(), server, state, headless: is_headless }
+}
+
+pub fn SyncClient.open_fake(data_dir: str, device_kind: str) -> SyncClient needs { std.sys.Fs, host.Random } {
+    let state = load_state(data_dir, device_kind)
+    SyncClient { data_dir: data_dir.clone(), server: FAKE_SERVER, state, headless: true }
+}
+
+pub fn SyncClient.open_with_server(data_dir: str, device_kind: str, server: str, is_headless: bool) -> SyncClient needs { std.sys.Fs, host.Random } {
+    let state = load_state(data_dir, device_kind)
+    SyncClient { data_dir: data_dir.clone(), server: server.clone(), state, headless: is_headless }
+}
+
+pub fn SyncClient.is_headless(c: SyncClient) -> bool { c.headless }
+
+pub fn SyncClient.is_signed_in(_c: SyncClient) -> bool needs { host.Secrets } {
+    core.store.Secret.ServerSignIn.has()
+}
+
+/// The MCP endpoint URL for external agents (`<server>/mcp`), while signed in.
+pub fn SyncClient.agents_address(_c: SyncClient) -> Option<str> needs { host.Secrets } {
+    match SignIn.load() {
+        .Some(s) => .Some(s.agents_address())
+        .None => .None
+    }
+}
+
+/// The address newsletters are sent to, while signed in.
+pub fn SyncClient.newsletter_address(_c: SyncClient) -> Option<str> needs { host.Secrets } {
+    match SignIn.load() {
+        .Some(_) => .Some(NEWSLETTER_ADDRESS)
+        .None => .None
+    }
+}
+
+/// The fake server's immediate OAuth callback URL for headless sign-in, or `.None` outside headless mode.
+pub fn SyncClient.fake_callback_url(c: SyncClient, authorize_url: str) -> Option<str> {
+    if c.headless { fake_way_back(authorize_url) } else { .None }
+}
+
+/// Starts OAuth sign-in with an explicit redirect URI (iPhone: `inkling://callback`).
+pub fn SyncClient.begin_sign_in(c: SyncClient, redirect_uri: str, client_name: str) -> SignInSession needs { Transport, host.Hash, host.Random } fails { ClientError } {
+    let begun = try {
+        sync.begin_sign_in(c.server, redirect_uri, client_name)?
+    } catch {
+        e => fail map_sync_error(e)
+    }
+    SignInSession {
+        begun,
+        loopback: .None,
+        cancelled: std.sync.Shared.new_atomic(false),
+    }
+}
+
+/// Starts OAuth sign-in with a one-time localhost listener (Mac: system browser).
+pub fn SyncClient.begin_loopback_sign_in(c: SyncClient, client_name: str) -> SignInSession needs { Transport, host.Hash, host.Random, std.sys.Net } fails { ClientError } {
+    let listener = try {
+        Loopback.bind()?
+    } catch {
+        e => fail map_sync_error(e)
+    }
+    let redirect = listener.redirect()
+    let begun = try {
+        sync.begin_sign_in(c.server, redirect, client_name)?
+    } catch {
+        e => {
+            listener.close()
+            fail map_sync_error(e)
+        }
+    }
+    SignInSession {
+        begun,
+        loopback: .Some(listener),
+        cancelled: std.sync.Shared.new_atomic(false),
+    }
+}
+
+/// Completes OAuth sign-in from the callback URL returned by `ASWebAuthenticationSession` or fake server.
+pub fn SyncClient.finish_sign_in(_c: SyncClient, session: SignInSession, callback_url: str) needs { Transport, host.Secrets } fails { ClientError } {
+    let sign_in = try {
+        session.begun.finish(callback_url)?
+    } catch {
+        e => fail map_sync_error(e)
+    }
+    try {
+        sign_in.save()?
+    } catch {
+        host.SecretError { message } => fail ClientError.Keychain { message }
+    }
+}
+
+/// Waits for the Mac's loopback listener to receive the OAuth callback and completes sign-in.
+pub fn SyncClient.wait_and_finish_loopback(_c: SyncClient, move session: SignInSession) needs { Transport, host.Secrets, std.sys.Net, std.sys.Clock } fails { ClientError } {
+    let SignInSession { begun, loopback, cancelled } = move session
+    defer std.sync.Shared.release_atomic(move cancelled)
+    let .Some(listener) = loopback else {
+        fail ClientError.Cancelled
+    }
+    defer listener.close()
+    let came_back_res: Result<str, Error> = cancelled.with { flag =>
+        try listener.wait(flag, std.time.seconds(SIGN_IN_LIMIT_SECS))
+    }
+    let came_back = match came_back_res {
+        .Ok(u) => u
+        .Err(e) => fail map_sync_error(e)
+    }
+    let sign_in = try {
+        begun.finish(came_back)?
+    } catch {
+        e => fail map_sync_error(e)
+    }
+    try {
+        sign_in.save()?
+    } catch {
+        host.SecretError { message } => fail ClientError.Keychain { message }
+    }
+}
+
+/// Removes the server sign-in from the Keychain (or memory in headless runs).
+pub fn SyncClient.sign_out(_c: SyncClient) needs { host.Secrets } fails { ClientError } {
+    try {
+        core.store.Secret.ServerSignIn.remove()?
+    } catch {
+        host.SecretError { message } => fail ClientError.Keychain { message }
+    }
+}
+
+priv fn save_rotated(sign_in: SignIn) needs { host.Secrets } {
+    if SignIn.load() is .Some(kept) {
+        if kept != sign_in && kept.client_id == sign_in.client_id {
+            let _ = try sign_in.save()
+        }
+    }
+}
+
+priv fn has_settled_in(list: [Settled], target: Settled) -> bool {
+    for item in list {
+        if item == target { return true }
+    }
+    false
+}
+
+/// Runs one sync pass off the main thread without touching the app's live index or open document.
+/// Signed out, nothing leaves the device.
+pub fn SyncClient.fetch(mut c: SyncClient) -> PendingSync needs { Transport, host.Secrets, host.Hash, std.sys.Random, books.import.PdfParser, books.import.ArticleParser, books.import.ImageFetcher, std.sys.Fs, std.sys.Clock } fails { ClientError } {
+    let .Some(sign_in) = SignIn.load() else {
+        fail ClientError.SignedOut
+    }
+    let to_settle = c.settled.clone()
+    let synced = try {
+        run(mut sign_in, mut c.state, c.data_dir, to_settle.view_of())?
+    } catch {
+        Error.SignedOut => {
+            let _ = try core.store.Secret.ServerSignIn.remove()
+            fail ClientError.SignedOut
+        }
+        e => {
+            save_rotated(sign_in)
+            fail map_sync_error(e)
+        }
+    }
+    let kept: Vec<Settled> = []
+    for item in c.settled {
+        if !has_settled_in(to_settle.view_of(), item) || has_settled_in(synced.unsettled.view_of(), item) {
+            kept.push(item.clone())
+        }
+    }
+    c.settled = kept
+    PendingSync { inner: .Some((sign_in, synced)) }
+}
+
+priv layer PageDisk(data_dir: str, held: Set<str>, open: Option<str>): Disk needs { std.sys.Fs } {
+    fn read(id: str) -> Option<str> {
+        let folder = core.documents.Documents.new(data_dir)
+        let res = try folder.read(id)
+        match res {
+            .Ok(text) => .Some(text)
+            .Err(_) => .None
+        }
+    }
+    fn write(id: str, text: str, saved_at: u64) fails { DiskError } {
+        let folder = core.documents.Documents.new(data_dir)
+        // Clamp to i64::MAX / 1_000_000 so a bogus far-future remote timestamp cannot overflow/trap.
+        let clamped_ms = if saved_at > 9_223_372_036_854u64 { 9_223_372_036_854u64 } else { saved_at }
+        let ts = std.time.Timestamp { ns: clamped_ms.to_i64() * 1_000_000 }
+        try {
+            folder.restore(id, text, ts)?
+        } catch {
+            e => fail DiskError { message: io_err_msg(e) }
+        }
+    }
+    fn remove(id: str) fails { DiskError } {
+        if open == .Some(id.clone()) {
+            fail DiskError { message: "open" }
+        }
+        let folder = core.documents.Documents.new(data_dir)
+        try {
+            folder.remove(id)?
+        } catch {
+            e => fail DiskError { message: io_err_msg(e) }
+        }
+    }
+    fn open_to_sync(id: str) -> bool {
+        !held.contains(id)
+    }
+}
+
+/// Applies a fetched sync onto `library` and the documents folder, skipping any `held_docs` and
+/// never deleting `open_doc` under the writer.
+pub fn SyncClient.apply(
+    mut c: SyncClient,
+    mut pending: PendingSync,
+    mut library: books.library.Library,
+    open_doc: Option<str>,
+    held_docs: [str],
+) -> SyncReport needs { host.Secrets, host.Hash, std.sys.Fs, std.sys.Clock } fails { ClientError } {
+    let touched = c.apply_documents(mut pending, open_doc, held_docs)?
+    let report = c.apply_library(mut pending, mut library)?
+    report.touched_docs = touched
+    report
+}
+
+/// The first half of `apply`, which needs no library. It returns the drafts written or removed. The
+/// page showing one must read it again even if the second half fails, or its next save would put the
+/// old text over the new.
+pub fn SyncClient.apply_documents(
+    mut c: SyncClient,
+    mut pending: PendingSync,
+    open_doc: Option<str>,
+    held_docs: [str],
+) -> Vec<str> needs { host.Secrets, host.Hash, std.sys.Fs, std.sys.Clock } fails { ClientError } {
+    let taken = std.mem.take(mut pending.inner)
+    let .Some((sign_in, synced)) = taken else {
+        fail ClientError.Sync { message: "That sync was already applied." }
+    }
+    // If the user signed out or switched accounts while fetch() was in flight, abort before touching disk.
+    let .Some(active) = SignIn.load() else {
+        fail ClientError.SignedOut
+    }
+    if active.client_id != sign_in.client_id || active.server != sign_in.server {
+        fail ClientError.SignedOut
+    }
+    save_rotated(sign_in)
+
+    let held: Set<str> = Set.new()
+    for h in held_docs {
+        let _ = held.insert(h.clone())
+    }
+    let documents = synced.documents.clone()
+    synced.documents = DocOutcome {}
+    let touched = provide { PageDisk(c.data_dir.clone(), held, open_doc.clone()) } {
+        documents_apply(move documents, mut c.state)
+    }
+    pending.inner = .Some((sign_in, synced))
+    // A base that isn't saved is only behind: the next sync finds the same text on both sides.
+    let _ = try save_state(c.data_dir, c.state)
+    touched
+}
+
+/// The second half of `apply`: books, places, highlights and what was imported.
+pub fn SyncClient.apply_library(
+    mut c: SyncClient,
+    mut pending: PendingSync,
+    mut library: books.library.Library,
+) -> SyncReport needs { host.Secrets, host.Hash, std.sys.Fs, std.sys.Clock } fails { ClientError } {
+    let taken = std.mem.take(mut pending.inner)
+    let .Some((_sign_in, synced)) = taken else {
+        fail ClientError.Sync { message: "That sync was already applied." }
+    }
+
+    let books_added: u32 = 0u32
+    let positions_updated: u32 = 0u32
+    let highlights_updated: u32 = 0u32
+    let imported_count: u32 = 0u32
+    let artwork_updated: u32 = 0u32
+    let problems = synced.library.problems
+
+    for entry in move synced.library.books {
+        let existed = library.entry(entry.id) is .Some(_)
+        try {
+            library.record(move entry)?
+        } catch {
+            e => fail ClientError.Io { message: io_err_msg(e) }
+        }
+        if !existed {
+            books_added += 1u32
+        }
+    }
+    for pos_item in move synced.library.positions {
+        let updated = try {
+            library.take_position(pos_item.0, pos_item.1, pos_item.2, pos_item.3)?
+        } catch {
+            e => fail ClientError.Io { message: io_err_msg(e) }
+        }
+        if updated {
+            positions_updated += 1u32
+        }
+    }
+    for hl_item in move synced.library.highlights {
+        let hl_path = std.path.join(std.path.join(library.dir(), "highlights"), "${hl_item.0.value}.json")
+        if (std.sys.Fs.exists(hl_path) ?? false) {
+            let readable = match (try std.sys.Fs.read(hl_path)) {
+                .Ok(hl_bytes) => (try books.highlights.decode_file_bytes(hl_bytes.view_of())).is_ok()
+                .Err(_) => false
+            }
+            if !readable {
+                let name = match library.entry(hl_item.0) {
+                    .Some(e) => e.title.clone()
+                    .None => hl_item.0.value.clone()
+                }
+                problems.push("Highlights for $name couldn't be read, so they were left untouched.")
+                continue
+            }
+        }
+        let merged = library.highlights(hl_item.0)
+        let before = merged.len()
+        for h in hl_item.1 {
+            if !has_highlight_in(merged.view_of(), h) {
+                merged.push(h.clone())
+            }
+        }
+        if merged.len() > before {
+            sort_highlights(mut merged)
+            try {
+                library.set_highlights(hl_item.0, merged.view_of())?
+            } catch {
+                e => fail ClientError.Io { message: io_err_msg(e) }
+            }
+            highlights_updated += 1u32
+        }
+    }
+    for prepared in move synced.library.artwork {
+        if library.entry(prepared.id) is .Some(_) {
+            let _ = try {
+                library.add(prepared)?
+            } catch {
+                e => fail ClientError.Io { message: io_err_msg(e) }
+            }
+            artwork_updated += 1u32
+        }
+    }
+    for prepared in move synced.library.imported {
+        let _ = try {
+            library.add(prepared)?
+        } catch {
+            e => fail ClientError.Io { message: io_err_msg(e) }
+        }
+        imported_count += 1u32
+    }
+    for item in move synced.library.settled {
+        c.settled.push(item)
+    }
+
+    SyncReport {
+        touched_docs: [],
+        imported_count,
+        artwork_updated,
+        books_added,
+        positions_updated,
+        highlights_updated,
+        readwise_connected: synced.readwise,
+        problems,
+    }
+}
+
+priv fn has_highlight_in(list: [books.highlights.Highlight], h: books.highlights.Highlight) -> bool {
+    for x in list {
+        if highlight_same(x, h) { return true }
+    }
+    false
+}
+
+priv fn with_sign_in<T: std.Clone>(op: (mut SignIn) -> Result<T, Error> from {}) -> T needs { host.Secrets } fails { ClientError } {
+    let .Some(sign_in) = SignIn.load() else {
+        fail ClientError.SignedOut
+    }
+    let res = op(mut sign_in)
+    match res {
+        .Ok(value) => {
+            save_rotated(sign_in)
+            value.clone()
+        }
+        .Err(Error.SignedOut) => {
+            let _ = try core.store.Secret.ServerSignIn.remove()
+            fail ClientError.SignedOut
+        }
+        .Err(e) => {
+            save_rotated(sign_in)
+            fail map_sync_error(e)
+        }
+    }
+}
+
+/// Sends the Readwise access token directly to the server and never stores it on this device.
+pub fn SyncClient.connect_readwise(_c: SyncClient, token: str) -> bool needs { Transport, host.Secrets } fails { ClientError } {
+    with_sign_in { mut sign_in => try sync.readwise(mut sign_in, .Some(token.clone())) }?
+}
+
+/// Disconnects Readwise on the server.
+pub fn SyncClient.disconnect_readwise(_c: SyncClient) -> bool needs { Transport, host.Secrets } fails { ClientError } {
+    with_sign_in { mut sign_in => try sync.readwise(mut sign_in, .None) }?
+}
+
+/// Lists RSS and Atom feeds followed on the server.
+pub fn SyncClient.feeds(_c: SyncClient) -> Vec<Feed> needs { Transport, host.Secrets } fails { ClientError } {
+    with_sign_in { mut sign_in => try sync.feeds(mut sign_in) }?
+}
+
+/// Follows an RSS or Atom feed by its feed URL or site URL.
+pub fn SyncClient.follow_feed(_c: SyncClient, url: str) -> Feed needs { Transport, host.Secrets } fails { ClientError } {
+    with_sign_in { mut sign_in => try sync.follow_feed(mut sign_in, url) }?
+}
+
+/// Unfollows a feed on the server. Articles already in the library stay.
+pub fn SyncClient.unfollow_feed(_c: SyncClient, id: str) needs { Transport, host.Secrets } fails { ClientError } {
+    with_sign_in { mut sign_in => try sync.unfollow_feed(mut sign_in, id) }?
+}
+
+/// Saves a web address (and optionally HTML) on the server.
+pub fn SyncClient.save_url(_c: SyncClient, url: str, html: Option<str>) -> SavedUrl needs { Transport, host.Secrets } fails { ClientError } {
+    with_sign_in { mut sign_in => try sync.save_url(mut sign_in, url, html) }?
+}

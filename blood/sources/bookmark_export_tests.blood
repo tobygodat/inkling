@@ -1,0 +1,243 @@
+/// Port of `BookmarkExportTests.swift`.
+namespace sources.tests
+
+test "parsesInstapaperCSVWithBOMFoldersArchiveTagsAndMultilineQuotes" {
+    provide { host.PureHash, std.sys.Random.Fixed } {
+        let csv = "\u{FEFF}URL,Title,Selection,Folder,Timestamp,Tags\nhttps://EXAMPLE.org/essays/craft#top,\"Craft, \"\"Care\"\", and Clarity\",\"Line one with , comma\nLine two with \"\"quoted\"\" text\",Unread,1711929600,\"design, writing\"\nhttps://example.org/done,\"Finished Piece\",\"\",Archive,1711929700,history\nhttps://example.org/deep,\"Deep Work\r\nNotes\",\"\",Essays,1711929800,\"focus, Reading, focus\"\nhttps://example.org/fav,\"Favorite Essay\",\"\",Starred,1711929900,\"[]\"\nhttps://example.org/json-tags,\"Tagged Essay\",\"\",Essays,1711929950,\"[\"\"swift\"\", \"\"craft\"\"]\"\nhttps://example.org/untitled,\"\",\"\",Unread,1711930000,\"\"\njavascript:alert(1),\"Bookmarklet\",\"\",Unread,1711930100,\"\"\nhttps://user:secret@example.org/private,\"Credentialed\",\"\",Unread,1711930200,\"\"\nnot-a-url,\"Bad Row\",\"\",Unread,1711930300,\"\""
+
+        let entries = sources.bookmark_export_parse(csv)?
+        assert entries.len() == 6u64
+
+        assert entries[0].url == .Some("https://example.org/essays/craft")
+        assert entries[0].title == "Craft, \"Care\", and Clarity"
+        assert entries[0].collection == .None
+        assert entries[0].archived == false
+        assert entries[0].tags == ["design", "writing"]
+        assert entries[0].format == sources.SourceFormat.Article
+
+        assert entries[1].url == .Some("https://example.org/done")
+        assert entries[1].title == "Finished Piece"
+        assert entries[1].collection == .None
+        assert entries[1].archived == true
+        assert entries[1].tags == ["history"]
+
+        assert entries[2].url == .Some("https://example.org/deep")
+        assert entries[2].title == "Deep Work Notes"
+        assert entries[2].collection == .Some("Essays")
+        assert entries[2].archived == false
+        assert entries[2].tags == ["focus", "Reading"]
+
+        assert entries[3].url == .Some("https://example.org/fav")
+        assert entries[3].collection == .Some("Starred")
+        assert entries[3].archived == false
+        assert entries[3].tags.is_empty()
+
+        assert entries[4].url == .Some("https://example.org/json-tags")
+        assert entries[4].collection == .Some("Essays")
+        assert entries[4].tags == ["swift", "craft"]
+
+        assert entries[5].url == .Some("https://example.org/untitled")
+        assert entries[5].title == "https://example.org/untitled"
+        assert entries[5].collection == .None
+        assert entries[5].archived == false
+    }
+}
+
+test "parsesRaindropCSVWithNestedFoldersAndHTMLInsideExcerpts" {
+    provide { host.PureHash, std.sys.Random.Fixed } {
+        let csv = "id,title,note,excerpt,url,folder,tags,created\n101,\"Swift Concurrency\",\"See <a href=\"\"https://fake.example/not-a-bookmark\"\">quote</a>\nsecond note line\",\"An excerpt with \"\"quotes\"\" and, commas\",https://swift.example/concurrency,\"Reading / Swift\",\"swift, ios, Swift\",2026-01-10T12:00:00Z\n102,\"Unsorted Item\",\"\",\"\",https://swift.example/unsorted,\"\",reading,2026-01-11T12:00:00Z\n103,\"Explicit Unsorted\",\"\",\"\",https://swift.example/unsorted-2,Unsorted,\"\",2026-01-12T12:00:00Z\n104,\"Short Row\"\n105,\"Unsafe File\",\"\",\"\",file:///etc/passwd,System,\"\",2026-01-13T12:00:00Z"
+
+        let entries = sources.bookmark_export_parse(csv)?
+        assert entries.len() == 3u64
+
+        assert entries[0].url == .Some("https://swift.example/concurrency")
+        assert entries[0].title == "Swift Concurrency"
+        assert entries[0].collection == .Some("Reading / Swift")
+        assert entries[0].tags == ["swift", "ios"]
+        assert entries[0].archived == false
+
+        assert entries[1].url == .Some("https://swift.example/unsorted")
+        assert entries[1].collection == .None
+        assert entries[1].tags == ["reading"]
+
+        assert entries[2].url == .Some("https://swift.example/unsorted-2")
+        assert entries[2].collection == .None
+        assert entries[2].tags.is_empty()
+    }
+}
+
+test "parsesNetscapeHTMLBookmarksWithNestedFoldersEntitiesIconsAndUnsafeLinks" {
+    provide { host.PureHash, std.sys.Random.Fixed } {
+        let icon = std.text.repeat("A", 4_096u64)
+        let html = "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<!-- <A HREF=\"https://commented.example/ignored\">Should Not Appear</A> -->\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<script>var s = '<a href=\"https://script.example/ignored\">No</a>';</script>\n<DL><p>\n    <DT><A HREF=\"https://root.example/home?a=1&amp;b=2\" ADD_DATE=\"1700000000\" ICON=\"data:image/png;base64,${icon}\">Root &amp; Home</A>\n    <DT><H3 ADD_DATE=\"1700000000\" PERSONAL_TOOLBAR_FOLDER=\"true\">Bookmarks Bar</H3>\n    <DL><p>\n        <DT><A HREF=\"javascript:(function(){alert(1)})()\">Bookmarklet</A>\n        <DT><A HREF=\"chrome://settings\">Settings</A>\n        <DT><A HREF=\"place:sort=8&amp;maxResults=10\">Most Visited</A>\n        <DT><A HREF=\"https://bar.example/one\" TAGS=\"news, tech &amp; craft\">One &mdash; First&#39;s &#x201C;Pick&#x201D;</A>\n        <DT><H3 FOLDED>Design &amp; Craft</H3>\n        <DL><p>\n            <DT><A HREF='https://nested.example/two'>Two <b>Bold</b></A>\n        </DL><p>\n    </DL><p>\n    <DT><H3>Empty Folder</H3>\n    <DL><p>\n    </DL><p>\n    <DT><H3>Unsorted</H3>\n    <DL><p>\n        <DT><A HREF=\"https://unsorted.example/zero\">Unsorted Link</A>\n    </DL><p>\n    <DT><H3>Reading List</H3>\n    <DD>Saved for weekend reading\n    <DL><p>\n        <DT><A HREF=\"https://reading.example/three\"></A>\n    </DL><p>\n</DL><p>"
+
+        let entries = sources.bookmark_export_parse(html)?
+        assert entries.len() == 5u64
+
+        assert entries[0].url == .Some("https://root.example/home?a=1&b=2")
+        assert entries[0].title == "Root & Home"
+        assert entries[0].collection == .None
+        assert entries[0].archived == false
+
+        assert entries[1].url == .Some("https://bar.example/one")
+        assert entries[1].title == "One \u{2014} First's \u{201C}Pick\u{201D}"
+        assert entries[1].collection == .Some("Bookmarks Bar")
+        assert entries[1].tags == ["news", "tech & craft"]
+
+        assert entries[2].url == .Some("https://nested.example/two")
+        assert entries[2].title == "Two Bold"
+        assert entries[2].collection == .Some("Bookmarks Bar / Design & Craft")
+
+        assert entries[3].url == .Some("https://unsorted.example/zero")
+        assert entries[3].title == "Unsorted Link"
+        assert entries[3].collection == .None
+
+        assert entries[4].url == .Some("https://reading.example/three")
+        assert entries[4].title == "https://reading.example/three"
+        assert entries[4].collection == .Some("Reading List")
+    }
+}
+
+test "parsesInstapaperAndPocketStyleHTMLSections" {
+    provide { host.PureHash, std.sys.Random.Fixed } {
+        let html = "<!DOCTYPE html>\n<html>\n<head><title>Export</title></head>\n<body>\n    <h1>Unread</h1>\n    <ol>\n        <li><a href=\"https://example.org/unread\" tags=\"inbox,swift\">Unread Story</a></li>\n    </ol>\n    <h1>Read Archive</h1>\n    <ul>\n        <li><a href=\"https://example.org/archived\" tags=\"done\">Archived Story</a></li>\n    </ul>\n    <h1>Longform</h1>\n    <ol>\n        <li><a href=\"https://example.org/long\">Long Essay</a></li>\n    </ol>\n</body>\n</html>"
+
+        let entries = sources.bookmark_export_parse(html)?
+        assert entries.len() == 3u64
+
+        assert entries[0].url == .Some("https://example.org/unread")
+        assert entries[0].collection == .None
+        assert entries[0].archived == false
+        assert entries[0].tags == ["inbox", "swift"]
+
+        assert entries[1].url == .Some("https://example.org/archived")
+        assert entries[1].collection == .None
+        assert entries[1].archived == true
+        assert entries[1].tags == ["done"]
+
+        assert entries[2].url == .Some("https://example.org/long")
+        assert entries[2].collection == .Some("Longform")
+        assert entries[2].archived == false
+    }
+}
+
+test "parsesPlainTextURLListsAndSkipsMalformedOrUnsafeLines" {
+    provide { host.PureHash, std.sys.Random.Fixed } {
+        let lines: Vec<str> = [
+            "\u{FEFF}# My reading links",
+            "",
+            "  https://EXAMPLE.org/first,with,commas#frag  ",
+            "http://example.org/second",
+            "not a link at all",
+            "https://example.org/ bad space",
+            "https://one.example https://two.example",
+            "javascript:alert(1)",
+            "file:///private/tmp/secret",
+            "data:text/html,<h1>hi</h1>",
+            "inkling://internal",
+            "https://alice:hunter2@example.org/secret",
+        ]
+        let text = std.text.join(lines, "\r\n")
+        let entries = sources.bookmark_export_parse(text)?
+        assert entries.len() == 2u64
+        assert entries[0].url == .Some("https://example.org/first,with,commas")
+        assert entries[0].title == "https://example.org/first,with,commas"
+        assert entries[0].collection == .None
+        assert entries[0].tags.is_empty()
+        assert entries[0].archived == false
+        assert entries[1].url == .Some("http://example.org/second")
+    }
+}
+
+test "deduplicatesAndProducesStableIDsAcrossFormatsAndMergesMetadata" {
+    provide { host.PureHash, std.sys.Random.Fixed } {
+        let csv = "URL,Title,Selection,Folder,Timestamp,Tags\nhttps://example.org/article#top,\"\",\"\",Unread,1700000000,swift\nHTTPS://EXAMPLE.ORG/article#bottom,\"Real Title\",\"\",Archive,1700000001,\"reading, Swift\"\nhttps://example.org/article,\"Another Title\",\"\",Starred,1700000002,favorite"
+        let html = "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<DL><p>\n    <DT><A HREF=\"https://example.org/article#section\">HTML Title</A>\n</DL><p>"
+        let txt = "https://EXAMPLE.org/article\n"
+
+        let csv_entries = sources.bookmark_export_parse(csv)?
+        let html_entries = sources.bookmark_export_parse(html)?
+        let txt_entries = sources.bookmark_export_parse(txt)?
+
+        assert csv_entries.len() == 1u64
+        let merged = csv_entries[0]
+        assert merged.title == "Real Title"
+        assert merged.archived == true
+        assert merged.collection == .Some("Starred")
+        assert merged.tags == ["swift", "reading", "favorite"]
+        assert !merged.id.is_empty()
+        assert merged.id == html_entries[0].id
+        assert merged.id == txt_entries[0].id
+    }
+}
+
+test "handlesMalformedInputsAndBoundsProcessingSafely" {
+    provide { host.PureHash, std.sys.Random.Fixed } {
+        let empty: [u8; 0] = []
+        assert sources.bookmark_export_parse(empty)?.is_empty()
+        assert sources.bookmark_export_parse("\u{FEFF}   \r\n\t ")?.is_empty()
+
+        let invalid_utf8: [u8; 4] = [0xffu8, 0xfeu8, 0x00u8, 0x41u8]
+        let utf8_err = try {
+            let _ = sources.bookmark_export_parse(invalid_utf8)?
+            false
+        } catch {
+            sources.BookmarkExportError.InvalidUtf8 => true,
+            _ => ?,
+        }
+        assert utf8_err
+
+        let oversized = std.bytes.Bytes.zeroed(sources.BOOKMARK_MAX_BYTES + 1u64)
+        let size_err = try {
+            let _ = sources.bookmark_export_parse(oversized.view_of())?
+            false
+        } catch {
+            sources.BookmarkExportError.TooLarge => true,
+            _ => ?,
+        }
+        assert size_err
+
+        // Unterminated quote at EOF does not loop or lose earlier valid rows.
+        let unterminated = "URL,Title,Folder\nhttps://example.org/ok,\"Valid Title\",Essays\nhttps://example.org/cut,\"Unterminated quote"
+        let partial = sources.bookmark_export_parse(unterminated)?
+        assert partial.len() == 2u64
+        assert partial[0].title == "Valid Title"
+        assert partial[1].title == "Unterminated quote"
+
+        // Sliced bytes with non-zero start and UTF-8 BOM parse cleanly.
+        let prefixed_str = "XX\u{FEFF}URL,Title,Folder\nhttps://example.org/slice,Sliced,Archive\n"
+        let prefixed: [u8] = prefixed_str
+        let sliced = prefixed[2..prefixed.len]
+        let sliced_entries = sources.bookmark_export_parse(sliced)?
+        assert sliced_entries.len() == 1u64
+        assert sliced_entries[0].title == "Sliced"
+        assert sliced_entries[0].archived == true
+
+        // Deeply nested HTML and pathological entity/tag spam stay bounded and linear.
+        let deep_open = std.text.repeat("<DT><H3>F</H3><DL><p>", 200u64)
+        let deep_close = std.text.repeat("</DL><p>", 200u64)
+        let amp_spam = std.text.repeat("&", 5_000u64)
+        let lt_spam = std.text.repeat("<", 5_000u64)
+        let pathological = "<!DOCTYPE NETSCAPE-Bookmark-file-1>${deep_open}<DT><A HREF=\"https://example.org/deep\">${amp_spam}${lt_spam}</A>${deep_close}"
+        let deep_entries = sources.bookmark_export_parse(pathological)?
+        assert deep_entries.len() == 1u64
+        let deep = deep_entries[0]
+        assert deep.url == .Some("https://example.org/deep")
+        if deep.collection is .Some(c) {
+            assert c.len() <= 256u64
+        }
+        assert deep.title.len() <= 512u64
+
+        // Entry count is bounded by BOOKMARK_MAX_ENTRIES.
+        let many = std.bytes.Bytes.with_capacity((sources.BOOKMARK_MAX_ENTRIES + 50u64) * 32u64)
+        let i: u64 = 0u64
+        while i < sources.BOOKMARK_MAX_ENTRIES + 50u64 {
+            many.push_str("https://example.org/p/")
+            many.push_u64(i)
+            many.push_byte('\n')
+            i += 1u64
+        }
+        let bounded = sources.bookmark_export_parse(many.view_of())?
+        assert bounded.len() == sources.BOOKMARK_MAX_ENTRIES
+    }
+}

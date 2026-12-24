@@ -1,0 +1,332 @@
+/// Coordinates provider pagination, file downloads, article sniffing, older-link alias lookup,
+/// and insertion into `LibraryStore`, ported from `SourceImporter.swift`.
+namespace sources
+
+/// Older saves used the entire address as their identifier. Look up those
+/// original IDs without moving any files or disturbing highlight anchors.
+pub struct OlderArticleLinks {
+    indexed: Set<str>
+    aliases: Map<str, str>
+    ready: bool
+}
+
+pub fn OlderArticleLinks.new(indexed: Set<str>) -> OlderArticleLinks {
+    OlderArticleLinks {
+        indexed: indexed.clone(),
+        aliases: Map.new<str, str>(),
+        ready: false,
+    }
+}
+
+pub fn OlderArticleLinks.match_url(
+    mut older: OlderArticleLinks,
+    cleaned_url: str,
+) -> Option<SourceImported> needs { LibraryStore, Cancellation } fails { SourceFailure } {
+    if !older.ready {
+        let all_items = LibraryStore.items()
+        let i: u64 = 0u64
+        while i < all_items.len() {
+            let item = all_items[i]
+            i += 1u64
+            if item.kind != BookKind.Article || older.indexed.contains(item.id) { continue }
+            check_cancelled()?
+            let book_opt: Option<Book> = try {
+                .Some(LibraryStore.book(item.id)?)
+            } catch {
+                SourceFailure { .. } => .None,
+            }
+            let .Some(b) = book_opt else { continue }
+            let .Some(src) = b.source else { continue }
+            let .Some(key) = source_address_cleaned(src.url) else { continue }
+            if key == src.url || older.aliases.contains(key) { continue }
+            older.aliases.insert(key, item.id.clone())
+        }
+        older.indexed.clear()
+        older.ready = true
+    }
+    let .Some(id) = older.aliases.get_cloned(cleaned_url) else { return .None }
+    let .Some(item) = LibraryStore.existing_item(id) else { return .None }
+    .Some(SourceImported { id, added: false, progress: item.progress })
+}
+
+pub struct SourceImporter {
+    older: OlderArticleLinks
+    temp_dir: str
+    temp_counter: u64
+}
+
+pub fn SourceImporter.new(indexed: Set<str>, temp_dir: str) -> SourceImporter {
+    SourceImporter {
+        older: OlderArticleLinks.new(indexed),
+        temp_dir: temp_dir.clone(),
+        temp_counter: 0u64,
+    }
+}
+
+pub fn SourceImporter.subscription(
+    _imp: SourceImporter,
+    address: str,
+    kind: SubscriptionFeedKind,
+) -> SubscriptionFeedResult needs { host.Http, std.sys.Clock, Cancellation, std.sys.Random } fails { SourceFailure } {
+    let url = subscription_feed_resolve(address, kind)?
+    subscription_feed_read(url)?
+}
+
+pub fn SourceImporter.page(
+    _imp: SourceImporter,
+    connection: SourceConnection,
+    token: str,
+    marks: bool,
+    cursor: Option<str>,
+) -> SourcePage needs { host.Http, std.sys.Clock, Cancellation, std.sys.Random } fails { SourceFailure } {
+    match connection.kind {
+        .Readwise => {
+            let rw = ReadwiseSource.new(token)
+            if marks {
+                let c: Option<str> = match cursor {
+                    .Some(v) => .Some(v.clone()),
+                    .None => match connection.highlights {
+                        .Some(cp) => .Some(cp.cursor.clone()),
+                        .None => .None,
+                    },
+                }
+                try {
+                    rw.highlights(connection.marks_since, c)?
+                } catch {
+                    e => fail SourceFailure { message: e.description() },
+                }
+            } else {
+                let c: Option<str> = match cursor {
+                    .Some(v) => .Some(v.clone()),
+                    .None => match connection.documents {
+                        .Some(cp) => .Some(cp.cursor.clone()),
+                        .None => .None,
+                    },
+                }
+                try {
+                    rw.reader(connection.since, c, .None)?
+                } catch {
+                    e => fail SourceFailure { message: e.description() },
+                }
+            }
+        },
+        .Notion => {
+            let n = NotionSource.new(token)
+            try {
+                n.page(connection.address ?? "", connection.since, cursor)?
+            } catch {
+                e => fail SourceFailure { message: e.description() },
+            }
+        },
+        .Raindrop => {
+            let r = RaindropSource.new(token)
+            try {
+                r.page(connection.since, cursor)?
+            } catch {
+                e => fail SourceFailure { message: e.description() },
+            }
+        },
+        .Rss | .Substack | .LessWrong => {
+            let .Some(raw) = connection.address else {
+                fail SourceFailure { message: "Missing feed address." }
+            }
+            if UrlParts.parse(raw) is .None {
+                fail SourceFailure { message: "Missing feed address." }
+            }
+            let feed = subscription_feed_read(raw)?
+            SourcePage { entries: feed.entries, next: .None }
+        },
+        .Bookmarks | .Files | .Share | .Newsletters | .Feeds => {
+            fail SourceFailure { message: "Choose a file to import." }
+        },
+    }
+}
+
+pub fn SourceImporter.push(
+    _imp: SourceImporter,
+    position: f32,
+    id: str,
+    source: SourceConnection,
+    token: str,
+) needs { host.Http, std.sys.Clock, Cancellation } fails { SourceFailure } {
+    let _ = source_progress_push(position, id, source, token)?
+}
+
+pub fn SourceImporter.retry_reader_document(
+    _imp: SourceImporter,
+    id: str,
+    token: str,
+) -> Option<SourceEntry> needs { host.Http, std.sys.Clock, Cancellation, std.sys.Random } fails { SourceFailure } {
+    let rw = ReadwiseSource.new(token)
+    let page = try {
+        rw.reader(.None, .None, .Some(id.clone()))?
+    } catch {
+        e => fail SourceFailure { message: e.description() },
+    }
+    let i: u64 = 0u64
+    while i < page.entries.len() {
+        if page.entries[i].id == id {
+            return .Some(page.entries[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn SourceImporter.bring_in(
+    mut imp: SourceImporter,
+    entry: SourceEntry,
+    source: SourceConnection,
+    token: str,
+    previous: Option<SourceReference>,
+    reading: bool,
+) -> SourceImported needs { LibraryStore, host.Http, std.sys.Clock, std.sys.Fs, Cancellation } fails { SourceFailure } {
+    check_cancelled()?
+    if previous is .Some(prev) {
+        if LibraryStore.existing_item(prev.item_id) is .Some(item) {
+            let progress = item.progress
+            // Don't jump a live reader or replace progress changed locally since the last refresh.
+            if !reading && prev.added == .Some(true) && source.kind == SourceKind.Readwise {
+                if entry.progress is .Some(value) {
+                    if is_finite_f64(value)
+                        && abs_f32(progress - prev.progress) < 0.0001f32
+                        && value.to_f32() > progress + 0.0001f32 {
+                        let pos = source_library_position(value, item.chapters)
+                        LibraryStore.set_position(item.id, pos.chapter, pos.fraction)?
+                        progress = value.to_f32()
+                    }
+                }
+            }
+            return SourceImported { id: item.id, added: false, progress }
+        }
+    }
+
+    if entry.format == SourceFormat.Pdf || entry.format == SourceFormat.Epub {
+        let remote: str = if source.kind == SourceKind.Readwise {
+            let rw = ReadwiseSource.new(token)
+            try {
+                rw.file_url(entry.id)?
+            } catch {
+                e => fail SourceFailure { message: e.description() },
+            }
+        } else if entry.file_url is .Some(fu) {
+            fu.clone()
+        } else if entry.url is .Some(u) {
+            u.clone()
+        } else {
+            fail SourceFailure { message: "The original book isn’t available to download." }
+        }
+        if !source_address_allowed(remote) {
+            fail SourceFailure { message: "Invalid file address." }
+        }
+        let data = source_network_send(host.Request { url: remote, redirects: false })?
+        check_cancelled()?
+        return imp.save_file(entry, data, source)?
+    }
+
+    let .Some(raw) = entry.url else {
+        fail SourceFailure { message: "No usable link was supplied." }
+    }
+    let .Some(url) = source_address_cleaned(raw) else {
+        fail SourceFailure { message: "No usable link was supplied." }
+    }
+    if source_library_existing(url) is .Some(prev) { return prev }
+    if source_library_existing(raw) is .Some(prev) { return prev }
+    if imp.older.match_url(url)? is .Some(prev) { return prev }
+
+    let article = entry.clone()
+    if article.html is .None || source.kind.subscription() {
+        let fetch_res: Result<Option<SourceImported>, SourceFailure> = try {
+            let data = source_network_send(host.Request { url: raw.clone(), redirects: false })?
+            if bytes_starts_with(data, 0u64, "%PDF-") {
+                article.format = SourceFormat.Pdf
+                return imp.save_file(article, data, source)?
+            }
+            let raw_ext = match UrlParts.parse(raw) {
+                .Some(p) => std.text.lower(url_path_extension(p.path)),
+                .None => "",
+            }
+            if data.len() >= 4u64 && data[0] == 0x50u8 && data[1] == 0x4bu8 && data[2] == 3u8 && data[3] == 4u8
+                && raw_ext == "epub" {
+                article.format = SourceFormat.Epub
+                return imp.save_file(article, data, source)?
+            }
+            let page = decode_utf8_or_latin1(data)
+            if page.is_empty() || page.contains("\0") {
+                fail SourceFailure { message: "The page couldn’t be read." }
+            }
+            article.html = .Some(page)
+            .None
+        }
+        match fetch_res {
+            .Ok(_) => (),
+            .Err(err) => {
+                check_cancelled()?
+                if entry.html is .None { fail err }
+            },
+        }
+    }
+
+    check_cancelled()?
+    let insert_res: Result<SourceImported, SourceFailure> = try {
+        source_library_insert(article, source, .None)?
+    }
+    match insert_res {
+        .Ok(saved) => saved,
+        .Err(err) => {
+            if source.kind.subscription() && entry.html is .Some(_) && article.html != entry.html {
+                return source_library_insert(entry, source, .None)?
+            }
+            fail err
+        },
+    }
+}
+
+fn SourceImporter.save_file(
+    mut imp: SourceImporter,
+    entry: SourceEntry,
+    data: Vec<u8>,
+    source: SourceConnection,
+) -> SourceImported needs { LibraryStore, std.sys.Fs } fails { SourceFailure } {
+    imp.temp_counter += 1u64
+    let ext = if entry.format == SourceFormat.Pdf { "pdf" } else { "epub" }
+    let seq = ""
+    std.text.push_u64(mut seq, imp.temp_counter)
+    let path = std.path.join(imp.temp_dir, "import-${seq}.${ext}")
+    try {
+        std.sys.Fs.make_dir_all(imp.temp_dir)?
+        std.sys.Fs.write_atomic(path, data)?
+    } catch {
+        std.sys.IoError { .. } => fail SourceFailure { message: "Could not write temporary file." },
+    }
+    let cleanup_path = path.clone()
+    defer cleanup_temp_file(cleanup_path)
+    source_library_insert(entry, source, .Some(path))?
+}
+
+fn cleanup_temp_file(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Decodes bytes as UTF-8, falling back to ISO-8859-1 (Latin-1), matching Swift's
+/// `String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)`.
+fn decode_utf8_or_latin1(data: [u8]) -> str {
+    let utf8_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(data)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if utf8_opt is .Some(s) { return s }
+    let out = std.text.Builder.with_capacity(data.len)
+    let i: u64 = 0u64
+    while i < data.len {
+        let _ = out.push_scalar(data[i].to_u32())
+        i += 1u64
+    }
+    out.finish()
+}

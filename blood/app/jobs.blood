@@ -1,0 +1,156 @@
+namespace app
+
+/// Queue an immutable input snapshot. Only the completion callback may dereference root.
+pub fn submit(root: native.Obj, kind: str, input: str) needs { native.Apple, Events, Library } {
+    let db = store(root)
+    let finishing = kind == "refresh"
+    if directory(db).is_empty() { return }
+    let restoring = kind == "restore"
+    if restoring {
+        if node(db,"sources.restoring") == native.nil() { native.put(db,"sources.restoring",native.make(c"NSMutableSet")) }
+        let active = node(db,"sources.restoring")
+        if native.send(active,c"containsObject:",native.string(input)).bits() != 0 { return }
+        native.set(active,c"addObject:",native.string(input))
+    } else if value(db,if finishing { "sources.finishing" } else { "working" }) != 0.0 { return }
+    let job = native.make(c"NSMutableDictionary")
+    native.put(job,"root",root)
+    native.put(job,"directory",node(db,"directory"))
+    native.put(job,"input",native.string(input))
+    native.put(job,"kind",native.string(kind))
+    if kind == "ask" && value(db,"page") > 0.0 {
+        let tab = value(db,"tab").to_u64()
+        let row = value(db,"selection").to_u64()
+        native.put(job,"body",Library.content(db,tab,row))
+        native.put(job,"title",native.string(Library.name(db,tab,row)))
+    }
+    if finishing {
+        let progress = native.send(native.Apple.cls(c"NSProgress"),c"progressWithTotalUnitCount:",native.num(1))
+        native.put(db,"sources.repairTask",progress)
+        native.put(job,"sources.repairTask",progress)
+        save(db,"sources.finishing",1.0)
+    } else if !restoring { save(db,"working",1.0) }
+    native.Apple.post(native.Apple.background(0,0),native.get(job,c"copy"),Events.worker())
+}
+pub layer Answer(output: native.Obj): core.ai.Events needs { native.Apple } {
+    fn cancelled() -> bool { false }
+    fn emit(event: core.ai.AiEvent) {
+        match event {
+            .Delta(s) => native.set(output,c"appendString:",native.string(s)),
+            .Failed(s) => native.set(output,c"setString:",native.string(s)),
+            .Done => (),
+        }
+    }
+}
+@c_fn("ink_worker")
+pub fn worker(move job: native.Obj) {
+    provide { Services, native.Apple, Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        let dir = directory(job)
+        let kind = native.text(node(job,"kind"))
+        let input = native.text(node(job,"input"))
+        let output = native.make(c"NSMutableString")
+        if kind == "ask" {
+            provide { Answer(output), Questions } {
+                Asking.answer(dir,native.text(node(job,"title")),native.text(node(job,"body")),input)
+            }
+        } else {
+            provide { IndexLock, sources.NeverCancelled, NetworkPages(isolated()), TimedLinkImages(if kind == "refresh" || kind == "restore" { 6000 } else { 15000 }), importing.Article } {
+                if kind == "refresh" {
+                    provide { native.StopFlag,SourceProgress(node(job,"sources.repairTask"),native.Apple.sel(c"isCancelled")),ArticleUpdates(node(job,"root")) } {
+                        finish_articles("$dir/library")
+                    }
+                } else if kind == "restore" {
+                    let reason = restore_article("$dir/library",books.book.BookId.new(input))
+                    native.set(output,c"setString:",native.string(reason))
+                } else {
+                    let reason = ""
+                    if save_link("$dir/library",input,mut reason) is .None {
+                        native.set(output,c"setString:",native.string(if reason.is_empty() { "Couldn’t save this link. Check the address and try again." } else { reason.clone() }))
+                    }
+                }
+            }
+        }
+        let result = native.Apple.auto(native.get(job,c"mutableCopy"))
+        native.put(result,"output",native.Apple.auto(native.get(output,c"copy")))
+        native.post(native.Apple.auto(native.get(result,c"copy")),Events.complete())
+    }
+}
+@c_fn("ink_job_complete")
+pub fn complete(move job: native.Obj) {
+    provide { Services, native.Apple } {
+        defer native.Apple.release(job)
+        let root = node(job,"root")
+        let db = store(root)
+        if native.text(node(job,"kind")) == "restore" { restored_article(root,job); return }
+        if native.text(node(job,"kind")) == "refresh" {
+            save(db,"sources.finishing",0.0)
+            native.set(db,c"removeObjectForKey:",native.string("sources.repairTask"))
+            return
+        }
+        save(db,"working",0.0)
+        let output = node(job,"output")
+        if native.text(node(job,"kind")) == "ask" { text(node(db,"answer"),output) }
+        else {
+            text(node(db,"problem"),output)
+            if native.get(output,c"length").bits() == 0 {
+                save(db,"adding",0.0)
+                let _ = native.get(node(db,"link"),c"resignFirstResponder")
+                reload(db)
+                sync_soon(db)
+            }
+        }
+        refresh(root,false)
+    }
+}
+
+/// SharedPageServer uses a random loopback port. Never follow redirects in fixture mode.
+pub fn fixture_url(url: str) -> bool {
+    if !url.starts_with("http://127.0.0.1:") { return false }
+    let end = url.find_from("/",17) ?? return false
+    let port = std.num.parse_u64(url[17..end]) ?? return false
+    port > 0 && port <= 65535
+}
+test "shared page fixtures cannot change hosts" {
+    assert fixture_url("http://127.0.0.1:8123/guide")
+    assert !fixture_url("http://127.0.0.1:8123@example.com/guide")
+    assert !fixture_url("https://example.com/guide")
+}
+pub layer TimedLinkImages(timeout: u64): books.import.ImageFetcher needs { host.Http,native.Apple,sources.Cancellation } {
+    fn fetch(url: str) -> Option<Vec<u8>> {
+        if sources.Cancellation.is_cancelled() { return .None }
+        let .Some(address) = sources.SharedArticle.parse(url) else { return .None }
+        let local = isolated()
+        if local && !fixture_url(address.url) { return .None }
+        let req = host.Request { url: address.url,headers: [host.Header { name: "User-Agent",value: sources.PICTURE_FETCHER_USER_AGENT }], max_bytes: 26214400,answer_ms: timeout,timeout_ms: timeout,total_ms: timeout,redirects: !local }
+        let response = host.Http.send(req) ?? return .None
+        if response.status < 200 || response.status >= 300 { return .None }
+        .Some(response.body)
+    }
+}
+pub fn save_link(dir: str,input: str,mut reason: str) -> Option<SavedLink> needs { IndexGuard,Pages,std.sys.Clock,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
+    let text = core.words.trim(input)
+    let .Some(link) = sources.SharedArticle.parse(if text.contains("://") { text.clone() } else { "https://$text" }) else { reason = "“$text” isn’t a web address."; return .None }
+    let page = try { Pages.load(link,false)? } catch { e => { reason = page_problem(e); return .None } }
+    store_page(dir,page.link,page.html)
+}
+pub struct SavedLink { id: str,added: bool }
+pub fn store_page(dir: str,link: sources.SharedArticle,html: str) -> Option<SavedLink> needs { IndexGuard,std.sys.Clock,std.sys.Fs,host.Hash,books.import.ArticleParser,books.import.ImageFetcher } {
+    let current = open_library(dir) ?? return .None
+    let url = if current.entry(books.import.article_id(link.url)) is .Some(_) { link.url.clone() } else { sources.source_address_cleaned(link.url) ?? link.url.clone() }
+    let book = books.library.prepare_article(dir,url,html) ?? return .None
+    IndexGuard.acquire()
+    defer IndexGuard.release()
+    let lib = open_library(dir) ?? return .None
+    let added = lib.entry(book.id) is .None
+    let saved = lib.add(book) ?? return .None
+    if saved.archived != 0 { lib.set_archived(saved.id,false) ?? return .None }
+    .Some(SavedLink { id: saved.id.value,added })
+}
+
+pub layer LinkImages: books.import.ImageFetcher needs { host.Http,native.Apple,sources.Cancellation } {
+    fn fetch(url: str) -> Option<Vec<u8>> {
+        provide { TimedLinkImages(15000) } { books.import.ImageFetcher.fetch(url) }
+    }
+}

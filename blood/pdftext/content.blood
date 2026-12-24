@@ -1,0 +1,269 @@
+namespace pdftext
+
+@derive(Copy)
+struct Matrix { a: f64,b: f64,c: f64,d: f64,x: f64,y: f64 }
+const ID: Matrix = Matrix { a: 1.0,b: 0.0,c: 0.0,d: 1.0,x: 0.0,y: 0.0 }
+fn then(m: Matrix,n: Matrix) -> Matrix {
+    Matrix { a: m.a*n.a+m.b*n.c,b: m.a*n.b+m.b*n.d,c: m.c*n.a+m.d*n.c,d: m.c*n.b+m.d*n.d,
+        x: m.x*n.a+m.y*n.c+n.x,y: m.x*n.b+m.y*n.d+n.y }
+}
+fn translate(mut m: Matrix,x: f64,y: f64) {
+    m.x += x*m.a+y*m.c
+    m.y += x*m.b+y*m.d
+}
+struct State {
+    tm: Matrix, ctm: Matrix, size: f64, scale: f64, rise: f64,
+    leading: f64, word: f64, tracking: f64, font: u64
+}
+struct Output { text: std.text.Builder, height: f64, last_y: f64, last_end: f64 }
+
+// Limits for hostile files. Reaching one ends the page, or the document, with the text read so far.
+// Work counts decoded bytes, plus a charge for each draw, lookup and glyph.
+const PAGE_WORK: u64 = 268435456
+const DOCUMENT_WORK: u64 = 2147483648
+const PAGE_TEXT: u64 = 8388608
+const DOCUMENT_TEXT: u64 = 33554432
+const DOCUMENT_LINES: u64 = 2000000
+// Bytes held at once: a page with the forms open on it, one font stream, and all cached fonts.
+const PAGE_BYTES: u64 = 67108864
+const FONT_STREAM: u64 = 33554432
+const FONTS: u64 = 67108864
+const FORM_DEPTH: u64 = 64
+const STATES: u64 = 65536
+
+struct Reader {
+    key: std.crypto.SipKey,
+    fonts: Vec<Font>, ids: std.SecureMap<u64,u64>, font_bytes: u64,
+    forms: Vec<u64>, held: u64, work: u64
+}
+fn Reader.new(key: std.crypto.SipKey) -> Reader {
+    Reader { key,fonts: [],ids: std.SecureMap.with_key<u64,u64>(key),font_bytes: 0,forms: [],held: 0,work: 0 }
+}
+fn spend(mut work: u64,n: u64) { work -= std.num.min(work,n) }
+
+fn font_index(id: u64,mut r: Reader) -> u64 needs { CG } {
+    if r.ids.get_cloned(id) is .Some(i) { return i }
+    let f = read_font(id,mut r.work)
+    let size = f.size()
+    if r.font_bytes+size > FONTS {
+        r.fonts.clear()
+        r.ids = std.SecureMap.with_key<u64,u64>(r.key)
+        r.font_bytes = 0
+    }
+    r.font_bytes += size
+    r.fonts.push(move f)
+    r.ids.insert(id,r.fonts.len()-1)
+    r.fonts.len()-1
+}
+
+// A zero table entry denotes an absent glyph. PDFDocEncoding also has
+// control-code placeholders. Keep their advances but emit no text for them.
+fn emit_glyph(mut text: std.text.Builder,cp: u32) {
+    if cp >= 32 && (cp < 127 || cp >= 160) { let _ = text.push_scalar(cp) }
+}
+
+fn show(bytes: [u8],mut g: State,f: Font,mut out: Output,mut work: u64) {
+    let i = 0u64
+    let first = true
+    while i < bytes.len() && work > 0 && out.text.len() < PAGE_TEXT {
+        spend(mut work,8)
+        let start = i
+        let .Some(n) = next_code(bytes,mut i,f) else { continue }
+        let cid = font_cid(f,n) ?? mapped(f.vertical,n) ?? mapped(f.horizontal,n) ?? n
+        let width = font_width(f,cid)/1000.0
+        let m = then(g.tm,g.ctm)
+        let x = g.rise*m.c+m.x
+        let y = out.height-(g.rise*m.d+m.y)
+        let dx = g.size*(g.scale*m.a+m.c)
+        let dy = g.size*(g.scale*m.b+m.d)
+        let size = (dx*dy).sqrt()
+        // PlainTextOutput considers gaps only at the beginning of a string.
+        // Both newline tests can fire: that blank line ends a paragraph.
+        if first {
+            let gap = (y-out.last_y).abs()
+            if gap > size*1.5 { out.text.push_byte(10) }
+            if x < out.last_end && gap > size*0.5 { out.text.push_byte(10) }
+            if x > out.last_end+size*0.1 { out.text.push_byte(32) }
+            first = false
+        }
+        if font_unicode(f,n) is .Some(s) {
+            spend(mut work,s.len())
+            // Explicit whitespace mappings carry layout (including line breaks).
+            for cp in s.chars() {
+                if space(cp) { let _ = out.text.push_scalar(cp) } else { emit_glyph(mut out.text,cp) }
+            }
+        }
+        else if !f.composite && n < f.codes.len() {
+            let cp = f.codes[n]
+            // Symbol braceex is a vertical stroke (Adobe PUA F8F4).
+            // In plain text use the bar, keeping the original glyph width.
+            if f.encoding == "SymbolEncoding" && cp == 0xf8f4 { cp = 124 }
+            emit_glyph(mut out.text,cp.to_u32())
+        }
+        else if f.encoding.starts_with("Uni") && n <= 0x10ffff { emit_glyph(mut out.text,n.to_u32()) }
+        else if cid < f.legacy.len()/4 { emit_glyph(mut out.text,packed(f.legacy,cid).to_u32()) }
+        out.last_y = y
+        out.last_end = x+width*size
+        let extra = if n == 32 && i-start == 1 { g.word } else { 0.0 }
+        translate(mut g.tm,g.scale*(width*g.size+g.tracking+extra),0.0)
+    }
+}
+
+fn numeric(src: [u8],t: Token) -> f64 {
+    match t.kind {
+        .Int(n) => n.to_f64(),
+        .Real => parse_pdf_real(src,t.start,t.end).to_f32().to_f64(),
+        _ => 0.0
+    }
+}
+
+fn resource(src: [u8],t: Token,o: u64,xobj: bool,mut work: u64) -> u64 needs { CG } {
+    if o == 0 || !(t.kind is .Name { .. }) || t.end-t.start > 1024 { return 0 }
+    spend(mut work,256)
+    let k = token_bytes(src,t)
+    k.push_byte(0)
+    let v = 0u64
+    let ok = if xobj { CG.xobject(o,k.view_of(),mut v) } else { CG.dynamic(o,k.view_of(),mut v) }
+    if ok { v } else { 0 }
+}
+
+// The length an unfiltered inline image must have, from the entries between BI and ID.
+fn image_length(src: [u8],from: u64,to: u64) -> Option<u64> {
+    let l = Lexer.new(from,to)
+    let width = 0u64
+    let height = 0u64
+    let bits = 0u64
+    let colors = 0u64
+    while l.pos < to {
+        let k = token(src,mut l)
+        if !(k.kind is .Name { .. }) { continue }
+        if tok_eq(src,k,"F") || tok_eq(src,k,"Filter") { return .None }
+        let v = token(src,mut l)
+        if v.kind is .Int(n) {
+            if n < 0 || n > 65536 { return .None }
+            if tok_eq(src,k,"W") || tok_eq(src,k,"Width") { width = n.to_u64() }
+            if tok_eq(src,k,"H") || tok_eq(src,k,"Height") { height = n.to_u64() }
+            if tok_eq(src,k,"BPC") || tok_eq(src,k,"BitsPerComponent") { bits = n.to_u64() }
+        } else if v.kind is .Name { .. } {
+            if tok_eq(src,v,"G") || tok_eq(src,v,"DeviceGray") { colors = 1 }
+            if tok_eq(src,v,"RGB") || tok_eq(src,v,"DeviceRGB") { colors = 3 }
+            if tok_eq(src,v,"CMYK") || tok_eq(src,v,"DeviceCMYK") { colors = 4 }
+        } else if tok_eq(src,v,"true") && (tok_eq(src,k,"IM") || tok_eq(src,k,"ImageMask")) {
+            bits = 1
+            colors = 1
+        }
+    }
+    let row = width*colors*bits
+    if row == 0 || height == 0 { .None } else { .Some((row+7)/8*height) }
+}
+
+fn image_end(src: [u8],p: u64) -> bool {
+    p+2 <= src.len() && src[p] == 69 && src[p+1] == 73 && (p+2 == src.len() || is_pdf_ws(src[p+2]))
+}
+
+// Inline images are binary, so ` EI ` can be a part of one. Go by the length when the entries tell
+// it, else take the first EI with text after it. `torn` stays set once there is none, so that a
+// stream full of images is searched to its end only once.
+fn skip_image(src: [u8],from: u64,to: u64,mut l: Lexer,mut torn: bool) {
+    if image_length(src,from,to) is .Some(n) {
+        if n < src.len()-l.pos {
+            let p = l.pos+1+n
+            while p < src.len() && is_pdf_ws(src[p]) { p += 1 }
+            if image_end(src,p) { l.pos = p+2; return }
+        }
+    }
+    let best = src.len()
+    for i in l.pos..src.len() {
+        if !is_pdf_ws(src[i]) || !image_end(src,i+1) { continue }
+        if best == src.len() { best = i+3 }
+        let text = true
+        if !torn {
+            for c in src[i+3..std.num.min(i+19,src.len())] {
+                if c > 126 || (c < 32 && !is_pdf_ws(c)) { text = false }
+            }
+        }
+        if text { l.pos = i+3; return }
+    }
+    torn = true
+    l.pos = best
+}
+
+fn content(src: [u8],resources: u64,mut r: Reader,mut out: Output) needs { CG } {
+    let g = State { tm: ID,ctm: ID,size: 0.0,scale: 1.0,rise: 0.0,leading: 0.0,word: 0.0,tracking: 0.0,font: 0 }
+    let line = ID
+    let stack: Vec<State> = []
+    let unsaved = 0u64
+    // The first operands of an operator. TJ reads its own again from `from`, however many there are.
+    let args: Vec<Token> = []
+    let n = 0u64
+    let from = 0u64
+    let torn = false
+    let l = Lexer.new(0,src.len())
+    let open = 0u64
+    let font_dict = dict(resources,c"Font")
+    while l.pos < src.len() && r.work > 0 && out.text.len() < PAGE_TEXT {
+        let t = token(src,mut l)
+        if l.torn > open { open = l.torn; spend(mut r.work,src.len()) }
+        if t.kind is .Eof { break }
+        if !(t.kind is .Kw) || tok_eq(src,t,"null") || tok_eq(src,t,"true") || tok_eq(src,t,"false") {
+            if n < 6 { args.push(t) }
+            n += 1
+            continue
+        }
+        let op = std.text.from_utf8_slice(src[t.start..t.end]) ?? ""
+        let x = if n > 0 { numeric(src,args[0]) } else { 0.0 }
+        let y = if n > 1 { numeric(src,args[1]) } else { 0.0 }
+        if op == "BT" || op == "ET" { line = ID; g.tm = ID }
+        else if op == "q" {
+            if stack.len() < STATES { stack.push(g.clone()) } else { unsaved += 1 }
+        } else if op == "Q" {
+            if unsaved > 0 { unsaved -= 1 } else { g = stack.pop() ?? g.clone() }
+        }
+        else if op == "Tc" { g.tracking = x }
+        else if op == "Tw" { g.word = x }
+        else if op == "Tz" { g.scale = x/100.0 }
+        else if op == "Ts" { g.rise = x }
+        else if op == "TL" { g.leading = x }
+        else if op == "Tf" && n == 2 {
+            g.font = resource(src,args[0],font_dict,false,mut r.work)
+            g.size = y
+        } else if (op == "Tm" || op == "cm") && n == 6 {
+            let m = Matrix { a: x,b: y,c: numeric(src,args[2]),d: numeric(src,args[3]),x: numeric(src,args[4]),y: numeric(src,args[5]) }
+            if op == "Tm" { line = m; g.tm = m } else { g.ctm = then(m,g.ctm) }
+        } else if op == "Td" || op == "TD" || op == "T*" {
+            if op == "TD" { g.leading = -y }
+            if op == "T*" { translate(mut line,0.0,-g.leading) } else { translate(mut line,x,y) }
+            g.tm = line
+        } else if op == "Tj" || op == "TJ" {
+            spend(mut r.work,32)
+            let idx = font_index(g.font,mut r)
+            let items = Lexer.new(from,t.start)
+            while items.pos < t.start {
+                let a = token(src,mut items)
+                if a.kind is .HexStr || a.kind is .LitStr { .. } {
+                    show(token_bytes(src,a).view_of(),mut g,r.fonts[idx],mut out,mut r.work)
+                } else if op == "TJ" {
+                    translate(mut g.tm,-numeric(src,a)/1000.0*g.size*g.scale,0.0)
+                }
+            }
+        } else if op == "Do" && n == 1 {
+            let s = resource(src,args[0],dict(resources,c"XObject"),true,mut r.work)
+            if s != 0 && r.forms.len() < FORM_DEPTH && !r.forms.contains(s) {
+                let props = CG.properties(s)
+                if name(props,c"Subtype") == "Form" {
+                    spend(mut r.work,1024)
+                    let b = stream_bytes(s,PAGE_BYTES-r.held,mut r.work)
+                    let nested = dict(props,c"Resources")
+                    r.held += b.len()
+                    r.forms.push(s)
+                    content(b.view_of(),if nested == 0 { resources } else { nested },mut r,mut out)
+                    let _ = r.forms.pop() ?? 0
+                    r.held -= b.len()
+                }
+            }
+        } else if op == "ID" { skip_image(src,from,t.start,mut l,mut torn) }
+        args.clear()
+        n = 0
+        from = l.pos
+    }
+}

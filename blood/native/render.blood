@@ -1,0 +1,56 @@
+namespace native
+pub extern service Graphics {
+    fn save_state(move ctx: Obj) = "CGContextSaveGState";
+    fn restore_state(move ctx: Obj) = "CGContextRestoreGState";
+    fn fill_rect(move ctx: Obj, move rect: Rect) = "CGContextFillRect";
+    fn fill_color(move ctx: Obj, move color: Obj) = "CGContextSetFillColorWithColor";
+    fn provider(move data: Obj) -> Obj = "CGDataProviderCreateWithCFData";
+    fn cgimage(width: u64, height: u64, bits: u64, depth: u64, stride: u64, move space: Obj, flags: u32, move provider: Obj, decode: u64, interpolate: bool, intent: i32) -> Obj = "CGImageCreate";
+    fn rgb() -> Obj = "CGColorSpaceCreateDeviceRGB";
+    fn bitmap(move ptr: Obj, w: u64, h: u64, bits: u64, stride: u64, move space: Obj, flags: u32) -> Obj = "CGBitmapContextCreate";
+    fn image(move ctx: Obj) -> Obj = "CGBitmapContextCreateImage";
+    fn translate(move ctx: Obj, x: f64, y: f64) = "CGContextTranslateCTM";
+    fn scale(move ctx: Obj, x: f64, y: f64) = "CGContextScaleCTM";
+    fn destination(move url: Obj, move kind: Obj, count: u64, move opts: Obj) -> Obj = "CGImageDestinationCreateWithURL";
+    fn add_image(move dest: Obj, move image: Obj, move opts: Obj) = "CGImageDestinationAddImage";
+    fn finish(move dest: Obj) -> bool = "CGImageDestinationFinalize";
+    fn release(move obj: Obj) = "CFRelease";
+}
+pub fn appearance(v: Obj, night: bool) needs { Apple } {
+    if phone() { set(v, c"setOverrideUserInterfaceStyle:", num(if night { 2 } else { 1 })) }
+    else {
+        let name = if night { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" }
+        set(v, c"setAppearance:", send(Apple.cls(c"NSAppearance"), c"appearanceNamed:", string(name)))
+    }
+}
+pub fn render(v: Obj, night: bool, path: str) -> bool needs { Apple, Graphics } {
+    appearance(v, night)
+    let r = Apple.bounds(v, Apple.sel(c"bounds"))
+    if r.w < 1.0 || r.h < 1.0 || r.w > 8192.0 || r.h > 8192.0 { return false }
+    if !phone() {
+        let _ = get(v, c"layoutSubtreeIfNeeded")
+        let b = Apple.rect(v, Apple.sel(c"bitmapImageRepForCachingDisplayInRect:"), r)
+        Apple.cache(v, Apple.sel(c"cacheDisplayInRect:toBitmapImageRep:"), r, b)
+        let d = msg_two(b, Apple.sel(c"representationUsingType:properties:"), num(4), make(c"NSDictionary"))
+        return msg_two(d, Apple.sel(c"writeToFile:atomically:"), string(path), num(1)).raw != 0
+    }
+    let _ = get(v, c"layoutIfNeeded")
+    provide { Graphics } {
+        let space = Graphics.rgb()
+        defer Graphics.release(space)
+        let ctx = Graphics.bitmap(nil(), r.w.to_u64(), r.h.to_u64(), 8, 0, space, 1)
+        if ctx == nil() { return false }
+        defer Graphics.release(ctx)
+        Graphics.translate(ctx, 0.0, r.h)
+        Graphics.scale(ctx, 1.0, -1.0)
+        set(get(v, c"layer"), c"renderInContext:", ctx)
+        let img = Graphics.image(ctx)
+        if img == nil() { return false }
+        defer Graphics.release(img)
+        let dest = Graphics.destination(file(path), string("public.png"), 1, nil())
+        if dest == nil() { return false }
+        defer Graphics.release(dest)
+        Graphics.add_image(dest, img, nil())
+        Graphics.finish(dest)
+    }
+}

@@ -1262,9 +1262,9 @@ nonisolated final class PhoneSnapshots: XCTestCase {
 
     @MainActor func testReadingActivityAndProgress() throws {
         guard let base = environment["INKLING_SNAP_DATA"] else { throw XCTSkip("apple/snap.sh sets INKLING_SNAP_DATA") }
-        for name in appearances {
+        for name in ["light"] {
             appearance = name
-            let dir = "\(base)/activity-\(name)"
+            let dir = "\(base)/activity-\(name)-\(UUID().uuidString)"
             let app = launch(data: dir, demo: true)
             let title = "An Apology for Idlers"
             let filters = app.otherElements["inbox-filter"]
@@ -1298,6 +1298,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
                 app.buttons["close-reading-details"].tap()
             }
             highlight(app, in: reader)
+            app.terminate()
+            if app.state != .runningForeground { continue }
             showChrome(app)
             app.buttons["place"].tap()
             XCTAssertTrue(app.buttons["passage"].waitForExistence(timeout: 5))

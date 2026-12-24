@@ -1,0 +1,311 @@
+namespace app
+
+pub fn source_kinds() -> Vec<sources.SourceKind> { [.Readwise,.Notion,.Raindrop,.Bookmarks,.Files,.LessWrong,.Substack,.Rss,.Newsletters,.Share,.Feeds] }
+pub fn source_form(f: Form) -> f64 needs { native.Apple } {
+    let kinds = source_kinds()
+    let cat = source_catalog(f.db)
+    let nav = native.get(native.get(navigator(f.root),c"topViewController"),c"navigationItem")
+    let can_refresh = for connection in cat.connections { if connection.kind.refreshable() { break true } } else { false }
+    let control = if value(f.db,"sources.busy") > 0.0 { bar_button(f.root,"sources-stop","Stop","stop",766) }
+        else if can_refresh { bar_button(f.root,"sources-refresh","Refresh sources","arrow.clockwise",740) }
+        else { native.nil() }
+    native.set(nav,c"setRightBarButtonItem:",control)
+    let y = 0.0f64
+    let heading = std.f64.ceil(native.scaled_size(12.5)*1.2)
+    let problem = native.text(node(f.db,"sources.problem"))
+    if !problem.is_empty() { let _ = f.words(problem,y,58.0,true); y += 58.0 }
+    if !cat.connections.is_empty() {
+        f.heading("Your sources",y+24.0,heading)
+        y += 28.0+heading
+        for c in cat.connections {
+            let count = cat.items_for(c.id).len()
+            let detail = c.problem.clone() ?? (if count == 1 { "1 item" } else { "$count items" })
+            let b = f.row(c.name,"square.stack.3d.up",detail,"source-open-${c.kind.raw()}",741,y)
+            native.Apple.associate(b,native.Apple.sel(c"inkValue"),native.string(c.id),1)
+            y += 48.0
+        }
+    }
+    if !cat.notebooks.is_empty() { let _ = f.row("Imported highlights","quote.opening","","imported-highlights",749,y); y += 48.0 }
+    for i in 0u64..9 {
+        if i == 0 || i == 5 { f.heading(if i == 0 { "Import" } else { "Follow" },y+24.0,heading); y += 28.0+heading }
+        let kind = kinds[i]
+        if kind.needs_token() && native.send(node(f.db,"sources.connections"),c"containsObject:",native.string(kind.raw())).bits() != 0 { continue }
+        let symbol = ["books.vertical","tablecells","drop","bookmark","folder","lightbulb","newspaper","dot.radiowaves.left.and.right","envelope"][i].clone()
+        let _ = f.row(kind.title(),symbol,"","source-add-${kind.raw()}",730+i,y)
+        y += 48.0
+    }
+    f.rule(y)
+    let _ = f.row("Where saves go","tray.and.arrow.down","","sources-routing",739,y+24.0)
+    y+76.0
+}
+pub fn reading_form(f: Form,key: str) -> f64 needs { native.Apple } {
+    let y = if native.phone() && key == "archive" { 4.0f64 } else { 12.0 }
+    let rows = node(f.db,"profile.$key")
+    let group = native.make(c"NSMutableArray")
+    let pushed = native.phone() && !route(f.root).is_empty()
+    let search = pushed && value(f.db,"profile.searching") > 0.0
+    if pushed {
+        let action = bar_button(f.root,"profile-search-toggle",if search { "Close Search" } else { "Search" },if search { "xmark" } else { "magnifyingglass" },646)
+        native.set(native.get(top(f.root),c"navigationItem"),c"setRightBarButtonItem:",action)
+    }
+    if search {
+        let field = f.field(if key == "archive" { "Titles, authors and sites" } else { "Passages, titles, authors and sites" },"profile-search",false,y)
+        native.identify(field,"list-search","Search")
+        native.Apple.associate(field,native.Apple.sel(c"inkGroup"),group,1)
+        native.observe(f.root,c"profileSearch:","UITextFieldTextDidChangeNotification",field)
+        y += 58.0
+    }
+    if !native.phone() {
+        let field = node(f.db,"settings.${key}Search")
+        native.Apple.associate(field,native.Apple.sel(c"inkGroup"),group,1)
+    }
+    if native.phone() && key == "highlights" && !source_catalog(f.db).notebooks.is_empty() {
+        let _ = f.row("Imported highlights","quote.opening","","imported-highlights",749,y)
+        y += 52.0
+    }
+    let start = y
+    let measure = if native.phone() && key == "archive" { native.make(c"UILabel") } else { native.nil() }
+    for i in 0u64..native.get(rows,c"count").bits() {
+        let item = native.send(rows,c"objectAtIndex:",native.num(i))
+        let name = native.text(node(item,"title"))
+        let h = if key == "archive" { if native.phone() { phone_row_height(value(f.db,"size"))+title_wrap(measure,node(item,"title"),f.w,value(f.db,"size"),false) } else { 64.0 } } else { 108.0 }
+        let panel = box(f.db,f.doc,"profile.result")
+        place(panel,0.0,y,f.w,h)
+        let part = Form { root: f.root,db: f.db,doc: panel,w: f.w,p: f.p.clone() }
+        native.Apple.associate(panel,native.Apple.sel(c"inkSearch"),native.string("$name ${native.text(node(item,"words"))} ${native.text(node(item,"author"))} ${native.text(node(item,"source"))}"),1)
+        native.Apple.associate(panel,native.Apple.sel(c"inkStart"),native.number(start),1)
+        native.set(group,c"addObject:",panel)
+        if key == "archive" {
+            archive_entry(part,item,h)
+            if !native.phone() && i+1 == native.get(rows,c"count").bits() { hidden(node(f.db,"profile.archiveRule"),true) }
+        } else {
+            let _ = part.words(name,0.0,32.0,true)
+            let words = native.text(node(item,"words"))
+            style(part.words(words,32.0,72.0,false),"SourceSerif4-Regular",18.0,f.p.ink)
+            let passage = part.action("","saved-passage",759,32.0)
+            place(passage,16.0,32.0,f.w-32.0,72.0)
+            let clear = native.get(native.platform(c"NSColor",c"UIColor"),c"clearColor")
+            if native.phone() {
+                native.set(passage,c"setBackgroundColor:",clear)
+                native.set(passage,c"setMenu:",reader_copy_menu("Copy Quote",reader_quote_for_item(f.db,native.text(node(item,"id")),name,words)))
+            } else {
+                native.set(native.get(passage,c"layer"),c"setBackgroundColor:",native.get(clear,c"CGColor"))
+            }
+            native.identify(passage,"saved-passage",words)
+            native.Apple.associate(passage,native.Apple.sel(c"inkValue"),native.string("$i"),1)
+        }
+        y += h
+    }
+    if !native.phone() && y == start {
+        let icon = image(f.db,f.doc,"profile.empty",if key == "archive" { "archivebox" } else { "bookmark" },true)
+        native.set(icon,c"setContentTintColor:",native.color(f.p.muted))
+        place(icon,f.w/2.0-21.0,144.0,42.0,42.0)
+        let title = f.words(if key == "archive" { "Nothing archived yet" } else { "No highlights yet" },205.0,36.0,false)
+        style(title,"Inter-SemiBold",17.0,f.p.ink)
+        native.set(title,c"setAlignment:",native.num(1))
+    } else if y == start && y < 40.0 {
+        let middle = (value(f.db,"foot")-value(f.db,"top"))/2.0
+        let icon = image(f.db,f.doc,"profile.empty",if key == "archive" { "archivebox" } else { "bookmark" },true)
+        native.set(icon,c"setTintColor:",native.color(f.p.muted))
+        place(icon,f.w/2.0-25.0,middle-54.0,50.0,50.0)
+        let title = f.words(if key == "archive" { "Nothing archived yet" } else { "No highlights yet" },middle+6.0,38.0,false)
+        style(title,"Inter-SemiBold",20.0,f.p.ink)
+        native.set(title,c"setTextAlignment:",native.num(1))
+        y = middle+52.0
+    }
+    y
+}
+pub fn source_catalog(db: native.Obj) -> sources.SourceCatalog needs { native.Apple } {
+    sources.SourceCatalog.from_json(native.text(node(db,"sources.catalog"))) ?? sources.SourceCatalog.new()
+}
+pub fn selected_source(db: native.Obj) -> Option<sources.SourceConnection> needs { native.Apple } {
+    let id = native.text(node(db,"sources.id"))
+    let cat = source_catalog(db)
+    for c in cat.connections { if c.id == id { return .Some(c.clone()) } }
+    .None
+}
+pub fn setup_form(f: Form,edit: bool) -> f64 needs { native.Apple } {
+    let db = f.db
+    let kind = source_kinds()[value(db,"sources.kind").to_u64()]
+    let y = 14.0f64
+    if edit { f.done() }
+    else {
+        if kind == .LessWrong { let _ = f.row("Feed","",["Curated","Frontpage","Author","Topic"][value(db,"sources.feed").to_u64()],"source-feed-type",760,y); y += 52.0 }
+        if kind == .Bookmarks { let _ = f.action("Choose bookmarks","choose-bookmarks",765,y); y += 52.0 }
+        if kind == .Notion || kind == .Substack || kind == .Rss || (kind == .LessWrong && value(db,"sources.feed") >= 2.0) {
+            let field = f.field(if kind == .Notion { "Database link or ID" } else { "Site or feed address" },"source-address",false,y)
+            native.observe(f.root,c"sourceChanged:","UITextFieldTextDidChangeNotification",field)
+            y += 56.0
+        }
+        if kind.needs_token() {
+            let field = f.field("Access token","source-token",true,y)
+            native.observe(f.root,c"sourceChanged:","UITextFieldTextDidChangeNotification",field)
+            y += 48.0
+            let index = value(db,"sources.kind").to_u64()
+            let help = ["Get a Readwise token","Manage Notion connections","Open Raindrop integrations"][index].clone()
+            let icon = image(db,f.doc,"sources.helpGlyph","arrow.up.right.square",true)
+            native.set(icon,c"setTintColor:",native.color(f.p.ink))
+            place(icon,20.0,y+13.0,20.0,20.0)
+            place(f.words(help,y,46.0,false),54.0,y,f.w-74.0,46.0)
+            let action = f.action("","source-help",768,y)
+            native.set(action,c"setAccessibilityLabel:",native.string(help))
+            native.set(action,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+            y += 50.0
+            let instructions = [
+                "Import all saved Reader items and highlights, including Kindle highlights. Archived items stay archived. Your token stays in this iPhone’s Keychain.",
+                "Give your Notion connection read access to the database. Inkling imports web links and keeps the token in Keychain.",
+                "Use a personal test token from your Raindrop app settings. Inkling keeps it in Keychain and imports links with collections and tags.",
+            ][index].clone()
+            let caption = f.words(instructions,y,92.0,true)
+            native.set(caption,c"setFont:",native.font("Inter-Regular",12.5))
+            let size = native.Apple.fit(caption,native.Apple.sel(c"sizeThatFits:"),native.Size { w: f.w-40.0,h: 4096.0 })
+            place(caption,20.0,y,f.w-40.0,size.h)
+            y += size.h+24.0
+        }
+    }
+    let picker = f.row(if edit { "New items" } else { "Save to" },"",["By type","Inbox","Library"][value(db,"sources.dest").to_u64()],"source-destination",742,y)
+    native.put(db,"sources.picker",picker)
+    y += 52.0
+    if kind.refreshable() { f.toggle("Update on open","source-automatic",746,value(db,"sources.manual") == 0.0,y); y += 52.0 }
+    if kind == .Readwise { f.toggle("Send progress to Reader","source-send-progress",747,value(db,"sources.progress") > 0.0,y); y += 52.0 }
+    if edit {
+        let _ = f.action(if kind.subscription() { "Unfollow" } else { "Disconnect" },"source-disconnect",752,y+16.0)
+        let message = "Saved items and highlights stay in Inkling."
+        native.identify(f.words(message,y+68.0,52.0,true),"disconnect-explanation",message)
+        native.put(db,"sources.errorLabel",f.words("",y+120.0,72.0,true))
+        return y+196.0
+    }
+    let submit = f.action(if kind.subscription() { "Follow" } else if kind == .Bookmarks { "Import bookmarks" } else { "Connect & import" },"source-connect",748,y+18.0)
+    native.put(db,"sources.submit",submit)
+    native.put(db,"sources.errorLabel",f.words("",y+72.0,88.0,true))
+    validate_source(db)
+    y+168.0
+}
+pub fn validate_source(db: native.Obj) needs { native.Apple } {
+    let kind = source_kinds()[value(db,"sources.kind").to_u64()]
+    let address = kind == .Rss || kind == .Substack || kind == .Notion || (kind == .LessWrong && value(db,"sources.feed") >= 2.0)
+    let valid = (!kind.needs_token() || !input_text(db,"source-token").is_empty()) && (!address || !input_text(db,"source-address").is_empty()) && (kind != .Bookmarks || node(db,"sources.file") != native.nil())
+    native.set(node(db,"sources.submit"),c"setEnabled:",native.num(if valid && value(db,"sources.submitting") == 0.0 { 1 } else { 0 }))
+}
+
+pub fn source_items(f: Form) -> f64 needs { native.Apple } {
+    let db = f.db
+    let cat = source_catalog(db)
+    let .Some(c) = selected_source(db) else { return 0.0 }
+    let bar = native.make(c"NSMutableArray")
+    native.set(bar,c"addObject:",bar_button(f.root,"source-settings","Source settings","slider.horizontal.3",750))
+    native.set(bar,c"addObject:",bar_button(f.root,"source-search","Search","magnifyingglass",754))
+    native.set(native.get(top(f.root),c"navigationItem"),c"setRightBarButtonItems:",bar)
+    let y = 8.0f64
+    if value(db,"sources.search") > 0.0 {
+        let field = f.field("Titles, authors and tags","list-search",false,y)
+        place(field,20.0,y,f.w-135.0,44.0)
+        place(f.action("Close","close-search",755,y),f.w-104.0,y,84.0,44.0)
+        native.observe(f.root,c"itemSearch:","UITextFieldTextDidChangeNotification",field)
+        y += 52.0
+    }
+    if c.problem is .Some(issue) { let _ = f.words(issue,y,64.0,true); y += 66.0 }
+    let tag = native.text(node(db,"sources.tag"))
+    let tags = native.make(c"NSMutableOrderedSet")
+    let ids = cat.items_for(c.id)
+    for id in ids { for label in cat.tags_for(c.id,id) { native.set(tags,c"addObject:",native.string(label)) } }
+    native.put(db,"sources.tags",tags)
+    if native.get(tags,c"count").bits() > 0 { place(f.action(if tag.is_empty() { "All tags" } else { tag.clone() },"source-tags",756,y),20.0,y,145.0,44.0) }
+    if c.kind.refreshable() { place(f.action("Refresh","source-refresh",751,y),f.w-145.0,y,125.0,44.0) }
+    y += 54.0
+    if !cat.notebooks.is_empty() { let _ = f.row("Imported highlights","quote.opening","","imported-highlights",749,y); y += 52.0 }
+    let all = node(db,"sources.all")
+    let rows = native.make(c"NSMutableArray")
+    native.put(db,"sources.rows",rows)
+    save(db,"sources.rowY",y)
+    for status in 0u64..2 {
+        for i in 0u64..native.get(all,c"count").bits() {
+            let item = native.send(all,c"objectAtIndex:",native.num(i))
+            let id = native.text(node(item,"id"))
+            if !ids.contains(id) || value(item,"archived") != status.to_f64() { continue }
+            let labels = cat.tags_for(c.id,id)
+            if !tag.is_empty() && !labels.contains(tag) { continue }
+            let title = native.text(node(item,"title"))
+            let row = f.action(title,"item-$title",757,y)
+            native.Apple.associate(row,native.Apple.sel(c"inkValue"),node(item,"id"),1)
+            native.Apple.associate(row,native.Apple.sel(c"inkSearch"),native.string("$title ${native.text(node(item,"author"))} ${native.text(node(item,"source"))} ${std.text.join(labels," ")}"),1)
+            native.set(rows,c"addObject:",row)
+            y += 52.0
+        }
+    }
+    y
+}
+pub fn filter_source(db: native.Obj) needs { native.Apple } {
+    let needle = native.string(input_text(db,"list-search"))
+    let rows = node(db,"sources.rows")
+    let y = value(db,"sources.rowY")
+    for i in 0u64..native.get(rows,c"count").bits() {
+        let row = native.send(rows,c"objectAtIndex:",native.num(i))
+        let show = native.get(needle,c"length").bits() == 0 || native.send(native.Apple.associated(row,native.Apple.sel(c"inkSearch")),c"localizedStandardContainsString:",needle).bits() != 0
+        hidden(row,!show)
+        if show { place(row,20.0,y,bounds(row).w,44.0); y += 52.0 }
+    }
+}
+
+pub fn notebooks(f: Form,single: bool) -> f64 needs { native.Apple } {
+    let cat = source_catalog(f.db)
+    let y = 12.0f64
+    for id in cat.notebooks.keys_view() {
+        let .Some(book) = cat.notebooks.get_cloned(id) else { continue }
+        if !single {
+            let row = f.row(book.title,"quote.opening","${book.marks.len()} highlights","notebook",758,y)
+            native.Apple.associate(row,native.Apple.sel(c"inkValue"),native.string(id),1)
+            y += 52.0
+        } else if native.text(node(f.db,"sources.book")) == id {
+            style(f.words(book.title,y,66.0,false),"SourceSerif4-Semibold",25.0,f.p.ink)
+            y += 76.0
+            let resolved = node(f.db,"sources.passages")
+            let count = native.get(resolved,c"count").bits()
+            for mi in 0u64..book.marks.len() {
+                let mark = book.marks[mi]
+                let payload = if mi < count { native.text(native.send(resolved,c"objectAtIndex:",native.num(mi))) } else { "" }
+                if !payload.is_empty() {
+                    let jump = f.action(mark.text,"imported-passage",759,y)
+                    native.Apple.associate(jump,native.Apple.sel(c"inkValue"),native.string(payload),1)
+                    if native.phone() { native.set(jump,c"setMenu:",reader_copy_menu("Copy",mark.text)) }
+                } else { style(f.words(mark.text,y,60.0,false),"SourceSerif4-Regular",18.0,f.p.ink) }
+                y += 66.0
+                if mark.note is .Some(note) { let _ = f.words(note,y,56.0,true); y += 60.0 }
+            }
+        }
+    }
+    y
+}
+
+pub fn activity(f: Form) -> f64 needs { native.Apple } {
+    let history = sources.ReadingHistory.from_json(native.text(node(f.db,"profile.history"))) ?? sources.ReadingHistory.new()
+    let now = sources.Date.from_unix_f64(native.Apple.d(native.get(native.Apple.cls(c"NSDate"),c"date"),native.Apple.sel(c"timeIntervalSince1970")))
+    let zone = native.get(native.Apple.cls(c"NSTimeZone"),c"localTimeZone")
+    let tz = sources.TimeZone.fixed(native.get(zone,c"secondsFromGMT").bits().to_i64().to_i32())
+    let chosen = if node(f.db,"profile.day") == native.nil() { 6u64 } else { value(f.db,"profile.day").to_u64() }
+    let _ = f.words("Last seven days",10.0,38.0,true)
+    let w = (f.w-32.0)/7.0
+    let day = sources.ReadingDay.new()
+    for i in 0u64..7 {
+        let date = now.add_whole_seconds((i.to_i64()-6)*86400)
+        let d = history.day(date,tz)
+        let (_,_,number) = tz.local_ymd(date)
+        let b = f.action("$number","activity-day-$i",633+i,48.0)
+        place(b,16.0+w*i.to_f64(),48.0,w,48.0)
+        tint(b,f.p,i == chosen)
+        if i == chosen { day = d.clone() }
+    }
+    let minutes = (day.seconds()/60.0).to_u64()
+    let _ = f.words("$minutes minutes read",116.0,48.0,false)
+    let rows = node(f.db,"sources.all")
+    let y = 178.0f64
+    for i in 0u64..native.get(rows,c"count").bits() {
+        let item = native.send(rows,c"objectAtIndex:",native.num(i))
+        let id = native.text(node(item,"id"))
+        let .Some(t) = day.by_item.get_cloned(id) else { continue }
+        let row = f.row(native.text(node(item,"title")),"","${(t/60.0).to_u64()} min","activity-item-$id",757,y)
+        native.Apple.associate(row,native.Apple.sel(c"inkValue"),node(item,"id"),1)
+        y += 52.0
+    }
+    y
+}

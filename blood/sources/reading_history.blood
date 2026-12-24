@@ -1,0 +1,285 @@
+/// Device-local reading activity history, streak tracking, and active session timer,
+/// ported from `ReadingHistory.swift` with exact `reading-activity.json` Codable format.
+namespace sources
+
+/// Only local calendar days, library IDs and elapsed times go on disk. A device
+/// opening another device's synced place has not itself spent any time reading.
+@derive(Eq, Show)
+pub struct ReadingDay {
+    by_item: Map<str, f64> = Map.new<str, f64>()
+    finished: Set<str> = Set.new<str>()
+}
+
+pub fn ReadingDay.new() -> ReadingDay {
+    ReadingDay {}
+}
+
+pub fn ReadingDay.seconds(d: ReadingDay) -> f64 {
+    let total = 0.0
+    let keys = d.by_item.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len {
+        if d.by_item.get_view(keys[i]) is .Some(v) {
+            total += v
+        }
+        i += 1u64
+    }
+    total
+}
+
+@derive(Eq, Show)
+pub struct ReadingHistory {
+    days: Map<i64, ReadingDay> = Map.new<i64, ReadingDay>()
+}
+
+const READING_HISTORY_FILENAME: str = "reading-activity.json"
+
+pub fn ReadingHistory.new() -> ReadingHistory {
+    ReadingHistory {}
+}
+
+pub fn ReadingHistory.load(folder: str) -> ReadingHistory needs { std.sys.Fs } fails { SourceFailure } {
+    let path = std.path.join(folder, READING_HISTORY_FILENAME)
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } if kind == std.sys.IoKind.NotFound => return ReadingHistory.new(),
+        _ => fail SourceFailure { message: "Could not read reading-activity.json." },
+    }
+    ReadingHistory.from_json(bytes)?
+}
+
+pub fn ReadingHistory.save(h: ReadingHistory, folder: str) needs { std.sys.Fs } fails { SourceFailure } {
+    let path = std.path.join(folder, READING_HISTORY_FILENAME)
+    try {
+        std.sys.Fs.write_atomic(path, h.to_json())?
+    } catch {
+        std.sys.IoError { .. } => fail SourceFailure { message: "Could not save reading-activity.json." },
+    }
+}
+
+pub fn ReadingHistory.day(h: ReadingHistory, date: Date, tz: TimeZone) -> ReadingDay {
+    let k = tz.day_key(date)
+    h.days.get_cloned(k) ?? ReadingDay.new()
+}
+
+pub fn ReadingHistory.seconds_for(h: ReadingHistory, item: str) -> f64 {
+    let total = 0.0
+    let keys = h.days.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len {
+        if h.days.get_view(keys[i]) is .Some(d) {
+            if d.by_item.get_view(item) is .Some(v) {
+                total += v
+            }
+        }
+        i += 1u64
+    }
+    total
+}
+
+pub fn ReadingHistory.streak(h: ReadingHistory, through: Date, goal_minutes: i64, tz: TimeZone) -> i64 {
+    let goal = if goal_minutes < 1i64 { 1i64 } else { goal_minutes }
+    let threshold = goal.to_f64() * 60.0
+    // Yesterday's streak stays alive until the end of today.
+    let date = tz.start_of_day(through)
+    if h.day(date, tz).seconds() < threshold {
+        date = tz.add_days(date, -1i64)
+    }
+    let count: i64 = 0i64
+    let max_days: i64 = 100_000i64
+    while count < max_days && h.day(date, tz).seconds() >= threshold {
+        count += 1i64
+        date = tz.add_days(date, -1i64)
+    }
+    count
+}
+
+pub fn ReadingHistory.finish(mut h: ReadingHistory, item: str, on: Date, tz: TimeZone) {
+    let k = tz.day_key(on)
+    let d = h.days.get_cloned(k) ?? ReadingDay.new()
+    let _ = d.finished.insert(item.clone())
+    h.days.insert(k, move d)
+}
+
+pub fn ReadingHistory.add_interval(mut h: ReadingHistory, item: str, start: Date, end: Date, tz: TimeZone) {
+    let cursor = start
+    let guard_steps: u64 = 0u64
+    while cursor < end && guard_steps < 10_000u64 {
+        guard_steps += 1u64
+        let day_end = tz.next_day_start(cursor)
+        let stop = if day_end < end { day_end } else { end }
+        if stop <= cursor { break }
+        let k = tz.day_key(cursor)
+        let d = h.days.get_cloned(k) ?? ReadingDay.new()
+        let prev = d.by_item.get_cloned(item) ?? 0.0
+        d.by_item.insert(item.clone(), prev + Date.diff_seconds(stop, cursor))
+        h.days.insert(k, move d)
+        cursor = stop
+    }
+}
+
+// MARK: - Swift Codable-compatible JSON for `reading-activity.json`
+
+/// Encodes `ReadingHistory` in Swift `JSONEncoder` format:
+/// `{"days":{"20261101":{"byItem":{"book":60},"finished":[]},...}}`
+/// (`Int` conforms to `CodingKeyRepresentable`, so `[Int: Day]` encodes as a JSON object).
+pub fn ReadingHistory.to_json(h: ReadingHistory) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"days\":{")
+    let keys = h.days.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len {
+        let k = keys[i]
+        let ks = ""
+        std.text.push_i64(mut ks, k)
+        json_push_key(mut out, i == 0u64, ks)
+        let d = h.days.get_cloned(k) ?? ReadingDay.new()
+        encode_reading_day(mut out, d)
+        i += 1u64
+    }
+    out.push_str("}}")
+    std.bytes.Bytes.into_str(move out) ?? "{\"days\":{}}"
+}
+
+fn encode_reading_day(mut out: std.bytes.Bytes, d: ReadingDay) {
+    out.push_str("{\"byItem\":{")
+    let ks = d.by_item.keys_view()
+    let i: u64 = 0u64
+    while i < ks.len {
+        if d.by_item.get_view(ks[i]) is .Some(v) {
+            json_push_key(mut out, i == 0u64, ks[i])
+            json_push_f64(mut out, v)
+        }
+        i += 1u64
+    }
+    out.push_str("},\"finished\":[")
+    let fv = d.finished.items_view()
+    let fi: u64 = 0u64
+    while fi < fv.len {
+        if fi > 0u64 { out.push_byte(',') }
+        json_push_str(mut out, fv[fi])
+        fi += 1u64
+    }
+    out.push_str("]}")
+}
+
+pub fn ReadingHistory.from_json(data: [u8]) -> ReadingHistory fails { SourceFailure } {
+    let root = try {
+        json_decode_value(data)?
+    } catch {
+        std.json.Bad { .. } => fail SourceFailure { message: "Invalid reading-activity.json." },
+    }
+    let h = ReadingHistory.new()
+    let .Some(days_v) = root.get_view("days") else {
+        fail SourceFailure { message: "Missing days in reading-activity.json." }
+    }
+    match days_v {
+        .List { items } => {
+            if items.len() % 2u64 != 0u64 {
+                fail SourceFailure { message: "Malformed days array in reading-activity.json." }
+            }
+            let i: u64 = 0u64
+            while i < items.len() {
+                let .Some(k) = json_i64(items[i]) else {
+                    fail SourceFailure { message: "Invalid day key in reading-activity.json." }
+                }
+                let day = decode_reading_day(items[i + 1u64])?
+                h.days.insert(k, move day)
+                i += 2u64
+            }
+        },
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let k = try {
+                    std.num.parse_i64(keys[i])?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail SourceFailure { message: "Invalid day key." },
+                }
+                let day = decode_reading_day(values[i])?
+                h.days.insert(k, move day)
+                i += 1u64
+            }
+        },
+        _ => fail SourceFailure { message: "Invalid days in reading-activity.json." },
+    }
+    h
+}
+
+fn decode_reading_day(v: std.json.Value) -> ReadingDay fails { SourceFailure } {
+    let d = ReadingDay.new()
+    if v.get_view("byItem") is .Some(bv) {
+        match bv {
+            .Object { keys, values } => {
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    let .Some(secs) = json_f64(values[i]) else {
+                        fail SourceFailure { message: "Invalid seconds in reading-activity.json." }
+                    }
+                    d.by_item.insert(keys[i].clone(), secs)
+                    i += 1u64
+                }
+            },
+            _ => fail SourceFailure { message: "Invalid byItem in reading-activity.json." },
+        }
+    }
+    if v.get_view("finished") is .Some(fv) {
+        match fv {
+            .List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let .Some(id) = json_str(items[i]) else {
+                        fail SourceFailure { message: "Invalid finished item in reading-activity.json." }
+                    }
+                    let _ = d.finished.insert(id)
+                    i += 1u64
+                }
+            },
+            _ => fail SourceFailure { message: "Invalid finished list in reading-activity.json." },
+        }
+    }
+    d
+}
+
+// MARK: - ReadingSession
+
+const SESSION_IDLE_NS: i64 = 120_000_000_000i64
+
+/// A session exists only while a fully laid-out reader is in the foreground.
+/// The monotonic clock measures time. The wall clock only chooses the day.
+@derive(Eq, Show)
+pub struct ReadingSession {
+    item: str
+    cursor_ns: i64
+    deadline_ns: i64
+}
+
+pub fn ReadingSession.new(item: str, now_ns: i64) -> ReadingSession {
+    ReadingSession {
+        item: item.clone(),
+        cursor_ns: now_ns,
+        deadline_ns: now_ns + SESSION_IDLE_NS,
+    }
+}
+
+pub fn ReadingSession.record(
+    mut s: ReadingSession,
+    mut history: ReadingHistory,
+    now_ns: i64,
+    date: Date,
+    tz: TimeZone,
+    interacted: bool,
+) -> bool {
+    let stop_ns = if now_ns < s.deadline_ns { now_ns } else { s.deadline_ns }
+    let start_ns = s.cursor_ns
+    s.cursor_ns = now_ns
+    if interacted {
+        s.deadline_ns = now_ns + SESSION_IDLE_NS
+    }
+    if start_ns >= stop_ns { return false }
+    let wall_start = date.add_seconds((start_ns - now_ns).to_f64() / 1_000_000_000.0)
+    let wall_stop = date.add_seconds((stop_ns - now_ns).to_f64() / 1_000_000_000.0)
+    history.add_interval(s.item, wall_start, wall_stop, tz)
+    true
+}

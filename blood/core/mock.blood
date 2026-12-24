@@ -1,0 +1,41 @@
+namespace core.mock
+
+pub struct State {
+    status: u16 = 200, chunks: Vec<Vec<u8>> = [], at: u64 = 0
+    seen: Option<host.Request> = .None, closed: u64 = 0
+    events: Vec<core.ai.AiEvent> = [], cancel_first: bool = false
+}
+pub service Control {
+    fn snapshot() -> State;
+}
+pub layer Replay(cell: std.sync.Shared<std.sync.Mutex<State>>): host.Http, core.ai.Events, Control {
+    fn snapshot() -> State { std.sync.Shared.with_mutex(cell) { mut state => state.clone() } }
+    fn send(_req: host.Request) -> host.Response fails { host.HttpError } { fail .Offline }
+    fn open(req: host.Request) -> host.Opened fails { host.HttpError } {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+        if state.status == 0 { fail .Offline }
+        state.seen = .Some(req.clone())
+        host.Opened { id: 1, status: state.status }
+        }
+    }
+    fn read(_id: u64) -> Vec<u8> {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+        if state.at >= state.chunks.len() { [] } else {
+        state.at += 1
+        state.chunks[state.at-1].clone()
+        } }
+    }
+    fn close(_id: u64) { std.sync.Shared.with_mutex(cell) { mut state => state.closed += 1 } }
+    fn cancelled() -> bool { std.sync.Shared.with_mutex(cell) { mut state => state.cancel_first && !state.events.is_empty() } }
+    fn emit(event: core.ai.AiEvent) { std.sync.Shared.with_mutex(cell) { mut state => state.events.push(event.clone()) } }
+}
+
+pub fn run(backend: core.ai.Backend, state: State) -> State {
+    let b = backend.clone()
+    let copy = std.sync.Shared.new_mutex(state.clone())
+    defer std.sync.Shared.release_mutex(move copy)
+    provide { Replay(copy), std.sys.Clock.Fixed } {
+        core.ai.start(core.ai.Prompt { system: "Be brief.", user: "Once" },b)
+        Control.snapshot()
+    }
+}

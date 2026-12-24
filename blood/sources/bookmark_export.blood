@@ -1,0 +1,1089 @@
+/// Parses bookmark and read-it-later exports (Instapaper/Raindrop/Pocket CSV, Netscape HTML
+/// bookmarks, and plain URL lists) into deduplicated `SourceEntry` values without network or UI.
+/// Ported from `BookmarkExport.swift`.
+namespace sources
+
+@derive(Copy, Eq, Show)
+pub enum BookmarkExportError {
+    TooLarge
+    InvalidUtf8
+}
+
+pub const BOOKMARK_MAX_BYTES: u64 = 25u64 * 1024u64 * 1024u64
+pub const BOOKMARK_MAX_ENTRIES: u64 = 20_000u64
+
+const MAX_CSV_COLUMNS: u64 = 128u64
+const MAX_FIELD_BYTES: u64 = 64u64 * 1024u64
+const MAX_URL_LENGTH: u64 = 4_096u64
+const MAX_TITLE_SCALARS: u64 = 512u64
+const MAX_COLLECTION_SCALARS: u64 = 256u64
+const MAX_TAGS_PER_ENTRY: u64 = 32u64
+const MAX_TAG_SCALARS: u64 = 64u64
+const MAX_NESTING_DEPTH: u64 = 64u64
+
+pub fn bookmark_export_parse(data: [u8]) -> Vec<SourceEntry> needs { host.Hash, std.sys.Random } fails { BookmarkExportError, std.sys.IoError } {
+    if data.len > BOOKMARK_MAX_BYTES {
+        fail BookmarkExportError.TooLarge
+    }
+
+    let payload_start: u64 = if data.len >= 3u64 && data[0] == 0xefu8 && data[1] == 0xbbu8 && data[2] == 0xbfu8 {
+        3u64
+    } else {
+        0u64
+    }
+    let slice = data[payload_start..data.len]
+    let text: str = try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { .. } => fail BookmarkExportError.InvalidUtf8,
+    }
+
+    let b: [u8] = text
+    let first = skip_ascii_ws(b, 0u64)
+    if first >= b.len {
+        return []
+    }
+
+    let store = EntryStore.new()?
+    if b[first] == '<' {
+        parse_html_bookmarks(b, first, mut store)?
+    } else {
+        match detect_csv_header(b) {
+            .Some((delim, header, body_start)) => parse_csv_bookmarks(b, body_start, delim, header, mut store)?,
+            .None => parse_plain_text_bookmarks(b, mut store)?,
+        }
+    }
+    store.entries
+}
+
+// MARK: - Storage & Deduplication
+
+struct EntryStore {
+    entries: Vec<SourceEntry>
+    has_explicit_title: Vec<bool>
+    index_by_id: std.SecureMap<str, u64>
+}
+
+fn EntryStore.new() -> EntryStore needs { std.sys.Random } fails { std.sys.IoError } {
+    let index_by_id = std.SecureMap.new<str, u64>()?
+    EntryStore {
+        entries: [],
+        has_explicit_title: [],
+        index_by_id,
+    }
+}
+
+fn EntryStore.is_full(s: EntryStore) -> bool {
+    s.entries.len() >= BOOKMARK_MAX_ENTRIES
+}
+
+fn EntryStore.add(
+    mut s: EntryStore,
+    raw_url: str,
+    raw_title: Option<str>,
+    collection: Option<str>,
+    tags: Vec<str>,
+    archived: bool,
+) needs { host.Hash, std.sys.Random } fails { std.sys.IoError } {
+    let trimmed_url = trim_ws(raw_url)
+    if trimmed_url.is_empty() || trimmed_url.len() > MAX_URL_LENGTH { return }
+    let .Some(article) = SharedArticle.parse(trimmed_url) else { return }
+
+    let id = host.sha256_hex(article.url)
+    let cleaned_title: Option<str> = match raw_title {
+        .Some(t) => normalize_bookmark_text(t, MAX_TITLE_SCALARS),
+        .None => .None,
+    }
+    let explicit = cleaned_title is .Some(_)
+    let title = match cleaned_title {
+        .Some(t) => t,
+        .None => article.url.clone(),
+    }
+    let cleaned_collection: Option<str> = match collection {
+        .Some(c) => normalize_bookmark_text(c, MAX_COLLECTION_SCALARS),
+        .None => .None,
+    }
+    let cleaned_tags = normalize_bookmark_tags(tags)?
+
+    if s.index_by_id.get_cloned_str(id) is .Some(existing_idx) {
+        let existing = s.entries[existing_idx].clone()
+        let upgraded_title = if !s.has_explicit_title[existing_idx] && explicit {
+            s.has_explicit_title[existing_idx] = true
+            title
+        } else {
+            existing.title.clone()
+        }
+        let merged_collection: Option<str> = match existing.collection {
+            .Some(c) => .Some(c.clone()),
+            .None => cleaned_collection,
+        }
+        let merged_archived = existing.archived || archived
+        let merged_tags = existing.tags.clone()
+        if !cleaned_tags.is_empty() && merged_tags.len() < MAX_TAGS_PER_ENTRY {
+            let seen = make_str_set()?
+            let mi: u64 = 0u64
+            while mi < merged_tags.len() {
+                seen.insert(std.text.lower(merged_tags[mi]), true)
+                mi += 1u64
+            }
+            let ci: u64 = 0u64
+            while ci < cleaned_tags.len() && merged_tags.len() < MAX_TAGS_PER_ENTRY {
+                let low = std.text.lower(cleaned_tags[ci])
+                if !seen.contains_str(low) {
+                    seen.insert(move low, true)
+                    merged_tags.push(cleaned_tags[ci].clone())
+                }
+                ci += 1u64
+            }
+        }
+        s.entries[existing_idx] = SourceEntry {
+            id: existing.id,
+            title: upgraded_title,
+            url: existing.url,
+            format: existing.format,
+            channel: existing.channel,
+            author: existing.author,
+            html: existing.html,
+            file_url: existing.file_url,
+            collection: merged_collection,
+            tags: merged_tags,
+            archived: merged_archived,
+            progress: existing.progress,
+            highlights: existing.highlights,
+        }
+        return
+    }
+
+    if s.entries.len() >= BOOKMARK_MAX_ENTRIES { return }
+    let idx = s.entries.len()
+    s.index_by_id.insert(id.clone(), idx)
+    s.has_explicit_title.push(explicit)
+    s.entries.push(SourceEntry {
+        id,
+        title,
+        url: .Some(article.url),
+        collection: cleaned_collection,
+        tags: cleaned_tags,
+        archived,
+    })
+}
+
+fn make_str_set() -> std.SecureMap<str, bool> needs { std.sys.Random } fails { std.sys.IoError } {
+    std.SecureMap.new<str, bool>()?
+}
+
+// MARK: - CSV
+
+@derive(Copy, Eq, Show)
+struct CsvHeader {
+    url: i16
+    title: i16
+    folder: i16
+    tags: i16
+    archived: i16
+    status: i16
+}
+
+fn CsvHeader.needs(h: CsvHeader, col: u64) -> bool {
+    let c = col.to_i16()
+    c == h.url || c == h.title || c == h.folder || c == h.tags || c == h.archived || c == h.status
+}
+
+fn detect_csv_header(b: [u8]) -> Option<(u8, CsvHeader, u64)> {
+    let delims: [u8; 3] = [',', '\t', ';']
+    let di: u64 = 0u64
+    while di < 3u64 {
+        let delim = delims[di]
+        let cursor = skip_blank_lines(b, 0u64)
+        if cursor >= b.len { return .None }
+        let fields = read_csv_header_row(b, mut cursor, delim)
+        if match_csv_header(fields, delim != ',') is .Some(header) {
+            return .Some((delim, header, cursor))
+        }
+        di += 1u64
+    }
+    .None
+}
+
+fn match_csv_header(raw_fields: Vec<str>, require_companion: bool) -> Option<CsvHeader> {
+    let url: i16 = -1i16
+    let title: i16 = -1i16
+    let folder: i16 = -1i16
+    let tags: i16 = -1i16
+    let archived: i16 = -1i16
+    let status: i16 = -1i16
+    let known_count: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < raw_fields.len() {
+        let name = std.text.lower(trim_ws(raw_fields[i]))
+        let idx = i.to_i16()
+        if name == "url" || name == "link" || name == "href" || name == "uri" || name == "address" {
+            if url < 0i16 { url = idx; known_count += 1u64 }
+        } else if name == "title" || name == "name" {
+            if title < 0i16 { title = idx; known_count += 1u64 }
+        } else if name == "folder" || name == "collection" || name == "collections" || name == "group" || name == "category" {
+            if folder < 0i16 { folder = idx; known_count += 1u64 }
+        } else if name == "tags" || name == "tag" || name == "labels" || name == "keywords" {
+            if tags < 0i16 { tags = idx; known_count += 1u64 }
+        } else if name == "archived" || name == "is_archived" {
+            if archived < 0i16 { archived = idx; known_count += 1u64 }
+        } else if name == "status" || name == "state" {
+            if status < 0i16 { status = idx; known_count += 1u64 }
+        } else if name == "selection" || name == "timestamp" || name == "created" || name == "note"
+            || name == "excerpt" || name == "id" || name == "time_added" || name == "cover" || name == "highlights" {
+            known_count += 1u64
+        }
+        i += 1u64
+    }
+
+    if url < 0i16 { return .None }
+    if require_companion && known_count < 2u64 { return .None }
+    .Some(CsvHeader { url, title, folder, tags, archived, status })
+}
+
+fn read_csv_header_row(b: [u8], mut index: u64, delimiter: u8) -> Vec<str> {
+    let fields: Vec<str> = []
+    let buf = std.bytes.Bytes.new()
+    while true {
+        buf.clear()
+        let collect = fields.len() < MAX_CSV_COLUMNS
+        read_csv_field(b, mut index, delimiter, collect, mut buf)
+        if collect {
+            fields.push(std.text.from_utf8_lossy(buf.view_of()))
+        }
+        if index < b.len && b[index] == delimiter {
+            index += 1u64
+            continue
+        }
+        consume_line_break(b, mut index)
+        break
+    }
+    fields
+}
+
+fn parse_csv_bookmarks(
+    b: [u8],
+    start: u64,
+    delimiter: u8,
+    header: CsvHeader,
+    mut store: EntryStore,
+) needs { host.Hash, std.sys.Random } fails { std.sys.IoError } {
+    let index = start
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+
+    while index < b.len && !store.is_full() {
+        index = skip_blank_lines(b, index)
+        if index >= b.len { break }
+
+        let raw_url: Option<str> = .None
+        let raw_title: Option<str> = .None
+        let raw_folder: Option<str> = .None
+        let raw_tags: Option<str> = .None
+        let raw_archived: Option<str> = .None
+        let raw_status: Option<str> = .None
+        let col: u64 = 0u64
+
+        while true {
+            let collect = col < MAX_CSV_COLUMNS && header.needs(col)
+            if collect { buf.clear() }
+            read_csv_field(b, mut index, delimiter, collect, mut buf)
+
+            if collect {
+                let value = std.text.from_utf8_lossy(buf.view_of())
+                let c16 = col.to_i16()
+                if c16 == header.url { raw_url = .Some(value) }
+                else if c16 == header.title { raw_title = .Some(value) }
+                else if c16 == header.folder { raw_folder = .Some(value) }
+                else if c16 == header.tags { raw_tags = .Some(value) }
+                else if c16 == header.archived { raw_archived = .Some(value) }
+                else if c16 == header.status { raw_status = .Some(value) }
+            }
+
+            if index < b.len && b[index] == delimiter {
+                index += 1u64
+                col += 1u64
+                continue
+            }
+            consume_line_break(b, mut index)
+            break
+        }
+
+        let .Some(url_str) = raw_url else { continue }
+        let (collection, archived_in) = classify_folder_string(raw_folder)
+        let archived = archived_in || is_truthy_archived(raw_archived) || is_archived_status(raw_status)
+        let tags: Vec<str> = match raw_tags {
+            .Some(rt) => parse_tag_list(rt)?,
+            .None => [],
+        }
+        store.add(url_str, raw_title, collection, tags, archived)?
+    }
+}
+
+fn read_csv_field(
+    b: [u8],
+    mut index: u64,
+    delimiter: u8,
+    collect: bool,
+    mut buf: std.bytes.Bytes,
+) {
+    let end = b.len
+    if index >= end { return }
+
+    if b[index] == '"' {
+        index += 1u64
+        while index < end {
+            let ch = b[index]
+            if ch == '"' {
+                let next = index + 1u64
+                if next < end && b[next] == '"' {
+                    if collect && buf.len() < MAX_FIELD_BYTES {
+                        buf.push_byte('"')
+                    }
+                    index = next + 1u64
+                } else {
+                    index = next
+                    while index < end {
+                        let tr = b[index]
+                        if tr == delimiter || tr == '\r' || tr == '\n' { break }
+                        index += 1u64
+                    }
+                    return
+                }
+            } else {
+                if collect && buf.len() < MAX_FIELD_BYTES {
+                    buf.push_byte(ch)
+                }
+                index += 1u64
+            }
+        }
+        return
+    }
+
+    while index < end {
+        let ch = b[index]
+        if ch == delimiter || ch == '\r' || ch == '\n' { return }
+        if collect && buf.len() < MAX_FIELD_BYTES {
+            buf.push_byte(ch)
+        }
+        index += 1u64
+    }
+}
+
+// MARK: - Netscape / Instapaper / Pocket HTML Bookmarks
+
+enum HtmlCapture {
+    None
+    Anchor { href: str, tags: Option<str>, buf: std.bytes.Bytes }
+    Heading { level: u8, buf: std.bytes.Bytes }
+}
+
+fn finish_html_capture(
+    mut capture: HtmlCapture,
+    folder_stack: Vec<Option<str>>,
+    mut pending_folder: Option<str>,
+    mut store: EntryStore,
+) needs { host.Hash, std.sys.Random } fails { std.sys.IoError } {
+    let old = std.mem.replace(mut capture, HtmlCapture.None)
+    match old {
+        .None => (),
+        .Anchor { href: raw_href, tags: raw_tags, buf } => {
+            let href = decode_html_entities(raw_href)
+            let raw_title = decode_html_entities(std.text.from_utf8_lossy(buf.view_of()))
+            let tags: Vec<str> = match raw_tags {
+                .Some(t) => parse_tag_list(decode_html_entities(t))?,
+                .None => [],
+            }
+            let (collection, archived) = classify_folder_stack(folder_stack)
+            store.add(href, .Some(raw_title), collection, tags, archived)?
+        },
+        .Heading { level, buf } => {
+            let text = decode_html_entities(std.text.from_utf8_lossy(buf.view_of()))
+            let clean = normalize_bookmark_text(text, MAX_COLLECTION_SCALARS)
+            if level == 1u8 {
+                match clean {
+                    .Some(c) => {
+                        let low = std.text.lower(c)
+                        if low == "bookmarks" || low == "bookmarks menu" {
+                            pending_folder = .None
+                        } else {
+                            pending_folder = .Some(c)
+                        }
+                    },
+                    .None => { pending_folder = .None },
+                }
+            } else {
+                pending_folder = clean
+            }
+        },
+    }
+}
+
+fn append_captured_bytes(mut capture: HtmlCapture, slice: [u8]) {
+    let old = std.mem.replace(mut capture, HtmlCapture.None)
+    capture = match old {
+        .None => HtmlCapture.None,
+        .Anchor { href, tags, buf } => {
+            if buf.len() < MAX_FIELD_BYTES {
+                let rem = MAX_FIELD_BYTES - buf.len()
+                let take = if slice.len < rem { slice.len } else { rem }
+                buf.push_bytes(slice[0..take])
+            }
+            HtmlCapture.Anchor { href, tags, buf }
+        },
+        .Heading { level, buf } => {
+            if buf.len() < MAX_FIELD_BYTES {
+                let rem = MAX_FIELD_BYTES - buf.len()
+                let take = if slice.len < rem { slice.len } else { rem }
+                buf.push_bytes(slice[0..take])
+            }
+            HtmlCapture.Heading { level, buf }
+        },
+    }
+}
+
+fn append_captured_byte(mut capture: HtmlCapture, byte: u8) {
+    let old = std.mem.replace(mut capture, HtmlCapture.None)
+    capture = match old {
+        .None => HtmlCapture.None,
+        .Anchor { href, tags, buf } => {
+            if buf.len() < MAX_FIELD_BYTES { buf.push_byte(byte) }
+            HtmlCapture.Anchor { href, tags, buf }
+        },
+        .Heading { level, buf } => {
+            if buf.len() < MAX_FIELD_BYTES { buf.push_byte(byte) }
+            HtmlCapture.Heading { level, buf }
+        },
+    }
+}
+
+fn parse_html_bookmarks(b: [u8], start: u64, mut store: EntryStore) needs { host.Hash, std.sys.Random } fails { std.sys.IoError } {
+    let end = b.len
+    let index = start
+    let folder_stack: Vec<Option<str>> = []
+    let overflow_depth: u64 = 0u64
+    let pending_folder: Option<str> = .None
+    let capture = HtmlCapture.None
+
+    while index < end && !store.is_full() {
+        if b[index] != '<' {
+            let text_start = index
+            while index < end && b[index] != '<' {
+                index += 1u64
+            }
+            append_captured_bytes(mut capture, b[text_start..index])
+            continue
+        }
+
+        let tag_open = index
+        let after_lt = index + 1u64
+        if after_lt >= end { break }
+
+        let next_b = b[after_lt]
+        if next_b == '!' {
+            if bytes_starts_with(b, tag_open, "<!--") {
+                index = skip_html_comment(b, tag_open)
+            } else {
+                index = skip_until_gt(b, after_lt)
+            }
+            continue
+        }
+        if next_b == '?' {
+            index = skip_until_gt(b, after_lt)
+            continue
+        }
+
+        let cursor = after_lt
+        let is_closing = next_b == '/'
+        if is_closing { cursor += 1u64 }
+
+        let name_start = cursor
+        while cursor < end && is_ascii_tag_name_char(b[cursor]) {
+            cursor += 1u64
+        }
+
+        if name_start == cursor {
+            append_captured_byte(mut capture, '<')
+            index = after_lt
+            continue
+        }
+
+        let tag_name = lowercased_ascii_bytes(b[name_start..cursor])
+        let wants_anchor = !is_closing && tag_name == "a"
+        let href_attr: Option<str> = .None
+        let tags_attr: Option<str> = .None
+        let is_self_closing = false
+
+        index = scan_tag_attributes(
+            b,
+            cursor,
+            wants_anchor,
+            mut href_attr,
+            mut tags_attr,
+            mut is_self_closing,
+        )
+
+        if !is_closing && (tag_name == "script" || tag_name == "style") {
+            finish_html_capture(mut capture, folder_stack, mut pending_folder, mut store)?
+            index = skip_raw_html_block(b, index, tag_name)
+            continue
+        }
+
+        if !is_closing && (tag_name == "dl" || tag_name == "ol" || tag_name == "ul") {
+            finish_html_capture(mut capture, folder_stack, mut pending_folder, mut store)?
+            if folder_stack.len() < MAX_NESTING_DEPTH {
+                folder_stack.push(pending_folder.clone())
+            } else {
+                overflow_depth += 1u64
+            }
+            pending_folder = .None
+        } else if is_closing && (tag_name == "dl" || tag_name == "ol" || tag_name == "ul") {
+            finish_html_capture(mut capture, folder_stack, mut pending_folder, mut store)?
+            pending_folder = .None
+            if overflow_depth > 0u64 {
+                overflow_depth -= 1u64
+            } else if !folder_stack.is_empty() {
+                let _ = try { folder_stack.pop()? } catch { NotFound => .None }
+            }
+        } else if !is_closing && tag_name == "h1" {
+            finish_html_capture(mut capture, folder_stack, mut pending_folder, mut store)?
+            capture = HtmlCapture.Heading { level: 1u8, buf: std.bytes.Bytes.new() }
+        } else if !is_closing && tag_name == "h2" {
+            finish_html_capture(mut capture, folder_stack, mut pending_folder, mut store)?
+            capture = HtmlCapture.Heading { level: 2u8, buf: std.bytes.Bytes.new() }
+        } else if !is_closing && tag_name == "h3" {
+            finish_html_capture(mut capture, folder_stack, mut pending_folder, mut store)?
+            capture = HtmlCapture.Heading { level: 3u8, buf: std.bytes.Bytes.new() }
+        } else if is_closing && (tag_name == "h1" || tag_name == "h2" || tag_name == "h3") {
+            if capture is .Heading { .. } {
+                finish_html_capture(mut capture, folder_stack, mut pending_folder, mut store)?
+            }
+        } else if !is_closing && tag_name == "a" {
+            finish_html_capture(mut capture, folder_stack, mut pending_folder, mut store)?
+            pending_folder = .None
+            if href_attr is .Some(href) {
+                capture = HtmlCapture.Anchor { href, tags: tags_attr, buf: std.bytes.Bytes.new() }
+                if is_self_closing {
+                    finish_html_capture(mut capture, folder_stack, mut pending_folder, mut store)?
+                }
+            }
+        } else if is_closing && tag_name == "a" {
+            if capture is .Anchor { .. } {
+                finish_html_capture(mut capture, folder_stack, mut pending_folder, mut store)?
+            }
+        } else if (!is_closing && (tag_name == "dt" || tag_name == "li")) || (is_closing && tag_name == "li") {
+            finish_html_capture(mut capture, folder_stack, mut pending_folder, mut store)?
+        } else if !is_closing && tag_name == "br" {
+            append_captured_byte(mut capture, ' ')
+        }
+    }
+
+    finish_html_capture(mut capture, folder_stack, mut pending_folder, mut store)?
+}
+
+priv fn scan_tag_attributes(
+    b: [u8],
+    start: u64,
+    extract_anchor: bool,
+    mut href: Option<str>,
+    mut tags: Option<str>,
+    mut is_self_closing: bool,
+) -> u64 {
+    let end = b.len
+    let cursor = start
+
+    while cursor < end {
+        cursor = skip_ascii_ws(b, cursor)
+        if cursor >= end { return end }
+
+        let ch = b[cursor]
+        if ch == '>' { return cursor + 1u64 }
+        if ch == '/' {
+            let next = cursor + 1u64
+            if next < end && b[next] == '>' {
+                is_self_closing = true
+                return next + 1u64
+            }
+            cursor = next
+            continue
+        }
+
+        let attr_start = cursor
+        while cursor < end {
+            let c = b[cursor]
+            if is_ascii_ws_byte(c) || c == '=' || c == '>' || c == '/' { break }
+            cursor += 1u64
+        }
+        let attr_end = cursor
+        if attr_start == attr_end {
+            cursor += 1u64
+            continue
+        }
+
+        cursor = skip_ascii_ws(b, cursor)
+        if cursor >= end || b[cursor] != '=' { continue }
+        cursor += 1u64
+        cursor = skip_ascii_ws(b, cursor)
+        if cursor >= end { return end }
+
+        let val_start: u64 = 0u64
+        let val_end: u64 = 0u64
+        let q = b[cursor]
+        if q == '"' || q == '\'' {
+            cursor += 1u64
+            val_start = cursor
+            while cursor < end && b[cursor] != q { cursor += 1u64 }
+            val_end = cursor
+            if cursor < end { cursor += 1u64 }
+        } else {
+            val_start = cursor
+            while cursor < end {
+                let c = b[cursor]
+                if is_ascii_ws_byte(c) || c == '>' { break }
+                cursor += 1u64
+            }
+            val_end = cursor
+        }
+
+        if !extract_anchor { continue }
+        let name_slice = b[attr_start..attr_end]
+        if equals_ascii_lower(name_slice, "href") && href is .None {
+            href = .Some(bounded_utf8_string(b[val_start..val_end], MAX_FIELD_BYTES))
+        } else if (equals_ascii_lower(name_slice, "tags") || equals_ascii_lower(name_slice, "tag")) && tags is .None {
+            tags = .Some(bounded_utf8_string(b[val_start..val_end], MAX_FIELD_BYTES))
+        }
+    }
+    end
+}
+
+fn skip_html_comment(b: [u8], start: u64) -> u64 {
+    let end = b.len
+    let cursor = if start + 4u64 < end { start + 4u64 } else { end }
+    while cursor < end {
+        if b[cursor] == '-' && bytes_starts_with(b, cursor, "-->") {
+            return if cursor + 3u64 < end { cursor + 3u64 } else { end }
+        }
+        cursor += 1u64
+    }
+    end
+}
+
+fn skip_until_gt(b: [u8], start: u64) -> u64 {
+    let cursor = start
+    while cursor < b.len {
+        if b[cursor] == '>' { return cursor + 1u64 }
+        cursor += 1u64
+    }
+    b.len
+}
+
+fn skip_raw_html_block(b: [u8], start: u64, closing_tag: str) -> u64 {
+    let end = b.len
+    let cursor = start
+    while cursor < end {
+        if b[cursor] == '<' {
+            let after_lt = cursor + 1u64
+            if after_lt < end && b[after_lt] == '/' {
+                let name_start = after_lt + 1u64
+                let name_end = name_start
+                while name_end < end && is_ascii_tag_name_char(b[name_end]) {
+                    name_end += 1u64
+                }
+                if equals_ascii_lower(b[name_start..name_end], closing_tag) {
+                    return skip_until_gt(b, name_end)
+                }
+            }
+        }
+        cursor += 1u64
+    }
+    end
+}
+
+// MARK: - Plain Text URL List
+
+fn parse_plain_text_bookmarks(b: [u8], mut store: EntryStore) needs { host.Hash, std.sys.Random } fails { std.sys.IoError } {
+    let end = b.len
+    let index: u64 = 0u64
+
+    while index < end && !store.is_full() {
+        let line_start = index
+        while index < end && b[index] != '\r' && b[index] != '\n' {
+            index += 1u64
+        }
+        let line_end = index
+        consume_line_break(b, mut index)
+
+        let trimmed_start = skip_horiz_ws(b, line_start, line_end)
+        if trimmed_start >= line_end { continue }
+        if b[trimmed_start] == '#' { continue }
+
+        let slice = b[trimmed_start..line_end]
+        if slice.len > MAX_URL_LENGTH { continue }
+        let line = std.text.from_utf8_lossy(slice)
+        store.add(line, .None, .None, [], false)?
+    }
+}
+
+// MARK: - Folders, Tags, Text Normalization & HTML Entities
+
+fn classify_folder_string(raw: Option<str>) -> (Option<str>, bool) {
+    let .Some(r) = raw else { return (.None, false) }
+    let parts = r.split(" / ")
+    let segs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if normalize_bookmark_text(parts[i], MAX_COLLECTION_SCALARS) is .Some(clean) {
+            segs.push(clean)
+        }
+        i += 1u64
+    }
+    classify_normalized_segments(segs)
+}
+
+fn classify_folder_stack(stack: Vec<Option<str>>) -> (Option<str>, bool) {
+    let segs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < stack.len() {
+        if stack[i] is .Some(s) {
+            segs.push(s.clone())
+        }
+        i += 1u64
+    }
+    classify_normalized_segments(segs)
+}
+
+fn classify_normalized_segments(segs: Vec<str>) -> (Option<str>, bool) {
+    if segs.is_empty() { return (.None, false) }
+    if segs.len() == 1u64 {
+        let low = std.text.lower(segs[0])
+        if low == "archive" || low == "archived" || low == "read archive" {
+            return (.None, true)
+        }
+        if low == "unread" || low == "unsorted" {
+            return (.None, false)
+        }
+        return (.Some(segs[0].clone()), false)
+    }
+    let joined = std.text.join(segs, " / ")
+    (.Some(truncate_scalars(joined, MAX_COLLECTION_SCALARS)), false)
+}
+
+fn is_truthy_archived(raw: Option<str>) -> bool {
+    let .Some(r) = raw else { return false }
+    let low = std.text.lower(trim_ws(r))
+    low == "true" || low == "1" || low == "yes" || low == "y" || low == "archive" || low == "archived"
+}
+
+fn is_archived_status(raw: Option<str>) -> bool {
+    let .Some(r) = raw else { return false }
+    let low = std.text.lower(trim_ws(r))
+    low == "archive" || low == "archived"
+}
+
+fn parse_tag_list(raw: str) -> Vec<str> needs { std.sys.Random } fails { std.sys.IoError } {
+    let trimmed = trim_ws(raw)
+    if trimmed.is_empty() { return [] }
+    if trimmed.starts_with("[") && trimmed.ends_with("]") {
+        let val_opt: Option<std.json.Value> = try {
+            .Some(json_decode_value(trimmed)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if val_opt is .Some(v) {
+            match v {
+                .List { items } => {
+                    // Try [String] first (all elements must be strings).
+                    let all_strs = true
+                    let strs: Vec<str> = []
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        match json_str(items[i]) {
+                            .Some(s) => strs.push(s),
+                            .None => { all_strs = false; break },
+                        }
+                        i += 1u64
+                    }
+                    if all_strs {
+                        return normalize_bookmark_tags(strs)?
+                    }
+                    // Try [{ "name": String }] (all elements must have string "name").
+                    let all_named = true
+                    let named: Vec<str> = []
+                    let j: u64 = 0u64
+                    while j < items.len() {
+                        match json_field_str(items[j], "name") {
+                            .Some(s) => named.push(s),
+                            .None => { all_named = false; break },
+                        }
+                        j += 1u64
+                    }
+                    if all_named {
+                        return normalize_bookmark_tags(named)?
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+
+    // Split on ',' or '|' omitting empty subsequences.
+    let pieces: Vec<str> = []
+    let b: [u8] = trimmed
+    let n = b.len
+    let pos: u64 = 0u64
+    while pos < n {
+        while pos < n && (b[pos] == ',' || b[pos] == '|') { pos += 1u64 }
+        if pos >= n { break }
+        let start = pos
+        while pos < n && b[pos] != ',' && b[pos] != '|' { pos += 1u64 }
+        pieces.push(trimmed[start..pos].clone())
+    }
+    normalize_bookmark_tags(pieces)?
+}
+
+fn normalize_bookmark_tags(raw_tags: Vec<str>) -> Vec<str> needs { std.sys.Random } fails { std.sys.IoError } {
+    let result: Vec<str> = []
+    let seen = make_str_set()?
+    let i: u64 = 0u64
+    while i < raw_tags.len() {
+        if result.len() >= MAX_TAGS_PER_ENTRY { break }
+        if normalize_bookmark_text(raw_tags[i], MAX_TAG_SCALARS) is .Some(clean) {
+            let low = std.text.lower(clean)
+            if !seen.contains_str(low) {
+                seen.insert(move low, true)
+                result.push(clean)
+            }
+        }
+        i += 1u64
+    }
+    result
+}
+
+fn normalize_bookmark_text(raw: str, max_scalars: u64) -> Option<str> {
+    let out = std.text.Builder.new()
+    let count: u64 = 0u64
+    let pending_space = false
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let dec = std.text.decode_char(raw, i)
+        i += dec.len
+        let cp = dec.c
+        if is_unicode_whitespace(cp) || cp == 0x00a0u32 {
+            if count > 0u64 { pending_space = true }
+            continue
+        }
+        if cp < 0x20u32 || cp == 0x7fu32 {
+            continue
+        }
+        if pending_space {
+            if count >= max_scalars { break }
+            out.push_byte(' ')
+            count += 1u64
+            pending_space = false
+        }
+        if count >= max_scalars { break }
+        let _ = out.push_scalar(cp)
+        count += 1u64
+    }
+    if count == 0u64 { .None } else { .Some(out.finish()) }
+}
+
+fn truncate_scalars(text: str, max_scalars: u64) -> str {
+    let n = text.len()
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if count >= max_scalars {
+            return text[0..i].clone()
+        }
+        let dec = std.text.decode_char(text, i)
+        i += dec.len
+        count += 1u64
+    }
+    text.clone()
+}
+
+pub fn decode_html_entities(text: str) -> str {
+    let b: [u8] = text
+    let n = b.len
+    if !text.contains("&") { return text.clone() }
+
+    let out = std.bytes.Bytes.with_capacity(n)
+    let index: u64 = 0u64
+    while index < n {
+        let ch = b[index]
+        if ch != '&' {
+            out.push_byte(ch)
+            index += 1u64
+            continue
+        }
+        let entity_start = index + 1u64
+        let scan = entity_start
+        let steps: u64 = 0u64
+        let semi: Option<u64> = .None
+        while scan < n && steps < 12u64 {
+            let c = b[scan]
+            if c == ';' {
+                semi = .Some(scan)
+                break
+            }
+            if c == '&' || is_ascii_ws_byte(c) { break }
+            scan += 1u64
+            steps += 1u64
+        }
+        if semi is .Some(s_idx) {
+            if resolve_html_entity(b[entity_start..s_idx]) is .Some(cp) {
+                let s = std.text.from_scalar(cp)
+                out.push_str(s)
+                index = s_idx + 1u64
+                continue
+            }
+        }
+        out.push_byte(ch)
+        index = entity_start
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn resolve_html_entity(slice: [u8]) -> Option<u32> {
+    if slice.len == 0u64 { return .None }
+    if slice[0] == '#' {
+        if slice.len < 2u64 { return .None }
+        let cp_opt: Option<u32> = if slice[1] == 'x' || slice[1] == 'X' {
+            parse_entity_radix(slice[2..slice.len], 16u64)
+        } else {
+            parse_entity_radix(slice[1..slice.len], 10u64)
+        }
+        let .Some(cp) = cp_opt else { return .None }
+        if cp == 0u32 || cp >= 0x110000u32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) {
+            return .None
+        }
+        return .Some(cp)
+    }
+
+    let name = std.text.from_utf8_lossy(slice)
+    if name == "amp" || name == "AMP" { .Some(0x26u32) }
+    else if name == "lt" || name == "LT" { .Some(0x3cu32) }
+    else if name == "gt" || name == "GT" { .Some(0x3eu32) }
+    else if name == "quot" || name == "QUOT" { .Some(0x22u32) }
+    else if name == "apos" { .Some(0x27u32) }
+    else if name == "nbsp" { .Some(0x20u32) }
+    else if name == "mdash" { .Some(0x2014u32) }
+    else if name == "ndash" { .Some(0x2013u32) }
+    else if name == "lsquo" { .Some(0x2018u32) }
+    else if name == "rsquo" { .Some(0x2019u32) }
+    else if name == "ldquo" { .Some(0x201cu32) }
+    else if name == "rdquo" { .Some(0x201du32) }
+    else if name == "hellip" { .Some(0x2026u32) }
+    else if name == "copy" { .Some(0x00a9u32) }
+    else if name == "reg" { .Some(0x00aeu32) }
+    else if name == "trade" { .Some(0x2122u32) }
+    else if name == "middot" { .Some(0x00b7u32) }
+    else if name == "bull" { .Some(0x2022u32) }
+    else if name == "laquo" { .Some(0x00abu32) }
+    else if name == "raquo" { .Some(0x00bbu32) }
+    else if name == "times" { .Some(0x00d7u32) }
+    else { .None }
+}
+
+fn parse_entity_radix(digits: [u8], radix: u64) -> Option<u32> {
+    if digits.len == 0u64 { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < digits.len {
+        let c = digits[i]
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if radix == 16u64 && c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10u64
+        } else if radix == 16u64 && c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        if d >= radix { return .None }
+        acc = acc * radix + d
+        if acc > 0xffff_ffffu64 { return .None }
+        i += 1u64
+    }
+    .Some(acc.to_u32())
+}
+
+// MARK: - Byte Helpers
+
+fn is_ascii_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+fn is_ascii_tag_name_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+fn skip_ascii_ws(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i < b.len && is_ascii_ws_byte(b[i]) { i += 1u64 }
+    i
+}
+
+fn skip_horiz_ws(b: [u8], start: u64, limit: u64) -> u64 {
+    let i = start
+    while i < limit && (b[i] == ' ' || b[i] == '\t') { i += 1u64 }
+    i
+}
+
+fn skip_blank_lines(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i < b.len && (b[i] == '\r' || b[i] == '\n') { i += 1u64 }
+    i
+}
+
+fn consume_line_break(b: [u8], mut index: u64) {
+    if index >= b.len { return }
+    if b[index] == '\r' {
+        index += 1u64
+        if index < b.len && b[index] == '\n' { index += 1u64 }
+    } else if b[index] == '\n' {
+        index += 1u64
+    }
+}
+
+fn bytes_starts_with(b: [u8], start: u64, prefix: str) -> bool {
+    let pb: [u8] = prefix
+    if start + pb.len > b.len { return false }
+    let i: u64 = 0u64
+    while i < pb.len {
+        if b[start + i] != pb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn lowercased_ascii_bytes(slice: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(slice.len)
+    let i: u64 = 0u64
+    while i < slice.len {
+        let c = slice[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn equals_ascii_lower(slice: [u8], expected: str) -> bool {
+    let eb: [u8] = expected
+    if slice.len != eb.len { return false }
+    let i: u64 = 0u64
+    while i < eb.len {
+        let c = slice[i]
+        if c >= 'A' && c <= 'Z' { c += 32u8 }
+        if c != eb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn bounded_utf8_string(slice: [u8], max_bytes: u64) -> str {
+    let take = if slice.len <= max_bytes { slice.len } else { max_bytes }
+    std.text.from_utf8_lossy(slice[0..take])
+}

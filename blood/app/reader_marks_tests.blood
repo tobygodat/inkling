@@ -1,0 +1,109 @@
+namespace app
+
+priv layer MarksNoPDF: books.import.PdfParser {
+    fn parse(bytes: [u8]) -> books.import.PdfParsed fails { books.import.PdfError } { fail books.import.PdfError.NoText }
+}
+
+test "highlights made during sync apply and while the same book is read again survive" {
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(42u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    provide { std.sys.Host, host.PureHash, SingleWriter, core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, MarksNoPDF, importing.Article } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-hl-sync")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let lib_dir = "$dir/library"
+        let lib = open_library(lib_dir)?
+        let id = books.book.BookId.new("walden-sync")
+        let raw = "I went to the woods because I wished to live deliberately. Simplicity and morning light remain."
+        let book = books.book.Book {
+            id: id.clone(), title: "Walden", author: .Some("Thoreau"), format: .Epub,
+            chapters: [books.book.Chapter { text: raw.clone() }],
+        }
+        let _ = lib.insert(book)?
+        let doc = reader_render(lib_dir, book, 0, true)?
+        let idx = markup.Utf16Index.build(doc.text)
+
+        let client = sync.SyncClient.open_fake(dir, "phone")
+        let session = client.begin_sign_in("inkling://callback", "phone")?
+        defer session.close()
+        let .Some(callback) = client.fake_callback_url(session.url()) else { assert false; return }
+        client.finish_sign_in(session, callback)?
+
+        // Initial sync uploads the book to the fake server.
+        let first = client.fetch()?
+        let _ = apply_with_writer(mut client, mut first, mut lib, SyncDraft { id: "", open: false })?
+
+        // Another device uploads a remote highlight ("Simplicity") on the server.
+        let sim_byte = raw.find("Simplicity")?
+        server.with { mut s =>
+            let list = s.highlights.lookup(id.value) ?? []
+            list.push(sync.FakeHighlightRow {
+                chapter: 0, start: sim_byte, end: sim_byte + "Simplicity".len(), words: "Simplicity", made: 100,
+            })
+            s.highlights.insert(id.value.clone(), list)
+        }
+
+        // Start a sync fetch (reads disk BEFORE the local edit).
+        let incoming = client.fetch()?
+
+        // While sync is in flight / about to apply, the user highlights "deliberately" locally.
+        let delib_u16 = idx.to_utf16(doc.text, doc.text.find("deliberately")?)
+        let .Some((_, _, _, after_local)) = reader_edit_book_mark(
+            lib_dir, id, doc.text, 0, true,
+            markup.Utf16Range.new(delib_u16, markup.utf16_len("deliberately")), .None, 200,
+        ) else { assert false; return }
+        assert after_local.len() == 1 && after_local[0].words == "deliberately"
+
+        // Apply the fetched sync on top of disk: MUST preserve the local highlight AND add the remote one.
+        let report = apply_with_writer(mut client, mut incoming, mut lib, SyncDraft { id: "", open: false })?
+        assert report.highlights_updated == 1
+        let merged = open_library(lib_dir)?.highlights(id)
+        assert merged.len() == 2
+        assert merged[0].words == "deliberately" && merged[1].words == "Simplicity"
+
+        // Simulate two concurrent readers of the same book: a second edit made without
+        // knowing about the earlier ones still re-reads disk under IndexGuard and keeps all of them.
+        let woods_u16 = idx.to_utf16(doc.text, doc.text.find("woods")?)
+        let .Some((_, _, _, after_second)) = reader_edit_book_mark(
+            lib_dir, id, doc.text, 0, true,
+            markup.Utf16Range.new(woods_u16, markup.utf16_len("woods")), .None, 300,
+        ) else { assert false; return }
+        assert after_second.len() == 3
+
+        // Reading the same book again (re-opening, moving reading position, re-adding its Prepared copy,
+        // and syncing with another remote highlight) must keep every highlight intact.
+        lib = open_library(lib_dir)?
+        lib.opened(id)?
+        lib.set_position(id, books.book.Position { chapter: 0, fraction: 0.5f32 })?
+        let _ = lib.add(books.library.Prepared.of(book))?
+
+        let light_byte = raw.find("morning light")?
+        server.with { mut s =>
+            let list = s.highlights.lookup(id.value) ?? []
+            list.push(sync.FakeHighlightRow {
+                chapter: 0, start: light_byte, end: light_byte + "morning light".len(), words: "morning light", made: 400,
+            })
+            s.highlights.insert(id.value.clone(), list)
+        }
+
+        // Next sync uploads both local highlights ("woods", "deliberately") and pulls "morning light".
+        let second_fetch = client.fetch()?
+        let _ = apply_with_writer(mut client, mut second_fetch, mut lib, SyncDraft { id: "", open: false })?
+        let final_local = open_library(lib_dir)?.highlights(id)
+        assert final_local.len() == 4
+        assert final_local[0].words == "woods"
+        assert final_local[1].words == "deliberately"
+        assert final_local[2].words == "Simplicity"
+        assert final_local[3].words == "morning light"
+
+        // Verify the fake server also holds all four highlights.
+        let server_count = server.with { s =>
+            (s.highlights.lookup(id.value) ?? []).len()
+        }
+        assert server_count == 4
+    }
+}

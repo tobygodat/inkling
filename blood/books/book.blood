@@ -1,0 +1,1081 @@
+/// Core book types, legacy block-to-Markdown conversion, chapter labelling,
+/// position carrying across reparses, and serde-compatible JSON encoding/decoding.
+namespace books.book
+
+/// Which parser wrote a stored book. A book written by an older one is parsed again from its
+/// original file, kept in `originals/`, when there is one. Bump it when a parse would come out
+/// meaningfully different.
+pub const PARSER: u32 = 3u32
+
+/// A book's identity: a hex digest of the imported file's bytes, so importing the same file
+/// twice finds the existing book.
+@derive(Eq, Ord, Hash, Show)
+pub struct BookId {
+    pub value: str
+}
+
+pub fn BookId.new(value: str) -> BookId {
+    BookId { value: value.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Format {
+    Epub
+    Pdf
+    /// A web page saved by its address: one chapter, with `Source` saying where it came from.
+    Article
+}
+
+pub fn Format.as_str(f: Format) -> str {
+    match f {
+        .Epub => "Epub"
+        .Pdf => "Pdf"
+        .Article => "Article"
+    }
+}
+
+pub fn json_bad(at: u64, expected: str) -> std.json.Bad {
+    std.json.Bad { at, expected: expected.clone(), found: std.json.Token.Other }
+}
+
+pub fn Format.parse(s: str) -> Format fails { std.json.Bad } {
+    if s == "Epub" {
+        Format.Epub
+    } else if s == "Pdf" {
+        Format.Pdf
+    } else if s == "Article" {
+        Format.Article
+    } else {
+        fail json_bad(0, "Format")
+    }
+}
+
+/// Where an article came from, as the page said.
+@derive(Eq, Show)
+pub struct Source {
+    /// The address it was saved from.
+    pub url: str
+    /// The site's own name, such as "The Atlantic".
+    pub site: Option<str> = .None
+    /// When it was published, as the page wrote it (usually ISO 8601).
+    pub published: Option<str> = .None
+    /// The page's own summary of itself.
+    pub excerpt: Option<str> = .None
+}
+
+/// One imported book, reduced to Markdown the reader reflows. EPUB and PDF both parse into this;
+/// nothing downstream knows which it came from except `format`.
+@derive(Eq, Show)
+pub struct Book {
+    pub id: BookId
+    pub title: str
+    pub author: Option<str> = .None
+    pub format: Format
+    /// The `PARSER` that wrote it: 0 for a book stored before chapters were Markdown.
+    pub parser: u32 = 0u32
+    pub chapters: Vec<Chapter>
+    /// Where an article came from. `None` for a book, and left out of the stored file then.
+    pub source: Option<Source> = .None
+}
+
+/// Whether `PARSER` would read the book as it is stored. Only EPUBs read differently since 1,
+/// so a PDF from then isn't parsed again.
+pub fn Book.is_current(b: Book) -> bool {
+    let needed = if b.format == Format.Epub { PARSER } else { 1u32 }
+    b.parser >= needed
+}
+
+/// One chapter. A place in it is a byte offset into `text`, on a char boundary.
+@derive(Eq, Show)
+pub struct Chapter {
+    /// What the contents list calls it, as the book wrote it.
+    pub title: Option<str> = .None
+    /// The chapter as Markdown: CommonMark with GFM footnotes. It opens with `# <title>` when the
+    /// chapter has a title. Book text that would read as Markdown is escaped (`markdown.escape`).
+    /// An image is `![alt](images/<book id>/<n>.<ext> "caption")`, relative to the library; a
+    /// link within the book is `#<chapter>:<byte>`.
+    pub text: str
+}
+
+/// Where the reader left off: a chapter, and how far through it as a fraction in `0.0..=1.0`.
+@derive(Copy, Eq, Show)
+pub struct Position {
+    pub chapter: u64 = 0
+    pub fraction: f32 = 0.0f32
+}
+
+/// Where a chapter of an older parse is in the parse that replaced it.
+@derive(Copy, Eq, Show)
+pub struct Moved {
+    pub chapter: u64
+    /// How far through that chapter it starts and ends, in `0.0..=1.0`.
+    pub from: f32
+    pub to: f32
+    /// The share of the older chapter that is there: a title or notes it began or ended with may
+    /// be gone or elsewhere. Parser 2 kept neither, and took all of it to be there.
+    pub start: f32 = 0.0f32
+    pub end: f32 = 1.0f32
+}
+
+/// About what shows on the page: the Markdown without its marks or its links' addresses.
+pub fn Chapter.shown(c: Chapter) -> str {
+    let out = std.text.Builder.new()
+    let text = c.text
+    let n = text.len()
+    let pos: u64 = 0
+    let first = true
+    loop {
+        let next_link = text.find_from("](", pos) ?? n
+        let seg_start = if first {
+            pos
+        } else {
+            let close = text.find_from(")", pos) ?? n
+            if close < next_link {
+                close + 1
+            } else {
+                next_link
+            }
+        }
+        first = false
+        if seg_start < next_link {
+            let seg = text[seg_start..next_link].clone()
+            for ch in seg.chars() {
+                if ch != 92u32 && ch != 91u32 && ch != 42u32 {
+                    out.push_scalar(ch)
+                }
+            }
+        }
+        if next_link == n { break }
+        pos = next_link + 2
+    }
+    out.finish()
+}
+
+priv fn floor_char_boundary(s: str, idx: u64) -> u64 {
+    let n = s.len()
+    if idx >= n { return n }
+    let i = idx
+    while i > 0 && (s.byte(i) & 0xC0u8) == 0x80u8 {
+        i -= 1
+    }
+    i
+}
+
+priv fn lead_prefix(s: str, max_chars: u64) -> str {
+    let n = s.len()
+    let pos: u64 = 0
+    let count: u64 = 0
+    while pos < n && count < max_chars {
+        let d = std.text.decode_char(s, pos)
+        pos += d.len
+        count += 1
+    }
+    s[0..pos].clone()
+}
+
+priv fn partition_starts(starts: [u64], value: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = starts.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= value {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn is_char_boundary(s: str, idx: u64) -> bool {
+    let n = s.len()
+    if idx == 0 || idx == n { return true }
+    if idx > n { return false }
+    (s.byte(idx) & 0xC0u8) != 0x80u8
+}
+
+priv fn tail_suffix(s: str, back_idx: u64) -> str {
+    let pos = s.len()
+    let count: u64 = 0
+    while pos > 0 && count <= back_idx {
+        pos = std.text.char_start_before(s, pos)
+        count += 1
+    }
+    if count <= back_idx {
+        s.clone()
+    } else {
+        s[pos..s.len()].clone()
+    }
+}
+
+/// The letters of chapters' `Chapter.shown` text, and where in that text each byte of them is.
+/// Two parses that divide, space or number a book differently still have the same letters.
+priv struct Letters {
+    text: str = ""
+    at: Vec<u64> = []
+}
+
+priv fn push_letters(mut text_b: std.text.Builder, mut at: Vec<u64>, shown: str, base: u64) {
+    let n = shown.len()
+    let pos: u64 = 0
+    while pos < n {
+        let d = std.text.decode_char(shown, pos)
+        if std.text.is_alphabetic(d.c) {
+            let before_len = text_b.len()
+            text_b.push_char(d.c)
+            let after_len = text_b.len()
+            let added = after_len - before_len
+            let k: u64 = 0
+            while k < added {
+                at.push(base + pos)
+                k += 1
+            }
+        }
+        pos += d.len
+    }
+}
+
+/// How many bytes of letters come before `target` in the shown text.
+priv fn letters_before(at: [u64], target: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = at.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if at[mid] < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv const LEAD: u64 = 64u64
+
+/// How many of a chapter's paragraphs to look for it by.
+priv const PARAGRAPHS: u64 = 8u64
+
+priv fn first_line_len(s: str) -> Option<(u64, bool)> {
+    let n = s.len()
+    if n == 0 { return .None }
+    let nl = s.find("\n") ?? n
+    let end = if nl > 0 && s.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+    let has_hash = s[0..end].contains("#")
+    .Some((end, has_hash))
+}
+
+priv fn find_notes_offset(shown: str) -> Option<u64> {
+    let n = shown.len()
+    let pos: u64 = 0
+    while pos < n {
+        let at = shown.find_from("\n^", pos) ?? return .None
+        let j = at + 2
+        while j < n && shown.byte(j) >= '0' && shown.byte(j) <= '9' {
+            j += 1
+        }
+        if shown[j..n].starts_with("]: ") {
+            return .Some(at)
+        }
+        pos = at + 1
+    }
+    .None
+}
+
+priv fn find_lead_match(letters_text: str, words_text: str, skip: u64, from: u64) -> Option<(u64, u64)> {
+    let rest = words_text[skip..words_text.len()].clone()
+    let lead = lead_prefix(rest, LEAD)
+    if lead.is_empty() { return .None }
+    let found = letters_text.find_from(lead, from) ?? return .None
+    .Some((found, skip))
+}
+
+priv fn min_match(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => {
+            if x.0 < y.0 || (x.0 == y.0 && x.1 <= y.1) { .Some(x) } else { .Some(y) }
+        }
+        (.Some(x), .None) => .Some(x)
+        (.None, .Some(y)) => .Some(y)
+        (.None, .None) => .None
+    }
+}
+
+priv fn ends_matching(letters_text: str, words_text: str, from: u64, skip: u64, upto: u64) -> bool {
+    let rest = words_text[skip..upto].clone()
+    let tail = tail_suffix(rest, LEAD)
+    let end = from + rest.len()
+    if end <= letters_text.len() && is_char_boundary(letters_text, end) {
+        letters_text[0..end].ends_with(tail)
+    } else {
+        false
+    }
+}
+
+/// A chapter's first words may have had others put back among them, so it is looked for by its
+/// later paragraphs too.
+priv fn find_paragraph(letters_text: str, words_text: str, words_at: [u64], shown: str, title: u64, notes: u64, from: u64) -> Option<(u64, u64)> {
+    let pos: u64 = 0
+    let tried: u64 = 0
+    while tried < PARAGRAPHS {
+        let at = shown.find_from("\n\n", pos) ?? return .None
+        pos = at + 2
+        let skip = letters_before(words_at, at)
+        if skip <= title { continue }
+        if skip + LEAD >= notes { return .None }
+        if find_lead_match(letters_text, words_text, skip, from) is .Some(found) {
+            return .Some(found)
+        }
+        tried += 1
+    }
+    .None
+}
+
+/// Where each chapter of `old` is in `new`, by its words.
+pub fn Moved.all(old: Book, new: Book) -> Vec<Moved> {
+    let new_text_b = std.text.Builder.new()
+    let new_at: Vec<u64> = []
+    let starts: Vec<u64> = Vec.with_capacity<u64>(new.chapters.len())
+    let length: u64 = 0
+    for ch in new.chapters {
+        let shown = ch.shown()
+        starts.push(length)
+        push_letters(mut new_text_b, mut new_at, shown, length)
+        length += shown.len()
+    }
+    let letters_text = new_text_b.finish()
+
+    let last: u64 = 0
+    let after: u64 = 0
+    let out: Vec<Moved> = Vec.with_capacity<Moved>(old.chapters.len())
+    for ch in old.chapters {
+        let shown = ch.shown()
+        let w_text_b = std.text.Builder.new()
+        let w_at: Vec<u64> = []
+        push_letters(mut w_text_b, mut w_at, shown, 0u64)
+        let words_text = w_text_b.finish()
+        let all = words_text.len()
+
+        let title: u64 = match first_line_len(shown) {
+            .Some((line_len, true)) => letters_before(w_at.view_of(), line_len)
+            _ => 0u64
+        }
+        let notes: u64 = match find_notes_offset(shown) {
+            .Some(at) => letters_before(w_at.view_of(), at)
+            .None => all
+        }
+
+        // With its title if that is still there, else from the words after it.
+        let m_after = min_match(
+            find_lead_match(letters_text, words_text, 0u64, after),
+            find_lead_match(letters_text, words_text, title, after),
+        )
+        let m_found: Option<(u64, u64)> = match m_after {
+            .Some(p) => .Some(p)
+            .None => match min_match(
+                find_lead_match(letters_text, words_text, 0u64, last),
+                find_lead_match(letters_text, words_text, title, last),
+            ) {
+                .Some(p) => .Some(p)
+                .None => find_paragraph(letters_text, words_text, w_at.view_of(), shown, title, notes, after)
+            }
+        }
+        let (from, skip) = match m_found {
+            .Some(p) => p
+            .None => (after, title)
+        }
+
+        // To its last note if they still follow, else to the end of its prose.
+        let upto = if ends_matching(letters_text, words_text, from, skip, all) {
+            all
+        } else {
+            if notes > skip { notes } else { skip }
+        }
+        last = from
+        after = floor_char_boundary(letters_text, from + upto - skip)
+
+        let lead = if !w_at.is_empty() { w_at[0] } else { 0u64 }
+        let place_from = if from < new_at.len() { new_at[from] } else { length }
+        let place_after = if after < new_at.len() { new_at[after] } else { length }
+        let pp = partition_starts(starts.view_of(), place_from)
+        let chapter = if pp > 0 { pp - 1 } else { 0u64 }
+        let start_off = if chapter < starts.len() { starts[chapter] } else { 0u64 }
+        let next_start = if chapter + 1 < starts.len() { starts[chapter + 1] } else { length }
+        let span_u64 = if next_start > start_off { next_start - start_off } else { 1u64 }
+        let new_length = span_u64.to_f32()
+
+        let from_off = if skip == 0 {
+            if place_from > lead { place_from - lead } else { 0u64 }
+        } else {
+            place_from
+        }
+        let from_delta = if from_off > start_off { from_off - start_off } else { 0u64 }
+        let raw_from = from_delta.to_f32() / new_length
+        let f_from = if raw_from < 1.0f32 { raw_from } else { 1.0f32 }
+
+        let last_new = if after > 0 { new_at[after - 1] } else { 0u64 }
+        let last_old = if all > 0 { w_at[all - 1] } else { 0u64 }
+        let to_off = if upto == all {
+            last_new + shown.len() - last_old
+        } else {
+            place_after
+        }
+        let to_delta = if to_off > start_off { to_off - start_off } else { 0u64 }
+        let raw_to = to_delta.to_f32() / new_length
+        let f_to = if raw_to < 1.0f32 { raw_to } else { 1.0f32 }
+
+        let f_start = if skip == 0 {
+            0.0f32
+        } else if skip < w_at.len() {
+            w_at[skip].to_f32() / shown.len().to_f32()
+        } else {
+            1.0f32
+        }
+        let f_end = if upto < w_at.len() {
+            w_at[upto].to_f32() / shown.len().to_f32()
+        } else {
+            1.0f32
+        }
+
+        out.push(Moved { chapter, from: f_from, to: f_to, start: f_start, end: f_end })
+    }
+    out
+}
+
+/// Where the chapters `first` moved are once their parse, too, was replaced as `second` says.
+pub fn Moved.again(first: [Moved], second: [Moved]) -> Vec<Moved> {
+    let out: Vec<Moved> = Vec.with_capacity<Moved>(first.len)
+    for m in first {
+        let from = Position { chapter: m.chapter, fraction: m.from }.after(second)
+        let to = Position { chapter: m.chapter, fraction: m.to }.after(second)
+        out.push(Moved {
+            chapter: from.chapter,
+            from: from.fraction,
+            to: if to.chapter == from.chapter { to.fraction } else { 1.0f32 },
+            start: m.start,
+            end: m.end,
+        })
+    }
+    out
+}
+
+/// The place in the parse the chapters were `moved` to.
+pub fn Position.after(p: Position, moved: [Moved]) -> Position {
+    if p.chapter < moved.len {
+        let m = moved[p.chapter]
+        let through = if m.end > m.start {
+            let raw = (p.fraction - m.start) / (m.end - m.start)
+            if raw < 0.0f32 { 0.0f32 } else if raw > 1.0f32 { 1.0f32 } else { raw }
+        } else {
+            0.0f32
+        }
+        Position { chapter: m.chapter, fraction: m.from + through * (m.to - m.from) }
+    } else {
+        p
+    }
+}
+
+/// The place in the parse the chapters were `moved` from: `Position.after` the other way.
+pub fn Position.before(p: Position, moved: [Moved]) -> Position {
+    let lo: u64 = 0
+    let hi = moved.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let m = moved[mid]
+        let le = m.chapter < p.chapter || (m.chapter == p.chapter && m.from <= p.fraction)
+        if le {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        return Position {}
+    }
+    let chapter = lo - 1
+    let m = moved[chapter]
+    let whole = m.chapter < p.chapter || m.to <= m.from
+    let through = if whole {
+        1.0f32
+    } else {
+        let raw = (p.fraction - m.from) / (m.to - m.from)
+        if raw < 1.0f32 { raw } else { 1.0f32 }
+    }
+    Position { chapter, fraction: m.start + through * (m.end - m.start) }
+}
+
+/// The short words a title keeps in lower case after its first word.
+priv fn is_minor(w: str) -> bool {
+    w == "a" || w == "an" || w == "the" || w == "and" || w == "but" || w == "or"
+        || w == "nor" || w == "for" || w == "of" || w == "in" || w == "on"
+        || w == "at" || w == "to" || w == "by" || w == "as"
+}
+
+pub fn trim_unicode_ws(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n {
+        let d = std.text.decode_char(s, start)
+        if std.text.is_whitespace(d.c) {
+            start += d.len
+        } else {
+            break
+        }
+    }
+    let end = n
+    while end > start {
+        let prev = std.text.char_start_before(s, end)
+        let d = std.text.decode_char(s, prev)
+        if std.text.is_whitespace(d.c) {
+            end = prev
+        } else {
+            break
+        }
+    }
+    s[start..end].clone()
+}
+
+priv fn is_upper_char(c: std.text.Char) -> bool {
+    std.text.lower_char(c) != c
+}
+
+priv fn is_lower_char(c: std.text.Char) -> bool {
+    if c == 0xDFu32 { return true }
+    std.text.upper_char(c) != c
+}
+
+priv fn is_roman_word_char(c: u32) -> bool {
+    c == 73u32 || c == 86u32 || c == 88u32 || c == 76u32 || c == 67u32 || c == 68u32 || c == 77u32
+        || c == 46u32 || c == 44u32
+}
+
+priv fn is_roman_numeral_dot_char(c: u32) -> bool {
+    c == 73u32 || c == 86u32 || c == 88u32 || c == 76u32 || c == 67u32 || c == 68u32 || c == 77u32
+        || c == 46u32
+}
+
+priv fn is_roman_ci_char(c: u32) -> bool {
+    c == 73u32 || c == 86u32 || c == 88u32 || c == 76u32 || c == 67u32 || c == 68u32 || c == 77u32
+        || c == 105u32 || c == 118u32 || c == 120u32 || c == 108u32 || c == 99u32 || c == 100u32 || c == 109u32
+}
+
+/// A chapter title as a reader would set it: "CHAPTER I." becomes "Chapter I", "THE IDEOLOGY OF
+/// COMPETITION" becomes "The Ideology of Competition", and roman numerals stay in capitals.
+pub fn display_title(raw: str) -> str {
+    let t1 = trim_unicode_ws(raw)
+    let end = t1.len()
+    while end > 0 && t1.byte(end - 1) == '.' {
+        end -= 1
+    }
+    let t = trim_unicode_ws(t1[0..end].clone())
+    let letters: u64 = 0
+    let upper: u64 = 0
+    for c in t.chars() {
+        if std.text.Char.check(c) is .Some(ch) {
+            if std.text.is_alphabetic(ch) {
+                letters += 1
+                if is_upper_char(ch) {
+                    upper += 1
+                }
+            }
+        }
+    }
+    let shouting = letters > 3 && upper * 4 >= letters * 3
+    if !shouting {
+        return t
+    }
+    let out = std.text.Builder.new()
+    let word_idx: u64 = 0
+    let pos: u64 = 0
+    let tlen = t.len()
+    loop {
+        let next_sp = t.find_from(" ", pos) ?? tlen
+        let w = t[pos..next_sp].clone()
+        if word_idx > 0 {
+            out.push_byte(' ')
+        }
+        let roman = !w.is_empty() && for c in w.chars() {
+            if !is_roman_word_char(c) { break false }
+        } else {
+            true
+        }
+        let has_lower = for c in w.chars() {
+            if std.text.Char.check(c) is .Some(ch) {
+                if is_lower_char(ch) { break true }
+            }
+        } else {
+            false
+        }
+        if roman || has_lower {
+            out.push_str(w)
+        } else if w.starts_with("CHAPTER") && w.len() > 7 {
+            let num = w[7..w.len()].clone()
+            let all_roman = for c in num.chars() {
+                if !is_roman_numeral_dot_char(c) { break false }
+            } else {
+                true
+            }
+            if all_roman {
+                out.push_str("Chapter ")
+                out.push_str(num)
+            } else {
+                push_title_word(w, word_idx, mut out)
+            }
+        } else {
+            push_title_word(w, word_idx, mut out)
+        }
+        word_idx += 1
+        if next_sp == tlen {
+            break
+        }
+        pos = next_sp + 1
+    }
+    out.finish()
+}
+
+priv fn push_title_word(w: str, word_idx: u64, mut out: std.text.Builder) {
+    let low = std.text.lower(w)
+    if word_idx > 0 && is_minor(low) {
+        out.push_str(low)
+        return
+    }
+    let first = true
+    for c in w.chars() {
+        if std.text.Char.check(c) is .Some(ch) {
+            if first {
+                if c == 0xDFu32 {
+                    out.push_str("SS")
+                } else {
+                    out.push_char(std.text.upper_char(ch))
+                }
+                first = false
+            } else {
+                if c == 0x0130u32 {
+                    out.push_str("i\u{0307}")
+                } else {
+                    out.push_char(std.text.lower_char(ch))
+                }
+            }
+        }
+    }
+}
+
+/// A heading's words without the Markdown's escapes and emphasis, set as a reader would.
+priv fn plain_heading(heading: str) -> str {
+    let out = std.text.Builder.new()
+    let pos: u64 = 0
+    let n = heading.len()
+    while pos < n {
+        let d = std.text.decode_char(heading, pos)
+        pos += d.len
+        if d.c == 92u32 {
+            if pos < n {
+                let d2 = std.text.decode_char(heading, pos)
+                pos += d2.len
+                out.push_char(d2.c)
+            }
+        } else if d.c == 42u32 || d.c == 95u32 {
+            // drop * and _
+        } else {
+            out.push_char(d.c)
+        }
+    }
+    display_title(out.finish())
+}
+
+/// Whether a title is only a number, such as "1", "IV" or "Chapter 3", and names nothing.
+priv fn is_number(title: str) -> bool {
+    let words = std.text.split_whitespace(title)
+    let number = if words.len() == 1 {
+        words[0].clone()
+    } else if words.len() == 2 {
+        let first = std.text.lower(words[0])
+        if first == "chapter" || first == "part" || first == "book" {
+            words[1].clone()
+        } else {
+            return false
+        }
+    } else {
+        return false
+    }
+    let all_digits = for c in number.chars() {
+        if c < 48u32 || c > 57u32 { break false }
+    } else {
+        true
+    }
+    if all_digits { return true }
+    for c in number.chars() {
+        if !is_roman_ci_char(c) { break false }
+    } else {
+        true
+    }
+}
+
+priv fn heading_from_line(line: str) -> Option<str> {
+    if !line.starts_with("#") {
+        return .None
+    }
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) == '#' {
+        i += 1
+    }
+    .Some(plain_heading(line[i..line.len()].clone()))
+}
+
+/// What the reader calls the chapter at `index`: its title as a reader would set it, else its
+/// first heading, else "Chapter n". A title that is only a number takes the name from the
+/// heading right after it, as in "1 · The Challenge of the Future".
+pub fn Chapter.label(c: Chapter, index: u64) -> str {
+    let lines = c.text.lines()
+    let first: Option<str> = .None
+    for line in lines {
+        if heading_from_line(line) is .Some(h) {
+            first = .Some(h)
+            break
+        }
+    }
+    let candidate: Option<str> = match c.title {
+        .Some(t) => .Some(display_title(t))
+        .None => first
+    }
+    let title = match candidate {
+        .Some(t) if !t.is_empty() => t
+        _ => return "Chapter ${index + 1}"
+    }
+    if is_number(title) {
+        let non_empty: u64 = 0
+        let first_is_heading = false
+        for line in lines {
+            if trim_unicode_ws(line).is_empty() {
+                continue
+            }
+            if non_empty == 0 {
+                first_is_heading = heading_from_line(line) is .Some(_)
+                non_empty = 1
+            } else if non_empty == 1 {
+                if first_is_heading {
+                    if heading_from_line(line) is .Some(name) {
+                        if !name.is_empty() && !is_number(name) {
+                            return "$title · $name"
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+    title
+}
+
+// --- Serde-compatible JSON encoding and decoding ---
+
+pub fn write_moved_json(m: Moved, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("chapter", m.chapter)
+    w.field_f32("from", m.from)
+    w.field_f32("to", m.to)
+    w.field_f32("start", m.start)
+    w.field_f32("end", m.end)
+    w.end_object()
+}
+
+pub fn read_moved_json(c: std.json.Cursor) -> Moved fails { std.json.Bad } {
+    let cur = c
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "Moved") }
+    let chapter: Option<u64> = .None
+    let from: Option<f32> = .None
+    let to: Option<f32> = .None
+    let start: f32 = 0.0f32
+    let end: f32 = 1.0f32
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("chapter") {
+            chapter = .Some(f.value.as_u64()?)
+        } else if f.key_eq("from") {
+            from = .Some(f.value.as_f64()?.to_f32())
+        } else if f.key_eq("to") {
+            to = .Some(f.value.as_f64()?.to_f32())
+        } else if f.key_eq("start") {
+            start = f.value.as_f64()?.to_f32()
+        } else if f.key_eq("end") {
+            end = f.value.as_f64()?.to_f32()
+        }
+    }
+    let .Some(ch) = chapter else { fail json_bad(c.offset(), "chapter") }
+    let .Some(fr) = from else { fail json_bad(c.offset(), "from") }
+    let .Some(t) = to else { fail json_bad(c.offset(), "to") }
+    Moved { chapter: ch, from: fr, to: t, start, end }
+}
+
+pub fn write_source_json(s: Source, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("url", s.url)
+    match s.site {
+        .Some(v) => w.field_str("site", v)
+        .None => w.field_null("site")
+    }
+    match s.published {
+        .Some(v) => w.field_str("published", v)
+        .None => w.field_null("published")
+    }
+    match s.excerpt {
+        .Some(v) => w.field_str("excerpt", v)
+        .None => w.field_null("excerpt")
+    }
+    w.end_object()
+}
+
+pub fn write_position_json(p: Position, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("chapter", p.chapter)
+    w.field_f32("fraction", p.fraction)
+    w.end_object()
+}
+
+pub fn write_chapter_json(c: Chapter, mut w: std.json.Writer) {
+    w.begin_object()
+    match c.title {
+        .Some(t) => w.field_str("title", t)
+        .None => w.field_null("title")
+    }
+    w.field_str("text", c.text)
+    w.end_object()
+}
+
+pub fn write_book_json(b: Book, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", b.id.value)
+    w.field_str("title", b.title)
+    match b.author {
+        .Some(a) => w.field_str("author", a)
+        .None => w.field_null("author")
+    }
+    w.field_str("format", b.format.as_str())
+    w.field_u64("parser", b.parser.to_u64())
+    w.key("chapters")
+    w.begin_array()
+    for ch in b.chapters {
+        write_chapter_json(ch, mut w)
+    }
+    w.end_array()
+    if b.source is .Some(s) {
+        w.key("source")
+        write_source_json(s, mut w)
+    }
+    w.end_object()
+}
+
+pub fn Book.to_json_str(b: Book) -> str {
+    let w = std.json.Writer.new()
+    write_book_json(b, mut w)
+    w.finish()
+}
+
+pub fn read_opt_str_cursor(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if c.kind()? is .Null {
+        .None
+    } else {
+        .Some(c.as_str()?)
+    }
+}
+
+pub fn read_source_json(c: std.json.Cursor) -> Source fails { std.json.Bad } {
+    let cur = c
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "Source") }
+    let url: Option<str> = .None
+    let site: Option<str> = .None
+    let published: Option<str> = .None
+    let excerpt: Option<str> = .None
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("url") {
+            url = .Some(f.value.as_str()?)
+        } else if f.key_eq("site") {
+            site = read_opt_str_cursor(f.value)?
+        } else if f.key_eq("published") {
+            published = read_opt_str_cursor(f.value)?
+        } else if f.key_eq("excerpt") {
+            excerpt = read_opt_str_cursor(f.value)?
+        }
+    }
+    let .Some(u) = url else { fail json_bad(c.offset(), "url") }
+    Source { url: u, site, published, excerpt }
+}
+
+pub fn read_position_json(c: std.json.Cursor) -> Position fails { std.json.Bad } {
+    let cur = c
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "Position") }
+    let chapter: Option<u64> = .None
+    let fraction: Option<f32> = .None
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("chapter") {
+            chapter = .Some(f.value.as_u64()?)
+        } else if f.key_eq("fraction") {
+            fraction = .Some(f.value.as_f64()?.to_f32())
+        }
+    }
+    let .Some(ch) = chapter else { fail json_bad(c.offset(), "chapter") }
+    let .Some(fr) = fraction else { fail json_bad(c.offset(), "fraction") }
+    Position { chapter: ch, fraction: fr }
+}
+
+priv enum OldBlock {
+    Heading { level: u8, text: str }
+    Paragraph { text: str }
+    Quote { text: str }
+    Break
+}
+
+priv fn read_old_block(c: std.json.Cursor) -> OldBlock fails { std.json.Bad } {
+    let k = c.kind()?
+    if k is .Str {
+        let s = c.as_str()?
+        if s == "Break" {
+            return OldBlock.Break
+        }
+        fail json_bad(c.offset(), "Break")
+    }
+    if !(k is .Object) { fail json_bad(c.offset(), "OldBlock") }
+    let cur = c
+    let .Some(f) = cur.next_field()? else { fail json_bad(c.offset(), "OldBlock") }
+    let result = if f.key_eq("Paragraph") {
+        OldBlock.Paragraph { text: f.value.as_str()? }
+    } else if f.key_eq("Quote") {
+        OldBlock.Quote { text: f.value.as_str()? }
+    } else if f.key_eq("Heading") {
+        let hcur = f.value
+        if !(hcur.kind()? is .Object) { fail json_bad(hcur.offset(), "Heading") }
+        let level: Option<u8> = .None
+        let text: Option<str> = .None
+        while hcur.next_field()? is .Some(hf) {
+            if hf.key_eq("level") {
+                let lv = hf.value.as_u64()?
+                if lv > 255 { fail json_bad(hf.value.offset(), "u8") }
+                level = .Some(lv.to_u8())
+            } else if hf.key_eq("text") {
+                text = .Some(hf.value.as_str()?)
+            }
+        }
+        let .Some(lv) = level else { fail json_bad(f.value.offset(), "level") }
+        let .Some(tx) = text else { fail json_bad(f.value.offset(), "text") }
+        OldBlock.Heading { level: lv, text: tx }
+    } else {
+        fail json_bad(c.offset(), "OldBlock")
+    }
+    result
+}
+
+priv fn lines_to_inlines(text: str) -> Vec<books.markdown.Inline> {
+    let out: Vec<books.markdown.Inline> = []
+    let pos: u64 = 0
+    let first = true
+    loop {
+        if !first {
+            out.push(books.markdown.Inline.Break)
+        }
+        first = false
+        let nl = text.find_from("\n", pos) ?? text.len()
+        out.push(books.markdown.Inline.text(text[pos..nl].clone()))
+        if nl == text.len() {
+            break
+        }
+        pos = nl + 1
+    }
+    out
+}
+
+pub fn read_chapter_json(c: std.json.Cursor) -> Chapter fails { std.json.Bad } {
+    let cur = c
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "Chapter") }
+    let title: Option<str> = .None
+    let text: Option<str> = .None
+    let blocks: Vec<OldBlock> = []
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("title") {
+            title = read_opt_str_cursor(f.value)?
+        } else if f.key_eq("text") {
+            text = read_opt_str_cursor(f.value)?
+        } else if f.key_eq("blocks") {
+            let bcur = f.value
+            if !(bcur.kind()? is .Array) { fail json_bad(bcur.offset(), "blocks") }
+            while bcur.next_elem()? is .Some(elem) {
+                blocks.push(read_old_block(elem)?)
+            }
+        }
+    }
+    if text is .Some(t) {
+        return Chapter { title, text: t }
+    }
+    let doc = books.markdown.Doc.new()
+    if title is .Some(t) {
+        let _ = doc.heading(1u8, [books.markdown.Inline.text(display_title(t))])
+    }
+    for block in blocks {
+        match block {
+            .Heading { level, text: htext } => {
+                let lv = if level < 2u8 { 2u8 } else if level > 6u8 { 6u8 } else { level }
+                let _ = doc.heading(lv, [books.markdown.Inline.text(htext)])
+            }
+            .Paragraph { text: ptext } => {
+                let inl = lines_to_inlines(ptext)
+                let _ = doc.paragraph(inl.view_of())
+            }
+            .Quote { text: qtext } => {
+                doc.open_quote()
+                let inl = lines_to_inlines(qtext)
+                let _ = doc.paragraph(inl.view_of())
+                doc.close_quote()
+            }
+            .Break => doc.rule()
+        }
+    }
+    Chapter { title, text: doc.finish() }
+}
+
+pub fn Book.from_json_bytes(bytes: [u8]) -> Book fails { std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    let cur = root
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "Book") }
+    let id: Option<str> = .None
+    let title: Option<str> = .None
+    let author: Option<str> = .None
+    let format: Option<Format> = .None
+    let parser: u32 = 0u32
+    let chapters: Option<Vec<Chapter>> = .None
+    let source: Option<Source> = .None
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("id") {
+            id = .Some(f.value.as_str()?)
+        } else if f.key_eq("title") {
+            title = .Some(f.value.as_str()?)
+        } else if f.key_eq("author") {
+            author = read_opt_str_cursor(f.value)?
+        } else if f.key_eq("format") {
+            format = .Some(Format.parse(f.value.as_str()?)?)
+        } else if f.key_eq("parser") {
+            let p = f.value.as_u64()?
+            if p > 4294967295 { fail json_bad(f.value.offset(), "u32") }
+            parser = p.to_u32()
+        } else if f.key_eq("chapters") {
+            let ccur = f.value
+            if !(ccur.kind()? is .Array) { fail json_bad(ccur.offset(), "chapters") }
+            let chs: Vec<Chapter> = []
+            while ccur.next_elem()? is .Some(elem) {
+                chs.push(read_chapter_json(elem)?)
+            }
+            chapters = .Some(chs)
+        } else if f.key_eq("source") {
+            if f.value.kind()? is .Null {
+                source = .None
+            } else {
+                source = .Some(read_source_json(f.value)?)
+            }
+        }
+    }
+    let .Some(id_s) = id else { fail json_bad(0, "id") }
+    let .Some(title_s) = title else { fail json_bad(0, "title") }
+    let .Some(fmt) = format else { fail json_bad(0, "format") }
+    let .Some(chs) = chapters else { fail json_bad(0, "chapters") }
+    Book { id: BookId { value: id_s }, title: title_s, author, format: fmt, parser, chapters: chs, source }
+}
+
+pub fn Book.from_json_str(text: str) -> Book fails { std.json.Bad } {
+    Book.from_json_bytes(std.bytes.of_str(text).view_of())?
+}

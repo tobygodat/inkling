@@ -1,0 +1,99 @@
+namespace app
+
+/// Give TextKit the same fragment ownership as the Swift editor. Only the
+/// quoted paragraph draws a rule, so it moves with the text during reflow.
+pub fn quote_layout(root: native.Obj, editor: native.Obj) needs { native.Apple } {
+    let base = native.Apple.cls(c"NSTextLayoutFragment")
+    let quoted = native.Apple.cls(c"InklingQuote")
+    if quoted == native.nil() {
+        quoted = native.Apple.create(base,c"InklingQuote",0)
+        let original = native.send(base,c"instanceMethodForSelector:",native.Apple.sel(c"drawAtPoint:inContext:"))
+        let surface = native.send(base,c"instanceMethodForSelector:",native.Apple.sel(c"renderingSurfaceBounds"))
+        if !native.Apple.method(quoted,native.Apple.sel(c"textSurface"),surface.bits(),c"{CGRect={CGPoint=dd}{CGSize=dd}}@:") ||
+           !native.method(quoted,c"renderingSurfaceBounds",native.Apple.quote_bounds(),c"{CGRect={CGPoint=dd}{CGSize=dd}}@:") ||
+           !native.Apple.method(quoted,native.Apple.sel(c"drawText:inContext:"),original.bits(),c"v@:{CGPoint=dd}^{CGContext=}") ||
+           !native.method(quoted,c"drawAtPoint:inContext:",native.Apple.draw_quote(),c"v@:{CGPoint=dd}^{CGContext=}") {
+            native.Apple.discard(quoted)
+            return
+        }
+        native.Apple.register(quoted)
+        let _ = native.method(native.Apple.object_class(root),c"textLayoutManager:textLayoutFragmentForLocation:inTextElement:",native.Apple.fragment(),c"@@:@@@")
+    }
+    native.set(native.get(editor,c"textLayoutManager"),c"setDelegate:",root)
+}
+
+@c_fn("ink_fragment")
+pub fn fragment(move root: native.Obj, move cmd: native.Obj, move manager: native.Obj, move loc: native.Obj, move element: native.Obj) -> native.Obj {
+    provide { native.Apple } {
+        let tint = native.nil()
+        if native.send(element,c"isKindOfClass:",native.Apple.cls(c"NSTextParagraph")).bits() != 0 {
+            let text = native.get(element,c"attributedString")
+            if native.get(text,c"length").bits() > 0 {
+                tint = native.msg_three(text,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("writer.quote"),native.nil(),native.nil())
+            }
+        }
+        let cls = if tint == native.nil() { native.Apple.cls(c"NSTextLayoutFragment") } else { native.Apple.cls(c"InklingQuote") }
+        let part = native.Apple.auto(native.msg_two(native.get(cls,c"alloc"),native.Apple.sel(c"initWithTextElement:range:"),element,native.get(element,c"elementRange")))
+        if tint != native.nil() { native.Apple.associate(part,native.Apple.sel(c"quoteColor"),tint,1) }
+        part
+    }
+}
+
+@c_fn("ink_draw_quote")
+pub fn draw_quote(move part: native.Obj, move cmd: native.Obj, move at: native.Size, move ctx: native.Obj) {
+    provide { native.Apple, native.Graphics } {
+        let h = native.Apple.bounds(part,native.Apple.sel(c"layoutFragmentFrame"))
+        let rect = native.frame(at.w-15.0,at.h+5.0,2.5,std.f64.max(0.0,h.h-10.0))
+        let color = native.Apple.associated(part,native.Apple.sel(c"quoteColor"))
+        native.Graphics.save_state(ctx)
+        native.Graphics.fill_color(ctx,native.get(color,c"CGColor"))
+        native.Graphics.fill_rect(ctx,rect)
+        native.Graphics.restore_state(ctx)
+        native.Apple.draw_fragment(part,native.Apple.sel(c"drawText:inContext:"),at,ctx)
+    }
+}
+
+/// TextKit clips drawing to the fragment's own surface. Include the inset
+/// used by the bar while preserving any glyph overhang on the other sides.
+@c_fn("ink_quote_bounds")
+pub fn quote_bounds(move part: native.Obj, move cmd: native.Obj) -> native.Rect {
+    provide { native.Apple } {
+        let base = native.Apple.bounds(part,native.Apple.sel(c"textSurface"))
+        let frame = native.Apple.bounds(part,native.Apple.sel(c"layoutFragmentFrame"))
+        let x = std.f64.min(-20.0,base.x)
+        let y = std.f64.min(0.0,base.y)
+        native.frame(x,y,std.f64.max(base.w,base.x+base.w)-x,std.f64.max(frame.h,base.y+base.h)-y)
+    }
+}
+
+/// Like WritingNSTextView, pin the origin to the column insets and always
+/// paste plain Markdown, including paste from the contextual menu.
+pub fn writer_class() -> native.Obj needs { native.Apple } {
+    let base = native.platform(c"NSTextView",c"UITextView")
+    if native.phone() {
+        if !native.snapshots() { return base }
+        let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"),c"processInfo"),c"environment")
+        if node(env,"INKLING_PROBE_OUT") == native.nil() { return base }
+    }
+    let cls = native.Apple.cls(c"InklingWriterView")
+    if cls != native.nil() { return cls }
+    cls = native.Apple.create(base,c"InklingWriterView",0)
+    if cls == native.nil() { return base }
+    let ok = if native.phone() {
+        let insert = native.send(base,c"instanceMethodForSelector:",native.Apple.sel(c"insertText:"))
+        native.Apple.method(cls,native.Apple.sel(c"insertOriginal:"),insert.bits(),c"v@:@") &&
+            native.method(cls,c"insertText:",native.Apple.writer_insert(),c"v@:@")
+    } else {
+        let paste = native.send(base,c"instanceMethodForSelector:",native.Apple.sel(c"pasteAsPlainText:"))
+        native.Apple.method(cls,native.Apple.sel(c"paste:"),paste.bits(),c"v@:@") &&
+            native.method(cls,c"textContainerOrigin",native.Apple.writer_origin(),c"{CGPoint=dd}@:")
+    }
+    if !ok { native.Apple.discard(cls); return base }
+    native.Apple.register(cls)
+    cls
+}
+
+@c_fn("ink_writer_origin")
+pub fn writer_origin(move view: native.Obj, move cmd: native.Obj) -> native.Size {
+    provide { native.Apple } { native.Apple.dimensions(view,native.Apple.sel(c"textContainerInset")) }
+}

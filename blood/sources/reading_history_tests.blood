@@ -1,0 +1,54 @@
+/// Port of `ReadingHistoryTests.swift`.
+namespace sources.tests
+
+test "readingCountsOnlyActiveIntervalsAcrossLocalMidnightAndRelaunch" {
+    provide { std.sys.Host } {
+        let tz = sources.TimeZone.load_iana("America/Chicago")?
+        let dir = std.r#test.TempDir.with_prefix("inkling-history-")?
+        defer std.r#test.TempDir.close(move dir)?
+
+        let .Some(night) = tz.make_date(2026i32, 11u8, 1u8, 23u8, 59u8, 0u8) else { assert false; return }
+        let morning = night.add_whole_seconds(600i64)
+        let start_ns: i64 = 1_000_000_000_000i64
+
+        let history = sources.ReadingHistory.load(dir.path())?
+        let session = sources.ReadingSession.new("book", start_ns)
+        let _ = session.record(mut history, start_ns + 40_000_000_000i64, night.add_whole_seconds(40i64), tz, false)
+        assert history.streak(night, 0i64, tz) == 0i64
+
+        // Checkpointing is not a touch. Leaving the page unattended for ten minutes earns at most two.
+        let _ = session.record(mut history, start_ns + 600_000_000_000i64, morning, tz, true)
+        assert abs_f64(history.day(night, tz).seconds() - 60.0) < 0.0001
+        assert abs_f64(history.day(morning, tz).seconds() - 60.0) < 0.0001
+
+        let _ = session.record(mut history, start_ns + 615_000_000_000i64, morning.add_whole_seconds(15i64), tz, false)
+        history.finish("book", morning, tz)
+        history.finish("book", morning, tz)
+        history.save(dir.path())?
+
+        let again = sources.ReadingHistory.load(dir.path())?
+        let morning_day = again.day(morning, tz)
+        assert abs_f64((morning_day.by_item.get_cloned("book") ?? 0.0) - 75.0) < 0.0001
+        assert morning_day.finished.len() == 1u64
+        assert morning_day.finished.contains("book")
+        assert again.streak(morning, 0i64, tz) == 2i64
+
+        let other = sources.ReadingSession.new("article", start_ns + 950_000_000_000i64)
+        let _ = other.record(mut again, start_ns + 980_000_000_000i64, morning.add_whole_seconds(380i64), tz, false)
+        assert abs_f64(again.day(morning, tz).seconds() - 105.0) < 0.0001
+        assert again.streak(morning, 2i64, tz) == 0i64
+
+        let _ = other.record(mut again, start_ns + 995_000_000_000i64, morning.add_whole_seconds(395i64), tz, false)
+        assert again.streak(morning, 2i64, tz) == 1i64
+
+        let tomorrow = tz.add_days(morning, 1i64)
+        let _ = other.record(mut again, start_ns + 999_000_000_000i64, tomorrow, tz, false)
+        assert again.streak(tomorrow, 2i64, tz) == 1i64
+        assert again.streak(tomorrow, 0i64, tz) == 2i64
+        assert again.streak(tomorrow.add_whole_seconds(86_400i64), 0i64, tz) == 0i64
+    }
+}
+
+fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}

@@ -1,0 +1,741 @@
+namespace markup.md
+
+/// What a matched delimiter pair wraps.
+@derive(Copy, Eq, Show)
+pub enum Tag {
+    Em
+    Strong
+    Del
+}
+
+/// Output mode shared by plain-text and inline-token helpers.
+@derive(Copy)
+priv enum RenderMode {
+    Html
+    Xhtml
+}
+
+/// No link/entry inside compact dense `u64` arrays and intrusive tag lists.
+priv const INL_NONE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Whether an inline line break is soft (`\n`) or hard (`<br>\n`).
+@derive(Copy, Eq, Show)
+pub enum BreakKind {
+    Soft
+    Hard
+}
+
+/// One parsed inline event emitted by `Inlines.parse`.
+@derive(Copy)
+pub enum Inline {
+    Text { text: [u8] }
+    Code { text: [u8] }
+    Html { text: [u8] }
+    Autolink { kind: AutoKind, text: [u8], safe: bool }
+    Open { tag: Tag }
+    Close { tag: Tag }
+    Link { dest: [u8], title: Option<[u8]>, safe: bool }
+    EndLink
+    Image { dest: [u8], title: Option<[u8]>, safe: bool }
+    EndImage
+    Break { kind: BreakKind }
+}
+
+/// One parsed inline event with exact byte spans into the normalized inline text slice.
+/// Callers map each `Span` through `Batch.source_span` to obtain original UTF-8 byte offsets.
+@derive(Copy)
+pub enum SpannedInline {
+    Text { text: [u8], span: Span }
+    Code { text: [u8], span: Span, open_delim: Span, close_delim: Span }
+    Html { text: [u8], span: Span }
+    Autolink { kind: AutoKind, text: [u8], safe: bool, span: Span, angle: bool }
+    Open { tag: Tag, delim: Span }
+    Close { tag: Tag, delim: Span }
+    Link {
+        dest: [u8]
+        title: Option<[u8]>
+        safe: bool
+        span: Span
+        open_delim: Span
+        close_delim: Span
+        dest_span: Option<Span>
+        title_span: Option<Span>
+    }
+    EndLink { delim: Span }
+    Image {
+        dest: [u8]
+        title: Option<[u8]>
+        safe: bool
+        span: Span
+        open_delim: Span
+        close_delim: Span
+        dest_span: Option<Span>
+        title_span: Option<Span>
+    }
+    EndImage { delim: Span }
+    Break { kind: BreakKind, span: Span }
+}
+
+/// Zero-allocation inline token.
+@derive(Copy)
+priv enum Tok {
+    TextSrc { st: u64, en: u64 }
+    TextPool { st: u64, en: u64 }
+    Code { st: u64, en: u64 }
+    Html { st: u64, en: u64 }
+    AutoUri { st: u64, en: u64 }
+    AutoEmail { st: u64, en: u64 }
+    AutoAddr { st: u64, en: u64 }
+    AutoWww { st: u64, en: u64 }
+    Open { slot: u64 }
+    Close { slot: u64 }
+    Break { kind: BreakKind }
+    Delim { slot: u64 }
+}
+
+@inline(always)
+priv fn tok_autolink(span: AutoHit) -> Tok {
+    let en = auto_end(span)
+    match span.en_kind & 3u64 {
+        0u64 => .AutoUri { st: span.st, en },
+        1u64 => .AutoEmail { st: span.st, en },
+        2u64 => .AutoAddr { st: span.st, en },
+        _ => .AutoWww { st: span.st, en },
+    }
+}
+
+/// Intrusive linked-list node for opening/closing tags collected on a delimiter run.
+@derive(Copy)
+priv struct TagNode {
+    priv tag: Tag
+    priv next: u64
+}
+
+/// Flat `copy` delimiter entry stored in `InlScratch.delims` with zero per-delimiter `Vec`s.
+@derive(Copy)
+priv struct Delim {
+    priv ch: u8
+    priv can_open: bool
+    priv can_close: bool
+    priv quote_left: bool
+    priv at: u64
+    priv orig_len: u64
+    priv literal: u64
+    priv opens_head: u64
+    priv closes_head: u64
+    priv closes_tail: u64
+}
+
+/// Pending accumulated plain text before flushing to `Tok.Text`.
+@derive(Copy)
+priv enum TextRun {
+    Empty
+    Src { st: u64, en: u64 }
+    Pool { st: u64, en: u64, src_st: u64, src_en: u64 }
+}
+
+/// Three-phase lazy acceleration table for adversarial inputs.
+priv enum LazyVec {
+    Direct
+    Tripped
+    Built { table: Vec<u64> }
+}
+
+@derive(Copy)
+priv enum BracketKind {
+    Link
+    Image
+}
+
+@derive(Copy)
+priv struct Bracket {
+    priv at: u64
+    priv token: u64
+    priv first: u64
+    priv kind: BracketKind
+    priv prior_link: u64
+}
+
+@derive(Copy)
+priv enum Origin {
+    Source
+    Paragraph
+    Document
+}
+
+@derive(Copy)
+priv struct Target {
+    priv origin: Origin
+    priv dest: Span
+    priv title: Option<Span>
+    priv safe: bool
+    priv url_safe: bool = false
+}
+
+@derive(Copy)
+priv struct Link {
+    priv kind: BracketKind
+    priv target: Target
+    priv span: Span
+    priv open_delim: Span
+    priv close_delim: Span
+    priv dest_span: Option<Span>
+    priv title_span: Option<Span>
+}
+
+@inline
+priv fn target_bytes(s: [u8], sc: InlScratch, origin: Origin) -> [u8] {
+    match origin {
+        .Source => s,
+        .Paragraph => sc.pool.view_of(),
+        .Document => sc.refs.bytes.view_of(),
+    }
+}
+
+@inline
+priv fn link_dest(s: [u8], sc: InlScratch, t: Target) -> [u8] {
+    let bytes = target_bytes(s, sc, t.origin)
+    bytes[t.dest.start..t.dest.end]
+}
+
+/// Reusable inline scratch arenas shared across an entire document parse/render.
+priv struct InlScratch {
+    priv flavor: Flavor
+    priv bare_autolinks: bool
+    priv smart: bool
+    priv refs: RefBook
+    priv brackets: Vec<Bracket>
+    priv links: Vec<Link>
+    priv toks: Vec<Tok>
+    priv tok_spans: Vec<Span>
+    priv delims: Vec<Delim>
+    priv tags: Vec<TagNode>
+    priv dstack: DStack
+    priv html_tags: TagWriter
+    priv pool: Out
+}
+
+priv fn inl_scratch_new() -> InlScratch {
+    InlScratch {
+        flavor: .Document,
+        bare_autolinks: false,
+        smart: false,
+        refs: ref_book_new(),
+        brackets: [],
+        links: [],
+        toks: [],
+        tok_spans: [],
+        delims: [],
+        tags: [],
+        dstack: dstack_new(),
+        html_tags: TagWriter { mode: .Html, parents: [] },
+        pool: Out.new(0),
+    }
+}
+
+/// Lookup table extending `INLINE_LUT` with smart punctuation triggers (`'`, `"`, `-`, `.`).
+priv const SMART_INLINE_LUT: [u8; 256] = [
+    0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,1,1,0,0,0,1,1,0,0,1,0,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,0,1,
+    1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+]
+
+@inline @overflow(wrap)
+priv fn smart_special_at_b(bs: [u8], from: u64, to: u64) -> u64 {
+    let lim: u64 = if to <= bs.len { to } else { bs.len }
+    let i: u64 = from
+    while i < lim && SMART_INLINE_LUT[bs[i].to_u64()] == 0u8 { i += 1u64 }
+    i
+}
+
+@inline(always)
+priv fn push_tok(mut sc: InlScratch, tok: Tok, span: Span) {
+    sc.toks.push(tok)
+    sc.tok_spans.push(span)
+}
+
+/// The angle scanner stops at another '<', so a run of unmatched openers
+/// cannot repeatedly search the entire paragraph for a closing '>'.
+@inline
+priv fn angle_at(s: [u8], at: u64, flavor: Flavor) -> AutoHit {
+    let st = at + 1
+    let en = std.bytes.find_byte2(s, st, s.len, '<', '>')
+    if en == s.len || s[en] != '>' { return AUTO_NONE }
+    let u = s[st..en]
+    let .Some(kind) = angle_link(u) else { return AUTO_NONE }
+    if flavor is .Document && kind is .Uri {
+        if (u.len == 8 && inl_ci_prefix_b(u, "https://")) ||
+            (u.len == 7 && (inl_ci_prefix_b(u, "http://") || inl_ci_prefix_b(u, "mailto:"))) {
+            return AUTO_NONE
+        }
+    }
+    auto_pack(kind, st, en)
+}
+
+/// Emit em/en dashes for a run of `numhyphens >= 2` hyphens matching cmark-gfm `handle_hyphen`.
+@overflow(wrap)
+priv fn push_smart_hyphens(mut pool: Out, numhyphens: u64) {
+    let en_count: u64 = 0u64
+    let em_count: u64 = 0u64
+    if numhyphens % 3u64 == 0u64 {
+        em_count = numhyphens / 3u64
+    } else if numhyphens % 2u64 == 0u64 {
+        en_count = numhyphens / 2u64
+    } else if numhyphens % 3u64 == 2u64 {
+        en_count = 1u64
+        em_count = (numhyphens - 2u64) / 3u64
+    } else {
+        en_count = 2u64
+        em_count = (numhyphens - 4u64) / 3u64
+    }
+    for _ in 0..em_count { out_bytes(mut pool, b"\xe2\x80\x94") }
+    for _ in 0..en_count { out_bytes(mut pool, b"\xe2\x80\x93") }
+}
+
+/// One lexical pass. Code, HTML and angle autolinks consume their whole spans
+/// before brackets get a chance to close. A second pass over tokens resolves
+/// emphasis and smart quotes in each successful link's scope.
+@overflow(wrap)
+priv fn inl_parse_into(sb: [u8], mut sc: InlScratch) -> bool {
+    let bare: AutoHit = if sc.bare_autolinks { bare_next(sb, 0) } else { AUTO_NONE }
+    let stop0: u64 = auto_start(bare, sb.len)
+    let first_hit: u64 = if sc.smart { smart_special_at_b(sb, 0, stop0) } else { inl_special_at_b(sb, 0, stop0) }
+    if first_hit == sb.len { return false }
+    inl_parse_rest(sb, 0, first_hit, bare, mut sc)
+    true
+}
+
+@inline(always)
+priv fn inl_parse_rest_probe(sb: [u8], from: u64, first_hit: u64, probe: u64, mut sc: InlScratch) {
+    inl_parse_rest_ex(sb, from, first_hit, AUTO_NONE, probe, mut sc)
+}
+
+@inline(always)
+priv fn inl_parse_rest(sb: [u8], from: u64, first_hit: u64, initial: AutoHit, mut sc: InlScratch) {
+    inl_parse_rest_ex(sb, from, first_hit, initial, INL_NONE, mut sc)
+}
+
+@overflow(wrap)
+priv fn inl_parse_rest_ex(sb: [u8], from: u64, first_hit: u64, initial: AutoHit, init_probe: u64, mut sc: InlScratch) {
+    let slen = sb.len
+    let bare = initial
+    let probe: u64 = init_probe
+    let probe_from: u64 = from
+    let stop: u64 = if probe < slen { auto_probe_min_start(sb, from, probe) } else { auto_start(bare, slen) }
+    sc.toks.clear(); sc.tok_spans.clear(); sc.delims.clear(); sc.tags.clear(); sc.pool.clear()
+    sc.brackets.clear(); sc.links.clear()
+    if slen >= 64u64 {
+        let hint: u64 = std.num.min<u64>(slen >> 3u64, 64u64)
+        sc.toks.reserve(hint)
+        sc.tok_spans.reserve(hint)
+    }
+    let ticks = LazyVec.Direct
+    let raw = RawScan {}
+    let last_link: u64 = 0; let paren: u64 = 0; let mbase: u64 = 0u64; let mmask: u64 = 0u64
+    let tr = TextRun.Empty
+    if first_hit > from { tr_push_src(mut tr, mut sc.pool, sb, from, first_hit) }
+    let i = first_hit
+    let is_smart = sc.smart
+    while i < slen {
+        if stop < i {
+            if probe < slen && probe >= i { probe_from = i; stop = auto_probe_min_start(sb, i, probe) }
+            else {
+                probe = INL_NONE
+                bare = if sc.bare_autolinks { bare_next(sb, i) } else { AUTO_NONE }
+                stop = auto_start(bare, slen)
+            }
+        }
+        let hit: u64 = if i == first_hit { i }
+            else if is_smart { smart_special_at_b(sb, i, stop) }
+            else { inl_next_special(sb, i, stop, mut mbase, mut mmask) }
+        if hit > i { tr_push_src(mut tr, mut sc.pool, sb, i, hit); i = hit }
+        if i >= slen { break }
+        if i == stop && probe < slen {
+            bare = if sc.bare_autolinks { bare_next_from(sb, probe_from, probe) } else { AUTO_NONE }
+            probe = INL_NONE
+            stop = auto_start(bare, slen)
+            if i != stop { continue }
+        }
+        if i == stop && auto_is_some(bare) {
+            if sc.brackets.len() > 0 {
+                bare = bare_next(sb, auto_end(bare))
+                stop = auto_start(bare, slen)
+                continue
+            }
+            let span = bare_finish(sb, bare)
+            tr_flush(mut tr, mut sc.toks, mut sc.tok_spans)
+            push_tok(mut sc, tok_autolink(span), Span { start: span.st, end: auto_end(span) })
+            i = auto_end(span)
+            continue
+        }
+        let b: u8 = sb[i]
+        if b == '\\' {
+            if i + 1u64 >= slen {
+                tr_push_src(mut tr, mut sc.pool, sb, i, i + 1u64); i = i + 1u64
+            } else {
+                let nb: u8 = sb[i + 1u64]
+                if nb == 10u8 {
+                    tr_flush(mut tr, mut sc.toks, mut sc.tok_spans)
+                    push_tok(mut sc, Tok.Break { kind: BreakKind.Hard }, Span { start: i, end: i + 2u64 })
+                    i = i + 2u64
+                } else if inl_punct(nb) {
+                    tr_push_byte_span(mut tr, mut sc.pool, sb, nb, i, i + 2u64)
+                    i = i + 2u64
+                } else {
+                    tr_push_src(mut tr, mut sc.pool, sb, i, i + 1u64); i = i + 1u64
+                }
+            }
+        } else if b == 96u8 {
+            let n: u64 = run_len_b(sb, i, slen, 96u8)
+            match lazy_find_tick_in(mut ticks, sb, i, n) {
+                .Some(end) => {
+                    tr_flush(mut tr, mut sc.toks, mut sc.tok_spans)
+                    push_tok(mut sc, Tok.Code { st: i + n, en: end }, Span { start: i, end: end + n })
+                    i = end + n
+                }
+                .None => { tr_push_src(mut tr, mut sc.pool, sb, i, i + n); i = i + n }
+            }
+        } else if b == '*' || b == '_' || b == '~' {
+            let n = run_len_b(sb, i, slen, b)
+            if b == '~' && (sc.flavor is .CommonMark ||
+                (sc.flavor is .Gfm && n > 2) || (sc.flavor is .Document && n < 2)) {
+                tr_push_src(mut tr, mut sc.pool, sb, i, i + n)
+                i += n
+                continue
+            }
+            let (can_open, can_close) = run_flanks(sb, i, n, b)
+            if !can_open && !can_close {
+                tr_push_src(mut tr, mut sc.pool, sb, i, i + n)
+            } else {
+                tr_flush(mut tr, mut sc.toks, mut sc.tok_spans)
+                let slot: u64 = sc.delims.len()
+                sc.delims.push(Delim {
+                    ch: b, can_open, can_close, quote_left: false, at: i,
+                    orig_len: n, literal: n, opens_head: INL_NONE, closes_head: INL_NONE, closes_tail: INL_NONE,
+                })
+                push_tok(mut sc, Tok.Delim { slot }, Span { start: i, end: i + n })
+            }
+            i = i + n
+        } else if is_smart && (b == '\'' || b == '"') {
+            let (left, right) = run_flanks_lr(sb, i, 1u64)
+            let before_b: u8 = if i > 0u64 { sb[i - 1u64] } else { 0u8 }
+            let can_open: bool = left && !right && before_b != ']' && before_b != ')'
+            let can_close: bool = right
+            let quote_left: bool = b == '"' && !can_close
+            tr_flush(mut tr, mut sc.toks, mut sc.tok_spans)
+            let slot: u64 = sc.delims.len()
+            sc.delims.push(Delim {
+                ch: b, can_open, can_close, quote_left, at: i,
+                orig_len: 1u64, literal: 1u64, opens_head: INL_NONE, closes_head: INL_NONE, closes_tail: INL_NONE,
+            })
+            push_tok(mut sc, Tok.Delim { slot }, Span { start: i, end: i + 1u64 })
+            i += 1u64
+        } else if is_smart && b == '-' {
+            let n = run_len_b(sb, i, slen, '-')
+            if n >= 2u64 {
+                let (pst, src_st) = tr_open_pool_span(mut tr, mut sc.pool, sb, i)
+                push_smart_hyphens(mut sc.pool, n)
+                tr = TextRun.Pool { st: pst, en: out_len(sc.pool), src_st, src_en: i + n }
+                i += n
+            } else {
+                tr_push_src(mut tr, mut sc.pool, sb, i, i + 1u64)
+                i += 1u64
+            }
+        } else if is_smart && b == '.' {
+            if i + 2u64 < slen && sb[i + 1u64] == '.' && sb[i + 2u64] == '.' {
+                let (pst, src_st) = tr_open_pool_span(mut tr, mut sc.pool, sb, i)
+                out_bytes(mut sc.pool, b"\xe2\x80\xa6")
+                tr = TextRun.Pool { st: pst, en: out_len(sc.pool), src_st, src_en: i + 3u64 }
+                i += 3u64
+            } else {
+                tr_push_src(mut tr, mut sc.pool, sb, i, i + 1u64)
+                i += 1u64
+            }
+        } else if b == '[' || (b == '!' && i + 1 < slen && sb[i + 1] == '[') {
+            if i >= paren && probe >= slen && !auto_is_some(bare) && sc.refs.map.len() == 0 {
+                paren = std.bytes.find_byte(sb, i, slen, ')')
+            }
+            if paren == slen {
+                let step: u64 = if b == '[' { run_len_b(sb, i, slen, '[') } else { 1u64 }
+                tr_push_src(mut tr, mut sc.pool, sb, i, i + step)
+                i += step
+                continue
+            }
+            tr_flush(mut tr, mut sc.toks, mut sc.tok_spans)
+            i = push_brackets(mut sc, sb, i, last_link)
+        } else if b == ']' && sc.brackets.len() > 0 {
+            if close_bracket(sb, i, mut last_link, mut tr, mut sc) is .Some(after) {
+                i = after
+            } else {
+                tr_push_src(mut tr, mut sc.pool, sb, i, i + 1)
+                i += 1
+            }
+        } else if b == ']' {
+            let step: u64 = run_len_b(sb, i, slen, ']')
+            tr_push_src(mut tr, mut sc.pool, sb, i, i + step)
+            i += step
+        } else if b == '!' {
+            tr_push_src(mut tr, mut sc.pool, sb, i, i + 1)
+            i += 1
+        } else if b == 38u8 {
+            let (next, e) = entity_lookup(sb, i)
+            if next != 0u64 {
+                let (pst, src_st) = tr_open_pool_span(mut tr, mut sc.pool, sb, i)
+                entity_push(mut sc.pool, e)
+                tr = TextRun.Pool { st: pst, en: out_len(sc.pool), src_st, src_en: next }
+                i = next
+            } else {
+                let nx: u64 = if is_smart { smart_special_at_b(sb, i + 1u64, stop) } else { inl_next_special(sb, i + 1u64, stop, mut mbase, mut mmask) }
+                tr_push_src(mut tr, mut sc.pool, sb, i, nx)
+                i = nx
+            }
+        } else if b == '<' {
+            let aspan = angle_at(sb, i, sc.flavor)
+            if auto_is_some(aspan) {
+                tr_flush(mut tr, mut sc.toks, mut sc.tok_spans)
+                push_tok(mut sc, tok_autolink(aspan), Span { start: i, end: auto_end(aspan) + 1u64 })
+                i = auto_end(aspan) + 1
+            } else if raw_inline_end(sb, i, mut raw) is .Some(end) {
+                tr_flush(mut tr, mut sc.toks, mut sc.tok_spans)
+                push_tok(mut sc, .Html { st: i, en: end }, Span { start: i, end })
+                i = end
+            } else {
+                tr_push_src(mut tr, mut sc.pool, sb, i, i + 1)
+                i += 1
+            }
+        } else {
+            let (kind, brk_st) = line_break_spanned(mut tr, sb, i)
+            tr_flush(mut tr, mut sc.toks, mut sc.tok_spans)
+            push_tok(mut sc, .Break { kind }, Span { start: brk_st, end: i + 1u64 })
+            i = i + 1u64
+        }
+    }
+    tr_flush(mut tr, mut sc.toks, mut sc.tok_spans)
+    if sc.delims.len() > 1u64 {
+        if sc.links.len() == 0u64 {
+            inl_resolve_delims_flat(mut sc.delims, mut sc.tags, mut sc.dstack)
+        } else {
+            inl_resolve_delims(sc.toks.view_of(), mut sc.delims, mut sc.tags, mut sc.dstack)
+        }
+    }
+}
+
+priv fn parse_inlines_with(mut inl: InlScratch, mut scratch: Out, text: [u8], emit: Inline -> ()) {
+    if text.len == 0u64 { return }
+    if !inl_parse_into(text, mut inl) {
+        emit(.Text { text })
+        return
+    }
+    let toks = inl.toks.view_of()
+    let delims = inl.delims.view_of()
+    let tags = inl.tags.view_of()
+    let links = inl.links.view_of()
+    for t in toks {
+        match t {
+            .TextSrc { st, en } => if en > st { emit(.Text { text: text[st..en] }) },
+            .TextPool { st, en } => if en > st { emit(.Text { text: out_view_range(inl.pool, st, en) }) },
+            .Code { st, en } => emit_inline_code(text[st..en], mut scratch, emit),
+            .Html { st, en } => emit(.Html { text: text[st..en] }),
+            .AutoUri { st, en } => {
+                let url = text[st..en]
+                emit(.Autolink { kind: .Uri, text: url, safe: safe_url_bytes(url) })
+            }
+            .AutoEmail { st, en } => emit(.Autolink { kind: .Email, text: text[st..en], safe: true }),
+            .AutoAddr { st, en } => {
+                let url = text[st..en]
+                emit(.Autolink { kind: .Address, text: url, safe: safe_url_bytes(url) })
+            }
+            .AutoWww { st, en } => emit(.Autolink { kind: .Www, text: text[st..en], safe: true }),
+            .Open { slot } => {
+                let link = links[slot]
+                let dest = link_dest(text, inl, link.target)
+                let title: Option<[u8]> = match link.target.title {
+                    .Some(sp) => .Some(target_bytes(text, inl, link.target.origin)[sp.start..sp.end]),
+                    .None => .None,
+                }
+                match link.kind {
+                    .Link => emit(.Link { dest, title, safe: link.target.safe }),
+                    .Image => emit(.Image { dest, title, safe: link.target.safe }),
+                }
+            }
+            .Close { slot } => {
+                match links[slot].kind {
+                    .Link => emit(.EndLink),
+                    .Image => emit(.EndImage),
+                }
+            }
+            .Break { kind } => emit(.Break { kind }),
+            .Delim { slot } => emit_inline_delim(delims, slot, tags, mut scratch, emit),
+        }
+    }
+}
+
+priv fn parse_inlines_spanned_with(mut inl: InlScratch, mut scratch: Out, text: [u8], emit: SpannedInline -> ()) {
+    if text.len == 0u64 { return }
+    if !inl_parse_into(text, mut inl) {
+        emit(.Text { text, span: Span { start: 0u64, end: text.len } })
+        return
+    }
+    let toks = inl.toks.view_of()
+    let spans = inl.tok_spans.view_of()
+    let delims = inl.delims.view_of()
+    let tags = inl.tags.view_of()
+    let links = inl.links.view_of()
+    for idx in 0..toks.len {
+        let t = toks[idx]
+        let sp = spans[idx]
+        match t {
+            .TextSrc { st, en } => if en > st { emit(.Text { text: text[st..en], span: sp }) },
+            .TextPool { st, en } => if en > st { emit(.Text { text: out_view_range(inl.pool, st, en), span: sp }) },
+            .Code { st, en } => {
+                let open_delim = Span { start: sp.start, end: st }
+                let close_delim = Span { start: en, end: sp.end }
+                emit_spanned_code(text[st..en], sp, open_delim, close_delim, mut scratch, emit)
+            }
+            .Html { st, en } => emit(.Html { text: text[st..en], span: sp }),
+            .AutoUri { st, en } => {
+                let url = text[st..en]
+                let angle: bool = sp.start < st
+                emit(.Autolink { kind: .Uri, text: url, safe: safe_url_bytes(url), span: sp, angle })
+            }
+            .AutoEmail { st, en } => {
+                let angle: bool = sp.start < st
+                emit(.Autolink { kind: .Email, text: text[st..en], safe: true, span: sp, angle })
+            }
+            .AutoAddr { st, en } => {
+                let url = text[st..en]
+                emit(.Autolink { kind: .Address, text: url, safe: safe_url_bytes(url), span: sp, angle: false })
+            }
+            .AutoWww { st, en } => emit(.Autolink { kind: .Www, text: text[st..en], safe: true, span: sp, angle: false }),
+            .Open { slot } => {
+                let link = links[slot]
+                let dest = link_dest(text, inl, link.target)
+                let title: Option<[u8]> = match link.target.title {
+                    .Some(tsp) => .Some(target_bytes(text, inl, link.target.origin)[tsp.start..tsp.end]),
+                    .None => .None,
+                }
+                match link.kind {
+                    .Link => emit(.Link {
+                        dest, title, safe: link.target.safe,
+                        span: link.span, open_delim: link.open_delim, close_delim: link.close_delim,
+                        dest_span: link.dest_span, title_span: link.title_span,
+                    }),
+                    .Image => emit(.Image {
+                        dest, title, safe: link.target.safe,
+                        span: link.span, open_delim: link.open_delim, close_delim: link.close_delim,
+                        dest_span: link.dest_span, title_span: link.title_span,
+                    }),
+                }
+            }
+            .Close { slot } => {
+                let link = links[slot]
+                match link.kind {
+                    .Link => emit(.EndLink { delim: link.close_delim }),
+                    .Image => emit(.EndImage { delim: link.close_delim }),
+                }
+            }
+            .Break { kind } => emit(.Break { kind, span: sp }),
+            .Delim { slot } => emit_spanned_delim(delims, slot, tags, mut scratch, emit),
+        }
+    }
+}
+
+pub fn Inlines.parse(mut sc: Inlines, text: [u8], emit: Inline -> ()) {
+    parse_inlines_with(mut sc.inl, mut sc.cell_buf, text, emit)
+}
+
+pub fn Inlines.parse_spanned(mut sc: Inlines, text: [u8], emit: SpannedInline -> ()) {
+    parse_inlines_spanned_with(mut sc.inl, mut sc.cell_buf, text, emit)
+}
+
+pub fn Inlines.parse_cell(mut sc: Inlines, cell: [u8], emit: Inline -> ()) {
+    if std.bytes.find_byte(cell, 0u64, cell.len, 92u8) == cell.len {
+        parse_inlines_with(mut sc.inl, mut sc.cell_buf, cell, emit)
+        return
+    }
+    sc.cell_unesc.clear()
+    unescape_pipes_into(mut sc.cell_unesc, cell, 0u64, cell.len)
+    parse_inlines_with(mut sc.inl, mut sc.cell_buf, sc.cell_unesc.view_of(), emit)
+}
+
+@inline(always)
+priv fn remap_cell_span(mv: [u64], cell_len: u64, sp: Span) -> Span {
+    let s = if sp.start < mv.len { mv[sp.start] } else { cell_len }
+    let e = if sp.end < mv.len { mv[sp.end] } else { cell_len }
+    Span { start: s, end: if e >= s { e } else { s } }
+}
+
+@inline(always)
+priv fn remap_cell_span_opt(mv: [u64], cell_len: u64, opt: Option<Span>) -> Option<Span> {
+    match opt {
+        .Some(sp) => .Some(remap_cell_span(mv, cell_len, sp)),
+        .None => .None,
+    }
+}
+
+/// Parse a pipe-table cell with exact source byte spans mapped back to `cell` (accounting for
+/// unescaped `\|` sequences).
+@overflow(wrap)
+pub fn Inlines.parse_cell_spanned(mut sc: Inlines, cell: [u8], emit: SpannedInline -> ()) {
+    if std.bytes.find_byte(cell, 0u64, cell.len, 92u8) == cell.len {
+        parse_inlines_spanned_with(mut sc.inl, mut sc.cell_buf, cell, emit)
+        return
+    }
+    // Build offset map from unescaped cell index -> original cell index.
+    let map: Vec<u64> = Vec.with_capacity(cell.len + 1u64)
+    sc.cell_unesc.clear()
+    let i: u64 = 0u64
+    while i < cell.len {
+        if cell[i] == '\\' && i + 1u64 < cell.len && cell[i + 1u64] == '|' && !escaped_at_b(cell, i) {
+            out_byte(mut sc.cell_unesc, 124u8)
+            map.push(i)
+            i += 2u64
+        } else {
+            out_byte(mut sc.cell_unesc, cell[i])
+            map.push(i)
+            i += 1u64
+        }
+    }
+    map.push(cell.len)
+    let mv = map.view_of()
+    let clen = cell.len
+    parse_inlines_spanned_with(mut sc.inl, mut sc.cell_buf, sc.cell_unesc.view_of()) { ev =>
+        match ev {
+            .Text { text, span } => emit(.Text { text, span: remap_cell_span(mv, clen, span) }),
+            .Code { text, span, open_delim, close_delim } => emit(.Code {
+                text,
+                span: remap_cell_span(mv, clen, span),
+                open_delim: remap_cell_span(mv, clen, open_delim),
+                close_delim: remap_cell_span(mv, clen, close_delim),
+            }),
+            .Html { text, span } => emit(.Html { text, span: remap_cell_span(mv, clen, span) }),
+            .Autolink { kind, text, safe, span, angle } => emit(.Autolink { kind, text, safe, span: remap_cell_span(mv, clen, span), angle }),
+            .Open { tag, delim } => emit(.Open { tag, delim: remap_cell_span(mv, clen, delim) }),
+            .Close { tag, delim } => emit(.Close { tag, delim: remap_cell_span(mv, clen, delim) }),
+            .Link { dest, title, safe, span, open_delim, close_delim, dest_span, title_span } => emit(.Link {
+                dest, title, safe,
+                span: remap_cell_span(mv, clen, span),
+                open_delim: remap_cell_span(mv, clen, open_delim),
+                close_delim: remap_cell_span(mv, clen, close_delim),
+                dest_span: remap_cell_span_opt(mv, clen, dest_span),
+                title_span: remap_cell_span_opt(mv, clen, title_span),
+            }),
+            .EndLink { delim } => emit(.EndLink { delim: remap_cell_span(mv, clen, delim) }),
+            .Image { dest, title, safe, span, open_delim, close_delim, dest_span, title_span } => emit(.Image {
+                dest, title, safe,
+                span: remap_cell_span(mv, clen, span),
+                open_delim: remap_cell_span(mv, clen, open_delim),
+                close_delim: remap_cell_span(mv, clen, close_delim),
+                dest_span: remap_cell_span_opt(mv, clen, dest_span),
+                title_span: remap_cell_span_opt(mv, clen, title_span),
+            }),
+            .EndImage { delim } => emit(.EndImage { delim: remap_cell_span(mv, clen, delim) }),
+            .Break { kind, span } => emit(.Break { kind, span: remap_cell_span(mv, clen, span) }),
+        }
+    }
+}

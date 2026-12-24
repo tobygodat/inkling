@@ -1,0 +1,422 @@
+/// Unit tests, property tests, read-only guarantees, and hostile-file tests ported from
+/// `mcp/src/lib.rs` and `mcp/src/tools.rs`.
+namespace mcp_tests
+
+priv fn setup_library(dir: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let lib_dir = std.path.join(dir, "library")
+    let lib = books.library.Library.open(lib_dir)?
+    let id = books.book.BookId { value: std.text.repeat("ab", 32) }
+    let book = books.book.Book {
+        id: id.clone(),
+        title: "The Waves",
+        author: .Some("Virginia Woolf"),
+        format: books.book.Format.Epub,
+        parser: books.book.PARSER,
+        chapters: [
+            books.book.Chapter { title: .Some("One"), text: "# One\n\nThe sun had not yet risen.\n" },
+            books.book.Chapter {
+                title: .Some("Two"),
+                text: "# Two\n\n## Morning\n\nThe sea was *indistinguishable* from the sky.\n\n> I see a ring,\\\n> said Bernard.\n",
+            },
+        ],
+        source: .None,
+    }
+    let _ = lib.insert(book)?
+    lib.set_position(id, books.book.Position { chapter: 1, fraction: 0.5f32 })?
+    std.sys.Fs.write(std.path.join(dir, "draft.md"), std.bytes.of_str("# A draft\n\nIt begins."))?
+    id.value
+}
+
+priv fn call_tool_json(name: str, args_json: str) -> str needs { mcp.Store, std.sys.Clock } fails { std.json.Bad } {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args_json}}"
+    let .Some(reply) = mcp.handle_line(req) else {
+        fail books.book.json_bad(0, "reply")
+    }
+    let cur = std.json.Cursor.new(reply)
+    assert cur.field("id")?.as_u64()? == 7
+    let res = cur.field("result")?
+    std.text.from_utf8_lossy(res.raw()?)
+}
+
+priv fn result_text(res_json: str) -> str fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(res_json)
+    let content = cur.field("content")?
+    let first = content.index(0)?
+    first.field("text")?.as_str()?
+}
+
+priv fn result_is_error(res_json: str) -> bool {
+    try {
+        let cur = std.json.Cursor.new(res_json)
+        cur.field("isError")?.as_bool()?
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn snapshot_tree(root: str) -> Map<str, Vec<u8>> needs { std.sys.Fs } {
+    let out: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    walk_tree(root, "", mut out)
+    out
+}
+
+priv fn walk_tree(dir: str, prefix: str, mut out: Map<str, Vec<u8>>) needs { std.sys.Fs } {
+    let items = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for item in items {
+        let rel = if prefix.is_empty() { item.name.clone() } else { "$prefix/${item.name}" }
+        let full = std.path.join(dir, item.name)
+        if item.kind == std.sys.FileKind.Dir {
+            walk_tree(full, rel, mut out)
+        } else if item.kind == std.sys.FileKind.File {
+            let b = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => continue }
+            out.insert(move rel, move b)
+        }
+    }
+}
+
+priv fn maps_equal(a: Map<str, Vec<u8>>, b: Map<str, Vec<u8>>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.keys_view() {
+        let .Some(va) = a.lookup(k) else { return false }
+        let .Some(vb) = b.lookup(k) else { return false }
+        if va != vb { return false }
+    }
+    true
+}
+
+test "the handshake agrees a version and notifications get no reply" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let _ = setup_library("/data")?
+        provide { mcp.Folder("/data") } {
+            let r1 = mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")
+            let .Some(s1) = r1 else { assert false; return }
+            assert std.json.Cursor.new(s1).field("result")?.field("protocolVersion")?.as_str()? == "2025-06-18"
+
+            let r2 = mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")
+            let .Some(s2) = r2 else { assert false; return }
+            assert std.json.Cursor.new(s2).field("result")?.field("protocolVersion")?.as_str()? == mcp.VERSIONS[0]
+
+            assert mcp.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+            assert mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}") is .None
+
+            let .Some(unk) = mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/list\"}") else { assert false; return }
+            assert std.json.Cursor.new(unk).field("error")?.field("code")?.as_i64()? == mcp.METHOD_NOT_FOUND
+
+            let .Some(junk) = mcp.handle_line("{not json") else { assert false; return }
+            let jc = std.json.Cursor.new(junk)
+            assert jc.field("error")?.field("code")?.as_i64()? == mcp.PARSE_ERROR
+            assert jc.field("id")?.kind()? is .Null
+
+            let .Some(listed) = mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}") else { assert false; return }
+            let arr = std.json.Cursor.new(listed).field("result")?.field("tools")?
+            let names: Vec<str> = []
+            while arr.next_elem()? is .Some(elem) {
+                names.push(elem.field("name")?.as_str()?)
+            }
+            assert names == ["list_books", "read_book", "search_library", "read_draft", "list_documents", "read_document", "list_highlights"]
+
+            let .Some(missing) = mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_everything\"}}") else { assert false; return }
+            assert std.json.Cursor.new(missing).field("error")?.field("code")?.as_i64()? == mcp.INVALID_PARAMS
+        }
+    }
+}
+
+test "the tools read the library and the draft from the data folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let id = setup_library("/data")?
+        provide { mcp.Folder("/data") } {
+            let books_txt = result_text(call_tool_json("list_books", "{}")?)?
+            let bc = std.json.Cursor.new(books_txt).index(0)?
+            assert bc.field("id")?.as_str()? == id
+            assert bc.field("title")?.as_str()? == "The Waves"
+            assert bc.field("position")?.field("chapter")?.as_u64()? == 1
+            assert bc.field("progress")?.as_f64()? == 0.75f64
+
+            let contents = result_text(call_tool_json("read_book", "{\"book_id\":\"$id\"}")?)?
+            assert contents.contains("0. One") && contents.contains("1. Two")
+
+            let ch = call_tool_json("read_book", "{\"book_id\":\"$id\",\"chapter\":1}")?
+            assert result_text(ch)? == "# Two\n\n## Morning\n\nThe sea was *indistinguishable* from the sky.\n\n> I see a ring,\\\n> said Bernard.\n"
+            assert result_is_error(call_tool_json("read_book", "{\"book_id\":\"$id\",\"chapter\":2}")?)
+            assert result_is_error(call_tool_json("read_book", "{\"book_id\":\"nope\"}")?)
+
+            let hits_txt = result_text(call_tool_json("search_library", "{\"query\":\"THE SEA\"}")?)?
+            let hc = std.json.Cursor.new(hits_txt)
+            let h0 = hc.index(0)?
+            assert h0.field("chapter")?.as_u64()? == 1
+
+            let lib = books.library.Library.open("/data/library")?
+            let later = books.highlights.Highlight { chapter: 1, start: 26, end: 51, words: "indistinguishable", made: 1_700_000_000_000 }
+            let earlier = books.highlights.Highlight { chapter: 0, start: 7, end: 14, words: "The sun", made: 1_700_000_100_000 }
+            lib.set_highlights(books.book.BookId { value: id.clone() }, [later, earlier])?
+
+            let hl_args = ["{}", "{\"book_id\":\"$id\"}"]
+            for a in hl_args {
+                let txt = result_text(call_tool_json("list_highlights", a)?)?
+                let arr = std.json.Cursor.new(txt)
+                let words: Vec<str> = []
+                while arr.next_elem()? is .Some(elem) {
+                    words.push(elem.field("words")?.as_str()?)
+                }
+                assert words == ["The sun", "indistinguishable"]
+                let second = std.json.Cursor.new(txt).index(1)?
+                assert second.field("book_id")?.as_str()? == id
+                assert second.field("chapter")?.as_u64()? == 1
+                assert second.field("start")?.as_u64()? == 26
+            }
+            assert result_is_error(call_tool_json("list_highlights", "{\"book_id\":\"nope\"}")?)
+            assert result_text(call_tool_json("read_draft", "{}")?)? == "# A draft\n\nIt begins."
+        }
+    }
+}
+
+test "the documents are listed and read and the draft is the one open last" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let _ = setup_library("/data")?
+        let docs = core.documents.Documents.new("/data")
+        docs.migrate("/data")?
+        let later = std.time.Timestamp { ns: std.sys.Clock.wall().ns + 60_000_000_000i64 }
+        docs.restore("2", "# Second\n\nNewer.", later)?
+        provide { mcp.Folder("/data") } {
+            let listed_txt = result_text(call_tool_json("list_documents", "{}")?)?
+            let arr = std.json.Cursor.new(listed_txt)
+            let titles: Vec<str> = []
+            while arr.next_elem()? is .Some(elem) {
+                titles.push(elem.field("title")?.as_str()?)
+            }
+            assert titles == ["Second", "A draft"]
+            assert result_text(call_tool_json("read_document", "{\"document_id\":\"draft\"}")?)? == "# A draft\n\nIt begins."
+            assert result_is_error(call_tool_json("read_document", "{\"document_id\":\"../settings\"}")?)
+            assert result_text(call_tool_json("read_draft", "{}")?)? == "# Second\n\nNewer."
+
+            let settings = core.store.Settings.load("/data")
+            settings.document = .Some("draft")
+            settings.save("/data")?
+            assert result_text(call_tool_json("read_draft", "{}")?)? == "# A draft\n\nIt begins."
+        }
+    }
+}
+
+test "calling every tool leaves the data folder unchanged" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let id = setup_library("/data")?
+        let before = snapshot_tree("/data")
+        provide { mcp.Folder("/data") } {
+            let _ = call_tool_json("list_books", "{}")?
+            let _ = call_tool_json("read_book", "{\"book_id\":\"$id\"}")?
+            let _ = call_tool_json("read_book", "{\"book_id\":\"$id\",\"chapter\":0}")?
+            let _ = call_tool_json("search_library", "{\"query\":\"sun\"}")?
+            let _ = call_tool_json("read_draft", "{}")?
+            let _ = call_tool_json("list_documents", "{}")?
+            let _ = call_tool_json("read_document", "{\"document_id\":\"draft\"}")?
+            let _ = call_tool_json("list_highlights", "{\"book_id\":\"$id\"}")?
+        }
+        let after = snapshot_tree("/data")
+        assert maps_equal(before, after)
+
+        // Also when `/empty` has no `library/` directory at all, calling every tool creates nothing.
+        std.sys.Fs.make_dir_all("/empty")?
+        let empty_before = snapshot_tree("/empty")
+        provide { mcp.Folder("/empty") } {
+            let _ = call_tool_json("list_books", "{}")?
+            let _ = call_tool_json("read_book", "{\"book_id\":\"abc\"}")?
+            let _ = call_tool_json("search_library", "{\"query\":\"sun\"}")?
+            let _ = call_tool_json("read_draft", "{}")?
+            let _ = call_tool_json("list_documents", "{}")?
+            let _ = call_tool_json("read_document", "{\"document_id\":\"draft\"}")?
+            let _ = call_tool_json("list_highlights", "{}")?
+        }
+        assert maps_equal(empty_before, snapshot_tree("/empty"))
+    }
+}
+
+test "the search limits are the ones tools.json states" {
+    let arr = std.json.Cursor.new(mcp.tools_list_json())
+    let limit = arr.index(2)?.field("inputSchema")?.field("properties")?.field("limit")?
+    assert limit.field("default")?.as_u64()? == mcp.DEFAULT_HITS
+    assert limit.field("maximum")?.as_u64()? == mcp.MAX_HITS
+}
+
+priv fn rng_next(mut seed: u64) -> u64 {
+    let x = seed
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    seed = x
+    x
+}
+
+/// Property test ported from `mcp/src/tools.rs`: any piece of a text is found in it, whatever
+/// its case, and every match is a slice of the original text that holds the query once folded.
+test "a piece of the text is found in any case" {
+    let alphabet: [str; 36] = [
+        "a", "b", "c", "i", "k", "s", "z", "A", "B", "I", "K", "S", "Z",
+        " ", ".", "-", "0", "9",
+        "é", "É", "ü", "Ü", "ñ", "Ñ",
+        "İ", "ı", "K", "ß",
+        "Σ", "σ", "ς", "Δ", "δ",
+        "Ж", "ж", "🌊",
+    ]
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15u64
+    let case_i: u64 = 0
+    let checked: u64 = 0
+    while case_i < 250 {
+        let len = 1u64 + (rng_next(mut seed) % 60u64)
+        let tb = std.text.Builder.new()
+        let bounds: Vec<u64> = [0u64]
+        let k: u64 = 0
+        while k < len {
+            let sym = alphabet[rng_next(mut seed) % 36u64]
+            tb.push_str(sym)
+            bounds.push(tb.len())
+            k += 1
+        }
+        let text = tb.finish()
+        let a = rng_next(mut seed) % bounds.len()
+        let b = rng_next(mut seed) % bounds.len()
+        let lo = if a < b { a } else { b }
+        let hi = if a < b { b } else { a }
+        if lo < hi {
+            let piece = text[bounds[lo]..bounds[hi]].clone()
+            let upper = (rng_next(mut seed) & 1u64) == 1u64
+            let query = if upper { std.text.upper(piece) } else { piece.clone() }
+            let fq = mcp.fold_unicode(query)
+            if !fq.is_empty() {
+                let ranges = mcp.find_folded(text, fq)
+                if mcp.fold_unicode(piece) == fq {
+                    assert !ranges.is_empty()
+                }
+                for r in ranges {
+                    let matched_slice = text[r.0..r.1].clone()
+                    assert mcp.fold_unicode(matched_slice).contains(fq)
+                    assert mcp.passage(text, r.0, r.1).contains(matched_slice)
+                }
+                checked += 1
+            }
+        }
+        case_i += 1
+    }
+    assert checked >= 150
+}
+
+test "hostile or damaged library files return errors without trapping or writing" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let dir = "/hostile"
+        let lib_dir = "$dir/library"
+        std.sys.Fs.make_dir_all("$lib_dir/books")?
+        std.sys.Fs.make_dir_all("$lib_dir/highlights")?
+        std.sys.Fs.make_dir_all("$dir/documents")?
+
+        // 1. Corrupt library.json -> reads as empty library without trapping
+        std.sys.Fs.write("$lib_dir/library.json", std.bytes.of_str("{broken json"))?
+        provide { mcp.Folder(dir) } {
+            assert result_text(call_tool_json("list_books", "{}")?)? == "[]"
+        }
+
+        // 2. Valid library.json pointing to a damaged book file, a path-traversal id, and a corrupt highlight file
+        let idx = r##"{"books":[{"id":"badbook","title":"Damaged","author":null,"format":"Epub","position":{"chapter":0,"fraction":0.0},"added":1,"chapters":1},{"id":"../escape","title":"Escape","author":null,"format":"Epub","position":{"chapter":0,"fraction":0.0},"added":1,"chapters":1}]}"##
+        std.sys.Fs.write("$lib_dir/library.json", std.bytes.of_str(idx))?
+        std.sys.Fs.write("$lib_dir/books/badbook.json", std.bytes.of_str("{\"id\":not-json"))?
+        std.sys.Fs.write("$lib_dir/highlights/badbook.json", std.bytes.of_str("[[[corrupt"))?
+        std.sys.Fs.write("$dir/documents/badutf8.md", [0xFFu8, 0xFEu8, 0x00u8])?
+        let before = snapshot_tree(dir)
+
+        provide { mcp.Folder(dir) } {
+            assert result_is_error(call_tool_json("read_book", "{\"book_id\":\"badbook\"}")?)
+            assert result_is_error(call_tool_json("read_book", "{\"book_id\":\"../escape\"}")?)
+            assert result_is_error(call_tool_json("search_library", "{\"query\":\"anything\"}")?)
+            assert result_text(call_tool_json("list_highlights", "{\"book_id\":\"badbook\"}")?)? == "[]"
+            assert result_is_error(call_tool_json("read_document", "{\"document_id\":\"badutf8\"}")?)
+
+            // Deeply nested hostile JSON-RPC request -> clean PARSE_ERROR, no stack overflow
+            let deep = "${std.text.repeat("[", 300)}${std.text.repeat("]", 300)}"
+            let .Some(deep_reply) = mcp.handle_line(deep) else { assert false; return }
+            assert std.json.Cursor.new(deep_reply).field("error")?.field("code")?.as_i64()? == mcp.PARSE_ERROR
+        }
+
+        assert maps_equal(before, snapshot_tree(dir))
+    }
+}
+
+test "mcp enforces dotfile guard, highlight ordering, size cap, search limit clamp, rfc3339 offset, and passage context" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let id = setup_library("/edge")?
+        std.sys.Fs.make_dir_all("/edge/documents")?
+        std.sys.Fs.write("/edge/documents/.secret.md", std.bytes.of_str("top secret"))?
+
+        // Unsorted highlights where chapter 0 has a LARGER start than chapter 1 (catches chapter vs start sort bugs).
+        let lib = books.library.Library.open("/edge/library")?
+        let h_ch1 = books.highlights.Highlight { chapter: 1, start: 5, end: 10, words: "ch1", made: 100 }
+        let h_ch0_b = books.highlights.Highlight { chapter: 0, start: 50, end: 60, words: "ch0_later", made: 50 }
+        let h_ch0_a = books.highlights.Highlight { chapter: 0, start: 50, end: 60, words: "ch0_earlier", made: 10 }
+        lib.set_highlights(books.book.BookId { value: id.clone() }, [h_ch1, h_ch0_b, h_ch0_a])?
+
+        // 0. Missing library/ directory lists as empty [] instead of failing.
+        provide { mcp.Folder("/empty-no-lib") } {
+            let empty_res = call_tool_json("list_books", "{}")?
+            assert !result_is_error(empty_res)
+            assert result_text(empty_res)? == "[]"
+        }
+
+        provide { mcp.Folder("/edge") } {
+            // 1. Dotfile document is rejected even when it exists on disk.
+            assert result_is_error(call_tool_json("read_document", "{\"document_id\":\".secret\"}")?)
+
+            // 2. Highlights sort by (chapter, start, made).
+            let hl_txt = result_text(call_tool_json("list_highlights", "{\"book_id\":\"$id\"}")?)?
+            let arr = std.json.Cursor.new(hl_txt)
+            let words: Vec<str> = []
+            while arr.next_elem()? is .Some(elem) {
+                words.push(elem.field("words")?.as_str()?)
+            }
+            assert words == ["ch0_earlier", "ch0_later", "ch1"]
+
+            // 3. search_library limit=0 clamps up to 1 hit (not 0).
+            let hit_txt = result_text(call_tool_json("search_library", "{\"query\":\"the\",\"limit\":0}")?)?
+            assert std.json.Cursor.new(hit_txt).index(0)?.field("book_id")?.as_str()? == id
+        }
+
+        // 4. RFC 3339 at UTC offset 0 uses "+00:00", never "Z".
+        let ts = mcp.format_local_rfc3339(std.time.Timestamp { ns: 0i64 })
+        assert ts == "1970-01-01T00:00:00+00:00"
+
+        // 5. passage keeps exact CONTEXT (120) chars on each side with ellipses.
+        let left = std.text.repeat("a", 150)
+        let right = std.text.repeat("b", 150)
+        let long_text = "${left}HIT${right}"
+        let p = mcp.passage(long_text, 150u64, 153u64)
+        assert p == "…${std.text.repeat("a", 120)}HIT${std.text.repeat("b", 120)}…"
+    }
+
+    // 6. Oversized sparse file (> 64 MiB) is rejected as an error before reading it into memory.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp-oversize-")?
+        let tmp_dir = tmp.path()
+        let ok_err = try {
+            let docs_dir = std.path.join(tmp_dir, "documents")
+            std.sys.Fs.make_dir_all(docs_dir)?
+            let huge = std.path.join(docs_dir, "huge.md")
+            let fd = std.sys.Fs.open(huge, std.sys.OpenHow.ReadWriteCreateTrunc)?
+            let trunc_ok = try {
+                std.sys.Fs.truncate(fd, 65u64 * 1024u64 * 1024u64)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            std.sys.Fs.close(move fd)?
+            if !trunc_ok {
+                false
+            } else {
+                provide { mcp.Folder(tmp_dir) } {
+                    let res = call_tool_json("read_document", "{\"document_id\":\"huge\"}")?
+                    result_is_error(res) && result_text(res)?.contains("size limit")
+                }
+            }
+        } catch {
+            std.sys.IoError { .. } => false
+            std.json.Bad { .. } => false
+        }
+        tmp.close()?
+        assert ok_err
+    }
+}

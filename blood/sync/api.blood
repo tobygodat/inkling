@@ -1,0 +1,83 @@
+/// The server's sync API under `/v1`, with an access token in hand.
+namespace sync
+
+pub enum Body {
+    None
+    Json { text: str }
+    Bytes { data: Vec<u8> }
+}
+
+/// Authenticated `/v1` client. Does not derive `Show` so bearer tokens can never appear
+/// in logs or error messages.
+pub struct Api {
+    pub base: str
+    priv token: str
+}
+
+pub fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+pub fn Api.new(server: str, token: str) -> Api {
+    Api { base: trim_trailing_slashes(server), token: token.clone() }
+}
+
+/// Whatever the server answered, 401 aside, which means the sign-in has ended.
+pub fn Api.answer(api: Api, method: Method, path: str, body: Body) -> Response needs { Transport } fails { Error } {
+    let headers: Vec<host.Header> = [
+        host.Header { name: "authorization", value: "Bearer ${api.token}" }
+    ]
+    let url = "${api.base}$path"
+    let response = match body {
+        .None => Transport.send(method, url, headers.view_of(), .None, [])?
+        .Json { text } => {
+            let bytes = std.bytes.of_str(text)
+            Transport.send(method, url, headers.view_of(), .Some("application/json"), bytes.view_of())?
+        }
+        .Bytes { data } => {
+            Transport.send(method, url, headers.view_of(), .Some("application/octet-stream"), data.view_of())?
+        }
+    }
+    if response.status == 401u16 {
+        fail Error.SignedOut
+    }
+    response
+}
+
+/// The body of a 2xx answer.
+pub fn Api.send(api: Api, method: Method, path: str, body: Body) -> Vec<u8> needs { Transport } fails { Error } {
+    let response = api.answer(method, path, body)?
+    if response.status >= 200u16 && response.status < 300u16 {
+        return response.body
+    }
+    fail refused(response)
+}
+
+pub fn bad_answer(e: std.json.Bad) -> Error {
+    Error.Refused { status: 200u16, message: "The server sent an answer this can't read (${e.format()})." }
+}
+
+pub fn refused(response: Response) -> Error {
+    let said = extract_error_field(response.body.view_of())
+    let message = said ?? "The server answered ${response.status}."
+    Error.Refused { status: response.status, message }
+}
+
+priv fn extract_error_field(bytes: [u8]) -> Option<str> {
+    let cur = std.json.Cursor.new(bytes)
+    try {
+        if !(cur.kind()? is .Object) { return .None }
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("error") && f.value.kind()? is .Str {
+                return .Some(f.value.as_str()?)
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}

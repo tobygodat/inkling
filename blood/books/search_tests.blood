@@ -1,0 +1,60 @@
+namespace books.search_tests
+
+priv fn make_book(texts: [str]) -> books.book.Book {
+    let chapters: Vec<books.book.Chapter> = []
+    for t in texts {
+        chapters.push(books.book.Chapter { title: .None, text: t.clone() })
+    }
+    books.book.Book {
+        id: books.book.BookId { value: "b" },
+        title: "Walden",
+        author: .None,
+        format: books.book.Format.Epub,
+        parser: books.book.PARSER,
+        chapters,
+        source: .None,
+    }
+}
+
+test "the paragraph holding more of the words comes first" {
+    let pond = "I went to the woods because I wished to live deliberately, to front only the essential facts of life."
+    let both = "The pond in winter was a field of snow, and I lived beside it deliberately, as the woods allowed me to."
+    let book = make_book(["# Where I Lived\n\n$pond", "Short.\n\n$both"])
+    let found = books.search.passages(book, ["deliberately", "Winter"], 5)
+    assert found.len() == 2
+    assert found[0].text == both
+    assert found[1].text == pond
+    assert found[0].chapter == 1
+    assert found[1].chapter == 0
+    assert books.search.passages(book, ["sea"], 5).is_empty()
+}
+
+test "skips short paragraphs headings images and preserves reading order on ties" {
+    let p1 = "The first long paragraph mentions autumn leaves drifting gently across the quiet pond at dusk."
+    let p2 = "The second long paragraph also mentions autumn air blowing across the hillside after sunset."
+    let heading = "# A very very very very very very very very very very very very long heading with autumn in it"
+    let img = "![A very very very very very very very very very very long alt with autumn in it](images/x/1.png)"
+    let book = make_book(["$heading\n\n$img\n\n$p1\n\n$p2"])
+    let found = books.search.passages(book, ["autumn"], 10)
+    assert found.len() == 2
+    assert found[0].text == p1
+    assert found[1].text == p2
+    assert book.chapters[0].text[found[0].start..found[0].end] == found[0].text
+    assert book.chapters[0].text[found[1].start..found[1].end] == found[1].text
+}
+
+test "unicode case folding matches dotted I and Kelvin sign and accents" {
+    let p = "The café in İstanbul measured temperature in Kelvin during the winter expedition across the mountain."
+    let book = make_book([p])
+    assert books.search.passages(book, ["CAFÉ"], 5).len() == 1
+    assert books.search.passages(book, ["istanbul"], 5).len() == 0
+    assert books.search.passages(book, ["i\u{0307}stanbul"], 5).len() == 1
+    assert books.search.passages(book, ["kelvin"], 5).len() == 1
+}
+
+test "a found paragraph has no space around it" {
+    let p = "The long paragraph mentions autumn leaves drifting gently across the quiet pond at dusk."
+    let found = books.search.passages(make_book(["  $p \n\n\n$p\n"]), ["autumn"], 10)
+    assert found.len() == 2
+    assert found[0].text == p && found[1].text == p
+}

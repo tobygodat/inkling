@@ -1,0 +1,143 @@
+namespace server
+
+const FEED_FIELDS: str = "id,url,title,site_url,added_at,checked_at,last_error"
+fn serve_feeds(r: std.json.Value,m: str,phase: str,id: str) -> str {
+    if m=="DELETE" && id!="" {
+        if !hex(id,32) { return refuse(400,"That isn’t a feed id.") }
+        if phase=="" { return sql("exists","SELECT 1 FROM feeds WHERE id=?",q(id)) }
+        if first(r,"exists") is .Null { return refuse(404,"That feed isn’t followed.") }
+        return cmd("batch","done","[[\"DELETE FROM feed_seen WHERE feed_id=?\",[\"$id\"]],[\"DELETE FROM feeds WHERE id=?\",[\"$id\"]]]")
+    }
+    if id!="" { return missing() }
+    if m=="GET" {
+        if phase=="feeds" { return json(200,"{\"feeds\":${enc(rows(r,"feeds"))}}") }
+        return sql("feeds","SELECT $FEED_FIELDS FROM feeds ORDER BY title COLLATE NOCASE ASC,added_at DESC","")
+    }
+    if m!="POST" { return missing() }
+    if phase=="" { return cmd("json","body","null") }
+    let raw = s(g(r,"body"),"url").trim()
+    if raw=="" { return bad(r,"Send a JSON body with the feed’s `url`.") }
+    let parsed = g(r,"parsed")
+    let discovered = s(r,"discovered")
+    if phase=="body" || phase=="discovered" {
+        let url = if phase=="body" { raw.clone() } else { discovered.clone() }
+        if url=="" { return refuse(400,"No RSS or Atom feed was found at that address.") }
+        return child("fetched","public","\"raw\":${q(url)},\"accept\":${q(FEED_ACCEPT)}")
+    }
+    let fetched = g(r,"fetched")
+    let url = s(fetched,"url")
+    if phase=="fetched" {
+        if n(fetched,"code")!=0 { return refuse(n(fetched,"code"),s(fetched,"error")) }
+        let status = n(fetched,"status")
+        if status<200 || status>=300 {
+            if discovered!="" { return refuse(502,"The feed at $discovered answered $status.") }
+            return refuse(502,"That site answered $status, so the feed couldn’t be followed.")
+        }
+        return cmd("parse","parsed","[\"feed\",${field(fetched,"text")},${q(url)}]")
+    }
+    if parsed is .Null {
+        if discovered!="" { return refuse(400,"No RSS or Atom feed was found at that address.") }
+        return cmd("parse","discovered","[\"discover\",${field(fetched,"text")},${q(url)}]")
+    }
+    if phase=="parsed" { return cmd("hash","hash",q(url)) }
+    let key = clip(s(r,"hash"),32)
+    if phase=="hash" { return sql("existing","SELECT $FEED_FIELDS FROM feeds WHERE id=?",q(key)) }
+    if !(first(r,"existing") is .Null) { return json(200,enc(first(r,"existing"))) }
+    if phase=="existing" {
+        return sql("followed","INSERT INTO feeds (id,url,title,site_url,added_at,checked_at) VALUES (?,?,?,?,?,0) RETURNING $FEED_FIELDS","${q(key)},${q(url)},${field(parsed,"title")},${field(parsed,"site_url")},${n(r,"now")}")
+    }
+    json(201,enc(first(r,"followed")))
+}
+fn poll_feeds(r: std.json.Value,phase: str) -> str {
+    if phase=="" { return sql("feeds","SELECT id,url,title,site_url,etag,last_modified,added_at,checked_at,last_error FROM feeds ORDER BY checked_at ASC LIMIT 20","") }
+    let list = rows(r,"feeds")
+    let memo = g(r,"memo")
+    let last = g(r,"last")
+    let checked = n(memo,"checked")
+    let fetches = n(memo,"fetches")+n(last,"extra")
+    let added = n(memo,"added")+n(last,"added")
+    if checked>=count(list) || fetches>=20 { return result("{\"checked\":$checked,\"added\":$added}") }
+    carry(child("last","feed","\"feed\":${enc(at(list,checked))},\"budget\":${19-fetches}"),"\"checked\":${checked+1},\"fetches\":${fetches+1},\"added\":$added")
+}
+fn poll_feed(r: std.json.Value,phase: str) -> str {
+    let feed = g(r,"feed")
+    let id = field(feed,"id")
+    let now = n(r,"now")
+    if phase=="" {
+        return cmd("attempt","fetched","[\"public\",{\"raw\":${field(feed,"url")},\"accept\":${q(FEED_ACCEPT)},\"etag\":${field(feed,"etag")},\"modified\":${field(feed,"last_modified")}}]")
+    }
+    let memo = g(r,"memo")
+    if phase=="finished" { return result(enc(memo)) }
+    let fetched = g(r,"fetched")
+    let status = n(fetched,"status")
+    let parsed = g(r,"parsed")
+    if phase=="fetched" || phase=="parsed" {
+        if status==304 { return sql("finished","UPDATE feeds SET checked_at=?,last_error=NULL WHERE id=?","$now,$id") }
+        if status>=200 && status<300 && phase=="fetched" { return cmd("parse","parsed","[\"feed\",${field(fetched,"text")},${field(fetched,"url")}]") }
+        if parsed is .Null {
+            let msg = if fetched is .Null { "The feed couldn’t be fetched." } else if n(fetched,"code")!=0 { s(fetched,"error") } else if status<200 || status>=300 { "Feed answered $status." } else { "Response wasn’t a valid RSS or Atom feed." }
+            return sql("finished","UPDATE feeds SET checked_at=?,last_error=? WHERE id=?","$now,${q(clip(msg,500))},$id")
+        }
+    }
+    let title = if s(parsed,"title")=="" { field(feed,"title") } else { field(parsed,"title") }
+    let site = if g(parsed,"site_url") is .Null { field(feed,"site_url") } else { field(parsed,"site_url") }
+    let items = g(parsed,"items")
+    let last = g(r,"last")
+    let extra = n(memo,"extra")+n(last,"extra")
+    let added = n(memo,"added")+n(last,"added")
+    let index = n(memo,"index")
+    let complete = index>=count(items) && !flag(last,"deferred")
+    if !complete && added<10 && !flag(last,"deferred") {
+        let next = child("last","entry","\"feedId\":$id,\"title\":$title,\"item\":${enc(at(items,index))},\"canFetch\":${extra<n(r,"budget")}")
+        return carry(next,"\"extra\":$extra,\"added\":$added,\"index\":${index+1}")
+    }
+    // A 304 would otherwise hide items deferred by either limit.
+    let validators = if complete { "${field(fetched,"etag")},${field(fetched,"lastModified")}" } else { "null,null" }
+    carry(sql("finished","UPDATE feeds SET title=?,site_url=?,etag=?,last_modified=?,checked_at=?,last_error=NULL WHERE id=?","$title,$site,$validators,$now,$id"),"\"extra\":$extra,\"added\":$added")
+}
+fn entry(r: std.json.Value,phase: str) -> str {
+    let item = g(r,"item")
+    let feed = s(r,"feedId")
+    let link_url = s(item,"link")
+    let now = n(r,"now")
+    if phase=="" { return cmd("hash","key",field(item,"guid")) }
+    let key = s(r,"key")
+    let params = "${q(feed)},${q(key)}"
+    if phase=="key" { return sql("seen","SELECT 1 FROM feed_seen WHERE feed_id=? AND item_key=?",params) }
+    if !(first(r,"seen") is .Null) { return result("{}") }
+    let seen = "INSERT OR IGNORE INTO feed_seen (feed_id,item_key,seen_at) VALUES (?,?,?)"
+    let fetched = g(r,"page")
+    let extra = if present(r,"page") { 1u64 } else { 0u64 }
+    if phase=="skip" { return result("{\"extra\":$extra}") }
+    if link_url!="" {
+        if phase=="seen" { return cmd("hash","bookId",q(canonical(link_url))) }
+        if phase=="bookId" { return sql("duplicate","SELECT 1 FROM books WHERE id=? UNION ALL SELECT 1 FROM incoming WHERE url=? AND state IN ('waiting','imported') LIMIT 1","${field(r,"bookId")},${q(link_url)}") }
+        if !(first(r,"duplicate") is .Null) { return sql("skip",seen,"$params,$now") }
+    }
+    let dedup = "feed:$feed:$key"
+    if phase=="seen" || phase=="duplicate" { return cmd("hash","incoming",q(dedup)) }
+    let id = s(r,"incoming")
+    let url = if g(item,"link") is .Null { "https://feeds.inkling.invalid/$feed/$key" } else { link_url.clone() }
+    let raw = if g(item,"content_html") is .Null { s(item,"summary_html") } else { s(item,"content_html") }
+    if phase=="incoming" { return cmd("parse","inline","[\"inline\",${q(raw)}]") }
+    let inline = g(r,"inline")
+    if phase=="inline" && link_url!="" && (g(item,"content_html") is .Null || n(inline,"length")<400) {
+        if !flag(r,"canFetch") { return result("{\"deferred\":true}") }
+        return cmd("attempt","page","[\"public\",{\"raw\":${q(link_url)},\"accept\":${q(HTML_ACCEPT)}}]")
+    }
+    let plain = !flag(inline,"html")
+    if n(fetched,"status")>=200 && n(fetched,"status")<300 && html_type(s(fetched,"contentType")) {
+        raw=s(fetched,"text")
+        url=s(fetched,"url")
+        plain=false
+    } else if n(inline,"length")==0 { return sql("skip",seen,"$params,$now") }
+    let html = article(raw,Meta { title:s(item,"title"), author:s(item,"author"), site:s(r,"title"), published:s(item,"published"), plain })
+    let large = html.len()>5242880
+    if phase=="record" { return result("{\"extra\":$extra,\"added\":${if large {0u64} else {1u64}}}") }
+    if !large && phase!="stored" { return cmd("store","stored","[\"incoming/$id\",${q(html)}]") }
+    let state = if large { "\"too_large\",\"The article is larger than 5 MB, which is as much as the server keeps.\"" } else { "\"waiting\",null" }
+    let insert = "INSERT OR IGNORE INTO incoming (id,source,destination,url,title,author,site,published,feed_id,dedup_key,state,error,bytes,received_at) VALUES (?,'feed','inbox',?,?,?,?,?,?,?,?,?,?,?)"
+    let args = "${q(id)},${q(url)},${field(item,"title")},${field(item,"author")},${field(r,"title")},${field(item,"published")},${q(feed)},${q(dedup)},$state,${html.len()},$now"
+    cmd("batch","record","[[${q(insert)},[$args]],[${q(seen)},[$params,$now]]]")
+}
+

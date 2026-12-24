@@ -1,0 +1,84 @@
+namespace server
+
+fn bearer(r: std.json.Value) -> str {
+    let auth = s(r,"authorization")
+    if auth.starts_with("Bearer ") { auth[7..auth.len()].clone() } else { "" }
+}
+fn label(x: str) -> bool { x.len()<=32 && valid(x,"$ALNUM.-") }
+fn no_store() -> str { cmd("headers","private",r#"{"cache-control":"no-store"}"#) }
+fn signature(path: str, expires: u64, sig: str) -> str {
+    cmd("hmac",if sig=="" { "signed" } else { "verified" },"[\"inkling build links\",${q("$path\n$expires")},${q(sig)}]")
+}
+fn link(r: std.json.Value,path: str,expires: u64) -> str { "${s(r,"origin")}$path?expires=$expires&signature=${s(r,"signed")}" }
+fn builds(r: std.json.Value,path: str,m: str,phase: str) -> str {
+    if phase=="" { return no_store() }
+    let query = g(r,"query")
+    let now = n(r,"now")
+    if path=="/builds" && m=="POST" {
+        if phase=="private" { return cmd("equal","accepted","[\"BUILD_UPLOAD_TOKEN\",${q(bearer(r))}]") }
+        if !flag(r,"accepted") { return refuse(401,"That upload token isn’t right.") }
+        if !label(s(query,"version")) || !label(s(query,"build")) { return refuse(400,"Name the build’s version and build number.") }
+        if !flag(r,"hasBody") { return refuse(400,"Send the .ipa as the request body.") }
+        if phase=="accepted" { return cmd("random","id","16") }
+        let id = s(r,"id")
+        if phase=="id" {
+            return cmd("r2put","uploaded","[\"builds/$id.ipa\",{\"httpMetadata\":{\"contentType\":\"application/octet-stream\"},\"customMetadata\":{\"version\":${field(query,"version")},\"build\":${field(query,"build")},\"at\":\"$now\"}}]")
+        }
+        if phase=="uploaded" { return cmd("r2list","objects",r#"{"prefix":"builds/","include":["customMetadata"]}"#) }
+        if phase=="objects" {
+            let objects = g(r,phase)
+            let indices: Vec<u64> = []
+            let older: Vec<str> = []
+            for i in 0..count(objects) {
+                indices.push(i)
+                let j = indices.len()-1
+                let date = std.num.parse_u64(s(g(at(objects,i),"customMetadata"),"at")) ?? 0
+                while j>0 && (std.num.parse_u64(s(g(at(objects,indices[j-1]),"customMetadata"),"at")) ?? 0) < date {
+                    indices[j] = indices[j-1]
+                    j-=1
+                }
+                indices[j] = i
+                if indices.len()>5 { older.push(s(at(objects,indices.pop() ?? 0),"key")) }
+            }
+            if older.len()>0 { return cmd("r2delete","trimmed",std.json.encode(older)) }
+        }
+        let expiry = now/1000+86400
+        if phase!="signed" { return signature("/builds/$id",expiry,"") }
+        return json(201,"{\"id\":\"$id\",\"url\":${q(link(r,"/builds/$id",expiry))}}")
+    }
+    let parts = path.split("/")
+    let id = parts.get(2) ?? ""
+    let suffix = parts.get(3) ?? ""
+    if !hex(id,32) || (m!="GET" && m!="HEAD") || (parts.len()!=3 && !(parts.len()==4 && (suffix=="manifest.plist" || suffix=="Inkling.ipa"))) {
+        return refuse(404,"There’s nothing here.")
+    }
+    let raw_exp = s(query,"expires")
+    let expires = if raw_exp=="" { 0u64 } else if valid(raw_exp,DIGITS) { std.num.parse_u64(raw_exp) ?? 9007199254740992 } else { 9007199254740992 }
+    let sig = s(query,"signature")
+    if !hex(sig,64) || expires>9007199254740991 { return refuse(403,"That link isn’t signed.") }
+    if phase=="private" { return signature(path,expires,sig) }
+    if !flag(r,"verified") { return refuse(403,"That link was changed, so it doesn’t work.") }
+    if expires<=now/1000 { return refuse(410,"That link has expired. Make a new build for a new link.") }
+    let ipa = suffix=="Inkling.ipa"
+    if !present(r,"object") { return cmd(if ipa { "r2get" } else { "r2head" },"object",q("builds/$id.ipa")) }
+    let obj = g(r,"object")
+    if obj is .Null { return refuse(404,"That build is gone: only the newest five are kept.") }
+    if ipa { return end("stream",r#"{"content-type":"application/octet-stream"}"#) }
+    if !label(s(obj,"version")) || !label(s(obj,"build")) { return refuse(500,"Something went wrong on the server.") }
+    let manifest = suffix=="manifest.plist"
+    let child = if manifest { "/builds/$id/Inkling.ipa" } else { "/builds/$id/manifest.plist" }
+    if phase=="object" { return signature(child,expires,"") }
+    let url = link(r,child,expires)
+    let version = escape(s(obj,"version"))
+    let build = escape(s(obj,"build"))
+    if manifest {
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>items</key>\n  <array>\n    <dict>\n      <key>assets</key>\n      <array>\n        <dict>\n          <key>kind</key><string>software-package</string>\n          <key>url</key><string>${escape(url)}</string>\n        </dict>\n      </array>\n      <key>metadata</key>\n      <dict>\n        <key>bundle-identifier</key><string>com.tobygodat.inkling.dev</string>\n        <key>bundle-version</key><string>${version}</string>\n        <key>kind</key><string>software</string>\n        <key>title</key><string>Inkling Dev</string>\n      </dict>\n    </dict>\n  </array>\n</dict>\n</plist>\n"
+        return answer(200,q(xml),"\"content-type\":\"application/xml\"")
+    }
+    if phase=="signed" { return cmd("format","formatted","[${q(url)},$expires]") }
+    let install = escape("itms-services://?action=download-manifest&url=${s(g(r,"formatted"),"encoded")}")
+    let date = s(g(r,"formatted"),"date")
+    let html = "<style>a.install { display: inline-block; padding: .6rem 1.5rem; border-radius: .5rem; background: #2f6fde; color: #fff; text-decoration: none; font-weight: 600; }</style>\n<p>Version ${version} (${build}), build ${id[0..8]}.</p>\n<p><a class=\"install\" href=\"${install}\">Install</a></p>\n<p class=\"note\">Only an iPhone registered on the developer account can install it. This link stops working on ${date}.</p>"
+    page(200,"Install Inkling Dev",html)
+}
+

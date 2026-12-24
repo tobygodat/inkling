@@ -1,0 +1,222 @@
+/// The paragraphs of a book that bear on a question, for the Ask bar to quote and cite (TOB-559).
+namespace books.search
+
+/// A paragraph of a chapter: where it sits in the chapter's Markdown, in bytes, and its text.
+@derive(Eq, Show)
+pub struct Found {
+    pub chapter: u64
+    pub start: u64
+    pub end: u64
+    pub text: str
+}
+
+/// A paragraph shorter than this is a heading, a caption or a line of verse, not a passage to cite.
+priv const SHORTEST: u64 = 80
+
+@derive(Copy)
+priv struct Scored {
+    score: u64
+    chapter: u64
+    start: u64
+    end: u64
+}
+
+/// Rust-compatible full Unicode lowercase folding (handles `İ` -> `i\u{0307}` and `K` -> `k`
+/// in addition to simple Unicode lowercase mappings).
+priv fn fold_unicode(s: str) -> str {
+    let out = std.text.Builder.new()
+    for c in s.chars() {
+        if c == 0x0130u32 {
+            out.push_str("i\u{0307}")
+        } else if c == 0x212Au32 {
+            out.push_byte('k')
+        } else if std.text.Char.check(c) is .Some(ch) {
+            out.push_char(std.text.lower_char(ch))
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.finish()
+}
+
+priv fn is_ascii_str(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) >= 0x80u8 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn contains_ascii_ci(hay: str, needle: str) -> bool {
+    let n = needle.len()
+    if n == 0 { return true }
+    let h = hay.len()
+    if n > h { return false }
+    let first = needle.byte(0)
+    let last = h - n
+    let i: u64 = 0
+    if first >= 'a' && first <= 'z' {
+        while i <= last {
+            if (hay.byte(i) | 0x20u8) == first {
+                let k: u64 = 1
+                let matched = true
+                while k < n {
+                    if std.text.ascii_lower(hay.byte(i + k)) != needle.byte(k) {
+                        matched = false
+                        break
+                    }
+                    k += 1
+                }
+                if matched { return true }
+            }
+            i += 1
+        }
+    } else {
+        while i <= last {
+            if hay.byte(i) == first {
+                let k: u64 = 1
+                let matched = true
+                while k < n {
+                    if std.text.ascii_lower(hay.byte(i + k)) != needle.byte(k) {
+                        matched = false
+                        break
+                    }
+                    k += 1
+                }
+                if matched { return true }
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+/// Trimmed byte range `(start, end)` inside `text[block_start..block_end]` using Unicode whitespace.
+priv fn trim_range(text: str, block_start: u64, block_end: u64) -> (u64, u64) {
+    let s = block_start
+    while s < block_end {
+        let d = std.text.decode_char(text, s)
+        if std.text.is_whitespace(d.c) {
+            s += d.len
+        } else {
+            break
+        }
+    }
+    let e = block_end
+    while e > s {
+        let prev = std.text.char_start_before(text, e)
+        let d = std.text.decode_char(text, prev)
+        if std.text.is_whitespace(d.c) {
+            e = prev
+        } else {
+            break
+        }
+    }
+    (s, e)
+}
+
+/// The paragraphs of `book` holding the most of `words`, best first, at most `limit`. A word counts
+/// once per paragraph, so a paragraph that repeats one word doesn't beat one holding several, and
+/// of two that hold as many the earlier comes first. Matching ignores case. A paragraph holding none
+/// of the words is never returned.
+pub fn passages(book: books.book.Book, words: [str], limit: u64) -> Vec<Found> {
+    let lowered: Vec<str> = []
+    for w in words {
+        let lw = fold_unicode(w)
+        if !lw.is_empty() {
+            lowered.push(lw)
+        }
+    }
+    if lowered.is_empty() || limit == 0 {
+        return []
+    }
+    let all_ascii_words = for w in lowered {
+        if !is_ascii_str(w) { break false }
+    } else {
+        true
+    }
+    let need_i = all_ascii_words && for w in lowered {
+        if w.contains("i") { break true }
+    } else {
+        false
+    }
+    let need_k = all_ascii_words && for w in lowered {
+        if w.contains("k") { break true }
+    } else {
+        false
+    }
+    let scored: Vec<Scored> = []
+    let ch_idx: u64 = 0
+    while ch_idx < book.chapters.len() {
+        let text = book.chapters[ch_idx].text.clone()
+        let chapter_ascii_safe = all_ascii_words
+            && (!need_i || !text.contains("\u{0130}"))
+            && (!need_k || !text.contains("\u{212A}"))
+        let tlen = text.len()
+        let at: u64 = 0
+        loop {
+            let next_sep = text.find_from("\n\n", at) ?? tlen
+            let (start, end) = trim_range(text, at, next_sep)
+            if end > start {
+                let plen = end - start
+                let skip = plen < SHORTEST
+                    || text.byte(start) == '#'
+                    || (plen >= 2 && text.byte(start) == '!' && text.byte(start + 1) == '[')
+                if !skip {
+                    let para = text[start..end].clone()
+                    let score: u64 = 0
+                    if chapter_ascii_safe {
+                        for w in lowered {
+                            if contains_ascii_ci(para, w) {
+                                score += 1
+                            }
+                        }
+                    } else {
+                        let folded = fold_unicode(para)
+                        for w in lowered {
+                            if folded.contains(w) {
+                                score += 1
+                            }
+                        }
+                    }
+                    if score > 0 {
+                        scored.push(Scored { score, chapter: ch_idx, start, end })
+                    }
+                }
+            }
+            if next_sep == tlen { break }
+            at = next_sep + 2
+        }
+        ch_idx += 1
+    }
+    // Sort best score first; ties stay in reading order (chapter asc, start asc).
+    scored.sort_by(|a: Scored, b: Scored| -> Ordering {
+        if a.score > b.score {
+            Ordering.Less
+        } else if a.score < b.score {
+            Ordering.Greater
+        } else if a.chapter < b.chapter {
+            Ordering.Less
+        } else if a.chapter > b.chapter {
+            Ordering.Greater
+        } else if a.start < b.start {
+            Ordering.Less
+        } else if a.start > b.start {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+    let count = if scored.len() < limit { scored.len() } else { limit }
+    let out: Vec<Found> = Vec.with_capacity<Found>(count)
+    let i: u64 = 0
+    while i < count {
+        let s = scored[i]
+        let t = book.chapters[s.chapter].text[s.start..s.end].clone()
+        out.push(Found { chapter: s.chapter, start: s.start, end: s.end, text: t })
+        i += 1
+    }
+    out
+}

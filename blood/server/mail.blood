@@ -1,0 +1,60 @@
+namespace server
+
+fn matches(to: str,configured: str) -> bool {
+    let got = std.text.lower(to.trim()).split("@")
+    let want = std.text.lower(configured.trim()).split("@")
+    if got.len()!=2 || want.len()!=2 || want[0]=="" || want[1]=="" || got[1]!=want[1] { return false }
+    got[0]==want[0] || (got[0].split("+").get(0) ?? "")==want[0]
+}
+fn mail(r: std.json.Value,phase: str) -> str {
+    let configured = if present(r,"configured") { std.text.lower(s(r,"configured").trim()) } else { "read@tobygodat.com" }
+    if !matches(s(r,"to"),configured) { return end("reject",q("Unknown recipient.")) }
+    if over(r,"size",10485760.0) { return end("reject",q("That newsletter is larger than 10 MB.")) }
+    let header = s(r,"messageId").trim()
+    if phase=="" && header!="" { return cmd("hash","quick",q(header)) }
+    if phase=="quick" || phase=="fingerprint" {
+        let next = if phase=="quick" { "prior" } else { "existing" }
+        return sql(next,"SELECT state FROM incoming WHERE dedup_key = ?",q("newsletter:${s(r,phase)}"))
+    }
+    if phase=="prior" || phase=="existing" {
+        let row = first(r,phase)
+        if !(row is .Null) && s(row,"state")!="failed" { return result("null") }
+    }
+    if phase=="prior" || phase=="" { return cmd("mime","parsed","null") }
+    if phase=="record" { return result("null") }
+    let parsed = g(r,"parsed")
+    let subject = s(parsed,"subject").trim()
+    if subject=="" { subject="Untitled newsletter" }
+    let html = s(parsed,"html").trim()
+    let plain = html==""
+    if plain { html=s(parsed,"text").trim() }
+    if html=="" { return result("null") }
+    let sender = g(parsed,"from")
+    let address = if s(sender,"address")=="" { s(r,"from") } else { s(sender,"address") }
+    let author = s(sender,"name").trim()
+    if author.starts_with("\"") || author.starts_with("'") { author=author[1..author.len()].clone() }
+    if author.ends_with("\"") || author.ends_with("'") { author=author[0..author.len()-1].clone() }
+    author=author.trim()
+    if author=="" { author=address.split("@").get(1) ?? address.clone() }
+    let date = s(parsed,"published")
+    if date=="" { date="${clip(s(r,"iso"),19)}Z" }
+    if phase=="parsed" {
+        let fingerprint = if g(parsed,"messageId") is .Str(mid) { mid.trim() } else { header.clone() }
+        if fingerprint=="" { fingerprint="${std.text.lower(address)}\n$subject\n$date\n${clip(html,1024)}" }
+        return cmd("hash","fingerprint",q(fingerprint))
+    }
+    let key = "newsletter:${s(r,"fingerprint")}"
+    if phase=="existing" { return cmd("hash","id",q(key)) }
+    let id = s(r,"id")
+    let domain = configured.split("@").get(1) ?? "tobygodat.com"
+    let url = "https://$domain/newsletters/$id"
+    let body = article(html,Meta { title:subject.clone(), author:author.clone(), site:author.clone(), published:date.clone(), override:!plain, plain })
+    let params = "${q(id)},${q(url)},${q(subject)},${q(author)},${q(author)},${q(date)},${q(key)},${body.len()}"
+    let insert = "INSERT INTO incoming (id,source,destination,url,title,author,site,published,dedup_key,state,bytes,"
+    if body.len()>5242880 {
+        return sql("record","${insert}error,received_at) VALUES (?,'newsletter','inbox',?,?,?,?,?,?,'too_large',?,?,?) ON CONFLICT(id) DO UPDATE SET state='too_large',bytes=excluded.bytes,error=excluded.error,received_at=excluded.received_at","$params,\"That newsletter is larger than 5 MB, which is as much as the server keeps.\",${n(r,"now")}")
+    }
+    if phase=="id" { return cmd("store","stored","[\"incoming/$id\",${q(body)}]") }
+    sql("record","${insert}received_at) VALUES (?,'newsletter','inbox',?,?,?,?,?,?,'waiting',?,?) ON CONFLICT(id) DO UPDATE SET url=excluded.url,title=excluded.title,author=excluded.author,site=excluded.site,published=excluded.published,state='waiting',bytes=excluded.bytes,error=NULL,received_at=excluded.received_at","$params,${n(r,"now")}")
+}
+

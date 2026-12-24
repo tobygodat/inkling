@@ -1,0 +1,295 @@
+namespace html
+
+pub struct Attr { key: str, value: str }
+pub struct Node {
+    tag: str
+    data: str = ""
+    attrs: Vec<Attr> = []
+    ns: str = ""
+    parent: u64 = 0
+    first: u64 = 0
+    last: u64 = 0
+    prev: u64 = 0
+    next: u64 = 0
+    closed: bool = false
+    /// No parsing rule looks for this tag by name (`plain_tag`), so a search up the open tags passes it.
+    plain: bool = false
+}
+pub struct Dom { nodes: Vec<Node> = [] }
+@derive(Copy)
+pub struct Limit { at: u64 }
+
+pub fn attr(n: Node, key: str) -> str {
+    for a in n.attrs { if a.key == key { return a.value.clone() } }
+    ""
+}
+pub fn has(n: Node, key: str) -> bool {
+    for a in n.attrs { if a.key == key { return true } }
+    false
+}
+pub fn set(mut n: Node, key: str, value: str) {
+    for a in mut n.attrs {
+        if a.key == key { a.value = value.clone(); return }
+    }
+    n.attrs.push(Attr { key: key.clone(), value: value.clone() })
+}
+pub fn detach(mut d: Dom, i: u64) {
+    let p = d.nodes[i].parent
+    let l = d.nodes[i].prev
+    let r = d.nodes[i].next
+    if l != 0 { d.nodes[l].next = r }
+    else if d.nodes[p].first == i { d.nodes[p].first = r }
+    if r != 0 { d.nodes[r].prev = l }
+    else if d.nodes[p].last == i { d.nodes[p].last = l }
+    d.nodes[i].prev = 0
+    d.nodes[i].next = 0
+    d.nodes[i].parent = 0
+}
+pub fn insert(mut d: Dom, p: u64, i: u64, before: u64) fails { Limit } {
+    if i == 0 || before == i || (before != 0 && (d.nodes[before].parent != p || (p == 0 && d.nodes[before].prev == 0 && d.nodes[0].first != before))) { fail Limit { at: i } }
+    // Only a node with children can hold the one it is moved into.
+    if p == i { fail Limit { at: i } }
+    if d.nodes[i].first != 0 && above(d, i, p) { fail Limit { at: i } }
+    place_in(mut d, p, i, before)
+}
+/// `insert` where `p` is known not to be inside `i`, so a deep page isn't climbed for each move.
+fn place_in(mut d: Dom, p: u64, i: u64, before: u64) {
+    detach(mut d, i)
+    let l = if before == 0 { d.nodes[p].last } else { d.nodes[before].prev }
+    if l == 0 { d.nodes[p].first = i } else { d.nodes[l].next = i }
+    if before == 0 { d.nodes[p].last = i } else { d.nodes[before].prev = i }
+    d.nodes[i].prev = l
+    d.nodes[i].next = before
+    d.nodes[i].parent = p
+}
+/// About 600 MB at the most, as cleaning a page keeps a second copy of it.
+const MAX_NODES: u64 = 2_000_000
+/// How far a page's nodes may be from its top, added together. Nothing recurses, but some steps read
+/// all that is inside a tag for every tag around it. 60,000 tags inside each other reach it.
+const MAX_CLIMB: u64 = 2_000_000_000
+
+pub fn add(mut d: Dom, p: u64, move n: Node, before: u64) -> u64 fails { Limit } {
+    let i = d.nodes.len()
+    if i >= MAX_NODES { fail Limit { at: i } }
+    n.plain = plain_tag(n.tag)
+    d.nodes.push(move n)
+    insert(mut d, p, i, before)?
+    i
+}
+/// The node after `i` inside `root`, in the order the page is written, or 0.
+fn following(d: Dom, i: u64, root: u64) -> u64 {
+    if d.nodes[i].first != 0 { return d.nodes[i].first }
+    let j = i
+    while j != root && d.nodes[j].next == 0 { j = d.nodes[j].parent }
+    if j == root { 0 } else { d.nodes[j].next }
+}
+/// Whether any tag inside `root` is one of `tags`.
+fn any_inside(d: Dom, root: u64, tags: str) -> bool {
+    let i = d.nodes[root].first
+    while i != 0 {
+        if one(d.nodes[i].tag, tags) { return true }
+        i = following(d, i, root)
+    }
+    false
+}
+pub fn descendants(d: Dom, root: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = d.nodes[root].first
+    while i != 0 {
+        out.push(i)
+        if d.nodes[i].first != 0 { i = d.nodes[i].first; continue }
+        while i != root && d.nodes[i].next == 0 { i = d.nodes[i].parent }
+        if i == root { break }
+        i = d.nodes[i].next
+    }
+    out
+}
+pub fn text(d: Dom, root: u64) -> str {
+    if d.nodes[root].tag == "#text" { return d.nodes[root].data.clone() }
+    let out = std.text.Builder.new()
+    let i = d.nodes[root].first
+    while i != 0 {
+        if d.nodes[i].tag == "#text" { out.push_str(d.nodes[i].data) }
+        if d.nodes[i].first != 0 { i = d.nodes[i].first; continue }
+        while i != root && d.nodes[i].next == 0 { i = d.nodes[i].parent }
+        if i == root { break }
+        i = d.nodes[i].next
+    }
+    out.finish()
+}
+fn one(s: str, names: str) -> bool {
+    let a: [u8] = s
+    let b: [u8] = names
+    if a.len == 0 { return false }
+    let start: u64 = 0
+    while start + a.len <= b.len {
+        let i: u64 = 0
+        while i < a.len && b[start+i] == a[i] && a[i] != ' ' { i += 1 }
+        if i == a.len && (start+i == b.len || b[start+i] == ' ') { return true }
+        start += i
+        while start < b.len && b[start] != ' ' { start += 1 }
+        start += 1
+    }
+    false
+}
+/// One word of a selector, such as `a[href]` or `.note`.
+struct Step { tag: str = "", tests: Vec<Test> = [], never: bool = false }
+struct Test { key: str, value: str = "", kind: TestKind }
+@derive(Copy, Eq)
+enum TestKind { Has, Is, Word }
+
+/// A selector read once, to be tried on many nodes: groups of steps, outermost first.
+fn selector(css: str) -> Vec<Vec<Step>> {
+    let out: Vec<Vec<Step>> = []
+    for group in css.split(",") {
+        let steps: Vec<Step> = []
+        for part in tidy(group).split(" ") { steps.push(step(part)) }
+        out.push(move steps)
+    }
+    out
+}
+fn step(s: str) -> Step {
+    let out = Step { never: s.is_empty() }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '[' {
+            let end = s.find_from("]", i) ?? s.len()
+            if end == s.len() { out.never = true; break }
+            let part = s[i+1..end]
+            let eq = part.find("=") ?? part.len()
+            if eq == part.len() { out.tests.push(Test { key: part.clone(), kind: .Has }) }
+            else {
+                let words = eq > 0 && part.byte(eq-1) == '~'
+                let value = part[eq+1..].clone().replace("\"", "").replace("'", "")
+                out.tests.push(Test { key: part[..(if words { eq-1 } else { eq })].clone(), value: move value, kind: if words { .Word } else { .Is } })
+            }
+            i = end+1
+        } else {
+            if c == '.' || c == '#' { i += 1 }
+            let start = i
+            while i < s.len() && s.byte(i) != '.' && s.byte(i) != '[' && s.byte(i) != '#' { i += 1 }
+            let key = s[start..i].clone()
+            if c == '.' { out.tests.push(Test { key: "class", value: move key, kind: .Word }) }
+            else if c == '#' { out.tests.push(Test { key: "id", value: move key, kind: .Is }) }
+            else if key != "*" { out.tag = move key }
+        }
+    }
+    move out
+}
+fn fits(n: Node, s: Step) -> bool {
+    if s.never || n.tag.starts_with("#") || (!s.tag.is_empty() && n.tag != s.tag) { return false }
+    for t in s.tests {
+        let found = for a in n.attrs {
+            if a.key != t.key { continue }
+            break match t.kind {
+                .Has => true
+                .Is => a.value == t.value
+                .Word => a.value.contains(t.value) && one(t.value, tidy(a.value))
+            }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+fn hit(d: Dom, i: u64, css: Vec<Vec<Step>>) -> bool {
+    for parts in css {
+        let j = parts.len()
+        let p = i
+        while j > 0 && p != 0 {
+            if fits(d.nodes[p], parts[j-1]) { j -= 1 }
+            else if j == parts.len() { break }
+            p = d.nodes[p].parent
+        }
+        if j == 0 { return true }
+    }
+    false
+}
+pub fn matches(d: Dom, i: u64, css: str) -> bool { hit(d, i, selector(css)) }
+pub fn select(d: Dom, css: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let want = selector(css)
+    let i = d.nodes[0].first
+    while i != 0 {
+        if hit(d, i, want) { out.push(i) }
+        i = following(d, i, 0)
+    }
+    out
+}
+fn is_tidy_ws(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+/// Trims what Rust's `trim` does, no-break spaces included; `str.trim` stops at ASCII.
+fn trimmed(s: str) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let next = at + std.text.from_scalar(c).len()
+        if c != 160u32 && !is_tidy_ws(c) {
+            if start == s.len() { start = at }
+            end = next
+        }
+        at = next
+    }
+    if end == 0 { "" } else { s[start..end].clone() }
+}
+fn tidy(s: str) -> str {
+    let out = std.text.Builder.new()
+    let gap = false
+    for c in s.chars() {
+        if is_tidy_ws(c) { gap = !out.is_empty() }
+        else {
+            if gap { out.push_byte(' '); gap = false }
+            let _ = out.push_scalar(c)
+        }
+    }
+    out.finish()
+}
+fn tidy_nbsp(s: str) -> str {
+    let out = std.text.Builder.new()
+    let gap = false
+    for c in s.chars() {
+        if c == 160u32 || is_tidy_ws(c) { gap = !out.is_empty() }
+        else {
+            if gap { out.push_byte(' '); gap = false }
+            let _ = out.push_scalar(c)
+        }
+    }
+    out.finish()
+}
+/// How long a node's text is with its spaces collapsed, or `most` if it is at least that.
+fn length_to(d: Dom, root: u64, most: u64) -> u64 {
+    let count: u64 = 0
+    let gap = false
+    let i = if d.nodes[root].tag == "#text" { root } else { d.nodes[root].first }
+    while i != 0 {
+        if d.nodes[i].tag == "#text" {
+            for c in d.nodes[i].data.chars() {
+                if c == 160u32 || is_tidy_ws(c) { gap = count > 0 }
+                else {
+                    if gap { count += 1; gap = false }
+                    count += 1
+                    if count >= most { return most }
+                }
+            }
+        }
+        if i == root { break }
+        i = following(d, i, root)
+    }
+    count
+}
+fn blank(d: Dom, i: u64) -> bool { length_to(d, i, 1) == 0 }
+/// Refuses a page past `MAX_CLIMB`. Long text and attribute lists count for more.
+fn validate_shape(d: Dom) fails { Limit } {
+    let depth: u64 = 1
+    let climb: u64 = 0
+    let i = d.nodes[0].first
+    while i != 0 {
+        climb += depth*(1+d.nodes[i].data.len()/64+d.nodes[i].attrs.len())
+        if climb > MAX_CLIMB { fail Limit { at: i } }
+        if d.nodes[i].first != 0 { i = d.nodes[i].first; depth += 1; continue }
+        while i != 0 && d.nodes[i].next == 0 { i = d.nodes[i].parent; depth -= 1 }
+        if i != 0 { i = d.nodes[i].next }
+    }
+}

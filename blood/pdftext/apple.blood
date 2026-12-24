@@ -1,0 +1,303 @@
+/// Quartz owns the object graph, damaged-xref recovery, stream filters and
+/// Standard security handler. Only attempt the empty document password.
+namespace pdftext
+
+@repr(C) @derive(Copy) struct Range { start: u64, length: u64 }
+
+pub extern service CG {
+    fn random(rng: u64,count: u64,@ptr mut dst: [u8]) -> i32 = "SecRandomCopyBytes";
+    fn set(id: i64) -> u64 = "CFCharacterSetGetPredefined";
+    fn contains(set: u64, c: u32) -> bool = "CFCharacterSetIsLongCharacterMember";
+    fn data(allocator: u64, bytes: [u8]) -> u64 = "CFDataCreate";
+    fn release(o: u64) = "CFRelease";
+    fn length(o: u64) -> u64 = "CFDataGetLength";
+    fn copy(o: u64, move range: Range, @ptr mut dst: [u8]) = "CFDataGetBytes";
+    fn provider(data: u64) -> u64 = "CGDataProviderCreateWithCFData";
+    fn provider_nocopy(info: u64, bytes: [u8], release_cb: u64) -> u64 = "CGDataProviderCreateWithData";
+    fn drop_provider(p: u64) = "CGDataProviderRelease";
+    fn document(p: u64) -> u64 = "CGPDFDocumentCreateWithProvider";
+    fn close(d: u64) = "CGPDFDocumentRelease";
+    fn unlocked(d: u64) -> bool = "CGPDFDocumentIsUnlocked";
+    fn unlock(d: u64,p: std.ffi.CStr) -> bool = "CGPDFDocumentUnlockWithPassword";
+    fn pages(d: u64) -> u64 = "CGPDFDocumentGetNumberOfPages";
+    fn page(d: u64,n: u64) -> u64 = "CGPDFDocumentGetPage";
+    fn dictionary(p: u64) -> u64 = "CGPDFPageGetDictionary";
+    fn info(d: u64) -> u64 = "CGPDFDocumentGetInfo";
+    fn catalog(d: u64) -> u64 = "CGPDFDocumentGetCatalog";
+    fn dict(o: u64,k: std.ffi.CStr,mut v: u64) -> bool = "CGPDFDictionaryGetDictionary";
+    fn dynamic(o: u64,@ptr k: [u8],mut v: u64) -> bool = "CGPDFDictionaryGetDictionary";
+    fn xobject(o: u64,@ptr k: [u8],mut v: u64) -> bool = "CGPDFDictionaryGetStream";
+    fn array(o: u64,k: std.ffi.CStr,mut v: u64) -> bool = "CGPDFDictionaryGetArray";
+    fn stream(o: u64,k: std.ffi.CStr,mut v: u64) -> bool = "CGPDFDictionaryGetStream";
+    fn string(o: u64,k: std.ffi.CStr,mut v: u64) -> bool = "CGPDFDictionaryGetString";
+    fn name(o: u64,k: std.ffi.CStr,mut v: u64) -> bool = "CGPDFDictionaryGetName";
+    fn number(o: u64,k: std.ffi.CStr,mut v: f64) -> bool = "CGPDFDictionaryGetNumber";
+    fn count(a: u64) -> u64 = "CGPDFArrayGetCount";
+    fn item(a: u64,i: u64,mut v: u64) -> bool = "CGPDFArrayGetDictionary";
+    fn sub(a: u64,i: u64,mut v: u64) -> bool = "CGPDFArrayGetArray";
+    fn at(a: u64,i: u64,mut v: f64) -> bool = "CGPDFArrayGetNumber";
+    fn integer(a: u64,i: u64,mut v: i64) -> bool = "CGPDFArrayGetInteger";
+    fn label(a: u64,i: u64,mut v: u64) -> bool = "CGPDFArrayGetString";
+    fn glyph(a: u64,i: u64,mut v: u64) -> bool = "CGPDFArrayGetName";
+    fn part(a: u64,i: u64,mut v: u64) -> bool = "CGPDFArrayGetStream";
+    fn properties(s: u64) -> u64 = "CGPDFStreamGetDictionary";
+    fn decode(s: u64,mut format: i32) -> u64 = "CGPDFStreamCopyData";
+    fn text(s: u64) -> u64 = "CGPDFStringCopyTextString";
+    fn from_name(alloc: u64,p: u64,encoding: u32) -> u64 = "CFStringCreateWithCString";
+    fn size(s: u64) -> u64 = "CFStringGetLength";
+    fn utf8(s: u64,mut bytes: [u8],encoding: u32) -> bool = "CFStringGetCString";
+    fn malloc(n: u64) -> u64 = "malloc";
+    fn free(o: u64) = "free";
+}
+
+fn member(c: u32,id: i64) -> bool needs { CG } { CG.contains(CG.set(id),c) }
+fn dict(o: u64,k: std.ffi.CStr) -> u64 needs { CG } {
+    let v = 0u64
+    if o != 0 && CG.dict(o,k,mut v) { v } else { 0 }
+}
+fn array(o: u64,k: std.ffi.CStr) -> u64 needs { CG } {
+    let v = 0u64
+    if o != 0 && CG.array(o,k,mut v) { v } else { 0 }
+}
+fn number(o: u64,k: std.ffi.CStr,fallback: f64) -> f64 needs { CG } {
+    let v = 0.0
+    if o != 0 && CG.number(o,k,mut v) { v } else { fallback }
+}
+fn at(a: u64,i: u64) -> f64 needs { CG } {
+    let v = 0.0
+    if a != 0 && i < CG.count(a) && CG.at(a,i,mut v) { v } else { 0.0 }
+}
+fn owned_string(s: u64) -> str needs { CG } {
+    if s == 0 { return "" }
+    defer CG.release(s)
+    let n = CG.size(s)
+    if n > 65536 { return "" }
+    let b = std.bytes.Bytes.zeroed(n*4+1)
+    if !CG.utf8(s,mut b.slice_mut(0,n*4+1),0x08000100) { return "" }
+    let end = std.bytes.find_byte(b.view_of(),0,b.len(),0)
+    std.text.from_utf8_slice(b.view_of()[0..end]) ?? ""
+}
+fn name(o: u64,k: std.ffi.CStr) -> str needs { CG } {
+    let v = 0u64
+    if o != 0 && CG.name(o,k,mut v) && v != 0 { owned_string(CG.from_name(0,v,0x08000100)) } else { "" }
+}
+fn metadata(o: u64,k: std.ffi.CStr) -> Option<str> needs { CG } {
+    let v = 0u64
+    if o == 0 || !CG.string(o,k,mut v) || v == 0 { return .None }
+    let s = collapse(owned_string(CG.text(v)))
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+fn stream(o: u64,k: std.ffi.CStr) -> u64 needs { CG } {
+    let v = 0u64
+    if o != 0 && CG.stream(o,k,mut v) { v } else { 0 }
+}
+// Empty for a stream that is missing, damaged, an image or longer than `limit`.
+fn stream_bytes(s: u64,limit: u64,mut work: u64) -> std.bytes.Bytes needs { CG } {
+    let b = std.bytes.Bytes.new()
+    if s == 0 || work == 0 { return b }
+    let format = 0i32
+    let data = CG.decode(s,mut format)
+    if data == 0 { return b }
+    let n = CG.length(data)
+    spend(mut work,n)
+    if format == 0 && n > 0 && n <= limit {
+        b = std.bytes.Bytes.zeroed(n)
+        CG.copy(data,Range { start: 0,length: n },mut b.slice_mut(0,n))
+    }
+    CG.release(data)
+    if n > 1048576 { drop_freed() }
+    b
+}
+// Apple's malloc holds on to the last 64 large blocks freed, which would be the data of 64 pages.
+// Give it 64 others that were never written to, and so take no memory.
+fn drop_freed() needs { CG } {
+    let blocks: Vec<u64> = []
+    for _ in 0..64 { blocks.push(CG.malloc(9437184)) }
+    for o in blocks { CG.free(o) }
+}
+
+fn inherited(page: u64,k: std.ffi.CStr,is_array: bool) -> u64 needs { CG } {
+    let p = page
+    for _ in 0..64 {
+        if p == 0 { break }
+        let value = if is_array { array(p,k) } else { dict(p,k) }
+        if value != 0 { return value }
+        p = dict(p,c"Parent")
+    }
+    0
+}
+
+fn destinations(root: u64,key: std.crypto.SipKey) -> std.SecureMap<str,u64> needs { CG } {
+    let dests = std.SecureMap.with_key<str,u64>(key)
+    let tree = dict(root,c"Dests")
+    if tree == 0 { tree = dict(dict(root,c"Names"),c"Dests") }
+    if tree == 0 { return dests }
+    let pending: Vec<u64> = [tree]
+    let seen = std.SecureMap.with_key<u64,bool>(key)
+    let remaining = 262144u64
+    let bytes = 8388608u64
+    while !pending.is_empty() {
+        let node = pending.pop() ?? break
+        if seen.contains(node) { continue }
+        seen.insert(node,true)
+        let kids = array(node,c"Kids")
+        if kids != 0 {
+            if CG.count(kids) > remaining { break }
+            remaining -= CG.count(kids)
+            for i in 0..CG.count(kids) {
+                let kid = 0u64
+                if CG.item(kids,i,mut kid) && kid != 0 { pending.push(kid) }
+            }
+        }
+        let names = array(node,c"Names")
+        if names == 0 { continue }
+        if CG.count(names) > remaining { break }
+        remaining -= CG.count(names)
+        for j in 0..CG.count(names)/2 {
+            let k = 0u64
+            let v = 0u64
+            let a = 0u64
+            if !CG.label(names,j*2,mut k) || k == 0 { continue }
+            if CG.item(names,j*2+1,mut v) { a = array(v,c"D") }
+            else if !CG.sub(names,j*2+1,mut a) { continue }
+            let s = owned_string(CG.text(k))
+            if s.len() > bytes { return dests }
+            bytes -= s.len()
+            dests.insert(move s,a)
+        }
+    }
+    dests
+}
+
+fn outline(d: u64,ids: std.SecureMap<u64,u64>,key: std.crypto.SipKey) -> Vec<Start> needs { CG } {
+    let root = CG.catalog(d)
+    let first = dict(dict(root,c"Outlines"),c"First")
+    if first == 0 { return [] }
+    let names = destinations(root,key)
+    // lopdf keeps the shallowest level with destinations. Its title-indexed
+    // map overwrites a duplicate's destination without changing title order.
+    let level: Vec<u64> = [first]
+    let entries = std.SecureMap.with_key<str,u64>(key)
+    let seen = std.SecureMap.with_key<u64,bool>(key)
+    let bytes = 8388608u64
+    for _ in 0..64 {
+        let next: Vec<u64> = []
+        for head in level {
+            let item = head
+            while item != 0 {
+                if seen.contains(item) { return [] }
+                if seen.len() >= 262144 { break }
+                seen.insert(item,true)
+                let child = dict(item,c"First")
+                if child != 0 { next.push(child) }
+                let action = dict(item,c"A")
+                let target = if action == 0 { item } else { action }
+                let k = if action == 0 { c"Dest" } else { c"D" }
+                let a = array(target,k)
+                let label = 0u64
+                if a == 0 && CG.string(target,k,mut label) && label != 0 {
+                    a = names.get_cloned(owned_string(CG.text(label))) ?? 0
+                }
+                let page = 0u64
+                let title = 0u64
+                if a != 0 && CG.count(a) > 0 && CG.item(a,0,mut page) && CG.string(item,c"Title",mut title) && title != 0 {
+                    if ids.get_cloned(page) is .Some(n) {
+                        let s = owned_string(CG.text(title))
+                        if s.len() > bytes { break }
+                        bytes -= s.len()
+                        entries.insert(move s,n)
+                    }
+                }
+                item = dict(item,c"Next")
+            }
+        }
+        if !entries.is_empty() || next.is_empty() { break }
+        level = move next
+    }
+    let starts: Vec<Start> = []
+    let prev = 0u64
+    for i in 0..entries.len() {
+        let n = entries.values_view()[i]
+        if n < prev { return [] }
+        if starts.is_empty() || n != prev {
+            let title = collapse(entries.keys_view()[i])
+            starts.push(Start { page: n,title: if title.is_empty() { .None } else { .Some(move title) } })
+            prev = n
+        }
+    }
+    starts
+}
+
+fn read_page(page: u64,mut r: Reader) -> str needs { CG } {
+    let media = inherited(page,c"MediaBox",true)
+    let out = Output { text: std.text.Builder.new(),height: at(media,3)-at(media,1),last_y: 0.0,last_end: 100000.0 }
+    let data = stream_bytes(stream(page,c"Contents"),PAGE_BYTES,mut r.work)
+    let parts = array(page,c"Contents")
+    if parts != 0 {
+        for i in 0..CG.count(parts) {
+            let s = 0u64
+            spend(mut r.work,16)
+            if !CG.part(parts,i,mut s) { continue }
+            let b = stream_bytes(s,PAGE_BYTES-data.len(),mut r.work)
+            if data.len()+b.len()+1 > PAGE_BYTES || r.work == 0 { break }
+            data.push_bytes(b.view_of())
+            data.push_byte(10)
+        }
+    }
+    r.held = data.len()
+    content(data.view_of(),inherited(page,c"Resources",false),mut r,mut out)
+    out.text.finish()
+}
+
+pub fn parse(bytes: [u8]) -> Parsed needs { CG } fails { PdfError } {
+    if bytes.len() < 8 || bytes.len() > 268435456 { fail .Unreadable }
+    // SecureMap uses the document-local SipKey only for hostile dictionary keys.
+    let seed: [u8;16] = [0u8;16]
+    if CG.random(0,16,mut seed) != 0 { fail .Unreadable }
+    let key = std.crypto.SipKey.from_bytes(seed)
+    let provider = CG.provider_nocopy(0,bytes,0)
+    if provider == 0 { fail .Unreadable }
+    defer CG.drop_provider(provider)
+    let doc = CG.document(provider)
+    if doc == 0 { fail .Unreadable }
+    defer CG.close(doc)
+    if !CG.unlocked(doc) && !CG.unlock(doc,c"") { fail .Unreadable }
+    let count = CG.pages(doc)
+    if count > 32768 { fail .Unreadable }
+    let r = Reader.new(key)
+    let work = DOCUMENT_WORK
+    let text = 0u64
+    let lines = 0u64
+    let pages: Vec<str> = []
+    let ids = std.SecureMap.with_key<u64,u64>(key)
+    for i in 0..count {
+        let p = CG.page(doc,i+1)
+        let page = if p == 0 { 0u64 } else { CG.dictionary(p) }
+        if page == 0 { pages.push(""); continue }
+        ids.insert(page,i)
+        let granted = std.num.min(work,PAGE_WORK)
+        r.work = granted
+        let s = read_page(page,mut r)
+        work -= granted-r.work
+        text += s.len()
+        lines += std.bytes.count_byte(s,10)
+        if text > DOCUMENT_TEXT || lines > DOCUMENT_LINES { break }
+        pages.push(move s)
+        if work == 0 { break }
+    }
+    let parts = sections(pages,outline(doc,ids,key),key)?
+    let info = CG.info(doc)
+    Parsed { title: metadata(info,c"Title"),author: metadata(info,c"Author"),sections: move parts }
+}
+
+@export("ink_pdf_compare")
+pub fn compare(bytes: [u8],mut out: [u8]) -> u64 {
+    provide { CG } {
+        let json = try { std.json.encode(parse(bytes)?) } catch {
+            PdfError.NoText => "\"NoText\"",
+            PdfError.Unreadable => "\"Unreadable\""
+        }
+        let _ = std.slice.copy_bytes(mut out,json)
+        json.len()
+    }
+}

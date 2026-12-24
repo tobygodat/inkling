@@ -1,0 +1,50 @@
+namespace app
+
+// The worker owns the linear session until the system sheet completes.
+pub fn authenticate(job: native.Obj, url: str) -> str needs { native.Apple, Events } fails { sync.ClientError } {
+    if isolated() { fail sync.ClientError.Cancelled }
+    let gate = native.make(c"NSCondition")
+    native.put(job,"account.gate",gate)
+    native.put(job,"account.url",native.url(url))
+    let _ = native.get(gate,c"lock")
+    defer { let _ = native.get(gate,c"unlock") }
+    native.post(job,Events.browser())
+    while node(job,"account.callback") == native.nil() { let _ = native.get(gate,c"wait") }
+    let callback = native.text(node(job,"account.callback"))
+    if callback.is_empty() { fail sync.ClientError.Cancelled }
+    callback
+}
+
+@c_fn("ink_anchor")
+pub fn anchor(move root: native.Obj, move cmd: native.Obj, move session: native.Obj) -> native.Obj {
+    provide { native.Apple } { native.get(root,c"window") }
+}
+
+@c_fn("ink_auth_callback")
+pub fn auth_callback(move job: native.Obj, move url: native.Obj, move error: native.Obj) {
+    provide { native.Apple } {
+        let gate = node(job,"account.gate")
+        let _ = native.get(gate,c"lock")
+        native.set(job,c"removeObjectForKey:",native.string("account.session"))
+        native.put(job,"account.callback",native.string(native.text(native.get(url,c"absoluteString"))))
+        let _ = native.get(gate,c"signal")
+        let _ = native.get(gate,c"unlock")
+    }
+}
+
+@c_fn("ink_browser")
+pub fn browser(move job: native.Obj) {
+    provide { native.Apple, Events } {
+        defer native.Apple.release(job)
+        if !native.phone() {
+            native.set(native.get(native.Apple.cls(c"NSWorkspace"),c"sharedWorkspace"),c"openURL:",job)
+            return
+        }
+        let block = native.Apple.auto(native.Apple.pair_block(job,Events.auth_callback()))
+        let session = native.Apple.auto(native.msg_three(native.get(native.Apple.cls(c"ASWebAuthenticationSession"),c"alloc"),
+            native.Apple.sel(c"initWithURL:callbackURLScheme:completionHandler:"),node(job,"account.url"),native.string("inkling"),block))
+        native.set(session,c"setPresentationContextProvider:",node(job,"root"))
+        native.put(job,"account.session",session)
+        if native.get(session,c"start").bits() == 0 { auth_callback(job,native.nil(),native.nil()) }
+    }
+}

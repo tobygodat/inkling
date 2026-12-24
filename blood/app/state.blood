@@ -1,0 +1,245 @@
+namespace app
+
+pub extern service Events {
+    @c_symbol("ink_writer_displayed") fn displayed() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_article_update") fn article_update() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_dock_release") fn dock_release() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj) -> ()>;
+    @c_symbol("ink_item_count") fn item_count() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,u64) -> u64>;
+    @c_symbol("ink_item_cell") fn item_cell() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj) -> native.Obj>;
+    @c_symbol("ink_files_picked") fn files_picked() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj) -> ()>;
+    @c_symbol("ink_photo_picked") fn photo_picked() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj) -> ()>;
+    @c_symbol("ink_photo_loaded") fn photo_loaded() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> ()>;
+    @c_symbol("ink_photo_ready") fn photo_ready() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_source_work") fn source_work() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_source_done") fn source_done() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_did_show") fn did_show() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj,bool) -> ()>;
+    @c_symbol("ink_field_return") fn field_return() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> bool>;
+    @c_symbol("ink_auth_callback") fn auth_callback() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> ()>;
+    @c_symbol("ink_anchor") fn anchor() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> native.Obj>;
+    @c_symbol("ink_account_worker") fn account_worker() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_account_landed") fn landed() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_browser") fn browser() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_review_command") fn review_command() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj) -> bool>;
+    @c_symbol("ink_writer_probe") fn writer_probe() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Range,native.Obj) -> bool>;
+    @c_symbol("ink_reopen") fn reopen() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,bool) -> bool>;
+    @c_symbol("ink_writer_close") fn writer_close() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> u64>;
+    @c_symbol("ink_ask_worker") fn ask_worker() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_ask_reply") fn ask_reply() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_worker") fn worker() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_job_complete") fn complete() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_event") fn event() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
+    @c_symbol("ink_begin") fn begin() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> bool>;
+    @c_symbol("ink_appearance") fn appearance() -> std.ffi.CFn<fn(native.Obj, native.Obj) -> ()>;
+    @c_symbol("ink_layout") fn layout() -> std.ffi.CFn<fn(native.Obj, native.Obj) -> ()>;
+    @c_symbol("ink_result") fn result() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+}
+
+pub fn store(root: native.Obj) -> native.Obj needs { native.Apple } {
+    native.Apple.associated(root, native.Apple.sel(c"inkStore"))
+}
+pub fn value(db: native.Obj, key: str) -> f64 needs { native.Apple } {
+    let n = native.lookup(db, key)
+    if n == native.nil() || native.send(n,c"respondsToSelector:",native.Apple.sel(c"doubleValue")).bits() == 0 { return 0.0 }
+    native.Apple.d(n, native.Apple.sel(c"doubleValue"))
+}
+pub fn save(db: native.Obj, key: str, n: f64) needs { native.Apple } { native.put(db, key, native.number(n)) }
+pub fn clamp(t: f64) -> f64 { std.f64.max(0.0, std.f64.min(1.0, t)) }
+pub fn drag(start: f64, dx: f64, width: f64) -> f64 { clamp(start - dx / (width * 0.92)) }
+pub fn finish(page: f64, speed: f64, width: f64, ended: bool) -> f64 {
+    if ended && (1.0 - page) * width + speed * 0.18 > width * 0.42 { 0.0 } else { 1.0 }
+}
+test "grab opening, reverse, cancel, fling" {
+    let t = drag(0.68, 120.0, 390.0)
+    assert finish(t, 0.0, 390.0, true) == 0.0
+    assert finish(t, 0.0, 390.0, false) == 1.0
+    assert finish(drag(t, -140.0, 390.0), 0.0, 390.0, true) == 1.0
+    assert finish(0.9, 900.0, 390.0, true) == 0.0
+}
+
+pub fn travel(root: native.Obj) needs { Library, native.Apple } {
+    let db = store(root)
+    let t = value(db, "page")
+    let compact = value(db, "compact") == 1.0
+    let w = bounds(root).w
+    let list = node(db, "list")
+    let detail = node(db, "detail")
+    let title_view = node(db, "carried")
+    let tab = value(db, "tab").to_u64()
+    let row = value(db, "selection").to_u64()
+    if t == 0.0 { save(db, "folded", 0.0) }
+    if native.phone() {
+        let folded=t==1.0 && tab!=2 && value(db,"folded")==1.0
+        if folded!=(value(db,"reader.hidden")==1.0) {
+            let nav=native.get(native.get(root,c"nextResponder"),c"navigationController")
+            reader_bars(db,native.get(nav,c"navigationBar"),folded)
+            if t==1.0 { reader_fold(db,native.get(nav,c"navigationBar"),folded,bounds(root).h-21.0-value(db,"foot")) }
+            save(db,"reader.hidden",if folded { 1.0 } else { 0.0 })
+        }
+        if t>0.0 && tab!=2 { reader_header_sync(root) }
+    }
+    hidden(list, compact && t == 1.0)
+    hidden(detail, t == 0.0)
+    hidden(title_view,t==0.0 || tab==2 || !compact || t==1.0)
+    // Pass through paper so the two bodies never print over one another.
+    let gone = if value(db, "reduced") == 1.0 { 0.5 } else { 1.0 / 2.3 }
+    alpha(detail, if compact { clamp((t - gone) / (1.0 - gone)) } else { t })
+    alpha(list, if compact { clamp(1.0 - t / gone) } else { 1.0 })
+    let still = value(db, "reduced") != 0.0 || tab == 2
+    if compact {
+        let s = value(db, "size")
+        let offset = if native.phone() { native.Apple.dimensions(node(db, "rows"), native.Apple.sel(c"contentOffset")).h } else { 0.0 }
+        let origin = value(db, "start") + 7.0 + value(db,"origin") - offset
+        let f = if still { 1.0 } else { t * t * (3.0 - 2.0 * t) }
+        let inset = std.f64.max(16.0, (w - 610.0) / 2.0)
+        let source_x = if native.phone() { ITEM_TEXT_X } else { 62.0 }
+        let collapse = if native.phone() && tab != 2 { std.f64.min(48.0,std.f64.max(0.0,value(db,"scrollY"))) } else { 0.0 }
+        place(title_view,source_x+(inset-source_x)*f,value(db,"top")+origin+(48.0-collapse-origin)*f, w - 2.0 * inset, s * (1.5 + f * (if s > 25.0 { 1.8 } else { 1.1 })))
+        let step = (f*32.0).to_u64()
+        if value(db,"fontStep") != step.to_f64()+1.0 {
+            native.set(title_view,c"setFont:",node(db,"flightFont$step"))
+            save(db,"fontStep",step.to_f64()+1.0)
+        }
+        let line = node(db, "line")
+        let mark = 34.0f64
+        let progress = value(db, "read")
+        let slot = if value(db,"pin") > 0.0 { value(db,"pin").to_u64() } else { tab }
+        let (x,cell) = dock_cell(w,if native.phone() { value(db,"slotCount").to_u64() } else { 4 },slot)
+        let center = if native.phone() { x+cell/2.0 } else { (tab.to_f64()+0.5)*w/4.0 }
+        let blend = if tab != 2 && value(db,"progressEnabled") == 0.0 { 0.0 } else { t }
+        let reading = if tab == 2 { 0.0 } else { std.f64.max(6.0,w*progress) }
+        let p = if value(db, "paperDark") == 1.0 { native.DARK } else { native.LIGHT }
+        let asking = value(db, "asking") == 1.0
+        let immersed = writing_immersed(db) && t > 0.0
+        hidden(node(db, "tab-bar"), value(db,"profile.searching") > 0.0 || asking || immersed || (!native.phone() && value(db, "folded") == 1.0))
+        // Clear rather than hidden on iPhone, so it can be seen leaving.
+        if native.phone() { alpha(node(db,"tab-bar"),if value(db,"folded") == 1.0 { 0.0 } else { 1.0 }) }
+        hidden(line, value(db,"profile.searching") > 0.0 || asking || immersed)
+        let rail = if value(db, "folded") == 1.0 { bounds(root).h - 21.0 } else { value(db, "foot") }
+        if native.phone() {
+            let edge = node(db,"lineEdge")
+            hidden(edge, native.get(line,c"isHidden").bits() != 0 || (value(db, "folded") == 1.0 && value(db,"progressEnabled") == 0.0))
+            place(edge,0.0,rail,w,0.5)
+        }
+        let ink = if asking { p.muted } else if blend > 0.5 { native.progress(p) } else { native.navigation(p) }
+        if value(db,"lineInk") != ink.to_f64() {
+            native.fill(line,ink,1.5)
+            save(db,"lineInk",ink.to_f64())
+        }
+        if native.phone() {
+            let wash = node(db,"settings.tabWash")
+            place(wash,center*(1.0-blend)+reading*blend/2.0-31.0,0.0,62.0,31.0)
+            alpha(wash,1.0-blend)
+        }
+        place(line, if asking { 0.0 } else { (center - mark / 2.0) * (1.0 - blend) + (if tab == 2 { center*blend } else { 0.0 }) }, rail - (if native.phone() { 1.0 } else { 0.0 }), if asking { w } else { mark * (1.0 - blend) + reading * blend }, 3.0)
+    }
+    let fade = if native.phone() && tab != 2 { clamp((1.0-t)/0.24) } else { 1.0 }
+    alpha(title_view,fade*(if still || !compact { t } else if t > 0.0 { 1.0 } else { 0.0 }))
+    hidden(node(db,"selectedName"), compact && !still && t > 0.0)
+    let about = t > 0.66 && node(db,"loaded") != native.nil()
+    let context = if about { node(db,"loaded") } else { node(db,"list") }
+    if context != node(db,"askContext") {
+        native.put(db,"askContext",context)
+        native.identify(node(db,"ask"),"ask",if about && tab == 2 { "Ask about this draft" } else if about { "Ask about ${Library.name(db,tab,row)}" } else { "Ask" })
+    }
+}
+pub fn stop(db: native.Obj) needs { native.Apple } {
+    let _ = native.get(node(db, "clock"), c"invalidate")
+    native.set(db, c"removeObjectForKey:", native.string("clock"))
+}
+pub fn go(root: native.Obj, target: f64) needs { Library, native.Apple } {
+    let db = store(root)
+    if target==0.0 && !native.phone() { remember(db) }
+    if target == 0.0 && value(db,"tab") == 2.0 {
+        if !writer_leave(db) { save(db,"page",1.0); travel(root); return }
+        let _ = native.get(node(db,"writer.editor"),c"resignFirstResponder")
+    }
+    if target == 0.0 && native.phone() {
+        if value(db,"tab") != 2.0 { let _ = native.get(node(db,"reader"),c"resignFirstResponder") }
+        remember(db)
+        if value(db,"dirty") != 0.0 {
+            index_rows(db,value(db,"tab").to_u64())
+            render_rows(root,true)
+        }
+    }
+    if target==1.0 && value(db,"tab")!=2.0 && node(db,"reader.item")!=native.nil() { let _=Library.reader_change(db,214) }
+    if target == 1.0 && value(db,"tab") == 2.0 && node(db,"writer.disk") != native.nil() {
+        let _ = Library.writer(db,.Remember)
+    }
+    save(db, "target", target)
+    if native.phone() {
+        if target == 0.0 { reader_sheet_dismiss(root) }
+        if value(db,"page") != target {
+            // The new header fades in with what it belongs to, rather than standing over the old page.
+            let bar = native.get(native.get(native.get(root,c"nextResponder"),c"navigationController"),c"navigationBar")
+            let ui = native.Apple.cls(c"UIView")
+            alpha(bar,0.0)
+            let _ = native.msg_two(ui,native.Apple.sel(c"beginAnimations:context:"),native.nil(),native.nil())
+            let _ = native.Apple.scalar(ui,native.Apple.sel(c"setAnimationDelay:"),0.1)
+            let _ = native.Apple.scalar(ui,native.Apple.sel(c"setAnimationDuration:"),native.INKLINGMOTION_PAGESPRING)
+            alpha(bar,1.0)
+            let _ = native.get(ui,c"commitAnimations")
+        }
+        nav_items(db,target == 1.0)
+        if target == 1.0 { reader_chrome_sync(root) }
+    }
+    if !native.phone() { save(db, "page", target); refresh(root, false); return }
+    if node(db, "clock") != native.nil() { return }
+    let link = native.msg_two(native.Apple.cls(c"CADisplayLink"), native.Apple.sel(c"displayLinkWithTarget:selector:"), root, native.Apple.sel(c"tick:"))
+    native.put(db, "clock", link)
+    let _ = native.msg_two(link, native.Apple.sel(c"addToRunLoop:forMode:"), native.get(native.Apple.cls(c"NSRunLoop"), c"mainRunLoop"), native.common_modes())
+}
+pub fn tick(root: native.Obj, link: native.Obj) needs { Library, native.Apple } {
+    let db = store(root)
+    let dt = std.f64.min(1.0 / 30.0, native.Apple.d(link, native.Apple.sel(c"targetTimestamp")) - native.Apple.d(link, native.Apple.sel(c"timestamp"))) * value(db, "pace")
+    let goal = value(db, "target")
+    let t = value(db, "page")
+    let v = value(db, "speed")
+    let omega = 18.18
+    let step = 1.0 + dt * omega
+    v = (v + dt * omega * omega * (goal - t)) / (step * step)
+    let next = clamp(t + dt * v)
+    if value(db, "reduced") == 1.0 { next = clamp(t + (goal * 2.0 - 1.0) * dt / 0.14) }
+    if next == goal || (std.f64.abs(next - goal) < 0.0015 && std.f64.abs(v) < 0.02) {
+        next = goal
+        v = 0.0
+        stop(db)
+    }
+    save(db, "speed", v)
+    save(db, "page", next)
+    travel(root)
+    if next == 0.0 && goal == 0.0 { return_to_profile(root) }
+    if next==goal {
+        reader_track(root)
+        if goal==0.0 && value(db,"reader.reload")==1.0 { save(db,"reader.reload",0.0); reload(db); refresh(root,false) }
+        else if goal==0.0 && native.phone() {
+            reader_chrome_sync(root)
+            if value(db,"reader.tone")>0.0 { refresh(root,false) }
+        }
+    }
+}
+pub fn pan(root: native.Obj, sender: native.Obj) needs { Library, native.Apple } {
+    let db = store(root)
+    let state = native.get(sender, c"state").bits()
+    let now = native.Apple.d(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), native.Apple.sel(c"systemUptime"))
+    let w = bounds(root).w
+    if state == 1 {
+        stop(db)
+        save(db,"folded",0.0)
+        save(db,"distance",0.0)
+        save(db, "grab", value(db, "page"))
+    }
+    if state <= 2 {
+        save(db, "moved", now)
+        let moved = native.Apple.point(sender,native.Apple.sel(c"translationInView:"),root).w
+        if state == 1 { save(db,"dragOrigin",moved) }
+        let dx = moved-value(db,"dragOrigin")
+        save(db, "page", drag(value(db, "grab"), dx, w))
+        travel(root)
+    } else {
+        let speed = native.Apple.point(sender, native.Apple.sel(c"velocityInView:"), root).w
+        // UIKit retains the last moving velocity when a finger rests before release.
+        if now - value(db, "moved") > 0.1 { speed = 0.0 }
+        save(db, "speed", -speed / (w * 0.92))
+        go(root, finish(value(db, "page"), speed, w, state == 3))
+    }
+}

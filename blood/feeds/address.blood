@@ -1,0 +1,1468 @@
+/// RFC 5322 email address list parser ported from `postal-mime/src/address-parser.ts`.
+/// Handles quoted display names, nested comments, groups, angle-addrs, domain literals,
+/// RFC 2047 encoded words, CFWS around `@` and domain dots, and comma-split name fragments.
+namespace feeds.address
+
+@derive(Eq, Show, std.Json)
+pub struct Mailbox {
+    name: str
+    address: str
+}
+
+/// An entry in an address header: either a single mailbox (`group == .None`)
+/// or a named group (`group == .Some(members)`).
+@derive(Eq, Show, std.Json)
+pub struct ParsedAddress {
+    name: str
+    address: str
+    group: Option<Vec<Mailbox>>
+}
+
+const TOK_OPERATOR: u32 = 1u32
+const TOK_NO_BREAK: u32 = 2u32
+const TOK_DIRTY: u32 = 4u32
+const TOK_ESCAPES: u32 = 8u32
+const TOK_STARTS_ESCAPED: u32 = 16u32
+const TOK_CONTROL: u32 = 32u32
+
+struct Token {
+    kind: u32
+    start: u64
+    end: u64
+    cleaned: Option<str>
+}
+
+fn is_folding_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+fn is_space_at(s: str, at: u64) -> (bool, u64) {
+    let b = s.byte(at)
+    if b < 0x80u8 {
+        return (b == ' ' || (b >= 9u8 && b <= 13u8), 1)
+    }
+    let dec = std.text.decode_char(s, at)
+    (feeds.text.is_js_ws_scalar(dec.c), dec.len)
+}
+
+fn is_dropped_at(s: str, at: u64) -> (bool, u64) {
+    let b = s.byte(at)
+    if b < 0x80u8 {
+        return (b < 0x20u8 || b == 0x7fu8 || b == ' ', 1)
+    }
+    let dec = std.text.decode_char(s, at)
+    (feeds.text.is_js_ws_scalar(dec.c), dec.len)
+}
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+fn is_atext_at(s: str, at: u64) -> (bool, u64) {
+    let b = s.byte(at)
+    if b < 0x80u8 {
+        if b < 0x21u8 || b >= 0x7fu8 {
+            return (false, 1)
+        }
+        let special = b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']'
+            || b == ':' || b == ';' || b == '@' || b == '\\' || b == ',' || b == '.' || b == '"'
+        return (!special, 1)
+    }
+    let dec = std.text.decode_char(s, at)
+    (!feeds.text.is_js_ws_scalar(dec.c), dec.len)
+}
+
+fn is_folding_gap(s: str, from: u64, to: u64) -> bool {
+    let bytes: [u8] = s
+    for i in from..to {
+        if !is_folding_ws_byte(bytes[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn tok_is_op(t: Token) -> bool {
+    (t.kind & TOK_OPERATOR) != 0u32
+}
+
+fn tok_no_break(t: Token) -> bool {
+    (t.kind & TOK_NO_BREAK) != 0u32
+}
+
+fn tok_has_control(t: Token) -> bool {
+    (t.kind & TOK_CONTROL) != 0u32
+}
+
+fn tok_op_byte(s: str, t: Token) -> u8 {
+    if (t.kind & TOK_OPERATOR) != 0u32 && t.start < s.len() {
+        return s.byte(t.start)
+    }
+    0u8
+}
+
+fn tok_value(s: str, t: Token) -> str {
+    match t.cleaned {
+        .Some(v) => v.clone(),
+        .None => s[t.start..t.end].clone(),
+    }
+}
+
+fn tok_content_start(s: str, t: Token) -> u64 {
+    let i = t.start
+    while i < t.end {
+        let (dropped, step) = is_dropped_at(s, i)
+        if !dropped { break }
+        i += step
+    }
+    i
+}
+
+fn tok_content_end(s: str, t: Token) -> u64 {
+    let end = t.end
+    while end > t.start {
+        let prev = s.floor_char_boundary(end - 1)
+        let (dropped, _) = is_dropped_at(s, prev)
+        if !dropped { break }
+        end = prev
+    }
+    end
+}
+
+fn clean_token_value(s: str, start: u64, end: u64, kind: u32) -> str {
+    let escapes = (kind & TOK_ESCAPES) != 0u32
+    let escaped = (kind & TOK_STARTS_ESCAPED) != 0u32
+    let out = std.text.Builder.with_capacity(end - start)
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        if b < 0x80u8 {
+            if escapes && !escaped && b == '\\' {
+                escaped = true
+                i += 1
+                continue
+            }
+            escaped = false
+            if b == '\n' {
+                out.push_byte(' ')
+            } else if b >= 0x21u8 || b == ' ' || b == '\t' {
+                out.push_byte(b)
+            }
+            i += 1
+        } else {
+            escaped = false
+            let dec = std.text.decode_char(s, i)
+            out.push_str(s[i..i + dec.len])
+            i += dec.len
+        }
+    }
+    feeds.text.js_trim(out.finish())
+}
+
+fn op_closer(b: u8) -> u8 {
+    if b == '"' { return '"' }
+    if b == '(' { return ')' }
+    if b == '<' { return '>' }
+    0u8
+}
+
+fn is_op_char(b: u8) -> bool {
+    b == '"' || b == '(' || b == '<' || b == ',' || b == ':' || b == ';'
+}
+
+fn tokenize(s: str) -> Vec<Token> {
+    let raw_tokens: Vec<Token> = []
+    let bytes: [u8] = s
+    let n = bytes.len()
+
+    let expecting: u8 = 0u8
+    let has_node = false
+    let node_idx: u64 = 0
+    let escaped = false
+    let in_domain_literal = false
+    let after_at = false
+    let in_group = false
+    let inner_quoted = false
+    let inner_comment: u64 = 0
+    let inner_literal = false
+    let inner_escaped = false
+
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        let step: u64 = if b < 0x80u8 {
+            1
+        } else {
+            std.text.decode_char(s, i).len
+        }
+
+        if !escaped && expecting == 0u8 {
+            if !in_domain_literal && b == '[' && after_at {
+                in_domain_literal = true
+            } else if in_domain_literal && (b == ']' || b == ',' || b == ';') {
+                in_domain_literal = false
+            }
+        }
+
+        let nested = false
+        if expecting == '>' {
+            // trackInner
+            if inner_escaped {
+                inner_escaped = false
+                nested = true
+            } else if inner_quoted {
+                if b == '\\' {
+                    inner_escaped = true
+                } else if b == '"' {
+                    inner_quoted = false
+                }
+                nested = true
+            } else if inner_comment > 0 {
+                if b == '\\' {
+                    inner_escaped = true
+                } else if b == '(' {
+                    inner_comment += 1
+                } else if b == ')' {
+                    inner_comment -= 1
+                }
+                nested = true
+            } else if inner_literal {
+                if b == ']' {
+                    inner_literal = false
+                }
+                nested = true
+            } else if b == '"' {
+                inner_quoted = true
+                nested = true
+            } else if b == '(' {
+                inner_comment = 1
+                nested = true
+            } else if b == '[' && after_at {
+                inner_literal = true
+                nested = true
+            } else {
+                let (sp, _) = is_space_at(s, i)
+                if !sp {
+                    after_at = b == '@'
+                }
+            }
+
+            if !nested && b == ';' && in_group {
+                if has_node {
+                    raw_tokens[node_idx].end = i
+                    has_node = false
+                }
+                expecting = 0u8
+                inner_quoted = false
+                inner_comment = 0
+                inner_literal = false
+                inner_escaped = false
+            }
+        } else if expecting == ')' && !escaped {
+            if b == '(' {
+                inner_comment += 1
+            } else if b == ')' && inner_comment > 0 {
+                inner_comment -= 1
+                nested = true
+            }
+        }
+
+        let handled = false
+        if escaped {
+            // fall through to text collection
+        } else if expecting != 0u8 && b == expecting && !nested {
+            if has_node {
+                raw_tokens[node_idx].end = i
+                has_node = false
+            }
+            let nb = if i + 1 < n {
+                let nc = bytes[i + 1]
+                nc != ' ' && nc != '\t' && nc != '\r' && nc != '\n' && nc != ',' && nc != ';'
+            } else {
+                false
+            }
+            let k = if nb { TOK_OPERATOR | TOK_NO_BREAK } else { TOK_OPERATOR }
+            raw_tokens.push(Token { kind: k, start: i, end: i + 1, cleaned: .None })
+            if b != ')' {
+                after_at = false
+            }
+            expecting = 0u8
+            escaped = false
+            inner_quoted = false
+            inner_comment = 0
+            inner_literal = false
+            inner_escaped = false
+            handled = true
+        } else if expecting == 0u8 && !(in_domain_literal && b == ':') && is_op_char(b) {
+            if has_node {
+                raw_tokens[node_idx].end = i
+                has_node = false
+            }
+            raw_tokens.push(Token { kind: TOK_OPERATOR, start: i, end: i + 1, cleaned: .None })
+            if b == ':' {
+                in_group = true
+            } else if b == ';' {
+                in_group = false
+            }
+            if b != '(' {
+                after_at = false
+            }
+            expecting = op_closer(b)
+            escaped = false
+            inner_quoted = false
+            inner_comment = 0
+            inner_literal = false
+            inner_escaped = false
+            handled = true
+        } else if (expecting == '"' || expecting == ')') && b == '\\' {
+            escaped = true
+            if has_node {
+                raw_tokens[node_idx].kind = raw_tokens[node_idx].kind | TOK_DIRTY
+            }
+            handled = true
+        }
+
+        if handled {
+            i += step
+            continue
+        }
+
+        if !has_node {
+            let k: u32 = (if expecting == '"' || expecting == ')' { TOK_ESCAPES } else { 0u32 })
+                | (if escaped { TOK_STARTS_ESCAPED } else { 0u32 })
+            node_idx = raw_tokens.len()
+            raw_tokens.push(Token { kind: k, start: i, end: i, cleaned: .None })
+            has_node = true
+        }
+
+        let effective = if b == '\n' {
+            raw_tokens[node_idx].kind = raw_tokens[node_idx].kind | TOK_DIRTY
+            ' '
+        } else {
+            b
+        }
+
+        if effective >= 0x21u8 || effective == ' ' || effective == '\t' {
+            if expecting == 0u8 && effective != ' ' && effective != '\t' {
+                after_at = effective == '@'
+            }
+        } else {
+            let flag = if effective == '\r' { TOK_DIRTY } else { TOK_DIRTY | TOK_CONTROL }
+            raw_tokens[node_idx].kind = raw_tokens[node_idx].kind | flag
+        }
+
+        escaped = false
+        i += step
+    }
+
+    if has_node {
+        raw_tokens[node_idx].end = n
+    }
+
+    // Compact tokens: trim plain runs, rebuild dirty runs, drop empty text runs
+    let out: Vec<Token> = []
+    for t in raw_tokens {
+        if (t.kind & TOK_DIRTY) != 0u32 {
+            let val = clean_token_value(s, t.start, t.end, t.kind)
+            if val.is_empty() {
+                continue
+            }
+            out.push(Token { kind: t.kind, start: t.start, end: t.end, cleaned: .Some(val) })
+        } else if (t.kind & TOK_OPERATOR) == 0u32 {
+            let st = t.start
+            let en = t.end
+            while st < en {
+                let (sp, step) = is_space_at(s, st)
+                if !sp { break }
+                st += step
+            }
+            while en > st {
+                let prev = s.floor_char_boundary(en - 1)
+                let (sp, _) = is_space_at(s, prev)
+                if !sp { break }
+                en = prev
+            }
+            if st == en {
+                continue
+            }
+            out.push(Token { kind: t.kind, start: st, end: en, cleaned: .None })
+        } else {
+            out.push(Token { kind: t.kind, start: t.start, end: t.end, cleaned: .None })
+        }
+    }
+    out
+}
+
+fn has_any_whitespace(s: str) -> bool {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let (sp, step) = is_space_at(s, i)
+        if sp { return true }
+        i += step
+    }
+    false
+}
+
+/// Matches `/@(\[[^[\]\\]*\])$/` or falls back to last `@`.
+fn domain_at(addr: str) -> i64 {
+    let bytes: [u8] = addr
+    let n = bytes.len()
+    if n >= 3 && bytes[n - 1] == ']' {
+        let p = n - 1
+        let ok = true
+        while p > 0 {
+            p -= 1
+            let b = bytes[p]
+            if b == '[' {
+                if p > 0 && bytes[p - 1] == '@' {
+                    return (p - 1).to_i64()
+                }
+                ok = false
+                break
+            }
+            if b == ']' || b == '\\' {
+                ok = false
+                break
+            }
+        }
+        let _ = ok
+    }
+    let idx: i64 = -1
+    for i in 0..n {
+        if bytes[i] == '@' {
+            idx = i.to_i64()
+        }
+    }
+    idx
+}
+
+fn is_plain_local_part(user: str) -> bool {
+    if user.is_empty() { return false }
+    let i: u64 = 0
+    let n = user.len()
+    while i < n {
+        let (sp, step) = is_space_at(user, i)
+        if sp { return false }
+        let b = user.byte(i)
+        if b == '"' || b == '(' || b == ')' || b == ',' || b == ':' || b == ';'
+            || b == '<' || b == '>' || b == '@' || b == '[' || b == '\\' || b == ']'
+        {
+            return false
+        }
+        i += step
+    }
+    true
+}
+
+fn is_complete_quoted_string(user: str) -> bool {
+    let bytes: [u8] = user
+    let n = bytes.len()
+    if n < 2 || bytes[0] != '"' || bytes[n - 1] != '"' {
+        return false
+    }
+    let i: u64 = 1
+    while i < n - 1 {
+        if bytes[i] == '\\' {
+            if i + 1 >= n - 1 { return false }
+            i += 2
+            continue
+        }
+        if bytes[i] == '"' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn quote_local_part(addr: str) -> str {
+    let last_at = domain_at(addr)
+    if last_at < 0 {
+        return addr.clone()
+    }
+    let at_u = last_at.to_u64()
+    let user = addr[0..at_u].clone()
+    if is_plain_local_part(user) || is_complete_quoted_string(user) {
+        return addr.clone()
+    }
+    let out = std.text.Builder.with_capacity(addr.len() + 4)
+    out.push_byte('"')
+    let start: u64 = 0
+    for i in 0..user.len() {
+        let b = user.byte(i)
+        if b == '"' || b == '\\' {
+            if i > start { out.push_str(user[start..i]) }
+            out.push_byte('\\')
+            out.push_byte(b)
+            start = i + 1
+        }
+    }
+    if start < user.len() {
+        out.push_str(user[start..user.len()])
+    }
+    out.push_str("\"@")
+    out.push_str(addr[at_u + 1..addr.len()])
+    out.finish()
+}
+
+fn join_domain_dot_spacing(value: str, at: u64) -> str {
+    let len = value.len()
+    let pos = at + 1
+    let spaced = false
+
+    while pos < len {
+        let label_start = pos
+        while pos < len {
+            let (ok, step) = is_atext_at(value, pos)
+            if !ok { break }
+            pos += step
+        }
+        if pos == label_start {
+            break
+        }
+        let next = pos
+        while next < len && is_folding_ws_byte(value.byte(next)) {
+            next += 1
+        }
+        if next >= len || value.byte(next) != '.' {
+            break
+        }
+        next += 1
+        while next < len && is_folding_ws_byte(value.byte(next)) {
+            next += 1
+        }
+        if next >= len {
+            break
+        }
+        let (next_ok, _) = is_atext_at(value, next)
+        if !next_ok {
+            break
+        }
+        if next != pos + 1 {
+            spaced = true
+        }
+        pos = next
+    }
+
+    if !spaced {
+        return value.clone()
+    }
+    let out = std.text.Builder.with_capacity(len)
+    out.push_str(value[0..at + 1])
+    let run_start = at + 1
+    for k in at + 1..pos {
+        if is_folding_ws_byte(value.byte(k)) {
+            if k > run_start { out.push_str(value[run_start..k]) }
+            run_start = k + 1
+        }
+    }
+    if run_start < pos {
+        out.push_str(value[run_start..pos])
+    }
+    out.push_str(value[pos..len])
+    out.finish()
+}
+
+fn join_at_spacing(value: str, at_i: i64) -> str {
+    if at_i < 0 {
+        return value.clone()
+    }
+    let at = at_i.to_u64()
+    let start = at
+    while start > 0 {
+        let prev = value.floor_char_boundary(start - 1)
+        let (sp, _) = is_space_at(value, prev)
+        if !sp { break }
+        start = prev
+    }
+    let end = at + 1
+    while end < value.len() {
+        let (sp, step) = is_space_at(value, end)
+        if !sp { break }
+        end += step
+    }
+    let joined = if start == at && end == at + 1 {
+        value.clone()
+    } else {
+        let out = std.text.Builder.with_capacity(value.len())
+        out.push_str(value[0..start])
+        out.push_byte('@')
+        out.push_str(value[end..value.len()])
+        out.finish()
+    }
+    join_domain_dot_spacing(joined, start)
+}
+
+/// Matches `^"(?:[^"\\]|\\[\s\S])*"`, returning end offset if present.
+fn leading_quoted_len(s: str) -> Option<u64> {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    if n < 2 || bytes[0] != '"' {
+        return .None
+    }
+    let i: u64 = 1
+    while i < n {
+        if bytes[i] == '\\' {
+            if i + 1 >= n { return .None }
+            let next_len = if bytes[i + 1] < 0x80u8 { 1 } else { std.text.decode_char(s, i + 1).len }
+            i += 1 + next_len
+            continue
+        }
+        if bytes[i] == '"' {
+            return .Some(i + 1)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn collapse_at_spacing(value: str) -> str {
+    let bytes: [u8] = value
+    let n = bytes.len()
+    if leading_quoted_len(value) is .Some(qend) {
+        let at = qend
+        while at < n {
+            let (sp, step) = is_space_at(value, at)
+            if !sp { break }
+            at += step
+        }
+        if at < n && bytes[at] == '@' && std.bytes.find_byte(bytes, at + 1, n, '@') >= n {
+            return join_at_spacing(value, at.to_i64())
+        }
+    }
+
+    let at = std.bytes.find_byte(bytes, 0, n, '@')
+    if at >= n || std.bytes.find_byte(bytes, at + 1, n, '@') < n {
+        return value.clone()
+    }
+    // Check lastIndexOf('"') > at
+    let last_q = for k in at + 1..n {
+        if bytes[k] == '"' {
+            break true
+        }
+    } else {
+        false
+    }
+    if last_q {
+        return value.clone()
+    }
+    join_at_spacing(value, at.to_i64())
+}
+
+fn is_addr_spec(value: str) -> bool {
+    if has_any_whitespace(value) { return false }
+    let bytes: [u8] = value
+    let n = bytes.len()
+    let at = std.bytes.find_byte(bytes, 0, n, '@')
+    if at == 0 || at + 1 >= n { return false }
+    // Plain: no second '@'
+    if std.bytes.find_byte(bytes, at + 1, n, '@') >= n {
+        return true
+    }
+    // Domain literal: `^[^@\s]+@\[[^[\]\\\s]*\]$`
+    if bytes[at + 1] == '[' && bytes[n - 1] == ']' {
+        for i in at + 2..n - 1 {
+            let b = bytes[i]
+            if b == '[' || b == ']' || b == '\\' {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn is_loose_addr_spec(value: str) -> bool {
+    if has_any_whitespace(value) { return false }
+    let bytes: [u8] = value
+    let n = bytes.len()
+    let at = std.bytes.find_byte(bytes, 0, n, '@')
+    at > 0 && at + 1 < n
+}
+
+/// Checks `QUOTED_LOCAL_DOMAIN = /^@(?:[^@\s"]+|\[[^[\]\\\s]*\])$/`.
+fn is_quoted_local_domain(tail: str) -> bool {
+    if tail.len() < 2 || tail.byte(0) != '@' || has_any_whitespace(tail) {
+        return false
+    }
+    let bytes: [u8] = tail
+    let n = bytes.len()
+    if bytes[1] == '[' && bytes[n - 1] == ']' {
+        for i in 2..n - 1 {
+            let b = bytes[i]
+            if b == '[' || b == ']' || b == '\\' { return false }
+        }
+        return true
+    }
+    for i in 1..n {
+        if bytes[i] == '@' || bytes[i] == '"' { return false }
+    }
+    true
+}
+
+fn is_word_at(s: str, at: i64) -> bool {
+    if at < 0 || at.to_u64() >= s.len() { return false }
+    is_word_byte(s.byte(at.to_u64()))
+}
+
+fn is_boundary_at(s: str, at: u64) -> bool {
+    is_word_at(s, at.to_i64() - 1) != is_word_at(s, at.to_i64())
+}
+
+/// Matches `postal-mime:looseAddressStart` + `LOOSE_TEXT_ADDR`: returns `(match_start, match_end)`.
+fn find_loose_text_addr(text: str) -> Option<(u64, u64)> {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let pos: u64 = 0
+
+    while pos < n {
+        while pos < n {
+            let (sp, step) = is_space_at(text, pos)
+            if !sp { break }
+            pos += step
+        }
+        if pos >= n { break }
+
+        let run_start = pos
+        let run_end = pos
+        while run_end < n {
+            let (sp, step) = is_space_at(text, run_end)
+            if sp { break }
+            run_end += step
+        }
+
+        let at = std.bytes.find_byte(bytes, run_start, run_end, '@')
+        if at < run_end {
+            // Find last \b boundary in run_start..=run_end
+            let last_b: i64 = -1
+            let k = run_end
+            while k > run_start {
+                if is_boundary_at(text, k) {
+                    last_b = k.to_i64()
+                    break
+                }
+                k = text.floor_char_boundary(k - 1)
+            }
+
+            let atom_start = run_start
+            while last_b >= 0 && at < run_end {
+                if at > atom_start && run_end > at + 1 && last_b.to_u64() > at + 1 {
+                    let st = atom_start
+                    while st < at {
+                        if is_boundary_at(text, st) {
+                            let match_start = if st > run_start {
+                                st
+                            } else {
+                                let padded = run_start
+                                while padded > 0 {
+                                    let prev = text.floor_char_boundary(padded - 1)
+                                    let (sp, _) = is_space_at(text, prev)
+                                    if !sp { break }
+                                    padded = prev
+                                }
+                                padded
+                            }
+                            let match_end = last_b.to_u64()
+                            while match_end < n {
+                                let (sp, step) = is_space_at(text, match_end)
+                                if !sp { break }
+                                match_end += step
+                            }
+                            return .Some((match_start, match_end))
+                        }
+                        let st_step = if bytes[st] < 0x80u8 { 1 } else { std.text.decode_char(text, st).len }
+                        st += st_step
+                    }
+                }
+                atom_start = at + 1
+                at = std.bytes.find_byte(bytes, atom_start, run_end, '@')
+            }
+        }
+        pos = run_end
+    }
+    .None
+}
+
+fn recover_addr_spec(addr_in: str, text_in: str) -> (str, str) {
+    let addr = collapse_at_spacing(addr_in)
+    if !has_any_whitespace(addr) {
+        return (addr, text_in.clone())
+    }
+
+    // Check QUOTED_LOCAL_ADDR: `^("(?:[^"\\]|\\[\s\S])*"@\S+)(?:\s+([\s\S]+))?$`
+    if leading_quoted_len(addr) is .Some(qend) {
+        if qend + 1 < addr.len() && addr.byte(qend) == '@' {
+            let p = qend + 1
+            let n = addr.len()
+            let non_ws_end = p
+            while non_ws_end < n {
+                let (sp, step) = is_space_at(addr, non_ws_end)
+                if sp { break }
+                non_ws_end += step
+            }
+            if non_ws_end > p {
+                if non_ws_end == n {
+                    return (addr, text_in.clone())
+                }
+                let ws_end = non_ws_end
+                while ws_end < n {
+                    let (sp, step) = is_space_at(addr, ws_end)
+                    if !sp { break }
+                    ws_end += step
+                }
+                if ws_end < n {
+                    let main_addr = addr[0..non_ws_end].clone()
+                    let tail = addr[ws_end..n].clone()
+                    let new_text = if text_in.is_empty() {
+                        tail
+                    } else {
+                        "${text_in} ${tail}"
+                    }
+                    return (main_addr, new_text)
+                }
+            }
+        }
+    }
+
+    if std.bytes.find_byte(addr, 0, addr.len(), '"') < addr.len() {
+        return (addr, text_in.clone())
+    }
+
+    // Split on JS whitespace
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    let n = addr.len()
+    while i < n {
+        while i < n {
+            let (sp, step) = is_space_at(addr, i)
+            if !sp { break }
+            i += step
+        }
+        let start = i
+        while i < n {
+            let (sp, step) = is_space_at(addr, i)
+            if sp { break }
+            i += step
+        }
+        if i > start {
+            parts.push(addr[start..i].clone())
+        }
+    }
+
+    let picked: Option<u64> = for idx in 0..parts.len() {
+        if is_addr_spec(parts[idx]) {
+            break .Some(idx)
+        }
+    } else {
+        .None
+    }
+    let chosen: Option<u64> = match picked {
+        .Some(idx) => .Some(idx),
+        .None => for idx in 0..parts.len() {
+            if is_loose_addr_spec(parts[idx]) {
+                break .Some(idx)
+            }
+        } else {
+            .None
+        },
+    }
+    let .Some(addr_idx) = chosen else {
+        return (addr, text_in.clone())
+    }
+
+    let chosen_addr = parts[addr_idx].clone()
+    let rest_out = std.text.Builder.new()
+    if !text_in.is_empty() {
+        rest_out.push_str(text_in)
+    }
+    for idx in 0..parts.len() {
+        if idx == addr_idx || parts[idx].is_empty() { continue }
+        if !rest_out.is_empty() { rest_out.push_byte(' ') }
+        rest_out.push_str(parts[idx])
+    }
+    (chosen_addr, rest_out.finish())
+}
+
+fn strip_address_comments(addr: str) -> (str, Vec<str>) {
+    let comments: Vec<str> = []
+    let result = std.text.Builder.with_capacity(addr.len())
+    let comment = std.text.Builder.new()
+    let depth: u64 = 0
+    let closer: u8 = 0u8
+    let last_byte: u8 = 0u8
+    let pending_space = false
+    let first_byte: u8 = 0u8
+    let quote_seen = false
+    let route_end: i64 = -1
+
+    let bytes: [u8] = addr
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        let step: u64 = if b < 0x80u8 { 1 } else { std.text.decode_char(addr, i).len }
+
+        if depth > 0 {
+            if b == '\\' && i + 1 < n {
+                let next_step = if bytes[i + 1] < 0x80u8 { 1 } else { std.text.decode_char(addr, i + 1).len }
+                comment.push_str(addr[i + 1..i + 1 + next_step])
+                i += 1 + next_step
+                continue
+            } else if b == '(' {
+                depth += 1
+                comment.push_byte('(')
+            } else if b == ')' {
+                depth -= 1
+                if depth == 0 {
+                    let c = feeds.text.js_trim(std.mem.replace(mut comment, std.text.Builder.new()).finish())
+                    if !c.is_empty() { comments.push(move c) }
+                    pending_space = last_byte != '@'
+                } else {
+                    comment.push_byte(')')
+                }
+            } else {
+                comment.push_str(addr[i..i + step])
+            }
+            i += step
+            continue
+        }
+
+        if pending_space && b != '(' {
+            pending_space = false
+            let (sp, _) = is_space_at(addr, i)
+            if b != '@' && b != '<' && !sp {
+                result.push_byte(' ')
+                last_byte = ' '
+            }
+        }
+
+        if closer != 0u8 {
+            if b == '\\' && closer == '"' && i + 1 < n {
+                let next_step = if bytes[i + 1] < 0x80u8 { 1 } else { std.text.decode_char(addr, i + 1).len }
+                result.push_byte('\\')
+                result.push_str(addr[i + 1..i + 1 + next_step])
+                last_byte = bytes[i + 1]
+                i += 1 + next_step
+                continue
+            }
+            if b == closer {
+                closer = 0u8
+            }
+        } else if b == '"' {
+            closer = '"'
+            quote_seen = true
+        } else if b == ':' && route_end < 0 && first_byte == '@' && !quote_seen {
+            route_end = (result.len() + 1).to_i64()
+        } else if b == '[' {
+            closer = ']'
+        } else if b == '(' {
+            depth = 1
+            i += 1
+            continue
+        } else if b == '<' {
+            result.clear()
+            last_byte = 0u8
+            comments.clear()
+            first_byte = 0u8
+            quote_seen = false
+            route_end = -1
+            i += 1
+            continue
+        }
+
+        result.push_str(addr[i..i + step])
+        last_byte = b
+        if first_byte == 0u8 {
+            let (sp, _) = is_space_at(addr, i)
+            if !sp {
+                first_byte = b
+            }
+        }
+        i += step
+    }
+
+    let res = result.finish()
+    if route_end >= 0 {
+        let re_u = route_end.to_u64()
+        if re_u <= res.len() && std.bytes.find_byte(res, re_u, res.len(), '@') < res.len() {
+            res = res[re_u..res.len()].clone()
+        }
+    }
+    if depth > 0 {
+        let c = feeds.text.js_trim(comment.finish())
+        if !c.is_empty() { comments.push(move c) }
+    }
+
+    (feeds.text.js_trim(res), comments)
+}
+
+struct CollectedParts {
+    address: Vec<str>
+    comment: Vec<str>
+    text: Vec<str>
+    address_control: Vec<bool>
+    text_control: Vec<bool>
+    text_was_quoted: Vec<bool>
+    quoted_local_at: Vec<i64>
+    text_from_comment: bool
+}
+
+fn collect_address_parts(s: str, tokens: [Token], from: u64, to: u64) -> CollectedParts {
+    // state: 0=text, 1=address, 2=comment
+    let state: u8 = 0u8
+    let addresses: Vec<str> = []
+    let comments: Vec<str> = []
+    let texts: Vec<str> = []
+    let address_control: Vec<bool> = []
+    let text_control: Vec<bool> = []
+    let text_was_quoted: Vec<bool> = []
+    let quoted_local_at: Vec<i64> = []
+
+    let last_text_pure_quoted = false
+    let last_text_has_at = false
+    let last_text_open = false
+    let gap_from: u64 = 0
+    let gaps_folding = true
+    let inside_quotes = false
+    let last_char_text: u8 = 0u8
+    let last_char_addr: u8 = 0u8
+    let last_char_comm: u8 = 0u8
+
+    for i in from..to {
+        let tok = tokens[i]
+        let prev_op: u8 = if i > from { tok_op_byte(s, tokens[i - 1]) } else { 0u8 }
+        let prev_no_break = i > from && tok_no_break(tokens[i - 1])
+
+        if tok_is_op(tok) {
+            let op = tok_op_byte(s, tok)
+            if op == '<' {
+                state = 1u8
+                inside_quotes = false
+                last_text_open = false
+            } else if op == '(' {
+                state = 2u8
+                inside_quotes = false
+                gaps_folding = gaps_folding && is_folding_gap(s, gap_from, tok_content_start(s, tok))
+            } else if op == '"' {
+                inside_quotes = !inside_quotes
+                state = 0u8
+                last_text_open = false
+            } else {
+                state = 0u8
+                inside_quotes = false
+                if op != ')' {
+                    last_text_open = false
+                } else {
+                    gap_from = tok_content_end(s, tok)
+                }
+            }
+        } else {
+            let val = tok_value(s, tok)
+            let opens_after_empty_quote = prev_op == '"'
+                && prev_no_break
+                && i > from + 1
+                && tok_op_byte(s, tokens[i - 2]) == '"'
+
+            let val_has_at = std.bytes.find_byte(val, 0, val.len(), '@') < val.len()
+            let val_first: u8 = if val.len() > 0 { val.byte(0) } else { 0u8 }
+            let val_last: u8 = if val.len() > 0 { val.byte(val.len() - 1) } else { 0u8 }
+
+            let second_at = last_text_has_at && prev_op == ')' && val_has_at
+            let joins_domain = !second_at
+                && last_text_open
+                && last_text_has_at
+                && prev_op == ')'
+                && (last_char_text == '.' || val_first == '.')
+                && gaps_folding
+                && is_folding_gap(s, gap_from, tok_content_start(s, tok))
+
+            let cur_len: u64 = if state == 0u8 {
+                texts.len()
+            } else if state == 1u8 {
+                addresses.len()
+            } else {
+                comments.len()
+            }
+            let cur_last: u8 = if state == 0u8 {
+                last_char_text
+            } else if state == 1u8 {
+                last_char_addr
+            } else {
+                last_char_comm
+            }
+
+            let joins = joins_domain
+                || (!second_at
+                    && prev_no_break
+                    && cur_len > 0
+                    && (prev_op != ')' || cur_last == '@' || val_first == '@'))
+
+            if joins {
+                let last = cur_len - 1
+                if state == 0u8 {
+                    if !inside_quotes {
+                        if last_text_pure_quoted && val_first == '@' {
+                            quoted_local_at[last] = texts[last].len().to_i64()
+                        }
+                        last_text_pure_quoted = false
+                    }
+                    texts[last].push(val)
+                    if inside_quotes {
+                        text_was_quoted[last] = true
+                    }
+                    if tok_has_control(tok) {
+                        text_control[last] = true
+                    }
+                } else if state == 1u8 {
+                    addresses[last].push(val)
+                    if tok_has_control(tok) {
+                        address_control[last] = true
+                    }
+                } else {
+                    comments[last].push(val)
+                }
+            } else {
+                if state == 0u8 {
+                    texts.push(val)
+                    text_control.push(tok_has_control(tok))
+                    text_was_quoted.push(inside_quotes || opens_after_empty_quote)
+                    quoted_local_at.push(if opens_after_empty_quote && val_first == '@' { 0 } else { -1 })
+                    last_text_pure_quoted = inside_quotes
+                } else if state == 1u8 {
+                    addresses.push(val)
+                    address_control.push(tok_has_control(tok))
+                } else {
+                    comments.push(val)
+                }
+            }
+
+            if state == 0u8 {
+                last_char_text = val_last
+                last_text_has_at = (joins && last_text_has_at) || (!inside_quotes && val_has_at)
+                last_text_open = true
+                gap_from = tok_content_end(s, tok)
+                gaps_folding = true
+            } else if state == 1u8 {
+                last_char_addr = val_last
+            } else {
+                last_char_comm = val_last
+            }
+        }
+    }
+
+    let text_from_comment = false
+    if texts.is_empty() && !comments.is_empty() {
+        let count = comments.len()
+        texts = comments
+        comments = []
+        text_control = []
+        for _ in 0..count {
+            text_control.push(false)
+            text_was_quoted.push(false)
+            quoted_local_at.push(-1)
+        }
+        text_from_comment = true
+    }
+
+    CollectedParts {
+        address: addresses,
+        comment: comments,
+        text: texts,
+        address_control,
+        text_control,
+        text_was_quoted,
+        quoted_local_at,
+        text_from_comment,
+    }
+}
+
+fn handle_address(s: str, tokens: [Token], from: u64, to: u64) -> Mailbox needs { feeds.charset.CharsetDecoder } {
+    let data = collect_address_parts(s, tokens, from, to)
+    let text_from_comment = data.text_from_comment
+
+    let addr_comments: Vec<str> = []
+    let addr_parts: Vec<str> = []
+    let address_controlled = false
+
+    for i in 0..data.address.len() {
+        let (clean_addr, comms) = strip_address_comments(data.address[i])
+        for c in move comms {
+            addr_comments.push(move c)
+        }
+        if !clean_addr.is_empty() {
+            if addr_parts.is_empty() {
+                address_controlled = data.address_control[i]
+            }
+            addr_parts.push(move clean_addr)
+        }
+    }
+    data.address = addr_parts
+
+    // If no angle-addr, detect from regular text
+    if data.address.is_empty() && !data.text.is_empty() && !text_from_comment {
+        let candidates: Vec<str> = []
+        for t in data.text {
+            candidates.push(collapse_at_spacing(t))
+        }
+
+        let found_strict: Option<u64> = .None
+        let strict_addr = ""
+        for i in 0..data.text.len() {
+            let local = data.quoted_local_at[i]
+            let quoted_local = if data.text_was_quoted[i]
+                && local >= 0
+                && is_quoted_local_domain(data.text[i][local.to_u64()..data.text[i].len()].clone())
+            {
+                quote_local_part(data.text[i])
+            } else {
+                ""
+            }
+            if !quoted_local.is_empty() || (!data.text_was_quoted[i] && is_addr_spec(candidates[i])) {
+                strict_addr = if !quoted_local.is_empty() { quoted_local } else { candidates[i].clone() }
+                address_controlled = data.text_control[i]
+                found_strict = .Some(i)
+                break
+            }
+        }
+
+        if found_strict is .Some(rm_idx) {
+            data.address = [strict_addr]
+            let nt: Vec<str> = []
+            let nwq: Vec<bool> = []
+            let nql: Vec<i64> = []
+            let ntc: Vec<bool> = []
+            for i in 0..data.text.len() {
+                if i == rm_idx { continue }
+                nt.push(data.text[i].clone())
+                nwq.push(data.text_was_quoted[i])
+                nql.push(data.quoted_local_at[i])
+                ntc.push(data.text_control[i])
+            }
+            data.text = nt
+            data.text_was_quoted = nwq
+            data.quoted_local_at = nql
+            data.text_control = ntc
+        }
+
+        if data.address.is_empty() {
+            for i in 0..data.text.len() {
+                if !data.text_was_quoted[i] {
+                    let part = candidates[i]
+                    if find_loose_text_addr(part) is .Some((ms, me)) {
+                        data.address = [feeds.text.js_trim(part[ms..me].clone())]
+                        address_controlled = data.text_control[i]
+                        let before = part[0..ms].clone()
+                        let after = part[me..part.len()].clone()
+                        data.text[i] = feeds.text.js_trim("${before} ${after}")
+                        break
+                    }
+                    data.text[i] = feeds.text.js_trim(data.text[i])
+                }
+            }
+        }
+    }
+
+    if data.text.is_empty() && !data.comment.is_empty() {
+        data.text = data.comment
+        data.comment = []
+    }
+
+    // Keep only first address, push extras to text
+    if data.address.len() > 1 {
+        let first_a = data.address[0].clone()
+        for i in 1..data.address.len() {
+            data.text.push(data.address[i].clone())
+        }
+        data.address = [first_a]
+    }
+
+    let any_quoted = for q in data.text_was_quoted {
+        if q { break true }
+    } else {
+        false
+    }
+    let addr_from_quoted = data.address.is_empty() && any_quoted
+
+    let text = std.text.join(data.text, " ")
+    let addr_val = std.text.join(data.address, " ")
+
+    if addr_val.is_empty() && feeds.mime_words.is_encoded_words_only(feeds.text.js_trim(text)) {
+        return Mailbox { address: "", name: feeds.mime_words.decode_words(text) }
+    }
+
+    let any_text_ctrl = for c in data.text_control {
+        if c { break true }
+    } else {
+        false
+    }
+
+    if addr_from_quoted && std.bytes.find_byte(text, 0, text.len(), '@') < text.len() {
+        addr_val = quote_local_part(join_at_spacing(text, domain_at(text)))
+        address_controlled = any_text_ctrl
+        text = ""
+    }
+
+    let (rec_addr, rec_text) = recover_addr_spec(addr_val, text)
+    addr_val = rec_addr
+    text = rec_text
+
+    if text.is_empty() && !addr_comments.is_empty() {
+        text = std.text.join(addr_comments, " ")
+        text_from_comment = true
+    }
+
+    let mailbox = if !addr_val.is_empty() {
+        addr_val.clone()
+    } else if !text_from_comment {
+        text.clone()
+    } else {
+        ""
+    }
+    let raw_name = if !text.is_empty() { text } else { addr_val }
+
+    if !mailbox.is_empty() && (address_controlled || (addr_val.is_empty() && any_text_ctrl)) {
+        if raw_name == mailbox {
+            raw_name = ""
+        }
+        mailbox = ""
+    }
+
+    let name = feeds.mime_words.decode_words(raw_name)
+    if mailbox == raw_name || mailbox == name {
+        if std.bytes.find_byte(mailbox, 0, mailbox.len(), '@') < mailbox.len() {
+            name = ""
+        } else {
+            mailbox = ""
+        }
+    }
+
+    Mailbox { address: mailbox, name }
+}
+
+fn merge_mailbox_fragments(list: Vec<Mailbox>) -> Vec<Mailbox> {
+    let merged: Vec<Mailbox> = []
+    let n = list.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let cur = list[i]
+        if !merged.is_empty() {
+            let last = merged.len() - 1
+            if cur.address.is_empty() && !cur.name.is_empty()
+                && !merged[last].address.is_empty() && !merged[last].name.is_empty()
+            {
+                let old_n = merged[last].name.clone()
+                merged[last].name = "${cur.name}, ${old_n}"
+                continue
+            }
+        }
+        merged.push(Mailbox { name: cur.name.clone(), address: cur.address.clone() })
+    }
+    merged.reverse()
+    merged
+}
+
+fn merge_address_fragments(list: Vec<ParsedAddress>) -> Vec<ParsedAddress> {
+    let merged: Vec<ParsedAddress> = []
+    let n = list.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let cur = list[i]
+        if !merged.is_empty() {
+            let last = merged.len() - 1
+            if cur.address.is_empty() && !cur.name.is_empty() && cur.group.is_none()
+                && !merged[last].address.is_empty() && !merged[last].name.is_empty()
+            {
+                let old_n = merged[last].name.clone()
+                merged[last].name = "${cur.name}, ${old_n}"
+                continue
+            }
+        }
+        let grp: Option<Vec<Mailbox>> = match cur.group {
+            .Some(ms) => .Some(ms.clone()),
+            .None => .None,
+        }
+        merged.push(ParsedAddress { name: cur.name.clone(), address: cur.address.clone(), group: grp })
+    }
+    merged.reverse()
+    merged
+}
+
+/// Parses an RFC 5322 address list header (`From`, `To`, `Cc`, `Bcc`, `Reply-To`, etc.).
+pub fn parse_addresses(raw: str) -> Vec<ParsedAddress> needs { feeds.charset.CharsetDecoder } {
+    if raw.is_empty() {
+        return []
+    }
+    let tokens = tokenize(raw)
+    let tlen = tokens.len()
+    let parsed: Vec<ParsedAddress> = []
+    let in_group = false
+    let group_name_str = ""
+    let members: Vec<Mailbox> = []
+
+    let from: u64 = 0
+    for i in 0..=tlen {
+        let op: u8 = if i < tlen { tok_op_byte(raw, tokens[i]) } else { 0u8 }
+        if i < tlen && op != ',' && op != ';' && op != ':' {
+            continue
+        }
+
+        if op == ':' {
+            if !in_group {
+                let gparts = collect_address_parts(raw, tokens, from, i)
+                group_name_str = feeds.mime_words.decode_words(std.text.join(gparts.text, " "))
+                members = []
+                in_group = true
+            }
+            from = i + 1
+            continue
+        }
+
+        if i > from {
+            let mb = handle_address(raw, tokens, from, i)
+            if in_group {
+                members.push(move mb)
+            } else {
+                parsed.push(ParsedAddress { name: mb.name, address: mb.address, group: .None })
+            }
+        }
+        from = i + 1
+
+        if in_group && (op == ';' || i == tlen) {
+            let merged_m = merge_mailbox_fragments(members)
+            parsed.push(ParsedAddress { name: group_name_str.clone(), address: "", group: .Some(merged_m) })
+            members = []
+            in_group = false
+        }
+    }
+
+    merge_address_fragments(parsed)
+}
+
+test "RFC 5322 address parser" {
+    provide { feeds.charset.NoopCharsetDecoder } {
+        let a1 = parse_addresses("\"Stratechery\" <email@stratechery.example>")
+        assert a1.len() == 1
+        assert a1[0].name == "Stratechery"
+        assert a1[0].address == "email@stratechery.example"
+
+        let a2 = parse_addresses("Joe Foo, PhD <joe@example.com>")
+        assert a2.len() == 1
+        assert a2[0].name == "Joe Foo, PhD"
+        assert a2[0].address == "joe@example.com"
+
+        let a3 = parse_addresses("=?UTF-8?Q?Ren=C3=A9?= <rene@example.com>, plain@example.com (Comment)")
+        assert a3.len() == 2
+        assert a3[0].name == "René"
+        assert a3[0].address == "rene@example.com"
+        assert a3[1].name == "Comment"
+        assert a3[1].address == "plain@example.com"
+
+        let a4 = parse_addresses("Team: a@b.com, B <b@b.com>;")
+        assert a4.len() == 1
+        assert a4[0].name == "Team"
+        assert a4[0].group is .Some(ms) && ms.len() == 2
+    }
+}

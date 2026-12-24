@@ -1,0 +1,218 @@
+namespace travelproof
+
+@export("ink_reader_offset")
+pub fn offset(location:u64,length:u64,fraction:f64) -> u64 { app.reader_offset(location,length,fraction) }
+@export("ink_reader_progress")
+pub fn progress(chapter:u64,count:u64,fraction:f64) -> f64 { app.reader_progress(chapter,count,fraction) }
+@export("ink_reader_landing_offset")
+pub fn landing_offset(y:f64,height:f64,viewport:f64) -> f64 {
+    let (off, _) = app.reader_landing(y,height,viewport)
+    off
+}
+@export("ink_reader_landing_end")
+pub fn landing_end(y:f64,height:f64,viewport:f64) -> u64 {
+    let (_, done) = app.reader_landing(y,height,viewport)
+    if done { 1 } else { 0 }
+}
+@export("ink_reader_duration")
+pub fn duration(seconds:f64) -> u64 {
+    let hash=0u64
+    let text=app.reading_duration(seconds)
+    let s:[u8] = text
+    for i in 0u64..s.len { hash=(hash*257+s[i].to_u64())%4294967291 }
+    hash
+}
+
+priv fn write_out(src: str, mut out: [u8]) -> i64 {
+    let bytes: [u8] = src
+    if bytes.len > out.len { return -1 }
+    for i in 0u64..bytes.len { out[i] = bytes[i] }
+    bytes.len.to_i64()
+}
+
+priv fn parse_chapters(cur_in: std.json.Cursor) -> Vec<markup.ChapterInput> fails { std.json.Bad } {
+    let acur = cur_in
+    if !(acur.kind()? is .Array) { fail books.book.json_bad(acur.offset(), "array") }
+    let chapters: Vec<markup.ChapterInput> = []
+    let i = 0u64
+    while acur.next_elem()? is .Some(elem) {
+        let text = elem.as_str()?
+        i += 1
+        chapters.push(markup.ChapterInput { title: .None, label: "Chapter $i", text })
+    }
+    chapters
+}
+
+priv fn parse_moved(cur_in: std.json.Cursor) -> Vec<books.book.Position> fails { std.json.Bad } {
+    let acur = cur_in
+    if !(acur.kind()? is .Array) { fail books.book.json_bad(acur.offset(), "array") }
+    let moved: Vec<books.book.Position> = []
+    while acur.next_elem()? is .Some(elem) {
+        let pair = elem
+        if !(pair.kind()? is .Array) { fail books.book.json_bad(pair.offset(), "array") }
+        let ch = match pair.next_elem()? {
+            .Some(c) => c.as_u64()?,
+            .None => fail books.book.json_bad(pair.offset(), "chapter"),
+        }
+        let frac = match pair.next_elem()? {
+            .Some(f) => f.as_f64()?.to_f32(),
+            .None => fail books.book.json_bad(pair.offset(), "fraction"),
+        }
+        moved.push(books.book.Position { chapter: ch, fraction: frac })
+    }
+    moved
+}
+
+priv fn parse_highlight(cur_in: std.json.Cursor) -> books.highlights.Highlight fails { std.json.Bad } {
+    let cur = cur_in
+    if !(cur.kind()? is .Object) { fail books.book.json_bad(cur.offset(), "object") }
+    let chapter = 0u64
+    let start = 0u64
+    let end = 0u64
+    let words = ""
+    let made = 0u64
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("chapter") { chapter = f.value.as_u64()? }
+        else if f.key_eq("start") { start = f.value.as_u64()? }
+        else if f.key_eq("end") { end = f.value.as_u64()? }
+        else if f.key_eq("words") { words = f.value.as_str()? }
+        else if f.key_eq("made") { made = f.value.as_u64()? }
+    }
+    books.highlights.Highlight { chapter, start, end, words, made }
+}
+
+priv struct ReplayOp {
+    kind: str
+    loc: u64
+    len: u64
+    made: u64
+    target: Option<books.highlights.Highlight>
+}
+
+priv fn parse_ops(cur_in: std.json.Cursor) -> Vec<ReplayOp> fails { std.json.Bad } {
+    let acur = cur_in
+    if !(acur.kind()? is .Array) { fail books.book.json_bad(acur.offset(), "array") }
+    let ops: Vec<ReplayOp> = []
+    while acur.next_elem()? is .Some(elem) {
+        let cur = elem
+        if !(cur.kind()? is .Object) { fail books.book.json_bad(cur.offset(), "object") }
+        let kind = "toggle"
+        let loc = 0u64
+        let len = 0u64
+        let made = 0u64
+        let target: Option<books.highlights.Highlight> = .None
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("kind") { kind = f.value.as_str()? }
+            else if f.key_eq("loc") { loc = f.value.as_u64()? }
+            else if f.key_eq("len") { len = f.value.as_u64()? }
+            else if f.key_eq("made") { made = f.value.as_u64()? }
+            else if f.key_eq("target") { target = .Some(parse_highlight(f.value)?) }
+        }
+        ops.push(ReplayOp { kind, loc, len, made, target })
+    }
+    ops
+}
+
+@export("ink_marks_render")
+pub fn marks_render(req: [u8], mut out: [u8]) -> i64 {
+    let chapters = try {
+        let cur = std.json.Cursor.new(req)
+        if !(cur.kind()? is .Object) { return -2 }
+        let chs: Vec<markup.ChapterInput> = []
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("chapters") { chs = parse_chapters(f.value)? }
+        }
+        chs
+    } catch { std.json.Bad { .. } => return -2 }
+    let book = markup.BookInput { id: "", title: "", author: .None, excerpt: .None, kind: .Book, chapters }
+    let doc = markup.render_book(book, .None, .IOS, { _ => false })
+    let idx = markup.Utf16Index.build(doc.text)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("text", doc.text)
+    w.key("chapters")
+    w.begin_array()
+    for c in doc.chapters.view_of() {
+        let r = idx.range_to_utf16(doc.text, c)
+        w.begin_object()
+        w.field_u64("loc", r.location)
+        w.field_u64("len", r.length)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("runs")
+    w.begin_array()
+    for run in doc.runs.view_of() {
+        let r = idx.range_to_utf16(doc.text, run.rendered)
+        w.begin_object()
+        w.field_u64("chapter", run.chapter.to_u64())
+        w.field_u64("rLoc", r.location)
+        w.field_u64("rLen", r.length)
+        w.field_u64("sStart", run.source.start)
+        w.field_u64("sEnd", run.source.end)
+        w.field_str("text", run.text)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    write_out(w.finish(), mut out)
+}
+
+@export("ink_marks_replay")
+pub fn marks_replay(req: [u8], mut out: [u8]) -> i64 {
+    let (chapters, moved, highlights, ops) = try {
+        let cur = std.json.Cursor.new(req)
+        if !(cur.kind()? is .Object) { return -2 }
+        let chs: Vec<markup.ChapterInput> = []
+        let mv: Vec<books.book.Position> = []
+        let hls: Vec<books.highlights.Highlight> = []
+        let ops_list: Vec<ReplayOp> = []
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("chapters") { chs = parse_chapters(f.value)? }
+            else if f.key_eq("moved") { mv = parse_moved(f.value)? }
+            else if f.key_eq("highlights") {
+                let acur = f.value
+                if !(acur.kind()? is .Array) { return -2 }
+                while acur.next_elem()? is .Some(elem) { hls.push(parse_highlight(elem)?) }
+            }
+            else if f.key_eq("ops") { ops_list = parse_ops(f.value)? }
+        }
+        (chs, mv, hls, ops_list)
+    } catch { std.json.Bad { .. } => return -2 }
+    let book = markup.BookInput { id: "", title: "", author: .None, excerpt: .None, kind: .Book, chapters }
+    let doc = markup.render_book(book, .None, .IOS, { _ => false })
+    let idx = markup.Utf16Index.build(doc.text)
+    let state = highlights
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("steps")
+    w.begin_array()
+    for op in ops.view_of() {
+        let range = markup.Utf16Range { location: op.loc, length: op.len }
+        let res = if op.kind == "remove" {
+            app.reader_decide_mark(state.view_of(), doc, idx, range, op.target.clone(), op.made, moved.view_of())
+        } else {
+            app.reader_toggle_mark(state.view_of(), doc, idx, range, op.made, moved.view_of())
+        }
+        let changed = res is .Some(_)
+        if res is .Some(next) { state = next }
+        w.begin_object()
+        w.field_bool("changed", changed)
+        w.key("highlights")
+        w.begin_array()
+        for h in state.view_of() {
+            w.begin_object()
+            w.field_u64("chapter", h.chapter)
+            w.field_u64("start", h.start)
+            w.field_u64("end", h.end)
+            w.field_str("words", h.words)
+            w.field_u64("made", h.made)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    write_out(w.finish(), mut out)
+}

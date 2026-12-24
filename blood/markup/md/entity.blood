@@ -1,0 +1,117 @@
+namespace markup.md
+
+/// The longest CommonMark §2.5 named entity (`CounterClockwiseContourIntegral`, 31 ASCII bytes).
+priv const ENTITY_NAME_MAX: u64 = 31
+
+/// Decoded UTF-8 bytes of a CommonMark §2.5 character reference (at most 6 bytes for two-scalar
+/// HTML5 entities such as `&NotSubset;`, stored inline with no heap traffic on fast paths).
+@derive(Copy)
+priv struct EntityBytes {
+    len: u8
+    bytes: [u8; 8]
+}
+
+priv fn entity_empty() -> EntityBytes {
+    EntityBytes { len: 0u8, bytes: [0u8; 8] }
+}
+
+@overflow(wrap)
+priv fn entity_of_scalar(cp: u32) -> EntityBytes {
+    let b: [u8; 8] = [0u8; 8]
+    if cp < 0x80u32 {
+        b[0] = cp.to_u8()
+        EntityBytes { len: 1u8, bytes: b }
+    } else if cp < 0x800u32 {
+        b[0] = (0xc0u32 | (cp >> 6u32)).to_u8()
+        b[1] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+        EntityBytes { len: 2u8, bytes: b }
+    } else if cp < 0x10000u32 {
+        b[0] = (0xe0u32 | (cp >> 12u32)).to_u8()
+        b[1] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8()
+        b[2] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+        EntityBytes { len: 3u8, bytes: b }
+    } else {
+        b[0] = (0xf0u32 | (cp >> 18u32)).to_u8()
+        b[1] = (0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8()
+        b[2] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8()
+        b[3] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+        EntityBytes { len: 4u8, bytes: b }
+    }
+}
+
+/// Whether `b` may appear in a named reference's name.
+@inline(always) @overflow(wrap)
+priv fn ent_name_byte(b: u8) -> bool {
+    (b - 48u8) <= 9u8 || ((b | 32u8) - 97u8) <= 25u8
+}
+
+@overflow(wrap)
+priv fn entity_lookup_num(bs: [u8], amp: u64) -> (u64, EntityBytes) {
+    let n: u64 = bs.len
+    let k: u64 = amp + 2u64
+    let hex: bool = k < n && (bs[k] == 120u8 || bs[k] == 88u8)
+    if hex { k = k + 1u64 }
+    let digits_at: u64 = k
+    let max_digits: u64 = if hex { 6u64 } else { 7u64 }
+    let base: u8 = if hex { 16u8 } else { 10u8 }
+    let v: u64 = 0u64
+    while k < n && k - digits_at < max_digits {
+        let d: u8 = std.enc.HEX_VALUES[bs[k].to_u64()]
+        if d >= base { break }
+        v = v * base.to_u64() + d.to_u64()
+        k = k + 1u64
+    }
+    if k == digits_at || k >= n || bs[k] != ';' { return (0u64, entity_empty()) }
+    let cp: u32 = if v == 0u64 || v > 0x10_ffffu64 || (v >= 0xd800u64 && v <= 0xdfffu64) { 0xfffdu32 } else { v.to_u32() }
+    (k + 1u64, entity_of_scalar(cp))
+}
+
+/// Reads the CommonMark §2.5 character reference whose `&` is `bs[amp]`: returns `(next, bytes)`
+/// where `next` is the offset just past `;` (always `>= 3`), or `(0, empty)` when the bytes there
+/// are not a reference. Only named references carrying a trailing `;` count (CommonMark §2.5),
+/// looked up in the single shared WHATWG table in `html.named`.
+@overflow(wrap)
+priv fn entity_lookup(bs: [u8], amp: u64) -> (u64, EntityBytes) {
+    let n: u64 = bs.len
+    if amp + 2u64 >= n || bs[amp] != 38u8 { return (0u64, entity_empty()) }
+    if bs[amp + 1u64] == 35u8 { return entity_lookup_num(bs, amp) }
+    let st: u64 = amp + 1u64
+    let lim: u64 = if st + ENTITY_NAME_MAX + 1u64 < n { st + ENTITY_NAME_MAX + 1u64 } else { n }
+    let k: u64 = st
+    while k < lim {
+        if !ent_name_byte(bs[k]) { break }
+        k = k + 1u64
+    }
+    if k == st || k - st > ENTITY_NAME_MAX || k >= n || bs[k] != ';' { return (0u64, entity_empty()) }
+    let nlen: u64 = k - st
+    let next: u64 = k + 1u64
+    if nlen == 3u64 && bs[st] == 'a' && bs[st + 1u64] == 'm' && bs[st + 2u64] == 'p' {
+        return (next, entity_of_scalar(38u32))
+    }
+    if nlen == 2u64 && bs[st + 1u64] == 't' {
+        if bs[st] == 'l' { return (next, entity_of_scalar(60u32)) }
+        if bs[st] == 'g' { return (next, entity_of_scalar(62u32)) }
+    }
+    if nlen == 4u64 {
+        let w: u32 = std.bytes.load_u32_le(bs, st)
+        if w == 0x746f_7571u32 { return (next, entity_of_scalar(34u32)) }
+        if w == 0x736f_7061u32 { return (next, entity_of_scalar(39u32)) }
+        if w == 0x7073_626eu32 { return (next, entity_of_scalar(160u32)) }
+    }
+    let key = std.text.from_utf8_slice(bs[st..next]) ?? return (0u64, entity_empty())
+    let val = html.named(key)
+    let vlen = val.len()
+    if vlen == 0u64 || vlen > 8u64 { return (0u64, entity_empty()) }
+    let out: [u8; 8] = [0u8; 8]
+    for i in 0..vlen { out[i] = val.byte(i) }
+    (next, EntityBytes { len: vlen.to_u8(), bytes: out })
+}
+
+@inline(always)
+priv fn entity_push(mut dst: Out, val: EntityBytes) {
+    if val.len == 1u8 {
+        out_byte(mut dst, val.bytes[0])
+        return
+    }
+    out_bytes(mut dst, val.bytes[0..val.len.to_u64()])
+}

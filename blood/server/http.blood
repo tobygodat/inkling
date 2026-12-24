@@ -1,0 +1,76 @@
+namespace server
+
+fn at(v: std.json.Value, i: u64) -> std.json.Value { v.at(i) ?? .Null }
+fn present(v: std.json.Value, k: str) -> bool {
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() { if keys.get(i) == k { return true } }
+    }
+    false
+}
+fn count(v: std.json.Value) -> u64 { if v is .List(items) { items.len() } else { 0 } }
+fn includes(v: std.json.Value, x: str) -> bool {
+    for i in 0..count(v) { if string(at(v,i)) == x { return true } }
+    false
+}
+fn n(v: std.json.Value,k: str) -> u64 { std.num.parse_u64(enc(g(v,k))) ?? 0 }
+fn whole(v: std.json.Value,k: str) -> bool { (std.num.parse_u64(enc(g(v,k))) ?? 9007199254740992) <= 9007199254740991 }
+fn f(v: std.json.Value,k: str, fallback: f64) -> f64 { std.num.parse_f64(enc(g(v,k))) ?? fallback }
+fn over(v: std.json.Value,k: str, limit: f64) -> bool { f(v,k,0.0) > limit }
+fn flag(v: std.json.Value,k: str) -> bool { g(v,k) == .Bool(true) }
+fn bit(v: std.json.Value,k: str) -> str { if flag(v,k) { "1" } else { "0" } }
+fn field(v: std.json.Value,k: str) -> str { enc(g(v,k)) }
+fn cmd(op: str, next: str, data: str) -> str { "[${q(op)},${q(next)},$data]" }
+fn end(op: str, data: str) -> str { cmd(op,"",data) }
+fn sql(next: str, query: str, params: str) -> str { cmd("sql",next,"[${q(query)},[$params]]") }
+fn answer(status: u64, body: str, headers: str) -> str { end("response","[$status,$body,{$headers}]") }
+fn json(status: u64, body: str) -> str { answer(status,q(body),"\"content-type\":\"application/json\"") }
+fn refuse(status: u64, message: str) -> str { json(status,"{\"error\":${q(message)}}") }
+fn missing() -> str { refuse(404,"Not found.") }
+fn escape(x: str) -> str { x.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;").replace("'","&#39;") }
+fn page(status: u64, title: str, body: str) -> str {
+    let html = "<!doctype html>\n<html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>${escape(title)}</title>\n<style>\n  :root { color-scheme: light dark; font: 17px/1.5 -apple-system, system-ui, sans-serif; }\n  body { max-width: 34rem; margin: 3rem auto; padding: 0 1rem; }\n  h1 { font-size: 1.5rem; font-weight: 600; }\n  label { display: block; margin: .5rem 0; }\n  button { font: inherit; padding: .5rem 1.25rem; margin-right: .5rem; border-radius: .5rem; }\n  .note { opacity: .75; font-size: .9rem; }\n</style>\n<h1>${escape(title)}</h1>\n${body}\n</html>"
+    answer(status,q(html),r#""content-type":"text/html; charset=utf-8","x-frame-options":"DENY","content-security-policy":"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'""#)
+}
+fn under(path: str, base: str) -> bool { path == base || path.starts_with("$base/") }
+fn step(r: std.json.Value) -> str {
+    let p = s(r,"path")
+    let phase = s(r,"phase")
+    let kind = s(r,"kind")
+    let method = s(r,"method")
+    if kind=="config" { return oauth_config(s(r,"origin")) }
+    if kind=="matches" { return result(std.json.encode(matches(s(r,"to"),s(r,"configured")))) }
+    if kind=="mail" { return mail(r,phase) }
+    if kind=="feeds" { return poll_feeds(r,phase) }
+    if kind=="feed" { return poll_feed(r,phase) }
+    if kind=="entry" { return entry(r,phase) }
+    if kind=="cron" {
+        if s(r,"cron")=="17 9 * * *" { return end("purge","null") }
+        return end("schedule","[\"poll\",\"feeds\"]")
+    }
+    if kind=="public" { return public_text(r,phase) }
+    if p=="/save" { return save(r,phase,true) }
+    if kind=="push" { return push_marks(r,phase) }
+    if kind=="poll" { return poll(r,phase) }
+    if kind=="receive" { return receive(r,phase) }
+    if kind == "error" {
+        if phase=="" && under(s(r,"failedPath"),"/builds") { return no_store() }
+        return refuse(500,"Something went wrong on the server.")
+    }
+    if kind == "sync" || kind == "mcp" {
+        let need = if kind == "sync" { "sync" } else { "library:read" }
+        if kind == "mcp" && method != "POST" { return answer(405,"null","\"allow\":\"POST\"") }
+        if !includes(g(r,"scope"),need) { return end("insufficient","[${q(need)}]") }
+        if kind == "mcp" {
+            if phase == "" { return cmd("json","body","null") }
+            return mcp(r,phase,g(r,"body"))
+        }
+        return sync(r,p,method,phase,g(r,"body"))
+    }
+    if under(p,"/mcp") || p.starts_with("/.well-known/oauth-protected-resource/mcp") { return end("oauth","\"mcp\"") }
+    if under(p,"/v1") || p.starts_with("/.well-known/oauth-protected-resource/v1") { return end("oauth","\"sync\"") }
+    if under(p,"/builds") { return builds(r,p,method,phase) }
+    if p == "/" { return answer(200,q("Inkling's server. Connect to it from the app or an agent at /mcp.\n"),"") }
+    if p == "/authorize" || p == "/google/callback" || kind == "claims" || kind == "google" { return authorize(r,p,method,phase) }
+    end("oauth","\"auth\"")
+}
+

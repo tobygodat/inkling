@@ -1,0 +1,105 @@
+namespace app
+
+pub fn is_pin(db: native.Obj,key: str) -> bool needs { native.Apple } {
+    for i in 4u64..value(db,"slotCount").to_u64() { if native.text(node(db,"pin$i")) == key { return true } }
+    false
+}
+pub fn swap_choices(root: native.Obj,key: str) needs { native.Apple } {
+    let db = store(root)
+    native.put(db,"profile.pin",native.string(key))
+    let titles: Vec<str> = []
+    for i in 4u64..7 {
+        let (name,_,_) = shortcut(native.text(node(db,"pin$i")))
+        titles.push("Replace $name")
+    }
+    choices(root,"Pin to Tab Bar","",titles,660)
+}
+pub fn Form.toggle(f: Form,title: str,id: str,tag: u64,on: bool,y: f64) needs { native.Apple } {
+    let label = f.words(title,y,48.0,false)
+    let v = native.make(c"UISwitch")
+    native.set(v,c"setOn:",native.num(if on { 1 } else { 0 }))
+    native.set(v,c"setOnTintColor:",native.switch_tint(f.p))
+    native.set(v,c"setTag:",native.num(tag))
+    let _ = native.msg_three(v,native.Apple.sel(c"addTarget:action:forControlEvents:"),f.root,native.Apple.sel(c"act:"),native.num(4096))
+    native.identify(v,id,title)
+    // Keep UIKit’s intrinsic switch footprint. A transparent row underneath
+    // extends the hit area without making a second VoiceOver element.
+    let area = f.action("","",898,y)
+    native.set(area,c"setIsAccessibilityElement:",native.nil())
+    native.set(area,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+    native.Apple.associate(area,native.Apple.sel(c"inkValue"),v,1)
+    place(area,20.0,y,f.w-40.0,48.0)
+    native.add(f.doc,v)
+    let size = native.Apple.dimensions(v,native.Apple.sel(c"intrinsicContentSize"))
+    place(v,f.w-20.0-size.w,y+(48.0-size.h)/2.0,size.w,size.h)
+    place(label,20.0,y,f.w-48.0-size.w,48.0)
+}
+pub fn tabs_form(f: Form) -> f64 needs { native.Apple } {
+    f.done()
+    native.set(native.get(top(f.root),c"navigationItem"),c"setHidesBackButton:",native.num(1))
+    let preview = box(f.db,f.doc,"profile.preview")
+    native.identify(preview,"tab-bar-preview","Tab preview")
+    place(preview,8.0,16.0,f.w-16.0,60.0)
+    phone_slots(f.root,preview,f.w-16.0,f.p,.Preview)
+    let pan = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIPanGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),f.root,native.Apple.sel(c"samplePan:")))
+    native.set(preview,c"addGestureRecognizer:",pan)
+    f.toggle("Show tab names","tab-labels",657,enabled("inkling.tabLabels"),84.0)
+    f.toggle("Haptic feedback","tab-haptics",658,enabled("inkling.tabHaptics"),132.0)
+    let heading = std.f64.ceil(native.scaled_size(12.5)*1.2)
+    f.heading("Shortcuts",204.0,heading)
+    let start = 204.0+heading+4.0
+    let order = [1u64,2,0,4,5,6,3]
+    for i in 0u64..order.len() {
+        let key = destination(order[i])
+        let (title,_,icon) = shortcut(key)
+        let pinned = is_pin(f.db,key)
+        let swap = !pinned && value(f.db,"slotCount") == 7.0
+        let y = start+i.to_f64()*48.0
+        let glyph = image(f.db,f.doc,"profile.sampleGlyph",active_symbol(key,icon,pinned),true)
+        let mark = image(f.db,f.doc,"profile.samplePin",if pinned { "checkmark.circle.fill" } else if swap { "arrow.triangle.2.circlepath" } else { "circle" },true)
+        for v in [glyph,mark] { native.set(v,c"setTintColor:",native.color(if pinned { native.navigation(f.p) } else { f.p.muted })) }
+        place(glyph,22.0,y+14.0,20.0,20.0)
+        place(mark,f.w-40.0,y+14.0,20.0,20.0)
+        let name = f.words(title,y,48.0,false)
+        style(name,if pinned { "Inter-Medium" } else { "Inter-Regular" },native.scaled_size(15.0),f.p.ink)
+        place(name,56.0,y,f.w-(if swap { 148.0 } else { 104.0 }),48.0)
+        if swap { place(f.words("Swap",y,48.0,true),f.w-85.0,y,42.0,48.0) }
+        let row = f.action("","edit-$key",650+order[i],y)
+        native.set(row,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+        place(row,8.0,y,f.w-16.0,48.0)
+        native.set(row,c"setAccessibilityLabel:",native.string(if pinned { "$title, pinned" } else if swap { "$title, replace a pinned tab" } else { "$title, not pinned" }))
+    }
+    start+336.0+16.0
+}
+pub fn customize(root: native.Obj,tag: u64) needs { native.Apple } {
+    let db = store(root)
+    if tag == 657 || tag == 658 {
+        let key = if tag == 657 { "inkling.tabLabels" } else { "inkling.tabHaptics" }
+        native.put(native.preferences(),key,native.number(if enabled(key) { 0.0 } else { 1.0 }))
+        if tag == 657 { redraw(root) }
+        return
+    }
+    if tag >= 670 { save(db,"profile.sample",(tag-670).to_f64()); redraw(root); return }
+    let key = if tag >= 650 && tag <= 656 { destination(tag-650) } else { native.text(node(db,"profile.pin")) }
+    let remove = is_pin(db,key)
+    let from_profile = value(db,"pin") > 0.0 && value(db,"profile.fromHub") > 0.0
+    if !remove && value(db,"slotCount") == 7.0 && tag < 660 { swap_choices(root,key); return }
+    let items = native.make(c"NSMutableArray")
+    for i in 4u64..value(db,"slotCount").to_u64() {
+        let old = native.text(node(db,"pin$i"))
+        for name in ["tab-pin-$old","icon$i","caption$i"] { let _ = native.get(node(db,name),c"removeFromSuperview") }
+        if old != key { native.set(items,c"addObject:",if tag == 656+i { native.string(key) } else { native.string(old) }) }
+    }
+    if !remove && tag < 660 { native.set(items,c"addObject:",native.string(key)) }
+    native.put(native.preferences(),"inkling.tabShortcuts",items)
+    save(db,"pin",0.0)
+    load_pins(db)
+    save(db,"profile.repin",1.0)
+    if value(db,"profile.sample") >= value(db,"slotCount") { save(db,"profile.sample",value(db,"tab")) }
+    if route(root) == "tabs" {
+        let profile = native.get(navigator(root),c"topViewController")
+        render_form(root,native.get(profile,c"view"),"profile")
+    }
+    if from_profile { push_form(root,"profile","Profile"); return }
+    redraw(root)
+}

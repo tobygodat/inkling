@@ -1,0 +1,325 @@
+/// Fast UTF-8 byte offset <-> UTF-16 code unit offset conversions for Apple text views.
+///
+/// All public `markup` APIs use UTF-8 byte offsets. Apple's `NSString` / `NSRange` / TextKit 2
+/// APIs address characters in UTF-16 code units, where BMP scalars (1..3 UTF-8 bytes) occupy
+/// 1 UTF-16 unit and non-BMP scalars (4 UTF-8 bytes, e.g. emoji) occupy a surrogate pair
+/// (2 UTF-16 units). Combining marks and CRLF (`\r\n`) each convert exact code-unit for scalar.
+namespace markup
+
+/// Half-open UTF-8 byte range `[start, end)`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ByteRange {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn ByteRange.new(start: u64, end: u64) -> ByteRange {
+    ByteRange { start, end }
+}
+
+@inline(always)
+pub fn ByteRange.len(r: ByteRange) -> u64 {
+    if r.end >= r.start { r.end - r.start } else { 0u64 }
+}
+
+@inline(always)
+pub fn ByteRange.is_empty(r: ByteRange) -> bool {
+    r.start >= r.end
+}
+
+/// Half-open UTF-16 code unit range `[location, location + length)` matching `NSRange`.
+@derive(Copy, Eq, Show)
+pub struct Utf16Range {
+    pub location: u64
+    pub length: u64
+}
+
+pub fn Utf16Range.new(location: u64, length: u64) -> Utf16Range {
+    Utf16Range { location, length }
+}
+
+@inline(always)
+pub fn Utf16Range.end(r: Utf16Range) -> u64 {
+    r.location + r.length
+}
+
+/// Count UTF-16 code units in `bytes[from..to]` (clamped to `bytes.len`).
+/// Uses 32-byte SIMD ASCII fast path; handles 1-, 2-, 3-, and 4-byte UTF-8 sequences and
+/// clamps safely without trapping on malformed bytes.
+@overflow(wrap)
+pub fn utf16_len_range(bytes: [u8], from: u64, to: u64) -> u64 {
+    let lim: u64 = if to <= bytes.len { to } else { bytes.len }
+    if from >= lim { return 0u64 }
+    let i: u64 = from
+    let units: u64 = 0u64
+    let hi_bit = std.simd.u8x32.splat(0x80u8)
+    let zero = std.simd.u8x32.splat(0u8)
+    if lim >= 32u64 {
+        let lim32: u64 = lim - 32u64
+        while i <= lim32 {
+            let v = std.simd.u8x32.load(bytes, i)
+            if ((v & hi_bit) == zero).all() {
+                units += 32u64
+                i += 32u64
+            } else {
+                // Process this 32-byte window scalarly
+                let stop: u64 = i + 32u64
+                while i < stop {
+                    let b: u8 = bytes[i]
+                    if b < 0x80u8 {
+                        units += 1u64
+                        i += 1u64
+                    } else if (b & 0xc0u8) == 0x80u8 {
+                        // Continuation byte (only hit if starting mid-scalar or invalid UTF-8)
+                        i += 1u64
+                    } else if b >= 0xf0u8 {
+                        units += 2u64
+                        i += 1u64
+                    } else {
+                        units += 1u64
+                        i += 1u64
+                    }
+                }
+            }
+        }
+    }
+    while i < lim {
+        let b: u8 = bytes[i]
+        if b < 0x80u8 {
+            units += 1u64
+        } else if (b & 0xc0u8) != 0x80u8 {
+            if b >= 0xf0u8 { units += 2u64 } else { units += 1u64 }
+        }
+        i += 1u64
+    }
+    units
+}
+
+/// Total UTF-16 code unit length of `bytes`.
+@inline(always)
+pub fn utf16_len(bytes: [u8]) -> u64 {
+    utf16_len_range(bytes, 0u64, bytes.len)
+}
+
+/// Convert UTF-8 byte offset `byte_offset` in `bytes` to a UTF-16 code unit offset.
+/// Out-of-bounds offsets clamp to `utf16_len(bytes)`. An offset inside a multi-byte scalar
+/// snaps to the start of that scalar (matches `floor_char_boundary`).
+@overflow(wrap)
+pub fn utf8_to_utf16(bytes: [u8], byte_offset: u64) -> u64 {
+    let lim: u64 = if byte_offset <= bytes.len { byte_offset } else { bytes.len }
+    // Snap back if landing on a UTF-8 continuation byte so we don't count a partial scalar as complete.
+    let snapped: u64 = lim
+    while snapped > 0u64 && snapped < bytes.len && (bytes[snapped] & 0xc0u8) == 0x80u8 {
+        snapped -= 1u64
+    }
+    utf16_len_range(bytes, 0u64, snapped)
+}
+
+/// Convert UTF-16 code unit offset `utf16_offset` in `bytes` to a UTF-8 byte offset.
+/// Out-of-bounds offsets clamp to `bytes.len`. An offset pointing at the trailing surrogate of
+/// a non-BMP scalar returns the byte offset of the start of that scalar (consistent floor).
+@overflow(wrap)
+pub fn utf16_to_utf8(bytes: [u8], utf16_offset: u64) -> u64 {
+    let n: u64 = bytes.len
+    if utf16_offset == 0u64 || n == 0u64 { return 0u64 }
+    let i: u64 = 0u64
+    let units: u64 = 0u64
+    let hi_bit = std.simd.u8x32.splat(0x80u8)
+    let zero = std.simd.u8x32.splat(0u8)
+    while i + 32u64 <= n && utf16_offset - units >= 32u64 {
+        let v = std.simd.u8x32.load(bytes, i)
+        if ((v & hi_bit) == zero).all() {
+            units += 32u64
+            i += 32u64
+        } else {
+            break
+        }
+    }
+    while i < n && units < utf16_offset {
+        let b: u8 = bytes[i]
+        if b < 0x80u8 {
+            units += 1u64
+            i += 1u64
+        } else if b < 0xe0u8 {
+            let step: u64 = if i + 2u64 <= n { 2u64 } else { n - i }
+            units += 1u64
+            i += step
+        } else if b < 0xf0u8 {
+            let step: u64 = if i + 3u64 <= n { 3u64 } else { n - i }
+            units += 1u64
+            i += step
+        } else {
+            // 4-byte UTF-8 -> 2 UTF-16 code units. If utf16_offset splits the surrogate pair,
+            // stop at the scalar start (matching Swift's `String.Index` rounding down).
+            if units + 2u64 > utf16_offset {
+                return i
+            }
+            let step: u64 = if i + 4u64 <= n { 4u64 } else { n - i }
+            units += 2u64
+            i += step
+        }
+    }
+    i
+}
+
+/// Convert a UTF-8 `ByteRange` into a UTF-16 `Utf16Range`.
+pub fn utf8_range_to_utf16(bytes: [u8], range: ByteRange) -> Utf16Range {
+    let start_b: u64 = if range.start <= bytes.len { range.start } else { bytes.len }
+    let end_b: u64 = if range.end < start_b { start_b } else if range.end <= bytes.len { range.end } else { bytes.len }
+    let loc: u64 = utf8_to_utf16(bytes, start_b)
+    // Snap both ends cleanly
+    let s0: u64 = start_b
+    while s0 > 0u64 && s0 < bytes.len && (bytes[s0] & 0xc0u8) == 0x80u8 { s0 -= 1u64 }
+    let e0: u64 = end_b
+    while e0 > 0u64 && e0 < bytes.len && (bytes[e0] & 0xc0u8) == 0x80u8 { e0 -= 1u64 }
+    let len: u64 = if e0 > s0 { utf16_len_range(bytes, s0, e0) } else { 0u64 }
+    Utf16Range { location: loc, length: len }
+}
+
+/// Convert a UTF-16 `Utf16Range` into a UTF-8 `ByteRange`.
+pub fn utf16_range_to_utf8(bytes: [u8], range: Utf16Range) -> ByteRange {
+    let start: u64 = utf16_to_utf8(bytes, range.location)
+    let end: u64 = utf16_to_utf8(bytes, range.location + range.length)
+    ByteRange { start, end: if end >= start { end } else { start } }
+}
+
+/// Stride in bytes between checkpoints in `Utf16Index`.
+priv const UTF16_CHECKPOINT_STRIDE: u64 = 128u64
+
+/// Precomputed checkpoint index for O(log N) UTF-8 <-> UTF-16 offset conversion on large documents.
+/// Built in one linear SIMD-accelerated pass; pure ASCII documents take O(1) per lookup with
+/// zero checkpoint memory.
+pub struct Utf16Index {
+    priv byte_len: u64
+    priv u16_len: u64
+    priv is_ascii: bool
+    /// `checkpoints[k]` stores the UTF-16 offset at UTF-8 byte `checkpoint_bytes[k]`.
+    priv checkpoint_bytes: Vec<u64>
+    priv checkpoint_u16: Vec<u64>
+}
+
+@overflow(wrap)
+pub fn Utf16Index.build(bytes: [u8]) -> Utf16Index {
+    let n: u64 = bytes.len
+    if n == 0u64 {
+        return Utf16Index {
+            byte_len: 0u64, u16_len: 0u64, is_ascii: true,
+            checkpoint_bytes: [], checkpoint_u16: [],
+        }
+    }
+    // Fast ASCII check in 32-byte SIMD chunks
+    let hi_bit = std.simd.u8x32.splat(0x80u8)
+    let zero = std.simd.u8x32.splat(0u8)
+    let i: u64 = 0u64
+    let ascii: bool = true
+    if n >= 32u64 {
+        let lim32: u64 = n - 32u64
+        while i <= lim32 {
+            let v = std.simd.u8x32.load(bytes, i)
+            if !((v & hi_bit) == zero).all() { ascii = false; break }
+            i += 32u64
+        }
+    }
+    if ascii {
+        while i < n {
+            if bytes[i] >= 0x80u8 { ascii = false; break }
+            i += 1u64
+        }
+    }
+    if ascii {
+        return Utf16Index {
+            byte_len: n, u16_len: n, is_ascii: true,
+            checkpoint_bytes: [], checkpoint_u16: [],
+        }
+    }
+    // Non-ASCII: build checkpoints aligned to scalar boundaries every ~UTF16_CHECKPOINT_STRIDE bytes.
+    let cap: u64 = (n / UTF16_CHECKPOINT_STRIDE) + 2u64
+    let cb: Vec<u64> = Vec.with_capacity(cap)
+    let cu: Vec<u64> = Vec.with_capacity(cap)
+    cb.push(0u64)
+    cu.push(0u64)
+    let pos: u64 = 0u64
+    let units: u64 = 0u64
+    let next_cp: u64 = UTF16_CHECKPOINT_STRIDE
+    while pos < n {
+        if pos >= next_cp {
+            cb.push(pos)
+            cu.push(units)
+            next_cp = pos + UTF16_CHECKPOINT_STRIDE
+        }
+        let b: u8 = bytes[pos]
+        if b < 0x80u8 {
+            units += 1u64
+            pos += 1u64
+        } else if b < 0xe0u8 {
+            units += 1u64
+            pos += if pos + 2u64 <= n { 2u64 } else { n - pos }
+        } else if b < 0xf0u8 {
+            units += 1u64
+            pos += if pos + 3u64 <= n { 3u64 } else { n - pos }
+        } else {
+            units += 2u64
+            pos += if pos + 4u64 <= n { 4u64 } else { n - pos }
+        }
+    }
+    Utf16Index {
+        byte_len: n, u16_len: units, is_ascii: false,
+        checkpoint_bytes: cb, checkpoint_u16: cu,
+    }
+}
+
+@inline(always)
+pub fn Utf16Index.utf16_length(idx: Utf16Index) -> u64 {
+    idx.u16_len
+}
+
+@inline(always)
+pub fn Utf16Index.byte_length(idx: Utf16Index) -> u64 {
+    idx.byte_len
+}
+
+@overflow(wrap)
+pub fn Utf16Index.to_utf16(idx: Utf16Index, bytes: [u8], byte_offset: u64) -> u64 {
+    let lim: u64 = if byte_offset <= idx.byte_len { byte_offset } else { idx.byte_len }
+    if idx.is_ascii { return lim }
+    let snapped: u64 = lim
+    while snapped > 0u64 && snapped < bytes.len && (bytes[snapped] & 0xc0u8) == 0x80u8 {
+        snapped -= 1u64
+    }
+    let count: u64 = idx.checkpoint_bytes.len()
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    while lo + 1u64 < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if idx.checkpoint_bytes[mid] <= snapped { lo = mid } else { hi = mid }
+    }
+    idx.checkpoint_u16[lo] + utf16_len_range(bytes, idx.checkpoint_bytes[lo], snapped)
+}
+
+@overflow(wrap)
+pub fn Utf16Index.to_utf8(idx: Utf16Index, bytes: [u8], utf16_offset: u64) -> u64 {
+    let lim: u64 = if utf16_offset <= idx.u16_len { utf16_offset } else { idx.u16_len }
+    if idx.is_ascii { return lim }
+    let count: u64 = idx.checkpoint_u16.len()
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    while lo + 1u64 < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if idx.checkpoint_u16[mid] <= lim { lo = mid } else { hi = mid }
+    }
+    let start_b: u64 = idx.checkpoint_bytes[lo]
+    let rem_u16: u64 = lim - idx.checkpoint_u16[lo]
+    start_b + utf16_to_utf8(bytes[start_b..bytes.len], rem_u16)
+}
+
+pub fn Utf16Index.range_to_utf16(idx: Utf16Index, bytes: [u8], range: ByteRange) -> Utf16Range {
+    let s: u64 = idx.to_utf16(bytes, range.start)
+    let e: u64 = idx.to_utf16(bytes, if range.end >= range.start { range.end } else { range.start })
+    Utf16Range { location: s, length: if e >= s { e - s } else { 0u64 } }
+}
+
+pub fn Utf16Index.range_to_utf8(idx: Utf16Index, bytes: [u8], range: Utf16Range) -> ByteRange {
+    let s: u64 = idx.to_utf8(bytes, range.location)
+    let e: u64 = idx.to_utf8(bytes, range.location + range.length)
+    ByteRange { start: s, end: if e >= s { e } else { s } }
+}

@@ -1,0 +1,258 @@
+namespace core.providers
+
+@derive(Eq, Show)
+pub enum Failure { BadKey, RateLimited, Busy, Offline, UnknownModel(str), Declined, Cut, Provider(str) }
+
+pub fn Failure.message(f: Failure, provider: core.ai.Provider) -> str {
+    let p = provider.label()
+    match f {
+        .BadKey => "$p didn't accept your API key. Check it in Settings.",
+        .RateLimited => "$p is rate-limiting your key. Wait a moment, then try again.",
+        .Busy => "$p is busy right now. Try again in a moment.",
+        .Offline => "Can't reach $p. Check your internet connection.",
+        .UnknownModel(model) => "$p has no model called \"$model\". Check the model in Settings.",
+        .Declined => "$p declined to write this. Try rewording the instruction.",
+        .Cut => "The connection to $p dropped before the answer finished. Try again.",
+        .Provider(message) => "$p: $message",
+    }
+}
+pub fn redact(message: str, key: str) -> str {
+    if key.len() < 8 { message.clone() } else { message.replace(key,"[key]") }
+}
+fn http(status: u16, message: str) -> Failure {
+    let m = core.words.trim(message)
+    if !m.is_empty() { return .Provider(m) }
+    if status == 0 { return .Provider("sent an error without saying why.") }
+    .Provider("HTTP $status")
+}
+fn header(name: str, value: str) -> host.Header { host.Header { name: name.clone(), value: value.clone() } }
+
+pub fn request(p: core.ai.Provider, raw: str, secret: str, prompt: core.ai.Prompt) -> host.Request fails { Failure } {
+    let key = core.words.trim(secret)
+    if key.is_empty() { fail .BadKey }
+    for c in key.chars() { if c < 33 || c > 126 { fail .BadKey } }
+    let model = core.words.trim(raw)
+    let m = std.json.encode(model)
+    let s = std.json.encode(prompt.system)
+    let u = std.json.encode(prompt.user)
+    let headers: Vec<host.Header> = [header("content-type","application/json")]
+    let body = ""
+    let url = ""
+    // Keep reasoning low for a fast first token. Only supported Claude models
+    // can retry declined requests server-side within the same call.
+    match p {
+        .Claude => {
+            url = "https://api.anthropic.com/v1/messages"
+            headers.push(header("x-api-key",key))
+            headers.push(header("anthropic-version","2026-10-21"))
+            let models: Vec<str> = ["claude-sonnet-5-5","claude-opus-5-5","claude-opus-5","claude-fable-5-1","claude-fable-5-2"]
+            let extra = ""
+            if models.contains(model) {
+                headers.push(header("anthropic-beta","server-side-fallback-2026-07-01"))
+                extra = ",\"fallbacks\":\"default\""
+            }
+            body = "{\"model\":$m,\"max_tokens\":8192,\"stream\":true,\"system\":$s,\"messages\":[{\"role\":\"user\",\"content\":$u}],\"output_config\":{\"effort\":\"low\"}$extra}"
+        },
+        .ChatGpt => {
+            url = "https://api.openai.com/v1/responses"
+            headers.push(header("authorization","Bearer $key"))
+            body = "{\"model\":$m,\"instructions\":$s,\"input\":$u,\"stream\":true,\"store\":false,\"max_output_tokens\":8192,\"reasoning\":{\"effort\":\"low\"}}"
+        },
+        .Gemini => {
+            if model.is_empty() { fail .UnknownModel(model) }
+            for c in model.chars() {
+                if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 46 || c == 95) {
+                    fail .UnknownModel(model.clone())
+                }
+            }
+            url = "https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse"
+            headers.push(header("x-goog-api-key",key))
+            body = "{\"system_instruction\":{\"parts\":[{\"text\":$s}]},\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":$u}]}],\"generationConfig\":{\"maxOutputTokens\":8192,\"thinkingConfig\":{\"thinkingLevel\":\"low\"}}}"
+        },
+    }
+    host.Request { method: "POST", url, headers, body: std.bytes.of_str(body), timeout_ms: 300000 }
+}
+
+@derive(Eq, Show)
+pub struct Chunk { text: str = "", done: bool = false }
+
+fn coded(e: std.json.Cursor, model: str) -> Failure fails { std.json.Bad } {
+    let code = e.str_or("code","")?
+    let message = e.str_or("message","")?
+    match code {
+        "rate_limit_exceeded" => .RateLimited,
+        "invalid_api_key" => .BadKey,
+        "model_not_found" => .UnknownModel(model.clone()),
+        _ => http(0,if message.is_empty() { code.clone() } else { message.clone() }),
+    }
+}
+fn api_error(p: core.ai.Provider, status: u16, e: std.json.Cursor, model: str) -> Failure {
+    let kind = e.str_or("type","") ?? ""
+    let message = e.str_or("message","") ?? ""
+    if p == .Claude {
+        match kind {
+            "authentication_error" => { return .BadKey },
+            "rate_limit_error" => { return .RateLimited },
+            "not_found_error" => { return .UnknownModel(model.clone()) },
+            "overloaded_error" => { return .Busy },
+            _ => (),
+        }
+        if status == 529 { return .Busy }
+    }
+    if p == .ChatGpt {
+        let code = e.str_or("code","") ?? ""
+        if status == 401 || code == "invalid_api_key" { return .BadKey }
+        if code == "model_not_found" { return .UnknownModel(model.clone()) }
+        if status == 429 && kind == "insufficient_quota" { return http(status,message) }
+    }
+    if p == .Gemini {
+        let state = e.str_or("status","") ?? ""
+        let details = e.field("details") ?? std.json.Cursor.new("[]")
+        while (details.next_elem() ?? .None) is .Some(d) {
+            if (d.str_or("reason","") ?? "") == "API_KEY_INVALID" { return .BadKey }
+        }
+        if status == 401 || state == "UNAUTHENTICATED" { return .BadKey }
+        if status == 404 || state == "NOT_FOUND" { return .UnknownModel(model.clone()) }
+        if status == 429 { return .RateLimited }
+        if state == "UNAVAILABLE" { return .Busy }
+    }
+    match status {
+        401 => .BadKey, 404 => .UnknownModel(model.clone()), 429 => .RateLimited, 503 => .Busy,
+        _ => http(status,message),
+    }
+}
+pub fn http_error(p: core.ai.Provider, status: u16, body: str, model: str) -> Failure {
+    let error = std.json.Cursor.new(body).field("error") ?? std.json.Cursor.new("{}")
+    api_error(p,status,error,model)
+}
+
+fn gemini(c: std.json.Cursor, model: str) -> Chunk fails { std.json.Bad, Failure } {
+    if c.opt_field("error")? is .Some(e) {
+        let status = e.u64_or("code",0)?
+        if status > 65535 { fail unreadable() }
+        fail api_error(.Gemini,status.to_u16(),e,model)
+    }
+    if c.opt_field("promptFeedback")? is .Some(f) && f.opt_str("blockReason")?.is_some() { fail .Declined }
+    let candidates = c.get_field("candidates")? ?? return Chunk {}
+    let first = candidates.next_elem()? ?? return Chunk {}
+    let text = ""
+    if first.opt_field("content")? is .Some(content) && content.get_field("parts")? is .Some(parts) {
+        while parts.next_elem()? is .Some(part) {
+            if !part.bool_or("thought",false)? { text.push(part.str_or("text","")?) }
+        }
+    }
+    let reason = first.str_or("finishReason","FINISH_REASON_UNSPECIFIED")?
+    match reason {
+        "FINISH_REASON_UNSPECIFIED" => Chunk { text },
+        "STOP" | "MAX_TOKENS" => Chunk { text, done: true },
+        "SAFETY" | "RECITATION" | "LANGUAGE" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => fail .Declined,
+        _ => fail .Provider("stopped early ($reason)."),
+    }
+}
+
+fn unreadable() -> Failure { .Provider("sent a reply Inkling can't read (invalid JSON).") }
+
+fn parse(p: core.ai.Provider, data: str, model: str) -> Chunk fails { std.json.Bad, Failure } {
+    let doc = std.json.Cursor.new(data)
+    doc.skip_value()?
+    let c = std.json.Cursor.new(data)
+    if !doc.at_end() { fail unreadable() }
+    if p == .Gemini { return gemini(c,model)? }
+    let kind = c.field("type")?.as_str()?
+    if p == .Claude {
+        match kind {
+            "message_stop" => { return Chunk { done: true } },
+            "content_block_delta" => {
+                let d = c.field("delta")?
+                if d.field("type")?.as_str()? == "text_delta" { return Chunk { text: d.field("text")?.as_str()? } }
+            },
+            "message_delta" => { if c.field("delta")?.str_or("stop_reason","")? == "refusal" { fail .Declined } },
+            "error" => { fail api_error(p,0,c.field("error")?,model) },
+            _ => (),
+        }
+        return Chunk {}
+    }
+    match kind {
+        "response.output_text.delta" => Chunk { text: c.field("delta")?.as_str()? },
+        "response.refusal.delta" => fail .Declined,
+        "response.completed" => Chunk { done: true },
+        "response.incomplete" => {
+            let d = c.field("response")?.opt_field("incomplete_details")? ?? fail .Provider("stopped early.")
+            let reason = d.opt_str("reason")? ?? fail .Provider("stopped early.")
+            match reason {
+                "max_output_tokens" => Chunk { done: true },
+                "content_filter" => fail .Declined,
+                _ => fail .Provider("stopped early ($reason)."),
+            }
+        },
+        "response.failed" => {
+            let e = c.field("response")?.opt_field("error")? ?? std.json.Cursor.new("{}")
+            fail coded(e,model)?
+        },
+        "error" => fail coded(c,model)?,
+        _ => Chunk {},
+    }
+}
+pub fn event(p: core.ai.Provider, data: str, model: str) -> Chunk fails { Failure } {
+    try { parse(p,data,model)? } catch { std.json.Bad { .. } => fail unreadable(), _ => ? }
+}
+
+fn error_body(id: u64) -> str needs { host.Http } {
+    let body = std.bytes.Bytes.new()
+    while body.len() <= 65536 {
+        let part = host.Http.read(id) ?? return ""
+        if part.is_empty() { return body.to_str() ?? "" }
+        if part.len() > 65536 - body.len() { break }
+        body.push_bytes(part)
+    }
+    ""
+}
+
+fn dispatch(p: core.ai.Provider, model: str, bytes: std.bytes.Bytes) -> bool needs { core.ai.Events } fails { Failure } {
+    for e in core.sse.parse(std.text.from_utf8_lossy(bytes.view_of())) {
+        if core.ai.Events.cancelled() { return true }
+        let chunk = event(p,e.data,model)?
+        if !chunk.text.is_empty() { core.ai.Events.emit(.Delta(chunk.text.clone())) }
+        if chunk.done || core.ai.Events.cancelled() { return true }
+    }
+    false
+}
+
+/// A transport chunk can end inside a UTF-8 scalar or CRLF. Decode only after
+/// a whole SSE record arrives. Bound a stalled or malformed response.
+pub fn stream(p: core.ai.Provider, model: str, key: str, prompt: core.ai.Prompt)
+    needs { host.Http, core.ai.Events } fails { Failure } {
+    let req = request(p,model,key,prompt)?
+    let opened = try host.Http.open(req)
+    if opened is .Err(.Failed { message }) { fail .Provider(message.clone()) }
+    let response = opened.ok() ?? fail .Offline
+    defer host.Http.close(response.id)
+    if core.ai.Events.cancelled() { return }
+    if response.status < 200 || response.status >= 300 {
+        fail http_error(p,response.status,error_body(response.id),model)
+    }
+    let record = std.bytes.Bytes.new()
+    let blank = true
+    let remaining = 67108864u64
+    while remaining > 0 && !core.ai.Events.cancelled() {
+        let part = host.Http.read(response.id) ?? fail .Cut
+        if core.ai.Events.cancelled() { return }
+        if part.is_empty() {
+            if dispatch(p,model,record)? { return }
+            fail .Cut
+        }
+        if part.len() > remaining { fail .Cut }
+        remaining -= part.len()
+        for byte in part {
+            record.push_byte(byte)
+            if byte == 10 {
+                if blank {
+                    if dispatch(p,model,record)? { return }
+                    record.clear()
+                }
+                blank = true
+            } else if byte != 13 { blank = false }
+        }
+    }
+    if !core.ai.Events.cancelled() { fail .Cut }
+}

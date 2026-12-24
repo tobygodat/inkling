@@ -1,0 +1,82 @@
+namespace server
+
+fn save_error(form: bool,status: u64,msg: str) -> str {
+    if form { return page(status,"Couldn’t save page","<p>${escape(msg)}</p>") }
+    refuse(status,msg)
+}
+priv fn saved(form: bool,created: bool,waiting: bool,id: str,url: str) -> str {
+    let status = if created { 201u64 } else { 200u64 }
+    if form {
+        let heading = if waiting { "Saved to Inkling" } else { "Already in Inkling" }
+        let note = if waiting { "It will appear in your library the next time Inkling syncs." } else { "This page is already in your library." }
+        return page(status,heading,"<p>$note</p><p class=\"note\">${escape(url)}</p>")
+    }
+    let state = if waiting { "waiting" } else { "already_saved" }
+    json(status,"{\"id\":${q(id)},\"url\":${q(url)},\"status\":\"$state\"}")
+}
+fn save(r: std.json.Value,phase: str,public_route: bool) -> str {
+    let mime = std.text.lower(s(r,"type"))
+    let form = public_route && (mime.contains("application/x-www-form-urlencoded") || mime.contains("multipart/form-data"))
+    if public_route {
+        if phase=="" { return no_store() }
+        if s(r,"method")!="POST" { return answer(405,"null","\"allow\":\"POST\"") }
+        if phase=="private" && form { return cmd("form","form","null") }
+        if phase=="private" || phase=="form" {
+            let token = if bearer(r)=="" && form { s(g(r,"form"),"token").trim() } else { bearer(r) }
+            return cmd("equal","accepted","[\"SAVE_TOKEN\",${q(token)}]")
+        }
+        if !flag(r,"accepted") { return save_error(form,401,"That save token isn’t right.") }
+        if phase=="accepted" && !form { return cmd("json","body","null") }
+    } else if phase=="" { return cmd("json","body","null") }
+    let b = if form { g(r,"form") } else { g(r,"body") }
+    let raw = s(b,"url").trim()
+    let title = s(b,"title").trim()
+    let supplied = if form { s(b,"html")!="" } else { present(b,"html") }
+    if raw=="" || (!form && ((present(b,"title") && title=="") || (supplied && !(g(b,"html") is .Str(_))))) {
+        if form { return save_error(true,400,"Send a full web address to save.") }
+        return bad(r,"Send a JSON body with a web address in `url`.")
+    }
+    if phase=="body" || phase=="accepted" { return cmd("url","checked","[${q(canonical(raw))}]") }
+    let checked = g(r,"checked")
+    let error = url_error(checked)
+    if error!="" { return save_error(form,400,error) }
+    let url = canonical(s(checked,"href"))
+    if phase=="checked" { return cmd("hash","bookId",q(url)) }
+    let book_id = s(r,"bookId")
+    if phase=="bookId" { return sql("book","SELECT 1 FROM books WHERE id = ?",q(book_id)) }
+    if !(first(r,"book") is .Null) { return saved(form,false,false,book_id,url) }
+    let dedup = "save:$book_id"
+    if phase=="book" { return cmd("hash","incoming",q(dedup)) }
+    let id = s(r,"incoming")
+    if phase=="incoming" { return sql("existing","SELECT id,url,state,book_id FROM incoming WHERE dedup_key = ? OR (url = ? AND state IN ('waiting','imported')) LIMIT 1","${q(dedup)},${q(url)}") }
+    let existing = first(r,"existing")
+    let state = s(existing,"state")
+    if state=="waiting" || state=="imported" {
+        let key = if state=="imported" && !(g(existing,"book_id") is .Null) { s(existing,"book_id") } else { s(existing,"id") }
+        return saved(form,false,state=="waiting",key,s(existing,"url"))
+    }
+    let html = s(b,"html")
+    if !supplied {
+        if phase=="existing" { return child("page","public","\"raw\":${q(url)},\"accept\":${q(HTML_ACCEPT)}") }
+        let fetched = g(r,"page")
+        if n(fetched,"code")!=0 { return save_error(form,n(fetched,"code"),s(fetched,"error")) }
+        let status = n(fetched,"status")
+        if status<200 || status>=300 { return save_error(form,502,"The page answered $status, so it couldn’t be saved.") }
+        if !html_type(s(fetched,"contentType")) { return save_error(form,415,"That address doesn’t serve a web page.") }
+        url=s(fetched,"url")
+        if phase=="page" { return cmd("hash","finalId",q(url)) }
+        if phase=="finalId" && s(r,"finalId")!=book_id { return sql("final","SELECT 1 FROM books WHERE id = ?",field(r,"finalId")) }
+        if !(first(r,"final") is .Null) { return saved(form,false,false,s(r,"finalId"),url) }
+        html=s(fetched,"text")
+    }
+    if title!="" { html=article(html,Meta { title:title.clone() }) }
+    if html.len()>5242880 { return save_error(form,413,"That page is larger than 5 MB, which is as much as the server keeps.") }
+    if html=="" { return save_error(form,422,"That page was empty.") }
+    if phase=="stored" {
+        let label = if title=="" { "null" } else { q(title) }
+        return sql("queued","INSERT INTO incoming (id,source,destination,url,title,dedup_key,state,bytes,received_at) VALUES (?, 'save', 'queue', ?, ?, ?, 'waiting', ?, ?) ON CONFLICT(id) DO UPDATE SET url=excluded.url,title=excluded.title,state='waiting',bytes=excluded.bytes,error=NULL,received_at=excluded.received_at","${q(id)},${q(url)},$label,${q(dedup)},${html.len()},${n(r,"now")}")
+    }
+    if phase=="queued" { return saved(form,true,true,id,url) }
+    cmd("store","stored","[\"incoming/$id\",${q(html)}]")
+}
+

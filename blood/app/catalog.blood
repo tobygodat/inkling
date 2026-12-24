@@ -1,0 +1,144 @@
+namespace app
+
+pub fn directory(db: native.Obj) -> str needs { native.Apple } { native.text(node(db, "directory")) }
+pub fn entry(db: native.Obj, tab: u64, row: u64) -> native.Obj needs { native.Apple } {
+    let items = node(db,"items$tab")
+    if row >= native.get(items,c"count").bits() { return native.nil() }
+    native.send(items,c"objectAtIndex:",native.num(row))
+}
+pub fn append_item(db: native.Obj, tab: u64, id: str, title: str) -> native.Obj needs { native.Apple } {
+    let item = native.make(c"NSMutableDictionary")
+    native.put(item,"id",native.string(id))
+    native.put(item,"title",native.string(title))
+    native.set(node(db,"items$tab"),c"addObject:",item)
+    item
+}
+pub fn catalog(db: native.Obj) needs { native.Apple, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = directory(db)
+    if dir.is_empty() { return }
+    let lib = open_library("$dir/library")?
+    for tab in 0u64..3 { native.put(db,"items$tab",native.make(c"NSMutableArray")) }
+    if native.phone() {
+        let history = sources.ReadingHistory.load(dir) ?? sources.ReadingHistory.new()
+        native.put(db,"profile.history",native.string(history.to_json()))
+    }
+    let catalog = sources.SourceCatalog.load(dir) ?? {
+        native.put(db,"sources.problem",native.string("Couldn’t open your sources. Your saved copies are still in Inkling."))
+        sources.SourceCatalog.new()
+    }
+    native.put(db,"sources.catalog",native.string(catalog.to_json()))
+    native.put(db,"sources.connections",native.make(c"NSMutableArray"))
+    for s in catalog.connections { native.set(node(db,"sources.connections"),c"addObject:",native.string(s.id)) }
+    let archive = native.make(c"NSMutableArray")
+    let all = native.make(c"NSMutableArray")
+    let marks = native.make(c"NSMutableArray")
+    native.put(db,"profile.archive",archive)
+    native.put(db,"profile.highlights",marks)
+    native.put(db,"sources.all",all)
+    let sites = native.make(c"NSMutableOrderedSet")
+    native.put(db,"allSites",sites)
+    let recent = Vec.new<ArchivedRow>()
+    for e in lib.entries() {
+        let article = e.format == .Article
+        let destination = catalog.destinations.get_cloned(e.id.value) ?? (if e.inbox { catalog.defaults.get_cloned(if e.newsletter { "newsletters" } else { "feeds" }) ?? .Automatic } else { .Automatic })
+        let library = if native.phone() && destination != .Automatic { destination == .Library } else { !article && !e.inbox }
+        let item = native.make(c"NSMutableDictionary")
+        native.put(item,"id",native.string(e.id.value))
+        save(item,"settings.article",if article { 1.0 } else { 0.0 })
+        save(item,"sources.restore",if article && !e.newsletter { 1.0 } else { 0.0 })
+        save(item,"sources.library",if library { 1.0 } else { 0.0 })
+        native.put(item,"title",native.string(e.title))
+        native.set(all,c"addObject:",item)
+        if e.archived != 0 { recent.push(ArchivedRow { stamp: e.archived,index: native.get(all,c"count").bits()-1 }) }
+        if e.archived == 0 || (library && native.phone()) { native.set(node(db,if library { "items1" } else { "items0" }),c"addObject:",item) }
+        for mark in lib.highlights(e.id) {
+            let m = native.make(c"NSMutableDictionary")
+            native.put(m,"id",node(item,"id"))
+            native.put(m,"title",node(item,"title"))
+            native.put(m,"words",native.string(mark.words))
+            native.set(marks,c"addObject:",m)
+        }
+        let source = if article { e.site.clone() ?? (e.author.clone() ?? "") } else { e.author.clone() ?? "" }
+        native.put(item,"source",native.string(source))
+        if !library && e.archived == 0 && !source.is_empty() { native.set(sites,c"addObject:",node(item,"source")) }
+        save(item,"archived",if e.archived == 0 { 0.0 } else { 1.0 })
+        native.put(item,"excerpt",native.string(e.excerpt.clone() ?? ""))
+        native.put(item,"author",native.string(e.author.clone() ?? ""))
+        let path = if article { lib.icon_path(e) } else { lib.cover_path(e) }
+        if path is .Some(file) { native.put(item,"picture",native.string(file)) }
+        save(item,"progress",e.progress().to_f64())
+        save(item,"chapter",e.position.chapter.to_f64())
+        save(item,"fraction",e.position.fraction.to_f64())
+        save(item,"minutes",minutes(e.words).to_f64())
+        let channel = catalog.channels.get_cloned(e.id.value)
+        save(item,"channel",if channel == .Some(.Newsletter) { 3.0 } else if channel == .Some(.Feed) { 4.0 } else if e.inbox && e.newsletter { 3.0 } else if e.inbox { 4.0 } else { 2.0 })
+        native.put(item,"kind",native.string(if e.format == .Pdf { "PDF" } else { "Book" }))
+    }
+    archive_order(mut recent)
+    for row in recent { native.set(archive,c"addObject:",native.send(all,c"objectAtIndex:",native.num(row.index))) }
+    let total = native.get(marks,c"count").bits()
+    for id in catalog.notebooks.keys_view() {
+        if catalog.notebooks.get_view(id) is .Some(book) { total += book.marks.len() }
+    }
+    save(db,"profile.marks",total.to_f64())
+    draft_items(db,dir)
+    save(db,"dirty",1.0)
+}
+pub fn minutes(words: u64) -> u64 {
+    if words == 0 { return 0 }
+    std.num.max(1u64,words / 230 + (if words % 230 >= 115 { 1 } else { 0 }))
+}
+pub fn length(m: u64) -> str {
+    if m == 0 { return "" }
+    if m < 60 { return "$m min" }
+    if m % 60 == 0 { return "${m/60} hr" }
+    "${m/60}h ${m%60}m"
+}
+@derive(Copy)
+pub struct Narrowing { unread: bool = false, short: bool = false }
+pub fn keeps(filter: u64, channel: u64, progress: f64, flags: Narrowing, mins: u64) -> bool {
+    let started = progress > 0.005
+    (!flags.unread || !started) && (!flags.short || (mins > 0 && mins < 10))
+        && (filter == 0 || (filter == 1 && started && progress < 0.98) || (filter >= 2 && filter == channel))
+}
+test "Inbox narrowing and reading length use Swift thresholds" {
+    assert minutes(0) == 0 && minutes(1) == 1 && minutes(345) == 2
+    assert length(60) == "1 hr" && length(75) == "1h 15m"
+    assert keeps(2,2,0.005,Narrowing { unread: true,short: true },9)
+    assert !keeps(2,2,0.0,Narrowing { unread: true,short: true },10)
+    assert !keeps(1,2,0.98,Narrowing {},0)
+    assert keeps(1,3,0.42,Narrowing {},0)
+    assert !keeps(3,4,0.0,Narrowing {},0)
+}
+
+/// Library.open treats an unreadable index as empty. Before the shell can
+/// insert anything, distinguish a new library from a damaged existing one.
+pub fn open_library(dir: str) -> books.library.Library needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lib = books.library.Library.open(dir)?
+    let path = "$dir/library.json"
+    if lib.entries().len == 0 && std.sys.Fs.exists(path)? {
+        let bytes = std.sys.Fs.read(path)?
+        let entries = books.library.decode_index_bytes(bytes.view_of()) ?? fail std.sys.IoError { kind: .Invalid,path: path.clone() }
+        if !entries.is_empty() { fail std.sys.IoError { kind: .Invalid,path } }
+    }
+    lib
+}
+test "an unreadable library index is never a new shelf" {
+    provide { std.sys.MemFs } {
+        let new = open_library("library")?
+        assert new.entries().len == 0
+        std.sys.write_text("library/library.json","{")?
+        assert (try open_library("library")) is .Err(_)
+        assert std.sys.Fs.read_text("library/library.json")? == "{"
+    }
+}
+
+@derive(Copy) priv struct ArchivedRow { stamp: u64,index: u64 }
+priv fn archive_order(mut rows: Vec<ArchivedRow>) {
+    rows.sort_by { a,b => if a.stamp == b.stamp { a.index.cmp(b.index) } else { b.stamp.cmp(a.stamp) } }
+}
+test "Archive puts recent actions first, keeping library order within the same second" {
+    let rows: Vec<ArchivedRow> = [ArchivedRow { stamp: 3,index: 0 },ArchivedRow { stamp: 5,index: 2 },ArchivedRow { stamp: 5,index: 3 }]
+    archive_order(mut rows)
+    assert rows[0].index == 2 && rows[1].index == 3 && rows[2].index == 0
+}

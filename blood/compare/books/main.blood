@@ -1,0 +1,433 @@
+/// Blood-side comparison driver for `books` lane differential verification against Rust.
+namespace compare_books
+
+priv layer NoopPdf: books.import.PdfParser {
+    fn parse(_bytes: [u8]) -> books.import.PdfParsed fails { books.import.PdfError } {
+        fail books.import.PdfError.NoText
+    }
+}
+
+priv fn run_epub(epub_path: str, out_path: str) needs { std.sys.Fs, std.sys.Random, host.Hash } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(epub_path)?
+    let id = books.import.book_id(bytes.view_of())
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", id.value)
+    let parsed_res = try {
+        let p = books.epub.parse(bytes.view_of(), "images/${id.value}/")?
+        Result<books.epub.Parsed, str>.Ok(p)
+    } catch {
+        books.epub.EpubError { message } => Result<books.epub.Parsed, str>.Err(message)
+    }
+    match parsed_res {
+        .Ok(p) => {
+            w.field_bool("ok", true)
+            match p.title {
+                .Some(t) => w.field_str("title", t)
+                .None => w.field_null("title")
+            }
+            match p.author {
+                .Some(a) => w.field_str("author", a)
+                .None => w.field_null("author")
+            }
+            match books.epub.cover(bytes.view_of()) {
+                .Some(cov) => {
+                    w.field_str("cover_ext", cov.extension)
+                    w.field_str("cover_sha256", host.sha256_hex(cov.bytes.view_of()))
+                }
+                .None => {
+                    w.field_null("cover_ext")
+                    w.field_null("cover_sha256")
+                }
+            }
+            w.key("images")
+            w.begin_array()
+            for img in p.images {
+                w.begin_object()
+                w.field_str("name", img.name)
+                w.field_str("sha256", host.sha256_hex(img.bytes.view_of()))
+                w.end_object()
+            }
+            w.end_array()
+            w.key("chapters")
+            w.begin_array()
+            let idx: u64 = 0
+            for ch in p.chapters {
+                w.begin_object()
+                match ch.title {
+                    .Some(t) => w.field_str("title", t)
+                    .None => w.field_null("title")
+                }
+                w.field_str("label", ch.label(idx))
+                w.field_str("text", ch.text)
+                w.end_object()
+                idx += 1
+            }
+            w.end_array()
+        }
+        .Err(msg) => {
+            w.field_bool("ok", false)
+            w.field_str("error", msg)
+        }
+    }
+    w.end_object()
+    let json = w.finish()
+    std.sys.Fs.write(out_path, std.bytes.of_str(json))?
+}
+
+priv fn read_inline(c: std.json.Cursor, depth: u64) -> books.markdown.Inline fails { std.json.Bad } {
+    if depth > 32 { fail books.book.json_bad(c.offset(), "depth") }
+    let cur = c
+    if !(cur.kind()? is .Object) { fail books.book.json_bad(cur.offset(), "Inline") }
+    let kind = ""
+    let text = ""
+    let em = false
+    let strong = false
+    let href = ""
+    let label = ""
+    let children: Vec<books.markdown.Inline> = []
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("kind") {
+            kind = f.value.as_str()?
+        } else if f.key_eq("text") {
+            text = f.value.as_str()?
+        } else if f.key_eq("em") {
+            em = f.value.as_bool()?
+        } else if f.key_eq("strong") {
+            strong = f.value.as_bool()?
+        } else if f.key_eq("href") {
+            href = f.value.as_str()?
+        } else if f.key_eq("label") {
+            label = f.value.as_str()?
+        } else if f.key_eq("children") {
+            let ac = f.value
+            while ac.next_elem()? is .Some(el) {
+                children.push(read_inline(el, depth + 1)?)
+            }
+        }
+    }
+    if kind == "text" {
+        books.markdown.Inline.Text { text, style: books.markdown.Style { em, strong } }
+    } else if kind == "break" {
+        books.markdown.Inline.Break
+    } else if kind == "link" {
+        books.markdown.Inline.Link { href, children }
+    } else if kind == "note" {
+        books.markdown.Inline.Note { label }
+    } else {
+        fail books.book.json_bad(c.offset(), "InlineKind")
+    }
+}
+
+priv fn read_inlines(c: std.json.Cursor) -> Vec<books.markdown.Inline> fails { std.json.Bad } {
+    let cur = c
+    let out: Vec<books.markdown.Inline> = []
+    while cur.next_elem()? is .Some(el) {
+        out.push(read_inline(el, 0)?)
+    }
+    out
+}
+
+priv fn run_doc_ops(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let cur = c
+    let doc = books.markdown.Doc.new()
+    while cur.next_elem()? is .Some(op) {
+        let ocur = op
+        let kind = ""
+        let level: u8 = 1u8
+        let ordered = false
+        let start: u32 = 1u32
+        let alt = ""
+        let src = ""
+        let caption = ""
+        let label = ""
+        let inlines: Vec<books.markdown.Inline> = []
+        while ocur.next_field()? is .Some(f) {
+            if f.key_eq("op") {
+                kind = f.value.as_str()?
+            } else if f.key_eq("level") {
+                level = f.value.as_u64()?.to_u8()
+            } else if f.key_eq("ordered") {
+                ordered = f.value.as_bool()?
+            } else if f.key_eq("start") {
+                start = f.value.as_u64()?.to_u32()
+            } else if f.key_eq("alt") {
+                alt = f.value.as_str()?
+            } else if f.key_eq("src") {
+                src = f.value.as_str()?
+            } else if f.key_eq("caption") {
+                caption = f.value.as_str()?
+            } else if f.key_eq("label") {
+                label = f.value.as_str()?
+            } else if f.key_eq("inlines") {
+                inlines = read_inlines(f.value)?
+            }
+        }
+        if kind == "paragraph" {
+            let _ = doc.paragraph(inlines.view_of())
+        } else if kind == "heading" {
+            let _ = doc.heading(level, inlines.view_of())
+        } else if kind == "rule" {
+            doc.rule()
+        } else if kind == "image" {
+            let _ = doc.image(alt, src, caption)
+        } else if kind == "open_quote" {
+            doc.open_quote()
+        } else if kind == "close_quote" {
+            doc.close_quote()
+        } else if kind == "open_list" {
+            doc.open_list(ordered, start)
+        } else if kind == "close_list" {
+            doc.close_list()
+        } else if kind == "open_item" {
+            doc.open_item()
+        } else if kind == "close_item" {
+            doc.close_item()
+        } else if kind == "note" {
+            doc.note(label, inlines.view_of())
+        }
+    }
+    doc.finish()
+}
+
+priv fn run_markdown(in_path: str, out_path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let bytes = std.sys.Fs.read(in_path)?
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let w = std.json.Writer.new()
+    w.begin_array()
+    while cur.next_elem()? is .Some(case_cur) {
+        let cc = case_cur
+        let mode = ""
+        let inline_res: Option<str> = .None
+        let doc_res: Option<str> = .None
+        while cc.next_field()? is .Some(f) {
+            if f.key_eq("mode") {
+                mode = f.value.as_str()?
+            } else if f.key_eq("inlines") {
+                let inl = read_inlines(f.value)?
+                inline_res = .Some(books.markdown.inline(inl.view_of()))
+            } else if f.key_eq("ops") {
+                doc_res = .Some(run_doc_ops(f.value)?)
+            }
+        }
+        let result = if mode == "inline" {
+            inline_res ?? ""
+        } else if mode == "doc" {
+            doc_res ?? ""
+        } else {
+            ""
+        }
+        w.str(result)
+    }
+    w.end_array()
+    std.sys.Fs.write(out_path, std.bytes.of_str(w.finish()))?
+}
+
+priv fn run_search(in_path: str, out_path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let bytes = std.sys.Fs.read(in_path)?
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let book_opt: Option<books.book.Book> = .None
+    let queries: Vec<(Vec<str>, u64)> = []
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("book") {
+            book_opt = .Some(books.book.Book.from_json_bytes(f.value.raw()?)?)
+        } else if f.key_eq("queries") {
+            let qc = f.value
+            while qc.next_elem()? is .Some(q) {
+                let qcur = q
+                let words: Vec<str> = []
+                let limit: u64 = 0
+                while qcur.next_field()? is .Some(qf) {
+                    if qf.key_eq("words") {
+                        let wc = qf.value
+                        while wc.next_elem()? is .Some(we) {
+                            words.push(we.as_str()?)
+                        }
+                    } else if qf.key_eq("limit") {
+                        limit = qf.value.as_u64()?
+                    }
+                }
+                queries.push((words, limit))
+            }
+        }
+    }
+    let .Some(book) = book_opt else { fail books.book.json_bad(0, "book") }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for q in queries {
+        let hits = books.search.passages(book, q.0.view_of(), q.1)
+        w.begin_array()
+        for h in hits {
+            w.begin_object()
+            w.field_u64("chapter", h.chapter)
+            w.field_u64("start", h.start)
+            w.field_u64("end", h.end)
+            w.field_str("text", h.text)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_array()
+    std.sys.Fs.write(out_path, std.bytes.of_str(w.finish()))?
+}
+
+priv fn dump_library(lib: books.library.Library, out_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("entries")
+    w.begin_array()
+    for e in lib.entries() {
+        w.begin_object()
+        w.field_str("id", e.id.value)
+        w.field_str("title", e.title)
+        match e.author {
+            .Some(a) => w.field_str("author", a)
+            .None => w.field_null("author")
+        }
+        w.field_str("format", e.format.as_str())
+        w.field_u64("chapter", e.position.chapter)
+        let frac_m = (e.position.fraction.to_f64() * 1000000.0 + 0.5).to_u64()
+        let frac_int = frac_m / 1000000
+        let frac_rem = frac_m % 1000000
+        let frac_b = std.text.Builder.new()
+        frac_b.push_u64(frac_int)
+        frac_b.push_byte('.')
+        let rem_s = "$frac_rem"
+        let pad: u64 = 6 - rem_s.len()
+        let pi: u64 = 0
+        while pi < pad {
+            frac_b.push_byte('0')
+            pi += 1
+        }
+        frac_b.push_str(rem_s)
+        w.field_str("fraction", frac_b.finish())
+        w.field_u64("chapters", e.chapters)
+        match e.cover {
+            .Some(c) => w.field_str("cover", c)
+            .None => w.field_null("cover")
+        }
+        w.field_u64("opened", e.opened)
+        w.field_u64("position_at", e.position_at)
+        w.field_u64("archived", e.archived)
+        w.field_u64("words", e.words)
+        w.field_bool("inbox", e.inbox)
+        w.field_bool("newsletter", e.newsletter)
+        let book = lib.load(e.id)?
+        w.field_u64("loaded_chapters", book.chapters.len())
+        let first_text = if book.chapters.is_empty() { "" } else { book.chapters[0].text.clone() }
+        w.field_str("first_chapter_text", first_text)
+        let hls = lib.highlights(e.id)
+        w.key("highlights")
+        w.begin_array()
+        for h in hls {
+            w.begin_object()
+            w.field_u64("chapter", h.chapter)
+            w.field_u64("start", h.start)
+            w.field_u64("end", h.end)
+            w.field_str("words", h.words)
+            w.field_u64("made", h.made)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    std.sys.Fs.write(out_path, std.bytes.of_str(w.finish()))?
+}
+
+priv struct LibWriteArgs {
+    dir: str
+    epub1: str
+    epub2: str
+    out_path: str
+}
+
+priv fn run_library_write(cfg: LibWriteArgs) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, books.import.PdfParser } fails { std.sys.IoError, books.import.ImportError } {
+    let lib = books.library.Library.open(cfg.dir)?
+    let p1 = books.library.prepare(lib.dir(), cfg.epub1)?
+    let e1 = lib.add(p1)?
+    let p2 = books.library.prepare(lib.dir(), cfg.epub2)?
+    let e2 = lib.add(p2)?
+    lib.set_position(e1.id, books.book.Position { chapter: 1, fraction: 0.42f32 })?
+    lib.set_archived(e1.id, true)?
+    lib.opened(e2.id)?
+    lib.set_inbox(e2.id, true)?
+    lib.set_highlights(e1.id, [
+        books.highlights.Highlight { chapter: 0, start: 10, end: 22, words: "deliberately", made: 1700000000000 },
+        books.highlights.Highlight { chapter: 1, start: 0, end: 7, words: "Economy", made: 1700000001000 },
+    ])?
+    let reopened = books.library.Library.open(cfg.dir)?
+    dump_library(reopened, cfg.out_path)?
+}
+
+priv fn run_library_read(dir: str, out_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lib = books.library.Library.open(dir)?
+    dump_library(lib, out_path)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, host.PureHash, NoopPdf } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            std.sys.Stdio.eprintln("usage: compare_books <epub|markdown|search|library-write|library-read> ...")
+            return 2u8
+        }
+        let cmd = args[0].clone()
+        try {
+            if cmd == "epub" && args.len() == 3 {
+                run_epub(args[1], args[2])?
+            } else if cmd == "markdown" && args.len() == 3 {
+                run_markdown(args[1], args[2])?
+            } else if cmd == "search" && args.len() == 3 {
+                run_search(args[1], args[2])?
+            } else if cmd == "library-write" && args.len() == 5 {
+                run_library_write(LibWriteArgs {
+                    dir: args[1].clone(),
+                    epub1: args[2].clone(),
+                    epub2: args[3].clone(),
+                    out_path: args[4].clone(),
+                })?
+            } else if cmd == "library-read" && args.len() == 3 {
+                run_library_read(args[1], args[2])?
+            } else {
+                std.sys.Stdio.eprintln("bad args for command: $cmd")
+                return 2u8
+            }
+            0u8
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("io error: $path")
+                1u8
+            }
+            std.json.Bad { at, expected, .. } => {
+                std.sys.Stdio.eprintln("json error at $at: $expected")
+                1u8
+            }
+            books.import.ImportError.Unsupported { name } => {
+                std.sys.Stdio.eprintln("unsupported: $name")
+                1u8
+            }
+            books.import.ImportError.Unreadable { why } => {
+                std.sys.Stdio.eprintln("unreadable: $why")
+                1u8
+            }
+            books.import.ImportError.BadEpub { why } => {
+                std.sys.Stdio.eprintln("bad epub: $why")
+                1u8
+            }
+            books.import.ImportError.BadPdf { why } => {
+                std.sys.Stdio.eprintln("bad pdf: $why")
+                1u8
+            }
+            books.import.ImportError.BadArticle { why } => {
+                std.sys.Stdio.eprintln("bad article: $why")
+                1u8
+            }
+            books.import.ImportError.Scanned => {
+                std.sys.Stdio.eprintln("scanned")
+                1u8
+            }
+        }
+    }
+}

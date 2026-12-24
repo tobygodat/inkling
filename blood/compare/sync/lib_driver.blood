@@ -1,0 +1,1583 @@
+/// Randomized library, artwork, OAuth account, and SyncClient differential drivers.
+namespace compare_sync
+
+// ---------------------------------------------------------------------------
+// Fault-injecting + recording Transport for `lib_seq`
+// ---------------------------------------------------------------------------
+
+priv struct LibFaultConfig {
+    reqs: Vec<RecordedReq> = []
+    fault_step: u64 = 0
+    step_count: u64 = 0
+    fault_kind: str = ""
+    listing_quirk: str = ""
+    no_highlights_404: bool = false
+    remote_images: Map<str, Vec<u8>> = Map.new()
+}
+
+priv fn strip_optional_listing_fields(raw: [u8]) -> Vec<u8> {
+    let cur = std.json.Cursor.new(raw)
+    let w = std.json.Writer.new()
+    let ok = try {
+        if !(cur.kind()? is .Object) { return [] }
+        w.begin_object()
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("books") {
+                w.key("books")
+                w.begin_array()
+                let bcur = f.value
+                while bcur.next_elem()? is .Some(elem) {
+                    w.begin_object()
+                    let rcur = elem
+                    while rcur.next_field()? is .Some(rf) {
+                        if rf.key_eq("id") { w.field_str("id", rf.value.as_str()?) }
+                        else if rf.key_eq("title") { w.field_str("title", rf.value.as_str()?) }
+                        else if rf.key_eq("format") { w.field_str("format", rf.value.as_str()?) }
+                        else if rf.key_eq("chapters") { w.field_u64("chapters", rf.value.as_u64()?) }
+                        else if rf.key_eq("added") { w.field_u64("added", rf.value.as_u64()?) }
+                        else { rf.value.skip_value()? }
+                    }
+                    w.end_object()
+                }
+                w.end_array()
+            } else {
+                // Omit `inbox` and `incoming` optional top-level fields.
+                f.value.skip_value()?
+            }
+        }
+        w.end_object()
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if ok { std.bytes.of_str(w.finish()) } else { [] }
+}
+
+priv fn add_extra_listing_fields(raw: [u8]) -> Vec<u8> {
+    let s = sync.utf8_lossy(raw)
+    if s.starts_with("{") {
+        let rest = s[1..s.len()].clone()
+        std.bytes.of_str("{\"extra_str\":\"hello\",\"extra_arr\":[1,true,null],\"extra_obj\":{\"nested\":42},$rest")
+    } else {
+        std.bytes.of_str(s)
+    }
+}
+
+priv layer LibRecordingTransport(
+    fake: sync.Fake,
+    cfg: std.sync.Shared<std.sync.Mutex<LibFaultConfig>>,
+): sync.Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: sync.Method, url: str, headers: [host.Header], body_type: Option<str>, body: [u8]) -> sync.Response fails { sync.Error } {
+        let auth: Option<str> = .None
+        for h in headers {
+            if std.text.ascii_lower_str(h.name.clone()) == "authorization" {
+                auth = .Some(h.value.clone())
+                break
+            }
+        }
+        let entry = RecordedReq {
+            method: method.as_str(),
+            url: url.clone(),
+            auth,
+            ct: body_type.clone(),
+            body_b64: sync.base64_encode(body),
+        }
+        let (fk, lq, no_hl, remote_img) = std.sync.Shared.with_mutex(cfg) { mut st =>
+            st.reqs.push(entry)
+            if !url.starts_with(sync.FAKE_SERVER) {
+                return ("", "", false, st.remote_images.lookup(url))
+            }
+            st.step_count += 1
+            let fire = st.fault_step > 0 && st.step_count == st.fault_step
+            let k = if fire { st.fault_kind.clone() } else { "" }
+            (k, st.listing_quirk.clone(), st.no_highlights_404, Option<Vec<u8>>.None)
+        }
+        if !url.starts_with(sync.FAKE_SERVER) {
+            match remote_img {
+                .Some(b) => return sync.Response { status: 200u16, body: b }
+                .None => return sync.Response { status: 404u16, body: b"not found" }
+            }
+        }
+        if fk == "offline" { fail sync.Error.Offline }
+        if fk == "401" { return sync.Response { status: 401u16, body: b"{\"error\":\"invalid_token\"}" } }
+        if fk == "404" { return sync.Response { status: 404u16, body: b"{\"error\":\"Not found.\"}" } }
+        if fk == "409" { return sync.Response { status: 409u16, body: b"{\"error\":\"Conflict.\"}" } }
+        if fk == "413" { return sync.Response { status: 413u16, body: b"{\"error\":\"Too large.\"}" } }
+        if fk == "500" { return sync.Response { status: 500u16, body: b"{\"error\":\"Server error.\"}" } }
+
+        if no_hl && method == sync.Method.Get && url.ends_with("/v1/highlights") {
+            return sync.Response { status: 404u16, body: b"{\"error\":\"Not found.\"}" }
+        }
+
+        let resp = sync.fake_handle_request(fake, method, url, headers, body)?
+        if fk == "truncated" {
+            let cut = if resp.body.len() > 2 { resp.body.len() / 2 } else { 0 }
+            let out = std.bytes.Bytes.with_capacity(cut)
+            out.push_bytes(resp.body.view_of()[0..cut])
+            return sync.Response { status: resp.status, body: out.into_vec() }
+        }
+        if method == sync.Method.Get && url.ends_with("/v1/library") && resp.status == 200u16 {
+            if lq == "malformed" {
+                return sync.Response { status: 200u16, body: b"{\"books\":[{bad" }
+            } else if lq == "missing_optional" {
+                return sync.Response { status: 200u16, body: strip_optional_listing_fields(resp.body.view_of()) }
+            } else if lq == "extra_fields" {
+                return sync.Response { status: 200u16, body: add_extra_listing_fields(resp.body.view_of()) }
+            }
+        }
+        resp
+    }
+}
+
+priv fn chmod_tree(dir: str, mode: str) needs { std.sys.Process } {
+    let _ = try std.sys.Process.run_status(std.sys.Command {
+        program: "/bin/chmod",
+        args: ["-R", mode.clone(), dir.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0,
+    })
+}
+
+priv fn write_entry_summary(e: books.library.Entry, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", e.id.value)
+    w.field_str("title", e.title)
+    sync.write_opt_str(mut w, "author", e.author)
+    w.field_str("format", e.format.as_str())
+    w.field_u64("chapters", e.chapters)
+    sync.write_opt_str(mut w, "cover", e.cover)
+    w.field_u64("added", e.added)
+    w.field_u64("chapter", e.position.chapter)
+    w.field_f64("fraction", e.position.fraction.to_f64())
+    w.field_u64("position_at", e.position_at)
+    sync.write_opt_str(mut w, "site", e.site)
+    w.field_u64("words", e.words)
+    sync.write_opt_str(mut w, "excerpt", e.excerpt)
+    sync.write_opt_str(mut w, "picture", e.picture)
+    sync.write_opt_str(mut w, "icon", e.icon)
+    w.field_bool("inbox", e.inbox)
+    w.field_bool("newsletter", e.newsletter)
+    w.end_object()
+}
+
+priv fn write_prepared_summary(p: books.library.Prepared, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", p.id.value)
+    w.field_str("title", p.title)
+    sync.write_opt_str(mut w, "author", p.author)
+    w.field_str("format", p.format.as_str())
+    w.field_u64("chapters", p.chapters)
+    sync.write_opt_str(mut w, "cover", p.cover)
+    sync.write_opt_str(mut w, "site", p.site)
+    w.field_u64("words", p.words)
+    sync.write_opt_str(mut w, "excerpt", p.excerpt)
+    sync.write_opt_str(mut w, "picture", p.picture)
+    sync.write_opt_str(mut w, "icon", p.icon)
+    w.field_bool("inbox", p.inbox)
+    w.field_bool("newsletter", p.newsletter)
+    w.end_object()
+}
+
+priv fn write_highlight_summary(h: books.highlights.Highlight, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("chapter", h.chapter)
+    w.field_u64("start", h.start)
+    w.field_u64("end", h.end)
+    w.field_str("words", h.words)
+    w.field_u64("made", h.made)
+    w.end_object()
+}
+
+priv fn write_lib_outcome(out: sync.LibraryOutcome, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.key("books")
+    w.begin_array()
+    for b in out.books { write_entry_summary(b, mut w) }
+    w.end_array()
+    w.key("positions")
+    w.begin_array()
+    for p in out.positions {
+        w.begin_object()
+        w.field_str("id", p.0.value)
+        w.field_u64("chapter", p.1.chapter)
+        w.field_f64("fraction", p.1.fraction.to_f64())
+        w.field_u64("at", p.3)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("imported")
+    w.begin_array()
+    for p in out.imported { write_prepared_summary(p, mut w) }
+    w.end_array()
+    w.key("artwork")
+    w.begin_array()
+    for p in out.artwork { write_prepared_summary(p, mut w) }
+    w.end_array()
+    w.key("highlights")
+    w.begin_array()
+    for hl in out.highlights {
+        w.begin_object()
+        w.field_str("id", hl.0.value)
+        w.key("list")
+        w.begin_array()
+        for h in hl.1 { write_highlight_summary(h, mut w) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.key("problems")
+    w.begin_array()
+    for pr in out.problems { w.str(pr) }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_sync_error(e: sync.Error, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_bool("ok", false)
+    match e {
+        .SignedOut => {
+            w.field_str("kind", "SignedOut")
+            w.field_u64("status", 0)
+            w.field_str("message", e.display())
+        }
+        .Refused { status, message } => {
+            w.field_str("kind", "Refused")
+            w.field_u64("status", status.to_u64())
+            w.field_str("message", message)
+        }
+        .Offline => {
+            w.field_str("kind", "Offline")
+            w.field_u64("status", 0)
+            w.field_str("message", e.display())
+        }
+        .Local { message } => {
+            w.field_str("kind", "Local")
+            w.field_u64("status", 0)
+            w.field_str("message", message)
+        }
+        .Unfinished => {
+            w.field_str("kind", "Unfinished")
+            w.field_u64("status", 0)
+            w.field_str("message", e.display())
+        }
+    }
+    w.end_object()
+}
+
+priv fn write_server_lib_state(fake: sync.Fake, mut w: std.json.Writer) needs { std.sys.Fs } {
+    fake.with { mut s =>
+        w.begin_object()
+        w.key("books")
+        w.begin_object()
+        let bks: Vec<str> = []
+        for k in s.books.keys_view() { bks.push(k.clone()) }
+        bks.sort()
+        for k in bks {
+            if s.books.get_view(k) is .Some(b) {
+                w.key(k)
+                w.begin_object()
+                w.field_str("title", b.title)
+                sync.write_opt_str(mut w, "author", b.author)
+                w.field_str("format", b.format)
+                w.field_u64("chapters", b.chapters)
+                sync.write_opt_str(mut w, "cover", b.cover)
+                w.field_u64("added", b.added)
+                w.field_u64("chapter", b.chapter)
+                w.field_f64("fraction", b.fraction)
+                w.field_u64("position_at", b.position_at)
+                sync.write_opt_str(mut w, "source_url", b.source_url)
+                w.field_bool("inbox", b.inbox)
+                w.end_object()
+            }
+        }
+        w.end_object()
+
+        w.key("chapters")
+        w.begin_object()
+        let cks: Vec<str> = []
+        for k in s.chapters.keys_view() { cks.push(k.clone()) }
+        cks.sort()
+        for k in cks {
+            if s.chapters.lookup(k) is .Some(cs) {
+                cs.sort()
+                w.key(k)
+                w.begin_array()
+                for n in cs { w.u64(n) }
+                w.end_array()
+            }
+        }
+        w.end_object()
+
+        w.key("files")
+        w.begin_object()
+        let fks: Vec<str> = []
+        for k in s.files.keys_view() { fks.push(k.clone()) }
+        fks.sort()
+        for k in fks {
+            if s.files.get_view(k) is .Some(val) {
+                w.field_str(k, val)
+            }
+        }
+        w.end_object()
+
+        w.key("inbox")
+        w.begin_array()
+        for item in s.inbox {
+            w.begin_object()
+            w.field_str("readwise_id", item.readwise_id)
+            w.field_str("category", item.category)
+            w.field_str("state", item.state)
+            w.end_object()
+        }
+        w.end_array()
+
+        w.key("incoming")
+        w.begin_array()
+        for item in s.incoming {
+            w.begin_object()
+            w.field_str("id", item.id)
+            w.field_str("destination", item.destination)
+            w.field_str("url", item.url)
+            w.field_str("state", item.state)
+            w.end_object()
+        }
+        w.end_array()
+
+        w.key("highlights")
+        w.begin_object()
+        let hks: Vec<str> = []
+        for k in s.highlights.keys_view() { hks.push(k.clone()) }
+        hks.sort()
+        for k in hks {
+            if s.highlights.lookup(k) is .Some(list) {
+                w.key(k)
+                w.begin_array()
+                for h in list {
+                    w.begin_object()
+                    w.field_u64("chapter", h.chapter)
+                    w.field_u64("start", h.start)
+                    w.field_u64("end", h.end)
+                    w.field_str("words", h.words)
+                    w.field_u64("made", h.made)
+                    w.end_object()
+                }
+                w.end_array()
+            }
+        }
+        w.end_object()
+        w.end_object()
+    }
+}
+
+priv layer UnreadablePdfParser: books.import.PdfParser {
+    fn parse(_bytes: [u8]) -> books.import.PdfParsed fails { books.import.PdfError } {
+        fail books.import.PdfError.Unreadable { why: "invalid pdf" }
+    }
+}
+
+pub fn handle_lib_seq(line: str) -> str needs { host.Hash, host.Random, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    let root = ""
+    let num_devices: u64 = 2
+    let ops_raw: Vec<str> = []
+    let _ = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("root") { root = f.value.as_str()? }
+            else if f.key_eq("num_devices") { num_devices = f.value.as_u64()? }
+            else if f.key_eq("ops") {
+                let acur = f.value
+                while acur.next_elem()? is .Some(elem) {
+                    ops_raw.push(sync.utf8_lossy(elem.raw()?))
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+
+    let fake = sync.Fake.memory()
+    defer fake.close()
+    let cfg = std.sync.Shared.new_mutex(LibFaultConfig {})
+    defer std.sync.Shared.release_mutex(move cfg)
+
+    let dirs: Vec<str> = []
+    let libs: Vec<books.library.Library> = []
+    for i in 0..num_devices {
+        let ldir = std.path.join(std.path.join(root, "dev$i"), "library")
+        dirs.push(ldir.clone())
+        let lib = books.library.Library.open(ldir) ?? return "{\"error\":\"open_lib\"}"
+        libs.push(lib)
+    }
+
+    let sync_results: Vec<Result<sync.LibraryOutcome, sync.Error>> = []
+
+    provide { LibRecordingTransport(fake, cfg), sync.TransportImageFetcher, UnreadablePdfParser, importing.Article } {
+        let api = sync.Api.new(sync.FAKE_SERVER, "fake-access")
+
+        for op_json in ops_raw {
+            let op_kind = json_str_field_pub(std.bytes.of_str(op_json).view_of(), "op") ?? ""
+            if op_kind == "add_book" {
+                exec_lib_add_book(op_json, dirs.view_of(), mut libs)
+            } else if op_kind == "add_cover" {
+                exec_lib_add_cover(op_json, dirs.view_of(), mut libs)
+            } else if op_kind == "read" {
+                exec_lib_read(op_json, mut libs)
+            } else if op_kind == "hl_add" {
+                exec_lib_hl_add(op_json, mut libs)
+            } else if op_kind == "hl_remove" {
+                exec_lib_hl_remove(op_json, mut libs)
+            } else if op_kind == "archive" {
+                exec_lib_archive(op_json, mut libs)
+            } else if op_kind == "move_inbox" {
+                exec_lib_move_inbox(op_json, mut libs)
+            } else if op_kind == "corrupt_local" {
+                exec_lib_corrupt_local(op_json, dirs.view_of(), mut libs)
+            } else if op_kind == "stage_server" {
+                exec_lib_stage_server(op_json, fake, cfg)
+            } else if op_kind == "sync" {
+                let res = exec_lib_sync(op_json, api, dirs.view_of(), mut libs, cfg)
+                sync_results.push(res)
+            }
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("requests")
+    let reqs = std.sync.Shared.with_mutex(cfg) { st => st.reqs.clone() }
+    write_recorded_reqs(reqs.view_of(), mut w)
+    w.key("sync_results")
+    w.begin_array()
+    for sr in move sync_results {
+        match sr {
+            .Ok(out) => write_lib_outcome(out, mut w)
+            .Err(e) => write_sync_error(e, mut w)
+        }
+    }
+    w.end_array()
+    w.key("server")
+    write_server_lib_state(fake, mut w)
+    w.end_object()
+    w.finish()
+}
+
+priv fn exec_lib_add_book(op_json: str, dirs: [str], mut libs: Vec<books.library.Library>) needs { std.sys.Fs } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(op_json).view_of())
+    let d: u64 = 0
+    let id = ""
+    let title = ""
+    let author: Option<str> = .None
+    let fmt_s = "Epub"
+    let chapters: Vec<books.book.Chapter> = []
+    let source: Option<books.book.Source> = .None
+    let added: u64 = 1_700_000_000
+    let cover_name: Option<str> = .None
+    let cover_b64: Option<str> = .None
+    let write_cover = true
+    let skip_book_file = false
+    let images: Vec<(str, Vec<u8>)> = []
+    let lead_b64: Option<str> = .None
+    let icon_b64: Option<str> = .None
+    let pos_ch: u64 = 0
+    let pos_frac: f32 = 0.0f32
+    let pos_at: u64 = 0
+    let inbox = false
+    let _ = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("d") { d = f.value.as_u64()? }
+            else if f.key_eq("id") { id = f.value.as_str()? }
+            else if f.key_eq("title") { title = f.value.as_str()? }
+            else if f.key_eq("author") { author = sync.read_opt_str(f.value)? }
+            else if f.key_eq("format") { fmt_s = f.value.as_str()? }
+            else if f.key_eq("added") { added = f.value.as_u64()? }
+            else if f.key_eq("cover_name") { cover_name = sync.read_opt_str(f.value)? }
+            else if f.key_eq("cover_b64") { cover_b64 = sync.read_opt_str(f.value)? }
+            else if f.key_eq("write_cover") { write_cover = f.value.as_bool()? }
+            else if f.key_eq("skip_book_file") { skip_book_file = f.value.as_bool()? }
+            else if f.key_eq("lead_b64") { lead_b64 = sync.read_opt_str(f.value)? }
+            else if f.key_eq("icon_b64") { icon_b64 = sync.read_opt_str(f.value)? }
+            else if f.key_eq("position_ch") { pos_ch = f.value.as_u64()? }
+            else if f.key_eq("position_frac") { pos_frac = f.value.as_f64()?.to_f32() }
+            else if f.key_eq("position_at") { pos_at = f.value.as_u64()? }
+            else if f.key_eq("inbox") { inbox = f.value.as_bool()? }
+            else if f.key_eq("chapters") {
+                let ccur = f.value
+                while ccur.next_elem()? is .Some(el) {
+                    let ecur = el
+                    let ct: Option<str> = .None
+                    let tx = ""
+                    while ecur.next_field()? is .Some(cf) {
+                        if cf.key_eq("title") { ct = sync.read_opt_str(cf.value)? }
+                        else if cf.key_eq("text") { tx = cf.value.as_str()? }
+                    }
+                    chapters.push(books.book.Chapter { title: ct, text: tx })
+                }
+            } else if f.key_eq("source") {
+                if !(f.value.kind()? is .Null) {
+                    let scur = f.value
+                    let su = ""
+                    let ss: Option<str> = .None
+                    let sp: Option<str> = .None
+                    let se: Option<str> = .None
+                    while scur.next_field()? is .Some(sf) {
+                        if sf.key_eq("url") { su = sf.value.as_str()? }
+                        else if sf.key_eq("site") { ss = sync.read_opt_str(sf.value)? }
+                        else if sf.key_eq("published") { sp = sync.read_opt_str(sf.value)? }
+                        else if sf.key_eq("excerpt") { se = sync.read_opt_str(sf.value)? }
+                    }
+                    source = .Some(books.book.Source { url: su, site: ss, published: sp, excerpt: se })
+                }
+            } else if f.key_eq("images") {
+                let icur = f.value
+                while icur.next_elem()? is .Some(el) {
+                    let ecur = el
+                    let nm = ""
+                    let b64 = ""
+                    while ecur.next_field()? is .Some(imf) {
+                        if imf.key_eq("name") { nm = imf.value.as_str()? }
+                        else if imf.key_eq("b64") { b64 = imf.value.as_str()? }
+                    }
+                    images.push((nm, sync.base64_decode(b64) ?? []))
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if d >= libs.len() { return }
+    let ldir = dirs[d].clone()
+    let fmt = books.book.Format.parse(fmt_s) ?? books.book.Format.Epub
+    let bid = books.book.BookId { value: id.clone() }
+    let book = books.book.Book {
+        id: bid.clone(),
+        title: title.clone(),
+        author: author.clone(),
+        format: fmt,
+        parser: books.book.PARSER,
+        chapters,
+        source,
+    }
+    if !skip_book_file {
+        let _ = try store_book_json(ldir, book)
+    }
+    if !images.is_empty() {
+        let img_dir = std.path.join(ldir, books.import.image_dir(bid))
+        let _ = try std.sys.Fs.make_dir_all(img_dir)
+        for pair in images {
+            let _ = try books.library.write_atomic(std.path.join(img_dir, pair.0), pair.1.view_of())
+        }
+    }
+    if write_cover {
+        if cover_name is .Some(cn) {
+            if cover_b64 is .Some(cb) {
+                let bytes = sync.base64_decode(cb) ?? []
+                let _ = try sync.write_atomic_mkdir(std.path.join(std.path.join(ldir, "covers"), cn), bytes.view_of())
+            }
+        }
+    }
+    let meta = books.library.Prepared.of(book)
+    if lead_b64 is .Some(lb) {
+        let bytes = sync.base64_decode(lb) ?? []
+        let r = try books.library.store_artwork(ldir, bid, books.import.Artwork.Lead, bytes.view_of())
+        if r is .Ok(rel) { meta.picture = rel }
+    }
+    if icon_b64 is .Some(ib) {
+        let bytes = sync.base64_decode(ib) ?? []
+        let r = try books.library.store_artwork(ldir, bid, books.import.Artwork.Icon, bytes.view_of())
+        if r is .Ok(rel) { meta.icon = rel }
+    }
+    let entry = books.library.Entry {
+        id: bid,
+        title,
+        author,
+        format: fmt,
+        position: books.book.Position { chapter: pos_ch, fraction: pos_frac },
+        added,
+        chapters: meta.chapters,
+        cover: cover_name,
+        opened: 0,
+        position_at: pos_at,
+        archived: 0,
+        site: meta.site,
+        words: meta.words,
+        excerpt: meta.excerpt,
+        picture: meta.picture,
+        icon: meta.icon,
+        inbox,
+        newsletter: meta.newsletter,
+    }
+    let _ = try libs[d].record(move entry)
+}
+
+priv fn exec_lib_add_cover(op_json: str, dirs: [str], mut libs: Vec<books.library.Library>) needs { std.sys.Fs, std.sys.Clock } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(op_json).view_of())
+    let d: u64 = 0
+    let id = ""
+    let cover_name = ""
+    let cover_b64 = ""
+    let write_cover = true
+    let _ = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("d") { d = f.value.as_u64()? }
+            else if f.key_eq("id") { id = f.value.as_str()? }
+            else if f.key_eq("cover_name") { cover_name = f.value.as_str()? }
+            else if f.key_eq("cover_b64") { cover_b64 = f.value.as_str()? }
+            else if f.key_eq("write_cover") { write_cover = f.value.as_bool()? }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if d >= libs.len() { return }
+    let ldir = dirs[d].clone()
+    let bid = books.book.BookId { value: id }
+    if libs[d].entry(bid) is .None { return }
+    if write_cover {
+        let bytes = sync.base64_decode(cover_b64) ?? []
+        let _ = try sync.write_atomic_mkdir(std.path.join(std.path.join(ldir, "covers"), cover_name), bytes.view_of())
+    }
+    let book = books.library.load(ldir, bid) ?? return
+    let prep = books.library.Prepared.of(book)
+    prep.cover = .Some(cover_name)
+    let _ = try libs[d].add(prep)
+}
+
+priv fn exec_lib_read(op_json: str, mut libs: Vec<books.library.Library>) needs { std.sys.Fs } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(op_json).view_of())
+    let d: u64 = 0
+    let id = ""
+    let chapter: u64 = 0
+    let fraction: f32 = 0.0f32
+    let at_ms: u64 = 0
+    let _ = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("d") { d = f.value.as_u64()? }
+            else if f.key_eq("id") { id = f.value.as_str()? }
+            else if f.key_eq("chapter") { chapter = f.value.as_u64()? }
+            else if f.key_eq("fraction") { fraction = f.value.as_f64()?.to_f32() }
+            else if f.key_eq("position_at") { at_ms = f.value.as_u64()? }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if d >= libs.len() { return }
+    let book = books.book.BookId { value: id }
+    let .Some(entry) = libs[d].entry(book) else { return }
+    let _ = try libs[d].take_position(book, books.book.Position { chapter, fraction }, entry.chapters, at_ms)
+}
+
+priv fn exec_lib_hl_add(op_json: str, mut libs: Vec<books.library.Library>) needs { std.sys.Fs } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(op_json).view_of())
+    let d: u64 = 0
+    let id = ""
+    let to_add: Vec<books.highlights.Highlight> = []
+    let _ = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("d") { d = f.value.as_u64()? }
+            else if f.key_eq("id") { id = f.value.as_str()? }
+            else if f.key_eq("highlights") {
+                let hcur = f.value
+                while hcur.next_elem()? is .Some(el) {
+                    let ecur = el
+                    let ch: u64 = 0
+                    let st: u64 = 0
+                    let en: u64 = 0
+                    let wd = ""
+                    let md: u64 = 0
+                    while ecur.next_field()? is .Some(hf) {
+                        if hf.key_eq("chapter") { ch = hf.value.as_u64()? }
+                        else if hf.key_eq("start") { st = hf.value.as_u64()? }
+                        else if hf.key_eq("end") { en = hf.value.as_u64()? }
+                        else if hf.key_eq("words") { wd = hf.value.as_str()? }
+                        else if hf.key_eq("made") { md = hf.value.as_u64()? }
+                    }
+                    to_add.push(books.highlights.Highlight { chapter: ch, start: st, end: en, words: wd, made: md })
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if d >= libs.len() { return }
+    let bid = books.book.BookId { value: id }
+    if libs[d].entry(bid) is .None { return }
+    let cur_hls = libs[d].highlights(bid)
+    for h in to_add {
+        let dup = for x in cur_hls {
+            if sync.highlight_same(x, h) { break true }
+        } else { false }
+        if !dup { cur_hls.push(h.clone()) }
+    }
+    sync.sort_highlights(mut cur_hls)
+    let _ = try libs[d].set_highlights(bid, cur_hls.view_of())
+}
+
+priv fn exec_lib_hl_remove(op_json: str, mut libs: Vec<books.library.Library>) needs { std.sys.Fs } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(op_json).view_of())
+    let d: u64 = 0
+    let id = ""
+    let idx: u64 = 0
+    let _ = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("d") { d = f.value.as_u64()? }
+            else if f.key_eq("id") { id = f.value.as_str()? }
+            else if f.key_eq("idx") { idx = f.value.as_u64()? }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if d >= libs.len() { return }
+    let bid = books.book.BookId { value: id }
+    if libs[d].entry(bid) is .None { return }
+    let cur_hls = libs[d].highlights(bid)
+    if cur_hls.is_empty() { return }
+    let rm = idx % cur_hls.len()
+    let next: Vec<books.highlights.Highlight> = []
+    let i: u64 = 0
+    for h in cur_hls {
+        if i != rm { next.push(h.clone()) }
+        i += 1
+    }
+    let _ = try libs[d].set_highlights(bid, next.view_of())
+}
+
+priv fn exec_lib_archive(op_json: str, mut libs: Vec<books.library.Library>) needs { std.sys.Fs, std.sys.Clock } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(op_json).view_of())
+    let d: u64 = 0
+    let id = ""
+    let archived = false
+    let _ = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("d") { d = f.value.as_u64()? }
+            else if f.key_eq("id") { id = f.value.as_str()? }
+            else if f.key_eq("archived") { archived = f.value.as_bool()? }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if d >= libs.len() { return }
+    let _ = try libs[d].set_archived(books.book.BookId { value: id }, archived)
+}
+
+priv fn exec_lib_move_inbox(op_json: str, mut libs: Vec<books.library.Library>) needs { std.sys.Fs } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(op_json).view_of())
+    let d: u64 = 0
+    let id = ""
+    let inbox = false
+    let _ = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("d") { d = f.value.as_u64()? }
+            else if f.key_eq("id") { id = f.value.as_str()? }
+            else if f.key_eq("inbox") { inbox = f.value.as_bool()? }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if d >= libs.len() { return }
+    let _ = try libs[d].set_inbox(books.book.BookId { value: id }, inbox)
+}
+
+priv fn exec_lib_corrupt_local(op_json: str, dirs: [str], mut libs: Vec<books.library.Library>) needs { std.sys.Fs } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(op_json).view_of())
+    let d: u64 = 0
+    let id = ""
+    let kind = ""
+    let _ = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("d") { d = f.value.as_u64()? }
+            else if f.key_eq("id") { id = f.value.as_str()? }
+            else if f.key_eq("kind") { kind = f.value.as_str()? }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if d >= libs.len() { return }
+    let ldir = dirs[d].clone()
+    let bid = books.book.BookId { value: id }
+    if kind == "delete_icon" {
+        if libs[d].entry(bid) is .Some(e) {
+            if libs[d].icon_path(e) is .Some(p) { let _ = try std.sys.Fs.remove(p) }
+        }
+    } else if kind == "delete_lead" {
+        if libs[d].entry(bid) is .Some(e) {
+            if libs[d].picture_path(e) is .Some(p) { let _ = try std.sys.Fs.remove(p) }
+        }
+    } else if kind == "delete_book_file" {
+        let _ = try std.sys.Fs.remove(books.library.book_path(ldir, bid))
+    } else if kind == "delete_cover_file" {
+        if libs[d].entry(bid) is .Some(e) {
+            if libs[d].cover_path(e) is .Some(p) { let _ = try std.sys.Fs.remove(p) }
+        }
+    } else if kind == "oversize_book" {
+        if libs[d].entry(bid) is .Some(_) {
+            let big = Vec.zeroed_u8(sync.MAX_FILE_BYTES + 1)
+            let _ = try books.library.write_atomic(books.library.book_path(ldir, bid), big.view_of())
+        }
+    } else if kind == "age_receipt" {
+        let folder = std.path.join(ldir, books.import.image_dir(bid))
+        let rpath = std.path.join(folder, "artwork-sync.json")
+        let read_r = try std.sys.Fs.read(rpath)
+        if read_r is .Ok(raw) {
+            let rcur = std.json.Cursor.new(raw.view_of())
+            let pic: Option<str> = .None
+            let ic: Option<str> = .None
+            let _ = try {
+                while rcur.next_field()? is .Some(f) {
+                    if f.key_eq("picture") { pic = sync.read_opt_str(f.value)? }
+                    else if f.key_eq("icon") { ic = sync.read_opt_str(f.value)? }
+                }
+                true
+            } catch { std.json.Bad { .. } => false }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            sync.write_opt_str(mut w, "picture", pic)
+            sync.write_opt_str(mut w, "icon", ic)
+            w.field_u64("checked", 1)
+            w.end_object()
+            let _ = try books.library.write_atomic(rpath, std.bytes.of_str(w.finish()).view_of())
+        }
+    } else if kind == "crash_drop_index" {
+        // Crash between writing parsed book/images and saving library.json.
+        let _ = try std.sys.Fs.remove(std.path.join(ldir, "library.json"))
+        let open_r = try books.library.Library.open(ldir)
+        if open_r is .Ok(reopened) {
+            libs[d] = reopened
+        }
+    }
+}
+
+priv fn exec_lib_stage_server(
+    op_json: str,
+    fake: sync.Fake,
+    cfg: std.sync.Shared<std.sync.Mutex<LibFaultConfig>>,
+) needs { std.sys.Fs } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(op_json).view_of())
+    let kind = ""
+    let id = ""
+    let title: Option<str> = .None
+    let author: Option<str> = .None
+    let site: Option<str> = .None
+    let category = "epub"
+    let destination = "queue"
+    let source = "save"
+    let url = ""
+    let state_s = "waiting"
+    let file_b64: Option<str> = .None
+    let file_key = ""
+    let other_json = ""
+    let remote_imgs: Vec<(str, Vec<u8>)> = []
+    let _ = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("kind") { kind = f.value.as_str()? }
+            else if f.key_eq("id") { id = f.value.as_str()? }
+            else if f.key_eq("title") { title = sync.read_opt_str(f.value)? }
+            else if f.key_eq("author") { author = sync.read_opt_str(f.value)? }
+            else if f.key_eq("site") { site = sync.read_opt_str(f.value)? }
+            else if f.key_eq("category") { category = f.value.as_str()? }
+            else if f.key_eq("destination") { destination = f.value.as_str()? }
+            else if f.key_eq("source") { source = f.value.as_str()? }
+            else if f.key_eq("url") { url = f.value.as_str()? }
+            else if f.key_eq("state") { state_s = f.value.as_str()? }
+            else if f.key_eq("file_b64") { file_b64 = sync.read_opt_str(f.value)? }
+            else if f.key_eq("file_key") { file_key = f.value.as_str()? }
+            else if f.key_eq("other_json") { other_json = f.value.as_str()? }
+            else if f.key_eq("remote_images") {
+                let rcur = f.value
+                while rcur.next_elem()? is .Some(el) {
+                    let ecur = el
+                    let iu = ""
+                    let ib = ""
+                    while ecur.next_field()? is .Some(rf) {
+                        if rf.key_eq("url") { iu = rf.value.as_str()? }
+                        else if rf.key_eq("b64") { ib = rf.value.as_str()? }
+                    }
+                    remote_imgs.push((iu, sync.base64_decode(ib) ?? []))
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+
+    if !remote_imgs.is_empty() {
+        std.sync.Shared.with_mutex(cfg) { mut st =>
+            for pair in remote_imgs {
+                st.remote_images.insert(pair.0.clone(), pair.1.clone())
+            }
+        }
+    }
+
+    if kind == "inbox" {
+        fake.with { mut s =>
+            if file_b64 is .Some(b64) {
+                s.files.insert("inbox/$id", b64.clone())
+            }
+            s.inbox.push(sync.FakeInboxItem {
+                readwise_id: id.clone(),
+                title: title.clone() ?? "",
+                category: category.clone(),
+                state: state_s.clone(),
+            })
+        }
+    } else if kind == "incoming" {
+        fake.with { mut s =>
+            if file_b64 is .Some(b64) {
+                s.files.insert("incoming/$id", b64.clone())
+            }
+            s.incoming.push(sync.FakeIncomingItem {
+                id: id.clone(),
+                source: source.clone(),
+                destination: destination.clone(),
+                url: url.clone(),
+                title: title.clone(),
+                author: author.clone(),
+                site: site.clone(),
+                state: state_s.clone(),
+            })
+        }
+    } else if kind == "impostor_book" {
+        fake.with { mut s =>
+            s.books.insert(id.clone(), sync.FakeBookRow {
+                title: title.clone() ?? "Impostor",
+                format: "Epub",
+                chapters: 1,
+                added: 1_700_000_000,
+            })
+            s.files.insert("book/$id", sync.base64_encode(std.bytes.of_str(other_json).view_of()))
+        }
+    } else if kind == "delete_server_file" {
+        fake.with { mut s => let _ = s.files.remove(file_key) }
+    } else if kind == "put_server_file" {
+        if file_b64 is .Some(b64) {
+            fake.with { mut s => s.files.insert(file_key.clone(), b64.clone()) }
+        }
+    }
+}
+
+priv fn exec_lib_sync(
+    op_json: str,
+    api: sync.Api,
+    dirs: [str],
+    mut libs: Vec<books.library.Library>,
+    cfg: std.sync.Shared<std.sync.Mutex<LibFaultConfig>>,
+) -> Result<sync.LibraryOutcome, sync.Error> needs { sync.Transport, host.Hash, std.sys.Random, books.import.PdfParser, books.import.ArticleParser, books.import.ImageFetcher, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(op_json).view_of())
+    let d: u64 = 0
+    let fault_step: u64 = 0
+    let fault_kind = ""
+    let listing_quirk = ""
+    let no_hl_404 = false
+    let full_disk = false
+    let do_apply = true
+    let _ = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("d") { d = f.value.as_u64()? }
+            else if f.key_eq("fault_step") { fault_step = f.value.as_u64()? }
+            else if f.key_eq("fault_kind") { fault_kind = f.value.as_str()? }
+            else if f.key_eq("listing_quirk") { listing_quirk = f.value.as_str()? }
+            else if f.key_eq("no_highlights_404") { no_hl_404 = f.value.as_bool()? }
+            else if f.key_eq("full_disk") { full_disk = f.value.as_bool()? }
+            else if f.key_eq("apply") { do_apply = f.value.as_bool()? }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+
+    if d >= libs.len() { return .Err(sync.Error.Local { message: "bad device" }) }
+    let ldir = dirs[d].clone()
+
+    std.sync.Shared.with_mutex(cfg) { mut st =>
+        st.fault_step = fault_step
+        st.step_count = 0
+        st.fault_kind = fault_kind.clone()
+        st.listing_quirk = listing_quirk.clone()
+        st.no_highlights_404 = no_hl_404
+    }
+
+    if full_disk {
+        chmod_tree(ldir, "a-w")
+    }
+    let res = try sync.library_sync(api, ldir)
+    if full_disk {
+        chmod_tree(ldir, "u+w")
+    }
+
+    std.sync.Shared.with_mutex(cfg) { mut st =>
+        st.fault_step = 0
+        st.fault_kind = ""
+        st.listing_quirk = ""
+        st.no_highlights_404 = false
+    }
+
+    match move res {
+        .Ok(out) => {
+            if do_apply {
+                let lib = libs[d].clone()
+                apply_lib_outcome(mut lib, out.clone())
+                libs[d] = lib
+                if !out.settled.is_empty() {
+                    let _ = try sync.library_settle(api, out.settled.view_of())
+                }
+            }
+            .Ok(out)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mode E: Account & OAuth differential checks (`account_seq`)
+// ---------------------------------------------------------------------------
+
+priv struct AccountMockState {
+    reqs: Vec<RecordedReq> = []
+    scripted: Vec<(u16, Vec<u8>, bool)> = []
+    pos: u64 = 0
+}
+
+priv layer ScriptedTransport(st: std.sync.Shared<std.sync.Mutex<AccountMockState>>): sync.Transport {
+    fn send(method: sync.Method, url: str, headers: [host.Header], body_type: Option<str>, body: [u8]) -> sync.Response fails { sync.Error } {
+        let auth: Option<str> = .None
+        for h in headers {
+            if std.text.ascii_lower_str(h.name.clone()) == "authorization" {
+                auth = .Some(h.value.clone())
+                break
+            }
+        }
+        let entry = RecordedReq {
+            method: method.as_str(),
+            url: url.clone(),
+            auth,
+            ct: body_type.clone(),
+            body_b64: sync.base64_encode(body),
+        }
+        let item = std.sync.Shared.with_mutex(st) { mut s =>
+            s.reqs.push(entry)
+            if s.pos < s.scripted.len() {
+                let r = s.scripted[s.pos].clone()
+                s.pos += 1
+                r
+            } else {
+                (500u16, std.bytes.of_str("{\"error\":\"no scripted response\"}"), false)
+            }
+        }
+        if item.2 { fail sync.Error.Offline }
+        sync.Response { status: item.0, body: item.1 }
+    }
+}
+
+pub fn handle_account_seq(line: str) -> str needs { host.Hash, host.Random } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    let kind = ""
+    let server = ""
+    let redirect = ""
+    let client_name = ""
+    let callback = ""
+    let client_id = ""
+    let refresh_token = ""
+    let scripted: Vec<(u16, Vec<u8>, bool)> = []
+    let pairs: Vec<(str, str)> = []
+    let raw_decode = ""
+    let verifier = ""
+    let _ = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("kind") { kind = f.value.as_str()? }
+            else if f.key_eq("server") { server = f.value.as_str()? }
+            else if f.key_eq("redirect") { redirect = f.value.as_str()? }
+            else if f.key_eq("client_name") { client_name = f.value.as_str()? }
+            else if f.key_eq("callback") { callback = f.value.as_str()? }
+            else if f.key_eq("client_id") { client_id = f.value.as_str()? }
+            else if f.key_eq("refresh_token") { refresh_token = f.value.as_str()? }
+            else if f.key_eq("raw_decode") { raw_decode = f.value.as_str()? }
+            else if f.key_eq("verifier") { verifier = f.value.as_str()? }
+            else if f.key_eq("scripted") {
+                let scur = f.value
+                while scur.next_elem()? is .Some(el) {
+                    let ecur = el
+                    let status: u16 = 200u16
+                    let body = ""
+                    let off = false
+                    while ecur.next_field()? is .Some(sf) {
+                        if sf.key_eq("status") { status = sf.value.as_u64()?.to_u16() }
+                        else if sf.key_eq("body") { body = sf.value.as_str()? }
+                        else if sf.key_eq("offline") { off = sf.value.as_bool()? }
+                    }
+                    scripted.push((status, std.bytes.of_str(body), off))
+                }
+            } else if f.key_eq("pairs") {
+                let pcur = f.value
+                while pcur.next_elem()? is .Some(el) {
+                    let acur = el
+                    let k = match acur.next_elem()? { .Some(c) => c.as_str()?, .None => "" }
+                    let v = match acur.next_elem()? { .Some(c) => c.as_str()?, .None => "" }
+                    pairs.push((k, v))
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+
+    if kind == "query_codec" {
+        let encoded = sync.encode_query(pairs.view_of())
+        let parsed = sync.parse_params("inkling://cb?$encoded")
+        let decoded = sync.decode_query_component(raw_decode)
+        let chal = sync.pkce_challenge(verifier)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("encoded", encoded)
+        w.key("parsed")
+        w.begin_array()
+        for p in parsed {
+            w.begin_array()
+            w.str(p.0)
+            w.str(p.1)
+            w.end_array()
+        }
+        w.end_array()
+        w.field_str("decoded", decoded)
+        w.field_str("challenge", chal)
+        w.end_object()
+        return w.finish()
+    }
+
+    let st = std.sync.Shared.new_mutex(AccountMockState { scripted })
+    defer std.sync.Shared.release_mutex(move st)
+
+    let w = std.json.Writer.new()
+    provide { ScriptedTransport(st) } {
+        if kind == "begin_finish" {
+            let b_res = try sync.begin_sign_in(server, redirect, client_name)
+            w.begin_object()
+            match b_res {
+                .Err(e) => {
+                    w.field_str("stage", "begin")
+                    w.key("error")
+                    write_sync_error(e, mut w)
+                }
+                .Ok(begun) => {
+                    let qs = sync.parse_params(begun.url)
+                    let state_val = sync.find_param(qs.view_of(), "state") ?? ""
+                    let cb = callback.replace("__STATE__", state_val)
+                    w.field_str("authorize_url", begun.url)
+                    let f_res = try begun.finish(cb)
+                    match f_res {
+                        .Ok(si) => {
+                            w.field_str("stage", "ok")
+                            w.field_str("server", si.server)
+                            w.field_str("client_id", si.client_id)
+                            w.field_str("refresh_token", si.refresh_token)
+                            w.field_str("agents_address", si.agents_address())
+                        }
+                        .Err(e) => {
+                            w.field_str("stage", "finish")
+                            w.key("error")
+                            write_sync_error(e, mut w)
+                        }
+                    }
+                }
+            }
+            w.key("requests")
+            let reqs = std.sync.Shared.with_mutex(st) { s => s.reqs.clone() }
+            write_recorded_reqs(reqs.view_of(), mut w)
+            w.end_object()
+        } else if kind == "refresh" {
+            let si = sync.SignIn { server, client_id, refresh_token }
+            let t_res = try si.token()
+            w.begin_object()
+            match t_res {
+                .Ok(tok) => {
+                    w.field_bool("ok", true)
+                    w.field_str("access_token", tok)
+                    w.field_str("refresh_token", si.refresh_token)
+                }
+                .Err(e) => {
+                    w.field_bool("ok", false)
+                    w.field_str("refresh_token", si.refresh_token)
+                    w.key("error")
+                    write_sync_error(e, mut w)
+                }
+            }
+            w.key("requests")
+            let reqs = std.sync.Shared.with_mutex(st) { s => s.reqs.clone() }
+            write_recorded_reqs(reqs.view_of(), mut w)
+            w.end_object()
+        } else {
+            w.begin_object()
+            w.field_str("error", "unknown_account_kind")
+            w.end_object()
+        }
+    }
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Mode F: SyncClient differential checks (`client_seq`)
+// ---------------------------------------------------------------------------
+
+priv struct ClientFaultState {
+    reqs: Vec<RecordedReq> = []
+    rotate_to: Option<str> = .None
+    return_401: bool = false
+    fail_readwise_once: bool = false
+    fail_settle_once: bool = false
+}
+
+priv layer ClientMockTransport(
+    fake: sync.Fake,
+    st: std.sync.Shared<std.sync.Mutex<ClientFaultState>>,
+): sync.Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: sync.Method, url: str, headers: [host.Header], body_type: Option<str>, body: [u8]) -> sync.Response fails { sync.Error } {
+        let auth: Option<str> = .None
+        for h in headers {
+            if std.text.ascii_lower_str(h.name.clone()) == "authorization" {
+                auth = .Some(h.value.clone())
+                break
+            }
+        }
+        let entry = RecordedReq {
+            method: method.as_str(),
+            url: url.clone(),
+            auth,
+            ct: body_type.clone(),
+            body_b64: sync.base64_encode(body),
+        }
+        let (rot, force401, drop_rw, fail_settle) = std.sync.Shared.with_mutex(st) { mut s =>
+            s.reqs.push(entry)
+            let drw = if s.fail_readwise_once && method == sync.Method.Get && url.ends_with("/v1/readwise") {
+                s.fail_readwise_once = false
+                true
+            } else { false }
+            let fset = if s.fail_settle_once && method == sync.Method.Post && url.contains("/v1/incoming/") {
+                s.fail_settle_once = false
+                true
+            } else { false }
+            (s.rotate_to.clone(), s.return_401, drw, fset)
+        }
+        if drop_rw { fail sync.Error.Offline }
+        if fail_settle {
+            return sync.Response { status: 500u16, body: [] }
+        }
+        if force401 && url.contains("/v1/") {
+            return sync.Response { status: 401u16, body: b"{\"error\":\"invalid_token\"}" }
+        }
+        if method == sync.Method.Post && url.ends_with("/oauth/token") {
+            if rot is .Some(new_rt) {
+                let form = sync.parse_params("?${sync.utf8_lossy(body)}")
+                if sync.find_param(form.view_of(), "grant_type") == .Some("refresh_token") {
+                    return sync.Response {
+                        status: 200u16,
+                        body: std.bytes.of_str("{\"access_token\":\"fake-access\",\"refresh_token\":\"$new_rt\",\"token_type\":\"bearer\"}"),
+                    }
+                }
+            }
+        }
+        sync.fake_handle_request(fake, method, url, headers, body)?
+    }
+}
+
+pub fn handle_client_seq(line: str) -> str needs { host.Hash, host.Random, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    let root = ""
+    let scenario = ""
+    let _ = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("root") { root = f.value.as_str()? }
+            else if f.key_eq("scenario") { scenario = f.value.as_str()? }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+
+    let fake = sync.Fake.memory()
+    defer fake.close()
+    let fst = std.sync.Shared.new_mutex(ClientFaultState {})
+    defer std.sync.Shared.release_mutex(move fst)
+    let k0 = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move k0)
+    let k1 = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move k1)
+
+    let d0 = std.path.join(root, "c0")
+    let d1 = std.path.join(root, "c1")
+    let lib0 = books.library.Library.open(std.path.join(d0, "library")) ?? return "{\"error\":\"lib0\"}"
+    let lib1 = books.library.Library.open(std.path.join(d1, "library")) ?? return "{\"error\":\"lib1\"}"
+    let docs0 = core.documents.Documents.new(d0)
+    let docs1 = core.documents.Documents.new(d1)
+    let c0 = sync.SyncClient.open_fake(d0, "mac")
+    let c1 = sync.SyncClient.open_fake(d1, "phone")
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+
+    provide { ClientMockTransport(fake, fst), sync.TransportImageFetcher, UnreadablePdfParser, importing.Article } {
+        // Sign in c0 and c1.
+        provide { core.store.MemoryKeys(k0) } {
+            let s = c0.begin_sign_in("inkling://cb", "mac") ?? return "{\"error\":\"begin0\"}"
+            let cb = c0.fake_callback_url(s.url()) ?? ""
+            let _ = try c0.finish_sign_in(s, cb)
+            s.close()
+        }
+        provide { core.store.MemoryKeys(k1) } {
+            let s = c1.begin_sign_in("inkling://cb", "phone") ?? return "{\"error\":\"begin1\"}"
+            let cb = c1.fake_callback_url(s.url()) ?? ""
+            let _ = try c1.finish_sign_in(s, cb)
+            s.close()
+        }
+
+        if scenario == "open_held_and_remerge" {
+            // 1. Seed docs + book on c0, sync to c1.
+            let _ = try docs0.write("docA", "Alpha")
+            let _ = try docs0.write("docB", "Beta")
+            let bid = books.import.book_id(b"ClientBook")
+            let bk = books.book.Book {
+                id: bid.clone(),
+                title: "ClientBook",
+                author: .None,
+                format: books.book.Format.Epub,
+                parser: books.book.PARSER,
+                chapters: [books.book.Chapter { title: .None, text: "One two three four five." }],
+                source: .None,
+            }
+            let _ = try lib0.insert(bk)
+            provide { core.store.MemoryKeys(k0) } {
+                let f0 = try c0.fetch()
+                if f0 is .Ok(p) { let _ = try c0.apply(mut p, mut lib0, .None, []) }
+            }
+            provide { core.store.MemoryKeys(k1) } {
+                let f1 = try c1.fetch()
+                if f1 is .Ok(p) { let _ = try c1.apply(mut p, mut lib1, .None, []) }
+            }
+
+            // 2. Delete docA, edit docB, add highlight h_remote on c0 and sync.
+            let _ = try docs0.remove("docA")
+            let _ = try docs0.write("docB", "Beta v2")
+            let h_remote = books.highlights.Highlight { chapter: 0, start: 0, end: 3, words: "One", made: 100 }
+            let _ = try lib0.set_highlights(bid, [h_remote.clone()])
+            provide { core.store.MemoryKeys(k0) } {
+                let f0b = try c0.fetch()
+                if f0b is .Ok(p) { let _ = try c0.apply(mut p, mut lib0, .None, []) }
+            }
+
+            // 3. c1 fetches, THEN concurrently adds local highlight h_local BEFORE apply!
+            // Also apply protects open_doc=docA and held_docs=[docB].
+            provide { core.store.MemoryKeys(k1) } {
+                let f1b = try c1.fetch()
+                if f1b is .Ok(p) {
+                    let h_local = books.highlights.Highlight { chapter: 0, start: 4, end: 7, words: "two", made: 200 }
+                    let _ = try lib1.set_highlights(bid, [h_local.clone()])
+                    let r_res = try c1.apply(mut p, mut lib1, .Some("docA"), ["docB"])
+                    if r_res is .Ok(r) {
+                        w.field_u64("protected_touched", r.touched_docs.len())
+                        w.field_u64("highlights_updated", r.highlights_updated.to_u64())
+                    }
+                    // Second apply on same PendingSync must fail Sync.
+                    let dup = try c1.apply(mut p, mut lib1, .None, [])
+                    w.field_bool("double_apply_err", dup is .Err(sync.ClientError.Sync { .. }))
+                }
+                w.field_str("docA_after_protected", docs1.read("docA") ?? "")
+                w.field_str("docB_after_protected", docs1.read("docB") ?? "")
+                w.field_u64("remerged_hl_count", lib1.highlights(bid).len())
+                // Now unprotect and apply.
+                let f1c = try c1.fetch()
+                if f1c is .Ok(p2) {
+                    let a1c = try c1.apply(mut p2, mut lib1, .None, [])
+                    if a1c is .Ok(r2) {
+                        w.field_u64("unprotected_touched", r2.touched_docs.len())
+                    }
+                }
+                w.field_bool("docA_exists_final", std.sys.Fs.exists(docs1.path("docA") ?? "") ?? false)
+                w.field_str("docB_final", docs1.read("docB") ?? "")
+            }
+        } else if scenario == "rotation_and_signout" {
+            // 1. Rotate refresh token during fetch; verify save_rotated persists it for same client.
+            std.sync.Shared.with_mutex(fst) { mut s => s.rotate_to = .Some("rotated-rt-1") }
+            provide { core.store.MemoryKeys(k0) } {
+                let f0 = try c0.fetch()
+                if f0 is .Ok(p) {
+                    let _ = try c0.apply(mut p, mut lib0, .None, [])
+                }
+                let after_rot = sync.SignIn.load()
+                w.field_str("after_same_client_rot", match after_rot { .Some(si) => si.refresh_token, .None => "" })
+
+                // 2. Rotate during fetch, but user signs in with a DIFFERENT client_id before apply:
+                // save_rotated MUST NOT clobber the newer client_id!
+                std.sync.Shared.with_mutex(fst) { mut s => s.rotate_to = .Some("stale-rt-2") }
+                let f0b = try c0.fetch()
+                if f0b is .Ok(p2) {
+                    let newer = sync.SignIn { server: sync.FAKE_SERVER, client_id: "brand-new-client", refresh_token: "fresh-rt" }
+                    let _ = try newer.save()
+                    let _ = try c0.apply(mut p2, mut lib0, .None, [])
+                }
+                let after_diff = sync.SignIn.load()
+                w.field_str("after_diff_client_cid", match after_diff { .Some(si) => si.client_id, .None => "" })
+                w.field_str("after_diff_client_rt", match after_diff { .Some(si) => si.refresh_token, .None => "" })
+
+                // 3. Rotate during fetch, user signs out before apply -> save_rotated MUST NOT re-insert!
+                let restored = sync.SignIn { server: sync.FAKE_SERVER, client_id: "fake-client-1", refresh_token: "fake-refresh" }
+                let _ = try restored.save()
+                std.sync.Shared.with_mutex(fst) { mut s => s.rotate_to = .Some("zombie-rt") }
+                let f0c = try c0.fetch()
+                if f0c is .Ok(p3) {
+                    let _ = try c0.sign_out()
+                    let _ = try c0.apply(mut p3, mut lib0, .None, [])
+                }
+                w.field_bool("signed_in_after_signout_apply", c0.is_signed_in())
+
+                // 4. 401 during fetch removes credentials from key store.
+                let _ = try restored.save()
+                std.sync.Shared.with_mutex(fst) { mut s =>
+                    s.rotate_to = .None
+                    s.return_401 = true
+                }
+                let f401 = try c0.fetch()
+                w.field_bool("fetch_401_signed_out", f401 is .Err(sync.ClientError.SignedOut))
+                w.field_bool("signed_in_after_401", c0.is_signed_in())
+            }
+        } else if scenario == "readwise_offline_and_apis" {
+            let words = "The tide came in slowly over the flats, and the birds lifted as it reached them. "
+            let body = "$words$words$words$words$words$words$words$words"
+            let html = "<!doctype html><html><head><title>Safe Save</title></head><body><article><h1>Safe Save</h1><p>$body</p></article></body></html>"
+            let _ = fake.stage_incoming("save", "queue", "https://shore.example/safe", .Some("Safe Save"), std.bytes.of_str(html).view_of())
+            std.sync.Shared.with_mutex(fst) { mut s => s.fail_readwise_once = true }
+            provide { core.store.MemoryKeys(k0) } {
+                let first = try c0.fetch()
+                w.field_bool("first_fetch_err", first is .Err(_))
+                let f2 = try c0.fetch()
+                if f2 is .Ok(p2) {
+                    let a2 = try c0.apply(mut p2, mut lib0, .None, [])
+                    if a2 is .Ok(rep) {
+                        w.field_u64("recovered_imported", rep.imported_count.to_u64())
+                    }
+                }
+                let rw_on = c0.connect_readwise("rw-tok") ?? false
+                let f = try c0.follow_feed("https://example.com/feed.xml")
+                let feed_count = (c0.feeds() ?? []).len()
+                if f is .Ok(fd) { let _ = try c0.unfollow_feed(fd.id) }
+                let after_unfollow = (c0.feeds() ?? []).len()
+                let saved = try c0.save_url("https://example.com/p", .Some(html))
+                let rw_off = c0.disconnect_readwise() ?? true
+                w.field_bool("rw_on", rw_on)
+                w.field_u64("feed_count", feed_count)
+                w.field_u64("after_unfollow", after_unfollow)
+                w.field_bool("saved_ok", saved is .Ok(_))
+                w.field_bool("rw_off", rw_off)
+            }
+        } else if scenario == "keep_failed_imports_and_refused_settle" {
+            let words = "The tide came in slowly over the flats, and the birds lifted as it reached them. "
+            let body = "$words$words$words$words$words$words$words$words"
+            let html = "<!doctype html><html><head><title>Tide</title></head><body><article><h1>Tide</h1><p>$body</p></article></body></html>"
+            let _ = fake.stage_incoming("save", "queue", "https://shore.example/tide", .Some("Tide"), std.bytes.of_str(html).view_of())
+            let _ = fake.stage_incoming("save", "queue", "https://shore.example/empty", .Some("Empty"), std.bytes.of_str("<html></html>").view_of())
+            fake.stage_upload("9", "epub", std.bytes.of_str("no book").view_of())
+
+            let ldir = std.path.join(d0, "library")
+            let orig_blk = std.path.join(ldir, "originals")
+            let inc_blk = std.path.join(ldir, "incoming")
+            let _ = try std.sys.Fs.write(orig_blk, [])
+            let _ = try std.sys.Fs.write(inc_blk, [])
+
+            provide { core.store.MemoryKeys(k0) } {
+                // 1. Blocked dirs: valid article & upload wait, empty html fails.
+                let f_blk = try c0.fetch()
+                if f_blk is .Ok(p_blk) {
+                    let _ = try c0.apply(mut p_blk, mut lib0, .None, [])
+                }
+                let st_blk = fake.with { s => "${s.inbox[0].state},${s.incoming[0].state},${s.incoming[1].state}" }
+                w.field_str("states_after_blocked_dirs", st_blk)
+
+                let _ = try std.sys.Fs.remove(orig_blk)
+                let _ = try std.sys.Fs.remove(inc_blk)
+
+                // 2. Quit between fetch and apply: drop PendingSync without calling apply.
+                let _dropped = try c0.fetch()
+                let st_after_quit = fake.with { s => "${s.inbox[0].state},${s.incoming[0].state}" }
+                w.field_str("states_after_quit", st_after_quit)
+
+                // 3. Index write blocked twice by directory: apply fails, in-memory entry rolled back, no temp files.
+                let idx_path = std.path.join(ldir, "library.json")
+                let blocked_errs: u64 = 0
+                let max_mem_entries: u64 = 0
+                let tmp_leftovers: u64 = 0
+                for _ in 0u64..2u64 {
+                    let f_i = try c0.fetch()
+                    if f_i is .Ok(p_i) {
+                        let kept: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(idx_path)?) } catch { std.sys.IoError { .. } => .None }
+                        let _ = try std.sys.Fs.remove(idx_path)
+                        let _ = try std.sys.Fs.make_dir_all(idx_path)
+                        let a_i = try c0.apply(mut p_i, mut lib0, .None, [])
+                        if a_i is .Err(_) { blocked_errs += 1 }
+                        if lib0.entries().len > max_mem_entries { max_mem_entries = lib0.entries().len }
+                        let items = try { std.sys.Fs.list(ldir)? } catch { std.sys.IoError { .. } => [] }
+                        for it in items {
+                            if it.name.ends_with(".tmp") { tmp_leftovers += 1 }
+                        }
+                        let _ = try std.sys.Fs.remove_tree(idx_path)
+                        if kept is .Some(kb) { let _ = try std.sys.Fs.write(idx_path, kb) }
+                    }
+                }
+                w.field_u64("index_blocked_errs", blocked_errs)
+                w.field_u64("mem_entries_after_failed_index", max_mem_entries)
+                w.field_u64("tmp_leftovers", tmp_leftovers)
+
+                // 4. Unblocked: fetch + apply succeeds; server STILL has waiting until next fetch.
+                let f_ok = try c0.fetch()
+                let imp1: u64 = 0
+                if f_ok is .Ok(p_ok) {
+                    let a_ok = try c0.apply(mut p_ok, mut lib0, .None, [])
+                    if a_ok is .Ok(rep) { imp1 = rep.imported_count.to_u64() }
+                }
+                w.field_u64("imported_on_unblock", imp1)
+                let dl_res = try books.library.Library.open(ldir)
+                let disk_count = match dl_res {
+                    .Ok(dl) => dl.entries().len
+                    .Err(_) => 0u64
+                }
+                w.field_u64("disk_entries_after_unblock", disk_count)
+                w.field_str("state_before_settle_fetch", fake.with { s => s.incoming[0].state.clone() })
+
+                // 5. Server refuses settlement once with 500: docs still sync, article NOT re-imported.
+                let _ = try docs0.write("note_during_500", "Still syncs.")
+                std.sync.Shared.with_mutex(fst) { mut s => s.fail_settle_once = true }
+                let f_ref = try c0.fetch()
+                let imp_during_500: u64 = 99
+                if f_ref is .Ok(p_ref) {
+                    let a_ref = try c0.apply(mut p_ref, mut lib0, .None, [])
+                    if a_ref is .Ok(rep) { imp_during_500 = rep.imported_count.to_u64() }
+                }
+                w.field_u64("imported_during_500", imp_during_500)
+                w.field_u64("docs_synced_during_500", fake.with { s => s.documents.len() })
+                w.field_str("state_after_500", fake.with { s => s.incoming[0].state.clone() })
+
+                // 6. Next fetch retries settlement and server marks it imported.
+                let f_fin = try c0.fetch()
+                let imp_final: u64 = 99
+                if f_fin is .Ok(p_fin) {
+                    let a_fin = try c0.apply(mut p_fin, mut lib0, .None, [])
+                    if a_fin is .Ok(rep) { imp_final = rep.imported_count.to_u64() }
+                }
+                w.field_u64("imported_final", imp_final)
+                w.field_str("state_final", fake.with { s => s.incoming[0].state.clone() })
+            }
+        }
+    }
+
+    w.end_object()
+    w.finish()
+}

@@ -1,0 +1,73 @@
+namespace server
+
+const HTML_ACCEPT: str = "text/html, application/xhtml+xml, application/xml;q=0.9, */*;q=0.8"
+const FEED_ACCEPT: str = "application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9, text/html;q=0.5, */*;q=0.1"
+const AGENT: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+fn canonical(raw: str) -> str {
+    let x = raw.trim()
+    x[0..(x.find("#") ?? x.len())].clone()
+}
+// The URL binding normalizes numeric and bracketed hosts before this check.
+// IPv6 prefix tests must never reject a DNS name such as fda.gov.
+fn private_host(host: str) -> bool {
+    if host=="" || host=="localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") { return true }
+    if host.contains(":") {
+        return host=="::1" || host=="::" || host.starts_with("fc") || host.starts_with("fd") || host.starts_with("fe80:") || host.starts_with("::ffff:")
+    }
+    if host.starts_with("127.") || host.starts_with("10.") || host.starts_with("0.") || host.starts_with("169.254.") || host.starts_with("192.168.") { return true }
+    let parts = host.split(".")
+    if parts.len()<3 { return false }
+    let second = std.num.parse_u64(parts[1]) ?? 999
+    (parts[0]=="172" && second>=16 && second<=31) || (parts[0]=="100" && second>=64 && second<=127)
+}
+fn url_error(u: std.json.Value) -> str {
+    if u is .Null { return "That isn’t a full web address." }
+    let scheme = s(u,"protocol")
+    if scheme!="http:" && scheme!="https:" { return "Only http and https addresses can be saved." }
+    if private_host(std.text.lower(s(u,"hostname")).replace("[","").replace("]","")) { return "Private or local addresses can’t be fetched by the server." }
+    ""
+}
+fn html_type(raw: str) -> bool {
+    let mime = std.text.lower(raw)
+    if mime=="" { return true }
+    for prefix in ["text/html","application/xhtml+xml","text/plain"] {
+        if mime.starts_with(prefix) && (mime.len()==prefix.len() || (!std.text.is_ascii_alnum(mime.byte(prefix.len())) && mime.byte(prefix.len())!=95)) { return true }
+    }
+    false
+}
+fn fetch_error(code: u64,msg: str) -> str { result("{\"code\":$code,\"error\":${q(msg)}}") }
+fn public_text(r: std.json.Value,phase: str) -> str {
+    if phase=="" { return cmd("url","url","[${q(canonical(s(r,"raw")))}]") }
+    let u = g(r,"url")
+    let error = url_error(u)
+    if error!="" { return fetch_error(400,error) }
+    let url = canonical(s(u,"href"))
+    let hop = n(g(r,"memo"),"hop")
+    if hop>=6 { return fetch_error(502,"That address redirected too many times.") }
+    if phase=="url" {
+        let headers = "\"user-agent\":${q(AGENT)},\"accept\":${field(r,"accept")}"
+        if hop==0 && s(r,"etag")!="" { headers.push(",\"if-none-match\":${field(r,"etag")}") }
+        if hop==0 && s(r,"modified")!="" { headers.push(",\"if-modified-since\":${field(r,"modified")}") }
+        return cmd("fetch","response","[${q(url)},{\"headers\":{$headers},\"redirect\":\"manual\"}]")
+    }
+    let res = g(r,"response")
+    let status = n(res,"status")
+    let h = g(res,"headers")
+    let large = "That page is larger than 5 MB, which is as much as the server fetches."
+    if phase=="response" {
+        if (status>=300 && status<400) || over(res,"bytes",5242880.0) { return cmd("cancel","cancelled","null") }
+        return cmd("read","read","5242880")
+    }
+    if status>=300 && status<400 && status!=304 {
+        if s(h,"location")=="" { return fetch_error(502,"The site redirected without a target ($status).") }
+        return carry(cmd("url","url","[${field(h,"location")},${q(url)}]"),"\"hop\":${hop+1}")
+    }
+    if status!=304 && (phase=="cancelled" || g(r,"read") is .Null) { return fetch_error(413,large) }
+    result("{\"status\":$status,\"url\":${q(url)},\"contentType\":${q(std.text.lower(s(h,"content-type")))},\"etag\":${field(h,"etag")},\"lastModified\":${field(h,"last-modified")},\"text\":${q(s(r,"read"))}}")
+}
+test "URL policy distinguishes private networks from DNS" {
+    for host in ["127.0.0.1","::ffff:7f00:1","::1","172.16.0.1","172.31.0.1","100.127.0.1","100.64.0.1","169.254.1.1","a.local","a.internal","fd00::1"] { assert private_host(host) }
+    for host in ["fda.gov","fc.example","172.32.0.1","100.128.0.1","100.63.0.1"] { assert !private_host(host) }
+    assert canonical(" https://example.org/#x ")=="https://example.org/"
+}
+

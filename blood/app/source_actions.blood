@@ -1,0 +1,171 @@
+namespace app
+
+pub fn routing_form(f: Form) -> f64 needs { native.Apple } {
+    f.done()
+    let cat = source_catalog(f.db)
+    let y = 12.0f64
+    for i in [9u64,4,8,10] {
+        let kind = source_kinds()[i]
+        let dest = cat.defaults.get_cloned(kind.raw()) ?? (if i == 4 { .Library } else { .Inbox })
+        let _ = f.row(kind.title(),"",if dest == .Library { "Library" } else { "Inbox" },"source-route-${kind.raw()}",770+i,y)
+        y += 48.0
+    }
+    let message = "Feed and newsletter changes also move past issues on this iPhone. Other changes apply to new saves."
+    let caption = f.words(message,y+4.0,96.0,true)
+    native.set(caption,c"setFont:",native.font("Inter-Regular",12.5))
+    let size = native.Apple.fit(caption,native.Apple.sel(c"sizeThatFits:"),native.Size { w: f.w-40.0,h: 4096.0 })
+    place(caption,20.0,y+4.0,f.w-40.0,size.h)
+    native.identify(caption,"routing-explanation",message)
+    native.put(f.db,"sources.errorLabel",f.words("",y+96.0,64.0,true))
+    y+164.0
+}
+pub fn source_action(root: native.Obj,tag: u64) needs { native.Apple,Events,Library,Settings,std.sys.Fs } {
+    let db = store(root)
+    if tag >= 781 && tag < 786 { share_action(root,tag); return }
+    if tag >= 730 && tag <= 738 {
+        let kind = source_kinds()[tag-730]
+        if kind == .Newsletters { push_form(root,"account","Account & Feeds"); return }
+        for key in ["sources.manual","sources.progress","sources.dest","sources.feed"] { save(db,key,0.0) }
+        for key in ["settings.source-token","settings.source-address","sources.file"] { native.set(db,c"removeObjectForKey:",native.string(key)) }
+        save(db,"sources.kind",(tag-730).to_f64())
+        if kind == .Files { pick_file(root,false); return }
+        save(db,"sources.form",value(db,"sources.form")+1.0)
+        save(db,"sources.submitting",0.0)
+        push_form(root,"setup",kind.title())
+    }
+    if tag == 739 { push_form(root,"routing","Where saves go") }
+    if tag == 740 || tag == 751 { request_import(root,if tag == 740 { "all" } else { "refresh" }); redraw(root) }
+    if tag == 741 {
+        native.put(db,"sources.id",node(db,"profile.value"))
+        native.put(db,"sources.tag",native.string(""))
+        save(db,"sources.search",0.0)
+        let .Some(c) = selected_source(db) else { return }
+        push_form(root,"items",c.name)
+    }
+    if tag == 742 { choices(root,"Save to","",["By type","Inbox","Library"],743) }
+    if tag >= 743 && tag <= 745 {
+        save(db,"sources.dest",(tag-743).to_f64())
+        if route(root) == "routing" { commit_source(root,false) }
+        else {
+            let detail = native.Apple.associated(node(db,"sources.picker"),native.Apple.sel(c"inkDetail"))
+            text(detail,native.string(["By type","Inbox","Library"][tag-743]))
+            let r = native.Apple.bounds(detail,native.Apple.sel(c"frame"))
+            place(detail,r.x+r.w-130.0,r.y,130.0,r.h)
+        }
+    }
+    if tag == 746 || tag == 747 {
+        let key = if tag == 746 { "sources.manual" } else { "sources.progress" }
+        save(db,key,1.0-value(db,key))
+    }
+    if tag == 748 {
+        native.set(native.get(top(root),c"view"),c"endEditing:",native.num(1))
+        request_import(root,"connect")
+        validate_source(db)
+    }
+    if tag == 749 { push_form(root,"notebooks","Imported highlights") }
+    if tag == 750 {
+        let .Some(s) = selected_source(db) else { return }
+        let kinds = source_kinds()
+        for i in 0u64..kinds.len() { if s.kind == kinds[i] { save(db,"sources.kind",i.to_f64()) } }
+        save(db,"sources.dest",if s.destination == .Library { 2.0 } else if s.destination == .Inbox { 1.0 } else { 0.0 })
+        save(db,"sources.manual",if s.automatic { 0.0 } else { 1.0 })
+        save(db,"sources.progress",if s.send_progress { 1.0 } else { 0.0 })
+        save(db,"sources.form",value(db,"sources.form")+1.0)
+        push_form(root,"configure",s.name)
+    }
+    if tag == 752 { choices(root,"Stop importing?","Saved items and highlights stay in Inkling.",["Stop importing"],753) }
+    if tag == 753 { request_import(root,"disconnect") }
+    if tag == 754 || tag == 755 {
+        save(db,"sources.search",if tag == 754 { 1.0 } else { 0.0 })
+        redraw(root)
+        if tag == 754 { let _ = native.get(node(db,"settings.list-search"),c"becomeFirstResponder") }
+    }
+    if tag == 756 {
+        let labels: Vec<str> = ["All"]
+        let tags = node(db,"sources.tags")
+        for i in 0u64..std.num.min(99u64,native.get(tags,c"count").bits()) { labels.push(native.text(native.send(tags,c"objectAtIndex:",native.num(i)))) }
+        choices(root,"Collection or tag","",labels,800)
+    }
+    if tag >= 800 {
+        native.put(db,"sources.tag",if tag == 800 { native.string("") } else { native.send(node(db,"sources.tags"),c"objectAtIndex:",native.num(tag-801)) })
+        redraw(root)
+    }
+    if tag == 757 { open_saved(root,native.text(node(db,"profile.value"))) }
+    if tag == 758 { native.put(db,"sources.book",node(db,"profile.value")); Library.reader_notebook(db,native.text(node(db,"profile.value"))); push_form(root,"notebook","Highlights") }
+    if tag == 759 { open_saved_passage(root,native.text(node(db,"profile.value"))) }
+    if tag == 760 { choices(root,"Feed","",["Curated","Frontpage","Author","Topic"],761) }
+    if tag >= 761 && tag <= 764 { save(db,"sources.feed",(tag-761).to_f64()); redraw(root) }
+    if tag == 767 {
+        if value(db,"sources.submitting") > 0.0 { let _ = native.get(node(db,"sources.task"),c"cancel") }
+        pop_form(root)
+    }
+    if tag == 768 && !isolated() {
+        let urls = ["https://readwise.io/access_token","https://www.notion.so/my-integrations","https://app.raindrop.io/settings/integrations"]
+        let index = value(db,"sources.kind").to_u64()
+        if index < urls.len() {
+            let _ = native.msg_three(native.get(native.Apple.cls(c"UIApplication"),c"sharedApplication"),native.Apple.sel(c"openURL:options:completionHandler:"),native.url(urls[index]),native.make(c"NSDictionary"),native.nil())
+        }
+    }
+    if tag == 766 { let _ = native.get(node(db,"sources.task"),c"cancel") }
+    if tag == 765 { pick_file(root,true) }
+    if tag >= 770 && tag <= 780 { save(db,"sources.kind",(tag-770).to_f64()); choices(root,"Save to","",["Inbox","Library"],744) }
+}
+
+/// Opening an archived article must not move it back into the Inbox. Attach
+/// its metadata to the catalog for the reader only. index_rows hides it.
+priv fn open_saved(root: native.Obj,id: str) needs { native.Apple,Library,Settings } {
+    let db = store(root)
+    let tab = 0u64
+    let row = 0u64
+    let found = false
+    for t in 0u64..2 {
+        let items = node(db,"items$t")
+        for i in 0u64..native.get(items,c"count").bits() {
+            if native.text(node(entry(db,t,i),"id")) != id { continue }
+            tab = t
+            row = i
+            found = true
+            break
+        }
+        if found { break }
+    }
+    if !found {
+        let all = node(db,"sources.all")
+        for i in 0u64..native.get(all,c"count").bits() {
+            let item = native.send(all,c"objectAtIndex:",native.num(i))
+            if native.text(node(item,"id")) != id { continue }
+            tab = if value(item,"settings.article") > 0.0 { 0 } else { 1 }
+            let items = node(db,"items$tab")
+            row = native.get(items,c"count").bits()
+            native.set(items,c"addObject:",item)
+            found = true
+            break
+        }
+    }
+    if !found { issue(db,"This item is no longer in your library."); return }
+    let stack = if native.phone() { native.get(navigator(root),c"viewControllers") } else { native.nil() }
+    let count = native.get(stack,c"count").bits()
+    let back = native.make(c"NSMutableArray")
+    if count > 1 {
+        for i in 1u64..count { native.set(back,c"addObject:",native.send(stack,c"objectAtIndex:",native.num(i))) }
+    }
+    switch_tab(root,tab+1)
+    if count > 1 { native.put(db,"profile.back$tab",back); native.put(db,"profile.book$tab",native.string(id)) }
+    open_row(root,1000+row)
+}
+
+/// The native navigation stack was put aside while the reader occupied
+/// the root. Restore it only when the same item has actually closed.
+pub fn return_to_profile(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let tab = value(db,"tab").to_u64()
+    let back = node(db,"profile.back$tab")
+    if back == native.nil() { return }
+    defer native.set(db,c"removeObjectForKey:",native.string("profile.back$tab"))
+    let item = entry(db,tab,value(db,"selection").to_u64())
+    if native.text(node(item,"id")) != native.text(node(db,"profile.book$tab")) || !route(root).is_empty() { return }
+    let list = native.make(c"NSMutableArray")
+    native.set(list,c"addObject:",native.get(root,c"nextResponder"))
+    native.set(list,c"addObjectsFromArray:",back)
+    let _ = native.msg_two(navigator(root),native.Apple.sel(c"setViewControllers:animated:"),list,native.nil())
+}

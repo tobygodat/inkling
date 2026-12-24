@@ -1,0 +1,274 @@
+namespace core.appearance
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Light, Dark, Custom, Paper, Sepia, Sage, Dusk, Night }
+@derive(Copy, Eq, Show)
+pub enum Part { Background, Foreground, Text, Accent }
+@derive(Copy, Eq, Show)
+pub enum View { Writing, Reading }
+@derive(Copy, Eq, Show)
+pub enum PageMode { Scroll, Paged }
+@derive(Copy, Eq, Show)
+pub enum ListDensity { Compact, Comfortable }
+pub fn faces() -> Vec<str> { ["Source Serif 4","Charter","Georgia","Iowan Old Style","Palatino","Avenir Next"] }
+pub fn modes() -> Vec<Mode> { [.Light,.Dark,.Custom,.Paper,.Sepia,.Sage,.Dusk,.Night] }
+
+@derive(Copy, Eq, Show)
+pub struct Palette { background: u32 = 0xFBFBF9, foreground: u32 = 0xFFFFFF, text: u32 = 0x1F2328, accent: u32 = 0x0969DA }
+@derive(Eq, Show)
+pub struct Appearance {
+    mode: Mode = .Light, custom: Palette = Palette {}, face: str = "Source Serif 4"
+    text_size: u64 = 21, line_spacing: u64 = 175, page_width: u64 = 700
+    markdown: bool = true, maths: bool = true
+}
+@derive(Eq, Show)
+pub struct ReadingLook {
+    look: Appearance = Appearance {}, synced: bool = true
+    pages: PageMode = .Scroll, density: ListDensity = .Compact
+}
+
+pub fn parse(text: str) -> Option<u32> {
+    let s = core.words.trim(text)
+    let i = 0u64
+    while i < s.len() && s.byte(i) == '#' { i += 1 }
+    let short = s.len()-i == 3
+    if !short && s.len()-i != 6 { return .None }
+    let color = 0u32
+    while i < s.len() {
+        let b = s.byte(i).to_u32()
+        let v = if b >= 48 && b <= 57 { b-48 } else if b >= 65 && b <= 70 { b-55 } else if b >= 97 && b <= 102 { b-87 } else { return .None }
+        color = color*16 + v
+        if short { color = color*16 + v }
+        i += 1
+    }
+    .Some(color)
+}
+pub fn hex(color: u32) -> str {
+    let out = "#"
+    let digits = "0123456789ABCDEF"
+    for i in 0..6 {
+        let at = ((color >> ((5-i)*4).to_u32()) % 16).to_u64()
+        out.push(digits[at..at+1])
+    }
+    out
+}
+fn channel(color: u32, shift: u32) -> f32 { ((color >> shift) % 256).to_f32() / 255.0 }
+fn byte(v: f32) -> u32 { (std.num.clamp(v,0.0,1.0)*255.0 + 0.5).to_u32() }
+fn rgb(r: f32,g: f32,b: f32) -> u32 { byte(r)*65536 + byte(g)*256 + byte(b) }
+fn cycle(x: f32,n: f32) -> f32 { x - (x/n).floor()*n }
+pub fn from_hsl(hue: f32, saturation: f32, lightness: f32) -> u32 {
+    let s = std.num.clamp(saturation,0.0,1.0)
+    let l = std.num.clamp(lightness,0.0,1.0)
+    let c = (1.0-(2.0*l-1.0).abs())*s
+    let h = cycle(hue,360.0)/60.0
+    let x = c*(1.0-(cycle(h,2.0)-1.0).abs())
+    let m = l-c/2.0
+    if h < 1.0 { return rgb(c+m,x+m,m) }
+    if h < 2.0 { return rgb(x+m,c+m,m) }
+    if h < 3.0 { return rgb(m,c+m,x+m) }
+    if h < 4.0 { return rgb(m,x+m,c+m) }
+    if h < 5.0 { return rgb(x+m,m,c+m) }
+    rgb(c+m,m,x+m)
+}
+pub fn hsl(color: u32) -> (f32,f32,f32) {
+    let r = channel(color,16)
+    let g = channel(color,8)
+    let b = channel(color,0)
+    let hi = std.num.max(r,std.num.max(g,b))
+    let lo = std.num.min(r,std.num.min(g,b))
+    let l = (hi+lo)/2.0
+    let d = hi-lo
+    if d == 0.0 { return (0.0,0.0,l) }
+    let h = if hi == r { cycle((g-b)/d,6.0) } else if hi == g { (b-r)/d+2.0 } else { (r-g)/d+4.0 }
+    (h*60.0,d/(1.0-(2.0*l-1.0).abs()),l)
+}
+fn mix(a: u32,b: u32,t: f32) -> u32 {
+    let out = 0u32
+    for shift in [16u32,8u32,0u32] {
+        let v = channel(a,shift)
+        out = out*256 + byte(v+(channel(b,shift)-v)*t)
+    }
+    out
+}
+fn linear(c: f32) -> f32 {
+    if c <= 0.03928 { c/12.92 } else { ((c+0.055)/1.055).pow(2.4) }
+}
+fn luminance(c: u32) -> f32 {
+    0.2126*linear(channel(c,16)) + 0.7152*linear(channel(c,8)) + 0.0722*linear(channel(c,0))
+}
+pub fn contrast(a: u32,b: u32) -> f32 {
+    let x = luminance(a)
+    let y = luminance(b)
+    (std.num.max(x,y)+0.05)/(std.num.min(x,y)+0.05)
+}
+pub fn Mode.label(v: Mode) -> str {
+    match v {
+        .Light => "Light",
+        .Dark => "Dark",
+        .Custom => "Custom",
+        .Paper => "Paper",
+        .Sepia => "Sepia",
+        .Sage => "Sage",
+        .Dusk => "Dusk",
+        .Night => "Night",
+    }
+}
+pub fn Part.label(v: Part) -> str {
+    match v {
+        .Background => "Background",
+        .Foreground => "Foreground",
+        .Text => "Text",
+        .Accent => "Accent",
+    }
+}
+@derive(Copy, Eq, Show)
+pub struct Tokens {
+    ground: u32
+    surface: u32
+    ink: u32
+    muted: u32
+    hairline: u32
+    added_text: u32
+    added_fill: u32
+    added_line: u32
+    added_count: u32
+    removed_text: u32
+    removed_fill: u32
+    removed_line: u32
+    link: u32
+    selection: u32
+    highlight: u32
+    segment: u32
+}
+pub fn light() -> Tokens {
+    Tokens {
+        ground: 0xFBFBF9,
+        surface: 0xFFFFFF,
+        ink: 0x1F2328,
+        muted: 0x5C6168,
+        hairline: 0xDEDFDA,
+        added_text: 0x116329,
+        added_fill: 0xDAFBE1,
+        added_line: 0x8DD6A0,
+        added_count: 0x1A7F37,
+        removed_text: 0x82071E,
+        removed_fill: 0xFFEBE9,
+        removed_line: 0xCF222E,
+        link: 0x0969DA,
+        selection: 0xB6D4FE,
+        highlight: 0xDCE9FD,
+        segment: 0xEEEFEB,
+    }
+}
+pub fn dark() -> Tokens {
+    Tokens {
+        ground: 0x15171A,
+        surface: 0x1E2125,
+        ink: 0xE8E6E1,
+        muted: 0xA3A7AD,
+        hairline: 0x34383E,
+        added_text: 0x7EE2A0,
+        added_fill: 0x12361F,
+        added_line: 0x2EA043,
+        added_count: 0x56D364,
+        removed_text: 0xFFA198,
+        removed_fill: 0x3D1418,
+        removed_line: 0xF85149,
+        link: 0x58A6FF,
+        selection: 0x264F78,
+        highlight: 0x1F3550,
+        segment: 0x25282D,
+    }
+}
+pub fn Appearance.palette(a: Appearance) -> Palette {
+    match a.mode {
+        .Light => Palette {},
+        .Dark => Palette { background: 0x15171A, foreground: 0x1E2125, text: 0xE8E6E1, accent: 0x58A6FF },
+        .Custom => a.custom,
+        .Paper => Palette { background: 0xFBFAF7, foreground: 0xFFFFFF, text: 0x1F1D1A, accent: 0x0969DA },
+        .Sepia => Palette { background: 0xF4ECD8, foreground: 0xFAF5E8, text: 0x4A3F2E, accent: 0x7A4A12 },
+        .Sage => Palette { background: 0xE8EDE4, foreground: 0xF3F6F0, text: 0x2D3A2E, accent: 0x2F5D3A },
+        .Dusk => Palette { background: 0x2B2D33, foreground: 0x222429, text: 0xD9D6CF, accent: 0x8CB8FF },
+        .Night => Palette { background: 0x000000, foreground: 0x141414, text: 0xB8B4AC, accent: 0x79A6F2 },
+    }
+}
+
+pub fn Appearance.paint(mut a: Appearance, part: Part, color: u32) {
+    a.custom = a.palette()
+    let c = color % 16777216
+    match part {
+        .Background => { a.custom.background = c },
+        .Foreground => { a.custom.foreground = c },
+        .Text => { a.custom.text = c },
+        .Accent => { a.custom.accent = c },
+    }
+    a.mode = .Custom
+}
+pub fn Appearance.line_height(a: Appearance) -> f32 { a.line_spacing.to_f32()/100.0 }
+pub fn Appearance.take_look(mut a: Appearance, other: Appearance) {
+    let markdown = a.markdown
+    let maths = a.maths
+    a = Appearance { markdown, maths, ..other.clone() }
+}
+pub fn Appearance.same_look(a: Appearance, b: Appearance) -> bool {
+    let copy = a.clone()
+    copy.take_look(b)
+    copy == a
+}
+pub fn Appearance.tokens(a: Appearance) -> Tokens {
+    if a.mode == .Light { return light() }
+    if a.mode == .Dark { return dark() }
+    let p = a.palette()
+    let changes = if luminance(p.background) < 0.18 { dark() } else { light() }
+    let segment = mix(p.text,p.background,0.94)
+    let muted = mix(p.text,p.background,0.28)
+    let toward = 0.0f32
+    while toward < 1.0 && (contrast(muted,p.background) < 4.5 || contrast(muted,p.foreground) < 4.5 || contrast(muted,segment) < 4.5) {
+        toward += 0.1
+        muted = mix(p.text,p.background,0.28*(1.0-toward))
+    }
+    Tokens { ground: p.background, surface: p.foreground, ink: p.text, muted, segment,
+        hairline: mix(p.text,p.background,0.87), link: p.accent, selection: mix(p.accent,p.background,0.7),
+        highlight: mix(p.accent,p.background,0.84), ..changes }
+}
+
+pub fn clamp(value: f64, lo: u64, hi: u64, fallback: u64) -> u64 {
+    if value.is_nan() { return fallback }
+    (std.num.clamp(value,lo.to_f64(),hi.to_f64()) + 0.5).to_u64()
+}
+fn color(c: std.json.Cursor, name: str, fallback: u32) -> Option<u32> {
+    let field = c.get_field(name) ?? return .None
+    if field is .Some(f) { return parse(f.as_str() ?? return .None) }
+    .Some(fallback)
+}
+fn palette(c: std.json.Cursor) -> Option<Palette> {
+    let p = Palette {}
+    .Some(Palette { background: color(c,"background",p.background)?, foreground: color(c,"foreground",p.foreground)?,
+        text: color(c,"text",p.text)?, accent: color(c,"accent",p.accent)? })
+}
+
+/// Read each field leniently. A bad palette resets only those four colours.
+pub fn decode(c: std.json.Cursor) -> Appearance {
+    let a = Appearance {}
+    let mode = c.str_or("mode","") ?? ""
+    for m in modes() { if core.words.lower(m.label()) == mode { a.mode = m } }
+    let face = c.str_or("face","") ?? ""
+    if faces().contains(face) { a.face = face }
+    a.custom = palette(c.field("custom") ?? std.json.Cursor.new("{}")) ?? Palette {}
+    a.markdown = c.bool_or("markdown",true) ?? true
+    a.maths = c.bool_or("maths",true) ?? true
+    a.text_size = clamp(c.f64_or("text_size",21.0) ?? 21.0,15,32,21)
+    a.line_spacing = clamp(c.f64_or("line_spacing",175.0) ?? 175.0,120,220,175)
+    a.page_width = clamp(c.f64_or("page_width",700.0) ?? 700.0,480,960,700)
+    a
+}
+@derive(std.Json)
+struct Colors { background: str, foreground: str, text: str, accent: str }
+@derive(std.Json)
+struct Stored { mode: str, custom: Colors, face: str, text_size: u64, line_spacing: u64, page_width: u64, markdown: bool, maths: bool }
+pub fn encode(a: Appearance) -> str {
+    let p = a.custom
+    let custom = Colors { background: hex(p.background), foreground: hex(p.foreground), text: hex(p.text), accent: hex(p.accent) }
+    std.json.encode(Stored { mode: core.words.lower(a.mode.label()), custom, face: a.face.clone(),
+        text_size: a.text_size, line_spacing: a.line_spacing, page_width: a.page_width, markdown: a.markdown, maths: a.maths })
+}

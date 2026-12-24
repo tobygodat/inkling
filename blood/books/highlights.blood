@@ -1,0 +1,252 @@
+/// The passages a reader highlighted, kept per book in `highlights/<id>.json`, apart from the
+/// book's text: a new parse of the book leaves them alone, and sync can send the file as it is.
+/// A highlight is found again by its words when the chapter's text has moved under it.
+namespace books.highlights
+
+@derive(Eq, Show)
+pub struct Highlight {
+    /// Counted from 0.
+    pub chapter: u64
+    /// Where the passage starts and ends in the chapter's Markdown, in bytes.
+    pub start: u64
+    pub end: u64
+    /// The passage as the reader saw it, its paragraphs on lines of their own.
+    pub words: str
+    /// When it was made, in milliseconds since the Unix epoch.
+    pub made: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// A run of a quoted paragraph and whether it is set in italics and bold.
+@derive(Eq, Show)
+pub struct Run {
+    pub text: str
+    pub em: bool = false
+    pub strong: bool = false
+}
+
+priv fn highlights_path(dir: str, id: books.book.BookId) -> str {
+    std.path.join(std.path.join(dir, "highlights"), "${id.value}.json")
+}
+
+priv fn partition_point(source: [u64], byte: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = source.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if source[mid] < byte {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn abs_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+/// Where the passage is in a chapter as the reader sees it. `text` is the chapter's text as
+/// drawn and `source[i]` the Markdown byte that draws byte `i` of it, with one more entry for
+/// the end, never decreasing. The stored place while its words are still there; else the place of
+/// its words nearest to it, after a new parse moved them; else `None`, and it isn't drawn.
+pub fn Highlight.locate(h: Highlight, text: str, source: [u64]) -> Option<Span> {
+    let tlen = text.len()
+    if h.words.is_empty() || source.len != tlen + 1 {
+        return .None
+    }
+    let raw_s = partition_point(source, h.start)
+    let raw_e = partition_point(source, h.end)
+    let s0 = if raw_s < tlen { raw_s } else { tlen }
+    let s1 = if raw_e < tlen { raw_e } else { tlen }
+    if s0 <= s1 && text.is_char_boundary(s0) && text.is_char_boundary(s1) {
+        if text[s0..s1] == h.words {
+            return .Some(Span { start: s0, end: s1 })
+        }
+    }
+    let wlen = h.words.len()
+    let best: Option<Span> = .None
+    let best_dist: u64 = std.u64.MAX
+    let pos: u64 = 0
+    while pos + wlen <= tlen {
+        let at = text.find_from(h.words, pos) ?? break
+        let dist = abs_diff(source[at], h.start)
+        if best is .None || dist < best_dist {
+            best = .Some(Span { start: at, end: at + wlen })
+            best_dist = dist
+        }
+        pos = at + wlen
+    }
+    best
+}
+
+/// A passage as a Markdown block quote for the writer's document, keeping its italics and bold,
+/// with "— Author, *Title*" under it.
+pub fn quote(paragraphs: [Vec<Run>], author: Option<str>, title: str) -> str {
+    let blocks: Vec<str> = []
+    for para in paragraphs {
+        let inlines: Vec<books.markdown.Inline> = []
+        for r in para {
+            inlines.push(books.markdown.Inline.Text {
+                text: r.text.clone(),
+                style: books.markdown.Style { em: r.em, strong: r.strong },
+            })
+        }
+        let line = books.markdown.inline(inlines.view_of())
+        if !line.is_empty() {
+            blocks.push(line)
+        }
+    }
+    let by: Vec<books.markdown.Inline> = [books.markdown.Inline.text("— ")]
+    if author is .Some(a) {
+        if !books.book.trim_unicode_ws(a).is_empty() {
+            by.push(books.markdown.Inline.text("$a, "))
+        }
+    }
+    by.push(books.markdown.Inline.Text {
+        text: title.clone(),
+        style: books.markdown.Style { em: true, strong: false },
+    })
+    blocks.push(books.markdown.inline(by.view_of()))
+    let out = std.text.Builder.new()
+    let bi: u64 = 0
+    while bi < blocks.len() {
+        if bi > 0 {
+            out.push_str("\n>\n")
+        }
+        let lines = blocks[bi].lines()
+        let li: u64 = 0
+        while li < lines.len() {
+            if li > 0 {
+                out.push_byte('\n')
+            }
+            out.push_str("> ")
+            out.push_str(lines[li])
+            li += 1
+        }
+        bi += 1
+    }
+    out.finish()
+}
+
+// --- JSON encoding/decoding and persistence ---
+
+priv fn read_highlight_json(c: std.json.Cursor) -> Highlight fails { std.json.Bad } {
+    let cur = c
+    if !(cur.kind()? is .Object) { fail books.book.json_bad(cur.offset(), "Highlight") }
+    let chapter: Option<u64> = .None
+    let start: Option<u64> = .None
+    let end: Option<u64> = .None
+    let words: Option<str> = .None
+    let made: Option<u64> = .None
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("chapter") {
+            chapter = .Some(f.value.as_u64()?)
+        } else if f.key_eq("start") {
+            start = .Some(f.value.as_u64()?)
+        } else if f.key_eq("end") {
+            end = .Some(f.value.as_u64()?)
+        } else if f.key_eq("words") {
+            words = .Some(f.value.as_str()?)
+        } else if f.key_eq("made") {
+            made = .Some(f.value.as_u64()?)
+        }
+    }
+    let .Some(ch) = chapter else { fail books.book.json_bad(c.offset(), "chapter") }
+    let .Some(st) = start else { fail books.book.json_bad(c.offset(), "start") }
+    let .Some(en) = end else { fail books.book.json_bad(c.offset(), "end") }
+    let .Some(wd) = words else { fail books.book.json_bad(c.offset(), "words") }
+    let .Some(md) = made else { fail books.book.json_bad(c.offset(), "made") }
+    Highlight { chapter: ch, start: st, end: en, words: wd, made: md }
+}
+
+pub fn decode_file_bytes(bytes: [u8]) -> Vec<Highlight> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) { fail books.book.json_bad(cur.offset(), "HighlightsFile") }
+    let all: Vec<Highlight> = []
+    let found = false
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("highlights") {
+            found = true
+            let acur = f.value
+            if !(acur.kind()? is .Array) { fail books.book.json_bad(acur.offset(), "highlights") }
+            while acur.next_elem()? is .Some(elem) {
+                all.push(read_highlight_json(elem)?)
+            }
+        }
+    }
+    if !found || !cur.at_end() {
+        fail books.book.json_bad(cur.offset(), "highlights")
+    }
+    all
+}
+
+pub fn encode_file_pretty(highlights: [Highlight]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("highlights")
+    w.begin_array()
+    for h in highlights {
+        w.begin_object()
+        w.field_u64("chapter", h.chapter)
+        w.field_u64("start", h.start)
+        w.field_u64("end", h.end)
+        w.field_str("words", h.words)
+        w.field_u64("made", h.made)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let compact = w.finish()
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact
+    }
+}
+
+/// A book's highlights in reading order. A missing or damaged file reads as none.
+pub fn load(dir: str, id: books.book.BookId) -> Vec<Highlight> needs { std.sys.Fs } {
+    let p = highlights_path(dir, id)
+    let bytes = try {
+        std.sys.Fs.read(p)?
+    } catch {
+        std.sys.IoError { .. } => return []
+    }
+    let all = try {
+        decode_file_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => return []
+    }
+    all.sort_by(|a: Highlight, b: Highlight| -> Ordering {
+        if a.chapter < b.chapter {
+            Ordering.Less
+        } else if a.chapter > b.chapter {
+            Ordering.Greater
+        } else if a.start < b.start {
+            Ordering.Less
+        } else if a.start > b.start {
+            Ordering.Greater
+        } else if a.made < b.made {
+            Ordering.Less
+        } else if a.made > b.made {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+    all
+}
+
+pub fn save(dir: str, id: books.book.BookId, highlights: [Highlight]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, "highlights"))?
+    let json = encode_file_pretty(highlights)
+    let bytes = std.bytes.of_str(json)
+    books.library.write_atomic(highlights_path(dir, id), bytes.view_of())?
+}

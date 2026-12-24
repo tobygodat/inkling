@@ -1,0 +1,464 @@
+/// Shared stateful fake layers for `sources` unit tests:
+/// `FakeHttp` (`host.Http`), `FakeLibrary` (`LibraryStore`), `FakeCancel` (`Cancellation`),
+/// and `FakePrefs` (`SharedPreferences`).
+namespace sources.tests
+
+@derive(Eq, Show)
+pub enum FakeReply {
+    Ok { status: u16, headers: Vec<host.Header>, chunks: Vec<Vec<u8>> }
+    Err { error: host.HttpError }
+}
+
+pub struct FakeRoute {
+    /// If non-empty, matches exact URL or substring.
+    match_url: str = ""
+    match_path: str = ""
+    match_method: str = ""
+    match_query_contains: str = ""
+    match_body_contains: str = ""
+    /// If true, this route is consumed on first match (for multi-step/retry sequences).
+    once: bool = false
+    reply: FakeReply
+}
+
+struct OpenStream {
+    id: u64
+    headers: Vec<host.Header>
+    chunks: Vec<Vec<u8>>
+    cursor: u64
+    closed: bool
+}
+
+struct FakeHttpState {
+    routes: Vec<FakeRoute>
+    recorded: Vec<host.Request>
+    streams: Vec<OpenStream>
+    next_id: u64
+    default_reply: FakeReply
+}
+
+pub service FakeHttpControl {
+    fn add_route(move route: FakeRoute);
+    fn set_default(move reply: FakeReply);
+    fn requests() -> Vec<host.Request>;
+    fn all_closed() -> bool;
+}
+
+fn fake_http_empty() -> FakeHttpState {
+    FakeHttpState {
+        routes: [],
+        recorded: [],
+        streams: [],
+        next_id: 1u64,
+        default_reply: FakeReply.Err { error: host.HttpError.Failed { message: "No fake route matched." } },
+    }
+}
+
+fn route_matches(route: FakeRoute, req: host.Request) -> bool {
+    if !route.match_method.is_empty() && route.match_method != req.method { return false }
+    if !route.match_url.is_empty() && route.match_url != req.url { return false }
+    if !route.match_path.is_empty() {
+        let p = match sources.UrlParts.parse(req.url) {
+            .Some(parts) => parts.path,
+            .None => "",
+        }
+        if p != route.match_path { return false }
+    }
+    if !route.match_query_contains.is_empty() {
+        let q = match sources.UrlParts.parse(req.url) {
+            .Some(parts) => parts.query ?? "",
+            .None => "",
+        }
+        if !q.contains(route.match_query_contains) { return false }
+    }
+    if !route.match_body_contains.is_empty() {
+        let body_s = std.text.from_utf8_lossy(req.body)
+        if !body_s.contains(route.match_body_contains) { return false }
+    }
+    true
+}
+
+fn fake_http_match(mut st: FakeHttpState, req: host.Request) -> FakeReply {
+    st.recorded.push(req.clone())
+    let i: u64 = 0u64
+    while i < st.routes.len() {
+        if route_matches(st.routes[i], req) {
+            let reply = st.routes[i].reply.clone()
+            if st.routes[i].once {
+                let _ = try { st.routes.remove(i)?; true } catch { NotFound => false }
+            }
+            return reply
+        }
+        i += 1u64
+    }
+    st.default_reply.clone()
+}
+
+pub fn fake_ok(body: str) -> FakeReply {
+    let bytes: [u8] = body
+    FakeReply.Ok { status: 200u16, headers: [], chunks: [bytes.to_vec()] }
+}
+
+pub fn fake_ok_bytes(bytes: Vec<u8>) -> FakeReply {
+    FakeReply.Ok { status: 200u16, headers: [], chunks: [bytes.clone()] }
+}
+
+pub fn fake_status(status: u16, headers: Vec<host.Header>, body: str) -> FakeReply {
+    let bytes: [u8] = body
+    FakeReply.Ok { status, headers: headers.clone(), chunks: [bytes.to_vec()] }
+}
+
+pub layer FakeHttp: host.Http, FakeHttpControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeHttpState>> =
+        std.sync.Shared.new_mutex<FakeHttpState>(fake_http_empty())
+
+    fn add_route(move route: FakeRoute) {
+        state.with_mutex { mut s => s.routes.push(move route) }
+    }
+
+    fn set_default(move reply: FakeReply) {
+        state.with_mutex { mut s => s.default_reply = move reply }
+    }
+
+    fn requests() -> Vec<host.Request> {
+        state.with_mutex { mut s => s.recorded.clone() }
+    }
+
+    fn all_closed() -> bool {
+        state.with_mutex { mut s =>
+            let ok = true
+            let i: u64 = 0u64
+            while i < s.streams.len() {
+                if !s.streams[i].closed { ok = false; break }
+                i += 1u64
+            }
+            ok
+        }
+    }
+
+    fn send(req: host.Request) -> host.Response fails { host.HttpError } {
+        let reply = state.with_mutex { mut s => fake_http_match(mut s, req) }
+        match reply {
+            .Ok { status, headers, chunks } => {
+                let body: Vec<u8> = []
+                let i: u64 = 0u64
+                while i < chunks.len() {
+                    let c = chunks[i]
+                    let j: u64 = 0u64
+                    while j < c.len() { body.push(c[j]); j += 1u64 }
+                    i += 1u64
+                }
+                host.Response { status, headers, body }
+            },
+            .Err { error } => fail error,
+        }
+    }
+
+    fn open(req: host.Request) -> host.Opened fails { host.HttpError } {
+        let reply = state.with_mutex { mut s => fake_http_match(mut s, req) }
+        match reply {
+            .Ok { status, headers, chunks } => {
+                let id = state.with_mutex { mut s =>
+                    let next = s.next_id
+                    s.next_id += 1u64
+                    s.streams.push(OpenStream { id: next, headers, chunks, cursor: 0u64, closed: false })
+                    next
+                }
+                host.Opened { id, status }
+            },
+            .Err { error } => fail error,
+        }
+    }
+
+    fn response_headers(id: u64) -> Vec<host.Header> {
+        state.with_mutex { mut s =>
+            let i: u64 = 0u64
+            while i < s.streams.len() {
+                if s.streams[i].id == id { return s.streams[i].headers.clone() }
+                i += 1u64
+            }
+            []
+        }
+    }
+
+    fn read(id: u64) -> Vec<u8> fails { host.HttpError } {
+        state.with_mutex { mut s =>
+            let i: u64 = 0u64
+            while i < s.streams.len() {
+                if s.streams[i].id == id {
+                    let cur = s.streams[i].cursor
+                    if cur < s.streams[i].chunks.len() {
+                        s.streams[i].cursor = cur + 1u64
+                        return s.streams[i].chunks[cur].clone()
+                    }
+                    return []
+                }
+                i += 1u64
+            }
+            []
+        }
+    }
+
+    fn close(id: u64) {
+        state.with_mutex { mut s =>
+            let i: u64 = 0u64
+            while i < s.streams.len() {
+                if s.streams[i].id == id {
+                    s.streams[i].closed = true
+                    break
+                }
+                i += 1u64
+            }
+        }
+    }
+}
+
+// MARK: - FakeLibrary (`sources.LibraryStore`)
+
+struct FakeLibraryState {
+    items: Vec<sources.LibraryItem>
+    books: Map<str, sources.Book>
+    file_counter: u64
+}
+
+pub service FakeLibraryControl {
+    fn save_article(url: str, html: str) -> sources.LibraryItem;
+    fn set_archived(id: str, archived: bool);
+    fn set_chapters(id: str, chapters: u32);
+}
+
+fn fake_article_id(url: str) -> str {
+    let trimmed = sources.trim_ws(url)
+    let hash_pos = trimmed.find("#") ?? trimmed.len()
+    let canon = trimmed[0..hash_pos].clone()
+    host.hex32(host.sha256_digest(canon))
+}
+
+fn extract_html_title(html: str, fallback: str) -> str {
+    let low = std.text.ascii_lower_str(html)
+    let t_open: Option<u64> = try { .Some(low.find("<title>")?) } catch { NotFound => .None }
+    if t_open is .Some(o) {
+        let start = o + 7u64
+        let t_close: Option<u64> = try { .Some(low.find_from("</title>", start)?) } catch { NotFound => .None }
+        if t_close is .Some(c) {
+            let t = sources.trim_ws(html[start..c].clone())
+            if !t.is_empty() { return sources.decode_html_entities(t) }
+        }
+    }
+    fallback.clone()
+}
+
+fn strip_html_tags(html: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = html
+    let in_tag = false
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == '<' { in_tag = true }
+        else if b[i] == '>' { in_tag = false; out.push_byte(' ') }
+        else if !in_tag { out.push_byte(b[i]) }
+        i += 1u64
+    }
+    sources.trim_ws(std.text.from_utf8_lossy(out.view_of()))
+}
+
+pub layer FakeLibrary: sources.LibraryStore, FakeLibraryControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeLibraryState>> =
+        std.sync.Shared.new_mutex<FakeLibraryState>(FakeLibraryState {
+            items: [],
+            books: Map.new<str, sources.Book>(),
+            file_counter: 0u64,
+        })
+
+    fn article_identifier(url: str) -> str {
+        fake_article_id(url)
+    }
+
+    fn existing_item(id: str) -> Option<sources.LibraryItem> {
+        state.with_mutex { mut s =>
+            let i: u64 = 0u64
+            while i < s.items.len() {
+                if s.items[i].id == id { return .Some(s.items[i].clone()) }
+                i += 1u64
+            }
+            .None
+        }
+    }
+
+    fn items() -> Vec<sources.LibraryItem> {
+        state.with_mutex { mut s => s.items.clone() }
+    }
+
+    fn book(id: str) -> sources.Book fails { sources.SourceFailure } {
+        let found = state.with_mutex { mut s => s.books.get_cloned(id) }
+        match found {
+            .Some(b) => b,
+            .None => fail sources.SourceFailure { message: "Book not found: ${id}" },
+        }
+    }
+
+    fn import_source(input: sources.SourceInput, progress: f32, archived: bool) -> sources.SourceAddition fails { sources.SourceFailure } {
+        match input {
+            .Page { url, html } => {
+                let id = fake_article_id(url)
+                let existing: Option<sources.LibraryItem> = state.with_mutex { mut s =>
+                    let i: u64 = 0u64
+                    while i < s.items.len() {
+                        if s.items[i].id == id { return Option.Some(s.items[i].clone()) }
+                        i += 1u64
+                    }
+                    Option.None
+                }
+                if existing is .Some(it) {
+                    return sources.SourceAddition { item: it, added: false }
+                }
+                let text = strip_html_tags(html)
+                if text.is_empty() {
+                    fail sources.SourceFailure { message: "No readable text." }
+                }
+                let title = extract_html_title(html, url)
+                let item = sources.LibraryItem {
+                    id: id.clone(),
+                    title: title.clone(),
+                    kind: sources.BookKind.Article,
+                    chapters: 1u32,
+                    progress,
+                    archived: if archived { 1u64 } else { 0u64 },
+                }
+                let book = sources.Book {
+                    id: id.clone(),
+                    title,
+                    kind: sources.BookKind.Article,
+                    source: .Some(sources.BookSource { url: url.clone() }),
+                    chapters: [sources.Chapter { label: "Article", text }],
+                }
+                state.with_mutex { mut s =>
+                    s.items.push(item.clone())
+                    s.books.insert(id, move book)
+                }
+                sources.SourceAddition { item, added: true }
+            },
+            .File { path } => {
+                let is_pdf = path.ends_with(".pdf")
+                let item = state.with_mutex { mut s =>
+                    s.file_counter += 1u64
+                    let seq = ""
+                    std.text.push_u64(mut seq, s.file_counter)
+                    let id = "file-${seq}"
+                    let it = sources.LibraryItem {
+                        id: id.clone(),
+                        title: path.clone(),
+                        kind: if is_pdf { sources.BookKind.Pdf } else { sources.BookKind.Epub },
+                        chapters: 1u32,
+                        progress,
+                        archived: if archived { 1u64 } else { 0u64 },
+                    }
+                    s.items.push(it.clone())
+                    s.books.insert(id.clone(), sources.Book {
+                        id,
+                        title: path.clone(),
+                        kind: it.kind,
+                        chapters: [sources.Chapter { label: "1", text: "file" }],
+                    })
+                    it
+                }
+                sources.SourceAddition { item, added: true }
+            },
+        }
+    }
+
+    fn set_position(id: str, chapter: u32, fraction: f32) fails { sources.SourceFailure } {
+        let updated = state.with_mutex { mut s =>
+            let i: u64 = 0u64
+            while i < s.items.len() {
+                if s.items[i].id == id {
+                    let count = if s.items[i].chapters < 1u32 { 1u32 } else { s.items[i].chapters }
+                    let clamped = if fraction < 0.0f32 { 0.0f32 } else if fraction > 1.0f32 { 1.0f32 } else { fraction }
+                    s.items[i].progress = (chapter.to_f32() + clamped) / count.to_f32()
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        }
+        if !updated { fail sources.SourceFailure { message: "Book not found." } }
+    }
+
+    fn save_article(url: str, html: str) -> sources.LibraryItem {
+        let id = fake_article_id(url)
+        state.with_mutex { mut s =>
+            let i: u64 = 0u64
+            while i < s.items.len() {
+                if s.items[i].id == id { return s.items[i].clone() }
+                i += 1u64
+            }
+            let title = extract_html_title(html, url)
+            let item = sources.LibraryItem {
+                id: id.clone(),
+                title: title.clone(),
+                kind: sources.BookKind.Article,
+                chapters: 1u32,
+                progress: 0.0f32,
+                archived: 0u64,
+            }
+            s.items.push(item.clone())
+            s.books.insert(id, sources.Book {
+                id: item.id.clone(),
+                title,
+                kind: sources.BookKind.Article,
+                source: .Some(sources.BookSource { url: url.clone() }),
+                chapters: [sources.Chapter { label: "Article", text: strip_html_tags(html) }],
+            })
+            item
+        }
+    }
+
+    fn set_archived(id: str, archived: bool) {
+        state.with_mutex { mut s =>
+            let i: u64 = 0u64
+            while i < s.items.len() {
+                if s.items[i].id == id {
+                    s.items[i].archived = if archived { 1u64 } else { 0u64 }
+                    break
+                }
+                i += 1u64
+            }
+        }
+    }
+
+    fn set_chapters(id: str, chapters: u32) {
+        state.with_mutex { mut s =>
+            let i: u64 = 0u64
+            while i < s.items.len() {
+                if s.items[i].id == id {
+                    s.items[i].chapters = chapters
+                    break
+                }
+                i += 1u64
+            }
+        }
+    }
+}
+
+// MARK: - FakeCancel & FakePrefs
+
+pub service FakeCancelControl {
+    fn cancel();
+}
+
+pub layer FakeCancel: sources.Cancellation, FakeCancelControl {
+    let state: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    fn is_cancelled() -> bool { state.with_mutex { mut c => c } }
+    fn cancel() { state.with_mutex { mut c => c = true } }
+}
+
+pub layer FakePrefs: sources.SharedPreferences {
+    let state: std.sync.Shared<std.sync.Mutex<Map<str, bool>>> =
+        std.sync.Shared.new_mutex<Map<str, bool>>(Map.new<str, bool>())
+    fn get_bool(key: str) -> bool {
+        state.with_mutex { mut m => m.get_cloned(key) ?? false }
+    }
+    fn set_bool(key: str, value: bool) {
+        state.with_mutex { mut m => m.insert(key.clone(), value) }
+    }
+}

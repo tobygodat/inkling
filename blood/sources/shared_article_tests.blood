@@ -1,0 +1,60 @@
+/// Port of `SharedArticleTests.swift`.
+namespace sources.tests
+
+test "onlyASingleUnambiguousWebLinkCanBeShared" {
+    let .Some(article) = sources.SharedArticle.parse(" https://EXAMPLE.org/read/me?x=7#middle\n") else {
+        assert false
+        return
+    }
+    assert article.url == "https://example.org/read/me?x=7"
+    assert sources.SharedArticle.from_text("A good read\nhttps://example.org/read/me?x=7#bottom") == .Some(article)
+    assert sources.SharedArticle.from_text("https://one.example https://two.example") == .None
+    assert sources.SharedArticle.from_text("An article with no URL") == .None
+
+    let invalid: Vec<str> = [
+        "https://",
+        "file:///private/tmp/foo",
+        "javascript:alert(1)",
+        "data:text/plain,Hello",
+        "https://person:password@example.org",
+        "https://example.org/\nhttps://other.example/",
+        "inkling://secret",
+        "https://example.org/ article",
+    ]
+    let i: u64 = 0u64
+    while i < invalid.len() {
+        assert sources.SharedArticle.parse(invalid[i]) == .None
+        i += 1u64
+    }
+}
+
+test "aFailedImportStaysQueuedAndAcknowledgingOneLinkKeepsTheOthers" {
+    provide { std.sys.MemFs, host.PureHash, FakePrefs } {
+        let queue = sources.SharedArticleQueue.new("/tmp/pending-articles")
+        let .Some(first) = sources.SharedArticle.parse("https://example.org/read#start") else { assert false; return }
+        let .Some(second) = sources.SharedArticle.parse("https://example.org/else") else { assert false; return }
+        let .Some(dup) = sources.SharedArticle.parse("https://example.org/read#end") else { assert false; return }
+
+        assert queue.pending()?.is_empty()
+        queue.enqueue(first)?
+        queue.enqueue(second)?
+        queue.enqueue(dup)?
+
+        let relaunched = sources.SharedArticleQueue.new("/tmp/pending-articles")
+        let pending = relaunched.pending()?
+        assert pending.len() == 2u64
+        assert pending.contains(first)
+        assert pending.contains(second)
+
+        relaunched.remove(second)?
+        assert queue.pending()? == [first.clone()]
+
+        queue.remove(first)?
+        assert queue.pending()?.is_empty()
+
+        // Also test SharedPreferences flag.
+        assert !sources.shared_saves_to_library()
+        sources.set_shared_saves_to_library(true)
+        assert sources.shared_saves_to_library()
+    }
+}

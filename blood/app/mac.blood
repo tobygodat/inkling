@@ -1,0 +1,246 @@
+namespace app
+pub fn window(w: f64, h: f64) -> native.Obj needs { native.Apple } {
+    let win = native.Apple.auto(native.Apple.window(native.get(native.Apple.cls(c"NSWindow"), c"alloc"), native.Apple.sel(c"initWithContentRect:styleMask:backing:defer:"), native.frame(0.0, 0.0, w, h), 15, 2, false))
+    native.set(win, c"setReleasedWhenClosed:", native.nil())
+    let _ = native.get(win, c"center")
+    win
+}
+pub fn install_content(win: native.Obj, root: native.Obj) needs { native.Apple } {
+    native.set(win,c"setStyleMask:",native.num(32783))
+    native.set(win,c"setToolbarStyle:",native.num(3))
+    native.set(win,c"setTitlebarSeparatorStyle:",native.num(1))
+    native.set(win,c"setTitlebarAppearsTransparent:",native.num(1))
+    native.set(win,c"setTitleVisibility:",native.num(1))
+    native.set(win, c"setContentView:", root)
+}
+/// The empty unified toolbar gives AppKit the same title bar height
+/// as SettingsView. The tab controls are in the full-size content view.
+priv fn settings_content(win: native.Obj,panel: native.Obj) needs { native.Apple } {
+    install_content(win,panel)
+    let toolbar = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSToolbar"),c"alloc"),c"initWithIdentifier:",native.string("settings.toolbar")))
+    native.set(toolbar,c"setShowsBaselineSeparator:",native.nil())
+    native.set(win,c"setToolbar:",toolbar)
+}
+
+pub fn desktop() needs { Library, Settings, Events, native.Apple } {
+    let application = native.get(native.Apple.cls(c"NSApplication"), c"sharedApplication")
+    let win = window(1280.0, 800.0)
+    let root = shell(native.frame(0.0, 0.0, 1280.0, 800.0))
+    install_content(win,root)
+    native.observe(root,c"changed:","NSWindowDidBecomeKeyNotification",win)
+    native.observe(root,c"changed:","NSWindowDidResignKeyNotification",win)
+    menus(application, root)
+    native.set(application,c"setDelegate:",root)
+    native.set(win,c"setDelegate:",root)
+    let prefs = window(660.0, 420.0)
+    native.set(prefs, c"setTitle:", native.string("Settings"))
+    settings_content(prefs,settings(root))
+    native.put(store(root), "settings", prefs)
+    native.set(win, c"makeKeyAndOrderFront:", native.nil())
+    // AppKit would give the search field the keyboard.
+    native.set(win,c"makeFirstResponder:",native.nil())
+    let _ = native.get(application, c"run")
+}
+pub fn snapshots() -> u8 needs { host.Http,host.Hash,host.Secrets, std.sys.Clock, std.sys.Fs, Library, Settings, Events, native.Apple, native.Graphics } {
+    let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), c"environment")
+    let dir = native.text(node(env, "INKLING_DATA_DIR"))
+    if dir.len() == 0 { return 2 }
+    if value(env,"INKLING_COMPARE_PAGES") == 1.0 { return article_proof(dir) }
+    let app = native.get(native.Apple.cls(c"NSApplication"),c"sharedApplication")
+    let root = shell(native.frame(0.0, 0.0, 1280.0, 800.0))
+    menus(app, root)
+    let db = store(root)
+    if value(db,"list") != 0.0 { return 11 }
+    let panel = settings(root)
+    let preferences = window(660.0,420.0)
+    settings_content(preferences,panel)
+    native.Apple.size(preferences,native.Apple.sel(c"setContentSize:"),native.Size { w: 660.0,h: 420.0 })
+    let prefs = native.get(panel,c"superview")
+    let reader = node(db, "reader")
+    dispatch(root,789)
+    for key in ["settings.faceLabel", "settings.faceValue"] {
+        let v = node(db, key)
+        let frame = native.Apple.bounds(v, native.Apple.sel(c"frame"))
+        let baseline_y = bounds(native.get(v,c"superview")).h - frame.y - frame.h + native.Apple.d(v, native.Apple.sel(c"firstBaselineOffsetFromTop"))
+        let cap = native.Apple.d(native.get(v,c"font"),native.Apple.sel(c"capHeight"))
+        let menu = native.Apple.bounds(node(db,"settings.faceMenu"),native.Apple.sel(c"frame"))
+        let center = bounds(native.get(v,c"superview")).h - menu.y - menu.h/2.0
+        if std.f64.abs(baseline_y - cap/2.0 - center) > 0.5 { return 10 }
+    }
+    dispatch(root, 22)
+    let check = native.make(c"NSMutableDictionary")
+    Settings.load(check, dir)
+    if value(check, "zoom") != 1.0 { return 9 }
+    dispatch(root, 23)
+    let cycles = if value(env, "INKLING_CYCLES") == 1000.0 { 1000u64 } else { 1u64 }
+    for i in 0u64..cycles {
+        let batch = native.pool()
+        dispatch(root, 20)
+        if value(db, "page") != 0.0 { return 4 }
+        dispatch(root, 10 + i % 3)
+        if node(db, "reader") != reader || value(db, "page") != 1.0 { return 5 }
+        native.Apple.pop(batch)
+    }
+    dispatch(root, 10)
+    native.Apple.size(root, native.Apple.sel(c"setFrameSize:"), native.Size { w: 640.0, h: 540.0 })
+    if value(db, "compact") != 1.0 || !native.render(root, false, "$dir/compact.png") { return 6 }
+    native.Apple.size(root, native.Apple.sel(c"setFrameSize:"), native.Size { w: 1280.0, h: 800.0 })
+    if value(db, "compact") != 0.0 { return 7 }
+    // Include the real titlebar and traffic lights without ordering the window on screen.
+    let win = window(1280.0,800.0)
+    install_content(win,root)
+    native.Apple.size(win,native.Apple.sel(c"setContentSize:"),native.Size { w: 1280.0,h: 800.0 })
+    let frame = native.get(root,c"superview")
+    if node(env,"INKLING_WRITER_PROOF") != native.nil() { return writer_proof(root,frame,env) }
+    for tone in 1u64..3 {
+        native.appearance(win,tone == 2)
+        native.appearance(preferences,tone == 2)
+        dispatch(root, 30 + tone)
+        let name = if tone == 1 { "light" } else { "dark" }
+        for i in 0u64..7 {
+            let key = settings_tab(i)
+            dispatch(root,786+i)
+            if !native.render(prefs,tone == 2,"$dir/$name-settings-$key.png") { return 8 }
+        }
+        dispatch(root,789)
+        if !native.render(prefs, tone == 2, "$dir/$name-settings.png") { return 8 }
+        if !native.render(frame, tone == 2, "$dir/$name-inbox.png") { return 3 }
+    }
+    if value(env,"INKLING_PROVE_ACCOUNT") > 0.0 {
+        let appearance = preferences_proof(root,frame)
+        if appearance != 0 { return appearance }
+        let status = account_proof(root,prefs)
+        if status != 0 { return status }
+        dispatch(root,50)
+    }
+    // Adding a title bar must not intercept clicks on the settings tabs.
+    for i in 0u64..7 {
+        let button = node(db,"settings.tab$i")
+        let center = native.Apple.convert_point(button,native.Apple.sel(c"convertPoint:toView:"),native.Size { w: 35.0,h: 14.0 },native.nil())
+        if native.Apple.at(prefs,native.Apple.sel(c"hitTest:"),center) != button { return 86 }
+    }
+    if !check_reuse(root) { return 12 }
+    if value(env,"INKLING_READER_TEST")==1.0 {
+        let r = reader_snapshots(root,frame,dir)
+        if r != 0 { return r }
+    }
+    0
+}
+
+/// Exercise AppKit's real clip-view notifications and recycled row tags.
+priv fn check_reuse(root: native.Obj) -> bool needs { Library, native.Apple } {
+    let db = store(root)
+    let items = node(db,"items0")
+    let first = entry(db,0,0)
+    if first == native.nil() { return false }
+    for _ in 0u64..10000 { native.set(items,c"addObject:",first) }
+    save(db,"dirty",1.0)
+    refresh(root,false)
+    let pool = value(db,"cells").to_u64()
+    if pool < 3 || pool > 20 { return false }
+    let clip = native.get(node(db,"rows"),c"contentView")
+    let mid = bounds(node(db,"doc")).h-bounds(clip).h-value(db,"pitch")*5000.0
+    native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: mid })
+    let slot = 5000u64%pool
+    value(db,"cells").to_u64() == pool && native.get(node(db,"row$slot"),c"tag").bits() == 6000
+}
+
+pub fn submenu(bar: native.Obj, title: str) -> native.Obj needs { native.Apple } {
+    let item = native.make(c"NSMenuItem")
+    let menu = native.make(c"NSMenu")
+    native.set(menu, c"setTitle:", native.string(title))
+    native.set(menu, c"setAutoenablesItems:", native.num(1))
+    native.set(item, c"setSubmenu:", menu)
+    native.set(bar, c"addItem:", item)
+    menu
+}
+priv fn menu_separator(menu: native.Obj) needs { native.Apple } {
+    native.set(menu, c"addItem:", native.get(native.Apple.cls(c"NSMenuItem"), c"separatorItem"))
+}
+pub fn command(menu: native.Obj, root: native.Obj, title: str, key: str, tag: u64, shift: bool) needs { native.Apple } {
+    let item = native.msg_three(menu, native.Apple.sel(c"addItemWithTitle:action:keyEquivalent:"), native.string(title), native.Apple.sel(if tag == 99 { c"terminate:" } else { c"act:" }), native.string(key))
+    if tag != 99 { native.set(item, c"setTarget:", root) }
+    native.set(item, c"setTag:", native.num(tag))
+    if shift { native.set(item, c"setKeyEquivalentModifierMask:", native.num(1179648)) }
+    if tag == 0 { native.set(item, c"setEnabled:", native.nil()) }
+}
+/// A command AppKit answers itself, sent to whatever has the focus.
+priv fn standard(menu: native.Obj, title: str, action: std.ffi.CStr, key: str, modifiers: u64) needs { native.Apple } {
+    let item = native.msg_three(menu, native.Apple.sel(c"addItemWithTitle:action:keyEquivalent:"), native.string(title), native.Apple.sel(action), native.string(key))
+    native.set(item, c"setKeyEquivalentModifierMask:", native.num(modifiers))
+}
+/// Clicking the Dock icon brings back a closed window.
+@c_fn("ink_reopen")
+pub fn reopen(move root: native.Obj, move cmd: native.Obj, move application: native.Obj, visible: bool) -> bool {
+    provide { native.Apple } {
+        if !visible { native.set(native.get(root,c"window"),c"makeKeyAndOrderFront:",native.nil()) }
+        true
+    }
+}
+pub fn menus(application: native.Obj, root: native.Obj) needs { native.Apple } {
+    let bar = native.make(c"NSMenu")
+    let app_menu = submenu(bar, "Inkling")
+    standard(app_menu, "About Inkling", c"orderFrontStandardAboutPanel:", "", 0)
+    menu_separator(app_menu)
+    command(app_menu, root, "Settings…", ",", 24, false)
+    menu_separator(app_menu)
+    standard(app_menu, "Hide Inkling", c"hide:", "h", 1048576)
+    standard(app_menu, "Hide Others", c"hideOtherApplications:", "h", 1572864)
+    standard(app_menu, "Show All", c"unhideAllApplications:", "", 0)
+    menu_separator(app_menu)
+    command(app_menu, root, "Quit Inkling", "q", 99, false)
+    let file = submenu(bar, "File")
+    command(file, root, "New Document", "n", 400, false)
+    menu_separator(file)
+    command(file, root, "Save Link…", "l", 40, false)
+    command(file, root, "Add Book…", "o", 734, false)
+    menu_separator(file)
+    command(file, root, "Sync Now", "r", 612, true)
+    menu_separator(file)
+    standard(file, "Close Window", c"performClose:", "w", 1048576)
+    writer_menu(bar)
+    let item = submenu(bar, "Item")
+    command(item, root, "Archive", "e", 794, false)
+    command(item, root, "Bring Back", "e", 795, true)
+    menu_separator(item)
+    command(item, root, "Highlight", "h", 205, true)
+    let nav = submenu(bar, "Go")
+    command(nav, root, "Previous Chapter", "[", 201, false)
+    command(nav, root, "Next Chapter", "]", 202, false)
+    menu_separator(nav)
+    command(nav, root, "Contents", "", 200, false)
+    let view = submenu(bar, "View")
+    command(view,root,"Toggle Sidebar","",70,false)
+    menu_separator(view)
+    command(view, root, "Bigger Text", "+", 22, false)
+    command(view, root, "Smaller Text", "-", 23, false)
+    menu_separator(view)
+    command(view, root, "Inbox", "1", 1, false)
+    command(view, root, "Library", "2", 2, false)
+    command(view, root, "Writing", "3", 3, false)
+    let windows = submenu(bar, "Window")
+    standard(windows, "Minimize", c"performMiniaturize:", "m", 1048576)
+    standard(windows, "Zoom", c"performZoom:", "", 0)
+    native.set(application, c"setWindowsMenu:", windows)
+    native.put(store(root), "mac.menuBar", bar)
+    native.set(application, c"setMainMenu:", bar)
+}
+pub fn settings(root: native.Obj) -> native.Obj needs { Library, native.Apple } {
+    let db = store(root)
+    let panel = native.view(.Box, native.frame(0.0, 0.0, 660.0, 420.0))
+    let body = box(db,panel,"settings.body")
+    place(body,0.0,52.0,660.0,368.0)
+    let _ = box(db,panel,"settings.toolbarRule")
+    let _ = box(db,panel,"settings.tabPlate")
+    for i in 0u64..7 {
+        let name = ["Profile","Account","Feeds","Reading","Writing","Provider","Library"][i].clone()
+        let b = button(root,panel,"settings.tab$i",name,786+i)
+        place(b,99.0+i.to_f64()*74.0,12.0,71.0,28.0)
+        if i > 0 { let _ = box(db,panel,"settings.tabRule$i") }
+    }
+    native.put(db,"settings.route",native.string("profile"))
+    redraw(root)
+    native.put(db, "preferences", panel)
+    refresh(root, false)
+    panel
+}

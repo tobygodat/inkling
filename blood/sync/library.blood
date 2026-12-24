@@ -1,0 +1,875 @@
+/// The books, articles, reading positions, highlights and incoming items in step with the server.
+///
+/// A book's id is the hash of its file (or canonical URL for an article) and books are only added,
+/// so books never conflict: each device sends up what the server lacks and brings down what it
+/// lacks. A position carries when it moved, and the later one wins in both directions, so it
+/// follows the device read last. Incoming raw HTML pages (saved URLs, feed items and newsletters)
+/// are parsed through `BookParser` (`prepare_article`, TOB-534) so there is only one parser.
+///
+/// `library_sync` runs off the UI thread. It stores the parsed files and covers it brings down
+/// (they are named by their hash, so writing them is safe from any thread) and leaves the index,
+/// `library.json`, and highlights files to the app, which records `LibraryOutcome` on the UI thread.
+namespace sync
+
+// Matches HighlightsBatch in server/src/highlights.ts. Readwise export is a separate step.
+pub const MAX_HIGHLIGHTS_PER_POST: u64 = 500
+
+priv struct ServerListing {
+    books: Vec<ServerBookRow>
+    inbox: Vec<ServerInboxItem>
+    incoming: Vec<ServerIncomingItem>
+}
+
+priv struct ServerBookRow {
+    id: str
+    title: str
+    author: Option<str>
+    format: books.book.Format
+    chapters: u64
+    cover: Option<str>
+    added: u64
+    chapter: u64
+    fraction: f32
+    position_at: u64
+    inbox: bool
+}
+
+priv struct ServerInboxItem {
+    readwise_id: str
+    category: str
+    state: str
+}
+
+priv struct ServerIncomingItem {
+    id: str
+    destination: str
+    url: str
+    title: Option<str>
+    author: Option<str>
+    site: Option<str>
+    state: str
+}
+
+priv struct ServerHighlight {
+    book_id: str
+    chapter: u64
+    start: u64
+    end: u64
+    words: str
+    made: u64
+}
+
+/// A staged item whose book this device has. The server deletes its only copy when it is told,
+/// so it is told once `library.json` lists the book, never before.
+@derive(Eq, Show)
+pub struct Settled {
+    pub path: str
+    pub book: books.book.BookId
+}
+
+/// Tells the server which staged items are safely in this device's library. Told twice, it
+/// changes nothing; never told, the item waits and is imported again. Returns those it refused,
+/// to tell it again: one refusal mustn't hold up the rest of the sync.
+pub fn library_settle(api: Api, settled: [Settled]) -> Vec<Settled> needs { Transport } fails { Error } {
+    let refused: Vec<Settled> = []
+    for item in settled {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("book_id", item.book.value)
+        w.field_str("state", "imported")
+        w.end_object()
+        let res: Result<Vec<u8>, Error> = try api.send(Method.Post, item.path, Body.Json { text: w.finish() })
+        match res {
+            .Ok(_) => {}
+            .Err(Error.Refused { .. }) => refused.push(item.clone())
+            .Err(stop) => fail stop
+        }
+    }
+    refused
+}
+
+priv fn settled_contains(list: [Settled], target: Settled) -> bool {
+    for item in list {
+        if item == target { return true }
+    }
+    false
+}
+
+/// Leaves out items imported again only because the server still lists them.
+pub fn LibraryOutcome.without(mut out: LibraryOutcome, recorded: [Settled]) {
+    let kept_imported: Vec<books.library.Prepared> = []
+    let kept_settled: Vec<Settled> = []
+    let i: u64 = 0
+    while i < out.imported.len() {
+        let already = i < out.settled.len() && settled_contains(recorded, out.settled[i])
+        if !already {
+            kept_imported.push(out.imported[i].clone())
+        }
+        i += 1
+    }
+    for s in out.settled {
+        if !settled_contains(recorded, s) {
+            kept_settled.push(s.clone())
+        }
+    }
+    out.imported = kept_imported
+    out.settled = kept_settled
+}
+
+/// What the app records in its library on the UI thread.
+@derive(Eq, Show)
+pub struct LibraryOutcome {
+    /// Books another device added. Their parsed files and covers are already stored.
+    pub books: Vec<books.library.Entry> = []
+    /// Places read on another device after this one, how many chapters the server's copy has, and when.
+    pub positions: Vec<(books.book.BookId, books.book.Position, u64, u64)> = []
+    /// Readwise uploads, saved URLs, feed items and newsletters, parsed and stored.
+    pub imported: Vec<books.library.Prepared> = []
+    /// What to tell the server about `imported`, through `library_settle`, once the index has them.
+    pub settled: Vec<Settled> = []
+    /// Missing artwork found for existing articles. Never count it as a new import.
+    pub artwork: Vec<books.library.Prepared> = []
+    /// Merged highlights to save for books that received highlights from another device.
+    pub highlights: Vec<(books.book.BookId, Vec<books.highlights.Highlight>)> = []
+    /// Books that couldn't go up or come down, with why. The rest carry on.
+    pub problems: Vec<str> = []
+}
+
+priv fn parse_listing(bytes: [u8]) -> ServerListing fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "Listing") }
+    let books: Option<Vec<ServerBookRow>> = .None
+    let inbox: Vec<ServerInboxItem> = []
+    let incoming: Vec<ServerIncomingItem> = []
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("books") {
+            let bcur = f.value
+            if !(bcur.kind()? is .Array) { fail json_bad(bcur.offset(), "books") }
+            let rows: Vec<ServerBookRow> = []
+            while bcur.next_elem()? is .Some(elem) {
+                rows.push(parse_book_row(elem)?)
+            }
+            books = .Some(rows)
+        } else if f.key_eq("inbox") {
+            let icur = f.value
+            if !(icur.kind()? is .Array) { fail json_bad(icur.offset(), "inbox") }
+            while icur.next_elem()? is .Some(elem) {
+                inbox.push(parse_inbox_item(elem)?)
+            }
+        } else if f.key_eq("incoming") {
+            let ncur = f.value
+            if !(ncur.kind()? is .Array) { fail json_bad(ncur.offset(), "incoming") }
+            while ncur.next_elem()? is .Some(elem) {
+                incoming.push(parse_incoming_item(elem)?)
+            }
+        }
+    }
+    let .Some(b) = books else { fail json_bad(0, "books") }
+    ServerListing { books: b, inbox, incoming }
+}
+
+priv fn parse_book_row(c: std.json.Cursor) -> ServerBookRow fails { std.json.Bad } {
+    let cur = c
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "Row") }
+    let id: Option<str> = .None
+    let title: Option<str> = .None
+    let author: Option<str> = .None
+    let format: Option<books.book.Format> = .None
+    let chapters: Option<u64> = .None
+    let cover: Option<str> = .None
+    let added: Option<u64> = .None
+    let chapter: u64 = 0
+    let fraction: f32 = 0.0f32
+    let position_at: u64 = 0
+    let inbox = false
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("id") { id = .Some(f.value.as_str()?) }
+        else if f.key_eq("title") { title = .Some(f.value.as_str()?) }
+        else if f.key_eq("author") { author = read_opt_str(f.value)? }
+        else if f.key_eq("format") { format = .Some(books.book.Format.parse(f.value.as_str()?)?) }
+        else if f.key_eq("chapters") { chapters = .Some(f.value.as_u64()?) }
+        else if f.key_eq("cover") { cover = read_opt_str(f.value)? }
+        else if f.key_eq("added") { added = .Some(f.value.as_u64()?) }
+        else if f.key_eq("chapter") { chapter = f.value.as_u64()? }
+        else if f.key_eq("fraction") { fraction = f.value.as_f64()?.to_f32() }
+        else if f.key_eq("position_at") { position_at = f.value.as_u64()? }
+        else if f.key_eq("inbox") { inbox = f.value.as_bool()? }
+    }
+    let .Some(id_s) = id else { fail json_bad(0, "id") }
+    let .Some(title_s) = title else { fail json_bad(0, "title") }
+    let .Some(fmt) = format else { fail json_bad(0, "format") }
+    let .Some(chs) = chapters else { fail json_bad(0, "chapters") }
+    let .Some(add) = added else { fail json_bad(0, "added") }
+    ServerBookRow { id: id_s, title: title_s, author, format: fmt, chapters: chs, cover, added: add, chapter, fraction, position_at, inbox }
+}
+
+priv fn parse_inbox_item(c: std.json.Cursor) -> ServerInboxItem fails { std.json.Bad } {
+    let cur = c
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "InboxItem") }
+    let readwise_id: Option<str> = .None
+    let category: Option<str> = .None
+    let state: Option<str> = .None
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("readwise_id") { readwise_id = .Some(f.value.as_str()?) }
+        else if f.key_eq("category") { category = .Some(f.value.as_str()?) }
+        else if f.key_eq("state") { state = .Some(f.value.as_str()?) }
+    }
+    let .Some(rid) = readwise_id else { fail json_bad(0, "readwise_id") }
+    let .Some(cat) = category else { fail json_bad(0, "category") }
+    let .Some(st) = state else { fail json_bad(0, "state") }
+    ServerInboxItem { readwise_id: rid, category: cat, state: st }
+}
+
+priv fn parse_incoming_item(c: std.json.Cursor) -> ServerIncomingItem fails { std.json.Bad } {
+    let cur = c
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "IncomingItem") }
+    let id: Option<str> = .None
+    let destination: Option<str> = .None
+    let url: Option<str> = .None
+    let title: Option<str> = .None
+    let author: Option<str> = .None
+    let site: Option<str> = .None
+    let state: Option<str> = .None
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("id") { id = .Some(f.value.as_str()?) }
+        else if f.key_eq("destination") { destination = .Some(f.value.as_str()?) }
+        else if f.key_eq("url") { url = .Some(f.value.as_str()?) }
+        else if f.key_eq("title") { title = read_opt_str(f.value)? }
+        else if f.key_eq("author") { author = read_opt_str(f.value)? }
+        else if f.key_eq("site") { site = read_opt_str(f.value)? }
+        else if f.key_eq("state") { state = .Some(f.value.as_str()?) }
+    }
+    let .Some(id_s) = id else { fail json_bad(0, "id") }
+    let .Some(dest) = destination else { fail json_bad(0, "destination") }
+    let .Some(u) = url else { fail json_bad(0, "url") }
+    let .Some(st) = state else { fail json_bad(0, "state") }
+    ServerIncomingItem { id: id_s, destination: dest, url: u, title, author, site, state: st }
+}
+
+priv fn parse_highlights_listing(bytes: [u8]) -> Vec<ServerHighlight> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "HighlightsListing") }
+    let out: Option<Vec<ServerHighlight>> = .None
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("highlights") {
+            let acur = f.value
+            if !(acur.kind()? is .Array) { fail json_bad(acur.offset(), "highlights") }
+            let list: Vec<ServerHighlight> = []
+            while acur.next_elem()? is .Some(elem) {
+                let hcur = elem
+                if !(hcur.kind()? is .Object) { fail json_bad(hcur.offset(), "ServerHighlight") }
+                let book_id: Option<str> = .None
+                let chapter: Option<u64> = .None
+                let start: Option<u64> = .None
+                let end: Option<u64> = .None
+                let words: Option<str> = .None
+                let made: Option<u64> = .None
+                while hcur.next_field()? is .Some(hf) {
+                    if hf.key_eq("book_id") { book_id = .Some(hf.value.as_str()?) }
+                    else if hf.key_eq("chapter") { chapter = .Some(hf.value.as_u64()?) }
+                    else if hf.key_eq("start") { start = .Some(hf.value.as_u64()?) }
+                    else if hf.key_eq("end") { end = .Some(hf.value.as_u64()?) }
+                    else if hf.key_eq("words") { words = .Some(hf.value.as_str()?) }
+                    else if hf.key_eq("made") { made = .Some(hf.value.as_u64()?) }
+                }
+                let .Some(bid) = book_id else { fail json_bad(0, "book_id") }
+                let .Some(ch) = chapter else { fail json_bad(0, "chapter") }
+                let .Some(st) = start else { fail json_bad(0, "start") }
+                let .Some(en) = end else { fail json_bad(0, "end") }
+                let .Some(wd) = words else { fail json_bad(0, "words") }
+                let .Some(md) = made else { fail json_bad(0, "made") }
+                list.push(ServerHighlight { book_id: bid, chapter: ch, start: st, end: en, words: wd, made: md })
+            }
+            out = .Some(list)
+        }
+    }
+    let .Some(res) = out else { fail json_bad(0, "highlights") }
+    res
+}
+
+priv fn find_server_row(rows: [ServerBookRow], id: str) -> Option<ServerBookRow> {
+    for r in rows {
+        if r.id == id { return .Some(r.clone()) }
+    }
+    .None
+}
+
+priv fn has_entry_id(entries: [books.library.Entry], id: str) -> bool {
+    for e in entries {
+        if e.id.value == id { return true }
+    }
+    false
+}
+
+/// Brings the library in `dir` and the server into step. A book that can't move is a problem
+/// and the rest go on; being offline or signed out stops it.
+pub fn library_sync(api: Api, dir: str) -> LibraryOutcome needs { Transport, host.Hash, std.sys.Random, books.import.PdfParser, books.import.ArticleParser, books.import.ImageFetcher, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let listing_bytes = api.send(Method.Get, "/v1/library", Body.None)?
+    let listing = try {
+        parse_listing(listing_bytes.view_of())?
+    } catch {
+        std.json.Bad { at, expected, found } => fail bad_answer(std.json.Bad { at, expected, found })
+    }
+
+    let lib = try {
+        books.library.Library.open(dir)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Local {
+            message: "The library couldn't be read (${io_err_msg(std.sys.IoError { kind, path })}).",
+        }
+    }
+    let entries: Vec<books.library.Entry> = []
+    for e in lib.entries() {
+        entries.push(e.clone())
+    }
+    let out = LibraryOutcome {}
+
+    let on_server: Vec<str> = []
+    for b in listing.books {
+        on_server.push(b.id.clone())
+    }
+
+    // A large pre-artwork library mustn't hold up reading positions or highlights.
+    let repairs: u64 = 4
+    // Oldest first, so the server lists them in the order they were added.
+    let idx = entries.len()
+    while idx > 0 {
+        idx -= 1
+        let entry = entries[idx].clone()
+        let there = find_server_row(listing.books.view_of(), entry.id.value)
+        let uploaded_ok = try {
+            match there {
+                .None => upload_book(api, dir, entry, mut out.problems)?
+                .Some(b) if (b.cover is .None) && (entry.cover is .Some(_)) => {
+                    send_cover(api, dir, entry)?
+                    send_row(api, dir, entry, .None)?
+                }
+                .Some(_) => {}
+            }
+            true
+        } catch {
+            Error.Refused { message, .. } => {
+                out.problems.push("${entry.title} didn't go up: $message")
+                false
+            }
+            Error.Local { message } => {
+                out.problems.push("${entry.title} didn't go up: $message")
+                false
+            }
+            _ => ?
+        }
+        if !uploaded_ok { continue }
+        if there is .None {
+            on_server.push(entry.id.value.clone())
+        }
+        if (there is .Some(_)) && entry.format == books.book.Format.Article && repairs > 0 {
+            artwork_repair(api, dir, entry, mut repairs, mut out)
+        }
+        let remote_pos_at: u64 = match there {
+            .Some(b) => b.position_at
+            .None => 0
+        }
+        match there {
+            .Some(b) if b.position_at > entry.position_at => {
+                out.positions.push((entry.id.clone(), books.book.Position { chapter: b.chapter, fraction: b.fraction }, b.chapters, b.position_at))
+            }
+            _ if entry.position_at > remote_pos_at => {
+                let place = entry.position_among(match there { .Some(b) => b.chapters, .None => entry.chapters })
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_u64("at", entry.position_at)
+                w.field_u64("chapter", place.chapter)
+                w.field_f64("fraction", place.fraction.to_f64())
+                w.end_object()
+                let _ = api.send(Method.Put, "/v1/books/${entry.id.value}/position", Body.Json { text: w.finish() })?
+            }
+            _ => {}
+        }
+    }
+
+    for row in listing.books {
+        if has_entry_id(entries.view_of(), row.id) { continue }
+        let dl_opt: Option<books.library.Entry> = try {
+            Option.Some(download_book(api, dir, row, mut out.problems)?)
+        } catch {
+            Error.Refused { message, .. } => {
+                out.problems.push("${row.title} didn't come down: $message")
+                Option.None
+            }
+            Error.Local { message } => {
+                out.problems.push("${row.title} didn't come down: $message")
+                Option.None
+            }
+            _ => ?
+        }
+        if dl_opt is .Some(entry) {
+            out.books.push(entry)
+        }
+    }
+
+    // Sync highlights before taking any inbox or incoming items, and only for books already on
+    // the server so Readwise always has the book's title, author and source URL.
+    sync_highlights(api, dir, entries.view_of(), out.books.view_of(), on_server.view_of(), mut out.highlights)?
+
+    for item in listing.inbox {
+        if item.state != "waiting" { continue }
+        let path = "/v1/inbox/${item.readwise_id}"
+        let go_on = take_staged(api, path, "Readwise upload", mut out, |bytes: [u8]| -> ImportOutcome {
+            import_upload(dir, item, bytes)
+        })?
+        if !go_on { return out }
+    }
+
+    for item in listing.incoming {
+        if item.state != "waiting" { continue }
+        let path = "/v1/incoming/${item.id}"
+        let name = match item.title {
+            .Some(t) => t.clone()
+            .None => item.url.clone()
+        }
+        let go_on = take_staged(api, path, name, mut out, |bytes: [u8]| -> ImportOutcome {
+            import_incoming(dir, item, bytes)
+        })?
+        if !go_on { return out }
+    }
+
+    out
+}
+
+/// Imports one staged item, and says whether to go on to the next. An item that can't be read is
+/// settled as failed; one this device couldn't store stays on the server for the next sync. A
+/// network error after an import ends the pass early, so the app still records what it brought.
+priv fn take_staged(
+    api: Api,
+    path: str,
+    name: str,
+    mut out: LibraryOutcome,
+    import_fn: |[u8]| -> ImportOutcome,
+) -> bool needs { Transport } fails { Error } {
+    let fetch_res: Result<Vec<u8>, Error> = try api.send(Method.Get, "$path/file", Body.None)
+    let bytes = match fetch_res {
+        .Ok(b) => b
+        // Another device took it first.
+        .Err(Error.Refused { status: 404u16, .. }) => return true
+        .Err(e) => {
+            if !out.imported.is_empty() {
+                out.problems.push("Sync stopped before $name: ${e.display()}")
+                return false
+            }
+            fail e
+        }
+    }
+    match import_fn(bytes.view_of()) {
+        .Imported { prepared } => {
+            out.settled.push(Settled { path: path.clone(), book: prepared.id.clone() })
+            out.imported.push(prepared)
+        }
+        .LocalIo { why } => {
+            out.problems.push("$name couldn't be stored, so it waits on the server: $why")
+        }
+        .BadContent { why } => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("error", why)
+            w.field_str("state", "failed")
+            w.end_object()
+            let settle_res: Result<Vec<u8>, Error> = try api.send(Method.Post, path, Body.Json { text: w.finish() })
+            if settle_res is .Err(e) {
+                if !out.imported.is_empty() {
+                    out.problems.push("Sync stopped at $name: ${e.display()}")
+                    return false
+                }
+                fail e
+            }
+        }
+    }
+    true
+}
+
+priv enum ImportOutcome {
+    Imported { prepared: books.library.Prepared }
+    BadContent { why: str }
+    LocalIo { why: str }
+}
+
+/// Parses a Readwise upload into the library's folder, as Add would.
+priv fn import_upload(dir: str, item: ServerInboxItem, bytes: [u8]) -> ImportOutcome needs { host.Hash, std.sys.Random, books.import.PdfParser, std.sys.Fs } {
+    let ext = if item.category == "pdf" { "pdf" } else { "epub" }
+    let incoming = std.path.join(dir, "incoming")
+    let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(incoming)
+    if mk is .Err(e) { return .LocalIo { why: io_err_msg(e) } }
+    let file = std.path.join(incoming, "${books.import.book_id(bytes).value}.$ext")
+    let wr: Result<(), std.sys.IoError> = try books.library.write_atomic(file, bytes)
+    if wr is .Err(e) { return .LocalIo { why: io_err_msg(e) } }
+    let res: Result<books.library.Prepared, books.import.ImportError> = try books.library.prepare(dir, file)
+    let _ = try std.sys.Fs.remove(file)
+    match res {
+        .Ok(p) => .Imported { prepared: p }
+        .Err(books.import.ImportError.Unreadable { why }) => .LocalIo { why: why.clone() }
+        .Err(e) => .BadContent { why: e.display() }
+    }
+}
+
+pub layer TransportImageFetcher: books.import.ImageFetcher needs { Transport } {
+    fn fetch(url: str) -> Option<Vec<u8>> {
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return .None
+        }
+        let resp = try {
+            Transport.send(Method.Get, url, [], .None, [])?
+        } catch {
+            Error.SignedOut | Error.Refused { .. } | Error.Offline | Error.Local { .. } | Error.Unfinished => return .None
+        }
+        if resp.status >= 200u16 && resp.status < 300u16 {
+            .Some(resp.body)
+        } else {
+            .None
+        }
+    }
+}
+
+/// Parses a staged HTML article (from `/save`, a feed, or a newsletter) through `books.library.prepare_article`.
+priv fn import_incoming(dir: str, item: ServerIncomingItem, bytes: [u8]) -> ImportOutcome needs { host.Hash, books.import.ArticleParser, books.import.ImageFetcher, std.sys.Fs } {
+    let html = utf8_lossy(bytes)
+    let res: Result<books.library.Prepared, books.import.ImportError> = try books.library.prepare_article(dir, item.url, html)
+    let prepared = match res {
+        .Ok(p) => p
+        .Err(books.import.ImportError.Unreadable { why }) => return .LocalIo { why: why.clone() }
+        .Err(e) => return .BadContent { why: e.display() }
+    }
+    if prepared.author is .None {
+        prepared.author = item.author.clone()
+    }
+    if prepared.site is .None {
+        prepared.site = item.site.clone()
+    }
+    if prepared.title.is_empty() {
+        if item.title is .Some(t) {
+            prepared.title = t.clone()
+        }
+    }
+    prepared.inbox = item.destination == "inbox"
+    .Imported { prepared }
+}
+
+pub fn highlight_same(a: books.highlights.Highlight, b: books.highlights.Highlight) -> bool {
+    a.chapter == b.chapter && a.start == b.start && a.end == b.end && a.words == b.words
+}
+
+priv fn has_highlight(list: [books.highlights.Highlight], h: books.highlights.Highlight) -> bool {
+    for x in list {
+        if highlight_same(x, h) { return true }
+    }
+    false
+}
+
+/// Syncs highlights in both directions for every book on this device. Uploading pushes unsent
+/// highlights to Readwise on the server when connected.
+priv fn sync_highlights(
+    api: Api,
+    dir: str,
+    local_entries: [books.library.Entry],
+    downloaded: [books.library.Entry],
+    on_server: [str],
+    mut out: Vec<(books.book.BookId, Vec<books.highlights.Highlight>)>,
+) needs { Transport, std.sys.Fs } fails { Error } {
+    let listed_res: Result<Vec<u8>, Error> = try api.send(Method.Get, "/v1/highlights", Body.None)
+    let listed_bytes = match listed_res {
+        .Ok(b) => b
+        // Older server without highlights sync: leave local highlights untouched.
+        .Err(Error.Refused { status: 404u16, .. }) => return
+        .Err(e) => fail e
+    }
+    let listed = try {
+        parse_highlights_listing(listed_bytes.view_of())?
+    } catch {
+        std.json.Bad { at, expected, found } => fail bad_answer(std.json.Bad { at, expected, found })
+    }
+
+    let remote_by_book: Map<str, Vec<books.highlights.Highlight>> = Map.new()
+    for h in listed {
+        let cur_list = remote_by_book.lookup(h.book_id) ?? []
+        cur_list.push(books.highlights.Highlight {
+            chapter: h.chapter,
+            start: h.start,
+            end: h.end,
+            words: h.words.clone(),
+            made: h.made,
+        })
+        remote_by_book.insert(h.book_id.clone(), move cur_list)
+    }
+
+    let all_entries: Vec<books.library.Entry> = []
+    for e in local_entries { all_entries.push(e.clone()) }
+    for e in downloaded { all_entries.push(e.clone()) }
+
+    for entry in all_entries {
+        let local = books.highlights.load(dir, entry.id)
+        let remote = remote_by_book.lookup(entry.id.value) ?? []
+
+        let is_on_server = for id in on_server {
+            if id == entry.id.value { break true }
+        } else {
+            false
+        }
+
+        if is_on_server {
+            let missing: Vec<books.highlights.Highlight> = []
+            for h in local {
+                if !has_highlight(remote.view_of(), h) {
+                    missing.push(h.clone())
+                }
+            }
+            let pos: u64 = 0
+            while pos < missing.len() {
+                let end = pos + MAX_HIGHLIGHTS_PER_POST
+                let stop = if end < missing.len() { end } else { missing.len() }
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.key("highlights")
+                w.begin_array()
+                let j = pos
+                while j < stop {
+                    let h = missing[j].clone()
+                    w.begin_object()
+                    w.field_u64("chapter", h.chapter)
+                    w.field_u64("end", h.end)
+                    w.field_u64("made", h.made)
+                    w.field_u64("start", h.start)
+                    w.field_str("words", h.words)
+                    w.end_object()
+                    j += 1
+                }
+                w.end_array()
+                w.end_object()
+                let _ = api.send(Method.Post, "/v1/books/${entry.id.value}/highlights", Body.Json { text: w.finish() })?
+                pos = stop
+            }
+        }
+
+        let merged = local
+        let before = merged.len()
+        for r in remote {
+            if !has_highlight(merged.view_of(), r) {
+                merged.push(r.clone())
+            }
+        }
+        if merged.len() > before {
+            sort_highlights(mut merged)
+            out.push((entry.id.clone(), merged))
+        }
+    }
+}
+
+/// The parsed file, every chapter, its images, the cover, then the row: the server refuses the
+/// row until the file and chapters are there, so a sync cut short leaves no half book in an
+/// agent's list.
+priv fn upload_book(api: Api, dir: str, entry: books.library.Entry, mut problems: Vec<str>) needs { Transport, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let bytes = try {
+        std.sys.Fs.read(books.library.book_path(dir, entry.id))?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Local {
+            message: "its file couldn't be read (${io_err_msg(std.sys.IoError { kind, path })})",
+        }
+    }
+    if bytes.len() > MAX_FILE_BYTES {
+        fail Error.Local { message: "it is larger than the 25 MB the server keeps" }
+    }
+    let book = try {
+        books.book.Book.from_json_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { at, expected, found } => {
+            let b = std.json.Bad { at, expected, found }
+            fail Error.Local { message: "its file couldn't be read (${b.format()})" }
+        }
+    }
+    let _ = api.send(Method.Put, "/v1/books/${entry.id.value}/file", Body.Bytes { data: bytes })?
+    let at: u64 = 0
+    for chapter in book.chapters {
+        let title = chapter.title.clone() ?? "Chapter ${at + 1}"
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("text", chapter.text)
+        w.field_str("title", title)
+        w.end_object()
+        let _ = api.send(Method.Put, "/v1/books/${entry.id.value}/chapters/$at", Body.Json { text: w.finish() })?
+        at += 1
+    }
+    let img_folder = std.path.join(dir, books.import.image_dir(entry.id))
+    for name in book_images(book) {
+        let img_bytes = std.sys.Fs.read(std.path.join(img_folder, name)) ?? continue
+        let _ = api.send(Method.Put, "/v1/books/${entry.id.value}/images/$name", Body.Bytes { data: img_bytes })?
+    }
+    if entry.format == books.book.Format.Article {
+        let art_res: Result<(), Error> = try artwork_upload(api, dir, entry)
+        if art_res is .Err(e) {
+            problems.push("Couldn't send artwork for ${entry.title}: ${e.display()}")
+        }
+    }
+    send_cover(api, dir, entry)?
+    let src_url: Option<str> = match book.source {
+        .Some(s) => .Some(s.url.clone())
+        .None => .None
+    }
+    send_row(api, dir, entry, src_url)?
+}
+
+priv fn send_cover(api: Api, dir: str, entry: books.library.Entry) needs { Transport, std.sys.Fs } fails { Error } {
+    let .Some(name) = entry.cover else { return }
+    let bytes = try {
+        std.sys.Fs.read(std.path.join(std.path.join(dir, "covers"), name))?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Local {
+            message: "its cover couldn't be read (${io_err_msg(std.sys.IoError { kind, path })})",
+        }
+    }
+    let _ = api.send(Method.Put, "/v1/covers/$name", Body.Bytes { data: bytes })?
+}
+
+priv fn send_row(api: Api, dir: str, entry: books.library.Entry, source_url: Option<str>) needs { Transport, std.sys.Fs } fails { Error } {
+    let src_url: Option<str> = match source_url {
+        .Some(u) => Option.Some(u.clone())
+        .None => {
+            let loaded = try books.library.load(dir, entry.id)
+            match loaded {
+                .Ok(b) => match b.source {
+                    .Some(s) => Option.Some(s.url)
+                    .None => Option.None
+                }
+                .Err(_) => Option.None
+            }
+        }
+    }
+    // Alphabetical key order matching `serde_json::json!`.
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("added", entry.added)
+    write_opt_str(mut w, "author", entry.author)
+    w.field_u64("chapters", entry.chapters)
+    write_opt_str(mut w, "cover", entry.cover)
+    w.field_str("format", entry.format.as_str())
+    w.field_bool("inbox", entry.inbox)
+    write_opt_str(mut w, "source_url", src_url)
+    w.field_str("title", entry.title)
+    w.end_object()
+    let _ = api.send(Method.Put, "/v1/books/${entry.id.value}", Body.Json { text: w.finish() })?
+}
+
+/// Stores a book another device added: its parsed file, checked to be one, and its cover.
+priv fn download_book(api: Api, dir: str, row: ServerBookRow, mut problems: Vec<str>) -> books.library.Entry needs { Transport, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let id = books.book.BookId { value: row.id.clone() }
+    let bytes = api.send(Method.Get, "/v1/books/${row.id}/file", Body.None)?
+    let book = try {
+        books.book.Book.from_json_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { at, expected, found } => {
+            let b = std.json.Bad { at, expected, found }
+            fail Error.Local { message: "its file couldn't be read (${b.format()})" }
+        }
+    }
+    if book.id != id {
+        fail Error.Local { message: "its file is another book" }
+    }
+    let folder = std.path.join(dir, books.import.image_dir(id))
+    for name in book_images(book) {
+        let img_res: Result<Vec<u8>, Error> = try api.send(Method.Get, "/v1/books/${row.id}/images/$name", Body.None)
+        match img_res {
+            .Ok(image) => {
+                try {
+                    std.sys.Fs.make_dir_all(folder)?
+                    books.library.write_atomic(std.path.join(folder, name), image.view_of())?
+                } catch {
+                    std.sys.IoError { kind, path } => fail Error.Local { message: io_err_msg(std.sys.IoError { kind, path }) }
+                }
+            }
+            // A picture the other device couldn't send shows as its alt text.
+            .Err(Error.Refused { status: 404u16, .. }) => {}
+            .Err(e) => fail e
+        }
+    }
+    try {
+        books.library.write_atomic(books.library.book_path(dir, id), bytes.view_of())?
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Local { message: io_err_msg(std.sys.IoError { kind, path }) }
+    }
+    let cover: Option<str> = match row.cover {
+        .Some(name) if !name.contains("/") && !name.starts_with(".") => {
+            let image = api.send(Method.Get, "/v1/covers/$name", Body.None)?
+            let saved = try {
+                std.sys.Fs.make_dir_all(std.path.join(dir, "covers"))?
+                books.library.write_atomic(std.path.join(std.path.join(dir, "covers"), name), image.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if saved { .Some(name.clone()) } else { .None }
+        }
+        _ => .None
+    }
+    let meta = books.library.Prepared.of(book)
+    if book.format == books.book.Format.Article {
+        let art_res: Result<(), Error> = try artwork_download(api, dir, mut meta)
+        if art_res is .Err(e) {
+            problems.push("Couldn't get artwork for ${row.title}: ${e.display()}")
+        }
+    }
+    books.library.Entry {
+        id,
+        title: row.title.clone(),
+        author: row.author.clone(),
+        format: row.format,
+        position: books.book.Position { chapter: row.chapter, fraction: row.fraction },
+        added: row.added,
+        chapters: row.chapters,
+        cover,
+        opened: 0,
+        position_at: row.position_at,
+        archived: 0,
+        site: meta.site,
+        words: meta.words,
+        excerpt: meta.excerpt,
+        picture: meta.picture,
+        icon: meta.icon,
+        inbox: row.inbox,
+        newsletter: meta.newsletter,
+    }
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// The file names of the pictures a book's chapters show, as `images/<id>/<n>.<ext>` links name them.
+pub fn book_images(book: books.book.Book) -> Vec<str> {
+    let prefix = "${books.import.image_dir(book.id)}/"
+    let names: Vec<str> = []
+    for c in book.chapters {
+        let pos: u64 = 0
+        while pos < c.text.len() {
+            let at = c.text.find_from(prefix, pos) ?? break
+            let start = at + prefix.len()
+            let end = start
+            while end < c.text.len() {
+                let b = c.text.byte(end)
+                if is_ascii_alnum(b) || b == '.' {
+                    end += 1
+                } else {
+                    break
+                }
+            }
+            let name = c.text[start..end].clone()
+            if name.contains(".") && !name.starts_with(".") {
+                names.push(name)
+            }
+            pos = at + prefix.len()
+        }
+    }
+    names.sort()
+    let deduped: Vec<str> = []
+    for n in names {
+        if deduped.is_empty() || deduped[deduped.len() - 1] != n {
+            deduped.push(n.clone())
+        }
+    }
+    deduped
+}

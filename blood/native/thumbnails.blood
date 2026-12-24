@@ -1,0 +1,79 @@
+namespace native
+
+// Match Thumbnails.decode. An ICO can contain multiple resolutions. Prefer
+// the largest, then let ImageIO downsample before we create a platform image.
+priv fn constant_key(ptr: std.ffi.Ptr<u8>) -> Obj needs { Apple } {
+    let bits = 0u64
+    let _ = Apple.load(mut bits,ptr.raw(),8)
+    num(bits)
+}
+priv fn property(dict: Obj,key: std.ffi.Ptr<u8>,value: Obj) needs { Apple } {
+    let _ = msg_two(dict,Apple.sel(c"setObject:forKey:"),value,constant_key(key))
+}
+pub fn thumbnail(path: str,side: f64,mut size: f64) -> Obj needs { Apple } {
+    let source = Apple.image_source(file(path),nil())
+    if source == nil() { return nil() }
+    defer Apple.dispose(source)
+    let best = 0u64
+    let width = 0u64
+    for i in 0u64..std.num.min(256u64,Apple.image_count(source)) {
+        let props = Apple.image_properties(source,i,nil())
+        if props == nil() { continue }
+        let w = get(send(props,c"objectForKey:",constant_key(Apple.width_key())),c"unsignedIntegerValue").bits()
+        Apple.dispose(props)
+        if w > width { width = w; best = i }
+    }
+    let picture = downsample(source,best,300)
+    if picture == nil() { return nil() }
+    defer Apple.dispose(picture)
+    let painted = fills(picture)
+    let scale = if phone() { Apple.d(get(Apple.cls(c"UIScreen"),c"mainScreen"),Apple.sel(c"scale")) } else { 1.0 }
+    size = std.f64.min(if painted { side } else { side*0.7 },std.f64.max(side/2.0,2.0*Apple.pixel_width(picture).to_f64()/std.f64.max(1.0,scale)))
+    if phone() { send(Apple.cls(c"UIImage"),c"imageWithCGImage:",picture) }
+    else { Apple.auto(Apple.from_cg(get(Apple.cls(c"NSImage"),c"alloc"),Apple.sel(c"initWithCGImage:size:"),picture,Size { w: 0.0,h: 0.0 })) }
+}
+priv fn downsample(source: Obj,index: u64,limit: u64) -> Obj needs { Apple } {
+    let opts = make(c"NSMutableDictionary")
+    let yes = send(Apple.cls(c"NSNumber"),c"numberWithBool:",num(1))
+    property(opts,Apple.always(),yes)
+    property(opts,Apple.transform(),yes)
+    property(opts,Apple.cache_now(),yes)
+    property(opts,Apple.max_pixels(),number(limit.to_f64()))
+    Apple.preview(source,index,opts)
+}
+priv fn fills(picture: Obj) -> bool needs { Apple } {
+    let ctx = Apple.mask(nil(),32,32,8,32,nil(),7)
+    if ctx == nil() { return true }
+    defer Apple.dispose(ctx)
+    Apple.paint(ctx,frame(0.0,0.0,32.0,32.0),picture)
+    let pixels = Apple.pixels(ctx)
+    if pixels == 0 { return true }
+    for at in [48u64,976,513,542] {
+        let alpha = 0u64
+        let _ = Apple.load(mut alpha,pixels+at,1)
+        if alpha <= 200 { return false }
+    }
+    true
+}
+pub fn portrait_jpeg(data: Obj) -> Obj needs { Apple } {
+    let src = Apple.data_source(data,nil())
+    if src == nil() { return nil() }
+    defer Apple.dispose(src)
+    let preview = downsample(src,0,320)
+    if preview == nil() { return nil() }
+    defer Apple.dispose(preview)
+    let w = Apple.pixel_width(preview)
+    let h = Apple.pixel_height(preview)
+    let edge = std.num.min(w,h)
+    let crop = Apple.crop(preview,frame(((w-edge)/2).to_f64(),((h-edge)/2).to_f64(),edge.to_f64(),edge.to_f64()))
+    if crop == nil() { return nil() }
+    defer Apple.dispose(crop)
+    let output = make(c"NSMutableData")
+    let dest = Apple.jpeg(output,string("public.jpeg"),1,nil())
+    if dest == nil() { return nil() }
+    defer Apple.dispose(dest)
+    let opts = make(c"NSMutableDictionary")
+    property(opts,Apple.quality(),number(0.9))
+    Apple.write_image(dest,crop,opts)
+    if Apple.finalize(dest) { output } else { nil() }
+}

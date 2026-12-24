@@ -1,0 +1,187 @@
+namespace core.ask
+
+@derive(Eq, Show)
+pub enum Ask { FixGrammar, NextLine(u64), FindWord { start: u64, end: u64 }, Freeform(str) }
+@derive(Eq, Show)
+pub struct Request { priv draft: str, priv ask: Ask }
+@derive(Copy, Eq, Show)
+pub enum BadRequest { OutOfRange, EmptySelection, EmptyInstruction }
+@derive(Copy, Eq, Show)
+pub enum AnswerError { Empty, NotAList, NoAlternatives }
+pub fn BadRequest.message(e: BadRequest) -> str {
+    match e {
+        .OutOfRange => "The text changed under the request.",
+        .EmptySelection => "Select a word or phrase first.",
+        .EmptyInstruction => "Type what you'd like changed.",
+    }
+}
+pub fn AnswerError.message(e: AnswerError) -> str {
+    match e {
+        .Empty => "The model returned nothing.",
+        .NotAList => "The model's answer wasn't a list of words. Try again.",
+        .NoAlternatives => "The model found no other words for this.",
+    }
+}
+
+pub fn Request.new(draft: str, ask: Ask) -> Request fails { BadRequest } {
+    let checked: Ask = match ask {
+        .FindWord { start, end } => {
+            if !core.review.valid(draft,start,end) { fail .OutOfRange }
+            let selected = draft[start..end].clone()
+            let word = core.words.trim(selected)
+            if word.is_empty() { fail .EmptySelection }
+            let at = start + core.words.edges(selected).0
+            .FindWord { start: at, end: at + word.len() }
+        },
+        .NextLine(at) => {
+            if !core.review.valid(draft,at,at) { fail .OutOfRange }
+            .NextLine(at)
+        },
+        .Freeform(s) => {
+            if core.words.trim(s).is_empty() { fail .EmptyInstruction }
+            .Freeform(core.words.trim(s))
+        },
+        .FixGrammar => .FixGrammar,
+    }
+    Request { draft: draft.clone(), ask: checked }
+}
+pub fn Request.draft(r: Request) -> str { r.draft.clone() }
+pub fn Request.ask(r: Request) -> Ask { r.ask.clone() }
+
+pub fn Request.prompt(r: Request) -> core.ai.Prompt {
+    let system = "You are the editor inside a minimal writing app. The author reviews every change you make, one at a time, so change only what the request needs. Keep everything else exactly as written: the author's words, voice, tense, line breaks and formatting."
+    let whole = "Reply with the whole revised draft and nothing else: no preamble, no commentary, no quotation marks or code fences around it."
+    let draft = r.draft.clone()
+    let user = match r.ask {
+        .FixGrammar => "Fix the spelling, grammar and punctuation in this draft. Don't reword anything that is already correct.\n\n<draft>\n$draft\n</draft>\n\n$whole",
+        .Freeform(s) => "Revise this draft as the author asks.\n\nRequest: $s\n\n<draft>\n$draft\n</draft>\n\n$whole",
+        .NextLine(at) => "Continue this draft from the cursor with one to three sentences in the author's voice.\n\n<before_cursor>\n${draft[0..at]}\n</before_cursor>\n\n<after_cursor>\n${draft[at..draft.len()]}\n</after_cursor>\n\nReply with only the new text that goes at the cursor: no preamble, no commentary, no quotation marks.",
+        .FindWord { start, end } => "Suggest other words or phrases for the selected text that fit its sentence and the author's voice.\n\n<before>\n${draft[0..start]}\n</before>\n\n<selected>\n${draft[start..end]}\n</selected>\n\n<after>\n${draft[end..draft.len()]}\n</after>\n\nReply with only a JSON array of 3 to 6 strings, best first, for example [\"quiet\", \"hushed\", \"still\"]. Leave out the selected text itself.",
+    }
+    core.ai.Prompt { system, user }
+}
+
+pub fn parse_alternatives(answer: str, original: str) -> Vec<str> fails { AnswerError } {
+    let start = answer.find("[") ?? answer.len()
+    let end = answer.rfind("]") ?? 0
+    if start >= end { fail .NotAList }
+    let list = std.json.decode<Vec<str>>(answer[start..end+1]) ?? fail .NotAList
+    let out: Vec<str> = []
+    for item in list {
+        let word = core.words.trim(item)
+        if !word.is_empty() && word != core.words.trim(original) && !out.contains(word) { out.push(word) }
+    }
+    if out.is_empty() { fail .NoAlternatives }
+    out
+}
+
+fn unfence(answer: str) -> str {
+    let t = core.words.trim(answer)
+    if t.len() < 6 || !t.starts_with("```") || !t.ends_with("```") { return answer.clone() }
+    let inner = t[3..t.len()-3].clone()
+    let from = if inner.contains("\n") { (inner.find("\n") ?? 0) + 1 } else { 0u64 }
+    inner[from..inner.len()].clone()
+}
+
+/// The two-byte limit avoids adding spaces in scripts such as CJK.
+fn needs_space(left: str, right: str) -> bool {
+    if left.is_empty() || right.is_empty() { return false }
+    let a = std.text.decode_char(left,left.floor_char_boundary(left.len()-1))
+    let b = std.text.decode_char(right,0)
+    a.len < 3 && b.len < 3 && !std.text.is_whitespace(a.c) && !std.text.is_whitespace(b.c)
+        && !"([".contains(left[left.len()-a.len..left.len()]) && !".,;:!?)]".contains(right[0..b.len])
+}
+
+pub fn Request.review(r: Request, raw: str) -> core.review.Review fails { AnswerError } {
+    let answer = unfence(raw)
+    let body = core.words.trim(answer)
+    if body.is_empty() { fail .Empty }
+    let draft = r.draft.clone()
+    match r.ask {
+        .FindWord { start, end } => {
+            let words = parse_alternatives(answer,draft[start..end])?
+            core.review.alternatives(draft,start,end,words) ?? fail .NoAlternatives
+        },
+        .NextLine(at) => {
+            let end = core.words.edges(answer).1
+            let i = 0u64
+            while i < end && (answer.byte(i) == ' ' || answer.byte(i) == '\t') { i += 1 }
+            let text = answer[i..end].clone()
+            let out = ""
+            if needs_space(draft[0..at],text) { out.push(" ") }
+            out.push(text)
+            if needs_space(text,draft[at..draft.len()]) { out.push(" ") }
+            core.review.alternatives(draft,at,at,[out]) ?? fail .Empty
+        },
+        _ => {
+            let (a,b) = core.words.edges(draft)
+            core.review.Review.new(draft,"${draft[0..a]}$body${draft[b..draft.len()]}")
+        },
+    }
+}
+
+pub fn fake_text() -> str { "The kettle clicked off in the next room, and for a moment the house held its breath with her." }
+
+pub fn Request.fake_answer(r: Request) -> str {
+    if r.ask is .NextLine(_) { return fake_text() }
+    if r.ask is .FindWord { .. } { return r#"["hushed", "quiet", "still", "muted"]"# }
+    let fix = r.ask is .FixGrammar
+    let tokens = core.words.split(r.draft)
+    let out = ""
+    let i = 0u64
+    while i < tokens.len() {
+        let t = tokens[i].clone()
+        i += 1
+        if fix {
+            out.push(match t {
+                "teh" => "the", "i" => "I", "dont" => "don't", "cant" => "can't", "recieve" => "receive",
+                "wich" => "which", "alot" => "a lot", "its'" => "its",
+                _ => if t.len() > 1 && t.replace(" ","").is_empty() { " " } else { t.clone() },
+            })
+        } else {
+            let fillers: Vec<str> = ["very","really","just","quite","actually","simply"]
+            if i < tokens.len() && tokens[i] == " " && fillers.contains(core.words.lower(t)) { i += 1; continue }
+            out.push(match t {
+                "big" => "vast", "said" => "murmured", "walked" => "wandered",
+                "good" => "fine", "looked" => "glanced", "small" => "slight", _ => t.clone(),
+            })
+        }
+    }
+    let (a,b) = core.words.edges(out)
+    let at = if a == b { 0u64 } else { b }
+    let extra = ""
+    if fix && at > 0 && core.words.alphanumeric(std.text.decode_char(out,out.floor_char_boundary(at-1)).c) { extra = "." }
+    if !fix && out == r.draft {
+        if at > 0 { extra.push(" ") }
+        extra.push(fake_text())
+    }
+    "${out[0..at]}$extra${out[at..out.len()]}"
+}
+
+@derive(Eq, Show)
+pub enum Revision { Idle, Asking { request: Request, answer: str }, Reviewing(core.review.Review), Failed(str) }
+pub fn Revision.asking(request: Request) -> Revision { .Asking { request: request.clone(), answer: "" } }
+pub fn Revision.is_busy(r: Revision) -> bool { r is .Asking { .. } }
+pub fn Revision.apply(mut r: Revision, event: core.ai.AiEvent) {
+    if !r.is_busy() { return }
+    let old = std.mem.replace(mut r,.Idle)
+    if move old is .Asking { request, answer } {
+        match event {
+            .Delta(text) => { answer.push(text); r = .Asking { request, answer } },
+            .Failed(message) => { r = .Failed(message.clone()) },
+            .Done => {
+                let result = try request.review(answer)
+                match result {
+                    .Ok(review) => { r = .Reviewing(review.clone()) },
+                    .Err(e) => { r = .Failed(e.message()) },
+                }
+            },
+        }
+    }
+}
+pub fn Revision.dismiss(mut r: Revision) { r = .Idle }
+pub fn Revision.finish(mut r: Revision) -> Vec<core.review.Edit> {
+    let edits: Vec<core.review.Edit> = if r is .Reviewing(review) { review.edits() } else { [] }
+    r = .Idle
+    edits
+}

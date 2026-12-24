@@ -1,0 +1,143 @@
+namespace server
+
+fn unseal(cipher: str) -> str {
+    let parts = cipher.split(".")
+    if parts.len()<2 { return end("error",q("A sealed secret is `<iv>.<ciphertext>`.")) }
+    cmd("open","token","[${q(parts[0])},${q(parts[1])}]")
+}
+fn readwise(r: std.json.Value,m: str,phase: str,b: std.json.Value) -> str {
+    if phase=="status" {
+        let row = first(r,phase)
+        return json(200,"{\"connected\":${!(row is .Null)},\"since\":${field(row,"since")}}")
+    }
+    if m=="GET" || phase=="deleted" || phase=="pushed" { return sql("status","SELECT since FROM readwise WHERE id = 1","") }
+    if m=="DELETE" { return sql("deleted","DELETE FROM readwise WHERE id = 1","") }
+    if m!="PUT" { return missing() }
+    if phase=="" { return cmd("json","body","null") }
+    let token = s(b,"token").trim()
+    if token=="" { return bad(r,"Paste the token from readwise.io/access_token.") }
+    if phase=="body" { return cmd("status","auth","[\"https://readwise.io/api/v2/auth/\",{\"authorization\":${q("Token $token")}}]") }
+    if n(r,"auth")!=204 { return refuse(400,"Readwise didn’t accept that token.") }
+    if phase=="auth" { return cmd("seal","sealed","[12,${q(token)}]") }
+    if phase=="sealed" {
+        let time = field(r,"iso")
+        let sealed = g(r,"sealed")
+        let cipher = "${string(at(sealed,0))}.${string(at(sealed,1))}"
+        return sql("connected","INSERT INTO readwise (id, token, connected_at, since) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET token = excluded.token","${q(cipher)},$time,$time")
+    }
+    cmd("attempt","pushed","[\"push\",{}]")
+}
+fn reader(r: std.json.Value,params: str) -> str {
+    "[\"https://readwise.io/api/v3/list/\",{$params},{\"authorization\":${q("Token ${s(r,"token")}")}}]"
+}
+fn valid_page(page_data: std.json.Value) -> bool {
+    let docs = g(page_data,"results")
+    if !(docs is .List(_)) { return false }
+    for i in 0..count(docs) {
+        let doc = at(docs,i)
+        if !(g(doc,"id") is .Str(_)) { return false }
+        for k in ["title","author","category","updated_at","saved_at","raw_source_url"] {
+            if !(g(doc,k) is .Null | .Str(_)) { return false }
+        }
+    }
+    true
+}
+// Past any date JavaScript can hold.
+const UNREACHED: i64 = 9007199254740991
+fn ms(times: std.json.Value,i: u64,fallback: i64) -> i64 { std.num.parse_i64(enc(at(times,i))) ?? fallback }
+fn poll(r: std.json.Value,phase: str) -> str {
+    if phase=="" { return sql("link","SELECT token,connected_at,since FROM readwise WHERE id=1","") }
+    let link_row = first(r,"link")
+    if phase=="link" {
+        if link_row is .Null { return result("null") }
+        return unseal(s(link_row,"token"))
+    }
+    if phase=="token" { return child("pushed","push","\"token\":${field(r,"token")}") }
+    if phase=="pushed" {
+        let after = field(link_row,"since")
+        let epub = reader(r,"\"category\":\"epub\",\"updatedAfter\":$after")
+        let pdf = reader(r,"\"category\":\"pdf\",\"updatedAfter\":$after")
+        return cmd("lists","pages","[$epub,$pdf]")
+    }
+    if phase=="pages" {
+        let times: Vec<str> = [s(link_row,"connected_at"),s(link_row,"since")]
+        for i in 0..2 {
+            let page_data = at(g(r,"pages"),i)
+            if !valid_page(page_data) { return result("null") }
+            let docs = g(page_data,"results")
+            for j in 0..count(docs) {
+                times.push(s(at(docs,j),"updated_at"))
+                times.push(s(at(docs,j),"saved_at"))
+            }
+        }
+        return cmd("times","times",std.json.encode(times))
+    }
+    if phase=="cursor" { return result("null") }
+    if phase=="times" {
+        let times = g(r,"times")
+        let docs: Vec<std.json.Value> = []
+        let order: Vec<(i64,u64)> = []
+        for i in 0..2 {
+            let list = g(at(g(r,"pages"),i),"results")
+            for j in 0..count(list) {
+                let index = docs.len()
+                order.push((std.num.parse_i64(enc(at(times,2+index*2))) ?? 0,index))
+                docs.push(at(list,j))
+            }
+        }
+        order.sort()
+        // A date that doesn't parse never passes a comparison, like NaN in the TypeScript.
+        let connected = ms(times,0,UNREACHED)
+        let previous = ms(times,1,UNREACHED)
+        let since = s(link_row,"since")
+        let ids: Vec<str> = []
+        // Oldest first. Never advance past a document deferred by the subrequest limit.
+        for pair in order {
+            let doc = docs[pair.1]
+            if ms(times,3+pair.1*2,-UNREACHED)>=connected {
+                if ids.len()>=10 { break }
+                ids.push(s(doc,"id"))
+            }
+            let updated = ms(times,2+pair.1*2,-UNREACHED)
+            if updated>previous {
+                since=s(doc,"updated_at")
+                previous=updated
+            }
+        }
+        return cmd("sequence","received","[\"receive\",{\"token\":${field(r,"token")}},${std.json.encode(ids)},${q(since)}]")
+    }
+    sql("cursor","UPDATE readwise SET since = ? WHERE id = 1",field(r,"received"))
+}
+fn receive(r: std.json.Value,phase: str) -> str {
+    let id = s(r,"item")
+    if phase=="" { return sql("exists","SELECT 1 FROM inbox WHERE readwise_id = ?",q(id)) }
+    if phase=="record" || !(first(r,"exists") is .Null) { return result("null") }
+    if phase=="exists" { return cmd("lists","page","[${reader(r,"\"id\":${q(id)},\"withRawSourceUrl\":\"true\"")}]") }
+    let data = at(g(r,"page"),0)
+    if !valid_page(data) { return result("null") }
+    let doc = at(g(data,"results"),0)
+    let category = s(doc,"category")
+    if category!="pdf" && category!="epub" { return result("null") }
+    let title = if s(doc,"title")=="" { "Untitled" } else { s(doc,"title") }
+    let state = "waiting"
+    let error = "null"
+    let bytes = "null"
+    let file_info = g(r,"file")
+    if s(doc,"raw_source_url")=="" {
+        state="failed"
+        error=q("Readwise has no file for this document.")
+    } else if phase=="page" { return cmd("download","file",field(doc,"raw_source_url")) }
+    else if !flag(file_info,"ok") {
+        state="failed"
+        error=q("The file couldn’t be downloaded from Readwise (${n(file_info,"status")}).")
+    } else {
+        bytes=field(file_info,"bytes")
+        if over(file_info,"bytes",26214400.0) || (phase=="put" && !flag(r,"put")) {
+            if phase=="file" { return cmd("cancel","cancelled","null") }
+            state="too_large"
+            error=q("The file is larger than 25 MB, which is as much as the server keeps.")
+        } else if phase=="file" { return cmd("storeStream","put",q("inbox/$id")) }
+    }
+    sql("record","INSERT OR IGNORE INTO inbox (readwise_id,title,author,category,state,bytes,error,received_at) VALUES (?,?,?,?,?,?,?,?)","${q(id)},${q(title)},${field(doc,"author")},${q(category)},${q(state)},$bytes,$error,${n(r,"now")}")
+}
+

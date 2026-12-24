@@ -1,0 +1,110 @@
+namespace books.import_tests
+
+priv layer FakePdfUntitled: books.import.PdfParser {
+    fn parse(_bytes: [u8]) -> books.import.PdfParsed fails { books.import.PdfError } {
+        books.import.PdfParsed {
+            title: .None,
+            author: .None,
+            chapters: [books.book.Chapter { title: .None, text: "Just one page of plain text.\n" }],
+        }
+    }
+}
+
+priv layer FakePdfScanned: books.import.PdfParser {
+    fn parse(_bytes: [u8]) -> books.import.PdfParsed fails { books.import.PdfError } {
+        fail books.import.PdfError.NoText
+    }
+}
+
+priv layer FakePdfBad: books.import.PdfParser {
+    fn parse(_bytes: [u8]) -> books.import.PdfParsed fails { books.import.PdfError } {
+        fail books.import.PdfError.Unreadable { why: "corrupt xref" }
+    }
+}
+
+priv layer FakeFetcherPng: books.import.ImageFetcher {
+    fn fetch(url: str) -> Option<Vec<u8>> {
+        if url.ends_with(".png") {
+            let out: Vec<u8> = [0x89u8, 'P', 'N', 'G', 13u8, 10u8, 26u8, 10u8]
+            .Some(out)
+        } else {
+            .None
+        }
+    }
+}
+
+test "same bytes same id and unsupported is refused" {
+    provide { host.PureHash, std.sys.Random.Fixed, FakePdfUntitled } {
+        let abc = std.bytes.of_str("abc")
+        let abd = std.bytes.of_str("abd")
+        assert books.import.book_id(abc.view_of()) == books.import.book_id(abc.view_of())
+        assert books.import.book_id(abc.view_of()) != books.import.book_id(abd.view_of())
+        assert books.import.book_id(abc.view_of()).value.len() == 64
+
+        let hello = std.bytes.of_str("hello")
+        let unsupported = try {
+            let _ = books.import.parse("/x/notes.txt", hello.view_of())?
+            false
+        } catch {
+            books.import.ImportError.Unsupported { name } => name == "notes.txt"
+            books.import.ImportError.Unreadable { .. } | books.import.ImportError.BadEpub { .. }
+                | books.import.ImportError.BadPdf { .. } | books.import.ImportError.BadArticle { .. }
+                | books.import.ImportError.Scanned => false
+        }
+        assert unsupported
+    }
+}
+
+test "a pdf title falls back to the file name and errors map cleanly" {
+    provide { host.PureHash, std.sys.Random.Fixed, FakePdfUntitled } {
+        let fake_pdf = std.bytes.of_str("%PDF-1.4\nbody")
+        let parsed = books.import.parse("/x/my_field-notes.pdf", fake_pdf.view_of())?
+        assert parsed.book.title == "my field notes"
+        assert parsed.book.format == books.book.Format.Pdf
+    }
+    provide { host.PureHash, std.sys.Random.Fixed, FakePdfScanned } {
+        let fake_pdf = std.bytes.of_str("%PDF-1.4\nbody")
+        let is_scanned = try {
+            let _ = books.import.parse("/x/scan.pdf", fake_pdf.view_of())?
+            false
+        } catch {
+            books.import.ImportError.Scanned => true
+            books.import.ImportError.Unsupported { .. } | books.import.ImportError.Unreadable { .. }
+                | books.import.ImportError.BadEpub { .. } | books.import.ImportError.BadPdf { .. }
+                | books.import.ImportError.BadArticle { .. } => false
+        }
+        assert is_scanned
+    }
+    provide { host.PureHash, std.sys.Random.Fixed, FakePdfBad } {
+        let fake_pdf = std.bytes.of_str("%PDF-1.4\nbody")
+        let msg = try {
+            let _ = books.import.parse("/x/bad.pdf", fake_pdf.view_of())?
+            "unexpected ok"
+        } catch {
+            books.import.ImportError.BadPdf { why } => books.import.ImportError.BadPdf { why }.display()
+            books.import.ImportError.Unsupported { .. } | books.import.ImportError.Unreadable { .. }
+                | books.import.ImportError.BadEpub { .. } | books.import.ImportError.BadArticle { .. }
+                | books.import.ImportError.Scanned => "wrong error"
+        }
+        assert msg == "This PDF couldn’t be opened: corrupt xref."
+    }
+}
+
+test "article id strips fragment and artwork derives safe filenames" {
+    provide { host.PureHash, FakeFetcherPng } {
+        assert books.import.article_id("https://shore.example/tide#top") == books.import.article_id("https://shore.example/tide")
+        let head = books.import.HeadImages {
+            leads: ["https://shore.example/missing.jpg", "https://shore.example/hero.png"],
+            icons: ["https://shore.example/icon.png"],
+        }
+        let .Some((name, bytes)) = head.fetch(books.import.Artwork.Lead) else {
+            assert false
+            return
+        }
+        assert name == "lead.png"
+        assert bytes.len() == 8
+        let ico: [u8; 4] = [0u8, 0u8, 1u8, 0u8]
+        assert books.import.Artwork.Icon.filename(ico) == .Some("icon.ico")
+        assert books.import.Artwork.Lead.filename(ico) is .None
+    }
+}

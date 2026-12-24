@@ -1,0 +1,2695 @@
+/// EPUB 2 and 3: container.xml → OPF (metadata, manifest, spine) → XHTML → Markdown chapters,
+/// split where the nav (or NCX) points, which is often in the middle of a spine file.
+///
+/// Uses Blood's first-party `zip` and `xml` packages, with bounded archive sizes, archive
+/// path-escape refusal, HTML entity decoding, and forgiving recovery on non-XML HTML tokens.
+namespace books.epub
+
+priv const MAX_ENTRIES: u64 = 16_384
+priv const MAX_ARCHIVE_BYTES: u64 = 268_435_456
+priv const MAX_ENTRY_BYTES: u64 = 67_108_864
+priv const MAX_TOTAL_TEXT: u64 = 134_217_728
+priv const MAX_TOTAL_DECODED: u64 = 1_073_741_824
+/// Tags and pieces of text in one file. A book past it is refused, never cut short.
+priv const MAX_EVENTS: u64 = 8_000_000
+/// A bigger picture takes over 400 MB to draw, so it is left out.
+priv const MAX_IMAGE_PIXELS: u64 = 100_000_000
+priv const XML_FIRST_CHUNK_BYTES: u64 = 512
+priv const XML_CHUNK_BYTES: u64 = 65_536
+
+@derive(Eq, Show)
+pub struct EpubError {
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct ImageData {
+    pub name: str
+    pub bytes: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct Parsed {
+    pub title: Option<str>
+    pub author: Option<str>
+    pub chapters: Vec<books.book.Chapter>
+    /// The images the chapters show, by their file name under the book's image folder.
+    pub images: Vec<ImageData>
+}
+
+/// The cover image an EPUB names, if it names one in a format the app can draw.
+@derive(Eq, Show)
+pub struct Cover {
+    pub bytes: Vec<u8>
+    /// The file extension its bytes say it is.
+    pub extension: str
+}
+
+priv fn valid_image_dims(w: u64, h: u64) -> bool {
+    w > 0 && h > 0 && w <= MAX_IMAGE_PIXELS / h
+}
+
+priv fn jpeg_dims_ok(bytes: [u8]) -> bool {
+    let n = bytes.len
+    let pos: u64 = 2
+    let steps: u64 = 0
+    while pos + 1 < n && steps < 1024 {
+        steps += 1
+        while pos < n && bytes[pos] == 0xFFu8 {
+            pos += 1
+        }
+        if pos >= n { break }
+        let marker = bytes[pos]
+        pos += 1
+        if marker == 0x00u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD8u8) {
+            continue
+        }
+        if marker == 0xD9u8 || marker == 0xDAu8 {
+            break
+        }
+        if pos + 2 > n { break }
+        let seg_len = std.bytes.load_u16_be(bytes, pos).to_u64()
+        if seg_len < 2 || pos + seg_len > n { break }
+        if marker >= 0xC0u8 && marker <= 0xCFu8 && marker != 0xC4u8 && marker != 0xC8u8 && marker != 0xCCu8 {
+            if seg_len >= 7 {
+                let h = std.bytes.load_u16_be(bytes, pos + 3).to_u64()
+                let w = std.bytes.load_u16_be(bytes, pos + 5).to_u64()
+                return valid_image_dims(w, h)
+            }
+            break
+        }
+        pos += seg_len
+    }
+    true
+}
+
+pub fn image_extension(bytes: [u8]) -> Option<str> {
+    let n = bytes.len
+    if n >= 3 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 && bytes[2] == 0xFFu8 {
+        if !jpeg_dims_ok(bytes) { return .None }
+        return .Some("jpg")
+    }
+    if n >= 4 && bytes[0] == 0x89u8 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G' {
+        if n >= 24 && bytes[12] == 'I' && bytes[13] == 'H' && bytes[14] == 'D' && bytes[15] == 'R' {
+            let w = std.bytes.load_u32_be(bytes, 16).to_u64()
+            let h = std.bytes.load_u32_be(bytes, 20).to_u64()
+            if !valid_image_dims(w, h) { return .None }
+        }
+        return .Some("png")
+    }
+    if n >= 4 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8' {
+        if n >= 14 && (bytes[4] == '7' || bytes[4] == '9') && bytes[5] == 'a' {
+            let packed = bytes[10]
+            let gct: u64 = if (packed & 0x80u8) != 0u8 {
+                3u64 * (1u64 << ((packed & 0x07u8).to_u64() + 1u64))
+            } else {
+                0u64
+            }
+            let next = 13u64 + gct
+            let has_gif_block = next < n && (
+                (bytes[next] == 0x3Bu8 && next + 1 == n)
+                || (bytes[next] == 0x2Cu8 && next + 10 <= n)
+                || (bytes[next] == 0x21u8 && next + 2 < n
+                    && (bytes[next + 1] == 0xF9u8 || bytes[next + 1] == 0xFFu8
+                        || bytes[next + 1] == 0xFEu8 || bytes[next + 1] == 0x01u8))
+            )
+            if has_gif_block {
+                let w = std.bytes.load_u16_le(bytes, 6).to_u64()
+                let h = std.bytes.load_u16_le(bytes, 8).to_u64()
+                if !valid_image_dims(w, h) { return .None }
+            }
+        }
+        return .Some("gif")
+    }
+    if n >= 12
+        && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+        && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P'
+    {
+        if n >= 30 && bytes[12] == 'V' && bytes[13] == 'P' && bytes[14] == '8' && bytes[15] == 'X' {
+            let w = 1u64 + bytes[24].to_u64() + (bytes[25].to_u64() << 8u64) + (bytes[26].to_u64() << 16u64)
+            let h = 1u64 + bytes[27].to_u64() + (bytes[28].to_u64() << 8u64) + (bytes[29].to_u64() << 16u64)
+            if !valid_image_dims(w, h) { return .None }
+        } else if n >= 25 && bytes[12] == 'V' && bytes[13] == 'P' && bytes[14] == '8' && bytes[15] == 'L' && bytes[20] == 0x2Fu8 {
+            let bits = std.bytes.load_u32_le(bytes, 21).to_u64()
+            let w = 1u64 + (bits & 0x3FFFu64)
+            let h = 1u64 + ((bits >> 14u64) & 0x3FFFu64)
+            if !valid_image_dims(w, h) { return .None }
+        } else if n >= 30 && bytes[12] == 'V' && bytes[13] == 'P' && bytes[14] == '8' && bytes[15] == ' '
+            && bytes[23] == 0x9Du8 && bytes[24] == 0x01u8 && bytes[25] == 0x2Au8
+        {
+            let w = (std.bytes.load_u16_le(bytes, 26).to_u64()) & 0x3FFFu64
+            let h = (std.bytes.load_u16_le(bytes, 28).to_u64()) & 0x3FFFu64
+            if !valid_image_dims(w, h) { return .None }
+        }
+        return .Some("webp")
+    }
+    .None
+}
+
+pub fn collapse(raw: str) -> str {
+    let out = std.text.Builder.new()
+    let pending_space = false
+    for c in raw.chars() {
+        if books.markdown.is_space(c) {
+            if !out.is_empty() {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                out.push_byte(' ')
+                pending_space = false
+            }
+            out.push_scalar(c)
+        }
+    }
+    out.finish()
+}
+
+/// Returns whether an archive entry path stays strictly inside the archive root.
+pub fn is_safe_archive_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0 { return false }
+    if path.byte(0) == '/' || path.byte(0) == '\\' { return false }
+    if n >= 2 && path.byte(1) == ':' && std.text.is_ascii_alpha(path.byte(0)) { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = path.byte(i)
+        if b == '\\' || b == 0u8 { return false }
+        i += 1
+    }
+    let seg_start: u64 = 0
+    loop {
+        let slash = path.find_from("/", seg_start) ?? n
+        let seg_len = slash - seg_start
+        if seg_len == 2 && path.byte(seg_start) == '.' && path.byte(seg_start + 1) == '.' {
+            return false
+        }
+        if slash == n { break }
+        seg_start = slash + 1
+    }
+    true
+}
+
+priv fn dir_of(path: str) -> str {
+    let at = path.rfind("/") ?? return ""
+    path[0..at].clone()
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+priv fn percent_decode(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '%' && i + 2 < n {
+            if hex_val(s.byte(i + 1)) is .Some(hi) {
+                if hex_val(s.byte(i + 2)) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// An href relative to `base`, as a normalized archive path and its fragment.
+/// Returns `.None` if `href` attempts to climb above the archive root or uses unsafe separators.
+pub fn resolve_safe(base: str, href: str) -> Option<(str, Option<str>)> {
+    let (raw_path, raw_frag) = try {
+        let at = href.find("#")?
+        (href[0..at].clone(), Option<str>.Some(percent_decode(href[at + 1..href.len()].clone())))
+    } catch {
+        std.NotFound => (href.clone(), Option<str>.None)
+    }
+    let path = percent_decode(raw_path)
+    let plen = path.len()
+    let k: u64 = 0
+    while k < plen {
+        let b = path.byte(k)
+        if b == '\\' || b == 0u8 { return .None }
+        k += 1
+    }
+    let parts: Vec<str> = []
+    if !path.starts_with("/") {
+        let bpos: u64 = 0
+        let blen = base.len()
+        while bpos < blen {
+            let sl = base.find_from("/", bpos) ?? blen
+            if sl > bpos {
+                parts.push(base[bpos..sl].clone())
+            }
+            if sl == blen { break }
+            bpos = sl + 1
+        }
+    }
+    let pos: u64 = 0
+    loop {
+        let sl = path.find_from("/", pos) ?? plen
+        let seg = path[pos..sl].clone()
+        if seg == ".." {
+            if parts.is_empty() {
+                return .None
+            }
+            parts.truncate(parts.len() - 1)
+        } else if !seg.is_empty() && seg != "." {
+            parts.push(seg)
+        }
+        if sl == plen { break }
+        pos = sl + 1
+    }
+    let joined = std.text.join(parts, "/")
+    let frag = match raw_frag {
+        .Some(f) if !f.is_empty() => Option<str>.Some(f)
+        _ => Option<str>.None
+    }
+    .Some((joined, frag))
+}
+
+/// Normalized archive path and fragment (clamps `..` at root for compatibility).
+pub fn resolve(base: str, href: str) -> (str, Option<str>) {
+    let (raw_path, raw_frag) = try {
+        let at = href.find("#")?
+        (href[0..at].clone(), Option<str>.Some(percent_decode(href[at + 1..href.len()].clone())))
+    } catch {
+        std.NotFound => (href.clone(), Option<str>.None)
+    }
+    let path = percent_decode(raw_path)
+    let plen = path.len()
+    let parts: Vec<str> = []
+    if !path.starts_with("/") {
+        let bpos: u64 = 0
+        let blen = base.len()
+        while bpos < blen {
+            let sl = base.find_from("/", bpos) ?? blen
+            if sl > bpos {
+                parts.push(base[bpos..sl].clone())
+            }
+            if sl == blen { break }
+            bpos = sl + 1
+        }
+    }
+    let pos: u64 = 0
+    loop {
+        let sl = path.find_from("/", pos) ?? plen
+        let seg = path[pos..sl].clone()
+        if seg == ".." {
+            if !parts.is_empty() {
+                parts.truncate(parts.len() - 1)
+            }
+        } else if !seg.is_empty() && seg != "." {
+            parts.push(seg)
+        }
+        if sl == plen { break }
+        pos = sl + 1
+    }
+    let joined = std.text.join(parts, "/")
+    let frag = match raw_frag {
+        .Some(f) if !f.is_empty() => Option<str>.Some(f)
+        _ => Option<str>.None
+    }
+    (joined, frag)
+}
+
+// --- Encoding detection & decoding ---
+
+priv fn decode_utf16(bytes: [u8], le: bool) -> str {
+    let n = bytes.len
+    let out = std.text.Builder.new()
+    let i: u64 = 2
+    while i + 1 < n {
+        let u: u32 = if le {
+            bytes[i].to_u32() | (bytes[i + 1].to_u32() << 8u32)
+        } else {
+            (bytes[i].to_u32() << 8u32) | bytes[i + 1].to_u32()
+        }
+        i += 2
+        if u >= 0xD800u32 && u <= 0xDBFFu32 {
+            if i + 1 < n {
+                let u2: u32 = if le {
+                    bytes[i].to_u32() | (bytes[i + 1].to_u32() << 8u32)
+                } else {
+                    (bytes[i].to_u32() << 8u32) | bytes[i + 1].to_u32()
+                }
+                if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                    i += 2
+                    let cp = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (u2 - 0xDC00u32)
+                    out.push_scalar(cp)
+                    continue
+                }
+            }
+            out.push_scalar(0xFFFDu32)
+        } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+            out.push_scalar(0xFFFDu32)
+        } else {
+            out.push_scalar(u)
+        }
+    }
+    out.finish()
+}
+
+priv fn declares_latin1(bytes: [u8]) -> bool {
+    let head_len = if bytes.len < 512 { bytes.len } else { 512 }
+    let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes[0..head_len]))
+    head.contains("iso-8859-1") || head.contains("windows-1252") || head.contains("latin1") || head.contains("latin-1") || head.contains("cp1252")
+}
+
+priv fn decode_text(bytes: [u8]) -> str {
+    let n = bytes.len
+    if n >= 2 && bytes[0] == 0xFFu8 && bytes[1] == 0xFEu8 {
+        return decode_utf16(bytes, true)
+    }
+    if n >= 2 && bytes[0] == 0xFEu8 && bytes[1] == 0xFFu8 {
+        return decode_utf16(bytes, false)
+    }
+    let slice = if n >= 3 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+        bytes[3..n]
+    } else {
+        bytes
+    }
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { .. } => {
+            if declares_latin1(slice) {
+                std.text.from_windows_1252(slice)
+            } else {
+                std.text.from_utf8_lossy(slice)
+            }
+        }
+    }
+}
+
+// --- Zero-copy bounded ZIP index over input bytes ---
+//
+// Only an archive whose index can't be found is refused. A single odd entry (an unknown method, a
+// damaged header, a symbolic link) is unreadable on its own, so it can't cost the reader the book.
+// Paths are lookup keys and never reach the disk.
+
+priv const SIG_LOCAL: u32 = 0x0403_4b50u32
+priv const SIG_CENTRAL: u32 = 0x0201_4b50u32
+priv const SIG_EOCD: u32 = 0x0605_4b50u32
+priv const SIG_ZIP64_EOCD: u32 = 0x0606_4b50u32
+priv const SIG_ZIP64_LOCATOR: u32 = 0x0706_4b50u32
+/// Encrypted, strongly encrypted, or with a masked index.
+priv const FLAGS_ENCRYPTED: u16 = 0x2041u16
+/// How far from the end of the file the index's end record may be: a full comment, then padding.
+priv const EOCD_WINDOW: u64 = 1_048_576
+
+@derive(Copy)
+priv struct ZipEntry {
+    usable: bool
+    method: u16
+    crc32: u32
+    compressed_size: u64
+    uncompressed_size: u64
+    /// Where its local header starts in the file.
+    local: u64
+}
+
+priv struct EpubZip {
+    entries: Vec<ZipEntry>
+    by_exact: std.SecureMap<str, u64>
+    by_lower: std.SecureMap<str, u64>
+    counted: Vec<bool>
+    /// The text of every file read as text, counted once each.
+    total_text: u64
+    /// Every byte decoded, counted each time.
+    total_decoded: u64
+    /// A file the book needs went past a limit.
+    too_big: bool
+}
+
+priv fn not_a_zip() -> EpubError {
+    EpubError { message: "it isn't a valid EPUB (not a zip archive)" }
+}
+
+/// Where an archive's index starts, its entry count, and how many bytes come before the archive.
+@derive(Copy)
+priv struct ZipIndex {
+    start: u64
+    count: u64
+    shift: u64
+}
+
+priv fn is_index(bytes: [u8], at: u64, count: u64) -> bool {
+    count == 0 || (at + 46 <= bytes.len && std.bytes.load_u32_le(bytes, at) == SIG_CENTRAL)
+}
+
+/// Reads the end record at `ep`, if it is one that points to an index.
+priv fn index_at(bytes: [u8], ep: u64) -> Option<ZipIndex> {
+    let comment = std.bytes.load_u16_le(bytes, ep + 20).to_u64()
+    if comment > bytes.len - ep - 22 { return .None }
+    let count = std.bytes.load_u16_le(bytes, ep + 10).to_u64()
+    let size = std.bytes.load_u32_le(bytes, ep + 12).to_u64()
+    let start = std.bytes.load_u32_le(bytes, ep + 16).to_u64()
+    if ep >= 76 && std.bytes.load_u32_le(bytes, ep - 20) == SIG_ZIP64_LOCATOR {
+        let at = std.bytes.load_u64_le(bytes, ep - 12)
+        if at > ep - 76 || std.bytes.load_u32_le(bytes, at) != SIG_ZIP64_EOCD { return .None }
+        let count64 = std.bytes.load_u64_le(bytes, at + 32)
+        let start64 = std.bytes.load_u64_le(bytes, at + 48)
+        if start64 > at || !is_index(bytes, start64, count64) { return .None }
+        return .Some(ZipIndex { start: start64, count: count64, shift: 0 })
+    }
+    if size > ep || start > ep - size { return .None }
+    // Bytes put before the archive move the index, and every entry, by as much.
+    if is_index(bytes, ep - size, count) {
+        return .Some(ZipIndex { start: ep - size, count, shift: ep - size - start })
+    }
+    if is_index(bytes, start, count) { return .Some(ZipIndex { start, count, shift: 0 }) }
+    .None
+}
+
+/// The sizes and offset a ZIP64 extra field holds, for the values that don't fit the plain record.
+priv fn zip64_sizes(extra: [u8], plain: u64, comp: u64, local: u64) -> Option<(u64, u64, u64)> {
+    let full: u64 = 4_294_967_295
+    let p: u64 = 0
+    while p + 4 <= extra.len {
+        let tag = std.bytes.load_u16_le(extra, p)
+        let size = std.bytes.load_u16_le(extra, p + 2).to_u64()
+        p += 4
+        if size > extra.len - p { return .None }
+        if tag == 1u16 {
+            let end = p + size
+            let sizes = [plain, comp, local]
+            for i in 0..3u64 {
+                if sizes[i] == full {
+                    if p + 8 > end { return .None }
+                    sizes[i] = std.bytes.load_u64_le(extra, p)
+                    p += 8
+                }
+            }
+            return .Some((sizes[0], sizes[1], sizes[2]))
+        }
+        p += size
+    }
+    .None
+}
+
+priv fn EpubZip.open(bytes: [u8]) -> EpubZip needs { std.sys.Random } fails { EpubError } {
+    let n = bytes.len
+    if n > MAX_ARCHIVE_BYTES {
+        fail too_big()
+    }
+    if n < 22 { fail not_a_zip() }
+    let index: Option<ZipIndex> = .None
+    let ep = n - 22
+    let lowest = if ep > EOCD_WINDOW { ep - EOCD_WINDOW } else { 0u64 }
+    loop {
+        if std.bytes.load_u32_le(bytes, ep) == SIG_EOCD {
+            index = index_at(bytes, ep)
+            if index is .Some(_) { break }
+        }
+        if ep == lowest { break }
+        ep -= 1
+    }
+    let .Some(found) = index else { fail not_a_zip() }
+    if found.count > MAX_ENTRIES {
+        fail too_big()
+    }
+    let entries: Vec<ZipEntry> = Vec.with_capacity<ZipEntry>(found.count)
+    let counted: Vec<bool> = Vec.with_capacity<bool>(found.count)
+    let by_exact = new_smap<u64>()?
+    let by_lower = new_smap<u64>()?
+    let p = found.start
+    let idx: u64 = 0
+    while idx < found.count {
+        if p + 46 > n || std.bytes.load_u32_le(bytes, p) != SIG_CENTRAL { fail not_a_zip() }
+        let flags = std.bytes.load_u16_le(bytes, p + 8)
+        let method = std.bytes.load_u16_le(bytes, p + 10)
+        let comp = std.bytes.load_u32_le(bytes, p + 20).to_u64()
+        let plain = std.bytes.load_u32_le(bytes, p + 24).to_u64()
+        let name_len = std.bytes.load_u16_le(bytes, p + 28).to_u64()
+        let extra_len = std.bytes.load_u16_le(bytes, p + 30).to_u64()
+        let comment_len = std.bytes.load_u16_le(bytes, p + 32).to_u64()
+        let unix_kind = (std.bytes.load_u32_le(bytes, p + 38) >> 16u32) & 0xF000u32
+        let local = std.bytes.load_u32_le(bytes, p + 42).to_u64()
+        let name_start = p + 46
+        if name_len + extra_len + comment_len > n - name_start { fail not_a_zip() }
+        let extra_start = name_start + name_len
+        // A symbolic link's bytes are a path, not a chapter.
+        let usable = (flags & FLAGS_ENCRYPTED) == 0u16 && (method == 0u16 || method == 8u16) && unix_kind != 0xA000u32
+        if zip64_sizes(bytes[extra_start..extra_start + extra_len], plain, comp, local) is .Some((plain64, comp64, local64)) {
+            plain = plain64
+            comp = comp64
+            local = local64
+        }
+        if local > n - found.shift {
+            usable = false
+            local = 0
+        }
+        let path = std.text.from_utf8_lossy(bytes[name_start..extra_start])
+        let lower = std.text.ascii_lower_str(path)
+        if !by_lower.contains_str(lower) { by_lower.insert(move lower, idx) }
+        by_exact.insert(move path, idx)
+        entries.push(ZipEntry {
+            usable,
+            method,
+            crc32: std.bytes.load_u32_le(bytes, p + 16),
+            compressed_size: comp,
+            uncompressed_size: plain,
+            local: local + found.shift,
+        })
+        counted.push(false)
+        p = extra_start + extra_len + comment_len
+        idx += 1
+    }
+    EpubZip { entries, by_exact, by_lower, counted, total_text: 0, total_decoded: 0, too_big: false }
+}
+
+priv fn EpubZip.find_index(z: EpubZip, path: str) -> Option<u64> {
+    if !is_safe_archive_path(path) { return .None }
+    match z.by_exact.get_cloned_str(path) {
+        .Some(i) => .Some(i)
+        .None => z.by_lower.get_cloned_str(std.text.ascii_lower_str(path))
+    }
+}
+
+/// Decodes `path` from `archive_bytes` and passes its verified uncompressed bytes to `f`
+/// without copying stored entries.
+priv fn EpubZip.with_entry_bytes<T>(
+    mut z: EpubZip,
+    archive_bytes: [u8],
+    path: str,
+    f: |[u8]| -> Option<T>,
+) -> Option<T> {
+    let .Some(idx) = z.find_index(path) else { return .None }
+    let e = z.entries[idx]
+    let n = archive_bytes.len
+    if !e.usable || e.local > n || n - e.local < 30 { return .None }
+    if std.bytes.load_u32_le(archive_bytes, e.local) != SIG_LOCAL { return .None }
+    let start = e.local + 30 + std.bytes.load_u16_le(archive_bytes, e.local + 26).to_u64()
+        + std.bytes.load_u16_le(archive_bytes, e.local + 28).to_u64()
+    if start > n || e.compressed_size > n - start { return .None }
+    let raw = archive_bytes[start..start + e.compressed_size]
+    let plain = e.uncompressed_size
+    if e.method == 0u16 && raw.len != plain { return .None }
+    if plain > MAX_TOTAL_DECODED - z.total_decoded {
+        z.too_big = true
+        return .None
+    }
+    if e.method == 0u16 {
+        z.total_decoded += plain
+        if std.hash.crc32(raw) != e.crc32 { return .None }
+        return f(raw)
+    }
+    if plain > MAX_ENTRY_BYTES { return .None }
+    z.total_decoded += plain
+    let inflated = try {
+        std.compress.deflate.inflate_consumed(
+            raw,
+            std.compress.deflate.Options { max_out: plain, size_hint: plain },
+            std.compress.deflate.WINDOW,
+        )?
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.Truncated
+            | std.compress.deflate.Error.Malformed | std.compress.deflate.Error.ChecksumMismatch
+            | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => return .None
+    }
+    let out = inflated.bytes.view_of()
+    if out.len != plain || std.hash.crc32(out) != e.crc32 { return .None }
+    f(out)
+}
+
+priv fn EpubZip.read_bytes(mut z: EpubZip, archive_bytes: [u8], path: str) -> Option<Vec<u8>> {
+    z.with_entry_bytes<Vec<u8>>(archive_bytes, path, |slice: [u8]| -> Option<Vec<u8>> {
+        let out = Vec.with_capacity<u8>(slice.len)
+        out.items.copy_from_slice(0u64, slice, 0u64, slice.len)
+        .Some(out)
+    })
+}
+
+/// A file the book needs, as text. Past a limit it sets `too_big`, so the book is refused
+/// rather than opened with chapters missing.
+priv fn EpubZip.read_text(mut z: EpubZip, archive_bytes: [u8], path: str) -> Option<str> {
+    let .Some(idx) = z.find_index(path) else { return .None }
+    let plain = z.entries[idx].uncompressed_size
+    if z.entries[idx].usable && (plain > MAX_ENTRY_BYTES || (!z.counted[idx] && plain > MAX_TOTAL_TEXT - z.total_text)) {
+        z.too_big = true
+        return .None
+    }
+    let text = z.with_entry_bytes<str>(archive_bytes, path, |slice: [u8]| -> Option<str> { .Some(decode_text(slice)) })
+    if text is .Some(_) && !z.counted[idx] {
+        z.counted[idx] = true
+        z.total_text += plain
+    }
+    text
+}
+
+priv fn too_big() -> EpubError {
+    EpubError { message: "it exceeds the maximum supported EPUB size" }
+}
+
+/// Why the book can't open: the limit it went past, or `why`.
+priv fn EpubZip.refuse(z: EpubZip, why: str) -> EpubError {
+    if z.too_big { too_big() } else { EpubError { message: why.clone() } }
+}
+
+// --- Forgiving XML/XHTML event scanner backed by Blood's `xml` package ---
+
+priv struct Attr {
+    name: str
+    value: str
+}
+
+priv enum XmlEvent {
+    Open { tag: str, attrs: Vec<Attr> }
+    Empty { tag: str, attrs: Vec<Attr> }
+    Close { tag: str }
+    Text { text: str }
+}
+
+priv fn local_name(raw: [u8]) -> str {
+    let s = std.text.from_utf8_lossy(raw)
+    try {
+        let at = s.rfind(":")?
+        s[at + 1..s.len()].clone()
+    } catch {
+        std.NotFound => s
+    }
+}
+
+priv fn extract_xml_attrs(tok: xml.Token, buf: [u8]) -> Vec<Attr> {
+    let out: Vec<Attr> = []
+    let it = tok.attrs(buf)
+    while it.next(buf) is .Some(a) {
+        let name = local_name(a.local(buf))
+        let val = books.entities.decode_bytes(a.raw_value(buf))
+        out.push(Attr { name, value: val })
+    }
+    out
+}
+
+priv fn is_html_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8
+}
+
+priv fn is_html_name_char(b: u8) -> bool {
+    !is_html_space(b) && b != '>' && b != '/' && b != '=' && b != '<' && b != '"' && b != '\''
+}
+
+/// Scans one non-XML construct starting at `pos` in `bytes` so messy EPUB HTML (unquoted attrs,
+/// boolean attrs, missing space between attrs, `--` inside comments, stray `<` or `]]>` in text)
+/// still produces clean events, then hands control back to `xml.Scanner`. Always advances > `pos`.
+priv fn recover_one_token(bytes: [u8], pos: u64, mut out: Vec<XmlEvent>) -> u64 {
+    let n = bytes.len
+    if pos >= n { return n }
+    if bytes[pos] != '<' {
+        let end = pos + 1
+        while end < n && bytes[end] != '<' {
+            end += 1
+        }
+        out.push(XmlEvent.Text { text: books.entities.decode_bytes(bytes[pos..end]) })
+        return end
+    }
+    if pos + 1 >= n {
+        out.push(XmlEvent.Text { text: "<" })
+        return n
+    }
+    let c1 = bytes[pos + 1]
+    // Comment `<!-- ... -->`
+    if c1 == '!' && pos + 3 < n && bytes[pos + 2] == '-' && bytes[pos + 3] == '-' {
+        let i = pos + 4
+        while i + 2 < n {
+            if bytes[i] == '-' && bytes[i + 1] == '-' && bytes[i + 2] == '>' {
+                return i + 3
+            }
+            i += 1
+        }
+        return n
+    }
+    // Declaration or PI `<!...>` / `<?...>`
+    if c1 == '!' || c1 == '?' {
+        let i = pos + 2
+        while i < n && bytes[i] != '>' {
+            i += 1
+        }
+        return if i < n { i + 1 } else { n }
+    }
+    // End tag `</name ...>`
+    if c1 == '/' {
+        let i = pos + 2
+        while i < n && is_html_space(bytes[i]) { i += 1 }
+        let start = i
+        while i < n && is_html_name_char(bytes[i]) { i += 1 }
+        let name = local_name(bytes[start..i])
+        while i < n && bytes[i] != '>' { i += 1 }
+        if !name.is_empty() {
+            out.push(XmlEvent.Close { tag: name })
+        }
+        return if i < n { i + 1 } else { n }
+    }
+    // Start or empty tag `<name ...>`
+    if std.text.is_ascii_alpha(c1) || c1 == '_' || c1 == ':' {
+        let i = pos + 1
+        while i < n && is_html_name_char(bytes[i]) { i += 1 }
+        let tag = local_name(bytes[pos + 1..i])
+        let attrs: Vec<Attr> = []
+        let self_closing = false
+        let attr_limit: u64 = 0
+        while i < n && attr_limit < 4096 {
+            while i < n && is_html_space(bytes[i]) { i += 1 }
+            if i >= n { break }
+            if bytes[i] == '>' {
+                i += 1
+                break
+            }
+            if bytes[i] == '/' {
+                if i + 1 < n && bytes[i + 1] == '>' {
+                    self_closing = true
+                    i += 2
+                    break
+                }
+                i += 1
+                continue
+            }
+            let ns = i
+            while i < n && is_html_name_char(bytes[i]) { i += 1 }
+            if i == ns {
+                i += 1
+                continue
+            }
+            let aname = local_name(bytes[ns..i])
+            while i < n && is_html_space(bytes[i]) { i += 1 }
+            let aval = ""
+            if i < n && bytes[i] == '=' {
+                i += 1
+                while i < n && is_html_space(bytes[i]) { i += 1 }
+                if i < n && (bytes[i] == '"' || bytes[i] == '\'') {
+                    let q = bytes[i]
+                    i += 1
+                    let vs = i
+                    while i < n && bytes[i] != q { i += 1 }
+                    aval = books.entities.decode_bytes(bytes[vs..i])
+                    if i < n { i += 1 }
+                } else {
+                    let vs = i
+                    while i < n && !is_html_space(bytes[i]) && bytes[i] != '>' { i += 1 }
+                    aval = books.entities.decode_bytes(bytes[vs..i])
+                }
+            }
+            attrs.push(Attr { name: aname, value: aval })
+            attr_limit += 1
+        }
+        if self_closing {
+            out.push(XmlEvent.Empty { tag, attrs })
+        } else {
+            out.push(XmlEvent.Open { tag, attrs })
+        }
+        return i
+    }
+    // Stray `<` in text
+    out.push(XmlEvent.Text { text: "<" })
+    pos + 1
+}
+
+/// Streams XML/XHTML events in `src` using Blood's `xml.Scanner` fed in 64 KiB chunks,
+/// recovering cleanly from HTML-style non-XML tokens without rescanning the tail of the file.
+/// Stops early if `on_event` returns `false`. Returns `false` if the file has over `MAX_EVENTS`.
+priv fn for_each_event(src: str, on_event: |XmlEvent| -> bool) -> bool {
+    let slice: [u8] = src
+    let total = slice.len
+    let xml_opts = xml.Options {
+        max_token_bytes: 16_777_216,
+        max_attributes: 65_536,
+        max_buffer_bytes: 0,
+        reject_duplicate_attrs: false,
+    }
+    let count: u64 = 0
+    let base: u64 = 0
+    while base < total {
+        let scanner = xml.Scanner.with_options(xml_opts)
+        let fed = base
+        // Small at first, so a file with a mistake in every tag isn't fed again in whole chunks.
+        let chunk = XML_FIRST_CHUNK_BYTES
+        let finished = false
+        let hit_err = false
+        loop {
+            let step = try {
+                scanner.next()?
+            } catch {
+                xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => {
+                    hit_err = true
+                    break
+                }
+            }
+            match step {
+                .Token { token } => {
+                    let buf = scanner.buffer()
+                    let ev_opt: Option<XmlEvent> = match token.kind {
+                        .StartTag => .Some(XmlEvent.Open { tag: local_name(token.local(buf)), attrs: extract_xml_attrs(token, buf) })
+                        .EmptyTag => .Some(XmlEvent.Empty { tag: local_name(token.local(buf)), attrs: extract_xml_attrs(token, buf) })
+                        .EndTag => .Some(XmlEvent.Close { tag: local_name(token.local(buf)) })
+                        .Text => .Some(XmlEvent.Text { text: books.entities.decode_bytes(token.content(buf)) })
+                        .Cdata => .Some(XmlEvent.Text { text: std.text.from_utf8_lossy(token.content(buf)) })
+                        .Comment | .Pi | .Declaration => .None
+                    }
+                    if ev_opt is .Some(ev) {
+                        count += 1
+                        if count > MAX_EVENTS { return false }
+                        if !on_event(ev) { return true }
+                    }
+                }
+                .NeedMore => {
+                    if fed < total {
+                        let step_end = if total - fed > chunk { fed + chunk } else { total }
+                        chunk = if chunk < XML_CHUNK_BYTES { chunk * 2 } else { XML_CHUNK_BYTES }
+                        scanner.push(slice[fed..step_end])
+                        fed = step_end
+                        if fed >= total {
+                            scanner.finish()
+                            finished = true
+                        }
+                    } else if !finished {
+                        scanner.finish()
+                        finished = true
+                    } else {
+                        base = total
+                        break
+                    }
+                }
+                .Eof => {
+                    base = total
+                    break
+                }
+            }
+        }
+        if hit_err {
+            let err_pos = base + scanner.offset()
+            let recovered: Vec<XmlEvent> = []
+            let next_pos = recover_one_token(slice, err_pos, mut recovered)
+            for ev in move recovered {
+                count += 1
+                if count > MAX_EVENTS { return false }
+                if !on_event(ev) { return true }
+            }
+            if next_pos <= err_pos {
+                base = err_pos + 1
+            } else {
+                base = next_pos
+            }
+        }
+    }
+    true
+}
+
+priv fn get_attr(attrs: [Attr], name: str) -> Option<str> {
+    for a in attrs {
+        if a.name == name {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn first_attr(src: str, tag: str, attr_name: str) -> Option<str> {
+    let found: Option<str> = .None
+    let _ = for_each_event(src, |ev: XmlEvent| -> bool {
+        match ev {
+            .Open { tag: t, attrs } | .Empty { tag: t, attrs } if t == tag => {
+                if get_attr(attrs.view_of(), attr_name) is .Some(v) {
+                    found = .Some(v)
+                    return false
+                }
+            }
+            _ => {}
+        }
+        true
+    })
+    found
+}
+
+// --- OPF Package, Nav, and NCX ---
+
+priv struct ManifestItem {
+    id: str
+    href: str
+    media_type: str
+    properties: str
+}
+
+priv struct Package {
+    title: Option<str>
+    author: Option<str>
+    spine: Vec<str>
+    nav: Option<str>
+    ncx: Option<str>
+    cover: Option<str>
+    cover_page: Option<str>
+}
+
+priv fn has_word(s: str, word: str) -> bool {
+    for part in std.text.split_whitespace(s) {
+        if part == word { return true }
+    }
+    false
+}
+
+priv fn new_smap<V>() -> std.SecureMap<str, V> needs { std.sys.Random } fails { EpubError } {
+    try {
+        std.SecureMap.new<str, V>()?
+    } catch {
+        std.sys.IoError { .. } => fail EpubError { message: "failed to seed secure map" }
+    }
+}
+
+priv fn parse_package(src: str, base: str) -> Package needs { std.sys.Random } fails { EpubError } {
+    let title: Option<str> = .None
+    let author: Option<str> = .None
+    let manifest_items: Vec<ManifestItem> = []
+    let manifest_idx = new_smap<u64>()?
+    let spine_ids: Vec<str> = []
+    let toc_id: Option<str> = .None
+    let cover_meta: Option<str> = .None
+    let guide_cover: Option<str> = .None
+    let capture: Option<str> = .None
+    let buf = std.text.Builder.new()
+    let whole = for_each_event(src, |ev: XmlEvent| -> bool {
+        match ev {
+            .Open { tag, attrs } | .Empty { tag, attrs } if tag == "item" => {
+                let id = get_attr(attrs.view_of(), "id") ?? ""
+                let href = get_attr(attrs.view_of(), "href") ?? ""
+                let media_type = get_attr(attrs.view_of(), "media-type") ?? ""
+                let properties = get_attr(attrs.view_of(), "properties") ?? ""
+                let idx = manifest_items.len()
+                manifest_idx.insert(id.clone(), idx)
+                manifest_items.push(ManifestItem { id, href, media_type, properties })
+            }
+            .Open { tag, attrs } | .Empty { tag, attrs } if tag == "meta" => {
+                if get_attr(attrs.view_of(), "name") is .Some(n) {
+                    if std.text.eq_ignore_ascii_case(n, "cover") {
+                        cover_meta = get_attr(attrs.view_of(), "content")
+                    }
+                }
+            }
+            .Open { tag, attrs } | .Empty { tag, attrs } if tag == "reference" => {
+                if get_attr(attrs.view_of(), "type") is .Some(t) {
+                    if std.text.eq_ignore_ascii_case(t, "cover") {
+                        guide_cover = get_attr(attrs.view_of(), "href")
+                    }
+                }
+            }
+            .Open { tag, attrs } | .Empty { tag, attrs } if tag == "itemref" => {
+                if get_attr(attrs.view_of(), "idref") is .Some(id) {
+                    spine_ids.push(id)
+                }
+            }
+            .Open { tag, attrs } if tag == "spine" => {
+                toc_id = get_attr(attrs.view_of(), "toc")
+            }
+            .Open { tag, .. } if (tag == "title" && (title is .None)) || (tag == "creator" && (author is .None)) => {
+                capture = .Some(if tag == "title" { "title" } else { "creator" })
+                buf.clear()
+            }
+            .Text { text } => {
+                if capture is .Some(_) {
+                    buf.push_str(text)
+                }
+            }
+            .Close { tag } => {
+                let expected = if tag == "title" { "title" } else if tag == "creator" { "creator" } else { "" }
+                if !expected.is_empty() && capture == .Some(expected) {
+                    let val = collapse(buf.to_str())
+                    buf.clear()
+                    if !val.is_empty() {
+                        if tag == "title" { title = .Some(val) } else { author = .Some(val) }
+                    }
+                    capture = .None
+                }
+            }
+            _ => {}
+        }
+        true
+    })
+    if !whole { fail too_big() }
+    let spine: Vec<str> = []
+    for id in spine_ids {
+        if manifest_idx.get_cloned_str(id) is .Some(idx) {
+            if resolve_safe(base, manifest_items[idx].href) is .Some((p, _)) {
+                spine.push(p)
+            }
+        }
+    }
+    let nav: Option<str> = .None
+    for item in manifest_items {
+        if has_word(item.properties, "nav") {
+            if resolve_safe(base, item.href) is .Some((p, _)) {
+                nav = .Some(p)
+            }
+            break
+        }
+    }
+    let ncx: Option<str> = .None
+    if toc_id is .Some(tid) {
+        if manifest_idx.get_cloned_str(tid) is .Some(idx) {
+            if resolve_safe(base, manifest_items[idx].href) is .Some((p, _)) {
+                ncx = .Some(p)
+            }
+        }
+    }
+    if ncx is .None {
+        for item in manifest_items {
+            if item.media_type == "application/x-dtbncx+xml" {
+                if resolve_safe(base, item.href) is .Some((p, _)) {
+                    ncx = .Some(p)
+                }
+                break
+            }
+        }
+    }
+    let cover_href: Option<str> = .None
+    for item in manifest_items {
+        if has_word(item.properties, "cover-image") {
+            cover_href = .Some(item.href.clone())
+            break
+        }
+    }
+    if cover_href is .None {
+        if cover_meta is .Some(cid) {
+            if manifest_idx.get_cloned_str(cid) is .Some(idx) {
+                if manifest_items[idx].media_type.starts_with("image/") {
+                    cover_href = .Some(manifest_items[idx].href.clone())
+                }
+            }
+        }
+    }
+    if cover_href is .None {
+        let named: Vec<str> = []
+        for item in manifest_items {
+            if item.media_type.starts_with("image/") {
+                let lid = std.text.lower(item.id)
+                let lhref = std.text.lower(item.href)
+                if lid.contains("cover") || lhref.contains("cover") {
+                    named.push(item.href.clone())
+                }
+            }
+        }
+        named.sort()
+        if !named.is_empty() {
+            cover_href = .Some(named[0].clone())
+        }
+    }
+    let cover: Option<str> = match cover_href {
+        .Some(h) => match resolve_safe(base, h) {
+            .Some((p, _)) => .Some(p)
+            .None => .None
+        }
+        .None => .None
+    }
+    let cover_page: Option<str> = match guide_cover {
+        .Some(h) => match resolve_safe(base, h) {
+            .Some((p, _)) => .Some(p)
+            .None => .None
+        }
+        .None => {
+            if !spine.is_empty() && std.text.lower(spine[0]).contains("cover") {
+                .Some(spine[0].clone())
+            } else {
+                .None
+            }
+        }
+    }
+    Package { title, author, spine, nav, ncx, cover, cover_page }
+}
+
+priv struct Target {
+    file: str
+    fragment: Option<str>
+    label: str
+}
+
+priv fn push_target(mut out: Vec<Target>, mut seen: std.SecureMap<str, bool>, base: str, href: str, label: str) {
+    let .Some((file, fragment)) = resolve_safe(base, href) else { return }
+    let key = pair_key(file, fragment ?? "")
+    if seen.contains_str(key) { return }
+    seen.insert(move key, true)
+    out.push(Target { file, fragment, label: collapse(label) })
+}
+
+priv fn nav_targets(src: str, base: str) -> Vec<Target> needs { std.sys.Random } fails { EpubError } {
+    let out: Vec<Target> = []
+    let seen = new_smap<bool>()?
+    let depth: u64 = 0
+    let in_toc = false
+    let has_link = false
+    let link_href = ""
+    let link_label = std.text.Builder.new()
+    let whole = for_each_event(src, |ev: XmlEvent| -> bool {
+        match ev {
+            .Open { tag, attrs } if tag == "nav" => {
+                depth += 1
+                if depth == 1 {
+                    in_toc = match get_attr(attrs.view_of(), "type") {
+                        .Some(v) => has_word(v, "toc")
+                        .None => false
+                    }
+                }
+            }
+            .Close { tag } if tag == "nav" => {
+                if depth > 0 { depth -= 1 }
+                if depth == 0 && in_toc {
+                    return false
+                }
+            }
+            .Open { tag, attrs } if tag == "a" && in_toc => {
+                if get_attr(attrs.view_of(), "href") is .Some(h) {
+                    has_link = true
+                    link_href = h
+                    link_label.clear()
+                } else {
+                    has_link = false
+                }
+            }
+            .Text { text } if in_toc && has_link => {
+                link_label.push_str(text)
+            }
+            .Close { tag } if tag == "a" => {
+                if has_link {
+                    let lbl = link_label.to_str()
+                    link_label.clear()
+                    push_target(mut out, mut seen, base, link_href, lbl)
+                    has_link = false
+                }
+            }
+            _ => {}
+        }
+        true
+    })
+    if !whole { fail too_big() }
+    out
+}
+
+/// EPUB 2: `navPoint`s in document order, each a `navLabel/text` and a `content src`. The page
+/// numbers and lists of figures that can follow the `navMap` are not chapters.
+priv fn ncx_targets(src: str, base: str) -> Vec<Target> needs { std.sys.Random } fails { EpubError } {
+    let out: Vec<Target> = []
+    let seen = new_smap<bool>()?
+    let label = std.text.Builder.new()
+    let in_text = false
+    let whole = for_each_event(src, |ev: XmlEvent| -> bool {
+        match ev {
+            .Open { tag, .. } if tag == "navPoint" => label.clear()
+            .Close { tag } if tag == "navMap" => return false
+            .Open { tag, .. } if tag == "text" => in_text = true
+            .Close { tag } if tag == "text" => in_text = false
+            .Text { text } if in_text => label.push_str(text)
+            .Open { tag, attrs } | .Empty { tag, attrs } if tag == "content" => {
+                if get_attr(attrs.view_of(), "src") is .Some(href) {
+                    let lbl = label.to_str()
+                    label.clear()
+                    push_target(mut out, mut seen, base, href, lbl)
+                }
+            }
+            _ => {}
+        }
+        true
+    })
+    if !whole { fail too_big() }
+    out
+}
+
+// --- Reference scanning, HTML classification, and Walker ---
+
+priv fn pair_key(file: str, id: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str(file)
+    b.push_byte(0u8)
+    b.push_str(id)
+    b.finish()
+}
+
+priv struct References {
+    ids: std.SecureMap<str, bool>
+    files: std.SecureMap<str, bool>
+    linked: std.SecureMap<str, bool>
+    noterefs: std.SecureMap<str, bool>
+    has_notes: bool
+}
+
+priv fn has_token(attrs: [Attr], name: str, tokens: [str]) -> bool {
+    let .Some(val) = get_attr(attrs, name) else { return false }
+    for part in std.text.split_whitespace(val) {
+        for tok in tokens {
+            if std.text.eq_ignore_ascii_case(part, tok) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// A link that leaves the book: one with a scheme.
+priv fn is_external(href: str) -> bool {
+    let colon = href.find(":") ?? return false
+    if colon == 0 { return false }
+    let i: u64 = 0
+    while i < colon {
+        let b = href.byte(i)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '+' && b != '-' && b != '.' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn resolve_target(file: str, base: str, href: str) -> (str, str) {
+    if href.starts_with("#") {
+        return (file.clone(), percent_decode(href[1..href.len()].clone()))
+    }
+    let (path, frag) = resolve(base, href)
+    (path, frag ?? "")
+}
+
+priv fn is_noteref(attrs: [Attr]) -> bool {
+    has_token(attrs, "type", ["noteref"])
+        || has_token(attrs, "role", ["doc-noteref"])
+        || has_token(attrs, "class", ["noteref", "fnanchor", "footnote-ref", "footnoteref", "footnote-link"])
+}
+
+priv fn is_note(attrs: [Attr]) -> bool {
+    has_token(attrs, "type", ["footnote", "endnote", "rearnote"])
+        || has_token(attrs, "role", ["doc-footnote", "doc-endnote"])
+        || has_token(attrs, "class", ["footnote", "endnote"])
+}
+
+priv fn is_figure(tag: str, attrs: [Attr]) -> bool {
+    tag == "figure"
+        || has_token(attrs, "role", ["figure"])
+        || has_token(attrs, "class", ["figcenter", "figleft", "figright", "figure"])
+}
+
+priv fn css_has_prop(css: str, prop: str, val: str) -> bool {
+    let pos: u64 = 0
+    let n = css.len()
+    loop {
+        let semi = css.find_from(";", pos) ?? n
+        let decl = css[pos..semi].clone()
+        let c = decl.find(":") ?? std.u64.MAX
+        if c < decl.len() {
+            let k = decl[0..c].trim()
+            let v = decl[c + 1..decl.len()].trim()
+            if std.text.eq_ignore_ascii_case(k, prop) && std.text.eq_ignore_ascii_case(v, val) {
+                return true
+            }
+        }
+        if semi == n { break }
+        pos = semi + 1
+    }
+    false
+}
+
+priv fn style_of(tag: str, attrs: [Attr]) -> books.markdown.Style {
+    let em = tag == "em" || tag == "i" || tag == "cite" || tag == "dfn" || tag == "var"
+        || has_token(attrs, "class", ["italic", "ital", "i"])
+        || match get_attr(attrs, "style") {
+            .Some(s) => css_has_prop(s, "font-style", "italic")
+            .None => false
+        }
+    let strong = tag == "strong" || tag == "b"
+        || has_token(attrs, "class", ["bold"])
+        || match get_attr(attrs, "style") {
+            .Some(s) => css_has_prop(s, "font-weight", "bold")
+            .None => false
+        }
+    books.markdown.Style { em, strong }
+}
+
+priv fn is_backlink(text: str) -> bool {
+    let t = books.book.trim_unicode_ws(text)
+    if t.contains("↩") { return true }
+    let count: u64 = 0
+    for c in t.chars() {
+        count += 1
+        if count > 5 { return false }
+        let ok = if std.text.Char.check(c) is .Some(ch) {
+            std.text.is_alphanumeric(ch)
+                || c == 91u32 || c == 93u32 || c == 40u32 || c == 41u32
+                || c == 46u32 || c == 42u32 || c == 0x2020u32 || c == 0x2021u32 || c == 0x00A7u32
+        } else {
+            false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn heading_level(tag: str) -> Option<u8> {
+    if tag.len() == 2 && tag.byte(0) == 'h' {
+        let d = tag.byte(1)
+        if d >= '1' && d <= '6' {
+            return .Some(d - '0')
+        }
+    }
+    .None
+}
+
+priv fn is_block(tag: str) -> bool {
+    tag == "p" || tag == "div" || tag == "blockquote" || tag == "li" || tag == "ul" || tag == "ol"
+        || tag == "dd" || tag == "dt" || tag == "dl" || tag == "pre" || tag == "section"
+        || tag == "article" || tag == "header" || tag == "footer" || tag == "aside" || tag == "main"
+        || tag == "tr" || tag == "table" || tag == "body" || tag == "address" || tag == "center"
+        || tag == "figure" || tag == "figcaption"
+}
+
+priv fn is_void(tag: str) -> bool {
+    tag == "br" || tag == "hr" || tag == "img" || tag == "meta" || tag == "link"
+        || tag == "input" || tag == "col" || tag == "wbr" || tag == "source"
+}
+
+priv fn skipped(tag: str, attrs: [Attr]) -> bool {
+    if tag == "head" || tag == "script" || tag == "style" || tag == "nav"
+        || tag == "svg" || tag == "math" || tag == "title" || tag == "rt"
+    {
+        return true
+    }
+    for a in attrs {
+        if a.name == "class" {
+            for c in std.text.split_whitespace(a.value) {
+                if c == "pg-boilerplate" || c == "x-ebookmaker-pageno" || c == "pagenum" || c == "pageno" {
+                    return true
+                }
+            }
+        } else if a.name == "type" {
+            if has_word(a.value, "pagebreak") { return true }
+        } else if a.name == "role" {
+            if a.value == "doc-pagebreak" { return true }
+        } else if a.name == "id" {
+            if a.value == "pg-header" || a.value == "pg-footer" { return true }
+        }
+    }
+    false
+}
+
+priv fn is_scene_break(text: str) -> bool {
+    let has_ink = false
+    for c in text.chars() {
+        let ws = if std.text.Char.check(c) is .Some(ch) { std.text.is_whitespace(ch) } else { false }
+        if ws { continue }
+        has_ink = true
+        if c != 42u32 && c != 0x2042u32 && c != 0x00B7u32 && c != 0x2022u32 && c != 126u32 && c != 35u32 {
+            return false
+        }
+    }
+    has_ink
+}
+
+priv struct RefScanner {
+    ids: std.SecureMap<str, bool>
+    files: std.SecureMap<str, bool>
+    linked: std.SecureMap<str, bool>
+    noterefs: std.SecureMap<str, bool>
+    markers: std.SecureMap<str, bool>
+    has_notes: bool
+}
+
+priv fn RefScanner.new() -> RefScanner needs { std.sys.Random } fails { EpubError } {
+    RefScanner {
+        ids: new_smap<bool>()?,
+        files: new_smap<bool>()?,
+        linked: new_smap<bool>()?,
+        noterefs: new_smap<bool>()?,
+        markers: new_smap<bool>()?,
+        has_notes: false,
+    }
+}
+
+priv fn RefScanner.scan_doc(mut s: RefScanner, path: str, src: str) fails { EpubError } {
+    s.files.insert(path.clone(), true)
+    let base = dir_of(path)
+    let last_id: Option<str> = .None
+    let whole = for_each_event(src, |ev: XmlEvent| -> bool {
+        match ev {
+            .Open { tag, attrs } | .Empty { tag, attrs } => {
+                if !s.has_notes && is_note(attrs.view_of()) {
+                    s.has_notes = true
+                }
+                for a in attrs {
+                    if a.name == "id" || (a.name == "name" && tag == "a") {
+                        let id = pair_key(path, a.value)
+                        s.ids.insert(id.clone(), true)
+                        last_id = .Some(id)
+                    }
+                }
+                if tag == "a" {
+                    if get_attr(attrs.view_of(), "href") is .Some(href) {
+                        if !is_external(href) {
+                            let (to_file, to_id) = resolve_target(path, base, href)
+                            let key = pair_key(to_file, to_id)
+                            if is_noteref(attrs.view_of()) {
+                                s.has_notes = true
+                                // A note's link back to its marker is often classed as a marker itself.
+                                // Taken for one, it would make a note of the prose it points at.
+                                let back = match last_id {
+                                    .Some(id) => s.markers.contains_str(pair_key(key, id))
+                                    .None => false
+                                }
+                                if !back {
+                                    if last_id is .Some(id) {
+                                        s.markers.insert(pair_key(id, key), true)
+                                    }
+                                    s.noterefs.insert(key.clone(), true)
+                                }
+                            }
+                            s.linked.insert(key, true)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    })
+    if !whole { fail too_big() }
+}
+
+priv fn RefScanner.finish(move s: RefScanner) -> References {
+    let RefScanner { ids, files, linked, noterefs, has_notes, .. } = move s
+    References { ids, files, linked, noterefs, has_notes }
+}
+
+priv fn ref_exists(r: References, to_file: str, to_id: str) -> bool {
+    if to_id.is_empty() {
+        r.files.contains_str(to_file)
+    } else {
+        r.ids.contains_str(pair_key(to_file, to_id))
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ElemKind {
+    Plain
+    Quote
+    List
+    Item
+    Figure
+    Note
+    NoteRef
+    Link
+}
+
+/// Small, as a hostile file can open millions of tags.
+@derive(Copy)
+priv struct OpenElem {
+    /// Its name's place in `Walker.tags`.
+    tag: u64
+    skip: bool
+    block: bool
+    heading: bool
+    style: books.markdown.Style
+    kind: ElemKind
+}
+
+priv struct ChapterBuild {
+    label: Option<str>
+    title: Option<str>
+    doc: books.markdown.Doc
+    body: u64
+    text_blocks: u64
+    notes: Vec<str>
+}
+
+priv struct Notes {
+    text: std.SecureMap<str, Vec<books.markdown.Inline>>
+    alias: std.SecureMap<str, str>
+    referenced: std.SecureMap<str, bool>
+}
+
+priv fn Notes.empty() -> Notes needs { std.sys.Random } fails { EpubError } {
+    Notes {
+        text: new_smap<Vec<books.markdown.Inline>>()?,
+        alias: new_smap<str>()?,
+        referenced: new_smap<bool>()?,
+    }
+}
+
+priv struct FigureState {
+    images: Vec<(str, str)>
+    caption: std.text.Builder
+}
+
+priv struct Walker {
+    collect: bool
+    web: bool
+    notes: Notes
+    file: str
+    base: str
+    chapters: Vec<ChapterBuild>
+    stack: Vec<OpenElem>
+    /// What the open elements add up to, kept in step with `stack` so no tag or piece of text
+    /// has to look through it. A link never holds a link, nor a note a note.
+    tag_ids: std.SecureMap<str, u64>
+    open_tags: Vec<u64>
+    em: u64
+    strong: u64
+    headings: Vec<u8>
+    containers: Vec<u64>
+    link: Option<(u64, str)>
+    in_link: bool
+    note: Option<u64>
+    note_key: Option<str>
+    skipping: u64
+    inlines: Vec<books.markdown.Inline>
+    waiting: Vec<str>
+    anchors: std.SecureMap<str, (u64, u64)>
+    block_ids: Vec<str>
+    block_note: Option<str>
+    images: Vec<(str, str)>
+    figure: Option<FigureState>
+    links: Vec<(str, str)>
+    /// Each note's chapter and its number there.
+    note_labels: std.SecureMap<str, (u64, u64)>
+    /// Bytes in the chapters before the last, and whether they are more than one book may have.
+    written: u64
+    too_big: bool
+}
+
+priv fn placeholder(n: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_byte(1u8)
+    b.push_u64(n)
+    b.push_byte(1u8)
+    b.finish()
+}
+
+priv fn Walker.new(collect: bool, move notes: Notes) -> Walker needs { std.sys.Random } fails { EpubError } {
+    Walker {
+        collect,
+        web: false,
+        notes,
+        file: "",
+        base: "",
+        chapters: [],
+        stack: [],
+        tag_ids: new_smap<u64>()?,
+        open_tags: [],
+        em: 0,
+        strong: 0,
+        headings: [],
+        containers: [],
+        link: .None,
+        in_link: false,
+        note: .None,
+        note_key: .None,
+        skipping: 0,
+        inlines: [],
+        waiting: [],
+        anchors: new_smap<(u64, u64)>()?,
+        block_ids: [],
+        block_note: .None,
+        images: [],
+        figure: .None,
+        links: [],
+        note_labels: new_smap<(u64, u64)>()?,
+        written: 0,
+        too_big: false,
+    }
+}
+
+priv fn ensure_chapter(mut w: Walker) -> u64 {
+    if w.chapters.is_empty() {
+        w.chapters.push(ChapterBuild {
+            label: .None,
+            title: .None,
+            doc: books.markdown.Doc.new(),
+            body: 0,
+            text_blocks: 0,
+            notes: [],
+        })
+    }
+    w.chapters.len() - 1
+}
+
+priv fn start_chapter(mut w: Walker, label: Option<str>) {
+    flush(mut w)
+    if !w.chapters.is_empty() {
+        w.written += w.chapters[w.chapters.len() - 1].doc.raw_len()
+    }
+    // Every quote and list still open is opened again, which counts towards the book's size.
+    w.written += w.containers.len() * 32
+    if w.written > books.markdown.MAX_DOC_BYTES { w.too_big = true }
+    if w.too_big { return }
+    w.chapters.push(ChapterBuild {
+        label: label.clone(),
+        title: .None,
+        doc: books.markdown.Doc.new(),
+        body: 0,
+        text_blocks: 0,
+        notes: [],
+    })
+    let idx = w.chapters.len() - 1
+    let i: u64 = 0
+    while i < w.containers.len() {
+        let open = w.stack[w.containers[i]]
+        match open.kind {
+            .Quote => w.chapters[idx].doc.open_quote()
+            .List => w.chapters[idx].doc.open_list(w.tag_ids.keys_view()[open.tag] == "ol", 1u32)
+            .Item => w.chapters[idx].doc.open_item()
+            _ => {}
+        }
+        i += 1
+    }
+}
+
+priv fn walk_doc_str(
+    mut w: Walker,
+    refs: References,
+    file: str,
+    src: str,
+    targets_by_file: std.SecureMap<str, std.SecureMap<str, str>>,
+    has_targets: bool,
+    image: |str| -> Option<str>,
+) {
+    w.file = file.clone()
+    w.base = dir_of(file)
+    w.waiting.push(pair_key(file, ""))
+    // `RefScanner` has already refused a file with too many events.
+    let _ = for_each_event(src, |ev: XmlEvent| -> bool {
+        match ev {
+            .Open { tag, attrs } => {
+                if has_targets {
+                    if targets_by_file.get_view_str(file) is .Some(targets) {
+                        check_target(mut w, attrs.view_of(), targets)
+                    }
+                }
+                if is_void(tag) {
+                    handle_empty(mut w, refs, tag, attrs.view_of(), image)
+                } else {
+                    handle_open(mut w, refs, tag, attrs.view_of())
+                }
+            }
+            .Empty { tag, attrs } => {
+                if has_targets {
+                    if targets_by_file.get_view_str(file) is .Some(targets) {
+                        check_target(mut w, attrs.view_of(), targets)
+                    }
+                }
+                handle_empty(mut w, refs, tag, attrs.view_of(), image)
+            }
+            .Close { tag } => handle_close(mut w, tag)
+            .Text { text } => push_text(mut w, text)
+        }
+        !w.too_big
+    })
+    while !w.stack.is_empty() {
+        close_last(mut w)
+    }
+    w.tag_ids.clear()
+    w.open_tags.clear()
+    flush(mut w)
+}
+
+priv fn check_target(mut w: Walker, attrs: [Attr], targets: std.SecureMap<str, str>) {
+    if w.skipping > 0 || w.collect { return }
+    for a in attrs {
+        if a.name == "id" || a.name == "name" {
+            if targets.get_cloned_str(a.value) is .Some(label) {
+                start_chapter(mut w, .Some(label))
+                if !w.headings.is_empty() {
+                    w.inlines.clear()
+                }
+                return
+            }
+        }
+    }
+}
+
+priv fn record_ids(mut w: Walker, refs: References, tag: str, attrs: [Attr], block: bool) {
+    for a in attrs {
+        if !(a.name == "id" || (a.name == "name" && tag == "a")) {
+            continue
+        }
+        let id_key = pair_key(w.file, a.value)
+        w.waiting.push(id_key.clone())
+        w.block_ids.push(a.value.clone())
+        if w.note is .Some(_) {
+            if w.note_key is .None {
+                w.note_key = .Some(a.value.clone())
+            }
+        } else if refs.noterefs.contains_str(id_key) {
+            if block && !w.stack.is_empty() {
+                let top = w.stack.len() - 1
+                if w.stack[top].kind == ElemKind.Plain {
+                    w.stack[top].kind = ElemKind.Note
+                    w.note = .Some(top)
+                    w.note_key = .Some(a.value.clone())
+                    continue
+                }
+            }
+            w.block_note = .Some(a.value.clone())
+        }
+    }
+}
+
+priv fn push_text(mut w: Walker, t: str) {
+    if w.skipping > 0 { return }
+    let style = books.markdown.Style { em: w.em > 0, strong: w.strong > 0 }
+    // Text inside a link stays apart from the text before it.
+    let floor: u64 = match w.link { .Some((start, _)) => start, .None => 0 }
+    if w.inlines.len() > floor {
+        let at = w.inlines.len() - 1
+        if w.inlines[at] is .Text { style: s, .. } {
+            if s == style {
+                if std.mem.replace(mut w.inlines[at], books.markdown.Inline.Break) is .Text { text, .. } {
+                    text.push(t)
+                    w.inlines[at] = books.markdown.Inline.Text { text, style }
+                }
+                return
+            }
+        }
+    }
+    w.inlines.push(books.markdown.Inline.Text { text: t.clone(), style })
+}
+
+priv fn handle_open(mut w: Walker, refs: References, tag: str, attrs: [Attr]) {
+    let stray_caption = (w.figure is .None) && has_token(attrs, "class", ["caption"])
+    let skip = w.skipping > 0 || skipped(tag, attrs) || stray_caption
+    let heading = heading_level(tag)
+    let in_list = !w.stack.is_empty() && w.stack[w.stack.len() - 1].kind == ElemKind.List
+    let block = !skip && (is_block(tag) || (heading is .Some(_)))
+    if block {
+        flush(mut w)
+    }
+    if !skip && (tag == "td" || tag == "th") {
+        push_text(mut w, " ")
+    }
+    let open = OpenElem {
+        tag: tag_id(mut w, tag),
+        skip,
+        block,
+        heading: heading is .Some(_),
+        style: style_of(tag, attrs),
+        kind: ElemKind.Plain,
+    }
+    if !skip {
+        if tag == "blockquote" {
+            open.kind = ElemKind.Quote
+        } else if tag == "ul" || tag == "ol" {
+            open.kind = ElemKind.List
+        } else if tag == "li" && in_list {
+            open.kind = ElemKind.Item
+        } else if tag == "a" && !w.in_link {
+            open.kind = handle_link(mut w, refs, attrs)
+        } else if is_figure(tag, attrs) && (w.figure is .None) {
+            open.kind = ElemKind.Figure
+        } else if is_note(attrs) && (w.note is .None) {
+            open.kind = ElemKind.Note
+        }
+    }
+    if open.kind == ElemKind.NoteRef {
+        open.skip = true
+    }
+    if open.skip {
+        w.skipping += 1
+    }
+    if !w.collect {
+        match open.kind {
+            .Quote => {
+                let ci = ensure_chapter(mut w)
+                w.chapters[ci].doc.open_quote()
+            }
+            .List => {
+                let start_num: u32 = match get_attr(attrs, "start") {
+                    .Some(s) => {
+                        let parsed = std.num.parse_u64(s.trim()) ?? 1u64
+                        if parsed <= 4294967295 { parsed.to_u32() } else { 1u32 }
+                    }
+                    .None => 1u32
+                }
+                let ci = ensure_chapter(mut w)
+                w.chapters[ci].doc.open_list(tag == "ol", start_num)
+            }
+            .Item => {
+                let ci = ensure_chapter(mut w)
+                w.chapters[ci].doc.open_item()
+            }
+            .Figure => {
+                w.figure = .Some(FigureState { images: [], caption: std.text.Builder.new() })
+            }
+            _ => {}
+        }
+    } else if open.kind == ElemKind.Figure {
+        w.figure = .Some(FigureState { images: [], caption: std.text.Builder.new() })
+    }
+    w.open_tags[open.tag] += 1
+    if open.style.em { w.em += 1 }
+    if open.style.strong { w.strong += 1 }
+    if heading is .Some(level) { w.headings.push(level) }
+    match open.kind {
+        .Quote | .List | .Item => w.containers.push(w.stack.len())
+        .Link | .NoteRef => w.in_link = true
+        .Note => {
+            w.note = .Some(w.stack.len())
+            w.note_key = .None
+        }
+        .Plain | .Figure => {}
+    }
+    w.stack.push(open)
+    if !skip {
+        record_ids(mut w, refs, tag, attrs, block)
+    }
+}
+
+priv fn tag_id(mut w: Walker, tag: str) -> u64 {
+    if w.tag_ids.get_cloned_str(tag) is .Some(id) { return id }
+    let id = w.open_tags.len()
+    w.tag_ids.insert(tag.clone(), id)
+    w.open_tags.push(0)
+    id
+}
+
+priv fn handle_link(mut w: Walker, refs: References, attrs: [Attr]) -> ElemKind {
+    let .Some(href) = get_attr(attrs, "href") else { return ElemKind.Plain }
+    if is_external(href) {
+        let web = href.starts_with("http://") || href.starts_with("https://") || href.starts_with("mailto:")
+        if web {
+            w.link = .Some((w.inlines.len(), href))
+            return ElemKind.Link
+        }
+        return ElemKind.Plain
+    }
+    let (to_file, to_id) = resolve_target(w.file, w.base, href)
+    if w.collect {
+        w.link = .Some((w.inlines.len(), ""))
+        return ElemKind.Link
+    }
+    let to_key = pair_key(to_file, to_id)
+    if w.notes.alias.get_cloned_str(to_key) is .Some(key) {
+        if w.notes.referenced.contains_str(key) {
+            let ci = ensure_chapter(mut w)
+            let known: Option<u64> = match w.note_labels.get_cloned_str(key) {
+                .Some((chapter, label)) if chapter == ci => .Some(label)
+                _ => .None
+            }
+            let label = match known {
+                .Some(label) => label
+                .None => {
+                    w.chapters[ci].notes.push(key.clone())
+                    let label = w.chapters[ci].notes.len()
+                    w.note_labels.insert(key, (ci, label))
+                    label
+                }
+            }
+            w.inlines.push(books.markdown.Inline.Note { label: "$label" })
+            return ElemKind.NoteRef
+        }
+    }
+    if !ref_exists(refs, to_file, to_id) {
+        return ElemKind.Plain
+    }
+    let idx = w.links.len()
+    w.links.push((to_file, to_id))
+    w.link = .Some((w.inlines.len(), placeholder(idx)))
+    ElemKind.Link
+}
+
+priv fn handle_close(mut w: Walker, tag: str) {
+    let .Some(id) = w.tag_ids.get_cloned_str(tag) else { return }
+    if w.open_tags[id] == 0 { return }
+    loop {
+        let found = w.stack[w.stack.len() - 1].tag == id
+        close_last(mut w)
+        if found { return }
+    }
+}
+
+priv fn close_last(mut w: Walker) {
+    if w.stack[w.stack.len() - 1].block {
+        flush(mut w)
+    }
+    let open = w.stack.pop() ?? return
+    w.open_tags[open.tag] -= 1
+    if open.style.em { w.em -= 1 }
+    if open.style.strong { w.strong -= 1 }
+    if open.heading { w.headings.truncate(w.headings.len() - 1) }
+    if open.skip { w.skipping -= 1 }
+    match open.kind {
+        .Link => {
+            w.in_link = false
+            close_link(mut w)
+        }
+        .NoteRef => w.in_link = false
+        .Note => {
+            w.note = .None
+            w.note_key = .None
+        }
+        .Quote | .List | .Item => {
+            w.containers.truncate(w.containers.len() - 1)
+            if !w.collect {
+                let ci = ensure_chapter(mut w)
+                match open.kind {
+                    .Quote => w.chapters[ci].doc.close_quote()
+                    .List => w.chapters[ci].doc.close_list()
+                    _ => w.chapters[ci].doc.close_item()
+                }
+            }
+        }
+        .Figure => close_figure(mut w)
+        .Plain => {}
+    }
+}
+
+priv fn close_link(mut w: Walker) {
+    let .Some((start, dest)) = std.mem.replace(mut w.link, Option<(u64, str)>.None) else { return }
+    if start > w.inlines.len() { return }
+    let text = books.markdown.Inline.plain(w.inlines.view_of()[start..w.inlines.len()])
+    let keep = if w.collect {
+        is_external(dest) || !is_backlink(text)
+    } else {
+        true
+    }
+    let link = if w.collect { is_external(dest) } else { !books.book.trim_unicode_ws(text).is_empty() }
+    if !keep {
+        w.inlines.truncate(start)
+    } else if link {
+        let children: Vec<books.markdown.Inline> = []
+        while w.inlines.len() > start {
+            children.push(w.inlines.pop() ?? break)
+        }
+        children.reverse()
+        w.inlines.push(books.markdown.Inline.Link { href: dest, children })
+    }
+}
+
+priv fn close_figure(mut w: Walker) {
+    flush(mut w)
+    let fig_opt = std.mem.replace(mut w.figure, Option<FigureState>.None)
+    let .Some(fig) = move fig_opt else { return }
+    if w.collect { return }
+    let FigureState { images, caption: cap_b } = move fig
+    let caption = collapse(cap_b.finish())
+    if images.is_empty() {
+        if !caption.is_empty() {
+            write_paragraph(mut w, [books.markdown.Inline.text(caption)])
+        }
+        return
+    }
+    let last = images.len() - 1
+    let i: u64 = 0
+    while i < images.len() {
+        if i == last {
+            write_image(mut w, images[i].0, images[i].1, caption)
+        } else {
+            write_image(mut w, images[i].0, images[i].1, "")
+        }
+        i += 1
+    }
+}
+
+priv fn handle_empty(mut w: Walker, refs: References, tag: str, attrs: [Attr], image: |str| -> Option<str>) {
+    if w.skipping > 0 || skipped(tag, attrs) { return }
+    record_ids(mut w, refs, tag, attrs, false)
+    if tag == "br" {
+        w.inlines.push(books.markdown.Inline.Break)
+    } else if tag == "hr" {
+        flush(mut w)
+        write_rule(mut w)
+    } else if tag == "img" || tag == "image" {
+        let alt = books.book.trim_unicode_ws(get_attr(attrs, "alt") ?? "")
+        let alt_chars = std.text.char_count(alt)
+        if alt_chars >= 1 && alt_chars <= 2 {
+            push_text(mut w, alt)
+            return
+        }
+        let src_opt = match get_attr(attrs, "src") {
+            .Some(s) => Option<str>.Some(s)
+            .None => get_attr(attrs, "href")
+        }
+        let .Some(src) = src_opt else { return }
+        let at = if w.web {
+            src
+        } else {
+            let .Some((p, _)) = resolve_safe(w.base, src) else { return }
+            p
+        }
+        let .Some(path) = image(at) else { return }
+        if w.figure is .Some(_) {
+            let fig_opt = std.mem.replace(mut w.figure, Option<FigureState>.None)
+            if fig_opt is .Some(fig) {
+                fig.images.push((alt, path))
+                w.figure = .Some(move fig)
+            }
+        } else {
+            w.images.push((alt, path))
+        }
+    }
+}
+
+priv fn record_waiting_anchors(mut w: Walker, at: u64, start: u64) {
+    let wait = std.mem.take(mut w.waiting)
+    for id in move wait {
+        if !w.anchors.contains_str(id) {
+            w.anchors.insert(move id, (at, start))
+        }
+    }
+}
+
+priv fn write_chapter_title(mut w: Walker, title: str) {
+    let at = ensure_chapter(mut w)
+    let fresh = w.chapters[at].doc.is_empty() && (w.chapters[at].title is .None)
+    if fresh {
+        let _ = w.chapters[at].doc.heading(1u8, [books.markdown.Inline.text(books.book.display_title(title))])
+        w.chapters[at].title = .Some(title.clone())
+        record_waiting_anchors(mut w, at, 0)
+    }
+}
+
+priv fn ensure_title_before_body(mut w: Walker, at: u64) {
+    let fresh = w.chapters[at].doc.is_empty() && (w.chapters[at].title is .None)
+    if fresh {
+        if w.chapters[at].label is .Some(lbl) {
+            if !lbl.is_empty() {
+                let t = lbl.clone()
+                let _ = w.chapters[at].doc.heading(1u8, [books.markdown.Inline.text(books.book.display_title(t))])
+                w.chapters[at].title = .Some(t)
+            }
+        }
+    }
+}
+
+priv fn write_paragraph(mut w: Walker, inlines: [books.markdown.Inline]) {
+    let at = ensure_chapter(mut w)
+    ensure_title_before_body(mut w, at)
+    w.chapters[at].body += 1
+    w.chapters[at].text_blocks += 1
+    let start = w.chapters[at].doc.paragraph(inlines)
+    record_waiting_anchors(mut w, at, start)
+}
+
+priv fn write_heading(mut w: Walker, level: u8, inlines: [books.markdown.Inline]) {
+    let at = ensure_chapter(mut w)
+    ensure_title_before_body(mut w, at)
+    w.chapters[at].body += 1
+    w.chapters[at].text_blocks += 1
+    let start = w.chapters[at].doc.heading(level, inlines)
+    record_waiting_anchors(mut w, at, start)
+}
+
+priv fn write_image(mut w: Walker, alt: str, src: str, caption: str) {
+    let at = ensure_chapter(mut w)
+    ensure_title_before_body(mut w, at)
+    w.chapters[at].body += 1
+    let start = w.chapters[at].doc.image(alt, src, caption)
+    record_waiting_anchors(mut w, at, start)
+}
+
+priv fn write_rule(mut w: Walker) {
+    if !w.collect {
+        let at = ensure_chapter(mut w)
+        if w.chapters[at].body > 0 {
+            w.chapters[at].doc.rule()
+        }
+    }
+}
+
+priv fn flush_pending_images(mut w: Walker) {
+    let imgs = std.mem.take(mut w.images)
+    for img in move imgs {
+        write_image(mut w, img.0, img.1, "")
+    }
+}
+
+priv fn non_ws_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        let ws = if std.text.Char.check(c) is .Some(ch) { std.text.is_whitespace(ch) } else { false }
+        if !ws { n += 1 }
+    }
+    n
+}
+
+priv fn flush(mut w: Walker) {
+    let inlines = std.mem.take(mut w.inlines)
+    let ids = std.mem.take(mut w.block_ids)
+    let block_note = std.mem.replace(mut w.block_note, Option<str>.None)
+    if w.figure is .Some(_) {
+        let fig_opt = std.mem.replace(mut w.figure, Option<FigureState>.None)
+        if fig_opt is .Some(fig) {
+            fig.caption.push_byte(' ')
+            fig.caption.push_str(books.markdown.Inline.plain(inlines.view_of()))
+            w.figure = .Some(move fig)
+        }
+        return
+    }
+    let note = match w.note_key {
+        .Some(k) => Option<str>.Some(k.clone())
+        .None => block_note
+    }
+    if w.collect {
+        if note is .Some(nkey) {
+            let key = pair_key(w.file, nkey)
+            if w.notes.text.index_of_str_opt(key) is .Some(idx) {
+                w.notes.text.with_value_mut(idx, |mut text: Vec<books.markdown.Inline>| {
+                    if !text.is_empty() {
+                        text.push(books.markdown.Inline.text(" "))
+                    }
+                    text.append_move(std.mem.take(mut inlines))
+                })
+            } else {
+                w.notes.text.insert(key.clone(), move inlines)
+            }
+            for id in move ids {
+                w.notes.alias.insert(pair_key(w.file, id), key.clone())
+            }
+            w.notes.alias.insert(key.clone(), key)
+        }
+        return
+    }
+    if note is .Some(nkey) {
+        if w.notes.referenced.contains_str(pair_key(w.file, nkey)) {
+            return
+        }
+    }
+    if inlines.is_empty() {
+        flush_pending_images(mut w)
+        return
+    }
+    let heading = w.headings.get_cloned(w.headings.len().saturating_sub(1))
+    if heading is .None && inlines.len() == 1 {
+        if inlines[0] is .Text { text, style } {
+            if !style.em && !style.strong {
+                if non_ws_char_count(text) > 0 {
+                    if is_scene_break(text) {
+                        write_rule(mut w)
+                    } else {
+                        write_paragraph(mut w, inlines.view_of())
+                    }
+                }
+                flush_pending_images(mut w)
+                return
+            }
+        }
+    }
+    let plain = collapse(books.markdown.Inline.plain(inlines.view_of()))
+    if !plain.is_empty() {
+        let chars = non_ws_char_count(plain)
+        let linked: u64 = 0
+        for it in inlines {
+            if it is .Link { children, .. } {
+                linked += non_ws_char_count(books.markdown.Inline.plain(children.view_of()))
+            }
+        }
+        // A block that is mostly links is the book's own contents list.
+        if linked * 10 < chars * 8 {
+            if is_scene_break(plain) {
+                write_rule(mut w)
+            } else if heading is .Some(level) {
+                let is_fresh = w.chapters.is_empty()
+                    || (w.chapters[w.chapters.len() - 1].doc.is_empty()
+                        && (w.chapters[w.chapters.len() - 1].title is .None))
+                if is_fresh {
+                    write_chapter_title(mut w, plain)
+                } else {
+                    let lv = if level < 2u8 { 2u8 } else if level > 6u8 { 6u8 } else { level }
+                    write_heading(mut w, lv, inlines.view_of())
+                }
+            } else {
+                write_paragraph(mut w, inlines.view_of())
+            }
+        }
+    }
+    flush_pending_images(mut w)
+}
+
+@derive(Copy)
+priv struct LinkPlace {
+    at: u64
+    link_idx: u64
+    len: u64
+}
+
+priv fn finish_walker(move w: Walker) -> Vec<books.book.Chapter> fails { EpubError } {
+    let walker = move w
+    flush(mut walker)
+    if walker.too_big { fail too_big() }
+    let written: u64 = 0
+    let Walker { chapters: builds, anchors, links, notes, .. } = move walker
+    // A note that many chapters point at is set once.
+    let set: Vec<Option<str>> = []
+    for _ in 0..notes.text.len() { set.push(.None) }
+    let kept: Vec<Option<u64>> = []
+    let chapters: Vec<books.book.Chapter> = []
+    for b in move builds {
+        if b.text_blocks == 0 {
+            kept.push(.None)
+            continue
+        }
+        kept.push(.Some(chapters.len()))
+        let ChapterBuild { title, doc, notes: bnotes, .. } = move b
+        let n: u64 = 0
+        while n < bnotes.len() {
+            let label = "${n + 1}"
+            if notes.text.index_of_str_opt(bnotes[n]) is .Some(idx) {
+                if set[idx] is .None {
+                    let inlines: Vec<books.markdown.Inline> = []
+                    notes.text.with_value_mut(idx, |mut v: Vec<books.markdown.Inline>| { inlines = std.mem.take(mut v) })
+                    set[idx] = .Some(books.markdown.inline(inlines.view_of()))
+                }
+                if set[idx] is .Some(text) { doc.note_text(label, text) }
+            } else {
+                doc.note_text(label, "")
+            }
+            n += 1
+        }
+        written += doc.raw_len()
+        if doc.is_too_big() || written > books.markdown.MAX_DOC_BYTES { fail too_big() }
+        chapters.push(books.book.Chapter { title, text: doc.finish() })
+    }
+    if links.is_empty() {
+        return chapters
+    }
+    let destinations: Vec<Option<(u64, u64)>> = []
+    for link in links {
+        let raw_anchor = match anchors.get_cloned_str(pair_key(link.0, link.1)) {
+            .Some(p) => Option<(u64, u64)>.Some(p)
+            .None => anchors.get_cloned_str(pair_key(link.0, ""))
+        }
+        let mapped: Option<(u64, u64)> = match raw_anchor {
+            .Some((at, offset)) => {
+                if at < kept.len() {
+                    match kept[at] {
+                        .Some(new_ch) => .Some((new_ch, offset))
+                        .None => {
+                            let j = at
+                            let next_kept: Option<(u64, u64)> = .None
+                            while j < kept.len() {
+                                if kept[j] is .Some(nk) {
+                                    next_kept = .Some((nk, 0))
+                                    break
+                                }
+                                j += 1
+                            }
+                            next_kept
+                        }
+                    }
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        destinations.push(mapped)
+    }
+    resolve_links(mut chapters, destinations.view_of())
+    chapters
+}
+
+/// Puts each link's destination in place of its placeholder: `#<chapter>:<byte>`. A destination's
+/// length moves the offsets after it, so this settles in a few rounds.
+priv fn resolve_links(mut chapters: Vec<books.book.Chapter>, targets: [Option<(u64, u64)>]) {
+    if targets.is_empty() { return }
+    let found: Vec<Vec<LinkPlace>> = []
+    let ch_i: u64 = 0
+    while ch_i < chapters.len() {
+        let text = chapters[ch_i].text.clone()
+        let places: Vec<LinkPlace> = []
+        let pos: u64 = 0
+        let tlen = text.len()
+        while pos < tlen {
+            let at = text.find_from("\u{0001}", pos) ?? break
+            let end = text.find_from("\u{0001}", at + 1) ?? break
+            let num_str = text[at + 1..end].clone()
+            let parsed = try { Option<u64>.Some(std.num.parse_u64(num_str)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option<u64>.None }
+            if parsed is .Some(n) {
+                if n < targets.len {
+                    places.push(LinkPlace { at, link_idx: n, len: end + 1 - at })
+                }
+            }
+            pos = end + 1
+        }
+        found.push(move places)
+        ch_i += 1
+    }
+    let written: Vec<str> = []
+    let k: u64 = 0
+    while k < targets.len {
+        written.push("")
+        k += 1
+    }
+    let round: u64 = 0
+    while round < 8 {
+        // Precompute prefix sums of byte-length deltas per chapter for O(log L) link offset shifting.
+        let prefix: Vec<Vec<i64>> = Vec.with_capacity<Vec<i64>>(chapters.len())
+        let pc: u64 = 0
+        while pc < chapters.len() {
+            let pls = found[pc].view_of()
+            let ps: Vec<i64> = Vec.with_capacity<i64>(pls.len + 1)
+            let acc: i64 = 0
+            ps.push(0i64)
+            for pl in pls {
+                acc += written[pl.link_idx].len().to_i64() - pl.len.to_i64()
+                ps.push(acc)
+            }
+            prefix.push(move ps)
+            pc += 1
+        }
+        let next: Vec<str> = Vec.with_capacity<str>(targets.len)
+        let ti: u64 = 0
+        while ti < targets.len {
+            let s = match targets[ti] {
+                .Some((c, o)) => {
+                    let pls = found[c].view_of()
+                    let lo: u64 = 0
+                    let hi = pls.len
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2
+                        if pls[mid].at < o {
+                            lo = mid + 1
+                        } else {
+                            hi = mid
+                        }
+                    }
+                    let delta = prefix[c][lo]
+                    let shifted_i = o.to_i64() + delta
+                    let shifted: u64 = if shifted_i > 0 { shifted_i.to_u64() } else { 0 }
+                    "#$c:$shifted"
+                }
+                .None => "#0:0"
+            }
+            next.push(s)
+            ti += 1
+        }
+        let same = true
+        let ci: u64 = 0
+        while ci < next.len() {
+            if next[ci] != written[ci] {
+                same = false
+                break
+            }
+            ci += 1
+        }
+        written = move next
+        if same { break }
+        round += 1
+    }
+    let ci: u64 = 0
+    while ci < chapters.len() {
+        if !found[ci].is_empty() {
+            let old = chapters[ci].text.clone()
+            let out = std.text.Builder.new()
+            let cursor: u64 = 0
+            for pl in found[ci] {
+                out.push_str_range(old, cursor, pl.at - cursor)
+                out.push_str(written[pl.link_idx])
+                cursor = pl.at + pl.len
+            }
+            out.push_str_range(old, cursor, old.len() - cursor)
+            chapters[ci].text = out.finish()
+        }
+        ci += 1
+    }
+}
+
+priv fn finalize_notes(move notes: Notes, refs: References) -> Notes {
+    let n = move notes
+    let keys = n.alias.keys()
+    for id in keys {
+        if refs.linked.contains_str(id) || refs.noterefs.contains_str(id) {
+            if n.alias.get_cloned_str(id) is .Some(key) {
+                n.referenced.insert(key, true)
+            }
+        }
+    }
+    n
+}
+
+// --- Public entry points ---
+
+/// Parses an EPUB archive, streaming extracted images straight into `staging_dir` on disk
+/// (without holding every image in memory at once) and returning `(Parsed, staged_file_names)`.
+/// `Parsed.images` is empty because every image is already written to `staging_dir`.
+pub fn parse_to_dir(
+    bytes: [u8],
+    image_dir: str,
+    staging_dir: str,
+) -> (Parsed, Vec<str>) needs { std.sys.Random, std.sys.Fs } fails { EpubError } {
+    parse_core(bytes, image_dir, .Some(staging_dir.clone()))?
+}
+
+pub fn parse(bytes: [u8], image_dir: str) -> Parsed needs { std.sys.Random } fails { EpubError } {
+    provide { std.sys.MemFs } {
+        let (parsed, _) = parse_core(bytes, image_dir, .None)?
+        parsed
+    }
+}
+
+priv fn parse_core(
+    bytes: [u8],
+    image_dir: str,
+    staging_opt: Option<str>,
+) -> (Parsed, Vec<str>) needs { std.sys.Random, std.sys.Fs } fails { EpubError } {
+    let zip = EpubZip.open(bytes)?
+    let .Some(container) = zip.read_text(bytes, "META-INF/container.xml") else {
+        fail zip.refuse("it has no META-INF/container.xml")
+    }
+    let .Some(opf_path) = first_attr(container, "rootfile", "full-path") else {
+        fail EpubError { message: "its container.xml names no package file" }
+    }
+    if !is_safe_archive_path(opf_path) {
+        fail EpubError { message: "its package file path climbs out of the archive" }
+    }
+    let .Some(opf) = zip.read_text(bytes, opf_path) else {
+        fail zip.refuse("its package file $opf_path is missing")
+    }
+    let pkg = parse_package(opf, dir_of(opf_path))?
+
+    let targets: Vec<Target> = []
+    if pkg.nav is .Some(nav_path) {
+        if zip.read_text(bytes, nav_path) is .Some(nav_src) {
+            targets = nav_targets(nav_src, dir_of(nav_path))?
+        }
+    }
+    if targets.is_empty() {
+        if pkg.ncx is .Some(ncx_path) {
+            if zip.read_text(bytes, ncx_path) is .Some(ncx_src) {
+                targets = ncx_targets(ncx_src, dir_of(ncx_path))?
+            }
+        }
+    }
+
+    let spine_paths: Vec<str> = []
+    let ref_scanner = RefScanner.new()?
+    for doc_path in pkg.spine {
+        if pkg.cover_page is .Some(cp) {
+            if cp == doc_path { continue }
+        }
+        if zip.read_text(bytes, doc_path) is .Some(src) {
+            ref_scanner.scan_doc(doc_path, src)?
+            spine_paths.push(doc_path.clone())
+        }
+    }
+    let refs = ref_scanner.finish()
+
+    let empty_targets_by_file = new_smap<std.SecureMap<str, str>>()?
+    let notes = if refs.has_notes {
+        let note_walker = Walker.new(true, Notes.empty()?)?
+        for doc_path in spine_paths {
+            if zip.read_text(bytes, doc_path) is .Some(src) {
+                walk_doc_str(mut note_walker, refs, doc_path, src, empty_targets_by_file, false, |_p: str| -> Option<str> { .None })
+            }
+        }
+        let Walker { notes: collected, .. } = move note_walker
+        finalize_notes(move collected, refs)
+    } else {
+        Notes.empty()?
+    }
+
+    let targets_by_file = new_smap<std.SecureMap<str, str>>()?
+    for t in targets {
+        let frag = match t.fragment {
+            .Some(f) => f.clone()
+            .None => ""
+        }
+        if targets_by_file.index_of_str_opt(t.file) is .Some(idx) {
+            targets_by_file.with_value_mut(idx, |mut m: std.SecureMap<str, str>| {
+                m.insert(frag.clone(), t.label.clone())
+            })
+        } else {
+            let m = new_smap<str>()?
+            m.insert(frag, t.label.clone())
+            targets_by_file.insert(t.file.clone(), move m)
+        }
+    }
+
+    // One file at a time, in order: a chapter can run on into files the contents list leaves out.
+    let images: Vec<ImageData> = []
+    let staged_names: Vec<str> = []
+    let staging_created = false
+    let img_count: u64 = 0
+    let img_err: Option<EpubError> = .None
+    let named = new_smap<Option<str>>()?
+    let walker = Walker.new(false, move notes)?
+    let targets_empty = targets.is_empty()
+    for doc_path in spine_paths {
+        let .Some(src) = zip.read_text(bytes, doc_path) else { continue }
+        let has_here = targets_by_file.contains_str(doc_path)
+        let here_start: Option<str> = if has_here {
+            match targets_by_file.get_view_str(doc_path) {
+                .Some(m) => m.get_cloned_str("")
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        if targets_empty {
+            start_chapter(mut walker, .None)
+        } else if here_start is .Some(lbl) {
+            start_chapter(mut walker, .Some(lbl))
+        }
+        walk_doc_str(mut walker, refs, doc_path, src, targets_by_file, has_here, |path: str| -> Option<str> {
+            if img_err is .Some(_) { return .None }
+            if named.get_cloned_str(path) is .Some(cached) {
+                return cached
+            }
+            let result: Option<str> = zip.with_entry_bytes<str>(bytes, path, |img_slice: [u8]| -> Option<str> {
+                let .Some(ext) = image_extension(img_slice) else { return .None }
+                let name = "${img_count + 1}.$ext"
+                match staging_opt {
+                    .Some(sdir) => {
+                        let ok = try {
+                            if !staging_created {
+                                std.sys.Fs.make_dir_all(sdir)?
+                                staging_created = true
+                            }
+                            books.library.write_atomic(std.path.join(sdir, name), img_slice)?
+                            staged_names.push(name.clone())
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                img_err = .Some(EpubError { message: "io: failed to write image" })
+                                false
+                            }
+                        }
+                        if !ok { return .None }
+                    }
+                    .None => {
+                        let v = Vec.with_capacity<u8>(img_slice.len)
+                        v.items.copy_from_slice(0u64, img_slice, 0u64, img_slice.len)
+                        images.push(ImageData { name: name.clone(), bytes: v })
+                    }
+                }
+                img_count += 1
+                .Some("$image_dir$name")
+            })
+            named.insert(path.clone(), result.clone())
+            result
+        })
+        if img_err is .Some(e) {
+            fail e.clone()
+        }
+    }
+    if zip.too_big { fail zip.refuse("") }
+    let chapters = finish_walker(move walker)?
+    if chapters.is_empty() {
+        fail zip.refuse("it has no readable text")
+    }
+    (Parsed { title: pkg.title, author: pkg.author, chapters, images }, staged_names)
+}
+
+/// A web page's article, already cleaned to HTML, as chapters: one document and no contents
+/// list, so usually one chapter. Each picture is fetched once, through `fetch`, by its absolute
+/// address, and kept by its file name under the article's image folder.
+pub fn page(src: str, image_dir: str, fetch: |str| -> Option<Vec<u8>>) -> Parsed needs { std.sys.Random } fails { EpubError } {
+    let doc_name = "page.html"
+    let ref_scanner = RefScanner.new()?
+    ref_scanner.scan_doc(doc_name, src)?
+    let refs = ref_scanner.finish()
+    let empty_targets = new_smap<std.SecureMap<str, str>>()?
+    let notes = if refs.has_notes {
+        let note_walker = Walker.new(true, Notes.empty()?)?
+        note_walker.web = true
+        walk_doc_str(mut note_walker, refs, doc_name, src, empty_targets, false, |_u: str| -> Option<str> { .None })
+        let Walker { notes: collected, .. } = move note_walker
+        finalize_notes(move collected, refs)
+    } else {
+        Notes.empty()?
+    }
+    let images: Vec<ImageData> = []
+    let named = new_smap<Option<str>>()?
+    let walker = Walker.new(false, move notes)?
+    walker.web = true
+    start_chapter(mut walker, .None)
+    walk_doc_str(mut walker, refs, doc_name, src, empty_targets, false, |url: str| -> Option<str> {
+        if named.get_cloned_str(url) is .Some(cached) {
+            return cached
+        }
+        let result: Option<str> = match fetch(url) {
+            .Some(img_bytes) => match image_extension(img_bytes.view_of()) {
+                .Some(ext) => {
+                    let name = "${images.len() + 1}.$ext"
+                    images.push(ImageData { name: name.clone(), bytes: img_bytes })
+                    .Some("$image_dir$name")
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+        named.insert(url.clone(), result.clone())
+        result
+    })
+    let chapters = finish_walker(move walker)?
+    Parsed { title: .None, author: .None, chapters, images }
+}
+
+/// Finds the book's cover: the manifest's `cover-image`, the EPUB 2 `<meta name="cover">`, an
+/// image named like a cover, then the first image of a cover page.
+pub fn cover(bytes: [u8]) -> Option<Cover> needs { std.sys.Random } {
+    let zip = try { EpubZip.open(bytes)? } catch { EpubError { .. } => return .None }
+    let .Some(container) = zip.read_text(bytes, "META-INF/container.xml") else { return .None }
+    let .Some(opf_path) = first_attr(container, "rootfile", "full-path") else { return .None }
+    if !is_safe_archive_path(opf_path) { return .None }
+    let .Some(opf) = zip.read_text(bytes, opf_path) else { return .None }
+    let pkg = try { parse_package(opf, dir_of(opf_path))? } catch { EpubError { .. } => return .None }
+    let image_path: Option<str> = match pkg.cover {
+        .Some(p) => .Some(p)
+        .None => match pkg.cover_page {
+            .Some(pg) => {
+                let .Some(pg_src) = zip.read_text(bytes, pg) else { return .None }
+                let found: Option<str> = .None
+                let _ = for_each_event(pg_src, |ev: XmlEvent| -> bool {
+                    match ev {
+                        .Open { tag, attrs } | .Empty { tag, attrs } if tag == "img" || tag == "image" => {
+                            let s = match get_attr(attrs.view_of(), "src") {
+                                .Some(v) => Option<str>.Some(v)
+                                .None => get_attr(attrs.view_of(), "href")
+                            }
+                            if s is .Some(v) {
+                                found = .Some(v)
+                                return false
+                            }
+                        }
+                        _ => {}
+                    }
+                    true
+                })
+                match found {
+                    .Some(img_href) => match resolve_safe(dir_of(pg), img_href) {
+                        .Some((p, _)) => .Some(p)
+                        .None => .None
+                    }
+                    .None => .None
+                }
+            }
+            .None => .None
+        }
+    }
+    let .Some(ip) = image_path else { return .None }
+    let .Some(img_bytes) = zip.read_bytes(bytes, ip) else { return .None }
+    let .Some(ext) = image_extension(img_bytes.view_of()) else { return .None }
+    .Some(Cover { bytes: img_bytes, extension: ext })
+}

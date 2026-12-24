@@ -1,0 +1,164 @@
+namespace app
+
+pub fn profile_heading(root: native.Obj) -> native.Obj needs { native.Apple } {
+    let db = store(root)
+    let group = native.view(.Box,native.frame(0.0,0.0,148.0,44.0))
+    native.put(db,"profile.group",group)
+    native.put(db,"profile.width",constrain(group,c"widthAnchor",148.0))
+    let _ = constrain(group,c"heightAnchor",44.0)
+    native.set(group,c"setIsAccessibilityElement:",native.nil())
+    let b = button(root,group,"open-profile","",5)
+    native.identify(b,"open-profile","Profile")
+    place(b,0.0,0.0,44.0,44.0)
+    let disk = box(db,b,"profile.disk")
+    native.set(disk,c"setUserInteractionEnabled:",native.nil())
+    place(disk,4.0,4.0,36.0,36.0)
+    native.set(disk,c"setClipsToBounds:",native.num(1))
+    let _ = image(db,disk,"profile.portrait","person.fill",true)
+    let dot = box(db,b,"profile.dot")
+    native.set(dot,c"setUserInteractionEnabled:",native.nil())
+    place(dot,34.0,4.0,8.0,8.0)
+    let heading = node(db,"page-heading")
+    native.add(group,heading)
+    native.set(heading,c"setAdjustsFontSizeToFitWidth:",native.num(1))
+    native.put(db,"profile.placeholder",native.view(.Box,native.frame(0.0,0.0,1.0,1.0)))
+    let item = native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIBarButtonItem"),c"alloc"),c"initWithCustomView:",group))
+    native.set(item,c"setHidesSharedBackground:",native.num(1))
+    item
+}
+pub fn display_portrait(db: native.Obj,l: Layout,p: native.Palette) needs { native.Apple } {
+    let v = node(db,"profile.portrait")
+    if value(db,"profile.loaded") == 0.0 {
+        let file = native.string("${directory(db)}/profile-photo.jpg")
+        let portrait = native.send(native.Apple.cls(c"UIImage"),c"imageWithContentsOfFile:",file)
+        if portrait == native.nil() {
+            native.set(v,c"setImage:",native.send(native.Apple.cls(c"UIImage"),c"systemImageNamed:",native.string("person.fill")))
+            place(v,9.0,9.0,18.0,18.0)
+        } else { native.set(v,c"setImage:",portrait); place(v,0.0,0.0,36.0,36.0) }
+        save(db,"profile.loaded",if portrait == native.nil() { 1.0 } else { 2.0 })
+    }
+    native.set(v,c"setTintColor:",native.color(native.navigation(p)))
+    native.fill(node(db,"open-profile"),p.ground,0.0)
+    native.fill(node(db,"profile.disk"),if native.dark(p) { 0x242d38 } else { 0xe5ecf5 },18.0)
+    native.fill(node(db,"profile.dot"),p.ink,4.0)
+    hidden(node(db,"profile.dot"),value(db,"account.stopped") == 0.0)
+    let title = node(db,"page-heading")
+    style(title,"SourceSerif4-Semibold",std.f64.min(32.0,l.size*1.65),p.ink)
+    let w = if value(db,"pin") > 0.0 { std.f64.min(250.0,l.width-54.0) }
+        else if value(db,"tab") == 0.0 { std.f64.max(112.0,std.f64.min(158.0,l.width-222.0)) }
+        else { std.f64.min(194.0,l.width-170.0) }
+    let _ = native.Apple.scalar(node(db,"profile.width"),native.Apple.sel(c"setConstant:"),w)
+    let _ = native.Apple.rect(node(db,"profile.group"),native.Apple.sel(c"setFrame:"),native.frame(0.0,0.0,w,44.0))
+    place(title,58.0,0.0,w-58.0,44.0)
+}
+pub fn edit_picture(root: native.Obj,tag: u64) needs { native.Apple } {
+    let db = store(root)
+    if tag == 630 && value(db,"profile.loaded") == 2.0 { choices(root,"Profile photo","",["Choose photo","Remove photo"],631); return }
+    if tag == 632 {
+        let path = native.string("${directory(db)}/profile-photo.jpg")
+        let manager = native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager")
+        if native.msg_two(manager,native.Apple.sel(c"removeItemAtPath:error:"),path,native.nil()).bits() == 0 { issue(db,"Couldn’t remove the photo.") }
+        save(db,"profile.loaded",0.0)
+        return
+    }
+    if isolated() { return }
+    let config = native.make(c"PHPickerConfiguration")
+    native.set(config,c"setFilter:",native.get(native.Apple.cls(c"PHPickerFilter"),c"imagesFilter"))
+    native.set(config,c"setSelectionLimit:",native.num(1))
+    let picker = native.Apple.auto(native.send(native.get(native.Apple.cls(c"PHPickerViewController"),c"alloc"),c"initWithConfiguration:",config))
+    native.set(picker,c"setDelegate:",root)
+    native.sheet(top(root),picker)
+}
+@c_fn("ink_photo_picked")
+pub fn photo_picked(move root: native.Obj,move cmd: native.Obj,move picker: native.Obj,move list: native.Obj) {
+    provide { native.Apple,Events } {
+        let _ = native.msg_two(picker,native.Apple.sel(c"dismissViewControllerAnimated:completion:"),native.num(1),native.nil())
+        let item = native.get(native.get(list,c"firstObject"),c"itemProvider")
+        if item == native.nil() { return }
+        let block = native.Apple.auto(native.Apple.pair_block(native.Apple.retain(root),Events.photo_loaded()))
+        let _ = native.msg_two(item,native.Apple.sel(c"loadDataRepresentationForTypeIdentifier:completionHandler:"),native.string("public.image"),block)
+    }
+}
+@c_fn("ink_photo_loaded")
+pub fn photo_loaded(move root: native.Obj,move data: native.Obj,move error: native.Obj) {
+    provide { native.Apple,Events } {
+        defer native.Apple.release(root)
+        let encoded = if data == native.nil() { native.nil() } else { native.portrait_jpeg(data) }
+        let job = native.make(c"NSMutableDictionary")
+        native.put(job,"root",root)
+        if encoded != native.nil() { native.put(job,"profile.jpeg",encoded) }
+        native.post(native.Apple.auto(native.get(job,c"copy")),Events.photo_ready())
+    }
+}
+@c_fn("ink_photo_ready")
+pub fn photo_ready(move job: native.Obj) {
+    provide { native.Apple,Services } {
+        defer native.Apple.release(job)
+        let root = node(job,"root")
+        let db = store(root)
+        let path = native.string("${directory(db)}/profile-photo.jpg")
+        if native.msg_two(node(job,"profile.jpeg"),native.Apple.sel(c"writeToFile:atomically:"),path,native.num(1)).bits() == 0 {
+            choices(root,"Couldn’t save this photo.","Try another image.",[],630)
+            return
+        }
+        save(db,"profile.loaded",0.0)
+        refresh(root,false)
+    }
+}
+
+priv fn constrain(view: native.Obj,axis: std.ffi.CStr,size: f64) -> native.Obj needs { native.Apple } {
+    let c = native.Apple.scalar(native.get(view,axis),native.Apple.sel(c"constraintEqualToConstant:"),size)
+    native.set(c,c"setActive:",native.num(1))
+    c
+}
+pub fn photo_editor(f: Form) -> native.Obj needs { native.Apple } {
+    let b = native.button(native.nil(),native.frame(0.0,0.0,44.0,44.0),"",f.p.ground,f.p.ink,"Inter-Regular",17.0)
+    let _ = constrain(b,c"widthAnchor",44.0)
+    let _ = constrain(b,c"heightAnchor",44.0)
+    native.wire(b,native.Target { receiver: f.root,selector: native.Apple.sel(c"act:") },630)
+    native.identify(b,"profile-photo","Edit profile photo")
+    let disk = box(f.db,b,"profile.thumbnail")
+    native.set(disk,c"setUserInteractionEnabled:",native.nil())
+    place(disk,4.0,4.0,36.0,36.0)
+    native.set(disk,c"setClipsToBounds:",native.num(1))
+    native.fill(disk,if native.dark(f.p) { 0x242d38 } else { 0xe5ecf5 },18.0)
+    let v = image(f.db,disk,"profile.photo","person.fill",true)
+    native.set(v,c"setTintColor:",native.color(native.navigation(f.p)))
+    if value(f.db,"profile.loaded") == 2.0 {
+        native.set(v,c"setImage:",native.get(node(f.db,"profile.portrait"),c"image"))
+        place(v,0.0,0.0,36.0,36.0)
+    } else { place(v,9.0,9.0,18.0,18.0) }
+    let camera = image(f.db,b,"profile.camera","camera.fill",true)
+    native.fill(camera,native.navigation(f.p),8.0)
+    native.set(camera,c"setTintColor:",native.color(f.p.ground))
+    place(camera,27.0,27.0,16.0,16.0)
+    let item = native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIBarButtonItem"),c"alloc"),c"initWithCustomView:",b))
+    native.set(item,c"setHidesSharedBackground:",native.num(1))
+    item
+}
+
+/// Keep related actions together. With three independent items UIKit can
+/// collapse Search and Save Link into More as the leading title changes.
+pub fn list_actions(root: native.Obj,tab: u64) -> native.Obj needs { native.Apple } {
+    let n = 3-tab
+    let step = if bounds(root).w < 370.0 { 46.0 } else { 57.0 }
+    let w = 44.0+(n-1).to_f64()*step
+    let group = native.view(.Box,native.frame(0.0,0.0,w,44.0))
+    let _ = constrain(group,c"widthAnchor",w)
+    let _ = constrain(group,c"heightAnchor",44.0)
+    for i in 0u64..n {
+        let action = if tab == 0 { i } else { i+1 }
+        let b = native.view(.Button,native.frame(i.to_f64()*step,0.0,44.0,44.0))
+        let symbol = ["line.3.horizontal.decrease","magnifyingglass","plus"][action].clone()
+        let config = native.Apple.scalar(native.Apple.cls(c"UIImageSymbolConfiguration"),native.Apple.sel(c"configurationWithPointSize:"),21.0)
+        let icon = native.msg_two(native.Apple.cls(c"UIImage"),native.Apple.sel(c"systemImageNamed:withConfiguration:"),native.string(symbol),config)
+        let _ = native.msg_two(b,native.Apple.sel(c"setImage:forState:"),icon,native.nil())
+        let label = ["Filter","Search",if tab == 1 { "Add Book" } else { "Save Link" }][action].clone()
+        native.identify(b,["filter","list-search","add"][action],label)
+        native.wire(b,native.Target { receiver: root,selector: native.Apple.sel(c"act:") },[42u64,41,if tab == 1 { 734 } else { 40 }][action])
+        native.add(group,b)
+    }
+    let item = native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIBarButtonItem"),c"alloc"),c"initWithCustomView:",group))
+    native.set(item,c"setHidesSharedBackground:",native.num(1))
+    native.send(native.Apple.cls(c"NSArray"),c"arrayWithObject:",item)
+}

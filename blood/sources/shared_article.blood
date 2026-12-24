@@ -1,0 +1,213 @@
+/// Shared article URL validation and atomic file-per-link queue, ported from `SharedArticle.swift`.
+namespace sources
+
+/// Only a web address crosses the boundary between the two sandboxes.
+@derive(Eq, Hash, Show)
+pub struct SharedArticle {
+    url: str
+}
+
+pub fn SharedArticle.parse(text: str) -> Option<SharedArticle> {
+    let link = trim_ws(text)
+    if link.is_empty() || contains_unicode_whitespace(link) { return .None }
+    let .Some(parts) = UrlParts.parse(link) else { return .None }
+    let .Some(raw_scheme) = parts.scheme else { return .None }
+    let scheme = std.text.lower(raw_scheme)
+    if scheme != "http" && scheme != "https" { return .None }
+    let .Some(raw_host) = parts.host else { return .None }
+    if raw_host.is_empty() { return .None }
+    if parts.user is .Some(_) || parts.password is .Some(_) { return .None }
+    parts.scheme = .Some(scheme)
+    parts.host = .Some(std.text.lower(raw_host))
+    parts.fragment = .None
+    .Some(SharedArticle { url: parts.to_string() })
+}
+
+/// Extracts a single unambiguous web link from free text, matching `SharedArticle.fromText(_:)`.
+pub fn SharedArticle.from_text(text: str) -> Option<SharedArticle> {
+    if SharedArticle.parse(text) is .Some(direct) { return .Some(direct) }
+    let matches = detect_links_in_text(text)
+    if matches.len() != 1u64 { return .None }
+    SharedArticle.parse(matches[0])
+}
+
+/// Scans `text` for URLs (`http://`, `https://`, `mailto:`, `file://`, etc.) matching
+/// `NSDataDetector(types: .link)` semantics for single-link extraction.
+fn detect_links_in_text(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = text
+    let n = b.len
+    let i: u64 = 0u64
+    let max_matches: u64 = 4u64
+    while i < n && out.len() < max_matches {
+        // Look for "://" preceded by a valid scheme token.
+        if b[i] == ':' && i + 2u64 < n && b[i + 1u64] == '/' && b[i + 2u64] == '/' {
+            let s_start = i
+            while s_start > 0u64 && is_scheme_tail_byte(b[s_start - 1u64]) {
+                s_start -= 1u64
+            }
+            if s_start < i && is_ascii_letter(b[s_start]) {
+                // Ensure the scheme isn't glued onto a preceding word character.
+                let boundary_ok = s_start == 0u64
+                    || (!std.text.is_ascii_alnum(b[s_start - 1u64]) && b[s_start - 1u64] != '_')
+                if boundary_ok {
+                    let end = i + 3u64
+                    while end < n {
+                        let dec = std.text.decode_char(text, end)
+                        if is_unicode_whitespace(dec.c) { break }
+                        let c = b[end]
+                        if c == '<' || c == '>' || c == '"' || c == '`' { break }
+                        end += dec.len
+                    }
+                    // Trim trailing sentence punctuation (`.,;:!?`) and unmatched closing brackets.
+                    let trimmed_end = trim_link_trailing(text, s_start, end)
+                    if trimmed_end > i + 3u64 {
+                        out.push(text[s_start..trimmed_end].clone())
+                        i = trimmed_end
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn is_scheme_tail_byte(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '+' || c == '-' || c == '.'
+}
+
+fn trim_link_trailing(text: str, start: u64, end_in: u64) -> u64 {
+    let b: [u8] = text
+    let end = end_in
+    while end > start {
+        let last = b[end - 1u64]
+        if last == '.' || last == ',' || last == ';' || last == ':' || last == '!' || last == '?' || last == '\'' {
+            end -= 1u64
+        } else if last == ')' && !has_matching_open(b, start, end - 1u64, '(', ')') {
+            end -= 1u64
+        } else if last == ']' && !has_matching_open(b, start, end - 1u64, '[', ']') {
+            end -= 1u64
+        } else if last == '}' && !has_matching_open(b, start, end - 1u64, '{', '}') {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    end
+}
+
+fn has_matching_open(b: [u8], start: u64, end: u64, open_b: u8, _close_b: u8) -> bool {
+    let i = start
+    while i < end {
+        if b[i] == open_b { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// A separate atomic file per address lets a share arrive during an import
+/// without either process having to read and replace the other's queue.
+@derive(Eq, Show)
+pub struct SharedArticleQueue {
+    folder: str
+}
+
+pub fn SharedArticleQueue.new(folder: str) -> SharedArticleQueue {
+    SharedArticleQueue { folder: folder.clone() }
+}
+
+fn SharedArticleQueue.file_name(article: SharedArticle) -> str needs { host.Hash } {
+    let h = host.sha256_hex(article.url)
+    "${h}.link"
+}
+
+fn SharedArticleQueue.file_path(q: SharedArticleQueue, article: SharedArticle) -> str needs { host.Hash } {
+    std.path.join(q.folder, SharedArticleQueue.file_name(article))
+}
+
+pub fn SharedArticleQueue.enqueue(q: SharedArticleQueue, article: SharedArticle) needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(q.folder)?
+    let path = q.file_path(article)
+    std.sys.Fs.write_atomic(path, article.url)?
+}
+
+struct PendingEntry {
+    article: SharedArticle
+    mtime_ns: i64
+    name: str
+}
+
+pub fn SharedArticleQueue.pending(q: SharedArticleQueue) -> Vec<SharedArticle> needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(q.folder)?
+    } catch {
+        std.sys.IoError { kind, .. } if kind == std.sys.IoKind.NotFound => return [],
+        _ => ?,
+    }
+
+    let items: Vec<PendingEntry> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        i += 1u64
+        if name.starts_with(".") || !name.ends_with(".link") { continue }
+        let full = std.path.join(q.folder, name)
+        let text: str = try {
+            std.sys.Fs.read_text(full)?
+        } catch {
+            std.Malformed { .. } => continue,
+            _ => ?,
+        }
+        let .Some(article) = SharedArticle.parse(text) else { continue }
+        if SharedArticleQueue.file_name(article) != name { continue }
+        let st = std.sys.Fs.stat(full)?
+        items.push(PendingEntry {
+            article,
+            mtime_ns: st.modified.ns,
+            name,
+        })
+    }
+
+    items.sort_by { a, b =>
+        if a.mtime_ns < b.mtime_ns { std.Ordering.Less }
+        else if a.mtime_ns > b.mtime_ns { std.Ordering.Greater }
+        else { std.text.cmp(a.name, b.name) }
+    }
+
+    let out: Vec<SharedArticle> = Vec.with_capacity(items.len())
+    let k: u64 = 0u64
+    while k < items.len() {
+        out.push(items[k].article.clone())
+        k += 1u64
+    }
+    out
+}
+
+pub fn SharedArticleQueue.remove(q: SharedArticleQueue, article: SharedArticle) needs { std.sys.Fs, host.Hash } fails { std.sys.IoError } {
+    let path = q.file_path(article)
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } if kind == std.sys.IoKind.NotFound => false,
+        _ => ?,
+    }
+}
+
+/// Preferences service contract for the iOS share extension's `sharedLinksGoToLibrary` flag.
+pub service SharedPreferences {
+    fn get_bool(key: str) -> bool;
+    fn set_bool(key: str, value: bool);
+}
+
+pub const SHARED_LINKS_TO_LIBRARY_KEY: str = "sharedLinksGoToLibrary"
+
+pub fn shared_saves_to_library() -> bool needs { SharedPreferences } {
+    SharedPreferences.get_bool(SHARED_LINKS_TO_LIBRARY_KEY)
+}
+
+pub fn set_shared_saves_to_library(value: bool) needs { SharedPreferences } {
+    SharedPreferences.set_bool(SHARED_LINKS_TO_LIBRARY_KEY, value)
+}

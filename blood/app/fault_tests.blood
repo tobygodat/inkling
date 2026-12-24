@@ -1,0 +1,1622 @@
+namespace app
+
+// ---------------------------------------------------------------------------
+// Category 6: Files the user or another version left behind
+// ---------------------------------------------------------------------------
+
+test "fault cat6: broken JSON, empty, CRLF, BOM, NUL, emoji, extra fields" {
+    provide { std.sys.Host, host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-cat6")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let docs = core.documents.Documents.new(dir)
+
+        // 1. Draft files: empty, CRLF, UTF-8 BOM, NUL in content, emoji in name & content.
+        docs.write("empty", "")?
+        assert docs.read("empty")? == ""
+        docs.write("crlf", "# Heading\r\n\r\nLine two\r\n")?
+        assert docs.read("crlf")? == "# Heading\r\n\r\nLine two\r\n"
+        docs.write("bom", "\u{FEFF}# With BOM\nBody")?
+        docs.write("with-nul", "before\u{0}after")?
+        docs.write("📝-notes-🌊", "# Emoji Title 🌟\n\nBody text")?
+        let listed = docs.list()
+        assert listed.len() == 5
+        let found_crlf = false
+        let found_emoji = false
+        let found_empty = false
+        for d in listed {
+            if d.id == "crlf" { assert d.title == "Heading"; found_crlf = true }
+            if d.id == "📝-notes-🌊" { assert d.title == "Emoji Title 🌟"; found_emoji = true }
+            if d.id == "empty" { assert d.title == ""; found_empty = true }
+        }
+        assert found_crlf && found_emoji && found_empty
+        // NUL in document id must be rejected.
+        assert (try docs.write("bad\u{0}id", "x")) is .Err(_)
+
+        // 2. sync.json: broken, empty, BOM, CRLF, extra fields from newer version, emoji doc id.
+        let rng = std.sync.Shared.new_mutex(1u64)
+        defer std.sync.Shared.release_mutex(move rng)
+        provide { sync.TestRandom(rng) } {
+            std.sys.write_text("$dir/sync.json", "{ broken")?
+            let s1 = sync.load_state(dir, "mac")
+            assert s1.documents.len() == 0 && !s1.device.is_empty()
+
+            std.sys.write_text("$dir/sync.json", "")?
+            let s2 = sync.load_state(dir, "mac")
+            assert s2.documents.len() == 0
+
+            // Newer version extra fields + CRLF + emoji doc id.
+            let future_sync = "{\r\n  \"device\": \"mac-12345678\",\r\n  \"schema_v\": 99,\r\n  \"extra_obj\": {\"a\": [1, true, null]},\r\n  \"documents\": {\r\n    \"📝-doc\": {\"version\": 3, \"hash\": \"abc\", \"future_flag\": true}\r\n  }\r\n}\r\n"
+            std.sys.write_text("$dir/sync.json", future_sync)?
+            let s3 = sync.load_state(dir, "mac")
+            assert s3.device == "mac-12345678"
+            assert s3.documents.lookup("📝-doc") == .Some(sync.Base { version: 3, hash: "abc" })
+
+            // BOM on sync.json -> treated as unreadable (same as serde_json), recovers cleanly.
+            std.sys.write_text("$dir/sync.json", "\u{FEFF}{\"device\":\"mac-1\",\"documents\":{}}")?
+            let s4 = sync.load_state(dir, "mac")
+            assert s4.documents.len() == 0
+
+            // NUL byte inside sync.json -> rejected safely without trap.
+            std.sys.Fs.write("$dir/sync.json", [123u8, 0u8, 125u8])?
+            let s5 = sync.load_state(dir, "mac")
+            assert s5.documents.len() == 0
+        }
+
+        // 3. library.json: extra fields from newer version, CRLF, broken, empty, trailing garbage.
+        let lib_dir = "$dir/library"
+        std.sys.Fs.make_dir_all("$lib_dir/books")?
+        let future_lib = "{\r\n  \"version\": 99,\r\n  \"books\": [\r\n    {\"id\":\"a1\",\"title\":\"Future 📖\",\"author\":null,\"format\":\"Article\",\"position\":{\"chapter\":0,\"fraction\":0.5,\"future_p\":1},\"added\":100,\"chapters\":1,\"future_nested\":{\"k\":[1,2]}}\r\n  ]\r\n}\r\n"
+        std.sys.write_text("$lib_dir/library.json", future_lib)?
+        let lib_ok = open_library(lib_dir)?
+        assert lib_ok.entries().len == 1 && lib_ok.entries()[0].title == "Future 📖"
+
+        // Empty / broken library.json must be refused by open_library (never treated as fresh).
+        std.sys.write_text("$lib_dir/library.json", "")?
+        assert (try open_library(lib_dir)) is .Err(_)
+        std.sys.write_text("$lib_dir/library.json", "{ broken")?
+        assert (try open_library(lib_dir)) is .Err(_)
+
+        // 4. highlights/<id>.json: extra fields from newer version, CRLF, emoji words, broken, empty.
+        std.sys.Fs.make_dir_all("$lib_dir/highlights")?
+        let future_hl = "{\r\n  \"schema\": 4,\r\n  \"highlights\": [\r\n    {\"chapter\":0,\"start\":1,\"end\":5,\"words\":\"hello 🌟\",\"made\":42,\"color\":\"yellow\"}\r\n  ]\r\n}\r\n"
+        std.sys.write_text("$lib_dir/highlights/a1.json", future_hl)?
+        let hls = books.highlights.load(lib_dir, books.book.BookId.new("a1"))
+        assert hls.len() == 1 && hls[0].words == "hello 🌟"
+        std.sys.write_text("$lib_dir/highlights/a1.json", "")?
+        assert books.highlights.load(lib_dir, books.book.BookId.new("a1")).is_empty()
+        std.sys.write_text("$lib_dir/highlights/a1.json", "{ broken")?
+        assert books.highlights.load(lib_dir, books.book.BookId.new("a1")).is_empty()
+
+        // 5. settings.json: extra fields, CRLF, non-object JSON in patch, missing provider.
+        let future_set = "{\r\n  \"provider\": \"Gemini\",\r\n  \"future_top\": {\"x\": 1},\r\n  \"appearance\": {\"mode\": \"sepia\", \"extra\": true},\r\n  \"reading\": {\"synced\": false, \"look\": {\"mode\": \"night\", \"extra2\": 2}, \"density\": \"comfortable\", \"extra3\": []},\r\n  \"document\": \"📝-notes-🌊\"\r\n}\r\n"
+        std.sys.write_text("$dir/settings.json", future_set)?
+        let loaded_set = core.store.Settings.load(dir)
+        assert loaded_set.provider == .Gemini
+        assert loaded_set.appearance.mode == .Sepia
+        assert loaded_set.reading.look.mode == .Night
+        assert loaded_set.reading.density == .Comfortable
+        assert loaded_set.document == .Some("📝-notes-🌊")
+
+        // Non-object settings.json must be refused by change_setting / patch_preference.
+        assert change_setting("[]", false, "text_size", "20") is .None
+        assert change_setting("null", false, "text_size", "20") is .None
+        assert change_setting("123", false, "text_size", "20") is .None
+        assert patch_preference("[]", "provider", "\"Claude\"") is .None
+        assert patch_preference("null", "provider", "\"Claude\"") is .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared test helpers for fault, concurrency, and multi-device tests
+// ---------------------------------------------------------------------------
+
+priv fn sign_in_fake(client: sync.SyncClient) needs { sync.Transport, host.Hash, host.Random, host.Secrets, std.sys.Net } fails { sync.ClientError } {
+    let session = client.begin_sign_in("inkling://callback", "mac")?
+    defer session.close()
+    let .Some(cb) = client.fake_callback_url(session.url()) else {
+        fail sync.ClientError.Sync { message: "missing fake callback" }
+    }
+    client.finish_sign_in(session, cb)?
+}
+
+priv fn sample_article_html(title: str, body_word: str) -> str {
+    let para = ""
+    for i in 0u64..10 {
+        para.push("The $body_word tide rose steadily over the coastal flats number $i while birds lifted above the marsh. ")
+    }
+    "<!doctype html><html><head><title>$title</title><meta property=\"og:site_name\" content=\"Shore\"></head><body><article><h1>$title</h1><p>$para</p></article></body></html>"
+}
+
+priv fn make_sample_book(id: str, title: str, text: str) -> books.book.Book {
+    books.book.Book {
+        id: books.book.BookId.new(id),
+        title: title.clone(),
+        author: .Some("Author"),
+        format: .Epub,
+        parser: books.book.PARSER,
+        chapters: [books.book.Chapter { title: .Some("Chapter 1"), text: "# Chapter 1\n\n$text" }],
+        source: .None,
+    }
+}
+
+priv fn list_tmp_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) ?? return out
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        if e.kind == .Dir {
+            for sub in move list_tmp_files(full) { out.push(move sub) }
+        } else if e.name.ends_with(".tmp") {
+            out.push(full)
+        }
+    }
+    out
+}
+
+priv layer OffsetClock(offset_ns: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp {
+        let base = std.sys.Clock.wall().ns
+        std.time.Timestamp { ns: base + offset_ns }
+    }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        std.sys.Clock.zone_offset(t)?
+    }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+priv struct DropReplyCfg {
+    pub match_method: sync.Method = .Put
+    pub match_substr: str = ""
+    pub drop_count: u64 = 0
+    pub dropped: u64 = 0
+    pub seen_paths: Vec<str> = []
+}
+
+priv layer DropReplyTransport(
+    fake: sync.Fake,
+    cfg: std.sync.Shared<std.sync.Mutex<DropReplyCfg>>,
+): sync.Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: sync.Method, url: str, headers: [host.Header], body_type: Option<str>, body: [u8]) -> sync.Response fails { sync.Error } {
+        // Forward to server FIRST so the server applies the mutation, THEN drop the reply.
+        let resp = sync.fake_handle_request(fake, method, url, headers, body)?
+        let should_drop = std.sync.Shared.with_mutex(cfg) { mut st =>
+            st.seen_paths.push("${method.as_str()} $url")
+            if st.drop_count > 0 && st.dropped < st.drop_count && method == st.match_method && url.contains(st.match_substr) {
+                st.dropped += 1
+                true
+            } else {
+                false
+            }
+        }
+        if should_drop { fail sync.Error.Offline }
+        resp
+    }
+}
+
+priv layer StrictServerTransport(fake: sync.Fake): sync.Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: sync.Method, url: str, headers: [host.Header], body_type: Option<str>, body: [u8]) -> sync.Response fails { sync.Error } {
+        // Mirror real Worker's DOCUMENT_ID = /^[A-Za-z0-9_-]{1,64}$/ check on /v1/documents/:id.
+        if url.starts_with(sync.FAKE_SERVER) {
+            let rest = url[sync.FAKE_SERVER.len()..url.len()].clone()
+            let q = rest.find("?") ?? rest.len()
+            let path = rest[0..q].clone()
+            if path.starts_with("/v1/documents/") {
+                let id = path[14..path.len()].clone()
+                let ok = !id.is_empty() && id.len() <= 64
+                if ok {
+                    for i in 0u64..id.len() {
+                        let b = id.byte(i)
+                        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+                        if !alnum { ok = false; break }
+                    }
+                }
+                if !ok {
+                    return sync.Response { status: 400u16, body: b"{\"error\":\"That isn't a document id.\"}" }
+                }
+            }
+        }
+        sync.fake_handle_request(fake, method, url, headers, body)?
+    }
+}
+
+priv layer MutexIndexGuard(lock: std.sync.Shared<std.sync.Mutex<u64>>): IndexGuard {
+    fn acquire() {
+        // Note: Blood Mutex is callback-scoped; for tests that use IndexGuard across
+        // acquire/release we use a Channel(1) token below.
+    }
+    fn release() {}
+}
+
+priv layer ChanIndexGuard(sem: std.sync.Channel<u64>): IndexGuard {
+    fn acquire() { let _ = try sem.recv() }
+    fn release() { let _ = sem.try_send(1u64) }
+}
+
+// ---------------------------------------------------------------------------
+// Category 1 & 2: Fault injection on core.files.atomic, Library, SyncClient
+// ---------------------------------------------------------------------------
+
+test "fault cat1+2: core.files.atomic cleans up temp files on short write and failed rename" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-atomic-fault")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let docs = core.documents.Documents.new(dir)
+        docs.write("note", "original content")?
+
+        // Short write on temp file must leave original intact AND clean up .tmp!
+        std.sync.Shared.with_mutex(ctrl) { mut st =>
+            st = FaultState { watch_prefix: dir.clone(), kind: .ShortWrite, target_op: 1 }
+        }
+        provide { FaultFs(ctrl) } {
+            let res = try docs.write("note", "new much longer content that gets cut in half")
+            assert res.is_err()
+        }
+        assert docs.read("note")? == "original content"
+        let tmps1 = list_tmp_files(dir)
+        assert tmps1.is_empty()
+
+        // Failed rename must leave original intact AND clean up .tmp!
+        std.sync.Shared.with_mutex(ctrl) { mut st =>
+            st = FaultState { watch_prefix: dir.clone(), kind: .FailRename, target_op: 1 }
+        }
+        provide { FaultFs(ctrl) } {
+            let res = try docs.write("note", "new content")
+            assert res.is_err()
+        }
+        assert docs.read("note")? == "original content"
+        let tmps2 = list_tmp_files(dir)
+        assert tmps2.is_empty()
+    }
+}
+
+test "fault cat1+2: Library mutations roll back in-memory state when save_index fails" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host, host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-lib-rollback")?
+        defer { let _ = try temp.close() }
+        let lib_dir = temp.join("library")?
+        let lib = books.library.Library.open(lib_dir)?
+        let b1 = make_sample_book("1111111111111111111111111111111111111111111111111111111111111111", "Book One", "Some words here.")
+        let _ = lib.insert(b1)?
+
+        // Fail save_index on set_position, then retry on the SAME Library instance!
+        std.sync.Shared.with_mutex(ctrl) { mut st =>
+            st = FaultState { watch_prefix: lib_dir.clone(), kind: .DiskFull, target_op: 1 }
+        }
+        provide { FaultFs(ctrl) } {
+            assert (try lib.set_position(b1.id, books.book.Position { chapter: 0, fraction: 0.75f32 })).is_err()
+        }
+        // Now disk space is free; retry the same position on the same Library handle!
+        lib.set_position(b1.id, books.book.Position { chapter: 0, fraction: 0.75f32 })?
+        let reopened = books.library.Library.open(lib_dir)?
+        assert reopened.entry(b1.id) is .Some(e) && e.position.fraction == 0.75f32
+
+        // Fail save_index on set_archived, then retry on the SAME Library instance!
+        std.sync.Shared.with_mutex(ctrl) { mut st =>
+            st = FaultState { watch_prefix: lib_dir.clone(), kind: .DiskFull, target_op: 1 }
+        }
+        provide { FaultFs(ctrl) } {
+            assert (try lib.set_archived(b1.id, true)).is_err()
+        }
+        lib.set_archived(b1.id, true)?
+        let reopened2 = books.library.Library.open(lib_dir)?
+        assert reopened2.entry(b1.id) is .Some(e) && e.archived > 0
+    }
+}
+
+test "fault cat2: permission denied or bad UTF-8 on synced doc never deletes it on server" {
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(42u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, NoPDF, importing.Article } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-perm-del")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let docs = core.documents.Documents.new(dir)
+        let lib = books.library.Library.open("$dir/library")?
+        let client = sync.SyncClient.open_fake(dir, "mac")
+        sign_in_fake(client)?
+
+        docs.write("keep1", "Important essay one")?
+        docs.write("keep2", "Important essay two")?
+        let p0 = client.fetch()?
+        let _ = client.apply(mut p0, mut lib, .None, [])?
+
+        // Case A: Permission denied on keep1.md during fetch!
+        std.sync.Shared.with_mutex(ctrl) { mut st =>
+            st = FaultState { deny_path: "keep1.md" }
+        }
+        provide { FaultFs(ctrl) } {
+            let _ = try client.fetch()
+        }
+        server.with { s =>
+            assert s.documents.lookup("keep1") is .Some(d) && !d.deleted && d.text == "Important essay one"
+            assert s.documents.lookup("keep2") is .Some(d) && !d.deleted
+        }
+
+        // Case B: Permission denied on entire documents/ directory during fetch!
+        std.sync.Shared.with_mutex(ctrl) { mut st =>
+            st = FaultState { deny_path: "/documents" }
+        }
+        provide { FaultFs(ctrl) } {
+            let _ = try client.fetch()
+        }
+        server.with { s =>
+            assert s.documents.lookup("keep1") is .Some(d) && !d.deleted
+            assert s.documents.lookup("keep2") is .Some(d) && !d.deleted
+        }
+
+        // Case C: Non-UTF-8 byte corrupted into keep1.md must NOT delete keep1 on server!
+        std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState {} }
+        std.sys.Fs.write("$dir/documents/keep1.md", [0xFFu8, 0xFEu8, 65u8])?
+        let _ = try client.fetch()
+        server.with { s =>
+            assert s.documents.lookup("keep1") is .Some(d) && !d.deleted && d.text == "Important essay one"
+        }
+    }
+}
+
+test "fault cat5: emptied server uploads local drafts with base 0 and forgets missing bases, never deleting local drafts" {
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(51u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, NoPDF, importing.Article } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-emptied-srv")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let docs = core.documents.Documents.new(dir)
+        let lib = books.library.Library.open("$dir/library")?
+
+        let client = sync.SyncClient.open_fake(dir, "mac")
+        sign_in_fake(client)?
+        docs.write("a", "Draft belonging to writer")?
+        docs.write("b", "Draft deleted locally before reset")?
+        let p0 = client.fetch()?
+        let _ = client.apply(mut p0, mut lib, .None, [])?
+
+        // Remove b locally, then empty the server's documents table (rows lost, not tombstoned).
+        docs.remove("b")?
+        server.with { mut s => s.documents = Map.new() }
+
+        let p1 = client.fetch()?
+        let _ = client.apply(mut p1, mut lib, .None, [])?
+
+        // Draft "a" MUST NOT be deleted and is uploaded back to the server with base 0.
+        // Draft "b" stays absent locally and its stale base is forgotten.
+        assert docs.read("a")? == "Draft belonging to writer"
+        assert !std.sys.Fs.exists(docs.path("b")?)?
+        assert client.state.documents.lookup("b") is .None
+        server.with { s =>
+            assert s.documents.lookup("a") is .Some(d) && !d.deleted && d.text == "Draft belonging to writer"
+            assert s.documents.lookup("b") is .None
+        }
+    }
+}
+
+test "fault cat5: expired sign-in keeps bases so re-sign-in creates no extra copies and resurrects nothing" {
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(54u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys_a = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys_a)
+    let keys_b = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys_b)
+
+    provide { std.sys.Host, host.PureHash, sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, NoPDF, importing.Article } {
+        let ta = std.r#test.TempDir.with_prefix("inkling-exp-app-a")?
+        defer { let _ = try ta.close() }
+        let tb = std.r#test.TempDir.with_prefix("inkling-exp-app-b")?
+        defer { let _ = try tb.close() }
+        let da = ta.path()
+        let db = tb.path()
+        let docs_a = core.documents.Documents.new(da)
+        let docs_b = core.documents.Documents.new(db)
+        let lib_a = open_library("$da/library")?
+        let lib_b = open_library("$db/library")?
+        let ca = sync.SyncClient.open_fake(da, "mac")
+        let cb = sync.SyncClient.open_fake(db, "phone")
+
+        provide { core.store.MemoryKeys(keys_a) } {
+            sign_in_fake(ca)?
+            docs_a.write("d1", "First")?
+            docs_a.write("d2", "Second")?
+            docs_a.write("d3", "Third")?
+            let p = ca.fetch()?
+            let _ = ca.apply(mut p, mut lib_a, .None, [])?
+        }
+        provide { core.store.MemoryKeys(keys_b) } {
+            sign_in_fake(cb)?
+            let p = cb.fetch()?
+            let _ = cb.apply(mut p, mut lib_b, .None, [])?
+        }
+
+        // Device A's sign-in expires.
+        provide { core.store.MemoryKeys(keys_a) } {
+            let expired = sync.SignIn { server: sync.FAKE_SERVER, client_id: "fake-client-1", refresh_token: "bad-rt" }
+            expired.save()?
+            assert (try ca.fetch()) is .Err(sync.ClientError.SignedOut)
+        }
+
+        // Device B edits d1 and deletes d2.
+        docs_b.write("d1", "First revised")?
+        docs_b.remove("d2")?
+        provide { core.store.MemoryKeys(keys_b) } {
+            let p = cb.fetch()?
+            let _ = cb.apply(mut p, mut lib_b, .None, [])?
+        }
+
+        // Device A signs in again and syncs.
+        let ca2 = sync.SyncClient.open_fake(da, "mac")
+        provide { core.store.MemoryKeys(keys_a) } {
+            sign_in_fake(ca2)?
+            let p = ca2.fetch()?
+            let _ = ca2.apply(mut p, mut lib_a, .None, [])?
+        }
+
+        assert docs_a.list().len() == 2
+        assert docs_a.read("d1")? == "First revised"
+        assert !std.sys.Fs.exists(docs_a.path("d2")?)?
+        assert docs_a.read("d3")? == "Third"
+    }
+}
+
+test "fault cat5: sign out between fetch and apply aborts apply without touching disk" {
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(52u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, NoPDF, importing.Article } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-signout-mid")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let docs = core.documents.Documents.new(dir)
+        let lib = books.library.Library.open("$dir/library")?
+        let client = sync.SyncClient.open_fake(dir, "mac")
+        sign_in_fake(client)?
+
+        docs.write("a", "Original local text")?
+        let p0 = client.fetch()?
+        let _ = client.apply(mut p0, mut lib, .None, [])?
+
+        // Remote deletes "a" and adds "remote_only".
+        server.with { mut s =>
+            let doc = s.documents.get_cloned("a") ?? sync.FakeDoc {}
+            doc.version += 1
+            doc.deleted = true
+            s.documents.insert("a", doc)
+            s.documents.insert("remote_only", sync.FakeDoc { text: "From server", saved_at: 200, device: "phone", version: 1, deleted: false })
+        }
+
+        let pending = client.fetch()?
+        // User signs out BEFORE apply runs!
+        client.sign_out()?
+        let res = try client.apply(mut pending, mut lib, .None, [])
+        assert res == .Err(sync.ClientError.SignedOut)
+        assert docs.read("a")? == "Original local text"
+        assert !std.sys.Fs.exists(docs.path("remote_only")?)?
+    }
+}
+
+test "fault cat5: extreme remote saved_at does not overflow/trap in PageDisk.write" {
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(53u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, NoPDF, importing.Article } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-extreme-ts")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let docs = core.documents.Documents.new(dir)
+        let lib = books.library.Library.open("$dir/library")?
+        let client = sync.SyncClient.open_fake(dir, "mac")
+        sign_in_fake(client)?
+
+        server.with { mut s =>
+            s.documents.insert("future", sync.FakeDoc {
+                text: "From far future",
+                saved_at: 9_999_999_999_999u64,
+                device: "bad-clock",
+                version: 1,
+                deleted: false,
+            })
+        }
+        let p = client.fetch()?
+        let _ = client.apply(mut p, mut lib, .None, [])?
+        assert docs.read("future")? == "From far future"
+    }
+}
+
+test "fault cat6b: emoji or special-char draft filename does not brick sync or overwrite other docs" {
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(61u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), sync.TestRandom(rng), StrictServerTransport(server), books.import.NoImages, NoPDF, importing.Article } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-emoji-sync")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let docs = core.documents.Documents.new(dir)
+        let lib = books.library.Library.open("$dir/library")?
+        let client = sync.SyncClient.open_fake(dir, "mac")
+        sign_in_fake(client)?
+
+        docs.write("normal", "Valid draft text")?
+        docs.write("📝-notes", "Emoji named draft")?
+        docs.write("normal?overwrite", "Sneaky query draft")?
+        let p = client.fetch()?
+        let _ = client.apply(mut p, mut lib, .None, [])?
+
+        // Normal draft synced cleanly, was NOT overwritten by "normal?overwrite", and emoji draft stays intact locally!
+        server.with { s =>
+            assert s.documents.lookup("normal") is .Some(d) && d.text == "Valid draft text"
+        }
+        assert docs.read("normal")? == "Valid draft text"
+        assert docs.read("📝-notes")? == "Emoji named draft"
+        assert docs.read("normal?overwrite")? == "Sneaky query draft"
+    }
+}
+
+test "fault cat6b: patching non-existent settings.json preserves written settings on Settings.load" {
+    // Matches reader_panels.blood:60, writer_model.blood:143, settings.blood:89, preferences.blood:160.
+    let .Some(after_reader) = change_setting(r#"{"provider":"Claude"}"#, false, "mode", "\"sepia\"") else { assert false; return }
+    assert core.store.Settings.decode(after_reader).reading.look.mode == .Sepia
+    let .Some(after_doc) = patch(std.json.Cursor.new(r#"{"provider":"Claude"}"#), "document", std.json.encode("quiet-desk")) else { assert false; return }
+    assert core.store.Settings.decode(after_doc).document == .Some("quiet-desk")
+    // Verify Rust-matching behavior: settings without "provider" fall back to defaults.
+    let .Some(missing_prov) = change_setting("{}", false, "mode", "\"sepia\"") else { assert false; return }
+    assert core.store.Settings.decode(missing_prov).reading.look.mode == .Light
+}
+
+test "fault cat3b: parallel books.library.write_atomic on same file with same bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-par-atomic")?
+        defer { let _ = try temp.close() }
+        let target = temp.join("shared.json")?
+        let payload = std.bytes.of_str("{\"books\":[{\"id\":\"same\",\"title\":\"Same Book Across Threads\"}]}")
+        let failures = std.sync.Atomic.new(0u64)
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0u64..8 {
+                let t = fork {
+                    for _ in 0u64..80 {
+                        let res = try books.library.write_atomic(target, payload.view_of())
+                        if res.is_err() {
+                            let _ = failures.fetch_add(1, std.sync.Ordering.Relaxed)
+                        }
+                    }
+                }
+                tasks.push(move t)
+            }
+            for t in move tasks {
+                std.tasks.Task.join_ok(move t)
+            }
+        }
+        assert failures.load(std.sync.Ordering.Relaxed) == 0
+        assert std.sys.Fs.read(target)? == payload
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Category 1 & 2: Systematic write-N sweep across SyncClient.apply,
+// SyncClient.fetch, and every app save path
+// ---------------------------------------------------------------------------
+
+priv fn setup_rich_sync_scenario(
+    dir: str,
+    server: sync.Fake,
+    book_local_id: str,
+    book_remote_id: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, host.Hash, host.Random, host.Secrets, sync.Transport, books.import.PdfParser, books.import.ArticleParser, books.import.ImageFetcher } fails { std.sys.IoError, sync.ClientError } {
+    let docs = core.documents.Documents.new(dir)
+    let lib = books.library.Library.open("$dir/library")?
+    let client = sync.SyncClient.open_fake(dir, "mac")
+    sign_in_fake(client)?
+
+    // Seed baseline documents & book on Device 1 and sync to server.
+    docs.write("doc_edit", "v1 edit")?
+    docs.write("doc_del", "v1 to delete remotely")?
+    docs.write("doc_conflict", "v1 shared")?
+    docs.write("doc_local_del", "v1 to delete locally")?
+    let b_local = make_sample_book(book_local_id, "Local Book", "Words in local book for highlighting.")
+    let _ = lib.insert(b_local)?
+    let h_local = books.highlights.Highlight { chapter: 0, start: 0, end: 5, words: "Words", made: 1000 }
+    lib.set_highlights(b_local.id, [h_local])?
+
+    let p0 = client.fetch()?
+    let _ = client.apply(mut p0, mut lib, .None, [])?
+
+    // Now make local mutations: edit doc_conflict, delete doc_local_del.
+    docs.write("doc_conflict", "local side of conflict")?
+    docs.remove("doc_local_del")?
+
+    // And simulate another device's remote mutations on the server:
+    // - edit doc_edit
+    // - delete doc_del
+    // - create doc_new
+    // - edit doc_conflict (creates real conflict!)
+    // - add book_remote
+    // - advance reading position on book_local
+    // - add remote highlight on book_local
+    // - stage incoming article
+    let b_remote = make_sample_book(book_remote_id, "Remote Book", "Content from another device.")
+    let b_remote_bytes = std.bytes.of_str(b_remote.to_json_str())
+    server.with { mut s =>
+        let de = s.documents.get_cloned("doc_edit") ?? sync.FakeDoc {}
+        de.version += 1; de.saved_at += 500; de.text = "v2 remote edit"
+        s.documents.insert("doc_edit", de)
+
+        let dd = s.documents.get_cloned("doc_del") ?? sync.FakeDoc {}
+        dd.version += 1; dd.saved_at += 500; dd.deleted = true
+        s.documents.insert("doc_del", dd)
+
+        s.documents.insert("doc_new", sync.FakeDoc { text: "brand new remote", saved_at: 2000, device: "phone", version: 1, deleted: false })
+
+        let dc = s.documents.get_cloned("doc_conflict") ?? sync.FakeDoc {}
+        dc.version += 1; dc.saved_at += 500; dc.text = "remote side of conflict"
+        s.documents.insert("doc_conflict", dc)
+
+        s.files.insert("book/$book_remote_id", sync.base64_encode(b_remote_bytes.view_of()))
+        s.chapters.insert(book_remote_id.clone(), [0u64])
+        s.books.insert(book_remote_id.clone(), sync.FakeBookRow {
+            title: "Remote Book", author: .Some("Author"), format: "Epub", chapters: 1,
+            added: 5000, chapter: 0, fraction: 0.25, position_at: 5000,
+        })
+
+        let bl = s.books.get_cloned(book_local_id) ?? sync.FakeBookRow {}
+        bl.chapter = 0; bl.fraction = 0.6; bl.position_at = 9_999_999_999_000u64
+        s.books.insert(book_local_id.clone(), bl)
+
+        let hls = s.highlights.lookup(book_local_id) ?? []
+        hls.push(sync.FakeHighlightRow { chapter: 0, start: 10, end: 15, words: "local", made: 2000 })
+        s.highlights.insert(book_local_id.clone(), hls)
+    }
+    let html = sample_article_html("Incoming Fault Article", "storm")
+    let _ = server.stage_incoming("save", "queue", "https://shore.example/fault-art", .Some("Incoming Fault Article"), std.bytes.of_str(html).view_of())
+}
+
+priv fn verify_rich_sync_invariants(
+    dir: str,
+    server: sync.Fake,
+    book_local_id: str,
+    book_remote_id: str,
+) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let docs = core.documents.Documents.new(dir)
+    let lib = open_library("$dir/library")?
+
+    // 1. Drafts: no lost text, no resurrected deletes, both conflict sides preserved.
+    assert docs.read("doc_edit")? == "v2 remote edit"
+    assert docs.read("doc_new")? == "brand new remote"
+    assert !std.sys.Fs.exists(docs.path("doc_del")?)?
+    assert !std.sys.Fs.exists(docs.path("doc_local_del")?)?
+    let all_texts: Vec<str> = []
+    for d in docs.list() { all_texts.push(docs.read(d.id)?) }
+    assert all_texts.contains("local side of conflict")
+    assert all_texts.contains("remote side of conflict")
+    assert all_texts.len() == 4
+
+    // Server also has doc_local_del tombstoned and both conflict sides.
+    server.with { s =>
+        assert s.documents.lookup("doc_local_del") is .Some(d) && d.deleted
+        assert s.documents.lookup("doc_del") is .Some(d) && d.deleted
+        assert s.incoming.len() == 1 && s.incoming[0].state == "imported"
+    }
+
+    // 2. Books, position, highlights, incoming article.
+    assert lib.entries().len == 3
+    let .Some(bl_e) = lib.entry(books.book.BookId.new(book_local_id)) else { assert false; return }
+    assert bl_e.position.fraction > 0.55f32
+    let .Some(_) = lib.entry(books.book.BookId.new(book_remote_id)) else { assert false; return }
+    let _ = lib.load(books.book.BookId.new(book_remote_id))?
+    let hls = lib.highlights(books.book.BookId.new(book_local_id))
+    assert hls.len() == 2
+    let has_local_hl = false
+    let has_remote_hl = false
+    for h in hls {
+        if h.words == "Words" { has_local_hl = true }
+        if h.words == "local" { has_remote_hl = true }
+    }
+    assert has_local_hl && has_remote_hl
+}
+
+test "fault cat1+2: systematic write-N crash-before/after, disk-full, perm-denied, short-write, failed-rename in SyncClient.apply and fetch" {
+    let book_local_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let book_remote_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+
+    provide { std.sys.Host, host.PureHash, books.import.NoImages, NoPDF, importing.Article } {
+        // Dry run to measure exact number of mutating FS ops in fetch() and apply().
+        let fetch_ops: u64 = 0
+        let apply_ops: u64 = 0
+        let apply_renames: u64 = 0
+        {
+            let server = sync.Fake.memory()
+            defer server.close()
+            let rng = std.sync.Shared.new_mutex(100u64)
+            defer std.sync.Shared.release_mutex(move rng)
+            let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+            defer std.sync.Shared.release_mutex(move keys)
+            let temp = std.r#test.TempDir.with_prefix("inkling-sweep-dry")?
+            defer { let _ = try temp.close() }
+            let dir = temp.path()
+            provide { core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server) } {
+                setup_rich_sync_scenario(dir, server, book_local_id, book_remote_id)?
+                let client = sync.SyncClient.open_fake(dir, "mac")
+                let lib = open_library("$dir/library")?
+
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { watch_prefix: dir.clone() } }
+                let pending = provide { FaultFs(ctrl) } { client.fetch()? }
+                fetch_ops = std.sync.Shared.with_mutex(ctrl) { st => st.op_count }
+
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { watch_prefix: dir.clone() } }
+                let _ = provide { FaultFs(ctrl) } { client.apply(mut pending, mut lib, .None, [])? }
+                let ao_ar = std.sync.Shared.with_mutex(ctrl) { st => (st.op_count, st.rename_count) }
+                apply_ops = ao_ar.0
+                apply_renames = ao_ar.1
+
+                // Settle incoming on next sync and verify dry run invariants.
+                let p2 = client.fetch()?
+                let _ = client.apply(mut p2, mut lib, .None, [])?
+                verify_rich_sync_invariants(dir, server, book_local_id, book_remote_id)?
+            }
+        }
+        assert fetch_ops > 0 && apply_ops > 0 && apply_renames > 0
+
+        // Sweep EVERY write N in apply() across CrashBefore, CrashAfter, DiskFull, PermDenied, ShortWrite.
+        let modes: Vec<FaultKind> = [.CrashBefore, .CrashAfter, .DiskFull, .PermDenied, .ShortWrite]
+        for mode in modes {
+            for n in 1u64..=apply_ops {
+                let server = sync.Fake.memory()
+                defer server.close()
+                let rng = std.sync.Shared.new_mutex(100u64 + n)
+                defer std.sync.Shared.release_mutex(move rng)
+                let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+                defer std.sync.Shared.release_mutex(move keys)
+                let temp = std.r#test.TempDir.with_prefix("inkling-sweep-apply")?
+                defer { let _ = try temp.close() }
+                let dir = temp.path()
+                provide { core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server) } {
+                    setup_rich_sync_scenario(dir, server, book_local_id, book_remote_id)?
+                    let client = sync.SyncClient.open_fake(dir, "mac")
+                    let lib = open_library("$dir/library")?
+                    let pending = client.fetch()?
+
+                    std.sync.Shared.with_mutex(ctrl) { mut st =>
+                        st = FaultState { watch_prefix: dir.clone(), kind: mode, target_op: n }
+                    }
+                    let _ = provide { FaultFs(ctrl) } { try client.apply(mut pending, mut lib, .None, []) }
+
+                    // Simulate full process restart after fault/crash: brand-new client & library handles!
+                    let client2 = sync.SyncClient.open_fake(dir, "mac")
+                    let lib2 = open_library("$dir/library")?
+                    for _ in 0u64..3 {
+                        let p = client2.fetch()?
+                        let _ = client2.apply(mut p, mut lib2, .None, [])?
+                    }
+                    verify_rich_sync_invariants(dir, server, book_local_id, book_remote_id)?
+                }
+            }
+        }
+
+        // Sweep EVERY rename N in apply() with FailRename.
+        for rn in 1u64..=apply_renames {
+            let server = sync.Fake.memory()
+            defer server.close()
+            let rng = std.sync.Shared.new_mutex(300u64 + rn)
+            defer std.sync.Shared.release_mutex(move rng)
+            let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+            defer std.sync.Shared.release_mutex(move keys)
+            let temp = std.r#test.TempDir.with_prefix("inkling-sweep-ren")?
+            defer { let _ = try temp.close() }
+            let dir = temp.path()
+            provide { core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server) } {
+                setup_rich_sync_scenario(dir, server, book_local_id, book_remote_id)?
+                let client = sync.SyncClient.open_fake(dir, "mac")
+                let lib = open_library("$dir/library")?
+                let pending = client.fetch()?
+
+                std.sync.Shared.with_mutex(ctrl) { mut st =>
+                    st = FaultState { watch_prefix: dir.clone(), kind: .FailRename, target_op: rn }
+                }
+                let _ = provide { FaultFs(ctrl) } { try client.apply(mut pending, mut lib, .None, []) }
+
+                let client2 = sync.SyncClient.open_fake(dir, "mac")
+                let lib2 = open_library("$dir/library")?
+                for _ in 0u64..3 {
+                    let p = client2.fetch()?
+                    let _ = client2.apply(mut p, mut lib2, .None, [])?
+                }
+                verify_rich_sync_invariants(dir, server, book_local_id, book_remote_id)?
+            }
+        }
+
+        // Sweep EVERY write N in fetch() with CrashBefore & CrashAfter & ShortWrite.
+        for mode in [FaultKind.CrashBefore, FaultKind.CrashAfter, FaultKind.ShortWrite] {
+            for n in 1u64..=fetch_ops {
+                let server = sync.Fake.memory()
+                defer server.close()
+                let rng = std.sync.Shared.new_mutex(500u64 + n)
+                defer std.sync.Shared.release_mutex(move rng)
+                let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+                defer std.sync.Shared.release_mutex(move keys)
+                let temp = std.r#test.TempDir.with_prefix("inkling-sweep-fetch")?
+                defer { let _ = try temp.close() }
+                let dir = temp.path()
+                provide { core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server) } {
+                    setup_rich_sync_scenario(dir, server, book_local_id, book_remote_id)?
+                    let client = sync.SyncClient.open_fake(dir, "mac")
+
+                    std.sync.Shared.with_mutex(ctrl) { mut st =>
+                        st = FaultState { watch_prefix: dir.clone(), kind: mode, target_op: n }
+                    }
+                    let _ = provide { FaultFs(ctrl) } { try client.fetch() }
+
+                    // Restart & converge cleanly.
+                    let client2 = sync.SyncClient.open_fake(dir, "mac")
+                    let lib2 = open_library("$dir/library")?
+                    for _ in 0u64..3 {
+                        let p = client2.fetch()?
+                        let _ = client2.apply(mut p, mut lib2, .None, [])?
+                    }
+                    verify_rich_sync_invariants(dir, server, book_local_id, book_remote_id)?
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Category 3: Real parallel workers on the same data folder (7 threads)
+// ---------------------------------------------------------------------------
+
+test "fault cat3: 7 parallel workers (save_link, source_import, sync, highlights, position, archive, drafts) lose nothing" {
+    let rng = std.sync.Shared.new_mutex(777u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    let sem = std.sync.Channel.new<u64>(1)
+    let _ = sem.try_send(1u64)
+    defer std.sync.Channel.release(move sem)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-par7")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let lib_dir = "$dir/library"
+        let server_file = "$dir/fake-server.json"
+
+        // Seed 3 shared books: one for highlights, one for position, one for archive toggle, plus sign in.
+        let b_hl_id = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        let b_pos_id = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        let b_arc_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        let init_lib = open_library(lib_dir)?
+        let _ = init_lib.insert(make_sample_book(b_hl_id, "Highlight Book", "Alpha beta gamma delta epsilon zeta eta theta."))?
+        let _ = init_lib.insert(make_sample_book(b_pos_id, "Position Book", "Chapter text for reading position updates."))?
+        let _ = init_lib.insert(make_sample_book(b_arc_id, "Archive Book", "Chapter text for archive toggles."))?
+
+        {
+            let server = sync.Fake.at(server_file)
+            defer server.close()
+            provide { core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, NoPDF, importing.Article } {
+                let init_client = sync.SyncClient.open_fake(dir, "mac")
+                sign_in_fake(init_client)?
+                let p0 = init_client.fetch()?
+                let _ = init_client.apply(mut p0, mut init_lib, .None, [])?
+            }
+            // Stage 4 remote drafts and 3 remote highlights on the server for sync worker to pull.
+            server.with { mut s =>
+                for i in 0u64..4 {
+                    s.documents.insert("remote_$i", sync.FakeDoc { text: "Remote draft $i", saved_at: 1000 + i, device: "phone", version: 1, deleted: false })
+                }
+                let hls: Vec<sync.FakeHighlightRow> = []
+                for i in 0u64..3 {
+                    hls.push(sync.FakeHighlightRow { chapter: 0, start: 100 + i * 10, end: 105 + i * 10, words: "remote_hl_$i", made: 5000 + i })
+                }
+                s.highlights.insert(b_hl_id.clone(), hls)
+            }
+        }
+
+        let rounds: u64 = 12
+        let errs = std.sync.Atomic.new(0u64)
+
+        scope {
+            // Worker 1: Save link (store_page)
+            let t1 = fork {
+                provide { ChanIndexGuard(sem), books.import.NoImages, importing.Article } {
+                    for i in 0u64..rounds {
+                        let .Some(link) = sources.SharedArticle.parse("https://link.example/item-$i") else {
+                            let _ = errs.fetch_add(1, std.sync.Ordering.Relaxed); continue
+                        }
+                        let html = sample_article_html("Saved Link $i", "link$i")
+                        if store_page(lib_dir, link, html) is .None {
+                            let _ = errs.fetch_add(1, std.sync.Ordering.Relaxed)
+                        }
+                    }
+                }
+            }
+
+            // Worker 2: Source import (SourceStore.import_source)
+            let t2 = fork {
+                provide { ChanIndexGuard(sem), books.import.NoImages, NoPDF, importing.Article, SourceStore(lib_dir) } {
+                    for i in 0u64..rounds {
+                        let html = sample_article_html("Source Item $i", "src$i")
+                        let r = try sources.LibraryStore.import_source(.Page { url: "https://src.example/item-$i", html }, 0.0f32, false)
+                        if r.is_err() { let _ = errs.fetch_add(1, std.sync.Ordering.Relaxed) }
+                    }
+                }
+            }
+
+            // Worker 3: Sync fetch (outside lock!) + apply (inside lock!)
+            let t3 = fork {
+                provide { ChanIndexGuard(sem), core.store.MemoryKeys(keys), sync.TestRandom(rng), FileFakeTransport(server_file), books.import.NoImages, NoPDF, importing.Article } {
+                    let c = sync.SyncClient.open_fake(dir, "mac")
+                    for _ in 0u64..rounds {
+                        let p_res = try c.fetch()
+                        if p_res is .Ok(pending) {
+                            IndexGuard.acquire()
+                            let apply_ok = try {
+                                let l = open_library("$dir/library")?
+                                let _ = c.apply(mut pending, mut l, .None, [])?
+                                true
+                            } catch { std.sys.IoError { .. } | sync.ClientError.SignedOut | sync.ClientError.Cancelled | sync.ClientError.Keychain { .. } | sync.ClientError.Io { .. } | sync.ClientError.Sync { .. } => false }
+                            IndexGuard.release()
+                            if !apply_ok { let _ = errs.fetch_add(1, std.sync.Ordering.Relaxed) }
+                        } else {
+                            let _ = errs.fetch_add(1, std.sync.Ordering.Relaxed)
+                        }
+                    }
+                }
+            }
+
+            // Worker 4: Highlight edits (read + append + set_highlights under lock)
+            let t4 = fork {
+                provide { ChanIndexGuard(sem) } {
+                    let bid = books.book.BookId.new(b_hl_id)
+                    for i in 0u64..rounds {
+                        IndexGuard.acquire()
+                        let ok = try {
+                            let l = open_library(lib_dir)?
+                            let hls = l.highlights(bid)
+                            hls.push(books.highlights.Highlight { chapter: 0, start: i, end: i + 1, words: "local_hl_$i", made: 9000 + i })
+                            l.set_highlights(bid, hls.view_of())?
+                            true
+                        } catch { std.sys.IoError { .. } => false }
+                        IndexGuard.release()
+                        if !ok { let _ = errs.fetch_add(1, std.sync.Ordering.Relaxed) }
+                    }
+                }
+            }
+
+            // Worker 5: Reader position updates (under lock)
+            let t5 = fork {
+                provide { ChanIndexGuard(sem) } {
+                    let bid = books.book.BookId.new(b_pos_id)
+                    for i in 1u64..=rounds {
+                        IndexGuard.acquire()
+                        let ok = try {
+                            let l = open_library(lib_dir)?
+                            let frac = i.to_f32() / (rounds + 1).to_f32()
+                            l.set_position(bid, books.book.Position { chapter: 0, fraction: frac })?
+                            true
+                        } catch { std.sys.IoError { .. } => false }
+                        IndexGuard.release()
+                        if !ok { let _ = errs.fetch_add(1, std.sync.Ordering.Relaxed) }
+                    }
+                }
+            }
+
+            // Worker 6: Archive toggle (odd rounds -> ends archived=true, under lock)
+            let t6 = fork {
+                provide { ChanIndexGuard(sem) } {
+                    let bid = books.book.BookId.new(b_arc_id)
+                    for i in 0u64..rounds {
+                        let want = (i % 2) == 1
+                        IndexGuard.acquire()
+                        let ok = try {
+                            let l = open_library(lib_dir)?
+                            l.set_archived(bid, want)?
+                            true
+                        } catch { std.sys.IoError { .. } => false }
+                        IndexGuard.release()
+                        if !ok { let _ = errs.fetch_add(1, std.sync.Ordering.Relaxed) }
+                    }
+                }
+            }
+
+            // Worker 7: Draft saves (under lock)
+            let t7 = fork {
+                provide { ChanIndexGuard(sem) } {
+                    let docs = core.documents.Documents.new(dir)
+                    for i in 0u64..rounds {
+                        IndexGuard.acquire()
+                        let ok = try {
+                            docs.write("local_draft_$i", "# Draft $i\n\nBody $i")?
+                            true
+                        } catch { std.sys.IoError { .. } => false }
+                        IndexGuard.release()
+                        if !ok { let _ = errs.fetch_add(1, std.sync.Ordering.Relaxed) }
+                    }
+                }
+            }
+
+            std.tasks.Task.join_ok(move t1)
+            std.tasks.Task.join_ok(move t2)
+            std.tasks.Task.join_ok(move t3)
+            std.tasks.Task.join_ok(move t4)
+            std.tasks.Task.join_ok(move t5)
+            std.tasks.Task.join_ok(move t6)
+            std.tasks.Task.join_ok(move t7)
+        }
+
+        assert errs.load(std.sync.Ordering.Relaxed) == 0
+
+        // Final verification: EVERY single change from ALL 7 workers MUST be present!
+        let final_lib = open_library(lib_dir)?
+        // 3 seeded + 12 save_link + 12 source_import = 27 library entries!
+        assert final_lib.entries().len == 3 + rounds * 2
+        let .Some(pos_e) = final_lib.entry(books.book.BookId.new(b_pos_id)) else { assert false; return }
+        let expected_frac = rounds.to_f32() / (rounds + 1).to_f32()
+        assert pos_e.position.fraction >= expected_frac - 0.001f32 && pos_e.position.fraction <= expected_frac + 0.001f32
+        let .Some(arc_e) = final_lib.entry(books.book.BookId.new(b_arc_id)) else { assert false; return }
+        assert arc_e.archived > 0
+
+        // All 12 local highlights + all 3 remote highlights = 15 highlights!
+        let final_hls = final_lib.highlights(books.book.BookId.new(b_hl_id))
+        assert final_hls.len() == rounds + 3
+
+        // All 12 local drafts + all 4 remote drafts = 16 drafts!
+        let final_docs = core.documents.Documents.new(dir)
+        assert final_docs.list().len() == rounds + 4
+        for i in 0u64..rounds {
+            assert final_docs.read("local_draft_$i")? == "# Draft $i\n\nBody $i"
+        }
+        for i in 0u64..4 {
+            assert final_docs.read("remote_$i")? == "Remote draft $i"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Category 4: Deadlock and order (slow fetch vs main thread, quit mid-flight)
+// ---------------------------------------------------------------------------
+
+priv layer FileFakeTransport(server_file: str): sync.Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: sync.Method, url: str, headers: [host.Header], body_type: Option<str>, body: [u8]) -> sync.Response fails { sync.Error } {
+        let f = sync.Fake.at(server_file)
+        defer f.close()
+        sync.fake_handle_request(f, method, url, headers, body)?
+    }
+}
+
+priv layer SlowFetchTransport(
+    server_file: str,
+    entered: std.sync.Channel<u64>,
+    release: std.sync.Channel<u64>,
+    arm: std.sync.Shared<std.sync.Atomic<bool>>,
+): sync.Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: sync.Method, url: str, headers: [host.Header], body_type: Option<str>, body: [u8]) -> sync.Response fails { sync.Error } {
+        if method == sync.Method.Get && url.ends_with("/v1/documents") {
+            let was = arm.with { a =>
+                let r = a.compare_exchange(true, false, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed)
+                r.0
+            }
+            if was {
+                let _ = entered.try_send(1u64)
+                let _ = try release.recv()
+            }
+        }
+        let f = sync.Fake.at(server_file)
+        defer f.close()
+        sync.fake_handle_request(f, method, url, headers, body)?
+    }
+}
+
+test "fault cat4: slow fetch never blocks IndexGuard; edits made during slow fetch survive apply" {
+    let rng = std.sync.Shared.new_mutex(404u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    let sem = std.sync.Channel.new<u64>(1)
+    let _ = sem.try_send(1u64)
+    defer std.sync.Channel.release(move sem)
+    let entered = std.sync.Channel.new<u64>(1)
+    defer std.sync.Channel.release(move entered)
+    let release = std.sync.Channel.new<u64>(1)
+    defer std.sync.Channel.release(move release)
+    let arm = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move arm)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-slow-fetch")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let server_file = "$dir/fake-server.json"
+        let docs = core.documents.Documents.new(dir)
+        let lib = open_library("$dir/library")?
+
+        {
+            let server = sync.Fake.at(server_file)
+            defer server.close()
+            provide { core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, NoPDF, importing.Article } {
+                let client = sync.SyncClient.open_fake(dir, "mac")
+                sign_in_fake(client)?
+                docs.write("shared", "v1")?
+                let p0 = client.fetch()?
+                let _ = client.apply(mut p0, mut lib, .None, [])?
+            }
+            server.with { mut s =>
+                let doc = s.documents.get_cloned("shared") ?? sync.FakeDoc {}
+                doc.version += 1; doc.saved_at += 100; doc.text = "v2 remote"
+                s.documents.insert("shared", doc)
+            }
+        }
+
+        // Arm slow fetch on background worker!
+        arm.with { a => a.store(true, std.sync.Ordering.Release) }
+        let fetched_ok = std.sync.Atomic.new(false)
+        scope {
+            let bg = fork {
+                provide { ChanIndexGuard(sem), core.store.MemoryKeys(keys), sync.TestRandom(rng), SlowFetchTransport(server_file, entered, release, arm), books.import.NoImages, NoPDF, importing.Article } {
+                    let c = sync.SyncClient.open_fake(dir, "mac")
+                    let p = try c.fetch()
+                    if p is .Ok(pending) {
+                        IndexGuard.acquire()
+                        let ok = try {
+                            let l = open_library("$dir/library")?
+                            let _ = c.apply(mut pending, mut l, .None, [])?
+                            true
+                        } catch { std.sys.IoError { .. } | sync.ClientError.SignedOut | sync.ClientError.Cancelled | sync.ClientError.Keychain { .. } | sync.ClientError.Io { .. } | sync.ClientError.Sync { .. } => false }
+                        IndexGuard.release()
+                        fetched_ok.store(ok, std.sync.Ordering.Release)
+                    }
+                }
+            }
+
+            // Wait until worker is inside slow network fetch.
+            let got_entered = (try entered.recv()).is_ok()
+
+            // Main thread acquires IndexGuard IMMEDIATELY (must NOT deadlock or wait for fetch!)
+            // and edits "shared" while fetch is stuck on network!
+            let wrote_local = provide { ChanIndexGuard(sem) } {
+                IndexGuard.acquire()
+                let w = try docs.write("shared", "v2 local typed during slow fetch")
+                IndexGuard.release()
+                w.is_ok()
+            }
+
+            // Release slow fetch so it completes and runs apply().
+            let _ = release.try_send(1u64)
+            std.tasks.Task.join_ok(move bg)
+            assert got_entered && wrote_local
+        }
+        assert fetched_ok.load(std.sync.Ordering.Acquire)
+        // Local edit must NOT have been clobbered by stale fetch!
+        assert docs.read("shared")? == "v2 local typed during slow fetch"
+
+        // Next sync reconciles and keeps BOTH texts!
+        let s2 = sync.Fake.at(server_file)
+        defer s2.close()
+        provide { core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(s2), books.import.NoImages, NoPDF, importing.Article } {
+            let c2 = sync.SyncClient.open_fake(dir, "mac")
+            let l2 = open_library("$dir/library")?
+            let p2 = c2.fetch()?
+            let _ = c2.apply(mut p2, mut l2, .None, [])?
+        }
+        let texts: Vec<str> = []
+        for d in docs.list() { texts.push(docs.read(d.id)?) }
+        assert texts.len() == 2 && texts.contains("v2 local typed during slow fetch") && texts.contains("v2 remote")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Category 5: Two devices matrix (both edit, delete vs edit, both rename,
+// clocks wrong by +-1 day, lost replies after server applied)
+// ---------------------------------------------------------------------------
+
+test "fault cat5: two devices: both edit, delete vs edit, both rename, +-1 day clock skew, lost replies" {
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(555u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys_a = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys_a)
+    let keys_b = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys_b)
+
+    let day_ns: i64 = 86_400_000_000_000i64
+
+    provide { std.sys.Host, host.PureHash, sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, NoPDF, importing.Article } {
+        let ta = std.r#test.TempDir.with_prefix("inkling-dev-a")?
+        defer { let _ = try ta.close() }
+        let tb = std.r#test.TempDir.with_prefix("inkling-dev-b")?
+        defer { let _ = try tb.close() }
+        let da = ta.path()
+        let db = tb.path()
+        let docs_a = core.documents.Documents.new(da)
+        let docs_b = core.documents.Documents.new(db)
+        let lib_a = open_library("$da/library")?
+        let lib_b = open_library("$db/library")?
+        let ca = sync.SyncClient.open_fake(da, "mac")
+        let cb = sync.SyncClient.open_fake(db, "phone")
+
+        provide { core.store.MemoryKeys(keys_a) } { sign_in_fake(ca)? }
+        provide { core.store.MemoryKeys(keys_b) } { sign_in_fake(cb)? }
+
+        // Seed 4 docs on A and sync to B (with B's clock 1 day BEHIND!).
+        docs_a.write("both_edit", "# Initial\nShared body")?
+        docs_a.write("del_vs_edit", "# Keep Me\nBody")?
+        docs_a.write("edit_vs_del", "# Also Keep\nBody")?
+        docs_a.write("both_rename", "# Original Title\nSame paragraph")?
+        let b_id = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        let _ = lib_a.insert(make_sample_book(b_id, "Clock Book", "Some text here."))?
+
+        provide { core.store.MemoryKeys(keys_a) } {
+            let p = ca.fetch()?
+            let _ = ca.apply(mut p, mut lib_a, .None, [])?
+        }
+        provide { core.store.MemoryKeys(keys_b), OffsetClock(-day_ns) } {
+            let p = cb.fetch()?
+            let _ = cb.apply(mut p, mut lib_b, .None, [])?
+        }
+
+        // Concurrent conflicting changes with +-1 day clock skew (A is +1 day, B is -1 day):
+        // 1. Both edit
+        docs_a.write("both_edit", "# Initial\nEdited on A")?
+        docs_b.write("both_edit", "# Initial\nEdited on B")?
+        // 2. A deletes, B edits
+        docs_a.remove("del_vs_edit")?
+        docs_b.write("del_vs_edit", "# Keep Me\nEdited on B after A deleted")?
+        // 3. A edits, B deletes
+        docs_a.write("edit_vs_del", "# Also Keep\nEdited on A after B deleted")?
+        docs_b.remove("edit_vs_del")?
+        // 4. Both rename (# Title change)
+        docs_a.write("both_rename", "# Title From Mac\nSame paragraph")?
+        docs_b.write("both_rename", "# Title From Phone\nSame paragraph")?
+
+        // Reading position with clock skew: B sets position at T-1day, A sets position at T+1day.
+        provide { OffsetClock(-day_ns) } {
+            lib_b.set_position(books.book.BookId.new(b_id), books.book.Position { chapter: 0, fraction: 0.2f32 })?
+        }
+        provide { OffsetClock(day_ns) } {
+            lib_a.set_position(books.book.BookId.new(b_id), books.book.Position { chapter: 0, fraction: 0.8f32 })?
+        }
+
+        // Converge A and B over 3 rounds with skewed clocks.
+        for _ in 0u64..3 {
+            provide { core.store.MemoryKeys(keys_a), OffsetClock(day_ns) } {
+                let p = ca.fetch()?
+                let _ = ca.apply(mut p, mut lib_a, .None, [])?
+            }
+            provide { core.store.MemoryKeys(keys_b), OffsetClock(-day_ns) } {
+                let p = cb.fetch()?
+                let _ = cb.apply(mut p, mut lib_b, .None, [])?
+            }
+        }
+
+        let texts_a: Vec<str> = []
+        for d in docs_a.list() { texts_a.push(docs_a.read(d.id)?) }
+        texts_a.sort()
+        let texts_b: Vec<str> = []
+        for d in docs_b.list() { texts_b.push(docs_b.read(d.id)?) }
+        texts_b.sort()
+
+        assert texts_a == texts_b
+        assert texts_a.len() == 6
+        assert texts_a.contains("# Initial\nEdited on A")
+        assert texts_a.contains("# Initial\nEdited on B")
+        assert texts_a.contains("# Keep Me\nEdited on B after A deleted")
+        assert texts_a.contains("# Also Keep\nEdited on A after B deleted")
+        assert texts_a.contains("# Title From Mac\nSame paragraph")
+        assert texts_a.contains("# Title From Phone\nSame paragraph")
+        // Higher timestamp wins for reading position (matches Rust).
+        assert lib_b.entry(books.book.BookId.new(b_id)) is .Some(e) && e.position.fraction > 0.75f32
+
+        // Lost replies AFTER server applied them: test every write endpoint!
+        let drop_cfg = std.sync.Shared.new_mutex(DropReplyCfg {})
+        defer std.sync.Shared.release_mutex(move drop_cfg)
+
+        // 1. Lost reply on PUT /v1/documents/ (edit)
+        docs_a.write("lost_edit", "Saved before reply dropped")?
+        std.sync.Shared.with_mutex(drop_cfg) { mut c =>
+            c = DropReplyCfg { match_method: .Put, match_substr: "/v1/documents/lost_edit", drop_count: 1 }
+        }
+        provide { core.store.MemoryKeys(keys_a), DropReplyTransport(server, drop_cfg) } {
+            assert (try ca.fetch()).is_err()
+        }
+        // Retry normally -> no duplicate, base agreed cleanly!
+        provide { core.store.MemoryKeys(keys_a) } {
+            let p = ca.fetch()?
+            let _ = ca.apply(mut p, mut lib_a, .None, [])?
+        }
+        assert docs_a.read("lost_edit")? == "Saved before reply dropped"
+        assert docs_a.list().len() == 7
+
+        // 2. Lost reply on PUT /v1/documents/ (delete)
+        docs_a.remove("lost_edit")?
+        std.sync.Shared.with_mutex(drop_cfg) { mut c =>
+            c = DropReplyCfg { match_method: .Put, match_substr: "/v1/documents/lost_edit", drop_count: 1 }
+        }
+        provide { core.store.MemoryKeys(keys_a), DropReplyTransport(server, drop_cfg) } {
+            assert (try ca.fetch()).is_err()
+        }
+        provide { core.store.MemoryKeys(keys_a) } {
+            let p = ca.fetch()?
+            let _ = ca.apply(mut p, mut lib_a, .None, [])?
+        }
+        assert !std.sys.Fs.exists(docs_a.path("lost_edit")?)?
+        assert docs_a.list().len() == 6
+
+        // 3. Lost reply on keep_copy PUT during conflict!
+        docs_a.write("c_lost", "base c")?
+        provide { core.store.MemoryKeys(keys_a) } {
+            let p = ca.fetch()?
+            let _ = ca.apply(mut p, mut lib_a, .None, [])?
+        }
+        docs_a.write("c_lost", "local c")?
+        server.with { mut s =>
+            let doc = s.documents.get_cloned("c_lost") ?? sync.FakeDoc {}
+            doc.version += 1; doc.saved_at += 50; doc.text = "remote c"
+            s.documents.insert("c_lost", doc)
+        }
+        // Drop the FIRST PUT (which is keep_copy's PUT of the remote copy!).
+        std.sync.Shared.with_mutex(drop_cfg) { mut c =>
+            c = DropReplyCfg { match_method: .Put, match_substr: "/v1/documents/", drop_count: 1 }
+        }
+        provide { core.store.MemoryKeys(keys_a), DropReplyTransport(server, drop_cfg) } {
+            assert (try ca.fetch()).is_err()
+        }
+        provide { core.store.MemoryKeys(keys_a) } {
+            let p = ca.fetch()?
+            let _ = ca.apply(mut p, mut lib_a, .None, [])?
+        }
+        let after_c: Vec<str> = []
+        for d in docs_a.list() { after_c.push(docs_a.read(d.id)?) }
+        assert after_c.contains("local c")
+        assert after_c.contains("remote c")
+
+        // 4. Lost reply on POST /v1/incoming/ (settle)
+        let html = sample_article_html("Lost Settle Art", "harbor")
+        let _ = server.stage_incoming("save", "queue", "https://shore.example/lost-settle", .Some("Lost Settle Art"), std.bytes.of_str(html).view_of())
+        provide { core.store.MemoryKeys(keys_a) } {
+            let p = ca.fetch()?
+            let _ = ca.apply(mut p, mut lib_a, .None, [])?
+        }
+        std.sync.Shared.with_mutex(drop_cfg) { mut c =>
+            c = DropReplyCfg { match_method: .Post, match_substr: "/v1/incoming/", drop_count: 1 }
+        }
+        provide { core.store.MemoryKeys(keys_a), DropReplyTransport(server, drop_cfg) } {
+            assert (try ca.fetch()).is_err()
+        }
+        provide { core.store.MemoryKeys(keys_a) } {
+            let p = ca.fetch()?
+            let _ = ca.apply(mut p, mut lib_a, .None, [])?
+        }
+        assert lib_a.entries().len == 2
+
+        // 5. Lost reply on POST /v1/books/.../highlights
+        let hl = books.highlights.Highlight { chapter: 0, start: 0, end: 4, words: "Some", made: 3333 }
+        lib_a.set_highlights(books.book.BookId.new(b_id), [hl])?
+        std.sync.Shared.with_mutex(drop_cfg) { mut c =>
+            c = DropReplyCfg { match_method: .Post, match_substr: "/highlights", drop_count: 1 }
+        }
+        provide { core.store.MemoryKeys(keys_a), DropReplyTransport(server, drop_cfg) } {
+            assert (try ca.fetch()).is_err()
+        }
+        provide { core.store.MemoryKeys(keys_a) } {
+            let p = ca.fetch()?
+            let _ = ca.apply(mut p, mut lib_a, .None, [])?
+        }
+        assert lib_a.highlights(books.book.BookId.new(b_id)).len() == 1
+        server.with { s =>
+            assert (s.highlights.lookup(b_id) ?? []).len() == 1
+        }
+    }
+}
+
+test "fault cat6c: trailing garbage in library.json, sync.json, highlights, book JSON" {
+    // Compare with Rust serde_json::from_slice which rejects trailing non-whitespace bytes!
+    assert (try books.library.decode_index_bytes(b"{\"books\":[]} GARBAGE")).is_err()
+    assert (try sync.DocState.from_json_bytes(b"{\"device\":\"mac\",\"documents\":{}} GARBAGE")).is_err()
+    assert (try books.highlights.decode_file_bytes(b"{\"highlights\":[]} GARBAGE")).is_err()
+}
+
+test "fault cat1+2b: Library.remove rolls back moved files on save_index failure, and SyncClient.apply refuses damaged highlights" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host, host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-rm-rollback")?
+        defer { let _ = try temp.close() }
+        let lib_dir = temp.join("library")?
+        let lib = books.library.Library.open(lib_dir)?
+        let b1 = make_sample_book("2222222222222222222222222222222222222222222222222222222222222222", "Removable", "Content here.")
+        let _ = lib.insert(b1)?
+
+        // Fail the write of library.json inside Library.remove (after book file moved to .removed).
+        std.sync.Shared.with_mutex(ctrl) { mut st =>
+            st = FaultState { watch_prefix: lib_dir.clone(), kind: .DiskFull, target_op: 3 }
+        }
+        provide { FaultFs(ctrl) } {
+            let res = try lib.remove(b1.id)
+            assert res.is_err()
+        }
+        // Book entry AND its parsed file on disk must BOTH still be intact!
+        assert lib.entry(b1.id) is .Some(_)
+        assert lib.load(b1.id)?.title == "Removable"
+        let reopened = open_library(lib_dir)?
+        assert reopened.entry(b1.id) is .Some(_)
+        assert reopened.load(b1.id)?.title == "Removable"
+    }
+
+    // Damaged highlights/<id>.json skips only that book, reports a problem, and still applies later books & imports!
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(77u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, NoPDF, importing.Article } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-bad-hl")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let lib = open_library("$dir/library")?
+        let bid1 = "3333333333333333333333333333333333333333333333333333333333333333"
+        let bid2 = "3333333333333333333333333333333333333333333333333333333333333334"
+        let _ = lib.insert(make_sample_book(bid1, "Damaged HL Book", "Some words."))?
+        let _ = lib.insert(make_sample_book(bid2, "Good HL Book", "Other words."))?
+        let client = sync.SyncClient.open_fake(dir, "mac")
+        sign_in_fake(client)?
+        let p0 = client.fetch()?
+        let _ = client.apply(mut p0, mut lib, .None, [])?
+
+        // Corrupt ONLY bid1's highlights; stage remote highlights for BOTH books + an incoming article.
+        std.sys.Fs.make_dir_all("$dir/library/highlights")?
+        std.sys.write_text("$dir/library/highlights/$bid1.json", "{ broken highlights")?
+        server.with { mut s =>
+            s.highlights.insert(bid1.clone(), [sync.FakeHighlightRow { chapter: 0, start: 0, end: 4, words: "Some", made: 500 }])
+            s.highlights.insert(bid2.clone(), [sync.FakeHighlightRow { chapter: 0, start: 0, end: 5, words: "Other", made: 600 }])
+        }
+        let html = sample_article_html("Import Past Bad HL", "harbor")
+        let _ = server.stage_incoming("save", "queue", "https://shore.example/past-bad-hl", .Some("Import Past Bad HL"), std.bytes.of_str(html).view_of())
+
+        let p1 = client.fetch()?
+        let report = client.apply(mut p1, mut lib, .None, [])?
+        // Damaged file is preserved intact and reported; later book's highlights, import, and settled all succeeded!
+        assert std.sys.Fs.read_text("$dir/library/highlights/$bid1.json")? == "{ broken highlights"
+        assert !report.problems.is_empty()
+        assert report.highlights_updated == 1u32
+        assert lib.highlights(books.book.BookId.new(bid2)).len() == 1
+        assert report.imported_count == 1u32
+        assert !client.settled.is_empty()
+    }
+}
+
+test "fault cat1+2c: systematic write-N sweep on every app save path (drafts, checkpoint, settings, highlights, sync.json, conversation)" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host, host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-app-saves")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let docs = core.documents.Documents.new(dir)
+        docs.write("d1", "baseline draft")?
+        let s0 = core.store.Settings.decode(r#"{"provider":"Claude","document":"d1"}"#)
+        s0.save(dir)?
+        let lib = open_library("$dir/library")?
+        let bid = books.book.BookId.new("4444444444444444444444444444444444444444444444444444444444444444")
+        let _ = lib.insert(make_sample_book(bid.value, "Save Path Book", "Text body"))?
+        lib.set_highlights(bid, [books.highlights.Highlight { chapter: 0, start: 0, end: 4, words: "Text", made: 10 }])?
+        let st0 = sync.DocState { device: "mac-1", documents: Map.new() }
+        sync.save_state(dir, st0)?
+        let conv = core.conversation.Conversation { turns: [core.conversation.Turn { asked: "q0", context: "", answer: "a0", made: 1 }] }
+        conv.save(dir)?
+
+        // For each fault kind and each op index 1..=3, every failed save MUST preserve previous bytes and leave 0 .tmp files!
+        for mode in [FaultKind.CrashBefore, FaultKind.DiskFull, FaultKind.PermDenied, FaultKind.ShortWrite, FaultKind.FailRename] {
+            for n in 1u64..=3u64 {
+                // 1. Documents.write & checkpoint
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { watch_prefix: dir.clone(), kind: mode, target_op: n } }
+                let _ = provide { FaultFs(ctrl) } { try checkpoint(dir, DraftChange { id: "d1", base: "baseline draft", body: "updated draft" }) }
+                let d_now = docs.read("d1")?
+                assert d_now == "baseline draft" || d_now == "updated draft"
+                docs.write("d1", "baseline draft")?
+
+                // 2. Settings.save
+                let s1 = core.store.Settings.decode(r#"{"provider":"Gemini","document":"d1"}"#)
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { watch_prefix: dir.clone(), kind: mode, target_op: n } }
+                let _saved_s = provide { FaultFs(ctrl) } { try { s1.save(dir)?; true } catch { std.sys.IoError { .. } | std.json.Bad { .. } => false } }
+                let s_now = core.store.Settings.load(dir)
+                assert s_now.provider == .Claude || s_now.provider == .Gemini
+                s0.save(dir)?
+
+                // 3. Highlights save
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { watch_prefix: dir.clone(), kind: mode, target_op: n } }
+                let _ = provide { FaultFs(ctrl) } { try lib.set_highlights(bid, [books.highlights.Highlight { chapter: 0, start: 0, end: 4, words: "Text", made: 10 }, books.highlights.Highlight { chapter: 0, start: 5, end: 9, words: "body", made: 20 }]) }
+                let h_now = lib.highlights(bid)
+                assert h_now.len() == 1 || h_now.len() == 2
+                lib.set_highlights(bid, [books.highlights.Highlight { chapter: 0, start: 0, end: 4, words: "Text", made: 10 }])?
+
+                // 4. sync.save_state
+                let st1 = sync.DocState { device: "mac-2", documents: Map.new() }
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { watch_prefix: dir.clone(), kind: mode, target_op: n } }
+                let _ = provide { FaultFs(ctrl) } { try sync.save_state(dir, st1) }
+                let sb = std.sys.Fs.read("$dir/sync.json")?
+                let parsed_st = sync.DocState.from_json_bytes(sb.view_of())?
+                assert parsed_st.device == "mac-1" || parsed_st.device == "mac-2"
+                sync.save_state(dir, st0)?
+
+                // 5. Conversation.save
+                let conv1 = core.conversation.Conversation { turns: [core.conversation.Turn { asked: "q0", context: "", answer: "a0", made: 1 }, core.conversation.Turn { asked: "q1", context: "", answer: "a1", made: 2 }] }
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { watch_prefix: dir.clone(), kind: mode, target_op: n } }
+                let _saved_c = provide { FaultFs(ctrl) } { try { conv1.save(dir)?; true } catch { std.sys.IoError { .. } | std.json.Bad { .. } => false } }
+                let c_now = core.conversation.Conversation.load(dir)
+                assert c_now.turns.len() == 1 || c_now.turns.len() == 2
+                conv.save(dir)?
+
+                // Zero leaked .tmp files after any recoverable I/O error (DiskFull/PermDenied/ShortWrite/FailRename).
+                // For CrashBefore (simulated SIGKILL), the process couldn't run cleanup; verify the target files
+                // above are untouched and remove any crash-left temp files before the next mode.
+                let leftover = list_tmp_files(dir)
+                if mode == .CrashBefore {
+                    for f in leftover { let _ = try std.sys.Fs.remove(f) }
+                } else {
+                    assert leftover.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "fault cat3c: parallel core.files.atomic on same file with 8 threads loses nothing and leaks no tmp" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-par-core-atomic")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let failures = std.sync.Atomic.new(0u64)
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for i in 0u64..8 {
+                let t = fork {
+                    for j in 0u64..60 {
+                        let res = try core.files.atomic(
+                            core.files.Destination { dir: dir.clone(), leaf: "settings.json", temp: "settings.tmp" },
+                            "{\"provider\":\"Claude\",\"document\":\"d_${i}_$j\"}",
+                        )
+                        if res.is_err() { let _ = failures.fetch_add(1, std.sync.Ordering.Relaxed) }
+                    }
+                }
+                tasks.push(move t)
+            }
+            for t in move tasks { std.tasks.Task.join_ok(move t) }
+        }
+        assert failures.load(std.sync.Ordering.Relaxed) == 0
+        let final_set = core.store.Settings.load(dir)
+        assert final_set.provider == .Claude && final_set.document is .Some(_)
+        assert list_tmp_files(dir).is_empty()
+    }
+}

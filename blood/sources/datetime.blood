@@ -1,0 +1,730 @@
+/// Dates, ISO 8601 parsing/formatting matching Foundation, and IANA TZif time zones.
+namespace sources
+
+/// Seconds between Unix epoch (1970-01-01T00:00:00Z) and Apple Reference Date (2001-01-01T00:00:00Z).
+pub const APPLE_REF_OFFSET_SECS: i64 = 978_307_200i64
+
+/// An instant in time with nanosecond precision, compatible with Swift's `Foundation.Date`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Date {
+    /// Whole seconds since 1970-01-01T00:00:00Z.
+    secs: i64
+    /// Nanoseconds in 0..1_000_000_000.
+    nanos: u32 = 0u32
+}
+
+pub fn Date.from_unix(secs: i64, nanos: u32) -> Date {
+    Date { secs, nanos }
+}
+
+pub fn Date.from_unix_f64(seconds: f64) -> Date {
+    let whole = floor_f64(seconds)
+    let secs = whole.to_i64()
+    let frac = (seconds - whole) * 1_000_000_000.0
+    let n = frac.to_i64()
+    if n < 0i64 {
+        Date { secs: secs - 1i64, nanos: (1_000_000_000i64 + n).to_u32() }
+    } else if n >= 1_000_000_000i64 {
+        Date { secs: secs + 1i64, nanos: (n - 1_000_000_000i64).to_u32() }
+    } else {
+        Date { secs, nanos: n.to_u32() }
+    }
+}
+
+pub fn Date.to_unix_f64(d: Date) -> f64 {
+    d.secs.to_f64() + d.nanos.to_f64() / 1_000_000_000.0
+}
+
+pub fn Date.from_apple_ref(seconds: f64) -> Date {
+    Date.from_unix_f64(seconds + APPLE_REF_OFFSET_SECS.to_f64())
+}
+
+pub fn Date.to_apple_ref(d: Date) -> f64 {
+    (d.secs - APPLE_REF_OFFSET_SECS).to_f64() + d.nanos.to_f64() / 1_000_000_000.0
+}
+
+pub fn Date.add_seconds(d: Date, delta: f64) -> Date {
+    Date.from_unix_f64(d.to_unix_f64() + delta)
+}
+
+pub fn Date.add_whole_seconds(d: Date, delta: i64) -> Date {
+    Date { secs: d.secs + delta, nanos: d.nanos }
+}
+
+pub fn Date.diff_seconds(later: Date, earlier: Date) -> f64 {
+    (later.secs - earlier.secs).to_f64() + (later.nanos.to_i64() - earlier.nanos.to_i64()).to_f64() / 1_000_000_000.0
+}
+
+pub fn floor_f64(x: f64) -> f64 {
+    let i = x.to_i64()
+    let f = i.to_f64()
+    if x < f { f - 1.0 } else { f }
+}
+
+/// Parses an ISO 8601 internet date-time string as accepted by Foundation's
+/// `Date.ISO8601FormatStyle` (with or without fractional seconds) and `ISO8601DateFormatter`:
+/// `YYYY-MM-DD[T|t| ]HH:MM:SS[.fff...](Z|z|+HH:MM|-HH:MM|+HHMM|-HHMM|+HH|-HH)`.
+pub fn parse_iso8601(raw: str) -> Option<Date> {
+    let s = trim_ws(raw)
+    let b: [u8] = s
+    let n = b.len
+    if n < 20u64 { return .None }
+
+    let .Some(year) = parse_uint_fixed(b, 0u64, 4u64) else { return .None }
+    if b[4] != '-' { return .None }
+    let .Some(month) = parse_uint_fixed(b, 5u64, 2u64) else { return .None }
+    if b[7] != '-' { return .None }
+    let .Some(day) = parse_uint_fixed(b, 8u64, 2u64) else { return .None }
+
+    let sep = b[10]
+    if sep != 'T' && sep != 't' { return .None }
+
+    let .Some(hour) = parse_uint_fixed(b, 11u64, 2u64) else { return .None }
+    if b[13] != ':' { return .None }
+    let .Some(minute) = parse_uint_fixed(b, 14u64, 2u64) else { return .None }
+    if b[16] != ':' { return .None }
+    let .Some(second) = parse_uint_fixed(b, 17u64, 2u64) else { return .None }
+
+    if month < 1u64 || month > 12u64 { return .None }
+    if day < 1u64 || day > 31u64 { return .None }
+    if hour > 23u64 || minute > 59u64 || second > 59u64 { return .None }
+
+    let idx: u64 = 19u64
+    let nanos: u32 = 0u32
+    if idx < n && (b[idx] == '.' || b[idx] == ',') {
+        idx += 1u64
+        let frac_start = idx
+        let scale: u64 = 100_000_000u64
+        let acc: u64 = 0u64
+        while idx < n && b[idx] >= '0' && b[idx] <= '9' {
+            if scale > 0u64 {
+                acc += (b[idx] - '0').to_u64() * scale
+                scale /= 10u64
+            }
+            idx += 1u64
+        }
+        if idx == frac_start { return .None }
+        nanos = acc.to_u32()
+    }
+
+    if idx >= n { return .None }
+    let tz_offset: i64 = 0i64
+    let tz_ch = b[idx]
+    if tz_ch == 'Z' || tz_ch == 'z' {
+        idx += 1u64
+    } else if tz_ch == '+' || tz_ch == '-' {
+        let sign: i64 = if tz_ch == '-' { -1i64 } else { 1i64 }
+        idx += 1u64
+        let .Some(tz_h) = parse_uint_fixed(b, idx, 2u64) else { return .None }
+        idx += 2u64
+        let tz_m: u64 = 0u64
+        if idx < n {
+            if b[idx] == ':' {
+                idx += 1u64
+                let .Some(m) = parse_uint_fixed(b, idx, 2u64) else { return .None }
+                tz_m = m
+                idx += 2u64
+            } else if idx + 2u64 <= n {
+                let .Some(m) = parse_uint_fixed(b, idx, 2u64) else { return .None }
+                tz_m = m
+                idx += 2u64
+            } else {
+                return .None
+            }
+        }
+        if tz_h > 23u64 || tz_m > 59u64 { return .None }
+        tz_offset = sign * ((tz_h * 3600u64 + tz_m * 60u64).to_i64())
+    } else {
+        return .None
+    }
+
+    if idx != n { return .None }
+
+    let days = days_from_civil_i64(year.to_i32(), month.to_u8(), 1u8) + (day.to_i64() - 1i64)
+    let secs = days * 86_400i64 + (hour * 3600u64 + minute * 60u64 + second).to_i64() - tz_offset
+    .Some(Date { secs, nanos })
+}
+
+/// Formats `d` in UTC as `YYYY-MM-DDTHH:MM:SSZ` (when `with_millis` is false)
+/// or `YYYY-MM-DDTHH:MM:SS.mmmZ` (when `with_millis` is true, matching Foundation's
+/// `Date.ISO8601FormatStyle(includingFractionalSeconds: true, timeZone: .gmt)`).
+pub fn format_iso8601_utc(d: Date, with_millis: bool) -> str {
+    let total_secs = d.secs
+    let ms = (d.nanos / 1_000_000u32).to_u64()
+    let days = floor_div(total_secs, 86_400i64)
+    let rem = (total_secs - days * 86_400i64).to_u64()
+    let (y, mo, da) = civil_from_days_i64(days)
+    let h = rem / 3600u64
+    let m = (rem % 3600u64) / 60u64
+    let s = rem % 60u64
+
+    let out = std.bytes.Bytes.with_capacity(28u64)
+    push_dec_padded(mut out, y.to_u64(), 4u64)
+    out.push_byte('-')
+    push_dec_padded(mut out, mo.to_u64(), 2u64)
+    out.push_byte('-')
+    push_dec_padded(mut out, da.to_u64(), 2u64)
+    out.push_byte('T')
+    push_dec_padded(mut out, h, 2u64)
+    out.push_byte(':')
+    push_dec_padded(mut out, m, 2u64)
+    out.push_byte(':')
+    push_dec_padded(mut out, s, 2u64)
+    if with_millis {
+        out.push_byte('.')
+        push_dec_padded(mut out, ms, 3u64)
+    }
+    out.push_byte('Z')
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+fn push_dec_padded(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let digits: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    let cur = v
+    if cur == 0u64 {
+        digits[0] = '0'
+        len = 1u64
+    } else {
+        while cur > 0u64 && len < 20u64 {
+            digits[len] = (48u64 + (cur % 10u64)).to_u8()
+            cur /= 10u64
+            len += 1u64
+        }
+    }
+    let pad = if width > len { width - len } else { 0u64 }
+    let i: u64 = 0u64
+    while i < pad {
+        out.push_byte('0')
+        i += 1u64
+    }
+    while len > 0u64 {
+        len -= 1u64
+        out.push_byte(digits[len])
+    }
+}
+
+fn parse_uint_fixed(b: [u8], start: u64, len: u64) -> Option<u64> {
+    if start + len > b.len { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < len {
+        let ch = b[start + i]
+        if ch < '0' || ch > '9' { return .None }
+        acc = acc * 10u64 + (ch - '0').to_u64()
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+pub fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) { q - 1i64 } else { q }
+}
+
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4i32 == 0i32 && year % 100i32 != 0i32) || (year % 400i32 == 0i32)
+}
+
+pub fn days_in_month_i32(year: i32, month: u8) -> u8 {
+    match month {
+        1u8 | 3u8 | 5u8 | 7u8 | 8u8 | 10u8 | 12u8 => 31u8,
+        4u8 | 6u8 | 9u8 | 11u8 => 30u8,
+        2u8 => if is_leap_year(year) { 29u8 } else { 28u8 },
+        _ => 0u8,
+    }
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+pub fn days_from_civil_i64(year: i32, month: u8, day: u8) -> i64 {
+    let y = year.to_i64() - (if month <= 2u8 { 1i64 } else { 0i64 })
+    let era = floor_div(y, 400i64)
+    let yoe = y - era * 400i64
+    let m = month.to_i64()
+    let doy = (153i64 * (m + (if m > 2i64 { -3i64 } else { 9i64 })) + 2i64) / 5i64 + day.to_i64() - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+/// Howard Hinnant's days-to-civil algorithm (days since 1970-01-01).
+pub fn civil_from_days_i64(z: i64) -> (i32, u8, u8) {
+    let z2 = z + 719_468i64
+    let era = floor_div(z2, 146_097i64)
+    let doe = z2 - era * 146_097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let year = y + (if m <= 2i64 { 1i64 } else { 0i64 })
+    (year.to_i32(), m.to_u8(), d.to_u8())
+}
+
+/// Day of week for `days` since 1970-01-01: 0 = Sunday, 1 = Monday, ..., 6 = Saturday.
+fn weekday_from_days(days: i64) -> i64 {
+    let w = (days + 4i64) % 7i64
+    if w < 0i64 { w + 7i64 } else { w }
+}
+
+// MARK: - Time Zones (Fixed + IANA TZif v2/v3 + POSIX TZ footer)
+
+@derive(Copy, Eq, Show)
+pub struct TzTransition {
+    unix_secs: i64
+    offset_secs: i32
+}
+
+@derive(Copy, Eq, Show)
+pub enum PosixRuleDate {
+    /// `Mm.w.d` (month 1..=12, week 1..=5 where 5 = last, day 0=Sun..=6=Sat).
+    MonthWeekDay { month: u8, week: u8, weekday: u8 }
+    /// `Jn` (1..=365, ignoring Feb 29).
+    JulianNoLeap { day: u16 }
+    /// `n` (0..=365, counting Feb 29 in leap years).
+    ZeroBasedJulian { day: u16 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PosixDstRule {
+    std_offset: i32
+    dst_offset: i32
+    start_date: PosixRuleDate
+    start_time_secs: i32
+    end_date: PosixRuleDate
+    end_time_secs: i32
+}
+
+@derive(Eq, Show)
+pub struct TimeZone {
+    name: str
+    default_offset: i32
+    transitions: Vec<TzTransition>
+    posix_rule: Option<PosixDstRule>
+}
+
+pub fn TimeZone.utc() -> TimeZone {
+    TimeZone { name: "UTC", default_offset: 0i32, transitions: [], posix_rule: .None }
+}
+
+pub fn TimeZone.fixed(offset_secs: i32) -> TimeZone {
+    TimeZone { name: "fixed", default_offset: offset_secs, transitions: [], posix_rule: .None }
+}
+
+/// Loads an IANA time zone (e.g. `"America/Chicago"`) from standard system zoneinfo folders.
+pub fn TimeZone.load_iana(identifier: str) -> TimeZone needs { std.sys.Fs } fails { SourceFailure } {
+    if identifier.is_empty() || identifier.contains("..") || identifier.starts_with("/") {
+        fail SourceFailure { message: "Invalid time zone identifier." }
+    }
+    let paths: Vec<str> = [
+        "/var/db/timezone/zoneinfo/${identifier}",
+        "/usr/share/zoneinfo/${identifier}",
+    ]
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let maybe: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(paths[i])?) } catch { std.sys.IoError { .. } => .None }
+        if maybe is .Some(bytes) {
+            return TimeZone.from_tzif(identifier, bytes)?
+        }
+        i += 1u64
+    }
+    fail SourceFailure { message: "Time zone not found: ${identifier}" }
+}
+
+/// Parses an RFC 8536 TZif binary file (v1, v2, or v3).
+pub fn TimeZone.from_tzif(name: str, data: [u8]) -> TimeZone fails { SourceFailure } {
+    if data.len < 44u64 || data[0] != 'T' || data[1] != 'Z' || data[2] != 'i' || data[3] != 'f' {
+        fail SourceFailure { message: "Invalid TZif header." }
+    }
+    let version = data[4]
+    let is64 = version == '2' || version == '3'
+    let pos: u64 = 0u64
+    if is64 {
+        // Skip the v1 header + body to reach the 64-bit v2/v3 header.
+        let v1_isut = read_u32_be(data, 20u64).to_u64()
+        let v1_isstd = read_u32_be(data, 24u64).to_u64()
+        let v1_leap = read_u32_be(data, 28u64).to_u64()
+        let v1_time = read_u32_be(data, 32u64).to_u64()
+        let v1_type = read_u32_be(data, 36u64).to_u64()
+        let v1_char = read_u32_be(data, 40u64).to_u64()
+        pos = 44u64 + v1_time * 5u64 + v1_type * 6u64 + v1_char + v1_leap * 8u64 + v1_isstd + v1_isut
+        if pos + 44u64 > data.len || data[pos] != 'T' || data[pos + 1u64] != 'Z'
+            || data[pos + 2u64] != 'i' || data[pos + 3u64] != 'f' {
+            fail SourceFailure { message: "Invalid TZif v2 header." }
+        }
+    }
+
+    let isut = read_u32_be(data, pos + 20u64).to_u64()
+    let isstd = read_u32_be(data, pos + 24u64).to_u64()
+    let leap = read_u32_be(data, pos + 28u64).to_u64()
+    let time_cnt = read_u32_be(data, pos + 32u64).to_u64()
+    let type_cnt = read_u32_be(data, pos + 36u64).to_u64()
+    let char_cnt = read_u32_be(data, pos + 40u64).to_u64()
+
+    if type_cnt == 0u64 || time_cnt > 100_000u64 || type_cnt > 10_000u64 {
+        fail SourceFailure { message: "Invalid TZif counts." }
+    }
+
+    let time_size: u64 = if is64 { 8u64 } else { 4u64 }
+    let leap_size: u64 = if is64 { 12u64 } else { 8u64 }
+    let times_off = pos + 44u64
+    let idx_off = times_off + time_cnt * time_size
+    let types_off = idx_off + time_cnt
+    let chars_off = types_off + type_cnt * 6u64
+    let end_off = chars_off + char_cnt + leap * leap_size + isstd + isut
+    if end_off > data.len {
+        fail SourceFailure { message: "Truncated TZif data." }
+    }
+
+    let type_offsets: Vec<i32> = Vec.with_capacity(type_cnt)
+    let ti: u64 = 0u64
+    while ti < type_cnt {
+        let off = read_i32_be(data, types_off + ti * 6u64)
+        type_offsets.push(off)
+        ti += 1u64
+    }
+
+    let transitions: Vec<TzTransition> = Vec.with_capacity(time_cnt)
+    let i: u64 = 0u64
+    while i < time_cnt {
+        let t_secs = if is64 {
+            read_i64_be(data, times_off + i * 8u64)
+        } else {
+            read_i32_be(data, times_off + i * 4u64).to_i64()
+        }
+        let type_idx = data[idx_off + i].to_u64()
+        if type_idx >= type_cnt {
+            fail SourceFailure { message: "TZif type index out of bounds." }
+        }
+        transitions.push(TzTransition { unix_secs: t_secs, offset_secs: type_offsets[type_idx] })
+        i += 1u64
+    }
+
+    let default_offset = type_offsets[0]
+    let posix_rule: Option<PosixDstRule> = .None
+    if is64 && end_off + 2u64 <= data.len && data[end_off] == '\n' {
+        let f_start = end_off + 1u64
+        let f_end = f_start
+        while f_end < data.len && data[f_end] != '\n' {
+            f_end += 1u64
+        }
+        if f_end > f_start {
+            let footer = std.text.from_utf8_slice(data[f_start..f_end]) ?? ""
+            let (parsed_std, parsed_rule) = parse_posix_tz(footer)
+            if parsed_rule is .Some(r) {
+                posix_rule = .Some(r)
+            } else if parsed_std is .Some(off) && transitions.is_empty() {
+                default_offset = off
+            }
+        }
+    }
+
+    TimeZone { name: name.clone(), default_offset, transitions, posix_rule }
+}
+
+/// Returns seconds east of UTC at `unix_secs` in `tz`.
+pub fn TimeZone.offset_at(tz: TimeZone, unix_secs: i64) -> i64 {
+    let n = tz.transitions.len()
+    if n > 0u64 {
+        let last = tz.transitions[n - 1u64]
+        if unix_secs >= last.unix_secs {
+            if tz.posix_rule is .Some(rule) {
+                return posix_offset_at(rule, unix_secs)
+            }
+            return last.offset_secs.to_i64()
+        }
+        if unix_secs < tz.transitions[0].unix_secs {
+            return tz.default_offset.to_i64()
+        }
+        // Binary search for largest index with transition.unix_secs <= unix_secs.
+        let lo: u64 = 0u64
+        let hi: u64 = n - 1u64
+        while lo < hi {
+            let mid = lo + (hi - lo + 1u64) / 2u64
+            if tz.transitions[mid].unix_secs <= unix_secs {
+                lo = mid
+            } else {
+                hi = mid - 1u64
+            }
+        }
+        return tz.transitions[lo].offset_secs.to_i64()
+    }
+    if tz.posix_rule is .Some(rule) {
+        return posix_offset_at(rule, unix_secs)
+    }
+    tz.default_offset.to_i64()
+}
+
+/// Local Gregorian (year, month, day) at `date` in `tz`.
+pub fn TimeZone.local_ymd(tz: TimeZone, date: Date) -> (i32, u8, u8) {
+    let off = tz.offset_at(date.secs)
+    let local_secs = date.secs + off
+    let days = floor_div(local_secs, 86_400i64)
+    civil_from_days_i64(days)
+}
+
+/// Local YYYYMMDD integer key matching `ReadingHistory.key(_:_:)`.
+pub fn TimeZone.day_key(tz: TimeZone, date: Date) -> i64 {
+    let (y, m, d) = tz.local_ymd(date)
+    y.to_i64() * 10_000i64 + m.to_i64() * 100i64 + d.to_i64()
+}
+
+/// Resolves a local Gregorian date/time in `tz` to a `Date`.
+/// Handles DST gaps (advances into DST) and ambiguous times (uses earlier/first occurrence,
+/// matching Foundation's `Calendar.date(from:)` default `.strict`/`.first` behavior).
+pub fn TimeZone.make_date(
+    tz: TimeZone,
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+) -> Option<Date> {
+    if month < 1u8 || month > 12u8 { return .None }
+    let dim = days_in_month_i32(year, month)
+    if day < 1u8 || day > dim || hour > 23u8 || minute > 59u8 || second > 59u8 { return .None }
+    let local_secs = days_from_civil_i64(year, month, day) * 86_400i64
+        + hour.to_i64() * 3600i64 + minute.to_i64() * 60i64 + second.to_i64()
+    let utc_secs = resolve_local_to_utc(tz, local_secs)
+    .Some(Date { secs: utc_secs, nanos: 0u32 })
+}
+
+/// Start of the local calendar day containing `date` in `tz` (matching `calendar.startOfDay(for:)`).
+pub fn TimeZone.start_of_day(tz: TimeZone, date: Date) -> Date {
+    let (y, m, d) = tz.local_ymd(date)
+    let local_midnight = days_from_civil_i64(y, m, d) * 86_400i64
+    Date { secs: resolve_local_to_utc(tz, local_midnight), nanos: 0u32 }
+}
+
+/// End of the local calendar day containing `date` in `tz` (i.e. start of next local day,
+/// matching `calendar.dateInterval(of: .day, for:)?.end`).
+pub fn TimeZone.next_day_start(tz: TimeZone, date: Date) -> Date {
+    let (y, m, d) = tz.local_ymd(date)
+    let next_local_midnight = (days_from_civil_i64(y, m, d) + 1i64) * 86_400i64
+    Date { secs: resolve_local_to_utc(tz, next_local_midnight), nanos: 0u32 }
+}
+
+/// Adds `delta_days` calendar days in `tz` preserving local time of day
+/// (matching `calendar.date(byAdding: .day, value: delta_days, to: date)`).
+pub fn TimeZone.add_days(tz: TimeZone, date: Date, delta_days: i64) -> Date {
+    let off = tz.offset_at(date.secs)
+    let local_secs = date.secs + off
+    let target_local = local_secs + delta_days * 86_400i64
+    Date { secs: resolve_local_to_utc(tz, target_local), nanos: date.nanos }
+}
+
+fn resolve_local_to_utc(tz: TimeZone, local_secs: i64) -> i64 {
+    // Probe earlier and later offsets to handle DST fall-back (choose earlier instant)
+    // and DST spring-forward gaps.
+    let off_before = tz.offset_at(local_secs - 7200i64)
+    let cand1 = local_secs - off_before
+    if tz.offset_at(cand1) == off_before {
+        return cand1
+    }
+    let off_after = tz.offset_at(local_secs + 7200i64)
+    let cand2 = local_secs - off_after
+    if tz.offset_at(cand2) == off_after {
+        return cand2
+    }
+    // Spring-forward gap: advance past the gap using the pre-transition offset.
+    cand1
+}
+
+// MARK: - POSIX TZ Footer Parsing & Evaluation
+
+fn parse_posix_tz(s: str) -> (Option<i32>, Option<PosixDstRule>) {
+    let b: [u8] = s
+    let n = b.len
+    let idx: u64 = 0u64
+    if !skip_tz_name(b, mut idx) { return (.None, .None) }
+    let .Some(std_east) = parse_posix_offset(b, mut idx) else { return (.None, .None) }
+    if idx >= n {
+        return (.Some(std_east), .None)
+    }
+    if !skip_tz_name(b, mut idx) { return (.Some(std_east), .None) }
+    let dst_east: i32 = if idx < n && b[idx] != ',' {
+        match parse_posix_offset(b, mut idx) {
+            .Some(v) => v,
+            .None => return (.Some(std_east), .None),
+        }
+    } else {
+        std_east + 3600i32
+    }
+    if idx >= n || b[idx] != ',' {
+        return (.Some(std_east), .None)
+    }
+    idx += 1u64
+    let .Some((start_date, start_time)) = parse_posix_rule_point(b, mut idx) else {
+        return (.Some(std_east), .None)
+    }
+    if idx >= n || b[idx] != ',' {
+        return (.Some(std_east), .None)
+    }
+    idx += 1u64
+    let .Some((end_date, end_time)) = parse_posix_rule_point(b, mut idx) else {
+        return (.Some(std_east), .None)
+    }
+    (.Some(std_east), .Some(PosixDstRule {
+        std_offset: std_east,
+        dst_offset: dst_east,
+        start_date,
+        start_time_secs: start_time,
+        end_date,
+        end_time_secs: end_time,
+    }))
+}
+
+fn skip_tz_name(b: [u8], mut idx: u64) -> bool {
+    let n = b.len
+    if idx >= n { return false }
+    if b[idx] == '<' {
+        idx += 1u64
+        let start = idx
+        while idx < n && b[idx] != '>' { idx += 1u64 }
+        if idx >= n || idx == start { return false }
+        idx += 1u64
+        return true
+    }
+    let start = idx
+    while idx < n && std.text.is_ascii_alpha(b[idx]) { idx += 1u64 }
+    idx > start
+}
+
+/// POSIX offsets have inverted sign: `CST6` means UTC-6 (east offset = -21600).
+fn parse_posix_offset(b: [u8], mut idx: u64) -> Option<i32> {
+    let n = b.len
+    if idx >= n { return .None }
+    let sign: i32 = -1i32
+    if b[idx] == '+' {
+        sign = -1i32
+        idx += 1u64
+    } else if b[idx] == '-' {
+        sign = 1i32
+        idx += 1u64
+    }
+    let .Some(secs) = parse_hms_duration(b, mut idx) else { return .None }
+    .Some(sign * secs)
+}
+
+fn parse_hms_duration(b: [u8], mut idx: u64) -> Option<i32> {
+    let n = b.len
+    let .Some(h) = parse_small_uint(b, mut idx) else { return .None }
+    let m: u64 = 0u64
+    let s: u64 = 0u64
+    if idx < n && b[idx] == ':' {
+        idx += 1u64
+        let .Some(mv) = parse_small_uint(b, mut idx) else { return .None }
+        m = mv
+        if idx < n && b[idx] == ':' {
+            idx += 1u64
+            let .Some(sv) = parse_small_uint(b, mut idx) else { return .None }
+            s = sv
+        }
+    }
+    .Some((h * 3600u64 + m * 60u64 + s).to_i32())
+}
+
+fn parse_small_uint(b: [u8], mut idx: u64) -> Option<u64> {
+    let n = b.len
+    let start = idx
+    let acc: u64 = 0u64
+    while idx < n && b[idx] >= '0' && b[idx] <= '9' {
+        acc = acc * 10u64 + (b[idx] - '0').to_u64()
+        if acc > 1_000_000u64 { return .None }
+        idx += 1u64
+    }
+    if idx == start { .None } else { .Some(acc) }
+}
+
+fn parse_posix_rule_point(b: [u8], mut idx: u64) -> Option<(PosixRuleDate, i32)> {
+    let n = b.len
+    if idx >= n { return .None }
+    let date: PosixRuleDate = if b[idx] == 'M' {
+        idx += 1u64
+        let .Some(mo) = parse_small_uint(b, mut idx) else { return .None }
+        if idx >= n || b[idx] != '.' { return .None }
+        idx += 1u64
+        let .Some(wk) = parse_small_uint(b, mut idx) else { return .None }
+        if idx >= n || b[idx] != '.' { return .None }
+        idx += 1u64
+        let .Some(wd) = parse_small_uint(b, mut idx) else { return .None }
+        if mo < 1u64 || mo > 12u64 || wk < 1u64 || wk > 5u64 || wd > 6u64 { return .None }
+        PosixRuleDate.MonthWeekDay { month: mo.to_u8(), week: wk.to_u8(), weekday: wd.to_u8() }
+    } else if b[idx] == 'J' {
+        idx += 1u64
+        let .Some(d) = parse_small_uint(b, mut idx) else { return .None }
+        if d < 1u64 || d > 365u64 { return .None }
+        PosixRuleDate.JulianNoLeap { day: d.to_u16() }
+    } else {
+        let .Some(d) = parse_small_uint(b, mut idx) else { return .None }
+        if d > 365u64 { return .None }
+        PosixRuleDate.ZeroBasedJulian { day: d.to_u16() }
+    }
+
+    let time_secs: i32 = 7200i32
+    if idx < n && b[idx] == '/' {
+        idx += 1u64
+        let neg = idx < n && b[idx] == '-'
+        if neg || (idx < n && b[idx] == '+') { idx += 1u64 }
+        let .Some(t) = parse_hms_duration(b, mut idx) else { return .None }
+        time_secs = if neg { -t } else { t }
+    }
+    .Some((date, time_secs))
+}
+
+fn posix_transition_utc(year: i32, rule_date: PosixRuleDate, time_secs: i32, current_offset: i32) -> i64 {
+    let day_num: i64 = match rule_date {
+        .MonthWeekDay { month, week, weekday } => {
+            let first_day = days_from_civil_i64(year, month, 1u8)
+            let first_wd = weekday_from_days(first_day)
+            let diff = (weekday.to_i64() - first_wd + 7i64) % 7i64
+            let target_day = 1i64 + diff + (week.to_i64() - 1i64) * 7i64
+            let dim = days_in_month_i32(year, month).to_i64()
+            let clamped = if target_day > dim { target_day - 7i64 } else { target_day }
+            days_from_civil_i64(year, month, clamped.to_u8())
+        },
+        .JulianNoLeap { day } => {
+            let jan1 = days_from_civil_i64(year, 1u8, 1u8)
+            let offset = day.to_i64() - 1i64 + (if is_leap_year(year) && day > 59u16 { 1i64 } else { 0i64 })
+            jan1 + offset
+        },
+        .ZeroBasedJulian { day } => {
+            days_from_civil_i64(year, 1u8, 1u8) + day.to_i64()
+        },
+    }
+    day_num * 86_400i64 + time_secs.to_i64() - current_offset.to_i64()
+}
+
+fn posix_offset_at(rule: PosixDstRule, unix_secs: i64) -> i64 {
+    let approx_days = floor_div(unix_secs + rule.std_offset.to_i64(), 86_400i64)
+    let (year, _, _) = civil_from_days_i64(approx_days)
+    let start_utc = posix_transition_utc(year, rule.start_date, rule.start_time_secs, rule.std_offset)
+    let end_utc = posix_transition_utc(year, rule.end_date, rule.end_time_secs, rule.dst_offset)
+    if start_utc <= end_utc {
+        if unix_secs >= start_utc && unix_secs < end_utc { rule.dst_offset.to_i64() } else { rule.std_offset.to_i64() }
+    } else {
+        // Southern hemisphere: DST spans New Year.
+        if unix_secs >= start_utc || unix_secs < end_utc { rule.dst_offset.to_i64() } else { rule.std_offset.to_i64() }
+    }
+}
+
+@overflow(wrap)
+fn read_u32_be(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24u32)
+        | (b[off + 1u64].to_u32() << 16u32)
+        | (b[off + 2u64].to_u32() << 8u32)
+        | b[off + 3u64].to_u32()
+}
+
+fn read_i32_be(b: [u8], off: u64) -> i32 {
+    read_u32_be(b, off).to_i32()
+}
+
+@overflow(wrap)
+fn read_i64_be(b: [u8], off: u64) -> i64 {
+    let hi = read_u32_be(b, off).to_u64()
+    let lo = read_u32_be(b, off + 4u64).to_u64()
+    ((hi << 32u64) | lo).to_i64()
+}

@@ -1,0 +1,194 @@
+namespace app
+
+pub fn shortcut(key: str) -> (str,str,str) {
+    match key {
+        "appearance" => ("Appearance","Display","textformat.size"),
+        "highlights" => ("Highlights","Marks","bookmark"),
+        "archive" => ("Archive","Archive","archivebox"),
+        "activity" => ("Reading activity","Activity","chart.bar"),
+        "provider" => ("AI Provider","AI","sparkles"),
+        "account" => ("Account & Feeds","Account","person.text.rectangle"),
+        "sources" => ("Sources","Sources","square.stack.3d.up"),
+        _ => ("","",""),
+    }
+}
+pub fn pins(saved: bool, raw: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if !saved { out.push("appearance") }
+    for key in raw {
+        let (title,_,_) = shortcut(key)
+        if !title.is_empty() && !out.contains(key) { out.push(key.clone()) }
+        if out.len() == 3 { break }
+    }
+    out
+}
+test "explicit unpin survives migration and legacy pins keep order" {
+    assert pins(true,[]).is_empty()
+    assert pins(false,["archive","archive","bad","sources","provider"]) == ["appearance","archive","sources"]
+}
+pub fn load_pins(db: native.Obj) needs { native.Apple } {
+    let defaults = native.preferences()
+    let raw = native.send(defaults,c"stringArrayForKey:",native.string("inkling.tabShortcuts"))
+    let saved = raw != native.nil()
+    if !saved { raw = native.send(defaults,c"stringArrayForKey:",native.string("inkling.pinnedTabs")) }
+    let keys: Vec<str> = []
+    for i in 0u64..native.get(raw,c"count").bits() { keys.push(native.text(native.send(raw,c"objectAtIndex:",native.num(i)))) }
+    let i = 4u64
+    for key in pins(saved,keys) {
+        native.put(db,"pin$i",native.string(key))
+        i += 1
+    }
+    save(db,"slotCount",i.to_f64())
+}
+pub fn shortcut_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs { native.Apple } {
+    let db = store(root)
+    if mount { let _ = box(db,root,"shortcut") }
+    let pin = value(db,"pin").to_u64()
+    let panel = node(db,"shortcut")
+    hidden(panel,pin == 0)
+    if pin == 0 { return }
+    let key = native.text(node(db,"pin$pin"))
+    let (title,_,_) = shortcut(key)
+    text(node(db,"page-heading"),native.string(title))
+    native.identify(node(db,"page-heading"),"page-heading",title)
+    native.set(node(db,"navItem"),c"setRightBarButtonItems:",native.nil())
+    place(panel,0.0,l.top,l.width,l.foot-l.top)
+    native.fill(panel,p.ground,0.0)
+    render_form(root,panel,key)
+}
+
+pub fn switch_tab(root: native.Obj, tag: u64) needs { Library, Settings, native.Apple } {
+    let db = store(root)
+    let old = value(db,"tab").to_u64()
+    if native.phone() && value(db,"searching") > 0.0 { let _ = native.get(node(db,"search"),c"resignFirstResponder") }
+    // A dock drag and a pinned shortcut can both bypass the button dispatcher.
+    if old == 2 && value(db,"pin") == 0.0 {
+        let _ = native.get(node(db,"writer.editor"),c"resignFirstResponder")
+        if !writer_flush(db) { travel(root); return }
+    }
+    save(db,"profile.fromHub",if native.phone() && route(root) == "profile" { 1.0 } else { 0.0 })
+    if native.phone() && !route(root).is_empty() { let _ = native.send(navigator(root),c"popToRootViewControllerAnimated:",native.nil()) }
+    remember(db)
+    stop(db)
+    if value(db,"pin") == 0.0 {
+        save(db,"selection$old",value(db,"selection"))
+        save(db,"page$old",value(db,"target"))
+        save(db,"searching$old",value(db,"searching"))
+        let query = native.get(node(db,"search"),if native.phone() { c"text" } else { c"stringValue" })
+        native.put(db,"query$old",native.string(native.text(query)))
+        let scroll = node(db,"rows")
+        let offset = if native.phone() { native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h }
+            else { bounds(node(db,"doc")).h-bounds(scroll).h-bounds(native.get(scroll,c"contentView")).y }
+        save(db,"offset$old",offset)
+    }
+    save(db,"speed",0.0)
+    save(db,"folded",0.0)
+    save(db,"distance",0.0)
+    if native.phone() && enabled("inkling.tabHaptics") {
+        let _ = native.get(native.make(c"UISelectionFeedbackGenerator"), c"selectionChanged")
+    }
+    if tag >= 1 && tag <= 3 {
+        let next = tag-1
+        save(db,"dirty",1.0)
+        save(db,"tab",next.to_f64())
+        save(db,"restoreOffset",value(db,"offset$next"))
+        Settings.load(db,directory(db))
+        let page = if next == old && value(db,"pin") == 0.0 { 0.0 } else { value(db,"page$next") }
+        save(db,"page",page)
+        save(db,"selection",value(db,"selection$next"))
+        save(db,"target",page)
+        save(db,"searching",value(db,"searching$next"))
+        text(node(db,"search"),native.string(native.text(node(db,"query$next"))))
+        save(db,"pin",0.0)
+    } else if tag >= 64 && tag <= 66 {
+        save(db,"pin",(tag-60).to_f64())
+        save(db,"page",0.0)
+        save(db,"target",0.0)
+    }
+}
+
+/// Decide the axis once and keep eight points of hysteresis between slots.
+pub fn dock_drag(root: native.Obj, gesture: native.Obj) needs { Library, Settings, native.Apple } {
+    let db = store(root)
+    let bar = node(db,"tab-bar")
+    let width = bounds(bar).w
+    let state = native.get(gesture,c"state").bits()
+    let point = native.Apple.point(gesture,native.Apple.sel(c"locationInView:"),bar)
+    let delta = native.Apple.point(gesture,native.Apple.sel(c"translationInView:"),bar)
+    if state == 1 {
+        let ask = std.f64.abs(point.w-delta.w-width/2.0) < 32.0
+        save(db,"scrubbing",if ask { -2.0 } else { 0.0 })
+        save(db,"preview",0.0)
+    }
+    let phase = value(db,"scrubbing")
+    let dy = std.f64.abs(delta.h)
+    let dx = std.f64.abs(delta.w)
+    // A rolling tap can finish outside the round button but still in
+    // Ask's slot. Never preview a tab or hand that gesture to the page.
+    if phase == -2.0 {
+        let distance = if native.get(gesture,c"numberOfTouches").bits() == 0 { dx } else { std.f64.abs(point.w-width/2.0) }
+        if state == 3 && distance <= 32.0 && dy < 32.0 {
+            dock_ask(db)
+            refresh(root,false)
+        }
+        return
+    }
+    if dy >= 72.0 || (phase == 0.0 && dy > 1.15*dx) || state > 3 { phase = -1.0 }
+    if phase == 0.0 && dx > 1.15*dy { phase = 1.0 }
+    save(db,"scrubbing",phase)
+    if phase < 0.0 { travel(root); return }
+    if phase == 0.0 { return }
+    let count = value(db,"slotCount").to_u64()
+    let nearest = 0u64
+    let best = width*2.0
+    let previous = value(db,"preview").to_u64()
+    for i in 0u64..count {
+        if i == 3 { continue }
+        let (x,w) = dock_cell(width,count,i)
+        let distance = std.f64.abs(x+w/2.0-point.w)-(if i+1 == previous { 8.0 } else { 0.0 })
+        if distance < best { best = distance; nearest = i }
+    }
+    // After lift UIKit can report no remaining touches. Commit the last
+    // tracked slot in that case instead of hit-testing an empty centroid.
+    if state == 3 && previous > 0 && previous <= count && native.get(gesture,c"numberOfTouches").bits() == 0 {
+        nearest = previous-1
+    }
+    save(db,"preview",(nearest+1).to_f64())
+    if state == 3 {
+        let active = if value(db,"pin") > 0.0 { value(db,"pin") } else { value(db,"tab") }
+        if active != nearest.to_f64() {
+            switch_tab(root,if nearest < 3 { nearest+1 } else { nearest+60 })
+            refresh(root,false)
+        } else { travel(root) }
+    } else if value(db,"reduced") == 0.0 {
+        let (a,left) = dock_cell(width,count,0)
+        let (b,right) = dock_cell(width,count,count-1)
+        let center = std.f64.max(a+left/2.0,std.f64.min(b+right/2.0,point.w))
+        place(node(db,"line"),center-20.0,value(db,"foot")-1.0,40.0,3.0)
+        place(node(db,"settings.tabWash"),center-31.0,0.0,62.0,31.0)
+    }
+}
+
+/// On the native navigation stack a button can keep tracking a touch
+/// until it ends outside its bounds. Resolve the release in the same dock
+/// coordinates as the pan recognizer. A cancelled touch never reaches here.
+@c_fn("ink_dock_release")
+pub fn dock_release(move root: native.Obj,move cmd: native.Obj,move button: native.Obj,move event: native.Obj) {
+    provide { native.Apple,Services } {
+        let db = store(root)
+        let bar = node(db,"tab-bar")
+        let touch = native.get(native.get(event,c"allTouches"),c"anyObject")
+        if touch == native.nil() { return }
+        let point = native.Apple.point(touch,native.Apple.sel(c"locationInView:"),bar)
+        if point.h < 0.0 || point.h > bounds(bar).h { return }
+        let count = value(db,"slotCount").to_u64()
+        for i in 0u64..count {
+            if i == 3 { continue }
+            let (x,w) = dock_cell(bounds(bar).w,count,i)
+            if point.w < x || point.w > x+w { continue }
+            let active = if value(db,"pin") > 0.0 { value(db,"pin") } else { value(db,"tab") }
+            if i.to_f64() != active { switch_tab(root,if i < 3 { i+1 } else { i+60 }); refresh(root,false) }
+            return
+        }
+    }
+}

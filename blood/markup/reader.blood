@@ -1,0 +1,1860 @@
+/// Reader renderer and reference sheet logic ported from
+/// `apple/Inkling/Reader/Rendered.swift` and `apple/Inkling/Reader/ReferenceSheet.swift`.
+///
+/// Pure Blood with no platform calls (`caps: []`): produces rendered UTF-8 text, semantic style
+/// runs, exact Markdown-byte <-> rendered-offset highlight maps, footnotes, links, picture
+/// placements/sizing, note lookup, and publisher prose excerpts.
+namespace markup
+
+/// Target Apple platform for the minor Mac vs iPhone reader differences in `Rendered.swift`.
+@derive(Copy, Eq, Show)
+pub enum ReaderPlatform {
+    MacOS
+    IOS
+}
+
+/// Whether the item being rendered is a multi-chapter book or a single article.
+@derive(Copy, Eq, Show)
+pub enum BookKind {
+    Book
+    Article
+}
+
+/// Input chapter for `render_book`.
+pub struct ChapterInput {
+    pub title: Option<str>
+    pub label: str
+    pub text: str
+}
+
+/// Input book or article for `render_book` and `build_excerpt`.
+pub struct BookInput {
+    pub id: str
+    pub title: str
+    pub author: Option<str>
+    pub kind: BookKind
+    pub excerpt: Option<str>
+    pub chapters: Vec<ChapterInput>
+}
+
+/// Semantic link destination emitted by the reader.
+@derive(Eq, Show)
+pub enum LinkTarget {
+    /// Navigation to another chapter (`inkling-chapter:<index>`).
+    Chapter { index: u64 }
+    /// Archive an article (`inkling-done:`).
+    Done
+    /// Mark a book finished without archiving (`inkling-finish:`).
+    Finish
+    /// Open a footnote sheet (`inkling-note:<chapter>:<number>`).
+    Note { chapter: u64, number: u64 }
+    /// Jump to an internal chapter+byte location (`inkling-location:<chapter>:<byte>`).
+    Location { chapter: u64, byte: u64 }
+    /// Validated external HTTP/HTTPS article URL (fragment stripped, lowercase scheme & host).
+    External { url: str }
+}
+
+/// Paragraph-level semantic role for a span in `RenderedDoc`.
+@derive(Copy, Eq, Show)
+pub enum ReaderParagraphRole {
+    Body
+    Title { has_byline: bool }
+    Heading { level: u8 }
+    ChapterTitle
+    Byline
+    Quote
+    ListItem
+    CodeBlock
+    ThematicBreak
+    Table
+    Footnote { is_first: bool }
+    Picture
+    Caption
+    NextChapter
+    DoneAction
+    FinishAction
+}
+
+/// Semantic text color role (no concrete RGB/NSColor).
+@derive(Copy, Eq, Show)
+pub enum ReaderColorRole {
+    Ink
+    Muted
+    Link
+}
+
+/// Semantic face role (no concrete NSFont/UIFont).
+@derive(Copy, Eq, Show)
+pub enum ReaderFaceRole {
+    Reading
+    Interface
+    Monospace
+}
+
+/// Semantic attributes on one contiguous byte span of `RenderedDoc.text`.
+pub struct ReaderStyleSpan {
+    pub range: ByteRange
+    pub paragraph: ReaderParagraphRole
+    pub face: ReaderFaceRole
+    pub color: ReaderColorRole
+    /// Relative size multiplier (1.0 = body size; title uses `is_title` on `paragraph`).
+    pub size_scale: f64
+    pub bold: bool
+    pub italic: bool
+    pub strike: bool
+    pub code: bool
+    pub link_styled: bool
+    pub superscript: bool
+    pub indent_depth: u8
+    pub link: Option<LinkTarget>
+}
+
+/// One run of rendered text mapped straight back to its chapter's Markdown byte range.
+/// Mirrors `Rendered.Run`.
+pub struct SourceMapRun {
+    pub chapter: u32
+    /// Half-open UTF-8 byte range in `RenderedDoc.text`.
+    pub rendered: ByteRange
+    /// Half-open UTF-8 byte range in `chapter.text`.
+    pub source: ByteRange
+    /// Exact rendered substring for this run.
+    pub text: str
+}
+
+/// Highlighted passage (mirrors Inkling core `Passage`).
+@derive(Eq, Show)
+pub struct Passage {
+    pub chapter: u32
+    pub start: u64
+    pub end: u64
+    pub words: str
+    pub made: u64
+}
+
+/// Placed picture in the rendered document (mirrors `Picture` location + metadata).
+pub struct PicturePlacement {
+    pub chapter: u32
+    /// UTF-8 byte offset of the attachment character (`U+FFFC`) in `RenderedDoc.text`.
+    pub location: u64
+    pub source: str
+    pub caption: str
+}
+
+/// Fitted picture display size and decode max-pixel budget (mirrors `Picture.init`).
+@derive(Copy, Eq, Show)
+pub struct PictureMetrics {
+    pub width: f64
+    pub height: f64
+    pub decode_pixels: f64
+}
+
+/// Complete rendered reader output (mirrors `Rendered`).
+pub struct RenderedDoc {
+    pub text: str
+    pub styles: Vec<ReaderStyleSpan>
+    /// Each chapter's UTF-8 byte range in `text`.
+    pub chapters: Vec<ByteRange>
+    /// Each chapter's prose UTF-8 byte range in `text` (excluding article byline & nav controls).
+    pub prose: Vec<ByteRange>
+    /// Chapter display labels (`book.chapters.map(\.label)`).
+    pub titles: Vec<str>
+    /// Runs mapped back to each chapter's Markdown bytes, sorted in document order.
+    pub runs: Vec<SourceMapRun>
+    /// Pictures placed in the rendered document, sorted by `location`.
+    pub pictures: Vec<PicturePlacement>
+}
+
+/// Inline styled run for `ReferenceSheet.inline(_:)` and `build_excerpt`.
+pub struct InlineStyleRun {
+    pub range: ByteRange
+    pub bold: bool
+    pub italic: bool
+    pub strike: bool
+    pub code: bool
+    pub link: Option<str>
+}
+
+/// Parsed inline Markdown text preserving whitespace (mirrors `ReferenceSheet.inline`).
+pub struct InlineMarkdownText {
+    pub text: str
+    pub runs: Vec<InlineStyleRun>
+}
+
+/// Publisher prose excerpt for `ReferenceSheet`'s `LinkedPage` preview.
+pub struct ReaderExcerpt {
+    pub id: str
+    pub title: str
+    pub author: Option<str>
+    pub paragraphs: Vec<InlineMarkdownText>
+}
+
+// MARK: - Footnote Marking & URL Validation
+
+priv const MARK_OPEN: u8 = 0x01u8
+priv const MARK_CLOSE: u8 = 0x02u8
+
+@inline(always)
+priv fn is_unicode_ws(cp: u32) -> bool {
+    cp == 0x20u32 || cp == 0x09u32 || cp == 0x0au32 || cp == 0x0du32 || cp == 0x0bu32 || cp == 0x0cu32
+        || cp == 0x85u32 || cp == 0xa0u32 || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200au32)
+        || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202fu32 || cp == 0x205fu32 || cp == 0x3000u32
+}
+
+@inline @overflow(wrap)
+priv fn decode_utf8_at(s: [u8], at: u64) -> (u32, u64) {
+    let b0: u8 = s[at]
+    if b0 < 0x80u8 { return (b0.to_u32(), at + 1u64) }
+    let mask: u8 = if b0 < 0xe0u8 { 31u8 } else if b0 < 0xf0u8 { 15u8 } else { 7u8 }
+    let cp: u32 = (b0 & mask).to_u32()
+    let i: u64 = at + 1u64
+    while i < s.len && i - at < 4u64 && (s[i] & 0xc0u8) == 0x80u8 {
+        cp = (cp << 6u32) | (s[i] & 63u8).to_u32()
+        i += 1u64
+    }
+    (cp, i)
+}
+
+/// Replace each unescaped footnote mark `[^id]` with `\u{1}^id\u{2}`, preserving every byte offset
+/// so highlights continue to address the chapter's original Markdown bytes.
+/// Exact port of `Renderer.marking(_:)`.
+@overflow(wrap)
+pub fn footnote_marking(markdown: str) -> str {
+    let bs: [u8] = markdown
+    if std.bytes.find(bs, 0u64, bs.len, b"[^") == bs.len {
+        return markdown.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    let n: u64 = bs.len
+    while i < n {
+        let hit: u64 = std.bytes.find(bs, i, n, b"[^")
+        if hit == n {
+            out.push_bytes(bs[i..n])
+            break
+        }
+        // Check if escaped by a single preceding backslash (mirrors `#/(\\?)\[\^([^\]\s]+)\]/#`).
+        // Note: in regex scanning left-to-right, `\` right before `[^` is consumed by group 1,
+        // leaving the match untouched as `\[^id]`.
+        let escaped: bool = hit > i && bs[hit - 1u64] == '\\'
+        // Scan id: 1+ non-`]` non-whitespace scalars followed by `]`.
+        let p: u64 = hit + 2u64
+        let valid: bool = false
+        while p < n {
+            let b: u8 = bs[p]
+            if b == ']' {
+                valid = p > hit + 2u64
+                break
+            }
+            if b < 0x80u8 {
+                if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8 {
+                    break
+                }
+                p += 1u64
+            } else {
+                let (cp, next_p) = decode_utf8_at(bs, p)
+                if is_unicode_ws(cp) { break }
+                p = next_p
+            }
+        }
+        if valid {
+            if escaped {
+                out.push_bytes(bs[i..p + 1u64])
+            } else {
+                if hit > i { out.push_bytes(bs[i..hit]) }
+                out.push_byte(MARK_OPEN)
+                out.push_bytes(bs[hit + 1u64..p])
+                out.push_byte(MARK_CLOSE)
+            }
+            i = p + 1u64
+        } else {
+            out.push_bytes(bs[i..hit + 2u64])
+            i = hit + 2u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// True when `target` is one of the reader's own navigation/action links (`Renderer.isOwn`).
+pub fn is_own_link(target: LinkTarget) -> bool {
+    match target {
+        .Chapter { .. } | .Done | .Finish => true,
+        _ => false,
+    }
+}
+
+/// Validate and normalize an external web URL according to `SharedArticle.init?(_:)`:
+/// trims whitespace, rejects embedded whitespace, requires `http` or `https`, non-empty host,
+/// no user/password, lowercases scheme and host, and strips `#fragment`.
+@overflow(wrap)
+pub fn normalize_shared_article_url(raw: str) -> Option<str> {
+    let bs: [u8] = raw
+    let st: u64 = 0u64
+    let en: u64 = bs.len
+    while st < en {
+        let (cp, nx) = decode_utf8_at(bs, st)
+        if is_unicode_ws(cp) { st = nx } else { break }
+    }
+    while en > st {
+        let k: u64 = en - 1u64
+        while k > st && (bs[k] & 0xc0u8) == 0x80u8 { k -= 1u64 }
+        let (cp, _) = decode_utf8_at(bs, k)
+        if is_unicode_ws(cp) { en = k } else { break }
+    }
+    if st >= en { return .None }
+    // Reject any whitespace inside the trimmed link.
+    let p: u64 = st
+    while p < en {
+        let (cp, nx) = decode_utf8_at(bs, p)
+        if is_unicode_ws(cp) { return .None }
+        p = nx
+    }
+    // Check scheme: http:// or https:// (case-insensitive).
+    let rest: u64 = st
+    let is_https: bool = false
+    if en - st >= 8u64
+        && std.text.ascii_lower(bs[st]) == 'h'
+        && std.text.ascii_lower(bs[st + 1u64]) == 't'
+        && std.text.ascii_lower(bs[st + 2u64]) == 't'
+        && std.text.ascii_lower(bs[st + 3u64]) == 'p'
+        && std.text.ascii_lower(bs[st + 4u64]) == 's'
+        && bs[st + 5u64] == ':' && bs[st + 6u64] == '/' && bs[st + 7u64] == '/'
+    {
+        is_https = true
+        rest = st + 8u64
+    } else if en - st >= 7u64
+        && std.text.ascii_lower(bs[st]) == 'h'
+        && std.text.ascii_lower(bs[st + 1u64]) == 't'
+        && std.text.ascii_lower(bs[st + 2u64]) == 't'
+        && std.text.ascii_lower(bs[st + 3u64]) == 'p'
+        && bs[st + 4u64] == ':' && bs[st + 5u64] == '/' && bs[st + 6u64] == '/'
+    {
+        is_https = false
+        rest = st + 7u64
+    } else {
+        return .None
+    }
+
+    // Authority ends at `/`, `?`, `#`, or `en`.
+    let auth_end: u64 = rest
+    while auth_end < en && bs[auth_end] != '/' && bs[auth_end] != '?' && bs[auth_end] != '#' {
+        if bs[auth_end] == '@' { return .None } // user/password rejected
+        auth_end += 1u64
+    }
+    // Split host[:port] (handle IPv6 `[...]`).
+    let host_end: u64 = auth_end
+    if rest < auth_end && bs[rest] == '[' {
+        let rb: u64 = std.bytes.find_byte(bs, rest + 1u64, auth_end, ']')
+        if rb == auth_end { return .None }
+        host_end = rb + 1u64
+        if host_end < auth_end && bs[host_end] != ':' { return .None }
+    } else {
+        let colon: u64 = std.bytes.find_byte(bs, rest, auth_end, ':')
+        if colon < auth_end {
+            host_end = colon
+            // Port digits check
+            for k in (colon + 1u64)..auth_end {
+                if !std.text.is_ascii_digit(bs[k]) { return .None }
+            }
+        }
+    }
+    if host_end <= rest { return .None }
+    // Validate host bytes (reject control chars and URL-breaking characters).
+    for k in rest..host_end {
+        let b: u8 = bs[k]
+        if b <= 0x20u8 || b == 0x7fu8 || b == '<' || b == '>' || b == '"' || b == '\\' { return .None }
+    }
+    // Strip fragment `#...`.
+    let frag: u64 = std.bytes.find_byte(bs, auth_end, en, '#')
+    let out = std.bytes.Bytes.with_capacity(frag - st)
+    out.push_str(if is_https { "https://" } else { "http://" })
+    for k in rest..host_end {
+        out.push_byte(std.text.ascii_lower(bs[k]))
+    }
+    if frag > host_end {
+        out.push_bytes(bs[host_end..frag])
+    }
+    .Some(out.into_str_lossy())
+}
+
+/// Parse a raw Markdown link destination on iOS (mirrors `Renderer.destination(_:)`).
+@overflow(wrap)
+pub fn parse_destination(raw: str) -> Option<LinkTarget> {
+    let bs: [u8] = raw
+    if bs.len >= 4u64 && bs[0] == '#' {
+        let colon: u64 = std.bytes.find_byte(bs, 1u64, bs.len, ':')
+        if colon > 1u64 && colon + 1u64 < bs.len {
+            if parse_ascii_u64(bs, 1u64, colon) is .Some(ch) {
+                if parse_ascii_u64(bs, colon + 1u64, bs.len) is .Some(byte) {
+                    return .Some(.Location { chapter: ch, byte })
+                }
+            }
+        }
+    }
+    if normalize_shared_article_url(raw) is .Some(url) {
+        return .Some(.External { url })
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn parse_ascii_u64(bs: [u8], from: u64, to: u64) -> Option<u64> {
+    if from >= to || to - from > 19u64 { return .None }
+    let v: u64 = 0u64
+    for i in from..to {
+        let b: u8 = bs[i]
+        if b < '0' || b > '9' { return .None }
+        v = v * 10u64 + (b - '0').to_u64()
+    }
+    .Some(v)
+}
+
+// MARK: - Picture Fit & Prefetch Window
+
+/// Compute fitted display size in points and decode pixel ceiling for a picture.
+/// Exact port of `Picture.init(at:location:column:scale:)`.
+pub fn picture_fit_metrics(
+    pixel_width: f64,
+    pixel_height: f64,
+    orientation: u32,
+    dpi_width: f64,
+    dpi_height: f64,
+    column: f64,
+    scale: f64,
+    platform: ReaderPlatform,
+) -> PictureMetrics {
+    let w: f64 = pixel_width
+    let h: f64 = pixel_height
+    if orientation >= 5u32 {
+        let tmp: f64 = w
+        w = h
+        h = tmp
+    }
+    let source_pixels: f64 = if w >= h { w } else { h }
+    if platform is .MacOS {
+        if dpi_width > 0.0 { w = w * (72.0 / dpi_width) }
+        if dpi_height > 0.0 { h = h * (72.0 / dpi_height) }
+    }
+    let w_denom: f64 = if w >= 1.0 { w } else { 1.0 }
+    let h_denom: f64 = if h >= 1.0 { h } else { 1.0 }
+    let fit_w: f64 = column / w_denom
+    let fit_h: f64 = (column * 0.9) / h_denom
+    let fit: f64 = 1.0
+    if fit_w < fit { fit = fit_w }
+    if fit_h < fit { fit = fit_h }
+    let sw: f64 = w * fit
+    let sh: f64 = h * fit
+    let max_dim: f64 = if sw >= sh { sw } else { sh }
+    let eff_scale: f64 = if scale >= 1.0 { scale } else { 1.0 }
+    let target_px: f64 = std.f64.ceil(max_dim * eff_scale)
+    let pixels: f64 = if source_pixels <= target_px { source_pixels } else { target_px }
+    PictureMetrics { width: sw, height: sh, decode_pixels: pixels }
+}
+
+/// Indices of pictures in `doc.pictures` within the prefetch window
+/// `[character - 4_000, character + 12_000]` (matching `Rendered.preparePictures(around:)`).
+/// Works with either UTF-8 byte offsets or UTF-16 offsets when caller passes the matching scale.
+@overflow(wrap)
+pub fn RenderedDoc.pictures_around(doc: RenderedDoc, offset: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let count: u64 = doc.pictures.len()
+    if count == 0u64 { return out }
+    let lower: u64 = if offset > 4_000u64 { offset - 4_000u64 } else { 0u64 }
+    let upper: u64 = offset + 12_000u64
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1u64
+        if doc.pictures[mid].location < lower { lo = mid + 1u64 } else { hi = mid }
+    }
+    let i: u64 = lo
+    while i < count && doc.pictures[i].location <= upper {
+        out.push(i)
+        i += 1u64
+    }
+    out
+}
+
+// MARK: - Highlight & Chapter Offset Mapping
+
+/// Round half away from zero for non-negative `f64` (matches Swift's `Double.rounded()`).
+@inline(always)
+priv fn round_half_away(x: f64) -> u64 {
+    if x <= 0.0 { return 0u64 }
+    std.f64.floor(x + 0.5).to_u64()
+}
+
+/// The byte in the chapter's Markdown corresponding to `byte_offset` UTF-8 bytes into `run.text`.
+@overflow(wrap)
+pub fn SourceMapRun.source_byte_at_utf8(run: SourceMapRun, byte_offset: u64) -> u64 {
+    let rlen: u64 = run.rendered.len()
+    let clamped: u64 = if byte_offset <= rlen { byte_offset } else { rlen }
+    let slen: u64 = run.source.len()
+    let tbytes: [u8] = run.text
+    if slen == tbytes.len {
+        return run.source.start + clamped
+    }
+    let denom: u64 = if rlen >= 1u64 { rlen } else { 1u64 }
+    run.source.start + round_half_away((clamped.to_f64() / denom.to_f64()) * slen.to_f64())
+}
+
+/// The UTF-8 byte offset into `run.text` corresponding to `source_byte` in the chapter's Markdown.
+@overflow(wrap)
+pub fn SourceMapRun.rendered_utf8_of(run: SourceMapRun, source_byte: u64) -> u64 {
+    let slen: u64 = run.source.len()
+    let bytes: u64 = if source_byte <= run.source.start { 0u64 }
+        else if source_byte - run.source.start >= slen { slen }
+        else { source_byte - run.source.start }
+    let tbytes: [u8] = run.text
+    if slen == tbytes.len {
+        return bytes
+    }
+    let rlen: u64 = run.rendered.len()
+    let denom: u64 = if slen >= 1u64 { slen } else { 1u64 }
+    let approx: u64 = round_half_away((bytes.to_f64() / denom.to_f64()) * rlen.to_f64())
+    // Snap to valid UTF-8 boundary inside `run.text`.
+    let snapped: u64 = if approx <= tbytes.len { approx } else { tbytes.len }
+    while snapped > 0u64 && snapped < tbytes.len && (tbytes[snapped] & 0xc0u8) == 0x80u8 {
+        snapped -= 1u64
+    }
+    snapped
+}
+
+/// Exact port of `Rendered.Run.byte(at:)` taking a UTF-16 offset into `run.text`.
+@overflow(wrap)
+pub fn SourceMapRun.source_byte_at_utf16(run: SourceMapRun, utf16_offset: u64) -> u64 {
+    let tbytes: [u8] = run.text
+    let ru16: u64 = utf16_len(tbytes)
+    let clamped: u64 = if utf16_offset <= ru16 { utf16_offset } else { ru16 }
+    let slen: u64 = run.source.len()
+    if slen != tbytes.len {
+        let denom: u64 = if ru16 >= 1u64 { ru16 } else { 1u64 }
+        return run.source.start + round_half_away((clamped.to_f64() / denom.to_f64()) * slen.to_f64())
+    }
+    run.source.start + utf16_to_utf8(tbytes, clamped)
+}
+
+/// Exact port of `Rendered.Run.offset(of:)` returning a UTF-16 offset into `run.text`.
+@overflow(wrap)
+pub fn SourceMapRun.rendered_utf16_of(run: SourceMapRun, source_byte: u64) -> u64 {
+    let slen: u64 = run.source.len()
+    let bytes: u64 = if source_byte <= run.source.start { 0u64 }
+        else if source_byte - run.source.start >= slen { slen }
+        else { source_byte - run.source.start }
+    let tbytes: [u8] = run.text
+    let ru16: u64 = utf16_len(tbytes)
+    if slen != tbytes.len {
+        let denom: u64 = if slen >= 1u64 { slen } else { 1u64 }
+        return round_half_away((bytes.to_f64() / denom.to_f64()) * ru16.to_f64())
+    }
+    utf8_to_utf16(tbytes, bytes)
+}
+
+/// Chapter index containing UTF-8 byte offset `offset` in `doc.text`.
+pub fn RenderedDoc.chapter_at(doc: RenderedDoc, offset: u64) -> u64 {
+    let count: u64 = doc.chapters.len()
+    if count == 0u64 { return 0u64 }
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    while lo + 1u64 < hi {
+        let mid: u64 = (lo + hi) >> 1u64
+        if doc.chapters[mid].start <= offset { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Trim leading/trailing whitespace & newlines matching Swift's `.trimmingCharacters(in: .whitespacesAndNewlines)`.
+@overflow(wrap)
+priv fn trim_ws_and_newlines(bs: [u8], start: u64, end: u64) -> str {
+    let st: u64 = start
+    let en: u64 = end
+    while st < en {
+        let (cp, nx) = decode_utf8_at(bs, st)
+        if is_unicode_ws(cp) { st = nx } else { break }
+    }
+    while en > st {
+        let k: u64 = en - 1u64
+        while k > st && (bs[k] & 0xc0u8) == 0x80u8 { k -= 1u64 }
+        let (cp, _) = decode_utf8_at(bs, k)
+        if is_unicode_ws(cp) { en = k } else { break }
+    }
+    std.text.from_utf8_lossy(bs[st..en])
+}
+
+/// The passage a UTF-8 byte `selection` covers, kept to the chapter it starts in.
+@overflow(wrap)
+pub fn RenderedDoc.passage_for(doc: RenderedDoc, selection: ByteRange, made: u64) -> Option<Passage> {
+    if doc.chapters.len() == 0u64 { return .None }
+    let chapter: u64 = doc.chapter_at(selection.start)
+    let chap_end: u64 = doc.chapters[chapter].end
+    let sel_end: u64 = if selection.end <= chap_end { selection.end } else { chap_end }
+    let runs = doc.runs.view_of()
+    let ch32: u32 = chapter.to_u32()
+
+    let lo: u64 = 0u64
+    let hi: u64 = runs.len
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1u64
+        let r = runs[mid]
+        if r.chapter < ch32 || (r.chapter == ch32 && r.rendered.end <= selection.start) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let first_idx: Option<u64> = .None
+    let last_idx: Option<u64> = .None
+    let i: u64 = lo
+    while i < runs.len {
+        let r = runs[i]
+        if r.chapter > ch32 || r.rendered.start >= sel_end { break }
+        if r.chapter == ch32 && r.rendered.end > selection.start {
+            if first_idx is .None { first_idx = .Some(i) }
+            last_idx = .Some(i)
+        }
+        i += 1u64
+    }
+    let .Some(fi) = first_idx else { return .None }
+    let .Some(li) = last_idx else { return .None }
+    let first = runs[fi]
+    let last = runs[li]
+    let off_start: u64 = if selection.start >= first.rendered.start { selection.start - first.rendered.start } else { 0u64 }
+    let off_end: u64 = if sel_end >= last.rendered.start { sel_end - last.rendered.start } else { 0u64 }
+    let start: u64 = first.source_byte_at_utf8(off_start)
+    let stop: u64 = last.source_byte_at_utf8(off_end)
+    if stop <= start { return .None }
+    let tb: [u8] = doc.text
+    let s0: u64 = if selection.start <= tb.len { selection.start } else { tb.len }
+    let e0: u64 = if sel_end <= tb.len && sel_end >= s0 { sel_end } else { s0 }
+    let words = trim_ws_and_newlines(tb, s0, e0)
+    .Some(Passage { chapter: ch32, start, end: stop, words, made })
+}
+
+/// Exact UTF-16 `Rendered.passage(for:made:)` matching `Rendered.swift` (including proportional
+/// fallback when `source.count != text.utf8.count`!).
+@overflow(wrap)
+pub fn RenderedDoc.passage_for_utf16(doc: RenderedDoc, idx: Utf16Index, selection: Utf16Range, made: u64) -> Option<Passage> {
+    if doc.chapters.len() == 0u64 { return .None }
+    let tb: [u8] = doc.text
+    let sel_u8_start: u64 = idx.to_utf8(tb, selection.location)
+    let sel_u8_end: u64 = idx.to_utf8(tb, selection.location + selection.length)
+    let chapter: u64 = doc.chapter_at(sel_u8_start)
+    let chap_end_u16: u64 = idx.to_utf16(tb, doc.chapters[chapter].end)
+    let sel_end_u16: u64 = if selection.location + selection.length <= chap_end_u16 {
+        selection.location + selection.length
+    } else { chap_end_u16 }
+    let chap_end_u8: u64 = doc.chapters[chapter].end
+    let end_u8: u64 = if sel_u8_end <= chap_end_u8 { sel_u8_end } else { chap_end_u8 }
+    let runs = doc.runs.view_of()
+    let ch32: u32 = chapter.to_u32()
+
+    let lo: u64 = 0u64
+    let hi: u64 = runs.len
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1u64
+        let r = runs[mid]
+        if r.chapter < ch32 || (r.chapter == ch32 && r.rendered.end <= sel_u8_start) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let first_idx: Option<u64> = .None
+    let last_idx: Option<u64> = .None
+    let i: u64 = lo
+    while i < runs.len {
+        let r = runs[i]
+        if r.chapter > ch32 || r.rendered.start >= end_u8 { break }
+        if r.chapter == ch32 && r.rendered.end > sel_u8_start {
+            if first_idx is .None { first_idx = .Some(i) }
+            last_idx = .Some(i)
+        }
+        i += 1u64
+    }
+    let .Some(fi) = first_idx else { return .None }
+    let .Some(li) = last_idx else { return .None }
+    let first = runs[fi]
+    let last = runs[li]
+    let first_u16: u64 = idx.to_utf16(tb, first.rendered.start)
+    let last_u16: u64 = idx.to_utf16(tb, last.rendered.start)
+    let off_start: u64 = if selection.location >= first_u16 { selection.location - first_u16 } else { 0u64 }
+    let off_end: u64 = if sel_end_u16 >= last_u16 { sel_end_u16 - last_u16 } else { 0u64 }
+    let start: u64 = first.source_byte_at_utf16(off_start)
+    let stop: u64 = last.source_byte_at_utf16(off_end)
+    if stop <= start { return .None }
+    let s0: u64 = if sel_u8_start <= tb.len { sel_u8_start } else { tb.len }
+    let e0: u64 = if end_u8 <= tb.len && end_u8 >= s0 { end_u8 } else { s0 }
+    let words = trim_ws_and_newlines(tb, s0, e0)
+    .Some(Passage { chapter: ch32, start, end: stop, words, made })
+}
+
+/// Where the bytes of a passage's chapter are drawn in UTF-8 bytes of `doc.text`.
+@overflow(wrap)
+priv fn bytes_of_passage(doc: RenderedDoc, passage: Passage) -> Option<ByteRange> {
+    let ch32: u32 = passage.chapter
+    let start: u64 = passage.start
+    let end: u64 = passage.end
+    let runs = doc.runs.view_of()
+    let lo: u64 = 0u64
+    let hi: u64 = runs.len
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1u64
+        let r = runs[mid]
+        if r.chapter < ch32 || (r.chapter == ch32 && r.source.end <= start) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let first_idx: Option<u64> = .None
+    let last_idx: Option<u64> = .None
+    let i: u64 = lo
+    while i < runs.len {
+        let r = runs[i]
+        if r.chapter > ch32 || r.source.start >= end { break }
+        if r.chapter == ch32 && r.source.end > start {
+            if first_idx is .None { first_idx = .Some(i) }
+            last_idx = .Some(i)
+        }
+        i += 1u64
+    }
+    let .Some(fi) = first_idx else { return .None }
+    let .Some(li) = last_idx else { return .None }
+    let first = runs[fi]
+    let last = runs[li]
+    let from: u64 = first.rendered.start + first.rendered_utf8_of(start)
+    let to: u64 = last.rendered.start + last.rendered_utf8_of(end)
+    if to > from { .Some(ByteRange { start: from, end: to }) } else { .None }
+}
+
+priv fn find_from_opt(s: str, needle: str, from: u64) -> Option<u64> {
+    try { Option.Some(s.find_from(needle, from)?) } catch { std.NotFound => Option.None }
+}
+
+priv fn rfind_opt(s: str, needle: str) -> Option<u64> {
+    try { Option.Some(s.rfind(needle)?) } catch { std.NotFound => Option.None }
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Where `words` are from `from` on, whatever numbers are in them.
+@overflow(wrap)
+priv fn find_renumbered(tb: [u8], words: [u8], from: u64) -> Option<ByteRange> {
+    let start = from
+    while start < tb.len {
+        let at = start
+        let w: u64 = 0
+        let same = true
+        while same && w < words.len {
+            if is_digit(words[w]) {
+                while w < words.len && is_digit(words[w]) { w += 1 }
+                same = at < tb.len && is_digit(tb[at])
+                while at < tb.len && is_digit(tb[at]) { at += 1 }
+            } else {
+                same = at < tb.len && tb[at] == words[w]
+                at += 1
+                w += 1
+            }
+        }
+        if same { return .Some(ByteRange { start, end: at }) }
+        start += 1
+    }
+    .None
+}
+
+/// Where a highlighted `passage` is drawn in UTF-8 bytes of `doc.text`: the bytes it was made at
+/// while its words are still there, else its words nearest to them, after a new parse moved the
+/// text. `moved` is where its chapter starts now (UTF-8 byte offset), when that parse divided the
+/// book into other chapters.
+@overflow(wrap)
+pub fn RenderedDoc.range_of_from(doc: RenderedDoc, passage: Passage, moved: Option<u64>) -> Option<ByteRange> {
+    let made = bytes_of_passage(doc, passage)
+    let text_len = doc.text.len()
+    let tb: [u8] = doc.text
+    if passage.words.is_empty() {
+        return made
+    }
+    if made is .Some(mr) {
+        let s0 = if mr.start <= tb.len { mr.start } else { tb.len }
+        let e0 = if mr.end <= tb.len && mr.end >= s0 { mr.end } else { s0 }
+        if trim_ws_and_newlines(tb, s0, e0) == passage.words {
+            return made
+        }
+    }
+    let chapter: u64 = passage.chapter.to_u64()
+    let from: u64 = match moved {
+        .Some(m) => if m <= text_len { m } else { text_len }
+        .None => match made {
+            .Some(mr) => mr.start
+            .None => if chapter < doc.chapters.len() { doc.chapters[chapter].start } else { text_len }
+        }
+    }
+    let wlen = passage.words.len()
+    let after: Option<u64> = find_from_opt(doc.text, passage.words, from)
+    if (moved is .Some(_)) && (after is .Some(at)) {
+        return .Some(ByteRange { start: at, end: at + wlen })
+    }
+    let before_lim: u64 = if from + wlen <= text_len { from + wlen } else { text_len }
+    let before: Option<u64> = rfind_opt(doc.text[0..before_lim].clone(), passage.words)
+    let chosen: Option<u64> = match (before, after) {
+        (.Some(b), .Some(a)) => {
+            let db = if from >= b { from - b } else { b - from }
+            let da = if a >= from { a - from } else { from - a }
+            if db <= da { .Some(b) } else { .Some(a) }
+        }
+        (.Some(b), .None) => .Some(b)
+        (.None, .Some(a)) => .Some(a)
+        (.None, .None) => .None
+    }
+    if chosen is .Some(at) { return .Some(ByteRange { start: at, end: at + wlen }) }
+    // A footnote mark inside it may have another number now.
+    let wb: [u8] = passage.words
+    if find_renumbered(tb, wb, from) is .Some(found) { return .Some(found) }
+    if find_renumbered(tb, wb, 0u64) is .Some(found) { return .Some(found) }
+    // The bytes it was made at are other words once its chapter moved.
+    if moved is .Some(_) { .None } else { made }
+}
+
+/// Where a highlighted `passage` is drawn in UTF-8 bytes of `doc.text`.
+pub fn RenderedDoc.range_of(doc: RenderedDoc, passage: Passage) -> Option<ByteRange> {
+    doc.range_of_from(passage, .None)
+}
+
+/// Exact UTF-16 `Rendered.bytes(of:)` matching `Rendered.swift`.
+@overflow(wrap)
+priv fn bytes_of_passage_utf16(doc: RenderedDoc, idx: Utf16Index, passage: Passage) -> Option<Utf16Range> {
+    let ch32: u32 = passage.chapter
+    let start: u64 = passage.start
+    let end: u64 = passage.end
+    let runs = doc.runs.view_of()
+    let lo: u64 = 0u64
+    let hi: u64 = runs.len
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1u64
+        let r = runs[mid]
+        if r.chapter < ch32 || (r.chapter == ch32 && r.source.end <= start) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let first_idx: Option<u64> = .None
+    let last_idx: Option<u64> = .None
+    let i: u64 = lo
+    while i < runs.len {
+        let r = runs[i]
+        if r.chapter > ch32 || r.source.start >= end { break }
+        if r.chapter == ch32 && r.source.end > start {
+            if first_idx is .None { first_idx = .Some(i) }
+            last_idx = .Some(i)
+        }
+        i += 1u64
+    }
+    let .Some(fi) = first_idx else { return .None }
+    let .Some(li) = last_idx else { return .None }
+    let first = runs[fi]
+    let last = runs[li]
+    let tb: [u8] = doc.text
+    let from: u64 = idx.to_utf16(tb, first.rendered.start) + first.rendered_utf16_of(start)
+    let to: u64 = idx.to_utf16(tb, last.rendered.start) + last.rendered_utf16_of(end)
+    if to > from { .Some(Utf16Range { location: from, length: to - from }) } else { .None }
+}
+
+/// Exact UTF-16 `Rendered.range(of:from:)` matching `Rendered.swift`.
+@overflow(wrap)
+pub fn RenderedDoc.range_of_utf16_from(doc: RenderedDoc, idx: Utf16Index, passage: Passage, moved: Option<u64>) -> Option<Utf16Range> {
+    let made = bytes_of_passage_utf16(doc, idx, passage)
+    let tb: [u8] = doc.text
+    let total_u16: u64 = idx.to_utf16(tb, doc.text.len())
+    if passage.words.is_empty() {
+        return made
+    }
+    if made is .Some(mr) {
+        let s0 = idx.to_utf8(tb, mr.location)
+        let e0 = idx.to_utf8(tb, mr.location + mr.length)
+        if trim_ws_and_newlines(tb, s0, e0) == passage.words {
+            return made
+        }
+    }
+    let chapter: u64 = passage.chapter.to_u64()
+    let from_u16: u64 = match moved {
+        .Some(m) => if m <= total_u16 { m } else { total_u16 }
+        .None => match made {
+            .Some(mr) => mr.location
+            .None => if chapter < doc.chapters.len() { idx.to_utf16(tb, doc.chapters[chapter].start) } else { total_u16 }
+        }
+    }
+    let from_u8: u64 = idx.to_utf8(tb, from_u16)
+    let words_u16: u64 = utf16_len(passage.words)
+    let after_u8: Option<u64> = find_from_opt(doc.text, passage.words, from_u8)
+    let after_u16: Option<u64> = match after_u8 {
+        .Some(at) => .Some(idx.to_utf16(tb, at))
+        .None => .None
+    }
+    if (moved is .Some(_)) && (after_u16 is .Some(loc)) {
+        return .Some(Utf16Range { location: loc, length: words_u16 })
+    }
+    let before_lim_u16: u64 = if from_u16 + words_u16 <= total_u16 { from_u16 + words_u16 } else { total_u16 }
+    let before_lim_u8: u64 = idx.to_utf8(tb, before_lim_u16)
+    let before_u16: Option<u64> = match rfind_opt(doc.text[0..before_lim_u8].clone(), passage.words) {
+        .Some(at) => .Some(idx.to_utf16(tb, at))
+        .None => .None
+    }
+    let chosen: Option<u64> = match (before_u16, after_u16) {
+        (.Some(b), .Some(a)) => {
+            let db = if from_u16 >= b { from_u16 - b } else { b - from_u16 }
+            let da = if a >= from_u16 { a - from_u16 } else { from_u16 - a }
+            if db <= da { .Some(b) } else { .Some(a) }
+        }
+        (.Some(b), .None) => .Some(b)
+        (.None, .Some(a)) => .Some(a)
+        (.None, .None) => .None
+    }
+    if chosen is .Some(loc) { return .Some(Utf16Range { location: loc, length: words_u16 }) }
+    let wb: [u8] = passage.words
+    let renumbered: Option<ByteRange> = match find_renumbered(tb, wb, from_u8) {
+        .Some(found) => .Some(found)
+        .None => find_renumbered(tb, wb, 0u64)
+    }
+    if renumbered is .Some(found) {
+        let location = idx.to_utf16(tb, found.start)
+        return .Some(Utf16Range { location, length: idx.to_utf16(tb, found.end) - location })
+    }
+    if moved is .Some(_) { .None } else { made }
+}
+
+/// Exact UTF-16 `Rendered.range(of:)` matching `Rendered.swift`.
+pub fn RenderedDoc.range_of_utf16(doc: RenderedDoc, idx: Utf16Index, passage: Passage) -> Option<Utf16Range> {
+    doc.range_of_utf16_from(idx, passage, .None)
+}
+
+// MARK: - Reader Renderer State & Pipeline
+
+@derive(Copy)
+priv struct ReaderInlineStyle {
+    priv paragraph: ReaderParagraphRole
+    priv size_scale: f64
+    priv bold: bool
+    priv italic: bool
+    priv code: bool
+    priv link_styled: bool
+    priv strike: bool
+    priv color: ReaderColorRole
+    priv indent_depth: u8
+}
+
+priv struct ReaderBuilder {
+    priv platform: ReaderPlatform
+    priv byline: Option<str>
+    priv out: std.bytes.Bytes
+    priv styles: Vec<ReaderStyleSpan>
+    priv runs: Vec<SourceMapRun>
+    priv pictures: Vec<PicturePlacement>
+    priv chapter: u32
+    priv titled: bool
+    priv prose_start: u64
+    priv notes: u64
+    priv dropping: u64
+}
+
+priv fn reader_builder_new(platform: ReaderPlatform, byline: Option<str>) -> ReaderBuilder {
+    ReaderBuilder {
+        platform,
+        byline: byline.clone(),
+        out: std.bytes.Bytes.new(),
+        styles: [],
+        runs: [],
+        pictures: [],
+        chapter: 0u32,
+        titled: false,
+        prose_start: 0u64,
+        notes: 0u64,
+        dropping: 0u64,
+    }
+}
+
+priv fn rb_append(
+    mut b: ReaderBuilder,
+    text: str,
+    paragraph: ReaderParagraphRole,
+    face: ReaderFaceRole,
+    color: ReaderColorRole,
+    size_scale: f64,
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    code: bool,
+    link_styled: bool,
+    superscript: bool,
+    indent_depth: u8,
+    link: Option<LinkTarget>,
+    source: Option<ByteRange>,
+) {
+    let start: u64 = b.out.len()
+    b.out.push_str(text)
+    let end: u64 = b.out.len()
+    if end > start {
+        b.styles.push(ReaderStyleSpan {
+            range: ByteRange { start, end },
+            paragraph, face, color, size_scale,
+            bold, italic, strike, code, link_styled, superscript, indent_depth,
+            link: link.clone(),
+        })
+    }
+    if source is .Some(src_range) {
+        b.runs.push(SourceMapRun {
+            chapter: b.chapter,
+            rendered: ByteRange { start, end },
+            source: src_range,
+            text: text.clone(),
+        })
+    }
+}
+
+priv fn rb_append_styled(mut b: ReaderBuilder, text: str, st: ReaderInlineStyle, link: Option<LinkTarget>, source: Option<ByteRange>) {
+    let face: ReaderFaceRole = if st.code { .Monospace } else { .Reading }
+    let scale: f64 = if st.code { st.size_scale * 0.86 } else { st.size_scale }
+    rb_append(
+        mut b, text, st.paragraph, face, st.color, scale,
+        if st.code { false } else { st.bold },
+        if st.code { false } else { st.italic },
+        st.strike, st.code, st.link_styled, false, st.indent_depth,
+        link, source,
+    )
+}
+
+/// Match footnote definition prefix `\u{1}^([^\u{2}]+)\u{2}:[ \t]*`.
+@overflow(wrap)
+priv fn parse_footnote_def(text: str) -> Option<(str, u64)> {
+    let bs: [u8] = text
+    if bs.len < 4u64 || bs[0] != MARK_OPEN || bs[1] != '^' { return .None }
+    let close: u64 = std.bytes.find_byte(bs, 2u64, bs.len, MARK_CLOSE)
+    if close <= 2u64 || close + 1u64 >= bs.len || bs[close + 1u64] != ':' { return .None }
+    let p: u64 = close + 2u64
+    while p < bs.len && (bs[p] == ' ' || bs[p] == '\t') { p += 1u64 }
+    let label: str = std.text.from_utf8_lossy(bs[2u64..close])
+    .Some((label, p))
+}
+
+priv fn rb_block(
+    mut b: ReaderBuilder,
+    node: BlockNode,
+    indent: u8,
+    quoted: bool,
+    marker: Option<str>,
+    picture_exists: str -> bool,
+    depth: u64,
+) {
+    if depth >= MAX_AST_DEPTH { return }
+    match node {
+        .Heading { level, inlines, .. } => {
+            let is_title: bool = level == 1u8 && !b.titled
+            let scale: f64 = if is_title { 1.0 }
+                else if level == 1u8 { 1.45 }
+                else if level == 2u8 { 1.25 }
+                else { 1.12 }
+            let para_role: ReaderParagraphRole = if is_title {
+                .Title { has_byline: b.byline.is_some() }
+            } else {
+                .Heading { level }
+            }
+            let st = ReaderInlineStyle {
+                paragraph: para_role,
+                size_scale: scale,
+                bold: true,
+                italic: false,
+                code: false,
+                link_styled: false,
+                strike: false,
+                color: .Ink,
+                indent_depth: indent,
+            }
+            rb_inlines(mut b, inlines.view_of(), st, true)
+            if is_title {
+                b.titled = true
+                if b.byline is .Some(by) {
+                    rb_append(
+                        mut b, "${by}\n", .Byline, .Interface, .Muted, 0.68,
+                        false, false, false, false, false, false, 0u8, .None, .None,
+                    )
+                    b.prose_start = b.out.len()
+                }
+            }
+        }
+        .Paragraph { inlines, .. } => {
+            let iv = inlines.view_of()
+            if iv.len > 0u64 {
+                if iv[0u64] is .Text { text, .. } {
+                    if parse_footnote_def(text) is .Some((label, prefix)) {
+                        let is_first_note: bool = b.notes == 0u64
+                        b.notes += 1u64
+                        let para_role = ReaderParagraphRole.Footnote { is_first: is_first_note }
+                        rb_append(
+                            mut b, "${label}\t", para_role, .Reading, .Link, 0.82,
+                            false, false, false, false, false, false, indent, .None, .None,
+                        )
+                        b.dropping = prefix
+                        let st = ReaderInlineStyle {
+                            paragraph: para_role, size_scale: 0.82,
+                            bold: false, italic: false, code: false, link_styled: false, strike: false,
+                            color: .Muted, indent_depth: indent,
+                        }
+                        rb_inlines(mut b, iv, st, true)
+                        return
+                    }
+                }
+                if iv.len == 1u64 && iv[0u64] is .Image { source, children, .. } {
+                    let caption = inlines_plain_text(children.view_of())
+                    if !source.is_empty() && picture_exists(source) {
+                        let loc: u64 = b.out.len()
+                        b.pictures.push(PicturePlacement {
+                            chapter: b.chapter,
+                            location: loc,
+                            source: source.clone(),
+                            caption: caption.clone(),
+                        })
+                        rb_append(
+                            mut b, "\u{fffc}", .Picture, .Reading, .Ink, 1.0,
+                            false, false, false, false, false, false, indent, .None, .None,
+                        )
+                        rb_append(
+                            mut b, "\n", .Picture, .Reading, .Ink, 1.0,
+                            false, false, false, false, false, false, indent, .None, .None,
+                        )
+                    }
+                    if !caption.is_empty() {
+                        rb_append(
+                            mut b, "${caption}\n", .Caption, .Reading, .Muted, 0.78,
+                            false, true, false, false, false, false, indent, .None, .None,
+                        )
+                    }
+                    return
+                }
+            }
+            let para_role: ReaderParagraphRole = if marker.is_some() { .ListItem } else if quoted { .Quote } else { .Body }
+            if marker is .Some(m) {
+                rb_append(
+                    mut b, "${m}\t", para_role, .Reading, .Muted, 1.0,
+                    false, false, false, false, false, false, indent, .None, .None,
+                )
+            }
+            let st = ReaderInlineStyle {
+                paragraph: para_role, size_scale: 1.0,
+                bold: false, italic: quoted, code: false, link_styled: false, strike: false,
+                color: if quoted { .Muted } else { .Ink },
+                indent_depth: indent,
+            }
+            rb_inlines(mut b, iv, st, true)
+        }
+        .BlockQuote { children, .. } => {
+            let next_indent: u8 = if indent < 32u8 { indent + 1u8 } else { 32u8 }
+            for ch in children.view_of() {
+                rb_block(mut b, ch, next_indent, true, .None, picture_exists, depth + 1u64)
+            }
+        }
+        .UnorderedList { items, .. } => {
+            for item in items.view_of() {
+                rb_list_item(mut b, item, indent, "•", picture_exists, depth + 1u64)
+            }
+        }
+        .OrderedList { start_index, items, .. } => {
+            let iv = items.view_of()
+            for n in 0..iv.len {
+                let ord: u64 = start_index + n
+                rb_list_item(mut b, iv[n], indent, "${ord}.", picture_exists, depth + 1u64)
+            }
+        }
+        .CodeBlock { code, .. } => {
+            let txt: str = if code.ends_with("\n") { code.clone() } else { "${code}\n" }
+            rb_append(
+                mut b, txt, .CodeBlock, .Monospace, .Ink, 0.78,
+                false, false, false, true, false, false, indent, .None, .None,
+            )
+        }
+        .ThematicBreak { .. } => {
+            rb_append(
+                mut b, "*\u{2003}*\u{2003}*\n", .ThematicBreak, .Reading, .Muted, 1.0,
+                false, false, false, false, false, false, 0u8, .None, .None,
+            )
+        }
+        .Table { head, body, .. } => {
+            rb_table_row(mut b, head, true, indent)
+            for row in body.view_of() {
+                rb_table_row(mut b, row, false, indent)
+            }
+        }
+        .HtmlBlock { .. } => (),
+    }
+}
+
+priv fn rb_list_item(
+    mut b: ReaderBuilder,
+    item: ListItemNode,
+    indent: u8,
+    marker: str,
+    picture_exists: str -> bool,
+    depth: u64,
+) {
+    let chs = item.children.view_of()
+    for n in 0..chs.len {
+        let ch = chs[n]
+        let is_para: bool = match ch { .Paragraph { .. } => true, _ => false }
+        if is_para {
+            let m: Option<str> = if n == 0u64 { .Some(marker.clone()) } else { .None }
+            rb_block(mut b, ch, indent, false, m, picture_exists, depth + 1u64)
+        } else {
+            let next_indent: u8 = if indent < 32u8 { indent + 1u8 } else { 32u8 }
+            rb_block(mut b, ch, next_indent, false, .None, picture_exists, depth + 1u64)
+        }
+    }
+}
+
+priv fn rb_table_row(mut b: ReaderBuilder, row: TableRowNode, is_head: bool, indent: u8) {
+    let cells = row.cells.view_of()
+    for n in 0..cells.len {
+        if n > 0u64 {
+            rb_append(
+                mut b, "\t", .Table, .Reading, .Ink, 0.9,
+                false, false, false, false, false, false, indent, .None, .None,
+            )
+        }
+        let st = ReaderInlineStyle {
+            paragraph: .Table, size_scale: 0.9,
+            bold: is_head, italic: false, code: false, link_styled: false, strike: false,
+            color: .Ink, indent_depth: indent,
+        }
+        rb_inlines(mut b, cells[n].inlines.view_of(), st, false)
+    }
+    rb_append(
+        mut b, "\n", .Table, .Reading, .Ink, 0.9,
+        false, false, false, false, false, false, indent, .None, .None,
+    )
+}
+
+priv fn rb_inlines(mut b: ReaderBuilder, nodes: [InlineNode], st: ReaderInlineStyle, newline: bool) {
+    for node in nodes {
+        rb_inline(mut b, node, st, .None, 0u64)
+    }
+    if newline {
+        rb_append(
+            mut b, "\n", st.paragraph, .Reading, st.color, st.size_scale,
+            false, false, false, false, false, false, st.indent_depth, .None, .None,
+        )
+    }
+}
+
+priv fn rb_inline(mut b: ReaderBuilder, node: InlineNode, style: ReaderInlineStyle, active_link: Option<LinkTarget>, depth: u64) {
+    if depth >= MAX_AST_DEPTH { return }
+    let st = style
+    match node {
+        .Text { range, text } => rb_marked_text(mut b, text, range, st, active_link),
+        .SoftBreak { .. } => rb_append_styled(mut b, " ", st, active_link, .None),
+        .LineBreak { .. } => rb_append_styled(mut b, "\u{2028}", st, active_link, .None),
+        .InlineCode { code, .. } => {
+            st.code = true
+            rb_append_styled(mut b, code, st, active_link, .None)
+        }
+        .Emphasis { children, .. } => {
+            st.italic = !st.italic
+            for ch in children.view_of() { rb_inline(mut b, ch, st, active_link, depth + 1u64) }
+        }
+        .Strong { children, .. } => {
+            st.bold = true
+            for ch in children.view_of() { rb_inline(mut b, ch, st, active_link, depth + 1u64) }
+        }
+        .Strikethrough { children, .. } => {
+            st.strike = true
+            for ch in children.view_of() { rb_inline(mut b, ch, st, active_link, depth + 1u64) }
+        }
+        .Link { destination, children, .. } => {
+            let link_target: Option<LinkTarget> = match b.platform {
+                .IOS => {
+                    let t = parse_destination(destination)
+                    st.link_styled = t.is_some()
+                    t
+                }
+                .MacOS => {
+                    st.link_styled = true
+                    .None
+                }
+            }
+            if st.link_styled { st.color = .Link }
+            for ch in children.view_of() { rb_inline(mut b, ch, st, link_target, depth + 1u64) }
+        }
+        .Image { children, .. } => {
+            rb_append_styled(mut b, inlines_plain_text(children.view_of()), st, active_link, .None)
+        }
+        .InlineHtml { .. } => (),
+    }
+}
+
+/// Emit a text node with footnote marks (`\u{1}^id\u{2}`) raised and byte source ranges preserved.
+/// Exact port of `Renderer.marked(_:_:_:)`.
+@overflow(wrap)
+priv fn rb_marked_text(mut b: ReaderBuilder, text: str, range: ByteRange, st: ReaderInlineStyle, active_link: Option<LinkTarget>) {
+    let raw_bs: [u8] = text
+    let bytes_opt: Option<ByteRange> = .Some(range)
+    let has_mark: bool = std.bytes.find_byte(raw_bs, 0u64, raw_bs.len, MARK_OPEN) < raw_bs.len
+    if range.len() != raw_bs.len && (has_mark || b.dropping > 0u64) {
+        bytes_opt = .None
+    }
+    let start_off: u64 = 0u64
+    if b.dropping > 0u64 {
+        let drop_n: u64 = if b.dropping <= raw_bs.len { b.dropping } else { raw_bs.len }
+        start_off = drop_n
+        if bytes_opt is .Some(br) {
+            let ns: u64 = br.start + drop_n
+            bytes_opt = .Some(ByteRange { start: ns, end: if br.end >= ns { br.end } else { ns } })
+        }
+        b.dropping = 0u64
+    }
+    let slice: [u8] = raw_bs[start_off..raw_bs.len]
+    if std.bytes.find_byte(slice, 0u64, slice.len, MARK_OPEN) == slice.len {
+        rb_append_styled(mut b, std.text.from_utf8_lossy(slice), st, active_link, bytes_opt)
+        return
+    }
+    let at: u64 = 0u64
+    let slen: u64 = slice.len
+    while at < slen {
+        let hit: u64 = std.bytes.find(slice, at, slen, b"\x01^")
+        if hit == slen { break }
+        let close: u64 = std.bytes.find_byte(slice, hit + 2u64, slen, MARK_CLOSE)
+        if close == slen || close == hit + 2u64 {
+            // No closing MARK_CLOSE: treat remainder as plain text.
+            break
+        }
+        if hit > at {
+            let words = std.text.from_utf8_lossy(slice[at..hit])
+            let wsrc: Option<ByteRange> = match bytes_opt {
+                .Some(br) => .Some(ByteRange { start: br.start + at, end: br.start + hit }),
+                .None => .None,
+            }
+            rb_append_styled(mut b, words, st, active_link, wsrc)
+        }
+        let label_bytes = slice[hit + 2u64..close]
+        let label_str = std.text.from_utf8_lossy(label_bytes)
+        let mark_link: Option<LinkTarget> = match b.platform {
+            .IOS => match parse_ascii_u64(label_bytes, 0u64, label_bytes.len) {
+                .Some(num) => .Some(.Note { chapter: b.chapter.to_u64(), number: num }),
+                .None => active_link,
+            },
+            .MacOS => active_link,
+        }
+        rb_append(
+            mut b, label_str, st.paragraph, .Reading, .Link, st.size_scale * 0.64,
+            false, false, false, false, false, true, st.indent_depth, mark_link, .None,
+        )
+        at = close + 1u64
+    }
+    if at < slen {
+        let rest = std.text.from_utf8_lossy(slice[at..slen])
+        let rsrc: Option<ByteRange> = match bytes_opt {
+            .Some(br) => .Some(ByteRange { start: br.start + at, end: br.end }),
+            .None => .None,
+        }
+        rb_append_styled(mut b, rest, st, active_link, rsrc)
+    }
+}
+
+/// Render a complete book or article for the reader.
+/// `picture_exists` reports whether a picture file referenced by Markdown `![alt](source)` is
+/// present on disk (keeping `markup` pure with `caps: []`).
+pub fn render_book(
+    book: BookInput,
+    byline: Option<str>,
+    platform: ReaderPlatform,
+    picture_exists: str -> bool,
+) -> RenderedDoc {
+    let b = reader_builder_new(platform, byline)
+    let chap_count: u64 = book.chapters.len()
+    let titles: Vec<str> = Vec.with_capacity(chap_count)
+    for c in book.chapters.view_of() {
+        titles.push(c.label.clone())
+    }
+    let spans: Vec<ByteRange> = Vec.with_capacity(chap_count)
+    let prose: Vec<ByteRange> = Vec.with_capacity(chap_count)
+
+    for index in 0..chap_count {
+        let chap = book.chapters[index]
+        let start: u64 = b.out.len()
+        b.chapter = index.to_u32()
+        b.notes = 0u64
+        b.dropping = 0u64
+        let marked = footnote_marking(chap.text)
+        let doc = parse(marked, .SwiftMarkdown)
+        let opens_with_heading: bool = doc.blocks.len() > 0u64 && (match doc.blocks[0u64] {
+            .Heading { .. } => true,
+            _ => false,
+        })
+        if !opens_with_heading && chap_count > 1u64 {
+            if chap.title is .Some(t) {
+                rb_append(
+                    mut b, "${t}\n", .ChapterTitle, .Reading, .Ink, 1.35,
+                    true, false, false, false, false, false, 0u8, .None, .None,
+                )
+            }
+        }
+        b.prose_start = b.out.len()
+        for blk in doc.blocks.view_of() {
+            rb_block(mut b, blk, 0u8, false, .None, picture_exists, 0u64)
+        }
+        prose.push(ByteRange { start: b.prose_start, end: b.out.len() })
+
+        if index + 1u64 < chap_count {
+            let next_title = titles[index + 1u64].clone()
+            let target = LinkTarget.Chapter { index: index + 1u64 }
+            rb_append(mut b, "Next: ", .NextChapter, .Interface, .Muted, 0.7, true, false, false, false, false, false, 0u8, .Some(target.clone()), .None)
+            rb_append(mut b, next_title, .NextChapter, .Interface, .Ink, 0.7, true, false, false, false, false, false, 0u8, .Some(target.clone()), .None)
+            rb_append(mut b, "  \u{2192}\n", .NextChapter, .Interface, .Muted, 0.7, true, false, false, false, false, false, 0u8, .Some(target), .None)
+        } else if book.kind is .Article {
+            match platform {
+                .IOS => {
+                    rb_append(mut b, "Finish & archive", .DoneAction, .Interface, .Ink, 0.78, true, false, false, false, false, false, 0u8, .Some(.Done), .None)
+                    rb_append(mut b, "\n", .DoneAction, .Interface, .Ink, 0.78, true, false, false, false, false, false, 0u8, .None, .None)
+                }
+                .MacOS => {
+                    rb_append(mut b, "Done\n", .DoneAction, .Interface, .Ink, 0.7, true, false, false, false, false, false, 0u8, .Some(.Done), .None)
+                }
+            }
+        } else if platform is .IOS {
+            rb_append(mut b, "Mark as Finished", .FinishAction, .Interface, .Ink, 0.78, true, false, false, false, false, false, 0u8, .Some(.Finish), .None)
+            rb_append(mut b, "\n", .FinishAction, .Interface, .Ink, 0.78, true, false, false, false, false, false, 0u8, .None, .None)
+        }
+        spans.push(ByteRange { start, end: b.out.len() })
+    }
+
+    RenderedDoc {
+        text: b.out.into_str_lossy(),
+        styles: b.styles,
+        chapters: spans,
+        prose,
+        titles,
+        runs: b.runs,
+        pictures: b.pictures,
+    }
+}
+
+/// Render an article headline as `Renderer.headline(_:set:)` does on iOS (first line of `# title`).
+pub fn render_headline(title: str) -> RenderedDoc {
+    let b = reader_builder_new(.IOS, .Some(""))
+    let inlines: Vec<InlineNode> = []
+    let tbytes: [u8] = title
+    inlines.push(.Text { range: ByteRange { start: 0u64, end: tbytes.len }, text: title.clone() })
+    let heading = BlockNode.Heading {
+        level: 1u8,
+        range: ByteRange { start: 0u64, end: tbytes.len },
+        open_delim: ByteRange { start: 0u64, end: 0u64 },
+        close_delim: .None,
+        content_range: ByteRange { start: 0u64, end: tbytes.len },
+        is_setext: false,
+        inlines,
+    }
+    rb_block(mut b, heading, 0u8, false, .None, { _ => false }, 0u64)
+    let full = b.out.into_str_lossy()
+    let fbs: [u8] = full
+    let nl: u64 = std.bytes.find_byte(fbs, 0u64, fbs.len, '\n')
+    let trimmed = std.text.from_utf8_lossy(fbs[0u64..nl])
+    // Trim style runs to `[0, nl)`.
+    let clipped_styles: Vec<ReaderStyleSpan> = []
+    for sp in move b.styles {
+        if sp.range.start < nl {
+            let end: u64 = if sp.range.end <= nl { sp.range.end } else { nl }
+            if end > sp.range.start {
+                clipped_styles.push(ReaderStyleSpan {
+                    range: ByteRange { start: sp.range.start, end },
+                    paragraph: sp.paragraph, face: sp.face, color: sp.color,
+                    size_scale: sp.size_scale, bold: sp.bold, italic: sp.italic,
+                    strike: sp.strike, code: sp.code, link_styled: sp.link_styled,
+                    superscript: sp.superscript, indent_depth: sp.indent_depth, link: sp.link,
+                })
+            }
+        }
+    }
+    let chs: Vec<ByteRange> = []
+    chs.push(ByteRange { start: 0u64, end: nl })
+    let pr: Vec<ByteRange> = []
+    pr.push(ByteRange { start: 0u64, end: nl })
+    RenderedDoc {
+        text: trimmed,
+        styles: clipped_styles,
+        chapters: chs,
+        prose: pr,
+        titles: [],
+        runs: [],
+        pictures: [],
+    }
+}
+
+// MARK: - ReferenceSheet Logic
+
+/// Find footnote `number` in `chapter_text` (exact port of `ReferenceSheet.note(chapter:number:)`).
+/// Scans non-empty lines split by `\n` for the first line starting with `"[^<number>]: "`.
+@overflow(wrap)
+pub fn lookup_note(chapter_text: str, number: u64) -> Option<str> {
+    let prefix: str = "[^${number}]: "
+    let pbs: [u8] = prefix
+    let bs: [u8] = chapter_text
+    let i: u64 = 0u64
+    let n: u64 = bs.len
+    while i < n {
+        let nl: u64 = std.bytes.find_byte(bs, i, n, '\n')
+        let line_end: u64 = if nl > i && bs[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        if line_end > i {
+            let line = bs[i..line_end]
+            if line.len >= pbs.len && std.bytes.eq(line[0u64..pbs.len], pbs) {
+                return .Some(std.text.from_utf8_lossy(line[pbs.len..line.len]))
+            }
+        }
+        i = if nl < n { nl + 1u64 } else { n }
+    }
+    .None
+}
+
+/// Parse inline-only Markdown preserving whitespace (mirrors `ReferenceSheet.inline(_:)`).
+pub fn render_inline_note(text: str) -> InlineMarkdownText {
+    let bs: [u8] = text
+    if bs.len == 0u64 {
+        return InlineMarkdownText { text: "", runs: [] }
+    }
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let runs: Vec<InlineStyleRun> = []
+    // Parse inline syntax directly on the whole string without block interpretation so
+    // leading whitespace, `#`, `-`, `>`, etc. are preserved verbatim (matching Foundation's
+    // `.inlineOnlyPreservingWhitespace`).
+    let doc_nodes = parse_inline_only(text)
+    emit_inline_note_nodes(doc_nodes.view_of(), false, false, false, false, .None, mut out, mut runs, 0u64)
+    InlineMarkdownText { text: out.into_str_lossy(), runs }
+}
+
+priv fn parse_inline_only(text: str) -> Vec<InlineNode> {
+    // Feed as a single paragraph line via our inline parser directly (avoiding block prefixes).
+    // Escape leading block-opening syntax by using `markup.md.Inlines.parse_spanned` directly!
+    let sc = markup.md.Inlines.new_gfm_inline()
+    let bs: [u8] = text
+    let root: Vec<InlineNode> = []
+    let stack: Vec<InlineFrame> = []
+    sc.parse_spanned(bs) { ev =>
+        handle_inline_only_event(ev, mut root, mut stack)
+    }
+    while stack.len() > 0u64 {
+        if pop_opt(mut stack) is .Some(frame) {
+            for ch in move frame.children {
+                push_to_inline_stack(mut root, mut stack, move ch)
+            }
+        } else {
+            break
+        }
+    }
+    root
+}
+
+priv fn handle_inline_only_event(ev: markup.md.SpannedInline, mut root: Vec<InlineNode>, mut stack: Vec<InlineFrame>) {
+    match ev {
+        .Text { text, span } => {
+            push_to_inline_stack(mut root, mut stack, .Text { range: span_to_range(span), text: std.text.from_utf8_lossy(text) })
+        }
+        .Code { text, span, open_delim, close_delim } => {
+            push_to_inline_stack(mut root, mut stack, .InlineCode {
+                range: span_to_range(span), open_delim: span_to_range(open_delim), close_delim: span_to_range(close_delim),
+                code: std.text.from_utf8_lossy(text),
+            })
+        }
+        .Html { text, span } => {
+            push_to_inline_stack(mut root, mut stack, .InlineHtml { range: span_to_range(span), html: std.text.from_utf8_lossy(text) })
+        }
+        .Autolink { kind, text, safe, span, angle } => {
+            let r = span_to_range(span)
+            let dest_buf = std.bytes.Bytes.with_capacity(text.len + 8u64)
+            match kind {
+                .Email => { dest_buf.push_str("mailto:"); dest_buf.push_bytes(text) }
+                .Www => { dest_buf.push_str("http://"); dest_buf.push_bytes(text) }
+                .Uri | .Address => dest_buf.push_bytes(text),
+            }
+            let children: Vec<InlineNode> = []
+            children.push(.Text { range: r, text: std.text.from_utf8_lossy(text) })
+            push_to_inline_stack(mut root, mut stack, .Link {
+                range: r, open_delim: r, close_delim: r,
+                destination: dest_buf.into_str_lossy(), title: .None, dest_range: .None, title_range: .None,
+                safe, is_autolink: angle, children,
+            })
+        }
+        .Break { kind, span } => {
+            let r = span_to_range(span)
+            match kind {
+                .Soft => push_to_inline_stack(mut root, mut stack, .SoftBreak { range: r }),
+                .Hard => push_to_inline_stack(mut root, mut stack, .LineBreak { range: r }),
+            }
+        }
+        .Open { tag, delim } => {
+            let od = span_to_range(delim)
+            let kind: InlineFrameKind = match tag {
+                .Em => .Em { open_delim: od },
+                .Strong => .Strong { open_delim: od },
+                .Del => .Strike { open_delim: od },
+            }
+            stack.push(InlineFrame { kind, children: [] })
+        }
+        .Close { delim, .. } => {
+            let cd = span_to_range(delim)
+            if pop_opt(mut stack) is .Some(frame) {
+                let InlineFrame { kind, children } = move frame
+                let node: InlineNode = match move kind {
+                    .Em { open_delim } => .Emphasis { range: ByteRange { start: open_delim.start, end: cd.end }, open_delim, close_delim: cd, children },
+                    .Strong { open_delim } => .Strong { range: ByteRange { start: open_delim.start, end: cd.end }, open_delim, close_delim: cd, children },
+                    .Strike { open_delim } => .Strikethrough { range: ByteRange { start: open_delim.start, end: cd.end }, open_delim, close_delim: cd, children },
+                    other => {
+                        let _ = move other
+                        for ch in move children { push_to_inline_stack(mut root, mut stack, move ch) }
+                        return
+                    }
+                }
+                push_to_inline_stack(mut root, mut stack, move node)
+            }
+        }
+        .Link { dest, title, safe, span, open_delim, close_delim, dest_span, title_span } => {
+            let title_str: Option<str> = match title {
+                .Some(tb) => .Some(std.text.from_utf8_lossy(tb)),
+                .None => .None,
+            }
+            stack.push(InlineFrame {
+                kind: .Link {
+                    range: span_to_range(span), open_delim: span_to_range(open_delim), close_delim: span_to_range(close_delim),
+                    destination: std.text.from_utf8_lossy(dest), title: title_str,
+                    dest_range: match dest_span { .Some(s) => .Some(span_to_range(s)), .None => .None },
+                    title_range: match title_span { .Some(s) => .Some(span_to_range(s)), .None => .None },
+                    safe,
+                },
+                children: [],
+            })
+        }
+        .EndLink { .. } => {
+            if pop_opt(mut stack) is .Some(frame) {
+                let InlineFrame { kind, children } = move frame
+                if kind is .Link { range, open_delim, close_delim, destination, title, dest_range, title_range, safe } {
+                    push_to_inline_stack(mut root, mut stack, .Link {
+                        range, open_delim, close_delim, destination, title, dest_range, title_range, safe,
+                        is_autolink: false, children,
+                    })
+                }
+            }
+        }
+        .Image { dest, title, safe, span, open_delim, close_delim, dest_span, title_span } => {
+            let title_str: Option<str> = match title {
+                .Some(tb) => .Some(std.text.from_utf8_lossy(tb)),
+                .None => .None,
+            }
+            stack.push(InlineFrame {
+                kind: .Image {
+                    range: span_to_range(span), open_delim: span_to_range(open_delim), close_delim: span_to_range(close_delim),
+                    source: std.text.from_utf8_lossy(dest), title: title_str,
+                    dest_range: match dest_span { .Some(s) => .Some(span_to_range(s)), .None => .None },
+                    title_range: match title_span { .Some(s) => .Some(span_to_range(s)), .None => .None },
+                    safe,
+                },
+                children: [],
+            })
+        }
+        .EndImage { .. } => {
+            if pop_opt(mut stack) is .Some(frame) {
+                let InlineFrame { kind, children } = move frame
+                if kind is .Image { range, open_delim, close_delim, source, title, dest_range, title_range, safe } {
+                    push_to_inline_stack(mut root, mut stack, .Image {
+                        range, open_delim, close_delim, source, title, dest_range, title_range, safe, children,
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn emit_inline_note_nodes(
+    nodes: [InlineNode],
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    code: bool,
+    link: Option<str>,
+    mut out: std.bytes.Bytes,
+    mut runs: Vec<InlineStyleRun>,
+    depth: u64,
+) {
+    if depth >= MAX_AST_DEPTH { return }
+    for n in nodes {
+        match n {
+            .Text { text, .. } => {
+                let st: u64 = out.len()
+                out.push_str(text)
+                let en: u64 = out.len()
+                if en > st {
+                    runs.push(InlineStyleRun { range: ByteRange { start: st, end: en }, bold, italic, strike, code, link: link.clone() })
+                }
+            }
+            .InlineCode { code: c, .. } => {
+                let st: u64 = out.len()
+                out.push_str(c)
+                let en: u64 = out.len()
+                if en > st {
+                    runs.push(InlineStyleRun { range: ByteRange { start: st, end: en }, bold, italic, strike, code: true, link: link.clone() })
+                }
+            }
+            .SoftBreak { .. } => {
+                let st: u64 = out.len()
+                out.push_byte('\n')
+                runs.push(InlineStyleRun { range: ByteRange { start: st, end: st + 1u64 }, bold, italic, strike, code, link: link.clone() })
+            }
+            .LineBreak { .. } => {
+                let st: u64 = out.len()
+                out.push_byte('\n')
+                runs.push(InlineStyleRun { range: ByteRange { start: st, end: st + 1u64 }, bold, italic, strike, code, link: link.clone() })
+            }
+            .Emphasis { children, .. } => emit_inline_note_nodes(children.view_of(), bold, !italic, strike, code, link, mut out, mut runs, depth + 1u64),
+            .Strong { children, .. } => emit_inline_note_nodes(children.view_of(), true, italic, strike, code, link, mut out, mut runs, depth + 1u64),
+            .Strikethrough { children, .. } => emit_inline_note_nodes(children.view_of(), bold, italic, true, code, link, mut out, mut runs, depth + 1u64),
+            .Link { destination, children, .. } => emit_inline_note_nodes(children.view_of(), bold, italic, strike, code, .Some(destination.clone()), mut out, mut runs, depth + 1u64),
+            .Image { children, .. } => emit_inline_note_nodes(children.view_of(), bold, italic, strike, code, link, mut out, mut runs, depth + 1u64),
+            .InlineHtml { html, .. } => {
+                let st: u64 = out.len()
+                out.push_str(html)
+                let en: u64 = out.len()
+                if en > st {
+                    runs.push(InlineStyleRun { range: ByteRange { start: st, end: en }, bold, italic, strike, code, link: link.clone() })
+                }
+            }
+        }
+    }
+}
+
+/// Remove numeric footnote markers `/\[\^[0-9]+\]/` from `bs`.
+@overflow(wrap)
+priv fn strip_numeric_footnotes(bs: [u8]) -> str {
+    if std.bytes.find(bs, 0u64, bs.len, b"[^") == bs.len {
+        return std.text.from_utf8_lossy(bs)
+    }
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    let n: u64 = bs.len
+    while i < n {
+        let hit: u64 = std.bytes.find(bs, i, n, b"[^")
+        if hit == n {
+            out.push_bytes(bs[i..n])
+            break
+        }
+        let p: u64 = hit + 2u64
+        while p < n && bs[p] >= '0' && bs[p] <= '9' { p += 1u64 }
+        if p > hit + 2u64 && p < n && bs[p] == ']' {
+            if hit > i { out.push_bytes(bs[i..hit]) }
+            i = p + 1u64
+        } else {
+            out.push_bytes(bs[i..hit + 2u64])
+            i = hit + 2u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Count Unicode scalars in `bs` (and return byte offset of the `limit`-th scalar).
+@overflow(wrap)
+priv fn scalar_prefix_byte(bs: [u8], limit: u64) -> (u64, u64) {
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    let n: u64 = bs.len
+    while i < n && count < limit {
+        let (_, nx) = decode_utf8_at(bs, i)
+        i = nx
+        count += 1u64
+    }
+    (i, count)
+}
+
+/// Build the short publisher prose excerpt for `ReferenceSheet`'s `LinkedPage`.
+/// Exact port of `Excerpt.init(book:page:)`.
+@overflow(wrap)
+pub fn build_excerpt(book: BookInput) -> ReaderExcerpt {
+    let prose: Vec<InlineMarkdownText> = []
+    let length: u64 = 0u64
+    if book.chapters.len() > 0u64 {
+        let bs: [u8] = book.chapters[0u64].text
+        let title_bs: [u8] = book.title
+        let i: u64 = 0u64
+        let n: u64 = bs.len
+        while i < n {
+            let nl: u64 = std.bytes.find_byte(bs, i, n, '\n')
+            if nl > i {
+                let line = bs[i..nl]
+                if line.len >= 5u64 && line[0] == '[' && line[1] == '^' && std.bytes.find(line, 2u64, line.len, b"]: ") < line.len {
+                    break
+                }
+                let skip: bool = line[0] == '#'
+                    || (line.len >= 2u64 && line[0] == '!' && line[1] == '[')
+                    || line[0] == '|'
+                    || (line.len == title_bs.len && std.bytes.eq(line, title_bs))
+                if !skip {
+                    let (pref_end, _) = scalar_prefix_byte(line, 4_096u64)
+                    let raw = strip_numeric_footnotes(line[0u64..pref_end])
+                    let para = render_inline_note(raw)
+                    let pbs: [u8] = para.text
+                    let room: u64 = if 820u64 > length { 820u64 - length } else { 0u64 }
+                    let (end_byte, total_chars) = scalar_prefix_byte(pbs, room + 1u64)
+                    let final_para: InlineMarkdownText = if total_chars > room {
+                        let (room_byte, _) = scalar_prefix_byte(pbs, room)
+                        // Last space before `room_byte`.
+                        let cut: u64 = room_byte
+                        let scan: u64 = room_byte
+                        while scan > 0u64 {
+                            if pbs[scan - 1u64] == ' ' { cut = scan - 1u64; break }
+                            scan -= 1u64
+                        }
+                        let tbuf = std.bytes.Bytes.with_capacity(cut + 3u64)
+                        tbuf.push_bytes(pbs[0u64..cut])
+                        tbuf.push_str("…")
+                        let clipped_runs: Vec<InlineStyleRun> = []
+                        for r in move para.runs {
+                            if r.range.start < cut {
+                                let re: u64 = if r.range.end <= cut { r.range.end } else { cut }
+                                if re > r.range.start {
+                                    clipped_runs.push(InlineStyleRun {
+                                        range: ByteRange { start: r.range.start, end: re },
+                                        bold: r.bold, italic: r.italic, strike: r.strike, code: r.code, link: r.link,
+                                    })
+                                }
+                            }
+                        }
+                        clipped_runs.push(InlineStyleRun {
+                            range: ByteRange { start: cut, end: cut + 3u64 },
+                            bold: false, italic: false, strike: false, code: false, link: .None,
+                        })
+                        InlineMarkdownText { text: tbuf.into_str_lossy(), runs: clipped_runs }
+                    } else {
+                        let _ = end_byte
+                        move para
+                    }
+                    let fbs: [u8] = final_para.text
+                    let (_, fchars) = scalar_prefix_byte(fbs, 10_000u64)
+                    prose.push(move final_para)
+                    length += fchars
+                    if length > 700u64 || prose.len() == 3u64 { break }
+                }
+            }
+            i = if nl < n { nl + 1u64 } else { n }
+        }
+    }
+    if prose.len() == 0u64 {
+        if book.excerpt is .Some(summary) {
+            let sbs: [u8] = summary
+            let runs: Vec<InlineStyleRun> = []
+            if sbs.len > 0u64 {
+                runs.push(InlineStyleRun {
+                    range: ByteRange { start: 0u64, end: sbs.len },
+                    bold: false, italic: false, strike: false, code: false, link: .None,
+                })
+            }
+            prose.push(InlineMarkdownText { text: summary.clone(), runs })
+        }
+    }
+    ReaderExcerpt {
+        id: book.id.clone(),
+        title: book.title.clone(),
+        author: book.author.clone(),
+        paragraphs: prose,
+    }
+}

@@ -1,0 +1,386 @@
+namespace app
+
+/// Describe the values TextKit actually uses. On the phone both differ
+/// from the raw, platform-independent values saved in the look.
+pub fn reader_measurement(type:native.Typography,line:bool) -> str {
+    if line {
+        let n=(type.line_height*100.0+0.5).to_u64()
+        return "${n/100}.${n/10%10}${n%10}"
+    }
+    let n=(type.size*10.0+0.5).to_u64()
+    if n%10==0 { "${n/10}" } else { "${n/10}.${n%10}" }
+}
+
+/// The reader's own choices. The Appearance screen and the reader's panel both
+/// change them, so load them the same way for both.
+pub fn reader_preferences(db:native.Obj) needs { native.Apple } {
+    let controls=native.text(node(native.preferences(),"inkling.readerControls"))
+    save(db,"reader.controls",if controls=="tap" { 1.0 } else if controls=="visible" { 2.0 } else { 0.0 })
+    save(db,"reader.match",if value(native.preferences(),"inkling.matchReadingPaper")>0.0 { 1.0 } else { 0.0 })
+    let margin=value(native.preferences(),"inkling.readerMargin")
+    save(db,"reader.margin",if margin==16.0 || margin==36.0 { margin } else { 24.0 })
+}
+
+@derive(Copy)
+pub struct SheetMetrics {
+    mode: u64,
+    chapters: u64,
+    marks: u64,
+    article: bool,
+    has_source: bool,
+    is_library: bool,
+    is_note: bool,
+    note_height: f64,
+    type_size: f64,
+}
+
+/// Compute Swift's sheet detent geometry: (compact_height_or_0_for_medium, large_only, undimmed).
+pub fn reader_sheet_detent(m: SheetMetrics) -> (f64,bool,bool) {
+    let large_plus=m.type_size>17.0
+    let xxxl_plus=m.type_size>=22.0
+    let ax=reader_large_type(m.type_size)
+    if m.mode==200 {
+        let h=std.f64.min(340.0,std.f64.max(172.0,68.0+46.0*m.chapters.to_f64()))
+        return (h,false,false)
+    }
+    if m.mode==204 {
+        let extra=if m.article && m.is_library && m.has_source { 44.0 } else { 0.0 }
+        let base=(if m.chapters>1 { 325.0 } else if m.article { 278.0 } else { 284.0 })+extra
+        let h=std.f64.min(460.0,base+56.0*m.marks.to_f64())
+        return (h,ax,false)
+    }
+    if m.mode==21 {
+        let extra:f64=if large_plus { 12.0 } else { 0.0 }
+        let h=404.0+extra
+        return (h,xxxl_plus,!xxxl_plus)
+    }
+    if m.mode==206 {
+        if xxxl_plus { return (0.0,true,false) }
+        if m.is_note {
+            let h=std.f64.min(std.f64.max(m.note_height+64.0,150.0),350.0)
+            return (h,false,false)
+        }
+        return (0.0,false,false)
+    }
+    (0.0,false,false)
+}
+
+/// Active segment fill matching InklingSegmentedControl: surface in Light,
+/// 80% surface + 20% navigation in Dark.
+pub fn reader_segment_fill(p:native.Palette) -> u64 {
+    if !native.dark(p) { return p.surface }
+    let nav=0x91BFF7u64
+    let mixed=0u64
+    for shift in [0u64,8u64,16u64] {
+        let s=(p.surface>>shift)&255
+        let n=(nav>>shift)&255
+        mixed|=((s*80+n*20+50)/100)<<shift
+    }
+    mixed
+}
+
+/// Whether words need rows of their own. UIFontMetrics gives 17 points as 22 at the largest
+/// ordinary size and 26 at the first accessibility size, less than the system's own 23 and 28.
+pub fn reader_large_type(size:f64) -> bool { size>=26.0 }
+
+pub fn reader_scaled_pt(base:f64,cap:f64) -> f64 needs { native.Apple } {
+    if !native.phone() { return base }
+    // Each size grows with the text style it stands for: a title grows less than small print.
+    let style=if base==28.0 { "Title1" } else if base==19.0 { "Title3" } else if base==12.5 { "Footnote" } else if base==10.5 { "Caption2" } else { "Body" }
+    let metrics=native.send(native.Apple.cls(c"UIFontMetrics"),c"metricsForTextStyle:",native.string("UICTFontTextStyle$style"))
+    // To a whole point, as SwiftUI scales a custom font.
+    let s=std.f64.floor(native.Apple.scaled(metrics,native.Apple.sel(c"scaledValueForValue:"),base)+0.5)
+    if cap>0.0 { std.f64.min(s,cap) } else { s }
+}
+
+/// A symbol at its own size. Scaling it to fit a box would make a narrow arrow as tall as a book.
+pub fn reader_symbol_view(parent:native.Obj,image:native.Obj,x:f64,y:f64,h:f64,rgb:u64) -> f64 needs { native.Apple } {
+    let w=native.Apple.dimensions(image,native.Apple.sel(c"size")).w
+    let v=native.view(.Image,native.frame(x,y,w,h))
+    native.set(v,c"setImage:",image)
+    native.set(v,c"setTintColor:",native.color(rgb))
+    native.set(v,c"setContentMode:",native.num(4))
+    native.set(v,c"setIsAccessibilityElement:",native.nil())
+    native.set(v,c"setUserInteractionEnabled:",native.nil())
+    native.add(parent,v)
+    place(v,x,y,w,h)
+    w
+}
+
+/// The caller dims a disabled button, so UIKit must not dim its symbol a second time.
+/// The system's track, fixed for the paper: over a sheet's glass the dynamic color turns darker.
+pub fn reader_track_color(p:native.Palette) -> native.Obj needs { native.Apple } {
+    let shade=native.send(native.Apple.cls(c"UITraitCollection"),c"traitCollectionWithUserInterfaceStyle:",native.num(if native.dark(p) { 2 } else { 1 }))
+    native.send(native.get(native.Apple.cls(c"UIColor"),c"systemFillColor"),c"resolvedColorWithTraitCollection:",shade)
+}
+
+pub fn reader_button_symbol(b:native.Obj,image:native.Obj) needs { native.Apple } {
+    for state in [0u64,2] { let _=native.msg_two(b,native.Apple.sel(c"setImage:forState:"),image,native.num(state)) }
+}
+
+/// `measured_font`, with digits of one width when the face ends in "+digits".
+pub fn reader_font(face:str,size:f64) -> native.Obj needs { native.Apple } {
+    if !face.ends_with("+digits") { return measured_font(face,size) }
+    let font=measured_font(face.replace("+digits",""),size)
+    let feature=native.make(c"NSMutableDictionary")
+    native.put(feature,"CTFeatureTypeIdentifier",native.number(6.0))
+    native.put(feature,"CTFeatureSelectorIdentifier",native.number(0.0))
+    let features=native.make(c"NSMutableArray")
+    native.set(features,c"addObject:",feature)
+    let attributes=native.make(c"NSMutableDictionary")
+    native.put(attributes,"NSCTFontFeatureSettingsAttribute",features)
+    let descriptor=native.send(native.get(font,c"fontDescriptor"),c"fontDescriptorByAddingAttributes:",attributes)
+    native.Apple.font(native.platform(c"NSFont",c"UIFont"),native.Apple.sel(c"fontWithDescriptor:size:"),descriptor,size)
+}
+
+pub fn reader_symbol(name:str,face:str,size:f64) -> native.Obj needs { native.Apple } {
+    let cfg=native.send(native.Apple.cls(c"UIImageSymbolConfiguration"),c"configurationWithFont:",measured_font(face,size))
+    native.msg_two(native.Apple.cls(c"UIImage"),native.Apple.sel(c"systemImageNamed:withConfiguration:"),native.string(name),cfg)
+}
+
+pub fn reader_measure_label(text:str,face:str,size:f64,width:f64,lines:u64) -> native.Size needs { native.Apple } {
+    let v=native.view(.Text,native.frame(0.0,0.0,width,20.0))
+    native.set(v,c"setText:",native.string(text))
+    native.set(v,c"setFont:",reader_font(face,size))
+    native.set(v,c"setNumberOfLines:",native.num(lines))
+    native.Apple.fit(v,native.Apple.sel(c"sizeThatFits:"),native.Size { w:width,h:10000.0 })
+}
+
+pub fn reader_text_label(parent:native.Obj,r:native.Rect,title:str,face:str,size:f64,rgb:u64,lines:u64,align:u64) -> native.Obj needs { native.Apple } {
+    let v=native.view(.Text,r)
+    native.set(v,c"setText:",native.string(title))
+    native.set(v,c"setFont:",reader_font(face,size))
+    native.set(v,c"setTextColor:",native.color(rgb))
+    native.set(v,c"setNumberOfLines:",native.num(lines))
+    native.set(v,c"setTextAlignment:",native.num(align))
+    native.set(v,c"setLineBreakMode:",native.num(if lines==1 { 4 } else { 0 }))
+    native.add(parent,v)
+    place(v,r.x,r.y,r.w,r.h)
+    v
+}
+
+pub fn reader_setting_text(parent:native.Obj,r:native.Rect,title:str,align:u64,rgb:u64) needs { native.Apple } {
+    let label=native.label(parent,r,title,"Inter-Regular",15.0,rgb)
+    native.set(label,c"setTextAlignment:",native.num(align))
+    native.set(label,c"setAdjustsFontSizeToFitWidth:",native.num(1))
+    native.set(label,c"setIsAccessibilityElement:",native.nil())
+}
+
+pub fn reader_step(root:native.Obj,page:native.Obj,p:native.Palette,w:f64,y:f64,i:u64,type:native.Typography) needs { native.Apple } {
+    let _=reader_step_row(root,page,p,w,y,i,type,17.0,21,175)
+}
+
+pub fn reader_step_row(root:native.Obj,page:native.Obj,p:native.Palette,w:f64,y:f64,i:u64,type:native.Typography,
+    scale_size:f64,raw_size:u64,raw_spacing:u64) -> f64 needs { native.Apple } {
+    let name=if i==0 { "Size" } else { "Line height" }
+    let current=reader_measurement(type,i==1)
+    if !native.phone() {
+        reader_label(page,p,native.frame(20.0,y,w-136.0,44.0),"","$name    $current",15.0)
+        for j in 0u64..2 {
+            let b=reader_button(root,page,p,native.frame(w-100.0+j.to_f64()*46.0,y,44.0,44.0),"",if j==0 { "−" } else { "+" },229+i*2+j)
+            native.identify(b,"",if j==0 { "Decrease $name" } else { "Increase $name" })
+        }
+        return 48.0
+    }
+    let body_pt=reader_scaled_pt(15.0,0.0)
+    let is_ax=reader_large_type(scale_size)
+    let pad_v=if is_ax { 12.0 } else { 4.0 }
+    let inner_w=w-40.0
+    let name_fit=reader_measure_label(name,"Inter-Regular",body_pt,10000.0,1)
+    let val_fit=reader_measure_label(current,"Inter-Regular",body_pt,10000.0,1)
+    let stacked=name_fit.w+12.0+std.f64.max(36.0,val_fit.w)+12.0+88.0>inner_w
+    let can_dec=if i==0 { raw_size>15 } else { raw_spacing>120 }
+    let can_inc=if i==0 { raw_size<32 } else { raw_spacing<220 }
+    let sym_pt=std.f64.min(body_pt,24.0)
+    let clear=native.get(native.Apple.cls(c"UIColor"),c"clearColor")
+    let row_h=if stacked {
+        let name_h=reader_measure_label(name,"Inter-Regular",body_pt,inner_w,0).h
+        let val_h=std.f64.max(44.0,val_fit.h)
+        std.f64.max(48.0,pad_v*2.0+name_h+4.0+val_h)
+    } else {
+        std.f64.max(48.0,pad_v*2.0+std.f64.max(36.0,std.f64.max(name_fit.h,val_fit.h)))
+    }
+    let btn_y=if stacked { y+row_h-pad_v-44.0 } else { y+(row_h-44.0)/2.0 }
+    let row=native.view(.Button,native.frame(20.0,y,if stacked { inner_w-88.0 } else { inner_w-88.0 },row_h))
+    native.set(row,c"setBackgroundColor:",clear)
+    native.action(row,root,c"act:")
+    native.set(row,c"setTag:",native.num(230+i*2))
+    native.identify(row,if i==0 { "size" } else { "line-height" },name)
+    native.set(row,c"setAccessibilityValue:",native.string(current))
+    native.add(page,row)
+    place(row,20.0,y,inner_w-88.0,row_h)
+    if stacked {
+        let name_h=reader_measure_label(name,"Inter-Regular",body_pt,inner_w,0).h
+        let nl=reader_text_label(page,native.frame(20.0,y+pad_v,inner_w,name_h),name,"Inter-Regular",body_pt,p.ink,0,0)
+        native.set(nl,c"setIsAccessibilityElement:",native.nil())
+        native.set(nl,c"setUserInteractionEnabled:",native.nil())
+        let vl=reader_text_label(row,native.frame(0.0,row_h-pad_v-44.0,inner_w-96.0,44.0),current,"Inter-Regular",body_pt,p.muted,1,0)
+        native.set(vl,c"setIsAccessibilityElement:",native.nil())
+        native.set(vl,c"setUserInteractionEnabled:",native.nil())
+    } else {
+        let val_w=std.f64.max(36.0,val_fit.w+4.0)
+        let nl=reader_text_label(row,native.frame(0.0,0.0,inner_w-88.0-val_w-12.0,row_h),name,"Inter-Regular",body_pt,p.ink,1,0)
+        native.set(nl,c"setIsAccessibilityElement:",native.nil())
+        native.set(nl,c"setUserInteractionEnabled:",native.nil())
+        let vl=reader_text_label(row,native.frame(inner_w-88.0-val_w-8.0,0.0,val_w,row_h),current,"Inter-Regular",body_pt,p.muted,1,2)
+        native.set(vl,c"setIsAccessibilityElement:",native.nil())
+        native.set(vl,c"setUserInteractionEnabled:",native.nil())
+    }
+    for j in 0u64..2 {
+        let enabled=if j==0 { can_dec } else { can_inc }
+        let bx=w-20.0+16.0-88.0+j.to_f64()*44.0
+        let b=native.view(.Button,native.frame(bx,btn_y,44.0,44.0))
+        native.set(b,c"setBackgroundColor:",clear)
+        reader_button_symbol(b,reader_symbol(if j==0 { "minus" } else { "plus" },"Inter-Medium",sym_pt))
+        native.set(b,c"setTintColor:",native.color(p.ink))
+        alpha(b,if enabled { 1.0 } else { native.OPACITY_DISABLED })
+        if !enabled { native.set(b,c"setEnabled:",native.nil()) }
+        native.action(b,root,c"act:")
+        native.set(b,c"setTag:",native.num(229+i*2+j))
+        native.identify(b,"",if j==0 { "Decrease $name" } else { "Increase $name" })
+        native.add(page,b)
+        place(b,bx,btn_y,44.0,44.0)
+    }
+    row_h
+}
+
+/// Six papers share one row, or three to a row with a gap between them.
+pub fn reader_swatch_column(w:f64,columns:u64,i:u64) -> (f64,f64) {
+    let gap=if columns==3 { 8.0 } else { 0.0 }
+    let width=(w-40.0-gap*(columns-1).to_f64())/columns.to_f64()
+    (20.0+(width+gap)*(i%columns).to_f64(),width)
+}
+
+pub fn reader_swatch(root:native.Obj,page:native.Obj,p:native.Palette,w:f64,y:f64,i:u64,columns:u64,name:str,active:bool) needs { native.Apple } {
+    let (x,width)=reader_swatch_column(w,columns,i)
+    let cap_pt=reader_scaled_pt(10.5,0.0)
+    let cap_h=reader_measure_label(name,"Inter-SemiBold",cap_pt,width,1).h
+    let total_h=56.0+cap_h
+    let clear=native.get(native.Apple.cls(c"UIColor"),c"clearColor")
+    let b=native.view(.Button,native.frame(x,y,width,total_h))
+    native.set(b,c"setBackgroundColor:",clear)
+    native.action(b,root,c"act:")
+    native.set(b,c"setTag:",native.num(220+i))
+    native.identify(b,"tone-${name.lower()}",name)
+    native.set(b,c"setSelected:",native.num(if active { 1 } else { 0 }))
+    if active {
+        native.set(b,c"setAccessibilityTraits:",native.num(native.get(b,c"accessibilityTraits").bits()|4))
+    }
+    native.add(page,b)
+    place(b,x,y,width,total_h)
+    let t=core.appearance.Appearance { mode:core.appearance.modes()[i+2] }.tokens()
+    let cx=width/2.0-22.0
+    let circle=native.box(b,native.frame(cx,5.0,44.0,44.0),if i==0 { native.LIGHT.ground } else { t.ground.to_u64() },22.0)
+    native.set(circle,c"setUserInteractionEnabled:",native.nil())
+    native.set(circle,c"setIsAccessibilityElement:",native.nil())
+    native.set(circle,c"setClipsToBounds:",native.num(1))
+    if i==0 {
+        let right=native.box(circle,native.frame(22.0,0.0,22.0,44.0),native.DARK.ground,0.0)
+        native.set(right,c"setUserInteractionEnabled:",native.nil())
+        native.set(right,c"setIsAccessibilityElement:",native.nil())
+    }
+    if i==0 {
+        for n in 0u64..2 {
+            let rgb=if n==0 { native.LIGHT.ink } else { native.DARK.ink }
+            let letter=reader_text_label(circle,native.frame(n.to_f64()*22.0,0.0,22.0,44.0),if n==0 { "A" } else { "a" },"SourceSerif4-Regular",15.0,rgb,1,if n==0 { 2 } else { 0 })
+            native.set(letter,c"setUserInteractionEnabled:",native.nil())
+            native.set(letter,c"setIsAccessibilityElement:",native.nil())
+        }
+    } else {
+        let letter=reader_text_label(circle,native.frame(0.0,0.0,44.0,44.0),"Aa","SourceSerif4-Regular",15.0,t.ink.to_u64(),1,1)
+        native.set(letter,c"setUserInteractionEnabled:",native.nil())
+        native.set(letter,c"setIsAccessibilityElement:",native.nil())
+    }
+    let border=native.view(.Box,native.frame(cx,5.0,44.0,44.0))
+    native.set(border,c"setUserInteractionEnabled:",native.nil())
+    native.set(border,c"setIsAccessibilityElement:",native.nil())
+    native.set(border,c"setBackgroundColor:",clear)
+    native.add(b,border)
+    let blayer=native.get(border,c"layer")
+    let _=native.Apple.scalar(blayer,native.Apple.sel(c"setCornerRadius:"),22.0)
+    let inner_color=if i==0 && native.dark(p) {
+        native.Apple.scalar(native.color(0xFFFFFF),native.Apple.sel(c"colorWithAlphaComponent:"),0.22)
+    } else { native.color(if i==0 { native.LIGHT.hairline } else { t.hairline.to_u64() }) }
+    native.set(blayer,c"setBorderColor:",native.get(inner_color,c"CGColor"))
+    let _=native.Apple.scalar(blayer,native.Apple.sel(c"setBorderWidth:"),1.0)
+    if active {
+        let ring=native.view(.Box,native.frame(width/2.0-26.0,1.0,52.0,52.0))
+        native.set(ring,c"setUserInteractionEnabled:",native.nil())
+        native.set(ring,c"setIsAccessibilityElement:",native.nil())
+        native.set(ring,c"setBackgroundColor:",clear)
+        native.add(b,ring)
+        let rlayer=native.get(ring,c"layer")
+        let _=native.Apple.scalar(rlayer,native.Apple.sel(c"setCornerRadius:"),26.0)
+        native.set(rlayer,c"setBorderColor:",native.get(native.color(native.navigation(p)),c"CGColor"))
+        let _=native.Apple.scalar(rlayer,native.Apple.sel(c"setBorderWidth:"),2.0)
+    }
+    let lbl=reader_text_label(b,native.frame(0.0,56.0,width,cap_h),name,if active { "Inter-SemiBold" } else { "Inter-Medium" },cap_pt,if active { native.navigation(p) } else { p.muted },1,1)
+    native.set(lbl,c"setAdjustsFontSizeToFitWidth:",native.num(1))
+    native.set(lbl,c"setUserInteractionEnabled:",native.nil())
+    native.set(lbl,c"setIsAccessibilityElement:",native.nil())
+}
+
+test "reading panel reports rendered point size and leading at the chosen scale" {
+    let normal=native.typography(21.0,175.0,true)
+    assert reader_measurement(normal,false)=="19"
+    assert reader_measurement(normal,true)=="1.65"
+    assert reader_measurement(native.typography(32.0,175.0,true),false)=="29"
+    assert reader_measurement(native.typography(21.0,205.0,false),true)=="2.05"
+}
+
+test "sheet detents match Swift across papers, notes and dynamic type" {
+    let base = SheetMetrics { mode:200, chapters:2, marks:0, article:false, has_source:false, is_library:false, is_note:false, note_height:0.0, type_size:17.0 }
+    // Contents: clamped between 172 and 340
+    assert reader_sheet_detent(base)==(172.0,false,false)
+    let c4 = base; c4.chapters = 4
+    assert reader_sheet_detent(c4)==(252.0,false,false)
+    let c10 = base; c10.chapters = 10
+    assert reader_sheet_detent(c10)==(340.0,false,false)
+    // Reading details: compact at standard size, large-only at accessibility size
+    let d0 = SheetMetrics { mode:204, chapters:1, marks:0, article:true, has_source:true, is_library:false, is_note:false, note_height:0.0, type_size:17.0 }
+    assert reader_sheet_detent(d0)==(278.0,false,false)
+    let d2 = d0; d2.marks = 2
+    assert reader_sheet_detent(d2)==(390.0,false,false)
+    let dax = d0; dax.type_size = 26.0
+    assert reader_sheet_detent(dax)==(278.0,true,false)
+    // Appearance: 404 undimmed at large, 416 undimmed at xl, large-only dimmed at xxxl+
+    let a0 = SheetMetrics { mode:21, chapters:1, marks:0, article:true, has_source:false, is_library:false, is_note:false, note_height:0.0, type_size:17.0 }
+    assert reader_sheet_detent(a0)==(404.0,false,true)
+    let axl = a0; axl.type_size = 19.0
+    assert reader_sheet_detent(axl)==(416.0,false,true)
+    let axxxl = a0; axxxl.type_size = 22.0
+    assert reader_sheet_detent(axxxl)==(416.0,true,false)
+    // Reference: note clamps [150,350]; page uses system medium (0.0); xxxl+ uses large-only
+    let r_short = SheetMetrics { mode:206, chapters:1, marks:0, article:true, has_source:false, is_library:false, is_note:true, note_height:40.0, type_size:17.0 }
+    assert reader_sheet_detent(r_short)==(150.0,false,false)
+    let r_mid = r_short; r_mid.note_height = 160.0
+    assert reader_sheet_detent(r_mid)==(224.0,false,false)
+    let r_tall = r_short; r_tall.note_height = 400.0
+    assert reader_sheet_detent(r_tall)==(350.0,false,false)
+    let r_page = r_short; r_page.is_note = false
+    assert reader_sheet_detent(r_page)==(0.0,false,false)
+    let r_xxxl = r_mid; r_xxxl.type_size = 22.0
+    assert reader_sheet_detent(r_xxxl)==(0.0,true,false)
+}
+
+test "header helpers handle short place fallback, capped fonts and all paper chrome styles" {
+    assert reader_place_short("Where I Lived, and What I Lived For · 12%")=="12%"
+    assert reader_place_short("Economy · 100%")=="100%"
+    assert reader_place_short("5 min left")=="5 min left"
+    assert reader_place_fonts(17.0)==(15.0,13.0)
+    assert reader_place_fonts(53.0)==reader_place_fonts(21.0)
+    // Night paper in Light app appearance overrides bar & nav to Dark
+    assert reader_chrome_style(ChromeContext { tone:1, paper_tone:5, chrome_dark:true, reading:true, match_paper:false })==(2,true)
+    // Sepia paper in Dark app appearance overrides bar & nav to Light
+    assert reader_chrome_style(ChromeContext { tone:2, paper_tone:2, chrome_dark:false, reading:true, match_paper:false })==(1,false)
+    // Auto paper in System appearance never forces nav override
+    assert reader_chrome_style(ChromeContext { tone:0, paper_tone:0, chrome_dark:false, reading:true, match_paper:false })==(0,false)
+    assert reader_chrome_style(ChromeContext { tone:0, paper_tone:0, chrome_dark:true, reading:true, match_paper:false })==(0,true)
+    // Leaving Night to list without match_paper restores Light
+    assert reader_chrome_style(ChromeContext { tone:1, paper_tone:5, chrome_dark:false, reading:false, match_paper:false })==(1,false)
+    // Leaving Night to list WITH match_paper keeps Dark
+    assert reader_chrome_style(ChromeContext { tone:1, paper_tone:5, chrome_dark:true, reading:false, match_paper:true })==(2,true)
+    // Active segment color mixes in dark mode and stays surface in light
+    assert reader_segment_fill(native.LIGHT)==native.LIGHT.surface
+    assert reader_segment_fill(native.DARK)!=native.DARK.surface
+}

@@ -1,0 +1,314 @@
+/// What a writer should find after a sync that went wrong part of the way.
+namespace app
+
+/// One sync as the app runs it: `perform` opens a new client off the main thread, then
+/// `apply_delivery` applies the drafts before it opens the library.
+priv fn app_pass(dir: str) needs { sync.Transport, host.Secrets, host.Hash, host.Random, std.sys.Random, books.import.PdfParser, books.import.ArticleParser, books.import.ImageFetcher, std.sys.Fs, std.sys.Clock } fails { sync.ClientError } {
+    let client = sync.SyncClient.open_fake(dir, "mac")
+    let pending = client.fetch()?
+    let _ = apply_drafts(mut client, mut pending, SyncDraft { id: "", open: false })?
+    let lib = open_library("$dir/library") ?? fail sync.ClientError.Io { message: "Couldn’t open the library." }
+    let _ = client.apply_library(mut pending, mut lib)?
+}
+
+priv fn live_docs(server: sync.Fake) -> Vec<str> needs { std.sys.Fs } {
+    server.with { s =>
+        let out: Vec<str> = []
+        for k in s.documents.keys_view() {
+            if s.documents.get_view(k) is .Some(d) { if !d.deleted { out.push("$k=${d.text}") } }
+        }
+        out.sort()
+        out
+    }
+}
+
+test "a library that can't be opened makes no copies of the draft" {
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(901u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, NoPDF, importing.Article } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-review-a")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let docs = core.documents.Documents.new(dir)
+        sign_in_fake(sync.SyncClient.open_fake(dir, "mac"))?
+        docs.write("a", "Draft 0")?
+        app_pass(dir)?
+        std.sys.Fs.create_dir_mode("$dir/library", 0o755u32) ?? {}
+        std.sys.write_text("$dir/library/library.json", "{")?
+        for n in 1u64..=5 {
+            docs.write("a", "Draft $n")?
+            let _ = try app_pass(dir)
+        }
+        assert live_docs(server) == ["a=Draft 5"]
+        // Another device's edit still arrives.
+        server.with { mut s =>
+            let d = s.documents.get_cloned("a") ?? sync.FakeDoc {}
+            d.version += 1
+            d.text = "From the phone"
+            s.documents.insert("a", d)
+        }
+        let _ = try app_pass(dir)
+        assert docs.read("a")? == "From the phone"
+    }
+}
+
+test "a full disk that takes the draft but not sync.json makes no copies" {
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(902u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, NoPDF, importing.Article } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-review-a2")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let docs = core.documents.Documents.new(dir)
+        sign_in_fake(sync.SyncClient.open_fake(dir, "mac"))?
+        docs.write("a", "Draft 0")?
+        app_pass(dir)?
+        std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { watch_prefix: dir.clone(), deny_path: ".sync.json." } }
+        for n in 1u64..=5 {
+            docs.write("a", "Draft $n")?
+            let _ = provide { FaultFs(ctrl) } { try app_pass(dir) }
+        }
+        let live = live_docs(server)
+        assert live.len() == 1
+    }
+}
+
+@overflow(wrap)
+priv fn review_next(mut s: u64) -> u64 {
+    s = s * 6364136223846793005u64 + 1442695040888963407u64
+    s >> 33u64
+}
+
+priv struct Cut { left: u64 = 0, after: bool = false, on: bool = false }
+
+/// Drops one request, before or after the server takes it, and every one after it.
+priv layer CutTransport(fake: sync.Fake, cut: std.sync.Shared<std.sync.Mutex<Cut>>): sync.Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: sync.Method, url: str, headers: [host.Header], _type: Option<str>, body: [u8]) -> sync.Response fails { sync.Error } {
+        let how = std.sync.Shared.with_mutex(cut) { mut c =>
+            if !c.on { return 0u8 }
+            if c.left == 0 { return 1u8 }
+            c.left -= 1
+            if c.left == 0 && c.after { 2u8 } else { 0u8 }
+        }
+        if how == 1u8 { fail sync.Error.Offline }
+        let r = sync.fake_handle_request(fake, method, url, headers, body)?
+        if how == 2u8 { fail sync.Error.Offline }
+        r
+    }
+}
+
+/// Two devices with real folders. Each sync may lose the network at any request (before or after
+/// the server takes it), or die or fill the disk at any write; the writer may edit or delete
+/// between a fetch and its apply; a draft may be unreadable during a sync.
+priv fn review_storm(seed0: u64, steps: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Env } fails { sync.ClientError, std.sys.IoError, std.Malformed, sync.Error } {
+    let seed = seed0
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(seed0)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    let cut = std.sync.Shared.new_mutex(Cut {})
+    defer std.sync.Shared.release_mutex(move cut)
+    provide { host.PureHash, core.store.MemoryKeys(keys), sync.TestRandom(rng), CutTransport(server, cut), books.import.NoImages, NoPDF, importing.Article } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-review-storm")?
+        defer { let _ = try temp.close() }
+        let dirs: Vec<str> = ["${temp.path()}/mac", "${temp.path()}/phone"]
+        for d in dirs { std.sys.Fs.create_dir_mode(d, 0o755u32)? }
+        sign_in_fake(sync.SyncClient.open_fake(dirs[0], "mac"))?
+        let kept: Set<str> = Set.new()
+        let written: u64 = 0
+        let log: Vec<str> = []
+        for _ in 0u64..steps {
+            let d = review_next(mut seed) % 2
+            let dir = dirs[d].clone()
+            let docs = core.documents.Documents.new(dir)
+            let what = review_next(mut seed) % 10
+            if what < 4 {
+                review_touch(docs, mut seed, mut written, mut kept, mut log, d)?
+                continue
+            }
+            // Which fault this sync meets.
+            let fault = review_next(mut seed) % 6
+            let at = 1 + review_next(mut seed) % 8
+            let hidden = ""
+            if fault == 1 || fault == 2 {
+                std.sync.Shared.with_mutex(cut) { mut c => c = Cut { left: at, after: fault == 2, on: true } }
+            } else if fault == 3 {
+                let list = docs.list()
+                if !list.is_empty() { hidden = list[review_next(mut seed) % list.len()].id.clone() }
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { watch_prefix: dir.clone(), deny_path: if hidden.is_empty() { "" } else { "/$hidden.md" } } }
+            }
+            log.push("d$d sync fault=$fault at=$at $hidden")
+            let client = sync.SyncClient.open_fake(dir, if d == 0 { "mac" } else { "phone" })
+            let got = provide { FaultFs(ctrl) } { try client.fetch() }
+            std.sync.Shared.with_mutex(cut) { mut c => c = Cut {} }
+            if got is .Ok(p) {
+                let pending = p
+                // Typing or deleting while the sync is away.
+                if review_next(mut seed) % 3 == 0 && fault != 3 {
+                    review_touch(docs, mut seed, mut written, mut kept, mut log, d)?
+                }
+                if fault >= 4 {
+                    std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { watch_prefix: dir.clone(), kind: if fault == 4 { .CrashAfter } else { .DiskFull }, target_op: at } }
+                }
+                if review_next(mut seed) % 12 != 0 {
+                    let lib = open_library("$dir/library")?
+                    let r = provide { FaultFs(ctrl) } { try client.apply(mut pending, mut lib, .None, []) }
+                    if r is .Err(_) { log.push("apply failed") }
+                } else { log.push("quit before apply") }
+            } else { log.push("fetch failed") }
+            std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState {} }
+        }
+        for _ in 0u64..4 {
+            for d in dirs {
+                    app_pass(d)?
+            }
+        }
+        let ends: Vec<Vec<str>> = []
+        for d in dirs {
+            let docs = core.documents.Documents.new(d)
+            let t: Vec<str> = []
+            for x in docs.list() { t.push(docs.read(x.id)?) }
+            t.sort()
+            ends.push(t)
+        }
+        let lost: Vec<str> = []
+        for k in kept.items_view() { if !ends[0].contains(k) { lost.push(k.clone()) } }
+        if ends[0] != ends[1] || !lost.is_empty() {
+            let story = ""
+            for l in log { story.push("$l; ") }
+            return "seed $seed0 lost ${lost} mac=${ends[0]} phone=${ends[1]}: $story"
+        }
+        ""
+    }
+}
+
+priv fn review_touch(docs: core.documents.Documents, mut seed: u64, mut written: u64, mut kept: Set<str>, mut log: Vec<str>, d: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let id = "doc${review_next(mut seed) % 4}"
+    let old = try docs.read(id)
+    if old is .Ok(t) { let _ = kept.remove(t) }
+    if old.is_ok() && review_next(mut seed) % 4 == 0 {
+        docs.remove(id)?
+        log.push("d$d removes $id")
+        return
+    }
+    written += 1
+    let text = "text $written"
+    docs.write(id, text.clone())?
+    let _ = kept.insert(text.clone())
+    log.push("d$d writes $id = $text")
+}
+
+test "two devices, crashes, lost answers, full disks and unreadable drafts lose no text" {
+    provide { std.sys.Host } {
+        for n in 0u64..100 { assert review_storm(0x51f0_0000u64 + n * 7919, 40)? == "" }
+    }
+}
+
+test "a sign-out while a sync is away makes no copy after signing in again" {
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(903u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, NoPDF, importing.Article } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-review-a3")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let docs = core.documents.Documents.new(dir)
+        sign_in_fake(sync.SyncClient.open_fake(dir, "mac"))?
+        docs.write("a", "Draft 0")?
+        app_pass(dir)?
+        docs.write("a", "Draft 1")?
+        let client = sync.SyncClient.open_fake(dir, "mac")
+        let pending = client.fetch()?
+        client.sign_out()?
+        let lib = open_library("$dir/library")?
+        let _ = try apply_with_writer(mut client, mut pending, mut lib, SyncDraft { id: "", open: false })
+        docs.write("a", "Draft 2")?
+        sign_in_fake(sync.SyncClient.open_fake(dir, "mac"))?
+        app_pass(dir)?
+        assert live_docs(server) == ["a=Draft 2"]
+    }
+}
+
+/// A server whose library can't be read for now, though it takes documents.
+priv layer NoLibrary(fake: sync.Fake): sync.Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: sync.Method, url: str, headers: [host.Header], _type: Option<str>, body: [u8]) -> sync.Response fails { sync.Error } {
+        if url.ends_with("/v1/library") { fail sync.Error.Offline }
+        sync.fake_handle_request(fake, method, url, headers, body)?
+    }
+}
+
+test "a sync that stops after the server took an edit makes no copy" {
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(905u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, NoPDF, importing.Article } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-review-c")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let docs = core.documents.Documents.new(dir)
+        sign_in_fake(sync.SyncClient.open_fake(dir, "mac"))?
+        docs.write("a", "Draft 0")?
+        app_pass(dir)?
+        for n in 1u64..=5 {
+            docs.write("a", "Draft $n")?
+            let _ = provide { NoLibrary(server) } { try app_pass(dir) }
+        }
+        app_pass(dir)?
+        assert live_docs(server).len() == 1
+    }
+}
+
+test "after a server loss a stale device does not replace the newer draft" {
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(906u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, NoPDF, importing.Article } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-review-d")?
+        defer { let _ = try temp.close() }
+        let mac = "${temp.path()}/mac"
+        let phone = "${temp.path()}/phone"
+        for d in [mac.clone(), phone.clone()] { std.sys.Fs.create_dir_mode(d, 0o755u32)? }
+        sign_in_fake(sync.SyncClient.open_fake(mac, "mac"))?
+        let on_mac = core.documents.Documents.new(mac)
+        let on_phone = core.documents.Documents.new(phone)
+        on_mac.write("a", "First")?
+        app_pass(mac)?
+        app_pass(phone)?
+        // An hour of writing on the Mac, while the phone is away.
+        on_mac.write("a", "First, and an hour of writing")?
+        app_pass(mac)?
+        server.with { mut s => s.documents = Map.new() }
+        // The phone comes back before the Mac does, and a line is added there twice.
+        app_pass(phone)?
+        on_phone.write("a", "First, one line")?
+        app_pass(phone)?
+        app_pass(mac)?
+        app_pass(phone)?
+        let all: Vec<str> = []
+        for d in on_mac.list() { all.push(on_mac.read(d.id)?) }
+        assert all.contains("First, and an hour of writing")
+    }
+}

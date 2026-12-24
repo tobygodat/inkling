@@ -1,0 +1,641 @@
+/// Text, HTML entity, URL, and attribute helpers ported from `server/src/feed-text.ts`
+/// and `server/src/fetch.ts`.
+namespace feeds.text
+
+/// Matches JavaScript `String.prototype.trim()` / `\s` whitespace code points.
+pub fn is_js_ws_scalar(cp: u32) -> bool {
+    if cp == 0x20u32 || (cp >= 0x09u32 && cp <= 0x0du32) {
+        return true
+    }
+    if cp < 0x80u32 {
+        return false
+    }
+    cp == 0xa0u32
+        || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200au32)
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+        || cp == 0x202fu32
+        || cp == 0x205fu32
+        || cp == 0x3000u32
+        || cp == 0xfeffu32
+}
+
+/// Trims JavaScript `\s` whitespace from both ends of `s`, returning a borrowed view.
+pub fn js_trim_view(s: view str) -> view str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n {
+        let b = s.byte(start)
+        if b < 0x80u8 {
+            if b == ' ' || (b >= 9u8 && b <= 13u8) {
+                start += 1
+                continue
+            }
+            break
+        }
+        let dec = std.text.decode_char(s, start)
+        if is_js_ws_scalar(dec.c) {
+            start += dec.len
+            continue
+        }
+        break
+    }
+
+    let end = n
+    while end > start {
+        let b = s.byte(end - 1)
+        if b < 0x80u8 {
+            if b == ' ' || (b >= 9u8 && b <= 13u8) {
+                end -= 1
+                continue
+            }
+            break
+        }
+        let prev = s.floor_char_boundary(end - 1)
+        let dec = std.text.decode_char(s, prev)
+        if is_js_ws_scalar(dec.c) {
+            end = prev
+            continue
+        }
+        break
+    }
+    s[start..end]
+}
+
+pub fn js_trim(s: str) -> str {
+    js_trim_view(s).to_owned()
+}
+
+/// Matches `feed-text.ts:fastTrim`: skips trim when both boundary bytes are `> 32` (ASCII).
+/// Wait: for UTF-8 strings, a non-ASCII char starts with a byte >= 0xC2 (> 32) and ends with
+/// a byte >= 0x80 (> 32), which matches JS `charCodeAt(0) > 32 && charCodeAt(len - 1) > 32`!
+pub fn fast_trim_view(s: view str) -> view str {
+    let n = s.len()
+    if n > 0 && s.byte(0) > 32u8 && s.byte(n - 1) > 32u8 {
+        return s
+    }
+    js_trim_view(s)
+}
+
+pub fn fast_trim(s: str) -> str {
+    fast_trim_view(s).to_owned()
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+fn hex_val(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10u8).to_u32() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10u8).to_u32() }
+    0u32
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+fn eq_lower_slice(s: [u8], from: u64, to: u64, lit: str) -> bool {
+    if to - from != lit.len() {
+        return false
+    }
+    for i in 0..lit.len() {
+        if ascii_lower(s[from + i]) != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Decodes XML/HTML character entities used by `feed-text.ts:decodeEntities`:
+/// `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&nbsp;` (as ASCII space), `&#NNN;`, `&#xHHH;`.
+pub fn decode_entities(raw: str) -> str {
+    let bytes: [u8] = raw
+    let n = bytes.len()
+    let first_amp = std.bytes.find_byte(bytes, 0, n, '&')
+    if first_amp == n {
+        return raw.clone()
+    }
+
+    let out = std.text.Builder.with_capacity(n)
+    let pos: u64 = 0
+    let amp = first_amp
+    while amp < n {
+        if amp > pos {
+            out.push_str(raw[pos..amp])
+        }
+        let p = amp + 1
+        let decoded = false
+        if p < n {
+            if bytes[p] == '#' {
+                let q = p + 1
+                if q < n && (bytes[q] == 'x' || bytes[q] == 'X') {
+                    q += 1
+                    let d_start = q
+                    let code: u64 = 0
+                    let overflow = false
+                    while q < n && is_ascii_hex(bytes[q]) {
+                        if code <= 0x10ffffu64 {
+                            code = code * 16 + hex_val(bytes[q]).to_u64()
+                        } else {
+                            overflow = true
+                        }
+                        q += 1
+                    }
+                    if q > d_start && q < n && bytes[q] == ';' {
+                        if !overflow && code > 0 && code <= 0x10ffffu64 && (code < 0xd800u64 || code > 0xdfffu64) {
+                            let _ = out.push_scalar(code.to_u32())
+                            pos = q + 1
+                            decoded = true
+                        }
+                    }
+                } else {
+                    let d_start = q
+                    let code: u64 = 0
+                    let overflow = false
+                    while q < n && is_ascii_digit(bytes[q]) {
+                        if code <= 0x10ffffu64 {
+                            code = code * 10 + (bytes[q] - '0').to_u64()
+                        } else {
+                            overflow = true
+                        }
+                        q += 1
+                    }
+                    if q > d_start && q < n && bytes[q] == ';' {
+                        if !overflow && code > 0 && code <= 0x10ffffu64 && (code < 0xd800u64 || code > 0xdfffu64) {
+                            let _ = out.push_scalar(code.to_u32())
+                            pos = q + 1
+                            decoded = true
+                        }
+                    }
+                }
+            } else if is_ascii_alpha(bytes[p]) {
+                let q = p
+                while q < n && is_ascii_alpha(bytes[q]) {
+                    q += 1
+                }
+                if q < n && bytes[q] == ';' {
+                    if eq_lower_slice(bytes, p, q, "amp") {
+                        out.push_byte('&')
+                        pos = q + 1
+                        decoded = true
+                    } else if eq_lower_slice(bytes, p, q, "lt") {
+                        out.push_byte('<')
+                        pos = q + 1
+                        decoded = true
+                    } else if eq_lower_slice(bytes, p, q, "gt") {
+                        out.push_byte('>')
+                        pos = q + 1
+                        decoded = true
+                    } else if eq_lower_slice(bytes, p, q, "quot") {
+                        out.push_byte('"')
+                        pos = q + 1
+                        decoded = true
+                    } else if eq_lower_slice(bytes, p, q, "apos") {
+                        out.push_byte('\'')
+                        pos = q + 1
+                        decoded = true
+                    } else if eq_lower_slice(bytes, p, q, "nbsp") {
+                        out.push_byte(' ')
+                        pos = q + 1
+                        decoded = true
+                    }
+                }
+            }
+        }
+        if !decoded {
+            out.push_byte('&')
+            pos = amp + 1
+        }
+        amp = std.bytes.find_byte(bytes, pos, n, '&')
+    }
+    if pos < n {
+        out.push_str(raw[pos..n])
+    }
+    out.finish()
+}
+
+/// Unwraps `<![CDATA[...]]>` runs or decodes XML entities, matching `feed-text.ts:unwrapValue`.
+pub fn unwrap_value(raw: str) -> str {
+    let trimmed: view str = fast_trim_view(raw)
+    let bytes: [u8] = trimmed
+    let n = bytes.len()
+    let cdata_start = std.bytes.find(bytes, 0, n, "<![CDATA[")
+    if cdata_start < n {
+        let out = std.text.Builder.with_capacity(n)
+        let pos: u64 = 0
+        let at = cdata_start
+        while at < n {
+            let close = std.bytes.find(bytes, at + 9, n, "]]>")
+            if close == n {
+                break
+            }
+            if at > pos {
+                out.push_str(trimmed[pos..at])
+            }
+            out.push_str(trimmed[at + 9..close])
+            pos = close + 3
+            at = std.bytes.find(bytes, pos, n, "<![CDATA[")
+        }
+        if pos < n {
+            out.push_str(trimmed[pos..n])
+        }
+        let joined = out.finish()
+        return js_trim(joined)
+    }
+    if std.bytes.find_byte(bytes, 0, n, '&') < n {
+        let decoded = decode_entities(trimmed.to_owned())
+        return js_trim(decoded)
+    }
+    trimmed.to_owned()
+}
+
+/// Strips HTML tags, decodes entities, and collapses whitespace (matches `feed-text.ts:stripTags`).
+pub fn strip_tags(html: str) -> str {
+    if html.is_empty() {
+        return ""
+    }
+    let bytes: [u8] = html
+    let n = bytes.len()
+    let first_lt = std.bytes.find_byte(bytes, 0, n, '<')
+    let plain = if first_lt == n {
+        html.clone()
+    } else {
+        let out = std.text.Builder.with_capacity(n)
+        let pos: u64 = 0
+        let lt = first_lt
+        while lt < n {
+            // Regex is `/<[^>]+>/gu`: requires at least one non-'>' char before '>'
+            let gt = std.bytes.find_byte(bytes, lt + 1, n, '>')
+            if gt == n {
+                break
+            }
+            // Look for another '<' inside; actually `[^>]+` matches `<` inside tags!
+            if gt > lt + 1 {
+                if lt > pos {
+                    out.push_str(html[pos..lt])
+                }
+                out.push_byte(' ')
+                pos = gt + 1
+                lt = std.bytes.find_byte(bytes, pos, n, '<')
+            } else {
+                // `<>` is not matched by `<[^>]+>`
+                lt = std.bytes.find_byte(bytes, lt + 1, n, '<')
+            }
+        }
+        if pos < n {
+            out.push_str(html[pos..n])
+        }
+        out.finish()
+    }
+
+    let pbytes: [u8] = plain
+    let pn = pbytes.len()
+    let decoded = if std.bytes.find_byte(pbytes, 0, pn, '&') < pn {
+        decode_entities(plain)
+    } else {
+        plain
+    }
+
+    let dbytes: [u8] = decoded
+    let dn = dbytes.len()
+    let needs_collapse = for i in 0..dn {
+        let b = dbytes[i]
+        if b == '\n' || b == '\t' || b == '\r' || (b == ' ' && i + 1 < dn && dbytes[i + 1] == ' ') {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_collapse {
+        return fast_trim(decoded)
+    }
+
+    let out = std.text.Builder.with_capacity(dn)
+    let in_ws = true
+    let idx: u64 = 0
+    while idx < dn {
+        let b = dbytes[idx]
+        if b < 0x80u8 {
+            if b == ' ' || (b >= 9u8 && b <= 13u8) {
+                if !in_ws {
+                    out.push_byte(' ')
+                    in_ws = true
+                }
+            } else {
+                out.push_byte(b)
+                in_ws = false
+            }
+            idx += 1
+        } else {
+            let dec = std.text.decode_char(decoded, idx)
+            if is_js_ws_scalar(dec.c) {
+                if !in_ws {
+                    out.push_byte(' ')
+                    in_ws = true
+                }
+            } else {
+                out.push_str(decoded[idx..idx + dec.len])
+                in_ws = false
+            }
+            idx += dec.len
+        }
+    }
+    let res = out.finish()
+    if res.len() > 0 && res.byte(res.len() - 1) == ' ' {
+        return res[0..res.len() - 1].clone()
+    }
+    res
+}
+
+fn is_word_char(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+fn is_unquoted_attr_char(b: u8) -> bool {
+    b != '"' && b != '\'' && b != '=' && b != '<' && b != '>' && b != '`'
+        && b != ' ' && (b < 9u8 || b > 13u8)
+}
+
+/// Extracts an HTML/XML tag attribute value (matches `feed-text.ts:attr`).
+pub fn attr(tag: str, name: str) -> Option<str> {
+    let bytes: [u8] = tag
+    let n = bytes.len()
+    let name_len = name.len()
+    if name_len == 0 || n < name_len + 2 {
+        return .None
+    }
+
+    let i: u64 = 0
+    while i + name_len <= n {
+        // Word boundary `\b` before ASCII attribute name
+        let boundary_ok = i == 0 || !is_word_char(bytes[i - 1])
+        if boundary_ok && eq_lower_slice(bytes, i, i + name_len, name) {
+            let p = i + name_len
+            // Skip JS `\s*`
+            while p < n {
+                let b = bytes[p]
+                if b < 0x80u8 {
+                    if b == ' ' || (b >= 9u8 && b <= 13u8) {
+                        p += 1
+                        continue
+                    }
+                    break
+                }
+                let dec = std.text.decode_char(tag, p)
+                if is_js_ws_scalar(dec.c) {
+                    p += dec.len
+                    continue
+                }
+                break
+            }
+            if p < n && bytes[p] == '=' {
+                p += 1
+                while p < n {
+                    let b = bytes[p]
+                    if b < 0x80u8 {
+                        if b == ' ' || (b >= 9u8 && b <= 13u8) {
+                            p += 1
+                            continue
+                        }
+                        break
+                    }
+                    let dec = std.text.decode_char(tag, p)
+                    if is_js_ws_scalar(dec.c) {
+                        p += dec.len
+                        continue
+                    }
+                    break
+                }
+                if p < n {
+                    if bytes[p] == '"' || bytes[p] == '\'' {
+                        let quote = bytes[p]
+                        let vstart = p + 1
+                        let vend = std.bytes.find_byte(bytes, vstart, n, quote)
+                        if vend < n {
+                            if vend == vstart {
+                                return .None
+                            }
+                            let decoded = decode_entities(tag[vstart..vend].clone())
+                            return .Some(js_trim(decoded))
+                        }
+                    } else if is_unquoted_attr_char(bytes[p]) {
+                        let vstart = p
+                        let vend = p
+                        while vend < n {
+                            let b = bytes[vend]
+                            if b < 0x80u8 {
+                                if !is_unquoted_attr_char(b) {
+                                    break
+                                }
+                                vend += 1
+                            } else {
+                                let dec = std.text.decode_char(tag, vend)
+                                if is_js_ws_scalar(dec.c) {
+                                    break
+                                }
+                                vend += dec.len
+                            }
+                        }
+                        if vend > vstart {
+                            let decoded = decode_entities(tag[vstart..vend].clone())
+                            return .Some(js_trim(decoded))
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Removes any `#fragment` after trimming, matching `server/src/fetch.ts:canonicalUrl`.
+pub fn canonical_url(raw: str) -> str {
+    let trimmed: view str = js_trim_view(raw)
+    let bytes: [u8] = trimmed
+    let hash = std.bytes.find_byte(bytes, 0, bytes.len(), '#')
+    if hash == bytes.len() {
+        return trimmed.to_owned()
+    }
+    trimmed[0..hash].clone()
+}
+
+fn is_simple_http_url(s: view str) -> bool {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let start: u64 = if s.starts_with("https://") {
+        8
+    } else if s.starts_with("http://") {
+        7
+    } else {
+        0
+    }
+    if start == 0 {
+        return false
+    }
+    let slash = std.bytes.find_byte(bytes, start, n, '/')
+    if slash == n || slash <= start {
+        return false
+    }
+    for i in start..n {
+        let c = bytes[i]
+        if c <= 32u8 || c == 35u8 || c == 92u8 || c >= 127u8 || (i < slash && c >= 65u8 && c <= 90u8) {
+            return false
+        }
+        if c == 47u8 && i + 1 < n && bytes[i + 1] == 46u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolves an optional feed link against `base` (matches `feed-text.ts:resolveOptionalUrl`).
+pub fn resolve_optional_url(raw: Option<str>, base: str) -> Option<str> {
+    let .Some(r) = raw else { return .None }
+    if r.is_empty() {
+        return .None
+    }
+    let trimmed: view str = fast_trim_view(r)
+    if is_simple_http_url(trimmed) {
+        return .Some(trimmed.to_owned())
+    }
+    let resolved = try {
+        std.url.resolve(base, trimmed.to_owned())?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    if resolved.scheme == "http" || resolved.scheme == "https" {
+        return .Some(canonical_url(resolved.text))
+    }
+    .None
+}
+
+/// Extracts hostname from a URL (matching `new URL(feedUrl).hostname`).
+pub fn url_hostname(raw: str) -> str {
+    let parsed = try {
+        std.url.parse(raw)?
+    } catch {
+        std.Malformed { .. } => return ""
+    }
+    parsed.host
+}
+
+fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    let sb: [u8] = s
+    eq_lower_slice(sb, 0, prefix.len(), prefix)
+}
+
+fn ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let sb: [u8] = s
+    eq_lower_slice(sb, s.len() - suffix.len(), s.len(), suffix)
+}
+
+fn is_private_ipv4(host: str) -> bool {
+    // Matches fetch.ts PRIVATE_IPV4:
+    // ^(127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)
+    if host.starts_with("127.") || host.starts_with("10.") || host.starts_with("0.")
+        || host.starts_with("169.254.") || host.starts_with("192.168.")
+    {
+        return true
+    }
+    if host.starts_with("172.") {
+        let dot2 = std.bytes.find_byte(host, 4, host.len(), '.')
+        if dot2 > 4 && dot2 < host.len() {
+            let second = try { std.num.parse_u64(host[4..dot2].clone())? } catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+            if second >= 16 && second <= 31 {
+                return true
+            }
+        }
+    }
+    if host.starts_with("100.") {
+        let dot2 = std.bytes.find_byte(host, 4, host.len(), '.')
+        if dot2 > 4 && dot2 < host.len() {
+            let second = try { std.num.parse_u64(host[4..dot2].clone())? } catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+            if second >= 64 && second <= 127 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Refusal error matching `server/src/http.ts:Refused`.
+@derive(Eq, Show, std.Json)
+pub struct Refusal {
+    status: u16
+    message: str
+}
+
+/// Validates that `raw` is a public http(s) URL (matches `server/src/fetch.ts:requirePublicUrl`).
+/// Returns the serialized WHATWG URL string (with `#fragment` already stripped).
+pub fn require_public_url(raw: str) -> Result<str, Refusal> {
+    let stripped = canonical_url(raw)
+    let parsed = try {
+        std.url.parse(stripped)?
+    } catch {
+        std.Malformed { .. } => return .Err(Refusal { status: 400, message: "That isn’t a full web address." })
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        return .Err(Refusal { status: 400, message: "Only http and https addresses can be saved." })
+    }
+
+    let raw_host = std.text.ascii_lower_str(parsed.host)
+    let host = if raw_host.len() >= 2 && raw_host.byte(0) == '[' && raw_host.byte(raw_host.len() - 1) == ']' {
+        raw_host[1..raw_host.len() - 1].clone()
+    } else {
+        raw_host
+    }
+    let is_ipv6 = std.bytes.find_byte(host, 0, host.len(), ':') < host.len()
+    let ipv6_private = is_ipv6 && (
+        host == "::1"
+            || host == "::"
+            || starts_with_ci(host, "fc")
+            || starts_with_ci(host, "fd")
+            || starts_with_ci(host, "fe80:")
+            || starts_with_ci(host, "::ffff:")
+    )
+
+    if host.is_empty()
+        || host == "localhost"
+        || ends_with_ci(host, ".localhost")
+        || ends_with_ci(host, ".local")
+        || ends_with_ci(host, ".internal")
+        || is_private_ipv4(host)
+        || ipv6_private
+    {
+        return .Err(Refusal { status: 400, message: "Private or local addresses can’t be fetched by the server." })
+    }
+
+    .Ok(parsed.text)
+}
+
+test "entities, unwrap, strip_tags, attr, urls" {
+    assert decode_entities("The Shore &amp; Flats &#x2014; &#65; &nbsp; &unknown;") == "The Shore & Flats — A   &unknown;"
+    assert unwrap_value("  <![CDATA[Morning &amp; Tide]]>  ") == "Morning &amp; Tide"
+    assert unwrap_value("  The Shore &amp; Flats  ") == "The Shore & Flats"
+    assert strip_tags("<p>Hello <b>world</b>&nbsp;  \n\t there!</p>") == "Hello world there!"
+    assert strip_tags("a<>b") == "a<>b"
+    assert attr("<link rel=\"alternate\" type='application/rss+xml' href=/rss.xml>", "href") == .Some("/rss.xml")
+    assert attr("<link href=\"https://a.example/x?a=1&amp;b=2\">", "href") == .Some("https://a.example/x?a=1&b=2")
+    assert resolve_optional_url(.Some("/winter-birds#top"), "https://notes.example/") == .Some("https://notes.example/winter-birds")
+    assert resolve_optional_url(.Some("javascript:alert(1)"), "https://notes.example/") == .None
+    assert require_public_url("https://fda.gov/news") == .Ok("https://fda.gov/news")
+    assert require_public_url("http://127.0.0.1/secret").is_err()
+    assert require_public_url("http://localhost:8787/").is_err()
+    assert require_public_url("http://169.254.169.254/latest").is_err()
+    assert require_public_url("http://[::ffff:127.0.0.1]/").is_err()
+    assert require_public_url("file:///etc/passwd").is_err()
+}

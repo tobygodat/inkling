@@ -1,0 +1,96 @@
+namespace html
+
+fn escape(s: str, attribute: bool) -> str {
+    let b: [u8] = s
+    let n = b.len
+    let i: u64 = 0
+    let needs = false
+    while i < n {
+        let c = b[i]
+        if c == '&' || c == '<' || c == '>' || (attribute && c == '"') || (c == 0xC2u8 && i + 1 < n && b[i + 1] == 0xA0u8) {
+            needs = true
+            break
+        }
+        i += 1
+    }
+    if !needs { return s.clone() }
+    let out = std.text.Builder.new()
+    let start: u64 = 0
+    let j: u64 = 0
+    while j < n {
+        let c = b[j]
+        if c == '&' {
+            out.push_str_range(s, start, j - start)
+            out.push_str("&amp;")
+            j += 1
+            start = j
+        } else if c == '<' {
+            out.push_str_range(s, start, j - start)
+            out.push_str("&lt;")
+            j += 1
+            start = j
+        } else if c == '>' {
+            out.push_str_range(s, start, j - start)
+            out.push_str("&gt;")
+            j += 1
+            start = j
+        } else if attribute && c == '"' {
+            out.push_str_range(s, start, j - start)
+            out.push_str("&quot;")
+            j += 1
+            start = j
+        } else if c == 0xC2u8 && j + 1 < n && b[j + 1] == 0xA0u8 {
+            out.push_str_range(s, start, j - start)
+            out.push_str("&nbsp;")
+            j += 2
+            start = j
+        } else {
+            j += 1
+        }
+    }
+    out.push_str_range(s, start, n - start)
+    out.finish()
+}
+pub fn inner(d: Dom, root: u64) -> str {
+    let out = std.text.Builder.new()
+    let i = d.nodes[root].first
+    while i != 0 {
+        let t = d.nodes[i].tag.clone()
+        let data = d.nodes[i].data.clone()
+        if t == "#text" {
+            if one(d.nodes[d.nodes[i].parent].tag,"script style xmp iframe noembed noframes plaintext") { out.push_str(data) }
+            else { out.push_str(escape(data,false)) }
+        } else if t == "#comment" { out.push_str("<!--"); out.push_str(data); out.push_str("-->") }
+        else if t == "#doctype" { out.push_str("<!DOCTYPE "); out.push_str(data); out.push_byte('>') }
+        else {
+            out.push_byte('<'); out.push_str(t)
+            for a in d.nodes[i].attrs {
+                out.push_byte(' '); out.push_str(a.key); out.push_str("=\""); out.push_str(escape(a.value,true)); out.push_byte('"')
+            }
+            out.push_byte('>')
+            if d.nodes[i].first != 0 { i = d.nodes[i].first; continue }
+        }
+        while i != root {
+            let name = d.nodes[i].tag.clone()
+            if !name.starts_with("#") && (!void_tag(name) || !d.nodes[i].ns.is_empty()) { out.push_str("</"); out.push_str(name); out.push_byte('>') }
+            if d.nodes[i].next != 0 { break }
+            i = d.nodes[i].parent
+        }
+        if i == root { break }
+        i = d.nodes[i].next
+    }
+    out.finish()
+}
+test "implied tags and character references" {
+    let d = parse("<p>é&amp;&#x80;&colon;&NotEqualTilde;<p>x")?
+    assert inner(d,0) == "<html><head></head><body><p>é&amp;€:≂̸</p><p>x</p></body></html>"
+}
+test "foster and formatting reconstruction" {
+    let d = parse("<table>bad<tr><td>x</table><b><i>1</b>2</i>")?
+    assert inner(d,0).contains("bad<table><tbody><tr><td>x</td></tr></tbody></table><b><i>1</i></b><i>2</i>")
+}
+test "selectors and raw text" {
+    let d = parse("<script>a<b && c</script><aside class=x><a href=q rel='other footnote'>a")?
+    assert select(d,".x a[href][rel~=footnote]").len() == 1
+    assert inner(d,0).contains("a<b && c")
+}

@@ -1,0 +1,84 @@
+namespace app
+
+/// Demo.swift seeds in reverse because the library inserts at the front.
+pub layer Pictures(dir: str): books.import.ImageFetcher needs { std.sys.Fs } {
+    fn fetch(url: str) -> Option<Vec<u8>> {
+        if !url.starts_with("https://demo.inkling/") { return .None }
+        let name = url[21..url.len()].clone()
+        if name.contains("/") || name.contains("..") { return .None }
+        let data = std.sys.Fs.read("$dir/$name") ?? return .None
+        .Some(data)
+    }
+}
+pub fn demo(lib_path: str, resources: str, fixtures: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, pdftext.CG } fails { std.sys.IoError, std.json.Bad } {
+    let lib = open_library(lib_path)?
+    if lib.entries().len > 0 { return }
+    if !fixtures.is_empty() {
+        let manifest = core.files.read("$resources/demo.json")?
+        let books_in_demo = std.json.Cursor.new(manifest).field("books")?
+        let fields = books_in_demo
+        let names: Vec<str> = []
+        while fields.next_field()? is .Some(f) {
+            let name = std.text.from_utf8_slice(f.key_raw) ?? continue
+            if !name.contains("/") && !name.contains("..") { names.push(name.clone()) }
+        }
+        names.sort()
+        provide { importing.Pdf } {
+            for name in names {
+                let fraction = books_in_demo.f64_or(name,0.0)?
+                let book = books.library.prepare(lib_path, "$fixtures/$name") ?? continue
+                let e = lib.add(book)?
+                if fraction > 0.0 && fraction <= 1.0 && e.chapters > 0 {
+                    let through = e.chapters.to_f32() * fraction.to_f32()
+                    let chapter = std.num.min(through.to_u64(),e.chapters-1)
+                    lib.set_position(e.id, books.book.Position { chapter, fraction: through - chapter.to_f32() })?
+                }
+            }
+        }
+    }
+    seed_articles(lib_path,resources)?
+}
+pub fn seed_articles(lib_path: str, resources: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash } fails { std.sys.IoError, std.json.Bad } {
+    let lib = open_library(lib_path)?
+    let manifest = core.files.read("$resources/demo.json")?
+    let articles = std.json.Cursor.new(manifest).field("articles")?
+    let rows: Vec<(str,str,f32,bool)> = []
+    while articles.next_elem()? is .Some(a) {
+        rows.push((a.field("url")?.as_str()?, a.field("file")?.as_str()?, a.f64_or("fraction",0.0)?.to_f32(), a.bool_or("archived",false)?))
+    }
+    provide { Pictures(resources), importing.Article } {
+        while !rows.is_empty() {
+            let (url,file,fraction,archived) = rows.pop() ?? break
+            let html = core.files.read("$resources/$file")?
+            let book = books.library.prepare_article(lib_path,url,html) ?? continue
+            let e = lib.add(book)?
+            if fraction > 0.0f32 { lib.set_position(e.id, books.book.Position { fraction })? }
+            if archived { lib.set_archived(e.id,true)? }
+        }
+    }
+}
+
+pub fn samples(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let docs = core.documents.Documents.new(dir)
+    if !docs.list().is_empty() { return }
+    let now = std.sys.Clock.wall().ns
+    docs.restore("quiet-desk", "# On Keeping a Quiet Desk\n\nA good desk holds almost nothing. Morning light crosses teh grain of the oak while the kettle settles in the next room, and i dont want a single chrome bar fighting the sentence I am trying to finish.\n\nWe read **for rhythm** as much as for argument, and we write *for clarity* in the exact same posture. Even a short note in `plain.md` deserves the quiet of a printed page, wich holds a [small note on craft](https://example.com/craft) tucked neatly into the margin.\n\n## Notes from the morning\n\n> Good tools disappear while you work and return only when you ask them to look closely at a draft.\n\n- Clear the table before the first paragraph\n- Keep one warm lamp over the paper\n- Leave every change for the writer to accept or refuse\n\n```swift\nlet prose = Draft.open(\"quiet-desk.md\")\nprose.review(oneChangeAtATime: true)\n```", std.time.Timestamp { ns: now - 0 })?
+    docs.restore("coast-notes", "# Field Notes from the Coast\n\nThe tide stayed low past noon, leaving shallow pools between the basalt shelves where the sky sat still as glass.\n\n## Harbor log\n\n- East pier cleared at 07:30\n- Two trawlers waiting on the outer swell", std.time.Timestamp { ns: now - 86400000000000 })?
+    docs.restore("winter-reading", "# Reading List for Winter\n\nEssays and notebooks to revisit once the evenings draw in early.\n\n1. *Walden* — Henry David Thoreau\n2. *Virginibus Puerisque* — Robert Louis Stevenson\n3. *Self-Reliance* — Ralph Waldo Emerson", std.time.Timestamp { ns: now - 345600000000000 })?
+    if !std.sys.Fs.exists("$dir/settings.json")? {
+        let settings = core.store.Settings.decode(r#"{"provider":"Claude","document":"quiet-desk"}"#)
+        settings.save(dir) ?? fail std.sys.IoError { kind: .Invalid,path: dir.clone() }
+    }
+}
+
+test "demo seeds all documents once and remembers the initial draft" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        samples("data")?
+        let docs = core.documents.Documents.new("data")
+        assert docs.list().len() == 3
+        assert core.store.Settings.load("data").document == .Some("quiet-desk")
+        docs.write("quiet-desk","Revised")?
+        samples("data")?
+        assert docs.read("quiet-desk")? == "Revised"
+    }
+}

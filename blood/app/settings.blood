@@ -1,0 +1,119 @@
+namespace app
+
+/// Patch one object level at a time. Unknown members retain their original
+/// JSON values, including exact number spellings and escaped strings.
+pub fn patch(obj: std.json.Cursor, key: str, raw: str) -> Option<str> {
+    let cursor = obj
+    let out = "{"
+    while (cursor.next_field() ?? return .None) is .Some(field) {
+        let name = std.text.from_utf8_slice(field.key_raw) ?? return .None
+        let decoded = std.json.Cursor.new("\"$name\"").as_str() ?? return .None
+        if decoded == key { continue }
+        let value = std.text.from_utf8_slice(field.value.raw() ?? return .None) ?? return .None
+        out.push("\"$name\":$value,")
+    }
+    out.push("\"$key\":$raw}")
+    .Some(out)
+}
+pub fn change_setting(json: str, writing: bool, key: str, raw: str) -> Option<str> {
+    let root = std.json.Cursor.new(json)
+    let check = root
+    check.skip_value() ?? return .None
+    if !check.at_end() { return .None }
+    let reading = root.field("reading") ?? std.json.Cursor.new("{}")
+    let synced = reading.bool_or("synced",true) ?? return .None
+    let result = json.clone()
+    if synced || writing {
+        let appearance = root.field("appearance") ?? std.json.Cursor.new("{}")
+        result = patch(root,"appearance",patch(appearance,key,raw)?)?
+    }
+    if synced || !writing {
+        let look = reading.field("look") ?? std.json.Cursor.new("{}")
+        let next = patch(reading,"look",patch(look,key,raw)?)?
+        result = patch(std.json.Cursor.new(result),"reading",next)?
+    }
+    .Some(result)
+}
+test "settings preserve unrelated, nested and numeric values, and refuse damaged data" {
+    let before = r#"{"provider":"Gemini","future":18446744073709551617,"appearance":{"extra":true},"reading":{"look":{"next":[1,2]}}}"#
+    let .Some(after) = change_setting(before,false,"text_size","26") else { assert false; return }
+    assert after.contains("18446744073709551617") && after.contains("\"extra\":true") && after.contains("\"next\":[1,2]")
+    let s = core.store.Settings.decode(after)
+    assert s.provider == .Gemini && s.appearance.text_size == 26 && s.reading.look.text_size == 26
+    let separate = r#"{"provider":"Claude","reading":{"synced":false}}"#
+    let .Some(changed) = change_setting(separate,false,"mode","\"dark\"") else { assert false; return }
+    let other = core.store.Settings.decode(changed)
+    assert other.appearance.mode == .Light && other.reading.look.mode == .Dark
+    assert change_setting("{}{}",false,"text_size","20") is .None
+    assert change_setting("{",false,"text_size","20") is .None
+    assert change_setting("{\"appearance\":[]}",true,"text_size","20") is .None
+}
+
+pub fn load_settings(db: native.Obj, dir: str) needs { native.Apple, std.sys.Fs } {
+    if dir.is_empty() { return }
+    let json = core.files.read("$dir/settings.json") ?? "{}"
+    let s = core.store.Settings.decode(json)
+    native.put(db,"settings.provider",native.string(s.provider.label()))
+    native.put(db,"settings.model",native.string(s.typed_model(s.provider) ?? ""))
+    native.put(db,"settings.default",native.string(s.provider.default_model()))
+    save(db,"settings.providerIndex",if s.provider == .Claude { 0.0 } else if s.provider == .Gemini { 1.0 } else { 2.0 })
+    save(db,"settings.density",if s.reading.density == .Comfortable { 1.0 } else { 0.0 })
+    for i in 0u64..2 {
+        let section = if i == 0 { "reading" } else { "writing" }
+        let form = s.look(if i == 0 { .Reading } else { .Writing })
+        save(db,"settings.$section.spacing",form.line_spacing.to_f64())
+        save(db,"settings.$section.size",form.text_size.to_f64())
+        native.put(db,"settings.$section.face",native.string(form.face))
+        native.put(db,"settings.$section.mode",native.string(form.mode.label()))
+    }
+    reader_look(db,s)
+    let look = s.look(if value(db,"tab") == 2.0 { .Writing } else { .Reading })
+    native.put(db,"writer.face",native.string(look.face))
+    save(db,"writer.width",look.page_width.to_f64())
+    save(db,"writer.leading",look.line_spacing.to_f64()/100.0*(if native.phone() { 1.65/1.75 } else { 1.0 }))
+    save(db,"zoom",look.text_size.to_f64()-21.0)
+    // Swift treats both legacy light and dark as Auto, following the app scheme.
+    save(db,"paperTone",0.0)
+    if look.mode != .Dark && look.mode != .Light {
+        let colors = look.palette()
+        save(db,"paperTone",3.0)
+        save(db,"paperBackground",colors.background.to_f64())
+        save(db,"paperForeground",colors.foreground.to_f64())
+        save(db,"paperText",colors.text.to_f64())
+    }
+}
+pub fn persist(db: native.Obj, paper: bool) -> bool needs { native.Apple, std.sys.Fs } {
+    let dir = directory(db)
+    if dir.is_empty() { return false }
+    let path = "$dir/settings.json"
+    let before = if std.sys.Fs.exists(path) ?? return false { core.files.read(path) ?? return false } else { r#"{"provider":"Claude"}"# }
+    let key = if paper { "mode" } else { "text_size" }
+    let size = (21.0+value(db,"zoom")).to_u64()
+    let raw = if paper { if value(db,"paperTone") == 2.0 { "\"dark\"" } else { "\"light\"" } } else { "$size" }
+    let .Some(after) = change_setting(before,value(db,"tab") == 2.0,key,raw) else { return false }
+    core.files.atomic(core.files.Destination { dir,leaf: "settings.json",temp: "settings.tmp" },after) ?? return false
+    true
+}
+
+pub fn patch_preference(json: str,key: str,raw: str) -> Option<str> {
+    let root = std.json.Cursor.new(json)
+    let check = root
+    check.skip_value() ?? return .None
+    if !check.at_end() { return .None }
+    if key == "provider" { return patch(root,key,raw) }
+    if key == "density" || key == "Claude" || key == "Gemini" || key == "ChatGpt" {
+        let section = if key == "density" { "reading" } else { "models" }
+        let obj = root.field(section) ?? std.json.Cursor.new("{}")
+        return patch(root,section,patch(obj,key,raw)?)
+    }
+    change_setting(json,false,key,raw)
+}
+test "provider, model and density preserve the document and unfamiliar settings" {
+    let start = r#"{"provider":"Claude","future":{"a":1},"document":"note","models":{"Claude":"mine"}}"#
+    let .Some(next) = patch_preference(start,"Gemini","\"model\"") else { assert false; return }
+    let .Some(out) = patch_preference(next,"density","\"comfortable\"") else { assert false; return }
+    let s = core.store.Settings.decode(out)
+    assert s.model(.Claude) == "mine" && s.model(.Gemini) == "model"
+    assert s.document == .Some("note") && s.reading.density == .Comfortable && out.contains("future")
+    assert patch_preference("{}[]","provider","\"Claude\"") is .None
+}
