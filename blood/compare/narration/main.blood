@@ -1,0 +1,122 @@
+/// Records a book the way the app does, then plays it back the way the reader does and keeps what
+/// it would have played. The voice files are moved away in between, so nothing can be made again.
+namespace narrationproof
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out("$line\n")? } }
+
+priv fn wait() needs { native.Apple } {
+    let until = native.Apple.scalar(native.Apple.cls(c"NSDate"), native.Apple.sel(c"dateWithTimeIntervalSinceNow:"), 0.1)
+    native.set(native.get(native.Apple.cls(c"NSRunLoop"), c"mainRunLoop"), c"runUntilDate:", until)
+}
+
+pub fn main() -> u8 {
+    provide { app.Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let args = std.os.args()
+        let data = std.sys.Env.var("INKLING_DATA_DIR") ?? ""
+        if args.len() < 3 || data.is_empty() { say("usage: INKLING_DATA_DIR=<temp> narration <book.epub> <out.wav> plain|cast"); return 2 }
+        let dir = "$data/library"
+        let id = try {
+            let prepared = provide { importing.Pdf } { books.library.prepare(dir, args[0]) ?? return 3 }
+            let lib = app.open_library(dir)?
+            lib.add(prepared)?.id.value
+        } catch { std.sys.IoError { .. } => return 3 }
+        app.voice_launch()
+        let main = app.node(app.voice_hub(), "main")
+        while app.node(main, "loaded") == native.nil() { wait() }
+        let loaded = app.node(main, "loaded")
+        say("voice ${native.text(app.node(loaded, "voice"))}")
+
+        // The reader's own page, at another size and in the dark.
+        let model = app.voice_dict()
+        native.put(model, "reader.dir", native.string(dir))
+        native.put(model, "reader.id", native.string(id))
+        app.save(model, "reader.size", 23.0)
+        app.save(model, "reader.spacing", 1.4)
+        app.save(model, "reader.dark", 1.0)
+        if !app.reader_prepare(model) { return 4 }
+        let db = app.voice_dict()
+        let item = app.voice_dict()
+        native.put(item, "id", native.string(id))
+        native.put(db, "reader.item", item)
+        native.put(db, "reader.model", model)
+        native.put(db, "voice.id", app.node(loaded, "voice"))
+        app.save(db, "voice.loaded", 1.0)
+        let prefs = app.node(loaded, "prefs")
+        if args[2] == "cast" {
+            let names = native.make(c"NSMutableArray")
+            for name in app.voice_scan_speakers(native.text(native.get(app.node(model, "reader.text"), c"string"))) { native.set(names, c"addObject:", native.string(name)) }
+            let cast = app.voice_cast()
+            app.voice_enable(cast, names)
+            let casts = app.voice_dict()
+            native.put(casts, id, cast)
+            native.put(prefs, "casts", casts)
+        }
+        native.put(db, "voice.prefs", prefs)
+
+        let began = std.sys.Clock.now()
+        app.voice_book_cmd_start(db)
+        let shown = ""
+        for _ in 0u64..1800 {
+            let s = app.voice_book_status(db, id)
+            let state = "${native.text(app.node(s, "state"))} ${native.text(app.node(s, "sub"))}"
+            if state != shown { say(state); shown = state.clone() }
+            if state.starts_with("finished") || state.starts_with("failed") { break }
+            wait()
+        }
+        if !shown.starts_with("finished") { return 5 }
+        say("recorded in ${(std.sys.Clock.now() - began) / 1000000000} s")
+
+        let pack = speech.default_directory()
+        std.sys.Fs.rename(pack, "$pack.away") ?? return 6
+        let plan = app.voice_plan_new(app.node(model, "reader.text"), app.voice_profile(db))
+        let print = app.voice_current_fingerprint(db)
+        let jobs = native.make(c"NSMutableArray")
+        let at = 0u64
+        while app.voice_plan_next(mut plan, at) is .Some(seg) {
+            let job = app.voice_job("synthesize")
+            app.voice_take_put(job, seg.take)
+            native.put(job, "take_key", native.string(speech.take_key(seg.take)))
+            native.put(job, "book_id", native.string(id))
+            native.put(job, "fingerprint", native.string(print))
+            say("${speech.voice_id(seg.take.voice)}\t${seg.spoken}")
+            native.set(jobs, c"addObject:", job)
+            app.voice_request_take(job)
+            at = seg.range.location + seg.range.length
+        }
+        let count = app.voice_count(jobs)
+        for _ in 0u64..100 {
+            let last = app.voice_at(jobs, count - 1)
+            if app.node(last, "player") != native.nil() || app.node(last, "error") != native.nil() { break }
+            wait()
+        }
+        let sound: Vec<u8> = []
+        let missing = 0u64
+        for i in 0u64..count {
+            let player = app.node(app.voice_at(jobs, i), "player")
+            if player == native.nil() { missing += 1; continue }
+            let wav = native.bytes(native.get(player, c"data"))
+            for b in wav[44..] { sound.push(b) }
+        }
+        std.sys.Fs.rename("$pack.away", pack) ?? return 6
+        say("$count takes, $missing missing, ${sound.len() / 48000} s")
+        let out = std.bytes.Writer.with_capacity(44 + sound.len())
+        let n = sound.len().to_u32()
+        out.push_bytes(b"RIFF")
+        out.push_u32_le(36 + n)
+        out.push_bytes(b"WAVEfmt ")
+        out.push_u32_le(16)
+        out.push_u16_le(1)
+        out.push_u16_le(1)
+        out.push_u32_le(24000)
+        out.push_u32_le(48000)
+        out.push_u16_le(2)
+        out.push_u16_le(16)
+        out.push_bytes(b"data")
+        out.push_u32_le(n)
+        out.push_bytes(sound.view_of())
+        std.sys.Fs.write(args[1], out.into_vec()) ?? return 7
+        if missing > 0 { 8 } else { 0 }
+    }
+}

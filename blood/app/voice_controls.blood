@@ -20,8 +20,6 @@ pub fn voice_mount(root:native.Obj,page:native.Obj) needs { native.Apple, Librar
         native.put(db,"voice.bar",bar)
         let top=native.get(native.get(native.get(bar,c"customView"),c"subviews"),c"firstObject")
         native.put(db,"voice.top",top)
-        let hold=native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UILongPressGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),root,native.Apple.sel(c"voiceHold:")))
-        native.set(top,c"addGestureRecognizer:",hold)
         parent=box(db,page,"voice.transport")
         let _=button(root,parent,"listen","",203)
         let _=button(root,parent,"reader.stop","",207)
@@ -47,6 +45,55 @@ pub fn voice_icon(v:native.Obj,id:str,title:str,symbol:str,color:u64) needs { na
     }
 }
 
+/// Held, the headphones offer the voices, and while a voice is on, a new place to listen from.
+priv fn voice_menu(root:native.Obj,top:native.Obj,active:bool) needs { native.Apple } {
+    let items=native.make(c"NSMutableArray")
+    for i in 0u64..if active { 2 } else { 1 } {
+        let what=native.make(c"NSObject")
+        native.Apple.associate(what,native.Apple.sel(c"readerRoot"),root,0)
+        native.Apple.associate(what,native.Apple.sel(c"voiceTag"),native.number(if i==0 { 300.0 } else { 304.0 }),1)
+        let block=native.Apple.auto(native.Apple.context_block(native.Apple.reader_select(),what))
+        native.set(items,c"addObject:",native.msg_four(native.Apple.cls(c"UIAction"),native.Apple.sel(c"actionWithTitle:image:identifier:handler:"),
+            native.string(["Voice and speed","Listen from here"][i]),native.send(native.Apple.cls(c"UIImage"),c"systemImageNamed:",native.string(["waveform","headphones"][i])),native.nil(),block))
+    }
+    native.set(top,c"setMenu:",native.menu("",items))
+}
+
+/// Play answers a press with Pause at once. Only a wait long enough to notice turns it into a
+/// spinner, so a quick start never flickers.
+pub fn voice_spinner(db:native.Obj,button:native.Obj,on:bool,ground:u64,ink:u64) needs { native.Apple } {
+    let cover=node(db,"voice.spinner")
+    if cover==native.nil() {
+        if !on { return }
+        cover=if native.phone() { native.view(.Box,native.frame(0.0,0.0,1.0,1.0)) } else { native.make(c"InkReaderPass") }
+        let spin=native.make(if native.phone() { c"UIActivityIndicatorView" } else { c"NSProgressIndicator" })
+        if native.phone() {
+            native.set(cover,c"setUserInteractionEnabled:",native.nil())
+            let _=native.get(spin,c"startAnimating")
+        } else {
+            native.set(cover,c"setWantsLayer:",native.num(1))
+            native.set(spin,c"setStyle:",native.num(1))
+            native.set(spin,c"setControlSize:",native.num(1))
+            native.set(spin,c"startAnimation:",native.nil())
+        }
+        native.add(cover,spin)
+        native.add(button,cover)
+        alpha(cover,0.0)
+        native.put(db,"voice.spinner",cover)
+        native.put(db,"voice.spin",spin)
+    }
+    let r=bounds(button)
+    place(cover,0.0,0.0,r.w,r.h)
+    native.fill(cover,ground,r.h/2.0)
+    place(node(db,"voice.spin"),(r.w-20.0)/2.0,(r.h-20.0)/2.0,20.0,20.0)
+    if native.phone() { native.set(node(db,"voice.spin"),c"setColor:",native.color(ink)) }
+    if on==(value(db,"voice.spinning")==1.0) { return }
+    save(db,"voice.spinning",if on { 1.0 } else { 0.0 })
+    alpha(cover,if on { 1.0 } else { 0.0 })
+    if on { native.glide(native.get(cover,c"layer"),"opacity",-1.0,0.17,0.0,0.3) }
+    else { let _=native.get(native.get(cover,c"layer"),c"removeAllAnimations") }
+}
+
 pub fn voice_mac_space(db:native.Obj,active:bool) -> f64 needs { native.Apple } {
     if !active { 38.0 } else if value(db,"reader.follow")==0.0 { 152.0 } else { 114.0 }
 }
@@ -69,7 +116,8 @@ pub fn voice_mac(db:native.Obj,x:f64,stop:f64,visible:bool,p:native.Palette) nee
     reader_voice_controls(db,x,stop+38.0,p)
 }
 
-pub fn voice_phone(db:native.Obj,page:native.Obj,l:Layout,p:native.Palette) needs { native.Apple } {
+pub fn voice_phone(root:native.Obj,page:native.Obj,l:Layout,p:native.Palette) needs { native.Apple } {
+    let db=store(root)
     let state=value(db,"reader.speech").to_u64()
     let top=node(db,"voice.top")
     let bar=node(db,"voice.transport")
@@ -78,6 +126,7 @@ pub fn voice_phone(db:native.Obj,page:native.Obj,l:Layout,p:native.Palette) need
     save(db,"voice.showing",if active { 1.0 } else { 0.0 })
     voice_icon(top,if state==0 { "listen" } else { "voice-settings" },if state==0 { "Listen" } else { "Voice and speed" },if state==0 { "headphones" } else { "waveform" },p.ink)
     native.set(top,c"setEnabled:",native.num(if node(db,"reader.model")!=native.nil() { 1 } else { 0 }))
+    if changed || native.get(top,c"menu")==native.nil() { voice_menu(root,top,state!=0) }
     if changed {
         alpha(bar,if active { 1.0 } else { 0.0 })
         native.animate(native.get(bar,c"layer"),"opacity",if active { 0.0 } else { 1.0 },if active { 1.0 } else { 0.0 },0.17,false)
@@ -96,11 +145,12 @@ pub fn voice_phone(db:native.Obj,page:native.Obj,l:Layout,p:native.Palette) need
         let b=node(db,["voice.prev","listen","voice.next","reader.stop"][i])
         place(b,[w/2.0-78.0,w/2.0-22.0,w/2.0+34.0,w-62.0][i],8.0,44.0,44.0)
         native.fill(b,if i==1 { p.ink } else { p.ground },22.0)
-        let sym=if i==1 && preparing { "ellipsis" } else { ["backward.end.fill",if paused { "play.fill" } else { "pause.fill" },"forward.end.fill","xmark"][i].clone() }
+        let sym=["backward.end.fill",if paused { "play.fill" } else { "pause.fill" },"forward.end.fill","xmark"][i]
         voice_icon(b,["previous-sentence",if paused { "resume-listening" } else { "pause-listening" },"next-sentence","stop-listening"][i],
             ["Previous sentence",if paused { "Resume" } else { "Pause" },"Next sentence","Stop listening"][i],
             sym,if i==1 { p.ground } else { p.ink })
     }
+    voice_spinner(db,node(db,"listen"),preparing,p.ink,p.ground)
     let speed=node(db,"voice.follow")
     let following=value(db,"reader.follow")!=0.0
     let title=if following { voice_speed_text(db) } else { "Follow" }
