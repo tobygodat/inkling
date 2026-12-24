@@ -5,7 +5,12 @@ namespace app
 priv fn drain_account(db: native.Obj) -> bool needs { native.Apple } {
     let runloop = native.get(native.Apple.cls(c"NSRunLoop"),c"currentRunLoop")
     for _ in 0u64..300 {
-        if value(db,"account.busy") == 0.0 { return native.text(node(db,"account.problem")).is_empty() && native.text(node(db,"account.feedProblem")).is_empty() && value(db,"account.stopped") == 0.0 }
+        if value(db,"account.busy") == 0.0 {
+            return native.text(node(db,"account.problem")).is_empty()
+                && native.text(node(db,"account.feedProblem")).is_empty()
+                && native.text(node(db,"account.senderProblem")).is_empty()
+                && value(db,"account.stopped") == 0.0
+        }
         let until = native.Apple.scalar(native.Apple.cls(c"NSDate"),native.Apple.sel(c"dateWithTimeIntervalSinceNow:"),0.02)
         native.set(runloop,c"runUntilDate:",until)
     }
@@ -51,9 +56,39 @@ pub fn account_proof(root: native.Obj,prefs: native.Obj) -> u8 needs { native.Ap
     if native.get(node(db,"visible"),c"count").bits() != initial+1 { return 62 }
     dispatch(root,53)
     if native.get(node(db,"visible"),c"count").bits() != 1 { return 63 }
+    // A new sender's letters wait until approved; mail that only claims the address is decided on by itself.
+    let body = ""
+    for _ in 0u64..8 { body.push("Software that keeps your data on your own device remains fast offline and respects the reader's attention. ") }
+    for i in 0u64..3 {
+        let sender_name = ["The Evening Paper","Letters from the Shore","Letters from the Shore"][i].clone()
+        let sender_addr = ["editor@paper.example","ana@shore.example","ana@shore.example"][i].clone()
+        let subject = ["Your account needs attention","The Tide Table","The Long Beach"][i].clone()
+        let html = "<!doctype html><html><head><title>$subject</title><meta property='og:site_name' content='Weekly Letters'><meta name='author' content='Weekly Letters'></head><body><article><h1>$subject</h1><p>$body</p></article></body></html>"
+        sync.stage_fake_letter("$dir/fake-server.json",sync.HeldLetter { address: sender_addr,verified: i > 0,name: sender_name,subject,html })
+    }
+    account_job(root,"sync","")
+    if !drain_account(db) { return 65 }
+    if native.get(node(db,"visible"),c"count").bits() != 1 || waiting_sender_count(db) != 2 { return 66 }
+    for i in 1u64..3 {
+        let name = if i == 1 { "light" } else { "dark" }
+        native.appearance(native.get(root,c"window"),i == 2)
+        native.appearance(native.get(prefs,c"window"),i == 2)
+        dispatch(root,30+i)
+        push_form(root,"profile","profile")
+        refresh(root,false)
+        if !native.render(prefs,i == 2,"$dir/$name-settings-newsletters.png") { return 67 }
+        dispatch(root,53)
+        if !native.render(native.get(root,c"superview"),i == 2,"$dir/$name-inbox-waiting-senders.png") { return 68 }
+    }
+    account_job(root,"approve",encode_decide_input("ana@shore.example",true))
+    if !drain_account(db) { return 69 }
+    dispatch(root,53)
+    if native.get(node(db,"visible"),c"count").bits() != 3 { return 87 }
+    account_job(root,"block",encode_decide_input("editor@paper.example",false))
+    if !drain_account(db) || waiting_sender_count(db) != 0 { return 88 }
     dispatch(root,54)
     if native.get(node(db,"visible"),c"count").bits() != 2 { return 39 }
-    for j in 0u64..initial+4 {
+    for j in 0u64..initial+6 {
         if Library.name(db,0,j) == "Notes on Local-First Software" { dispatch(root,1000+j); break }
     }
     if value(db,"page") != 1.0 { return 64 }
@@ -76,7 +111,7 @@ pub fn account_proof(root: native.Obj,prefs: native.Obj) -> u8 needs { native.Ap
     if !drain_account(db) || value(db,"account.connected") != 0.0 { return 42 }
     account_job(root,"out","")
     if !drain_account(db) || signed_in(db) { return 43 }
-    if native.get(node(db,"items0"),c"count").bits() != initial+4 { return 44 }
+    if native.get(node(db,"items0"),c"count").bits() != initial+6 { return 44 }
     0
 }
 
