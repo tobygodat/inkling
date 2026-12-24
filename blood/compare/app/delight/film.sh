@@ -1,0 +1,337 @@
+#!/bin/bash
+# Films the fixed 16-clip delight suite on a disposable headless iPhone 17 Pro simulator.
+#
+#   blood/compare/app/delight/film.sh [--swift] [--rebuild] [clip ...]
+#
+# Outputs one h264 .mp4 per clip named by move under blood/out/delight/<blood|swift>/
+# (override with INKLING_DELIGHT_OUT), plus meta.json with duration and host load per clip.
+set -euo pipefail
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$script_dir/../../../.." && pwd)
+blood_dir="$root/blood"
+
+export PATH="$HOME/.blood/bin:$PATH"
+export INKLING_SNAPSHOTS=YES
+export INKLING_FAKE_AI=1
+export INKLING_SILENT_SPEECH=1
+export INKLING_BUNDLE_ID=com.tobygodat.inkling.bloodjudge
+export INKLING_DISPLAY_NAME="Inkling Judge"
+
+target=blood
+rebuild=0
+clips=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --swift) target=swift; shift ;;
+    --rebuild) rebuild=1; shift ;;
+    -h|--help)
+      sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *) clips+=("$1"); shift ;;
+  esac
+done
+
+cache="$blood_dir/out/delight/cache"
+out_dir="${INKLING_DELIGHT_OUT:-$blood_dir/out/delight/$target}"
+mkdir -p "$cache" "$out_dir"
+
+newer_than() {
+  local stamp=$1; shift
+  [[ ! -f "$stamp" ]] && return 0
+  [[ -n $(find "$@" -type f -newer "$stamp" 2>/dev/null | head -n 1) ]]
+}
+
+# Ensure book fixtures exist once.
+if [[ ! -f "$root/target/fixtures/walden.epub" ]]; then
+  "$root/books/fetch-fixtures.sh" >/dev/null
+fi
+
+# 1. Build target simulator app only if sources changed.
+app_bundle="$cache/$target/Inkling.app"
+app_stamp="$cache/$target/.stamp"
+if [[ $target == blood ]]; then
+  if [[ $rebuild == 1 || ! -d "$app_bundle" ]] || newer_than "$app_stamp" \
+    "$blood_dir/app" "$blood_dir/native" "$blood_dir/core" "$blood_dir/books" \
+    "$blood_dir/markup" "$blood_dir/sources" "$blood_dir/host" "$blood_dir/sync" \
+    "$blood_dir/speech" "$blood_dir/rendering" "$blood_dir/html" "$blood_dir/pdftext" \
+    "$blood_dir/build.sh" "$root/apple/fonts" "$root/apple/Demo" "$root/apple/Info.plist"; then
+    echo "build blood simulator app ($INKLING_BUNDLE_ID)..."
+    (cd "$blood_dir" && blood pkg fetch >/dev/null && INKLING_SHARE=NO ./build.sh sim >/dev/null)
+    rm -rf "$app_bundle"
+    mkdir -p "$cache/blood"
+    ditto "$blood_dir/out/sim/Inkling.app" "$app_bundle"
+    touch "$app_stamp"
+  else
+    echo "reuse cached blood simulator app"
+  fi
+else
+  if [[ ! -d "$root/apple/InklingCore/InklingFFI.xcframework" ]]; then
+    echo "FAIL apple/InklingCore/InklingFFI.xcframework missing (run apple/core.sh or copy it)" >&2
+    exit 1
+  fi
+  if [[ $rebuild == 1 || ! -d "$app_bundle" ]] || newer_than "$app_stamp" \
+    "$root/apple/Inkling" "$root/apple/ShareExtension" "$root/apple/Info.plist" \
+    "$root/apple/project.yml" "$root/apple/InklingCore/Sources" \
+    "$root/apple/InklingCore/InklingFFI.xcframework"; then
+    echo "build swift simulator app ($INKLING_BUNDLE_ID, Release)..."
+    xcodegen generate --spec "$root/apple/project.yml" --project "$root/apple" --quiet
+    xcodebuild build -project "$root/apple/Inkling.xcodeproj" -scheme Inkling -configuration Release \
+      -destination 'generic/platform=iOS Simulator' -derivedDataPath "$cache/swift-derived" \
+      INKLING_BUNDLE_ID="$INKLING_BUNDLE_ID" INKLING_DISPLAY_NAME="$INKLING_DISPLAY_NAME" \
+      CODE_SIGN_IDENTITY=- -quiet
+    rm -rf "$app_bundle"
+    mkdir -p "$cache/swift"
+    ditto "$cache/swift-derived/Build/Products/Release-iphonesimulator/Inkling.app" "$app_bundle"
+    touch "$app_stamp"
+  else
+    echo "reuse cached swift simulator app"
+  fi
+fi
+
+# 2. Build Proof XCUITest runner once (reusing apple/Snapshots/Phone + DelightJourneys.swift).
+proof_dir="$cache/proof"
+proof_stamp="$proof_dir/.stamp"
+proof_derived="$proof_dir/derived"
+products="$proof_derived/Build/Products"
+if [[ $rebuild == 1 || -z $(ls "$products"/DelightProof_*.xctestrun 2>/dev/null || true) ]] || newer_than "$proof_stamp" \
+  "$script_dir/DelightJourneys.swift" "$root/apple/Snapshots/Phone" "$root/apple/InklingCore/Sources"; then
+  echo "build delight XCUITest runner..."
+  mkdir -p "$proof_dir"
+  cat >"$proof_dir/project.yml" <<EOF
+name: DelightProof
+options:
+  deploymentTarget:
+    iOS: "26.0"
+settings:
+  base:
+    GENERATE_INFOPLIST_FILE: YES
+    SWIFT_VERSION: "6.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    CODE_SIGNING_ALLOWED: NO
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+packages:
+  InklingCore:
+    path: "$root/apple/InklingCore"
+targets:
+  Inkling:
+    type: application
+    platform: iOS
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: $INKLING_BUNDLE_ID
+  Journeys:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: "$root/apple/Snapshots/Phone"
+      - path: "$script_dir/DelightJourneys.swift"
+    dependencies:
+      - package: InklingCore
+      - target: Inkling
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: $INKLING_BUNDLE_ID.tests
+      TEST_TARGET_NAME: Inkling
+schemes:
+  DelightProof:
+    build:
+      targets:
+        Inkling: all
+        Journeys: [test]
+    test:
+      targets: [Journeys]
+EOF
+  (cd "$proof_dir" && xcodegen generate --quiet && \
+    xcodebuild build-for-testing -project DelightProof.xcodeproj -scheme DelightProof \
+      -destination 'generic/platform=iOS Simulator' -derivedDataPath "$proof_derived" ARCHS=arm64 -quiet)
+  touch "$proof_stamp"
+else
+  echo "reuse cached delight XCUITest runner"
+fi
+
+# Swap the chosen app bundle into the test runner products.
+rm -rf "$products/Debug-iphonesimulator/Inkling.app"
+ditto "$app_bundle" "$products/Debug-iphonesimulator/Inkling.app"
+xctestrun=$(ls "$products"/DelightProof_*.xctestrun | head -n 1)
+
+# 3. Boot one disposable headless iPhone 17 Pro simulator and run the recorder + journey.
+temp=$(mktemp -d)
+ctrl="$temp/ctrl"
+mkdir -p "$ctrl"
+udid=""
+rec_pid=""
+
+cleanup() {
+  if [[ -n "$rec_pid" ]]; then
+    kill "$rec_pid" 2>/dev/null || true
+    wait "$rec_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$udid" ]]; then
+    xcrun simctl shutdown "$udid" 2>/dev/null || true
+    xcrun simctl delete "$udid" 2>/dev/null || true
+  fi
+  rm -rf "$temp"
+}
+trap cleanup EXIT
+
+runtime=$(xcrun simctl list runtimes -j | python3 -c '
+import json, sys
+ios = [r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and ".iOS-" in r["identifier"]]
+print(max(ios, key=lambda r: tuple(map(int, r["version"].split("."))))["identifier"])
+')
+udid=$(xcrun simctl create "Inkling-delight-$$" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$runtime")
+echo "boot disposable iPhone 17 Pro ($udid)..."
+xcrun simctl boot "$udid"
+xcrun simctl bootstatus "$udid" -b >/dev/null
+xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
+for domain in com.apple.Preferences com.apple.keyboard.preferences; do
+  xcrun simctl spawn "$udid" defaults write "$domain" DidShowContinuousPathIntroduction -bool true
+done
+
+echo "host load before filming: $(uptime)"
+
+# Background recorder controlled by atomic req/ack files from DelightJourneys.swift.
+python3 - "$udid" "$ctrl" "$out_dir" "$target" <<'PY' &
+import json, os, select, signal, subprocess, sys, time
+
+udid, ctrl, out_dir, target = sys.argv[1:5]
+req_path = os.path.join(ctrl, "req")
+ack_path = os.path.join(ctrl, "ack")
+meta_path = os.path.join(out_dir, "meta.json")
+records = {}
+if os.path.exists(meta_path):
+    try:
+        for entry in json.load(open(meta_path)).get("clips", []):
+            records[entry["clip"]] = entry
+    except Exception:
+        pass
+
+proc = None
+cur_clip = None
+cur_start = None
+cur_load = None
+
+def send_ack(seq, msg="OK"):
+    tmp = ack_path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(f"{seq} {msg}\n")
+    os.replace(tmp, ack_path)
+
+def stop_current():
+    global proc, cur_clip, cur_start, cur_load
+    if proc is None:
+        return
+    try:
+        proc.send_signal(signal.SIGINT)
+        proc.wait(timeout=20)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    end_t = time.time()
+    mp4 = os.path.join(out_dir, f"{cur_clip}.mp4")
+    dur = round(end_t - cur_start, 3) if cur_start else 0.0
+    end_load = [round(x, 2) for x in os.getloadavg()]
+    records[cur_clip] = {
+        "clip": cur_clip,
+        "target": target,
+        "file": mp4,
+        "duration_s": dur,
+        "load_start": cur_load,
+        "load_end": end_load,
+    }
+    ordered = {"target": target, "clips": list(records.values())}
+    with open(meta_path, "w") as f:
+        json.dump(ordered, f, indent=2)
+    print(f"  filmed {cur_clip:<22} {dur:5.2f}s  load={end_load[0]:.1f}  -> {mp4}", flush=True)
+    proc = None
+    cur_clip = None
+
+def handle_term(signum, frame):
+    stop_current()
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, handle_term)
+signal.signal(signal.SIGINT, handle_term)
+
+while True:
+    if not os.path.exists(req_path):
+        time.sleep(0.015)
+        continue
+    try:
+        line = open(req_path).read().strip()
+        os.remove(req_path)
+    except FileNotFoundError:
+        continue
+    parts = line.split()
+    if len(parts) < 2:
+        continue
+    seq, verb = parts[0], parts[1]
+    clip = parts[2] if len(parts) > 2 else ""
+    if verb == "START":
+        stop_current()
+        mp4 = os.path.join(out_dir, f"{clip}.mp4")
+        cur_clip = clip
+        cur_load = [round(x, 2) for x in os.getloadavg()]
+        proc = subprocess.Popen(
+            ["xcrun", "simctl", "io", udid, "recordVideo", "--codec=h264", "--force", mp4],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.time() + 12.0
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            r, _, _ = select.select([proc.stderr], [], [], 0.1)
+            if r:
+                ln = proc.stderr.readline()
+                if "Recording started" in ln:
+                    break
+        cur_start = time.time()
+        send_ack(seq, "OK")
+    elif verb == "STOP":
+        stop_current()
+        send_ack(seq, "OK")
+    elif verb == "QUIT":
+        stop_current()
+        send_ack(seq, "OK")
+        break
+PY
+rec_pid=$!
+
+clip_csv=""
+if [[ ${#clips[@]} -gt 0 ]]; then
+  clip_csv=$(IFS=,; echo "${clips[*]}")
+fi
+
+start_sec=$SECONDS
+status=0
+TEST_RUNNER_INKLING_SNAP_DATA="$temp" \
+TEST_RUNNER_INKLING_DATA_DIR="$temp/data" \
+TEST_RUNNER_INKLING_DELIGHT_CTRL="$ctrl" \
+TEST_RUNNER_INKLING_DELIGHT_CLIPS="$clip_csv" \
+TEST_RUNNER_INKLING_DEMO="$root/apple/Demo" \
+TEST_RUNNER_INKLING_FIXTURES="$root/target/fixtures" \
+TEST_RUNNER_INKLING_SNAPSHOTS=YES \
+TEST_RUNNER_INKLING_FAKE_AI=1 \
+TEST_RUNNER_INKLING_SILENT_SPEECH=1 \
+TEST_RUNNER_INKLING_FAKE_DELAY_MS="${INKLING_FAKE_DELAY_MS:-220}" \
+  xcodebuild test-without-building -xctestrun "$xctestrun" \
+    -destination "platform=iOS Simulator,id=$udid" \
+    -parallel-testing-enabled NO \
+    -only-testing:Journeys/PhoneSnapshots/testFilmDelight \
+    -resultBundlePath "$temp/delight.xcresult" \
+    -quiet >"$temp/xcodebuild.log" 2>&1 || status=$?
+
+if [[ $status -ne 0 ]]; then
+  echo "FAIL film.sh ($target) after $((SECONDS - start_sec))s" >&2
+  tail -n 60 "$temp/xcodebuild.log" >&2
+  xcrun xcresulttool get test-results tests --path "$temp/delight.xcresult" 2>/dev/null | grep -B1 '"Failure Message"' >&2 || true
+  exit "$status"
+fi
+
+echo "ok   filmed $target in $((SECONDS - start_sec))s -> $out_dir"
+echo "host load after filming: $(uptime)"

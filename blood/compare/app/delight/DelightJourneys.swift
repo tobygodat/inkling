@@ -1,0 +1,483 @@
+import InklingCore
+import XCTest
+
+/// Films the fixed 16-clip delight suite on one prepared dataset for Blood or Swift.
+extension PhoneSnapshots {
+    private static let fixedClips = [
+        "tab-taps",
+        "dock-scrub",
+        "filter-jump-drag",
+        "list-scroll",
+        "row-swipe",
+        "open-and-back",
+        "reverse-back-swipe",
+        "reader-scroll-bars",
+        "contents-chapter",
+        "appearance-tone-size",
+        "reading-details",
+        "ask-flow",
+        "tab-away-reader",
+        "profile-and-back",
+        "activity-chart-scrub",
+        "write-review",
+    ]
+
+    @MainActor func testFilmDelight() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let base = env["INKLING_SNAP_DATA"], let ctrl = env["INKLING_DELIGHT_CTRL"] else {
+            throw XCTSkip("blood/compare/app/delight/film.sh sets INKLING_SNAP_DATA and INKLING_DELIGHT_CTRL")
+        }
+        let wanted: Set<String> = {
+            guard let raw = env["INKLING_DELIGHT_CLIPS"], !raw.isEmpty else { return Set(Self.fixedClips) }
+            return Set(raw.split(separator: ",").map(String.init))
+        }()
+
+        let dataDir = "\(base)/data"
+        try prepareDatasetOnce(at: dataDir)
+
+        let app = launchJudge(data: dataDir)
+        defer { app.terminate() }
+
+        let walking = row(app, "Walking")
+        XCTAssertTrue(walking.waitForExistence(timeout: 25), "Inbox loaded with demo items")
+        let tabs = app.otherElements["tab-bar"]
+        XCTAssertTrue(tabs.waitForExistence(timeout: 5), "tab bar visible")
+        usleep(400_000)
+
+        let sb = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        func pt(_ p: CGPoint) -> XCUICoordinate {
+            sb.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: p.x, dy: p.y))
+        }
+        func norm(_ x: CGFloat, _ y: CGFloat) -> XCUICoordinate {
+            sb.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y))
+        }
+        func spot(_ el: XCUIElement) -> XCUICoordinate {
+            let f = el.frame
+            return pt(CGPoint(x: f.midX, y: f.midY))
+        }
+
+        let tabInbox = spot(tabs.buttons["Inbox"])
+        let tabLibrary = spot(tabs.buttons["Library"])
+        let tabWriting = spot(tabs.buttons["Writing"])
+        let askBtn = spot(app.buttons["ask"])
+
+        var seq = 0
+        func send(_ verb: String, _ name: String) throws {
+            seq += 1
+            let reqTmp = URL(filePath: "\(ctrl)/req.tmp")
+            let req = URL(filePath: "\(ctrl)/req")
+            let ack = URL(filePath: "\(ctrl)/ack")
+            try? FileManager.default.removeItem(at: ack)
+            try Data("\(seq) \(verb) \(name)\n".utf8).write(to: reqTmp)
+            try FileManager.default.moveItem(at: reqTmp, to: req)
+            let deadline = Date().addingTimeInterval(25)
+            while Date() < deadline {
+                if let text = try? String(contentsOf: ack, encoding: .utf8), text.hasPrefix("\(seq) ") {
+                    try? FileManager.default.removeItem(at: ack)
+                    return
+                }
+                usleep(15_000)
+            }
+            XCTFail("Recorder timed out on \(verb) \(name)")
+        }
+
+        func film(_ name: String, _ move: () throws -> Void) throws {
+            guard wanted.contains(name) else { return }
+            usleep(300_000)
+            try send("START", name)
+            usleep(250_000)
+            try move()
+            usleep(550_000)
+            try send("STOP", name)
+        }
+
+        func ensureInboxTop() {
+            if !app.navigationBars["Inbox"].exists {
+                tabInbox.tap()
+                XCTAssertTrue(app.navigationBars["Inbox"].waitForExistence(timeout: 5))
+                usleep(350_000)
+            }
+            if !walking.isHittable {
+                for _ in 0..<4 {
+                    norm(0.5, 0.30).press(forDuration: 0.01, thenDragTo: norm(0.5, 0.85), withVelocity: .fast, thenHoldForDuration: 0)
+                    usleep(350_000)
+                    if walking.isHittable { break }
+                }
+            }
+        }
+
+        // 1. Tab taps with a second tap midway.
+        try film("tab-taps") {
+            tabLibrary.tap()
+            usleep(115_000)
+            tabWriting.tap()
+            usleep(115_000)
+            tabInbox.tap()
+            usleep(115_000)
+            tabLibrary.tap()
+            usleep(450_000)
+        }
+        if wanted.contains("tab-taps") {
+            tabInbox.tap()
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+
+        // 2. Dock scrub across tabs and back.
+        try film("dock-scrub") {
+            tabInbox.press(forDuration: 0.05, thenDragTo: tabWriting, withVelocity: 180, thenHoldForDuration: 0.15)
+            usleep(450_000)
+            tabWriting.press(forDuration: 0.05, thenDragTo: tabInbox, withVelocity: 180, thenHoldForDuration: 0.15)
+            usleep(350_000)
+        }
+        ensureInboxTop()
+
+        // 3. Filter jump and drag.
+        if wanted.contains("filter-jump-drag") {
+            let fAll = spot(app.buttons["inbox-filter-all"])
+            let fSaved = spot(app.buttons["inbox-filter-saved"])
+            let fNews = spot(app.buttons["inbox-filter-newsletters"])
+            try film("filter-jump-drag") {
+                fNews.tap()
+                usleep(550_000)
+                fNews.press(forDuration: 0.05, thenDragTo: fSaved, withVelocity: 200, thenHoldForDuration: 0.12)
+                usleep(550_000)
+                fAll.tap()
+                usleep(350_000)
+            }
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+
+        // 4. List scroll.
+        if wanted.contains("list-scroll") {
+            try film("list-scroll") {
+                norm(0.5, 0.72).press(forDuration: 0.01, thenDragTo: norm(0.5, 0.25), withVelocity: .fast, thenHoldForDuration: 0)
+                usleep(650_000)
+                norm(0.5, 0.72).press(forDuration: 0.01, thenDragTo: norm(0.5, 0.25), withVelocity: .fast, thenHoldForDuration: 0)
+                usleep(650_000)
+                norm(0.5, 0.30).press(forDuration: 0.01, thenDragTo: norm(0.5, 0.80), withVelocity: .fast, thenHoldForDuration: 0)
+                usleep(450_000)
+            }
+            ensureInboxTop()
+        }
+
+        // 5. Row swipe.
+        if wanted.contains("row-swipe") {
+            let f = walking.frame
+            let right = pt(CGPoint(x: f.minX + f.width * 0.88, y: f.midY))
+            let left = pt(CGPoint(x: f.minX + f.width * 0.45, y: f.midY))
+            try film("row-swipe") {
+                right.press(forDuration: 0.05, thenDragTo: left, withVelocity: 260, thenHoldForDuration: 0.05)
+                usleep(550_000)
+                left.press(forDuration: 0.05, thenDragTo: right, withVelocity: 260, thenHoldForDuration: 0.05)
+                usleep(350_000)
+            }
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+
+        // 6. Open an article and go back.
+        if wanted.contains("open-and-back") {
+            let walkPt = spot(walking)
+            try film("open-and-back") {
+                walkPt.tap()
+                XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+                usleep(550_000)
+                let backPt = spot(app.navigationBars.buttons.element(boundBy: 0))
+                usleep(150_000)
+                backPt.tap()
+                usleep(450_000)
+            }
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+
+        // 7. Reverse a back swipe midway (then finish going back).
+        if wanted.contains("reverse-back-swipe") {
+            walking.tap()
+            XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+            usleep(400_000)
+            norm(0.5, 0.72).press(forDuration: 0.05, thenDragTo: norm(0.5, 0.40), withVelocity: .slow, thenHoldForDuration: 0.15)
+            usleep(500_000)
+            try film("reverse-back-swipe") {
+                norm(0.03, 0.55).press(forDuration: 0.05, thenDragTo: norm(0.36, 0.55), withVelocity: 360, thenHoldForDuration: 0.12)
+                usleep(750_000)
+                norm(0.03, 0.55).press(forDuration: 0.05, thenDragTo: norm(0.88, 0.55), withVelocity: 480, thenHoldForDuration: 0.05)
+                usleep(450_000)
+            }
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+
+        // 8. Reader scroll folding and unfolding the bars.
+        if wanted.contains("reader-scroll-bars") {
+            let apology = row(app, "An Apology for Idlers")
+            XCTAssertTrue(apology.waitForExistence(timeout: 5))
+            apology.tap()
+            XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+            usleep(500_000)
+            try film("reader-scroll-bars") {
+                norm(0.5, 0.72).press(forDuration: 0.05, thenDragTo: norm(0.5, 0.28), withVelocity: 220, thenHoldForDuration: 0.08)
+                usleep(750_000)
+                norm(0.5, 0.34).press(forDuration: 0.05, thenDragTo: norm(0.5, 0.72), withVelocity: 220, thenHoldForDuration: 0.08)
+                usleep(550_000)
+            }
+            if !app.buttons["appearance"].isHittable {
+                norm(0.5, 0.5).tap()
+                XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 3))
+            }
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+
+        // Open Walden in Library once for clips 9, 10, 11, 12, 13.
+        let needsWalden = !wanted.isDisjoint(with: [
+            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "tab-away-reader",
+        ])
+        if needsWalden {
+            tabLibrary.tap()
+            let walden = row(app, "Walden")
+            XCTAssertTrue(walden.waitForExistence(timeout: 8))
+            walden.tap()
+            XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 15))
+            usleep(600_000)
+        }
+
+        // 9. Contents to another chapter.
+        if wanted.contains("contents-chapter") {
+            let contentsPt = spot(app.buttons["contents"])
+            try film("contents-chapter") {
+                contentsPt.tap()
+                let economy = app.buttons["Economy"]
+                XCTAssertTrue(economy.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                usleep(450_000)
+                spot(economy).tap()
+                usleep(650_000)
+            }
+            XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+
+        // 10. Appearance sheet, tone change and type size.
+        if wanted.contains("appearance-tone-size") {
+            let appearancePt = spot(app.buttons["appearance"])
+            let aboveSheet = norm(0.5, 0.14)
+            try film("appearance-tone-size") {
+                appearancePt.tap()
+                let sepia = app.buttons["tone-sepia"]
+                XCTAssertTrue(sepia.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                usleep(400_000)
+                let sepiaPt = spot(sepia)
+                let nightPt = spot(app.buttons["tone-night"])
+                let autoPt = spot(app.buttons["tone-auto"])
+                let incPt = spot(app.buttons["Increase Size"])
+                let decPt = spot(app.buttons["Decrease Size"])
+                sepiaPt.tap()
+                usleep(550_000)
+                nightPt.tap()
+                usleep(550_000)
+                autoPt.tap()
+                usleep(550_000)
+                incPt.tap()
+                usleep(350_000)
+                incPt.tap()
+                usleep(450_000)
+                decPt.tap()
+                usleep(350_000)
+                decPt.tap()
+                usleep(450_000)
+                aboveSheet.tap()
+                usleep(350_000)
+            }
+            XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+
+        // 11. Reading details.
+        if wanted.contains("reading-details") {
+            let placePt = spot(app.buttons["place"])
+            try film("reading-details") {
+                placePt.tap()
+                let close = app.buttons["close-reading-details"]
+                XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                usleep(550_000)
+                spot(close).tap()
+                usleep(350_000)
+            }
+            XCTAssertTrue(app.buttons["place"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+
+        // 12. Ask rise, type, answer and close.
+        if wanted.contains("ask-flow") {
+            try film("ask-flow") {
+                askBtn.tap()
+                let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+                XCTAssertTrue(field.waitForExistence(timeout: 5))
+                usleep(450_000)
+                field.tap()
+                usleep(400_000)
+                field.typeText("What does Walden say about simplicity?")
+                usleep(250_000)
+                let sendBtn = app.buttons["ask-send"]
+                XCTAssertTrue(sendBtn.wait(for: \.isEnabled, toEqual: true, timeout: 3), "ask-send enabled")
+                spot(sendBtn).tap()
+                let citation = app.buttons["citation-1"]
+                XCTAssertTrue(citation.waitForExistence(timeout: 15), "citation-1 appeared")
+                usleep(600_000)
+                let close = app.buttons["ask-close"]
+                XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 3))
+                spot(close).tap()
+                usleep(350_000)
+            }
+            XCTAssertTrue(app.otherElements["ask-panel"].waitForNonExistence(timeout: 5))
+        }
+
+        // 13. Tab away from the reader and back.
+        if wanted.contains("tab-away-reader") {
+            try film("tab-away-reader") {
+                tabInbox.tap()
+                usleep(550_000)
+                tabLibrary.tap()
+                usleep(550_000)
+                tabWriting.tap()
+                usleep(550_000)
+                tabLibrary.tap()
+                usleep(450_000)
+            }
+            XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+
+        if needsWalden {
+            tabInbox.tap()
+            XCTAssertTrue(app.navigationBars["Inbox"].waitForExistence(timeout: 5))
+            usleep(350_000)
+        }
+
+        // 14. Profile and back.
+        if wanted.contains("profile-and-back") {
+            let profilePt = spot(app.navigationBars.buttons["open-profile"])
+            try film("profile-and-back") {
+                profilePt.tap()
+                XCTAssertTrue(app.navigationBars["Profile"].waitForExistence(timeout: 5))
+                usleep(550_000)
+                spot(app.navigationBars.buttons.element(boundBy: 0)).tap()
+                usleep(450_000)
+            }
+            XCTAssertTrue(app.navigationBars["Inbox"].waitForExistence(timeout: 5))
+        }
+
+        // 15. Activity chart scrub.
+        if wanted.contains("activity-chart-scrub") {
+            app.navigationBars.buttons["open-profile"].tap()
+            XCTAssertTrue(app.navigationBars["Profile"].waitForExistence(timeout: 5))
+            let activityBtn = app.buttons["profile-activity"]
+            XCTAssertTrue(activityBtn.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            activityBtn.tap()
+            let day6 = app.buttons["activity-day-6"]
+            let day0 = app.buttons["activity-day-0"]
+            XCTAssertTrue(day6.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            XCTAssertTrue(day0.waitForExistence(timeout: 5))
+            usleep(450_000)
+            let p6 = spot(day6), p0 = spot(day0)
+            try film("activity-chart-scrub") {
+                p6.press(forDuration: 0.05, thenDragTo: p0, withVelocity: 160, thenHoldForDuration: 0.15)
+                usleep(450_000)
+                p0.press(forDuration: 0.05, thenDragTo: p6, withVelocity: 160, thenHoldForDuration: 0.15)
+                usleep(350_000)
+            }
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            XCTAssertTrue(app.navigationBars["Profile"].waitForExistence(timeout: 5))
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            XCTAssertTrue(app.navigationBars["Inbox"].waitForExistence(timeout: 5))
+        }
+
+        // 16. Write, review, accept and reject.
+        if wanted.contains("write-review") {
+            tabWriting.tap()
+            let doc = app.buttons["doc-On Keeping a Quiet Desk"].firstMatch
+            XCTAssertTrue(doc.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            doc.tap()
+            let editor = app.textViews["editor"]
+            XCTAssertTrue(editor.waitForExistence(timeout: 10))
+            usleep(500_000)
+            let editorTap = norm(0.45, 0.35)
+            try film("write-review") {
+                editorTap.tap()
+                let done = app.buttons["Done"]
+                XCTAssertTrue(done.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                usleep(300_000)
+                editor.typeText(" Quiet desk.")
+                usleep(300_000)
+                spot(done).tap()
+                usleep(450_000)
+                askBtn.tap()
+                let fix = app.buttons["suggest-fixGrammar"]
+                XCTAssertTrue(fix.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                usleep(300_000)
+                spot(fix).tap()
+                let useBtn = app.buttons["review-use"]
+                XCTAssertTrue(useBtn.wait(for: \.isHittable, toEqual: true, timeout: 15))
+                usleep(550_000)
+                spot(useBtn).tap()
+                usleep(550_000)
+                let keepBtn = app.buttons["review-keep"]
+                XCTAssertTrue(keepBtn.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                spot(keepBtn).tap()
+                usleep(550_000)
+                let acceptRest = app.buttons["accept-rest"]
+                XCTAssertTrue(acceptRest.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                spot(acceptRest).tap()
+                XCTAssertTrue(editor.waitForExistence(timeout: 5))
+                usleep(450_000)
+            }
+        }
+    }
+
+    @MainActor private func launchJudge(data: String) -> XCUIApplication {
+        let env = ProcessInfo.processInfo.environment
+        let app = XCUIApplication()
+        app.launchEnvironment = [
+            "INKLING_DATA_DIR": data,
+            "INKLING_SNAPSHOTS": "YES",
+            "INKLING_FAKE_AI": "1",
+            "INKLING_SILENT_SPEECH": "1",
+            "INKLING_FAKE_DELAY_MS": env["INKLING_FAKE_DELAY_MS"] ?? "220",
+            "INKLING_APPEARANCE": "light",
+            "INKLING_DEMO": env["INKLING_DEMO"] ?? "",
+            "INKLING_FIXTURES": env["INKLING_FIXTURES"] ?? "",
+        ]
+        app.launch()
+        return app
+    }
+
+    /// Installs the demo library once, adds enough Inbox rows to scroll, and writes 7 days of activity.
+    @MainActor private func prepareDatasetOnce(at dir: String) throws {
+        let libFile = URL(filePath: "\(dir)/library/library.json")
+        if !FileManager.default.fileExists(atPath: libFile.path) {
+            let prep = launchJudge(data: dir)
+            XCTAssertTrue(row(prep, "Walking").waitForExistence(timeout: 30))
+            prep.terminate()
+        }
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: libFile)) as? [String: Any])
+        let items = try XCTUnwrap(json["books"] as? [[String: Any]])
+        if items.count < 20 {
+            let articles = items.filter { $0["format"] as? String == "Article" }
+            json["books"] = items + (1..<6).flatMap { copy in
+                articles.map { item in
+                    item.merging(["id": "\(item["id"] as? String ?? "")-copy\(copy)"]) { $1 }
+                }
+            }
+            try JSONSerialization.data(withJSONObject: json).write(to: libFile)
+        }
+        let targetId = (items.first { ($0["title"] as? String) == "An Apology for Idlers" }?["id"] as? String)
+            ?? (items.first?["id"] as? String) ?? "demo"
+        let folder = URL(filePath: dir)
+        var history = (try? ReadingHistory.load(from: folder)) ?? ReadingHistory()
+        let calendar = Calendar.current
+        let baseHour = calendar.startOfDay(for: .now).addingTimeInterval(3600)
+        for (index, minutes) in [9, 22, 14, 6, 26, 17, 12].enumerated() {
+            let day = try XCTUnwrap(calendar.date(byAdding: .day, value: index - 6, to: baseHour))
+            let start = ContinuousClock.now
+            var session = ReadingSession(item: targetId, now: start)
+            for minute in 1...minutes {
+                session.record(in: &history, now: start + .seconds(minute * 60),
+                               date: day.addingTimeInterval(Double(minute * 60)), interacted: true)
+            }
+        }
+        try history.save(to: folder)
+    }
+}
