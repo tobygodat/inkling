@@ -238,13 +238,12 @@ struct ReaderView: View {
         .onChange(of: choosing) { if !choosing { washFrom = nil } }
         .sheet(isPresented: $choosingVoice) {
             if let model {
-                ScrollView { VoiceSettings(voice: model.narration) }
-                    .scrollBounceBehavior(.basedOnSize)
+                VoiceSettings(voice: model.narration)
                     .environment(\.palette, palette)
                     .preferredColorScheme(palette.isDark ? .dark : .light)
                     .presentationBackground(Self.sheetBackground(palette))
                     .presentationDragIndicator(.visible)
-                    .presentationDetents(typeSize >= .xxxLarge ? [.large] : [.height(352), .large])
+                    .presentationDetents(typeSize >= .xxxLarge ? [.large] : [.height(model.narration.installed ? 556 : 438), .large])
                     .tint(Color(palette.ink))
             }
         }
@@ -437,7 +436,6 @@ struct ReaderView: View {
                 VoiceSettings(voice: voice)
                     .environment(\.palette, palette)
                     .preferredColorScheme(palette.isDark ? .dark : .light)
-                    .frame(width: 340)
             }
     }
     #endif
@@ -558,7 +556,7 @@ struct ReaderView: View {
                     opened = book
                 }
                 let set = typesetting(look, palette: palette, width: width)
-                let byline = item.kind == .article ? [item.author, item.site, item.minutes.map { "\($0) min" }].compactMap(\.self).joined(separator: "  ·  ") : nil
+                let byline = NarrationBook.byline(for: item)
                 let folder = shelf.libraryFolder
                 rendered = try await Shelf.offMain { Renderer.render(book, set: set, folder: folder, byline: byline) }
                 shelf.storeRendered(rendered, itemId: item.id, width: width, look: look, palette: palette, scale: displayScale)
@@ -643,6 +641,7 @@ struct ReaderView: View {
     /// the reading position together when replacing the text view.
     private func reader(for rendered: Rendered, replacing old: ReaderModel? = nil) -> ReaderModel {
         let same = old?.item.id == item.id && old?.rendered.text.length == rendered.text.length
+            && old?.rendered.narrationID == rendered.narrationID
         if !same { old?.narration.stop() }
         let reader = ReaderModel(item: shelf.item(item.id) ?? item, rendered: rendered, shelf: shelf,
                                  at: same ? old?.anchor : nil, narration: same ? old?.narration ?? Narration() : Narration())

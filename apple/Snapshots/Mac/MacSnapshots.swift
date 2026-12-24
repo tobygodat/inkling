@@ -980,6 +980,72 @@ final class MacSnapshots {
         #expect(voice.state == .idle && voice.cue == nil)
     }
 
+    @Test func voiceControls() async throws {
+        final class NoPictures: Fetcher {
+            func fetch(url: String) -> Data? { nil }
+        }
+        let article = """
+        <html><head><title>The Iron Latch</title></head><body><article><h1>The Iron Latch</h1>
+        <p>The iron latch lifted, just a little.</p><p>“Did you lock it?” Finn whispered.</p>
+        <p>“Twice,” said Caoimhe. “I checked it twice.”</p>
+        <p>Something struck the door, hard enough to shake the glass.</p>
+        <p>“Wait,” Caoimhe said, “I know that sound.”</p><p>She opened the door a crack.</p>
+        <p>On the step, in the rain, sat a very small, very wet dog.</p>
+        </article></body></html>
+        """
+        let item = try shelf.library.saveArticle(url: "https://latch.example/story", html: article, fetcher: NoPictures())
+        let id = item.id
+        try shelf.library.setPosition(id: id, chapter: 0, fraction: 0.34)
+        shelf.reload()
+        let initial = try #require(shelf.item(id))
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let studio = OfflineStudio(folder: data)
+        let voices = NarrationVoices(source: studio, defaults: defaults, preferencesFile: data.appending(path: "voices/settings.json"))
+        let design = VoiceDesign(warmth: 35, brightness: 10, character: 25)
+        voices.edit(selecting: .inkling) {
+            $0.designs[NarrationVoice.inkling.id] = design
+            $0.presets["Evening"] = Narrator(voice: .inkling, design: design)
+            $0.casts[id] = BookCast(enabled: true, parts: ["finn": .voice(.michael), "caoimhe": .voice(.bella)])
+            $0.changeReading(nil, to: "Caoimhe", pronounced: "Keeva")
+        }
+        let jobs = BookRenderCoordinator(store: BookRenderStore(directory: data.appending(path: "audio"))) { _ in nil }
+        voices.books = jobs
+        let voice = Narration(voices: voices)
+        voice.silent = true
+        let book = try #require(await NarrationBook.reopen(id: id, shelf: shelf, voices: voices))
+        voice.attach(id: id, rendered: book.rendered)
+        // The saved cursor is relative to the rendered chapter. A change in
+        // byline length moves it even though a byline isn't read out.
+        let source = try shelf.library.narrationBook(id: id)
+        let look = shelf.look
+        let style = Typesetting(face: look.face, size: 24, lineHeight: 1.8, titleSize: 36,
+                                palette: shelf.palette(for: look.tone), column: 320)
+        let original = NarrationBook.byline(for: initial)
+        let reflow = Renderer.render(source, set: style, folder: shelf.libraryFolder, byline: original)
+        let revised = Renderer.render(source, set: style, folder: shelf.libraryFolder, byline: "A new, much longer byline")
+        #expect(reflow.narrationID == book.rendered.narrationID)
+        #expect(revised.narrationID != reflow.narrationID)
+        let names = await NarrationBook.speakers(in: book.rendered.text.string)
+        #expect(names.contains("Caoimhe") && names.contains("Finn"))
+        await jobs.start(book).value
+        #expect(jobs.status(for: id)?.state == .waiting(.power))
+        shelf.reload()
+        #expect(shelf.item(id) == initial)
+        for (label, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
+            let colors = palette(appearance)
+            for page in VoiceSettings.Page.allCases {
+                let panel = VoiceSettings(voice: voice, page: page)
+                try await shoot(panel.background(Color(colors.ground)).environment(\.palette, colors).environment(shelf),
+                                "\(label)-voice-\(page)", appearance,
+                                size: CGSize(width: 384, height: panel.height), titled: false)
+            }
+        }
+        await jobs.cancel(id).value
+        #expect(studio.takes.isEmpty && jobs.status(for: id) == nil)
+    }
+
     @Test func offlineListening() async throws {
         // Decode a real WAV, but never ask the audio device to play it. Returning even after
         // cancellation reproduces a native render that was already running when the reader moved.
@@ -993,8 +1059,8 @@ final class MacSnapshots {
                 voicesInstalled = true
             }
             @MainActor func remove() async throws { voicesInstalled = false }
-            @MainActor func synthesize(_ text: String, voice: NarrationVoice) async throws -> Data {
-                spoken.append(text)
+            @MainActor func synthesize(_ take: NarrationTake) async throws -> Data {
+                spoken.append(take.text)
                 while hold { await Task.yield() }
                 if broken { throw CocoaError(.fileReadCorruptFile) }
                 // One second of mono 24 kHz, signed 16-bit PCM.
@@ -1028,7 +1094,8 @@ final class MacSnapshots {
         let reopened = Narration(voices: NarrationVoices(source: source, defaults: defaults))
         #expect(reopened.voice == .bella && reopened.rate == 1.5)
 
-        let text = NSAttributedString(string: "The first sentence. The second sentence. The third sentence.")
+        let lines = ["The first sentence.", "The second sentence.", "The third sentence.", "The fourth sentence.", "The fifth sentence."]
+        let text = NSAttributedString(string: lines.joined(separator: " "))
         let words = text.string as NSString
         source.hold = true
         voice.start(in: text, at: 0)
@@ -1039,19 +1106,22 @@ final class MacSnapshots {
         try await wait { !voice.isPreparing }
         #expect(voice.state == .paused)
         voice.resume()
-        try await wait { source.spoken.count >= 2 }
+        // Short lines need extra buffering at speed. Stop after three
+        // future takes until the current one finishes.
+        try await wait { source.spoken.count >= 4 }
         let first = try #require(voice.player)
         #expect(first.enableRate && first.rate == 1.5)
         #expect(voice.cue == words.range(of: "The first sentence."))
-        #expect(source.spoken == ["The first sentence.", "The second sentence."])
+        #expect(source.spoken == Array(lines.prefix(4)))
         voice.pause()
         other.rate = 1.25
         voice.resume()
         #expect(voice.player === first && first.rate == 1.25)
         voice.finished(first, successfully: true)
-        try await wait { source.spoken.count >= 3 }
+        try await wait { source.spoken.count == lines.count }
         #expect(voice.cue == words.range(of: "The second sentence."))
-        #expect(source.spoken == ["The first sentence.", "The second sentence.", "The third sentence."])
+        #expect(voice.player?.rate == 1.25 && voice.player?.isPlaying == false)
+        #expect(source.spoken == lines)
         voice.finished(first, successfully: true)
         voice.pause()
         voice.previous()
@@ -1063,12 +1133,12 @@ final class MacSnapshots {
         let count = source.spoken.count
         voice.resume()
         try await wait { source.spoken.count > count }
-        other.start(in: text, at: words.range(of: "The third").location)
+        other.start(in: text, at: words.range(of: "The fifth").location)
         source.hold = false
         try await wait { other.player != nil }
         #expect(voice.state == .idle && voice.player == nil && voice.cue == nil)
-        let third = try #require(other.player)
-        other.finished(third, successfully: true)
+        let last = try #require(other.player)
+        other.finished(last, successfully: true)
         #expect(other.state == .idle && other.cue == nil)
 
         let mixed = NSAttributedString(string: "Тихий вечер.\nThe moon rises.")

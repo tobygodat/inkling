@@ -25,6 +25,10 @@ trap 'rm -rf "$temp"' EXIT
 export TEST_RUNNER_INKLING_DEMO="$root/apple/Demo"
 export TEST_RUNNER_INKLING_FIXTURES="$root/target/fixtures"
 export TEST_RUNNER_INKLING_FAKE_AI=1
+export TEST_RUNNER_INKLING_SILENT_SPEECH=1
+if [ -n "${INKLING_KOKORO_FIXTURES:-}" ]; then
+  export TEST_RUNNER_INKLING_KOKORO_FIXTURES="$INKLING_KOKORO_FIXTURES"
+fi
 export TEST_RUNNER_INKLING_DATA_DIR="$temp"
 export TEST_RUNNER_INKLING_FAKE_DELAY_MS="${INKLING_FAKE_DELAY_MS:-5}"
 derived="$root/target/apple"

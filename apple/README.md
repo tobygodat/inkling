@@ -11,13 +11,30 @@
 
 ## Listening on Mac and iPhone
 
-Use the headphones in a book or article to start at the current line. Select text and choose **Listen** to start at a particular word. Skip by sentence, pause, or scroll away to look something up. Choose **Follow** to return to the spoken passage.
+Use **Listen** in a book or article to start at the current line. Select text and choose **Listen** to start at a particular word. Skip ahead or back, pause, or scroll away to look something up. Choose **Follow** to return to the spoken passage.
 
-On iPhone, hold the headphones for **Voice and speed** or tap the speed while listening. On Mac, click the waveform. The system voice works immediately. **Download English voices** fetches about 95 MB once from Hugging Face and selects Heart. Michael, Bella, Sarah and Fenrir are also available. The Inkling voice blends Heart and Bella on the device. Speed ranges from 0.75× to 2×.
+On iPhone, hold **Listen** for **Voice and speed** or tap the speed while listening. On Mac, click the waveform. The system voice works immediately. **Download English voices** fetches about 95 MB once from Hugging Face and selects Heart. You can also choose Michael, Bella, Sarah, Fenrir or Inkling, a blend of Heart and Bella. Speed ranges from 0.75× to 2×.
 
-The text, pronunciation and audio stay on the device. Only the fixed voice pack download needs a connection. The player prepares one sentence ahead and keeps a small audio cache in memory. **Remove downloaded voices** clears the cache, removes the model and returns to the system voice.
+The default is a single narrator. Inkling varies the pace and spacing for dialogue, paragraph breaks and nearby cues. The English voices also respond to short passages in italics or bold.
 
-For an offline synthesis check, put the six files named in `NarrationEngine.swift` in one folder, with no subfolders. Run `INKLING_KOKORO_FIXTURES=/path/to/folder swift test --package-path apple/InklingCore --filter NarrationEngineTests` after `apple/core.sh`. The test verifies the pinned files, decodes each narrator and exercises removal without playing audio. The reader journeys are `apple/snap.sh mac 'listeningFollowsThePassage()' 'offlineListening()'` and `apple/snap.sh iphone <udid> testListeningFollowsThePassage`.
+- **Voice design** lets you adjust warmth, brightness and character. Hear a sample, then choose **Use voice**. Give the design a name to keep it in **Saved voices**. **Reset** restores the original sound and keeps named designs.
+- **Character voices** switches on a cast for just this book. Assign a voice to a name or let Inkling choose. The narrator reads dialogue tags and lines without a clear speaker. Attribution works best with explicit English tags such as “said Finn.”
+- **Pronunciations** applies across this device’s library, including with the system voice. Enter a whole word or phrase under **As written**, enter a sound spelling under **Say it like**, and listen before saving. For example, use *Caoimhe* and *Keeva*. Select a saved entry to edit it. The page and your highlights keep the original spelling.
+- **Book audio** prepares a book or article locally while connected to power. Pause to keep progress, resume later or cancel to delete the partial copy. Finished sections play automatically, even while the rest is waiting. Changing speed keeps the recording. Changes to the text, narrator, cast or pronunciations can require a new copy. Non-Latin passages use the system voice during playback.
+
+Keep Inkling running on an awake Mac. On iPhone, keeping the reader app open is the most reliable way to finish. iOS decides when to grant background time. Preparation saves its place separately from your bookmark and yields to listening, Low Power Mode, heat and low storage. Allow about 173 MB per hour. Inkling caps prepared audio at 4 GiB across books and reserves 2 GiB of disk space.
+
+Listening keeps text, voice settings and audio on this device. Only the fixed voice pack needs a download. **Remove downloaded voices** asks before deleting the model and prepared audio. It keeps saved designs, casts and pronunciations.
+
+### Silent offline checks
+
+After `apple/core.sh`, set `INKLING_KOKORO_FIXTURES` to a folder containing just the six public files named in `NarrationEngine.swift`. The tests verify the pinned pack and synthesize and decode real audio without system playback. The full charging journeys use isolated copies of the pack.
+
+```sh
+swift test --package-path apple/InklingCore
+apple/snap.sh mac 'listeningFollowsThePassage()' 'offlineListening()' 'voiceControls()' 'sameCastAfterSeekingAndReflow()' 'longFormSeekingPreservesWordsAndStress()' 'audiobookRendering()'
+apple/snap.sh iphone "$UDID" testListeningFollowsThePassage testAudiobookSettings testChargingBook
+```
 
 ## Sources and Library
 

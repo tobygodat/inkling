@@ -86,6 +86,7 @@ final class ReaderModel {
         self.narration = narration
         self.rendered = rendered
         self.shelf = shelf
+        narration.attach(id: item.id, rendered: rendered)
         let saved = shelf.pendingPlace(for: item.id)
         let initialChapter = min(saved?.chapter ?? Int(item.chapter), max(rendered.chapters.count - 1, 0))
         let initialFraction = saved?.fraction ?? Double(item.fraction)

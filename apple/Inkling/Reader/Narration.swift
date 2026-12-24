@@ -13,7 +13,8 @@ final class Narration: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDeleg
     private(set) var isPreparing = false
     var follows = true
 
-    private let voices: NarrationVoices
+    let voices: NarrationVoices
+    @ObservationIgnored private(set) var book: NarrationBook?
     var installed: Bool { voices.installed }
     var isInstalling: Bool { voices.isInstalling }
     var voice: NarrationVoice {
@@ -40,14 +41,19 @@ final class Narration: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDeleg
     @ObservationIgnored private(set) var player: AVAudioPlayer?
     @ObservationIgnored private var rendering: Task<Void, Never>?
     @ObservationIgnored private var gap: Task<Void, Never>?
-    @ObservationIgnored private var ahead: (segment: NarrationSegment, audio: Result<Data, Error>?)?
+    private struct Upcoming {
+        let segment: NarrationSegment
+        var audio: Result<AVAudioPlayer, Error>?
+        var warmed = false
+    }
+    @ObservationIgnored private var ahead: [Upcoming] = []
     #if os(iOS)
     @ObservationIgnored private var session: NarrationSession?
     #endif
     #if DEBUG
     @ObservationIgnored var silent = ProcessInfo.processInfo.environment["INKLING_SILENT_SPEECH"] == "1"
     #else
-    private let silent = false
+    let silent = false
     #endif
 
     init(voices: NarrationVoices = .shared) {
@@ -57,9 +63,14 @@ final class Narration: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDeleg
 
     isolated deinit { stop() }
 
+    func attach(id: String, rendered: Rendered) {
+        book = NarrationBook(id: id, rendered: rendered, voices: voices)
+    }
+
     func start(in text: NSAttributedString, at character: Int, title: String = "Inkling") {
         stop()
-        let plan = NarrationPlan(text)
+        voices.audition.stop()
+        let plan = NarrationPlan(text, profile: voices.profile(for: book?.bookID))
         guard let first = plan.next(from: character) else { return }
         voices.active?.stop()
         voices.active = self
@@ -67,6 +78,7 @@ final class Narration: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDeleg
         notice = nil
         follows = true
         state = .playing
+        voices.books?.listening = true
         #if os(iOS)
         if !silent { session = NarrationSession(self, title: title) }
         #endif
@@ -88,6 +100,7 @@ final class Narration: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDeleg
     func pause() {
         guard state == .playing else { return }
         state = .paused
+        voices.books?.listening = false
         if gap != nil {
             advance()
         } else if current != nil {
@@ -106,6 +119,8 @@ final class Narration: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDeleg
 
     func resume() {
         guard state == .paused else { return }
+        voices.audition.stop()
+        voices.books?.listening = true
         follows = true
         state = .playing
         if activate() { play() }
@@ -119,7 +134,10 @@ final class Narration: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDeleg
         segment = nil
         cue = nil
         state = .idle
-        if voices.active === self { voices.active = nil }
+        if voices.active === self {
+            voices.active = nil
+            voices.books?.listening = voices.audition.sample != nil
+        }
         #if os(iOS)
         session?.close()
         session = nil
@@ -139,20 +157,17 @@ final class Narration: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDeleg
     }
 
     func voiceChanged() {
-        guard let segment else { return }
-        if gap != nil {
-            // The last sentence has already finished. Discard the old voice's lookahead.
-            guard let next = plan?.next(from: NSMaxRange(segment.range)) else { stop(); return }
-            select(next)
-        } else if current != nil, let cue, let remaining = plan?.next(from: cue.location) {
-            select(remaining)
-        } else {
-            select(segment)
-        }
+        guard let segment, let text = plan?.text else { return }
+        let offset = gap != nil ? NSMaxRange(segment.range) : (cue ?? segment.range).location
+        let updated = NarrationPlan(text, profile: voices.profile(for: book?.bookID))
+        guard let next = updated.next(from: offset) else { stop(); return }
+        plan = updated
+        select(next)
     }
 
     func rateChanged() {
         player?.rate = Float(rate)
+        fillBuffer()
         if current != nil, let cue, let remaining = plan?.next(from: cue.location) {
             select(remaining)
         }
@@ -174,8 +189,8 @@ final class Narration: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDeleg
         if !keepingRender {
             rendering?.cancel()
             rendering = nil
+            ahead.removeAll()
         }
-        ahead = nil
         isPreparing = false
     }
 
@@ -190,11 +205,8 @@ final class Narration: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDeleg
         guard state == .playing, !isPreparing, let segment else { return }
         if let player {
             guard silent || player.play() else { failed(); return }
-            if ahead == nil, let next = plan?.next(from: NSMaxRange(segment.range)), !Self.needsSystem(next) {
-                ahead = (next, nil)
-                render(next)
-            }
-        } else if voice == .system || Self.needsSystem(segment) {
+            fillBuffer()
+        } else if segment.needsSystem {
             speak(segment)
         } else {
             isPreparing = true
@@ -202,35 +214,62 @@ final class Narration: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDeleg
         }
     }
 
-    // These Kokoro voices speak English. Let the system pick a suitable local voice for
-    // other scripts, then return to the chosen narrator for the next English sentence.
-    private static func needsSystem(_ segment: NarrationSegment) -> Bool {
-        segment.spoken.range(of: #"[\p{Letter}&&[^\p{Latin}]]"#, options: .regularExpression) != nil
+    /// One long sentence usually suffices. Short exchanges can outrun synthesis,
+    /// so aim for four seconds at the requested speed, up to three takes. Only
+    /// warm the immediate successor, and never buffer past a system passage.
+    private func fillBuffer() {
+        guard state == .playing, player != nil, let segment else { return }
+        var seconds = 0.0
+        for i in ahead.indices {
+            guard case .success(let ready)? = ahead[i].audio else { return }
+            if i == 0, !silent, !ahead[i].warmed {
+                ahead[i].warmed = ready.prepareToPlay()
+            }
+            seconds += ready.duration
+        }
+        guard ahead.count < 3, seconds < 4 * rate, rendering == nil else { return }
+        let last = ahead.last?.segment ?? segment
+        guard let next = plan?.next(from: NSMaxRange(last.range)), !next.needsSystem else { return }
+        ahead.append(Upcoming(segment: next))
+        render(next)
     }
 
     // At most one native render is in flight. When playback catches up, promote that same
     // request to the current sentence, whether its WAV is ready or still being generated.
     private func render(_ part: NarrationSegment) {
-        rendering = Task { [weak self, source = voices.source, voice] in
+        let id = book?.bookID, fingerprint = book?.fingerprint
+        rendering = Task { [weak self, source = voices.source, books = voices.books] in
             guard !Task.isCancelled else { return }
-            let result: Result<Data, Error>
-            do { result = .success(try await source.synthesize(part.spoken, voice: voice)) }
-            catch { result = .failure(error) }
+            let result: Result<AVAudioPlayer, Error>
+            do {
+                let data: Data
+                if let id, let fingerprint,
+                   let audio = await books?.audio(bookID: id, fingerprint: fingerprint, key: part.take.key) {
+                    data = audio
+                } else {
+                    try Task.checkCancellation()
+                    data = try await source.synthesize(part.take)
+                }
+                try Task.checkCancellation()
+                let player = try AVAudioPlayer(data: data)
+                player.enableRate = true
+                result = .success(player)
+            } catch { result = .failure(error) }
             guard !Task.isCancelled, let self else { return }
             self.rendering = nil
-            if self.ahead != nil {
-                self.ahead?.audio = result
+            if let last = self.ahead.indices.last {
+                self.ahead[last].audio = result
+                self.fillBuffer()
             } else {
                 self.load(result)
             }
         }
     }
 
-    private func load(_ audio: Result<Data, Error>) {
+    private func load(_ audio: Result<AVAudioPlayer, Error>) {
         isPreparing = false
         do {
-            let player = try AVAudioPlayer(data: audio.get())
-            player.enableRate = true
+            let player = try audio.get()
             player.rate = Float(rate)
             player.delegate = self
             self.player = player
@@ -248,10 +287,12 @@ final class Narration: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDeleg
 
     private func speak(_ part: NarrationSegment) {
         let utterance = AVSpeechUtterance(string: part.spoken)
-        if Self.needsSystem(part), let language = NLLanguageRecognizer.dominantLanguage(for: part.spoken) {
+        if voice != .system, let language = NLLanguageRecognizer.dominantLanguage(for: part.spoken) {
             utterance.voice = AVSpeechSynthesisVoice(language: language.rawValue)
         }
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * Float(rate)
+        utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate,
+                             AVSpeechUtteranceDefaultSpeechRate * Float(rate) * part.take.pace)
+        utterance.volume = min(1, 0.9 * pow(10, part.take.gainDB / 20))
         current = utterance
         if silent {
             let words = part.spoken as NSString
@@ -281,12 +322,13 @@ final class Narration: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDeleg
     func finished(_ audio: AVAudioPlayer, successfully: Bool) {
         guard player === audio else { return }
         player = nil
-        if successfully { completed() } else { failed() }
+        // Neural buffers already contain the directed breath.
+        if successfully { advance() } else { failed() }
     }
 
     private func completed() {
-        guard !silent, state == .playing, let segment, segment.pause > 0 else { advance(); return }
-        let seconds = segment.pause / rate
+        guard !silent, state == .playing, let segment, segment.take.pauseMS > 0 else { advance(); return }
+        let seconds = Double(segment.take.pauseMS) / 1000 / rate
         gap = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(seconds)) }
             catch { return }
@@ -297,11 +339,12 @@ final class Narration: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDeleg
 
     private func advance() {
         guard let segment else { return }
-        if let ahead {
+        if !ahead.isEmpty {
+            let next = ahead.removeFirst()
             reset(keepingRender: true)
-            self.segment = ahead.segment
-            cue = ahead.segment.range
-            if let audio = ahead.audio { load(audio) }
+            self.segment = next.segment
+            cue = next.segment.range
+            if let audio = next.audio { load(audio) }
             else { isPreparing = true }
         } else if let next = plan?.next(from: NSMaxRange(segment.range)) {
             select(next)

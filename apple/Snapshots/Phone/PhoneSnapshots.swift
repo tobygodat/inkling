@@ -9,7 +9,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
     private var environment: [String: String] { ProcessInfo.processInfo.environment }
     /// The appearance the app is launched in. The Simulator's own setting doesn't reach apps on a
     /// Simulator booted headless, so the app takes it from `INKLING_APPEARANCE`.
-    private var appearance = "light"
+    var appearance = "light"
     /// 44 pt. XCUI subtracts fractional origins and can report 43.99999999999999.
     private let touchTarget: CGFloat = 44 - 0.001
     /// The appearances a journey runs in: both, or the ones apple/snap.sh gives it as `test@light`.
@@ -2316,7 +2316,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         return tallest
     }
 
-    @MainActor func launch(data: String, demo: Bool, sharing: Bool = false, largeType: Bool = false, pace: Double? = nil, finishing: Bool = false, silentSpeech: Bool = false) -> XCUIApplication {
+    @MainActor func launch(data: String, demo: Bool, sharing: Bool = false, largeType: Bool = false, pace: Double? = nil, finishing: Bool = false, silentSpeech: Bool = false, bookPower: Bool? = nil) -> XCUIApplication {
         let app = XCUIApplication()
         if largeType { app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityM"] }
         app.launchEnvironment = [
@@ -2325,7 +2325,8 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             "INKLING_FAKE_DELAY_MS": environment["INKLING_FAKE_DELAY_MS"] ?? "5",
             "INKLING_APPEARANCE": appearance,
         ]
-        if silentSpeech { app.launchEnvironment["INKLING_SILENT_SPEECH"] = "1" }
+        if silentSpeech || environment["INKLING_SILENT_SPEECH"] == "1" { app.launchEnvironment["INKLING_SILENT_SPEECH"] = "1" }
+        if let bookPower { app.launchEnvironment["INKLING_TEST_BOOK_POWER"] = bookPower ? "1" : "0" }
         if sharing { app.launchEnvironment["INKLING_TEST_SHARE"] = "1" }
         if finishing { app.launchEnvironment["INKLING_FINISH_ARTICLES"] = "1" }
         if let pace { app.launchEnvironment["INKLING_PAGE_PACE"] = "\(pace)" }
@@ -2346,7 +2347,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         XCTAssertTrue(app.navigationBars["Profile"].waitForExistence(timeout: 5))
     }
 
-    @MainActor private func tapTab(_ app: XCUIApplication, _ title: String) {
+    @MainActor func tapTab(_ app: XCUIApplication, _ title: String) {
         let target = app.otherElements["tab-bar"].buttons[title]
         if !target.waitForExistence(timeout: 2) {
             app.collectionViews.firstMatch.swipeDown()

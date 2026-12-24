@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import ImageIO
 import InklingCore
@@ -24,6 +25,8 @@ nonisolated struct Rendered: @unchecked Sendable {
     let runs: [Run]
     /// The pictures, in the order they come.
     var pictures: [Picture] = []
+    /// Stable across reflows. Include markup, since styling can change word stress.
+    var narrationID: String = ""
 
     struct Run {
         let chapter: Int
@@ -188,7 +191,8 @@ nonisolated struct Rendered: @unchecked Sendable {
             }
         }
         copy.endEditing()
-        return Rendered(text: copy, chapters: chapters, prose: prose, titles: titles, runs: runs, pictures: pictures)
+        return Rendered(text: copy, chapters: chapters, prose: prose, titles: titles, runs: runs, pictures: pictures,
+                        narrationID: narrationID)
     }
 }
 
@@ -250,9 +254,14 @@ nonisolated struct Renderer {
     static func render(_ book: Book, set: Typesetting, folder: URL, byline: String?) -> Rendered {
         var renderer = Renderer(set: set, folder: folder, byline: byline)
         let titles = book.chapters.map(\.label)
+        var identity = SHA256()
         var spans: [NSRange] = []
         var prose: [NSRange] = []
         for (index, chapter) in book.chapters.enumerated() {
+            for content in [chapter.title ?? "", chapter.label, chapter.text] {
+                identity.update(data: Data("\(content.utf8.count):".utf8))
+                identity.update(data: Data(content.utf8))
+            }
             let start = renderer.out.length
             renderer.chapter(index, chapter, in: book)
             prose.append(NSRange(location: renderer.proseStart, length: renderer.out.length - renderer.proseStart))
@@ -265,9 +274,13 @@ nonisolated struct Renderer {
                 renderer.finishLine()
                 #endif
             }
-            spans.append(NSRange(location: start, length: renderer.out.length - start))
+            // Checkpoints count UTF-16 units, including skipped bylines and controls.
+            let length = renderer.out.length - start
+            identity.update(data: Data("\(length):".utf8))
+            spans.append(NSRange(location: start, length: length))
         }
-        return Rendered(text: renderer.out, chapters: spans, prose: prose, titles: titles, runs: renderer.runs, pictures: renderer.pictures)
+        return Rendered(text: renderer.out, chapters: spans, prose: prose, titles: titles, runs: renderer.runs, pictures: renderer.pictures,
+                        narrationID: identity.finalize().base64)
     }
 
     #if os(iOS)
@@ -547,12 +560,11 @@ nonisolated struct Renderer {
         case let code as InlineCode:
             style.code = true
             append(code.code, attributes(style, paragraph))
-        case is Emphasis:
-            style.italic.toggle()
+        case is Emphasis, is Strong:
+            let start = out.length
+            if markup is Emphasis { style.italic.toggle() } else { style.weight = .semibold }
             for child in markup.children { inline(child, style, paragraph) }
-        case is Strong:
-            style.weight = .semibold
-            for child in markup.children { inline(child, style, paragraph) }
+            if out.length - start <= 30 { mark(.narrationStress, from: start) }
         case is Strikethrough:
             style.strike = true
             for child in markup.children { inline(child, style, paragraph) }
