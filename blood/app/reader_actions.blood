@@ -5,7 +5,7 @@ pub extern service ReaderMenuEvents {
 }
 
 pub fn reader_register(cls:native.Obj) -> bool needs { native.Apple,ReaderEvents,ReaderMenuEvents,VoiceSessionEvents,VoicePlaybackEvents,BookAudioEvents } {
-    for selector in [c"readerActivityItem:",c"readerCheckpoint:",c"readerBackground:",c"readerActive:",c"readerSpoke:",c"readerStop:",c"readerTouched:",c"readerSample:",c"readerFrame:",c"readerPick:",c"readerSlice:",c"readerScroll:",c"readerTap:",c"readerPan:",c"scrollViewWillBeginDragging:",c"readerSweep:",c"readerResumeSweep:",c"readerWash:"] {
+    for selector in [c"readerActivityItem:",c"readerCheckpoint:",c"readerBackground:",c"readerActive:",c"readerSpoke:",c"readerStop:",c"readerTouched:",c"readerSample:",c"readerFrame:",c"readerPick:",c"readerSlice:",c"readerScroll:",c"readerTap:",c"readerPan:",c"scrollViewWillBeginDragging:",c"readerSweep:",c"readerResumeSweep:",c"readerWash:",c"readerWashChrome:",c"readerWashEnd:"] {
         if !native.method(cls,selector,ReaderEvents.event(),c"v@:@") { return false }
     }
     if !reader_voice_methods(cls) { return false }
@@ -160,6 +160,8 @@ pub fn reader_select(move a:native.Obj) {
         if native.Apple.associated(a,native.Apple.sel(c"readerTicket"))!=node(db,"reader.ticket") { return }
         let link=native.Apple.associated(a,native.Apple.sel(c"readerLink"))
         if link!=native.nil() {
+            // The tap has already opened this note.
+            if native.text(link).starts_with("inkling-note:") && native.Apple.media_time()-value(db,"reader.noteTapped")<1.0 { return }
             let words=native.Apple.associated(a,native.Apple.sel(c"readerWords"))
             if words!=native.nil() { native.put(db,"reader.linkLabel",words) }
             reader_follow_url(root,native.text(link))
@@ -222,7 +224,7 @@ pub fn reader_toggle(root:native.Obj,r:native.Range) needs { native.Apple,Librar
 pub fn reader_simultaneous(move root:native.Obj,move cmd:native.Obj,move gesture:native.Obj,move other:native.Obj) -> bool {
     provide { native.Apple } {
         let db=store(root)
-        gesture==node(db,"reader.tap") && other!=native.get(node(db,"reader"),c"panGestureRecognizer")
+        (gesture==node(db,"reader.tap") || gesture==node(db,"reader.press")) && other!=native.get(node(db,"reader"),c"panGestureRecognizer")
     }
 }
 
@@ -268,6 +270,7 @@ pub fn reader_tap(root:native.Obj,sender:native.Obj) needs { native.Apple,Librar
     let db=store(root)
     let view=node(db,"reader")
     if value(db,"tab")==2.0 || native.text_range(view,c"selectedRange").length>0 { return }
+    reader_wash_hurry(root)
     reader_interact(db)
     let point=native.Apple.point(sender,native.Apple.sel(c"locationInView:"),view)
     let pos=native.Apple.at(view,native.Apple.sel(c"closestPositionToPoint:"),point)
@@ -277,9 +280,18 @@ pub fn reader_tap(root:native.Obj,sender:native.Obj) needs { native.Apple,Librar
         let len=native.get(storage,c"length").bits()
         if offset<=len {
             for i in (std.num.max(offset,1u64)-1)..std.num.min(offset+1,len) {
-                if native.msg_three(storage,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("NSLink"),native.num(i),native.nil())!=native.nil() { return }
+                let link=native.msg_three(storage,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("NSLink"),native.num(i),native.nil())
+                // UIKit waits for a second tap before it follows a link. A note opens at once, below.
+                if link==native.nil() || native.text(native.get(link,c"absoluteString")).starts_with("inkling-note:") { continue }
+                // The nearest letter to blank paper can be a link far away. Only a touch on it is its own.
+                let .Some(box)=reader_letter(view,i) else { continue }
+                if std.f64.abs(point.w-box.x-box.w/2.0)<=box.w/2.0+12.0 && std.f64.abs(point.h-box.y-box.h/2.0)<=box.h/2.0+12.0 { return }
             }
-            if reader_near_note(view,storage,offset,len,point) is .Some(url) { reader_follow_url(root,url); return }
+            if reader_near_note(view,storage,offset,len,point) is .Some(url) {
+                save(db,"reader.noteTapped",native.Apple.media_time())
+                reader_follow_url(root,url)
+                return
+            }
         }
     }
     if value(db,"reader.controls")==2.0 { return }
@@ -359,8 +371,10 @@ pub fn reader_action(root:native.Obj,tag:u64) needs { native.Apple,Library } {
     save(db,"reader.panel",0.0)
     if tag==200 || tag==204 || tag==21 || tag==25 {
         save(db,"reader.panel",if tag==25 { 204.0 } else { tag.to_f64() })
-    } else if tag==201 && i>0 { reader_chapter(root,i-1,.Arrive) }
-    else if tag==202 { reader_chapter(root,i+1,.Arrive) }
+        // Draw the wash's blots once the sheet has come to rest, before a swatch can need them.
+        if tag==21 && native.phone() { native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerWash:"),native.nil(),0.6) }
+    } else if tag==201 && i>0 { reader_chapter(root,i-1,.Dip) }
+    else if tag==202 { reader_chapter(root,i+1,.Dip) }
     else if tag>=210 && tag<=240 {
         if tag>=220 && tag<=228 && !reader_pinned(db) { reader_capture(root,tag) }
         if !Library.reader_change(db,tag) { issue(db,"Couldn’t save the change.") }
@@ -371,24 +385,27 @@ pub fn reader_action(root:native.Obj,tag:u64) needs { native.Apple,Library } {
     refresh(root,false)
 }
 
+priv fn reader_letter(view:native.Obj,i:u64) -> Option<native.Rect> needs { native.Apple } {
+    let a=native.msg_two(view,native.Apple.sel(c"positionFromPosition:offset:"),native.get(view,c"beginningOfDocument"),native.num(i))
+    if a==native.nil() { return .None }
+    let b=native.msg_two(view,native.Apple.sel(c"positionFromPosition:offset:"),a,native.num(1))
+    if b==native.nil() { return .None }
+    let range=native.msg_two(view,native.Apple.sel(c"textRangeFromPosition:toPosition:"),a,b)
+    if range==native.nil() { return .None }
+    .Some(native.Apple.text_box(view,native.Apple.sel(c"firstRectForRange:"),range))
+}
+
 priv fn reader_near_note(view:native.Obj,storage:native.Obj,offset:u64,len:u64,point:native.Size) -> Option<str> needs { native.Apple } {
     let nearest:Option<str> = .None
     let distance=1000.0
     let start=std.num.max(96u64,offset)-96
-    let begin=native.get(view,c"beginningOfDocument")
     let key=native.string("NSLink")
     for i in start..std.num.min(len,offset+96) {
         let link=native.msg_three(storage,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),key,native.num(i),native.nil())
         if link==native.nil() { continue }
         let url=native.text(native.get(link,c"absoluteString"))
         if !url.starts_with("inkling-note:") { continue }
-        let a=native.msg_two(view,native.Apple.sel(c"positionFromPosition:offset:"),begin,native.num(i))
-        if a==native.nil() { continue }
-        let b=native.msg_two(view,native.Apple.sel(c"positionFromPosition:offset:"),a,native.num(1))
-        if b==native.nil() { continue }
-        let range=native.msg_two(view,native.Apple.sel(c"textRangeFromPosition:toPosition:"),a,b)
-        if range==native.nil() { continue }
-        let rect=native.Apple.text_box(view,native.Apple.sel(c"firstRectForRange:"),range)
+        let .Some(rect)=reader_letter(view,i) else { continue }
         let dx=std.f64.abs(point.w-rect.x-rect.w/2.0)
         let dy=std.f64.abs(point.h-rect.y-rect.h/2.0)
         if dx<=22.0 && dy<=22.0 && dx*dx+dy*dy<distance {
@@ -427,10 +444,13 @@ pub fn reader_event(move root:native.Obj,move cmd:native.Obj,move sender:native.
         else if cmd==native.Apple.sel(c"readerScroll:") { reader_scrolled(root) }
         else if cmd==native.Apple.sel(c"readerPan:") { reader_pan(root,sender) }
         else if cmd==native.Apple.sel(c"readerTap:") { reader_tap(root,sender) }
-        else if cmd==native.Apple.sel(c"scrollViewWillBeginDragging:") && sender==node(store(root),"reader") { voice_hand(root); reader_cancel_layout(store(root)); reader_interact(store(root)) }
+        else if cmd==native.Apple.sel(c"scrollViewWillBeginDragging:") && sender==node(store(root),"reader") { voice_hand(root); reader_cancel_layout(store(root)); reader_wash_hurry(root); reader_interact(store(root)) }
+        else if cmd==native.Apple.sel(c"scrollViewWillBeginDragging:") && sender==node(store(root),"rows") { close_reveal(store(root),true) }
         else if cmd==native.Apple.sel(c"readerResumeSweep:") && sender==node(store(root),"reader.sweep") { native.set(sender,c"setPaused:",native.nil()) }
         else if cmd==native.Apple.sel(c"readerSweep:") { reader_sweep(store(root)) }
-        else if cmd==native.Apple.sel(c"readerWash:") { reader_wash(store(root),sender) }
+        else if cmd==native.Apple.sel(c"readerWash:") { reader_wash(root,sender) }
+        else if cmd==native.Apple.sel(c"readerWashChrome:") { reader_wash_chrome(root,sender) }
+        else if cmd==native.Apple.sel(c"readerWashEnd:") { reader_wash_end(root,sender) }
     }
 }
 

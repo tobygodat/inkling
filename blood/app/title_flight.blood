@@ -1,0 +1,343 @@
+namespace app
+
+/// The list has gone and the page starts to come. Between them is only paper
+/// and the title on its way.
+pub const PAGE_GONE: f64 = 1.0/2.3
+priv const FLIGHT_LANDS: f64 = 0.86
+
+pub fn ramp(t: f64,from: f64,to: f64) -> f64 { clamp((t-from)/(to-from)) }
+priv fn smooth(t: f64) -> f64 { t*t*(3.0-2.0*t) }
+
+/// A reading page's bar goes and comes with the page under the finger. The
+/// writing page and Reduce Motion change theirs once, with a crossfade.
+pub fn bar_follows(db: native.Obj) -> bool needs { native.Apple } {
+    value(db,"tab") != 2.0 && value(db,"pin") == 0.0 && value(db,"reduced") == 0.0
+}
+/// Which of the two bars is up. They change over on the empty paper.
+pub fn bar_page(db: native.Obj) -> bool needs { native.Apple } {
+    if bar_follows(db) { value(db,"page") > PAGE_GONE } else { value(db,"target") == 1.0 }
+}
+pub fn bar_travel(root: native.Obj,t: f64) needs { native.Apple } {
+    let db = store(root)
+    let nav = navigator(root)
+    let bar = native.get(nav,c"navigationBar")
+    let page = bar_page(db)
+    if bar_follows(db) && page != (value(db,"bar.page") == 1.0) {
+        save(db,"bar.page",if page { 1.0 } else { 0.0 })
+        nav_items(db,page)
+        if route(root).is_empty() { bar_name(db,bar) }
+        reader_header_sync(root)
+    }
+    let shown = if t <= 0.0 || t >= 1.0 || !bar_follows(db) { 1.0 } else if page { ramp(t,PAGE_GONE,0.86) } else { 1.0-t/PAGE_GONE }
+    // A swipe can begin on folded bars. Their return is an animation that would
+    // hide how far the page has gone, so it runs on top of that instead.
+    let layer = native.get(bar,c"layer")
+    if t > 0.0 && t < 1.0 && bar_follows(db) && native.send(layer,c"animationForKey:",native.string("opacity")) != native.nil() {
+        let seen = native.get(layer,c"presentationLayer")
+        let now = if seen == native.nil() { 0.0 } else { native.Apple.d(native.send(seen,c"valueForKey:",native.string("opacity")),native.Apple.sel(c"doubleValue")) }
+        native.set(layer,c"removeAnimationForKey:",native.string("opacity"))
+        native.settle(layer,"opacity",now-shown,native.INKLINGMOTION_PLACESPRING)
+    }
+    // UIKit takes the bar's room off the page if it is ever fully clear.
+    alpha(bar,std.f64.max(0.004,shown))
+}
+
+pub struct FlightWord { at: u64, words: str }
+/// The title's words and where each starts, in UTF-16 as UIKit counts.
+pub fn flight_words(title: str) -> Vec<FlightWord> {
+    let out: Vec<FlightWord> = []
+    let word = ""
+    let start = 0u64
+    let at = 0u64
+    for c in title.chars() {
+        if std.text.is_whitespace(c) {
+            if !word.is_empty() { out.push(FlightWord { at: start,words: word.clone() }); word = "" }
+        } else {
+            if word.is_empty() { start = at }
+            std.text.push_char(mut word,c)
+        }
+        let one = ""
+        std.text.push_char(mut one,c)
+        at += markup.utf16_len(one)
+    }
+    if !word.is_empty() { out.push(FlightWord { at: start,words: word }) }
+    out
+}
+test "a flying title counts words where UIKit does" {
+    let w = flight_words("On 𝒜 café  walk")
+    assert w.len() == 4
+    assert w[1].at == 3 && w[2].at == 6 && w[3].at == 12
+}
+
+/// Where a word's left edge meets the baseline, in the text view.
+priv fn word_spot(v: native.Obj,at: u64) -> Option<native.Size> needs { native.Apple } {
+    let lm = native.get(v,c"textLayoutManager")
+    let loc = reader_location(lm,at)
+    let frag = native.send(lm,c"textLayoutFragmentForLocation:",loc)
+    let line = native.msg_two(frag,native.Apple.sel(c"textLineFragmentForTextLocation:isUpstreamAffinity:"),loc,native.nil())
+    if line == native.nil() { return .None }
+    let base = native.msg_two(lm,native.Apple.sel(c"offsetFromLocation:toLocation:"),reader_location(lm,0),native.get(native.get(frag,c"rangeInElement"),c"location")).bits()
+    if base > at { return .None }
+    let b = native.Apple.bounds(line,native.Apple.sel(c"typographicBounds"))
+    let f = native.Apple.bounds(frag,native.Apple.sel(c"layoutFragmentFrame"))
+    let inset = native.Apple.bounds(v,native.Apple.sel(c"textContainerInset"))
+    let x = native.Apple.character(line,native.Apple.sel(c"locationForCharacterAtIndex:"),at-base).w
+    let drop = native.Apple.dimensions(line,native.Apple.sel(c"glyphOrigin")).h
+    .Some(native.Size { w: f.x+b.x+x+inset.y,h: f.y+b.y+drop+inset.x })
+}
+
+/// UILabel doesn't say where its words are. Lay the same words out in the same
+/// room, and center them down the label as it does.
+priv fn label_spots(root: native.Obj,flight: native.Obj,v: native.Obj,words: [FlightWord],key: str,lines: u64) needs { native.Apple } {
+    let r = bounds(v)
+    let font = native.get(v,c"font")
+    let copy = native.send(native.Apple.cls(c"UITextView"),c"textViewUsingTextLayoutManager:",native.num(1))
+    let _ = native.Apple.scalar(native.get(copy,c"textContainer"),native.Apple.sel(c"setLineFragmentPadding:"),0.0)
+    let _ = native.Apple.rect(copy,native.Apple.sel(c"setTextContainerInset:"),native.frame(0.0,0.0,0.0,0.0))
+    place(copy,0.0,0.0,r.w,std.f64.max(r.h,400.0))
+    let style = native.make(c"NSMutableParagraphStyle")
+    // A label keeps a short last word company. A text view does not.
+    native.set(style,c"setLineBreakStrategy:",native.num(65535))
+    let attrs = native.make(c"NSMutableDictionary")
+    native.put(attrs,"NSFont",font)
+    native.put(attrs,"NSParagraphStyle",style)
+    native.set(native.get(copy,c"textStorage"),c"setAttributedString:",native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSAttributedString"),c"alloc"),native.Apple.sel(c"initWithString:attributes:"),native.get(v,c"text"),attrs)))
+    let lm = native.get(copy,c"textLayoutManager")
+    native.set(lm,c"ensureLayoutForRange:",native.get(lm,c"documentRange"))
+    let tall = native.Apple.bounds(lm,native.Apple.sel(c"usageBoundsForTextContainer")).h
+    let one = native.Apple.d(font,native.Apple.sel(c"lineHeight"))
+    let shown = std.f64.min(tall,one*lines.to_f64()+1.0)
+    let o = native.Apple.convert_point(v,native.Apple.sel(c"convertPoint:toView:"),native.Size { w: 0.0,h: (r.h-shown)/2.0 },root)
+    let top = -1.0f64
+    for i in 0u64..words.len() {
+        if word_spot(copy,words[i].at) is .Some(at) {
+            if top < 0.0 { top = at.h }
+            // Words the label cut off have no place there.
+            if at.h > shown || at.w > r.w-4.0 { continue }
+            save(flight,"${key}x$i",o.w+at.w)
+            save(flight,"${key}y$i",o.h+at.h)
+            save(flight,"${key}line$i",std.f64.floor((at.h-top)/one+0.5))
+        }
+    }
+}
+
+/// The row on screen the open page came from, or nil when it has scrolled
+/// away or is no longer in the list.
+priv fn flight_row(db: native.Obj) -> native.Obj needs { native.Apple } {
+    let id = node(entry(db,value(db,"tab").to_u64(),value(db,"selection").to_u64()),"id")
+    if id == native.nil() { return id }
+    let scroll = node(db,"rows")
+    let r = bounds(scroll)
+    for i in 0u64..value(db,"cells").to_u64() {
+        let cell = node(db,"cell$i")
+        if value(db,"bound$i") == 0.0 || native.get(cell,c"isHidden").bits() != 0 { continue }
+        if native.send(id,c"isEqual:",node(db,"motion.item$i")).bits() == 0 { continue }
+        let v = node(db,"name$i")
+        let at = native.Apple.convert_point(v,native.Apple.sel(c"convertPoint:toView:"),native.Size { w: 0.0,h: bounds(v).h/2.0 },scroll).h-r.y
+        return if at > 0.0 && at < r.h-36.0 { v } else { native.nil() }
+    }
+    native.nil()
+}
+
+/// Carry the title word by word between its row and the page, following the
+/// page's one number, so a finger can hold it and the way back is the way out.
+pub fn title_flight(root: native.Obj,t: f64) needs { Library,native.Apple } {
+    let db = store(root)
+    if !native.phone() { return }
+    if t <= 0.0 || t >= 1.0 { flight_end(db,false); reader_drop(db,"flight.none"); return }
+    if value(db,"tab") == 2.0 || value(db,"pin") != 0.0 || value(db,"reduced") != 0.0 { return }
+    if node(db,"flight.none") != native.nil() { return }
+    let flight = node(db,"flight")
+    if flight == native.nil() {
+        let row = flight_row(db)
+        if row == native.nil() { save(db,"flight.none",1.0); return }
+        flight = native.make(c"NSMutableDictionary")
+        native.put(db,"flight",flight)
+        native.put(flight,"row",row)
+        save(flight,"returns",if t > 0.5 { 1.0 } else { 0.0 })
+        let title = native.text(native.get(row,c"text"))
+        let words = flight_words(title)
+        label_spots(root,flight,row,words,"r",native.get(row,c"numberOfLines").bits())
+        let holder = box(flight,root,"holder")
+        let _ = native.msg_two(root,native.Apple.sel(c"insertSubview:aboveSubview:"),holder,node(db,"detail"))
+        place(holder,0.0,0.0,bounds(root).w,bounds(root).h)
+        native.set(holder,c"setUserInteractionEnabled:",native.nil())
+        native.set(holder,c"setAccessibilityElementsHidden:",native.num(1))
+        // Two lines never show more words than this.
+        let count = std.num.min(words.len(),40u64)
+        save(flight,"count",count.to_f64())
+        for i in 0u64..count {
+            let v = native.label(holder,native.frame(0.0,0.0,1.0,1.0),words[i].words,"Inter-Regular",14.0,native.LIGHT.ink)
+            native.set(v,c"setAdjustsFontForContentSizeCategory:",native.nil())
+            native.set(v,c"setTextColor:",native.get(row,c"textColor"))
+            native.put(flight,"word$i",v)
+            save(flight,"at$i",words[i].at.to_f64())
+        }
+        flight_dress(flight,native.get(row,c"font"))
+        alpha(row,0.0)
+    }
+    if value(flight,"aimed") == 0.0 {
+        if t < 0.7 || value(flight,"returns") != 0.0 { flight_aim(root,flight,t) }
+        if value(flight,"aimed") == 0.0 && (t >= 0.7 || value(flight,"returns") != 0.0) {
+            // The text isn't here yet, so there is nowhere to land.
+            flight_end(db,true)
+            save(db,"flight.none",1.0)
+            return
+        }
+    }
+    flight_move(db,flight,t)
+}
+
+priv fn flight_dress(flight: native.Obj,font: native.Obj) needs { native.Apple } {
+    save(flight,"points",native.Apple.d(font,native.Apple.sel(c"pointSize")))
+    save(flight,"tall",native.Apple.d(font,native.Apple.sel(c"lineHeight")))
+    save(flight,"ascent",native.Apple.d(font,native.Apple.sel(c"ascender")))
+    for i in 0u64..value(flight,"count").to_u64() {
+        let v = node(flight,"word$i")
+        native.set(v,c"setFont:",font)
+        let _ = native.get(v,c"sizeToFit")
+    }
+}
+
+/// The headline when it is on screen, or the bar once that has scrolled away.
+priv fn flight_aim(root: native.Obj,flight: native.Obj,t: f64) needs { native.Apple } {
+    let db = store(root)
+    let m = node(db,"reader.model")
+    if m == native.nil() || node(m,"reader.goal") != native.nil() || node(m,"reader.ticket") != node(db,"reader.ticket") { return }
+    let row = node(flight,"row")
+    let title = native.get(row,c"text")
+    let size = native.Apple.d(native.get(row,c"font"),native.Apple.sel(c"pointSize"))
+    let words: Vec<FlightWord> = []
+    for i in 0u64..value(flight,"count").to_u64() { words.push(FlightWord { at: value(flight,"at$i").to_u64(),words: "" }) }
+    let font = native.nil()
+    let v = node(db,"reader")
+    let all = native.get(v,c"textStorage")
+    let n = native.get(title,c"length").bits()
+    let headline = value(m,"reader.article") == 1.0 && value(db,"reader.headed") < 0.5 && native.get(all,c"length").bits() > n &&
+        native.send(native.Apple.substring(native.get(all,c"string"),native.Apple.sel(c"substringWithRange:"),native.Range { location: 0,length: n }),c"isEqualToString:",title).bits() != 0
+    if headline {
+        font = native.msg_three(all,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("NSFont"),native.nil(),native.nil())
+        if font == native.nil() { return }
+        let tall = native.Apple.d(font,native.Apple.sel(c"lineHeight"))
+        let raised = native.msg_three(all,native.Apple.sel(c"attribute:atIndex:effectiveRange:"),native.string("NSBaselineOffset"),native.nil(),native.nil())
+        // The line's own baseline leaves out how far its letters are raised,
+        // and the text view draws them on whole pixels.
+        let rise = if raised == native.nil() { 0.0 } else { native.Apple.d(raised,native.Apple.sel(c"doubleValue")) }
+        let first = 0.0f64
+        let last = 0.0f64
+        for i in 0u64..words.len() {
+            if word_spot(v,words[i].at) is .Some(at) {
+                let o = native.Apple.convert_point(v,native.Apple.sel(c"convertPoint:toView:"),native.Size { w: at.w,h: std.f64.ceil((at.h-rise)*3.0-0.01)/3.0 },root)
+                if i == 0 { first = o.h }
+                save(flight,"px$i",o.w)
+                save(flight,"py$i",o.h)
+                save(flight,"pline$i",std.f64.floor((o.h-first)/tall+0.5))
+                last = std.f64.max(last,at.h)
+            }
+        }
+        // The page's own headline waits under paper until this one is in its place.
+        let plate = box(flight,v,"plate")
+        let drop = -native.Apple.d(font,native.Apple.sel(c"descender"))
+        place(plate,0.0,-1000.0,bounds(v).w,1000.0+last+drop+1.0)
+        native.set(plate,c"setUserInteractionEnabled:",native.nil())
+        native.set(plate,c"setBackgroundColor:",native.get(v,c"backgroundColor"))
+    } else {
+        // The bar has it only once the page's own bar is up.
+        let title_v = node(db,"reader.placeTitle")
+        if !bar_page(db) || value(db,"reader.headed") < 0.5 || native.get(title_v,c"window") == native.nil() { return }
+        let _ = native.get(native.get(navigator(root),c"navigationBar"),c"layoutIfNeeded")
+        if bounds(title_v).w < 2.0 { return }
+        font = native.get(title_v,c"font")
+        label_spots(root,flight,title_v,words[..],"p",1)
+        save(flight,"bar",1.0)
+    }
+    save(flight,"scale",size/native.Apple.d(font,native.Apple.sel(c"pointSize")))
+    flight_dress(flight,font)
+    save(flight,"from",if value(flight,"returns") != 0.0 { 0.18 } else { std.f64.max(0.18,t) })
+    // The page's words wait for a title that has to cross them.
+    let below = value(flight,"ry0") > value(flight,"py0")+value(flight,"tall")*2.0
+    save(flight,"body",if below { std.f64.max(0.6,value(flight,"from")+0.2) } else { std.f64.max(PAGE_GONE,if value(flight,"from") > 0.18 { value(flight,"from") } else { 0.0 }) })
+    save(flight,"aimed",1.0)
+}
+
+/// How much of the page's own text is there. It never prints over the list.
+pub fn page_shown(db: native.Obj,t: f64) -> f64 needs { native.Apple } {
+    if t >= 1.0 { return 1.0 }
+    if value(db,"reduced") != 0.0 { return ramp(t,0.5,1.0) }
+    // Until the title knows its way, the page would show it a second time.
+    let flight = node(db,"flight")
+    if flight != native.nil() && value(flight,"aimed") == 0.0 { return 0.0 }
+    let from = std.f64.max(PAGE_GONE,value(node(db,"flight"),"body"))
+    ramp(t,from,std.f64.min(0.98,from+0.45))
+}
+
+priv fn flight_move(db: native.Obj,flight: native.Obj,t: f64) needs { native.Apple } {
+    let aimed = value(flight,"aimed") != 0.0
+    let f = if aimed { smooth(ramp(t,value(flight,"from"),FLIGHT_LANDS)) } else { 0.0 }
+    let scale = if aimed { value(flight,"scale") } else { 1.0 }
+    let s = scale+(1.0-scale)*f
+    let points = value(flight,"ascent")
+    let (rx,ry,px,py) = (value(flight,"rx0"),value(flight,"ry0"),value(flight,"px0"),value(flight,"py0"))
+    let x0 = rx+(px-rx)*f
+    let y0 = ry+(py-ry)*f
+    for i in 0u64..value(flight,"count").to_u64() {
+        let v = node(flight,"word$i")
+        let has_row = node(flight,"rx$i") != native.nil()
+        let has_page = node(flight,"px$i") != native.nil()
+        let (x,y,shown) = (0.0f64,0.0f64,1.0f64)
+        let same = value(flight,"rline$i") == value(flight,"pline$i")
+        if aimed && has_row && has_page && same {
+            x = value(flight,"rx$i")+(value(flight,"px$i")-value(flight,"rx$i"))*f
+            y = value(flight,"ry$i")+(value(flight,"py$i")-value(flight,"ry$i"))*f
+        } else if has_row && (!aimed || f < 0.5 || !has_page) {
+            // A word that lands on another line would cross its neighbours. It
+            // goes with the row's line and comes back with the page's.
+            x = x0+(value(flight,"rx$i")-rx)*s/scale
+            y = y0+(value(flight,"ry$i")-ry)*s/scale
+            shown = if aimed { 1.0-ramp(f,0.0,0.5) } else { 1.0 }
+        } else if has_page {
+            x = x0+(value(flight,"px$i")-px)*s
+            y = y0+(value(flight,"py$i")-py)*s
+            shown = ramp(f,0.5,1.0)
+        } else { shown = 0.0 }
+        let r = bounds(v)
+        let _ = native.msg_two(native.get(v,c"layer"),native.Apple.sel(c"setValue:forKeyPath:"),native.number(s),native.string("transform.scale"))
+        native.Apple.size(v,native.Apple.sel(c"setCenter:"),native.Size { w: x+s*r.w/2.0,h: y+s*(r.h/2.0-points) })
+        alpha(v,shown)
+    }
+    if value(flight,"bar") != 0.0 {
+        alpha(node(db,"reader.placeTitle"),0.0)
+        // The title leaves across the line under it, which gets out of the way.
+        // When the bar itself is only now coming back, that line waits.
+        let clear = ramp(1.0-f,0.0,0.03)
+        if clear >= 1.0 { save(flight,"crossed",1.0) }
+        alpha(node(db,"reader.placeSub"),if value(db,"flight.folded") != 0.0 && value(flight,"crossed") == 0.0 { 0.0 } else { 1.0-clear })
+    }
+    // Folded bars stay away, so the title comes out of the paper they left.
+    if value(db,"flight.folded") != 0.0 && value(flight,"bar") != 0.0 { save(flight,"seen",std.f64.max(value(flight,"seen"),ramp(1.0-t,0.0,0.14))) }
+    else { save(flight,"seen",1.0) }
+    alpha(node(flight,"holder"),value(flight,"seen"))
+}
+
+/// Give the row and the page their own titles back.
+pub fn flight_end(db: native.Obj,fading: bool) needs { native.Apple } {
+    let flight = node(db,"flight")
+    if flight == native.nil() { return }
+    alpha(node(flight,"row"),1.0)
+    let _ = native.get(node(flight,"plate"),c"removeFromSuperview")
+    alpha(node(db,"reader.placeTitle"),value(db,"reader.headed"))
+    if value(flight,"bar") != 0.0 {
+        let line = node(db,"reader.placeSub")
+        let was = native.Apple.d(line,native.Apple.sel(c"alpha"))
+        alpha(line,1.0)
+        if was < 1.0 { native.settle(native.get(line,c"layer"),"opacity",was-1.0,native.INKLINGMOTION_REDUCEDDURATION) }
+    }
+    let holder = node(flight,"holder")
+    if fading {
+        let was = native.Apple.d(holder,native.Apple.sel(c"alpha"))
+        alpha(holder,0.0)
+        native.settle(native.get(holder,c"layer"),"opacity",was,native.INKLINGMOTION_REDUCEDDURATION)
+        native.Apple.later(holder,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.45)
+    } else { let _ = native.get(holder,c"removeFromSuperview") }
+    reader_drop(db,"flight")
+}

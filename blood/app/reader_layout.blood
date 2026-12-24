@@ -23,9 +23,16 @@ pub fn reader_install(root:native.Obj,job:native.Obj) needs { native.Apple,Libra
     let span=markup.Utf16Range { location:value(job,"reader.start$i").to_u64(),length:value(job,"reader.span$i").to_u64() }
     let at=reader_character(span,value(item,"fraction"))
     let within=0.0f64
-    if model!=native.nil() && node(model,"reader.anchor")!=native.nil() {
+    if native.phone() && node(model,"reader.goal")!=native.nil() {
+        // Another stepper tap can finish typesetting before the first lands.
+        at=value(model,"reader.goal").to_u64()
+        within=value(model,"reader.into")
+    } else if model!=native.nil() && node(model,"reader.anchor")!=native.nil() {
         at=value(model,"reader.anchor").to_u64()
         within=value(model,"reader.within")
+        // A chapter too short to reach the top is held by the line that is there, not by its own start.
+        if native.phone() && value(model,"reader.end")==1.0
+            && reader_anchor(native.get(view,c"textLayoutManager"),bounds(view).y) is .Some((line,into)) { at=line; within=into }
     }
     forget(db,"motion.number.place")
     native.put(db,"reader.model",job)
@@ -35,7 +42,13 @@ pub fn reader_install(root:native.Obj,job:native.Obj) needs { native.Apple,Libra
         let r=bounds(clip)
         if r.w>0.0 { native.Apple.size(view,native.Apple.sel(c"setFrameSize:"),native.Size { w:r.w,h:r.h }) }
     }
-    if native.phone() { reader_inset(db) }
+    if native.phone() {
+        if model!=native.nil() && value(db,"page")==1.0 && value(db,"tab")!=2.0 { reader_hold(db) }
+        // Start measurement at the beginning. Measuring around the previous
+        // offset leaves estimated heights above the new viewport.
+        native.Apple.size(view,native.Apple.sel(c"setContentOffset:"),native.Size { w:0.0,h:0.0 })
+        reader_inset(db)
+    }
     native.set(storage,c"setAttributedString:",formatted)
     if native.phone() {
         let _=native.get(view,c"setNeedsLayout")
@@ -124,7 +137,7 @@ pub fn reader_jump(root:native.Obj,target:u64,within:f64,motion:ReaderMotion) ne
         reader_slice(root)
         return
     }
-    if !move_place { alpha(node(db,"reader"),0.0) }
+    if !move_place && node(db,"reader.held")==native.nil() { alpha(node(db,"reader"),0.0) }
     if node(db,"reader.link")==native.nil() {
         let link=native.msg_two(native.Apple.cls(c"CADisplayLink"),native.Apple.sel(c"displayLinkWithTarget:selector:"),root,native.Apple.sel(c"readerSlice:"))
         native.put(db,"reader.link",link)
@@ -135,7 +148,7 @@ pub fn reader_cancel_layout(db:native.Obj) needs { native.Apple } {
     let _=native.get(node(db,"reader.link"),c"invalidate")
     reader_drop(db,"reader.link")
     reader_drop(node(db,"reader.model"),"reader.goal")
-    reader_drop(node(db,"reader.model"),"reader.dipped")
+    reader_release(db,false)
     alpha(node(db,"reader"),1.0)
 }
 pub fn reader_cancel_save(db:native.Obj) needs { native.Apple } {
@@ -198,15 +211,8 @@ pub fn reader_slice(root:native.Obj) needs { native.Apple,Library } {
         let (offset,last)=reader_landing(y,height,bounds(view).h)
         y=offset
         finished=last
-        // Only a place that is ready takes the text away: it comes back there in the next call.
-        if motion>=2.0 && !glide(from,y,bounds(view).h,motion==2.0 && !still) && node(m,"reader.dipped")==native.nil() {
-            let _=native.get(node(db,"reader.link"),c"invalidate")
-            reader_drop(db,"reader.link")
-            save(m,"reader.dipped",1.0)
-            alpha(view,0.0)
-            native.animate(native.get(view,c"layer"),"opacity",1.0,0.0,native.INKLINGMOTION_TOUCHSPRING,false)
-            native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"readerSlice:"),native.nil(),native.INKLINGMOTION_TOUCHSPRING)
-            return
+        if motion>0.0 && !glide(from,y,bounds(view).h,motion==2.0 && !still) && std.f64.abs(y-from)>0.5 {
+            reader_hold(db)
         }
         native.Apple.size(view,native.Apple.sel(c"setContentOffset:"),native.Size { w:0.0,h:y })
         // Text of a new size has the view measure itself again once it is there. That forgets the
@@ -214,7 +220,7 @@ pub fn reader_slice(root:native.Obj) needs { native.Apple,Library } {
         for _ in 0u64..3 {
             if at==0 { break }
             let _=native.get(view,c"layoutIfNeeded")
-            reader_ensure_layout(lm,0,end)
+            reader_ensure_layout(lm,at,end)
             let (settled,_)=reader_landing(reader_top(lm,at,value(m,"reader.into")),height,bounds(view).h)
             if std.f64.abs(settled-y)<0.5 && std.f64.abs(bounds(view).y-y)<0.5 { break }
             y=settled
@@ -233,7 +239,11 @@ pub fn reader_slice(root:native.Obj) needs { native.Apple,Library } {
         native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w:0.0,h:y })
         native.set(paper,c"reflectScrolledClipView:",clip)
     }
+    let reveal=phone && native.Apple.d(view,native.Apple.sel(c"alpha"))==0.0
+    // A new size or face replaces the text cleanly: two measures fading through each other blur.
+    reader_release(db,motion>0.0)
     reader_cancel_layout(db)
+    if reveal { native.settle(native.get(view,c"layer"),"opacity",-1.0,0.16) }
     let landed_y=bounds(if phone { view } else { native.get(node(db,"paper"),c"contentView") }).y
     save(db,"scrollY",landed_y)
     save(m,"reader.end",if finished { 1.0 } else { 0.0 })
@@ -243,12 +253,9 @@ pub fn reader_slice(root:native.Obj) needs { native.Apple,Library } {
     if motion>0.0 {
         reader_report(db,at,finished)
         let layer=native.get(view,c"layer")
-        if motion==1.0 { native.animate(layer,"opacity",0.0,1.0,0.16,true) }
+        if !phone { native.animate(layer,"opacity",0.0,1.0,0.16,true) }
         else if glide(from,landed_y,bounds(view).h,motion==2.0 && !still) {
-            native.animate(layer,"bounds.origin.y",from,landed_y,native.INKLINGMOTION_PLACESPRING,false)
-        } else {
-            native.animate(layer,"opacity",0.0,1.0,native.INKLINGMOTION_TOUCHSPRING,false)
-            if !still { native.animate(layer,"transform.translation.y",if landed_y>=from { 12.0 } else { -12.0 },0.0,native.INKLINGMOTION_TOUCHSPRING,false) }
+            native.settle(layer,"bounds.origin.y",from-landed_y,native.INKLINGMOTION_PLACESPRING)
         }
         remember(db)
     } else {
@@ -417,6 +424,8 @@ pub fn reader_bars(db:native.Obj,bar:native.Obj,folded:bool) needs { native.Appl
         native.Apple.float_value(mask,native.Apple.sel(c"setOpacity:"),0.0f32)
         native.set(layer,c"setMask:",mask)
     } else {
+        let shown=native.get(native.get(layer,c"mask"),c"presentationLayer")
+        save(db,"reader.barSeen",if shown==native.nil() { 0.0 } else { native.Apple.d(native.send(shown,c"valueForKeyPath:",native.string("opacity")),native.Apple.sel(c"doubleValue")) })
         native.set(layer,c"setMask:",node(db,"reader.barMask"))
         reader_drop(db,"reader.barMask")
     }
@@ -435,10 +444,13 @@ pub fn reader_fold(db:native.Obj,bar:native.Obj,folded:bool,drop:f64) needs { na
     let head=native.get(bar,c"layer")
     let tabs=native.get(node(db,"tab-bar"),c"layer")
     // Folded, the bar's own mask is what fades; unfolded, it has none.
-    native.animate(if folded { native.get(head,c"mask") } else { head },"opacity",from,1.0-from,fade,false)
-    native.animate(tabs,"opacity",from,1.0-from,if folded && !still { native.INKLINGMOTION_TOUCHSPRING } else { fade },false)
+    native.animate(if folded { native.get(head,c"mask") } else { head },"opacity",if folded { 1.0 } else { value(db,"reader.barSeen") },1.0-from,fade,false)
+    // The dock covers the text it passes, so it stays solid until it is nearly off the page.
+    if still { native.animate(tabs,"opacity",from,1.0-from,fade,false) }
+    else { native.glide(tabs,"opacity",if folded { 1.0 } else { -1.0 },native.INKLINGMOTION_TOUCHSPRING,0.0,if folded { 0.08 } else { 0.0 }) }
     if !still {
-        let rise= -bounds(bar).h
+        // Far enough to leave, short of the clock.
+        let rise:f64= -14.0
         native.animate(head,"transform.translation.y",if folded { 0.0 } else { rise },if folded { rise } else { 0.0 },place,false)
         native.animate(tabs,"transform.translation.y",if folded { 0.0 } else { drop },if folded { drop } else { 0.0 },place,false)
     }
