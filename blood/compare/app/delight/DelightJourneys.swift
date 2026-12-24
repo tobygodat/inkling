@@ -455,6 +455,9 @@ extension PhoneSnapshots {
                 usleep(450_000)
             }
             if wanted.contains("voice-sheet") {
+                // The scroll above folded the bars away.
+                if !app.buttons["listen"].exists { norm(0.5, 0.45).tap() }
+                XCTAssertTrue(app.buttons["listen"].wait(for: \.isHittable, toEqual: true, timeout: 5))
                 spot(app.buttons["listen"]).tap()
                 let speed = app.buttons["listening-speed"]
                 XCTAssertTrue(speed.wait(for: \.isHittable, toEqual: true, timeout: 5))
