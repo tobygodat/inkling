@@ -347,6 +347,8 @@ extension PhoneSnapshots {
             usleep(350_000)
         }
 
+        try filmReader(app, wanted: wanted, spot: spot, norm: norm, film: film)
+
         // 14. Profile and back.
         if wanted.contains("profile-and-back") {
             let profilePt = spot(app.navigationBars.buttons["open-profile"])

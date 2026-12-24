@@ -5,6 +5,9 @@
 #
 # Outputs one h264 .mp4 per clip named by move under blood/out/delight/<blood|swift>/
 # (override with INKLING_DELIGHT_OUT), plus meta.json with duration and host load per clip.
+# More reader moves, filmed only by name, are in DelightReader.swift.
+# INKLING_DELIGHT_UDID films on your own booted simulator and leaves it running, which saves
+# booting one for each pass.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -26,7 +29,7 @@ while [[ $# -gt 0 ]]; do
     --swift) target=swift; shift ;;
     --rebuild) rebuild=1; shift ;;
     -h|--help)
-      sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) clips+=("$1"); shift ;;
@@ -96,7 +99,7 @@ proof_stamp="$proof_dir/.stamp"
 proof_derived="$proof_dir/derived"
 products="$proof_derived/Build/Products"
 if [[ $rebuild == 1 || -z $(ls "$products"/DelightProof_*.xctestrun 2>/dev/null || true) ]] || newer_than "$proof_stamp" \
-  "$script_dir/DelightJourneys.swift" "$root/apple/Snapshots/Phone" "$root/apple/InklingCore/Sources"; then
+  "$script_dir/DelightJourneys.swift" "$script_dir/DelightReader.swift" "$script_dir/Touches.swift" "$root/apple/Snapshots/Phone" "$root/apple/InklingCore/Sources"; then
   echo "build delight XCUITest runner..."
   mkdir -p "$proof_dir"
   cat >"$proof_dir/project.yml" <<EOF
@@ -126,6 +129,8 @@ targets:
     sources:
       - path: "$root/apple/Snapshots/Phone"
       - path: "$script_dir/DelightJourneys.swift"
+      - path: "$script_dir/DelightReader.swift"
+      - path: "$script_dir/Touches.swift"
     dependencies:
       - package: InklingCore
       - target: Inkling
@@ -166,7 +171,7 @@ cleanup() {
     kill "$rec_pid" 2>/dev/null || true
     wait "$rec_pid" 2>/dev/null || true
   fi
-  if [[ -n "$udid" ]]; then
+  if [[ -n "$udid" && -z "${INKLING_DELIGHT_UDID:-}" ]]; then
     xcrun simctl shutdown "$udid" 2>/dev/null || true
     xcrun simctl delete "$udid" 2>/dev/null || true
   fi
@@ -174,6 +179,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [[ -n "${INKLING_DELIGHT_UDID:-}" ]]; then
+  udid=$INKLING_DELIGHT_UDID
+else
 runtime=$(xcrun simctl list runtimes -j | python3 -c '
 import json, sys
 ios = [r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and ".iOS-" in r["identifier"]]
@@ -183,6 +191,7 @@ udid=$(xcrun simctl create "Inkling-delight-$$" com.apple.CoreSimulator.SimDevic
 echo "boot disposable iPhone 17 Pro ($udid)..."
 xcrun simctl boot "$udid"
 xcrun simctl bootstatus "$udid" -b >/dev/null
+fi
 xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
 for domain in com.apple.Preferences com.apple.keyboard.preferences; do
   xcrun simctl spawn "$udid" defaults write "$domain" DidShowContinuousPathIntroduction -bool true

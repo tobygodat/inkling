@@ -1,0 +1,169 @@
+import XCTest
+
+/// Reader moves beyond the fixed suite: quick second taps, turns, notes, highlights and pictures.
+/// Film them by name with film.sh.
+extension PhoneSnapshots {
+    @MainActor func filmReader(
+        _ app: XCUIApplication, wanted: Set<String>,
+        spot: @escaping (XCUIElement) -> XCUICoordinate, norm: @escaping (CGFloat, CGFloat) -> XCUICoordinate,
+        film: (String, () throws -> Void) throws -> Void
+    ) throws {
+        let appearance = app.buttons["appearance"]
+        let above = norm(0.5, 0.14)
+        func shown(_ element: XCUIElement) {
+            XCTAssertTrue(element.wait(for: \.isHittable, toEqual: true, timeout: 10), "\(element)")
+        }
+        func at(_ element: XCUIElement) -> CGPoint { CGPoint(x: element.frame.midX, y: element.frame.midY) }
+        let screen = app.frame.size
+        func on(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: screen.width * x, y: screen.height * y) }
+        func wants(_ clips: String...) -> Bool { !wanted.isDisjoint(with: clips) }
+
+        // Going into a page and turning back before it lands, then in again.
+        if wants("page-turn-reversed") {
+            let item = row(app, "Walking")
+            shown(item)
+            let into = at(item), back = CGPoint(x: 36, y: 84)
+            try film("page-turn-reversed") {
+                for pair in [[into, back], [into], [back, into]] {
+                    Finger.taps(pair, apart: 0.12, in: self)
+                    usleep(800_000)
+                }
+                // Drawn back halfway, then pushed in again.
+                Finger.send([.drag([(on(0.02, 0.5), 0), (on(0.7, 0.5), 0.3), (on(0.1, 0.5), 0.6)])], in: self)
+                usleep(700_000)
+            }
+            shown(appearance)
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            shown(item)
+        }
+
+        // Pictures arriving under a flick.
+        if wants("reader-pictures") {
+            let item = row(app, "Walking")
+            shown(item)
+            item.tap()
+            shown(appearance)
+            usleep(500_000)
+            try film("reader-pictures") {
+                for _ in 0..<3 {
+                    norm(0.5, 0.75).press(forDuration: 0.01, thenDragTo: norm(0.5, 0.25), withVelocity: .fast, thenHoldForDuration: 0)
+                    usleep(900_000)
+                }
+            }
+            if !appearance.isHittable { norm(0.5, 0.5).tap(); shown(appearance) }
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            shown(app.otherElements["tab-bar"])
+        }
+
+        guard wants("chapter-step", "tone-twice", "type-fast", "face-change", "note-reference", "selection-highlight", "bars-fast") else { return }
+        app.otherElements["tab-bar"].buttons["Library"].tap()
+        let walden = row(app, "Walden")
+        shown(walden)
+        walden.tap()
+        shown(appearance)
+        usleep(700_000)
+
+        // The bars asked for and sent away again before they arrive.
+        try film("bars-fast") {
+            // Beside the words, and far enough apart not to be a double tap.
+            let high = on(0.98, 0.3), low = on(0.98, 0.7)
+            for pair in [[high, low], [high], [low, high]] {
+                Finger.taps(pair, apart: 0.1, in: self)
+                usleep(800_000)
+            }
+        }
+        if !appearance.isHittable { norm(0.98, 0.6).tap(); shown(appearance) }
+
+        if wants("note-reference") {
+            let mark = app.textViews["reader"].links["1"].firstMatch
+            shown(mark)
+            let at = spot(mark)
+            try film("note-reference") {
+                at.tap()
+                let close = app.buttons["close-reference"].firstMatch
+                shown(close)
+                usleep(600_000)
+                spot(close).tap()
+                usleep(600_000)
+            }
+        }
+
+        if wants("tone-twice") {
+            appearance.tap()
+            let sepia = app.buttons["tone-sepia"]
+            shown(sepia)
+            usleep(500_000)
+            let first = at(sepia), second = at(app.buttons["tone-night"]), last = at(app.buttons["tone-auto"])
+            try film("tone-twice") {
+                Finger.taps([first, second], apart: 0.12, in: self)
+                usleep(900_000)
+                Finger.taps([last], apart: 0, in: self)
+                usleep(900_000)
+            }
+            above.tap()
+            shown(appearance)
+        }
+
+        if wants("type-fast", "face-change") {
+            // Partway down a chapter, where a new size could move the reader's line.
+            for _ in 0..<2 {
+                norm(0.5, 0.72).press(forDuration: 0.05, thenDragTo: norm(0.5, 0.3), withVelocity: 600, thenHoldForDuration: 0.1)
+            }
+            usleep(600_000)
+            if !appearance.isHittable { norm(0.98, 0.6).tap() }
+            shown(appearance)
+            appearance.tap()
+            let size = app.buttons["Increase Size"]
+            shown(size)
+            usleep(500_000)
+            let steps = [size, app.buttons["Decrease Size"], app.buttons["Increase Line height"], app.buttons["Decrease Line height"]].map(at)
+            try film("type-fast") {
+                for step in steps {
+                    Finger.taps([step, step, step], apart: 0.12, in: self)
+                    usleep(700_000)
+                }
+            }
+            let face = app.buttons["reader-face"]
+            try film("face-change") {
+                face.tap()
+                let other = app.buttons["Inter"].firstMatch
+                shown(other)
+                usleep(400_000)
+                other.tap()
+                usleep(1_000_000)
+            }
+            above.tap()
+            shown(appearance)
+        }
+
+        // The next chapter and the one before, from Contents' arrows.
+        if wants("chapter-step") {
+            let contents = app.buttons["contents"]
+            try film("chapter-step") {
+                for name in ["Next Chapter", "Previous Chapter"] {
+                    contents.tap()
+                    let step = app.buttons[name].firstMatch
+                    shown(step)
+                    usleep(400_000)
+                    spot(step).tap()
+                    usleep(900_000)
+                }
+            }
+            shown(appearance)
+        }
+
+        if wants("selection-highlight") {
+            let item = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Highlight")).firstMatch
+            try film("selection-highlight") {
+                norm(0.35, 0.55).press(forDuration: 1.0)
+                XCTAssertTrue(item.waitForExistence(timeout: 5))
+                usleep(400_000)
+                item.tap()
+                usleep(1_000_000)
+            }
+        }
+        if !appearance.isHittable { norm(0.98, 0.6).tap(); shown(appearance) }
+        app.otherElements["tab-bar"].buttons["Inbox"].tap()
+        XCTAssertTrue(app.navigationBars["Inbox"].waitForExistence(timeout: 5))
+    }
+}
