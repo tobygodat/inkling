@@ -8,8 +8,22 @@ cd "$(dirname "$0")"
 export PATH="$HOME/.blood/bin:$PATH"
 out=out/test
 mkdir -p "$out"
-sync='app.two devices, crashes, lost answers, full disks and unreadable drafts lose no text'
-sweep='app.fault cat1+2: systematic write-N crash-before/after, disk-full, perm-denied, short-write, failed-rename in SyncClient.apply and fetch'
+# The fault tests flush thousands of small files and simulate their crashes in code. On a real disk
+# those flushes queue behind each other, so on a Mac the temp folder is a RAM disk while this runs.
+if [[ $(uname) = Darwin && -z ${INKLING_TEST_DISK:-} ]] && disk=$(hdiutil attach -nomount ram://1048576 2>/dev/null); then
+  disk=${disk%%[[:space:]]*}
+  ram=$(mktemp -d)
+  leave() {
+    for _ in 1 2 3 4 5; do
+      umount -f "$ram" 2>/dev/null
+      if diskutil eject "$disk" >/dev/null 2>&1; then rmdir "$ram"; return; fi
+      sleep 1
+    done
+    echo "The test RAM disk $disk is still attached at $ram" >&2
+  }
+  trap leave EXIT
+  if newfs_hfs -v inkling-test "$disk" >/dev/null && mount -t hfs -o nobrowse "$disk" "$ram"; then export TMPDIR="$ram/"; fi
+fi
 part() { # name, then blood test's arguments
   local name=$1; shift
   blood --db "$out/$name.db" test "$@" >"$out/$name.log" 2>&1
@@ -21,20 +35,7 @@ names=(); rest=()
 run() { names+=("$1"); part "$@" & }
 for p in "$@"; do
   case $p in
-  app)
-    # The two slowest tests run beside the others. Whatever --list names is what runs.
-    others=(); found=0
-    while IFS= read -r test; do
-      if [[ $test = "$sync" || $test = "$sweep" ]]; then found=$((found+1)); else others+=(-k "$test"); fi
-    done < <(blood --db "$out/list.db" test app --list 2>/dev/null | sed -nE 's/^(app\..*) \(depth .*/\1/p' | sort -u)
-    if [[ $found != 2 || ${#others[@]} -eq 0 ]]; then
-      run app app --timeout="$sync=120" --timeout="$sweep=120"
-    else
-      run app-sync app --exact -k "$sync" --timeout="$sync=120"
-      run app-sweep app --exact -k "$sweep" --timeout="$sweep=120"
-      run app app --exact "${others[@]}"
-    fi ;;
-  native|core) run "$p" "$p" ;;
+  app|native|core) run "$p" "$p" ;;
   *) rest+=("$p") ;;
   esac
 done
