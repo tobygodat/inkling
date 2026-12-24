@@ -10,8 +10,8 @@ extension PhoneSnapshots {
     ) throws {
         let appearance = app.buttons["appearance"]
         let above = norm(0.5, 0.14)
-        func shown(_ element: XCUIElement) {
-            XCTAssertTrue(element.wait(for: \.isHittable, toEqual: true, timeout: 10), "\(element)")
+        func shown(_ element: XCUIElement, line: Int = #line) {
+            XCTAssertTrue(element.wait(for: \.isHittable, toEqual: true, timeout: 10), "line \(line): \(element)")
         }
         func at(_ element: XCUIElement) -> CGPoint { CGPoint(x: element.frame.midX, y: element.frame.midY) }
         let screen = app.frame.size
@@ -57,11 +57,14 @@ extension PhoneSnapshots {
 
         guard wants("chapter-step", "tone-twice", "type-fast", "face-change", "note-reference", "selection-highlight", "bars-fast") else { return }
         app.otherElements["tab-bar"].buttons["Library"].tap()
-        let walden = row(app, "Walden")
-        shown(walden)
-        walden.tap()
-        shown(appearance)
-        usleep(700_000)
+        func open(_ title: String) {
+            let book = row(app, title)
+            shown(book)
+            book.tap()
+            shown(appearance)
+            usleep(700_000)
+        }
+        open("Walden")
 
         // The bars asked for and sent away again before they arrive.
         try film("bars-fast") {
@@ -105,35 +108,43 @@ extension PhoneSnapshots {
         }
 
         if wants("type-fast", "face-change") {
-            // Partway down a chapter, where a new size could move the reader's line.
-            for _ in 0..<2 {
-                norm(0.5, 0.72).press(forDuration: 0.05, thenDragTo: norm(0.5, 0.3), withVelocity: 600, thenHoldForDuration: 0.1)
-            }
-            usleep(600_000)
-            if !appearance.isHittable { norm(0.98, 0.6).tap() }
-            shown(appearance)
+            let look = at(appearance)
             appearance.tap()
             let size = app.buttons["Increase Size"]
             shown(size)
             usleep(500_000)
             let steps = [size, app.buttons["Decrease Size"], app.buttons["Increase Line height"], app.buttons["Decrease Line height"]].map(at)
+            let menu = app.buttons["reader-face"], face = at(menu)
+            menu.tap()
+            let choice = app.buttons["Avenir Next"].firstMatch
+            shown(choice)
+            usleep(500_000)
+            let other = at(choice)
+            app.buttons.matching(NSPredicate(format: "label == %@", "Source Serif 4")).firstMatch.tap()
+            usleep(500_000)
+            above.tap()
+            shown(appearance)
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            // Deep in a long book, where a new size could move the reader's line. Looking anything up
+            // there has XCTest read the whole book on the main thread, so the points come from Walden.
+            let long = row(app, "Pride and Prejudice")
+            shown(long)
+            let book = at(long)
+            Finger.taps([book], apart: 2, in: self)
+            Finger.taps([look], apart: 1, in: self)
             try film("type-fast") {
                 for step in steps {
                     Finger.taps([step, step, step], apart: 0.12, in: self)
                     usleep(700_000)
                 }
             }
-            let face = app.buttons["reader-face"]
             try film("face-change") {
-                face.tap()
-                let other = app.buttons["Inter"].firstMatch
-                shown(other)
-                usleep(400_000)
-                other.tap()
-                usleep(1_000_000)
+                Finger.taps([face], apart: 0.8, in: self)
+                Finger.taps([other], apart: 1, in: self)
             }
-            above.tap()
-            shown(appearance)
+            Finger.taps([on(0.5, 0.14)], apart: 0.8, in: self)
+            Finger.taps([CGPoint(x: 36, y: 84)], apart: 0.8, in: self)
+            open("Walden")
         }
 
         // The next chapter and the one before, from Contents' arrows.
