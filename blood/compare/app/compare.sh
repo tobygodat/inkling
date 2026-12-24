@@ -11,6 +11,7 @@ sed -n '/case "\/guide":/,/<\/article><\/body><\/html>/p' ../apple/Snapshots/Pho
 "$HOME/.blood/bin/blood" build travelproof --emit cdylib -o "$dir/libtravel.dylib"
 cat ../apple/Inkling/Views/PageStage.swift > "$dir/stage"
 {
+cat ../apple/Inkling/Design/Motion.swift
 sed '/^\/\/\/ Decide the axis/,$d' ../apple/Inkling/Model/TabScrub.swift
 sed '/^#if os(iOS)/,$d' ../apple/Inkling/Model/ScrollIntent.swift
 cat <<'SWIFT'
@@ -22,6 +23,7 @@ print("SharedPageServer artwork restore, status \(artworkResult)")
 if artworkResult != 0 { exit(1) }
 @_silgen_name("ink_center") func center(_ width: Double, _ slots: UInt64, _ index: UInt64) -> Double
 @_silgen_name("ink_fold") func fold(_ distance: inout Double, _ delta: Double, _ hidden: UInt8) -> UInt8
+@_silgen_name("ink_page") func advance(_ at: Double, _ velocity: inout Double, _ goal: Double, _ dt: Double) -> Double
 @_silgen_name("ink_drag") func drag(_ start: Double, _ dx: Double, _ w: Double) -> Double
 @_silgen_name("ink_release") func release(_ page: Double, _ speed: Double, _ w: Double, _ ended: UInt8) -> Double
 var mismatches = 0
@@ -42,6 +44,15 @@ cat <<'SWIFT'
     if drag(grabbed, dx, w) != page || release(page, speed, w, ended ? 1 : 0) != (back ? 0.0 : 1.0) { mismatches += 1 }
 }
 print("10000 drag/release comparisons, \(mismatches) mismatches")
+var steps = 0
+for i in 0..<10000 {
+    var t = sampleUnit(), v = 10 * (sampleUnit()-0.5), actualV = v
+    let goal = Double(i % 2), dt = 1 / [30.0,60.0,120.0][i % 3]
+    let actual = advance(t, &actualV, goal, dt)
+    InklingMotion.pageSpring.update(value: &t, velocity: &v, target: goal, deltaTime: dt)
+    if abs(actual - t) > 1e-9 || abs(actualV - v) > 1e-9 { steps += 1 }
+}
+print("10000 page spring steps, \(steps) mismatches")
 var centers = 0, folds = 0, distance = 0.0, folded = false
 var intent = ScrollIntent()
 for i in 0..<10000 {
@@ -56,7 +67,7 @@ for i in 0..<10000 {
     if hidden != folded { folds += 1 }
 }
 print("10000 dock centers, \(centers) mismatches. 10000 scroll steps, \(folds) mismatches")
-exit(mismatches + centers + folds == 0 ? 0 : 1)
+exit(mismatches + steps + centers + folds == 0 ? 0 : 1)
 SWIFT
 } > "$dir/main.swift"
 swiftc "$dir/main.swift" "$dir/libtravel.dylib" -Xlinker -rpath -Xlinker "$dir" -o "$dir/check"

@@ -24,6 +24,7 @@ pub fn scrub(root: native.Obj,pan: native.Obj) needs { native.Apple,Library } {
     let delta = native.Apple.point(pan,native.Apple.sel(c"translationInView:"),strip)
     let key = if value(db,"tab") == 1.0 { "bookFilter" } else { "filter" }
     if state == 1 {
+        for name in ["underline","rows","empty"] { let _ = native.get(native.get(node(db,name),c"layer"),c"removeAllAnimations") }
         save(db,"settings.grip",value(db,key))
         save(db,"settings.reach",if std.f64.abs(delta.h) > std.f64.abs(delta.w) { -1.0 } else { 0.0 })
     }
@@ -45,10 +46,12 @@ pub fn scrub(root: native.Obj,pan: native.Obj) needs { native.Apple,Library } {
     let index = std.num.min(centers.len()-1,(phase+0.5).to_u64())
     let scroll = node(db,"rows")
     let reduced = value(db,"reduced") != 0.0
+    let old = frame_of(node(db,"underline"))
+    let previous = frame_of(scroll).x
     if index.to_f64() != value(db,key) {
         let _ = filter_action(db,50+index)
         refresh(root,false)
-        if reduced { native.animate(native.get(scroll,c"layer"),"opacity",0.25,1.0,0.12,false) }
+        if reduced { native.fade(scroll,0.15); native.fade(strip,0.15) }
         if enabled("inkling.tabHaptics") { let _ = native.get(native.make(c"UISelectionFeedbackGenerator"),c"selectionChanged") }
     }
     let shift = phase-index.to_f64()
@@ -56,11 +59,25 @@ pub fn scrub(root: native.Obj,pan: native.Obj) needs { native.Apple,Library } {
     let y = value(db,"start")
     let other = node(db,"settings.adjacent")
     if state >= 3 || reduced || std.f64.abs(shift) < 0.00001 {
-        let _ = native.get(node(other,"rows"),c"removeFromSuperview")
+        let away = node(other,"rows")
+        let settle = state>=3 && !reduced && previous!=0.0
+        let speed = if state==3 { native.Apple.point(pan,native.Apple.sel(c"velocityInView:"),strip).w } else { 0.0 }
+        let step = std.f64.max(1.0,if previous>0.0 && index>0 { centers[index]-centers[index-1] } else if index+1<centers.len() { centers[index+1]-centers[index] } else { widths[index] })
+        if settle && away!=native.nil() {
+            let origin = frame_of(away).x
+            let end = if origin>0.0 { r.w } else { -r.w }
+            place(away,end,y,r.w,r.h)
+            native.glide(native.get(away,c"layer"),"position.x",origin-end,0.30,-speed*r.w/step,0.0)
+            native.Apple.later(away,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.60)
+        } else { let _ = native.get(away,c"removeFromSuperview") }
         native.set(db,c"removeObjectForKey:",native.string("settings.adjacent"))
         place(scroll,0.0,y,r.w,r.h)
         place(node(db,"underline"),centers[index]-widths[index]/2.0,42.0,widths[index],3.0)
         place(node(db,"empty"),18.0,y+36.0,r.w-36.0,60.0)
+        if settle {
+            for v in [scroll,node(db,"empty")] { native.glide(native.get(v,c"layer"),"position.x",previous,0.30,-speed*r.w/step,0.0) }
+            native.edges(node(db,"underline"),native.nil(),old,false,speed)
+        }
         return
     }
     let adjacent = if shift < 0.0 && index > 0 { index-1 } else { std.num.min(index+1,centers.len()-1) }
@@ -90,4 +107,64 @@ pub fn scrub(root: native.Obj,pan: native.Obj) needs { native.Apple,Library } {
     place(scroll,-shift*r.w,y,r.w,r.h)
     place(node(db,"empty"),18.0-shift*r.w,y+36.0,r.w-36.0,60.0)
     place(node(other,"rows"),(adjacent.to_f64()-phase)*r.w,y,r.w,r.h)
+}
+
+/// Rebinding the pool destroys the leaving page. Keep its rendered content
+/// for the slide, outside the accessibility tree and the gesture path.
+priv fn leaving_page(v:native.Obj) -> native.Obj needs { native.Apple } {
+    let copy = native.send(v,c"snapshotViewAfterScreenUpdates:",native.nil())
+    if copy == native.nil() { return copy }
+    native.set(copy,c"setUserInteractionEnabled:",native.nil())
+    native.set(copy,c"setAccessibilityElementsHidden:",native.num(1))
+    let parent = native.get(v,c"superview")
+    let _ = native.msg_two(parent,native.Apple.sel(c"insertSubview:belowSubview:"),copy,v)
+    let r = frame_of(v)
+    place(copy,r.x,r.y,r.w,r.h)
+    native.Apple.later(copy,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.60)
+    copy
+}
+
+pub fn filter_tap(root:native.Obj,tag:u64) needs { native.Apple,Library } {
+    let db = store(root)
+    let before = value(db,if value(db,"tab")==1.0 { "bookFilter" } else { "filter" })
+    let next = (tag-50).to_f64()
+    if next==before { return }
+    let scroll = node(db,"rows")
+    let mark = node(db,"underline")
+    let old = frame_of(mark)
+    let still = value(db,"reduced")!=0.0
+    let out = if still { native.nil() } else { leaving_page(scroll) }
+    let _ = filter_action(db,tag)
+    refresh(root,false)
+    if still {
+        for key in ["rows","empty","filters"] { native.fade(node(db,key),0.15) }
+    } else {
+        let dx = bounds(scroll).w*(if next>before { 1.0 } else { -1.0 })
+        let r = frame_of(scroll)
+        place(out,-dx,r.y,r.w,r.h)
+        for v in [scroll,node(db,"empty"),out] {
+            native.settle(native.get(v,c"layer"),"position.x",dx,0.30)
+        }
+        native.edges(mark,native.nil(),old,false,0.0)
+    }
+    if enabled("inkling.tabHaptics") { let _ = native.get(native.make(c"UISelectionFeedbackGenerator"),c"selectionChanged") }
+}
+
+pub fn chip_change(root:native.Obj,tag:u64) needs { native.Apple,Library } {
+    let db = store(root)
+    let before = value(db,"start")
+    let chips = node(db,"chips")
+    let had = narrowed(db)
+    let copy = if had { leaving_page(chips) } else { native.nil() }
+    let _ = filter_action(db,tag)
+    refresh(root,false)
+    let still = value(db,"reduced")!=0.0
+    if had {
+        alpha(copy,0.0)
+        native.settle(native.get(copy,c"layer"),"opacity",1.0,if still { 0.15 } else { 0.30 })
+    }
+    if narrowed(db) { native.settle(native.get(chips,c"layer"),"opacity",-1.0,if still { 0.15 } else { 0.30 }) }
+    let rows = node(db,"rows")
+    if still { native.fade(rows,0.15) }
+    else { native.settle(native.get(rows,c"layer"),"position.y",before-value(db,"start"),0.30) }
 }

@@ -8,6 +8,10 @@ pub fn refresh(root: native.Obj, mount: bool) needs { Library, native.Apple } {
     let r = bounds(root)
     let top = 0.0
     let bottom = 0.0
+    if !native.phone() {
+        let ws = native.get(native.Apple.cls(c"NSWorkspace"),c"sharedWorkspace")
+        save(db,"reduced",if native.get(ws,c"accessibilityDisplayShouldReduceMotion").bits()!=0 { 1.0 } else { 0.0 })
+    }
     if native.phone() {
         let safe = native.Apple.bounds(root, native.Apple.sel(c"safeAreaInsets"))
         top = safe.x
@@ -45,6 +49,7 @@ pub fn refresh(root: native.Obj, mount: bool) needs { Library, native.Apple } {
     if node(db, "preferences") != native.nil() {
         mac_toolbar(root,route(root),p)
     }
+    if !mount { leaving_writer_chrome(db) }
     list_screen(root, mount, l, p)
     detail_screen(root, mount, l, paper)
     list_search(root,mount,l,p)
@@ -53,7 +58,11 @@ pub fn refresh(root: native.Obj, mount: bool) needs { Library, native.Apple } {
     overlay(root, mount, l, p)
     reader_track(root)
     if native.phone() { reader_panel(root,l,paper) } else { reader_mac_popovers(root,l,p,paper) }
+    let oldLine = frame_of(node(db,"line"))
     travel(root)
+    if native.phone() {
+        dock_arrival(db,oldLine,if value(db,"pin")>0.0 { value(db,"pin") } else { value(db,"tab") },value(db,"asking")==1.0)
+    }
     writer_chrome(db)
 }
 
@@ -101,6 +110,18 @@ pub fn phone_slots(root: native.Obj,bar: native.Obj,width: f64,p: native.Palette
     let tab = value(db,"tab").to_u64()
     let prefix = if preview { "profile.sample" } else { "" }
     let showLabels = enabled("inkling.tabLabels")
+    let repin = value(db,"profile.repin")!=0.0
+    let sampleMark = frame_of(node(db,"profile.sampleMark"))
+    let still = value(db,"reduced")!=0.0
+    if mount {
+        let title = label(db,bar,"${prefix}dock.title","")
+        native.set(title,c"setTextAlignment:",native.num(1))
+        native.set(title,c"setIsAccessibilityElement:",native.nil())
+        alpha(title,0.0)
+    }
+    let dragTitle = node(db,"${prefix}dock.title")
+    style(dragTitle,"Inter-SemiBold",native.scaled_size(17.0),native.navigation(p))
+    native.fill(dragTitle,p.ground,0.0)
     for i in 0u64..count {
         let key = native.text(node(db,"pin$i"))
         let (title,captionName,symbolName) = shortcut(key)
@@ -108,6 +129,9 @@ pub fn phone_slots(root: native.Obj,bar: native.Obj,width: f64,p: native.Palette
         let name = if i < 4 { ["Inbox","Library","Writing","Ask"][i].clone() } else { title }
         let active = if preview { value(db,"profile.sample") == i.to_f64() } else if value(db,"pin") > 0.0 { value(db,"pin") == i.to_f64() } else { tab == i }
         let create = mount || (i >= 4 && value(db,"profile.repin") > 0.0)
+        let identity = if i<4 { "slot$i" } else { key.clone() }
+        let centerKey = "motion.$prefix.$identity"
+        let center = value(db,centerKey)
         if create {
             let item = button(root,bar,id,"",if preview { 670+i } else if i < 4 { i+1 } else { 60+i })
             native.identify(item,id,name)
@@ -116,6 +140,7 @@ pub fn phone_slots(root: native.Obj,bar: native.Obj,width: f64,p: native.Palette
         tint(v,p,active)
         let (x,cell) = dock_cell(width,count,i)
         place(v, x, 2.0, cell, 54.0)
+        save(db,centerKey,x+cell/2.0)
         if preview && active && i != 3 {
             let mark = box(db,bar,"profile.sampleMark")
             native.fill(mark,native.navigation(p),1.5)
@@ -142,14 +167,33 @@ pub fn phone_slots(root: native.Obj,bar: native.Obj,width: f64,p: native.Palette
             native.set(caption,c"setAccessibilityElementsHidden:",native.num(1))
         }
         let image = node(db, "${prefix}icon$i")
-        let symbol = if i >= 4 { active_symbol(key,symbolName,active) } else if active && i < 3 { ["tray.fill", "books.vertical.fill", "doc.text.fill"][i].clone() }
-            else { ["tray", "books.vertical", "doc.text", "text.bubble"][i].clone() }
-        native.set(image, c"setImage:", native.send(native.Apple.cls(c"UIImage"), c"systemImageNamed:", native.string(symbol)))
-        native.set(image, c"setTintColor:", native.color(color))
+        if repin {
+            for part in [image,node(db,"${prefix}caption$i")] {
+                if still { native.fade(part,0.15) }
+                else if center==0.0 { native.settle(native.get(part,c"layer"),"opacity",-1.0,0.30) }
+                else { native.settle(native.get(part,c"layer"),"position.x",center-x-cell/2.0,0.30) }
+            }
+        }
+        if i==3 {
+            native.set(image,c"setImage:",native.send(native.Apple.cls(c"UIImage"),c"systemImageNamed:",native.string("text.bubble")))
+            native.set(image,c"setTintColor:",native.color(color))
+        } else {
+            let idle = if i>=4 { symbolName.clone() } else { ["tray","books.vertical","doc.text"][i].clone() }
+            let full = if i>=4 { active_symbol(key,symbolName,true) } else { ["tray.fill","books.vertical.fill","doc.text.fill"][i].clone() }
+            ink_glyph(image,idle,full,active,p,still)
+        }
         let labels = showLabels && i != 3
-        place(image, x + cell / 2.0 - 12.0, if labels { 8.0 } else { 17.0 }, 24.0, 24.0)
-        let caption = node(db, "${prefix}caption$i")
-        hidden(caption, !labels)
+        let old = frame_of(image)
+        place(image,x+cell/2.0-12.0,if labels { 8.0 } else { 17.0 },24.0,24.0)
+        let caption = node(db,"${prefix}caption$i")
+        alpha(caption,if labels { 1.0 } else { 0.0 })
+        if !create && old.y != frame_of(image).y {
+            if still { native.fade(v,0.15) }
+            else {
+                native.settle(native.get(image,c"layer"),"position.y",old.y-frame_of(image).y,0.30)
+                native.settle(native.get(caption,c"layer"),"opacity",if labels { -1.0 } else { 1.0 },0.30)
+            }
+        }
         let size = std.f64.min(11.5,native.scaled_size(10.5))
         style(caption,if active { "Inter-SemiBold" } else { "Inter-Medium" },size,color)
         if i >= 4 {
@@ -163,6 +207,13 @@ pub fn phone_slots(root: native.Obj,bar: native.Obj,width: f64,p: native.Palette
         if i == 3 { place(v,x+cell/2.0-24.0,4.0,48.0,48.0); outline(v,p.hairline,1.0) }
     }
     dock_line(db,bar,width,p,preview,mount)
+    if preview && sampleMark.w>0.0 && value(db,"profile.sample")!=3.0 {
+        let mark = node(db,"profile.sampleMark")
+        if sampleMark.x!=frame_of(mark).x || sampleMark.w!=frame_of(mark).w {
+            if still { native.fade(bar,0.15) }
+            else { native.edges(mark,node(db,"profile.sampleWash"),sampleMark,false,value(db,"motion.sampleVelocity")) }
+        }
+    }
 }
 
 /// TabLine's hairline and wash are above all tab backgrounds, including newly

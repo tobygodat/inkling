@@ -30,6 +30,10 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
     provide { Services, native.Apple, Events } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
+        if cmd == native.Apple.sel(c"pressDown:") || cmd == native.Apple.sel(c"pressUp:") {
+            press_control(root,sender,cmd==native.Apple.sel(c"pressDown:"))
+            return
+        }
         if cmd == native.Apple.sel(c"providerChanged:") { provider_changed(root,native.get(sender,c"object")); return }
         if cmd == native.Apple.sel(c"modelEnded:") || cmd == native.Apple.sel(c"commitModel:") { flush_model(store(root)); return }
         if cmd == native.Apple.sel(c"profileSearch:") { profile_search(native.get(sender,c"object")); return }
@@ -37,14 +41,6 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
         if cmd == native.Apple.sel(c"linkChanged:") { link_changed(store(root)); return }
         if cmd == native.Apple.sel(c"sourceChanged:") { validate_source(store(root)); return }
         if cmd == native.Apple.sel(c"itemSearch:") { filter_source(store(root)); return }
-        if cmd == native.Apple.sel(c"samplePan:") {
-            if native.get(sender,c"state").bits() == 3 {
-                let x = native.Apple.point(sender,native.Apple.sel(c"locationInView:"),native.get(sender,c"view")).w
-                let n = value(store(root),"slotCount").to_u64()
-                for i in 0u64..n { let (left,w) = dock_cell(bounds(native.get(sender,c"view")).w,n,i); if x >= left && x < left+w { dispatch(root,670+i); break } }
-            }
-            return
-        }
         if cmd == native.Apple.sel(c"profileHold:") { held_action(root,sender); return }
         if cmd == native.Apple.sel(c"act:") {
             let arg = native.Apple.associated(sender,native.Apple.sel(c"inkValue"))
@@ -81,7 +77,14 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
         for name in [c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:"] {
             if cmd == native.Apple.sel(name) {
                 let view = if native.phone() { sender } else { native.get(sender,c"object") }
-                if view == node(store(root),"writer.editor") { writer_event(root,cmd) }
+                let db = store(root)
+                if view == node(db,"writer.editor") { writer_event(root,cmd) }
+                if cmd==native.Apple.sel(c"textViewDidEndEditing:") && view==node(db,"ask.field") &&
+                    value(db,"asking")==1.0 && value(db,"ask.add")==0.0 && node(db,"ask.token")==native.nil() &&
+                    node(db,"ask.problem")==native.nil() && native.get(node(db,"ask.transcript"),c"isHidden").bits()!=0 && ask_input(db).is_empty() {
+                    save(db,"asking",0.0)
+                    refresh(root,false)
+                }
                 return
             }
         }
@@ -151,6 +154,8 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock,
             return
         }
     }
+    if native.phone() && tag>=50 && tag<55 { filter_tap(root,tag); return }
+    if native.phone() && (tag==44 || tag==49 || (tag>=80 && tag<98)) { chip_change(root,tag); return }
     if filter_action(db,tag) {
         refresh(root,false)
         if tag == 41 && value(db,"searching") == 1.0 { let _ = native.get(node(db,"search"),c"becomeFirstResponder") }
@@ -176,7 +181,7 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
     if cls == native.nil() {
         cls = native.subclass(if native.phone() { c"UIView" } else { c"NSView" }, c"InkShell")
         if cls != native.nil() {
-            for selector in [c"writerEdit:",c"writerCount:",c"writerSave:",c"providerChanged:",c"commitModel:",c"modelEnded:",c"profileSearch:",c"rowSwipe:",c"linkChanged:",c"sourceChanged:",c"itemSearch:",c"samplePan:",c"profileHold:",c"accountTick:",c"accountActive:",c"accountInactive:",c"askScrollBegin:",c"askScroll:",c"writerPaint:",c"writerUndo:",c"reviewTapped:",c"writerSwipe:",c"askChanged:",c"writerFlush:",c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:"] {
+            for selector in [c"pressDown:",c"pressUp:",c"writerEdit:",c"writerCount:",c"writerSave:",c"providerChanged:",c"commitModel:",c"modelEnded:",c"profileSearch:",c"rowSwipe:",c"linkChanged:",c"sourceChanged:",c"itemSearch:",c"profileHold:",c"accountTick:",c"accountActive:",c"accountInactive:",c"askScrollBegin:",c"askScroll:",c"writerPaint:",c"writerUndo:",c"reviewTapped:",c"writerSwipe:",c"askChanged:",c"writerFlush:",c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:"] {
                 if !native.method(cls, selector, Events.event(), c"v@:@") { return native.nil() }
             }
             if !native.phone() && !native.method(cls,c"textView:doCommandBySelector:",Events.review_command(),c"B@:@:") { return native.nil() }
