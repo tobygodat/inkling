@@ -315,7 +315,7 @@ extension PhoneSnapshots {
 
         // Open Walden in Library once for clips 9, 10, 11, 12, 13.
         let needsWalden = !wanted.isDisjoint(with: [
-            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "tab-away-reader",
+            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "tab-away-reader", "ask-stop",
         ])
         if needsWalden {
             tabLibrary.tap()
@@ -426,6 +426,33 @@ extension PhoneSnapshots {
                 usleep(450_000)
             }
             XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+
+        // Only when named, with INKLING_FAKE_DELAY_MS=600: Stop returns a typed question, never a suggestion's prompt.
+        if wanted.contains("ask-stop") {
+            askBtn.tap()
+            let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            usleep(700_000)
+            let empty = field.value as? String
+            let send = app.buttons["ask-send"]
+            let question = "What is a pond?"
+            try film("ask-stop") {
+                spot(app.buttons["suggest-summarize"]).tap()
+                usleep(1_200_000)
+                spot(send).tap()
+                usleep(900_000)
+                XCTAssertEqual(field.value as? String, empty, "Stop leaves a suggestion's prompt out of the field")
+                field.tap()
+                field.typeText(question)
+                spot(send).tap()
+                usleep(1_200_000)
+                spot(send).tap()
+                usleep(900_000)
+                XCTAssertEqual(field.value as? String, question, "Stop returns a typed question")
+            }
+            app.buttons["ask-close"].tap()
+            usleep(700_000)
         }
 
         if needsWalden {
@@ -644,40 +671,6 @@ extension PhoneSnapshots {
                 usleep(700_000)
                 backPt.tap()
                 usleep(900_000)
-            }
-        }
-        // Only when named, with INKLING_FAKE_DELAY_MS=600: Stop returns a typed question, never a suggestion's prompt.
-        if wanted.contains("ask-stop") {
-            tabWriting.tap()
-            let doc = app.buttons["doc-On Keeping a Quiet Desk"].firstMatch
-            XCTAssertTrue(doc.wait(for: \.isHittable, toEqual: true, timeout: 5))
-            doc.tap()
-            usleep(700_000)
-            askBtn.tap()
-            let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
-            XCTAssertTrue(field.waitForExistence(timeout: 5))
-            usleep(700_000)
-            let empty = field.value as? String
-            let send = app.buttons["ask-send"]
-            let question = "What is a quiet desk?"
-            try film("ask-stop") {
-                field.typeText(question)
-                let sendPt = spot(send)
-                sendPt.tap()
-                usleep(1_200_000)
-                spot(send).tap()
-                usleep(900_000)
-                XCTAssertEqual(field.value as? String, question, "Stop returns a typed question")
-                field.tap()
-                field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: question.count))
-                let line = app.buttons["suggest-nextLine"]
-                XCTAssertTrue(line.wait(for: \.isHittable, toEqual: true, timeout: 5))
-                usleep(500_000)
-                spot(line).tap()
-                usleep(1_200_000)
-                spot(send).tap()
-                usleep(900_000)
-                XCTAssertEqual(field.value as? String, empty, "Stop leaves a suggestion's prompt out of the field")
             }
         }
         // Only when named, with INKLING_FAKE_DELAY_MS=600: a review that lands behind another tab.
