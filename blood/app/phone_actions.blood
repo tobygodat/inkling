@@ -1,0 +1,358 @@
+namespace app
+
+/// The Taptic Engine takes a moment to wake. Keep one generator of each kind
+/// and wake it as the finger lands, so the tap is felt with the change.
+priv fn feeler(knock:bool) -> native.Obj needs { native.Apple } {
+    let host = native.Apple.cls(c"InkShell")
+    let key = native.Apple.sel(if knock { c"inkKnock" } else { c"inkTick" })
+    let kept = native.Apple.associated(host,key)
+    if kept!=native.nil() { return kept }
+    let made = if knock {
+        native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIImpactFeedbackGenerator"),c"alloc"),c"initWithStyle:",native.nil()))
+    } else { native.make(c"UISelectionFeedbackGenerator") }
+    native.Apple.associate(host,key,made,1)
+    made
+}
+pub fn haptics_ready() needs { native.Apple } {
+    if !native.phone() || !enabled("inkling.tabHaptics") { return }
+    for knock in [true,false] { let _ = native.get(feeler(knock),c"prepare") }
+}
+pub fn impact(amount:f64) needs { native.Apple } {
+    if !native.phone() || !enabled("inkling.tabHaptics") { return }
+    let _ = native.Apple.scalar(feeler(true),native.Apple.sel(c"impactOccurredWithIntensity:"),amount)
+}
+pub fn tick_feel() needs { native.Apple } {
+    if !native.phone() || !enabled("inkling.tabHaptics") { return }
+    let v = feeler(false)
+    let _ = native.get(v,c"selectionChanged")
+    // Ready for the next step of the same drag.
+    let _ = native.get(v,c"prepare")
+}
+
+/// Holding a control opens its menu, as a held tab, row or pin does in every iPhone app.
+pub fn hold(root:native.Obj,view:native.Obj) needs { native.Apple } {
+    let held = native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIContextMenuInteraction"),c"alloc"),c"initWithDelegate:",root))
+    native.set(view,c"addInteraction:",held)
+}
+
+/// What a menu item does travels with it: the tag, and the tab, item or pin it is for.
+priv fn offer(root:native.Obj,items:native.Obj,title:str,symbol:str,tag:u64) -> native.Obj needs { native.Apple,Events } {
+    let work = native.make(c"NSObject")
+    native.Apple.associate(work,native.Apple.sel(c"inkRoot"),root,1)
+    native.Apple.associate(work,native.Apple.sel(c"inkTag"),native.number(tag.to_f64()),1)
+    let image = if symbol.is_empty() { native.nil() } else { native.send(native.Apple.cls(c"UIImage"),c"systemImageNamed:",native.string(symbol)) }
+    let block = native.Apple.auto(native.Apple.context_block(Events.menu_pick(),work))
+    native.set(items,c"addObject:",native.msg_four(native.Apple.cls(c"UIAction"),native.Apple.sel(c"actionWithTitle:image:identifier:handler:"),native.string(title),image,native.nil(),block))
+    work
+}
+priv fn with(work:native.Obj,key:std.ffi.CStr,v:native.Obj) needs { native.Apple } { native.Apple.associate(work,native.Apple.sel(key),v,1) }
+
+/// `options` 1 shows the items in place, set off by dividers. 0 makes a submenu.
+priv fn group(items:native.Obj,title:str,symbol:str,options:u64,children:native.Obj) needs { native.Apple } {
+    if native.get(children,c"count").bits()==0 { return }
+    let image = if symbol.is_empty() { native.nil() } else { native.send(native.Apple.cls(c"UIImage"),c"systemImageNamed:",native.string(symbol)) }
+    native.set(items,c"addObject:",native.Apple.menu_group(native.Apple.cls(c"UIMenu"),native.Apple.sel(c"menuWithTitle:image:identifier:options:children:"),native.string(title),image,native.nil(),options,children))
+}
+
+priv fn item_menu(root:native.Obj,items:native.Obj,item:native.Obj) needs { native.Apple,Events } {
+    let id = node(item,"id")
+    if value(item,"sources.restore")>0.0 { with(offer(root,items,"Restore images and notes","arrow.clockwise",647),c"inkItem",id) }
+    if value(item,"sources.library")>0.0 {
+        let done = value(item,"progress")>=0.98
+        with(offer(root,items,if done { "Mark as Unread" } else { "Mark as Finished" },if done { "book.closed" } else { "checkmark.circle" },640),c"inkItem",id)
+    }
+    let last = native.make(c"NSMutableArray")
+    let away = value(item,"archived")>0.0
+    with(offer(root,last,if away { "Bring Back" } else { "Archive" },if away { "arrow.uturn.backward" } else { "archivebox" },641),c"inkItem",id)
+    group(items,"","",1,last)
+}
+
+priv fn section_menu(root:native.Obj,items:native.Obj,tab:u64) needs { native.Apple,Events } {
+    let db = store(root)
+    let place = native.number(tab.to_f64())
+    let first = offer(root,items,["Save Link…","Add Book…","New Document"][tab].clone(),if tab==2 { "square.and.pencil" } else { "plus" },if tab==2 { 400 } else { 40 })
+    if tab!=2 { with(first,c"inkTab",place) }
+    let rest = native.make(c"NSMutableArray")
+    if tab==0 {
+        for i in 0u64..5 {
+            let word = ["All","In progress","Saved","Newsletters","Feeds"][i].clone()
+            let work = offer(root,rest,word,if value(db,"filter")==i.to_f64() { "checkmark" } else { "" },50+i)
+            with(work,c"inkTab",place)
+            with(work,c"inkTop",place)
+        }
+    } else {
+        let count = native.get(node(db,"items$tab"),c"count").bits()
+        let shown = 0u64
+        for i in 0u64..count {
+            let item = entry(db,tab,i)
+            if tab==1 && value(item,"archived")!=0.0 { continue }
+            let title = native.text(node(item,"title"))
+            let work = offer(root,rest,if title.is_empty() { "Untitled" } else { title },if tab==1 { "book.closed" } else { "doc.text" },0)
+            with(work,c"inkTab",place)
+            with(work,c"inkOpen",node(item,"id"))
+            shown += 1
+            if shown==3 { break }
+        }
+    }
+    group(items,"","",1,rest)
+}
+
+/// Every shortcut that isn't on the bar, offered in place of the pin in `slot`.
+priv fn pin_menu(root:native.Obj,items:native.Obj,slot:u64) needs { native.Apple,Events } {
+    let db = store(root)
+    with(offer(root,items,"Remove from Tab Bar","pin.slash",608),c"inkPin",node(db,"pin$slot"))
+    let others = native.make(c"NSMutableArray")
+    for i in 0u64..7 {
+        let key = destination(i)
+        if is_pin(db,key) { continue }
+        let (title,_,symbol) = shortcut(key)
+        with(offer(root,others,title,symbol,656+slot),c"inkPin",native.string(key))
+    }
+    group(items,"Replace with…","arrow.left.arrow.right",0,others)
+}
+priv fn replace_items(root:native.Obj,items:native.Obj,key:str,symbol:str) needs { native.Apple,Events } {
+    for i in 4u64..7 {
+        let (title,_,_) = shortcut(native.text(node(store(root),"pin$i")))
+        with(offer(root,items,"Replace $title",symbol,656+i),c"inkPin",native.string(key))
+    }
+}
+priv fn destination_menu(root:native.Obj,items:native.Obj,key:str) needs { native.Apple,Events } {
+    let db = store(root)
+    if is_pin(db,key) { with(offer(root,items,"Unpin from Tab Bar","pin.slash",608),c"inkPin",native.string(key)) }
+    else if value(db,"slotCount")<7.0 { with(offer(root,items,"Pin to Tab Bar","pin",608),c"inkPin",native.string(key)) }
+    else { replace_items(root,items,key,"arrow.triangle.2.circlepath") }
+}
+priv fn profile_menu(root:native.Obj,items:native.Obj) needs { native.Apple,Events } {
+    let db = store(root)
+    if signed_in(db) {
+        let now = native.make(c"NSMutableArray")
+        let _ = offer(root,now,"Sync Now","arrow.triangle.2.circlepath",612)
+        group(items,"","",1,now)
+    }
+    let pinning = native.make(c"NSMutableArray")
+    for i in 0u64..7 {
+        let key = destination(i)
+        let (title,_,symbol) = shortcut(key)
+        let on = is_pin(db,key)
+        if on || value(db,"slotCount")<7.0 { with(offer(root,pinning,title,if on { "checkmark" } else { symbol },608),c"inkPin",native.string(key)) }
+        else {
+            let slots = native.make(c"NSMutableArray")
+            replace_items(root,slots,key,"arrow.left.arrow.right")
+            group(pinning,title,symbol,0,slots)
+        }
+    }
+    group(items,"Pin to Tab Bar","pin",0,pinning)
+}
+
+@c_fn("ink_menu")
+pub fn held_menu(move root:native.Obj,move cmd:native.Obj,move held:native.Obj,move at:native.Size) -> native.Obj {
+    provide { Services,native.Apple,Events } {
+        let db = store(root)
+        let view = native.get(held,c"view")
+        if db==native.nil() || view==native.nil() { return native.nil() }
+        let tag = native.get(view,c"tag").bits()
+        let items = native.make(c"NSMutableArray")
+        if tag==757 || (tag>=1000 && value(db,"tab")<2.0) {
+            let item = if tag==757 { native.Apple.associated(view,native.Apple.sel(c"inkArchive")) } else { entry(db,value(db,"tab").to_u64(),tag-1000) }
+            // An open row has its own button showing.
+            if item==native.nil() || node(db,"profile.reveal")!=native.nil() { return native.nil() }
+            item_menu(root,items,item)
+        }
+        else if tag>=1 && tag<=3 { section_menu(root,items,tag-1) }
+        else if tag==5 { profile_menu(root,items) }
+        else if tag>=64 && tag<=66 { pin_menu(root,items,tag-60) }
+        else if tag>=600 && tag<607 { destination_menu(root,items,destination(tag-600)) }
+        if native.get(items,c"count").bits()==0 { return native.nil() }
+        let menu = native.send(native.Apple.cls(c"UIMenu"),c"menuWithChildren:",items)
+        native.msg_three(native.Apple.cls(c"UIContextMenuConfiguration"),native.Apple.sel(c"configurationWithIdentifier:previewProvider:actionProvider:"),native.nil(),native.nil(),native.Apple.auto(native.Apple.menu_block(menu)))
+    }
+}
+
+/// UIKit hides the view a preview is made from, so it is the held control's own
+/// and nothing around it. A list row's words lie beside its button in one cell.
+@c_fn("ink_menu_preview")
+pub fn held_preview(move root:native.Obj,move cmd:native.Obj,move held:native.Obj,move setup:native.Obj,move id:native.Obj) -> native.Obj {
+    provide { native.Apple } {
+        let view = native.get(held,c"view")
+        let tag = native.get(view,c"tag").bits()
+        if native.get(view,c"window")==native.nil() || tag==5 { return native.nil() }
+        let listed = tag==757 || tag>=1000
+        let shown = if listed { native.get(view,c"superview") } else if tag>=600 { gather(store(root),view) } else { view }
+        let p = if value(store(root),"night")>0.0 { native.DARK } else { native.LIGHT }
+        let look = native.make(c"UIPreviewParameters")
+        native.set(look,c"setBackgroundColor:",native.color(p.ground))
+        native.set(look,c"setVisiblePath:",native.Apple.rounded(native.Apple.cls(c"UIBezierPath"),native.Apple.sel(c"bezierPathWithRoundedRect:cornerRadius:"),if listed { frame_of(view) } else { bounds(shown) },native.CORNER_CARD))
+        native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UITargetedPreview"),c"alloc"),native.Apple.sel(c"initWithView:parameters:"),shown,look))
+    }
+}
+
+/// A Profile row's parts lie on the page beside its button. Put them in one
+/// view the first time it is held. A redraw builds the page again.
+priv fn gather(db:native.Obj,row:native.Obj) -> native.Obj needs { native.Apple } {
+    let key = native.Apple.sel(c"inkLift")
+    let kept = native.Apple.associated(row,key)
+    if kept!=native.nil() { return kept }
+    let page = native.get(row,c"superview")
+    let r = frame_of(row)
+    let parts = native.get(page,c"subviews")
+    let lift = native.view(.Box,r)
+    native.set(lift,c"setUserInteractionEnabled:",native.nil())
+    let _ = native.msg_two(page,native.Apple.sel(c"insertSubview:belowSubview:"),lift,row)
+    for i in 0u64..native.get(parts,c"count").bits() {
+        let part = native.send(parts,c"objectAtIndex:",native.num(i))
+        let at = frame_of(part)
+        let middle = at.y+at.h/2.0
+        if part==row || part==node(db,"motion.press") || middle<r.y || middle>r.y+r.h { continue }
+        native.add(lift,part)
+        place(part,at.x-r.x,at.y-r.y,at.w,at.h)
+    }
+    native.Apple.associate(row,key,lift,1)
+    lift
+}
+
+@c_fn("ink_menu_pick")
+pub fn menu_pick(move work:native.Obj) {
+    provide { Services,native.Apple,Events } {
+        let root = native.Apple.associated(work,native.Apple.sel(c"inkRoot"))
+        let db = store(root)
+        let place = native.Apple.associated(work,native.Apple.sel(c"inkTab"))
+        if place!=native.nil() {
+            let tab = native.get(place,c"unsignedLongLongValue").bits()
+            let top = native.Apple.associated(work,native.Apple.sel(c"inkTop"))!=native.nil()
+            if top { save(db,"page$tab",0.0) }
+            if value(db,"tab")!=tab.to_f64() || value(db,"pin")!=0.0 || (top && value(db,"page")!=0.0) { dispatch(root,tab+1) }
+            // A draft that couldn’t be saved keeps its page.
+            if value(db,"tab")!=tab.to_f64() { return }
+            let open = native.Apple.associated(work,native.Apple.sel(c"inkOpen"))
+            if open!=native.nil() {
+                for i in 0u64..native.get(node(db,"items$tab"),c"count").bits() {
+                    if native.send(node(entry(db,tab,i),"id"),c"isEqual:",open).bits()!=0 { dispatch(root,1000+i); return }
+                }
+                return
+            }
+        }
+        for (key,name) in [(c"inkItem","profile.item"),(c"inkPin","profile.pin")] {
+            let v = native.Apple.associated(work,native.Apple.sel(key))
+            if v!=native.nil() { native.put(db,name,v) }
+        }
+        dispatch(root,native.get(native.Apple.associated(work,native.Apple.sel(c"inkTag")),c"unsignedLongLongValue").bits())
+    }
+}
+
+/// VoiceOver can't swipe a row open. It offers the same actions by name.
+priv fn spoken_action(root:native.Obj,actions:native.Obj,title:str,tag:u64,key:std.ffi.CStr,v:native.Obj) needs { native.Apple } {
+    let action = native.Apple.auto(native.msg_three(native.get(native.Apple.cls(c"UIAccessibilityCustomAction"),c"alloc"),native.Apple.sel(c"initWithName:target:selector:"),native.string(title),root,native.Apple.sel(c"spokenAction:")))
+    native.Apple.associate(action,native.Apple.sel(c"inkTag"),native.number(tag.to_f64()),1)
+    native.Apple.associate(action,native.Apple.sel(key),v,1)
+    native.set(actions,c"addObject:",action)
+}
+pub fn spoken_row(root:native.Obj,row:native.Obj,item:native.Obj,label:str,draft:bool) needs { native.Apple } {
+    native.set(row,c"setAccessibilityLabel:",native.string(label))
+    let actions = native.make(c"NSMutableArray")
+    if draft { spoken_action(root,actions,"Delete",404,c"writerItem",item) }
+    else {
+        let id = node(item,"id")
+        spoken_action(root,actions,if value(item,"archived")>0.0 { "Bring Back" } else { "Archive" },642,c"inkValue",id)
+        if value(item,"sources.library")>0.0 {
+            spoken_action(root,actions,if value(item,"progress")>=0.98 { "Mark as Unread" } else { "Mark as Finished" },644,c"inkValue",id)
+        }
+    }
+    native.set(row,c"setAccessibilityCustomActions:",actions)
+}
+@c_fn("ink_spoken")
+pub fn spoken(move root:native.Obj,move cmd:native.Obj,move action:native.Obj) -> bool {
+    provide { Services,native.Apple,Events } {
+        let db = store(root)
+        for (key,name) in [(c"inkValue","profile.value"),(c"writerItem","writer.delete")] {
+            let v = native.Apple.associated(action,native.Apple.sel(key))
+            if v!=native.nil() { native.put(db,name,v) }
+        }
+        dispatch(root,native.get(native.Apple.associated(action,native.Apple.sel(c"inkTag")),c"unsignedLongLongValue").bits())
+        true
+    }
+}
+
+/// The two-finger scrub closes whatever is in front, then the page.
+pub fn escapes(root:native.Obj,v:native.Obj) needs { native.Apple,Events } {
+    native.set(v,c"setAccessibilityPerformEscapeBlock:",native.Apple.auto(native.Apple.answer_block(Events.escape(),root)))
+}
+@c_fn("ink_escape")
+pub fn escape(move root:native.Obj) -> i32 {
+    provide { Services,native.Apple,Events } {
+        let db = store(root)
+        let tag = if value(db,"adding")==1.0 || value(db,"ask.add")>0.0 || value(db,"showOptions")!=0.0 { 43u64 }
+            else if value(db,"asking")==1.0 { 500 }
+            else if value(db,"searching")>0.0 && value(db,"page")==0.0 { if value(db,"tab")==2.0 { 403 } else { 41 } }
+            else if value(db,"page")>0.0 && value(db,"pin")==0.0 { 20 } else { return 0 }
+        dispatch(root,tag)
+        1
+    }
+}
+
+/// VoiceOver reads a stepper as one control and flicks it up and down. A tag
+/// of 0 is a side that has reached its end.
+pub fn adjusts(root:native.Obj,v:native.Obj,name:str,amount:str,less:u64,more:u64) needs { native.Apple } {
+    if !native.phone() { return }
+    native.set(v,c"setIsAccessibilityElement:",native.num(1))
+    native.set(v,c"setAccessibilityLabel:",native.string(name))
+    native.set(v,c"setAccessibilityValue:",native.string(amount))
+    native.set(v,c"setAccessibilityTraits:",native.num(4096))
+    for (set,tag) in [(c"setAccessibilityDecrementBlock:",less),(c"setAccessibilityIncrementBlock:",more)] {
+        let work = native.make(c"NSObject")
+        native.Apple.associate(work,native.Apple.sel(c"inkRoot"),root,1)
+        native.Apple.associate(work,native.Apple.sel(c"inkTag"),native.number(tag.to_f64()),1)
+        native.Apple.associate(work,native.Apple.sel(c"inkName"),native.string("adjust.$name"),1)
+        native.set(v,set,native.Apple.auto(native.Apple.answer_block(native.Apple.adjust(),work)))
+    }
+    native.put(store(root),"adjust.$name",v)
+}
+@c_fn("ink_adjust")
+pub fn adjust(move work:native.Obj) -> i32 {
+    provide { Services,native.Apple,Events } {
+        let root = native.Apple.associated(work,native.Apple.sel(c"inkRoot"))
+        let name = native.text(native.Apple.associated(work,native.Apple.sel(c"inkName")))
+        let tag = native.get(native.Apple.associated(work,native.Apple.sel(c"inkTag")),c"unsignedLongLongValue").bits()
+        if tag==0 { return 0 }
+        dispatch(root,tag)
+        // The change rebuilds the row, so VoiceOver goes to the new one and reads its value.
+        let v = node(store(root),name)
+        if v!=native.nil() && native.get(v,c"window")!=native.nil() { native.Apple.focus(v) }
+        1
+    }
+}
+
+/// The dock keeps its size at the largest text, so a held tab shows its name large.
+pub fn large_label(v:native.Obj,name:str,symbol:str) needs { native.Apple } {
+    native.set(v,c"setShowsLargeContentViewer:",native.num(1))
+    native.set(v,c"setLargeContentTitle:",native.string(name))
+    native.set(v,c"setLargeContentImage:",native.send(native.Apple.cls(c"UIImage"),c"systemImageNamed:",native.string(symbol)))
+    native.set(v,c"setScalesLargeContentImage:",native.num(1))
+    native.set(v,c"addInteraction:",native.Apple.auto(native.send(native.get(native.Apple.cls(c"UILargeContentViewerInteraction"),c"alloc"),c"initWithDelegate:",native.nil())))
+}
+
+/// The parts VoiceOver reads for a row, with a pause between them.
+pub fn spoken_words(parts:[str]) -> str {
+    let out = ""
+    for part in parts {
+        if part.is_empty() { continue }
+        out = if out.is_empty() { part.clone() } else { "$out, $part" }
+    }
+    out
+}
+
+/// Words printed beside a control that already says them.
+pub fn quiet(v:native.Obj) needs { native.Apple } { if native.phone() { native.set(v,c"setIsAccessibilityElement:",native.nil()) } }
+pub fn hint(v:native.Obj,words:str) needs { native.Apple } { if native.phone() { native.set(v,c"setAccessibilityHint:",native.string(words)) } }
+pub fn heading_trait(v:native.Obj) needs { native.Apple } {
+    if native.phone() { native.set(v,c"setAccessibilityTraits:",native.num(native.get(v,c"accessibilityTraits").bits()|65536)) }
+}
+
+/// A tap on the status bar scrolls only when one view on the screen will take it.
+pub fn scroll_tops(db:native.Obj) needs { native.Apple } {
+    let page = value(db,"page")
+    let which = if page<1.0 { 1.0 } else if value(db,"tab")==2.0 { 2.0 } else { 3.0 }
+    if value(db,"scroll.top")==which { return }
+    save(db,"scroll.top",which)
+    for (key,n) in [("rows",1.0f64),("writer.editor",2.0),("reader",3.0)] { native.set(node(db,key),c"setScrollsToTop:",native.num(if n==which { 1 } else { 0 })) }
+    for key in ["ask.field","ask.transcript","ask.shelf","review.choices"] { native.set(node(db,key),c"setScrollsToTop:",native.nil()) }
+}

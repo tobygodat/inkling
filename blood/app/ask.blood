@@ -167,12 +167,14 @@ priv fn ask_mount(root: native.Obj, host: native.Obj) needs { native.Apple } {
         let name = ["Close","Clear","Send","+","Done","Attach a book or article","Selection ×"][i].clone()
         let _ = tool_button(root,if i==4 { extras } else if i==5 { offer } else { panel },"ask.b$i",id,name,500+i)
         press_events(root,node(db,"ask.b$i"))
+        if i==0 { hint(node(db,"ask.b0"),"Keeps your unsent question") }
     }
     for i in 0u64..6 {
         let key = ["fixGrammar","findWord","nextLine","explain","summarize","recap"][i].clone()
         let name = ["Fix grammar","Find a word","Next line","Explain","Summarize","Recap so far"][i].clone()
         let _ = tool_button(root,panel,"ask.s$i","suggest-$key",name,510+i)
         press_events(root,node(db,"ask.s$i"))
+        hint(node(db,"ask.s$i"),"Asks your selected AI provider")
     }
     let attach = node(db,"ask.b5")
     let _ = image(db,attach,"ask.bookIcon","book.closed",true)
@@ -184,6 +186,7 @@ priv fn ask_mount(root: native.Obj, host: native.Obj) needs { native.Apple } {
     let query = native.view(.Field,native.frame(0.0,0.0,200.0,44.0))
     native.add(extras,query)
     native.put(db,"ask.search",query)
+    field_inset(query)
     native.identify(query,"ask-source-search","Search books and articles")
     native.set(query,if native.phone() { c"setPlaceholder:" } else { c"setPlaceholderString:" },native.string("Search books and articles"))
     native.observe(root,c"askChanged:",if native.phone() { "UITextFieldTextDidChangeNotification" } else { "NSControlTextDidChangeNotification" },query)
@@ -199,11 +202,18 @@ priv fn ask_mount(root: native.Obj, host: native.Obj) needs { native.Apple } {
     native.add(panel,scroll)
     native.put(db,"ask.transcript",scroll)
     if native.phone() {
+        // Ask rides the keyboard's own way down. Pulled by the finger, the keyboard would leave it behind.
+        native.set(scroll,c"setKeyboardDismissMode:",native.num(1))
+        // A short answer still takes the drag that lowers the keyboard.
+        native.set(scroll,c"setAlwaysBounceVertical:",native.num(1))
         ask_order(db,panel)
         native.identify(extras,"ask-add-sheet","Add to question")
         let shelf = native.view(.Scroll,native.frame(0.0,0.0,320.0,100.0))
         native.add(extras,shelf)
         native.put(db,"ask.shelf",shelf)
+        native.set(shelf,c"setKeyboardDismissMode:",native.num(1))
+        native.set(shelf,c"setAlwaysBounceVertical:",native.num(1))
+        native.set(native.get(shelf,c"panGestureRecognizer"),c"requireGestureRecognizerToFail:",node(db,"sheet.panask.sheet"))
     }
 }
 
@@ -263,8 +273,14 @@ pub fn transcript(root: native.Obj, p: native.Palette, w: f64, limit: f64, libra
             for i in 0u64..native.get(node(db,"items$t"),c"count").bits() {
                 let id = native.text(node(entry(db,t,i),"id"))
                 let name = Library.name(db,t,i)
-                if native.get(query,c"length").bits() > 0 && native.send(native.string(name),c"localizedStandardContainsString:",query).bits() == 0 { continue }
+                if native.get(query,c"length").bits() > 0 && native.send(native.string(name),c"localizedStandardContainsString:",query).bits() == 0
+                    && native.send(node(entry(db,t,i),"author"),c"localizedStandardContainsString:",query).bits() == 0 { continue }
                 ask_row(root,rows,y,w,if ids.contains(id) { "✓ $name" } else { name.clone() },"attach-$i",id,521,p)
+                if native.phone() {
+                    let made = native.get(native.get(rows,c"subviews"),c"lastObject")
+                    native.set(made,c"setAccessibilityLabel:",native.string(name))
+                    native.set(made,c"setSelected:",native.num(if ids.contains(id) { 1 } else { 0 }))
+                }
                 y += 48.0
             }
         }
@@ -419,7 +435,7 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     let key = node(db,"ask.provider")
     let missing = value(db,"ask.missing") == 1.0
     hidden(key,adding || !missing)
-    tint(key,p,true)
+    shade(key,p,true)
     hidden(error,adding || problem == native.nil())
     if problem != native.nil() && !adding {
         text(error,problem); style(error,"Inter-Medium",14.0,p.ink)
@@ -447,7 +463,7 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     let chip = node(db,"ask.chip")
     hidden(chip,!attached)
     if attached {
-        tint(chip,p,true)
+        shade(chip,p,true)
         let titles: Vec<str> = []
         for t in 0u64..2 {
             for i in 0u64..native.get(node(db,"items$t"),c"count").bits() {
@@ -479,7 +495,7 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     for i in 0u64..7 {
         if phone && (i==4 || i==5) { continue }
         let b = node(db,"ask.b$i")
-        tint(b,p,i == 2 || i == 3)
+        shade(b,p,i == 2 || i == 3)
         hidden(b,match i {
             1 => adding || blank || busy,
             4 => !adding,

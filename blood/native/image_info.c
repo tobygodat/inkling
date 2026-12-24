@@ -35,6 +35,14 @@ void *ink_detent_block(double height) {
     return Block_copy(^double(void *context){ (void)context; return height; });
 }
 
+/* A context menu's contents, built before UIKit asks for them. */
+void *ink_menu_block(InkContext menu) {
+    return Block_copy(^void *(void *suggested){ (void)suggested; return menu; });
+}
+void *ink_answer_block(int (*call)(void *), InkContext context) {
+    return Block_copy(^_Bool(void){ return call(context) != 0; });
+}
+
 /* Whether the Mac runs on mains power, and a call on the main run loop whenever that changes.
  * IOKit's power sources aren't in the iPhone SDK, where UIDevice reports the battery instead. */
 #include <TargetConditionals.h>
@@ -58,4 +66,22 @@ void ink_watch_mains(void (*call)(void *), void *context) {
 #else
 int ink_on_mains(void) { return 0; }
 void ink_watch_mains(void (*call)(void *), void *context) { (void)call; (void)context; }
+#endif
+
+/* VoiceOver on iPhone. The Mac keeps its own. */
+#if TARGET_OS_OSX
+int ink_voiceover(void) { return 0; }
+void ink_screen_changed(void) {}
+void ink_focus(void *view) { (void)view; }
+unsigned long long ink_tab_bar_trait(void) { return 0; }
+#else
+extern _Bool UIAccessibilityIsVoiceOverRunning(void);
+extern void UIAccessibilityPostNotification(unsigned int notification, void *argument);
+extern const unsigned int UIAccessibilityScreenChangedNotification;
+extern const unsigned int UIAccessibilityLayoutChangedNotification;
+extern const unsigned long long UIAccessibilityTraitTabBar;
+int ink_voiceover(void) { return UIAccessibilityIsVoiceOverRunning(); }
+void ink_screen_changed(void) { UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, 0); }
+void ink_focus(void *view) { UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, view); }
+unsigned long long ink_tab_bar_trait(void) { return UIAccessibilityTraitTabBar; }
 #endif
