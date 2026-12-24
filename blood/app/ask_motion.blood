@@ -74,6 +74,18 @@ pub fn ask_paper_layout(db:native.Obj,p:native.Palette,w:f64,h:f64) needs { nati
 /// The line is laid out after Ask. It takes the same way there as the paper.
 pub fn ask_line(db:native.Obj,line:native.Obj) needs { native.Apple } {
     let layer = native.get(line,c"layer")
+    if value(db,"motion.sheetAway")==1.0 {
+        // The sheet has taken its edge along. The line is back at the tabs, under it.
+        for path in ["position.x","position.y","bounds.size.width"] { native.rest(layer,path) }
+        save(db,"motion.ride",0.0)
+        save(db,"motion.rise",0.0)
+        return
+    }
+    if value(db,"motion.caught")==1.0 {
+        save(db,"motion.caught",0.0)
+        native.carry_on(native.get(node(db,"ask-panel"),c"layer"),layer,"position.y")
+        save(db,"motion.rise",0.0)
+    }
     native.ride(layer,"position.y",value(db,"motion.ride"),node(db,"ask.curve"))
     native.settle(layer,"position.y",value(db,"motion.rise"),0.30)
     save(db,"motion.ride",0.0)
@@ -102,8 +114,15 @@ pub fn ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs { nati
     native.set(panel,c"setUserInteractionEnabled:",native.num(if open { 1 } else { 0 }))
     native.set(panel,c"setAccessibilityElementsHidden:",native.num(if open { 0 } else { 1 }))
     native.set(panel,c"setIsAccessibilityElement:",native.nil())
-    // Parked, its edge lies along the bar's.
-    if !open { place(panel,0.0,rail,old.w,old.h) }
+    // It leaves as one sheet, over the tabs, which are in place under it and never meet its words.
+    let away = !open && was && !still && !leaving && !reviewed && native.get(panel,c"superview")==native.get(node(db,"tab-bar"),c"superview")
+    let shown = native.get(native.get(panel,c"layer"),c"presentationLayer")
+    // Below the tabs' edge it is as good as gone, and comes up from there again.
+    let moving = shown!=native.nil() && std.f64.abs(frame_of(shown).y-old.y)>1.0 && frame_of(shown).y<rail
+    if open!=was { let _ = native.Apple.scalar(native.get(panel,c"layer"),native.Apple.sel(c"setZPosition:"),if away { 1.0 } else { 0.0 }) }
+    save(db,"motion.sheetAway",if away { 1.0 } else { 0.0 })
+    // Parked, its edge lies along the bar's, unless it is still on its way out.
+    if !open { place(panel,0.0,if away { l.height+80.0 } else if was || !mounted { rail } else { old.y },old.w,old.h) }
     alpha(panel,if open { 1.0 } else { 0.0 })
     let body = node(db,"ask.body")
     let haze = node(db,"ask.haze")
@@ -119,7 +138,11 @@ pub fn ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs { nati
     let layer = native.get(panel,c"layer")
     let toggled = open!=was
     let rest = old.y-frame_of(panel).y-keyboard
-    if toggled && open { rest = rail-frame_of(panel).y-keyboard }
+    // Asked for again on its way out, it turns back from where it is.
+    if toggled && open && (still || !moving) {
+        native.rest(layer,"position.y")
+        rest = rail-frame_of(panel).y-keyboard
+    }
     if toggled && leaving && !open {
         // The next page covers Ask where it stands. Only the page moves.
         native.hold(layer,"position.y",old.y-frame_of(panel).y,0.60)
@@ -145,10 +168,15 @@ pub fn ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs { nati
     if toggled {
         native.settle(layer,"position.y",rest,0.30)
         save(db,"motion.rise",rest)
+        if open && moving { save(db,"motion.caught",1.0) }
         native.settle(native.get(haze,c"layer"),"opacity",if open { -1.0 } else { 1.0 },0.30)
-        // The sheet comes up as one piece. Its words are gone before the tabs'
-        // are back, and only its paper goes down.
-        if !open { native.hold(layer,"opacity",1.0,0.60) }
+        if !open {
+            for v in [panel,body] { native.hold(native.get(v,c"layer"),"opacity",1.0,0.60) }
+            // The line at its edge goes with it.
+            let rule = node(db,"ask.rule")
+            place(rule,0.0,-2.0,old.w,3.0)
+            native.set(rule,c"setBackgroundColor:",native.get(node(db,"line"),c"backgroundColor"))
+        }
         return
     }
     // The composer stays where it is while the paper makes room above it. A
