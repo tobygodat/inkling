@@ -8,6 +8,7 @@ use crate::transport::{Method, Response, Transport};
 use crate::{Error, NewsletterSender, SenderState};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use inkling_books::{BookId, Marks};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -47,7 +48,7 @@ pub struct State {
     /// Senders the owner has decided on, and letters from those they haven't.
     pub senders: Vec<NewsletterSender>,
     pub held: Vec<HeldLetter>,
-    pub highlights: BTreeMap<String, Vec<HighlightRow>>,
+    pub highlights: BTreeMap<String, Marks>,
     pub readwise: bool,
 }
 
@@ -120,16 +121,6 @@ pub struct HeldLetter {
     pub name: String,
     pub subject: String,
     pub html: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct HighlightRow {
-    pub chapter: usize,
-    pub start: usize,
-    pub end: usize,
-    pub words: String,
-    pub made: u64,
 }
 
 pub struct Fake {
@@ -302,41 +293,25 @@ fn sync(s: &mut State, method: Method, parts: &[&str], body: &[u8]) -> Response 
             ok(json!({ "ok": true, "kept": kept }))
         }
         (Method::Get, ["highlights"]) => {
-            let all: Vec<Value> = s
-                .highlights
-                .iter()
-                .flat_map(|(book_id, list)| {
-                    list.iter().map(move |h| {
-                        json!({ "book_id": book_id, "chapter": h.chapter, "start": h.start, "end": h.end, "words": h.words, "made": h.made })
-                    })
-                })
-                .collect();
-            ok(json!({ "highlights": all }))
-        }
-        (Method::Get, ["books", id, "highlights"]) => {
-            let all: Vec<Value> = s
-                .highlights
-                .get(*id)
-                .into_iter()
-                .flatten()
-                .map(|h| json!({ "book_id": id, "chapter": h.chapter, "start": h.start, "end": h.end, "words": h.words, "made": h.made }))
-                .collect();
-            ok(json!({ "highlights": all }))
+            let (mut highlights, mut removed) = (vec![], vec![]);
+            for (book_id, marks) in &s.highlights {
+                highlights.extend(marks.highlights.iter().map(|h| {
+                    json!({ "book_id": book_id, "chapter": h.chapter, "start": h.start, "end": h.end, "words": h.words, "made": h.made })
+                }));
+                removed.extend(marks.removed.iter().map(|r| json!({ "book_id": book_id, "id": r.id, "at": r.at })));
+            }
+            ok(json!({ "highlights": highlights, "removed": removed }))
         }
         (Method::Post, ["books", id, "highlights"]) => {
-            let batch: Vec<HighlightRow> = serde_json::from_value(input["highlights"].clone()).unwrap_or_default();
-            if batch.len() > crate::library::MAX_HIGHLIGHTS_PER_POST {
+            let Ok(batch) = serde_json::from_value::<Marks>(input.clone()) else {
+                return status(400, json!({ "error": "Send `{ highlights: [...] }`." }));
+            };
+            if batch.highlights.len().max(batch.removed.len()) > crate::library::MAX_HIGHLIGHTS_PER_POST {
                 return status(400, json!({ "error": "Too many highlights in one batch." }));
             }
-            let list = s.highlights.entry(id.to_string()).or_default();
-            let mut added = 0;
-            for h in batch {
-                if !list.iter().any(|x| (x.chapter, x.start, x.end, &x.words) == (h.chapter, h.start, h.end, &h.words)) {
-                    list.push(h);
-                    added += 1;
-                }
-            }
-            ok(json!({ "ok": true, "added": added, "readwise_sent": if s.readwise { added } else { 0 } }))
+            let marks = s.highlights.entry(id.to_string()).or_default();
+            *marks = std::mem::take(marks).merge(batch, &BookId(id.to_string()));
+            ok(json!({ "ok": true }))
         }
         (Method::Post, ["inbox", id]) => {
             if let Some(item) = s.inbox.iter_mut().find(|i| i.readwise_id == *id) {

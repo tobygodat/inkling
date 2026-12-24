@@ -766,28 +766,27 @@ final class Shelf {
     }
 
     /// Keeps `passage` among the item's highlights in place of the ones it is drawn over.
-    func addHighlight(_ passage: Passage, over overlapped: [Passage], for id: String) {
-        var all = highlights(id).filter { !overlapped.contains($0) }
-        all.append(passage)
-        all.sort { ($0.chapter, $0.start) < ($1.chapter, $1.start) }
-        setHighlights(id, all)
+    func addHighlight(_ passage: Passage, over overlapped: [Passage] = [], for id: String) {
+        editHighlights(id, new: [passage], gone: overlapped)
     }
 
     func removeHighlight(_ passage: Passage, for id: String) {
-        let current = highlights(id)
-        let all = current.filter { $0 != passage }
-        guard all.count != current.count else { return }
-        setHighlights(id, all)
+        guard highlights(id).contains(passage) else { return }
+        editHighlights(id, new: [], gone: [passage])
     }
 
-    /// Keeps an item's highlights in memory at once and writes them off the main thread.
-    func setHighlights(_ id: String, _ all: [Passage]) {
+    /// Changes an item's highlights in memory at once and writes the change, not the list, off the
+    /// main thread: a sync may have brought highlights this list doesn't have yet.
+    private func editHighlights(_ id: String, new: [Passage], gone: [Passage]) {
+        var all = highlights(id).filter { !gone.contains($0) }
+        all.append(contentsOf: new)
+        all.sort { ($0.chapter, $0.start) < ($1.chapter, $1.start) }
         highlightsGeneration &+= 1
         highlightsByItem[id] = all.isEmpty ? nil : all
         if highlightsRefreshing > 0 { readWhileRefreshing[id] = all }
         publishHighlights()
         let library = libraryStore
-        write { try library.setHighlights(id: id, all: all) } landed: { $0.account.syncSoon() }
+        write { try library.editHighlights(id: id, new: new, gone: gone) } landed: { $0.account.syncSoon() }
     }
 
     /// Queues `work` after every write before it. `settled` runs on the main actor once it is

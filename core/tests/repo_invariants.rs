@@ -152,7 +152,8 @@ fn mcp_crate_never_writes_to_the_data_folder() {
         ".set_position(",
         ".set_archived(",
         ".set_inbox(",
-        ".set_highlights(",
+        ".edit_highlights(",
+        ".join_highlights(",
         ".add(",
     ];
     for file in files {

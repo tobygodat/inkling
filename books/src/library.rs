@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::article::Artwork;
 use crate::book::{Book, BookId, Format, Moved, Position};
-use crate::highlights::{self, Highlight};
+use crate::highlights::{self, Highlight, Marks};
 use crate::import::{self, ImportError};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -466,11 +466,24 @@ impl Library {
 
     /// A book's highlights, in reading order.
     pub fn highlights(&self, id: &BookId) -> Vec<Highlight> {
-        highlights::load(&self.dir, id)
+        highlights::load(&self.dir, id).highlights
     }
 
-    pub fn set_highlights(&self, id: &BookId, all: &[Highlight]) -> io::Result<()> {
-        highlights::save(&self.dir, id, all)
+    /// Keeps `new` and takes `gone` away, leaving the rest as the file has it: a view's list may
+    /// be older than what a sync just brought.
+    pub fn edit_highlights(&self, id: &BookId, new: Vec<Highlight>, gone: &[Highlight]) -> io::Result<()> {
+        highlights::save(&self.dir, id, &highlights::load(&self.dir, id).edit(new, gone, id, now_millis()))
+    }
+
+    /// Joins another copy of a book's marks to this one, and says whether that changed anything.
+    pub fn join_highlights(&self, id: &BookId, other: Marks) -> io::Result<bool> {
+        let before = highlights::load(&self.dir, id);
+        let after = before.clone().merge(other, id);
+        if after == before {
+            return Ok(false);
+        }
+        highlights::save(&self.dir, id, &after)?;
+        Ok(true)
     }
 
     fn save(&self) -> io::Result<()> {
@@ -927,7 +940,7 @@ mod tests {
         let [plain, salt, tide] = urls.map(crate::article::article_id);
         lib.set_position(&salt, Position { chapter: 0, fraction: 0.4 }).unwrap();
         lib.set_archived(&salt, true).unwrap();
-        lib.set_highlights(&tide, &[Highlight { chapter: 0, start: 2, end: 9, words: "Notes".into(), made: 1 }]).unwrap();
+        lib.edit_highlights(&tide, vec![Highlight { chapter: 0, start: 2, end: 9, words: "Notes".into(), made: 1 }], &[]).unwrap();
         let before = lib.entries().to_vec();
         let texts = |lib: &Library| [&plain, &salt, &tide].map(|id| lib.load(id).unwrap());
         let read = texts(&lib);
@@ -1137,7 +1150,7 @@ mod tests {
         let id = lib.add(&prepare(lib.dir(), &file).unwrap()).unwrap().id.clone();
         lib.set_position(&id, Position { chapter: 1, fraction: 0.5 }).unwrap();
         let highlight = Highlight { chapter: 1, start: 0, end: 4, words: "Some".into(), made: 1 };
-        lib.set_highlights(&id, std::slice::from_ref(&highlight)).unwrap();
+        lib.edit_highlights(&id, vec![highlight.clone()], &[]).unwrap();
         fs::create_dir_all(lib.dir().join("covers")).unwrap();
         fs::write(lib.dir().join("covers").join(format!("{}.jpg", id.0)), "jpeg").unwrap();
         let files = |lib: &Library| -> Vec<PathBuf> {

@@ -32,7 +32,7 @@ final class NoPictures: Fetcher {
 
     try library.setPosition(id: item.id, chapter: 0, fraction: 0.5)
     let passage = Passage(chapter: 0, start: 2, end: 19, words: "Notes on the tide", made: 1)
-    try library.setHighlights(id: item.id, all: [passage])
+    try library.editHighlights(id: item.id, new: [passage], gone: [])
 
     let reopened = try Library.open(data: data.path)
     let sharedAgain = try #require(SharedArticle.fromText("Read this\nhttps://SHORE.example/tide#notes"))

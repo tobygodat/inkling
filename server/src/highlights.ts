@@ -68,7 +68,9 @@ export async function listHighlights(env: Env): Promise<Response> {
     "SELECT id, book_id, chapter, start_byte, end_byte, words, note, made, readwise_sent_at FROM highlights ORDER BY book_id, chapter, start_byte, made",
   ).all<HighlightRow>();
 
-  return json({ highlights: results.map((h) => formatHighlight(h)) });
+  const removed = await env.DB.prepare("SELECT id, book_id, at FROM highlight_removals").all<{ id: string; book_id: string; at: number }>();
+
+  return json({ highlights: results.map((h) => formatHighlight(h)), removed: removed.results });
 }
 
 export async function listBookHighlights(env: Env, id: string): Promise<Response> {
@@ -90,17 +92,36 @@ const HighlightInput = z.object({
   made: whole,
 });
 
+// `id` is the one below, which `Highlight::id` in `books/src/highlights.rs` makes the same way.
+const RemovalInput = z.object({ id: z.string().regex(/^[0-9a-f]{64}$/u), at: whole });
+
 const HighlightsBatch = z.object({
   highlights: z.array(HighlightInput).max(500),
+  removed: z.array(RemovalInput).max(500).default([]),
 });
 
 /**
  * Records highlights from a device, deduplicating by content and location so a highlight synced
  * from several devices is stored once, then exports unsent highlights to Readwise if connected.
+ * One taken away stays away until it is made again later, whichever device still sends it.
  */
 export async function upsertHighlights(request: Request, env: Env, id: string): Promise<Response> {
-  const { highlights } = await readJson(request, HighlightsBatch, "Send `{ highlights: [...] }` with each highlight’s chapter, start, end, words and made.");
+  const { highlights, removed } = await readJson(request, HighlightsBatch, "Send `{ highlights: [...] }` with each highlight’s chapter, start, end, words and made.");
   let added = 0;
+
+  if (removed.length > 0) {
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO highlight_removals (id, book_id, at)
+         SELECT value ->> 'id', ?, value ->> 'at' FROM json_each(?) WHERE true
+         ON CONFLICT(id) DO UPDATE SET at = max(at, excluded.at)`,
+      ).bind(id, JSON.stringify(removed)),
+      env.DB.prepare(
+        `DELETE FROM highlights
+         WHERE book_id = ? AND EXISTS (SELECT 1 FROM highlight_removals r WHERE r.id = highlights.id AND r.at >= highlights.made)`,
+      ).bind(id),
+    ]);
+  }
 
   if (highlights.length > 0) {
     const ids = await Promise.all(highlights.map((h) => sha256Hex(`${id}\n${h.chapter}\n${h.start}\n${h.end}\n${h.words}`)));
@@ -108,8 +129,9 @@ export async function upsertHighlights(request: Request, env: Env, id: string): 
 
     const insertSql = env.DB.prepare(
       `INSERT INTO highlights (id, book_id, chapter, start_byte, end_byte, words, note, made)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO NOTHING`,
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+       WHERE NOT EXISTS (SELECT 1 FROM highlight_removals WHERE id = ?1 AND at >= ?8)
+       ON CONFLICT(id) DO UPDATE SET made = excluded.made WHERE excluded.made > made`,
     );
 
     const inserts = highlights.map((h, i) => insertSql.bind(ids[i], id, h.chapter, h.start, h.end, h.words, notes[i], h.made));

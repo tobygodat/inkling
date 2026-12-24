@@ -372,7 +372,7 @@ final class MacSnapshots {
         #expect(relaunched.item(id)?.chapters == 3)
         let marked = Passage(chapter: 1, start: 9_000, end: 9_003, words: "the", made: 1)
         let noted = Passage(chapter: 1, start: 9_100, end: 9_120, words: "had to teach.7", made: 2)
-        relaunched.setHighlights(id, [marked, noted])
+        for passage in [marked, noted] { relaunched.addHighlight(passage, for: id) }
         let read = try await relaunched.open(id)
         let item = try #require(relaunched.item(id))
         #expect(read.chapters.count == 2 && item.chapters == 2 && item.chapter == 0)
@@ -472,7 +472,7 @@ final class MacSnapshots {
         let first = Passage(chapter: 0, start: 1, end: 20, words: "The pond at dawn.", made: 1)
         let words = "We stopped at the café 🌿.\nThe water was still."
         let second = Passage(chapter: 1, start: 0, end: UInt64(words.utf8.count), words: words, made: 2)
-        shelf.setHighlights(item.id, [first, second])
+        for passage in [first, second] { shelf.addHighlight(passage, for: item.id) }
         let groups = shelf.allHighlights()
         #expect(HighlightsView.found(groups, "  CaFe ").first?.passages == [second])
         #expect(HighlightsView.found(groups, "walden").first?.passages == [first, second])
@@ -865,7 +865,7 @@ final class MacSnapshots {
         macShelf.keepPlace(savedArticle.id, chapter: 0, fraction: 0.45)
         macShelf.flushPlaces(triggerSync: false)
         let passage = Passage(chapter: 0, start: 2, end: 29, words: "A Field Guide to Quiet Tools", made: 1_700_000_000_000)
-        macShelf.setHighlights(savedArticle.id, [passage])
+        macShelf.addHighlight(passage, for: savedArticle.id)
         _ = await macShelf.account.syncNowAsync()
 
         #expect(await phoneShelf.account.signInAsync())

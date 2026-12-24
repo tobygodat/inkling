@@ -389,12 +389,12 @@ impl Library {
         self.lock().highlights(&BookId(id)).into_iter().map(Passage::from).collect()
     }
 
-    /// Replaces a book's highlights with `all`.
-    pub fn set_highlights(&self, id: String, all: Vec<Passage>) -> Result<(), InklingError> {
+    /// Keeps `new` among a book's highlights and takes `gone` away, here and wherever it syncs.
+    pub fn edit_highlights(&self, id: String, new: Vec<Passage>, gone: Vec<Passage>) -> Result<(), InklingError> {
         let library = self.lock();
         let id = known(&library, id)?;
-        let all: Vec<Highlight> = all.into_iter().map(Highlight::from).collect();
-        library.set_highlights(&id, &all)?;
+        let gone: Vec<Highlight> = gone.into_iter().map(Highlight::from).collect();
+        library.edit_highlights(&id, new.into_iter().map(Highlight::from).collect(), &gone)?;
         Ok(())
     }
 }
@@ -509,7 +509,7 @@ mod tests {
 
         library.set_position(saved.id.clone(), 0, 1.5).unwrap();
         let passage = Passage { chapter: 0, start: 2, end: 19, words: "Notes on the tide".into(), made: 7 };
-        library.set_highlights(saved.id.clone(), vec![passage.clone()]).unwrap();
+        library.edit_highlights(saved.id.clone(), vec![passage.clone()], vec![]).unwrap();
         library.set_archived(saved.id.clone(), true).unwrap();
 
         let reopened = Library::open(data).unwrap();

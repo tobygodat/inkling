@@ -172,3 +172,37 @@ describe("highlights out to Readwise", () => {
     expect(listedAfter.highlights.find((h) => h.words === "Salt air.")?.note).toBe("Real annotation");
   });
 });
+
+describe("highlights taken away", () => {
+  it("stay away from devices that still have them until they are made again", async () => {
+    const token = await syncToken();
+    const book = "ef".repeat(32);
+
+    const tide = { chapter: 0, start: 2, end: 19, words: "Notes on the tide", made: 1_700_000_000_000 };
+    const birds = { chapter: 0, start: 50, end: 80, words: "Birds lifted — at dawn.", made: 1_700_000_060_000 };
+    // What `Highlight::id` makes of `tide`; `books/src/highlights.rs` tests the same value.
+    const id = "a830a3775c746ec27fb3c526b42172887efe3aedfa7b24525514471e48b13f2f";
+
+    const post = async (body: { highlights: (typeof tide)[]; removed?: { id: string; at: number }[] }) =>
+      expect((await call(`/v1/books/${book}/highlights`, bearer(token, { method: "POST", body: JSON.stringify(body) }))).status).toBe(200);
+
+    const listed = async () => {
+      const all = await (await call("/v1/highlights", bearer(token))).json<{ highlights: { book_id: string; words: string; made: number }[]; removed: object[] }>();
+
+      return { made: all.highlights.filter((h) => h.book_id === book).map((h) => [h.words, h.made]), removed: all.removed };
+    };
+
+    // The first upload is what an app that doesn't know removals sends.
+    await post({ highlights: [tide, birds] });
+    await post({ highlights: [], removed: [{ id, at: tide.made + 5 }] });
+    await post({ highlights: [tide], removed: [{ id, at: tide.made }] });
+    expect(await listed()).toEqual({ made: [[birds.words, birds.made]], removed: [{ id, book_id: book, at: tide.made + 5 }] });
+
+    await post({ highlights: [{ ...tide, made: tide.made + 6 }] });
+    await post({ highlights: [tide], removed: [{ id, at: tide.made + 5 }] });
+    expect((await listed()).made).toEqual([
+      [tide.words, tide.made + 6],
+      [birds.words, birds.made],
+    ]);
+  });
+});
