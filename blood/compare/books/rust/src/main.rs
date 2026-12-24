@@ -429,10 +429,16 @@ fn rust_dump_library(lib: &Library) -> Value {
         .iter()
         .map(|e| {
             let book = lib.load(&e.id).unwrap();
-            let hls: Vec<Value> = lib
-                .highlights(&e.id)
+            let marks = inkling_books::highlights::load(lib.dir(), &e.id);
+            let hls: Vec<Value> = marks
+                .highlights
                 .into_iter()
                 .map(|h| json!({"chapter": h.chapter, "start": h.start, "end": h.end, "words": h.words, "made": h.made}))
+                .collect();
+            let removed: Vec<Value> = marks
+                .removed
+                .into_iter()
+                .map(|r| json!({"id": r.id, "at": r.at}))
                 .collect();
             json!({
                 "id": e.id.0,
@@ -452,6 +458,7 @@ fn rust_dump_library(lib: &Library) -> Value {
                 "loaded_chapters": book.chapters.len(),
                 "first_chapter_text": book.chapters.first().map(|c| c.text.as_str()).unwrap_or(""),
                 "highlights": hls,
+                "removed": removed,
             })
         })
         .collect();
@@ -474,10 +481,11 @@ fn compare_libraries(bin: &Path, epub1: &Path, epub2: &Path) -> usize {
         lib.set_archived(&e1.id, true).unwrap();
         lib.opened(&e2.id).unwrap();
         lib.set_inbox(&e2.id, true).unwrap();
-        lib.set_highlights(&e1.id, &[
-            Highlight { chapter: 0, start: 10, end: 22, words: "deliberately".into(), made: 1700000000000 },
-            Highlight { chapter: 1, start: 0, end: 7, words: "Economy".into(), made: 1700000001000 },
-        ]).unwrap();
+        let h1 = Highlight { chapter: 0, start: 10, end: 22, words: "deliberately".into(), made: 1700000000000 };
+        let h2 = Highlight { chapter: 1, start: 0, end: 7, words: "Economy".into(), made: 1700000001000 };
+        let h3 = Highlight { chapter: 1, start: 20, end: 25, words: "Woods".into(), made: 1700000002000 };
+        lib.edit_highlights(&e1.id, vec![h1, h2.clone(), h3], &[]).unwrap();
+        lib.edit_highlights(&e1.id, vec![], &[h2]).unwrap();
         let rust_view = rust_dump_library(&Library::open(&dir_a).unwrap());
         let blood_out = tmp.path().join("blood_read_a.json");
         run_blood(bin, &["library-read", dir_a.to_str().unwrap(), blood_out.to_str().unwrap()]);

@@ -51,6 +51,7 @@ const makeCtx = () => {
 
 async function clearStorage() {
   await env.DB.batch([
+    env.DB.prepare("DELETE FROM highlight_removals"),
     env.DB.prepare("DELETE FROM highlights"),
     env.DB.prepare("DELETE FROM chapters"),
     env.DB.prepare("DELETE FROM books"),
@@ -81,6 +82,7 @@ async function snapshotStorage() {
     ["chapters", "SELECT * FROM chapters ORDER BY book_id, n"],
     ["documents", "SELECT * FROM documents ORDER BY id"],
     ["highlights", "SELECT id, book_id, chapter, start_byte, end_byte, words, note, made, readwise_sent_at FROM highlights ORDER BY id"],
+    ["highlight_removals", "SELECT id, book_id, at FROM highlight_removals ORDER BY id"],
     ["feeds", "SELECT id, url, title, site_url, etag, last_modified, last_error FROM feeds ORDER BY id"],
     ["feed_seen", "SELECT feed_id, item_key FROM feed_seen ORDER BY feed_id, item_key"],
     ["inbox", "SELECT readwise_id, title, author, category, state, bytes, error, book_id FROM inbox ORDER BY readwise_id"],
@@ -1638,7 +1640,13 @@ describe("Security parity & hardening (Blood vs TypeScript Worker)", () => {
             int(3) === 0
               ? { chapter: pick(wrongValues), start: pick(wrongValues), end: pick(wrongValues), words: pick(wrongValues), made: pick(wrongValues) }
               : { chapter: int(3), start: int(100), end: 100 + int(100), words: pick(["quoted passage", pick(sqliStrings)]), note: pick([null, "", "note", 123]), made: 1700000000000 + i };
-          const body = int(4) === 0 ? pick(brokenJson) : JSON.stringify({ highlights: int(5) === 0 ? pick(wrongValues) : [item] });
+          const remItem =
+            int(3) === 0
+              ? { id: pick([...badIds, ...wrongValues]), at: pick(wrongValues) }
+              : { id: pick([BOOK_A, BOOK_B, "a830a3775c746ec27fb3c526b42172887efe3aedfa7b24525514471e48b13f2f"]), at: 1700000000000 + int(1000) };
+          const payload = { highlights: int(5) === 0 ? pick(wrongValues) : int(3) === 0 ? [] : [item] };
+          if (int(2) === 0) payload.removed = int(5) === 0 ? pick(wrongValues) : [remItem];
+          const body = int(4) === 0 ? pick(brokenJson) : JSON.stringify(payload);
           specs.push({ auth, method, path: `/v1/books/${id}/highlights`, body: method === "POST" ? body : undefined, ct: "application/json" });
         }
       } else if (cat === 5) {

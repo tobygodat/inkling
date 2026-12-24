@@ -134,14 +134,15 @@ fn build_rich_data_dir(dir: &Path) -> Vec<String> {
     };
     lib.insert(&book1).unwrap();
     lib.set_position(&id1, Position { chapter: 1, fraction: 0.3 }).unwrap();
-    lib.set_highlights(
+    lib.edit_highlights(
         &id1,
-        &[
+        vec![
             // Unsorted on disk to verify reading-order sort
             Highlight { chapter: 2, start: 10, end: 24, words: "I see a ring".into(), made: 1_700_000_000_000 },
             Highlight { chapter: 0, start: 7, end: 33, words: "The sun had not yet risen.".into(), made: 1_720_000_000_000 },
             Highlight { chapter: 1, start: 0, end: 16, words: "Untitled chapter".into(), made: 0 },
         ],
+        &[],
     )
     .unwrap();
 
@@ -162,9 +163,10 @@ fn build_rich_data_dir(dir: &Path) -> Vec<String> {
     };
     lib.insert(&book2).unwrap();
     lib.set_position(&id2, Position { chapter: 0, fraction: 0.75 }).unwrap();
-    lib.set_highlights(
+    lib.edit_highlights(
         &id2,
-        &[Highlight { chapter: 0, start: 15, end: 40, words: "repeat_token".into(), made: 1_765_000_123_456 }],
+        vec![Highlight { chapter: 0, start: 15, end: 40, words: "repeat_token".into(), made: 1_765_000_123_456 }],
+        &[],
     )
     .unwrap();
 

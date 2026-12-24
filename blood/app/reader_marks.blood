@@ -192,8 +192,8 @@ pub fn reader_toggle_mark(
 }
 
 /// Verified on-disk highlight edit: checks that the rendered saved copy still matches `shown_text`,
-/// refuses an unreadable highlights file without overwriting it, holds `IndexGuard`, and writes
-/// only when `reader_decide_mark` produces a new list.
+/// refuses an unreadable highlights file without overwriting it, holds `IndexGuard`, and records
+/// only the passage made and the ones it replaced, or the one removed.
 pub fn reader_edit_book_mark(
     dir: str,
     id: books.book.BookId,
@@ -204,7 +204,7 @@ pub fn reader_edit_book_mark(
     covered: Option<books.highlights.Highlight>,
     made: u64,
 ) -> Option<(books.library.Library, markup.RenderedDoc, markup.Utf16Index, Vec<books.highlights.Highlight>)>
-    needs { IndexGuard, std.sys.Fs, std.sys.Random } {
+    needs { IndexGuard, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if range.length == 0 || !reader_valid_id(id.value) { return .None }
     let lib = open_library(dir) ?? return .None
     let book = lib.load(id) ?? return .None
@@ -224,14 +224,43 @@ pub fn reader_edit_book_mark(
     let exists = std.sys.Fs.exists(path) ?? return .None
     if exists {
         let bytes = std.sys.Fs.read(path) ?? return .None
-        all = books.highlights.decode_file_bytes(bytes.view_of()) ?? return .None
+        all = (books.highlights.decode_file_bytes(bytes.view_of()) ?? return .None).highlights
     }
-    let moved = reader_moved_positions(lib, id)
-    let .Some(keep) = reader_decide_mark(all.view_of(), doc, idx, range, covered, made, moved.view_of()) else {
-        return .None
+    let new_marks: Vec<books.highlights.Highlight> = []
+    let gone_marks: Vec<books.highlights.Highlight> = []
+    if covered is .Some(target) {
+        let found = for h in all {
+            if h == target { break true }
+        } else {
+            false
+        }
+        if !found { return .None }
+        gone_marks.push(target.clone())
+    } else {
+        let moved = reader_moved_positions(lib, id)
+        let .Some(mark) = doc.passage_for_utf16(idx, range, made) else { return .None }
+        let added = books.highlights.Highlight {
+            chapter: mark.chapter.to_u64(),
+            start: mark.start,
+            end: mark.end,
+            words: mark.words.clone(),
+            made,
+        }
+        let .Some(draw) = reader_mark(doc, idx, added, moved_for(moved.view_of(), added.chapter)) else { return .None }
+        let draw_end = draw.location + draw.length
+        for h in all {
+            if reader_mark(doc, idx, h, moved_for(moved.view_of(), h.chapter)) is .Some(old) {
+                if old.location < draw_end && draw.location < old.location + old.length {
+                    gone_marks.push(h.clone())
+                }
+            }
+        }
+        new_marks.push(added)
     }
-    lib.set_highlights(id, keep.view_of()) ?? return .None
-    .Some((lib, doc, idx, keep))
+    provide { host.PureHash } {
+        lib.edit_highlights(id, new_marks.view_of(), gone_marks.view_of()) ?? return .None
+    }
+    .Some((lib, doc, idx, lib.highlights(id)))
 }
 
 priv fn escape_quote_line(raw: str) -> str {

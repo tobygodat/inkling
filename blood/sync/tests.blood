@@ -346,8 +346,10 @@ priv layer ArtImageFetcher: books.import.ImageFetcher {
 priv layer DropSecondBatch(f: Fake, sz: std.sync.Shared<std.sync.Mutex<Vec<u64>>>): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
     fn send(method: Method, url: str, headers: [host.Header], _bt: Option<str>, body: [u8]) -> Response fails { Error } {
         if method == Method.Post && url.ends_with("/highlights") {
-            let batch = parse_fake_highlight_batch(body)
-            let count = batch.len()
+            let count: u64 = match (try books.highlights.decode_file_bytes(body)) {
+                .Ok(marks) => marks.highlights.len()
+                .Err(_) => 0
+            }
             let total_calls = std.sync.Shared.with_mutex(sz) { mut v => v.push(count); v.len() }
             if total_calls == 2 {
                 fail Error.Offline
@@ -1226,7 +1228,7 @@ test "incoming saves, feeds, newsletters and highlights sync across devices" {
         assert letter.format == books.book.Format.Article && letter.inbox && letter.newsletter && letter.site == .Some("Weekly Letters")
 
         let h_mac = books.highlights.Highlight { chapter: 0, start: 2, end: 19, words: "Notes on the tide", made: 1_700_000_000_000 }
-        mac_lib.set_highlights(saved.id, [h_mac.clone()])?
+        mac_lib.edit_highlights(saved.id, [h_mac.clone()], [])?
         assert library_sync(api, mac.path())? == LibraryOutcome {}
 
         let phone_lib = books.library.Library.open(phone.path())?
@@ -1234,7 +1236,7 @@ test "incoming saves, feeds, newsletters and highlights sync across devices" {
         assert on_phone.imported.is_empty()
         assert on_phone.books.len() == 2
         for e in move on_phone.books { phone_lib.record(move e)? }
-        for hl in on_phone.highlights { phone_lib.set_highlights(hl.0, hl.1.view_of())? }
+        for hl in on_phone.highlights { let _ = phone_lib.join_highlights(hl.0, hl.1)? }
 
         let .Some(ps) = phone_lib.entry(saved.id) else { assert false; return }
         let .Some(pl) = phone_lib.entry(letter.id) else { assert false; return }
@@ -1243,10 +1245,35 @@ test "incoming saves, feeds, newsletters and highlights sync across devices" {
         assert phone_lib.highlights(saved.id) == [h_mac.clone()]
 
         let h_phone = books.highlights.Highlight { chapter: 0, start: 25, end: 45, words: "The tide came in", made: 1_700_000_005_000 }
-        phone_lib.set_highlights(saved.id, [h_mac.clone(), h_phone.clone()])?
+        phone_lib.edit_highlights(saved.id, [h_phone.clone()], [])?
         assert library_sync(api, phone.path())? == LibraryOutcome {}
         let back = library_sync(api, mac.path())?
-        assert back.highlights == [(saved.id.clone(), [h_mac, h_phone])]
+        for hl in back.highlights { let _ = mac_lib.join_highlights(hl.0, hl.1)? }
+        assert mac_lib.highlights(saved.id) == [h_mac.clone(), h_phone.clone()]
+
+        // Taken away on the Mac, it leaves the server and the phone, and neither brings it back.
+        mac_lib.edit_highlights(saved.id, [], [h_mac.clone()])?
+        for _ in 0u64..2u64 {
+            let m_out = library_sync(api, mac.path())?
+            for hl in m_out.highlights { let _ = mac_lib.join_highlights(hl.0, hl.1)? }
+            assert mac_lib.highlights(saved.id) == [h_phone.clone()]
+            let p_out = library_sync(api, phone.path())?
+            for hl in p_out.highlights { let _ = phone_lib.join_highlights(hl.0, hl.1)? }
+            assert phone_lib.highlights(saved.id) == [h_phone.clone()]
+        }
+
+        // Made again, it comes back everywhere, though the phone's clock is behind.
+        phone_lib.edit_highlights(saved.id, [h_mac.clone()], [])?
+        let p_again = library_sync(api, phone.path())?
+        for hl in p_again.highlights { let _ = phone_lib.join_highlights(hl.0, hl.1)? }
+        let p_words: Vec<str> = []
+        for h in phone_lib.highlights(saved.id) { p_words.push(h.words.clone()) }
+        assert p_words == [h_mac.words.clone(), h_phone.words.clone()]
+        let m_again = library_sync(api, mac.path())?
+        for hl in m_again.highlights { let _ = mac_lib.join_highlights(hl.0, hl.1)? }
+        let m_words: Vec<str> = []
+        for h in mac_lib.highlights(saved.id) { m_words.push(h.words.clone()) }
+        assert m_words == [h_mac.words.clone(), h_phone.words.clone()]
     }
 }
 
@@ -1277,7 +1304,7 @@ test "retry sends only the missing highlight batch then imports waiting article"
         for i in 0u64..501u64 {
             all.push(books.highlights.Highlight { chapter: 0, start: 4 * i, end: 4 * i + 3, words: "Sea", made: i + 1 })
         }
-        library.set_highlights(tides.id, all.view_of())?
+        library.edit_highlights(tides.id, all.view_of(), [])?
 
         assert (try library_sync(api, mac.path())) == .Err(Error.Offline)
         assert std.sync.Shared.with_mutex(sizes) { v => v.clone() } == [500u64, 1u64]
@@ -1288,7 +1315,7 @@ test "retry sends only the missing highlight batch then imports waiting article"
         let _ = library_settle(api, retried.settled.view_of())?
         assert library_sync(api, mac.path())? == LibraryOutcome {}
         let phone_out = library_sync(api, phone.path())?
-        assert phone_out.highlights == [(tides.id.clone(), all)]
+        assert phone_out.highlights == [(tides.id.clone(), books.highlights.Marks { highlights: all, removed: [] })]
         assert std.sync.Shared.with_mutex(sizes) { v => v.clone() } == [500u64, 1u64, 1u64]
     }
 }
@@ -1427,6 +1454,8 @@ test "two devices sync documents, articles, positions, highlights, feeds and rea
         let doc_text = "# Morning Notes\n\nWritten on the Mac and synced across."
         mac_docs.write(doc_id, doc_text)?
 
+        let saved_id = books.book.BookId { value: "" }
+        let passage = books.highlights.Highlight { chapter: 0, start: 2, end: 13, words: "Saved Essay", made: 1_700_000_000_000 }
         provide { core.store.MemoryKeys(mac_keys), FakeTransport(fake_mac) } {
             let pending = mac_sync.fetch()?
             let report = mac_sync.apply(mut pending, mut mac_lib, .None, [])?
@@ -1447,15 +1476,16 @@ test "two devices sync documents, articles, positions, highlights, feeds and rea
             let .Some(saved) = saved_opt else { assert false; return }
             assert dispatch.inbox
             assert !saved.inbox
+            saved_id = saved.id.clone()
 
             mac_lib.set_position(saved.id, books.book.Position { chapter: 0, fraction: 0.5f32 })?
-            let passage = books.highlights.Highlight { chapter: 0, start: 2, end: 13, words: "Saved Essay", made: 1_700_000_000_000 }
-            mac_lib.set_highlights(saved.id, [passage])?
+            mac_lib.edit_highlights(saved.id, [passage.clone()], [])?
             let p2 = mac_sync.fetch()?
             let _ = mac_sync.apply(mut p2, mut mac_lib, .None, [])?
         }
 
         // Phone syncs and receives document, both articles, position, highlight.
+        let other = books.highlights.Highlight { chapter: 0, start: 4, end: 13, words: "Saved Essay", made: 1_700_000_000_000 }
         provide { core.store.MemoryKeys(phone_keys), FakeTransport(fake_phone) } {
             let pending = phone_sync.fetch()?
             let phone_report = phone_sync.apply(mut pending, mut phone_lib, .None, [])?
@@ -1476,7 +1506,20 @@ test "two devices sync documents, articles, positions, highlights, feeds and rea
             assert !ps.inbox
             let diff = if ps.position.fraction >= 0.5f32 { ps.position.fraction - 0.5f32 } else { 0.5f32 - ps.position.fraction }
             assert diff < 0.01f32
-            assert phone_lib.highlights(ps.id) == [books.highlights.Highlight { chapter: 0, start: 2, end: 13, words: "Saved Essay", made: 1_700_000_000_000 }]
+            assert phone_lib.highlights(ps.id) == [passage.clone()]
+
+            // The phone takes it away and highlights another while a sync that still has it is on its way.
+            let in_flight = phone_sync.fetch()?
+            phone_lib.edit_highlights(saved_id, [other.clone()], [passage.clone()])?
+            let _ = phone_sync.apply(mut in_flight, mut phone_lib, .None, [])?
+            let p_up = phone_sync.fetch()?
+            let _ = phone_sync.apply(mut p_up, mut phone_lib, .None, [])?
+            assert phone_lib.highlights(saved_id) == [other.clone()]
+        }
+        provide { core.store.MemoryKeys(mac_keys), FakeTransport(fake_mac) } {
+            let m_sync = mac_sync.fetch()?
+            let _ = mac_sync.apply(mut m_sync, mut mac_lib, .None, [])?
+            assert mac_lib.highlights(saved_id) == [other.clone()]
         }
 
         // Follow/unfollow feeds and connect/disconnect Readwise; verify token never touches disk.
@@ -1671,7 +1714,7 @@ test "readwise inbox epub/pdf, cover backfill, older server 404 highlights, bad 
         let b = make_test_book("Legacy")
         let _ = lib.insert(b)?
         let h = books.highlights.Highlight { chapter: 0, start: 0, end: 6, words: "Legacy", made: 1 }
-        lib.set_highlights(b.id, [h.clone()])?
+        lib.edit_highlights(b.id, [h.clone()], [])?
         let _ = library_sync(api, dir.path())?
         assert lib.highlights(b.id) == [h]
     }
@@ -2068,8 +2111,8 @@ test "damaged highlights file skips only that book, reports problem, and applies
         std.sys.Fs.make_dir_all(std.path.join(dir, "library/highlights"))?
         std.sys.write_text(std.path.join(dir, "library/highlights/$b1_id.json"), "{ damaged")?
         server.with { mut st =>
-            st.highlights.insert(b1_id.clone(), [FakeHighlightRow { chapter: 0, start: 0, end: 5, words: "Alpha", made: 100 }])
-            st.highlights.insert(b2_id.clone(), [FakeHighlightRow { chapter: 0, start: 0, end: 4, words: "Beta", made: 200 }])
+            st.highlights.insert(b1_id.clone(), books.highlights.Marks { highlights: [books.highlights.Highlight { chapter: 0, start: 0, end: 5, words: "Alpha", made: 100 }], removed: [] })
+            st.highlights.insert(b2_id.clone(), books.highlights.Marks { highlights: [books.highlights.Highlight { chapter: 0, start: 0, end: 4, words: "Beta", made: 200 }], removed: [] })
         }
         let html = "<html><head><title>Still Imported</title></head><body><article><p>Enough words to import cleanly alongside a damaged highlights file on another book.</p></article></body></html>"
         let _ = server.stage_incoming("save", "queue", "https://shore.example/still-imported", .Some("Still Imported"), std.bytes.of_str(html).view_of())
@@ -2079,7 +2122,7 @@ test "damaged highlights file skips only that book, reports problem, and applies
         let .Some((sign_in, synced)) = std.mem.take(mut p1.inner) else { assert false; return }
         sign_in.refresh_token = "rotated"
         p1.inner = .Some((sign_in, synced))
-        lib.set_highlights(books.book.BookId.new(b2_id), [books.highlights.Highlight { chapter: 0, start: 5, end: 10, words: "words", made: 300 }])?
+        lib.edit_highlights(books.book.BookId.new(b2_id), [books.highlights.Highlight { chapter: 0, start: 5, end: 10, words: "words", made: 300 }], [])?
         let report = client.apply(mut p1, mut lib, .None, [])?
         assert SignIn.load() is .Some(kept) && kept.refresh_token == "rotated"
 
@@ -2237,5 +2280,53 @@ test "newsletter senders wait until one device approves them, and unconfirmed ma
             assert titles.contains("First Tide")
             assert titles.contains("Second Tide")
         }
+    }
+}
+
+priv layer NoRemovalsServer(f: Fake, saw_removed: std.sync.Shared<std.sync.Mutex<bool>>): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: Method, url: str, headers: [host.Header], _bt: Option<str>, body: [u8]) -> Response fails { Error } {
+        if method == Method.Post && url.ends_with("/highlights") {
+            let text = utf8_lossy(body)
+            if text.contains("\"removed\"") {
+                std.sync.Shared.with_mutex(saw_removed) { mut v => v = true }
+            }
+        }
+        let resp = fake_handle_request(f, method, url, headers, body)?
+        if method == Method.Get && url.ends_with("/v1/highlights") && resp.status == 200u16 {
+            // Simulate an older server whose GET /v1/highlights omits `removed`.
+            let cur = std.json.Cursor.new(resp.body.view_of())
+            let stripped = try {
+                let raw_hls = cur.field("highlights")?.raw()?
+                "{\"highlights\":${utf8_lossy(raw_hls)}}"
+            } catch {
+                std.json.Bad { .. } => "{\"highlights\":[]}"
+            }
+            return Response { status: 200u16, body: std.bytes.of_str(stripped) }
+        }
+        resp
+    }
+}
+
+test "a server whose highlights listing has no removed field is never sent removals" {
+    let fake = Fake.memory()
+    defer fake.close()
+    let rng = std.sync.Shared.new_mutex(922u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let saw_removed = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move saw_removed)
+
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), NoRemovalsServer(fake, saw_removed), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let api = fake_signed_api()?
+        let dir = std.r#test.TempDir.with_prefix("sync-no-rem")?
+        defer { let _ = try dir.close() }
+        let lib = books.library.Library.open(dir.path())?
+        let b = make_test_book("LegacyRem")
+        let _ = lib.insert(b)?
+        let h = books.highlights.Highlight { chapter: 0, start: 0, end: 6, words: "Legacy", made: 100 }
+        lib.edit_highlights(b.id, [h.clone()], [])?
+        let _ = library_sync(api, dir.path())?
+        lib.edit_highlights(b.id, [], [h])?
+        let _ = library_sync(api, dir.path())?
+        assert !std.sync.Shared.with_mutex(saw_removed) { v => v }
     }
 }

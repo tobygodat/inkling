@@ -299,14 +299,18 @@ fn rust_outcome_json(res: &Result<inkling_sync::library::Outcome, Error>) -> Val
             })).collect::<Vec<_>>(),
             "imported": out.imported.iter().map(rust_prepared_summary).collect::<Vec<_>>(),
             "artwork": out.artwork.iter().map(rust_prepared_summary).collect::<Vec<_>>(),
-            "highlights": out.highlights.iter().map(|(id, list)| json!({
+            "highlights": out.highlights.iter().map(|(id, marks)| json!({
                 "id": id.0,
-                "list": list.iter().map(|h| json!({
+                "list": marks.highlights.iter().map(|h| json!({
                     "chapter": h.chapter,
                     "start": h.start,
                     "end": h.end,
                     "words": h.words,
                     "made": h.made,
+                })).collect::<Vec<_>>(),
+                "removed": marks.removed.iter().map(|r| json!({
+                    "id": r.id,
+                    "at": r.at,
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "problems": out.problems,
@@ -773,31 +777,31 @@ fn run_rust_lib_seq(root: &Path, num_devices: usize, ops: &[Value]) -> LibSeqOut
                 let d = op["d"].as_u64().unwrap() as usize;
                 let id = BookId(op["id"].as_str().unwrap().to_string());
                 if d >= libs.len() || libs[d].entry(&id).is_none() { continue; }
-                let mut cur = libs[d].highlights(&id);
+                let now = op["now"].as_u64().unwrap_or(0);
+                let mut to_add = Vec::new();
                 for hv in op["highlights"].as_array().into_iter().flatten() {
-                    let h = Highlight {
+                    to_add.push(Highlight {
                         chapter: hv["chapter"].as_u64().unwrap() as usize,
                         start: hv["start"].as_u64().unwrap() as usize,
                         end: hv["end"].as_u64().unwrap() as usize,
                         words: hv["words"].as_str().unwrap().to_string(),
                         made: hv["made"].as_u64().unwrap(),
-                    };
-                    if !cur.iter().any(|x| (x.chapter, x.start, x.end, &x.words) == (h.chapter, h.start, h.end, &h.words)) {
-                        cur.push(h);
-                    }
+                    });
                 }
-                cur.sort_by_key(|h| (h.chapter, h.start, h.made));
-                let _ = libs[d].set_highlights(&id, &cur);
+                let after = inkling_books::highlights::load(&dirs[d], &id).edit(to_add, &[], &id, now);
+                let _ = inkling_books::highlights::save(&dirs[d], &id, &after);
             }
             "hl_remove" => {
                 let d = op["d"].as_u64().unwrap() as usize;
                 let id = BookId(op["id"].as_str().unwrap().to_string());
                 if d >= libs.len() || libs[d].entry(&id).is_none() { continue; }
-                let mut cur = libs[d].highlights(&id);
+                let now = op["now"].as_u64().unwrap_or(0);
+                let cur = libs[d].highlights(&id);
                 if !cur.is_empty() {
                     let rm = (op["idx"].as_u64().unwrap_or(0) as usize) % cur.len();
-                    cur.remove(rm);
-                    let _ = libs[d].set_highlights(&id, &cur);
+                    let gone = cur[rm].clone();
+                    let after = inkling_books::highlights::load(&dirs[d], &id).edit(vec![], &[gone], &id, now);
+                    let _ = inkling_books::highlights::save(&dirs[d], &id, &after);
                 }
             }
             "archive" => {
@@ -997,6 +1001,8 @@ struct LibOracle {
     written_pos: BTreeMap<String, BTreeMap<u64, BTreeSet<(usize, u32)>>>,
     /// Highlights definitely added on a device holding the book (and not removed/crashed before sync).
     expected_hls: BTreeMap<String, BTreeSet<(usize, usize, usize, String)>>,
+    /// Books that had at least one `hl_remove` op (so only full Marks convergence is checked, not monotonic union).
+    removed_hl_books: BTreeSet<String>,
     /// Books intentionally corrupted locally (deleted book file / oversize / impostor) excluded from universal convergence checks.
     poisoned_books: BTreeSet<String>,
     /// Valid staged inbox/incoming items that must be imported and converged to every device and server.
@@ -1009,6 +1015,7 @@ impl LibOracle {
             min_max_pos: BTreeMap::new(),
             written_pos: BTreeMap::new(),
             expected_hls: BTreeMap::new(),
+            removed_hl_books: BTreeSet::new(),
             poisoned_books: BTreeSet::new(),
             expected_imports: BTreeSet::new(),
         }
@@ -1109,51 +1116,52 @@ fn check_lib_loss_oracle(label: &str, root: &Path, num_devices: usize, out: &Lib
         }
     }
 
-    // 3. Highlights: every highlight on the server, on ANY device, OR in `expected_hls`
-    //    for a synced non-poisoned book MUST be present on EVERY device!
-    let mut union_hls: BTreeMap<String, BTreeSet<(usize, usize, usize, String)>> = BTreeMap::new();
-    for (bid, hs) in &oracle.expected_hls {
-        if oracle.poisoned_books.contains(bid) { continue; }
-        union_hls.entry(bid.clone()).or_default().extend(hs.iter().cloned());
+    // 3. Highlights & removals: for every synced non-poisoned book present on all devices,
+    //    every device and the server MUST converge to the exact same `Marks` (both highlights and
+    //    removals), and every never-removed highlight in `expected_hls` MUST be present everywhere.
+    let mut all_book_ids: BTreeSet<String> = BTreeSet::new();
+    for bid in oracle.expected_hls.keys() {
+        if !oracle.poisoned_books.contains(bid) { all_book_ids.insert(bid.clone()); }
     }
     for lib in &libs {
         for e in lib.entries() {
-            if oracle.poisoned_books.contains(&e.id.0) { continue; }
-            for h in lib.highlights(&e.id) {
-                union_hls
-                    .entry(e.id.0.clone())
-                    .or_default()
-                    .insert((h.chapter, h.start, h.end, h.words));
-            }
+            if !oracle.poisoned_books.contains(&e.id.0) { all_book_ids.insert(e.id.0.clone()); }
         }
     }
     if let Some(sh) = out.server["highlights"].as_object() {
-        for (bid, list) in sh {
-            if oracle.poisoned_books.contains(bid) { continue; }
-            for h in list.as_array().into_iter().flatten() {
-                union_hls.entry(bid.clone()).or_default().insert((
-                    h["chapter"].as_u64().unwrap() as usize,
-                    h["start"].as_u64().unwrap() as usize,
-                    h["end"].as_u64().unwrap() as usize,
-                    h["words"].as_str().unwrap().to_string(),
-                ));
-            }
+        for bid in sh.keys() {
+            if !oracle.poisoned_books.contains(bid) { all_book_ids.insert(bid.clone()); }
         }
     }
-    for (id_s, expected) in &union_hls {
+    for id_s in &all_book_ids {
         let bid = BookId(id_s.clone());
         if !libs.iter().all(|l| l.entry(&bid).is_some()) {
             continue;
         }
+        let ref_marks = inkling_books::highlights::load(libs[0].dir(), &bid);
         for (i, lib) in libs.iter().enumerate() {
-            let got: BTreeSet<(usize, usize, usize, String)> = lib
-                .highlights(&bid)
-                .into_iter()
-                .map(|h| (h.chapter, h.start, h.end, h.words))
-                .collect();
-            if got != *expected {
-                let missing: Vec<_> = expected.difference(&got).collect();
-                return Err(format!("{label}: HIGHLIGHT LOSS on dev{i} for {id_s}: missing {missing:?}"));
+            let got = inkling_books::highlights::load(lib.dir(), &bid);
+            if got != ref_marks {
+                return Err(format!("{label}: MARKS DIVERGENCE on dev{i} for {id_s}: dev{i}={got:?} dev0={ref_marks:?}"));
+            }
+        }
+        if let Some(srv_val) = out.server["highlights"].get(id_s) {
+            let srv_marks: inkling_books::highlights::Marks = serde_json::from_value(srv_val.clone()).unwrap();
+            if srv_marks != ref_marks {
+                return Err(format!("{label}: SERVER MARKS DIVERGENCE for {id_s}: server={srv_marks:?} dev0={ref_marks:?}"));
+            }
+        }
+        if !oracle.removed_hl_books.contains(id_s) {
+            if let Some(expected) = oracle.expected_hls.get(id_s) {
+                let got: BTreeSet<(usize, usize, usize, String)> = ref_marks
+                    .highlights
+                    .iter()
+                    .map(|h| (h.chapter, h.start, h.end, h.words.clone()))
+                    .collect();
+                if !expected.is_subset(&got) {
+                    let missing: Vec<_> = expected.difference(&got).collect();
+                    return Err(format!("{label}: HIGHLIGHT LOSS on dev0 for {id_s}: missing {missing:?}"));
+                }
             }
         }
     }
@@ -1406,7 +1414,7 @@ fn generate_lib_seq(seed: u64) -> (usize, Vec<Value>, LibOracle) {
                 "position_at": at,
             }));
         } else if roll < 50 {
-            // hl_add (including overlaps, same passage across devices, and >500 bursts!)
+            // hl_add (including overlaps, re-making removed passages with older clocks, and >500 bursts!)
             let b = rng.range(specs.len());
             let sp = &specs[b];
             let burst = seed % 15 == 0 && hl_seq == 0;
@@ -1414,12 +1422,13 @@ fn generate_lib_seq(seed: u64) -> (usize, Vec<Value>, LibOracle) {
             let mut hls = Vec::with_capacity(count);
             for j in 0..count {
                 hl_seq += 1;
-                let (st, en, words) = if !burst && rng.chance(1, 3) {
-                    // Shared/overlapping passage
+                let (st, en, words, made) = if !burst && rng.chance(1, 2) {
+                    // Shared/overlapping passage (sometimes with an older clock to test re-make bumping past r.at + 1)
                     let slot = rng.range(3);
-                    (slot * 4, slot * 4 + 6, format!("shared-{slot}"))
+                    let made = if rng.chance(1, 2) { 1_700_000_000_001u64 } else { 1_700_000_000_000u64 + hl_seq };
+                    (slot * 4, slot * 4 + 6, format!("shared-{slot}"), made)
                 } else {
-                    (j * 3, j * 3 + 2, format!("w{hl_seq}"))
+                    (j * 3, j * 3 + 2, format!("w{hl_seq}"), 1_700_000_000_000u64 + hl_seq)
                 };
                 if added_on[d].contains(&b) {
                     oracle.expected_hls.entry(sp.id.clone()).or_default().insert((0, st, en, words.clone()));
@@ -1429,15 +1438,18 @@ fn generate_lib_seq(seed: u64) -> (usize, Vec<Value>, LibOracle) {
                     "start": st,
                     "end": en,
                     "words": words,
-                    "made": 1_700_000_000_000u64 + hl_seq,
+                    "made": made,
                 }));
             }
-            ops.push(json!({ "op": "hl_add", "d": d, "id": sp.id, "highlights": hls }));
-        } else if roll < 54 {
+            hl_seq += 1;
+            ops.push(json!({ "op": "hl_add", "d": d, "id": sp.id, "now": 1_700_000_000_000u64 + hl_seq, "highlights": hls }));
+        } else if roll < 56 {
             let b = rng.range(specs.len());
             oracle.expected_hls.remove(&specs[b].id);
-            ops.push(json!({ "op": "hl_remove", "d": d, "id": specs[b].id, "idx": rng.range(5) }));
-        } else if roll < 58 {
+            oracle.removed_hl_books.insert(specs[b].id.clone());
+            hl_seq += 1;
+            ops.push(json!({ "op": "hl_remove", "d": d, "id": specs[b].id, "idx": rng.range(5), "now": 1_700_000_000_000u64 + hl_seq }));
+        } else if roll < 60 {
             let b = rng.range(specs.len());
             ops.push(json!({ "op": "archive", "d": d, "id": specs[b].id, "archived": rng.chance(1, 2) }));
         } else if roll < 62 {

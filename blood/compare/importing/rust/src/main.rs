@@ -1067,7 +1067,7 @@ fn run_lifecycle(bin: &Path, server_port: u16) -> (usize, usize, Vec<(String, St
 
         let hl = Highlight { chapter: 0, start: 0, end: 1, words: "x".into(), made: 10 };
         let rlib = Library::open(&rdir).unwrap();
-        rlib.set_highlights(&id, &[hl]).unwrap();
+        rlib.edit_highlights(&id, vec![hl], &[]).unwrap();
         let _ = worker.call(&json!({
             "op": "set_state",
             "dir": bdir.to_str().unwrap(),
@@ -1124,7 +1124,7 @@ fn run_lifecycle(bin: &Path, server_port: u16) -> (usize, usize, Vec<(String, St
         let mut rlib = Library::open(&rdir).unwrap();
         rlib.set_position(&salt, Position { chapter: 0, fraction: 0.4 }).unwrap();
         rlib.set_archived(&salt, true).unwrap();
-        rlib.set_highlights(&tide, &[Highlight { chapter: 0, start: 2, end: 7, words: "Notes".into(), made: 1 }]).unwrap();
+        rlib.edit_highlights(&tide, vec![Highlight { chapter: 0, start: 2, end: 7, words: "Notes".into(), made: 1 }], &[]).unwrap();
         let _ = worker.call(&json!({
             "op": "set_state",
             "dir": bdir.to_str().unwrap(),

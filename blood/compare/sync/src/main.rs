@@ -932,8 +932,8 @@ pub(crate) fn apply_rust_lib_outcome(lib: &mut Library, out: inkling_sync::libra
     for (id, pos, chapters, at) in out.positions {
         let _ = lib.take_position(&id, pos, chapters, at);
     }
-    for (id, hls) in out.highlights {
-        let _ = lib.set_highlights(&id, &hls);
+    for (id, marks) in out.highlights {
+        let _ = lib.join_highlights(&id, marks);
     }
     for art in out.artwork {
         let _ = lib.add(&art);
@@ -1014,7 +1014,7 @@ fn run_rust_disk_seq(root: &Path, seed: u64) -> Vec<RecordedReq> {
             made: 1_700_000_000_000 + i,
         })
         .collect();
-    lib0.set_highlights(&bid, &hls0).unwrap();
+    lib0.edit_highlights(&bid, hls0, &[]).unwrap();
 
     // Seed Article with artwork (lead + icon) on dev0.
     let art_url = format!("https://shore.example/art-{seed}");
@@ -1091,15 +1091,17 @@ fn run_rust_disk_seq(root: &Path, seed: u64) -> Vec<RecordedReq> {
     // Dev1 advances reading position, adds a highlight, deletes `ephemeral`, syncs back.
     let later = 1_700_000_000_500 + seed;
     let _ = lib1.take_position(&bid, Position { chapter: 1, fraction: 0.6 }, 2, later);
-    let mut hls1 = lib1.highlights(&bid);
-    hls1.push(Highlight {
-        chapter: 1,
-        start: 0,
-        end: 7,
-        words: "Chapter".into(),
-        made: 1_700_000_009_000 + seed,
-    });
-    let _ = lib1.set_highlights(&bid, &hls1);
+    let _ = lib1.edit_highlights(
+        &bid,
+        vec![Highlight {
+            chapter: 1,
+            start: 0,
+            end: 7,
+            words: "Chapter".into(),
+            made: 1_700_000_009_000 + seed,
+        }],
+        &[],
+    );
     let _ = docs1.remove("ephemeral");
 
     rust_disk_sync_docs(&api, &d1, &mut st1);

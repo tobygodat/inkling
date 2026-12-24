@@ -86,15 +86,6 @@ pub struct HeldLetter {
     pub html: str = ""
 }
 
-@derive(Eq, Show)
-pub struct FakeHighlightRow {
-    pub chapter: u64 = 0
-    pub start: u64 = 0
-    pub end: u64 = 0
-    pub words: str = ""
-    pub made: u64 = 0
-}
-
 pub struct FakeState {
     /// Every request fails as if offline.
     pub down: bool = false
@@ -111,7 +102,7 @@ pub struct FakeState {
     /// Senders the owner has decided on, and letters from those they haven't.
     pub senders: Vec<NewsletterSender> = []
     pub held: Vec<HeldLetter> = []
-    pub highlights: Map<str, Vec<FakeHighlightRow>> = Map.new()
+    pub highlights: Map<str, books.highlights.Marks> = Map.new()
     pub readwise: bool = false
 }
 
@@ -439,14 +430,25 @@ priv fn fake_sync_route(mut s: FakeState, method: Method, parts: [str], body: [u
 
     // GET /v1/highlights
     if method == Method.Get && parts.len == 1 && parts[0] == "highlights" {
+        let keys = sorted_hl_keys(s.highlights)
         let w = std.json.Writer.new()
         w.begin_object()
         w.key("highlights")
         w.begin_array()
-        for bid in sorted_hl_keys(s.highlights) {
-            if s.highlights.get_view(bid) is .Some(list) {
-                for h in list.view_of() {
+        for bid in keys {
+            if s.highlights.get_view(bid) is .Some(marks) {
+                for h in marks.highlights.view_of() {
                     write_server_highlight(bid, h, mut w)
+                }
+            }
+        }
+        w.end_array()
+        w.key("removed")
+        w.begin_array()
+        for bid in keys {
+            if s.highlights.get_view(bid) is .Some(marks) {
+                for r in marks.removed.view_of() {
+                    write_server_removed(bid, r, mut w)
                 }
             }
         }
@@ -463,8 +465,8 @@ priv fn fake_sync_route(mut s: FakeState, method: Method, parts: [str], body: [u
             w.begin_object()
             w.key("highlights")
             w.begin_array()
-            if s.highlights.get_view(id) is .Some(list) {
-                for h in list.view_of() {
+            if s.highlights.get_view(id) is .Some(marks) {
+                for h in marks.highlights.view_of() {
                     write_server_highlight(id, h, mut w)
                 }
             }
@@ -473,34 +475,18 @@ priv fn fake_sync_route(mut s: FakeState, method: Method, parts: [str], body: [u
             return fake_status(200u16, w.finish())
         }
         if method == Method.Post {
-            let batch = parse_fake_highlight_batch(body)
-            if batch.len() > MAX_HIGHLIGHTS_PER_POST {
+            let batch_res = try books.highlights.decode_file_bytes(body)
+            let .Ok(batch) = batch_res else {
+                return fake_error(400u16, "Send `{ highlights: [...] }`.")
+            }
+            let max_len = if batch.highlights.len() > batch.removed.len() { batch.highlights.len() } else { batch.removed.len() }
+            if max_len > MAX_HIGHLIGHTS_PER_POST {
                 return fake_error(400u16, "Too many highlights in one batch.")
             }
-            let list = s.highlights.lookup(id) ?? []
-            let added: u64 = 0
-            for h in move batch {
-                let exists = for x in list {
-                    if x.chapter == h.chapter && x.start == h.start && x.end == h.end && x.words == h.words {
-                        break true
-                    }
-                } else {
-                    false
-                }
-                if !exists {
-                    list.push(move h)
-                    added += 1
-                }
-            }
-            s.highlights.insert(id, list)
-            let rw_sent: u64 = if s.readwise { added } else { 0 }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_u64("added", added)
-            w.field_bool("ok", true)
-            w.field_u64("readwise_sent", rw_sent)
-            w.end_object()
-            return fake_status(200u16, w.finish())
+            let cur = s.highlights.lookup(id) ?? books.highlights.Marks {}
+            let merged = cur.merge(batch, books.book.BookId { value: id.clone() })
+            s.highlights.insert(id, merged)
+            return fake_ok_true()
         }
     }
 
@@ -841,7 +827,7 @@ priv fn encode_fake_document(id: str, d: FakeDoc) -> str {
     w.finish()
 }
 
-priv fn write_server_highlight(book_id: str, h: FakeHighlightRow, mut w: std.json.Writer) {
+priv fn write_server_highlight(book_id: str, h: books.highlights.Highlight, mut w: std.json.Writer) {
     w.begin_object()
     w.field_str("book_id", book_id)
     w.field_u64("chapter", h.chapter)
@@ -849,6 +835,14 @@ priv fn write_server_highlight(book_id: str, h: FakeHighlightRow, mut w: std.jso
     w.field_u64("made", h.made)
     w.field_u64("start", h.start)
     w.field_str("words", h.words)
+    w.end_object()
+}
+
+priv fn write_server_removed(book_id: str, r: books.highlights.Removed, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("at", r.at)
+    w.field_str("book_id", book_id)
+    w.field_str("id", r.id)
     w.end_object()
 }
 
@@ -1057,37 +1051,6 @@ priv fn parse_fake_book_row_body(bytes: [u8]) -> FakeBookRow {
     row
 }
 
-priv fn parse_fake_highlight_batch(bytes: [u8]) -> Vec<FakeHighlightRow> {
-    let cur = std.json.Cursor.new(bytes)
-    let out: Vec<FakeHighlightRow> = []
-    let _ = try {
-        if !(cur.kind()? is .Object) { return out }
-        while cur.next_field()? is .Some(f) {
-            if f.key_eq("highlights") && f.value.kind()? is .Array {
-                let acur = f.value
-                while acur.next_elem()? is .Some(elem) {
-                    let h = FakeHighlightRow {}
-                    let hcur = elem
-                    if hcur.kind()? is .Object {
-                        while hcur.next_field()? is .Some(hf) {
-                            if hf.key_eq("chapter") { h.chapter = hf.value.as_u64() ?? 0 }
-                            else if hf.key_eq("start") { h.start = hf.value.as_u64() ?? 0 }
-                            else if hf.key_eq("end") { h.end = hf.value.as_u64() ?? 0 }
-                            else if hf.key_eq("words") { h.words = hf.value.as_str() ?? "" }
-                            else if hf.key_eq("made") { h.made = hf.value.as_u64() ?? 0 }
-                        }
-                        out.push(h)
-                    }
-                }
-            }
-        }
-        true
-    } catch {
-        std.json.Bad { .. } => false
-    }
-    out
-}
-
 priv fn sorted_doc_keys(m: Map<str, FakeDoc>) -> Vec<str> {
     let keys: Vec<str> = []
     for k in m.keys_view() { keys.push(k.clone()) }
@@ -1116,7 +1079,7 @@ priv fn sorted_u64vec_keys(m: Map<str, Vec<u64>>) -> Vec<str> {
     keys
 }
 
-priv fn sorted_hl_keys(m: Map<str, Vec<FakeHighlightRow>>) -> Vec<str> {
+priv fn sorted_hl_keys(m: Map<str, books.highlights.Marks>) -> Vec<str> {
     let keys: Vec<str> = []
     for k in m.keys_view() { keys.push(k.clone()) }
     keys.sort()
@@ -1207,10 +1170,12 @@ pub fn FakeState.to_pretty_json(s: FakeState) -> str {
     w.key("highlights")
     w.begin_object()
     for k in sorted_hl_keys(s.highlights) {
-        if s.highlights.get_view(k) is .Some(list) {
+        if s.highlights.get_view(k) is .Some(marks) {
             w.key(k)
+            w.begin_object()
+            w.key("highlights")
             w.begin_array()
-            for h in list.view_of() {
+            for h in marks.highlights.view_of() {
                 w.begin_object()
                 w.field_u64("chapter", h.chapter)
                 w.field_u64("start", h.start)
@@ -1220,6 +1185,18 @@ pub fn FakeState.to_pretty_json(s: FakeState) -> str {
                 w.end_object()
             }
             w.end_array()
+            if !marks.removed.is_empty() {
+                w.key("removed")
+                w.begin_array()
+                for r in marks.removed.view_of() {
+                    w.begin_object()
+                    w.field_str("id", r.id)
+                    w.field_u64("at", r.at)
+                    w.end_object()
+                }
+                w.end_array()
+            }
+            w.end_object()
         }
     }
     w.end_object()
@@ -1381,23 +1358,47 @@ pub fn FakeState.from_json_bytes(bytes: [u8]) -> FakeState fails { std.json.Bad 
             if !(hcur.kind()? is .Object) { fail json_bad(hcur.offset(), "highlights") }
             while hcur.next_field()? is .Some(hf) {
                 let bid = hf.key_str()?
-                let acur = hf.value
-                if !(acur.kind()? is .Array) { fail json_bad(acur.offset(), "highlight_list") }
-                let list: Vec<FakeHighlightRow> = []
-                while acur.next_elem()? is .Some(elem) {
-                    let ecur = elem
-                    if !(ecur.kind()? is .Object) { fail json_bad(ecur.offset(), "FakeHighlightRow") }
-                    let h = FakeHighlightRow {}
-                    while ecur.next_field()? is .Some(ef) {
-                        if ef.key_eq("chapter") { h.chapter = ef.value.as_u64()? }
-                        else if ef.key_eq("start") { h.start = ef.value.as_u64()? }
-                        else if ef.key_eq("end") { h.end = ef.value.as_u64()? }
-                        else if ef.key_eq("words") { h.words = ef.value.as_str()? }
-                        else if ef.key_eq("made") { h.made = ef.value.as_u64()? }
+                let mcur = hf.value
+                if !(mcur.kind()? is .Object) { fail json_bad(mcur.offset(), "Marks") }
+                let marks = books.highlights.Marks {}
+                while mcur.next_field()? is .Some(mf) {
+                    if mf.key_eq("highlights") {
+                        let acur = mf.value
+                        if !(acur.kind()? is .Array) { fail json_bad(acur.offset(), "highlight_list") }
+                        while acur.next_elem()? is .Some(elem) {
+                            let ecur = elem
+                            if !(ecur.kind()? is .Object) { fail json_bad(ecur.offset(), "Highlight") }
+                            let chapter: u64 = 0
+                            let start: u64 = 0
+                            let end: u64 = 0
+                            let words: str = ""
+                            let made: u64 = 0
+                            while ecur.next_field()? is .Some(ef) {
+                                if ef.key_eq("chapter") { chapter = ef.value.as_u64()? }
+                                else if ef.key_eq("start") { start = ef.value.as_u64()? }
+                                else if ef.key_eq("end") { end = ef.value.as_u64()? }
+                                else if ef.key_eq("words") { words = ef.value.as_str()? }
+                                else if ef.key_eq("made") { made = ef.value.as_u64()? }
+                            }
+                            marks.highlights.push(books.highlights.Highlight { chapter, start, end, words, made })
+                        }
+                    } else if mf.key_eq("removed") {
+                        let rcur = mf.value
+                        if !(rcur.kind()? is .Array) { fail json_bad(rcur.offset(), "removed_list") }
+                        while rcur.next_elem()? is .Some(elem) {
+                            let ecur = elem
+                            if !(ecur.kind()? is .Object) { fail json_bad(ecur.offset(), "Removed") }
+                            let id: str = ""
+                            let at: u64 = 0
+                            while ecur.next_field()? is .Some(ef) {
+                                if ef.key_eq("id") { id = ef.value.as_str()? }
+                                else if ef.key_eq("at") { at = ef.value.as_u64()? }
+                            }
+                            marks.removed.push(books.highlights.Removed { id, at })
+                        }
                     }
-                    list.push(h)
                 }
-                s.highlights.insert(bid, list)
+                s.highlights.insert(bid, marks)
             }
         }
     }

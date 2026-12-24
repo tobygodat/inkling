@@ -52,16 +52,108 @@ test "highlights are kept per book in reading order" {
     provide { std.sys.MemFs } {
         let dir = "/lib"
         let id = books.book.BookId { value: std.text.repeat("a", 64) }
-        assert books.highlights.load(dir, id).is_empty()
+        assert books.highlights.load(dir, id) == books.highlights.Marks {}
         let later = books.highlights.Highlight { chapter: 2, start: 0, end: 5, words: "Later", made: 1 }
         let earlier = at(9, "Earlier")
-        books.highlights.save(dir, id, [later.clone(), earlier.clone()])?
+        books.highlights.save(dir, id, books.highlights.Marks { highlights: [later.clone(), earlier.clone()], removed: [] })?
+        let raw = std.sys.Fs.read_text("/lib/highlights/${id.value}.json")?
+        assert !raw.contains("\"removed\"")
         let loaded = books.highlights.load(dir, id)
-        assert loaded.len() == 2
-        assert loaded[0] == earlier
-        assert loaded[1] == later
+        assert loaded.highlights == [earlier, later]
+        assert loaded.removed.is_empty()
         let other = books.book.BookId { value: std.text.repeat("b", 64) }
-        assert books.highlights.load(dir, other).is_empty()
+        assert books.highlights.load(dir, other) == books.highlights.Marks {}
+    }
+}
+
+priv fn rng_next(mut seed: u64) -> u64 {
+    let x = seed
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    seed = x
+    x
+}
+
+priv fn sample_book() -> books.book.BookId {
+    books.book.BookId { value: std.text.repeat("a", 64) }
+}
+
+priv fn random_marks(mut seed: u64) -> books.highlights.Marks needs { host.Hash } {
+    let book = sample_book()
+    let n_made = rng_next(mut seed) % 6u64
+    let n_gone = rng_next(mut seed) % 4u64
+    let highlights: Vec<books.highlights.Highlight> = []
+    for _ in 0u64..n_made {
+        let start = rng_next(mut seed) % 4u64
+        let made = rng_next(mut seed) % 6u64
+        let base = at(start, "Tide")
+        highlights.push(books.highlights.Highlight { chapter: base.chapter, start: base.start, end: base.end, words: base.words, made })
+    }
+    let removed: Vec<books.highlights.Removed> = []
+    for _ in 0u64..n_gone {
+        let start = rng_next(mut seed) % 4u64
+        let at_ms = rng_next(mut seed) % 6u64
+        removed.push(books.highlights.Removed { id: at(start, "Tide").id(book), at: at_ms })
+    }
+    books.highlights.Marks { highlights, removed }
+}
+
+test "marks join the same in any order" {
+    provide { host.PureHash } {
+        let book = sample_book()
+        let seed: u64 = 0x517cc1b727220a95u64
+        for _ in 0u64..256u64 {
+            let a = random_marks(mut seed)
+            let b = random_marks(mut seed)
+            let c = random_marks(mut seed)
+            let ab = a.merge(b, book)
+            let ba = b.merge(a, book)
+            assert ab == ba
+            let ab_c = ab.merge(c, book)
+            let a_bc = a.merge(b.merge(c, book), book)
+            assert ab_c == a_bc
+            let ab_b = ab.merge(b, book)
+            assert ab_b == ab
+        }
+    }
+}
+
+test "an edit does what the reader did and no more" {
+    provide { host.PureHash } {
+        let book = sample_book()
+        let seed: u64 = 0x9e3779b97f4a7c15u64
+        for _ in 0u64..256u64 {
+            let before = random_marks(mut seed).merge(books.highlights.Marks {}, book)
+            let new_start = rng_next(mut seed) % 4u64
+            let gone_start = rng_next(mut seed) % 4u64
+            let now = rng_next(mut seed) % 6u64
+            let base_new = at(new_start, "Tide")
+            let added = books.highlights.Highlight { chapter: base_new.chapter, start: base_new.start, end: base_new.end, words: base_new.words, made: now }
+            let after = before.edit([added], [at(gone_start, "Tide")], book, now)
+            let expected: Vec<u64> = []
+            for h in before.highlights {
+                if h.start != gone_start && h.start != new_start {
+                    expected.push(h.start)
+                }
+            }
+            expected.push(new_start)
+            expected.sort()
+            let actual: Vec<u64> = []
+            for h in after.highlights {
+                actual.push(h.start)
+            }
+            assert actual == expected
+            assert after.merge(before, book) == after
+        }
+    }
+}
+
+test "a passage has the id the server gives it" {
+    provide { host.PureHash } {
+        let tide = books.highlights.Highlight { chapter: 0, start: 2, end: 19, words: "Notes on the tide", made: 1 }
+        assert tide.id(books.book.BookId { value: std.text.repeat("ef", 32) })
+            == "a830a3775c746ec27fb3c526b42172887efe3aedfa7b24525514471e48b13f2f"
     }
 }
 

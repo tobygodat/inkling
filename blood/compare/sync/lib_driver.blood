@@ -223,7 +223,16 @@ priv fn write_lib_outcome(out: sync.LibraryOutcome, mut w: std.json.Writer) {
         w.field_str("id", hl.0.value)
         w.key("list")
         w.begin_array()
-        for h in hl.1 { write_highlight_summary(h, mut w) }
+        for h in hl.1.highlights { write_highlight_summary(h, mut w) }
+        w.end_array()
+        w.key("removed")
+        w.begin_array()
+        for r in hl.1.removed {
+            w.begin_object()
+            w.field_str("id", r.id)
+            w.field_u64("at", r.at)
+            w.end_object()
+        }
         w.end_array()
         w.end_object()
     }
@@ -353,10 +362,12 @@ priv fn write_server_lib_state(fake: sync.Fake, mut w: std.json.Writer) needs { 
         for k in s.highlights.keys_view() { hks.push(k.clone()) }
         hks.sort()
         for k in hks {
-            if s.highlights.lookup(k) is .Some(list) {
+            if s.highlights.lookup(k) is .Some(marks) {
                 w.key(k)
+                w.begin_object()
+                w.key("highlights")
                 w.begin_array()
-                for h in list {
+                for h in marks.highlights {
                     w.begin_object()
                     w.field_u64("chapter", h.chapter)
                     w.field_u64("start", h.start)
@@ -366,6 +377,18 @@ priv fn write_server_lib_state(fake: sync.Fake, mut w: std.json.Writer) needs { 
                     w.end_object()
                 }
                 w.end_array()
+                if !marks.removed.is_empty() {
+                    w.key("removed")
+                    w.begin_array()
+                    for r in marks.removed {
+                        w.begin_object()
+                        w.field_str("id", r.id)
+                        w.field_u64("at", r.at)
+                        w.end_object()
+                    }
+                    w.end_array()
+                }
+                w.end_object()
             }
         }
         w.end_object()
@@ -428,9 +451,9 @@ pub fn handle_lib_seq(line: str) -> str needs { host.Hash, host.Random, std.sys.
             } else if op_kind == "read" {
                 exec_lib_read(op_json, mut libs)
             } else if op_kind == "hl_add" {
-                exec_lib_hl_add(op_json, mut libs)
+                exec_lib_hl_add(op_json, dirs.view_of(), mut libs)
             } else if op_kind == "hl_remove" {
-                exec_lib_hl_remove(op_json, mut libs)
+                exec_lib_hl_remove(op_json, dirs.view_of(), mut libs)
             } else if op_kind == "archive" {
                 exec_lib_archive(op_json, mut libs)
             } else if op_kind == "move_inbox" {
@@ -673,15 +696,17 @@ priv fn exec_lib_read(op_json: str, mut libs: Vec<books.library.Library>) needs 
     let _ = try libs[d].take_position(book, books.book.Position { chapter, fraction }, entry.chapters, at_ms)
 }
 
-priv fn exec_lib_hl_add(op_json: str, mut libs: Vec<books.library.Library>) needs { std.sys.Fs } {
+priv fn exec_lib_hl_add(op_json: str, dirs: [str], mut libs: Vec<books.library.Library>) needs { std.sys.Fs, host.Hash } {
     let cur = std.json.Cursor.new(std.bytes.of_str(op_json).view_of())
     let d: u64 = 0
     let id = ""
+    let now: u64 = 0
     let to_add: Vec<books.highlights.Highlight> = []
     let _ = try {
         while cur.next_field()? is .Some(f) {
             if f.key_eq("d") { d = f.value.as_u64()? }
             else if f.key_eq("id") { id = f.value.as_str()? }
+            else if f.key_eq("now") { now = f.value.as_u64()? }
             else if f.key_eq("highlights") {
                 let hcur = f.value
                 while hcur.next_elem()? is .Some(el) {
@@ -709,27 +734,22 @@ priv fn exec_lib_hl_add(op_json: str, mut libs: Vec<books.library.Library>) need
     if d >= libs.len() { return }
     let bid = books.book.BookId { value: id }
     if libs[d].entry(bid) is .None { return }
-    let cur_hls = libs[d].highlights(bid)
-    for h in to_add {
-        let dup = for x in cur_hls {
-            if sync.highlight_same(x, h) { break true }
-        } else { false }
-        if !dup { cur_hls.push(h.clone()) }
-    }
-    sync.sort_highlights(mut cur_hls)
-    let _ = try libs[d].set_highlights(bid, cur_hls.view_of())
+    let after = books.highlights.load(dirs[d], bid).edit(to_add.view_of(), [], bid, now)
+    let _ = try books.highlights.save(dirs[d], bid, after)
 }
 
-priv fn exec_lib_hl_remove(op_json: str, mut libs: Vec<books.library.Library>) needs { std.sys.Fs } {
+priv fn exec_lib_hl_remove(op_json: str, dirs: [str], mut libs: Vec<books.library.Library>) needs { std.sys.Fs, host.Hash } {
     let cur = std.json.Cursor.new(std.bytes.of_str(op_json).view_of())
     let d: u64 = 0
     let id = ""
     let idx: u64 = 0
+    let now: u64 = 0
     let _ = try {
         while cur.next_field()? is .Some(f) {
             if f.key_eq("d") { d = f.value.as_u64()? }
             else if f.key_eq("id") { id = f.value.as_str()? }
             else if f.key_eq("idx") { idx = f.value.as_u64()? }
+            else if f.key_eq("now") { now = f.value.as_u64()? }
         }
         true
     } catch {
@@ -741,13 +761,9 @@ priv fn exec_lib_hl_remove(op_json: str, mut libs: Vec<books.library.Library>) n
     let cur_hls = libs[d].highlights(bid)
     if cur_hls.is_empty() { return }
     let rm = idx % cur_hls.len()
-    let next: Vec<books.highlights.Highlight> = []
-    let i: u64 = 0
-    for h in cur_hls {
-        if i != rm { next.push(h.clone()) }
-        i += 1
-    }
-    let _ = try libs[d].set_highlights(bid, next.view_of())
+    let gone = cur_hls[rm].clone()
+    let after = books.highlights.load(dirs[d], bid).edit([], [gone], bid, now)
+    let _ = try books.highlights.save(dirs[d], bid, after)
 }
 
 priv fn exec_lib_archive(op_json: str, mut libs: Vec<books.library.Library>) needs { std.sys.Fs, std.sys.Clock } {
@@ -1369,7 +1385,7 @@ pub fn handle_client_seq(line: str) -> str needs { host.Hash, host.Random, std.s
             let _ = try docs0.remove("docA")
             let _ = try docs0.write("docB", "Beta v2")
             let h_remote = books.highlights.Highlight { chapter: 0, start: 0, end: 3, words: "One", made: 100 }
-            let _ = try lib0.set_highlights(bid, [h_remote.clone()])
+            let _ = try lib0.edit_highlights(bid, [h_remote.clone()], [])
             provide { core.store.MemoryKeys(k0) } {
                 let f0b = try c0.fetch()
                 if f0b is .Ok(p) { let _ = try c0.apply(mut p, mut lib0, .None, []) }
@@ -1381,7 +1397,7 @@ pub fn handle_client_seq(line: str) -> str needs { host.Hash, host.Random, std.s
                 let f1b = try c1.fetch()
                 if f1b is .Ok(p) {
                     let h_local = books.highlights.Highlight { chapter: 0, start: 4, end: 7, words: "two", made: 200 }
-                    let _ = try lib1.set_highlights(bid, [h_local.clone()])
+                    let _ = try lib1.edit_highlights(bid, [h_local.clone()], [])
                     let r_res = try c1.apply(mut p, mut lib1, .Some("docA"), ["docB"])
                     if r_res is .Ok(r) {
                         w.field_u64("protected_touched", r.touched_docs.len())
