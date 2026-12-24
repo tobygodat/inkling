@@ -168,20 +168,46 @@ pub fn held_menu(move root:native.Obj,move cmd:native.Obj,move held:native.Obj,m
     }
 }
 
-/// A row's words and a tab's glyph lie beside its button, so lift the part of
-/// the parent it covers. The button alone would lift as blank paper.
+/// UIKit hides the view a preview is made from, so it is the held control's own
+/// and nothing around it. A list row's words lie beside its button in one cell.
 @c_fn("ink_menu_preview")
 pub fn held_preview(move root:native.Obj,move cmd:native.Obj,move held:native.Obj,move setup:native.Obj,move id:native.Obj) -> native.Obj {
     provide { native.Apple } {
         let view = native.get(held,c"view")
-        let host = native.get(view,c"superview")
-        if host==native.nil() || native.get(host,c"window")==native.nil() || native.get(view,c"tag").bits()==5 { return native.nil() }
+        let tag = native.get(view,c"tag").bits()
+        if native.get(view,c"window")==native.nil() || tag==5 { return native.nil() }
+        let listed = tag==757 || tag>=1000
+        let shown = if listed { native.get(view,c"superview") } else if tag>=600 { gather(store(root),view) } else { view }
         let p = if value(store(root),"night")>0.0 { native.DARK } else { native.LIGHT }
         let look = native.make(c"UIPreviewParameters")
         native.set(look,c"setBackgroundColor:",native.color(p.ground))
-        native.set(look,c"setVisiblePath:",native.Apple.rounded(native.Apple.cls(c"UIBezierPath"),native.Apple.sel(c"bezierPathWithRoundedRect:cornerRadius:"),frame_of(view),native.CORNER_CARD))
-        native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UITargetedPreview"),c"alloc"),native.Apple.sel(c"initWithView:parameters:"),host,look))
+        native.set(look,c"setVisiblePath:",native.Apple.rounded(native.Apple.cls(c"UIBezierPath"),native.Apple.sel(c"bezierPathWithRoundedRect:cornerRadius:"),if listed { frame_of(view) } else { bounds(shown) },native.CORNER_CARD))
+        native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UITargetedPreview"),c"alloc"),native.Apple.sel(c"initWithView:parameters:"),shown,look))
     }
+}
+
+/// A Profile row's parts lie on the page beside its button. Put them in one
+/// view the first time it is held. A redraw builds the page again.
+priv fn gather(db:native.Obj,row:native.Obj) -> native.Obj needs { native.Apple } {
+    let key = native.Apple.sel(c"inkLift")
+    let kept = native.Apple.associated(row,key)
+    if kept!=native.nil() { return kept }
+    let page = native.get(row,c"superview")
+    let r = frame_of(row)
+    let parts = native.get(page,c"subviews")
+    let lift = native.view(.Box,r)
+    native.set(lift,c"setUserInteractionEnabled:",native.nil())
+    let _ = native.msg_two(page,native.Apple.sel(c"insertSubview:belowSubview:"),lift,row)
+    for i in 0u64..native.get(parts,c"count").bits() {
+        let part = native.send(parts,c"objectAtIndex:",native.num(i))
+        let at = frame_of(part)
+        let middle = at.y+at.h/2.0
+        if part==row || part==node(db,"motion.press") || middle<r.y || middle>r.y+r.h { continue }
+        native.add(lift,part)
+        place(part,at.x-r.x,at.y-r.y,at.w,at.h)
+    }
+    native.Apple.associate(row,key,lift,1)
+    lift
 }
 
 @c_fn("ink_menu_pick")
