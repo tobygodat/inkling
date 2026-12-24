@@ -1,0 +1,103 @@
+namespace app
+
+/// Keep the last readable viewport while TextKit lays out a different measure.
+/// Only the text is covered. The sheet, bars and scroll gestures stay live.
+pub fn reader_hold(db:native.Obj) needs { native.Apple } {
+    if node(db,"reader.held")!=native.nil() { return }
+    let view=node(db,"reader")
+    let shot=native.send(view,c"snapshotViewAfterScreenUpdates:",native.nil())
+    if shot==native.nil() { return }
+    let r=frame_of(view)
+    place(shot,r.x,r.y,r.w,r.h)
+    native.set(shot,c"setUserInteractionEnabled:",native.nil())
+    native.add(node(db,"detail"),shot)
+    native.put(db,"reader.held",shot)
+}
+
+pub fn reader_release(db:native.Obj,fade:bool) needs { native.Apple } {
+    let shot=node(db,"reader.held")
+    if shot==native.nil() { return }
+    if fade {
+        alpha(shot,0.0)
+        native.settle(native.get(shot,c"layer"),"opacity",1.0,0.13)
+        native.Apple.later(shot,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.25)
+    } else { let _=native.get(shot,c"removeFromSuperview") }
+    reader_drop(db,"reader.held")
+}
+
+/// Fade from what a view shows to what it is about to show. A picture of the screen, unlike a
+/// layer transition, starts a second change of paper from the middle of the first.
+pub fn reader_turn(db:native.Obj,key:str,view:native.Obj) needs { native.Apple } {
+    if view==native.nil() || native.get(view,c"window")==native.nil() { return }
+    let shot=native.send(view,c"snapshotViewAfterScreenUpdates:",native.nil())
+    let _=native.get(node(db,key),c"removeFromSuperview")
+    reader_drop(db,key)
+    if shot==native.nil() { return }
+    let r=bounds(view)
+    place(shot,0.0,0.0,r.w,r.h)
+    native.set(shot,c"setUserInteractionEnabled:",native.nil())
+    let _=native.Apple.scalar(native.get(shot,c"layer"),native.Apple.sel(c"setZPosition:"),9.0)
+    native.add(view,shot)
+    native.put(db,key,shot)
+    alpha(shot,0.0)
+    native.settle(native.get(shot,c"layer"),"opacity",1.0,native.INKLINGMOTION_PLACESPRING)
+    native.Apple.later(shot,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.6)
+}
+
+/// The wash's two blots take thousands of noise samples, too many for the frame after a tap.
+/// They never change, so the first use keeps them.
+pub fn reader_blots(db:native.Obj) needs { native.Apple,native.Graphics } {
+    if node(db,"reader.blotClear")!=native.nil() { return }
+    for spread in [false,true] {
+        let b=native.blot(spread)
+        let image=native.stain(b)
+        native.put(db,if spread { "reader.blotSpread" } else { "reader.blotLanded" },image)
+        native.Graphics.release(image)
+        if spread {
+            let table=native.make(c"NSMutableArray")
+            for r in b.clear { native.set(table,c"addObject:",native.number(r)) }
+            native.put(db,"reader.blotClear",table)
+        }
+    }
+}
+
+pub fn reader_soak(db:native.Obj,layer:native.Obj,page:native.Rect,reduced:bool) needs { native.Apple,native.Graphics } {
+    reader_blots(db)
+    let clear:[f64; 64]=[1.7; 64]
+    let table=node(db,"reader.blotClear")
+    for k in 0u64..64 { clear[k]=native.Apple.d(native.send(table,c"objectAtIndex:",native.num(k)),native.Apple.sel(c"doubleValue")) }
+    let reach=native.reach(native.Blot { pixels:Vec.zeroed_u8(0),clear },page)
+    native.soak(layer,page,reach,node(db,"reader.blotLanded"),node(db,"reader.blotSpread"),reduced)
+}
+
+pub fn reader_wash_chrome(root:native.Obj,token:native.Obj) needs { native.Apple } {
+    let db=store(root)
+    if value(db,"reader.washChrome")!=1.0 { return }
+    if token!=native.nil() && token!=node(db,"reader.washToken") { return }
+    save(db,"reader.washChrome",0.0)
+    let nav=native.get(native.get(root,c"nextResponder"),c"navigationController")
+    let bar=native.get(nav,c"navigationBar")
+    if bar!=native.nil() { native.fade(bar,0.16) }
+    reader_header_sync(root)
+}
+
+pub fn reader_wash_end(root:native.Obj,snapshot:native.Obj) needs { native.Apple } {
+    let db=store(root)
+    let _=native.get(snapshot,c"removeFromSuperview")
+    if snapshot==node(db,"reader.washSnap") {
+        reader_drop(db,"reader.washSnap")
+        reader_wash_chrome(root,native.nil())
+    }
+}
+
+/// Touching or leaving the page hurries an active paper wash away.
+pub fn reader_wash_hurry(root:native.Obj) needs { native.Apple } {
+    let db=store(root)
+    let snap=node(db,"reader.washSnap")
+    if snap==native.nil() { return }
+    reader_drop(db,"reader.washSnap")
+    reader_wash_chrome(root,native.nil())
+    alpha(snap,0.0)
+    native.settle(native.get(snap,c"layer"),"opacity",1.0,native.INKLINGMOTION_TOUCHSPRING)
+    native.Apple.later(snap,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.22)
+}

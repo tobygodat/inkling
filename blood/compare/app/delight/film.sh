@@ -4,8 +4,10 @@
 #   blood/compare/app/delight/film.sh [--swift] [--rebuild] [clip ...]
 #
 # Outputs one h264 .mp4 per clip named by move under blood/out/delight/<blood|swift>/
-# (override with INKLING_DELIGHT_OUT). INKLING_DELIGHT_SIM names a booted simulator of yours to
-# reuse, which skips the boot and leaves it running. Also writes meta.json with duration and host load per clip.
+# (override with INKLING_DELIGHT_OUT; INKLING_DELIGHT_REDUCED=1 films with Reduce Motion), plus meta.json with duration and host load per clip.
+# More reader moves, filmed only by name, are in DelightReader.swift.
+# INKLING_DELIGHT_UDID films on your own booted simulator and leaves it running, which saves
+# booting one for each pass.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -19,6 +21,7 @@ export INKLING_SILENT_SPEECH=1
 export INKLING_BUNDLE_ID=com.tobygodat.inkling.bloodjudge
 export INKLING_DISPLAY_NAME="Inkling Judge"
 
+INKLING_DELIGHT_UDID=${INKLING_DELIGHT_UDID:-${INKLING_DELIGHT_SIM:-}}
 target=blood
 rebuild=0
 clips=()
@@ -27,7 +30,7 @@ while [[ $# -gt 0 ]]; do
     --swift) target=swift; shift ;;
     --rebuild) rebuild=1; shift ;;
     -h|--help)
-      sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) clips+=("$1"); shift ;;
@@ -97,7 +100,7 @@ proof_stamp="$proof_dir/.stamp"
 proof_derived="$proof_dir/derived"
 products="$proof_derived/Build/Products"
 if [[ $rebuild == 1 || -z $(ls "$products"/DelightProof_*.xctestrun 2>/dev/null || true) ]] || newer_than "$proof_stamp" \
-  "$script_dir/DelightJourneys.swift" "$root/apple/Snapshots/Phone" "$root/apple/InklingCore/Sources"; then
+  "$script_dir/DelightJourneys.swift" "$script_dir/DelightReader.swift" "$script_dir/Touches.swift" "$root/apple/Snapshots/Phone" "$root/apple/InklingCore/Sources"; then
   echo "build delight XCUITest runner..."
   mkdir -p "$proof_dir"
   cat >"$proof_dir/project.yml" <<EOF
@@ -127,6 +130,8 @@ targets:
     sources:
       - path: "$root/apple/Snapshots/Phone"
       - path: "$script_dir/DelightJourneys.swift"
+      - path: "$script_dir/DelightReader.swift"
+      - path: "$script_dir/Touches.swift"
     dependencies:
       - package: InklingCore
       - target: Inkling
@@ -167,7 +172,7 @@ cleanup() {
     kill "$rec_pid" 2>/dev/null || true
     wait "$rec_pid" 2>/dev/null || true
   fi
-  if [[ -n "$udid" && -z "${INKLING_DELIGHT_SIM:-}" ]]; then
+  if [[ -n "$udid" && -z "${INKLING_DELIGHT_UDID:-}" ]]; then
     xcrun simctl shutdown "$udid" 2>/dev/null || true
     xcrun simctl delete "$udid" 2>/dev/null || true
   fi
@@ -175,18 +180,37 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [[ -n "${INKLING_DELIGHT_UDID:-}" ]]; then
+  udid=$INKLING_DELIGHT_UDID
+else
 runtime=$(xcrun simctl list runtimes -j | python3 -c '
 import json, sys
 ios = [r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and ".iOS-" in r["identifier"]]
 print(max(ios, key=lambda r: tuple(map(int, r["version"].split("."))))["identifier"])
 ')
-if [[ -n "${INKLING_DELIGHT_SIM:-}" ]]; then
-  udid=$INKLING_DELIGHT_SIM
-else
-  udid=$(xcrun simctl create "Inkling-delight-$$" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$runtime")
-  echo "boot disposable iPhone 17 Pro ($udid)..."
-  xcrun simctl boot "$udid"
-  xcrun simctl bootstatus "$udid" -b >/dev/null
+udid=$(xcrun simctl create "Inkling-delight-$$" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$runtime")
+echo "boot disposable iPhone 17 Pro ($udid)..."
+xcrun simctl boot "$udid"
+xcrun simctl bootstatus "$udid" -b >/dev/null
+fi
+if [[ ${INKLING_DELIGHT_REDUCED:-0} == 1 ]]; then
+  # The simulator puts a written default back to 0, so ask its accessibility library, as Settings does.
+  cat > "$temp/still.m" <<'OBJC'
+#include <dlfcn.h>
+#include <unistd.h>
+int main(void) {
+    void *lib = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW);
+    void (*set)(int) = lib ? dlsym(lib, "_AXSSetReduceMotionEnabled") : 0;
+    int (*get)(void) = lib ? dlsym(lib, "_AXSReduceMotionEnabled") : 0;
+    if (!set || !get) return 1;
+    set(1);
+    sleep(1);
+    return get() ? 0 : 1;
+}
+OBJC
+  xcrun -sdk iphonesimulator clang -target "$(uname -m)-apple-ios17.0-simulator" "$temp/still.m" -o "$temp/still"
+  codesign -s - "$temp/still" 2>/dev/null || true
+  xcrun simctl spawn "$udid" "$temp/still" || { echo "Reduce Motion did not turn on" >&2; exit 1; }
 fi
 xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
 for domain in com.apple.Preferences com.apple.keyboard.preferences; do
