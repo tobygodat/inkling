@@ -35,8 +35,8 @@ pub fn catalog(db: native.Obj) needs { native.Apple, std.sys.Fs } fails { std.sy
     native.put(db,"profile.archive",archive)
     native.put(db,"profile.highlights",marks)
     native.put(db,"sources.all",all)
-    let sites = native.make(c"NSMutableOrderedSet")
-    native.put(db,"allSites",sites)
+    let sites = native.make(c"NSCountedSet")
+    let icons = native.make(c"NSMutableDictionary")
     let recent = Vec.new<ArchivedRow>()
     for e in lib.entries() {
         let article = e.format == .Article
@@ -66,6 +66,7 @@ pub fn catalog(db: native.Obj) needs { native.Apple, std.sys.Fs } fails { std.sy
         native.put(item,"author",native.string(e.author.clone() ?? ""))
         let path = if article { lib.icon_path(e) } else { lib.cover_path(e) }
         if path is .Some(file) { native.put(item,"picture",native.string(file)) }
+        if article && node(icons,source) == native.nil() && node(item,"picture") != native.nil() && !library && e.archived == 0 { native.put(icons,source,node(item,"picture")) }
         save(item,"progress",e.progress().to_f64())
         save(item,"chapter",e.position.chapter.to_f64())
         save(item,"fraction",e.position.fraction.to_f64())
@@ -74,6 +75,17 @@ pub fn catalog(db: native.Obj) needs { native.Apple, std.sys.Fs } fails { std.sy
         save(item,"channel",if channel == .Some(.Newsletter) { 3.0 } else if channel == .Some(.Feed) { 4.0 } else if e.inbox && e.newsletter { 3.0 } else if e.inbox { 4.0 } else { 2.0 })
         native.put(item,"kind",native.string(if e.format == .Pdf { "PDF" } else { "Book" }))
     }
+    let found = Vec.new<SiteCount>()
+    let names = native.get(sites,c"allObjects")
+    for i in 0u64..native.get(names,c"count").bits() {
+        let name = native.send(names,c"objectAtIndex:",native.num(i))
+        found.push(SiteCount { name: native.text(name),count: native.send(sites,c"countForObject:",name).bits() })
+    }
+    site_order(mut found)
+    let ordered = native.make(c"NSMutableOrderedSet")
+    for site in found { native.set(ordered,c"addObject:",native.string(site.name)) }
+    native.put(db,"allSites",ordered)
+    native.put(db,"siteIcons",icons)
     archive_order(mut recent)
     for row in recent { native.set(archive,c"addObject:",native.send(all,c"objectAtIndex:",native.num(row.index))) }
     let total = native.get(marks,c"count").bits()
@@ -133,6 +145,11 @@ test "an unreadable library index is never a new shelf" {
     }
 }
 
+priv struct SiteCount { name: str,count: u64 }
+/// The sites with the most to read come first.
+priv fn site_order(mut sites: Vec<SiteCount>) {
+    sites.sort_by { a,b => if a.count == b.count { a.name.cmp(b.name) } else { b.count.cmp(a.count) } }
+}
 @derive(Copy) priv struct ArchivedRow { stamp: u64,index: u64 }
 priv fn archive_order(mut rows: Vec<ArchivedRow>) {
     rows.sort_by { a,b => if a.stamp == b.stamp { a.index.cmp(b.index) } else { b.stamp.cmp(a.stamp) } }
