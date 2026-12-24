@@ -23,15 +23,13 @@ pub fn voice_job(kind: str) -> native.Obj needs { native.Apple } {
 }
 
 pub fn voice_init(root: native.Obj) needs { native.Apple } {
-    provide { BookAudioEvents } {
-        let db = store(root)
-        native.put(db, "voice.prefs", voice_empty())
-        native.put(db, "voice.id", native.string("system"))
-        let job = voice_job("load")
-        native.put(job, "dir", native.string(directory(db)))
-        voice_enqueue(root, "voice.files", job)
-        voice_book_start(root)
-    }
+    let db = store(root)
+    native.put(db, "voice.prefs", voice_empty())
+    native.put(db, "voice.id", native.string("system"))
+    voice_book_start(root)
+    let job = voice_job("load")
+    native.put(job, "dir", native.string(directory(db)))
+    voice_enqueue(root, "voice.files", job)
 }
 
 priv fn voice_data_folder(job: native.Obj) -> str needs { native.Apple, std.sys.Env } {
@@ -55,7 +53,7 @@ priv fn voice_make_player(wav: [u8]) -> (native.Obj, f64) needs { native.Apple }
     (player, dur)
 }
 
-priv fn voice_preferences(job: native.Obj, kind: str) needs { native.Apple, std.sys.Env, std.sys.Fs, host.Hash, speech.Speaker } {
+priv fn voice_preferences(job: native.Obj, kind: str) needs { native.Apple, std.sys.Env } {
     let folder = voice_data_folder(job)
     let path = native.string("$folder/preferences/narration.json")
     let fm = native.get(native.Apple.cls(c"NSFileManager"), c"defaultManager")
@@ -65,7 +63,7 @@ priv fn voice_preferences(job: native.Obj, kind: str) needs { native.Apple, std.
             if voice_readable(prefs) { native.put(job, "prefs", prefs) }
             else { save(job, "corrupt", 1.0) }
         }
-        if speech.Speaker.installed() { save(job, "installed", 1.0) }
+        if voice_speech_bool("installed") { save(job, "installed", 1.0) }
         return
     }
     if kind == "save" {
@@ -77,19 +75,19 @@ priv fn voice_preferences(job: native.Obj, kind: str) needs { native.Apple, std.
         return
     }
     if kind == "install" {
-        speech.Speaker.install() ?? save(job, "failed", 1.0)
-        if speech.Speaker.installed() { save(job, "installed", 1.0) }
+        if !voice_speech_bool("install") { save(job, "failed", 1.0) }
+        if voice_speech_bool("installed") { save(job, "installed", 1.0) }
         return
     }
     if kind == "remove" {
         voice_book_remove_all_sync(native.text(node(job, "data_dir")))
-        speech.Speaker.remove() ?? save(job, "failed", 1.0)
-        if speech.Speaker.installed() { save(job, "installed", 1.0) }
+        if !voice_speech_bool("remove") { save(job, "failed", 1.0) }
+        if voice_speech_bool("installed") { save(job, "installed", 1.0) }
         return
     }
 }
 
-priv fn voice_run_synth(job: native.Obj) needs { native.Apple, std.sys.Fs, host.Hash, speech.Speaker } {
+priv fn voice_run_synth(job: native.Obj) needs { native.Apple } {
     let take = speech.Take {
         text: native.text(node(job, "take_text")),
         voice: voice_named(native.text(node(job, "take_voice"))),
@@ -110,12 +108,9 @@ priv fn voice_run_synth(job: native.Obj) needs { native.Apple, std.sys.Fs, host.
     if !book_id.is_empty() && !fp.is_empty() && !key.is_empty() {
         wav = voice_book_audio_lookup(data_dir, book_id, fp, key)
     }
-    let bytes = match wav {
+    let bytes = match move wav {
         .Some(cached) => cached
-        .None => {
-            let res = try { speech.Speaker.speak(take)? } catch { _ => [] }
-            res
-        }
+        .None => voice_speech_speak(take)
     }
     if bytes.is_empty() { save(job, "failed", 1.0); return }
     let (player, dur) = voice_make_player(bytes.view_of())
@@ -129,20 +124,24 @@ pub fn voice_work(move root: native.Obj, move cmd: native.Obj, move job: native.
     provide { Services, native.Apple } {
         let pool = native.pool()
         defer native.Apple.pop(pool)
-        let dir = native.text(node(job, "dir"))
-        if dir.is_empty() { dir = native.text(node(job, "data_dir")) }
-        provide { AppSpeaker(dir) } {
-            let kind = native.text(node(job, "kind"))
-            if kind == "speakers" {
-                let found = voice_scan_speakers(native.text(node(job, "plain")))
-                let arr = native.make(c"NSMutableArray")
-                for name in found.view_of() { native.set(arr, c"addObject:", native.string(name)) }
-                native.put(job, "names", arr)
-            } else if kind == "synthesize" || kind == "audition" {
-                voice_run_synth(job)
-            } else {
-                voice_preferences(job, kind)
-            }
+        let kind = native.text(node(job, "kind"))
+        if kind == "book_host" {
+            book_host_run(node(job, "hub"))
+            return
+        }
+        if kind == "power_poll" {
+            book_power_poll_run(node(job, "hub"))
+            return
+        }
+        if kind == "speakers" {
+            let found = voice_scan_speakers(native.text(node(job, "plain")))
+            let arr = native.make(c"NSMutableArray")
+            for name in found.view_of() { native.set(arr, c"addObject:", native.string(name)) }
+            native.put(job, "names", arr)
+        } else if kind == "synthesize" || kind == "audition" {
+            voice_run_synth(job)
+        } else {
+            voice_preferences(job, kind)
         }
         let _ = native.msg_three(root, native.Apple.sel(c"performSelectorOnMainThread:withObject:waitUntilDone:"),
             native.Apple.sel(c"voiceReady:"), job, native.nil())
@@ -219,10 +218,12 @@ pub fn voice_ready(root: native.Obj, job: native.Obj) needs { native.Apple, Libr
     let db = store(root)
     let kind = native.text(node(job, "kind"))
     if kind == "synthesize" {
+        voice_schedule_rest(root)
         voice_synth_delivered(root, job)
         return
     }
     if kind == "audition" {
+        voice_schedule_rest(root)
         voice_audition_delivered(root, job)
         return
     }
@@ -274,6 +275,6 @@ pub fn voice_ready(root: native.Obj, job: native.Obj) needs { native.Apple, Libr
         voice_audition_stop(root)
         voice_changed(root)
     }
-    provide { native.CommonHash } { voice_book_sync_context(db) }
+    voice_book_sync_context(db)
     if value(db, "reader.panel") == 300.0 { refresh(root, false) }
 }
