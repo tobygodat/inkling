@@ -1,60 +1,165 @@
 namespace server
 
-fn matches(to: str,configured: str) -> bool {
-    let got = std.text.lower(to.trim()).split("@")
-    let want = std.text.lower(configured.trim()).split("@")
-    if got.len()!=2 || want.len()!=2 || want[0]=="" || want[1]=="" || got[1]!=want[1] { return false }
-    got[0]==want[0] || (got[0].split("+").get(0) ?? "")==want[0]
+const MAX_ADDRESS: u64 = 320
+const MAX_UNVERIFIED_A_DAY: u64 = 50
+const DAY_MS: u64 = 86400000
+
+fn is_ctrl_or_sep(c: u32) -> bool {
+    c<=0x20 || (c>=0x7F && c<=0xA0)
+        || c==0x00AD || c==0x061C || c==0x06DD || c==0x070F || c==0x08E2 || c==0x1680 || c==0x180E
+        || (c>=0x0600 && c<=0x0605) || c==0x0890 || c==0x0891
+        || (c>=0x2000 && c<=0x200F) || (c>=0x2028 && c<=0x202F) || (c>=0x205F && c<=0x206F) || c==0x3000
+        || (c>=0xD800 && c<=0xF8FF) || (c>=0xFDD0 && c<=0xFDEF) || c==0xFEFF || (c>=0xFFF9 && c<=0xFFFB)
+        || c==0x110BD || c==0x110CD || (c>=0x1BCA0 && c<=0x1BCA3) || (c>=0x1D173 && c<=0x1D17A)
+        || c==0xE0001 || (c>=0xE0020 && c<=0xE007F) || (c>=0xF0000 && c<=0xFFFFD) || (c>=0x100000 && c<=0x10FFFD)
+        || (c & 0xFFFF)>=0xFFFE
 }
+
+fn utf16_len(x: str) -> u64 {
+    let units: u64 = 0
+    for c in x.chars() { units+=if c>65535 { 2 } else { 1 } }
+    units
+}
+
+/// A sender's words for a list row: on one line, without marks that hide or reorder what follows.
+fn one_line(text: str,most: u64) -> str {
+    let out = std.text.Builder.new()
+    let in_space = false
+    let started = false
+    for c in text.chars() {
+        if is_ctrl_or_sep(c) {
+            if started { in_space=true }
+        } else {
+            if in_space { out.push_byte(' '); in_space=false }
+            out.push_char(c)
+            started=true
+        }
+    }
+    clip(out.finish(),most)
+}
+
+fn has_ctrl_or_sep(text: str) -> bool {
+    for c in text.chars() { if is_ctrl_or_sep(c) { return true } }
+    false
+}
+
+fn split_address(address: str) -> Option<(str, str)> {
+    let parts = std.text.lower(address.trim()).split("@")
+    if parts.len()!=2 || parts[0]=="" || parts[1]=="" { return .None }
+    .Some((parts[0].clone(),parts[1].clone()))
+}
+
+fn matches(to: str,configured: str) -> bool {
+    let .Some((got_local,got_domain)) = split_address(to) else { return false }
+    let .Some((want_local,want_domain)) = split_address(configured) else { return false }
+    if got_domain!=want_domain { return false }
+    got_local==want_local || (got_local.split("+").get(0) ?? "")==want_local
+}
+
+fn clean_name(raw_name: str,address: str) -> str {
+    let t = raw_name.trim()
+    if t.starts_with("\"") || t.starts_with("'") { t=t[1..t.len()].clone() }
+    if t.ends_with("\"") || t.ends_with("'") { t=t[0..t.len()-1].clone() }
+    let trimmed = one_line(t,200)
+    if trimmed!="" { return trimmed }
+    match split_address(address) {
+        .Some((_,domain)) => domain,
+        .None => address.clone(),
+    }
+}
+
 fn mail(r: std.json.Value,phase: str) -> str {
     let configured = if present(r,"configured") { std.text.lower(s(r,"configured").trim()) } else { "read@tobygodat.com" }
     if !matches(s(r,"to"),configured) { return end("reject",q("Unknown recipient.")) }
     if over(r,"size",10485760.0) { return end("reject",q("That newsletter is larger than 10 MB.")) }
-    let header = s(r,"messageId").trim()
-    if phase=="" && header!="" { return cmd("hash","quick",q(header)) }
-    if phase=="quick" || phase=="fingerprint" {
-        let next = if phase=="quick" { "prior" } else { "existing" }
-        return sql(next,"SELECT state FROM incoming WHERE dedup_key = ?",q("newsletter:${s(r,phase)}"))
-    }
-    if phase=="prior" || phase=="existing" {
-        let row = first(r,phase)
-        if !(row is .Null) && s(row,"state")!="failed" { return result("null") }
-    }
-    if phase=="prior" || phase=="" { return cmd("mime","parsed","null") }
+    if phase=="" { return cmd("mime","parsed","null") }
     if phase=="record" { return result("null") }
     let parsed = g(r,"parsed")
-    let subject = s(parsed,"subject").trim()
+    let html_body = s(parsed,"html").trim()
+    let text_body = s(parsed,"text").trim()
+    if html_body=="" && text_body=="" { return result("null") }
+    let sender_obj = g(parsed,"from")
+    let raw_addr = if s(sender_obj,"address")!="" { s(sender_obj,"address") } else { s(r,"from") }
+    let address = std.text.lower(raw_addr.trim())
+    if split_address(address).is_none() || utf16_len(address)>MAX_ADDRESS || has_ctrl_or_sep(address) {
+        return end("reject",q("That newsletter doesn’t say who it is from."))
+    }
+    if phase=="parsed" {
+        return cmd("parse","verified","[\"verify\",${field(parsed,"headers")},${q(address)}]")
+    }
+    if phase=="verified" {
+        return sql("decisions","SELECT verified, state FROM newsletter_senders WHERE address = ?",q(address))
+    }
+    let verified = flag(r,"verified")
+    let decision = sender_decision(rows(r,"decisions"),verified)
+    if decision=="blocked" {
+        return end("reject",q("This address doesn’t take mail from that sender."))
+    }
+    let subject = one_line(s(parsed,"subject"),500)
     if subject=="" { subject="Untitled newsletter" }
-    let html = s(parsed,"html").trim()
-    let plain = html==""
-    if plain { html=s(parsed,"text").trim() }
-    if html=="" { return result("null") }
-    let sender = g(parsed,"from")
-    let address = if s(sender,"address")=="" { s(r,"from") } else { s(sender,"address") }
-    let author = s(sender,"name").trim()
-    if author.starts_with("\"") || author.starts_with("'") { author=author[1..author.len()].clone() }
-    if author.ends_with("\"") || author.ends_with("'") { author=author[0..author.len()-1].clone() }
-    author=author.trim()
-    if author=="" { author=address.split("@").get(1) ?? address.clone() }
+    let author = clean_name(s(sender_obj,"name"),address)
     let date = s(parsed,"published")
     if date=="" { date="${clip(s(r,"iso"),19)}Z" }
-    if phase=="parsed" {
-        let fingerprint = if g(parsed,"messageId") is .Str(mid) { mid.trim() } else { header.clone() }
-        if fingerprint=="" { fingerprint="${std.text.lower(address)}\n$subject\n$date\n${clip(html,1024)}" }
-        return cmd("hash","fingerprint",q(fingerprint))
+    let plain = html_body==""
+    let raw_body = if plain { text_body.clone() } else { html_body.clone() }
+    if phase=="decisions" {
+        let header = s(r,"messageId").trim()
+        let message_id = if g(parsed,"messageId") is .Str(mid) { mid.trim() } else { header.clone() }
+        let fingerprint = if message_id!="" { message_id } else { "$address\n$subject\n$date\n${clip(raw_body,1024)}" }
+        // By sender, since anyone can put another letter's Message-ID on theirs.
+        return cmd("hash","dedup_hash",q("$address\n$fingerprint"))
     }
-    let key = "newsletter:${s(r,"fingerprint")}"
-    if phase=="existing" { return cmd("hash","id",q(key)) }
+    let dedup_key = "newsletter:${s(r,"dedup_hash")}"
+    if phase=="dedup_hash" {
+        return sql("existing","SELECT state FROM incoming WHERE dedup_key = ?",q(dedup_key))
+    }
+    if phase=="existing" {
+        let row = first(r,"existing")
+        if !(row is .Null) && s(row,"state")!="failed" { return result("null") }
+        // Mail that only claims the address gets an id of its own, so it never stands in for the real letter.
+        let id_input = if decision!="" { dedup_key.clone() } else { "held:${if verified {"true"} else {"false"}}:$address:$dedup_key" }
+        return cmd("hash","id",q(id_input))
+    }
     let id = s(r,"id")
-    let domain = configured.split("@").get(1) ?? "tobygodat.com"
-    let url = "https://$domain/newsletters/$id"
-    let body = article(html,Meta { title:subject.clone(), author:author.clone(), site:author.clone(), published:date.clone(), override:!plain, plain })
-    let params = "${q(id)},${q(url)},${q(subject)},${q(author)},${q(author)},${q(date)},${q(key)},${body.len()}"
-    let insert = "INSERT INTO incoming (id,source,destination,url,title,author,site,published,dedup_key,state,bytes,"
-    if body.len()>5242880 {
-        return sql("record","${insert}error,received_at) VALUES (?,'newsletter','inbox',?,?,?,?,?,?,'too_large',?,?,?) ON CONFLICT(id) DO UPDATE SET state='too_large',bytes=excluded.bytes,error=excluded.error,received_at=excluded.received_at","$params,\"That newsletter is larger than 5 MB, which is as much as the server keeps.\",${n(r,"now")}")
+    let domain = match split_address(configured) {
+        .Some((_,d)) => d,
+        .None => "tobygodat.com",
     }
-    if phase=="id" { return cmd("store","stored","[\"incoming/$id\",${q(body)}]") }
-    sql("record","${insert}received_at) VALUES (?,'newsletter','inbox',?,?,?,?,?,?,'waiting',?,?) ON CONFLICT(id) DO UPDATE SET url=excluded.url,title=excluded.title,author=excluded.author,site=excluded.site,published=excluded.published,state='waiting',bytes=excluded.bytes,error=NULL,received_at=excluded.received_at","$params,${n(r,"now")}")
+    let url = "https://$domain/newsletters/$id"
+    let body = article(raw_body,Meta { title:subject.clone(), author:author.clone(), site:author.clone(), published:date.clone(), override:!plain, plain })
+    if decision=="" {
+        if phase=="id" {
+            return child("held","hold","\"sender\":{\"address\":${q(address)},\"verified\":$verified},\"letter\":{\"id\":${q(id)},\"name\":${q(author)},\"subject\":${q(subject)},\"published\":${q(date)},\"url\":${q(url)},\"dedupKey\":${q(dedup_key)},\"html\":${q(body)},\"bytes\":${body.len()}}")
+        }
+        if flag(r,"held") { return result("null") }
+        return end("error",q("No room for that newsletter now."))
+    }
+    let too_large = body.len()>5242880
+    if phase=="id" {
+        // The row comes first and is one statement, so letters that arrive together can't pass the limit
+        // together. It is `failed` until the file is there, so a letter that never got that far is taken again.
+        let del_sql = "DELETE FROM incoming WHERE dedup_key = ? AND state = 'failed'"
+        let ins_sql = "INSERT INTO incoming (id, source, destination, url, title, author, site, published, dedup_key, state, bytes, error, received_at) SELECT ?1, 'newsletter', 'inbox', ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE ?11 OR (SELECT count(*) FROM incoming WHERE source = 'newsletter' AND received_at > ?10 - $DAY_MS) < $MAX_UNVERIFIED_A_DAY ON CONFLICT DO NOTHING"
+        let state_str = if too_large { "too_large" } else { "failed" }
+        let err_str = if too_large { "That newsletter is larger than 5 MB, which is as much as the server keeps." } else { "Not stored yet." }
+        let ver_bit = if verified { 1u64 } else { 0u64 }
+        return batch("placed",[
+            "[${q(del_sql)},[${q(dedup_key)}]]",
+            "[${q(ins_sql)},[${q(id)},${q(url)},${q(subject)},${q(author)},${q(date)},${q(dedup_key)},${q(state_str)},${body.len()},${q(err_str)},${n(r,"now")},$ver_bit]]",
+        ])
+    }
+    if phase=="placed" {
+        let changes = n(g(at(g(r,"placed"),1),"meta"),"changes")
+        if changes==0 {
+            return sql("dup_check","SELECT 1 FROM incoming WHERE dedup_key = ?",q(dedup_key))
+        }
+        if too_large { return result("null") }
+        return cmd("store","stored","[\"incoming/$id\",${q(body)}]")
+    }
+    if phase=="dup_check" {
+        if !(first(r,"dup_check") is .Null) { return result("null") }
+        return end("error",q("No room for that newsletter now."))
+    }
+    // Unless a device has taken another copy meanwhile.
+    sql("record","UPDATE incoming SET state = 'waiting', error = NULL WHERE id = ? AND state = 'failed'",q(id))
 }
-

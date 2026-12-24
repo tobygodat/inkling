@@ -123,11 +123,37 @@ fn receive(r: std.json.Value,phase: str) -> str {
     let error = "null"
     let bytes = "null"
     let file_info = g(r,"file")
+    let memo = g(r,"memo")
+    let hop = n(memo,"hop")
     if s(doc,"raw_source_url")=="" {
         state="failed"
         error=q("Readwise has no file for this document.")
-    } else if phase=="page" { return cmd("download","file",field(doc,"raw_source_url")) }
-    else if !flag(file_info,"ok") {
+    } else if phase=="page" {
+        return carry(cmd("url","dl_url","[${field(doc,"raw_source_url")}]"),"\"hop\":0")
+    } else if phase=="dl_url" {
+        let u = g(r,"dl_url")
+        let err = url_error(u)
+        if err!="" {
+            state="failed"
+            error=q(err)
+        } else if hop>=6 {
+            state="failed"
+            error=q("That address redirected too many times.")
+        } else {
+            let target = s(u,"href")
+            return carry(cmd("fetch","file","[${q(target)},{\"headers\":{},\"redirect\":\"manual\"}]"),"\"hop\":$hop,\"url\":${q(target)}")
+        }
+    } else if phase=="dl_cancel" {
+        let loc = s(g(file_info,"headers"),"location")
+        if loc=="" {
+            state="failed"
+            error=q("The site redirected without a target (${n(file_info,"status")}).")
+        } else {
+            return carry(cmd("url","dl_url","[${q(loc)},${field(memo,"url")}]"),"\"hop\":${hop+1}")
+        }
+    } else if phase=="file" && n(file_info,"status")>=300 && n(file_info,"status")<400 && n(file_info,"status")!=304 {
+        return carry(cmd("cancel","dl_cancel","null"),"\"hop\":$hop,\"url\":${field(memo,"url")}")
+    } else if !flag(file_info,"ok") || flag(file_info,"noBody") {
         state="failed"
         error=q("The file couldn’t be downloaded from Readwise (${n(file_info,"status")}).")
     } else {

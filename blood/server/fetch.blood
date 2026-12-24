@@ -8,23 +8,42 @@ fn canonical(raw: str) -> str {
     x[0..(x.find("#") ?? x.len())].clone()
 }
 // The URL binding normalizes numeric and bracketed hosts before this check.
-// IPv6 prefix tests must never reject a DNS name such as fda.gov.
-fn private_host(host: str) -> bool {
+// IPv6 prefix tests must never reject a DNS name such as fda.gov, and IPv4
+// checks apply only to four-octet addresses so names like 232.example pass.
+fn clean_host(raw: str) -> str {
+    let host = std.text.lower(raw).replace("[","").replace("]","")
+    while host.ends_with(".") { host = host[0..host.len()-1].clone() }
+    host
+}
+fn private_host(raw_host: str) -> bool {
+    let host = clean_host(raw_host)
     if host=="" || host=="localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") { return true }
     if host.contains(":") {
-        return host=="::1" || host=="::" || host.starts_with("fc") || host.starts_with("fd") || host.starts_with("fe80:") || host.starts_with("::ffff:")
+        return host.starts_with("::") || host.starts_with("fc") || host.starts_with("fd")
+            || host.starts_with("fe8") || host.starts_with("fe9") || host.starts_with("fea") || host.starts_with("feb")
+            || host.starts_with("fec") || host.starts_with("fed") || host.starts_with("fee") || host.starts_with("fef")
+            || host.starts_with("ff") || host.starts_with("64:ff9b:") || host.starts_with("2002:")
     }
-    if host.starts_with("127.") || host.starts_with("10.") || host.starts_with("0.") || host.starts_with("169.254.") || host.starts_with("192.168.") { return true }
     let parts = host.split(".")
-    if parts.len()<3 { return false }
-    let second = std.num.parse_u64(parts[1]) ?? 999
-    (parts[0]=="172" && second>=16 && second<=31) || (parts[0]=="100" && second>=64 && second<=127)
+    if parts.len()!=4 { return false }
+    for part in parts { if !valid(part,DIGITS) { return false } }
+    let a = std.num.parse_u64(parts[0]) ?? 999
+    let b = std.num.parse_u64(parts[1]) ?? 999
+    let c = std.num.parse_u64(parts[2]) ?? 999
+    a==127 || a==10 || a==0
+        || (a==169 && b==254)
+        || (a==192 && b==168)
+        || (a==192 && b==0 && c==0)
+        || (a==198 && (b==18 || b==19))
+        || (a==172 && b>=16 && b<=31)
+        || (a==100 && b>=64 && b<=127)
+        || (a>=224 && a<=255)
 }
 fn url_error(u: std.json.Value) -> str {
     if u is .Null { return "That isn’t a full web address." }
     let scheme = s(u,"protocol")
     if scheme!="http:" && scheme!="https:" { return "Only http and https addresses can be saved." }
-    if private_host(std.text.lower(s(u,"hostname")).replace("[","").replace("]","")) { return "Private or local addresses can’t be fetched by the server." }
+    if private_host(s(u,"hostname")) { return "Private or local addresses can’t be fetched by the server." }
     ""
 }
 fn html_type(raw: str) -> bool {
@@ -66,8 +85,8 @@ fn public_text(r: std.json.Value,phase: str) -> str {
     result("{\"status\":$status,\"url\":${q(url)},\"contentType\":${q(std.text.lower(s(h,"content-type")))},\"etag\":${field(h,"etag")},\"lastModified\":${field(h,"last-modified")},\"text\":${q(s(r,"read"))}}")
 }
 test "URL policy distinguishes private networks from DNS" {
-    for host in ["127.0.0.1","::ffff:7f00:1","::1","172.16.0.1","172.31.0.1","100.127.0.1","100.64.0.1","169.254.1.1","a.local","a.internal","fd00::1"] { assert private_host(host) }
-    for host in ["fda.gov","fc.example","172.32.0.1","100.128.0.1","100.63.0.1"] { assert !private_host(host) }
+    for host in ["127.0.0.1","::ffff:7f00:1","::1","172.16.0.1","172.31.0.1","100.127.0.1","100.64.0.1","169.254.1.1","a.local","a.internal","fd00::1","localhost.","db.internal.","192.0.0.1","198.18.0.1","198.19.0.1","224.0.0.1","255.255.255.255","febf::1","64:ff9b::7f00:1","2002:7f00:1::"] { assert private_host(host) }
+    for host in ["fda.gov","fcc.gov","fc.example","232.example","172.32.0.1","100.128.0.1","100.63.0.1","198.20.0.1","2606:4700::1111"] { assert !private_host(host) }
     assert canonical(" https://example.org/#x ")=="https://example.org/"
 }
 

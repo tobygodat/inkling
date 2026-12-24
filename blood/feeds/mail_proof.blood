@@ -1,0 +1,241 @@
+/// Whether a mail is from the domain it says. Anyone can write any address in From, so this goes by
+/// the `Authentication-Results` header Cloudflare adds before the Worker runs.
+/// Ported from `server/src/mail-proof.ts`.
+namespace feeds.mail_proof
+
+const CLOUDFLARE: str = "mx.cloudflare.net"
+
+fn is_ascii_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+fn is_ws_at(s: str, at: u64) -> (bool, u64) {
+    let b = s.byte(at)
+    if b < 0x80u8 {
+        return (b == ' ' || (b >= 9u8 && b <= 13u8), 1)
+    }
+    let dec = std.text.decode_char(s, at)
+    (feeds.text.is_js_ws_scalar(dec.c), dec.len)
+}
+
+/// The header's parts between semicolons, without comments and quoted words, which a sender can choose.
+fn parts(value: str) -> Option<Vec<str>> {
+    let found: Vec<str> = []
+    let cur = std.text.Builder.new()
+    let comments: i64 = 0
+    let quoted = false
+    let n = value.len()
+    let i: u64 = 0
+
+    while i < n {
+        let b = value.byte(i)
+        if b == '\\' && (quoted || comments > 0) {
+            i += 1
+            if i < n {
+                let nb = value.byte(i)
+                i += if nb < 0x80u8 { 1 } else { std.text.decode_char(value, i).len }
+            }
+            continue
+        }
+        if quoted {
+            if b == '"' {
+                quoted = false
+            }
+            i += if b < 0x80u8 { 1 } else { std.text.decode_char(value, i).len }
+            continue
+        }
+        if b == '(' {
+            comments += 1
+            i += 1
+            continue
+        }
+        if b == ')' {
+            comments -= 1
+            if comments < 0 { return .None }
+            i += 1
+            continue
+        }
+        if comments > 0 {
+            i += if b < 0x80u8 { 1 } else { std.text.decode_char(value, i).len }
+            continue
+        }
+        if b == '"' {
+            quoted = true
+            i += 1
+            continue
+        }
+        if b == ';' {
+            found.push(feeds.text.js_trim(cur.finish()))
+            cur = std.text.Builder.new()
+            i += 1
+            continue
+        }
+        if b < 0x80u8 {
+            cur.push_byte(b)
+            i += 1
+        } else {
+            let dec = std.text.decode_char(value, i)
+            cur.push_str(value[i..i + dec.len])
+            i += dec.len
+        }
+    }
+
+    if quoted || comments > 0 {
+        return .None
+    }
+    found.push(feeds.text.js_trim(cur.finish()))
+    .Some(found)
+}
+
+fn first_token_lower(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let (ws, _) = is_ws_at(s, i)
+        if ws { break }
+        let b = s.byte(i)
+        i += if b < 0x80u8 { 1 } else { std.text.decode_char(s, i).len }
+    }
+    std.text.lower(s[0..i].clone())
+}
+
+fn starts_with_dmarc_word(part: str) -> bool {
+    if part.len() < 5 { return false }
+    if !std.text.eq_ignore_ascii_case(part[0..5], "dmarc") { return false }
+    if part.len() == 5 { return true }
+    !is_ascii_word(part.byte(5))
+}
+
+fn is_dmarc_pass(part: str) -> bool {
+    if !starts_with_dmarc_word(part) { return false }
+    let n = part.len()
+    let i: u64 = 5
+    while i < n {
+        let (ws, step) = is_ws_at(part, i)
+        if !ws { break }
+        i += step
+    }
+    if i >= n || part.byte(i) != '=' { return false }
+    i += 1
+    while i < n {
+        let (ws, step) = is_ws_at(part, i)
+        if !ws { break }
+        i += step
+    }
+    if i + 4 > n || !std.text.eq_ignore_ascii_case(part[i..i + 4], "pass") { return false }
+    i += 4
+    if i == n { return true }
+    let (ws, _) = is_ws_at(part, i)
+    ws
+}
+
+fn check_header_from_domains(dmarc_part: str, domain: str) -> bool {
+    let n = dmarc_part.len()
+    let i: u64 = 0
+    while i + 11 <= n {
+        let at_word_start = i == 0 || !is_ascii_word(dmarc_part.byte(i - 1))
+        if at_word_start && std.text.eq_ignore_ascii_case(dmarc_part[i..i + 11], "header.from") {
+            let p = i + 11
+            while p < n {
+                let (ws, step) = is_ws_at(dmarc_part, p)
+                if !ws { break }
+                p += step
+            }
+            if p < n && dmarc_part.byte(p) == '=' {
+                p += 1
+                while p < n {
+                    let (ws, step) = is_ws_at(dmarc_part, p)
+                    if !ws { break }
+                    p += step
+                }
+                let val_start = p
+                while p < n {
+                    let (ws, _) = is_ws_at(dmarc_part, p)
+                    if ws { break }
+                    let b = dmarc_part.byte(p)
+                    p += if b < 0x80u8 { 1 } else { std.text.decode_char(dmarc_part, p).len }
+                }
+                if p > val_start {
+                    if std.text.lower(dmarc_part[val_start..p].clone()) != domain {
+                        return false
+                    }
+                    i = p
+                    continue
+                }
+            }
+        }
+        let b = dmarc_part.byte(i)
+        i += if b < 0x80u8 { 1 } else { std.text.decode_char(dmarc_part, i).len }
+    }
+    true
+}
+
+/// `headers` are the mail's own, first to last. The pass is for `address` only if From names it and no one else.
+pub fn is_verified(headers: [feeds.mime.Header], address: str) -> bool needs { feeds.charset.CharsetDecoder } {
+    let from_values: Vec<str> = []
+    for h in headers {
+        if feeds.text.js_trim(h.key) == "from" {
+            from_values.push(h.value.clone())
+        }
+    }
+    if from_values.len() != 1 { return false }
+    let writers = feeds.address.parse_addresses_flat(from_values[0])
+    if writers.len() != 1 { return false }
+    if std.text.lower(feeds.text.js_trim(writers[0].address)) != address { return false }
+
+    // Only the first is Cloudflare's: one further down came with the mail.
+    let auth_value = ""
+    for h in headers {
+        if h.key == "authentication-results" {
+            auth_value = h.value.clone()
+            break
+        }
+    }
+    let .Some(results) = parts(auth_value) else { return false }
+    if results.is_empty() || first_token_lower(results[0]) != CLOUDFLARE { return false }
+
+    let dmarc: Vec<str> = []
+    for idx in 1..results.len() {
+        if starts_with_dmarc_word(results[idx]) {
+            dmarc.push(results[idx].clone())
+        }
+    }
+    if dmarc.len() != 1 || !is_dmarc_pass(dmarc[0]) { return false }
+
+    let last_at: i64 = -1
+    for j in 0..address.len() {
+        if address.byte(j) == '@' {
+            last_at = j.to_i64()
+        }
+    }
+    let domain = if last_at < 0 { address.clone() } else { address[(last_at + 1).to_u64()..address.len()].clone() }
+    check_header_from_domains(dmarc[0], domain)
+}
+
+fn mk_hdr(k: str, v: str) -> feeds.mime.Header {
+    feeds.mime.Header { key: k.clone(), original_key: k.clone(), value: v.clone() }
+}
+
+test "mail proof matches all 16 reference cases" {
+    let from_default = mk_hdr("from", "Ana <ana@shore.example>")
+    let good = mk_hdr("authentication-results", "mx.cloudflare.net; dkim=pass header.d=shore.example; dmarc=pass header.from=shore.example; spf=pass")
+
+    provide { feeds.charset.NoopCharsetDecoder } {
+        assert is_verified([good.clone(), from_default.clone()], "ana@shore.example")
+        assert is_verified([mk_hdr("authentication-results", "mx.cloudflare.net; spf=pass; dkim=pass; dmarc=pass"), from_default.clone()], "ana@shore.example")
+        assert !is_verified([from_default.clone()], "ana@shore.example")
+        assert !is_verified([mk_hdr("authentication-results", "mx.cloudflare.net; dmarc=fail header.from=shore.example"), from_default.clone()], "ana@shore.example")
+        assert !is_verified([mk_hdr("authentication-results", "mx.cloudflare.net; dkim=pass header.d=shore.example; dmarc=none"), from_default.clone()], "ana@shore.example")
+        assert !is_verified([mk_hdr("authentication-results", "mx.evil.example; dmarc=pass header.from=shore.example"), from_default.clone()], "ana@shore.example")
+        assert !is_verified([mk_hdr("authentication-results", "mx.cloudflare.net; dmarc=fail"), good.clone(), from_default.clone()], "ana@shore.example")
+        assert !is_verified([mk_hdr("authentication-results", "mx.cloudflare.net; dmarc=pass header.from=evil.example"), from_default.clone()], "ana@shore.example")
+        assert !is_verified([mk_hdr("authentication-results", "mx.cloudflare.net; spf=pass (x; dmarc=pass header.from=shore.example)"), from_default.clone()], "ana@shore.example")
+        assert !is_verified([mk_hdr("authentication-results", "mx.cloudflare.net; spf=pass smtp.mailfrom=\"x; dmarc=pass\"@evil.example"), from_default.clone()], "ana@shore.example")
+        assert !is_verified([mk_hdr("authentication-results", "mx.cloudflare.net; spf=pass smtp.mailfrom=x; dmarc=pass; dmarc=fail"), from_default.clone()], "ana@shore.example")
+        assert !is_verified([mk_hdr("authentication-results", "mx.cloudflare.net; dmarc=pass (header.from=shore.example"), from_default.clone()], "ana@shore.example")
+        assert !is_verified([good.clone(), from_default.clone(), mk_hdr("from", "Eve <eve@evil.example>")], "ana@shore.example")
+        assert !is_verified([good.clone(), mk_hdr("from", "ana: eve@evil.example;")], "ana@shore.example")
+        assert !is_verified([good.clone(), mk_hdr("from", "Eve <eve@evil.example>")], "ana@shore.example")
+        assert !is_verified([good.clone(), mk_hdr("from", "ana@shore.example, eve@evil.example")], "ana@shore.example")
+    }
+}

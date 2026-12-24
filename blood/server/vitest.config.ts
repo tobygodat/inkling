@@ -3,7 +3,7 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig(async () => ({
   resolve: {alias:[
-    {find:/^\.\.\/src\/(google|index|readwise|highlights|http|feeds|newsletter)$/,replacement:process.cwd()+"/worker.js"},
+    {find:/^\.\.\/src\/(google|index|readwise|highlights|http|feeds|newsletter|fetch|mail-proof|senders)$/,replacement:process.cwd()+"/worker.js"},
     {find:"@cloudflare/workers-oauth-provider",replacement:process.cwd()+"/node_modules/@cloudflare/workers-oauth-provider/dist/oauth-provider.js"},
     {find:"postal-mime",replacement:process.cwd()+"/node_modules/postal-mime/src/postal-mime.js"},
     {find:"zod",replacement:process.cwd()+"/node_modules/zod/index.js"}

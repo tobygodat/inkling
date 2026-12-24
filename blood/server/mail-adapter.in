@@ -14,9 +14,36 @@ pub fn ink_mail(raw: [u8],mut output: [u8]) -> u64 {
     } else { "" }
     let html = std.json.encode(email.html)
     let text = std.json.encode(email.text)
-    let out = "{\"from\":$address,\"subject\":$subject,\"messageId\":$identifier,\"published\":${q(published)},\"html\":$html,\"text\":$text}"
+    let hdr_parts: Vec<str> = []
+    for h in email.headers {
+        if feeds.text.js_trim(h.key) == "from" || h.key == "authentication-results" {
+            hdr_parts.push("{\"key\":${q(h.key)},\"value\":${q(h.value)}}")
+        }
+    }
+    let headers = "[${std.text.join(hdr_parts,",")}]"
+    let out = "{\"from\":$address,\"subject\":$subject,\"messageId\":$identifier,\"published\":${q(published)},\"html\":$html,\"text\":$text,\"headers\":$headers}"
     if out.len()<=output.len() {
         for i in 0..out.len() { output[i]=out.byte(i) }
+    }
+    out.len()
+}
+
+@export("ink_verify")
+pub fn ink_verify(input: [u8], mut output: [u8]) -> u64 {
+    let r = std.json.decode_value_bytes(input, 32) ?? .Null
+    let hdrs_json = at(r, 0)
+    let address = string(at(r, 1))
+    let hdrs: Vec<feeds.mime.Header> = []
+    for i in 0..count(hdrs_json) {
+        let item = at(hdrs_json, i)
+        hdrs.push(feeds.mime.Header { key: s(item, "key"), original_key: "", value: s(item, "value") })
+    }
+    let ok = provide { CharsetHost, WasmCharsetDecoder } {
+        feeds.mail_proof.is_verified(hdrs, address)
+    }
+    let out = std.json.encode(ok)
+    if out.len() <= output.len() {
+        for i in 0..out.len() { output[i] = out.byte(i) }
     }
     out.len()
 }

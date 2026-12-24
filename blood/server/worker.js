@@ -62,20 +62,35 @@ function capDepth(root, maxDepth = 16) {
   return out
 }
 
-async function readBoundedBytes(body, limit) {
+const READ_BYTES = 256 * 1024
+
+async function readUpTo(body, limit) {
   if (!body) return new Uint8Array(0)
-  const reader = body.getReader()
+  let reader
+  let byob = false
+  try {
+    reader = body.getReader({ mode: "byob" })
+    byob = true
+  } catch {
+    reader = body.getReader()
+  }
   const chunks = []
   let total = 0
   try {
-    while (total <= limit) {
-      const {done, value} = await reader.read()
-      if (done) return concatBytes(chunks, total)
-      total += value.length
-      if (total <= limit) chunks.push(value)
+    for (let done = false; !done; ) {
+      const read = byob
+        ? await reader.readAtLeast(READ_BYTES, new Uint8Array(READ_BYTES))
+        : await reader.read()
+      done = read.done
+      if (!read.value) continue
+      total += read.value.byteLength
+      if (total > limit) {
+        await reader.cancel()
+        return null
+      }
+      chunks.push(read.value)
     }
-    await reader.cancel()
-    return null
+    return concatBytes(chunks, total)
   } finally {
     reader.releaseLock()
   }
@@ -152,7 +167,7 @@ async function dispatch(kind,env,req,ctx,extra={}) {
   async function host(op,data) {
     switch(op) {
       case "mime": {
-        const bytes = await readBoundedBytes(message.raw, 10 * 1024 * 1024)
+        const bytes = await readUpTo(message.raw, 10 * 1024 * 1024)
         if (!bytes) throw Error("Newsletter exceeded 10 MB.")
         return invokeWasm(wasm,"ink_mail",bytes)
       }
@@ -160,13 +175,24 @@ async function dispatch(kind,env,req,ctx,extra={}) {
         if (data[0]==="feed" && rawFeed && rawFeed.url===data[2]) {
           return invokeWasm(wasm,"ink_feed",packFeedFrame(data[2],rawFeed.charset,rawFeed.bytes))
         }
+        if (data[0]==="verify") {
+          return invokeWasm(wasm,"ink_verify",encoder.encode(JSON.stringify(data.slice(1))))
+        }
         const value=transition(wasm,{kind:"parser",input:data})
         if(Array.isArray(value)) throw Error("Parser unavailable")
         return value
       }
       case "reject": return message.setReject(data)
-      case "purge": return ctx.waitUntil(servers(env).auth.purgeExpiredData(env))
-      case "schedule": for(const task of data) ctx.waitUntil(dispatch(task,env)); return
+      case "purge":
+        ctx.waitUntil(servers(env).auth.purgeExpiredData(env).then(()=>undefined))
+        ctx.waitUntil(dispatch("purge_letters",env))
+        return
+      case "schedule": {
+        const first=dispatch(data[0],env)
+        ctx.waitUntil(first)
+        if(data.length>1) ctx.waitUntil(first.catch(()=>undefined).then(()=>dispatch(data[1],env)))
+        return
+      }
       case "hash": return sha256Hex(data)
       case "store": return env.FILES.put(data[0],encoder.encode(data[1]))
       case "url": {
@@ -183,33 +209,30 @@ async function dispatch(kind,env,req,ctx,extra={}) {
           extra._rawFeed.charset=extractCharset(res.headers.get("content-type"))
           extra._rawFeed.bytes=null
         }
-        return {status:res.status,headers:Object.fromEntries(res.headers),bytes:Number(res.headers.get("content-length")??NaN)}
+        return {status:res.status,ok:res.ok,noBody:!res.body,headers:Object.fromEntries(res.headers),bytes:Number(res.headers.get("content-length")??NaN)}
       }
       case "read": {
         if(!stream) return ""
-        const reader=stream.getReader()
-        const chunks=[]
-        let total=0
-        try {
-          while(total<=data) {
-            const {done,value}=await reader.read()
-            if(done) {
-              const all=concatBytes(chunks,total)
-              if (extra._rawFeed) extra._rawFeed.bytes=all
-              return new TextDecoder().decode(all)
-            }
-            total+=value.length
-            if(total<=data) chunks.push(value)
-          }
-          await reader.cancel()
-          return null
-        } finally { reader.releaseLock() }
+        const all=await readUpTo(stream,data)
+        if(!all) return null
+        if (extra._rawFeed) extra._rawFeed.bytes=all
+        return new TextDecoder().decode(all)
       }
       case "child": {
         const slot={url:null,charset:"",bytes:null}
         const res=await dispatch(data[0],env,req,ctx,{...data[1],_rawFeed:data[0]==="public"?slot:undefined})
         if (data[0]==="public" && slot.bytes) rawFeed=slot
         return res
+      }
+      case "tryChild": {
+        const slot={url:null,charset:"",bytes:null}
+        try {
+          const value=await dispatch(data[0],env,req,ctx,{...data[1],_rawFeed:data[0]==="public"?slot:undefined})
+          if (data[0]==="public" && slot.bytes) rawFeed=slot
+          return {ok:true,value}
+        } catch (e) {
+          return {ok:false,error:e instanceof Error ? e.message : String(e ?? "")}
+        }
       }
       case "attempt": {
         const slot={url:null,charset:"",bytes:null}
@@ -287,7 +310,11 @@ async function dispatch(kind,env,req,ctx,extra={}) {
         return {...details,handle:consent.handle}
       }
       case "form": {
-        const form=await req.formData()
+        const limit=typeof data==="number" ? data : Infinity
+        const declared=Number(req.headers.get("content-length") ?? 0)
+        const body=declared>limit ? null : await readUpTo(req.body,limit)
+        if(!body) return null
+        const form=await new Response(body,{headers:{"content-type":req.headers.get("content-type") ?? ""}}).formData()
         return {...firstValues(form),scope:form.getAll("scope")}
       }
       case "deny": headers=(await api().denyConsent(req,data)).headers; return
@@ -339,8 +366,9 @@ async function dispatch(kind,env,req,ctx,extra={}) {
 }
 export default {
   async scheduled(controller,env,ctx) { await dispatch("cron",env,null,ctx,{cron:controller.cron}) },
-  async email(message,env,ctx) {
-    ctx.waitUntil(dispatch("mail",env,null,ctx,{message,to:message.to,size:message.rawSize,messageId:message.headers.get("message-id"),configured:env.NEWSLETTER_ADDRESS,from:message.from}))
+  // Awaited, so a rejection or an error reaches the sender before Cloudflare says the mail arrived.
+  async email(message,env) {
+    await dispatch("mail",env,null,null,{message,to:message.to,size:message.rawSize,messageId:message.headers.get("message-id"),configured:env.NEWSLETTER_ADDRESS,from:message.from})
   },
   async fetch(req,env,ctx) {
     try { return await dispatch("request",env,req,ctx) }
@@ -348,7 +376,17 @@ export default {
     catch(e) { console.error(e instanceof SyntaxError ? e.name : e); return dispatch("error",env,null,null,{failedPath:new URL(req.url).pathname}) }
   }
 }
+export const PURGE_CRON="17 9 * * *"
 export const pushHighlightsToReadwise=(env,token)=>dispatch("push",env,null,null,{token})
 export const poll=env=>dispatch("poll",env)
 export const pollFeeds=env=>dispatch("feeds",env)
 export const matchesNewsletterAddress=(to,configured)=>transition(wasm,{kind:"matches",to,configured})[1]
+export const isVerified=(headers,address)=>invokeWasm(wasm,"ink_verify",encoder.encode(JSON.stringify([headers,address])))
+export const hold=(env,sender,letter)=>dispatch("hold",env,null,null,{sender,letter})
+export function requirePublicUrl(raw) {
+  let parsed
+  try { parsed=new URL(raw) } catch { throw Error("That isn’t a full web address.") }
+  const [,err]=transition(wasm,{kind:"public_url",url:{href:parsed.href,protocol:parsed.protocol,hostname:parsed.hostname}})
+  if(err) throw Error(err)
+  return parsed
+}
