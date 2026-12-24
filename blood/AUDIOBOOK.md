@@ -8,7 +8,7 @@ The source is `codex/tob-657-audiobook-narration`, merged here: `books/src/narra
 | --- | --- | --- |
 | `books` (`narration*.blood`) | `books/src/narration`, `ffi/src/narration.rs` | `books.narration_reading(text, before, after, cast, readings) -> Vec<NarrationPhrase>` with the same records as `ffi/src/narration.rs` |
 | `speech` | `ffi/src/kokoro*`, `NarrationEngine.swift`, the parts of `loqui-g2p` it uses | types and `service Speaker` below |
-| `rendering` | `BookRender.swift`, `BookRenderStore.swift`, `BookRenderCoordinator.swift` | same operations as the Swift coordinator, called from the main thread, state read back as `RenderStatus` |
+| `rendering` | `BookRender.swift`, `BookRenderStore.swift`, `BookRenderCoordinator.swift` | same operations as the Swift coordinator: in-memory reads/flags (`status`, `state_version`, `conditions`, `set_*`, `total_bytes`, `book_ids`, `has_pending_work`) on the main thread; file-touching commands (`restore`, `start`, `pause`, `resume`, `cancel`, `remove`, `use_background_time`, `audio`) in order on one serial background queue with its own `coord.share()`, separate from the worker running `run_worker()` |
 | `app` (`voice_*.blood`, `reader_voice.blood`) | everything under `apple/Inkling/Reader` above, power and background | |
 
 ```blood

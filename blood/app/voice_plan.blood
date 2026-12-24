@@ -75,251 +75,40 @@ pub fn voice_segment_needs_system(v: speech.Voice, spoken: str) -> bool needs { 
     v == .System || voice_is_non_latin(spoken)
 }
 
-/// Pure Blood stand-in behind `books.narration_reading`'s exact signature until the
-/// narration-text lane lands on `t3/blood-audiobook-narration-text-neon`.
-priv fn voice_is_word_byte(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '\'' || b >= 128
-}
-
-priv fn voice_utf16_len(s: str) -> u32 {
-    let bytes = std.bytes.of_str(s)
-    let i = 0u64
-    let n = bytes.len()
-    let units = 0u32
-    while i < n {
-        let b = bytes[i]
-        if b < 0x80u8 { units += 1; i += 1 }
-        else if (b & 0xE0u8) == 0xC0u8 { units += 1; i += 2 }
-        else if (b & 0xF0u8) == 0xE0u8 { units += 1; i += 3 }
-        else { units += 2; i += 4 }
-    }
-    units
-}
-
-priv fn voice_lower_ascii(s: str) -> str {
-    let bytes = std.bytes.of_str(s)
-    let out = std.text.Builder.new()
-    for b in bytes {
-        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
-    }
-    out.finish()
-}
-
-priv fn voice_detect_speaker(sentence: str) -> Option<str> {
-    // Simple explicit English dialogue attribution fallback (e.g. `“...” Finn whispered.` / `“...” said Mr. Bennet.`).
-    let has_quote = sentence.contains("“") || sentence.contains("\"")
-    if !has_quote { return .None }
-    let bytes = std.bytes.of_str(sentence)
-    let close_at: Option<u64> = .None
-    let i = 0u64
-    while i < bytes.len() {
-        if bytes[i] == '"' { close_at = .Some(i + 1) }
-        else if i + 2 < bytes.len() && bytes[i] == 0xE2u8 && bytes[i + 1] == 0x80u8 && bytes[i + 2] == 0x9Du8 {
-            close_at = .Some(i + 3)
-            i += 2
-        }
-        i += 1
-    }
-    let .Some(after_idx) = close_at else { return .None }
-    if after_idx >= sentence.len() { return .None }
-    let tail = sentence[after_idx..sentence.len()].clone()
-    let verbs = ["said", "asked", "replied", "whispered", "murmured", "cried", "answered", "muttered", "called", "added", "continued", "exclaimed"]
-    let tokens: Vec<str> = []
-    let cur = std.text.Builder.new()
-    for b in std.bytes.of_str(tail) {
-        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '.' || b == '\'' || b == '-' {
-            cur.push_byte(b)
-        } else {
-            let tok = cur.finish()
-            if !tok.is_empty() { tokens.push(tok) }
-            cur = std.text.Builder.new()
-        }
-    }
-    let last_tok = cur.finish()
-    if !last_tok.is_empty() { tokens.push(last_tok) }
-    let pronouns = ["he", "she", "they", "i", "we", "you", "it", "the", "a", "an", "his", "her", "their", "my", "this", "that"]
-    for vi in 0u64..tokens.len() {
-        let low = voice_lower_ascii(tokens[vi])
-        let clean = if low.ends_with(".") { low[0..low.len() - 1].clone() } else { low.clone() }
-        let is_verb = false
-        for v in verbs { if clean == v { is_verb = true; break } }
-        if !is_verb { continue }
-        // Try Name before verb (`Finn whispered`) or Name after verb (`said Finn` / `said Mr. Bennet`).
-        let cand = ""
-        if vi > 0 {
-            let prev = tokens[vi - 1]
-            let pb = std.bytes.of_str(prev)
-            if pb.len() > 0 && pb[0] >= 'A' && pb[0] <= 'Z' {
-                let p_clean = if prev.ends_with(".") { prev[0..prev.len() - 1].clone() } else { prev.clone() }
-                let skip = false
-                for pr in pronouns { if voice_lower_ascii(p_clean) == pr { skip = true; break } }
-                if !skip {
-                    if vi >= 2 && (tokens[vi - 2] == "Mr." || tokens[vi - 2] == "Mrs." || tokens[vi - 2] == "Miss" || tokens[vi - 2] == "Dr.") {
-                        cand = "${tokens[vi - 2]} $p_clean"
-                    } else { cand = p_clean }
-                }
-            }
-        }
-        if cand.is_empty() && vi + 1 < tokens.len() {
-            let nxt = tokens[vi + 1]
-            let nb = std.bytes.of_str(nxt)
-            if nb.len() > 0 && nb[0] >= 'A' && nb[0] <= 'Z' {
-                if (nxt == "Mr." || nxt == "Mrs." || nxt == "Miss" || nxt == "Dr.") && vi + 2 < tokens.len() {
-                    let sur = tokens[vi + 2]
-                    let s_clean = if sur.ends_with(".") { sur[0..sur.len() - 1].clone() } else { sur.clone() }
-                    cand = "$nxt $s_clean"
-                } else {
-                    let n_clean = if nxt.ends_with(".") { nxt[0..nxt.len() - 1].clone() } else { nxt.clone() }
-                    let skip = false
-                    for pr in pronouns { if voice_lower_ascii(n_clean) == pr { skip = true; break } }
-                    if !skip { cand = n_clean }
-                }
-            }
-        }
-        if !cand.is_empty() { return .Some(cand) }
-    }
-    .None
-}
-
-priv fn voice_apply_readings(sentence: str, src_base: u32, readings: native.Obj) -> (str, Vec<NarrationSpan>) needs { native.Apple } {
-    let keys = voice_keys(readings)
-    let key_count = voice_count(keys)
-    // Strip U+2063 (skip mask) while tracking exact UTF-16 source and spoken offsets.
-    let raw_bytes = std.bytes.of_str(sentence)
-    let out = std.text.Builder.new()
-    let spans: Vec<NarrationSpan> = []
-    let i = 0u64
-    let n = raw_bytes.len()
-    let src_u16 = src_base
-    let spk_u16 = 0u32
-    while i < n {
-        // Skip U+2063 (E2 81 A3).
-        if i + 2 < n && raw_bytes[i] == 0xE2u8 && raw_bytes[i + 1] == 0x81u8 && raw_bytes[i + 2] == 0xA3u8 {
-            src_u16 += 1
-            i += 3
-            continue
-        }
-        // Check whole-word pronunciation replacements when at a word boundary.
-        let at_start = i == 0 || !voice_is_word_byte(raw_bytes[i - 1])
-        let matched = false
-        if at_start && key_count > 0 && voice_is_word_byte(raw_bytes[i]) {
-            let best_len = 0u64
-            let best_sound = ""
-            for ki in 0u64..key_count {
-                let term = native.text(voice_at(keys, ki))
-                let tlen = term.len()
-                if tlen == 0 || tlen <= best_len || i + tlen > n { continue }
-                let after_ok = i + tlen == n || !voice_is_word_byte(raw_bytes[i + tlen])
-                if !after_ok { continue }
-                let slice = sentence[i..i + tlen].clone()
-                if voice_lower(slice) == voice_lower(term) {
-                    best_len = tlen
-                    best_sound = native.text(node(readings, term))
-                }
-            }
-            if best_len > 0 {
-                let orig = sentence[i..i + best_len].clone()
-                let orig_u16 = voice_utf16_len(orig)
-                let snd_u16 = voice_utf16_len(best_sound)
-                out.push_str(best_sound)
-                spans.push(NarrationSpan {
-                    start: src_u16,
-                    end: src_u16 + orig_u16,
-                    spoken_start: spk_u16,
-                    spoken_end: spk_u16 + snd_u16,
-                    verbatim: false,
-                })
-                src_u16 += orig_u16
-                spk_u16 += snd_u16
-                i += best_len
-                matched = true
-            }
-        }
-        if matched { continue }
-        // Advance one token (word or punctuation/whitespace run) up to next skip mark or word start.
-        let tok_start = i
-        let is_word = voice_is_word_byte(raw_bytes[i])
-        while i < n {
-            if i + 2 < n && raw_bytes[i] == 0xE2u8 && raw_bytes[i + 1] == 0x81u8 && raw_bytes[i + 2] == 0xA3u8 { break }
-            if voice_is_word_byte(raw_bytes[i]) != is_word { break }
-            let b = raw_bytes[i]
-            let step = if b < 0x80u8 { 1u64 } else if (b & 0xE0u8) == 0xC0u8 { 2u64 } else if (b & 0xF0u8) == 0xE0u8 { 3u64 } else { 4u64 }
-            i += std.num.min(step, n - i)
-        }
-        let chunk = sentence[tok_start..i].clone()
-        let chunk_u16 = voice_utf16_len(chunk)
-        out.push_str(chunk)
-        spans.push(NarrationSpan {
-            start: src_u16,
-            end: src_u16 + chunk_u16,
-            spoken_start: spk_u16,
-            spoken_end: spk_u16 + chunk_u16,
-            verbatim: true,
-        })
-        src_u16 += chunk_u16
-        spk_u16 += chunk_u16
-    }
-    (out.finish(), spans)
-}
-
-/// Fallback implementation matching `books.narration_reading`'s record contract.
-/// Replace body with `books.narration_reading(...)` once `t3/blood-audiobook-narration-text-neon` merges.
+/// Delegates directly to `books.narration_reading` (real ported Rust narration engine).
 pub fn voice_narration_reading(text: str, before: str, after: str, cast: bool, readings: native.Obj) -> Vec<NarrationPhrase> needs { native.Apple } {
-    let _ = before.len() + after.len()
-    let ns = native.string(text)
-    let len = native.get(ns, c"length").bits()
-    let phrases: Vec<NarrationPhrase> = []
-    let ws = native.get(native.Apple.cls(c"NSCharacterSet"), c"whitespaceAndNewlineCharacterSet")
-    let inv_ws = native.get(ws, c"invertedSet")
-    let nl = native.get(native.Apple.cls(c"NSCharacterSet"), c"newlineCharacterSet")
-    let pos = 0u64
-    while pos < len {
-        let start = native.Apple.search_range(ns, native.Apple.sel(c"rangeOfCharacterFromSet:options:range:"), inv_ws, 0, native.Range { location: pos, length: len - pos }).location
-        if start >= len { break }
-        let line_end = native.Apple.search_range(ns, native.Apple.sel(c"rangeOfCharacterFromSet:options:range:"), nl, 0, native.Range { location: start, length: len - start }).location
-        if line_end > len { line_end = len }
-        // Split the line into sentences using Swift's sentence boundary regex.
-        let cursor = start
-        while cursor < line_end {
-            let seg_start = native.Apple.search_range(ns, native.Apple.sel(c"rangeOfCharacterFromSet:options:range:"), inv_ws, 0, native.Range { location: cursor, length: line_end - cursor }).location
-            if seg_start >= line_end { break }
-            let cap = std.num.min(line_end, seg_start + 360)
-            let hit = native.Apple.search_range(ns, native.Apple.sel(c"rangeOfString:options:range:"),
-                native.string(r#"[.!?…][”’"»)]?\s+(?=[\p{Lu}“‘"«])"#), 1024,
-                native.Range { location: seg_start, length: cap - seg_start })
-            let seg_end = if hit.location < cap && hit.length > 0 { hit.location + hit.length } else if cap < line_end {
-                let sp = native.Apple.search_range(ns, native.Apple.sel(c"rangeOfCharacterFromSet:options:range:"), ws, 4, native.Range { location: seg_start, length: cap - seg_start }).location
-                if sp > seg_start && sp < cap { sp } else { cap }
-            } else { line_end }
-            // Trim trailing whitespace from spoken span.
-            let trim_end = seg_end
-            while trim_end > seg_start {
-                let ch = native.msg_two(ns, native.Apple.sel(c"substringWithRange:"), native.num(trim_end - 1), native.num(1))
-                let t = native.text(ch)
-                if t == " " || t == "\t" || t == "\r" || t == "\n" { trim_end -= 1 } else { break }
-            }
-            if trim_end > seg_start {
-                let raw = native.text(native.msg_two(ns, native.Apple.sel(c"substringWithRange:"), native.num(seg_start), native.num(trim_end - seg_start)))
-                let (spoken, spans) = voice_apply_readings(raw, seg_start.to_u32(), readings)
-                let trimmed_spoken = voice_trim(spoken)
-                if !trimmed_spoken.is_empty() && !spans.is_empty() {
-                    let speaker = if cast { voice_detect_speaker(raw) } else { Option<str>.None }
-                    let at_para_end = seg_end >= line_end
-                    phrases.push(NarrationPhrase {
-                        spoken,
-                        spans,
-                        speaker,
-                        pace: 1.0f32,
-                        gain_db: 0.0f32,
-                        pause_ms: if at_para_end { 420u32 } else { 220u32 },
-                    })
-                }
-            }
-            cursor = std.num.max(seg_end, seg_start + 1)
+    let map: Map<str, str> = Map.new<str, str>()
+    if readings != native.nil() {
+        let keys = voice_keys(readings)
+        for i in 0u64..voice_count(keys) {
+            let k = native.text(voice_at(keys, i))
+            let v = native.text(node(readings, k))
+            if !k.is_empty() && !v.is_empty() { map.insert(k, v) }
         }
-        pos = std.num.min(len, line_end + 1)
     }
-    phrases
+    let raw = books.narration_reading(text, before, after, cast, map)
+    let out: Vec<NarrationPhrase> = Vec.with_capacity<NarrationPhrase>(raw.len())
+    for ph in move raw {
+        let spans: Vec<NarrationSpan> = Vec.with_capacity<NarrationSpan>(ph.spans.len())
+        for sp in ph.spans {
+            spans.push(NarrationSpan {
+                start: sp.start,
+                end: sp.end,
+                spoken_start: sp.spoken_start,
+                spoken_end: sp.spoken_end,
+                verbatim: sp.verbatim,
+            })
+        }
+        out.push(NarrationPhrase {
+            spoken: ph.spoken,
+            spans,
+            speaker: ph.speaker,
+            pace: ph.pace,
+            gain_db: ph.gain_db,
+            pause_ms: ph.pause_ms,
+        })
+    }
+    out
 }
 
 pub struct VoicePlan {
@@ -409,6 +198,15 @@ priv fn voice_is_all_upper(word: str) -> bool {
     let bs = std.bytes.of_str(word)
     for b in bs { if b >= 'a' && b <= 'z' { return false } }
     true
+}
+
+priv fn voice_lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.text.Builder.new()
+    for b in bytes {
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.finish()
 }
 
 /// Apply Kokoro word stress markup (`[word](+2)` and neighbor `(-1)`) for short
