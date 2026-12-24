@@ -8,7 +8,7 @@ The source is `codex/tob-657-audiobook-narration`, merged here: `books/src/narra
 | --- | --- | --- |
 | `books` (`narration*.blood`) | `books/src/narration`, `ffi/src/narration.rs` | `books.narration_reading(text, before, after, cast, readings) -> Vec<NarrationPhrase>` with the same records as `ffi/src/narration.rs` |
 | `speech` | `ffi/src/kokoro*`, `NarrationEngine.swift`, the parts of `loqui-g2p` it uses | types and `service Speaker` below |
-| `rendering` | `BookRender.swift`, `BookRenderStore.swift`, `BookRenderCoordinator.swift` | same operations as the Swift coordinator: in-memory reads/flags (`status`, `state_version`, `conditions`, `set_*`, `total_bytes`, `book_ids`, `has_pending_work`) on the main thread; file-touching commands (`restore`, `start`, `pause`, `resume`, `cancel`, `remove`, `use_background_time`, `audio`) in order on one serial background queue with its own `coord.share()`, separate from the worker running `run_worker()` |
+| `rendering` | `BookRender.swift`, `BookRenderStore.swift`, `BookRenderCoordinator.swift` | the Swift coordinator's operations, on the threads described under "Threads" |
 | `app` (`voice_*.blood`, `reader_voice.blood`) | everything under `apple/Inkling/Reader` above, power and background | |
 
 ```blood
@@ -27,7 +27,33 @@ pub service Speaker {
 }
 ```
 
-`speech` provides the real layer and a fake one that returns a short silent WAV. Never call `speak` or `rest` on the main thread: `rest` waits for a take in progress.
+`speech` provides the real layer and a fake one that returns a short silent WAV. One thread owns it, because `speak` takes seconds and `rest` waits for a take in progress.
+
+## Threads
+
+`app/voice_book.blood` runs one host per process. Main only puts requests in its inboxes and reads the last status it posted back, so it never waits for a file, the model or the coordinator.
+
+| Thread | Does |
+| --- | --- |
+| commands | everything that reads or writes files, in order: `restore`, `start`, `pause`, `resume`, `cancel`, `remove`, `audio`, and the settings file |
+| worker | `run_worker()`; asks the speech thread for each take |
+| speech | `speak`, for playback, previews and the worker in turn; `rest` once 90 seconds pass without a take |
+| background | `use_background_time`, which returns only when the work or the time runs out, so Pause can't wait behind it |
+| install | downloads the voices |
+| signals | the coordinator's in-memory calls: power, heat, `set_active`, `set_listening`, `end_background_time`, and the status main shows |
+
+```blood
+// main: shows Pause at once, and drops off the request
+voice_book_cmd_pause(db, book_id)
+
+// commands thread
+c.pause(book_id)
+
+// signals thread: once the command is done, the real status replaces what main showed
+let status = c.status(book_id, .Some(fingerprint))
+```
+
+Playback asks the commands thread for a recorded take first, and only then has it made. Both cut the book with `VoicePlan` over the same typeset text and `voice_profile_for`, which is what makes their keys agree. `compare/narration/run.sh` proves it: it records a book, moves the voices away and plays the whole of it.
 
 ONNX Runtime is the one library that stays: it is a binary, like Apple's frameworks, reached through its C API.
 Everything Inkling or a crate does around it (pronunciation, tokens, style mixing, mastering, WAV) is Blood.
