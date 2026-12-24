@@ -93,6 +93,9 @@ pub fn exit_proof(root: native.Obj) -> bool needs { Library,Settings,Events,nati
     let conflict = conflict_proof(root)
     report.push("remote replacement, matching update, blocked write, quit and retry: $conflict\n")
     if !conflict { ok = false }
+    let bg = async_save_proof(root)
+    report.push("background autosave, mid-save edit, list title and leave ordering: $bg\n")
+    if !bg { ok = false }
     let _ = native.msg_two(native.data(report),native.Apple.sel(c"writeToFile:atomically:"),native.string("${directory(db)}/exits.txt"),native.num(1))
     ok
 }
@@ -164,4 +167,30 @@ priv fn conflict_proof(root: native.Obj) -> bool needs { Library,Settings,Events
     if native.msg_three(files,apply,changes,folder,native.nil()).bits() == 0 || !held || !refused { return false }
     dispatch(root,402)
     saved_draft(db,id) == .Some("local again!") && saved_draft(db,old) == .Some("remote") && value(db,"writer.dirty") == 0.0
+}
+
+/// Exercise real GCD background autosaves against concurrent typing, list
+/// updates, and an immediate synchronous leave/flush before the worker replies.
+priv fn async_save_proof(root: native.Obj) -> bool needs { Library,Settings,Events,native.Apple,host.Secrets,std.sys.Clock,std.sys.Fs } {
+    let db = store(root)
+    dispatch(root,400)
+    let editor = node(db,"writer.editor")
+    let id = native.text(node(db,"writer.id"))
+    let rows = native.get(node(db,"items2"),c"count").bits()
+    proof_type(editor,"# Async Title\n\nFirst line",false)
+    writer_save(root)
+    proof_type(editor," more",false)
+    proof_wait(0.75)
+    let expected1 = "# Async Title\n\nFirst line more"
+    if saved_draft(db,id) != .Some(expected1.clone()) || value(db,"writer.dirty") != 0.0 { return false }
+    if native.get(node(db,"items2"),c"count").bits() != rows { return false }
+    if native.text(node(entry(db,2,0),"title")) != "Async Title" { return false }
+    // Start a background save, type again, and leave immediately before it replies.
+    proof_type(editor," inflight",false)
+    writer_save(root)
+    proof_type(editor," leave",false)
+    dispatch(root,1)
+    let expected2 = "${expected1} inflight leave"
+    proof_wait(0.2)
+    value(db,"tab") == 0.0 && saved_draft(db,id) == .Some(expected2) && native.get(node(db,"items2"),c"count").bits() == rows && value(db,"writer.dirty") == 0.0
 }
