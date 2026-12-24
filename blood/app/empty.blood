@@ -1,0 +1,159 @@
+namespace app
+
+pub struct EmptyState {
+    title: str, icon: str, detail: str = "", action: str = "", tag: u64 = 0, id: str = "", draft: bool = false,
+}
+
+pub fn no_results(query: str) -> EmptyState {
+    EmptyState { title:"No Results for “$query”",icon:"magnifyingglass",detail:"Check the spelling or try a new search." }
+}
+
+pub fn empty_section(db:native.Obj) -> EmptyState needs { native.Apple } {
+    let tab = value(db,"tab").to_u64()
+    if node(db,"issue")!=native.nil() { return EmptyState { title:native.text(node(db,"issue")),icon:"exclamationmark.circle" } }
+    if tab==2 && native.get(node(db,"items2"),c"count").bits()==0 {
+        return EmptyState { title:"Nothing written yet",icon:"pencil.line",detail:"Start a new page. Your drafts save automatically as plain Markdown.",action:"New Document",tag:400,id:"start-document",draft:true }
+    }
+    let query = native.text(native.get(node(db,"search"),if native.phone() { c"text" } else { c"stringValue" }))
+    if !query.is_empty() { return no_results(query) }
+    if tab==1 {
+        let filter = value(db,"bookFilter").to_u64()
+        if filter==0 {
+            return EmptyState { title:"Your library is empty",icon:"books.vertical",detail:"Add an EPUB or a PDF with text.",action:"Add a Book",tag:734 }
+        }
+        let show = native.get(node(db,"items1"),c"count").bits()!=0
+        return EmptyState {
+            title:["Nothing in progress","No finished books","No archived books"][filter-1].clone(),
+            icon:["book","checkmark.circle","archivebox"][filter-1].clone(),
+            detail:["Books you start reading appear here until you finish them.","Finish reading a book, or mark one as finished, and it stays here.","Swipe a book to archive it. You can bring it back anytime."][filter-1].clone(),
+            action:if show { "Show All" } else { "" },tag:50,id:"library-show-all",
+        }
+    }
+    if narrowed(db) { return EmptyState { title:"Nothing matches",icon:"line.3.horizontal.decrease",action:"Clear Filters",tag:46,id:"clear-filters" } }
+    let filter = value(db,"filter")
+    if filter==1.0 {
+        return EmptyState { title:"No unfinished articles",icon:"book",detail:"Articles you start reading appear here until you finish them.",action:"Show All",tag:50 }
+    }
+    if filter==2.0 || (filter==0.0 && !signed_in(db)) {
+        return EmptyState { title:"Nothing to read yet",icon:"tray",detail:if native.phone() { "Choose Inkling in the share sheet or save a link here to read offline." } else { "Save a link and it waits here, newest first, until you’re done with it." },action:"Save a Link",tag:40 }
+    }
+    if signed_in(db) { return EmptyState { title:"All caught up",icon:"tray",detail:"New posts from your feeds and newsletters arrive here on sync." } }
+    EmptyState { title:"Newsletters and feeds",icon:"tray",detail:"Sign in with Google in Profile to follow feeds and receive newsletters here.",action:"Open Profile",tag:if native.phone() { 5 } else { 24 } }
+}
+
+pub fn empty_mount(parent:native.Obj) -> native.Obj needs { native.Apple } {
+    let views = native.make(c"NSMutableDictionary")
+    let card = box(views,parent,"card")
+    let _ = image(views,card,"icon","tray",true)
+    for key in ["title","detail"] {
+        let v = label(views,card,key,"")
+        native.set(v,if native.phone() { c"setTextAlignment:" } else { c"setAlignment:" },native.num(1))
+        native.set(v,if native.phone() { c"setNumberOfLines:" } else { c"setMaximumNumberOfLines:" },native.nil())
+        if !native.phone() { native.set(native.get(v,c"cell"),c"setWraps:",native.num(1)) }
+    }
+    views
+}
+
+priv fn empty_label(v:native.Obj,title:str,width:f64) -> f64 needs { native.Apple } {
+    text(v,native.string(title))
+    if title.is_empty() { return 0.0 }
+    if native.phone() {
+        return std.f64.ceil(native.Apple.fit(v,native.Apple.sel(c"sizeThatFits:"),native.Size { w:width,h:4096.0 }).h)
+    }
+    std.f64.ceil(native.Apple.cell_size(native.get(v,c"cell"),native.Apple.sel(c"cellSizeForBounds:"),native.frame(0.0,0.0,width,4096.0)).h)
+}
+
+/// The card belongs to the scrolling document, so it participates in the same
+/// page slide, pull to refresh and keyboard avoidance as populated rows.
+pub fn empty_layout(root:native.Obj,views:native.Obj,r:native.Rect,p:native.Palette,state:EmptyState) -> f64 needs { native.Apple } {
+    let phone = native.phone()
+    let card = node(views,"card")
+    let title = node(views,"title")
+    let detail = node(views,"detail")
+    let icon = node(views,"icon")
+    let w = std.f64.max(1.0,std.f64.min(r.w-(if phone { 66.0 } else { 44.0 }),420.0))
+    let x = (r.w-w)/2.0
+    let large = phone && state.draft
+    let size = if phone { native.scaled_size(if large { 19.0 } else { 15.0 }) } else { 14.0 }
+    style(title,"Inter-SemiBold",if phone { native.scaled_size(19.0) } else { 18.0 },p.ink)
+    style(detail,"Inter-Regular",size,p.muted)
+    let th = empty_label(title,state.title,w)
+    let dh = empty_label(detail,state.detail,w)
+    let symbol = if phone {
+        let cfg = native.Apple.symbol_weight(native.Apple.cls(c"UIImageSymbolConfiguration"),native.Apple.sel(c"configurationWithPointSize:weight:"),if large { 32.0 } else { 36.0 },if large { 5 } else { 3 })
+        native.msg_two(native.Apple.cls(c"UIImage"),native.Apple.sel(c"systemImageNamed:withConfiguration:"),native.string(state.icon),cfg)
+    } else { reader_mac_symbol(state.icon,36.0,-0.4) }
+    native.set(icon,c"setImage:",symbol)
+    native.set(icon,if phone { c"setTintColor:" } else { c"setContentTintColor:" },native.color(p.muted))
+    if phone { native.set(icon,c"setContentMode:",native.num(4)) }
+    let button = node(views,"button")
+    let bh = if phone { std.f64.max(48.0,native.scaled_size(15.0)*1.25+16.0) } else { 34.0 }
+    let gap = if phone { 30.0f64 } else { 18.0 }
+    let height = 61.0+th+(if dh==0.0 { 0.0 } else { 4.0+dh })+(if state.action.is_empty() { 0.0 } else { gap+bh })
+    let total = std.f64.max(r.h,height+16.0)
+    place(card,r.x,r.y,r.w,total)
+    let y = (total-height)/2.0
+    place(icon,r.w/2.0-32.0,y,64.0,46.0)
+    place(title,x,y+61.0,w,th)
+    place(detail,x,y+65.0+th,w,dh)
+    if !state.action.is_empty() {
+        if button==native.nil() {
+            button = native.button(card,native.frame(0.0,0.0,1.0,1.0),"",p.ink,p.surface,"Inter-SemiBold",15.0)
+            native.action(button,root,c"act:")
+            native.put(views,"button",button)
+        }
+        native.set(button,c"setTag:",native.num(state.tag))
+        caption(button,state.action,p.surface)
+        native.identify(button,if state.id.is_empty() { state.action } else { state.id },state.action)
+        if !phone { mac_caption(button,state.action,"Inter-SemiBold",15.0,p.surface) }
+        let _ = native.get(button,c"sizeToFit")
+        let bw = std.f64.min(w,bounds(button).w+40.0)
+        place(button,(r.w-bw)/2.0,y+height-bh,bw,bh)
+        native.fill(button,p.ink,bh/2.0)
+    }
+    hidden(button,state.action.is_empty())
+    total
+}
+
+pub fn list_empty(root:native.Obj,db:native.Obj,p:native.Palette,w:f64,h:f64) -> f64 needs { native.Apple } {
+    let views = node(db,"emptyViews")
+    if views==native.nil() {
+        views = empty_mount(node(db,"doc"))
+        native.put(db,"emptyViews",views)
+    }
+    hidden(node(views,"card"),false)
+    empty_layout(root,views,native.frame(0.0,0.0,w,h),p,empty_section(db))
+}
+
+/// Archive, highlights and sources keep their search fields alive while the
+/// rows below them are filtered. Attach feedback to that same row group.
+pub fn empty_group(f:Form,group:native.Obj,start:f64,key:str,symbol:str) needs { native.Apple } {
+    let views = empty_mount(f.doc)
+    native.Apple.associate(group,native.Apple.sel(c"inkEmpty"),views,1)
+    native.put(views,"key",native.string(key))
+    native.put(views,"symbol",native.string(symbol))
+    save(views,"start",start)
+    save(views,"width",f.w)
+    save(views,"height",value(f.db,"form.viewport"))
+    save(views,"dark",if native.dark(f.p) { 1.0 } else { 0.0 })
+    empty_matches(group,"",native.get(group,c"count").bits()==0)
+}
+
+pub fn empty_matches(group:native.Obj,query:str,empty:bool) needs { native.Apple } {
+    let views = native.Apple.associated(group,native.Apple.sel(c"inkEmpty"))
+    if views==native.nil() { return }
+    hidden(node(views,"card"),!empty)
+    if !empty { return }
+    let key = native.text(node(views,"key"))
+    let state = if key=="notebooks" { EmptyState { title:"No results",icon:"magnifyingglass" } }
+        else if key=="items" || key=="tag" {
+            EmptyState { title:if query.is_empty() && key=="items" { "No saved items here" } else { "No results" },icon:if query.is_empty() { native.text(node(views,"symbol")) } else { "magnifyingglass" } }
+        } else if !query.is_empty() {
+            if key=="archive" { no_results(query) } else { EmptyState { title:"No Results for “$query”",icon:"magnifyingglass" } }
+        } else if key=="archive" {
+            EmptyState { title:"Nothing archived",icon:"archivebox",detail:"Swipe a row, or choose Done at the end of an article, and it moves here." }
+        } else { EmptyState { title:"No highlights yet",icon:"bookmark" } }
+    let y = value(views,"start")
+    let height = if key=="notebooks" { 150.0 } else { value(views,"height")-y }
+    let _ = empty_layout(native.nil(),views,native.frame(0.0,y,value(views,"width"),height),if value(views,"dark")==1.0 { native.DARK } else { native.LIGHT },state)
+}

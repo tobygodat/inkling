@@ -1,93 +1,168 @@
 namespace app
 
+/// Keep the rail and the list mounted as one unit, including during a reversal.
+/// Only the visible panel reserves space in the reading column.
+pub fn panel_visible(db: native.Obj, l: Layout) -> bool needs { native.Apple } {
+    value(db,"sidebarHidden")==0.0 && (value(db,"page")==0.0 || (!l.compact && value(db,"tab")!=2.0))
+}
+pub fn page_left(db: native.Obj,l: Layout) -> f64 needs { native.Apple } {
+    if native.phone() || l.compact || !panel_visible(db,l) { 0.0 } else { l.side+l.list }
+}
+
+pub fn panel_icon(b: native.Obj, name: str, id: str, title: str, size: f64, tint: u64, background: u64) needs { native.Apple } {
+    native.set(b,c"setTitle:",native.string(""))
+    native.set(b,c"setImage:",reader_mac_symbol(name,size,0.0))
+    native.set(b,c"setImagePosition:",native.num(1))
+    native.set(b,c"setContentTintColor:",native.color(tint))
+    native.set(b,c"setToolTip:",native.string(title))
+    native.identify(b,id,title)
+    native.fill(b,background,12.0)
+}
+
+pub fn panel_frame(root: native.Obj,mount: bool,l: Layout,p: native.Palette) needs { native.Apple } {
+    let db = store(root)
+    let panel = if mount { box(db,root,"panel") } else { node(db,"panel") }
+    let layer = native.get(panel,c"layer")
+    native.fill(panel,p.surface,18.0)
+    outline(panel,p.hairline,0.5)
+    native.set(layer,c"setMasksToBounds:",native.nil())
+    native.Apple.float_value(layer,native.Apple.sel(c"setShadowOpacity:"),if native.dark(p) { 0.45f32 } else { 0.16f32 })
+    let _ = native.Apple.scalar(layer,native.Apple.sel(c"setShadowRadius:"),17.0)
+    native.Apple.size(layer,native.Apple.sel(c"setShadowOffset:"),native.Size { w:0.0,h:-10.0 })
+    let show = panel_visible(db,l)
+    let old = frame_of(panel)
+    place(panel,if show { 10.0 } else { -450.0 },10.0,l.list+66.0,l.height-20.0)
+    native.set(panel,c"setAccessibilityHidden:",native.num(if show { 0 } else { 1 }))
+    if !mount && show!=(value(db,"panel.shown")==1.0) {
+        if value(db,"reduced")==1.0 { native.fade(root,native.INKLINGMOTION_REDUCEDDURATION) }
+        else {
+            native.settle(layer,"position.x",old.x-frame_of(panel).x,native.INKLINGMOTION_PLACESPRING)
+            if !l.compact && value(db,"tab")!=2.0 {
+                let delta = (if show { -1.0 } else { 1.0 })*(l.side+l.list)/2.0
+                for key in ["detail","nothingOpen","glass","ask","ask.attach","ask-panel"] {
+                    native.settle(native.get(node(db,key),c"layer"),"position.x",delta,native.INKLINGMOTION_PLACESPRING)
+                }
+            }
+        }
+    }
+    save(db,"panel.shown",if show { 1.0 } else { 0.0 })
+}
+
+pub fn panel_header(db:native.Obj,l:Layout,p:native.Palette) -> f64 needs { native.Apple } {
+    let tab = value(db,"tab").to_u64()
+    let search = value(db,"searching")==1.0
+    let heading = node(db,"page-heading")
+    hidden(heading,search)
+    style(heading,"SourceSerif4-Semibold",22.0,p.ink)
+    baseline(heading,20.0,37.0,l.list-152.0,34.0)
+    let field = node(db,"search")
+    hidden(field,!search)
+    native.set(field,c"setBordered:",native.nil())
+    native.set(field,c"setDrawsBackground:",native.nil())
+    style(field,"Inter-Regular",13.0,p.ink)
+    place(field,25.0,19.0,l.list-161.0,21.0)
+    let plate = node(db,"settings.searchPlate")
+    hidden(plate,!search)
+    native.fill(plate,p.segment,9.0)
+    place(plate,15.0,13.0,l.list-145.0,32.0)
+    let lens = node(db,"panel.search")
+    panel_icon(lens,if search { "xmark" } else { "magnifyingglass" },"panel.search",if search { "Close Search" } else { "Search" },15.0,p.muted,p.surface)
+    place(lens,l.list-124.0,12.0,34.0,34.0)
+    let strip = node(db,"filters")
+    hidden(strip,tab==2)
+    place(strip,19.0,49.0,l.list-38.0,31.0)
+    let books = tab==1
+    native.identify(strip,if books { "library-filter" } else { "inbox-filter" },"")
+    let x = 0.0f64
+    let count = if books { 4u64 } else { 5u64 }
+    let factor = (l.list-38.0)/296.0
+    for i in 0u64..5 {
+        let b = node(db,"word$i")
+        hidden(b,i>=count)
+        if i>=count { continue }
+        let title = if books { ["All","Reading","Finished","Archived"][i].clone() } else { ["All","In progress","Saved","Newsletters","Feeds"][i].clone() }
+        let id = if books { ["all","reading","finished","archived"][i].clone() } else { ["all","progress","saved","newsletters","feeds"][i].clone() }
+        let width = factor*(if books { [22.0f64,52.0,52.0,55.0][i] } else { [19.0f64,67.0,38.0,72.0,36.0][i] })
+        let selected = value(db,if books { "bookFilter" } else { "filter" })==i.to_f64()
+        place(b,x-4.0,0.0,width+8.0,27.0)
+        native.fill(b,p.surface,0.0)
+        native.identify(b,if books { "library-filter-$id" } else { "inbox-filter-$id" },title)
+        mac_caption(b,title,if selected { "Inter-SemiBold" } else { "Inter-Medium" },11.5*factor,if selected { p.ink } else { p.muted })
+        if selected {
+            let line = node(db,"underline")
+            let old = frame_of(line)
+            place(line,x,27.0,width,2.0)
+            native.fill(line,p.ink,1.0)
+            if old.h==2.0 && old.x!=x && value(db,"panel.filterTab")==tab.to_f64() {
+                if value(db,"reduced")==1.0 { native.fade(strip,0.15) }
+                else { native.settle(native.get(line,c"layer"),"position.x",old.x-x+(old.w-width)/2.0,0.30) }
+            }
+        }
+        x += width+factor*(if books { 115.0/3.0 } else { 16.0 })
+    }
+    save(db,"panel.filterTab",tab.to_f64())
+    let start = if tab==2 { 58.0f64 } else { 87.0 }
+    save(db,"start",start)
+    start
+}
+
 pub fn sidebar(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs { native.Apple } {
     let db = store(root)
     let bar = node(db,"tab-bar")
-    let bg = if native.dark(p) { 0x141415u64 } else { 0xFAFAFAu64 }
+    let panel = node(db,"panel")
     let selected = value(db,"tab").to_u64()
     if mount {
-        let _ = button(root,bar,"account.banner","Sync stopped",799)
+        native.add(panel,bar)
+        let _ = button(root,panel,"account.banner","Sync stopped",799)
         let _ = button(root,root,"toggleSidebar","",70)
-        let _ = image(db,node(db,"toggleSidebar"),"toggleIcon","sidebar.left",true)
+        let _ = button(root,panel,"panel.hide","",70)
         for i in 0u64..3 {
-            let id = ["tab-inbox","tab-library","tab-writing"][i].clone()
-            let name = ["Inbox","Library","Writing"][i].clone()
-            let row = button(root,bar,id,"",i+1)
-            native.identify(row,id,name)
-            let _ = image(db,row,"sideIcon$i",["tray","books.vertical","pencil.line"][i],true)
-            let _ = label(db,row,"sideTitle$i",name)
-            let badge = label(db,row,"badge$i","")
-            native.set(badge,c"setAlignment:",native.num(2))
+            let _ = button(root,bar,["tab-inbox","tab-library","tab-writing"][i],"",i+1)
         }
-        for key in ["sidebarRule","listRule"] { let _ = box(db,root,key) }
         let glass = native.glass(native.frame(0.0,0.0,100.0,44.0))
         native.add(root,glass)
         native.put(db,"glass",glass)
         let ask = button(root,root,"ask","",4)
         native.set(ask,c"setAlignment:",native.nil())
-        let _ = image(db,ask,"attachIcon","paperclip",true)
-        native.set(ask,c"setFont:",measured_font("Inter-Regular",14.0))
-        let _ = native.Apple.scalar(glass,native.Apple.sel(c"setCornerRadius:"),22.0)
+        let _ = native.Apple.scalar(glass,native.Apple.sel(c"setCornerRadius:"),23.0)
     }
     let toggle = node(db,"toggleSidebar")
-    native.identify(toggle,"toggleSidebar","Toggle Sidebar")
-    hidden(toggle,l.compact)
-    place(toggle,if l.side > 0.0 { l.side-42.0 } else { 78.0 },8.0,36.0,36.0)
-    native.fill(toggle,bg,18.0)
-    alpha(toggle,if native.get(native.get(root,c"window"),c"isKeyWindow").bits() == 0 { 0.52 } else { 1.0 })
-    place(node(db,"toggleIcon"),8.0,8.0,20.0,20.0)
-    native.set(node(db,"toggleIcon"),c"setContentTintColor:",native.color(p.ink))
-    hidden(bar,!l.compact && l.side == 0.0)
-    native.fill(bar,bg,0.0)
-    let banner = node(db,"account.banner")
-    hidden(banner,l.compact || value(db,"account.stopped") == 0.0)
-    native.identify(banner,"sync-stopped-banner","Sync stopped")
-    place(banner,8.0,l.height-48.0,l.side-16.0,38.0)
-    native.fill(banner,bg,0.0)
-    mac_caption(banner,"●  Sync stopped","Inter-Medium",12.0,p.ink)
+    hidden(toggle,panel_visible(db,l))
+    place(toggle,90.0,14.0,34.0,34.0)
+    panel_icon(toggle,"sidebar.left","toggleSidebar","Show Sidebar",16.0,p.muted,p.ground)
+    let hide = node(db,"panel.hide")
+    place(hide,l.list+18.0,12.0,34.0,34.0)
+    panel_icon(hide,"sidebar.left","toggleSidebar","Hide Sidebar",16.0,p.muted,p.surface)
+    let add = node(db,"add")
+    place(add,l.list-86.0,12.0,34.0,34.0)
+    panel_icon(add,if selected==2 { "square.and.pencil" } else { "plus" },if selected==2 { "new-document" } else { "add" },["Save Link","Add Book","New Document"][selected],16.0,p.muted,p.surface)
+    hidden(node(db,"search"),value(db,"searching")==0.0)
+    hidden(node(db,"settings.searchPlate"),value(db,"searching")==0.0)
+    hidden(node(db,"divider"),true)
+    place(bar,12.0,value(db,"start")+10.0,48.0,140.0)
+    hidden(bar,false)
+    native.fill(bar,p.surface,0.0)
     for i in 0u64..3 {
-        let row = node(db,["tab-inbox","tab-library","tab-writing"][i])
-        let w = if l.compact { l.width/4.0 } else { l.side-26.0 }
-        let h = if l.compact { 44.0 } else { 32.0 }
-        place(row,if l.compact { i.to_f64()*w } else { 18.0 },if l.compact { 8.0 } else { 52.0+i.to_f64()*32.0 },w,h)
-        native.fill(row,if selected != i { bg } else if native.dark(p) { 0x383839 } else { 0xdddddd },8.0)
-        let icon = node(db,"sideIcon$i")
-        place(icon,8.0,(h-18.0)/2.0,20.0,18.0)
-        native.set(icon,c"setContentTintColor:",native.color(p.ink))
-        let title = node(db,"sideTitle$i")
-        let badge = node(db,"badge$i")
-        let count = native.get(node(db,"items$i"),c"count").bits()
-        text(badge,native.string(if count == 0 { "" } else { "$count" }))
-        style(title,"Inter-Regular",13.0,p.muted)
-        style(badge,"Inter-Regular",11.0,p.muted)
-        // One line high each, since a row counts up from its bottom edge.
-        place(title,34.0,(h-16.0)/2.0,w-86.0,16.0)
-        let active = native.get(native.get(root,c"window"),c"isKeyWindow").bits() != 0
-        alpha(title,if active { 1.0 } else { 0.54 })
-        alpha(badge,if active { 1.0 } else { 0.54 })
-        place(badge,w-50.0,(h-14.0)/2.0,40.0,14.0)
+        let id = ["tab-inbox","tab-library","tab-writing"][i].clone()
+        let row = node(db,id)
+        place(row,3.0,i.to_f64()*48.0,42.0,42.0)
+        panel_icon(row,["tray","books.vertical","pencil.line"][i],id,["Inbox","Library","Writing"][i],17.0,if selected==i { p.ink } else { p.muted },if selected==i { p.ground } else { p.surface })
+        native.set(row,c"setAccessibilityValue:",native.number(if selected==i { 1.0 } else { 0.0 }))
     }
-    for key in ["sidebarRule","listRule"] {
-        let rule = node(db,key)
-        hidden(rule,l.compact)
-        place(rule,if key == "sidebarRule" { l.side-1.0 } else { l.side+l.list },0.0,1.0,l.height)
-        native.fill(rule,p.hairline,0.0)
-    }
-    let left = l.side+l.list
-    let width = if l.compact { l.width/4.0 } else { std.f64.min(620.0,l.width-left-48.0) }
-    let x = if l.compact { l.width-width } else { left+(l.width-left-width)/2.0 }
+    let banner = node(db,"account.banner")
+    hidden(banner,value(db,"account.stopped")==0.0)
+    native.identify(banner,"sync-stopped-banner","Sync stopped")
+    place(banner,66.0,l.height-(if l.compact { 126.0 } else { 65.0 }),l.list-16.0,38.0)
+    native.fill(banner,p.surface,8.0)
+    mac_caption(banner,"●  Sync stopped","Inter-Medium",12.0,p.ink)
+    let left = page_left(db,l)
+    let width = std.f64.min(460.0,l.width-left-48.0)
     let ask = node(db,"ask")
-    for key in ["glass","ask"] { place(node(db,key),x,l.height-if l.compact { 52.0 } else { 60.0 },width,44.0) }
+    for key in ["glass","ask"] {
+        place(node(db,key),(l.width+left-width)/2.0,l.height-68.0,width,46.0)
+        native.fill(node(db,key),p.surface,23.0)
+    }
     native.appearance(node(db,"glass"),native.dark(p))
-    native.fill(node(db,"glass"),if native.dark(p) { 0x29292a } else { 0xededed },22.0)
-    let title = native.text(node(node(db,"loaded"),"title"))
-    let prompt = if !l.compact && value(db,"tab") == 2.0 && value(db,"page") != 0.0 { "Ask about this draft" } else if l.compact || title.is_empty() || value(db,"page") == 0.0 { "Ask" } else { "Ask about $title" }
-    let icon = node(db,"attachIcon")
-    place(icon,14.0,12.0,18.0,20.0)
-    native.set(icon,c"setContentTintColor:",native.color(p.ink))
-    mac_caption(ask,"          $prompt","Inter-Regular",14.0,p.ink)
-    native.set(ask,c"setContentTintColor:",native.color(p.ink))
-    // NSGlassEffectView can flatten to white when composited offscreen.
-    // The button itself must provide contrast with the label in either mode.
-    native.fill(ask,if native.dark(p) { 0x29292a } else { 0xededed },22.0)
+    outline(ask,p.hairline,0.5)
+    mac_caption(ask,"          Ask","Inter-Regular",14.0,p.ink)
 }
