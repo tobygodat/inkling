@@ -1,5 +1,40 @@
 namespace app
 
+pub fn phone_bottom(root:native.Obj,db:native.Obj,safe:f64) -> f64 needs { native.Apple } {
+    if value(db,"asking")==0.0 && value(db,"motion.composing")==1.0 { return safe }
+    if node(db,"ask.keyboard")!=native.nil() { return std.f64.max(safe,value(db,"ask.keyboard")) }
+    let guide = native.get(root,c"keyboardLayoutGuide")
+    return std.f64.max(safe,native.Apple.bounds(guide,native.Apple.sel(c"layoutFrame")).h)
+}
+
+// The guide can report the old frame all the way through the keyboard rise.
+// Use the announced destination for Ask and Save Link, then hand back to the guide.
+pub fn ask_keyboard(root:native.Obj,note:native.Obj) needs { native.Apple,Library } {
+    let db = store(root)
+    if native.text(native.get(note,c"name"))=="UIKeyboardWillChangeFrameNotification" {
+        if value(db,"asking")==0.0 && value(db,"adding")==0.0 && node(db,"ask.keyboard")==native.nil() { return }
+        let info = native.get(note,c"userInfo")
+        let end = node(info,"UIKeyboardFrameEndUserInfoKey")
+        let dur = value(info,"UIKeyboardAnimationDurationUserInfoKey")
+        if end==native.nil() || dur<=0.0 { return }
+        let r = native.Apple.bounds(end,native.Apple.sel(c"CGRectValue"))
+        save(db,"ask.keyboard",std.f64.max(0.0,bounds(root).h-r.y))
+        save(db,"ask.kbDur",dur)
+    } else {
+        forget(db,"ask.keyboard")
+        forget(db,"ask.kbDur")
+    }
+    // UIKeyboardWillChangeFrameNotification runs inside UIKit's keyboard
+    // animation block. Disable implicit UIView frame animations around layout
+    // so newly unhidden controls never fly in from stale frames and our spring
+    // never doubles UIKit's curve.
+    let ui = native.Apple.cls(c"UIView")
+    let anim = native.get(ui,c"areAnimationsEnabled").bits()!=0
+    if anim { native.set(ui,c"setAnimationsEnabled:",native.nil()) }
+    defer { if anim { native.set(ui,c"setAnimationsEnabled:",native.num(1)) } }
+    refresh(root,false)
+}
+
 /// Keep the panel mounted for the return trip. Only the model state
 /// participates in hit testing and VoiceOver, even during a reversal.
 pub fn ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs { native.Apple } {
@@ -32,7 +67,9 @@ pub fn ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs { nati
     if open && !was && adding==0.0 && node(db,"ask.token")==native.nil() {
         let field = node(db,"ask.field")
         if phone {
-            if value(db,"page")==0.0 || value(db,"tab")==2.0 { let _ = native.get(field,c"becomeFirstResponder") }
+            if (value(db,"page")==0.0 || value(db,"tab")==2.0) && native.get(field,c"isFirstResponder").bits()==0 {
+                let _ = native.get(field,c"becomeFirstResponder")
+            }
         } else if !native.snapshots() && native.get(node(db,"ask.transcript"),c"isHidden").bits()!=0 {
             native.set(native.get(field,c"window"),c"makeFirstResponder:",field)
         }
@@ -63,23 +100,43 @@ pub fn ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs { nati
         if open && changed && was { native.fade(panel,if still { 0.15 } else { 0.30 }) }
         return
     }
-    // The keyboard layout guide also changes interactively. Only settle a
-    // keyboard change inside UIKit's scheduled animation, never during a drag.
-    let keyboard = native.Apple.d(native.Apple.cls(c"UIView"),native.Apple.sel(c"inheritedAnimationDuration"))>0.0 && old.h!=now.h
-    let dy = if toggled && open { l.foot-now.y } else { old.y-now.y }
+    let keyboard = node(db,"ask.keyboard")!=native.nil()
+    let root = native.get(panel,c"superview")
+    let safe = native.Apple.bounds(root,native.Apple.sel(c"safeAreaInsets")).w
+    let base_foot = bounds(root).h-safe-60.0
+    let dy = if toggled && open { base_foot-now.y } else { old.y-now.y }
     if !toggled && !changed && (!keyboard || dy==0.0) { return }
     if still {
         if !toggled { native.fade(panel,0.15) }
         return
     }
-    native.settle(layer,"position.y",dy,0.30)
-    native.settle(node(db,"ask.fade"),"position.y",dy,0.30)
-    if !toggled { native.settle(native.get(node(db,"line"),c"layer"),"position.y",dy,0.30) }
-    if changed && !toggled { native.fade(panel,0.30) }
+    // Never stack an additive spring on top of UIKit's own keyboard animation.
+    let inherited = native.Apple.d(native.Apple.cls(c"UIView"),native.Apple.sel(c"inheritedAnimationDuration"))>0.0
+    let kb_dur = value(db,"ask.kbDur")
+    let duration = if keyboard && kb_dur>0.0 { std.f64.min(0.30,std.f64.max(0.20,kb_dur)) } else if keyboard { 0.25 } else { 0.30 }
+    save(db,"motion.askDur",duration)
+    if !inherited {
+        native.settle(layer,"position.y",dy,duration)
+        native.settle(node(db,"ask.fade"),"position.y",dy,duration)
+        if !toggled { native.settle(native.get(node(db,"line"),c"layer"),"position.y",dy,duration) }
+    }
     if open && toggled {
         for key in ["ask.transcript","ask.s0","ask.s1","ask.s2","ask.s3","ask.s4","ask.s5","ask.field","ask.placeholder","ask.b3"] {
             let wait = if key=="ask.field" || key=="ask.placeholder" || key=="ask.b3" { 0.05 } else { 0.10 }
             native.glide(native.get(node(db,key),c"layer"),"opacity",-1.0,0.30,0.0,wait)
+        }
+    }
+    if changed && !toggled {
+        // Crossfading the moving panel prints the old composer above the new sheet.
+        // Fade only the arriving mode's controls inside the sliding panel.
+        if adding>0.0 {
+            for key in ["ask.heading","ask.b4","ask.b5","ask.search"] {
+                native.settle(native.get(node(db,key),c"layer"),"opacity",-1.0,0.15)
+            }
+        } else {
+            for key in ["ask.field","ask.placeholder","ask.b3","ask.model","ask.b0","ask.b2"] {
+                native.settle(native.get(node(db,key),c"layer"),"opacity",-1.0,0.15)
+            }
         }
     }
 }
