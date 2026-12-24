@@ -154,6 +154,8 @@ pub fn voice_launch() needs { native.Apple, std.sys.Env, BookAudioEvents } {
     native.put(hub, "source", voice_dict())
     // Main alone uses this one.
     native.put(hub, "main", voice_dict())
+    // The overnight task. It can expire on any thread, so every use holds its lock.
+    native.put(hub, "night", voice_dict())
     let flags = node(node(hub, "signals"), "flags")
     // An iPhone launched for overnight work isn't in use.
     save(flags, "active", if native.phone() { 0.0 } else { 1.0 })
@@ -359,12 +361,15 @@ layer BookDisk: rendering.Storage needs { native.Apple } {
     fn free_space(path: str) -> Option<i64> {
         let pool = native.pool()
         defer native.Apple.pop(pool)
-        let key = "NSURLVolumeAvailableCapacityForImportantUsageKey"
-        let found = native.msg_two(native.file(path), native.Apple.sel(c"resourceValuesForKeys:error:"),
-            native.send(native.Apple.cls(c"NSArray"), c"arrayWithObject:", native.string(key)), native.nil())
-        let n = node(found, key)
-        if n == native.nil() { return .None }
-        .Some(native.get(n, c"longLongValue").bits().to_i64())
+        // Zero is also how a volume without purgeable space answers the first question.
+        for key in ["NSURLVolumeAvailableCapacityForImportantUsageKey", "NSURLVolumeAvailableCapacityKey"] {
+            let found = native.msg_two(native.file(path), native.Apple.sel(c"resourceValuesForKeys:error:"),
+                native.send(native.Apple.cls(c"NSArray"), c"arrayWithObject:", native.string(key)), native.nil())
+            let n = node(found, key)
+            let space = if n == native.nil() { 0i64 } else { native.get(n, c"longLongValue").bits().to_i64() }
+            if space > 0 || (n != native.nil() && key == "NSURLVolumeAvailableCapacityKey") { return .Some(space) }
+        }
+        .None
     }
     fn exclude_from_backup(path: str) fails { std.sys.IoError } {
         let pool = native.pool()
@@ -430,7 +435,7 @@ pub fn book_host_run(hub: native.Obj) needs { native.Apple, std.sys.Fs, std.sys.
         if value(hub, "silent") == 1.0 {
             provide { speech.FakeSpeaker } { book_host(hub) }
         } else {
-            provide { speech.RealSpeaker(speech.default_directory(), speech.default_resources()) } { book_host(hub) }
+            provide { speech.RealSpeaker("${native.text(node(hub, "base"))}/InklingVoices/kokoro-v1", speech.default_resources()) } { book_host(hub) }
         }
     }
 }
@@ -601,8 +606,6 @@ priv fn book_signals(hub: native.Obj, c: rendering.Coordinator, mut seen: (u64, 
     while value(flags, "dirty") == 0.0 { let _ = native.get(lock, c"wait") }
     save(flags, "dirty", 0.0)
     let stop = value(flags, "stop") == 1.0
-    let end = value(flags, "end") == 1.0
-    save(flags, "end", 0.0)
     let done = value(flags, "done")
     let open_id = native.text(node(flags, "open_id"))
     let open_print = native.text(node(flags, "open_print"))
@@ -612,7 +615,8 @@ priv fn book_signals(hub: native.Obj, c: rendering.Coordinator, mut seen: (u64, 
     let _ = native.get(lock, c"unlock")
     if stop { return false }
     apply_signals(hub, c)
-    if end { c.end_background_time() }
+    // On every pass, since the time can run out just before `use_background_time` starts.
+    if signalled_on(hub, "expired") && !signalled_on(hub, "active") { c.end_background_time() }
     if download > 0 && pack_cancelled(hub) {
         host.Http.close(download)
         let lock = inbox_open(box)
@@ -826,6 +830,14 @@ pub fn voice_conditions_note(move target: native.Obj, move cmd: native.Obj, move
     }
 }
 
+priv fn voice_night_running() -> bool needs { native.Apple } {
+    let night = node(voice_hub(), "night")
+    let _ = native.Apple.enter(night)
+    let running = node(night, "task") != native.nil()
+    let _ = native.Apple.exit(night)
+    running
+}
+
 priv fn voice_on_mains() -> bool needs { native.Apple } {
     let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), c"environment")
     // A headless Simulator has no battery to plug in.
@@ -835,7 +847,7 @@ priv fn voice_on_mains() -> bool needs { native.Apple } {
     if !native.phone() { return native.Apple.on_mains() != 0 }
     let battery = native.get(native.get(native.Apple.cls(c"UIDevice"), c"currentDevice"), c"batteryState").bits()
     // A background task that requires power is proof of it before the battery has reported.
-    battery == 2 || battery == 3 || (battery != 1 && node(node(voice_hub(), "main"), "task") != native.nil())
+    battery == 2 || battery == 3 || (battery != 1 && voice_night_running())
 }
 
 /// Also when the app comes forward, since a suspended app misses notifications.
@@ -920,7 +932,10 @@ pub fn voice_overnight(move task: native.Obj) {
         let pool = native.pool()
         defer native.Apple.pop(pool)
         let hub = voice_hub()
-        native.put(node(hub, "main"), "task", task)
+        let night = node(hub, "night")
+        let _ = native.Apple.enter(night)
+        native.put(night, "task", task)
+        let _ = native.Apple.exit(night)
         native.set(task, c"setExpirationHandler:", native.Apple.auto(native.Apple.paint_block(task, BookAudioEvents.bg_expire())))
         voice_conditions_refresh()
         signal(hub, "expired", voice_bool(false))
@@ -938,7 +953,6 @@ pub fn voice_overnight_expired(move task: native.Obj) {
         defer native.Apple.pop(pool)
         let hub = voice_hub()
         signal(hub, "expired", voice_bool(true))
-        signal(hub, "end", native.number(1.0))
         // The first of the work and the expiry to get here completes the task. This one can come on
         // any thread, and the system stops the app soon after.
         voice_overnight_done(task, false)
@@ -946,11 +960,11 @@ pub fn voice_overnight_expired(move task: native.Obj) {
 }
 
 priv fn voice_overnight_done(task: native.Obj, success: bool) needs { native.Apple } {
-    let main = node(voice_hub(), "main")
-    let _ = native.Apple.enter(main)
-    let current = node(main, "task") == task
-    if current { reader_drop(main, "task") }
-    let _ = native.Apple.exit(main)
+    let night = node(voice_hub(), "night")
+    let _ = native.Apple.enter(night)
+    let current = node(night, "task") == task
+    if current { reader_drop(night, "task") }
+    let _ = native.Apple.exit(night)
     if !current { return }
     native.set(task, c"setTaskCompletedWithSuccess:", native.num(if success { 1 } else { 0 }))
     if success { voice_conditions_refresh() }

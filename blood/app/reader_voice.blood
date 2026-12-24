@@ -123,6 +123,13 @@ pub fn reader_voice_methods(cls: native.Obj) -> bool needs { native.Apple, Reade
         && native.method(cls, c"audioPlayerDecodeErrorDidOccur:error:", VoicePlaybackEvents.player_err(), c"v@:@@")
 }
 
+/// Keeps time while the page scrolls, which the run loop's default mode does not.
+priv fn voice_timer(root: native.Obj, seconds: f64, action: std.ffi.CStr, repeats: bool) -> native.Obj needs { native.Apple } {
+    let t = native.Apple.timer(native.Apple.cls(c"NSTimer"), native.Apple.sel(c"timerWithTimeInterval:target:selector:userInfo:repeats:"), seconds, root, native.Apple.sel(action), native.nil(), repeats)
+    let _ = native.msg_two(native.get(native.Apple.cls(c"NSRunLoop"), c"mainRunLoop"), native.Apple.sel(c"addTimer:forMode:"), t, native.string("kCFRunLoopCommonModes"))
+    t
+}
+
 pub fn voice_silent() -> bool needs { native.Apple } {
     if native.snapshots() { return true }
     let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), c"environment")
@@ -636,7 +643,7 @@ pub fn voice_audition_play(root: native.Obj, take: speech.Take, id: str) needs {
         native.put(db, "voice.auditionSynth", synth)
         save(db, "voice.auditionPrep", 0.0)
         native.set(synth, c"speakUtterance:", u)
-        let t = native.Apple.timer(native.Apple.cls(c"NSTimer"), native.Apple.sel(c"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:"), 0.12, root, native.Apple.sel(c"voiceAuditionTick:"), native.nil(), true)
+        let t = voice_timer(root, 0.12, c"voiceAuditionTick:", true)
         native.put(db, "voice.auditionTimer", t)
         return
     }
@@ -676,7 +683,7 @@ pub fn voice_audition_delivered(root: native.Obj, job: native.Obj) needs { nativ
         refresh(root, false)
         return
     }
-    let t = native.Apple.timer(native.Apple.cls(c"NSTimer"), native.Apple.sel(c"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:"), 0.08, root, native.Apple.sel(c"voiceAuditionTick:"), native.nil(), true)
+    let t = voice_timer(root, 0.08, c"voiceAuditionTick:", true)
     native.put(db, "voice.auditionTimer", t)
     refresh(root, false)
 }
@@ -781,7 +788,11 @@ priv fn reader_cue(db: native.Obj, start: u64, length: u64, follow: bool) needs 
     let v = node(db, "reader")
     if v == native.nil() { return }
     let rects = voice_cue_lines(v, db, start, length)
-    if rects.is_empty() { return }
+    if rects.is_empty() {
+        let _ = native.get(node(db, "reader.cue"), c"removeFromSuperview")
+        reader_drop(db, "reader.cue")
+        return
+    }
     let min_x = rects[0].x
     let min_y = rects[0].y
     let max_x = rects[0].x + rects[0].w
@@ -929,6 +940,7 @@ pub fn reader_voice_delivery(root: native.Obj, data: native.Obj) needs { native.
             location: value(data, "reader.start").to_u64(),
             length: value(data, "reader.length").to_u64(),
         }
+        if word.length == 0 || word.location + word.length > native.get(native.string(seg.spoken), c"length").bits() { return }
         let mapped = voice_segment_source_range(seg, word)
         s.cue = .Some(mapped)
         voice_save(db, s)
@@ -943,7 +955,7 @@ pub fn reader_voice_delivery(root: native.Obj, data: native.Obj) needs { native.
     reader_drop(db, "reader.utterance")
     if !voice_silent() && value(db, "reader.speech") == 1.0 && seg.take.pause_ms > 0 {
         let secs = seg.take.pause_ms.to_f64() / 1000.0 / voice_speed(db)
-        let t = native.Apple.timer(native.Apple.cls(c"NSTimer"), native.Apple.sel(c"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:"), secs, root, native.Apple.sel(c"voiceGap:"), native.nil(), false)
+        let t = voice_timer(root, secs, c"voiceGap:", false)
         native.put(db, "voice.gapTimer", t)
     } else {
         voice_advance(root)
