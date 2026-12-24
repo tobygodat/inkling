@@ -188,12 +188,30 @@ priv fn place_mac(v: native.Obj, x: f64, y: f64, w: f64, h: f64) needs { native.
     let _ = native.Apple.rect(v, native.Apple.sel(c"setFrame:"), native.frame(x, top, std.f64.max(0.0, w), std.f64.max(0.0, h)))
 }
 
+/// Each symbol is made once, on the main thread, and shared.
 pub fn reader_mac_symbol(name: str, point_size: f64, weight: f64) -> native.Obj needs { native.Apple } {
+    let cls = native.Apple.cls(c"NSImage")
+    let made = native.Apple.associated(cls, native.Apple.sel(c"inkSymbols"))
+    if made == native.nil() {
+        made = native.make(c"NSMutableDictionary")
+        native.Apple.associate(cls, native.Apple.sel(c"inkSymbols"), made, 1)
+    }
+    let key = "$name $point_size $weight"
+    let old = node(made, key)
+    if old != native.nil() { return old }
     let img = native.msg_two(native.Apple.cls(c"NSImage"), native.Apple.sel(c"imageWithSystemSymbolName:accessibilityDescription:"), native.string(name), native.nil())
     if img == native.nil() { return img }
     let cfg = native.Apple.mono(native.Apple.cls(c"NSImageSymbolConfiguration"), native.Apple.sel(c"configurationWithPointSize:weight:"), point_size, weight)
     let styled = native.send(img, c"imageWithSymbolConfiguration:", cfg)
-    if styled != native.nil() { styled } else { img }
+    if styled == native.nil() { styled = img }
+    native.put(made, key, styled)
+    styled
+}
+
+/// Give a button or image view its symbol, unless it has it.
+pub fn mac_symbol(v: native.Obj, name: str, point_size: f64, weight: f64) needs { native.Apple } {
+    let img = reader_mac_symbol(name, point_size, weight)
+    if native.get(v, c"image") != img { native.set(v, c"setImage:", img) }
 }
 
 pub fn reader_mac_register(cls: native.Obj) -> bool needs { native.Apple, ReaderMacEvents } {
@@ -542,7 +560,7 @@ pub fn reader_mac_toolbar(root: native.Obj, page: native.Obj, l: Layout, p: nati
     place(archive,offset+highlights_x+48.0,16.0,36.0,36.0)
     let contents = node(db, "reader.contents")
     hidden(contents, !many)
-    native.set(contents, c"setImage:", reader_mac_symbol("list.bullet", 16.0, 0.0))
+    mac_symbol(contents, "list.bullet", 16.0, 0.0)
     native.set(contents, c"setContentTintColor:", native.color(p.muted))
     native.fill(contents, p.surface, 18.0)
     native.identify(contents, "contents", "Contents")
@@ -555,7 +573,7 @@ pub fn reader_mac_toolbar(root: native.Obj, page: native.Obj, l: Layout, p: nati
 
     let appearance = node(db, "appearance")
     native.set(appearance, c"setTitle:", native.string(""))
-    native.set(appearance, c"setImage:", reader_mac_symbol("textformat.size", 16.0, 0.0))
+    mac_symbol(appearance, "textformat.size", 16.0, 0.0)
     native.set(appearance, c"setImagePosition:", native.num(1))
     native.set(appearance, c"setContentTintColor:", native.color(p.muted))
     native.fill(appearance, p.surface, 18.0)
@@ -577,11 +595,11 @@ pub fn reader_mac_toolbar(root: native.Obj, page: native.Obj, l: Layout, p: nati
     native.set(highlights, c"setAccessibilityValue:", native.string("$marks"))
     native.set(highlights, c"setToolTip:", native.string("Highlights"))
     let hi_icon = node(db, "readerIcon1")
-    native.set(hi_icon, c"setImage:", reader_mac_symbol("highlighter", 16.0, 0.0))
+    mac_symbol(hi_icon, "highlighter", 16.0, 0.0)
     native.set(hi_icon, c"setContentTintColor:", native.color(p.muted))
     place_mac(hi_icon, 7.0, 7.0, 22.0, 22.0)
     let chevron = node(db, "reader.highlightChevron")
-    native.set(chevron, c"setImage:", reader_mac_symbol("chevron.down", 7.5, 0.3))
+    mac_symbol(chevron, "chevron.down", 7.5, 0.3)
     native.set(chevron, c"setContentTintColor:", native.color(p.muted))
     place_mac(chevron, 30.0, 13.0, 10.0, 10.0)
     voice_mac_motion(db,before)
