@@ -2,13 +2,14 @@ import CryptoKit
 import Foundation
 
 public enum NarrationVoice: String, Identifiable, CaseIterable, Sendable {
-    case system, heart = "af_heart", michael = "am_michael", bella = "af_bella"
+    case system, inkling, heart = "af_heart", michael = "am_michael", bella = "af_bella"
     case sarah = "af_sarah", fenrir = "am_fenrir"
 
     public var id: String { rawValue }
     public var title: String {
         switch self {
         case .system: "System"
+        case .inkling: "Inkling"
         case .heart: "Heart"
         case .michael: "Michael"
         case .bella: "Bella"
@@ -71,6 +72,7 @@ public actor NarrationEngine {
 
     private let directory: URL
     private var model: Kokoro?
+    private var styles: [NarrationVoice: Data] = [:]
     private var installing = false
     private var release: Task<Void, Never>?
     private var recent: [(voice: NarrationVoice, text: String, data: Data)] = []
@@ -129,13 +131,36 @@ public actor NarrationEngine {
 
     private func clear() {
         model = nil
+        styles.removeAll()
         recent.removeAll()
         release = nil
     }
 
+    /// Interpolate the embeddings for every sentence length once per session.
+    /// Both source voices share the same US English phoneme inventory.
+    private func style(for voice: NarrationVoice) throws -> Data {
+        if let existing = styles[voice] { return existing }
+        let data: Data
+        if voice == .inkling {
+            let heart = try style(for: .heart)
+            let bella = try style(for: .bella)
+            let values: [Float] = heart.withUnsafeBytes { a in
+                bella.withUnsafeBytes { b in
+                    zip(a.bindMemory(to: Float.self), b.bindMemory(to: Float.self)).map { $0 * 0.65 + $1 * 0.35 }
+                }
+            }
+            data = values.withUnsafeBytes { Data($0) }
+        } else {
+            guard let asset = Self.voices[voice] else { throw VoiceError.unavailable }
+            data = try asset.verified(at: directory.appending(path: asset.name))
+        }
+        styles[voice] = data
+        return data
+    }
+
     public func synthesize(_ text: String, voice: NarrationVoice) throws -> Data {
         try Task.checkCancellation()
-        guard let asset = Self.voices[voice] else { throw VoiceError.unavailable }
+        guard voice != .system else { throw VoiceError.unavailable }
         release?.cancel()
         defer {
             release = Task { [weak self] in
@@ -150,7 +175,7 @@ public actor NarrationEngine {
             model = try Kokoro.open(path: file.path)
         }
         try Task.checkCancellation()
-        let style = try asset.verified(at: directory.appending(path: asset.name))
+        let style = try style(for: voice)
         guard let model else { throw VoiceError.unavailable }
         let data = try model.speak(text: text, voice: style)
         try Task.checkCancellation()

@@ -123,7 +123,8 @@ final class NarrationPlan {
             guard let first = phrase.spans.first, let last = phrase.spans.last else { return nil }
             let range = NSRange(location: span.location + Int(first.start), length: Int(last.end - first.start))
             let heading = text.attribute(.narrationHeading, at: range.location, effectiveRange: nil) != nil
-            let pause = complete && index == phrases.count - 1 ? (heading ? 0.55 : 0.22) : 0
+            let paragraphEnd = complete && index == phrases.count - 1
+            let pause = paragraphEnd ? (heading ? 0.55 : 0.28) : 0.10
             return NarrationSegment(range: range, spoken: phrase.spoken, pause: pause, spans: phrase.spans)
         }
     }

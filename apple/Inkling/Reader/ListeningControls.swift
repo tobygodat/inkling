@@ -240,7 +240,7 @@ struct VoiceSettings: View {
                     .accessibilityIdentifier("cancel-voice-download")
             }
         } else if voice.installed {
-            Text("Kokoro’s English voices are available offline.")
+            Text("Five English voices and the Inkling blend are available offline.")
                 .font(.inter(.small))
                 .foregroundStyle(Color(palette.muted))
             Button("Remove downloaded voices") { removing = true }
