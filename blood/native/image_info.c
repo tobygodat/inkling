@@ -72,13 +72,16 @@ void ink_watch_mains(void (*call)(void *), void *context) { (void)call; (void)co
 #if TARGET_OS_OSX
 int ink_voiceover(void) { return 0; }
 void ink_screen_changed(void) {}
+void ink_focus(void *view) { (void)view; }
 unsigned long long ink_tab_bar_trait(void) { return 0; }
 #else
 extern _Bool UIAccessibilityIsVoiceOverRunning(void);
 extern void UIAccessibilityPostNotification(unsigned int notification, void *argument);
 extern const unsigned int UIAccessibilityScreenChangedNotification;
+extern const unsigned int UIAccessibilityLayoutChangedNotification;
 extern const unsigned long long UIAccessibilityTraitTabBar;
 int ink_voiceover(void) { return UIAccessibilityIsVoiceOverRunning(); }
 void ink_screen_changed(void) { UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, 0); }
+void ink_focus(void *view) { UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, view); }
 unsigned long long ink_tab_bar_trait(void) { return UIAccessibilityTraitTabBar; }
 #endif
