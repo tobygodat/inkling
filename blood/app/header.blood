@@ -91,14 +91,12 @@ pub fn header(root: native.Obj, mount: bool, l: Layout, p: native.Palette, secti
         let nav = native.get(native.get(root,c"nextResponder"),c"navigationController")
         let bar = native.get(nav,c"navigationBar")
         if native.text(node(db,"section")) != section { native.put(db,"section",native.string(section)) }
-        nav_items(db,value(db,"target") == 1.0)
+        nav_items(db,bar_page(db))
         reader_header_sync(root)
         // A navigation item title makes UIKit synthesize a second static
         // heading even with a custom titleView. Name the bar itself instead.
         if bar != native.nil() && route(root).is_empty() {
-            let pin = value(db,"pin").to_u64()
-            let (title,_,_) = shortcut(native.text(node(db,"pin$pin")))
-            native.set(bar,c"setAccessibilityIdentifier:",if value(db,"target") == 1.0 { native.nil() } else { native.string(if pin == 0 { section.clone() } else { title }) })
+            bar_name(db,bar)
         }
     }
     let search = node(db, "search")
@@ -416,7 +414,8 @@ pub fn reader_header_sync(root: native.Obj) needs { native.Apple } {
     let name = native.text(node(item, "title"))
     let headed = if loaded { value(db, "reader.headed") } else if article && value(item, "chapter") == 0.0 && value(item, "fraction") == 0.0 { 0.0 } else { 1.0 }
     // The place sits where the title will be until the headline has gone under the bar.
-    alpha(node(db, "reader.placeTitle"), headed)
+    // A title on its way there is drawn by the flight.
+    alpha(node(db, "reader.placeTitle"), if node(db, "flight") != native.nil() { 0.0 } else { headed })
     let _ = native.msg_two(native.get(node(db, "reader.placeRow"), c"layer"), native.Apple.sel(c"setValue:forKeyPath:"), native.number(-9.0 * (1.0 - headed)), native.string("transform.translation.y"))
     let has_marks = loaded && value(m, "reader.marks") > 0.0
     let avail = bounds(v).w
@@ -475,6 +474,12 @@ pub fn reader_chrome_sync(root: native.Obj) needs { native.Apple } {
     if bar != native.nil() { native.fill(bar, chrome.ground, 0.0) }
 }
 
+pub fn bar_name(db: native.Obj,bar: native.Obj) needs { native.Apple } {
+    let pin = value(db,"pin").to_u64()
+    let (title,_,_) = shortcut(native.text(node(db,"pin$pin")))
+    native.set(bar,c"setAccessibilityIdentifier:",if bar_page(db) { native.nil() } else if pin == 0 { node(db,"section") } else { native.string(title) })
+}
+
 /// UIKit owns the bar and its interactive push/pop stack. The page transition
 /// changes only the root navigation item, leaving Profile and Sources alone.
 pub fn nav_items(db: native.Obj, page: bool) needs { native.Apple } {
@@ -505,7 +510,10 @@ pub fn nav_items(db: native.Obj, page: bool) needs { native.Apple } {
     if page {
         native.set(item,c"setRightBarButtonItems:",native.nil())
         let look = node(db,"reader.barLook")
-        native.set(item,c"setRightBarButtonItem:",if look != native.nil() { look } else { node(db,"lookItem") })
+        let right=native.make(c"NSMutableArray")
+        native.set(right,c"addObject:",if look != native.nil() { look } else { node(db,"lookItem") })
+        if node(db,"voice.bar")!=native.nil() { native.set(right,c"addObject:",node(db,"voice.bar")) }
+        native.set(item,c"setRightBarButtonItems:",right)
     } else {
         let tab = value(db,"tab")
         let buttons = node(db,"listButtons")

@@ -1,33 +1,174 @@
 namespace app
 
 pub fn swipe_actions(root: native.Obj,row: native.Obj) needs { native.Apple } {
-    for i in 1u64..3 {
-        let gesture = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UISwipeGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),root,native.Apple.sel(c"rowSwipe:")))
-        native.set(gesture,c"setDirection:",native.num(i))
-        native.set(row,c"addGestureRecognizer:",gesture)
+    let cell = native.get(row,c"superview")
+    let pan = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIPanGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),root,native.Apple.sel(c"rowSwipe:")))
+    native.Apple.associate(pan,native.Apple.sel(c"inkSwipeRow"),row,1)
+    native.set(pan,c"setDelegate:",root)
+    native.set(cell,c"addGestureRecognizer:",pan)
+}
+
+/// Put an open row back. A row that is being bound to another item has no
+/// time to slide.
+pub fn close_reveal(db:native.Obj,sliding:bool) needs { native.Apple } {
+    let action = node(db,"profile.reveal")
+    if action==native.nil() { return }
+    let cell = native.get(action,c"superview")
+    let layer = native.get(cell,c"layer")
+    let r = bounds(cell)
+    let _ = native.Apple.rect(cell,native.Apple.sel(c"setBounds:"),native.frame(0.0,0.0,r.w,r.h))
+    if !sliding { native.rest(layer,"bounds.origin.x") }
+    else if value(db,"reduced")!=0.0 { native.fade(cell,native.INKLINGMOTION_REDUCEDDURATION) }
+    else { native.settle(layer,"bounds.origin.x",r.x,native.INKLINGMOTION_PLACESPRING) }
+    drop_reveal(db,sliding)
+}
+
+priv fn drop_reveal(db:native.Obj,later:bool) needs { native.Apple } {
+    for key in ["profile.reveal","swipe.plate"] {
+        let v = node(db,key)
+        if v==native.nil() { continue }
+        if later {
+            native.set(v,c"setUserInteractionEnabled:",native.nil())
+            native.set(v,c"setAccessibilityElementsHidden:",native.num(1))
+            native.Apple.later(v,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.45)
+        } else { let _ = native.get(v,c"removeFromSuperview") }
+        forget(db,key)
     }
 }
+
+/// Where the row is for a finger this far along. Past the button the archive
+/// side goes on to a full swipe, and the other side pulls back harder and harder.
+pub fn swipe_depth(raw: f64,w: f64,full: bool) -> f64 {
+    if raw <= 0.0 { return 0.0 }
+    if raw <= w || full { return raw }
+    w+w*(1.0-1.0/((raw-w)*0.55/w+1.0))
+}
+test "an open row resists past its button unless a full swipe acts" {
+    assert swipe_depth(-20.0,112.0,true) == 0.0
+    assert swipe_depth(80.0,112.0,false) == 80.0
+    assert swipe_depth(300.0,112.0,true) == 300.0
+    let past = swipe_depth(300.0,159.0,false)
+    assert past > 159.0 && past < 230.0
+}
+
+// Each action lives just outside the resting bounds. Move the viewport,
+// leaving the text layout, row frame and scroll view's vertical pan alone.
 pub fn row_swipe(root: native.Obj,gesture: native.Obj) needs { native.Apple } {
     let db = store(root)
-    let tag = native.get(native.get(gesture,c"view"),c"tag").bits()
+    let cell = native.get(gesture,c"view")
+    let state = native.get(gesture,c"state").bits()
+    let layer = native.get(cell,c"layer")
+    let r = bounds(cell)
+    let delta = native.Apple.point(gesture,native.Apple.sel(c"translationInView:"),root).w
+    let speed = native.Apple.point(gesture,native.Apple.sel(c"velocityInView:"),root).w
+    if state==1 {
+        if native.get(node(db,"profile.reveal"),c"superview")!=cell {
+            close_reveal(db,true)
+            let row = native.Apple.associated(gesture,native.Apple.sel(c"inkSwipeRow"))
+            mount_reveal(root,row,if delta==0.0 { speed<0.0 } else { delta<0.0 })
+        }
+        let shown = native.get(layer,c"presentationLayer")
+        save(db,"swipe.start",if shown==native.nil() { r.x } else { bounds(shown).x })
+        native.rest(layer,"bounds.origin.x")
+        native.rest(native.get(node(db,"swipe.plate"),c"layer"),"bounds.size.width")
+        native.rest(native.get(node(db,"swipe.plate"),c"layer"),"position.x")
+        save(db,"swipe.armed",0.0)
+    }
+    let action = node(db,"profile.reveal")
+    if native.get(action,c"superview")!=cell { return }
+    let w = bounds(action).w
+    let side = if frame_of(action).x<0.0 { -1.0 } else { 1.0 }
+    let full = side>0.0
+    let still = value(db,"reduced")!=0.0
+    let depth = if still { (if state<=2 { return } else { std.f64.max(0.0,(value(db,"swipe.start")-delta)*side) }) }
+        else { swipe_depth((value(db,"swipe.start")-delta)*side,w,full) }
+    let armed = full && !still && depth>r.w*0.6
+    if state<=2 {
+        let _ = native.Apple.rect(cell,native.Apple.sel(c"setBounds:"),native.frame(depth*side,0.0,r.w,r.h))
+        swipe_plate(db,action,depth,r.w)
+        if armed != (value(db,"swipe.armed")==1.0) { save(db,"swipe.armed",if armed { 1.0 } else { 0.0 }); impact(0.6) }
+        return
+    }
+    // Speed in the direction that opens the row.
+    let push = -speed*side
+    let acts = state==3 && armed && push > -300.0
+    let open = if state>3 { value(db,"swipe.start")*side/w>0.5 } else { (depth+push*0.08)/w>0.45 }
+    let target = if acts { r.w } else if open { w } else { 0.0 }
+    let _ = native.Apple.rect(cell,native.Apple.sel(c"setBounds:"),native.frame(target*side,0.0,r.w,r.h))
+    if still { native.fade(cell,native.INKLINGMOTION_REDUCEDDURATION) }
+    else {
+        native.glide(layer,"bounds.origin.x",(depth-target)*side,native.INKLINGMOTION_PLACESPRING,if state==3 { -speed } else { 0.0 },0.0)
+        let plate = node(db,"swipe.plate")
+        let was = bounds(plate).w
+        swipe_plate(db,action,target,r.w)
+        if target>0.0 {
+            native.settle(native.get(plate,c"layer"),"bounds.size.width",was-bounds(plate).w,native.INKLINGMOTION_PLACESPRING)
+            native.settle(native.get(plate,c"layer"),"position.x",(was-bounds(plate).w)*side/2.0,native.INKLINGMOTION_PLACESPRING)
+        }
+    }
+    if acts {
+        native.set(action,c"setUserInteractionEnabled:",native.nil())
+        native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"act:"),action,0.2)
+    } else if target==0.0 { drop_reveal(db,true) }
+}
+
+/// An archived row stays as it is while the rows below close over it.
+pub fn swipe_leave(db:native.Obj) needs { native.Apple } {
+    let action = node(db,"profile.reveal")
+    if action==native.nil() || value(db,"reduced")!=0.0 { return }
+    let cell = native.get(action,c"superview")
+    let parent = native.get(cell,c"superview")
+    let copy = leaving_page(cell)
+    if copy==native.nil() || parent!=node(db,"doc") { return }
+    let _ = native.msg_two(parent,native.Apple.sel(c"insertSubview:atIndex:"),copy,native.nil())
+    alpha(copy,0.0)
+    native.settle(native.get(copy,c"layer"),"opacity",1.0,native.INKLINGMOTION_PLACESPRING)
+}
+
+/// The action's color goes on under it as the row is pulled further.
+priv fn swipe_plate(db:native.Obj,action:native.Obj,depth:f64,row:f64) needs { native.Apple } {
+    let a = frame_of(action)
+    let w = std.f64.max(a.w,depth)
+    place(node(db,"swipe.plate"),if a.x<0.0 { -w } else { row },a.y,w,a.h)
+}
+
+priv fn mount_reveal(root:native.Obj,row:native.Obj,archive:bool) needs { native.Apple } {
+    let db = store(root)
+    let tag = native.get(row,c"tag").bits()
     let tab = value(db,"tab").to_u64()
-    if tag != 757 && (tag < 1000 || tab > 1) { return }
-    let _ = native.get(node(db,"profile.reveal"),c"removeFromSuperview")
-    let item = if tag == 757 { native.Apple.associated(native.get(gesture,c"view"),native.Apple.sel(c"inkArchive")) } else { entry(db,tab,tag-1000) }
+    let p = if value(db,"night") == 1.0 { native.DARK } else { native.LIGHT }
+    let cell = native.get(row,c"superview")
+    native.set(cell,c"setClipsToBounds:",native.num(1))
+    if tag != 757 && tab==2 {
+        let draft = native.Apple.associated(row,native.Apple.sel(c"writerItem"))
+        if draft==native.nil() || !archive { return }
+        let action = button(root,cell,"profile.reveal","Delete",404)
+        native.Apple.associate(action,native.Apple.sel(c"writerItem"),draft,1)
+        tint(action,p,true)
+        place(action,bounds(row).w,(bounds(row).h-48.0)/2.0,80.0,48.0)
+        mount_plate(db,cell,action,p.segment)
+        return
+    }
+    if tag != 757 && tag < 1000 { return }
+    let item = if tag == 757 { native.Apple.associated(row,native.Apple.sel(c"inkArchive")) } else { entry(db,tab,tag-1000) }
     if item == native.nil() { return }
-    let archive = native.get(gesture,c"direction").bits() == 2
     if !archive && (tab != 1 || value(item,"archived") > 0.0) { return }
     let title = if archive { if value(item,"archived") == 0.0 { "Archive" } else { "Bring Back" } }
         else if value(item,"progress") >= 0.98 { "Mark as Unread" } else { "Mark as Finished" }
-    let row = native.get(gesture,c"view")
-    let p = if value(db,"night") == 1.0 { native.DARK } else { native.LIGHT }
-    let w = if archive { 112.0 } else { 159.0 }
+    let w:f64 = if archive { 112.0 } else { 159.0 }
     let b = button(root,native.get(row,c"superview"),"profile.reveal",title,if archive { 643 } else { 644 })
     native.Apple.associate(b,native.Apple.sel(c"inkValue"),node(item,"id"),1)
-    place(b,if archive { bounds(row).w-w } else { 0.0 },0.0,w,bounds(row).h)
-    native.fill(b,p.ink,8.0)
+    place(b,if archive { bounds(row).w } else { -w },0.0,w,bounds(row).h)
+    mount_plate(db,cell,b,p.ink)
     let _ = native.msg_two(b,native.Apple.sel(c"setTitleColor:forState:"),native.color(p.ground),native.nil())
-    native.animate(native.get(b,c"layer"),"opacity",0.0,1.0,0.12,false)
+}
+priv fn mount_plate(db:native.Obj,cell:native.Obj,action:native.Obj,color:u64) needs { native.Apple } {
+    let plate = box(db,cell,"swipe.plate")
+    let _ = native.msg_two(cell,native.Apple.sel(c"insertSubview:belowSubview:"),plate,action)
+    native.set(plate,c"setUserInteractionEnabled:",native.nil())
+    native.fill(plate,color,8.0)
+    native.set(action,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+    swipe_plate(db,action,0.0,bounds(cell).w)
 }
 pub fn show_undo(root: native.Obj) needs { native.Apple } {
     let db = store(root)
@@ -99,6 +240,7 @@ pub fn archive_entry(f: Form,item: native.Obj,h: f64) needs { native.Apple } {
     if phone {
         native.set(open,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
         native.Apple.associate(open,native.Apple.sel(c"inkArchive"),item,1)
+        press_events(f.root,open)
         hold(f.root,open)
         swipe_actions(f.root,open)
     } else {

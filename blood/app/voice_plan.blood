@@ -1,0 +1,547 @@
+/// Windowed, line-anchored narration planner and speaker scanner.
+/// Ported from `apple/Inkling/Reader/NarrationPlan.swift` and `NarrationBook.swift`.
+namespace app
+
+/// Half-open UTF-16 ranges, relative to the input excerpt and the spoken utterance.
+@derive(Copy, Eq, Show)
+pub struct NarrationSpan {
+    pub start: u32
+    pub end: u32
+    pub spoken_start: u32
+    pub spoken_end: u32
+    pub verbatim: bool
+}
+
+/// One directed phrase returned by `narration_reading`.
+@derive(Eq, Show)
+pub struct NarrationPhrase {
+    pub spoken: str
+    pub spans: Vec<NarrationSpan>
+    pub speaker: Option<str>
+    pub pace: f32
+    pub gain_db: f32
+    pub pause_ms: u32
+}
+
+/// One playable narration segment anchored in the rendered attributed text.
+pub struct VoiceSegment {
+    pub range: VoiceSpan
+    pub spoken: str
+    pub speaker: Option<str>
+    pub take: speech.Take
+    pub spans: Vec<NarrationSpan>
+    pub needs_system: bool
+}
+
+/// Keep a synthesized word's cue on the whole printed token until its expansion is read.
+pub fn voice_segment_source_range(seg: VoiceSegment, word: VoiceSpan) -> VoiceSpan {
+    if seg.spans.is_empty() || word.length == 0 { return seg.range }
+    let first = seg.spans[0]
+    let last = seg.spans[seg.spans.len() - 1]
+    if word.location >= last.spoken_end.to_u64() || word.length > last.spoken_end.to_u64() - word.location {
+        return seg.range
+    }
+    let left_idx: Option<u64> = .None
+    let right_idx: Option<u64> = .None
+    let word_end = word.location + word.length
+    for i in 0u64..seg.spans.len() {
+        let sp = seg.spans[i]
+        if left_idx is .None && sp.spoken_end.to_u64() > word.location { left_idx = .Some(i) }
+        if sp.spoken_start.to_u64() < word_end { right_idx = .Some(i) }
+    }
+    let .Some(li) = left_idx else { return seg.range }
+    let .Some(ri) = right_idx else { return seg.range }
+    let left = seg.spans[li]
+    let right = seg.spans[ri]
+    if left.start > right.start || seg.range.location < first.start.to_u64() { return seg.range }
+    let origin = seg.range.location - first.start.to_u64()
+    let start = origin + left.start.to_u64()
+    let end = origin + right.end.to_u64()
+    if left.verbatim && word.location > left.spoken_start.to_u64() {
+        start += word.location - left.spoken_start.to_u64()
+    }
+    if right.verbatim && right.spoken_end.to_u64() > word_end {
+        let trim = right.spoken_end.to_u64() - word_end
+        if end > start + trim { end -= trim }
+    }
+    if end <= start { seg.range } else { VoiceSpan { location: start, length: end - start } }
+}
+
+priv fn voice_is_non_latin(spoken: str) -> bool needs { native.Apple } {
+    voice_matches(spoken, r#"[\p{Letter}&&[^\p{Latin}]]"#)
+}
+
+pub fn voice_segment_needs_system(v: speech.Voice, spoken: str) -> bool needs { native.Apple } {
+    v == .System || voice_is_non_latin(spoken)
+}
+
+/// Delegates directly to `books.narration_reading` (real ported Rust narration engine).
+pub fn voice_narration_reading(text: str, before: str, after: str, cast: bool, readings: native.Obj) -> Vec<NarrationPhrase> needs { native.Apple } {
+    let map: Map<str, str> = Map.new<str, str>()
+    if readings != native.nil() {
+        let keys = voice_keys(readings)
+        for i in 0u64..voice_count(keys) {
+            let k = native.text(voice_at(keys, i))
+            let v = native.text(node(readings, k))
+            if !k.is_empty() && !v.is_empty() { map.insert(k, v) }
+        }
+    }
+    let raw = books.narration_reading(text, before, after, cast, map)
+    let out: Vec<NarrationPhrase> = Vec.with_capacity<NarrationPhrase>(raw.len())
+    for ph in move raw {
+        let spans: Vec<NarrationSpan> = Vec.with_capacity<NarrationSpan>(ph.spans.len())
+        for sp in ph.spans {
+            spans.push(NarrationSpan {
+                start: sp.start,
+                end: sp.end,
+                spoken_start: sp.spoken_start,
+                spoken_end: sp.spoken_end,
+                verbatim: sp.verbatim,
+            })
+        }
+        out.push(NarrationPhrase {
+            spoken: ph.spoken,
+            spans,
+            speaker: ph.speaker,
+            pace: ph.pace,
+            gain_db: ph.gain_db,
+            pause_ms: ph.pause_ms,
+        })
+    }
+    out
+}
+
+pub struct VoicePlan {
+    pub text: native.Obj
+    pub words: native.Obj
+    pub profile: native.Obj
+    pub cached: Vec<VoiceSegment>
+    pub win_loc: u64
+    pub win_len: u64
+    pub line_loc: u64
+    pub line_len: u64
+    pub content_end: u64
+}
+
+pub fn voice_plan_new(text: native.Obj, profile: native.Obj) -> VoicePlan needs { native.Apple } {
+    VoicePlan {
+        text,
+        words: native.get(text, c"string"),
+        profile,
+        cached: [],
+        win_loc: 0,
+        win_len: 0,
+        line_loc: 0,
+        line_len: 0,
+        content_end: 0,
+    }
+}
+
+priv fn voice_in_range(pos: u64, loc: u64, len: u64) -> bool {
+    len > 0 && pos >= loc && pos < loc + len
+}
+
+priv fn voice_boundary(words: native.Obj, line_loc: u64, content_end: u64, pos: u64) -> u64 needs { native.Apple } {
+    if pos == line_loc { return pos }
+    if pos >= content_end { return content_end }
+    let probe_loc = if pos >= 512 { pos - 512 } else { 0 }
+    let probe_len = pos - probe_loc
+    let sent = native.Apple.search_range(words, native.Apple.sel(c"rangeOfString:options:range:"),
+        native.string(r#"[.!?…][”’"»)]?\s+(?=[\p{Lu}“‘"«])"#), 1024,
+        native.Range { location: probe_loc, length: probe_len })
+    if sent.location < content_end && sent.length > 0 { return sent.location + sent.length }
+    let ws = native.get(native.Apple.cls(c"NSCharacterSet"), c"whitespaceCharacterSet")
+    let sp = native.Apple.search_range(words, native.Apple.sel(c"rangeOfCharacterFromSet:options:range:"),
+        ws, 4, native.Range { location: probe_loc, length: probe_len })
+    if sp.location < content_end && sp.length > 0 { return sp.location + sp.length }
+    native.Apple.composed(words, native.Apple.sel(c"rangeOfComposedCharacterSequenceAtIndex:"), pos).location
+}
+
+priv fn voice_masked(text: native.Obj, words: native.Obj, loc: u64, len: u64) -> str needs { native.Apple } {
+    if len == 0 { return "" }
+    let line = native.Apple.auto(native.get(native.msg_two(words, native.Apple.sel(c"substringWithRange:"), native.num(loc), native.num(len)), c"mutableCopy"))
+    let i = loc
+    let end = loc + len
+    while i < end {
+        let run = native.Range { location: i, length: 1 }
+        let attrs = native.Apple.reader_attributes(text, native.Apple.sel(c"attributesAtIndex:effectiveRange:"), i, mut run)
+        let stop = std.num.min(end, run.location + run.length)
+        if stop <= i { stop = i + 1 }
+        let part_len = stop - i
+        let link = node(attrs, "NSLink")
+        let scheme = if link != native.nil() { native.text(native.get(link, c"scheme")) } else { "" }
+        let is_own = scheme == "inkling-chapter" || scheme == "inkling-done" || scheme == "inkling-finish" || scheme == "inkling-location"
+        let control = node(attrs, "NSAttachment") != native.nil() || is_own
+        let skip = node(attrs, "InklingNarrationSkip") != native.nil() || scheme == "inkling-note"
+        if control || skip {
+            let ch = if control { "\n" } else { "\u{2063}" }
+            let rep = std.text.Builder.new()
+            for _ in 0u64..part_len { rep.push_str(ch) }
+            let _ = native.msg_three(line, native.Apple.sel(c"replaceCharactersInRange:withString:"),
+                native.num(i - loc), native.num(part_len), native.string(rep.finish()))
+        }
+        i = stop
+    }
+    native.text(line)
+}
+
+priv fn voice_is_ascii_letters(word: str) -> bool {
+    let bs = std.bytes.of_str(word)
+    if bs.is_empty() { return false }
+    for b in bs {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return false }
+    }
+    true
+}
+
+priv fn voice_is_all_upper(word: str) -> bool {
+    let bs = std.bytes.of_str(word)
+    for b in bs { if b >= 'a' && b <= 'z' { return false } }
+    true
+}
+
+priv fn voice_lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.text.Builder.new()
+    for b in bytes {
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.finish()
+}
+
+/// Apply Kokoro word stress markup (`[word](+2)` and neighbor `(-1)`) for short
+/// italic/bold runs without altering the page or system utterances.
+priv fn voice_stressed(text: native.Obj, narrator_voice: speech.Voice, spoken: str, spans: [NarrationSpan], origin: u64) -> str needs { native.Apple } {
+    if narrator_voice == .System || spans.is_empty() { return spoken.clone() }
+    let first = spans[0]
+    let last = spans[spans.len() - 1]
+    let range_loc = origin + first.start.to_u64()
+    let range_end = origin + last.end.to_u64()
+    let has_stress = false
+    let probe = range_loc
+    while probe < range_end {
+        let run = native.Range { location: probe, length: 1 }
+        let attrs = native.Apple.reader_attributes(text, native.Apple.sel(c"attributesAtIndex:effectiveRange:"), probe, mut run)
+        if node(attrs, "InklingNarrationStress") != native.nil() { has_stress = true; break }
+        let nxt = run.location + run.length
+        probe = if nxt > probe { nxt } else { probe + 1 }
+    }
+    if !has_stress { return spoken.clone() }
+
+    let line = native.Apple.auto(native.get(native.string(spoken), c"mutableCopy"))
+    let punct = native.get(native.Apple.cls(c"NSCharacterSet"), c"punctuationCharacterSet")
+    let locs: Vec<u64> = []
+    let lens: Vec<u64> = []
+    let words: Vec<str> = []
+    let focused: Vec<bool> = []
+    for sp in spans {
+        if !sp.verbatim { continue }
+        let off = sp.spoken_start.to_u64()
+        let slen = sp.spoken_end.to_u64() - off
+        if slen == 0 { continue }
+        let tok_ns = native.msg_two(line, native.Apple.sel(c"substringWithRange:"), native.num(off), native.num(slen))
+        let word_ns = native.send(tok_ns, c"stringByTrimmingCharactersInSet:", punct)
+        let word = native.text(word_ns)
+        if word.is_empty() || !voice_is_ascii_letters(word) || (word.len() > 1 && voice_is_all_upper(word)) { continue }
+        let found = native.Apple.search_range(tok_ns, native.Apple.sel(c"rangeOfString:options:range:"), word_ns, 0, native.Range { location: 0, length: slen })
+        if found.location >= slen { continue }
+        let at_idx = origin + sp.start.to_u64() + found.location
+        let attr = native.msg_three(text, native.Apple.sel(c"attribute:atIndex:effectiveRange:"), native.string("InklingNarrationStress"), native.num(at_idx), native.nil())
+        locs.push(off + found.location)
+        lens.push(found.length)
+        words.push(word)
+        focused.push(attr != native.nil())
+    }
+    let softer: Vec<bool> = []
+    for _ in 0u64..words.len() { softer.push(false) }
+    let stop_words = ["the", "was", "and", "for", "but", "are"]
+    for i in 0u64..words.len() {
+        if !focused[i] { continue }
+        let cands: Vec<u64> = []
+        if i + 1 < words.len() { cands.push(i + 1) }
+        if i >= 1 { cands.push(i - 1) }
+        if i + 2 < words.len() { cands.push(i + 2) }
+        if i >= 2 { cands.push(i - 2) }
+        for j in cands.view_of() {
+            if focused[j] || words[j].len() < 3 { continue }
+            let lw = voice_lower_ascii(words[j])
+            let is_stop = false
+            for sw in stop_words { if lw == sw { is_stop = true; break } }
+            if is_stop { continue }
+            let lo = std.num.min(i, j)
+            let hi = std.num.max(i, j)
+            let gap_start = locs[lo] + lens[lo]
+            let gap_end = locs[hi]
+            if gap_end > gap_start {
+                let p_hit = native.Apple.search_range(line, native.Apple.sel(c"rangeOfCharacterFromSet:options:range:"), punct, 0, native.Range { location: gap_start, length: gap_end - gap_start })
+                if p_hit.location < gap_end { continue }
+            }
+            softer[j] = true
+            break
+        }
+    }
+    let idx = words.len()
+    while idx > 0 {
+        idx -= 1
+        if focused[idx] || softer[idx] {
+            let tag = if focused[idx] { "+2" } else { "-1" }
+            let rep = "[${words[idx]}]($tag)"
+            let _ = native.msg_three(line, native.Apple.sel(c"replaceCharactersInRange:withString:"),
+                native.num(locs[idx]), native.num(lens[idx]), native.string(rep))
+        }
+    }
+    native.text(line)
+}
+
+priv fn voice_plan_segments(plan: VoicePlan, loc: u64, len: u64, complete: bool) -> Vec<VoiceSegment> needs { native.Apple } {
+    let total = native.get(plan.words, c"length").bits()
+    let b_loc = if loc >= 480 { loc - 480 } else { 0 }
+    let b_len = loc - b_loc
+    let a_loc = loc + len
+    let a_len = if total > a_loc { std.num.min(480u64, total - a_loc) } else { 0 }
+    let narrator_dict = node(plan.profile, "narrator")
+    let narrator_voice = voice_named(native.text(node(narrator_dict, "voice")))
+    let narrator_design = voice_design(node(narrator_dict, "design"))
+    let cast = node(plan.profile, "cast")
+    let uses_cast = value(cast, "enabled") == 1.0 && narrator_voice != .System
+    let readings = node(plan.profile, "readings")
+    let phrases = voice_narration_reading(
+        voice_masked(plan.text, plan.words, loc, len),
+        voice_masked(plan.text, plan.words, b_loc, b_len),
+        voice_masked(plan.text, plan.words, a_loc, a_len),
+        uses_cast,
+        readings,
+    )
+    let out: Vec<VoiceSegment> = []
+    let count = phrases.len()
+    for i in 0u64..count {
+        let ph = phrases[i]
+        if ph.spans.is_empty() { continue }
+        let first = ph.spans[0]
+        let last = ph.spans[ph.spans.len() - 1]
+        let seg_loc = loc + first.start.to_u64()
+        let seg_len = (last.end - first.start).to_u64()
+        if seg_len == 0 { continue }
+        let heading = native.msg_three(plan.text, native.Apple.sel(c"attribute:atIndex:effectiveRange:"),
+            native.string("InklingNarrationHeading"), native.num(seg_loc), native.nil()) != native.nil()
+        let pause = ph.pause_ms
+        if complete && heading && i + 1 == count && pause < 820 { pause = 820 }
+        let v = if ph.speaker is .Some(sp) { voice_part(cast, sp, narrator_voice) } else { narrator_voice }
+        let design = if v == narrator_voice { narrator_design } else { speech.Design {} }
+        let neural = voice_stressed(plan.text, narrator_voice, ph.spoken, ph.spans.view_of(), loc)
+        let take = speech.Take { text: neural, voice: v, design, pace: ph.pace, gain_db: ph.gain_db, pause_ms: pause }
+        let needs_sys = voice_segment_needs_system(v, ph.spoken)
+        out.push(VoiceSegment {
+            range: VoiceSpan { location: seg_loc, length: seg_len },
+            spoken: ph.spoken,
+            speaker: ph.speaker,
+            take,
+            spans: ph.spans,
+            needs_system: needs_sys,
+        })
+    }
+    out
+}
+
+priv fn voice_plan_read(mut plan: VoicePlan, pos: u64) needs { native.Apple } {
+    if voice_in_range(pos, plan.win_loc, plan.win_len) { return }
+    let total = native.get(plan.words, c"length").bits()
+    if !voice_in_range(pos, plan.line_loc, plan.line_len) {
+        let lr = native.Apple.range_for(plan.words, native.Apple.sel(c"lineRangeForRange:"), native.Range { location: pos, length: 0 })
+        plan.line_loc = lr.location
+        plan.line_len = lr.length
+        let ce = lr.location + lr.length
+        while ce > lr.location {
+            let c = native.text(native.msg_two(plan.words, native.Apple.sel(c"substringWithRange:"), native.num(ce - 1), native.num(1)))
+            if c == "\n" || c == "\r" || c == "\u{85}" || c == "\u{2028}" || c == "\u{2029}" { ce -= 1 } else { break }
+        }
+        plan.content_end = ce
+    }
+    let limit = 2048u64
+    let start = plan.line_loc
+    let end = plan.content_end
+    if end > start && end - start > limit {
+        let stride = limit - 512
+        let index = (pos - start) / stride
+        start = voice_boundary(plan.words, plan.line_loc, plan.content_end, plan.line_loc + index * stride)
+        end = voice_boundary(plan.words, plan.line_loc, plan.content_end, plan.line_loc + (index + 1) * stride)
+        while pos >= end && end < plan.content_end {
+            index += 1
+            start = end
+            end = voice_boundary(plan.words, plan.line_loc, plan.content_end, plan.line_loc + (index + 1) * stride)
+        }
+    }
+    let complete = end == plan.content_end
+    let through = if complete { plan.line_loc + plan.line_len } else { end }
+    if through > total { through = total }
+    plan.win_loc = start
+    plan.win_len = if through > start { through - start } else { 0 }
+    plan.cached = if end > start { voice_plan_segments(plan, start, end - start, complete) } else { [] }
+}
+
+priv fn voice_plan_remainder(plan: VoicePlan, move part: VoiceSegment, offset: u64) -> VoiceSegment needs { native.Apple } {
+    if part.spans.is_empty() || part.range.location < part.spans[0].start.to_u64() { return part }
+    let origin = part.range.location - part.spans[0].start.to_u64()
+    let spans: Vec<NarrationSpan> = []
+    for sp in part.spans.view_of() {
+        if origin + sp.end.to_u64() > offset { spans.push(sp) }
+    }
+    if spans.is_empty() { return part }
+    let left = spans[0]
+    let delta = if left.verbatim && offset > origin + left.start.to_u64() { (offset - origin - left.start.to_u64()).to_u32() } else { 0u32 }
+    let cut = left.spoken_start + delta
+    spans[0].start += delta
+    spans[0].spoken_start = cut
+    for i in 0u64..spans.len() {
+        spans[i].spoken_start -= cut
+        spans[i].spoken_end -= cut
+    }
+    let start = origin + spans[0].start.to_u64()
+    let part_end = part.range.location + part.range.length
+    let spk_ns = native.string(part.spoken)
+    let spk_len = native.get(spk_ns, c"length").bits()
+    let rest = if cut.to_u64() < spk_len { native.text(native.send(spk_ns, c"substringFromIndex:", native.num(cut.to_u64()))) } else { "" }
+    let narrator_voice = voice_named(native.text(node(node(plan.profile, "narrator"), "voice")))
+    let neural = voice_stressed(plan.text, narrator_voice, rest, spans.view_of(), origin)
+    let old = part.take
+    let take = speech.Take { text: neural, voice: old.voice, design: old.design, pace: old.pace, gain_db: old.gain_db, pause_ms: old.pause_ms }
+    let needs_sys = voice_segment_needs_system(take.voice, rest)
+    VoiceSegment {
+        range: VoiceSpan { location: start, length: if part_end > start { part_end - start } else { 0 } },
+        spoken: rest,
+        speaker: part.speaker,
+        take,
+        spans,
+        needs_system: needs_sys,
+    }
+}
+
+pub fn voice_plan_next(mut plan: VoicePlan, offset: u64) -> Option<VoiceSegment> needs { native.Apple } {
+    let total = native.get(plan.words, c"length").bits()
+    if offset >= total { return .None }
+    let wanted = offset
+    let cluster = native.Apple.composed(plan.words, native.Apple.sel(c"rangeOfComposedCharacterSequenceAtIndex:"), wanted)
+    if wanted != cluster.location { wanted = cluster.location + cluster.length }
+    while wanted < total {
+        voice_plan_read(mut plan, wanted)
+        for seg in plan.cached.view_of() {
+            if seg.range.location + seg.range.length > wanted {
+                if seg.range.location < wanted { return .Some(voice_plan_remainder(plan, move seg.clone(), wanted)) }
+                return .Some(seg.clone())
+            }
+        }
+        let next_pos = plan.win_loc + plan.win_len
+        if next_pos <= wanted { break }
+        wanted = next_pos
+    }
+    .None
+}
+
+pub fn voice_plan_previous(mut plan: VoicePlan, offset: u64) -> Option<VoiceSegment> needs { native.Apple } {
+    let total = native.get(plan.words, c"length").bits()
+    let end = std.num.min(offset, total)
+    while end > 0 {
+        voice_plan_read(mut plan, end - 1)
+        let i = plan.cached.len()
+        while i > 0 {
+            i -= 1
+            if plan.cached[i].range.location < end { return .Some(plan.cached[i].clone()) }
+        }
+        if plan.win_loc >= end { break }
+        end = plan.win_loc
+    }
+    .None
+}
+
+/// Scan full plain text off the main thread for character speakers, sorted by frequency then name.
+pub fn voice_scan_speakers(plain_text: str) -> Vec<str> needs { native.Apple } {
+    let attr = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSAttributedString"), c"alloc"), c"initWithString:", native.string(plain_text)))
+    let profile = voice_dict()
+    let narrator = voice_dict()
+    native.put(narrator, "voice", native.string("inkling"))
+    native.put(narrator, "design", voice_zero())
+    native.put(profile, "narrator", narrator)
+    let cast = voice_cast()
+    native.put(cast, "enabled", voice_bool(true))
+    native.put(profile, "cast", cast)
+    native.put(profile, "readings", voice_dict())
+    let plan = voice_plan_new(attr, profile)
+    let counts = voice_dict()
+    let printed = voice_dict()
+    let offset = 0u64
+    let guard = 0u64
+    while guard < 50000 {
+        guard += 1
+        let .Some(part) = voice_plan_next(mut plan, offset) else { break }
+        let next_off = part.range.location + part.range.length
+        if next_off <= offset { break }
+        offset = next_off
+        let .Some(name) = part.speaker else { continue }
+        let k = voice_lower(name)
+        if node(printed, k) == native.nil() { native.put(printed, k, native.string(name)) }
+        save(counts, k, value(counts, k) + 1.0)
+    }
+    // Sort keys by descending count, then ascending alphabetical order.
+    let keys = voice_keys(counts)
+    let n = voice_count(keys)
+    let order: Vec<str> = []
+    for i in 0u64..n { order.push(native.text(voice_at(keys, i))) }
+    for i in 0u64..order.len() {
+        let best = i
+        for j in (i + 1)..order.len() {
+            let cb = value(counts, order[best])
+            let cj = value(counts, order[j])
+            if cj > cb || (cj == cb && order[j] < order[best]) { best = j }
+        }
+        if best != i {
+            let tmp = order[i].clone()
+            order[i] = order[best].clone()
+            order[best] = tmp
+        }
+    }
+    let out: Vec<str> = []
+    for k in order.view_of() {
+        let p = native.text(node(printed, k))
+        if !p.is_empty() { out.push(p) }
+    }
+    out
+}
+
+test "voice plan cuts sentences, applies pronunciations, maps cues, and scans speakers" {
+    provide { native.Apple, native.Security, native.CommonHash } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let sample = "“Did you lock it?” Finn whispered. “Caoimhe checked it,” said Caoimhe."
+        let attr = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSMutableAttributedString"), c"alloc"), c"initWithString:", native.string(sample)))
+        let prefs = voice_empty()
+        voice_change_reading(prefs, "", "Caoimhe", "Keeva")
+        let profile = voice_dict()
+        let narrator = voice_dict()
+        native.put(narrator, "voice", native.string("af_heart"))
+        native.put(narrator, "design", voice_zero())
+        native.put(profile, "narrator", narrator)
+        let cast = voice_cast()
+        native.put(cast, "enabled", voice_bool(true))
+        native.put(profile, "cast", cast)
+        native.put(profile, "readings", node(prefs, "readings"))
+
+        let plan = voice_plan_new(attr, profile)
+        let .Some(seg1) = voice_plan_next(mut plan, 0) else { assert false; return }
+        assert seg1.speaker == .Some("Finn")
+        assert seg1.take.voice != .Heart && !seg1.needs_system
+        let .Some(seg2) = voice_plan_next(mut plan, seg1.range.location + seg1.range.length) else { assert false; return }
+        assert seg2.spoken == "Finn whispered." && seg2.take.voice == .Heart
+        let .Some(seg3) = voice_plan_next(mut plan, seg2.range.location + seg2.range.length) else { assert false; return }
+        assert seg3.speaker == .Some("Caoimhe") && seg3.spoken.contains("Keeva")
+        // Starting in the middle keeps attribution and previous jumps back cleanly.
+        let .Some(prev) = voice_plan_previous(mut plan, seg2.range.location) else { assert false; return }
+        assert prev.range.location == seg1.range.location
+        // Speaker scan finds both Finn and Caoimhe.
+        let speakers = voice_scan_speakers(sample)
+        assert speakers.len() == 2
+        // Pack ID and fingerprint are deterministic and non-empty.
+        let fp1 = voice_fingerprint(profile, "text-1")
+        let fp2 = voice_fingerprint(profile, "text-1")
+        assert fp1 == fp2 && fp1.contains("/performance-1/text-1/")
+    }
+}

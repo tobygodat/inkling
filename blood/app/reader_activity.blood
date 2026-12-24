@@ -337,6 +337,28 @@ pub fn reader_activity_form(f:Form) -> f64 needs { native.Apple } {
     native.fill(div,p.hairline,0.0)
     place(div,20.0,y,inner,0.5)
     y+=24.0
+    let part=box(db,f.doc,"reader.details")
+    save(db,"reader.detailsY",y)
+    let tall=activity_details(Form { root,db,doc:part,w,p })
+    place(part,0.0,y,w,tall)
+    y+tall
+}
+
+/// The chosen day. A slide over the chart redraws only this, so the chart
+/// stays under the finger.
+priv fn activity_details(f:Form) -> f64 needs { native.Apple } {
+    let db=f.db
+    let root=f.root
+    let p=f.p
+    let w=f.w
+    let y=0.0f64
+    let inner=w-40.0
+    let large=reader_large_type(native.scaled_size(17.0))
+    let title_pt=reader_scaled_pt(19.0,0.0)
+    let body_pt=reader_scaled_pt(15.0,0.0)
+    let small_pt=reader_scaled_pt(12.5,0.0)
+    let goal=value(db,"reader.goalMinutes").to_u64()
+    let day=value(db,"reader.day").to_u64()
     let day_title=if day==6 && value(db,"reader.week")==0.0 { "Today" } else { native.text(node(db,"reader.EEEEMMMd$day")) }
     let d_sec=value(db,"reader.day$day")
     let time=reading_duration(d_sec)
@@ -392,6 +414,7 @@ pub fn reader_activity_form(f:Form) -> f64 needs { native.Apple } {
             native.set(b,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
             native.wire(b,native.Target { receiver:root,selector:native.Apple.sel(c"act:") },757)
             native.Apple.associate(b,native.Apple.sel(c"inkValue"),native.string(id),1)
+            press_events(root,b)
             let acc_id=if exists { "activity-item-$name" } else { "activity-item-$id" }
             let acc_label=if done { "Finished, $name, $time" } else { "$name, $time" }
             native.identify(b,acc_id,acc_label)
@@ -449,6 +472,35 @@ pub fn reader_activity_form(f:Form) -> f64 needs { native.Apple } {
     y+fs.h+2.0
 }
 
+priv fn activity_day(root:native.Obj,idx:u64) needs { native.Apple,Library } {
+    let db=store(root)
+    let part=node(db,"reader.details")
+    if value(db,"reader.day")==idx.to_f64() { return }
+    save(db,"reader.day",idx.to_f64())
+    if !Library.reader_change(db,218) { activity_redraw(root); return }
+    let p=if value(db,"night")>0.0 { native.DARK } else { native.LIGHT }
+    for i in 0u64..7 {
+        let active=i==idx
+        native.set(node(db,"reader.dayBtn$i"),c"setSelected:",native.num(if active { 1 } else { 0 }))
+        native.set(node(db,"reader.dayLbl$i"),c"setTextColor:",native.color(if active { p.ground } else { p.muted }))
+    }
+    day_marker(db,bounds(node(db,"reader.chart")).w/7.0,idx,false)
+    native.fade(part,if value(db,"reduced")!=0.0 { native.INKLINGMOTION_REDUCEDDURATION } else { native.INKLINGMOTION_TOUCHSPRING })
+    let old=native.get(native.get(part,c"subviews"),c"copy")
+    native.set(old,c"makeObjectsPerformSelector:",native.Apple.sel(c"removeFromSuperview"))
+    native.Apple.release(old)
+    let w=bounds(part).w
+    let tall=activity_details(Form { root,db,doc:part,w,p })
+    place(part,0.0,value(db,"reader.detailsY"),w,tall)
+    let doc=native.get(part,c"superview")
+    let scroll=doc
+    while scroll!=native.nil() && native.send(scroll,c"isKindOfClass:",native.Apple.cls(c"UIScrollView")).bits()==0 { scroll=native.get(scroll,c"superview") }
+    if scroll==native.nil() { return }
+    let h=std.f64.max(bounds(scroll).h,value(db,"reader.detailsY")+tall+30.0)
+    place(doc,0.0,0.0,w,h)
+    cell_size(scroll,doc,w,h)
+}
+
 /// Words at their own height, so none are cut off at the largest type sizes.
 priv fn activity_text(parent:native.Obj,x:f64,y:f64,w:f64,words:str,face:str,pt:f64,color:u64,lines:u64) -> (native.Obj,native.Size) needs { native.Apple } {
     let v=reader_text_label(parent,native.frame(x,y,w,20.0),words,face,pt,color,lines,0)
@@ -488,7 +540,7 @@ pub fn reader_activity(root:native.Obj,tag:u64) needs { native.Apple,Library } {
     }
     if tag==261 { save(db,"reader.week",std.f64.max(-5200.0,value(db,"reader.week")-1.0)) }
     if tag==262 { save(db,"reader.week",std.f64.min(0.0,value(db,"reader.week")+1.0)) }
-    if tag>=263 && tag<=269 { save(db,"reader.day",(tag-263).to_f64()) }
+    if tag>=263 && tag<=269 { activity_day(root,tag-263); return }
     let options=[0u64,5,10,15,20,30,45,60,90,120]
     if tag>=271 && tag<=280 {
         save(db,"reader.goalMinutes",options[tag-271].to_f64())
@@ -506,7 +558,6 @@ pub fn reader_activity_item(root:native.Obj,sender:native.Obj) needs { native.Ap
     if native.send(sender,c"isKindOfClass:",native.Apple.cls(c"UIPanGestureRecognizer")).bits()!=0 {
         let state=native.get(sender,c"state").bits()
         save(db,"reader.sliding",if state==1 || state==2 { 1.0 } else { 0.0 })
-        if state>3 { activity_redraw(root) }
         if state!=1 && state!=2 && state!=3 { return }
         let chart=native.get(sender,c"view")
         let cw=bounds(chart).w
@@ -516,24 +567,7 @@ pub fn reader_activity_item(root:native.Obj,sender:native.Obj) needs { native.Ap
         let pt=native.Apple.point(sender,native.Apple.sel(c"locationInView:"),chart).w
         let raw=(pt/cw*7.0).to_i64()
         let idx=std.num.clamp(raw,0i64,6i64).to_u64()
-        let prev=value(db,"reader.day").to_u64()
-        if idx!=prev {
-            save(db,"reader.day",idx.to_f64())
-            let p=if value(db,"night")>0.0 { native.DARK } else { native.LIGHT }
-            for i in 0u64..7 {
-                let active=i==idx
-                native.set(node(db,"reader.dayBtn$i"),c"setSelected:",native.num(if active { 1 } else { 0 }))
-                native.set(node(db,"reader.dayLbl$i"),c"setTextColor:",native.color(if active { p.ground } else { p.muted }))
-            }
-            day_marker(db,cw/7.0,idx,false)
-            let d_sec=value(db,"reader.day$idx")
-            let dur=reading_duration(d_sec)
-            let dt=node(db,"reader.dayTime")
-            text(dt,native.string(dur))
-            number_change(db,dt,"dayTime")
-            native.identify(dt,"activity-time",dur)
-        }
-        if state==3 { activity_redraw(root) }
+        activity_day(root,idx)
         return
     }
     let entries=node(db,"reader.entries")

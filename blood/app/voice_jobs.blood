@@ -1,0 +1,227 @@
+/// Voice settings: the file, the chosen voice, the download, and what main does when a job from
+/// `voice_book.blood` comes back. Ported from `apple/Inkling/Reader/NarrationVoices.swift`.
+namespace app
+
+pub fn voice_job(kind: str) -> native.Obj needs { native.Apple } {
+    let j = voice_dict()
+    native.put(j, "kind", native.string(kind))
+    j
+}
+
+pub fn voice_framework(name: str) needs { native.Apple } {
+    let _ = native.get(native.send(native.Apple.cls(c"NSBundle"), c"bundleWithPath:", native.string("/System/Library/Frameworks/$name.framework")), c"load")
+}
+
+pub fn voice_take_put(d: native.Obj, take: speech.Take) needs { native.Apple } {
+    native.put(d, "take_text", native.string(take.text))
+    native.put(d, "take_voice", native.string(speech.voice_id(take.voice)))
+    native.put(d, "take_design", voice_design_dict(take.design))
+    save(d, "take_pace", take.pace.to_f64())
+    save(d, "take_gain", take.gain_db.to_f64())
+    save(d, "take_pause", take.pause_ms.to_f64())
+}
+
+pub fn voice_take_get(d: native.Obj) -> speech.Take needs { native.Apple } {
+    speech.Take {
+        text: native.text(node(d, "take_text")),
+        voice: voice_named(native.text(node(d, "take_voice"))),
+        design: voice_design(node(d, "take_design")),
+        pace: value(d, "take_pace").to_f32(),
+        gain_db: value(d, "take_gain").to_f32(),
+        pause_ms: value(d, "take_pause").to_u32(),
+    }
+}
+
+/// Before the first window is laid out, so nothing here touches the disk.
+pub fn voice_init(root: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    native.put(db, "voice.prefs", voice_empty())
+    native.put(db, "voice.id", native.string("system"))
+    Library.voice_launch()
+    let hub = voice_hub()
+    if hub == native.nil() { return }
+    let main = node(hub, "main")
+    native.put(main, "root", root)
+    // The settings may have arrived before there was a window to show them.
+    let loaded = node(main, "loaded")
+    if loaded != native.nil() { voice_loaded(db, loaded) }
+}
+
+/// The voice kept from last time, or Heart the first time there are voices.
+pub fn voice_restored(installed: bool) -> str needs { native.Apple } {
+    if !installed { return "system" }
+    let kept = native.text(node(native.preferences(), "inkling.narration.voice"))
+    for v in voice_options() { if speech.voice_id(v) == kept { return kept } }
+    "af_heart"
+}
+
+/// Reads or writes `narration.json` on the commands thread.
+pub fn voice_preferences(base: str, job: native.Obj) needs { native.Apple } {
+    let folder = "$base/InklingVoices/preferences"
+    let path = native.string("$folder/narration.json")
+    let files = native.get(native.Apple.cls(c"NSFileManager"), c"defaultManager")
+    if native.text(node(job, "kind")) == "load" {
+        native.put(job, "prefs", voice_empty())
+        if native.send(files, c"fileExistsAtPath:", path).bits() & 255 == 0 { return }
+        let prefs = voice_parse(native.send(native.Apple.cls(c"NSData"), c"dataWithContentsOfFile:", path))
+        if voice_readable(prefs) { native.put(job, "prefs", prefs) } else { save(job, "corrupt", 1.0) }
+        return
+    }
+    let url = native.file(folder)
+    let ok = native.msg_four(files, native.Apple.sel(c"createDirectoryAtURL:withIntermediateDirectories:attributes:error:"), url, native.num(1), native.nil(), native.nil()).bits() & 255 != 0
+        && native.msg_three(url, native.Apple.sel(c"setResourceValue:forKey:error:"), voice_bool(true), native.string("NSURLIsExcludedFromBackupKey"), native.nil()).bits() & 255 != 0
+        && native.msg_two(voice_json(node(job, "prefs")), native.Apple.sel(c"writeToFile:atomically:"), path, native.num(1)).bits() & 255 != 0
+    if !ok { save(job, "failed", 1.0) }
+}
+
+const UNSAVED: str = "Couldn’t save this change. Your previous settings are still in place."
+
+/// Shows and plays an edit at once and saves it behind. A failed save puts back what's on disk.
+/// An empty `select` keeps the voice.
+pub fn voice_edit(root: native.Obj, prefs: native.Obj, select: str) needs { native.Apple, Library } {
+    let db = store(root)
+    if value(db, "voice.loaded") == 0.0 { return }
+    let before = voice_profile(db)
+    if native.send(prefs, c"isEqual:", node(db, "voice.prefs")).bits() & 255 == 0 {
+        if value(db, "voice.corrupt") == 1.0 { native.put(db, "voice.notice", native.string(UNSAVED)); return }
+        save(db, "voice.edits", value(db, "voice.edits") + 1.0)
+        let job = voice_job("save")
+        native.put(job, "prefs", prefs)
+        native.put(job, "was", node(db, "voice.id"))
+        save(job, "edit", value(db, "voice.edits"))
+        native.put(db, "voice.prefs", prefs)
+        voice_command(job)
+    }
+    reader_drop(db, "voice.notice")
+    if !select.is_empty() { voice_choose(db, select) }
+    voice_settle(root, before)
+}
+
+priv fn voice_choose(db: native.Obj, id: str) needs { native.Apple } {
+    if id == native.text(node(db, "voice.id")) || (id != "system" && value(db, "voice.installed") == 0.0) { return }
+    native.put(db, "voice.id", native.string(id))
+    native.put(native.preferences(), "inkling.narration.voice", native.string(id))
+}
+
+/// Listening goes on in the new voice from the word it had reached.
+priv fn voice_settle(root: native.Obj, before: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    if native.send(before, c"isEqual:", voice_profile(db)).bits() & 255 == 0 {
+        voice_audition_stop(root)
+        voice_changed(root)
+    }
+    voice_book_sync_context(db)
+}
+
+pub fn voice_select(root: native.Obj, id: str) needs { native.Apple, Library } {
+    voice_edit(root, node(store(root), "voice.prefs"), id)
+}
+
+pub fn voice_installing(db: native.Obj) -> bool needs { native.Apple } {
+    native.text(node(node(db, "voice.operation"), "kind")) == "install"
+}
+
+pub fn voice_start_install(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    if node(db, "voice.operation") != native.nil() || value(db, "voice.installed") == 1.0 { return }
+    reader_drop(db, "voice.notice")
+    save(db, "voice.installs", value(db, "voice.installs") + 1.0)
+    let job = voice_job("install")
+    save(job, "seq", value(db, "voice.installs"))
+    native.put(db, "voice.operation", job)
+    voice_request_install(job)
+}
+
+/// The button answers at once; whatever the download still does is ignored.
+pub fn voice_cancel_install(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    if !voice_installing(db) { return }
+    voice_request_cancel(node(db, "voice.operation"))
+    reader_drop(db, "voice.operation")
+}
+
+pub fn voice_start_remove(root: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    if node(db, "voice.operation") != native.nil() || value(db, "voice.installed") == 0.0 { return }
+    voice_audition_stop(root)
+    voice_select(root, "system")
+    save(db, "voice.installed", 0.0)
+    let job = voice_job("remove-voices")
+    native.put(db, "voice.operation", job)
+    voice_command(job)
+}
+
+/// Only while the cast is open. A book with thousands of lines of dialogue mustn't hold up reading.
+pub fn voice_request_speakers(root: native.Obj, book_id: str, plain: str) needs { native.Apple } {
+    let db = store(root)
+    if native.text(node(db, "voice.castBook")) == book_id { return }
+    native.put(db, "voice.castBook", native.string(book_id))
+    reader_drop(db, "voice.castNames")
+    save(db, "voice.castScanning", 1.0)
+    let job = voice_job("speakers")
+    native.put(job, "book_id", native.string(book_id))
+    native.put(job, "plain", native.string(plain))
+    if node(db, "voice.scan") == native.nil() { native.put(db, "voice.scan", native.make(c"NSOperationQueue")) }
+    voice_operation(node(db, "voice.scan"), root, c"voiceWork:", job)
+}
+
+@c_fn("ink_voice_work")
+pub fn voice_work(move root: native.Obj, move cmd: native.Obj, move job: native.Obj) {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let names = native.make(c"NSMutableArray")
+        for name in voice_scan_speakers(native.text(node(job, "plain"))) { native.set(names, c"addObject:", native.string(name)) }
+        native.put(job, "names", names)
+        let _ = native.msg_three(root, native.Apple.sel(c"performSelectorOnMainThread:withObject:waitUntilDone:"),
+            native.Apple.sel(c"voiceReady:"), job, native.nil())
+    }
+}
+
+priv fn voice_loaded(db: native.Obj, job: native.Obj) needs { native.Apple } {
+    save(db, "voice.loaded", 1.0)
+    save(db, "voice.installed", value(job, "installed"))
+    native.put(db, "voice.prefs", node(job, "prefs"))
+    native.put(db, "voice.saved", node(job, "prefs"))
+    native.put(db, "voice.id", node(job, "voice"))
+    if value(job, "corrupt") == 1.0 {
+        save(db, "voice.corrupt", 1.0)
+        native.put(db, "voice.notice", native.string("Couldn’t read your voice settings. The saved file is untouched."))
+    }
+    voice_book_sync_context(db)
+}
+
+/// A finished job, back on main.
+pub fn voice_ready(root: native.Obj, job: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    let kind = native.text(node(job, "kind"))
+    if kind == "synthesize" { voice_synth_delivered(root, job); return }
+    if kind == "audition" { voice_audition_delivered(root, job); return }
+    if kind == "speakers" {
+        if node(db, "voice.castBook") == native.nil() || native.text(node(db, "voice.castBook")) != native.text(node(job, "book_id")) { return }
+        save(db, "voice.castScanning", 0.0)
+        native.put(db, "voice.castNames", node(job, "names"))
+    } else if kind == "load" { voice_loaded(db, job) }
+    else if kind == "save" {
+        if value(job, "failed") == 0.0 { native.put(db, "voice.saved", node(job, "prefs")); return }
+        // A later edit holds this one's changes too, and answers for both.
+        if value(job, "edit") != value(db, "voice.edits") { return }
+        let before = voice_profile(db)
+        native.put(db, "voice.prefs", node(db, "voice.saved"))
+        voice_choose(db, native.text(node(job, "was")))
+        native.put(db, "voice.notice", native.string(UNSAVED))
+        voice_settle(root, before)
+    } else if kind == "install" || kind == "remove-voices" {
+        save(db, "voice.installed", value(job, "installed"))
+        if node(db, "voice.operation") != job {
+            // Cancelled too late: the voices are here, and the voice in use stays.
+            if value(db, "reader.panel") == 300.0 { refresh(root, false) }
+            return
+        }
+        reader_drop(db, "voice.operation")
+        if node(job, "error") != native.nil() {
+            native.put(db, "voice.notice", native.string("Couldn’t ${if kind == "install" { "install" } else { "remove" }} the voices. ${native.text(node(job, "error"))}"))
+        } else if kind == "install" { voice_select(root, "af_heart") }
+    }
+    refresh(root, false)
+}

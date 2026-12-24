@@ -1,0 +1,100 @@
+namespace app
+
+/// A window with a book open, and no views. Takes are handed over by the test.
+priv fn listening_root(words: str) -> native.Obj needs { native.Apple } {
+    // Set by test.sh. Players then load but never play.
+    assert voice_silent()
+    let root = native.make(c"NSObject")
+    let db = voice_dict()
+    native.Apple.associate(root, native.Apple.sel(c"inkStore"), db, 1)
+    save(db, "layout", 1.0)
+    let model = voice_dict()
+    native.put(model, "reader.text", native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSAttributedString"), c"alloc"), c"initWithString:", native.string(words))))
+    native.put(model, "reader.narrationID", native.string("book"))
+    native.put(db, "reader.model", model)
+    native.put(db, "voice.prefs", voice_empty())
+    native.put(db, "voice.id", native.string("af_heart"))
+    root
+}
+
+/// The take playback is waiting for arrives.
+priv fn hand_over(root: native.Obj, job: native.Obj) needs { native.Apple, Library } {
+    provide { speech.FakeSpeaker } {
+        let wav = try { speech.Speaker.speak(voice_take_get(job))? }
+        if wav is .Ok(w) { load_player(job, w.view_of()) }
+    }
+    voice_synth_delivered(root, job)
+}
+
+priv fn sentence_ends(root: native.Obj) needs { native.Apple, Library } {
+    let data = voice_dict()
+    native.put(data, "reader.utterance", node(store(root), "voice.player"))
+    save(data, "reader.kind", 3.0)
+    reader_voice_delivery(root, data)
+}
+
+test "listening keeps its place, leaves a scrolled page alone and ignores late takes" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let root = listening_root("One bird sang. Two birds sang. Three birds sang. Four birds sang.")
+        let db = store(root)
+        voice_start_at(root, 0, false)
+        assert value(db, "reader.speech") == 1.0 && value(db, "voice.preparing") == 1.0
+        hand_over(root, node(db, "voice.rendering"))
+        assert value(db, "voice.preparing") == 0.0 && node(db, "voice.player") != native.nil()
+        // The next sentence is already being made. The reader scrolls away before it starts.
+        hand_over(root, node(db, "voice.rendering"))
+        voice_hand(root)
+        sentence_ends(root)
+        assert value(db, "reader.segment") == 15.0 && value(db, "reader.follow") == 0.0
+        // One that is still being made when its turn comes.
+        sentence_ends(root)
+        assert value(db, "reader.segment") == 31.0 && value(db, "voice.preparing") == 1.0
+        let late = node(db, "voice.rendering")
+        hand_over(root, late)
+        assert value(db, "voice.preparing") == 0.0 && value(db, "reader.follow") == 0.0
+        // Going back starts another take. The one asked for before no longer counts.
+        let dropped = node(db, "voice.rendering")
+        reader_voice_action(root, 301)
+        assert value(db, "reader.segment") == 15.0 && value(db, "reader.follow") == 1.0
+        hand_over(root, dropped)
+        assert value(db, "voice.preparing") == 1.0 && node(db, "voice.player") == native.nil()
+        // A pause while a take is being made holds it until the reader goes on.
+        voice_pause(root)
+        hand_over(root, node(db, "voice.rendering"))
+        assert value(db, "reader.speech") == 2.0 && value(db, "reader.segment") == 15.0
+        voice_resume(root)
+        assert value(db, "reader.speech") == 1.0 && value(db, "reader.segment") == 15.0
+        reader_voice_stop(db)
+        assert value(db, "reader.speech") == 0.0 && node(db, "voice.rendering") == native.nil()
+    }
+}
+
+test "listening goes on after a call, and not after headphones are pulled out or the reader pauses" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let root = listening_root("One bird sang. Two birds sang.")
+        let db = store(root)
+        voice_start_at(root, 15, false)
+        hand_over(root, node(db, "voice.rendering"))
+        voice_session_handle(root, .Interrupted)
+        assert value(db, "reader.speech") == 2.0
+        voice_session_handle(root, .Resumable)
+        assert value(db, "reader.speech") == 1.0 && value(db, "reader.segment") == 15.0
+        voice_session_handle(root, .Interrupted)
+        voice_session_handle(root, .Over)
+        voice_session_handle(root, .Resumable)
+        assert value(db, "reader.speech") == 2.0
+        voice_resume(root)
+        voice_session_handle(root, .Interrupted)
+        voice_session_handle(root, .Disconnected)
+        voice_session_handle(root, .Resumable)
+        assert value(db, "reader.speech") == 2.0
+        // A call that arrives while paused changes nothing.
+        voice_session_handle(root, .Interrupted)
+        voice_session_handle(root, .Resumable)
+        assert value(db, "reader.speech") == 2.0
+    }
+}

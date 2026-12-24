@@ -7,6 +7,7 @@ pub extern service Events {
     @c_symbol("ink_article_update") fn article_update() -> std.ffi.CFn<fn(native.Obj) -> ()>;
     @c_symbol("ink_dock_release") fn dock_release() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj) -> ()>;
     @c_symbol("ink_item_count") fn item_count() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,u64) -> u64>;
+    @c_symbol("ink_list_cancels") fn list_cancels() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> bool>;
     @c_symbol("ink_item_cell") fn item_cell() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj) -> native.Obj>;
     @c_symbol("ink_files_picked") fn files_picked() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj) -> ()>;
     @c_symbol("ink_photo_picked") fn photo_picked() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj) -> ()>;
@@ -80,12 +81,10 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
     }
     hidden(list, compact && t == 1.0)
     hidden(detail, t == 0.0)
-    if native.phone() && tab!=2 { reader_carry(root,t) }
-    else { hidden(node(db,"carried"),true) }
     // Pass through paper so the two bodies never print over one another.
-    let gone = if value(db, "reduced") == 1.0 { 0.5 } else { 1.0 / 2.3 }
-    let reveal = if compact && tab!=2 && value(db,"reduced")==0.0 { 0.50 } else { gone }
-    alpha(detail, if compact { clamp((t - reveal) / (1.0 - reveal)) } else { t })
+    let gone = if value(db, "reduced") == 1.0 { 0.5 } else { PAGE_GONE }
+    if compact { bar_travel(root,t); title_flight(root,t) }
+    alpha(detail, if compact { page_shown(db,t) } else { t })
     alpha(list, if compact { clamp(1.0 - t / gone) } else { 1.0 })
     if compact {
         let line = node(db, "line")
@@ -103,23 +102,21 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
         hidden(tabs,value(db,"profile.searching")>0.0 || (!native.phone() && (asking || immersed || value(db,"folded")==1.0)))
         // Clear rather than hidden on iPhone, so it can be seen leaving.
         if native.phone() {
-            let away = !asking && immersed
-            let covered = asking || away || value(db,"folded")==1.0
+            let covered = asking || immersed || value(db,"folded")==1.0
+            let was_covered = value(db,"motion.covered")==1.0
             alpha(tabs,if covered { 0.0 } else { 1.0 })
             native.set(tabs,c"setAccessibilityElementsHidden:",native.num(if covered { 1 } else { 0 }))
-            if asking != (value(db,"motion.covered")==1.0) || away != (value(db,"motion.away")==1.0) {
+            if covered != was_covered {
                 let layer = native.get(tabs,c"layer")
                 let sign = if covered { 1.0 } else { -1.0 }
                 if value(db,"reduced")==1.0 { native.fade(tabs,0.15) }
-                else {
-                    native.settle(layer,"opacity",sign,if asking { 0.12 } else { 0.30 })
-                    if !asking && value(db,"motion.covered")==0.0 { native.settle(layer,"position.y",-28.0*sign,0.30) }
-                }
-                save(db,"motion.covered",if asking { 1.0 } else { 0.0 })
-                save(db,"motion.away",if away { 1.0 } else { 0.0 })
+                // The keyboard, Ask or a review takes their place, and leaves first.
+                else { native.glide(layer,"opacity",sign,0.12,0.0,if covered || value(db,"motion.asked")==1.0 { 0.0 } else { 0.12 }) }
             }
+            save(db,"motion.covered",if covered { 1.0 } else { 0.0 })
+            save(db,"motion.asked",if asking { 1.0 } else { 0.0 })
         }
-        hidden(line,value(db,"profile.searching")>0.0 || (if asking { !native.phone() || value(db,"ask.add")>0.0 } else { immersed }))
+        hidden(line,value(db,"profile.searching")>0.0 || (if asking { !native.phone() } else { immersed }))
         let rail = if asking && native.phone() { frame_of(node(db,"ask-panel")).y-1.0 } else if value(db, "folded") == 1.0 { bounds(root).h - 21.0 } else { value(db, "foot") }
         if native.phone() {
             let edge = node(db,"lineEdge")
@@ -169,21 +166,16 @@ pub fn go(root: native.Obj, target: f64) needs { Library, native.Apple } {
         let _ = Library.writer(db,.Remember)
     }
     if target==1.0 && value(db,"target")==0.0 && value(db,"page")==0.0 { impact(0.45) }
+    let changed = target != value(db,"target")
     save(db, "target", target)
     if native.phone() {
         if target == 0.0 { reader_sheet_dismiss(root) }
-        if value(db,"page") != target {
-            // The new header fades in with what it belongs to, rather than standing over the old page.
-            let bar = native.get(native.get(native.get(root,c"nextResponder"),c"navigationController"),c"navigationBar")
-            let ui = native.Apple.cls(c"UIView")
-            alpha(bar,0.0)
-            let _ = native.msg_two(ui,native.Apple.sel(c"beginAnimations:context:"),native.nil(),native.nil())
-            let _ = native.Apple.scalar(ui,native.Apple.sel(c"setAnimationDelay:"),0.1)
-            let _ = native.Apple.scalar(ui,native.Apple.sel(c"setAnimationDuration:"),native.INKLINGMOTION_PAGESPRING)
-            alpha(bar,1.0)
-            let _ = native.get(ui,c"commitAnimations")
+        // A cancelled swipe keeps the same header. Never blank the bar
+        // (and its back button) while waiting for the page to catch up.
+        if changed && value(db,"page")!=target && !bar_follows(db) {
+            native.fade(native.get(navigator(root),c"navigationBar"),0.15)
         }
-        nav_items(db,target == 1.0)
+        nav_items(db,bar_page(db))
         if target == 1.0 { reader_chrome_sync(root) }
     }
     if !native.phone() { save(db, "page", target); refresh(root, false); return }
@@ -214,6 +206,7 @@ pub fn tick(root: native.Obj, link: native.Obj) needs { Library, native.Apple } 
     travel(root)
     if next == 0.0 && goal == 0.0 { return_to_profile(root) }
     if next==goal {
+        reader_drop(db,"flight.folded")
         reader_track(root)
         if goal==0.0 && value(db,"reader.reload")==1.0 { save(db,"reader.reload",0.0); reload(db); refresh(root,false) }
         else if goal==0.0 && native.phone() {
@@ -229,6 +222,7 @@ pub fn pan(root: native.Obj, sender: native.Obj) needs { Library, native.Apple }
     let w = bounds(root).w
     if state == 1 {
         stop(db)
+        save(db,"flight.folded",value(db,"folded"))
         save(db,"folded",0.0)
         save(db,"distance",0.0)
         save(db, "grab", value(db, "page"))
