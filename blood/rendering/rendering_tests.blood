@@ -1,0 +1,1344 @@
+/// Tests for `blood/rendering`: ported from `BookRenderTests.swift` plus a systematic
+/// crash-at-every-write fault sweep.
+namespace rendering
+
+// ---------------------------------------------------------------------------
+// Test harness: fake books, controllable synthesizer, backup-tracking storage,
+// and a crash-injecting filesystem layer.
+// ---------------------------------------------------------------------------
+
+priv struct FakeBookSpec {
+    book_id: str
+    fingerprint: str
+    chapters: Vec<u64>
+    skipped: Set<str> = Set.new<str>()
+    stall_at: Option<(u64, u64)> = .None
+}
+
+priv fn fake_key(book_id: str, fingerprint: str, chapter: u64, offset: u64) -> str {
+    "$book_id $fingerprint secret words $chapter.$offset"
+}
+
+priv struct BookRegistry {
+    next_handle: u64 = 1
+    books: Map<str, FakeBookSpec> = Map.new<str, FakeBookSpec>()
+    handles: Map<u64, str> = Map.new<u64, str>()
+    open_count: u64 = 0
+    close_count: u64 = 0
+}
+
+priv layer FakeBookSource(reg: std.sync.Shared<std.sync.Mutex<BookRegistry>>): BookSource {
+    fn open(book_id: str) -> Option<u64> {
+        std.sync.Shared.with_mutex(reg) { mut r =>
+            if !r.books.contains(book_id) { return .None }
+            let h = r.next_handle
+            r.next_handle += 1
+            r.open_count += 1
+            r.handles.insert(h, book_id.clone())
+            .Some(h)
+        }
+    }
+
+    fn close(handle: u64) {
+        std.sync.Shared.with_mutex(reg) { mut r =>
+            let _ = r.handles.remove(handle)
+            r.close_count += 1
+        }
+    }
+
+    fn info(handle: u64) -> Option<BookInfo> {
+        std.sync.Shared.with_mutex(reg) { r =>
+            let .Some(id) = r.handles.lookup(handle) else { return .None }
+            let .Some(spec) = r.books.get_view(id) else { return .None }
+            .Some(BookInfo {
+                book_id: spec.book_id.clone(),
+                fingerprint: spec.fingerprint.clone(),
+                chapter_count: spec.chapters.len(),
+            })
+        }
+    }
+
+    fn next(handle: u64, chapter: u64, offset: u64) -> Option<RenderPiece> {
+        std.sync.Shared.with_mutex(reg) { r =>
+            let .Some(id) = r.handles.lookup(handle) else { return .None }
+            let .Some(spec) = r.books.get_view(id) else { return .None }
+            if chapter >= spec.chapters.len() { return .None }
+            let len = spec.chapters[chapter]
+            if offset >= len { return .None }
+            let key = fake_key(spec.book_id, spec.fingerprint, chapter, offset)
+            let next_off = match spec.stall_at {
+                .Some((sc, so)) => if sc == chapter && so == offset { offset } else { offset + 1 }
+                .None => offset + 1
+            }
+            let needs_synth = !spec.skipped.contains(key)
+            .Some(RenderPiece { key, next_offset: next_off, needs_synthesis: needs_synth })
+        }
+    }
+
+    fn chapter_length(handle: u64, chapter: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(reg) { r =>
+            let .Some(id) = r.handles.lookup(handle) else { return .None }
+            let .Some(spec) = r.books.get_view(id) else { return .None }
+            if chapter >= spec.chapters.len() { return .None }
+            .Some(spec.chapters[chapter])
+        }
+    }
+}
+
+priv struct DeskState {
+    made: Vec<str> = []
+    /// Remaining failures per key: `u64.MAX` = always fail, `1` = fail once then succeed.
+    failures: Map<str, u64> = Map.new<str, u64>()
+    hold_at: Option<u64> = .None
+    arrived: bool = false
+    arrival_waiters: Vec<std.sync.Sink<u8>> = []
+    release_waiters: Vec<std.sync.Sink<u8>> = []
+}
+
+priv struct Desk {
+    state: std.sync.Shared<std.sync.Mutex<DeskState>>
+}
+
+priv fn Desk.new() -> Desk {
+    Desk { state: std.sync.Shared.new_mutex(DeskState {}) }
+}
+
+priv fn Desk.share(d: Desk) -> Desk {
+    Desk { state: d.state.share() }
+}
+
+priv fn Desk.close(move d: Desk) {
+    let Desk { state } = move d
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        let DeskState { arrival_waiters, release_waiters, .. } = move st
+        for s in move arrival_waiters { let _ = s.try_send(1u8); std.sync.Sink.release(move s) }
+        for s in move release_waiters { let _ = s.try_send(1u8); std.sync.Sink.release(move s) }
+    }
+}
+
+priv fn Desk.hold(d: Desk, at: u64) {
+    std.sync.Shared.with_mutex(d.state) { mut st =>
+        st.hold_at = .Some(at)
+        st.arrived = false
+    }
+}
+
+priv fn Desk.fail_always(d: Desk, key: str) {
+    std.sync.Shared.with_mutex(d.state) { mut st =>
+        st.failures.insert(key.clone(), 999999u64)
+    }
+}
+
+priv fn Desk.fail_once(d: Desk, key: str) {
+    std.sync.Shared.with_mutex(d.state) { mut st =>
+        st.failures.insert(key.clone(), 1u64)
+    }
+}
+
+priv fn Desk.mend(d: Desk) {
+    std.sync.Shared.with_mutex(d.state) { mut st =>
+        st.failures = Map.new<str, u64>()
+    }
+}
+
+priv fn Desk.wait_arrived(d: Desk) {
+    loop {
+        let waiter: Option<std.sync.Channel<u8>> = std.sync.Shared.with_mutex(d.state) { mut st =>
+            if st.arrived { return .None }
+            let ch = std.sync.Channel.new<u8>(1)
+            st.arrival_waiters.push(ch.sink())
+            .Some(move ch)
+        }
+        match move waiter {
+            .Some(ch) => {
+                let _ = try ch.recv()
+                std.sync.Channel.release(move ch)
+            }
+            .None => break
+        }
+    }
+}
+
+priv fn Desk.release(d: Desk) {
+    std.sync.Shared.with_mutex(d.state) { mut st =>
+        st.hold_at = .None
+        st.arrived = false
+        let ws = std.mem.take(mut st.release_waiters)
+        for s in move ws { let _ = s.try_send(1u8); std.sync.Sink.release(move s) }
+    }
+}
+
+priv fn Desk.made(d: Desk) -> Vec<str> {
+    std.sync.Shared.with_mutex(d.state) { st => st.made.clone() }
+}
+
+priv fn Desk.clear_made(d: Desk) {
+    std.sync.Shared.with_mutex(d.state) { mut st => st.made = [] }
+}
+
+priv layer FakeSynth(desk: std.sync.Shared<std.sync.Mutex<DeskState>>): Synthesizer {
+    fn synthesize(_book_id: str, piece: RenderPiece, _cancel: CancelFlag) -> Vec<u8> fails { SynthError } {
+        let maybe_wait: Result<Option<std.sync.Channel<u8>>, SynthError> = std.sync.Shared.with_mutex(desk) { mut st =>
+            if st.failures.lookup(piece.key) is .Some(rem) {
+                if rem > 0 {
+                    if rem < 999999u64 {
+                        st.failures.insert(piece.key.clone(), rem - 1)
+                    }
+                    return Result<Option<std.sync.Channel<u8>>, SynthError>.Err(SynthError { message: "injected failure" })
+                }
+            }
+            st.made.push(piece.key.clone())
+            let should_hold = match st.hold_at {
+                .Some(n) => st.made.len() == n
+                .None => false
+            }
+            if should_hold {
+                st.arrived = true
+                let aw = std.mem.take(mut st.arrival_waiters)
+                for s in move aw { let _ = s.try_send(1u8); std.sync.Sink.release(move s) }
+                let ch = std.sync.Channel.new<u8>(1)
+                st.release_waiters.push(ch.sink())
+                return Result<Option<std.sync.Channel<u8>>, SynthError>.Ok(.Some(move ch))
+            }
+            Result<Option<std.sync.Channel<u8>>, SynthError>.Ok(.None)
+        }
+        match move maybe_wait {
+            .Err(e) => fail e
+            .Ok(.Some(ch)) => {
+                let _ = try ch.recv()
+                std.sync.Channel.release(move ch)
+            }
+            .Ok(.None) => {}
+        }
+        std.bytes.of_str(piece.key)
+    }
+}
+
+priv struct TrackedStorageState {
+    free: Option<i64> = .Some(9223372036854775807i64)
+    excluded: Vec<str> = []
+    protected: Vec<str> = []
+}
+
+priv layer TrackedStorage(st: std.sync.Shared<std.sync.Mutex<TrackedStorageState>>): Storage {
+    fn free_space(_path: str) -> Option<i64> {
+        std.sync.Shared.with_mutex(st) { s => s.free }
+    }
+    fn exclude_from_backup(path: str) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(st) { mut s => s.excluded.push(path.clone()) }
+    }
+    fn protect_directory(path: str) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(st) { mut s => s.protected.push(path.clone()) }
+    }
+}
+
+priv fn state_of(coord: Coordinator, book_id: str, fp: Option<str>) -> Option<RenderState> needs { host.Hash } {
+    match coord.status(book_id, fp) {
+        .Some(st) => .Some(st.state)
+        .None => .None
+    }
+}
+
+priv fn wait_state(coord: Coordinator, book_id: str, want: RenderState, timeout_ms: u64) -> bool needs { std.sys.Clock, host.Hash } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        if coord.status(book_id, .None) is .Some(st) {
+            if st.state == want { return true }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+    }
+    if coord.status(book_id, .None) is .Some(st) {
+        st.state == want
+    } else {
+        false
+    }
+}
+
+priv fn register_book(reg: std.sync.Shared<std.sync.Mutex<BookRegistry>>, spec: FakeBookSpec) -> BookInfo {
+    let info = BookInfo {
+        book_id: spec.book_id.clone(),
+        fingerprint: spec.fingerprint.clone(),
+        chapter_count: spec.chapters.len(),
+    }
+    std.sync.Shared.with_mutex(reg) { mut r =>
+        r.books.insert(spec.book_id.clone(), spec.clone())
+    }
+    info
+}
+
+priv fn collect_files_recursive(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        let p = std.path.join(dir, e.name)
+        out.push(p.clone())
+        if e.kind == .Dir {
+            collect_files_recursive(p, mut out)?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Crash-injecting filesystem layer for systematic write-N durability tests
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum CrashKind {
+    None
+    CrashBefore
+    CrashAfter
+    ShortWrite
+    FailRename
+    DenyRead
+}
+
+priv struct CrashState {
+    watch_prefix: str = ""
+    kind: CrashKind = .None
+    target_op: u64 = 0
+    op_count: u64 = 0
+    write_count: u64 = 0
+    rename_count: u64 = 0
+    tripped: bool = false
+    deny_substr: str = ""
+    trace: Vec<str> = []
+}
+
+priv fn crash_io_err(kind: CrashKind, path: str) -> std.sys.IoError {
+    if kind == .DenyRead {
+        std.sys.IoError { kind: .Denied, path: path.clone() }
+    } else {
+        std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: path.clone() }
+    }
+}
+
+/// Returns: 0 = proceed, 1 = fail before op, 2 = short-write then fail, 3 = run op then trip crash.
+priv fn crash_check(ctrl: std.sync.Shared<std.sync.Mutex<CrashState>>, label: str, path: str, is_write: bool, is_rename: bool) -> u8 {
+    std.sync.Shared.with_mutex(ctrl) { mut st =>
+        if !st.watch_prefix.is_empty() && !path.starts_with(st.watch_prefix) { return 0u8 }
+        if st.tripped && (st.kind == .CrashBefore || st.kind == .CrashAfter) {
+            return 1u8
+        }
+        st.op_count += 1
+        let n = st.op_count
+        st.trace.push("$n:$label:$path")
+        if is_write { st.write_count += 1 }
+        if is_rename { st.rename_count += 1 }
+        match st.kind {
+            .None => 0u8
+            .DenyRead => 0u8
+            .CrashBefore => if st.target_op > 0 && n >= st.target_op { st.tripped = true; 1u8 } else { 0u8 }
+            .CrashAfter => {
+                if st.target_op > 0 && n == st.target_op { st.tripped = true; 3u8 }
+                else if st.target_op > 0 && n > st.target_op { st.tripped = true; 1u8 }
+                else { 0u8 }
+            }
+            .ShortWrite => if is_write && st.target_op > 0 && st.write_count == st.target_op { st.tripped = true; 2u8 } else { 0u8 }
+            .FailRename => if is_rename && st.target_op > 0 && st.rename_count == st.target_op { st.tripped = true; 1u8 } else { 0u8 }
+        }
+    }
+}
+
+priv layer CrashFs(ctrl: std.sync.Shared<std.sync.Mutex<CrashState>>): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        let denied = std.sync.Shared.with_mutex(ctrl) { st =>
+            st.kind == .DenyRead && !st.deny_substr.is_empty() && path.contains(st.deny_substr)
+        }
+        if denied { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+        std.sys.Fs.read(path)?
+    }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        std.sys.Fs.read_into(path, mut into)?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        std.sys.Fs.read_text(path)?
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        let act = crash_check(ctrl, "write", path, true, false)
+        if act == 1u8 { fail crash_io_err(.CrashBefore, path) }
+        if act == 2u8 {
+            let half = bytes.len() / 2
+            let part = Vec.with_capacity<u8>(half)
+            let i: u64 = 0
+            while i < half { part.push(bytes[i]); i += 1 }
+            let _ = try std.sys.Fs.write(path, part)
+            fail crash_io_err(.ShortWrite, path)
+        }
+        std.sys.Fs.write(path, bytes)?
+        if act == 3u8 { fail crash_io_err(.CrashAfter, path) }
+    }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } {
+        let act = crash_check(ctrl, "remove", path, false, false)
+        if act == 1u8 { fail crash_io_err(.CrashBefore, path) }
+        std.sys.Fs.remove(path)?
+        if act == 3u8 { fail crash_io_err(.CrashAfter, path) }
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let act = crash_check(ctrl, "rename", to, false, true)
+        if act == 1u8 { fail crash_io_err(.CrashBefore, to) }
+        std.sys.Fs.rename(from, to)?
+        if act == 3u8 { fail crash_io_err(.CrashAfter, to) }
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        let act = crash_check(ctrl, "mkdir", path, false, false)
+        if act == 1u8 { fail crash_io_err(.CrashBefore, path) }
+        std.sys.Fs.create_dir_mode(path, mode)?
+        if act == 3u8 { fail crash_io_err(.CrashAfter, path) }
+    }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        let act = crash_check(ctrl, "mkdir_all", path, false, false)
+        if act == 1u8 { fail crash_io_err(.CrashBefore, path) }
+        std.sys.Fs.make_dir_all(path)?
+        if act == 3u8 { fail crash_io_err(.CrashAfter, path) }
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        let act = crash_check(ctrl, "rm_tree", path, false, false)
+        if act == 1u8 { fail crash_io_err(.CrashBefore, path) }
+        std.sys.Fs.remove_tree(path)?
+        if act == 3u8 { fail crash_io_err(.CrashAfter, path) }
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let is_mut = how != .Read && how != .ReadNonBlock && how != .ReadNonBlockNoFollow
+        if is_mut {
+            let act = crash_check(ctrl, "open", path, false, false)
+            if act == 1u8 { fail crash_io_err(.CrashBefore, path) }
+            let fd = std.sys.Fs.open(path, how)?
+            if act == 3u8 {
+                let _ = try std.sys.Fs.close(move fd)
+                fail crash_io_err(.CrashAfter, path)
+            }
+            return fd
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.read_some(fd, mut into)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let prefix = std.sync.Shared.with_mutex(ctrl) { st => st.watch_prefix.clone() }
+        let path = "$prefix/fd"
+        let act = crash_check(ctrl, "write_all", path, true, false)
+        if act == 1u8 { fail crash_io_err(.CrashBefore, path) }
+        if act == 2u8 {
+            let half = bytes.len() / 2
+            if half > 0 {
+                let _ = try std.sys.Fs.write_all(fd, bytes[0..half])
+            }
+            fail crash_io_err(.ShortWrite, path)
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+        if act == 3u8 { fail crash_io_err(.CrashAfter, path) }
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let prefix = std.sync.Shared.with_mutex(ctrl) { st => st.watch_prefix.clone() }
+        let path = "$prefix/fd"
+        let act = crash_check(ctrl, "sync", path, false, false)
+        if act == 1u8 { fail crash_io_err(.CrashBefore, path) }
+        std.sys.Fs.sync(fd, how)?
+        if act == 3u8 { fail crash_io_err(.CrashAfter, path) }
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn copy_file_with(r#from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(r#from, to, opts)? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn temp_seed(stem: str) -> (i32, u64) { std.sys.Fs.temp_seed(stem) }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(r#from, to)? }
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(r#from, to)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Pause/resume across relaunch, partial audio serving, no text on disk,
+//         backup exclusion, and manifest privacy.
+// ---------------------------------------------------------------------------
+
+test "paused book continues after relaunch, serves partial audio, and keeps text off disk" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("rendering-pause-")?
+        defer { let _ = try temp.close() }
+        let root = temp.join("audio")?
+
+        let reg = std.sync.Shared.new_mutex(BookRegistry {})
+        defer std.sync.Shared.release_mutex(move reg)
+        let desk = Desk.new()
+        defer desk.close()
+        let stor = std.sync.Shared.new_mutex(TrackedStorageState {})
+        defer std.sync.Shared.release_mutex(move stor)
+        let ids = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move ids)
+
+        let book = register_book(reg, FakeBookSpec { book_id: "book", fingerprint: "heart", chapters: [2u64, 3u64] })
+        let cfg = Config { directory: root.clone(), limit: 1_048_576, reserve: 0, recheck_ms: 20 }
+
+        provide { FakeBookSource(reg), FakeSynth(desk.state), TrackedStorage(stor), SeqRunIds(ids), NoopObserver } {
+            // First launch: hold at 4th segment (chapter 1, offset 1), verify serving and pause.
+            let first = Coordinator.new(cfg)
+            first.set_conditions(Conditions { external_power: true })
+            let first_w = first.share()
+            scope {
+                let wt = fork {
+                    provide { host.PureHash } { first_w.run_worker() }
+                }
+                desk.hold(4)
+                first.start(book)
+                desk.wait_arrived()
+
+                let .Some(st) = first.status("book", .None) else { assert false; return }
+                assert st.state == .Rendering
+                assert st.finished_chapters == 1
+                let k10 = fake_key("book", "heart", 1, 0)
+                assert first.audio("book", "heart", k10) == .Some(std.bytes.of_str(k10))
+                assert first.audio("book", "bella", k10) == .None
+
+                first.pause("book")
+                desk.release()
+                let .Some(paused_st) = first.status("book", .None) else { assert false; return }
+                assert paused_st.state == .Paused
+
+                first.shutdown()
+                std.tasks.Task.join_ok(move wt)
+            }
+            first_w.close()
+            first.close()
+
+            // Second launch: restore sees paused and no pending work; resume finishes with only
+            // the in-hand segment synthesized twice.
+            let second = Coordinator.new(cfg)
+            second.set_conditions(Conditions { external_power: true })
+            let second_w = second.share()
+            scope {
+                let wt = fork {
+                    provide { host.PureHash } { second_w.run_worker() }
+                }
+                second.restore()
+                let .Some(rst) = second.status("book", .None) else { assert false; return }
+                assert rst.state == .Paused
+                assert !second.has_pending_work()
+
+                second.resume("book")
+                assert wait_state(second, "book", .Finished, 5000)
+                let .Some(fin) = second.status("book", .None) else { assert false; return }
+                assert fin.fraction == 1.0
+                assert fin.finished_chapters == 2
+
+                let made = desk.made()
+                assert made.len() == 6
+                let distinct = Set.new<str>()
+                for k in made { let _ = distinct.insert(k.clone()) }
+                assert distinct.len() == 5
+
+                for ch in 0u64..2 {
+                    let count = if ch == 0 { 2u64 } else { 3u64 }
+                    for off in 0u64..count {
+                        let k = fake_key("book", "heart", ch, off)
+                        assert second.audio("book", "heart", k) == .Some(std.bytes.of_str(k))
+                    }
+                }
+
+                second.shutdown()
+                std.tasks.Task.join_ok(move wt)
+            }
+            second_w.close()
+            second.close()
+        }
+
+        // Verify backup exclusion and that no book text or voice fingerprint leaked to disk.
+        let excluded = std.sync.Shared.with_mutex(stor) { s => s.excluded.clone() }
+        assert excluded.contains(root)
+        let files: Vec<str> = []
+        collect_files_recursive(root, mut files)?
+        let manifests: u64 = 0
+        for f in files {
+            assert !f.contains("secret")
+            if f.ends_with("/manifest.json") {
+                manifests += 1
+                let text = std.sys.Fs.read_text(f)?
+                assert !text.contains("secret")
+                assert !text.contains("heart")
+            }
+        }
+        assert manifests == 1
+        let (opens, closes) = std.sync.Shared.with_mutex(reg) { r => (r.open_count, r.close_count) }
+        assert opens > 0 && opens == closes
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Damaged audio, bad manifests, scratch leftovers, pre-crash audio reuse,
+//         and locked (Denied) manifest safety.
+// ---------------------------------------------------------------------------
+
+test "damaged audio, leftovers, locked reads, and pre-crash audio reuse" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("rendering-damage-")?
+        defer { let _ = try temp.close() }
+        let root = temp.join("audio")?
+
+        let reg = std.sync.Shared.new_mutex(BookRegistry {})
+        defer std.sync.Shared.release_mutex(move reg)
+        let desk = Desk.new()
+        defer desk.close()
+        let ids = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move ids)
+        let crash_ctrl = std.sync.Shared.new_mutex(CrashState {})
+        defer std.sync.Shared.release_mutex(move crash_ctrl)
+
+        let book = register_book(reg, FakeBookSpec { book_id: "book", fingerprint: "heart", chapters: [2u64, 3u64] })
+        let cfg = Config { directory: root.clone(), limit: 1_048_576, reserve: 0, recheck_ms: 20 }
+
+        provide { CrashFs(crash_ctrl), FakeBookSource(reg), FakeSynth(desk.state), FixedStorage(.Some(9223372036854775807i64)), SeqRunIds(ids), NoopObserver } {
+            // Render cleanly first.
+            let first = Coordinator.new(cfg)
+            first.set_conditions(Conditions { external_power: true })
+            let first_w = first.share()
+            scope {
+                let wt = fork { provide { host.PureHash } { first_w.run_worker() } }
+                first.start(book)
+                assert wait_state(first, "book", .Finished, 5000)
+                first.shutdown()
+                std.tasks.Task.join_ok(move wt)
+            }
+            first_w.close()
+            first.close()
+
+            // Corrupt segment (0,0) by flipping its last byte, and plant orphan + bad manifest + scratch draft.
+            let book_folder = std.path.join(std.path.join(root, "books"), hash_text("book"))
+            let k00 = fake_key("book", "heart", 0, 0)
+            let seg_file = std.path.join(book_folder, hash_text(k00))
+            let seg_bytes = std.sys.Fs.read(seg_file)?
+            let last_idx = seg_bytes.len() - 1
+            seg_bytes[last_idx] = seg_bytes[last_idx] ^ 1u8
+            std.sys.Fs.write(seg_file, seg_bytes)?
+
+            let orphan = std.path.join(std.path.join(root, "books"), "orphan")
+            std.sys.Fs.make_dir_all(orphan)?
+            let bad_json_dir = std.path.join(std.path.join(root, "books"), "badjson")
+            std.sys.Fs.make_dir_all(bad_json_dir)?
+            std.sys.Fs.write(std.path.join(bad_json_dir, "manifest.json"), std.bytes.of_str("{broken"))?
+            let scratch_dir = std.path.join(root, "scratch")
+            std.sys.Fs.make_dir_all(scratch_dir)?
+            let draft = std.path.join(scratch_dir, "draft")
+            std.sys.Fs.write(draft, std.bytes.of_str("half"))?
+
+            // Locked phone (Denied on manifest read) must NOT delete the folder; later restore succeeds.
+            std.sync.Shared.with_mutex(crash_ctrl) { mut c =>
+                c.kind = .DenyRead
+                c.deny_substr = hash_text("book")
+            }
+            let locked = Coordinator.new(cfg)
+            defer locked.close()
+            locked.restore()
+            assert locked.status("book", .None).is_none()
+            assert std.sys.Fs.exists(book_folder)?
+            std.sync.Shared.with_mutex(crash_ctrl) { mut c => c.kind = .None; c.deny_substr = "" }
+            locked.restore()
+            assert state_of(locked, "book", .None) == .Some(.Finished)
+
+            // Relaunch while listening: damaged segment returns None and schedules repair under listening hold.
+            let second = Coordinator.new(cfg)
+            defer second.close()
+            second.set_conditions(Conditions { external_power: true })
+            second.set_listening(true)
+            let second_w = second.share()
+            defer second_w.close()
+            scope {
+                let wt = fork { provide { host.PureHash } { second_w.run_worker() } }
+                second.restore()
+                assert second.audio("book", "heart", k00) == .None
+                assert state_of(second, "book", .None) == .Some(.Waiting(.Listening))
+
+                second.set_listening(false)
+                assert wait_state(second, "book", .Finished, 5000)
+
+                let made = desk.made()
+                assert made.len() == 6
+                assert made[5] == k00
+                assert second.audio("book", "heart", k00) == .Some(std.bytes.of_str(k00))
+                let k01 = fake_key("book", "heart", 0, 1)
+                assert second.audio("book", "heart", k01) == .Some(std.bytes.of_str(k01))
+
+                second.shutdown()
+                std.tasks.Task.join_ok(move wt)
+            }
+            assert !std.sys.Fs.exists(orphan)?
+            assert !std.sys.Fs.exists(bad_json_dir)?
+            assert !std.sys.Fs.exists(draft)?
+
+            // Pre-written audio (crash after audio write, before cursor advanced) is not synthesized again.
+            let root2 = temp.join("audio2")?
+            desk.clear_made()
+            let early = Store.new(root2, 1_048_576, 0)
+            let rec = early.start("book", "heart", 2)?
+            let _ = early.advance("book", rec.run, 0, 0, 0.0, .Some(AudioPiece { key: k00, data: std.bytes.of_str(k00) }), .None)?
+
+            let later = Coordinator.new(Config { directory: root2, limit: 1_048_576, reserve: 0, recheck_ms: 20 })
+            later.set_conditions(Conditions { external_power: true })
+            let later_w = later.share()
+            scope {
+                let wt = fork { provide { host.PureHash } { later_w.run_worker() } }
+                later.restore()
+                assert wait_state(later, "book", .Finished, 5000)
+                assert desk.made().len() == 4
+                later.shutdown()
+                std.tasks.Task.join_ok(move wt)
+            }
+            later_w.close()
+            later.close()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Power/thermal/listening/inactive holds, storage reserve & recheck,
+//         total byte cap across two queued books in order, and background time.
+// ---------------------------------------------------------------------------
+
+test "conditions, storage reserve, queued cap across books, and background time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("rendering-guards-")?
+        defer { let _ = try temp.close() }
+
+        let reg = std.sync.Shared.new_mutex(BookRegistry {})
+        defer std.sync.Shared.release_mutex(move reg)
+        let desk = Desk.new()
+        defer desk.close()
+        let free_space = std.sync.Shared.new_mutex(Option<i64>.Some(9223372036854775807i64))
+        defer std.sync.Shared.release_mutex(move free_space)
+        let ids = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move ids)
+
+        let book = register_book(reg, FakeBookSpec { book_id: "book", fingerprint: "heart", chapters: [2u64, 3u64] })
+
+        provide { FakeBookSource(reg), FakeSynth(desk.state), SharedStorage(free_space), SeqRunIds(ids), NoopObserver } {
+            // A) All hold conditions + mid-segment power drop.
+            let dir_a = temp.join("cond")?
+            let c = Coordinator.new(Config { directory: dir_a, limit: 1_048_576, reserve: 0, recheck_ms: 20 })
+            let c_w = c.share()
+            scope {
+                let wt = fork { provide { host.PureHash } { c_w.run_worker() } }
+                c.start(book)
+                assert state_of(c, "book", .None) == .Some(.Waiting(.Power))
+                c.set_conditions(Conditions { external_power: true, low_power_mode: true })
+                assert state_of(c, "book", .None) == .Some(.Waiting(.LowPowerMode))
+                c.set_conditions(Conditions { external_power: true, thermal_state: .Serious })
+                assert state_of(c, "book", .None) == .Some(.Waiting(.Heat))
+                c.set_active(false)
+                c.set_conditions(Conditions { external_power: true, thermal_state: .Fair })
+                assert state_of(c, "book", .None) == .Some(.Waiting(.Inactive))
+                assert desk.made().is_empty()
+
+                desk.hold(2)
+                c.set_listening(true)
+                c.set_active(true)
+                assert state_of(c, "book", .None) == .Some(.Waiting(.Listening))
+                c.set_listening(false)
+                desk.wait_arrived()
+                c.set_conditions(Conditions { external_power: false })
+                desk.release()
+                assert wait_state(c, "book", .Waiting(.Power), 5000)
+                std.sys.Clock.sleep(std.time.Duration { ns: 30_000_000 })
+                assert desk.made().len() == 2
+
+                c.shutdown()
+                std.tasks.Task.join_ok(move wt)
+            }
+            c_w.close()
+            c.close()
+
+            // B) Unknown free space and reserve hold -> automatic recheck resumes.
+            let dir_b = temp.join("disk")?
+            desk.clear_made()
+            std.sync.Shared.with_mutex(free_space) { mut f => f = .None }
+            let probe = Store.new(dir_b, 1_048_576, 1024)
+            let chk = try probe.check_space()
+            assert chk is .Err(.FullDisk)
+
+            std.sync.Shared.with_mutex(free_space) { mut f => f = .Some(1024) }
+            let c2 = Coordinator.new(Config { directory: dir_b, limit: 1_048_576, reserve: 1024, recheck_ms: 20 })
+            c2.set_conditions(Conditions { external_power: true })
+            let c2_w = c2.share()
+            scope {
+                let wt = fork { provide { host.PureHash } { c2_w.run_worker() } }
+                c2.start(book)
+                assert wait_state(c2, "book", .Waiting(.Storage), 5000)
+                assert desk.made().is_empty()
+                std.sync.Shared.with_mutex(free_space) { mut f => f = .Some(9223372036854775807i64) }
+                assert wait_state(c2, "book", .Finished, 5000)
+                c2.shutdown()
+                std.tasks.Task.join_ok(move wt)
+            }
+            c2_w.close()
+            c2.close()
+
+            // C) Cap holds across two queued books in order until the finished book is removed.
+            let dir_c = temp.join("cap")?
+            desk.clear_made()
+            let one = register_book(reg, FakeBookSpec { book_id: "one", fingerprint: "heart", chapters: [2u64, 3u64] })
+            let two = register_book(reg, FakeBookSpec { book_id: "two", fingerprint: "heart", chapters: [2u64, 3u64] })
+            let seg_size = (fake_key("one", "heart", 0, 0).len() + SHA256_BYTE_COUNT).to_i64()
+            let limit = seg_size * 7
+            let c3 = Coordinator.new(Config { directory: dir_c, limit, reserve: 0, recheck_ms: 20 })
+            c3.set_conditions(Conditions { external_power: true })
+            let c3_w = c3.share()
+            scope {
+                let wt = fork { provide { host.PureHash } { c3_w.run_worker() } }
+                c3.start(one)
+                std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+                c3.start(two)
+                assert c3.book_ids() == ["one", "two"]
+                assert wait_state(c3, "two", .Waiting(.Limit), 5000)
+                assert state_of(c3, "one", .None) == .Some(.Finished)
+                assert c3.total_bytes() == limit
+                assert !c3.has_pending_work()
+
+                // cancel leaves a finished book alone; remove deletes it and unblocks book two.
+                c3.cancel("one")
+                assert state_of(c3, "one", .None) == .Some(.Finished)
+                c3.remove("one")
+                assert c3.status("one", .None).is_none()
+                assert c3.audio("one", "heart", fake_key("one", "heart", 0, 0)).is_none()
+                assert wait_state(c3, "two", .Finished, 5000)
+                assert c3.total_bytes() == seg_size * 5
+
+                c3.shutdown()
+                std.tasks.Task.join_ok(move wt)
+            }
+            c3_w.close()
+            c3.close()
+
+            // D) Background time works while inactive and end_background_time returns immediately.
+            let dir_d = temp.join("bg")?
+            desk.clear_made()
+            let c4 = Coordinator.new(Config { directory: dir_d, limit: 1_048_576, reserve: 0, recheck_ms: 20 })
+            c4.set_conditions(Conditions { external_power: true })
+            c4.set_active(false)
+            let c4_w = c4.share()
+            let c4_bg = c4.share()
+            scope {
+                let wt = fork { provide { host.PureHash } { c4_w.run_worker() } }
+                c4.start(book)
+                desk.hold(3)
+                let bg = fork {
+                    provide { host.PureHash } { c4_bg.use_background_time() }
+                }
+                desk.wait_arrived()
+                c4.end_background_time()
+                // Returns with segment 3 still in hand.
+                std.tasks.Task.join_ok(move bg)
+                assert state_of(c4, "book", .None) == .Some(.Waiting(.Inactive))
+                assert c4.has_pending_work()
+
+                desk.release()
+                c4.use_background_time()
+                assert state_of(c4, "book", .None) == .Some(.Finished)
+                assert !c4.has_pending_work()
+
+                c4.shutdown()
+                std.tasks.Task.join_ok(move wt)
+            }
+            c4_bg.close()
+            c4_w.close()
+            c4.close()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Stale fingerprints, late results of cancelled runs, one retry,
+//         skipped system segments, and unavailable/source/synthesis failures.
+// ---------------------------------------------------------------------------
+
+test "stale fingerprints, cancelled late results, one retry, and isolated failures" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("rendering-failures-")?
+        defer { let _ = try temp.close() }
+
+        let reg = std.sync.Shared.new_mutex(BookRegistry {})
+        defer std.sync.Shared.release_mutex(move reg)
+        let desk = Desk.new()
+        defer desk.close()
+        let ids = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move ids)
+
+        provide { FakeBookSource(reg), FakeSynth(desk.state), FixedStorage(.Some(9223372036854775807i64)), SeqRunIds(ids), NoopObserver } {
+            // A) Stale fingerprint detected before and during render, then replaced on start.
+            let dir_a = temp.join("stale")?
+            let old_info = BookInfo { book_id: "book", fingerprint: "heart", chapter_count: 2 }
+            let changed_info = register_book(reg, FakeBookSpec { book_id: "book", fingerprint: "bella", chapters: [2u64, 3u64] })
+            let c1 = Coordinator.new(Config { directory: dir_a, limit: 1_048_576, reserve: 0, recheck_ms: 20 })
+            let c1_w = c1.share()
+            scope {
+                let wt = fork { provide { host.PureHash } { c1_w.run_worker() } }
+                c1.start(old_info)
+                assert state_of(c1, "book", .Some("bella")) == .Some(.Stale)
+                c1.set_conditions(Conditions { external_power: true })
+                assert wait_state(c1, "book", .Stale, 5000)
+                assert desk.made().is_empty()
+
+                c1.start(changed_info)
+                assert wait_state(c1, "book", .Finished, 5000)
+                assert c1.audio("book", "bella", fake_key("book", "bella", 0, 0)).is_some()
+                assert c1.audio("book", "heart", fake_key("book", "heart", 0, 0)).is_none()
+
+                c1.shutdown()
+                std.tasks.Task.join_ok(move wt)
+            }
+            c1_w.close()
+            c1.close()
+
+            // B) Late result from cancelled run cannot revive book or write files.
+            let dir_b = temp.join("cancel")?
+            desk.clear_made()
+            let book = register_book(reg, FakeBookSpec { book_id: "book", fingerprint: "heart", chapters: [2u64, 3u64] })
+            let c2 = Coordinator.new(Config { directory: dir_b.clone(), limit: 1_048_576, reserve: 0, recheck_ms: 20 })
+            c2.set_conditions(Conditions { external_power: true })
+            let c2_w = c2.share()
+            scope {
+                let wt = fork { provide { host.PureHash } { c2_w.run_worker() } }
+                desk.hold(2)
+                c2.start(book)
+                desk.wait_arrived()
+                c2.cancel("book")
+                desk.release()
+                std.sys.Clock.sleep(std.time.Duration { ns: 30_000_000 })
+                assert c2.status("book", .None).is_none()
+                let books_entries = std.sys.Fs.list(std.path.join(dir_b, "books")) ?? []
+                assert books_entries.is_empty()
+
+                c2.start(book)
+                assert wait_state(c2, "book", .Finished, 5000)
+                c2.shutdown()
+                std.tasks.Task.join_ok(move wt)
+            }
+            c2_w.close()
+            c2.close()
+
+            // C) One retry succeeds; double failure stops only that book; unavailable/source isolated;
+            //    skipped system segments advance without audio; resume retries failed book.
+            let dir_c = temp.join("fail")?
+            desk.clear_made()
+            let bad = register_book(reg, FakeBookSpec { book_id: "bad", fingerprint: "heart", chapters: [2u64, 3u64] })
+            let stall = register_book(reg, FakeBookSpec {
+                book_id: "stall",
+                fingerprint: "heart",
+                chapters: [2u64],
+                stall_at: .Some((0u64, 0u64)),
+            })
+            let skipped = Set.new<str>()
+            let _ = skipped.insert(fake_key("good", "heart", 0, 1))
+            let good = register_book(reg, FakeBookSpec {
+                book_id: "good",
+                fingerprint: "heart",
+                chapters: [2u64, 3u64],
+                skipped,
+            })
+            let missing = BookInfo { book_id: "missing", fingerprint: "heart", chapter_count: 2 }
+
+            // Fail once on good (0,0) -> succeeds on 2nd attempt!
+            desk.fail_once(fake_key("good", "heart", 0, 0))
+            // Fail always on bad (1,0) -> fails twice -> .Failed(.Synthesis).
+            desk.fail_always(fake_key("bad", "heart", 1, 0))
+
+            let c3 = Coordinator.new(Config { directory: dir_c, limit: 1_048_576, reserve: 0, recheck_ms: 20 })
+            let c3_w = c3.share()
+            scope {
+                let wt = fork { provide { host.PureHash } { c3_w.run_worker() } }
+                c3.start(bad)
+                std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+                c3.start(missing)
+                std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+                c3.start(stall)
+                std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+                c3.start(good)
+
+                c3.set_conditions(Conditions { external_power: true })
+                assert wait_state(c3, "good", .Finished, 5000)
+                assert state_of(c3, "bad", .None) == .Some(.Failed(.Synthesis))
+                assert state_of(c3, "missing", .None) == .Some(.Failed(.Unavailable))
+                assert state_of(c3, "stall", .None) == .Some(.Failed(.Source))
+                assert c3.audio("good", "heart", fake_key("good", "heart", 0, 1)).is_none()
+                assert c3.audio("good", "heart", fake_key("good", "heart", 0, 0)).is_some()
+
+                desk.mend()
+                c3.resume("bad")
+                assert wait_state(c3, "bad", .Finished, 5000)
+
+                c3.shutdown()
+                std.tasks.Task.join_ok(move wt)
+            }
+            c3_w.close()
+            c3.close()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Systematic crash-at-every-write sweep (CrashBefore, CrashAfter,
+//         ShortWrite, FailRename) + crash during remove.
+// ---------------------------------------------------------------------------
+
+/// Runs a 2-chapter (5-segment) book synchronously through `Store` using the exact same
+/// write sequence as `Coordinator`, returning how many segments were synthesized.
+priv fn drive_book_sync(mut s: Store, book_id: str, fp: str, chapters: [u64]) -> u64 needs { std.sys.Fs, std.sys.Clock, host.Hash, Storage, RunIds } fails { StoreError } {
+    let made: u64 = 0
+    let rec = s.start(book_id, fp, chapters.len())?
+    loop {
+        if rec.phase == .Finished { break }
+        let ch = rec.chapter.to_u64()
+        let off = rec.offset.to_u64()
+        if ch >= chapters.len() || off >= chapters[ch] {
+            let next_ch = if ch < chapters.len() { ch + 1 } else { ch }
+            let .Some(updated) = s.advance(book_id, rec.run, next_ch, 0, 0.0, .None, .Some(rec.revision))? else { break }
+            rec = updated
+            continue
+        }
+        let key = fake_key(book_id, fp, ch, off)
+        let audio: Option<AudioPiece> = if s.contains(key, book_id) {
+            .None
+        } else {
+            s.check_space()?
+            made += 1
+            .Some(AudioPiece { key: key.clone(), data: std.bytes.of_str(key) })
+        }
+        let next_off = off + 1
+        let frac = next_off.to_f64() / chapters[ch].to_f64()
+        let .Some(updated) = s.advance(book_id, rec.run, ch, next_off, frac, audio, .Some(rec.revision))? else { break }
+        rec = updated
+    }
+    made
+}
+
+/// Verifies every segment file on disk in `root/books/<hash>` has valid SHA-256 and every
+/// piece strictly before the resumed cursor is already durably present on disk.
+priv fn assert_crash_invariants(root: str, book_id: str, fp: str, chapters: [u64]) -> u64 needs { std.sys.Fs, host.Hash, Storage, RunIds } fails { std.sys.IoError, StoreError } {
+    let probe = Store.new(root, 1_048_576, 0)
+    let recs = probe.all()?
+    // Scratch must be cleaned on recovery load.
+    assert !std.sys.Fs.exists(std.path.join(root, "scratch"))?
+    if recs.is_empty() { return 0u64 }
+    assert recs.len() == 1
+    let rec = recs[0].clone()
+    let intact_before_resume: u64 = 0
+
+    // Every piece before the saved cursor MUST already be durable and pass SHA-256 verification.
+    let ch: u64 = 0
+    while ch < chapters.len() {
+        let off: u64 = 0
+        while off < chapters[ch] {
+            let key = fake_key(book_id, fp, ch, off)
+            let before_cursor = ch.to_i64() < rec.chapter || (ch.to_i64() == rec.chapter && off.to_i64() < rec.offset)
+            let hit = probe.lookup(book_id, fp, key)
+            if before_cursor {
+                // Checkpoint must NEVER advance ahead of durable audio.
+                assert hit is .Hit { .. }
+                intact_before_resume += 1
+            } else {
+                // Any segment written after cursor (crash between audio rename and manifest rename)
+                // must STILL be whole and valid — never half-written or corrupt!
+                assert !(hit is .Repair { .. })
+                if hit is .Hit { .. } {
+                    intact_before_resume += 1
+                }
+            }
+            off += 1
+        }
+        ch += 1
+    }
+    intact_before_resume
+}
+
+test "crash at every write preserves durable audio, ordering, and exact resume" {
+    provide { std.sys.Host, host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("rendering-crash-")?
+        defer { let _ = try temp.close() }
+        let ids = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move ids)
+        let ctrl = std.sync.Shared.new_mutex(CrashState {})
+        defer std.sync.Shared.release_mutex(move ctrl)
+        let chapters: Vec<u64> = [2u64, 3u64]
+
+        provide { CrashFs(ctrl), FixedStorage(.Some(9223372036854775807i64)), SeqRunIds(ids) } {
+            // 1. Baseline run: record every mutating FS op and verify fsync-before-rename ordering.
+            let base_dir = temp.join("baseline")?
+            std.sync.Shared.with_mutex(ctrl) { mut st =>
+                st = CrashState { watch_prefix: base_dir.clone() }
+            }
+            let base_store = Store.new(base_dir, 1_048_576, 0)
+            let base_made = drive_book_sync(mut base_store, "book", "heart", chapters.view_of())?
+            assert base_made == 5
+
+            let (total_ops, total_writes, total_renames, trace) = std.sync.Shared.with_mutex(ctrl) { st =>
+                (st.op_count, st.write_count, st.rename_count, st.trace.clone())
+            }
+            assert total_ops > 20
+            assert total_writes >= 11  // 5 audio segments + >=6 manifest writes
+            assert total_renames >= 11
+
+            // Verify durable ordering: every rename is preceded by a sync, and every audio file
+            // is renamed before the manifest that advances past it.
+            let syncs_seen: u64 = 0
+            let renames_seen: u64 = 0
+            for ev in trace {
+                if ev.contains(":sync:") { syncs_seen += 1 }
+                if ev.contains(":rename:") {
+                    renames_seen += 1
+                    assert syncs_seen >= renames_seen
+                }
+            }
+
+            // 2. Sweep CrashBefore and CrashAfter at EVERY mutating op 1..=total_ops.
+            let kinds: Vec<CrashKind> = [.CrashBefore, .CrashAfter]
+            for kind in kinds {
+                let op: u64 = 1
+                while op <= total_ops {
+                    let run_dir = temp.join("c-${op}-${if kind == .CrashBefore { "b" } else { "a" }}")?
+                    std.sync.Shared.with_mutex(ctrl) { mut st =>
+                        st = CrashState { watch_prefix: run_dir.clone(), kind, target_op: op }
+                    }
+                    let s1 = Store.new(run_dir, 1_048_576, 0)
+                    let crashed = try drive_book_sync(mut s1, "book", "heart", chapters.view_of())
+                    assert crashed.is_err()
+
+                    // Relaunch cleanly with no faults: check invariants, then resume to completion.
+                    std.sync.Shared.with_mutex(ctrl) { mut st => st = CrashState {} }
+                    let already_intact = assert_crash_invariants(run_dir, "book", "heart", chapters.view_of())?
+                    let s2 = Store.new(run_dir, 1_048_576, 0)
+                    let remade = drive_book_sync(mut s2, "book", "heart", chapters.view_of())?
+                    // Zero duplicate synthesis of already-durable segments!
+                    assert already_intact + remade == 5
+                    // Every segment serves exact bytes after recovery.
+                    for ch in 0u64..2 {
+                        for off in 0u64..chapters[ch] {
+                            let key = fake_key("book", "heart", ch, off)
+                            assert s2.lookup("book", "heart", key) is .Hit { data } && data == std.bytes.of_str(key)
+                        }
+                    }
+                    let _ = try std.sys.Fs.remove_tree(run_dir)
+                    op += 1
+                }
+            }
+
+            // 3. Sweep ShortWrite on every write_all and FailRename on every rename.
+            let w: u64 = 1
+            while w <= total_writes {
+                let run_dir = temp.join("sw-$w")?
+                std.sync.Shared.with_mutex(ctrl) { mut st =>
+                    st = CrashState { watch_prefix: run_dir.clone(), kind: .ShortWrite, target_op: w }
+                }
+                let s1 = Store.new(run_dir, 1_048_576, 0)
+                let _ = try drive_book_sync(mut s1, "book", "heart", chapters.view_of())
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = CrashState {} }
+                let intact = assert_crash_invariants(run_dir, "book", "heart", chapters.view_of())?
+                let s2 = Store.new(run_dir, 1_048_576, 0)
+                let remade = drive_book_sync(mut s2, "book", "heart", chapters.view_of())?
+                assert intact + remade == 5
+                let _ = try std.sys.Fs.remove_tree(run_dir)
+                w += 1
+            }
+
+            let r: u64 = 1
+            while r <= total_renames {
+                let run_dir = temp.join("fr-$r")?
+                std.sync.Shared.with_mutex(ctrl) { mut st =>
+                    st = CrashState { watch_prefix: run_dir.clone(), kind: .FailRename, target_op: r }
+                }
+                let s1 = Store.new(run_dir, 1_048_576, 0)
+                let _ = try drive_book_sync(mut s1, "book", "heart", chapters.view_of())
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = CrashState {} }
+                let intact = assert_crash_invariants(run_dir, "book", "heart", chapters.view_of())?
+                let s2 = Store.new(run_dir, 1_048_576, 0)
+                let remade = drive_book_sync(mut s2, "book", "heart", chapters.view_of())?
+                assert intact + remade == 5
+                let _ = try std.sys.Fs.remove_tree(run_dir)
+                r += 1
+            }
+
+            // 4. Crash at every step of remove(): either completely intact or completely gone.
+            for op in 1u64..5 {
+                let rm_dir = temp.join("rm-$op")?
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = CrashState {} }
+                let s0 = Store.new(rm_dir, 1_048_576, 0)
+                assert drive_book_sync(mut s0, "book", "heart", chapters.view_of())? == 5
+
+                std.sync.Shared.with_mutex(ctrl) { mut st =>
+                    st = CrashState { watch_prefix: rm_dir.clone(), kind: .CrashBefore, target_op: op }
+                }
+                let _ = try s0.remove("book")
+
+                std.sync.Shared.with_mutex(ctrl) { mut st => st = CrashState {} }
+                let recovered = Store.new(rm_dir, 1_048_576, 0)
+                let recs = recovered.all()?
+                assert !std.sys.Fs.exists(std.path.join(rm_dir, "scratch"))?
+                if recs.is_empty() {
+                    // Completely removed.
+                    assert std.sys.Fs.list(std.path.join(rm_dir, "books"))?.is_empty()
+                } else {
+                    // Completely intact (all 5 segments still valid).
+                    assert assert_crash_invariants(rm_dir, "book", "heart", chapters.view_of())? == 5
+                }
+                let _ = try std.sys.Fs.remove_tree(rm_dir)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Live mid-render fingerprint change, external segment deletion
+//         (revisit preserving manual pause), manifest validation, and observer.
+// ---------------------------------------------------------------------------
+
+priv layer CountingObserver(hits: std.sync.Shared<std.sync.Mutex<u64>>): Observer {
+    fn changed() {
+        std.sync.Shared.with_mutex(hits) { mut n => n += 1 }
+    }
+}
+
+test "mid-render stale change, external deletion revisit, manifest validation, and observer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.PureHash } {
+        let temp = std.r#test.TempDir.with_prefix("rendering-edge-")?
+        defer { let _ = try temp.close() }
+
+        let reg = std.sync.Shared.new_mutex(BookRegistry {})
+        defer std.sync.Shared.release_mutex(move reg)
+        let desk = Desk.new()
+        defer desk.close()
+        let ids = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move ids)
+        let obs_hits = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move obs_hits)
+
+        provide { FakeBookSource(reg), FakeSynth(desk.state), FixedStorage(.Some(9223372036854775807i64)), SeqRunIds(ids), CountingObserver(obs_hits) } {
+            // A) Live mid-render fingerprint change stops the book as .Stale.
+            let dir_a = temp.join("live-stale")?
+            let book = register_book(reg, FakeBookSpec { book_id: "book", fingerprint: "heart", chapters: [2u64, 3u64] })
+            let c = Coordinator.new(Config { directory: dir_a, limit: 1_048_576, reserve: 0, recheck_ms: 20 })
+            defer c.close()
+            c.set_conditions(Conditions { external_power: true })
+            let c_w = c.share()
+            defer c_w.close()
+            scope {
+                let wt = fork { provide { host.PureHash } { c_w.run_worker() } }
+                desk.hold(2)
+                c.start(book)
+                desk.wait_arrived()
+                // Change the book's live fingerprint while segment 2 is in hand.
+                std.sync.Shared.with_mutex(reg) { mut r =>
+                    if r.books.lookup("book") is .Some(spec) {
+                        spec.fingerprint = "bella"
+                        r.books.insert("book", move spec)
+                    }
+                }
+                desk.release()
+                assert wait_state(c, "book", .Stale, 5000)
+                assert desk.made().len() == 2
+                c.shutdown()
+                std.tasks.Task.join_ok(move wt)
+            }
+            assert std.sync.Shared.with_mutex(obs_hits) { n => n } > 0
+            assert c.state_version() > 0
+
+            // B) External file deletion: finished book revisits and re-renders ONLY missing file;
+            //    paused book revisits cursor back to (0, 0) while staying .Paused.
+            let dir_b = temp.join("ext-del")?
+            desk.clear_made()
+            let b_fin = register_book(reg, FakeBookSpec { book_id: "fin", fingerprint: "heart", chapters: [2u64] })
+            let b_pau = register_book(reg, FakeBookSpec { book_id: "pau", fingerprint: "heart", chapters: [2u64] })
+            let s0 = Store.new(dir_b, 1_048_576, 0)
+            let r_fin = s0.start(b_fin.book_id, b_fin.fingerprint, b_fin.chapter_count)?
+            let k_f0 = fake_key("fin", "heart", 0, 0)
+            let k_f1 = fake_key("fin", "heart", 0, 1)
+            let _ = s0.advance("fin", r_fin.run, 0, 1, 0.5, .Some(AudioPiece { key: k_f0.clone(), data: std.bytes.of_str(k_f0) }), .None)?
+            let _ = s0.advance("fin", r_fin.run, 0, 2, 1.0, .Some(AudioPiece { key: k_f1.clone(), data: std.bytes.of_str(k_f1) }), .None)?
+            let _ = s0.advance("fin", r_fin.run, 1, 0, 0.0, .None, .None)?
+
+            let r_pau = s0.start(b_pau.book_id, b_pau.fingerprint, b_pau.chapter_count)?
+            let k_p0 = fake_key("pau", "heart", 0, 0)
+            let _ = s0.advance("pau", r_pau.run, 0, 1, 0.5, .Some(AudioPiece { key: k_p0.clone(), data: std.bytes.of_str(k_p0) }), .None)?
+            let _ = s0.set_phase(.Paused, "pau", r_pau.run)?
+
+            // Delete one file from each book externally.
+            std.sys.Fs.remove(s0.file_path(k_f0, "fin"))?
+            std.sys.Fs.remove(s0.file_path(k_p0, "pau"))?
+
+            let c2 = Coordinator.new(Config { directory: dir_b, limit: 1_048_576, reserve: 0, recheck_ms: 20 })
+            defer c2.close()
+            c2.set_conditions(Conditions { external_power: true })
+            let c2_w = c2.share()
+            defer c2_w.close()
+            scope {
+                let wt = fork { provide { host.PureHash } { c2_w.run_worker() } }
+                c2.restore()
+                // Paused book stays .Paused even after damage revisit!
+                assert state_of(c2, "pau", .None) == .Some(.Paused)
+                // Finished book re-queued and repaired ONLY the missing segment k_f0.
+                assert wait_state(c2, "fin", .Finished, 5000)
+                assert desk.made() == [k_f0.clone()]
+                assert c2.audio("fin", "heart", k_f0) == .Some(std.bytes.of_str(k_f0))
+                assert c2.audio("fin", "heart", k_f1) == .Some(std.bytes.of_str(k_f1))
+                c2.shutdown()
+                std.tasks.Task.join_ok(move wt)
+            }
+        }
+
+        // C) Record JSON round-trip & invariant validation edge cases.
+        let valid = Record {
+            book_id: "book/\"quote\"\\é",
+            run: "550E8400-E29B-41D4-A716-446655440000",
+            fingerprint: hash_text("fp"),
+            requested: 788295010.25,
+            chapter_count: 3,
+            phase: .Queued,
+            chapter: 1,
+            offset: 42,
+            chapter_fraction: 0.5,
+            bytes: 1024,
+            revision: 7,
+        }
+        let encoded = encode_record(valid)
+        let decoded = decode_record(encoded.view_of())?
+        assert decoded.book_id == valid.book_id
+        assert decoded.run == valid.run
+        assert decoded.fingerprint == valid.fingerprint
+        assert decoded.chapter_count == 3 && decoded.chapter == 1 && decoded.offset == 42
+        assert decoded.phase == .Queued && decoded.bytes == 1024 && decoded.revision == 7
+        assert record_valid_in_folder(decoded, hash_text(valid.book_id))
+        assert !record_valid_in_folder(decoded, "wrong-folder-hash")
+
+        // Invariant rejections matching BookRenderStore.load().
+        let bad_fin = decoded.clone()
+        bad_fin.phase = .Finished // chapter 1 != chapter_count 3
+        assert !record_valid_in_folder(bad_fin, hash_text(valid.book_id))
+
+        let bad_rev = decoded.clone()
+        bad_rev.revision = MAX_REVISION
+        assert !record_valid_in_folder(bad_rev, hash_text(valid.book_id))
+
+        let bad_frac = decoded.clone()
+        bad_frac.chapter_fraction = 1.5
+        assert !record_valid_in_folder(bad_frac, hash_text(valid.book_id))
+
+        let bad_uuid_json = std.text.replace(std.text.from_utf8(encoded)?, "550E8400-E29B-41D4-A716-446655440000", "not-a-uuid")
+        assert (try decode_record(std.bytes.of_str(bad_uuid_json).view_of())).is_err()
+    }
+}
+

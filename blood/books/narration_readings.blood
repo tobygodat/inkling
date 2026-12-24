@@ -1,0 +1,195 @@
+/// A bounded, longest-first dictionary. Only complete printed terms match. In
+/// particular, never replace "Ann" inside "Anne", a URL, or a compound name.
+namespace books.narration.readings
+
+priv const READINGS_SIP_KEY: [u8; 16] = [
+    0x69u8, 0x6eu8, 0x6bu8, 0x6cu8, 0x69u8, 0x6eu8, 0x67u8, 0x2du8,
+    0x72u8, 0x65u8, 0x61u8, 0x64u8, 0x69u8, 0x6eu8, 0x67u8, 0x73u8,
+]
+
+pub struct Readings {
+    priv terms: std.SecureMap<str, str>
+    priv longest: u64
+}
+
+priv fn key(text: str) -> str {
+    books.narration.unicode.to_lowercase(text).replace("’", "'")
+}
+
+pub fn Readings.new(entries: Map<str, str>) -> Readings {
+    let terms: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(std.crypto.SipKey.from_bytes(READINGS_SIP_KEY))
+    let longest: u64 = 0u64
+    entries.for_each(|term: str, sound_raw: str| {
+        let sound: view str = books.narration.unicode.trim_unicode_view(sound_raw)
+        let words = books.narration.unicode.split_unicode_whitespace(term)
+        let wlen = words.len()
+        if wlen >= 1u64
+            && wlen <= 8u64
+            && books.narration.unicode.has_alphanumeric(term)
+            && books.narration.unicode.has_alphanumeric(sound)
+            && !books.narration.unicode.has_control(sound)
+            && books.narration.cost(sound) <= books.narration.LIMIT
+        {
+            if wlen > longest {
+                longest = wlen
+            }
+            let joined = std.text.join(words, " ")
+            terms.insert(key(joined), sound.to_owned())
+        }
+    })
+    Readings { terms, longest }
+}
+
+/// A dialogue interruption can touch both the quoted word and the
+/// speaker's name. Split at em dashes after URLs have been dropped.
+/// Adjacent spans stay adjacent in the spoken line. Keep hyphenated
+/// names, numeric ranges and tokens with hidden source characters whole.
+pub fn Readings.separate_interruptions(r: Readings, move words: Vec<books.narration.Word>) -> Vec<books.narration.Word> {
+    if r.longest == 0u64 {
+        return words
+    }
+    let any_em = for w in words {
+        if w.text.contains("—") {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_em {
+        return words
+    }
+    let result: Vec<books.narration.Word> = Vec.with_capacity<books.narration.Word>(words.len())
+    for word in move words {
+        let src_len = word.source_end - word.source_start
+        if !word.text.contains("—")
+            || !books.narration.unicode.has_alphabetic(word.text)
+            || books.narration.unicode.utf16_len(word.text) != src_len
+        {
+            result.push(word)
+            continue
+        }
+        let start = word.source_start
+        let t = word.text
+        let tlen = t.len()
+        let pos: u64 = 0u64
+        while pos < tlen {
+            let em_at = try { t.find_from("—", pos)? } catch { NotFound => tlen }
+            let part_end = if em_at < tlen { em_at + 3u64 } else { tlen }
+            let part = t[pos..part_end].clone()
+            let end = start + books.narration.unicode.utf16_len(part)
+            result.push(books.narration.Word {
+                text: part,
+                source_start: start,
+                source_end: end,
+            })
+            start = end
+            pos = part_end
+        }
+    }
+    result
+}
+
+priv fn trim_end_dashes_idx(s: str) -> u64 {
+    let e = s.len()
+    while e > 0u64 {
+        let prev = std.text.char_start_before(s, e)
+        let d = std.text.decode_char(s, prev)
+        if d.c == 0x2014u32 || d.c == 0x2013u32 {
+            e = prev
+        } else {
+            break
+        }
+    }
+    e
+}
+
+priv fn trim_end_em_dash_idx(s: str) -> u64 {
+    let e = s.len()
+    while e > 0u64 {
+        let prev = std.text.char_start_before(s, e)
+        let d = std.text.decode_char(s, prev)
+        if d.c == 0x2014u32 {
+            e = prev
+        } else {
+            break
+        }
+    }
+    e
+}
+
+pub fn Readings.lookup(r: Readings, words: [books.narration.Word], from: u64) -> (u64, Option<str>) {
+    if r.longest == 0u64 || from >= words.len {
+        return (1u64, .None)
+    }
+    let first: view str = words[from].text
+    let unq_first: view str = books.narration.unquoted_view(first)
+    let prefix_len = first.len() - unq_first.len()
+    let prefix: view str = first[0..prefix_len]
+    let term = std.text.Builder.new()
+    let found_count: u64 = 1u64
+    let found_reading: Option<str> = .None
+    let avail = words.len - from
+    let limit = if r.longest < avail { r.longest } else { avail }
+    let i: u64 = 0u64
+    while i < limit {
+        let raw: view str = if i == 0u64 { unq_first } else { words[from + i].text }
+        let no_em_end = trim_end_em_dash_idx(raw)
+        let raw_no_em: view str = raw[0..no_em_end]
+        let core_v: view str = books.narration.core_view(raw_no_em)
+        let body_end = trim_end_dashes_idx(core_v)
+        let body: view str = core_v[0..body_end]
+        if body.is_empty() || !raw.starts_with(body) {
+            break
+        }
+        if i > 0u64 {
+            term.push_byte(' ')
+        }
+        term.push_str(body)
+        let folded = key(term.to_str())
+        let tail: view str = raw[body.len()..raw.len()]
+
+        // A reader can spell out a dotted initialism exactly as printed.
+        // Keep its terminal stop until the sentence analysis is available.
+        let matched_sound: Option<str> = .None
+        let suffix_start: u64 = body.len()
+        if tail.starts_with(".") {
+            let dotted_key = "$folded."
+            if r.terms.get_view_str(dotted_key) is .Some(sv) {
+                matched_sound = .Some(sv.to_owned())
+            }
+        }
+        if matched_sound.is_none() {
+            if r.terms.get_view_str(folded) is .Some(sv) {
+                matched_sound = .Some(sv.to_owned())
+            } else if folded.ends_with("'s") {
+                let stem: view str = folded[0..folded.len() - 2u64]
+                if r.terms.get_view_str(stem) is .Some(sv) {
+                    // Find byte offset of second-to-last char of `body` (or 0 if < 2 chars).
+                    let at: u64 = 0u64
+                    if body.len() > 0u64 {
+                        let last_start = std.text.char_start_before(body, body.len())
+                        if last_start > 0u64 {
+                            at = std.text.char_start_before(body, last_start)
+                        }
+                    }
+                    matched_sound = .Some(sv.to_owned())
+                    suffix_start = at
+                }
+            }
+        }
+        if matched_sound is .Some(sound) {
+            let suffix: view str = raw[suffix_start..raw.len()]
+            let reading = "$prefix$sound$suffix"
+            if books.narration.cost(reading) <= books.narration.LIMIT {
+                found_count = i + 1u64
+                found_reading = .Some(reading)
+            }
+        }
+        // A closing quote or a stop also closes a multiword match.
+        if body.len() != raw.len() {
+            break
+        }
+        i += 1u64
+    }
+    (found_count, found_reading)
+}

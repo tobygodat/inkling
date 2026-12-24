@@ -392,7 +392,12 @@ pub fn Coordinator.restore(c: Coordinator) needs { std.sys.Fs, host.Hash, Storag
     std.sync.Shared.with_mutex(c.cmd_lock) { _ =>
         c.begin_command()
         defer c.end_command()
-        let _ = try c.ensure_loaded_locked()
+        let _loaded = try {
+            c.ensure_loaded_locked()?
+            true
+        } catch {
+            StoreError.FullLimit | StoreError.FullDisk | StoreError.Io { .. } => false
+        }
     }
 }
 
@@ -408,7 +413,7 @@ pub fn Coordinator.start(c: Coordinator, book: BookInfo) needs { std.sys.Fs, std
             std.sync.Shared.with_mutex(c.state) { mut st =>
                 let _ = st.issues.remove(id)
                 if st.records.get_view(id) is .Some(existing) {
-                    if existing.fingerprint != fp_hash {
+                    if existing.fingerprint != fp_hash || existing.chapter_count != book.chapter_count.to_i64() {
                         st.stop_work(id)
                     }
                 }
@@ -419,6 +424,7 @@ pub fn Coordinator.start(c: Coordinator, book: BookInfo) needs { std.sys.Fs, std
             std.sync.Shared.with_mutex(c.state) { mut st =>
                 st.records.insert(id.clone(), record)
                 if st.full == .Some(.Limit) { st.full = .None }
+                st.version += 1
             }
         }
         if res.is_err() {
@@ -493,6 +499,7 @@ priv fn Coordinator.delete_locked(c: Coordinator, book_id: str) needs { std.sys.
         let _ = st.records.remove(book_id)
         st.full = .None
         st.recheck_deadline_ns = .None
+        st.version += 1
     }
 }
 
@@ -568,7 +575,12 @@ pub fn Coordinator.use_background_time(c: Coordinator) needs { std.sys.Fs, host.
         match move waiter {
             .Some(ch) => {
                 c.signal_worker()
-                let _ = try ch.recv()
+                let _woke = try {
+                    let _ = ch.recv()?
+                    true
+                } catch {
+                    std.sync.ChannelClosed => false
+                }
                 std.sync.Channel.release(move ch)
             }
             .None => break
@@ -775,6 +787,7 @@ priv fn Coordinator.step_piece(c: Coordinator, record: Record, handle: u64, canc
             s.advance(id, run, next_ch, 0, 0.0, .None, .Some(record.revision))?
         }
         std.sync.Shared.with_mutex(c.state) { mut st => st.publish(updated) }
+        Observer.changed()
         return true
     }
 
@@ -824,9 +837,11 @@ priv fn attempt_synthesize(book_id: str, piece: RenderPiece, cancel: CancelFlag)
     let tries: u64 = 0
     while tries < 2 && !cancel.is_cancelled() {
         let res = try Synthesizer.synthesize(book_id, piece, cancel)
-        if res is .Ok(data) && !data.is_empty() {
-            if cancel.is_cancelled() { return .None }
-            return .Some(move data)
+        if res is .Ok(data) {
+            if !data.is_empty() {
+                if cancel.is_cancelled() { return .None }
+                return .Some(move data)
+            }
         }
         tries += 1
     }
