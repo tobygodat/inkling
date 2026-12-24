@@ -4,7 +4,8 @@
 #   blood/compare/app/delight/film.sh [--swift] [--rebuild] [clip ...]
 #
 # Outputs one h264 .mp4 per clip named by move under blood/out/delight/<blood|swift>/
-# (override with INKLING_DELIGHT_OUT), plus meta.json with duration and host load per clip.
+# (override with INKLING_DELIGHT_OUT). INKLING_DELIGHT_SIM names a booted simulator of yours to
+# reuse, which skips the boot and leaves it running. Also writes meta.json with duration and host load per clip.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -166,7 +167,7 @@ cleanup() {
     kill "$rec_pid" 2>/dev/null || true
     wait "$rec_pid" 2>/dev/null || true
   fi
-  if [[ -n "$udid" ]]; then
+  if [[ -n "$udid" && -z "${INKLING_DELIGHT_SIM:-}" ]]; then
     xcrun simctl shutdown "$udid" 2>/dev/null || true
     xcrun simctl delete "$udid" 2>/dev/null || true
   fi
@@ -179,10 +180,14 @@ import json, sys
 ios = [r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and ".iOS-" in r["identifier"]]
 print(max(ios, key=lambda r: tuple(map(int, r["version"].split("."))))["identifier"])
 ')
-udid=$(xcrun simctl create "Inkling-delight-$$" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$runtime")
-echo "boot disposable iPhone 17 Pro ($udid)..."
-xcrun simctl boot "$udid"
-xcrun simctl bootstatus "$udid" -b >/dev/null
+if [[ -n "${INKLING_DELIGHT_SIM:-}" ]]; then
+  udid=$INKLING_DELIGHT_SIM
+else
+  udid=$(xcrun simctl create "Inkling-delight-$$" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$runtime")
+  echo "boot disposable iPhone 17 Pro ($udid)..."
+  xcrun simctl boot "$udid"
+  xcrun simctl bootstatus "$udid" -b >/dev/null
+fi
 xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
 for domain in com.apple.Preferences com.apple.keyboard.preferences; do
   xcrun simctl spawn "$udid" defaults write "$domain" DidShowContinuousPathIntroduction -bool true

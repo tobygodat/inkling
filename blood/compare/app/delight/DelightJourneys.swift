@@ -347,6 +347,67 @@ extension PhoneSnapshots {
             usleep(350_000)
         }
 
+        // Only when named: Ask over a list with the keyboard, turned round halfway each way.
+        if wanted.contains("ask-list") {
+            try film("ask-list") {
+                askBtn.tap()
+                usleep(900_000)
+                spot(app.buttons["ask-close"]).tap()
+                usleep(700_000)
+            }
+        }
+        if wanted.contains("ask-reverse") {
+            askBtn.tap()
+            let close = app.buttons["ask-close"]
+            XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            usleep(700_000)
+            let closePt = spot(close)
+            closePt.tap()
+            usleep(700_000)
+            let above = norm(0.5, 0.2)
+            try film("ask-reverse") {
+                askBtn.tap()
+                above.tap()
+                usleep(900_000)
+                askBtn.tap()
+                usleep(900_000)
+                closePt.tap()
+                askBtn.tap()
+                usleep(900_000)
+                above.tap()
+                usleep(500_000)
+            }
+        }
+        // Only when named: the + sheet over Ask, its library, and back.
+        if wanted.contains("ask-add") {
+            askBtn.tap()
+            let add = app.buttons["ask-composer-add"]
+            XCTAssertTrue(add.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            usleep(700_000)
+            try film("ask-add") {
+                spot(add).tap()
+                let attach = app.buttons["attach-item"]
+                XCTAssertTrue(attach.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                usleep(500_000)
+                spot(attach).tap()
+                usleep(900_000)
+                spot(app.buttons["ask-add-close"]).tap()
+                usleep(700_000)
+            }
+            if app.buttons["ask-add-close"].isHittable { app.buttons["ask-add-close"].tap() }
+            if app.buttons["ask-close"].isHittable { app.buttons["ask-close"].tap() }
+            usleep(500_000)
+        }
+        if wanted.contains("save-link") {
+            let addPt = spot(app.navigationBars.buttons["add"].exists ? app.navigationBars.buttons["add"] : app.buttons["add"])
+            try film("save-link") {
+                addPt.tap()
+                usleep(900_000)
+                spot(app.buttons["cancel"]).tap()
+                usleep(700_000)
+            }
+        }
+
         // 14. Profile and back.
         if wanted.contains("profile-and-back") {
             let profilePt = spot(app.navigationBars.buttons["open-profile"])

@@ -12,32 +12,170 @@ pub fn phone_bottom(root:native.Obj,db:native.Obj,safe:f64) -> f64 needs { nativ
 pub fn ask_keyboard(root:native.Obj,note:native.Obj) needs { native.Apple,Library } {
     let db = store(root)
     if native.text(native.get(note,c"name"))=="UIKeyboardWillChangeFrameNotification" {
-        if value(db,"asking")==0.0 && value(db,"adding")==0.0 && node(db,"ask.keyboard")==native.nil() { return }
+        if value(db,"asking")==0.0 && value(db,"adding")==0.0 && value(db,"motion.composing")==0.0 && node(db,"ask.keyboard")==native.nil() { return }
         let info = native.get(note,c"userInfo")
         let end = node(info,"UIKeyboardFrameEndUserInfoKey")
-        let dur = value(info,"UIKeyboardAnimationDurationUserInfoKey")
-        if end==native.nil() || dur<=0.0 { return }
+        if end==native.nil() || value(info,"UIKeyboardAnimationDurationUserInfoKey")<=0.0 { return }
         let r = native.Apple.bounds(end,native.Apple.sel(c"CGRectValue"))
         save(db,"ask.keyboard",std.f64.max(0.0,bounds(root).h-r.y))
-        save(db,"ask.kbDur",dur)
-    } else {
-        forget(db,"ask.keyboard")
-        forget(db,"ask.kbDur")
-    }
-    // UIKeyboardWillChangeFrameNotification runs inside UIKit's keyboard
-    // animation block. Disable implicit UIView frame animations around layout
-    // so newly unhidden controls never fly in from stale frames and our spring
-    // never doubles UIKit's curve.
+        let curve = native.borrowed(node(db,"ask.probe"))
+        if curve!=native.nil() { native.put(db,"ask.curve",curve) }
+    } else { forget(db,"ask.keyboard") }
+    // The notice arrives inside the keyboard's own animation. Whatever this
+    // layout places would fly there too, on top of the motion it is given.
     let ui = native.Apple.cls(c"UIView")
-    let anim = native.get(ui,c"areAnimationsEnabled").bits()!=0
-    if anim { native.set(ui,c"setAnimationsEnabled:",native.nil()) }
-    defer { if anim { native.set(ui,c"setAnimationsEnabled:",native.num(1)) } }
+    let moving = native.get(ui,c"areAnimationsEnabled").bits()!=0
+    native.set(ui,c"setAnimationsEnabled:",native.nil())
     refresh(root,false)
+    native.set(ui,c"setAnimationsEnabled:",native.num(if moving { 1 } else { 0 }))
+    forget(db,"ask.curve")
+}
+
+/// Ask is the paper under the tabs, drawn up by its top edge. The fade and the
+/// hairline belong to the paper, and what is printed on it is one layer more.
+pub fn ask_paper(db:native.Obj,panel:native.Obj) -> native.Obj needs { native.Apple } {
+    let probe = box(db,native.get(panel,c"superview"),"ask.probe")
+    hidden(probe,true)
+    let haze = box(db,panel,"ask.haze")
+    let gradient = native.make(c"CAGradientLayer")
+    native.set(native.get(haze,c"layer"),c"addSublayer:",gradient)
+    native.put(db,"ask.gradient",gradient)
+    let _ = box(db,panel,"ask.ground")
+    let _ = box(db,panel,"ask.rule")
+    let body = box(db,panel,"ask.body")
+    for key in ["ask.haze","ask.ground","ask.rule"] { native.set(node(db,key),c"setUserInteractionEnabled:",native.nil()) }
+    let deck = box(db,body,"ask.deck")
+    native.set(deck,c"setUserInteractionEnabled:",native.nil())
+    body
+}
+
+/// An answer slides out from behind the composer rather than over it.
+pub fn ask_order(db:native.Obj,body:native.Obj) needs { native.Apple } {
+    for key in ["ask.deck","ask.chip","ask.error","ask.provider","ask.s5","ask.s4","ask.s3","ask.s2","ask.s1","ask.s0","ask.transcript"] {
+        native.set(body,c"sendSubviewToBack:",node(db,key))
+    }
+}
+
+pub fn ask_paper_layout(db:native.Obj,p:native.Palette,w:f64,h:f64,sheet:bool) needs { native.Apple } {
+    let panel = node(db,"ask-panel")
+    if sheet { native.fill(panel,p.ground,38.0) }
+    else { native.set(panel,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor")) }
+    for key in ["ask.haze","ask.ground","ask.rule","ask.deck"] { hidden(node(db,key),sheet) }
+    place(node(db,"ask.body"),0.0,0.0,w,h)
+    // On past the home indicator and behind the keyboard.
+    place(node(db,"ask.ground"),0.0,0.0,w,h+400.0)
+    native.fill(node(db,"ask.ground"),p.ground,0.0)
+    native.fill(node(db,"ask.deck"),p.ground,0.0)
+    place(node(db,"ask.rule"),0.0,0.0,w,0.5)
+    native.fill(node(db,"ask.rule"),p.hairline,0.0)
+    place(node(db,"ask.haze"),0.0,-36.0,w,36.0)
+    let txn = native.Apple.cls(c"CATransaction")
+    let _ = native.get(txn,c"begin")
+    native.set(txn,c"setDisableActions:",native.num(1))
+    let gradient = node(db,"ask.gradient")
+    let _ = native.Apple.rect(gradient,native.Apple.sel(c"setFrame:"),native.frame(0.0,0.0,w,36.0))
+    let colors = native.make(c"NSMutableArray")
+    for a in [0.0f64,0.2,0.8,1.0] {
+        native.set(colors,c"addObject:",native.get(native.Apple.scalar(native.color(p.ground),native.Apple.sel(c"colorWithAlphaComponent:"),a),c"CGColor"))
+    }
+    native.set(gradient,c"setColors:",colors)
+    let _ = native.get(txn,c"commit")
+}
+
+/// The line is laid out after Ask. It takes the same way there as the paper.
+pub fn ask_line(db:native.Obj,line:native.Obj) needs { native.Apple } {
+    let layer = native.get(line,c"layer")
+    native.ride(layer,"position.y",value(db,"motion.ride"),node(db,"ask.curve"))
+    native.settle(layer,"position.y",value(db,"motion.rise"),0.30)
+    save(db,"motion.ride",0.0)
+    save(db,"motion.rise",0.0)
+}
+
+/// Two things move Ask: the keyboard under it, on the keyboard's own curve, and
+/// its own height. Each only ever adds what is left of its way.
+priv fn phone_ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs { native.Apple } {
+    let panel = node(db,"ask-panel")
+    let mounted = node(db,"motion.composing")!=native.nil()
+    let was = value(db,"motion.composing")!=0.0
+    let adding = value(db,"ask.add")
+    let changed = adding!=value(db,"motion.adding")
+    let still = value(db,"reduced")!=0.0
+    let rail = value(db,"foot")
+    let raised = if open { rail-l.foot } else { 0.0 }
+    let depth = value(db,"motion.askDepth")
+    let grown = depth-value(db,"motion.oldDepth")
+    let keyboard = if node(db,"ask.curve")!=native.nil() { raised-value(db,"motion.raised") } else { 0.0 }
+    save(db,"motion.composing",if open { 1.0 } else { 0.0 })
+    save(db,"motion.adding",adding)
+    save(db,"motion.raised",raised)
+    save(db,"motion.oldDepth",depth)
+    native.set(panel,c"setUserInteractionEnabled:",native.num(if open { 1 } else { 0 }))
+    native.set(panel,c"setAccessibilityElementsHidden:",native.num(if open { 0 } else { 1 }))
+    native.set(panel,c"setIsAccessibilityElement:",native.nil())
+    // Parked, its edge lies along the bar's.
+    if !open { place(panel,0.0,rail,old.w,old.h) }
+    alpha(panel,if open { 1.0 } else { 0.0 })
+    let body = node(db,"ask.body")
+    let haze = node(db,"ask.haze")
+    alpha(body,if open { 1.0 } else { 0.0 })
+    alpha(haze,if open { 1.0 } else { 0.0 })
+    if !mounted || (!open && !was) { return }
+    // Reading leaves room for suggestions. In a list or draft the first
+    // question is ready for typing as soon as the composer opens.
+    if open && !was && adding==0.0 && node(db,"ask.token")==native.nil() && (value(db,"page")==0.0 || value(db,"tab")==2.0) {
+        let field = node(db,"ask.field")
+        if native.get(field,c"isFirstResponder").bits()==0 { let _ = native.get(field,c"becomeFirstResponder") }
+    }
+    let layer = native.get(panel,c"layer")
+    let toggled = open!=was
+    let rest = old.y-frame_of(panel).y-keyboard
+    if toggled && open { rest = rail-frame_of(panel).y-keyboard }
+    if still {
+        native.ride(layer,"position.y",keyboard,node(db,"ask.curve"))
+        save(db,"motion.ride",keyboard)
+        if toggled { native.settle(layer,"opacity",if open { -1.0 } else { 1.0 },0.15) }
+        else if changed || rest!=0.0 { native.fade(panel,0.15) }
+        return
+    }
+    native.ride(layer,"position.y",keyboard,node(db,"ask.curve"))
+    save(db,"motion.ride",keyboard)
+    if toggled {
+        native.settle(layer,"position.y",rest,0.30)
+        save(db,"motion.rise",rest)
+        native.settle(native.get(haze,c"layer"),"opacity",if open { -1.0 } else { 1.0 },0.30)
+        if open {
+            // The parts farther from the bar wait for the line to pass them.
+            native.glide(native.get(body,c"layer"),"opacity",-1.0,0.30,0.0,0.05)
+            for key in ["ask.transcript","ask.s0","ask.s1","ask.s2","ask.s3","ask.s4","ask.s5"] {
+                native.glide(native.get(node(db,key),c"layer"),"opacity",-1.0,0.30,0.0,0.05)
+            }
+        } else {
+            native.settle(native.get(body,c"layer"),"opacity",1.0,0.12)
+            native.linger(layer,0.60)
+        }
+        return
+    }
+    if changed {
+        native.settle(layer,"position.y",rest,0.30)
+        save(db,"motion.rise",rest)
+        // Crossfading the moving panel prints the old composer above the new sheet.
+        native.settle(native.get(body,c"layer"),"opacity",-1.0,0.15)
+        return
+    }
+    // The composer stays where it is while the paper makes room above it. A
+    // question that wraps to another line moves at once, with the typing.
+    let room = rest-grown
+    if std.f64.abs(room)<0.5 { return }
+    for key in ["ask.haze","ask.ground","ask.rule","ask.transcript","ask.s0","ask.s1","ask.s2","ask.s3","ask.s4","ask.s5","ask.chip","ask.error","ask.provider"] {
+        native.settle(native.get(node(db,key),c"layer"),"position.y",room,0.30)
+    }
+    save(db,"motion.rise",room)
 }
 
 /// Keep the panel mounted for the return trip. Only the model state
 /// participates in hit testing and VoiceOver, even during a reversal.
 pub fn ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs { native.Apple } {
+    if native.phone() { phone_ask_motion(db,l,old,open); return }
     let panel = node(db,"ask-panel")
     let was = value(db,"motion.composing")!=0.0
     let adding = value(db,"ask.add")
@@ -45,36 +183,20 @@ pub fn ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs { nati
     let folded = value(db,"ask.folded")
     let fold = folded != value(db,"motion.folded")
     let still = value(db,"reduced")!=0.0
-    let phone = native.phone()
     let layer = native.get(panel,c"layer")
-    // Park the closed model at the rail so the residual starts exactly at the
-    // last visible edge. Reopening then cancels the remaining return distance.
-    if phone && was && !open { place(panel,old.x,l.foot,old.w,old.h) }
     let now = frame_of(panel)
     let mounted = node(db,"motion.composing")!=native.nil()
     save(db,"motion.composing",if open { 1.0 } else { 0.0 })
     save(db,"motion.adding",adding)
     save(db,"motion.folded",folded)
-    if phone {
-        native.set(panel,c"setUserInteractionEnabled:",native.num(if open { 1 } else { 0 }))
-        native.set(panel,c"setAccessibilityElementsHidden:",native.num(if open { 0 } else { 1 }))
-        native.set(panel,c"setIsAccessibilityElement:",native.nil())
-    }
     alpha(panel,if open { 1.0 } else { 0.0 })
     if !mounted { return }
-    // Reading leaves room for suggestions. In a list or draft the first
-    // question is ready for typing as soon as the composer opens.
-    if open && !was && adding==0.0 && node(db,"ask.token")==native.nil() {
+    if open && !was && adding==0.0 && node(db,"ask.token")==native.nil() &&
+        !native.snapshots() && native.get(node(db,"ask.transcript"),c"isHidden").bits()!=0 {
         let field = node(db,"ask.field")
-        if phone {
-            if (value(db,"page")==0.0 || value(db,"tab")==2.0) && native.get(field,c"isFirstResponder").bits()==0 {
-                let _ = native.get(field,c"becomeFirstResponder")
-            }
-        } else if !native.snapshots() && native.get(node(db,"ask.transcript"),c"isHidden").bits()!=0 {
-            native.set(native.get(field,c"window"),c"makeFirstResponder:",field)
-        }
+        native.set(native.get(field,c"window"),c"makeFirstResponder:",field)
     }
-    if !phone && fold && !open && !was && !l.compact {
+    if fold && !open && !was && !l.compact {
         let d = (std.f64.min(460.0,l.width-page_left(db,l)-48.0)-220.0)*(if folded==1.0 { 1.0 } else { -1.0 })
         for key in ["glass","ask","ask.attach"] {
             let v = node(db,key)
@@ -83,60 +205,13 @@ pub fn ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs { nati
             else { native.settle(native.get(v,c"layer"),"bounds.size.width",d,0.30) }
         }
     }
-    if open == was && !open { return }
-    let toggled = open!=was
+    if open == was {
+        if open && changed { native.fade(panel,if still { 0.15 } else { 0.30 }) }
+        return
+    }
+    if still { native.fade(panel,0.15); return }
     let sign = if open { 1.0 } else { -1.0 }
-    if toggled {
-        if still { native.fade(panel,0.15) }
-        else {
-            native.settle(layer,"opacity",-sign,if phone && !open { 0.12 } else { 0.30 })
-            if !phone {
-                native.settle(layer,"transform.scale",-sign*0.04,0.30)
-                native.settle(layer,"position.y",-sign*0.02*now.h,0.30)
-            }
-        }
-    }
-    if !phone {
-        if open && changed && was { native.fade(panel,if still { 0.15 } else { 0.30 }) }
-        return
-    }
-    let keyboard = node(db,"ask.keyboard")!=native.nil()
-    let root = native.get(panel,c"superview")
-    let safe = native.Apple.bounds(root,native.Apple.sel(c"safeAreaInsets")).w
-    let base_foot = bounds(root).h-safe-60.0
-    let dy = if toggled && open { base_foot-now.y } else { old.y-now.y }
-    if !toggled && !changed && (!keyboard || dy==0.0) { return }
-    if still {
-        if !toggled { native.fade(panel,0.15) }
-        return
-    }
-    // Never stack an additive spring on top of UIKit's own keyboard animation.
-    let inherited = native.Apple.d(native.Apple.cls(c"UIView"),native.Apple.sel(c"inheritedAnimationDuration"))>0.0
-    let kb_dur = value(db,"ask.kbDur")
-    let duration = if keyboard && kb_dur>0.0 { std.f64.min(0.30,std.f64.max(0.20,kb_dur)) } else if keyboard { 0.25 } else { 0.30 }
-    save(db,"motion.askDur",duration)
-    if !inherited {
-        native.settle(layer,"position.y",dy,duration)
-        native.settle(node(db,"ask.fade"),"position.y",dy,duration)
-        if !toggled { native.settle(native.get(node(db,"line"),c"layer"),"position.y",dy,duration) }
-    }
-    if open && toggled {
-        for key in ["ask.transcript","ask.s0","ask.s1","ask.s2","ask.s3","ask.s4","ask.s5","ask.field","ask.placeholder","ask.b3"] {
-            let wait = if key=="ask.field" || key=="ask.placeholder" || key=="ask.b3" { 0.05 } else { 0.10 }
-            native.glide(native.get(node(db,key),c"layer"),"opacity",-1.0,0.30,0.0,wait)
-        }
-    }
-    if changed && !toggled {
-        // Crossfading the moving panel prints the old composer above the new sheet.
-        // Fade only the arriving mode's controls inside the sliding panel.
-        if adding>0.0 {
-            for key in ["ask.heading","ask.b4","ask.b5","ask.search"] {
-                native.settle(native.get(node(db,key),c"layer"),"opacity",-1.0,0.15)
-            }
-        } else {
-            for key in ["ask.field","ask.placeholder","ask.b3","ask.model","ask.b0","ask.b2"] {
-                native.settle(native.get(node(db,key),c"layer"),"opacity",-1.0,0.15)
-            }
-        }
-    }
+    native.settle(layer,"opacity",-sign,0.30)
+    native.settle(layer,"transform.scale",-sign*0.04,0.30)
+    native.settle(layer,"position.y",-sign*0.02*now.h,0.30)
 }
