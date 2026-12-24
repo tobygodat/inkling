@@ -26,6 +26,16 @@ Swift line numbers and Blood baseline are from `6889d5c`. The table groups all 1
 | ReaderText 565,679,693,710,743,884,893 | Native scroll, fold and chapter animation | Updated spring timing, additive line fold and presentation-based reversal. Existing chapter layout and cap behavior remain. |
 | ReaderView 102,158,851,855,922,936,1011,1039,1041 and InkBlot 126 | Existing paper mask, fades and reader controls | Kept the paper wash. Updated related controls and readouts. No new page effect. |
 
+## Mac
+
+`film.sh all` films every move in `moves.txt` off screen at 60 Hz into `FILM_DIR`. `film.py FOLDER/MOVE` lists what moved after each step and when it came to rest. The reader's paper wash can't be drawn this way, and neither can dropped frames.
+
+- Ask is one surface. The bar's frame grows into the panel and back while the words stay still on the screen.
+- The page's fades keep one size and move with the panel's edge.
+- Sections, filters and archiving fade a picture of the old page or list away in 0.09 to 0.17 s.
+- One button at a fixed place shows and hides the panel.
+- Menu commands are instant. Escape fades without movement.
+
 ## Reproducing the comparison
 
 - Run `blood/compare/app/compare.sh` at the repository root. It samples 10,000 page steps at 30, 60 and 120 Hz against SwiftUI's actual `InklingMotion.pageSpring.update`, including both position and velocity. Baseline mismatches were 10,000. After the change there were zero. The drag/release, dock center and scroll checks each had zero mismatches in 10,000 cases too.
