@@ -1,7 +1,7 @@
 import InklingCore
 import XCTest
 
-/// Films the fixed 16-clip delight suite on one prepared dataset for Blood or Swift.
+/// Films the fixed 18-clip delight suite on one prepared dataset for Blood or Swift.
 extension PhoneSnapshots {
     private static let fixedClips = [
         "tab-taps",
@@ -20,6 +20,8 @@ extension PhoneSnapshots {
         "profile-and-back",
         "activity-chart-scrub",
         "write-review",
+        "listen",
+        "voice-sheet",
     ]
 
     @MainActor func testFilmDelight() throws {
@@ -438,7 +440,7 @@ extension PhoneSnapshots {
 
         // Open Walden in Library once for clips 9, 10, 11, 12, 13.
         let needsWalden = !wanted.isDisjoint(with: [
-            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "tab-away-reader",
+            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "tab-away-reader", "listen", "voice-sheet", "ask-stop",
         ])
         if needsWalden {
             tabLibrary.tap()
@@ -547,6 +549,90 @@ extension PhoneSnapshots {
                 usleep(550_000)
                 tabLibrary.tap()
                 usleep(450_000)
+            }
+            XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+
+        // Only when named, with INKLING_FAKE_DELAY_MS=600: Stop returns a typed question, never a suggestion's prompt.
+        if wanted.contains("ask-stop") {
+            askBtn.tap()
+            let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            usleep(700_000)
+            let empty = field.value as? String
+            let send = app.buttons["ask-send"]
+            let question = "What is a pond?"
+            try film("ask-stop") {
+                spot(app.buttons["suggest-summarize"]).tap()
+                usleep(1_200_000)
+                spot(send).tap()
+                usleep(900_000)
+                XCTAssertEqual(field.value as? String, empty, "Stop leaves a suggestion's prompt out of the field")
+                field.tap()
+                field.typeText(question)
+                spot(send).tap()
+                usleep(1_200_000)
+                spot(send).tap()
+                usleep(900_000)
+                XCTAssertEqual(field.value as? String, question, "Stop returns a typed question")
+            }
+            app.buttons["ask-close"].tap()
+            usleep(700_000)
+        }
+
+        // 17. Listen, skip, pause and stop. 18. The voice sheet over it: speed, a page and back, pulled half closed.
+        if wanted.contains("listen") || wanted.contains("voice-sheet") {
+            let listenPt = spot(app.buttons["listen"])
+            try film("listen") {
+                listenPt.tap()
+                let pause = app.buttons["pause-listening"]
+                XCTAssertTrue(pause.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                let playPt = spot(pause), nextPt = spot(app.buttons["next-sentence"])
+                usleep(450_000)
+                nextPt.tap()
+                usleep(120_000)
+                nextPt.tap()
+                usleep(450_000)
+                playPt.tap()
+                usleep(450_000)
+                playPt.tap()
+                usleep(450_000)
+                norm(0.5, 0.6).press(forDuration: 0.05, thenDragTo: norm(0.5, 0.45), withVelocity: 220, thenHoldForDuration: 0.08)
+                usleep(500_000)
+                app.buttons["follow-listening"].tap()
+                usleep(500_000)
+                spot(app.buttons["stop-listening"]).tap()
+                usleep(450_000)
+            }
+            if wanted.contains("voice-sheet") {
+                // The scroll above folded the bars away.
+                if !app.buttons["listen"].exists { norm(0.5, 0.45).tap() }
+                XCTAssertTrue(app.buttons["listen"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+                spot(app.buttons["listen"]).tap()
+                let speed = app.buttons["listening-speed"]
+                XCTAssertTrue(speed.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                let speedPt = spot(speed)
+                try film("voice-sheet") {
+                    speedPt.tap()
+                    let faster = app.buttons["increase-speed"].firstMatch
+                    XCTAssertTrue(faster.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                    usleep(500_000)
+                    let more = spot(faster)
+                    more.tap()
+                    usleep(250_000)
+                    more.tap()
+                    usleep(350_000)
+                    spot(app.buttons["voice-words"]).tap()
+                    usleep(500_000)
+                    spot(app.buttons["voice-back"]).tap()
+                    usleep(500_000)
+                    let top = spot(app.buttons["close-voice-settings"]).withOffset(CGVector(dx: -170, dy: -14))
+                    top.press(forDuration: 0.05, thenDragTo: top.withOffset(CGVector(dx: 0, dy: 110)), withVelocity: 260, thenHoldForDuration: 0.3)
+                    usleep(550_000)
+                    spot(app.buttons["close-voice-settings"]).tap()
+                    usleep(450_000)
+                }
+                spot(app.buttons["stop-listening"]).tap()
             }
             XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 5))
         }
@@ -766,6 +852,28 @@ extension PhoneSnapshots {
                 nextPt.tap(); nextPt.tap(); nextPt.tap()
                 usleep(700_000)
                 backPt.tap()
+                usleep(900_000)
+            }
+        }
+        // Only when named, with INKLING_FAKE_DELAY_MS=600: a review that lands behind another tab.
+        if wanted.contains("review-away") {
+            tabWriting.tap()
+            let doc = app.buttons["doc-On Keeping a Quiet Desk"].firstMatch
+            XCTAssertTrue(doc.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            doc.tap()
+            usleep(700_000)
+            askBtn.tap()
+            let fix = app.buttons["suggest-fixGrammar"]
+            XCTAssertTrue(fix.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            usleep(500_000)
+            try film("review-away") {
+                spot(fix).tap()
+                usleep(900_000)
+                tabInbox.tap()
+                usleep(9_000_000)
+                XCTAssertFalse(app.buttons["next-change"].isHittable, "the review waits for its own tab")
+                tabWriting.tap()
+                XCTAssertTrue(app.buttons["next-change"].wait(for: \.isHittable, toEqual: true, timeout: 15))
                 usleep(900_000)
             }
         }
