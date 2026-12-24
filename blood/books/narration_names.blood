@@ -1,0 +1,863 @@
+/// Reporting verbs, tone, modifiers, names and titles in reporting clauses.
+namespace books.narration.verbs
+
+@derive(Copy, Eq, Show)
+pub enum DeliveryTone {
+    Neutral
+    Whispered
+    Shouted
+    Hesitant
+    Urgent
+    Solemn
+    Brisk
+}
+
+pub fn DeliveryTone.combine(a: DeliveryTone, b: DeliveryTone) -> DeliveryTone {
+    match a {
+        .Neutral => b
+        .Whispered => .Whispered
+        .Shouted => if b is .Whispered { .Whispered } else { .Shouted }
+        .Hesitant => if b is .Whispered | .Shouted { b } else { .Hesitant }
+        .Urgent => if b is .Whispered | .Shouted | .Hesitant { b } else { .Urgent }
+        .Solemn => if b is .Whispered | .Shouted | .Hesitant | .Urgent { b } else { .Solemn }
+        .Brisk => if b is .Neutral { .Brisk } else { b }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PronounFamily {
+    He
+    She
+    They
+}
+
+pub fn pronoun_from_subject(word: str) -> Option<PronounFamily> {
+    let lower = std.text.ascii_lower_str(word)
+    if lower == "he" {
+        .Some(.He)
+    } else if lower == "she" {
+        .Some(.She)
+    } else if lower == "they" {
+        .Some(.They)
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct VerbInfo {
+    pub tone: DeliveryTone
+    pub strict: bool
+    pub invertible: bool
+    pub takes_addressee: bool
+}
+
+priv fn in_str_list(w: str, items: [str]) -> bool {
+    for it in items {
+        if w == it {
+            return true
+        }
+    }
+    false
+}
+
+priv const NEUTRAL_STRICT_VERBS: [str; 185] = [
+    "say", "says", "said", "saying", "reply", "replies", "replied", "replying",
+    "respond", "responds", "responded", "add", "adds", "added", "continue",
+    "continues", "continued", "explain", "explains", "explained", "state", "states",
+    "stated", "declare", "declares", "declared", "announce", "announces",
+    "announced", "remark", "remarks", "remarked", "observe", "observes", "observed",
+    "note", "notes", "noted", "comment", "comments", "commented", "inquire",
+    "inquires", "inquired", "enquire", "enquires", "enquired", "query", "queries",
+    "queried", "repeat", "repeats", "repeated", "echo", "echoes", "echoed",
+    "clarify", "clarifies", "clarified", "confirm", "confirms", "confirmed", "deny",
+    "denies", "denied", "admit", "admits", "admitted", "confess", "confesses",
+    "confessed", "agree", "agrees", "agreed", "concede", "concedes", "conceded",
+    "insist", "insists", "insisted", "argue", "argues", "argued", "protest",
+    "protests", "protested", "object", "objects", "objected", "counter", "counters",
+    "countered", "retort", "retorts", "retorted", "interrupt", "interrupts",
+    "interrupted", "interject", "interjects", "interjected", "suggest", "suggests",
+    "suggested", "offer", "offers", "offered", "propose", "proposes", "proposed",
+    "swear", "swears", "swore", "vow", "vows", "vowed", "speak", "speaks",
+    "spoke", "recite", "recites", "recited", "intone", "intones", "intoned",
+    "chant", "chants", "chanted", "sing", "sings", "sang", "report", "reports",
+    "reported", "claim", "claims", "claimed", "maintain", "maintains", "maintained",
+    "assert", "asserts", "asserted", "venture", "ventures", "ventured", "wonder",
+    "wonders", "wondered", "muse", "muses", "mused", "tease", "teases", "teased",
+    "joke", "jokes", "joked", "quip", "quips", "quipped", "grumble", "grumbles",
+    "grumbled", "complain", "complains", "complained", "exclaim", "exclaims",
+    "exclaimed", "call", "calls", "called", "cry", "cries", "cried", "begin",
+    "begins", "began", "finish", "finishes", "finished", "conclude", "concludes",
+    "concluded",
+]
+
+priv const ADDRESSEE_INVERTIBLE_VERBS: [str; 40] = [
+    "ask", "asks", "asked", "asking", "answer", "answers", "answered", "question",
+    "questions", "questioned", "correct", "corrects", "corrected", "promise",
+    "promises", "promised", "warn", "warns", "warned", "caution", "cautions",
+    "cautioned", "advise", "advises", "advised", "urge", "urges", "urged",
+    "command", "commands", "commanded", "order", "orders", "ordered", "demand",
+    "demands", "demanded", "instruct", "instructs", "instructed",
+]
+
+priv const ADDRESSEE_NON_INVERTIBLE_VERBS: [str; 19] = [
+    "tell", "tells", "told", "telling", "inform", "informs", "informed", "assure",
+    "assures", "assured", "remind", "reminds", "reminded", "greet", "greets",
+    "greeted", "thank", "thanks", "thanked",
+]
+
+priv const WHISPERED_VERBS: [str; 26] = [
+    "whisper", "whispers", "whispered", "whispering", "murmur", "murmurs", "murmured",
+    "murmuring", "mutter", "mutters", "muttered", "mumble", "mumbles", "mumbled",
+    "breathe", "breathes", "breathed", "hiss", "hisses", "hissed", "purr", "purrs",
+    "purred", "coo", "coos", "cooed",
+]
+
+priv const SHOUTED_VERBS: [str; 45] = [
+    "shout", "shouts", "shouted", "shouting", "yell", "yells", "yelled", "yelling",
+    "scream", "screams", "screamed", "screaming", "shriek", "shrieks", "shrieked",
+    "bellow", "bellows", "bellowed", "roar", "roars", "roared", "boom", "booms",
+    "boomed", "thunder", "thunders", "thundered", "bark", "barks", "barked",
+    "snap", "snaps", "snapped", "snarl", "snarls", "snarled", "growl", "growls",
+    "growled", "holler", "hollers", "hollered", "bawl", "bawls", "bawled",
+]
+
+priv const HESITANT_VERBS: [str; 34] = [
+    "stammer", "stammers", "stammered", "stutter", "stutters", "stuttered", "falter",
+    "falters", "faltered", "plead", "pleads", "pleaded", "pled", "beg", "begs",
+    "begged", "wail", "wailed", "wails", "sob", "sobs", "sobbed", "whimper",
+    "whimpers", "whimpered", "moan", "moans", "moaned", "groan", "groans",
+    "groaned", "drawl", "drawls", "drawled",
+]
+
+priv const URGENT_VERBS: [str; 18] = [
+    "blurt", "blurts", "blurted", "gasp", "gasps", "gasped", "pant", "pants",
+    "panted", "babble", "babbles", "babbled", "chatter", "chatters", "chattered",
+    "spit", "spits", "spat",
+]
+
+priv const BRISK_REACTION_VERBS: [str; 12] = [
+    "laugh", "laughs", "laughed", "chuckle", "chuckles", "chuckled", "giggle",
+    "giggles", "giggled", "cheer", "cheers", "cheered",
+]
+
+priv const NEUTRAL_REACTION_VERBS: [str; 24] = [
+    "snort", "snorts", "snorted", "scoff", "scoffs", "scoffed", "cough", "coughs",
+    "coughed", "wheeze", "wheezes", "wheezed", "sniff", "sniffs", "sniffed",
+    "sniffle", "sniffles", "sniffled", "hum", "hums", "hummed", "jeer", "jeers",
+    "jeered",
+]
+
+pub fn classify_speech_verb(word: str) -> Option<VerbInfo> {
+    let lower = std.text.ascii_lower_str(word)
+    if in_str_list(lower, NEUTRAL_STRICT_VERBS) {
+        return .Some(VerbInfo { tone: .Neutral, strict: true, invertible: true, takes_addressee: false })
+    }
+    if in_str_list(lower, ADDRESSEE_INVERTIBLE_VERBS) {
+        return .Some(VerbInfo { tone: .Neutral, strict: true, invertible: true, takes_addressee: true })
+    }
+    if in_str_list(lower, ADDRESSEE_NON_INVERTIBLE_VERBS) {
+        return .Some(VerbInfo { tone: .Neutral, strict: true, invertible: false, takes_addressee: true })
+    }
+    if in_str_list(lower, WHISPERED_VERBS) {
+        return .Some(VerbInfo { tone: .Whispered, strict: true, invertible: true, takes_addressee: false })
+    }
+    if in_str_list(lower, SHOUTED_VERBS) {
+        return .Some(VerbInfo { tone: .Shouted, strict: true, invertible: true, takes_addressee: false })
+    }
+    if in_str_list(lower, HESITANT_VERBS) {
+        return .Some(VerbInfo { tone: .Hesitant, strict: true, invertible: true, takes_addressee: false })
+    }
+    if in_str_list(lower, URGENT_VERBS) {
+        return .Some(VerbInfo { tone: .Urgent, strict: true, invertible: true, takes_addressee: false })
+    }
+    if lower == "sigh" || lower == "sighs" || lower == "sighed" {
+        return .Some(VerbInfo { tone: .Solemn, strict: false, invertible: true, takes_addressee: false })
+    }
+    if in_str_list(lower, BRISK_REACTION_VERBS) {
+        return .Some(VerbInfo { tone: .Brisk, strict: false, invertible: true, takes_addressee: false })
+    }
+    if in_str_list(lower, NEUTRAL_REACTION_VERBS) {
+        return .Some(VerbInfo { tone: .Neutral, strict: false, invertible: true, takes_addressee: false })
+    }
+    .None
+}
+
+pub fn is_phrasal_speech_verb(verb: str, particle: str) -> Option<VerbInfo> {
+    let v = std.text.ascii_lower_str(verb)
+    let p = std.text.ascii_lower_str(particle)
+    if ((v == "called" || v == "call" || v == "calls") && (p == "out" || p == "back"))
+        || ((v == "cried" || v == "cry" || v == "cries") && p == "out")
+        || ((v == "spoke" || v == "speak" || v == "speaks") && (p == "up" || p == "out"))
+        || ((v == "piped" || v == "pipe" || v == "pipes") && p == "up")
+        || ((v == "chimed" || v == "chime" || v == "chimes") && p == "in")
+        || ((v == "broke" || v == "break" || v == "breaks") && p == "in")
+        || ((v == "cut" || v == "cuts") && p == "in")
+        || ((v == "went" || v == "go" || v == "goes") && p == "on")
+        || ((v == "pressed" || v == "press" || v == "presses") && p == "on")
+    {
+        return .Some(VerbInfo { tone: .Neutral, strict: true, invertible: true, takes_addressee: false })
+    }
+    if ((v == "blurted" || v == "blurt" || v == "blurts") && p == "out")
+        || ((v == "fired" || v == "fire" || v == "fires") && p == "back")
+        || ((v == "shot" || v == "shoot" || v == "shoots") && p == "back")
+        || ((v == "rushed" || v == "rush" || v == "rushes") && p == "on")
+    {
+        return .Some(VerbInfo { tone: .Urgent, strict: true, invertible: true, takes_addressee: false })
+    }
+    if ((v == "shouted" || v == "shout" || v == "shouts") && (p == "out" || p == "back"))
+        || ((v == "snapped" || v == "snap" || v == "snaps") && p == "back")
+        || ((v == "yelled" || v == "yell" || v == "yells") && (p == "out" || p == "back"))
+    {
+        return .Some(VerbInfo { tone: .Shouted, strict: true, invertible: true, takes_addressee: false })
+    }
+    if ((v == "whispered" || v == "whisper" || v == "whispers") && p == "back")
+        || ((v == "hissed" || v == "hiss" || v == "hisses") && p == "back")
+    {
+        return .Some(VerbInfo { tone: .Whispered, strict: true, invertible: true, takes_addressee: false })
+    }
+    .None
+}
+
+pub fn is_dash_pause_verb(word: str) -> bool {
+    let l = std.text.ascii_lower_str(word)
+    l == "paused" || l == "hesitated" || l == "stopped" || l == "swallowed"
+        || l == "exhaled" || l == "inhaled" || l == "gulped"
+}
+
+priv const NEGATION_WORDS: [str; 30] = [
+    "not", "never", "hardly", "barely", "scarcely", "cannot",
+    "can't", "can’t", "didn't", "didn’t", "doesn't", "doesn’t",
+    "don't", "don’t", "won't", "won’t", "wouldn't", "wouldn’t",
+    "couldn't", "couldn’t", "shouldn't", "shouldn’t", "hadn't", "hadn’t",
+    "hasn't", "hasn’t", "wasn't", "wasn’t", "weren't", "weren’t",
+]
+
+pub fn is_negation_word(word: str) -> bool {
+    let lower = std.text.ascii_lower_str(word)
+    in_str_list(lower, NEGATION_WORDS)
+}
+
+priv const EXTRA_ADVERBS: [str; 17] = [
+    "then", "now", "again", "back", "out", "up", "on", "aloud", "low",
+    "just", "even", "still", "almost", "once", "twice", "too", "also",
+]
+
+pub fn is_adverb_modifier(word: str) -> bool {
+    let lower = std.text.ascii_lower_str(word)
+    lower.ends_with("ly") || in_str_list(lower, EXTRA_ADVERBS)
+}
+
+priv const PREPOSITIONS: [str; 24] = [
+    "to", "at", "in", "with", "from", "over", "under", "through", "into",
+    "toward", "towards", "across", "behind", "beside", "against", "beneath",
+    "without", "after", "before", "of", "for", "on", "off", "by",
+]
+
+pub fn is_preposition(word: str) -> bool {
+    in_str_list(std.text.ascii_lower_str(word), PREPOSITIONS)
+}
+
+pub fn is_object_pronoun(word: str) -> bool {
+    let l = std.text.ascii_lower_str(word)
+    l == "him" || l == "her" || l == "them" || l == "me" || l == "us" || l == "you"
+}
+
+priv const TONE_WHISPERED: [str; 9] = [
+    "softly", "quietly", "gently", "faintly", "hushed", "tenderly", "timidly", "shyly", "meekly",
+]
+priv const TONE_SHOUTED: [str; 10] = [
+    "loudly", "fiercely", "angrily", "furiously", "sharply", "harshly", "vehemently", "heatedly", "wildly", "forcefully",
+]
+priv const TONE_URGENT: [str; 9] = [
+    "urgently", "frantically", "desperately", "breathlessly", "quickly", "rapidly", "hurriedly", "hastily", "impatiently",
+]
+priv const TONE_SOLEMN: [str; 14] = [
+    "slowly", "sadly", "wearily", "heavily", "solemnly", "gravely", "mournfully", "wistfully", "tiredly", "grimly",
+    "somberly", "sombrely", "hoarsely", "deliberately",
+]
+priv const TONE_HESITANT: [str; 5] = [
+    "hesitantly", "reluctantly", "uncertainly", "weakly", "faint",
+]
+priv const TONE_BRISK: [str; 6] = [
+    "brightly", "cheerfully", "briskly", "eagerly", "excitedly", "promptly",
+]
+
+pub fn tone_from_tag_text(text: str) -> DeliveryTone {
+    let lower = std.text.ascii_lower_str(text)
+    if lower.contains("in a whisper")
+        || lower.contains("under her breath")
+        || lower.contains("under his breath")
+        || lower.contains("under their breath")
+        || lower.contains("in a low voice")
+        || lower.contains("barely audible")
+        || lower.contains("in a hush")
+    {
+        return .Whispered
+    }
+    if lower.contains("at the top of") {
+        return .Shouted
+    }
+    let tone = DeliveryTone.Neutral
+    let n = lower.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n {
+            let d = std.text.decode_char(lower, i)
+            if books.narration.unicode.is_alphabetic(d.c) {
+                break
+            }
+            i += d.len
+        }
+        let start = i
+        while i < n {
+            let d = std.text.decode_char(lower, i)
+            if !books.narration.unicode.is_alphabetic(d.c) {
+                break
+            }
+            i += d.len
+        }
+        if i > start {
+            let raw: view str = lower[start..i]
+            let t = if in_str_list(raw, TONE_WHISPERED) {
+                DeliveryTone.Whispered
+            } else if in_str_list(raw, TONE_SHOUTED) {
+                DeliveryTone.Shouted
+            } else if in_str_list(raw, TONE_URGENT) {
+                DeliveryTone.Urgent
+            } else if in_str_list(raw, TONE_SOLEMN) {
+                DeliveryTone.Solemn
+            } else if in_str_list(raw, TONE_HESITANT) {
+                DeliveryTone.Hesitant
+            } else if in_str_list(raw, TONE_BRISK) {
+                DeliveryTone.Brisk
+            } else {
+                DeliveryTone.Neutral
+            }
+            tone = tone.combine(t)
+        }
+    }
+    tone
+}
+
+/// Names and titles in a reporting clause. Reject ambiguous nouns and organizations.
+namespace books.narration.names
+
+pub struct Tok {
+    pub core: str
+    pub start: u64
+    pub end: u64
+    pub trail_punct: str
+}
+
+pub fn is_token_edge_punct(c: u32) -> bool {
+    c == 0x2Eu32 || c == 0x2Cu32 || c == 0x3Bu32 || c == 0x3Au32
+        || c == 0x21u32 || c == 0x3Fu32 || c == 0x2026u32 || c == 0x2014u32
+        || c == 0x2013u32 || c == 0x28u32 || c == 0x29u32 || c == 0x5Bu32
+        || c == 0x5Du32 || c == 0x201Cu32 || c == 0x201Du32 || c == 0x2018u32
+        || c == 0x2019u32 || c == 0x22u32 || c == 0x27u32 || c == 0xABu32
+        || c == 0xBBu32
+}
+
+priv fn in_str_list(w: str, items: [str]) -> bool {
+    for it in items {
+        if w == it {
+            return true
+        }
+    }
+    false
+}
+
+priv const DOTTED_TITLES: [str; 22] = [
+    "Dr", "Mr", "Mrs", "Ms", "Prof", "Rev", "Capt", "Lt", "Gen", "Col", "Sgt", "Maj", "Cmdr",
+    "Adm", "Insp", "Det", "St", "Hon", "Pres", "Gov", "Sen", "Rep",
+]
+
+priv fn is_dotted_title(word: str) -> bool {
+    in_str_list(word, DOTTED_TITLES)
+}
+
+priv fn trim_edge_punct_start(s: str) -> u64 {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if is_token_edge_punct(d.c) {
+            i += d.len
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn trim_edge_punct_end(s: str, from: u64) -> u64 {
+    let e = s.len()
+    while e > from {
+        let prev = std.text.char_start_before(s, e)
+        let d = std.text.decode_char(s, prev)
+        if is_token_edge_punct(d.c) {
+            e = prev
+        } else {
+            break
+        }
+    }
+    e
+}
+
+pub fn tokenize_slice(s: str, base: u64) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let idx: u64 = 0u64
+    let n = s.len()
+    while idx < n {
+        let d = std.text.decode_char(s, idx)
+        let ch = d.c
+        if books.narration.unicode.is_whitespace(ch) || ch == 0x2063u32 || ch == 0xADu32 {
+            idx += d.len
+            continue
+        }
+        // Em-dash / en-dash separates adjacent words (e.g. `Wait—Elena`)
+        if ch == 0x2014u32 || ch == 0x2013u32 {
+            idx += d.len
+            continue
+        }
+        let start = idx
+        while idx < n {
+            let cd = std.text.decode_char(s, idx)
+            if books.narration.unicode.is_whitespace(cd.c) || cd.c == 0x2014u32 || cd.c == 0x2013u32 {
+                break
+            }
+            idx += cd.len
+        }
+        let raw: view str = s[start..idx]
+        let lead_len = trim_edge_punct_start(raw)
+        let trail_start = trim_edge_punct_end(raw, lead_len)
+        let core_end = trail_start
+        let trail_begin = trail_start
+
+        // Keep abbreviation dot on known honorifics (`Dr.`, `Mr.`, etc.) and single-letter initials (`J.`).
+        if trail_begin < raw.len() && raw.byte(trail_begin) == '.' {
+            let core_v: view str = raw[lead_len..core_end]
+            let is_initial = std.text.char_count(core_v) == 1u64
+                && match books.narration.unicode.first_char(core_v) {
+                    .Some(fc) => books.narration.unicode.is_uppercase(fc)
+                    .None => false
+                }
+            if is_initial || is_dotted_title(core_v) {
+                core_end = trail_start + 1u64
+                trail_begin = trail_start + 1u64
+            }
+        }
+        if core_end > lead_len {
+            out.push(Tok {
+                core: raw[lead_len..core_end].clone(),
+                start: base + start + lead_len,
+                end: base + start + core_end,
+                trail_punct: raw[trail_begin..raw.len()].clone(),
+            })
+        }
+    }
+    out
+}
+
+priv const EXTRA_TITLES: [str; 49] = [
+    "Miss", "Professor", "Reverend",
+    "Captain", "Lieutenant", "General", "Colonel", "Sergeant", "Major", "Commander",
+    "Admiral", "Inspector", "Detective",
+    "Officer", "Judge", "Justice", "Mayor", "President", "Governor", "Senator",
+    "Minister", "Doctor",
+    "Sir", "Dame", "Lord", "Lady", "King", "Queen", "Prince", "Princess", "Duke",
+    "Duchess", "Baron", "Baroness", "Count", "Countess", "Earl",
+    "Master", "Mistress", "Madam", "Madame", "Monsieur",
+    "Father", "Mother", "Sister", "Brother", "Uncle", "Aunt", "Saint",
+]
+
+priv fn strip_trailing_dot(word: str) -> view str {
+    if word.ends_with(".") {
+        word[0..word.len() - 1u64]
+    } else {
+        word[0..word.len()]
+    }
+}
+
+priv fn is_title_word(word: str) -> bool {
+    let bare: view str = strip_trailing_dot(word)
+    is_dotted_title(bare) || in_str_list(bare, EXTRA_TITLES)
+}
+
+priv const HE_TITLES: [str; 13] = [
+    "Mr", "Sir", "Lord", "King", "Prince", "Duke", "Baron", "Count", "Earl",
+    "Father", "Uncle", "Brother", "Monsieur",
+]
+priv const SHE_TITLES: [str; 16] = [
+    "Mrs", "Ms", "Miss", "Dame", "Lady", "Queen", "Princess", "Duchess", "Baroness",
+    "Countess", "Mother", "Aunt", "Sister", "Madam", "Madame", "Mistress",
+]
+
+pub fn title_pronoun_family(word: str) -> Option<books.narration.verbs.PronounFamily> {
+    let bare: view str = strip_trailing_dot(word)
+    if in_str_list(bare, HE_TITLES) {
+        .Some(.He)
+    } else if in_str_list(bare, SHE_TITLES) {
+        .Some(.She)
+    } else {
+        .None
+    }
+}
+
+priv fn is_initial_word(word: str) -> bool {
+    if !word.ends_with(".") || word.len() < 2u64 {
+        return false
+    }
+    let d = std.text.decode_char(word, 0u64)
+    d.len + 1u64 == word.len() && books.narration.unicode.is_uppercase(d.c)
+}
+
+priv const SURNAME_PARTICLES: [str; 14] = [
+    "de", "da", "di", "du", "del", "della", "van", "von", "la", "le", "el", "al", "bin", "ibn",
+]
+
+priv fn is_surname_particle(word: str) -> bool {
+    in_str_list(word, SURNAME_PARTICLES)
+}
+
+priv const DETERMINERS: [str; 30] = [
+    "the", "a", "an", "this", "that", "these", "those", "my", "your", "his", "her", "its",
+    "our", "their", "some", "any", "every", "each", "no", "another", "other", "one", "two",
+    "three", "both", "all", "such", "several", "many", "few",
+]
+
+priv fn is_determiner(word: str) -> bool {
+    in_str_list(std.text.ascii_lower_str(word), DETERMINERS)
+}
+
+priv fn is_possessive_token(word: str) -> bool {
+    word.ends_with("'s")
+        || word.ends_with("’s")
+        || word.ends_with("'S")
+        || word.ends_with("’S")
+        || word.ends_with("s'")
+        || word.ends_with("s’")
+}
+
+priv const STRUCTURAL_STOPWORDS: [str; 150] = [
+    // Pronouns, determiners and quantifiers
+    "i", "you", "he", "she", "it", "we", "they", "me", "him", "her", "us",
+    "them", "my", "your", "his", "its", "our", "their", "mine", "yours", "ours",
+    "theirs", "myself", "yourself", "himself", "herself", "itself", "ourselves",
+    "themselves", "the", "a", "an", "this", "that", "these", "those", "some",
+    "any", "no", "every", "each", "either", "neither", "all", "both", "half",
+    "many", "much", "more", "most", "few", "several", "other", "another", "such",
+    "what", "which", "who", "whom", "whose", "someone", "somebody", "anyone",
+    "anybody", "everyone", "everybody", "nobody", "nothing", "something",
+    "anything", "everything", "none", "one", "ones", "others",
+    // Conjunctions, time and discourse
+    "and", "but", "or", "nor", "for", "so", "yet", "because", "although",
+    "though", "unless", "until", "since", "if", "whether", "while", "when",
+    "where", "why", "how", "then", "now", "here", "there", "still", "just",
+    "only", "even", "ever", "never", "always", "often", "sometimes", "already",
+    "again", "soon", "later", "before", "after", "first", "second", "third",
+    "next", "last", "finally", "suddenly", "however", "therefore", "thus", "hence",
+    "nevertheless", "nonetheless", "meanwhile", "instead", "indeed", "perhaps",
+    "maybe", "yes", "well", "oh", "ah",
+    // Common reporting clauses
+    "said", "asked", "replied", "answered", "whispered", "shouted", "yelled",
+    "screamed", "cried", "called", "murmured", "muttered", "laughed", "sighed",
+]
+
+priv fn is_structural_stopword(word: str) -> bool {
+    books.narration.verbs.is_preposition(word) || in_str_list(std.text.ascii_lower_str(word), STRUCTURAL_STOPWORDS)
+}
+
+priv const HARD_ORG_SUFFIXES: [str; 34] = [
+    "times", "press", "news", "journal", "herald", "tribune", "gazette", "magazine",
+    "review", "chronicle",
+    "university", "college", "school", "academy", "institute",
+    "company", "corporation", "corp", "inc", "ltd",
+    "council", "senate", "congress", "parliament", "government", "ministry",
+    "department", "bureau", "office", "agency", "committee", "board", "association",
+    "foundation",
+]
+
+priv fn is_hard_org_suffix(word: str) -> bool {
+    in_str_list(std.text.ascii_lower_str(word), HARD_ORG_SUFFIXES)
+}
+
+priv const EXTRA_INSTITUTION_SUFFIXES: [str; 69] = [
+    "post", "daily", "weekly", "museum", "library", "hospital", "hotel", "station",
+    "airport", "bank", "court", "church", "cathedral", "temple", "house", "hall",
+    "tower", "castle", "palace", "building", "theater", "theatre", "street",
+    "avenue", "road", "lane", "square", "park", "plaza", "bridge", "river",
+    "lake", "sea", "ocean", "mountain", "valley", "island", "forest", "desert",
+    "city", "town", "village", "county", "state", "country", "nation", "empire",
+    "kingdom", "republic", "union", "league", "order", "guild",
+    "army", "navy", "fleet", "force", "police", "squad", "club", "party",
+    "society", "trust", "fund", "system", "project", "program", "network",
+    "television",
+]
+
+priv fn is_institution_suffix(word: str) -> bool {
+    let l = std.text.ascii_lower_str(word)
+    in_str_list(l, HARD_ORG_SUFFIXES) || in_str_list(l, EXTRA_INSTITUTION_SUFFIXES)
+}
+
+priv const NON_NAME_WORDS: [str; 294] = [
+    // Conjunctions, prepositions, discourse adverbs
+    "slowly", "quietly", "softly", "loudly", "quickly", "gently", "calmly",
+    "sharply", "coldly", "warmly", "dryly", "flatly", "weakly", "fiercely",
+    "angrily", "sadly", "happily", "barely", "hardly", "nearly", "almost",
+    "anyway", "besides", "moreover", "furthermore", "otherwise", "afterward",
+    "afterwards", "inside", "outside", "above", "below", "behind", "beneath",
+    "beside", "between", "beyond", "across", "around", "through", "toward",
+    "towards", "into", "onto", "from", "with", "without", "under", "over", "down",
+    "up", "out", "off", "away", "back", "forward", "together", "alone", "alas",
+    "wait", "look", "listen", "please", "sorry", "thanks", "hello", "goodbye",
+    "true", "false",
+    // Days, months, seasons, holidays
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december", "spring", "summer", "autumn",
+    "fall", "winter", "christmas", "easter", "thanksgiving", "halloween",
+    // Compass & structural / document / inanimate nouns
+    "north", "south", "east", "west", "northern", "southern", "eastern", "western",
+    "chapter", "part", "book", "section", "volume", "act", "scene", "page",
+    "note", "figure", "table", "appendix", "prologue", "epilogue", "preface",
+    "introduction", "conclusion", "summary", "warning", "notice", "sign", "banner",
+    "plaque", "label", "letter", "report", "message", "voice", "voices", "crowd",
+    "audience", "chorus", "echo", "wind", "rain", "storm", "thunder", "clock",
+    "bell", "phone", "radio", "screen", "speaker", "machine", "engine", "ship",
+    "train", "car", "room", "door", "wall", "floor", "window", "sky", "sun",
+    "moon", "earth", "world", "history", "science", "nature", "time", "life",
+    "death", "fate", "destiny", "truth", "justice", "freedom", "peace", "war",
+    "love", "fear", "hope", "silence", "darkness", "light", "shadow", "night",
+    "morning", "evening", "day", "year", "century", "age", "era",
+    // Generic people / roles when capitalized without proper name
+    "man", "woman", "boy", "girl", "child", "kid", "stranger", "guard", "guards",
+    "soldier", "soldiers", "officer", "driver", "clerk", "waiter", "nurse",
+    "teacher", "student", "priest", "lawyer", "servant", "maid", "butler", "cook",
+    "farmer", "merchant", "sailor", "pilot", "pirate", "thief", "knight", "wizard",
+    "witch", "ghost", "spirit", "angel", "demon", "monster", "beast", "creature",
+    "narrator", "author", "writer", "reader", "editor", "reporter", "host",
+    "guest", "friend", "enemy", "neighbor", "neighbour", "person", "people",
+    "folk", "folks", "pair", "couple", "twin", "twins", "group", "mob", "team",
+    "crew", "staff", "family", "parent", "parents", "husband", "wife", "son",
+    "daughter", "cousin", "chief", "boss", "manager", "director",
+    // Common capitalized title adjectives (`Old Man`, `Central Park`, `United States`)
+    "new", "old", "great", "little", "big", "small", "high", "low", "long",
+    "short", "upper", "lower", "central", "national", "federal", "royal",
+    "imperial", "united", "public", "private", "local", "global", "modern",
+    "ancient", "early", "late",
+]
+
+priv fn is_non_name_word(word: str) -> bool {
+    is_structural_stopword(word)
+        || is_institution_suffix(word)
+        || in_str_list(std.text.ascii_lower_str(word), NON_NAME_WORDS)
+}
+
+priv fn is_combining_mark(c: u32) -> bool {
+    c >= 0x0300u32 && c <= 0x036Fu32
+}
+
+priv fn has_capitalized_name_shape(word: str) -> bool {
+    if word.is_empty() || is_possessive_token(word) || word.ends_with(".") {
+        return false
+    }
+    let first_d = std.text.decode_char(word, 0u64)
+    if !books.narration.unicode.is_uppercase(first_d.c) {
+        return false
+    }
+    let alpha_count: u64 = 0u64
+    let all_alpha_upper = true
+    let n = word.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(word, i)
+        let c = d.c
+        if c >= 48u32 && c <= 57u32 {
+            return false
+        }
+        if books.narration.unicode.is_alphabetic(c) {
+            alpha_count += 1u64
+            if !books.narration.unicode.is_uppercase(c) {
+                all_alpha_upper = false
+            }
+        } else if !(c == 0x2Du32 || c == 0x27u32 || c == 0x2019u32 || is_combining_mark(c)) {
+            return false
+        }
+        i += d.len
+    }
+    alpha_count >= 2u64 && !all_alpha_upper
+}
+
+priv fn is_proper_name_token(word: str) -> bool {
+    has_capitalized_name_shape(word) && !is_non_name_word(word) && !is_title_word(word)
+}
+
+priv fn is_surname_token(word: str, preceded_by_person_title: bool) -> bool {
+    if !has_capitalized_name_shape(word) || is_structural_stopword(word) || is_title_word(word) {
+        return false
+    }
+    if preceded_by_person_title {
+        !is_hard_org_suffix(word)
+    } else {
+        !is_institution_suffix(word)
+    }
+}
+
+/// Try to parse a full character name starting at `toks[start]`, returning `(end_exclusive, name_str)`.
+pub fn match_name_forward(para: str, toks: [Tok], start: u64) -> Option<(u64, str)> {
+    if start >= toks.len {
+        return .None
+    }
+    // Reject if preceded immediately by a determiner or possessive in the same clause.
+    if start > 0u64 {
+        let prev = toks[start - 1u64]
+        if prev.trail_punct.is_empty() && (is_determiner(prev.core) || is_possessive_token(prev.core)) {
+            return .None
+        }
+    }
+
+    let i = start
+    let saw_proper = false
+    let saw_title = false
+    let saw_initial = false
+    let count: u64 = 0u64
+
+    // Optional leading title (`Dr.`, `Captain`, `Lady`, etc.)
+    if is_title_word(toks[i].core) {
+        if !toks[i].trail_punct.is_empty() {
+            return .None
+        }
+        saw_title = true
+        i += 1u64
+        count += 1u64
+    }
+
+    while i < toks.len && count < 4u64 {
+        if i > start && !toks[i - 1u64].trail_punct.is_empty() {
+            break
+        }
+        let tok_core: view str = toks[i].core
+        if is_initial_word(tok_core) {
+            saw_initial = true
+            i += 1u64
+            count += 1u64
+            continue
+        }
+        if saw_proper && is_surname_particle(tok_core) && i + 1u64 < toks.len {
+            i += 1u64
+            count += 1u64
+            continue
+        }
+        let valid_here = if saw_title || saw_initial || saw_proper {
+            is_surname_token(tok_core, saw_title)
+        } else {
+            is_proper_name_token(tok_core)
+        }
+        if valid_here {
+            saw_proper = true
+            i += 1u64
+            count += 1u64
+            if !toks[i - 1u64].trail_punct.is_empty() {
+                break
+            }
+            continue
+        }
+        break
+    }
+
+    // Trim trailing particles or lone initials if nothing proper followed them.
+    while i > start && (is_surname_particle(toks[i - 1u64].core) || is_initial_word(toks[i - 1u64].core)) {
+        i -= 1u64
+    }
+
+    if !saw_proper || i <= start {
+        return .None
+    }
+
+    // Reject if immediately followed by an institutional suffix (`New York Times`, `Harvard University`).
+    if i < toks.len && toks[i - 1u64].trail_punct.is_empty() && is_institution_suffix(toks[i].core) {
+        return .None
+    }
+
+    // Reject if the final token itself is an institutional suffix (unless preceded by a person title like `Dr. House`).
+    if (!saw_title && is_institution_suffix(toks[i - 1u64].core))
+        || (saw_title && is_hard_org_suffix(toks[i - 1u64].core))
+    {
+        return .None
+    }
+
+    // Reject if followed by more capitalized proper words making a 5+ word title.
+    if count >= 4u64
+        && i < toks.len
+        && toks[i - 1u64].trail_punct.is_empty()
+        && has_capitalized_name_shape(toks[i].core)
+    {
+        return .None
+    }
+
+    let name_start = toks[start].start
+    let name_end = toks[i - 1u64].end
+    if name_start <= name_end && name_end <= para.len() {
+        .Some((i, para[name_start..name_end].clone()))
+    } else {
+        .None
+    }
+}
+
+/// Try to parse a full character name ending at `toks[end_inclusive]`, returning `(start_inclusive, name_str)`.
+pub fn match_name_backward(para: str, toks: [Tok], end_inclusive: u64) -> Option<(u64, str)> {
+    if end_inclusive >= toks.len {
+        return .None
+    }
+    let end_core: view str = toks[end_inclusive].core
+    if !has_capitalized_name_shape(end_core)
+        || is_structural_stopword(end_core)
+        || is_title_word(end_core)
+    {
+        return .None
+    }
+    let start = end_inclusive
+    let count: u64 = 1u64
+
+    while start > 0u64 && count < 4u64 {
+        let prev = toks[start - 1u64]
+        if !prev.trail_punct.is_empty() {
+            break
+        }
+        if is_title_word(prev.core) {
+            start -= 1u64
+            break
+        }
+        if is_proper_name_token(prev.core)
+            || is_initial_word(prev.core)
+            || (start >= 2u64
+                && is_surname_particle(prev.core)
+                && is_proper_name_token(toks[start - 2u64].core))
+        {
+            start -= 1u64
+            count += 1u64
+            continue
+        }
+        break
+    }
+
+    // Check determiner/possessive directly before the name.
+    if start > 0u64 {
+        let before = toks[start - 1u64]
+        if before.trail_punct.is_empty()
+            && (is_determiner(before.core) || is_possessive_token(before.core))
+        {
+            return .None
+        }
+    }
+
+    // Validate with forward matcher to keep institutional & length checks identical.
+    let .Some(matched) = match_name_forward(para, toks, start) else { return .None }
+    if matched.0 == end_inclusive + 1u64 {
+        .Some((start, matched.1))
+    } else {
+        .None
+    }
+}

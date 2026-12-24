@@ -376,11 +376,96 @@ priv fn run_library_read(dir: str, out_path: str) needs { std.sys.Fs } fails { s
     dump_library(lib, out_path)?
 }
 
+priv struct NarrationCase {
+    text: str
+    before: str
+    after: str
+    cast: bool
+    readings: Map<str, str>
+}
+
+priv fn run_narration(in_path: str, out_path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    let bytes = std.sys.Fs.read(in_path)?
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let cases: Vec<NarrationCase> = []
+    while cur.next_elem()? is .Some(item) {
+        let ic = item
+        let text = ""
+        let before = ""
+        let after = ""
+        let cast = false
+        let readings: Map<str, str> = Map.new<str, str>()
+        while ic.next_field()? is .Some(f) {
+            if f.key_eq("text") {
+                text = f.value.as_str()?
+            } else if f.key_eq("before") {
+                before = f.value.as_str()?
+            } else if f.key_eq("after") {
+                after = f.value.as_str()?
+            } else if f.key_eq("cast") {
+                cast = f.value.as_bool()?
+            } else if f.key_eq("readings") {
+                let rc = f.value
+                while rc.next_field()? is .Some(rf) {
+                    let k = rf.key_str()?
+                    let v = rf.value.as_str()?
+                    readings.insert(move k, move v)
+                }
+            }
+        }
+        cases.push(NarrationCase { text, before, after, cast, readings })
+    }
+
+    let timer = std.time.Timer.start()
+    let all_results: Vec<Vec<books.NarrationPhrase>> = Vec.with_capacity<Vec<books.NarrationPhrase>>(cases.len())
+    for c in cases {
+        all_results.push(books.narration_reading(c.text, c.before, c.after, c.cast, c.readings))
+    }
+    let elapsed_ns = timer.elapsed_ns()
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("elapsed_ns", elapsed_ns)
+    w.key("results")
+    w.begin_array()
+    for phrases in all_results {
+        w.begin_array()
+        for p in phrases {
+            w.begin_object()
+            w.field_str("spoken", p.spoken)
+            w.key("spans")
+            w.begin_array()
+            for sp in p.spans {
+                w.begin_array()
+                w.u64(sp.start.to_u64())
+                w.u64(sp.end.to_u64())
+                w.u64(sp.spoken_start.to_u64())
+                w.u64(sp.spoken_end.to_u64())
+                w.bool(sp.verbatim)
+                w.end_array()
+            }
+            w.end_array()
+            match p.speaker {
+                .Some(s) => w.field_str("speaker", s)
+                .None => w.field_null("speaker")
+            }
+            w.field_u64("pace_bits", std.f32.to_bits(p.pace).to_u64())
+            w.field_u64("gain_bits", std.f32.to_bits(p.gain_db).to_u64())
+            w.field_u64("pause_ms", p.pause_ms.to_u64())
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_array()
+    w.end_object()
+    std.sys.Fs.write(out_path, std.bytes.of_str(w.finish()))?
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, host.PureHash, NoopPdf } {
         let args = std.os.args()
         if args.len() < 1 {
-            std.sys.Stdio.eprintln("usage: compare_books <epub|markdown|search|library-write|library-read> ...")
+            std.sys.Stdio.eprintln("usage: compare_books <epub|markdown|search|library-write|library-read|narration> ...")
             return 2u8
         }
         let cmd = args[0].clone()
@@ -400,6 +485,8 @@ pub fn main() -> u8 {
                 })?
             } else if cmd == "library-read" && args.len() == 3 {
                 run_library_read(args[1], args[2])?
+            } else if cmd == "narration" && args.len() == 3 {
+                run_narration(args[1], args[2])?
             } else {
                 std.sys.Stdio.eprintln("bad args for command: $cmd")
                 return 2u8

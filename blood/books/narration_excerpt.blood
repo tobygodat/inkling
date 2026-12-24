@@ -1,0 +1,761 @@
+/// UTF-16 positions, paragraph boundaries, scene breaks, and paired/nested/multi-paragraph quotations.
+namespace books.narration.excerpt
+
+pub struct Utf16Map {
+    pub text: str
+    priv u16_to_byte: Vec<Option<u64>>
+    priv byte_to_u16: Vec<u64>
+}
+
+pub fn Utf16Map.new(text: str) -> Utf16Map {
+    let n = text.len()
+    let u16_to_byte: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n + 1u64)
+    let byte_to_u16: Vec<u64> = Vec.with_capacity<u64>(n + 1u64)
+    let i: u64 = 0u64
+    let u16_pos: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(text, i)
+        let len_u8 = d.len
+        let len_u16 = books.narration.unicode.char_utf16_len(d.c)
+        let k: u64 = 0u64
+        while k < len_u8 {
+            byte_to_u16.push(u16_pos)
+            k += 1u64
+        }
+        u16_to_byte.push(.Some(i))
+        if len_u16 == 2u64 {
+            u16_to_byte.push(.None)
+        }
+        u16_pos += len_u16
+        i += len_u8
+    }
+    byte_to_u16.push(u16_pos)
+    u16_to_byte.push(.Some(n))
+    Utf16Map {
+        text: text.clone(),
+        u16_to_byte,
+        byte_to_u16,
+    }
+}
+
+pub fn Utf16Map.u16_len(m: Utf16Map) -> u64 {
+    if m.u16_to_byte.is_empty() { 0u64 } else { m.u16_to_byte.len() - 1u64 }
+}
+
+pub fn Utf16Map.byte_to_u16_pos(m: Utf16Map, byte_idx: u64) -> u64 {
+    if byte_idx < m.byte_to_u16.len() {
+        m.byte_to_u16[byte_idx]
+    } else {
+        m.u16_len()
+    }
+}
+
+pub fn Utf16Map.byte_range_to_u16(m: Utf16Map, start: u64, end: u64) -> (u64, u64) {
+    (m.byte_to_u16_pos(start), m.byte_to_u16_pos(end))
+}
+
+pub fn Utf16Map.slice_u16(m: Utf16Map, start: u64, end: u64) -> Option<str> {
+    if start > end || end > m.u16_len() {
+        return .None
+    }
+    let .Some(b_start) = m.u16_to_byte[start] else { return .None }
+    let .Some(b_end) = m.u16_to_byte[end] else { return .None }
+    if b_start <= b_end && b_end <= m.text.len() {
+        .Some(m.text[b_start..b_end].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn slice_str_u16(s: str, start: u64, end: u64) -> Option<str> {
+    if start > end {
+        return .None
+    }
+    let u16_pos: u64 = 0u64
+    let start_byte: Option<u64> = if start == 0u64 { .Some(0u64) } else { .None }
+    let end_byte: Option<u64> = if end == 0u64 { .Some(0u64) } else { .None }
+    let n = s.len()
+    let byte_idx: u64 = 0u64
+    while byte_idx < n {
+        if u16_pos == start {
+            start_byte = .Some(byte_idx)
+        }
+        if u16_pos == end {
+            end_byte = .Some(byte_idx)
+            break
+        }
+        let d = std.text.decode_char(s, byte_idx)
+        u16_pos += books.narration.unicode.char_utf16_len(d.c)
+        byte_idx += d.len
+    }
+    if u16_pos == start && start_byte.is_none() {
+        start_byte = .Some(n)
+    }
+    if u16_pos == end && end_byte.is_none() {
+        end_byte = .Some(n)
+    }
+    let .Some(sb) = start_byte else { return .None }
+    let .Some(eb) = end_byte else { return .None }
+    if sb <= eb && eb <= n {
+        .Some(s[sb..eb].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn is_line_break_char(c: u32) -> bool {
+    c == 0x0Au32 || c == 0x0Du32 || c == 0x2028u32 || c == 0x2029u32 || c == 0xFFFCu32
+}
+
+priv fn is_single_ornament(c: u32) -> bool {
+    c == 0x23u32 || c == 0x2Au32 || c == 0x7Eu32 || c == 0xA7u32
+        || c == 0x2042u32 || c == 0x2756u32 || c == 0x2766u32 || c == 0x2767u32
+        || c == 0x2726u32 || c == 0x2727u32 || c == 0x2605u32 || c == 0x2606u32
+        || c == 0x25C6u32 || c == 0x25C7u32 || c == 0x25CAu32 || c == 0x203Bu32
+        || c == 0x2020u32 || c == 0x2021u32 || c == 0x2022u32
+}
+
+priv fn is_divider_char(c: u32) -> bool {
+    is_single_ornament(c)
+        || c == 0x2Du32 || c == 0x2013u32 || c == 0x2014u32 || c == 0x5Fu32
+        || c == 0x3Du32 || c == 0xB7u32 || c == 0x2219u32 || c == 0x25E6u32
+        || c == 0x2016u32 || c == 0x2502u32 || c == 0x2500u32 || c == 0x2501u32
+        || c == 0x2550u32
+}
+
+priv fn is_scene_break_line(line: str) -> bool {
+    let trimmed: view str = books.narration.unicode.trim_unicode_view(line)
+    if trimmed.is_empty() || books.narration.unicode.has_alphanumeric(trimmed) {
+        return false
+    }
+    let count: u64 = 0u64
+    let first: Option<u32> = .None
+    let n = trimmed.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(trimmed, i)
+        i += d.len
+        if books.narration.unicode.is_whitespace(d.c) {
+            continue
+        }
+        if !is_divider_char(d.c) {
+            return false
+        }
+        if first.is_none() {
+            first = .Some(d.c)
+        }
+        count += 1u64
+    }
+    if count == 0u64 {
+        false
+    } else if count == 1u64 {
+        match first {
+            .Some(ch) => is_single_ornament(ch)
+            .None => false
+        }
+    } else {
+        true
+    }
+}
+
+priv fn count_line_breaks(s: str) -> u64 {
+    let count: u64 = 0u64
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        i += d.len
+        if d.c == 0x0Du32 {
+            if i < n && s.byte(i) == 0x0Au8 {
+                i += 1u64
+            }
+            count += 1u64
+        } else if d.c == 0x0Au32 || d.c == 0x2029u32 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn gap_has_paragraph_break(gap: str) -> bool {
+    let n = gap.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(gap, i)
+        if is_line_break_char(d.c) {
+            return true
+        }
+        i += d.len
+    }
+    false
+}
+
+/// Split `s` into `(start, end)` ranges on `\n`, `\u{2029}`, `\u{fffc}` (and optionally `\r`),
+/// matching Rust's `str::split` (always emits at least 1 segment, including trailing empty segment).
+priv fn split_line_ranges(s: str, include_cr: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n = s.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b < 128u8 {
+            if b == 0x0Au8 || (include_cr && b == 0x0Du8) {
+                out.push((start, i))
+                i += 1u64
+                start = i
+            } else {
+                i += 1u64
+            }
+        } else {
+            let d = std.text.decode_char(s, i)
+            if d.c == 0x2029u32 || d.c == 0xFFFCu32 {
+                out.push((start, i))
+                i += d.len
+                start = i
+            } else {
+                i += d.len
+            }
+        }
+    }
+    out.push((start, n))
+    out
+}
+
+pub fn gap_has_scene_break(gap: str) -> bool {
+    if count_line_breaks(gap) >= 3u64 {
+        return true
+    }
+    let ranges = split_line_ranges(gap, true)
+    for r in ranges {
+        let line: view str = gap[r.0..r.1]
+        if is_scene_break_line(line) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn before_ends_with_scene_break(before: str) -> bool {
+    if before.is_empty() {
+        return false
+    }
+    let ranges = split_line_ranges(before, false)
+    let trailing_newlines: u64 = 0u64
+    let seen_non_break = false
+    let idx = ranges.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let r = ranges[idx]
+        let trimmed: view str = books.narration.unicode.trim_unicode_view(before[r.0..r.1])
+        if trimmed.is_empty() {
+            trailing_newlines += 1u64
+            continue
+        }
+        if is_scene_break_line(trimmed) {
+            return true
+        }
+        seen_non_break = true
+        break
+    }
+    seen_non_break && trailing_newlines >= 3u64
+}
+
+pub fn after_starts_with_scene_break(after: str) -> bool {
+    if after.is_empty() {
+        return false
+    }
+    let ranges = split_line_ranges(after, false)
+    let leading_newlines: u64 = 0u64
+    let seen_non_break = for r in ranges {
+        let trimmed: view str = books.narration.unicode.trim_unicode_view(after[r.0..r.1])
+        if trimmed.is_empty() {
+            leading_newlines += 1u64
+            continue
+        }
+        if is_scene_break_line(trimmed) {
+            return true
+        }
+        break true
+    } else {
+        false
+    }
+    seen_non_break && leading_newlines >= 3u64
+}
+
+pub fn last_prose_paragraph(text: str) -> Option<str> {
+    if before_ends_with_scene_break(text) {
+        return .None
+    }
+    let ranges = split_line_ranges(text, false)
+    let idx = ranges.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let r = ranges[idx]
+        let line: view str = text[r.0..r.1]
+        let trimmed: view str = books.narration.unicode.trim_unicode_view(line)
+        if trimmed.is_empty() {
+            continue
+        }
+        if is_scene_break_line(trimmed) {
+            return .None
+        }
+        return .Some(line.to_owned())
+    }
+    .None
+}
+
+pub fn first_prose_paragraphs(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if after_starts_with_scene_break(text) {
+        return out
+    }
+    let ranges = split_line_ranges(text, false)
+    let blank_run: u64 = 0u64
+    for r in ranges {
+        let line: view str = text[r.0..r.1]
+        let trimmed: view str = books.narration.unicode.trim_unicode_view(line)
+        if trimmed.is_empty() {
+            if !out.is_empty() {
+                blank_run += 1u64
+                if blank_run >= 2u64 {
+                    break
+                }
+            }
+            continue
+        }
+        if is_scene_break_line(trimmed) {
+            break
+        }
+        blank_run = 0u64
+        out.push(line.to_owned())
+        if out.len() >= 4u64 {
+            break
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct ParagraphSlice {
+    pub start: u64
+    pub end: u64
+    pub scene_break_before: bool
+    pub scene_break_after: bool
+}
+
+priv fn trim_end_line_breaks_idx(s: str, start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start {
+        let prev = std.text.char_start_before(s, e)
+        let d = std.text.decode_char(s, prev)
+        if is_line_break_char(d.c) {
+            e = prev
+        } else {
+            break
+        }
+    }
+    e
+}
+
+pub fn split_paragraphs(text: str) -> Vec<ParagraphSlice> {
+    let raw_starts: Vec<u64> = []
+    let raw_body_ends: Vec<u64> = []
+    let n = text.len()
+    let offset: u64 = 0u64
+    while offset < n {
+        let p = offset
+        while p < n {
+            let b = text.byte(p)
+            if b < 128u8 {
+                p += 1u64
+                if b == 0x0Au8 || b == 0x0Du8 {
+                    break
+                }
+            } else {
+                let d = std.text.decode_char(text, p)
+                p += d.len
+                if is_line_break_char(d.c) {
+                    break
+                }
+            }
+        }
+        let body_end = trim_end_line_breaks_idx(text, offset, p)
+        raw_starts.push(offset)
+        raw_body_ends.push(body_end)
+        offset = p
+    }
+
+    let paras: Vec<ParagraphSlice> = []
+    let pending_scene_break = false
+    let blank_run: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < raw_starts.len() {
+        let start = raw_starts[idx]
+        let body_end = raw_body_ends[idx]
+        let trimmed: view str = books.narration.unicode.trim_unicode_view(text[start..body_end])
+        if trimmed.is_empty() {
+            blank_run += 1u64
+            if blank_run >= 2u64 {
+                pending_scene_break = true
+                if !paras.is_empty() {
+                    let last_i = paras.len() - 1u64
+                    let last = paras[last_i]
+                    paras[last_i] = ParagraphSlice { scene_break_after: true, ..last }
+                }
+            }
+            idx += 1u64
+            continue
+        }
+        if is_scene_break_line(trimmed) {
+            pending_scene_break = true
+            if !paras.is_empty() {
+                let last_i = paras.len() - 1u64
+                let last = paras[last_i]
+                paras[last_i] = ParagraphSlice { scene_break_after: true, ..last }
+            }
+            blank_run = 0u64
+            idx += 1u64
+            continue
+        }
+        paras.push(ParagraphSlice {
+            start,
+            end: body_end,
+            scene_break_before: pending_scene_break,
+            scene_break_after: false,
+        })
+        pending_scene_break = false
+        blank_run = 0u64
+        idx += 1u64
+    }
+    paras
+}
+
+/// Paired, nested, multi-paragraph and interrupted quotations.
+namespace books.narration.quotes
+
+@derive(Copy, Eq, Show)
+pub enum QuoteKind {
+    CurlyDouble
+    StraightDouble
+    Guillemet
+    CurlySingle
+}
+
+pub fn QuoteKind.opens_with(k: QuoteKind, s: str) -> bool {
+    let trimmed: view str = books.narration.unicode.trim_unicode_start_view(s)
+    let first = books.narration.unicode.first_char(trimmed)
+    match k {
+        .CurlyDouble => first == .Some(0x201Cu32)
+        .StraightDouble => first == .Some(0x22u32)
+        .Guillemet => first == .Some(0xABu32)
+        .CurlySingle => first == .Some(0x2018u32)
+    }
+}
+
+pub fn QuoteKind.opens_char(k: QuoteKind, ch: u32) -> bool {
+    match k {
+        .CurlyDouble => ch == 0x201Cu32
+        .StraightDouble => ch == 0x22u32
+        .Guillemet => ch == 0xABu32
+        .CurlySingle => ch == 0x2018u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RawQuote {
+    pub kind: QuoteKind
+    pub start: u64
+    pub end: u64
+    pub end_punct: Option<u32>
+    pub ambiguous: bool
+    pub unclosed: bool
+}
+
+priv fn leading_contraction_after_single_quote(para: str, from: u64) -> bool {
+    let n = para.len()
+    if from >= n {
+        return true
+    }
+    let first_d = std.text.decode_char(para, from)
+    if first_d.c >= 48u32 && first_d.c <= 57u32 {
+        return true
+    }
+    let p = from
+    while p < n {
+        let d = std.text.decode_char(para, p)
+        if !books.narration.unicode.is_alphabetic(d.c) {
+            break
+        }
+        p += d.len
+    }
+    let raw_word = para[from..p].clone()
+    let word = std.text.ascii_lower_str(raw_word)
+    word == "tis" || word == "twas" || word == "twere" || word == "twill" || word == "twould"
+        || word == "em" || word == "cause" || word == "til" || word == "bout" || word == "round"
+        || word == "neath" || word == "mid" || word == "gainst" || word == "n" || word == "s"
+        || word == "t" || word == "d" || word == "ll" || word == "re" || word == "ve" || word == "m"
+}
+
+priv fn last_inner_punct(para: str, start: u64, end: u64) -> Option<u32> {
+    let e = end
+    while e > start {
+        let prev = std.text.char_start_before(para, e)
+        let ch = std.text.decode_char(para, prev).c
+        e = prev
+        if books.narration.unicode.is_whitespace(ch)
+            || ch == 0x201Du32 || ch == 0x2019u32 || ch == 0x22u32 || ch == 0x27u32
+            || ch == 0xBBu32 || ch == 0x29u32 || ch == 0x5Du32
+        {
+            continue
+        }
+        if ch == 0x2Eu32 || ch == 0x2Cu32 || ch == 0x3Fu32 || ch == 0x21u32
+            || ch == 0x2026u32 || ch == 0x2014u32 || ch == 0x2013u32
+            || ch == 0x3Bu32 || ch == 0x3Au32
+        {
+            return .Some(ch)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn is_open_context(prev: Option<u32>) -> bool {
+    match prev {
+        .None => true
+        .Some(c) => books.narration.unicode.is_whitespace(c)
+            || c == 0x28u32 || c == 0x5Bu32 || c == 0x2014u32 || c == 0x2013u32
+            || c == 0x3Au32 || c == 0x2Cu32 || c == 0x3Bu32 || c == 0x2Fu32
+    }
+}
+
+priv fn is_close_context(next: Option<u32>) -> bool {
+    match next {
+        .None => true
+        .Some(c) => books.narration.unicode.is_whitespace(c)
+            || c == 0x2Eu32 || c == 0x2Cu32 || c == 0x3Bu32 || c == 0x3Au32
+            || c == 0x21u32 || c == 0x3Fu32 || c == 0x2026u32 || c == 0x2014u32
+            || c == 0x2013u32 || c == 0x29u32 || c == 0x5Du32 || c == 0x201Du32
+            || c == 0x22u32 || c == 0xBBu32
+    }
+}
+
+priv fn is_single_close_punct(c: u32) -> bool {
+    c == 0x2Cu32 || c == 0x2Eu32 || c == 0x3Fu32 || c == 0x21u32
+        || c == 0x2026u32 || c == 0x2014u32 || c == 0x3Bu32
+}
+
+@derive(Copy)
+priv struct CharPos {
+    byte_idx: u64
+    after_byte: u64
+    ch: u32
+}
+
+@derive(Copy)
+priv struct ActiveQuote {
+    kind: QuoteKind
+    start: u64
+    depth: u64
+    ambiguous: bool
+}
+
+pub fn parse_quotes(
+    para: str,
+    open_from_before: Option<QuoteKind>,
+    next_para_first_char: Option<u32>,
+    mid_paragraph_continuation: bool,
+) -> Vec<RawQuote> {
+    let chars: Vec<CharPos> = Vec.with_capacity<CharPos>(para.len())
+    let n = para.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let d = std.text.decode_char(para, pos)
+        chars.push(CharPos { byte_idx: pos, after_byte: pos + d.len, ch: d.c })
+        pos += d.len
+    }
+    let clen = chars.len()
+    // Precompute the last index k >= 1 where chars[k] is a punctuated single-close `’`.
+    // Equivalent to `has_later_punct_single_close(&para[after_byte..])` in O(n) total time.
+    let last_punct_single_close: Option<u64> = .None
+    if clen >= 2u64 {
+        let k = clen - 1u64
+        while k >= 1u64 {
+            let next_c: Option<u32> = if k + 1u64 < clen { .Some(chars[k + 1u64].ch) } else { .None }
+            if chars[k].ch == 0x2019u32 && is_close_context(next_c) && is_single_close_punct(chars[k - 1u64].ch) {
+                last_punct_single_close = .Some(k)
+                break
+            }
+            k -= 1u64
+        }
+    }
+
+    let quotes: Vec<RawQuote> = []
+    let active: Option<ActiveQuote> = match open_from_before {
+        .Some(k) => .Some(ActiveQuote { kind: k, start: 0u64, depth: 1u64, ambiguous: false })
+        .None => .None
+    }
+
+    let idx: u64 = 0u64
+    while idx < clen {
+        let cur = chars[idx]
+        let byte_idx = cur.byte_idx
+        let after_byte = cur.after_byte
+        let ch = cur.ch
+        let prev: Option<u32> = if idx > 0u64 { .Some(chars[idx - 1u64].ch) } else { .None }
+        let next: Option<u32> = if idx + 1u64 < clen { .Some(chars[idx + 1u64].ch) } else { .None }
+
+        if active is .Some(aq) {
+            match aq.kind {
+                .CurlyDouble => {
+                    if ch == 0x201Cu32 {
+                        active = .Some(ActiveQuote { kind: aq.kind, start: aq.start, depth: aq.depth + 1u64, ambiguous: true })
+                    } else if ch == 0x201Du32 {
+                        if aq.depth > 1u64 {
+                            active = .Some(ActiveQuote { kind: aq.kind, start: aq.start, depth: aq.depth - 1u64, ambiguous: true })
+                        } else {
+                            let end_punct = last_inner_punct(para, aq.start, byte_idx)
+                            quotes.push(RawQuote {
+                                kind: aq.kind,
+                                start: aq.start,
+                                end: after_byte,
+                                end_punct,
+                                ambiguous: aq.ambiguous,
+                                unclosed: false,
+                            })
+                            active = .None
+                        }
+                    }
+                }
+                .Guillemet => {
+                    if ch == 0xABu32 {
+                        active = .Some(ActiveQuote { kind: aq.kind, start: aq.start, depth: aq.depth + 1u64, ambiguous: true })
+                    } else if ch == 0xBBu32 {
+                        if aq.depth > 1u64 {
+                            active = .Some(ActiveQuote { kind: aq.kind, start: aq.start, depth: aq.depth - 1u64, ambiguous: true })
+                        } else {
+                            let end_punct = last_inner_punct(para, aq.start, byte_idx)
+                            quotes.push(RawQuote {
+                                kind: aq.kind,
+                                start: aq.start,
+                                end: after_byte,
+                                end_punct,
+                                ambiguous: aq.ambiguous,
+                                unclosed: false,
+                            })
+                            active = .None
+                        }
+                    }
+                }
+                .StraightDouble => {
+                    if ch == 0x22u32 {
+                        let next_non_ws = match next {
+                            .Some(c) => !books.narration.unicode.is_whitespace(c)
+                            .None => false
+                        }
+                        let prev_non_ws = match prev {
+                            .Some(c) => !books.narration.unicode.is_whitespace(c)
+                            .None => false
+                        }
+                        let opening_shaped = is_open_context(prev) && next_non_ws
+                        let closing_shaped = prev_non_ws && is_close_context(next)
+                        if opening_shaped && !closing_shaped {
+                            active = .Some(ActiveQuote { kind: aq.kind, start: aq.start, depth: aq.depth + 1u64, ambiguous: true })
+                        } else if aq.depth > 1u64 {
+                            active = .Some(ActiveQuote { kind: aq.kind, start: aq.start, depth: aq.depth - 1u64, ambiguous: true })
+                        } else {
+                            let end_punct = last_inner_punct(para, aq.start, byte_idx)
+                            quotes.push(RawQuote {
+                                kind: aq.kind,
+                                start: aq.start,
+                                end: after_byte,
+                                end_punct,
+                                ambiguous: aq.ambiguous,
+                                unclosed: false,
+                            })
+                            active = .None
+                        }
+                    }
+                }
+                .CurlySingle => {
+                    if ch == 0x2018u32 {
+                        if is_open_context(prev) && !leading_contraction_after_single_quote(para, after_byte) {
+                            active = .Some(ActiveQuote { kind: aq.kind, start: aq.start, depth: aq.depth + 1u64, ambiguous: true })
+                        }
+                    } else if ch == 0x2019u32 && is_close_context(next) {
+                        let prev_is_s = prev == .Some(0x73u32) || prev == .Some(0x53u32)
+                        let next_is_ws = match next {
+                            .Some(c) => books.narration.unicode.is_whitespace(c)
+                            .None => false
+                        }
+                        let has_later = match last_punct_single_close {
+                            .Some(k) => k >= idx + 2u64
+                            .None => false
+                        }
+                        let is_possessive_s = prev_is_s && next_is_ws && has_later
+                        if !is_possessive_s {
+                            if aq.depth > 1u64 {
+                                active = .Some(ActiveQuote { kind: aq.kind, start: aq.start, depth: aq.depth - 1u64, ambiguous: true })
+                            } else {
+                                let end_punct = last_inner_punct(para, aq.start, byte_idx)
+                                quotes.push(RawQuote {
+                                    kind: aq.kind,
+                                    start: aq.start,
+                                    end: after_byte,
+                                    end_punct,
+                                    ambiguous: aq.ambiguous,
+                                    unclosed: false,
+                                })
+                                active = .None
+                            }
+                        }
+                    }
+                }
+            }
+            idx += 1u64
+            continue
+        }
+
+        // Not currently inside a quote: check for opening quote
+        if ch == 0x201Cu32 {
+            active = .Some(ActiveQuote { kind: .CurlyDouble, start: byte_idx, depth: 1u64, ambiguous: false })
+        } else if ch == 0xABu32 {
+            active = .Some(ActiveQuote { kind: .Guillemet, start: byte_idx, depth: 1u64, ambiguous: false })
+        } else if ch == 0x22u32 {
+            let is_inch = match prev {
+                .Some(c) => c >= 48u32 && c <= 57u32
+                .None => false
+            }
+            let next_non_ws = match next {
+                .Some(c) => !books.narration.unicode.is_whitespace(c)
+                .None => false
+            }
+            if !is_inch && is_open_context(prev) && next_non_ws {
+                active = .Some(ActiveQuote { kind: .StraightDouble, start: byte_idx, depth: 1u64, ambiguous: false })
+            }
+        } else if ch == 0x2018u32 {
+            if is_open_context(prev) && !leading_contraction_after_single_quote(para, after_byte) {
+                active = .Some(ActiveQuote { kind: .CurlySingle, start: byte_idx, depth: 1u64, ambiguous: false })
+            }
+        }
+        idx += 1u64
+    }
+
+    if active is .Some(aq) {
+        let next_continues = match next_para_first_char {
+            .Some(fc) => if aq.kind.opens_char(fc) { true } else { mid_paragraph_continuation }
+            .None => mid_paragraph_continuation
+        }
+        let end_punct = last_inner_punct(para, aq.start, n)
+        quotes.push(RawQuote {
+            kind: aq.kind,
+            start: aq.start,
+            end: n,
+            end_punct,
+            ambiguous: aq.ambiguous || aq.depth > 1u64 || !next_continues,
+            unclosed: next_continues,
+        })
+    }
+
+    quotes
+}

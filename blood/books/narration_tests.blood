@@ -1,0 +1,295 @@
+/// Table tests for Inkling's narration text engine (core normalization, pronunciation dictionary,
+/// performance attribution, delivery/pause hierarchy, and UTF-16 span mapping).
+namespace books.narration_tests
+
+priv fn spoken_list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in books.narration.phrases(text) {
+        out.push(p.spoken.clone())
+    }
+    out
+}
+
+priv fn assert_u16_spans_valid(text: str, items: [books.NarrationPhrase]) {
+    let src_u16 = books.narration.unicode.encode_utf16(text)
+    let cursor: u32 = 0u32
+    for item in items {
+        assert item.pace >= 0.92f32 && item.pace <= 1.06f32
+        assert item.gain_db >= -2.0f32 && item.gain_db <= 2.0f32
+        assert item.pause_ms > 0u32
+        let sp_u16 = books.narration.unicode.encode_utf16(item.spoken)
+        let offset: u32 = 0u32
+        for span in item.spans {
+            assert span.start >= cursor && span.start < span.end
+            assert span.spoken_start >= offset && span.spoken_start < span.spoken_end
+            assert span.end.to_u64() <= src_u16.len()
+            assert span.spoken_end.to_u64() <= sp_u16.len()
+            cursor = span.end
+            offset = span.spoken_end
+        }
+        if !item.spans.is_empty() {
+            assert offset.to_u64() == sp_u16.len()
+        }
+    }
+}
+
+priv fn run_reading(text: str, before: str, after: str, cast: bool) -> Vec<books.NarrationPhrase> {
+    let empty: Map<str, str> = Map.new<str, str>()
+    books.narration_reading(text, before, after, cast, empty)
+}
+
+test "utterances expand numbers, abbreviations, clutter, dates and graphemes" {
+    let cases: [(str, Vec<str>); 10] = [
+        (
+            "“Why?” she asked. “Ask Dr. J. R. Bell.” He smiled.",
+            ["“Why?” she asked.", "“Ask Doctor J. R. Bell.”", "He smiled."],
+        ),
+        (
+            "At 6:15 a.m., the library was still dark.",
+            ["At six fifteen A.M., the library was still dark."],
+        ),
+        (
+            "At 9:05 a.m. on Jan. 2, 2024, I paid $1,250.50.",
+            ["At nine oh five A.M. on January second, twenty twenty-four, I paid one thousand two hundred fifty dollars and fifty cents."],
+        ),
+        (
+            "The\u{ad}ory[1, 3–5] and practice.\u{fffc} More at https://example.org/v1.2?q=3. Next.",
+            ["Theory and practice.", "More at.", "Next."],
+        ),
+        (
+            "On 2024-02-29 at 4:00pm, sales rose 2.05%. In 1905 they fell.",
+            ["On February twenty-ninth, twenty twenty-four at four P.M, sales rose two point zero five percent.", "In nineteen oh five they fell."],
+        ),
+        (
+            "Dates: 1900-02-29, 02/03/04. Version 1.2.3.",
+            ["Dates: 1900-02-29, 02/03/04.", "Version 1.2.3."],
+        ),
+        (
+            "Pay £1.01, €0.25 and $1.5 million. Then $2 billion.",
+            ["Pay one pound and one penny, twenty-five cents and one point five million dollars.", "Then two billion dollars."],
+        ),
+        (
+            "Paid $0.05. A −5.2% change.",
+            ["Paid five cents.", "A minus five point two percent change."],
+        ),
+        (
+            "Chapter XIV\n1.\tA U.S. senator.\n•\tSee Fig. 2, e.g. the 21st entry.",
+            ["Chapter fourteen", "one, A U.S. senator.", "See figure two, for example the twenty-first entry."],
+        ),
+        (
+            "I read [the book] in [1972].\n*\u{2003}*\u{2003}*\nhttps://example.org",
+            ["I read [the book] in [nineteen seventy-two]."],
+        ),
+    ]
+    for c in cases {
+        assert spoken_list(c.0) == c.1
+    }
+
+    // Clause preference and grapheme splitting on unbroken emoji+combining-mark words
+    let sentence = "${std.text.repeat("far ", 23)}and finally, ${std.text.repeat("another ", 15)}the end."
+    let parts = spoken_list(sentence)
+    assert parts.len() == 2u64
+    assert parts[0].ends_with("finally,")
+    assert std.text.join(parts, " ") == sentence
+
+    let word = std.text.repeat("a\u{301}🌊", 250)
+    let gparts = spoken_list(word)
+    let joined = std.text.Builder.new()
+    for gp in gparts {
+        assert books.narration.unicode.utf16_len(gp) <= books.narration.LIMIT
+        assert !gp.starts_with("\u{301}")
+        joined.push_str(gp)
+    }
+    assert joined.finish() == word
+}
+
+test "pronunciation dictionary matches whole printed terms and trims verbatim punctuation spans" {
+    let readings: Map<str, str> = Map.new<str, str>()
+    readings.insert("ann lee", "An Lee")
+    readings.insert("Ann", "Anne")
+    readings.insert("C++", "C plus plus")
+    readings.insert("SQL", "sequel")
+    let text = "🌊 “Ann Lee,” said Ann. “ANN!” Annette re-annexed ANN’s C++ code and SQL.\nAnn. Lee."
+    let parts = books.narration.with_pronunciations(text, readings)
+    let spoken_strs: Vec<str> = []
+    for p in parts {
+        spoken_strs.push(p.spoken.clone())
+    }
+    assert std.text.join(spoken_strs, " ") == "🌊 “An Lee,” said Anne. “Anne!” Annette re-annexed Anne’s C plus plus code and sequel. Anne. Lee."
+
+    // Verify FFI-level punctuation splitting outside replacement highlights (`“Ann Lee,”` -> `“`, `An Lee`, `,”`)
+    let mapped = books.narration_reading(text, "", "", false, readings)
+    assert_u16_spans_valid(text, mapped.view_of())
+    assert mapped[0].spans[1].verbatim
+    assert !mapped[0].spans[2].verbatim
+    assert mapped[0].spans[3].verbatim
+
+    // Dotted initialism and non-recursion / overflow guards
+    let tech: Map<str, str> = Map.new<str, str>()
+    tech.insert("A.P.I.", "ay pee eye")
+    tech.insert("Rust", "Ruhst")
+    tech.insert("Caoimhe", "Keeva")
+    tech.insert("Keeva", "another name")
+    tech.insert("New York", "one city")
+    tech.insert("broken", std.text.repeat("too ", 200))
+    tech.insert("omit", " ")
+    let t1 = books.narration.with_pronunciations("Try the A.P.I. first. Rusty writes Rust. https://rust.example", tech)
+    assert t1[0].spoken == "Try the ay pee eye first."
+    assert t1[1].spoken == "Rusty writes Ruhst."
+
+    let t2_src = "Caoimhe\u{2063} paid $5. New\nYork. broken omit. ${std.text.repeat("Caoimhe ", 90)}"
+    let t2 = books.narration.with_pronunciations(t2_src, tech)
+    let t2_strs: Vec<str> = []
+    for p in t2 {
+        assert books.narration.cost(p.spoken) <= books.narration.LIMIT
+        t2_strs.push(p.spoken.clone())
+    }
+    let heard = std.text.join(t2_strs, " ")
+    assert heard.starts_with("Keeva paid five dollars. New York. broken omit. ")
+    assert std.text.count(heard, "Keeva") == 91u64
+
+    // Em-dash interruption without spaces splits cleanly for dictionary + cast
+    let dash = "“Wait—Caoimhe!”—Aoife cried—“Caoimhe—stop!”"
+    let dash_r: Map<str, str> = Map.new<str, str>()
+    dash_r.insert("Caoimhe", "Keeva")
+    dash_r.insert("Aoife", "Eefa")
+    let dash_items = books.narration_reading(dash, "", "", true, dash_r)
+    assert dash_items.len() == 3u64
+    assert dash_items[0].speaker == .Some("Aoife")
+    assert dash_items[1].speaker.is_none()
+    assert dash_items[2].speaker == .Some("Aoife")
+    assert_u16_spans_valid(dash, dash_items.view_of())
+}
+
+test "cast attribution handles tags, interruptions, multi-paragraph quotes and nested/british quotes" {
+    // Cast off keeps single phrase and no speaker, still directs whisper
+    let whisper_line = "“Hold still,” Elena whispered, “or the glass will crack.”"
+    let off = run_reading(whisper_line, "", "", false)
+    assert off.len() == 1u64
+    assert off[0].speaker.is_none()
+    assert off[0].pace < 0.99f32 && off[0].gain_db < -0.5f32
+    assert_u16_spans_valid(whisper_line, off.view_of())
+
+    let cases: [(str, str, str, Vec<(str, Option<str>)>); 13] = [
+        ("“Leave now,” Elena said.", "", "", [("“Leave now,”", .Some("Elena")), ("Elena said.", .None)]),
+        ("“Why?” asked Dr. J. R. Bell.", "", "", [("“Why?”", .Some("Dr. J. R. Bell")), ("asked Doctor J. R. Bell.", .None)]),
+        ("Elena turned to Marcus and whispered, “Stay by the lantern.”", "", "", [("Elena turned to Marcus and whispered,", .None), ("“Stay by the lantern.”", .Some("Elena"))]),
+        ("“Keep moving,” Elena told Marcus.", "", "", [("“Keep moving,”", .Some("Elena")), ("Elena told Marcus.", .None)]),
+        ("Marcus heard Elena whisper, “Don't look down.”", "", "", [("Marcus heard Elena whisper,", .None), ("“Don't look down.”", .Some("Elena"))]),
+        ("“Listen,” Elena whispered, “someone is on the stairs.”", "", "", [("“Listen,”", .Some("Elena")), ("Elena whispered,", .None), ("“someone is on the stairs.”", .Some("Elena"))]),
+        ("“Wait,” Elena said. “Don't forget your coat.”", "", "", [("“Wait,”", .Some("Elena")), ("Elena said.", .None), ("“Don't forget your coat.”", .Some("Elena"))]),
+        ("“Lock the cellar. Check the latch twice.” Elena warned.", "", "", [("“Lock the cellar.", .Some("Elena")), ("Check the latch twice.”", .Some("Elena")), ("Elena warned.", .None)]),
+        ("“Then we follow the dry creek all the way home.”", "Elena began, “First we cross the ridge before sunrise.\n\n", "", [("“Then we follow the dry creek all the way home.”", .Some("Elena"))]),
+        ("“First we cross the ridge before sunrise.", "", "\n\n“Then we follow the creek,” Elena explained.", [("“First we cross the ridge before sunrise.", .Some("Elena"))]),
+        ("“The ledger does not lie.”", "Dr. Vance lowered his notebook and said:\n\n", "", [("“The ledger does not lie.”", .Some("Dr. Vance"))]),
+        ("“He told me, ‘Don’t look back,’ before he vanished,” Elena murmured.", "", "", [("“He told me, ‘Don’t look back,’ before he vanished,”", .Some("Elena")), ("Elena murmured.", .None)]),
+        ("‘Come inside before the rain starts,’ Renée called.", "", "", [("‘Come inside before the rain starts,’", .Some("Renée")), ("Renée called.", .None)]),
+    ]
+    for c in cases {
+        let items = run_reading(c.0, c.1, c.2, true)
+        assert_u16_spans_valid(c.0, items.view_of())
+        assert items.len() == c.3.len()
+        let i: u64 = 0u64
+        while i < items.len() {
+            assert items[i].spoken == c.3[i].0
+            assert items[i].speaker == c.3[i].1
+            i += 1u64
+        }
+    }
+
+    // Titled surnames, period before pre-tag, and mid-paragraph chunk boundary
+    let split_turn = run_reading("“Not a word.” Elena whispered, “He is right outside.”", "", "", true)
+    assert split_turn.len() == 3u64
+    assert split_turn[0].speaker.is_none()
+    assert split_turn[1].speaker.is_none()
+    assert split_turn[2].speaker == .Some("Elena")
+
+    let chunk = run_reading("“Keep your voice down,”", "", " Elena whispered.", true)
+    assert chunk.len() == 1u64 && chunk[0].speaker == .Some("Elena")
+    assert chunk[0].pause_ms >= 100u32 && chunk[0].pause_ms <= 160u32
+}
+
+test "conservative rejection refuses nouns, organizations, negations and unsupported pronouns" {
+    let reject_all: [str; 24] = [
+        "“Stop!” Everyone shouted.",
+        "“Stop!” Someone called from the stairs.",
+        "“Stop!” the Guard cried.",
+        "“Stop!” Marcus's brother replied.",
+        "“Stop!” Elena and Marcus shouted together.",
+        "Elena never said, “Stop.”",
+        "Elena called it a “miracle” in her diary.",
+        "Elena read “Great Expectations” on the train.",
+        "The New York Times reported, “Markets fell.”",
+        "The Sign read: “Keep Out.”",
+        "Marcus entered the room. “You're late.”",
+        "“Why?” she asked.",
+        "Elena and Claire looked up. “Why?” she asked.",
+        "Marcus shook his head. “Why?” she asked.",
+        "At length, tired of her book, she said, “How pleasant.”",
+        "Anxious and uneasy, the wait had tried her patience. “Enough,” said she.",
+        "Finn looked at her watch. “The tide is out,” she said.",
+        "He glanced at Mr. Bell. “Come here,” he said.",
+        "“Yes,” told Marcus.",
+        "Elena said \"he shouted \"run\" right then\" loudly.",
+        "“Stop!” Bell shouted.",
+        "“Stop!” Old Man shouted.",
+        "Central Park announced, “Gates close at nine.”",
+        "Harvard University declared, “Classes begin.”",
+    ]
+    for text in reject_all {
+        let items = run_reading(text, "", "", true)
+        assert_u16_spans_valid(text, items.view_of())
+        for it in items {
+            assert it.speaker.is_none()
+        }
+    }
+
+    // Self-bound pronoun in same paragraph with sole character IS attributed
+    let bound = run_reading("Elena shook her head. “Not tonight,” she whispered.", "", "", true)
+    assert bound.len() == 3u64
+    assert bound[0].speaker.is_none()
+    assert bound[1].speaker == .Some("Elena")
+    assert bound[2].speaker.is_none()
+
+    // Scene break resets before context
+    let broken = run_reading("“Who goes there?” she asked.", "Elena began, “First we cross the ridge.\n\n* * *\n\n", "", true)
+    for it in broken {
+        assert it.speaker.is_none()
+    }
+}
+
+test "delivery, mood decay and pause hierarchy follow context deterministically" {
+    let neutral = run_reading("The harbor was quiet before noon.", "", "\n\nNext.", false)
+    let whisper = run_reading("“Don't make a sound,” Elena whispered.", "", "\n\nNext.", true)
+    let shout = run_reading("“Get back right now!” Marcus shouted.", "", "\n\nNext.", true)
+    assert whisper[0].pace < neutral[0].pace && whisper[0].gain_db < neutral[0].gain_db - 0.5f32
+    assert shout[0].pace > neutral[0].pace && shout[0].gain_db > neutral[0].gain_db + 0.5f32
+
+    let tag_pause = whisper[0].pause_ms
+    let long_clause = "${std.text.repeat("far ", 23)}and finally, ${std.text.repeat("another ", 15)}the end."
+    let clause_pause = run_reading(long_clause, "", "", false)[0].pause_ms
+    let two_s = run_reading("The wind shifted. Rain followed.", "", "\n\nNext.", false)
+    let sentence_pause = two_s[0].pause_ms
+    let paragraph_pause = two_s[1].pause_ms
+    let scene_pause = run_reading("Rain followed.", "", "\n\n---\n\nLater.", false)[0].pause_ms
+    assert tag_pause < clause_pause
+    assert clause_pause < sentence_pause
+    assert sentence_pause < paragraph_pause
+    assert paragraph_pause < scene_pause
+    assert scene_pause >= 800u32
+
+    // Atmospheric mood carries across a break, resets on a scene break, and tightens before a reply
+    let line = "She turned the key."
+    let still = run_reading(line, "He exhaled and fell silent.\n", "", true)
+    let sudden = run_reading(line, "Something struck the glass.\n", "", true)
+    let plain = run_reading(line, "", "", true)
+    let reset = run_reading(line, "Something struck the glass.\n* * *\n", "", true)
+    assert still[0].pace < plain[0].pace && still[0].gain_db < plain[0].gain_db
+    assert sudden[0].pace > plain[0].pace && sudden[0].gain_db > plain[0].gain_db
+    assert reset[0].pace == plain[0].pace
+
+    let dialogue = "“Where to?” said Jules."
+    let reply = run_reading(dialogue, "", "\n“Home,” said Nina.", true)
+    let desc = run_reading(dialogue, "", "\nThe street was winding and narrow.", true)
+    assert reply[reply.len() - 1u64].pause_ms + 80u32 < desc[desc.len() - 1u64].pause_ms
+}

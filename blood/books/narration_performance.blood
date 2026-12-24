@@ -1,0 +1,929 @@
+/// Contextual performance direction, phrasing splits at cast changes, and delivery/pause timing.
+namespace books.narration.performance
+
+pub struct Directed {
+    pub phrase: books.narration.Phrase
+    pub speaker: Option<str>
+    pub pace: f32
+    pub gain_db: f32
+    pub pause_ms: u32
+}
+
+priv struct Piece {
+    spoken: str
+    spans: Vec<books.narration.Span>
+    source_start: u64
+    source_end: u64
+    speaker: Option<str>
+    is_quote: bool
+    is_tag: bool
+    is_pre_tag: bool
+    tag_continues_quote: bool
+    tone: books.narration.verbs.DeliveryTone
+}
+
+priv struct Run {
+    lo: u64
+    hi: u64
+    speaker: Option<str>
+}
+
+priv fn replace_run_hi(mut runs: Vec<Run>, idx: u64, new_hi: u64) {
+    let prev_lo = runs[idx].lo
+    let prev_sp = runs[idx].speaker.clone()
+    let _: Option<Run> = try {
+        Option<Run>.Some(std.Vec.replace(mut runs, idx, Run { lo: prev_lo, hi: new_hi, speaker: prev_sp })?)
+    } catch {
+        NotFound => Option<Run>.None
+    }
+}
+
+pub fn direct(
+    text: str,
+    before: str,
+    after: str,
+    move phrases: Vec<books.narration.Phrase>,
+    cast: bool,
+) -> Vec<Directed> {
+    if phrases.is_empty() {
+        return []
+    }
+    let text_map = books.narration.excerpt.Utf16Map.new(text)
+    let analysis = books.narration.attribution.analyze_text(text, before, after, text_map)
+    let pieces = build_pieces(move phrases, text_map, analysis, cast)
+    let plen = pieces.len()
+    let paces: Vec<f32> = Vec.with_capacity<f32>(plen)
+    let gains: Vec<f32> = Vec.with_capacity<f32>(plen)
+    let pauses: Vec<u32> = Vec.with_capacity<u32>(plen)
+    let i: u64 = 0u64
+    while i < plen {
+        let prev_wc: Option<u64> = if i > 0u64 {
+            .Some(books.narration.unicode.word_count_unicode(pieces[i - 1u64].spoken))
+        } else {
+            .None
+        }
+        let next_wc: Option<u64> = if i + 1u64 < plen {
+            .Some(books.narration.unicode.word_count_unicode(pieces[i + 1u64].spoken))
+        } else {
+            .None
+        }
+        let has_prev = i > 0u64
+        let has_next = i + 1u64 < plen
+        let (pace, gain) = compute_delivery(pieces[i], has_prev, prev_wc, has_next, next_wc, analysis, cast)
+        let pause = if has_next {
+            compute_pause_with_next(pieces[i], pieces[i + 1u64], text_map)
+        } else {
+            compute_pause_last(pieces[i], analysis, after)
+        }
+        paces.push(pace)
+        gains.push(gain)
+        pauses.push(pause)
+        i += 1u64
+    }
+
+    let out: Vec<Directed> = Vec.with_capacity<Directed>(plen)
+    let k: u64 = 0u64
+    for piece in move pieces {
+        out.push(Directed {
+            phrase: books.narration.Phrase { spoken: piece.spoken, spans: piece.spans },
+            speaker: if cast { piece.speaker } else { .None },
+            pace: paces[k],
+            gain_db: gains[k],
+            pause_ms: pauses[k],
+        })
+        k += 1u64
+    }
+    out
+}
+
+// --- Phrasing (split phrases at cast changes and rebase spans) ---
+
+priv fn split_single_span(
+    span: books.narration.Span,
+    cut_source: u64,
+    phrase_spoken: str,
+    text_map: books.narration.excerpt.Utf16Map,
+) -> Option<(books.narration.Span, books.narration.Span)> {
+    let .Some(src_left) = text_map.slice_u16(span.source_start, cut_source) else { return .None }
+    let .Some(src_right) = text_map.slice_u16(cut_source, span.source_end) else { return .None }
+    let .Some(spoken_slice) = books.narration.excerpt.slice_str_u16(phrase_spoken, span.spoken_start, span.spoken_end) else { return .None }
+    if src_left.is_empty() || src_right.is_empty() {
+        return .None
+    }
+
+    // Case 1: Left side of original token matches prefix of spoken token verbatim.
+    if spoken_slice.starts_with(src_left) {
+        let delta = books.narration.unicode.utf16_len(src_left)
+        let spoken_cut = span.spoken_start + delta
+        if spoken_cut > span.spoken_start && spoken_cut < span.spoken_end {
+            return .Some((
+                books.narration.Span {
+                    source_start: span.source_start,
+                    source_end: cut_source,
+                    spoken_start: span.spoken_start,
+                    spoken_end: spoken_cut,
+                },
+                books.narration.Span {
+                    source_start: cut_source,
+                    source_end: span.source_end,
+                    spoken_start: spoken_cut,
+                    spoken_end: span.spoken_end,
+                },
+            ))
+        }
+    }
+
+    // Case 2: Right side of original token matches suffix of spoken token verbatim.
+    if spoken_slice.ends_with(src_right) {
+        let right_u16 = books.narration.unicode.utf16_len(src_right)
+        if span.spoken_end > span.spoken_start && right_u16 < span.spoken_end - span.spoken_start {
+            let spoken_cut = span.spoken_end - right_u16
+            if spoken_cut > span.spoken_start && spoken_cut < span.spoken_end {
+                return .Some((
+                    books.narration.Span {
+                        source_start: span.source_start,
+                        source_end: cut_source,
+                        spoken_start: span.spoken_start,
+                        spoken_end: spoken_cut,
+                    },
+                    books.narration.Span {
+                        source_start: cut_source,
+                        source_end: span.source_end,
+                        spoken_start: spoken_cut,
+                        spoken_end: span.spoken_end,
+                    },
+                ))
+            }
+        }
+    }
+
+    .None
+}
+
+priv fn lower_bound_u64(xs: [u64], target: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn expand_straddling_spans(
+    phrase: books.narration.Phrase,
+    boundaries: [u64],
+    text_map: books.narration.excerpt.Utf16Map,
+) -> Vec<books.narration.Span> {
+    let current: Vec<books.narration.Span> = Vec.with_capacity<books.narration.Span>(phrase.spans.len())
+    let min_src: u64 = 18446744073709551615u64
+    let max_src: u64 = 0u64
+    for sp in phrase.spans {
+        if sp.source_start < min_src { min_src = sp.source_start }
+        if sp.source_end > max_src { max_src = sp.source_end }
+        current.push(sp)
+    }
+    if boundaries.len == 0u64 || min_src >= max_src {
+        return current
+    }
+
+    // Only boundaries strictly inside `(min_src, max_src)` can straddle any span in this phrase.
+    let b_idx = lower_bound_u64(boundaries, min_src + 1u64)
+    while b_idx < boundaries.len {
+        let cut = boundaries[b_idx]
+        if cut >= max_src {
+            break
+        }
+        let next: Vec<books.narration.Span> = Vec.with_capacity<books.narration.Span>(current.len() + 1u64)
+        for span in move current {
+            if span.source_start < cut && cut < span.source_end {
+                if split_single_span(span, cut, phrase.spoken, text_map) is .Some(pair) {
+                    next.push(pair.0)
+                    next.push(pair.1)
+                    continue
+                }
+            }
+            next.push(span)
+        }
+        current = next
+        b_idx += 1u64
+    }
+    current
+}
+
+priv fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
+priv fn overlap_len(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> u64 {
+    let end = if a_end < b_end { a_end } else { b_end }
+    let start = if a_start > b_start { a_start } else { b_start }
+    if end > start { end - start } else { 0u64 }
+}
+
+priv fn quote_speaker_for_span(
+    span: books.narration.Span,
+    quotes: [books.narration.attribution.QuoteRegion],
+) -> Option<str> {
+    let best_idx: Option<u64> = .None
+    let best_ov: u64 = 0u64
+    let i: u64 = 0u64
+    while i < quotes.len {
+        let q = quotes[i]
+        if overlaps(span.source_start, span.source_end, q.source_start, q.source_end) {
+            let ov = overlap_len(span.source_start, span.source_end, q.source_start, q.source_end)
+            // `>=` matches Rust `Iterator::max_by_key` (ties keep the later element).
+            if best_idx.is_none() || ov >= best_ov {
+                best_idx = .Some(i)
+                best_ov = ov
+            }
+        }
+        i += 1u64
+    }
+    match best_idx {
+        .Some(idx) => quotes[idx].speaker.clone()
+        .None => .None
+    }
+}
+
+priv fn make_unsplit_piece(
+    move phrase: books.narration.Phrase,
+    move speaker: Option<str>,
+    analysis: books.narration.attribution.TextAnalysis,
+) -> Piece {
+    let (source_start, source_end) = if phrase.spans.is_empty() {
+        (0u64, 0u64)
+    } else {
+        (phrase.spans[0].source_start, phrase.spans[phrase.spans.len() - 1u64].source_end)
+    }
+
+    let is_quote = false
+    let tone = books.narration.verbs.DeliveryTone.Neutral
+    for q in analysis.quotes {
+        if overlaps(source_start, source_end, q.source_start, q.source_end) {
+            is_quote = true
+            tone = tone.combine(q.tone)
+        }
+    }
+
+    let is_tag = false
+    let is_pre_tag = false
+    let tag_continues_quote = false
+    if speaker.is_none() {
+        let raw_len = if source_end > source_start { source_end - source_start } else { 0u64 }
+        let len = if raw_len > 1u64 { raw_len } else { 1u64 }
+        for t in analysis.tags {
+            let ov = overlap_len(source_start, source_end, t.source_start, t.source_end)
+            if ov * 2u64 >= len {
+                is_tag = true
+                is_pre_tag = t.is_pre
+                tag_continues_quote = t.continues_after
+                tone = tone.combine(t.tone)
+                break
+            }
+        }
+    }
+
+    Piece {
+        spoken: phrase.spoken,
+        spans: phrase.spans,
+        source_start,
+        source_end,
+        speaker,
+        is_quote,
+        is_tag,
+        is_pre_tag,
+        tag_continues_quote,
+        tone,
+    }
+}
+
+priv fn build_pieces(
+    move phrases: Vec<books.narration.Phrase>,
+    text_map: books.narration.excerpt.Utf16Map,
+    analysis: books.narration.attribution.TextAnalysis,
+    cast: bool,
+) -> Vec<Piece> {
+    let attributed_boundaries: Vec<u64> = []
+    if cast {
+        for q in analysis.quotes {
+            if q.speaker.is_some() {
+                attributed_boundaries.push(q.source_start)
+                attributed_boundaries.push(q.source_end)
+            }
+        }
+        attributed_boundaries.sort()
+        // Dedup sorted boundaries
+        let deduped: Vec<u64> = Vec.with_capacity<u64>(attributed_boundaries.len())
+        for b in attributed_boundaries {
+            if deduped.is_empty() || deduped[deduped.len() - 1u64] != b {
+                deduped.push(b)
+            }
+        }
+        attributed_boundaries = deduped
+    }
+    let bounds_view: [u64] = attributed_boundaries.view_of()
+    let quotes_view: [books.narration.attribution.QuoteRegion] = analysis.quotes.view_of()
+
+    let pieces: Vec<Piece> = Vec.with_capacity<Piece>(phrases.len())
+    for phrase in move phrases {
+        if phrase.spans.is_empty() {
+            pieces.push(Piece {
+                spoken: phrase.spoken,
+                spans: [],
+                source_start: 0u64,
+                source_end: 0u64,
+                speaker: .None,
+                is_quote: false,
+                is_tag: false,
+                is_pre_tag: false,
+                tag_continues_quote: false,
+                tone: .Neutral,
+            })
+            continue
+        }
+
+        if !cast {
+            pieces.push(make_unsplit_piece(move phrase, .None, analysis))
+            continue
+        }
+
+        let expanded = expand_straddling_spans(phrase, bounds_view, text_map)
+        let runs: Vec<Run> = []
+        let idx: u64 = 0u64
+        while idx < expanded.len() {
+            let owner = quote_speaker_for_span(expanded[idx], quotes_view)
+            if !runs.is_empty() && runs[runs.len() - 1u64].speaker == owner {
+                replace_run_hi(mut runs, runs.len() - 1u64, idx + 1u64)
+            } else {
+                runs.push(Run { lo: idx, hi: idx + 1u64, speaker: owner })
+            }
+            idx += 1u64
+        }
+
+        // Never create punctuation-only fragments by splitting: merge them into a neighbor.
+        if runs.len() > 1u64 {
+            let merged: Vec<Run> = Vec.with_capacity<Run>(runs.len())
+            for run in move runs {
+                let run_spoken = books.narration.excerpt.slice_str_u16(
+                    phrase.spoken,
+                    expanded[run.lo].spoken_start,
+                    expanded[run.hi - 1u64].spoken_end,
+                ) ?? ""
+                if !books.narration.unicode.has_alphanumeric(run_spoken) && !merged.is_empty() {
+                    replace_run_hi(mut merged, merged.len() - 1u64, run.hi)
+                    continue
+                }
+                merged.push(run)
+            }
+            if merged.len() > 1u64 {
+                let first_spoken = books.narration.excerpt.slice_str_u16(
+                    phrase.spoken,
+                    expanded[merged[0].lo].spoken_start,
+                    expanded[merged[0].hi - 1u64].spoken_end,
+                ) ?? ""
+                if !books.narration.unicode.has_alphanumeric(first_spoken) {
+                    let first_start = merged[0].lo
+                    let new_merged: Vec<Run> = Vec.with_capacity<Run>(merged.len() - 1u64)
+                    let mi: u64 = 1u64
+                    for r in move merged {
+                        if mi == 1u64 {
+                            // skip index 0
+                            mi = 2u64
+                            continue
+                        }
+                        if mi == 2u64 {
+                            new_merged.push(Run { lo: first_start, hi: r.hi, speaker: r.speaker })
+                            mi = 3u64
+                        } else {
+                            new_merged.push(r)
+                        }
+                    }
+                    merged = new_merged
+                }
+            }
+            runs = merged
+        }
+
+        let monotonic = true
+        let elen = expanded.len()
+        let ei: u64 = 0u64
+        while ei + 1u64 < elen {
+            if expanded[ei].spoken_start > expanded[ei].spoken_end
+                || expanded[ei].spoken_end > expanded[ei + 1u64].spoken_start
+            {
+                monotonic = false
+                break
+            }
+            ei += 1u64
+        }
+        if monotonic && elen > 0u64 && expanded[elen - 1u64].spoken_start > expanded[elen - 1u64].spoken_end {
+            monotonic = false
+        }
+
+        if runs.len() <= 1u64 || !monotonic {
+            let sp: Option<str> = if runs.len() == 1u64 { runs[0].speaker.clone() } else { .None }
+            pieces.push(make_unsplit_piece(move phrase, move sp, analysis))
+            continue
+        }
+
+        for run in move runs {
+            let base = expanded[run.lo].spoken_start
+            let end = expanded[run.hi - 1u64].spoken_end
+            match books.narration.excerpt.slice_str_u16(phrase.spoken, base, end) {
+                .Some(sub_spoken) => {
+                    let rebased: Vec<books.narration.Span> = Vec.with_capacity<books.narration.Span>(run.hi - run.lo)
+                    let ri = run.lo
+                    while ri < run.hi {
+                        let s = expanded[ri]
+                        rebased.push(books.narration.Span {
+                            source_start: s.source_start,
+                            source_end: s.source_end,
+                            spoken_start: s.spoken_start - base,
+                            spoken_end: s.spoken_end - base,
+                        })
+                        ri += 1u64
+                    }
+                    let sub_phrase = books.narration.Phrase { spoken: sub_spoken, spans: rebased }
+                    pieces.push(make_unsplit_piece(move sub_phrase, move run.speaker, analysis))
+                }
+                .None => {
+                    pieces.push(make_unsplit_piece(move phrase, .None, analysis))
+                    break
+                }
+            }
+        }
+    }
+
+    pieces
+}
+
+// --- Delivery & Pause timing ---
+
+priv const PACE_MIN: f32 = 0.92f32
+priv const PACE_MAX: f32 = 1.06f32
+priv const GAIN_MIN: f32 = -2.0f32
+priv const GAIN_MAX: f32 = 2.0f32
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn is_closer_char(c: u32) -> bool {
+    c == 0x201Du32 || c == 0x2019u32 || c == 0x22u32 || c == 0x27u32
+        || c == 0xBBu32 || c == 0x29u32 || c == 0x5Du32
+}
+
+priv fn is_end_punct_char(c: u32) -> bool {
+    c == 0x2Eu32 || c == 0x21u32 || c == 0x3Fu32 || c == 0x2026u32
+        || c == 0x2Cu32 || c == 0x3Bu32 || c == 0x3Au32 || c == 0x2014u32
+        || c == 0x2013u32 || c == 0x3002u32 || c == 0xFF1Fu32 || c == 0xFF01u32
+}
+
+priv fn trimmed_end_punct_view(s: str) -> view str {
+    let e = books.narration.unicode.trim_whitespace_end_idx(s)
+    while e > 0u64 {
+        let prev = std.text.char_start_before(s, e)
+        let d = std.text.decode_char(s, prev)
+        if is_closer_char(d.c) {
+            e = prev
+        } else {
+            break
+        }
+    }
+    let core_len = e
+    while core_len > 0u64 {
+        let prev = std.text.char_start_before(s, core_len)
+        let d = std.text.decode_char(s, prev)
+        if is_end_punct_char(d.c) {
+            core_len = prev
+        } else {
+            break
+        }
+    }
+    s[core_len..e]
+}
+
+priv fn ends_sentence(s: str) -> bool {
+    let p: view str = trimmed_end_punct_view(s)
+    let n = p.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(p, i)
+        if d.c == 0x2Eu32 || d.c == 0x3Fu32 || d.c == 0x21u32 || d.c == 0x2026u32
+            || d.c == 0x3002u32 || d.c == 0xFF1Fu32 || d.c == 0xFF01u32
+        {
+            return true
+        }
+        i += d.len
+    }
+    false
+}
+
+priv const COMMON_ACRONYMS: [str; 38] = [
+    "USA", "FBI", "CIA", "NSA", "NASA", "CEO", "CFO", "CTO", "DNA", "RNA", "GPS",
+    "URL", "HTTP", "HTTPS", "PDF", "EPUB", "ISBN", "UTC", "GMT", "EST", "PST", "CST",
+    "MST", "NATO", "UNESCO", "UNICEF", "WHO", "BBC", "CNN", "NPR", "III", "VII", "VIII",
+    "XII", "XIII", "XIV", "XVI", "XVII",
+]
+
+priv fn is_common_acronym(word: str) -> bool {
+    if word == "XVIII" {
+        return true
+    }
+    for ac in COMMON_ACRONYMS {
+        if word == ac {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_emphatic_all_caps(s: str) -> bool {
+    let words = books.narration.unicode.split_unicode_whitespace(s)
+    if words.len() < 2u64 {
+        return false
+    }
+    let caps_words: u64 = 0u64
+    let normal_words: u64 = 0u64
+    for raw in words {
+        let n = raw.len()
+        let a: u64 = 0u64
+        while a < n {
+            let d = std.text.decode_char(raw, a)
+            if books.narration.names.is_token_edge_punct(d.c) {
+                a += d.len
+            } else {
+                break
+            }
+        }
+        let b = n
+        while b > a {
+            let prev = std.text.char_start_before(raw, b)
+            let d = std.text.decode_char(raw, prev)
+            if books.narration.names.is_token_edge_punct(d.c) {
+                b = prev
+            } else {
+                break
+            }
+        }
+        let clean: view str = raw[a..b]
+        let alpha_count: u64 = 0u64
+        let all_upper = true
+        let any_lower = false
+        let i: u64 = 0u64
+        while i < clean.len() {
+            let d = std.text.decode_char(clean, i)
+            if books.narration.unicode.is_alphabetic(d.c) {
+                alpha_count += 1u64
+                if !books.narration.unicode.is_uppercase(d.c) {
+                    all_upper = false
+                }
+                if books.narration.unicode.is_lowercase(d.c) {
+                    any_lower = true
+                }
+            }
+            i += d.len
+        }
+        if alpha_count == 0u64 {
+            continue
+        }
+        if alpha_count >= 3u64 && all_upper && !is_common_acronym(clean) {
+            caps_words += 1u64
+        } else if any_lower {
+            normal_words += 1u64
+        }
+    }
+    caps_words > 0u64 && normal_words > 0u64
+}
+
+priv const QUIET_WORDS: [str; 22] = [
+    "silence", "silent", "silently", "whisper", "whispered", "whispering", "hush",
+    "hushed", "stillness", "quietly", "softly", "gently", "grief", "mourning",
+    "sorrow", "tears", "faintly", "murmured", "exhaled", "sighed", "murmuring",
+    "quiet",
+]
+
+priv const URGENT_WORDS: [str; 22] = [
+    "suddenly", "bolted", "sprinted", "crashed", "shattered", "exploded",
+    "screamed", "panicked", "frantic", "alarm", "thundered", "leaped", "lunged",
+    "slammed", "urgently", "struck", "pounded", "raced", "screeched", "dashed",
+    "shook", "scrambled",
+]
+
+priv fn in_str_list(w: str, items: [str]) -> bool {
+    for it in items {
+        if w == it {
+            return true
+        }
+    }
+    false
+}
+
+pub fn prose_atmospheric_tone(s: str) -> books.narration.verbs.DeliveryTone {
+    let lower_s = std.text.ascii_lower_str(s)
+    let quiet: u64 = if lower_s.contains("long breath") { 1u64 } else { 0u64 }
+    let urgent: u64 = 0u64
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n {
+            let d = std.text.decode_char(s, i)
+            if books.narration.unicode.is_alphabetic(d.c) {
+                break
+            }
+            i += d.len
+        }
+        let start = i
+        while i < n {
+            let d = std.text.decode_char(s, i)
+            if !books.narration.unicode.is_alphabetic(d.c) {
+                break
+            }
+            i += d.len
+        }
+        if i > start {
+            let tok_raw = s[start..i].clone()
+            let tok = std.text.ascii_lower_str(tok_raw)
+            if in_str_list(tok, QUIET_WORDS) {
+                quiet += 1u64
+            } else if in_str_list(tok, URGENT_WORDS) {
+                urgent += 1u64
+            }
+        }
+    }
+    if quiet > urgent {
+        .Solemn
+    } else if urgent > quiet {
+        .Urgent
+    } else {
+        .Neutral
+    }
+}
+
+priv fn compute_delivery(
+    piece: Piece,
+    has_prev: bool,
+    prev_wc: Option<u64>,
+    has_next: bool,
+    next_wc: Option<u64>,
+    analysis: books.narration.attribution.TextAnalysis,
+    cast: bool,
+) -> (f32, f32) {
+    let pace: f32 = 1.0f32
+    let gain: f32 = 0.0f32
+    let wc = books.narration.unicode.word_count_unicode(piece.spoken)
+    let pure_tag = cast && piece.is_tag && !piece.is_quote && piece.speaker.is_none()
+
+    if pure_tag {
+        if piece.tone is .Whispered | .Hesitant | .Solemn
+            || prose_atmospheric_tone(piece.spoken) is .Solemn
+        {
+            pace = pace - 0.01f32
+            gain = gain - 0.95f32
+        } else if wc <= 7u64 {
+            pace = pace + 0.02f32
+            gain = gain - 0.45f32
+        } else {
+            pace = pace + 0.01f32
+            gain = gain - 0.2f32
+        }
+        return (clamp_f32(pace, PACE_MIN, PACE_MAX), clamp_f32(gain, GAIN_MIN, GAIN_MAX))
+    }
+
+    let scale: f32 = if !cast && piece.is_tag && piece.is_quote { 0.8f32 } else { 1.0f32 }
+    match piece.tone {
+        .Whispered => {
+            pace = pace - 0.065f32 * scale
+            gain = gain - 2.0f32 * scale
+        }
+        .Shouted => {
+            pace = pace + 0.035f32 * scale
+            gain = gain + 1.3f32 * scale
+        }
+        .Hesitant => {
+            pace = pace - 0.05f32 * scale
+            gain = gain - 0.7f32 * scale
+        }
+        .Urgent => {
+            pace = pace + 0.04f32 * scale
+            gain = gain + 0.6f32 * scale
+        }
+        .Solemn => {
+            pace = pace - 0.035f32 * scale
+            gain = gain - 0.4f32 * scale
+        }
+        .Brisk => {
+            pace = pace + 0.025f32 * scale
+            gain = gain + 0.3f32 * scale
+        }
+        .Neutral => {
+            let atmo = prose_atmospheric_tone(piece.spoken)
+            if atmo is .Solemn {
+                pace = pace - 0.015f32
+                gain = gain - 0.25f32
+            } else if atmo is .Urgent {
+                pace = pace + 0.02f32
+                gain = gain + 0.35f32
+            } else if !has_prev && analysis.preceding is .Urgent {
+                pace = pace + 0.012f32
+                gain = gain + 0.2f32
+            } else if !has_prev && analysis.preceding is .Solemn {
+                pace = pace - 0.012f32
+                gain = gain - 0.2f32
+            }
+        }
+    }
+
+    let punct: view str = trimmed_end_punct_view(piece.spoken)
+    let has_q = punct.contains("?")
+    let has_bang = punct.contains("!")
+    if has_q && has_bang {
+        pace = pace + 0.015f32
+        gain = gain + 0.5f32
+    } else if has_bang {
+        pace = pace + 0.015f32
+        gain = gain + 0.55f32
+        if wc <= 4u64 {
+            pace = pace + 0.01f32
+            gain = gain + 0.25f32
+        }
+    } else if has_q {
+        pace = pace + 0.005f32
+        gain = gain + 0.1f32
+    }
+
+    if punct.contains("…") || punct.ends_with("...") || punct.ends_with("—") {
+        pace = pace - 0.03f32
+        gain = gain - 0.4f32
+    }
+
+    let trimmed: view str = books.narration.unicode.trim_unicode_view(piece.spoken)
+    if trimmed.starts_with("(") && trimmed.ends_with(")") {
+        pace = pace + 0.02f32
+        gain = gain - 0.6f32
+    }
+
+    if has_emphatic_all_caps(piece.spoken) {
+        gain = gain + 0.4f32
+    }
+
+    let clause_marks: u64 = 0u64
+    let si: u64 = 0u64
+    let slen = piece.spoken.len()
+    while si < slen {
+        let d = std.text.decode_char(piece.spoken, si)
+        if d.c == 0x2Cu32 || d.c == 0x3Bu32 || d.c == 0x2014u32 {
+            clause_marks += 1u64
+        }
+        si += d.len
+    }
+    let prev_short = match prev_wc {
+        .Some(w) => w <= 6u64
+        .None => false
+    }
+    let next_short = match next_wc {
+        .Some(w) => w <= 6u64
+        .None => false
+    }
+    if wc >= 24u64 || (wc >= 16u64 && clause_marks >= 3u64) {
+        pace = pace - 0.02f32
+    } else if wc <= 6u64 && wc > 0u64 && piece.tone is .Neutral && (prev_short || next_short) {
+        pace = pace + 0.015f32
+    }
+
+    if !has_next && analysis.scene_break_after_text {
+        pace = pace - 0.02f32
+        gain = gain - 0.25f32
+    }
+
+    (clamp_f32(pace, PACE_MIN, PACE_MAX), clamp_f32(gain, GAIN_MIN, GAIN_MAX))
+}
+
+priv fn paragraph_pause(
+    piece: Piece,
+    reply: bool,
+    following: books.narration.verbs.DeliveryTone,
+) -> u32 {
+    let punct: view str = trimmed_end_punct_view(piece.spoken)
+    if punct.contains("…") || punct.ends_with("...") {
+        590u32
+    } else if (piece.is_quote || piece.is_tag) && reply {
+        if punct.contains("?") || piece.is_tag {
+            320u32
+        } else {
+            370u32
+        }
+    } else if following is .Urgent {
+        325u32
+    } else if prose_atmospheric_tone(piece.spoken) is .Urgent {
+        if reply { 350u32 } else { 410u32 }
+    } else if following is .Solemn || prose_atmospheric_tone(piece.spoken) is .Solemn {
+        555u32
+    } else if punct.contains("?") {
+        520u32
+    } else {
+        475u32
+    }
+}
+
+priv fn compute_pause_with_next(
+    piece: Piece,
+    next_piece: Piece,
+    text_map: books.narration.excerpt.Utf16Map,
+) -> u32 {
+    let punct: view str = trimmed_end_punct_view(piece.spoken)
+    let is_ellipsis = punct.contains("…") || punct.ends_with("...")
+    let gap = text_map.slice_u16(piece.source_end, next_piece.source_start) ?? ""
+
+    // 1. Internal scene break between pieces inside `text`
+    if books.narration.excerpt.gap_has_scene_break(gap) {
+        return if is_ellipsis || punct.contains("?") { 1000u32 } else { 950u32 }
+    }
+
+    // 2. Internal paragraph break inside `text`
+    if books.narration.excerpt.gap_has_paragraph_break(gap) {
+        return paragraph_pause(piece, next_piece.is_quote, prose_atmospheric_tone(next_piece.spoken))
+    }
+
+    // 3. Dialogue tag boundaries (~130ms)
+    if piece.is_quote && next_piece.is_tag && !next_piece.is_pre_tag {
+        return if punct.contains(",") || punct.contains("—") || punct.contains("–") { 120u32 } else { 135u32 }
+    }
+    if piece.is_tag && piece.is_pre_tag && next_piece.is_quote {
+        return if punct.contains(":") { 145u32 } else { 130u32 }
+    }
+    if piece.is_tag && piece.tag_continues_quote && next_piece.is_quote {
+        return if ends_sentence(piece.spoken) { 280u32 } else { 125u32 }
+    }
+
+    // 4. Inter-clause splits within a sentence (~170ms)
+    if !ends_sentence(piece.spoken) {
+        if punct.contains(";") || punct.contains(":") {
+            return 205u32
+        }
+        if punct.contains(",") || punct.contains("—") || punct.contains("–") {
+            return 170u32
+        }
+        return 105u32
+    }
+
+    // 5. Normal sentence boundaries (~340ms)
+    if is_ellipsis {
+        return 410u32
+    }
+    if punct.contains("?") {
+        return 365u32
+    }
+    let wc_cur = books.narration.unicode.word_count_unicode(piece.spoken)
+    let wc_nxt = books.narration.unicode.word_count_unicode(next_piece.spoken)
+    if punct.contains("!") {
+        return if wc_cur <= 5u64 && wc_nxt <= 5u64 { 310u32 } else { 355u32 }
+    }
+    if piece.speaker != next_piece.speaker && (piece.speaker.is_some() || next_piece.speaker.is_some()) {
+        return 365u32
+    }
+    if wc_cur <= 5u64 && wc_nxt <= 5u64 {
+        return 300u32
+    }
+    340u32
+}
+
+priv fn compute_pause_last(
+    piece: Piece,
+    analysis: books.narration.attribution.TextAnalysis,
+    after: str,
+) -> u32 {
+    let punct: view str = trimmed_end_punct_view(piece.spoken)
+    let is_ellipsis = punct.contains("…") || punct.ends_with("...")
+
+    if analysis.scene_break_after_text {
+        return if is_ellipsis || punct.contains("?") { 1000u32 } else { 950u32 }
+    }
+
+    if analysis.mid_paragraph_after {
+        if analysis.after_starts_with_tag {
+            return 130u32
+        }
+        if !ends_sentence(piece.spoken) {
+            if punct.contains(";") || punct.contains(":") {
+                return 205u32
+            }
+            if punct.contains(",") || punct.contains("—") || punct.contains("–") {
+                return 170u32
+            }
+            let after_cont = match books.narration.unicode.first_char(books.narration.unicode.trim_unicode_start_view(after)) {
+                .Some(c) => books.narration.unicode.is_lowercase(c)
+                .None => false
+            }
+            return if after_cont { 105u32 } else { 170u32 }
+        }
+        return 340u32
+    }
+
+    paragraph_pause(piece, analysis.after_starts_with_dialogue, analysis.following)
+}
