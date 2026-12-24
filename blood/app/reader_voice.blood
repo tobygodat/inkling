@@ -150,7 +150,9 @@ pub fn voice_step(s: VoiceState, event: VoiceEvent) -> (VoiceState, VoiceEffect)
             if s.phase != .Playing { return (s.clone(), .None) }
             let .Some(active) = s.active_id else { return (s.clone(), .None) }
             if active != utterance_id { return (s.clone(), .None) }
-            voice_begin(s, next_segment, false)
+            let (after,effect)=voice_begin(s,next_segment,false)
+            if after.phase==.Playing { after.follows=s.follows }
+            (after,effect)
         }
         .Cancelled { utterance_id } => {
             let .Some(active) = s.active_id else { return (s.clone(), .None) }
@@ -336,7 +338,7 @@ pub fn reader_voice_controls(db: native.Obj, listen_x: f64, stop_x: f64, p: nati
 }
 
 pub fn reader_voice_stop(db: native.Obj) needs { native.Apple } {
-    if native.phone() { return }
+    if value(db,"reader.speech")==0.0 { return }
     let (next, _) = voice_step(voice_load(db), .Stop)
     voice_save(db, next)
     voice_teardown_synth(db)
@@ -450,8 +452,30 @@ priv fn voice_apply(root: native.Obj, eff: VoiceEffect) needs { native.Apple } {
 }
 
 pub fn reader_voice_action(root: native.Obj, tag: u64) needs { native.Apple } {
-    if native.phone() { return }
     let db = store(root)
+    if tag==300 || (tag==305 && value(db,"reader.speech")!=0.0) { save(db,"reader.panel",300.0); return }
+    if tag==303 {
+        save(db,"reader.follow",1.0)
+        if voice_load(db).cue is .Some(c) { reader_cue(db,c.location,c.length,true) }
+        return
+    }
+    if tag==304 { reader_voice_stop(db) }
+    if tag==301 || tag==302 {
+        let s=voice_load(db)
+        let .Some(span)=s.segment else { return }
+        let at=voice_next_offset(s)
+        if tag==301 {
+            at=0
+            while at<span.location {
+                let .Some(before)=voice_lookup_segment(db,at) else { break }
+                if before.location+before.length>=span.location || before.location+before.length<=at { break }
+                at=before.location+before.length
+            }
+        }
+        voice_start_at(root,at,false)
+        if s.phase==.Paused && value(db,"reader.speech")==1.0 { reader_voice_action(root,203) }
+        return
+    }
     if tag == 207 { reader_voice_stop(db); return }
     let current = voice_load(db)
     let raw_sel = native.text_range(node(db, "reader"), c"selectedRange")
@@ -473,6 +497,14 @@ pub fn reader_voice_action(root: native.Obj, tag: u64) needs { native.Apple } {
     voice_apply(root, eff)
 }
 
+pub fn voice_start_at(root:native.Obj,at:u64,clear:bool) needs { native.Apple } {
+    let db=store(root)
+    reader_voice_stop(db)
+    let (s,eff)=voice_step(voice_load(db),.Start { segment:voice_lookup_segment(db,at),clear_selection:clear })
+    voice_save(db,s)
+    voice_apply(root,eff)
+}
+
 priv fn reader_cue(db: native.Obj, start: u64, length: u64, follow: bool) needs { native.Apple } {
     let v = node(db, "reader")
     let lm = native.get(v, c"textLayoutManager")
@@ -487,7 +519,7 @@ priv fn reader_cue(db: native.Obj, start: u64, length: u64, follow: bool) needs 
     let end = native.Apple.character(line, native.Apple.sel(c"locationForCharacterAtIndex:"), std.num.min(start - base + length, range.location + range.length)).w
     let b = native.Apple.bounds(line, native.Apple.sel(c"typographicBounds"))
     let frame = native.Apple.bounds(frag, native.Apple.sel(c"layoutFragmentFrame"))
-    let inset = native.Apple.dimensions(v, native.Apple.sel(c"textContainerInset"))
+    let inset = if native.phone() { native.Size { w:value(db,"reader.insetSide"),h:value(db,"reader.insetTop") } } else { native.Apple.dimensions(v, native.Apple.sel(c"textContainerInset")) }
     let y = frame.y + b.y + inset.h
     let cue = node(db, "reader.cue")
     if cue == native.nil() {
@@ -502,8 +534,25 @@ priv fn reader_cue(db: native.Obj, start: u64, length: u64, follow: bool) needs 
     }
     let link_rgb = value(db, "reader.linkColor").to_u64()
     if link_rgb == 0 { link_rgb = if value(db, "paperDark") == 1.0 { native.DARK.link } else { native.LIGHT.link } }
-    native.fill(cue, link_rgb, 0.0)
-    let _ = native.Apple.rect(cue, native.Apple.sel(c"setFrame:"), native.frame(inset.w + frame.x + b.x + std.f64.min(x, end), y + b.h - 2.0, std.f64.abs(end - x), 2.0))
+    native.set(cue,if native.phone() { c"setUserInteractionEnabled:" } else { c"setHidden:" },native.nil())
+    let old=frame_of(cue)
+    native.fill(cue,link_rgb,3.0)
+    alpha(cue,0.17)
+    let _ = native.Apple.rect(cue, native.Apple.sel(c"setFrame:"), native.frame(inset.w + frame.x + b.x + std.f64.min(x, end), y, std.f64.abs(end - x), b.h))
+    let now=frame_of(cue)
+    if old.w>1.0 && (old.x!=now.x || old.y!=now.y) {
+        if value(db,"reduced")==1.0 || old.y!=now.y { native.fade(cue,0.12) }
+        else { native.settle(native.get(cue,c"layer"),"position.x",old.x-now.x+(old.w-now.w)/2.0,0.13) }
+    }
+    if native.phone() {
+        let viewport=bounds(v)
+        let room=viewport.h-inset.h-value(db,"reader.insetBottom")
+        if follow && room>0.0 && (y<viewport.y+inset.h-1.0 || y+b.h>viewport.y+inset.h+room+1.0) {
+            let target=std.f64.max(0.0,std.f64.min(native.Apple.dimensions(v,native.Apple.sel(c"contentSize")).h-viewport.h,y-inset.h-room/4.0))
+            native.Apple.size(v,native.Apple.sel(c"setContentOffset:"),native.Size { w:0.0,h:target })
+        }
+        return
+    }
     let clip = native.get(node(db, "paper"), c"contentView")
     let rect = bounds(clip)
     if follow && (y < rect.y || y + b.h > rect.y + rect.h - 64.0) {
