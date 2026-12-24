@@ -55,7 +55,7 @@ extension PhoneSnapshots {
             shown(app.otherElements["tab-bar"])
         }
 
-        guard wants("chapter-step", "tone-twice", "type-fast", "face-change", "note-reference", "selection-highlight", "bars-fast") else { return }
+        guard wants("chapter-step", "tone-first", "tone-twice", "type-fast", "face-change", "note-reference", "selection-highlight", "bars-fast") else { return }
         app.otherElements["tab-bar"].buttons["Library"].tap()
         func open(_ title: String) {
             let book = row(app, title)
@@ -65,6 +65,17 @@ extension PhoneSnapshots {
             usleep(700_000)
         }
         open("Walden")
+
+        // Night asked for as Appearance opens for the first time, while the wash gets ready.
+        if wants("tone-first") {
+            let look = at(appearance), night = on(0.86, 0.675)
+            try film("tone-first") {
+                Finger.taps([look, night], apart: 0.7, in: self)
+                usleep(1_200_000)
+            }
+            above.tap()
+            shown(appearance)
+        }
 
         // The bars asked for and sent away again before they arrive.
         try film("bars-fast") {
