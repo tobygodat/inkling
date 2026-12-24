@@ -67,8 +67,28 @@ pub fn push_form(root: native.Obj, key: str, title: str) needs { native.Apple } 
         for part in ["tab-bar","lineEdge","line"] { native.add(native.get(nav,c"view"),node(db,part)) }
     }
     native.set(nav,c"setDelegate:",root)
+    if route(root).is_empty() { late_title(c,native.get(nav,c"navigationBar"),title) }
     let _ = native.msg_two(nav,native.Apple.sel(c"pushViewController:animated:"),c,native.num(1))
     redraw(root)
+}
+
+/// UIKit slides a title in across the list's own buttons while they are still
+/// there. This one shows once they have gone.
+priv fn late_title(c: native.Obj,bar: native.Obj,title: str) needs { native.Apple } {
+    let v = native.label(native.nil(),native.frame(0.0,0.0,1.0,1.0),title,"SourceSerif4-Semibold",17.0,native.LIGHT.ink)
+    native.set(v,c"setTextColor:",native.get(native.Apple.cls(c"UIColor"),c"labelColor"))
+    native.set(v,c"setAccessibilityTraits:",native.num(65536))
+    native.set(native.get(c,c"navigationItem"),c"setTitleView:",v)
+    late_title_size(c,bar)
+    native.glide(native.get(v,c"layer"),"opacity",-1.0,native.INKLINGMOTION_TOUCHSPRING,0.0,0.24)
+}
+/// The bar sizes its own titles with the text size. This one is sized here.
+priv fn late_title_size(c: native.Obj,bar: native.Obj) needs { native.Apple } {
+    let v = native.get(native.get(c,c"navigationItem"),c"titleView")
+    let font = node(native.get(bar,c"titleTextAttributes"),"NSFont")
+    if v == native.nil() || font == native.nil() { return }
+    native.set(v,c"setFont:",font)
+    let _ = native.get(v,c"sizeToFit")
 }
 
 @c_fn("ink_did_show")
@@ -280,7 +300,15 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
     let mode = native.text(node(db,"settings.reading.mode"))
     let paper = if mode == "Light" || mode == "Dark" { "Auto" } else { mode.clone() }
     let size = phone_size_label(native.scaled_size(value(db,"settings.reading.size")))
-    native.set(native.get(top(f.root),c"navigationItem"),c"setRightBarButtonItem:",photo_editor(f))
+    // UIKit blurs a new bar item in, so counts arriving after the page has
+    // landed must not bring a new one.
+    let bar_item = native.get(top(f.root),c"navigationItem")
+    late_title_size(top(f.root),native.get(navigator(f.root),c"navigationBar"))
+    let photo = "${native.get(node(db,"profile.portrait"),c"image").bits()}|${f.p.ground}|${native.navigation(f.p)}"
+    if native.get(bar_item,c"rightBarButtonItem") == native.nil() || native.text(node(db,"profile.photoKey")) != photo {
+        native.set(bar_item,c"setRightBarButtonItem:",photo_editor(f))
+        native.put(db,"profile.photoKey",native.string(photo))
+    }
     for i in 0u64..7 {
         if i == 6 && !signed_in(db) { break }
         if i == 5 && native.phone() { let _ = f.row("Tabs & haptics","slider.horizontal.3","","hub-edit-tabs",607,y); y += 48.0 }

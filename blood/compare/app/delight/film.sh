@@ -166,11 +166,17 @@ ctrl="$temp/ctrl"
 mkdir -p "$ctrl"
 udid=""
 rec_pid=""
+still_pid=""
 
 cleanup() {
   if [[ -n "$rec_pid" ]]; then
     kill "$rec_pid" 2>/dev/null || true
     wait "$rec_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$still_pid" ]]; then
+    kill "$still_pid" 2>/dev/null || true
+    wait "$still_pid" 2>/dev/null || true
+    [[ -z "${INKLING_DELIGHT_UDID:-}" ]] || xcrun simctl spawn "$udid" "$temp/still" off || true
   fi
   if [[ -n "$udid" && -z "${INKLING_DELIGHT_UDID:-}" ]]; then
     xcrun simctl shutdown "$udid" 2>/dev/null || true
@@ -198,19 +204,25 @@ if [[ ${INKLING_DELIGHT_REDUCED:-0} == 1 ]]; then
   cat > "$temp/still.m" <<'OBJC'
 #include <dlfcn.h>
 #include <unistd.h>
-int main(void) {
+int main(int argc, char **argv) {
+    int on = argc < 2;
     void *lib = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW);
     void (*set)(int) = lib ? dlsym(lib, "_AXSSetReduceMotionEnabled") : 0;
     int (*get)(void) = lib ? dlsym(lib, "_AXSReduceMotionEnabled") : 0;
     if (!set || !get) return 1;
-    set(1);
-    sleep(1);
-    return get() ? 0 : 1;
+    if (!!get() == on) return 0;
+    set(on);
+    usleep(300000);
+    return !!get() != on;
 }
 OBJC
   xcrun -sdk iphonesimulator clang -target "$(uname -m)-apple-ios17.0-simulator" "$temp/still.m" -o "$temp/still"
   codesign -s - "$temp/still" 2>/dev/null || true
   xcrun simctl spawn "$udid" "$temp/still" || { echo "Reduce Motion did not turn on" >&2; exit 1; }
+  # First boot writes 0 again at a time of its own, and a running process does not
+  # see that. A new one looks every second until the simulator goes.
+  (while xcrun simctl spawn "$udid" "$temp/still"; do sleep 1; done) >/dev/null 2>&1 &
+  still_pid=$!
 fi
 xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
 for domain in com.apple.Preferences com.apple.keyboard.preferences; do
