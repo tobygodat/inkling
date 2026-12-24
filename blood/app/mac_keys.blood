@@ -1,0 +1,86 @@
+namespace app
+
+/// The row the arrow keys go to, or nothing at either end of the list.
+pub fn step_row(at: Option<u64>, count: u64, down: bool) -> Option<u64> {
+    if count == 0 { return .None }
+    let .Some(i) = at else { return .Some(if down { 0 } else { count-1 }) }
+    if down { if i+1 < count { .Some(i+1) } else { .None } }
+    else if i > 0 { .Some(std.num.min(i,count)-1) } else { .None }
+}
+test "arrow keys stop at both ends and start from either one" {
+    assert step_row(.None,0,true) == .None
+    assert step_row(.None,3,true) == .Some(0) && step_row(.None,3,false) == .Some(2)
+    assert step_row(.Some(1),3,true) == .Some(2) && step_row(.Some(1),3,false) == .Some(0)
+    assert step_row(.Some(2),3,true) == .None && step_row(.Some(0),3,false) == .None
+}
+
+/// The list beside the page takes the arrow keys. A draft keeps its caret.
+@c_fn("ink_mac_accepts")
+pub fn mac_accepts(move root: native.Obj, move cmd: native.Obj) -> bool {
+    provide { native.Apple } { value(store(root),"tab") != 2.0 }
+}
+
+@c_fn("ink_mac_keys")
+pub fn mac_keys(move root: native.Obj, move cmd: native.Obj, move event: native.Obj) {
+    provide { Services, native.Apple, Events } {
+        let code = native.get(event,c"keyCode").bits()
+        // Command, Shift, Control and Option.
+        let plain = native.get(event,c"modifierFlags").bits() & 1966080 == 0
+        let mine = native.get(native.get(root,c"window"),c"firstResponder") == root
+        if mine && plain && (code == 125 || code == 126) { mac_step(root,code == 125); return }
+        native.set(native.get(root,c"nextResponder"),c"keyDown:",event)
+    }
+}
+
+priv fn mac_step(root: native.Obj, down: bool) needs { Services, native.Apple, Events } {
+    let db = store(root)
+    if value(db,"tab") == 2.0 || value(db,"compact") == 1.0 || value(db,"sidebarHidden") != 0.0 || value(db,"adding") != 0.0 { return }
+    let visible = node(db,"visible")
+    let count = native.get(visible,c"count").bits()
+    let found = native.send(visible,c"indexOfObject:",native.number(value(db,"selection"))).bits()
+    let .Some(next) = step_row(if found < count { .Some(found) } else { .None },count,down) else { return }
+    save(db,"mac.instant",1.0)
+    dispatch(root,1000+native.get(native.send(visible,c"objectAtIndex:",native.num(next)),c"unsignedLongLongValue").bits())
+    save(db,"mac.instant",0.0)
+    show_row(db,next)
+}
+
+/// Scroll only as far as the chosen row needs.
+priv fn show_row(db: native.Obj, row: u64) needs { native.Apple } {
+    let scroll = node(db,"rows")
+    let clip = native.get(scroll,c"contentView")
+    let doc = bounds(node(db,"doc")).h
+    let h = bounds(clip).h
+    let offset = doc-h-bounds(clip).y
+    let top = row.to_f64()*value(db,"pitch")
+    let to = std.f64.min(top,std.f64.max(offset,top+value(db,"pitch")-h))
+    if to == offset { return }
+    native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: doc-h-to })
+    native.set(scroll,c"reflectScrolledClipView:",clip)
+}
+
+/// An input method takes Escape for itself while it composes.
+pub fn mac_composing(root: native.Obj) -> bool needs { native.Apple } {
+    let v = native.get(native.get(root,c"window"),c"firstResponder")
+    if native.send(v,c"isKindOfClass:",native.Apple.cls(c"NSTextView")).bits() & 255 == 0 { return false }
+    native.get(v,c"hasMarkedText").bits() & 255 != 0
+}
+
+/// Whatever just closed had the keyboard. The draft has it back, or the list.
+pub fn mac_focus_back(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let writing = value(db,"tab") == 2.0
+    let to = if !writing { root } else if value(db,"page") > 0.0 && value(db,"review.active") == 0.0 { node(db,"writer.editor") } else { native.nil() }
+    native.set(native.get(root,c"window"),c"makeFirstResponder:",to)
+}
+
+/// The question's field takes the keyboard back from what Ask showed over it.
+pub fn mac_ask_focus(db: native.Obj) needs { native.Apple } {
+    if value(db,"asking") == 0.0 || value(db,"ask.add") != 0.0 || node(db,"ask.token") != native.nil() || native.snapshots() { return }
+    let field = node(db,"ask.field")
+    native.set(native.get(field,c"window"),c"makeFirstResponder:",field)
+    // Focus selects every word, and the next key would replace the question.
+    let editor = native.get(field,c"currentEditor")
+    if editor == native.nil() { return }
+    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: native.get(native.get(field,c"stringValue"),c"length").bits(),length: 0 })
+}
