@@ -13,13 +13,6 @@ pub fn impact(amount:f64) needs { native.Apple } {
 
 /// TabGlyph uses two windows, one leaving just as the other arrives.
 pub fn ink_glyph(host:native.Obj,idle:str,full:str,on:bool,p:native.Palette,still:bool) needs { native.Apple } {
-    let old = native.get(host,c"tag").bits()
-    let tag = if on { 2u64 } else { 1u64 }
-    native.set(host,c"setTag:",native.num(tag))
-    let txn = native.Apple.cls(c"CATransaction")
-    let _ = native.get(txn,c"begin")
-    native.set(txn,c"setDisableActions:",native.num(1))
-    defer { let _ = native.get(txn,c"commit") }
     for i in 0u64..2 {
         let key = native.Apple.sel(if i==0 { c"inkEmpty" } else { c"inkFull" })
         let image = native.Apple.associated(host,key)
@@ -34,12 +27,27 @@ pub fn ink_glyph(host:native.Obj,idle:str,full:str,on:bool,p:native.Palette,stil
             native.set(image,c"setImage:",native.send(native.Apple.cls(c"UIImage"),c"systemImageNamed:",native.string(if i==0 { idle } else { full })))
         }
         native.set(image,c"setTintColor:",native.color(if i==0 { p.muted } else { native.navigation(p) }))
-        if old == tag { continue }
+    }
+    glyph_selected(host,on,still)
+}
+
+priv fn glyph_selected(host:native.Obj,on:bool,still:bool) needs { native.Apple } {
+    let old = native.get(host,c"tag").bits()
+    let tag = if on { 2u64 } else { 1u64 }
+    if old == tag { return }
+    native.set(host,c"setTag:",native.num(tag))
+    let txn = native.Apple.cls(c"CATransaction")
+    let _ = native.get(txn,c"begin")
+    native.set(txn,c"setDisableActions:",native.num(1))
+    defer { let _ = native.get(txn,c"commit") }
+    for i in 0u64..2 {
+        let key = native.Apple.sel(if i==0 { c"inkEmpty" } else { c"inkFull" })
+        let image = native.Apple.associated(host,key)
         let mask = native.get(native.get(image,c"layer"),c"mask")
         place(mask,0.0,(if on { 24.0 } else { 0.0 })-i.to_f64()*24.0,24.0,24.0)
         if old != 0 && !still { native.settle(mask,"position.y",if on { -24.0 } else { 24.0 },native.INKLINGMOTION_LEADINGSPRING) }
     }
-    if old != 0 && old != tag && still { native.fade(host,native.INKLINGMOTION_REDUCEDDURATION) }
+    if old != 0 && still { native.fade(host,native.INKLINGMOTION_REDUCEDDURATION) }
 }
 
 pub fn dock_arrival(db:native.Obj,old:native.Rect,slot:f64,asking:bool) needs { native.Apple } {
@@ -87,20 +95,29 @@ pub fn dock_lift(db:native.Obj,center:f64,nearest:u64,held:bool) needs { native.
         native.settle(native.get(title,c"layer"),"opacity",if held { -1.0 } else { 1.0 },0.12)
     }
     if held {
+        let (x,cell) = dock_cell(w,count,nearest)
         let (name,_,_) = shortcut(native.text(node(db,"pin$nearest")))
         text(title,native.string(if nearest<3 { ["Inbox","Library","Writing"][nearest].clone() } else { name }))
         let span = std.f64.min(w,native.Apple.dimensions(title,native.Apple.sel(c"intrinsicContentSize")).w+24.0)
-        place(title,std.f64.max(0.0,std.f64.min(w-span,center-span/2.0)),-48.0,span,48.0)
+        place(title,std.f64.max(0.0,std.f64.min(w-span,x+(cell-span)/2.0)),-48.0,span,48.0)
     }
     for i in 0u64..count {
         if i==3 { continue }
         let (x,cell) = dock_cell(w,count,i)
+        let host = node(db,"icon$i")
+        let selected = i==nearest
+        if held && native.get(host,c"tag").bits()!=(if selected { 2u64 } else { 1u64 }) {
+            glyph_selected(host,selected,still)
+            let p = if value(db,"night")==1.0 { native.DARK } else { native.LIGHT }
+            style(node(db,"caption$i"),if selected { "Inter-SemiBold" } else { "Inter-Medium" },
+                std.f64.min(11.5,native.scaled_size(10.5)),if selected { native.navigation(p) } else { p.muted })
+        }
         let t = if held && !still { clamp(1.0-std.f64.abs(center-x-cell/2.0)/cell) } else { 0.0 }
         let lift = t*t*(3.0-2.0*t)
         let previous = value(db,"motion.lift$i")
         if previous == lift { continue }
         save(db,"motion.lift$i",lift)
-        let layer = native.get(node(db,"icon$i"),c"layer")
+        let layer = native.get(host,c"layer")
         if held && previous == 0.0 { let _ = native.get(layer,c"removeAllAnimations") }
         let _ = native.msg_two(layer,native.Apple.sel(c"setValue:forKeyPath:"),native.number(1.0+0.16*lift),native.string("transform.scale"))
         let _ = native.msg_two(layer,native.Apple.sel(c"setValue:forKeyPath:"),native.number(-1.75*lift),native.string("transform.translation.y"))
