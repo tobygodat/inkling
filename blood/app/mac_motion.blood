@@ -26,13 +26,15 @@ pub fn mac_panel_motion(db:native.Obj,show:bool,old:native.Rect,l:Layout) needs 
     save(db,"panel.shown",if show { 1.0 } else { 0.0 })
     let still=value(db,"reduced")!=0.0
     let instant=mac_direct(db)
-    let title=["page-heading","search","settings.searchPlate"]
     let row=["page-heading","search","settings.searchPlate","panel.search","add"]
     for key in row {
         let v=node(db,key)
-        alpha(v,if show { 1.0 } else { 0.0 })
-        if instant { let _=native.get(native.get(v,c"layer"),c"removeAllAnimations") }
-        else if changed { native.rest(native.get(v,c"layer"),"opacity") }
+        if value(db,"panel.wiped")!=bounds(panel).w { native.set(native.get(v,c"layer"),c"setMask:",native.nil()) }
+        if instant || (changed && still) {
+            let layer=native.get(v,c"layer")
+            let _=native.get(layer,c"removeAllAnimations")
+            let _=native.get(native.get(layer,c"mask"),c"removeAllAnimations")
+        }
     }
     if instant || (changed && (value(db,"tab")==2.0 || still)) {
         for key in ["detail","paper","reader.tools","reader.contents","reader.archive","reader.stop","voice.prev","voice.next","voice.settings","voice.follow","listen","appearance","highlights","reader.progressHost","reader.edge0","reader.edge1","nothingOpen","glass","ask","ask.attach","ask-panel"] {
@@ -52,10 +54,15 @@ pub fn mac_panel_motion(db:native.Obj,show:bool,old:native.Rect,l:Layout) needs 
     let t=0.22
     mac_settle(panel,"position.x",dx,t)
     // The toggle and the window buttons stay put, so nothing in their row may
-    // pass them. The title waits in its place while the panel slides in under
-    // it, and the icons ride the far edge, clear of the toggle by then.
-    for key in title { mac_settle(node(db,key),"position.x",-dx,t) }
-    if show { for key in row { native.linger(native.get(node(db,key),c"layer"),"opacity",-1.0,0.09,0.05) } }
+    // pass them. The title and icons stay too, and the panel's far edge covers
+    // and uncovers them as it goes by.
+    save(db,"panel.wiped",bounds(panel).w)
+    for key in row {
+        mac_wipe(panel,node(db,key))
+        let layer=native.get(node(db,key),c"layer")
+        native.land(layer,"position.x",-dx,t)
+        native.land(native.get(layer,c"mask"),"position.x",dx,t)
+    }
     if travel==0.0 || value(db,"tab")==2.0 { return }
     // AppKit anchors at the lower left. Hold the right edge, including
     // the toolbar, fixed. Only the reading column follows the midpoint.
@@ -75,6 +82,17 @@ pub fn mac_panel_motion(db:native.Obj,show:bool,old:native.Rect,l:Layout) needs 
 
 /// The model is already parked outside the window. Keep only the
 /// presentation at its previous x until it is transparent.
+/// Cut a view in the panel's top row off at the panel's far edge.
+priv fn mac_wipe(panel:native.Obj,v:native.Obj) needs { native.Apple } {
+    let layer=native.get(v,c"layer")
+    if native.get(layer,c"mask")!=native.nil() { return }
+    let mask=native.make(c"CALayer")
+    native.set(mask,c"setBackgroundColor:",native.get(native.color(0),c"CGColor"))
+    let x=frame_of(native.get(v,c"superview")).x+frame_of(v).x
+    let _=native.Apple.rect(mask,native.Apple.sel(c"setFrame:"),native.frame(-1000.0,-50.0,1000.0+bounds(panel).w-x,200.0))
+    native.set(layer,c"setMask:",mask)
+}
+
 priv fn mac_depart(panel:native.Obj,dx:f64) needs { native.Apple } {
     let layer=native.get(panel,c"layer")
     for path in ["position.x","opacity"] {
@@ -285,8 +303,19 @@ pub fn mac_add(db:native.Obj,open:bool) needs { native.Apple } {
     alpha(node(db,"add.scrim"),if open { 0.12 } else { 0.0 })
 }
 
-/// Ask comes up whole from behind the window's foot, over its bar, and goes back
-/// down off it. Nothing in it is ever cut, stretched or seen through.
+/// Move Ask's box from one frame to another. Its contents are laid out at full
+/// size and hang from its top edge, so its other edges uncover or cover them.
+priv fn mac_box(panel:native.Obj,from:native.Rect,to:native.Rect,time:f64) needs { native.Apple } {
+    mac_settle(panel,"position.x",from.x-to.x,time)
+    mac_settle(panel,"position.y",from.y-to.y,time)
+    mac_settle(panel,"bounds.size.width",from.w-to.w,time)
+    mac_settle(panel,"bounds.size.height",from.h-to.h,time)
+    mac_settle(panel,"bounds.origin.y",to.h-from.h,time)
+}
+
+/// Ask is one box. The bar's words give way to the panel's with the press, the
+/// box grows out of the bar, and it shrinks back to it before they return. The
+/// bar and the panel are never on screen together.
 pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool,p:native.Palette) needs { native.Apple } {
     let panel=node(db,"ask-panel")
     let layer=native.get(panel,c"layer")
@@ -310,19 +339,22 @@ pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool,p:native.Palette) needs {
     let had=value(db,"motion.askRows")
     save(db,"motion.askRows",rows)
     let first=had==0.0 && !turned
-    let time=if open!=was { 0.18 } else if turned || first { 0.14 } else { 0.20 }
+    let time=if open!=was || turned { 0.16 } else if first { 0.14 } else { 0.20 }
     let sign=if open { 1.0 } else { -1.0 }
-    let rise=frame_of(panel).h-old.h
-    // A line being typed, and going back to a shorter card, are there at once.
-    let grows=open==was && open && rise>0.0 && (turned || (mode==0.0 && rows!=had))
+    let now=frame_of(panel)
+    let rise=now.h-old.h
+    let boxed=open!=was || (open && turned && rise!=0.0)
+    // A line being typed is there at once.
+    let grows=open && was && !turned && rise>0.0 && mode==0.0 && rows!=had
+    let landing=native.landing(std.f64.max(std.f64.abs(old.h-bar.h),std.f64.abs(old.w-bar.w)),time)
 
     for key in ["glass","ask","ask.attach"] {
         let v=node(db,key)
         alpha(v,if open { 0.0 } else { 1.0 })
         if direct { continue }
         if open!=was && still { mac_settle(v,"opacity",sign,0.08) }
-        // The bar stays until the card has covered it.
-        else if open && !was { native.hold(native.get(v,c"layer"),"opacity",1.0,time) }
+        // The box is still on its way back to the bar.
+        else if was && !open { native.hold(native.get(v,c"layer"),"opacity",-1.0,landing) }
         if key!="ask.attach" && width!=0.0 && width!=bar.w && !open && !was && !still && value(db,"tab")!=2.0 {
             mac_settle(v,"position.x",(bar.w-width)/2.0,0.18)
             mac_settle(v,"bounds.size.width",width-bar.w,0.18)
@@ -342,27 +374,35 @@ pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool,p:native.Palette) needs {
     alpha(fade,if open || writing { 1.0 } else { 0.0 })
     if !direct {
         if open!=was && !writing { mac_settle(fade,"opacity",-sign,time) }
-        if !still && from!=0.0 && from!=top && (open!=was || grows) { mac_settle(fade,"position.y",from-top,time) }
+        if !still && from!=0.0 && from!=top && (boxed || grows) { mac_settle(fade,"position.y",from-top,time) }
     }
 
-    if direct { return }
-    if open!=was {
-        if still { mac_settle(panel,"opacity",-sign,0.08); return }
-        let now=frame_of(panel)
-        // Its top row is on the bar with the press. Caught on its way down,
-        // it turns round where it is.
-        let travel=now.y+now.h-(if open && value(db,"motion.askTop")<=1.0 { bar.y+bar.h } else { 0.0 })
-        if !open {
-            native.hold(layer,"opacity",1.0,time*1.6)
-            let _=native.Apple.rect(panel,native.Apple.sel(c"setFrame:"),native.frame(now.x,-now.h,now.w,now.h))
-        }
-        mac_settle(panel,"position.y",-sign*travel,time)
+    if direct {
+        if open!=was { let _=native.get(layer,c"removeAllAnimations") }
         return
     }
-    if !grows || still { return }
-    // Another set of controls is there at once, and a taller card brings them
-    // up with it.
-    if turned { mac_settle(panel,"position.y",-rise,time); return }
+    if still {
+        if open!=was { mac_settle(panel,"opacity",-sign,0.08) }
+        return
+    }
+    if boxed {
+        let start=if open && !was { bar } else { old }
+        let end=now
+        let round=0.0
+        if open && !was { round=bar.h/2.0-18.0 }
+        else if !open {
+            end=bar
+            round=18.0-bar.h/2.0
+            native.hold(layer,"opacity",1.0,landing)
+            let _=native.Apple.rect(panel,native.Apple.sel(c"setFrame:"),bar)
+            native.Apple.size(panel,native.Apple.sel(c"setBoundsOrigin:"),native.Size { w:0.0,h:old.h-bar.h })
+            let _=native.Apple.scalar(layer,native.Apple.sel(c"setCornerRadius:"),bar.h/2.0)
+        }
+        mac_box(panel,start,end,time)
+        mac_settle(panel,"cornerRadius",round,time)
+        return
+    }
+    if !grows { return }
     // The first question waits a moment for room.
     if first { native.linger(native.get(scroll,c"layer"),"opacity",-1.0,0.05,0.04) }
     mac_settle(panel,"bounds.size.height",-rise,time)
