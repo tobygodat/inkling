@@ -53,6 +53,15 @@ static void track(NSDictionary *db, NSView *frame, NSInteger i, FILE *out) {
         if ([step hasPrefix:@"="]) { act([NSMenuItem new],[step substringFromIndex:1].integerValue); return; }
         NSArray *part = [step componentsSeparatedByString:@":"];
         NSString *verb = part[0];
+        if ([verb isEqual:@"escape"] || [verb isEqual:@"return"]) {
+            NSResponder *focus = root.window.firstResponder;
+            if (focus==root.window) [root performKeyEquivalent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:@"\x1b" charactersIgnoringModifiers:@"\x1b" isARepeat:NO keyCode:53]];
+            else if ([verb isEqual:@"escape"]) [focus doCommandBySelector:@selector(cancelOperation:)];
+            else [focus doCommandBySelector:@selector(insertNewline:)];
+            return;
+        }
+        if ([verb isEqual:@"focus"]) { [root.window makeFirstResponder:db[part[1]]]; return; }
+        if ([verb isEqual:@"caret"]) { [(NSTextView *)db[@"writer.editor"] setSelectedRange:NSMakeRange([part[1] integerValue],0)]; return; }
         if ([verb isEqual:@"resize"]) { resizing = 0; return; }
         if ([verb isEqual:@"fold"]) { db[@"ask.folded"] = @([part[1] integerValue]); [root performSelector:@selector(changed:) withObject:nil]; return; }
         if ([verb isEqual:@"walden"]) {
