@@ -722,7 +722,7 @@ extension PhoneSnapshots {
             "INKLING_SNAPSHOTS": "YES",
             "INKLING_FAKE_AI": "1",
             "INKLING_SILENT_SPEECH": "1",
-            "INKLING_FAKE_DELAY_MS": env["INKLING_FAKE_DELAY_MS"] ?? "220",
+            "INKLING_FAKE_DELAY_MS": env["INKLING_FAKE_DELAY_MS"] ?? "5",
             "INKLING_APPEARANCE": env["INKLING_APPEARANCE"] ?? "light",
             "INKLING_DEMO": env["INKLING_DEMO"] ?? "",
             "INKLING_FIXTURES": env["INKLING_FIXTURES"] ?? "",
