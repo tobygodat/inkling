@@ -150,7 +150,7 @@ fn verify_file(path: str, asset: Asset) -> Vec<u8> needs { std.sys.Fs, host.Hash
 
 pub fn pack_ready(directory: str) -> bool needs { std.sys.Fs } {
     for asset in all_assets() {
-        let st = std.sys.Fs.stat(std.path.join(directory, asset.name)) catch { _ => return false }
+        let st = std.sys.Fs.stat(std.path.join(directory, asset.name)) catch { std.sys.IoError { .. } => return false }
         if st.len != asset.bytes { return false }
     }
     true
@@ -185,7 +185,7 @@ fn exclude_from_backup(path: str) needs { native.Apple } {
 }
 
 fn remove_tree(path: str) needs { std.sys.Fs, native.Apple } fails { SpeechError } {
-    if !(std.sys.Fs.exists(path) catch { _ => false }) { return }
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { return }
     let p = native.pool()
     defer native.Apple.pop(p)
     let fm = native.get(native.Apple.cls(c"NSFileManager"), c"defaultManager")
@@ -365,9 +365,17 @@ pub layer RealSpeaker(directory: str, resources: str): Speaker needs { Ort, Math
                 st.recent.push(CachedTake { take: t.clone(), data: data.clone() })
                 let total = 0u64
                 for item in st.recent { total += item.data.len() }
-                while st.recent.len() > 16 || total > 12 * 1024 * 1024 {
-                    total -= st.recent[0].data.len()
-                    let _ = try st.recent.remove(0)
+                let drop = 0u64
+                while st.recent.len() - drop > 16 || total > 12 * 1024 * 1024 {
+                    total -= st.recent[drop].data.len()
+                    drop += 1
+                }
+                if drop > 0 {
+                    let kept = Vec.with_capacity<CachedTake>(st.recent.len() - drop)
+                    for idx in drop..st.recent.len() {
+                        kept.push(CachedTake { take: st.recent[idx].take.clone(), data: st.recent[idx].data.clone() })
+                    }
+                    st.recent = move kept
                 }
                 Result<Vec<u8>, SpeechError>.Ok(data)
             } catch { e => Result<Vec<u8>, SpeechError>.Err(e) }
