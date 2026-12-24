@@ -59,6 +59,17 @@ priv struct ServerHighlight {
     made: u64
 }
 
+priv struct ServerRemoved {
+    book_id: str
+    id: str
+    at: u64
+}
+
+priv struct ParsedHighlightsListing {
+    highlights: Vec<ServerHighlight>
+    removed: Option<Vec<ServerRemoved>>
+}
+
 /// A staged item whose book this device has. The server deletes its only copy when it is told,
 /// so it is told once `library.json` lists the book, never before.
 @derive(Eq, Show)
@@ -129,8 +140,8 @@ pub struct LibraryOutcome {
     pub settled: Vec<Settled> = []
     /// Missing artwork found for existing articles. Never count it as a new import.
     pub artwork: Vec<books.library.Prepared> = []
-    /// Merged highlights to save for books that received highlights from another device.
-    pub highlights: Vec<(books.book.BookId, Vec<books.highlights.Highlight>)> = []
+    /// Server marks to join for books whose highlights or removals changed on another device.
+    pub highlights: Vec<(books.book.BookId, books.highlights.Marks)> = []
     /// Books that couldn't go up or come down, with why. The rest carry on.
     pub problems: Vec<str> = []
 }
@@ -246,10 +257,11 @@ priv fn parse_incoming_item(c: std.json.Cursor) -> ServerIncomingItem fails { st
     ServerIncomingItem { id: id_s, destination: dest, url: u, title, author, site, state: st }
 }
 
-priv fn parse_highlights_listing(bytes: [u8]) -> Vec<ServerHighlight> fails { std.json.Bad } {
+priv fn parse_highlights_listing(bytes: [u8]) -> ParsedHighlightsListing fails { std.json.Bad } {
     let cur = std.json.Cursor.new(bytes)
     if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "HighlightsListing") }
     let out: Option<Vec<ServerHighlight>> = .None
+    let removed: Option<Vec<ServerRemoved>> = .None
     while cur.next_field()? is .Some(f) {
         if f.key_eq("highlights") {
             let acur = f.value
@@ -281,10 +293,35 @@ priv fn parse_highlights_listing(bytes: [u8]) -> Vec<ServerHighlight> fails { st
                 list.push(ServerHighlight { book_id: bid, chapter: ch, start: st, end: en, words: wd, made: md })
             }
             out = .Some(list)
+        } else if f.key_eq("removed") {
+            let rcur = f.value
+            if rcur.kind()? is .Null {
+                removed = .None
+            } else {
+                if !(rcur.kind()? is .Array) { fail json_bad(rcur.offset(), "removed") }
+                let rlist: Vec<ServerRemoved> = []
+                while rcur.next_elem()? is .Some(elem) {
+                    let ecur = elem
+                    if !(ecur.kind()? is .Object) { fail json_bad(ecur.offset(), "ServerRemoved") }
+                    let book_id: Option<str> = .None
+                    let id: Option<str> = .None
+                    let at: Option<u64> = .None
+                    while ecur.next_field()? is .Some(rf) {
+                        if rf.key_eq("book_id") { book_id = .Some(rf.value.as_str()?) }
+                        else if rf.key_eq("id") { id = .Some(rf.value.as_str()?) }
+                        else if rf.key_eq("at") { at = .Some(rf.value.as_u64()?) }
+                    }
+                    let .Some(bid) = book_id else { fail json_bad(0, "book_id") }
+                    let .Some(rid) = id else { fail json_bad(0, "id") }
+                    let .Some(rat) = at else { fail json_bad(0, "at") }
+                    rlist.push(ServerRemoved { book_id: bid, id: rid, at: rat })
+                }
+                removed = .Some(rlist)
+            }
         }
     }
     let .Some(res) = out else { fail json_bad(0, "highlights") }
-    res
+    ParsedHighlightsListing { highlights: res, removed }
 }
 
 priv fn find_server_row(rows: [ServerBookRow], id: str) -> Option<ServerBookRow> {
@@ -556,23 +593,16 @@ pub fn highlight_same(a: books.highlights.Highlight, b: books.highlights.Highlig
     a.chapter == b.chapter && a.start == b.start && a.end == b.end && a.words == b.words
 }
 
-priv fn has_highlight(list: [books.highlights.Highlight], h: books.highlights.Highlight) -> bool {
-    for x in list {
-        if highlight_same(x, h) { return true }
-    }
-    false
-}
-
-/// Syncs highlights in both directions for every book on this device. Uploading pushes unsent
-/// highlights to Readwise on the server when connected.
+/// Syncs highlights, and the ones taken away, in both directions for every book on this device.
+/// Uploading pushes unsent highlights to Readwise on the server when connected.
 priv fn sync_highlights(
     api: Api,
     dir: str,
     local_entries: [books.library.Entry],
     downloaded: [books.library.Entry],
     on_server: [str],
-    mut out: Vec<(books.book.BookId, Vec<books.highlights.Highlight>)>,
-) needs { Transport, std.sys.Fs } fails { Error } {
+    mut out: Vec<(books.book.BookId, books.highlights.Marks)>,
+) needs { Transport, host.Hash, std.sys.Fs } fails { Error } {
     let listed_res: Result<Vec<u8>, Error> = try api.send(Method.Get, "/v1/highlights", Body.None)
     let listed_bytes = match listed_res {
         .Ok(b) => b
@@ -586,17 +616,25 @@ priv fn sync_highlights(
         std.json.Bad { at, expected, found } => fail bad_answer(std.json.Bad { at, expected, found })
     }
 
-    let remote_by_book: Map<str, Vec<books.highlights.Highlight>> = Map.new()
-    for h in listed {
-        let cur_list = remote_by_book.lookup(h.book_id) ?? []
-        cur_list.push(books.highlights.Highlight {
+    let keeps_removals = listed.removed is .Some(_)
+    let remote_by_book: Map<str, books.highlights.Marks> = Map.new()
+    for h in listed.highlights {
+        let cur = remote_by_book.lookup(h.book_id) ?? books.highlights.Marks {}
+        cur.highlights.push(books.highlights.Highlight {
             chapter: h.chapter,
             start: h.start,
             end: h.end,
             words: h.words.clone(),
             made: h.made,
         })
-        remote_by_book.insert(h.book_id.clone(), move cur_list)
+        remote_by_book.insert(h.book_id.clone(), move cur)
+    }
+    if listed.removed is .Some(rem_list) {
+        for r in rem_list {
+            let cur = remote_by_book.lookup(r.book_id) ?? books.highlights.Marks {}
+            cur.removed.push(books.highlights.Removed { id: r.id.clone(), at: r.at })
+            remote_by_book.insert(r.book_id.clone(), move cur)
+        }
     }
 
     let all_entries: Vec<books.library.Entry> = []
@@ -604,33 +642,82 @@ priv fn sync_highlights(
     for e in downloaded { all_entries.push(e.clone()) }
 
     for entry in all_entries {
-        let local = books.highlights.load(dir, entry.id)
-        let remote = remote_by_book.lookup(entry.id.value) ?? []
+        let id = entry.id.clone()
+        let local = books.highlights.load(dir, id)
+        let remote = remote_by_book.remove(id.value) ?? books.highlights.Marks {}
+        let merged = local.merge(remote, id)
 
-        let is_on_server = for id in on_server {
-            if id == entry.id.value { break true }
+        let is_on_server = for sid in on_server {
+            if sid == id.value { break true }
         } else {
             false
         }
 
         if is_on_server {
-            let missing: Vec<books.highlights.Highlight> = []
-            for h in local {
-                if !has_highlight(remote.view_of(), h) {
-                    missing.push(h.clone())
+            let path = "/v1/books/${id.value}/highlights"
+            // Removals first: a highlight made again after one is newer than it.
+            if keeps_removals {
+                let known_rem: Map<str, u64> = Map.new()
+                for r in remote.removed {
+                    known_rem.insert(r.id.clone(), r.at)
+                }
+                let unsent_rem: Vec<books.highlights.Removed> = []
+                for r in merged.removed {
+                    let need = match known_rem.lookup(r.id) {
+                        .None => true
+                        .Some(at) => at < r.at
+                    }
+                    if need { unsent_rem.push(r.clone()) }
+                }
+                let pos: u64 = 0
+                while pos < unsent_rem.len() {
+                    let end = pos + MAX_HIGHLIGHTS_PER_POST
+                    let stop = if end < unsent_rem.len() { end } else { unsent_rem.len() }
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.key("highlights")
+                    w.begin_array()
+                    w.end_array()
+                    w.key("removed")
+                    w.begin_array()
+                    let j = pos
+                    while j < stop {
+                        let r = unsent_rem[j]
+                        w.begin_object()
+                        w.field_u64("at", r.at)
+                        w.field_str("id", r.id)
+                        w.end_object()
+                        j += 1
+                    }
+                    w.end_array()
+                    w.end_object()
+                    let _ = api.send(Method.Post, path, Body.Json { text: w.finish() })?
+                    pos = stop
                 }
             }
+            let known_hl: Map<str, u64> = Map.new()
+            for h in remote.highlights {
+                known_hl.insert(h.id(id), h.made)
+            }
+            let unsent_hl: Vec<books.highlights.Highlight> = []
+            for h in merged.highlights {
+                let need = match known_hl.lookup(h.id(id)) {
+                    .None => true
+                    .Some(made) => keeps_removals && made < h.made
+                }
+                if need { unsent_hl.push(h.clone()) }
+            }
             let pos: u64 = 0
-            while pos < missing.len() {
+            while pos < unsent_hl.len() {
                 let end = pos + MAX_HIGHLIGHTS_PER_POST
-                let stop = if end < missing.len() { end } else { missing.len() }
+                let stop = if end < unsent_hl.len() { end } else { unsent_hl.len() }
                 let w = std.json.Writer.new()
                 w.begin_object()
                 w.key("highlights")
                 w.begin_array()
                 let j = pos
                 while j < stop {
-                    let h = missing[j].clone()
+                    let h = unsent_hl[j]
                     w.begin_object()
                     w.field_u64("chapter", h.chapter)
                     w.field_u64("end", h.end)
@@ -642,21 +729,13 @@ priv fn sync_highlights(
                 }
                 w.end_array()
                 w.end_object()
-                let _ = api.send(Method.Post, "/v1/books/${entry.id.value}/highlights", Body.Json { text: w.finish() })?
+                let _ = api.send(Method.Post, path, Body.Json { text: w.finish() })?
                 pos = stop
             }
         }
 
-        let merged = local
-        let before = merged.len()
-        for r in remote {
-            if !has_highlight(merged.view_of(), r) {
-                merged.push(r.clone())
-            }
-        }
-        if merged.len() > before {
-            sort_highlights(mut merged)
-            out.push((entry.id.clone(), merged))
+        if merged != local {
+            out.push((id, remote))
         }
     }
 }

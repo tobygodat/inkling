@@ -16,6 +16,154 @@ pub struct Highlight {
     pub made: u64
 }
 
+/// A highlight the reader took away. It outlives the highlight, or a sync with a device that still
+/// has it would bring it back.
+@derive(Eq, Show)
+pub struct Removed {
+    /// `Highlight.id`, and not its words: they were taken away.
+    pub id: str
+    /// When, in milliseconds since the Unix epoch.
+    pub at: u64
+}
+
+/// A book's highlights and the ones taken away, as this device or the server has them.
+@derive(Eq, Show)
+pub struct Marks {
+    pub highlights: Vec<Highlight> = []
+    pub removed: Vec<Removed> = []
+}
+
+/// Names the passage the same on every device and on the server, which makes it the same way in
+/// `server/src/highlights.ts`. When it was made is not part of it.
+pub fn Highlight.id(h: Highlight, book: books.book.BookId) -> str needs { host.Hash } {
+    let payload = "${book.value}\n${h.chapter}\n${h.start}\n${h.end}\n${h.words}"
+    host.sha256_hex(std.bytes.of_str(payload).view_of())
+}
+
+/// Joins two copies: the latest of making and taking away wins for each passage. In any order
+/// and any number of times it gives the same marks, so devices that sync end up alike. A mark
+/// one copy merely lacks is kept, so an emptied server takes nothing away.
+pub fn Marks.merge(a: Marks, other: Marks, book: books.book.BookId) -> Marks needs { host.Hash } {
+    let removed_map: Map<str, u64> = Map.new()
+    for r in a.removed {
+        let prev = removed_map.lookup(r.id) ?? 0
+        let best = if r.at > prev { r.at } else { prev }
+        removed_map.insert(r.id.clone(), best)
+    }
+    for r in other.removed {
+        let prev = removed_map.lookup(r.id) ?? 0
+        let best = if r.at > prev { r.at } else { prev }
+        removed_map.insert(r.id.clone(), best)
+    }
+    let kept: Map<str, Highlight> = Map.new()
+    for h in a.highlights {
+        let id = h.id(book)
+        if removed_map.lookup(id) is .Some(at) {
+            if at >= h.made { continue }
+        }
+        if kept.get_view(id) is .Some(k) {
+            if k.made >= h.made { continue }
+        }
+        kept.insert(id, h.clone())
+    }
+    for h in other.highlights {
+        let id = h.id(book)
+        if removed_map.lookup(id) is .Some(at) {
+            if at >= h.made { continue }
+        }
+        if kept.get_view(id) is .Some(k) {
+            if k.made >= h.made { continue }
+        }
+        kept.insert(id, h.clone())
+    }
+    let kept_keys: Vec<str> = []
+    for k in kept.keys_view() {
+        kept_keys.push(k.clone())
+    }
+    kept_keys.sort()
+    let tagged: Vec<(Highlight, str)> = []
+    for k in kept_keys {
+        if kept.lookup(k) is .Some(h) {
+            tagged.push((h, k.clone()))
+        }
+    }
+    tagged.sort_by(|x: (Highlight, str), y: (Highlight, str)| -> Ordering {
+        if x.0.chapter < y.0.chapter {
+            Ordering.Less
+        } else if x.0.chapter > y.0.chapter {
+            Ordering.Greater
+        } else if x.0.start < y.0.start {
+            Ordering.Less
+        } else if x.0.start > y.0.start {
+            Ordering.Greater
+        } else if x.0.made < y.0.made {
+            Ordering.Less
+        } else if x.0.made > y.0.made {
+            Ordering.Greater
+        } else if x.1 < y.1 {
+            Ordering.Less
+        } else if x.1 > y.1 {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+    let highlights: Vec<Highlight> = []
+    for pair in tagged {
+        highlights.push(pair.0.clone())
+    }
+    let rem_keys: Vec<str> = []
+    for k in removed_map.keys_view() {
+        rem_keys.push(k.clone())
+    }
+    rem_keys.sort()
+    let removed: Vec<Removed> = []
+    for k in rem_keys {
+        if removed_map.lookup(k) is .Some(at) {
+            removed.push(Removed { id: k.clone(), at })
+        }
+    }
+    Marks { highlights, removed }
+}
+
+/// What the reader did at `now`: took `gone` away, then made `new`. Each is later than what
+/// it replaces, even when another device's clock is ahead.
+pub fn Marks.edit(a: Marks, new: [Highlight], gone: [Highlight], book: books.book.BookId, now: u64) -> Marks needs { host.Hash } {
+    let removed: Vec<Removed> = []
+    for g in gone {
+        let id = g.id(book)
+        let latest: u64 = 0
+        for h in a.highlights {
+            if h.id(book) == id && h.made > latest {
+                latest = h.made
+            }
+        }
+        let at = if now > latest { now } else { latest }
+        removed.push(Removed { id, at })
+    }
+    let after = a.merge(Marks { highlights: [], removed }, book)
+    let highlights: Vec<Highlight> = []
+    for h in new {
+        let id = h.id(book)
+        let taken: u64 = 0
+        for r in after.removed {
+            if r.id == id {
+                taken = if r.at < std.u64.MAX { r.at + 1 } else { r.at }
+                break
+            }
+        }
+        let made = if h.made > taken { h.made } else { taken }
+        highlights.push(Highlight {
+            chapter: h.chapter,
+            start: h.start,
+            end: h.end,
+            words: h.words.clone(),
+            made,
+        })
+    }
+    after.merge(Marks { highlights, removed: [] }, book)
+}
+
 @derive(Copy, Eq, Show)
 pub struct Span {
     pub start: u64
@@ -166,10 +314,28 @@ priv fn read_highlight_json(c: std.json.Cursor) -> Highlight fails { std.json.Ba
     Highlight { chapter: ch, start: st, end: en, words: wd, made: md }
 }
 
-pub fn decode_file_bytes(bytes: [u8]) -> Vec<Highlight> fails { std.json.Bad } {
+priv fn read_removed_json(c: std.json.Cursor) -> Removed fails { std.json.Bad } {
+    let cur = c
+    if !(cur.kind()? is .Object) { fail books.book.json_bad(cur.offset(), "Removed") }
+    let id: Option<str> = .None
+    let at: Option<u64> = .None
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("id") {
+            id = .Some(f.value.as_str()?)
+        } else if f.key_eq("at") {
+            at = .Some(f.value.as_u64()?)
+        }
+    }
+    let .Some(id_s) = id else { fail books.book.json_bad(c.offset(), "id") }
+    let .Some(at_n) = at else { fail books.book.json_bad(c.offset(), "at") }
+    Removed { id: id_s, at: at_n }
+}
+
+pub fn decode_file_bytes(bytes: [u8]) -> Marks fails { std.json.Bad } {
     let cur = std.json.Cursor.new(bytes)
-    if !(cur.kind()? is .Object) { fail books.book.json_bad(cur.offset(), "HighlightsFile") }
-    let all: Vec<Highlight> = []
+    if !(cur.kind()? is .Object) { fail books.book.json_bad(cur.offset(), "Marks") }
+    let highlights: Vec<Highlight> = []
+    let removed: Vec<Removed> = []
     let found = false
     while cur.next_field()? is .Some(f) {
         if f.key_eq("highlights") {
@@ -177,22 +343,28 @@ pub fn decode_file_bytes(bytes: [u8]) -> Vec<Highlight> fails { std.json.Bad } {
             let acur = f.value
             if !(acur.kind()? is .Array) { fail books.book.json_bad(acur.offset(), "highlights") }
             while acur.next_elem()? is .Some(elem) {
-                all.push(read_highlight_json(elem)?)
+                highlights.push(read_highlight_json(elem)?)
+            }
+        } else if f.key_eq("removed") {
+            let rcur = f.value
+            if !(rcur.kind()? is .Array) { fail books.book.json_bad(rcur.offset(), "removed") }
+            while rcur.next_elem()? is .Some(elem) {
+                removed.push(read_removed_json(elem)?)
             }
         }
     }
     if !found || !cur.at_end() {
         fail books.book.json_bad(cur.offset(), "highlights")
     }
-    all
+    Marks { highlights, removed }
 }
 
-pub fn encode_file_pretty(highlights: [Highlight]) -> str {
+pub fn encode_file_pretty(marks: Marks) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("highlights")
     w.begin_array()
-    for h in highlights {
+    for h in marks.highlights {
         w.begin_object()
         w.field_u64("chapter", h.chapter)
         w.field_u64("start", h.start)
@@ -202,6 +374,17 @@ pub fn encode_file_pretty(highlights: [Highlight]) -> str {
         w.end_object()
     }
     w.end_array()
+    if !marks.removed.is_empty() {
+        w.key("removed")
+        w.begin_array()
+        for r in marks.removed {
+            w.begin_object()
+            w.field_str("id", r.id)
+            w.field_u64("at", r.at)
+            w.end_object()
+        }
+        w.end_array()
+    }
     w.end_object()
     let compact = w.finish()
     try {
@@ -211,20 +394,20 @@ pub fn encode_file_pretty(highlights: [Highlight]) -> str {
     }
 }
 
-/// A book's highlights in reading order. A missing or damaged file reads as none.
-pub fn load(dir: str, id: books.book.BookId) -> Vec<Highlight> needs { std.sys.Fs } {
+/// A book's marks, highlights in reading order. A missing or damaged file reads as none.
+pub fn load(dir: str, id: books.book.BookId) -> Marks needs { std.sys.Fs } {
     let p = highlights_path(dir, id)
     let bytes = try {
         std.sys.Fs.read(p)?
     } catch {
-        std.sys.IoError { .. } => return []
+        std.sys.IoError { .. } => return Marks {}
     }
-    let all = try {
+    let marks = try {
         decode_file_bytes(bytes.view_of())?
     } catch {
-        std.json.Bad { .. } => return []
+        std.json.Bad { .. } => return Marks {}
     }
-    all.sort_by(|a: Highlight, b: Highlight| -> Ordering {
+    marks.highlights.sort_by(|a: Highlight, b: Highlight| -> Ordering {
         if a.chapter < b.chapter {
             Ordering.Less
         } else if a.chapter > b.chapter {
@@ -241,12 +424,12 @@ pub fn load(dir: str, id: books.book.BookId) -> Vec<Highlight> needs { std.sys.F
             Ordering.Equal
         }
     })
-    all
+    marks
 }
 
-pub fn save(dir: str, id: books.book.BookId, highlights: [Highlight]) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn save(dir: str, id: books.book.BookId, marks: Marks) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(std.path.join(dir, "highlights"))?
-    let json = encode_file_pretty(highlights)
+    let json = encode_file_pretty(marks)
     let bytes = std.bytes.of_str(json)
     books.library.write_atomic(highlights_path(dir, id), bytes.view_of())?
 }

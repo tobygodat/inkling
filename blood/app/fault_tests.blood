@@ -81,12 +81,12 @@ test "fault cat6: broken JSON, empty, CRLF, BOM, NUL, emoji, extra fields" {
         std.sys.Fs.make_dir_all("$lib_dir/highlights")?
         let future_hl = "{\r\n  \"schema\": 4,\r\n  \"highlights\": [\r\n    {\"chapter\":0,\"start\":1,\"end\":5,\"words\":\"hello 🌟\",\"made\":42,\"color\":\"yellow\"}\r\n  ]\r\n}\r\n"
         std.sys.write_text("$lib_dir/highlights/a1.json", future_hl)?
-        let hls = books.highlights.load(lib_dir, books.book.BookId.new("a1"))
+        let hls = books.highlights.load(lib_dir, books.book.BookId.new("a1")).highlights
         assert hls.len() == 1 && hls[0].words == "hello 🌟"
         std.sys.write_text("$lib_dir/highlights/a1.json", "")?
-        assert books.highlights.load(lib_dir, books.book.BookId.new("a1")).is_empty()
+        assert books.highlights.load(lib_dir, books.book.BookId.new("a1")).highlights.is_empty()
         std.sys.write_text("$lib_dir/highlights/a1.json", "{ broken")?
-        assert books.highlights.load(lib_dir, books.book.BookId.new("a1")).is_empty()
+        assert books.highlights.load(lib_dir, books.book.BookId.new("a1")).highlights.is_empty()
 
         // 5. settings.json: extra fields, CRLF, non-object JSON in patch, missing provider.
         let future_set = "{\r\n  \"provider\": \"Gemini\",\r\n  \"future_top\": {\"x\": 1},\r\n  \"appearance\": {\"mode\": \"sepia\", \"extra\": true},\r\n  \"reading\": {\"synced\": false, \"look\": {\"mode\": \"night\", \"extra2\": 2}, \"density\": \"comfortable\", \"extra3\": []},\r\n  \"document\": \"📝-notes-🌊\"\r\n}\r\n"
@@ -646,7 +646,7 @@ priv fn setup_rich_sync_scenario(
     let b_local = make_sample_book(book_local_id, "Local Book", "Words in local book for highlighting.")
     let _ = lib.insert(b_local)?
     let h_local = books.highlights.Highlight { chapter: 0, start: 0, end: 5, words: "Words", made: 1000 }
-    lib.set_highlights(b_local.id, [h_local])?
+    lib.edit_highlights(b_local.id, [h_local], [])?
 
     let p0 = client.fetch()?
     let _ = client.apply(mut p0, mut lib, .None, [])?
@@ -692,9 +692,9 @@ priv fn setup_rich_sync_scenario(
         bl.chapter = 0; bl.fraction = 0.6; bl.position_at = 9_999_999_999_000u64
         s.books.insert(book_local_id.clone(), bl)
 
-        let hls = s.highlights.lookup(book_local_id) ?? []
-        hls.push(sync.FakeHighlightRow { chapter: 0, start: 10, end: 15, words: "local", made: 2000 })
-        s.highlights.insert(book_local_id.clone(), hls)
+        let marks = s.highlights.lookup(book_local_id) ?? books.highlights.Marks {}
+        marks.highlights.push(books.highlights.Highlight { chapter: 0, start: 10, end: 15, words: "local", made: 2000 })
+        s.highlights.insert(book_local_id.clone(), marks)
     }
     let html = sample_article_html("Incoming Fault Article", "storm")
     let _ = server.stage_incoming("save", "queue", "https://shore.example/fault-art", .Some("Incoming Fault Article"), std.bytes.of_str(html).view_of())
@@ -934,11 +934,11 @@ test "fault cat3: 7 parallel workers (save_link, source_import, sync, highlights
                 for i in 0u64..4 {
                     s.documents.insert("remote_$i", sync.FakeDoc { text: "Remote draft $i", saved_at: 1000 + i, device: "phone", version: 1, deleted: false })
                 }
-                let hls: Vec<sync.FakeHighlightRow> = []
+                let hls: Vec<books.highlights.Highlight> = []
                 for i in 0u64..3 {
-                    hls.push(sync.FakeHighlightRow { chapter: 0, start: 100 + i * 10, end: 105 + i * 10, words: "remote_hl_$i", made: 5000 + i })
+                    hls.push(books.highlights.Highlight { chapter: 0, start: 100 + i * 10, end: 105 + i * 10, words: "remote_hl_$i", made: 5000 + i })
                 }
-                s.highlights.insert(b_hl_id.clone(), hls)
+                s.highlights.insert(b_hl_id.clone(), books.highlights.Marks { highlights: hls, removed: [] })
             }
         }
 
@@ -994,7 +994,7 @@ test "fault cat3: 7 parallel workers (save_link, source_import, sync, highlights
                 }
             }
 
-            // Worker 4: Highlight edits (read + append + set_highlights under lock)
+            // Worker 4: Highlight edits (edit_highlights under lock)
             let t4 = fork {
                 provide { ChanIndexGuard(sem) } {
                     let bid = books.book.BookId.new(b_hl_id)
@@ -1002,9 +1002,7 @@ test "fault cat3: 7 parallel workers (save_link, source_import, sync, highlights
                         IndexGuard.acquire()
                         let ok = try {
                             let l = open_library(lib_dir)?
-                            let hls = l.highlights(bid)
-                            hls.push(books.highlights.Highlight { chapter: 0, start: i, end: i + 1, words: "local_hl_$i", made: 9000 + i })
-                            l.set_highlights(bid, hls.view_of())?
+                            l.edit_highlights(bid, [books.highlights.Highlight { chapter: 0, start: i, end: i + 1, words: "local_hl_$i", made: 9000 + i }], [])?
                             true
                         } catch { std.sys.IoError { .. } => false }
                         IndexGuard.release()
@@ -1421,7 +1419,7 @@ test "fault cat5: two devices: both edit, delete vs edit, both rename, +-1 day c
 
         // 5. Lost reply on POST /v1/books/.../highlights
         let hl = books.highlights.Highlight { chapter: 0, start: 0, end: 4, words: "Some", made: 3333 }
-        lib_a.set_highlights(books.book.BookId.new(b_id), [hl])?
+        lib_a.edit_highlights(books.book.BookId.new(b_id), [hl], [])?
         std.sync.Shared.with_mutex(drop_cfg) { mut c =>
             c = DropReplyCfg { match_method: .Post, match_substr: "/highlights", drop_count: 1 }
         }
@@ -1434,7 +1432,7 @@ test "fault cat5: two devices: both edit, delete vs edit, both rename, +-1 day c
         }
         assert lib_a.highlights(books.book.BookId.new(b_id)).len() == 1
         server.with { s =>
-            assert (s.highlights.lookup(b_id) ?? []).len() == 1
+            assert (s.highlights.lookup(b_id) ?? books.highlights.Marks {}).highlights.len() == 1
         }
     }
 }
@@ -1498,8 +1496,8 @@ test "fault cat1+2b: Library.remove rolls back moved files on save_index failure
         std.sys.Fs.make_dir_all("$dir/library/highlights")?
         std.sys.write_text("$dir/library/highlights/$bid1.json", "{ broken highlights")?
         server.with { mut s =>
-            s.highlights.insert(bid1.clone(), [sync.FakeHighlightRow { chapter: 0, start: 0, end: 4, words: "Some", made: 500 }])
-            s.highlights.insert(bid2.clone(), [sync.FakeHighlightRow { chapter: 0, start: 0, end: 5, words: "Other", made: 600 }])
+            s.highlights.insert(bid1.clone(), books.highlights.Marks { highlights: [books.highlights.Highlight { chapter: 0, start: 0, end: 4, words: "Some", made: 500 }], removed: [] })
+            s.highlights.insert(bid2.clone(), books.highlights.Marks { highlights: [books.highlights.Highlight { chapter: 0, start: 0, end: 5, words: "Other", made: 600 }], removed: [] })
         }
         let html = sample_article_html("Import Past Bad HL", "harbor")
         let _ = server.stage_incoming("save", "queue", "https://shore.example/past-bad-hl", .Some("Import Past Bad HL"), std.bytes.of_str(html).view_of())
@@ -1530,7 +1528,7 @@ test "fault cat1+2c: systematic write-N sweep on every app save path (drafts, ch
         let lib = open_library("$dir/library")?
         let bid = books.book.BookId.new("4444444444444444444444444444444444444444444444444444444444444444")
         let _ = lib.insert(make_sample_book(bid.value, "Save Path Book", "Text body"))?
-        lib.set_highlights(bid, [books.highlights.Highlight { chapter: 0, start: 0, end: 4, words: "Text", made: 10 }])?
+        lib.edit_highlights(bid, [books.highlights.Highlight { chapter: 0, start: 0, end: 4, words: "Text", made: 10 }], [])?
         let st0 = sync.DocState { device: "mac-1", documents: Map.new() }
         sync.save_state(dir, st0)?
         let conv = core.conversation.Conversation { turns: [core.conversation.Turn { asked: "q0", context: "", answer: "a0", made: 1 }] }
@@ -1555,11 +1553,12 @@ test "fault cat1+2c: systematic write-N sweep on every app save path (drafts, ch
                 s0.save(dir)?
 
                 // 3. Highlights save
+                let second_hl = books.highlights.Highlight { chapter: 0, start: 5, end: 9, words: "body", made: 20 }
                 std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { watch_prefix: dir.clone(), kind: mode, target_op: n } }
-                let _ = provide { FaultFs(ctrl) } { try lib.set_highlights(bid, [books.highlights.Highlight { chapter: 0, start: 0, end: 4, words: "Text", made: 10 }, books.highlights.Highlight { chapter: 0, start: 5, end: 9, words: "body", made: 20 }]) }
+                let _ = provide { FaultFs(ctrl) } { try lib.edit_highlights(bid, [second_hl.clone()], []) }
                 let h_now = lib.highlights(bid)
                 assert h_now.len() == 1 || h_now.len() == 2
-                lib.set_highlights(bid, [books.highlights.Highlight { chapter: 0, start: 0, end: 4, words: "Text", made: 10 }])?
+                lib.edit_highlights(bid, [], [second_hl])?
 
                 // 4. sync.save_state
                 let st1 = sync.DocState { device: "mac-2", documents: Map.new() }
