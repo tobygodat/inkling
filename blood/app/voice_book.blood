@@ -1,0 +1,1013 @@
+/// Everything about listening that touches the disk, the network or the voice model.
+///
+/// Main never waits for any of it. It drops requests in an inbox and hears back through
+/// `ink_voice_deliver`. One background operation, started once per process, owns the recording
+/// coordinator and the only `Speaker`, and splits into these threads:
+///   - commands: the settings file, `restore`, `start`, `pause`, `resume`, `cancel`, `remove` and
+///     `audio`, strictly in order;
+///   - speech: one take at a time for playback and previews, and `Speaker.rest()` after 90 idle
+///     seconds;
+///   - install: the voice download, which takes minutes and can be cancelled;
+///   - background time: `use_background_time`, which returns only when the work or the time is up;
+///   - worker: `run_worker()`;
+///   - signals: conditions, activity and listening go in, status comes out. In memory only.
+/// Ported from `apple/Inkling/Reader/{BookAudio,BookRenderPower,BookRenderBackground,NarrationBook}.swift`
+/// and the parts of `NarrationVoices.swift` that wait.
+namespace app
+
+pub extern service BookAudioEvents {
+    @c_symbol("ink_voice_run") fn run() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
+    @c_symbol("ink_voice_deliver") fn deliver() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
+    @c_symbol("ink_voice_conditions") fn conditions() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
+    @c_symbol("ink_voice_mains") fn mains() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_book_bg_launch") fn bg_launch() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_book_bg_expire") fn bg_expire() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_book_bg_trans_expire") fn bg_trans_expire() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+}
+
+/// Swift's `NarrationEngine` frees the model after this long without a take.
+const REST_SECONDS: f64 = 90.0
+
+// ---------------------------------------------------------------------------
+// Inboxes: the only thing main shares with the threads below
+// ---------------------------------------------------------------------------
+
+priv fn inbox() -> native.Obj needs { native.Apple } {
+    let box = voice_dict()
+    native.put(box, "lock", native.make(c"NSCondition"))
+    native.put(box, "items", native.make(c"NSMutableArray"))
+    native.put(box, "flags", voice_dict())
+    box
+}
+
+priv fn inbox_open(box: native.Obj) -> native.Obj needs { native.Apple } {
+    let lock = node(box, "lock")
+    let _ = native.get(lock, c"lock")
+    lock
+}
+
+priv fn inbox_shut(lock: native.Obj) needs { native.Apple } {
+    let _ = native.get(lock, c"broadcast")
+    let _ = native.get(lock, c"unlock")
+}
+
+/// Never waits: the receiver holds the lock only to take an item out.
+priv fn inbox_send(box: native.Obj, item: native.Obj) needs { native.Apple } {
+    let lock = inbox_open(box)
+    native.set(node(box, "items"), c"addObject:", item)
+    inbox_shut(lock)
+}
+
+/// The next item, or nil once `seconds` pass without one. Zero waits for as long as it takes.
+priv fn inbox_take(box: native.Obj, seconds: f64) -> native.Obj needs { native.Apple } {
+    let lock = inbox_open(box)
+    let items = node(box, "items")
+    let until = if seconds > 0.0 { native.Apple.scalar(native.Apple.cls(c"NSDate"), native.Apple.sel(c"dateWithTimeIntervalSinceNow:"), seconds) } else { native.nil() }
+    while voice_count(items) == 0 {
+        if seconds <= 0.0 { let _ = native.get(lock, c"wait") }
+        else if native.send(lock, c"waitUntilDate:", until).bits() & 255 == 0 { break }
+    }
+    let first = native.nil()
+    if voice_count(items) > 0 {
+        first = native.Apple.auto(native.Apple.retain(voice_at(items, 0)))
+        native.set(items, c"removeObjectAtIndex:", native.nil())
+    }
+    let _ = native.get(lock, c"unlock")
+    first
+}
+
+/// Forget takes that nobody is waiting for any more, so a skip doesn't queue behind them.
+priv fn inbox_forget(box: native.Obj, kind: str) needs { native.Apple } {
+    let lock = inbox_open(box)
+    let items = node(box, "items")
+    let i = voice_count(items)
+    while i > 0 {
+        i -= 1
+        if native.text(node(voice_at(items, i), "kind")) == kind { native.set(items, c"removeObjectAtIndex:", native.num(i)) }
+    }
+    inbox_shut(lock)
+}
+
+/// Main's side of the signals thread: set a flag and wake it.
+priv fn signal(hub: native.Obj, key: str, what: native.Obj) needs { native.Apple } {
+    let box = node(hub, "signals")
+    let lock = inbox_open(box)
+    if key.len() > 0 { native.put(node(box, "flags"), key, what) }
+    save(node(box, "flags"), "dirty", 1.0)
+    inbox_shut(lock)
+}
+
+/// A flag read from any thread. The object stays valid in the caller's pool.
+priv fn signalled(hub: native.Obj, key: str) -> native.Obj needs { native.Apple } {
+    let box = node(hub, "signals")
+    let lock = inbox_open(box)
+    let found = node(node(box, "flags"), key)
+    if found != native.nil() { found = native.Apple.auto(native.Apple.retain(found)) }
+    let _ = native.get(lock, c"unlock")
+    found
+}
+
+priv fn signalled_on(hub: native.Obj, key: str) -> bool needs { native.Apple } {
+    let n = signalled(hub, key)
+    n != native.nil() && native.get(n, c"boolValue").bits() & 255 != 0
+}
+
+// ---------------------------------------------------------------------------
+// The one host per process
+// ---------------------------------------------------------------------------
+
+/// Nil when this run has no folder of its own to keep anything in.
+pub fn voice_hub() -> native.Obj needs { native.Apple } {
+    native.Apple.associated(native.bundle(), native.Apple.sel(c"inkVoiceHub"))
+}
+
+/// Starts the host and the power monitor, and registers the overnight task. An iPhone can be
+/// launched for that task alone, with no window, and kills an app that registers after launching,
+/// so this runs before `UIApplicationMain` there.
+pub fn voice_launch() needs { native.Apple, std.sys.Env, BookAudioEvents } {
+    if voice_hub() != native.nil() { return }
+    let given = std.sys.Env.var("INKLING_DATA_DIR") ?? ""
+    if given.is_empty() && (native.snapshots() || core.store.headless()) { return }
+    let folder = native.data_folder()
+    let data = if given.is_empty() { core.store.support(folder) } else { given.clone() }
+    // Beside the current app the port keeps its own settings and recordings. In its place it uses
+    // the same files, straight under Application Support.
+    let base = if given.is_empty() && folder == "Inkling" { std.path.parent(data) ?? data } else { data.clone() }
+    let cls = native.Apple.cls(c"InkVoiceHost")
+    if cls == native.nil() {
+        cls = native.subclass(c"NSObject", c"InkVoiceHost")
+        if cls == native.nil() { return }
+        let _ = native.method(cls, c"run:", BookAudioEvents.run(), c"v@:@")
+        let _ = native.method(cls, c"deliver:", BookAudioEvents.deliver(), c"v@:@")
+        let _ = native.method(cls, c"conditions:", BookAudioEvents.conditions(), c"v@:@")
+        native.Apple.register(cls)
+    }
+    let hub = voice_dict()
+    let target = native.make(c"InkVoiceHost")
+    native.put(hub, "target", target)
+    native.put(hub, "library", native.string("$data/library"))
+    native.put(hub, "base", native.string(base))
+    // A headless run speaks with the stand-in unless it asks for the real voice. It plays neither.
+    let real = (std.sys.Env.var("INKLING_SILENT_SPEECH") ?? "") == "0"
+    save(hub, "silent", if voice_silent() && !real { 1.0 } else { 0.0 })
+    for name in ["commands", "speech", "install", "background", "signals"] { native.put(hub, name, inbox()) }
+    native.put(hub, "source", voice_dict())
+    // Main alone uses this one.
+    native.put(hub, "main", voice_dict())
+    let flags = node(node(hub, "signals"), "flags")
+    // An iPhone launched for overnight work isn't in use.
+    save(flags, "active", if native.phone() { 0.0 } else { 1.0 })
+    native.put(flags, "prefs", voice_empty())
+    native.put(flags, "voice", native.string("system"))
+    native.Apple.associate(native.bundle(), native.Apple.sel(c"inkVoiceHub"), hub, 1)
+
+    let queue = native.make(c"NSOperationQueue")
+    native.put(hub, "queue", queue)
+    // Playback waits on this; the threads it starts inherit its priority.
+    native.set(queue, c"setQualityOfService:", native.num(25))
+    voice_operation(queue, target, c"run:", hub)
+    voice_command(voice_job("load"))
+    voice_command(voice_job("restore"))
+
+    native.observe(target, c"conditions:", "NSProcessInfoPowerStateDidChangeNotification", native.nil())
+    native.observe(target, c"conditions:", "NSProcessInfoThermalStateDidChangeNotification", native.nil())
+    if native.phone() {
+        native.set(native.get(native.Apple.cls(c"UIDevice"), c"currentDevice"), c"setBatteryMonitoringEnabled:", native.num(1))
+        native.observe(target, c"conditions:", "UIDeviceBatteryStateDidChangeNotification", native.nil())
+        voice_register_overnight(hub)
+    } else { native.Apple.watch_mains(BookAudioEvents.mains(), target) }
+    voice_conditions_refresh()
+}
+
+pub fn voice_operation(queue: native.Obj, target: native.Obj, selector: std.ffi.CStr, item: native.Obj) needs { native.Apple } {
+    let op = native.Apple.auto(native.msg_three(native.get(native.Apple.cls(c"NSInvocationOperation"), c"alloc"),
+        native.Apple.sel(c"initWithTarget:selector:object:"), target, native.Apple.sel(selector), item))
+    native.set(queue, c"addOperation:", op)
+}
+
+@c_fn("ink_voice_run")
+pub fn voice_run(move target: native.Obj, move cmd: native.Obj, move hub: native.Obj) {
+    provide { Services, native.Apple, speech.Ort, speech.Math, std.tasks.PoolTasks } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        book_host_run(hub)
+    }
+}
+
+/// Back on main, with a finished job or a new status.
+@c_fn("ink_voice_deliver")
+pub fn voice_deliver(move target: native.Obj, move cmd: native.Obj, move item: native.Obj) {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let hub = voice_hub()
+        let kind = native.text(node(item, "kind"))
+        if kind == "status" { voice_book_changed(hub, item); return }
+        if kind == "scheduled" { voice_end_transition(); return }
+        if kind == "overnight" { voice_overnight_done(node(item, "task"), true); return }
+        let root = node(node(hub, "main"), "root")
+        if root != native.nil() { voice_ready(root, item) }
+        // Kept for a window that opens after this.
+        else if kind == "load" { native.put(node(hub, "main"), "loaded", item) }
+    }
+}
+
+priv fn voice_post(hub: native.Obj, item: native.Obj) needs { native.Apple } {
+    let _ = native.msg_three(node(hub, "target"), native.Apple.sel(c"performSelectorOnMainThread:withObject:waitUntilDone:"),
+        native.Apple.sel(c"deliver:"), item, native.nil())
+}
+
+pub fn voice_command(job: native.Obj) needs { native.Apple } {
+    let hub = voice_hub()
+    if hub != native.nil() { inbox_send(node(hub, "commands"), job) }
+}
+
+/// Playback asks for a recording first and makes the take if there is none. Previews never do.
+pub fn voice_request_take(job: native.Obj) needs { native.Apple } {
+    let hub = voice_hub()
+    if hub != native.nil() { inbox_send(node(hub, if native.text(node(job, "fingerprint")).is_empty() { "speech" } else { "commands" }), job) }
+}
+
+pub fn voice_forget_takes(kind: str) needs { native.Apple } {
+    let hub = voice_hub()
+    if hub == native.nil() { return }
+    for name in ["commands", "speech"] { inbox_forget(node(hub, name), kind) }
+}
+
+pub fn voice_request_install(job: native.Obj) needs { native.Apple } {
+    let hub = voice_hub()
+    if hub != native.nil() { inbox_send(node(hub, "install"), job) }
+}
+
+/// Downloads up to and including this one are unwanted. The signals thread closes the connection.
+pub fn voice_request_cancel(job: native.Obj) needs { native.Apple } {
+    let hub = voice_hub()
+    if hub != native.nil() { signal(hub, "cancelled", native.number(value(job, "seq"))) }
+}
+
+// ---------------------------------------------------------------------------
+// Layers the coordinator and the speaker run on
+// ---------------------------------------------------------------------------
+
+/// Reads books the way the reader renders them and cuts them with playback's own plan, so a
+/// recorded take has exactly the key playback asks for. Never moves the bookmark.
+layer PlannedBooks(hub: native.Obj): rendering.BookSource needs { native.Apple, std.sys.Fs, std.sys.Random } {
+    fn open(book_id: str) -> Option<u64> {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let dir = native.text(node(hub, "library"))
+        if !reader_valid_id(book_id) { return .None }
+        let lib = open_library(dir) ?? return .None
+        let id = books.book.BookId.new(book_id)
+        let .Some(entry) = lib.entry(id) else { return .None }
+        let book = lib.load(id) ?? return .None
+        if book.chapters.is_empty() { return .None }
+        let doc = reader_render(dir, book, minutes(entry.words), native.phone()) ?? return .None
+        let idx = markup.Utf16Index.build(doc.text)
+        let source = node(hub, "source")
+        let look = voice_dict()
+        save(look, "reader.size", 19.0)
+        save(look, "reader.spacing", 1.6)
+        native.put(look, "reader.dir", native.string(dir))
+        let text = reader_typeset(doc, idx, look, native.LIGHT)
+        reader_pictures(doc, idx, look, text)
+        let spans: Vec<markup.Utf16Range> = []
+        for i in 0u64..doc.chapters.len() {
+            let r = idx.range_to_utf16(doc.text, doc.chapters[i])
+            spans.push(r)
+            save(source, "start$i", r.location.to_f64())
+            save(source, "length$i", r.length.to_f64())
+        }
+        native.put(source, "id", native.string(book_id))
+        native.put(source, "text", text)
+        native.put(source, "text_id", native.string(voice_narration_id(book, spans.view_of())))
+        save(source, "chapters", spans.len().to_f64())
+        if !native.phone() {
+            // Work the person asked for: no App Nap, but the Mac may still go to sleep.
+            let proc = native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo")
+            native.put(source, "activity", native.msg_two(proc, native.Apple.sel(c"beginActivityWithOptions:reason:"),
+                native.num(0x00EFFFFFu64), native.string("Preparing book audio")))
+        }
+        .Some(1)
+    }
+    fn close(_handle: u64) {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let source = node(hub, "source")
+        let activity = node(source, "activity")
+        if activity != native.nil() { native.set(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), c"endActivity:", activity) }
+        let _ = native.get(source, c"removeAllObjects")
+    }
+    fn info(_handle: u64) -> Option<rendering.BookInfo> {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let source = node(hub, "source")
+        let id = native.text(node(source, "id"))
+        .Some(rendering.BookInfo {
+            book_id: id,
+            fingerprint: voice_fingerprint(source_profile(hub, id), native.text(node(source, "text_id"))),
+            chapter_count: value(source, "chapters").to_u64(),
+        })
+    }
+    fn chapter_length(_handle: u64, chapter: u64) -> Option<u64> {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        .Some(value(node(hub, "source"), "length$chapter").to_u64())
+    }
+    fn next(_handle: u64, chapter: u64, offset: u64) -> Option<rendering.RenderPiece> {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let source = node(hub, "source")
+        let start = value(source, "start$chapter").to_u64()
+        let length = value(source, "length$chapter").to_u64()
+        if offset >= length { return .None }
+        let plan = voice_plan_new(node(source, "text"), source_profile(hub, native.text(node(source, "id"))))
+        let .Some(part) = voice_plan_next(mut plan, start + offset) else { return .None }
+        if part.range.location >= start + length { return .None }
+        let take = voice_dict()
+        voice_take_put(take, part.take)
+        .Some(rendering.RenderPiece {
+            key: speech.take_key(part.take),
+            next_offset: part.range.location + part.range.length - start,
+            needs_synthesis: !part.needs_system,
+            payload: if part.needs_system { "" } else { std.text.from_utf8_lossy(native.bytes(voice_json(take))) },
+        })
+    }
+}
+
+priv fn source_profile(hub: native.Obj, book_id: str) -> native.Obj needs { native.Apple } {
+    voice_profile_for(signalled(hub, "prefs"), native.text(signalled(hub, "voice")), book_id)
+}
+
+/// One thread owns the voice. A take someone is waiting to hear goes in ahead of the next one here.
+layer RecordedTakes(hub: native.Obj): rendering.Synthesizer needs { native.Apple } {
+    fn synthesize(_book_id: str, piece: rendering.RenderPiece, _cancel: rendering.CancelFlag) -> Vec<u8> fails { rendering.SynthError } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let job = voice_parse(native.data(std.bytes.of_str(piece.payload)))
+        native.put(job, "kind", native.string("record"))
+        let reply = inbox()
+        native.put(job, "reply", reply)
+        inbox_send(node(hub, "speech"), job)
+        let wav = node(inbox_take(reply, 0.0), "wav")
+        if wav == native.nil() { fail rendering.SynthError { message: "The voice couldn’t read this passage." } }
+        native.bytes(wav)
+    }
+}
+
+layer BookDisk: rendering.Storage needs { native.Apple } {
+    fn free_space(path: str) -> Option<i64> {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let key = "NSURLVolumeAvailableCapacityForImportantUsageKey"
+        let found = native.msg_two(native.file(path), native.Apple.sel(c"resourceValuesForKeys:error:"),
+            native.send(native.Apple.cls(c"NSArray"), c"arrayWithObject:", native.string(key)), native.nil())
+        let n = node(found, key)
+        if n == native.nil() { return .None }
+        .Some(native.get(n, c"longLongValue").bits().to_i64())
+    }
+    fn exclude_from_backup(path: str) fails { std.sys.IoError } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        if native.msg_three(native.file(path), native.Apple.sel(c"setResourceValue:forKey:error:"), voice_bool(true),
+            native.string("NSURLIsExcludedFromBackupKey"), native.nil()).bits() & 255 == 0 { fail std.sys.IoError { kind: .Other { code: 5 }, path: path.clone() } }
+    }
+    fn protect_directory(path: str) fails { std.sys.IoError } {
+        if !native.phone() { return }
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        // Overnight work runs on a locked phone. New files take their folder's protection.
+        let rule = voice_dict()
+        native.put(rule, "NSFileProtectionKey", native.string("NSFileProtectionCompleteUntilFirstUserAuthentication"))
+        let files = native.get(native.Apple.cls(c"NSFileManager"), c"defaultManager")
+        if native.msg_three(files, native.Apple.sel(c"setAttributes:ofItemAtPath:error:"), rule, native.string(path), native.nil()).bits() & 255 == 0 {
+            fail std.sys.IoError { kind: .Other { code: 5 }, path: path.clone() }
+        }
+    }
+}
+
+layer BookNews(hub: native.Obj): rendering.Observer needs { native.Apple } {
+    fn changed() {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        signal(hub, "", native.nil())
+    }
+}
+
+/// The voice download's connection, which main can cut. A headless run has no network.
+layer VoicePack(hub: native.Obj): host.Http needs { native.Apple, host.Http } {
+    fn send(_req: host.Request) -> host.Response fails { host.HttpError } { fail .Offline }
+    fn open(req: host.Request) -> host.Opened fails { host.HttpError } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        if value(hub, "silent") == 1.0 || isolated() { fail .Offline }
+        if pack_cancelled(hub) { fail .Cancelled }
+        let opened = host.Http.open(req)?
+        signal(hub, "download", native.number(opened.id.to_f64()))
+        opened
+    }
+    fn read(id: u64) -> Vec<u8> fails { host.HttpError } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        if pack_cancelled(hub) { fail .Cancelled }
+        host.Http.read(id)?
+    }
+    fn close(id: u64) { host.Http.close(id) }
+}
+
+priv fn pack_cancelled(hub: native.Obj) -> bool needs { native.Apple } {
+    let wanted = native.Apple.d(signalled(hub, "installing"), native.Apple.sel(c"doubleValue"))
+    let gone = signalled(hub, "cancelled")
+    gone != native.nil() && native.Apple.d(gone, native.Apple.sel(c"doubleValue")) >= wanted
+}
+
+// ---------------------------------------------------------------------------
+// The threads
+// ---------------------------------------------------------------------------
+
+pub fn book_host_run(hub: native.Obj) needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, host.Http, host.Hash, speech.Ort, speech.Math, std.tasks.Tasks } {
+    provide { VoicePack(hub) } {
+        if value(hub, "silent") == 1.0 {
+            provide { speech.FakeSpeaker } { book_host(hub) }
+        } else {
+            provide { speech.RealSpeaker(speech.default_directory(), speech.default_resources()) } { book_host(hub) }
+        }
+    }
+}
+
+priv fn book_host(hub: native.Obj) needs { std.tasks.Tasks, speech.Speaker, native.Apple, std.sys.Fs, std.sys.Clock, std.sys.Random, host.Http, host.Hash } {
+    let coord = rendering.Coordinator.new(rendering.Config { directory: rendering.default_directory(native.text(node(hub, "base"))) })
+    let working = coord.share()
+    let commanding = coord.share()
+    let overnight = coord.share()
+    let signalling = coord.share()
+    scope {
+        let worker = fork {
+            provide { BookDisk, PlannedBooks(hub), RecordedTakes(hub), rendering.RandomRunIds, BookNews(hub) } { working.run_worker() }
+        }
+        let commands = fork {
+            provide { BookDisk, rendering.RandomRunIds } { while book_command(hub, commanding) {} }
+        }
+        let background = fork {
+            provide { BookDisk, rendering.RandomRunIds } { while book_overnight(hub, overnight) {} }
+        }
+        let speaking = fork {
+            let warm = false
+            while speak_next(hub, mut warm) {}
+        }
+        let installing = fork { while install_next(hub) {} }
+        let signals = fork {
+            let seen = (0u64, 0.0f64)
+            while book_signals(hub, signalling, mut seen) {}
+        }
+        let _ = std.tasks.Task.join_ok(move commands)
+        let _ = std.tasks.Task.join_ok(move worker)
+        // Last, since the worker may have been waiting for a take.
+        inbox_send(node(hub, "speech"), voice_job("stop"))
+        let _ = std.tasks.Task.join_ok(move background)
+        let _ = std.tasks.Task.join_ok(move speaking)
+        let _ = std.tasks.Task.join_ok(move installing)
+        let _ = std.tasks.Task.join_ok(move signals)
+    }
+    working.close()
+    commanding.close()
+    overnight.close()
+    signalling.close()
+    coord.close()
+}
+
+/// Ends every thread. The app never does; a test or a tool that must return does.
+pub fn voice_shutdown(hub: native.Obj) needs { native.Apple } {
+    signal(hub, "stop", voice_bool(true))
+    for name in ["commands", "install", "background"] { inbox_send(node(hub, name), voice_job("stop")) }
+}
+
+priv fn book_command(hub: native.Obj, c: rendering.Coordinator) -> bool
+    needs { speech.Speaker, native.Apple, std.sys.Fs, std.sys.Clock, host.Hash, rendering.Storage, rendering.RunIds } {
+    let pool = native.pool()
+    defer native.Apple.pop(pool)
+    let job = inbox_take(node(hub, "commands"), 0.0)
+    let kind = native.text(node(job, "kind"))
+    let id = native.text(node(job, "book_id"))
+    if kind == "stop" { c.shutdown(); return false }
+    if kind == "synthesize" {
+        let found = c.audio(id, native.text(node(job, "fingerprint")), native.text(node(job, "take_key")))
+        if found is .Some(wav) { load_player(job, wav.view_of()); voice_post(hub, job) }
+        else { inbox_send(node(hub, "speech"), job) }
+        return true
+    }
+    if kind == "load" || kind == "save" {
+        voice_preferences(native.text(node(hub, "base")), job)
+        if kind == "load" {
+            let installed = speech.Speaker.installed()
+            save(job, "installed", if installed { 1.0 } else { 0.0 })
+            native.put(job, "voice", native.string(voice_restored(installed)))
+            // Before `restore` lets the worker start, so it never sees a book under the wrong voice.
+            signal(hub, "prefs", node(job, "prefs"))
+            signal(hub, "voice", node(job, "voice"))
+        }
+        voice_post(hub, job)
+        return true
+    }
+    if kind == "remove-voices" {
+        c.restore()
+        for each in c.book_ids() { c.remove(each) }
+        let gone = try { speech.Speaker.remove()? }
+        if gone is .Err(e) { native.put(job, "error", native.string(voice_error(e))) }
+        save(job, "installed", if speech.Speaker.installed() { 1.0 } else { 0.0 })
+        voice_post(hub, job)
+        return true
+    }
+    if kind == "restore" { c.restore() }
+    else if kind == "schedule" {
+        c.restore()
+        voice_submit(c.has_pending_work())
+        let task = node(job, "task")
+        if task == native.nil() { voice_post(hub, voice_job("scheduled")) }
+        else if value(job, "done") == 1.0 { native.put(job, "kind", native.string("overnight")); voice_post(hub, job) }
+        else { inbox_send(node(hub, "background"), job) }
+    }
+    else if kind == "start" {
+        c.start(rendering.BookInfo { book_id: id, fingerprint: native.text(node(job, "fingerprint")), chapter_count: value(job, "chapters").to_u64() })
+    }
+    else if kind == "pause" { c.pause(id) }
+    else if kind == "resume" { c.resume(id) }
+    else if kind == "cancel" { c.cancel(id) }
+    else if kind == "remove" { c.remove(id) }
+    signal(hub, if value(job, "seq") > 0.0 { "done" } else { "" }, native.number(value(job, "seq")))
+    true
+}
+
+/// Its own thread, because it returns only when the work or the time runs out, and Pause must not
+/// wait for that. The coordinator orders its one file read against the commands above.
+priv fn book_overnight(hub: native.Obj, c: rendering.Coordinator) -> bool
+    needs { native.Apple, std.sys.Fs, host.Hash, rendering.Storage, rendering.RunIds } {
+    let pool = native.pool()
+    defer native.Apple.pop(pool)
+    let job = inbox_take(node(hub, "background"), 0.0)
+    if native.text(node(job, "kind")) == "stop" { return false }
+    if !signalled_on(hub, "expired") {
+        apply_signals(hub, c)
+        c.use_background_time()
+    }
+    save(job, "done", 1.0)
+    inbox_send(node(hub, "commands"), job)
+    true
+}
+
+priv fn speak_next(hub: native.Obj, mut warm: bool) -> bool needs { speech.Speaker, native.Apple } {
+    let pool = native.pool()
+    defer native.Apple.pop(pool)
+    let job = inbox_take(node(hub, "speech"), if warm { REST_SECONDS } else { 0.0 })
+    if job == native.nil() { speech.Speaker.rest(); warm = false; return true }
+    let kind = native.text(node(job, "kind"))
+    if kind == "stop" { speech.Speaker.rest(); return false }
+    warm = true
+    let made = try { speech.Speaker.speak(voice_take_get(job))? }
+    if kind == "record" {
+        let reply = voice_dict()
+        if made is .Ok(wav) { native.put(reply, "wav", native.data(wav.view_of())) }
+        inbox_send(node(job, "reply"), reply)
+        return true
+    }
+    match made {
+        .Ok(wav) => load_player(job, wav.view_of())
+        .Err(e) => native.put(job, "error", native.string(voice_error(e)))
+    }
+    voice_post(hub, job)
+    true
+}
+
+priv fn install_next(hub: native.Obj) -> bool needs { speech.Speaker, native.Apple } {
+    let pool = native.pool()
+    defer native.Apple.pop(pool)
+    let job = inbox_take(node(hub, "install"), 0.0)
+    if native.text(node(job, "kind")) == "stop" { return false }
+    signal(hub, "installing", native.number(value(job, "seq")))
+    let done = try { speech.Speaker.install()? }
+    if done is .Err(e) { native.put(job, "error", native.string(voice_error(e))) }
+    save(job, "installed", if speech.Speaker.installed() { 1.0 } else { 0.0 })
+    voice_post(hub, job)
+    true
+}
+
+/// Flags in, status out. Everything the coordinator does here is in memory.
+priv fn book_signals(hub: native.Obj, c: rendering.Coordinator, mut seen: (u64, f64)) -> bool needs { native.Apple, host.Http, host.Hash } {
+    let pool = native.pool()
+    defer native.Apple.pop(pool)
+    let box = node(hub, "signals")
+    let flags = node(box, "flags")
+    let lock = inbox_open(box)
+    while value(flags, "dirty") == 0.0 { let _ = native.get(lock, c"wait") }
+    save(flags, "dirty", 0.0)
+    let stop = value(flags, "stop") == 1.0
+    let end = value(flags, "end") == 1.0
+    save(flags, "end", 0.0)
+    let done = value(flags, "done")
+    let open_id = native.text(node(flags, "open_id"))
+    let open_print = native.text(node(flags, "open_print"))
+    let asked = value(flags, "asked") == 1.0
+    save(flags, "asked", 0.0)
+    let download = value(flags, "download").to_u64()
+    let _ = native.get(lock, c"unlock")
+    if stop { return false }
+    apply_signals(hub, c)
+    if end { c.end_background_time() }
+    if download > 0 && pack_cancelled(hub) {
+        host.Http.close(download)
+        let lock = inbox_open(box)
+        reader_drop(flags, "download")
+        inbox_shut(lock)
+    }
+    let now = (c.state_version(), done)
+    if now == seen && !asked { return true }
+    seen = now
+    let status = voice_job("status")
+    // Read before the statuses, so they already show what that command did.
+    save(status, "done", done)
+    let all = voice_dict()
+    for id in c.book_ids() {
+        if c.status(id, if id == open_id && !open_print.is_empty() { .Some(open_print.clone()) } else { .None }) is .Some(st) {
+            native.put(all, id, status_dict(st))
+        }
+    }
+    native.put(status, "books", all)
+    voice_post(hub, status)
+    true
+}
+
+priv fn apply_signals(hub: native.Obj, c: rendering.Coordinator) needs { native.Apple } {
+    let thermal = signalled(hub, "thermal")
+    c.set_conditions(rendering.Conditions {
+        external_power: signalled_on(hub, "mains"),
+        low_power_mode: signalled_on(hub, "low"),
+        thermal_state: if thermal == native.nil() { .Nominal } else { [rendering.ThermalState.Nominal, .Fair, .Serious, .Critical][native.get(thermal, c"unsignedLongValue").bits() & 3] },
+    })
+    c.set_active(signalled_on(hub, "active"))
+    c.set_listening(signalled_on(hub, "listening"))
+}
+
+priv fn status_dict(s: rendering.RenderStatus) -> native.Obj needs { native.Apple } {
+    let (state, why) = match s.state {
+        .Queued => ("queued", "")
+        .Rendering => ("rendering", "")
+        .Waiting(w) => ("waiting", match w {
+            .Power => "power"
+            .LowPowerMode => "low_power"
+            .Heat => "heat"
+            .Storage => "storage"
+            .Limit => "limit"
+            .Listening => "listening"
+            .Inactive => "inactive"
+        })
+        .Paused => ("paused", "")
+        .Finished => ("finished", "")
+        .Stale => ("stale", "")
+        .Failed(f) => ("failed", match f {
+            .Synthesis => "synthesis"
+            .Unavailable => "unavailable"
+            .Source => "source"
+            .Storage => "storage"
+        })
+    }
+    let d = voice_dict()
+    native.put(d, "state", native.string(state))
+    native.put(d, "sub", native.string(why))
+    save(d, "finished_chapters", s.finished_chapters.to_f64())
+    save(d, "chapter_count", s.chapter_count.to_f64())
+    save(d, "fraction", s.fraction)
+    save(d, "bytes", s.bytes.to_f64())
+    d
+}
+
+priv fn load_player(job: native.Obj, wav: [u8]) needs { native.Apple } {
+    voice_framework("AVFAudio")
+    let player = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"AVAudioPlayer"), c"alloc"),
+        native.Apple.sel(c"initWithData:error:"), native.data(wav), native.nil()))
+    if player == native.nil() { native.put(job, "error", native.string("")); return }
+    native.set(player, c"setEnableRate:", native.num(1))
+    native.put(job, "player", player)
+    save(job, "duration", native.Apple.d(player, native.Apple.sel(c"duration")))
+}
+
+/// Swift's words for the same failures.
+priv fn voice_error(e: speech.SpeechError) -> str {
+    match e {
+        .Missing => "The voice files aren’t available."
+        .Damaged => "Voice files failed verification. Download the voices again."
+        .Offline => "The Internet connection appears to be offline."
+        .Failed { message } => message.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main: book audio
+// ---------------------------------------------------------------------------
+
+/// What the recorder and the status need to know about this window: the settings, the voice, and the
+/// open book with its fingerprint, which tells a finished recording from one that's out of date.
+pub fn voice_book_sync_context(db: native.Obj) needs { native.Apple } {
+    let hub = voice_hub()
+    if hub == native.nil() || value(db, "voice.loaded") == 0.0 { return }
+    signal(hub, "prefs", node(db, "voice.prefs"))
+    signal(hub, "voice", node(db, "voice.id"))
+    signal(hub, "open_id", native.string(voice_book(db)))
+    signal(hub, "open_print", native.string(voice_current_fingerprint(db)))
+    signal(hub, "asked", native.number(1.0))
+}
+
+pub fn voice_book_set_listening(listening: bool) needs { native.Apple } {
+    let hub = voice_hub()
+    if hub != native.nil() { signal(hub, "listening", voice_bool(listening)) }
+}
+
+/// Shows what a command will do at once. The next status that includes it takes over.
+priv fn voice_book_send(db: native.Obj, kind: str, book_id: str, expected: native.Obj, job: native.Obj) needs { native.Apple } {
+    let hub = voice_hub()
+    if hub == native.nil() || book_id.is_empty() { return }
+    let main = node(hub, "main")
+    let seq = value(main, "seq") + 1.0
+    save(main, "seq", seq)
+    save(job, "seq", seq)
+    native.put(job, "kind", native.string(kind))
+    native.put(job, "book_id", native.string(book_id))
+    if node(main, "expected") == native.nil() { native.put(main, "expected", voice_dict()) }
+    save(expected, "seq", seq)
+    native.put(node(main, "expected"), book_id, expected)
+    voice_command(job)
+}
+
+priv fn voice_book_expect(db: native.Obj, book_id: str, state: str) -> native.Obj needs { native.Apple } {
+    let d = voice_copy(voice_book_status(db, book_id))
+    native.put(d, "state", native.string(state))
+    native.put(d, "sub", native.string(""))
+    d
+}
+
+/// Prepare, resume, retry and prepare again are one command, as in Swift: it carries on with audio
+/// made from the same words and voices, and replaces any other.
+pub fn voice_book_cmd_start(db: native.Obj) needs { native.Apple } {
+    let id = voice_book(db)
+    let chapters = value(node(db, "reader.model"), "reader.count")
+    if voice_hub() == native.nil() || id.is_empty() || chapters == 0.0 { return }
+    voice_book_sync_context(db)
+    let job = voice_dict()
+    native.put(job, "fingerprint", native.string(voice_current_fingerprint(db)))
+    save(job, "chapters", chapters)
+    let expected = voice_book_expect(db, id, "waiting")
+    let flags = voice_hub()
+    let waits = if signalled_on(flags, "listening") { "listening" } else if !signalled_on(flags, "mains") { "power" } else if signalled_on(flags, "low") { "low_power" } else { "" }
+    if waits.is_empty() { native.put(expected, "state", native.string("queued")) } else { native.put(expected, "sub", native.string(waits)) }
+    save(expected, "chapter_count", chapters)
+    voice_book_send(db, "start", id, expected, job)
+}
+pub fn voice_book_cmd_pause(db: native.Obj, book_id: str) needs { native.Apple } {
+    voice_book_send(db, "pause", book_id, voice_book_expect(db, book_id, "paused"), voice_dict())
+}
+pub fn voice_book_cmd_cancel(db: native.Obj, book_id: str) needs { native.Apple } {
+    voice_book_send(db, "cancel", book_id, voice_book_expect(db, book_id, ""), voice_dict())
+}
+pub fn voice_book_cmd_remove(db: native.Obj, book_id: str) needs { native.Apple } {
+    voice_book_send(db, "remove", book_id, voice_book_expect(db, book_id, ""), voice_dict())
+}
+
+/// Nil when there is no audio for the book, or a command that removes it is on its way.
+pub fn voice_book_status(_db: native.Obj, book_id: str) -> native.Obj needs { native.Apple } {
+    let main = node(voice_hub(), "main")
+    let d = node(node(main, "expected"), book_id)
+    if d == native.nil() { d = node(node(main, "books"), book_id) }
+    if native.text(node(d, "state")).is_empty() { native.nil() } else { d }
+}
+
+pub fn voice_book_ids(db: native.Obj) -> Vec<str> needs { native.Apple } {
+    let out: Vec<str> = []
+    let keys = voice_keys(node(node(voice_hub(), "main"), "books"))
+    for i in 0u64..voice_count(keys) {
+        let id = native.text(voice_at(keys, i))
+        if voice_book_status(db, id) != native.nil() { out.push(id) }
+    }
+    out
+}
+
+priv fn voice_book_changed(hub: native.Obj, status: native.Obj) needs { native.Apple, Library } {
+    let main = node(hub, "main")
+    native.put(main, "books", node(status, "books"))
+    let expected = node(main, "expected")
+    let keys = voice_keys(expected)
+    for i in 0u64..voice_count(keys) {
+        let id = native.text(voice_at(keys, i))
+        if value(node(expected, id), "seq") <= value(status, "done") { reader_drop(expected, id) }
+    }
+    let root = node(main, "root")
+    if root != native.nil() && value(store(root), "reader.panel") == 300.0 { refresh(root, false) }
+}
+
+// ---------------------------------------------------------------------------
+// Main: power, heat and the app's own state
+// ---------------------------------------------------------------------------
+
+@c_fn("ink_voice_mains")
+pub fn voice_mains_changed(move target: native.Obj) {
+    provide { native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        voice_conditions_refresh()
+    }
+}
+
+/// These notifications arrive on any thread, and UIDevice answers only on main.
+@c_fn("ink_voice_conditions")
+pub fn voice_conditions_note(move target: native.Obj, move cmd: native.Obj, move note: native.Obj) {
+    provide { native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        if native.get(native.Apple.cls(c"NSThread"), c"isMainThread").bits() & 255 != 0 { voice_conditions_refresh(); return }
+        let _ = native.msg_three(target, native.Apple.sel(c"performSelectorOnMainThread:withObject:waitUntilDone:"), cmd, note, native.nil())
+    }
+}
+
+priv fn voice_on_mains() -> bool needs { native.Apple } {
+    let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), c"environment")
+    // A headless Simulator has no battery to plug in.
+    if native.text(node(env, "INKLING_FAKE_AI")) == "1" && voice_silent() && node(env, "INKLING_DATA_DIR") != native.nil() && node(env, "INKLING_TEST_BOOK_POWER") != native.nil() {
+        return native.text(node(env, "INKLING_TEST_BOOK_POWER")) == "1"
+    }
+    if !native.phone() { return native.Apple.on_mains() != 0 }
+    let battery = native.get(native.get(native.Apple.cls(c"UIDevice"), c"currentDevice"), c"batteryState").bits()
+    // A background task that requires power is proof of it before the battery has reported.
+    battery == 2 || battery == 3 || (battery != 1 && node(node(voice_hub(), "main"), "task") != native.nil())
+}
+
+/// Also when the app comes forward, since a suspended app misses notifications.
+pub fn voice_conditions_refresh() needs { native.Apple } {
+    let hub = voice_hub()
+    if hub == native.nil() { return }
+    let proc = native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo")
+    signal(hub, "low", voice_bool(native.get(proc, c"isLowPowerModeEnabled").bits() & 255 != 0))
+    signal(hub, "thermal", native.number(native.get(proc, c"thermalState").bits().to_f64()))
+    signal(hub, "mains", voice_bool(voice_on_mains()))
+}
+
+/// Swift's `BookAudio.changed`: an app that is only inactive, under a banner or Control Center,
+/// carries on. Off the screen, listening goes on under the lock-screen controls, while recording
+/// stops and asks for time overnight.
+pub fn voice_lifecycle(root: native.Obj, note: str) needs { native.Apple, Library, BookAudioEvents } {
+    let hub = voice_hub()
+    if hub == native.nil() { return }
+    if note == "UIApplicationDidBecomeActiveNotification" {
+        voice_conditions_refresh()
+        signal(hub, "active", voice_bool(true))
+        voice_command(voice_job("restore"))
+        return
+    }
+    if note != "UIApplicationDidEnterBackgroundNotification" { return }
+    voice_audition_stop(root)
+    signal(hub, "active", voice_bool(false))
+    let main = node(hub, "main")
+    if value(main, "transition") != 0.0 { return }
+    let app = native.get(native.Apple.cls(c"UIApplication"), c"sharedApplication")
+    let expired = native.Apple.auto(native.Apple.paint_block(hub, BookAudioEvents.bg_trans_expire()))
+    save(main, "transition", native.msg_two(app, native.Apple.sel(c"beginBackgroundTaskWithName:expirationHandler:"), native.string("Schedule book audio"), expired).bits().to_f64())
+    voice_command(voice_job("schedule"))
+}
+
+priv fn voice_end_transition() needs { native.Apple } {
+    let main = node(voice_hub(), "main")
+    let task = value(main, "transition").to_u64()
+    if task == 0 { return }
+    save(main, "transition", 0.0)
+    native.set(native.get(native.Apple.cls(c"UIApplication"), c"sharedApplication"), c"endBackgroundTask:", native.num(task))
+}
+
+@c_fn("ink_book_bg_trans_expire")
+pub fn voice_transition_expired(move hub: native.Obj) {
+    provide { native.Apple } { voice_end_transition() }
+}
+
+// ---------------------------------------------------------------------------
+// iPhone: recording overnight, while it charges
+// ---------------------------------------------------------------------------
+
+/// Listed under `BGTaskSchedulerPermittedIdentifiers`.
+priv fn voice_overnight_name() -> native.Obj needs { native.Apple } {
+    native.string("${native.text(native.get(native.bundle(), c"bundleIdentifier"))}.book-audio")
+}
+
+priv fn voice_register_overnight(hub: native.Obj) needs { native.Apple, BookAudioEvents } {
+    if voice_silent() { return }
+    voice_framework("BackgroundTasks")
+    let scheduler = native.get(native.Apple.cls(c"BGTaskScheduler"), c"sharedScheduler")
+    let main = native.num(native.Apple.queue().raw())
+    let _ = native.msg_three(scheduler, native.Apple.sel(c"registerForTaskWithIdentifier:usingQueue:launchHandler:"),
+        voice_overnight_name(), main, native.Apple.auto(native.Apple.block(BookAudioEvents.bg_launch())))
+}
+
+/// Off main, as the scheduler asks. A refusal, as in the Simulator or with Background App Refresh
+/// off, leaves the work for when the app is open.
+priv fn voice_submit(pending: bool) needs { native.Apple } {
+    if !native.phone() || voice_silent() { return }
+    let scheduler = native.get(native.Apple.cls(c"BGTaskScheduler"), c"sharedScheduler")
+    if !pending { native.set(scheduler, c"cancelTaskRequestWithIdentifier:", voice_overnight_name()); return }
+    let ask = native.Apple.auto(native.send(native.get(native.Apple.cls(c"BGProcessingTaskRequest"), c"alloc"), c"initWithIdentifier:", voice_overnight_name()))
+    native.set(ask, c"setRequiresExternalPower:", native.num(1))
+    native.set(ask, c"setRequiresNetworkConnectivity:", native.nil())
+    let _ = native.msg_two(scheduler, native.Apple.sel(c"submitTaskRequest:error:"), ask, native.nil())
+}
+
+@c_fn("ink_book_bg_launch")
+pub fn voice_overnight(move task: native.Obj) {
+    provide { native.Apple, BookAudioEvents } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let hub = voice_hub()
+        native.put(node(hub, "main"), "task", task)
+        native.set(task, c"setExpirationHandler:", native.Apple.auto(native.Apple.paint_block(task, BookAudioEvents.bg_expire())))
+        voice_conditions_refresh()
+        signal(hub, "expired", voice_bool(false))
+        // Ask for the next stretch first. An expiring task has no time left for it.
+        let job = voice_job("schedule")
+        native.put(job, "task", task)
+        voice_command(job)
+    }
+}
+
+@c_fn("ink_book_bg_expire")
+pub fn voice_overnight_expired(move task: native.Obj) {
+    provide { native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let hub = voice_hub()
+        signal(hub, "expired", voice_bool(true))
+        signal(hub, "end", native.number(1.0))
+        // The first of the work and the expiry to get here completes the task. This one can come on
+        // any thread, and the system stops the app soon after.
+        voice_overnight_done(task, false)
+    }
+}
+
+priv fn voice_overnight_done(task: native.Obj, success: bool) needs { native.Apple } {
+    let main = node(voice_hub(), "main")
+    let _ = native.Apple.enter(main)
+    let current = node(main, "task") == task
+    if current { reader_drop(main, "task") }
+    let _ = native.Apple.exit(main)
+    if !current { return }
+    native.set(task, c"setTaskCompletedWithSuccess:", native.num(if success { 1 } else { 0 }))
+    if success { voice_conditions_refresh() }
+}
+
+// ---------------------------------------------------------------------------
+// Book audio status labels, explanations, and size formatting (BookAudioPanel)
+// ---------------------------------------------------------------------------
+
+pub fn voice_book_label(status: native.Obj) -> str needs { native.Apple } {
+    if status == native.nil() { return "Prepare" }
+    let st = native.text(node(status, "state"))
+    let sub = native.text(node(status, "sub"))
+    if st == "queued" { return "Queued" }
+    if st == "rendering" { return "${(clamp(value(status, "fraction")) * 100.0 + 0.5).to_u64()}%" }
+    if st == "waiting" {
+        if sub == "power" { return "Waiting for power" }
+        if sub == "low_power" { return "Low Power Mode" }
+        if sub == "heat" { return "Cooling down" }
+        if sub == "storage" { return "Low storage" }
+        if sub == "limit" { return "Storage limit" }
+        if sub == "listening" { return "Listening" }
+        return "Waiting"
+    }
+    if st == "paused" { return "Paused" }
+    if st == "finished" { return "Ready" }
+    if st == "stale" { return "Out of date" }
+    if st == "failed" { return "Stopped" }
+    "Prepare"
+}
+
+pub fn voice_book_explanation(status: native.Obj) -> str needs { native.Apple } {
+    if status == native.nil() { return "" }
+    let st = native.text(node(status, "state"))
+    let sub = native.text(node(status, "sub"))
+    if st == "queued" { return "Waiting for the current book to finish." }
+    if st == "waiting" {
+        if sub == "power" { return "Connect to power to continue." }
+        if sub == "low_power" { return "Inkling will continue when Low Power Mode turns off." }
+        if sub == "heat" { return "Inkling will continue when the device cools down." }
+        if sub == "storage" { return "Free up space on this device. Inkling keeps 2 GB in reserve." }
+        if sub == "limit" { return "Remove some book audio to make room under the 4 GB limit." }
+        if sub == "listening" { return "Preparation will continue when you pause or stop listening." }
+        return "Open Inkling to continue."
+    }
+    if st == "stale" { return "The text or voice settings changed. Prepare the book again to replace this copy." }
+    if st == "failed" {
+        if sub == "synthesis" { return "Couldn’t read a passage. Check the English voices and try again." }
+        if sub == "storage" { return "Couldn’t save the audio. Check the available space and try again." }
+        return "Couldn’t open this book. Open it again and retry."
+    }
+    if st == "finished" { return "Listen from the reader as usual. Inkling will use this copy offline." }
+    ""
+}
+
+pub fn voice_format_bytes(bytes: i64) -> str needs { native.Apple } {
+    if bytes <= 0 { return "0 KB" }
+    native.text(native.msg_two(native.Apple.cls(c"NSByteCountFormatter"),
+        native.Apple.sel(c"stringFromByteCount:countStyle:"), native.num(bytes.to_u64()), native.nil()))
+}

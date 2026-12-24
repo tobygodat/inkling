@@ -243,6 +243,7 @@ pub fn reader_mac_validate(move root: native.Obj, move cmd: native.Obj, move ite
     provide { native.Apple } {
         let db = store(root)
         let tag = native.get(item, c"tag").bits()
+        if tag==304 { return reader_mac_showing(db) }
         reader_menu_enabled(tag, reader_mac_menu_state(db))
     }
 }
@@ -269,6 +270,7 @@ pub fn reader_mac_key(move root: native.Obj, move cmd: native.Obj, move event: n
 priv fn mac_escape(root: native.Obj) -> bool needs { Services, native.Apple, Events } {
     let db = store(root)
     if value(db, "reader.panel") != 0.0 {
+        if value(db, "reader.panel") == 300.0 { voice_sheet_closed(root) }
         reader_mac_close_popover(db)
         save(db, "reader.panel", 0.0)
         reader_drop(db, "reader.reference")
@@ -303,6 +305,9 @@ pub fn reader_mac_context(move del: native.Obj, move cmd: native.Obj, move view:
         native.set(item, c"setImage:", reader_mac_symbol("highlighter", 14.0, 0.0))
         native.set(item, c"setTarget:", root)
         native.set(item, c"setTag:", native.num(205))
+        let listen=native.msg_four(menu,native.Apple.sel(c"insertItemWithTitle:action:keyEquivalent:atIndex:"),native.string("Listen from here"),native.Apple.sel(c"act:"),native.string(""),native.num(1))
+        native.set(listen,c"setTarget:",root)
+        native.set(listen,c"setTag:",native.num(304))
         let sep = native.get(native.Apple.cls(c"NSMenuItem"), c"separatorItem")
         let _ = native.msg_two(menu, native.Apple.sel(c"insertItem:atIndex:"), sep, native.num(1))
         menu
@@ -344,6 +349,7 @@ pub fn reader_mac_popover_closed(move del: native.Obj, move cmd: native.Obj, mov
         let db = store(root)
         let closed = native.get(notification, c"object")
         if closed == node(db, "reader.popover") {
+            if value(db, "reader.panel") == 300.0 { voice_sheet_closed(root) }
             reader_drop(db, "reader.popover")
             reader_drop(db, "reader.popoverView")
             save(db, "reader.popoverKind", 0.0)
@@ -482,6 +488,11 @@ pub fn reader_mac_dispatch(root: native.Obj, tag: u64) -> bool needs { native.Ap
         }
         return true
     }
+    if st.tab != 2 && tag >= 300 && tag < 400 {
+        reader_voice_action(root, tag)
+        refresh(root, false)
+        return true
+    }
     if st.tab != 2 && tag >= 220 && tag <= 240 {
         if tag<=228 { mac_capture(db,true) }
         if !Library.reader_change(db, tag) { issue(db, "Couldn’t save the change.") }
@@ -510,7 +521,9 @@ pub fn reader_mac_toolbar(root: native.Obj, page: native.Obj, l: Layout, p: nati
     let offset = bounds(page).w-18.0-5.0-36.0-48.0-highlights_x
     let tools = node(db,"reader.tools")
     hidden(tools,!has_item)
-    let x = offset+contents_x-5.0
+    let extra=voice_mac_space(db,listening)
+    let x = offset+contents_x-5.0-extra
+    let before = voice_mac_before(db,extra)
     place(tools,x,12.0,bounds(page).w-x-18.0,44.0)
     native.fill(tools,p.surface,22.0)
     outline(tools,p.hairline,0.5)
@@ -527,9 +540,9 @@ pub fn reader_mac_toolbar(root: native.Obj, page: native.Obj, l: Layout, p: nati
     native.fill(contents, p.surface, 18.0)
     native.identify(contents, "contents", "Contents")
     native.set(contents, c"setToolTip:", native.string("Contents"))
-    place(contents, offset+contents_x, 16.0, 36.0, 36.0)
+    place(contents, offset+contents_x-extra, 16.0, 36.0, 36.0)
 
-    reader_voice_controls(db, offset+listen_x, offset+stop_x, p)
+    voice_mac(db,offset+listen_x-(if listening { 76.0 } else { 38.0 }),offset+stop_x-(if listening { 76.0 } else { 38.0 }),has_item,p)
     hidden(node(db, "listen"), !has_item)
     if !has_item { hidden(node(db, "reader.stop"), true) }
 
@@ -564,6 +577,7 @@ pub fn reader_mac_toolbar(root: native.Obj, page: native.Obj, l: Layout, p: nati
     native.set(chevron, c"setImage:", reader_mac_symbol("chevron.down", 7.5, 0.3))
     native.set(chevron, c"setContentTintColor:", native.color(p.muted))
     place_mac(chevron, 30.0, 13.0, 10.0, 10.0)
+    voice_mac_motion(db,before)
 }
 
 pub fn reader_mac_highlights_menu(root: native.Obj, db: native.Obj) -> native.Obj needs { native.Apple } {
@@ -598,7 +612,7 @@ pub fn reader_mac_close_popover(db: native.Obj) needs { native.Apple } {
     save(db, "reader.popoverKind", 0.0)
 }
 
-pub fn reader_mac_popovers(root: native.Obj, l: Layout, chrome_p: native.Palette, paper_p: native.Palette) needs { native.Apple } {
+pub fn reader_mac_popovers(root: native.Obj, l: Layout, chrome_p: native.Palette, paper_p: native.Palette) needs { native.Apple, Library } {
     let db = store(root)
     let mode = value(db, "reader.panel").to_u64()
     if mode == 0 || !reader_mac_showing(db) {
@@ -630,6 +644,12 @@ pub fn reader_mac_popovers(root: native.Obj, l: Layout, chrome_p: native.Palette
         view = reader_mac_appearance_view(root, db, chrome_p, w, h)
         dark = native.dark(chrome_p)
         anchor = node(db, "appearance")
+    } else if mode == 300 {
+        w = 384.0
+        h = voice_sheet_height_mac(db)
+        view = voice_mac_popover_view(root, chrome_p, w, h)
+        dark = native.dark(chrome_p)
+        anchor = node(db, "voice.settings")
     } else if mode == 206 && node(db, "reader.reference") != native.nil() {
         w = 380.0
         h = 420.0
@@ -641,9 +661,14 @@ pub fn reader_mac_popovers(root: native.Obj, l: Layout, chrome_p: native.Palette
         save(db, "reader.panel", 0.0)
         return
     }
+    let same = value(db, "reader.popoverKind").to_u64() == mode && node(db, "reader.popover") != native.nil()
+    if mode == 300 && same {
+        native.appearance(node(db, "reader.popover"), dark)
+        native.Apple.size(node(db, "reader.popover"), native.Apple.sel(c"setContentSize:"), native.Size { w, h })
+        return
+    }
     let vc = native.view(.Controller, native.frame(0.0, 0.0, w, h))
     native.set(vc, c"setView:", view)
-    let same = value(db, "reader.popoverKind").to_u64() == mode && node(db, "reader.popover") != native.nil()
     let pop = if same { node(db, "reader.popover") } else {
         reader_mac_close_popover(db)
         let p = native.make(c"NSPopover")

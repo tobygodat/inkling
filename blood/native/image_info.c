@@ -34,3 +34,28 @@ void *ink_context_block(void (*call)(void *), InkContext context) {
 void *ink_detent_block(double height) {
     return Block_copy(^double(void *context){ (void)context; return height; });
 }
+
+/* Whether the Mac runs on mains power, and a call on the main run loop whenever that changes.
+ * IOKit's power sources aren't in the iPhone SDK, where UIDevice reports the battery instead. */
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#include <IOKit/ps/IOPSKeys.h>
+#include <IOKit/ps/IOPowerSources.h>
+int ink_on_mains(void) {
+    CFTypeRef info = IOPSCopyPowerSourcesInfo();
+    if (!info) return 0;
+    CFStringRef from = IOPSGetProvidingPowerSourceType(info);
+    int on = from && CFEqual(from, CFSTR(kIOPSACPowerValue));
+    CFRelease(info);
+    return on;
+}
+void ink_watch_mains(void (*call)(void *), void *context) {
+    CFRunLoopSourceRef source = IOPSNotificationCreateRunLoopSource(call, context);
+    if (!source) return;
+    CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+    CFRelease(source);
+}
+#else
+int ink_on_mains(void) { return 0; }
+void ink_watch_mains(void (*call)(void *), void *context) { (void)call; (void)context; }
+#endif

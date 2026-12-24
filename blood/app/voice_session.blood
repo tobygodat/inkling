@@ -1,0 +1,232 @@
+/// iOS audio session, lock-screen / Control Center remote commands, Now Playing,
+/// interruption and route-change handling.
+/// Ported from `apple/Inkling/Reader/NarrationSession.swift`.
+namespace app
+
+pub extern service VoiceSessionEvents {
+    @c_symbol("ink_voice_remote") fn remote() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> i64>;
+    @c_symbol("ink_voice_session_note") fn note() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
+}
+
+priv fn voice_session_class() -> native.Obj needs { native.Apple, VoiceSessionEvents } {
+    let existing = native.Apple.cls(c"InkVoiceSession")
+    if existing != native.nil() { return existing }
+    let cls = native.subclass(c"NSObject", c"InkVoiceSession")
+    if cls == native.nil() { return native.nil() }
+    for sel in [c"remotePlay:", c"remotePause:", c"remoteStop:", c"remoteNext:", c"remotePrev:", c"remoteToggle:"] {
+        let _ = native.method(cls, sel, VoiceSessionEvents.remote(), c"q@:@")
+    }
+    for sel in [c"sessionRoute:", c"sessionReset:", c"sessionInterrupt:", c"sessionInactive:", c"sessionResumable:", c"sessionDeliver:"] {
+        let _ = native.method(cls, sel, VoiceSessionEvents.note(), c"v@:@")
+    }
+    native.Apple.register(cls)
+    cls
+}
+
+/// The lock screen, Control Center, headphones and the car. Always on main.
+@c_fn("ink_voice_remote")
+pub fn voice_remote_cb(move target: native.Obj, move cmd: native.Obj, move event: native.Obj) -> i64 {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let root = native.Apple.associated(target, native.Apple.sel(c"voiceRoot"))
+        let db = store(root)
+        if root == native.nil() || node(db, "voice.session") != target { return 200 }
+        save(db, "voice.interrupted", 0.0)
+        for (selector, tag) in [(c"remotePlay:", 310u64), (c"remotePause:", 311), (c"remoteStop:", 207), (c"remoteNext:", 302), (c"remotePrev:", 301)] {
+            if cmd == native.Apple.sel(selector) { reader_voice_action(root, tag) }
+        }
+        if cmd == native.Apple.sel(c"remoteToggle:") { reader_voice_action(root, if value(db, "reader.speech") == 1.0 { 311 } else { 310 }) }
+        refresh(root, false)
+        0
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VoiceSessionEvent { None, Disconnected, Reset, Interrupted, Resumable, Over }
+
+/// iOS 27 replaces the interruption notification with two of its own.
+priv fn voice_session_read(cmd: native.Obj, info: native.Obj) -> VoiceSessionEvent needs { native.Apple } {
+    // AVAudioSessionInterruptionReasonRouteDisconnected
+    let unplugged = 4u64
+    if cmd == native.Apple.sel(c"sessionRoute:") {
+        // AVAudioSessionRouteChangeReasonOldDeviceUnavailable
+        return if value(info, "AVAudioSessionRouteChangeReasonKey") == 2.0 { .Disconnected } else { .None }
+    }
+    if cmd == native.Apple.sel(c"sessionReset:") { return .Reset }
+    if cmd == native.Apple.sel(c"sessionInactive:") {
+        let context = node(info, "AVAudioSessionDeactivationContextKey")
+        // AVAudioSessionDeactivationSourceSystem
+        if native.get(context, c"source").bits() != 2 { return .None }
+        return if native.get(native.get(context, c"interruptionContext"), c"reason").bits() == unplugged { .Disconnected } else { .Interrupted }
+    }
+    if cmd == native.Apple.sel(c"sessionResumable:") {
+        return if native.get(node(info, "AVAudioSessionResumptionContextKey"), c"recommendation").bits() == 1 { .Resumable } else { .Over }
+    }
+    if value(info, "AVAudioSessionInterruptionTypeKey") == 1.0 {
+        return if value(info, "AVAudioSessionInterruptionReasonKey").to_u64() == unplugged { .Disconnected } else { .Interrupted }
+    }
+    if value(info, "AVAudioSessionInterruptionOptionKey").to_u64() & 1 != 0 { .Resumable } else { .Over }
+}
+
+/// Unplugging headphones pauses for good. A call or an alarm pauses until the system says to go on,
+/// unless the reader has pressed something since.
+pub fn voice_session_handle(root: native.Obj, event: VoiceSessionEvent) needs { native.Apple, Library } {
+    let db = store(root)
+    match event {
+        .None => return
+        .Disconnected => { save(db, "voice.interrupted", 0.0); voice_pause(root) }
+        .Reset => {
+            reader_voice_stop(db)
+            native.put(db, "voice.notice", native.string("Audio was reset. Start listening again to continue."))
+            save(db, "reader.panel", 300.0)
+        }
+        .Interrupted => {
+            if value(db, "reader.speech") != 1.0 { return }
+            save(db, "voice.sessionActive", 0.0)
+            voice_pause(root)
+            save(db, "voice.interrupted", 1.0)
+        }
+        .Resumable | .Over => {
+            if value(db, "voice.interrupted") == 0.0 { return }
+            save(db, "voice.interrupted", 0.0)
+            if event == .Resumable { voice_carry_on(root) }
+        }
+    }
+    refresh(root, false)
+}
+
+/// Read where the notification arrives, on any thread, and handle on main.
+@c_fn("ink_voice_session_note")
+pub fn voice_session_note_cb(move target: native.Obj, move cmd: native.Obj, move note: native.Obj) {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let deliver = native.Apple.sel(c"sessionDeliver:")
+        if cmd != deliver {
+            let kind = match voice_session_read(cmd, native.get(note, c"userInfo")) { .None => return, .Disconnected => 1.0, .Reset => 2.0, .Interrupted => 3.0, .Resumable => 4.0, .Over => 5.0 }
+            let _ = native.msg_three(target, native.Apple.sel(c"performSelectorOnMainThread:withObject:waitUntilDone:"), deliver, native.number(kind), native.nil())
+            return
+        }
+        let root = native.Apple.associated(target, native.Apple.sel(c"voiceRoot"))
+        if root == native.nil() || node(store(root), "voice.session") != target { return }
+        voice_session_handle(root, [VoiceSessionEvent.None, .Disconnected, .Reset, .Interrupted, .Resumable, .Over][native.Apple.d(note, native.Apple.sel(c"doubleValue")).to_u64() % 6])
+    }
+}
+
+pub fn voice_session_register() -> bool needs { native.Apple, VoiceSessionEvents } {
+    voice_session_class() != native.nil()
+}
+
+pub fn voice_session_open(root: native.Obj, title: str) needs { native.Apple } {
+    if !native.phone() || voice_silent() { return }
+    let db = store(root)
+    voice_session_close(root)
+    voice_framework("AVFAudio")
+    voice_framework("MediaPlayer")
+    let cls = native.Apple.cls(c"InkVoiceSession")
+    if cls == native.nil() { return }
+    let target = native.make(c"InkVoiceSession")
+    native.Apple.associate(target, native.Apple.sel(c"voiceRoot"), root, 0)
+    native.put(db, "voice.session", target)
+    native.put(db, "voice.sessionTitle", native.string(if title.is_empty() { "Inkling" } else { title }))
+    save(db, "voice.sessionActive", 0.0)
+    save(db, "voice.interrupted", 0.0)
+
+    let center = native.get(native.Apple.cls(c"MPRemoteCommandCenter"), c"sharedCommandCenter")
+    if center != native.nil() {
+        let cmds: [std.ffi.CStr; 6] = [c"playCommand", c"pauseCommand", c"stopCommand", c"nextTrackCommand", c"previousTrackCommand", c"togglePlayPauseCommand"]
+        let sels: [std.ffi.CStr; 6] = [c"remotePlay:", c"remotePause:", c"remoteStop:", c"remoteNext:", c"remotePrev:", c"remoteToggle:"]
+        for i in 0u64..6 {
+            let cmd = native.get(center, cmds[i])
+            if cmd != native.nil() {
+                let _ = native.msg_two(cmd, native.Apple.sel(c"addTarget:action:"), target, native.Apple.sel(sels[i]))
+            }
+        }
+    }
+    let audio = native.get(native.Apple.cls(c"AVAudioSession"), c"sharedInstance")
+    if audio != native.nil() {
+        native.observe(target, c"sessionRoute:", "AVAudioSessionRouteChangeNotification", audio)
+        native.observe(target, c"sessionReset:", "AVAudioSessionMediaServicesWereResetNotification", audio)
+        if native.Apple.cls(c"AVAudioSessionDeactivationContext") != native.nil() {
+            native.observe(target, c"sessionInactive:", "AVAudioSessionDidBecomeInactiveNotification", audio)
+            native.observe(target, c"sessionResumable:", "AVAudioSessionResumptionRecommendationNotification", audio)
+        } else { native.observe(target, c"sessionInterrupt:", "AVAudioSessionInterruptionNotification", audio) }
+    }
+}
+
+pub fn voice_session_activate(root: native.Obj) -> bool needs { native.Apple } {
+    if !native.phone() || voice_silent() { return true }
+    let db = store(root)
+    if node(db, "voice.session") == native.nil() { return true }
+    voice_framework("AVFAudio")
+    let audio = native.get(native.Apple.cls(c"AVAudioSession"), c"sharedInstance")
+    if audio == native.nil() { return true }
+    let _ = native.msg_four(audio, native.Apple.sel(c"setCategory:mode:options:error:"),
+        native.string("AVAudioSessionCategoryPlayback"), native.string("AVAudioSessionModeSpokenAudio"), native.nil(), native.nil())
+    let _ = native.msg_two(audio, native.Apple.sel(c"setPrefersInterruptionOnRouteDisconnect:error:"), native.num(1), native.nil())
+    let why = native.nil()
+    if !native.Apple.attempt(audio, native.Apple.sel(c"setActive:error:"), 1, mut why) {
+        reader_voice_stop(db)
+        native.put(db, "voice.notice", native.string("Couldn’t start audio. ${native.text(native.get(why, c"localizedDescription"))}"))
+        save(db, "reader.panel", 300.0)
+        return false
+    }
+    save(db, "voice.sessionActive", 1.0)
+    save(db, "voice.interrupted", 0.0)
+    voice_session_update(root)
+    true
+}
+
+pub fn voice_session_update(root: native.Obj) needs { native.Apple } {
+    if !native.phone() || voice_silent() { return }
+    let db = store(root)
+    if node(db, "voice.session") == native.nil() { return }
+    let center = native.get(native.Apple.cls(c"MPNowPlayingInfoCenter"), c"defaultCenter")
+    if center == native.nil() { return }
+    let info = voice_dict()
+    let title = native.text(node(db, "voice.sessionTitle"))
+    native.put(info, "title", native.string(if title.is_empty() { "Inkling" } else { title }))
+    let rate = voice_speed(db)
+    save(info, "MPNowPlayingInfoPropertyDefaultPlaybackRate", rate)
+    save(info, "MPNowPlayingInfoPropertyPlaybackRate", if value(db, "reader.speech") == 1.0 { rate } else { 0.0 })
+    native.set(center, c"setNowPlayingInfo:", info)
+}
+
+priv fn voice_session_deactivate(db: native.Obj) needs { native.Apple } {
+    if value(db, "voice.sessionActive") == 0.0 { return }
+    save(db, "voice.sessionActive", 0.0)
+    let audio = native.get(native.Apple.cls(c"AVAudioSession"), c"sharedInstance")
+    if audio != native.nil() {
+        let _ = native.msg_three(audio, native.Apple.sel(c"setActive:withOptions:error:"), native.nil(), native.num(1), native.nil())
+    }
+}
+
+pub fn voice_session_pause(root: native.Obj) needs { native.Apple } {
+    if !native.phone() || voice_silent() { return }
+    let db = store(root)
+    save(db, "voice.interrupted", 0.0)
+    voice_session_deactivate(db)
+    voice_session_update(root)
+}
+
+pub fn voice_session_close(root: native.Obj) needs { native.Apple } {
+    if !native.phone() { return }
+    let db = store(root)
+    let target = node(db, "voice.session")
+    if target == native.nil() { return }
+    native.set(native.notifications(), c"removeObserver:", target)
+    let center = native.get(native.Apple.cls(c"MPRemoteCommandCenter"), c"sharedCommandCenter")
+    if center != native.nil() {
+        let cmds: [std.ffi.CStr; 6] = [c"playCommand", c"pauseCommand", c"stopCommand", c"nextTrackCommand", c"previousTrackCommand", c"togglePlayPauseCommand"]
+        for i in 0u64..6 {
+            let cmd = native.get(center, cmds[i])
+            if cmd != native.nil() { native.set(cmd, c"removeTarget:", target) }
+        }
+    }
+    let np = native.get(native.Apple.cls(c"MPNowPlayingInfoCenter"), c"defaultCenter")
+    if np != native.nil() { native.set(np, c"setNowPlayingInfo:", native.nil()) }
+    voice_session_deactivate(db)
+    reader_drop(db, "voice.session")
+    reader_drop(db, "voice.sessionTitle")
+}
