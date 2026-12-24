@@ -33,6 +33,78 @@ struct RustPhrase {
     pause_ms: u32,
 }
 
+// ---------------------------------------------------------------------------
+// Where Blood is meant to differ, all of it. Anything else fails.
+//
+// 1. "Ay" is read "Aye".                                                        -> `say_aye`
+// 2. A take holds 300, not 210, so fewer sentences are split, and one that must
+//    be is split elsewhere. Digits and capitals cost more, so as many fit as
+//    before. No sentence, line or speaker boundary may move.                    -> `same_boundaries`
+//    A take of marks alone is dropped by both, and so is a single character longer
+//    than a take, so in odd text either may differ.                             -> `heard`
+// 3. Pauses have new lengths. Each of Rust's may only become one of those
+//    listed beside it.                                                          -> `PAUSES`
+// 4. Pace, gain and the pause depend on how long a take and its neighbours are, so
+//    they are only compared, pace and gain bit for bit, where all three are the same.
+//
+// Who speaks in a book with a cast comes from `books.narration.scene`, which Rust doesn't have.
+// `narration_reading` still finds speakers as Rust does, and that is compared here.
+// ---------------------------------------------------------------------------
+
+const OLD_LIMIT: usize = 210;
+const NEW_LIMIT: usize = 300;
+
+/// Allowed only where the next take doesn't open with a quote mark.
+const TELLING_AFTER_QUOTE: (&[u32], &[u32]) = (&[320, 370], &[760, 940, 1040]);
+
+const PAUSES: &[(&[u32], &[u32], &str)] = &[
+    (&[950, 1000], &[1500], "a new scene"),
+    (&[120, 125, 130, 135, 145], &[180], "a quote and its tag"),
+    (&[105], &[120, 410], "no mark; 410 where a quote without a full stop is followed by a new sentence"),
+    (&[170], &[120, 200, 410], "a comma or dash; 120 for no mark at the end of the text; 410 as above"),
+    (&[205], &[260, 410], "a semicolon or colon; 410 as above"),
+    (&[280], &[330, 410, 560], "a sentence after a tag; it was hurried, and is now like any other"),
+    (&[300, 310], &[330, 480, 560], "two short sentences; 480 after an ellipsis; 560 between quote and telling"),
+    (&[340, 355, 365], &[330, 410, 480, 560], "a sentence; as above"),
+    (&[410], &[480, 560, 760, 1040], "an ellipsis; 560 between quote and telling; or a paragraph as below"),
+    (&[320, 370], &[500, 600, 660], "a reply, by how much is said"),
+    (TELLING_AFTER_QUOTE.0, TELLING_AFTER_QUOTE.1, "not a reply but telling with a quote further on, now timed as a paragraph"),
+    (&[475, 520], &[940], "a paragraph"),
+    (&[555], &[1040], "a solemn paragraph"),
+    (&[325, 350], &[760, 1040], "an urgent paragraph; 1040 if it is solemn too"),
+    (&[590], &[760, 1040], "a paragraph that trails off; 760 for a reply"),
+];
+
+fn core(word: &str) -> &str {
+    word.trim_matches(|c: char| !c.is_alphanumeric())
+}
+
+fn say_aye(phrase: &mut narration::Phrase, original: &[u16]) {
+    let spoken = phrase.spoken.encode_utf16().collect::<Vec<_>>();
+    let mut out: Vec<u16> = Vec::new();
+    let mut from = 0;
+    for span in &mut phrase.spans {
+        out.extend(&spoken[from..span.spoken.start]);
+        from = span.spoken.end;
+        let mut word = String::from_utf16_lossy(&spoken[span.spoken.clone()]);
+        let printed = String::from_utf16_lossy(&original[span.source.clone()]);
+        if word == printed && matches!(core(&word), "Ay" | "ay") {
+            word = word.replacen("ay", "aye", 1).replacen("Ay", "Aye", 1);
+        }
+        let start = out.len();
+        out.extend(word.encode_utf16());
+        span.spoken = start..out.len();
+    }
+    out.extend(&spoken[from..]);
+    phrase.spoken = String::from_utf16_lossy(&out);
+}
+
+fn cost(text: &str, digit: usize, capital: usize) -> usize {
+    text.chars()
+        .map(|c| if c.is_ascii_digit() { digit } else if c.is_ascii_uppercase() { capital } else { c.len_utf16() })
+        .sum()
+}
+
 /// Exact mapping from `ffi/src/narration.rs::narration_reading`.
 fn rust_narration_reading(
     text: &str,
@@ -41,8 +113,9 @@ fn rust_narration_reading(
     cast: bool,
     readings: &HashMap<String, String>,
 ) -> Vec<RustPhrase> {
-    let phrases = narration::with_pronunciations(text, readings);
+    let mut phrases = narration::with_pronunciations(text, readings);
     let original = text.encode_utf16().collect::<Vec<_>>();
+    phrases.iter_mut().for_each(|p| say_aye(p, &original));
     narration::performance::direct(text, before, after, phrases, cast)
         .into_iter()
         .map(|part| {
@@ -138,13 +211,19 @@ struct MismatchCounts {
     passages: usize,
     phrases_rust: usize,
     phrases_blood: usize,
-    phrase_count: usize,
-    spoken: usize,
-    spans: usize,
+    words: usize,
+    boundaries: usize,
     speaker: usize,
     pace: usize,
     gain: usize,
     pause: usize,
+    /// The same take on both sides, and between the same takes.
+    same: usize,
+    alike: usize,
+    joined: usize,
+    marks: usize,
+    ayes: usize,
+    pauses: std::collections::BTreeMap<(u32, u32), usize>,
     rust_ns: u128,
     blood_ns: u128,
     samples: Vec<String>,
@@ -152,26 +231,37 @@ struct MismatchCounts {
 
 impl MismatchCounts {
     fn total_mismatches(&self) -> usize {
-        self.phrase_count + self.spoken + self.spans + self.speaker + self.pace + self.gain + self.pause
+        self.words + self.boundaries + self.speaker + self.pace + self.gain + self.pause
     }
 
     fn merge(&mut self, other: MismatchCounts) {
         self.passages += other.passages;
         self.phrases_rust += other.phrases_rust;
         self.phrases_blood += other.phrases_blood;
-        self.phrase_count += other.phrase_count;
-        self.spoken += other.spoken;
-        self.spans += other.spans;
+        self.words += other.words;
+        self.boundaries += other.boundaries;
         self.speaker += other.speaker;
         self.pace += other.pace;
         self.gain += other.gain;
         self.pause += other.pause;
+        self.same += other.same;
+        self.alike += other.alike;
+        self.joined += other.joined;
+        self.marks += other.marks;
+        self.ayes += other.ayes;
+        for (k, n) in other.pauses {
+            *self.pauses.entry(k).or_default() += n;
+        }
         self.rust_ns += other.rust_ns;
         self.blood_ns += other.blood_ns;
         for s in other.samples {
-            if self.samples.len() < 15 {
-                self.samples.push(s);
-            }
+            self.sample(s);
+        }
+    }
+
+    fn sample(&mut self, s: String) {
+        if self.samples.len() < 15 {
+            self.samples.push(s);
         }
     }
 }
@@ -420,118 +510,222 @@ fn generate_hostile_cases(rng: &mut Rng, readings: &HashMap<String, String>) -> 
     cases
 }
 
+/// Every word with where it is printed and how it is said, however the takes are cut. A word too long
+/// for one take comes in pieces, which are put back together.
+fn words(phrases: &[RustPhrase]) -> Vec<(u32, u32, String, bool)> {
+    let mut out: Vec<(u32, u32, String, bool)> = Vec::new();
+    for p in phrases {
+        let spoken = p.spoken.encode_utf16().collect::<Vec<_>>();
+        for s in &p.spans {
+            let said = String::from_utf16_lossy(&spoken[s.spoken_start as usize..s.spoken_end as usize]);
+            match out.last_mut() {
+                Some(last) if last.1 == s.start => {
+                    last.1 = s.end;
+                    last.2.push_str(&said);
+                    last.3 &= s.verbatim;
+                }
+                _ => out.push((s.start, s.end, said, s.verbatim)),
+            }
+        }
+    }
+    out
+}
+
+/// Words as they are heard, without the marks around them.
+fn heard(words: &[(u32, u32, String, bool)]) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    for (start, _, said, verbatim) in words {
+        let core = core(said);
+        let one_long_character = core.chars().count() == 1 && said.encode_utf16().count() > OLD_LIMIT;
+        if core.is_empty() || one_long_character { continue; }
+        let lead = if *verbatim { said[..said.find(core).unwrap()].encode_utf16().count() as u32 } else { 0 };
+        out.push((start + lead, core.to_string()));
+    }
+    out
+}
+
+/// Where each take's first word is.
+fn starts(phrases: &[RustPhrase]) -> Vec<u32> {
+    phrases
+        .iter()
+        .map(|p| {
+            let spoken = p.spoken.encode_utf16().collect::<Vec<_>>();
+            p.spans
+                .iter()
+                .find(|s| !core(&String::from_utf16_lossy(&spoken[s.spoken_start as usize..s.spoken_end as usize])).is_empty())
+                .map_or(0, |s| s.start)
+        })
+        .collect()
+}
+
+/// Takes grouped so that both sides start and end each group in the same place.
+fn groups(r: &[RustPhrase], b: &[RustPhrase]) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    let (rs, bs) = (starts(r), starts(b));
+    let (mut i, mut j) = (0, 0);
+    let mut out = Vec::new();
+    while i < r.len() && j < b.len() {
+        let (mut k, mut l) = (i + 1, j + 1);
+        while k < r.len() || l < b.len() {
+            match (rs.get(k), bs.get(l)) {
+                (Some(x), Some(y)) if x == y => break,
+                (Some(x), Some(y)) if x < y => k += 1,
+                (Some(_), None) => k += 1,
+                _ => l += 1,
+            }
+        }
+        out.push((i..k, j..l));
+        (i, j) = (k, l);
+    }
+    out
+}
+
+fn joined(phrases: &[RustPhrase]) -> String {
+    phrases.iter().map(|p| p.spoken.as_str()).collect::<Vec<_>>().join(" ")
+}
+
+/// Words joined by a dash count a space that isn't there.
+fn dashes(text: &str) -> usize {
+    text.chars().filter(|c| matches!(c, '—' | '–')).count()
+}
+
+/// Is a word too long for one of Rust's takes on either side of the end of take `k`? It always
+/// stands alone there, in pieces that touch.
+fn long_word(r: &[RustPhrase], k: usize) -> bool {
+    (k.max(1)..=(k + 2).min(r.len() - 1)).any(|i| {
+        !r[i - 1].spoken.ends_with('—')
+            && r[i - 1].spans.last().is_some_and(|end| r[i].spans.first().is_some_and(|s| s.start == end.end))
+    })
+}
+
+/// Without a cast, takes differ only where a sentence was too long for Rust, or is for Blood. With
+/// one, both cut at the same changes of speaker.
+fn same_boundaries(r: &[RustPhrase], b: &[RustPhrase], plain: Option<(&[RustPhrase], &[RustPhrase])>) -> Result<(), String> {
+    if let Some((rp, bp)) = plain {
+        let (r, b, rp, bp) = (starts(r), starts(b), starts(rp), starts(bp));
+        for at in &r {
+            if !rp.contains(at) && !b.contains(at) { return Err(format!("Blood misses the change of speaker at {at}")); }
+        }
+        for at in &b {
+            if !bp.contains(at) && !r.contains(at) { return Err(format!("Blood adds a change of speaker at {at}")); }
+        }
+        return Ok(());
+    }
+    for (i, j) in groups(r, b) {
+        for k in i.start..i.end - 1 {
+            let rest = joined(&r[k..i.end]);
+            if cost(&rest, 5, 2) + dashes(&rest) <= OLD_LIMIT && !long_word(r, k) { return Err(format!("Blood joins what Rust ends: {rest:?} after {:?}", joined(&r[i.start..k]))); }
+        }
+        if j.len() > 1 {
+            let whole = joined(&b[j]);
+            if cost(&whole, 7, 3) + dashes(&whole) <= NEW_LIMIT { return Err(format!("Blood splits {whole:?}")); }
+        }
+    }
+    Ok(())
+}
+
+fn from_json(p: BloodPhraseJson) -> RustPhrase {
+    RustPhrase {
+        spoken: p.spoken,
+        spans: p.spans.into_iter().map(|(start, end, spoken_start, spoken_end, verbatim)| RustSpan { start, end, spoken_start, spoken_end, verbatim }).collect(),
+        speaker: p.speaker,
+        pace_bits: p.pace_bits,
+        gain_bits: p.gain_bits,
+        pause_ms: p.pause_ms,
+    }
+}
+
+fn blood(bin: &Path, tmp: &Path, name: &str, cases: &[CaseInput]) -> (u64, Vec<Vec<RustPhrase>>) {
+    let in_path = tmp.join(format!("{name}_in.json"));
+    let out_path = tmp.join(format!("{name}_out.json"));
+    fs::write(&in_path, serde_json::to_vec(cases).expect("serialize")).expect("write in");
+    let status = Command::new(bin)
+        .args(["narration", in_path.to_str().unwrap(), out_path.to_str().unwrap()])
+        .status()
+        .expect("spawn compare_books");
+    assert!(status.success(), "Blood compare_books narration failed on {name}");
+    let batch: BloodBatchOut = serde_json::from_slice(&fs::read(&out_path).expect("read blood out")).expect("parse blood out");
+    assert_eq!(batch.results.len(), cases.len(), "case count mismatch");
+    (batch.elapsed_ns, batch.results.into_iter().map(|c| c.into_iter().map(from_json).collect()).collect())
+}
+
 fn compare_chunk(bin: &Path, chunk_id: usize, cases: &[CaseInput]) -> MismatchCounts {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let in_path = tmp.path().join(format!("narration_in_{chunk_id}.json"));
-    let out_path = tmp.path().join(format!("narration_out_{chunk_id}.json"));
-    fs::write(&in_path, serde_json::to_vec(cases).expect("serialize")).expect("write in");
-
-    // Run Rust on this chunk and time pure compute.
     let t0 = Instant::now();
     let rust_results: Vec<Vec<RustPhrase>> = cases
         .iter()
         .map(|c| rust_narration_reading(&c.text, &c.before, &c.after, c.cast, &c.readings))
         .collect();
     let rust_ns = t0.elapsed().as_nanos();
+    let (blood_ns, blood_results) = blood(bin, tmp.path(), &format!("cases{chunk_id}"), cases);
+    let plain_cases: Vec<CaseInput> = cases.iter().map(|c| CaseInput { cast: false, ..c.clone() }).collect();
+    let (_, blood_plain) = blood(bin, tmp.path(), &format!("plain{chunk_id}"), &plain_cases);
 
-    // Run Blood on this chunk.
-    let status = Command::new(bin)
-        .args(["narration", in_path.to_str().unwrap(), out_path.to_str().unwrap()])
-        .status()
-        .expect("spawn compare_books");
-    assert!(status.success(), "Blood compare_books narration failed on chunk {chunk_id}");
-
-    let blood_batch: BloodBatchOut =
-        serde_json::from_slice(&fs::read(&out_path).expect("read blood out")).expect("parse blood out");
-    assert_eq!(blood_batch.results.len(), cases.len(), "case count mismatch");
-
-    let mut counts = MismatchCounts {
-        passages: cases.len(),
-        rust_ns,
-        blood_ns: blood_batch.elapsed_ns as u128,
-        ..Default::default()
-    };
-
-    for (ci, (r_phrases, b_phrases)) in rust_results.iter().zip(&blood_batch.results).enumerate() {
-        counts.phrases_rust += r_phrases.len();
-        counts.phrases_blood += b_phrases.len();
-        if r_phrases.len() != b_phrases.len() {
-            counts.phrase_count += 1;
-            if counts.samples.len() < 15 {
-                let preview: String = cases[ci].text.chars().take(120).collect();
-                counts.samples.push(format!(
-                    "[chunk {chunk_id} case {ci} cast={} r={}] phrase_count rust={} blood={} text={preview:?}\n  rust:  {:?}\n  blood: {:?}",
-                    cases[ci].cast,
-                    !cases[ci].readings.is_empty(),
-                    r_phrases.len(),
-                    b_phrases.len(),
-                    r_phrases.iter().map(|p| (&p.spoken, &p.speaker)).collect::<Vec<_>>(),
-                    b_phrases.iter().map(|p| (&p.spoken, &p.speaker)).collect::<Vec<_>>(),
-                ));
-            }
+    let mut counts = MismatchCounts { passages: cases.len(), rust_ns, blood_ns: blood_ns as u128, ..Default::default() };
+    for (ci, case) in cases.iter().enumerate() {
+        let (r, b) = (&rust_results[ci], &blood_results[ci]);
+        let place = |what: String| {
+            let preview: String = case.text.chars().take(120).collect();
+            format!("[chunk {chunk_id} case {ci} cast={} r={}] {what} | text={preview:?}", case.cast, !case.readings.is_empty())
+        };
+        counts.phrases_rust += r.len();
+        counts.phrases_blood += b.len();
+        let (rw, bw) = (words(r), words(b));
+        counts.ayes += bw.iter().filter(|w| matches!(core(&w.2), "Aye" | "aye") && !w.3).count();
+        let plainly = rw == bw;
+        if !plainly { counts.marks += 1; }
+        if !plainly && heard(&rw) != heard(&bw) {
+            counts.words += 1;
+            let at = rw.iter().zip(&bw).position(|(x, y)| x != y).unwrap_or(rw.len().min(bw.len()));
+            counts.sample(place(format!("word {at} of {}/{}: rust={:?} blood={:?}", rw.len(), bw.len(), rw.get(at), bw.get(at))));
             continue;
         }
-        for (pi, (rp, bp)) in r_phrases.iter().zip(b_phrases).enumerate() {
-            let mut diff_fields = Vec::new();
-            if rp.spoken != bp.spoken {
-                counts.spoken += 1;
-                diff_fields.push(format!("spoken rust={:?} blood={:?}", rp.spoken, bp.spoken));
-            }
-            let b_spans: Vec<RustSpan> = bp
-                .spans
-                .iter()
-                .map(|&(start, end, spoken_start, spoken_end, verbatim)| RustSpan {
-                    start,
-                    end,
-                    spoken_start,
-                    spoken_end,
-                    verbatim,
-                })
-                .collect();
-            if rp.spans != b_spans {
-                counts.spans += 1;
-                diff_fields.push(format!("spans rust={:?} blood={:?}", rp.spans, b_spans));
-            }
-            if rp.speaker != bp.speaker {
+        let rust_plain;
+        let plain = if case.cast {
+            rust_plain = rust_narration_reading(&case.text, &case.before, &case.after, false, &case.readings);
+            Some((rust_plain.as_slice(), blood_plain[ci].as_slice()))
+        } else {
+            None
+        };
+        if let Err(why) = same_boundaries(r, b, plain) {
+            counts.boundaries += 1;
+            counts.sample(place(why));
+        }
+        let all = groups(r, b);
+        let one = |k: Option<usize>| k.and_then(|k| all.get(k)).is_none_or(|(i, j)| i.len() == 1 && j.len() == 1);
+        for (k, (i, j)) in all.iter().enumerate() {
+            let speakers = |some: &[RustPhrase]| { let mut v: Vec<_> = some.iter().map(|p| p.speaker.clone()).collect(); v.dedup(); v };
+            if speakers(&r[i.clone()]) != speakers(&b[j.clone()]) {
                 counts.speaker += 1;
-                diff_fields.push(format!("speaker rust={:?} blood={:?}", rp.speaker, bp.speaker));
+                counts.sample(place(format!("speaker rust={:?} blood={:?}", speakers(&r[i.clone()]), speakers(&b[j.clone()]))));
             }
-            if rp.pace_bits != bp.pace_bits {
-                counts.pace += 1;
-                diff_fields.push(format!(
-                    "pace rust={} ({:#x}) blood={} ({:#x})",
-                    f32::from_bits(rp.pace_bits),
-                    rp.pace_bits,
-                    f32::from_bits(bp.pace_bits),
-                    bp.pace_bits
-                ));
+            if !one(Some(k)) {
+                counts.joined += 1;
+                continue;
             }
-            if rp.gain_bits != bp.gain_bits {
-                counts.gain += 1;
-                diff_fields.push(format!(
-                    "gain rust={} ({:#x}) blood={} ({:#x})",
-                    f32::from_bits(rp.gain_bits),
-                    rp.gain_bits,
-                    f32::from_bits(bp.gain_bits),
-                    bp.gain_bits
-                ));
-            }
-            if rp.pause_ms != bp.pause_ms {
-                counts.pause += 1;
-                diff_fields.push(format!("pause rust={} blood={}", rp.pause_ms, bp.pause_ms));
-            }
-            if !diff_fields.is_empty() && counts.samples.len() < 15 {
-                let preview: String = cases[ci].text.chars().take(120).collect();
-                counts.samples.push(format!(
-                    "[chunk {chunk_id} case {ci} phrase {pi} cast={} r={}] {} | text={preview:?}",
-                    cases[ci].cast,
-                    !cases[ci].readings.is_empty(),
-                    diff_fields.join("; "),
-                ));
+            let (rp, bp) = (&r[i.start], &b[j.start]);
+            counts.same += 1;
+            if one(k.checked_sub(1)) && one(Some(k + 1)) {
+                counts.alike += 1;
+                *counts.pauses.entry((rp.pause_ms, bp.pause_ms)).or_default() += 1;
+                let reply = b.get(j.end).is_some_and(|p| p.spoken.starts_with(['“', '‘', '«', '"', '\'']));
+                let telling = |old: &[u32], new: &[u32]| (old, new) == TELLING_AFTER_QUOTE;
+                if !PAUSES.iter().any(|(old, new, _)| {
+                    old.contains(&rp.pause_ms) && new.contains(&bp.pause_ms) && !(reply && telling(old, new))
+                }) {
+                    counts.pause += 1;
+                    counts.sample(place(format!("pause rust={} blood={} after {:?}", rp.pause_ms, bp.pause_ms, bp.spoken)));
+                }
+                if rp.pace_bits != bp.pace_bits {
+                    counts.pace += 1;
+                    counts.sample(place(format!("pace rust={} blood={} of {:?}", f32::from_bits(rp.pace_bits), f32::from_bits(bp.pace_bits), bp.spoken)));
+                }
+                if rp.gain_bits != bp.gain_bits {
+                    counts.gain += 1;
+                    counts.sample(place(format!("gain rust={} blood={} of {:?}", f32::from_bits(rp.gain_bits), f32::from_bits(bp.gain_bits), bp.spoken)));
+                }
             }
         }
     }
-
     counts
 }
 
@@ -599,38 +793,24 @@ fn main() {
         .collect();
     let bench_counts = compare_chunk(&bin, 99, &bench_cases);
 
-    println!("=== Public-Domain Corpus ({} base passages x 4 modes = {} runs) ===", raw_passages.len(), pd_counts.passages);
-    println!(
-        "  phrases: rust={} blood={} | mismatches: phrase_count={} spoken={} spans={} speaker={} pace={} gain={} pause={}",
-        pd_counts.phrases_rust,
-        pd_counts.phrases_blood,
-        pd_counts.phrase_count,
-        pd_counts.spoken,
-        pd_counts.spans,
-        pd_counts.speaker,
-        pd_counts.pace,
-        pd_counts.gain,
-        pd_counts.pause
-    );
-    for s in &pd_counts.samples {
-        println!("  DIFF: {s}");
+    println!("Deliberate differences:");
+    println!("  1. \"Ay\" is read \"Aye\"");
+    println!("  2. a take holds {NEW_LIMIT}, not {OLD_LIMIT}: fewer sentences are split, and others at a better place");
+    println!("  3. pauses, in ms:");
+    for (old, new, what) in PAUSES {
+        println!("       {old:?} -> {new:?}  {what}");
     }
-
-    println!("=== Hostile / Random Inputs ({} runs) ===", hostile_counts.passages);
-    println!(
-        "  phrases: rust={} blood={} | mismatches: phrase_count={} spoken={} spans={} speaker={} pace={} gain={} pause={}",
-        hostile_counts.phrases_rust,
-        hostile_counts.phrases_blood,
-        hostile_counts.phrase_count,
-        hostile_counts.spoken,
-        hostile_counts.spans,
-        hostile_counts.speaker,
-        hostile_counts.pace,
-        hostile_counts.gain,
-        hostile_counts.pause
-    );
-    for s in &hostile_counts.samples {
-        println!("  DIFF: {s}");
+    println!("  4. pace, gain and pause are compared only where a take and both its neighbours are the same takes");
+    for (name, c) in [("Public-domain text", &pd_counts), ("Hostile and random text", &hostile_counts)] {
+        println!("=== {name} ({} runs) ===", c.passages);
+        println!("  takes: rust={} blood={} | the same take: {} (with the same neighbours, so pace, gain and pause compared: {}) | sentences cut differently: {} | \"Aye\": {} | passages where only marks differ: {}",
+            c.phrases_rust, c.phrases_blood, c.same, c.alike, c.joined, c.ayes, c.marks);
+        let pauses: Vec<String> = c.pauses.iter().map(|((r, b), n)| format!("{r}->{b} x{n}")).collect();
+        println!("  pauses: {}", pauses.join(", "));
+        println!("  unexpected: words={} boundaries={} speaker={} pace={} gain={} pause={}", c.words, c.boundaries, c.speaker, c.pace, c.gain, c.pause);
+        for s in &c.samples {
+            println!("  DIFF: {s}");
+        }
     }
 
     let rust_us = (bench_counts.rust_ns as f64) / 1000.0 / (bench_counts.passages as f64);
@@ -650,7 +830,7 @@ fn main() {
     println!("Wall time (4-way parallel diff): {:.2}s", wall_s);
 
     let total = pd_counts.total_mismatches() + hostile_counts.total_mismatches() + bench_counts.total_mismatches();
-    println!("TOTAL MISMATCHES: {total}");
+    println!("TOTAL UNEXPECTED DIFFERENCES: {total}");
     if total > 0 {
         std::process::exit(1);
     }
