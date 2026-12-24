@@ -24,13 +24,17 @@ pub fn mac_panel_motion(db:native.Obj,show:bool,old:native.Rect,l:Layout) needs 
     save(db,"panel.left",left)
     save(db,"panel.shown",if show { 1.0 } else { 0.0 })
     let still=value(db,"reduced")!=0.0
-    // A window dragged past the width that holds the panel slides it too.
-    let instant=value(db,"mac.instant")!=0.0
-    let heading=node(db,"page-heading")
-    alpha(heading,if show { 1.0 } else { 0.0 })
-    if changed || instant { let _=native.get(native.get(heading,c"layer"),c"removeAllAnimations") }
+    let instant=mac_direct(db)
+    let title=["page-heading","search","settings.searchPlate"]
+    let row=["page-heading","search","settings.searchPlate","panel.search","add"]
+    for key in row {
+        let v=node(db,key)
+        alpha(v,if show { 1.0 } else { 0.0 })
+        if instant { let _=native.get(native.get(v,c"layer"),c"removeAllAnimations") }
+        else if changed { native.rest(native.get(v,c"layer"),"opacity") }
+    }
     if instant || (changed && (value(db,"tab")==2.0 || still)) {
-        for key in ["detail","paper","reader.tools","reader.contents","reader.archive","reader.stop","listen","appearance","highlights","reader.progressHost","reader.edge0","reader.edge1","nothingOpen","glass","ask","ask.attach","ask-panel"] {
+        for key in ["detail","paper","reader.tools","reader.contents","reader.archive","reader.stop","voice.prev","voice.next","voice.settings","voice.follow","listen","appearance","highlights","reader.progressHost","reader.edge0","reader.edge1","nothingOpen","glass","ask","ask.attach","ask-panel"] {
             let _=native.get(native.get(node(db,key),c"layer"),c"removeAllAnimations")
         }
     }
@@ -40,15 +44,17 @@ pub fn mac_panel_motion(db:native.Obj,show:bool,old:native.Rect,l:Layout) needs 
     }
     if !changed || old.w<=1.0 { return }
     if still {
-        if travel!=0.0 && value(db,"tab")!=2.0 && value(db,"page")>0.0 { mac_ghost(node(db,"detail")) }
-        if show { mac_settle(panel,"opacity",-1.0,0.16) }
-        else { alpha(heading,1.0); mac_depart(panel,dx) }
+        if show { mac_settle(panel,"opacity",-1.0,0.12) }
+        else { mac_depart(panel,dx) }
         return
     }
-    let t=0.26
+    let t=0.22
     mac_settle(panel,"position.x",dx,t)
-    // The title passes beneath the toggle, which stays put. Show it only once clear.
-    mac_settle(heading,"opacity",if show { -30.0 } else { 1.0 },if show { t } else { 0.05 })
+    // The toggle and the window buttons stay put, so nothing in their row may
+    // pass them. The title waits in its place while the panel slides in under
+    // it, and the icons ride the far edge, clear of the toggle by then.
+    for key in title { mac_settle(node(db,key),"position.x",-dx,t) }
+    if show { for key in row { native.linger(native.get(node(db,key),c"layer"),"opacity",-1.0,0.09,0.05) } }
     if travel==0.0 || value(db,"tab")==2.0 { return }
     // AppKit anchors at the lower left. Hold the right edge, including
     // the toolbar, fixed. Only the reading column follows the midpoint.
@@ -61,7 +67,7 @@ pub fn mac_panel_motion(db:native.Obj,show:bool,old:native.Rect,l:Layout) needs 
         mac_settle(node(db,key),"bounds.size.width",-travel,t)
     }
     mac_settle(node(db,"paper"),"position.x",-travel/2.0,t)
-    for key in ["reader.edge0","reader.edge1","reader.tools","reader.contents","reader.archive","reader.stop","listen","appearance","highlights"] {
+    for key in ["reader.edge0","reader.edge1","reader.tools","reader.contents","reader.archive","reader.stop","voice.prev","voice.next","voice.settings","voice.follow","listen","appearance","highlights"] {
         mac_settle(node(db,key),"position.x",-travel,t)
     }
 }
@@ -167,35 +173,12 @@ priv fn mac_dissolve(over:native.Obj,time:f64) needs { native.Apple } {
     native.Apple.later(over,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),time*2.0)
 }
 
-/// Leave a fading picture of a view where it was, just in front of it. The
-/// list and the page change under it at once.
-priv fn mac_ghost(view:native.Obj) needs { native.Apple } {
-    let parent=native.get(view,c"superview")
-    let r=frame_of(view)
-    if native.get(view,c"window")==native.nil() || native.get(view,c"isHidden").bits()!=0 || r.w*r.h<1.0 || r.w*r.h>6000000.0 { return }
-    let over=mac_picture(view,bounds(view))
-    if over==native.nil() { return }
-    let _=native.msg_three(parent,native.Apple.sel(c"addSubview:positioned:relativeTo:"),over,native.num(1),view)
-    let _=native.Apple.rect(over,native.Apple.sel(c"setFrame:"),r)
-    mac_dissolve(over,0.09)
-}
-
-/// A click on a section or a filter. Its page and list have nothing in
-/// common with the last, so they fade across without moving.
-pub fn mac_turn(db:native.Obj,tag:u64) needs { native.Apple } {
-    if mac_direct(db) { return }
-    if tag>=50 && tag<55 { mac_ghost(node(db,"rows")); return }
-    if tag==0 || tag>3 || value(db,"tab")==(tag-1).to_f64() { return }
-    mac_ghost(node(db,"list"))
-    if value(db,"page")>0.0 { mac_ghost(node(db,"detail")) }
-}
-
 /// Ask's questions, + sheet and picker share one panel. Picture the one that
-/// is leaving, so it fades from over its successor instead of blinking out.
+/// is leaving, so it can fade out before its successor comes in.
 pub fn mac_ask_turn(db:native.Obj) needs { native.Apple } {
     let _=native.get(node(db,"ask.old"),c"removeFromSuperview")
     forget(db,"ask.old")
-    if mac_direct(db) || value(db,"asking")==0.0 || value(db,"motion.composing")!=1.0 || value(db,"ask.add")==value(db,"motion.adding") { return }
+    if mac_direct(db) || mac_still(db) || value(db,"asking")==0.0 || value(db,"motion.composing")!=1.0 || value(db,"ask.add")==value(db,"motion.adding") { return }
     let panel=node(db,"ask-panel")
     let r=bounds(panel)
     if native.get(panel,c"window")==native.nil() || r.h<4.0 { return }
@@ -219,10 +202,17 @@ pub fn mac_add(db:native.Obj,open:bool) needs { native.Apple } {
     if !mac_still(db) { mac_settle(panel,"position.y",-sign*8.0,time) }
 }
 
+/// Hide Ask's controls behind plain paper, then show them once the card has
+/// room for them.
+priv fn mac_uncover(cover:native.Obj,wait:f64,time:f64) needs { native.Apple } {
+    alpha(cover,0.0)
+    native.linger(native.get(cover,c"layer"),"opacity",1.0,wait,time)
+}
+
 /// Ask is one surface: the bar grows into the panel and the panel shrinks
-/// back into the bar. Its words stay still on the screen while the edges move,
-/// and are covered while it is only as big as the bar.
-pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool) needs { native.Apple } {
+/// back into the bar. It wears the bar's own words while it moves, so no edge
+/// ever cuts through its controls.
+pub fn mac_ask(root:native.Obj,db:native.Obj,old:native.Rect,open:bool,p:native.Palette) needs { native.Apple } {
     let panel=node(db,"ask-panel")
     let layer=native.get(panel,c"layer")
     let was=value(db,"motion.composing")==1.0
@@ -239,14 +229,15 @@ pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool) needs { native.Apple } {
     let bar=frame_of(node(db,"ask"))
     let width=value(db,"mac.barWidth")
     save(db,"mac.barWidth",bar.w)
-    let time=if open!=was && !open { 0.20 } else { 0.24 }
+    let gone=node(db,"ask.old")
+    let time=if open!=was { 0.16 } else if gone!=native.nil() { if mode==1.0 { 0.10 } else { 0.14 } } else { 0.24 }
     let sign=if open { 1.0 } else { -1.0 }
 
     for key in ["glass","ask","ask.attach"] {
         let v=node(db,key)
         alpha(v,if open { 0.0 } else { 1.0 })
         if direct { continue }
-        if open!=was && (open || still) { mac_settle(v,"opacity",sign,0.14) }
+        if open!=was && still { mac_settle(v,"opacity",sign,0.08) }
         if key!="ask.attach" && width!=0.0 && width!=bar.w && !open && !was && !still && value(db,"tab")!=2.0 {
             mac_settle(v,"position.x",(bar.w-width)/2.0,0.23)
             mac_settle(v,"bounds.size.width",width-bar.w,0.23)
@@ -271,21 +262,40 @@ pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool) needs { native.Apple } {
         cover=pass_box(panel,native.frame(0.0,0.0,700.0,1000.0))
         native.set(cover,c"setAccessibilityHidden:",native.num(1))
         native.put(db,"ask.cover",cover)
+        for key in ["ask.coverWords","ask.coverPlus"] {
+            native.set(button(root,cover,key,"",0),c"setRefusesFirstResponder:",native.num(1))
+        }
     }
-    alpha(cover,if open || still { 0.0 } else { 1.0 })
-    if open { native.Apple.size(panel,native.Apple.sel(c"setBoundsOrigin:"),native.Size { w:0.0,h:0.0 }) }
-    if direct { return }
+    let words=node(db,"ask.coverWords")
+    let plus=node(db,"ask.coverPlus")
+    if open==was && gone==native.nil() && !direct && open { mac_ask_grow(db,old,time,still); return }
+    if open!=was || direct || gone!=native.nil() {
+        for v in [cover,words,plus] { native.rest(native.get(v,c"layer"),"opacity") }
+    }
     let now=frame_of(panel)
+    if open { native.Apple.size(panel,native.Apple.sel(c"setBoundsOrigin:"),native.Size { w:0.0,h:0.0 }) }
+    if direct { alpha(cover,0.0); return }
     if open!=was {
+        if still { alpha(cover,0.0); mac_settle(panel,"opacity",-sign,0.08); return }
         native.add(panel,cover)
-        native.set(native.get(cover,c"layer"),c"setBackgroundColor:",native.get(layer,c"backgroundColor"))
-        if still { mac_settle(panel,"opacity",-sign,0.14); return }
-        // Past full on the way out: the words are covered before it goes thin.
-        mac_settle(panel,"opacity",if open { -1.0 } else { 1.8 },if open { 0.05 } else { time })
-        mac_settle(cover,"opacity",sign,if open { 0.16 } else { 0.08 })
+        native.fill(cover,p.surface,0.0)
         let dx=bar.x-now.x
         let dy=bar.y-now.y
-        if !open {
+        let _=native.Apple.rect(words,native.Apple.sel(c"setFrame:"),native.frame(dx,dy,bar.w,bar.h))
+        native.set(words,c"setAlignment:",native.nil())
+        native.fill(words,p.surface,0.0)
+        mac_caption(words,"          Ask","Inter-Regular",14.0,p.ink)
+        let _=native.Apple.rect(plus,native.Apple.sel(c"setFrame:"),native.frame(dx+4.0,dy+4.0,35.0,38.0))
+        ask_icon(plus,"plus","",p.ink,p.surface,16.0)
+        if open {
+            mac_uncover(words,0.05,0.04)
+            mac_uncover(plus,0.05,0.04)
+            mac_uncover(cover,0.085,0.05)
+            mac_ask_top(db,now.h-bar.h,time)
+        } else {
+            for v in [cover,words,plus] { alpha(v,1.0) }
+            // The bar waits behind it, and looks the same once it lands.
+            native.hold(layer,"opacity",1.0,time*1.3)
             let _=native.Apple.rect(panel,native.Apple.sel(c"setFrame:"),bar)
             native.Apple.size(panel,native.Apple.sel(c"setBoundsOrigin:"),native.Size { w:dx,h:dy })
             let _=native.Apple.scalar(layer,native.Apple.sel(c"setCornerRadius:"),23.0)
@@ -296,15 +306,35 @@ pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool) needs { native.Apple } {
         mac_settle(panel,"bounds.size.height",sign*(bar.h-now.h),time)
         mac_settle(panel,"cornerRadius",sign*5.0,time)
     } else if open {
-        if !still { mac_settle(panel,"bounds.size.height",old.h-now.h,time) }
-        let gone=node(db,"ask.old")
-        if gone!=native.nil() {
-            // Later passes put new controls in; the picture stays above them.
-            native.add(panel,gone)
-            mac_dissolve(gone,0.11)
-            forget(db,"ask.old")
-        }
+        // One set of controls leaves before the next arrives. Later passes put
+        // new ones in, so the paper and the picture go back on top.
+        native.add(panel,cover)
+        native.fill(cover,p.surface,0.0)
+        alpha(words,0.0)
+        alpha(plus,0.0)
+        mac_uncover(cover,0.02,0.09)
+        native.add(panel,gone)
+        mac_dissolve(gone,0.04)
+        forget(db,"ask.old")
+        mac_ask_grow(db,old,time,still)
     }
+}
+
+priv fn mac_ask_grow(db:native.Obj,old:native.Rect,time:f64,still:bool) needs { native.Apple } {
+    if still { return }
+    let panel=node(db,"ask-panel")
+    let rise=frame_of(panel).h-old.h
+    mac_settle(panel,"bounds.size.height",-rise,time)
+    mac_ask_top(db,rise,time)
+}
+
+/// Keep the first row of a conversation, or of the picker, under the panel's
+/// top edge as it rises. The rows below come into view beneath it.
+priv fn mac_ask_top(db:native.Obj,rise:f64,time:f64) needs { native.Apple } {
+    let scroll=node(db,"ask.transcript")
+    if rise<=0.0 || native.get(scroll,c"isHidden").bits()!=0 { return }
+    native.set(native.get(scroll,c"layer"),c"setMasksToBounds:",native.num(1))
+    mac_settle(scroll,"bounds.size.height",-rise,time)
 }
 
 /// Keep the old ink visible until TextKit installs the requested paper.
