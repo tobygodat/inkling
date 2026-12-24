@@ -4,7 +4,7 @@
 #   blood/compare/app/delight/film.sh [--swift] [--rebuild] [clip ...]
 #
 # Outputs one h264 .mp4 per clip named by move under blood/out/delight/<blood|swift>/
-# (override with INKLING_DELIGHT_OUT), plus meta.json with duration and host load per clip.
+# (override with INKLING_DELIGHT_OUT; INKLING_DELIGHT_REDUCED=1 films with Reduce Motion), plus meta.json with duration and host load per clip.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -183,6 +183,25 @@ udid=$(xcrun simctl create "Inkling-delight-$$" com.apple.CoreSimulator.SimDevic
 echo "boot disposable iPhone 17 Pro ($udid)..."
 xcrun simctl boot "$udid"
 xcrun simctl bootstatus "$udid" -b >/dev/null
+if [[ ${INKLING_DELIGHT_REDUCED:-0} == 1 ]]; then
+  # The simulator puts a written default back to 0, so ask its accessibility library, as Settings does.
+  cat > "$temp/still.m" <<'OBJC'
+#include <dlfcn.h>
+#include <unistd.h>
+int main(void) {
+    void *lib = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW);
+    void (*set)(int) = lib ? dlsym(lib, "_AXSSetReduceMotionEnabled") : 0;
+    int (*get)(void) = lib ? dlsym(lib, "_AXSReduceMotionEnabled") : 0;
+    if (!set || !get) return 1;
+    set(1);
+    sleep(1);
+    return get() ? 0 : 1;
+}
+OBJC
+  xcrun -sdk iphonesimulator clang -target "$(uname -m)-apple-ios17.0-simulator" "$temp/still.m" -o "$temp/still"
+  codesign -s - "$temp/still" 2>/dev/null || true
+  xcrun simctl spawn "$udid" "$temp/still" || { echo "Reduce Motion did not turn on" >&2; exit 1; }
+fi
 xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
 for domain in com.apple.Preferences com.apple.keyboard.preferences; do
   xcrun simctl spawn "$udid" defaults write "$domain" DidShowContinuousPathIntroduction -bool true
