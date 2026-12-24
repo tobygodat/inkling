@@ -408,6 +408,68 @@ extension PhoneSnapshots {
             }
         }
 
+        // Only when named: Ask reopened over an earlier answer.
+        if wanted.contains("ask-again") {
+            askBtn.tap()
+            let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            usleep(700_000)
+            field.typeText("What does Walden say about simplicity?")
+            let sendBtn = app.buttons["ask-send"]
+            XCTAssertTrue(sendBtn.wait(for: \.isEnabled, toEqual: true, timeout: 3))
+            spot(sendBtn).tap()
+            XCTAssertTrue(app.buttons["citation-1"].waitForExistence(timeout: 15))
+            usleep(1_200_000)
+            let closePt = spot(app.buttons["ask-close"])
+            closePt.tap()
+            usleep(700_000)
+            try film("ask-again") {
+                askBtn.tap()
+                usleep(1_000_000)
+                spot(app.buttons["ask-close"]).tap()
+                usleep(700_000)
+            }
+        }
+        // Only when named: Ask's provider, and back.
+        if wanted.contains("ask-provider") {
+            askBtn.tap()
+            let provider = app.buttons["ask-provider"]
+            XCTAssertTrue(provider.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            usleep(700_000)
+            try film("ask-provider") {
+                spot(provider).tap()
+                usleep(1_200_000)
+                spot(app.navigationBars.buttons.element(boundBy: 0)).tap()
+                usleep(800_000)
+            }
+        }
+        // Only when named: the tab bar sheet, a shortcut pinned and unpinned, names off and on.
+        if wanted.contains("customize-tabs") {
+            app.navigationBars.buttons["open-profile"].tap()
+            let row = app.buttons["hub-edit-tabs"]
+            XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            usleep(600_000)
+            try film("customize-tabs") {
+                spot(row).tap()
+                let pin = app.buttons["edit-highlights"]
+                XCTAssertTrue(pin.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                usleep(600_000)
+                let pinPt = spot(pin)
+                pinPt.tap()
+                usleep(700_000)
+                let names = spot(app.switches["tab-labels"])
+                names.tap()
+                usleep(700_000)
+                names.tap()
+                usleep(700_000)
+                pinPt.tap()
+                usleep(700_000)
+                spot(app.buttons["Done"]).tap()
+                usleep(700_000)
+            }
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            usleep(700_000)
+        }
         // Only when named: tabs changed faster than they land.
         if wanted.contains("tab-fast") {
             try film("tab-fast") {
@@ -471,6 +533,31 @@ extension PhoneSnapshots {
         }
 
         // 16. Write, review, accept and reject.
+        // Only when named: stepping through a review, leaving it, and coming back.
+        if wanted.contains("review-walk") {
+            tabWriting.tap()
+            let doc = app.buttons["doc-On Keeping a Quiet Desk"].firstMatch
+            XCTAssertTrue(doc.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            doc.tap()
+            XCTAssertTrue(app.textViews["editor"].waitForExistence(timeout: 10))
+            usleep(500_000)
+            askBtn.tap()
+            let fix = app.buttons["suggest-fixGrammar"]
+            XCTAssertTrue(fix.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            usleep(500_000)
+            spot(fix).tap()
+            let next = app.buttons["next-change"]
+            XCTAssertTrue(next.wait(for: \.isHittable, toEqual: true, timeout: 15))
+            usleep(700_000)
+            let nextPt = spot(next), backPt = spot(app.buttons["back-to-draft"])
+            try film("review-walk") {
+                for _ in 0..<4 { nextPt.tap(); usleep(600_000) }
+                nextPt.tap(); nextPt.tap(); nextPt.tap()
+                usleep(700_000)
+                backPt.tap()
+                usleep(900_000)
+            }
+        }
         if wanted.contains("write-review") {
             tabWriting.tap()
             let doc = app.buttons["doc-On Keeping a Quiet Desk"].firstMatch
