@@ -440,7 +440,7 @@ extension PhoneSnapshots {
 
         // Open Walden in Library once for clips 9, 10, 11, 12, 13.
         let needsWalden = !wanted.isDisjoint(with: [
-            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "tab-away-reader", "listen", "voice-sheet", "ask-stop", "book-exits",
+            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "ask-caught", "tab-away-reader", "listen", "listen-middle", "voice-sheet", "voice-turns", "ask-stop", "book-exits",
         ])
         if needsWalden {
             tabLibrary.tap()
@@ -538,6 +538,23 @@ extension PhoneSnapshots {
             XCTAssertTrue(app.otherElements["ask-panel"].waitForNonExistence(timeout: 5))
         }
 
+        // Only when named: Ask closed, asked for again before it has gone, and closed.
+        if wanted.contains("ask-caught") {
+            askBtn.tap()
+            let close = app.buttons["ask-close"]
+            XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            usleep(600_000)
+            let closeAt = CGPoint(x: close.frame.midX, y: close.frame.midY)
+            let askAt = CGPoint(x: app.frame.midX, y: app.frame.height - 62)
+            try film("ask-caught") {
+                Finger.taps([closeAt, askAt], apart: 0.07, in: self)
+                usleep(900_000)
+                spot(close).tap()
+                usleep(500_000)
+            }
+            XCTAssertTrue(app.otherElements["ask-panel"].waitForNonExistence(timeout: 5))
+        }
+
         // 13. Tab away from the reader and back.
         if wanted.contains("tab-away-reader") {
             try film("tab-away-reader") {
@@ -622,7 +639,7 @@ extension PhoneSnapshots {
         }
 
         // 17. Listen, skip, pause and stop. 18. The voice sheet over it: speed, a page and back, pulled half closed.
-        if wanted.contains("listen") || wanted.contains("voice-sheet") {
+        if wanted.contains("listen") || wanted.contains("listen-middle") || wanted.contains("voice-sheet") || wanted.contains("voice-turns") {
             let listenPt = spot(app.buttons["listen"])
             try film("listen") {
                 listenPt.tap()
@@ -645,7 +662,25 @@ extension PhoneSnapshots {
                 spot(app.buttons["stop-listening"]).tap()
                 usleep(450_000)
             }
-            if wanted.contains("voice-sheet") {
+            // Only when named: the bar coming and going in the middle of a chapter, by its own button and by the page closing.
+            if wanted.contains("listen-middle") {
+                if !app.buttons["listen"].exists { norm(0.5, 0.45).tap() }
+                norm(0.5, 0.3).press(forDuration: 0.05, thenDragTo: norm(0.5, 0.75), withVelocity: 900, thenHoldForDuration: 0.1)
+                usleep(600_000)
+                if !app.buttons["listen"].exists { norm(0.5, 0.45).tap() }
+                XCTAssertTrue(app.buttons["listen"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+                try film("listen-middle") {
+                    for _ in 0..<2 {
+                        app.buttons["listen"].tap()
+                        let stop = app.buttons["stop-listening"]
+                        XCTAssertTrue(stop.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                        usleep(500_000)
+                        spot(stop).tap()
+                        usleep(500_000)
+                    }
+                }
+            }
+            if wanted.contains("voice-sheet") || wanted.contains("voice-turns") {
                 // The scroll above folded the bars away.
                 if !app.buttons["listen"].exists { norm(0.5, 0.45).tap() }
                 XCTAssertTrue(app.buttons["listen"].wait(for: \.isHittable, toEqual: true, timeout: 5))
@@ -653,6 +688,30 @@ extension PhoneSnapshots {
                 let speed = app.buttons["listening-speed"]
                 XCTAssertTrue(speed.wait(for: \.isHittable, toEqual: true, timeout: 5))
                 let speedPt = spot(speed)
+                // Only when named: every inner page, then Back before a page has finished coming in.
+                if wanted.contains("voice-turns") {
+                    try film("voice-turns") {
+                        speedPt.tap()
+                        XCTAssertTrue(app.buttons["voice-words"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+                        usleep(500_000)
+                        let rows = ["voice-design", "voice-cast", "voice-words", "voice-book"].map { spot(app.buttons[$0]) }
+                        rows[0].tap()
+                        let backPt = spot(app.buttons["voice-back"])
+                        usleep(400_000)
+                        backPt.tap()
+                        usleep(400_000)
+                        for row in rows.dropFirst() {
+                            row.tap()
+                            usleep(400_000)
+                            backPt.tap()
+                            usleep(400_000)
+                        }
+                        Finger.taps([rows[2], backPt, rows[2], backPt].map(\.screenPoint), apart: 0.1, in: self)
+                        usleep(700_000)
+                    }
+                    spot(app.buttons["close-voice-settings"]).tap()
+                    XCTAssertTrue(speed.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                }
                 try film("voice-sheet") {
                     speedPt.tap()
                     let faster = app.buttons["increase-speed"].firstMatch
