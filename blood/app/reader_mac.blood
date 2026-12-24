@@ -4,6 +4,8 @@ pub extern service ReaderMacEvents {
     @c_symbol("ink_track_row") fn track() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj) -> ()>;
     @c_symbol("ink_reader_mac_validate") fn validate() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> bool>;
     @c_symbol("ink_reader_mac_key") fn key() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> bool>;
+    @c_symbol("ink_mac_accepts") fn accepts() -> std.ffi.CFn<fn(native.Obj, native.Obj) -> bool>;
+    @c_symbol("ink_mac_keys") fn keys() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
     @c_symbol("ink_reader_mac_cancel") fn cancel() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
     @c_symbol("ink_reader_mac_context") fn context() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj, native.Obj, native.Obj, u64) -> native.Obj>;
     @c_symbol("ink_reader_mac_click") fn click() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj, native.Obj, u64) -> bool>;
@@ -198,6 +200,8 @@ pub fn reader_mac_register(cls: native.Obj) -> bool needs { native.Apple, Reader
     if !native.method(cls,c"trackRow:plate:",ReaderMacEvents.track(),c"v@:@@") { return false }
     if !native.method(cls, c"validateMenuItem:", ReaderMacEvents.validate(), c"B@:@") { return false }
     if !native.method(cls, c"performKeyEquivalent:", ReaderMacEvents.key(), c"B@:@") { return false }
+    if !native.method(cls, c"acceptsFirstResponder", ReaderMacEvents.accepts(), c"B@:") { return false }
+    if !native.method(cls, c"keyDown:", ReaderMacEvents.keys(), c"v@:@") { return false }
     if !native.method(cls, c"cancelOperation:", ReaderMacEvents.cancel(), c"v@:@") { return false }
     if native.Apple.cls(c"InkReaderPass") == native.nil() {
         let pass = native.subclass(c"NSView", c"InkReaderPass")
@@ -244,6 +248,8 @@ pub fn reader_mac_validate(move root: native.Obj, move cmd: native.Obj, move ite
         let db = store(root)
         let tag = native.get(item, c"tag").bits()
         if tag==304 { return reader_mac_showing(db) }
+        // The panel is parked off the left edge while it is hidden.
+        if tag==70 { native.set(item,c"setTitle:",native.string(if frame_of(node(db,"panel")).x < 0.0 { "Show Sidebar" } else { "Hide Sidebar" })) }
         reader_menu_enabled(tag, reader_mac_menu_state(db))
     }
 }
@@ -255,7 +261,7 @@ pub fn reader_mac_key(move root: native.Obj, move cmd: native.Obj, move event: n
         let code = native.get(event, c"keyCode").bits()
         let flags = native.get(event, c"modifierFlags").bits()
         // Escape needs no focus.
-        if code == 53 && mac_escape(root) { return true }
+        if code == 53 && !mac_composing(root) && mac_escape(root) { return true }
         // Cmd+= (without Shift) triggers Bigger Text just like Cmd-+.
         let cmd_only = (flags & 1048576) != 0 && (flags & 131072) == 0 && (flags & 524288) == 0 && (flags & 262144) == 0
         if cmd_only && native.text(native.get(event, c"charactersIgnoringModifiers")) == "=" {
@@ -306,10 +312,11 @@ pub fn reader_mac_context(move del: native.Obj, move cmd: native.Obj, move view:
         native.set(item, c"setTarget:", root)
         native.set(item, c"setTag:", native.num(205))
         let listen=native.msg_four(menu,native.Apple.sel(c"insertItemWithTitle:action:keyEquivalent:atIndex:"),native.string("Listen from here"),native.Apple.sel(c"act:"),native.string(""),native.num(1))
+        native.set(listen,c"setImage:",reader_mac_symbol("headphones",14.0,0.0))
         native.set(listen,c"setTarget:",root)
         native.set(listen,c"setTag:",native.num(304))
         let sep = native.get(native.Apple.cls(c"NSMenuItem"), c"separatorItem")
-        let _ = native.msg_two(menu, native.Apple.sel(c"insertItem:atIndex:"), sep, native.num(1))
+        let _ = native.msg_two(menu, native.Apple.sel(c"insertItem:atIndex:"), sep, native.num(2))
         menu
     }
 }
