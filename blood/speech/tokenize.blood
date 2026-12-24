@@ -1,0 +1,177 @@
+// spaCy 3.8 English, following loqui-g2p 0.4.0 tokenize.rs. Foundation
+// compiles the bundled expressions once. The rest of the pipeline uses UTF-8.
+namespace speech
+
+struct Rules {
+    regex: Vec<native.Obj>, specials: std.SecureMap<str,Vec<str>>,
+    split: std.SecureMap<str,Vec<Special>>
+}
+struct Special { pieces: Vec<Token>, replacement: Vec<str> }
+
+fn matches(re:native.Obj, s:str, first:bool) -> Vec<native.Range> needs { native.Apple } {
+    let a = native.string(s)
+    let n = native.get(a,c"length")
+    let list = native.msg_four(re,native.Apple.sel(c"matchesInString:options:range:"),a,native.nil(),native.nil(),n)
+    let ranges: Vec<native.Range> = []
+    for i in 0u64..native.get(list,c"count").bits() {
+        let hit = native.send(list,c"objectAtIndex:",native.num(i))
+        if native.convert_range(s,native.text_range(hit,c"range"),true) is .Some(span) { ranges.push(span) }
+        if first { break }
+    }
+    ranges
+}
+fn width(re:native.Obj,s:str) -> u64 needs { native.Apple } {
+    let hits = matches(re,s,true)
+    if hits.is_empty() { 0 } else { hits[0].length }
+}
+
+fn rules(bytes:[u8]) -> Rules needs { native.Apple, std.sys.Random } fails { std.json.Bad, std.sys.IoError, SpeechError } {
+    let doc = std.json.Cursor.new(bytes)
+    let r = Rules { regex: [], specials: std.SecureMap.new<str,Vec<str>>()?, split: std.SecureMap.new<str,Vec<Special>>()? }
+    let fields = doc.field("special_cases")?
+    while fields.next_field()? is .Some(f) {
+        let pieces: Vec<str> = []
+        let arr = f.value
+        while arr.next_elem()? is .Some(x) { pieces.push(x.as_str()?) }
+        r.specials.insert(f.key_str()?,move pieces)
+    }
+    let patterns = [doc.field("prefix")?.as_str()?, doc.field("suffix")?.as_str()?,
+        doc.field("infix")?.as_str()?,doc.field("url")?.as_str()?,
+        r#"^['‘’]+|\p{Lu}(?=\p{Lu}\p{Ll})|(?:^-)?(?:\d?[,.]?\d)+|[-_]+|['‘’]{2,}|\p{L}*?(?:['‘’]\p{L})*?\p{Ll}(?=\p{Lu})|\p{L}+(?:['‘’]\p{L})*|[^-_\p{L}'‘’\d]|['‘’]+$"#,
+        r#"\[([^\]]+)\]\(([^\)]*)\)"#]
+    for pat in patterns {
+        let pattern = pat.replace("(?u)","").replace("\\'","'").replace("\\\"","\"")
+        let re = native.msg_three(native.Apple.cls(c"NSRegularExpression"),native.Apple.sel(c"regularExpressionWithPattern:options:error:"),native.string(pattern),native.nil(),native.nil())
+        if re == native.nil() { fail .Damaged }
+        r.regex.push(re)
+    }
+    for key in r.specials.keys_view() {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        if !key.contains(" ") && width(r.regex[0],key)==0 && width(r.regex[1],key)==0 && matches(r.regex[2],key,true).is_empty() { continue }
+        let pieces: Vec<Token> = []
+        span(r,key,false,mut pieces)
+        if pieces.is_empty() { continue }
+        let first = pieces[0].text.clone()
+        let index = r.split.ensure_str(first,[])
+        r.split.push_at(index,Special { pieces, replacement:r.specials.get(key) ?? [] })
+    }
+    for re in r.regex { let _ = native.Apple.retain(re) }
+    r
+}
+
+fn span(r:Rules,s:str,special:bool,mut out:Vec<Token>) needs { native.Apple } {
+    let a = 0u64
+    let b = s.len()
+    let tail: Vec<Token> = []
+    while a < b {
+        if special && r.specials.contains(s[a..b]) { break }
+        let pre = width(r.regex[0],s[a..b])
+        if pre > 0 && special && r.specials.contains(s[a+pre..b]) {
+            out.push(Token { text:s[a..a+pre].clone() })
+            a += pre
+            break
+        }
+        let post = width(r.regex[1],s[a+pre..b])
+        if pre+post == 0 { break }
+        if post > 0 {
+            tail.push(Token { text:s[b-post..b].clone() })
+            b -= post
+            if special && r.specials.contains(s[a..b]) { break }
+        }
+        if pre > 0 {
+            out.push(Token { text:s[a..a+pre].clone() })
+            a += pre
+        }
+        if r.specials.contains(s[a..b]) { break }
+    }
+    if a < b {
+        let core = s[a..b].clone()
+        if special && r.specials.contains(core) {
+            for piece in r.specials.get(core) ?? [] { out.push(Token { text:piece.clone() }) }
+        } else {
+            let i = 0u64
+            if width(r.regex[3],core) == 0 {
+                for m in matches(r.regex[2],core,false) {
+                    let j = m.location
+                    if j == 0 { continue }
+                    if j > i { out.push(Token { text:core[i..j].clone() }) }
+                    i = j+m.length
+                    if i > j { out.push(Token { text:core[j..i].clone() }) }
+                }
+            }
+            if i < core.len() { out.push(Token { text:core[i..].clone() }) }
+        }
+    }
+    while !tail.is_empty() { out.push(tail.pop() ?? Token { text:"" }) }
+}
+
+// Prefer longer special cases, and the later occurrence on a tie.
+fn merge_specials(r:Rules, tokens:[Token]) -> Vec<Token> {
+    let found: Vec<(u64,u64,u64)> = []
+    for i in 0u64..tokens.len() {
+        let .Some(cases) = r.split.get_view(tokens[i].text) else { continue }
+        for k in 0u64..cases.len() {
+            let n = cases[k].pieces.len()
+            if i+n > tokens.len() { continue }
+            let ok = for j in 0u64..n {
+                if tokens[i+j].text != cases[k].pieces[j].text || (j+1<n && tokens[i+j].space) { break false }
+            } else { true }
+            if ok { found.push((n,i,k)) }
+        }
+    }
+    found.sort()
+    let used: Vec<u64> = []
+    for t in tokens { used.push(0) }
+    while !found.is_empty() {
+        let (n,i,k) = found.pop() ?? (0u64,0u64,0u64)
+        if used[i] != 0 || used[i+n-1] != 0 { continue }
+        for j in i..i+n { used[j] = k+1 }
+    }
+    let result: Vec<Token> = []
+    let i = 0u64
+    while i < tokens.len() {
+        if used[i] > 0 && r.split.get_view(tokens[i].text) is .Some(cases) {
+            let c = cases[used[i]-1]
+            i += c.pieces.len()
+            for x in c.replacement { result.push(Token { text:x.clone() }) }
+            if !result.is_empty() { result[result.len()-1].space = tokens[i-1].space }
+        } else { result.push(tokens[i].clone()); i += 1 }
+    }
+    result
+}
+
+fn tokenize(r:Rules,t:Tagger,s:str) -> Vec<Token> needs { native.Apple } {
+    let raw: Vec<Token> = []
+    let a = 0u64
+    let ws = false
+    let i = 0u64
+    for c in s.chars() {
+        if std.text.is_whitespace(c) != ws {
+            if a < i { span(r,s[a..i],true,mut raw) }
+            a = i
+            if c == 32 && !raw.is_empty() { raw[raw.len()-1].space = true; a += 1 }
+            ws = !ws
+        }
+        i += std.text.scalar_len(s.byte(i))
+    }
+    if a < s.len() { span(r,s[a..],true,mut raw) }
+    let tokens = merge_specials(r,raw)
+    let ctx:Vec<str> = ["-START-","-START2-"]
+    for tk in tokens { ctx.push(normal(tk.text)) }
+    ctx.push("-END-")
+    ctx.push("-END2-")
+    let p = "-START-"
+    let q = "-START2-"
+    for k in 0u64..tokens.len() {
+        let w = tokens[k].text.clone()
+        let tag = predict(t,w,ctx,k+2,p,q)
+        q = p.clone()
+        p = tag.clone()
+        let body = w[if w.starts_with("-") { 1u64 } else { 0u64 }..].clone()
+        tokens[k].tag = if w.contains(".") && width(r.regex[3],w)>0 { "ADD" }
+            else if !body.is_empty() && std.text.is_ascii_digit(body.byte(0)) && digits(body.replace(",","").replace(".","")) { "CD" }
+            else { tag }
+    }
+    tokens
+}

@@ -1,0 +1,144 @@
+namespace speechproof
+
+fn parse_voice(s: str) -> speech.Voice {
+    match s {
+        "System" | "system" => .System
+        "Heart" | "af_heart" => .Heart
+        "Michael" | "am_michael" => .Michael
+        "Bella" | "af_bella" => .Bella
+        "Sarah" | "af_sarah" => .Sarah
+        "Fenrir" | "am_fenrir" => .Fenrir
+        _ => .Inkling
+    }
+}
+
+fn concat_wavs(wavs: [Vec<u8>]) -> Vec<u8> {
+    let pcm_bytes = 0u64
+    for w in wavs {
+        if w.len() > 44 { pcm_bytes += w.len() - 44 }
+    }
+    let out = std.bytes.Writer.with_capacity(44 + pcm_bytes)
+    let data_u32 = pcm_bytes.to_u32()
+    out.push_bytes(b"RIFF")
+    out.push_u32_le(36 + data_u32)
+    out.push_bytes(b"WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(24000)
+    out.push_u32_le(48000)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_bytes(b"data")
+    out.push_u32_le(data_u32)
+    for w in wavs {
+        if w.len() > 44 { out.push_bytes(w[44..]) }
+    }
+    out.into_vec()
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host
+        native.Apple
+        native.Security
+        native.Session
+        host.Hash = native.CommonHash
+        host.Http = native.URLSession
+        speech.Math
+        speech.Ort
+    } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let args = std.os.args()
+        if args.is_empty() { return 2 }
+        let mode = args[0]
+        try {
+            if mode == "packid" {
+                let out = std.bytes.Bytes.new()
+                out.push_str(speech.pack_id())
+                out.push_byte(10)
+                std.sys.Stdio.write_out(out)?
+                return 0u8
+            }
+            if mode == "style" {
+                let dir = args[1]
+                let v = parse_voice(args[2])
+                let ch = (std.num.parse_i64(args[3]) ?? 0).to_i32()
+                let data = speech.style_for(dir, v, ch)?
+                std.sys.Fs.write(args[4], data)?
+                return 0u8
+            }
+            if mode == "wav" {
+                let raw = std.sys.Fs.read(args[1])?
+                let r = std.bytes.Reader.new(raw)
+                let samples = Vec.with_capacity<f32>(raw.len() / 4)
+                while r.u32_le() is .Some(bits) { samples.push(std.f32.from_bits(bits)) }
+                let d = speech.Delivery {
+                    pace: (std.num.parse_f64(args[2]) ?? 1.0).to_f32()
+                    gain_db: (std.num.parse_f64(args[3]) ?? 0.0).to_f32()
+                    warmth: (std.num.parse_f64(args[4]) ?? 0.0).to_f32()
+                    brightness: (std.num.parse_f64(args[5]) ?? 0.0).to_f32()
+                    pause_ms: (std.num.parse_u64(args[6]) ?? 0).to_u32()
+                }
+                let w = speech.wav(samples, d)?
+                std.sys.Fs.write(args[7], w)?
+                return 0u8
+            }
+            if mode == "speak" {
+                let pack_dir = args[1]
+                let tsv_path = args[2]
+                let out_dir = args[3]
+                std.sys.Fs.make_dir_all(out_dir)?
+                let lines = std.sys.Fs.read_text(tsv_path)?.lines()
+                provide { speech.Speaker = speech.RealSpeaker(pack_dir, "speech/resources") } {
+                    let wavs: Vec<Vec<u8>> = []
+                    let keys = std.bytes.Bytes.new()
+                    let idx = 0u64
+                    for line in lines {
+                        if line.is_empty() { continue }
+                        let cols = line.split("\t")
+                        let t = speech.Take {
+                            text: cols[0].clone()
+                            voice: parse_voice(cols[1])
+                            design: speech.Design {
+                                warmth: (std.num.parse_i64(cols.get(5) ?? "0") ?? 0).to_i32()
+                                brightness: (std.num.parse_i64(cols.get(6) ?? "0") ?? 0).to_i32()
+                                character: (std.num.parse_i64(cols.get(7) ?? "0") ?? 0).to_i32()
+                            }
+                            pace: (std.num.parse_f64(cols[2]) ?? 1.0).to_f32()
+                            gain_db: (std.num.parse_f64(cols[3]) ?? 0.0).to_f32()
+                            pause_ms: (std.num.parse_u64(cols[4]) ?? 0).to_u32()
+                        }
+                        keys.push_str(speech.take_key(t))
+                        keys.push_byte(10)
+                        let w = speech.Speaker.speak(t)?
+                        std.sys.Fs.write("$out_dir/$idx.blood.wav", w)?
+                        wavs.push(move w)
+                        idx += 1
+                    }
+                    std.sys.Fs.write("$out_dir/keys.txt", keys.into_vec())?
+                    std.sys.Fs.write("$out_dir/passage.wav", concat_wavs(wavs))?
+                }
+                return 0u8
+            }
+            let e = speech.english("speech/resources")?
+            defer speech.close_english(move e)
+            let lines = std.sys.Fs.read_text(mode)?.lines()
+            let out = std.bytes.Bytes.new()
+            for s in lines {
+                out.push_str(speech.phonemes(e, s)?)
+                out.push_byte(10)
+            }
+            std.sys.Stdio.write_out(out)?
+            0u8
+        } catch {
+            speech.SpeechError.Damaged => 2u8
+            speech.SpeechError.Missing => 3u8
+            speech.SpeechError.Offline => 4u8
+            speech.SpeechError.Failed { .. } => 1u8
+            std.sys.IoError { .. } => 5u8
+            std.Malformed { .. } => 6u8
+        }
+    }
+}

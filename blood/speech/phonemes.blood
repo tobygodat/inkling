@@ -1,0 +1,317 @@
+namespace speech
+
+pub struct English { lex:Lexicon, model:Model, rules:Rules, tagger:Tagger }
+
+pub fn english(path:str) -> English needs { std.sys.Fs,std.sys.Random,native.Apple } fails { SpeechError } {
+    try {
+        let lex = Lexicon { gold:dictionary(std.sys.Fs.read("$path/misaki-us_gold.json")?)?,
+                            silver:dictionary(std.sys.Fs.read("$path/misaki-us_silver.json")?)? }
+        let model = checkpoint(std.sys.Fs.read("$path/g2p-en-us.safetensors")?)?
+        let tags = tagger(std.sys.Fs.read("$path/tagger-en.bin")?)?
+        let tokenizer = rules(std.sys.Fs.read("$path/spacy-en-tokenizer.json")?)?
+        English { lex,model,rules:tokenizer,tagger:tags }
+    } catch { std.sys.IoError { .. } | std.json.Bad { .. } => fail .Damaged, _ => ? }
+}
+pub fn close_english(move e:English) needs { native.Apple } {
+    for re in e.rules.regex { native.Apple.release(re) }
+}
+
+fn kind(c:std.text.Char) -> u64 {
+    if std.text.is_alphabetic(c) { 1 } else if c>=48 && c<=57 { 2 } else { 3 }
+}
+fn word_fallback(e:English,s:str) -> str needs { Math } {
+    let vowelless = for c in s.chars() {
+        if "aeiouyAEIOUY".contains(std.text.from_scalar(c)) { break false }
+    } else { true }
+    if vowelless && s.char_count()<=5 {
+        if spell(e.lex,s) is .Some(spelled) { return spelled }
+    }
+    neural(e.model,s)
+}
+fn fallback(e:English,s:str) -> str needs { Math } {
+    let plain = for c in s.chars() { if kind(c)!=1 && c!=39 && c!=45 { break false } } else { true }
+    if plain { return word_fallback(e,s) }
+    let i = 0u64
+    let result = ""
+    while i<s.len() {
+        let a = i
+        let ch = std.text.decode_char(s,i)
+        let k = if ch.c==39 { 1u64 } else { kind(ch.c) }
+        i += ch.len
+        while k!=3 && i<s.len() {
+            let next = std.text.decode_char(s,i)
+            if (if next.c==39 { 1u64 } else { kind(next.c) })!=k { break }
+            i += next.len
+        }
+        let run = s[a..i].clone()
+        if k==1 { result.push(word(e.lex,run,"NN",99.0,Context {}) ?? word_fallback(e,run)) }
+        else if k==2 {
+            let parts:Vec<str> = []
+            if run.len()>1 && run.starts_with("0") { read_digits(e.lex,mut parts,run,"") }
+            else {
+                let n = std.num.parse_u64(run) ?? return "❓"
+                extend(e.lex,mut parts,cardinal(n),"",true)
+            }
+            result.push(std.text.join(parts," "))
+        } else if run==":" || run=="." { result.push(run) }
+    }
+    result
+}
+fn normalize(s:str) -> str needs { native.Apple } {
+    if s.is_ascii() { return s.clone() }
+    let clean = s.replace("‘","'").replace("’","'")
+    if clean.is_ascii() { return clean }
+    let nfkc = native.text(native.get(native.string(clean),c"precomposedStringWithCompatibilityMapping"))
+    let result = ""
+    for c in nfkc.chars() {
+        let x = c.to_u64()
+        for z in [0x660u64,0x6f0,0x7c0,0x966,0x9e6,0xa66,0xae6,0xb66,0xbe6,0xc66,0xce6,0xd66] {
+            if x>=z && x<z+10 { x=x-z+48; break }
+        }
+        result.push_scalar(x.to_u32())
+    }
+    result
+}
+fn pronounce(l:Lexicon,t:Token,ctx:Context) -> Option<str> needs { native.Apple } {
+    let w = normalize(if t.alias.is_empty() { t.text } else { t.alias })
+    let s = if w==w.lower() { 99.0 } else if w==w.upper() { 2.0 } else { 0.5 }
+    if word(l,w,t.tag,s,ctx) is .Some(ps) {
+        let value = ps.clone()
+        if !t.currency.is_empty() { value.push(" "); value.push(count_unit(l,unit(t.currency),2)) }
+        return .Some(stress(value,t.stress))
+    }
+    if number(l,w,t) is .Some(ps) { return .Some(stress(ps,t.stress)) }
+    .None
+}
+fn context(ctx:Context,ps:str,t:Token) -> Context {
+    let v = ctx.vowel
+    for c in ps.chars() {
+        let x = std.text.from_scalar(c)
+        if VOWELS.contains(x) { v=1; break }
+        if "bdfhjklmnpstvwzðŋɡɹɾʃʒʤʧθ".contains(x) { v=0; break }
+        if PUNCT.contains(x) { v= -1; break }
+    }
+    Context { vowel:v,to:is_to(t.text,t.tag) }
+}
+
+fn merged(group:[Token]) -> Token {
+    let t = Token { text:"", head:group[0].head,space:group[group.len()-1].space }
+    let best = 0u64
+    let conflict = false
+    for tk in group {
+        t.text.push(tk.text)
+        let weight = 0u64
+        for c in tk.text.chars() { weight += if c==std.text.lower_char(c) { 1 } else { 2 } }
+        if weight>best { best=weight; t.tag=tk.tag.clone() }
+        if tk.stress!=99.0 {
+            if t.stress!=99.0 && t.stress!=tk.stress { conflict=true }
+            t.stress=tk.stress
+        }
+        if !tk.currency.is_empty() { t.currency=tk.currency.clone() }
+        t.flags.push(tk.flags)
+    }
+    if conflict { t.stress=99.0 }
+    t
+}
+fn junk(s:str) -> bool {
+    for c in s.chars() { if !JUNK.contains(std.text.from_scalar(c)) { return false } }
+    true
+}
+fn resolve(mut g:Vec<Token>) -> str {
+    let original = merged(g)
+    let split = original.text.contains(" ") || original.text.contains("/")
+    let code = 0u64
+    for c in original.text.chars() {
+        if JUNK.contains(std.text.from_scalar(c)) { continue }
+        if code!=0 && code!=kind(c) { split=true }
+        code=kind(c)
+    }
+    let order:Vec<(u64,u64,u64)> = []
+    let primaries = 0u64
+    for i in 0u64..g.len() {
+        let ps = g[i].ps ?? ""
+        if ps.is_empty() { continue }
+        let weight = 0u64
+        for c in ps.chars() { weight += if "AIOQWYʤʧ".contains(std.text.from_scalar(c)) { 2 } else { 1 } }
+        let primary = if ps.contains("ˈ") { 1u64 } else { 0u64 }
+        primaries += primary
+        order.push((primary,weight,i))
+    }
+    let n = order.len()
+    if !split && n>=2 {
+        if n==2 && g[order[0].2].text.char_count()==1 {
+            let j = order[1].2
+            g[j].ps = .Some(stress(g[j].ps ?? "",-0.5))
+        } else if primaries>(n+1)/2 {
+            order.sort()
+            for i in 0u64..n/2 {
+                let j = order[i].2
+                g[j].ps = .Some(stress(g[j].ps ?? "",-0.5))
+            }
+        }
+    }
+    let result = ""
+    for t in g {
+        let ps = t.ps ?? "❓"
+        if split && !result.is_empty() && !ps.is_empty() && !result.ends_with(" ") { result.push(" ") }
+        result.push(ps)
+    }
+    result
+}
+
+// Walk from the right to condition heteronyms and unstressed articles on
+// what follows. A failed compound falls through as one spelling.
+fn group_ps(e:English,mut g:Vec<Token>,mut ctx:Context) -> str needs { Math,native.Apple } fails { SpeechError } {
+    if g.len()==1 {
+        let t = g[0]
+        let ps = t.ps ?? pronounce(e.lex,t,ctx) ?? fallback(e,t.text)
+        ctx = context(ctx,ps,t)
+        return ps.clone()
+    }
+    let right = g.len()
+    let left = 0u64
+    let work = 0u64
+    while left<right {
+        work += right-left
+        if work>1000000 { fail unavailable() }
+        let t = merged(g[left..right])
+        if pronounce(e.lex,t,ctx) is .Some(p) {
+            ctx = context(ctx,p,t)
+            g[left].ps=.Some(p)
+            for j in left+1..right { g[j].ps=.Some("") }
+            right=left
+            left=0
+        } else if left+1<right { left+=1 }
+        else {
+            right-=1
+            if !junk(g[right].text) { return fallback(e,merged(g).text) }
+            g[right].ps=.Some("")
+            left=0
+        }
+    }
+    resolve(mut g)
+}
+
+fn annotate(mut t:Token,f:str,head:bool) {
+    if f.len()>=2 && ((f.starts_with("/") && f.ends_with("/")) || (f.starts_with("#") && f.ends_with("#"))) {
+        let end = f.len()
+        while end>1 && f.byte(end-1)==f.byte(0) { end-=1 }
+        if f.starts_with("#") { t.flags=f[1..end].clone() }
+        else { t.head=head; t.ps=.Some(if head { f[1..end].clone() } else { "" }) }
+    } else if f=="-0.5" || f=="+0.5" || f=="0.5" { t.stress=if f.starts_with("-") { -0.5 } else { 0.5 } }
+    else {
+        let num = if f.starts_with("+") { f[1..].clone() } else { f.clone() }
+        t.stress=(std.num.parse_i64(num) ?? 99).to_f64()
+    }
+}
+fn compact_len(s:str) -> u64 {
+    let n = 0u64
+    for c in s.chars() { if !std.text.is_whitespace(c) { n+=1 } }
+    n
+}
+fn preprocess(e:English,text:str) -> Vec<Token> needs { native.Apple } {
+    let s = text.trim_start()
+    let ranges:Vec<(u64,u64,str)> = []
+    let result = ""
+    let i = 0u64
+    let count = 0u64
+    for m in matches(e.rules.regex[5],s,false) {
+        let a = m.location
+        let b = a+m.length
+        let j = s.find_from("](",a) ?? continue
+        result.push(s[i..a])
+        count+=compact_len(s[i..a])
+        let inner = s[a+1..j].clone()
+        let len = compact_len(inner)
+        ranges.push((count,count+len,s[j+2..b-1].clone()))
+        result.push(inner)
+        count+=len
+        i=b
+    }
+    result.push(s[i..])
+    let tokens = tokenize(e.rules,e.tagger,result)
+    if ranges.is_empty() { return tokens }
+    let folded:Vec<Token> = []
+    let at = 0u64
+    let k = 0u64
+    for token in tokens {
+        let t = token.clone()
+        let n = compact_len(t.text)
+        while k<ranges.len() && at>=ranges[k].1 { k+=1 }
+        if n>0 && k<ranges.len() && at>=ranges[k].0 { annotate(mut t,ranges[k].2,at==ranges[k].0) }
+        at+=n
+        if !t.head && !folded.is_empty() {
+            let prev = folded.len()-1
+            if folded[prev].space { folded[prev].text.push(" ") }
+            folded[prev].text.push(t.text)
+            folded[prev].space=t.space
+        } else { folded.push(move t) }
+    }
+    folded
+}
+fn punctuation(tag:str,x:str) -> Option<str> {
+    if tag==":" && (x=="-" || x=="–") { return .Some("—") }
+    if x.is_ascii() && alpha(x) { return .None }
+    match tag {
+        "-LRB-" => .Some("("), "-RRB-" => .Some(")"), "\x60\x60"=>.Some("“"), "\"\""|"''"=>.Some("”"),
+        "."|","|":"|"$"|"#" => {
+            let p = ""
+            for c in x.chars() { if ";:,.!?—…\"“”".contains(std.text.from_scalar(c)) { p.push_char(c) } }
+            .Some(p)
+        }, _=>.None
+    }
+}
+fn retokenize(r:Rules,tokens:[Token]) -> Vec<Vec<Token>> needs { native.Apple } {
+    let words:Vec<Vec<Token>> = []
+    let money = ""
+    let join = false
+    for i in 0u64..tokens.len() {
+        let tk = tokens[i]
+        if tk.ps.is_some() { words.push([tk.clone()]); join=false; continue }
+        let parts = matches(r.regex[4],tk.text,false)
+        for j in 0u64..parts.len() {
+            let m = parts[j]
+            let a = m.location
+            let b = a+m.length
+            let t = tk.clone()
+            t.text=tk.text[a..b].clone()
+            t.space=tk.space && j+1==parts.len()
+            if tk.tag=="$" && !unit(t.text).is_empty() { money=t.text.clone(); t.ps=.Some("") }
+            else if punctuation(tk.tag,t.text) is .Some(ps) { t.ps=.Some(ps) }
+            else if !money.is_empty() {
+                if tk.tag!="CD" { money="" }
+                else if j+1==parts.len() && (i+1==tokens.len() || tokens[i+1].tag!="CD") { t.currency=money.clone() }
+            } else if j>0 && j+1<parts.len() && t.text=="2" && between_letters(tk.text,a,b) { t.alias="to" }
+            let solitary = t.ps.is_some() || !t.alias.is_empty()
+            let more = !solitary && !t.space
+            if join && !solitary { t.head=false; words[words.len()-1].push(move t) }
+            else { words.push([t]) }
+            join=more
+        }
+    }
+    words
+}
+pub fn phonemes(e:English,text:str) -> str needs { Math,native.Apple } fails { SpeechError } {
+    let pool = native.pool()
+    defer native.Apple.pop(pool)
+    let words = retokenize(e.rules,preprocess(e,text))
+    let ctx = Context {}
+    let pieces:Vec<str> = []
+    let i = words.len()
+    while i>0 {
+        i-=1
+        let last = words[i].len()-1
+        let space = words[i][last].space
+        let ps = group_ps(e,mut words[i],mut ctx)?
+        if space { ps.push(" ") }
+        pieces.push(move ps)
+    }
+    let result = ""
+    while !pieces.is_empty() { result.push(pieces.pop() ?? "") }
+    result.replace("ɾ","T").replace("ʔ","t")
+}
+
+fn unavailable() -> SpeechError {
+    SpeechError.Failed { message:"Couldn’t render this passage with the downloaded voice." }
+}
+fn between_letters(s:str,a:u64,b:u64) -> bool { let left=s[..a].clone(); let right=s[b..].clone(); alpha(suffix(left,1)) && alpha(prefix(right,1)) }

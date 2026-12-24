@@ -1,0 +1,58 @@
+namespace speech
+
+@derive(Copy, Eq, Show) pub enum Voice { System, Heart, Michael, Bella, Sarah, Fenrir, Inkling }
+@derive(Copy, Eq, Show) pub struct Design { warmth: i32 = 0, brightness: i32 = 0, character: i32 = 0 }
+@derive(Eq, Show) pub struct Take { text: str, voice: Voice, design: Design, pace: f32, gain_db: f32, pause_ms: u32 }
+@derive(Eq, Show) pub enum SpeechError { Missing, Damaged, Offline, Failed { message: str } }
+pub service Speaker {
+    fn installed() -> bool;
+    fn install() fails { SpeechError };      // the pinned pack, checked by SHA-256, staged then moved
+    fn remove() fails { SpeechError };
+    fn speak(t: Take) -> Vec<u8> fails { SpeechError };  // the same WAV as Swift
+    fn rest();                               // frees the model and caches; the caller waits 90 idle seconds, as Swift does
+}
+
+pub fn voice_id(v: Voice) -> str {
+    match v {
+        .System => "system", .Heart => "af_heart", .Michael => "am_michael",
+        .Bella => "af_bella", .Sarah => "af_sarah", .Fenrir => "am_fenrir", .Inkling => "inkling"
+    }
+}
+
+pub fn take_key(t: Take) -> str {
+    let d = t.design
+    "${voice_id(t.voice)}/${d.warmth}/${d.brightness}/${d.character}/${std.f32.to_bits(t.pace)}/${std.f32.to_bits(t.gain_db)}/${t.pause_ms}/${t.text}"
+}
+
+fn header(samples: u32) -> Vec<u8> {
+    let bytes = samples * 2
+    let w = std.bytes.Writer.with_capacity(bytes.to_u64() + 44)
+    w.push_bytes(b"RIFF")
+    w.push_u32_le(36 + bytes)
+    w.push_bytes(b"WAVEfmt ")
+    w.push_u32_le(16)
+    w.push_u16_le(1)
+    w.push_u16_le(1)
+    w.push_u32_le(24000)
+    w.push_u32_le(48000)
+    w.push_u16_le(2)
+    w.push_u16_le(16)
+    w.push_bytes(b"data")
+    w.push_u32_le(bytes)
+    w.into_vec()
+}
+
+pub layer FakeSpeaker: Speaker {
+    let ready: std.sync.Atomic<bool> = std.sync.Atomic.new(true)
+    fn installed() -> bool { ready.load(.SeqCst) }
+    fn install() { ready.store(true, .SeqCst) }
+    fn remove() { ready.store(false, .SeqCst) }
+    fn rest() {}
+    fn speak(t: Take) -> Vec<u8> fails { SpeechError } {
+        if !ready.load(.SeqCst) || t.voice == .System { fail .Missing }
+        let data = header(2400)
+        data.reserve(4800)
+        while data.len() < 4844 { data.push(0) }
+        data
+    }
+}

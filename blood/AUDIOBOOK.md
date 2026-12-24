@@ -23,10 +23,11 @@ pub service Speaker {
     fn install() fails { SpeechError };      // the pinned pack, checked by SHA-256, staged then moved
     fn remove() fails { SpeechError };
     fn speak(t: Take) -> Vec<u8> fails { SpeechError };  // the same WAV as Swift
+    fn rest();                               // frees the model and caches; the caller waits 90 idle seconds, as Swift does
 }
 ```
 
-`speech` provides the real layer and a fake one that returns a short silent WAV. Never call `speak` on the main thread.
+`speech` provides the real layer and a fake one that returns a short silent WAV. Never call `speak` or `rest` on the main thread: `rest` waits for a take in progress.
 
 ONNX Runtime is the one library that stays: it is a binary, like Apple's frameworks, reached through its C API.
 Everything Inkling or a crate does around it (pronunciation, tokens, style mixing, mastering, WAV) is Blood.

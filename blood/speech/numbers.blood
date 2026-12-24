@@ -1,0 +1,138 @@
+namespace speech
+
+// Only the words survive misaki's split on nonletters. Emit them directly,
+// retaining "and" for the inline & and n flags.
+const SMALL:[str;20] = ["zero","one","two","three","four","five","six","seven","eight","nine","ten","eleven","twelve","thirteen","fourteen","fifteen","sixteen","seventeen","eighteen","nineteen"]
+const TENS:[str;10] = ["","","twenty","thirty","forty","fifty","sixty","seventy","eighty","ninety"]
+const SCALE:[str;7] = ["","thousand","million","billion","trillion","quadrillion","quintillion"]
+fn cardinal(n:u64) -> Vec<str> {
+    if n==0 { return ["zero"] }
+    let words:Vec<str> = []
+    let base = 1000000000000000000u64
+    let i = 7u64
+    while i>0 {
+        i -= 1
+        let g = n/base%1000
+        base /= 1000
+        if g==0 { continue }
+        if !words.is_empty() && i==0 && g<100 { words.push("and") }
+        let x = g%100
+        if g>=100 {
+            words.push(SMALL[g/100].clone())
+            words.push("hundred")
+            if x>0 { words.push("and") }
+        }
+        if x>=20 { words.push(TENS[x/10].clone()) }
+        if x>0 && x<20 { words.push(SMALL[x].clone()) }
+        else if x%10>0 { words.push(SMALL[x%10].clone()) }
+        if i>0 { words.push(SCALE[i].clone()) }
+    }
+    words
+}
+fn ordinal(w:str) -> str {
+    match w {
+        "one"=>"first","two"=>"second","three"=>"third","five"=>"fifth","eight"=>"eighth","nine"=>"ninth","twelve"=>"twelfth",
+        _ => if w.ends_with("y") { cat(w[..w.len()-1],"ieth") } else { cat(w,"th") }
+    }
+}
+fn unit(currency:str) -> str {
+    match currency { "$"=>"dollar","£"=>"pound","€"=>"euro",_=>"" }
+}
+fn count_unit(l:Lexicon,w:str,n:u64) -> str {
+    let ctx = Context { vowel:0 }
+    if n==1 || w=="pence" { lookup(l,w,"",99.0,ctx) ?? "" }
+    else { inflected(l,cat(w,"s"),"",99.0,ctx) ?? "" }
+}
+fn extend(l:Lexicon,mut out:Vec<str>,words:[str],flags:str,first:bool) {
+    for i in 0u64..words.len() {
+        let w = words[i]
+        if w=="and" && !flags.contains("&") {
+            if flags.contains("n") && !out.is_empty() { out[out.len()-1].push("ən") }
+        } else if first && i==0 && words.len()>1 && w=="one" && flags.contains("a") { out.push("ə") }
+        else { out.push(lookup(l,w,"",if w=="point" { -2.0 } else { 99.0 },Context { vowel:0 }) ?? "") }
+    }
+}
+fn read_digits(l:Lexicon,mut out:Vec<str>,w:str,flags:str) {
+    for i in 0u64..w.len() { extend(l,mut out,cardinal((w.byte(i)-48).to_u64()),flags,false) }
+}
+fn number(l:Lexicon,raw:str,t:Token) -> Option<str> {
+    let w = raw.clone()
+    let end = ""
+    for e in ["ing","'d","ed","'s","st","nd","rd","th","s"] {
+        if w.ends_with(e) { end=e.clone(); w=w[..w.len()-e.len()].clone(); break }
+    }
+    let out:Vec<str> = []
+    if t.head && w.starts_with("-") { out.push(l.gold.get("minus") ?? ""); w=w[1..].clone() }
+    let clean = w.replace(",","")
+    if !digits(clean.replace(".","")) { return .None }
+    let parts = clean.split(".")
+    let a = parts[0]
+    let b = parts.get(1) ?? ""
+    let ord = end=="st" || end=="nd" || end=="rd" || end=="th"
+    let flags = t.flags
+    let major = unit(t.currency)
+    if parts.len()==1 && ord && digits(w) {
+        let n = std.num.parse_u64(a) ?? return .None
+        let words = cardinal(n)
+        words[words.len()-1] = ordinal(words[words.len()-1])
+        extend(l,mut out,words,flags,true)
+    } else if out.is_empty() && digits(w) && w.len()==4 && major.is_empty() {
+        let n = std.num.parse_u64(w) ?? 0
+        let hi = n/100
+        let lo = n%100
+        let words = cardinal(n)
+        if hi>0 && !(hi%10==0 && lo<10) {
+            words = cardinal(hi)
+            if lo==0 { words.push("hundred") }
+            else {
+                if lo<10 { words.push("oh") }
+                for v in cardinal(lo) { words.push(v.clone()) }
+            }
+        }
+        extend(l,mut out,words,flags,true)
+    } else if !t.head && parts.len()==1 {
+        if a.starts_with("0") || a.len()>3 { read_digits(l,mut out,a,flags) }
+        else if a.len()==3 && !a.ends_with("00") {
+            read_digits(l,mut out,a[..1],flags)
+            if a.byte(1)==48 { out.push("O") }
+            extend(l,mut out,cardinal(std.num.parse_u64(a[1..]) ?? 0),flags,false)
+        } else { extend(l,mut out,cardinal(std.num.parse_u64(a) ?? 0),flags,true) }
+    } else if parts.len()>2 || !t.head {
+        for i in 0u64..parts.len() {
+            let p = parts[i]
+            if p.is_empty() { continue }
+            if p.starts_with("0") || (p.len()!=2 && nonzero_tail(p)) { read_digits(l,mut out,p,flags) }
+            else { extend(l,mut out,cardinal(std.num.parse_u64(p) ?? return .None),flags,i==0) }
+        }
+    } else if !major.is_empty() && b.len()<3 {
+        let high = if a.is_empty() { 0u64 } else { std.num.parse_u64(a) ?? return .None }
+        let low = std.num.parse_u64(b) ?? 0
+        if high>0 || low==0 {
+            extend(l,mut out,cardinal(high),flags,true)
+            out.push(count_unit(l,major,high))
+        }
+        if low>0 {
+            if high>0 { out.push(lookup(l,"and","",99.0,Context { vowel:0 }) ?? "") }
+            extend(l,mut out,cardinal(low),flags,high==0)
+            out.push(count_unit(l,if major=="pound" { "pence" } else { "cent" },low))
+        }
+    } else {
+        let words:Vec<str> = []
+        if !a.is_empty() {
+            words = cardinal(std.num.parse_u64(a) ?? return .None)
+            if ord && parts.len()==1 { words[words.len()-1] = ordinal(words[words.len()-1]) }
+        }
+        let j = b.len()
+        if !a.is_empty() { while j>0 && b.byte(j-1)==48 { j-=1 } }
+        if j>0 {
+            words.push("point")
+            for k in 0u64..j { words.push(SMALL[(b.byte(k)-48).to_u64()].clone()) }
+        }
+        extend(l,mut out,words,flags,true)
+    }
+    if out.is_empty() { return .None }
+    let ps = std.text.join(out," ")
+    if end.is_empty() || ord { return .Some(ps) }
+    ending(ps,end)
+}
+fn nonzero_tail(p:str) -> bool { for i in 1u64..p.len() { if p.byte(i)!=48 { return true } }; false }
