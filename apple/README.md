@@ -7,7 +7,34 @@
 - **Appearance** separates the app’s light or dark appearance from the paper for each page. Reading and writing follow the iPhone’s text size. The size controls adjust the saved base size and display the actual point size on this phone. Swipe up in the reader’s sheet to reach the progress options.
 - **Tap the reading position** for time spent on that title, progress, the original article link and highlights. Tap a highlight to return to it. Archive an article here without marking it finished, or choose **Finish & archive** at the end. An accidental archive from Inbox has an **Undo** action. Archived articles also offer **Bring back to Inbox** in the reader.
 - **Profile → Reading activity** shows a rolling seven-day window. Touch or slide across the chart to inspect a day. Tap a title to reopen it. Long-press Reading activity in Profile to pin it to the tab bar. The streak counts consecutive days that meet the current goal, or at least one minute each when the goal is off. Yesterday’s streak stays active while today is in progress. Changing the goal recalculates the streak for past days and keeps all recorded reading time.
-- **Ask** is the round button in the middle of the tabs, on every screen. In an article or a book it opens with shortcuts to summarize the article or current chapter and recap what came before the first visible line. In a draft it offers to fix the grammar, find a word or draft the next line. Select words for **Explain** or **Ask**. The + adds books and articles to the question. The keyboard stays hidden until you tap the field. The × clears the question. The down arrow closes Ask and keeps your draft. Listen remains available on Mac.
+- **Ask** is the round button in the middle of the tabs, on every screen. In an article or a book it opens with shortcuts to summarize the article or current chapter and recap what came before the first visible line. In a draft it offers to fix the grammar, find a word or draft the next line. Select words for **Explain** or **Ask**. The + adds books and articles to the question. The keyboard stays hidden until you tap the field. The × clears the question. The down arrow closes Ask and keeps your draft.
+
+## Listening on Mac and iPhone
+
+Use **Listen** in a book or article to start at the current line. Select text and choose **Listen** to start at a particular word. Skip ahead or back, pause, or scroll away to look something up. Choose **Follow** to return to the spoken passage.
+
+On iPhone, hold **Listen** for **Voice and speed** or tap the speed while listening. On Mac, click the waveform. The system voice works immediately. **Download English voices** fetches about 95 MB once from Hugging Face and selects Heart. You can also choose Michael, Bella, Sarah, Fenrir or Inkling, a blend of Heart and Bella. Speed ranges from 0.75× to 2×.
+
+The default is a single narrator. Inkling varies the pace and spacing for dialogue, paragraph breaks and nearby cues. The English voices also respond to short passages in italics or bold.
+
+- **Voice design** lets you adjust warmth, brightness and character. Hear a sample, then choose **Use voice**. Give the design a name to keep it in **Saved voices**. **Reset** restores the original sound and keeps named designs.
+- **Character voices** switches on a cast for just this book. Assign a voice to a name or let Inkling choose. The narrator reads dialogue tags and lines without a clear speaker. Attribution works best with explicit English tags such as “said Finn.”
+- **Pronunciations** applies across this device’s library, including with the system voice. Enter a whole word or phrase under **As written**, enter a sound spelling under **Say it like**, and listen before saving. For example, use *Caoimhe* and *Keeva*. Select a saved entry to edit it. The page and your highlights keep the original spelling.
+- **Book audio** prepares a book or article locally while connected to power. Pause to keep progress, resume later or cancel to delete the partial copy. Finished sections play automatically, even while the rest is waiting. Changing speed keeps the recording. Changes to the text, narrator, cast or pronunciations can require a new copy. Non-Latin passages use the system voice during playback.
+
+Keep Inkling running on an awake Mac. On iPhone, keeping the reader app open is the most reliable way to finish. iOS decides when to grant background time. Preparation saves its place separately from your bookmark and yields to listening, Low Power Mode, heat and low storage. Allow about 173 MB per hour. Inkling caps prepared audio at 4 GiB across books and reserves 2 GiB of disk space.
+
+Listening keeps text, voice settings and audio on this device. Only the fixed voice pack needs a download. **Remove downloaded voices** asks before deleting the model and prepared audio. It keeps saved designs, casts and pronunciations.
+
+### Silent offline checks
+
+After `apple/core.sh`, set `INKLING_KOKORO_FIXTURES` to a folder containing just the six public files named in `NarrationEngine.swift`. The tests verify the pinned pack and synthesize and decode real audio without system playback. The full charging journeys use isolated copies of the pack.
+
+```sh
+swift test --package-path apple/InklingCore
+apple/snap.sh mac 'listeningFollowsThePassage()' 'offlineListening()' 'voiceControls()' 'sameCastAfterSeekingAndReflow()' 'longFormSeekingPreservesWordsAndStress()' 'audiobookRendering()'
+apple/snap.sh iphone "$UDID" testListeningFollowsThePassage testAudiobookSettings testChargingBook
+```
 
 ## Sources and Library
 

@@ -14,12 +14,16 @@ use inkling_books::{self as books, BookId, Entry, Format, Highlight, Position};
 mod ask;
 mod documents;
 mod look;
+#[cfg(target_vendor = "apple")]
+mod kokoro;
+mod narration;
 mod review;
 mod sync;
 
 pub use ask::{AnswerListener, AnswerSession, AnswerState, AskAbout, Citation, Conversation, Turn};
 pub use documents::{DocInfo, DocumentStore, document_title};
 pub use look::{Colors, Look, Looks, Tone, faces};
+pub use narration::{NarrationPhrase, NarrationSpan, narration_phrases, narration_reading};
 pub use review::{
     AiEngine, AiProvider, AskKind, ChangeDecision, ReviewChange, ReviewSegment, ReviewSession,
     ReviewStats, RevisionListener, RevisionSnapshot, RevisionState, TextEdit,
@@ -287,6 +291,16 @@ impl Library {
             library.add(&upgrade)?;
         }
         Ok(book.into())
+    }
+
+    /// A background render must never reparse a book, move its place, or promote
+    /// it in Keep Reading. A newer parse is picked up when the reader opens it.
+    pub fn narration_book(&self, id: String) -> Result<Book, InklingError> {
+        let (dir, id) = {
+            let library = self.lock();
+            (library.dir().to_path_buf(), known(&library, id)?)
+        };
+        Ok(books::library::load(&dir, &id)?.into())
     }
 
     /// Restoring artwork can use the original saved page. A synced article

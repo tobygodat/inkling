@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import ImageIO
 import InklingCore
@@ -24,6 +25,8 @@ nonisolated struct Rendered: @unchecked Sendable {
     let runs: [Run]
     /// The pictures, in the order they come.
     var pictures: [Picture] = []
+    /// Stable across reflows. Include markup, since styling can change word stress.
+    var narrationID: String = ""
 
     struct Run {
         let chapter: Int
@@ -188,7 +191,8 @@ nonisolated struct Rendered: @unchecked Sendable {
             }
         }
         copy.endEditing()
-        return Rendered(text: copy, chapters: chapters, prose: prose, titles: titles, runs: runs, pictures: pictures)
+        return Rendered(text: copy, chapters: chapters, prose: prose, titles: titles, runs: runs, pictures: pictures,
+                        narrationID: narrationID)
     }
 }
 
@@ -250,9 +254,14 @@ nonisolated struct Renderer {
     static func render(_ book: Book, set: Typesetting, folder: URL, byline: String?) -> Rendered {
         var renderer = Renderer(set: set, folder: folder, byline: byline)
         let titles = book.chapters.map(\.label)
+        var identity = SHA256()
         var spans: [NSRange] = []
         var prose: [NSRange] = []
         for (index, chapter) in book.chapters.enumerated() {
+            for content in [chapter.title ?? "", chapter.label, chapter.text] {
+                identity.update(data: Data("\(content.utf8.count):".utf8))
+                identity.update(data: Data(content.utf8))
+            }
             let start = renderer.out.length
             renderer.chapter(index, chapter, in: book)
             prose.append(NSRange(location: renderer.proseStart, length: renderer.out.length - renderer.proseStart))
@@ -265,9 +274,13 @@ nonisolated struct Renderer {
                 renderer.finishLine()
                 #endif
             }
-            spans.append(NSRange(location: start, length: renderer.out.length - start))
+            // Checkpoints count UTF-16 units, including skipped bylines and controls.
+            let length = renderer.out.length - start
+            identity.update(data: Data("\(length):".utf8))
+            spans.append(NSRange(location: start, length: length))
         }
-        return Rendered(text: renderer.out, chapters: spans, prose: prose, titles: titles, runs: renderer.runs, pictures: renderer.pictures)
+        return Rendered(text: renderer.out, chapters: spans, prose: prose, titles: titles, runs: renderer.runs, pictures: renderer.pictures,
+                        narrationID: identity.finalize().base64)
     }
 
     #if os(iOS)
@@ -295,12 +308,12 @@ nonisolated struct Renderer {
     /// The link at a book's end on iPhone: it marks completion without archiving.
     static let finish = URL(string: "inkling-finish:")!
 
-    #if os(macOS)
     /// Narration skips the reader's navigation controls.
     static func isOwn(_ link: URL) -> Bool {
         chapter(of: link) != nil || link == done || link == finish
     }
-    #else
+
+    #if os(iOS)
     /// Markdown may come from an untrusted page. Only URLs generated here can
     /// perform reader actions such as moving to another passage or a note.
     static func destination(_ raw: String) -> URL? {
@@ -334,7 +347,9 @@ nonisolated struct Renderer {
         let document = Document(parsing: markdown)
         let opensWithHeading = document.child(at: 0) is Heading
         if !opensWithHeading, let title = chapter.title, book.chapters.count > 1 {
+            let start = out.length
             append(title + "\n", attributes(font: font(size: set.size * 1.35, weight: .semibold), color: set.palette.ink, paragraph: paragraph(before: 0, after: set.size * 0.9, lineHeight: 1.25)))
+            mark(.narrationHeading, from: start)
         }
         proseStart = out.length
         for block in document.children { self.block(block, indent: 0) }
@@ -405,7 +420,9 @@ nonisolated struct Renderer {
             let style = isTitle
                 ? paragraph(indent: indent, before: 0, after: titleGap, lineHeight: 1.16, size: set.titleSize)
                 : paragraph(indent: indent, before: set.size * 1.5, after: set.size * 0.6, lineHeight: 1.3)
+            let start = out.length
             inlines(heading, base, style)
+            mark(.narrationHeading, from: start)
             if isTitle {
                 titled = true
                 if let byline {
@@ -415,7 +432,9 @@ nonisolated struct Renderer {
                     #else
                     let style = paragraph(before: 0, after: set.size * 1.9, lineHeight: 1.4)
                     #endif
+                    let start = out.length
                     append(byline + "\n", attributes(font: interface(size: size), color: set.palette.muted, paragraph: style))
+                    mark(.narrationSkip, from: start)
                     proseStart = out.length
                 }
             }
@@ -470,9 +489,11 @@ nonisolated struct Renderer {
         let size = set.size * 0.82
         let style = self.paragraph(indent: indent, before: notes == 0 ? set.size * 1.6 : 0, after: set.size * 0.5, lineHeight: set.lineHeight * 0.92, hanging: size * 1.6, size: size)
         notes += 1
+        let start = out.length
         append(label + "\t", attributes(font: font(size: size), color: set.palette.link, paragraph: style))
         dropping = prefix
         inlines(paragraph, Style(size: size, color: set.palette.muted), style)
+        mark(.narrationSkip, from: start)
     }
 
     /// The label of a footnote's definition and how many bytes its `[^n]: ` takes.
@@ -539,12 +560,11 @@ nonisolated struct Renderer {
         case let code as InlineCode:
             style.code = true
             append(code.code, attributes(style, paragraph))
-        case is Emphasis:
-            style.italic.toggle()
+        case is Emphasis, is Strong:
+            let start = out.length
+            if markup is Emphasis { style.italic.toggle() } else { style.weight = .semibold }
             for child in markup.children { inline(child, style, paragraph) }
-        case is Strong:
-            style.weight = .semibold
-            for child in markup.children { inline(child, style, paragraph) }
+            if out.length - start <= 30 { mark(.narrationStress, from: start) }
         case is Strikethrough:
             style.strike = true
             for child in markup.children { inline(child, style, paragraph) }
@@ -593,6 +613,7 @@ nonisolated struct Renderer {
             let offset = string.utf8.distance(from: string.startIndex, to: at)
             if !words.isEmpty { append(words, attributes(style, paragraph), bytes: bytes.map { $0.lowerBound + offset..<$0.lowerBound + offset + words.utf8.count }) }
             var mark = attributes(font: font(size: style.size * 0.64), color: set.palette.link, paragraph: paragraph)
+            mark[.narrationSkip] = true
             mark[.baselineOffset] = ((attributes(style, paragraph)[.baselineOffset] as? CGFloat) ?? 0) + style.size * 0.36
             #if os(iOS)
             if let label = Int(match.output.1) {
@@ -608,6 +629,10 @@ nonisolated struct Renderer {
     }
 
     // MARK: Text
+
+    private func mark(_ key: NSAttributedString.Key, from start: Int) {
+        out.addAttribute(key, value: true, range: NSRange(location: start, length: out.length - start))
+    }
 
     private mutating func append(_ string: String, _ attributes: [NSAttributedString.Key: Any], source: SourceRange? = nil) {
         let bytes = source.flatMap { source in byte(source.lowerBound).flatMap { lower in byte(source.upperBound).flatMap { $0 >= lower ? lower..<$0 : nil } } }

@@ -2,12 +2,17 @@ import SwiftUI
 
 @main
 struct InklingApp: App {
-    @State private var shelf = Shelf.launch()
+    @State private var shelf: Shelf
     @State private var navigator = Navigator()
+    @Environment(\.scenePhase) private var phase
+    private let bookAudio: BookAudio
     @AppStorage("appearance") private var appearance = Appearance.system
 
     init() {
         Fonts.register()
+        let library = Shelf.launch()
+        _shelf = State(initialValue: library)
+        bookAudio = BookAudio(shelf: library)
         #if os(iOS)
         FrameProbe.startIfAsked()
         // One appearance for every bar state, so the reader's `toolbarColorScheme` materializing its
@@ -37,6 +42,7 @@ struct InklingApp: App {
             AppRoot(shelf: shelf, navigator: navigator)
         }
         .defaultSize(width: 1280, height: 800)
+        .onChange(of: phase, initial: true) { bookAudio.changed(phase) }
         .commands { InklingCommands(shelf: shelf, navigator: navigator) }
 
         Settings {
@@ -50,6 +56,7 @@ struct InklingApp: App {
         WindowGroup {
             AppRoot(shelf: shelf, navigator: navigator)
         }
+        .onChange(of: phase, initial: true) { bookAudio.changed(phase) }
         #endif
     }
 }
