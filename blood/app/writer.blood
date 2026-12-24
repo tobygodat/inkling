@@ -3,6 +3,7 @@ namespace app
 pub fn writer_mount(root: native.Obj) needs { native.Apple } {
     let db = store(root)
     let page = box(db,node(db,"detail"),"writer.page")
+    native.put(db,"writer.gate",native.make(c"NSMutableDictionary"))
     let editor = native.send(writer_class(),c"textViewUsingTextLayoutManager:",native.num(1))
     native.put(db,"writer.editor",editor)
     quote_layout(root,editor)
@@ -99,32 +100,83 @@ pub fn writer_mount(root: native.Obj) needs { native.Apple } {
     }
 }
 
-pub fn writer_body(db: native.Obj) -> Option<str> needs { native.Apple } {
-    let string = native.get(native.get(node(db,"writer.editor"),c"textStorage"),c"string")
+pub fn nsstring_utf8(string: native.Obj) -> Option<str> needs { native.Apple } {
+    if string == native.nil() { return .None }
     let data = native.send(string,c"dataUsingEncoding:",native.num(4))
     if data == native.nil() { return .None }
     .Some(std.text.from_utf8(native.bytes(data)) ?? return .None)
 }
 
+pub fn writer_snapshot(db: native.Obj) -> native.Obj needs { native.Apple } {
+    let string = native.get(native.get(node(db,"writer.editor"),c"textStorage"),c"string")
+    if string == native.nil() { return native.nil() }
+    native.Apple.auto(native.get(string,c"copy"))
+}
+
+pub fn writer_body(db: native.Obj) -> Option<str> needs { native.Apple } {
+    nsstring_utf8(native.get(native.get(node(db,"writer.editor"),c"textStorage"),c"string"))
+}
+
+priv fn set_writer_title(db: native.Obj, title: str) needs { native.Apple } {
+    if native.phone() { return }
+    if native.text(node(db,"writer.titleText")) == title { return }
+    let s = native.string(title)
+    native.put(db,"writer.titleText",s)
+    text(node(db,"writer.title"),s)
+}
+
 priv fn status_line(db: native.Obj, body: str, saved: bool) needs { native.Apple } {
     let count = draft_words(body)
     save(db,"writer.count",count.to_f64())
-    text(node(db,"writer.title"),native.string(draft_title(body)))
+    set_writer_title(db,draft_title(body))
     writer_status(db,if saved { "Saved" } else { "Couldn’t save" })
 }
 
 priv fn writer_status(db: native.Obj, state: str) needs { native.Apple } {
     let count = value(db,"writer.count").to_u64()
     let line = if count == 1 { "$state · 1 word" } else { "$state · $count words" }
+    if native.text(node(db,"writer.statusLine")) == line { return }
+    let s = native.string(line)
+    native.put(db,"writer.statusLine",s)
     let v = node(db,"writer.status")
-    text(v,native.string(line))
+    text(v,s)
     native.identify(v,"writing-status",line)
+}
+
+priv struct DraftRowUpdate { id: str, title: str, excerpt: str, time: str }
+
+priv fn update_draft_row(db: native.Obj, row: DraftRowUpdate) -> bool needs { native.Apple } {
+    for i in 0u64..native.get(node(db,"items2"),c"count").bits() {
+        let item = entry(db,2,i)
+        if native.text(node(item,"id")) == row.id {
+            let moved = i != 0 && value(db,"tab") == 2.0 && value(db,"selection") == i.to_f64()
+            let changed = moved
+                || native.text(node(item,"title")) != row.title
+                || native.text(node(item,"excerpt")) != row.excerpt
+                || native.text(node(item,"writer.day")) != "Today"
+            if !row.time.is_empty() { native.put(item,"writer.time",native.string(row.time)) }
+            native.put(item,"writer.day",native.string("Today"))
+            native.put(item,"title",native.string(row.title))
+            native.put(item,"excerpt",native.string(row.excerpt))
+            if moved {
+                let items = node(db,"items2")
+                let _ = native.msg_two(items,native.Apple.sel(c"insertObject:atIndex:"),item,native.nil())
+                native.set(items,c"removeObjectAtIndex:",native.num(i+1))
+                save(db,"selection",0.0)
+            }
+            if changed { save(db,"dirty",1.0) }
+            return changed
+        }
+    }
+    false
 }
 
 /// Cancel only our own timers. The delayed selectors run on the same main
 /// thread as text storage. A successful synchronous flush makes them no-ops.
 pub fn writer_dirty(root: native.Obj) needs { native.Apple } {
     let db = store(root)
+    save(db,"writer.rev",value(db,"writer.rev")+1.0)
+    save(db,"writer.countGen",value(db,"writer.countGen")+1.0)
     if value(db,"writer.dirty") == 0.0 || node(db,"writer.pending") != native.nil() {
         writer_status(db,"Editing")
         forget(db,"writer.notice")
@@ -139,18 +191,172 @@ pub fn writer_dirty(root: native.Obj) needs { native.Apple } {
     }
 }
 
-pub fn writer_count(db: native.Obj) needs { native.Apple } {
+/// Snapshot an immutable copy of the text on the main thread and count words
+/// off the main thread; ignore stale replies after newer edits or a save.
+pub fn writer_count(root: native.Obj) needs { native.Apple, Events } {
+    let db = store(root)
     if value(db,"writer.dirty") == 0.0 { return }
-    let .Some(body) = writer_body(db) else { return }
-    save(db,"writer.count",draft_words(body).to_f64())
-    text(node(db,"writer.title"),native.string(draft_title(body)))
-    writer_status(db,"Editing")
+    let snap = writer_snapshot(db)
+    if snap == native.nil() { return }
+    let gen = value(db,"writer.countGen") + 1.0
+    save(db,"writer.countGen",gen)
+    let job = native.make(c"NSMutableDictionary")
+    native.put(job,"root",root)
+    native.put(job,"writer.kind",native.string("count"))
+    native.put(job,"writer.body",snap)
+    save(job,"writer.countGen",gen)
+    native.Apple.post(native.Apple.background(0,0),native.Apple.retain(job),Events.writer_worker())
 }
 
-pub fn writer_save(db: native.Obj) needs { Library,native.Apple } {
-    // Never end an input method's session on its timer. Save the same visible
-    // text Swift pulls from TextKit, including provisional input on a pause.
-    let _ = writer_flush(db)
+/// Never end an input method's session on its timer. Snapshot the immutable
+/// visible text (including provisional IME text) and write under the shared
+/// index lock off the main thread.
+pub fn writer_save(root: native.Obj) needs { native.Apple, Events } {
+    let db = store(root)
+    if node(db,"writer.disk") == native.nil() { return }
+    if composing(node(db,"writer.editor")) && value(db,"writer.dirty") == 0.0 {
+        save(db,"writer.rev",value(db,"writer.rev")+1.0)
+        save(db,"writer.dirty",1.0)
+    }
+    if value(db,"writer.dirty") == 0.0 { return }
+    if value(db,"writer.saving") != 0.0 {
+        save(db,"writer.savingAgain",1.0)
+        return
+    }
+    let dir = directory(db)
+    if dir.is_empty() { return }
+    let snap = writer_snapshot(db)
+    if snap == native.nil() { return }
+    let rev = value(db,"writer.rev")
+    if rev <= value(db,"writer.savedRev") {
+        rev = value(db,"writer.savedRev") + 1.0
+        save(db,"writer.rev",rev)
+    }
+    save(db,"writer.saving",1.0)
+    save(db,"writer.savingAgain",0.0)
+    let job = native.make(c"NSMutableDictionary")
+    native.put(job,"root",root)
+    native.put(job,"directory",node(db,"directory"))
+    native.put(job,"writer.kind",native.string("save"))
+    native.put(job,"writer.id",node(db,"writer.id"))
+    native.put(job,"writer.base",node(db,"writer.disk"))
+    native.put(job,"writer.body",snap)
+    native.put(job,"writer.gate",node(db,"writer.gate"))
+    save(job,"writer.rev",rev)
+    save(job,"writer.epoch",value(db,"writer.epoch"))
+    native.Apple.post(native.Apple.background(0,0),native.Apple.retain(job),Events.writer_worker())
+}
+
+@c_fn("ink_writer_worker")
+pub fn writer_worker(move job: native.Obj) {
+    provide { Services, native.Apple, Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        if native.text(node(job,"writer.kind")) == "count" {
+            if nsstring_utf8(node(job,"writer.body")) is .Some(body) {
+                save(job,"writer.words",draft_words(body).to_f64())
+                native.put(job,"writer.title",native.string(draft_title(body)))
+                save(job,"writer.ok",1.0)
+            }
+        } else {
+            writer_bg_save(job)
+        }
+        native.post(job,Events.writer_done())
+    }
+}
+
+priv fn read_reply_state(db: native.Obj) -> WriterReplyState needs { native.Apple } {
+    WriterReplyState {
+        epoch: value(db,"writer.epoch").to_u64(),
+        rev: value(db,"writer.rev").to_u64(),
+        saved_rev: value(db,"writer.savedRev").to_u64(),
+        count_gen: value(db,"writer.countGen").to_u64(),
+        saving: value(db,"writer.saving") != 0.0,
+        saving_again: value(db,"writer.savingAgain") != 0.0,
+        dirty: value(db,"writer.dirty") != 0.0,
+        failed: node(db,"writer.pending") != native.nil(),
+        id: native.text(node(db,"writer.id")),
+        words: value(db,"writer.count").to_u64(),
+        status: if value(db,"writer.dirty") == 0.0 { "Saved" } else if node(db,"writer.pending") != native.nil() { "Couldn’t save" } else { "Editing" },
+    }
+}
+
+@c_fn("ink_writer_done")
+pub fn writer_done(move job: native.Obj) {
+    provide { Services, native.Apple, Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        let root = node(job,"root")
+        let db = store(root)
+        if db == native.nil() { return }
+        let st = read_reply_state(db)
+        if native.text(node(job,"writer.kind")) == "count" {
+            if value(job,"writer.ok") == 0.0 { return }
+            if !apply_count_reply(mut st,value(job,"writer.countGen").to_u64(),value(job,"writer.words").to_u64()) { return }
+            save(db,"writer.count",st.words.to_f64())
+            set_writer_title(db,native.text(node(job,"writer.title")))
+            writer_status(db,st.status)
+            return
+        }
+        let ok = value(job,"writer.ok") != 0.0
+        let forked = value(job,"writer.forked") != 0.0
+        let key = native.text(node(job,"writer.key"))
+        let outcome: BackgroundOutcome = if value(job,"writer.stale") != 0.0 { .Stale }
+            else if ok { .Saved { key: key.clone(), forked } }
+            else { .Failed }
+        let effect = apply_save_reply(
+            mut st,
+            value(job,"writer.epoch").to_u64(),
+            value(job,"writer.rev").to_u64(),
+            value(job,"writer.words").to_u64(),
+            outcome,
+        )
+        if effect == .Ignored { return }
+        save(db,"writer.saving",if st.saving { 1.0 } else { 0.0 })
+        save(db,"writer.savingAgain",if st.saving_again { 1.0 } else { 0.0 })
+        save(db,"writer.savedRev",st.saved_rev.to_f64())
+        save(db,"writer.dirty",if st.dirty { 1.0 } else { 0.0 })
+        if ok {
+            native.put(db,"writer.disk",node(job,"writer.body"))
+            let title = native.text(node(job,"writer.title"))
+            let excerpt = native.text(node(job,"writer.excerpt"))
+            let list_changed = false
+            if forked {
+                native.put(db,"writer.id",native.string(st.id))
+                native.put(db,"writer.notice",native.string("The original changed. Saved your edits in a separate draft."))
+                draft_items(db,directory(db))
+                select_draft(db,st.id)
+                list_changed = true
+            } else {
+                list_changed = update_draft_row(db,DraftRowUpdate { id: st.id.clone(), title: title.clone(), excerpt, time: native.text(node(job,"writer.time")) })
+            }
+            if value(db,"tab") == 2.0 { native.put(db,"content",node(db,"writer.disk")) }
+            sync_soon(db)
+            if !st.dirty {
+                forget(db,"writer.pending")
+                save(db,"writer.count",st.words.to_f64())
+                set_writer_title(db,title)
+                writer_status(db,st.status)
+                hidden(node(db,"writer.retry"),true)
+            }
+            if forked {
+                refresh(root,false)
+            } else if !native.phone() && list_changed && value(db,"tab") == 2.0 {
+                // Only rebind the Mac draft list when title, excerpt, day or order changed.
+                index_rows(db,2)
+                render_rows(root,true)
+            }
+        } else if st.failed {
+            native.put(db,"writer.pending",node(job,"writer.body"))
+            save(db,"writer.count",st.words.to_f64())
+            set_writer_title(db,native.text(node(job,"writer.title")))
+            writer_status(db,st.status)
+            hidden(node(db,"writer.retry"),false)
+        }
+        if effect == .SaveAgain { writer_save(root) }
+    }
 }
 
 /// Ending a draft or starting a review must leave the input method behind
@@ -158,6 +364,7 @@ pub fn writer_save(db: native.Obj) needs { Library,native.Apple } {
 pub fn writer_leave(db: native.Obj) -> bool needs { Library,native.Apple } {
     let editor = node(db,"writer.editor")
     if composing(editor) {
+        save(db,"writer.rev",value(db,"writer.rev")+1.0)
         save(db,"writer.dirty",1.0)
         let _ = native.get(editor,c"unmarkText")
     }
@@ -170,28 +377,18 @@ pub fn writer_flush(db: native.Obj) -> bool needs { Library,native.Apple } {
     if node(db,"writer.disk") == native.nil() { return value(db,"writer.dirty") == 0.0 }
     if composing(node(db,"writer.editor")) { save(db,"writer.dirty",1.0) }
     if value(db,"writer.dirty") == 0.0 { return true }
-    let .Some(body) = writer_body(db) else { return false }
-    native.put(db,"writer.pending",native.string(body))
+    let snap = writer_snapshot(db)
+    let .Some(body) = nsstring_utf8(snap) else { return false }
+    native.put(db,"writer.pending",snap)
     let ok = Library.writer(db,.Save)
+    save(db,"writer.countGen",value(db,"writer.countGen")+1.0)
     status_line(db,body,ok)
     if ok {
+        save(db,"writer.savedRev",value(db,"writer.rev"))
         save(db,"writer.dirty",0.0)
         forget(db,"writer.pending")
         let id = native.text(node(db,"writer.id"))
-        for i in 0u64..native.get(node(db,"items2"),c"count").bits() {
-            let item = entry(db,2,i)
-            if native.text(node(item,"id")) == id {
-                draft_metadata(item,body)
-                if i != 0 && value(db,"tab") == 2.0 && value(db,"selection") == i.to_f64() {
-                    let items = node(db,"items2")
-                    let _ = native.msg_two(items,native.Apple.sel(c"insertObject:atIndex:"),item,native.nil())
-                    native.set(items,c"removeObjectAtIndex:",native.num(i+1))
-                    save(db,"selection",0.0)
-                }
-                save(db,"dirty",1.0)
-                break
-            }
-        }
+        let _ = update_draft_row(db,DraftRowUpdate { id, title: draft_title(body), excerpt: draft_excerpt(body), time: "" })
         if value(db,"tab") == 2.0 { native.put(db,"content",node(db,"writer.disk")) }
     }
     hidden(node(db,"writer.retry"),ok)
@@ -229,6 +426,8 @@ pub fn writer_event(root: native.Obj, cmd: native.Obj) needs { Library,native.Ap
 }
 
 pub fn writer_replace(db: native.Obj, body: str, external: bool) needs { native.Apple,Library } {
+    writer_bump_epoch(db)
+    save(db,"writer.countGen",value(db,"writer.countGen")+1.0)
     let editor = node(db,"writer.editor")
     save(db,"writer.styling",1.0)
     native.set(editor,if native.phone() { c"setText:" } else { c"setString:" },native.string(body))
@@ -238,9 +437,13 @@ pub fn writer_replace(db: native.Obj, body: str, external: bool) needs { native.
     save(db,"writer.styling",0.0)
     restyle(db,body)
     if external {
+        save(db,"writer.rev",value(db,"writer.rev")+1.0)
         save(db,"writer.dirty",1.0)
         let _ = writer_flush(db)
-    } else { status_line(db,body,true) }
+    } else {
+        save(db,"writer.savedRev",value(db,"writer.rev"))
+        status_line(db,body,true)
+    }
 }
 
 pub fn writer_nav(db: native.Obj, item: native.Obj, page: bool) needs { native.Apple } {
@@ -349,6 +552,9 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
             save(db,"review.version",1.0)
         }
         forget(db,"writer.disk")
+        writer_bump_epoch(db)
+        save(db,"writer.countGen",value(db,"writer.countGen")+1.0)
+        save(db,"writer.savedRev",value(db,"writer.rev"))
         native.put(db,"writer.id",native.string(id))
         if item == native.nil() { forget(db,"writer.item") } else { native.put(db,"writer.item",item) }
         if item != native.nil() && Library.writer(db,.Load) {
