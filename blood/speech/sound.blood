@@ -1,0 +1,221 @@
+// Kokoro tokenizer, style rows/mixing, and 24 kHz mastering + WAV output.
+// Ports ffi/src/kokoro.rs (encode, style_row) and ffi/src/kokoro/sound.rs.
+namespace speech
+
+pub struct Delivery {
+    pace: f32 = 1.0
+    gain_db: f32 = 0.0
+    warmth: f32 = 0.0
+    brightness: f32 = 0.0
+    pause_ms: u32 = 0
+}
+
+// Index in the ONNX export's tokenizer.json. Underscores mark unused IDs.
+// Leave a boundary token on each side and never truncate the end of a sentence.
+const VOCAB: str = "$;:,.!?__—…\"()“” \u{0303}ʣʥʦʨᵝꭧAI_____O_Q_ST__W_Yᵊabcdef_hijklmnopqrstuvwxyzɑɐɒæ__βɔɕç_ɖðʤə_ɚɛɜ__ɟ_ɡ______ɥ_ɨɪʝ______ɯɰŋɳɲɴø_ɸθœ__ɹ_ɾɻ_ʁɽʂʃʈʧ_ʊʋ_ʌɣɤ_χʎ___ʒʔ_______ˈˌː___ʰ_ʲ____↓_→↗↘___ᵻ"
+
+pub fn encode(phones: str) -> Vec<i64> {
+    let ids: Vec<i64> = [0]
+    for c in phones.chars() {
+        if c == 95 || c == 36 { continue }
+        let id = 0u64
+        for v in VOCAB.chars() {
+            if v == c {
+                ids.push(id.to_i64())
+                break
+            }
+            id += 1
+        }
+    }
+    ids.push(0)
+    ids
+}
+
+pub fn style_row(voice: [u8], length: u64) -> Vec<f32> fails { SpeechError } {
+    // Each voice contains one 256-float embedding for each unpadded input length.
+    if length < 1 || length > 510 || voice.len() != 510 * 1024 {
+        fail unavailable()
+    }
+    let start = (length - 1) * 1024
+    let r = std.bytes.Reader.new(voice[start..start + 1024])
+    let out = Vec.with_capacity<f32>(256)
+    while r.u32_le() is .Some(bits) {
+        out.push(std.f32.from_bits(bits))
+    }
+    out
+}
+
+pub fn mix_styles(first: [u8], second: [u8], amount: f32) -> Vec<u8> fails { SpeechError } {
+    if first.len() != 510 * 1024 || second.len() != 510 * 1024 {
+        fail unavailable()
+    }
+    let w = std.bytes.Writer.with_capacity(510 * 1024)
+    let ra = std.bytes.Reader.new(first)
+    let rb = std.bytes.Reader.new(second)
+    let keep = 1.0f32 - amount
+    while ra.u32_le() is .Some(ab) {
+        let bb = rb.u32_le() ?? 0u32
+        let a = std.f32.from_bits(ab)
+        let b = std.f32.from_bits(bb)
+        w.push_u32_le(std.f32.to_bits(a * keep + b * amount))
+    }
+    w.into_vec()
+}
+
+const MS: u64 = 24
+const HEAD: u64 = 30 * MS
+const TAIL: u64 = 60 * MS
+const BLOCK: u64 = 4 * MS
+const PI: f32 = 3.14159265358979323846f32
+
+fn finite(x: f32) -> bool {
+    (std.f32.to_bits(x) & 0x7f800000u32) != 0x7f800000u32
+}
+
+fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn amplitude(db: f32) -> f32 needs { Math } {
+    Math.pow(10.0, db / 20.0)
+}
+
+// First-order shelf with a trapezoidal integrator. Complementary low and high
+// bands sum back to the unmodified sample at neutral gain.
+fn shelf(mut samples: Vec<f32>, hz: f32, db: f32, bass: bool) needs { Math } {
+    if db == 0.0 { return }
+    let g = Math.tan(PI * hz / 24000.0)
+    let coefficient = g / (1.0 + g)
+    let amount = amplitude(db) - 1.0
+    let state = 0.0f32
+    for i in 0u64..samples.len() {
+        let x = samples[i]
+        let change = (x - state) * coefficient
+        let low = state + change
+        state = low + change
+        samples[i] = x + amount * (if bass { low } else { x - low })
+    }
+}
+
+fn energy(block: [f32]) -> f32 {
+    let sum = 0.0f32
+    for x in block { sum += x * x }
+    sum / block.len().to_f32()
+}
+
+// Ignore pauses when estimating level. Correct only part of the difference
+// between takes, never the dynamics within a line or a directed quiet moment.
+fn level(samples: [f32]) -> f32 needs { Math } fails { SpeechError } {
+    let sum = 0.0f32
+    let count = 0u64
+    let step = 10 * MS
+    let i = 0u64
+    while i < samples.len() {
+        let j = if i + step < samples.len() { i + step } else { samples.len() }
+        let power = energy(samples[i..j])
+        if power > 0.0001 {
+            sum += power
+            count += 1
+        }
+        i = j
+    }
+    if count == 0 { fail unavailable() }
+    let rms = std.f32.sqrt(sum / count.to_f32())
+    clamp_f32(Math.pow(0.094 / rms, 0.7), 0.67, 1.5)
+}
+
+fn finish(x: f32) -> i16 needs { Math } {
+    // Unity through the body of the signal, a smooth knee on unusually hot
+    // peaks, and a little over 1 dB of headroom before PCM quantization.
+    let ax = if x < 0.0 { -x } else { x }
+    let value = if ax > 0.65 {
+        let sign = if x < 0.0 { -1.0f32 } else { 1.0f32 }
+        sign * (0.65 + 0.23 * Math.tanh((ax - 0.65) / 0.23))
+    } else { x }
+    Math.round(value * 32767.0).to_i16()
+}
+
+pub fn wav(samples: [f32], delivery: Delivery) -> Vec<u8> needs { Math } fails { SpeechError } {
+    if !finite(delivery.gain_db) || !finite(delivery.warmth) || !finite(delivery.brightness) {
+        fail unavailable()
+    }
+    for s in samples {
+        if !finite(s) { fail unavailable() }
+    }
+    // A low-energy fricative can start well before the first vowel peak. Keep
+    // the whole active block plus a safety margin, on both sides of the take.
+    let thresh = 0.001f32 * 0.001f32
+    let first = 0u64
+    let found = false
+    let i = 0u64
+    while i < samples.len() {
+        let j = if i + BLOCK < samples.len() { i + BLOCK } else { samples.len() }
+        if energy(samples[i..j]) >= thresh {
+            first = i
+            found = true
+            break
+        }
+        i = j
+    }
+    if !found { fail unavailable() }
+
+    let end = samples.len()
+    let r = samples.len()
+    while r > 0 {
+        let a = if r > BLOCK { r - BLOCK } else { 0u64 }
+        if energy(samples[a..r]) >= thresh {
+            end = r
+            break
+        }
+        r = a
+    }
+
+    let start = if first > HEAD { first - HEAD } else { 0u64 }
+    let stop = if end + TAIL < samples.len() { end + TAIL } else { samples.len() }
+    let clip = Vec.with_capacity<f32>(stop - start)
+    for idx in start..stop { clip.push(samples[idx]) }
+
+    // A quiet delivery loses a little presence, as when a reader lowers
+    // their voice. Use the directed level, never the recording's loudness.
+    // The narrator and the listener's chosen blend stay the same.
+    let quiet = clamp_f32(-delivery.gain_db - 1.0, 0.0, 1.0)
+    shelf(mut clip, 275.0, 4.5 * clamp_f32(delivery.warmth, -1.0, 1.0) + quiet * 0.8, true)
+    shelf(mut clip, 3400.0, 4.0 * clamp_f32(delivery.brightness, -1.0, 1.0) - quiet * 0.6, false)
+    let gain = level(clip)? * amplitude(clamp_f32(delivery.gain_db, -3.0, 3.0))
+
+    // Put the pause in the buffer itself. It scales with playback speed and
+    // survives a lock, a pause, or a chapter read back from disk.
+    let pause_clamped = if delivery.pause_ms > 2000 { 2000u64 } else { delivery.pause_ms.to_u64() }
+    let want_pad = pause_clamped * MS
+    let padding = if want_pad > HEAD + TAIL { want_pad - HEAD - TAIL } else { 0u64 }
+    let total = clip.len() + padding
+    let w = std.bytes.Writer.with_capacity(44 + total * 2)
+    let data_bytes = (total * 2).to_u32()
+    w.push_bytes(b"RIFF")
+    w.push_u32_le(36 + data_bytes)
+    w.push_bytes(b"WAVEfmt ")
+    w.push_u32_le(16)
+    w.push_u16_le(1)
+    w.push_u16_le(1)
+    w.push_u32_le(24000)
+    w.push_u32_le(48000)
+    w.push_u16_le(2)
+    w.push_u16_le(16)
+    w.push_bytes(b"data")
+    w.push_u32_le(data_bytes)
+
+    let fade_len = (5 * MS).to_f32()
+    let last_idx = clip.len() - 1
+    for k in 0u64..clip.len() {
+        let rev = last_idx - k
+        let edge = if k < rev { k } else { rev }
+        let t = clamp_f32(edge.to_f32() / fade_len, 0.0, 1.0)
+        let fade = t * t * (3.0 - 2.0 * t)
+        let pcm = finish(clip[k] * gain * fade)
+        w.push_u16_le(pcm.to_u16())
+    }
+    for k in 0u64..padding {
+        w.push_u16_le(0)
+    }
+    w.into_vec()
+}
