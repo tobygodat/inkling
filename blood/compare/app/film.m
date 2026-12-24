@@ -74,9 +74,9 @@ static void save(NSBitmapImageRep *rep, NSString *name) {
                 [NSApp sendAction:@selector(searchChanged:) to:root from:nil];
             } else if ([step isEqual:@"hover"] || [step isEqual:@"press"] || [step isEqual:@"row1"]) {
                 NSButton *row = db[@"row1"];
-                if ([step isEqual:@"hover"]) [row mouseEntered:[NSEvent new]];
-                else if ([step isEqual:@"press"]) [row highlight:YES];
-                else { [row highlight:NO]; [row sendAction:row.action to:row.target]; [row mouseExited:[NSEvent new]]; }
+                if ([step isEqual:@"hover"]) [row.cell mouseEntered:[NSEvent new]];
+                else if ([step isEqual:@"press"]) [row.cell highlight:YES withFrame:row.bounds inView:row];
+                else { [row.cell highlight:NO withFrame:row.bounds inView:row]; [row sendAction:row.action to:row.target]; [row.cell mouseExited:[NSEvent new]]; }
             } else if ([step isEqual:@"night"]) act(225);
             else if ([step isEqual:@"paper"]) act(221);
             else if ([step isEqual:@"use"]) act(412);
