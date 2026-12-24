@@ -1,0 +1,1578 @@
+/// Whole-book audio rendering host, shared RealSpeaker/FakeSpeaker engine worker,
+/// 90-second idle model release (`rest`), power monitor, and iOS background task scheduling.
+///
+/// Concurrency invariants:
+/// - Main thread NEVER touches disk or blocks on coordinator/speech locks.
+/// - One dedicated serial background thread runs file-touching coordinator commands
+///   (`restore`, `start`, `pause`, `resume`, `cancel`, `remove`, `remove_all`) on its own `coord.share()`.
+/// - A separate background worker thread runs `run_worker()` on its own `coord.share()`.
+/// - One dedicated speech thread owns the single `speech.RealSpeaker` (or `FakeSpeaker` when
+///   `INKLING_SILENT_SPEECH=1`), keeping the ONNX model loaded across takes and freeing it via
+///   `Speaker.rest()` after 90 idle seconds.
+/// - On macOS, `NSProcessInfo.beginActivityWithOptions:0x00EFFFFF` (`NSActivityUserInitiatedAllowingIdleSystemSleep`)
+///   is held while a book is open for rendering, keeping App Nap away without blocking idle sleep.
+namespace app
+
+pub extern service BookAudioEvents {
+    @c_symbol("ink_book_bg_launch") fn bg_launch() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_book_bg_expire") fn bg_expire() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+    @c_symbol("ink_book_bg_trans_expire") fn bg_trans_expire() -> std.ffi.CFn<fn(native.Obj) -> ()>;
+}
+
+// ---------------------------------------------------------------------------
+// Shared speech + Apple helper channel (connects pure-Blood shareable layers
+// and voice_jobs to the single RealSpeaker/FakeSpeaker worker thread)
+// ---------------------------------------------------------------------------
+
+priv enum SpeechCmd {
+    Installed { reply: std.sync.Sink<bool> }
+    Install { reply: std.sync.Sink<bool> }
+    Remove { reply: std.sync.Sink<bool> }
+    Rest
+    Speak { take: speech.Take, reply: std.sync.Sink<Option<Vec<u8>>> }
+    BeginActivity { reply: std.sync.Sink<u64> }
+    EndActivity { token_id: u64 }
+    FreeSpace { path: str, reply: std.sync.Sink<Option<i64>> }
+    ExcludeBackup { path: str }
+    ProtectDir { path: str }
+    Shutdown
+}
+
+priv fn send_speech_cmd(tx: std.sync.Shared<std.sync.Channel<SpeechCmd>>, move cmd: SpeechCmd) -> bool {
+    let ok = tx.with { ch =>
+        match ch.try_send(move cmd) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood shareable layers for rendering.Coordinator
+// ---------------------------------------------------------------------------
+
+priv layer ChanBookStorage(tx: std.sync.Shared<std.sync.Channel<SpeechCmd>>): rendering.Storage {
+    fn free_space(path: str) -> Option<i64> {
+        let ch = std.sync.Channel.new<Option<i64>>(1)
+        let sent = send_speech_cmd(tx, .FreeSpace { path: path.clone(), reply: ch.sink() })
+        let ans: Option<i64> = if sent {
+            try { ch.recv()? } catch { std.sync.ChannelClosed => .None }
+        } else { .None }
+        std.sync.Channel.release(move ch)
+        ans
+    }
+    fn exclude_from_backup(path: str) fails { std.sys.IoError } {
+        let _ = send_speech_cmd(tx, .ExcludeBackup { path: path.clone() })
+    }
+    fn protect_directory(path: str) fails { std.sys.IoError } {
+        let _ = send_speech_cmd(tx, .ProtectDir { path: path.clone() })
+    }
+}
+
+priv struct PureProfile {
+    narrator_voice: speech.Voice = .Heart
+    narrator_design: speech.Design = speech.Design {}
+    cast_enabled: bool = false
+    cast_parts: Map<str, str> = Map.new<str, str>()
+    cast_aliases: Map<str, str> = Map.new<str, str>()
+    cast_leads: Vec<str> = []
+    readings: Map<str, str> = Map.new<str, str>()
+    profile_json: str = ""
+}
+
+priv struct PureOpenedBook {
+    book_id: str
+    text_id: str
+    doc: markup.RenderedDoc
+    idx: markup.Utf16Index
+    chapter_starts: Vec<u64>
+    chapter_lens: Vec<u64>
+    activity_token: u64
+}
+
+priv struct PureBookSourceState {
+    next_handle: u64 = 1
+    open_books: Map<u64, PureOpenedBook> = Map.new<u64, PureOpenedBook>()
+}
+
+priv fn pure_has_non_latin(s: str) -> bool {
+    // Check UTF-8 scalars outside ASCII/Latin-1/Latin Extended blocks (non-Latin letters).
+    let bs = std.bytes.of_str(s)
+    let i = 0u64
+    let n = bs.len()
+    while i < n {
+        let b = bs[i].to_u32()
+        if b < 0x80u32 { i += 1; continue }
+        let cp = 0u32
+        let step = 1u64
+        if (b & 0xE0u32) == 0xC0u32 && i + 1 < n {
+            cp = ((b & 0x1Fu32) << 6) | (bs[i + 1].to_u32() & 0x3Fu32)
+            step = 2
+        } else if (b & 0xF0u32) == 0xE0u32 && i + 2 < n {
+            cp = ((b & 0x0Fu32) << 12) | ((bs[i + 1].to_u32() & 0x3Fu32) << 6) | (bs[i + 2].to_u32() & 0x3Fu32)
+            step = 3
+        } else if (b & 0xF8u32) == 0xF0u32 && i + 3 < n {
+            cp = ((b & 0x07u32) << 18) | ((bs[i + 1].to_u32() & 0x3Fu32) << 12) | ((bs[i + 2].to_u32() & 0x3Fu32) << 6) | (bs[i + 3].to_u32() & 0x3Fu32)
+            step = 4
+        }
+        i += step
+        // Greek, Cyrillic, Hebrew, Arabic, Devanagari, CJK, Hangul, Kana, etc.
+        if (cp >= 0x0370u32 && cp <= 0x1DFFu32) || (cp >= 0x3040u32 && cp <= 0xD7AFu32) {
+            return true
+        }
+    }
+    false
+}
+
+/// Pure-Blood `BookSource`: reopens a book from `books.library` without moving the bookmark,
+/// renders via `markup.render_book`, cuts segments via `books.narration_reading`, and holds
+/// macOS `beginActivity` while the book is open for rendering.
+priv layer PureBookSource(
+    data_dir: str,
+    is_phone: bool,
+    profile_box: std.sync.Shared<std.sync.Mutex<PureProfile>>,
+    books_state: std.sync.Shared<std.sync.Mutex<PureBookSourceState>>,
+    tx: std.sync.Shared<std.sync.Channel<SpeechCmd>>,
+): rendering.BookSource needs { std.sys.Fs, std.sys.Random } {
+    fn open(book_id: str) -> Option<u64> {
+        if !reader_valid_id(book_id) || data_dir.is_empty() { return .None }
+        let lib_dir = "$data_dir/library"
+        let lib = open_library(lib_dir) ?? return .None
+        let id = books.book.BookId.new(book_id)
+        let book = lib.load(id) ?? return .None
+        if book.chapters.is_empty() { return .None }
+        let entry_mins = if lib.entry(id) is .Some(e) { e.words / 220u64 } else { 0u64 }
+        let doc = reader_render(lib_dir, book, entry_mins, is_phone) ?? return .None
+        let idx = markup.Utf16Index.build(doc.text)
+        let spans: Vec<markup.Utf16Range> = []
+        let starts: Vec<u64> = []
+        let lens: Vec<u64> = []
+        for i in 0u64..doc.chapters.len() {
+            let r = idx.range_to_utf16(doc.text, doc.chapters[i])
+            spans.push(r)
+            starts.push(r.location)
+            lens.push(r.length)
+        }
+        let text_id = voice_narration_id(book, spans.view_of())
+        let act_tok = 0u64
+        if !is_phone {
+            let ch = std.sync.Channel.new<u64>(1)
+            if send_speech_cmd(tx, .BeginActivity { reply: ch.sink() }) {
+                act_tok = try { ch.recv()? } catch { std.sync.ChannelClosed => 0u64 }
+            }
+            std.sync.Channel.release(move ch)
+        }
+        let h = std.sync.Shared.with_mutex(books_state) { mut st =>
+            let handle = st.next_handle
+            st.next_handle += 1
+            st.open_books.insert(handle, PureOpenedBook {
+                book_id: book_id.clone(),
+                text_id,
+                doc,
+                idx,
+                chapter_starts: starts,
+                chapter_lens: lens,
+                activity_token: act_tok,
+            })
+            handle
+        }
+        .Some(h)
+    }
+
+    fn close(handle: u64) {
+        let act_tok = std.sync.Shared.with_mutex(books_state) { mut st =>
+            if st.open_books.remove(handle) is .Some(ob) { ob.activity_token } else { 0u64 }
+        }
+        if act_tok != 0 {
+            let _ = send_speech_cmd(tx, .EndActivity { token_id: act_tok })
+        }
+    }
+
+    fn info(handle: u64) -> Option<rendering.BookInfo> {
+        let prof_json = std.sync.Shared.with_mutex(profile_box) { p => p.profile_json.clone() }
+        let meta: Option<(str, str, u64)> = std.sync.Shared.with_mutex(books_state) { st =>
+            if st.open_books.get_view(handle) is .Some(ob) {
+                .Some((ob.book_id.clone(), ob.text_id.clone(), ob.chapter_lens.len()))
+            } else { .None }
+        }
+        let .Some((book_id, text_id, ch_count)) = meta else { return .None }
+        let fp = if prof_json.is_empty() { text_id } else { voice_fingerprint_raw(prof_json, text_id) }
+        .Some(rendering.BookInfo { book_id, fingerprint: fp, chapter_count: ch_count })
+    }
+
+    fn chapter_length(handle: u64, chapter: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(books_state) { st =>
+            if st.open_books.get_view(handle) is .Some(ob) && chapter < ob.chapter_lens.len() {
+                .Some(ob.chapter_lens[chapter])
+            } else { .None }
+        }
+    }
+
+    fn next(handle: u64, chapter: u64, offset: u64) -> Option<rendering.RenderPiece> {
+        let prof = std.sync.Shared.with_mutex(profile_box) { p =>
+            PureProfile {
+                narrator_voice: p.narrator_voice,
+                narrator_design: p.narrator_design,
+                cast_enabled: p.cast_enabled,
+                cast_parts: p.cast_parts.clone(),
+                cast_aliases: p.cast_aliases.clone(),
+                cast_leads: p.cast_leads.clone(),
+                readings: p.readings.clone(),
+                profile_json: p.profile_json.clone(),
+            }
+        }
+        let slice_data: Option<(str, str, str, u64, u64, u64, bool)> = std.sync.Shared.with_mutex(books_state) { st =>
+            let .Some(ob) = st.open_books.get_view(handle) else { return .None }
+            if chapter >= ob.chapter_lens.len() { return .None }
+            let ch_start = ob.chapter_starts[chapter]
+            let ch_len = ob.chapter_lens[chapter]
+            if offset >= ch_len { return .None }
+            let abs = ch_start + offset
+            let ch_end = ch_start + ch_len
+            let total = ob.idx.utf16_length()
+            // Find the current line containing `abs`, capped to 2048 UTF-16 units.
+            let b_abs = ob.idx.to_utf8(ob.doc.text, abs)
+            let bytes = std.bytes.of_str(ob.doc.text)
+            let line_b_start = b_abs
+            while line_b_start > 0 && bytes[line_b_start - 1] != '\n' { line_b_start -= 1 }
+            let line_b_end = b_abs
+            while line_b_end < bytes.len() && bytes[line_b_end] != '\n' { line_b_end += 1 }
+            let win_start = ob.idx.to_utf16(ob.doc.text, line_b_start)
+            let line_end_u16 = ob.idx.to_utf16(ob.doc.text, line_b_end)
+            let win_end = std.num.min(ch_end, std.num.min(line_end_u16, win_start + 2048))
+            if abs >= win_end {
+                // On a newline or empty line; step past it.
+                let step_end = std.num.min(ch_end, abs + 1)
+                return .Some(("", "", "", step_end - ch_start, ch_start, ch_len, false))
+            }
+            let b0 = ob.idx.to_utf8(ob.doc.text, win_start)
+            let b1 = ob.idx.to_utf8(ob.doc.text, win_end)
+            let b_before = ob.idx.to_utf8(ob.doc.text, if win_start >= 480 { win_start - 480 } else { 0 })
+            let b_after = ob.idx.to_utf8(ob.doc.text, std.num.min(total, win_end + 480))
+            // Check if this line is a heading or skipped paragraph.
+            let is_heading = false
+            let is_skip = false
+            for s in ob.doc.styles.view_of() {
+                if s.range.end <= b0 || s.range.start >= b1 { continue }
+                match s.paragraph {
+                    .Title { .. } | .Heading { .. } | .ChapterTitle => is_heading = true
+                    .Byline | .Footnote { .. } | .NextChapter | .DoneAction | .FinishAction => is_skip = true
+                    _ => ()
+                }
+            }
+            if is_skip {
+                let after_line = std.num.min(ch_end, win_end + 1)
+                return .Some(("", "", "", after_line - ch_start, ch_start, ch_len, false))
+            }
+            let text_s = ob.doc.text[b0..b1].clone()
+            let bef_s = ob.doc.text[b_before..b0].clone()
+            let aft_s = ob.doc.text[b1..b_after].clone()
+            .Some((text_s, bef_s, aft_s, win_start, ch_start, ch_len, is_heading))
+        }
+        let .Some((text_s, bef_s, aft_s, win_start, ch_start, ch_len, is_heading)) = slice_data else { return .None }
+        if text_s.is_empty() {
+            // `win_start` holds the next offset past blank/skipped line.
+            let next_off = win_start
+            if next_off <= offset { next_off = std.num.min(ch_len, offset + 1) }
+            if next_off >= ch_len { return .None }
+            return PureBookSource.next(handle, chapter, next_off)
+        }
+        let uses_cast = prof.cast_enabled && prof.narrator_voice != .System
+        let phrases = books.narration_reading(text_s, bef_s, aft_s, uses_cast, prof.readings)
+        let abs = ch_start + offset
+        let count = phrases.len()
+        for i in 0u64..count {
+            let ph = phrases[i]
+            if ph.spans.is_empty() { continue }
+            let first = ph.spans[0]
+            let last = ph.spans[ph.spans.len() - 1]
+            let seg_loc = win_start + first.start.to_u64()
+            let seg_end = win_start + last.end.to_u64()
+            if seg_end <= abs { continue }
+            let pause = ph.pause_ms
+            if is_heading && i + 1 == count && pause < 820 { pause = 820 }
+            let v = if ph.speaker is .Some(sp) {
+                voice_part_pure(prof.cast_enabled, prof.cast_parts, prof.cast_aliases, prof.cast_leads.view_of(), sp, prof.narrator_voice)
+            } else { prof.narrator_voice }
+            let design = if v == prof.narrator_voice { prof.narrator_design } else { speech.Design {} }
+            let take = speech.Take { text: ph.spoken.clone(), voice: v, design, pace: ph.pace, gain_db: ph.gain_db, pause_ms: pause }
+            let key = speech.take_key(take)
+            let next_off = if seg_end > ch_start { std.num.min(ch_len, seg_end - ch_start) } else { std.num.min(ch_len, offset + 1) }
+            if next_off <= offset { next_off = std.num.min(ch_len, offset + 1) }
+            let needs_sys = v == .System || pure_has_non_latin(ph.spoken)
+            if needs_sys {
+                return .Some(rendering.RenderPiece { key, next_offset: next_off, needs_synthesis: false, payload: "" })
+            }
+            let payload = "${speech.voice_id(v)}|${design.warmth}|${design.brightness}|${design.character}|${std.f32.to_bits(take.pace)}|${std.f32.to_bits(take.gain_db)}|${take.pause_ms}|${take.text}"
+            return .Some(rendering.RenderPiece { key, next_offset: next_off, needs_synthesis: true, payload })
+        }
+        let after_win = std.num.min(ch_len, (win_start + 1) - ch_start)
+        let advance_to = std.num.max(offset + 1, after_win)
+        if advance_to >= ch_len { return .None }
+        PureBookSource.next(handle, chapter, advance_to)
+    }
+}
+
+priv fn parse_take_payload(payload: str) -> Option<speech.Take> {
+    let parts: Vec<str> = []
+    let bytes = std.bytes.of_str(payload)
+    let start = 0u64
+    let i = 0u64
+    while i < bytes.len() && parts.len() < 7 {
+        if bytes[i] == '|' {
+            parts.push(payload[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if parts.len() != 7 { return .None }
+    let text_part = payload[start..payload.len()].clone()
+    let v = voice_named(parts[0])
+    let w = (std.num.parse_i64(parts[1]) ?? 0i64).to_i32()
+    let b = (std.num.parse_i64(parts[2]) ?? 0i64).to_i32()
+    let c = (std.num.parse_i64(parts[3]) ?? 0i64).to_i32()
+    let pace_bits = std.num.parse_u64(parts[4]) ?? std.f32.to_bits(1.0f32).to_u64()
+    let gain_bits = std.num.parse_u64(parts[5]) ?? 0u64
+    let pause = (std.num.parse_u64(parts[6]) ?? 0u64).to_u32()
+    .Some(speech.Take {
+        text: text_part,
+        voice: v,
+        design: speech.Design { warmth: w, brightness: b, character: c },
+        pace: std.f32.from_bits(pace_bits.to_u32()),
+        gain_db: std.f32.from_bits(gain_bits.to_u32()),
+        pause_ms: pause,
+    })
+}
+
+priv layer ChanBookSynthesizer(tx: std.sync.Shared<std.sync.Channel<SpeechCmd>>): rendering.Synthesizer {
+    fn synthesize(_book_id: str, piece: rendering.RenderPiece, cancel: rendering.CancelFlag) -> Vec<u8> fails { rendering.SynthError } {
+        if cancel.is_cancelled() { fail rendering.SynthError { message: "cancelled" } }
+        let .Some(take) = parse_take_payload(piece.payload) else {
+            fail rendering.SynthError { message: "invalid take" }
+        }
+        let ch = std.sync.Channel.new<Option<Vec<u8>>>(1)
+        let sent = send_speech_cmd(tx, .Speak { take, reply: ch.sink() })
+        let res: Option<Vec<u8>> = if sent {
+            try { ch.recv()? } catch { std.sync.ChannelClosed => .None }
+        } else { .None }
+        std.sync.Channel.release(move ch)
+        match move res {
+            .Some(wav) => wav
+            .None => fail rendering.SynthError { message: "synthesis failed" }
+        }
+    }
+}
+
+priv layer FlagBookObserver(wake: std.sync.Shared<std.sync.WaitFlag>): rendering.Observer {
+    fn changed() {
+        wake.with { f => f.notify_all() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single speech worker loop (owns RealSpeaker or FakeSpeaker + Apple helpers)
+// ---------------------------------------------------------------------------
+
+priv fn speech_handle_apple_cmd(cmd: SpeechCmd, activities: native.Obj, mut next_act: u64) -> bool needs { native.Apple, speech.Speaker } {
+    match move cmd {
+        .Installed { reply } => {
+            let _ = reply.try_send(speech.Speaker.installed())
+            std.sync.Sink.release(move reply)
+            true
+        }
+        .Install { reply } => {
+            let ok = try { speech.Speaker.install()?; true } catch { _ => false }
+            let _ = reply.try_send(ok)
+            std.sync.Sink.release(move reply)
+            true
+        }
+        .Remove { reply } => {
+            let ok = try { speech.Speaker.remove()?; true } catch { _ => false }
+            let _ = reply.try_send(ok)
+            std.sync.Sink.release(move reply)
+            true
+        }
+        .Rest => {
+            speech.Speaker.rest()
+            true
+        }
+        .Speak { take, reply } => {
+            let res: Option<Vec<u8>> = try { .Some(speech.Speaker.speak(take)?) } catch { _ => .None }
+            let _ = reply.try_send(move res)
+            std.sync.Sink.release(move reply)
+            true
+        }
+        .BeginActivity { reply } => {
+            let id = 0u64
+            if !native.phone() {
+                let proc = native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo")
+                // NSActivityUserInitiatedAllowingIdleSystemSleep = 0x00EFFFFF (15728639)
+                let tok = native.msg_two(proc, native.Apple.sel(c"beginActivityWithOptions:reason:"),
+                    native.num(15728639u64), native.string("Preparing book audio"))
+                if tok != native.nil() {
+                    next_act += 1
+                    id = next_act
+                    native.put(activities, "$id", tok)
+                }
+            }
+            let _ = reply.try_send(id)
+            std.sync.Sink.release(move reply)
+            true
+        }
+        .EndActivity { token_id } => {
+            let tok = node(activities, "$token_id")
+            if tok != native.nil() {
+                let proc = native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo")
+                native.set(proc, c"endActivity:", tok)
+                reader_drop(activities, "$token_id")
+            }
+            true
+        }
+        .FreeSpace { path, reply } => {
+            let url = native.file(path)
+            let vals = native.msg_two(url, native.Apple.sel(c"resourceValuesForKeys:error:"),
+                native.send(native.Apple.cls(c"NSArray"), c"arrayWithObject:", native.string("NSURLVolumeAvailableCapacityForImportantUsageKey")),
+                native.nil())
+            let num = node(vals, "NSURLVolumeAvailableCapacityForImportantUsageKey")
+            let ans: Option<i64> = if num != native.nil() {
+                .Some(native.get(num, c"longLongValue").bits().to_i64())
+            } else {
+                let fm = native.get(native.Apple.cls(c"NSFileManager"), c"defaultManager")
+                let attrs = native.msg_two(fm, native.Apple.sel(c"attributesOfFileSystemForPath:error:"), native.string(path), native.nil())
+                let free = node(attrs, "NSFileSystemFreeSize")
+                if free != native.nil() { .Some(native.get(free, c"longLongValue").bits().to_i64()) } else { .None }
+            }
+            let _ = reply.try_send(ans)
+            std.sync.Sink.release(move reply)
+            true
+        }
+        .ExcludeBackup { path } => {
+            let url = native.file(path)
+            let _ = native.msg_three(url, native.Apple.sel(c"setResourceValue:forKey:error:"),
+                voice_bool(true), native.string("NSURLIsExcludedFromBackupKey"), native.nil())
+            true
+        }
+        .ProtectDir { path } => {
+            if native.phone() {
+                let fm = native.get(native.Apple.cls(c"NSFileManager"), c"defaultManager")
+                let attrs = voice_dict()
+                native.put(attrs, "NSFileProtectionKey", native.string("NSFileProtectionCompleteUntilFirstUserAuthentication"))
+                let _ = native.msg_three(fm, native.Apple.sel(c"setAttributes:ofItemAtPath:error:"), attrs, native.string(path), native.nil())
+            }
+            true
+        }
+        .Shutdown => false
+    }
+}
+
+priv fn run_speech_loop(rx: std.sync.Shared<std.sync.Channel<SpeechCmd>>, silent: bool, data_dir: str) needs { native.Apple, speech.Ort, speech.Math, host.Http, host.Hash, std.sys.Fs, std.sys.Random, std.sys.Env } {
+    let activities = voice_dict()
+    let next_act = 0u64
+    let speech_dir = speech.default_directory()
+    let speech_res = speech.default_resources()
+    if silent {
+        // Headless runs with INKLING_SILENT_SPEECH=1 use FakeSpeaker and never hit the network.
+        let marker_dir = "$data_dir/InklingVoices/kokoro-v1"
+        provide { speech.FakeSpeaker } {
+            loop {
+                let pool = native.pool()
+                let cmd_res = rx.with { ch => try ch.recv() }
+                let keep = match move cmd_res {
+                    .Ok(cmd) => match move cmd {
+                        .Installed { reply } => {
+                            let env_un = std.sys.Env.var("INKLING_VOICE_UNINSTALLED") is .Some(v) && v == "1"
+                            let removed = std.sys.Fs.exists("$marker_dir/.removed") ?? false
+                            let added = std.sys.Fs.exists("$marker_dir/.installed") ?? false
+                            let on = if env_un { added && !removed } else { !removed }
+                            let _ = reply.try_send(on)
+                            std.sync.Sink.release(move reply)
+                            true
+                        }
+                        .Install { reply } => {
+                            let _ = std.sys.Fs.make_dir_all(marker_dir)
+                            let _ = std.sys.Fs.remove_file("$marker_dir/.removed")
+                            let _ = std.sys.Fs.write_bytes("$marker_dir/.installed", b"1")
+                            let _ = reply.try_send(true)
+                            std.sync.Sink.release(move reply)
+                            true
+                        }
+                        .Remove { reply } => {
+                            let _ = std.sys.Fs.make_dir_all(marker_dir)
+                            let _ = std.sys.Fs.remove_file("$marker_dir/.installed")
+                            let _ = std.sys.Fs.write_bytes("$marker_dir/.removed", b"1")
+                            let _ = reply.try_send(true)
+                            std.sync.Sink.release(move reply)
+                            true
+                        }
+                        other => speech_handle_apple_cmd(move other, activities, mut next_act)
+                    }
+                    .Err(_) => false
+                }
+                native.Apple.pop(pool)
+                if !keep { break }
+            }
+        }
+    } else {
+        provide { speech.RealSpeaker(speech_dir, speech_res) } {
+            loop {
+                let pool = native.pool()
+                let cmd_res = rx.with { ch => try ch.recv() }
+                let keep = match move cmd_res {
+                    .Ok(cmd) => speech_handle_apple_cmd(move cmd, activities, mut next_act)
+                    .Err(_) => false
+                }
+                native.Apple.pop(pool)
+                if !keep { break }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hub host & background threads (launched once on app startup via voiceWork:)
+// ---------------------------------------------------------------------------
+
+priv fn book_encode_state(st: rendering.RenderState) -> (str, str) {
+    match st {
+        .Queued => ("queued", "")
+        .Rendering => ("rendering", "")
+        .Waiting(w) => ("waiting", match w {
+            .Power => "power"
+            .LowPowerMode => "low_power"
+            .Heat => "heat"
+            .Storage => "storage"
+            .Limit => "limit"
+            .Listening => "listening"
+            .Inactive => "inactive"
+        })
+        .Paused => ("paused", "")
+        .Finished => ("finished", "")
+        .Stale => ("stale", "")
+        .Failed(f) => ("failed", match f {
+            .Synthesis => "synthesis"
+            .Unavailable => "unavailable"
+            .Source => "source"
+            .Storage => "storage"
+        })
+    }
+}
+
+priv fn book_build_snapshot(coord: rendering.Coordinator, open_book_id: str, open_fp: str) -> native.Obj needs { native.Apple, host.Hash } {
+    let snap = voice_dict()
+    save(snap, "version", coord.state_version().to_f64())
+    save(snap, "total_bytes", coord.total_bytes().to_f64())
+    save(snap, "has_pending", if coord.has_pending_work() { 1.0 } else { 0.0 })
+    let ids = coord.book_ids()
+    let id_arr = native.make(c"NSMutableArray")
+    let statuses = voice_dict()
+    for id in ids.view_of() {
+        native.set(id_arr, c"addObject:", native.string(id))
+        let fp_opt: Option<str> = if !open_book_id.is_empty() && id == open_book_id && !open_fp.is_empty() { .Some(open_fp.clone()) } else { .None }
+        if coord.status(id, fp_opt) is .Some(st) {
+            let d = voice_dict()
+            let (kind, sub) = book_encode_state(st.state)
+            native.put(d, "state", native.string(kind))
+            native.put(d, "sub", native.string(sub))
+            save(d, "finished_chapters", st.finished_chapters.to_f64())
+            save(d, "chapter_count", st.chapter_count.to_f64())
+            save(d, "fraction", st.fraction)
+            save(d, "bytes", st.bytes.to_f64())
+            native.put(statuses, id, d)
+        }
+    }
+    if !open_book_id.is_empty() && node(statuses, open_book_id) == native.nil() {
+        let fp_opt: Option<str> = if !open_fp.is_empty() { .Some(open_fp.clone()) } else { .None }
+        if coord.status(open_book_id, fp_opt) is .Some(st) {
+            let d = voice_dict()
+            let (kind, sub) = book_encode_state(st.state)
+            native.put(d, "state", native.string(kind))
+            native.put(d, "sub", native.string(sub))
+            save(d, "finished_chapters", st.finished_chapters.to_f64())
+            save(d, "chapter_count", st.chapter_count.to_f64())
+            save(d, "fraction", st.fraction)
+            save(d, "bytes", st.bytes.to_f64())
+            native.put(statuses, open_book_id, d)
+        }
+    }
+    native.put(snap, "book_ids", id_arr)
+    native.put(snap, "statuses", statuses)
+    snap
+}
+
+priv fn book_pop_queue(cond: native.Obj, queue: native.Obj) -> native.Obj needs { native.Apple } {
+    let _ = native.get(cond, c"lock")
+    while voice_count(queue) == 0 {
+        let _ = native.get(cond, c"wait")
+    }
+    let first = native.Apple.retain(voice_at(queue, 0))
+    native.set(queue, c"removeObjectAtIndex:", native.nil())
+    let _ = native.get(cond, c"unlock")
+    native.Apple.auto(first)
+}
+
+priv fn book_push_queue(cond: native.Obj, queue: native.Obj, item: native.Obj) needs { native.Apple } {
+    let _ = native.get(cond, c"lock")
+    native.set(queue, c"addObject:", item)
+    let _ = native.get(cond, c"broadcast")
+    let _ = native.get(cond, c"unlock")
+}
+
+priv fn decode_pure_profile(profile_dict: native.Obj, prof_json: str) -> PureProfile needs { native.Apple } {
+    let out = PureProfile { profile_json: prof_json }
+    if profile_dict == native.nil() { return out }
+    let narr = node(profile_dict, "narrator")
+    out.narrator_voice = voice_named(native.text(node(narr, "voice")))
+    out.narrator_design = voice_design(node(narr, "design"))
+    let cast = node(profile_dict, "cast")
+    out.cast_enabled = value(cast, "enabled") == 1.0
+    let parts = node(cast, "parts")
+    let pkeys = voice_keys(parts)
+    for i in 0u64..voice_count(pkeys) {
+        let k = native.text(voice_at(pkeys, i))
+        out.cast_parts.insert(k.clone(), voice_part_choice(node(parts, k)))
+    }
+    let aliases = node(cast, "aliases")
+    let akeys = voice_keys(aliases)
+    for i in 0u64..voice_count(akeys) {
+        let k = native.text(voice_at(akeys, i))
+        out.cast_aliases.insert(k.clone(), native.text(node(aliases, k)))
+    }
+    let leads = node(cast, "leads")
+    for i in 0u64..voice_count(leads) {
+        out.cast_leads.push(native.text(voice_at(leads, i)))
+    }
+    let readings = node(profile_dict, "readings")
+    let rkeys = voice_keys(readings)
+    for i in 0u64..voice_count(rkeys) {
+        let k = native.text(voice_at(rkeys, i))
+        out.readings.insert(k.clone(), native.text(node(readings, k)))
+    }
+    out
+}
+
+pub fn book_host_run(hub: native.Obj) needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, host.Http, host.Hash } {
+    provide { std.tasks.PoolTasks, speech.Ort, speech.Math } {
+        let root = node(hub, "root")
+        let data_dir = native.text(node(hub, "data_dir"))
+        let is_phone = native.phone()
+        let silent = value(hub, "silent") == 1.0
+        let cmd_cond = node(hub, "cmd_cond")
+        let cmd_queue = node(hub, "cmd_queue")
+        let flag_cond = node(hub, "flag_cond")
+        let flag_box = node(hub, "flag_box")
+        let audio_cond = node(hub, "audio_cond")
+        let audio_queue = node(hub, "audio_queue")
+        let bg_cond = node(hub, "bg_cond")
+        let bg_queue = node(hub, "bg_queue")
+        let spk_cond = node(hub, "spk_cond")
+        let spk_queue = node(hub, "spk_queue")
+
+        let book_dir = rendering.default_directory(data_dir)
+        let coord = rendering.Coordinator.new(rendering.Config { directory: book_dir })
+        let coord_worker = coord.share()
+        let coord_cmd = coord.share()
+        let coord_mem = coord.share()
+        let coord_audio = coord.share()
+        let coord_bg = coord.share()
+
+        let sp_chan = std.sync.Shared.new(std.sync.Channel.new<SpeechCmd>(0))
+        let sp_for_loop = sp_chan.share()
+        let sp_for_storage = sp_chan.share()
+        let sp_for_storage_cmd = sp_chan.share()
+        let sp_for_storage_audio = sp_chan.share()
+        let sp_for_storage_bg = sp_chan.share()
+        let sp_for_src = sp_chan.share()
+        let sp_for_synth = sp_chan.share()
+        let sp_for_bridge = sp_chan.share()
+
+        let obs_flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let obs_for_worker = obs_flag.share()
+        let obs_for_wake = obs_flag.share()
+
+        let profile_box = std.sync.Shared.new_mutex(PureProfile {})
+        let profile_for_src = profile_box.share()
+        let profile_for_flags = profile_box.share()
+        let books_state = std.sync.Shared.new_mutex(PureBookSourceState {})
+        let books_for_src = books_state.share()
+
+        let data_for_speech = data_dir.clone()
+        let data_for_worker = data_dir.clone()
+
+        scope {
+            // 0. Dedicated single speech engine thread (RealSpeaker or FakeSpeaker + Apple helpers).
+            let t_speech = fork {
+                run_speech_loop(sp_for_loop, silent, data_for_speech)
+            }
+
+            // 0b. Bridge ObjC voice_jobs requests into `sp_chan` (so live playback, audition,
+            // install, remove, and 90s rest() share the exact same RealSpeaker instance!).
+            let t_spk_bridge = fork {
+                loop {
+                    let inner = native.pool()
+                    let req = book_pop_queue(spk_cond, spk_queue)
+                    let op = native.text(node(req, "op"))
+                    if op == "shutdown" {
+                        let _ = send_speech_cmd(sp_for_bridge, .Shutdown)
+                        native.Apple.pop(inner)
+                        break
+                    }
+                    let rc = node(req, "reply_cond")
+                    if op == "installed" {
+                        let ch = std.sync.Channel.new<bool>(1)
+                        let _ = send_speech_cmd(sp_for_bridge, .Installed { reply: ch.sink() })
+                        let on = try { ch.recv()? } catch { std.sync.ChannelClosed => false }
+                        std.sync.Channel.release(move ch)
+                        let _ = native.get(rc, c"lock")
+                        save(req, "ok", if on { 1.0 } else { 0.0 })
+                        save(req, "done", 1.0)
+                        let _ = native.get(rc, c"broadcast")
+                        let _ = native.get(rc, c"unlock")
+                    } else if op == "install" || op == "remove" {
+                        let ch = std.sync.Channel.new<bool>(1)
+                        let _ = send_speech_cmd(sp_for_bridge, if op == "install" { .Install { reply: ch.sink() } } else { .Remove { reply: ch.sink() } })
+                        let ok = try { ch.recv()? } catch { std.sync.ChannelClosed => false }
+                        std.sync.Channel.release(move ch)
+                        let _ = native.get(rc, c"lock")
+                        save(req, "ok", if ok { 1.0 } else { 0.0 })
+                        save(req, "done", 1.0)
+                        let _ = native.get(rc, c"broadcast")
+                        let _ = native.get(rc, c"unlock")
+                    } else if op == "rest" {
+                        let _ = send_speech_cmd(sp_for_bridge, .Rest)
+                    } else if op == "speak" {
+                        let take = speech.Take {
+                            text: native.text(node(req, "take_text")),
+                            voice: voice_named(native.text(node(req, "take_voice"))),
+                            design: speech.Design {
+                                warmth: value(req, "take_warmth").to_i32(),
+                                brightness: value(req, "take_brightness").to_i32(),
+                                character: value(req, "take_character").to_i32(),
+                            },
+                            pace: value(req, "take_pace").to_f32(),
+                            gain_db: value(req, "take_gain").to_f32(),
+                            pause_ms: value(req, "take_pause").to_u32(),
+                        }
+                        let ch = std.sync.Channel.new<Option<Vec<u8>>>(1)
+                        let _ = send_speech_cmd(sp_for_bridge, .Speak { take, reply: ch.sink() })
+                        let wav = try { ch.recv()? } catch { std.sync.ChannelClosed => .None }
+                        std.sync.Channel.release(move ch)
+                        let _ = native.get(rc, c"lock")
+                        if move wav is .Some(bytes) { native.put(req, "data", native.data(bytes.view_of())) }
+                        save(req, "done", 1.0)
+                        let _ = native.get(rc, c"broadcast")
+                        let _ = native.get(rc, c"unlock")
+                    }
+                    native.Apple.pop(inner)
+                }
+            }
+
+            // 0c. Bridge WaitFlag observer notifications to `flag_cond`.
+            let t_obs = fork {
+                loop {
+                    obs_for_wake.with { f => let _ = f.wait_timeout(500_000_000) }
+                    let _ = native.get(flag_cond, c"lock")
+                    let stop = value(flag_box, "shutdown") == 1.0
+                    let _ = native.get(flag_cond, c"broadcast")
+                    let _ = native.get(flag_cond, c"unlock")
+                    if stop { break }
+                }
+            }
+
+            // 1. Background render worker thread (separate from serial command queue).
+            let t_worker = fork {
+                provide {
+                    host.PureHash,
+                    ChanBookStorage(sp_for_storage),
+                    PureBookSource(data_for_worker, is_phone, profile_for_src, books_for_src, sp_for_src),
+                    ChanBookSynthesizer(sp_for_synth),
+                    rendering.RandomRunIds,
+                    FlagBookObserver(obs_for_worker),
+                } {
+                    coord_worker.run_worker()
+                }
+            }
+
+            // 2. Serial command queue thread (file-touching commands strictly in FIFO order).
+            let t_cmd = fork {
+                provide { host.PureHash, ChanBookStorage(sp_for_storage_cmd), rendering.RandomRunIds } {
+                    loop {
+                        let inner = native.pool()
+                        let cmd = book_pop_queue(cmd_cond, cmd_queue)
+                        let op = native.text(node(cmd, "op"))
+                        if op == "shutdown" {
+                            coord_cmd.shutdown()
+                            native.Apple.pop(inner)
+                            break
+                        }
+                        if op == "restore" {
+                            coord_cmd.restore()
+                        } else if op == "start" {
+                            coord_cmd.start(rendering.BookInfo {
+                                book_id: native.text(node(cmd, "book_id")),
+                                fingerprint: native.text(node(cmd, "fingerprint")),
+                                chapter_count: value(cmd, "chapter_count").to_u64(),
+                            })
+                        } else if op == "pause" {
+                            coord_cmd.pause(native.text(node(cmd, "book_id")))
+                        } else if op == "resume" {
+                            coord_cmd.resume(native.text(node(cmd, "book_id")))
+                        } else if op == "cancel" {
+                            coord_cmd.cancel(native.text(node(cmd, "book_id")))
+                        } else if op == "remove" {
+                            coord_cmd.remove(native.text(node(cmd, "book_id")))
+                        } else if op == "remove_all" {
+                            coord_cmd.restore()
+                            let all = coord_cmd.book_ids()
+                            for bid in all.view_of() { coord_cmd.remove(bid) }
+                        }
+                        let done_cond = node(cmd, "done_cond")
+                        if done_cond != native.nil() {
+                            let _ = native.get(done_cond, c"lock")
+                            save(cmd, "done", 1.0)
+                            let _ = native.get(done_cond, c"broadcast")
+                            let _ = native.get(done_cond, c"unlock")
+                        }
+                        let _ = native.get(flag_cond, c"lock")
+                        let _ = native.get(flag_cond, c"broadcast")
+                        let _ = native.get(flag_cond, c"unlock")
+                        native.Apple.pop(inner)
+                    }
+                }
+            }
+
+            // 3. Dedicated background audio lookup thread (playback checks finished recordings).
+            let t_audio = fork {
+                provide { host.PureHash, ChanBookStorage(sp_for_storage_audio), rendering.RandomRunIds } {
+                    loop {
+                        let inner = native.pool()
+                        let req = book_pop_queue(audio_cond, audio_queue)
+                        if value(req, "shutdown") == 1.0 { native.Apple.pop(inner); break }
+                        let found = coord_audio.audio(
+                            native.text(node(req, "book_id")),
+                            native.text(node(req, "fingerprint")),
+                            native.text(node(req, "key")),
+                        )
+                        let rc = node(req, "reply_cond")
+                        let _ = native.get(rc, c"lock")
+                        if move found is .Some(bytes) { native.put(req, "data", native.data(bytes.view_of())) }
+                        save(req, "done", 1.0)
+                        let _ = native.get(rc, c"broadcast")
+                        let _ = native.get(rc, c"unlock")
+                        native.Apple.pop(inner)
+                    }
+                }
+            }
+
+            // 4. Dedicated iOS background-time thread.
+            let t_bg = fork {
+                provide { host.PureHash, ChanBookStorage(sp_for_storage_bg), rendering.RandomRunIds } {
+                    loop {
+                        let inner = native.pool()
+                        let req = book_pop_queue(bg_cond, bg_queue)
+                        if value(req, "shutdown") == 1.0 { native.Apple.pop(inner); break }
+                        coord_bg.use_background_time()
+                        let task_obj = node(req, "bg_task")
+                        if task_obj != native.nil() {
+                            let _ = native.msg_three(root, native.Apple.sel(c"performSelectorOnMainThread:withObject:waitUntilDone:"),
+                                native.Apple.sel(c"voiceBookChanged:"), req, native.nil())
+                        }
+                        native.Apple.pop(inner)
+                    }
+                }
+            }
+
+            // 5. In-memory flags & snapshot broadcaster (never touches disk or `c.store`).
+            let t_mem = fork {
+                let last_ver = 999999999u64
+                loop {
+                    let inner = native.pool()
+                    let _ = native.get(flag_cond, c"lock")
+                    let stop_now = value(flag_box, "shutdown") == 1.0
+                    let ext_power = value(flag_box, "external_power") == 1.0
+                    let low_power = value(flag_box, "low_power") == 1.0
+                    let thermal_raw = value(flag_box, "thermal").to_u64()
+                    let active = value(flag_box, "active") == 1.0
+                    let listening = value(flag_box, "listening") == 1.0
+                    let end_bg = value(flag_box, "end_bg") == 1.0
+                    if end_bg { save(flag_box, "end_bg", 0.0) }
+                    let prof_str = native.text(node(flag_box, "profile_json"))
+                    let prof_dict = node(flag_box, "profile_dict")
+                    let open_id = native.text(node(flag_box, "open_book_id"))
+                    let open_fp = native.text(node(flag_box, "open_fp"))
+                    let force_pub = value(flag_box, "dirty") == 1.0
+                    save(flag_box, "dirty", 0.0)
+                    let _ = native.get(flag_cond, c"unlock")
+
+                    if stop_now { native.Apple.pop(inner); break }
+                    if !prof_str.is_empty() && prof_dict != native.nil() {
+                        let parsed = decode_pure_profile(prof_dict, prof_str)
+                        std.sync.Shared.with_mutex(profile_for_flags) { mut p => p = move parsed }
+                    }
+                    let thermal = match thermal_raw {
+                        1 => rendering.ThermalState.Fair
+                        2 => rendering.ThermalState.Serious
+                        3 => rendering.ThermalState.Critical
+                        _ => rendering.ThermalState.Nominal
+                    }
+                    coord_mem.set_conditions(rendering.Conditions {
+                        external_power: ext_power,
+                        low_power_mode: low_power,
+                        thermal_state: thermal,
+                    })
+                    coord_mem.set_active(active)
+                    coord_mem.set_listening(listening)
+                    if end_bg { coord_mem.end_background_time() }
+
+                    let ver = coord_mem.state_version()
+                    if ver != last_ver || force_pub {
+                        last_ver = ver
+                        let snap = book_build_snapshot(coord_mem, open_id, open_fp)
+                        let _ = native.msg_three(root, native.Apple.sel(c"performSelectorOnMainThread:withObject:waitUntilDone:"),
+                            native.Apple.sel(c"voiceBookChanged:"), snap, native.nil())
+                    }
+                    let _ = native.get(flag_cond, c"lock")
+                    if value(flag_box, "dirty") == 0.0 && value(flag_box, "shutdown") == 0.0 && coord_mem.state_version() == last_ver {
+                        let _ = native.get(flag_cond, c"wait")
+                    }
+                    let _ = native.get(flag_cond, c"unlock")
+                    native.Apple.pop(inner)
+                }
+            }
+
+            let _ = std.tasks.Task.join_ok(move t_cmd)
+            let _ = std.tasks.Task.join_ok(move t_worker)
+            let _ = std.tasks.Task.join_ok(move t_audio)
+            let _ = std.tasks.Task.join_ok(move t_bg)
+            let _ = std.tasks.Task.join_ok(move t_mem)
+            let _ = std.tasks.Task.join_ok(move t_obs)
+            let _ = std.tasks.Task.join_ok(move t_spk_bridge)
+            let _ = std.tasks.Task.join_ok(move t_speech)
+        }
+        coord_worker.close()
+        coord_cmd.close()
+        coord_mem.close()
+        coord_audio.close()
+        coord_bg.close()
+        coord.close()
+        std.sync.Shared.release_with(move sp_chan) { move ch => std.sync.Channel.release(move ch) }
+        std.sync.Shared.release_with(move obs_flag) { move f => std.sync.WaitFlag.close(move f) }
+        std.sync.Shared.release_mutex(move profile_box)
+        std.sync.Shared.release_mutex(move books_state)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background speech calls (used by voice_jobs.blood on background queues)
+// ---------------------------------------------------------------------------
+
+pub fn voice_speech_bool(op: str) -> bool needs { native.Apple } {
+    let hub = native.Apple.associated(native.bundle(), native.Apple.sel(c"inkBookHub"))
+    if hub == native.nil() { return false }
+    let rc = native.make(c"NSCondition")
+    let req = voice_dict()
+    native.put(req, "op", native.string(op))
+    native.put(req, "reply_cond", rc)
+    book_push_queue(node(hub, "spk_cond"), node(hub, "spk_queue"), req)
+    let _ = native.get(rc, c"lock")
+    while value(req, "done") == 0.0 { let _ = native.get(rc, c"wait") }
+    let _ = native.get(rc, c"unlock")
+    value(req, "ok") == 1.0
+}
+
+pub fn voice_speech_speak(take: speech.Take) -> Vec<u8> needs { native.Apple } {
+    let hub = native.Apple.associated(native.bundle(), native.Apple.sel(c"inkBookHub"))
+    if hub == native.nil() { return [] }
+    let rc = native.make(c"NSCondition")
+    let req = voice_dict()
+    native.put(req, "op", native.string("speak"))
+    native.put(req, "take_text", native.string(take.text))
+    native.put(req, "take_voice", native.string(speech.voice_id(take.voice)))
+    save(req, "take_warmth", take.design.warmth.to_f64())
+    save(req, "take_brightness", take.design.brightness.to_f64())
+    save(req, "take_character", take.design.character.to_f64())
+    save(req, "take_pace", take.pace.to_f64())
+    save(req, "take_gain", take.gain_db.to_f64())
+    save(req, "take_pause", take.pause_ms.to_f64())
+    native.put(req, "reply_cond", rc)
+    book_push_queue(node(hub, "spk_cond"), node(hub, "spk_queue"), req)
+    let _ = native.get(rc, c"lock")
+    while value(req, "done") == 0.0 { let _ = native.get(rc, c"wait") }
+    let _ = native.get(rc, c"unlock")
+    let data = node(req, "data")
+    if data == native.nil() { return [] }
+    native.bytes(data)
+}
+
+/// Enqueue `Speaker.rest()` on the background speech queue (never blocks main thread).
+pub fn voice_speech_rest_async() needs { native.Apple } {
+    let hub = native.Apple.associated(native.bundle(), native.Apple.sel(c"inkBookHub"))
+    if hub == native.nil() { return }
+    let req = voice_dict()
+    native.put(req, "op", native.string("rest"))
+    book_push_queue(node(hub, "spk_cond"), node(hub, "spk_queue"), req)
+}
+
+/// Restart one 90-second timer after each take (matches Swift NarrationEngine.release).
+pub fn voice_schedule_rest(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    voice_cancel_rest(db)
+    let t = native.Apple.timer(native.Apple.cls(c"NSTimer"),
+        native.Apple.sel(c"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:"),
+        90.0, root, native.Apple.sel(c"voiceRest:"), native.nil(), false)
+    native.put(db, "voice.restTimer", t)
+}
+
+pub fn voice_cancel_rest(db: native.Obj) needs { native.Apple } {
+    let t = node(db, "voice.restTimer")
+    if t != native.nil() {
+        let _ = native.get(t, c"invalidate")
+        reader_drop(db, "voice.restTimer")
+    }
+}
+
+pub fn voice_rest_fired(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    reader_drop(db, "voice.restTimer")
+    voice_speech_rest_async()
+}
+
+// ---------------------------------------------------------------------------
+// Main-thread API for BookAudio, Power Monitor, and iOS Background Tasks
+// ---------------------------------------------------------------------------
+
+pub fn voice_book_sync_context(db: native.Obj) needs { native.Apple } {
+    let hub = node(db, "book.hub")
+    if hub == native.nil() { return }
+    let fc = node(hub, "flag_cond")
+    let fb = node(hub, "flag_box")
+    let profile = voice_profile(db)
+    let prof_json = native.text(native.Apple.auto(native.msg_two(
+        native.get(native.Apple.cls(c"NSString"), c"alloc"),
+        native.Apple.sel(c"initWithData:encoding:"), voice_json(profile), native.num(4))))
+    let open_id = voice_book(db)
+    let open_fp = voice_current_fingerprint(db)
+    let _ = native.get(fc, c"lock")
+    native.put(fb, "profile_json", native.string(prof_json))
+    native.put(fb, "profile_dict", profile)
+    native.put(fb, "open_book_id", native.string(open_id))
+    native.put(fb, "open_fp", native.string(open_fp))
+    save(fb, "dirty", 1.0)
+    let _ = native.get(fc, c"broadcast")
+    let _ = native.get(fc, c"unlock")
+}
+
+pub fn voice_book_register_bg() needs { native.Apple, BookAudioEvents } {
+    if !native.phone() || voice_silent() { return }
+    if native.Apple.associated(native.bundle(), native.Apple.sel(c"inkBgReg")) != native.nil() { return }
+    let b = native.send(native.Apple.cls(c"NSBundle"), c"bundleWithPath:", native.string("/System/Library/Frameworks/BackgroundTasks.framework"))
+    let _ = native.get(b, c"load")
+    let sched_cls = native.Apple.cls(c"BGTaskScheduler")
+    if sched_cls == native.nil() { return }
+    let sched = native.get(sched_cls, c"sharedScheduler")
+    let blk = native.Apple.auto(native.Apple.block(BookAudioEvents.bg_launch()))
+    let ok = native.msg_three(sched, native.Apple.sel(c"registerForTaskWithIdentifier:usingQueue:launchHandler:"),
+        native.string(voice_bg_identifier()), native.nil(), blk).bits() != 0
+    if ok { native.Apple.associate(native.bundle(), native.Apple.sel(c"inkBgReg"), native.number(1.0), 1) }
+}
+
+pub fn voice_book_start(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    if node(db, "book.hub") != native.nil() { return }
+    let dir = directory(db)
+    if dir.is_empty() { return }
+    let hub = voice_dict()
+    native.put(hub, "root", root)
+    native.put(hub, "data_dir", native.string(dir))
+    save(hub, "silent", if voice_silent() { 1.0 } else { 0.0 })
+    native.put(hub, "cmd_cond", native.make(c"NSCondition"))
+    native.put(hub, "cmd_queue", native.make(c"NSMutableArray"))
+    native.put(hub, "flag_cond", native.make(c"NSCondition"))
+    let fb = voice_dict()
+    save(fb, "active", if native.phone() { 0.0 } else { 1.0 })
+    save(fb, "listening", 0.0)
+    save(fb, "external_power", 0.0)
+    save(fb, "low_power", 0.0)
+    save(fb, "thermal", 0.0)
+    save(fb, "dirty", 1.0)
+    native.put(hub, "flag_box", fb)
+    native.put(hub, "audio_cond", native.make(c"NSCondition"))
+    native.put(hub, "audio_queue", native.make(c"NSMutableArray"))
+    native.put(hub, "bg_cond", native.make(c"NSCondition"))
+    native.put(hub, "bg_queue", native.make(c"NSMutableArray"))
+    native.put(hub, "spk_cond", native.make(c"NSCondition"))
+    native.put(hub, "spk_queue", native.make(c"NSMutableArray"))
+    native.put(db, "book.hub", hub)
+    native.put(db, "book.optimistic", voice_dict())
+    native.Apple.associate(native.bundle(), native.Apple.sel(c"inkBookHub"), hub, 1)
+    native.Apple.associate(native.bundle(), native.Apple.sel(c"inkBookRoot"), root, 0)
+
+    let job = voice_job("book_host")
+    native.put(job, "hub", hub)
+    voice_enqueue(root, "book.hostQ", job)
+
+    // Power & thermal monitors (BookRenderPower).
+    native.observe(root, c"voicePowerChanged:", "NSProcessInfoPowerStateDidChangeNotification", native.nil())
+    native.observe(root, c"voicePowerChanged:", "NSProcessInfoThermalStateDidChangeNotification", native.nil())
+    if native.phone() {
+        let dev = native.get(native.Apple.cls(c"UIDevice"), c"currentDevice")
+        native.set(dev, c"setBatteryMonitoringEnabled:", native.num(1))
+        native.observe(root, c"voicePowerChanged:", "UIDeviceBatteryStateDidChangeNotification", native.nil())
+    } else {
+        let ws_nc = native.get(native.get(native.Apple.cls(c"NSWorkspace"), c"sharedWorkspace"), c"notificationCenter")
+        if ws_nc != native.nil() {
+            let _ = native.msg_four(ws_nc, native.Apple.sel(c"addObserver:selector:name:object:"),
+                root, native.Apple.sel(c"voicePowerChanged:"), native.string("NSWorkspaceDidWakeNotification"), native.nil())
+        }
+    }
+    voice_power_refresh(root)
+    if native.phone() { voice_book_set_active(db, true) }
+    let cmd = voice_dict()
+    native.put(cmd, "op", native.string("restore"))
+    book_push_queue(node(hub, "cmd_cond"), node(hub, "cmd_queue"), cmd)
+}
+
+pub fn voice_book_set_active(db: native.Obj, active: bool) needs { native.Apple } {
+    let hub = node(db, "book.hub")
+    if hub == native.nil() { return }
+    let fc = node(hub, "flag_cond")
+    let fb = node(hub, "flag_box")
+    let _ = native.get(fc, c"lock")
+    save(fb, "active", if active { 1.0 } else { 0.0 })
+    save(fb, "dirty", 1.0)
+    let _ = native.get(fc, c"broadcast")
+    let _ = native.get(fc, c"unlock")
+}
+
+pub fn voice_book_set_listening(db: native.Obj, listening: bool) needs { native.Apple } {
+    let hub = node(db, "book.hub")
+    if hub == native.nil() { return }
+    let fc = node(hub, "flag_cond")
+    let fb = node(hub, "flag_box")
+    let _ = native.get(fc, c"lock")
+    save(fb, "listening", if listening { 1.0 } else { 0.0 })
+    save(fb, "dirty", 1.0)
+    let _ = native.get(fc, c"broadcast")
+    let _ = native.get(fc, c"unlock")
+}
+
+priv fn voice_book_set_optimistic(db: native.Obj, book_id: str, state: str, sub: str, chapter_count: u64, bytes: f64, frac: f64) needs { native.Apple } {
+    let opt = node(db, "book.optimistic")
+    if opt == native.nil() { return }
+    if state.is_empty() {
+        native.put(opt, book_id, native.string("removed"))
+    } else {
+        let d = voice_dict()
+        native.put(d, "state", native.string(state))
+        native.put(d, "sub", native.string(sub))
+        save(d, "chapter_count", chapter_count.to_f64())
+        save(d, "finished_chapters", 0.0)
+        save(d, "fraction", frac)
+        save(d, "bytes", bytes)
+        native.put(opt, book_id, d)
+    }
+}
+
+pub fn voice_book_cmd_start(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let hub = node(db, "book.hub")
+    let m = node(db, "reader.model")
+    let book_id = voice_book(db)
+    if hub == native.nil() || m == native.nil() || book_id.is_empty() { return }
+    voice_book_sync_context(db)
+    let fp = voice_current_fingerprint(db)
+    let ch_count = value(m, "reader.count").to_u64()
+    let ext = value(node(hub, "flag_box"), "external_power") == 1.0
+    voice_book_set_optimistic(db, book_id, if ext { "queued" } else { "waiting" }, if ext { "" } else { "power" }, ch_count, 0.0, 0.0)
+    let cmd = voice_dict()
+    native.put(cmd, "op", native.string("start"))
+    native.put(cmd, "book_id", native.string(book_id))
+    native.put(cmd, "fingerprint", native.string(fp))
+    save(cmd, "chapter_count", ch_count.to_f64())
+    book_push_queue(node(hub, "cmd_cond"), node(hub, "cmd_queue"), cmd)
+}
+
+pub fn voice_book_cmd_pause(root: native.Obj, book_id: str) needs { native.Apple } {
+    let db = store(root)
+    let hub = node(db, "book.hub")
+    if hub == native.nil() || book_id.is_empty() { return }
+    let prev = voice_book_status(db, book_id)
+    voice_book_set_optimistic(db, book_id, "paused", "", value(prev, "chapter_count").to_u64(), value(prev, "bytes"), value(prev, "fraction"))
+    let cmd = voice_dict()
+    native.put(cmd, "op", native.string("pause"))
+    native.put(cmd, "book_id", native.string(book_id))
+    book_push_queue(node(hub, "cmd_cond"), node(hub, "cmd_queue"), cmd)
+}
+
+pub fn voice_book_cmd_cancel(root: native.Obj, book_id: str) needs { native.Apple } {
+    let db = store(root)
+    let hub = node(db, "book.hub")
+    if hub == native.nil() || book_id.is_empty() { return }
+    voice_book_set_optimistic(db, book_id, "", "", 0, 0.0, 0.0)
+    let cmd = voice_dict()
+    native.put(cmd, "op", native.string("cancel"))
+    native.put(cmd, "book_id", native.string(book_id))
+    book_push_queue(node(hub, "cmd_cond"), node(hub, "cmd_queue"), cmd)
+}
+
+pub fn voice_book_cmd_remove(root: native.Obj, book_id: str) needs { native.Apple } {
+    let db = store(root)
+    let hub = node(db, "book.hub")
+    if hub == native.nil() || book_id.is_empty() { return }
+    voice_book_set_optimistic(db, book_id, "", "", 0, 0.0, 0.0)
+    let cmd = voice_dict()
+    native.put(cmd, "op", native.string("remove"))
+    native.put(cmd, "book_id", native.string(book_id))
+    book_push_queue(node(hub, "cmd_cond"), node(hub, "cmd_queue"), cmd)
+}
+
+pub fn voice_book_remove_all_sync(data_dir: str) needs { native.Apple } {
+    let _ = data_dir.len()
+    let hub = native.Apple.associated(native.bundle(), native.Apple.sel(c"inkBookHub"))
+    if hub == native.nil() { return }
+    let done_cond = native.make(c"NSCondition")
+    let cmd = voice_dict()
+    native.put(cmd, "op", native.string("remove_all"))
+    native.put(cmd, "done_cond", done_cond)
+    book_push_queue(node(hub, "cmd_cond"), node(hub, "cmd_queue"), cmd)
+    let _ = native.get(done_cond, c"lock")
+    while value(cmd, "done") == 0.0 { let _ = native.get(done_cond, c"wait") }
+    let _ = native.get(done_cond, c"unlock")
+}
+
+pub fn voice_book_audio_lookup(data_dir: str, book_id: str, fingerprint: str, key: str) -> Option<Vec<u8>> needs { native.Apple } {
+    let _ = data_dir.len()
+    let hub = native.Apple.associated(native.bundle(), native.Apple.sel(c"inkBookHub"))
+    if hub == native.nil() { return .None }
+    let rc = native.make(c"NSCondition")
+    let req = voice_dict()
+    native.put(req, "book_id", native.string(book_id))
+    native.put(req, "fingerprint", native.string(fingerprint))
+    native.put(req, "key", native.string(key))
+    native.put(req, "reply_cond", rc)
+    book_push_queue(node(hub, "audio_cond"), node(hub, "audio_queue"), req)
+    let _ = native.get(rc, c"lock")
+    while value(req, "done") == 0.0 { let _ = native.get(rc, c"wait") }
+    let _ = native.get(rc, c"unlock")
+    let data = node(req, "data")
+    if data == native.nil() { return .None }
+    let bytes = native.bytes(data)
+    if bytes.is_empty() { .None } else { .Some(bytes) }
+}
+
+pub fn voice_book_status(db: native.Obj, book_id: str) -> native.Obj needs { native.Apple } {
+    let opt = node(node(db, "book.optimistic"), book_id)
+    if opt != native.nil() {
+        if native.send(opt, c"isKindOfClass:", native.Apple.cls(c"NSString")).bits() != 0 { return native.nil() }
+        return opt
+    }
+    let snap = node(db, "book.snapshot")
+    if snap == native.nil() { return native.nil() }
+    node(node(snap, "statuses"), book_id)
+}
+
+pub fn voice_book_ids(db: native.Obj) -> Vec<str> needs { native.Apple } {
+    let out: Vec<str> = []
+    let snap = node(db, "book.snapshot")
+    if snap == native.nil() { return out }
+    let arr = node(snap, "book_ids")
+    for i in 0u64..voice_count(arr) {
+        let id = native.text(voice_at(arr, i))
+        let opt = node(node(db, "book.optimistic"), id)
+        if opt != native.nil() && native.send(opt, c"isKindOfClass:", native.Apple.cls(c"NSString")).bits() != 0 { continue }
+        out.push(id)
+    }
+    out
+}
+
+pub fn voice_book_refresh_ui(root: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    if value(db, "reader.panel") == 300.0 { refresh(root, false) }
+}
+
+pub fn voice_book_changed(root: native.Obj, payload: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    if node(payload, "bg_task") != native.nil() {
+        voice_bg_complete(root, node(payload, "bg_task"), true)
+        return
+    }
+    native.put(db, "book.snapshot", payload)
+    native.put(db, "book.optimistic", voice_dict())
+    if value(db, "reader.panel") == 300.0 { refresh(root, false) }
+}
+
+// ---------------------------------------------------------------------------
+// Power & Thermal Monitoring (BookRenderPower)
+// ---------------------------------------------------------------------------
+
+priv fn voice_test_power_override() -> Option<bool> needs { native.Apple } {
+    let env = native.get(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), c"environment")
+    if native.text(node(env, "INKLING_FAKE_AI")) == "1"
+        && node(env, "INKLING_DATA_DIR") != native.nil()
+        && node(env, "INKLING_TEST_BOOK_POWER") != native.nil() {
+        return .Some(native.text(node(env, "INKLING_TEST_BOOK_POWER")) == "1")
+    }
+    .None
+}
+
+pub fn book_power_poll_run(hub: native.Obj) needs { native.Apple } {
+    let ext = false
+    if !native.phone() {
+        let task = native.make(c"NSTask")
+        let pipe = native.get(native.Apple.cls(c"NSPipe"), c"pipe")
+        native.set(task, c"setExecutableURL:", native.file("/usr/bin/pmset"))
+        let args = native.make(c"NSMutableArray")
+        native.set(args, c"addObject:", native.string("-g"))
+        native.set(args, c"addObject:", native.string("batt"))
+        native.set(task, c"setArguments:", args)
+        native.set(task, c"setStandardOutput:", pipe)
+        if native.send(task, c"launchAndReturnError:", native.nil()).bits() != 0 {
+            let _ = native.get(task, c"waitUntilExit")
+            let data = native.get(native.get(pipe, c"fileHandleForReading"), c"readDataToEndOfFile")
+            let out = native.text(native.Apple.auto(native.msg_two(
+                native.get(native.Apple.cls(c"NSString"), c"alloc"),
+                native.Apple.sel(c"initWithData:encoding:"), data, native.num(4))))
+            ext = out.contains("AC Power")
+        }
+    }
+    let fc = node(hub, "flag_cond")
+    let fb = node(hub, "flag_box")
+    let _ = native.get(fc, c"lock")
+    save(fb, "external_power", if ext { 1.0 } else { 0.0 })
+    save(fb, "dirty", 1.0)
+    let _ = native.get(fc, c"broadcast")
+    let _ = native.get(fc, c"unlock")
+}
+
+pub fn voice_power_refresh(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let hub = node(db, "book.hub")
+    if hub == native.nil() { return }
+    let proc = native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo")
+    let low_power = native.get(proc, c"isLowPowerModeEnabled").bits() != 0
+    let thermal = native.get(proc, c"thermalState").bits()
+    let fc = node(hub, "flag_cond")
+    let fb = node(hub, "flag_box")
+    if voice_test_power_override() is .Some(ext) {
+        let _ = native.get(fc, c"lock")
+        save(fb, "external_power", if ext { 1.0 } else { 0.0 })
+        save(fb, "low_power", if low_power { 1.0 } else { 0.0 })
+        save(fb, "thermal", thermal.to_f64())
+        save(fb, "dirty", 1.0)
+        let _ = native.get(fc, c"broadcast")
+        let _ = native.get(fc, c"unlock")
+        return
+    }
+    if native.phone() {
+        let st = native.get(native.get(native.Apple.cls(c"UIDevice"), c"currentDevice"), c"batteryState").bits()
+        let ext = if st == 2 || st == 3 { true } else if st == 1 { false } else { value(db, "book.onPowerIfUnknown") == 1.0 }
+        let _ = native.get(fc, c"lock")
+        save(fb, "external_power", if ext { 1.0 } else { 0.0 })
+        save(fb, "low_power", if low_power { 1.0 } else { 0.0 })
+        save(fb, "thermal", thermal.to_f64())
+        save(fb, "dirty", 1.0)
+        let _ = native.get(fc, c"broadcast")
+        let _ = native.get(fc, c"unlock")
+        return
+    }
+    let _ = native.get(fc, c"lock")
+    save(fb, "low_power", if low_power { 1.0 } else { 0.0 })
+    save(fb, "thermal", thermal.to_f64())
+    save(fb, "dirty", 1.0)
+    let _ = native.get(fc, c"broadcast")
+    let _ = native.get(fc, c"unlock")
+    let job = voice_job("power_poll")
+    native.put(job, "hub", hub)
+    voice_enqueue(root, "book.powerQ", job)
+}
+
+// ---------------------------------------------------------------------------
+// iOS Background Processing (BookRenderBackground) & App Lifecycle
+// ---------------------------------------------------------------------------
+
+priv fn voice_bg_identifier() -> str needs { native.Apple } {
+    "${native.text(native.get(native.bundle(), c"bundleIdentifier"))}.book-audio"
+}
+
+@c_fn("ink_book_bg_launch")
+pub fn book_bg_launch_cb(move task: native.Obj) {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let root = native.Apple.associated(native.bundle(), native.Apple.sel(c"inkBookRoot"))
+        if root == native.nil() {
+            native.set(task, c"setTaskCompletedWithSuccess:", native.nil())
+            return
+        }
+        let db = store(root)
+        native.put(db, "book.bgTask", task)
+        let exp = native.Apple.auto(native.Apple.paint_block(task, BookAudioEvents.bg_expire()))
+        native.set(task, c"setExpirationHandler:", exp)
+        save(db, "book.onPowerIfUnknown", 1.0)
+        voice_power_refresh(root)
+        voice_bg_schedule(root)
+        let hub = node(db, "book.hub")
+        if hub != native.nil() {
+            let req = voice_dict()
+            native.put(req, "bg_task", task)
+            book_push_queue(node(hub, "bg_cond"), node(hub, "bg_queue"), req)
+        } else {
+            voice_bg_complete(root, task, false)
+        }
+    }
+}
+
+@c_fn("ink_book_bg_expire")
+pub fn book_bg_expire_cb(move task: native.Obj) {
+    provide { native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let root = native.Apple.associated(native.bundle(), native.Apple.sel(c"inkBookRoot"))
+        if root == native.nil() { return }
+        let db = store(root)
+        if node(db, "book.bgTask") != task { return }
+        let hub = node(db, "book.hub")
+        if hub != native.nil() {
+            let fc = node(hub, "flag_cond")
+            let fb = node(hub, "flag_box")
+            let _ = native.get(fc, c"lock")
+            save(fb, "end_bg", 1.0)
+            save(fb, "dirty", 1.0)
+            let _ = native.get(fc, c"broadcast")
+            let _ = native.get(fc, c"unlock")
+        }
+        voice_bg_complete(root, task, false)
+    }
+}
+
+priv fn voice_bg_complete(root: native.Obj, task: native.Obj, success: bool) needs { native.Apple } {
+    let db = store(root)
+    if node(db, "book.bgTask") != task { return }
+    reader_drop(db, "book.bgTask")
+    save(db, "book.onPowerIfUnknown", 0.0)
+    voice_power_refresh(root)
+    if success { voice_bg_schedule(root) }
+    native.set(task, c"setTaskCompletedWithSuccess:", native.num(if success { 1 } else { 0 }))
+}
+
+priv fn voice_bg_schedule(root: native.Obj) needs { native.Apple } {
+    if !native.phone() || voice_silent() { return }
+    if native.Apple.associated(native.bundle(), native.Apple.sel(c"inkBgReg")) == native.nil() { return }
+    let db = store(root)
+    let sched = native.get(native.Apple.cls(c"BGTaskScheduler"), c"sharedScheduler")
+    if sched == native.nil() { return }
+    let pending = value(node(db, "book.snapshot"), "has_pending") == 1.0
+    if !pending {
+        native.set(sched, c"cancelTaskRequestWithIdentifier:", native.string(voice_bg_identifier()))
+        return
+    }
+    let req = native.Apple.auto(native.send(
+        native.get(native.Apple.cls(c"BGProcessingTaskRequest"), c"alloc"),
+        c"initWithIdentifier:", native.string(voice_bg_identifier())))
+    native.set(req, c"setRequiresExternalPower:", native.num(1))
+    native.set(req, c"setRequiresNetworkConnectivity:", native.nil())
+    let _ = native.msg_two(sched, native.Apple.sel(c"submitTaskRequest:error:"), req, native.nil())
+}
+
+@c_fn("ink_book_bg_trans_expire")
+pub fn book_bg_trans_expire_cb(move root: native.Obj) {
+    provide { native.Apple } {
+        let db = store(root)
+        let tid = value(db, "book.bgTrans").to_u64()
+        if tid != 0 {
+            save(db, "book.bgTrans", 0.0)
+            native.set(native.get(native.Apple.cls(c"UIApplication"), c"sharedApplication"), c"endBackgroundTask:", native.num(tid))
+        }
+    }
+}
+
+pub fn voice_lifecycle(root: native.Obj, active: bool) needs { native.Apple, Library, BookAudioEvents } {
+    let db = store(root)
+    if active {
+        voice_power_refresh(root)
+        voice_book_set_active(db, true)
+        let hub = node(db, "book.hub")
+        if hub != native.nil() {
+            let cmd = voice_dict()
+            native.put(cmd, "op", native.string("restore"))
+            book_push_queue(node(hub, "cmd_cond"), node(hub, "cmd_queue"), cmd)
+        }
+        return
+    }
+    voice_audition_stop(root)
+    if !native.phone() {
+        reader_voice_stop(db)
+        return
+    }
+    voice_book_set_active(db, false)
+    if !voice_silent() {
+        let app = native.get(native.Apple.cls(c"UIApplication"), c"sharedApplication")
+        if value(db, "book.bgTrans") == 0.0 {
+            let exp = native.Apple.auto(native.Apple.paint_block(root, BookAudioEvents.bg_trans_expire()))
+            let tid = native.msg_two(app, native.Apple.sel(c"beginBackgroundTaskWithName:expirationHandler:"),
+                native.string("Schedule book audio"), exp).bits()
+            save(db, "book.bgTrans", tid.to_f64())
+            voice_bg_schedule(root)
+            if tid != 0 {
+                save(db, "book.bgTrans", 0.0)
+                native.set(app, c"endBackgroundTask:", native.num(tid))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Book audio status labels, explanations, and size formatting (BookAudioPanel)
+// ---------------------------------------------------------------------------
+
+pub fn voice_book_label(status: native.Obj) -> str needs { native.Apple } {
+    if status == native.nil() { return "Prepare" }
+    let st = native.text(node(status, "state"))
+    let sub = native.text(node(status, "sub"))
+    if st == "queued" { return "Queued" }
+    if st == "rendering" { return "${(clamp(value(status, "fraction")) * 100.0 + 0.5).to_u64()}%" }
+    if st == "waiting" {
+        if sub == "power" { return "Waiting for power" }
+        if sub == "low_power" { return "Low Power Mode" }
+        if sub == "heat" { return "Cooling down" }
+        if sub == "storage" { return "Low storage" }
+        if sub == "limit" { return "Storage limit" }
+        if sub == "listening" { return "Listening" }
+        return "Waiting"
+    }
+    if st == "paused" { return "Paused" }
+    if st == "finished" { return "Ready" }
+    if st == "stale" { return "Out of date" }
+    if st == "failed" { return "Stopped" }
+    "Prepare"
+}
+
+pub fn voice_book_explanation(status: native.Obj) -> str needs { native.Apple } {
+    if status == native.nil() { return "" }
+    let st = native.text(node(status, "state"))
+    let sub = native.text(node(status, "sub"))
+    if st == "queued" { return "Waiting for the current book to finish." }
+    if st == "waiting" {
+        if sub == "power" { return "Connect to power to continue." }
+        if sub == "low_power" { return "Inkling will continue when Low Power Mode turns off." }
+        if sub == "heat" { return "Inkling will continue when the device cools down." }
+        if sub == "storage" { return "Free up space on this device. Inkling keeps 2 GB in reserve." }
+        if sub == "limit" { return "Remove some book audio to make room under the 4 GB limit." }
+        if sub == "listening" { return "Preparation will continue when you pause or stop listening." }
+        return "Open Inkling to continue."
+    }
+    if st == "stale" { return "The text or voice settings changed. Prepare the book again to replace this copy." }
+    if st == "failed" {
+        if sub == "synthesis" { return "Couldn’t read a passage. Check the English voices and try again." }
+        if sub == "storage" { return "Couldn’t save the audio. Check the available space and try again." }
+        return "Couldn’t open this book. Open it again and retry."
+    }
+    if st == "finished" { return "Listen from the reader as usual. Inkling will use this copy offline." }
+    ""
+}
+
+pub fn voice_format_bytes(bytes: i64) -> str needs { native.Apple } {
+    if bytes <= 0 { return "0 KB" }
+    native.text(native.msg_two(native.Apple.cls(c"NSByteCountFormatter"),
+        native.Apple.sel(c"stringFromByteCount:countStyle:"), native.num(bytes.to_u64()), native.nil()))
+}

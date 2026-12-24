@@ -1,0 +1,318 @@
+namespace app
+
+pub fn voice_dict() -> native.Obj needs { native.Apple } { native.make(c"NSMutableDictionary") }
+pub fn voice_copy(d:native.Obj) -> native.Obj needs { native.Apple } {
+    if d==native.nil() { voice_dict() } else { native.Apple.auto(native.get(d,c"mutableCopy")) }
+}
+pub fn voice_keys(d:native.Obj) -> native.Obj needs { native.Apple } {
+    native.send(native.get(d,c"allKeys"),c"sortedArrayUsingSelector:",native.Apple.sel(c"compare:"))
+}
+pub fn voice_count(d:native.Obj) -> u64 needs { native.Apple } { native.get(d,c"count").bits() }
+pub fn voice_at(a:native.Obj,i:u64) -> native.Obj needs { native.Apple } { native.send(a,c"objectAtIndex:",native.num(i)) }
+pub fn voice_bool(on:bool) -> native.Obj needs { native.Apple } {
+    native.send(native.Apple.cls(c"NSNumber"),c"numberWithBool:",native.num(if on { 1 } else { 0 }))
+}
+pub fn voice_json(d:native.Obj) -> native.Obj needs { native.Apple } {
+    native.msg_three(native.Apple.cls(c"NSJSONSerialization"),native.Apple.sel(c"dataWithJSONObject:options:error:"),d,native.num(2),native.nil())
+}
+pub fn voice_parse(data:native.Obj) -> native.Obj needs { native.Apple } {
+    native.msg_three(native.Apple.cls(c"NSJSONSerialization"),native.Apple.sel(c"JSONObjectWithData:options:error:"),data,native.num(1),native.nil())
+}
+pub fn voice_options() -> [speech.Voice;7] { [.System,.Inkling,.Heart,.Michael,.Bella,.Sarah,.Fenrir] }
+pub fn voice_named(id:str) -> speech.Voice {
+    for v in voice_options() { if speech.voice_id(v)==id { return v } }
+    .System
+}
+pub fn voice_name(v:speech.Voice) -> str {
+    match v { .System=>"System",.Inkling=>"Inkling",.Heart=>"Heart",.Michael=>"Michael",.Bella=>"Bella",.Sarah=>"Sarah",.Fenrir=>"Fenrir" }
+}
+pub fn voice_companion(v:speech.Voice) -> speech.Voice {
+    match v { .System=>.System,.Inkling=>.Sarah,.Bella=>.Sarah,.Heart=>.Bella,.Sarah=>.Heart,.Michael=>.Fenrir,.Fenrir=>.Michael }
+}
+pub fn voice_current(db:native.Obj) -> speech.Voice needs { native.Apple } {
+    voice_named(native.text(node(db,"voice.id")))
+}
+pub fn voice_design(d:native.Obj) -> speech.Design needs { native.Apple } {
+    speech.Design { warmth:value(d,"warmth").to_i32(),brightness:value(d,"brightness").to_i32(),character:value(d,"character").to_i32() }
+}
+pub fn voice_design_dict(d:speech.Design) -> native.Obj needs { native.Apple } {
+    let out=voice_dict()
+    save(out,"warmth",d.warmth.to_f64())
+    save(out,"brightness",d.brightness.to_f64())
+    save(out,"character",d.character.to_f64())
+    out
+}
+pub fn voice_zero() -> native.Obj needs { native.Apple } {
+    voice_design_dict(speech.Design {})
+}
+pub fn voice_signed(amount:i32,signed:bool) -> str {
+    if amount==0 { "0" } else if amount>0 && signed { "+$amount" } else { "$amount" }
+}
+pub fn voice_base64(bytes:[u8]) -> str {
+    let alpha=b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out=std.text.Builder.new()
+    let i=0u64
+    let n=bytes.len()
+    while i<n {
+        let a=bytes[i].to_u64()
+        let b=if i+1<n { bytes[i+1].to_u64() } else { 0u64 }
+        let c=if i+2<n { bytes[i+2].to_u64() } else { 0u64 }
+        let triple=(a<<16)|(b<<8)|c
+        out.push_byte(alpha[(triple>>18)&63])
+        out.push_byte(alpha[(triple>>12)&63])
+        out.push_byte(if i+1<n { alpha[(triple>>6)&63] } else { '=' })
+        out.push_byte(if i+2<n { alpha[triple&63] } else { '=' })
+        i+=3
+    }
+    out.finish()
+}
+pub fn voice_pack_id() -> str {
+    let manifest="af_bella.bin/f69d836209b78eb8c66e75e3cda491e26ea838a3674257e9d4e5703cbaf55c8b\naf_heart.bin/d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b\naf_sarah.bin/4409fbc125afabacc615d94db5398d847006a737b0247d6892b7a9a0007a2f0a\nam_fenrir.bin/c27989f741f7ee34d273a39d8a595cc0837d35f5ced9a29b7cc162614616df43\nam_michael.bin/1d1f21dd8da39c30705cd4c75d039d265e9bc4a2a93ed09bc9e1b1225eb95ba1\nmodel_quantized.onnx/fbae9257e1e05ffc727e951ef9b9c98418e6d79f1c9b6b13bd59f5c9028a1478"
+    let digest=host.sha256_digest(std.bytes.of_str(manifest))
+    voice_base64(digest)
+}
+pub fn voice_narration_id(book:books.book.Book,spans:[markup.Utf16Range]) -> str {
+    let w=std.bytes.Writer.new()
+    for i in 0u64..book.chapters.len() {
+        let ch=book.chapters[i]
+        let title=if ch.title is .Some(t) { t.clone() } else { "" }
+        let label=ch.label(i)
+        for content in [title,label,ch.text.clone()] {
+            let raw=std.bytes.of_str(content)
+            w.push_bytes(std.bytes.of_str("${raw.len()}:"))
+            w.push_bytes(raw)
+        }
+        let len=if i<spans.len() { spans[i].length } else { 0u64 }
+        w.push_bytes(std.bytes.of_str("$len:"))
+    }
+    let bytes=w.into_vec()
+    let digest=host.sha256_digest(bytes.view_of())
+    voice_base64(digest)
+}
+pub fn voice_fingerprint(profile:native.Obj,text_id:str) -> str needs { native.Apple } {
+    let data=voice_json(profile)
+    let raw=native.bytes(data)
+    let digest=host.sha256_digest(raw.view_of())
+    "${voice_pack_id()}/performance-1/$text_id/${voice_base64(digest)}"
+}
+pub fn voice_fingerprint_raw(profile_json:str,text_id:str) -> str {
+    let digest=host.sha256_digest(std.bytes.of_str(profile_json))
+    "${voice_pack_id()}/performance-1/$text_id/${voice_base64(digest)}"
+}
+pub fn voice_narrator(db:native.Obj) -> native.Obj needs { native.Apple } {
+    let prefs=node(db,"voice.prefs")
+    let narrator=voice_dict()
+    let id=speech.voice_id(voice_current(db))
+    let design=node(node(prefs,"designs"),id)
+    native.put(narrator,"voice",native.string(id))
+    native.put(narrator,"design",if design==native.nil() { voice_zero() } else { design })
+    narrator
+}
+pub fn voice_preset_match(prefs:native.Obj,narrator:native.Obj) -> str needs { native.Apple } {
+    let presets=node(prefs,"presets")
+    let keys=voice_keys(presets)
+    for i in 0u64..voice_count(keys) {
+        let k=native.text(voice_at(keys,i))
+        let p=node(presets,k)
+        if native.send(p,c"isEqual:",narrator).bits()!=0 { return k }
+    }
+    ""
+}
+pub fn voice_key(s:str) -> str needs { native.Apple } {
+    let low=voice_lower(voice_trim(s))
+    native.text(native.msg_two(native.string(low),native.Apple.sel(c"stringByReplacingOccurrencesOfString:withString:"),native.string("’"),native.string("'")))
+}
+pub fn voice_change_reading(prefs:native.Obj,original:str,term:str,sound:str) needs { native.Apple } {
+    let readings=voice_copy(node(prefs,"readings"))
+    if !original.is_empty() { native.set(readings,c"removeObjectForKey:",native.string(original)) }
+    let target_key=voice_key(term)
+    let keys=voice_keys(readings)
+    for i in 0u64..voice_count(keys) {
+        let k=native.text(voice_at(keys,i))
+        if voice_key(k)==target_key { native.set(readings,c"removeObjectForKey:",native.string(k)) }
+    }
+    native.put(readings,voice_trim(term),native.string(voice_trim(sound)))
+    native.put(prefs,"readings",readings)
+}
+pub fn voice_make_part(choice:str) -> native.Obj needs { native.Apple } {
+    if choice.is_empty() { return native.nil() }
+    let d=voice_dict()
+    if choice=="narrator" {
+        native.put(d,"narrator",voice_dict())
+        return d
+    }
+    let inner=voice_dict()
+    native.put(inner,"_0",native.string(choice))
+    native.put(d,"voice",inner)
+    d
+}
+pub fn voice_part_choice(part:native.Obj) -> str needs { native.Apple } {
+    if part==native.nil() { return "" }
+    if node(part,"narrator")!=native.nil() { return "narrator" }
+    native.text(node(node(part,"voice"),"_0"))
+}
+pub fn voice_empty() -> native.Obj needs { native.Apple } {
+    let prefs=voice_dict()
+    for key in ["designs","casts","readings","presets"] { native.put(prefs,key,voice_dict()) }
+    prefs
+}
+pub fn voice_cast() -> native.Obj needs { native.Apple } {
+    let d=voice_dict()
+    native.put(d,"enabled",voice_bool(false))
+    native.put(d,"parts",voice_dict())
+    native.put(d,"aliases",voice_dict())
+    native.put(d,"leads",native.make(c"NSMutableArray"))
+    d
+}
+pub fn voice_book(db:native.Obj) -> str needs { native.Apple } { native.text(node(node(db,"reader.item"),"id")) }
+pub fn voice_profile(db:native.Obj) -> native.Obj needs { native.Apple } {
+    let prefs=node(db,"voice.prefs")
+    let profile=voice_dict()
+    let narrator=voice_dict()
+    let id=speech.voice_id(voice_current(db))
+    let design=node(node(prefs,"designs"),id)
+    native.put(narrator,"voice",native.string(id))
+    native.put(narrator,"design",if design==native.nil() { voice_zero() } else { design })
+    native.put(profile,"narrator",narrator)
+    let cast=node(node(prefs,"casts"),voice_book(db))
+    native.put(profile,"cast",if id!="system" && value(cast,"enabled")==1.0 { cast } else { voice_cast() })
+    native.put(profile,"readings",node(prefs,"readings"))
+    profile
+}
+pub fn voice_lower(name:str) -> str needs { native.Apple } { native.text(native.get(native.string(name),c"lowercaseString")) }
+pub fn voice_trim(name:str) -> str needs { native.Apple } {
+    let parts=native.send(native.string(name),c"componentsSeparatedByCharactersInSet:",native.get(native.Apple.cls(c"NSCharacterSet"),c"whitespaceAndNewlineCharacterSet"))
+    let words:Vec<str>=[]
+    for i in 0u64..voice_count(parts) {
+        let word=native.text(voice_at(parts,i))
+        if !word.is_empty() { words.push(word) }
+    }
+    std.text.join(words," ")
+}
+pub fn voice_matches(s:str,pattern:str) -> bool needs { native.Apple } {
+    let t=native.string(s)
+    native.Apple.search_range(t,native.Apple.sel(c"rangeOfString:options:range:"),native.string(pattern),1024,native.Range { location:0,length:native.get(t,c"length").bits() }).location<native.get(t,c"length").bits()
+}
+pub fn voice_valid(term:str,sound:str) -> bool needs { native.Apple } {
+    term.split(" ").len()<=8 && voice_matches(term,r#"^(?:\X){1,64}$"#) && voice_matches(term,r#"[\p{L}\p{N}]"#) &&
+        native.get(native.string(sound),c"length").bits()<=64 && voice_matches(sound,r#"^[\p{L} .’'-]+$"#) && voice_matches(sound,r#"\p{L}"#)
+}
+
+/// Store the billing order once. A surname is an alias only when it has
+/// exactly one longer spelling, and explicit choices always take precedence.
+pub fn voice_enable(cast:native.Obj,names:native.Obj) needs { native.Apple } {
+    native.put(cast,"enabled",voice_bool(true))
+    let leads=node(cast,"leads")
+    if voice_count(leads)>0 { return }
+    let groups=voice_dict()
+    for i in 0u64..voice_count(names) {
+        let name=native.get(voice_at(names,i),c"lowercaseString")
+        let last=native.text(native.get(native.send(name,c"componentsSeparatedByString:",native.string(" ")),c"lastObject"))
+        if node(groups,last)==native.nil() { native.put(groups,last,native.make(c"NSMutableArray")) }
+        native.set(node(groups,last),c"addObject:",name)
+    }
+    let aliases=node(cast,"aliases")
+    let keys=voice_keys(groups)
+    for i in 0u64..voice_count(keys) {
+        let last=voice_at(keys,i)
+        let group=node(groups,native.text(last))
+        if voice_count(group)==2 && native.send(group,c"containsObject:",last).bits()!=0 {
+            native.put(aliases,native.text(voice_at(group,1)),voice_at(group,0))
+        }
+    }
+    for i in 0u64..voice_count(names) {
+        let name=native.get(voice_at(names,i),c"lowercaseString")
+        if node(aliases,native.text(name))==native.nil() { native.set(leads,c"addObject:",name) }
+        if voice_count(leads)==5 { break }
+    }
+}
+pub fn voice_part(cast:native.Obj,printed:str,narrator:speech.Voice) -> speech.Voice needs { native.Apple } {
+    if value(cast,"enabled")==0.0 || narrator==.System { return narrator }
+    let key=voice_lower(printed)
+    let alias=node(node(cast,"aliases"),key)
+    let name=if alias==native.nil() { key.clone() } else { native.text(alias) }
+    let parts=node(cast,"parts")
+    let manual=node(parts,key)
+    if manual==native.nil() { manual=node(parts,name) }
+    if manual!=native.nil() {
+        let v=voice_named(native.text(node(node(manual,"voice"),"_0")))
+        return if v==.System { narrator } else { v }
+    }
+    let leads=node(cast,"leads")
+    let slot=native.send(leads,c"indexOfObject:",native.string(name)).bits()
+    if slot>=voice_count(leads) {
+        let bytes=host.sha256_digest(std.bytes.of_str(name))
+        slot=0
+        for i in 0u64..4 { slot=slot*256+bytes[i].to_u64() }
+    }
+    let v=[speech.Voice.Bella,.Michael,.Sarah,.Fenrir,.Heart][slot%5]
+    if v==narrator { .Inkling } else { v }
+}
+
+/// Pure-Blood cast voice lookup (identical billing/hash logic, no `native.Apple` needed).
+pub fn voice_part_pure(enabled:bool,parts:Map<str,str>,aliases:Map<str,str>,leads:[str],printed:str,narrator:speech.Voice) -> speech.Voice {
+    if !enabled || narrator==.System { return narrator }
+    let key=printed.lower()
+    let name=if aliases.get_cloned(key) is .Some(a) { a } else { key.clone() }
+    let manual:Option<str>=if parts.get_cloned(key) is .Some(m) { .Some(m) } else { parts.get_cloned(name) }
+    if manual is .Some(choice) {
+        if choice=="narrator" { return narrator }
+        let v=voice_named(choice)
+        return if v==.System { narrator } else { v }
+    }
+    let slot=leads.len()
+    for i in 0u64..leads.len() { if leads[i]==name { slot=i; break } }
+    if slot>=leads.len() {
+        let bytes=host.sha256_digest(std.bytes.of_str(name))
+        slot=0
+        for i in 0u64..4 { slot=slot*256+bytes[i].to_u64() }
+    }
+    let v=[speech.Voice.Bella,.Michael,.Sarah,.Fenrir,.Heart][slot%5]
+    if v==narrator { .Inkling } else { v }
+}
+
+priv fn voice_kind(o:native.Obj,cls:std.ffi.CStr) -> bool needs { native.Apple } {
+    native.send(o,c"isKindOfClass:",native.Apple.cls(cls)).bits()!=0
+}
+priv fn voice_design_ok(d:native.Obj) -> bool needs { native.Apple } {
+    for k in ["warmth","brightness","character"] {
+        if !voice_kind(node(d,k),c"NSNumber") || std.f64.abs(value(d,k))>100.0 || std.f64.floor(value(d,k))!=value(d,k) { return false }
+    }
+    true
+}
+pub fn voice_readable(prefs:native.Obj) -> bool needs { native.Apple } {
+    for key in ["readings","designs","presets","casts"] {
+        let d=node(prefs,key)
+        if !voice_kind(d,c"NSDictionary") { return false }
+        let keys=voice_keys(d)
+        for i in 0u64..voice_count(keys) {
+            let item=node(d,native.text(voice_at(keys,i)))
+            if key=="readings" { if !voice_kind(item,c"NSString") { return false } }
+            else if key=="designs" { if !voice_design_ok(item) { return false } }
+            else if key=="presets" {
+                if !voice_design_ok(node(item,"design")) || !voice_kind(node(item,"voice"),c"NSString") { return false }
+            } else if !voice_kind(node(item,"enabled"),c"NSNumber") || !voice_kind(node(item,"parts"),c"NSDictionary") ||
+                !voice_kind(node(item,"aliases"),c"NSDictionary") || !voice_kind(node(item,"leads"),c"NSArray") { return false }
+        }
+    }
+    true
+}
+
+test "Swift Codable casts, saved designs and readings round trip without changing billing" {
+    provide { native.Apple,native.Security } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        let raw=r#"{"readings":{"Caoimhe":"Keeva"},"designs":{},"presets":{"Lantern":{"voice":"af_heart","design":{"warmth":60,"brightness":45,"character":35}}},"casts":{"b":{"enabled":true,"parts":{"finn":{"voice":{"_0":"am_michael"}},"jane":{"narrator":{}}},"aliases":{},"leads":[]}}}"#
+        let p=voice_parse(native.data(std.bytes.of_str(raw)))
+        assert voice_readable(p)
+        let cast=node(node(p,"casts"),"b")
+        voice_enable(cast,voice_parse(native.data(b"[\"Bennet\",\"Mr. Bennet\",\"Jane\"]")))
+        let decoded=voice_parse(voice_json(p))
+        let saved=node(node(decoded,"casts"),"b")
+        assert voice_part(saved,"Finn",.Heart)==.Michael && voice_part(saved,"Jane",.Heart)==.Heart
+        assert voice_part(saved,"Mr. Bennet",.Heart)==.Bella && voice_part(saved,"Bennet",.Bella)==.Inkling
+        assert voice_design(node(node(node(decoded,"presets"),"Lantern"),"design")).brightness==45
+        assert voice_valid(voice_trim("  Caoimhe  "),"Keeva") && !voice_valid("test","bad1")
+        assert !voice_readable(voice_dict())
+    }
+}
