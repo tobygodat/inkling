@@ -203,6 +203,7 @@ pub fn go(root: native.Obj, target: f64) needs { Library, native.Apple } {
     if !native.phone() { save(db, "page", target); refresh(root, false); return }
     if node(db, "clock") != native.nil() { return }
     let link = native.msg_two(native.Apple.cls(c"CADisplayLink"), native.Apple.sel(c"displayLinkWithTarget:selector:"), root, native.Apple.sel(c"tick:"))
+    native.Apple.frame_rate(link,native.Apple.sel(c"setPreferredFrameRateRange:"),native.Rate { minimum:60.0,maximum:120.0,preferred:120.0 })
     native.put(db, "clock", link)
     let _ = native.msg_two(link, native.Apple.sel(c"addToRunLoop:forMode:"), native.get(native.Apple.cls(c"NSRunLoop"), c"mainRunLoop"), native.common_modes())
 }
@@ -212,11 +213,11 @@ pub fn tick(root: native.Obj, link: native.Obj) needs { Library, native.Apple } 
     let goal = value(db, "target")
     let t = value(db, "page")
     let v = value(db, "speed")
-    let omega = 18.18
-    let step = 1.0 + dt * omega
-    v = (v + dt * omega * omega * (goal - t)) / (step * step)
-    let next = clamp(t + dt * v)
-    if value(db, "reduced") == 1.0 { next = clamp(t + (goal * 2.0 - 1.0) * dt / 0.14) }
+    let next = clamp(page_step(t,mut v,goal,dt))
+    if value(db,"reduced")==1.0 {
+        if t!=goal { native.fade(root,native.INKLINGMOTION_REDUCEDDURATION) }
+        next=goal
+    }
     if next == goal || (std.f64.abs(next - goal) < 0.0015 && std.f64.abs(v) < 0.02) {
         next = goal
         v = 0.0
@@ -260,4 +261,15 @@ pub fn pan(root: native.Obj, sender: native.Obj) needs { Library, native.Apple }
         save(db, "speed", -speed / (w * 0.92))
         go(root, finish(value(db, "page"), speed, w, state == 3))
     }
+}
+
+pub fn page_step(t:f64,mut v:f64,goal:f64,dt:f64) -> f64 {
+    // Exact critically damped response, including velocity when grabbed.
+    // SwiftUI Spring(duration:bounce:0) uses one angular cycle per duration.
+    let omega = 6.283185307179586/native.INKLINGMOTION_PAGESPRING
+    let decay = std.f64.exp(-omega*dt)
+    let x = t-goal
+    let c = v+omega*x
+    v = (v-omega*c*dt)*decay
+    goal+(x+c*dt)*decay
 }
