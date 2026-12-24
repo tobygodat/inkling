@@ -1,0 +1,228 @@
+namespace app
+
+/// Keep the last readable viewport while TextKit lays out a different measure.
+/// Only the text is covered. The sheet, bars and scroll gestures stay live.
+pub fn reader_hold(db:native.Obj) needs { native.Apple } {
+    if node(db,"reader.held")!=native.nil() { return }
+    let view=node(db,"reader")
+    let shot=native.send(view,c"snapshotViewAfterScreenUpdates:",native.nil())
+    if shot==native.nil() { return }
+    let r=frame_of(view)
+    place(shot,r.x,r.y,r.w,r.h)
+    native.set(shot,c"setUserInteractionEnabled:",native.nil())
+    native.add(node(db,"detail"),shot)
+    native.put(db,"reader.held",shot)
+}
+
+pub fn reader_release(db:native.Obj,fade:bool) needs { native.Apple } {
+    let shot=node(db,"reader.held")
+    if shot==native.nil() { return }
+    if fade {
+        alpha(shot,0.0)
+        native.settle(native.get(shot,c"layer"),"opacity",1.0,0.13)
+        native.Apple.later(shot,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.25)
+    } else { let _=native.get(shot,c"removeFromSuperview") }
+    reader_drop(db,"reader.held")
+}
+
+/// Lift the row's actual label geometry. Resizing a UILabel every display
+/// tick rewraps a long title and can put a second headline over the byline.
+pub fn reader_carry(root:native.Obj,t:f64) needs { native.Apple } {
+    let db=store(root)
+    let title=node(db,"carried")
+    let source=node(db,"selectedName")
+    let moving=t>0.0 && t<1.0 && value(db,"reduced")==0.0
+    let valid=moving && native.get(source,c"window")!=native.nil()
+        && native.send(native.get(source,c"text"),c"isEqualToString:",native.get(title,c"text")).bits()!=0
+    hidden(title,!valid)
+    hidden(source,valid)
+    if !valid { return }
+    let r=bounds(source)
+    let start=native.Apple.convert_point(source,native.Apple.sel(c"convertPoint:toView:"),native.Size { w:0.0,h:0.0 },root)
+    if start.h+r.h<=value(db,"top") || start.h>=value(db,"foot") { hidden(title,true); hidden(source,false); return }
+    let item=node(db,"reader.item")
+    let headline=value(item,"settings.article")==1.0 && value(item,"fraction")==0.0 && value(db,"scrollY")<1.0
+    let x=if headline { value(db,"reader.insetSide") } else { start.w }
+    let y=if headline { value(db,"reader.insetTop") } else { value(db,"top") }
+    let u=clamp(t/0.68)
+    let f=u*u*(3.0-2.0*u)
+    let size=native.Apple.d(native.get(source,c"font"),native.Apple.sel(c"pointSize"))
+    let scale=if headline && size>0.0 { 1.0+f*(value(db,"reader.headlineSize")/size-1.0) } else { 1.0 }
+    let layer=native.get(title,c"layer")
+    let _=native.Apple.rect(layer,native.Apple.sel(c"setBounds:"),r)
+    native.Apple.size(layer,native.Apple.sel(c"setPosition:"),native.Size {
+        w:start.w+(x-start.w)*f+r.w*scale/2.0,h:start.h+(y-start.h)*f+r.h*scale/2.0
+    })
+    let _=native.msg_two(layer,native.Apple.sel(c"setValue:forKeyPath:"),native.number(scale),native.string("transform.scale"))
+    alpha(title,clamp((0.68-t)/0.28))
+}
+
+@overflow(wrap)
+priv fn blot_corner(x:u32,y:u32,seed:u32) -> f64 {
+    let h=x*374761393+y*668265263+seed*2246822519
+    h=(h^(h>>13))*1274126177
+    (h^(h>>16)).to_f64()/4294967295.0
+}
+priv fn blot_smooth(t:f64) -> f64 { t*t*(3.0-2.0*t) }
+priv fn blot_noise(x:f64,y:f64,seed:u32) -> f64 {
+    let a=x.to_u32()
+    let b=y.to_u32()
+    let u=blot_smooth(x-a.to_f64())
+    let v=blot_smooth(y-b.to_f64())
+    (blot_corner(a,b,seed)*(1.0-u)+blot_corner(a+1,b,seed)*u)*(1.0-v)
+        +(blot_corner(a,b+1,seed)*(1.0-u)+blot_corner(a+1,b+1,seed)*u)*v
+}
+priv fn blot_grain(x:f64,y:f64,seed:u32) -> f64 {
+    let sum=0.55*blot_noise(x,y,seed)+0.3*blot_noise(x*2.1+7.0,y*2.1+3.0,seed)
+        +0.15*blot_noise(x*4.3+1.0,y*4.3+9.0,seed)
+    sum*2.0-1.0
+}
+priv fn blot_dir(x:f64,y:f64) -> u64 {
+    ((std.f64.atan2(y,x)/6.283185307179586+1.0)*64.0).to_u64()%64
+}
+
+/// Build and cache the two paper-wash ink masks once per session so tapping a
+/// paper swatch never stalls the main thread recomputing 131k noise pixels.
+pub fn reader_blot_prepare(db:native.Obj) needs { native.Apple,native.Graphics } {
+    if node(db,"reader.blotLanded")!=native.nil() && node(db,"reader.blotSpread")!=native.nil() { return }
+    let space=native.Graphics.rgb()
+    defer native.Graphics.release(space)
+    for spread in [false,true] {
+        let pull=if spread { 0.42 } else { 0.15 }
+        let feather=if spread { 0.15 } else { 0.08 }
+        let clear:[f64; 64]=[1.7; 64]
+        let pixels=Vec.zeroed_u8(262144)
+        for i in 0u64..65536u64 {
+            let x=((i%256).to_f64()+0.5)/256.0*3.4-1.7
+            let y=((i/256).to_f64()+0.5)/256.0*3.4-1.7
+            let radius=std.f64.sqrt(x*x+y*y)
+            let g=blot_grain(x*2.2+20.0,y*2.2+20.0,3)+0.35*blot_grain(x*7.0+20.0,y*7.0+20.0,4)
+            let front=radius-g*pull*std.f64.min(1.0,radius*1.4)
+            let a=blot_smooth(std.f64.min(1.0,std.f64.max(0.0,(front-1.0+feather)/(2.0*feather))))
+            pixels[i*4+3]=(a*255.0).to_u32().to_u8()
+            if a>0.02 {
+                let k=blot_dir(x,y)
+                clear[k]=std.f64.min(clear[k],radius)
+            }
+        }
+        let provider=native.Graphics.provider(native.data(pixels.view_of()))
+        defer native.Graphics.release(provider)
+        let img=native.Graphics.cgimage(256,256,8,32,1024,space,0x2002,provider,0,true,0)
+        if img!=native.nil() {
+            native.put(db,if spread { "reader.blotSpread" } else { "reader.blotLanded" },img)
+            native.Graphics.release(img)
+        }
+        if spread {
+            let table=native.make(c"NSMutableArray")
+            for k in 0u64..64u64 { native.set(table,c"addObject:",native.number(clear[k])) }
+            native.put(db,"reader.blotClear",table)
+        }
+    }
+}
+
+priv fn reader_blot_reach(table:native.Obj,page:native.Rect) -> f64 needs { native.Apple } {
+    let clear:[f64; 64]=[1.7; 64]
+    for k in 0u64..64u64 {
+        clear[k]=native.Apple.d(native.send(table,c"objectAtIndex:",native.num(k)),native.Apple.sel(c"doubleValue"))
+    }
+    let far=0.0f64
+    for i in 0u64..9u64 {
+        let part=i.to_f64()/8.0
+        for edge in 0u64..4u64 {
+            let x=page.w*(if edge<2 { part } else { (edge-2).to_f64() })-page.x
+            let y=page.h*(if edge<2 { edge.to_f64() } else { part })-page.y
+            let k=blot_dir(x,y)
+            let least=std.f64.min(clear[k],std.f64.min(clear[(k+1)%64],clear[(k+63)%64]))
+            far=std.f64.max(far,std.f64.sqrt(x*x+y*y)/least)
+        }
+    }
+    far
+}
+
+pub fn reader_soak(db:native.Obj,layer:native.Obj,page:native.Rect,reduced:bool) needs { native.Apple,native.Graphics } {
+    if reduced {
+        let fade=native.send(native.Apple.cls(c"CABasicAnimation"),c"animationWithKeyPath:",native.string("opacity"))
+        native.set(fade,c"setFromValue:",native.number(1.0))
+        native.set(fade,c"setToValue:",native.number(0.0))
+        native.duration(fade,native.INKLINGMOTION_REDUCEDDURATION)
+        native.set(fade,c"setFillMode:",native.string("forwards"))
+        native.set(fade,c"setRemovedOnCompletion:",native.nil())
+        let _=native.msg_two(layer,native.Apple.sel(c"addAnimation:forKey:"),fade,native.string("fade"))
+        return
+    }
+    reader_blot_prepare(db)
+    let first=node(db,"reader.blotLanded")
+    let last=node(db,"reader.blotSpread")
+    let table=node(db,"reader.blotClear")
+    if first==native.nil() || last==native.nil() || table==native.nil() { return }
+    let r=reader_blot_reach(table,page)
+    if r<=0.0 { return }
+    let tx=native.Apple.cls(c"CATransaction")
+    let _=native.get(tx,c"begin")
+    defer { let _=native.get(tx,c"commit") }
+    native.set(tx,c"setDisableActions:",native.num(1))
+    let mask=native.make(c"CALayer")
+    let side=r*3.4
+    let _=native.Apple.rect(mask,native.Apple.sel(c"setBounds:"),native.frame(0.0,0.0,side,side))
+    native.Apple.size(mask,native.Apple.sel(c"setPosition:"),native.Size { w:page.x,h:page.y })
+    native.set(mask,c"setContents:",first)
+    let start_scale=60.0/r
+    let _=native.msg_two(mask,native.Apple.sel(c"setValue:forKeyPath:"),native.number(start_scale),native.string("transform.scale"))
+    let far=std.f64.max(page.w,page.h)*r/60.0
+    let seam=side*0.02
+    for rect in [native.frame(-far,-far,far+seam,side+far*2.0),native.frame(side-seam,-far,far+seam,side+far*2.0),
+                 native.frame(0.0,-far,side,far+seam),native.frame(0.0,side-seam,side,far+seam)] {
+        let dry=native.make(c"CALayer")
+        let _=native.Apple.rect(dry,native.Apple.sel(c"setFrame:"),rect)
+        native.set(dry,c"setBackgroundColor:",native.get(native.color(0),c"CGColor"))
+        native.set(mask,c"addSublayer:",dry)
+    }
+    native.set(layer,c"setMask:",mask)
+    let animations=native.make(c"NSMutableArray")
+    for key in ["transform.scale","contents"] {
+        let a=native.send(native.Apple.cls(c"CABasicAnimation"),c"animationWithKeyPath:",native.string(key))
+        native.set(a,c"setFromValue:",if key=="contents" { first } else { native.number(start_scale) })
+        native.set(a,c"setToValue:",if key=="contents" { last } else { native.number(1.0) })
+        native.duration(a,native.INKLINGMOTION_PAPERDURATION)
+        native.set(animations,c"addObject:",a)
+    }
+    let group=native.make(c"CAAnimationGroup")
+    native.set(group,c"setAnimations:",animations)
+    native.duration(group,native.INKLINGMOTION_PAPERDURATION)
+    native.set(group,c"setTimingFunction:",native.Apple.timing(native.Apple.cls(c"CAMediaTimingFunction"),native.Apple.sel(c"functionWithControlPoints::::"),0.4,0.1,0.7,0.6))
+    native.set(group,c"setFillMode:",native.string("forwards"))
+    native.set(group,c"setRemovedOnCompletion:",native.nil())
+    let _=native.msg_two(mask,native.Apple.sel(c"addAnimation:forKey:"),group,native.string("soak"))
+}
+
+pub fn reader_wash_chrome(root:native.Obj,token:native.Obj) needs { native.Apple } {
+    let db=store(root)
+    if value(db,"reader.washChrome")!=1.0 { return }
+    if token!=native.nil() && token!=node(db,"reader.washToken") { return }
+    save(db,"reader.washChrome",0.0)
+    let nav=native.get(native.get(root,c"nextResponder"),c"navigationController")
+    let bar=native.get(nav,c"navigationBar")
+    if bar!=native.nil() { native.fade(bar,0.16) }
+    reader_header_sync(root)
+}
+
+pub fn reader_wash_end(root:native.Obj,snapshot:native.Obj) needs { native.Apple } {
+    let db=store(root)
+    let _=native.get(snapshot,c"removeFromSuperview")
+    if snapshot==node(db,"reader.washSnap") {
+        reader_drop(db,"reader.washSnap")
+        reader_wash_chrome(root,native.nil())
+    }
+}
+
+/// Touching or leaving the page hurries an active paper wash away.
+pub fn reader_wash_hurry(root:native.Obj) needs { native.Apple } {
+    let db=store(root)
+    let snap=node(db,"reader.washSnap")
+    if snap==native.nil() { return }
+    reader_drop(db,"reader.washSnap")
+    reader_wash_chrome(root,native.nil())
+    alpha(snap,0.0)
+    native.settle(native.get(snap,c"layer"),"opacity",1.0,native.INKLINGMOTION_TOUCHSPRING)
+    native.Apple.later(snap,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.22)
+}
