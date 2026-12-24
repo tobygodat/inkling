@@ -1,5 +1,5 @@
 #!/bin/bash
-# Films the fixed 16-clip delight suite on a disposable headless iPhone 17 Pro simulator.
+# Films the fixed 18-clip delight suite on a disposable headless iPhone 17 Pro simulator.
 #
 #   blood/compare/app/delight/film.sh [--swift] [--rebuild] [clip ...]
 #
