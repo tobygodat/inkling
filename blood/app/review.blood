@@ -173,8 +173,22 @@ pub fn review_text(root: native.Obj, r: core.review.Review, index: u64, p: nativ
         }
     }
     let v = node(db,"review.view")
+    let clip = native.get(node(db,"review.scroll"),c"contentView")
+    let y = bounds(clip).y
     native.set(native.get(v,c"textStorage"),c"setAttributedString:",out)
-    native.Apple.set_range(v,native.Apple.sel(c"scrollRangeToVisible:"),selected)
+    // A decision changes a few words. The page stays where it is, and
+    // scrolls only when the next change is out of sight.
+    let layout = native.get(v,c"textLayoutManager")
+    native.set(layout,c"ensureLayoutForRange:",native.get(layout,c"documentRange"))
+    let _ = native.get(v,c"sizeToFit")
+    let last = std.f64.max(0.0,bounds(v).h-bounds(clip).h)
+    native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: std.f64.min(y,last) })
+    native.set(node(db,"review.scroll"),c"reflectScrolledClipView:",clip)
+    // The Ask bar covers the last 80 points.
+    let edge = native.Apple.sel(c"characterIndexForInsertionAtPoint:")
+    let first = native.Apple.at(v,edge,native.Size { w: 0.0,h: bounds(clip).y+4.0 }).bits()
+    let end = native.Apple.at(v,edge,native.Size { w: bounds(v).w,h: bounds(clip).y+bounds(clip).h-84.0 }).bits()
+    if selected.location < first || selected.location+selected.length > end { native.Apple.set_range(v,native.Apple.sel(c"scrollRangeToVisible:"),selected) }
     inline_controls(root,r,slots,p)
 }
 
@@ -185,15 +199,10 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
     let state = value(db,"review.active")
     let previous = value(db,"motion.review")
     save(db,"motion.review",state)
-    // Returning to the draft uncovers prose immediately. Never slide
-    // snapshots of the old controls over it. Keep the card and its action
-    // together, including when a fast answer skips the waiting state.
-    if !native.phone() && state!=previous && state!=0.0 {
-        if previous==0.0 {
-            for key in ["review.card","review.versionLine","review.stats","review.b0"] {
-                chrome_in(db,node(db,key),-66.0)
-            }
-        }
+    if !native.phone() && state!=previous && state!=0.0 && !mac_direct(db) {
+        // Only what was not there while it waited.
+        let new: Vec<str> = if previous==0.0 { ["review.card","review.versionLine","review.stats","review.b0","review.b3","review.b4"] } else { ["review.b3","review.b4"] }
+        for key in new { mac_settle(node(db,key),"opacity",-1.0,0.15) }
     }
     if !native.phone() { hidden(panel,state == 0.0) }
     let editor = node(db,"writer.editor")
@@ -220,7 +229,10 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
     let waiting = state == 1.0
     hidden(node(db,"writer.scroll"),!waiting)
     hidden(node(db,"writer.placeholder"),true)
-    place(panel,0.0,0.0,w,if waiting { 66.0 } else { h })
+    // The first line of the draft starts 44 pt below the header and never moves.
+    // On Mac, keep the pending banner as a compact 34 pt single-line bar so 10 pt
+    // of clear paper separates it from the draft at both narrow and wide widths.
+    place(panel,0.0,0.0,w,if waiting { 34.0 } else { h })
     native.fill(panel,p.ground,0.0)
     for i in 0u64..8 {
         let b = node(db,"review.b$i")
@@ -230,25 +242,34 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
     let card = node(db,"review.card")
     let rule = node(db,"review.rule")
     hidden(rule,true)
-    native.fill(card,p.surface,12.0)
+    native.fill(card,p.surface,if waiting { 10.0 } else { 12.0 })
     writer_border(card,p.hairline,1.0)
-    let top = 12.0
-    place(card,side,top,width,54.0)
+    let top = if waiting { 0.0 } else { 12.0 }
+    place(card,side,top,width,if waiting { 34.0 } else { 54.0 })
     let version = value(db,"review.version").to_u64()
     let line = node(db,"review.versionLine")
     text(line,native.string("Version $version"))
-    style(line,"Inter-Medium",14.0,p.ink)
-    place(line,side+12.0,top+7.0,width-154.0,20.0)
     let stats = node(db,"review.stats")
-    style(stats,"Inter-Regular",12.0,p.muted)
-    place(stats,side+12.0,top+26.0,width-154.0,20.0)
     for key in ["review.scroll","review.choices","review.count"] { hidden(node(db,key),waiting) }
     if waiting {
-        place(node(db,"review.b0"),w-side-96.0,8.0,96.0,46.0)
         let count = value(db,"review.words").to_u64()
         text(stats,native.string("Asking… $count words so far"))
+        style(line,"Inter-Medium",13.0,p.ink)
+        place(line,side+14.0,8.0,72.0,18.0)
+        style(stats,"Inter-Regular",12.0,p.muted)
+        native.set(stats,c"setMaximumNumberOfLines:",native.num(1))
+        native.set(stats,c"setLineBreakMode:",native.num(4))
+        place(stats,side+90.0,9.0,std.f64.max(40.0,width-176.0),17.0)
+        let cancel = node(db,"review.b0")
+        native.fill(cancel,p.segment,8.0)
+        mac_caption(cancel,"Cancel","Inter-Medium",12.0,p.ink)
+        place(cancel,w-side-74.0,4.0,66.0,26.0)
         return
     }
+    style(line,"Inter-Medium",14.0,p.ink)
+    place(line,side+12.0,top+7.0,width-154.0,20.0)
+    style(stats,"Inter-Regular",12.0,p.muted)
+    place(stats,side+12.0,top+26.0,width-154.0,20.0)
     let .Some(r) = unpack_review(native.text(node(db,"review.session"))) else { return }
     let i = value(db,"review.index").to_u64()
     let .Some(c) = r.change(i) else { return }
@@ -272,8 +293,9 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
     let bottom = h-114.0-(if c.more > 0 { 52.0 } else { 0.0 })-(if c.decision == .Pending { 0.0 } else { 48.0 })
     let view = node(db,"review.view")
     native.set(view,c"setBackgroundColor:",native.color(p.ground))
-    place(node(db,"review.scroll"),side,prose_top,width,bottom-prose_top-8.0)
-    native.Apple.size(view,native.Apple.sel(c"setFrameSize:"),native.Size { w: width,h: std.f64.max(1.0,bottom-prose_top-8.0) })
+    place(node(db,"review.scroll"),side,prose_top,width,h-prose_top)
+    // Never shorter than it is, or the scroll view would lose its place.
+    native.Apple.size(view,native.Apple.sel(c"setFrameSize:"),native.Size { w: width,h: std.f64.max(bounds(view).h,std.f64.max(1.0,bottom-prose_top-8.0)) })
     let pills = review_text(root,r,i,p)
     save(db,"review.inline",if pills { 1.0 } else { 0.0 })
     if pills && c.more == 0 && width >= 460.0 {
@@ -282,6 +304,7 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
         place(node(db,"review.scroll"),side,prose_top,width,h-prose_top)
         return
     }
+    place(node(db,"review.scroll"),side,prose_top,width,bottom-prose_top-8.0)
     hidden(rule,false)
     native.fill(rule,p.hairline,0.0)
     place(rule,0.0,bottom-8.0,w,1.0)

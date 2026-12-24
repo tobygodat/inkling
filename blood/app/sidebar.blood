@@ -3,10 +3,10 @@ namespace app
 /// Keep the rail and the list mounted as one unit, including during a reversal.
 /// Only the visible panel reserves space in the reading column.
 pub fn panel_visible(db: native.Obj, l: Layout) -> bool needs { native.Apple } {
-    value(db,"sidebarHidden")==0.0 && (value(db,"page")==0.0 || (!l.compact && value(db,"tab")!=2.0))
+    value(db,"sidebarHidden")==0.0 && (value(db,"panel.overlay")==1.0 || value(db,"page")==0.0 || (!l.compact && value(db,"tab")!=2.0))
 }
 pub fn page_left(db: native.Obj,l: Layout) -> f64 needs { native.Apple } {
-    if native.phone() || l.compact || !panel_visible(db,l) { 0.0 } else { l.side+l.list }
+    if native.phone() || l.compact || value(db,"tab")==2.0 || !panel_visible(db,l) { 0.0 } else { l.side+l.list }
 }
 
 pub fn panel_icon(b: native.Obj, name: str, id: str, title: str, size: f64, tint: u64, background: u64) needs { native.Apple } {
@@ -33,19 +33,7 @@ pub fn panel_frame(root: native.Obj,mount: bool,l: Layout,p: native.Palette) nee
     let old = frame_of(panel)
     place(panel,if show { 10.0 } else { -450.0 },10.0,l.list+66.0,l.height-20.0)
     native.set(panel,c"setAccessibilityHidden:",native.num(if show { 0 } else { 1 }))
-    if !mount && show!=(value(db,"panel.shown")==1.0) {
-        if value(db,"reduced")==1.0 { native.fade(root,native.INKLINGMOTION_REDUCEDDURATION) }
-        else {
-            native.settle(layer,"position.x",old.x-frame_of(panel).x,native.INKLINGMOTION_PLACESPRING)
-            if !l.compact && value(db,"tab")!=2.0 {
-                let delta = (if show { -1.0 } else { 1.0 })*(l.side+l.list)/2.0
-                for key in ["detail","nothingOpen","glass","ask","ask.attach","ask-panel"] {
-                    native.settle(native.get(node(db,key),c"layer"),"position.x",delta,native.INKLINGMOTION_PLACESPRING)
-                }
-            }
-        }
-    }
-    save(db,"panel.shown",if show { 1.0 } else { 0.0 })
+    mac_panel_motion(db,show,old,l)
 }
 
 pub fn panel_header(db:native.Obj,l:Layout,p:native.Palette) -> f64 needs { native.Apple } {
@@ -54,20 +42,21 @@ pub fn panel_header(db:native.Obj,l:Layout,p:native.Palette) -> f64 needs { nati
     let heading = node(db,"page-heading")
     hidden(heading,search)
     style(heading,"SourceSerif4-Semibold",22.0,p.ink)
-    baseline(heading,20.0,32.0,l.list-152.0,34.0)
+    // Clear of the toggle, where the writing page has its title too.
+    baseline(heading,56.0,32.0,l.list-152.0,34.0)
     let field = node(db,"search")
     hidden(field,!search)
     native.set(field,c"setBordered:",native.nil())
     native.set(field,c"setDrawsBackground:",native.nil())
     style(field,"Inter-Regular",13.0,p.ink)
-    place(field,25.0,14.0,l.list-161.0,21.0)
+    place(field,61.0,14.0,l.list-161.0,21.0)
     let plate = node(db,"settings.searchPlate")
     hidden(plate,!search)
     native.fill(plate,p.segment,9.0)
-    place(plate,15.0,8.0,l.list-145.0,32.0)
+    place(plate,51.0,8.0,l.list-145.0,32.0)
     let lens = node(db,"panel.search")
     panel_icon(lens,if search { "xmark" } else { "magnifyingglass" },"panel.search",if search { "Close Search" } else { "Search" },15.0,p.muted,p.surface)
-    place(lens,l.list-124.0,7.0,34.0,34.0)
+    place(lens,l.list-88.0,7.0,34.0,34.0)
     let strip = node(db,"filters")
     hidden(strip,tab==2)
     place(strip,19.0,44.0,l.list-38.0,31.0)
@@ -93,9 +82,12 @@ pub fn panel_header(db:native.Obj,l:Layout,p:native.Palette) -> f64 needs { nati
             let old = frame_of(line)
             place(line,x,27.0,width,2.0)
             native.fill(line,p.ink,1.0)
-            if old.h==2.0 && old.x!=x && value(db,"panel.filterTab")==tab.to_f64() {
-                if value(db,"reduced")==1.0 { native.fade(strip,0.15) }
-                else { native.settle(native.get(line,c"layer"),"position.x",old.x-x+(old.w-width)/2.0,0.30) }
+            if old.h==2.0 && old.x!=x && !mac_direct(db) && value(db,"panel.filterTab")==tab.to_f64() {
+                if value(db,"reduced")==1.0 { mac_settle(line,"opacity",-1.0,0.16) }
+                else {
+                    mac_settle(line,"position.x",old.x-x,0.22)
+                    mac_settle(line,"bounds.size.width",old.w-width,0.22)
+                }
             }
         }
         x += width+factor*(if books { 115.0/3.0 } else { 16.0 })
@@ -115,7 +107,6 @@ pub fn sidebar(root: native.Obj, mount: bool, l: Layout, p: native.Palette) need
         native.add(panel,bar)
         let _ = button(root,panel,"account.banner","Sync stopped",799)
         let _ = button(root,root,"toggleSidebar","",70)
-        let _ = button(root,panel,"panel.hide","",70)
         for i in 0u64..3 {
             let _ = button(root,bar,["tab-inbox","tab-library","tab-writing"][i],"",i+1)
         }
@@ -127,19 +118,18 @@ pub fn sidebar(root: native.Obj, mount: bool, l: Layout, p: native.Palette) need
         let _ = native.Apple.scalar(glass,native.Apple.sel(c"setCornerRadius:"),23.0)
     }
     let toggle = node(db,"toggleSidebar")
-    hidden(toggle,panel_visible(db,l))
+    let shown = panel_visible(db,l)
+    hidden(toggle,false)
     place(toggle,90.0,17.0,34.0,34.0)
-    panel_icon(toggle,"sidebar.left","toggleSidebar","Show Sidebar",16.0,p.muted,p.ground)
-    let hide = node(db,"panel.hide")
-    place(hide,l.list+18.0,7.0,34.0,34.0)
-    panel_icon(hide,"sidebar.left","toggleSidebar","Hide Sidebar",16.0,p.muted,p.surface)
+    panel_icon(toggle,"sidebar.left","toggleSidebar",if shown { "Hide Sidebar" } else { "Show Sidebar" },16.0,p.muted,p.surface)
+    native.set(native.get(toggle,c"layer"),c"setBackgroundColor:",native.nil())
     let add = node(db,"add")
-    place(add,l.list-86.0,7.0,34.0,34.0)
+    place(add,l.list-50.0,7.0,34.0,34.0)
     panel_icon(add,if selected==2 { "square.and.pencil" } else { "plus" },if selected==2 { "new-document" } else { "add" },["Save Link","Add Book","New Document"][selected],16.0,p.muted,p.surface)
     hidden(node(db,"search"),value(db,"searching")==0.0)
     hidden(node(db,"settings.searchPlate"),value(db,"searching")==0.0)
     hidden(node(db,"divider"),true)
-    place(bar,12.0,value(db,"start")+10.0,48.0,140.0)
+    place(bar,12.0,92.0,48.0,140.0)
     hidden(bar,false)
     native.fill(bar,p.surface,0.0)
     for i in 0u64..3 {
