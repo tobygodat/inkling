@@ -27,7 +27,7 @@ pub fn filter_action(db: native.Obj, tag: u64) -> bool needs { native.Apple } {
         save(db,key,1.0-value(db,key))
     } else if tag >= 50 && tag < 55 {
         save(db,if value(db,"tab") == 1.0 { "bookFilter" } else { "filter" },(tag-50).to_f64())
-    } else if tag >= 80 && tag < 98 {
+    } else if (tag >= 89 && tag < 98) || is_source(tag) {
         let site = node(db,"boundSite$tag")
         let chosen = node(db,"chosen")
         if site == native.nil() { return true }
@@ -36,6 +36,9 @@ pub fn filter_action(db: native.Obj, tag: u64) -> bool needs { native.Apple } {
     save(db,"dirty",1.0)
     true
 }
+
+/// The filter sheet's rows of sites, enough to fill its tall height.
+pub fn is_source(tag: u64) -> bool { tag >= 930 && tag < 952 }
 
 /// Both scrolling strips recycle buttons. Slot tags refer to the current site
 /// even when the catalog is reordered or a chip is removed.
@@ -47,10 +50,11 @@ pub fn site_rows(root: native.Obj, chips: bool) needs { native.Apple } {
     let count = native.get(sites,c"count").bits()
     let offset = native.Apple.dimensions(parent,native.Apple.sel(c"contentOffset"))
     let start = value(db,"chipStart")
-    let first = window_start(if chips { offset.w-start } else { offset.h },if chips { 146.0 } else { 52.0 },count)
-    let base = if chips { 89u64 } else { 80u64 }
+    let pitch = source_pitch()
+    let first = window_start(if chips { offset.w-start } else { offset.h-value(db,"siteStart") },if chips { 146.0 } else { pitch },count)
+    let base = if chips { 89u64 } else { 930u64 }
     let p = if value(db,"night") == 1.0 { native.DARK } else { native.LIGHT }
-    for i in 0u64..9 {
+    for i in 0u64..(if chips { 9u64 } else { 22u64 }) {
         let tag = base+i
         let index = first+i
         let v = node(db,"site$tag")
@@ -60,74 +64,154 @@ pub fn site_rows(root: native.Obj, chips: bool) needs { native.Apple } {
         let site = native.send(sites,c"objectAtIndex:",native.num(index))
         native.put(db,"boundSite$tag",site)
         let name = native.text(site)
-        let caption = if chips { "$name ×" } else { name.clone() }
-        let _ = native.msg_two(v,native.Apple.sel(c"setTitle:forState:"),native.string(caption),native.nil())
+        let on = native.send(chosen,c"containsObject:",site).bits() != 0
         native.identify(v,if chips { "filter-chip-$name" } else { "filter-source-$name" },if chips { "Remove filter $name" } else { name.clone() })
-        tint(v,p,native.send(chosen,c"containsObject:",site).bits() != 0)
-        if chips { place(v,start+index.to_f64()*146.0,0.0,140.0,44.0) }
-        else { place(v,16.0,index.to_f64()*52.0,bounds(parent).w-32.0,48.0) }
+        if chips {
+            let _ = native.msg_two(v,native.Apple.sel(c"setTitle:forState:"),native.string("$name ×"),native.nil())
+            tint(v,p,on)
+            place(v,start+index.to_f64()*146.0,0.0,140.0,44.0)
+        } else {
+            place(v,8.0,value(db,"siteStart")+index.to_f64()*pitch,bounds(parent).w-16.0,pitch)
+            source_row(db,v,tag,name,on,pitch,p)
+        }
     }
 }
-/// The sheet goes down as it came up, with the dimming it brought.
-priv fn options_out(db: native.Obj,panel: native.Obj) needs { native.Apple } {
-    let root = native.get(panel,c"superview")
-    if value(db,"reduced") != 0.0 { native.fade(root,native.INKLINGMOTION_REDUCEDDURATION); return }
-    let dim = native.view(.Box,bounds(root))
-    let _ = native.msg_two(root,native.Apple.sel(c"insertSubview:belowSubview:"),dim,panel)
-    native.set(dim,c"setBackgroundColor:",native.get(node(db,"dismiss"),c"backgroundColor"))
-    native.set(dim,c"setUserInteractionEnabled:",native.nil())
-    alpha(dim,0.0)
-    native.settle(native.get(dim,c"layer"),"opacity",0.12,native.INKLINGMOTION_PLACESPRING)
-    native.Apple.later(dim,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.60)
-    let copy = leaving_page(panel)
-    if copy == native.nil() { return }
-    let r = frame_of(panel)
-    place(copy,r.x,r.y+r.h,r.w,r.h)
-    native.settle(native.get(copy,c"layer"),"position.y",-r.h,native.INKLINGMOTION_PLACESPRING)
+/// The system's own sheet, so its grabber, heights, shade and scrolling are the system's.
+priv fn filter_sheet(root: native.Obj,showing: bool,p: native.Palette) needs { Library,native.Apple } {
+    let db = store(root)
+    let vc = node(db,"options.vc")
+    if !showing {
+        if vc == native.nil() { return }
+        forget(db,"options.vc")
+        if native.get(vc,c"presentingViewController") != native.nil() {
+            native.Apple.dismiss(vc,native.Apple.sel(c"dismissViewControllerAnimated:completion:"),true,native.nil())
+        }
+        return
+    }
+    let opening = vc == native.nil()
+    if opening {
+        vc = native.make(c"UIViewController")
+        native.put(db,"options.vc",vc)
+        native.set(vc,c"setModalPresentationStyle:",native.num(1))
+        let sheet = native.get(vc,c"sheetPresentationController")
+        let detents = native.make(c"NSMutableArray")
+        for height in [c"mediumDetent",c"largeDetent"] {
+            native.set(detents,c"addObject:",native.get(native.Apple.cls(c"UISheetPresentationControllerDetent"),height))
+        }
+        native.set(sheet,c"setDetents:",detents)
+        native.set(sheet,c"setPrefersGrabberVisible:",native.num(1))
+        native.set(sheet,c"setDelegate:",sheet_delegate(root))
+        let view = native.get(vc,c"view")
+        let sites = node(db,"sites")
+        native.add(view,sites)
+        place(sites,0.0,0.0,bounds(view).w,bounds(view).h)
+        native.set(sites,c"setAutoresizingMask:",native.num(2+16))
+        native.Apple.size(sites,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: 0.0 })
+        native.identify(view,"inbox-filters","")
+    }
+    native.appearance(vc,native.dark(p))
+    native.set(native.get(vc,c"view"),c"setBackgroundColor:",native.color(p.ground))
+    if opening {
+        // The page behind dims by the window's scheme.
+        native.set(native.get(root,c"window"),c"setOverrideUserInterfaceStyle:",native.num(value(db,"tone").to_u64()))
+        native.Apple.present(native.get(root,c"nextResponder"),native.Apple.sel(c"presentViewController:animated:completion:"),vc,true,native.nil())
+    }
 }
-pub fn narrowing(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs { native.Apple } {
+/// Unread and Under 10 min, side by side while they fit. Returns where the sources start.
+priv fn filter_kinds(db: native.Obj,p: native.Palette,w: f64) -> f64 needs { native.Apple } {
+    let size = reader_scaled_pt(15.0,0.0)
+    let h = std.f64.max(44.0,size*1.5)
+    let words = ["Unread","Under 10 min"]
+    let widths = [0.0f64,0.0]
+    for i in 0u64..2 { widths[i] = std.f64.ceil(reader_measure_label(words[i],"Inter-Medium",size,4096.0,1).w)+32.0 }
+    let stacked = widths[0]+widths[1]+8.0 > w-40.0
+    for i in 0u64..2 {
+        let v = node(db,["filter-unread","filter-short"][i])
+        let on = value(db,["unread","short"][i]) == 1.0
+        native.set(native.get(v,c"titleLabel"),c"setFont:",measured_font("Inter-Medium",size))
+        let _ = native.msg_two(v,native.Apple.sel(c"setTitleColor:forState:"),native.color(if on { p.ground } else { p.ink }),native.nil())
+        native.fill(v,if on { native.navigation(p) } else { p.segment },h/2.0)
+        native.set(v,c"setSelected:",native.num(if on { 1 } else { 0 }))
+        place(v,if i == 1 && !stacked { 28.0+widths[0] } else { 20.0 },if i == 1 && stacked { 24.0+h } else { 24.0 },widths[i],h)
+    }
+    let y = 24.0+(if stacked { h*2.0 } else { h })+12.0
+    let rule = node(db,"filter.rule")
+    native.fill(rule,p.hairline,0.0)
+    place(rule,20.0,y,w-40.0,0.5)
+    y+8.5
+}
+priv fn source_pitch() -> f64 needs { native.Apple } { std.f64.max(48.0,reader_scaled_pt(15.0,0.0)*1.3+16.0) }
+/// A site's picture, its name, and a check while it is chosen.
+priv fn source_row(db: native.Obj,v: native.Obj,tag: u64,name: str,on: bool,h: f64,p: native.Palette) needs { native.Apple } {
+    if node(db,"site.name$tag") == native.nil() {
+        native.set(v,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+        let _ = native.msg_two(v,native.Apple.sel(c"setTitle:forState:"),native.string(""),native.nil())
+        let plate = box(db,v,"site.plate$tag")
+        native.set(plate,c"setClipsToBounds:",native.num(1))
+        let _ = label(db,plate,"site.letter$tag","")
+        let _ = image(db,plate,"site.icon$tag","tray",true)
+        let title = label(db,v,"site.name$tag","")
+        native.set(title,c"setLineBreakMode:",native.num(4))
+        let check = image(db,v,"site.check$tag","checkmark",true)
+        native.set(check,c"setImage:",reader_symbol("checkmark","Inter-SemiBold",reader_scaled_pt(15.0,22.0)))
+        native.set(check,c"setContentMode:",native.num(4))
+        for part in [plate,title,check] { native.set(part,c"setUserInteractionEnabled:",native.nil()); quiet(part) }
+        quiet(node(db,"site.letter$tag"))
+        native.Apple.associate(v,native.Apple.sel(c"inkDetail"),title,1)
+    }
+    let side = 28.0f64
+    let w = bounds(v).w
+    let path = native.text(node(node(db,"siteIcons"),name))
+    let icon = node(db,"site.icon$tag")
+    // Rows are reused as they scroll, so a picture is read once for each site a row shows.
+    if node(db,"site.shown$tag") == native.nil() || native.text(node(db,"site.shown$tag")) != "$name $path" {
+        native.put(db,"site.shown$tag",native.string("$name $path"))
+        let size = side
+        native.set(icon,c"setImage:",if path.is_empty() { native.nil() } else { native.thumbnail(path,side,mut size) })
+        place(icon,(side-size)/2.0,(side-size)/2.0,size,size)
+    }
+    let missing = native.get(icon,c"image") == native.nil()
+    let plate = node(db,"site.plate$tag")
+    place(plate,12.0,(h-side)/2.0,side,side)
+    native.fill(plate,if missing { p.segment } else { 0xffffff },side*2.0/7.0)
+    outline(plate,p.hairline,0.5)
+    let letter = node(db,"site.letter$tag")
+    hidden(letter,!missing)
+    text(letter,native.string(first_letter(name)))
+    style(letter,"SourceSerif4-Semibold",side*0.45,p.ink)
+    native.set(letter,c"setTextAlignment:",native.num(1))
+    place(letter,0.0,0.0,side,side)
+    let title = node(db,"site.name$tag")
+    text(title,native.string(name))
+    style(title,"Inter-Regular",reader_scaled_pt(15.0,0.0),p.ink)
+    place(title,52.0,0.0,w-52.0-46.0,h)
+    let check = node(db,"site.check$tag")
+    native.set(check,c"setTintColor:",native.color(native.navigation(p)))
+    hidden(check,!on)
+    place(check,w-12.0-22.0,0.0,22.0,h)
+    native.set(v,c"setSelected:",native.num(if on { 1 } else { 0 }))
+}
+pub fn narrowing(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs { Library,native.Apple } {
     let db = store(root)
     if mount {
-        let panel = box(db,root,"optionsPanel")
         native.put(db,"chosen",native.make(c"NSMutableOrderedSet"))
         for key in ["sites","chips"] {
             let scroll = native.view(.Scroll,native.frame(0.0,0.0,100.0,44.0))
             if native.phone() { native.set(scroll,c"setScrollsToTop:",native.nil()) }
             native.put(db,key,scroll)
-            native.add(if key == "sites" { panel } else { node(db,"list") },scroll)
+            if key == "chips" { native.add(node(db,"list"),scroll) }
             native.set(scroll,c"setDelegate:",root)
         }
-        let _ = button(root,panel,"filter-unread","Unread",44)
-        let _ = button(root,panel,"filter-short","Under 10 min",49)
+        let _ = button(root,node(db,"sites"),"filter-unread","Unread",44)
+        let _ = button(root,node(db,"sites"),"filter-short","Under 10 min",49)
         for (word,tag) in [("Unread",44u64),("Under 10 min",49)] {
             native.identify(button(root,node(db,"chips"),"filter-chip-$word","$word ×",tag),"filter-chip-$word","Remove filter $word")
         }
-        native.identify(panel,"inbox-filters","")
-        native.set(panel,c"setAccessibilityViewIsModal:",native.num(1))
-        if native.phone() {
-            let pan = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIPanGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),root,native.Apple.sel(c"sheetDrag:")))
-            native.set(pan,c"setDelegate:",root)
-            native.set(panel,c"addGestureRecognizer:",pan)
-            native.set(native.get(node(db,"sites"),c"panGestureRecognizer"),c"requireGestureRecognizerToFail:",pan)
-        }
+        let _ = box(db,node(db,"sites"),"filter.rule")
     }
-    let panel = node(db,"optionsPanel")
     let chips = node(db,"chips")
     let showing = value(db,"showOptions") != 0.0
-    let shown = native.get(panel,c"isHidden").bits() == 0
-    if shown && !showing && !mount { options_out(db,panel) }
-    hidden(panel,!showing)
-    native.fill(panel,p.ground,24.0)
-    place(panel,0.0,l.height-320.0,l.width,320.0)
-    if showing && !shown {
-        // Coming back from Profile puts the tabs in front.
-        native.set(root,c"bringSubviewToFront:",panel)
-        if value(db,"reduced") != 0.0 { native.fade(root,native.INKLINGMOTION_REDUCEDDURATION) }
-        else {
-            native.settle(native.get(panel,c"layer"),"position.y",320.0,native.INKLINGMOTION_PLACESPRING)
-            native.settle(native.get(node(db,"dismiss"),c"layer"),"opacity",-0.12,native.INKLINGMOTION_PLACESPRING)
-        }
-    }
+    filter_sheet(root,showing,p)
     hidden(chips,value(db,"tab") != 0.0 || !narrowed(db))
     let open = node(db,"filter.open")
     native.set(open,c"setTintColor:",if narrowed(db) { native.color(native.navigation(p)) } else { native.nil() })
@@ -135,19 +219,19 @@ pub fn narrowing(root: native.Obj, mount: bool, l: Layout, p: native.Palette) ne
     place(chips,12.0,value(db,"start")-46.0,l.width-24.0,44.0)
     let x = 0.0f64
     for i in 0u64..2 {
-        let v = node(db,["filter-unread","filter-short"][i])
         let chip = node(db,["filter-chip-Unread","filter-chip-Under 10 min"][i])
         let active = value(db,["unread","short"][i]) == 1.0
-        place(v,16.0+i.to_f64()*(l.width/2.0-12.0),20.0,l.width/2.0-20.0,48.0)
-        tint(v,p,active)
         hidden(chip,!active)
         if active { place(chip,x,0.0,134.0,44.0); tint(chip,p,true); x += 140.0 }
     }
     save(db,"chipStart",x)
-    let sites = node(db,"sites")
-    place(sites,0.0,78.0,l.width,214.0)
-    native.Apple.size(sites,native.Apple.sel(c"setContentSize:"),native.Size { w: l.width,h: native.get(node(db,"allSites"),c"count").bits().to_f64()*52.0 })
     native.Apple.size(chips,native.Apple.sel(c"setContentSize:"),native.Size { w: x+native.get(node(db,"chosen"),c"count").bits().to_f64()*146.0,h: 44.0 })
-    site_rows(root,false)
     site_rows(root,true)
+    if !showing { return }
+    let sites = node(db,"sites")
+    let w = bounds(sites).w
+    let start = filter_kinds(db,p,w)
+    save(db,"siteStart",start)
+    native.Apple.size(sites,native.Apple.sel(c"setContentSize:"),native.Size { w,h: start+native.get(node(db,"allSites"),c"count").bits().to_f64()*source_pitch()+20.0 })
+    site_rows(root,false)
 }
