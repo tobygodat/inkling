@@ -1,0 +1,252 @@
+/// On-disk manifest record (`manifest.json`), matching Swift's `BookRenderRecord` JSON exactly.
+namespace rendering
+
+/// Seconds between Unix epoch (1970-01-01T00:00:00Z) and Apple Reference Date (2001-01-01T00:00:00Z).
+/// Swift's default `JSONEncoder` encodes `Date` as `timeIntervalSinceReferenceDate`.
+pub const APPLE_EPOCH_OFFSET_SECS: f64 = 978307200.0
+
+/// Upper exclusive bound on `revision`, matching Swift's `Int.max / 2` on 64-bit platforms.
+pub const MAX_REVISION: i64 = 4611686018427387903
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Queued
+    Paused
+    Finished
+    Stale
+    Failed
+}
+
+pub fn Phase.as_str(p: Phase) -> str {
+    match p {
+        .Queued => "queued"
+        .Paused => "paused"
+        .Finished => "finished"
+        .Stale => "stale"
+        .Failed => "failed"
+    }
+}
+
+pub fn Phase.from_str(s: str) -> Option<Phase> {
+    if s == "queued" { return .Some(.Queued) }
+    if s == "paused" { return .Some(.Paused) }
+    if s == "finished" { return .Some(.Finished) }
+    if s == "stale" { return .Some(.Stale) }
+    if s == "failed" { return .Some(.Failed) }
+    .None
+}
+
+/// Where one book's audio has got to. Hashes stand in for the fingerprint and the segment keys,
+/// so nothing on disk can carry a line of the book.
+@derive(Show)
+pub struct Record {
+    pub book_id: str
+    /// A new UUID each time a book starts over, so late work from the last run can't land in this one.
+    pub run: str
+    pub fingerprint: str
+    /// Seconds since Apple Reference Date (2001-01-01T00:00:00Z), matching Swift's `Date` JSON.
+    pub requested: f64
+    pub chapter_count: i64
+    pub phase: Phase = .Queued
+    pub chapter: i64 = 0
+    pub offset: i64 = 0
+    /// How far through `chapter` the offset is, when the source knows its length.
+    pub chapter_fraction: f64 = 0.0
+    pub bytes: i64 = 0
+    /// Counts changes, so an older copy arriving late is recognisable.
+    pub revision: i64 = 0
+}
+
+/// Walk the book again, reusing every intact segment. A manual pause survives damage.
+pub fn Record.revisit(mut r: Record) {
+    if r.phase == .Finished { r.phase = .Queued }
+    r.chapter = 0
+    r.chapter_fraction = 0.0
+    r.offset = 0
+    r.revision += 1
+}
+
+/// Current wall time as seconds since Apple Reference Date (2001-01-01T00:00:00Z).
+pub fn now_apple_secs() -> f64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    (wall.ns.to_f64() / 1_000_000_000.0) - APPLE_EPOCH_OFFSET_SECS
+}
+
+/// True iff `x` is neither NaN nor infinite.
+pub fn is_finite(x: f64) -> bool {
+    x == x && x <= 1.7976931348623157e308 && x >= -1.7976931348623157e308
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Validates standard 36-character dashed UUID format (`8-4-4-4-12`), matching Swift's `UUID(uuidString:)`.
+pub fn is_valid_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    let i: u64 = 0
+    while i < 36 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+        } else if !is_hex_byte(b) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+/// Encodes `Record` as JSON matching Swift's `JSONEncoder().encode(BookRenderRecord)`.
+pub fn encode_record(r: Record) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"bookID\":")
+    push_json_str(mut out, r.book_id)
+    out.push_str(",\"run\":")
+    push_json_str(mut out, r.run)
+    out.push_str(",\"fingerprint\":")
+    push_json_str(mut out, r.fingerprint)
+    out.push_str(",\"requested\":")
+    out.push_str(std.text.show(r.requested))
+    out.push_str(",\"chapterCount\":")
+    out.push_i64(r.chapter_count)
+    out.push_str(",\"phase\":")
+    push_json_str(mut out, r.phase.as_str())
+    out.push_str(",\"chapter\":")
+    out.push_i64(r.chapter)
+    out.push_str(",\"offset\":")
+    out.push_i64(r.offset)
+    out.push_str(",\"chapterFraction\":")
+    out.push_str(std.text.show(r.chapter_fraction))
+    out.push_str(",\"bytes\":")
+    out.push_i64(r.bytes)
+    out.push_str(",\"revision\":")
+    out.push_i64(r.revision)
+    out.push_byte('}')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Failure decoding a `manifest.json` file.
+@derive(Eq, Show)
+pub struct BadManifest {
+    pub reason: str
+}
+
+/// Decodes a `manifest.json` written by either Swift or Blood.
+/// Fails `BadManifest` on malformed JSON, missing required fields, bad types, or invalid UUID/phase.
+pub fn decode_record(bytes: [u8]) -> Record fails { BadManifest } {
+    let cur = std.json.Cursor.new(bytes)
+    let kind = try { cur.kind()? } catch { _ => fail BadManifest { reason: "invalid json" } }
+    if kind != .Object {
+        fail BadManifest { reason: "expected object" }
+    }
+    let book_id: Option<str> = .None
+    let run: Option<str> = .None
+    let fingerprint: Option<str> = .None
+    let requested: Option<f64> = .None
+    let chapter_count: Option<i64> = .None
+    let phase: Option<Phase> = .None
+    let chapter: Option<i64> = .None
+    let offset: Option<i64> = .None
+    let chapter_fraction: Option<f64> = .None
+    let rec_bytes: Option<i64> = .None
+    let revision: Option<i64> = .None
+
+    let iter = cur
+    loop {
+        let next = try { iter.next_field()? } catch { _ => fail BadManifest { reason: "invalid field" } }
+        let .Some(f) = next else { break }
+        let key = f.key_raw
+        let val = f.value
+        if key == b"bookID" {
+            let s = try { val.as_str()? } catch { _ => fail BadManifest { reason: "bookID" } }
+            book_id = .Some(s)
+        } else if key == b"run" {
+            let s = try { val.as_str()? } catch { _ => fail BadManifest { reason: "run" } }
+            if !is_valid_uuid(s) {
+                fail BadManifest { reason: "invalid uuid" }
+            }
+            run = .Some(s)
+        } else if key == b"fingerprint" {
+            let s = try { val.as_str()? } catch { _ => fail BadManifest { reason: "fingerprint" } }
+            fingerprint = .Some(s)
+        } else if key == b"requested" {
+            let v = try { val.as_f64()? } catch { _ => fail BadManifest { reason: "requested" } }
+            if !is_finite(v) {
+                fail BadManifest { reason: "non-finite requested" }
+            }
+            requested = .Some(v)
+        } else if key == b"chapterCount" {
+            let v = try { val.as_i64()? } catch { _ => fail BadManifest { reason: "chapterCount" } }
+            chapter_count = .Some(v)
+        } else if key == b"phase" {
+            let ps = try { val.as_str()? } catch { _ => fail BadManifest { reason: "phase" } }
+            let .Some(p) = Phase.from_str(ps) else {
+                fail BadManifest { reason: "unknown phase" }
+            }
+            phase = .Some(p)
+        } else if key == b"chapter" {
+            let v = try { val.as_i64()? } catch { _ => fail BadManifest { reason: "chapter" } }
+            chapter = .Some(v)
+        } else if key == b"offset" {
+            let v = try { val.as_i64()? } catch { _ => fail BadManifest { reason: "offset" } }
+            offset = .Some(v)
+        } else if key == b"chapterFraction" {
+            let v = try { val.as_f64()? } catch { _ => fail BadManifest { reason: "chapterFraction" } }
+            if !is_finite(v) {
+                fail BadManifest { reason: "non-finite chapterFraction" }
+            }
+            chapter_fraction = .Some(v)
+        } else if key == b"bytes" {
+            let v = try { val.as_i64()? } catch { _ => fail BadManifest { reason: "bytes" } }
+            rec_bytes = .Some(v)
+        } else if key == b"revision" {
+            let v = try { val.as_i64()? } catch { _ => fail BadManifest { reason: "revision" } }
+            revision = .Some(v)
+        }
+    }
+
+    let .Some(bid) = move book_id else { fail BadManifest { reason: "missing bookID" } }
+    let .Some(r) = move run else { fail BadManifest { reason: "missing run" } }
+    let .Some(fp) = move fingerprint else { fail BadManifest { reason: "missing fingerprint" } }
+    let .Some(req) = requested else { fail BadManifest { reason: "missing requested" } }
+    let .Some(cc) = chapter_count else { fail BadManifest { reason: "missing chapterCount" } }
+    let .Some(ph) = phase else { fail BadManifest { reason: "missing phase" } }
+    let .Some(ch) = chapter else { fail BadManifest { reason: "missing chapter" } }
+    let .Some(off) = offset else { fail BadManifest { reason: "missing offset" } }
+    let .Some(cf) = chapter_fraction else { fail BadManifest { reason: "missing chapterFraction" } }
+    let .Some(by) = rec_bytes else { fail BadManifest { reason: "missing bytes" } }
+    let .Some(rev) = revision else { fail BadManifest { reason: "missing revision" } }
+
+    Record {
+        book_id: bid,
+        run: r,
+        fingerprint: fp,
+        requested: req,
+        chapter_count: cc,
+        phase: ph,
+        chapter: ch,
+        offset: off,
+        chapter_fraction: cf,
+        bytes: by,
+        revision: rev,
+    }
+}
+
+/// Validates on-disk invariants matching Swift's `BookRenderStore.load()`.
+pub fn record_valid_in_folder(r: Record, folder_name: str) -> bool needs { host.Hash } {
+    if hash_text(r.book_id) != folder_name { return false }
+    if !is_valid_uuid(r.run) { return false }
+    if !is_finite(r.requested) { return false }
+    if r.chapter_count < 0 { return false }
+    if r.chapter < 0 || r.chapter > r.chapter_count { return false }
+    if r.offset < 0 { return false }
+    if !(r.chapter_fraction >= 0.0 && r.chapter_fraction <= 1.0) { return false }
+    if r.revision < 0 || r.revision >= MAX_REVISION { return false }
+    if (r.phase == .Finished) != (r.chapter == r.chapter_count) { return false }
+    true
+}

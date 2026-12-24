@@ -1,0 +1,424 @@
+/// Finished book audio on disk, one file per segment, kept beside the voices: outside the
+/// library, its sync and backups. A file appears under its name only once it is whole and flushed.
+/// Ported from `apple/InklingCore/Sources/InklingCore/BookRenderStore.swift`.
+namespace rendering
+
+/// One segment's audio payload to persist before advancing the manifest.
+pub struct AudioPiece {
+    pub key: str
+    pub data: Vec<u8>
+}
+
+/// Outcome of a playback lookup in `Store`.
+pub enum Lookup {
+    Hit { data: Vec<u8> }
+    Miss
+    Repair { record: Record }
+}
+
+/// Durable on-disk store of rendered book audio.
+/// Not internally synchronized: `Coordinator` guards it with a mutex and never holds that lock
+/// during synthesis or source opening.
+pub struct Store {
+    pub directory: str
+    pub limit: i64
+    pub reserve: i64
+    priv records: Option<Map<str, Record>> = .None
+}
+
+pub fn Store.new(directory: str, limit: i64, reserve: i64) -> Store {
+    Store { directory: directory.clone(), limit, reserve, records: .None }
+}
+
+pub fn Store.from_config(cfg: Config) -> Store {
+    Store { directory: cfg.directory.clone(), limit: cfg.limit, reserve: cfg.reserve, records: .None }
+}
+
+priv fn Store.books_dir(s: Store) -> str {
+    std.path.join(s.directory, "books")
+}
+
+/// Half-written and half-deleted files. Emptied at launch.
+priv fn Store.scratch_dir(s: Store) -> str {
+    std.path.join(s.directory, "scratch")
+}
+
+pub fn Store.folder(s: Store, book_id: str) -> str needs { host.Hash } {
+    std.path.join(s.books_dir(), hash_text(book_id))
+}
+
+pub fn Store.file_path(s: Store, key: str, book_id: str) -> str needs { host.Hash } {
+    std.path.join(s.folder(book_id), hash_text(key))
+}
+
+pub fn Store.manifest_path(s: Store, book_id: str) -> str needs { host.Hash } {
+    std.path.join(s.folder(book_id), "manifest.json")
+}
+
+priv fn io_to_store_err(e: std.sys.IoError) -> StoreError {
+    if e.kind is .Other { code } && code == std.os.ENOSPC {
+        return .FullDisk
+    }
+    .Io { err: e.clone() }
+}
+
+/// Writes to a fresh file under `scratch/`, fsyncs with `SyncMode.Stable`, closes, then atomically
+/// renames over `target`. Removes the scratch draft on any failure.
+priv fn Store.write_durable(s: Store, data: [u8], target: str) needs { std.sys.Fs, RunIds } fails { StoreError } {
+    let scratch = s.scratch_dir()
+    try {
+        std.sys.Fs.make_dir_all(scratch)?
+    } catch {
+        e => fail io_to_store_err(e)
+    }
+    let draft = std.path.join(scratch, RunIds.next_uuid())
+    try {
+        let fd = std.sys.Fs.open(draft, std.sys.OpenHow.Truncate)?
+        let write_res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.write_all(fd, data)?
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+            Result<(), std.sys.IoError>.Ok(())
+        } catch {
+            e => Result<(), std.sys.IoError>.Err(e)
+        }
+        let close_res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.close(move fd)?
+            Result<(), std.sys.IoError>.Ok(())
+        } catch {
+            e => Result<(), std.sys.IoError>.Err(e)
+        }
+        if write_res is .Err(e) { fail e }
+        if close_res is .Err(e) { fail e }
+        std.sys.Fs.rename(draft, target)?
+    } catch {
+        e => {
+            let _ = try std.sys.Fs.remove(draft)
+            fail io_to_store_err(e)
+        }
+    }
+}
+
+priv fn Store.prepare(s: Store) needs { std.sys.Fs, Storage } fails { StoreError } {
+    let dirs = [s.directory.clone(), s.books_dir(), s.scratch_dir()]
+    for d in dirs {
+        try {
+            std.sys.Fs.make_dir_all(d)?
+            Storage.protect_directory(d)?
+        } catch {
+            e => fail io_to_store_err(e)
+        }
+    }
+    try {
+        Storage.exclude_from_backup(s.directory)?
+    } catch {
+        e => fail io_to_store_err(e)
+    }
+}
+
+priv fn Store.save(mut s: Store, record: Record) needs { std.sys.Fs, host.Hash, RunIds } fails { StoreError } {
+    let encoded = encode_record(record)
+    s.write_durable(encoded.view_of(), s.manifest_path(record.book_id))?
+    let recs = std.mem.take(mut s.records)
+    if recs is .Some(map) {
+        map.insert(record.book_id.clone(), record.clone())
+        s.records = .Some(move map)
+    }
+}
+
+priv fn size_of_folder(folder_path: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(folder_path)?
+    let total: i64 = 0
+    for entry in entries {
+        if entry.name == "manifest.json" { continue }
+        let p = std.path.join(folder_path, entry.name)
+        let st = std.sys.Fs.stat(p)?
+        total += st.len.to_i64()
+    }
+    total
+}
+
+/// Reads what earlier launches left. A read that fails (e.g. before a phone's first unlock)
+/// fails and is tried again later. Only a folder that can never be resumed is deleted.
+priv fn Store.ensure_loaded(mut s: Store) needs { std.sys.Fs, host.Hash, Storage, RunIds } fails { StoreError } {
+    if s.records.is_some() { return }
+    let found = Map.new<str, Record>()
+    let dir_exists = try { std.sys.Fs.exists(s.directory)? } catch { e => fail io_to_store_err(e) }
+    if dir_exists {
+        try { Storage.exclude_from_backup(s.directory)? } catch { e => fail io_to_store_err(e) }
+        let scratch = s.scratch_dir()
+        let scratch_exists = try { std.sys.Fs.exists(scratch)? } catch { e => fail io_to_store_err(e) }
+        if scratch_exists {
+            try { std.sys.Fs.remove_tree(scratch)? } catch { e => fail io_to_store_err(e) }
+        }
+    }
+    let books = s.books_dir()
+    let books_exists = try { std.sys.Fs.exists(books)? } catch { e => fail io_to_store_err(e) }
+    if books_exists {
+        let entries = try { std.sys.Fs.list(books)? } catch { e => fail io_to_store_err(e) }
+        for entry in entries {
+            if entry.hidden || entry.name.starts_with(".") { continue }
+            let folder_path = std.path.join(books, entry.name)
+            let manifest_file = std.path.join(folder_path, "manifest.json")
+            let raw_res = try std.sys.Fs.read(manifest_file)
+            let raw = match raw_res {
+                .Ok(b) => b
+                .Err(e) => {
+                    if e.kind == .NotFound {
+                        try { std.sys.Fs.remove_tree(folder_path)? } catch { re => fail io_to_store_err(re) }
+                        continue
+                    }
+                    fail io_to_store_err(e)
+                }
+            }
+            let decoded = try decode_record(raw.view_of())
+            let record = match decoded {
+                .Ok(r) => {
+                    if !record_valid_in_folder(r, entry.name) {
+                        try { std.sys.Fs.remove_tree(folder_path)? } catch { re => fail io_to_store_err(re) }
+                        continue
+                    }
+                    r
+                }
+                .Err(_) => {
+                    try { std.sys.Fs.remove_tree(folder_path)? } catch { re => fail io_to_store_err(re) }
+                    continue
+                }
+            }
+            let actual = try { size_of_folder(folder_path)? } catch { e => fail io_to_store_err(e) }
+            if actual < record.bytes {
+                record.revisit()
+                record.bytes = actual
+                let encoded = encode_record(record)
+                s.write_durable(encoded.view_of(), s.manifest_path(record.book_id))?
+            }
+            record.bytes = actual
+            found.insert(record.book_id.clone(), record)
+        }
+    }
+    s.records = .Some(move found)
+}
+
+priv fn Store.get_record(s: Store, book_id: str) -> Option<Record> {
+    match s.records {
+        .Some(map) => map.lookup(book_id)
+        .None => .None
+    }
+}
+
+priv fn Store.total_bytes(mut s: Store) -> i64 needs { std.sys.Fs, host.Hash, Storage, RunIds } fails { StoreError } {
+    s.ensure_loaded()?
+    let sum: i64 = 0
+    if s.records is .Some(map) {
+        let keys = map.keys_view()
+        let i: u64 = 0
+        while i < keys.len() {
+            if map.get_view(keys[i]) is .Some(r) {
+                sum += r.bytes
+            }
+            i += 1
+        }
+    }
+    sum
+}
+
+/// Returns all known book records from disk (loading on first call).
+pub fn Store.all(mut s: Store) -> Vec<Record> needs { std.sys.Fs, host.Hash, Storage, RunIds } fails { StoreError } {
+    s.ensure_loaded()?
+    let out: Vec<Record> = []
+    if s.records is .Some(map) {
+        let keys = map.keys_view()
+        let i: u64 = 0
+        while i < keys.len() {
+            if map.lookup(keys[i]) is .Some(r) {
+                out.push(move r)
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+/// A seek into a sentence is a normal miss, not a reason to restart a book.
+/// If a stored segment file is damaged (truncated or SHA-256 mismatch), deletes it, resets
+/// the manifest cursor to revisit the book (preserving manual pause), and returns `Lookup.Repair`.
+pub fn Store.lookup(mut s: Store, book_id: str, fingerprint: str, key: str) -> Lookup needs { std.sys.Fs, host.Hash, Storage, RunIds } {
+    let loaded = try s.ensure_loaded()
+    if loaded.is_err() { return .Miss }
+    let .Some(record) = s.get_record(book_id) else { return .Miss }
+    if record.fingerprint != hash_text(fingerprint) { return .Miss }
+    let path = s.file_path(key, book_id)
+    let stored = std.sys.Fs.read(path) ?? return .Miss
+    if stored.len() > SHA256_BYTE_COUNT {
+        let audio = stored.view_of()[SHA256_BYTE_COUNT..stored.len()]
+        let digest = host.Hash.sha256(audio)
+        let matches = true
+        let i: u64 = 0
+        while i < SHA256_BYTE_COUNT {
+            if stored[i] != digest[i] {
+                matches = false
+                break
+            }
+            i += 1
+        }
+        if matches {
+            let out = Vec.with_capacity<u8>(audio.len())
+            let j: u64 = 0
+            while j < audio.len() {
+                out.push(audio[j])
+                j += 1
+            }
+            return .Hit { data: out }
+        }
+    }
+    // Speak this one live. Repair the stored copy only under the normal power guards.
+    let repaired: Result<Record, StoreError> = try {
+        try { std.sys.Fs.remove(path)? } catch { e => fail io_to_store_err(e) }
+        let next_bytes = record.bytes - stored.len().to_i64()
+        record.bytes = if next_bytes > 0 { next_bytes } else { 0 }
+        record.revisit()
+        s.save(record)?
+        Result<Record, StoreError>.Ok(record)
+    } catch {
+        e => Result<Record, StoreError>.Err(e)
+    }
+    match repaired {
+        .Ok(rec) => .Repair { record: rec }
+        .Err(_) => .Miss
+    }
+}
+
+/// Carries on with matching audio, or replaces audio made from another text or voice.
+pub fn Store.start(mut s: Store, book_id: str, fingerprint: str, chapter_count: u64) -> Record needs { std.sys.Fs, std.sys.Clock, host.Hash, Storage, RunIds } fails { StoreError } {
+    s.ensure_loaded()?
+    let fp_hash = hash_text(fingerprint)
+    let cc = chapter_count.to_i64()
+    if s.get_record(book_id) is .Some(existing) {
+        if existing.fingerprint == fp_hash && existing.chapter_count == cc {
+            if existing.phase == .Finished { return existing }
+            return s.set_phase(.Queued, book_id, existing.run)? ?? existing
+        }
+    }
+    s.remove(book_id)?
+    s.prepare()?
+    let record = Record {
+        book_id: book_id.clone(),
+        run: RunIds.next_uuid(),
+        fingerprint: fp_hash,
+        requested: now_apple_secs(),
+        chapter_count: cc,
+        phase: if cc == 0 { .Finished } else { .Queued },
+    }
+    let dir = s.folder(book_id)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        Storage.protect_directory(dir)?
+    } catch {
+        e => fail io_to_store_err(e)
+    }
+    s.save(record)?
+    record
+}
+
+/// `None` when that run is gone.
+pub fn Store.set_phase(mut s: Store, phase: Phase, book_id: str, run: str) -> Option<Record> needs { std.sys.Fs, host.Hash, Storage, RunIds } fails { StoreError } {
+    s.ensure_loaded()?
+    let .Some(record) = s.get_record(book_id) else { return .None }
+    if record.run != run { return .None }
+    if record.phase == phase { return .Some(record) }
+    record.phase = phase
+    record.revision += 1
+    s.save(record)?
+    .Some(record)
+}
+
+/// True when a non-empty segment file already exists for `key` in `book_id`.
+pub fn Store.contains(s: Store, key: str, book_id: str) -> bool needs { std.sys.Fs, host.Hash } {
+    let st = std.sys.Fs.stat(s.file_path(key, book_id)) ?? return false
+    st.kind == .File && st.len > SHA256_BYTE_COUNT
+}
+
+/// Whether another segment may be made at all. Checked before the work of making it.
+pub fn Store.check_space(mut s: Store) needs { std.sys.Fs, host.Hash, Storage, RunIds } fails { StoreError } {
+    if s.total_bytes()? >= s.limit { fail .FullLimit }
+    let .Some(free) = Storage.free_space(s.directory) else { fail .FullDisk }
+    if free <= s.reserve { fail .FullDisk }
+}
+
+/// Keeps a segment's audio, then moves the place past it. A crash between the two finds the
+/// audio already there. `None` when the run was removed or stopped meanwhile.
+pub fn Store.advance(
+    mut s: Store,
+    book_id: str,
+    run: str,
+    chapter: u64,
+    offset: u64,
+    chapter_fraction: f64,
+    audio: Option<AudioPiece>,
+    revision: Option<i64>,
+) -> Option<Record> needs { std.sys.Fs, host.Hash, Storage, RunIds } fails { StoreError } {
+    s.ensure_loaded()?
+    let .Some(record) = s.get_record(book_id) else { return .None }
+    if record.run != run || record.phase != .Queued { return .None }
+    if revision is .Some(expected) {
+        if record.revision != expected { return .Some(record) }
+    }
+    if audio is .Some(piece) {
+        if !s.contains(piece.key, book_id) {
+            let digest = host.Hash.sha256(piece.data.view_of())
+            let stored = Vec.with_capacity<u8>(SHA256_BYTE_COUNT + piece.data.len())
+            let i: u64 = 0
+            while i < SHA256_BYTE_COUNT {
+                stored.push(digest[i])
+                i += 1
+            }
+            let j: u64 = 0
+            while j < piece.data.len() {
+                stored.push(piece.data[j])
+                j += 1
+            }
+            let size = stored.len().to_i64()
+            if s.total_bytes()? + size > s.limit { fail .FullLimit }
+            let .Some(free) = Storage.free_space(s.directory) else { fail .FullDisk }
+            if free < size || (free - size) < s.reserve { fail .FullDisk }
+            s.write_durable(stored.view_of(), s.file_path(piece.key, book_id))?
+            record.bytes += size
+            let recs = std.mem.take(mut s.records)
+            if recs is .Some(map) {
+                if map.lookup(book_id) is .Some(cur) {
+                    cur.bytes = record.bytes
+                    map.insert(book_id.clone(), move cur)
+                }
+                s.records = .Some(move map)
+            }
+        }
+    }
+    let ch_i = chapter.to_i64()
+    record.chapter = if ch_i > record.chapter_count { record.chapter_count } else { ch_i }
+    record.offset = offset.to_i64()
+    record.chapter_fraction = chapter_fraction
+    if record.chapter >= record.chapter_count { record.phase = .Finished }
+    record.revision += 1
+    s.save(record)?
+    .Some(record)
+}
+
+/// Removes a book's audio folder atomically by moving it into `scratch/` first, so an interrupted
+/// delete cannot leave a manifest without its audio.
+pub fn Store.remove(mut s: Store, book_id: str) needs { std.sys.Fs, host.Hash, Storage, RunIds } fails { StoreError } {
+    s.ensure_loaded()?
+    if s.get_record(book_id).is_none() { return }
+    let scratch = s.scratch_dir()
+    let trash = std.path.join(scratch, RunIds.next_uuid())
+    try {
+        std.sys.Fs.make_dir_all(scratch)?
+        std.sys.Fs.rename(s.folder(book_id), trash)?
+    } catch {
+        e => fail io_to_store_err(e)
+    }
+    let recs = std.mem.take(mut s.records)
+    if recs is .Some(map) {
+        let _ = map.remove(book_id)
+        s.records = .Some(move map)
+    }
+    let _ = try std.sys.Fs.remove_tree(trash)
+}
