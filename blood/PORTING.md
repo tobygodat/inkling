@@ -32,6 +32,7 @@ Security. Never use Blood's `pkg/tls`, `pkg/http` client or `std.crypto` for the
 | `feeds` | feed and mail parsing for `server` | nothing |
 | `server` | `server/` | `feeds` |
 | `sync` | `sync/` | `host`, `core`, `books` |
+| `speech`, `rendering` | audiobook narration, see `AUDIOBOOK.md` | `host`, `native`, `books` |
 | `app` | `apple/Inkling`, `apple/Snapshots` | everything but `server` |
 | later | `mcp`, the share extension | |
 
@@ -47,7 +48,8 @@ Security. Never use Blood's `pkg/tls`, `pkg/http` client or `std.crypto` for the
 - Prove equality against the original, not only with ported tests. Write a small driver that runs
   the original and the port on the same random and fixture input and counts mismatches. Rust can link
   a Blood `staticlib` (`@export` functions taking and filling byte slices). Keep drivers in `blood/compare/<lane>/`.
-- Before you finish: `blood check`, `blood test` and `blood lint` from `blood/` all pass, with output shown.
+- Before you finish: `blood check`, `blood/test.sh` and `blood lint` from `blood/` all pass, with output shown.
+  `test.sh` runs every test in parts, side by side. A second plain `blood test` in one checkout cancels the first.
 - Port the algorithm, including the parts that live in a Rust crate we depend on, not an
   approximation that passes the fixtures. Compare on real files as well as generated ones: the first
   HTML reader matched all 39 fixtures and lost over 10% of the words on 22 of 130 real pages. Losing
