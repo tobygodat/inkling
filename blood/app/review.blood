@@ -184,8 +184,24 @@ pub fn review_text(root: native.Obj, r: core.review.Review, index: u64, p: nativ
         }
     }
     let v = node(db,"review.view")
+    let clip = if native.phone() { native.nil() } else { native.get(node(db,"review.scroll"),c"contentView") }
+    let y = bounds(clip).y
     native.set(native.get(v,c"textStorage"),c"setAttributedString:",out)
-    native.Apple.set_range(v,native.Apple.sel(c"scrollRangeToVisible:"),selected)
+    if !native.phone() {
+        // A decision changes a few words. The page stays where it is, and
+        // scrolls only when the next change is out of sight.
+        let layout = native.get(v,c"textLayoutManager")
+        native.set(layout,c"ensureLayoutForRange:",native.get(layout,c"documentRange"))
+        let _ = native.get(v,c"sizeToFit")
+        let last = std.f64.max(0.0,bounds(v).h-bounds(clip).h)
+        native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: std.f64.min(y,last) })
+        native.set(node(db,"review.scroll"),c"reflectScrolledClipView:",clip)
+        // The Ask bar covers the last 80 points.
+        let edge = native.Apple.sel(c"characterIndexForInsertionAtPoint:")
+        let first = native.Apple.at(v,edge,native.Size { w: 0.0,h: bounds(clip).y+4.0 }).bits()
+        let end = native.Apple.at(v,edge,native.Size { w: bounds(v).w,h: bounds(clip).y+bounds(clip).h-84.0 }).bits()
+        if selected.location < first || selected.location+selected.length > end { native.Apple.set_range(v,native.Apple.sel(c"scrollRangeToVisible:"),selected) }
+    } else { native.Apple.set_range(v,native.Apple.sel(c"scrollRangeToVisible:"),selected) }
     !native.phone() && inline_controls(root,r,slots,p)
 }
 
@@ -197,9 +213,9 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
     let previous = value(db,"motion.review")
     save(db,"motion.review",state)
     if !native.phone() && state!=previous && state!=0.0 && !mac_direct(db) {
-        for key in ["review.card","review.versionLine","review.stats","review.b0","review.b3","review.b4"] {
-            mac_settle(node(db,key),"opacity",-1.0,0.15)
-        }
+        // Only what was not there while it waited.
+        let new: Vec<str> = if previous==0.0 { ["review.card","review.versionLine","review.stats","review.b0","review.b3","review.b4"] } else { ["review.b3","review.b4"] }
+        for key in new { mac_settle(node(db,key),"opacity",-1.0,0.15) }
     }
     if native.phone() && state!=previous {
         if previous==0.0 || state==0.0 {
@@ -311,8 +327,9 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
     let view = node(db,"review.view")
     native.set(view,c"setBackgroundColor:",native.color(p.ground))
     let pad = if phone { 6.0 } else { 0.0 }
-    place(node(db,"review.scroll"),side+pad,prose_top,width-2.0*pad,bottom-prose_top-8.0)
-    if !native.phone() { native.Apple.size(view,native.Apple.sel(c"setFrameSize:"),native.Size { w: width,h: std.f64.max(1.0,bottom-prose_top-8.0) }) }
+    place(node(db,"review.scroll"),side+pad,prose_top,width-2.0*pad,if phone { bottom-prose_top-8.0 } else { h-prose_top })
+    // Never shorter than it is, or the scroll view would lose its place.
+    if !native.phone() { native.Apple.size(view,native.Apple.sel(c"setFrameSize:"),native.Size { w: width,h: std.f64.max(bounds(view).h,std.f64.max(1.0,bottom-prose_top-8.0)) }) }
     let pills = review_text(root,r,i,p)
     save(db,"review.inline",if pills { 1.0 } else { 0.0 })
     if pills && c.more == 0 && width >= 460.0 {
@@ -321,6 +338,7 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
         place(node(db,"review.scroll"),side,prose_top,width,h-prose_top)
         return
     }
+    if !phone { place(node(db,"review.scroll"),side,prose_top,width,bottom-prose_top-8.0) }
     hidden(rule,false)
     native.fill(rule,p.hairline,0.0)
     place(rule,0.0,bottom-8.0,w,1.0)

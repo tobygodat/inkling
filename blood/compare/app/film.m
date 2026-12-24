@@ -114,10 +114,12 @@ static void track(NSDictionary *db, NSView *frame, NSInteger i, FILE *out) {
             // Off screen the layers alone show nothing late. This is how long the press held the main thread.
             fprintf(out,"%ld\tstep\t%s\t%.1f\n",(long)i,[steps[(i-3)/gap] UTF8String],(CACurrentMediaTime()-start)*1000);
         }
-        if (db[@"ask.token"] && i%gap==10)
+        // Hold the fake answer back for a while, or waiting is never on film.
+        BOOL waiting = db[@"ask.token"] != nil;
+        if (waiting && (i-3)%gap==15)
             while (db[@"ask.token"]) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
         // Let worker replies land, as they would between two frames.
-        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.016]];
+        if (!waiting) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.016]];
         if (resizing>=0) { [root.window setContentSize:NSMakeSize(1280-40*MIN(resizing,28-resizing),800)]; if (++resizing>28) resizing = -1; }
         // Snapshot mode suppresses NSPopover's own window. Show its actual
         // content at the anchor. Native border and window effects are absent.
