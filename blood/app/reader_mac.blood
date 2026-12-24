@@ -1,6 +1,7 @@
 namespace app
 
 pub extern service ReaderMacEvents {
+    @c_symbol("ink_track_row") fn track() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj,native.Obj) -> ()>;
     @c_symbol("ink_reader_mac_validate") fn validate() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> bool>;
     @c_symbol("ink_reader_mac_key") fn key() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> bool>;
     @c_symbol("ink_reader_mac_cancel") fn cancel() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
@@ -194,6 +195,7 @@ pub fn reader_mac_symbol(name: str, point_size: f64, weight: f64) -> native.Obj 
 }
 
 pub fn reader_mac_register(cls: native.Obj) -> bool needs { native.Apple, ReaderMacEvents } {
+    if !native.method(cls,c"trackRow:plate:",ReaderMacEvents.track(),c"v@:@@") { return false }
     if !native.method(cls, c"validateMenuItem:", ReaderMacEvents.validate(), c"B@:@") { return false }
     if !native.method(cls, c"performKeyEquivalent:", ReaderMacEvents.key(), c"B@:@") { return false }
     if !native.method(cls, c"cancelOperation:", ReaderMacEvents.cancel(), c"v@:@") { return false }
@@ -252,13 +254,8 @@ pub fn reader_mac_key(move root: native.Obj, move cmd: native.Obj, move event: n
         let db = store(root)
         let code = native.get(event, c"keyCode").bits()
         let flags = native.get(event, c"modifierFlags").bits()
-        // Escape closes any open reader popover without needing mouse focus.
-        if code == 53 && value(db, "reader.panel") != 0.0 {
-            reader_mac_close_popover(db)
-            save(db, "reader.panel", 0.0)
-            reader_drop(db, "reader.reference")
-            return true
-        }
+        // Escape needs no focus.
+        if code == 53 && mac_escape(root) { return true }
         // Cmd+= (without Shift) triggers Bigger Text just like Cmd-+.
         let cmd_only = (flags & 1048576) != 0 && (flags & 131072) == 0 && (flags & 524288) == 0 && (flags & 262144) == 0
         if cmd_only && native.text(native.get(event, c"charactersIgnoringModifiers")) == "=" {
@@ -269,15 +266,29 @@ pub fn reader_mac_key(move root: native.Obj, move cmd: native.Obj, move event: n
     }
 }
 
+/// Escape closes whatever is in front of the page.
+priv fn mac_escape(root: native.Obj) -> bool needs { Services, native.Apple, Events } {
+    let db = store(root)
+    if value(db, "reader.panel") != 0.0 {
+        if value(db, "reader.panel") == 300.0 { voice_sheet_closed(root) }
+        reader_mac_close_popover(db)
+        save(db, "reader.panel", 0.0)
+        reader_drop(db, "reader.reference")
+        return true
+    }
+    let tag = if value(db,"adding")!=0.0 { 43u64 }
+        else if value(db,"asking")!=0.0 { if value(db,"ask.add")!=0.0 { 504 } else { 500 } }
+        else if value(db,"searching")!=0.0 { 41 } else { return false }
+    save(db,"mac.quiet",1.0)
+    dispatch(root,tag)
+    save(db,"mac.quiet",0.0)
+    true
+}
+
 @c_fn("ink_reader_mac_cancel")
 pub fn reader_mac_cancel(move root: native.Obj, move cmd: native.Obj, move sender: native.Obj) {
-    provide { native.Apple } {
-        let db = store(root)
-        if value(db, "reader.panel") != 0.0 {
-            reader_mac_close_popover(db)
-            save(db, "reader.panel", 0.0)
-            reader_drop(db, "reader.reference")
-        }
+    provide { Services, native.Apple, Events } {
+        let _ = mac_escape(root)
     }
 }
 
@@ -483,6 +494,7 @@ pub fn reader_mac_dispatch(root: native.Obj, tag: u64) -> bool needs { native.Ap
         return true
     }
     if st.tab != 2 && tag >= 220 && tag <= 240 {
+        if tag<=228 { mac_capture(db,true) }
         if !Library.reader_change(db, tag) { issue(db, "Couldn’t save the change.") }
         if value(db, "reader.panel") == 21.0 { save(db, "reader.panel", 21.0) }
         refresh(root, false)

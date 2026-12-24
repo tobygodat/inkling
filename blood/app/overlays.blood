@@ -16,11 +16,23 @@ pub fn overlay(root: native.Obj, mount: bool, l: Layout, p: native.Palette) need
     let adding = value(db,"adding") == 1.0
     composer(root,mount,l,p,adding)
     let dismiss = node(db, "dismiss")
+    if !native.phone() {
+        // Ask floats over a page that still scrolls and takes clicks.
+        hidden(dismiss,!adding)
+        place(dismiss,0.0,0.0,l.width,l.height)
+        alpha(dismiss,0.0)
+        mac_add(db,adding)
+        ask_screen(root,mount,l,p)
+        // Over a narrow page the panel lies across the Ask bar too. An open
+        // composer or Save Link still comes in front of it.
+        if mount { for key in ["panel","toggleSidebar","ask.parking","add.parking"] { native.add(root,node(db,key)) } }
+        return
+    }
     hidden(dismiss, !options && !asking && !adding)
     place(dismiss, 0.0, 0.0, l.width, l.height)
     native.fill(dismiss, p.ink, 0.0)
     alpha(dismiss, if asking { 0.02 } else { 0.12 })
-    if native.phone() { narrowing(root,mount,l,p) }
+    narrowing(root,mount,l,p)
     ask_screen(root,mount,l,p)
 
 }
@@ -44,7 +56,15 @@ priv fn composer(root: native.Obj, mount: bool, l: Layout, p: native.Palette, ad
             native.put(db,key,field)
             if key == "link" {
                 native.observe(root,c"linkChanged:",if native.phone() { "UITextFieldTextDidChangeNotification" } else { "NSControlTextDidChangeNotification" },field)
-                if native.phone() {
+                if !native.phone() {
+                    native.set(field,c"setBordered:",native.nil())
+                    native.set(field,c"setDrawsBackground:",native.nil())
+                    // Return saves. Leaving the field doesn't.
+                    native.set(field,c"setTag:",native.num(47))
+                    native.set(field,c"setTarget:",root)
+                    native.set(field,c"setAction:",native.Apple.sel(c"act:"))
+                    native.set(native.get(field,c"cell"),c"setSendsActionOnEndEditing:",native.nil())
+                } else {
                     native.set(field,c"setAutocorrectionType:",native.num(1))
                     native.set(field,c"setAutocapitalizationType:",native.nil())
                     native.set(field,c"setKeyboardType:",native.num(3))
@@ -56,7 +76,23 @@ priv fn composer(root: native.Obj, mount: bool, l: Layout, p: native.Palette, ad
     }
     let panel = node(db,"addPanel")
     let w = std.f64.min(460.0,l.width)
-    hidden(panel,!adding)
+    if native.phone() { hidden(panel,!adding) }
+    else {
+        // Closing, it fades inside a view that lets clicks through.
+        if mount {
+            let scrim = pass_box(root,bounds(root))
+            native.put(db,"add.scrim",scrim)
+            native.put(db,"add.parking",pass_box(root,bounds(root)))
+        }
+        for key in ["add.scrim","add.parking"] { place(node(db,key),0.0,0.0,l.width,l.height) }
+        native.fill(node(db,"add.scrim"),p.ink,0.0)
+        let parent = if adding { root } else { node(db,"add.parking") }
+        if native.get(panel,c"superview")!=parent {
+            if adding { native.add(root,node(db,"add.scrim")); native.add(root,node(db,"dismiss")) }
+            native.add(parent,panel)
+        }
+        native.set(panel,c"setAccessibilityHidden:",native.num(if adding { 0 } else { 1 }))
+    }
     place(panel,(l.width-w)/2.0,if native.phone() { l.foot-150.0 } else { (l.height-210.0)/2.0 },w,210.0)
     native.fill(panel,p.ground,20.0)
     place(node(db,"cancel"),8.0,10.0,76.0,44.0)
@@ -64,7 +100,7 @@ priv fn composer(root: native.Obj, mount: bool, l: Layout, p: native.Palette, ad
     place(node(db,"save"),w-84.0,10.0,76.0,44.0)
     place(node(db,"problem"),16.0,116.0,w-32.0,60.0)
     place(node(db,"link"),16.0,64.0,w-32.0,48.0)
-    for key in ["link"] { native.fill(node(db,key),p.surface,10.0); style(node(db,key),"Inter-Regular",16.0,p.ink) }
+    for key in ["link"] { native.fill(node(db,key),p.surface,10.0); style(node(db,key),"Inter-Regular",16.0,p.ink); if !native.phone() { native.prompt(node(db,key),"https://",p) } }
     for key in ["cancel","save"] {
         tint(node(db,key),p,key != "cancel")
         native.set(node(db,key),c"setEnabled:",native.num(if value(db,"working") == 0.0 { 1 } else { 0 }))
@@ -112,7 +148,7 @@ pub fn overlay_action(root: native.Obj, tag: u64) needs { Library, native.Apple,
     if tag == 47 {
         let field = node(db,"link")
         let input = native.text(native.get(field,if native.phone() { c"text" } else { c"stringValue" }))
-        if !input.is_empty() { submit(root,"save",input) }
+        if !input.is_empty() && value(db,"working")==0.0 { submit(root,"save",input) }
     }
     if tag == 4 {
         if native.phone() { dock_ask(db) }

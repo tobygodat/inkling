@@ -96,6 +96,16 @@ pub fn snapshots() -> u8 needs { host.Http,host.Hash,host.Secrets, std.sys.Clock
     install_content(win,root)
     native.Apple.size(win,native.Apple.sel(c"setContentSize:"),native.Size { w: 1280.0,h: 800.0 })
     let frame = native.get(root,c"superview")
+    if node(env,"INKLING_FILM") != native.nil() {
+        let dark = value(env,"INKLING_DARK")==1.0
+        native.appearance(win,dark)
+        native.appearance(preferences,dark)
+        dispatch(root,if dark { 32 } else { 31 })
+        window_buttons(win)
+        save(db,"film.reduce",value(env,"INKLING_REDUCED"))
+        native.set(native.Apple.cls(c"InkFilm"),c"run:",db)
+        return 0
+    }
     if node(env,"INKLING_PANEL_PROOF") != native.nil() { return panel_proof(root,frame,dir) }
     if node(env,"INKLING_WRITER_PROOF") != native.nil() { return writer_proof(root,frame,env) }
     for tone in 1u64..3 {
@@ -253,18 +263,38 @@ pub fn settings(root: native.Obj) -> native.Obj needs { Library, native.Apple } 
 
 /// Keep AppKit's own traffic lights, targets and full-screen behavior.
 pub fn window_buttons(win:native.Obj) needs { native.Apple } {
-    if win==native.nil() || (native.get(win,c"styleMask").bits() & 16384) != 0 { return }
-    let close = native.send(win,c"standardWindowButton:",native.num(0))
-    let titlebar = native.get(close,c"superview")
-    let holder = native.get(titlebar,c"superview")
-    if holder==native.nil() || holder==native.get(native.get(win,c"contentView"),c"superview") { return }
+    let holder = buttons_holder(win)
+    if holder==native.nil() { return }
     // A change of light or dark leaves a layout waiting that would put them back in the corner.
     let _ = native.get(native.get(holder,c"superview"),c"layoutSubtreeIfNeeded")
-    let off = window_buttons_off(win)
-    if std.f64.abs(off.w)>0.5 || std.f64.abs(off.h)>0.5 {
-        let r = frame_of(holder)
-        native.Apple.size(holder,native.Apple.sel(c"setFrameOrigin:"),native.Size { w:r.x+off.w,h:r.y+off.h })
+    hold_buttons(win)
+}
+
+priv fn buttons_holder(win:native.Obj) -> native.Obj needs { native.Apple } {
+    if win==native.nil() || (native.get(win,c"styleMask").bits() & 16384) != 0 { return native.nil() }
+    let close = native.send(win,c"standardWindowButton:",native.num(0))
+    let holder = native.get(native.get(close,c"superview"),c"superview")
+    if holder==native.get(native.get(win,c"contentView"),c"superview") { native.nil() } else { holder }
+}
+
+/// Put the container and the buttons in it at fixed places. Nudging the container
+/// alone drifts, because AppKit moves the buttons within it to undo each nudge,
+/// and a button outside its container takes no clicks.
+pub fn hold_buttons(win:native.Obj) needs { native.Apple } {
+    let holder = buttons_holder(win)
+    if holder==native.nil() { return }
+    let r = frame_of(holder)
+    settle_origin(holder,13.0,bounds(native.get(win,c"contentView")).h-34.0-r.h/2.0)
+    let step = frame_of(native.send(win,c"standardWindowButton:",native.num(2))).x-frame_of(native.send(win,c"standardWindowButton:",native.num(1))).x
+    for i in 0u64..3 {
+        let b = native.send(win,c"standardWindowButton:",native.num(i))
+        settle_origin(b,9.0+step*i.to_f64(),(r.h-frame_of(b).h)/2.0)
     }
+}
+
+priv fn settle_origin(v:native.Obj,x:f64,y:f64) needs { native.Apple } {
+    let r = frame_of(v)
+    if std.f64.abs(r.x-x)>0.25 || std.f64.abs(r.y-y)>0.25 { native.Apple.size(v,native.Apple.sel(c"setFrameOrigin:"),native.Size { w:x,h:y }) }
 }
 
 /// How far the window buttons are from the panel's top row.
