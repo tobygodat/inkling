@@ -174,6 +174,93 @@ extension PhoneSnapshots {
             XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
         }
 
+        // Extra clips, filmed only when named: the ways a hand changes its mind.
+        if wanted.contains("row-swipe-ways") {
+            let f = walking.frame
+            func at(_ x: CGFloat) -> XCUICoordinate { pt(CGPoint(x: f.minX + f.width * x, y: f.midY)) }
+            try film("row-swipe-ways") {
+                at(0.88).press(forDuration: 0.05, thenDragTo: at(0.74), withVelocity: 260, thenHoldForDuration: 0.05)
+                usleep(450_000)
+                at(0.88).press(forDuration: 0.05, thenDragTo: at(0.60), withVelocity: .fast, thenHoldForDuration: 0)
+                usleep(450_000)
+                norm(0.5, 0.60).press(forDuration: 0.01, thenDragTo: norm(0.5, 0.50), withVelocity: 260, thenHoldForDuration: 0.05)
+                usleep(500_000)
+            }
+            ensureInboxTop()
+        }
+        if wanted.contains("row-archive") {
+            let f = row(app, "Self-Reliance").frame
+            func at(_ x: CGFloat) -> XCUICoordinate { pt(CGPoint(x: f.minX + f.width * x, y: f.midY)) }
+            try film("row-archive") {
+                at(0.92).press(forDuration: 0.05, thenDragTo: at(0.08), withVelocity: 500, thenHoldForDuration: 0.05)
+                usleep(1_000_000)
+                if app.buttons["undo-archive"].exists { spot(app.buttons["undo-archive"]).tap() }
+                usleep(700_000)
+            }
+        }
+        if wanted.contains("row-press") {
+            let at = spot(walking)
+            try film("row-press") {
+                at.press(forDuration: 0.35, thenDragTo: at.withOffset(CGVector(dx: 0, dy: 160)), withVelocity: 300, thenHoldForDuration: 0.05)
+                usleep(500_000)
+            }
+            ensureInboxTop()
+        }
+        if wanted.contains("filter-double-tap") {
+            let all = spot(app.buttons["inbox-filter-all"])
+            let progress = spot(app.buttons["inbox-filter-progress"])
+            let saved = spot(app.buttons["inbox-filter-saved"])
+            try film("filter-double-tap") {
+                progress.tap()
+                saved.tap()
+                usleep(700_000)
+                progress.tap()
+                saved.tap()
+                all.tap()
+                usleep(600_000)
+            }
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+        if wanted.contains("search-options") {
+            let find = spot(app.buttons["list-search"].firstMatch)
+            let narrow = spot(app.buttons["filter"].firstMatch)
+            try film("search-options") {
+                find.tap()
+                usleep(900_000)
+                spot(app.buttons["close-search"]).tap()
+                usleep(800_000)
+                narrow.tap()
+                usleep(600_000)
+                norm(0.5, 0.3).tap()
+                usleep(600_000)
+            }
+        }
+        if wanted.contains("open-interrupted") {
+            let at = spot(walking)
+            try film("open-interrupted") {
+                at.tap()
+                norm(0.10, 0.55).press(forDuration: 0, thenDragTo: norm(0.55, 0.55), withVelocity: 700, thenHoldForDuration: 0.05)
+                usleep(700_000)
+            }
+            if !walking.isHittable { app.navigationBars.buttons.element(boundBy: 0).tap() }
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+        if wanted.contains("book-and-back") {
+            tabLibrary.tap()
+            usleep(600_000)
+            let book = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'item-'")).firstMatch
+            let at = spot(book)
+            try film("book-and-back") {
+                at.tap()
+                XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+                usleep(600_000)
+                spot(app.navigationBars.buttons.element(boundBy: 0)).tap()
+                usleep(700_000)
+            }
+            tabInbox.tap()
+            usleep(500_000)
+        }
+
         // 6. Open an article and go back.
         if wanted.contains("open-and-back") {
             let walkPt = spot(walking)
