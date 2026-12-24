@@ -1,0 +1,72 @@
+namespace app
+
+/// Keep the panel mounted for the return trip. Only the model state
+/// participates in hit testing and VoiceOver, even during a reversal.
+pub fn ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs { native.Apple } {
+    let panel = node(db,"ask-panel")
+    let was = value(db,"motion.composing")!=0.0
+    let adding = value(db,"ask.add")
+    let changed = adding != value(db,"motion.adding")
+    let folded = value(db,"ask.folded")
+    let fold = folded != value(db,"motion.folded")
+    let still = value(db,"reduced")!=0.0
+    let phone = native.phone()
+    let layer = native.get(panel,c"layer")
+    let now = frame_of(panel)
+    let mounted = node(db,"motion.composing")!=native.nil()
+    save(db,"motion.composing",if open { 1.0 } else { 0.0 })
+    save(db,"motion.adding",adding)
+    save(db,"motion.folded",folded)
+    if phone {
+        native.set(panel,c"setUserInteractionEnabled:",native.num(if open { 1 } else { 0 }))
+        native.set(panel,c"setAccessibilityElementsHidden:",native.num(if open { 0 } else { 1 }))
+        native.set(panel,c"setIsAccessibilityElement:",native.nil())
+    }
+    alpha(panel,if open { 1.0 } else { 0.0 })
+    if !mounted { return }
+    if !phone && fold && !open && !was && !l.compact {
+        let d = (std.f64.min(620.0,l.width-l.side-l.list-48.0)-220.0)*(if folded==1.0 { 1.0 } else { -1.0 })
+        for key in ["glass","ask","ask.attach"] {
+            let v = node(db,key)
+            if still { native.fade(v,0.15) }
+            else if key=="ask.attach" { native.settle(native.get(v,c"layer"),"position.x",-d/2.0,0.30) }
+            else { native.settle(native.get(v,c"layer"),"bounds.size.width",d,0.30) }
+        }
+    }
+    if open == was && !open { return }
+    let toggled = open!=was
+    let sign = if open { 1.0 } else { -1.0 }
+    if toggled {
+        if still { native.fade(panel,0.15) }
+        else {
+            native.settle(layer,"opacity",-sign,if phone && !open { 0.12 } else { 0.30 })
+            if !phone {
+                native.settle(layer,"transform.scale",-sign*0.04,0.30)
+                native.settle(layer,"position.y",-sign*0.02*now.h,0.30)
+            }
+        }
+    }
+    if !phone {
+        if open && changed && was { native.fade(panel,if still { 0.15 } else { 0.30 }) }
+        return
+    }
+    // The keyboard layout guide also changes interactively. Only settle a
+    // keyboard change inside UIKit's scheduled animation, never during a drag.
+    let keyboard = native.Apple.d(native.Apple.cls(c"UIView"),native.Apple.sel(c"inheritedAnimationDuration"))>0.0
+    let dy = if toggled { sign*(l.foot-now.y) } else { old.y-now.y }
+    if !toggled && !changed && (!keyboard || dy==0.0) { return }
+    if still {
+        if !toggled { native.fade(panel,0.15) }
+        return
+    }
+    native.settle(layer,"position.y",dy,0.30)
+    native.settle(node(db,"ask.fade"),"position.y",dy,0.30)
+    if !toggled { native.settle(native.get(node(db,"line"),c"layer"),"position.y",dy,0.30) }
+    if changed && !toggled { native.fade(panel,0.30) }
+    if open && toggled {
+        for key in ["ask.transcript","ask.s0","ask.s1","ask.s2","ask.s3","ask.s4","ask.s5","ask.field","ask.placeholder","ask.b3"] {
+            let wait = if key=="ask.field" || key=="ask.placeholder" || key=="ask.b3" { 0.05 } else { 0.10 }
+            native.glide(native.get(node(db,key),c"layer"),"opacity",-1.0,0.30,0.0,wait)
+        }
+    }
+}
