@@ -112,7 +112,7 @@ pub fn scrub(root: native.Obj,pan: native.Obj) needs { native.Apple,Library } {
 
 /// Rebinding the pool destroys the leaving page. Keep its rendered content
 /// for the slide, outside the accessibility tree and the gesture path.
-priv fn leaving_page(v:native.Obj) -> native.Obj needs { native.Apple } {
+pub fn leaving_page(v:native.Obj) -> native.Obj needs { native.Apple } {
     let copy = native.send(v,c"snapshotViewAfterScreenUpdates:",native.nil())
     if copy == native.nil() { return copy }
     native.set(copy,c"setUserInteractionEnabled:",native.nil())
@@ -135,6 +135,8 @@ pub fn filter_tap(root:native.Obj,tag:u64) needs { native.Apple,Library } {
     let old = frame_of(mark)
     let still = value(db,"reduced")!=0.0
     let out = if still { native.nil() } else { leaving_page(scroll) }
+    let earlier = node(db,"motion.leaving")
+    let went = value(db,"motion.leavingBy")
     let _ = filter_action(db,tag)
     refresh(root,false)
     if still {
@@ -142,13 +144,45 @@ pub fn filter_tap(root:native.Obj,tag:u64) needs { native.Apple,Library } {
     } else {
         let dx = bounds(scroll).w*(if next>before { 1.0 } else { -1.0 })
         let r = frame_of(scroll)
+        // A second tap finds the pages between two words. The page that leaves
+        // now goes on from where it is, and so does the one before it, unless
+        // the way back brings another page to its place.
+        native.ride(native.get(scroll,c"layer"),native.get(out,c"layer"),"position.x")
         place(out,-dx,r.y,r.w,r.h)
         for v in [scroll,out] {
             native.settle(native.get(v,c"layer"),"position.x",dx,0.30)
         }
+        if native.get(earlier,c"superview")!=native.nil() {
+            if went*dx>0.0 {
+                let e = frame_of(earlier)
+                place(earlier,e.x-dx,e.y,e.w,e.h)
+                native.settle(native.get(earlier,c"layer"),"position.x",dx,0.30)
+            } else { let _ = native.get(earlier,c"removeFromSuperview") }
+        }
+        native.put(db,"motion.leaving",out)
+        save(db,"motion.leavingBy",dx)
         native.edges(mark,native.nil(),old,false,0.0)
     }
     if enabled("inkling.tabHaptics") { let _ = native.get(native.make(c"UISelectionFeedbackGenerator"),c"selectionChanged") }
+}
+
+/// The field takes its room at the top and the list makes way for it.
+pub fn search_change(root:native.Obj) needs { native.Apple,Library } {
+    let db = store(root)
+    let field = node(db,"search")
+    let was = value(db,"start")
+    let list = node(db,"list")
+    let still = value(db,"reduced")!=0.0
+    if value(db,"searching")!=0.0 && !still { for key in ["search","settings.closeSearch"] { chrome_out(db,node(db,key),list,0.0) } }
+    let _ = filter_action(db,41)
+    refresh(root,false)
+    if still { native.fade(list,native.INKLINGMOTION_REDUCEDDURATION) }
+    else {
+        for key in ["filters","divider","chips"] { native.settle(native.get(node(db,key),c"layer"),"position.y",was-value(db,"start"),native.INKLINGMOTION_PLACESPRING) }
+        rows_top(db,was)
+        if value(db,"searching")!=0.0 { for key in ["search","settings.closeSearch"] { native.settle(native.get(node(db,key),c"layer"),"opacity",-1.0,native.INKLINGMOTION_PLACESPRING) } }
+    }
+    if value(db,"searching")!=0.0 { let _ = native.get(field,c"becomeFirstResponder") }
 }
 
 pub fn chip_change(root:native.Obj,tag:u64) needs { native.Apple,Library } {
@@ -167,5 +201,13 @@ pub fn chip_change(root:native.Obj,tag:u64) needs { native.Apple,Library } {
     if narrowed(db) { native.settle(native.get(chips,c"layer"),"opacity",-1.0,if still { 0.15 } else { 0.30 }) }
     let rows = node(db,"rows")
     if still { native.fade(rows,0.15) }
-    else { native.settle(native.get(rows,c"layer"),"position.y",before-value(db,"start"),0.30) }
+    else { rows_top(db,before) }
+}
+
+/// The list's top edge moves and its foot stays, so no gap opens there.
+priv fn rows_top(db:native.Obj,was:f64) needs { native.Apple } {
+    let layer = native.get(node(db,"rows"),c"layer")
+    let d = was-value(db,"start")
+    native.settle(layer,"position.y",d/2.0,native.INKLINGMOTION_PLACESPRING)
+    native.settle(layer,"bounds.size.height",-d,native.INKLINGMOTION_PLACESPRING)
 }

@@ -1,5 +1,29 @@
 namespace app
 
+pub fn phone_bottom(root:native.Obj,db:native.Obj,safe:f64) -> f64 needs { native.Apple } {
+    if value(db,"asking")==0.0 && value(db,"motion.composing")==1.0 { return safe }
+    if node(db,"ask.keyboard")!=native.nil() { return std.f64.max(safe,value(db,"ask.keyboard")) }
+    // Searching a list leaves the tab bar at the foot, under the keyboard.
+    if list_searching(db) { return safe }
+    let guide = native.get(root,c"keyboardLayoutGuide")
+    return std.f64.max(safe,native.Apple.bounds(guide,native.Apple.sel(c"layoutFrame")).h)
+}
+
+// The guide can report the old frame all the way through the keyboard rise.
+// Use the announced destination for Ask, then hand back to the guide.
+pub fn ask_keyboard(root:native.Obj,note:native.Obj) needs { native.Apple,Library } {
+    let db = store(root)
+    if native.text(native.get(note,c"name"))=="UIKeyboardWillChangeFrameNotification" {
+        if value(db,"asking")==0.0 && node(db,"ask.keyboard")==native.nil() { return }
+        let info = native.get(note,c"userInfo")
+        let end = node(info,"UIKeyboardFrameEndUserInfoKey")
+        if end==native.nil() || value(info,"UIKeyboardAnimationDurationUserInfoKey")<=0.0 { return }
+        let r = native.Apple.bounds(end,native.Apple.sel(c"CGRectValue"))
+        save(db,"ask.keyboard",std.f64.max(0.0,bounds(root).h-r.y))
+    } else { forget(db,"ask.keyboard") }
+    refresh(root,false)
+}
+
 /// Keep the panel mounted for the return trip. Only the model state
 /// participates in hit testing and VoiceOver, even during a reversal.
 pub fn ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs { native.Apple } {
@@ -63,18 +87,17 @@ pub fn ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs { nati
         if open && changed && was { native.fade(panel,if still { 0.15 } else { 0.30 }) }
         return
     }
-    // The keyboard layout guide also changes interactively. Only settle a
-    // keyboard change inside UIKit's scheduled animation, never during a drag.
-    let keyboard = native.Apple.d(native.Apple.cls(c"UIView"),native.Apple.sel(c"inheritedAnimationDuration"))>0.0 && old.h!=now.h
+    let keyboard = node(db,"ask.keyboard")!=native.nil()
     let dy = if toggled && open { l.foot-now.y } else { old.y-now.y }
     if !toggled && !changed && (!keyboard || dy==0.0) { return }
     if still {
         if !toggled { native.fade(panel,0.15) }
         return
     }
-    native.settle(layer,"position.y",dy,0.30)
-    native.settle(node(db,"ask.fade"),"position.y",dy,0.30)
-    if !toggled { native.settle(native.get(node(db,"line"),c"layer"),"position.y",dy,0.30) }
+    let duration = if keyboard { 0.23 } else { 0.30 }
+    native.settle(layer,"position.y",dy,duration)
+    native.settle(node(db,"ask.fade"),"position.y",dy,duration)
+    if !toggled { native.settle(native.get(node(db,"line"),c"layer"),"position.y",dy,duration) }
     if changed && !toggled { native.fade(panel,0.30) }
     if open && toggled {
         for key in ["ask.transcript","ask.s0","ask.s1","ask.s2","ask.s3","ask.s4","ask.s5","ask.field","ask.placeholder","ask.b3"] {
