@@ -75,6 +75,22 @@ priv fn CoordState.publish(mut st: CoordState, maybe: Option<Record>) {
     }
 }
 
+/// Holds what the store holds after a start. The worker may have published a newer revision of
+/// the same run since the store was read. On the older one its next step is refused each time.
+priv fn CoordState.adopt(mut st: CoordState, book_id: str, maybe: Option<Record>) {
+    match maybe {
+        .Some(rec) => {
+            let newer = match st.records.get_view(book_id) {
+                .Some(held) => held.run == rec.run && held.revision > rec.revision
+                .None => false
+            }
+            if !newer { st.records.insert(book_id.clone(), rec.clone()) }
+        }
+        .None => { let _ = st.records.remove(book_id) }
+    }
+    st.version += 1
+}
+
 priv fn release_waiters(move waiters: Vec<std.sync.Sink<u8>>) {
     for sink in move waiters {
         let _ = sink.try_send(1u8)
@@ -425,13 +441,15 @@ pub fn Coordinator.start(c: Coordinator, book: BookInfo) needs { std.sys.Fs, std
                 s.start(id, book.fingerprint, book.chapter_count)?
             }
             std.sync.Shared.with_mutex(c.state) { mut st =>
-                st.records.insert(id.clone(), record)
+                st.adopt(id, .Some(record))
                 if st.full == .Some(.Limit) { st.full = .None }
-                st.version += 1
             }
         }
         if res.is_err() {
+            // The old audio may already be gone, with nothing saved in its place.
+            let left = std.sync.Shared.with_mutex(c.store) { s => s.get_record(id) }
             std.sync.Shared.with_mutex(c.state) { mut st =>
+                st.adopt(id, left)
                 st.issues.insert(id.clone(), .Storage)
             }
         }
@@ -632,6 +650,7 @@ pub fn Coordinator.run_worker(c: Coordinator) needs { std.sys.Fs, std.sys.Clock,
                 if st.recheck_deadline_ns is .Some(deadline) {
                     if now >= deadline {
                         st.full = .None
+                        st.version += 1
                         st.recheck_deadline_ns = .None
                     } else {
                         wait_ns = .Some(deadline - now)
@@ -643,6 +662,7 @@ pub fn Coordinator.run_worker(c: Coordinator) needs { std.sys.Fs, std.sys.Clock,
                     let flag = CancelFlag.new()
                     st.working_book = .Some(rec.book_id.clone())
                     st.working_run = rec.run.clone()
+                    st.version += 1
                     let old = std.mem.replace(mut st.active_cancel, .Some(flag.share()))
                     match move old {
                         .Some(prev) => prev.close()
