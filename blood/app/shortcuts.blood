@@ -84,9 +84,7 @@ pub fn switch_tab(root: native.Obj, tag: u64) needs { Library, Settings, native.
     save(db,"speed",0.0)
     save(db,"folded",0.0)
     save(db,"distance",0.0)
-    if native.phone() && enabled("inkling.tabHaptics") {
-        let _ = native.get(native.make(c"UISelectionFeedbackGenerator"), c"selectionChanged")
-    }
+    if value(db,"motion.release")==0.0 { impact(0.65) }
     if tag >= 1 && tag <= 3 {
         let next = tag-1
         save(db,"dirty",1.0)
@@ -136,7 +134,15 @@ pub fn dock_drag(root: native.Obj, gesture: native.Obj) needs { Library, Setting
     if dy >= 72.0 || (phase == 0.0 && dy > 1.15*dx) || state > 3 { phase = -1.0 }
     if phase == 0.0 && dx > 1.15*dy { phase = 1.0 }
     save(db,"scrubbing",phase)
-    if phase < 0.0 { travel(root); return }
+    if phase < 0.0 {
+        if value(db,"motion.title")!=0.0 {
+            dock_lift(db,0.0,0,false)
+            save(db,"motion.release",1.0)
+            save(db,"motion.velocity",0.0)
+            refresh(root,false)
+        }
+        return
+    }
     if phase == 0.0 { return }
     let count = value(db,"slotCount").to_u64()
     let nearest = 0u64
@@ -153,17 +159,28 @@ pub fn dock_drag(root: native.Obj, gesture: native.Obj) needs { Library, Setting
     if state == 3 && previous > 0 && previous <= count && native.get(gesture,c"numberOfTouches").bits() == 0 {
         nearest = previous-1
     }
+    let active = if value(db,"pin") > 0.0 { value(db,"pin") } else { value(db,"tab") }
+    if nearest != (if previous>0 { previous-1 } else { active.to_u64() }) && enabled("inkling.tabHaptics") {
+        let _ = native.get(native.make(c"UISelectionFeedbackGenerator"),c"selectionChanged")
+    }
     save(db,"preview",(nearest+1).to_f64())
     if state == 3 {
-        let active = if value(db,"pin") > 0.0 { value(db,"pin") } else { value(db,"tab") }
+        dock_lift(db,0.0,nearest,false)
+        save(db,"motion.release",1.0)
+        save(db,"motion.velocity",native.Apple.point(gesture,native.Apple.sel(c"velocityInView:"),bar).w)
         if active != nearest.to_f64() {
             switch_tab(root,if nearest < 3 { nearest+1 } else { nearest+60 })
-            refresh(root,false)
-        } else { travel(root) }
-    } else if value(db,"reduced") == 0.0 {
+        }
+        refresh(root,false)
+    } else {
         let (a,left) = dock_cell(width,count,0)
-        let (b,right) = dock_cell(width,count,count-1)
+        let (b,right) = dock_cell(width,count,if count==4 { 2 } else { count-1 })
         let center = std.f64.max(a+left/2.0,std.f64.min(b+right/2.0,point.w))
+        dock_lift(db,center,nearest,true)
+        if value(db,"reduced")!=0.0 { return }
+        if previous==0 {
+            for key in ["line","settings.tabWash"] { let _ = native.get(native.get(node(db,key),c"layer"),c"removeAllAnimations") }
+        }
         place(node(db,"line"),center-20.0,value(db,"foot")-1.0,40.0,3.0)
         place(node(db,"settings.tabWash"),center-31.0,0.0,62.0,31.0)
     }

@@ -1,0 +1,110 @@
+namespace app
+
+pub fn frame_of(v:native.Obj) -> native.Rect needs { native.Apple } {
+    native.Apple.bounds(v,native.Apple.sel(c"frame"))
+}
+
+pub fn impact(amount:f64) needs { native.Apple } {
+    if !native.phone() || !enabled("inkling.tabHaptics") { return }
+    let gen = native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIImpactFeedbackGenerator"),c"alloc"),c"initWithStyle:",native.nil()))
+    let _ = native.Apple.scalar(gen,native.Apple.sel(c"impactOccurredWithIntensity:"),amount)
+}
+
+/// TabGlyph uses two windows, one leaving just as the other arrives.
+pub fn ink_glyph(host:native.Obj,idle:str,full:str,on:bool,p:native.Palette,still:bool) needs { native.Apple } {
+    let old = native.get(host,c"tag").bits()
+    let tag = if on { 2u64 } else { 1u64 }
+    native.set(host,c"setTag:",native.num(tag))
+    let txn = native.Apple.cls(c"CATransaction")
+    let _ = native.get(txn,c"begin")
+    native.set(txn,c"setDisableActions:",native.num(1))
+    defer { let _ = native.get(txn,c"commit") }
+    for i in 0u64..2 {
+        let key = native.Apple.sel(if i==0 { c"inkEmpty" } else { c"inkFull" })
+        let image = native.Apple.associated(host,key)
+        if image == native.nil() {
+            image = native.view(.Image,native.frame(0.0,0.0,24.0,24.0))
+            native.set(image,c"setContentMode:",native.num(1))
+            native.add(host,image)
+            native.Apple.associate(host,key,image,1)
+            let mask = native.make(c"CALayer")
+            native.set(mask,c"setBackgroundColor:",native.get(native.color(0),c"CGColor"))
+            native.set(native.get(image,c"layer"),c"setMask:",mask)
+            native.set(image,c"setImage:",native.send(native.Apple.cls(c"UIImage"),c"systemImageNamed:",native.string(if i==0 { idle } else { full })))
+        }
+        native.set(image,c"setTintColor:",native.color(if i==0 { p.muted } else { native.navigation(p) }))
+        if old == tag { continue }
+        let mask = native.get(native.get(image,c"layer"),c"mask")
+        place(mask,0.0,(if on { 24.0 } else { 0.0 })-i.to_f64()*24.0,24.0,24.0)
+        if old != 0 && !still { native.settle(mask,"position.y",if on { -24.0 } else { 24.0 },native.INKLINGMOTION_LEADINGSPRING) }
+    }
+    if old != 0 && old != tag && still { native.fade(host,native.INKLINGMOTION_REDUCEDDURATION) }
+}
+
+pub fn dock_arrival(db:native.Obj,old:native.Rect,slot:f64,asking:bool) needs { native.Apple } {
+    let before = value(db,"motion.slot")
+    let changed = before != slot
+    let ask = asking != (value(db,"motion.ask")==1.0)
+    let released = value(db,"motion.release") != 0.0
+    let mounted = node(db,"motion.slot") != native.nil()
+    save(db,"motion.slot",slot)
+    save(db,"motion.ask",if asking { 1.0 } else { 0.0 })
+    save(db,"motion.release",0.0)
+    if !mounted || (!changed && !ask && !released && value(db,"motion.pins")==value(db,"slotCount")) {
+        save(db,"motion.pins",value(db,"slotCount"))
+        return
+    }
+    save(db,"motion.pins",value(db,"slotCount"))
+    let still = value(db,"reduced") != 0.0
+    let line = node(db,"line")
+    let wash = node(db,"settings.tabWash")
+    if still {
+        native.fade(line,0.15)
+        native.fade(wash,0.15)
+    } else {
+        native.edges(line,wash,old,ask,if released { value(db,"motion.velocity") } else { 0.0 })
+        if ask { native.settle(native.get(line,c"layer"),"position.y",old.y-frame_of(line).y,0.30) }
+    }
+    if !changed { return }
+    let body = node(db,if slot>=4.0 { "shortcut" } else if value(db,"page")>0.0 { "detail" } else { "list" })
+    let layer = native.get(body,c"layer")
+    if still { native.fade(body,0.15); return }
+    native.settle(layer,"transform.translation.x",if slot>before { 16.0 } else { -16.0 },0.30)
+    native.settle(layer,"opacity",native.INKLINGMOTION_ARRIVING-1.0,0.12)
+}
+
+pub fn dock_lift(db:native.Obj,center:f64,nearest:u64,held:bool) needs { native.Apple } {
+    let count = value(db,"slotCount").to_u64()
+    let w = bounds(node(db,"tab-bar")).w
+    let title = node(db,"dock.title")
+    let still = value(db,"reduced")!=0.0
+    let showing = value(db,"motion.title")==1.0
+    if showing != held {
+        save(db,"motion.title",if held { 1.0 } else { 0.0 })
+        alpha(title,if held { 1.0 } else { 0.0 })
+        native.settle(native.get(title,c"layer"),"opacity",if held { -1.0 } else { 1.0 },0.12)
+    }
+    if held {
+        let (name,_,_) = shortcut(native.text(node(db,"pin$nearest")))
+        text(title,native.string(if nearest<3 { ["Inbox","Library","Writing"][nearest].clone() } else { name }))
+        let span = std.f64.min(w,native.Apple.dimensions(title,native.Apple.sel(c"intrinsicContentSize")).w+24.0)
+        place(title,std.f64.max(0.0,std.f64.min(w-span,center-span/2.0)),-48.0,span,48.0)
+    }
+    for i in 0u64..count {
+        if i==3 { continue }
+        let (x,cell) = dock_cell(w,count,i)
+        let t = if held && !still { clamp(1.0-std.f64.abs(center-x-cell/2.0)/cell) } else { 0.0 }
+        let lift = t*t*(3.0-2.0*t)
+        let previous = value(db,"motion.lift$i")
+        if previous == lift { continue }
+        save(db,"motion.lift$i",lift)
+        let layer = native.get(node(db,"icon$i"),c"layer")
+        if held && previous == 0.0 { let _ = native.get(layer,c"removeAllAnimations") }
+        let _ = native.msg_two(layer,native.Apple.sel(c"setValue:forKeyPath:"),native.number(1.0+0.16*lift),native.string("transform.scale"))
+        let _ = native.msg_two(layer,native.Apple.sel(c"setValue:forKeyPath:"),native.number(-1.75*lift),native.string("transform.translation.y"))
+        if !held && !still {
+            native.settle(layer,"transform.translation.y",-1.75*previous,0.30)
+            native.settle(layer,"transform.scale",0.16*previous,0.30)
+        }
+    }
+}
