@@ -41,7 +41,6 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
         if cmd == native.Apple.sel(c"linkChanged:") { link_changed(store(root)); return }
         if cmd == native.Apple.sel(c"sourceChanged:") { validate_source(store(root)); return }
         if cmd == native.Apple.sel(c"itemSearch:") { filter_source(store(root)); return }
-        if cmd == native.Apple.sel(c"profileHold:") { held_action(root,sender); return }
         if cmd == native.Apple.sel(c"act:") {
             let arg = native.Apple.associated(sender,native.Apple.sel(c"inkValue"))
             if arg != native.nil() { native.put(store(root),"profile.value",arg) }
@@ -219,7 +218,7 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
     if cls == native.nil() {
         cls = native.subclass(if native.phone() { c"UIView" } else { c"NSView" }, c"InkShell")
         if cls != native.nil() {
-            for selector in [c"pressDown:",c"pressUp:",c"writerEdit:",c"writerCount:",c"writerSave:",c"providerChanged:",c"commitModel:",c"modelEnded:",c"profileSearch:",c"rowSwipe:",c"sheetDrag:",c"linkChanged:",c"sourceChanged:",c"itemSearch:",c"profileHold:",c"accountTick:",c"accountActive:",c"accountInactive:",c"askScrollBegin:",c"askScroll:",c"writerPaint:",c"writerUndo:",c"reviewTapped:",c"askChanged:",c"writerFlush:",c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:", c"keyboardFrame:"] {
+            for selector in [c"pressDown:",c"pressUp:",c"writerEdit:",c"writerCount:",c"writerSave:",c"providerChanged:",c"commitModel:",c"modelEnded:",c"profileSearch:",c"rowSwipe:",c"sheetDrag:",c"linkChanged:",c"sourceChanged:",c"itemSearch:",c"accountTick:",c"accountActive:",c"accountInactive:",c"askScrollBegin:",c"askScroll:",c"writerPaint:",c"writerUndo:",c"reviewTapped:",c"askChanged:",c"writerFlush:",c"textDidBeginEditing:",c"textDidEndEditing:",c"textDidChange:",c"textViewDidBeginEditing:",c"textViewDidEndEditing:",c"textViewDidChange:",c"textViewDidChangeSelection:",c"dockDrag:",c"remember:",c"scrollViewDidEndDecelerating:",c"searchChanged:",c"scrolled:",c"scrub:", c"act:", c"scrollViewDidScroll:", c"pan:", c"tick:", c"changed:", c"keyboardFrame:"] {
                 if !native.method(cls, selector, Events.event(), c"v@:@") { return native.nil() }
             }
             if !native.phone() && !native.method(cls,c"textView:doCommandBySelector:",Events.review_command(),c"B@:@:") { return native.nil() }
@@ -230,6 +229,9 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
             if native.phone() && !native.method(cls, c"gestureRecognizerShouldBegin:", Events.begin(), c"B@:@") { return native.nil() }
             if native.phone() && !native.method(cls, c"layoutSubviews", Events.layout(), c"v@:") { return native.nil() }
             if native.phone() && !native.method(cls,c"dockRelease:event:",Events.dock_release(),c"v@:@@") { return native.nil() }
+            if native.phone() && !native.method(cls,c"contextMenuInteraction:configurationForMenuAtLocation:",Events.menu(),c"@@:@{CGPoint=dd}") { return native.nil() }
+            if native.phone() && !native.method(cls,c"contextMenuInteraction:configuration:highlightPreviewForItemWithIdentifier:",Events.menu_preview(),c"@@:@@@") { return native.nil() }
+            if native.phone() && !native.method(cls,c"spokenAction:",Events.spoken(),c"B@:@") { return native.nil() }
         if native.phone() && !native.method(cls,c"presentationAnchorForWebAuthenticationSession:",Events.anchor(),c"@@:@") { return native.nil() }
             if native.phone() && !native.method(cls,c"navigationController:didShowViewController:animated:",Events.did_show(),c"v@:@@B") { return native.nil() }
             if native.phone() && !native.method(cls,c"textFieldShouldReturn:",Events.field_return(),c"B@:@") { return native.nil() }
@@ -284,6 +286,9 @@ pub fn shell(r: native.Rect) -> native.Obj needs { Library, Settings, native.App
         native.set(gesture,c"requireGestureRecognizerToFail:",scrub)
         native.set(native.get(node(db,"review.choices"),c"panGestureRecognizer"),c"requireGestureRecognizerToFail:",gesture)
         native.set(gesture, c"setDelegate:", root)
+        native.set(gesture,c"setMaximumNumberOfTouches:",native.num(1))
+        // The sheets leave the root for the navigation view, so each answers for itself.
+        for v in [root,node(db,"addPanel"),node(db,"ask.sheet")] { escapes(root,v) }
         native.set(root,c"addGestureRecognizer:",gesture)
         native.set(native.get(node(db,"writer.editor"),c"panGestureRecognizer"),c"requireGestureRecognizerToFail:",gesture)
         native.set(native.get(node(db,"reader"),c"panGestureRecognizer"),c"requireGestureRecognizerToFail:",gesture)
@@ -308,9 +313,19 @@ pub fn begin(move root: native.Obj, move cmd: native.Obj, move gesture: native.O
     provide { Services, native.Apple, Events } {
         let db = store(root)
         if gesture==node(db,"reader.tap") || gesture==node(db,"reader.press") { return value(db,"reader.panel")==0.0 }
-        // UIKit also asks this view about taps and presses of its ancestors, which have no velocity.
-        if native.send(gesture,c"respondsToSelector:",native.Apple.sel(c"velocityInView:")).bits()==0 { return true }
+        // Only a pan has a speed. UIKit also asks about menus and taps.
+        if native.send(gesture,c"isKindOfClass:",native.Apple.cls(c"UIPanGestureRecognizer")).bits()==0 { return true }
         let speed = native.Apple.point(gesture, native.Apple.sel(c"velocityInView:"), root)
+        let held = native.get(gesture,c"view")
+        if held==node(db,"addPanel") || held==node(db,"ask.sheet") || held==node(db,"optionsPanel") {
+            // A sheet moves up and down. Its own list scrolls until it is back at its top.
+            if std.f64.abs(speed.h)<=std.f64.abs(speed.w) { return false }
+            let list = node(db,if held==node(db,"optionsPanel") { "sites" } else { "ask.shelf" })
+            if held==node(db,"addPanel") || native.get(list,c"isHidden").bits()!=0 { return true }
+            let at = native.Apple.point(gesture,native.Apple.sel(c"locationInView:"),list)
+            let offset = native.Apple.dimensions(list,native.Apple.sel(c"contentOffset")).h
+            return at.h<offset || at.h>offset+bounds(list).h || (offset<=0.0 && speed.h>0.0)
+        }
         if value(db,"reader.panel")!=0.0 { return false }
         let point = native.Apple.point(gesture,native.Apple.sel(c"locationInView:"),root)
         let delta = native.Apple.point(gesture,native.Apple.sel(c"translationInView:"),root)
@@ -321,7 +336,7 @@ pub fn begin(move root: native.Obj, move cmd: native.Obj, move gesture: native.O
             return speed.w<0.0 || (!archive && value(db,"tab")==1.0) ||
                 native.get(node(db,"profile.reveal"),c"superview")==native.get(gesture,c"view")
         }
-        if native.get(gesture,c"view") == node(db,"tab-bar") {
+        if held == node(db,"tab-bar") || held == node(db,"profile.preview") {
             return std.f64.abs(speed.w) > std.f64.abs(speed.h)
         }
         if !writing_immersed(db) && value(db,"folded") == 0.0 && point.h-delta.h >= value(db,"foot") { return false }
