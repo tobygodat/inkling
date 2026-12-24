@@ -460,6 +460,8 @@ test "signed out, nothing leaves the device" {
         assert (try client.feeds()) is .Err(ClientError.SignedOut)
         assert (try client.follow_feed("https://example.com/feed")) is .Err(ClientError.SignedOut)
         assert (try client.unfollow_feed("abc")) is .Err(ClientError.SignedOut)
+        assert (try client.newsletter_senders()) is .Err(ClientError.SignedOut)
+        assert (try client.decide_sender(NewsletterSender { address: "a@b.example", verified: true, name: "A", state: SenderState.Waiting, letters: 1u32, subject: .None }, true)) is .Err(ClientError.SignedOut)
         assert (try client.connect_readwise("tok")) is .Err(ClientError.SignedOut)
         assert (try client.disconnect_readwise()) is .Err(ClientError.SignedOut)
         assert (try client.save_url("https://example.com/a", .None)) is .Err(ClientError.SignedOut)
@@ -2174,5 +2176,66 @@ test "unreadable synced doc, invalid doc ids, trailing JSON garbage, and extreme
         let p1 = client.fetch()?
         let _ = client.apply(mut p1, mut lib, .None, [])?
         assert docs.read("far_future")? == "Clamped timestamp doc"
+    }
+}
+
+priv fn newsletter_html(subj: str, words: str) -> str {
+    "<html><head><title>$subj</title></head><body><article><h1>$subj</h1><p>$words</p></article></body></html>"
+}
+
+test "newsletter senders wait until one device approves them, and unconfirmed mail is separate" {
+    let rng = std.sync.Shared.new_mutex(910u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), TestRandom(rng), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let tmp = std.r#test.TempDir.with_prefix("inkling-sync-newsletters")?
+        defer { let _ = try tmp.close() }
+        let server_file = std.path.join(tmp.path(), "fake-server.json")
+        let phone_dir = std.path.join(tmp.path(), "phone")
+        let server = Fake.at(server_file)
+        defer server.close()
+        provide { FakeTransport(server) } {
+            let phone_lib = books.library.Library.open(std.path.join(phone_dir, "library"))?
+            let phone_sync = SyncClient.open_fake(phone_dir, "phone")
+            let s = phone_sync.begin_sign_in("inkling://callback", "phone")?
+            defer s.close()
+            let .Some(cb) = phone_sync.fake_callback_url(s.url()) else { assert false; return }
+            phone_sync.finish_sign_in(s, cb)?
+
+            let words = repeat_str("Every tide leaves something along the wrack line. ", 12)
+            stage_fake_letter(server_file, HeldLetter { address: "ana@shore.example", verified: true, name: "Shore Letter", subject: "First Tide", html: newsletter_html("First Tide", words) })
+            stage_fake_letter(server_file, HeldLetter { address: "ana@shore.example", verified: false, name: "Shore Letter", subject: "Forged Tide", html: newsletter_html("Forged Tide", words) })
+
+            let p0 = phone_sync.fetch()?
+            assert phone_sync.apply(mut p0, mut phone_lib, .None, [])?.imported_count == 0u32
+
+            let waiting = phone_sync.newsletter_senders()?.senders
+            assert waiting.len() == 2
+            assert !waiting[0].verified && waiting[0].state == SenderState.Waiting && waiting[0].letters == 1u32
+            assert waiting[1].verified && waiting[1].state == SenderState.Waiting && waiting[1].letters == 1u32
+
+            let _ = phone_sync.decide_sender(waiting[0].clone(), false)?
+            let decided = phone_sync.decide_sender(waiting[1].clone(), true)?.senders
+            assert decided.len() == 2
+            assert !decided[0].verified && decided[0].state == SenderState.Blocked
+            assert decided[1].verified && decided[1].state == SenderState.Approved
+
+            stage_fake_letter(server_file, HeldLetter { address: "ana@shore.example", verified: true, name: "Shore Letter", subject: "Second Tide", html: newsletter_html("Second Tide", words) })
+            stage_fake_letter(server_file, HeldLetter { address: "ana@shore.example", verified: false, name: "Shore Letter", subject: "Forged Again", html: newsletter_html("Forged Again", words) })
+
+            let p1 = phone_sync.fetch()?
+            assert phone_sync.apply(mut p1, mut phone_lib, .None, [])?.imported_count == 2u32
+            let titles: Vec<str> = []
+            for item in phone_lib.entries() {
+                if item.newsletter {
+                    titles.push(item.title.clone())
+                }
+            }
+            assert titles.len() == 2
+            assert titles.contains("First Tide")
+            assert titles.contains("Second Tide")
+        }
     }
 }
