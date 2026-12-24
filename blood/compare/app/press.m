@@ -112,7 +112,7 @@ static void display(CALayer *layer) {
     act(2);
     NSInteger book = find(@"items1",@"Pride");
     act(book);
-    follow(1500);
+    follow(900);
     NSDictionary *m = db[@"reader.model"];
     NSInteger big = 0; double area = 0;
     for (NSInteger i = 0; i<[m[@"reader.pictures"] integerValue]; i++) {
@@ -132,26 +132,26 @@ static void display(CALayer *layer) {
         if (long_one) {
             act(2); act(find(@"items1",@"Walden")); follow(200);
             db[@"selection"] = @(book-1000); stand(); db[@"selection"] = @(find(@"items1",@"Walden")-1000);
-            act(book); follow(1200);
-        } else { act(1); act(1000); follow(600); }
+            act(book); follow(700);
+        } else { act(1); act(1000); follow(400); }
         NSString *(^name)(NSString *) = ^(NSString *n) { return [NSString stringWithFormat:@"%@ %@",n,kind]; };
         NSInteger warm = 3;
         // Leaving this page is what is timed. The way back is another press of the same kind.
         if (want(@"open")) for (NSInteger i = -warm; i<runs; i++) {
-            press(i<0 ? nil : name(@"open"),long_one ? find(@"items1",@"Walden") : 1001,220);
+            press(i<0 ? nil : name(@"open"),long_one ? find(@"items1",@"Walden") : 1001,160);
             if (long_one) { db[@"selection"] = @(book-1000); stand(); db[@"selection"] = @(find(@"items1",@"Walden")-1000); }
-            press(i<0 || !long_one ? nil : @"open into book",long_one ? book : 1000,long_one ? 300 : 180);
+            press(i<0 || !long_one ? nil : @"open into book",long_one ? book : 1000,long_one ? 200 : 140);
         }
         if (want(@"section")) for (NSInteger i = -warm; i<runs; i++) {
-            press(i<0 ? nil : name(@"section"),long_one ? 1 : 2,150);
-            act(long_one ? 2 : 1); act(long_one ? book : 1000); follow(long_one ? 250 : 150);
+            press(i<0 ? nil : name(@"section"),long_one ? 1 : 2,110);
+            act(long_one ? 2 : 1); act(long_one ? book : 1000); follow(long_one ? 140 : 110);
         }
-        if (want(@"tone")) for (NSInteger i = -warm; i<runs; i++) press(i<0 ? nil : name(@"tone"),i&1 ? 225 : 221,300);
+        if (want(@"tone")) for (NSInteger i = -warm; i<runs; i++) press(i<0 ? nil : name(@"tone"),i&1 ? 225 : 221,long_one ? 200 : 160);
         act(220); follow(200);
         // An archived article leaves the Inbox, so put it back and open it again before the next.
         if (want(@"archive")) for (NSInteger i = -warm; i<runs; i++) {
             NSString *one = db[@"reader.item"][@"id"];
-            press(i<0 ? nil : name(@"archive"),[(NSButton *)db[@"reader.archive"] tag],long_one ? 250 : 220);
+            press(i<0 ? nil : name(@"archive"),[(NSButton *)db[@"reader.archive"] tag],long_one ? 200 : 160);
             if (long_one) continue;
             NSButton *back = [NSButton new];
             back.tag = 642;
@@ -160,7 +160,7 @@ static void display(CALayer *layer) {
             NSUInteger row = [db[@"items0"] indexOfObjectPassingTest:^BOOL(NSDictionary *x, NSUInteger n, BOOL *stop) { return [x[@"id"] isEqual:one]; }];
             if (row==NSNotFound) { fprintf(stderr,"The article did not come back\n"); exit(2); }
             act(1000+row);
-            follow(120);
+            follow(100);
         }
     }
     fflush(stdout);
