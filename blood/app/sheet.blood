@@ -1,0 +1,197 @@
+namespace app
+
+/// Sheets on iPhone sit over everything, the navigation bar included, with one
+/// shade under them. Closed, a sheet waits just below the screen.
+pub fn sheet_mount(root:native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let scrim = button(root,root,"sheet.scrim","",43)
+    native.identify(scrim,"sheet-scrim","Close")
+    native.fill(scrim,0x000000,0.0)
+    alpha(scrim,0.0)
+    for key in ["addPanel","ask.sheet"] {
+        let sheet = if key=="ask.sheet" { box(db,root,key) } else { node(db,key) }
+        native.set(root,c"bringSubviewToFront:",sheet)
+        native.set(sheet,c"setClipsToBounds:",native.num(1))
+        native.set(sheet,c"setAccessibilityViewIsModal:",native.num(1))
+        let pan = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIPanGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),root,native.Apple.sel(c"sheetDrag:")))
+        native.set(sheet,c"addGestureRecognizer:",pan)
+    }
+    let _ = box(db,node(db,"ask.sheet"),"ask.offer")
+    let grip = box(db,node(db,"ask.sheet"),"ask.grabber")
+    native.set(grip,c"setUserInteractionEnabled:",native.nil())
+}
+
+priv fn sheet_open(db:native.Obj,key:str) -> bool needs { native.Apple } {
+    if key=="addPanel" { value(db,"adding")==1.0 } else { value(db,"asking")==1.0 && value(db,"ask.add")>0.0 }
+}
+
+pub fn sheet_shade(root:native.Obj,l:Layout) needs { native.Apple } {
+    let db = store(root)
+    let host = native.get(navigator(root),c"view")
+    let scrim = node(db,"sheet.scrim")
+    if host!=native.nil() && native.get(scrim,c"superview")!=host {
+        for key in ["sheet.scrim","addPanel","ask.sheet"] { native.add(host,node(db,key)) }
+    }
+    let open = sheet_open(db,"addPanel") || sheet_open(db,"ask.sheet")
+    place(scrim,0.0,0.0,l.width,l.height)
+    let old = value(db,"motion.shade")
+    let shade = if open { 0.20*(1.0-clamp(value(db,"sheet.drag")/300.0)) } else { 0.0 }
+    save(db,"motion.shade",shade)
+    alpha(scrim,shade)
+    native.set(scrim,c"setAccessibilityElementsHidden:",native.num(if open { 0 } else { 1 }))
+    if value(db,"sheet.held")==0.0 { native.settle(native.get(scrim,c"layer"),"opacity",old-shade,0.30) }
+}
+
+/// The keyboard carries its share of the way on its own spring, as it does
+/// Ask. The rest settles. `r` is where the sheet stands when it is open.
+pub fn sheet_place(db:native.Obj,key:str,l:Layout,r:native.Rect) needs { native.Apple } {
+    let sheet = node(db,key)
+    let open = sheet_open(db,key)
+    let mounted = node(db,"motion.$key")!=native.nil()
+    let was = value(db,"motion.$key")==1.0
+    let old = frame_of(sheet)
+    let raised = if open { value(db,"foot")-l.foot } else { 0.0 }
+    let keyboard = if node(db,"ask.curve")!=native.nil() { raised-value(db,"motion.lift$key") } else { 0.0 }
+    save(db,"motion.$key",if open { 1.0 } else { 0.0 })
+    save(db,"motion.lift$key",raised)
+    native.set(sheet,c"setAccessibilityElementsHidden:",native.num(if open { 0 } else { 1 }))
+    if !open && !was {
+        // Still leaving, perhaps. It keeps its shape.
+        place(sheet,r.x,l.height+10.0,r.w,if mounted { old.h } else { r.h })
+        alpha(sheet,0.0)
+        return
+    }
+    let h = if open { r.h } else { old.h }
+    let y = if open { r.y+value(db,"sheet.drag") } else { l.height+10.0 }
+    if open && !was { old = native.frame(r.x,l.height+10.0,r.w,h) }
+    place(sheet,r.x,y,r.w,h)
+    alpha(sheet,if open { 1.0 } else { 0.0 })
+    save(db,"sheet.rest",r.y)
+    if !mounted || value(db,"sheet.held")==1.0 { return }
+    let layer = native.get(sheet,c"layer")
+    if value(db,"reduced")!=0.0 {
+        // It fades where it stands.
+        if open!=was {
+            if open { native.settle(layer,"opacity",-1.0,0.15) }
+            else {
+                native.hold(layer,"position.y",old.y-y,0.40)
+                native.settle(layer,"opacity",1.0,0.15)
+            }
+        } else if old.h!=h { native.fade(sheet,0.15) }
+        native.ride(layer,"position.y",if open && was { keyboard } else { 0.0 },node(db,"ask.curve"))
+        return
+    }
+    native.ride(layer,"position.y",keyboard,node(db,"ask.curve"))
+    if !open { native.hold(layer,"opacity",1.0,0.60) }
+    let rest = old.y+old.h/2.0-y-h/2.0-keyboard
+    native.glide(layer,"position.y",rest,if open==was { 0.30 } else { 0.36 },value(db,"sheet.speed"),0.0)
+    native.settle(layer,"bounds.size.height",old.h-h,0.30)
+}
+
+pub fn sheet_close(root:native.Obj) needs { Library,native.Apple } {
+    let db = store(root)
+    if value(db,"ask.add")>0.0 {
+        save(db,"ask.add",0.0)
+        let _ = native.get(node(db,"ask.search"),c"resignFirstResponder")
+        // Whoever was writing goes on writing.
+        if value(db,"ask.typing")==1.0 { let _ = native.get(node(db,"ask.field"),c"becomeFirstResponder") }
+        save(db,"ask.typing",0.0)
+        return
+    }
+    save(db,"adding",0.0)
+    let _ = native.get(node(db,"link"),c"resignFirstResponder")
+}
+
+/// A sheet follows the finger down, and gives a little when pulled up.
+pub fn sheet_drag(root:native.Obj,pan:native.Obj) needs { Library,native.Apple } {
+    let db = store(root)
+    let state = native.get(pan,c"state").bits()
+    let sheet = native.get(pan,c"view")
+    if state==1 {
+        // Pick it up where it is seen, even halfway through a spring.
+        let layer = native.get(sheet,c"layer")
+        let shown = native.get(layer,c"presentationLayer")
+        save(db,"sheet.from",if shown==native.nil() { 0.0 } else { frame_of(shown).y-frame_of(sheet).y })
+        let _ = native.get(layer,c"removeAllAnimations")
+        save(db,"sheet.held",1.0)
+    }
+    if value(db,"sheet.held")==0.0 { return }
+    let raw = value(db,"sheet.from")+native.Apple.point(pan,native.Apple.sel(c"translationInView:"),root).h
+    let speed = native.Apple.point(pan,native.Apple.sel(c"velocityInView:"),root).h
+    if state<=2 {
+        let y = if raw<0.0 { 18.0*raw/(60.0-raw) } else { raw }
+        save(db,"sheet.drag",y)
+        let r = frame_of(sheet)
+        place(sheet,r.x,value(db,"sheet.rest")+y,r.w,r.h)
+        save(db,"motion.shade",0.20*(1.0-clamp(y/300.0)))
+        alpha(node(db,"sheet.scrim"),value(db,"motion.shade"))
+        return
+    }
+    save(db,"sheet.held",0.0)
+    save(db,"sheet.speed",speed)
+    save(db,"sheet.drag",0.0)
+    if state==3 && raw+speed*0.15>80.0 { sheet_close(root) }
+    refresh(root,false)
+    save(db,"sheet.speed",0.0)
+}
+
+/// The + in Ask: what can go with the question, then the library.
+pub fn ask_sheet(root:native.Obj,l:Layout,p:native.Palette) needs { Library,native.Apple } {
+    let db = store(root)
+    let sheet = node(db,"ask.sheet")
+    let mode = value(db,"ask.add")
+    let width = l.width-16.0
+    let raised = value(db,"foot")-l.foot>1.0
+    let bottom = if raised { l.foot+52.0 } else { std.f64.min(l.height-8.0,l.foot+90.0) }
+    if !sheet_open(db,"ask.sheet") {
+        // What it held stays printed on it while it leaves.
+        sheet_place(db,"ask.sheet",l,native.frame(8.0,0.0,width,210.0))
+        save(db,"motion.shelf",0.0)
+        return
+    }
+    let picker = mode==2.0
+    let w = width-32.0
+    native.fill(sheet,p.ground,38.0)
+    let bar = if picker { 114.0 } else { 210.0 }
+    let limit = std.f64.max(44.0,std.f64.min(390.0,bottom-l.top-bar-16.0))
+    let rows = if picker { transcript(root,p,w,limit,true) } else { 0.0 }
+    let h = bar+rows
+    sheet_place(db,"ask.sheet",l,native.frame(8.0,bottom-h,width,h))
+    let grip = node(db,"ask.grabber")
+    native.fill(grip,p.hairline,2.5)
+    place(grip,(width-36.0)/2.0,7.0,36.0,5.0)
+    let shelf = node(db,"ask.shelf")
+    let query = node(db,"ask.search")
+    let heading = node(db,"ask.heading")
+    let row = node(db,"ask.b5")
+    let header = 42.0f64
+    for v in [shelf,query] { hidden(v,!picker) }
+    let was = value(db,"motion.shelf")
+    let offer = node(db,"ask.offer")
+    alpha(offer,if picker { 0.0 } else { 1.0 })
+    place(offer,0.0,0.0,width,210.0)
+    place(shelf,16.0,94.0,w,rows)
+    place(query,16.0,header,w-56.0,44.0)
+    style(query,"Inter-Regular",16.0,p.ink)
+    native.fill(query,p.segment,8.0)
+    style(heading,"Inter-Medium",16.0,p.ink)
+    place(heading,16.0,header,w-56.0,44.0)
+    let close = node(db,"ask.b4")
+    ask_icon(close,"xmark","Close",p.muted,p.segment,22.0)
+    place(close,width-60.0,header,44.0,44.0)
+    native.fill(row,p.segment,10.0)
+    caption(row,"            A book or article",p.ink)
+    native.set(row,c"setContentHorizontalAlignment:",native.num(1))
+    place(row,16.0,header+48.0,w,44.0)
+    for name in ["ask.bookIcon","ask.next"] {
+        let icon = node(db,name)
+        native.set(icon,c"setTintColor:",native.color(p.muted))
+        place(icon,if name=="ask.next" { w-32.0 } else { 10.0 },13.0,18.0,18.0)
+    }
+    if picker && was==1.0 {
+        // One is gone before the other is there, so their words never cross.
+        native.settle(native.get(offer,c"layer"),"opacity",1.0,0.08)
+        for v in [shelf,query] { native.glide(native.get(v,c"layer"),"opacity",-1.0,0.20,0.0,0.06) }
+    }
+    save(db,"motion.shelf",mode)
+}

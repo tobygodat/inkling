@@ -1,7 +1,8 @@
 namespace app
 
 pub fn phone_bottom(root:native.Obj,db:native.Obj,safe:f64) -> f64 needs { native.Apple } {
-    if value(db,"asking")==0.0 && value(db,"motion.composing")==1.0 { return safe }
+    // Closing, the keyboard is as good as gone.
+    if (value(db,"asking")==0.0 && value(db,"motion.composing")==1.0) || (value(db,"adding")==0.0 && value(db,"motion.addPanel")==1.0) { return safe }
     if node(db,"ask.keyboard")!=native.nil() { return std.f64.max(safe,value(db,"ask.keyboard")) }
     let guide = native.get(root,c"keyboardLayoutGuide")
     return std.f64.max(safe,native.Apple.bounds(guide,native.Apple.sel(c"layoutFrame")).h)
@@ -12,7 +13,7 @@ pub fn phone_bottom(root:native.Obj,db:native.Obj,safe:f64) -> f64 needs { nativ
 pub fn ask_keyboard(root:native.Obj,note:native.Obj) needs { native.Apple,Library } {
     let db = store(root)
     if native.text(native.get(note,c"name"))=="UIKeyboardWillChangeFrameNotification" {
-        if value(db,"asking")==0.0 && value(db,"adding")==0.0 && value(db,"motion.composing")==0.0 && node(db,"ask.keyboard")==native.nil() { return }
+        if value(db,"asking")==0.0 && value(db,"adding")==0.0 && value(db,"motion.composing")==0.0 && value(db,"motion.addPanel")==0.0 && node(db,"ask.keyboard")==native.nil() { return }
         let info = native.get(note,c"userInfo")
         let end = node(info,"UIKeyboardFrameEndUserInfoKey")
         if end==native.nil() || value(info,"UIKeyboardAnimationDurationUserInfoKey")<=0.0 { return }
@@ -36,14 +37,11 @@ pub fn ask_keyboard(root:native.Obj,note:native.Obj) needs { native.Apple,Librar
 pub fn ask_paper(db:native.Obj,panel:native.Obj) -> native.Obj needs { native.Apple } {
     let probe = box(db,native.get(panel,c"superview"),"ask.probe")
     hidden(probe,true)
-    let haze = box(db,panel,"ask.haze")
-    let gradient = native.make(c"CAGradientLayer")
-    native.set(native.get(haze,c"layer"),c"addSublayer:",gradient)
-    native.put(db,"ask.gradient",gradient)
+    haze_mount(db,panel,"ask.haze")
     let _ = box(db,panel,"ask.ground")
     let _ = box(db,panel,"ask.rule")
     let body = box(db,panel,"ask.body")
-    for key in ["ask.haze","ask.ground","ask.rule"] { native.set(node(db,key),c"setUserInteractionEnabled:",native.nil()) }
+    for key in ["ask.ground","ask.rule"] { native.set(node(db,key),c"setUserInteractionEnabled:",native.nil()) }
     let deck = box(db,body,"ask.deck")
     native.set(deck,c"setUserInteractionEnabled:",native.nil())
     body
@@ -56,11 +54,9 @@ pub fn ask_order(db:native.Obj,body:native.Obj) needs { native.Apple } {
     }
 }
 
-pub fn ask_paper_layout(db:native.Obj,p:native.Palette,w:f64,h:f64,sheet:bool) needs { native.Apple } {
+pub fn ask_paper_layout(db:native.Obj,p:native.Palette,w:f64,h:f64) needs { native.Apple } {
     let panel = node(db,"ask-panel")
-    if sheet { native.fill(panel,p.ground,38.0) }
-    else { native.set(panel,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor")) }
-    for key in ["ask.haze","ask.ground","ask.rule","ask.deck"] { hidden(node(db,key),sheet) }
+    native.set(panel,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
     place(node(db,"ask.body"),0.0,0.0,w,h)
     // On past the home indicator and behind the keyboard.
     place(node(db,"ask.ground"),0.0,0.0,w,h+400.0)
@@ -68,18 +64,7 @@ pub fn ask_paper_layout(db:native.Obj,p:native.Palette,w:f64,h:f64,sheet:bool) n
     native.fill(node(db,"ask.deck"),p.ground,0.0)
     place(node(db,"ask.rule"),0.0,0.0,w,0.5)
     native.fill(node(db,"ask.rule"),p.hairline,0.0)
-    place(node(db,"ask.haze"),0.0,-36.0,w,36.0)
-    let txn = native.Apple.cls(c"CATransaction")
-    let _ = native.get(txn,c"begin")
-    native.set(txn,c"setDisableActions:",native.num(1))
-    let gradient = node(db,"ask.gradient")
-    let _ = native.Apple.rect(gradient,native.Apple.sel(c"setFrame:"),native.frame(0.0,0.0,w,36.0))
-    let colors = native.make(c"NSMutableArray")
-    for a in [0.0f64,0.2,0.8,1.0] {
-        native.set(colors,c"addObject:",native.get(native.Apple.scalar(native.color(p.ground),native.Apple.sel(c"colorWithAlphaComponent:"),a),c"CGColor"))
-    }
-    native.set(gradient,c"setColors:",colors)
-    let _ = native.get(txn,c"commit")
+    haze_place(db,"ask.haze",p,w,-36.0)
 }
 
 /// The line is laid out after Ask. It takes the same way there as the paper.
@@ -97,8 +82,6 @@ priv fn phone_ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs
     let panel = node(db,"ask-panel")
     let mounted = node(db,"motion.composing")!=native.nil()
     let was = value(db,"motion.composing")!=0.0
-    let adding = value(db,"ask.add")
-    let changed = adding!=value(db,"motion.adding")
     let still = value(db,"reduced")!=0.0
     let rail = value(db,"foot")
     let raised = if open { rail-l.foot } else { 0.0 }
@@ -106,7 +89,6 @@ priv fn phone_ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs
     let grown = depth-value(db,"motion.oldDepth")
     let keyboard = if node(db,"ask.curve")!=native.nil() { raised-value(db,"motion.raised") } else { 0.0 }
     save(db,"motion.composing",if open { 1.0 } else { 0.0 })
-    save(db,"motion.adding",adding)
     save(db,"motion.raised",raised)
     save(db,"motion.oldDepth",depth)
     native.set(panel,c"setUserInteractionEnabled:",native.num(if open { 1 } else { 0 }))
@@ -122,7 +104,7 @@ priv fn phone_ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs
     if !mounted || (!open && !was) { return }
     // Reading leaves room for suggestions. In a list or draft the first
     // question is ready for typing as soon as the composer opens.
-    if open && !was && adding==0.0 && node(db,"ask.token")==native.nil() && (value(db,"page")==0.0 || value(db,"tab")==2.0) {
+    if open && !was && node(db,"ask.token")==native.nil() && (value(db,"page")==0.0 || value(db,"tab")==2.0) {
         let field = node(db,"ask.field")
         if native.get(field,c"isFirstResponder").bits()==0 { let _ = native.get(field,c"becomeFirstResponder") }
     }
@@ -134,7 +116,7 @@ priv fn phone_ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs
         native.ride(layer,"position.y",keyboard,node(db,"ask.curve"))
         save(db,"motion.ride",keyboard)
         if toggled { native.settle(layer,"opacity",if open { -1.0 } else { 1.0 },0.15) }
-        else if changed || rest!=0.0 { native.fade(panel,0.15) }
+        else if rest!=0.0 { native.fade(panel,0.15) }
         return
     }
     native.ride(layer,"position.y",keyboard,node(db,"ask.curve"))
@@ -151,15 +133,8 @@ priv fn phone_ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs
             }
         } else {
             native.settle(native.get(body,c"layer"),"opacity",1.0,0.12)
-            native.linger(layer,0.60)
+            native.hold(layer,"opacity",1.0,0.60)
         }
-        return
-    }
-    if changed {
-        native.settle(layer,"position.y",rest,0.30)
-        save(db,"motion.rise",rest)
-        // Crossfading the moving panel prints the old composer above the new sheet.
-        native.settle(native.get(body,c"layer"),"opacity",-1.0,0.15)
         return
     }
     // The composer stays where it is while the paper makes room above it. A

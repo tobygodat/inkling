@@ -408,6 +408,21 @@ extension PhoneSnapshots {
             }
         }
 
+        // Only when named: a sheet pulled down and let go, then pulled away.
+        if wanted.contains("sheet-drag") {
+            let addPt = spot(app.navigationBars.buttons["add"].exists ? app.navigationBars.buttons["add"] : app.buttons["add"])
+            addPt.tap()
+            XCTAssertTrue(app.buttons["cancel"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+            usleep(700_000)
+            let title = spot(app.staticTexts["Save Link"])
+            try film("sheet-drag") {
+                title.press(forDuration: 0.05, thenDragTo: title.withOffset(CGVector(dx: 0, dy: 60)), withVelocity: 150, thenHoldForDuration: 0.3)
+                usleep(700_000)
+                title.press(forDuration: 0.05, thenDragTo: title.withOffset(CGVector(dx: 0, dy: 160)), withVelocity: 900, thenHoldForDuration: 0)
+                usleep(700_000)
+            }
+        }
+
         // 14. Profile and back.
         if wanted.contains("profile-and-back") {
             let profilePt = spot(app.navigationBars.buttons["open-profile"])
