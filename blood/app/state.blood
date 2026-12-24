@@ -66,6 +66,11 @@ test "grab opening, reverse, cancel, fling" {
 
 pub fn travel(root: native.Obj) needs { Library, native.Apple } {
     let db = store(root)
+    // One commit for the whole step. From the display's clock there is none
+    // open, and each smaller one inside would reach the screen by itself.
+    let tx = native.Apple.cls(c"CATransaction")
+    let _ = native.get(tx,c"begin")
+    defer { let _ = native.get(tx,c"commit") }
     let t = value(db, "page")
     let compact = native.phone() && value(db, "compact") == 1.0
     let w = bounds(root).w
@@ -73,10 +78,13 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
     let detail = node(db, "detail")
     let tab = value(db, "tab").to_u64()
     let row = value(db, "selection").to_u64()
+    let slid = native.phone() && value(db,"slide") == 1.0
+    if slid && (t <= 0.0 || (t >= 1.0 && value(db,"page.held") == 0.0)) { slide_end(root) }
+    let slide = native.phone() && value(db,"slide") == 1.0
     if t == 0.0 { save(db, "folded", 0.0) }
     let hid = value(db,"reader.hidden")
     if native.phone() {
-        let folded=t==1.0 && tab!=2 && value(db,"folded")==1.0
+        let folded=(t==1.0 || slide) && tab!=2 && value(db,"folded")==1.0
         if folded!=(value(db,"reader.hidden")==1.0) {
             let nav=native.get(native.get(root,c"nextResponder"),c"navigationController")
             reader_bars(db,native.get(nav,c"navigationBar"),folded)
@@ -87,11 +95,12 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
         scroll_tops(db)
     }
     hidden(list, compact && t == 1.0)
+    if slide { slide_move(root,t) }
     hidden(detail, t == 0.0)
     // Both bodies are faint where they meet, so neither prints over the other.
     if compact { bar_travel(root,t); title_flight(root,t) }
     alpha(detail, if compact { page_shown(db,t) } else { t })
-    alpha(list, if compact { clamp(1.0 - t / LIST_GONE) } else { 1.0 })
+    alpha(list, if slide { 1.0 } else if compact { clamp(1.0 - t / LIST_GONE) } else { 1.0 })
     if compact {
         let line = node(db, "line")
         let mark = 34.0f64
@@ -108,7 +117,7 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
         hidden(tabs,value(db,"profile.searching")>0.0 || (!native.phone() && (asking || immersed || value(db,"folded")==1.0)))
         // Clear rather than hidden on iPhone, so it can be seen leaving.
         if native.phone() {
-            let covered = asking || immersed || value(db,"folded")==1.0
+            let covered = asking || immersed || (value(db,"folded")==1.0 && !slide)
             let was_covered = value(db,"motion.covered")==1.0
             alpha(tabs,if covered { 0.0 } else { 1.0 })
             native.set(tabs,c"setAccessibilityElementsHidden:",native.num(if covered { 1 } else { 0 }))
@@ -119,21 +128,21 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
                 if t==1.0 && hid!=value(db,"reader.hidden") { }
                 // Ask and a review bring words of their own to the same place, so
                 // the tabs change over at once. The keyboard and a review leave first.
-                else if value(db,"reduced")==1.0 || asking || value(db,"motion.asked")==1.0 || (covered && value(db,"review.active")==2.0) { native.rest(layer,"opacity") }
+                else if value(db,"reduced")==1.0 || slid || asking || value(db,"motion.asked")==1.0 || (covered && value(db,"review.active")==2.0) { native.rest(layer,"opacity") }
                 else { native.glide(layer,"opacity",sign,0.12,0.0,if covered { 0.0 } else { 0.12 }) }
             }
             save(db,"motion.covered",if covered { 1.0 } else { 0.0 })
             save(db,"motion.asked",if asking { 1.0 } else { 0.0 })
         }
         hidden(line,value(db,"profile.searching")>0.0 || (if asking { !native.phone() } else { immersed }))
-        let rail = if asking && native.phone() { frame_of(node(db,"ask-panel")).y-1.0 } else if value(db, "folded") == 1.0 { bounds(root).h - 21.0 } else { value(db, "foot") }
+        let rail = if asking && native.phone() { frame_of(node(db,"ask-panel")).y-1.0 } else if value(db, "folded") == 1.0 { value(db,"foot")+(bounds(root).h-21.0-value(db,"foot"))*(if slide { t } else { 1.0 }) } else { value(db, "foot") }
         if native.phone() {
             let edge = node(db,"lineEdge")
             hidden(edge, asking || native.get(line,c"isHidden").bits() != 0 || (value(db, "folded") == 1.0 && value(db,"progressEnabled") == 0.0))
             place(edge,0.0,rail,w,0.5)
             // The line passes behind Ask's circle. A page's progress runs unbroken.
             let gap = node(db,"lineGap")
-            hidden(gap,native.get(edge,c"isHidden").bits() != 0 || value(db,"folded") == 1.0)
+            hidden(gap,native.get(edge,c"isHidden").bits() != 0 || (value(db,"folded") == 1.0 && !slide))
             alpha(gap,1.0-(if tab != 2 && value(db,"progressEnabled") == 0.0 { 0.0 } else { t }))
             place(gap,w/2.0-28.0,rail-1.0,56.0,3.0)
         }
@@ -204,6 +213,9 @@ pub fn go(root: native.Obj, target: f64) needs { Library, native.Apple } {
 }
 pub fn tick(root: native.Obj, link: native.Obj) needs { Library, native.Apple } {
     let db = store(root)
+    let tx = native.Apple.cls(c"CATransaction")
+    let _ = native.get(tx,c"begin")
+    defer { let _ = native.get(tx,c"commit") }
     let dt = std.f64.min(1.0 / 30.0, native.Apple.d(link, native.Apple.sel(c"targetTimestamp")) - native.Apple.d(link, native.Apple.sel(c"timestamp"))) * value(db, "pace")
     let goal = value(db, "target")
     let t = value(db, "page")
@@ -242,8 +254,12 @@ pub fn pan(root: native.Obj, sender: native.Obj) needs { Library, native.Apple }
     let w = bounds(root).w
     if state == 1 {
         stop(db)
-        save(db,"flight.folded",value(db,"folded"))
-        save(db,"folded",0.0)
+        // A page at rest comes away whole. One caught between keeps fading as it was.
+        if value(db,"page") == 1.0 && value(db,"tab") != 2.0 && value(db,"pin") == 0.0 && value(db,"reduced") == 0.0 && value(db,"slide") == 0.0 { slide_begin(root) }
+        if value(db,"slide") == 0.0 {
+            save(db,"flight.folded",value(db,"folded"))
+            save(db,"folded",0.0)
+        }
         save(db,"distance",0.0)
         save(db, "grab", value(db, "page"))
         save(db,"page.held",1.0)
@@ -253,13 +269,13 @@ pub fn pan(root: native.Obj, sender: native.Obj) needs { Library, native.Apple }
         let moved = native.Apple.point(sender,native.Apple.sel(c"translationInView:"),root).w
         if state == 1 { save(db,"dragOrigin",moved) }
         let dx = moved-value(db,"dragOrigin")
-        save(db, "page", drag(value(db, "grab"), dx, w))
+        save(db, "page", if value(db,"slide") == 1.0 { clamp(value(db,"grab")-dx/w) } else { drag(value(db, "grab"), dx, w) })
         travel(root)
     } else {
         let speed = native.Apple.point(sender, native.Apple.sel(c"velocityInView:"), root).w
         // UIKit retains the last moving velocity when a finger rests before release.
         if now - value(db, "moved") > 0.1 { speed = 0.0 }
-        save(db, "speed", -speed / (w * 0.92))
+        save(db, "speed", -speed / (if value(db,"slide") == 1.0 { w } else { w * 0.92 }))
         save(db,"page.held",0.0)
         go(root, finish(value(db, "page"), speed, w, state == 3))
     }
