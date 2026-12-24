@@ -165,7 +165,7 @@ pub fn Form.row(f: Form, name: str, icon: str, detail: str, id: str, tag: u64, y
     native.set(trailing,if native.phone() { c"setTextAlignment:" } else { c"setAlignment:" },native.num(2))
     place(trailing,f.w-(if native.phone() { 170.0 } else { 150.0 }),y,130.0,h)
     if native.phone() {
-        native.set(trailing,c"setFont:",native.font("Inter-Medium",12.5))
+        native.set(trailing,c"setFont:",if icon.is_empty() { native.font("Inter-Medium",12.5) } else { native.font("Inter-Regular",15.0) })
         let end = f.w-40.0
         let extent = native.Apple.dimensions(trailing,native.Apple.sel(c"intrinsicContentSize")).w
         let column = if detail.is_empty() { 0.0 } else { std.f64.min((end-x)*0.58,extent+1.0) }
@@ -415,7 +415,7 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
         if i==1 || i==2 { number_change(db,native.Apple.associated(row,native.Apple.sel(c"inkDetail")),"profile$i") }
         if is_pin(db,key) {
             let t = native.Apple.associated(row,native.Apple.sel(c"inkDetail"))
-            place(t,f.w-188.0,y,130.0,48.0)
+            place(t,f.w-198.0,y,130.0,48.0)
             let pin = image(db,f.doc,"profile.pinned","pin.fill",true)
             native.set(pin,c"setTintColor:",native.color(native.navigation(f.p)))
             place(pin,f.w-56.0,y+16.0,14.0,16.0)
@@ -461,28 +461,34 @@ pub fn profile_search(field: native.Obj) needs { native.Apple } {
 
 
 priv fn activity_link(f: Form,y: f64) -> native.Obj needs { native.Apple } {
+    let phone = native.phone()
     let history = sources.ReadingHistory.from_json(native.text(node(f.db,"profile.history"))) ?? sources.ReadingHistory.new()
     let now = sources.Date.from_unix_f64(native.Apple.d(native.get(native.Apple.cls(c"NSDate"),c"date"),native.Apple.sel(c"timeIntervalSince1970")))
     let tz = sources.TimeZone.fixed(native.get(native.get(native.Apple.cls(c"NSTimeZone"),c"localTimeZone"),c"secondsFromGMT").bits().to_i64().to_i32())
     let times: Vec<f64> = []
-    let peak = 1.0f64
+    let goal = std.f64.min(120.0,std.f64.max(0.0,value(native.preferences(),"inkling.dailyReadingMinutes"))).to_i64()
+    // A few seconds on the first day shouldn't look like a full day.
+    let peak = std.f64.max(60.0,goal.to_f64()*60.0)
     for i in 0u64..7 {
         let seconds = history.day(now.add_whole_seconds((i.to_i64()-6)*86400),tz).seconds()
         times.push(seconds)
         peak = std.f64.max(peak,seconds)
     }
     for i in 0u64..7 {
-        let h = std.f64.max(4.0,times[i]/peak*36.0)
+        let h = if times[i] > 0.0 { std.f64.max(8.0,times[i]/peak*36.0) } else { 4.0 }
         let v = box(f.db,f.doc,"profile.activity-bar")
-        place(v,f.w-146.0+i.to_f64()*11.0,y+48.0-h,8.0,h)
-        native.fill(v,if times[i] > 0.0 { native.navigation(f.p) } else { f.p.hairline },2.0)
+        place(v,if phone { f.w-115.0 } else { f.w-146.0 }+i.to_f64()*11.0,y+(if phone { 44.0 } else { 48.0 })-h,7.0,h)
+        native.fill(v,if times[i] > 0.0 { native.progress(f.p) } else { f.p.hairline },std.f64.min(3.5,h/2.0))
     }
-    let sec = times[6].to_u64()
-    let summary = if sec < 60 { "$sec sec today" } else if sec < 3600 { "${sec/60} min today" } else { "${sec/3600} hr ${sec%3600/60} min today" }
-    let name = f.words("Reading activity",y+4.0,30.0,false)
+    let time = reading_duration(times[6])
+    let streak = history.streak(now,goal,tz)
+    let summary = if goal > 0 { "$time of $goal min today" } else if streak > 1 { "$time today · $streak-day streak" } else { "$time today" }
+    let name = f.words("Reading activity",if phone { y } else { y+4.0 },30.0,false)
     style(name,"SourceSerif4-Semibold",19.0,f.p.ink)
-    for v in [name,f.words(summary,y+34.0,26.0,true)] { quiet(v) }
-    let b = f.row("","","","profile-activity",600,y+4.0)
+    let under = f.words(summary,if phone { y+28.0 } else { y+34.0 },26.0,true)
+    if phone { native.set(under,c"setFont:",native.font("Inter-Regular",12.5)) }
+    for v in [name,under] { quiet(v) }
+    let b = f.row("","","","profile-activity",600,if phone { y+2.0 } else { y+4.0 })
     native.identify(b,"profile-activity","Reading activity, $summary")
     place(b,8.0,y,f.w-16.0,64.0)
     b
