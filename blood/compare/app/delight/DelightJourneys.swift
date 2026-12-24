@@ -164,7 +164,7 @@ extension PhoneSnapshots {
         if wanted.contains("row-swipe") {
             let f = walking.frame
             let right = pt(CGPoint(x: f.minX + f.width * 0.88, y: f.midY))
-            let left = pt(CGPoint(x: f.minX + f.width * 0.45, y: f.midY))
+            let left = pt(CGPoint(x: f.minX + f.width * 0.48, y: f.midY))
             try film("row-swipe") {
                 right.press(forDuration: 0.05, thenDragTo: left, withVelocity: 260, thenHoldForDuration: 0.05)
                 usleep(550_000)
@@ -435,7 +435,7 @@ extension PhoneSnapshots {
             "INKLING_SNAPSHOTS": "YES",
             "INKLING_FAKE_AI": "1",
             "INKLING_SILENT_SPEECH": "1",
-            "INKLING_FAKE_DELAY_MS": env["INKLING_FAKE_DELAY_MS"] ?? "220",
+            "INKLING_FAKE_DELAY_MS": env["INKLING_FAKE_DELAY_MS"] ?? "5",
             "INKLING_APPEARANCE": "light",
             "INKLING_DEMO": env["INKLING_DEMO"] ?? "",
             "INKLING_FIXTURES": env["INKLING_FIXTURES"] ?? "",
