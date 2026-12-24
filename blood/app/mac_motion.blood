@@ -1,0 +1,252 @@
+namespace app
+
+/// Menu commands, key equivalents and live resizing commit their geometry
+/// synchronously. Never let a previous click carry a new draft along with it.
+pub fn mac_direct(db:native.Obj) -> bool needs { native.Apple } {
+    value(db,"mac.instant")!=0.0 || value(db,"mac.resizing")!=0.0
+}
+
+pub fn mac_settle(view:native.Obj,key:str,delta:f64,time:f64) needs { native.Apple } {
+    native.settle(native.get(view,c"layer"),key,delta,time)
+}
+
+pub fn mac_panel_motion(db:native.Obj,show:bool,old:native.Rect,l:Layout) needs { native.Apple } {
+    let panel=node(db,"panel")
+    let changed=show!=(value(db,"panel.shown")==1.0)
+    let dx=old.x-frame_of(panel).x
+    let left=page_left(db,l)
+    let travel=value(db,"panel.left")-left
+    save(db,"panel.left",left)
+    save(db,"panel.shown",if show { 1.0 } else { 0.0 })
+    let still=value(db,"reduced")!=0.0
+    if mac_direct(db) || (changed && (value(db,"tab")==2.0 || still)) {
+        for key in ["detail","paper","reader.tools","reader.contents","reader.archive","reader.stop","listen","appearance","highlights","reader.progressHost","reader.edge0","reader.edge1","nothingOpen","glass","ask","ask.attach","ask-panel"] {
+            let _=native.get(native.get(node(db,key),c"layer"),c"removeAllAnimations")
+        }
+    }
+    if mac_direct(db) {
+        let _=native.get(native.get(panel,c"layer"),c"removeAllAnimations")
+        return
+    }
+    if !changed || old.w<=1.0 { return }
+    if still {
+        if show { mac_settle(panel,"opacity",-1.0,0.16) }
+        else { mac_depart(panel,dx) }
+        return
+    }
+    let t=0.26
+    mac_settle(panel,"position.x",dx,t)
+    if !show { mac_settle(node(db,"toggleSidebar"),"opacity",-1.0,0.24) }
+    if travel==0.0 || value(db,"tab")==2.0 { return }
+    // AppKit anchors at the lower left. Hold the right edge, including
+    // the toolbar, fixed. Only the reading column follows the midpoint.
+    for key in ["nothingOpen","glass","ask","ask.attach","ask-panel"] {
+        mac_settle(node(db,key),"position.x",travel/2.0,t)
+    }
+    if value(db,"page")==0.0 { return }
+    mac_settle(node(db,"detail"),"position.x",travel,t)
+    for key in ["detail","reader.edge0","reader.edge1","reader.progressHost"] {
+        mac_settle(node(db,key),"bounds.size.width",-travel,t)
+    }
+    mac_settle(node(db,"paper"),"position.x",-travel/2.0,t)
+    for key in ["reader.tools","reader.contents","reader.archive","reader.stop","listen","appearance","highlights"] {
+        mac_settle(node(db,key),"position.x",-travel,t)
+    }
+}
+
+/// The model is already parked outside the window. Keep only the
+/// presentation at its previous x until it is transparent.
+priv fn mac_depart(panel:native.Obj,dx:f64) needs { native.Apple } {
+    let layer=native.get(panel,c"layer")
+    for path in ["position.x","opacity"] {
+        let a=native.send(native.Apple.cls(c"CABasicAnimation"),c"animationWithKeyPath:",native.string(path))
+        let x=frame_of(panel).x+dx
+        native.set(a,c"setFromValue:",native.number(if path=="opacity" { 1.0 } else { x }))
+        native.set(a,c"setToValue:",native.number(if path=="opacity" { 0.0 } else { x }))
+        native.duration(a,0.12)
+        let _=native.msg_two(layer,native.Apple.sel(c"addAnimation:forKey:"),a,native.string(path))
+    }
+}
+
+priv extern service RowTracking {
+    fn area(move o:native.Obj,move s:native.Obj,move rect:native.Rect,options:u64,move owner:native.Obj,move info:native.Obj) -> native.Obj = "objc_msgSend";
+    @c_symbol("ink_row_hover") fn hover() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> ()>;
+    @c_symbol("ink_row_press") fn press() -> std.ffi.CFn<fn(native.Obj,native.Obj,bool,native.Rect,native.Obj) -> ()>;
+}
+
+@c_fn("ink_track_row")
+pub fn mac_track_row(move root:native.Obj,move cmd:native.Obj,move row:native.Obj,move plate:native.Obj) {
+    provide { native.Apple,RowTracking } {
+        let cls=native.Apple.cls(c"InkRowCell")
+        if cls==native.nil() {
+            cls=native.subclass(c"NSButtonCell",c"InkRowCell")
+            if !native.method(cls,c"mouseEntered:",RowTracking.hover(),c"v@:@") ||
+                !native.method(cls,c"mouseExited:",RowTracking.hover(),c"v@:@") ||
+                !native.method(cls,c"highlight:withFrame:inView:",RowTracking.press(),c"v@:B{CGRect={CGPoint=dd}{CGSize=dd}}@") { return }
+            native.Apple.register(cls)
+        }
+        let cell=native.make(c"InkRowCell")
+        native.set(row,c"setCell:",cell)
+        native.set(row,c"setTitle:",native.string(""))
+        native.set(row,c"setBordered:",native.nil())
+        native.Apple.associate(cell,native.Apple.sel(c"inkPlate"),plate,1)
+        // Enter/exit, active in key window, always track the visible rect.
+        let area=native.Apple.auto(RowTracking.area(native.get(native.Apple.cls(c"NSTrackingArea"),c"alloc"),native.Apple.sel(c"initWithRect:options:owner:userInfo:"),bounds(row),0x221,cell,native.nil()))
+        native.set(row,c"addTrackingArea:",area)
+    }
+}
+
+@c_fn("ink_row_hover")
+pub fn mac_hover(move cell:native.Obj,move cmd:native.Obj,move event:native.Obj) {
+    provide { native.Apple } {
+        native.Apple.associate(cell,native.Apple.sel(c"inkHover"),if cmd==native.Apple.sel(c"mouseEntered:") { native.number(1.0) } else { native.nil() },1)
+        row_feedback(cell,true)
+    }
+}
+
+@c_fn("ink_row_press")
+pub fn mac_press(move cell:native.Obj,move cmd:native.Obj,down:bool,move rect:native.Rect,move row:native.Obj) {
+    provide { native.Apple } {
+        native.set(cell,c"setHighlighted:",native.num(if down { 1 } else { 0 }))
+        row_feedback(cell,true)
+    }
+}
+
+priv fn row_feedback(cell:native.Obj,animate:bool) needs { native.Apple } {
+    let plate=native.Apple.associated(cell,native.Apple.sel(c"inkPlate"))
+    let down=native.get(cell,c"isHighlighted").bits()!=0
+    let selected=native.Apple.associated(cell,native.Apple.sel(c"inkSelected"))!=native.nil()
+    let hover=native.Apple.associated(cell,native.Apple.sel(c"inkHover"))!=native.nil()
+    let target=if selected { if down { 0.72 } else { 1.0 } } else if down { 0.90 } else if hover { 0.45 } else { 0.0 }
+    let from=native.Apple.d(plate,native.Apple.sel(c"alphaValue"))
+    alpha(plate,target)
+    if animate { mac_settle(plate,"opacity",from-target,if down { 0.08 } else { 0.15 }) }
+    else { let _=native.get(native.get(plate,c"layer"),c"removeAllAnimations") }
+}
+
+pub fn mac_selection(db:native.Obj,row:native.Obj,item:native.Obj,selected:bool) needs { native.Apple } {
+    let cell=native.get(row,c"cell")
+    let same=native.Apple.associated(cell,native.Apple.sel(c"inkItem"))==node(item,"id")
+    if !same {
+        native.Apple.associate(cell,native.Apple.sel(c"inkItem"),node(item,"id"),1)
+        native.Apple.associate(cell,native.Apple.sel(c"inkHover"),native.nil(),1)
+    }
+    native.Apple.associate(cell,native.Apple.sel(c"inkSelected"),if selected { native.number(1.0) } else { native.nil() },1)
+    row_feedback(cell,same && !mac_direct(db))
+}
+
+/// The composer and the folded bar both grow from the bottom. AppKit
+/// anchors at zero, so changing bounds reveals content without scaling text.
+pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool) needs { native.Apple } {
+    let panel=node(db,"ask-panel")
+    let was=value(db,"motion.composing")==1.0
+    let still=value(db,"reduced")!=0.0
+    let mode=value(db,"ask.add")
+    let changed=mode!=value(db,"motion.adding")
+    save(db,"motion.composing",if open { 1.0 } else { 0.0 })
+    save(db,"motion.adding",mode)
+    alpha(panel,if open { 1.0 } else { 0.0 })
+    native.set(native.get(panel,c"layer"),c"setMasksToBounds:",native.num(1))
+    if open && !was && mode==0.0 && node(db,"ask.token")==native.nil() && !native.snapshots() {
+        native.set(native.get(panel,c"window"),c"makeFirstResponder:",node(db,"ask.field"))
+    }
+    let bar=frame_of(node(db,"ask"))
+    let width=value(db,"mac.barWidth")
+    save(db,"mac.barWidth",bar.w)
+    let now=frame_of(panel)
+    let fade=node(db,"ask.fade")
+    native.set(fade,c"setWantsLayer:",native.num(1))
+    let dh=old.h-now.h
+    let sign=if open { 1.0 } else { -1.0 }
+    for key in ["glass","ask","ask.attach"] {
+        let v=node(db,key)
+        alpha(v,if open { 0.0 } else { 1.0 })
+        if mac_direct(db) { continue }
+        if open!=was { mac_settle(v,"opacity",sign,if open { 0.07 } else { 0.16 }) }
+        if key!="ask.attach" && width!=0.0 && width!=bar.w && !open && !was && !still && value(db,"tab")!=2.0 {
+            mac_settle(v,"position.x",(bar.w-width)/2.0,0.23)
+            mac_settle(v,"bounds.size.width",width-bar.w,0.23)
+            if key=="ask" { mac_settle(node(db,"ask.attach"),"position.x",(bar.w-width)/2.0,0.23) }
+        }
+    }
+    if value(db,"tab")!=2.0 {
+        alpha(fade,if open { 1.0 } else { 0.0 })
+        if !mac_direct(db) && open!=was {
+            mac_settle(fade,"opacity",-sign,if open { 0.16 } else { 0.14 })
+        }
+    } else {
+        alpha(fade,1.0)
+    }
+    if mac_direct(db) { return }
+    if open!=was {
+        mac_settle(panel,"opacity",-sign,if open { 0.16 } else { 0.11 })
+        if !still { mac_settle(panel,"position.y",-sign*8.0,if open { 0.20 } else { 0.16 }) }
+    } else if open {
+        if changed {
+            if mode==1.0 {
+                for key in ["ask.heading","ask.b4","ask.b5","ask.s0","ask.s1","ask.s2","ask.s3","ask.s4","ask.s5"] {
+                    mac_settle(node(db,key),"opacity",-1.0,0.16)
+                }
+            } else if mode==2.0 {
+                for key in ["ask.search","ask.b4","ask.transcript"] {
+                    mac_settle(node(db,key),"opacity",-1.0,0.16)
+                }
+            } else {
+                for key in ["ask.context","ask.screen","ask.b0","ask.b6","ask.field","ask.b1","ask.b2","ask.b3","ask.model","ask.chip","ask.transcript"] {
+                    mac_settle(node(db,key),"opacity",-1.0,0.16)
+                }
+            }
+        } else if still && dh!=0.0 {
+            mac_settle(panel,"opacity",-0.35,0.14)
+        }
+        if !still && dh!=0.0 {
+            mac_settle(panel,"bounds.size.height",dh,0.19)
+            if dh<0.0 { mac_settle(fade,"position.y",dh,0.19) }
+        }
+    }
+}
+
+/// Keep the old ink visible until TextKit installs the requested paper.
+/// A late typesetting reply must never paint over a later article or draft.
+pub fn mac_capture(db:native.Obj,wash:bool) needs { native.Apple } {
+    let _=native.get(node(db,"mac.ink"),c"removeFromSuperview")
+    forget(db,"mac.ink")
+    let page=node(db,"detail")
+    let r=bounds(page)
+    if mac_direct(db) || value(db,"page")==0.0 || value(db,"tab")==2.0 ||
+        native.get(page,c"window")==native.nil() || r.w*r.h>6000000.0 { return }
+    let rep=native.Apple.rect(page,native.Apple.sel(c"bitmapImageRepForCachingDisplayInRect:"),r)
+    if rep==native.nil() { return }
+    native.Apple.cache(page,native.Apple.sel(c"cacheDisplayInRect:toBitmapImageRep:"),r,rep)
+    let ink=pass_box(page,r)
+    native.set(ink,c"setAccessibilityHidden:",native.num(1))
+    let image=native.make(c"CALayer")
+    let _=native.Apple.rect(image,native.Apple.sel(c"setFrame:"),r)
+    native.set(image,c"setContents:",native.get(rep,c"CGImage"))
+    native.set(native.get(ink,c"layer"),c"addSublayer:",image)
+    native.put(db,"mac.ink",ink)
+    save(db,"mac.wash",if wash { 1.0 } else { 0.0 })
+    save(db,"mac.waiting",1.0)
+}
+
+pub fn mac_reveal(root:native.Obj,db:native.Obj) needs { native.Apple } {
+    let ink=node(db,"mac.ink")
+    if ink==native.nil() { return }
+    if value(db,"tab")==2.0 || value(db,"page")==0.0 || mac_direct(db) || native.get(ink,c"superview")==native.nil() {
+        let _=native.get(ink,c"removeFromSuperview")
+        forget(db,"mac.ink")
+        return
+    }
+    if value(db,"mac.waiting")==0.0 { return }
+    if node(node(db,"reader.model"),"reader.ticket")!=node(db,"reader.ticket") &&
+        (node(db,"reader.model")!=native.nil() || native.get(native.get(node(db,"reader"),c"string"),c"length").bits()==0) { return }
+    save(db,"mac.waiting",0.0)
+    if value(db,"mac.wash")==1.0 {
+        save(db,"reader.origin",bounds(ink).w-100.0)
+        native.set(root,c"readerWash:",ink)
+    } else {
+        alpha(ink,0.0)
+        mac_settle(ink,"opacity",1.0,0.17)
+        native.Apple.later(ink,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.35)
+    }
+}
