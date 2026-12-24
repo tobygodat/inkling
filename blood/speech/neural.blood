@@ -1,0 +1,170 @@
+// Single-layer, single-head BART from loqui-g2p. The decoder needs only
+// the last query. Cache projected keys/values, not previous layer outputs.
+namespace speech
+
+pub extern service Math {
+    fn erf(x:f32) -> f32 = "erff";
+    fn exp(x:f32) -> f32 = "expf";
+    fn pow(x:f32,y:f32) -> f32 = "powf";
+    fn tan(x:f32) -> f32 = "tanf";
+    fn tanh(x:f32) -> f32 = "tanhf";
+    fn round(x:f32) -> f32 = "roundf";
+}
+
+const GRAPHEMES:str = "____AIOWYbdfhijklmnpstuvwz'-.BCDEFGHJKLMNPQRSTUVXZacegoqrxy"
+const PHONES:str = "____AIOWYbdfhijklmnpstuvwzæðŋɑɔəɛɜɡɪɹɾʃʊʌʒʔʤʧˈˌθᵊᵻ"
+struct Linear { w:Vec<f32>, b:Vec<f32> }
+struct Attention { q:Linear,k:Linear,v:Linear,out:Linear,norm:Linear }
+struct Stack { pos:Vec<f32>,embed:Linear,self_attn:Attention,fc1:Linear,fc2:Linear,norm:Linear }
+struct Model { shared:Linear,enc:Stack,dec:Stack,cross:Attention }
+struct KV { keys:Vec<Vec<f32>>, values:Vec<Vec<f32>> }
+
+fn floats(data:[u8]) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(data.len()/4)
+    let r = std.bytes.Reader.new(data)
+    while r.u32_le() is .Some(bits) { v.push(std.f32.from_bits(bits)) }
+    v
+}
+fn tensor(mut m:Map<str,Vec<f32>>,name:str,n:u64) -> Vec<f32> fails { SpeechError } {
+    let .Some(v) = m.remove(name) else { fail .Damaged }
+    if v.len()!=n { fail .Damaged }
+    v
+}
+fn linear(mut m:Map<str,Vec<f32>>,name:str,n:u64,k:u64) -> Linear fails { SpeechError } {
+    Linear { w:tensor(mut m,cat(name,".weight"),n*k)?, b:tensor(mut m,cat(name,".bias"),n)? }
+}
+fn attention(mut m:Map<str,Vec<f32>>,name:str) -> Attention fails { SpeechError } {
+    Attention { q:linear(mut m,cat(name,".q_proj"),128,128)?, k:linear(mut m,cat(name,".k_proj"),128,128)?,
+        v:linear(mut m,cat(name,".v_proj"),128,128)?, out:linear(mut m,cat(name,".out_proj"),128,128)?,
+        norm:linear(mut m,cat(name,"_layer_norm"),128,1)? }
+}
+fn stack(mut m:Map<str,Vec<f32>>,name:str) -> Stack fails { SpeechError } {
+    let layer_name = cat(name,".layers.0.")
+    Stack { pos:tensor(mut m,cat(name,".embed_positions.weight"),66*128)?,
+        embed:linear(mut m,cat(name,".layernorm_embedding"),128,1)?,
+        self_attn:attention(mut m,cat(layer_name,"self_attn"))?,
+        fc1:linear(mut m,cat(layer_name,"fc1"),1024,128)?, fc2:linear(mut m,cat(layer_name,"fc2"),128,1024)?,
+        norm:linear(mut m,cat(layer_name,"final_layer_norm"),128,1)? }
+}
+fn checkpoint(data:[u8]) -> Model fails { std.json.Bad, SpeechError } {
+    let r = std.bytes.Reader.new(data)
+    let .Some(n) = r.u64_le() else { fail .Damaged }
+    if n>data.len()-8 { fail .Damaged }
+    let doc = std.json.Cursor.new(data[8..8+n])
+    let m = Map.new<str,Vec<f32>>()
+    while doc.next_field()? is .Some(f) {
+        if f.key_eq("__metadata__") { continue }
+        let offsets = f.value.field("data_offsets")?
+        let a = offsets.index(0)?.as_u64()?
+        let b = offsets.index(1)?.as_u64()?
+        if a>b || b>data.len()-8-n || (b-a)%4!=0 || f.value.field("dtype")?.as_str()?!="F32" { fail .Damaged }
+        m.insert(f.key_str()?,floats(data[8+n+a..8+n+b]))
+    }
+    let shared = Linear { w:tensor(mut m,"model.shared.weight",63*128)?, b:tensor(mut m,"final_logits_bias",63)? }
+    Model { shared, enc:stack(mut m,"model.encoder")?, dec:stack(mut m,"model.decoder")?,
+        cross:attention(mut m,"model.decoder.layers.0.encoder_attn")? }
+}
+fn project(l:Linear,x:[f32]) -> Vec<f32> {
+    let y = l.b.clone()
+    for i in 0u64..y.len() {
+        let a = i*x.len()
+        let dot = 0.0f32
+        for j in 0u64..x.len() { dot += l.w[a+j]*x[j] }
+        y[i] += dot
+    }
+    y
+}
+fn norm(l:Linear,mut x:Vec<f32>,delta:[f32]) {
+    let sum = 0.0f32
+    for i in 0u64..128 { x[i] += delta[i]; sum += x[i] }
+    let mean = sum/128.0
+    let variance = 0.0f32
+    for v in x { variance += (v-mean)*(v-mean) }
+    let inv = 1.0f32/std.f32.sqrt(variance/128.0+0.00001)
+    for i in 0u64..128 { x[i] = (x[i]-mean)*inv*l.w[i]+l.b[i] }
+}
+fn embedding(model:Model,s:Stack,id:u64,pos:u64) -> Vec<f32> {
+    let h = model.shared.w.slice(id*128,id*128+128)
+    norm(s.embed,mut h,s.pos[(pos+2)*128..(pos+3)*128])
+    h
+}
+fn append_kv(a:Attention,mut kv:KV,x:[f32]) {
+    kv.keys.push(project(a.k,x))
+    kv.values.push(project(a.v,x))
+}
+fn attend(a:Attention,kv:KV,mut h:Vec<f32>) needs { Math } {
+    let q = project(a.q,h)
+    for i in 0u64..128 { q[i] *= 0.08838834764831845f32 }
+    let scores:Vec<f32> = []
+    let peak = -1.0e30f32
+    for k in kv.keys {
+        let dot = 0.0f32
+        for i in 0u64..128 { dot += q[i]*k[i] }
+        peak = std.f32.max(peak,dot)
+        scores.push(dot)
+    }
+    let sum = 0.0f32
+    for i in 0u64..scores.len() { scores[i] = Math.exp(scores[i]-peak); sum += scores[i] }
+    let mixed = [0.0f32;128]
+    for i in 0u64..scores.len() {
+        let weight = scores[i]/sum
+        for j in 0u64..128 { mixed[j] += weight*kv.values[i][j] }
+    }
+    norm(a.norm,mut h,project(a.out,mixed))
+}
+fn feed(s:Stack,mut h:Vec<f32>) needs { Math } {
+    let hidden = project(s.fc1,h)
+    for i in 0u64..hidden.len() {
+        let x = hidden[i]
+        hidden[i] = 0.5*x*(1.0+Math.erf(x/1.41421356237))
+    }
+    norm(s.norm,mut h,project(s.fc2,hidden))
+}
+fn folded(c:u32) -> str {
+    let x = std.text.from_scalar(c)
+    if c<128 { return x }
+    let groups = ["àáâãäå","ÀÁÂÃÄÅ","èéêë","ÈÉÊË","ìíîï","ÌÍÎÏ","òóôõöø","ÒÓÔÕÖØ","ùúûü","ÙÚÛÜ","ñ","Ñ","ç","Ç","ýÿ","’‘ʼ","‐‑–"]
+    for i in 0u64..groups.len() {
+        if groups[i].contains(x) { return "aAeEiIoOuUnNcCy'-"[i..i+1].clone() }
+    }
+    x
+}
+fn neural(m:Model,w:str) -> str needs { Math } {
+    let ids:Vec<u64> = [1]
+    for c in w.chars() {
+        let id = GRAPHEMES.find(folded(c)) ?? 0
+        if id>=4 { ids.push(id) }
+        if ids.len()==63 { break }
+    }
+    if ids.len()==1 { return "" }
+    ids.push(2)
+    let memory:Vec<Vec<f32>> = []
+    let enc = KV { keys:[],values:[] }
+    for i in 0u64..ids.len() {
+        let h = embedding(m,m.enc,ids[i],i)
+        append_kv(m.enc.self_attn,mut enc,h)
+        memory.push(move h)
+    }
+    let cross = KV { keys:[],values:[] }
+    for i in 0u64..memory.len() {
+        attend(m.enc.self_attn,enc,mut memory[i])
+        feed(m.enc,mut memory[i])
+        append_kv(m.cross,mut cross,memory[i])
+    }
+    let dec = KV { keys:[],values:[] }
+    let next = 1u64
+    let result = ""
+    for i in 0u64..63 {
+        let h = embedding(m,m.dec,next,i)
+        append_kv(m.dec.self_attn,mut dec,h)
+        attend(m.dec.self_attn,dec,mut h)
+        attend(m.cross,cross,mut h)
+        feed(m.dec,mut h)
+        let logits = project(m.shared,h)
+        next = 0
+        for j in 1u64..logits.len() { if logits[j]>=logits[next] { next=j } }
+        if next==0 || next==2 { break }
+        if next>=4 && next<PHONES.char_count() { result.push(suffix(prefix(PHONES,next+1),1)) }
+    }
+    result
+}
