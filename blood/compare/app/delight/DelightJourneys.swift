@@ -261,6 +261,33 @@ extension PhoneSnapshots {
             usleep(500_000)
         }
 
+        // A title lands on a headline of another size, and on one that wraps.
+        if wanted.contains("open-larger") {
+            func size(_ name: String) {
+                walking.tap()
+                XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+                app.buttons["appearance"].tap()
+                XCTAssertTrue(app.buttons[name].wait(for: \.isHittable, toEqual: true, timeout: 5))
+                for _ in 0..<5 { app.buttons[name].tap() }
+                norm(0.5, 0.14).tap()
+                XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+                app.navigationBars.buttons.element(boundBy: 0).tap()
+                XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            }
+            size("Increase Size")
+            let one = spot(walking), two = spot(row(app, "An Apology for Idlers"))
+            try film("open-larger") {
+                for at in [one, two] {
+                    at.tap()
+                    XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+                    usleep(600_000)
+                    spot(app.navigationBars.buttons.element(boundBy: 0)).tap()
+                    usleep(700_000)
+                }
+            }
+            size("Decrease Size")
+        }
+
         // 6. Open an article and go back.
         if wanted.contains("open-and-back") {
             let walkPt = spot(walking)
