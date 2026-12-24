@@ -30,9 +30,9 @@ Swift line numbers and Blood baseline are from `6889d5c`. The table groups all 1
 
 `film.sh all` films every move in `moves.txt` off screen at 60 Hz into `FILM_DIR`. `film.py FOLDER/MOVE` lists what moved after each step and when it came to rest. The reader's paper wash can't be drawn this way, and neither can dropped frames.
 
-- Ask is one surface. The bar's frame grows into the panel and back, wearing the bar's own words, and the controls show once they fit. Between its modes one set of controls leaves before the next comes in.
+- Ask slides up whole over its bar from the window's foot, and back down off it. Its other modes are there at once, and a taller card slides them up. Lengths come to rest within half a point, so text never shifts as it lands.
 - The page's fades keep one size and move with the panel's edge.
-- Sections, filters and lists change at once. Only the filter's line moves. Opening and archiving an article fade a picture of the old page.
+- Sections, filters and lists change at once. Only the filter's line moves. A new article replaces the old one whole, and Save Link is there at once.
 - One button at a fixed place shows and hides the panel, and nothing passes under it. The panel's title and icons go at once and come back when they are clear of it.
 - Menu commands and window resizing are instant. Reduce Motion fades the panel and Ask, and changes the page at once. Escape fades without movement.
 
