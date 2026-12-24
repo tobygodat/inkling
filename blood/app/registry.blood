@@ -29,6 +29,12 @@ pub fn refresh(root: native.Obj, mount: bool) needs { Library, native.Apple } {
     if native.phone() { l.row = phone_row_height(l.size) }
     if value(db,"settings.density") > 0.0 { l.row += 36.0 }
     let night = value(db, "tone") == 2.0 || (value(db, "tone") == 0.0 && reader_system_dark(root))
+    // Ask and Save Link come up over the page on the keyboard. The page under
+    // them keeps its own foot, so nothing on it moves.
+    let page = l.clone()
+    if native.phone() && (value(db,"asking") != 0.0 || value(db,"adding") != 0.0) {
+        page.foot = r.h-native.Apple.bounds(root,native.Apple.sel(c"safeAreaInsets")).w-60.0
+    }
     save(db,"systemDark",if reader_system_dark(root) { 1.0 } else { 0.0 })
     let p = if night { native.DARK } else { native.LIGHT }
     let paper = if value(db, "paperTone") == 0.0 { p } else if value(db, "paperTone") == 1.0 { native.LIGHT } else { native.DARK }
@@ -70,10 +76,15 @@ pub fn refresh(root: native.Obj, mount: bool) needs { Library, native.Apple } {
         place(empty,left,l.height/2.0-14.0,l.width-left,28.0)
         hidden(empty,value(db,"page")!=0.0 || (l.compact && panel_visible(db,l)))
     }
-    list_search(root,mount,l,p)
-    if native.phone() { shortcut_screen(root,mount,l,p) }
-    dock(root, mount, l, chrome)
-    overlay(root, mount, l, p)
+    list_search(root,mount,page,p)
+    if native.phone() { shortcut_screen(root,mount,page,p) }
+    // The tabs stay at the foot while the keyboard is up for the draft.
+    let base = page.clone()
+    if native.phone() && value(db,"tab")==2.0 && value(db,"writer.focus")==1.0 {
+        base.foot = r.h-native.Apple.bounds(root,native.Apple.sel(c"safeAreaInsets")).w-60.0
+    }
+    dock(root, mount, base, chrome)
+    overlay(root, mount, l, p, if native.phone() { chrome.clone() } else { p.clone() })
     reader_track(root)
     if native.phone() { reader_panel(root,l,paper) } else { reader_mac_popovers(root,l,p,paper) }
     let oldLine = frame_of(node(db,"line"))
@@ -133,6 +144,10 @@ pub fn phone_slots(root: native.Obj,bar: native.Obj,width: f64,p: native.Palette
     let sampleMark = frame_of(node(db,"profile.sampleMark"))
     let still = value(db,"reduced")!=0.0
     if mount {
+        let sheet = box(db,bar,"${prefix}dock.paper")
+        native.set(sheet,c"setUserInteractionEnabled:",native.nil())
+        if !preview { haze_mount(db,sheet,"dock.haze") }
+        alpha(sheet,0.0)
         let title = label(db,bar,"${prefix}dock.title","")
         native.set(title,c"setTextAlignment:",native.num(1))
         native.set(title,c"setIsAccessibilityElement:",native.nil())
@@ -140,7 +155,11 @@ pub fn phone_slots(root: native.Obj,bar: native.Obj,width: f64,p: native.Palette
     }
     let dragTitle = node(db,"${prefix}dock.title")
     style(dragTitle,"Inter-SemiBold",native.scaled_size(17.0),native.navigation(p))
-    native.fill(dragTitle,p.ground,0.0)
+    native.set(dragTitle,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+    native.set(dragTitle,c"setOpaque:",native.nil())
+    native.fill(node(db,"${prefix}dock.paper"),p.ground,0.0)
+    place(node(db,"${prefix}dock.paper"),0.0,-48.0,width,48.0)
+    if !preview { haze_place(db,"dock.haze",p,width,-36.0) }
     for i in 0u64..count {
         let key = native.text(node(db,"pin$i"))
         let (title,captionName,symbolName) = shortcut(key)
@@ -189,7 +208,7 @@ pub fn phone_slots(root: native.Obj,bar: native.Obj,width: f64,p: native.Palette
         if repin {
             for part in [image,node(db,"${prefix}caption$i")] {
                 if still { native.fade(part,0.15) }
-                else if center==0.0 { native.settle(native.get(part,c"layer"),"opacity",-1.0,0.30) }
+                else if center==0.0 { native.glide(native.get(part,c"layer"),"opacity",-1.0,0.15,0.0,0.10) }
                 else { native.settle(native.get(part,c"layer"),"position.x",center-x-cell/2.0,0.30) }
             }
         }
@@ -210,7 +229,7 @@ pub fn phone_slots(root: native.Obj,bar: native.Obj,width: f64,p: native.Palette
             if still { native.fade(v,0.15) }
             else {
                 native.settle(native.get(image,c"layer"),"position.y",old.y-frame_of(image).y,0.30)
-                native.settle(native.get(caption,c"layer"),"opacity",if labels { -1.0 } else { 1.0 },0.30)
+                native.settle(native.get(caption,c"layer"),"opacity",if labels { -1.0 } else { 1.0 },if labels { 0.30 } else { 0.12 })
             }
         }
         let size = std.f64.min(11.5,native.scaled_size(10.5))
@@ -222,7 +241,9 @@ pub fn phone_slots(root: native.Obj,bar: native.Obj,width: f64,p: native.Palette
             }
         }
         place(caption, 2.0, 31.0, cell - 4.0, 18.0)
-        native.fill(v, if i == 3 { p.segment } else { p.ground }, if i == 3 { 24.0 } else { 0.0 })
+        // Clear, so a name on its way to a new place passes its neighbours whole.
+        if i == 3 { native.fill(v,p.segment,24.0) }
+        else { native.set(v,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor")) }
         if i == 3 { place(v,x+cell/2.0-24.0,4.0,48.0,48.0); outline(v,p.hairline,1.0) }
     }
     dock_line(db,bar,width,p,preview,mount)

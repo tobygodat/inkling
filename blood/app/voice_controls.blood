@@ -1,0 +1,205 @@
+namespace app
+
+pub fn voice_speed(db:native.Obj) -> f64 needs { native.Apple } {
+    let rate=value(native.preferences(),"inkling.narration.rate")
+    if rate>=0.75 && rate<=2.0 { rate } else { 1.0 }
+}
+
+pub fn voice_speed_text(db:native.Obj) -> str needs { native.Apple } {
+    let n=(voice_speed(db)*100.0+0.5).to_u64()
+    if n%100==0 { "${n/100}×" } else if n%10==0 { "${n/100}.${n%100/10}×" }
+    else if n%100<10 { "${n/100}.0${n%100}×" } else { "${n/100}.${n%100}×" }
+}
+
+pub fn voice_mount(root:native.Obj,page:native.Obj) needs { native.Apple, Library } {
+    let db=store(root)
+    voice_init(root)
+    let parent=page
+    if native.phone() {
+        let bar=reader_bar_item(root,"listen","Listen","headphones",305)
+        native.put(db,"voice.bar",bar)
+        let top=native.get(native.get(native.get(bar,c"customView"),c"subviews"),c"firstObject")
+        native.put(db,"voice.top",top)
+        parent=box(db,page,"voice.transport")
+        let _=button(root,parent,"listen","",203)
+        let _=button(root,parent,"reader.stop","",207)
+    } else {
+        let _=button(root,parent,"voice.settings","",300)
+    }
+    for i in 0u64..3 {
+        let b=button(root,parent,["voice.prev","voice.next","voice.follow"][i],"",301+i)
+        press_events(root,b)
+    }
+}
+
+pub fn voice_icon(v:native.Obj,id:str,title:str,symbol:str,color:u64) needs { native.Apple } {
+    native.identify(v,id,title)
+    if native.phone() {
+        reader_button_symbol(v,reader_symbol(symbol,"Inter-Medium",18.0))
+        native.set(v,c"setTintColor:",native.color(color))
+    } else {
+        native.set(v,c"setImagePosition:",native.num(1))
+        native.set(v,c"setImage:",reader_mac_symbol(symbol,15.0,0.0))
+        native.set(v,c"setContentTintColor:",native.color(color))
+        native.set(v,c"setToolTip:",native.string(title))
+    }
+}
+
+/// Held, the headphones offer the voices, and while a voice is on, a new place to listen from.
+priv fn voice_menu(root:native.Obj,top:native.Obj,active:bool) needs { native.Apple } {
+    let items=native.make(c"NSMutableArray")
+    for i in 0u64..if active { 2 } else { 1 } {
+        let what=native.make(c"NSObject")
+        native.Apple.associate(what,native.Apple.sel(c"readerRoot"),root,0)
+        native.Apple.associate(what,native.Apple.sel(c"voiceTag"),native.number(if i==0 { 300.0 } else { 304.0 }),1)
+        let block=native.Apple.auto(native.Apple.context_block(native.Apple.reader_select(),what))
+        native.set(items,c"addObject:",native.msg_four(native.Apple.cls(c"UIAction"),native.Apple.sel(c"actionWithTitle:image:identifier:handler:"),
+            native.string(["Voice and speed","Listen from here"][i]),native.send(native.Apple.cls(c"UIImage"),c"systemImageNamed:",native.string(["waveform","headphones"][i])),native.nil(),block))
+    }
+    native.set(top,c"setMenu:",native.menu("",items))
+}
+
+/// Play answers a press with Pause at once. Only a wait long enough to notice turns it into a
+/// spinner, so a quick start never flickers.
+pub fn voice_spinner(db:native.Obj,button:native.Obj,on:bool,ground:u64,ink:u64) needs { native.Apple } {
+    let cover=node(db,"voice.spinner")
+    if cover==native.nil() {
+        if !on { return }
+        cover=if native.phone() { native.view(.Box,native.frame(0.0,0.0,1.0,1.0)) } else { native.make(c"InkReaderPass") }
+        let spin=native.make(if native.phone() { c"UIActivityIndicatorView" } else { c"NSProgressIndicator" })
+        if native.phone() {
+            native.set(cover,c"setUserInteractionEnabled:",native.nil())
+            let _=native.get(spin,c"startAnimating")
+        } else {
+            native.set(cover,c"setWantsLayer:",native.num(1))
+            native.set(spin,c"setStyle:",native.num(1))
+            native.set(spin,c"setControlSize:",native.num(1))
+            native.set(spin,c"startAnimation:",native.nil())
+        }
+        native.add(cover,spin)
+        native.add(button,cover)
+        alpha(cover,0.0)
+        native.put(db,"voice.spinner",cover)
+        native.put(db,"voice.spin",spin)
+    }
+    let r=bounds(button)
+    place(cover,0.0,0.0,r.w,r.h)
+    native.fill(cover,ground,r.h/2.0)
+    place(node(db,"voice.spin"),(r.w-20.0)/2.0,(r.h-20.0)/2.0,20.0,20.0)
+    if native.phone() { native.set(node(db,"voice.spin"),c"setColor:",native.color(ink)) }
+    if on==(value(db,"voice.spinning")==1.0) { return }
+    save(db,"voice.spinning",if on { 1.0 } else { 0.0 })
+    alpha(cover,if on { 1.0 } else { 0.0 })
+    if on { native.glide(native.get(cover,c"layer"),"opacity",-1.0,0.17,0.0,0.3) }
+    else { let _=native.get(native.get(cover,c"layer"),c"removeAllAnimations") }
+}
+
+pub fn voice_mac_space(db:native.Obj,active:bool) -> f64 needs { native.Apple } {
+    if !active { 38.0 } else if value(db,"reader.follow")==0.0 { 152.0 } else { 114.0 }
+}
+
+pub fn voice_mac(db:native.Obj,x:f64,stop:f64,visible:bool,p:native.Palette) needs { native.Apple } {
+    let active=value(db,"reader.speech")!=0.0
+    let follow=active && value(db,"reader.follow")==0.0
+    let b=node(db,"voice.settings")
+    hidden(b,!visible)
+    place(b,stop+(if active { 76.0 } else { 0.0 }),16.0,36.0,36.0)
+    native.fill(b,p.surface,18.0)
+    voice_icon(b,"voice-settings","Voice and speed","waveform",p.muted)
+    for i in 0u64..3 {
+        let v=node(db,["voice.prev","voice.next","voice.follow"][i])
+        hidden(v,!visible || !active || (i==2 && !follow))
+        place(v,[x-38.0,stop,x-76.0][i],16.0,36.0,36.0)
+        native.fill(v,p.surface,18.0)
+        voice_icon(v,["previous-sentence","next-sentence","follow-listening"][i],["Previous sentence","Next sentence","Follow narration"][i],["backward.end.fill","forward.end.fill","scope"][i],p.muted)
+    }
+    reader_voice_controls(db,x,stop+38.0,p)
+}
+
+priv const MAC_TOOLS: [str; 8] = ["reader.tools","reader.contents","voice.prev","listen","voice.next","reader.stop","voice.settings","voice.follow"]
+
+/// Where the toolbar's controls are before listening adds or takes some away, or nothing if it doesn't.
+pub fn voice_mac_before(db:native.Obj,space:f64) -> Vec<native.Rect> needs { native.Apple } {
+    let old:Vec<native.Rect>=[]
+    let changed=value(db,"voice.space")!=space && value(db,"voice.space")!=0.0
+    save(db,"voice.space",space)
+    let shown=native.get(node(db,"reader.tools"),c"isHidden").bits() & 255==0
+    if !changed || !shown || mac_direct(db) { return old }
+    for key in MAC_TOOLS {
+        let v=node(db,key)
+        let r=frame_of(v)
+        if native.get(v,c"isHidden").bits() & 255!=0 { r.w=0.0 }
+        old.push(r)
+    }
+    old
+}
+
+/// The bar widens from its right end, which stays put, and new controls come out from behind Listen.
+pub fn voice_mac_motion(db:native.Obj,old:Vec<native.Rect>) needs { native.Apple } {
+    if old.is_empty() { return }
+    let still=mac_still(db)
+    let from=old[3].x
+    for i in 0u64..MAC_TOOLS.len() {
+        let v=node(db,MAC_TOOLS[i])
+        if native.get(v,c"isHidden").bits() & 255!=0 { continue }
+        let now=frame_of(v)
+        if old[i].w==0.0 { mac_settle(v,"opacity",-1.0,0.17) }
+        if still { continue }
+        mac_settle(v,"position.x",(if old[i].w==0.0 { from } else { old[i].x })-now.x,0.24)
+        if i==0 { mac_settle(v,"bounds.size.width",old[i].w-now.w,0.24) }
+    }
+}
+
+pub fn voice_phone(root:native.Obj,page:native.Obj,l:Layout,p:native.Palette) needs { native.Apple } {
+    let db=store(root)
+    let state=value(db,"reader.speech").to_u64()
+    let top=node(db,"voice.top")
+    let bar=node(db,"voice.transport")
+    let active=state!=0 && value(db,"asking")==0.0 && value(db,"tab")!=2.0
+    let changed=active!=(value(db,"voice.showing")==1.0)
+    save(db,"voice.showing",if active { 1.0 } else { 0.0 })
+    voice_icon(top,if state==0 { "listen" } else { "voice-settings" },if state==0 { "Listen" } else { "Voice and speed" },if state==0 { "headphones" } else { "waveform" },p.ink)
+    native.set(top,c"setEnabled:",native.num(if node(db,"reader.model")!=native.nil() { 1 } else { 0 }))
+    if changed || native.get(top,c"menu")==native.nil() { voice_menu(root,top,state!=0) }
+    if changed {
+        alpha(bar,if active { 1.0 } else { 0.0 })
+        native.animate(native.get(bar,c"layer"),"opacity",if active { 0.0 } else { 1.0 },if active { 1.0 } else { 0.0 },0.17,false)
+    }
+    if !active { alpha(bar,0.0); return }
+    native.set(page,c"bringSubviewToFront:",bar)
+    let w=l.width
+    let y=if value(db,"folded")!=0.0 { l.height-native.Apple.bounds(page,native.Apple.sel(c"safeAreaInsets")).w-60.0 } else { l.foot-60.0 }
+    let old=frame_of(bar)
+    place(bar,0.0,y,w,60.0)
+    if !changed && old.y!=y && value(db,"reduced")==0.0 { native.settle(native.get(bar,c"layer"),"position.y",old.y-y,0.24) }
+    native.fill(bar,p.ground,0.0)
+    let paused=state==2
+    let preparing=state==1 && value(db,"voice.preparing")==1.0
+    for i in 0u64..4 {
+        let b=node(db,["voice.prev","listen","voice.next","reader.stop"][i])
+        place(b,[w/2.0-78.0,w/2.0-22.0,w/2.0+34.0,w-62.0][i],8.0,44.0,44.0)
+        native.fill(b,if i==1 { p.ink } else { p.ground },22.0)
+        let sym=["backward.end.fill",if paused { "play.fill" } else { "pause.fill" },"forward.end.fill","xmark"][i]
+        voice_icon(b,["previous-sentence",if paused { "resume-listening" } else { "pause-listening" },"next-sentence","stop-listening"][i],
+            ["Previous sentence",if paused { "Resume" } else { "Pause" },"Next sentence","Stop listening"][i],
+            sym,if i==1 { p.ground } else { p.ink })
+    }
+    voice_spinner(db,node(db,"listen"),preparing,p.ink,p.ground)
+    let speed=node(db,"voice.follow")
+    let following=value(db,"reader.follow")!=0.0
+    let title=if following { voice_speed_text(db) } else { "Follow" }
+    native.set(speed,c"setTag:",native.num(if following { 300 } else { 303 }))
+    native.identify(speed,if following { "listening-speed" } else { "follow-listening" },if following { "Voice and speed" } else { "Follow narration" })
+    if following { native.set(speed,c"setAccessibilityValue:",native.string("${voice_name(voice_current(db))}, $title")) }
+    let _=native.msg_two(speed,native.Apple.sel(c"setTitle:forState:"),native.string(title),native.nil())
+    let _=native.msg_two(speed,native.Apple.sel(c"setTitleColor:forState:"),native.color(if following { p.ink } else { native.navigation(p) }),native.nil())
+    native.set(native.get(speed,c"titleLabel"),c"setFont:",measured_font("Inter-SemiBold",15.0))
+    place(speed,6.0,8.0,68.0,44.0)
+}
+
+pub fn voice_hand(root:native.Obj) needs { native.Apple,Library } {
+    let db=store(root)
+    if value(db,"reader.speech")==0.0 || value(db,"reader.follow")==0.0 { return }
+    save(db,"reader.follow",0.0)
+    refresh(root,false)
+}

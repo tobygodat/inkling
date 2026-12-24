@@ -5,6 +5,9 @@
 #
 # Outputs one h264 .mp4 per clip named by move under blood/out/delight/<blood|swift>/
 # (override with INKLING_DELIGHT_OUT; INKLING_DELIGHT_REDUCED=1 films with Reduce Motion), plus meta.json with duration and host load per clip.
+# More reader moves, filmed only by name, are in DelightReader.swift.
+# INKLING_DELIGHT_UDID films on your own booted simulator and leaves it running, which saves
+# booting one for each pass.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -18,6 +21,7 @@ export INKLING_SILENT_SPEECH=1
 export INKLING_BUNDLE_ID=com.tobygodat.inkling.bloodjudge
 export INKLING_DISPLAY_NAME="Inkling Judge"
 
+INKLING_DELIGHT_UDID=${INKLING_DELIGHT_UDID:-${INKLING_DELIGHT_SIM:-}}
 target=blood
 rebuild=0
 clips=()
@@ -26,7 +30,7 @@ while [[ $# -gt 0 ]]; do
     --swift) target=swift; shift ;;
     --rebuild) rebuild=1; shift ;;
     -h|--help)
-      sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) clips+=("$1"); shift ;;
@@ -96,7 +100,7 @@ proof_stamp="$proof_dir/.stamp"
 proof_derived="$proof_dir/derived"
 products="$proof_derived/Build/Products"
 if [[ $rebuild == 1 || -z $(ls "$products"/DelightProof_*.xctestrun 2>/dev/null || true) ]] || newer_than "$proof_stamp" \
-  "$script_dir/DelightJourneys.swift" "$root/apple/Snapshots/Phone" "$root/apple/InklingCore/Sources"; then
+  "$script_dir/DelightJourneys.swift" "$script_dir/DelightReader.swift" "$script_dir/Touches.swift" "$root/apple/Snapshots/Phone" "$root/apple/InklingCore/Sources"; then
   echo "build delight XCUITest runner..."
   mkdir -p "$proof_dir"
   cat >"$proof_dir/project.yml" <<EOF
@@ -126,6 +130,8 @@ targets:
     sources:
       - path: "$root/apple/Snapshots/Phone"
       - path: "$script_dir/DelightJourneys.swift"
+      - path: "$script_dir/DelightReader.swift"
+      - path: "$script_dir/Touches.swift"
     dependencies:
       - package: InklingCore
       - target: Inkling
@@ -160,13 +166,19 @@ ctrl="$temp/ctrl"
 mkdir -p "$ctrl"
 udid=""
 rec_pid=""
+still_pid=""
 
 cleanup() {
   if [[ -n "$rec_pid" ]]; then
     kill "$rec_pid" 2>/dev/null || true
     wait "$rec_pid" 2>/dev/null || true
   fi
-  if [[ -n "$udid" ]]; then
+  if [[ -n "$still_pid" ]]; then
+    kill "$still_pid" 2>/dev/null || true
+    wait "$still_pid" 2>/dev/null || true
+    [[ -z "${INKLING_DELIGHT_UDID:-}" ]] || xcrun simctl spawn "$udid" "$temp/still" off || true
+  fi
+  if [[ -n "$udid" && -z "${INKLING_DELIGHT_UDID:-}" ]]; then
     xcrun simctl shutdown "$udid" 2>/dev/null || true
     xcrun simctl delete "$udid" 2>/dev/null || true
   fi
@@ -174,6 +186,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [[ -n "${INKLING_DELIGHT_UDID:-}" ]]; then
+  udid=$INKLING_DELIGHT_UDID
+else
 runtime=$(xcrun simctl list runtimes -j | python3 -c '
 import json, sys
 ios = [r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and ".iOS-" in r["identifier"]]
@@ -183,20 +198,22 @@ udid=$(xcrun simctl create "Inkling-delight-$$" com.apple.CoreSimulator.SimDevic
 echo "boot disposable iPhone 17 Pro ($udid)..."
 xcrun simctl boot "$udid"
 xcrun simctl bootstatus "$udid" -b >/dev/null
+fi
 if [[ ${INKLING_DELIGHT_REDUCED:-0} == 1 ]]; then
   # The simulator puts a written default back to 0, so ask its accessibility library, as Settings does.
   cat > "$temp/still.m" <<'OBJC'
 #include <dlfcn.h>
 #include <unistd.h>
-int main(void) {
+int main(int argc, char **argv) {
+    int on = argc < 2;
     void *lib = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW);
     void (*set)(int) = lib ? dlsym(lib, "_AXSSetReduceMotionEnabled") : 0;
     int (*get)(void) = lib ? dlsym(lib, "_AXSReduceMotionEnabled") : 0;
     if (!set || !get) return 1;
-    if (get()) return 0;
-    set(1);
+    if (!!get() == on) return 0;
+    set(on);
     usleep(300000);
-    return get() ? 0 : 1;
+    return !!get() != on;
 }
 OBJC
   xcrun -sdk iphonesimulator clang -target "$(uname -m)-apple-ios17.0-simulator" "$temp/still.m" -o "$temp/still"
@@ -205,6 +222,7 @@ OBJC
   # First boot writes 0 again at a time of its own, and a running process does not
   # see that. A new one looks every second until the simulator goes.
   (while xcrun simctl spawn "$udid" "$temp/still"; do sleep 1; done) >/dev/null 2>&1 &
+  still_pid=$!
 fi
 xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
 for domain in com.apple.Preferences com.apple.keyboard.preferences; do

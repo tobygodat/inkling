@@ -1,0 +1,1559 @@
+/// Voice settings sheet (iPhone) and popover (Mac), including Overview,
+/// Voice design, Character voices, Pronunciations, and Book audio panels.
+/// Ported from `VoiceSettings.swift`, `VoiceDesigner.swift`, `CastEditor.swift`,
+/// `PronunciationEditor.swift`, and `BookAudioPanel.swift`.
+namespace app
+
+/// iOS draws a sheet this tall at 96%, so 44 pt would be 42 under the finger.
+priv const TOUCH: f64 = 48.0
+
+pub fn voice_sheet_height_mac(db: native.Obj) -> f64 needs { native.Apple } {
+    let page = value(db, "voice.page").to_u64()
+    if page == 1 { return 498.0 }
+    if page == 2 { return 374.0 }
+    if page == 3 { return 396.0 }
+    if page == 4 { return 418.0 }
+    if value(db, "voice.installed") == 1.0 { 408.0 } else { 306.0 }
+}
+
+pub fn voice_sheet_detent_phone(db: native.Obj, type_size: f64) -> (f64, bool) needs { native.Apple } {
+    if type_size >= 23.0 { return (0.0, true) }
+    (if value(db, "voice.installed") == 1.0 { 556.0 } else { 438.0 }, false)
+}
+
+pub fn voice_sheet_closed(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    voice_audition_stop(root)
+    reader_drop(db, "voice.notice")
+    reader_drop(db, "voice.confirm")
+    reader_drop(db, "voice.confirmArg")
+    save(db, "voice.page", 0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Shared cross-platform UI building helpers for the Voice panel
+// ---------------------------------------------------------------------------
+
+priv fn vs_label(parent: native.Obj, r: native.Rect, text_str: str, font_name: str, pt: f64, color_rgb: u64, lines: u64, align: u64) -> native.Obj needs { native.Apple } {
+    let lbl = native.label(parent, r, text_str, font_name, pt, color_rgb)
+    if native.phone() {
+        native.set(lbl, c"setNumberOfLines:", native.num(lines))
+        native.set(lbl, c"setTextAlignment:", native.num(align))
+        if lines == 1 {
+            // Large type may be taller than its row allows for, and wider: it keeps its middle, and shrinks before it is cut.
+            let h = std.f64.max(r.h, native.Apple.fit(lbl, native.Apple.sel(c"sizeThatFits:"), native.Size { w: 10000.0, h: 1000.0 }).h)
+            vs_place(lbl, r.x, r.y + (r.h - h) / 2.0, r.w, h)
+            vs_shrink(lbl)
+        }
+        return lbl
+    }
+    native.set(lbl, c"setAlignment:", native.num(align))
+    if lines != 1 { vs_wrap(lbl) }
+    else {
+        // AppKit starts text at the top of its box; a row's label belongs in the middle of it.
+        native.set(lbl, c"setLineBreakMode:", native.num(4))
+        let h = native.Apple.cell_size(native.get(lbl, c"cell"), native.Apple.sel(c"cellSizeForBounds:"), native.frame(0.0, 0.0, 10000.0, 1000.0)).h
+        vs_place(lbl, r.x, r.y + (r.h - h) / 2.0, r.w, h)
+    }
+    lbl
+}
+
+priv fn vs_shrink(lbl: native.Obj) needs { native.Apple } {
+    native.set(lbl, c"setAdjustsFontSizeToFitWidth:", native.num(1))
+    let _ = native.Apple.scalar(lbl, native.Apple.sel(c"setMinimumScaleFactor:"), 0.5)
+    native.set(lbl, c"setBaselineAdjustment:", native.num(1))
+}
+
+/// The height set aside for a line, grown with the person's type size.
+priv fn vs_line(h: f64) -> f64 needs { native.Apple } { std.f64.max(h, native.scaled_size(h)) }
+
+priv fn vs_wrap(lbl: native.Obj) needs { native.Apple } {
+    native.set(lbl, c"setUsesSingleLineMode:", native.nil())
+    native.set(lbl, c"setLineBreakMode:", native.num(0))
+    native.set(native.get(lbl, c"cell"), c"setWraps:", native.num(1))
+}
+
+priv fn vs_measure(text_str: str, font_name: str, pt: f64, max_w: f64) -> f64 needs { native.Apple } {
+    if text_str.is_empty() { return 0.0 }
+    let lbl = native.view(.Text, native.frame(0.0, 0.0, max_w, 20.0))
+    if native.phone() {
+        native.set(lbl, c"setText:", native.string(text_str))
+        native.set(lbl, c"setFont:", native.font(font_name, pt))
+        native.set(lbl, c"setNumberOfLines:", native.nil())
+        return std.f64.ceil(native.Apple.fit(lbl, native.Apple.sel(c"sizeThatFits:"), native.Size { w: max_w, h: 10000.0 }).h)
+    }
+    native.set(lbl, c"setStringValue:", native.string(text_str))
+    native.set(lbl, c"setFont:", measured_font(font_name, pt))
+    vs_wrap(lbl)
+    std.f64.ceil(native.Apple.cell_size(native.get(lbl, c"cell"), native.Apple.sel(c"cellSizeForBounds:"), native.frame(0.0, 0.0, max_w, 10000.0)).h)
+}
+
+priv fn vs_rule(parent: native.Obj, x: f64, y: f64, w: f64, p: native.Palette) needs { native.Apple } {
+    let _ = native.box(parent, native.frame(x, y, w, 0.5), p.hairline, 0.0)
+}
+
+priv fn vs_circle_btn(root: native.Obj, parent: native.Obj, r: native.Rect, symbol: str, id: str, label: str, tag: u64, p: native.Palette) -> native.Obj needs { native.Apple } {
+    let b = native.view(.Button, r)
+    native.add(parent, b)
+    vs_place(b, r.x, r.y, r.w, r.h)
+    native.action(b, root, c"act:")
+    native.set(b, c"setTag:", native.num(tag))
+    native.identify(b, id, label)
+    if native.phone() {
+        let bg = native.box(b, native.frame((r.w - 30.0) / 2.0, (r.h - 30.0) / 2.0, 30.0, 30.0), p.segment, 15.0)
+        native.set(bg, c"setUserInteractionEnabled:", native.nil())
+        let img = reader_symbol(symbol, "Inter-SemiBold", 13.0)
+        let iv = native.send(native.get(native.Apple.cls(c"UIImageView"), c"alloc"), c"initWithImage:", img)
+        let _ = native.Apple.auto(iv)
+        native.set(iv, c"setTintColor:", native.color(p.ink))
+        native.set(iv, c"setContentMode:", native.num(4))
+        native.set(iv, c"setUserInteractionEnabled:", native.nil())
+        native.add(b, iv)
+        vs_place(iv, (r.w - 30.0) / 2.0, (r.h - 30.0) / 2.0, 30.0, 30.0)
+        press_events(root, b)
+    } else {
+        native.set(b, c"setBordered:", native.nil())
+        native.set(b, c"setTitle:", native.string(""))
+        native.set(b, c"setImagePosition:", native.num(1))
+        native.set(b, c"setImage:", reader_mac_symbol(symbol, 12.0, 0.3))
+        native.set(b, c"setContentTintColor:", native.color(p.ink))
+        native.set(b, c"setToolTip:", native.string(label))
+        native.fill(b, p.segment, r.h / 2.0)
+    }
+    b
+}
+
+priv fn vs_pill(root: native.Obj, parent: native.Obj, r: native.Rect, title: str, primary: bool, enabled: bool, id: str, tag: u64, p: native.Palette) -> native.Obj needs { native.Apple } {
+    let pt = if native.phone() { 15.0 } else { 13.0 }
+    let bg = if primary && enabled { p.ink } else { p.segment }
+    let fg = if !enabled { p.muted } else if primary { p.ground } else { p.ink }
+    let b = native.button(parent, r, title, bg, fg, if primary { "Inter-SemiBold" } else { "Inter-Medium" }, pt)
+    native.fill(b, bg, r.h / 2.0)
+    if !enabled {
+        native.set(b, c"setEnabled:", native.nil())
+        alpha(b, native.OPACITY_DISABLED)
+    }
+    native.action(b, root, c"act:")
+    native.set(b, c"setTag:", native.num(tag))
+    native.identify(b, id, title)
+    if native.phone() {
+        let words = native.get(b, c"titleLabel")
+        vs_shrink(words)
+        // Top, left, bottom, right.
+        let _ = native.Apple.rect(b, native.Apple.sel(c"setContentEdgeInsets:"), native.frame(0.0, 10.0, 0.0, 10.0))
+        native.set(words, c"setLineBreakMode:", native.num(2))
+        press_events(root, b)
+    }
+    b
+}
+
+priv fn vs_audition_btn(root: native.Obj, parent: native.Obj, r: native.Rect, sample_id: str, label: str, compact: bool, tag: u64, arg: str, p: native.Palette) -> native.Obj needs { native.Apple } {
+    let db = store(root)
+    let active = native.text(node(db, "voice.auditionId")) == sample_id
+    let title = if active { "Stop sample" } else { label }
+    let sym = if active { "stop.fill" } else { "play.fill" }
+    let b = native.view(.Button, r)
+    native.add(parent, b)
+    vs_place(b, r.x, r.y, r.w, r.h)
+    native.fill(b, p.segment, r.h / 2.0)
+    native.action(b, root, c"act:")
+    native.set(b, c"setTag:", native.num(tag))
+    if !arg.is_empty() { native.Apple.associate(b, native.Apple.sel(c"inkVoiceArg"), native.string(arg), 1) }
+    native.identify(b, "audition-$sample_id", title)
+    if native.phone() {
+        let img = reader_symbol(sym, "Inter-SemiBold", 12.0)
+        if compact {
+            reader_button_symbol(b, img)
+            native.set(b, c"setTintColor:", native.color(p.ink))
+        } else {
+            let iv = native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIImageView"), c"alloc"), c"initWithImage:", img))
+            native.set(iv, c"setTintColor:", native.color(p.ink))
+            native.set(iv, c"setContentMode:", native.num(4))
+            native.set(iv, c"setUserInteractionEnabled:", native.nil())
+            native.add(b, iv)
+            vs_place(iv, 14.0, (r.h - 16.0) / 2.0, 14.0, 16.0)
+            let lbl = vs_label(b, native.frame(34.0, 0.0, r.w - 44.0, r.h), title, "Inter-Medium", 15.0, p.ink, 1, 0)
+            native.set(lbl, c"setUserInteractionEnabled:", native.nil())
+        }
+        press_events(root, b)
+    } else {
+        native.set(b, c"setBordered:", native.nil())
+        native.set(b, c"setToolTip:", native.string(title))
+        native.set(b, c"setImage:", reader_mac_symbol(sym, 11.0, 0.2))
+        native.set(b, c"setContentTintColor:", native.color(p.ink))
+        if compact {
+            native.set(b, c"setTitle:", native.string(""))
+            native.set(b, c"setImagePosition:", native.num(1))
+        } else {
+            native.set(b, c"setImagePosition:", native.num(2))
+            native.set(b, c"setImageHugsTitle:", native.num(1))
+            native.set(b, c"setTitle:", native.string(" $title"))
+            native.set(b, c"setFont:", measured_font("Inter-Medium", 13.0))
+            let attrs = voice_dict()
+            native.put(attrs, "NSFont", measured_font("Inter-Medium", 13.0))
+            native.put(attrs, "NSColor", native.color(p.ink))
+            let at = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSAttributedString"), c"alloc"),
+                native.Apple.sel(c"initWithString:attributes:"), native.string(" $title"), attrs))
+            native.set(b, c"setAttributedTitle:", at)
+        }
+    }
+    b
+}
+
+priv fn vs_place(v: native.Obj, x: f64, y: f64, w: f64, h: f64) needs { native.Apple } {
+    let _ = native.Apple.rect(v, native.Apple.sel(c"setFrame:"), native.frame(x, y, w, h))
+}
+
+priv fn vs_keep(v: native.Obj, id: str) needs { native.Apple } {
+    native.Apple.associate(v, native.Apple.sel(c"inkVoiceKeep"), native.string(id), 1)
+}
+
+priv fn vs_field(root: native.Obj, parent: native.Obj, r: native.Rect, placeholder: str, current: str, id: str, field_tag: u64, p: native.Palette) needs { native.Apple } {
+    let db = store(root)
+    let phone = native.phone()
+    let kept = vs_kept(db, id)
+    let card = native.box(parent, r, p.segment, native.CORNER_CARD)
+    let f = if kept != native.nil() { kept } else { native.view(.Field, r) }
+    if kept == native.nil() {
+        vs_keep(f, id)
+        native.add(parent, f)
+        native.set(f, c"setTag:", native.num(field_tag))
+        native.identify(f, id, placeholder)
+        if phone {
+            native.set(f, c"setAutocorrectionType:", native.num(1))
+            native.set(f, c"setAutocapitalizationType:", native.nil())
+            native.set(f, c"setReturnKeyType:", native.num(if field_tag == 3 { 4 } else { 9 }))
+            let _ = native.msg_three(f, native.Apple.sel(c"addTarget:action:forControlEvents:"), root, native.Apple.sel(c"voiceField:"), native.num(131072))
+            let _ = native.msg_three(f, native.Apple.sel(c"addTarget:action:forControlEvents:"), root, native.Apple.sel(c"voiceReturn:"), native.num(524288))
+        } else {
+            native.set(f, c"setBezeled:", native.nil())
+            native.set(f, c"setDrawsBackground:", native.nil())
+            native.set(f, c"setFocusRingType:", native.num(1))
+            native.set(native.get(f, c"cell"), c"setSendsActionOnEndEditing:", native.nil())
+            native.set(f, c"setTarget:", root)
+            native.set(f, c"setAction:", native.Apple.sel(c"voiceReturn:"))
+            native.observe(root, c"voiceField:", "NSControlTextDidChangeNotification", f)
+        }
+    } else if phone { native.set(parent, c"sendSubviewToBack:", card) }
+    else { let _ = native.msg_three(parent, native.Apple.sel(c"addSubview:positioned:relativeTo:"), card, native.num(0xFFFFFFFFFFFFFFFF), native.nil()) }
+    // On iPhone the whole card takes the tap.
+    let h = if phone { r.h } else { 20.0 }
+    vs_place(f, r.x + 12.0, r.y + (r.h - h) / 2.0, r.w - 24.0, h)
+    native.set(f, c"setFont:", native.font("Inter-Regular", if phone { 15.0 } else { 13.5 }))
+    native.set(f, c"setTextColor:", native.color(p.ink))
+    if phone { native.set(f, c"setTintColor:", native.color(p.ink)) }
+    if native.text(native.get(f, if phone { c"text" } else { c"stringValue" })) != current { text(f, native.string(current)) }
+    native.prompt(f, placeholder, p)
+    if native.text(node(db, "voice.focus")) == id {
+        reader_drop(db, "voice.focus")
+        if phone { let _ = native.get(f, c"becomeFirstResponder") }
+        else { native.set(native.get(f, c"window"), c"makeFirstResponder:", f) }
+    }
+}
+
+priv fn vs_menu_button(root: native.Obj, parent: native.Obj, r: native.Rect, title: str, current: str, options: [str], values: [str], tag: u64, key: str, id: str, p: native.Palette) -> native.Obj needs { native.Apple, Library } {
+    if native.phone() {
+        let b = native.view(.Button, r)
+        native.add(parent, b)
+        vs_place(b, r.x, r.y, r.w, r.h)
+        let small = reader_symbol("chevron.up.chevron.down", "Inter-Medium", 12.5)
+        let cw = native.Apple.dimensions(small, native.Apple.sel(c"size")).w
+        let lbl = vs_label(b, native.frame(0.0, 0.0, r.w - cw - 6.0, r.h), current, "Inter-Regular", 15.0, p.muted, 1, 2)
+        native.set(lbl, c"setUserInteractionEnabled:", native.nil())
+        let iv = native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIImageView"), c"alloc"), c"initWithImage:", small))
+        native.set(iv, c"setTintColor:", native.color(p.muted))
+        native.set(iv, c"setContentMode:", native.num(4))
+        native.set(iv, c"setUserInteractionEnabled:", native.nil())
+        native.add(b, iv)
+        vs_place(iv, r.w - cw, 0.0, cw, r.h)
+        native.identify(b, id, title)
+        native.set(b, c"setAccessibilityValue:", native.string(current))
+        let items = native.make(c"NSMutableArray")
+        for i in 0u64..options.len() {
+            let a = native.make(c"NSObject")
+            native.Apple.associate(a, native.Apple.sel(c"readerRoot"), root, 1)
+            native.Apple.associate(a, native.Apple.sel(c"readerSetting"), native.number(tag.to_f64()), 1)
+            native.Apple.associate(a, native.Apple.sel(c"readerChoice"), native.string(values[i]), 1)
+            if !key.is_empty() { native.Apple.associate(a, native.Apple.sel(c"inkVoiceKey"), native.string(key), 1) }
+            let opt = Library.reader_option(options[i], a)
+            if options[i] == current || values[i] == current { native.set(opt, c"setState:", native.num(1)) }
+            native.set(items, c"addObject:", opt)
+        }
+        native.set(b, c"setMenu:", native.menu(title, items))
+        native.set(b, c"setShowsMenuAsPrimaryAction:", native.num(1))
+        return b
+    }
+    let pop = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSPopUpButton"), c"alloc"),
+        native.Apple.sel(c"initWithFrame:pullsDown:"), native.num(0), native.nil()))
+    let _ = native.Apple.rect(pop, native.Apple.sel(c"setFrame:"), r)
+    native.set(pop, c"setFont:", measured_font("Inter-Regular", 13.0))
+    native.set(pop, c"setControlSize:", native.num(1))
+    let sel_idx = 0u64
+    let vals_arr = native.make(c"NSMutableArray")
+    for i in 0u64..options.len() {
+        native.set(pop, c"addItemWithTitle:", native.string(options[i]))
+        native.set(vals_arr, c"addObject:", native.string(values[i]))
+        if options[i] == current || values[i] == current { sel_idx = i }
+    }
+    native.set(pop, c"selectItemAtIndex:", native.num(sel_idx))
+    native.Apple.associate(pop, native.Apple.sel(c"inkVoiceVals"), vals_arr, 1)
+    if !key.is_empty() { native.Apple.associate(pop, native.Apple.sel(c"inkVoiceKey"), native.string(key), 1) }
+    native.set(pop, c"setTag:", native.num(tag))
+    native.set(pop, c"setTarget:", root)
+    native.set(pop, c"setAction:", native.Apple.sel(c"act:"))
+    native.identify(pop, id, title)
+    native.add(parent, pop)
+    pop
+}
+
+// ---------------------------------------------------------------------------
+// Header + 5 Pages (Overview, Design, Cast, Pronunciations, Book Audio)
+// ---------------------------------------------------------------------------
+
+/// Swift counts what a person would call letters.
+priv fn voice_short(title: str) -> bool needs { native.Apple } {
+    native.get(native.string(title), c"length").bits() <= 48
+}
+
+priv fn voice_page_title(page: u64) -> str {
+    if page == 1 { "Voice design" }
+    else if page == 2 { "Character voices" }
+    else if page == 3 { "Pronunciations" }
+    else if page == 4 { "Book audio" }
+    else { "Voice and speed" }
+}
+
+priv fn voice_fill_header(root: native.Obj, header: native.Obj, p: native.Palette, w: f64) -> f64 needs { native.Apple } {
+    let db = store(root)
+    let page = value(db, "voice.page").to_u64()
+    let phone = native.phone()
+    let pad = if phone { 20.0 } else { 18.0 }
+    let btn_sz = if phone { TOUCH } else { 30.0 }
+    let top_y = if phone { 12.0 } else { 14.0 }
+    let title_x = pad
+    if page != 0 {
+        let _ = vs_circle_btn(root, header, native.frame(pad - (if phone { 9.0 } else { 0.0 }), top_y, btn_sz, btn_sz),
+            "chevron.left", "voice-back", "Back", 320, p)
+        title_x = pad + (if phone { 42.0 } else { 38.0 })
+    }
+    let close_x = w - pad - btn_sz + (if phone { 9.0 } else { 0.0 })
+    let _ = vs_circle_btn(root, header, native.frame(close_x, top_y, btn_sz, btn_sz),
+        "xmark", "close-voice-settings", "Close", 321, p)
+    let title_pt = if phone { 20.0 } else { 21.0 }
+    let lbl = vs_label(header, native.frame(title_x, top_y + (btn_sz - 28.0) / 2.0, close_x - title_x - 8.0, 28.0),
+        voice_page_title(page), "SourceSerif4-Semibold", title_pt, p.ink, 1, 0)
+    if phone { native.set(lbl, c"setAccessibilityTraits:", native.num(native.get(lbl, c"accessibilityTraits").bits() | 65536)) }
+    top_y + btn_sz + 8.0
+}
+
+priv fn vs_confirm_card(root: native.Obj, parent: native.Obj, x: f64, y: f64, w: f64, title: str, msg: str, confirm_label: str, confirm_tag: u64, cancel_label: str, p: native.Palette) -> f64 needs { native.Apple } {
+    let mh = vs_measure(msg, "Inter-Regular", 13.0, w - 24.0)
+    let bh = if native.phone() { TOUCH } else { 32.0 }
+    let head = vs_line(22.0)
+    let card_h = 12.0 + head + 4.0 + mh + 12.0 + bh + 12.0
+    let card = native.box(parent, native.frame(x, y, w, card_h), p.segment, native.CORNER_CARD)
+    let _ = vs_label(card, native.frame(12.0, 12.0, w - 24.0, head), title, "Inter-SemiBold", 14.0, p.ink, 1, 0)
+    let _ = vs_label(card, native.frame(12.0, 14.0 + head, w - 24.0, mh), msg, "Inter-Regular", 13.0, p.muted, 0, 0)
+    let by = 26.0 + head + mh
+    let bw = (w - 32.0) / 2.0
+    let _ = vs_pill(root, card, native.frame(12.0, by, bw, bh), confirm_label, true, true, "voice-confirm-yes", confirm_tag, p)
+    let _ = vs_pill(root, card, native.frame(20.0 + bw, by, bw, bh), cancel_label, false, true, "voice-confirm-no", 367, p)
+    vs_flip(card)
+    y + card_h + 12.0
+}
+
+priv fn voice_fill_overview(root: native.Obj, page: native.Obj, p: native.Palette, w: f64, y0: f64) -> f64 needs { native.Apple, Library } {
+    let db = store(root)
+    let phone = native.phone()
+    let pad = if phone { 20.0 } else { 18.0 }
+    let inner_w = w - pad * 2.0
+    let row_h = if phone { TOUCH } else { 36.0 }
+    let body_pt = if phone { 15.0 } else { 14.0 }
+    let small_pt = if phone { 13.0 } else { 12.5 }
+    let y = y0
+    let installed = value(db, "voice.installed") == 1.0
+    let cur_v = voice_current(db)
+    let prefs = node(db, "voice.prefs")
+
+    // Voice picker row
+    let _ = vs_label(page, native.frame(pad, y + (row_h - 22.0) / 2.0, 90.0, 22.0), "Voice", "Inter-Regular", body_pt, p.ink, 1, 0)
+    if installed {
+        let opts: Vec<str> = []
+        let vals: Vec<str> = []
+        for v in voice_options() {
+            opts.push(voice_name(v))
+            vals.push(speech.voice_id(v))
+        }
+        let pw = if phone { 150.0 } else { 128.0 }
+        let ph = if phone { TOUCH } else { 26.0 }
+        let _ = vs_menu_button(root, page, native.frame(w - pad - pw, y + (row_h - ph) / 2.0, pw, ph),
+            "Voice", voice_name(cur_v), opts.view_of(), vals.view_of(), 331, "", "narration-voice", p)
+    } else {
+        let _ = vs_label(page, native.frame(w - pad - 120.0, y + (row_h - 22.0) / 2.0, 120.0, 22.0), "System", "Inter-Regular", body_pt, p.muted, 1, 2)
+    }
+    y += row_h + 6.0
+
+    // Speed stepper row
+    let _ = vs_label(page, native.frame(pad, y + (row_h - 22.0) / 2.0, 90.0, 22.0), "Speed", "Inter-Regular", body_pt, p.ink, 1, 0)
+    let speed = voice_speed(db)
+    let step_w = if phone { 92.0 } else { 78.0 }
+    let step_h = if phone { TOUCH } else { 28.0 }
+    let step_x = w - pad - step_w
+    let _ = vs_label(page, native.frame(step_x - 62.0, y + (row_h - 22.0) / 2.0, 54.0, 22.0), voice_speed_text(db), "Inter-Regular", body_pt, p.muted, 1, 2)
+    let pill_bg = native.box(page, native.frame(step_x, y + (row_h - step_h) / 2.0, step_w, step_h), p.segment, step_h / 2.0)
+    native.identify(pill_bg, "speech-rate", "Speed")
+    let half = step_w / 2.0
+    for i in 0u64..2 {
+        let enabled = if i == 0 { speed > 0.751 } else { speed < 1.999 }
+        let b = native.button(page, native.frame(step_x + half * i.to_f64(), y + (row_h - step_h) / 2.0, half, step_h),
+            if i == 0 { "−" } else { "+" }, p.segment, if enabled { p.ink } else { p.muted }, "Inter-Medium", if phone { 18.0 } else { 16.0 })
+        native.fill(b, p.segment, step_h / 2.0)
+        if !enabled { native.set(b, c"setEnabled:", native.nil()); alpha(b, native.OPACITY_DISABLED) }
+        native.action(b, root, c"act:")
+        native.set(b, c"setTag:", native.num(326 + i))
+        native.identify(b, if i == 0 { "decrease-speed" } else { "increase-speed" }, if i == 0 { "Decrease Speed" } else { "Increase Speed" })
+    }
+    let _ = native.box(page, native.frame(step_x + half - 0.5, y + (row_h - step_h) / 2.0 + 6.0, 1.0, step_h - 12.0), p.hairline, 0.0)
+    y += row_h + 12.0
+
+    vs_rule(page, pad, y, inner_w, p)
+    y += 12.0
+
+    if installed && cur_v == .System {
+        let note = "Choose an English voice to design a narrator, add a cast or prepare book audio."
+        let nh = vs_measure(note, "Inter-Regular", small_pt, inner_w)
+        let _ = vs_label(page, native.frame(pad, y, inner_w, nh), note, "Inter-Regular", small_pt, p.muted, 0, 0)
+        y += nh + 8.0
+    }
+
+    // Navigation rows
+    let book_id = voice_book(db)
+    let has_book = !book_id.is_empty() && node(db, "reader.model") != native.nil()
+    let rows_sym: Vec<str> = []
+    let rows_title: Vec<str> = []
+    let rows_val: Vec<str> = []
+    let rows_id: Vec<str> = []
+    let rows_tag: Vec<u64> = []
+    if cur_v != .System {
+        let narr = voice_narrator(db)
+        let matched = voice_preset_match(prefs, narr)
+        let d = voice_design(node(narr, "design"))
+        let d_val = if !matched.is_empty() { matched } else if d.warmth == 0 && d.brightness == 0 && d.character == 0 { "Original" } else { "Custom" }
+        rows_sym.push("slider.horizontal.3"); rows_title.push("Voice design"); rows_val.push(d_val); rows_id.push("voice-design"); rows_tag.push(322)
+        if has_book {
+            let cast = node(node(prefs, "casts"), book_id)
+            let on = cast != native.nil() && value(cast, "enabled") == 1.0
+            rows_sym.push("person.2"); rows_title.push("Character voices"); rows_val.push(if on { "On" } else { "Off" }); rows_id.push("voice-cast"); rows_tag.push(323)
+        }
+    }
+    let r_count = voice_count(node(prefs, "readings"))
+    rows_sym.push("textformat.abc"); rows_title.push("Pronunciations"); rows_val.push(if r_count == 0 { "" } else { "$r_count" }); rows_id.push("voice-words"); rows_tag.push(324)
+    if has_book {
+        let status = voice_book_status(db, book_id)
+        if cur_v != .System || status != native.nil() {
+            rows_sym.push("book.closed"); rows_title.push("Book audio"); rows_val.push(voice_book_label(status)); rows_id.push("voice-book"); rows_tag.push(325)
+        }
+    }
+    let nav_h = if phone { TOUCH } else { 38.0 }
+    for i in 0u64..rows_title.len() {
+        let b = native.view(.Button, native.frame(pad, y, inner_w, nav_h))
+        native.add(page, b)
+        vs_place(b, pad, y, inner_w, nav_h)
+        native.action(b, root, c"act:")
+        native.set(b, c"setTag:", native.num(rows_tag[i]))
+        native.identify(b, rows_id[i], rows_title[i])
+        native.set(b, c"setAccessibilityValue:", native.string(rows_val[i]))
+        if !phone { native.set(b, c"setBordered:", native.nil()); native.set(b, c"setTitle:", native.string("")) }
+        if phone {
+            let sym_img = reader_symbol(rows_sym[i], "Inter-Regular", 16.0)
+            let iv = native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIImageView"), c"alloc"), c"initWithImage:", sym_img))
+            native.set(iv, c"setTintColor:", native.color(p.ink))
+            native.set(iv, c"setContentMode:", native.num(4))
+            native.set(iv, c"setUserInteractionEnabled:", native.nil())
+            native.add(b, iv)
+            vs_place(iv, 0.0, (nav_h - 22.0) / 2.0, 24.0, 22.0)
+            let chev = native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIImageView"), c"alloc"), c"initWithImage:", reader_symbol("chevron.right", "Inter-Medium", 12.0)))
+            native.set(chev, c"setTintColor:", native.color(p.muted))
+            native.set(chev, c"setContentMode:", native.num(4))
+            native.set(chev, c"setUserInteractionEnabled:", native.nil())
+            native.add(b, chev)
+            vs_place(chev, inner_w - 14.0, (nav_h - 16.0) / 2.0, 14.0, 16.0)
+            press_events(root, b)
+        } else {
+            let iv = native.make(c"NSImageView")
+            native.set(iv, c"setImage:", reader_mac_symbol(rows_sym[i], 14.0, 0.0))
+            native.set(iv, c"setContentTintColor:", native.color(p.ink))
+            native.add(b, iv)
+            vs_place(iv, 0.0, (nav_h - 20.0) / 2.0, 22.0, 20.0)
+            let chev = native.make(c"NSImageView")
+            native.set(chev, c"setImage:", reader_mac_symbol("chevron.right", 11.0, 0.2))
+            native.set(chev, c"setContentTintColor:", native.color(p.muted))
+            native.add(b, chev)
+            vs_place(chev, inner_w - 14.0, (nav_h - 14.0) / 2.0, 14.0, 14.0)
+        }
+        let tl = vs_label(b, native.frame(32.0, (nav_h - 22.0) / 2.0, inner_w - 160.0, 22.0), rows_title[i], "Inter-Regular", body_pt, p.ink, 1, 0)
+        let vl = vs_label(b, native.frame(inner_w - 134.0, (nav_h - 22.0) / 2.0, 114.0, 22.0), rows_val[i], "Inter-Regular", body_pt, p.muted, 1, 2)
+        if phone { native.set(tl, c"setUserInteractionEnabled:", native.nil()); native.set(vl, c"setUserInteractionEnabled:", native.nil()) }
+        y += nav_h
+    }
+
+    y += 10.0
+    vs_rule(page, pad, y, inner_w, p)
+    y += 14.0
+
+    // Downloads section
+    let bh = if phone { TOUCH } else { 32.0 }
+    if node(db, "voice.operation") != native.nil() {
+        let _ = vs_label(page, native.frame(pad, y + (bh - 20.0) / 2.0, inner_w - 96.0, 20.0), "Downloading voices…", "Inter-Regular", small_pt, p.ink, 1, 0)
+        let _ = vs_pill(root, page, native.frame(w - pad - 88.0, y, 88.0, bh), "Cancel", false, true, "cancel-voice-download", 329, p)
+        y += bh + 12.0
+    } else if installed {
+        if native.text(node(db, "voice.confirm")) == "remove-voices" {
+            y = vs_confirm_card(root, page, pad, y, inner_w,
+                "Remove downloaded voices and book audio?",
+                "Inkling will use the system voice. Your designs, casts and pronunciations will stay.",
+                "Remove voices and audio", 364, "Cancel", p)
+        } else {
+            let bw = if phone { 236.0 } else { 208.0 }
+            let _ = vs_pill(root, page, native.frame(pad, y, bw, bh), "Remove downloaded voices", false, true, "remove-voices", 330, p)
+            y += bh + 12.0
+        }
+    } else {
+        let foot = "Read offline with five English voices and the Inkling blend. Only the voice files come from Hugging Face."
+        let fh = vs_measure(foot, "Inter-Regular", small_pt, inner_w)
+        let _ = vs_label(page, native.frame(pad, y, inner_w, fh), foot, "Inter-Regular", small_pt, p.muted, 0, 0)
+        y += fh + 12.0
+        let bw = if phone { inner_w } else { 246.0 }
+        let _ = vs_pill(root, page, native.frame(pad, y, bw, bh), "Download English voices · 95 MB", true, true, "download-voices", 328, p)
+        y += bh + 12.0
+    }
+    y
+}
+
+priv fn voice_fill_design(root: native.Obj, page: native.Obj, p: native.Palette, w: f64, y0: f64) -> f64 needs { native.Apple, Library } {
+    let db = store(root)
+    let phone = native.phone()
+    let pad = if phone { 20.0 } else { 18.0 }
+    let inner_w = w - pad * 2.0
+    let body_pt = if phone { 15.0 } else { 14.0 }
+    let small_pt = if phone { 13.0 } else { 12.5 }
+    let bh = if phone { TOUCH } else { 32.0 }
+    let y = y0
+
+    let base_v = voice_named(native.text(node(db, "voice.draft.base")))
+    if base_v == .System { base_v = voice_current(db) }
+    let warmth = value(db, "voice.draft.warmth").to_i32()
+    let brightness = value(db, "voice.draft.brightness").to_i32()
+    let character = value(db, "voice.draft.character").to_i32()
+    let name_raw = native.text(node(db, "voice.draft.name"))
+    let title = voice_trim(name_raw)
+
+    // Hear + Reset row
+    let _ = vs_audition_btn(root, page, native.frame(pad, y, if phone { 148.0 } else { 128.0 }, bh),
+        "design", "Hear ${voice_name(base_v)}", false, 332, "", p)
+    let _ = vs_pill(root, page, native.frame(w - pad - (if phone { 86.0 } else { 68.0 }), y, if phone { 86.0 } else { 68.0 }, bh),
+        "Reset", false, true, "reset-design", 333, p)
+    y += bh + 10.0
+
+    // Sample quote
+    let quote = "“Beyond the last bend, the river opened to the sea.”"
+    let qh = vs_measure(quote, "SourceSerif4-Regular", 16.0, inner_w)
+    let _ = vs_label(page, native.frame(pad, y, inner_w, qh), quote, "SourceSerif4-Regular", 16.0, p.muted, 0, 0)
+    y += qh + 12.0
+
+    // Three sliders: Warmth, Brightness, Character
+    let names = ["Warmth", "Brightness", "Character"]
+    let vals = [warmth, brightness, character]
+    let mins: [f64; 3] = [-100.0, -100.0, 0.0]
+    let val_keys = ["voice.lbl.warmth", "voice.lbl.brightness", "voice.lbl.character"]
+    for i in 0u64..3 {
+        let line = vs_line(20.0)
+        let _ = vs_label(page, native.frame(pad, y, inner_w - 64.0, line), names[i], "Inter-Regular", body_pt, p.ink, 1, 0)
+        let vl = vs_label(page, native.frame(w - pad - 56.0, y, 56.0, line), voice_signed(vals[i], i < 2), "Inter-Regular", body_pt, p.muted, 1, 2)
+        native.put(db, val_keys[i], vl)
+        y += line + 2.0
+        let sl_h = if phone { 34.0 } else { 22.0 }
+        let id = "design-${voice_lower(names[i])}"
+        let kept = vs_kept(db, id)
+        let slider = if kept != native.nil() { kept } else if phone { native.make(c"UISlider") } else { native.make(c"NSSlider") }
+        native.add(page, slider)
+        vs_keep(slider, id)
+        vs_place(slider, pad, y, inner_w, sl_h)
+        native.set(slider, c"setTag:", native.num(i + 1))
+        native.identify(slider, id, names[i])
+        if phone {
+            native.Apple.float_value(slider, native.Apple.sel(c"setMinimumValue:"), mins[i].to_f32())
+            native.Apple.float_value(slider, native.Apple.sel(c"setMaximumValue:"), 100.0f32)
+            native.Apple.float_value(slider, native.Apple.sel(c"setValue:"), vals[i].to_f32())
+            native.set(slider, c"setMinimumTrackTintColor:", native.color(p.ink))
+            let _ = native.msg_three(slider, native.Apple.sel(c"addTarget:action:forControlEvents:"), root, native.Apple.sel(c"voiceSlider:"), native.num(4096))
+        } else {
+            let _ = native.Apple.scalar(slider, native.Apple.sel(c"setMinValue:"), mins[i])
+            let _ = native.Apple.scalar(slider, native.Apple.sel(c"setMaxValue:"), 100.0)
+            let _ = native.Apple.scalar(slider, native.Apple.sel(c"setDoubleValue:"), vals[i].to_f64())
+            native.set(slider, c"setNumberOfTickMarks:", native.num(if i < 2 { 41 } else { 21 }))
+            native.set(slider, c"setAllowsTickMarkValuesOnly:", native.num(1))
+            native.set(slider, c"setContinuous:", native.num(1))
+            native.set(slider, c"setTrackFillColor:", native.color(p.ink))
+            native.set(slider, c"setTarget:", root)
+            native.set(slider, c"setAction:", native.Apple.sel(c"voiceSlider:"))
+        }
+        y += sl_h + 8.0
+    }
+
+    let blend_note = "Character blends a little of ${voice_name(voice_companion(base_v))} into ${voice_name(base_v)}."
+    let bnh = vs_measure(blend_note, "Inter-Regular", small_pt, inner_w)
+    let _ = vs_label(page, native.frame(pad, y, inner_w, bnh), blend_note, "Inter-Regular", small_pt, p.muted, 0, 0)
+    y += bnh + 12.0
+    vs_rule(page, pad, y, inner_w, p)
+    y += 12.0
+
+    // Saved voices menu
+    let presets = node(node(db, "voice.prefs"), "presets")
+    let pkeys = voice_keys(presets)
+    let pcount = voice_count(pkeys)
+    if pcount > 0 {
+        let opts: Vec<str> = []
+        let vals_s: Vec<str> = []
+        for i in 0u64..pcount {
+            let k = native.text(voice_at(pkeys, i))
+            opts.push(k.clone())
+            vals_s.push(k)
+        }
+        let mw = if phone { 160.0 } else { 150.0 }
+        let mh = if phone { TOUCH } else { 26.0 }
+        let _ = vs_menu_button(root, page, native.frame(pad, y, mw, mh), "Saved voices", "Saved voices", opts.view_of(), vals_s.view_of(), 336, "", "saved-designs", p)
+        y += mh + 10.0
+    }
+
+    // Name field + Use/Save/Update voice button
+    let narrator = voice_dict()
+    native.put(narrator, "voice", native.string(speech.voice_id(base_v)))
+    native.put(narrator, "design", voice_design_dict(speech.Design { warmth, brightness, character }))
+    let existing = if title.is_empty() { native.nil() } else { node(presets, title) }
+    let same_preset = existing != native.nil() && native.send(existing, c"isEqual:", narrator).bits() != 0
+    let action_title = if title.is_empty() || same_preset { "Use voice" } else if existing == native.nil() { "Save voice" } else { "Update voice" }
+    let save_w = if phone { 118.0 } else { 104.0 }
+    let field_h = if phone { TOUCH } else { 34.0 }
+    vs_field(root, page, native.frame(pad, y, inner_w - save_w - 8.0, field_h), "Name (optional)", name_raw, "voice-name", 1, p)
+    let _ = vs_pill(root, page, native.frame(w - pad - save_w, y, save_w, field_h), action_title, true, voice_short(title), "save-design", 334, p)
+    y += field_h + 10.0
+
+    if !voice_short(title) {
+        let _ = vs_label(page, native.frame(pad, y, inner_w, vs_line(20.0)), "Choose a shorter name.", "Inter-Regular", small_pt, p.muted, 1, 0)
+        y += vs_line(20.0) + 4.0
+    } else if existing != native.nil() {
+        if !same_preset {
+            let msg = "Update “$title” or choose a new name to keep both designs."
+            let mh = vs_measure(msg, "Inter-Regular", small_pt, inner_w)
+            let _ = vs_label(page, native.frame(pad, y, inner_w, mh), msg, "Inter-Regular", small_pt, p.muted, 0, 0)
+            y += mh + 8.0
+        }
+        let _ = vs_pill(root, page, native.frame(pad, y, if phone { 180.0 } else { 154.0 }, bh), "Forget “$title”", false, true, "delete-design", 335, p)
+        y += bh + 10.0
+    }
+    y
+}
+
+priv fn voice_fill_cast(root: native.Obj, page: native.Obj, p: native.Palette, w: f64, y0: f64) -> f64 needs { native.Apple, Library } {
+    let db = store(root)
+    let phone = native.phone()
+    let pad = if phone { 20.0 } else { 18.0 }
+    let inner_w = w - pad * 2.0
+    let body_pt = if phone { 15.0 } else { 14.0 }
+    let small_pt = if phone { 13.0 } else { 12.5 }
+    let y = y0
+
+    let book_id = voice_book(db)
+    if book_id.is_empty() { return y }
+    let cast = node(node(node(db, "voice.prefs"), "casts"), book_id)
+    let enabled = cast != native.nil() && value(cast, "enabled") == 1.0
+    let names = node(db, "voice.castNames")
+    let ready = names != native.nil()
+
+    // Toggle row
+    let row_h = if phone { TOUCH } else { 30.0 }
+    if phone {
+        let sw = native.make(c"UISwitch")
+        let kb = bounds(sw)
+        let _ = vs_label(page, native.frame(pad, y + (row_h - 22.0) / 2.0, inner_w - kb.w - 12.0, 22.0),
+            "Use a cast for this book", "Inter-Regular", body_pt, p.ink, 1, 0)
+        native.set(sw, c"setTag:", native.num(340))
+        native.set(sw, c"setOn:", native.num(if enabled { 1 } else { 0 }))
+        native.set(sw, c"setOnTintColor:", native.switch_tint(p))
+        if !enabled && !ready { native.set(sw, c"setEnabled:", native.nil()) }
+        native.identify(sw, "use-cast", "Use a cast for this book")
+        let _ = native.msg_three(sw, native.Apple.sel(c"addTarget:action:forControlEvents:"), root, native.Apple.sel(c"act:"), native.num(4096))
+        native.add(page, sw)
+        vs_place(sw, w - pad - kb.w, y + (row_h - kb.h) / 2.0, kb.w, kb.h)
+    } else {
+        let cb = native.Apple.auto(native.msg_three(native.Apple.cls(c"NSButton"),
+            native.Apple.sel(c"checkboxWithTitle:target:action:"),
+            native.string("Use a cast for this book"), root, native.Apple.sel(c"act:")))
+        native.set(cb, c"setTag:", native.num(340))
+        native.set(cb, c"setState:", native.num(if enabled { 1 } else { 0 }))
+        native.set(cb, c"setFont:", measured_font("Inter-Regular", 14.0))
+        if !enabled && !ready { native.set(cb, c"setEnabled:", native.nil()) }
+        native.identify(cb, "use-cast", "Use a cast for this book")
+        native.add(page, cb)
+        vs_place(cb, pad, y + 3.0, inner_w, 24.0)
+    }
+    y += row_h + 6.0
+
+    let note = "The narrator reads the prose, dialogue tags and any lines without a clear speaker."
+    let nh = vs_measure(note, "Inter-Regular", small_pt, inner_w)
+    let _ = vs_label(page, native.frame(pad, y, inner_w, nh), note, "Inter-Regular", small_pt, p.muted, 0, 0)
+    y += nh + 10.0
+
+    if !ready {
+        let _ = vs_label(page, native.frame(pad, y, inner_w, 24.0), "Finding speakers…", "Inter-Regular", small_pt, p.muted, 1, 0)
+        return y + 32.0
+    }
+    if !enabled { return y + 8.0 }
+
+    vs_rule(page, pad, y, inner_w, p)
+    y += 12.0
+    let count = voice_count(names)
+    if count == 0 {
+        let empty = "No named speakers found. The narrator will read every line."
+        let eh = vs_measure(empty, "SourceSerif4-Regular", 16.0, inner_w)
+        let _ = vs_label(page, native.frame(pad, y, inner_w, eh), empty, "SourceSerif4-Regular", 16.0, p.ink, 0, 0)
+        return y + eh + 12.0
+    }
+    let filter = voice_lower(native.text(node(db, "voice.cast.filter")))
+    if count > 8 {
+        let fh = if phone { TOUCH } else { 34.0 }
+        vs_field(root, page, native.frame(pad, y, inner_w, fh), "Find a character", native.text(node(db, "voice.cast.filter")), "find-character", 2, p)
+        y += fh + 10.0
+    }
+    let cur_v = voice_current(db)
+    let parts = node(cast, "parts")
+    let opts = ["Automatic", "Narrator", "Inkling", "Heart", "Michael", "Bella", "Sarah", "Fenrir"]
+    let vals = ["", "narrator", "inkling", "af_heart", "am_michael", "af_bella", "af_sarah", "am_fenrir"]
+    let item_h = if phone { 48.0 } else { 40.0 }
+    let btn_sz = if phone { TOUCH } else { 32.0 }
+    for i in 0u64..count {
+        let name = native.text(voice_at(names, i))
+        let key = voice_lower(name)
+        if !filter.is_empty() && !key.contains(filter) { continue }
+        let selected = voice_part(cast, name, cur_v)
+        let manual = node(parts, key)
+        let shown = if manual == native.nil() { "Auto · ${voice_name(selected)}" }
+            else if voice_part_choice(manual) == "narrator" { "Narrator" }
+            else { voice_name(selected) }
+        let _ = vs_audition_btn(root, page, native.frame(pad, y + (item_h - btn_sz) / 2.0, btn_sz, btn_sz),
+            key, "Hear $name as ${voice_name(selected)}", true, 342, name, p)
+        let menu_w = if phone { 142.0 } else { 118.0 }
+        let _ = vs_label(page, native.frame(pad + btn_sz + 10.0, y + (item_h - 24.0) / 2.0, inner_w - btn_sz - menu_w - 16.0, 24.0),
+            name, "SourceSerif4-Regular", 17.0, p.ink, 1, 0)
+        let menu_h = if phone { TOUCH } else { 26.0 }
+        let _ = vs_menu_button(root, page, native.frame(w - pad - menu_w, y + (item_h - menu_h) / 2.0, menu_w, menu_h),
+            "Voice for $name", shown, opts, vals, 341, key, "cast-$key", p)
+        y += item_h + 4.0
+    }
+    y + 8.0
+}
+
+priv fn voice_fill_pronunciations(root: native.Obj, page: native.Obj, p: native.Palette, w: f64, y0: f64) -> f64 needs { native.Apple } {
+    let db = store(root)
+    let phone = native.phone()
+    let pad = if phone { 20.0 } else { 18.0 }
+    let inner_w = w - pad * 2.0
+    let small_pt = if phone { 13.0 } else { 12.5 }
+    let fh = if phone { TOUCH } else { 34.0 }
+    let bh = if phone { TOUCH } else { 32.0 }
+    let y = y0
+
+    let note = "Use a spelling that sounds right. Inkling matches whole words across your library and leaves the page unchanged."
+    let nh = vs_measure(note, "Inter-Regular", small_pt, inner_w)
+    let _ = vs_label(page, native.frame(pad, y, inner_w, nh), note, "Inter-Regular", small_pt, p.muted, 0, 0)
+    y += nh + 10.0
+
+    let term = native.text(node(db, "voice.pron.term"))
+    let sound = native.text(node(db, "voice.pron.sound"))
+    let editing = native.text(node(db, "voice.pron.editing"))
+    let readings = node(node(db, "voice.prefs"), "readings")
+
+    vs_field(root, page, native.frame(pad, y, inner_w, fh), "As written", term, "pronunciation-term", 3, p)
+    y += fh + 8.0
+    vs_field(root, page, native.frame(pad, y, inner_w, fh), "Say it like", sound, "pronunciation-sound", 4, p)
+    y += fh + 8.0
+
+    let t_trim = voice_trim(term)
+    let s_trim = voice_trim(sound)
+    let valid = !t_trim.is_empty() && !s_trim.is_empty() && voice_valid(t_trim, s_trim)
+    let dup = false
+    if !t_trim.is_empty() {
+        let tk = voice_key(t_trim)
+        let rkeys = voice_keys(readings)
+        for i in 0u64..voice_count(rkeys) {
+            let k = native.text(voice_at(rkeys, i))
+            if k != editing && voice_key(k) == tk { dup = true; break }
+        }
+    }
+    if dup {
+        let dm = "This term is already saved. Select it below to edit it."
+        let dh = vs_measure(dm, "Inter-Regular", small_pt, inner_w)
+        let _ = vs_label(page, native.frame(pad, y, inner_w, dh), dm, "Inter-Regular", small_pt, p.muted, 0, 0)
+        y += dh + 8.0
+    } else if !valid && !term.is_empty() && !sound.is_empty() {
+        let vm = "Use up to eight words and 64 characters per field. Spell the sound with letters, spaces or hyphens."
+        let vh = vs_measure(vm, "Inter-Regular", small_pt, inner_w)
+        let _ = vs_label(page, native.frame(pad, y, inner_w, vh), vm, "Inter-Regular", small_pt, p.muted, 0, 0)
+        y += vh + 8.0
+    }
+
+    // Listen + optional Cancel + Add/Save row
+    let listen_btn = vs_audition_btn(root, page, native.frame(pad, y, if phone { 106.0 } else { 88.0 }, bh),
+        "pronunciation", "Listen", false, 350, "", p)
+    if !valid { native.set(listen_btn, c"setEnabled:", native.nil()); alpha(listen_btn, native.OPACITY_DISABLED) }
+    let add_w = if phone { 82.0 } else { 66.0 }
+    let _ = vs_pill(root, page, native.frame(w - pad - add_w, y, add_w, bh),
+        if editing.is_empty() { "Add" } else { "Save" }, true, valid && !dup, "save-pronunciation", 352, p)
+    if !editing.is_empty() {
+        let cw = if phone { 88.0 } else { 74.0 }
+        let _ = vs_pill(root, page, native.frame(w - pad - add_w - cw - 8.0, y, cw, bh), "Cancel", false, true, "cancel-pronunciation", 351, p)
+    }
+    y += bh + 14.0
+
+    vs_rule(page, pad, y, inner_w, p)
+    y += 12.0
+
+    let rkeys = voice_keys(readings)
+    let rcount = voice_count(rkeys)
+    if rcount == 0 {
+        let ex = "For example, write “Caoimhe” and say it like “Keeva”."
+        let eh = vs_measure(ex, "SourceSerif4-Regular", 16.0, inner_w)
+        let _ = vs_label(page, native.frame(pad, y, inner_w, eh), ex, "SourceSerif4-Regular", 16.0, p.ink, 0, 0)
+        return y + eh + 12.0
+    }
+    let word_h = vs_line(24.0)
+    let sound_h = vs_line(18.0)
+    let row_h = if phone { std.f64.max(52.0, word_h + sound_h + 4.0) } else { 44.0 }
+    let del_sz = if phone { TOUCH } else { 32.0 }
+    for i in 0u64..rcount {
+        let k = native.text(voice_at(rkeys, i))
+        let val = native.text(node(readings, k))
+        let eb = native.view(.Button, native.frame(pad, y, inner_w - del_sz - 6.0, row_h))
+        native.add(page, eb)
+        vs_place(eb, pad, y, inner_w - del_sz - 6.0, row_h)
+        native.action(eb, root, c"act:")
+        native.set(eb, c"setTag:", native.num(353))
+        native.Apple.associate(eb, native.Apple.sel(c"inkVoiceArg"), native.string(k), 1)
+        native.identify(eb, "pronunciation-$k", k)
+        if !phone { native.set(eb, c"setBordered:", native.nil()); native.set(eb, c"setTitle:", native.string("")) }
+        let l1 = vs_label(eb, native.frame(0.0, 2.0, inner_w - del_sz - 8.0, word_h), k, "SourceSerif4-Regular", 17.0, p.ink, 1, 0)
+        let l2 = vs_label(eb, native.frame(0.0, 2.0 + word_h, inner_w - del_sz - 8.0, sound_h), val, "Inter-Regular", small_pt, p.muted, 1, 0)
+        if phone { native.set(l1, c"setUserInteractionEnabled:", native.nil()); native.set(l2, c"setUserInteractionEnabled:", native.nil()); press_events(root, eb) }
+
+        let del = native.view(.Button, native.frame(w - pad - del_sz, y + (row_h - del_sz) / 2.0, del_sz, del_sz))
+        native.add(page, del)
+        vs_place(del, w - pad - del_sz, y + (row_h - del_sz) / 2.0, del_sz, del_sz)
+        native.action(del, root, c"act:")
+        native.set(del, c"setTag:", native.num(354))
+        native.Apple.associate(del, native.Apple.sel(c"inkVoiceArg"), native.string(k), 1)
+        native.identify(del, "remove-pronunciation-$k", "Remove pronunciation for $k")
+        if phone {
+            reader_button_symbol(del, reader_symbol("trash", "Inter-Regular", 16.0))
+            native.set(del, c"setTintColor:", native.color(p.ink))
+            press_events(root, del)
+        } else {
+            native.set(del, c"setBordered:", native.nil())
+            native.set(del, c"setTitle:", native.string(""))
+            native.set(del, c"setImagePosition:", native.num(1))
+            native.set(del, c"setImage:", reader_mac_symbol("trash", 14.0, 0.0))
+            native.set(del, c"setContentTintColor:", native.color(p.ink))
+            native.set(del, c"setToolTip:", native.string("Remove pronunciation"))
+        }
+        y += row_h + 6.0
+    }
+    y + 8.0
+}
+
+priv fn voice_book_title(db: native.Obj, book_id: str) -> str needs { native.Apple } {
+    let cur = node(db, "reader.item")
+    if cur != native.nil() && native.text(node(cur, "id")) == book_id {
+        let t = native.text(node(cur, "title"))
+        if !t.is_empty() { return t }
+    }
+    for tab in 0u64..2 {
+        let items = node(db, "items$tab")
+        for i in 0u64..voice_count(items) {
+            let e = voice_at(items, i)
+            if native.text(node(e, "id")) == book_id { return native.text(node(e, "title")) }
+        }
+    }
+    ""
+}
+
+priv fn voice_fill_book(root: native.Obj, page: native.Obj, p: native.Palette, w: f64, y0: f64) -> f64 needs { native.Apple } {
+    let db = store(root)
+    let phone = native.phone()
+    let pad = if phone { 20.0 } else { 18.0 }
+    let inner_w = w - pad * 2.0
+    let body_pt = if phone { 15.0 } else { 14.0 }
+    let small_pt = if phone { 13.0 } else { 12.5 }
+    let bh = if phone { TOUCH } else { 32.0 }
+    let y = y0
+
+    let book_id = voice_book(db)
+    let m = node(db, "reader.model")
+    if book_id.is_empty() || m == native.nil() { return y }
+    let title = voice_book_title(db, book_id)
+    if title.is_empty() { title = "This book" }
+    let th = vs_measure(title, "SourceSerif4-Regular", 18.0, inner_w)
+    let _ = vs_label(page, native.frame(pad, y, inner_w, std.f64.min(th, vs_line(50.0))), title, "SourceSerif4-Regular", 18.0, p.ink, 2, 0)
+    y += std.f64.min(th, vs_line(50.0)) + 10.0
+
+    let status = voice_book_status(db, book_id)
+    let can_synth = voice_current(db) != .System && value(db, "voice.installed") == 1.0
+    if status == native.nil() {
+        let ch_count = value(m, "reader.count").to_u64()
+        let subject = if ch_count > 1 { "all $ch_count chapters" } else { "the full text" }
+        let desc = "Prepare $subject on this device while connected to power. Your reading position won’t change."
+        let dh = vs_measure(desc, "Inter-Regular", body_pt, inner_w)
+        let _ = vs_label(page, native.frame(pad, y, inner_w, dh), desc, "Inter-Regular", body_pt, p.ink, 0, 0)
+        y += dh + 12.0
+        let _ = vs_pill(root, page, native.frame(pad, y, if phone { 220.0 } else { 190.0 }, bh),
+            "Prepare while charging", true, can_synth, "prepare-audio", 360, p)
+        y += bh + 14.0
+    } else {
+        let st = native.text(node(status, "state"))
+        let bytes = value(status, "bytes").to_i64()
+        let frac = clamp(value(status, "fraction"))
+        let ch_count = value(status, "chapter_count").to_u64()
+        let fin_ch = value(status, "finished_chapters").to_u64()
+
+        let sl = vs_label(page, native.frame(pad, y, inner_w - 86.0, vs_line(22.0)), voice_book_label(status), "Inter-SemiBold", body_pt, p.ink, 1, 0)
+        native.identify(sl, "book-audio-status", voice_book_label(status))
+        let _ = vs_label(page, native.frame(w - pad - 82.0, y, 82.0, vs_line(22.0)), voice_format_bytes(bytes), "Inter-Regular", small_pt, p.muted, 1, 2)
+        y += vs_line(22.0) + 6.0
+
+        if st != "stale" {
+            let _ = native.box(page, native.frame(pad, y, inner_w, 6.0), p.segment, 3.0)
+            let fill_w = std.f64.max(if frac > 0.0 { 6.0 } else { 0.0 }, inner_w * frac)
+            if fill_w > 0.0 { let _ = native.box(page, native.frame(pad, y, fill_w, 6.0), p.ink, 3.0) }
+            y += 14.0
+            if ch_count > 1 {
+                let _ = vs_label(page, native.frame(pad, y, inner_w, vs_line(20.0)), "$fin_ch of $ch_count chapters ready", "Inter-Regular", small_pt, p.muted, 1, 0)
+                y += vs_line(20.0) + 10.0
+            } else if st != "finished" && st != "rendering" {
+                let pct = (frac * 100.0 + 0.5).to_u64()
+                let _ = vs_label(page, native.frame(pad, y, inner_w, vs_line(20.0)), "$pct% prepared", "Inter-Regular", small_pt, p.muted, 1, 0)
+                y += vs_line(20.0) + 10.0
+            }
+        }
+        let exp = voice_book_explanation(status)
+        if !exp.is_empty() {
+            let eh = vs_measure(exp, "Inter-Regular", small_pt, inner_w)
+            let _ = vs_label(page, native.frame(pad, y, inner_w, eh), exp, "Inter-Regular", small_pt, p.muted, 0, 0)
+            y += eh + 10.0
+        }
+
+        // Confirmation card if pending
+        let confirm = native.text(node(db, "voice.confirm"))
+        let confirm_arg = native.text(node(db, "voice.confirmArg"))
+        if confirm == "cancel-audio" {
+            y = vs_confirm_card(root, page, pad, y, inner_w,
+                "Cancel preparation?",
+                "This deletes ${voice_format_bytes(bytes)} of prepared audio. Pause instead to keep it.",
+                "Cancel and delete audio", 365, "Keep preparing", p)
+        } else if confirm == "remove-audio" && confirm_arg == book_id {
+            y = vs_confirm_card(root, page, pad, y, inner_w,
+                "Remove book audio?",
+                "Only the audio for $title will be deleted.",
+                "Delete prepared audio", 366, "Cancel", p)
+        } else {
+            let bx = pad
+            if st == "rendering" || st == "waiting" || st == "queued" {
+                let pw = if phone { 92.0 } else { 76.0 }
+                let _ = vs_pill(root, page, native.frame(bx, y, pw, bh), "Pause", true, true, "pause-audio", 361, p)
+                bx += pw + 10.0
+            } else if st == "paused" || st == "failed" {
+                let lbl = if st == "paused" { "Resume" } else { "Retry" }
+                let pw = if phone { 104.0 } else { 88.0 }
+                let _ = vs_pill(root, page, native.frame(bx, y, pw, bh), lbl, true, can_synth, "resume-audio", 360, p)
+                bx += pw + 10.0
+            } else if st == "stale" {
+                let pw = if phone { 136.0 } else { 118.0 }
+                let _ = vs_pill(root, page, native.frame(bx, y, pw, bh), "Prepare again", true, can_synth, "replace-audio", 360, p)
+                bx += pw + 10.0
+            }
+            if st == "finished" || st == "stale" {
+                let rw = if phone { 132.0 } else { 118.0 }
+                let rb = vs_pill(root, page, native.frame(bx, y, rw, bh), "Remove audio", false, true, "remove-audio", 363, p)
+                native.Apple.associate(rb, native.Apple.sel(c"inkVoiceArg"), native.string(book_id), 1)
+            } else {
+                let cw = if phone { 92.0 } else { 76.0 }
+                let _ = vs_pill(root, page, native.frame(bx, y, cw, bh), "Cancel", false, true, "cancel-audio", 362, p)
+            }
+            y += bh + 14.0
+        }
+    }
+
+    vs_rule(page, pad, y, inner_w, p)
+    y += 12.0
+    let f1 = "About 173 MB per hour, up to 4 GB across books. Non-Latin text uses the system voice as you listen."
+    let f1h = vs_measure(f1, "Inter-Regular", small_pt, inner_w)
+    let _ = vs_label(page, native.frame(pad, y, inner_w, f1h), f1, "Inter-Regular", small_pt, p.muted, 0, 0)
+    y += f1h + 8.0
+    let f2 = if phone { "Keep Inkling open for steady progress. iOS decides when to allow work in the background." }
+        else { "Keep Inkling running. Preparation pauses when your Mac sleeps." }
+    let f2h = vs_measure(f2, "Inter-Regular", small_pt, inner_w)
+    let _ = vs_label(page, native.frame(pad, y, inner_w, f2h), f2, "Inter-Regular", small_pt, p.muted, 0, 0)
+    y += f2h + 12.0
+
+    // Other books
+    let all_ids = voice_book_ids(db)
+    let others: Vec<str> = []
+    for oid in all_ids.view_of() { if oid != book_id { others.push(oid.clone()) } }
+    if !others.is_empty() {
+        let _ = vs_label(page, native.frame(pad, y, inner_w, vs_line(20.0)), "Other books", "Inter-SemiBold", small_pt, p.ink, 1, 0)
+        y += vs_line(20.0) + 4.0
+        let confirm = native.text(node(db, "voice.confirm"))
+        let confirm_arg = native.text(node(db, "voice.confirmArg"))
+        for oid in others.view_of() {
+            let ost = voice_book_status(db, oid)
+            if ost == native.nil() { continue }
+            let ot = voice_book_title(db, oid)
+            if ot.is_empty() { ot = "Removed book" }
+            if confirm == "remove-audio" && confirm_arg == oid {
+                y = vs_confirm_card(root, page, pad, y, inner_w,
+                    "Remove book audio?", "Only the audio for $ot will be deleted.",
+                    "Delete prepared audio", 366, "Cancel", p)
+            } else {
+                let sub = "${voice_book_label(ost)} · ${voice_format_bytes(value(ost, "bytes").to_i64())}"
+                let _ = vs_label(page, native.frame(pad, y, inner_w - 92.0, vs_line(20.0)), ot, "Inter-Regular", body_pt, p.ink, 1, 0)
+                let _ = vs_label(page, native.frame(pad, y + vs_line(20.0), inner_w - 92.0, vs_line(18.0)), sub, "Inter-Regular", small_pt, p.muted, 1, 0)
+                let rb = vs_pill(root, page, native.frame(w - pad - 82.0, y + 2.0, 82.0, if phone { TOUCH } else { 28.0 }),
+                    "Remove", false, true, "remove-other-$oid", 363, p)
+                native.Apple.associate(rb, native.Apple.sel(c"inkVoiceArg"), native.string(oid), 1)
+                y += if phone { std.f64.max(54.0, vs_line(20.0) + vs_line(18.0) + 8.0) } else { 46.0 }
+            }
+        }
+    }
+    y + 8.0
+}
+
+priv fn voice_fill_body(root: native.Obj, page: native.Obj, p: native.Palette, w: f64) -> f64 needs { native.Apple, Library } {
+    let db = store(root)
+    let phone = native.phone()
+    let pad = if phone { 20.0 } else { 18.0 }
+    let y = 4.0f64
+    let notice = native.text(node(db, "voice.notice"))
+    if !notice.is_empty() {
+        let nh = vs_measure(notice, "Inter-Regular", 13.0, w - pad * 2.0)
+        let nl = vs_label(page, native.frame(pad, y, w - pad * 2.0, nh), notice, "Inter-Regular", 13.0, p.ink, 0, 0)
+        native.identify(nl, "voice-notice", notice)
+        y += nh + 10.0
+    }
+    let pg = value(db, "voice.page").to_u64()
+    if pg == 1 { voice_fill_design(root, page, p, w, y) }
+    else if pg == 2 { voice_fill_cast(root, page, p, w, y) }
+    else if pg == 3 { voice_fill_pronunciations(root, page, p, w, y) }
+    else if pg == 4 { voice_fill_book(root, page, p, w, y) }
+    else { voice_fill_overview(root, page, p, w, y) }
+}
+
+/// What the sheet shows. A redraw that would show the same thing is skipped, so a status arriving mid-press doesn't
+/// replace the button under the finger or close an open menu.
+priv fn voice_sheet_key(root: native.Obj, body: native.Obj, p: native.Palette, w: f64) -> str needs { native.Apple } {
+    let db = store(root)
+    let page = value(db, "voice.page").to_u64()
+    let key = "$page|$w|${body.bits()}|${p.ground}|${p.ink}|${node(db, "voice.prefs").bits()}|${node(db, "voice.castNames").bits()}|${node(db, "voice.operation").bits()}|${voice_book(db)}|${voice_speed_text(db)}"
+    for name in ["voice.id", "voice.notice", "voice.confirm", "voice.confirmArg", "voice.auditionId", "voice.draft.base", "voice.draft.name", "voice.pron.term", "voice.pron.sound", "voice.pron.editing", "voice.cast.filter", "voice.focus"] {
+        key = "$key|${native.text(node(db, name))}"
+    }
+    for name in ["voice.installed", "voice.draft.warmth", "voice.draft.brightness", "voice.draft.character"] {
+        key = "$key|${value(db, name)}"
+    }
+    if page == 0 { return "$key|${voice_book_label(voice_book_status(db, voice_book(db)))}" }
+    if page == 4 {
+        for id in voice_book_ids(db).view_of() {
+            key = "$key|$id${native.text(native.get(voice_book_status(db, id), c"description"))}"
+        }
+        // One about to start isn't on the list yet.
+        key = "$key|${native.text(native.get(voice_book_status(db, voice_book(db)), c"description"))}"
+    }
+    key
+}
+
+/// Redraws the header and page in place and returns their heights, whether anything was drawn, and whether the page changed. A field being typed
+/// in and a slider being dragged stay in place through it.
+pub fn voice_fill(root: native.Obj, header: native.Obj, body: native.Obj, p: native.Palette, w: f64) -> (f64, f64, bool, bool) needs { native.Apple, Library } {
+    let db = store(root)
+    let page = value(db, "voice.page")
+    let key = voice_sheet_key(root, body, p, w)
+    if native.text(node(db, "voice.sheetKey")) == key { return (value(db, "voice.headerH"), value(db, "voice.bodyH"), false, false) }
+    let turned = value(db, "voice.shownPage") != page || node(db, "voice.sheetBody") != body
+    native.put(db, "voice.sheetBody", body)
+    voice_clear(db, header, false)
+    voice_clear(db, body, !turned)
+    let hh = voice_fill_header(root, header, p, w)
+    let ch = voice_fill_body(root, body, p, w) + 16.0
+    let left = node(db, "voice.kept")
+    if left != native.nil() { let _ = native.get(left, c"removeFromSuperview"); reader_drop(db, "voice.kept") }
+    save(db, "voice.shownPage", page)
+    save(db, "voice.headerH", hh)
+    save(db, "voice.bodyH", ch)
+    native.put(db, "voice.sheetKey", native.string(voice_sheet_key(root, body, p, w)))
+    (hh, ch, true, turned)
+}
+
+priv fn voice_clear(db: native.Obj, view: native.Obj, keep: bool) needs { native.Apple } {
+    let children = native.Apple.auto(native.get(native.get(view, c"subviews"), c"copy"))
+    for i in 0u64..voice_count(children) {
+        let child = voice_at(children, i)
+        if keep && native.Apple.associated(child, native.Apple.sel(c"inkVoiceKeep")) != native.nil() && vs_busy(child) {
+            native.put(db, "voice.kept", child)
+        } else { let _ = native.get(child, c"removeFromSuperview") }
+    }
+}
+
+pub fn vs_busy(v: native.Obj) -> bool needs { native.Apple } {
+    if !native.phone() { return native.send(v, c"respondsToSelector:", native.Apple.sel(c"currentEditor")).bits() & 255 != 0 && native.get(v, c"currentEditor") != native.nil() }
+    native.get(v, c"isFirstResponder").bits() & 255 != 0 || native.get(v, c"isTracking").bits() & 255 != 0
+}
+
+/// The control kept through this redraw, if it is this one.
+priv fn vs_kept(db: native.Obj, id: str) -> native.Obj needs { native.Apple } {
+    let kept = node(db, "voice.kept")
+    if kept == native.nil() || native.text(native.Apple.associated(kept, native.Apple.sel(c"inkVoiceKeep"))) != id { return native.nil() }
+    reader_drop(db, "voice.kept")
+    kept
+}
+
+pub fn vs_find(page: native.Obj, id: str) -> native.Obj needs { native.Apple } {
+    let children = native.get(page, c"subviews")
+    for i in 0u64..voice_count(children) {
+        let child = voice_at(children, i)
+        if native.text(native.get(child, c"accessibilityIdentifier")) == id { return child }
+    }
+    native.nil()
+}
+
+/// The pages are laid out from the top; an AppKit view counts from the bottom.
+priv fn vs_flip(view: native.Obj) needs { native.Apple } {
+    if native.phone() { return }
+    let h = bounds(view).h
+    let children = native.get(view, c"subviews")
+    for i in 0u64..voice_count(children) {
+        let child = voice_at(children, i)
+        let r = frame_of(child)
+        let _ = native.Apple.rect(child, native.Apple.sel(c"setFrame:"), native.frame(r.x, h - r.y - r.h, r.w, r.h))
+    }
+}
+
+/// The Mac's popover, 384 pt wide. It is built once and redrawn in place while it is open.
+pub fn voice_mac_popover_view(root: native.Obj, p: native.Palette, w: f64, h: f64) -> native.Obj needs { native.Apple, Library } {
+    let db = store(root)
+    let open = value(db, "reader.popoverKind") == 300.0
+    let view = if open { node(db, "reader.popoverView") } else { native.nil() }
+    let scroll = node(db, "voice.scroll")
+    if view == native.nil() {
+        view = native.view(.Box, native.frame(0.0, 0.0, w, h))
+        let header = native.view(.Box, native.frame(0.0, 0.0, w, 54.0))
+        native.set(header, c"setAutoresizingMask:", native.num(8))
+        native.add(view, header)
+        scroll = native.view(.Scroll, native.frame(0.0, 0.0, w, h))
+        native.set(scroll, c"setAutoresizingMask:", native.num(16))
+        native.set(scroll, c"setHasVerticalScroller:", native.num(1))
+        native.set(scroll, c"setAutohidesScrollers:", native.num(1))
+        native.set(scroll, c"setDrawsBackground:", native.nil())
+        native.add(view, scroll)
+        native.put(db, "voice.header", header)
+        native.put(db, "voice.scroll", scroll)
+        let body = native.view(.Box, native.frame(0.0, 0.0, w, h))
+        native.scroll(scroll, body, native.Size { w, h })
+        native.put(db, "voice.body", body)
+    }
+    let header = node(db, "voice.header")
+    let body = node(db, "voice.body")
+    let clip = native.get(scroll, c"contentView")
+    let down = bounds(body).h - bounds(clip).h - bounds(clip).y
+    let (hh, ch, drawn, turned) = voice_fill(root, header, body, p, w)
+    if !drawn { return view }
+    native.fill(view, p.ground, 0.0)
+    native.Apple.size(view, native.Apple.sel(c"setFrameSize:"), native.Size { w, h })
+    place(header, 0.0, 0.0, w, hh)
+    place(scroll, 0.0, hh, w, h - hh)
+    let full = std.f64.max(h - hh, ch)
+    let _ = native.Apple.rect(body, native.Apple.sel(c"setFrame:"), native.frame(0.0, 0.0, w, full))
+    vs_flip(header)
+    vs_flip(body)
+    let y = full - (h - hh) - (if turned { 0.0 } else { down })
+    native.Apple.size(clip, native.Apple.sel(c"scrollToPoint:"), native.Size { w: 0.0, h: std.f64.max(0.0, y) })
+    native.set(scroll, c"reflectScrolledClipView:", clip)
+    view
+}
+
+// ---------------------------------------------------------------------------
+// Sheet actions, sliders, and text fields
+// ---------------------------------------------------------------------------
+
+priv fn voice_seed_design(db: native.Obj) needs { native.Apple } {
+    let v = voice_current(db)
+    let id = speech.voice_id(v)
+    let d = voice_design(node(node(node(db, "voice.prefs"), "designs"), id))
+    native.put(db, "voice.draft.base", native.string(id))
+    save(db, "voice.draft.warmth", d.warmth.to_f64())
+    save(db, "voice.draft.brightness", d.brightness.to_f64())
+    save(db, "voice.draft.character", d.character.to_f64())
+    native.put(db, "voice.draft.name", native.string(""))
+}
+
+priv fn voice_clear_reading(db: native.Obj) needs { native.Apple } {
+    reader_drop(db, "voice.pron.editing")
+    reader_drop(db, "voice.pron.term")
+    reader_drop(db, "voice.pron.sound")
+    voice_blur(db)
+}
+
+/// Lets go of the field being typed in, and with it the keyboard.
+priv fn voice_blur(db: native.Obj) needs { native.Apple } {
+    let body = node(db, "voice.sheetBody")
+    if native.phone() { native.set(body, c"endEditing:", native.num(1)) }
+    else { native.set(native.get(body, c"window"), c"makeFirstResponder:", native.nil()) }
+}
+
+pub fn voice_sheet_action(root: native.Obj, tag: u64) needs { native.Apple, Library } {
+    let db = store(root)
+        let sender = node(db, "voice.sender")
+        if tag == 320 {
+            voice_audition_stop(root)
+            reader_drop(db, "voice.confirm")
+            save(db, "voice.page", 0.0)
+            return
+        }
+        if tag == 321 {
+            voice_sheet_closed(root)
+            save(db, "reader.panel", 0.0)
+            if !native.phone() { reader_mac_close_popover(db) }
+            return
+        }
+        if tag == 322 {
+            voice_audition_stop(root)
+            voice_seed_design(db)
+            save(db, "voice.page", 1.0)
+            return
+        }
+        if tag == 323 {
+            voice_audition_stop(root)
+            reader_drop(db, "voice.cast.filter")
+            save(db, "voice.page", 2.0)
+            let bid = voice_book(db)
+            let storage = node(node(db, "reader.model"), "reader.text")
+            if !bid.is_empty() && storage != native.nil() {
+                voice_request_speakers(root, bid, native.text(native.get(storage, c"string")))
+            }
+            return
+        }
+        if tag == 324 {
+            voice_audition_stop(root)
+            voice_clear_reading(db)
+            save(db, "voice.page", 3.0)
+            return
+        }
+        if tag == 325 {
+            voice_audition_stop(root)
+            voice_book_sync_context(db)
+            save(db, "voice.page", 4.0)
+            return
+        }
+        if tag == 326 || tag == 327 {
+            let cur = voice_speed(db)
+            voice_set_rate(root, cur + (if tag == 327 { 0.05 } else { -0.05 }))
+            return
+        }
+        if tag == 328 { voice_start_install(root); return }
+        if tag == 329 { voice_cancel_install(root); return }
+        if tag == 330 { native.put(db, "voice.confirm", native.string("remove-voices")); return }
+        if tag == 364 { reader_drop(db, "voice.confirm"); voice_start_remove(root); return }
+        if tag == 367 { reader_drop(db, "voice.confirm"); reader_drop(db, "voice.confirmArg"); return }
+        if tag == 331 {
+            let chosen = native.text(node(db, "reader.option"))
+            if chosen.is_empty() && !native.phone() && sender != native.nil() {
+                let idx = native.get(sender, c"indexOfSelectedItem").bits()
+                let vals = native.Apple.associated(sender, native.Apple.sel(c"inkVoiceVals"))
+                if idx < voice_count(vals) { chosen = native.text(voice_at(vals, idx)) }
+            }
+            if !chosen.is_empty() && chosen != native.text(node(db, "voice.id")) {
+                let prefs = voice_copy(node(db, "voice.prefs"))
+                voice_edit(root, prefs, chosen)
+            }
+            return
+        }
+        if tag == 332 {
+            if native.text(node(db, "voice.auditionId")) == "design" { voice_audition_stop(root); return }
+            let base_v = voice_named(native.text(node(db, "voice.draft.base")))
+            if base_v == .System { base_v = voice_current(db) }
+            let take = speech.Take {
+                text: "Beyond the last bend, the river opened to the sea.",
+                voice: base_v,
+                design: speech.Design {
+                    warmth: value(db, "voice.draft.warmth").to_i32(),
+                    brightness: value(db, "voice.draft.brightness").to_i32(),
+                    character: value(db, "voice.draft.character").to_i32(),
+                },
+                pace: 1.0f32, gain_db: 0.0f32, pause_ms: 0u32,
+            }
+            voice_audition_play(root, take, "design")
+            return
+        }
+        if tag == 333 {
+            save(db, "voice.draft.warmth", 0.0)
+            save(db, "voice.draft.brightness", 0.0)
+            save(db, "voice.draft.character", 0.0)
+            native.put(db, "voice.draft.name", native.string(""))
+            let base_id = native.text(node(db, "voice.draft.base"))
+            if base_id.is_empty() { base_id = speech.voice_id(voice_current(db)) }
+            let prefs = voice_copy(node(db, "voice.prefs"))
+            let designs = voice_copy(node(prefs, "designs"))
+            native.put(designs, base_id, voice_zero())
+            native.put(prefs, "designs", designs)
+            voice_edit(root, prefs, base_id)
+            return
+        }
+        if tag == 334 {
+            let base_id = native.text(node(db, "voice.draft.base"))
+            if base_id.is_empty() { base_id = speech.voice_id(voice_current(db)) }
+            let title = voice_trim(native.text(node(db, "voice.draft.name")))
+            if !voice_short(title) { return }
+            let d = speech.Design {
+                warmth: value(db, "voice.draft.warmth").to_i32(),
+                brightness: value(db, "voice.draft.brightness").to_i32(),
+                character: value(db, "voice.draft.character").to_i32(),
+            }
+            let prefs = voice_copy(node(db, "voice.prefs"))
+            let designs = voice_copy(node(prefs, "designs"))
+            native.put(designs, base_id, voice_design_dict(d))
+            native.put(prefs, "designs", designs)
+            if !title.is_empty() {
+                let presets = voice_copy(node(prefs, "presets"))
+                let narr = voice_dict()
+                native.put(narr, "voice", native.string(base_id))
+                native.put(narr, "design", voice_design_dict(d))
+                native.put(presets, title, narr)
+                native.put(prefs, "presets", presets)
+            }
+            voice_edit(root, prefs, base_id)
+            if node(db, "voice.notice") == native.nil() { save(db, "voice.page", 0.0) }
+            return
+        }
+        if tag == 335 {
+            let title = voice_trim(native.text(node(db, "voice.draft.name")))
+            if title.is_empty() { return }
+            let prefs = voice_copy(node(db, "voice.prefs"))
+            let presets = voice_copy(node(prefs, "presets"))
+            native.set(presets, c"removeObjectForKey:", native.string(title))
+            native.put(prefs, "presets", presets)
+            native.put(db, "voice.draft.name", native.string(""))
+            voice_edit(root, prefs, "")
+            return
+        }
+        if tag == 336 {
+            let chosen = native.text(node(db, "reader.option"))
+            if chosen.is_empty() && !native.phone() && sender != native.nil() {
+                let idx = native.get(sender, c"indexOfSelectedItem").bits()
+                let vals = native.Apple.associated(sender, native.Apple.sel(c"inkVoiceVals"))
+                if idx < voice_count(vals) { chosen = native.text(voice_at(vals, idx)) }
+            }
+            let preset = node(node(node(db, "voice.prefs"), "presets"), chosen)
+            if preset != native.nil() {
+                voice_audition_stop(root)
+                native.put(db, "voice.draft.name", native.string(chosen))
+                native.put(db, "voice.draft.base", node(preset, "voice"))
+                let d = voice_design(node(preset, "design"))
+                save(db, "voice.draft.warmth", d.warmth.to_f64())
+                save(db, "voice.draft.brightness", d.brightness.to_f64())
+                save(db, "voice.draft.character", d.character.to_f64())
+            }
+            return
+        }
+        if tag == 340 {
+            let bid = voice_book(db)
+            if bid.is_empty() { return }
+            voice_audition_stop(root)
+            let prefs = voice_copy(node(db, "voice.prefs"))
+            let casts = voice_copy(node(prefs, "casts"))
+            let old_cast = node(casts, bid)
+            let cast = if old_cast == native.nil() { voice_cast() } else { voice_copy(old_cast) }
+            let was_on = value(cast, "enabled") == 1.0
+            if !was_on {
+                let names = node(db, "voice.castNames")
+                if names != native.nil() { voice_enable(cast, names) }
+            } else {
+                native.put(cast, "enabled", voice_bool(false))
+            }
+            native.put(casts, bid, cast)
+            native.put(prefs, "casts", casts)
+            voice_edit(root, prefs, "")
+            return
+        }
+        if tag == 341 {
+            let bid = voice_book(db)
+            if bid.is_empty() { return }
+            let key = native.text(node(db, "voice.optionKey"))
+            let chosen = native.text(node(db, "reader.option"))
+            if !native.phone() && sender != native.nil() {
+                key = native.text(native.Apple.associated(sender, native.Apple.sel(c"inkVoiceKey")))
+                let idx = native.get(sender, c"indexOfSelectedItem").bits()
+                let vals = native.Apple.associated(sender, native.Apple.sel(c"inkVoiceVals"))
+                if idx < voice_count(vals) { chosen = native.text(voice_at(vals, idx)) }
+            }
+            if key.is_empty() { return }
+            voice_audition_stop(root)
+            let prefs = voice_copy(node(db, "voice.prefs"))
+            let casts = voice_copy(node(prefs, "casts"))
+            let old_cast = node(casts, bid)
+            let cast = if old_cast == native.nil() { voice_cast() } else { voice_copy(old_cast) }
+            let parts = voice_copy(node(cast, "parts"))
+            let entry = voice_make_part(chosen)
+            if entry == native.nil() { native.set(parts, c"removeObjectForKey:", native.string(key)) }
+            else { native.put(parts, key, entry) }
+            native.put(cast, "parts", parts)
+            native.put(casts, bid, cast)
+            native.put(prefs, "casts", casts)
+            voice_edit(root, prefs, "")
+            return
+        }
+        if tag == 342 {
+            let name = native.text(native.Apple.associated(sender, native.Apple.sel(c"inkVoiceArg")))
+            if name.is_empty() { return }
+            let key = voice_lower(name)
+            if native.text(node(db, "voice.auditionId")) == key { voice_audition_stop(root); return }
+            let cast = node(node(node(db, "voice.prefs"), "casts"), voice_book(db))
+            let cur_v = voice_current(db)
+            let sel_v = voice_part(cast, name, cur_v)
+            let d = if sel_v == cur_v { voice_design(node(voice_narrator(db), "design")) } else { speech.Design {} }
+            let take = speech.Take { text: "I was hoping you would come.", voice: sel_v, design: d, pace: 1.0f32, gain_db: 0.0f32, pause_ms: 0u32 }
+            voice_audition_play(root, take, key)
+            return
+        }
+        if tag == 350 {
+            if native.text(node(db, "voice.auditionId")) == "pronunciation" { voice_audition_stop(root); return }
+            let sound = voice_trim(native.text(node(db, "voice.pron.sound")))
+            if sound.is_empty() { return }
+            let narr = voice_narrator(db)
+            let take = speech.Take {
+                text: "$sound.",
+                voice: voice_named(native.text(node(narr, "voice"))),
+                design: voice_design(node(narr, "design")),
+                pace: 1.0f32, gain_db: 0.0f32, pause_ms: 0u32,
+            }
+            voice_audition_play(root, take, "pronunciation")
+            return
+        }
+        if tag == 351 {
+            voice_audition_stop(root)
+            voice_clear_reading(db)
+            return
+        }
+        if tag == 352 {
+            let term = voice_trim(native.text(node(db, "voice.pron.term")))
+            let sound = voice_trim(native.text(node(db, "voice.pron.sound")))
+            let editing = native.text(node(db, "voice.pron.editing"))
+            if term.is_empty() || sound.is_empty() || !voice_valid(term, sound) { return }
+            let prefs = voice_copy(node(db, "voice.prefs"))
+            voice_change_reading(prefs, editing, term, sound)
+            voice_audition_stop(root)
+            voice_clear_reading(db)
+            voice_edit(root, prefs, "")
+            return
+        }
+        if tag == 353 {
+            let k = native.text(native.Apple.associated(sender, native.Apple.sel(c"inkVoiceArg")))
+            if k.is_empty() { return }
+            native.put(db, "voice.pron.editing", native.string(k))
+            native.put(db, "voice.pron.term", native.string(k))
+            native.put(db, "voice.focus", native.string("pronunciation-term"))
+            native.put(db, "voice.pron.sound", node(node(node(db, "voice.prefs"), "readings"), k))
+            return
+        }
+        if tag == 354 {
+            let k = native.text(native.Apple.associated(sender, native.Apple.sel(c"inkVoiceArg")))
+            if k.is_empty() { return }
+            let prefs = voice_copy(node(db, "voice.prefs"))
+            let readings = voice_copy(node(prefs, "readings"))
+            native.set(readings, c"removeObjectForKey:", native.string(k))
+            native.put(prefs, "readings", readings)
+            if native.text(node(db, "voice.pron.editing")) == k {
+                voice_clear_reading(db)
+            }
+            voice_edit(root, prefs, "")
+            return
+        }
+        if tag == 360 { voice_book_cmd_start(db); return }
+        if tag == 361 { voice_book_cmd_pause(db, voice_book(db)); return }
+        if tag == 362 {
+            let bid = voice_book(db)
+            let st = voice_book_status(db, bid)
+            if value(st, "bytes") > 0.0 {
+                native.put(db, "voice.confirm", native.string("cancel-audio"))
+            } else {
+                voice_book_cmd_cancel(db, bid)
+            }
+            return
+        }
+        if tag == 365 {
+            reader_drop(db, "voice.confirm")
+            voice_book_cmd_cancel(db, voice_book(db))
+            return
+        }
+        if tag == 363 {
+            let target = native.text(native.Apple.associated(sender, native.Apple.sel(c"inkVoiceArg")))
+            if target.is_empty() { target = voice_book(db) }
+            native.put(db, "voice.confirm", native.string("remove-audio"))
+            native.put(db, "voice.confirmArg", native.string(target))
+            return
+        }
+        if tag == 366 {
+            let target = native.text(node(db, "voice.confirmArg"))
+            reader_drop(db, "voice.confirm")
+            reader_drop(db, "voice.confirmArg")
+            if !target.is_empty() { voice_book_cmd_remove(db, target) }
+            return
+        }
+}
+
+pub fn voice_slider_changed(root: native.Obj, sender: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let tag = native.get(sender, c"tag").bits()
+    let raw = if native.phone() {
+        native.Apple.d(native.send(sender, c"valueForKey:", native.string("value")), native.Apple.sel(c"doubleValue"))
+    } else {
+        native.Apple.d(sender, native.Apple.sel(c"doubleValue"))
+    }
+    let snapped = ((raw / 5.0) + (if raw >= 0.0 { 0.5 } else { -0.5 })).to_i64() * 5
+    if tag == 1 {
+        let clamped = std.num.max(-100i64, std.num.min(100i64, snapped))
+        save(db, "voice.draft.warmth", clamped.to_f64())
+        text(node(db, "voice.lbl.warmth"), native.string(voice_signed(clamped.to_i32(), true)))
+    } else if tag == 2 {
+        let clamped = std.num.max(-100i64, std.num.min(100i64, snapped))
+        save(db, "voice.draft.brightness", clamped.to_f64())
+        text(node(db, "voice.lbl.brightness"), native.string(voice_signed(clamped.to_i32(), true)))
+    } else if tag == 3 {
+        let clamped = std.num.max(0i64, std.num.min(100i64, snapped))
+        save(db, "voice.draft.character", clamped.to_f64())
+        text(node(db, "voice.lbl.character"), native.string(voice_signed(clamped.to_i32(), false)))
+    }
+}
+
+pub fn voice_field_changed(root: native.Obj, sender: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    let f = if native.phone() { sender } else { native.get(sender, c"object") }
+    let tag = native.get(f, c"tag").bits()
+    if tag == 0 || tag > 4 { return }
+    let name = if tag == 1 { "voice.draft.name" } else if tag == 2 { "voice.cast.filter" } else if tag == 3 { "voice.pron.term" } else { "voice.pron.sound" }
+    native.put(db, name, native.get(f, if native.phone() { c"text" } else { c"stringValue" }))
+    refresh(root, false)
+}
+
+/// Return goes from the word to its sound, and then puts the keyboard away.
+pub fn voice_field_returned(root: native.Obj, sender: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    if native.get(sender, c"tag").bits() != 3 { voice_blur(db); return }
+    native.put(db, "voice.focus", native.string("pronunciation-sound"))
+    refresh(root, false)
+}
