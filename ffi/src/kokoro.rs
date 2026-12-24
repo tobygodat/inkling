@@ -91,8 +91,10 @@ fn style_row(voice: &[u8], length: usize) -> Result<Vec<f32>, InklingError> {
         return Err(unavailable("invalid style dimensions"));
     }
     Ok(voice[(length - 1) * 1024..length * 1024]
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&bytes| f32::from_le_bytes(bytes))
         .collect())
 }
 
