@@ -2,19 +2,23 @@
 //! All positions use TextKit's UTF-16 units. A spoken expansion, e.g. “five dollars”, points
 //! back to the single printed token “$5”.
 
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 use unicode_segmentation::UnicodeSegmentation;
 
 mod numbers;
+pub mod performance;
+mod readings;
 #[cfg(test)]
 mod tests;
 
+#[derive(Debug)]
 pub struct Phrase {
     pub spoken: String,
     pub spans: Vec<Span>,
 }
 
+#[derive(Clone, Debug)]
 pub struct Span {
     pub source: Range<usize>,
     pub spoken: Range<usize>,
@@ -28,22 +32,43 @@ struct Word {
 const LIMIT: usize = 210;
 
 pub fn phrases(text: &str) -> Vec<Phrase> {
+    with_pronunciations(text, &HashMap::new())
+}
+
+/// Match before expanding numbers or abbreviations. A correction is a single mapped
+/// token even if either spelling contains several words.
+pub fn with_pronunciations(text: &str, corrections: &HashMap<String, String>) -> Vec<Phrase> {
+    let readings = readings::Readings::new(corrections);
     let mut result = Vec::new();
     let mut start = 0;
     for line in text.split_inclusive(['\n', '\r', '\u{2028}', '\u{2029}', '\u{fffc}']) {
-        let words = tokenize(line, start);
+        let words = readings.separate_interruptions(tokenize(line, start));
         let mut sentence = Vec::new();
-        for (i, word) in words.iter().enumerate() {
-            let prev = i.checked_sub(1).map_or("", |j| core(&words[j].text));
-            let next = words.get(i + 1).map_or("", |w| core(&w.text));
-            let (spoken, end) = pronounce(&word.text, prev, next);
+        let mut i = 0;
+        while i < words.len() {
+            let first = &words[i];
+            let (count, reading) = readings.lookup(&words[i..]);
+            i += count;
+            let last = &words[i - 1];
+            let prev = i.checked_sub(2).map_or("", |j| core(&words[j].text));
+            let next = words.get(i).map_or("", |w| core(&w.text));
+            let (spoken, end) = pronounce(&last.text, prev, next);
+            let spoken = match reading {
+                Some(mut correction) => {
+                    if !end && last.text.ends_with('.') && correction.ends_with('.') {
+                        correction.pop();
+                    }
+                    correction
+                }
+                None => spoken,
+            };
             if cost(&spoken) <= LIMIT {
-                sentence.push(Word { text: spoken, source: word.source.clone() });
+                sentence.push(Word { text: spoken, source: first.source.start..last.source.end });
             } else {
                 // An unbroken token (OCR, a serial number) must never stall playback.
                 emit(&mut result, &sentence);
                 sentence.clear();
-                split_word(&mut result, word);
+                split_word(&mut result, first);
             }
             if end {
                 emit(&mut result, &sentence);
@@ -211,8 +236,11 @@ fn emit(result: &mut Vec<Phrase>, mut words: &[Word]) {
         let mut spoken = String::new();
         let mut spans = Vec::new();
         let mut at = 0;
-        for word in &words[..count] {
-            if !spoken.is_empty() { spoken.push(' '); at += 1; }
+        for (index, word) in words[..count].iter().enumerate() {
+            if index > 0 && words[index - 1].source.end < word.source.start {
+                spoken.push(' ');
+                at += 1;
+            }
             let start = at;
             spoken.push_str(&word.text);
             at += word.text.encode_utf16().count();

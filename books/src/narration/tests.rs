@@ -68,6 +68,47 @@ fn mapped_words_survive_transforms_and_control_characters() {
 }
 
 #[test]
+fn a_reading_belongs_to_the_whole_printed_term() {
+    let text = "🌊 “Ann Lee,” said Ann. “ANN!” Annette re-annexed ANN’s C++ code and SQL.\nAnn. Lee.";
+    let readings = [
+        ("ann lee", "An Lee"), ("Ann", "Anne"), ("C++", "C plus plus"), ("SQL", "sequel"),
+    ].map(|(name, sound)| (name.to_owned(), sound.to_owned())).into();
+    let parts = with_pronunciations(text, &readings);
+    let heard = parts.iter().map(|p| p.spoken.as_str()).collect::<Vec<_>>().join(" ");
+    assert_eq!(heard, "🌊 “An Lee,” said Anne. “Anne!” Annette re-annexed Anne’s C plus plus code and sequel. Anne. Lee.");
+    let source = text.encode_utf16().collect::<Vec<_>>();
+    let first = &parts[0].spans[1];
+    assert_eq!(String::from_utf16(&source[first.source.clone()]).unwrap(), "“Ann Lee,”");
+    assert_eq!(String::from_utf16(&parts[0].spoken.encode_utf16().collect::<Vec<_>>()[first.spoken.clone()]).unwrap(), "“An Lee,”");
+    let last = parts.last().unwrap().spans.last().unwrap();
+    assert_eq!(last.source.end, source.len());
+
+    let technical = [("A.P.I.".into(), "ay pee eye".into()), ("Rust".into(), "Ruhst".into())].into();
+    let read = with_pronunciations("Try the A.P.I. first. Rusty writes Rust. https://rust.example", &technical);
+    assert_eq!(read[0].spoken, "Try the ay pee eye first.");
+    assert_eq!(read[1].spoken, "Rusty writes Ruhst.");
+
+    let text = "Ann-Marie, pages 2—5, Rust-free. https://example.org/one—Rust";
+    let read = with_pronunciations(text, &readings);
+    assert_eq!(read[0].spoken, phrases(text)[0].spoken);
+}
+
+#[test]
+fn readings_do_not_recurse_cross_breaks_or_overflow_a_phrase() {
+    let readings = [
+        ("Caoimhe".into(), "Keeva".into()), ("Keeva".into(), "another name".into()),
+        ("New York".into(), "one city".into()), ("broken".into(), "too ".repeat(200)),
+        ("omit".into(), " ".into()),
+    ].into();
+    let text = format!("Caoimhe\u{2063} paid $5. New\nYork. broken omit. {}", "Caoimhe ".repeat(90));
+    let parts = with_pronunciations(&text, &readings);
+    let heard = parts.iter().map(|p| p.spoken.as_str()).collect::<Vec<_>>().join(" ");
+    assert!(heard.starts_with("Keeva paid five dollars. New York. broken omit. "));
+    assert_eq!(heard.matches("Keeva").count(), 91);
+    assert!(parts.iter().all(|p| cost(&p.spoken) <= LIMIT));
+}
+
+#[test]
 fn prefers_a_clause_then_words_and_only_then_graphemes() {
     let sentence = format!("{}and finally, {}the end.", "far ".repeat(23), "another ".repeat(15));
     let parts = spoken(&sentence);
