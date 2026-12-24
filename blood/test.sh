@@ -29,7 +29,7 @@ part() { # name, then blood test's arguments
   blood --db "$out/$name.db" test "$@" >"$out/$name.log" 2>&1
   echo $? >"$out/$name.exit"
 }
-all=(app native core books markup sources server pdftext html feeds importing sync mcp share host)
+all=(app native core books markup sources server pdftext html feeds importing sync mcp share host rendering)
 [[ $# -gt 0 ]] || set -- "${all[@]}"
 names=(); rest=()
 run() { names+=("$1"); part "$@" & }

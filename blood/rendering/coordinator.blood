@@ -1,0 +1,834 @@
+/// Makes whole books' audio, one segment at a time and one book at a time, whenever the device can
+/// spare it. The app calls commands and reads status from the main thread while one background
+/// worker runs `run_worker`.
+/// Ported from `apple/InklingCore/Sources/InklingCore/BookRenderCoordinator.swift`.
+namespace rendering
+
+priv struct CoordState {
+    conditions: Conditions = Conditions {}
+    is_active: bool = true
+    listening: bool = false
+    in_background_time: bool = false
+    loaded: bool = false
+    records: Map<str, Record> = Map.new<str, Record>()
+    issues: Map<str, RenderFailure> = Map.new<str, RenderFailure>()
+    full: Option<RenderWait> = .None
+    recheck_deadline_ns: Option<u64> = .None
+    working_book: Option<str> = .None
+    working_run: str = ""
+    active_cancel: Option<CancelFlag> = .None
+    commands: u64 = 0
+    version: u64 = 0
+    shutdown: bool = false
+    idle_waiters: Vec<std.sync.Sink<u8>> = []
+}
+
+priv fn CoordState.wait_reason(st: CoordState) -> Option<RenderWait> {
+    if st.listening { return .Some(.Listening) }
+    if !st.is_active && !st.in_background_time { return .Some(.Inactive) }
+    if st.conditions.wait_reason() is .Some(w) { return .Some(w) }
+    st.full
+}
+
+priv fn CoordState.next_record(st: CoordState) -> Option<Record> {
+    let best: Option<Record> = .None
+    let keys = st.records.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys[i]
+        if st.issues.get_view(k).is_none() {
+            if st.records.lookup(k) is .Some(rec) {
+                if rec.phase == .Queued {
+                    let take = match best {
+                        .None => true
+                        .Some(cur) => rec.requested < cur.requested || (rec.requested == cur.requested && rec.book_id < cur.book_id)
+                    }
+                    if take { best = .Some(rec) }
+                }
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+priv fn CoordState.stop_work(st: CoordState, book_id: str) {
+    if st.working_book is .Some(wb) {
+        if wb == book_id {
+            if st.active_cancel is .Some(c) {
+                c.cancel()
+            }
+        }
+    }
+}
+
+/// Takes a change from the store unless a newer one, or a new run, got here first.
+priv fn CoordState.publish(mut st: CoordState, maybe: Option<Record>) {
+    let .Some(rec) = maybe else { return }
+    let .Some(held) = st.records.lookup(rec.book_id) else { return }
+    if held.run == rec.run && held.revision <= rec.revision {
+        st.records.insert(rec.book_id.clone(), rec.clone())
+        st.version += 1
+    }
+}
+
+priv fn release_waiters(move waiters: Vec<std.sync.Sink<u8>>) {
+    for sink in move waiters {
+        let _ = sink.try_send(1u8)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+priv fn CoordState.release_idle(mut st: CoordState) {
+    let waiters = std.mem.take(mut st.idle_waiters)
+    release_waiters(move waiters)
+}
+
+priv fn CoordState.can_run_now(st: CoordState) -> bool {
+    st.loaded && st.commands == 0 && st.wait_reason().is_none() && st.next_record().is_some()
+}
+
+/// Thread-safe handle to the book-rendering coordinator.
+/// Share one handle with the background worker (`share()`) and keep one on the main thread.
+/// Call `shutdown()` then `close()` when tearing down.
+pub struct Coordinator {
+    priv config: Config
+    priv state: std.sync.Shared<std.sync.Mutex<CoordState>>
+    priv store: std.sync.Shared<std.sync.Mutex<Store>>
+    priv cmd_lock: std.sync.Shared<std.sync.Mutex<u64>>
+    priv wake: std.sync.Shared<std.sync.Channel<u8>>
+}
+
+pub fn Coordinator.new(config: Config) -> Coordinator {
+    let store = Store.from_config(config)
+    let wake_ch = std.sync.Channel.new<u8>(1)
+    Coordinator {
+        config: config.clone(),
+        state: std.sync.Shared.new_mutex(CoordState {}),
+        store: std.sync.Shared.new_mutex(move store),
+        cmd_lock: std.sync.Shared.new_mutex(0u64),
+        wake: std.sync.Shared.new(move wake_ch),
+    }
+}
+
+pub fn Coordinator.share(c: Coordinator) -> Coordinator {
+    Coordinator {
+        config: c.config.clone(),
+        state: c.state.share(),
+        store: c.store.share(),
+        cmd_lock: c.cmd_lock.share(),
+        wake: c.wake.share(),
+    }
+}
+
+pub fn Coordinator.close(move c: Coordinator) {
+    let Coordinator { state, store, cmd_lock, wake, .. } = move c
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        let CoordState { active_cancel, idle_waiters, .. } = move st
+        match move active_cancel {
+            .Some(flag) => flag.close()
+            .None => {}
+        }
+        release_waiters(move idle_waiters)
+    }
+    std.sync.Shared.release_mutex(move store)
+    std.sync.Shared.release_mutex(move cmd_lock)
+    std.sync.Shared.release_with(move wake) { move ch =>
+        std.sync.Channel.release(move ch)
+    }
+}
+
+priv fn Coordinator.signal_worker(c: Coordinator) {
+    c.wake.with { ch => let _ = ch.try_send(1u8) }
+}
+
+/// Signals the background worker to stop after cancelling any in-flight segment.
+pub fn Coordinator.shutdown(c: Coordinator) {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        st.shutdown = true
+        st.in_background_time = false
+        if st.active_cancel is .Some(flag) { flag.cancel() }
+        st.release_idle()
+    }
+    c.wake.with { ch => std.sync.Channel.close(ch) }
+}
+
+// ---------------------------------------------------------------------------
+// Conditions & Flags (main thread)
+// ---------------------------------------------------------------------------
+
+/// Monotonic counter incremented whenever coordinator state changes.
+pub fn Coordinator.state_version(c: Coordinator) -> u64 {
+    std.sync.Shared.with_mutex(c.state) { st => st.version }
+}
+
+pub fn Coordinator.conditions(c: Coordinator) -> Conditions {
+    std.sync.Shared.with_mutex(c.state) { st => st.conditions }
+}
+
+pub fn Coordinator.set_conditions(c: Coordinator, conditions: Conditions) {
+    let changed = std.sync.Shared.with_mutex(c.state) { mut st =>
+        if st.conditions == conditions { return false }
+        st.conditions = conditions
+        st.version += 1
+        true
+    }
+    if changed { c.signal_worker() }
+}
+
+pub fn Coordinator.is_active(c: Coordinator) -> bool {
+    std.sync.Shared.with_mutex(c.state) { st => st.is_active }
+}
+
+pub fn Coordinator.set_active(c: Coordinator, active: bool) {
+    let changed = std.sync.Shared.with_mutex(c.state) { mut st =>
+        if st.is_active == active { return false }
+        st.is_active = active
+        st.version += 1
+        true
+    }
+    if changed { c.signal_worker() }
+}
+
+pub fn Coordinator.listening(c: Coordinator) -> bool {
+    std.sync.Shared.with_mutex(c.state) { st => st.listening }
+}
+
+pub fn Coordinator.set_listening(c: Coordinator, listening: bool) {
+    let changed = std.sync.Shared.with_mutex(c.state) { mut st =>
+        if st.listening == listening { return false }
+        st.listening = listening
+        st.version += 1
+        true
+    }
+    if changed { c.signal_worker() }
+}
+
+pub fn Coordinator.in_background_time(c: Coordinator) -> bool {
+    std.sync.Shared.with_mutex(c.state) { st => st.in_background_time }
+}
+
+// ---------------------------------------------------------------------------
+// Status & Playback Lookup (main thread)
+// ---------------------------------------------------------------------------
+
+/// `None` when the book has no audio and none was asked for. Pass the open book's fingerprint to
+/// learn that its audio is out of date before anything tries to continue it.
+pub fn Coordinator.status(c: Coordinator, book_id: str, fingerprint: Option<str>) -> Option<RenderStatus> needs { host.Hash } {
+    let fp_hash: Option<str> = match fingerprint {
+        .Some(fp) => .Some(hash_text(fp))
+        .None => .None
+    }
+    std.sync.Shared.with_mutex(c.state) { st =>
+        let .Some(record) = st.records.lookup(book_id) else {
+            return match st.issues.lookup(book_id) {
+                .Some(issue) => .Some(RenderStatus {
+                    state: .Failed(issue),
+                    finished_chapters: 0,
+                    chapter_count: 0,
+                    fraction: 0.0,
+                    bytes: 0,
+                })
+                .None => .None
+            }
+        }
+        let state: RenderState = if fp_hash is .Some(h) && h != record.fingerprint {
+            .Stale
+        } else if st.issues.lookup(book_id) is .Some(issue) {
+            .Failed(issue)
+        } else {
+            match record.phase {
+                .Paused => .Paused
+                .Finished => .Finished
+                .Stale => .Stale
+                .Failed => .Failed(.Synthesis)
+                .Queued => match st.wait_reason() {
+                    .Some(w) => .Waiting(w)
+                    .None => {
+                        let is_working = match st.working_book {
+                            .Some(wb) => wb == book_id && st.working_run == record.run
+                            .None => false
+                        }
+                        if is_working { .Rendering } else { .Queued }
+                    }
+                }
+            }
+        }
+        let finished_chapters = if record.chapter < record.chapter_count {
+            if record.chapter > 0 { record.chapter.to_u64() } else { 0u64 }
+        } else if record.chapter_count > 0 {
+            record.chapter_count.to_u64()
+        } else {
+            0u64
+        }
+        let chapter_count = if record.chapter_count > 0 { record.chapter_count.to_u64() } else { 0u64 }
+        let share = record.chapter.to_f64() + record.chapter_fraction
+        let denom = if record.chapter_count > 1 { record.chapter_count.to_f64() } else { 1.0 }
+        let raw_frac = share / denom
+        let fraction = if record.phase == .Finished {
+            1.0
+        } else if raw_frac > 1.0 {
+            1.0
+        } else if raw_frac < 0.0 {
+            0.0
+        } else {
+            raw_frac
+        }
+        .Some(RenderStatus {
+            state,
+            finished_chapters,
+            chapter_count,
+            fraction,
+            bytes: record.bytes,
+        })
+    }
+}
+
+/// Every book with audio or a request for it, oldest request first.
+pub fn Coordinator.book_ids(c: Coordinator) -> Vec<str> {
+    std.sync.Shared.with_mutex(c.state) { st =>
+        let list: Vec<Record> = []
+        let keys = st.records.keys_view()
+        let i: u64 = 0
+        while i < keys.len() {
+            if st.records.lookup(keys[i]) is .Some(r) {
+                list.push(move r)
+            }
+            i += 1
+        }
+        list.sort_by { a, b =>
+            if a.requested < b.requested {
+                std.Ordering.Less
+            } else if a.requested > b.requested {
+                std.Ordering.Greater
+            } else if a.book_id < b.book_id {
+                std.Ordering.Less
+            } else if a.book_id > b.book_id {
+                std.Ordering.Greater
+            } else {
+                std.Ordering.Equal
+            }
+        }
+        let ids = Vec.with_capacity<str>(list.len())
+        for r in move list {
+            ids.push(r.book_id)
+        }
+        ids
+    }
+}
+
+pub fn Coordinator.total_bytes(c: Coordinator) -> i64 {
+    std.sync.Shared.with_mutex(c.state) { st =>
+        let sum: i64 = 0
+        let keys = st.records.keys_view()
+        let i: u64 = 0
+        while i < keys.len() {
+            if st.records.get_view(keys[i]) is .Some(r) {
+                sum += r.bytes
+            }
+            i += 1
+        }
+        sum
+    }
+}
+
+/// Whether background time would be of use. The cap only clears when a book is removed.
+pub fn Coordinator.has_pending_work(c: Coordinator) -> bool {
+    std.sync.Shared.with_mutex(c.state) { st =>
+        st.next_record().is_some() && st.full != .Some(.Limit)
+    }
+}
+
+/// Finished audio for playback, even while the rest of the book is still being made.
+pub fn Coordinator.audio(c: Coordinator, book_id: str, fingerprint: str, key: str) -> Option<Vec<u8>> needs { std.sys.Fs, host.Hash, Storage, RunIds } {
+    let found = std.sync.Shared.with_mutex(c.store) { mut s =>
+        s.lookup(book_id, fingerprint, key)
+    }
+    match move found {
+        .Hit { data } => .Some(move data)
+        .Miss => .None
+        .Repair { record } => {
+            std.sync.Shared.with_mutex(c.state) { mut st =>
+                st.publish(.Some(record))
+            }
+            c.signal_worker()
+            .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands (main thread; persisted to disk before returning)
+// ---------------------------------------------------------------------------
+
+priv fn Coordinator.ensure_loaded_locked(c: Coordinator) needs { std.sys.Fs, host.Hash, Storage, RunIds } fails { StoreError } {
+    let already = std.sync.Shared.with_mutex(c.state) { st => st.loaded }
+    if already { return }
+    let recs = std.sync.Shared.with_mutex(c.store) { mut s => s.all()? }
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        if !st.loaded {
+            for r in move recs {
+                st.records.insert(r.book_id.clone(), move r)
+            }
+            st.loaded = true
+        }
+    }
+}
+
+priv fn Coordinator.begin_command(c: Coordinator) {
+    std.sync.Shared.with_mutex(c.state) { mut st => st.commands += 1 }
+}
+
+priv fn Coordinator.end_command(c: Coordinator) {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        if st.commands > 0 { st.commands -= 1 }
+    }
+    c.signal_worker()
+}
+
+/// Call at launch. Unfinished books carry on when conditions allow. Later calls only wait their
+/// turn, or read the saved books again if a locked phone wouldn't give them up.
+pub fn Coordinator.restore(c: Coordinator) needs { std.sys.Fs, host.Hash, Storage, RunIds } {
+    std.sync.Shared.with_mutex(c.cmd_lock) { _ =>
+        c.begin_command()
+        defer c.end_command()
+        let _ = try c.ensure_loaded_locked()
+    }
+}
+
+/// Asks for a book's audio, or continues it. Audio from another fingerprint is replaced.
+pub fn Coordinator.start(c: Coordinator, book: BookInfo) needs { std.sys.Fs, std.sys.Clock, host.Hash, Storage, RunIds } {
+    let id = book.book_id.clone()
+    let fp_hash = hash_text(book.fingerprint)
+    std.sync.Shared.with_mutex(c.cmd_lock) { _ =>
+        c.begin_command()
+        defer c.end_command()
+        let res = try {
+            c.ensure_loaded_locked()?
+            std.sync.Shared.with_mutex(c.state) { mut st =>
+                let _ = st.issues.remove(id)
+                if st.records.get_view(id) is .Some(existing) {
+                    if existing.fingerprint != fp_hash {
+                        st.stop_work(id)
+                    }
+                }
+            }
+            let record = std.sync.Shared.with_mutex(c.store) { mut s =>
+                s.start(id, book.fingerprint, book.chapter_count)?
+            }
+            std.sync.Shared.with_mutex(c.state) { mut st =>
+                st.records.insert(id.clone(), record)
+                if st.full == .Some(.Limit) { st.full = .None }
+            }
+        }
+        if res.is_err() {
+            std.sync.Shared.with_mutex(c.state) { mut st =>
+                st.issues.insert(id.clone(), .Storage)
+            }
+        }
+    }
+}
+
+/// Stops after at most the segment in hand, and stays stopped across launches.
+pub fn Coordinator.pause(c: Coordinator, book_id: str) needs { std.sys.Fs, host.Hash, Storage, RunIds } {
+    std.sync.Shared.with_mutex(c.state) { st => st.stop_work(book_id) }
+    std.sync.Shared.with_mutex(c.cmd_lock) { _ =>
+        c.begin_command()
+        defer c.end_command()
+        let res = try {
+            c.ensure_loaded_locked()?
+            let target = std.sync.Shared.with_mutex(c.state) { mut st =>
+                let _ = st.issues.remove(book_id)
+                st.records.lookup(book_id)
+            }
+            if target is .Some(rec) && rec.phase == .Queued {
+                let updated = std.sync.Shared.with_mutex(c.store) { mut s =>
+                    s.set_phase(.Paused, book_id, rec.run)?
+                }
+                std.sync.Shared.with_mutex(c.state) { mut st => st.publish(updated) }
+            }
+        }
+        if res.is_err() {
+            std.sync.Shared.with_mutex(c.state) { mut st =>
+                st.issues.insert(book_id.clone(), .Storage)
+            }
+        }
+    }
+}
+
+/// Continues a paused, failed or stale book from where it stopped. It opens the book again, so
+/// one that is still out of date goes back to stale.
+pub fn Coordinator.resume(c: Coordinator, book_id: str) needs { std.sys.Fs, host.Hash, Storage, RunIds } {
+    std.sync.Shared.with_mutex(c.cmd_lock) { _ =>
+        c.begin_command()
+        defer c.end_command()
+        let res = try {
+            c.ensure_loaded_locked()?
+            let target = std.sync.Shared.with_mutex(c.state) { mut st =>
+                let _ = st.issues.remove(book_id)
+                st.records.lookup(book_id)
+            }
+            if target is .Some(rec) && rec.phase != .Finished {
+                let updated = std.sync.Shared.with_mutex(c.store) { mut s =>
+                    s.set_phase(.Queued, book_id, rec.run)?
+                }
+                std.sync.Shared.with_mutex(c.state) { mut st =>
+                    st.publish(updated)
+                    if st.full == .Some(.Limit) { st.full = .None }
+                }
+            }
+        }
+        if res.is_err() {
+            std.sync.Shared.with_mutex(c.state) { mut st =>
+                st.issues.insert(book_id.clone(), .Storage)
+            }
+        }
+    }
+}
+
+priv fn Coordinator.delete_locked(c: Coordinator, book_id: str) needs { std.sys.Fs, host.Hash, Storage, RunIds } fails { StoreError } {
+    std.sync.Shared.with_mutex(c.state) { st => st.stop_work(book_id) }
+    std.sync.Shared.with_mutex(c.store) { mut s => s.remove(book_id)? }
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        let _ = st.records.remove(book_id)
+        st.full = .None
+        st.recheck_deadline_ns = .None
+    }
+}
+
+/// Gives up on an unfinished book and deletes what was made. A finished book is left alone.
+pub fn Coordinator.cancel(c: Coordinator, book_id: str) needs { std.sys.Fs, host.Hash, Storage, RunIds } {
+    std.sync.Shared.with_mutex(c.cmd_lock) { _ =>
+        c.begin_command()
+        defer c.end_command()
+        let res = try {
+            c.ensure_loaded_locked()?
+            let is_finished = std.sync.Shared.with_mutex(c.state) { mut st =>
+                let _ = st.issues.remove(book_id)
+                match st.records.get_view(book_id) {
+                    .Some(r) => r.phase == .Finished
+                    .None => false
+                }
+            }
+            if !is_finished {
+                c.delete_locked(book_id)?
+            }
+        }
+        if res.is_err() {
+            std.sync.Shared.with_mutex(c.state) { mut st =>
+                st.issues.insert(book_id.clone(), .Storage)
+            }
+        }
+    }
+}
+
+/// Deletes a book's audio, finished or not.
+pub fn Coordinator.remove(c: Coordinator, book_id: str) needs { std.sys.Fs, host.Hash, Storage, RunIds } {
+    std.sync.Shared.with_mutex(c.cmd_lock) { _ =>
+        c.begin_command()
+        defer c.end_command()
+        let res = try {
+            c.ensure_loaded_locked()?
+            std.sync.Shared.with_mutex(c.state) { mut st =>
+                let _ = st.issues.remove(book_id)
+            }
+            c.delete_locked(book_id)?
+        }
+        if res.is_err() {
+            std.sync.Shared.with_mutex(c.state) { mut st =>
+                st.issues.insert(book_id.clone(), .Storage)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background time
+// ---------------------------------------------------------------------------
+
+/// Works through what it can until nothing more can be done now or `end_background_time` is called.
+pub fn Coordinator.use_background_time(c: Coordinator) needs { std.sys.Fs, host.Hash, Storage, RunIds } {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        st.in_background_time = true
+    }
+    c.restore()
+    loop {
+        let waiter: Option<std.sync.Channel<u8>> = std.sync.Shared.with_mutex(c.state) { mut st =>
+            if !st.in_background_time || st.shutdown {
+                return .None
+            }
+            let busy = st.working_book.is_some() || st.can_run_now()
+            if !busy {
+                return .None
+            }
+            let ch = std.sync.Channel.new<u8>(1)
+            st.idle_waiters.push(ch.sink())
+            .Some(move ch)
+        }
+        match move waiter {
+            .Some(ch) => {
+                c.signal_worker()
+                let _ = try ch.recv()
+                std.sync.Channel.release(move ch)
+            }
+            .None => break
+        }
+    }
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        st.in_background_time = false
+    }
+    c.signal_worker()
+}
+
+/// Returns `use_background_time` at once. At most the segment in hand is lost.
+pub fn Coordinator.end_background_time(c: Coordinator) {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        st.in_background_time = false
+        if !st.is_active {
+            if st.active_cancel is .Some(flag) { flag.cancel() }
+        }
+        st.release_idle()
+    }
+    c.signal_worker()
+}
+
+// ---------------------------------------------------------------------------
+// Background worker (one render at a time, off the main thread)
+// ---------------------------------------------------------------------------
+
+priv enum WorkerNext {
+    Shutdown
+    Render { record: Record, cancel: CancelFlag }
+    Wait { timeout_ns: Option<u64> }
+}
+
+/// Runs the single background render worker loop until `shutdown()` is called.
+pub fn Coordinator.run_worker(c: Coordinator) needs { std.sys.Fs, std.sys.Clock, host.Hash, Storage, RunIds, BookSource, Synthesizer, Observer } {
+    loop {
+        let now = std.sys.Clock.now()
+        let step: WorkerNext = std.sync.Shared.with_mutex(c.state) { mut st =>
+            if st.shutdown {
+                st.release_idle()
+                return WorkerNext.Shutdown
+            }
+            let wait_ns: Option<u64> = .None
+            // Clear a storage hold whose recheck interval has elapsed.
+            if st.full == .Some(.Storage) {
+                if st.recheck_deadline_ns is .Some(deadline) {
+                    if now >= deadline {
+                        st.full = .None
+                        st.recheck_deadline_ns = .None
+                    } else {
+                        wait_ns = .Some(deadline - now)
+                    }
+                }
+            }
+            if st.can_run_now() {
+                if st.next_record() is .Some(rec) {
+                    let flag = CancelFlag.new()
+                    st.working_book = .Some(rec.book_id.clone())
+                    st.working_run = rec.run.clone()
+                    let old = std.mem.replace(mut st.active_cancel, .Some(flag.share()))
+                    match move old {
+                        .Some(prev) => prev.close()
+                        .None => {}
+                    }
+                    return WorkerNext.Render { record: rec, cancel: move flag }
+                }
+            }
+            st.release_idle()
+            WorkerNext.Wait { timeout_ns: wait_ns }
+        }
+
+        match move step {
+            .Shutdown => break
+            .Render { record, cancel } => {
+                Observer.changed()
+                c.render_book(record, cancel)
+                cancel.close()
+                std.sync.Shared.with_mutex(c.state) { mut st =>
+                    st.working_book = .None
+                    st.working_run = ""
+                    st.version += 1
+                    let old = std.mem.replace(mut st.active_cancel, .None)
+                    match move old {
+                        .Some(prev) => prev.close()
+                        .None => {}
+                    }
+                    if !st.can_run_now() {
+                        st.release_idle()
+                    }
+                }
+                Observer.changed()
+            }
+            .Wait { timeout_ns } => {
+                match timeout_ns {
+                    .Some(ns) => {
+                        let res = c.wake.with { ch => ch.recv_timeout(ns) }
+                        if res is .Err(.Closed) { break }
+                    }
+                    .None => {
+                        let res = c.wake.with { ch => try ch.recv() }
+                        if res.is_err() { break }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn Coordinator.render_book(c: Coordinator, start: Record, cancel: CancelFlag) needs { std.sys.Fs, std.sys.Clock, host.Hash, Storage, RunIds, BookSource, Synthesizer, Observer } {
+    let id = start.book_id.clone()
+    let run = start.run.clone()
+    let outcome: Result<(), StoreError> = try {
+        let .Some(handle) = BookSource.open(id) else {
+            if !cancel.is_cancelled() {
+                std.sync.Shared.with_mutex(c.state) { mut st => st.issues.insert(id.clone(), .Unavailable) }
+            }
+            return
+        }
+        defer BookSource.close(handle)
+
+        if cancel.is_cancelled() { return }
+        let .Some(info) = BookSource.info(handle) else {
+            std.sync.Shared.with_mutex(c.state) { mut st => st.issues.insert(id.clone(), .Unavailable) }
+            return
+        }
+        if info.book_id != id {
+            std.sync.Shared.with_mutex(c.state) { mut st => st.issues.insert(id.clone(), .Unavailable) }
+            return
+        }
+        let fingerprint = info.fingerprint.clone()
+        if hash_text(fingerprint) != start.fingerprint || info.chapter_count.to_i64() != start.chapter_count {
+            let updated = std.sync.Shared.with_mutex(c.store) { mut s =>
+                s.set_phase(.Stale, id, run)?
+            }
+            std.sync.Shared.with_mutex(c.state) { mut st => st.publish(updated) }
+            return
+        }
+
+        loop {
+            if cancel.is_cancelled() { return }
+            let current: Option<Record> = std.sync.Shared.with_mutex(c.state) { st =>
+                if st.shutdown || st.wait_reason().is_some() { return .None }
+                let .Some(rec) = st.records.lookup(id) else { return .None }
+                if rec.run != run || rec.phase != .Queued { return .None }
+                .Some(rec)
+            }
+            let .Some(record) = current else { return }
+
+            let live_info = BookSource.info(handle)
+            let still_matching = match live_info {
+                .Some(li) => li.fingerprint == fingerprint
+                .None => false
+            }
+            if !still_matching {
+                let updated = std.sync.Shared.with_mutex(c.store) { mut s =>
+                    s.set_phase(.Stale, id, run)?
+                }
+                std.sync.Shared.with_mutex(c.state) { mut st => st.publish(updated) }
+                return
+            }
+
+            if !c.step_piece(record, handle, cancel)? { return }
+        }
+    }
+    match outcome {
+        .Ok(_) => {}
+        .Err(.FullLimit) => {
+            std.sync.Shared.with_mutex(c.state) { mut st =>
+                st.full = .Some(.Limit)
+                st.recheck_deadline_ns = .None
+            }
+        }
+        .Err(.FullDisk) => {
+            let deadline = std.sys.Clock.now() + c.config.recheck_ms * 1_000_000
+            std.sync.Shared.with_mutex(c.state) { mut st =>
+                st.full = .Some(.Storage)
+                st.recheck_deadline_ns = .Some(deadline)
+            }
+        }
+        .Err(.Io { .. }) => {
+            if !cancel.is_cancelled() {
+                std.sync.Shared.with_mutex(c.state) { mut st =>
+                    st.issues.insert(id.clone(), .Storage)
+                }
+            }
+        }
+    }
+}
+
+/// Makes one segment, or crosses into the next chapter. False when the book can't go on.
+priv fn Coordinator.step_piece(c: Coordinator, record: Record, handle: u64, cancel: CancelFlag) -> bool needs { std.sys.Fs, host.Hash, Storage, RunIds, BookSource, Synthesizer, Observer } fails { StoreError } {
+    let id = record.book_id.clone()
+    let run = record.run.clone()
+    let chapter = if record.chapter > 0 { record.chapter.to_u64() } else { 0u64 }
+    let offset = if record.offset > 0 { record.offset.to_u64() } else { 0u64 }
+    let piece_opt: Option<RenderPiece> = if record.chapter < record.chapter_count {
+        BookSource.next(handle, chapter, offset)
+    } else {
+        Option<RenderPiece>.None
+    }
+    let .Some(piece) = piece_opt else {
+        let next_ch = if record.chapter < record.chapter_count { chapter + 1 } else { chapter }
+        let updated = std.sync.Shared.with_mutex(c.store) { mut s =>
+            s.advance(id, run, next_ch, 0, 0.0, .None, .Some(record.revision))?
+        }
+        std.sync.Shared.with_mutex(c.state) { mut st => st.publish(updated) }
+        return true
+    }
+
+    if piece.next_offset <= offset {
+        std.sync.Shared.with_mutex(c.state) { mut st => st.issues.insert(id.clone(), .Source) }
+        return false
+    }
+
+    let audio: Option<AudioPiece> = .None
+    if piece.needs_synthesis {
+        let already = std.sync.Shared.with_mutex(c.store) { s => s.contains(piece.key, id) }
+        if !already {
+            std.sync.Shared.with_mutex(c.store) { mut s => s.check_space()? }
+            let .Some(data) = attempt_synthesize(id, piece, cancel) else {
+                if !cancel.is_cancelled() {
+                    let updated = std.sync.Shared.with_mutex(c.store) { mut s =>
+                        s.set_phase(.Failed, id, run)?
+                    }
+                    std.sync.Shared.with_mutex(c.state) { mut st => st.publish(updated) }
+                }
+                return false
+            }
+            audio = .Some(AudioPiece { key: piece.key.clone(), data })
+        }
+    }
+
+    if cancel.is_cancelled() { return false }
+
+    let share = match BookSource.chapter_length(handle, chapter) {
+        .Some(len) => {
+            let denom = if len > 1 { len.to_f64() } else { 1.0 }
+            let raw = piece.next_offset.to_f64() / denom
+            if raw > 1.0 { 1.0 } else { raw }
+        }
+        .None => 0.0
+    }
+    let updated = std.sync.Shared.with_mutex(c.store) { mut s =>
+        s.advance(id, run, chapter, piece.next_offset, share, audio, .Some(record.revision))?
+    }
+    std.sync.Shared.with_mutex(c.state) { mut st => st.publish(updated) }
+    Observer.changed()
+    true
+}
+
+/// Tries synthesis up to twice while not cancelled, rejecting empty results.
+priv fn attempt_synthesize(book_id: str, piece: RenderPiece, cancel: CancelFlag) -> Option<Vec<u8>> needs { Synthesizer } {
+    let tries: u64 = 0
+    while tries < 2 && !cancel.is_cancelled() {
+        let res = try Synthesizer.synthesize(book_id, piece, cancel)
+        if res is .Ok(data) && !data.is_empty() {
+            if cancel.is_cancelled() { return .None }
+            return .Some(move data)
+        }
+        tries += 1
+    }
+    .None
+}

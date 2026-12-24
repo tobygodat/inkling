@@ -1,0 +1,298 @@
+/// Durable whole-book audio rendering types and service contracts.
+/// Ported from `apple/InklingCore/Sources/InklingCore/BookRender.swift`.
+namespace rendering
+
+/// Default per-device cap on all rendered book audio together (4 GiB; Kokoro WAVs run ~173 MB/hour).
+pub const DEFAULT_LIMIT_BYTES: i64 = 4_294_967_296
+
+/// Default free disk space always left untouched on the volume (2 GiB).
+pub const DEFAULT_RESERVE_BYTES: i64 = 2_147_483_648
+
+/// Default interval between disk-space rechecks when holding for storage (60 seconds).
+pub const DEFAULT_RECHECK_MS: u64 = 60_000
+
+/// Size of the raw SHA-256 prefix at the start of every stored audio segment file.
+pub const SHA256_BYTE_COUNT: u64 = 32
+
+/// Default book-audio directory under the app's data dir (`InklingBookAudio/v1`).
+pub fn default_directory(base_dir: str) -> str {
+    std.path.join(base_dir, "InklingBookAudio/v1")
+}
+
+/// Lowercase hex SHA-256 of UTF-8 `text`, matching Swift's `BookRenderStore.hash(_:)`.
+pub fn hash_text(text: str) -> str needs { host.Hash } {
+    host.sha256_hex(std.bytes.of_str(text).view_of())
+}
+
+/// Mirrors `ProcessInfo.ThermalState`.
+@derive(Copy, Eq, Show)
+pub enum ThermalState {
+    Nominal
+    Fair
+    Serious
+    Critical
+}
+
+/// What the device is doing. The default holds everything until a monitor reports.
+@derive(Copy, Eq, Show)
+pub struct Conditions {
+    pub external_power: bool = false
+    pub low_power_mode: bool = false
+    pub thermal_state: ThermalState = .Nominal
+}
+
+/// The hold reason imposed by device power/thermal conditions, if any.
+pub fn Conditions.wait_reason(c: Conditions) -> Option<RenderWait> {
+    if !c.external_power { return .Some(.Power) }
+    if c.low_power_mode { return .Some(.LowPowerMode) }
+    if c.thermal_state == .Serious || c.thermal_state == .Critical {
+        return .Some(.Heat)
+    }
+    .None
+}
+
+/// Why a render is holding. Each clears without the reader doing anything, except `Limit`.
+@derive(Copy, Eq, Show)
+pub enum RenderWait {
+    Power
+    LowPowerMode
+    Heat
+    /// The device is nearly full.
+    Storage
+    /// Book audio has reached its own cap. Removing a book makes room.
+    Limit
+    /// The app isn't active and has no background time.
+    Inactive
+    /// The synthesizer is serving the current page or a voice preview.
+    Listening
+}
+
+@derive(Copy, Eq, Show)
+pub enum RenderFailure {
+    /// A segment failed twice.
+    Synthesis
+    /// The book couldn't be opened. Tried again at the next launch or resume.
+    Unavailable
+    /// The source gave a segment that doesn't move forward.
+    Source
+    /// The audio folder couldn't be read or written.
+    Storage
+}
+
+@derive(Copy, Eq, Show)
+pub enum RenderState {
+    /// Behind another book, or about to start.
+    Queued
+    Rendering
+    Waiting(RenderWait)
+    Paused
+    Finished
+    /// The audio is from another text or voice. `start` replaces it.
+    Stale
+    Failed(RenderFailure)
+}
+
+@derive(Copy, Show)
+pub struct RenderStatus {
+    pub state: RenderState
+    pub finished_chapters: u64
+    pub chapter_count: u64
+    /// 0 to 1, by chapter, and within the chapter when the source gives its length.
+    pub fraction: f64
+    /// Disk space this book's audio takes.
+    pub bytes: i64
+}
+
+/// Metadata identifying one book and its current narration configuration.
+@derive(Eq, Show)
+pub struct BookInfo {
+    pub book_id: str
+    /// Changes whenever the text, the voice or the way segments are cut or spoken does.
+    pub fingerprint: str
+    pub chapter_count: u64
+}
+
+/// One segment returned by `BookSource.next`.
+@derive(Eq, Show)
+pub struct RenderPiece {
+    /// Names the audio exactly. Playback must look it up with the same key.
+    pub key: str
+    pub next_offset: u64
+    /// `false` for a passage only the system voice can read, which is left for playback.
+    pub needs_synthesis: bool = true
+    /// Opaque payload forwarded from `BookSource.next` to `Synthesizer.synthesize`.
+    /// Never written to disk by `rendering`.
+    pub payload: str = ""
+}
+
+/// Failure reported by `Synthesizer.synthesize`.
+@derive(Eq, Show)
+pub struct SynthError {
+    pub message: str = ""
+}
+
+/// Failure reported by `Store` operations.
+@derive(Eq, Show)
+pub enum StoreError {
+    /// Total book audio reached `limit`.
+    FullLimit
+    /// Volume free space fell below `reserve` or a write hit ENOSPC.
+    FullDisk
+    /// Underlying filesystem error.
+    Io { err: std.sys.IoError }
+}
+
+/// Shared cancellation flag passed to `Synthesizer.synthesize` so in-flight work can abort early.
+pub struct CancelFlag {
+    priv flag: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn CancelFlag.new() -> CancelFlag {
+    CancelFlag { flag: std.sync.Shared.new_atomic(false) }
+}
+
+pub fn CancelFlag.share(c: CancelFlag) -> CancelFlag {
+    CancelFlag { flag: c.flag.share() }
+}
+
+pub fn CancelFlag.cancel(c: CancelFlag) {
+    c.flag.with { a => a.store(true, std.sync.Ordering.Release) }
+}
+
+pub fn CancelFlag.is_cancelled(c: CancelFlag) -> bool {
+    c.flag.with { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+pub fn CancelFlag.close(move c: CancelFlag) {
+    std.sync.Shared.release_atomic(move c.flag)
+}
+
+/// Configuration for `Store` and `Coordinator`.
+@derive(Eq, Show)
+pub struct Config {
+    pub directory: str
+    /// Maximum total bytes across all books' stored audio.
+    pub limit: i64 = DEFAULT_LIMIT_BYTES
+    /// Minimum free bytes kept on the volume.
+    pub reserve: i64 = DEFAULT_RESERVE_BYTES
+    /// Milliseconds between disk-space rechecks while holding on `RenderWait.Storage`.
+    pub recheck_ms: u64 = DEFAULT_RECHECK_MS
+}
+
+// ---------------------------------------------------------------------------
+// Services
+// ---------------------------------------------------------------------------
+
+/// One book's words, cut into the segments playback reads. The coordinator asks for one at a time
+/// and never holds the book.
+pub shareable service BookSource {
+    /// Opens a book by ID after a launch or when starting work; `None` if unavailable now.
+    fn open(book_id: str) -> Option<u64>;
+    /// Releases a handle returned by `open`. Always called once per `Some(handle)`.
+    fn close(handle: u64) {}
+    /// Current book metadata (checked before each segment for fingerprint changes).
+    fn info(handle: u64) -> Option<BookInfo>;
+    /// The first segment at or after a UTF-16 offset, or `None` at the end of the chapter.
+    fn next(handle: u64, chapter: u64, offset: u64) -> Option<RenderPiece>;
+    /// The chapter's UTF-16 length, for smoother progress. Optional: without it progress moves a
+    /// chapter at a time.
+    fn chapter_length(handle: u64, chapter: u64) -> Option<u64> { .None }
+}
+
+/// Synthesizes one segment's audio bytes off the main thread.
+pub shareable service Synthesizer {
+    fn synthesize(book_id: str, piece: RenderPiece, cancel: CancelFlag) -> Vec<u8> fails { SynthError };
+}
+
+/// Volume free-space query and Apple storage attributes (backup exclusion and iOS protection).
+pub shareable service Storage {
+    /// Available bytes on the volume containing `path`, or `None` when the disk won't say.
+    fn free_space(path: str) -> Option<i64>;
+    /// Marks `path` excluded from backups (e.g. `NSURLIsExcludedFromBackupKey`).
+    fn exclude_from_backup(path: str) fails { std.sys.IoError } {}
+    /// Applies platform directory protection (e.g. iOS `completeUntilFirstUserAuthentication`).
+    fn protect_directory(path: str) fails { std.sys.IoError } {}
+}
+
+/// Supplies uppercase RFC 4122 UUID strings (`8-4-4-4-12`) for run IDs and scratch file names.
+/// Matches Swift's `UUID().uuidString` so manifests cross-read cleanly.
+pub shareable service RunIds {
+    fn next_uuid() -> str;
+}
+
+/// Optional UI notification hook called whenever coordinator state changes (e.g. progress,
+/// pause, finish, failure, or wait reason change). Defaults to a no-op so callers that poll
+/// `status` or `state_version` don't have to provide it.
+pub shareable service Observer default NoopObserver {
+    fn changed() {}
+}
+
+pub layer NoopObserver: Observer {}
+
+/// Formats 16 bytes as an uppercase RFC 4122 v4 UUID (`XXXXXXXX-XXXX-4XXX-YXXX-XXXXXXXXXXXX`).
+pub fn format_uuid_v4(mut bytes: [u8; 16]) -> str {
+    bytes[6] = (bytes[6] & 0x0Fu8) | 0x40u8
+    bytes[8] = (bytes[8] & 0x3Fu8) | 0x80u8
+    let hex: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+    ]
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    while i < 16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte('-')
+        }
+        let b = bytes[i]
+        out.push_byte(hex[((b >> 4u8) & 0x0Fu8).to_u64()])
+        out.push_byte(hex[(b & 0x0Fu8).to_u64()])
+        i += 1
+    }
+    out.finish()
+}
+
+/// Storage layer returning a constant free-space answer (no-op backup/protection hooks).
+pub layer FixedStorage(free: Option<i64>): Storage {
+    fn free_space(_path: str) -> Option<i64> { free }
+}
+
+/// Storage layer backed by a shared mutable free-space cell for tests.
+pub layer SharedStorage(free: std.sync.Shared<std.sync.Mutex<Option<i64>>>): Storage {
+    fn free_space(_path: str) -> Option<i64> {
+        std.sync.Shared.with_mutex(free) { v => v }
+    }
+}
+
+/// Deterministic valid v4 UUID generator for tests and reproducible fixtures.
+pub layer SeqRunIds(counter: std.sync.Shared<std.sync.Mutex<u64>>): RunIds {
+    fn next_uuid() -> str {
+        let n = std.sync.Shared.with_mutex(counter) { mut c =>
+            c += 1
+            c
+        }
+        let bytes = [0u8; 16]
+        bytes[8] = ((n >> 56u64) & 0xFFu64).to_u8()
+        bytes[9] = ((n >> 48u64) & 0xFFu64).to_u8()
+        bytes[10] = ((n >> 40u64) & 0xFFu64).to_u8()
+        bytes[11] = ((n >> 32u64) & 0xFFu64).to_u8()
+        bytes[12] = ((n >> 24u64) & 0xFFu64).to_u8()
+        bytes[13] = ((n >> 16u64) & 0xFFu64).to_u8()
+        bytes[14] = ((n >> 8u64) & 0xFFu64).to_u8()
+        bytes[15] = (n & 0xFFu64).to_u8()
+        format_uuid_v4(mut bytes)
+    }
+}
+
+/// Random v4 UUID generator backed by `std.sys.Random`.
+pub layer RandomRunIds: RunIds needs { std.sys.Random } {
+    fn next_uuid() -> str {
+        let raw = try { std.sys.Random.bytes(16)? } catch { _ => Vec.zeroed_u8(16) }
+        let bytes = [0u8; 16]
+        let i: u64 = 0
+        while i < 16 && i < raw.len() {
+            bytes[i] = raw[i]
+            i += 1
+        }
+        format_uuid_v4(mut bytes)
+    }
+}
