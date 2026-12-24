@@ -28,8 +28,8 @@ extension PhoneSnapshots {
                     Finger.taps(pair, apart: 0.12, in: self)
                     usleep(800_000)
                 }
-                // Drawn back halfway, then pushed in again.
-                Finger.send([.drag([(on(0.02, 0.5), 0), (on(0.7, 0.5), 0.3), (on(0.1, 0.5), 0.6)])], in: self)
+                // Drawn back partway and let go at rest, so the page comes back.
+                norm(0.15, 0.5).press(forDuration: 0.02, thenDragTo: norm(0.5, 0.5), withVelocity: 700, thenHoldForDuration: 0.2)
                 usleep(700_000)
             }
             shown(appearance)
