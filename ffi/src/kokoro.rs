@@ -6,7 +6,11 @@ use sound::wav;
 use std::sync::{Arc, Mutex};
 
 use loqui_g2p::{Dialect, G2p, OovFallback};
-use ort::{ep, session::Session, value::Tensor};
+use ort::{
+    ep,
+    session::{RunOptions, Session},
+    value::Tensor,
+};
 
 use crate::InklingError;
 
@@ -42,13 +46,14 @@ impl Kokoro {
             .with_telemetry(false)
             .build()
             .map_err(unavailable)?;
-        // The Apple binary includes Core ML. Keep inference on the CPU for predictable
-        // background playback and release large variable-size buffers between sentences.
+        // The Apple binary includes Core ML. Keep inference on the CPU for
+        // background playback. Reuse a single arena for the acoustic model's
+        // temporary tensors, whose sizes vary with every sentence.
         let session = Session::builder(&env)
             .map_err(unavailable)?
             .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
             .map_err(unavailable)?
-            .with_execution_providers([ep::CPU::default().with_arena_allocator(false).build()])
+            .with_execution_providers([ep::CPU::default().with_arena_allocator(true).build()])
             .map_err(unavailable)?
             .with_intra_threads(3)
             .map_err(unavailable)?
@@ -79,9 +84,15 @@ impl Kokoro {
         let style = Tensor::from_array(([1, 256], style)).map_err(unavailable)?;
         let speed = Tensor::from_array(([1], vec![0.96 * delivery.pace.clamp(0.88, 1.12)]))
             .map_err(unavailable)?;
+        // Release unused arena regions at the end of this run. Holding on to
+        // the largest buffers for the whole chapter is expensive on a phone.
+        let mut options = RunOptions::new().map_err(unavailable)?;
+        options
+            .set("memory.enable_memory_arena_shrinkage", "cpu:0")
+            .map_err(unavailable)?;
         let mut session = self.session.lock().map_err(unavailable)?;
         let outputs = session
-            .run(ort::inputs![input, style, speed])
+            .run_with_options(ort::inputs![input, style, speed], &options)
             .map_err(unavailable)?;
         let (_, samples) = outputs[0]
             .try_extract_tensor::<f32>()
