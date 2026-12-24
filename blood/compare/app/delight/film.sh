@@ -226,7 +226,11 @@ int main(int argc, char **argv) {
 OBJC
   xcrun -sdk iphonesimulator clang -target "$(uname -m)-apple-ios17.0-simulator" "$temp/still.m" -o "$temp/still"
   codesign -s - "$temp/still" 2>/dev/null || true
-  xcrun simctl spawn "$udid" "$temp/still" || { echo "Reduce Motion did not turn on" >&2; exit 1; }
+  # It can land after the check. Leaving it on would film the next run on this simulator still.
+  xcrun simctl spawn "$udid" "$temp/still" || { sleep 1; xcrun simctl spawn "$udid" "$temp/still"; } || {
+    xcrun simctl spawn "$udid" "$temp/still" off || true
+    echo "Reduce Motion did not turn on" >&2; exit 1
+  }
   # First boot writes 0 again at a time of its own, and a running process does not
   # see that. A new one looks every second until the simulator goes.
   (while xcrun simctl spawn "$udid" "$temp/still"; do sleep 1; done) >/dev/null 2>&1 &
