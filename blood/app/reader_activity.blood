@@ -199,6 +199,7 @@ pub fn reader_activity_form(f:Form) -> f64 needs { native.Apple } {
     let w=f.w
     let host=if value(db,"pin")>0.0 { node(db,"shortcut") } else { top(root) }
     if node(db,"reader.activityHost")!=host {
+        reader_drop(db,"motion.dayMarker")
         native.put(db,"reader.activityHost",host)
         save(db,"reader.week",0.0)
         save(db,"reader.day",6.0)
@@ -249,22 +250,39 @@ pub fn reader_activity_form(f:Form) -> f64 needs { native.Apple } {
     }
     y+=12.0
     let chart_w=std.f64.max(308.0,inner)
+    let first=node(db,"motion.dayMarker")==native.nil()
+    let still=value(db,"reduced")!=0.0
+    let old_chart=frame_of(node(db,"reader.chart"))
     let chart=box(db,f.doc,"reader.chart")
     native.fill(chart,p.ground,0.0)
     place(chart,20.0,y,chart_w,148.0)
+    if !first && old_chart.y!=y {
+        if still { native.fade(chart,0.15) }
+        else { native.settle(native.get(chart,c"layer"),"position.y",old_chart.y-y,0.30) }
+    }
     let pan=native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIPanGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),root,native.Apple.sel(c"readerActivityItem:")))
     native.set(chart,c"addGestureRecognizer:",pan)
     let peak=std.f64.max(60.0,value(db,"reader.peak"))
     let bar_h=102.0f64
     if goal>0 {
+        let old_rule=node(db,"reader.goalRule")
         let rule=box(db,chart,"reader.goalRule")
         native.set(rule,c"setUserInteractionEnabled:",native.nil())
         place(rule,0.0,bar_h*(1.0-goal.to_f64()*60.0/peak),chart_w,1.0)
         activity_dashes(rule,chart_w,p.muted)
-    }
+        if !first {
+            if old_rule==native.nil() || still { native.fade(rule,0.15) }
+            else { native.settle(native.get(rule,c"layer"),"position.y",frame_of(old_rule).y-frame_of(rule).y,0.30) }
+        }
+    } else { reader_drop(db,"reader.goalRule") }
     let day=value(db,"reader.day").to_u64()
     let cell=chart_w/7.0
     let letter_pt=std.f64.min(small_pt,17.0)
+    let dot=if first { box(db,chart,"motion.dayMarker") } else { node(db,"motion.dayMarker") }
+    if !first { native.add(chart,dot) }
+    native.fill(dot,native.navigation(p),15.5)
+    native.set(dot,c"setUserInteractionEnabled:",native.nil())
+    day_marker(db,cell,day,first)
     for i in 0u64..7 {
         let active=i==day
         let seconds=value(db,"reader.day$i")
@@ -278,15 +296,21 @@ pub fn reader_activity_form(f:Form) -> f64 needs { native.Apple } {
         native.put(db,"reader.dayBtn$i",b)
         let track=native.box(b,native.frame((cell-15.0)/2.0,0.0,15.0,bar_h),p.segment,7.5)
         native.set(track,c"setUserInteractionEnabled:",native.nil())
-        if seconds>0.0 {
-            let bh=std.f64.max(5.0,seconds/peak*bar_h)
+        let bh=if seconds>0.0 { std.f64.max(5.0,seconds/peak*bar_h) } else { 0.0 }
+        let previous=value(db,"motion.bar$i")
+        save(db,"motion.bar$i",bh)
+        if bh>0.0 || (!first && previous>0.0) {
             let fill=native.box(track,native.frame(0.0,bar_h-bh,15.0,bh),native.progress(p),std.f64.min(7.5,bh/2.0))
             native.set(fill,c"setUserInteractionEnabled:",native.nil())
+            if !first && previous!=bh {
+                if still { native.fade(track,0.15) }
+                else {
+                    let layer=native.get(fill,c"layer")
+                    native.settle(layer,"bounds.size.height",previous-bh,0.30)
+                    native.settle(layer,"position.y",(bh-previous)/2.0,0.30)
+                }
+            }
         }
-        let dot=native.box(b,native.frame((cell-31.0)/2.0,bar_h+8.0,31.0,31.0),native.navigation(p),15.5)
-        native.set(dot,c"setUserInteractionEnabled:",native.nil())
-        hidden(dot,!active)
-        native.put(db,"reader.dayDot$i",dot)
         let letter=reader_text_label(b,native.frame((cell-31.0)/2.0,bar_h+8.0,31.0,31.0),native.text(node(db,"reader.EEEEE$i")),"Inter-SemiBold",letter_pt,if active { p.ground } else { p.muted },1,1)
         native.set(letter,c"setIsAccessibilityElement:",native.nil())
         native.put(db,"reader.dayLbl$i",letter)
@@ -302,6 +326,7 @@ pub fn reader_activity_form(f:Form) -> f64 needs { native.Apple } {
         let x=if large { 20.0 } else { 20.0+(col_w+8.0)*i.to_f64() }
         let (mv,vs)=activity_text(f.doc,x,y,col_w,values[i],"SourceSerif4-Semibold+digits",title_pt,p.ink,0)
         let (mt,ts)=activity_text(f.doc,x,y+vs.h+4.0,col_w,titles[i],"Inter-Regular",small_pt,p.muted,0)
+        number_change(db,mv,"activity$i")
         native.set(mv,c"setIsAccessibilityElement:",native.nil())
         native.set(mt,c"setAccessibilityLabel:",native.string("${values[i]}, ${titles[i]}"))
         let h=vs.h+4.0+ts.h
@@ -325,6 +350,7 @@ pub fn reader_activity_form(f:Form) -> f64 needs { native.Apple } {
     let dt=reader_text_label(f.doc,native.frame(w/2.0,y+drop,w/2.0-20.0,time_h),time,"Inter-Medium+digits",body_pt,p.ink,1,2)
     native.identify(dt,"activity-time",time)
     native.put(db,"reader.dayTime",dt)
+    number_change(db,dt,"dayTime")
     if met {
         let mark=native.view(.Image,native.frame(0.0,0.0,20.0,20.0))
         native.set(mark,c"setImage:",reader_symbol("checkmark.circle.fill","Inter-Regular",body_pt))
@@ -497,13 +523,14 @@ pub fn reader_activity_item(root:native.Obj,sender:native.Obj) needs { native.Ap
             for i in 0u64..7 {
                 let active=i==idx
                 native.set(node(db,"reader.dayBtn$i"),c"setSelected:",native.num(if active { 1 } else { 0 }))
-                hidden(node(db,"reader.dayDot$i"),!active)
                 native.set(node(db,"reader.dayLbl$i"),c"setTextColor:",native.color(if active { p.ground } else { p.muted }))
             }
+            day_marker(db,cw/7.0,idx,false)
             let d_sec=value(db,"reader.day$idx")
             let dur=reading_duration(d_sec)
             let dt=node(db,"reader.dayTime")
             text(dt,native.string(dur))
+            number_change(db,dt,"dayTime")
             native.identify(dt,"activity-time",dur)
         }
         if state==3 { activity_redraw(root) }
@@ -601,4 +628,15 @@ test "reading sessions split across local midnight in west and half-hour zones a
         assert std.f64.abs(reloaded.seconds_for("book-a") - 75.0) < 0.01
         assert std.f64.abs(reloaded.seconds_for("book-b") - 20.0) < 0.01
     }
+}
+
+priv fn day_marker(db:native.Obj,cell:f64,index:u64,first:bool) needs { native.Apple } {
+    let dot=node(db,"motion.dayMarker")
+    let old=frame_of(dot)
+    let x=cell*(index.to_f64()+0.5)-15.5
+    place(dot,x,110.0,31.0,31.0)
+    if first || old.x==x { return }
+    if value(db,"reduced")!=0.0 { native.fade(dot,0.15) }
+    else { native.settle(native.get(dot,c"layer"),"position.x",old.x-x,0.30) }
+    if enabled("inkling.tabHaptics") { let _=native.get(native.make(c"UISelectionFeedbackGenerator"),c"selectionChanged") }
 }
