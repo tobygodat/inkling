@@ -46,6 +46,8 @@ pub fn shortcut_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palet
     let pin = value(db,"pin").to_u64()
     let panel = node(db,"shortcut")
     hidden(panel,pin == 0)
+    // The list stays behind a pinned page. VoiceOver must not read both.
+    native.set(node(db,"list"),c"setAccessibilityElementsHidden:",native.num(if pin == 0 { 0 } else { 1 }))
     if pin == 0 { return }
     let key = native.text(node(db,"pin$pin"))
     let (title,_,_) = shortcut(key)
@@ -93,6 +95,7 @@ pub fn switch_tab(root: native.Obj, tag: u64) needs { Library, Settings, native.
         Settings.load(db,directory(db))
         let page = if next == old && value(db,"pin") == 0.0 { 0.0 } else { value(db,"page$next") }
         save(db,"page",page)
+        save(db,"motion.stood",page)
         save(db,"selection",value(db,"selection$next"))
         save(db,"target",page)
         save(db,"searching",value(db,"searching$next"))
@@ -101,6 +104,7 @@ pub fn switch_tab(root: native.Obj, tag: u64) needs { Library, Settings, native.
     } else if tag >= 64 && tag <= 66 {
         save(db,"pin",(tag-60).to_f64())
         save(db,"page",0.0)
+        save(db,"motion.stood",0.0)
         save(db,"target",0.0)
     }
 }
@@ -115,6 +119,7 @@ pub fn dock_drag(root: native.Obj, gesture: native.Obj) needs { Library, Setting
     let point = native.Apple.point(gesture,native.Apple.sel(c"locationInView:"),bar)
     let delta = native.Apple.point(gesture,native.Apple.sel(c"translationInView:"),bar)
     if state == 1 {
+        haptics_ready()
         let ask = std.f64.abs(point.w-delta.w-width/2.0) < 32.0
         save(db,"scrubbing",if ask { -2.0 } else { 0.0 })
         save(db,"preview",0.0)
@@ -133,7 +138,12 @@ pub fn dock_drag(root: native.Obj, gesture: native.Obj) needs { Library, Setting
         return
     }
     if dy >= 72.0 || (phase == 0.0 && dy > 1.15*dx) || state > 3 { phase = -1.0 }
-    if phase == 0.0 && dx > 1.15*dy { phase = 1.0 }
+    if phase == 0.0 && dx > 1.15*dy {
+        phase = 1.0
+        // The finger is sliding along the bar now, not pressing one tab.
+        let pressed = node(db,"motion.pressed")
+        if pressed!=native.nil() { press_control(root,pressed,false) }
+    }
     save(db,"scrubbing",phase)
     if phase < 0.0 {
         if value(db,"motion.title")!=0.0 {
@@ -162,9 +172,7 @@ pub fn dock_drag(root: native.Obj, gesture: native.Obj) needs { Library, Setting
         nearest = previous-1
     }
     let active = if sample { value(db,"profile.sample") } else if value(db,"pin") > 0.0 { value(db,"pin") } else { value(db,"tab") }
-    if nearest != (if previous>0 { previous-1 } else { active.to_u64() }) && enabled("inkling.tabHaptics") {
-        let _ = native.get(native.make(c"UISelectionFeedbackGenerator"),c"selectionChanged")
-    }
+    if nearest != (if previous>0 { previous-1 } else { active.to_u64() }) { tick_feel() }
     save(db,"preview",(nearest+1).to_f64())
     if state == 3 {
         dock_lift(db,bar,0.0,nearest,false)
