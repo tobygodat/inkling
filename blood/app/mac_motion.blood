@@ -168,6 +168,38 @@ priv fn mac_picture(view:native.Obj,r:native.Rect) -> native.Obj needs { native.
     over
 }
 
+/// A picture of the part of a view that shows, put in a layer that stands at `at` in `view`.
+priv fn mac_put(layer:native.Obj,part:native.Obj,view:native.Obj,at:native.Rect) needs { native.Apple } {
+    let r=native.Apple.bounds(part,native.Apple.sel(c"visibleRect"))
+    let shown=native.Apple.d(part,native.Apple.sel(c"alphaValue"))
+    if r.w*r.h<1.0 || native.get(part,c"isHidden").bits()!=0 || shown==0.0 { return }
+    let image=mac_pixels(part,r)
+    if image==native.nil() { return }
+    let to=native.Apple.sel(c"convertPoint:toView:")
+    let a=native.Apple.convert_point(part,to,native.Size { w:r.x,h:r.y },view)
+    let b=native.Apple.convert_point(part,to,native.Size { w:r.x,h:r.y+r.h },view)
+    let _=native.Apple.rect(image,native.Apple.sel(c"setFrame:"),native.frame(a.w-at.x,std.f64.min(a.h,b.h)-at.y,r.w,r.h))
+    native.Apple.float_value(image,native.Apple.sel(c"setOpacity:"),shown.to_f32())
+    native.set(layer,c"addSublayer:",image)
+}
+
+/// The reading page's text over a plain layer of its paper. Filling the page with
+/// the paper, once for every view under the text, costs far more than the words.
+priv fn mac_words(view:native.Obj,paper:native.Obj,reader:native.Obj) -> native.Obj needs { native.Apple } {
+    if native.text_range(reader,c"selectedRange").length>0 { return mac_pixels(paper,bounds(paper)) }
+    let text=native.make(c"CALayer")
+    let page=frame_of(paper)
+    native.set(text,c"setBackgroundColor:",native.get(native.get(paper,c"backgroundColor"),c"CGColor"))
+    let groups=native.get(reader,c"subviews")
+    for g in 0u64..native.get(groups,c"count").bits() {
+        let group=native.send(groups,c"objectAtIndex:",native.num(g))
+        if native.get(native.get(group,c"subviews"),c"count").bits()!=0 { mac_put(text,group,view,page) }
+    }
+    let bar=native.get(paper,c"verticalScroller")
+    if bar!=native.nil() { mac_put(text,bar,view,page) }
+    text
+}
+
 /// The same for the reading page, in the parts it is made of. Drawn whole,
 /// every round button and clear fade costs a blend of the entire page, and a
 /// photo is scaled in software.
@@ -182,10 +214,24 @@ priv fn mac_page(db:native.Obj) -> native.Obj needs { native.Apple } {
     let found=reader_shown_pictures(db)
     let mark=native.Apple.sel(c"readerPicture")
     for (picture,_) in found.view_of() { save(native.Apple.associated(picture,mark),"reader.aside",1.0) }
-    let text=mac_pixels(paper,bounds(paper))
+    let text=mac_words(view,paper,reader)
     for (picture,_) in found.view_of() { save(native.Apple.associated(picture,mark),"reader.aside",0.0) }
-    let head=native.frame(0.0,page.h,r.w,r.h-page.h)
+    // The line that shows how far you have read runs the width of the page. The controls do not.
+    let line=node(db,"reader.progress")
+    let host=node(db,"reader.progressHost")
+    let head=native.frame(r.w,page.h,0.0,r.h-page.h)
+    let parts=native.get(view,c"subviews")
+    for i in 0u64..native.get(parts,c"count").bits() {
+        let part=native.send(parts,c"objectAtIndex:",native.num(i))
+        let b=frame_of(part)
+        if part==host || b.y<page.h || native.get(part,c"isHidden").bits()!=0 { continue }
+        head.x=std.f64.max(0.0,std.f64.min(head.x,b.x-8.0))
+    }
+    head.w=r.w-head.x
+    let bare=native.get(host,c"isHidden").bits()!=0 || native.get(line,c"isHidden").bits()!=0
+    hidden(host,true)
     let bar=mac_pixels(view,head)
+    hidden(host,bare)
     if text==native.nil() || bar==native.nil() { return native.nil() }
     let over=pass_box(view,r)
     native.set(over,c"setAccessibilityHidden:",native.num(1))
@@ -216,6 +262,12 @@ priv fn mac_page(db:native.Obj) -> native.Obj needs { native.Apple } {
     }
     let _=native.Apple.rect(bar,native.Apple.sel(c"setFrame:"),head)
     native.set(layer,c"addSublayer:",bar)
+    let read=native.make(c"CALayer")
+    let r1=frame_of(line)
+    let _=native.Apple.rect(read,native.Apple.sel(c"setFrame:"),native.frame(r1.x,r1.y+frame_of(host).y,r1.w,r1.h))
+    native.set(read,c"setBackgroundColor:",native.get(native.get(line,c"layer"),c"backgroundColor"))
+    native.Apple.float_value(read,native.Apple.sel(c"setOpacity:"),0.55f32)
+    if !bare { native.set(layer,c"addSublayer:",read) }
     over
 }
 
