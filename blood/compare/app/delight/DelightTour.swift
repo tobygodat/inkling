@@ -32,7 +32,7 @@ extension PhoneSnapshots {
         /// Taps `element`, scrolling down to it first when large text has pushed it off the screen.
         @discardableResult func tap(_ element: XCUIElement, _ name: String) -> Bool {
             guard element.waitForExistence(timeout: 4) else { notes += "\(name): not there\n"; return false }
-            for _ in 0..<8 where !element.isHittable || element.frame.maxY > screen.height - 90 && element.frame.minY > screen.height * 0.4 && !tabs.frame.contains(element.frame) {
+            for _ in 0..<8 where !element.isHittable || tabs.exists && element.frame.maxY > tabs.frame.minY && !tabs.frame.contains(element.frame) {
                 at(0.5, 0.65).press(forDuration: 0.05, thenDragTo: at(0.5, 0.4), withVelocity: 500, thenHoldForDuration: 0.1)
                 usleep(300_000)
             }
@@ -42,7 +42,11 @@ extension PhoneSnapshots {
             return true
         }
         func press(_ id: String) -> Bool { tap(app.buttons[id].firstMatch, id) }
-        func tab(_ name: String) { tabs.buttons[name].tap(); usleep(700_000) }
+        func tab(_ name: String) {
+            guard tabs.waitForExistence(timeout: 4) else { notes += "tab \(name): not there\n"; return }
+            tabs.buttons[name].tap()
+            usleep(700_000)
+        }
         func back() { app.navigationBars.buttons.element(boundBy: 0).tap(); usleep(800_000) }
         func lower(_ name: String) {
             at(0.5, 0.75).press(forDuration: 0.05, thenDragTo: at(0.5, 0.2), withVelocity: 900, thenHoldForDuration: 0.1)
@@ -67,7 +71,7 @@ extension PhoneSnapshots {
             usleep(700_000)
             walking.press(forDuration: 1)
             still("row-menu")
-            at(0.9, 0.7).tap()
+            at(0.5, 0.95).tap()
             usleep(900_000)
         }
         if press("ask") { still("ask-list"); _ = press("ask-close") }
@@ -92,7 +96,11 @@ extension PhoneSnapshots {
                 usleep(800_000)
             }
             bars()
-            if press("place") { still("details"); lower("details-lower"); _ = press("close-reading-details") }
+            if press("place") { still("details"); lower("details-lower")
+                at(0.5, 0.3).press(forDuration: 0.05, thenDragTo: at(0.5, 0.85), withVelocity: 900, thenHoldForDuration: 0.1)
+                usleep(900_000)
+                if app.buttons["close-reading-details"].exists { _ = press("close-reading-details") }
+            }
             bars()
             if press("ask") {
                 still("ask-book")
