@@ -1,0 +1,34 @@
+name: Xcode compilation cache
+description: >-
+  Turns on Xcode's compilation cache for every xcodebuild after it, and keeps the cache between runs.
+  Xcode keys each result on the content of everything that went into it, so an entry that no longer
+  fits is missed, never misused. Only main saves, because a pull request can read main's caches and
+  main can't read a pull request's. Use it straight after the checkout, before anything is built in apple/.
+runs:
+  using: composite
+  steps:
+    - id: xcode
+      shell: bash
+      run: |
+        echo "build=$(xcodebuild -version | awk '/Build version/ { print $3 }')" >> "$GITHUB_OUTPUT"
+        # xcodebuild reads the file at XCODE_XCCONFIG_FILE over the project's own settings.
+        cat > "$RUNNER_TEMP/cache.xcconfig" <<EOF
+        COMPILATION_CACHE_ENABLE_CACHING = YES
+        COMPILATION_CACHE_CAS_PATH = $RUNNER_TEMP/xcode-cache
+        COMPILATION_CACHE_LIMIT_SIZE = 1G
+        EOF
+        echo "XCODE_XCCONFIG_FILE=$RUNNER_TEMP/cache.xcconfig" >> "$GITHUB_ENV"
+
+    - if: github.ref == 'refs/heads/main'
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/xcode-cache
+        key: xcode-${{ github.job }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('apple/**', 'ffi/**', 'core/src/**', 'books/src/**', 'sync/src/**') }}
+        restore-keys: xcode-${{ github.job }}-${{ steps.xcode.outputs.build }}-
+
+    - if: github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/xcode-cache
+        key: xcode-${{ github.job }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('apple/**', 'ffi/**', 'core/src/**', 'books/src/**', 'sync/src/**') }}
+        restore-keys: xcode-${{ github.job }}-${{ steps.xcode.outputs.build }}-
