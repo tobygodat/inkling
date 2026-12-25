@@ -149,6 +149,26 @@ priv fn vs_pill(root: native.Obj, parent: native.Obj, r: native.Rect, title: str
     b
 }
 
+/// Larger words and their value in a row, the value under them once both don't fit. Returns the row's height.
+priv fn vs_row_words(parent: native.Obj, x: f64, y: f64, w: f64, title: str, detail: str, pt: f64, p: native.Palette) -> f64 needs { native.Apple } {
+    let name = vs_label(parent, native.frame(x, y, w, 22.0), title, "Inter-Regular", pt, p.ink, 0, 0)
+    let value = vs_label(parent, native.frame(x, y, w, 22.0), detail, "Inter-Regular", pt, p.muted, 0, 0)
+    for v in [name, value] { native.set(v, c"setUserInteractionEnabled:", native.nil()) }
+    let vw = if detail.is_empty() { 0.0 } else { words_width(value) + 1.0 }
+    let nh = words_height(name, w)
+    if words_width(name) + 8.0 + vw <= w || detail.is_empty() {
+        let h = std.f64.max(TOUCH, nh + 16.0)
+        place(name, x, y, w - vw, h)
+        place(value, x + w - vw, y, vw, h)
+        return h
+    }
+    let vh = words_height(value, w)
+    let h = nh + 4.0 + vh + 20.0
+    place(name, x, y + 10.0, w, nh)
+    place(value, x, y + 14.0 + nh, w, vh)
+    h
+}
+
 /// A button with a line to itself grows with its words. Returns its height.
 priv fn vs_own_line(b: native.Obj, w: f64) -> f64 needs { native.Apple } {
     let r = frame_of(b)
@@ -397,7 +417,7 @@ priv fn voice_fill_overview(root: native.Obj, page: native.Obj, p: native.Palett
     let phone = native.phone()
     let pad = if phone { 20.0 } else { 18.0 }
     let inner_w = w - pad * 2.0
-    let row_h = if phone { TOUCH } else { 36.0 }
+    let row_h = if phone { std.f64.max(TOUCH, vs_line(22.0)) } else { 36.0 }
     let body_pt = if phone { 15.0 } else { 14.0 }
     let small_pt = if phone { 13.0 } else { 12.5 }
     let y = y0
@@ -424,7 +444,7 @@ priv fn voice_fill_overview(root: native.Obj, page: native.Obj, p: native.Palett
     y += row_h + 6.0
 
     // Speed stepper row
-    let speed_name = vs_label(page, native.frame(pad, y + (row_h - 22.0) / 2.0, 90.0, 22.0), "Speed", "Inter-Regular", body_pt, p.ink, 1, 0)
+    let speed_name = vs_label(page, native.frame(pad, y + (row_h - 22.0) / 2.0, if large_type() { inner_w - 162.0 } else { 90.0 }, 22.0), "Speed", "Inter-Regular", body_pt, p.ink, 1, 0)
     let speed = voice_speed(db)
     adjusts(root, speed_name, "Speed", voice_speed_text(db), if speed > 0.751 { 326 } else { 0 }, if speed < 1.999 { 327 } else { 0 })
     let step_w = if phone { 92.0 } else { 78.0 }
@@ -490,6 +510,7 @@ priv fn voice_fill_overview(root: native.Obj, page: native.Obj, p: native.Palett
     for i in 0u64..rows_title.len() {
         let b = native.view(.Button, native.frame(pad, y, inner_w, nav_h))
         native.add(page, b)
+        let nav_h = if large_type() { vs_row_words(b, 32.0, 0.0, inner_w - 52.0, rows_title[i], rows_val[i], body_pt, p) } else { nav_h }
         vs_place(b, pad, y, inner_w, nav_h)
         native.action(b, root, c"act:")
         native.set(b, c"setTag:", native.num(rows_tag[i]))
@@ -523,6 +544,7 @@ priv fn voice_fill_overview(root: native.Obj, page: native.Obj, p: native.Palett
             native.add(b, chev)
             vs_place(chev, inner_w - 14.0, (nav_h - 14.0) / 2.0, 14.0, 14.0)
         }
+        if large_type() { y += nav_h; continue }
         let tl = vs_label(b, native.frame(32.0, (nav_h - 22.0) / 2.0, inner_w - 174.0, 22.0), rows_title[i], "Inter-Regular", body_pt, p.ink, 1, 0)
         let vl = vs_label(b, native.frame(inner_w - 134.0, (nav_h - 22.0) / 2.0, 114.0, 22.0), rows_val[i], "Inter-Regular", body_pt, p.muted, 1, 2)
         if phone { native.set(tl, c"setUserInteractionEnabled:", native.nil()); native.set(vl, c"setUserInteractionEnabled:", native.nil()) }
@@ -712,8 +734,14 @@ priv fn voice_fill_cast(root: native.Obj, page: native.Obj, p: native.Palette, w
     if phone {
         let sw = native.make(c"UISwitch")
         let kb = bounds(sw)
-        let _ = vs_label(page, native.frame(pad, y + (row_h - 22.0) / 2.0, inner_w - kb.w - 12.0, 22.0),
-            "Use a cast for this book", "Inter-Regular", body_pt, p.ink, 1, 0)
+        let name = vs_label(page, native.frame(pad, y + (row_h - 22.0) / 2.0, inner_w - kb.w - 12.0, 22.0),
+            "Use a cast for this book", "Inter-Regular", body_pt, p.ink, if large_type() { 0 } else { 1 }, 0)
+        // The switch goes under the words once they need its room.
+        let under = 0.0f64
+        if large_type() && words_width(name) > inner_w - kb.w - 12.0 {
+            under = words_height(name, inner_w) + 8.0
+            place(name, pad, y, inner_w, under - 8.0)
+        } else if large_type() { place(name, pad, y, inner_w - kb.w - 12.0, row_h) }
         native.set(sw, c"setTag:", native.num(340))
         native.set(sw, c"setOn:", native.num(if enabled { 1 } else { 0 }))
         native.set(sw, c"setOnTintColor:", native.switch_tint(p))
@@ -721,7 +749,8 @@ priv fn voice_fill_cast(root: native.Obj, page: native.Obj, p: native.Palette, w
         native.identify(sw, "use-cast", "Use a cast for this book")
         let _ = native.msg_three(sw, native.Apple.sel(c"addTarget:action:forControlEvents:"), root, native.Apple.sel(c"act:"), native.num(4096))
         native.add(page, sw)
-        vs_place(sw, w - pad - kb.w, y + (row_h - kb.h) / 2.0, kb.w, kb.h)
+        vs_place(sw, if under > 0.0 { pad } else { w - pad - kb.w }, y + under + (row_h - kb.h) / 2.0, kb.w, kb.h)
+        y += under
     } else {
         let cb = native.Apple.auto(native.msg_three(native.Apple.cls(c"NSButton"),
             native.Apple.sel(c"checkboxWithTitle:target:action:"),

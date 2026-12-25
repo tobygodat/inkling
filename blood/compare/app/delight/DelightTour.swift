@@ -155,13 +155,19 @@ extension PhoneSnapshots {
             lower("profile-lower")
             at(0.5, 0.25).press(forDuration: 0.05, thenDragTo: at(0.5, 0.9), withVelocity: .fast, thenHoldForDuration: 0)
             usleep(900_000)
-            for page in ["profile-activity", "profile-appearance", "profile-highlights", "profile-archive", "profile-newsletters", "profile-ai", "profile-sources", "profile-account"]
+            for page in ["profile-activity", "profile-appearance", "profile-highlights", "profile-archive", "profile-newsletters", "profile-provider", "profile-sources", "profile-account"]
             where app.buttons[page].exists && press(page) {
                 still(page)
-                lower("\(page)-lower")
+                if page != "profile-sources" { lower("\(page)-lower") }
+                else if press("source-add-readwise") {
+                    still("source-setup")
+                    lower("source-setup-lower")
+                    _ = press("Cancel")
+                    lower("\(page)-lower")
+                }
                 back()
             }
-            if press("hub-edit-tabs") { still("tabs"); _ = press("Done") }
+            if press("hub-edit-tabs") { still("tabs"); lower("tabs-lower"); _ = press("Done") }
             notes += "profile rows: " + app.buttons.allElementsBoundByIndex.map(\.identifier).joined(separator: ", ") + "\n"
         }
         try notes.write(to: out.appending(path: "notes.txt"), atomically: true, encoding: .utf8)
