@@ -187,6 +187,7 @@ priv fn ask_mount(root: native.Obj, host: native.Obj) needs { native.Apple } {
     let _ = tool_button(root,panel,"ask.model","ask-provider","Provider",522)
     let _ = tool_button(root,panel,"ask.provider","ask-add-key","Add key…",508)
     let _ = tool_button(root,panel,"ask.chip","ask-attached","Attached",509)
+    if !native.phone() { let _ = box(db,panel,"ask.searchPlate") }
     let query = native.view(.Field,native.frame(0.0,0.0,200.0,44.0))
     native.add(extras,query)
     native.put(db,"ask.search",query)
@@ -484,11 +485,10 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
             if node(db,"loaded") == native.nil() { forget(db,"ask.current") }
             else { native.put(db,"ask.current",node(db,"loaded")) }
         }
+        let (x,width) = ask_bar_across(db,l)
         for key in ["glass","ask"] {
             hidden(node(db,key),false)
-            if !l.compact && value(db,"ask.folded") == 1.0 {
-                place(node(db,key),(l.width+page_left(db,l)-220.0)/2.0,l.height-68.0,220.0,46.0)
-            }
+            place(node(db,key),x,l.height-68.0,width,46.0)
         }
         mac_ask_bar(db,p)
         let attach = node(db,"ask.attach")
@@ -529,8 +529,7 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     let recap = !selection && phone && value(db,"ask.offset") > value(node(db,"reader.model"),"reader.prose0")
     let typing = phone && native.get(field,c"isFirstResponder").bits() != 0
     let suggestions = page && !busy && !picker && (if phone { if typing { blank } else { value(db,"ask.answered") == 0.0 } } else { adding }) && node(db,"ask.attached") == native.nil() && value(db,"review.active") == 0.0
-    let left = page_left(db,l)
-    let width = if phone { l.width } else { std.f64.min(620.0,l.width-left-32.0) }
+    let (across,width) = if phone { (0.0f64,l.width) } else { ask_across(db,l,620.0,16.0) }
     let w = width-32.0
     let bottom = if phone { l.foot+60.0 } else { l.height-14.0 }
     if !phone || !composing(field) { style(field,"Inter-Regular",if phone { l.size } else { 16.0 },p.ink) }
@@ -542,7 +541,7 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     } else { ShortcutLayout { keys: [], widths: [], stack: false, height: 44.0, fill: 32.0 } }
     let shortcuts = if !phone { 86.0 } else if plan.stack { (plan.height+4.0)*plan.keys.len().to_f64()+4.0 } else { plan.height+8.0 }
     let extra = (if attached { 48.0 } else { 0.0 }) + (if suggestions { shortcuts } else { 0.0 }) + (if problem != native.nil() && !adding { 48.0 } else { 0.0 })
-    let limit = std.f64.max(44.0,std.f64.min(390.0,bottom-(if phone { l.top } else { 40.0 })-bar-extra-16.0))
+    let limit = std.f64.max(44.0,std.f64.min(390.0,bottom-(if phone { l.top } else { 64.0 })-bar-extra-16.0))
     let scroll = node(db,"ask.transcript")
     // Only a UIScrollView has one. Asking an NSScrollView stops this pass halfway.
     let read = if phone { native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h } else { 0.0 }
@@ -562,10 +561,13 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     let held = kept || value(db,"motion.askBack") == 1.0
     save(db,"motion.askBusy",if busy { 1.0 } else { 0.0 })
     save(db,"motion.askAnswering",if answering && !fresh { 1.0 } else { 0.0 })
+    // The library is made again on every change. It opens at its top and then stays where it was scrolled to.
+    let clip = if phone { native.nil() } else { native.get(scroll,c"contentView") }
+    let passed = if picker && value(db,"motion.adding") == 2.0 { bounds(native.get(scroll,c"documentView")).h-bounds(clip).h-bounds(clip).y } else { 0.0 }
     let rows = if mode == 1.0 { 0.0 } else { transcript(root,p,w,limit,picker) }
     if kept { rows = std.f64.min(limit,bounds(scroll).h) }
     let h = bar+extra+rows
-    let x = if phone { 0.0 } else { std.f64.floor(left+(l.width-left-width)/2.0) }
+    let x = std.f64.floor(across)
     if !phone { ask_fade(db,l,p,bottom-h) }
     place(panel,x,bottom-h,width,h)
     if !phone { writer_border(panel,p.hairline,1.0) }
@@ -573,7 +575,13 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     if phone { ask_paper_layout(db,p,width,h) }
     else { native.fill(panel,p.surface,18.0) }
     hidden(scroll,rows == 0.0)
-    place(scroll,16.0,8.0,w,rows)
+    // A row cut by the edge stops short of the search field.
+    place(scroll,16.0,8.0,w,if picker && rows == limit { rows-8.0 } else { rows })
+    if picker {
+        let below = bounds(native.get(scroll,c"documentView")).h-bounds(clip).h-passed
+        native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: std.f64.max(0.0,below) })
+        native.set(scroll,c"reflectScrolledClipView:",clip)
+    }
     if phone {
         let height = native.Apple.dimensions(scroll,native.Apple.sel(c"contentSize")).h
         let last = std.f64.max(0.0,height-rows)
@@ -599,11 +607,13 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     hidden(key,adding || !missing)
     shade(key,p,true)
     hidden(error,adding || problem == native.nil())
+    // On the Mac the open page's own chip and Close are a line above the field.
+    let above = if phone { 0.0 } else { 32.0 }
     if problem != native.nil() && !adding {
         text(error,problem); style(error,"Inter-Medium",14.0,p.ink)
         native.set(error,if phone { c"setNumberOfLines:" } else { c"setMaximumNumberOfLines:" },native.num(2))
-        place(key,width-100.0,y,84.0,44.0)
-        place(error,16.0,y,w-(if missing { 88.0 } else { 0.0 }),44.0); y += 48.0
+        place(key,width-100.0,y-above,84.0,44.0)
+        place(error,16.0,y-above,w-(if missing { 88.0 } else { 0.0 }),44.0); y += 48.0
     }
     for i in 0u64..6 {
         let b = node(db,"ask.s$i")
@@ -633,7 +643,7 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
             }
         }
         caption(chip,std.text.join(titles,"  ·  "),p.ink)
-        place(chip,16.0,y,w,44.0)
+        place(chip,16.0,y-above,w,44.0)
         y += 48.0
     }
     caption(node(db,"ask.b6"),if selection { "✓ Selection" } else { "Selection" },p.ink)
@@ -675,11 +685,15 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     let heading = node(db,"ask.heading")
     let query = node(db,"ask.search")
     hidden(query,!picker)
+    let plate = node(db,"ask.searchPlate")
+    hidden(plate,!picker)
     if picker {
-        place(query,16.0,header,w-80.0,44.0)
+        // AppKit draws a field's words at the top of its frame.
+        place(plate,16.0,header,w-44.0,44.0)
+        native.fill(plate,p.segment,8.0)
+        place(query,26.0,header+12.0,w-64.0,20.0)
         style(query,"Inter-Regular",16.0,p.ink)
-        native.fill(query,p.segment,8.0)
-        if !phone { native.prompt(query,"Search books and articles",p) }
+        native.prompt(query,"Search books and articles",p)
     }
     hidden(heading,!adding || picker)
     style(heading,"Inter-Medium",16.0,p.ink)

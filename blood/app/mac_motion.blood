@@ -56,7 +56,26 @@ pub fn mac_panel_motion(db:native.Obj,show:bool,old:native.Rect,l:Layout) needs 
     // it, and the icons ride the far edge, clear of the toggle by then.
     for key in title { mac_settle(node(db,key),"position.x",-dx,t) }
     if show { for key in row { native.linger(native.get(node(db,key),c"layer"),"opacity",-1.0,0.09,0.05) } }
-    if travel==0.0 || value(db,"tab")==2.0 { return }
+    if value(db,"tab")==2.0 {
+        // The draft stays where it is. Ask makes way only if the panel would cover it.
+        let bar=frame_of(node(db,"ask"))
+        let (x,w)=ask_bar_across(db,l)
+        for key in ["glass","ask","ask.attach"] {
+            let v=node(db,key)
+            mac_settle(v,"position.x",bar.x-x,t)
+            if key!="ask.attach" { mac_settle(v,"bounds.size.width",bar.w-w,t) }
+            if key=="glass" && w>bar.w && value(db,"asking")==0.0 { native.linger(native.get(v,c"layer"),"opacity",-1.0,0.24,0.05) }
+        }
+        if value(db,"asking")!=0.0 {
+            let ask=node(db,"ask-panel")
+            let r=frame_of(ask)
+            let (x,w)=ask_across(db,l,620.0,16.0)
+            mac_settle(ask,"position.x",r.x-std.f64.floor(x),t)
+            mac_settle(ask,"bounds.size.width",r.w-w,t)
+        }
+        return
+    }
+    if travel==0.0 { return }
     // AppKit anchors at the lower left. Hold the right edge, including
     // the toolbar, fixed. Only the reading column follows the midpoint.
     for key in ["nothingOpen","glass","ask","ask.attach","ask-panel"] {
@@ -279,8 +298,8 @@ priv fn mac_box(panel:native.Obj,from:native.Rect,to:native.Rect,time:f64) needs
 }
 
 /// Before Ask swaps what it offers, keep a picture of what it shows. If its box
-/// then gets shorter, the old rows stay put above the new ones until the top
-/// edge has come down over them.
+/// then gets shorter, the old rows stay put above the new ones and fade as the
+/// top edge comes down over them.
 pub fn mac_ask_keep(db:native.Obj) needs { native.Apple } {
     let _=native.get(node(db,"ask.past"),c"removeFromSuperlayer")
     forget(db,"ask.past")
@@ -317,7 +336,6 @@ pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool,p:native.Palette) needs {
     save(db,"motion.askRows",rows)
     let first=had==0.0 && !turned
     let time=if open!=was || turned { 0.16 } else if first { 0.10 } else { 0.20 }
-    let sign=if open { 1.0 } else { -1.0 }
     let now=frame_of(panel)
     let rise=now.h-old.h
     let boxed=open!=was || (open && turned && rise!=0.0)
@@ -330,7 +348,8 @@ pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool,p:native.Palette) needs {
         let v=node(db,key)
         alpha(v,if open { 0.0 } else { 1.0 })
         if direct { continue }
-        if open!=was && still { mac_settle(v,"opacity",sign,0.08) }
+        // What closes goes at once, so two sets of words never share a place.
+        if open!=was && still { if !open { mac_settle(v,"opacity",-1.0,0.08) } }
         // The box is still on its way back to the bar.
         else if was && !open {
             native.hold(native.get(v,c"layer"),"opacity",-1.0,landing)
@@ -360,7 +379,8 @@ pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool,p:native.Palette) needs {
     if !direct {
         // It rides on the box, so half of it never lies over the page.
         if open!=was && !writing {
-            if open || still { mac_settle(fade,"opacity",-sign,if still { time } else { 0.05 }) }
+            if still { let _=native.get(native.get(fade,c"layer"),c"removeAllAnimations") }
+            else if open { mac_settle(fade,"opacity",-1.0,0.05) }
             else { native.linger(native.get(fade,c"layer"),"opacity",1.0,landing*0.5,landing*0.5) }
         }
         if !still && from!=0.0 && from!=top && (boxed || grows) { mac_settle(fade,"position.y",from-top,time) }
@@ -371,7 +391,7 @@ pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool,p:native.Palette) needs {
         return
     }
     if still {
-        if open!=was { mac_settle(panel,"opacity",-sign,0.08) }
+        if open!=was { if open { mac_settle(panel,"opacity",-1.0,0.08) } else { let _=native.get(layer,c"removeAllAnimations") } }
         return
     }
     if boxed {
@@ -396,6 +416,9 @@ pub fn mac_ask(db:native.Obj,old:native.Rect,open:bool,p:native.Palette) needs {
             let _=native.Apple.rect(past,native.Apple.sel(c"setFrame:"),native.frame(0.0,now.h,now.w,-rise))
             let _=native.Apple.rect(past,native.Apple.sel(c"setContentsRect:"),native.frame(0.0,now.h/old.h,1.0,-rise/old.h))
             native.set(layer,c"addSublayer:",past)
+            // Gone before the edge is down, or a cut row is left as a grey strip.
+            native.Apple.float_value(past,native.Apple.sel(c"setOpacity:"),0.0f32)
+            native.settle(past,"opacity",1.0,0.06)
         }
         mac_settle(panel,"cornerRadius",round,time)
         return
