@@ -110,30 +110,47 @@ pub fn layout(move c: native.Obj,move cmd: native.Obj) {
     provide { native.Apple,Callbacks } {
         if state(c) != native.nil() {
             let card = native.lookup(state(c),"card")
-            if card != native.nil() {
-                let r = native.Apple.bounds(card,native.Apple.sel(c"bounds"))
-                position_card(native.get(c,c"view"),card,r.w,r.h)
-            }
+            if card != native.nil() { position_card(c) }
             return
         }
         native.Apple.associate(c,native.Apple.sel(c"inkShare"),native.make(c"NSMutableDictionary"),1)
         native.register_fonts()
-        draw(c,"Reading link…")
+        compose(c,"",true)
         read(c,0)
     }
 }
 // The extension host can shrink its presentation after loading an item.
-// Re-read the available height as the system sheet settles.
-priv fn position_card(view: native.Obj,card: native.Obj,w: f64,h: f64) needs { native.Apple } {
+// Re-read the available height as the system sheet settles. A card too tall
+// for it scrolls.
+priv fn position_card(c: native.Obj) needs { native.Apple } {
+    let view = native.get(c,c"view")
+    let card = native.lookup(state(c),"card")
     let r = native.Apple.bounds(view,native.Apple.sel(c"bounds"))
     let safe = native.Apple.bounds(view,native.Apple.sel(c"safeAreaInsets"))
-    let y = std.f64.max(safe.x+12.0,r.h-h-std.f64.max(100.0,safe.w+20.0))
+    let w = native.Apple.bounds(card,native.Apple.sel(c"bounds")).w
+    let foot = std.f64.max(100.0,safe.w+20.0)
+    let tall = native.Apple.dimensions(native.lookup(state(c),"scroll"),native.Apple.sel(c"contentSize")).h
+    let h = std.f64.max(120.0,std.f64.min(tall,r.h-foot-safe.x-12.0))
+    let at = native.frame((r.w-w)/2.0,std.f64.max(safe.x+12.0,r.h-h-foot),w,h)
     let before = native.Apple.bounds(card,native.Apple.sel(c"frame"))
-    if y != before.y || before.x != (r.w-w)/2.0 {
-        let _ = native.Apple.rect(card,native.Apple.sel(c"setFrame:"),native.frame((r.w-w)/2.0,y,w,h))
-    }
+    if at.x != before.x || at.y != before.y || at.h != before.h { let _ = native.Apple.rect(card,native.Apple.sel(c"setFrame:"),at) }
 }
-priv fn draw(c: native.Obj,problem: str) needs { native.Apple } {
+priv fn move_to(v: native.Obj,r: native.Rect) needs { native.Apple } { let _ = native.Apple.rect(v,native.Apple.sel(c"setFrame:"),r) }
+/// A label at its own height, with no more than `lines` lines. 0 is any number.
+priv fn words(card: native.Obj,at: native.Rect,said: str,face: str,size: f64,color: u64,lines: u64) -> f64 needs { native.Apple } {
+    let v = native.label(card,at,said,face,size,color)
+    native.set(v,c"setNumberOfLines:",native.num(lines))
+    if lines > 0 { native.set(v,c"setLineBreakMode:",native.num(5)) }
+    let h = std.f64.max(at.h,std.f64.ceil(native.Apple.fit(v,native.Apple.sel(c"sizeThatFits:"),native.Size { w: at.w,h: 100000.0 }).h))
+    move_to(v,native.frame(at.x,at.y,at.w,h))
+    at.y+h
+}
+priv fn symbol(name: str,face: str,size: f64) -> native.Obj needs { native.Apple } {
+    let look = native.send(native.Apple.cls(c"UIImageSymbolConfiguration"),c"configurationWithFont:",native.font(face,size))
+    native.msg_two(native.Apple.cls(c"UIImage"),native.Apple.sel(c"systemImageNamed:withConfiguration:"),native.string(name),look)
+}
+priv fn draw(c: native.Obj,problem: str) needs { native.Apple } { compose(c,problem,false) }
+priv fn compose(c: native.Obj,problem: str,reading: bool) needs { native.Apple } {
     let view = native.get(c,c"view")
     let db = state(c)
     let _ = native.get(native.lookup(db,"card"),c"removeFromSuperview")
@@ -141,9 +158,7 @@ priv fn draw(c: native.Obj,problem: str) needs { native.Apple } {
     let p = if dark { native.DARK } else { native.LIGHT }
     let r = native.Apple.bounds(view,native.Apple.sel(c"bounds"))
     let w = std.f64.min(480.0,r.w-24.0)
-    let url = native.text(native.lookup(db,"link"))
-    let available = !url.is_empty() && problem.is_empty()
-    let height = if available { 310.0 } else { 168.0 }
+    let inner = w-40.0
     let target = native.Target { receiver: c,selector: native.Apple.sel(c"share:") }
     if native.lookup(db,"card") == native.nil() {
         let bg = native.button(view,r,"",0,0,"Inter-Regular",16.0)
@@ -152,35 +167,67 @@ priv fn draw(c: native.Obj,problem: str) needs { native.Apple } {
         native.set(bg,c"setIsAccessibilityElement:",native.nil())
         native.wire(bg,target,600)
     }
-    let card = native.box(view,native.frame(0.0,0.0,w,height),p.ground,24.0)
-    native.put(db,"card",card)
-    position_card(view,card,w,height)
-    let _ = native.label(card,native.frame(20.0,12.0,w-90.0,44.0),"Inkling","SourceSerif4-Semibold",26.0,p.ink)
-    let close = native.button(card,native.frame(w-58.0,12.0,44.0,44.0),"×",p.segment,p.ink,"Inter-Medium",20.0)
+    let sheet = native.box(view,native.frame(0.0,0.0,w,120.0),p.ground,24.0)
+    native.set(sheet,c"setClipsToBounds:",native.num(1))
+    native.put(db,"card",sheet)
+    let card = native.view(.Scroll,native.frame(0.0,0.0,w,120.0))
+    native.set(card,c"setAutoresizingMask:",native.num(18))
+    native.set(card,c"setContentInsetAdjustmentBehavior:",native.num(2))
+    native.add(sheet,card)
+    native.put(db,"scroll",card)
+    let tray = native.view(.Image,native.frame(0.0,0.0,1.0,1.0))
+    native.set(tray,c"setImage:",symbol("tray.and.arrow.down","Inter-Medium",20.0))
+    native.set(tray,c"setTintColor:",native.color(p.ink))
+    native.add(card,tray)
+    let icon = native.Apple.dimensions(tray,native.Apple.sel(c"intrinsicContentSize"))
+    let x = 28.0+icon.w
+    let y = words(card,native.frame(x,12.0,w-66.0-x,44.0),"Inkling","SourceSerif4-Semibold",26.0,p.ink,1)
+    move_to(tray,native.frame(20.0,12.0+(y-12.0-icon.h)/2.0,icon.w,icon.h))
+    let circle = native.box(card,native.frame(w-51.0,19.0,30.0,30.0),p.segment,15.0)
+    let close = native.button(card,native.frame(w-58.0,12.0,44.0,44.0),"",p.segment,p.ink,"Inter-SemiBold",12.5)
+    native.set(close,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+    let _ = native.msg_two(close,native.Apple.sel(c"setImage:forState:"),symbol("xmark","Inter-SemiBold",12.5),native.nil())
+    native.set(close,c"setTintColor:",native.color(p.ink))
     native.identify(close,"share-cancel","Cancel")
     native.wire(close,target,600)
-    if !available {
+    y += 16.0
+    let url = native.text(native.lookup(db,"link"))
+    if reading {
+        let spin = native.make(c"UIActivityIndicatorView")
+        native.add(card,spin)
+        move_to(spin,native.frame(20.0,y,inner,20.0))
+        let _ = native.get(spin,c"startAnimating")
+        y += 20.0
+    } else if url.is_empty() || !problem.is_empty() {
         let message = if problem.is_empty() { "Share a single article link from your browser or another app." } else { problem.clone() }
-        let label = native.label(card,native.frame(20.0,60.0,w-40.0,96.0),message,"Inter-Regular",17.0,p.ink)
-        native.set(label,c"setNumberOfLines:",native.nil())
-        return
+        y = words(card,native.frame(20.0,y,inner,0.0),message,"Inter-Regular",17.0,p.ink,0)
+    } else {
+        let host = native.text(native.get(native.url(url),c"host"))
+        y = words(card,native.frame(20.0,y,inner,0.0),host,"Inter-SemiBold",18.0,p.ink,2)+4.0
+        y = words(card,native.frame(20.0,y,inner,0.0),url,"Inter-Regular",15.0,p.muted,3)+16.0
+        y = words(card,native.frame(20.0,y,inner,0.0),"Open Inkling to download the article for offline reading.","Inter-Regular",15.0,p.muted,0)+16.0
+        let id = native.send(native.bundle(),c"objectForInfoDictionaryKey:",native.string("InklingAppGroup"))
+        let defaults = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSUserDefaults"),c"alloc"),c"initWithSuiteName:",id))
+        let library = native.send(defaults,c"boolForKey:",native.string("sharedLinksGoToLibrary")).bits() != 0
+        let done = native.lookup(db,"saved") != native.nil()
+        let title = if done { "Link queued" } else if library { "Save to Library" } else { "Save to Inbox" }
+        let line = native.Apple.d(native.font("Inter-SemiBold",17.0),native.Apple.sel(c"lineHeight"))
+        let h = std.f64.max(50.0,std.f64.ceil(line)+24.0)
+        let save = native.button(card,native.frame(20.0,y,inner,h),if done { " $title" } else { title },p.ink,p.ground,"Inter-SemiBold",17.0)
+        native.set(native.get(save,c"titleLabel"),c"setAdjustsFontSizeToFitWidth:",native.num(1))
+        native.identify(save,"share-save",title)
+        native.set(save,c"setAccessibilityHint:",native.string("The article downloads when you open Inkling."))
+        native.wire(save,target,601)
+        if done {
+            let _ = native.msg_two(save,native.Apple.sel(c"setImage:forState:"),symbol("checkmark","Inter-SemiBold",17.0),native.nil())
+            native.set(save,c"setTintColor:",native.color(p.ground))
+            native.set(save,c"setUserInteractionEnabled:",native.nil())
+            for v in [close,circle] { native.set(v,c"setHidden:",native.num(1)) }
+        }
+        y += h
     }
-    let host = native.text(native.get(native.url(url),c"host"))
-    let _ = native.label(card,native.frame(20.0,64.0,w-40.0,36.0),host,"Inter-SemiBold",18.0,p.ink)
-    let address = native.label(card,native.frame(20.0,100.0,w-40.0,60.0),url,"Inter-Regular",15.0,p.muted)
-    native.set(address,c"setNumberOfLines:",native.num(3))
-    native.set(address,c"setLineBreakMode:",native.num(5))
-    let note = native.label(card,native.frame(20.0,166.0,w-40.0,56.0),"Open Inkling to download the article for offline reading.","Inter-Regular",15.0,p.muted)
-    native.set(note,c"setNumberOfLines:",native.nil())
-    let id = native.send(native.bundle(),c"objectForInfoDictionaryKey:",native.string("InklingAppGroup"))
-    let defaults = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSUserDefaults"),c"alloc"),c"initWithSuiteName:",id))
-    let library = native.send(defaults,c"boolForKey:",native.string("sharedLinksGoToLibrary")).bits() != 0
-    let done = native.lookup(db,"saved") != native.nil()
-    let title = if done { "Link queued" } else if library { "Save to Library" } else { "Save to Inbox" }
-    let save = native.button(card,native.frame(20.0,238.0,w-40.0,50.0),title,p.ink,p.ground,"Inter-SemiBold",17.0)
-    native.identify(save,"share-save",title)
-    native.wire(save,target,601)
-    if done { native.set(save,c"setEnabled:",native.nil()); native.set(close,c"setHidden:",native.num(1)) }
+    native.Apple.size(card,native.Apple.sel(c"setContentSize:"),native.Size { w,h: y+20.0 })
+    position_card(c)
 }
 @c_fn("ink_share_action")
 pub fn action(move c: native.Obj,move cmd: native.Obj,move button: native.Obj) {
@@ -204,6 +251,7 @@ pub fn action(move c: native.Obj,move cmd: native.Obj,move button: native.Obj) {
         q.enqueue(a) ?? { draw(c,"The link couldn’t be saved on this iPhone. Check your available storage and try again."); return }
         native.put(db,"saved",native.number(1.0))
         draw(c,"")
+        native.set(native.make(c"UINotificationFeedbackGenerator"),c"notificationOccurred:",native.nil())
         Callbacks.announce(1008,native.string("Link queued. Open Inkling to download the article."))
         native.Apple.delayed(c,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"share:"),native.nil(),1.0)
     }

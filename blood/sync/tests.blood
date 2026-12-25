@@ -278,6 +278,25 @@ priv layer RotatingServer(c: std.sync.Shared<std.sync.Mutex<u64>>): Transport {
     }
 }
 
+/// Turns the refresh token over as the Worker does: it takes the current one and the one before it.
+priv layer TurnsTokens(f: Fake, tokens: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: Method, url: str, headers: [host.Header], _bt: Option<str>, body: [u8]) -> Response fails { Error } {
+        let form = parse_params("?${utf8_lossy(body)}")
+        if !url.ends_with("/oauth/token") || find_param(form.view_of(), "grant_type") != .Some("refresh_token") {
+            return fake_handle_request(f, method, url, headers, body)?
+        }
+        let used = find_param(form.view_of(), "refresh_token") ?? ""
+        // Never the same token twice, even for one used twice.
+        let next = std.sync.Shared.with_mutex(tokens) { mut kept =>
+            let made = if kept.contains(used) { "${kept[kept.len() - 1]}+" } else { "" }
+            if !made.is_empty() { kept = [used.clone(), made.clone()] }
+            made
+        }
+        if next.is_empty() { return Response { status: 400u16, body: std.bytes.of_str("{\"error\":\"invalid_grant\"}") } }
+        Response { status: 200u16, body: std.bytes.of_str("{\"access_token\":\"fake-access\",\"refresh_token\":\"$next\"}") }
+    }
+}
+
 priv layer InspectHttp(
     rec: std.sync.Shared<std.sync.Mutex<Option<host.Request>>>,
     big: std.sync.Shared<std.sync.Mutex<bool>>,
@@ -1720,6 +1739,31 @@ test "readwise inbox epub/pdf, cover backfill, older server 404 highlights, bad 
     }
 }
 
+test "asking who sent letters between a sync's fetch and its apply keeps the sign-in" {
+    let server = Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(31u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    let taken: Vec<str> = ["fake-refresh"]
+    let tokens = std.sync.Shared.new_mutex(taken)
+    defer std.sync.Shared.release_mutex(move tokens)
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), TestRandom(rng), TurnsTokens(server, tokens), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-sync-turns")?
+        defer { let _ = try temp.close() }
+        let lib = books.library.Library.open(std.path.join(temp.path(), "library"))?
+        let client = SyncClient.open_fake(temp.path(), "mac")
+        SignIn { server: FAKE_SERVER, client_id: "fake-client-1", refresh_token: "fake-refresh" }.save()?
+        for _ in 0u64..3 {
+            let pending = client.fetch()?
+            let _ = client.newsletter_senders()?
+            let _ = client.apply(mut pending, mut lib, .None, [])?
+        }
+        assert client.is_signed_in()
+    }
+}
+
 test "save_rotated never overwrites a signed-out or different-client sign-in" {
     let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
     defer std.sync.Shared.release_mutex(move keys)
@@ -2118,13 +2162,9 @@ test "damaged highlights file skips only that book, reports problem, and applies
         let _ = server.stage_incoming("save", "queue", "https://shore.example/still-imported", .Some("Still Imported"), std.bytes.of_str(html).view_of())
 
         let p1 = client.fetch()?
-        // The server used up the old refresh token, and the reader marked b2 while the fetch ran.
-        let .Some((sign_in, synced)) = std.mem.take(mut p1.inner) else { assert false; return }
-        sign_in.refresh_token = "rotated"
-        p1.inner = .Some((sign_in, synced))
+        // The reader marked b2 while the fetch ran.
         lib.edit_highlights(books.book.BookId.new(b2_id), [books.highlights.Highlight { chapter: 0, start: 5, end: 10, words: "words", made: 300 }], [])?
         let report = client.apply(mut p1, mut lib, .None, [])?
-        assert SignIn.load() is .Some(kept) && kept.refresh_token == "rotated"
 
         // b1's damaged file is untouched and reported in problems; b2's highlight, the import, and settled all succeeded!
         assert std.sys.Fs.read_text(std.path.join(dir, "library/highlights/$b1_id.json"))? == "{ damaged"

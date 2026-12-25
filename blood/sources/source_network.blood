@@ -177,10 +177,7 @@ pub fn source_network_send(req_in: host.Request) -> Vec<u8> needs { host.Http, s
             let op = try {
                 host.Http.open(current)?
             } catch {
-                host.HttpError.Cancelled => fail SourceFailure { message: "Cancelled." },
-                host.HttpError.TimedOut => fail SourceFailure { message: "The source timed out." },
-                host.HttpError.Offline => fail SourceFailure { message: "The source didn’t respond." },
-                host.HttpError.Failed { message } => fail SourceFailure { message },
+                e => fail network_failure(e),
             }
             let hdrs = host.Http.response_headers(op.id)
             if is_redirect_status(op.status) && !authenticated {
@@ -275,10 +272,7 @@ pub fn source_network_send(req_in: host.Request) -> Vec<u8> needs { host.Http, s
                 let chunk = try {
                     host.Http.read(opened.id)?
                 } catch {
-                    host.HttpError.Cancelled => fail SourceFailure { message: "Cancelled." },
-                    host.HttpError.TimedOut => fail SourceFailure { message: "The source timed out." },
-                    host.HttpError.Offline => fail SourceFailure { message: "The source didn’t respond." },
-                    host.HttpError.Failed { message } => fail SourceFailure { message },
+                    e => fail network_failure(e),
                 }
                 if chunk.is_empty() { break }
                 if data.len() + chunk.len() > limit {
@@ -299,6 +293,16 @@ pub fn source_network_send(req_in: host.Request) -> Vec<u8> needs { host.Http, s
         }
     }
     fail SourceFailure { message: "Try again in a few minutes." }
+}
+
+fn network_failure(e: host.HttpError) -> SourceFailure {
+    let message = match e {
+        .Cancelled => "Cancelled.",
+        // `native` names this one failure, when the body passes the request's own limit.
+        .Failed { message } if message == "Response is too large" => "The download is too large for this import.",
+        _ => "Couldn’t reach this source. Check your connection and try again.",
+    }
+    SourceFailure { message }
 }
 
 fn is_redirect_status(status: u16) -> bool {

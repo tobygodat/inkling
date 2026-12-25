@@ -78,7 +78,8 @@ pub fn reader_update(db:native.Obj,tag:u64) -> bool needs { native.Apple,std.sys
         return true
     }
     let s=core.store.Settings.load(dir)
-    let a=s.look(.Reading)
+    let writing=value(db,"tab")==2.0
+    let a=s.look(if writing { .Writing } else { .Reading })
     let path="$dir/settings.json"
     let old=if std.sys.Fs.exists(path) ?? return false { core.files.read(path) ?? return false } else { r#"{"provider":"Claude"}"# }
     let key="mode"
@@ -104,13 +105,19 @@ pub fn reader_update(db:native.Obj,tag:u64) -> bool needs { native.Apple,std.sys
         key="page_width"
         raw="${std.num.clamp(a.page_width+(if tag==239 { 80u64 } else { 0u64 })-40,360u64,1200u64)}"
     } else { return false }
-    let .Some(next)=change_setting(old,false,key,raw) else { return false }
+    let .Some(next)=change_setting(old,writing,key,raw) else { return false }
     // A full flush held the press for a frame.
-    core.files.ordered(core.files.Destination { dir,leaf: "settings.json",temp: "settings.tmp" },next) ?? return false
-    let settings=core.store.Settings.decode(next)
-    reader_look(db,settings)
-    save(db,"zoom",settings.look(.Reading).text_size.to_f64()-21.0)
-    save(db,"paperTone",0.0)
+    core.files.ordered(core.files.Destination { dir: dir.clone(),leaf: "settings.json",temp: "settings.tmp" },next) ?? return false
+    if writing {
+        load_settings(db,dir)
+        // The draft takes its new face and line height with its size.
+        save(db,"writer.size",0.0)
+    } else {
+        let settings=core.store.Settings.decode(next)
+        reader_look(db,settings)
+        save(db,"zoom",settings.look(.Reading).text_size.to_f64()-21.0)
+        save(db,"paperTone",0.0)
+    }
     if next!=old && (tag<=225 || tag==233) { tick_feel() }
     true
 }
@@ -201,6 +208,7 @@ priv fn reader_sheet_clear_tap(root:native.Obj) needs { native.Apple } {
     let tap=node(db,"reader.sheetTap")
     if tap!=native.nil() {
         native.set(root,c"removeGestureRecognizer:",tap)
+        native.set(node(db,"writer.editor"),c"setUserInteractionEnabled:",native.num(1))
         reader_drop(db,"reader.sheetTap")
     }
 }
@@ -210,7 +218,10 @@ priv fn reader_sheet_install_tap(root:native.Obj) needs { native.Apple,Library }
     if node(db,"reader.sheetTap")!=native.nil() { return }
     let d=sheet_delegate(root)
     let tap=native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UITapGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),d,native.Apple.sel(c"sheetTapOutside:")))
-    native.set(tap,c"setCancelsTouchesInView:",native.nil())
+    // A tap on the draft only closes the sheet. It never starts typing.
+    let writing=value(db,"tab")==2.0
+    if writing { native.set(node(db,"writer.editor"),c"setUserInteractionEnabled:",native.nil()) }
+    native.set(tap,c"setCancelsTouchesInView:",native.num(if writing { 1 } else { 0 }))
     native.set(tap,c"setDelegate:",d)
     let reader=node(db,"reader")
     if reader!=native.nil() {
@@ -558,10 +569,16 @@ priv fn reader_fill_details(root:native.Obj,page:native.Obj,p:native.Palette,w:f
     // Progress + time spent (side-by-side when it fits, stacked otherwise).
     let rem=std.f64.ceil(value(item,"minutes")*(1.0-progress)).to_u64()
     let pct_str=if rem>0 { "${(progress*100.0+0.5).to_u64()}% · $rem min left" } else { "${(progress*100.0+0.5).to_u64()}%" }
+    // Hidden while the reading history can't be opened, instead of saying none was spent.
+    let timed=node(db,"reader.spent")!=native.nil()
     let time_str="${reading_duration(value(db,"reader.spent"))} spent reading"
     let pct_fit=reader_measure_label(pct_str,"Inter-Medium+digits",small_pt,10000.0,1)
     let time_fit=reader_measure_label(time_str,"Inter-Medium+digits",small_pt,10000.0,1)
-    if pct_fit.w+24.0+time_fit.w<=inner_w {
+    if !timed {
+        let ph=reader_measure_label(pct_str,"Inter-Medium+digits",small_pt,inner_w,0).h
+        let _=reader_text_label(page,native.frame(20.0,y,inner_w,ph),pct_str,"Inter-Medium+digits",small_pt,p.ink,0,0)
+        y+=ph
+    } else if pct_fit.w+24.0+time_fit.w<=inner_w {
         let row_h=std.f64.max(pct_fit.h,time_fit.h)
         let _=reader_text_label(page,native.frame(20.0,y,pct_fit.w+4.0,row_h),pct_str,"Inter-Medium+digits",small_pt,p.ink,1,0)
         let tv=reader_text_label(page,native.frame(w-20.0-time_fit.w-4.0,y,time_fit.w+4.0,row_h),time_str,"Inter-Medium+digits",small_pt,p.muted,1,2)
@@ -709,6 +726,7 @@ priv fn reader_fill_appearance(root:native.Obj,page:native.Obj,p:native.Palette,
     let small_pt=reader_scaled_pt(12.5,0.0)
     let is_ax=reader_large_type(scale_size)
     let grid=is_ax || w<332.0
+    let writing=value(db,"tab")==2.0
     let y=if pin { 8.0 } else { 24.0 }
 
     // App appearance heading + segmented control.
@@ -754,29 +772,34 @@ priv fn reader_fill_appearance(root:native.Obj,page:native.Obj,p:native.Palette,
     }
     y+=seg_h+16.0
 
-    // Reading paper heading + 6 swatches.
-    let h2=reader_measure_label("Reading paper","Inter-SemiBold",small_pt,inner_w,1).h
-    let head2=reader_text_label(page,native.frame(20.0,y,inner_w,h2),"Reading paper","Inter-SemiBold",small_pt,p.muted,1,0)
+    // Paper heading + 6 swatches.
+    let paper=if writing { "Writing paper" } else { "Reading paper" }
+    let h2=reader_measure_label(paper,"Inter-SemiBold",small_pt,inner_w,1).h
+    let head2=reader_text_label(page,native.frame(20.0,y,inner_w,h2),paper,"Inter-SemiBold",small_pt,p.muted,1,0)
     native.set(head2,c"setAccessibilityTraits:",native.num(native.get(head2,c"accessibilityTraits").bits()|65536))
     y+=h2+8.0
     let swatch_h=56.0+reader_measure_label("Paper","Inter-SemiBold",reader_scaled_pt(10.5,0.0),80.0,1).h
     let row_gap=12.0f64
     let cols=if grid { 3u64 } else { 6u64 }
+    let mode=native.text(node(db,"settings.writing.mode"))
     for i in 0u64..6 {
         let name=["Auto","Paper","Sepia","Sage","Dusk","Night"][i].clone()
+        let active=if writing { mode==name || (i==0 && (mode=="Light" || mode=="Dark")) } else { value(db,"reader.tone")==i.to_f64() }
         let sy=y+(if grid && i>=3 { swatch_h+row_gap } else { 0.0 })
-        reader_swatch(root,page,p,w,sy,i,cols,name,value(db,"reader.tone")==i.to_f64())
+        reader_swatch(root,page,p,w,sy,i,cols,name,active)
     }
     y+=(if grid { swatch_h*2.0+row_gap } else { swatch_h })+12.0
 
-    // Typography: Face, Size, Line height, Margins.
-    let face=native.text(node(db,"reader.face"))
+    // Typography: Face, Size, Line height, and the reader's margins.
+    let face=native.text(node(db,if writing { "settings.writing.face" } else { "reader.face" }))
     y+=reader_options_row(root,page,p,w,y,"reader-face","Face",233,face,core.appearance.faces().view_of(),scale_size)
     let raw_size=(21.0+value(db,"zoom")).to_u64()
-    let raw_spacing=if value(db,"reader.spacing")>0.0 { value(db,"reader.spacing").to_u64() } else { 175u64 }
+    let spacing=value(db,if writing { "settings.writing.spacing" } else { "reader.spacing" })
+    let raw_spacing=if spacing>0.0 { spacing.to_u64() } else { 175u64 }
     let type=native.typography(native.scaled_size(raw_size.to_f64()),raw_spacing.to_f64(),true)
     y+=reader_step_row(root,page,p,w,y,0,type,scale_size,raw_size,raw_spacing)
     y+=reader_step_row(root,page,p,w,y,1,type,scale_size,raw_size,raw_spacing)
+    if writing { return y+16.0 }
     let margin=value(db,"reader.margin")
     let mname=if margin==16.0 { "Narrow" } else if margin==36.0 { "Wide" } else { "Standard" }
     let margins:Vec<str> = ["Narrow","Standard","Wide"]
@@ -823,7 +846,7 @@ pub fn reader_phone_panel(root:native.Obj,l:Layout,base:native.Palette) needs { 
         return
     }
     let mode=value(db,"reader.panel").to_u64()
-    if mode==0 || value(db,"tab")==2.0 || (value(db,"page")==0.0 && value(db,"target")==0.0) {
+    if mode==0 || (value(db,"tab")==2.0 && mode!=21) || (value(db,"page")==0.0 && value(db,"target")==0.0) {
         reader_sheet_dismiss(root)
         return
     }
@@ -951,6 +974,8 @@ pub fn reader_phone_panel(root:native.Obj,l:Layout,base:native.Palette) needs { 
             mode,chapters:count,marks,article,has_source,is_library,is_note,note_height:note_h,type_size:l.size
         })
     }
+    // The draft has no margins or reader rows to choose.
+    if mode==21 && value(db,"tab")==2.0 { compact_h-=47.0 }
     reader_apply_detents(db,vc,mode,compact_h,large_only,undimmed)
     if mode==21 && undimmed { reader_sheet_install_tap(root) } else { reader_sheet_clear_tap(root) }
 
