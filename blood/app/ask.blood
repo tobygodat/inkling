@@ -423,6 +423,12 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     let shortcuts = if !phone { 86.0 } else if plan.stack { (plan.height+4.0)*plan.keys.len().to_f64()+4.0 } else { plan.height+8.0 }
     let extra = (if attached { 48.0 } else { 0.0 }) + (if suggestions { shortcuts } else { 0.0 }) + (if problem != native.nil() && !adding { 48.0 } else { 0.0 })
     let limit = std.f64.max(44.0,std.f64.min(390.0,bottom-l.top-bar-extra-16.0))
+    let scroll = node(db,"ask.transcript")
+    let read = native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h
+    // Read back from its last line, or held by a finger, an answer stays where it is as more of it comes.
+    let held = phone && (native.get(scroll,c"isTracking").bits() != 0 || read+bounds(scroll).h < native.Apple.dimensions(scroll,native.Apple.sel(c"contentSize")).h-24.0)
+    let answering = busy || value(db,"motion.askBusy") != 0.0
+    save(db,"motion.askBusy",if busy { 1.0 } else { 0.0 })
     let rows = if mode == 1.0 { 0.0 } else { transcript(root,p,w,limit,picker) }
     let h = bar+extra+rows
     let x = if phone { 0.0 } else { std.f64.floor(left+(l.width-left-width)/2.0) }
@@ -432,12 +438,14 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     save(db,"motion.askDepth",depth)
     if phone { ask_paper_layout(db,p,width,h) }
     else { native.fill(panel,p.surface,18.0) }
-    let scroll = node(db,"ask.transcript")
     hidden(scroll,rows == 0.0)
     place(scroll,16.0,8.0,w,rows)
     if phone {
         let height = native.Apple.dimensions(scroll,native.Apple.sel(c"contentSize")).h
-        native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: std.f64.max(0.0,height-rows) })
+        let last = std.f64.max(0.0,height-rows)
+        let to = if answering && held { std.f64.min(read,last) } else { last }
+        native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: to })
+        if answering && !held && value(db,"reduced") == 0.0 { native.settle(native.get(scroll,c"layer"),"bounds.origin.y",read-to,0.30) }
     }
     let y = rows+(if phone || adding { 8.0 } else { 40.0 })
     let header = y
@@ -516,7 +524,8 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
         })
     }
     if phone {
-        place(node(db,"ask.deck"),0.0,y,width,h-y)
+        // On down past the foot, so what slides out from behind it never shows below.
+        place(node(db,"ask.deck"),0.0,y,width,h-y+400.0)
         ask_toolbar(db,p,width,y,Composer { busy,blank,adding,toggle,depth })
         return
     }

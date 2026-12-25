@@ -417,6 +417,75 @@ extension PhoneSnapshots {
             XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
         }
 
+        // Only when named: the same swipe with the bars up, from the headline and from further down.
+        if wanted.contains("back-swipe-bars") {
+            walking.tap()
+            XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+            usleep(400_000)
+            try film("back-swipe-bars") {
+                norm(0.03, 0.55).press(forDuration: 0.05, thenDragTo: norm(0.36, 0.55), withVelocity: 360, thenHoldForDuration: 0.12)
+                usleep(700_000)
+                norm(0.5, 0.72).press(forDuration: 0.05, thenDragTo: norm(0.5, 0.40), withVelocity: .slow, thenHoldForDuration: 0.15)
+                norm(0.5, 0.40).press(forDuration: 0.05, thenDragTo: norm(0.5, 0.52), withVelocity: .slow, thenHoldForDuration: 0.15)
+                usleep(600_000)
+                norm(0.03, 0.55).press(forDuration: 0.05, thenDragTo: norm(0.36, 0.55), withVelocity: 360, thenHoldForDuration: 0.12)
+                usleep(700_000)
+                XCTAssertTrue(app.buttons["appearance"].isHittable, "a cancelled swipe leaves the page's bar")
+                norm(0.03, 0.55).press(forDuration: 0.02, thenDragTo: norm(0.4, 0.55), withVelocity: 1600, thenHoldForDuration: 0)
+                usleep(600_000)
+            }
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+
+        // Only when named: every way a sliding page can end, with nothing left to settle in between.
+        if wanted.contains("slide-ends") || wanted.contains("slide-taps") {
+            let from = norm(0.03, 0.55)
+            let row1 = spot(walking), row2 = spot(row(app, "An Apology for Idlers"))
+            func open(_ at: XCUICoordinate) {
+                at.tap()
+                XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+                usleep(600_000)
+            }
+            func cancel() { from.press(forDuration: 0.02, thenDragTo: norm(0.34, 0.55), withVelocity: 500, thenHoldForDuration: 0.12) }
+            func flick() { from.press(forDuration: 0, thenDragTo: norm(0.42, 0.55), withVelocity: 1600, thenHoldForDuration: 0) }
+            open(row1)
+            norm(0.5, 0.72).press(forDuration: 0.05, thenDragTo: norm(0.5, 0.40), withVelocity: .slow, thenHoldForDuration: 0.15)
+            usleep(500_000)
+            // Bars folded, then up: two cancels running, a cancel into a flick.
+            try film("slide-ends") {
+                cancel(); cancel()
+                usleep(600_000)
+                cancel(); flick()
+                usleep(700_000)
+                open(row2)
+                cancel(); cancel()
+                usleep(600_000)
+                cancel(); flick()
+                usleep(700_000)
+            }
+            if !walking.isHittable { from.press(forDuration: 0.02, thenDragTo: norm(0.9, 0.55), withVelocity: 600, thenHoldForDuration: 0) }
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            // Taps before the page has gone, or come home.
+            try film("slide-taps") {
+                open(row1)
+                flick(); row2.tap()
+                usleep(900_000)
+                flick(); tabLibrary.tap()
+                usleep(700_000)
+                tabInbox.tap()
+                usleep(500_000)
+                open(row1)
+                cancel(); tabLibrary.tap()
+                usleep(700_000)
+                // The article is still open there.
+                tabInbox.tap()
+                usleep(900_000)
+                cancel(); norm(0.09, 0.105).tap()
+                usleep(700_000)
+            }
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+
         // 8. Reader scroll folding and unfolding the bars.
         if wanted.contains("reader-scroll-bars") {
             let apology = row(app, "An Apology for Idlers")
