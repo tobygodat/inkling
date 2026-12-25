@@ -146,6 +146,8 @@ priv fn ask_mount(root: native.Obj, host: native.Obj) needs { native.Apple } {
         native.set(placeholder,c"setIsAccessibilityElement:",native.nil())
     } else {
         let _ = tool_button(root,root,"ask.attach","ask-add","Add to question",523)
+        // It is off while Ask is open, but still shows until the card covers it.
+        native.set(native.get(node(db,"ask.attach"),c"cell"),c"setImageDimsWhenDisabled:",native.nil())
         native.observe(root,c"askScrollBegin:","NSScrollViewWillStartLiveScrollNotification",native.nil())
         native.observe(root,c"askScroll:","NSScrollViewDidLiveScrollNotification",native.nil())
         let context = box(db,panel,"ask.context")
@@ -333,7 +335,9 @@ pub fn transcript(root: native.Obj, p: native.Palette, w: f64, limit: f64, libra
     if !native.phone() { native.Apple.size(rows,native.Apple.sel(c"setFrameSize:"),native.Size { w,h: y }) }
     if native.phone() { place(rows,0.0,0.0,w,y) }
     native.scroll(scroll,rows,native.Size { w,h: y })
-    std.f64.min(y,limit)
+    let shown = std.f64.min(y,limit)
+    // Ask grows by whole points on Mac, or its text would shift as it lands.
+    if native.phone() { shown } else { std.f64.ceil(shown) }
 }
 
 pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs { Library,native.Apple } {
@@ -342,14 +346,17 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     if mount { ask_mount(root,panel); let _ = Library.writer(db,.History) }
     let open = value(db,"asking") != 0.0
     if !native.phone() {
-        mac_ask_turn(db)
         // An AppKit view with zero alpha still intercepts clicks. Keep its
         // closing spring visible inside a non-interactive host until reopened.
         if mount { native.put(db,"ask.parking",pass_box(root,bounds(root))) }
         let parking = node(db,"ask.parking")
         place(parking,0.0,0.0,l.width,l.height)
         let parent = if open { root } else { parking }
-        if native.get(panel,c"superview")!=parent { native.add(parent,panel) }
+        if native.get(panel,c"superview")!=parent {
+            native.add(parent,panel)
+            // Closed, it is the size of the bar and shows only its top.
+            if open { native.Apple.size(panel,native.Apple.sel(c"setBoundsOrigin:"),native.Size { w: 0.0,h: 0.0 }) }
+        }
         native.set(panel,c"setAccessibilityHidden:",native.num(if open { 0 } else { 1 }))
         for key in ["ask.field","ask.search"] { native.set(node(db,key),c"setEnabled:",native.num(if open { 1 } else { 0 })) }
         if node(db,"loaded") != node(db,"ask.current") {
@@ -380,7 +387,7 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     let old = frame_of(panel)
     defer {
         if native.phone() { ask_motion(db,l,old,open) }
-        else { mac_ask(root,db,old,open,p) }
+        else { mac_ask(db,old,open,p) }
     }
     if native.phone() { ask_fade(db,l,p,value(db,"foot")) }
     if !open { if !native.phone() { ask_fade(db,l,p,l.height-60.0) }; return }
@@ -417,14 +424,15 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     let extra = (if attached { 48.0 } else { 0.0 }) + (if suggestions { shortcuts } else { 0.0 }) + (if problem != native.nil() && !adding { 48.0 } else { 0.0 })
     let limit = std.f64.max(44.0,std.f64.min(390.0,bottom-l.top-bar-extra-16.0))
     let scroll = node(db,"ask.transcript")
-    let read = native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h
+    // Only a UIScrollView has one. Asking an NSScrollView stops this pass halfway.
+    let read = if phone { native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h } else { 0.0 }
     // Read back from its last line, or held by a finger, an answer stays where it is as more of it comes.
     let held = phone && (native.get(scroll,c"isTracking").bits() != 0 || read+bounds(scroll).h < native.Apple.dimensions(scroll,native.Apple.sel(c"contentSize")).h-24.0)
     let answering = busy || value(db,"motion.askBusy") != 0.0
     save(db,"motion.askBusy",if busy { 1.0 } else { 0.0 })
     let rows = if mode == 1.0 { 0.0 } else { transcript(root,p,w,limit,picker) }
     let h = bar+extra+rows
-    let x = if phone { 0.0 } else { left+(l.width-left-width)/2.0 }
+    let x = if phone { 0.0 } else { std.f64.floor(left+(l.width-left-width)/2.0) }
     if !phone { ask_fade(db,l,p,bottom-h) }
     place(panel,x,bottom-h,width,h)
     if !phone { writer_border(panel,p.hairline,1.0) }

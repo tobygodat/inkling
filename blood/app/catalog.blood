@@ -13,6 +13,25 @@ pub fn append_item(db: native.Obj, tab: u64, id: str, title: str) -> native.Obj 
     native.set(node(db,"items$tab"),c"addObject:",item)
     item
 }
+/// The page, its voice and its unsaved place all hang on the item the reader holds, so a reload
+/// goes on using that one while the text it was made for is still the text on disk.
+priv fn held_item(db: native.Obj, id: str, text: str) -> native.Obj needs { native.Apple } {
+    for item in [node(db,"reader.item"),node(node(db,"reader.ahead"),"reader.entry"),node(node(db,"reader.guess"),"reader.entry")] {
+        if item != native.nil() && native.text(node(item,"id")) == id && native.text(node(item,"reader.file")) == text { return item }
+    }
+    native.nil()
+}
+/// Changes whenever a book's text is written again.
+priv fn text_stamp(dir: str, id: books.book.BookId) -> str needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(books.library.book_path(dir,id)) ?? return ""
+    "${stat.modified.ns} ${stat.len} ${stat.inode}"
+}
+/// True when the open page shows other highlights than the shelf has.
+priv fn marks_differ(m: native.Obj, all: [books.highlights.Highlight]) -> bool needs { native.Apple } {
+    if value(m,"reader.marks") != all.len.to_f64() { return true }
+    for i in 0u64..all.len { if native.text(node(m,"reader.identity$i")) != reader_identity(all[i]) { return true } }
+    false
+}
 pub fn catalog(db: native.Obj) needs { native.Apple, std.sys.Fs } fails { std.sys.IoError } {
     let dir = directory(db)
     if dir.is_empty() { return }
@@ -42,8 +61,12 @@ pub fn catalog(db: native.Obj) needs { native.Apple, std.sys.Fs } fails { std.sy
         let article = e.format == .Article
         let destination = catalog.destinations.get_cloned(e.id.value) ?? (if e.inbox { catalog.defaults.get_cloned(if e.newsletter { "newsletters" } else { "feeds" }) ?? .Automatic } else { .Automatic })
         let library = if native.phone() && destination != .Automatic { destination == .Library } else { !article && !e.inbox }
-        let item = native.make(c"NSMutableDictionary")
+        let file = text_stamp("$dir/library",e.id)
+        let kept = held_item(db,e.id.value,file)
+        let reading = kept != native.nil() && kept == node(db,"reader.item")
+        let item = if kept != native.nil() { kept } else { native.make(c"NSMutableDictionary") }
         native.put(item,"id",native.string(e.id.value))
+        native.put(item,"reader.file",native.string(file))
         save(item,"settings.article",if article { 1.0 } else { 0.0 })
         save(item,"sources.restore",if article && !e.newsletter { 1.0 } else { 0.0 })
         save(item,"sources.library",if library { 1.0 } else { 0.0 })
@@ -51,7 +74,10 @@ pub fn catalog(db: native.Obj) needs { native.Apple, std.sys.Fs } fails { std.sy
         native.set(all,c"addObject:",item)
         if e.archived != 0 { recent.push(ArchivedRow { stamp: e.archived,index: native.get(all,c"count").bits()-1 }) }
         if e.archived == 0 || library { native.set(node(db,if library { "items1" } else { "items0" }),c"addObject:",item) }
-        for mark in lib.highlights(e.id) {
+        let highlights = lib.highlights(e.id)
+        // Typeset it again where it stands.
+        if reading && node(db,"reader.model") != native.nil() && marks_differ(node(db,"reader.model"),highlights.view_of()) { native.set(db,c"removeObjectForKey:",native.string("reader.key")) }
+        for mark in highlights {
             let m = native.make(c"NSMutableDictionary")
             native.put(m,"id",node(item,"id"))
             native.put(m,"title",node(item,"title"))
@@ -65,11 +91,17 @@ pub fn catalog(db: native.Obj) needs { native.Apple, std.sys.Fs } fails { std.sy
         native.put(item,"excerpt",native.string(e.excerpt.clone() ?? ""))
         native.put(item,"author",native.string(e.author.clone() ?? ""))
         let path = if article { lib.icon_path(e) } else { lib.cover_path(e) }
-        if path is .Some(file) { native.put(item,"picture",native.string(file)) }
+        if path is .Some(file) { native.put(item,"picture",native.string(file)) } else { native.set(item,c"removeObjectForKey:",native.string("picture")) }
         if article && node(icons,source) == native.nil() && node(item,"picture") != native.nil() && !library && e.archived == 0 { native.put(icons,source,node(item,"picture")) }
-        save(item,"progress",e.progress().to_f64())
-        save(item,"chapter",e.position.chapter.to_f64())
-        save(item,"fraction",e.position.fraction.to_f64())
+        // A place not saved yet, or being listened to, is newer than the one on disk.
+        if !reading || (value(db,"movedReader") == 0.0 && value(db,"reader.speech") == 0.0) {
+            let chapter = e.position.chapter.to_f64()
+            let fraction = e.position.fraction.to_f64()
+            if reading && (value(item,"chapter") != chapter || std.f64.abs(value(item,"fraction")-fraction) > 0.000001) { save(db,"reader.synced",1.0) }
+            save(item,"progress",e.progress().to_f64())
+            save(item,"chapter",chapter)
+            save(item,"fraction",fraction)
+        }
         save(item,"minutes",minutes(e.words).to_f64())
         let channel = catalog.channels.get_cloned(e.id.value)
         save(item,"channel",if channel == .Some(.Newsletter) { 3.0 } else if channel == .Some(.Feed) { 4.0 } else if e.inbox && e.newsletter { 3.0 } else if e.inbox { 4.0 } else { 2.0 })
