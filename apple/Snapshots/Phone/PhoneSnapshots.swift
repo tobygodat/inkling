@@ -37,7 +37,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
             let app = launch(data: dir, demo: true)
             let tabs = app.otherElements["tab-bar"]
             XCTAssertTrue(tabs.waitForExistence(timeout: 5), "the custom tab bar exists")
-            XCTAssertEqual(tabs.buttons.count, 5, "four tabs and Ask")
+            XCTAssertEqual(slots(tabs), 5, "four tabs and Ask")
             for tab in ["Inbox", "Library", "Writing", "Appearance"] {
                 XCTAssertTrue(tabs.buttons[tab].exists, "\(tab) is a tab")
             }
@@ -1429,7 +1429,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         let appearanceButton = app.buttons["appearance"]
         XCTAssertTrue(appearanceButton.wait(for: \.isHittable, toEqual: true, timeout: 5))
         appearanceButton.tap()
-        let size = app.buttons["size"].firstMatch
+        let size = app.descendants(matching: .any)["size"].firstMatch
         XCTAssertTrue(size.waitForExistence(timeout: 5))
         let sizeValue = try XCTUnwrap(size.value as? String)
         XCTAssertGreaterThan(try XCTUnwrap(Double(sizeValue)), 19, "The page follows the larger system body size")
@@ -1693,7 +1693,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         pin.tap()
         let pinnedTab = app.otherElements["tab-bar"].buttons["Highlights"]
         XCTAssertTrue(pinnedTab.waitForExistence(timeout: 5), "pinned Highlights icon appears in the tab bar")
-        XCTAssertEqual(app.otherElements["tab-bar"].buttons.count, 6, "four tabs, a pinned one and Ask")
+        XCTAssertEqual(slots(app.otherElements["tab-bar"]), 6, "four tabs, a pinned one and Ask")
         pinnedTab.tap()
         XCTAssertTrue(app.navigationBars["Highlights"].waitForExistence(timeout: 5), "tapping the pinned icon opens Highlights directly")
         shoot("dark-pinned-tab")
@@ -1758,7 +1758,7 @@ nonisolated final class PhoneSnapshots: XCTestCase {
         let again = launch(data: "\(base)/pin-tab", demo: false)
         let tabs = again.otherElements["tab-bar"]
         XCTAssertTrue(tabs.waitForExistence(timeout: 5))
-        XCTAssertEqual(tabs.buttons.count, 7)
+        XCTAssertEqual(slots(tabs), 7)
         for title in ["Inbox", "Library", "Writing", "Appearance", "Highlights", "Archive"] {
             let tab = tabs.buttons[title]
             XCTAssertTrue(tab.isHittable)
@@ -2360,6 +2360,12 @@ nonisolated final class PhoneSnapshots: XCTestCase {
     @MainActor private func toTop(_ app: XCUIApplication) {
         for _ in 0..<2 { app.collectionViews.firstMatch.swipeDown(velocity: .fast) }
         sleep(1)
+    }
+
+    /// The buttons of the tab bar. XCUITest calls every view in a view with the tab bar trait a
+    /// button, so its line and captions count too, though VoiceOver never lands on them.
+    @MainActor private func slots(_ bar: XCUIElement) -> Int {
+        bar.buttons.matching(NSPredicate(format: "identifier != ''")).count
     }
 
     @MainActor func row(_ app: XCUIApplication, _ title: String) -> XCUIElement {

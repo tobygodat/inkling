@@ -13,7 +13,8 @@ final class FoundationJourney: XCTestCase {
         XCTAssertTrue(walking.waitForExistence(timeout: 15))
         capture("inbox")
         let dock = app.otherElements["tab-bar"]
-        XCTAssertEqual(dock.buttons.count, 5)
+        // Its line and captions are buttons to XCUITest too, but have no name.
+        XCTAssertEqual(dock.buttons.matching(NSPredicate(format: "identifier != ''")).count, 5)
         for id in ["tab-inbox", "tab-library", "ask", "tab-writing", "tab-pin-appearance"] {
             let frame = app.buttons[id].frame
             XCTAssertGreaterThanOrEqual(min(frame.width, frame.height), 44)

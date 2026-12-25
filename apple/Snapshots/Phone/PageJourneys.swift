@@ -28,7 +28,7 @@ extension PhoneSnapshots {
     @MainActor private func assertList(_ app: XCUIApplication, _ title: String, _ message: String) {
         XCTAssertTrue(app.buttons["ask"].wait(for: \.label, toEqual: "Ask", timeout: 5), "\(message): Ask is the list's again")
         XCTAssertTrue(row(app, title).wait(for: \.isHittable, toEqual: true, timeout: 5), "\(message): the row is back")
-        XCTAssertFalse(app.textViews["reader"].exists, "\(message): the page is gone")
+        XCTAssertTrue(app.textViews["reader"].waitForNonExistence(timeout: 5), "\(message): the page is gone")
         XCTAssertTrue(app.navigationBars.buttons["open-profile"].isHittable, "\(message): the list's own bar is back")
     }
 
