@@ -63,6 +63,51 @@ test "a scroll that ends after a sync lands keeps its place on the shelf" {
     }
 }
 
+test "places wait half a minute while reading, and coming back to the app soon after a sync starts none" {
+    provide { Services, native.Apple, Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.with_prefix("inkling-place")?
+        defer { let _ = try temp.close() }
+        let root = open_reader(temp.path())?
+        let db = store(root)
+        let now = wall()
+        save(db,"account.signed",1.0)
+        // So nothing here starts a real job: a sync asked for only shows in `account.again`.
+        save(db,"account.busy",1.0)
+        save(db,"account.poll",now+300.0)
+        save(db,"account.synced",now)
+        reader_position(db,150,false)
+        remember(db)
+        let first = value(db,"account.placeDue")
+        assert first >= now+30.0 && value(db,"account.due") == 0.0
+        reader_position(db,250,false)
+        remember(db)
+        assert value(db,"account.placeDue") == first
+        assert !sync_due(db,now+5.0,false) && sync_due(db,first,false)
+        // Leaving the page or the app sends it, with a scroll that hadn't been saved yet.
+        save(db,"target",0.0)
+        assert sync_due(db,now+5.0,false)
+        save(db,"target",1.0)
+        reader_position(db,350,false)
+        place_now(root)
+        assert value(db,"account.again") == 1.0 && at(shelved(db,"walden"),3.0,0.5)
+
+        save(db,"account.placeDue",0.0)
+        save(db,"account.again",0.0)
+        place_now(root)
+        assert value(db,"account.again") == 0.0
+        assert !sync_due(db,now+14.0,true) && sync_due(db,now+15.0,true)
+        // The clock was put back.
+        assert sync_due(db,now-60.0,true)
+        save(db,"account.syncing",1.0)
+        assert !sync_due(db,now+15.0,true)
+        // An edit still goes when it is due.
+        save(db,"account.due",now+3.0)
+        assert sync_due(db,now+3.0,true)
+    }
+}
+
 test "a sync leaves the open page and its voice alone, and an unmoved reader takes a newer place" {
     provide { Services, native.Apple } {
         let pool = native.pool()

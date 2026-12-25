@@ -229,6 +229,7 @@ pub fn landed(move job: native.Obj) {
             }
         }
         let error = node(job,"account.error")
+        if error == native.nil() && (op == "sync" || op == "in") { save(db,"account.synced",wall()) }
         let deciding = op == "approve" || op == "block"
         if deciding { save(db,"account.senderBusy",0.0) }
         if expired || op == "sync" || op == "in" || op == "out" {
@@ -237,7 +238,7 @@ pub fn landed(move job: native.Obj) {
         if !signed_in(db) {
             forget(db,"account.access")
             if !isolated() { let _ = native.get(node(db,"sources.repairTask"),c"cancel") }
-            for key in ["account.connected","account.token","account.copied","account.agents","account.due","account.sendersFull","account.senderBusy","account.feedsLoading"] { save(db,key,0.0) }
+            for key in ["account.connected","account.token","account.copied","account.agents","account.due","account.placeDue","account.synced","account.sendersFull","account.senderBusy","account.feedsLoading"] { save(db,key,0.0) }
             text(node(db,"settings.readwise-token-field"),native.string(""))
             native.put(db,"account.feeds",native.make(c"NSArray"))
             native.put(db,"account.senders",native.make(c"NSArray"))
@@ -319,7 +320,8 @@ pub fn account_job(root: native.Obj, op: str, input: str) needs { native.Apple, 
     save(db,"account.busy",1.0)
     save(db,"account.syncing",if op == "sync" { 1.0 } else { 0.0 })
     native.put(db,"account.now",native.string(op))
-    if op == "sync" { remember(db) }
+    // This pass takes the place along.
+    if op == "sync" { remember(db); save(db,"account.placeDue",0.0) }
     let job = native.make(c"NSMutableDictionary")
     native.put(job,"root",root)
     for key in ["directory","account.keys","account.settled"] {
@@ -345,7 +347,32 @@ pub fn account_doing(db: native.Obj,ops: [str]) -> bool needs { native.Apple } {
 }
 
 pub fn sync_soon(db: native.Obj) needs { native.Apple } {
-    if signed_in(db) { save(db,"account.due",native.Apple.d(native.Apple.cls(c"NSDate"),native.Apple.sel(c"timeIntervalSinceReferenceDate"))+3.0) }
+    if signed_in(db) { save(db,"account.due",wall()+3.0) }
+}
+/// Reading moves the place at every pause, and each sync reads every document and highlight, so the
+/// places of half a minute go up together.
+pub fn place_soon(db: native.Obj) needs { native.Apple } {
+    if signed_in(db) && value(db,"account.placeDue") == 0.0 { save(db,"account.placeDue",wall()+30.0) }
+}
+/// Sends a place still waiting to go before iOS suspends the app.
+pub fn place_now(root: native.Obj) needs { native.Apple, Events, Library } {
+    let db = store(root)
+    remember(db)
+    if value(db,"account.placeDue") > 0.0 { account_job(root,"sync","") }
+}
+priv fn wall() -> f64 needs { native.Apple } {
+    native.Apple.d(native.Apple.cls(c"NSDate"),native.Apple.sel(c"timeIntervalSinceReferenceDate"))
+}
+
+/// Whether to sync at `now`. Coming back to the app isn't worth a sync while one runs or within 15
+/// seconds of the last, and iPhone says so twice each time. A place goes once the reader leaves its page.
+priv fn sync_due(db: native.Obj,now: f64,launch: bool) -> bool needs { native.Apple } {
+    let since = now-value(db,"account.synced")
+    let fresh = value(db,"account.syncing") > 0.0 || (since >= 0.0 && since < 15.0)
+    let due = value(db,"account.due")
+    let place = value(db,"account.placeDue")
+    let reading = value(db,"target") > 0.0 && value(db,"tab") != 2.0
+    (launch && !fresh) || now >= value(db,"account.poll") || (due > 0.0 && now >= due) || (place > 0.0 && (now >= place || !reading))
 }
 
 pub fn start_account(root: native.Obj) needs { native.Apple, Events, Library } {
@@ -368,13 +395,13 @@ pub fn start_account(root: native.Obj) needs { native.Apple, Events, Library } {
 
 pub fn account_tick(root: native.Obj, launch: bool) needs { native.Apple, Events, Library } {
     let db = store(root)
-    let now = native.Apple.d(native.Apple.cls(c"NSDate"),native.Apple.sel(c"timeIntervalSinceReferenceDate"))
-    let due = value(db,"account.due")
+    let now = wall()
     show_failure(root)
     if launch { schedule_finish(root) }
     if launch && native.phone() { request_import(root,if share_enabled() { "receive" } else { "automatic" }) }
-    if launch || now >= value(db,"account.poll") || (due > 0.0 && now >= due) {
+    if sync_due(db,now,launch) {
         save(db,"account.due",0.0)
+        save(db,"account.placeDue",0.0)
         save(db,"account.poll",now+300.0)
         account_job(root,"sync","")
     }
