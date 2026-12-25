@@ -23,6 +23,10 @@ pub struct NarrationPhrase {
     pub pause_ms: u32
 }
 
+/// Something a character says, in UTF-16 units of the excerpt.
+@derive(Eq, Show)
+pub struct NarrationLine { pub start: u64, pub end: u64, pub who: str }
+
 pub fn narration_phrases(text: str) -> Vec<NarrationPhrase> {
     let empty: Map<str, str> = Map.new<str, str>()
     narration_reading(text, "", "", false, empty)
@@ -64,10 +68,19 @@ pub fn narration_reading(
     cast: bool,
     readings: Map<str, str>,
 ) -> Vec<NarrationPhrase> {
+    read(text, before, after, cast, .None, readings)
+}
+
+/// The same, with every speaker taken from `books.narration.scene.casting`.
+pub fn narration_cast_reading(text: str, before: str, after: str, move said: Vec<NarrationLine>, readings: Map<str, str>) -> Vec<NarrationPhrase> {
+    read(text, before, after, true, .Some(said), readings)
+}
+
+priv fn read(text: str, before: str, after: str, cast: bool, move said: Option<Vec<NarrationLine>>, readings: Map<str, str>) -> Vec<NarrationPhrase> {
     let phrases = books.narration.with_pronunciations(text, readings)
     let original = books.narration.unicode.encode_utf16(text)
     let orig_view: [u16] = original.view_of()
-    let directed = books.narration.performance.direct(text, before, after, move phrases, cast)
+    let directed = books.narration.performance.direct(text, before, after, move phrases, cast, said)
     let out: Vec<NarrationPhrase> = Vec.with_capacity<NarrationPhrase>(directed.len())
     for part in move directed {
         let spoken_u16 = books.narration.unicode.encode_utf16(part.phrase.spoken)
@@ -166,7 +179,10 @@ pub fn narration_reading(
 /// back to the single printed token “$5”.
 namespace books.narration
 
-pub const LIMIT: u64 = 210u64
+/// How much one take holds. 98 sentences in 100 fit, so they keep their shape. The voice could take
+/// half as much again, but its first sound would come later and it would need over 1 GB for a moment.
+/// Rust and Swift stop at 210.
+pub const LIMIT: u64 = 300u64
 
 @derive(Copy, Eq, Show)
 pub struct Span {
@@ -659,6 +675,11 @@ priv fn pronounce(text: str, prev: str, next: str) -> (str, bool) {
         spoken = .Some(period)
     } else if body == "&" {
         spoken = .Some("and")
+    } else if body == "Ay" {
+        // Yes, not the letter A. The voice knows this spelling.
+        spoken = .Some("Aye")
+    } else if body == "ay" {
+        spoken = .Some("aye")
     } else {
         spoken = books.narration.numbers.number(body, prev, next)
     }
@@ -689,9 +710,9 @@ pub fn cost(text: str) -> u64 {
         let b = text.byte(i)
         if b < 128u8 {
             if std.text.is_ascii_digit(b) {
-                total += 5u64
+                total += 7u64
             } else if std.text.is_ascii_upper(b) {
-                total += 2u64
+                total += 3u64
             } else {
                 total += 1u64
             }
@@ -705,54 +726,66 @@ pub fn cost(text: str) -> u64 {
     total
 }
 
-priv fn ends_with_clause_punct(text: str) -> bool {
+/// How good a place this is to breathe: not at all, a comma, a comma before a new clause, or a
+/// semicolon, colon or dash.
+priv fn breath(text: str, next: str) -> u64 {
     let e = text.len()
     while e > 0u64 {
         let prev = std.text.char_start_before(text, e)
         let d = std.text.decode_char(text, prev)
-        if d.c == 0x201Du32 || d.c == 0x22u32 || d.c == 0x29u32 {
+        if d.c == 0x201Du32 || d.c == 0x2019u32 || d.c == 0x22u32 || d.c == 0x29u32 {
             e = prev
         } else {
             break
         }
     }
     if e == 0u64 {
-        return false
+        return 0u64
     }
-    let last_start = std.text.char_start_before(text, e)
-    let c = std.text.decode_char(text, last_start).c
-    c == 0x2Cu32 || c == 0x3Bu32 || c == 0x3Au32 || c == 0x2014u32 || c == 0x2013u32
+    let c = std.text.decode_char(text, std.text.char_start_before(text, e)).c
+    if c == 0x3Bu32 || c == 0x3Au32 || c == 0x2014u32 || c == 0x2013u32 { return 3u64 }
+    if c != 0x2Cu32 { return 0u64 }
+    for word in ["and", "but", "for", "or", "nor", "yet", "so", "that", "which", "who", "when", "while", "if", "though", "because", "as", "I", "he", "she", "it", "we", "they", "you"] {
+        if next == word { return 2u64 }
+    }
+    1u64
+}
+
+/// Where to cut words too long for one take: the best breath near an even share.
+priv fn cut_at(words: [Word]) -> u64 {
+    let total = 0u64
+    for w in words { total += cost(w.text) + 1u64 }
+    if total <= LIMIT + 1u64 {
+        return words.len
+    }
+    let share = total / ((total + LIMIT - 1u64) / LIMIT)
+    let used = 0u64
+    let fits = 0u64
+    let best = (0u64, 0u64)
+    let i = 0u64
+    while i < words.len {
+        used += cost(words[i].text) + 1u64
+        if used > LIMIT + 1u64 {
+            break
+        }
+        fits = i + 1u64
+        if used >= LIMIT / 4u64 && fits < words.len {
+            let next: view str = core_view(words[fits].text)
+            let kind = breath(words[i].text, next)
+            let off = if used > share { used - share } else { share - used }
+            let score = if kind == 0u64 { 0u64 } else { 1000u64 + (if kind == 3u64 { 200u64 } else { kind * 40u64 }) - off }
+            if score > best.0 { best = (score, fits) }
+        }
+        i += 1u64
+    }
+    // Forward progress even if a single word somehow exceeded LIMIT.
+    if best.1 > 0u64 { best.1 } else if fits > 0u64 { fits } else { 1u64 }
 }
 
 priv fn emit(mut result: Vec<Phrase>, words: [Word]) {
     let offset: u64 = 0u64
     while offset < words.len {
-        let used: u64 = 0u64
-        let count: u64 = 0u64
-        let clause: Option<u64> = .None
-        let idx = offset
-        while idx < words.len {
-            let add_space: u64 = if count > 0u64 { 1u64 } else { 0u64 }
-            used += add_space + cost(words[idx].text)
-            if used > LIMIT {
-                break
-            }
-            count += 1u64
-            if used >= LIMIT / 3u64 && ends_with_clause_punct(words[idx].text) {
-                clause = .Some(count)
-            }
-            idx += 1u64
-        }
-        // Untrusted safety bound: guarantee forward progress even if a single word somehow exceeded LIMIT.
-        if count == 0u64 {
-            count = 1u64
-        }
-        let remaining = words.len - offset
-        if count < remaining {
-            if clause is .Some(c) {
-                count = c
-            }
-        }
+        let count = cut_at(words[offset..words.len])
         let spoken = std.text.Builder.new()
         let spans: Vec<Span> = Vec.with_capacity<Span>(count)
         let at: u64 = 0u64

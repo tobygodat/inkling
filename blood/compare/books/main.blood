@@ -461,11 +461,33 @@ priv fn run_narration(in_path: str, out_path: str) needs { std.sys.Fs, std.sys.C
     std.sys.Fs.write(out_path, std.bytes.of_str(w.finish()))?
 }
 
+/// Who the text names, then every line of dialogue with who says it. A dash means nobody could tell.
+priv fn run_cast(in_path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(in_path)?)
+    let timer = std.time.Timer.start()
+    let known = books.narration.people.people(text)
+    let named = timer.elapsed_ns()
+    let out = std.text.Builder.new()
+    for p in known.all { out.push_str("person\t${p.name}\t${match p.family { .Some(.He) => "he", .Some(.She) => "she", _ => "-" }}\n") }
+    let slowest = 0u64
+    for c in books.narration.scene.conversations(text) {
+        let scene = text[c.0..c.1].clone()
+        let map = books.narration.excerpt.Utf16Map.new(scene)
+        let each = std.time.Timer.start()
+        let lines = books.narration.scene.follow(scene, known)
+        slowest = std.num.max(slowest, each.elapsed_ns())
+        if !lines.is_empty() { out.push_str("scene\t${scene.len()}\n") }
+        for l in lines { out.push_str("line\t${match l.who { .Some(w) => w.clone(), .None => if l.followed { "I" } else { "-" } }}\t${map.slice_u16(l.start, l.end) ?? ""}\n") }
+    }
+    std.sys.Stdio.write_out(out.finish())?
+    std.sys.Stdio.eprintln("people ${named / 1000000} ms, all ${timer.elapsed_ns() / 1000000} ms, slowest conversation ${slowest / 1000} us")
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, host.PureHash, NoopPdf } {
         let args = std.os.args()
         if args.len() < 1 {
-            std.sys.Stdio.eprintln("usage: compare_books <epub|markdown|search|library-write|library-read|narration> ...")
+            std.sys.Stdio.eprintln("usage: compare_books <epub|markdown|search|library-write|library-read|narration|cast> ...")
             return 2u8
         }
         let cmd = args[0].clone()
@@ -487,6 +509,8 @@ pub fn main() -> u8 {
                 run_library_read(args[1], args[2])?
             } else if cmd == "narration" && args.len() == 3 {
                 run_narration(args[1], args[2])?
+            } else if cmd == "cast" && args.len() == 2 {
+                run_cast(args[1])?
             } else {
                 std.sys.Stdio.eprintln("bad args for command: $cmd")
                 return 2u8

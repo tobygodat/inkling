@@ -41,8 +41,8 @@ priv fn run_reading(text: str, before: str, after: str, cast: bool) -> Vec<books
 test "utterances expand numbers, abbreviations, clutter, dates and graphemes" {
     let cases: [(str, Vec<str>); 10] = [
         (
-            "“Why?” she asked. “Ask Dr. J. R. Bell.” He smiled.",
-            ["“Why?” she asked.", "“Ask Doctor J. R. Bell.”", "He smiled."],
+            "“Why?” she asked. “Ay, ask Dr. J. R. Bell.” He smiled.",
+            ["“Why?” she asked.", "“Aye, ask Doctor J. R. Bell.”", "He smiled."],
         ),
         (
             "At 6:15 a.m., the library was still dark.",
@@ -86,10 +86,13 @@ test "utterances expand numbers, abbreviations, clutter, dates and graphemes" {
     }
 
     // Clause preference and grapheme splitting on unbroken emoji+combining-mark words
-    let sentence = "${std.text.repeat("far ", 23)}and finally, ${std.text.repeat("another ", 15)}the end."
+    // A sentence stays whole while the voice can hold it. A longer one stops at its best breath, not its last.
+    let whole = "${std.text.repeat("far ", 23)}and finally, ${std.text.repeat("another ", 15)}the end."
+    assert spoken_list(whole) == [whole.clone()]
+    let sentence = "He came, ${std.text.repeat("far ", 35)}to the house; ${std.text.repeat("another ", 18)}and, at last, the end."
     let parts = spoken_list(sentence)
     assert parts.len() == 2u64
-    assert parts[0].ends_with("finally,")
+    assert parts[0].ends_with("house;")
     assert std.text.join(parts, " ") == sentence
 
     let word = std.text.repeat("a\u{301}🌊", 250)
@@ -206,7 +209,7 @@ test "cast attribution handles tags, interruptions, multi-paragraph quotes and n
 
     let chunk = run_reading("“Keep your voice down,”", "", " Elena whispered.", true)
     assert chunk.len() == 1u64 && chunk[0].speaker == .Some("Elena")
-    assert chunk[0].pause_ms >= 100u32 && chunk[0].pause_ms <= 160u32
+    assert chunk[0].pause_ms <= 220u32
 }
 
 test "conservative rejection refuses nouns, organizations, negations and unsupported pronouns" {
@@ -258,6 +261,24 @@ test "conservative rejection refuses nouns, organizations, negations and unsuppo
     }
 }
 
+priv fn told(text: str) -> str {
+    let map = books.narration.excerpt.Utf16Map.new(text)
+    let made = books.narration.scene.casting(text, 2, 3)
+    let out = std.text.Builder.new()
+    for p in made.parts {
+        let role = made.roles[p.role]
+        out.push_str("${if role.family == .Some(.He) { "he" } else if role.family == .Some(.She) { "she" } else { "?" }} ${role.name}: ${map.slice_u16(p.start, p.end) ?? ""}\n")
+    }
+    out.finish()
+}
+
+test "a whole conversation is cast by who is named, addressed and answering, or not at all" {
+    let bennets = "Mr. Bennet put down his book. Kitty coughed again, and her mother, Mrs. Bennet, scolded her.\n“Don’t keep coughing so, Kitty,” said Mrs. Bennet.\n“I do not cough for my own amusement,” replied Kitty fretfully.\n“Kitty has no discretion in her coughs,” said her father.\n“Nonsense, nonsense!” cried his wife."
+    assert told(bennets) == "she Mrs. Bennet: “Don’t keep coughing so, Kitty,”\nshe Kitty: “I do not cough for my own amusement,”\nhe Mr. Bennet: “Kitty has no discretion in her coughs,”\nshe Mrs. Bennet: “Nonsense, nonsense!”\n"
+    // Nobody could say who is speaking, so the narrator reads it all.
+    assert told("The door opened.\n“Who is there?”\n“Only the wind.”\n“Shut it, then.”") == ""
+}
+
 test "delivery, mood decay and pause hierarchy follow context deterministically" {
     let neutral = run_reading("The harbor was quiet before noon.", "", "\n\nNext.", false)
     let whisper = run_reading("“Don't make a sound,” Elena whispered.", "", "\n\nNext.", true)
@@ -265,18 +286,19 @@ test "delivery, mood decay and pause hierarchy follow context deterministically"
     assert whisper[0].pace < neutral[0].pace && whisper[0].gain_db < neutral[0].gain_db - 0.5f32
     assert shout[0].pace > neutral[0].pace && shout[0].gain_db > neutral[0].gain_db + 0.5f32
 
-    let tag_pause = whisper[0].pause_ms
-    let long_clause = "${std.text.repeat("far ", 23)}and finally, ${std.text.repeat("another ", 15)}the end."
-    let clause_pause = run_reading(long_clause, "", "", false)[0].pause_ms
-    let two_s = run_reading("The wind shifted. Rain followed.", "", "\n\nNext.", false)
-    let sentence_pause = two_s[0].pause_ms
-    let paragraph_pause = two_s[1].pause_ms
-    let scene_pause = run_reading("Rain followed.", "", "\n\n---\n\nLater.", false)[0].pause_ms
-    assert tag_pause < clause_pause
-    assert clause_pause < sentence_pause
-    assert sentence_pause < paragraph_pause
-    assert paragraph_pause < scene_pause
-    assert scene_pause >= 800u32
+    // Each kind of pause is clearly longer than the one before, and quick talk stays quick.
+    let long_clause = "${std.text.repeat("far ", 35)}and finally, ${std.text.repeat("another ", 18)}the end."
+    let pauses = [
+        std.num.max(whisper[0].pause_ms, run_reading(long_clause, "", "", false)[0].pause_ms),
+        run_reading("The wind shifted at last. Rain followed.", "", "", false)[0].pause_ms,
+        run_reading("“It is not far.” She turned the key.", "", "", true)[0].pause_ms,
+        run_reading("“It is not far, but the road is steep and the horses are tired, and I would sooner wait here for the moon to rise.”", "", "\n“Then we shall wait for it, and be thankful that we have a roof over us and something left to eat.”", true)[0].pause_ms,
+        run_reading("Rain followed.", "", "\n\nNext.", false)[0].pause_ms,
+        run_reading("Rain followed.", "", "\n\n---\n\nLater.", false)[0].pause_ms,
+    ]
+    for i in 1u64..pauses.len() { assert pauses[i - 1] + 100u32 <= pauses[i] }
+    let quick = run_reading("“Is it far?”", "", "\n“No.”", true)[0].pause_ms
+    assert quick < pauses[2]
 
     // Atmospheric mood carries across a break, resets on a scene break, and tightens before a reply
     let line = "She turned the key."

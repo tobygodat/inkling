@@ -604,7 +604,7 @@ extension PhoneSnapshots {
 
         // Open Walden in Library once for clips 9, 10, 11, 12, 13.
         let needsWalden = !wanted.isDisjoint(with: [
-            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "ask-caught", "ask-long", "ask-back", "ask-away", "ask-select", "tab-away-reader", "listen", "listen-middle", "voice-sheet", "voice-turns", "ask-stop", "book-exits",
+            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "ask-caught", "ask-long", "ask-back", "ask-away", "ask-select", "tab-away-reader", "listen", "listen-middle", "voice-sheet", "voice-turns", "voice-files", "ask-stop", "book-exits",
         ])
         if needsWalden {
             tabLibrary.tap()
@@ -935,6 +935,33 @@ extension PhoneSnapshots {
                         usleep(500_000)
                     }
                 }
+            }
+            // Only when named: the open sheet as the voices are removed, and as they arrive.
+            if wanted.contains("voice-files") {
+                if !app.buttons["listen"].exists { norm(0.5, 0.45).tap() }
+                XCTAssertTrue(app.buttons["listen"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+                spot(app.buttons["listen"]).tap()
+                let speed = app.buttons["listening-speed"]
+                XCTAssertTrue(speed.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                spot(speed).tap()
+                let remove = app.buttons["remove-voices"].firstMatch
+                XCTAssertTrue(remove.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                spot(remove).tap()
+                let sure = app.buttons["voice-confirm-yes"].firstMatch
+                XCTAssertTrue(sure.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                let surePt = spot(sure)
+                usleep(400_000)
+                try film("voice-files") {
+                    surePt.tap()
+                    let get = app.buttons["download-voices"].firstMatch
+                    XCTAssertTrue(get.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                    usleep(700_000)
+                    spot(get).tap()
+                    usleep(1_200_000)
+                }
+                spot(app.buttons["close-voice-settings"]).tap()
+                XCTAssertTrue(app.buttons["stop-listening"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+                spot(app.buttons["stop-listening"]).tap()
             }
             if wanted.contains("voice-sheet") || wanted.contains("voice-turns") {
                 // The scroll above folded the bars away.

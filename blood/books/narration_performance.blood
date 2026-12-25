@@ -44,12 +44,14 @@ pub fn direct(
     after: str,
     move phrases: Vec<books.narration.Phrase>,
     cast: bool,
+    said: Option<Vec<books.NarrationLine>>,
 ) -> Vec<Directed> {
     if phrases.is_empty() {
         return []
     }
     let text_map = books.narration.excerpt.Utf16Map.new(text)
     let analysis = books.narration.attribution.analyze_text(text, before, after, text_map)
+    if said is .Some(lines) { analysis.quotes = recast(analysis.quotes, lines) }
     let pieces = build_pieces(move phrases, text_map, analysis, cast)
     let plen = pieces.len()
     let paces: Vec<f32> = Vec.with_capacity<f32>(plen)
@@ -73,7 +75,7 @@ pub fn direct(
         let pause = if has_next {
             compute_pause_with_next(pieces[i], pieces[i + 1u64], text_map)
         } else {
-            compute_pause_last(pieces[i], analysis, after)
+            compute_pause_last(pieces[i], analysis, text, after)
         }
         paces.push(pace)
         gains.push(gain)
@@ -93,6 +95,24 @@ pub fn direct(
         })
         k += 1u64
     }
+    out
+}
+
+/// The whole conversation knows better than one excerpt who speaks, and says nothing when unsure.
+/// The tone stays with the words it came from.
+priv fn recast(quotes: Vec<books.narration.attribution.QuoteRegion>, lines: Vec<books.NarrationLine>) -> Vec<books.narration.attribution.QuoteRegion> {
+    let out: Vec<books.narration.attribution.QuoteRegion> = []
+    let i = 0u64
+    for l in lines {
+        while i < quotes.len() && quotes[i].source_end <= l.start {
+            out.push(books.narration.attribution.QuoteRegion { speaker: .None, ..quotes[i] })
+            i += 1
+        }
+        let tone = books.narration.verbs.DeliveryTone.Neutral
+        while i < quotes.len() && quotes[i].source_start < l.end { tone = tone.combine(quotes[i].tone); i += 1 }
+        out.push(books.narration.attribution.QuoteRegion { source_start: l.start, source_end: l.end, speaker: .Some(l.who.clone()), tone })
+    }
+    while i < quotes.len() { out.push(books.narration.attribution.QuoteRegion { speaker: .None, ..quotes[i] }); i += 1 }
     out
 }
 
@@ -804,31 +824,63 @@ priv fn compute_delivery(
     (clamp_f32(pace, PACE_MIN, PACE_MAX), clamp_f32(gain, GAIN_MIN, GAIN_MAX))
 }
 
-priv fn paragraph_pause(
-    piece: Piece,
-    reply: bool,
-    following: books.narration.verbs.DeliveryTone,
-) -> u32 {
+/// How long the silence after a take lasts. Rust and Swift keep nearly every pause between 300 and
+/// 475 ms, so a new sentence, a new speaker and a new paragraph all sound alike. Here each has its
+/// own length, and none inside a sentence is as long as the one between speakers.
+/// The voice leaves about 60 ms of the pause for its own last sound.
+priv const CLAUSE: u32 = 200u32
+priv const TAG: u32 = 180u32
+priv const SENTENCE: u32 = 410u32
+/// Between what is said and what is told, in one paragraph.
+priv const TURN: u32 = 560u32
+priv const REPLY: u32 = 660u32
+priv const PARAGRAPH: u32 = 940u32
+priv const SCENE: u32 = 1500u32
+
+priv fn has_ellipsis(punct: str) -> bool { punct.contains("…") || punct.ends_with("...") }
+
+/// `words` are both paragraphs': a quick exchange stays quick.
+priv fn paragraph_pause(piece: Piece, reply: bool, following: books.narration.verbs.DeliveryTone, words: u64) -> u32 {
     let punct: view str = trimmed_end_punct_view(piece.spoken)
-    if punct.contains("…") || punct.ends_with("...") {
-        590u32
-    } else if (piece.is_quote || piece.is_tag) && reply {
-        if punct.contains("?") || piece.is_tag {
-            320u32
-        } else {
-            370u32
-        }
-    } else if following is .Urgent {
-        325u32
-    } else if prose_atmospheric_tone(piece.spoken) is .Urgent {
-        if reply { 350u32 } else { 410u32 }
-    } else if following is .Solemn || prose_atmospheric_tone(piece.spoken) is .Solemn {
-        555u32
-    } else if punct.contains("?") {
-        520u32
+    if (piece.is_quote || piece.is_tag) && reply {
+        if has_ellipsis(punct) { REPLY + 100u32 } else if words <= 20u64 { REPLY - 160u32 } else if words <= 45u64 { REPLY - 60u32 } else { REPLY }
+    } else if has_ellipsis(punct) || following is .Solemn || prose_atmospheric_tone(piece.spoken) is .Solemn {
+        PARAGRAPH + 100u32
+    } else if following is .Urgent || prose_atmospheric_tone(piece.spoken) is .Urgent {
+        PARAGRAPH - 180u32
     } else {
-        475u32
+        PARAGRAPH
     }
+}
+
+/// A break inside a sentence. The strongest mark at the end decides.
+priv fn clause_pause(punct: str) -> u32 {
+    if punct.contains(";") || punct.contains(":") {
+        CLAUSE + 60u32
+    } else if punct.contains(",") || punct.contains("—") || punct.contains("–") {
+        CLAUSE
+    } else {
+        CLAUSE - 80u32
+    }
+}
+
+/// A take of telling may hold a quote further on; that isn't a reply.
+priv fn opens_quote(text: str) -> bool {
+    match books.narration.unicode.first_char(text) {
+        .Some(c) => c == 0x201Cu32 || c == 0x2018u32 || c == 0xABu32 || c == 0x22u32 || c == 0x27u32
+        .None => false
+    }
+}
+
+/// How many words the paragraphs on both sides of a gap have.
+priv fn words_around(before: str, after: str) -> u64 {
+    let first = books.narration.unicode.trim_unicode_view(before)
+    let next = books.narration.unicode.trim_unicode_view(after)
+    let from = first.len()
+    while from > 0u64 && first.byte(from - 1u64) != 0x0Au8 { from -= 1u64 }
+    let to = 0u64
+    while to < next.len() && next.byte(to) != 0x0Au8 { to += 1u64 }
+    books.narration.unicode.word_count_unicode(first[from..first.len()]) + books.narration.unicode.word_count_unicode(next[0u64..to])
 }
 
 priv fn compute_pause_with_next(
@@ -837,93 +889,67 @@ priv fn compute_pause_with_next(
     text_map: books.narration.excerpt.Utf16Map,
 ) -> u32 {
     let punct: view str = trimmed_end_punct_view(piece.spoken)
-    let is_ellipsis = punct.contains("…") || punct.ends_with("...")
     let gap = text_map.slice_u16(piece.source_end, next_piece.source_start) ?? ""
 
     // 1. Internal scene break between pieces inside `text`
     if books.narration.excerpt.gap_has_scene_break(gap) {
-        return if is_ellipsis || punct.contains("?") { 1000u32 } else { 950u32 }
+        return SCENE
     }
 
     // 2. Internal paragraph break inside `text`
     if books.narration.excerpt.gap_has_paragraph_break(gap) {
-        return paragraph_pause(piece, next_piece.is_quote, prose_atmospheric_tone(next_piece.spoken))
+        return paragraph_pause(piece, next_piece.is_quote && opens_quote(next_piece.spoken), prose_atmospheric_tone(next_piece.spoken), words_around(piece.spoken, next_piece.spoken))
     }
 
-    // 3. Dialogue tag boundaries (~130ms)
-    if piece.is_quote && next_piece.is_tag && !next_piece.is_pre_tag {
-        return if punct.contains(",") || punct.contains("—") || punct.contains("–") { 120u32 } else { 135u32 }
+    // 3. Dialogue tag boundaries
+    if (piece.is_quote && next_piece.is_tag && !next_piece.is_pre_tag) || (piece.is_tag && piece.is_pre_tag && next_piece.is_quote) {
+        return TAG
     }
-    if piece.is_tag && piece.is_pre_tag && next_piece.is_quote {
-        return if punct.contains(":") { 145u32 } else { 130u32 }
-    }
-    if piece.is_tag && piece.tag_continues_quote && next_piece.is_quote {
-        return if ends_sentence(piece.spoken) { 280u32 } else { 125u32 }
+    if piece.is_tag && piece.tag_continues_quote && next_piece.is_quote && !ends_sentence(piece.spoken) {
+        return TAG
     }
 
-    // 4. Inter-clause splits within a sentence (~170ms)
+    // 4. Inter-clause splits within a sentence
     if !ends_sentence(piece.spoken) {
-        if punct.contains(";") || punct.contains(":") {
-            return 205u32
+        // “Thank you, sir,” And Jo was quite comfortable.
+        let fresh = match books.narration.unicode.first_char(next_piece.spoken) {
+            .Some(c) => books.narration.unicode.is_uppercase(c)
+            .None => false
         }
-        if punct.contains(",") || punct.contains("—") || punct.contains("–") {
-            return 170u32
-        }
-        return 105u32
+        return if fresh && piece.is_quote && !next_piece.is_quote { SENTENCE } else { clause_pause(punct) }
     }
 
-    // 5. Normal sentence boundaries (~340ms)
-    if is_ellipsis {
-        return 410u32
+    // 5. Normal sentence boundaries
+    if piece.is_quote != next_piece.is_quote || piece.speaker != next_piece.speaker {
+        return TURN
     }
-    if punct.contains("?") {
-        return 365u32
+    if has_ellipsis(punct) {
+        return SENTENCE + 70u32
     }
-    let wc_cur = books.narration.unicode.word_count_unicode(piece.spoken)
-    let wc_nxt = books.narration.unicode.word_count_unicode(next_piece.spoken)
-    if punct.contains("!") {
-        return if wc_cur <= 5u64 && wc_nxt <= 5u64 { 310u32 } else { 355u32 }
+    if books.narration.unicode.word_count_unicode(piece.spoken) <= 5u64 && books.narration.unicode.word_count_unicode(next_piece.spoken) <= 5u64 {
+        return SENTENCE - 80u32
     }
-    if piece.speaker != next_piece.speaker && (piece.speaker.is_some() || next_piece.speaker.is_some()) {
-        return 365u32
-    }
-    if wc_cur <= 5u64 && wc_nxt <= 5u64 {
-        return 300u32
-    }
-    340u32
+    SENTENCE
 }
 
 priv fn compute_pause_last(
     piece: Piece,
     analysis: books.narration.attribution.TextAnalysis,
+    text: str,
     after: str,
 ) -> u32 {
     let punct: view str = trimmed_end_punct_view(piece.spoken)
-    let is_ellipsis = punct.contains("…") || punct.ends_with("...")
 
     if analysis.scene_break_after_text {
-        return if is_ellipsis || punct.contains("?") { 1000u32 } else { 950u32 }
+        return SCENE
     }
 
     if analysis.mid_paragraph_after {
         if analysis.after_starts_with_tag {
-            return 130u32
+            return TAG
         }
-        if !ends_sentence(piece.spoken) {
-            if punct.contains(";") || punct.contains(":") {
-                return 205u32
-            }
-            if punct.contains(",") || punct.contains("—") || punct.contains("–") {
-                return 170u32
-            }
-            let after_cont = match books.narration.unicode.first_char(books.narration.unicode.trim_unicode_start_view(after)) {
-                .Some(c) => books.narration.unicode.is_lowercase(c)
-                .None => false
-            }
-            return if after_cont { 105u32 } else { 170u32 }
-        }
-        return 340u32
+        return if ends_sentence(piece.spoken) { SENTENCE } else { clause_pause(punct) }
     }
 
-    paragraph_pause(piece, analysis.after_starts_with_dialogue, analysis.following)
+    paragraph_pause(piece, analysis.after_starts_with_dialogue, analysis.following, words_around(text, after))
 }

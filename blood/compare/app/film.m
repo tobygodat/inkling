@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#import <dlfcn.h>
 
 static void display(CALayer *layer) {
     [layer displayIfNeeded];
@@ -112,6 +113,13 @@ static NSView *named(NSView *view, NSString *name) {
             return;
         }
         if ([verb isEqual:@"resize"]) { resizing = 0; return; }
+        // What the app does once a sync has changed the library: a saved link ends in the same reload.
+        if ([verb isEqual:@"sync"]) {
+            void (*done)(void *) = dlsym(RTLD_DEFAULT,"ink_job_complete");
+            if (!done) { fprintf(stderr,"No ink_job_complete\n"); exit(2); }
+            done((void *)CFBridgingRetain(@{@"root": root, @"kind": @"save", @"output": @""}));
+            return;
+        }
         if ([verb isEqual:@"fold"]) { db[@"ask.folded"] = @([part[1] integerValue]); [root performSelector:@selector(changed:) withObject:nil]; return; }
         if ([verb isEqual:@"walden"]) {
             act([NSButton new],2);
