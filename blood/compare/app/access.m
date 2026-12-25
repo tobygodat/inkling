@@ -1,9 +1,8 @@
 // Loaded only by access.sh into the unsigned snapshot build. Prints what VoiceOver would find on
-// each screen, what is announced and where Tab goes. The app asks itself, through the calls
-// VoiceOver makes: an NSButton's own accessors leave out what was set on it. No other app is asked
-// and no permission is needed.
+// each screen, what is announced and where Tab goes. It reads the accessibility objects inside the
+// app, asking a control's cell where AppKit answers for the control through one. No other app is
+// asked and no permission is needed.
 #import <AppKit/AppKit.h>
-#import <ApplicationServices/ApplicationServices.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 
@@ -17,45 +16,48 @@ static void said(id element, NSAccessibilityNotificationName name, NSDictionary 
 }
 __attribute__((used,section("__DATA,__interpose"))) static struct { const void *new, *old; } swaps[] = {{(const void *)said,(const void *)NSAccessibilityPostNotificationWithUserInfo}};
 
-static NSWindow *asked;
-static id ask(AXUIElementRef e, NSString *what) { CFTypeRef v = NULL; AXUIElementCopyAttributeValue(e,(__bridge CFStringRef)what,&v); return CFBridgingRelease(v); }
-static NSString *line(AXUIElementRef e) {
-    NSMutableString *s = [ask(e,@"AXRole") ?: @"?" mutableCopy];
-    NSString *kind = ask(e,@"AXSubrole"), *name = ask(e,@"AXIdentifier"), *label = ask(e,@"AXDescription"), *title = ask(e,@"AXTitle"), *help = ask(e,@"AXHelp"), *hold = ask(e,@"AXPlaceholderValue");
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static BOOL blank(id v) { return !v || ([v isKindOfClass:NSString.class] && (![v length] || [v isEqual:@"AXUnknown"])); }
+// What was set on the control behind a cell, on the element itself, then what AppKit makes up.
+static id ask(id e, NSString *what, SEL own) {
+    id v = nil;
+    for (id from in [e isKindOfClass:NSCell.class] ? @[[(NSCell *)e controlView] ?: e,e] : @[e]) if (blank(v) && own && [from respondsToSelector:own]) v = ((id (*)(id, SEL))[from methodForSelector:own])(from,own);
+    @try { if (blank(v) && [[e accessibilityAttributeNames] containsObject:what]) v = [e accessibilityAttributeValue:what]; } @catch (NSException *x) {}
+    return v;
+}
+static BOOL yes(id e, SEL own) {
+    for (id from in [e isKindOfClass:NSCell.class] ? @[[(NSCell *)e controlView] ?: e,e] : @[e]) if ([from respondsToSelector:own] && ((BOOL (*)(id, SEL))[from methodForSelector:own])(from,own)) return YES;
+    return NO;
+}
+static NSString *line(id e) {
+    NSMutableString *s = [ask(e,@"AXRole",@selector(accessibilityRole)) ?: @"?" mutableCopy];
+    NSString *kind = ask(e,@"AXSubrole",@selector(accessibilitySubrole)), *name = ask(e,@"AXIdentifier",@selector(accessibilityIdentifier)), *label = ask(e,@"AXDescription",@selector(accessibilityLabel)), *title = ask(e,@"AXTitle",@selector(accessibilityTitle)), *help = ask(e,@"AXHelp",@selector(accessibilityHelp)), *hold = ask(e,@"AXPlaceholderValue",@selector(accessibilityPlaceholderValue));
     if (kind.length && ![kind isEqual:@"AXUnknown"]) [s appendFormat:@"/%@",kind];
     if (name.length && ![name hasPrefix:@"_NS"]) [s appendFormat:@" #%@",name];
     if (label.length) [s appendFormat:@" “%@”",label];
     if (title.length && ![title isEqual:label]) [s appendFormat:@" title“%@”",title];
-    id value = ask(e,@"AXValue");
+    id value = ask(e,@"AXValue",@selector(accessibilityValue));
     if (value) { NSString *v = [[value description] stringByReplacingOccurrencesOfString:@"\n" withString:@"⏎"]; [s appendFormat:@" =%@",v.length>90 ? [[v substringToIndex:90] stringByAppendingString:@"…"] : v]; }
     if (hold.length) [s appendFormat:@" placeholder“%@”",hold];
     if (help.length && ![help isEqual:label]) [s appendFormat:@" help“%@”",help];
-    if ([ask(e,@"AXSelected") boolValue]) [s appendString:@" selected"];
-    if ([ask(e,@"AXModal") boolValue]) [s appendString:@" modal"];
-    if ([ask(e,@"AXHidden") boolValue]) [s appendString:@" HIDDEN"];
-    id on = ask(e,@"AXEnabled");
-    if (on && ![on boolValue]) [s appendString:@" off"];
-    CFArrayRef names = NULL;
-    AXUIElementCopyActionNames(e,&names);
-    for (NSString *a in CFBridgingRelease(names)) if ([a hasPrefix:@"Name:"]) [s appendFormat:@" [%@]",[[a componentsSeparatedByString:@"\n"][0] substringFromIndex:5]]; else if ([a isEqual:@"AXShowMenu"]) [s appendString:@" menu"];
-    CGSize size = {0,0};
-    id box = ask(e,@"AXSize");
-    if (box) AXValueGetValue((__bridge AXValueRef)box,kAXValueCGSizeType,&size);
-    if (frames || size.width<1 || size.height<1) [s appendFormat:@" (%.0fx%.0f)",size.width,size.height];
+    if (yes(e,@selector(isAccessibilitySelected))) [s appendString:@" selected"];
+    if (yes(e,@selector(isAccessibilityModal))) [s appendString:@" modal"];
+    if ([e isKindOfClass:NSCell.class] && !yes(e,@selector(isAccessibilityEnabled)) && ![e isKindOfClass:NSText.class]) [s appendString:@" off"];
+    for (NSAccessibilityCustomAction *a in ask(e,@"",@selector(accessibilityCustomActions))) [s appendFormat:@" [%@]",a.name];
+    NSView *v = [e isKindOfClass:NSCell.class] ? [(NSCell *)e controlView] : [e isKindOfClass:NSView.class] ? e : nil;
+    if (v.menu) [s appendString:@" menu"];
+    if (v && (frames || v.bounds.size.width<1 || v.bounds.size.height<1)) [s appendFormat:@" (%.0fx%.0f)",v.bounds.size.width,v.bounds.size.height];
     return s;
 }
-static void walk(AXUIElementRef e, int depth) {
+static void walk(id e, int depth) {
     if (depth>30) return;
-    NSString *role = ask(e,@"AXRole");
-    if ([role isEqual:@"AXScrollBar"] || [@[@"AXCloseButton",@"AXMinimizeButton",@"AXZoomButton"] containsObject:ask(e,@"AXSubrole") ?: @""]) return;
+    if ([ask(e,@"AXRole",@selector(accessibilityRole)) isEqual:@"AXScrollBar"]) return;
     fprintf(out,"%*s%s\n",depth*2,"",line(e).UTF8String);
-    for (id child in ask(e,@"AXChildrenInNavigationOrder") ?: ask(e,@"AXChildren")) walk((__bridge AXUIElementRef)child,depth+1);
+    if ([e isKindOfClass:NSCell.class]) return;
+    NSArray *parts = ask(e,@"",@selector(accessibilityChildrenInNavigationOrder)) ?: ask(e,@"AXChildren",@selector(accessibilityChildren));
+    for (id child in NSAccessibilityUnignoredChildren(parts ?: @[])) walk(child,depth+1);
 }
-static void tell(NSWindow *w) {
-    asked = w;
-    id app = CFBridgingRelease(AXUIElementCreateApplication(getpid()));
-    for (id window in ask((__bridge AXUIElementRef)app,@"AXWindows")) walk((__bridge AXUIElementRef)window,0);
-}
+static void tell(NSWindow *w) { for (id part in NSAccessibilityUnignoredChildren(@[w.contentView])) walk(part,0); }
 static NSWindow *hold(NSView *pop) {
     if (pop.window) return pop.window;
     NSWindow *w = [[NSWindow alloc] initWithContentRect:pop.bounds styleMask:0 backing:NSBackingStoreBuffered defer:NO];
@@ -106,9 +108,6 @@ static void answer(Class c, SEL s, BOOL yes) {
     out = fopen(getenv("ACCESS_LOG"),"w");
     NSWindow *window = root.window;
     __block NSWindow *stage = window;
-    // A window that was never shown is left out of the app's own list.
-    for (NSString *what in @[@"accessibilityWindows",@"accessibilityChildren"])
-        class_replaceMethod(NSApplication.class,NSSelectorFromString(what),imp_implementationWithBlock(^NSArray *(id a) { return asked ? @[asked] : @[]; }),"@@:");
     [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
     [NSApp finishLaunching];
     method_setImplementation(class_getInstanceMethod(NSWindow.class,@selector(noResponderFor:)),imp_implementationWithBlock(^(id w, SEL what) { fprintf(out,"  ! nobody took %s\n",sel_getName(what)); }));
@@ -130,7 +129,7 @@ static void answer(Class c, SEL s, BOOL yes) {
         } else if ([verb isEqual:@"tabs"]) {
             NSWindow *w = [name isEqual:@"settings"] ? [db[@"preferences"] window] : name ? [db[name] window] : window;
             if ([name isEqual:@"popover"]) w = hold(pop);
-            if (w!=hold(pop) || !pop) [w recalculateKeyViewLoop];
+            [w recalculateKeyViewLoop];
             fprintf(out,"\n-- Tab, from %s\n",who(w.firstResponder).UTF8String);
             NSMutableArray *been = [NSMutableArray array];
             for (int i = 0; i<70; i++) {

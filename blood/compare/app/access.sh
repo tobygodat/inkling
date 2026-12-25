@@ -14,13 +14,15 @@ if [[ ${ACCESS_BUILT:-0} != 1 ]]; then INKLING_BUNDLE_ID=local.inkling.film ./bu
 lib=$(mktemp -d)
 data=$(mktemp -d)
 trap 'rm -rf "$lib" "$data"' EXIT
-clang -fobjc-arc -dynamiclib -framework AppKit -framework ApplicationServices compare/app/access.m -o "$lib/access.dylib"
+clang -fobjc-arc -dynamiclib -framework AppKit compare/app/access.m -o "$lib/access.dylib"
 while IFS='|' read -r name steps; do
   name=${name// /}
   [[ -n $name && $name != \#* ]] || continue
   [[ $# -eq 0 || " $* " == *" $name "* ]] || continue
   mkdir "$data/$name"
+  while (( $(jobs -rp | wc -l) >= 4 )); do sleep 0.1; done
   ACCESS_LOG="$ACCESS_OUT/$name.txt" ACCESS_STEPS=$steps INKLING_DATA_DIR="$data/$name" \
-    perl -e 'alarm shift; exec @ARGV or die $!' 60 env DYLD_INSERT_LIBRARIES="$lib/access.dylib" out/mac/Inkling.app/Contents/MacOS/Inkling </dev/null || echo "$name did not finish" >&2
+    perl -e 'alarm shift; exec @ARGV or die $!' 60 env DYLD_INSERT_LIBRARIES="$lib/access.dylib" out/mac/Inkling.app/Contents/MacOS/Inkling </dev/null || echo "$name did not finish" >&2 &
 done < compare/app/access.txt
+wait
 echo "$ACCESS_OUT"
