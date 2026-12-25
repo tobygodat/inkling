@@ -138,6 +138,7 @@ priv fn vs_pill(root: native.Obj, parent: native.Obj, r: native.Rect, title: str
     native.identify(b, id, title)
     if native.phone() {
         let words = native.get(b, c"titleLabel")
+        native.set(words, c"setFont:", measured_font(if primary { "Inter-SemiBold" } else { "Inter-Medium" }, form_size(pt)))
         vs_shrink(words)
         // Top, left, bottom, right.
         let _ = native.Apple.rect(b, native.Apple.sel(c"setContentEdgeInsets:"), native.frame(0.0, 10.0, 0.0, 10.0))
@@ -145,6 +146,41 @@ priv fn vs_pill(root: native.Obj, parent: native.Obj, r: native.Rect, title: str
         press_events(root, b)
     }
     b
+}
+
+/// Larger words and their value in a row, the value under them once both don't fit. Returns the row's height.
+priv fn vs_row_words(parent: native.Obj, x: f64, y: f64, w: f64, title: str, detail: str, pt: f64, p: native.Palette) -> f64 needs { native.Apple } {
+    let name = vs_label(parent, native.frame(x, y, w, 22.0), title, "Inter-Regular", pt, p.ink, 0, 0)
+    let value = vs_label(parent, native.frame(x, y, w, 22.0), detail, "Inter-Regular", pt, p.muted, 0, 0)
+    for v in [name, value] { native.set(v, c"setUserInteractionEnabled:", native.nil()) }
+    let vw = if detail.is_empty() { 0.0 } else { words_width(value) + 1.0 }
+    let nh = words_height(name, w)
+    if words_width(name) + 8.0 + vw <= w || detail.is_empty() {
+        let h = std.f64.max(TOUCH, nh + 16.0)
+        place(name, x, y, w - vw, h)
+        place(value, x + w - vw, y, vw, h)
+        return h
+    }
+    let vh = words_height(value, w)
+    let h = nh + 4.0 + vh + 20.0
+    place(name, x, y + 10.0, w, nh)
+    place(value, x, y + 14.0 + nh, w, vh)
+    h
+}
+
+/// A button with a line to itself grows with its words. Returns its height.
+priv fn vs_own_line(b: native.Obj, w: f64) -> f64 needs { native.Apple } {
+    let r = frame_of(b)
+    if !large_type() { return r.h }
+    let words = native.get(b, c"titleLabel")
+    native.set(words, c"setFont:", native.Apple.scalar(native.get(words, c"font"), native.Apple.sel(c"fontWithSize:"), native.scaled_size(15.0)))
+    native.set(words, c"setAdjustsFontSizeToFitWidth:", native.nil())
+    native.set(words, c"setNumberOfLines:", native.nil())
+    native.set(words, c"setTextAlignment:", native.num(1))
+    let wide = std.f64.min(w, std.f64.max(r.w, words_width(words) + 32.0))
+    let h = std.f64.max(r.h, words_height(words, wide - 24.0) + 20.0)
+    place(b, r.x, r.y, wide, h)
+    h
 }
 
 priv fn vs_audition_btn(root: native.Obj, parent: native.Obj, r: native.Rect, sample_id: str, label: str, compact: bool, tag: u64, arg: str, p: native.Palette) -> native.Obj needs { native.Apple } {
@@ -173,6 +209,7 @@ priv fn vs_audition_btn(root: native.Obj, parent: native.Obj, r: native.Rect, sa
             native.add(b, iv)
             vs_place(iv, 14.0, (r.h - 16.0) / 2.0, 14.0, 16.0)
             let lbl = vs_label(b, native.frame(34.0, 0.0, r.w - 44.0, r.h), title, "Inter-Medium", 15.0, p.ink, 1, 0)
+            native.set(lbl, c"setFont:", measured_font("Inter-Medium", form_size(15.0)))
             native.set(lbl, c"setUserInteractionEnabled:", native.nil())
         }
         press_events(root, b)
@@ -352,6 +389,17 @@ priv fn vs_confirm_card(root: native.Obj, parent: native.Obj, x: f64, y: f64, w:
     let head = vs_line(22.0)
     let card_h = 12.0 + head + 4.0 + mh + 12.0 + bh + 12.0
     let card = native.box(parent, native.frame(x, y, w, card_h), p.segment, native.CORNER_CARD)
+    if large_type() {
+        // One button under the other, and the question on as many lines as it needs.
+        let th = vs_measure(title, "Inter-SemiBold", 14.0, w - 24.0)
+        let _ = vs_label(card, native.frame(12.0, 12.0, w - 24.0, th), title, "Inter-SemiBold", 14.0, p.ink, 0, 0)
+        let _ = vs_label(card, native.frame(12.0, 16.0 + th, w - 24.0, mh), msg, "Inter-Regular", 13.0, p.muted, 0, 0)
+        let at = 28.0 + th + mh
+        at += vs_own_line(vs_pill(root, card, native.frame(12.0, at, w - 24.0, bh), confirm_label, true, true, "voice-confirm-yes", confirm_tag, p), w - 24.0) + 8.0
+        at += vs_own_line(vs_pill(root, card, native.frame(12.0, at, w - 24.0, bh), cancel_label, false, true, "voice-confirm-no", 367, p), w - 24.0) + 12.0
+        place(card, x, y, w, at)
+        return y + at + 12.0
+    }
     let _ = vs_label(card, native.frame(12.0, 12.0, w - 24.0, head), title, "Inter-SemiBold", 14.0, p.ink, 1, 0)
     let _ = vs_label(card, native.frame(12.0, 14.0 + head, w - 24.0, mh), msg, "Inter-Regular", 13.0, p.muted, 0, 0)
     let by = 26.0 + head + mh
@@ -368,7 +416,7 @@ priv fn voice_fill_overview(root: native.Obj, page: native.Obj, p: native.Palett
     let phone = native.phone()
     let pad = if phone { 20.0 } else { 18.0 }
     let inner_w = w - pad * 2.0
-    let row_h = if phone { TOUCH } else { 36.0 }
+    let row_h = if phone { std.f64.max(TOUCH, vs_line(22.0)) } else { 36.0 }
     let body_pt = if phone { 15.0 } else { 14.0 }
     let small_pt = if phone { 13.0 } else { 12.5 }
     let y = y0
@@ -395,7 +443,7 @@ priv fn voice_fill_overview(root: native.Obj, page: native.Obj, p: native.Palett
     y += row_h + 6.0
 
     // Speed stepper row
-    let speed_name = vs_label(page, native.frame(pad, y + (row_h - 22.0) / 2.0, 90.0, 22.0), "Speed", "Inter-Regular", body_pt, p.ink, 1, 0)
+    let speed_name = vs_label(page, native.frame(pad, y + (row_h - 22.0) / 2.0, if large_type() { inner_w - 162.0 } else { 90.0 }, 22.0), "Speed", "Inter-Regular", body_pt, p.ink, 1, 0)
     let speed = voice_speed(db)
     adjusts(root, speed_name, "Speed", voice_speed_text(db), if speed > 0.751 { 326 } else { 0 }, if speed < 1.999 { 327 } else { 0 })
     let step_w = if phone { 92.0 } else { 78.0 }
@@ -461,6 +509,7 @@ priv fn voice_fill_overview(root: native.Obj, page: native.Obj, p: native.Palett
     for i in 0u64..rows_title.len() {
         let b = native.view(.Button, native.frame(pad, y, inner_w, nav_h))
         native.add(page, b)
+        let nav_h = if large_type() { vs_row_words(b, 32.0, 0.0, inner_w - 52.0, rows_title[i], rows_val[i], body_pt, p) } else { nav_h }
         vs_place(b, pad, y, inner_w, nav_h)
         native.action(b, root, c"act:")
         native.set(b, c"setTag:", native.num(rows_tag[i]))
@@ -494,6 +543,7 @@ priv fn voice_fill_overview(root: native.Obj, page: native.Obj, p: native.Palett
             native.add(b, chev)
             vs_place(chev, inner_w - 14.0, (nav_h - 14.0) / 2.0, 14.0, 14.0)
         }
+        if large_type() { y += nav_h; continue }
         let tl = vs_label(b, native.frame(32.0, (nav_h - 22.0) / 2.0, inner_w - 160.0, 22.0), rows_title[i], "Inter-Regular", body_pt, p.ink, 1, 0)
         let vl = vs_label(b, native.frame(inner_w - 134.0, (nav_h - 22.0) / 2.0, 114.0, 22.0), rows_val[i], "Inter-Regular", body_pt, p.muted, 1, 2)
         if phone { native.set(tl, c"setUserInteractionEnabled:", native.nil()); native.set(vl, c"setUserInteractionEnabled:", native.nil()) }
@@ -526,8 +576,8 @@ priv fn voice_fill_overview(root: native.Obj, page: native.Obj, p: native.Palett
                 "Remove voices and audio", 364, "Cancel", p)
         } else {
             let bw = if phone { 236.0 } else { 208.0 }
-            let _ = vs_pill(root, page, native.frame(pad, y, bw, bh), "Remove downloaded voices", false, true, "remove-voices", 330, p)
-            y += bh + 12.0
+            let b = vs_pill(root, page, native.frame(pad, y, bw, bh), "Remove downloaded voices", false, true, "remove-voices", 330, p)
+            y += vs_own_line(b, inner_w) + 12.0
         }
     } else {
         let foot = "Read offline with five English voices and the Inkling blend. Only the voice files come from Hugging Face."
@@ -535,8 +585,8 @@ priv fn voice_fill_overview(root: native.Obj, page: native.Obj, p: native.Palett
         let _ = vs_label(page, native.frame(pad, y, inner_w, fh), foot, "Inter-Regular", small_pt, p.muted, 0, 0)
         y += fh + 12.0
         let bw = if phone { inner_w } else { 246.0 }
-        let _ = vs_pill(root, page, native.frame(pad, y, bw, bh), "Download English voices · 95 MB", true, true, "download-voices", 328, p)
-        y += bh + 12.0
+        let b = vs_pill(root, page, native.frame(pad, y, bw, bh), "Download English voices · 95 MB", true, true, "download-voices", 328, p)
+        y += vs_own_line(b, inner_w) + 12.0
     }
     y
 }
@@ -663,8 +713,8 @@ priv fn voice_fill_design(root: native.Obj, page: native.Obj, p: native.Palette,
             let _ = vs_label(page, native.frame(pad, y, inner_w, mh), msg, "Inter-Regular", small_pt, p.muted, 0, 0)
             y += mh + 8.0
         }
-        let _ = vs_pill(root, page, native.frame(pad, y, if phone { 180.0 } else { 154.0 }, bh), "Forget “$title”", false, true, "delete-design", 335, p)
-        y += bh + 10.0
+        let b = vs_pill(root, page, native.frame(pad, y, if phone { 180.0 } else { 154.0 }, bh), "Forget “$title”", false, true, "delete-design", 335, p)
+        y += vs_own_line(b, inner_w) + 10.0
     }
     y
 }
@@ -691,8 +741,14 @@ priv fn voice_fill_cast(root: native.Obj, page: native.Obj, p: native.Palette, w
     if phone {
         let sw = native.make(c"UISwitch")
         let kb = bounds(sw)
-        let _ = vs_label(page, native.frame(pad, y + (row_h - 22.0) / 2.0, inner_w - kb.w - 12.0, 22.0),
-            "Use a cast for this book", "Inter-Regular", body_pt, p.ink, 1, 0)
+        let name = vs_label(page, native.frame(pad, y + (row_h - 22.0) / 2.0, inner_w - kb.w - 12.0, 22.0),
+            "Use a cast for this book", "Inter-Regular", body_pt, p.ink, if large_type() { 0 } else { 1 }, 0)
+        // The switch goes under the words once they need its room.
+        let under = 0.0f64
+        if large_type() && words_width(name) > inner_w - kb.w - 12.0 {
+            under = words_height(name, inner_w) + 8.0
+            place(name, pad, y, inner_w, under - 8.0)
+        } else if large_type() { place(name, pad, y, inner_w - kb.w - 12.0, row_h) }
         native.set(sw, c"setTag:", native.num(340))
         native.set(sw, c"setOn:", native.num(if enabled { 1 } else { 0 }))
         native.set(sw, c"setOnTintColor:", native.switch_tint(p))
@@ -700,7 +756,8 @@ priv fn voice_fill_cast(root: native.Obj, page: native.Obj, p: native.Palette, w
         native.identify(sw, "use-cast", "Use a cast for this book")
         let _ = native.msg_three(sw, native.Apple.sel(c"addTarget:action:forControlEvents:"), root, native.Apple.sel(c"act:"), native.num(4096))
         native.add(page, sw)
-        vs_place(sw, w - pad - kb.w, y + (row_h - kb.h) / 2.0, kb.w, kb.h)
+        vs_place(sw, if under > 0.0 { pad } else { w - pad - kb.w }, y + under + (row_h - kb.h) / 2.0, kb.w, kb.h)
+        y += under
     } else {
         let cb = native.Apple.auto(native.msg_three(native.Apple.cls(c"NSButton"),
             native.Apple.sel(c"checkboxWithTitle:target:action:"),
@@ -930,9 +987,9 @@ priv fn voice_fill_book(root: native.Obj, page: native.Obj, p: native.Palette, w
         let dh = vs_measure(desc, "Inter-Regular", body_pt, inner_w)
         let _ = vs_label(page, native.frame(pad, y, inner_w, dh), desc, "Inter-Regular", body_pt, p.ink, 0, 0)
         y += dh + 12.0
-        let _ = vs_pill(root, page, native.frame(pad, y, if phone { 220.0 } else { 190.0 }, bh),
+        let b = vs_pill(root, page, native.frame(pad, y, if phone { 220.0 } else { 190.0 }, bh),
             "Prepare while charging", true, can_synth, "prepare-audio", 360, p)
-        y += bh + 14.0
+        y += vs_own_line(b, inner_w) + 14.0
     } else {
         let st = native.text(node(status, "state"))
         let bytes = value(status, "bytes").to_i64()

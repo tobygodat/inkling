@@ -85,6 +85,8 @@ priv fn offset_of(v: native.Obj) -> native.Size needs { native.Apple } { native.
 
 priv fn scroll_to(v: native.Obj, o: native.Size) needs { native.Apple } { native.Apple.size(v,native.Apple.sel(c"setContentOffset:"),o) }
 
+const SHEET_PARTS: [str; 8] = ["review.choices","review.b7","review.count","review.b4","review.b5","review.b6","review.b1","review.b2"]
+
 pub fn phone_review(root: native.Obj, p: native.Palette, state: f64, previous: f64) needs { native.Apple } {
     let db = store(root)
     let panel = node(db,"review.panel")
@@ -107,6 +109,9 @@ pub fn phone_review(root: native.Obj, p: native.Palette, state: f64, previous: f
     let y = dock+180.0
     if state == 1.0 { y = dock-56.0 }
     let r = unpack_review(native.text(node(db,"review.session")))
+    // Where each part was, or -1 for one that wasn't there.
+    let was: Vec<f64> = []
+    for key in SHEET_PARTS { let v = node(db,key); was.push(if native.get(v,c"isHidden").bits()&1 != 0 { -1.0 } else { frame_of(v).y }) }
     if state == 2.0 && r is .Some(review) {
         let tall = phone_review_sheet(root,review,w,p)
         y = dock+60.0-tall
@@ -119,10 +124,24 @@ pub fn phone_review(root: native.Obj, p: native.Palette, state: f64, previous: f
     place(rule,0.0,0.0,w,0.5)
     // Its paper goes on past the foot of the screen.
     place(panel,0.0,y,w,1000.0)
-    if state == 0.0 && previous == 0.0 { return }
     if still { return }
     // Back from another tab, it is part of the page.
     if value(db,"motion.slot") != 2.0 { return }
+    if state == previous {
+        let grown = old.y-y
+        if state != 2.0 || grown == 0.0 { return }
+        // Its top edge glides, and the arrows and answers don't move on the glass.
+        native.settle(native.get(panel,c"layer"),"position.y",grown,0.30)
+        for i in 0u64..SHEET_PARTS.len() {
+            let v = node(db,SHEET_PARTS[i])
+            if native.get(v,c"isHidden").bits()&1 != 0 { continue }
+            let layer = native.get(v,c"layer")
+            native.settle(layer,"position.y",if was[i] < 0.0 { -grown } else { was[i]-frame_of(v).y },0.30)
+            // What is new waits for the heading to clear its place.
+            if was[i] < 0.0 { native.linger(layer,"opacity",-1.0,0.12,0.12) }
+        }
+        return
+    }
     // Ask's sheet leaves over this one, which is at its place when it is uncovered.
     if previous == 0.0 && value(db,"motion.composing") != 0.0 { return }
     native.settle(native.get(panel,c"layer"),"position.y",(if previous == 0.0 { dock } else { old.y })-y,0.30)
@@ -133,14 +152,15 @@ priv fn phone_review_head(db: native.Obj, w: f64, p: native.Palette, waiting: bo
         let b = node(db,"review.b$i")
         hidden(b,waiting != (i == 0))
         shade(b,p,false)
+        button_type(b,17.0)
     }
     for key in ["review.choices","review.count"] { hidden(node(db,key),waiting) }
     let line = node(db,"review.versionLine")
     text(line,native.string("Version ${value(db,"review.version").to_u64()}"))
-    style(line,"Inter-Medium",14.0,p.ink)
+    style(line,"Inter-Medium",sheet_size(14.0,waiting),p.ink)
     place(line,16.0,9.0,w-180.0,20.0)
     let stats = node(db,"review.stats")
-    style(stats,"Inter-Regular",12.0,p.muted)
+    style(stats,"Inter-Regular",sheet_size(12.0,waiting),p.muted)
     native.set(stats,c"setAdjustsFontSizeToFitWidth:",native.num(1))
     place(stats,16.0,29.0,w-180.0,18.0)
     if !waiting { return }
@@ -148,6 +168,9 @@ priv fn phone_review_head(db: native.Obj, w: f64, p: native.Palette, waiting: bo
     native.fill(node(db,"review.b0"),p.ground,0.0)
     place(node(db,"review.b0"),w-92.0,6.0,80.0,44.0)
 }
+
+/// Words on the review sheet grow as far as leaves the draft room to be read.
+priv fn sheet_size(size: f64,waiting: bool) -> f64 needs { native.Apple } { std.f64.min(native.scaled_size(size),std.f64.floor(size*(if waiting { 1.25 } else { 1.6 }))) }
 
 /// Lays out the sheet and returns how tall it is above the home indicator.
 priv fn phone_review_sheet(root: native.Obj, r: core.review.Review, w: f64, p: native.Palette) -> f64 needs { native.Apple } {
@@ -160,20 +183,41 @@ priv fn phone_review_sheet(root: native.Obj, r: core.review.Review, w: f64, p: n
     let parts = ["${native.text(node(db,"review.provider"))}  ","+${s.words_added}  ","−${s.words_removed}","  ·  ${s.accepted} of ${s.total} accepted"]
     for k in 0u64..4 {
         let attrs = native.make(c"NSMutableDictionary")
-        native.put(attrs,"NSFont",measured_font("Inter-Medium",12.0))
+        native.put(attrs,"NSFont",measured_font("Inter-Medium",sheet_size(12.0,false)))
         native.put(attrs,"NSColor",native.color([p.muted,p.added_count,p.removed_line,p.muted][k]))
         append_span(summary,parts[k],attrs)
     }
     native.set(node(db,"review.stats"),c"setAttributedText:",summary)
+    // The two lines have the width to themselves once they need more than what is beside them.
+    let lift = 0.0f64
+    if large_type() {
+        let line = node(db,"review.versionLine")
+        let stats = node(db,"review.stats")
+        let (lh,sh) = (words_height(line,w),words_height(stats,w))
+        if words_width(stats) > w-180.0 || lh+sh > 46.0 { lift = lh+sh+8.0 }
+        let wide = if lift > 0.0 { w-32.0 } else { w-180.0 }
+        place(line,16.0,9.0,wide,lh)
+        place(stats,16.0,9.0+lh,wide,sh)
+    }
     let accept = node(db,"review.b3")
     native.fill(accept,p.ink,22.0)
     caption(accept,"Accept the rest",p.surface)
-    place(accept,w-148.0,6.0,132.0,44.0)
-    let y = 58.0f64
+    place(accept,if lift > 0.0 { 16.0 } else { w-148.0 },6.0+lift,if lift > 0.0 { w-32.0 } else { 132.0 },44.0)
+    // These come and go with the change, so they sit over the arrows and answers. A quick thumb
+    // finds those in one place.
+    let y = 58.0+lift
+    review_choices(root,c,16.0,y,w-32.0,p)
+    if c.more > 0 { y += 52.0 }
+    let undo = node(db,"review.b7")
+    hidden(undo,c.decision == .Pending)
+    native.fill(undo,p.ground,0.0)
+    place(undo,16.0,y,w-32.0,44.0)
+    if c.decision != .Pending { y += 44.0 }
     let count = node(db,"review.count")
-    style(count,"Inter-Medium",13.0,p.muted)
+    style(count,"Inter-Medium",sheet_size(13.0,false),p.muted)
+    native.set(count,c"setAdjustsFontSizeToFitWidth:",native.num(1))
     text(count,native.string("Change ${i+1} of ${s.total}"))
-    place(count,16.0,y,w-242.0,44.0)
+    place(count,16.0,y,w-250.0,44.0)
     let back = node(db,"review.b4")
     native.fill(back,p.ground,0.0)
     place(back,w-226.0,y,112.0,44.0)
@@ -185,15 +229,7 @@ priv fn phone_review_sheet(root: native.Obj, r: core.review.Review, w: f64, p: n
     review_verdict(db,c,p)
     place(node(db,"review.b1"),16.0,y,w/2.0-20.0,48.0)
     place(node(db,"review.b2"),w/2.0+4.0,y,w/2.0-20.0,48.0)
-    y += 52.0
-    review_choices(root,c,16.0,y,w-32.0,p)
-    if c.more > 0 { y += 52.0 }
-    let undo = node(db,"review.b7")
-    hidden(undo,c.decision == .Pending)
-    native.fill(undo,p.ground,0.0)
-    place(undo,16.0,y,w-32.0,44.0)
-    if c.decision != .Pending { y += 44.0 }
-    y
+    y+52.0
 }
 
 priv fn phone_review_text(db: native.Obj, r: core.review.Review, w: f64, h: f64, tall: f64, p: native.Palette, previous: f64) needs { native.Apple } {
@@ -204,7 +240,8 @@ priv fn phone_review_text(db: native.Obj, r: core.review.Review, w: f64, h: f64,
     place(view,0.0,0.0,w,h)
     let inset = native.Apple.bounds(editor,native.Apple.sel(c"textContainerInset"))
     let _ = native.Apple.rect(view,native.Apple.sel(c"setTextContainerInset:"),inset)
-    let _ = native.Apple.rect(view,native.Apple.sel(c"setContentInset:"),native.frame(0.0,0.0,std.f64.max(0.0,tall-60.0),0.0))
+    let room = native.Apple.sel(c"setContentInset:")
+    let _ = native.Apple.rect(view,room,native.frame(0.0,0.0,std.f64.max(value(db,"writer.room")+60.0,tall-60.0),0.0))
     let drawn = native.string("$i ${p.ground} ${p.ink} ${value(db,"writer.size")} ${native.text(node(db,"review.session"))}")
     let first = previous != 2.0
     if !first && native.send(drawn,c"isEqualToString:",node(db,"review.drawn")).bits() != 0 { return }
@@ -217,8 +254,12 @@ priv fn phone_review_text(db: native.Obj, r: core.review.Review, w: f64, h: f64,
     let layer = native.get(view,c"layer")
     if !first && value(db,"review.shown") == i { return }
     save(db,"review.shown",i)
-    // Only a change off the page brings the page to it.
+    // Only a change off the page, or under the sheet, brings the page to it.
+    let kept = native.Apple.bounds(view,native.Apple.sel(c"contentInset"))
+    let _ = native.Apple.rect(view,room,native.frame(0.0,0.0,tall-60.0,0.0))
+    scroll_to(view,before)
     native.Apple.set_range(view,native.Apple.sel(c"scrollRangeToVisible:"),selected)
+    let _ = native.Apple.rect(view,room,kept)
     let moved = before.h-offset_of(view).h
     if first || value(db,"reduced") != 0.0 || std.f64.abs(moved) > h { return }
     native.settle(layer,"bounds.origin.y",moved,0.30)

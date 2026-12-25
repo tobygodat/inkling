@@ -36,6 +36,7 @@ extension PhoneSnapshots {
 
         let dataDir = "\(base)/data"
         try prepareDatasetOnce(at: dataDir)
+        try seedDrafts(at: dataDir, wanted: wanted)
 
         let app = launchJudge(data: dataDir)
         defer { app.terminate() }
@@ -106,6 +107,12 @@ extension PhoneSnapshots {
                     if walking.isHittable { break }
                 }
             }
+        }
+
+        // Only when named: a still of every screen.
+        if wanted.contains("tour"), let out = env["INKLING_DELIGHT_TOUR"] {
+            try tour(app, into: URL(filePath: out))
+            return
         }
 
         // 1. Tab taps with a second tap midway.
@@ -1150,6 +1157,8 @@ extension PhoneSnapshots {
                 }
                 spot(app.buttons["stop-listening"]).tap()
             }
+            // The scroll in `listen` folded the bars away, and they stay folded once it stops.
+            if !app.buttons["appearance"].isHittable { norm(0.5, 0.45).tap() }
             XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 5))
         }
 
@@ -1161,6 +1170,7 @@ extension PhoneSnapshots {
 
         try filmReader(app, wanted: wanted, spot: spot, norm: norm, film: film)
         try filmProfile(app, wanted: wanted, data: dataDir, film: film)
+        try filmWriting(app, data: dataDir, wanted: wanted, spot: spot, norm: norm, film: film)
         // Only when named: Ask over a list with the keyboard, turned round halfway each way.
         if wanted.contains("ask-list") {
             try film("ask-list") {
@@ -1457,6 +1467,9 @@ extension PhoneSnapshots {
     @MainActor private func launchJudge(data: String) -> XCUIApplication {
         let env = ProcessInfo.processInfo.environment
         let app = XCUIApplication()
+        if let size = env["INKLING_DELIGHT_TEXT"], !size.isEmpty {
+            app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategory\(size)"]
+        }
         app.launchEnvironment = [
             "INKLING_DATA_DIR": data,
             "INKLING_SNAPSHOTS": "YES",
@@ -1468,6 +1481,7 @@ extension PhoneSnapshots {
             "INKLING_FIXTURES": env["INKLING_FIXTURES"] ?? "",
         ]
         if let answer = env["INKLING_FAKE_ANSWER"], !answer.isEmpty { app.launchEnvironment["INKLING_FAKE_ANSWER"] = answer }
+        if let probe = env["INKLING_PROBE_OUT"] { app.launchEnvironment["INKLING_PROBE_OUT"] = probe }
         app.launch()
         return app
     }
@@ -1479,6 +1493,12 @@ extension PhoneSnapshots {
             let prep = launchJudge(data: dir)
             XCTAssertTrue(row(prep, "Walking").waitForExistence(timeout: 30))
             prep.terminate()
+        }
+        if let paper = ProcessInfo.processInfo.environment["INKLING_DELIGHT_PAPER"], !paper.isEmpty {
+            let file = URL(filePath: "\(dir)/settings.json")
+            var settings = (try? JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]) ?? ["provider": "Claude"]
+            settings["appearance"] = (settings["appearance"] as? [String: Any] ?? [:]).merging(["mode": paper]) { $1 }
+            try JSONSerialization.data(withJSONObject: settings).write(to: file)
         }
         var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: libFile)) as? [String: Any])
         let items = try XCTUnwrap(json["books"] as? [[String: Any]])
