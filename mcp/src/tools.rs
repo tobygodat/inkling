@@ -112,8 +112,13 @@ fn list_highlights(store: &impl Store, arguments: &Value) -> Result<String, Stri
         return Err(format!("No book in the library has the id {id}."));
     }
     let mut out = vec![];
-    for entry in entries.iter().filter(|e| only.is_none_or(|id| e.id.0 == id)) {
-        let highlights = store.highlights(&entry.id).map_err(|e| format!("The highlights of {} couldn't be read ({e}).", entry.title))?;
+    let asked: Vec<&Entry> = entries.iter().filter(|e| only.is_none_or(|id| e.id.0 == id)).collect();
+    if asked.is_empty() {
+        return Ok("[]".to_string());
+    }
+    let ids: Vec<&BookId> = asked.iter().map(|e| &e.id).collect();
+    let highlights = store.highlights(&ids).map_err(|e| format!("The highlights couldn't be read ({e})."))?;
+    for (entry, highlights) in asked.into_iter().zip(highlights) {
         out.extend(highlights.iter().map(|h| {
             json!({
                 "book_id": entry.id.0,
@@ -146,7 +151,7 @@ fn search_library(store: &impl Store, arguments: &Value) -> Result<String, Strin
     let needle_folded: String = query.chars().flat_map(char::to_lowercase).collect();
     let mut hits = Vec::new();
     'books: for entry in entries.iter().filter(|e| only.is_none_or(|id| e.id.0 == id)) {
-        let book = store.book(&entry.id).map_err(|e| format!("{} couldn't be read ({e}).", entry.title))?;
+        let book = store.listed(entry).map_err(|e| format!("{} couldn't be read ({e}).", entry.title))?;
         for (at, chapter) in book.chapters.iter().enumerate() {
             // One block at a time, so a passage stays within its paragraph, as the server's does.
             for text in chapter.text.split("\n\n") {

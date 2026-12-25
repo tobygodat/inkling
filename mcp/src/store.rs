@@ -10,9 +10,12 @@ use std::path::{Path, PathBuf};
 pub trait Store {
     /// Newest first, with each book's reading position.
     fn books(&self) -> io::Result<Vec<Entry>>;
+    /// The book an agent named, only when the library lists it.
     fn book(&self, id: &BookId) -> io::Result<Book>;
-    /// A book's highlights, in reading order.
-    fn highlights(&self, id: &BookId) -> io::Result<Vec<Highlight>>;
+    /// The book of an entry [`Store::books`] gave, without looking it up again.
+    fn listed(&self, entry: &Entry) -> io::Result<Book>;
+    /// Each book's highlights, in reading order.
+    fn highlights(&self, ids: &[&BookId]) -> io::Result<Vec<Vec<Highlight>>>;
     /// The writer's documents, the one changed last first.
     fn documents(&self) -> io::Result<Vec<Document>>;
     fn document(&self, id: &str) -> io::Result<String>;
@@ -80,8 +83,13 @@ impl Store for Folder {
         library.load(id)
     }
 
-    fn highlights(&self, id: &BookId) -> io::Result<Vec<Highlight>> {
-        Ok(self.library()?.highlights(id))
+    fn listed(&self, entry: &Entry) -> io::Result<Book> {
+        inkling_books::load(&self.library_dir(), &entry.id)
+    }
+
+    fn highlights(&self, ids: &[&BookId]) -> io::Result<Vec<Vec<Highlight>>> {
+        let library = self.library()?;
+        Ok(ids.iter().map(|id| library.highlights(id)).collect())
     }
 
     fn documents(&self) -> io::Result<Vec<Document>> {
