@@ -378,6 +378,16 @@ priv layer DropSecondBatch(f: Fake, sz: std.sync.Shared<std.sync.Mutex<Vec<u64>>
     }
 }
 
+priv layer DropThirdBook(f: Fake, urls: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: Method, url: str, headers: [host.Header], _bt: Option<str>, body: [u8]) -> Response fails { Error } {
+        if method == Method.Get && url.contains("/v1/books/") && url.ends_with("/file") {
+            let fetched = std.sync.Shared.with_mutex(urls) { mut v => v.push(url.clone()); v.len() }
+            if fetched == 3 { fail Error.Offline }
+        }
+        fake_handle_request(f, method, url, headers, body)?
+    }
+}
+
 priv layer DropSecondIncoming(f: Fake, sid: str, d: std.sync.Shared<std.sync.Mutex<bool>>): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
     fn send(method: Method, url: str, headers: [host.Header], _bt: Option<str>, body: [u8]) -> Response fails { Error } {
         if method == Method.Get && url.contains("/v1/incoming/$sid/file") {
@@ -1143,6 +1153,36 @@ test "a book crosses once and the place read last wins both ways" {
         assert library.take_position(walden.id, books.book.Position { chapter: 0, fraction: 0.75f32 }, 1, later)?
         assert !library.take_position(walden.id, books.book.Position { chapter: 0, fraction: 0.1f32 }, 1, later)?
         assert library_sync(api, mac.path())? == LibraryOutcome {}
+    }
+}
+
+test "a first sync cut short goes on from the books it has" {
+    let fake = Fake.memory()
+    defer fake.close()
+    let rng = std.sync.Shared.new_mutex(23u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let fetched = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move fetched)
+
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), DropThirdBook(fake, fetched), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let api = fake_signed_api()?
+        let mac = std.r#test.TempDir.with_prefix("sync-cut-mac")?
+        defer { let _ = try mac.close() }
+        let phone = std.r#test.TempDir.with_prefix("sync-cut-phone")?
+        defer { let _ = try phone.close() }
+        let source = books.library.Library.open(mac.path())?
+        for title in ["One", "Two", "Three", "Four"] { let _ = source.insert(make_test_book(title))? }
+        let _ = library_sync(api, mac.path())?
+
+        let library = books.library.Library.open(phone.path())?
+        for stopped in [true, false] {
+            let pass = library_sync(api, phone.path())?
+            assert pass.books.len() == 2 && pass.problems.is_empty() != stopped
+            for entry in pass.books { library.record(entry.clone())? }
+        }
+        assert library.entries().len == 4
+        // Only the book that was cut off is fetched twice.
+        assert std.sync.Shared.with_mutex(fetched) { v => v.len() } == 5
     }
 }
 
