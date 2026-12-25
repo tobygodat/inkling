@@ -154,21 +154,28 @@ pub fn reader_shown_pictures(db:native.Obj) -> Vec<(native.Obj,native.Rect)> nee
     found
 }
 
-/// Look ahead only after another 1,500 characters. The background job gets
-/// retained attachments, never the model being updated on scroll.
+/// Look ahead only after another 1,500 characters, and further the way the page is going: a
+/// picture that isn't ready holds up the frame it comes in on. The background job gets retained
+/// attachments, never the model being updated on scroll.
 pub fn reader_prefetch(m:native.Obj,at:u64) needs { native.Apple,Library } {
     let count=value(m,"reader.pictures").to_u64()
     if count==0 || std.f64.abs(value(m,"reader.prepared")-at.to_f64())<1500.0 { return }
+    let up=at.to_f64()<value(m,"reader.prepared")
     save(m,"reader.prepared",at.to_f64())
+    let (behind,ahead):(f64,f64)=if up { (12000.0,4000.0) } else { (4000.0,12000.0) }
     let lo=0u64
     let hi=count
     while lo<hi {
         let mid=(lo+hi)/2
-        if value(m,"reader.picAt$mid")<at.to_f64()-4000.0 { lo=mid+1 } else { hi=mid }
+        if value(m,"reader.picAt$mid")<at.to_f64()-behind { lo=mid+1 } else { hi=mid }
     }
+    let end=lo
+    while end<count && end<lo+64 && value(m,"reader.picAt$end")<=at.to_f64()+ahead { end+=1 }
     let batch=native.make(c"NSMutableArray")
-    for i in lo..std.num.min(count,lo+64) {
-        if value(m,"reader.picAt$i")>at.to_f64()+12000.0 || native.get(batch,c"count").bits()>=8 { break }
+    for n in 0u64..end-lo {
+        if native.get(batch,c"count").bits()>=8 { break }
+        // The first to come in goes first.
+        let i=if up { end-1-n } else { lo+n }
         let a=node(m,"reader.picture$i")
         let data=native.Apple.associated(a,native.Apple.sel(c"readerPicture"))
         if native.send(node(data,"reader.cache"),c"objectForKey:",node(data,"reader.file"))==native.nil() {
