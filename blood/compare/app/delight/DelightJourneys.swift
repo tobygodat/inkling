@@ -519,6 +519,56 @@ extension PhoneSnapshots {
             tabInbox.tap()
             usleep(500_000)
         }
+        // Only when named: a second finger does something while the first still holds a page, the filters or a sheet.
+        func at(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
+        if wanted.contains("hold-page") {
+            walking.tap()
+            XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+            usleep(600_000)
+            try film("hold-page") {
+                // Off the edge and back in one drag, then let go at home.
+                Finger.send([.drag([(at(12, 480), 0), (at(12, 480), 0.05), (at(401, 480), 0.4), (at(401, 480), 0.6), (at(60, 480), 1.0), (at(60, 480), 1.2)])], in: self)
+                usleep(700_000)
+                // Library tapped while the page is held halfway.
+                Finger.send([.drag([(at(12, 480), 0), (at(12, 480), 0.05), (at(200, 480), 0.35), (at(200, 480), 0.9), (at(120, 480), 1.2), (at(120, 480), 1.4)]),
+                             .tap(tabLibrary.screenPoint, at: 0.7)], in: self)
+                usleep(900_000)
+                // UIKit may keep that tap from the bar. A second finger along the bar has a gesture of its own.
+                let inbox = tabInbox.screenPoint, library = tabLibrary.screenPoint
+                Finger.send([.drag([(at(12, 480), 0), (at(12, 480), 0.05), (at(200, 480), 0.35), (at(200, 480), 1.3), (at(120, 480), 1.6), (at(120, 480), 1.8)]),
+                             .drag([(inbox, 0.5), (inbox, 0.55), (library, 0.9), (library, 1.0)])], in: self)
+                usleep(900_000)
+            }
+            if app.navigationBars["Library"].exists {
+                XCTAssertTrue(row(app, "Walden").wait(for: \.isHittable, toEqual: true, timeout: 5), "Library's own list, with no page over it")
+                tabInbox.tap()
+                usleep(500_000)
+            }
+            if !walking.isHittable { norm(0.09, 0.105).tap() }
+        }
+        if wanted.contains("hold-filter") {
+            tabLibrary.tap()
+            usleep(700_000)
+            try film("hold-filter") {
+                let y = app.buttons["Reading"].firstMatch.frame.midY
+                Finger.send([.drag([(at(80, y), 0), (at(80, y), 0.05), (at(125, y), 0.35), (at(125, y), 0.9), (at(150, y), 1.2), (at(150, y), 1.4)]),
+                             .tap(tabInbox.screenPoint, at: 0.7)], in: self)
+                usleep(900_000)
+            }
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5), "Inbox's rows take a tap")
+        }
+        if wanted.contains("hold-sheet") {
+            app.navigationBars.buttons["add"].tap()
+            XCTAssertTrue(app.buttons["cancel"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+            usleep(700_000)
+            let title = spot(app.staticTexts["Save Link"]).screenPoint
+            try film("hold-sheet") {
+                Finger.send([.drag([(title, 0), (title, 0.05), (at(title.x, title.y + 50), 0.35), (at(title.x, title.y + 50), 0.9), (at(title.x, title.y + 20), 1.3), (at(title.x, title.y + 20), 1.5)]),
+                             .tap(at(200, 90), at: 0.7)], in: self)
+                usleep(900_000)
+            }
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
         // Only when named: rows and Back tapped before a page has landed.
         if wanted.contains("open-fast") {
             let row1 = spot(walking), row2 = spot(row(app, "An Apology for Idlers")), back = norm(0.09, 0.105)
@@ -560,7 +610,7 @@ extension PhoneSnapshots {
 
         // Open Walden in Library once for clips 9, 10, 11, 12, 13.
         let needsWalden = !wanted.isDisjoint(with: [
-            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "ask-caught", "tab-away-reader", "listen", "listen-middle", "voice-sheet", "voice-turns", "ask-stop", "book-exits",
+            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "ask-caught", "ask-long", "ask-back", "ask-away", "ask-select", "tab-away-reader", "listen", "listen-middle", "voice-sheet", "voice-turns", "voice-files", "ask-stop", "book-exits",
         ])
         if needsWalden {
             tabLibrary.tap()
@@ -673,6 +723,98 @@ extension PhoneSnapshots {
                 usleep(500_000)
             }
             XCTAssertTrue(app.otherElements["ask-panel"].waitForNonExistence(timeout: 5))
+        }
+
+        // Only when named, with INKLING_FAKE_ANSWER: an answer that scrolls, followed, then read back while it comes.
+        if wanted.contains("ask-long") {
+            askBtn.tap()
+            let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            usleep(700_000)
+            field.tap()
+            field.typeText("What does Walden say about simplicity?")
+            let send = spot(app.buttons["ask-send"])
+            let (from, to) = (CGPoint(x: 200, y: 520), CGPoint(x: 200, y: 690))
+            try film("ask-long") {
+                send.tap()
+                usleep(12_000_000)
+                Finger.send([.drag([(from, 0), (from, 0.05), (to, 0.3), (to, 0.4)])], in: self)
+                XCTAssertTrue(app.buttons["citation-1"].waitForExistence(timeout: 20))
+                usleep(900_000)
+                // Finished and still read back, it stays through the keyboard's refresh and a drag that puts it away.
+                Finger.send([.tap(CGPoint(x: 200, y: app.frame.height - 115), at: 0)], in: self)
+                usleep(1_200_000)
+                Finger.send([.drag([(CGPoint(x: 200, y: 330), 0), (CGPoint(x: 200, y: 330), 0.05), (CGPoint(x: 200, y: 370), 0.4), (CGPoint(x: 200, y: 370), 0.9)])], in: self)
+                usleep(900_000)
+            }
+            app.buttons["ask-close"].tap()
+            usleep(700_000)
+        }
+        // Only when named: back into the question as soon as it is sent.
+        if wanted.contains("ask-back") {
+            askBtn.tap()
+            let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            usleep(700_000)
+            field.tap()
+            field.typeText("What is a pond?")
+            let send = app.buttons["ask-send"].frame
+            // Where the empty field is once the keyboard has gone.
+            let back = CGPoint(x: 200, y: app.frame.height - 115)
+            try film("ask-back") {
+                Finger.taps([CGPoint(x: send.midX, y: send.midY), back], apart: 0.35, in: self)
+                usleep(1_500_000)
+            }
+            app.buttons["ask-close"].tap()
+            usleep(700_000)
+        }
+
+        // Only when named, with INKLING_FAKE_DELAY_MS=600: Ask closed on an answer that is still coming.
+        if wanted.contains("ask-away") {
+            askBtn.tap()
+            let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            usleep(700_000)
+            field.tap()
+            field.typeText("What is a pond?")
+            let send = spot(app.buttons["ask-send"]), close = spot(app.buttons["ask-close"])
+            try film("ask-away") {
+                send.tap()
+                usleep(1_500_000)
+                spot(app.buttons["ask-close"]).tap()
+                usleep(2_500_000)
+                askBtn.tap()
+                XCTAssertTrue(app.otherElements["ask-turn"].waitForExistence(timeout: 40))
+                usleep(500_000)
+                close.tap()
+                usleep(700_000)
+            }
+        }
+        // Only when named, with a slow INKLING_FAKE_ANSWER: words chosen while the answer comes stay chosen, and copy.
+        if wanted.contains("ask-select") {
+            askBtn.tap()
+            let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            usleep(700_000)
+            field.tap()
+            field.typeText("What does Walden say about simplicity?")
+            let send = spot(app.buttons["ask-send"])
+            try film("ask-select") {
+                send.tap()
+                usleep(3_000_000)
+                let answer = app.otherElements["ask-pending"].textViews.firstMatch
+                XCTAssertTrue(answer.exists)
+                answer.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 60, dy: 12)).press(forDuration: 0.8)
+                let copy = app.menuItems["Copy"].firstMatch
+                XCTAssertTrue(copy.waitForExistence(timeout: 4), "A held word offers Copy")
+                XCTAssertTrue(app.otherElements["ask-pending"].waitForNonExistence(timeout: 40))
+                usleep(700_000)
+                XCTAssertTrue(copy.isHittable, "The selection outlives the rest of the answer")
+                copy.tap()
+                usleep(700_000)
+                app.buttons["ask-close"].tap()
+                usleep(900_000)
+            }
         }
 
         // 13. Tab away from the reader and back.
@@ -800,6 +942,33 @@ extension PhoneSnapshots {
                     }
                 }
             }
+            // Only when named: the open sheet as the voices are removed, and as they arrive.
+            if wanted.contains("voice-files") {
+                if !app.buttons["listen"].exists { norm(0.5, 0.45).tap() }
+                XCTAssertTrue(app.buttons["listen"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+                spot(app.buttons["listen"]).tap()
+                let speed = app.buttons["listening-speed"]
+                XCTAssertTrue(speed.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                spot(speed).tap()
+                let remove = app.buttons["remove-voices"].firstMatch
+                XCTAssertTrue(remove.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                spot(remove).tap()
+                let sure = app.buttons["voice-confirm-yes"].firstMatch
+                XCTAssertTrue(sure.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                let surePt = spot(sure)
+                usleep(400_000)
+                try film("voice-files") {
+                    surePt.tap()
+                    let get = app.buttons["download-voices"].firstMatch
+                    XCTAssertTrue(get.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                    usleep(700_000)
+                    spot(get).tap()
+                    usleep(1_200_000)
+                }
+                spot(app.buttons["close-voice-settings"]).tap()
+                XCTAssertTrue(app.buttons["stop-listening"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+                spot(app.buttons["stop-listening"]).tap()
+            }
             if wanted.contains("voice-sheet") || wanted.contains("voice-turns") {
                 // The scroll above folded the bars away.
                 if !app.buttons["listen"].exists { norm(0.5, 0.45).tap() }
@@ -864,6 +1033,7 @@ extension PhoneSnapshots {
         }
 
         try filmReader(app, wanted: wanted, spot: spot, norm: norm, film: film)
+        try filmProfile(app, wanted: wanted, data: dataDir, film: film)
         // Only when named: Ask over a list with the keyboard, turned round halfway each way.
         if wanted.contains("ask-list") {
             try film("ask-list") {
@@ -1173,6 +1343,7 @@ extension PhoneSnapshots {
             "INKLING_DEMO": env["INKLING_DEMO"] ?? "",
             "INKLING_FIXTURES": env["INKLING_FIXTURES"] ?? "",
         ]
+        if let answer = env["INKLING_FAKE_ANSWER"], !answer.isEmpty { app.launchEnvironment["INKLING_FAKE_ANSWER"] = answer }
         app.launch()
         return app
     }

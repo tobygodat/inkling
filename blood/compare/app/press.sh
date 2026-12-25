@@ -1,5 +1,5 @@
 #!/bin/bash
-# press.sh   How long the slowest Mac presses hold the main thread, off screen at 2x.
+# press.sh   How long the slowest Mac presses hold the main thread, off screen at 2x, and when their page is drawn.
 # PRESS_RUNS=20 presses each. PRESS_ONLY="open tone" keeps some. PRESS_APP times another build.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -17,15 +17,15 @@ python3 - "$tmp/raw.tsv" <<'X'
 import statistics as s, sys
 rows = [l.rstrip("\n").split("\t") for l in open(sys.argv[1])]
 head, rows = rows[0], rows[1:]
-print(f"{'ms':<16}{'runs':>5}{'first frame':>16}{'cpu':>14}{'after':>14}   median by step")
-print(f"{'':<16}{'':>5}{'median worst':>16}{'median worst':>14}{'median worst':>14}")
+print(f"{'ms':<16}{'runs':>5}{'first frame':>16}{'cpu':>14}{'after':>14}{'page':>14}   median by step")
+print(f"{'':<16}{'':>5}{'median worst':>16}{'median worst':>14}{'median worst':>14}{'median worst':>14}")
 for name in dict.fromkeys(r[0] for r in rows):
     mine = [r for r in rows if r[0] == name]
     col = lambda k: [float(r[k]) for r in mine]
     pair = lambda k: f"{s.median(col(k)):.1f} {max(col(k)):6.1f}"
     steps = [f"{head[k]} {s.median(col(k)):.1f}" for k in (1, 2, 3)]
-    for k in range(7, len(head)):
+    for k in range(8, len(head)):
         a, b = (s.median(float(r[k].split("/")[j]) for r in mine) for j in (0, 1))
         if a + b >= 0.05: steps.append(f"{head[k]} {a:.1f}+{b:.1f}")
-    print(f"{name:<16}{len(mine):>5}{pair(4):>16}{pair(5):>14}{pair(6):>14}   {', '.join(steps)}")
+    print(f"{name:<16}{len(mine):>5}{pair(4):>16}{pair(5):>14}{pair(6):>14}{pair(7):>14}   {', '.join(steps)}")
 X

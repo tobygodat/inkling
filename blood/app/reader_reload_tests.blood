@@ -1,0 +1,127 @@
+namespace app
+
+/// A shelf with two books, the first open in a reader with no views.
+priv fn open_reader(dir: str) -> native.Obj needs { native.Apple, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/library/books")?
+    let lib = open_library("$dir/library")?
+    for id in ["walden","walking"] {
+        std.sys.write_text("$dir/library/books/$id.json","{}")?
+        let _ = lib.add(books.library.Prepared { id: books.book.BookId.new(id.clone()),title: id.clone(),format: .Epub,chapters: 4,words: 1000 })?
+    }
+    let root = native.make(c"NSObject")
+    let db = voice_dict()
+    native.Apple.associate(root,native.Apple.sel(c"inkStore"),db,1)
+    native.put(db,"directory",native.string(dir))
+    save(db,"layout",1.0)
+    save(db,"page",1.0)
+    save(db,"target",1.0)
+    catalog(db)?
+    let item = shelved(db,"walden")
+    save(db,"tab",1.0)
+    let model = voice_dict()
+    save(model,"reader.count",4.0)
+    native.put(model,"reader.id",node(item,"id"))
+    let words = ""
+    for _ in 0u64..40 { words = "${words}Ten chars." }
+    native.put(model,"reader.text",native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSAttributedString"),c"alloc"),c"initWithString:",native.string(words))))
+    for i in 0u64..4 { save(model,"reader.start$i",i.to_f64()*100.0); save(model,"reader.span$i",100.0) }
+    native.put(db,"reader.model",model)
+    native.put(db,"reader.item",item)
+    native.put(db,"loaded",item)
+    let p = native.LIGHT
+    native.put(db,"reader.key",native.string(reader_key(reader_metrics(db,600.0),p)))
+    root
+}
+priv fn shelved(db: native.Obj,id: str) -> native.Obj needs { native.Apple } {
+    for i in 0u64..native.get(node(db,"items1"),c"count").bits() {
+        if native.text(node(entry(db,1,i),"id")) == id { return entry(db,1,i) }
+    }
+    native.nil()
+}
+priv fn at(item: native.Obj,chapter: f64,fraction: f64) -> bool needs { native.Apple } {
+    value(item,"chapter") == chapter && std.f64.abs(value(item,"fraction")-fraction) < 0.001
+}
+
+test "a scroll that ends after a sync lands keeps its place on the shelf" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.with_prefix("inkling-reload")?
+        defer { let _ = try temp.close() }
+        let db = store(open_reader(temp.path())?)
+        // Mid-scroll, not yet saved.
+        reader_position(db,150,false)
+        reload(db)
+        assert at(shelved(db,"walden"),1.0,0.5)
+        reader_position(db,250,false)
+        remember(db)
+        assert at(shelved(db,"walden"),2.0,0.5)
+        // The place a book opens at after another one, and after another sync.
+        reload(db)
+        assert at(shelved(db,"walden"),2.0,0.5)
+        assert value(shelved(db,"walden"),"progress") == 0.625
+    }
+}
+
+test "a sync leaves the open page and its voice alone, and an unmoved reader takes a newer place" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.with_prefix("inkling-reload")?
+        defer { let _ = try temp.close() }
+        let root = open_reader(temp.path())?
+        let db = store(root)
+        let model = node(db,"reader.model")
+        let p = native.LIGHT
+        native.put(db,"voice.prefs",voice_empty())
+        native.put(db,"voice.id",native.string("af_heart"))
+        voice_start_at(root,0,false)
+        let making = node(db,"voice.rendering")
+        assert making != native.nil()
+        reload(db)
+        reader_request(root,shelved(db,"walden"),600.0,p)
+        assert value(db,"reader.speech") == 1.0 && value(db,"reader.wordLen") > 0.0
+        // Not even typeset again in the background.
+        assert node(db,"reader.ticket") == native.nil()
+        // The sentence being made is still the one waited for.
+        assert node(db,"voice.rendering") == making && value(db,"voice.preparing") == 1.0
+        assert node(db,"reader.model") == model && node(db,"loaded") == shelved(db,"walden")
+        reader_voice_stop(db)
+        // Read further on another device.
+        let lib = open_library("${temp.path()}/library")?
+        lib.set_position(books.book.BookId.new("walden"),books.book.Position { chapter: 3,fraction: 0.25f32 })?
+        reload(db)
+        reader_request(root,shelved(db,"walden"),600.0,p)
+        assert at(shelved(db,"walden"),3.0,0.25) && node(db,"reader.model") == model
+        assert value(model,"reader.anchor") == 325.0
+        // Its new highlights show once it is typeset again, with the page still up.
+        assert node(db,"reader.key") != native.nil()
+        lib.edit_highlights(books.book.BookId.new("walden"),[books.highlights.Highlight { chapter: 0,start: 0,end: 3,words: "Ten",made: 1 }],[])?
+        reload(db)
+        assert node(db,"reader.key") == native.nil() && node(db,"reader.model") == model
+        // Deleted on another device while it's read aloud.
+        voice_start_at(root,0,false)
+        assert value(db,"reader.speech") == 1.0
+        let _ = lib.remove(books.book.BookId.new("walden"))?
+        reload(db)
+        reader_request(root,shelved(db,"walden"),600.0,p)
+        assert value(db,"reader.speech") == 0.0 && node(db,"voice.rendering") == native.nil()
+    }
+}
+
+test "new text for the open book still loads, and a place saved meanwhile goes with it" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.with_prefix("inkling-reload")?
+        defer { let _ = try temp.close() }
+        let db = store(open_reader(temp.path())?)
+        std.sys.write_text("${temp.path()}/library/books/walden.json","{\"new\":1}")?
+        reload(db)
+        let fresh = shelved(db,"walden")
+        assert fresh != node(db,"reader.item") && fresh != native.nil()
+        reader_position(db,250,false)
+        remember(db)
+        assert at(fresh,2.0,0.5) && value(fresh,"progress") == 0.625
+    }
+}

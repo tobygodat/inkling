@@ -92,6 +92,7 @@ pub fn source_action(root: native.Obj,tag: u64) needs { native.Apple,Events,Libr
     }
     if tag == 757 { open_saved(root,native.text(node(db,"profile.value"))) }
     if tag == 758 { native.put(db,"sources.book",node(db,"profile.value")); Library.reader_notebook(db,native.text(node(db,"profile.value"))); push_form(root,"notebook","Highlights") }
+    if tag == 769 { mac_copy(native.text(node(db,"profile.value"))) }
     if tag == 759 { open_saved_passage(root,native.text(node(db,"profile.value"))) }
     if tag == 760 { choices(root,"Feed","",["Curated","Frontpage","Author","Topic"],761) }
     if tag >= 761 && tag <= 764 { save(db,"sources.feed",(tag-761).to_f64()); redraw(root) }
@@ -104,6 +105,12 @@ pub fn source_action(root: native.Obj,tag: u64) needs { native.Apple,Events,Libr
         let index = value(db,"sources.kind").to_u64()
         if index < urls.len() {
             let _ = native.msg_three(native.get(native.Apple.cls(c"UIApplication"),c"sharedApplication"),native.Apple.sel(c"openURL:options:completionHandler:"),native.url(urls[index]),native.make(c"NSDictionary"),native.nil())
+        }
+    }
+    if tag == 769 && !isolated() {
+        let link = native.text(node(db,"profile.value"))
+        if sources.source_address_allowed(link) {
+            let _ = native.msg_three(native.get(native.Apple.cls(c"UIApplication"),c"sharedApplication"),native.Apple.sel(c"openURL:options:completionHandler:"),native.url(link),native.make(c"NSDictionary"),native.nil())
         }
     }
     if tag == 766 { let _ = native.get(node(db,"sources.task"),c"cancel") }
@@ -143,15 +150,61 @@ priv fn open_saved(root: native.Obj,id: str) needs { native.Apple,Library,Settin
         }
     }
     if !found { issue(db,"This item is no longer in your library."); return }
-    let stack = if native.phone() { native.get(navigator(root),c"viewControllers") } else { native.nil() }
-    let count = native.get(stack,c"count").bits()
-    let back = native.make(c"NSMutableArray")
-    if count > 1 {
-        for i in 1u64..count { native.set(back,c"addObject:",native.send(stack,c"objectAtIndex:",native.num(i))) }
-    }
-    switch_tab(root,tab+1)
-    if count > 1 { native.put(db,"profile.back$tab",back); native.put(db,"profile.book$tab",native.string(id)) }
+    leave_profile(root,tab,id)
     open_row(root,1000+row)
+}
+
+/// The reader lives in the root, under Profile's pages. They are put aside with
+/// a picture of the one on screen, so the book slides over that page and off it
+/// again, not over a list nobody was looking at.
+pub fn leave_profile(root: native.Obj,tab: u64,id: str) needs { native.Apple,Library,Settings } {
+    let db = store(root)
+    let nav = navigator(root)
+    let stack = if native.phone() { native.get(nav,c"viewControllers") } else { native.nil() }
+    let count = native.get(stack,c"count").bits()
+    if count <= 1 { switch_tab(root,tab+1); return }
+    let back = native.make(c"NSMutableArray")
+    for i in 1u64..count { native.set(back,c"addObject:",native.send(stack,c"objectAtIndex:",native.num(i))) }
+    let picture = native.send(native.get(nav,c"view"),c"snapshotViewAfterScreenUpdates:",native.nil())
+    // The book opens again from here, even if this tab still has it open.
+    save(db,"page$tab",0.0)
+    switch_tab(root,tab+1)
+    native.put(db,"profile.back$tab",back)
+    native.put(db,"profile.book$tab",native.string(id))
+    if picture == native.nil() { reader_drop(db,"profile.cover"); return }
+    // The dock in the picture stays behind. The real one never moves.
+    let r = bounds(root)
+    let cover = native.view(.Box,native.frame(0.0,0.0,r.w,value(db,"foot")))
+    native.set(cover,c"setClipsToBounds:",native.num(1))
+    native.set(cover,c"setUserInteractionEnabled:",native.nil())
+    native.set(cover,c"setAccessibilityElementsHidden:",native.num(1))
+    native.add(cover,picture)
+    place(picture,0.0,0.0,r.w,r.h)
+    native.put(db,"profile.cover",cover)
+    native.put(db,"profile.coverKey",native.string(cover_key(db)))
+    if value(db,"reduced") != 0.0 {
+        native.add(native.get(nav,c"view"),cover)
+        native.Apple.later(cover,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.3)
+    }
+}
+/// Under Reduce Motion the picture stays up until the book is there. Then it goes at once, and the book and its bar fade in.
+pub fn cover_leaves(root: native.Obj) needs { native.Apple } {
+    let host = native.get(navigator(root),c"view")
+    let cover = node(store(root),"profile.cover")
+    if cover == native.nil() || native.get(cover,c"superview") != host { return }
+    appear(native.get(navigator(root),c"navigationBar"))
+    let _ = native.get(cover,c"removeFromSuperview")
+}
+priv fn cover_key(db: native.Obj) -> str needs { native.Apple } {
+    "${value(db,"tab")}|${native.text(node(db,"profile.book${value(db,"tab").to_u64()}"))}|${value(db,"night")}|${value(db,"size")}|${value(db,"layoutWidth")}"
+}
+/// The Profile page under the open book, if it was opened there and would still look the same.
+pub fn profile_cover(db: native.Obj) -> native.Obj needs { native.Apple } {
+    let tab = value(db,"tab").to_u64()
+    let cover = node(db,"profile.cover")
+    if cover == native.nil() || node(db,"profile.back$tab") == native.nil() || native.text(node(db,"profile.coverKey")) != cover_key(db) { return native.nil() }
+    let item = entry(db,tab,value(db,"selection").to_u64())
+    if native.text(node(item,"id")) == native.text(node(db,"profile.book$tab")) { cover } else { native.nil() }
 }
 
 /// The native navigation stack was put aside while the reader occupied
@@ -167,5 +220,18 @@ pub fn return_to_profile(root: native.Obj) needs { native.Apple } {
     let list = native.make(c"NSMutableArray")
     native.set(list,c"addObject:",native.get(root,c"nextResponder"))
     native.set(list,c"addObjectsFromArray:",back)
+    let host = native.get(navigator(root),c"view")
+    let cover = profile_cover(db)
+    dock_outside(root)
+    native.set(navigator(root),c"setDelegate:",root)
+    nav_items(db,false)
     let _ = native.msg_two(navigator(root),native.Apple.sel(c"setViewControllers:animated:"),list,native.nil())
+    if value(db,"reduced") != 0.0 { reader_drop(db,"profile.cover"); form_appear(root); return }
+    // UIKit draws the page's bar a frame or two after it is set.
+    if cover != native.nil() {
+        let _ = native.msg_two(host,native.Apple.sel(c"insertSubview:belowSubview:"),cover,node(db,"tab-bar"))
+        place(cover,0.0,0.0,bounds(cover).w,bounds(cover).h)
+        native.Apple.later(cover,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.12)
+        reader_drop(db,"profile.cover")
+    }
 }

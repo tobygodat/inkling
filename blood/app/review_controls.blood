@@ -36,7 +36,7 @@ pub fn review_slot(out: native.Obj, base: native.Obj, change: core.review.Change
     at
 }
 
-priv fn inline_button(root: native.Obj, r: native.Rect, tag: u64, id: u64, title: str, bg: u64, ink: u64) needs { native.Apple } {
+priv fn inline_button(root: native.Obj, into: native.Obj, r: native.Rect, tag: u64, id: u64, title: str, bg: u64, ink: u64) needs { native.Apple } {
     let db = store(root)
     let v = native.button(node(db,"review.view"),r,title,bg,ink,"Inter-Medium",if tag == 417 { 11.0 } else { 13.0 })
     native.fill(v,bg,6.0)
@@ -54,17 +54,21 @@ priv fn inline_button(root: native.Obj, r: native.Rect, tag: u64, id: u64, title
     native.Apple.associate(v,native.Apple.sel(c"reviewIndex"),native.number(id.to_f64()),1)
     let name = if tag == 412 { "accept" } else if tag == 411 { "reject" } else { "undo" }
     native.identify(v,"$name-$id",title)
-    native.set(node(db,"review.controls"),c"addObject:",v)
+    native.set(into,c"addObject:",v)
+}
+
+/// Take away the controls of one change.
+pub fn inline_clear(shown: native.Obj, i: u64) needs { native.Apple } {
+    let made = node(shown,"controls$i")
+    if made == native.nil() { return }
+    native.set(made,c"makeObjectsPerformSelector:",native.Apple.sel(c"removeFromSuperview"))
+    native.set(shown,c"removeObjectForKey:",native.string("controls$i"))
 }
 
 pub fn inline_controls(root: native.Obj, r: core.review.Review, slots: Vec<u64>, p: native.Palette) -> bool needs { native.Apple } {
     let db = store(root)
     let v = node(db,"review.view")
-    let old = node(db,"review.controls")
-    for i in 0u64..native.get(old,c"count").bits() {
-        let _ = native.get(native.send(old,c"objectAtIndex:",native.num(i)),c"removeFromSuperview")
-    }
-    native.put(db,"review.controls",native.make(c"NSMutableArray"))
+    let shown = node(db,"review.shown")
     if slots.len() != r.changes.len() || slots.is_empty() { return false }
     let manager = native.get(v,c"textLayoutManager")
     let content = native.get(manager,c"textContentManager")
@@ -73,32 +77,59 @@ pub fn inline_controls(root: native.Obj, r: core.review.Review, slots: Vec<u64>,
     if start == native.nil() { return false }
     native.set(manager,c"ensureLayoutForRange:",range)
     let origin = native.Apple.dimensions(v,native.Apple.sel(c"textContainerOrigin"))
-    let next = r.next_pending(.None)
+    let mark = value(db,"review.index").to_u64()
     let complete = true
     for i in 0u64..slots.len() {
         let loc = native.msg_two(content,native.Apple.sel(c"locationFromLocation:withOffset:"),start,native.num(slots[i]))
-        if loc == native.nil() { complete = false; continue }
+        if loc == native.nil() { complete = false; inline_clear(shown,i); continue }
         let frag = native.send(manager,c"textLayoutFragmentForLocation:",loc)
-        if frag == native.nil() { complete = false; continue }
+        if frag == native.nil() { complete = false; inline_clear(shown,i); continue }
         let frame = native.Apple.bounds(frag,native.Apple.sel(c"layoutFragmentFrame"))
         let box = native.Apple.attachment_frame(frag,native.Apple.sel(c"frameForTextAttachmentAtLocation:"),loc)
         let needed = if r.changes[i].decision == .Pending { 58.0 } else if r.changes[i].decision == .Accepted { 90.0 } else { 106.0 }
-        if box.w < needed || box.h <= 0.0 { complete = false; continue }
+        if box.w < needed || box.h <= 0.0 { complete = false; inline_clear(shown,i); continue }
         let x = origin.w + frame.x + box.x
         let y = origin.h + frame.y + box.y + box.h/2.0-11.0
         let decision = r.changes[i].decision
-        if decision == .Pending {
-            let pill = native.box(v,native.frame(x,y-3.0,60.0,28.0),p.surface,8.0)
-            writer_border(pill,p.hairline,1.0)
-            native.set(node(db,"review.controls"),c"addObject:",pill)
-            inline_button(root,native.frame(x+3.0,y,26.0,22.0),412,i,"✓",if next == .Some(i) { p.added_fill } else { p.surface },p.added_text)
-            inline_button(root,native.frame(x+31.0,y,26.0,22.0),411,i,"✕",p.surface,p.removed_text)
+        let marked = i == mark
+        let kind = (if decision == .Pending { 1.0 } else if decision == .Accepted { 2.0 } else { 3.0 })+(if marked { 10.0 } else { 0.0 })
+        let made = node(shown,"controls$i")
+        // The controls of every other change only move with their line.
+        if made != native.nil() && value(shown,"kind$i") == kind {
+            let dx = x-value(shown,"x$i")
+            let dy = y-value(shown,"y$i")
+            if dx != 0.0 || dy != 0.0 {
+                for k in 0u64..native.get(made,c"count").bits() {
+                    let one = native.send(made,c"objectAtIndex:",native.num(k))
+                    let at = frame_of(one)
+                    native.Apple.size(one,native.Apple.sel(c"setFrameOrigin:"),native.Size { w: at.x+dx,h: at.y+dy })
+                }
+            }
         } else {
-            let kept = decision == .Accepted
-            let label = native.label(v,native.frame(x+2.0,y+3.0,needed-38.0,16.0),if kept { "✓ kept" } else { "✕ rejected" },"Inter-Medium",11.0,if kept { p.added_count } else { p.removed_text })
-            native.set(node(db,"review.controls"),c"addObject:",label)
-            inline_button(root,native.frame(x+needed-36.0,y,36.0,22.0),417,i,"Undo",p.ground,p.muted)
+            inline_clear(shown,i)
+            made = native.make(c"NSMutableArray")
+            native.put(shown,"controls$i",made)
+            save(shown,"kind$i",kind)
+            if decision == .Pending {
+                let pill = native.box(v,native.frame(x,y-3.0,60.0,28.0),p.surface,8.0)
+                writer_border(pill,if marked { p.ink } else { p.hairline },if marked { 2.0 } else { 1.0 })
+                native.set(made,c"addObject:",pill)
+                inline_button(root,made,native.frame(x+3.0,y,26.0,22.0),412,i,"✓",if marked { p.added_text } else { p.surface },if marked { p.surface } else { p.added_text })
+                inline_button(root,made,native.frame(x+31.0,y,26.0,22.0),411,i,"✕",p.surface,p.removed_text)
+            } else {
+                if marked {
+                    let pill = native.box(v,native.frame(x-1.0,y-3.0,needed+3.0,28.0),p.surface,8.0)
+                    writer_border(pill,p.ink,2.0)
+                    native.set(made,c"addObject:",pill)
+                }
+                let kept = decision == .Accepted
+                let label = native.label(v,native.frame(x+2.0,y+3.0,needed-38.0,16.0),if kept { "✓ kept" } else { "✕ rejected" },"Inter-Medium",11.0,if kept { p.added_count } else { p.removed_text })
+                native.set(made,c"addObject:",label)
+                inline_button(root,made,native.frame(x+needed-36.0,y,36.0,22.0),417,i,"Undo",if marked { p.surface } else { p.ground },p.muted)
+            }
         }
+        save(shown,"x$i",x)
+        save(shown,"y$i",y)
     }
     complete
 }
@@ -108,12 +139,16 @@ pub fn inline_controls(root: native.Obj, r: core.review.Review, slots: Vec<u64>,
 pub fn review_command(move root: native.Obj, move cmd: native.Obj, move editor: native.Obj, move selector: native.Obj) -> bool {
     provide { Services,native.Apple } {
         let db = store(root)
+        let down = selector == native.Apple.sel(c"scrollPageDown:")
+        if (down || selector == native.Apple.sel(c"scrollPageUp:")) && (editor == node(db,"writer.editor") || editor == node(db,"review.view")) {
+            mac_turn(node(db,if editor == node(db,"review.view") { "review.scroll" } else { "writer.scroll" }),56.0,down)
+            return true
+        }
         if editor != node(db,"review.view") || value(db,"review.active") != 2.0 { return false }
         if selector == native.Apple.sel(c"insertTab:") {
-            let r = unpack_review(native.text(node(db,"review.session"))) ?? return false
-            let i = r.next_pending(.None) ?? return false
-            save(db,"review.index",i.to_f64())
             review_action(db,412)
+        } else if selector == native.Apple.sel(c"insertBacktab:") || selector == native.Apple.sel(c"moveUp:") { review_action(db,415)
+        } else if selector == native.Apple.sel(c"moveDown:") { review_action(db,416)
         } else if selector == native.Apple.sel(c"cancelOperation:") { review_action(db,414) }
         else { return false }
         refresh(root,false)

@@ -358,11 +358,17 @@ priv fn reader_sheet_create(root:native.Obj,mode:u64) needs { native.Apple,Libra
     save(db,"reader.sheetMode",mode.to_f64())
 }
 
+@c_fn("ink_reader_resize")
+pub fn reader_resize(move work:native.Obj) {
+    provide { native.Apple } { native.set(node(work,"sheet"),c"setDetents:",node(work,"detents")) }
+}
+
 priv fn reader_apply_detents(db:native.Obj,vc:native.Obj,mode:u64,compact_h:f64,large_only:bool,undimmed:bool) needs { native.Apple } {
     let sheet=native.get(vc,c"sheetPresentationController")
     if sheet==native.nil() { return }
     let key="$mode|${(compact_h+0.5).to_u64()}|$large_only|$undimmed"
     if native.text(node(db,"reader.sheetDetentKey"))==key { return }
+    let shown=node(db,"reader.sheetDetentKey")!=native.nil()
     native.put(db,"reader.sheetDetentKey",native.string(key))
     let detents=native.make(c"NSMutableArray")
     let cls=native.Apple.cls(c"UISheetPresentationControllerDetent")
@@ -379,8 +385,16 @@ priv fn reader_apply_detents(db:native.Obj,vc:native.Obj,mode:u64,compact_h:f64,
         }
     }
     native.set(detents,c"addObject:",large)
-    native.set(sheet,c"setDetents:",detents)
     native.set(sheet,c"setLargestUndimmedDetentIdentifier:",if undimmed && !compact_id.is_empty() { native.string(compact_id) } else { native.nil() })
+    // A sheet already up grows or shrinks to what it now holds, which is laid out first so that
+    // only the sheet moves.
+    if shown && value(db,"reduced")==0.0 {
+        let _=native.get(native.get(vc,c"view"),c"layoutIfNeeded")
+        let work=native.make(c"NSMutableDictionary")
+        native.put(work,"sheet",sheet)
+        native.put(work,"detents",detents)
+        native.set(sheet,c"animateChanges:",native.Apple.auto(native.Apple.context_block(native.Apple.reader_resize(),work)))
+    } else { native.set(sheet,c"setDetents:",detents) }
 }
 
 priv fn reader_fill_contents(root:native.Obj,header:native.Obj,page:native.Obj,p:native.Palette,w:f64) -> (f64,f64,f64) needs { native.Apple } {

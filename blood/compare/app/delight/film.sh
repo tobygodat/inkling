@@ -3,15 +3,18 @@
 #
 #   blood/compare/app/delight/film.sh [--swift] [--rebuild] [--build] [clip ...]
 #
+# --build only builds the app and the test runner, so a pass waiting its turn to film can start at once.
 # Outputs one h264 .mp4 per clip named by move under blood/out/delight/<blood|swift>/
 # (override with INKLING_DELIGHT_OUT; INKLING_DELIGHT_REDUCED=1 films with Reduce Motion), plus meta.json with duration and host load per clip.
 # INKLING_DELIGHT_DARK=1 films dark, INKLING_DELIGHT_PAPER=sepia|night on that reading paper,
 # INKLING_DELIGHT_TEXT=AccessibilityXXXL at that text size, INKLING_DELIGHT_CONTRAST=1 with Increase
 # Contrast and INKLING_DELIGHT_PHONE=iPhone-13-mini on another iPhone. The clip `tour` leaves a still
-# of every screen, and what is under 44 pt, in the folder tour. --build only builds.
-# More reader moves, filmed only by name, are in DelightReader.swift.
+# of every screen, and what is under 44 pt, in the folder tour.
+# More reader moves, filmed only by name, are in DelightReader.swift, and Profile's, the forms' and
+# the tab bar's in DelightProfile.swift.
 # INKLING_DELIGHT_UDID films on your own simulator. One that was off is booted for the pass and
 # shut down after it: many left running at once swamp the Mac.
+# INKLING_DELIGHT_APP films a bundle built earlier, for a before clip.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -36,7 +39,7 @@ while [[ $# -gt 0 ]]; do
     --rebuild) rebuild=1; shift ;;
     --build) build_only=1; shift ;;
     -h|--help)
-      sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+      awk 'NR>1{if(!/^#/)exit;sub(/^# ?/,"");print}' "$0"
       exit 0
       ;;
     *) clips+=("$1"); shift ;;
@@ -61,7 +64,9 @@ fi
 # 1. Build target simulator app only if sources changed.
 app_bundle="$cache/$target/Inkling.app"
 app_stamp="$cache/$target/.stamp"
-if [[ $target == blood ]]; then
+if [[ -n "${INKLING_DELIGHT_APP:-}" ]]; then
+  app_bundle=$INKLING_DELIGHT_APP
+elif [[ $target == blood ]]; then
   if [[ $rebuild == 1 || ! -d "$app_bundle" ]] || newer_than "$app_stamp" \
     "$blood_dir/app" "$blood_dir/native" "$blood_dir/core" "$blood_dir/books" \
     "$blood_dir/markup" "$blood_dir/sources" "$blood_dir/host" "$blood_dir/sync" \
@@ -106,7 +111,7 @@ proof_stamp="$proof_dir/.stamp"
 proof_derived="$proof_dir/derived"
 products="$proof_derived/Build/Products"
 if [[ $rebuild == 1 || -z $(ls "$products"/DelightProof_*.xctestrun 2>/dev/null || true) ]] || newer_than "$proof_stamp" \
-  "$script_dir/DelightJourneys.swift" "$script_dir/DelightReader.swift" "$script_dir/DelightTour.swift" "$script_dir/Touches.swift" "$root/apple/Snapshots/Phone" "$root/apple/InklingCore/Sources"; then
+  "$script_dir/DelightJourneys.swift" "$script_dir/DelightReader.swift" "$script_dir/DelightProfile.swift" "$script_dir/DelightTour.swift" "$script_dir/Touches.swift" "$root/apple/Snapshots/Phone" "$root/apple/InklingCore/Sources"; then
   echo "build delight XCUITest runner..."
   mkdir -p "$proof_dir"
   cat >"$proof_dir/project.yml" <<EOF
@@ -138,6 +143,7 @@ targets:
       - path: "$script_dir/DelightJourneys.swift"
       - path: "$script_dir/DelightReader.swift"
       - path: "$script_dir/DelightTour.swift"
+      - path: "$script_dir/DelightProfile.swift"
       - path: "$script_dir/Touches.swift"
     dependencies:
       - package: InklingCore
@@ -396,6 +402,7 @@ TEST_RUNNER_INKLING_SNAPSHOTS=YES \
 TEST_RUNNER_INKLING_FAKE_AI=1 \
 TEST_RUNNER_INKLING_SILENT_SPEECH=1 \
 TEST_RUNNER_INKLING_FAKE_DELAY_MS="${INKLING_FAKE_DELAY_MS:-5}" \
+TEST_RUNNER_INKLING_FAKE_ANSWER="${INKLING_FAKE_ANSWER:-}" \
   xcodebuild test-without-building -xctestrun "$xctestrun" \
     -destination "platform=iOS Simulator,id=$udid" \
     -parallel-testing-enabled NO \

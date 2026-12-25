@@ -88,7 +88,7 @@ pub fn voice_fingerprint(profile:native.Obj,text_id:str) -> str needs { native.A
     let data=voice_json(profile)
     let raw=native.bytes(data)
     let digest=host.sha256_digest(raw.view_of())
-    "${provide { host.PureHash } { speech.pack_id() }}/performance-1/$text_id/${voice_base64(digest)}"
+    "${provide { host.PureHash } { speech.pack_id() }}/performance-2/$text_id/${voice_base64(digest)}"
 }
 pub fn voice_narrator(db:native.Obj) -> native.Obj needs { native.Apple } { node(voice_profile(db),"narrator") }
 pub fn voice_preset_match(prefs:native.Obj,narrator:native.Obj) -> str needs { native.Apple } {
@@ -185,60 +185,6 @@ pub fn voice_valid(term:str,sound:str) -> bool needs { native.Apple } {
         native.get(native.string(sound),c"length").bits()<=64 && voice_matches(sound,r#"^[\p{L} .’'-]+$"#) && voice_matches(sound,r#"\p{L}"#)
 }
 
-/// Store the billing order once. A surname is an alias only when it has
-/// exactly one longer spelling, and explicit choices always take precedence.
-pub fn voice_enable(cast:native.Obj,names:native.Obj) needs { native.Apple } {
-    native.put(cast,"enabled",voice_bool(true))
-    if voice_count(node(cast,"leads"))>0 { return }
-    // Copies: the recorder may be reading the cast this one came from.
-    let leads=native.Apple.auto(native.get(node(cast,"leads"),c"mutableCopy"))
-    native.put(cast,"leads",leads)
-    let groups=voice_dict()
-    for i in 0u64..voice_count(names) {
-        let name=native.get(voice_at(names,i),c"lowercaseString")
-        let last=native.text(native.get(native.send(name,c"componentsSeparatedByString:",native.string(" ")),c"lastObject"))
-        if node(groups,last)==native.nil() { native.put(groups,last,native.make(c"NSMutableArray")) }
-        native.set(node(groups,last),c"addObject:",name)
-    }
-    let aliases=voice_copy(node(cast,"aliases"))
-    native.put(cast,"aliases",aliases)
-    let keys=voice_keys(groups)
-    for i in 0u64..voice_count(keys) {
-        let last=voice_at(keys,i)
-        let group=node(groups,native.text(last))
-        if voice_count(group)==2 && native.send(group,c"containsObject:",last).bits()!=0 {
-            native.put(aliases,native.text(voice_at(group,1)),voice_at(group,0))
-        }
-    }
-    for i in 0u64..voice_count(names) {
-        let name=native.get(voice_at(names,i),c"lowercaseString")
-        if node(aliases,native.text(name))==native.nil() { native.set(leads,c"addObject:",name) }
-        if voice_count(leads)==5 { break }
-    }
-}
-pub fn voice_part(cast:native.Obj,printed:str,narrator:speech.Voice) -> speech.Voice needs { native.Apple } {
-    if value(cast,"enabled")==0.0 || narrator==.System { return narrator }
-    let key=voice_lower(printed)
-    let alias=node(node(cast,"aliases"),key)
-    let name=if alias==native.nil() { key.clone() } else { native.text(alias) }
-    let parts=node(cast,"parts")
-    let manual=node(parts,key)
-    if manual==native.nil() { manual=node(parts,name) }
-    if manual!=native.nil() {
-        let v=voice_named(native.text(node(node(manual,"voice"),"_0")))
-        return if v==.System { narrator } else { v }
-    }
-    let leads=node(cast,"leads")
-    let slot=native.send(leads,c"indexOfObject:",native.string(name)).bits()
-    if slot>=voice_count(leads) {
-        let bytes=host.sha256_digest(std.bytes.of_str(name))
-        slot=0
-        for i in 0u64..4 { slot=slot*256+bytes[i].to_u64() }
-    }
-    let v=[speech.Voice.Bella,.Michael,.Sarah,.Fenrir,.Heart][slot%5]
-    if v==narrator { .Inkling } else { v }
-}
-
 priv fn voice_kind(o:native.Obj,cls:std.ffi.CStr) -> bool needs { native.Apple } {
     native.send(o,c"isKindOfClass:",native.Apple.cls(cls)).bits()!=0
 }
@@ -266,7 +212,7 @@ pub fn voice_readable(prefs:native.Obj) -> bool needs { native.Apple } {
     true
 }
 
-test "Swift Codable casts, saved designs and readings round trip without changing billing" {
+test "Swift Codable casts, saved designs and readings round trip without changing parts" {
     provide { native.Apple,native.Security } {
         let pool=native.pool()
         defer native.Apple.pop(pool)
@@ -274,11 +220,9 @@ test "Swift Codable casts, saved designs and readings round trip without changin
         let p=voice_parse(native.data(std.bytes.of_str(raw)))
         assert voice_readable(p)
         let cast=node(node(p,"casts"),"b")
-        voice_enable(cast,voice_parse(native.data(b"[\"Bennet\",\"Mr. Bennet\",\"Jane\"]")))
         let decoded=voice_parse(voice_json(p))
         let saved=node(node(decoded,"casts"),"b")
-        assert voice_part(saved,"Finn",.Heart)==.Michael && voice_part(saved,"Jane",.Heart)==.Heart
-        assert voice_part(saved,"Mr. Bennet",.Heart)==.Bella && voice_part(saved,"Bennet",.Bella)==.Inkling
+        assert voice_part(saved,native.nil(),"Finn",.Heart)==.Michael && voice_part(saved,native.nil(),"Jane",.Heart)==.Heart
         assert voice_design(node(node(node(decoded,"presets"),"Lantern"),"design")).brightness==45
         assert voice_valid(voice_trim("  Caoimhe  "),"Keeva") && !voice_valid("test","bad1")
         assert !voice_readable(voice_dict())

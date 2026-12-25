@@ -6,10 +6,13 @@ pub extern service ReaderMacEvents {
     @c_symbol("ink_reader_mac_key") fn key() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> bool>;
     @c_symbol("ink_mac_accepts") fn accepts() -> std.ffi.CFn<fn(native.Obj, native.Obj) -> bool>;
     @c_symbol("ink_mac_keys") fn keys() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
+    @c_symbol("ink_mac_text_keys") fn text_keys() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
+    @c_symbol("ink_mac_find") fn find() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
     @c_symbol("ink_reader_mac_cancel") fn cancel() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
     @c_symbol("ink_reader_mac_context") fn context() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj, native.Obj, native.Obj, u64) -> native.Obj>;
     @c_symbol("ink_reader_mac_click") fn click() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj, native.Obj, u64) -> bool>;
     @c_symbol("ink_reader_mac_sel") fn sel_changed() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
+    @c_symbol("ink_reader_mac_popover_closing") fn popover_closing() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
     @c_symbol("ink_reader_mac_popover_closed") fn popover_closed() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
     @c_symbol("ink_reader_mac_face") fn face_picked() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
     @c_symbol("ink_reader_mac_highlight_pick") fn highlight_picked() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
@@ -220,7 +223,9 @@ pub fn reader_mac_register(cls: native.Obj) -> bool needs { native.Apple, Reader
     if !native.method(cls, c"performKeyEquivalent:", ReaderMacEvents.key(), c"B@:@") { return false }
     if !native.method(cls, c"acceptsFirstResponder", ReaderMacEvents.accepts(), c"B@:") { return false }
     if !native.method(cls, c"keyDown:", ReaderMacEvents.keys(), c"v@:@") { return false }
+    if !native.method(cls, c"performTextFinderAction:", ReaderMacEvents.find(), c"v@:@") { return false }
     if !native.method(cls, c"cancelOperation:", ReaderMacEvents.cancel(), c"v@:@") { return false }
+    if !mac_reader_class() { return false }
     if native.Apple.cls(c"InkReaderPass") == native.nil() {
         let pass = native.subclass(c"NSView", c"InkReaderPass")
         if !native.method(pass, c"hitTest:", ReaderMacEvents.pass(), c"@@:{CGPoint=dd}") { return false }
@@ -231,6 +236,7 @@ pub fn reader_mac_register(cls: native.Obj) -> bool needs { native.Apple, Reader
         if !native.method(del, c"textView:menu:forEvent:atIndex:", ReaderMacEvents.context(), c"@@:@@@Q") { return false }
         if !native.method(del, c"textView:clickedOnLink:atIndex:", ReaderMacEvents.click(), c"B@:@@Q") { return false }
         if !native.method(del, c"textViewDidChangeSelection:", ReaderMacEvents.sel_changed(), c"v@:@") { return false }
+        if !native.method(del, c"popoverWillClose:", ReaderMacEvents.popover_closing(), c"v@:@") { return false }
         if !native.method(del, c"popoverDidClose:", ReaderMacEvents.popover_closed(), c"v@:@") { return false }
         if !native.method(del, c"readerMacFace:", ReaderMacEvents.face_picked(), c"v@:@") { return false }
         if !native.method(del, c"readerMacHighlight:", ReaderMacEvents.highlight_picked(), c"v@:@") { return false }
@@ -265,7 +271,7 @@ pub fn reader_mac_validate(move root: native.Obj, move cmd: native.Obj, move ite
     provide { native.Apple } {
         let db = store(root)
         let tag = native.get(item, c"tag").bits()
-        if tag==304 { return reader_mac_showing(db) }
+        if tag==304 || native.get(item,c"action")==native.Apple.sel(c"performTextFinderAction:") { return reader_mac_showing(db) }
         // The panel is parked off the left edge while it is hidden.
         if tag==70 { native.set(item,c"setTitle:",native.string(if frame_of(node(db,"panel")).x < 0.0 { "Show Sidebar" } else { "Hide Sidebar" })) }
         reader_menu_enabled(tag, reader_mac_menu_state(db))
@@ -367,6 +373,29 @@ pub fn reader_mac_sel(move del: native.Obj, move cmd: native.Obj, move notificat
     }
 }
 
+/// The button that opened a popover stays down while it is open.
+priv fn mac_anchor(db: native.Obj) needs { native.Apple } {
+    let open = value(db, "reader.popoverKind")
+    for (key, mode) in [("reader.contents", 200.0f64), ("appearance", 21.0), ("voice.settings", 300.0)] { native.hold_down(node(db, key), open == mode) }
+}
+
+/// Which press of the mouse is being handled. Its two halves have one number.
+priv fn mac_click() -> f64 needs { native.Apple } {
+    let event = native.get(native.get(native.Apple.cls(c"NSApplication"), c"sharedApplication"), c"currentEvent")
+    let kind = native.get(event, c"type").bits()
+    if kind == 1 || kind == 2 { native.get(event, c"eventNumber").bits().to_f64() + 1.0 } else { 0.0 }
+}
+
+/// Pressing the button of an open popover closes it before the button hears of the click.
+@c_fn("ink_reader_mac_popover_closing")
+pub fn reader_mac_popover_closing(move del: native.Obj, move cmd: native.Obj, move notification: native.Obj) {
+    provide { native.Apple } {
+        let db = store(mac_delegate_root(del))
+        save(db, "reader.shutBy", mac_click())
+        save(db, "reader.shutKind", value(db, "reader.popoverKind"))
+    }
+}
+
 @c_fn("ink_reader_mac_popover_closed")
 pub fn reader_mac_popover_closed(move del: native.Obj, move cmd: native.Obj, move notification: native.Obj) {
     provide { native.Apple } {
@@ -379,6 +408,7 @@ pub fn reader_mac_popover_closed(move del: native.Obj, move cmd: native.Obj, mov
             reader_drop(db, "reader.popoverView")
             save(db, "reader.popoverKind", 0.0)
             save(db, "reader.panel", 0.0)
+            mac_anchor(db)
             reader_drop(db, "reader.reference")
         }
     }
@@ -444,6 +474,13 @@ pub fn reader_mac_save_face(db: native.Obj, face: str) -> bool needs { native.Ap
 pub fn reader_mac_dispatch(root: native.Obj, tag: u64) -> bool needs { native.Apple, Library } {
     let db = store(root)
     let st = reader_mac_menu_state(db)
+    let click = mac_click()
+    if (tag == 21 || tag == 200 || tag == 300) && click != 0.0 && value(db, "reader.shutBy") == click && value(db, "reader.shutKind") == tag.to_f64() {
+        if tag == 300 && value(db, "reader.panel") == 300.0 { voice_sheet_closed(root) }
+        reader_mac_close_popover(db)
+        save(db, "reader.panel", 0.0)
+        return true
+    }
     if tag == 794 || tag == 795 {
         return !reader_menu_enabled(tag, st)
     }
@@ -503,7 +540,10 @@ pub fn reader_mac_dispatch(root: native.Obj, tag: u64) -> bool needs { native.Ap
             native.put(db, "reader.highlightsMenu", menu)
             if !native.snapshots() {
                 let anchor = node(db, "highlights")
-                let _ = native.Apple.show_menu(menu, native.Apple.sel(c"popUpMenuPositioningItem:atLocation:inView:"), native.nil(), native.Size { w: 0.0, h: 0.0 }, anchor)
+                native.hold_down(anchor, true)
+                // A button counts down from its top, and the menu drops from its foot.
+                let _ = native.Apple.show_menu(menu, native.Apple.sel(c"popUpMenuPositioningItem:atLocation:inView:"), native.nil(), native.Size { w: 0.0, h: bounds(anchor).h + 4.0 }, anchor)
+                native.hold_down(anchor, false)
             }
             return true
         }
@@ -519,7 +559,7 @@ pub fn reader_mac_dispatch(root: native.Obj, tag: u64) -> bool needs { native.Ap
         return true
     }
     if st.tab != 2 && tag >= 220 && tag <= 240 {
-        if tag<=228 { mac_capture(db,true) }
+        if tag<=228 { mac_capture(db) }
         if !Library.reader_change(db, tag) { issue(db, "Couldn’t save the change.") }
         if value(db, "reader.panel") == 21.0 { save(db, "reader.panel", 21.0) }
         refresh(root, false)
@@ -548,7 +588,6 @@ pub fn reader_mac_toolbar(root: native.Obj, page: native.Obj, l: Layout, p: nati
     hidden(tools,!has_item)
     let extra=voice_mac_space(db,listening)
     let x = offset+contents_x-5.0-extra
-    let before = voice_mac_before(db,extra)
     place(tools,x,12.0,bounds(page).w-x-18.0,44.0)
     native.fill(tools,p.surface,22.0)
     outline(tools,p.hairline,0.5)
@@ -602,7 +641,6 @@ pub fn reader_mac_toolbar(root: native.Obj, page: native.Obj, l: Layout, p: nati
     mac_symbol(chevron, "chevron.down", 7.5, 0.3)
     native.set(chevron, c"setContentTintColor:", native.color(p.muted))
     place_mac(chevron, 30.0, 13.0, 10.0, 10.0)
-    voice_mac_motion(db,before)
 }
 
 pub fn reader_mac_highlights_menu(root: native.Obj, db: native.Obj) -> native.Obj needs { native.Apple } {
@@ -635,6 +673,7 @@ pub fn reader_mac_close_popover(db: native.Obj) needs { native.Apple } {
     }
     reader_drop(db, "reader.popoverView")
     save(db, "reader.popoverKind", 0.0)
+    mac_anchor(db)
 }
 
 pub fn reader_mac_popovers(root: native.Obj, l: Layout, chrome_p: native.Palette, paper_p: native.Palette) needs { native.Apple, Library } {
@@ -703,11 +742,14 @@ pub fn reader_mac_popovers(root: native.Obj, l: Layout, chrome_p: native.Palette
         p
     }
     native.appearance(pop, dark)
+    let focus = if same { mac_focus_name(native.get(native.get(native.get(pop, c"contentViewController"), c"view"), c"window")) } else { "" }
     native.set(pop, c"setContentViewController:", vc)
     native.Apple.size(pop, native.Apple.sel(c"setContentSize:"), native.Size { w, h })
     native.put(db, "reader.popover", pop)
     native.put(db, "reader.popoverView", view)
     save(db, "reader.popoverKind", mode.to_f64())
+    mac_anchor(db)
+    if same { let _ = mac_refocus(view, focus) }
     let shown = native.get(pop, c"isShown").bits() != 0
     if !same || !shown {
         let win = native.get(anchor, c"window")
@@ -785,21 +827,23 @@ pub fn reader_mac_contents_view(root: native.Obj, db: native.Obj, p: native.Pale
         native.set(row, c"setTag:", native.num(i))
         native.identify(row, name, name)
         native.set(row, c"setAccessibilitySelected:", native.num(if reading { 1 } else { 0 }))
-        place(row, 0.0, y, w, row_h)
+        place(row, 8.0, y, w - 16.0, row_h)
+        native.fill(row, bg, 8.0)
+        native.again(row)
 
         let title_w = w - (if reading { 60.0 } else { 40.0 })
         let lbl = native.label(row, native.frame(0.0, 0.0, title_w, 22.0), name, if reading { "Inter-SemiBold" } else { "Inter-Regular" }, 15.0, if reading { p.ink } else { p.muted })
         native.set(lbl, c"setAlignment:", native.num(0))
         native.set(lbl, c"setMaximumNumberOfLines:", native.num(1))
         native.set(lbl, c"setLineBreakMode:", native.num(4))
-        place_mac(lbl, 20.0, 11.0, title_w, 22.0)
+        place_mac(lbl, 12.0, 11.0, title_w, 22.0)
 
         if reading {
             let tick = native.view(.Image, native.frame(0.0, 0.0, 16.0, 16.0))
             native.set(tick, c"setImage:", reader_mac_symbol("checkmark", 13.0, 0.3))
             native.set(tick, c"setContentTintColor:", native.color(p.ink))
             native.add(row, tick)
-            place_mac(tick, w - 36.0, 14.0, 16.0, 16.0)
+            place_mac(tick, w - 44.0, 14.0, 16.0, 16.0)
         }
         native.set(last_key, c"setNextKeyView:", row)
         last_key = row
@@ -858,7 +902,7 @@ pub fn reader_mac_appearance_view(root: native.Obj, db: native.Obj, p: native.Pa
         native.set(b, c"setAccessibilitySelected:", native.num(if chosen { 1 } else { 0 }))
         place(b, 3.0 + unit_seg * i.to_f64(), 3.0, unit_seg, 26.0)
         native.set(native.get(b,c"layer"),c"setBackgroundColor:",native.nil())
-        mac_caption(b, title, "Inter-Medium", 13.0, if chosen { p.ink } else { p.muted })
+        mac_word(b, title, "Inter-Medium", 13.0, if chosen { p.ink } else { p.muted }, p)
         if first_key == native.nil() { first_key = b } else { native.set(last_key, c"setNextKeyView:", b) }
         last_key = b
     }
@@ -882,6 +926,7 @@ pub fn reader_mac_appearance_view(root: native.Obj, db: native.Obj, p: native.Pa
         place_mac(ring, (sw_w - 50.0) / 2.0, 0.0, 50.0, 50.0)
         native.fill(ring, bg, 25.0)
         swatch_ring(db,ring,"reader$i",active,p.ink)
+        native.ringed(b, ring)
 
         let circle = pass_box(ring, native.frame(0.0, 0.0, 44.0, 44.0))
         place_mac(circle, 3.0, 3.0, 44.0, 44.0)
@@ -949,7 +994,6 @@ pub fn reader_mac_appearance_view(root: native.Obj, db: native.Obj, p: native.Pa
         place(row_lbl, 20.0, y + 3.0, 140.0, 22.0)
 
         let val_lbl = native.label(view, native.frame(0.0, 0.0, 56.0, 20.0), val_text, "Inter-Medium", 14.0, p.muted)
-        number_change(db,val_lbl,"readerMac$row_idx")
         native.set(val_lbl, c"setAlignment:", native.num(2))
         place(val_lbl, w - 20.0 - 69.0 - 12.0 - 56.0, y + 4.0, 56.0, 20.0)
 
