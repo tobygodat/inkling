@@ -7,7 +7,7 @@
 # (override with INKLING_DELIGHT_OUT; INKLING_DELIGHT_REDUCED=1 films with Reduce Motion), plus meta.json with duration and host load per clip.
 # More reader moves, filmed only by name, are in DelightReader.swift.
 # INKLING_DELIGHT_UDID films on your own booted simulator and leaves it running, which saves
-# booting one for each pass.
+# booting one for each pass. INKLING_DELIGHT_APP films a bundle built earlier, for a before clip.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -55,7 +55,9 @@ fi
 # 1. Build target simulator app only if sources changed.
 app_bundle="$cache/$target/Inkling.app"
 app_stamp="$cache/$target/.stamp"
-if [[ $target == blood ]]; then
+if [[ -n "${INKLING_DELIGHT_APP:-}" ]]; then
+  app_bundle=$INKLING_DELIGHT_APP
+elif [[ $target == blood ]]; then
   if [[ $rebuild == 1 || ! -d "$app_bundle" ]] || newer_than "$app_stamp" \
     "$blood_dir/app" "$blood_dir/native" "$blood_dir/core" "$blood_dir/books" \
     "$blood_dir/markup" "$blood_dir/sources" "$blood_dir/host" "$blood_dir/sync" \
@@ -375,6 +377,7 @@ TEST_RUNNER_INKLING_FAKE_DELAY_MS="${INKLING_FAKE_DELAY_MS:-5}" \
   xcodebuild test-without-building -xctestrun "$xctestrun" \
     -destination "platform=iOS Simulator,id=$udid" \
     -parallel-testing-enabled NO \
+    -collect-test-diagnostics never \
     -only-testing:Journeys/PhoneSnapshots/testFilmDelight \
     -resultBundlePath "$temp/delight.xcresult" \
     -quiet >"$temp/xcodebuild.log" 2>&1 || status=$?

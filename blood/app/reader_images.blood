@@ -59,37 +59,35 @@ pub fn reader_image_view(move obj:native.Obj,move cmd:native.Obj) {
 }
 
 pub fn reader_pictures(doc:markup.RenderedDoc,idx:markup.Utf16Index,job:native.Obj,text:native.Obj) needs { native.Apple } {
-    let cache=native.make(c"NSCache")
-    native.set(cache,c"setTotalCostLimit:",native.num(67108864))
+    // A new size of type changes nothing about the pictures, so take up the ones already read.
+    let known=node(job,"reader.known")
+    let kept=native.make(c"NSMutableDictionary")
+    let cache=node(known,"cache")
+    if cache==native.nil() {
+        cache=native.make(c"NSCache")
+        native.set(cache,c"setTotalCostLimit:",native.num(67108864))
+    }
+    native.put(kept,"cache",cache)
     let dir=native.text(node(job,"reader.dir"))
     let chapter=value(job,"reader.chapter").to_u64()
     let anchor=reader_offset(value(job,"reader.start$chapter").to_u64(),value(job,"reader.span$chapter").to_u64(),value(job,"reader.fraction"))
     save(job,"reader.prepared",anchor.to_f64())
     let index=0u64
     let warmed=0u64
+    let seen=0u64
     for pic in doc.pictures.view_of() {
         let pool=native.pool()
         defer native.Apple.pop(pool)
-        let url=native.file("$dir/${pic.source}")
-        let src=native.Apple.image_source(url,native.nil())
-        if src==native.nil() { continue }
-        defer native.Apple.dispose(src)
-        let info=native.Apple.image_properties(src,0,native.nil())
-        if info==native.nil() { continue }
-        defer native.Apple.dispose(info)
-        let w=value(info,"PixelWidth")
-        let h=value(info,"PixelHeight")
-        if w<=0.0 || h<=0.0 || w>100000.0 || h>100000.0 { continue }
-        let size=markup.picture_fit_metrics(w,h,std.f64.min(8.0,std.f64.max(0.0,value(info,"Orientation"))).to_u32(),value(info,"DPIWidth"),value(info,"DPIHeight"),value(job,"reader.column"),if native.phone() { 3.0 } else { 2.0 },if native.phone() { .IOS } else { .MacOS })
+        // By place, as the names come from the book.
+        let nth="${seen}"
+        seen+=1
+        let data=node(known,nth)
+        if data==native.nil() || native.text(node(data,"reader.source"))!=pic.source { data=reader_picture(dir,pic.source,cache,value(job,"reader.column")) }
+        if data==native.nil() { continue }
+        native.put(kept,nth,data)
         let attachment=native.make(c"InkReaderAttachment")
-        let data=native.make(c"NSMutableDictionary")
-        native.put(data,"reader.file",url)
-        native.put(data,"reader.cache",cache)
-        save(data,"reader.w",size.width)
-        save(data,"reader.h",size.height)
-        save(data,"reader.pixels",size.decode_pixels)
         native.Apple.associate(attachment,native.Apple.sel(c"readerPicture"),data,1)
-        let _=native.Apple.rect(attachment,native.Apple.sel(c"setBounds:"),native.frame(0.0,0.0,size.width,size.height))
+        let _=native.Apple.rect(attachment,native.Apple.sel(c"setBounds:"),native.frame(0.0,0.0,value(data,"reader.w"),value(data,"reader.h")))
         let location=idx.to_utf16(doc.text,pic.location)
         reader_attribute(text,"NSAttachment",attachment,markup.Utf16Range { location,length:1 })
         save(job,"reader.picAt$index",location.to_f64())
@@ -98,6 +96,30 @@ pub fn reader_pictures(doc:markup.RenderedDoc,idx:markup.Utf16Index,job:native.O
         if warmed<8 && location+4000>=anchor && location<=anchor+12000 { let _=reader_decode(attachment); warmed+=1 }
     }
     save(job,"reader.pictures",index.to_f64())
+    native.put(job,"reader.known",kept)
+}
+
+/// A picture's place on the page, no wider than the column, from its file's own measurements.
+priv fn reader_picture(dir:str,source:str,cache:native.Obj,column:f64) -> native.Obj needs { native.Apple } {
+    let url=native.file("$dir/$source")
+    let src=native.Apple.image_source(url,native.nil())
+    if src==native.nil() { return src }
+    defer native.Apple.dispose(src)
+    let info=native.Apple.image_properties(src,0,native.nil())
+    if info==native.nil() { return info }
+    defer native.Apple.dispose(info)
+    let w=value(info,"PixelWidth")
+    let h=value(info,"PixelHeight")
+    if w<=0.0 || h<=0.0 || w>100000.0 || h>100000.0 { return native.nil() }
+    let size=markup.picture_fit_metrics(w,h,std.f64.min(8.0,std.f64.max(0.0,value(info,"Orientation"))).to_u32(),value(info,"DPIWidth"),value(info,"DPIHeight"),column,if native.phone() { 3.0 } else { 2.0 },if native.phone() { .IOS } else { .MacOS })
+    let data=native.make(c"NSMutableDictionary")
+    native.put(data,"reader.source",native.string(source))
+    native.put(data,"reader.file",url)
+    native.put(data,"reader.cache",cache)
+    save(data,"reader.w",size.width)
+    save(data,"reader.h",size.height)
+    save(data,"reader.pixels",size.decode_pixels)
+    data
 }
 
 @c_fn("ink_reader_bounds")

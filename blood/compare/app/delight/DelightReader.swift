@@ -37,6 +37,45 @@ extension PhoneSnapshots {
             shown(item)
         }
 
+        // A link's page looked at before it is saved, a link inside that, Back, and a note.
+        if wants("link-preview") {
+            let server = try SharedPageServer()
+            defer { server.stop() }
+            for _ in 0..<50 where server.port == nil { usleep(50_000) }
+            server.restore()
+            app.buttons["add"].firstMatch.tap()
+            let field = app.textFields["link"]
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            field.tap()
+            field.typeText("http://127.0.0.1:\(try XCTUnwrap(server.port))/guide")
+            app.buttons["save"].tap()
+            let item = row(app, "Reading the shore")
+            shown(item)
+            usleep(800_000)
+            item.tap()
+            shown(appearance)
+            usleep(600_000)
+            shown(app.links["tidal pools"].firstMatch)
+            let link = at(app.links["tidal pools"].firstMatch), note = at(app.links["1"].firstMatch)
+            let close = app.buttons["close-reference"].firstMatch
+            try film("link-preview") {
+                Finger.taps([link], apart: 1.6, in: self)
+                spot(close).tap()
+                usleep(700_000)
+                Finger.taps([note], apart: 1, in: self)
+                let source = app.staticTexts["reference-note"].links["Notes from the tidal pools"].firstMatch
+                shown(source)
+                spot(source).tap()
+                usleep(1_200_000)
+                app.navigationBars.buttons["Back"].firstMatch.tap()
+                usleep(700_000)
+                spot(close).tap()
+                usleep(600_000)
+            }
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            shown(app.otherElements["tab-bar"])
+        }
+
         // Pictures arriving under a flick.
         if wants("reader-pictures") {
             let item = row(app, "Walking")
@@ -55,7 +94,7 @@ extension PhoneSnapshots {
             shown(app.otherElements["tab-bar"])
         }
 
-        guard wants("chapter-step", "tone-first", "tone-twice", "type-fast", "face-change", "note-reference", "selection-highlight", "bars-fast") else { return }
+        guard wants("chapter-step", "tone-first", "tone-twice", "type-fast", "face-change", "note-reference", "selection-highlight", "bars-fast", "mark-spots", "mark-change", "mark-long-book", "details-passage") else { return }
         app.otherElements["tab-bar"].buttons["Library"].tap()
         func open(_ title: String) {
             let book = row(app, title)
@@ -65,6 +104,84 @@ extension PhoneSnapshots {
             usleep(700_000)
         }
         open("Walden")
+
+        // A word held under the picture, in the line after it and the ones below: each picks the word touched.
+        if wants("mark-spots") {
+            let empty = on(0.98, 0.3)
+            try film("mark-spots") {
+                for y in [0.655, 0.69, 0.72, 0.752, 0.784] {
+                    let word = on(0.35, y)
+                    Finger.send([.drag([(word, 0), (word, 0.8)])], in: self)
+                    usleep(900_000)
+                    Finger.taps([empty], apart: 0.5, in: self)
+                }
+            }
+            if !appearance.isHittable { Finger.taps([empty], apart: 0.6, in: self); shown(appearance) }
+        }
+
+        // A passage stretched by its handle, highlighted, then taken off again.
+        if wants("mark-change", "details-passage") {
+            func item(_ name: String) -> XCUIElement {
+                app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", name)).firstMatch
+            }
+            func hold(_ word: CGPoint) { Finger.send([.drag([(word, 0), (word, 0.8)])], in: self) }
+            let word = on(0.35, 0.72)
+            try film("mark-change") {
+                hold(word)
+                XCTAssertTrue(item("Highlight").waitForExistence(timeout: 5))
+                usleep(400_000)
+                // The end handle, at the foot of the selected word.
+                let end = CGPoint(x: screen.width * 0.355, y: screen.height * 0.735)
+                Finger.send([.drag([(end, 0), (end, 0.15), (CGPoint(x: end.x + 120, y: end.y + 56), 0.9), (CGPoint(x: end.x + 120, y: end.y + 56), 1.2)])], in: self)
+                XCTAssertTrue(item("Highlight").waitForExistence(timeout: 5))
+                usleep(500_000)
+                item("Highlight").tap()
+                usleep(1_000_000)
+                hold(word)
+                if item("Remove Highlight").waitForExistence(timeout: 3) {
+                    usleep(400_000)
+                    item("Remove Highlight").tap()
+                }
+                usleep(1_000_000)
+            }
+            if wants("details-passage") {
+                hold(word)
+                XCTAssertTrue(item("Highlight").waitForExistence(timeout: 5))
+                item("Highlight").tap()
+                usleep(600_000)
+                app.textViews["reader"].swipeUp(velocity: .fast)
+                usleep(900_000)
+                if !appearance.isHittable { norm(0.98, 0.6).tap(); shown(appearance) }
+                let place = app.buttons["place"]
+                try film("details-passage") {
+                    spot(place).tap()
+                    let passage = app.buttons["passage"].firstMatch
+                    shown(passage)
+                    usleep(500_000)
+                    spot(passage).tap()
+                    usleep(900_000)
+                }
+            }
+            if !appearance.isHittable { norm(0.98, 0.6).tap(); shown(appearance) }
+        }
+
+        // A long book. Looking anything up there reads all of it, so its menu is touched where it stands.
+        if wants("mark-long-book") {
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            let long = row(app, "Pride and Prejudice")
+            shown(long)
+            Finger.taps([at(long)], apart: 2.5, in: self)
+            let word = on(0.35, 0.6)
+            try film("mark-long-book") {
+                for _ in 0..<2 {
+                    Finger.send([.drag([(word, 0), (word, 0.8)])], in: self)
+                    usleep(900_000)
+                    Finger.taps([CGPoint(x: 62, y: word.y - 52)], apart: 1.8, in: self)
+                }
+            }
+            Finger.taps([CGPoint(x: 36, y: 84)], apart: 0.8, in: self)
+            open("Walden")
+        }
 
         // Night asked for as Appearance opens for the first time, while the wash gets ready.
         if wants("tone-first") {
