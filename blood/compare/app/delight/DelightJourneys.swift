@@ -251,7 +251,7 @@ extension PhoneSnapshots {
             let a = row(app, "Self-Reliance").frame, b = walking.frame
             func swipe(_ f: CGRect, y: CGFloat) -> Finger {
                 func at(_ x: CGFloat) -> CGPoint { CGPoint(x: f.minX + f.width * x, y: y) }
-                return .drag([(at(0.94), 0), (at(0.94), 0.05), (at(0.06), 0.25), (at(0.06), 0.27)])
+                return .drag([(at(0.94), 0), (at(0.94), 0.05), (at(0.06), 0.25), (at(0.06), 0.35)])
             }
             try film("row-archive-two") {
                 Finger.send([swipe(a, y: a.midY)], in: self)
