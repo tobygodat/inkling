@@ -1,0 +1,176 @@
+/// The page of what one source has brought in.
+namespace app
+
+pub fn source_items(f: Form) -> f64 needs { native.Apple } {
+    let db = f.db
+    let cat = source_catalog(db)
+    let .Some(c) = selected_source(db) else { return 0.0 }
+    let working = native.text(node(db,"sources.working")) == c.id
+    let bar = native.make(c"NSMutableArray")
+    if c.kind.refreshable() { native.set(bar,c"addObject:",bar_button(f.root,"source-settings","Source settings","slider.horizontal.3",750)) }
+    native.set(bar,c"addObject:",bar_button(f.root,"source-search","Search","magnifyingglass",754))
+    page_buttons(page_item(top(f.root)),bar)
+    let y = 8.0f64
+    if value(db,"sources.search") > 0.0 {
+        let field = f.field("Titles, authors and tags","list-search",false,y)
+        place(field,20.0,y,f.w-135.0,44.0)
+        let close = f.action("Close","close-search",755,y)
+        place(close,f.w-104.0,y,84.0,44.0)
+        f.pair(field,close,y)
+        native.observe(f.root,c"itemSearch:","UITextFieldTextDidChangeNotification",field)
+        y += 52.0
+    }
+    native.set(db,c"removeObjectForKey:",native.string("sources.statusLabel"))
+    if working {
+        let spin = box(db,f.doc,"sources.spinner")
+        place(spin,20.0,y+12.0,20.0,20.0)
+        picture_busy(spin,true,f.p)
+        let words = f.words(native.text(node(db,"sources.status")),y,44.0,false)
+        place(words,48.0,y,f.w-68.0,44.0)
+        native.put(db,"sources.statusLabel",words)
+        y += 46.0
+    } else if c.problem is .Some(issue) {
+        let words = f.words(issue,y,20.0,false)
+        let h = words_height(words,f.w-40.0)
+        place(words,20.0,y+8.0,f.w-40.0,h)
+        y += h+16.0
+    }
+    let tag = native.text(node(db,"sources.tag"))
+    let labels = cat.labels_for(c.id)
+    let tags = native.make(c"NSMutableSet")
+    for id in labels.keys_view() { if labels.get_view(id) is .Some(names) { for name in names.view_of() { native.set(tags,c"addObject:",native.string(name)) } } }
+    let sorted = native.send(native.get(tags,c"allObjects"),c"sortedArrayUsingSelector:",native.Apple.sel(c"localizedStandardCompare:"))
+    native.put(db,"sources.tags",sorted)
+    let pick = native.nil()
+    if native.get(sorted,c"count").bits() > 0 { pick = f.action(if tag.is_empty() { "All tags" } else { tag.clone() },"source-tags",756,y); place(pick,20.0,y,145.0,44.0) }
+    if c.kind.refreshable() {
+        let refresh = f.action("Refresh","source-refresh",751,y)
+        native.set(refresh,c"setEnabled:",native.num(if value(db,"sources.updating") > 0.0 { 0 } else { 1 }))
+        place(refresh,f.w-145.0,y,125.0,44.0)
+        if pick != native.nil() { f.pair(pick,refresh,y) }
+        else if large_type() { let w = std.f64.max(125.0,button_width(refresh)); place(refresh,f.w-20.0-w,y,w,44.0) }
+    } else if pick != native.nil() { f.widen(pick) }
+    if pick != native.nil() || c.kind.refreshable() { y += 54.0 }
+    if c.kind == .Readwise || c.kind == .Raindrop {
+        let marks = mark_count(cat)
+        if marks > 0 { y += imported_link(f,marks,y) }
+    }
+    // Each item with what a search looks through.
+    let members = native.make(c"NSMutableArray")
+    let all = node(db,"sources.all")
+    for i in 0u64..native.get(all,c"count").bits() {
+        let item = native.send(all,c"objectAtIndex:",native.num(i))
+        let .Some(names) = labels.get_view(native.text(node(item,"id"))) else { continue }
+        if !tag.is_empty() && !names.contains(tag) { continue }
+        let member = native.make(c"NSMutableDictionary")
+        native.put(member,"item",item)
+        native.put(member,"words",native.string("${native.text(node(item,"title"))}\n${native.text(node(item,"author"))}\n${native.text(node(item,"source"))}\n${std.text.join(names,"\n")}"))
+        native.set(members,c"addObject:",member)
+    }
+    native.put(db,"sources.members",members)
+    native.put(db,"sources.doc",f.doc)
+    native.put(db,"sources.symbol",native.string(source_symbol(c.kind)))
+    save(db,"sources.rowY",y)
+    y
+}
+
+/// Once the page above has its size, the rows under it. Returns where they end so far.
+pub fn source_rows(f: Form,start: f64,until: f64) -> f64 needs { native.Apple } {
+    let db = f.db
+    save(db,"sources.rowY",start)
+    native.put(db,"sources.rows",native.make(c"NSMutableArray"))
+    list_source(db,native.string(input_text(db,"list-search")))
+    let tag = native.text(node(db,"sources.tag"))
+    empty_group(f,node(db,"sources.list"),start,if tag.is_empty() { "items" } else { "tag" },native.text(node(db,"sources.symbol")))
+    draw_items(f,until)
+}
+
+/// What the search leaves, unread first. A heading is a string among the items.
+priv fn list_source(db: native.Obj,needle: native.Obj) needs { native.Apple } {
+    let (saved,archived) = (native.make(c"NSMutableArray"),native.make(c"NSMutableArray"))
+    let members = node(db,"sources.members")
+    for i in 0u64..native.get(members,c"count").bits() {
+        let member = native.send(members,c"objectAtIndex:",native.num(i))
+        if native.get(needle,c"length").bits() != 0 && native.send(node(member,"words"),c"localizedStandardContainsString:",needle).bits()&1 == 0 { continue }
+        let item = node(member,"item")
+        native.set(if value(item,"archived") > 0.0 { archived } else { saved },c"addObject:",item)
+    }
+    if native.get(archived,c"count").bits() > 0 {
+        if native.get(saved,c"count").bits() > 0 { let _ = native.msg_two(saved,native.Apple.sel(c"insertObject:atIndex:"),native.string("Saved"),native.nil()) }
+        native.set(saved,c"addObject:",native.string("Archived"))
+        native.set(saved,c"addObjectsFromArray:",archived)
+    }
+    let old = native.Apple.associated(node(db,"sources.list"),native.Apple.sel(c"inkEmpty"))
+    if old != native.nil() { native.Apple.associate(saved,native.Apple.sel(c"inkEmpty"),old,1) }
+    native.put(db,"sources.list",saved)
+    save(db,"sources.drawn",0.0)
+    save(db,"sources.rowEnd",value(db,"sources.rowY"))
+}
+
+/// A source can hold thousands of items, so rows are made as the page nears them.
+priv fn draw_items(f: Form,until: f64) -> f64 needs { native.Apple } {
+    let db = f.db
+    let list = node(db,"sources.list")
+    let count = native.get(list,c"count").bits()
+    let i = value(db,"sources.drawn").to_u64()
+    let y = value(db,"sources.rowEnd")
+    let size = value(db,"size")
+    let measure = native.make(c"UILabel")
+    while i < count && y < until {
+        let item = native.send(list,c"objectAtIndex:",native.num(i))
+        i += 1
+        let panel = box(db,f.doc,"profile.result")
+        native.Apple.associate(panel,native.Apple.sel(c"inkStart"),native.number(value(db,"sources.rowY")),1)
+        native.set(node(db,"sources.rows"),c"addObject:",panel)
+        let part = Form { root: f.root,db,doc: panel,w: f.w,p: f.p.clone() }
+        let h = 0.0f64
+        if native.send(item,c"isKindOfClass:",native.Apple.cls(c"NSString")).bits()&1 != 0 {
+            let words = std.f64.ceil(native.scaled_size(12.5)*1.2)
+            part.heading(native.text(item),24.0,words)
+            h = words+28.0
+        } else {
+            h = phone_row_height(size)+title_wrap(measure,node(item,"title"),f.w,size,false)
+            archive_entry(part,item,h)
+        }
+        place(panel,0.0,y,f.w,h)
+        y += h
+    }
+    save(db,"sources.drawn",i.to_f64())
+    save(db,"sources.rowEnd",y)
+    y
+}
+priv fn items_form(root: native.Obj) -> Form needs { native.Apple } {
+    let db = store(root)
+    let doc = node(db,"sources.doc")
+    Form { root,db,doc,w: bounds(doc).w,p: if value(db,"night") > 0.0 { native.DARK } else { native.LIGHT } }
+}
+priv fn fit_items(f: Form,scroll: native.Obj,end: f64) needs { native.Apple } {
+    let h = std.f64.max(value(f.db,"form.viewport"),end+30.0)
+    if h == bounds(f.doc).h { return }
+    place(f.doc,0.0,0.0,f.w,h)
+    cell_size(scroll,f.doc,f.w,h)
+}
+/// The page is scrolling. Two screens of rows stay ready below it.
+pub fn items_scrolled(root: native.Obj,scroll: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    if native.Apple.associated(scroll,native.Apple.sel(c"inkDocument")) != node(db,"sources.doc") { return }
+    if value(db,"sources.drawn").to_u64() >= native.get(node(db,"sources.list"),c"count").bits() { return }
+    let until = native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h+value(db,"form.viewport")*3.0
+    if value(db,"sources.rowEnd") >= until { return }
+    let f = items_form(root)
+    fit_items(f,scroll,draw_items(f,until))
+}
+pub fn filter_source(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let rows = node(db,"sources.rows")
+    for i in 0u64..native.get(rows,c"count").bits() { let _ = native.get(native.send(rows,c"objectAtIndex:",native.num(i)),c"removeFromSuperview") }
+    let _ = native.get(rows,c"removeAllObjects")
+    let query = input_text(db,"list-search")
+    list_source(db,native.string(query))
+    let list = node(db,"sources.list")
+    empty_matches(list,query,native.get(list,c"count").bits() == 0)
+    let f = items_form(root)
+    let scroll = native.Apple.associated(native.get(top(root),c"view"),native.Apple.sel(c"inkScroll"))
+    let offset = std.f64.max(0.0,native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h)
+    fit_items(f,scroll,draw_items(f,offset+value(db,"form.viewport")*2.0))
+}

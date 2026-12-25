@@ -4,7 +4,58 @@ pub layer SourceProgress(progress: native.Obj,selector: native.Obj): sources.Can
     fn is_cancelled() -> bool { native.StopFlag.cancelled(progress,selector) }
 }
 
-priv fn source_job(job: native.Obj) needs { IndexGuard,native.Apple,host.Secrets,host.Http,host.Hash,std.sys.Fs,std.sys.Clock,std.sys.Random,sources.LibraryStore,sources.Cancellation } fails { sources.SourceFailure } {
+/// Tells the page how far the import has got.
+priv layer ImportUpdates(job: native.Obj): ImportEvents needs { native.Apple,Events } {
+    fn status(id: str,words: str) {
+        let notice = native.make(c"NSMutableDictionary")
+        native.put(notice,"root",node(job,"root"))
+        native.put(notice,"sources.working",native.string(id))
+        native.put(notice,"sources.status",native.string(words))
+        native.post(notice,Events.source_update())
+    }
+    fn imported() { source_notice(job,"sources.imported") }
+}
+priv fn source_notice(job: native.Obj,key: str) needs { native.Apple,Events } {
+    let notice = native.make(c"NSMutableDictionary")
+    native.put(notice,"root",node(job,"root"))
+    native.put(notice,"sources.form",node(job,"sources.form"))
+    save(notice,key,1.0)
+    native.post(notice,Events.source_update())
+}
+
+/// The links in a chosen export, or why it can't be used.
+pub fn read_bookmarks(path: str) -> Vec<sources.SourceEntry> needs { std.sys.Fs,host.Hash,std.sys.Random } fails { sources.SourceFailure } {
+    let unreadable = sources.SourceFailure { message: "Couldn’t read the file. Try an HTML or UTF-8 export." }
+    let large = sources.SourceFailure { message: "Choose a file smaller than 25 MB." }
+    let stat = std.sys.Fs.stat(path) ?? fail unreadable
+    if stat.kind != .File { fail unreadable }
+    if stat.len > sources.BOOKMARK_MAX_BYTES { fail large }
+    let bytes = std.sys.Fs.read(path) ?? fail unreadable
+    let entries = try { sources.bookmark_export_parse(bytes)? } catch {
+        sources.BookmarkExportError.TooLarge => fail large,
+        _ => fail unreadable,
+    }
+    if entries.is_empty() { fail sources.SourceFailure { message: "This file doesn’t contain any web links." } }
+    entries
+}
+
+/// LessWrong gives every feed the site's own name, so a followed one is named by what was chosen.
+pub fn feed_name(kind: sources.SourceKind,choice: sources.SubscriptionFeedKind,typed: str,found: str) -> str {
+    if kind != .LessWrong { return found.clone() }
+    if choice == .Curated { return "LessWrong · Curated" }
+    if choice == .Frontpage { return "LessWrong · Frontpage" }
+    let slug = ""
+    for part in typed.split("/") { if !part.is_empty() { slug = part.clone() } }
+    let words: Vec<str> = []
+    for word in std.text.lower(slug).replace("-"," ").split(" ") {
+        if word.is_empty() { continue }
+        let first = first_chars(word,1)
+        words.push("${std.text.upper(first)}${word[first.len()..word.len()]}")
+    }
+    "LessWrong · ${std.text.join(words," ")}"
+}
+
+priv fn source_job(job: native.Obj) needs { IndexGuard,native.Apple,host.Secrets,host.Http,host.Hash,std.sys.Fs,std.sys.Clock,std.sys.Random,sources.LibraryStore,sources.Cancellation,ImportEvents,Events } fails { sources.SourceFailure } {
     let folder = directory(job)
     let pass = import_pass(folder,native.text(node(job,"sources.reading")))?
     let op = native.text(node(job,"sources.op"))
@@ -28,25 +79,25 @@ priv fn source_job(job: native.Obj) needs { IndexGuard,native.Apple,host.Secrets
         let source = sources.SourceConnection.new(kind,kind.title(),if address.is_empty() || kind == .Bookmarks { .None } else { .Some(address.clone()) },dest)
         let first = if kind.subscription() {
             let kinds: Vec<sources.SubscriptionFeedKind> = [.Curated,.Frontpage,.Author,.Topic]
-            let feed = pass.importer.subscription(address,if kind == .Rss { .Rss } else if kind == .Substack { .Substack } else { kinds[value(job,"sources.feed").to_u64()] })?
-            source = sources.SourceConnection.new(kind,feed.name,.Some(feed.address),dest)
+            let choice: sources.SubscriptionFeedKind = if kind == .Rss { .Rss } else if kind == .Substack { .Substack } else { kinds[value(job,"sources.feed").to_u64()] }
+            let feed = pass.importer.subscription(address,choice)?
+            source = sources.SourceConnection.new(kind,feed_name(kind,choice,address,feed.name),.Some(feed.address),dest)
             sources.SourcePage { entries: feed.entries }
         } else if kind == .Bookmarks {
-            let stat = std.sys.Fs.stat(address) ?? fail sources.SourceFailure { message: "Couldn’t open the bookmarks." }
-            if stat.kind != .File || stat.len > sources.BOOKMARK_MAX_BYTES {
-                fail sources.SourceFailure { message: "Choose an HTML or UTF-8 export under 25 MB." }
-            }
-            let bytes = std.sys.Fs.read(address) ?? fail sources.SourceFailure { message: "Couldn’t read the bookmarks." }
-            let entries = sources.bookmark_export_parse(bytes) ?? fail sources.SourceFailure { message: "Choose an HTML or UTF-8 export under 25 MB." }
-            if entries.is_empty() { fail sources.SourceFailure { message: "There are no web links in this file." } }
+            let entries = read_bookmarks(address)?
             sources.SourcePage { entries }
         } else { pass.importer.page(source,token,false,.None)? }
         source.automatic = automatic
         source.send_progress = progress
         // Reopen after the network request. An unrelated setting may
         // have changed while checking the address or token.
+        sources.check_cancelled()?
         pass.install(source,token)?
-        pass.update(pass.catalog.connections.len()-1,token,.Some(first),false)?
+        // The form's work is done. The rest goes on behind it.
+        save(job,"sources.connected",1.0)
+        ImportEvents.status(source.id,"Importing ${source.name}…")
+        source_notice(job,"sources.connected")
+        pass.update(0,token,.Some(first),false)?
         return
     }
     for i in 0u64..pass.catalog.connections.len() {
@@ -75,7 +126,7 @@ priv fn source_job(job: native.Obj) needs { IndexGuard,native.Apple,host.Secrets
     }
 }
 
-priv fn ImportPass.install(mut pass: ImportPass,source: sources.SourceConnection,token: str) needs { IndexGuard,std.sys.Fs,host.Secrets } fails { sources.SourceFailure } {
+pub fn ImportPass.install(mut pass: ImportPass,source: sources.SourceConnection,token: str) needs { IndexGuard,std.sys.Fs,host.Secrets } fails { sources.SourceFailure } {
     IndexGuard.acquire()
     defer IndexGuard.release()
     pass.catalog = sources.SourceCatalog.load(pass.folder)?
@@ -86,7 +137,9 @@ priv fn ImportPass.install(mut pass: ImportPass,source: sources.SourceConnection
         break
     }
     if source.kind.needs_token() { host.Secrets.set("source:${source.id}",token) ?? fail sources.SourceFailure { message: "Couldn’t keep the access token in Keychain." } }
-    pass.catalog.connections.push(source.clone())
+    let list: Vec<sources.SourceConnection> = [source.clone()]
+    for c in pass.catalog.connections { list.push(c.clone()) }
+    pass.catalog.connections = list
     pass.catalog.save(pass.folder)?
 }
 
@@ -107,14 +160,103 @@ pub fn source_work(move job: native.Obj) {
         } else if isolated() {
             let stream = std.sync.Shared.new_mutex(Vec.new<u8>())
             defer std.sync.Shared.release_mutex(move stream)
-            provide { SourceProgress(progress,native.Apple.sel(c"isCancelled")),Fixtures("$dir/SourceFixtures",stream),DemoKeys(node(job,"sources.keys")),books.import.NoImages,importing.Article,SourceStore("$dir/library") } { try source_job(job) }
+            provide { SourceProgress(progress,native.Apple.sel(c"isCancelled")),ImportUpdates(job),Fixtures("$dir/SourceFixtures",stream),DemoKeys(node(job,"sources.keys")),books.import.NoImages,importing.Article,SourceStore("$dir/library") } { try source_job(job) }
         } else {
-            provide { SourceProgress(progress,native.Apple.sel(c"isCancelled")),importing.SafeImages(6000),importing.Article,SourceStore("$dir/library") } { try source_job(job) }
+            provide { SourceProgress(progress,native.Apple.sel(c"isCancelled")),ImportUpdates(job),importing.SafeImages(6000),importing.Article,SourceStore("$dir/library") } { try source_job(job) }
         }
         if result is .Err(e) { native.put(job,"sources.error",native.string(e.message)) }
         native.set(job,c"removeObjectForKey:",native.string("sources.token"))
         native.post(job,Events.source_done())
     }
+}
+
+@c_fn("ink_source_update")
+pub fn source_update(move notice: native.Obj) {
+    provide { native.Apple,Services,Events } {
+        defer native.Apple.release(notice)
+        let root = node(notice,"root")
+        let db = store(root)
+        let words = node(notice,"sources.status")
+        if words != native.nil() {
+            let moved = native.text(node(db,"sources.working")) != native.text(node(notice,"sources.working"))
+            native.put(db,"sources.working",node(notice,"sources.working"))
+            native.put(db,"sources.status",words)
+            if moved { redraw_sources(root) } else { source_status(db) }
+            return
+        }
+        if value(notice,"sources.connected") > 0.0 {
+            reload(db)
+            if value(notice,"sources.form") == value(db,"sources.form") {
+                text(node(db,"settings.source-token"),native.string(""))
+                native.set(db,c"removeObjectForKey:",native.string("settings.source-token"))
+                submitting(root,false)
+                if route(root) == "setup" { pop_form(root) }
+            } else { redraw_sources(root) }
+            return
+        }
+        reload(db)
+        refresh(root,false)
+        // A page taken from under the finger would stop it. The end of the import draws it.
+        let scroll = native.Apple.associated(native.get(top(root),c"view"),native.Apple.sel(c"inkScroll"))
+        if native.get(scroll,c"isTracking").bits()&1 == 0 && native.get(scroll,c"isDecelerating").bits()&1 == 0 { redraw_sources(root) }
+    }
+}
+
+/// Parsing 25 MB of links would hold up the form.
+pub fn check_bookmarks(root: native.Obj) needs { native.Apple,Events } {
+    let db = store(root)
+    let job = native.make(c"NSMutableDictionary")
+    native.put(job,"root",root)
+    native.put(job,"sources.file",node(db,"sources.file"))
+    native.put(job,"sources.form",node(db,"sources.form"))
+    native.set(db,c"removeObjectForKey:",native.string("sources.links"))
+    native.put(db,"sources.setupError",native.string(""))
+    submitting(root,true)
+    redraw(root)
+    native.Apple.post(native.Apple.background(0,0),native.Apple.retain(job),Events.bookmarks_work())
+}
+@c_fn("ink_bookmarks_work")
+pub fn bookmarks_work(move job: native.Obj) {
+    provide { native.Apple,Services,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        defer native.Apple.release(job)
+        let url = node(job,"sources.file")
+        let scoped = native.get(url,c"startAccessingSecurityScopedResource").bits() != 0
+        defer { if scoped { let _ = native.get(url,c"stopAccessingSecurityScopedResource") } }
+        let result = try read_bookmarks(native.text(native.get(url,c"path")))
+        match result {
+            .Ok(entries) => {
+                save(job,"sources.links",entries.len().to_f64())
+                let titles = native.make(c"NSMutableArray")
+                for entry in entries { if native.get(titles,c"count").bits() == 3 { break }; native.set(titles,c"addObject:",native.string(entry.title)) }
+                native.put(job,"sources.linkTitles",titles)
+            },
+            .Err(e) => native.put(job,"sources.setupError",native.string(e.message)),
+        }
+        native.post(job,Events.bookmarks_done())
+    }
+}
+@c_fn("ink_bookmarks_done")
+pub fn bookmarks_done(move job: native.Obj) {
+    provide { native.Apple,Services,Events } {
+        defer native.Apple.release(job)
+        let root = node(job,"root")
+        let db = store(root)
+        // Another form, or another file, may have been chosen since.
+        if value(job,"sources.form") != value(db,"sources.form") || node(job,"sources.file") != node(db,"sources.file") { return }
+        for key in ["sources.links","sources.linkTitles","sources.setupError"] {
+            if node(job,key) != native.nil() { native.put(db,key,node(job,key)) }
+        }
+        submitting(root,false)
+        if route(root) == "setup" { redraw(root) }
+    }
+}
+/// The form holds still, and can't be swiped away, while its answer is checked.
+pub fn submitting(root: native.Obj,on: bool) needs { native.Apple } {
+    let db = store(root)
+    save(db,"sources.submitting",if on { 1.0 } else { 0.0 })
+    if route(root) == "setup" { native.set(native.get(top(root),c"navigationController"),c"setModalInPresentation:",native.num(if on { 1 } else { 0 })) }
 }
 
 @c_fn("ink_source_done")
@@ -127,43 +269,59 @@ pub fn source_done(move job: native.Obj) {
         // A second setup can be opened before the previous import finishes.
         // Do not pop it, clear its token, or show the first form's error here.
         let same = value(job,"sources.form") == value(db,"sources.form")
-        save(db,"sources.busy",0.0)
-        save(db,"sources.submitting",0.0)
-        if same && op == "connect" && route(root) == "setup" { native.set(native.get(top(root),c"navigationController"),c"setModalInPresentation:",native.nil()) }
+        // Once connected, a setup's form is gone and the page has the rest of the news.
+        let form_only = op == "connect" && value(job,"sources.connected") == 0.0
+        for key in ["sources.busy","sources.updating"] { save(db,key,0.0) }
+        for key in ["sources.working","sources.status"] { native.put(db,key,native.string("")) }
+        if same && op == "connect" { submitting(root,false) }
         reload(db)
         if op == "receive" || op == "discard" { finished_receiving(db,job) }
         if op == "receive" { share_defaults(db) }
         let error = native.text(node(job,"sources.error"))
-        // A setup that fails says so on its own form.
-        native.put(db,"sources.problem",native.string(if op == "connect" { "" } else { error.clone() }))
+        // Sources that can't be opened keep saying so.
+        if value(db,"sources.unavailable") == 0.0 { native.put(db,"sources.problem",native.string(if form_only { "" } else { error.clone() })) }
         if op == "file" && !error.is_empty() { issue(db,error) }
-        if error.is_empty() {
-            if value(job,"sources.received") > 0.0 || (op != "receive" && op != "discard") { sync_soon(db) }
-            if same && op == "connect" {
-                text(node(db,"settings.source-token"),native.string(""))
-                native.set(db,c"removeObjectForKey:",native.string("settings.source-token"))
-            }
-            if same && op == "disconnect" && route(root) == "configure" {
-                let controllers = native.get(navigator(root),c"viewControllers")
-                let count = native.get(controllers,c"count").bits()
-                if count >= 3 { let _ = native.msg_two(navigator(root),native.Apple.sel(c"popToViewController:animated:"),native.send(controllers,c"objectAtIndex:",native.num(count-3)),native.num(1)) }
-            } else if same && op == "connect" && route(root) == "setup" { pop_form(root) }
+        if value(job,"sources.received") > 0.0 || value(job,"sources.connected") > 0.0 || (error.is_empty() && op != "receive" && op != "discard") { sync_soon(db) }
+        if error.is_empty() && same && op == "disconnect" && route(root) == "configure" {
+            let controllers = native.get(navigator(root),c"viewControllers")
+            let count = native.get(controllers,c"count").bits()
+            if count >= 3 { let _ = native.msg_two(navigator(root),native.Apple.sel(c"popToViewController:animated:"),native.send(controllers,c"objectAtIndex:",native.num(count-3)),native.num(1)) }
         }
-        if same && !error.is_empty() && ((op == "connect" && route(root) == "setup") || (op == "disconnect" && route(root) == "configure")) {
-            source_error(db,error)
-            if op == "connect" { validate_source(db) }
-        } else if route(root) == "sources" || route(root) == "items" || route(root) == "routing" { redraw(root) }
+        if same && !error.is_empty() && ((form_only && route(root) == "setup") || (op == "disconnect" && route(root) == "configure")) {
+            if op == "connect" { native.put(db,"sources.setupError",native.string(error)); redraw(root) }
+            else { source_error(db,error) }
+        } else { redraw_sources(root) }
         refresh(root,false)
-        if value(db,"sources.rescan") > 0.0 { save(db,"sources.rescan",0.0); request_import(root,"receive") }
+        let waiting = node(db,"sources.waiting")
+        while value(db,"sources.busy") == 0.0 && native.get(waiting,c"count").bits() > 0 {
+            let next = native.Apple.auto(native.Apple.retain(native.get(waiting,c"firstObject")))
+            native.set(waiting,c"removeObjectAtIndex:",native.nil())
+            start_import(root,next)
+        }
+        if value(db,"sources.busy") > 0.0 { redraw_sources(root) }
+        else if value(db,"sources.rescan") > 0.0 { save(db,"sources.rescan",0.0); request_import(root,"receive") }
         else if op == "receive" { request_import(root,"automatic") }
         finish_pull(root)
     }
 }
 
+/// Sources, or it under a setup form on its way out.
+priv fn redraw_sources(root: native.Obj) needs { native.Apple } {
+    let page = route(root)
+    if page == "sources" || page == "items" || page == "routing" { redraw(root); return }
+    if page != "setup" || native.get(native.get(top(root),c"navigationController"),c"isBeingDismissed").bits()&1 == 0 { return }
+    let under = native.get(navigator(root),c"topViewController")
+    if native.text(native.Apple.associated(under,native.Apple.sel(c"inkRoute"))) == "sources" { render_form(root,native.get(under,c"view"),"sources") }
+}
+
 pub fn request_import(root: native.Obj,op: str) needs { native.Apple,Events } {
     let db = store(root)
     if op == "receive" && (value(db,"sources.background") > 0.0 || !share_enabled()) { return }
-    if value(db,"sources.busy") > 0.0 || directory(db).is_empty() {
+    if directory(db).is_empty() { return }
+    let busy = value(db,"sources.busy") > 0.0
+    // An import can take minutes. Receiving a shared page or a file is short, and worth waiting for.
+    let long = value(db,"sources.updating") > 0.0
+    if busy && (op == "receive" || op == "automatic" || op == "discard" || (long && op != "file")) {
         if op == "receive" { save(db,"sources.rescan",1.0) }
         if op == "connect" { source_error(db,"Another import is running.") }
         if op == "disconnect" { source_error(db,"Finish the import first.") }
@@ -195,14 +353,25 @@ pub fn request_import(root: native.Obj,op: str) needs { native.Apple,Events } {
             native.put(job,"sources.address",native.get(file,c"path"))
         }
     }
+    if op == "connect" { submitting(root,true) }
+    if busy {
+        if node(db,"sources.waiting") == native.nil() { native.put(db,"sources.waiting",native.make(c"NSMutableArray")) }
+        native.set(node(db,"sources.waiting"),c"addObject:",job)
+        return
+    }
+    start_import(root,job)
+}
+priv fn start_import(root: native.Obj,job: native.Obj) needs { native.Apple,Events } {
+    let db = store(root)
+    let op = native.text(node(job,"sources.op"))
+    // The form it was asked from may have been put away since.
+    if op == "connect" && value(job,"sources.form") != value(db,"sources.form") { return }
     let task = native.send(native.Apple.cls(c"NSProgress"),c"progressWithTotalUnitCount:",native.num(1))
     if op == "receive" { native.put(db,"sources.shareTask",task) }
     native.put(db,"sources.task",task)
     native.put(job,"sources.task",task)
     save(db,"sources.busy",1.0)
-    if op == "connect" {
-        save(db,"sources.submitting",1.0)
-        native.set(native.get(top(root),c"navigationController"),c"setModalInPresentation:",native.num(1))
-    }
+    save(db,"sources.connecting",if op == "connect" { 1.0 } else { 0.0 })
+    save(db,"sources.updating",if op == "connect" || op == "all" || op == "refresh" || op == "automatic" { 1.0 } else { 0.0 })
     native.Apple.post(native.Apple.background(0,0),native.Apple.retain(job),Events.source_work())
 }
