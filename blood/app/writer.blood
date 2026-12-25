@@ -446,6 +446,66 @@ pub fn writer_replace(db: native.Obj, body: str, external: bool) needs { native.
     }
 }
 
+/// Where two drafts differ, in bytes: the start, then the end in each.
+fn changed(old: str, body: str) -> (u64,u64,u64) {
+    let (a,b) = (old.len(),body.len())
+    let least = std.num.min(a,b)
+    let start = 0u64
+    while start < least && old.byte(start) == body.byte(start) { start += 1 }
+    start = old.floor_char_boundary(start)
+    let tail = 0u64
+    while tail < least-start && old.byte(a-tail-1) == body.byte(b-tail-1) { tail += 1 }
+    while !old.is_char_boundary(a-tail) { tail -= 1 }
+    (start,a-tail,b-tail)
+}
+test "a reviewed draft replaces only whole letters that changed" {
+    assert changed("a teh b","a the b") == (3,5,5)
+    assert changed("aa","aaa") == (2,2,3) && changed("one two","one") == (3,7,3)
+    // é and è share a byte on the left. é and ĩ share one on the right.
+    assert changed("né","nè") == (1,3,3) && changed("éa","ĩa") == (0,2,2)
+    assert changed("same","same") == (4,4,4)
+}
+
+/// Where a place in the draft is once the review's accepted changes are in.
+pub fn carried(r: core.review.Review, at: u64) -> u64 {
+    let to = at
+    for c in r.changes {
+        if c.start >= at { break }
+        if c.decision != .Accepted { continue }
+        // Inside words that were replaced, it goes after the new ones.
+        to = to+c.added.len()+std.num.max(c.end,at)-at-(c.end-c.start)
+    }
+    to
+}
+test "the caret keeps its place in the words through a review" {
+    let r = core.review.Review.new("i saw teh boat and teh dog","I saw the big boat and the dog")
+    r.accept_rest()
+    let body = r.result()
+    for word in ["saw","boat","and","dog"] { assert carried(r,r.draft.find(word)?) == body.find(word)? }
+    assert carried(r,0) == 0 && carried(r,r.draft.len()) == body.len()
+}
+
+/// Put a finished review into the Mac's draft as one edit that Undo takes back. The caret keeps its
+/// place in the words.
+pub fn writer_revise(db: native.Obj, r: core.review.Review) needs { native.Apple,Library } {
+    let editor = node(db,"writer.editor")
+    let (old,body) = (r.draft.clone(),r.result())
+    let (start,old_end,new_end) = changed(old,body)
+    let .Some(span) = native.convert_range(old,native.Range { location: start,length: old_end-start },false) else { writer_replace(db,body,true); return }
+    let words = native.string(body[start..new_end])
+    let caret = if selected_bytes(editor,old) is .Some(at) { carried(r,at.start) } else { 0u64 }
+    let place = native.convert_range(body,native.Range { location: caret,length: 0 },false) ?? native.Range { location: 0,length: 0 }
+    native.set(editor,c"setEditable:",native.num(1))
+    let _ = native.get(editor,c"breakUndoCoalescing")
+    // insertText: would scroll to the last change once this is over.
+    if native.Apple.replace(editor,native.Apple.sel(c"shouldChangeTextInRange:replacementString:"),span,words).bits() & 255 == 0 { writer_replace(db,body,true); return }
+    let _ = native.Apple.replace(native.get(editor,c"textStorage"),native.Apple.sel(c"replaceCharactersInRange:withString:"),span,words)
+    let _ = native.get(editor,c"didChangeText")
+    let _ = native.get(editor,c"breakUndoCoalescing")
+    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),place)
+    let _ = writer_flush(db)
+}
+
 pub fn writer_nav(db: native.Obj, item: native.Obj, page: bool) needs { native.Apple } {
     if !page && draft_search(db) {
         let slot = node(db,"writer.searchSlot")
@@ -511,6 +571,7 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     let side = std.f64.max(if native.phone() { 22.0 } else { 48.0 },(w-(if value(db,"writer.width") == 0.0 { 700.0 } else { value(db,"writer.width") }))/2.0)
     let scroll = node(db,"writer.scroll")
     place(scroll,0.0,0.0,w,h-(if native.phone() { 0.0 } else { 66.0 }))
+    if !native.phone() { page_fade(db,"writer.edge",page,p,w,0.0) }
     native.set(editor,c"setBackgroundColor:",native.color(p.ground))
     native.set(editor,if native.phone() { c"setTintColor:" } else { c"setInsertionPointColor:" },native.color(p.ink))
     if native.phone() {

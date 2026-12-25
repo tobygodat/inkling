@@ -5,7 +5,10 @@ pub fn source_form(f: Form) -> f64 needs { native.Apple } {
     let kinds = source_kinds()
     let cat = source_catalog(f.db)
     // Pinned, it is drawn under whatever Profile page is open, whose button is not its own.
-    let nav = if native.phone() && route(f.root) != "sources" { node(f.db,"navItem") } else { native.get(native.get(navigator(f.root),c"topViewController"),c"navigationItem") }
+    // Its page is the one under a setup sheet, which may still be closing.
+    let page = native.get(navigator(f.root),c"topViewController")
+    let own = !native.phone() || native.text(native.Apple.associated(page,native.Apple.sel(c"inkRoute"))) == "sources"
+    let nav = if own { native.get(page,c"navigationItem") } else { node(f.db,"navItem") }
     let can_refresh = for connection in cat.connections { if connection.kind.refreshable() { break true } } else { false }
     let control = if value(f.db,"sources.busy") > 0.0 { bar_button(f.root,"sources-stop","Stop","stop",766) }
         else if can_refresh { bar_button(f.root,"sources-refresh","Refresh sources","arrow.clockwise",740) }
@@ -88,10 +91,12 @@ pub fn reading_form(f: Form,key: str) -> f64 needs { native.Apple } {
             let passage = part.action("","saved-passage",759,32.0)
             place(passage,16.0,32.0,f.w-32.0,72.0)
             let clear = native.get(native.platform(c"NSColor",c"UIColor"),c"clearColor")
+            let copied = reader_quote_for_item(f.db,native.text(node(item,"id")),name,words)
             if native.phone() {
                 native.set(passage,c"setBackgroundColor:",clear)
-                native.set(passage,c"setMenu:",reader_copy_menu("Copy Quote",reader_quote_for_item(f.db,native.text(node(item,"id")),name,words)))
+                native.set(passage,c"setMenu:",reader_copy_menu("Copy Quote",copied))
             } else {
+                mac_copy_menu(f.root,passage,"Copy Quote",copied)
                 native.set(native.get(passage,c"layer"),c"setBackgroundColor:",native.get(clear,c"CGColor"))
             }
             native.identify(passage,"saved-passage",words)
@@ -243,6 +248,58 @@ pub fn filter_source(db: native.Obj) needs { native.Apple } {
     empty_matches(rows,native.text(needle),y==value(db,"sources.rowY"))
 }
 
+/// Words to press and select, laid out as a label would. Returns their height.
+priv fn selectable(f: Form,words: str,face: str,size: f64,rgb: u64,x: f64,y: f64,w: f64) -> f64 needs { native.Apple } {
+    let v = native.view(.Editor,native.frame(x,y,w,44.0))
+    native.set(v,c"setEditable:",native.nil())
+    native.set(v,c"setScrollEnabled:",native.nil())
+    native.set(v,c"setScrollsToTop:",native.nil())
+    let _ = native.Apple.rect(v,native.Apple.sel(c"setTextContainerInset:"),native.frame(0.0,0.0,0.0,0.0))
+    let _ = native.Apple.scalar(native.get(v,c"textContainer"),native.Apple.sel(c"setLineFragmentPadding:"),0.0)
+    native.set(v,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+    native.set(v,c"setText:",native.string(words))
+    style(v,face,size,rgb)
+    native.set(v,c"setTintColor:",native.color(native.navigation(f.p)))
+    native.set(v,c"setAccessibilityTraits:",native.num(1<<6))
+    native.set(v,c"setAccessibilityLabel:",native.string(words))
+    native.add(f.doc,v)
+    let h = std.f64.ceil(native.Apple.fit(v,native.Apple.sel(c"sizeThatFits:"),native.Size { w,h:1e6 }).h)
+    place(v,x,y,w,h)
+    h
+}
+
+/// The book the highlights came from, and the way to it: the saved copy, else its web page.
+priv fn notebook_head(f: Form,book: sources.SourceNotebook,start: f64) -> f64 needs { native.Apple } {
+    let y = start
+    let w = f.w-40.0
+    let size = reader_scaled_pt(28.0,0.0)
+    let h = reader_measure_label(book.title,"SourceSerif4-Semibold",size,w,0).h
+    heading_trait(reader_text_label(f.doc,native.frame(20.0,y,w,h),book.title,"SourceSerif4-Semibold",size,f.p.ink,0,4))
+    y += h+12.0
+    let body = reader_scaled_pt(15.0,0.0)
+    if book.author is .Some(author) {
+        let ah = reader_measure_label(author,"Inter-Regular",body,w,0).h
+        let _ = reader_text_label(f.doc,native.frame(20.0,y,w,ah),author,"Inter-Regular",body,f.p.muted,0,4)
+        y += ah+12.0
+    }
+    let copy = native.text(node(f.db,"sources.copy"))
+    let link = book.url.clone() ?? ""
+    if copy.is_empty() && !sources.source_address_allowed(link) { return y }
+    let title = if copy.is_empty() { "Open source" } else { "Read in Inkling" }
+    let icon = reader_symbol(if copy.is_empty() { "arrow.up.right" } else { "book" },"Inter-Regular",body)
+    let iw = native.Apple.dimensions(icon,native.Apple.sel(c"size")).w
+    let words = reader_measure_label(title,"Inter-Regular",body,w-iw-8.0,1)
+    let b = f.action("",if copy.is_empty() { "notebook-source" } else { "notebook-read" },if copy.is_empty() { 769 } else { 757 },y)
+    native.identify(b,if copy.is_empty() { "notebook-source" } else { "notebook-read" },title)
+    native.set(b,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
+    let bh = std.f64.max(44.0,words.h)
+    place(b,20.0,y,iw+8.0+words.w+1.0,bh)
+    let _ = reader_symbol_view(b,icon,0.0,0.0,bh,f.p.ink)
+    quiet(reader_text_label(b,native.frame(iw+8.0,0.0,words.w+1.0,bh),title,"Inter-Regular",body,f.p.ink,1,4))
+    native.Apple.associate(b,native.Apple.sel(c"inkValue"),native.string(if copy.is_empty() { link } else { copy }),1)
+    y+bh+12.0
+}
+
 pub fn notebooks(f: Form,single: bool) -> f64 needs { native.Apple } {
     let cat = source_catalog(f.db)
     let y = 12.0f64
@@ -279,8 +336,8 @@ pub fn notebooks(f: Form,single: bool) -> f64 needs { native.Apple } {
             native.Apple.associate(row,native.Apple.sel(c"inkValue"),native.string(id),1)
             y += 52.0
         } else if native.text(node(f.db,"sources.book")) == id {
-            style(f.words(book.title,y,66.0,false),"SourceSerif4-Semibold",25.0,f.p.ink)
-            y += 76.0
+            if native.phone() { y = notebook_head(f,book,y) }
+            else { style(f.words(book.title,y,66.0,false),"SourceSerif4-Semibold",25.0,f.p.ink); y += 76.0 }
             let resolved = node(f.db,"sources.passages")
             let count = native.get(resolved,c"count").bits()
             for mi in 0u64..book.marks.len() {
@@ -288,12 +345,12 @@ pub fn notebooks(f: Form,single: bool) -> f64 needs { native.Apple } {
                 let payload = if mi < count { native.text(native.send(resolved,c"objectAtIndex:",native.num(mi))) } else { "" }
                 if native.phone() {
                     let size = reader_scaled_pt(18.0,0.0)
-                    let linked = !payload.is_empty()
-                    let w = f.w-40.0-(if linked { 28.0 } else { 0.0 })
-                    let quote = reader_text_label(f.doc,native.frame(20.0,y,w,44.0),mark.text,"SourceSerif4-Regular",size,f.p.ink,0,4)
-                    let h = std.f64.max(44.0,std.f64.ceil(native.Apple.fit(quote,native.Apple.sel(c"sizeThatFits:"),native.Size { w,h:1e6 }).h))
-                    place(quote,20.0,y,w,h)
-                    if linked {
+                    if payload.is_empty() { y += selectable(f,mark.text,"SourceSerif4-Regular",size,f.p.ink,20.0,y,f.w-40.0)+12.0 }
+                    else {
+                        let w = f.w-68.0
+                        let quote = reader_text_label(f.doc,native.frame(20.0,y,w,44.0),mark.text,"SourceSerif4-Regular",size,f.p.ink,0,4)
+                        let h = std.f64.max(44.0,std.f64.ceil(native.Apple.fit(quote,native.Apple.sel(c"sizeThatFits:"),native.Size { w,h:1e6 }).h))
+                        place(quote,20.0,y,w,h)
                         let arrow = image(f.db,f.doc,"profile.chevron","arrow.up.right",true)
                         native.set(arrow,c"setTintColor:",native.color(f.p.muted))
                         place(arrow,f.w-34.0,y+(h-14.0)/2.0,14.0,14.0)
@@ -306,13 +363,14 @@ pub fn notebooks(f: Form,single: bool) -> f64 needs { native.Apple } {
                         native.Apple.associate(jump,native.Apple.sel(c"inkValue"),native.string(payload),1)
                         hint(jump,"Go to this passage in the saved copy")
                         native.set(jump,c"setMenu:",reader_copy_menu("Copy",mark.text))
+                        y += h+12.0
                     }
-                    y += h+12.0
                     if mark.note is .Some(note) {
-                        let words = f.words(note,y,56.0,true)
-                        let nh = std.f64.ceil(native.Apple.fit(words,native.Apple.sel(c"sizeThatFits:"),native.Size { w:f.w-40.0,h:1e6 }).h)
-                        place(words,20.0,y,f.w-40.0,nh)
-                        y += nh+12.0
+                        let body = reader_scaled_pt(15.0,0.0)
+                        let icon = reader_symbol("note.text","Inter-Regular",body)
+                        let line = reader_measure_label("A","Inter-Regular",body,f.w,1).h
+                        let x = 28.0+reader_symbol_view(f.doc,icon,20.0,y,line,f.p.muted)
+                        y += selectable(f,note,"Inter-Regular",body,f.p.muted,x,y,f.w-20.0-x)+12.0
                     }
                     y += 12.0
                     continue

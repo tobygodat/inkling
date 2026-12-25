@@ -5,7 +5,7 @@ pub extern service ReaderMenuEvents {
 }
 
 pub fn reader_register(cls:native.Obj) -> bool needs { native.Apple,ReaderEvents,ReaderMenuEvents,VoiceSessionEvents,VoicePlaybackEvents,BookAudioEvents } {
-    for selector in [c"readerActivityItem:",c"readerCheckpoint:",c"readerBackground:",c"readerActive:",c"readerSpoke:",c"readerStop:",c"readerTouched:",c"readerSample:",c"readerFrame:",c"readerPick:",c"readerSlice:",c"readerArrived:",c"readerScroll:",c"readerTap:",c"readerPan:",c"scrollViewWillBeginDragging:",c"readerSweep:",c"readerResumeSweep:",c"readerWash:",c"readerWashChrome:",c"readerWashEnd:"] {
+    for selector in [c"readerActivityItem:",c"readerCheckpoint:",c"readerBackground:",c"readerActive:",c"readerSpoke:",c"readerStop:",c"readerTouched:",c"readerSample:",c"readerFrame:",c"readerPick:",c"readerSlice:",c"readerArrived:",c"readerOpened:",c"readerScroll:",c"readerTap:",c"readerPan:",c"scrollViewWillBeginDragging:",c"readerSweep:",c"readerResumeSweep:",c"readerWash:",c"readerWashEnd:",c"profileSwipe:"] {
         if !native.method(cls,selector,ReaderEvents.event(),c"v@:@") { return false }
     }
     if !reader_voice_methods(cls) { return false }
@@ -25,13 +25,35 @@ pub fn reader_register(cls:native.Obj) -> bool needs { native.Apple,ReaderEvents
         && native.method(cls,c"textView:menu:forEvent:atIndex:",ReaderEvents.context(),c"@@:@@@Q")
 }
 
-pub fn reader_covers(m:native.Obj,r:native.Range) -> Option<u64> needs { native.Apple } {
+priv fn blank_at(words:native.Obj,at:u64) -> bool needs { native.Apple } {
+    let blank=native.get(native.Apple.cls(c"NSCharacterSet"),c"whitespaceAndNewlineCharacterSet")
+    let letter=native.send(words,c"characterAtIndex:",native.num(at)).bits() & 65535
+    native.send(blank,c"characterIsMember:",native.num(letter)).bits() & 255 != 0
+}
+/// A highlight never keeps the space at its ends, and a selected paragraph ends in a line break.
+pub fn reader_covers(m:native.Obj,selected:native.Range) -> Option<u64> needs { native.Apple } {
+    let r=selected
+    let words=native.get(node(m,"reader.text"),c"string")
+    while r.length>0 && blank_at(words,r.location+r.length-1) { r.length-=1 }
+    while r.length>0 && blank_at(words,r.location) { r.location+=1; r.length-=1 }
     if r.length==0 { return .None }
     for i in 0u64..value(m,"reader.marks").to_u64() {
         let start=value(m,"reader.mark$i")
         if start<=r.location.to_f64() && start+value(m,"reader.length$i")>=r.location.to_f64()+r.length.to_f64() { return .Some(i) }
     }
     .None
+}
+
+test "a whole paragraph selected again still finds its highlight" {
+    provide { native.Apple } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        let m=native.make(c"NSMutableDictionary")
+        native.put(m,"reader.text",native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSAttributedString"),c"alloc"),c"initWithString:",native.string("One.\nTwo words.\nThree."))))
+        save(m,"reader.marks",1.0); save(m,"reader.mark0",5.0); save(m,"reader.length0",10.0)
+        assert reader_covers(m,native.Range { location:5,length:11 })==.Some(0) && reader_covers(m,native.Range { location:4,length:12 })==.Some(0)
+        assert reader_covers(m,native.Range { location:3,length:12 }) is .None && reader_covers(m,native.Range { location:15,length:1 }) is .None
+    }
 }
 
 pub fn reader_edit_mark(db:native.Obj,r:native.Range) -> bool needs { native.Apple,std.sys.Fs,std.sys.Random,std.sys.Clock } {
@@ -69,6 +91,34 @@ pub fn reader_copy_menu(title:str,quote:str) -> native.Obj needs { native.Apple 
     let items=native.make(c"NSMutableArray")
     native.set(items,c"addObject:",action)
     native.send(native.Apple.cls(c"UIMenu"),c"menuWithChildren:",items)
+}
+
+/// The same action on Mac, in the right-click menu and by name for VoiceOver.
+pub fn mac_copy_menu(root:native.Obj,v:native.Obj,title:str,quote:str) needs { native.Apple } {
+    let menu=native.make(c"NSMenu")
+    command(menu,root,title,"",769,false)
+    let item=native.send(menu,c"itemAtIndex:",native.nil())
+    native.Apple.associate(item,native.Apple.sel(c"inkValue"),native.string(quote),1)
+    native.set(item,c"setImage:",reader_mac_symbol("doc.on.doc",14.0,0.0))
+    native.set(v,c"setMenu:",menu)
+    let block=native.Apple.auto(native.Apple.answer_block(native.Apple.copy_spoken(),native.string(quote)))
+    let actions=native.make(c"NSMutableArray")
+    native.set(actions,c"addObject:",native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSAccessibilityCustomAction"),c"alloc"),native.Apple.sel(c"initWithName:handler:"),native.string(title),block)))
+    native.set(v,c"setAccessibilityCustomActions:",actions)
+}
+/// A headless run has a pasteboard of its own. The real one is the user's.
+pub fn mac_pasteboard() -> native.Obj needs { native.Apple } {
+    let cls=native.Apple.cls(c"NSPasteboard")
+    if isolated() { native.send(cls,c"pasteboardWithName:",native.string("com.tobygodat.inkling.isolated")) } else { native.get(cls,c"generalPasteboard") }
+}
+pub fn mac_copy(words:str) needs { native.Apple } {
+    let paste=mac_pasteboard()
+    let _=native.get(paste,c"clearContents")
+    let _=native.msg_two(paste,native.Apple.sel(c"setString:forType:"),native.string(words),native.string("public.utf8-plain-text"))
+}
+@c_fn("ink_copy_spoken")
+pub fn copy_spoken(move quote:native.Obj) -> i32 {
+    provide { native.Apple } { mac_copy(native.text(quote)); 1 }
 }
 
 priv fn reader_build_edit_menu(root:native.Obj,view:native.Obj,r_in:native.Range,range_obj:native.Obj,actions:native.Obj)
@@ -208,7 +258,7 @@ pub fn reader_toggle(root:native.Obj,r:native.Range) needs { native.Apple,Librar
     native.put(job,"reader.model",frozen)
     save(job,"reader.editStart",r.location.to_f64())
     save(job,"reader.editLength",r.length.to_f64())
-    if !native.phone() && native.snapshots() {
+    if !native.phone() && native.snapshots() && value(db,"film.live")==0.0 {
         if !Library.reader_edit(job,r) { issue(db,"Couldn’t save this highlight."); return }
         sync_soon(db)
         reader_merge_highlights(db,job)
@@ -442,15 +492,16 @@ pub fn reader_event(move root:native.Obj,move cmd:native.Obj,move sender:native.
         else if cmd==native.Apple.sel(c"readerPick:") { reader_pick(root,sender) }
         else if cmd==native.Apple.sel(c"readerSlice:") { reader_slice(root) }
         else if cmd==native.Apple.sel(c"readerArrived:") { refresh(root,false) }
+        else if cmd==native.Apple.sel(c"readerOpened:") { if node(store(root),"reader.item")!=native.nil() { let _=Library.reader_change(store(root),214) } }
         else if cmd==native.Apple.sel(c"readerScroll:") { reader_scrolled(root) }
         else if cmd==native.Apple.sel(c"readerPan:") { reader_pan(root,sender) }
+        else if cmd==native.Apple.sel(c"profileSwipe:") { profile_swipe(root,sender) }
         else if cmd==native.Apple.sel(c"readerTap:") { reader_tap(root,sender) }
         else if cmd==native.Apple.sel(c"scrollViewWillBeginDragging:") && sender==node(store(root),"reader") { voice_hand(root); reader_cancel_layout(store(root)); reader_wash_hurry(root); reader_interact(store(root)) }
         else if cmd==native.Apple.sel(c"scrollViewWillBeginDragging:") && sender==node(store(root),"rows") { close_reveal(store(root),true) }
         else if cmd==native.Apple.sel(c"readerResumeSweep:") && sender==node(store(root),"reader.sweep") { native.set(sender,c"setPaused:",native.nil()) }
         else if cmd==native.Apple.sel(c"readerSweep:") { reader_sweep(store(root)) }
         else if cmd==native.Apple.sel(c"readerWash:") { reader_wash(root,sender) }
-        else if cmd==native.Apple.sel(c"readerWashChrome:") { reader_wash_chrome(root,sender) }
         else if cmd==native.Apple.sel(c"readerWashEnd:") { reader_wash_end(root,sender) }
     }
 }
@@ -489,16 +540,9 @@ pub fn reader_open_passage(root:native.Obj,id:str,h:books.highlights.Highlight) 
     if native.phone() {
         native.set(native.get(top(root),c"view"),c"endEditing:",native.num(1))
     }
-    let stack=if native.phone() { native.get(navigator(root),c"viewControllers") } else { native.nil() }
-    let count=native.get(stack,c"count").bits()
-    let back=native.make(c"NSMutableArray")
-    if count>1 {
-        for i in 1u64..count { native.set(back,c"addObject:",native.send(stack,c"objectAtIndex:",native.num(i))) }
-    }
     native.put(db,"reader.destination",item)
     native.put(db,"reader.passage",native.string(reader_identity(h)))
-    switch_tab(root,tab+1)
-    if count>1 { native.put(db,"profile.back$tab",back); native.put(db,"profile.book$tab",native.string(id)) }
+    leave_profile(root,tab,id)
     open_row(root,1000+row)
     true
 }

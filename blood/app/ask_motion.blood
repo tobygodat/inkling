@@ -90,8 +90,7 @@ pub fn ask_line(db:native.Obj,line:native.Obj) needs { native.Apple } {
     native.settle(layer,"position.y",value(db,"motion.rise"),0.30)
     if value(db,"motion.turned")==1.0 {
         save(db,"motion.turned",0.0)
-        native.rest(layer,"position.y")
-        native.glide(layer,"position.y",value(db,"motion.edge"),LANDING,value(db,"motion.edgeSpeed"),std.f64.max(0.0001,value(db,"motion.edgeTime")-native.Apple.media_time()))
+        ask_edge(db,layer)
     }
     save(db,"motion.ride",0.0)
     save(db,"motion.rise",0.0)
@@ -108,19 +107,40 @@ priv fn ask_parts(db:native.Obj) -> Vec<native.Obj> needs { native.Apple } {
     parts
 }
 
+/// How far the edge on screen still is from its place.
+priv fn ask_left(db:native.Obj) -> f64 needs { native.Apple } {
+    let panel = node(db,"ask-panel")
+    let sheet = native.get(native.get(panel,c"layer"),c"presentationLayer")
+    let edge = native.get(native.get(node(db,"ask.rule"),c"layer"),c"presentationLayer")
+    if sheet==native.nil() || edge==native.nil() { return 0.0 }
+    frame_of(sheet).y+frame_of(edge).y-frame_of(panel).y
+}
+
+/// How low an answer may still be without its last words going under the composer.
+priv fn ask_clear(db:native.Obj) -> f64 needs { native.Apple } {
+    if value(db,"motion.askAnswering")==0.0 { 1e6 } else { std.f64.max(0.0,value(db,"motion.askClear")-value(db,"motion.askLag")) }
+}
+
+priv fn ask_edge(db:native.Obj,layer:native.Obj) needs { native.Apple } {
+    let (left,wait) = (value(db,"motion.edge"),value(db,"motion.edgeTime")-native.Apple.media_time())
+    native.rest(layer,"position.y")
+    if value(db,"reduced")==0.0 { native.glide(layer,"position.y",left,LANDING,value(db,"motion.edgeSpeed"),std.f64.max(0.0001,wait)) }
+    else if left<0.0 && wait>0.0 { native.linger(layer,"position.y",left,wait,0.001) }
+}
+
 /// A question is sent and the keyboard leaves with the composer. The edge waits a moment, then comes
 /// down after them on one spring. Each piece of a quick answer moves its landing, so it goes on from where it is, no faster than
 /// it can stop there. Springs added together would throw it past and back up.
-priv fn ask_landing(db:native.Obj,layer:native.Obj,ride:f64) needs { native.Apple } {
-    let rule = native.get(node(db,"ask.rule"),c"layer")
-    let (sheet,edge) = (native.get(layer,c"presentationLayer"),native.get(rule,c"presentationLayer"))
-    if sheet==native.nil() || edge==native.nil() { return }
-    let left = frame_of(sheet).y+frame_of(edge).y-frame_of(node(db,"ask-panel")).y
+priv fn ask_landing(db:native.Obj,ride:f64) needs { native.Apple } {
+    let still = value(db,"reduced")!=0.0
+    let left = std.f64.min(ask_left(db),if still { 0.0 } else { ask_clear(db) })
     let now = native.Apple.media_time()
     let w = std.f64.TAU/LANDING
     let speed = 0.0f64
     let start = value(db,"motion.edgeTime")
-    if ride!=0.0 { start = now+0.10 }
+    if ride!=0.0 { start = now+(if still { 0.35 } else { 0.10 }) }
+    // Under Reduce Motion it holds until the keyboard has gone, and is then there.
+    else if still { }
     else if now>start {
         let (from,push,t) = (value(db,"motion.edge"),value(db,"motion.edgeSpeed"),now-start)
         speed = (push-w*(push+w*from)*t)*std.f64.exp(-w*t)
@@ -132,9 +152,8 @@ priv fn ask_landing(db:native.Obj,layer:native.Obj,ride:f64) needs { native.Appl
     save(db,"motion.edgeTime",start)
     save(db,"motion.turned",1.0)
     for part in ask_parts(db) {
-        native.rest(part,"position.y")
         native.ride(part,"position.y",ride,node(db,"ask.curve"))
-        native.glide(part,"position.y",left,LANDING,speed,std.f64.max(0.0001,start-now))
+        ask_edge(db,part)
     }
 }
 
@@ -229,8 +248,9 @@ pub fn ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs { nati
     // question that wraps to another line moves at once, with the typing.
     let room = rest-grown
     if std.f64.abs(room)<0.5 && !sent { return }
-    if landing { ask_landing(db,layer,-keyboard); return }
-    // An answer's lines slide out from behind the composer, and the edge rises with them.
+    if landing { ask_landing(db,-keyboard); return }
+    // An answer's next line lands in the clear one under it, and the edge rises to make another.
+    room -= std.f64.max(0.0,ask_left(db)-ask_clear(db))
     for part in ask_parts(db) { native.settle(part,"position.y",room,0.30) }
     save(db,"motion.rise",room)
 }

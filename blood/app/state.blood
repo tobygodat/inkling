@@ -146,7 +146,7 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
             alpha(gap,1.0-(if tab != 2 && value(db,"progressEnabled") == 0.0 { 0.0 } else { t }))
             place(gap,w/2.0-28.0,rail-1.0,56.0,3.0)
         }
-        let ink = if asking { p.muted } else if blend > 0.5 { native.progress(p) } else { native.navigation(p) }
+        let ink = if asking { p.muted } else if tab == 2 { native.navigation(p) } else { blend_ink(native.navigation(p),native.progress(p),blend) }
         if value(db,"lineInk") != ink.to_f64() {
             native.fill(line,ink,1.5)
             save(db,"lineInk",ink.to_f64())
@@ -188,7 +188,10 @@ pub fn go(root: native.Obj, target: f64) needs { Library, native.Apple } {
     if target == 1.0 && value(db,"tab") == 2.0 && node(db,"writer.disk") != native.nil() {
         let _ = Library.writer(db,.Remember)
     }
-    if target==1.0 && value(db,"target")==0.0 && value(db,"page")==0.0 { impact(0.45) }
+    if target==1.0 && value(db,"target")==0.0 && value(db,"page")==0.0 {
+        impact(0.45)
+        save(db,"page.asked",native.Apple.d(native.get(native.Apple.cls(c"NSProcessInfo"),c"processInfo"),native.Apple.sel(c"systemUptime")))
+    }
     let changed = target != value(db,"target")
     save(db, "target", target)
     if value(db,"page") != target && slide_ready(db) { slide_begin(root) }
@@ -197,12 +200,14 @@ pub fn go(root: native.Obj, target: f64) needs { Library, native.Apple } {
         // A cancelled swipe keeps the same header. Never blank the bar
         // (and its back button) while waiting for the page to catch up.
         let still = value(db,"reduced")==1.0 && value(db,"tab")!=2.0
-        if (changed || still) && value(db,"page")!=target && !bar_follows(db) && value(db,"slide")==0.0 {
+        // Profile's page comes back with a bar of its own.
+        let profile = still && target==0.0 && profile_cover(db)!=native.nil()
+        if !profile && (changed || still) && value(db,"page")!=target && !bar_follows(db) && value(db,"slide")==0.0 {
             let bar = native.get(navigator(root),c"navigationBar")
             native.fade(bar,native.INKLINGMOTION_REDUCEDDURATION)
             if still { alpha(bar,1.0) }
         }
-        nav_items(db,bar_page(db))
+        if !profile { nav_items(db,bar_page(db)) }
         if target == 1.0 { reader_chrome_sync(root) }
     }
     if !native.phone() { save(db, "page", target); refresh(root, false); return }
@@ -220,10 +225,11 @@ pub fn tick(root: native.Obj, link: native.Obj) needs { Library, native.Apple } 
     let dt = std.f64.min(1.0 / 30.0, native.Apple.d(link, native.Apple.sel(c"targetTimestamp")) - native.Apple.d(link, native.Apple.sel(c"timestamp"))) * value(db, "pace")
     let goal = value(db, "target")
     let t = value(db, "page")
+    if page_waits(db) && native.Apple.d(link,native.Apple.sel(c"timestamp"))-value(db,"page.asked") < PAGE_WAIT { return }
     let v = value(db, "speed")
     let next = clamp(page_step(t,mut v,goal,dt,if value(db,"slide") == 1.0 { native.INKLINGMOTION_PLACESPRING } else { native.INKLINGMOTION_PAGESPRING }))
     if value(db,"reduced")==1.0 {
-        if t!=goal { native.fade(root,native.INKLINGMOTION_REDUCEDDURATION) }
+        if t!=goal && (goal==0.0 || !cover_fades(root)) { native.fade(root,native.INKLINGMOTION_REDUCEDDURATION) }
         next=goal
     }
     if next == goal || (std.f64.abs(next - goal) < 0.0015 && std.f64.abs(v) < 0.02) {
@@ -252,6 +258,8 @@ pub fn pan(root: native.Obj, sender: native.Obj) needs { Library, native.Apple }
     let state = native.get(sender, c"state").bits()
     let now = native.Apple.d(native.get(native.Apple.cls(c"NSProcessInfo"), c"processInfo"), native.Apple.sel(c"systemUptime"))
     let w = bounds(root).w
+    // The page went away under the finger, to another tab perhaps. The rest of the drag moves nothing.
+    if state != 1 && value(db,"page.held") == 0.0 { return }
     if state == 1 {
         stop(db)
         if slide_ready(db) { slide_begin(root) }

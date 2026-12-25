@@ -12,7 +12,7 @@ Swift line numbers and Blood baseline are from `6889d5c`. The table groups all 1
 | PhoneTabDock 427,436 and ProfileView 64,72,82,261,267,274,342,353,366 | Rebuilt pins and preview | Slot changes follow shortcut identity through pin, unpin and swap. Customize shares the dock scrub. Rebuilt profile tiles and removed icons fade. No separate reorder gesture added. |
 | SectionView 321,330,351,378,379 and RootView 653–654 | Single reused list and detail, instant replacement | 16 pt list arrival with 0.4 starting opacity. Title fades in place. Restored articles and drafts stay still. Native stack retains its own push and pop timing. |
 | AskBar 69,445,868,875,888,895,915–916,955,970,982,985,997,1012,1021 and DockHost 97–98 | Placed and hid panel immediately, tracked keyboard guide | Rise and return, delayed field and suggestion fades, Add, busy state, list and draft focus, keyboard guide, Mac fold and panel growth. Send symbol crossfades. No exact Swift symbol replacement or interactive keyboard curve reproduction. |
-| InklingControls 21,43,91,129,135,156,199,277–278,364 | Native tracking, rebuilt fill, static numbers | Retained thumb on phone and Mac. Phone row, pill, segment and stepper presses, selection feedback. AppKit button tracking remains native. |
+| InklingControls 21,43,91,129,135,156,199,277–278,364 | Native tracking, rebuilt fill, static numbers | Retained thumb on phone and Mac. Phone row, pill, segment and stepper presses, selection feedback. Every Mac button shares one hover, press and focus ring (`native/hover.blood`). Numbers change at once. |
 | AppearancePanel 315 | Static swatch outline | Both the new and previous outline fade in reader and settings. |
 | FilterPages 150–151,329,396–397 and BookFilters 63 | Tracked adjacent pages but snapped on tap and release | Slide the outgoing rendered page with the incoming content. Handoff from the drag includes the measured velocity. Underline edges move independently. |
 | InboxNarrowing 82,133,136 | Immediate chip reflow | Outgoing and incoming chip fades with row displacement. |
@@ -23,16 +23,18 @@ Swift line numbers and Blood baseline are from `6889d5c`. The table groups all 1
 | SaveLinkSheet 46,50,100 | Immediate problem replacement | Short problem fade. Mac still has a separate hint. |
 | PageTravel 95, PageStage 187,282 and CarriedTitle 191 | Display link used an approximate time step | Exact damped page step, preserving drag velocity and target reversal. The title flies word by word to where the page draws it, and the bar follows the page. Reduce Motion uses a 0.15 s crossfade. |
 | Navigator 255 | Existing route state and native navigation | Kept route behavior. Dock arrival follows changes to the active slot. |
-| ReaderText 565,679,693,710,743,884,893 | Native scroll, fold and chapter animation | Updated spring timing, additive line fold and presentation-based reversal. Existing chapter layout and cap behavior remain. |
+| ReaderText 565,679,693,710,743,884,893 | Native scroll, fold and chapter animation | Updated spring timing, additive line fold and presentation-based reversal. Existing chapter layout and cap behavior remain. On the Mac a chapter opens at once, as an article does; the page no longer blanks and fades back. |
 | ReaderView 102,158,851,855,922,936,1011,1039,1041 and InkBlot 126 | Existing paper mask, fades and reader controls | Kept the paper wash. Updated related controls and readouts. No new page effect. |
 
 ## Mac
 
 `film.sh all` films every move in `moves.txt` off screen at 60 Hz into `FILM_DIR`. `film.py FOLDER/MOVE` lists what moved after each step and when it came to rest. The reader's paper wash can't be drawn this way, and neither can dropped frames.
 
-- Ask is one surface. The bar's frame grows into the panel and back, wearing the bar's own words, and the controls show once they fit. Between its modes one set of controls leaves before the next comes in.
+- Ask is one box. It grows out of its bar and shrinks back into it, with its words fixed to its top edge and cut by its sides. Its other modes swap their words at once while the same box changes height. Shorter ones stand at its foot from the first frame, and the old rows stay above them until the top edge has come down. The bar's own words return shortly before the box is down to its size, and ride the rest of the way with it. A question sent is in its place at once, and the edge uncovers it. Lengths come to rest within half a point, so text never shifts as it lands.
 - The page's fades keep one size and move with the panel's edge.
-- Sections, filters and lists change at once. Only the filter's line moves. Opening and archiving an article fade a picture of the old page.
+- Sections, filters and lists change at once. Only the filter's line moves. A new article replaces the old one whole: the last screen stays, live, until the worker has typeset the next, then the row, title, progress line, toolbar and text are drawn together. Mouse-down on a row starts the typesetting. A row's highlight moves in the same frame, and so does the toolbar when listening starts or stops. Save Link's card and scrim fade in place, the card in about three frames.
+- A button answers the pointer and the press in the next frame, both ways, and nothing in it moves. The button of an open popover or menu stays down. After a refresh or a scroll the button now under the pointer is found again.
+- Settings and the reading popovers are built again on every change. The keyboard, the caret, words not yet saved and the scroll position survive it.
 - One button at a fixed place shows and hides the panel, and nothing passes under it. The panel's title and icons go at once and come back when they are clear of it.
 - Menu commands and window resizing are instant. Reduce Motion fades the panel and Ask, and changes the page at once. Escape fades without movement.
 

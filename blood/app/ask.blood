@@ -26,6 +26,8 @@ pub fn ask_close(db: native.Obj) needs { native.Apple } {
     save(db,"asking",0.0)
     save(db,"ask.direct",0.0)
     save(db,"ask.add",0.0)
+    // The question's keyboard goes, or the handles of a selected answer.
+    if native.phone() { native.set(node(db,"ask-panel"),c"endEditing:",native.num(1)) }
     let _ = native.get(node(db,"ask.field"),c"resignFirstResponder")
     if !native.phone() {
         // The caret goes back to where the writer left it.
@@ -146,6 +148,8 @@ priv fn ask_mount(root: native.Obj, host: native.Obj) needs { native.Apple } {
         native.set(placeholder,c"setIsAccessibilityElement:",native.nil())
     } else {
         let _ = tool_button(root,root,"ask.attach","ask-add","Add to question",523)
+        // It is off while Ask is open, but still shows until the card covers it.
+        native.set(native.get(node(db,"ask.attach"),c"cell"),c"setImageDimsWhenDisabled:",native.nil())
         native.observe(root,c"askScrollBegin:","NSScrollViewWillStartLiveScrollNotification",native.nil())
         native.observe(root,c"askScroll:","NSScrollViewDidLiveScrollNotification",native.nil())
         let context = box(db,panel,"ask.context")
@@ -205,6 +209,7 @@ priv fn ask_mount(root: native.Obj, host: native.Obj) needs { native.Apple } {
     }
     native.add(panel,scroll)
     native.put(db,"ask.transcript",scroll)
+    forget(db,"ask.rows")
     if native.phone() {
         // Ask rides the keyboard's own way down. Pulled by the finger, the keyboard would leave it behind.
         native.set(scroll,c"setKeyboardDismissMode:",native.num(1))
@@ -224,7 +229,6 @@ priv fn ask_mount(root: native.Obj, host: native.Obj) needs { native.Apple } {
 priv fn ask_label(parent: native.Obj, words: str, face: str, size: f64, ink: u64, y: f64, w: f64) -> f64 needs { native.Apple } {
     let v = native.label(parent,native.frame(0.0,0.0,w,30.0),words,face,size,ink)
     native.set(v,c"setFont:",measured_font(face,size))
-    if face == "SourceSerif4-Regular" { ask_answer(v,words,size,ink) }
     let height = size*1.5
     if native.phone() {
         native.set(v,c"setNumberOfLines:",native.nil())
@@ -238,6 +242,90 @@ priv fn ask_label(parent: native.Obj, words: str, face: str, size: f64, ink: u64
     }
     place(v,0.0,y,w,height)
     y+height+5.0
+}
+
+/// One question and its answer. The views stay while the answer grows and lands, so a
+/// selection in any answer outlives every refresh. Returns the turn's height, and where its words end.
+priv fn ask_turn(root: native.Obj, rows: native.Obj, i: u64, turn: core.conversation.Turn, coming: bool, w: f64, wait: f64, p: native.Palette) -> (f64,f64) needs { native.Apple } {
+    let db = store(root)
+    let part = "ask.turn$i"
+    let look = native.string("$w ${p.ink} ${p.surface} ${p.segment}\n${turn.context}\n${turn.asked}")
+    if native.send(node(db,"$part.look"),c"isEqualToString:",look).bits() & 1 == 0 {
+        ask_drop(db,i)
+        let group = native.view(.Box,native.frame(0.0,0.0,w,1.0))
+        native.set(group,c"setIsAccessibilityElement:",native.nil())
+        if native.phone() { native.set(group,c"setShouldGroupAccessibilityChildren:",native.num(1)) }
+        native.add(rows,group)
+        native.put(db,part,group)
+        native.put(db,"$part.look",look)
+        let y = ask_label(group,turn.context,"Inter-Medium",12.0,p.muted,0.0,w)
+        save(db,"$part.top",ask_label(group,turn.asked,"Inter-Medium",15.0,p.ink,y,w))
+        native.put(db,"$part.answer",ask_answer_view(group))
+    }
+    let group = node(db,part)
+    let v = node(db,"$part.answer")
+    let top = value(db,"$part.top")
+    let cards = std.json.encode(turn.citations)
+    let said = native.string("$cards\n${turn.answer}")
+    if native.send(node(db,"$part.said"),c"isEqualToString:",said).bits() & 1 != 0 { return (value(db,"$part.tall"),value(db,"$part.end")) }
+    native.put(db,"$part.said",said)
+    ask_answer(v,turn.answer,18.0,p.ink)
+    let height = 0.0f64
+    if native.phone() {
+        if !turn.answer.is_empty() { height = native.Apple.fit(v,native.Apple.sel(c"sizeThatFits:"),native.Size { w,h: 1e6 }).h }
+    } else {
+        let _ = native.Apple.scalar(v,native.Apple.sel(c"setPreferredMaxLayoutWidth:"),w)
+        height = std.f64.max(27.0,native.Apple.dimensions(v,native.Apple.sel(c"fittingSize")).h)
+    }
+    let end = top+height+5.0
+    let room = 80.0*turn.citations.len().to_f64()
+    let tall = end+room
+    if !native.phone() {
+        // AppKit measures from the bottom. The question stays at the top.
+        let grown = tall-bounds(group).h
+        native.Apple.size(group,native.Apple.sel(c"setFrameSize:"),native.Size { w,h: tall })
+        let children = native.get(group,c"subviews")
+        for k in 0u64..native.get(children,c"count").bits() {
+            let c = native.send(children,c"objectAtIndex:",native.num(k))
+            let f = frame_of(c)
+            let _ = native.Apple.rect(c,native.Apple.sel(c"setFrame:"),native.frame(f.x,f.y+grown,f.w,f.h))
+        }
+    }
+    place(v,0.0,top,w,height)
+    if coming && turn.answer.is_empty() {
+        // A quick answer never shows it, and the first words take its place.
+        let spin = ask_spinner(group,p)
+        native.put(db,"$part.spin",spin)
+        place(spin,0.0,top+2.0,20.0,20.0)
+        native.linger(native.get(spin,c"layer"),"opacity",-1.0,0.45,0.15)
+    } else {
+        let _ = native.get(node(db,"$part.spin"),c"removeFromSuperview")
+        forget(db,"$part.spin")
+    }
+    if cards != native.text(node(db,"$part.shown")) {
+        native.put(db,"$part.shown",native.string(cards))
+        let _ = native.get(node(db,"$part.cards"),c"removeFromSuperview")
+        let deck = native.view(.Box,native.frame(0.0,0.0,w,room))
+        native.add(group,deck)
+        native.put(db,"$part.cards",deck)
+        for n in 0u64..turn.citations.len() {
+            let c = turn.citations[n].clone()
+            ask_row(root,deck,80.0*n.to_f64(),w,if c.place.is_empty() { c.title.clone() } else { "${c.title} · ${c.place}" },"citation-${c.n}",std.json.encode(c),520,p)
+        }
+        if wait > 0.0 { native.linger(native.get(deck,c"layer"),"opacity",-1.0,wait,0.15) }
+    }
+    place(node(db,"$part.cards"),0.0,end,w,room)
+    save(db,"$part.tall",tall)
+    save(db,"$part.end",end)
+    (tall,end)
+}
+
+priv fn ask_drop(db: native.Obj, i: u64) -> bool needs { native.Apple } {
+    let part = "ask.turn$i"
+    if node(db,part) == native.nil() { return false }
+    let _ = native.get(node(db,part),c"removeFromSuperview")
+    for key in ["","look","said","shown","cards","answer","spin"] { forget(db,if key.is_empty() { part.clone() } else { "$part.$key" }) }
+    true
 }
 
 priv fn ask_row(root: native.Obj, parent: native.Obj, y: f64, w: f64, title: str, id: str, payload: str, tag: u64, p: native.Palette) needs { native.Apple } {
@@ -264,10 +352,14 @@ pub fn transcript(root: native.Obj, p: native.Palette, w: f64, limit: f64, libra
     let db = store(root)
     let shelf = library && native.phone()
     let scroll = node(db,if shelf { "ask.shelf" } else { "ask.transcript" })
-    let printed = if shelf { "ask.shelfRows" } else { "ask.rows" }
-    if native.phone() { let _ = native.get(node(db,printed),c"removeFromSuperview") }
-    let rows = native.view(.Box,native.frame(0.0,0.0,w,1e6))
-    native.put(db,printed,rows)
+    let printed = if library { "ask.shelfRows" } else { "ask.rows" }
+    let rows = if library { native.nil() } else { node(db,printed) }
+    if rows == native.nil() {
+        if native.phone() { let _ = native.get(node(db,printed),c"removeFromSuperview") }
+        rows = native.view(.Box,native.frame(0.0,0.0,w,1e6))
+        native.put(db,printed,rows)
+        if !library { let i = 0u64; while ask_drop(db,i) { i += 1 } }
+    }
     native.fill(rows,if native.phone() { p.ground } else { p.surface },0.0)
     let y = 0.0f64
     if library {
@@ -290,38 +382,51 @@ pub fn transcript(root: native.Obj, p: native.Palette, w: f64, limit: f64, libra
         }
     } else {
         let history = std.json.decode<core.conversation.Conversation>(native.text(node(db,"ask.history"))) ?? core.conversation.Conversation { turns: [] }
-        for turn in history.turns {
-            // Keep each question, answer and its own numbered citations
-            // together in the accessibility tree, including repeated numbers.
-            let top=y
-            let group=rows
-            if native.phone() {
-                group=native.view(.Box,native.frame(0.0,top,w,1.0))
-                native.identify(group,"ask-turn","")
-                native.set(group,c"setIsAccessibilityElement:",native.nil())
-                native.set(group,c"setShouldGroupAccessibilityChildren:",native.num(1))
-                native.add(rows,group)
-                y=0.0
+        let count = history.turns.len().to_f64()
+        let now = native.Apple.media_time()
+        // The cards come with a whole answer. They wait for the edge to make their room.
+        if value(db,"motion.askAnswering") == 1.0 && count > value(db,"motion.askTurns") && value(db,"reduced") == 0.0 && now > value(db,"motion.sent") { save(db,"motion.askCards",now+0.25) }
+        save(db,"motion.askTurns",count)
+        let live = node(db,"ask.stream") != native.nil()
+        let total = history.turns.len()
+        let began = live && node(db,"ask.turn$total") == native.nil()
+        let tops: Vec<f64> = []
+        let words = 0.0f64
+        for i in 0u64..total+(if live { 1 } else { 0 }) {
+            let coming = i == total
+            let turn = if coming { core.conversation.Turn { asked: native.text(node(db,"ask.prompt")),context: native.text(node(db,"ask.about")),answer: native.text(node(db,"ask.stream")),made: 0 } }
+                else { history.turns[i].clone() }
+            let wait = if native.phone() && i+1 == total { value(db,"motion.askCards")-now } else { 0.0 }
+            let (tall,end) = ask_turn(root,rows,i,turn,coming,w,wait,p)
+            if native.phone() { native.identify(node(db,"ask.turn$i"),if coming { "ask-pending" } else { "ask-turn" },"") }
+            tops.push(y)
+            words = y+end
+            y += tall+(if coming { 0.0 } else { 16.0 })
+            if coming && native.phone() {
+                // While an answer comes there is a clear line under it for its next words, and three from the start.
+                let line = native.Apple.d(measured_font("SourceSerif4-Regular",18.0),native.Apple.sel(c"lineHeight"))
+                y = std.f64.max(y+line,tops[i]+value(db,"ask.turn$i.top")+line*3.0+5.0)
             }
-            y = ask_label(group,turn.context,"Inter-Medium",12.0,p.muted,y,w)
-            y = ask_label(group,turn.asked,"Inter-Medium",15.0,p.ink,y,w)
-            y = ask_label(group,turn.answer,"SourceSerif4-Regular",18.0,p.ink,y,w)
-            for c in turn.citations {
-                let label = if c.place.is_empty() { c.title.clone() } else { "${c.title} · ${c.place}" }
-                ask_row(root,group,y,w,label,"citation-${c.n}",std.json.encode(c),520,p)
-                y += 80.0
+        }
+        let gone = tops.len()
+        while ask_drop(db,gone) { gone += 1 }
+        save(db,"motion.askClear",y-words)
+        // Every place is measured from the top, once the height is known.
+        if native.phone() { place(rows,0.0,0.0,w,y) }
+        else {
+            // AppKit scrolls from the bottom. Read back from there, the lines stay where they are.
+            let clip = native.get(scroll,c"contentView")
+            let at = bounds(clip).y
+            let grown = y-bounds(rows).h
+            native.Apple.size(rows,native.Apple.sel(c"setFrameSize:"),native.Size { w,h: y })
+            if began || at > 24.0 && native.get(scroll,c"documentView") == rows {
+                native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: if began { 0.0 } else { at+grown } })
+                native.set(scroll,c"reflectScrolledClipView:",clip)
             }
-            if native.phone() { place(group,0.0,top,w,y); y+=top }
-            y += 16.0
         }
-        if node(db,"ask.stream") != native.nil() {
-            // Named from the start, or the answer would drop a line on landing.
-            if node(db,"ask.about") != native.nil() { y = ask_label(rows,native.text(node(db,"ask.about")),"Inter-Medium",12.0,p.muted,y,w) }
-            y = ask_label(rows,native.text(node(db,"ask.prompt")),"Inter-Medium",15.0,p.ink,y,w)
-            y = ask_label(rows,native.text(node(db,"ask.stream")),"SourceSerif4-Regular",18.0,p.ink,y,w)
-        }
+        for i in 0u64..tops.len() { place(node(db,"ask.turn$i"),0.0,tops[i],w,value(db,"ask.turn$i.tall")) }
     }
-    if !native.phone() {
+    if library && !native.phone() {
         // AppKit children were positioned against a provisional top edge.
         let children = native.get(rows,c"subviews")
         for i in 0u64..native.get(children,c"count").bits() {
@@ -330,10 +435,14 @@ pub fn transcript(root: native.Obj, p: native.Palette, w: f64, limit: f64, libra
             let _ = native.Apple.rect(v,native.Apple.sel(c"setFrame:"),native.frame(f.x,f.y+y-1e6,f.w,f.h))
         }
     }
-    if !native.phone() { native.Apple.size(rows,native.Apple.sel(c"setFrameSize:"),native.Size { w,h: y }) }
-    if native.phone() { place(rows,0.0,0.0,w,y) }
-    native.scroll(scroll,rows,native.Size { w,h: y })
-    std.f64.min(y,limit)
+    if library {
+        if native.phone() { place(rows,0.0,0.0,w,y) }
+        else { native.Apple.size(rows,native.Apple.sel(c"setFrameSize:"),native.Size { w,h: y }) }
+    }
+    if native.phone() || native.get(scroll,c"documentView") != rows { native.scroll(scroll,rows,native.Size { w,h: y }) }
+    let shown = std.f64.min(y,limit)
+    // Ask grows by whole points on Mac, or its text would shift as it lands.
+    if native.phone() { shown } else { std.f64.ceil(shown) }
 }
 
 pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs { Library,native.Apple } {
@@ -342,14 +451,18 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     if mount { ask_mount(root,panel); let _ = Library.writer(db,.History) }
     let open = value(db,"asking") != 0.0
     if !native.phone() {
-        mac_ask_turn(db)
+        mac_ask_keep(db)
         // An AppKit view with zero alpha still intercepts clicks. Keep its
         // closing spring visible inside a non-interactive host until reopened.
         if mount { native.put(db,"ask.parking",pass_box(root,bounds(root))) }
         let parking = node(db,"ask.parking")
         place(parking,0.0,0.0,l.width,l.height)
         let parent = if open { root } else { parking }
-        if native.get(panel,c"superview")!=parent { native.add(parent,panel) }
+        if native.get(panel,c"superview")!=parent {
+            native.add(parent,panel)
+            // Closed, it is the size of the bar and shows only its top.
+            if open { native.Apple.size(panel,native.Apple.sel(c"setBoundsOrigin:"),native.Size { w: 0.0,h: 0.0 }) }
+        }
         native.set(panel,c"setAccessibilityHidden:",native.num(if open { 0 } else { 1 }))
         for key in ["ask.field","ask.search"] { native.set(node(db,key),c"setEnabled:",native.num(if open { 1 } else { 0 })) }
         if node(db,"loaded") != node(db,"ask.current") {
@@ -366,6 +479,7 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
                 place(node(db,key),(l.width+page_left(db,l)-220.0)/2.0,l.height-68.0,220.0,46.0)
             }
         }
+        mac_ask_bar(db,p)
         let attach = node(db,"ask.attach")
         hidden(attach,false)
         native.set(attach,c"setEnabled:",native.num(if open { 0 } else { 1 }))
@@ -375,12 +489,14 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
             // It ends before the prompt, which its fill would cover.
             place(attach,frame.x+4.0,l.height-64.0,35.0,38.0)
             ask_icon(attach,"plus","Add to question",p.ink,p.surface,16.0)
+            // The bar's hover shows through it.
+            native.set(native.get(attach,c"layer"),c"setBackgroundColor:",native.nil())
         }
     }
     let old = frame_of(panel)
     defer {
         if native.phone() { ask_motion(db,l,old,open) }
-        else { mac_ask(root,db,old,open,p) }
+        else { mac_ask(db,old,open,p) }
     }
     if native.phone() { ask_fade(db,l,p,value(db,"foot")) }
     if !open { if !native.phone() { ask_fade(db,l,p,l.height-60.0) }; return }
@@ -415,16 +531,19 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     } else { ShortcutLayout { keys: [], widths: [], stack: false, height: 44.0, fill: 32.0 } }
     let shortcuts = if !phone { 86.0 } else if plan.stack { (plan.height+4.0)*plan.keys.len().to_f64()+4.0 } else { plan.height+8.0 }
     let extra = (if attached { 48.0 } else { 0.0 }) + (if suggestions { shortcuts } else { 0.0 }) + (if problem != native.nil() && !adding { 48.0 } else { 0.0 })
-    let limit = std.f64.max(44.0,std.f64.min(390.0,bottom-l.top-bar-extra-16.0))
+    let limit = std.f64.max(44.0,std.f64.min(390.0,bottom-(if phone { l.top } else { 40.0 })-bar-extra-16.0))
     let scroll = node(db,"ask.transcript")
-    let read = native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h
-    // Read back from its last line, or held by a finger, an answer stays where it is as more of it comes.
-    let held = phone && (native.get(scroll,c"isTracking").bits() != 0 || read+bounds(scroll).h < native.Apple.dimensions(scroll,native.Apple.sel(c"contentSize")).h-24.0)
+    // Only a UIScrollView has one. Asking an NSScrollView stops this pass halfway.
+    let read = if phone { native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h } else { 0.0 }
+    // Read back from its last line, or held by a finger, an answer stays where it is until Ask closes.
+    let held = phone && value(db,"motion.composing") == 1.0 && (native.get(scroll,c"isTracking").bits() != 0 || read+bounds(scroll).h < native.Apple.dimensions(scroll,native.Apple.sel(c"contentSize")).h-24.0)
     let answering = busy || value(db,"motion.askBusy") != 0.0
+    let fresh = busy && value(db,"motion.askBusy") == 0.0
     save(db,"motion.askBusy",if busy { 1.0 } else { 0.0 })
+    save(db,"motion.askAnswering",if answering && !fresh { 1.0 } else { 0.0 })
     let rows = if mode == 1.0 { 0.0 } else { transcript(root,p,w,limit,picker) }
     let h = bar+extra+rows
-    let x = if phone { 0.0 } else { left+(l.width-left-width)/2.0 }
+    let x = if phone { 0.0 } else { std.f64.floor(left+(l.width-left-width)/2.0) }
     if !phone { ask_fade(db,l,p,bottom-h) }
     place(panel,x,bottom-h,width,h)
     if !phone { writer_border(panel,p.hairline,1.0) }
@@ -436,9 +555,19 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     if phone {
         let height = native.Apple.dimensions(scroll,native.Apple.sel(c"contentSize")).h
         let last = std.f64.max(0.0,height-rows)
-        let to = if answering && held { std.f64.min(read,last) } else { last }
-        native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: to })
-        if answering && !held && value(db,"reduced") == 0.0 { native.settle(native.get(scroll,c"layer"),"bounds.origin.y",read-to,0.30) }
+        let to = if held && !fresh { std.f64.min(read,last) } else { last }
+        // Even the same place would stop a flick.
+        if to != native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h { native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: to }) }
+        save(db,"motion.askLag",0.0)
+        if answering && (!held || fresh) && value(db,"reduced") == 0.0 {
+            let layer = native.get(scroll,c"layer")
+            let shown = native.get(layer,c"presentationLayer")
+            let lag = to-(if shown == native.nil() { read } else { bounds(shown).y })
+            // New words are never under the composer. What does not fit in the clear line moves at once.
+            let over = if fresh || read == to { 0.0 } else { std.f64.max(0.0,lag-value(db,"motion.askClear")) }
+            native.settle(layer,"bounds.origin.y",read-to+over,0.30)
+            save(db,"motion.askLag",lag-over)
+        }
     }
     let y = rows+(if phone || adding { 8.0 } else { 40.0 })
     let header = y

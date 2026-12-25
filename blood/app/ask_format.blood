@@ -65,9 +65,56 @@ pub fn ask_answer(view: native.Obj, words: str, size: f64, ink: u64) needs { nat
             start = j+1
         }
     }
-    if start == 0 { return }
     append_span(a,words[start..words.len()],body)
-    native.set(view,if native.phone() { c"setAttributedText:" } else { c"setAttributedStringValue:" },a)
+    if !native.phone() { native.set(view,c"setAttributedStringValue:",a); return }
+    // New words go on the end, and what the reader has selected stays selected.
+    let storage = native.get(view,c"textStorage")
+    let had = native.get(storage,c"length").bits()
+    if had > 0 && native.send(native.get(a,c"string"),c"hasPrefix:",native.get(storage,c"string")).bits() & 1 != 0 {
+        let rest = native.Range { location: had,length: native.get(a,c"length").bits()-had }
+        native.set(storage,c"appendAttributedString:",native.Apple.substring(a,native.Apple.sel(c"attributedSubstringFromRange:"),rest))
+    } else {
+        let chosen = native.Apple.range(view,native.Apple.sel(c"selectedRange"))
+        native.set(storage,c"setAttributedString:",a)
+        if chosen.length > 0 && chosen.location+chosen.length <= native.get(a,c"length").bits() { native.Apple.set_range(view,native.Apple.sel(c"setSelectedRange:"),chosen) }
+    }
+}
+
+/// The system's small spinner, for an answer on its way.
+pub fn ask_spinner(parent: native.Obj, p: native.Palette) -> native.Obj needs { native.Apple } {
+    let v = native.make(if native.phone() { c"UIActivityIndicatorView" } else { c"NSProgressIndicator" })
+    native.add(parent,v)
+    if native.phone() {
+        native.set(v,c"setUserInteractionEnabled:",native.nil())
+        native.set(v,c"setColor:",native.color(p.muted))
+        let _ = native.get(v,c"startAnimating")
+    } else {
+        native.set(v,c"setWantsLayer:",native.num(1))
+        native.set(v,c"setStyle:",native.num(1))
+        native.set(v,c"setControlSize:",native.num(1))
+        native.set(v,c"startAnimation:",native.nil())
+    }
+    v
+}
+
+/// An answer can be selected and copied.
+pub fn ask_answer_view(parent: native.Obj) -> native.Obj needs { native.Apple } {
+    if !native.phone() {
+        let v = native.label(parent,native.frame(0.0,0.0,1.0,1.0),"","SourceSerif4-Regular",18.0,native.LIGHT.ink)
+        native.set(v,c"setSelectable:",native.num(1))
+        // Or a click would take the answer's own type away.
+        native.set(v,c"setAllowsEditingTextAttributes:",native.num(1))
+        native.set(v,c"setLineBreakMode:",native.nil())
+        native.set(v,c"setMaximumNumberOfLines:",native.nil())
+        return v
+    }
+    let v = native.view(.Editor,native.frame(0.0,0.0,1.0,1.0))
+    for no in [c"setEditable:",c"setScrollEnabled:",c"setScrollsToTop:",c"setBackgroundColor:"] { native.set(v,no,native.nil()) }
+    native.set(v,c"setSelectable:",native.num(1))
+    let _ = native.Apple.rect(v,native.Apple.sel(c"setTextContainerInset:"),native.frame(0.0,0.0,0.0,0.0))
+    let _ = native.Apple.scalar(native.get(v,c"textContainer"),native.Apple.sel(c"setLineFragmentPadding:"),0.0)
+    native.add(parent,v)
+    v
 }
 
 pub fn ask_height(field: native.Obj, width: f64, blank: bool) -> f64 needs { native.Apple } {
@@ -77,6 +124,8 @@ pub fn ask_height(field: native.Obj, width: f64, blank: bool) -> f64 needs { nat
     } else {
         native.Apple.cell_size(native.get(field,c"cell"),native.Apple.sel(c"cellSizeForBounds:"),native.frame(0.0,0.0,width-60.0,1000.0))
     }
+    // On Mac the text starts 10 points down, and needs the rest of its lines.
+    if !native.phone() { return std.f64.min(136.0,std.f64.max(44.0,std.f64.ceil(fit.h)+14.0)) }
     std.f64.min(128.0,std.f64.max(44.0,fit.h+4.0))
 }
 
