@@ -154,6 +154,48 @@ pub fn picture_busy(plate: native.Obj,busy: bool,p: native.Palette) needs { nati
     place(spin,0.0,0.0,bounds(plate).w,bounds(plate).h)
 }
 
+/// Have the pictures of the next rows ready before they come in, and at first those of the other
+/// list too. One that isn't ready is decoded in the frame its row appears.
+priv fn warm_ahead(root: native.Obj,db: native.Obj,first: u64,capacity: u64) needs { native.Apple } {
+    let last = value(db,"list.warmed")
+    if std.f64.abs(first.to_f64()-last) < 4.0 && node(db,"list.warmer") != native.nil() { return }
+    let tab = value(db,"tab").to_u64()
+    let visible = node(db,"visible")
+    let count = native.get(visible,c"count").bits()
+    let paths = native.make(c"NSMutableArray")
+    let up = first.to_f64() < last
+    for k in 0u64..capacity {
+        let index = if up { if first <= k { break }; first-1-k } else { first+capacity+k }
+        if index >= count { break }
+        let i = native.get(native.send(visible,c"objectAtIndex:",native.num(index)),c"unsignedLongLongValue").bits()
+        let path = node(entry(db,tab,i),"picture")
+        if path != native.nil() { native.set(paths,c"addObject:",path) }
+    }
+    if node(db,"list.warmer") == native.nil() {
+        for i in 0u64..capacity {
+            let path = node(entry(db,1-tab,i),"picture")
+            if path != native.nil() { native.set(paths,c"addObject:",path) }
+        }
+        let queue = native.make(c"NSOperationQueue")
+        native.set(queue,c"setMaxConcurrentOperationCount:",native.num(1))
+        native.put(db,"list.warmer",queue)
+    }
+    save(db,"list.warmed",first.to_f64())
+    let _ = native.thumbnails()
+    let queue = node(db,"list.warmer")
+    // Rows already gone past no longer matter.
+    let _ = native.get(queue,c"cancelAllOperations")
+    voice_operation(queue,root,c"warmRows:",paths)
+}
+pub fn warm_rows(paths: native.Obj) needs { native.Apple } {
+    for i in 0u64..native.get(paths,c"count").bits() {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let size = 0.0
+        let _ = native.thumbnail(native.text(native.send(paths,c"objectAtIndex:",native.num(i))),42.0,mut size)
+    }
+}
+
 /// What stands in for a missing picture.
 pub fn first_letter(name: str) -> str needs { native.Apple } {
     let initial = ""
@@ -204,6 +246,7 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         first = if low == 0 { 0 } else { low-1 }
     }
     if !force && value(db,"first") == first.to_f64() { return }
+    if native.phone() && db==store(root) && value(db,"tab")!=2.0 { warm_ahead(root,db,first,capacity) }
     save(db,"first",first.to_f64())
     let pool = std.num.max(value(db,"cells").to_u64(),capacity)
     save(db,"cells",pool.to_f64())

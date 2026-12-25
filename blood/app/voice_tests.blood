@@ -111,3 +111,92 @@ test "listening goes on after a call, and not after headphones are pulled out or
         assert value(db, "reader.speech") == 2.0
     }
 }
+
+test "a book still being cast can be paused or left, and starts where it was asked to" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let words = "One bird sang. Two birds sang. Three birds sang."
+        let root = listening_root(words)
+        let db = store(root)
+        let cast = voice_cast()
+        native.put(cast, "enabled", voice_bool(true))
+        let casts = voice_dict()
+        native.put(casts, "book", cast)
+        let prefs = voice_copy(node(db, "voice.prefs"))
+        native.put(prefs, "casts", casts)
+        native.put(db, "voice.prefs", prefs)
+        let item = voice_dict()
+        native.put(item, "id", native.string("book"))
+        native.put(db, "reader.item", item)
+        assert voice_casts(voice_profile(db))
+        let done = voice_job("speakers")
+        native.put(done, "id", native.string("book"))
+        native.put(done, "casting", voice_casting_make(words))
+        // Someone is casting it already.
+        native.put(db, "voice.casting", native.string("book"))
+        voice_start_at(root, 15, false)
+        assert value(db, "reader.speech") == 1.0 && value(db, "voice.preparing") == 1.0
+        voice_leave(root)
+        assert value(db, "reader.speech") == 0.0
+        native.put(db, "voice.casting", native.string("book"))
+        voice_start_at(root, 15, false)
+        voice_pause(root)
+        voice_cast_ready(root, done)
+        assert value(db, "reader.speech") == 2.0 && value(db, "reader.segment") == 15.0 && node(db, "voice.rendering") == native.nil()
+        voice_resume(root)
+        assert value(db, "reader.speech") == 1.0 && node(db, "voice.rendering") != native.nil()
+        // One that was left isn't started by its cast.
+        voice_leave(root)
+        voice_cast_ready(root, done)
+        assert value(db, "reader.speech") == 0.0
+    }
+}
+
+test "listening past the last words, with no words, or with damaged voices still answers" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let root = listening_root("One bird sang. Two birds sang.\n\n\u{fffc}\n")
+        let db = store(root)
+        voice_start_at(root, 31, false)
+        assert value(db, "reader.speech") == 1.0 && value(db, "reader.segment") == 15.0
+        // Skipping past the end stops, however often it's pressed.
+        for _ in 0u64..3 { reader_voice_action(root, 302) }
+        assert value(db, "reader.speech") == 0.0 && node(db, "voice.rendering") == native.nil()
+        voice_start_at(root, 0, false)
+        save(db, "voice.loaded", 1.0)
+        save(db, "voice.installed", 1.0)
+        let lost = node(db, "voice.rendering")
+        save(lost, "gone", 1.0)
+        voice_synth_delivered(root, lost)
+        assert native.text(node(db, "voice.id")) == "system" && value(db, "voice.installed") == 0.0
+        assert value(db, "reader.speech") == 1.0 && node(db, "voice.notice") != native.nil()
+        reader_voice_stop(db)
+
+        let empty = listening_root("\u{fffc}\n\n")
+        voice_start_at(empty, 0, false)
+        assert value(store(empty), "reader.speech") == 0.0 && node(store(empty), "voice.notice") != native.nil()
+    }
+}
+
+test "several quick changes to a voice end in one sample with the last of them" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let root = listening_root("One bird sang.")
+        let db = store(root)
+        voice_slider_released(root)
+        assert node(db, "voice.auditionJob") == native.nil()
+        voice_sheet_action(root, 332)
+        for warmth in [10.0f64, 25.0, 40.0] {
+            save(db, "voice.draft.warmth", warmth)
+            voice_slider_released(root)
+        }
+        let last = node(db, "voice.auditionJob")
+        assert voice_take_get(last).design.warmth == 40
+        // Let go where it was.
+        voice_slider_released(root)
+        assert node(db, "voice.auditionJob") == last
+    }
+}
