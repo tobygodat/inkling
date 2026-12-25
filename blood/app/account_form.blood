@@ -6,8 +6,9 @@ pub fn account_form(f: Form) -> f64 needs { native.Apple } {
     if !signed_in(db) {
         let _ = f.words("Sign in to Inkling",60.0,44.0,false)
         let _ = f.words("Sync documents, books, reading places and highlights across your Mac and iPhone, follow RSS feeds, and connect Readwise.",110.0,92.0,true)
-        let _ = f.action("Sign in with Google","sign-in-google",610,220.0)
-        let _ = f.words(native.text(node(db,"account.problem")),270.0,60.0,true)
+        signing_in(f,f.action("Sign in with Google","sign-in-google",610,220.0))
+        let error = native.text(node(db,"account.problem"))
+        if !error.is_empty() { native.identify(f.words(error,270.0,60.0,true),"account-problem",error) }
         return 340.0
     }
     let y = 8.0f64
@@ -17,7 +18,7 @@ pub fn account_form(f: Form) -> f64 needs { native.Apple } {
     let sync_row = f.row("Sync","",if syncing { "Syncing…" } else { "Sync Now" },"sync-now",612,y+52.0)
     if syncing { native.set(sync_row,c"setEnabled:",native.nil()) }
     y += 116.0
-    let _ = f.words("Readwise",y,32.0,true)
+    f.heading("Readwise",y,32.0)
     y += 32.0
     if value(db,"account.connected") != 0.0 { let _ = f.row("Connected","checkmark.circle.fill","Disconnect","readwise-disconnect",615,y) }
     else if value(db,"account.token") > 0.0 {
@@ -44,7 +45,7 @@ pub fn feeds_form(f: Form,start: f64) -> f64 needs { native.Apple } {
     }
     if !signed_in(db) { return account_form(f) }
     if !native.phone() { return mac_feeds_form(f) }
-    let _ = f.words("Follow a Feed",y,34.0,true)
+    f.heading("Follow a Feed",y,34.0)
     y += 34.0
     let address = f.field("Feed or site URL","feed-url-field",false,y)
     let follow = f.action("Follow","follow-feed",616,y)
@@ -54,38 +55,51 @@ pub fn feeds_form(f: Form,start: f64) -> f64 needs { native.Apple } {
     y += 56.0
     let error = native.text(node(db,"account.feedProblem"))
     if !error.is_empty() { native.identify(f.words(error,y,62.0,true),"feed-problem",error); y += 62.0 }
-    let _ = f.words("Followed Feeds",y,36.0,true)
+    f.heading("Followed Feeds",y,36.0)
     y += 36.0
     let feeds = node(db,"account.feeds")
     let n = native.get(feeds,c"count").bits()
-    if n == 0 { let _ = f.words("No feeds followed yet.",y,44.0,true); y += 44.0 }
+    if n == 0 { let _ = f.words(if value(db,"account.feedsLoading") > 0.0 { "Loading feeds…" } else { "No feeds followed yet." },y,44.0,true); y += 44.0 }
     for i in 0u64..n {
         let item = native.send(feeds,c"objectAtIndex:",native.num(i))
         let title = native.text(node(item,"title"))
         // A row alone in its box can slide.
         let cell = box(db,f.doc,"account.feedRow")
-        place(cell,0.0,y,f.w,48.0)
+        let under = if large_type() { 48.0 } else { 34.0 }
+        place(cell,0.0,y,f.w,under+20.0)
         let part = Form { root:f.root,db,doc:cell,w:f.w,p:f.p.clone() }
         let b = part.row(title,"","Unfollow","unfollow-feed-$title",617,0.0)
         native.Apple.associate(b,native.Apple.sel(c"inkValue"),node(item,"id"),1)
+        let address = part.words(native.text(node(item,"url")),under,20.0,true)
+        native.set(address,c"setFont:",measured_font("Inter-Regular",native.scaled_size(12.5)))
+        native.set(address,c"setNumberOfLines:",native.num(1))
+        native.set(address,c"setLineBreakMode:",native.num(5))
         swipe_actions(f.root,b)
-        f.settle_box(part,y,48.0)
-        y += 52.0
+        f.settle_box(part,y,under+20.0)
+        y += under+24.0
         let message = native.text(node(item,"error"))
         if !message.is_empty() { let _ = f.words(message,y,44.0,true); y += 44.0 }
     }
     let _ = f.words("Unfollowing keeps articles already in your library.",y,48.0,true)
     if native.phone() { let _ = f.row("Agents","",if value(db,"account.agents") > 0.0 { "Copied" } else { "Copy address" },"copy-agents-address",619,y+56.0) }
-    y+112.0
+    let _ = f.words("Connect Claude or ChatGPT to your library and drafts over MCP.",y+104.0,44.0,true)
+    y+160.0
+}
+/// The browser is on its way, so a second tap has nothing to do.
+pub fn signing_in(f: Form,b: native.Obj) needs { native.Apple } {
+    if !native.phone() || value(f.db,"account.signingIn") == 0.0 { return }
+    native.set(b,c"setEnabled:",native.nil())
+    let r = frame_of(b)
+    place(ask_spinner(b,f.p),r.w-34.0,(r.h-20.0)/2.0,20.0,20.0)
 }
 
 pub fn account_action(root: native.Obj,tag: u64) needs { native.Apple, Library, Events } {
     let db = store(root)
-    if tag == 610 { account_job(root,"in","") }
+    if tag == 610 { account_job(root,"in",""); if native.phone() { redraw(root) } }
     if tag == 611 { choices(root,"Sign out of Inkling?","Sync will stop. Your library and drafts will stay on this device.",["Sign out"],620) }
     if tag == 620 { account_job(root,"out","") }
     if tag == 612 { account_job(root,"sync",""); if native.phone() { redraw(root) } }
-    if tag == 613 { save(db,"account.token",1.0); redraw(root) }
+    if tag == 613 { native.put(db,"account.problem",native.string("")); save(db,"account.token",1.0); redraw(root) }
     if tag == 614 {
         let token = input_text(db,"readwise-token-field")
         if token.is_empty() { native.put(db,"account.problem",native.string("Paste the token from readwise.io/access_token.")); redraw(root); return }
