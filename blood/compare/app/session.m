@@ -50,6 +50,16 @@ static void display(CALayer *l) { [l displayIfNeeded]; for (CALayer *c in l.subl
         if (m.numberOfItems && dice(3)) { NSInteger i = dice((uint32_t)m.numberOfItems); if (m.itemArray[i].enabled && m.itemArray[i].action) [m performActionForItemAtIndex:i]; }
         return YES;
     });
+    // Nothing may reach the screen or take focus: Settings, sheets, popovers, and the window's own buttons all would.
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    for (NSString *show in @[@"makeKeyAndOrderFront:",@"orderFront:",@"orderBack:",@"orderFrontRegardless",@"makeKeyWindow",@"miniaturize:",@"performMiniaturize:",@"zoom:",@"performZoom:",@"toggleFullScreen:"])
+        swap(NSWindow.class,NSSelectorFromString(show),^(id w) {});
+    swap(NSWindow.class,@selector(orderWindow:relativeTo:),^(id w, NSWindowOrderingMode m, NSInteger n) {});
+    swap(NSWindow.class,@selector(addChildWindow:ordered:),^(id w, id c, NSWindowOrderingMode m) {});
+    swap(NSWindow.class,@selector(beginSheet:completionHandler:),^(id w, id s, id then) {});
+    swap(NSAlert.class,@selector(beginSheetModalForWindow:completionHandler:),^(id a, id w, id then) {});
+    swap(NSPopover.class,@selector(showRelativeToRect:ofView:preferredEdge:),^(id p, NSRect r, id v, NSRectEdge e) {});
+    Class theirs = NSClassFromString(@"_NSThemeWidget");
     FILE *log = fopen([env[@"SESSION_LOG"] UTF8String],"w");
     setvbuf(log,NULL,_IOLBF,0);
     void (^act)(id, NSInteger) = ^(id from, NSInteger tag) { [from setTag:tag]; [NSApp sendAction:@selector(act:) to:root from:from]; };
@@ -74,7 +84,7 @@ static void display(CALayer *l) { [l displayIfNeeded]; for (CALayer *c in l.subl
             NSMutableArray *all = [NSMutableArray array];
             NSView *pop = db[@"reader.popoverView"];
             NSView *from = pop && dice(2) ? pop : dice(6) ? frame : db[@"preferences"];
-            every(from,^(NSView *v) { if ([v isKindOfClass:NSControl.class] && ![v isKindOfClass:NSTextField.class] && [(NSControl *)v isEnabled] && [(NSControl *)v action] && [(NSControl *)v target] && ([v tag]!=610 || getenv("SESSION_SYNC"))) [all addObject:v]; });
+            every(from,^(NSView *v) { if ([v isKindOfClass:NSControl.class] && ![v isKindOfClass:NSTextField.class] && [(NSControl *)v isEnabled] && [(NSControl *)v action] && [(NSControl *)v target] && ([v tag]!=610 || getenv("SESSION_SYNC")) && ![v isKindOfClass:theirs]) [all addObject:v]; });
             if (!all.count) return @"nothing";
             NSControl *c = all[dice((uint32_t)all.count)];
             NSString *name = [NSString stringWithFormat:@"press %@ #%ld",c.accessibilityIdentifier ?: @"",(long)c.tag];
@@ -165,10 +175,14 @@ static void display(CALayer *l) { [l displayIfNeeded]; for (CALayer *c in l.subl
             if (held>[worst[what][0] doubleValue]) worst[what] = @[@(held),@(now()-t0),@(i)];
         }
         live(dice(4) ? 4 : dice(120));
+        for (NSWindow *w in NSApp.windows) if (w.visible) { printf("%s showed a window\n",what.UTF8String); fflush(stdout); [w orderOut:nil]; _exit(9); }
         fprintf(log,"  %s, %.1f ms, %.0f MB\n",what.UTF8String,held,footprint());
         if (i%20==0) most = MAX(most,threads());
         if (i%step==0) rest(i);
     }
+    // What AppKit only keeps for a few seconds is gone by now. This is the figure to compare between lengths.
+    live(10000);
+    printf("%6s%10.1f%10.1f%9d\n","quiet",footprint(),heap(),threads());
     printf("most threads %d\n",most);
     NSArray *slow = [worst keysSortedByValueUsingComparator:^(NSArray *a, NSArray *b) { return [b[0] compare:a[0]]; }];
     for (NSString *k in [slow subarrayWithRange:NSMakeRange(0,MIN(8,slow.count))]) printf("%8.1f ms cpu%8.1f ms held  move %-6d %s\n",[worst[k][0] doubleValue],[worst[k][1] doubleValue],[worst[k][2] intValue],k.UTF8String);
