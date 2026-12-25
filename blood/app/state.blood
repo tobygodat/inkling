@@ -68,6 +68,11 @@ test "grab opening, reverse, cancel, fling" {
     assert finish(0.9, 900.0, 390.0, true) == 0.0
 }
 
+/// How much of the tab's mark, or of the page's progress, shows while a finger holds the page.
+priv fn mark_seen(db: native.Obj,t: f64) -> f64 needs { native.Apple } {
+    if value(db,"tab") != 2.0 && value(db,"progressEnabled") == 0.0 { 1.0 } else if t > PAGE_GONE { page_shown(db,t) } else { clamp(1.0-t/PAGE_GONE) }
+}
+
 pub fn travel(root: native.Obj) needs { Library, native.Apple } {
     let db = store(root)
     // One commit for the whole step. From the display's clock there is none
@@ -105,6 +110,7 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
     if compact { bar_travel(root,t) }
     alpha(detail, if compact { page_shown(db,t) } else { t })
     alpha(list, if slide { 1.0 } else if compact { clamp(1.0 - t / PAGE_GONE) } else { 1.0 })
+    if compact && value(db,"reduced") == 1.0 { cover_held(root,t) }
     if compact {
         let line = node(db, "line")
         let mark = 34.0f64
@@ -112,7 +118,9 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
         let slot = dock_slot(db).to_u64()
         let (x,cell) = dock_cell(w,if native.phone() { value(db,"slotCount").to_u64() } else { 4 },slot)
         let center = if native.phone() { x+cell/2.0 } else { (tab.to_f64()+0.5)*w/4.0 }
-        let blend = if tab != 2 && value(db,"progressEnabled") == 0.0 { 0.0 } else { t }
+        // Under Reduce Motion the mark never travels. It fades with the page it belongs to.
+        let still = value(db,"reduced") == 1.0
+        let blend = if tab != 2 && value(db,"progressEnabled") == 0.0 { 0.0 } else if still { if t > PAGE_GONE { 1.0 } else { 0.0 } } else { t }
         let reading = if tab == 2 { 0.0 } else { std.f64.max(6.0,w*progress) }
         let p = if value(db, "paperDark") == 1.0 { native.DARK } else { native.LIGHT }
         let asking = value(db, "asking") == 1.0
@@ -132,7 +140,7 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
                 if t==1.0 && hid!=value(db,"reader.hidden") { }
                 // Ask and a review bring words of their own to the same place, so
                 // the tabs change over at once. The keyboard and a review leave first.
-                else if value(db,"reduced")==1.0 || slid || asking || value(db,"motion.asked")==1.0 || (covered && value(db,"review.active")==2.0) { native.rest(layer,"opacity") }
+                else if value(db,"reduced")==1.0 || slid || asking || value(db,"motion.asked")==1.0 || (covered && (value(db,"review.active")==2.0 || value(db,"writer.covered")>0.0)) { native.rest(layer,"opacity") }
                 else { native.glide(layer,"opacity",sign,0.12,0.0,if covered { 0.0 } else { 0.12 }) }
             }
             save(db,"motion.covered",if covered { 1.0 } else { 0.0 })
@@ -158,7 +166,9 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
         if native.phone() {
             let wash = node(db,"settings.tabWash")
             place(wash,center*(1.0-blend)+reading*blend/2.0-31.0,0.0,62.0,31.0)
-            alpha(wash,if asking { 0.0 } else { 1.0-blend })
+            let seen = if still && !asking { mark_seen(db,t) } else { 1.0 }
+            alpha(line,seen)
+            alpha(wash,if asking { 0.0 } else { (1.0-blend)*seen })
         }
         place(line, if asking { 0.0 } else { (center - mark / 2.0) * (1.0 - blend) + (if tab == 2 { center*blend } else { 0.0 }) }, rail - (if native.phone() { 1.0 } else { 0.0 }), if asking { w } else { mark * (1.0 - blend) + reading * blend }, 3.0)
     }
@@ -244,6 +254,8 @@ pub fn tick(root: native.Obj, link: native.Obj) needs { Library, native.Apple } 
             if goal==1.0 { cover_leaves(root) }
             let seen = if goal==1.0 { page_shown(db,t) } else { clamp(1.0-t/PAGE_GONE) }
             native.settle(native.get(node(db,if goal==1.0 { "detail" } else { "list" }),c"layer"),"opacity",seen-1.0,native.INKLINGMOTION_REDUCEDDURATION)
+            let mark = if (t > PAGE_GONE) == (goal == 1.0) { mark_seen(db,t) } else { 0.0 }
+            for key in ["line","settings.tabWash"] { appear_from(node(db,key),mark) }
         }
         next=goal
     }

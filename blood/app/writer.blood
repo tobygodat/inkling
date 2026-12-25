@@ -427,7 +427,11 @@ pub fn writer_event(root: native.Obj, cmd: native.Obj) needs { Library,native.Ap
             if ended && value(db,"review.focus") != 0.0 { return }
         }
         save(db,"writer.focus",if began { 1.0 } else { 0.0 })
-        if native.phone() { nav_items(db,bar_page(db)) }
+        if native.phone() {
+            // With a keyboard plugged in, none comes up to take the tabs' place.
+            if began { writer_grows(root,0.6) }
+            nav_items(db,bar_page(db))
+        }
         if began && value(db,"writer.prove") == 1.0 {
             save(db,"writer.prove",0.0)
             native.Apple.delayed(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"writerFlush:"),root,0.1)
@@ -442,7 +446,7 @@ pub fn writer_event(root: native.Obj, cmd: native.Obj) needs { Library,native.Ap
     if ended && native.phone() && !composing(editor) { let _ = writer_flush(db) }
     let typed = node(db,"writer.edited") != native.nil()
     if !composing(editor) { style_changes(db) }
-    if native.phone() && !ended { writer_caret(db,if typed { .Typed } else { .Moved }) }
+    if native.phone() && !ended { writer_caret(root,if typed { .Typed } else { .Moved }) }
 }
 
 pub fn writer_replace(db: native.Obj, body: str, external: bool) needs { native.Apple,Library } {
@@ -592,6 +596,10 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     if value(db,"writer.leading") == 0.0 { save(db,"writer.leading",if native.phone() { 1.65 } else { 1.75 }) }
     let side = std.f64.max(if native.phone() { 22.0 } else { 48.0 },(w-(if value(db,"writer.width") == 0.0 { 700.0 } else { value(db,"writer.width") }))/2.0)
     let scroll = node(db,"writer.scroll")
+    // Room first: a taller editor without it would pull the page down and the caret under the keyboard.
+    if native.phone() && h > bounds(editor).h {
+        let _ = native.Apple.rect(editor,native.Apple.sel(c"setContentInset:"),native.frame(0.0,0.0,std.f64.max(value(db,"writer.room"),value(db,"writer.keys")),0.0))
+    }
     place(scroll,0.0,0.0,w,h-(if native.phone() { 0.0 } else { 66.0 }))
     if !native.phone() { page_fade(db,"writer.edge",page,p,w,0.0) }
     native.set(editor,c"setBackgroundColor:",native.color(p.ground))
@@ -839,8 +847,15 @@ pub fn writer_undo(root: native.Obj, notification: native.Obj) needs { native.Ap
     style_changes(db)
 }
 
+/// The draft takes the tabs' place once the keyboard has covered them.
+pub fn writer_grows(root: native.Obj, wait: f64) needs { native.Apple } {
+    save(store(root),"writer.grows",native.Apple.media_time()+wait)
+    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"changed:"),native.nil(),wait)
+}
+
 pub fn writing_immersed(db: native.Obj) -> bool needs { native.Apple } {
-    native.phone() && value(db,"tab") == 2.0 && (value(db,"writer.focus") == 1.0 || value(db,"review.active") == 2.0)
+    if !native.phone() || value(db,"tab") != 2.0 { return false }
+    value(db,"review.active") == 2.0 || (value(db,"writer.focus") == 1.0 && native.Apple.media_time() >= value(db,"writer.grows"))
 }
 
 /// The draft goes down to the foot of the glass while it is written, and to the tabs otherwise.

@@ -8,20 +8,33 @@ pub const CARET_ROOM: f64 = 24.0
 pub fn writer_room(root: native.Obj) needs { native.Apple } {
     let db = store(root)
     let editor = node(db,"writer.editor")
-    let writing = value(db,"writer.focus") == 1.0
-    // The editor ends at the tabs until the keyboard takes their place.
-    let above = if writing { 0.0 } else { bounds(root).h-frame_of(node(db,"detail")).y-bounds(editor).h }
     let covered = value(db,"writer.keys")
-    let room = if covered == 0.0 { 136.0 } else { std.f64.max(0.0,covered-above) }
+    let room = if covered == 0.0 { 136.0 } else { std.f64.max(0.0,covered-writer_above(root)) }
+    // UIKit scrolls a new caret out of the room before the keyboard is there. Only what the page
+    // stands on now is kept until then.
+    if native.phone() && value(db,"writer.focus") == 1.0 && value(db,"writer.covered") == 0.0 && !writing_immersed(db) {
+        let foot = native.Apple.dimensions(editor,native.Apple.sel(c"contentOffset")).h+bounds(editor).h
+        room = std.f64.min(room,std.f64.max(0.0,foot-native.Apple.dimensions(editor,native.Apple.sel(c"contentSize")).h))
+    }
     save(db,"writer.room",room)
     let _ = native.Apple.rect(editor,native.Apple.sel(c"setContentInset:"),native.frame(0.0,0.0,room,0.0))
     let _ = native.Apple.rect(editor,native.Apple.sel(c"setVerticalScrollIndicatorInsets:"),native.frame(0.0,0.0,value(db,"writer.covered"),0.0))
 }
 
+/// The editor ends this far above the foot of the glass: at the tabs, until the keyboard takes their place.
+priv fn writer_above(root: native.Obj) -> f64 needs { native.Apple } {
+    let db = store(root)
+    std.f64.max(0.0,bounds(root).h-frame_of(node(db,"detail")).y-bounds(node(db,"writer.editor")).h)
+}
+
 /// Told before the keyboard moves, so the caret's line comes up with it.
 pub fn writer_keyboard(root: native.Obj, note: native.Obj) needs { native.Apple } {
     let db = store(root)
-    if native.text(native.get(note,c"name")) != "UIKeyboardWillChangeFrameNotification" { return }
+    if native.text(native.get(note,c"name")) != "UIKeyboardWillChangeFrameNotification" {
+        // It has arrived over the tabs, however long the first one took to load.
+        if value(db,"writer.covered") > 0.0 && value(db,"writer.focus") == 1.0 && !writing_immersed(db) { writer_grows(root,0.0) }
+        return
+    }
     let end = node(native.get(note,c"userInfo"),"UIKeyboardFrameEndUserInfoKey")
     if end == native.nil() { return }
     let covered = std.f64.max(0.0,bounds(root).h-native.Apple.bounds(end,native.Apple.sel(c"CGRectValue")).y)
@@ -31,14 +44,17 @@ pub fn writer_keyboard(root: native.Obj, note: native.Obj) needs { native.Apple 
     save(db,"writer.covered",covered)
     save(db,"writer.keys",covered)
     writer_room(root)
-    writer_caret(db,.Covered)
+    // The first keyboard can take so long to load that the wait for none has run out already.
+    if value(db,"motion.covered") == 0.0 { writer_grows(root,1.5) }
+    writer_caret(root,.Covered)
 }
 
 @derive(Copy, Eq) pub enum CaretMove { Typed, Moved, Covered }
 
 /// The page stays where it is as long as the caret's line is in sight. A new line at the edge
 /// takes the page one line on, at once.
-pub fn writer_caret(db: native.Obj, why: CaretMove) needs { native.Apple } {
+pub fn writer_caret(root: native.Obj, why: CaretMove) needs { native.Apple } {
+    let db = store(root)
     let editor = node(db,"writer.editor")
     let covered = value(db,"writer.covered")
     if covered == 0.0 || native.get(editor,c"isTracking").bits() != 0 { return }
@@ -47,7 +63,7 @@ pub fn writer_caret(db: native.Obj, why: CaretMove) needs { native.Apple } {
     let line = native.Apple.text_box(editor,native.Apple.sel(c"caretRectForPosition:"),native.get(selection,c"end"))
     if !(line.h > 0.0 && line.h < 1000.0 && line.y >= 0.0 && line.y < 1e8) { return }
     let top = native.Apple.dimensions(editor,native.Apple.sel(c"contentOffset")).h
-    let edge = top+bounds(editor).h-covered
+    let edge = top+bounds(editor).h+writer_above(root)-covered
     let foot = line.y+line.h
     let next = top
     if foot+(if why == .Moved { 0.0 } else { CARET_ROOM }) > edge { next = top+foot+CARET_ROOM-edge }
