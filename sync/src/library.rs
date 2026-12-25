@@ -191,6 +191,11 @@ pub fn sync(api: &Api, dir: &Path) -> Result<Outcome, Error> {
         match download(api, dir, row, &mut out.problems) {
             Ok(entry) => out.books.push(entry),
             Err(Error::Refused { message, .. } | Error::Local(message)) => out.problems.push(format!("{} didn't come down: {message}", row.title)),
+            // The app records the books that did come, so the next pass goes on from here.
+            Err(Error::Offline) if !out.books.is_empty() => {
+                out.problems.push(format!("Sync stopped before {}: {}", row.title, Error::Offline));
+                return Ok(out);
+            }
             Err(stop) => return Err(stop),
         }
     }
@@ -801,6 +806,50 @@ mod tests {
         assert_eq!(rest.imported[0].title, "Second");
         library.add(&rest.imported[0]).unwrap();
         assert_eq!(library.entries().len(), 2);
+    }
+
+    #[test]
+    fn a_first_sync_cut_short_goes_on_from_the_books_it_has() {
+        use crate::transport::{Response, Transport};
+        use std::sync::Mutex;
+
+        struct DropThirdBook {
+            inner: Fake,
+            fetched: Mutex<Vec<String>>,
+        }
+
+        impl Transport for DropThirdBook {
+            fn send(&self, method: Method, url: &str, headers: &[(&str, &str)], body: Option<(&str, &[u8])>) -> Result<Response, Error> {
+                if method == Method::Get && url.contains("/v1/books/") && url.ends_with("/file") {
+                    let mut fetched = self.fetched.lock().unwrap();
+                    fetched.push(url.to_string());
+                    if fetched.len() == 3 {
+                        return Err(Error::Offline);
+                    }
+                }
+                self.inner.send(method, url, headers, body)
+            }
+        }
+
+        let flaky = DropThirdBook { inner: Fake::memory(), fetched: Mutex::default() };
+        let api = signed_api(&flaky);
+        let (mac, phone) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut source = Library::open(mac.path()).unwrap();
+        for title in ["One", "Two", "Three", "Four"] {
+            source.insert(&book(title)).unwrap();
+        }
+        sync(&api, mac.path()).unwrap();
+
+        let mut library = Library::open(phone.path()).unwrap();
+        for (came, stopped) in [(2, true), (2, false)] {
+            let pass = sync(&api, phone.path()).unwrap();
+            assert_eq!((pass.books.len(), !pass.problems.is_empty()), (came, stopped));
+            for entry in pass.books {
+                library.record(entry).unwrap();
+            }
+        }
+        assert_eq!(library.entries().len(), 4);
+        assert_eq!(flaky.fetched.lock().unwrap().len(), 5, "only the book that was cut off is fetched twice");
     }
 
     #[test]
