@@ -17,6 +17,12 @@ extension PhoneSnapshots {
             count += 1
             let file = String(format: "%02d-%@", count, name)
             try? XCUIScreen.main.screenshot().pngRepresentation.write(to: out.appending(path: "\(file).png"))
+            if ProcessInfo.processInfo.environment["INKLING_DELIGHT_ACCESS"]?.isEmpty == false {
+                // access.m answers from inside the app.
+                try? file.write(to: out.appending(path: "ask"), atomically: true, encoding: .utf8)
+                for _ in 0..<50 where !FileManager.default.fileExists(atPath: out.appending(path: "\(file).tree").path) { usleep(100_000) }
+                try? app.debugDescription.write(to: out.appending(path: "\(file).xcui"), atomically: true, encoding: .utf8)
+            }
             guard let root = try? app.snapshot() else { return }
             func walk(_ node: XCUIElementSnapshot, inside: CGRect) {
                 let seen = node.frame.intersection(inside)
@@ -41,7 +47,12 @@ extension PhoneSnapshots {
             usleep(600_000)
             return true
         }
-        func press(_ id: String) -> Bool { tap(app.buttons[id].firstMatch, id) }
+        // Swift's Search and Cancel have a name and no identifier.
+        let words = ["list-search": "Search", "cancel": "Cancel"]
+        func press(_ id: String) -> Bool {
+            let named = app.buttons[id].firstMatch
+            return tap(named.exists ? named : app.buttons[words[id] ?? id].firstMatch, id)
+        }
         func tab(_ name: String) {
             guard tabs.waitForExistence(timeout: 4) else { notes += "tab \(name): not there\n"; return }
             tabs.buttons[name].tap()

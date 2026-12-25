@@ -1482,6 +1482,10 @@ extension PhoneSnapshots {
         ]
         if let answer = env["INKLING_FAKE_ANSWER"], !answer.isEmpty { app.launchEnvironment["INKLING_FAKE_ANSWER"] = answer }
         if let probe = env["INKLING_PROBE_OUT"] { app.launchEnvironment["INKLING_PROBE_OUT"] = probe }
+        if let probe = env["INKLING_DELIGHT_ACCESS"], !probe.isEmpty {
+            app.launchEnvironment["DYLD_INSERT_LIBRARIES"] = probe
+            app.launchEnvironment["INKLING_ACCESS_DIR"] = env["INKLING_DELIGHT_TOUR"]
+        }
         app.launch()
         return app
     }
