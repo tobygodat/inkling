@@ -33,14 +33,23 @@ extension PhoneSnapshots {
         if link.exists { app.buttons["Cancel"].firstMatch.tap() }
         sheet("filter", app.buttons["filter-unread"])
         app.buttons["open-profile"].firstMatch.tap()
-        if app.buttons["hub-edit-tabs"].waitForExistence(timeout: 5) { sheet("hub-edit-tabs", app.buttons["edit-archive"]) }
+        if app.buttons["hub-edit-tabs"].waitForExistence(timeout: 5) { 
+            sheet("hub-edit-tabs", app.buttons["edit-archive"])
+            app.buttons["profile-sources"].tap()
+            if app.buttons["source-add-readwise"].waitForExistence(timeout: 5) { sheet("source-add-readwise", app.buttons["source-help"]) }
+            app.buttons["BackButton"].firstMatch.tap()
+            usleep(900_000)
+        }
         if app.buttons["edit-archive"].exists { app.buttons["Done"].firstMatch.tap() }
         app.buttons["BackButton"].firstMatch.tap()
         app.buttons["tab-library"].tap()
+        guard row(app, "Walden").waitForExistence(timeout: 5) else { return XCTFail("no Library") }
         row(app, "Walden").tap()
         if app.buttons["appearance"].waitForExistence(timeout: 8) {
             sheet("contents", app.descendants(matching: .any)["PopoverDismissRegion"].firstMatch)
             sheet("appearance", app.buttons["tone-sepia"])
+            app.buttons["listen"].tap()
+            if app.buttons["listening-speed"].waitForExistence(timeout: 5) { sheet("listening-speed", app.buttons["voice-design"]) }
         }
         sheet("ask", app.buttons["ask-close"])
         try notes.write(to: out.appending(path: "keys.txt"), atomically: true, encoding: .utf8)
