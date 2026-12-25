@@ -58,6 +58,8 @@ static NSView *named(NSView *view, NSString *name) {
     point_at(object_getClass(NSEvent.class),@selector(mouseLocation),^NSPoint(id c) { return [stage convertPointToScreen:pointer]; });
     point_at(object_getClass(NSWindow.class),@selector(windowNumberAtPoint:belowWindowWithWindowNumber:),^NSInteger(id c, NSPoint p, NSInteger n) { return stage.windowNumber; });
     point_at(NSApplication.class,@selector(isActive),^BOOL(id a) { return YES; });
+    // A key nobody takes would beep.
+    point_at(NSWindow.class,@selector(noResponderFor:),^(id w, SEL what) {});
     void (^act)(id, NSInteger) = ^(id sender, NSInteger tag) {
         [sender setTag:tag];
         [NSApp sendAction:@selector(act:) to:root from:sender];
@@ -86,6 +88,7 @@ static NSView *named(NSView *view, NSString *name) {
             act([NSButton new],1000+i);
             return;
         }
+        if ([verb isEqual:@"wait"]) return;
         if ([verb isEqual:@"tab"]) { [stage selectNextKeyView:nil]; return; }
         if ([verb isEqual:@"key"]) {
             unichar c = [part[1] integerValue]==125 ? NSDownArrowFunctionKey : NSUpArrowFunctionKey;
