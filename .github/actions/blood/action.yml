@@ -1,0 +1,42 @@
+name: Blood
+description: >-
+  Installs the pinned Blood compiler and restores its build store, so only changed code is compiled.
+inputs:
+  store:
+    description: Names this job's store. Jobs that build different things keep different stores.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install Blood 0.0.19
+      shell: bash
+      run: |
+        set -euo pipefail
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          macOS-ARM64) build=macos-arm64 sum=7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128 ;;
+          Linux-X64) build=linux-x86_64 sum=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8 ;;
+          *) echo "No pinned Blood for $RUNNER_OS-$RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+        file="$RUNNER_TEMP/blood.tar.gz" home="$HOME/.blood/toolchains/v0.0.19"
+        curl -fsSL --retry 3 -o "$file" "https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-$build.tar.gz"
+        echo "$sum  $file" | shasum -a 256 -c -
+        mkdir -p "$home" "$HOME/.blood/bin"
+        tar xzf "$file" -C "$home"
+        ln -s toolchains/v0.0.19 "$HOME/.blood/default"
+        ln -s ../default/blood "$HOME/.blood/bin/blood"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+    # A run starts from the newest store of its branch, or of blood-main, and saves its own.
+    - uses: actions/cache@v6
+      with:
+        path: |
+          blood/.blood
+          blood/out/test/*.db
+          blood/speech/.ort
+        key: blood-${{ inputs.store }}-${{ runner.os }}-0.0.19-${{ github.sha }}
+        restore-keys: blood-${{ inputs.store }}-${{ runner.os }}-0.0.19-
+
+    - name: Fetch packages
+      shell: bash
+      working-directory: blood
+      run: blood pkg fetch

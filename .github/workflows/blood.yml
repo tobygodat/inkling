@@ -1,0 +1,91 @@
+name: Blood
+
+on:
+  pull_request:
+    branches: [blood-main]
+  push:
+    branches: [blood-main]
+
+permissions:
+  contents: read
+
+# A newer push to a PR replaces its run. Each push to blood-main finishes, so its store is saved.
+concurrency:
+  group: blood-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: blood
+
+jobs:
+  probe:
+    name: Linux probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/blood
+        with:
+          store: linux
+      - run: time blood check
+      - run: time blood lint
+      - run: |
+          for p in core books markup sources server html feeds importing sync mcp host rendering pdftext share; do
+            s=$SECONDS; if timeout 240 blood --db "out/test/$p.db" test "$p" >"$p.log" 2>&1; then r=ok; else r=FAIL; fi
+            echo "PROBE $p $r $((SECONDS-s))s $(grep picked= "$p.log" | tail -1)"; [ $r = ok ] || tail -5 "$p.log" | cut -c1-300
+          done
+
+  mac:
+    name: Mac app and tests
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/blood
+        with:
+          store: mac
+      - uses: ./.github/actions/fixtures
+      - run: ../books/fetch-fixtures.sh
+      - run: time ./test.sh
+      - run: time ./build.sh mac
+      - run: time OUT="$RUNNER_TEMP/snap" app/snap.sh mac
+      - run: du -sh .blood out/test
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: blood-mac
+          path: ${{ runner.temp }}/snap
+          if-no-files-found: ignore
+          retention-days: 7
+
+  iphone:
+    name: iPhone app
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/blood
+        with:
+          store: iphone
+      - run: time ./build.sh sim
+      - run: time ./build.sh device
+      - run: du -sh .blood
+
+  server:
+    name: Server
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/blood
+        with:
+          store: server
+      - uses: oven-sh/setup-bun@v2
+      - run: rustup toolchain install 1.99.1 --profile minimal
+      - run: bun install --frozen-lockfile
+        working-directory: blood/server
+      - run: bun run check && bun run lint
+        working-directory: blood/server
+      - run: time bun run test
+        working-directory: blood/server
