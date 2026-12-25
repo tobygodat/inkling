@@ -2,6 +2,7 @@
  * Matches ffi/src/kokoro.rs's session and run options, but for the Mac's threads.
  */
 #include <TargetConditionals.h>
+#include <stdatomic.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -258,6 +259,8 @@ void ink_ort_stop(int32_t stop) {
 /* The app is about to exit. A running take ends within milliseconds; a model being loaded, within
  * a third of a second. Whatever asks for the voice after this waits for the end. */
 void ink_ort_quit(void) {
+    static atomic_flag asked = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&asked)) return; /* A second notice would wait on itself. */
     ink_ort_stop(1);
     pthread_mutex_lock(&g_busy);
 }
