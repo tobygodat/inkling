@@ -299,6 +299,35 @@ test "a piece of the text is found in any case" {
     assert checked >= 150
 }
 
+/// A folder whose books can't be looked up one by one, which reads the whole index each time.
+priv layer NoLookups: mcp.Store needs { mcp.Store } {
+    fn books() -> Vec<books.library.Entry> fails { mcp.StoreError } { mcp.Store.books()? }
+    fn book(_id: books.book.BookId) -> books.book.Book fails { mcp.StoreError } {
+        fail mcp.StoreError { kind: .Other, message: "looked up again" }
+    }
+    fn listed(entry: books.library.Entry) -> books.book.Book fails { mcp.StoreError } { mcp.Store.listed(entry)? }
+    fn highlights(id: books.book.BookId) -> Vec<books.highlights.Highlight> fails { mcp.StoreError } { mcp.Store.highlights(id)? }
+    fn documents() -> Vec<core.documents.Document> fails { mcp.StoreError } { mcp.Store.documents()? }
+    fn document(id: str) -> str fails { mcp.StoreError } { mcp.Store.document(id)? }
+    fn draft() -> str fails { mcp.StoreError } { mcp.Store.draft()? }
+}
+
+test "a search reads the books it listed without looking each one up, and an id from an agent is still looked up" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let id = setup_library("/data")?
+        // Stored but not listed, so no agent can name it.
+        std.sys.write_text("/data/library/books/stray.json", std.sys.Fs.read_text("/data/library/books/$id.json")?)?
+        provide { mcp.Folder("/data") } {
+            assert result_is_error(call_tool_json("read_book", "{\"book_id\":\"stray\"}")?)
+            provide { NoLookups } {
+                let hits = result_text(call_tool_json("search_library", "{\"query\":\"indistinguishable\"}")?)?
+                assert std.json.Cursor.new(hits).index(0)?.field("book_id")?.as_str()? == id
+                assert result_is_error(call_tool_json("read_book", "{\"book_id\":\"$id\"}")?)
+            }
+        }
+    }
+}
+
 test "hostile or damaged library files return errors without trapping or writing" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         let dir = "/hostile"

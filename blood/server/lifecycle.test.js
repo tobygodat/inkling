@@ -119,6 +119,15 @@ it("rejects private redirects before the second fetch",async()=>{
   expect(seen).toEqual(["https://example.com/"])
 })
 
+it("lists only the imports still waiting, and every book",()=>{
+  const [op,,statements]=transition(wasm,{kind:"sync",method:"GET",path:"/v1/library",scope:["sync"]})
+  expect(op).toBe("batch")
+  const [books,inbox,incoming]=statements.map(([sql])=>sql)
+  expect(books).not.toContain("WHERE")
+  expect(inbox).toContain("FROM inbox WHERE state = 'waiting'")
+  expect(incoming).toContain("FROM incoming WHERE state = 'waiting'")
+})
+
 it("only validates IDs after matching a sync route",()=>{
   for(const path of ["/v1/books/bad/unknown","/v1/books/bad","/v1/incoming/bad","/v1/books/bad/images/"]) {
     const [op,,[status]]=transition(wasm,{...request("x"),method:"GET",path})

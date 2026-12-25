@@ -46,12 +46,43 @@ priv fn pack_senders(job: native.Obj, list: sync.NewsletterSenders) needs { nati
     save(job,"account.sendersFull",if list.full { 1.0 } else { 0.0 })
 }
 
+/// The access token passes from one job's client to the next through memory: it is never saved,
+/// logged or put in the Keychain.
+priv fn pass_access(from: native.Obj,to: native.Obj) needs { native.Apple } {
+    if node(from,"account.access") == native.nil() { forget(to,"account.access") } else { native.put(to,"account.access",node(from,"account.access")) }
+}
+priv fn kept_access(job: native.Obj) -> Option<sync.Access> needs { native.Apple } {
+    let kept = node(job,"account.access")
+    if kept == native.nil() { return .None }
+    .Some(sync.Access { client_id: native.text(node(kept,"client")),token: native.text(node(kept,"token")),until: value(kept,"until").to_u64() })
+}
+priv fn keep_access(job: native.Obj,access: Option<sync.Access>) needs { native.Apple } {
+    let .Some(a) = access else { forget(job,"account.access"); return }
+    let kept = native.make(c"NSMutableDictionary")
+    native.put(kept,"client",native.string(a.client_id))
+    native.put(kept,"token",native.string(a.token))
+    save(kept,"until",a.until.to_f64())
+    native.put(job,"account.access",kept)
+}
+
 priv fn perform(job: native.Obj) needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, host.Random, host.Hash, host.Secrets, sync.Transport, books.import.ArticleParser, books.import.PdfParser, books.import.ImageFetcher, Events } fails { sync.ClientError } {
-    let op = native.text(node(job,"account.op"))
     let dir = directory(job)
-    let input = native.text(node(job,"account.input"))
     let client = sync.SyncClient.open_with_server(dir,if native.phone() { "phone" } else { "mac" },if isolated() { sync.FAKE_SERVER } else { sync.SERVER },isolated())
-    if op == "out" { client.sign_out()?; return }
+    client.access = kept_access(job)
+    let done = try work(job,mut client)
+    keep_access(job,client.access)
+    if done? is .Some(pending) {
+        // A shared Blood box crosses the dispatch queue once. Never box credentials in NSNumber.
+        let handle = std.hot.box_new_shared(Delivery { client, pending })
+        native.put(job,"account.delivery",native.send(native.Apple.cls(c"NSNumber"),c"numberWithUnsignedLongLong:",native.num(handle)))
+    }
+}
+
+/// Does what the job asks of the server. Only a sync has something for the main thread to apply.
+priv fn work(job: native.Obj,mut client: sync.SyncClient) -> Option<sync.PendingSync> needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, host.Random, host.Hash, host.Secrets, sync.Transport, books.import.ArticleParser, books.import.PdfParser, books.import.ImageFetcher, Events } fails { sync.ClientError } {
+    let op = native.text(node(job,"account.op"))
+    let input = native.text(node(job,"account.input"))
+    if op == "out" { client.sign_out()?; return .None }
     if op == "in" {
         if !client.headless && !native.phone() {
             let session = client.begin_loopback_sign_in("Inkling for Mac")?
@@ -68,7 +99,7 @@ priv fn perform(job: native.Obj) needs { native.Apple, std.sys.Fs, std.sys.Clock
     if op == "connect" || op == "disconnect" {
         let connected = if op == "connect" { client.connect_readwise(input)? } else { client.disconnect_readwise()? }
         save(job,"account.connected",if connected { 1.0 } else { 0.0 })
-        return
+        return .None
     }
     if op == "follow" { let _ = client.follow_feed(input)? }
     if op == "unfollow" { client.unfollow_feed(input)? }
@@ -83,17 +114,17 @@ priv fn perform(job: native.Obj) needs { native.Apple, std.sys.Fs, std.sys.Clock
             native.set(feeds,c"addObject:",item)
         }
         native.put(job,"account.feeds",feeds)
-        return
+        return .None
     }
     if op == "senders" {
         pack_senders(job,client.newsletter_senders()?)
-        return
+        return .None
     }
     if op == "approve" || op == "block" {
         let (verified,address) = parse_decide_input(input)
         let target = sync.NewsletterSender { address,verified,name: "",state: sync.SenderState.Waiting,letters: 0u32,subject: .None }
         pack_senders(job,client.decide_sender(target,op == "approve")?)
-        return
+        return .None
     }
     let settled = node(job,"account.settled")
     for i in 0u64..native.get(settled,c"count").bits() {
@@ -102,9 +133,7 @@ priv fn perform(job: native.Obj) needs { native.Apple, std.sys.Fs, std.sys.Clock
     }
     let pending = client.fetch()?
     if (try client.newsletter_senders()) is .Ok(list) { pack_senders(job,list) }
-    // A shared Blood box crosses the dispatch queue once. Never box credentials in NSNumber.
-    let handle = std.hot.box_new_shared(Delivery { client, pending })
-    native.put(job,"account.delivery",native.send(native.Apple.cls(c"NSNumber"),c"numberWithUnsignedLongLong:",native.num(handle)))
+    .Some(pending)
 }
 
 @c_fn("ink_account_worker")
@@ -179,6 +208,7 @@ pub fn landed(move job: native.Obj) {
         forget(db,"account.now")
         let expired = value(job,"account.expired") != 0.0
         save(db,"account.signed",if expired { 0.0 } else { value(job,"account.signed") })
+        pass_access(job,db)
         if node(job,"account.delivery") != native.nil() {
             let handle = native.get(node(job,"account.delivery"),c"unsignedLongLongValue").bits()
             let d: Delivery = std.hot.box_into_inner(handle)
@@ -199,14 +229,16 @@ pub fn landed(move job: native.Obj) {
             }
         }
         let error = node(job,"account.error")
+        if error == native.nil() && (op == "sync" || op == "in") { save(db,"account.synced",wall()) }
         let deciding = op == "approve" || op == "block"
         if deciding { save(db,"account.senderBusy",0.0) }
         if expired || op == "sync" || op == "in" || op == "out" {
             save(db,"account.stopped",if expired || (error != native.nil() && (op == "sync" || signed_in(db))) { 1.0 } else { 0.0 })
         }
         if !signed_in(db) {
+            forget(db,"account.access")
             if !isolated() { let _ = native.get(node(db,"sources.repairTask"),c"cancel") }
-            for key in ["account.connected","account.token","account.copied","account.agents","account.due","account.sendersFull","account.senderBusy","account.feedsLoading"] { save(db,key,0.0) }
+            for key in ["account.connected","account.token","account.copied","account.agents","account.due","account.placeDue","account.synced","account.sendersFull","account.senderBusy","account.feedsLoading"] { save(db,key,0.0) }
             text(node(db,"settings.readwise-token-field"),native.string(""))
             native.put(db,"account.feeds",native.make(c"NSArray"))
             native.put(db,"account.senders",native.make(c"NSArray"))
@@ -252,6 +284,7 @@ pub fn landed(move job: native.Obj) {
             account_job(root,native.text(node(next,"account.op")),native.text(node(next,"account.input")))
         } else if op == "in" && signed_in(db) { account_job(root,"feeds","") }
         else if value(db,"account.again") > 0.0 { save(db,"account.again",0.0); account_job(root,"sync","") }
+        if value(db,"account.busy") == 0.0 { end_time(db) }
         finish_pull(root)
         refresh(root,false)
         let current = route(root)
@@ -288,12 +321,14 @@ pub fn account_job(root: native.Obj, op: str, input: str) needs { native.Apple, 
     save(db,"account.busy",1.0)
     save(db,"account.syncing",if op == "sync" { 1.0 } else { 0.0 })
     native.put(db,"account.now",native.string(op))
-    if op == "sync" { remember(db) }
+    // This pass takes the place along.
+    if op == "sync" { remember(db); save(db,"account.placeDue",0.0) }
     let job = native.make(c"NSMutableDictionary")
     native.put(job,"root",root)
     for key in ["directory","account.keys","account.settled"] {
         if node(db,key) != native.nil() { native.put(job,key,node(db,key)) }
     }
+    pass_access(db,job)
     save(job,"account.senderDecisions",value(db,"account.senderDecisions"))
     native.put(job,"account.op",native.string(op))
     native.put(job,"account.input",native.string(input))
@@ -313,7 +348,47 @@ pub fn account_doing(db: native.Obj,ops: [str]) -> bool needs { native.Apple } {
 }
 
 pub fn sync_soon(db: native.Obj) needs { native.Apple } {
-    if signed_in(db) { save(db,"account.due",native.Apple.d(native.Apple.cls(c"NSDate"),native.Apple.sel(c"timeIntervalSinceReferenceDate"))+3.0) }
+    if signed_in(db) { save(db,"account.due",wall()+3.0) }
+}
+/// Reading moves the place at every pause, and each sync reads every document and highlight, so the
+/// places of half a minute go up together.
+pub fn place_soon(db: native.Obj) needs { native.Apple } {
+    if signed_in(db) && value(db,"account.placeDue") == 0.0 { save(db,"account.placeDue",wall()+30.0) }
+}
+/// Sends a place still waiting to go before iOS suspends the app.
+pub fn place_now(root: native.Obj) needs { native.Apple, Events, Library } {
+    let db = store(root)
+    remember(db)
+    if value(db,"account.placeDue") == 0.0 { return }
+    account_job(root,"sync","")
+    if !native.phone() || value(db,"account.busy") == 0.0 || value(db,"account.time") != 0.0 { return }
+    // Without time to finish, iOS stops the sync partway and it looks failed on the way back.
+    let ended = native.Apple.auto(native.Apple.paint_block(db,Events.account_time_up()))
+    save(db,"account.time",native.msg_two(native.get(native.Apple.cls(c"UIApplication"),c"sharedApplication"),native.Apple.sel(c"beginBackgroundTaskWithName:expirationHandler:"),native.string("Send reading place"),ended).bits().to_f64())
+}
+priv fn end_time(db: native.Obj) needs { native.Apple } {
+    let task = value(db,"account.time").to_u64()
+    if task == 0 { return }
+    save(db,"account.time",0.0)
+    native.set(native.get(native.Apple.cls(c"UIApplication"),c"sharedApplication"),c"endBackgroundTask:",native.num(task))
+}
+@c_fn("ink_account_time_up")
+pub fn account_time_up(move db: native.Obj) {
+    provide { native.Apple } { end_time(db) }
+}
+priv fn wall() -> f64 needs { native.Apple } {
+    native.Apple.d(native.Apple.cls(c"NSDate"),native.Apple.sel(c"timeIntervalSinceReferenceDate"))
+}
+
+/// Whether to sync at `now`. Coming back to the app isn't worth a sync while one runs or within 15
+/// seconds of the last, and iPhone says so twice each time. A place goes once the reader leaves its page.
+priv fn sync_due(db: native.Obj,now: f64,launch: bool) -> bool needs { native.Apple } {
+    let since = now-value(db,"account.synced")
+    let fresh = value(db,"account.syncing") > 0.0 || (since >= 0.0 && since < 15.0)
+    let due = value(db,"account.due")
+    let place = value(db,"account.placeDue")
+    let reading = value(db,"target") > 0.0 && value(db,"tab") != 2.0
+    (launch && !fresh) || now >= value(db,"account.poll") || (due > 0.0 && now >= due) || (place > 0.0 && (now >= place || !reading))
 }
 
 pub fn start_account(root: native.Obj) needs { native.Apple, Events, Library } {
@@ -336,13 +411,13 @@ pub fn start_account(root: native.Obj) needs { native.Apple, Events, Library } {
 
 pub fn account_tick(root: native.Obj, launch: bool) needs { native.Apple, Events, Library } {
     let db = store(root)
-    let now = native.Apple.d(native.Apple.cls(c"NSDate"),native.Apple.sel(c"timeIntervalSinceReferenceDate"))
-    let due = value(db,"account.due")
+    let now = wall()
     show_failure(root)
     if launch { schedule_finish(root) }
     if launch && native.phone() { request_import(root,if share_enabled() { "receive" } else { "automatic" }) }
-    if launch || now >= value(db,"account.poll") || (due > 0.0 && now >= due) {
+    if sync_due(db,now,launch) {
         save(db,"account.due",0.0)
+        save(db,"account.placeDue",0.0)
         save(db,"account.poll",now+300.0)
         account_job(root,"sync","")
     }

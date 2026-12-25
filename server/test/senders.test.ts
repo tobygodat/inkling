@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import worker, { PURGE_CRON } from "../src/index";
 import { isVerified } from "../src/mail-proof";
 import { hold } from "../src/senders";
-import { checked, decide, deliver, inbox, letter, sender, senders, syncToken } from "./mail";
+import { checked, decide, deliver, inbox, letIn, letter, sender, senders, syncToken } from "./mail";
 import { bearer, call } from "./signin";
 
 const from = (value = "Ana <ana@shore.example>") => ({ key: "from", value });
@@ -143,10 +143,8 @@ describe("senders waiting for the owner", () => {
     const send = (store: Pick<KVNamespace, "put">) =>
       worker.email(letter(address, "Kept", checked("store.example"), { id: "<kept@store.example>" }).message, { ...env, FILES: { ...env.FILES, ...store } });
 
-    const kept = async () => (await inbox(token)).filter((i) => i.title === "Kept");
-
     await expect(send({ put: () => Promise.reject(new Error("No writes left today.")) })).rejects.toThrow("No writes left");
-    expect(await kept()).toMatchObject([{ state: "failed" }]);
+    expect(await letIn("Kept")).toMatchObject([{ state: "failed" }]);
 
     // The copy sent again is slow to store, and a device has another by the time it is.
     await send({
@@ -154,7 +152,8 @@ describe("senders waiting for the owner", () => {
         await env.DB.prepare("UPDATE incoming SET state = 'imported' WHERE title = 'Kept'").run();
       },
     });
-    expect(await kept()).toMatchObject([{ state: "imported" }]);
+    expect(await letIn("Kept")).toMatchObject([{ state: "imported" }]);
+    expect((await inbox(token)).map((i) => i.title)).not.toContain("Kept");
   });
 
   it("doesn't keep a letter waiting for a decision just made", async () => {
@@ -241,17 +240,16 @@ describe("senders waiting for the owner", () => {
     const address = "old@plain.example";
     await deliver(letter(address, "Plain", "").message);
     await decide(token, address, "approved", false);
-    const today = async () => (await inbox(token)).length;
 
     // Letters that arrive together can't pass the limit together, and those turned away cost no writes to FILES.
-    const [had, stored] = [await today(), await files()];
+    const [had, stored] = [(await letIn()).length, await files()];
     const burst = await Promise.allSettled(Array.from({ length: 60 }, (_, n) => deliver(letter(address, `Plain ${n}`, "").message)));
     expect(burst.filter((sent) => sent.status === "fulfilled")).toHaveLength(50 - had);
-    expect(await today()).toBe(50);
+    expect((await letIn()).length).toBe(50);
     expect((await files()) - stored).toBe(50 - had);
     // Once it can be verified, it is the same sender and there is no limit.
     await deliver(letter(address, "Verified now", checked("plain.example")).message);
-    expect(await today()).toBe(51);
+    expect((await letIn()).length).toBe(51);
   }, 60_000);
 
   it("turns down a decision it can't read", async () => {

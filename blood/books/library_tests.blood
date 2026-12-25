@@ -407,7 +407,8 @@ test "articles without an icon ask each site once and change nothing else" {
         let read0 = lib.load(plain)?
         let read1 = lib.load(salt)?
         let read2 = lib.load(tide)?
-        assert !lib.share_icons()?
+        let sites: Map<str, Option<str>> = Map.new()
+        assert !lib.share_icons(mut sites)?
         assert lib.unfinished() == [(tide.clone(), url2), (plain.clone(), url0)]
 
         let asked = std.sync.Shared.new_mutex(Vec.new<str>())
@@ -419,7 +420,7 @@ test "articles without an icon ask each site once and change nothing else" {
         let asked_urls = std.sync.Shared.with_mutex(asked) { mut list => list.clone() }
         assert asked_urls == ["https://www.shore.example/mark.png"]
         let _ = lib.add(got)?
-        assert lib.share_icons()?
+        assert lib.share_icons(mut sites)?
         let nothing = books.library.finish_article(lib.dir(), plain, "")?
         let _ = lib.add(nothing)?
         assert lib.unfinished().is_empty()
@@ -543,7 +544,7 @@ test "take_position rejects equal timestamp, record tie-breaks newest first, and
         let prep_new = books.library.Prepared.of(a_new)
         prep_new.icon = p_new
         let _ = lib.add(prep_new)?
-        assert lib.share_icons()?
+        assert lib.share_icons(mut Map.new<str, Option<str>>())?
         let .Some(dst_entry) = lib.entry(a_dst.id) else { assert false; return }
         assert dst_entry.icon == .Some("images/${a_dst.id.value}/icon.jpg")
 
@@ -605,6 +606,35 @@ test "failed index save rolls back in-memory entry and failed write_atomic leave
         }
         tmp.close()?
         assert ok
+    }
+}
+
+priv fn held_article(n: u64) -> books.library.Prepared {
+    books.library.Prepared { id: books.book.BookId.new("held$n"), title: "Held $n", format: .Article, chapters: 1 }
+}
+
+test "held changes write the index once, and none is listed that could not be saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let lib = books.library.Library.open("/data")?
+        let before = lib.hold()
+        for n in 0u64..3 { let _ = lib.add(held_article(n))? }
+        assert lib.entries().len == 3 && books.library.Library.open("/data")?.entries().len == 0
+        lib.commit(move before)?
+        assert books.library.Library.open("/data")?.entries().len == 3
+        // Nothing is held any more.
+        let _ = lib.add(held_article(3))?
+        assert books.library.Library.open("/data")?.entries().len == 4
+
+        // Something in the index's place refuses the write.
+        std.sys.Fs.remove("/data/library.json")?
+        std.sys.Fs.make_dir_all("/data/library.json/in the way")?
+        let kept = lib.hold()
+        let _ = lib.add(held_article(4))?
+        assert (try lib.commit(move kept)) is .Err(_)
+        assert lib.entries().len == 4
+        // With nothing changed there is nothing to write.
+        let same = lib.hold()
+        lib.commit(move same)?
     }
 }
 

@@ -81,14 +81,17 @@ describe("Readwise", () => {
     expect((await call("/readwise/webhook", { method: "POST", body: "{}" })).status).not.toBe(200);
     await poll(env);
     await vi.waitFor(async () => {
-      const library = await (await call("/v1/library", bearer(token!))).json<{ inbox: { readwise_id: string; state: string }[] }>();
-      expect(Object.fromEntries(library.inbox.map((i) => [i.readwise_id, i.state]))).toEqual({ epub1: "waiting", huge1: "too_large" });
+      const kept = await env.DB.prepare("SELECT readwise_id, state FROM inbox").all<{ readwise_id: string; state: string }>();
+      expect(Object.fromEntries(kept.results.map((i) => [i.readwise_id, i.state]))).toEqual({ epub1: "waiting", huge1: "too_large" });
     });
+    const waiting = async () => (await (await call("/v1/library", bearer(token!))).json<{ inbox: { readwise_id: string }[] }>()).inbox.map((i) => i.readwise_id);
+    expect(await waiting()).toEqual(["epub1"]);
 
     expect(await (await call("/v1/inbox/epub1/file", bearer(token!))).text()).toBe("epub-bytes!");
     const settled = await call("/v1/inbox/epub1", bearer(token!, { method: "POST", body: JSON.stringify({ state: "imported", book_id: "cd".repeat(32) }) }));
     expect(settled.status).toBe(200);
     expect((await call("/v1/inbox/epub1/file", bearer(token!))).status).toBe(404);
+    expect(await waiting()).toEqual([]);
   });
 
   it("passes over documents saved before the link", async () => {

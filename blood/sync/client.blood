@@ -109,6 +109,9 @@ pub struct SyncClient {
     pub state: DocState
     /// Imports `library.json` lists that the server still has to hear about, in the next `fetch`.
     pub settled: Vec<Settled> = []
+    /// The access token in use, so a sync doesn't sign in again for each call. Whoever opens a new
+    /// client for the next one passes it on. It is never written down.
+    pub access: Option<Access> = .None
     pub headless: bool
 }
 
@@ -235,7 +238,8 @@ pub fn SyncClient.wait_and_finish_loopback(_c: SyncClient, move session: SignInS
 }
 
 /// Removes the server sign-in from the Keychain (or memory in headless runs).
-pub fn SyncClient.sign_out(_c: SyncClient) needs { host.Secrets } fails { ClientError } {
+pub fn SyncClient.sign_out(mut c: SyncClient) needs { host.Secrets } fails { ClientError } {
+    c.access = .None
     try {
         core.store.Secret.ServerSignIn.remove()?
     } catch {
@@ -245,7 +249,7 @@ pub fn SyncClient.sign_out(_c: SyncClient) needs { host.Secrets } fails { Client
 
 priv fn save_rotated(sign_in: SignIn) needs { host.Secrets } {
     if SignIn.load() is .Some(kept) {
-        if kept != sign_in && kept.client_id == sign_in.client_id {
+        if kept.refresh_token != sign_in.refresh_token && kept.client_id == sign_in.client_id {
             let _ = try sign_in.save()
         }
     }
@@ -261,18 +265,20 @@ priv fn has_settled_in(list: [Settled], target: Settled) -> bool {
 /// Runs one sync pass off the main thread without touching the app's live index or open document.
 /// Signed out, nothing leaves the device.
 pub fn SyncClient.fetch(mut c: SyncClient) -> PendingSync needs { Transport, host.Secrets, host.Hash, std.sys.Random, books.import.PdfParser, books.import.ArticleParser, books.import.ImageFetcher, std.sys.Fs, std.sys.Clock } fails { ClientError } {
-    let .Some(sign_in) = SignIn.load() else {
-        fail ClientError.SignedOut
-    }
+    let sign_in = signed_in(c)?
+    let kept_access = sign_in.access is .Some(_)
     let to_settle = c.settled.clone()
-    let synced = try {
-        run(mut sign_in, mut c.state, c.data_dir, to_settle.view_of())?
-    } catch {
-        Error.SignedOut => {
-            let _ = try core.store.Secret.ServerSignIn.remove()
-            fail ClientError.SignedOut
-        }
-        e => {
+    let ran = try run(mut sign_in, mut c.state, c.data_dir, to_settle.view_of())
+    if ran is .Err(Error.SignedOut) {
+        access_refused(mut c, kept_access)?
+        sign_in = signed_in(c)?
+        ran = try run(mut sign_in, mut c.state, c.data_dir, to_settle.view_of())
+        if ran is .Err(Error.SignedOut) { access_refused(mut c, false)? }
+    }
+    c.access = sign_in.access.clone()
+    let synced = match move ran {
+        .Ok(done) => done
+        .Err(e) => {
             save_rotated(sign_in)
             fail map_sync_error(e)
         }
@@ -388,6 +394,24 @@ pub fn SyncClient.apply_library(
         fail ClientError.Sync { message: "That sync was already applied." }
     }
 
+    // One index write for the whole pass: each one writes every entry in the library.
+    let before = library.hold()
+    let recorded = try record_library(move synced, mut library)
+    let saved = try library.commit(move before)
+    let (report, settled) = recorded?
+    if saved is .Err(e) { fail ClientError.Io { message: io_err_msg(e) } }
+    for item in move settled {
+        c.settled.push(item)
+    }
+    report
+}
+
+/// Puts what a sync brought into `library`. Also returns what the server is to be told, once the
+/// index is saved.
+priv fn record_library(
+    move synced: Synced,
+    mut library: books.library.Library,
+) -> (SyncReport, Vec<Settled>) needs { host.Hash, std.sys.Fs, std.sys.Clock } fails { ClientError } {
     let books_added: u32 = 0u32
     let positions_updated: u32 = 0u32
     let highlights_updated: u32 = 0u32
@@ -459,11 +483,8 @@ pub fn SyncClient.apply_library(
         }
         imported_count += 1u32
     }
-    for item in move synced.library.settled {
-        c.settled.push(item)
-    }
 
-    SyncReport {
+    let report = SyncReport {
         touched_docs: [],
         imported_count,
         artwork_updated,
@@ -473,66 +494,82 @@ pub fn SyncClient.apply_library(
         readwise_connected: synced.readwise,
         problems,
     }
+    (report, synced.library.settled)
 }
 
-priv fn with_sign_in<T: std.Clone>(op: (mut SignIn) -> Result<T, Error> from {}) -> T needs { host.Secrets } fails { ClientError } {
+/// This device's sign-in, with the access token kept from earlier calls if it is that sign-in's.
+priv fn signed_in(c: SyncClient) -> SignIn needs { host.Secrets } fails { ClientError } {
     let .Some(sign_in) = SignIn.load() else {
         fail ClientError.SignedOut
     }
-    let res = op(mut sign_in)
-    match res {
-        .Ok(value) => {
-            save_rotated(sign_in)
-            value.clone()
+    if c.access is .Some(a) && a.client_id == sign_in.client_id { sign_in.access = .Some(a.clone()) }
+    sign_in
+}
+
+/// What a refused call means. The server can end an access token early, so a kept one is given up
+/// and the call made again; without one, the sign-in itself has ended.
+priv fn access_refused(mut c: SyncClient, kept: bool) needs { host.Secrets } fails { ClientError } {
+    c.access = .None
+    if kept { return }
+    let _ = try core.store.Secret.ServerSignIn.remove()
+    fail ClientError.SignedOut
+}
+
+priv fn with_sign_in<T: std.Clone>(mut c: SyncClient, op: (mut SignIn) -> Result<T, Error> from {}) -> T needs { host.Secrets } fails { ClientError } {
+    loop {
+        let sign_in = signed_in(c)?
+        let kept = sign_in.access is .Some(_)
+        let res = op(mut sign_in)
+        if res is .Err(Error.SignedOut) {
+            access_refused(mut c, kept)?
+            continue
         }
-        .Err(Error.SignedOut) => {
-            let _ = try core.store.Secret.ServerSignIn.remove()
-            fail ClientError.SignedOut
-        }
-        .Err(e) => {
-            save_rotated(sign_in)
-            fail map_sync_error(e)
+        c.access = sign_in.access.clone()
+        save_rotated(sign_in)
+        match res {
+            .Ok(value) => return value.clone()
+            .Err(e) => fail map_sync_error(e)
         }
     }
 }
 
 /// Sends the Readwise access token directly to the server and never stores it on this device.
-pub fn SyncClient.connect_readwise(_c: SyncClient, token: str) -> bool needs { Transport, host.Secrets } fails { ClientError } {
-    with_sign_in { mut sign_in => try sync.readwise(mut sign_in, .Some(token.clone())) }?
+pub fn SyncClient.connect_readwise(mut c: SyncClient, token: str) -> bool needs { Transport, host.Secrets, std.sys.Clock } fails { ClientError } {
+    with_sign_in(mut c) { mut sign_in => try sync.readwise(mut sign_in, .Some(token.clone())) }?
 }
 
 /// Disconnects Readwise on the server.
-pub fn SyncClient.disconnect_readwise(_c: SyncClient) -> bool needs { Transport, host.Secrets } fails { ClientError } {
-    with_sign_in { mut sign_in => try sync.readwise(mut sign_in, .None) }?
+pub fn SyncClient.disconnect_readwise(mut c: SyncClient) -> bool needs { Transport, host.Secrets, std.sys.Clock } fails { ClientError } {
+    with_sign_in(mut c) { mut sign_in => try sync.readwise(mut sign_in, .None) }?
 }
 
 /// Lists RSS and Atom feeds followed on the server.
-pub fn SyncClient.feeds(_c: SyncClient) -> Vec<Feed> needs { Transport, host.Secrets } fails { ClientError } {
-    with_sign_in { mut sign_in => try sync.feeds(mut sign_in) }?
+pub fn SyncClient.feeds(mut c: SyncClient) -> Vec<Feed> needs { Transport, host.Secrets, std.sys.Clock } fails { ClientError } {
+    with_sign_in(mut c) { mut sign_in => try sync.feeds(mut sign_in) }?
 }
 
 /// Follows an RSS or Atom feed by its feed URL or site URL.
-pub fn SyncClient.follow_feed(_c: SyncClient, url: str) -> Feed needs { Transport, host.Secrets } fails { ClientError } {
-    with_sign_in { mut sign_in => try sync.follow_feed(mut sign_in, url) }?
+pub fn SyncClient.follow_feed(mut c: SyncClient, url: str) -> Feed needs { Transport, host.Secrets, std.sys.Clock } fails { ClientError } {
+    with_sign_in(mut c) { mut sign_in => try sync.follow_feed(mut sign_in, url) }?
 }
 
 /// Unfollows a feed on the server. Articles already in the library stay.
-pub fn SyncClient.unfollow_feed(_c: SyncClient, id: str) needs { Transport, host.Secrets } fails { ClientError } {
-    with_sign_in { mut sign_in => try sync.unfollow_feed(mut sign_in, id) }?
+pub fn SyncClient.unfollow_feed(mut c: SyncClient, id: str) needs { Transport, host.Secrets, std.sys.Clock } fails { ClientError } {
+    with_sign_in(mut c) { mut sign_in => try sync.unfollow_feed(mut sign_in, id) }?
 }
 
 /// Lists who sends newsletters: those waiting for a decision, approved and blocked.
-pub fn SyncClient.newsletter_senders(_c: SyncClient) -> NewsletterSenders needs { Transport, host.Secrets } fails { ClientError } {
-    with_sign_in { mut sign_in => try sync.newsletter_senders(mut sign_in) }?
+pub fn SyncClient.newsletter_senders(mut c: SyncClient) -> NewsletterSenders needs { Transport, host.Secrets, std.sys.Clock } fails { ClientError } {
+    with_sign_in(mut c) { mut sign_in => try sync.newsletter_senders(mut sign_in) }?
 }
 
 /// Approves a sender, which sends its waiting letters to the Inbox, or blocks it, which deletes them.
-pub fn SyncClient.decide_sender(_c: SyncClient, sender: NewsletterSender, approve: bool) -> NewsletterSenders needs { Transport, host.Secrets } fails { ClientError } {
+pub fn SyncClient.decide_sender(mut c: SyncClient, sender: NewsletterSender, approve: bool) -> NewsletterSenders needs { Transport, host.Secrets, std.sys.Clock } fails { ClientError } {
     let state = if approve { SenderState.Approved } else { SenderState.Blocked }
-    with_sign_in { mut sign_in => try sync.decide_sender(mut sign_in, sender.address, sender.verified, state) }?
+    with_sign_in(mut c) { mut sign_in => try sync.decide_sender(mut sign_in, sender.address, sender.verified, state) }?
 }
 
 /// Saves a web address (and optionally HTML) on the server.
-pub fn SyncClient.save_url(_c: SyncClient, url: str, html: Option<str>) -> SavedUrl needs { Transport, host.Secrets } fails { ClientError } {
-    with_sign_in { mut sign_in => try sync.save_url(mut sign_in, url, html) }?
+pub fn SyncClient.save_url(mut c: SyncClient, url: str, html: Option<str>) -> SavedUrl needs { Transport, host.Secrets, std.sys.Clock } fails { ClientError } {
+    with_sign_in(mut c) { mut sign_in => try sync.save_url(mut sign_in, url, html) }?
 }

@@ -164,7 +164,7 @@ priv fn make_test_book(title: str) -> books.book.Book needs { host.Hash } {
     }
 }
 
-priv fn fake_signed_api() -> Api needs { Transport, host.Hash, host.Random } fails { Error } {
+priv fn fake_signed_api() -> Api needs { Transport, host.Hash, host.Random, std.sys.Clock } fails { Error } {
     let begun = begin_sign_in(FAKE_SERVER, "inkling://callback", "test")?
     let .Some(back) = fake_way_back(begun.url) else {
         fail Error.Local { message: "no fake_way_back" }
@@ -373,6 +373,16 @@ priv layer DropSecondBatch(f: Fake, sz: std.sync.Shared<std.sync.Mutex<Vec<u64>>
             if total_calls == 2 {
                 fail Error.Offline
             }
+        }
+        fake_handle_request(f, method, url, headers, body)?
+    }
+}
+
+priv layer DropThirdBook(f: Fake, urls: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: Method, url: str, headers: [host.Header], _bt: Option<str>, body: [u8]) -> Response fails { Error } {
+        if method == Method.Get && url.contains("/v1/books/") && url.ends_with("/file") {
+            let fetched = std.sync.Shared.with_mutex(urls) { mut v => v.push(url.clone()); v.len() }
+            if fetched == 3 { fail Error.Offline }
         }
         fake_handle_request(f, method, url, headers, body)?
     }
@@ -1146,6 +1156,36 @@ test "a book crosses once and the place read last wins both ways" {
     }
 }
 
+test "a first sync cut short goes on from the books it has" {
+    let fake = Fake.memory()
+    defer fake.close()
+    let rng = std.sync.Shared.new_mutex(23u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let fetched = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move fetched)
+
+    provide { std.sys.Host, host.PureHash, TestRandom(rng), DropThirdBook(fake, fetched), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let api = fake_signed_api()?
+        let mac = std.r#test.TempDir.with_prefix("sync-cut-mac")?
+        defer { let _ = try mac.close() }
+        let phone = std.r#test.TempDir.with_prefix("sync-cut-phone")?
+        defer { let _ = try phone.close() }
+        let source = books.library.Library.open(mac.path())?
+        for title in ["One", "Two", "Three", "Four"] { let _ = source.insert(make_test_book(title))? }
+        let _ = library_sync(api, mac.path())?
+
+        let library = books.library.Library.open(phone.path())?
+        for stopped in [true, false] {
+            let pass = library_sync(api, phone.path())?
+            assert pass.books.len() == 2 && pass.problems.is_empty() != stopped
+            for entry in pass.books { library.record(entry.clone())? }
+        }
+        assert library.entries().len == 4
+        // Only the book that was cut off is fetched twice.
+        assert std.sync.Shared.with_mutex(fetched) { v => v.len() } == 5
+    }
+}
+
 priv fn part(n: u64) -> str { "Part $n begins here, and goes on.\n" }
 
 priv fn near(p: books.book.Position, chapter: u64, fraction: f32) -> bool {
@@ -1764,6 +1804,78 @@ test "asking who sent letters between a sync's fetch and its apply keeps the sig
     }
 }
 
+@derive(Copy)
+pub struct TokenWatch {
+    /// How many access tokens were asked for.
+    pub tokens: u64 = 0
+    /// How many `/v1` calls to refuse.
+    pub refuse: u64 = 0
+    /// The refresh token is refused too.
+    pub ended: bool = false
+}
+
+pub layer WatchTokens(f: Fake, seen: std.sync.Shared<std.sync.Mutex<TokenWatch>>): Transport needs { host.Hash, std.sys.Fs, std.sys.Clock } {
+    fn send(method: Method, url: str, headers: [host.Header], _bt: Option<str>, body: [u8]) -> Response fails { Error } {
+        let status = std.sync.Shared.with_mutex(seen) { mut w =>
+            if url.ends_with("/oauth/token") {
+                w.tokens += 1
+                if w.ended { 400u16 } else { 200u16 }
+            } else if url.contains("/v1/") && w.refuse > 0 {
+                w.refuse -= 1
+                401u16
+            } else { 200u16 }
+        }
+        if status != 200u16 { return Response { status, body: std.bytes.of_str("{\"error\":\"invalid_grant\"}") } }
+        fake_handle_request(f, method, url, headers, body)?
+    }
+}
+
+test "calls share one access token, and a refused one is replaced before signing out" {
+    let server = Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(57u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    let seen = std.sync.Shared.new_mutex(TokenWatch {})
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), TestRandom(rng), WatchTokens(server, seen), books.import.NoImages, TestPdfParser, TestArticleParser } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-sync-access")?
+        defer { let _ = try temp.close() }
+        let client = SyncClient.open_fake(temp.path(), "mac")
+        SignIn { server: FAKE_SERVER, client_id: "fake-client-1", refresh_token: "fake-refresh" }.save()?
+        let _ = client.fetch()?
+        let _ = client.newsletter_senders()?
+        let _ = client.feeds()?
+        assert std.sync.Shared.with_mutex(seen) { w => w.tokens } == 1
+        assert !(core.store.Secret.ServerSignIn.get() ?? "").contains(FAKE_ACCESS)
+
+        // About to end, it is replaced before it is used.
+        let .Some(kept) = client.access else { assert false; return }
+        assert kept.until > now_millis() && kept.until <= now_millis() + 3_540_000
+        client.access = .Some(Access { until: now_millis(), ..kept })
+        let _ = client.feeds()?
+        assert std.sync.Shared.with_mutex(seen) { w => w.tokens } == 2
+
+        // Refused, it is replaced once, by a sync or by any other call.
+        std.sync.Shared.with_mutex(seen) { mut w => w.refuse = 1 }
+        let _ = client.fetch()?
+        std.sync.Shared.with_mutex(seen) { mut w => w.refuse = 1 }
+        let _ = client.feeds()?
+        assert std.sync.Shared.with_mutex(seen) { w => w.tokens } == 4
+        assert client.is_signed_in()
+
+        // Another account's token is never used.
+        SignIn { server: FAKE_SERVER, client_id: "fake-client-2", refresh_token: "fake-refresh" }.save()?
+        let _ = client.feeds()?
+        assert std.sync.Shared.with_mutex(seen) { w => w.tokens } == 5
+
+        std.sync.Shared.with_mutex(seen) { mut w => w.refuse = 1; w.ended = true }
+        assert (try client.feeds()) is .Err(ClientError.SignedOut)
+        assert !client.is_signed_in() && client.access is .None
+    }
+}
+
 test "save_rotated never overwrites a signed-out or different-client sign-in" {
     let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
     defer std.sync.Shared.release_mutex(move keys)
@@ -2025,6 +2137,7 @@ test "expired sign-in preserves bases so re-sign-in has no extra copies and resu
         provide { core.store.MemoryKeys(keys_a) } {
             let expired = SignIn { server: FAKE_SERVER, client_id: "fake-client-1", refresh_token: "expired-refresh" }
             expired.save()?
+            ca.access = .None
             assert (try ca.fetch()) is .Err(ClientError.SignedOut)
             assert !ca.is_signed_in()
         }

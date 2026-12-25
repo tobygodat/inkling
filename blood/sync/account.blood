@@ -21,7 +21,23 @@ pub struct SignIn {
     pub server: str
     pub client_id: str
     pub refresh_token: str
+    /// The access token in use. It lives in memory only: the key store keeps just the refresh token.
+    pub access: Option<Access> = .None
 }
+
+/// An access token, and when to stop using it.
+/// Intentionally does not derive `Show` so `token` never appears in logs or errors.
+@derive(Eq)
+pub struct Access {
+    /// The sign-in it belongs to.
+    pub client_id: str
+    pub token: str
+    /// Milliseconds since the Unix epoch.
+    pub until: u64
+}
+
+/// How long before an access token ends a new one is asked for.
+priv const EARLY_MS: u64 = 60_000
 
 pub fn SignIn.to_json_str(s: SignIn) -> str {
     let w = std.json.Writer.new()
@@ -67,9 +83,13 @@ pub fn SignIn.save(s: SignIn) needs { host.Secrets } fails { host.SecretError } 
     core.store.Secret.ServerSignIn.set(s.to_json_str())?
 }
 
-/// A fresh access token for `/v1`. The server may hand back a new refresh token as well,
-/// and then that one is the one to keep.
-pub fn SignIn.token(mut s: SignIn) -> str needs { Transport } fails { Error } {
+/// An access token for `/v1`: the one in use until it is about to end, then a fresh one. The
+/// server may hand back a new refresh token as well, and then that one is the one to keep.
+pub fn SignIn.token(mut s: SignIn) -> str needs { Transport, std.sys.Clock } fails { Error } {
+    if s.access is .Some(a) {
+        if now_millis() < a.until { return a.token.clone() }
+    }
+    s.access = .None
     let metadata = discover(s.server)?
     let form: Vec<(str, str)> = [
         ("grant_type", "refresh_token"),
@@ -79,6 +99,12 @@ pub fn SignIn.token(mut s: SignIn) -> str needs { Transport } fails { Error } {
     let tokens = exchange_token(metadata.token_endpoint, form.view_of())?
     if tokens.refresh_token is .Some(rotated) {
         s.refresh_token = rotated
+    }
+    if tokens.expires_in is .Some(seconds) {
+        // A server's number can be anything, so none counts for more than a day.
+        let lasts = if seconds < 86_400 { seconds * 1000 } else { 86_400_000 }
+        let until = (now_millis() + lasts).saturating_sub(EARLY_MS)
+        s.access = .Some(Access { client_id: s.client_id.clone(), token: tokens.access_token.clone(), until })
     }
     tokens.access_token
 }
@@ -97,6 +123,8 @@ priv struct OAuthMetadata {
 priv struct OAuthTokens {
     access_token: str
     refresh_token: Option<str>
+    /// Seconds. An access token with no end given is used once.
+    expires_in: Option<u64>
 }
 
 /// A sign-in under way: the page to show the writer, and what the answer is checked against.
@@ -755,15 +783,18 @@ priv fn parse_tokens(bytes: [u8]) -> OAuthTokens fails { std.json.Bad } {
     if !(cur.kind()? is .Object) { fail json_bad(cur.offset(), "Tokens") }
     let access: Option<str> = .None
     let refresh: Option<str> = .None
+    let expires_in: Option<u64> = .None
     while cur.next_field()? is .Some(f) {
         if f.key_eq("access_token") {
             access = .Some(f.value.as_str()?)
         } else if f.key_eq("refresh_token") {
             refresh = read_opt_str(f.value)?
+        } else if f.key_eq("expires_in") {
+            expires_in = try { .Some(f.value.as_u64()?) } catch { std.json.Bad { .. } => .None }
         }
     }
     let .Some(access_token) = access else { fail json_bad(0, "access_token") }
-    OAuthTokens { access_token, refresh_token: refresh }
+    OAuthTokens { access_token, refresh_token: refresh, expires_in }
 }
 
 priv fn oauth_answer(response: Response) -> Vec<u8> fails { Error } {

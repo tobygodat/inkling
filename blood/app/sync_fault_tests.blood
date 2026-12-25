@@ -22,6 +22,74 @@ priv fn live_docs(server: sync.Fake) -> Vec<str> needs { std.sys.Fs } {
     }
 }
 
+test "applying a sync writes the index once, and an error partway keeps what came before it" {
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(902u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host, host.PureHash, core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.FakeTransport(server), books.import.NoImages, NoPDF, importing.Article } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-one-write")?
+        defer { let _ = try temp.close() }
+        let mac = "${temp.path()}/mac"
+        sign_in_fake(sync.SyncClient.open_fake(mac, "mac"))?
+        let source = open_library("$mac/library")?
+        for id in ["one", "two", "three"] { let _ = source.insert(make_sample_book(id, id, "Some words here."))? }
+        source.edit_highlights(books.book.BookId.new("one"), [books.highlights.Highlight { chapter: 0, start: 0, end: 4, words: "Some", made: 1 }], [])?
+        app_pass(mac)?
+
+        for refused in [false, true] {
+            let phone = "${temp.path()}/phone$refused"
+            let client = sync.SyncClient.open_fake(phone, "phone")
+            let pending = client.fetch()?
+            let lib = open_library("$phone/library")?
+            std.sync.Shared.with_mutex(ctrl) { mut st =>
+                st = FaultState { watch_prefix: "$phone/library", deny_path: if refused { "/highlights" } else { "" } }
+            }
+            let applied = provide { FaultFs(ctrl) } { try client.apply_library(mut pending, mut lib) }
+            assert applied.is_err() == refused
+            let writes: u64 = 0
+            let ops = std.sync.Shared.with_mutex(ctrl) { st => st.ops.clone() }
+            for op in ops {
+                if op.contains(":rename:") && op.ends_with("/library.json") { writes += 1 }
+            }
+            assert writes == 1
+            assert open_library("$phone/library")?.entries().len == 3
+        }
+    }
+}
+
+test "one account job hands its access token to the next, and signing out drops it" {
+    let server = sync.Fake.memory()
+    defer server.close()
+    let rng = std.sync.Shared.new_mutex(903u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let keys = std.sync.Shared.new_mutex(Map.new<str, str>())
+    defer std.sync.Shared.release_mutex(move keys)
+    let seen = std.sync.Shared.new_mutex(sync.TokenWatch {})
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Host, native.Apple, Events, host.PureHash, core.store.MemoryKeys(keys), sync.TestRandom(rng), sync.WatchTokens(server, seen), books.import.NoImages, NoPDF, importing.Article } {
+        let temp = std.r#test.TempDir.with_prefix("inkling-access")?
+        defer { let _ = try temp.close() }
+        sync.SignIn { server: sync.FAKE_SERVER, client_id: "fake-client-1", refresh_token: "fake-refresh" }.save()?
+        let db = native.make(c"NSMutableDictionary")
+        for op in ["feeds", "senders", "feeds", "out"] {
+            let job = native.make(c"NSMutableDictionary")
+            native.put(job, "directory", native.string(temp.path()))
+            native.put(job, "account.op", native.string(op))
+            native.put(job, "account.input", native.string(""))
+            pass_access(db, job)
+            perform(job)?
+            pass_access(job, db)
+            assert kept_access(db).is_some() == (op != "out")
+        }
+        assert std.sync.Shared.with_mutex(seen) { w => w.tokens } == 1
+    }
+}
+
 test "a library that can't be opened makes no copies of the draft" {
     let server = sync.Fake.memory()
     defer server.close()

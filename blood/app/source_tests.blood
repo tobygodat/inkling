@@ -295,6 +295,38 @@ test "offline article finishing defers the site, failed pages do not retry, and 
     }
 }
 
+/// Between the first article and the second, one stored article goes and another comes back.
+priv layer SwapsFiles(gone: str,back: str): Pages needs { std.sys.Fs } {
+    fn load(link: sources.SharedArticle,preview: bool) -> ArticlePage fails { PageError } {
+        if link.url.ends_with("/second") {
+            std.sys.Fs.remove(gone) ?? fail PageError.Offline
+            std.sys.Fs.rename("aside",back) ?? fail PageError.Offline
+        }
+        ArticlePage { link: link.clone(),html: "" }
+    }
+}
+test "finishing articles reads each one's site once, and tries a file it couldn't read again" {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,books.import.NoImages,importing.Article,sources.NeverCancelled } {
+        let downloads = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move downloads)
+        let lib = open_library("shelf")?
+        let ids: Vec<books.book.BookId> = []
+        // The newest is finished first.
+        for url in ["https://coast.example/with","https://coast.example/late","https://two.example/second","https://one.example/first"] {
+            let id = books.import.article_id(url)
+            ids.push(id.clone())
+            let _ = lib.insert(books.book.Book { id,title: url.clone(),format: .Article,chapters: [books.book.Chapter { text: "# Tide\n\nThe tide came in." }],source: .Some(books.book.Source { url: url.clone() }) })?
+        }
+        let png: Vec<u8> = [0x89u8,0x50u8,0x4Eu8,0x47u8,13u8,10u8,26u8,10u8]
+        let icon = books.library.store_artwork("shelf",ids[0],.Icon,png.view_of())?
+        let _ = lib.add(books.library.Prepared { id: ids[0].clone(),title: "With",format: .Article,icon })?
+        let late = books.library.book_path("shelf",ids[1])
+        std.sys.Fs.rename(late,"aside")?
+        provide { SwapsFiles(books.library.book_path("shelf",ids[0]),late),QueueEvents(downloads) } { finish_articles("shelf") }
+        assert open_library("shelf")?.entry(ids[1]) is .Some(e) && e.icon is .Some(_)
+    }
+}
+
 test "restoring notes uses the saved HTML without visiting the site or reopening an archived item" {
     provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,books.import.NoImages,importing.Article } {
         let queue = sources.SharedArticleQueue.new("group")
