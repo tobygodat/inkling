@@ -32,7 +32,7 @@ class Host(http.server.BaseHTTPRequestHandler):
             while start < end:
                 part = body[start:min(end, start + 262144)]
                 self.wfile.write(part); start += len(part); entry[2] += len(part)
-                if rules.get("slow"): time.sleep(rules["slow"])
+                time.sleep(rules.get("slow", 0.004))
         except OSError: pass
         if start < len(body): self.close_connection = True; self.connection.close()
 
@@ -55,6 +55,9 @@ def show(what, ok, note=""):
 
 begin(); clean()
 show("a clean download", install() == 0 and genuine() and sent() == total, f"{total:,} bytes")
+# This Mac can send faster than the app reads. What doesn't fit its buffer ends the try, and the next goes on.
+begin(slow=0); clean()
+show("as fast as this Mac goes", install() == 0 and genuine(), f"{len(log)} requests, {sent() / total:.2f}x the pack")
 begin(cut=20_000_000, redirect=True); clean()
 r = install()
 show("cut every 20 MB, behind a redirect", r == 0 and genuine() and any(e[1] for e in log), f"{len(log)} requests, {sent() / total:.2f}x the pack")

@@ -56,7 +56,7 @@ pub fn voice_restored(installed: bool) -> str needs { native.Apple } {
 }
 
 /// Reads or writes `narration.json` on the commands thread.
-pub fn voice_preferences(base: str, job: native.Obj) needs { native.Apple } {
+pub fn voice_preferences(base: str, job: native.Obj) needs { native.Apple, std.sys.Fs } {
     let folder = "$base/InklingVoices/preferences"
     let path = native.string("$folder/narration.json")
     let files = native.get(native.Apple.cls(c"NSFileManager"), c"defaultManager")
@@ -70,8 +70,12 @@ pub fn voice_preferences(base: str, job: native.Obj) needs { native.Apple } {
     let url = native.file(folder)
     let ok = native.msg_four(files, native.Apple.sel(c"createDirectoryAtURL:withIntermediateDirectories:attributes:error:"), url, native.num(1), native.nil(), native.nil()).bits() & 255 != 0
         && native.msg_three(url, native.Apple.sel(c"setResourceValue:forKey:error:"), voice_bool(true), native.string("NSURLIsExcludedFromBackupKey"), native.nil()).bits() & 255 != 0
-        && native.msg_two(voice_json(node(job, "prefs")), native.Apple.sel(c"writeToFile:atomically:"), path, native.num(1)).bits() & 255 != 0
-    if !ok { save(job, "failed", 1.0) }
+    let text = std.text.from_utf8(native.bytes(voice_json(node(job, "prefs")))) ?? ""
+    let saved = ok && !text.is_empty() && try {
+        core.files.ordered(core.files.Destination { dir: folder.clone(), leaf: "narration.json", temp: "narration" }, text)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !saved { save(job, "failed", 1.0) }
 }
 
 const UNSAVED: str = "Couldn’t save this change. Your previous settings are still in place."

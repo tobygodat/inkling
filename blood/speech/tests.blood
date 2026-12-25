@@ -121,14 +121,14 @@ priv layer BadPayloadHttp: host.Http {
     fn close(id: u64) {}
 }
 
-priv struct Line { asked: Vec<str> = [], body: Vec<u8> = [], dropped: bool = false, range: str = "" }
+priv struct Line { files: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>(), asked: Vec<str> = [], body: Vec<u8> = [], dropped: bool = false, range: str = "" }
 
 /// Serves files the way the voice host does, and drops the line after `most` bytes of a body.
-priv layer FlakyHttp(files: Map<str, Vec<u8>>, line: std.sync.Shared<std.sync.Mutex<Line>>, most: u64, ranges: bool): host.Http {
+priv layer FlakyHttp(line: std.sync.Shared<std.sync.Mutex<Line>>, most: u64, ranges: bool): host.Http {
     fn send(req: host.Request) -> host.Response fails { host.HttpError } { fail .Offline }
     fn open(req: host.Request) -> host.Opened fails { host.HttpError } {
         let name = std.path.file_name(req.url) ?? ""
-        let .Some(whole) = files.get_cloned(name) else { fail .Offline }
+        let .Some(whole) = std.sync.Shared.with_mutex(line) { l => l.files.get_cloned(name) } else { fail .Offline }
         let from = 0u64
         for h in req.headers {
             if ranges && h.name == "Range" { from = std.num.parse_u64(h.value[6..h.value.len() - 1]) ?? 0 }
@@ -218,22 +218,23 @@ test "a voice download carries on where it was cut, and never keeps a wrong file
         let model = Asset { path: "onnx/model", name: "model", bytes: 1000, digest: hex_lower(host.Hash.sha256(whole)) }
         let voice = Asset { path: "voices/heart", name: "heart", bytes: 300, digest: hex_lower(host.Hash.sha256(whole[0..300])) }
         let assets = [model, voice]
-        let files = Map.new<str, Vec<u8>>()
-        files.insert("model", whole.clone())
-        files.insert("heart", whole[0..300].to_vec())
         let line = std.sync.Shared.new_mutex(Line {})
         defer std.sync.Shared.release_mutex(move line)
+        std.sync.Shared.with_mutex(line) { mut l =>
+            l.files.insert("model", whole.clone())
+            l.files.insert("heart", whole[0..300].to_vec())
+        }
         let dest = std.path.join(tmp, "model")
 
         // The line drops and stays down. What came is kept.
-        provide { host.Http = FlakyHttp(files.clone(), line, 0, true) } {
+        provide { host.Http = FlakyHttp(line, 0, true) } {
             std.sys.Fs.write(dest, whole[0..400].to_vec())?
             let r: Result<(), SpeechError> = try fetch_pack(tmp, assets)
             assert r is .Err(.Offline) && std.sys.Fs.read(dest)? == whole[0..400].to_vec()
             assert asked(line) == "model 400"
         }
         // It comes back, and drops every 250 bytes. Then both are whole, and neither is asked for again.
-        provide { host.Http = FlakyHttp(files.clone(), line, 250, true) } {
+        provide { host.Http = FlakyHttp(line, 250, true) } {
             fetch_pack(tmp, assets)?
             assert asked(line) == "model 400, model 650, model 900, heart 0, heart 250"
             assert std.sys.Fs.read(dest)? == whole
@@ -247,15 +248,15 @@ test "a voice download carries on where it was cut, and never keeps a wrong file
             (Vec.zeroed_u8(1200), true, "model 0"),
             (whole[0..400].to_vec(), false, "model 0"),
         ] {
-            provide { host.Http = FlakyHttp(files.clone(), line, 5000, ranges) } {
+            provide { host.Http = FlakyHttp(line, 5000, ranges) } {
                 std.sys.Fs.write(dest, kept.clone())?
                 fetch_pack(tmp, assets)?
                 assert asked(line) == wanted && std.sys.Fs.read(dest)? == whole
             }
         }
         // Another file under that name is never kept, however it was reached.
-        files.insert("model", Vec.zeroed_u8(1000))
-        provide { host.Http = FlakyHttp(files.clone(), line, 5000, true) } {
+        std.sync.Shared.with_mutex(line) { mut l => l.files.insert("model", Vec.zeroed_u8(1000)) }
+        provide { host.Http = FlakyHttp(line, 5000, true) } {
             std.sys.Fs.write(dest, whole[0..400].to_vec())?
             let r: Result<(), SpeechError> = try fetch_pack(tmp, assets)
             assert r is .Err(.Damaged) && asked(line) == "model 400, model 0"
