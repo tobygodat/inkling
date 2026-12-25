@@ -326,16 +326,7 @@ impl SyncClient {
                 }
             }
             for (id, incoming) in synced.library.highlights {
-                let mut merged = lib.highlights(&id);
-                let before = merged.len();
-                for h in incoming {
-                    if !merged.iter().any(|existing| (existing.chapter, existing.start, existing.end, &existing.words) == (h.chapter, h.start, h.end, &h.words)) {
-                        merged.push(h);
-                    }
-                }
-                if merged.len() > before {
-                    merged.sort_by_key(|h| (h.chapter, h.start, h.made));
-                    lib.set_highlights(&id, &merged)?;
+                if lib.join_highlights(&id, incoming)? {
                     highlights_updated += 1;
                 }
             }
@@ -533,7 +524,7 @@ mod tests {
         // Mac highlights a passage and advances reading position, then syncs up.
         mac_lib.set_position(saved.id.clone(), 0, 0.5).unwrap();
         let passage = Passage { chapter: 0, start: 2, end: 13, words: "Saved Essay".into(), made: 1_700_000_000_000 };
-        mac_lib.set_highlights(saved.id.clone(), vec![passage.clone()]).unwrap();
+        mac_lib.edit_highlights(saved.id.clone(), vec![passage.clone()], vec![]).unwrap();
         let pending = mac_sync.fetch().unwrap();
         mac_sync.apply(pending, mac_lib.clone(), mac_docs.clone(), None, vec![]).unwrap();
 
@@ -550,7 +541,17 @@ mod tests {
         assert!(phone_dispatch.inbox);
         assert!(!phone_saved.inbox);
         assert!((phone_saved.fraction - 0.5).abs() < 0.01);
-        assert_eq!(phone_lib.highlights(phone_saved.id.clone()), vec![passage]);
+        assert_eq!(phone_lib.highlights(phone_saved.id.clone()), vec![passage.clone()]);
+
+        // The phone takes it away and highlights another while a sync that still has it is on its way.
+        let pending = phone_sync.fetch().unwrap();
+        let other = Passage { start: 4, ..passage.clone() };
+        phone_lib.edit_highlights(saved.id.clone(), vec![other.clone()], vec![passage]).unwrap();
+        phone_sync.apply(pending, phone_lib.clone(), phone_docs.clone(), None, vec![]).unwrap();
+        for (sync, lib, docs) in [(&phone_sync, &phone_lib, &phone_docs), (&mac_sync, &mac_lib, &mac_docs)] {
+            sync.apply(sync.fetch().unwrap(), lib.clone(), docs.clone(), None, vec![]).unwrap();
+            assert_eq!(lib.highlights(saved.id.clone()), std::slice::from_ref(&other));
+        }
 
         // Follow and unfollow feeds.
         let feed = mac_sync.follow_feed("https://daringfireball.net/feeds/main".into()).unwrap();
