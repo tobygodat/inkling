@@ -1,0 +1,128 @@
+/// A form is laid out for the normal text size. At a larger one each thing takes the height its
+/// words need, what no longer fits beside its label goes under it, and all below moves down.
+namespace app
+
+pub fn large_type() -> bool needs { native.Apple } { native.phone() && native.scaled_size(100.0) > 100.0 }
+
+/// The height a label or a button's words need at this width.
+pub fn words_height(v: native.Obj,w: f64) -> f64 needs { native.Apple } {
+    std.f64.ceil(native.Apple.fit(v,native.Apple.sel(c"sizeThatFits:"),native.Size { w,h: 1e6 }).h)
+}
+pub fn words_width(v: native.Obj) -> f64 needs { native.Apple } {
+    std.f64.ceil(native.Apple.dimensions(v,native.Apple.sel(c"intrinsicContentSize")).w)
+}
+priv fn is_a(v: native.Obj,cls: std.ffi.CStr) -> bool needs { native.Apple } {
+    native.send(v,c"isKindOfClass:",native.Apple.cls(cls)).bits()&1 != 0
+}
+/// Lets a button's words run onto more lines. Returns the height it needs.
+pub fn button_height(v: native.Obj,w: f64) -> f64 needs { native.Apple } {
+    let words = native.get(v,c"titleLabel")
+    native.set(words,c"setNumberOfLines:",native.nil())
+    native.set(words,c"setTextAlignment:",native.num(1))
+    std.f64.max(44.0,words_height(words,w-24.0)+16.0)
+}
+pub fn button_width(v: native.Obj) -> f64 needs { native.Apple } { words_width(native.get(v,c"titleLabel"))+28.0 }
+
+/// What ends at `at` took this much more. Two things side by side share it.
+pub fn Form.grow(f: Form,at: f64,more: f64) needs { native.Apple } {
+    if more <= 0.0 { return }
+    let all = native.Apple.associated(f.doc,native.Apple.sel(c"inkGrowth"))
+    if all == native.nil() {
+        all = native.make(c"NSMutableArray")
+        native.Apple.associate(f.doc,native.Apple.sel(c"inkGrowth"),all,1)
+    }
+    for i in 0u64..native.get(all,c"count").bits() {
+        let one = native.send(all,c"objectAtIndex:",native.num(i))
+        if value(one,"at") == at { save(one,"more",std.f64.max(more,value(one,"more"))); return }
+    }
+    let one = native.make(c"NSMutableDictionary")
+    save(one,"at",at)
+    save(one,"more",more)
+    native.set(all,c"addObject:",one)
+}
+/// How far something laid out at this height has moved down.
+pub fn Form.moved(f: Form,y: f64) -> f64 needs { native.Apple } {
+    let all = native.Apple.associated(f.doc,native.Apple.sel(c"inkGrowth"))
+    let sum = 0.0f64
+    for i in 0u64..native.get(all,c"count").bits() {
+        let one = native.send(all,c"objectAtIndex:",native.num(i))
+        if value(one,"at") <= y+0.01 { sum += value(one,"more") }
+    }
+    sum
+}
+/// Part of the row at `y`, which has already made room for it.
+pub fn Form.within(f: Form,v: native.Obj,y: f64) needs { native.Apple } {
+    native.Apple.associate(v,native.Apple.sel(c"inkRowTop"),native.number(y),1)
+}
+/// Moves everything to where the larger words leave it. Returns the new end.
+pub fn Form.settle(f: Form,end: f64) -> f64 needs { native.Apple } {
+    if !large_type() { return end }
+    let views = native.get(f.doc,c"subviews")
+    let n = native.get(views,c"count").bits()
+    for i in 0u64..n {
+        let v = native.send(views,c"objectAtIndex:",native.num(i))
+        if native.Apple.associated(v,native.Apple.sel(c"inkRowTop")) != native.nil() { continue }
+        let r = frame_of(v)
+        let need = 0.0f64
+        if is_a(v,c"UILabel") {
+            if native.get(native.get(v,c"text"),c"length").bits() > 0 { need = words_height(v,r.w) }
+        } else if is_a(v,c"UITextField") {
+            need = std.f64.ceil(native.Apple.d(native.get(v,c"font"),native.Apple.sel(c"lineHeight")))+16.0
+        } else if is_a(v,c"UIButton") && native.get(native.get(v,c"currentTitle"),c"length").bits() > 0 { need = button_height(v,r.w) }
+        if need > r.h+1.0 {
+            f.grow(r.y+r.h,need-r.h)
+            place(v,r.x,r.y,r.w,need)
+        }
+    }
+    for i in 0u64..n {
+        let v = native.send(views,c"objectAtIndex:",native.num(i))
+        let r = frame_of(v)
+        let row = native.Apple.associated(v,native.Apple.sel(c"inkRowTop"))
+        let by = f.moved(if row == native.nil() { r.y } else { native.Apple.d(row,native.Apple.sel(c"doubleValue")) })
+        if by > 0.0 { place(v,r.x,r.y+by,r.w,r.h) }
+        let start = native.Apple.associated(v,native.Apple.sel(c"inkStart"))
+        if start != native.nil() {
+            let was = native.Apple.d(start,native.Apple.sel(c"doubleValue"))
+            native.Apple.associate(v,native.Apple.sel(c"inkStart"),native.number(was+f.moved(was)),1)
+        }
+    }
+    end+f.moved(1e9)
+}
+/// A button alone on its line, as wide as its word.
+pub fn Form.widen(f: Form,b: native.Obj) needs { native.Apple } {
+    if !large_type() { return }
+    let r = frame_of(b)
+    place(b,r.x,r.y,std.f64.min(f.w-20.0-r.x,std.f64.max(r.w,button_width(b))),r.h)
+}
+/// A row that is a box of its own, once what is in it has grown.
+pub fn Form.settle_box(f: Form,part: Form,y: f64,h: f64) needs { native.Apple } {
+    let more = part.settle(h)-h
+    if more <= 0.0 { return }
+    let r = frame_of(part.doc)
+    place(part.doc,r.x,r.y,r.w,r.h+more)
+    f.grow(y+r.h,more)
+}
+/// Two things side by side, or the second under the first once a word needs the room.
+pub fn Form.pair(f: Form,a: native.Obj,b: native.Obj,y: f64) needs { native.Apple } {
+    if !large_type() { return }
+    let (ra,rb) = (frame_of(a),frame_of(b))
+    let fits = button_width(b) <= rb.w
+    if is_a(a,c"UIButton") { fits = fits && button_width(a) <= ra.w }
+    if is_a(a,c"UILabel") { fits = fits && words_width(a) <= ra.w }
+    if fits { return }
+    let w = f.w-40.0
+    if is_a(a,c"UIButton") {
+        let (wa,wb) = (std.f64.max(ra.w,button_width(a)),std.f64.max(rb.w,button_width(b)))
+        if wa+10.0+wb <= w {
+            place(a,20.0,y,wa,ra.h)
+            place(b,if rb.x+rb.w > f.w-21.0 { f.w-20.0-wb } else { 30.0+wa },y,wb,rb.h)
+            return
+        }
+    }
+    let ha = if is_a(a,c"UIButton") { button_height(a,w) } else { std.f64.max(44.0,words_height(a,w)+(if is_a(a,c"UITextField") { 16.0 } else { 0.0 })) }
+    let hb = button_height(b,w)
+    place(a,20.0,y,w,ha)
+    place(b,20.0,y+ha+8.0,w,hb)
+    for v in [a,b] { f.within(v,y) }
+    f.grow(y+44.0,ha+8.0+hb-44.0)
+}

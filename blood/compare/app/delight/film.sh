@@ -6,6 +6,10 @@
 # --build only builds the app and the test runner, so a pass waiting its turn to film can start at once.
 # Outputs one h264 .mp4 per clip named by move under blood/out/delight/<blood|swift>/
 # (override with INKLING_DELIGHT_OUT; INKLING_DELIGHT_REDUCED=1 films with Reduce Motion), plus meta.json with duration and host load per clip.
+# INKLING_DELIGHT_DARK=1 films dark, INKLING_DELIGHT_PAPER=sepia|night on that reading paper,
+# INKLING_DELIGHT_TEXT=AccessibilityXXXL at that text size, INKLING_DELIGHT_CONTRAST=1 with Increase
+# Contrast and INKLING_DELIGHT_PHONE=iPhone-13-mini on another iPhone. The clip `tour` leaves a still
+# of every screen, and what is under 44 pt, in the folder tour.
 # More reader moves, filmed only by name, are in DelightReader.swift and DelightWriting.swift, and Profile's, the forms' and
 # the tab bar's in DelightProfile.swift.
 # INKLING_DELIGHT_UDID films on your own simulator. One that was off is booted for the pass and
@@ -107,7 +111,7 @@ proof_stamp="$proof_dir/.stamp"
 proof_derived="$proof_dir/derived"
 products="$proof_derived/Build/Products"
 if [[ $rebuild == 1 || -z $(ls "$products"/DelightProof_*.xctestrun 2>/dev/null || true) ]] || newer_than "$proof_stamp" \
-  "$script_dir/DelightJourneys.swift" "$script_dir/DelightReader.swift" "$script_dir/DelightProfile.swift" "$script_dir/DelightWriting.swift" "$script_dir/Touches.swift" "$root/apple/Snapshots/Phone" "$root/apple/InklingCore/Sources"; then
+  "$script_dir/DelightJourneys.swift" "$script_dir/DelightReader.swift" "$script_dir/DelightProfile.swift" "$script_dir/DelightTour.swift" "$script_dir/DelightWriting.swift" "$script_dir/Touches.swift" "$root/apple/Snapshots/Phone" "$root/apple/InklingCore/Sources"; then
   echo "build delight XCUITest runner..."
   mkdir -p "$proof_dir"
   cat >"$proof_dir/project.yml" <<EOF
@@ -138,6 +142,7 @@ targets:
       - path: "$root/apple/Snapshots/Phone"
       - path: "$script_dir/DelightJourneys.swift"
       - path: "$script_dir/DelightReader.swift"
+      - path: "$script_dir/DelightTour.swift"
       - path: "$script_dir/DelightProfile.swift"
       - path: "$script_dir/DelightWriting.swift"
       - path: "$script_dir/Touches.swift"
@@ -167,8 +172,10 @@ fi
 [[ $build_only == 0 ]] || exit 0
 
 # Swap the chosen app bundle into the test runner products.
-rm -rf "$products/Debug-iphonesimulator/Inkling.app"
-ditto "$app_bundle" "$products/Debug-iphonesimulator/Inkling.app"
+if ! diff -rq "$app_bundle" "$products/Debug-iphonesimulator/Inkling.app" >/dev/null 2>&1; then
+  rm -rf "$products/Debug-iphonesimulator/Inkling.app"
+  ditto "$app_bundle" "$products/Debug-iphonesimulator/Inkling.app"
+fi
 # Unread articles with titles of two and four lines, in the copy this run installs.
 if [[ " ${clips[*]-} " == *" open-long "* ]]; then
   copy="$products/Debug-iphonesimulator/Inkling.app"
@@ -198,6 +205,7 @@ cleanup() {
     wait "$still_pid" 2>/dev/null || true
     [[ -z "${INKLING_DELIGHT_UDID:-}" ]] || xcrun simctl spawn "$udid" "$temp/still" off || true
   fi
+  if [[ -n "$udid" && ${INKLING_DELIGHT_CONTRAST:-0} == 1 ]]; then xcrun simctl ui "$udid" increase_contrast disabled || true; fi
   if [[ -n "$udid" && -z "${INKLING_DELIGHT_UDID:-}" ]]; then
     xcrun simctl shutdown "$udid" 2>/dev/null || true
     xcrun simctl delete "$udid" 2>/dev/null || true
@@ -220,8 +228,8 @@ import json, sys
 ios = [r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and ".iOS-" in r["identifier"]]
 print(max(ios, key=lambda r: tuple(map(int, r["version"].split("."))))["identifier"])
 ')
-udid=$(xcrun simctl create "Inkling-delight-$$" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$runtime")
-echo "boot disposable iPhone 17 Pro ($udid)..."
+udid=$(xcrun simctl create "Inkling-delight-$$" com.apple.CoreSimulator.SimDeviceType.${INKLING_DELIGHT_PHONE:-iPhone-17-Pro} "$runtime")
+echo "boot disposable ${INKLING_DELIGHT_PHONE:-iPhone 17 Pro} ($udid)..."
 xcrun simctl boot "$udid"
 xcrun simctl bootstatus "$udid" -b >/dev/null
 fi
@@ -254,6 +262,7 @@ OBJC
   (while xcrun simctl spawn "$udid" "$temp/still"; do sleep 1; done) >/dev/null 2>&1 &
   still_pid=$!
 fi
+if [[ ${INKLING_DELIGHT_CONTRAST:-0} == 1 ]]; then xcrun simctl ui "$udid" increase_contrast enabled; fi
 xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
 for domain in com.apple.Preferences com.apple.keyboard.preferences; do
   xcrun simctl spawn "$udid" defaults write "$domain" DidShowContinuousPathIntroduction -bool true
@@ -386,6 +395,10 @@ TEST_RUNNER_INKLING_SNAP_DATA="$temp" \
 TEST_RUNNER_INKLING_DATA_DIR="$temp/data" \
 TEST_RUNNER_INKLING_DELIGHT_CTRL="$ctrl" \
 TEST_RUNNER_INKLING_DELIGHT_CLIPS="$clip_csv" \
+TEST_RUNNER_INKLING_APPEARANCE="$([[ ${INKLING_DELIGHT_DARK:-0} == 1 ]] && echo dark || echo light)" \
+TEST_RUNNER_INKLING_DELIGHT_PAPER="${INKLING_DELIGHT_PAPER:-}" \
+TEST_RUNNER_INKLING_DELIGHT_TEXT="${INKLING_DELIGHT_TEXT:-}" \
+TEST_RUNNER_INKLING_DELIGHT_TOUR="$out_dir/tour" \
 TEST_RUNNER_INKLING_DEMO="$root/apple/Demo" \
 TEST_RUNNER_INKLING_FIXTURES="$root/target/fixtures" \
 TEST_RUNNER_INKLING_SNAPSHOTS=YES \
