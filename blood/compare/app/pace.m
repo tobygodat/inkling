@@ -78,15 +78,7 @@ static void touch(CGPoint p, UITouchPhase phase) {
         SEND(void (*)(id,SEL,id),finger,@"setWindow:",w);
         SEND(void (*)(id,SEL,NSUInteger),finger,@"setTapCount:",1);
         SEND(void (*)(id,SEL,CGPoint,BOOL),finger,@"_setLocationInWindow:resetPrevious:",p,YES);
-        // SwiftUI takes a touch through a responder of its own, inside the view that was hit.
-        UIView *hit = [w hitTest:p withEvent:nil];
-        SEND(void (*)(id,SEL,id),finger,@"setView:",hit);
-        Class context = NSClassFromString(@"_UIHitTestContext");
-        SEL make = NSSelectorFromString(@"contextWithPoint:radius:"), find = NSSelectorFromString(@"_hitTestWithContext:");
-        id inner = [context respondsToSelector:make] && [hit respondsToSelector:find]
-            ? SEND(id (*)(id,SEL,id),hit,@"_hitTestWithContext:",((id (*)(id,SEL,CGPoint,double))objc_msgSend)(context,make,[hit convertPoint:p fromView:w],0)) : nil;
-        if (getenv("PACE_DEBUG")) fprintf(stderr,"hit %s, inner %s, responder %d gesture %d\n",object_getClassName(hit),inner ? object_getClassName(inner) : "none",[finger respondsToSelector:NSSelectorFromString(@"_setResponder:")],[finger respondsToSelector:NSSelectorFromString(@"setGestureView:")]);
-        if (inner && ![inner isKindOfClass:UIView.class] && [finger respondsToSelector:NSSelectorFromString(@"_setResponder:")]) SEND(void (*)(id,SEL,id),finger,@"_setResponder:",inner);
+        SEND(void (*)(id,SEL,id),finger,@"setView:",[w hitTest:p withEvent:nil]);
         if ([finger respondsToSelector:NSSelectorFromString(@"_setIsFirstTouchForView:")]) SEND(void (*)(id,SEL,BOOL),finger,@"_setIsFirstTouchForView:",YES);
     } else SEND(void (*)(id,SEL,CGPoint,BOOL),finger,@"_setLocationInWindow:resetPrevious:",p,NO);
     SEND(void (*)(id,SEL,NSInteger),finger,@"setPhase:",phase);
@@ -107,6 +99,17 @@ static void touch(CGPoint p, UITouchPhase phase) {
     [UIApplication.sharedApplication sendEvent:e];
     CFRelease(tip); CFRelease(whole);
 }
+// SwiftUI ignores these touches, so press what VoiceOver would press there.
+static id element(id o, CGPoint p, int depth) {
+    if (depth>40 || ([o isKindOfClass:UIView.class] && ([o isHidden] || [o alpha]<0.01))) return nil;
+    NSMutableArray *kids = [NSMutableArray array];
+    if ([o accessibilityElements]) [kids addObjectsFromArray:[o accessibilityElements]];
+    else { NSInteger n = [o accessibilityElementCount]; if (n!=NSNotFound) for (NSInteger i = 0; i<MIN(n,300); i++) { id k = [o accessibilityElementAtIndex:i]; if (k) [kids addObject:k]; } }
+    if ([o isKindOfClass:UIView.class]) [kids addObjectsFromArray:[o subviews]];
+    for (id k in kids.reverseObjectEnumerator) { id found = element(k,p,depth+1); if (found) return found; }
+    return [o isAccessibilityElement] && CGRectContainsPoint([o accessibilityFrame],p) ? o : nil;
+}
+static BOOL swift(void) { return !NSClassFromString(@"InkShell"); }
 static void on_main(void (^work)(void)) { dispatch_sync(dispatch_get_main_queue(),work); }
 static void rest(double ms) { usleep(ms*1000); }
 
@@ -124,10 +127,12 @@ static void report(NSString *name, int from, double since, double seen) {
     fflush(out);
 }
 static void tap(NSString *name, CGPoint p, double settle, BOOL page) {
-    on_main(^{ touch(p,UITouchPhaseBegan); });
+    __block id press = nil;
+    on_main(^{ if (swift()) press = element(window(),p,0); else touch(p,UITouchPhaseBegan); });
+    if (swift() && !press) fprintf(out,"# nothing to press for %s\n",name.UTF8String);
     rest(60);
     __block int from; __block double since;
-    on_main(^{ from = count; since = now(); shown = 0; waiting = page; touch(p,UITouchPhaseEnded); });
+    on_main(^{ from = count; since = now(); shown = 0; waiting = page; if (swift()) [press accessibilityActivate]; else touch(p,UITouchPhaseEnded); });
     rest(settle);
     on_main(^{ waiting = NO; });
     if (name) report(name,from,since,shown);
@@ -173,12 +178,13 @@ static void run(void) {
     for (int k = 0; k<=i && k<last; k++) { work += turns[k].cpu; worst = MAX(worst,turns[k].cpu); }
     fprintf(out,"launch\t%.2f\t%.2f\t0\t%.2f\t0\t%.1f\t%.1f\n",worst,worst,work,turns[i].at+turns[i].held-born,footprint());
     fflush(out);
-    // A script is words apart: tap:NAME:x,y:settle  page:NAME:x,y:settle  scroll:NAME:step:frames  rest:ms
+    // A script is words apart: tap:NAME:x,y:settle  page:NAME:x,y:settle  scroll:NAME:step:frames  still:NAME:ms  rest:ms
     for (NSString *word in [env[@"PACE_SCRIPT"] componentsSeparatedByString:@" "]) {
         NSArray *p = [word componentsSeparatedByString:@":"];
         if (p.count<2) continue;
         NSString *name = [p[1] length] && ![p[1] isEqual:@"-"] ? p[1] : nil;
         if ([p[0] isEqual:@"rest"]) rest([p[1] doubleValue]);
+        else if ([p[0] isEqual:@"still"]) { int from = count; rest([p[2] doubleValue]); report(name,from,0,0); }
         else if ([p[0] isEqual:@"scroll"]) scroll(name,[p[2] doubleValue],[p[3] intValue]);
         else {
             NSArray *xy = [p[2] componentsSeparatedByString:@","];
@@ -199,5 +205,8 @@ __attribute__((constructor)) static void begin(void) {
     woke = now(); woke_cpu = cpu();
     CFRunLoopAddObserver(CFRunLoopGetMain(),CFRunLoopObserverCreate(0,kCFRunLoopAfterWaiting,true,LONG_MIN,watch,0),kCFRunLoopCommonModes);
     CFRunLoopAddObserver(CFRunLoopGetMain(),CFRunLoopObserverCreate(0,kCFRunLoopBeforeWaiting,true,LONG_MAX,watch,0),kCFRunLoopCommonModes);
+    void *ax = dlopen("/usr/lib/libAccessibility.dylib",RTLD_LAZY);
+    void (*on)(int) = dlsym(ax,"_AXSSetAutomationEnabled"), (*app)(int) = dlsym(ax,"_AXSApplicationAccessibilitySetEnabled");
+    dispatch_async(dispatch_get_main_queue(),^{ if (swift()) { if (on) on(1); if (app) app(1); } });
     [NSThread detachNewThreadWithBlock:^{ run(); }];
 }
