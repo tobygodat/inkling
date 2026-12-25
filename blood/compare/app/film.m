@@ -131,6 +131,8 @@ static NSView *named(NSView *view, NSString *name) {
             return;
         }
         if ([verb isEqual:@"wait"]) return;
+        // What goes wrong with the next answer: key, offline or cut.
+        if ([verb isEqual:@"fault"]) { [[NSString stringWithFormat:@"0 %@",part[1]] writeToFile:[env[@"INKLING_DATA_DIR"] stringByAppendingPathComponent:@"fake.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil]; return; }
         if ([verb isEqual:@"tab"]) { [stage selectNextKeyView:nil]; return; }
         if ([verb isEqual:@"key"]) {
             unichar c = [part[1] integerValue]==125 ? NSDownArrowFunctionKey : NSUpArrowFunctionKey;
@@ -206,14 +208,15 @@ static NSView *named(NSView *view, NSString *name) {
         // Snapshot mode suppresses NSPopover's own window. Show its actual
         // content at the anchor. Native border and window effects are absent.
         NSView *pop = db[@"reader.popoverView"];
-        for (NSView *child in [root.subviews copy])
+        for (NSView *child in [frame.subviews copy])
             if ([child.identifier isEqual:@"film.pop"] && child!=pop) [child removeFromSuperview];
         if (pop && !pop.superview) {
             pop.identifier = @"film.pop";
-            [root addSubview:pop];
+            [frame addSubview:pop];
         }
         // A real one hangs from its button at every height. AppKit takes 0.04 to 0.09 s to resize it, not shown here.
-        if (pop) [pop setFrameOrigin:NSMakePoint(size.width-pop.frame.size.width-24,size.height-pop.frame.size.height-62)];
+        // Being its own window it may also hang past this one, so in a small window it moves up to stay whole.
+        if (pop) [pop setFrameOrigin:NSMakePoint(size.width-pop.frame.size.width-24,MAX(6,size.height-pop.frame.size.height-62))];
         [frame layoutSubtreeIfNeeded];
         display(clock);
         [CATransaction flush];

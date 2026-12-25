@@ -20,6 +20,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/silent":
             time.sleep(1)
             return
+        if self.path == "/large":
+            self.send_response(200)
+            self.send_header("Content-Length", str(20 << 20))
+            self.end_headers()
+            try:
+                self.wfile.write(bytes(20 << 20))
+            except OSError:
+                pass
+            return
         assert self.headers["x-api-key"] is None, "a credential followed a redirect"
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")

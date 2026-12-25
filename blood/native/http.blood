@@ -207,11 +207,13 @@ priv fn received_headers(id: u64) -> Vec<host.Header> needs { Apple, Session } {
     }
     out
 }
+/// Room for the whole answer, so a server faster than its reader is not cut off.
+priv fn buffer_limit(req: host.Request) -> u64 { std.num.max(16777216,std.num.min(req.max_bytes,67108864)) }
 pub layer URLSession: host.Http needs { Apple, Session } {
     fn open(req: host.Request) -> host.Opened fails { host.HttpError } {
         let p = pool()
         defer Apple.pop(p)
-        start(req,16777216)?
+        start(req,buffer_limit(req))?
     }
     fn response_headers(id: u64) -> Vec<host.Header> {
         let p = pool()
@@ -223,7 +225,7 @@ pub layer URLSession: host.Http needs { Apple, Session } {
     fn send(req: host.Request) -> host.Response fails { host.HttpError } {
         let p = pool()
         defer Apple.pop(p)
-        let opened = start(req,std.num.max(16777216,std.num.min(req.max_bytes,67108864)))?
+        let opened = start(req,buffer_limit(req))?
         defer cancel(opened.id)
         let d = registry(opened.id, nil(), false)
         let lock = stream_lock(d)
@@ -271,8 +273,19 @@ test "loopback send streaming and cancellation" {
         assert host.Http.read(stream.id)? == b"first"
         assert host.Http.read(stream.id)? == b"second"
         assert host.Http.read(stream.id)?.len() == 0
-        let early = host.Http.open(host.Request { url: endpoint })?
+        let early = host.Http.open(host.Request { url: endpoint.clone() })?
         assert host.Http.read(early.id)? == b"first"
         host.Http.close(early.id)
+        // All of it arrives before the first read.
+        let file = host.Http.open(host.Request { url: "${endpoint}large" })?
+        defer host.Http.close(file.id)
+        let _ = Apple.scalar(Apple.cls(c"NSThread"), Apple.sel(c"sleepForTimeInterval:"), 1.0)
+        let got = 0u64
+        loop {
+            let chunk = host.Http.read(file.id)?
+            if chunk.is_empty() { break }
+            got += chunk.len()
+        }
+        assert got == 20971520
     }
 }
