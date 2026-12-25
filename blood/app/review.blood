@@ -43,6 +43,49 @@ test "a partial review survives a window update without applying pending changes
 /// How much lower the review's words start than the draft's.
 pub const REVIEW_DROP: f64 = 62.0
 
+/// The change Tab accepts: the one the review has come to, or the next that is undecided.
+pub fn review_turn(r: core.review.Review, at: u64) -> Option<u64> {
+    if at < r.changes.len() && r.changes[at].decision == .Pending { return .Some(at) }
+    r.next_pending(.Some(at))
+}
+test "Tab goes on from where the review started" {
+    let r = core.review.Review.new("teh a teh b teh","the a the b the")
+    assert review_turn(r,1) == .Some(1)
+    r.accept(1)
+    assert review_turn(r,1) == .Some(2)
+    r.accept(2)
+    assert review_turn(r,2) == .Some(0)
+}
+
+/// How high in the window a letter's paragraph starts, so words can stay put when another view
+/// takes over. Zero if it has no place yet.
+pub fn window_line(v: native.Obj, at: u64) -> f64 needs { native.Apple } {
+    let manager = native.get(v,c"textLayoutManager")
+    let content = native.get(manager,c"textContentManager")
+    let start = native.get(native.get(content,c"documentRange"),c"location")
+    if start == native.nil() { return 0.0 }
+    let loc = native.msg_two(content,native.Apple.sel(c"locationFromLocation:withOffset:"),start,native.num(at))
+    if loc == native.nil() { return 0.0 }
+    let here = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSTextRange"),c"alloc"),c"initWithLocation:",loc))
+    native.set(manager,c"ensureLayoutForRange:",here)
+    let piece = native.send(manager,c"textLayoutFragmentForLocation:",loc)
+    if piece == native.nil() { return 0.0 }
+    let y = native.Apple.dimensions(v,native.Apple.sel(c"textContainerOrigin")).h+native.Apple.bounds(piece,native.Apple.sel(c"layoutFragmentFrame")).y
+    native.Apple.convert(v,native.Apple.sel(c"convertRect:toView:"),native.frame(0.0,y,1.0,1.0),native.nil()).y
+}
+
+/// Scroll until that paragraph is at `line`.
+pub fn scroll_line(scroll: native.Obj, at: u64, line: f64) needs { native.Apple } {
+    let v = native.get(scroll,c"documentView")
+    let clip = native.get(scroll,c"contentView")
+    let r = bounds(clip)
+    let now = window_line(v,at)
+    if now == 0.0 { return }
+    let y = r.y+line-now
+    native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: std.f64.max(0.0,std.f64.min(y,bounds(v).h-r.h)) })
+    native.set(scroll,c"reflectScrolledClipView:",clip)
+}
+
 pub fn review_action(db: native.Obj, tag: u64) needs { Library,native.Apple } {
     if tag == 410 {
         if value(db,"review.active") == 1.0 { ask_stop(db); save(db,"review.active",0.0) }
@@ -233,6 +276,10 @@ pub fn review_text(root: native.Obj, r: core.review.Review, index: u64, p: nativ
     let last = std.f64.max(0.0,bounds(v).h-bounds(clip).h)
     native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: std.f64.min(y,last) })
     native.set(node(db,"review.scroll"),c"reflectScrolledClipView:",clip)
+    if value(db,"review.line") != 0.0 {
+        scroll_line(node(db,"review.scroll"),from,value(db,"review.line"))
+        save(db,"review.line",0.0)
+    }
     // The Ask bar covers the last 80 points.
     let edge = native.Apple.sel(c"characterIndexForInsertionAtPoint:")
     let first = native.Apple.at(v,edge,native.Size { w: 0.0,h: bounds(clip).y+4.0 }).bits()
@@ -246,6 +293,18 @@ pub fn review_text(root: native.Obj, r: core.review.Review, index: u64, p: nativ
         }
     }
     inline_controls(root,r,slots,p)
+}
+
+/// A review starts at the first change on the page the draft was showing, or after it. The changes
+/// above it come round again at the end.
+priv fn review_first(db: native.Obj, r: core.review.Review) -> u64 needs { native.Apple } {
+    let y = bounds(native.get(node(db,"writer.scroll"),c"contentView")).y
+    if y <= 0.0 { return 0 }
+    // The review's card and the header's fade cover the first lines.
+    let top = native.Apple.at(node(db,"writer.editor"),native.Apple.sel(c"characterIndexForInsertionAtPoint:"),native.Size { w: 0.0,h: y+REVIEW_DROP+24.0 }).bits()
+    let .Some(at) = native.convert_range(r.draft,native.Range { location: top,length: 0 },true) else { return 0 }
+    for c in r.changes { if c.start >= at.location { return c.id } }
+    0
 }
 
 pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { native.Apple } {
@@ -328,6 +387,7 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
     style(stats,"Inter-Regular",12.0,p.muted)
     place(stats,side+12.0,top+26.0,width-154.0,20.0)
     let .Some(r) = unpack_review(native.text(node(db,"review.session"))) else { return }
+    if previous != 2.0 { save(db,"review.index",review_first(db,r).to_f64()) }
     let i = value(db,"review.index").to_u64()
     let .Some(c) = r.change(i) else { return }
     let s = r.stats()
@@ -353,11 +413,13 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
     place(node(db,"review.scroll"),side,prose_top,width,h-prose_top)
     // Never shorter than it is, or the scroll view would lose its place.
     native.Apple.size(view,native.Apple.sel(c"setFrameSize:"),native.Size { w: width,h: std.f64.max(bounds(view).h,std.f64.max(1.0,bottom-prose_top-8.0)) })
-    // The review opens where the draft was. Its card covers 62 points more than the draft's title does.
+    // The review opens where the draft was, its first change on the line it had there.
     if previous != 2.0 {
         native.put(node(db,"review.shown"),"look",native.string(""))
         let y = bounds(native.get(node(db,"writer.scroll"),c"contentView")).y
         native.Apple.size(native.get(node(db,"review.scroll"),c"contentView"),native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: if y > 0.0 { y+REVIEW_DROP } else { 0.0 } })
+        let at = native.convert_range(r.draft,native.Range { location: c.start,length: 0 },false)
+        if y > 0.0 && at is .Some(a) { save(db,"review.line",window_line(node(db,"writer.editor"),a.location)) }
     }
     let pills = review_text(root,r,i,p)
     save(db,"review.inline",if pills { 1.0 } else { 0.0 })

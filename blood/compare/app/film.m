@@ -94,17 +94,6 @@ static void track(NSDictionary *db, NSView *frame, NSInteger i, FILE *out) {
             [v insertText:more replacementRange:NSMakeRange(v.string.length,0)];
             return;
         }
-        if ([verb isEqual:@"link"]) {
-            NSTextView *v = db[@"reader"];
-            __block NSInteger skip = [part[1] integerValue];
-            [v.textStorage enumerateAttribute:NSLinkAttributeName inRange:NSMakeRange(0,v.string.length) options:0 usingBlock:^(NSURL *url, NSRange r, BOOL *stop) {
-                if (!url || ![url.scheme hasPrefix:@"http"] || skip-->0) return;
-                [v scrollRangeToVisible:r];
-                [v.delegate textView:v clickedOnLink:url atIndex:r.location];
-                *stop = YES;
-            }];
-            return;
-        }
         if ([verb isEqual:@"resize"]) { resizing = 0; return; }
         if ([verb isEqual:@"fold"]) { db[@"ask.folded"] = @([part[1] integerValue]); [root performSelector:@selector(changed:) withObject:nil]; return; }
         if ([verb isEqual:@"walden"]) {
@@ -132,6 +121,8 @@ static void track(NSDictionary *db, NSView *frame, NSInteger i, FILE *out) {
     NSArray *(^words)(NSString *) = ^(NSString *name) {
         return [[env[name] componentsSeparatedByString:@" "] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length>0"]];
     };
+    // As after a click on the row that is open.
+    if (root.window.firstResponder==root.window) [root.window makeFirstResponder:root];
     for (NSString *step in words(@"FILM_BEFORE")) play(step);
     [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.6]];
     NSArray *steps = words(@"FILM_STEPS");
