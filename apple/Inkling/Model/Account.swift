@@ -12,11 +12,16 @@ import UIKit
 
 /// Account sign-in, background sync, RSS/Atom feeds and Readwise over `inkling-sync` (ADR 0004,
 /// ADR 0007, TOB-556). Runs sync at launch, when the app becomes active, 3 s after a local change
-/// settles and every 5 minutes while open. Nothing shows while sync works; any failure sets
+/// settles, within 30 s of the reader's place moving and every 5 minutes while open. Nothing shows while sync works; any failure sets
 /// `syncStopped` until the next sync succeeds.
 @Observable
 final class Account {
     private static let settleDelay: Duration = .seconds(3)
+    /// Reading moves the place at every pause, and each sync reads every document and highlight, so
+    /// the places of half a minute go up together.
+    private static let placeDelay: Duration = .seconds(30)
+    /// Coming back to the app this soon after a sync finds nothing worth another one.
+    private static let freshness: Duration = .seconds(15)
     private static let pollInterval: Duration = .seconds(5 * 60)
 
     let client: SyncClient
@@ -46,6 +51,8 @@ final class Account {
     @ObservationIgnored private var senderDecisions = 0
     @ObservationIgnored private var syncTask: Task<Void, Never>?
     @ObservationIgnored private var settleTask: Task<Void, Never>?
+    @ObservationIgnored private var placeTask: Task<Void, Never>?
+    @ObservationIgnored private var lastSynced: ContinuousClock.Instant?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var signInTask: Task<Void, Never>?
     @ObservationIgnored private var activeSession: SignInSession?
@@ -92,6 +99,28 @@ final class Account {
         }
     }
 
+    /// Sends the reader's place within 30 seconds, along with those it moves to meanwhile.
+    func syncPlaceLater() {
+        guard signedIn, placeTask == nil else { return }
+        placeTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.placeDelay)
+            guard !Task.isCancelled else { return }
+            self?.syncNow()
+        }
+    }
+
+    /// Sends a place still waiting to go: the reader left the page or the app.
+    func syncPlaceNow() {
+        if placeTask != nil { syncNow() }
+    }
+
+    /// Syncs as the app comes to the front, unless one is running or has just finished.
+    func syncOnReturn() {
+        if syncing { return }
+        if let lastSynced, ContinuousClock.now - lastSynced < Self.freshness { return }
+        syncNow()
+    }
+
     /// Triggers a sync now, or queues one more pass when a sync is already running.
     func syncNow() {
         guard signedIn else { return }
@@ -127,6 +156,8 @@ final class Account {
             return nil
         }
         syncing = true
+        placeTask?.cancel()
+        placeTask = nil
         shelf.flushPlacesAsync(triggerSync: false)
         shelf.activeWriter?.saveNow(triggerSync: false)
 
@@ -151,6 +182,7 @@ final class Account {
                 heldDocs: heldDocs
             )
             report = applied
+            lastSynced = .now
             syncStopped = false
             readwiseConnected = applied.readwiseConnected
             if applied.artworkUpdated > 0 { ThumbnailStore.shared.retryMissing() }

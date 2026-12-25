@@ -729,7 +729,7 @@ final class Shelf {
         } else {
             self.write(write)
         }
-        if triggerSync { account.syncSoon() }
+        if triggerSync { account.syncPlaceLater() }
     }
 
     /// Puts an item whose place moved back where it was, touching only the one list it is in, so

@@ -333,6 +333,7 @@ struct ReaderView: View {
             Task { [shelf] in
                 try? await Task.sleep(for: .milliseconds(350))
                 shelf.flushPlacesAsync()
+                shelf.account.syncPlaceNow()
             }
         }
         .onAppear {

@@ -50,10 +50,11 @@ struct RootView: View {
         #endif
         .onChange(of: phase) {
             if phase == .active {
-                shelf.account.syncNow()
+                shelf.account.syncOnReturn()
                 Task { await shelf.finishArticles() }
             } else {
                 shelf.flushPlaces()
+                shelf.account.syncPlaceNow()
             }
         }
         .alert("Something went wrong", isPresented: Binding(get: { shelf.failure != nil }, set: { if !$0 { shelf.failure = nil } })) {
