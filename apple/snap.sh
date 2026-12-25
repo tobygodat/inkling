@@ -5,7 +5,7 @@
 #   apple/snap.sh iphone <udid>[,<udid>…] [test…]  on booted Simulators, through XCUITest, headless
 #
 # The iPhone app is built once, then its journeys share out over the Simulators given, so more
-# Simulators finish sooner. INKLING_SNAP_SHARD=<i>/<n> runs the i-th of n shares.
+# Simulators finish sooner. INKLING_SNAP_SHARD=<i>/<n> runs the i-th of n shares, on either.
 #
 # Named tests run alone: a Mac one as `signInSyncInboxFeedsAndReadwise()`, an iPhone one as
 # `testSignInSyncInboxFeedsAndReadwise`.
@@ -31,11 +31,42 @@ derived="$root/target/apple"
 rm -rf "$derived/$where".xcresult "$derived/$where"-*.xcresult
 status=0
 
+# share <test…>: the tests INKLING_SNAP_SHARD=<i>/<n> keeps, for one of n machines. They are dealt
+# longest first to the share with the fewest seconds so far, by what each took on a GitHub runner.
+share() {
+  python3 - "${INKLING_SNAP_SHARD:-1/1}" "$@" <<'EOF'
+import sys
+seconds = {"testEveryScreenInLightAndDark": 170,
+           "testSignInSyncInboxFeedsAndReadwise": 85, "testAskAnswersWithACitationAcrossTabs": 60, "testSwipeAPageBackAndTurnItRound": 110,
+           "testWritingPage": 50, "testChaptersAndFootnotes": 45,
+           "everyScreenInLightAndDark()": 23, "theAskBarAnswersFromTheLibraryAndKeepsOneConversation()": 13,
+           "signInSyncInboxFeedsAndReadwise()": 12, "theAskBarFoldsWhileThePageScrollsOn()": 8, "chaptersAndFootnotes()": 5,
+           "writingLiveMarkdownDocumentsAndInlineReview()": 5, "aLookIsKeptAndRedrawsTheReader()": 4, "listeningFollowsThePassage()": 3}
+took = lambda run: seconds.get(run.split("@")[0], 1 if run.endswith("()") else 60)
+i, n = map(int, sys.argv[1].split("/"))
+shares = [[0, []] for _ in range(n)]
+for run in sorted(sys.argv[2:], key=lambda run: (-took(run), run)):
+    share = min(shares, key=lambda share: share[0])
+    share[0] += took(run)
+    share[1].append(run)
+print(" ".join(shares[i - 1][1]))
+EOF
+}
+
 case "$where" in
   mac)
     shift
     only=()
     for test in "$@"; do only+=("-only-testing:InklingMacSnapshots/MacSnapshots/$test"); done
+    if [ $# -eq 0 ] && [ -n "${INKLING_SNAP_SHARD:-}" ]; then
+      # Skip what the other shares run, so a test this doesn't find runs in every share, not in none.
+      all=($(sed -n 's/^ *@Test.* func \([A-Za-z0-9]*\)().*/\1()/p' apple/Snapshots/Mac/*.swift))
+      mine=" $(share "${all[@]}") "
+      [ "$mine" != "  " ] || { echo "FAIL share $INKLING_SNAP_SHARD has no tests" >&2; exit 1; }
+      for test in "${all[@]}"; do
+        [[ "$mine" == *" $test "* ]] || only+=("-skip-testing:InklingMacSnapshots/MacSnapshots/$test")
+      done
+    fi
     mkdir -p "$out/mac"
     TEST_RUNNER_INKLING_SNAP_OUT="$out" xcodebuild test -project apple/Inkling.xcodeproj -scheme MacSnapshots \
       -destination 'platform=macOS' -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO \
@@ -56,23 +87,7 @@ case "$where" in
     for test in "${tests[@]}"; do
       if grep -qx "$test" <<<"$both"; then all+=("$test@light" "$test@dark"); else all+=("$test"); fi
     done
-    # INKLING_SNAP_SHARD=<i>/<n> keeps the i-th of n shares, for one of n machines. The journeys are
-    # dealt longest first to the share with the fewest seconds so far, by what each took on a GitHub runner.
-    runs=($(python3 - "${INKLING_SNAP_SHARD:-1/1}" "${all[@]}" <<'EOF'
-import sys
-seconds = {"testEveryScreenInLightAndDark": 170,
-           "testSignInSyncInboxFeedsAndReadwise": 85, "testAskAnswersWithACitationAcrossTabs": 60, "testSwipeAPageBackAndTurnItRound": 110,
-           "testWritingPage": 50, "testChaptersAndFootnotes": 45}
-took = lambda run: seconds.get(run.split("@")[0], 60)
-i, n = map(int, sys.argv[1].split("/"))
-shares = [[0, []] for _ in range(n)]
-for run in sorted(sys.argv[2:], key=lambda run: (-took(run), run)):
-    share = min(shares, key=lambda share: share[0])
-    share[0] += took(run)
-    share[1].append(run)
-print(" ".join(shares[i - 1][1]))
-EOF
-))
+    runs=($(share "${all[@]}"))
     [ ${#runs[@]} -gt 0 ] || { echo "FAIL share ${INKLING_SNAP_SHARD:-1/1} has no journeys" >&2; exit 1; }
     # One Simulator takes its share in one test run, which installs and launches the test runner
     # once. Several take one journey at a time.
