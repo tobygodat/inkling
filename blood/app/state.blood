@@ -79,7 +79,7 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
     let tab = value(db, "tab").to_u64()
     let row = value(db, "selection").to_u64()
     let slid = native.phone() && value(db,"slide") == 1.0
-    if slid && (t <= 0.0 || (t >= 1.0 && value(db,"page.held") == 0.0)) { slide_end(root) }
+    if slid && value(db,"page.held") == 0.0 && t == value(db,"target") { slide_end(root) }
     let slide = native.phone() && value(db,"slide") == 1.0
     if t == 0.0 { save(db, "folded", 0.0) }
     let hid = value(db,"reader.hidden")
@@ -98,9 +98,9 @@ pub fn travel(root: native.Obj) needs { Library, native.Apple } {
     if slide { slide_move(root,t) }
     hidden(detail, t == 0.0)
     // Both bodies are faint where they meet, so neither prints over the other.
-    if compact { bar_travel(root,t); title_flight(root,t) }
+    if compact { bar_travel(root,t) }
     alpha(detail, if compact { page_shown(db,t) } else { t })
-    alpha(list, if slide { 1.0 } else if compact { clamp(1.0 - t / LIST_GONE) } else { 1.0 })
+    alpha(list, if slide { 1.0 } else if compact { clamp(1.0 - t / PAGE_GONE) } else { 1.0 })
     if compact {
         let line = node(db, "line")
         let mark = 34.0f64
@@ -191,12 +191,13 @@ pub fn go(root: native.Obj, target: f64) needs { Library, native.Apple } {
     if target==1.0 && value(db,"target")==0.0 && value(db,"page")==0.0 { impact(0.45) }
     let changed = target != value(db,"target")
     save(db, "target", target)
+    if value(db,"page") != target && slide_ready(db) { slide_begin(root) }
     if native.phone() {
         if target == 0.0 { reader_sheet_dismiss(root) }
         // A cancelled swipe keeps the same header. Never blank the bar
         // (and its back button) while waiting for the page to catch up.
         let still = value(db,"reduced")==1.0 && value(db,"tab")!=2.0
-        if (changed || still) && value(db,"page")!=target && !bar_follows(db) {
+        if (changed || still) && value(db,"page")!=target && !bar_follows(db) && value(db,"slide")==0.0 {
             let bar = native.get(navigator(root),c"navigationBar")
             native.fade(bar,native.INKLINGMOTION_REDUCEDDURATION)
             if still { alpha(bar,1.0) }
@@ -220,7 +221,7 @@ pub fn tick(root: native.Obj, link: native.Obj) needs { Library, native.Apple } 
     let goal = value(db, "target")
     let t = value(db, "page")
     let v = value(db, "speed")
-    let next = clamp(page_step(t,mut v,goal,dt))
+    let next = clamp(page_step(t,mut v,goal,dt,if value(db,"slide") == 1.0 { native.INKLINGMOTION_PLACESPRING } else { native.INKLINGMOTION_PAGESPRING }))
     if value(db,"reduced")==1.0 {
         if t!=goal { native.fade(root,native.INKLINGMOTION_REDUCEDDURATION) }
         next=goal
@@ -238,7 +239,6 @@ pub fn tick(root: native.Obj, link: native.Obj) needs { Library, native.Apple } 
         // VoiceOver moves to the page that has arrived.
         if native.phone() && goal!=value(db,"motion.stood") { native.Apple.screen_changed() }
         save(db,"motion.stood",goal)
-        reader_drop(db,"flight.folded")
         reader_track(root)
         if goal==0.0 && value(db,"reader.reload")==1.0 { save(db,"reader.reload",0.0); reload(db); refresh(root,false) }
         else if goal==0.0 && native.phone() {
@@ -254,12 +254,8 @@ pub fn pan(root: native.Obj, sender: native.Obj) needs { Library, native.Apple }
     let w = bounds(root).w
     if state == 1 {
         stop(db)
-        // A page at rest comes away whole. One caught between keeps fading as it was.
-        if value(db,"page") == 1.0 && value(db,"tab") != 2.0 && value(db,"pin") == 0.0 && value(db,"reduced") == 0.0 && value(db,"slide") == 0.0 { slide_begin(root) }
-        if value(db,"slide") == 0.0 {
-            save(db,"flight.folded",value(db,"folded"))
-            save(db,"folded",0.0)
-        }
+        if slide_ready(db) { slide_begin(root) }
+        if value(db,"slide") == 0.0 { save(db,"folded",0.0) }
         save(db,"distance",0.0)
         save(db, "grab", value(db, "page"))
         save(db,"page.held",1.0)
@@ -281,10 +277,10 @@ pub fn pan(root: native.Obj, sender: native.Obj) needs { Library, native.Apple }
     }
 }
 
-pub fn page_step(t:f64,mut v:f64,goal:f64,dt:f64) -> f64 {
+pub fn page_step(t:f64,mut v:f64,goal:f64,dt:f64,spring:f64) -> f64 {
     // Exact critically damped response, including velocity when grabbed.
     // SwiftUI Spring(duration:bounce:0) uses one angular cycle per duration.
-    let omega = 6.283185307179586/native.INKLINGMOTION_PAGESPRING
+    let omega = 6.283185307179586/spring
     let decay = std.f64.exp(-omega*dt)
     let x = t-goal
     let c = v+omega*x
