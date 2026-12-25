@@ -198,6 +198,22 @@ pub fn cover_leaves(root: native.Obj) needs { native.Apple } {
     appear(node(store(root),"nav.bar"))
     let _ = native.get(cover,c"removeFromSuperview")
 }
+/// Under Reduce Motion the held page fades off the page it was opened from, and not off a list
+/// nobody was looking at. That one has its bar in the picture.
+pub fn cover_held(root: native.Obj,t: f64) needs { native.Apple } {
+    let db = store(root)
+    let held = value(db,"page.held") == 1.0 && t < 1.0
+    let cover = if held { profile_cover(db) } else { node(db,"profile.cover") }
+    if cover == native.nil() { return }
+    let up = native.get(cover,c"superview") == root
+    if !held { if up { let _ = native.get(cover,c"removeFromSuperview") }; return }
+    if !up { let _ = native.msg_two(root,native.Apple.sel(c"insertSubview:belowSubview:"),cover,node(db,"detail")) }
+    let seen = clamp(1.0-t/PAGE_GONE)
+    save(db,"profile.coverSeen",seen)
+    alpha(cover,seen)
+    alpha(node(db,"list"),0.0)
+    if !bar_page(db) { alpha(node(db,"nav.bar"),0.0) }
+}
 priv fn cover_key(db: native.Obj) -> str needs { native.Apple } {
     "${value(db,"tab")}|${native.text(node(db,"profile.book${value(db,"tab").to_u64()}"))}|${value(db,"night")}|${value(db,"size")}|${value(db,"layoutWidth")}"
 }
@@ -236,11 +252,14 @@ pub fn return_to_profile(root: native.Obj) needs { native.Apple,Library } {
     defer native.set(db,c"removeObjectForKey:",native.string("profile.back$tab"))
     let item = entry(db,tab,value(db,"selection").to_u64())
     if native.text(node(item,"id")) != native.text(node(db,"profile.book$tab")) || !route(root).is_empty() { return }
+    // Its picture may be partly there already, under a finger.
+    let seen = value(db,"profile.coverSeen")
+    save(db,"profile.coverSeen",0.0)
     let pin = pin_slot(db,native.text(node(db,"profile.pin$tab")))
     if pin > 0 { save(db,"page$tab",0.0); save(db,"pin",pin.to_f64()) }
     if native.get(back,c"count").bits() == 0 {
         refresh(root,false)
-        if value(db,"reduced") != 0.0 { reader_drop(db,"profile.cover"); form_appear(root) }
+        if value(db,"reduced") != 0.0 { reader_drop(db,"profile.cover"); form_appear(root,seen) }
         return
     }
     let list = native.make(c"NSMutableArray")
@@ -252,7 +271,7 @@ pub fn return_to_profile(root: native.Obj) needs { native.Apple,Library } {
     native.set(navigator(root),c"setDelegate:",root)
     nav_items(db,false)
     let _ = native.msg_two(navigator(root),native.Apple.sel(c"setViewControllers:animated:"),list,native.nil())
-    if value(db,"reduced") != 0.0 { reader_drop(db,"profile.cover"); form_appear(root); return }
+    if value(db,"reduced") != 0.0 { reader_drop(db,"profile.cover"); form_appear(root,seen); return }
     // UIKit draws the page's bar a frame or two after it is set.
     if cover != native.nil() {
         let _ = native.msg_two(host,native.Apple.sel(c"insertSubview:belowSubview:"),cover,node(db,"tab-bar"))
