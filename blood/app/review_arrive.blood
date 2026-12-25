@@ -1,7 +1,7 @@
 namespace app
 
 /// One laid out line of a page, in the page's own points.
-struct Line { to: u64,y: f64,h: f64,top: f64 }
+struct Line { line: native.Obj,first: u64,from: u64,to: u64,x: f64,y: f64,h: f64,top: f64 }
 
 priv fn page_inset(v: native.Obj) -> native.Size needs { native.Apple } {
     if !native.phone() { return native.Apple.dimensions(v,native.Apple.sel(c"textContainerOrigin")) }
@@ -21,7 +21,7 @@ priv fn part_lines(v: native.Obj, part: native.Obj) -> Vec<Line> needs { native.
         let line = native.send(lines,c"objectAtIndex:",native.num(i))
         let r = native.text_range(line,c"characterRange")
         let box = native.Apple.bounds(line,native.Apple.sel(c"typographicBounds"))
-        out.push(Line { to: first+r.location+r.length,y: inset.h+frame.y+box.y,h: box.h,top: inset.h+frame.y })
+        out.push(Line { line,first,from: first+r.location,to: first+r.location+r.length,x: inset.w+frame.x+box.x,y: inset.h+frame.y+box.y,h: box.h,top: inset.h+frame.y })
     }
     out
 }
@@ -55,8 +55,12 @@ priv fn lines_between(v: native.Obj, top: f64, bottom: f64) -> Vec<Line> needs {
     out
 }
 
-/// Paper over a part of the page, deaf to touches, gone after a while.
-priv fn paper_over(view: native.Obj, r: native.Rect, paper: u64) -> native.Obj needs { native.Apple } {
+priv fn letter_x(l: Line, at: u64) -> f64 needs { native.Apple } {
+    l.x+native.Apple.character(l.line,native.Apple.sel(c"locationForCharacterAtIndex:"),at-l.first).w
+}
+
+/// A sheet over a part of the page, deaf to touches, gone after a while.
+priv fn sheet_over(view: native.Obj, r: native.Rect) -> native.Obj needs { native.Apple } {
     let host = if native.phone() { native.view(.Box,r) } else { pass_box(view,r) }
     if native.phone() {
         native.set(host,c"setUserInteractionEnabled:",native.nil())
@@ -64,9 +68,7 @@ priv fn paper_over(view: native.Obj, r: native.Rect, paper: u64) -> native.Obj n
         native.set(host,c"setClipsToBounds:",native.num(1))
         native.add(view,host)
     } else { native.set(host,c"setAccessibilityHidden:",native.num(1)) }
-    let layer = native.get(host,c"layer")
-    native.set(layer,c"setMasksToBounds:",native.num(1))
-    native.set(layer,c"setBackgroundColor:",native.get(native.color(paper),c"CGColor"))
+    native.set(native.get(host,c"layer"),c"setMasksToBounds:",native.num(1))
     host
 }
 
@@ -78,22 +80,36 @@ pub fn review_arrived(db: native.Obj) needs { native.Apple } {
     forget(db,"review.arrival")
 }
 
-/// How the changes reach the page. Nothing on it moves: the words before the first change stay as they are,
-/// and the lines from there on fade in with their marks. The review is already set in `view`. The two are scrolled down by `to` and `from`.
-pub fn review_arrive(db: native.Obj, view: native.Obj, r: core.review.Review, from: f64, to: f64, h: f64, paper: u64) needs { native.Apple } {
+/// How the changes reach the page. Every word of the draft is there throughout, and the words that are new
+/// fade in, from under paper of their own. The review is already set in `view`, scrolled down by `y`.
+/// `ends` says where each change stops in its text.
+pub fn review_arrive(db: native.Obj, view: native.Obj, r: core.review.Review, ends: Vec<u64>, y: f64, h: f64, paper: u64) needs { native.Apple } {
     let w = bounds(view).w
-    let lines = lines_between(view,to,to+h)
-    if lines.is_empty() || w*h < 1.0 { return }
-    let top = to
-    if std.f64.abs(to-from) < 1.0 {
-        let segments = r.segments()
-        let same = if segments[0] is .Unchanged(s) { markup.utf16_len(s) } else { 0 }
-        top = to+h
-        for l in lines { if l.to > same { top = l.y; break } }
-    }
-    let host = paper_over(view,native.frame(0.0,top,w,std.f64.max(0.0,to+h-top)),paper)
+    let host = sheet_over(view,native.frame(0.0,y,w,h))
     native.put(db,"review.arrival",host)
+    let sheet = native.get(host,c"layer")
+    let lines = lines_between(view,y,y+h)
+    let at = 0u64
+    for segment in r.segments() {
+        match segment {
+            .Unchanged(s) => at += markup.utf16_len(s),
+            .Change(c) => {
+                let (from,to) = (at+markup.utf16_len(c.removed),ends[c.id])
+                at = to
+                for l in lines {
+                    let (a,b) = (std.num.max(from,l.from),std.num.min(to,l.to))
+                    if a >= b { continue }
+                    let x = letter_x(l,a)
+                    let cover = native.make(c"CALayer")
+                    native.set(cover,c"setBackgroundColor:",native.get(native.color(paper),c"CGColor"))
+                    let down = l.y-y
+                    let _ = native.Apple.rect(cover,native.Apple.sel(c"setFrame:"),native.frame(x,if native.phone() { down } else { h-down-l.h },(if b == l.to { w } else { letter_x(l,b) })-x,l.h))
+                    native.set(sheet,c"addSublayer:",cover)
+                }
+            },
+        }
+    }
     alpha(host,0.0)
     native.Apple.later(host,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),2.0)
-    native.settle(native.get(host,c"layer"),"opacity",1.0,0.20)
+    native.settle(sheet,"opacity",1.0,0.20)
 }
