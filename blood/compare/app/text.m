@@ -286,6 +286,8 @@ static void display(CALayer *layer) {
                 done = (mark!=nil)==to;
                 if (!done) worst = MAX(worst,follow(2));
             }
+            NSDictionary *m = db[@"reader.model"];
+            printf("  selected %lu+%lu, first mark %.0f+%.0f of %.0f, ends \"%s\" \"%s\"\n",r.location,r.length,[m[@"reader.mark0"] doubleValue],[m[@"reader.length0"] doubleValue],[m[@"reader.marks"] doubleValue],[[text.string substringWithRange:NSMakeRange(r.location,12)] stringByReplacingOccurrencesOfString:@"\n" withString:@"|"].UTF8String,[[text.string substringWithRange:NSMakeRange(NSMaxRange(r)-12,12)] stringByReplacingOccurrencesOfString:@"\n" withString:@"|"].UTF8String);
             printf("  %s after %.0f ms, longest hold %.1f, selection now %lu\n",to ? "highlighted" : "removed",now()-start,worst,text.selectedRange.length);
             follow(200);
         }

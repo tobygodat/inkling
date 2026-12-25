@@ -25,13 +25,35 @@ pub fn reader_register(cls:native.Obj) -> bool needs { native.Apple,ReaderEvents
         && native.method(cls,c"textView:menu:forEvent:atIndex:",ReaderEvents.context(),c"@@:@@@Q")
 }
 
-pub fn reader_covers(m:native.Obj,r:native.Range) -> Option<u64> needs { native.Apple } {
+priv fn blank_at(words:native.Obj,at:u64) -> bool needs { native.Apple } {
+    let blank=native.get(native.Apple.cls(c"NSCharacterSet"),c"whitespaceAndNewlineCharacterSet")
+    let letter=native.send(words,c"characterAtIndex:",native.num(at)).bits() & 65535
+    native.send(blank,c"characterIsMember:",native.num(letter)).bits() & 255 != 0
+}
+/// A highlight never keeps the space at its ends, and a selected paragraph ends in a line break.
+pub fn reader_covers(m:native.Obj,selected:native.Range) -> Option<u64> needs { native.Apple } {
+    let r=selected
+    let words=native.get(node(m,"reader.text"),c"string")
+    while r.length>0 && blank_at(words,r.location+r.length-1) { r.length-=1 }
+    while r.length>0 && blank_at(words,r.location) { r.location+=1; r.length-=1 }
     if r.length==0 { return .None }
     for i in 0u64..value(m,"reader.marks").to_u64() {
         let start=value(m,"reader.mark$i")
         if start<=r.location.to_f64() && start+value(m,"reader.length$i")>=r.location.to_f64()+r.length.to_f64() { return .Some(i) }
     }
     .None
+}
+
+test "a whole paragraph selected again still finds its highlight" {
+    provide { native.Apple } {
+        let pool=native.pool()
+        defer native.Apple.pop(pool)
+        let m=native.make(c"NSMutableDictionary")
+        native.put(m,"reader.text",native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSAttributedString"),c"alloc"),c"initWithString:",native.string("One.\nTwo words.\nThree."))))
+        save(m,"reader.marks",1.0); save(m,"reader.mark0",5.0); save(m,"reader.length0",10.0)
+        assert reader_covers(m,native.Range { location:5,length:11 })==.Some(0) && reader_covers(m,native.Range { location:4,length:12 })==.Some(0)
+        assert reader_covers(m,native.Range { location:3,length:12 }) is .None && reader_covers(m,native.Range { location:15,length:1 }) is .None
+    }
 }
 
 pub fn reader_edit_mark(db:native.Obj,r:native.Range) -> bool needs { native.Apple,std.sys.Fs,std.sys.Random,std.sys.Clock } {
