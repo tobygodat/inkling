@@ -199,9 +199,19 @@ fn unwritten(e: std.sys.IoError) -> SpeechError {
     match e.kind { .Other { code } if code == 28 || code == 69 => .Full, _ => .Failed { message: "The voice files couldn’t be saved." } }
 }
 
-fn download_asset(asset: Asset, dest: str) needs { host.Http, host.Hash, std.sys.Fs } fails { SpeechError } {
+fn kept_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return 0 }
+    st.len
+}
+
+/// Adds what's missing after the `kept` bytes of `dest`. An answer that doesn't go on from there adds
+/// nothing, and the file then fails its check.
+fn fetch_rest(asset: Asset, dest: str, kept: u64) needs { host.Http, std.sys.Fs } fails { SpeechError } {
+    let headers: Vec<host.Header> = [host.Header { name: "Accept-Encoding", value: "identity" }]
+    if kept > 0 { headers.push(host.Header { name: "Range", value: "bytes=$kept-" }) }
     let req = host.Request {
         url: "$PACK_BASE_URL${asset.path}"
+        headers
         redirects: true
         answer_ms: 60000
         timeout_ms: 60000
@@ -209,29 +219,68 @@ fn download_asset(asset: Asset, dest: str) needs { host.Http, host.Hash, std.sys
         total_ms: 86400000
         max_bytes: asset.bytes + 1024
     }
-    let stream = host.Http.open(req) catch {
-        host.HttpError.Offline => fail .Offline
-        _ => fail .Failed { message: "The voice files aren’t available." }
-    }
+    let stream = host.Http.open(req) catch { e => fail unreached(e) }
     defer host.Http.close(stream.id)
-    if stream.status != 200 {
-        fail .Failed { message: "The voice files aren’t available." }
-    }
-    let buf = std.bytes.Bytes.with_capacity(asset.bytes)
-    loop {
-        let chunk = host.Http.read(stream.id) catch {
-            host.HttpError.Offline => fail .Offline
-            _ => fail .Failed { message: "The voice files aren’t available." }
+    let size = kept
+    if stream.status == 206 && kept > 0 {
+        let range = "bytes $kept-${asset.bytes - 1}/${asset.bytes}"
+        let goes_on = false
+        for h in host.Http.response_headers(stream.id) {
+            if std.text.lower(h.name) == "content-range" && h.value == range { goes_on = true }
         }
-        if chunk.len() == 0 { break }
-        if buf.len() + chunk.len() > asset.bytes { fail .Damaged }
-        buf.push_bytes(chunk)
+        if !goes_on { return }
+    } else if stream.status == 200 { size = 0 }
+    else if stream.status == 416 { return }
+    else { fail .Failed { message: "The voice files aren’t available." } }
+    let fd = std.sys.Fs.open(dest, if size > 0 { .Append } else { .Truncate }) catch { e => fail unwritten(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    loop {
+        let chunk = host.Http.read(stream.id) catch { e => fail unreached(e) }
+        size += chunk.len()
+        if chunk.is_empty() || size > asset.bytes { return }
+        std.sys.Fs.write_all(fd, chunk) catch { e => fail unwritten(e) }
     }
-    let data = buf.into_vec()
-    if data.len() != asset.bytes || hex_lower(host.Hash.sha256(data)) != asset.digest {
-        fail .Damaged
+}
+
+fn unreached(e: host.HttpError) -> SpeechError {
+    match e {
+        .Offline => .Offline
+        .Cancelled => .Cancelled
+        _ => .Failed { message: "The voice files aren’t available." }
     }
-    std.sys.Fs.write(dest, data) catch { e => fail unwritten(e) }
+}
+
+/// The address names one version of the file and the whole of it is checked, so what an earlier try
+/// left is safe to add to. If that turns out wrong, it's fetched once more from the start.
+fn download_asset(asset: Asset, dest: str) needs { host.Http, host.Hash, std.sys.Fs } fails { SpeechError } {
+    let resumed = kept_bytes(dest) > 0
+    loop {
+        let kept = kept_bytes(dest)
+        if kept < asset.bytes {
+            let got: Result<(), SpeechError> = try fetch_rest(asset, dest, kept)
+            if got is .Err(e) {
+                // A line that drops is picked up again for as long as each try brings something.
+                if e != .Full && e != .Cancelled && kept_bytes(dest) > kept { continue }
+                fail e
+            }
+        }
+        let whole = try verify_file(dest, asset)
+        if whole is .Ok(_) { return }
+        std.sys.Fs.remove(dest) catch { e => if e.kind != .NotFound { fail unwritten(e) } }
+        if !resumed { fail .Damaged }
+        resumed = false
+    }
+}
+
+/// What's here already stays for the next try, unless the disk is full or the download was cancelled.
+fn fetch_pack(stage: str, assets: [Asset]) needs { host.Http, host.Hash, std.sys.Fs, native.Apple } fails { SpeechError } {
+    let got: Result<(), SpeechError> = try {
+        for asset in assets { download_asset(asset, std.path.join(stage, asset.name))? }
+    }
+    if got is .Err(e) {
+        if e == .Full || e == .Cancelled { let _ = try remove_tree(stage) }
+        fail e
+    }
 }
 
 struct CachedTake {
@@ -306,14 +355,9 @@ pub layer RealSpeaker(directory: str, resources: str): Speaker needs { Ort, Math
 
         let parent = std.path.parent(directory) ?? "."
         let stage = std.path.join(parent, ".installing")
-        remove_tree(stage)?
         std.sys.Fs.make_dir_all(stage) catch { e => fail unwritten(e) }
-        defer { let _ = try remove_tree(stage) }
         exclude_from_backup(stage)
-
-        for asset in all_assets() {
-            download_asset(asset, std.path.join(stage, asset.name))?
-        }
+        fetch_pack(stage, all_assets())?
 
         let res = lock.with(|mut st| -> Result<bool, SpeechError> {
             clear_state(mut st)
