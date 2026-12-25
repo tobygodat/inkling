@@ -1,6 +1,7 @@
 /* Thin C11 bridge over ONNX Runtime's C API (v1.31.0 / ORT_API_VERSION 31).
- * Matches ffi/src/kokoro.rs's session and run options exactly.
+ * Matches ffi/src/kokoro.rs's session and run options, but for the Mac's threads.
  */
+#include <TargetConditionals.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -163,12 +164,18 @@ void *ink_ort_open(const uint8_t *path_bytes, size_t path_len) {
     }
 
     /* Same session options as ffi/src/kokoro.rs:
-     * PreferCPU (1), CPU arena enabled, mem pattern disabled, 3 intra threads, no intra spinning.
+     * PreferCPU (1), CPU arena enabled, mem pattern disabled, no intra spinning.
+     * A Mac has more than two fast cores, so it takes four threads to Swift's three. The samples are the same.
      */
+#if TARGET_OS_OSX
+    int threads = 4;
+#else
+    int threads = 3;
+#endif
     int ok = ort_ok(api, ((FnSetEpPolicy)api[SLOT_SESSION_OPTIONS_SET_EP_POLICY])(opts, 1))
           && ort_ok(api, ((FnSessionOpt)api[SLOT_ENABLE_CPU_MEM_ARENA])(opts))
           && ort_ok(api, ((FnSessionOpt)api[SLOT_DISABLE_MEM_PATTERN])(opts))
-          && ort_ok(api, ((FnSetThreads)api[SLOT_SET_INTRA_OP_NUM_THREADS])(opts, 3))
+          && ort_ok(api, ((FnSetThreads)api[SLOT_SET_INTRA_OP_NUM_THREADS])(opts, threads))
           && ort_ok(api, ((FnAddSessionConfig)api[SLOT_ADD_SESSION_CONFIG_ENTRY])(opts, "session.intra_op.allow_spinning", "0"));
 
     OrtSession *session = NULL;
