@@ -73,6 +73,56 @@ extension PhoneSnapshots {
         try write(catalog, "sources.json")
     }
 
+    /// `film.sh keys`: what a hardware keyboard types and closes, in keys.txt. Needs INKLING_DELIGHT_ACCESS=1.
+    @MainActor func keys(_ app: XCUIApplication, into out: URL) throws {
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        var notes = ""
+        func escape(_ name: String, shuts part: XCUIElement) {
+            // access.m presses it: XCUITest's own never arrives.
+            try? "escape".write(to: out.appending(path: "ask"), atomically: true, encoding: .utf8)
+            notes += "Escape, \(name): \(part.waitForNonExistence(timeout: 3) ? "closed" : "still open")\n"
+            try? notes.write(to: out.appending(path: "keys.txt"), atomically: true, encoding: .utf8)
+        }
+        /// Twice, so a sheet closed by its key also opens again.
+        func sheet(_ id: String, _ part: XCUIElement) {
+            for _ in 0..<2 {
+                app.buttons[id].firstMatch.tap()
+                guard part.waitForExistence(timeout: 5) else { notes += "\(id): did not open\n"; return }
+                usleep(700_000)
+                escape(id, shuts: part)
+            }
+        }
+        let link = app.textFields["link"]
+        app.buttons["add"].firstMatch.tap()
+        guard link.waitForExistence(timeout: 5) else { return XCTFail("no Save Link") }
+        app.typeKey("a", modifierFlags: [])
+        notes += "typed: \(link.value ?? "")\n"
+        escape("save link", shuts: link)
+        if link.exists { app.buttons["Cancel"].firstMatch.tap() }
+        sheet("filter", app.buttons["filter-unread"])
+        app.buttons["open-profile"].firstMatch.tap()
+        if app.buttons["hub-edit-tabs"].waitForExistence(timeout: 5) {
+            sheet("hub-edit-tabs", app.buttons["edit-archive"])
+            app.buttons["profile-sources"].tap()
+            if app.buttons["source-add-readwise"].waitForExistence(timeout: 5) { sheet("source-add-readwise", app.buttons["source-help"]) }
+            app.buttons["BackButton"].firstMatch.tap()
+            usleep(900_000)
+        }
+        if app.buttons["edit-archive"].exists { app.buttons["Done"].firstMatch.tap() }
+        app.buttons["BackButton"].firstMatch.tap()
+        app.buttons["tab-library"].tap()
+        guard row(app, "Walden").waitForExistence(timeout: 5) else { return XCTFail("no Library") }
+        row(app, "Walden").tap()
+        if app.buttons["appearance"].waitForExistence(timeout: 8) {
+            sheet("contents", app.descendants(matching: .any)["PopoverDismissRegion"].firstMatch)
+            sheet("appearance", app.buttons["tone-sepia"])
+            app.buttons["listen"].tap()
+            if app.buttons["listening-speed"].waitForExistence(timeout: 5) { sheet("listening-speed", app.buttons["voice-design"]) }
+        }
+        sheet("ask", app.buttons["ask-close"])
+        try notes.write(to: out.appending(path: "keys.txt"), atomically: true, encoding: .utf8)
+    }
+
     @MainActor func tour(_ app: XCUIApplication, wanted: Set<String>, into out: URL) throws {
         func part(_ name: String) -> Bool { wanted.contains("tour") || wanted.contains("tour-\(name)") }
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
@@ -86,6 +136,12 @@ extension PhoneSnapshots {
             count += 1
             let file = String(format: "%02d-%@", count, name)
             try? XCUIScreen.main.screenshot().pngRepresentation.write(to: out.appending(path: "\(file).png"))
+            if ProcessInfo.processInfo.environment["INKLING_DELIGHT_ACCESS"]?.isEmpty == false {
+                // access.m answers from inside the app.
+                try? file.write(to: out.appending(path: "ask"), atomically: true, encoding: .utf8)
+                for _ in 0..<50 where !FileManager.default.fileExists(atPath: out.appending(path: "\(file).tree").path) { usleep(100_000) }
+                try? app.debugDescription.write(to: out.appending(path: "\(file).xcui"), atomically: true, encoding: .utf8)
+            }
             guard let root = try? app.snapshot() else { return }
             func walk(_ node: XCUIElementSnapshot, inside: CGRect) {
                 let seen = node.frame.intersection(inside)
@@ -111,7 +167,12 @@ extension PhoneSnapshots {
             usleep(600_000)
             return true
         }
-        func press(_ id: String) -> Bool { tap(app.buttons[id].firstMatch, id) }
+        // Swift's Search and Cancel have a name and no identifier.
+        let words = ["list-search": "Search", "cancel": "Cancel"]
+        func press(_ id: String) -> Bool {
+            let named = app.buttons[id].firstMatch
+            return tap(named.exists ? named : app.buttons[words[id] ?? id].firstMatch, id)
+        }
         func tab(_ name: String) {
             guard tabs.waitForExistence(timeout: 4) else { notes += "tab \(name): not there\n"; return }
             tabs.buttons[name].tap()
@@ -147,7 +208,10 @@ extension PhoneSnapshots {
         usleep(900_000)
         if press("list-search") { still("inbox-search"); _ = press("close-search") }
         if press("filter") { still("inbox-narrow"); at(0.5, 0.2).tap(); usleep(700_000) }
-        if press("add") { still("save-link"); _ = press("cancel") }
+        if press("add") {
+            still("save-link")
+            _ = press("cancel")
+        }
         let walking = row(app, "Walking")
         if walking.isHittable {
             let f = walking.frame

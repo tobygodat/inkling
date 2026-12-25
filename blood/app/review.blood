@@ -217,6 +217,7 @@ pub fn review_mount(root: native.Obj) needs { native.Apple } {
     native.set(view,c"setEditable:",native.nil())
     let _ = native.Apple.scalar(native.get(view,c"textContainer"),native.Apple.sel(c"setLineFragmentPadding:"),0.0)
     native.put(db,"review.view",view)
+    native.identify(view,"review","Review")
     if native.phone() {
         native.set(view,c"setSelectable:",native.nil())
         let tap = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UITapGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),root,native.Apple.sel(c"reviewTapped:")))
@@ -273,9 +274,9 @@ priv fn change_words(c: core.review.Change, base: native.Obj, inline: bool, p: n
         native.put(old,"NSBackgroundColor",native.color(p.removed_fill))
         native.put(new,"NSBackgroundColor",native.color(p.added_fill))
     }
-    if c.decision == .Accepted {
+    if c.decision == .Accepted || (c.decision == .Pending && native.uncoloured()) {
         native.put(new,"NSUnderline",native.number(1.0))
-        native.put(new,"NSUnderlineColor",native.color(p.added_line))
+        native.put(new,"NSUnderlineColor",native.color(if c.decision == .Pending { p.added_text } else { p.added_line }))
     }
     if c.decision != .Accepted { append_span(out,c.removed,old) }
     if c.decision == .Pending && !c.removed.is_empty() && !c.added.is_empty() { append_span(out," ",base) }
@@ -300,7 +301,7 @@ priv fn review_text(root: native.Obj, r: core.review.Review, index: u64, line: O
     let inline = r.changes.len() <= 256 && r.draft.len() <= 100000
     let base = paragraph(db,.Body,p)
     let storage = native.get(node(db,"review.view"),c"textStorage")
-    let look = "${p.ink} ${p.ground} ${value(db,"writer.size")} ${value(db,"writer.leading")}"
+    let look = "${p.ink} ${p.ground} ${value(db,"writer.size")} ${value(db,"writer.leading")} ${native.sight()}"
     let shown = node(db,"review.shown")
     let fresh = line is .Some(_) || native.text(node(shown,"look")) != look
     let out = native.make(c"NSMutableAttributedString")
@@ -459,6 +460,9 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
     let line: Option<f64> = if previous != 2.0 { .Some(draft_line(db,r,c) ?? 0.0) } else { .None }
     let pills = review_text(root,r,i,line,p)
     save(db,"review.inline",if pills { 1.0 } else { 0.0 })
+    // The button that decided it is gone, and the keyboard with it.
+    let win = native.get(root,c"window")
+    if value(db,"asking") == 0.0 && native.get(win,c"firstResponder") == win { native.set(win,c"makeFirstResponder:",view) }
     let rule = node(db,"review.rule")
     hidden(rule,pills && c.more == 0)
     if pills && c.more == 0 {
@@ -521,6 +525,7 @@ priv fn review_bar(db: native.Obj, s: core.review.Stats, w: f64, p: native.Palet
             append_span(summary,parts[k],attrs)
         }
         native.set(stats,c"setAttributedStringValue:",summary)
+        native.set(stats,c"setAccessibilityLabel:",native.string("${native.text(node(db,"review.provider"))}, ${s.words_added} added, ${s.words_removed} removed, ${s.accepted} of ${s.total} accepted"))
         words = std.f64.ceil(native.Apple.dimensions(stats,native.Apple.sel(c"fittingSize")).w)
         if words <= room { break }
     }
@@ -559,15 +564,24 @@ priv fn review_header(db: native.Obj, w: f64, wide: f64) needs { native.Apple } 
     }
 }
 
-pub fn review_verdict(db: native.Obj, c: core.review.Change, p: native.Palette) needs { native.Apple } {
-    let keep = node(db,"review.b1")
-    let use = node(db,"review.b2")
+/// What turning a change down and taking it would each do.
+pub fn review_words(c: core.review.Change) -> (str,str) {
     let a = core.words.trim(c.removed)
     let b = core.words.trim(c.added)
     // Two spaces are not a word to keep or cut.
     let spacing = a.is_empty() && b.is_empty()
-    caption(keep,if spacing { "✕ Keep the spacing" } else if a.is_empty() { "✕ Leave it out" } else { "✕ Keep “$a”" },p.removed_text)
-    caption(use,if spacing { "✓ Fix the spacing" } else if b.is_empty() { "✓ Cut “$a”" } else { "✓ Use “$b”" },p.added_text)
+    (if spacing { "Keep the spacing" } else if a.is_empty() { "Leave it out" } else { "Keep “$a”" },
+        if spacing { "Fix the spacing" } else if b.is_empty() { "Cut “$a”" } else { "Use “$b”" })
+}
+
+pub fn review_verdict(db: native.Obj, c: core.review.Change, p: native.Palette) needs { native.Apple } {
+    let keep = node(db,"review.b1")
+    let use = node(db,"review.b2")
+    let (leave,take) = review_words(c)
+    caption(keep,"✕ $leave",p.removed_text)
+    caption(use,"✓ $take",p.added_text)
+    native.identify(keep,"review-keep",leave)
+    native.identify(use,"review-use",take)
     if native.phone() {
         // A long wording is cut short at the end. Shrunk to fit, no one could read it.
         for b in [keep,use] {
