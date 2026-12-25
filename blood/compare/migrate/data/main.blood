@@ -1,0 +1,296 @@
+/// The Blood app's hands on a data folder. `run DIR OPS` does what the file OPS lists through the
+/// functions the app calls, `dump DIR` prints every stored field, and `catalog DIR` does what a
+/// launch does.
+namespace migratedata
+
+priv layer Pictures(folder: str): books.import.ImageFetcher needs { std.sys.Fs } {
+    fn fetch(url: str) -> Option<Vec<u8>> {
+        let parts = url.split("/")
+        .Some(std.sys.Fs.read("$folder/${parts[parts.len()-1]}") ?? return .None)
+    }
+}
+
+priv fn failed(why: str) -> std.sys.IoError { std.sys.IoError { kind: .Invalid, path: why.clone() } }
+
+priv fn settings(dir: str, writing: bool, key: str, raw: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/settings.json"
+    let before = if std.sys.Fs.exists(path)? { core.files.read(path)? } else { r#"{"provider":"Claude"}"# }
+    let after = if key == "document" { app.patch(std.json.Cursor.new(before), key, raw) }
+        else if writing { app.change_setting(before, true, key, raw) }
+        else { app.patch_preference(before, key, raw) }
+    let .Some(json) = after else { fail failed("settings") }
+    core.files.atomic(core.files.Destination { dir: dir.clone(), leaf: "settings.json", temp: "settings.tmp" }, json)?
+}
+
+/// The app reads the file into a dictionary, edits copies and saves them, as `voice_sheet` does.
+priv fn voices(dir: str, change: (native.Obj) -> ()) needs { native.Apple } fails { std.sys.IoError } {
+    let load = app.voice_job("load")
+    app.voice_preferences(dir, load)
+    if app.value(load, "corrupt") == 1.0 { fail failed("voices") }
+    let prefs = app.voice_copy(app.node(load, "prefs"))
+    change(prefs)
+    let save = app.voice_job("save")
+    native.put(save, "prefs", prefs)
+    app.voice_preferences(dir, save)
+    if app.value(save, "failed") == 1.0 { fail failed("voices") }
+}
+priv fn put_in(prefs: native.Obj, key: str, name: str, v: native.Obj) needs { native.Apple } {
+    let d = app.voice_copy(app.node(prefs, key))
+    native.put(d, name, v)
+    native.put(prefs, key, d)
+}
+priv fn design(c: std.json.Cursor) -> native.Obj needs { native.Apple } fails { std.json.Bad } {
+    app.voice_design_dict(speech.Design { warmth: c.f64_or("warmth", 0.0)?.to_i32(), brightness: c.f64_or("brightness", 0.0)?.to_i32(), character: c.f64_or("character", 0.0)?.to_i32() })
+}
+
+priv fn position(op: std.json.Cursor) -> books.book.Position fails { std.json.Bad } {
+    let p = op.field("position")?
+    books.book.Position { chapter: p.field("chapter")?.as_u64()?, fraction: p.field("fraction")?.as_f64()?.to_f32() }
+}
+priv fn marks(op: std.json.Cursor, key: str) -> Vec<books.highlights.Highlight> fails { std.json.Bad } {
+    let raw = std.text.from_utf8_slice(op.field(key)?.raw()?) ?? ""
+    books.highlights.decode_file_bytes(std.bytes.of_str("{\"highlights\":$raw}"))?.highlights
+}
+priv fn strings(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let at = c
+    while at.next_elem()? is .Some(e) { out.push(e.as_str()?) }
+    out
+}
+priv fn entry(c: std.json.Cursor) -> sources.SourceEntry fails { std.json.Bad } {
+    let found: Vec<sources.SourceMark> = []
+    let list = c.field("highlights")?
+    while list.next_elem()? is .Some(m) {
+        let made: Option<sources.Date> = .None
+        if m.get_field("made")? is .Some(d) { made = .Some(sources.Date.from_apple_ref(d.as_f64()?)) }
+        found.push(sources.SourceMark { id: m.field("id")?.as_str()?, text: m.field("text")?.as_str()?, note: m.opt_str("note")?, made })
+    }
+    let at: Option<f64> = .None
+    if c.get_field("progress")? is .Some(p) { at = .Some(p.as_f64()?) }
+    let channel: Option<sources.SourceChannel> = .None
+    if c.opt_str("channel")? is .Some(raw) { channel = sources.SourceChannel.from_raw(raw) }
+    let format: sources.SourceFormat = match c.field("format")?.as_str()? { "pdf" => .Pdf, "epub" => .Epub, "highlights" => .Highlights, _ => .Article }
+    sources.SourceEntry {
+        id: c.field("id")?.as_str()?, title: c.field("title")?.as_str()?, url: c.opt_str("url")?, format, channel,
+        author: c.opt_str("author")?, collection: c.opt_str("collection")?, tags: strings(c.field("tags")?)?, progress: at, highlights: found,
+    }
+}
+
+priv fn step(dir: str, op: std.json.Cursor) needs { native.Apple, app.IndexGuard, std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, books.import.PdfParser, rendering.Storage, rendering.RunIds }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed, books.import.ImportError, sources.SourceFailure, rendering.StoreError } {
+    let shelf = "$dir/library"
+    let docs = core.documents.Documents.new(dir)
+    let id = op.str_or("id", "")?
+    let book = books.book.BookId.new(id)
+    let value = if op.get_field("value")? is .Some(v) { std.text.from_utf8_slice(v.raw()?)? } else { "" }
+    match op.field("op")?.as_str()? {
+        "write" => {
+            let body = op.field("text")?.as_str()?
+            if std.sys.Fs.exists(docs.path(id)?)? { let _ = app.checkpoint(dir, app.DraftChange { id, base: docs.read(id)?, body })? }
+            else { docs.write(id, body)? }
+        },
+        "restore" => docs.restore(id, op.field("text")?.as_str()?, std.time.Timestamp { ns: op.field("ms")?.as_i64()? * 1000000 })?,
+        "delete" => docs.remove(id)?,
+        "migrate" => docs.migrate(dir)?,
+        "document" => settings(dir, false, "document", std.json.encode(id))?,
+        "provider" => settings(dir, false, "provider", value)?,
+        "model" => settings(dir, false, op.field("provider")?.as_str()?, value)?,
+        "density" => settings(dir, false, "density", value)?,
+        "look" => settings(dir, op.str_or("view", "")? == "writing", op.field("field")?.as_str()?, value)?,
+        "file" => { let p = books.library.prepare(shelf, op.field("path")?.as_str()?)?; let lib = app.open_library(shelf)?; let _ = lib.add(p)? },
+        "page" | "finish" => {
+            let html = core.files.read(op.field("path")?.as_str()?)?
+            provide { Pictures(op.field("pictures")?.as_str()?), importing.Article } {
+                if id.is_empty() {
+                    let p = books.library.prepare_article(shelf, op.field("url")?.as_str()?, html)?
+                    let lib = app.open_library(shelf)?
+                    let _ = lib.add(p)?
+                } else {
+                    let p = books.library.finish_article(shelf, book, html)?
+                    let lib = app.open_library(shelf)?
+                    let _ = lib.add(p)?
+                    let _ = lib.share_icons()?
+                }
+            }
+        },
+        "insert" => {
+            let lib = app.open_library(shelf)?
+            let _ = lib.insert(books.book.Book.from_json_bytes(op.field("book")?.raw()?)?)?
+        },
+        "record" => {
+            let new = books.book.Book.from_json_bytes(op.field("book")?.raw()?)?
+            books.library.write_atomic(books.library.book_path(shelf, new.id), std.bytes.of_str(new.to_json_str()))?
+            let row = std.text.from_utf8_slice(op.field("entry")?.raw()?)?
+            let lib = app.open_library(shelf)?
+            lib.record(books.library.decode_index_bytes(std.bytes.of_str("{\"books\":[$row]}"))?[0].clone())?
+        },
+        "position" => {
+            let lib = app.open_library(shelf)?
+            if lib.entry(book) is .Some(e) { let _ = app.remember_position(dir, book, e.chapters, position(op)?)? }
+        },
+        "synced" => { let lib = app.open_library(shelf)?; let _ = lib.take_position(book, position(op)?, op.field("chapters")?.as_u64()?, op.field("at")?.as_u64()?)? },
+        "archive" => { let lib = app.open_library(shelf)?; lib.set_archived(book, op.field("on")?.as_bool()?)? },
+        "inbox" => { let lib = app.open_library(shelf)?; lib.set_inbox(book, op.field("on")?.as_bool()?)? },
+        "opened" => { let lib = app.open_library(shelf)?; lib.opened(book)? },
+        "mark" => { let lib = app.open_library(shelf)?; lib.edit_highlights(book, marks(op, "new")?, marks(op, "gone")?)? },
+        "join" => { let lib = app.open_library(shelf)?; let _ = lib.join_highlights(book, books.highlights.decode_file_bytes(op.field("marks")?.raw()?)?)? },
+        "read" => { let _ = books.library.load(shelf, book)? },
+        "remove" => { let lib = app.open_library(shelf)?; let _ = lib.remove(book)? },
+        "undo" => { let lib = app.open_library(shelf)?; let gone = lib.remove(book)?; lib.restore(gone)? },
+        "turn" => {
+            let kept = core.conversation.Conversation.load(dir)
+            kept.push(std.json.decode<core.conversation.Turn>(std.text.from_utf8_slice(op.field("turn")?.raw()?)?)?)
+            kept.save(dir)?
+        },
+        "connect" => {
+            let c = sources.SourceCatalog.load(dir)?
+            let .Some(kind) = sources.SourceKind.from_raw(op.field("kind")?.as_str()?) else { fail failed("kind") }
+            c.connections.push(sources.SourceConnection.new(kind, op.field("name")?.as_str()?, op.opt_str("address")?, .Automatic))
+            c.save(dir)?
+        },
+        "default" | "configure" => {
+            let .Some(destination) = sources.SourceDestination.from_raw(op.field("destination")?.as_str()?) else { fail failed("destination") }
+            if id.is_empty() {
+                let .Some(kind) = sources.SourceKind.from_raw(op.field("kind")?.as_str()?) else { fail failed("kind") }
+                app.edit_source(dir, .Default { kind, destination })?
+            } else { app.edit_source(dir, .Configure { id, destination, automatic: op.field("automatic")?.as_bool()?, progress: op.field("progress")?.as_bool()? })? }
+        },
+        "import" => {
+            let c = sources.SourceCatalog.load(dir)?
+            for from in c.connections.clone() {
+                if from.id != id { continue }
+                let e = entry(op.field("entry")?)?
+                c.record(sources.SourceImported { id: op.field("item")?.as_str()?, added: op.field("added")?.as_bool()?, progress: op.field("at")?.as_f64()?.to_f32() }, e, from)
+                c.collect(e, from)
+                break
+            }
+            c.save(dir)?
+        },
+        "read-time" | "finished" => {
+            let history = sources.ReadingHistory.load(dir)?
+            let zone = sources.TimeZone.load_iana(op.field("zone")?.as_str()?)?
+            let date = sources.Date.from_unix_f64(op.field("date")?.as_f64()?)
+            let item = op.field("item")?.as_str()?
+            if op.get_field("ms")? is .Some(ms) {
+                let session = sources.ReadingSession.new(item, 0)
+                let _ = session.record(mut history, ms.as_i64()? * 1000000, date, zone, false)
+            } else { history.finish(item, date, zone) }
+            history.save(dir)?
+        },
+        "design" => { let d = design(op.field("design")?)?; let v = op.field("voice")?.as_str()?; voices(dir, { p => put_in(p, "designs", v, d) })? },
+        "preset" => {
+            let n = op.field("narrator")?
+            let saved = app.voice_dict()
+            native.put(saved, "voice", native.string(n.field("voice")?.as_str()?))
+            native.put(saved, "design", design(n.field("design")?)?)
+            let name = app.voice_trim(op.field("name")?.as_str()?)
+            voices(dir, { p => put_in(p, "presets", name, saved) })?
+        },
+        "unpreset" => {
+            let name = op.field("name")?.as_str()?
+            voices(dir, { p =>
+                let d = app.voice_copy(app.node(p, "presets"))
+                native.set(d, c"removeObjectForKey:", native.string(name))
+                native.put(p, "presets", d)
+            })?
+        },
+        "say" => { let was = op.opt_str("was")? ?? ""; let term = op.field("term")?.as_str()?; let sound = op.field("sound")?.as_str()?; voices(dir, { p => app.voice_change_reading(p, was, term, sound) })? },
+        "part" | "cast" => {
+            let of = op.field("book")?.as_str()?
+            let name = op.str_or("name", "")?
+            let voice = op.str_or("voice", "")?
+            let on = op.bool_or("on", false)?
+            voices(dir, { p =>
+                let old = app.node(app.node(p, "casts"), of)
+                let cast = if old == native.nil() { app.voice_cast() } else { app.voice_copy(old) }
+                if name.is_empty() { native.put(cast, "enabled", app.voice_bool(on)) }
+                else { put_in(cast, "parts", name, app.voice_make_part(voice)) }
+                put_in(p, "casts", of, cast)
+            })?
+        },
+        "record-audio" => {
+            let s = audio(dir)
+            let r = s.start(op.field("book")?.as_str()?, op.field("fingerprint")?.as_str()?, op.field("chapters")?.as_u64()?)?
+            let key = op.field("key")?.as_str()?
+            let piece: Option<rendering.AudioPiece> = if key.is_empty() { .None } else { .Some(rendering.AudioPiece { key, data: std.bytes.of_str("RIFF $key") }) }
+            let _ = s.advance(r.book_id, r.run, op.field("chapter")?.as_u64()?, op.field("offset")?.as_u64()?, op.field("fraction")?.as_f64()?, piece, .None)?
+        },
+        "pause" => {
+            let s = audio(dir)
+            for r in s.all()? { if r.book_id == op.field("book")?.as_str()? { let _ = s.set_phase(.Paused, r.book_id, r.run)? } }
+        },
+        "discard" => { let s = audio(dir); s.remove(op.field("book")?.as_str()?)? },
+        other => fail failed("unknown step $other"),
+    }
+}
+priv fn audio(dir: str) -> rendering.Store { rendering.Store.new("$dir/InklingBookAudio/v1", 4294967296, 0) }
+
+priv fn there(path: Option<str>) -> bool needs { std.sys.Fs } {
+    if path is .Some(p) { (std.sys.Fs.stat(p) ?? return false).kind == .File } else { false }
+}
+priv fn list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+priv fn dump(dir: str) -> str needs { native.Apple, std.sys.Fs, std.sys.Clock, std.sys.Random, host.Hash, rendering.Storage, rendering.RunIds } fails { std.json.Bad, std.sys.IoError, rendering.StoreError } {
+    let docs = core.documents.Documents.new(dir)
+    let set = core.store.Settings.load(dir)
+    let drafts: Vec<str> = []
+    for d in docs.list() {
+        let text = if (try docs.read(d.id)) is .Ok(t) { std.json.encode(t) } else { "null" }
+        drafts.push("{\"id\":${std.json.encode(d.id)},\"title\":${std.json.encode(d.title)},\"changed\":${d.changed.ns},\"text\":$text}")
+    }
+    let open = if docs.last_open(set.document) is .Some(o) { std.json.encode(o) } else { "null" }
+    let shelf = "$dir/library"
+    let rows: Vec<str> = []
+    let asks: Vec<str> = []
+    if std.sys.Fs.exists(shelf)? {
+        let lib = app.open_library(shelf) ?? books.library.Library.open(shelf)?
+        for e in lib.entries() {
+            let index = std.json.Cursor.new(books.library.encode_index_pretty([e.clone()])).field("books")?
+            let .Some(row) = index.next_elem()? else { continue }
+            let raw = std.text.from_utf8_slice(row.raw()?) ?? "null"
+            let book = if (try books.library.load(shelf, e.id)) is .Ok(b) { b.to_json_str() } else { "null" }
+            let marks = books.highlights.encode_file_pretty(books.highlights.load(shelf, e.id))
+            let html = if (try core.files.read(books.library.original_path(shelf, e.id, .Article))) is .Ok(h) { "${h.len()}" } else { "null" }
+            let progress = ""
+            std.text.push_f32_shortest(mut progress, e.progress())
+            rows.push("{\"entry\":$raw,\"progress\":$progress,\"book\":$book,\"marks\":$marks,\"html\":$html,\"cover\":${there(lib.cover_path(e))},\"picture\":${there(lib.picture_path(e))},\"icon\":${there(lib.icon_path(e))}}")
+        }
+        for (i, url) in lib.unfinished() { asks.push("[${std.json.encode(i.value)},${std.json.encode(url)}]") }
+    }
+    let state = if (try sync.DocState.from_json_bytes(std.sys.Fs.read("$dir/sync.json") ?? [])) is .Ok(s) { s } else { sync.DocState {} }
+    let known = if (try sources.SourceCatalog.load(dir)) is .Ok(c) { c.to_json() } else { "\"unreadable\"" }
+    let read = if (try sources.ReadingHistory.load(dir)) is .Ok(h) { h.to_json() } else { "\"unreadable\"" }
+    let load = app.voice_job("load")
+    app.voice_preferences(dir, load)
+    let voice = if app.value(load, "corrupt") == 1.0 { "\"unreadable\"" } else { std.text.from_utf8(native.bytes(app.voice_json(app.node(load, "prefs")))) ?? "null" }
+    let kept = audio(dir)
+    let records = kept.all()?
+    records.sort_by { a, b => a.book_id.cmp(b.book_id) }
+    let takes: Vec<str> = []
+    for r in records { takes.push(std.text.from_utf8(rendering.encode_record(r)) ?? "null") }
+    "{\"settings\":${set.encode()?},\"documents\":${list(drafts)},\"open\":$open,\"books\":${list(rows)},\"unfinished\":${list(asks)},\"conversation\":${std.json.encode(core.conversation.Conversation.load(dir))},\"sync\":${state.to_pretty_json()},\"sources\":$known,\"reading\":$read,\"voices\":$voice,\"audio\":${list(takes)}}"
+}
+
+pub fn main() {
+    provide { std.sys.Host, host.PureHash, native.Apple, app.SingleWriter, pdftext.CG, importing.Pdf, rendering.FixedStorage(.Some(1000000000000)), rendering.RandomRunIds } {
+        let args = std.os.args()
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let dir = args[1].clone()
+        if args[0] == "dump" {
+            std.sys.Stdio.write_out(try { dump(dir)? } catch { std.json.Bad { .. } => "unreadable json", std.sys.IoError { path, .. } => "unreadable $path", _ => "unreadable audio" }) ?? {}
+            return
+        }
+        let ops = core.files.read(args[2]) ?? return
+        for line in ops.split("\n") {
+            if line.is_empty() { continue }
+            let why = try { step(dir, std.json.Cursor.new(line))?; "" } catch {
+                std.sys.IoError { path, .. } => "file $path"
+                std.json.Bad { .. } | std.Malformed { .. } => "json"
+                sources.SourceFailure { message } => message
+                _ => "import or audio"
+            }
+            if !why.is_empty() { std.sys.Stdio.write_out("failed $line: $why\n") ?? {} }
+        }
+    }
+}
