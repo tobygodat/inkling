@@ -34,7 +34,7 @@ extension PhoneSnapshots {
             }
         }
         /// Pulls down from the title, waits, and lets go where the sheet comes back.
-        func halfway(_ x: CGFloat = 0.5, _ y: CGFloat, by distance: CGFloat) {
+        func halfway(_ y: CGFloat, x: CGFloat = 0.5, by distance: CGFloat) {
             let from = on(x, y), to = CGPoint(x: from.x, y: from.y + distance)
             drag([(from, 0), (from, 0.05), (to, 0.4), (to, 0.75)])
             rest(0.7)
