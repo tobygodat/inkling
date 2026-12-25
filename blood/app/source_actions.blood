@@ -154,15 +154,17 @@ priv fn open_saved(root: native.Obj,id: str) needs { native.Apple,Library,Settin
     open_row(root,1000+row)
 }
 
-/// The reader lives in the root, under Profile's pages. They are put aside with
-/// a picture of the one on screen, so the book slides over that page and off it
-/// again, not over a list nobody was looking at.
+/// The reader lives in the root, under Profile's pages and in place of a pinned
+/// one. They are put aside with a picture of the one on screen, so the book slides
+/// over that page and off it again, not over a list nobody was looking at.
 pub fn leave_profile(root: native.Obj,tab: u64,id: str) needs { native.Apple,Library,Settings } {
     let db = store(root)
     let nav = navigator(root)
     let stack = if native.phone() { native.get(nav,c"viewControllers") } else { native.nil() }
     let count = native.get(stack,c"count").bits()
-    if count <= 1 { switch_tab(root,tab+1); return }
+    let pin = value(db,"pin").to_u64()
+    if !native.phone() || (count <= 1 && pin == 0) { switch_tab(root,tab+1); return }
+    if pin == 0 { reader_drop(db,"profile.pin$tab") } else { native.put(db,"profile.pin$tab",node(db,"pin$pin")) }
     let back = native.make(c"NSMutableArray")
     for i in 1u64..count { native.set(back,c"addObject:",native.send(stack,c"objectAtIndex:",native.num(i))) }
     let picture = native.send(native.get(nav,c"view"),c"snapshotViewAfterScreenUpdates:",native.nil())
@@ -192,7 +194,7 @@ pub fn cover_fades(root: native.Obj) -> bool needs { native.Apple } {
     let host = native.get(navigator(root),c"view")
     let cover = node(store(root),"profile.cover")
     if cover == native.nil() || native.get(cover,c"superview") != host { return false }
-    native.set(native.get(native.get(navigator(root),c"navigationBar"),c"layer"),c"removeAnimationForKey:",native.string("still"))
+    native.set(native.get(node(store(root),"nav.bar"),c"layer"),c"removeAnimationForKey:",native.string("still"))
     native.fade(host,native.INKLINGMOTION_REDUCEDDURATION)
     let _ = native.get(cover,c"removeFromSuperview")
     true
@@ -209,9 +211,25 @@ pub fn profile_cover(db: native.Obj) -> native.Obj needs { native.Apple } {
     if native.text(node(item,"id")) == native.text(node(db,"profile.book$tab")) { cover } else { native.nil() }
 }
 
+/// The tab a book was opened from, which is a pinned one until the book closes.
+pub fn dock_slot(db: native.Obj) -> f64 needs { native.Apple } {
+    if value(db,"pin") > 0.0 { return value(db,"pin") }
+    let tab = value(db,"tab").to_u64()
+    let item = entry(db,tab,value(db,"selection").to_u64())
+    if node(db,"profile.back$tab") == native.nil() || native.text(node(item,"id")) != native.text(node(db,"profile.book$tab")) { return value(db,"tab") }
+    let pin = pin_slot(db,native.text(node(db,"profile.pin$tab")))
+    if pin == 0 { value(db,"tab") } else { pin.to_f64() }
+}
+/// Where a page is pinned, or 0. It may have been taken off the bar since.
+priv fn pin_slot(db: native.Obj,key: str) -> u64 needs { native.Apple } {
+    if key.is_empty() { return 0 }
+    for i in 4u64..value(db,"slotCount").to_u64() { if native.text(node(db,"pin$i")) == key { return i } }
+    0
+}
+
 /// The native navigation stack was put aside while the reader occupied
 /// the root. Restore it only when the same item has actually closed.
-pub fn return_to_profile(root: native.Obj) needs { native.Apple } {
+pub fn return_to_profile(root: native.Obj) needs { native.Apple,Library } {
     let db = store(root)
     let tab = value(db,"tab").to_u64()
     let back = node(db,"profile.back$tab")
@@ -219,6 +237,9 @@ pub fn return_to_profile(root: native.Obj) needs { native.Apple } {
     defer native.set(db,c"removeObjectForKey:",native.string("profile.back$tab"))
     let item = entry(db,tab,value(db,"selection").to_u64())
     if native.text(node(item,"id")) != native.text(node(db,"profile.book$tab")) || !route(root).is_empty() { return }
+    let pin = pin_slot(db,native.text(node(db,"profile.pin$tab")))
+    if pin > 0 { save(db,"page$tab",0.0); save(db,"pin",pin.to_f64()) }
+    if native.get(back,c"count").bits() == 0 { refresh(root,false); return }
     let list = native.make(c"NSMutableArray")
     native.set(list,c"addObject:",native.get(root,c"nextResponder"))
     native.set(list,c"addObjectsFromArray:",back)

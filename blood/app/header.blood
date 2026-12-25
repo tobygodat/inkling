@@ -48,6 +48,7 @@ pub fn header(root: native.Obj, mount: bool, l: Layout, p: native.Palette, secti
         native.add(panel, field)
         if phone {
             native.observe(root,c"searchChanged:","UITextFieldTextDidChangeNotification",field)
+            bar_mount(db,root)
             let profile = profile_heading(root)
             native.put(db,"profileButton",profile)
             native.put(db,"listButtons",list_actions(root,0))
@@ -88,16 +89,15 @@ pub fn header(root: native.Obj, mount: bool, l: Layout, p: native.Palette, secti
     hidden(heading,false)
     if phone { display_portrait(db,l,p) }
     if phone {
-        let nav = native.get(native.get(root,c"nextResponder"),c"navigationController")
-        let bar = native.get(nav,c"navigationBar")
+        let bar = node(db,"nav.bar")
+        if native.get(native.get(root,c"subviews"),c"lastObject") != bar { native.set(root,c"bringSubviewToFront:",bar) }
+        if value(db,"slide") == 0.0 { bar_place(root,bar) }
         if native.text(node(db,"section")) != section { native.put(db,"section",native.string(section)) }
         nav_items(db,bar_page(db))
         reader_header_sync(root)
         // A navigation item title makes UIKit synthesize a second static
         // heading even with a custom titleView. Name the bar itself instead.
-        if bar != native.nil() && route(root).is_empty() {
-            bar_name(db,bar)
-        }
+        bar_name(db,bar)
     }
     let search = node(db, "search")
     let searching = !phone || value(db, "searching") == 1.0
@@ -180,7 +180,7 @@ pub fn header(root: native.Obj, mount: bool, l: Layout, p: native.Palette, secti
 pub fn bar_button(root: native.Obj, id: str, name: str, symbol: str, tag: u64) -> native.Obj needs { native.Apple } {
     let icon = native.send(native.Apple.cls(c"UIImage"), c"systemImageNamed:", native.string(symbol))
     let v = native.Apple.auto(native.msg_four(native.get(native.Apple.cls(c"UIBarButtonItem"), c"alloc"), native.Apple.sel(c"initWithImage:style:target:action:"), icon, native.nil(), root, native.Apple.sel(c"act:")))
-    if tag != 20 && tag != 21 && tag != 200 { native.set(v,c"setHidesSharedBackground:",native.num(1)) }
+    if tag != 20 && tag != 21 && tag != 200 && tag != 649 { native.set(v,c"setHidesSharedBackground:",native.num(1)) }
     native.identify(v, id, name)
     native.set(v, c"setTag:", native.num(tag))
     v
@@ -349,10 +349,10 @@ pub fn reader_status_style(root: native.Obj) needs { native.Apple } {
     let db = store(root)
     let nav = native.get(native.get(root, c"nextResponder"), c"navigationController")
     native.set(nav, c"setOverrideUserInterfaceStyle:", native.num(value(db,"reader.navStyle").to_u64()))
-    let bar = native.get(nav, c"navigationBar")
     let dark = value(db,"reader.barDark").to_u64()
-    native.set(bar, c"setOverrideUserInterfaceStyle:", native.num(dark+1))
-    native.set(bar, c"setBarStyle:", native.num(dark))
+    native.set(node(db,"nav.bar"), c"setOverrideUserInterfaceStyle:", native.num(dark+1))
+    // UIKit colors the clock by its own bar.
+    native.set(native.get(nav, c"navigationBar"), c"setBarStyle:", native.num(dark))
     let _ = native.get(nav, c"setNeedsStatusBarAppearanceUpdate")
 }
 
@@ -360,8 +360,7 @@ pub fn reader_header_sync(root: native.Obj) needs { native.Apple } {
     if !native.phone() { return }
     let db = store(root)
     let (_, chrome, reading) = reader_chrome_palette(root)
-    let nav = native.get(native.get(root, c"nextResponder"), c"navigationController")
-    let bar = native.get(nav, c"navigationBar")
+    let bar = node(db,"nav.bar")
     let size = value(db, "size")
     if size <= 0.0 { size = native.scaled_size(17.0) }
     if bar != native.nil() {
@@ -382,18 +381,7 @@ pub fn reader_header_sync(root: native.Obj) needs { native.Apple } {
             save(db,"reader.navStyle",nav_style.to_f64())
             save(db,"reader.barDark",if bar_dark { 1.0 } else { 0.0 })
             let ink = native.color(chrome.ink)
-            native.set(bar, c"setTintColor:", ink)
-            let attributes = native.make(c"NSMutableDictionary")
-            native.put(attributes, "NSFont", measured_font("SourceSerif4-Semibold", title_size))
-            native.put(attributes, "NSColor", native.get(native.Apple.cls(c"UIColor"), c"labelColor"))
-            native.set(bar, c"setTitleTextAttributes:", attributes)
-            let app_bar = native.make(c"UINavigationBarAppearance")
-            let _ = native.get(app_bar, c"configureWithTransparentBackground")
-            native.set(app_bar, c"setTitleTextAttributes:", attributes)
-            native.set(bar, c"setStandardAppearance:", app_bar)
-            native.set(bar, c"setScrollEdgeAppearance:", app_bar)
-            native.set(bar, c"setCompactAppearance:", app_bar)
-            native.set(bar, c"setCompactScrollEdgeAppearance:", app_bar)
+            bar_style(bar,ink,title_size)
             for key in ["backItem", "reader.barContents", "reader.barLook"] {
                 let btn = node(db, key)
                 if btn != native.nil() {
@@ -494,8 +482,44 @@ pub fn bar_name(db: native.Obj,bar: native.Obj) needs { native.Apple } {
     native.set(bar,c"setAccessibilityIdentifier:",if bar_page(db) { native.nil() } else if pin == 0 { node(db,"section") } else { native.string(title) })
 }
 
-/// UIKit owns the bar and its interactive push/pop stack. The page transition
-/// changes only the root navigation item, leaving Profile and Sources alone.
+/// The bar over the lists, the reader and the draft. Each page pushed over them
+/// has one of its own, so a page and its bar are one sheet.
+priv fn bar_mount(db: native.Obj,root: native.Obj) needs { native.Apple } {
+    let bar = native.make(c"UINavigationBar")
+    let item = native.make(c"UINavigationItem")
+    native.set(bar,c"setItems:",native.send(native.Apple.cls(c"NSArray"),c"arrayWithObject:",item))
+    native.add(root,bar)
+    native.put(db,"nav.bar",bar)
+    native.put(db,"navItem",item)
+}
+/// UIKit has one bar for every page and dissolves its titles and buttons into
+/// each other. It stays, unseen, for the room it keeps and the swipe back. It
+/// would take that room off the page if it were clear, so it is masked away.
+pub fn quiet_bar(nav: native.Obj) needs { native.Apple } {
+    let bar = native.get(nav,c"navigationBar")
+    native.set(native.get(bar,c"layer"),c"setMask:",native.make(c"CALayer"))
+    native.set(bar,c"setUserInteractionEnabled:",native.nil())
+    native.set(bar,c"setAccessibilityElementsHidden:",native.num(1))
+}
+/// Where UIKit has its own.
+pub fn bar_place(root: native.Obj,bar: native.Obj) needs { native.Apple } {
+    let r = frame_of(native.get(navigator(root),c"navigationBar"))
+    let now = frame_of(bar)
+    if r.h > 0.0 && (now.y != r.y || now.w != r.w || now.h != r.h) { place(bar,0.0,r.y,r.w,r.h) }
+}
+pub fn bar_style(bar: native.Obj,ink: native.Obj,size: f64) needs { native.Apple } {
+    native.set(bar,c"setTintColor:",ink)
+    let attributes = native.make(c"NSMutableDictionary")
+    native.put(attributes,"NSFont",measured_font("SourceSerif4-Semibold",size))
+    native.put(attributes,"NSColor",native.get(native.Apple.cls(c"UIColor"),c"labelColor"))
+    native.set(bar,c"setTitleTextAttributes:",attributes)
+    let look = native.make(c"UINavigationBarAppearance")
+    let _ = native.get(look,c"configureWithTransparentBackground")
+    native.set(look,c"setTitleTextAttributes:",attributes)
+    for part in [c"setStandardAppearance:",c"setScrollEdgeAppearance:",c"setCompactAppearance:",c"setCompactScrollEdgeAppearance:"] { native.set(bar,part,look) }
+}
+
+/// The page transition changes the item in the root's bar.
 pub fn nav_items(db: native.Obj, page: bool) needs { native.Apple } {
     let item = node(db,"navItem")
     if item == native.nil() { return }

@@ -27,7 +27,6 @@ pub fn push_form(root: native.Obj, key: str, title: str) needs { native.Apple, E
         return
     }
     let nav = navigator(root)
-    native.set(native.get(nav,c"navigationBar"),c"setAccessibilityIdentifier:",native.nil())
     let c = native.make(c"UIViewController")
     native.Apple.associate(c,native.Apple.sel(c"inkRoute"),native.string(key),1)
     native.set(c,c"setTitle:",native.string(title))
@@ -55,7 +54,7 @@ pub fn push_form(root: native.Obj, key: str, title: str) needs { native.Apple, E
             native.set(native.get(c,c"navigationItem"),c"setLeftBarButtonItem:",cancel)
         }
         let bar = native.get(sheet,c"navigationBar")
-        native.set(bar,c"setTitleTextAttributes:",native.get(native.get(nav,c"navigationBar"),c"titleTextAttributes"))
+        native.set(bar,c"setTitleTextAttributes:",native.get(node(db,"nav.bar"),c"titleTextAttributes"))
         native.set(bar,c"setTintColor:",native.color(p.ink))
         native.sheet(nav,sheet)
         render_form(root,native.get(c,c"view"),key)
@@ -63,14 +62,9 @@ pub fn push_form(root: native.Obj, key: str, title: str) needs { native.Apple, E
     }
     dock_outside(root)
     native.set(nav,c"setDelegate:",root)
+    page_bar(root,c,title)
     let still = value(db,"reduced") != 0.0
-    if still {
-        native.set(native.get(c,c"navigationItem"),c"setBackAction:",still_back(root))
-        native.fade(native.get(nav,c"view"),native.INKLINGMOTION_REDUCEDDURATION)
-    } else if route(root).is_empty() {
-        leave_bar(root)
-        late_title(c,native.get(nav,c"navigationBar"),title)
-    }
+    if still { native.fade(native.get(nav,c"view"),native.INKLINGMOTION_REDUCEDDURATION) }
     // Over a page still on its way, UIKit keeps this one until that has landed.
     if native.get(nav,c"transitionCoordinator") != native.nil() { save(db,"profile.next",1.0) }
     let _ = native.msg_two(nav,native.Apple.sel(c"pushViewController:animated:"),c,native.num(if still { 0 } else { 1 }))
@@ -86,66 +80,49 @@ pub fn dock_outside(root: native.Obj) needs { native.Apple } {
     for part in ["tab-bar","lineEdge","line","lineGap"] { native.add(host,node(db,part)) }
 }
 
-/// UIKit clears the bar before it blurs the list's buttons back in, so on the way
-/// home there is a moment with neither. A picture of the bar goes and comes with
-/// the list instead, and the buttons wait, too faint to see, until it is home.
-priv fn leave_bar(root: native.Obj) needs { native.Apple } {
+/// What a page's bar holds. A sheet has UIKit's.
+pub fn page_item(c: native.Obj) -> native.Obj needs { native.Apple } {
+    let item = native.Apple.associated(c,native.Apple.sel(c"inkItem"))
+    if item == native.nil() { native.get(c,c"navigationItem") } else { item }
+}
+/// A page is drawn again as it lands and as a sync comes in. A button that
+/// says the same stays, or the tap on it would be lost with it.
+pub fn page_buttons(item: native.Obj,buttons: native.Obj) needs { native.Apple } {
+    let old = native.get(item,c"rightBarButtonItems")
+    let n = native.get(buttons,c"count").bits()
+    let same = native.get(old,c"count").bits() == n
+    for i in 0u64..n {
+        if !same { break }
+        let (a,b) = (native.send(old,c"objectAtIndex:",native.num(i)),native.send(buttons,c"objectAtIndex:",native.num(i)))
+        same = native.get(a,c"tag").bits() == native.get(b,c"tag").bits() && native.text(native.get(a,c"accessibilityLabel")) == native.text(native.get(b,c"accessibilityLabel"))
+    }
+    if !same { native.set(item,c"setRightBarButtonItems:",buttons) }
+}
+pub fn page_button(item: native.Obj,button: native.Obj) needs { native.Apple } {
+    let one = native.make(c"NSMutableArray")
+    if button != native.nil() { native.set(one,c"addObject:",button) }
+    page_buttons(item,one)
+}
+priv fn page_bar(root: native.Obj,c: native.Obj,title: str) needs { native.Apple } {
+    let under = native.text(native.get(top(root),c"title"))
+    let item = native.Apple.auto(native.send(native.get(native.Apple.cls(c"UINavigationItem"),c"alloc"),c"initWithTitle:",native.string(title)))
+    native.set(item,c"setLeftBarButtonItem:",bar_button(root,"BackButton",if under.is_empty() { "Back" } else { under },"chevron.backward",649))
+    let bar = native.make(c"UINavigationBar")
+    native.set(bar,c"setAccessibilityIdentifier:",native.string(title))
+    native.set(bar,c"setItems:",native.send(native.Apple.cls(c"NSArray"),c"arrayWithObject:",item))
+    native.Apple.associate(c,native.Apple.sel(c"inkItem"),item,1)
+    native.Apple.associate(c,native.Apple.sel(c"inkBar"),bar,1)
+    native.add(native.get(c,c"view"),bar)
+    page_bar_look(root,c)
+}
+priv fn page_bar_look(root: native.Obj,c: native.Obj) needs { native.Apple } {
+    let bar = native.Apple.associated(c,native.Apple.sel(c"inkBar"))
+    if bar == native.nil() { return }
     let db = store(root)
-    if node(db,"profile.bar") != native.nil() { return }
-    let bar = native.get(navigator(root),c"navigationBar")
-    let shot = native.send(bar,c"snapshotViewAfterScreenUpdates:",native.nil())
-    if shot == native.nil() { return }
-    native.set(shot,c"setAccessibilityElementsHidden:",native.num(1))
-    native.set(shot,c"setUserInteractionEnabled:",native.nil())
-    let o = native.Apple.convert_point(bar,native.Apple.sel(c"convertPoint:toView:"),native.Size { w: 0.0,h: 0.0 },root)
-    native.add(root,shot)
-    place(shot,o.w,o.h,bounds(bar).w,bounds(bar).h)
-    let own = native.make(c"NSMutableArray")
-    for side in [c"leftBarButtonItem",c"rightBarButtonItem"] {
-        let v = native.get(native.get(node(db,"navItem"),side),c"customView")
-        if v != native.nil() { native.set(own,c"addObject:",v); alpha(v,0.02) }
-    }
-    for pop in [c"interactivePopGestureRecognizer",c"interactiveContentPopGestureRecognizer"] {
-        let _ = native.msg_two(native.get(navigator(root),pop),native.Apple.sel(c"addTarget:action:"),root,native.Apple.sel(c"profileSwipe:"))
-    }
-    native.put(db,"profile.bar",shot)
-    native.put(db,"profile.barOwn",own)
-    native.put(db,"profile.barKey",native.string(bar_key(db)))
-}
-priv fn bar_key(db: native.Obj) -> str needs { native.Apple } {
-    "${slide_key(db)}|${value(db,"pin")}|${value(db,"account.stopped")}|${native.get(node(db,"profile.portrait"),c"image").bits()}"
-}
-/// A held page keeps its Back button where the picture has the list's title.
-pub fn profile_swipe(root: native.Obj,pop: native.Obj) needs { native.Apple } {
-    if native.get(pop,c"state").bits() == 1 && route(root).is_empty() { own_bar(store(root),false) }
-}
-/// The list's own buttons again, at once if the picture no longer looks like them.
-pub fn own_bar(db: native.Obj,changed: bool) needs { native.Apple } {
-    let shot = node(db,"profile.bar")
-    if shot == native.nil() || (changed && native.text(node(db,"profile.barKey")) == bar_key(db)) { return }
-    let own = node(db,"profile.barOwn")
-    for i in 0u64..native.get(own,c"count").bits() { alpha(native.send(own,c"objectAtIndex:",native.num(i)),1.0) }
-    let _ = native.get(shot,c"removeFromSuperview")
-    for key in ["profile.bar","profile.barOwn","profile.barKey"] { reader_drop(db,key) }
-}
-
-/// UIKit slides a title in across the list's own buttons while they are still
-/// there. This one shows once they have gone.
-priv fn late_title(c: native.Obj,bar: native.Obj,title: str) needs { native.Apple } {
-    let v = native.label(native.nil(),native.frame(0.0,0.0,1.0,1.0),title,"SourceSerif4-Semibold",17.0,native.LIGHT.ink)
-    native.set(v,c"setTextColor:",native.get(native.Apple.cls(c"UIColor"),c"labelColor"))
-    native.set(v,c"setAccessibilityTraits:",native.num(65536))
-    native.set(native.get(c,c"navigationItem"),c"setTitleView:",v)
-    late_title_size(c,bar)
-    native.glide(native.get(v,c"layer"),"opacity",-1.0,native.INKLINGMOTION_TOUCHSPRING,0.0,0.24)
-}
-/// The bar sizes its own titles with the text size. This one is sized here.
-priv fn late_title_size(c: native.Obj,bar: native.Obj) needs { native.Apple } {
-    let v = native.get(native.get(c,c"navigationItem"),c"titleView")
-    let font = node(native.get(bar,c"titleTextAttributes"),"NSFont")
-    if v == native.nil() || font == native.nil() { return }
-    native.set(v,c"setFont:",font)
-    let _ = native.get(v,c"sizeToFit")
+    let p = if value(db,"night") > 0.0 { native.DARK } else { native.LIGHT }
+    bar_place(root,bar)
+    native.appearance(bar,native.dark(p))
+    bar_style(bar,native.color(p.ink),value(db,"size"))
 }
 
 @c_fn("ink_did_show")
@@ -158,7 +135,6 @@ pub fn did_show(move root: native.Obj,move cmd: native.Obj,move nav: native.Obj,
         let parent = if home { root } else { native.get(nav,c"view") }
         if parent == root {
             for key in ["tab-bar","lineEdge","line","lineGap"] { native.add(root,node(db,key)) }
-            own_bar(db,false)
         } else { dock_outside(root) }
         refresh(root,false)
         if parent != root { redraw(root) }
@@ -289,7 +265,7 @@ pub fn Form.rule(f: Form,y: f64) needs { native.Apple } {
 pub fn Form.done(f: Form) needs { native.Apple } {
     let item = native.Apple.auto(native.msg_four(native.get(native.Apple.cls(c"UIBarButtonItem"),c"alloc"),native.Apple.sel(c"initWithTitle:style:target:action:"),native.string("Done"),native.nil(),f.root,native.Apple.sel(c"act:")))
     native.set(item,c"setTag:",native.num(609))
-    native.set(native.get(top(f.root),c"navigationItem"),c"setRightBarButtonItem:",item)
+    native.set(page_item(top(f.root)),c"setRightBarButtonItem:",item)
 }
 pub fn redraw(root: native.Obj) needs { native.Apple } {
     let key = route(root)
@@ -297,6 +273,7 @@ pub fn redraw(root: native.Obj) needs { native.Apple } {
     if key.is_empty() { return }
     let parent = if native.phone() { native.get(top(root),c"view") } else { node(db,"settings.body") }
     if !native.phone() { mac_redraw(root,parent,key); return }
+    page_bar_look(root,top(root))
     // A sync or a choice redraws the page under someone typing on it. What
     // they typed and the keyboard stay.
     let typed = native.make(c"NSMutableArray")
@@ -434,8 +411,7 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
     let size = phone_size_label(native.scaled_size(value(db,"settings.reading.size")))
     // UIKit blurs a new bar item in, so counts arriving after the page has
     // landed must not bring a new one.
-    let bar_item = native.get(top(f.root),c"navigationItem")
-    late_title_size(top(f.root),native.get(navigator(f.root),c"navigationBar"))
+    let bar_item = page_item(top(f.root))
     let photo = "${native.get(node(db,"profile.portrait"),c"image").bits()}|${f.p.ground}|${native.navigation(f.p)}"
     if native.get(bar_item,c"rightBarButtonItem") == native.nil() || native.text(node(db,"profile.photoKey")) != photo {
         native.set(bar_item,c"setRightBarButtonItem:",photo_editor(f))

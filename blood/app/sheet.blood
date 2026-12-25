@@ -90,7 +90,9 @@ pub fn sheet_place(db:native.Obj,key:str,l:Layout,r:native.Rect) needs { native.
     native.ride(layer,"position.y",keyboard,node(db,"ask.curve"))
     if !open { native.hold(layer,"opacity",1.0,0.60) }
     let rest = old.y+old.h/2.0-y-h/2.0-keyboard
-    native.glide(layer,"position.y",rest,if open==was { 0.30 } else { 0.36 },value(db,"sheet.speed"),0.0)
+    // Leaving with the keyboard it stays on top of it, and goes the rest of the way after.
+    let after = !open && std.f64.abs(keyboard)>1.0
+    native.glide(layer,"position.y",rest,if open==was || after { 0.30 } else { 0.36 },if after { 0.0 } else { value(db,"sheet.speed") },if after { 0.10 } else { 0.0 })
     native.settle(layer,"bounds.size.height",old.h-h,0.30)
 }
 
@@ -108,7 +110,9 @@ pub fn sheet_close(root:native.Obj) needs { Library,native.Apple } {
     let _ = native.get(node(db,"link"),c"resignFirstResponder")
 }
 
-/// A sheet follows the finger down, and gives a little when pulled up.
+/// A sheet follows the finger down, and gives a little when pulled up. UIKit
+/// won't let the keyboard follow a finger, so a sheet that stands on it gives a
+/// little either way, and once pulled far enough the two leave together.
 pub fn sheet_drag(root:native.Obj,pan:native.Obj) needs { Library,native.Apple } {
     let db = store(root)
     let state = native.get(pan,c"state").bits()
@@ -124,8 +128,9 @@ pub fn sheet_drag(root:native.Obj,pan:native.Obj) needs { Library,native.Apple }
     if value(db,"sheet.held")==0.0 { return }
     let raw = value(db,"sheet.from")+native.Apple.point(pan,native.Apple.sel(c"translationInView:"),root).h
     let speed = native.Apple.point(pan,native.Apple.sel(c"velocityInView:"),root).h
-    if state<=2 {
-        let y = if raw<0.0 { 18.0*raw/(60.0-raw) } else { raw }
+    let standing = sheet==node(db,"addPanel") && value(db,"motion.liftaddPanel")>1.0
+    if state<=2 && !(standing && raw>80.0) {
+        let y = if raw<0.0 { 18.0*raw/(60.0-raw) } else if standing { 24.0*raw/(80.0+raw) } else { raw }
         save(db,"sheet.drag",y)
         let r = frame_of(sheet)
         place(sheet,r.x,value(db,"sheet.rest")+y,r.w,r.h)
@@ -136,7 +141,7 @@ pub fn sheet_drag(root:native.Obj,pan:native.Obj) needs { Library,native.Apple }
     save(db,"sheet.held",0.0)
     save(db,"sheet.speed",speed)
     save(db,"sheet.drag",0.0)
-    if state==3 && raw+speed*0.15>80.0 { sheet_close(root) }
+    if state<=3 && raw+speed*0.15>80.0 { sheet_close(root) }
     refresh(root,false)
     save(db,"sheet.speed",0.0)
 }

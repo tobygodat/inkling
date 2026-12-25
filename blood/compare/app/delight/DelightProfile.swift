@@ -120,7 +120,7 @@ extension PhoneSnapshots {
             tap(at(app.buttons["Done"])); rest(0.8)
             leave()
         }
-        if wants("pin-tabs", "pin-menu") {
+        if wants("pin-tabs", "pin-menu", "pin-book") {
             profile()
             tap(at(app.buttons["hub-edit-tabs"]))
             let archive = app.buttons["edit-archive"]
@@ -140,6 +140,24 @@ extension PhoneSnapshots {
                     tap(library, a, inbox, l, apart: 0.12); rest(0.7)
                     tap(inbox); rest(0.6)
                 }
+            }
+            if wants("pin-book") {
+                tap(a)
+                let item = row(app, "Resistance to Civil Government")
+                shown(item)
+                rest(0.6)
+                let open = at(item)
+                try film("pin-book") {
+                    tap(open); rest(1.3)
+                    tap(back); rest(1.1)
+                    if item.exists { tap(open) } else { tap(a, open, apart: 0.6) }
+                    rest(1.3)
+                    let edge = on(0.02, 0.5)
+                    drag([(edge, 0), (edge, 0.05), (on(0.5, 0.5), 0.35), (on(0.5, 0.5), 0.6), (on(0.9, 0.5), 0.75)]); rest(1.1)
+                }
+                shown(item)
+                tap(inbox); rest(0.7)
+                shown(app.navigationBars["Inbox"].buttons["open-profile"])
             }
             if wants("pin-menu") {
                 try film("pin-menu") {
