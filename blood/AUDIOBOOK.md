@@ -16,18 +16,23 @@ The source is `codex/tob-657-audiobook-narration`, merged here: `books/src/narra
 @derive(Copy, Eq, Show) pub enum Voice { System, Heart, Michael, Bella, Sarah, Fenrir, Inkling }
 @derive(Copy, Eq, Show) pub struct Design { warmth: i32 = 0, brightness: i32 = 0, character: i32 = 0 }
 @derive(Eq, Show) pub struct Take { text: str, voice: Voice, design: Design, pace: f32, gain_db: f32, pause_ms: u32 }
-@derive(Eq, Show) pub enum SpeechError { Missing, Damaged, Offline, Failed { message: str } }
+@derive(Eq, Show) pub enum SpeechError { Missing, Damaged, Offline, Full, Failed { message: str } }
 pub fn take_key(t: Take) -> str              // equal to NarrationTake.key
 pub service Speaker {
     fn installed() -> bool;
     fn install() fails { SpeechError };      // the pinned pack, checked by SHA-256, staged then moved
     fn remove() fails { SpeechError };
     fn speak(t: Take) -> Vec<u8> fails { SpeechError };  // the same WAV as Swift
+    fn stop(on: bool);                       // ends the take being made, from any thread; new ones fail until it's false
     fn rest();                               // frees the model and caches; the caller waits 90 idle seconds, as Swift does
 }
 ```
 
 `speech` provides the real layer and a fake one that returns a short silent WAV. One thread owns it, because `speak` takes seconds and `rest` waits for a take in progress.
+
+A take nobody waits for any more is stopped, so a skip, a new sentence or another voice never queues behind it.
+Main only marks it unwanted; the signals thread stops it, within about 20 ms.
+Quitting stops it too, and waits for a model being loaded (a third of a second), because `exit` takes ONNX Runtime apart under any thread still in it.
 
 ## Threads
 
@@ -92,6 +97,10 @@ The model could take about 440, but the first sound would come half a second lat
 | 210 | 1.2 s | 1.5 s | 680 MB |
 | **300** | 1.6 s | 2.2 s | 850 MB |
 | 440 | 2.3 s | 2.7 s | 1,100 MB |
+
+Of the first sound, loading takes about 0.35 s and the rest is the model reading the first take, which grows with its length.
+The Mac uses four threads where Swift uses three. That takes 12 to 20% off, and the samples are the same.
+No setting of ONNX Runtime's memory arena, nor going without it, lowers the peak: it is what a take that long needs.
 
 The reader prepares 8 seconds or four takes ahead, not 4 seconds or three, so a longer take never leaves a gap.
 

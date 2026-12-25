@@ -146,7 +146,11 @@ void ink_ort_close(void *handle) {
     free(s);
 }
 
-void *ink_ort_open(const uint8_t *path_bytes, size_t path_len) {
+/* Held while the library is at work. Leaving `exit` to take it apart under a thread that still uses
+ * it crashes, so quitting takes this and keeps it. */
+static pthread_mutex_t g_busy = PTHREAD_MUTEX_INITIALIZER;
+
+static void *open_session(const uint8_t *path_bytes, size_t path_len) {
     if (!path_bytes || path_len == 0 || path_len > 4096) return NULL;
     if (memchr(path_bytes, 0, path_len) != NULL) return NULL;
     char *model_path = (char *)malloc(path_len + 1);
@@ -229,6 +233,13 @@ void *ink_ort_open(const uint8_t *path_bytes, size_t path_len) {
     return s;
 }
 
+void *ink_ort_open(const uint8_t *path_bytes, size_t path_len) {
+    pthread_mutex_lock(&g_busy);
+    void *s = open_session(path_bytes, path_len);
+    pthread_mutex_unlock(&g_busy);
+    return s;
+}
+
 /* A take nobody is waiting for any more ends within a layer, so the next one can start. One thread
  * runs takes; any thread may stop them. Until it is called with 0, new takes fail at once. */
 static pthread_mutex_t g_stop_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -242,6 +253,13 @@ void ink_ort_stop(int32_t stop) {
         (void)ort_ok(g_running->api, ((FnRunOpt)g_running->api[SLOT_RUN_OPTIONS_SET_TERMINATE])(g_running->run_opts));
     }
     pthread_mutex_unlock(&g_stop_lock);
+}
+
+/* The app is about to exit. A running take ends within milliseconds; a model being loaded, within
+ * a third of a second. Whatever asks for the voice after this waits for the end. */
+void ink_ort_quit(void) {
+    ink_ort_stop(1);
+    pthread_mutex_lock(&g_busy);
 }
 
 static int run_begins(InkOrtSession *s) {
@@ -282,6 +300,7 @@ int64_t ink_ort_run(void *handle, const int64_t *ids, size_t ids_len,
           && ort_ok(api, mk_tensor(s->mem_info, (void *)style, 256 * sizeof(float), style_shape, 2, 1, &in_vals[1]))
           && ort_ok(api, mk_tensor(s->mem_info, (void *)&speed_val, sizeof(float), speed_shape, 1, 1, &in_vals[2]));
 
+    pthread_mutex_lock(&g_busy);
     if (ok) ok = run_begins(s);
     if (ok) {
         const char *in_names[3] = { s->in_names[0], s->in_names[1], s->in_names[2] };
@@ -291,6 +310,7 @@ int64_t ink_ort_run(void *handle, const int64_t *ids, size_t ids_len,
                                                 out_names, 1, &out_val));
         run_ends();
     }
+    pthread_mutex_unlock(&g_busy);
 
     int64_t count_out = -1;
     if (ok && out_val) {

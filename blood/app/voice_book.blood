@@ -19,6 +19,7 @@ pub extern service BookAudioEvents {
     @c_symbol("ink_voice_run") fn run() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
     @c_symbol("ink_voice_deliver") fn deliver() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
     @c_symbol("ink_voice_conditions") fn conditions() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
+    @c_symbol("ink_voice_quit") fn quit() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
     @c_symbol("ink_voice_mains") fn mains() -> std.ffi.CFn<fn(native.Obj) -> ()>;
     @c_symbol("ink_book_bg_launch") fn bg_launch() -> std.ffi.CFn<fn(native.Obj) -> ()>;
     @c_symbol("ink_book_bg_expire") fn bg_expire() -> std.ffi.CFn<fn(native.Obj) -> ()>;
@@ -140,6 +141,7 @@ pub fn voice_launch() needs { native.Apple, std.sys.Env, BookAudioEvents } {
         let _ = native.method(cls, c"run:", BookAudioEvents.run(), c"v@:@")
         let _ = native.method(cls, c"deliver:", BookAudioEvents.deliver(), c"v@:@")
         let _ = native.method(cls, c"conditions:", BookAudioEvents.conditions(), c"v@:@")
+        let _ = native.method(cls, c"quit:", BookAudioEvents.quit(), c"v@:@")
         native.Apple.register(cls)
     }
     let hub = voice_dict()
@@ -178,7 +180,16 @@ pub fn voice_launch() needs { native.Apple, std.sys.Env, BookAudioEvents } {
         native.observe(target, c"conditions:", "UIDeviceBatteryStateDidChangeNotification", native.nil())
         voice_register_overnight(hub)
     } else { native.Apple.watch_mains(BookAudioEvents.mains(), target) }
+    native.observe(target, c"quit:", if native.phone() { "UIApplicationWillTerminateNotification" } else { "NSApplicationWillTerminateNotification" }, native.nil())
     voice_conditions_refresh()
+}
+
+@c_fn("ink_voice_quit")
+pub fn voice_quit(move target: native.Obj, move cmd: native.Obj, move note: native.Obj) {
+    provide { native.Apple, speech.Ort } {
+        signal(voice_hub(), "quitting", voice_bool(true))
+        speech.Ort.quit()
+    }
 }
 
 pub fn voice_operation(queue: native.Obj, target: native.Obj, selector: std.ffi.CStr, item: native.Obj) needs { native.Apple } {
@@ -610,6 +621,8 @@ priv fn speak_next(hub: native.Obj, mut warm: bool) -> bool needs { speech.Speak
     let made = try { speech.Speaker.speak(voice_take_get(job))? }
     take_ends(hub)
     if kind == "record" {
+        // One cut short by quitting isn't a book that failed. It's made again next time.
+        if made is .Err(_) && signalled_on(hub, "quitting") { return true }
         let reply = voice_dict()
         if made is .Ok(wav) { native.put(reply, "wav", native.data(wav.view_of())) }
         inbox_send(node(job, "reply"), reply)
