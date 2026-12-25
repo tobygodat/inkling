@@ -8,8 +8,13 @@ pub fn swipe_actions(root: native.Obj,row: native.Obj) needs { native.Apple } {
     native.set(cell,c"addGestureRecognizer:",pan)
 }
 
-/// Put an open row back. A row that is being bound to another item has no
-/// time to slide.
+/// Another item is taking this row's place, so it has no time to slide back.
+pub fn rebound(db:native.Obj,cell:native.Obj) needs { native.Apple } {
+    let action = node(db,"profile.reveal")
+    if action!=native.nil() && native.get(action,c"superview")==cell { close_reveal(db,false) }
+}
+
+/// Put an open row back.
 pub fn close_reveal(db:native.Obj,sliding:bool) needs { native.Apple } {
     let action = node(db,"profile.reveal")
     if action==native.nil() { return }
@@ -17,8 +22,7 @@ pub fn close_reveal(db:native.Obj,sliding:bool) needs { native.Apple } {
     let layer = native.get(cell,c"layer")
     let r = bounds(cell)
     let _ = native.Apple.rect(cell,native.Apple.sel(c"setBounds:"),native.frame(0.0,0.0,r.w,r.h))
-    if !sliding { native.rest(layer,"bounds.origin.x") }
-    else if value(db,"reduced")!=0.0 { native.fade(cell,native.INKLINGMOTION_REDUCEDDURATION) }
+    if !sliding || value(db,"reduced")!=0.0 { native.rest(layer,"bounds.origin.x") }
     else { native.settle(layer,"bounds.origin.x",r.x,native.INKLINGMOTION_PLACESPRING) }
     drop_reveal(db,sliding)
 }
@@ -71,8 +75,6 @@ pub fn row_swipe(root: native.Obj,gesture: native.Obj) needs { native.Apple } {
         let shown = native.get(layer,c"presentationLayer")
         save(db,"swipe.start",if shown==native.nil() { r.x } else { bounds(shown).x })
         native.rest(layer,"bounds.origin.x")
-        native.rest(native.get(node(db,"swipe.plate"),c"layer"),"bounds.size.width")
-        native.rest(native.get(node(db,"swipe.plate"),c"layer"),"position.x")
         save(db,"swipe.armed",0.0)
     }
     let action = node(db,"profile.reveal")
@@ -85,7 +87,6 @@ pub fn row_swipe(root: native.Obj,gesture: native.Obj) needs { native.Apple } {
     let armed = full && depth>r.w*0.6
     if state<=2 {
         let _ = native.Apple.rect(cell,native.Apple.sel(c"setBounds:"),native.frame(depth*side,0.0,r.w,r.h))
-        swipe_plate(db,action,depth,r.w)
         if armed != (value(db,"swipe.armed")==1.0) { save(db,"swipe.armed",if armed { 1.0 } else { 0.0 }); impact(0.6) }
         return
     }
@@ -95,37 +96,64 @@ pub fn row_swipe(root: native.Obj,gesture: native.Obj) needs { native.Apple } {
     let open = if state>3 { value(db,"swipe.start")*side/w>0.5 } else { (depth+push*0.08)/w>0.45 }
     let target = if acts { r.w } else if open { w } else { 0.0 }
     let _ = native.Apple.rect(cell,native.Apple.sel(c"setBounds:"),native.frame(target*side,0.0,r.w,r.h))
-    // Under Reduce Motion a row still goes with the finger. Only what it does by itself fades.
-    if still {
-        native.fade(cell,native.INKLINGMOTION_REDUCEDDURATION)
-        swipe_plate(db,action,target,r.w)
-    } else {
-        native.glide(layer,"bounds.origin.x",(depth-target)*side,native.INKLINGMOTION_PLACESPRING,if state==3 { -speed } else { 0.0 },0.0)
-        let plate = node(db,"swipe.plate")
-        let was = bounds(plate).w
-        swipe_plate(db,action,target,r.w)
-        if target>0.0 {
-            native.settle(native.get(plate,c"layer"),"bounds.size.width",was-bounds(plate).w,native.INKLINGMOTION_PLACESPRING)
-            native.settle(native.get(plate,c"layer"),"position.x",(was-bounds(plate).w)*side/2.0,native.INKLINGMOTION_PLACESPRING)
-        }
-    }
+    // Under Reduce Motion a row still goes with the finger. What it does by itself
+    // is there at once, as a fade would show its words twice.
+    if !still { native.glide(layer,"bounds.origin.x",(depth-target)*side,native.INKLINGMOTION_PLACESPRING,if state==3 { -speed } else { 0.0 },0.0) }
     if acts {
         native.set(action,c"setUserInteractionEnabled:",native.nil())
-        native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"act:"),action,0.2)
+        // A list row goes on by itself, which leaves the next one free to be pulled.
+        let own = swipe_free(db)
+        native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"act:"),action,if own || still { 0.0 } else { 0.2 })
     } else if target==0.0 { drop_reveal(db,true) }
 }
 
-/// An archived row stays as it is while the rows below close over it.
+/// The open row leaves the pool, still moving, and its place there gets a new view.
+priv fn swipe_free(db:native.Obj) -> bool needs { native.Apple } {
+    row_free(db,native.get(node(db,"profile.reveal"),c"superview"))
+}
+/// The same for a row that goes by its button or its menu.
+pub fn item_free(db:native.Obj,id:native.Obj) needs { native.Apple } {
+    if node(db,"swipe.leaving")!=native.nil() { return }
+    for slot in 0u64..value(db,"cells").to_u64() {
+        let cell = node(db,"cell$slot")
+        if value(db,"bound$slot")==0.0 || native.send(id,c"isEqual:",node(db,"motion.item$slot")).bits()==0 { continue }
+        if native.get(node(db,"profile.reveal"),c"superview")!=cell { close_reveal(db,false) }
+        let _ = row_free(db,cell)
+        return
+    }
+}
+priv fn row_free(db:native.Obj,cell:native.Obj) -> bool needs { native.Apple } {
+    if cell==native.nil() || value(db,"tab")==2.0 || value(db,"reduced")!=0.0 { return false }
+    for slot in 0u64..value(db,"cells").to_u64() {
+        if node(db,"cell$slot")!=cell { continue }
+        for key in ["cell$slot","asset$slot","settings.side$slot","motion.item$slot","bound$slot","profile.reveal","swipe.plate"] { forget(db,key) }
+        native.set(cell,c"setUserInteractionEnabled:",native.nil())
+        native.set(cell,c"setAccessibilityElementsHidden:",native.num(1))
+        native.put(db,"swipe.leaving",cell)
+        return true
+    }
+    false
+}
+/// An archived row fades where it is, and the rows around it close over its place.
+/// Its color would be a dark line between them if it stayed.
 pub fn swipe_leave(db:native.Obj) needs { native.Apple } {
-    let action = node(db,"profile.reveal")
-    if action==native.nil() || value(db,"reduced")!=0.0 { return }
-    let cell = native.get(action,c"superview")
-    let parent = native.get(cell,c"superview")
-    let copy = leaving_page(cell)
-    if copy==native.nil() || parent!=node(db,"doc") { return }
-    let _ = native.msg_two(parent,native.Apple.sel(c"insertSubview:atIndex:"),copy,native.nil())
-    alpha(copy,0.0)
-    native.settle(native.get(copy,c"layer"),"opacity",1.0,native.INKLINGMOTION_TOUCHSPRING)
+    let cell = node(db,"swipe.leaving")
+    if cell==native.nil() { return }
+    let _ = native.msg_two(native.get(cell,c"superview"),native.Apple.sel(c"insertSubview:atIndex:"),cell,native.nil())
+    let layer = native.get(cell,c"layer")
+    let center = native.Apple.dimensions(layer,native.Apple.sel(c"position"))
+    // At its end the list gets shorter, and what is on screen moves in it.
+    native.Apple.size(layer,native.Apple.sel(c"setPosition:"),native.Size { w:center.w,h:center.h+value(db,"motion.shift") })
+    alpha(cell,0.0)
+    native.settle(layer,"opacity",1.0,native.INKLINGMOTION_TOUCHSPRING)
+    native.Apple.later(cell,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.45)
+    forget(db,"swipe.leaving")
+}
+/// It couldn't be archived, so the row comes back.
+pub fn swipe_stay(db:native.Obj) needs { native.Apple } {
+    let _ = native.get(node(db,"swipe.leaving"),c"removeFromSuperview")
+    forget(db,"swipe.leaving")
+    close_reveal(db,true)
 }
 
 /// The Archive page is built anew when a row leaves it, so the row's picture
@@ -139,7 +167,7 @@ pub fn form_leave(db:native.Obj) -> native.Obj needs { native.Apple } {
 pub fn form_close(db:native.Obj,copy:native.Obj) needs { native.Apple } {
     let doc = native.get(node(db,"profile.result"),c"superview")
     if doc==native.nil() || native.get(doc,c"window")==native.nil() { return }
-    if value(db,"reduced")!=0.0 { native.fade(doc,native.INKLINGMOTION_REDUCEDDURATION); return }
+    if value(db,"reduced")!=0.0 { return }
     let r = frame_of(copy)
     let rows = native.get(doc,c"subviews")
     for i in 0u64..native.get(rows,c"count").bits() {
@@ -150,13 +178,6 @@ pub fn form_close(db:native.Obj,copy:native.Obj) needs { native.Apple } {
     let _ = native.msg_two(doc,native.Apple.sel(c"insertSubview:atIndex:"),copy,native.nil())
     alpha(copy,0.0)
     native.settle(native.get(copy,c"layer"),"opacity",1.0,native.INKLINGMOTION_TOUCHSPRING)
-}
-
-/// The action's color goes on under it as the row is pulled further.
-priv fn swipe_plate(db:native.Obj,action:native.Obj,depth:f64,row:f64) needs { native.Apple } {
-    let a = frame_of(action)
-    let w = std.f64.max(a.w,depth)
-    place(node(db,"swipe.plate"),if a.x<0.0 { -w } else { row },a.y,w,a.h)
 }
 
 priv fn mount_reveal(root:native.Obj,row:native.Obj,archive:bool) needs { native.Apple } {
@@ -205,21 +226,84 @@ priv fn mount_plate(db:native.Obj,cell:native.Obj,action:native.Obj,color:u64) n
     native.set(plate,c"setUserInteractionEnabled:",native.nil())
     native.fill(plate,color,8.0)
     native.set(action,c"setBackgroundColor:",native.get(native.Apple.cls(c"UIColor"),c"clearColor"))
-    swipe_plate(db,action,0.0,bounds(cell).w)
+    // The color goes on past the edge, so a row that overshoots never shows a gap.
+    let a = frame_of(action)
+    let w = bounds(cell).w*2.0
+    place(plate,if a.x<0.0 { -w } else { a.x },a.y,w,a.h)
+}
+/// Less than its room above the tab bar, so the bar's edge never cuts its words.
+const UNDO_RISE: f64 = 10.0
+priv fn undo_move(db:native.Obj,v:native.Obj,by:f64) needs { native.Apple } {
+    let layer = native.get(v,c"layer")
+    native.settle(layer,"opacity",by,native.INKLINGMOTION_TOUCHSPRING)
+    if value(db,"reduced")==0.0 { native.settle(layer,"position.y",if by<0.0 { UNDO_RISE } else { -UNDO_RISE },native.INKLINGMOTION_PLACESPRING) }
 }
 pub fn show_undo(root: native.Obj) needs { native.Apple } {
     let db = store(root)
-    let _ = native.get(node(db,"profile.undo"),c"removeFromSuperview")
-    let p = if value(db,"night") > 0.0 { native.DARK } else { native.LIGHT }
-    let b = button(root,node(db,"list"),"profile.undo","Archived     Undo",645)
-    native.identify(b,"undo-archive","Undo archive")
+    let b = node(db,"profile.undo")
+    let first = b==native.nil()
+    if first {
+        b = button(root,node(db,"list"),"profile.undo","",645)
+        for key in ["profile.undoName","profile.undoWord"] { quiet(label(db,b,key,"")) }
+        text(node(db,"profile.undoWord"),native.string("Undo"))
+        native.set(node(db,"profile.undoName"),c"setLineBreakMode:",native.num(4))
+        // Presses 648 once its time is up.
+        let time = box(db,b,"profile.undoTime")
+        native.set(time,c"setUserInteractionEnabled:",native.nil())
+        native.set(time,c"setTag:",native.num(648))
+    }
+    // One already up stays, and takes the row that went last.
+    let id = node(db,"profile.item")
+    let title = ""
+    for tab in 0u64..2 {
+        for i in 0u64..native.get(node(db,"items$tab"),c"count").bits() {
+            let item = entry(db,tab,i)
+            if native.send(id,c"isEqual:",node(item,"id")).bits() != 0 { title = native.text(node(item,"title")) }
+        }
+    }
+    let words = if title.is_empty() { "Archived" } else { "Archived “$title”" }
+    text(node(db,"profile.undoName"),native.string(words))
+    native.identify(b,"undo-archive","$words, Undo")
+    undo_place(db)
+    if first { undo_move(db,b,-1.0) }
     native.Apple.associate(b,native.Apple.sel(c"inkValue"),node(db,"profile.item"),1)
-    place(b,(bounds(root).w-200.0)/2.0,value(db,"foot")-value(db,"top")-60.0,200.0,48.0)
-    native.fill(b,p.ink,24.0)
-    button_type(b,18.0)
-    chrome_in(db,b,48.0)
-    let _ = native.msg_two(b,native.Apple.sel(c"setTitleColor:forState:"),native.color(p.ground),native.nil())
-    native.Apple.delayed(b,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),if native.Apple.voiceover()!=0 { 20.0 } else { 6.0 })
+    let (act,time) = (native.Apple.sel(c"act:"),node(db,"profile.undoTime"))
+    let _ = native.msg_three(native.Apple.cls(c"NSObject"),native.Apple.sel(c"cancelPreviousPerformRequestsWithTarget:selector:object:"),root,act,time)
+    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),act,time,if native.Apple.voiceover()!=0 { 20.0 } else { 6.0 })
+}
+/// The title gives way. Undo never does.
+pub fn undo_place(db: native.Obj) needs { native.Apple } {
+    let b = node(db,"profile.undo")
+    if b==native.nil() { return }
+    hidden(b,value(db,"tab")==2.0)
+    let p = if value(db,"night") > 0.0 { native.DARK } else { native.LIGHT }
+    let (name,word) = (node(db,"profile.undoName"),node(db,"profile.undoWord"))
+    let size = native.scaled_size(15.0)
+    style(name,"Inter-Regular",size,p.ground)
+    style(word,"Inter-SemiBold",size,p.ground)
+    let _ = native.get(word,c"sizeToFit")
+    let list = bounds(node(db,"list")).w
+    let w = std.f64.min(460.0,list-32.0)
+    let h = std.f64.max(52.0,size*1.3+24.0)
+    let undo = std.f64.ceil(bounds(word).w)
+    place(b,(list-w)/2.0,value(db,"foot")-value(db,"top")-value(db,"motion.covering")-12.0-h,w,h)
+    native.fill(b,p.ink,native.CORNER_CARD)
+    place(word,w-16.0-undo,0.0,undo,h)
+    place(name,16.0,0.0,w-48.0-undo,h)
+}
+pub fn hide_undo(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let b = node(db,"profile.undo")
+    if b==native.nil() { return }
+    let _ = native.msg_three(native.Apple.cls(c"NSObject"),native.Apple.sel(c"cancelPreviousPerformRequestsWithTarget:selector:object:"),root,native.Apple.sel(c"act:"),node(db,"profile.undoTime"))
+    if native.get(b,c"isHidden").bits()==0 {
+        let copy = leaving_page(b)
+        alpha(copy,0.0)
+        undo_move(db,copy,opacity_now(b))
+        if value(db,"reduced")==0.0 { let r = frame_of(copy); place(copy,r.x,r.y+UNDO_RISE,r.w,r.h) }
+    }
+    let _ = native.get(b,c"removeFromSuperview")
+    for key in ["profile.undo","profile.undoTime","profile.undoName","profile.undoWord"] { forget(db,key) }
 }
 
 /// Archive uses the same site plate and two lines as a compact list item.
@@ -237,11 +321,13 @@ pub fn archive_entry(f: Form,item: native.Obj,h: f64) needs { native.Apple } {
     let rise = if tall { 16.0 } else { (h-side)/2.0 }
     let plate = box(f.db,f.doc,"profile.archivePlate")
     place(plate,left,rise,side,side)
-    native.fill(plate,if asset != native.nil() { 0xffffff } else { f.p.segment },side*2.0/7.0)
+    let busy = restoring(f.db,item)
+    native.fill(plate,if asset != native.nil() && !busy { 0xffffff } else { f.p.segment },side*2.0/7.0)
     outline(plate,f.p.hairline,0.5)
     let icon = image(f.db,f.doc,"profile.archivedIcon","archivebox",true)
     if asset != native.nil() { native.set(icon,c"setImage:",asset) } else { size = side*0.5 }
     place(icon,left+(side-size)/2.0,rise+(side-size)/2.0,size,size)
+    if busy { hidden(icon,true); picture_busy(plate,true,f.p) }
     let title = f.words(name,0.0,26.0,false)
     style(title,"SourceSerif4-Semibold",if phone { native.scaled_size(19.0) } else { 16.5 },f.p.ink)
     let source = native.text(node(item,"source"))
@@ -283,7 +369,7 @@ pub fn archive_entry(f: Form,item: native.Obj,h: f64) needs { native.Apple } {
         press_events(f.root,open)
         hold(f.root,open)
         for v in [title,subtitle] { quiet(v) }
-        spoken_row(f.root,open,item,spoken_words([name,summary,if value(item,"progress") >= 0.98 { "Finished" } else { "" }]),false)
+        spoken_row(f.root,open,item,spoken_words([name,summary,if busy { "Restoring images and notes" } else { "" },if value(item,"progress") >= 0.98 { "Finished" } else { "" }]),false)
         swipe_actions(f.root,open)
     } else {
         native.set(native.get(open,c"layer"),c"setBackgroundColor:",native.get(native.get(native.Apple.cls(c"NSColor"),c"clearColor"),c"CGColor"))

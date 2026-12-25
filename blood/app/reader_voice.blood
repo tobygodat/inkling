@@ -605,6 +605,11 @@ pub fn voice_reflow_preserve(root: native.Obj, old_model: native.Obj, new_model:
     if value(db, "reader.speech") == 0.0 { return }
     native.put(db, "voice.planText", node(new_model, "reader.text"))
     let s = voice_load(db)
+    // The lines are new, so the old marks mean nothing on them.
+    for key in ["reader.cue", "reader.cueOut"] {
+        let _ = native.get(node(db, key), c"removeFromSuperview")
+        reader_drop(db, key)
+    }
     if s.cue is .Some(c) { reader_cue(db, c.location, c.length, false) }
 }
 
@@ -647,7 +652,7 @@ pub fn reader_voice_action(root: native.Obj, tag: u64) needs { native.Apple, Lib
         voice_advance(root)
         return
     }
-    if tag == 207 { reader_voice_stop(db); return }
+    if tag == 207 { voice_cue_leaves(db); reader_voice_stop(db); return }
     if tag >= 320 && tag < 400 { voice_sheet_action(root, tag); return }
     let current = voice_load(db)
     match current.phase {
@@ -771,7 +776,7 @@ pub fn voice_audition_stop(root: native.Obj) needs { native.Apple } {
 // SpokenCue: multi-line rounded wash + crisp 1 pt underline rule
 // ---------------------------------------------------------------------------
 
-priv fn voice_cue_lines(v: native.Obj, db: native.Obj, start: u64, length: u64) -> Vec<native.Rect> needs { native.Apple } {
+pub fn voice_cue_lines(v: native.Obj, db: native.Obj, start: u64, length: u64) -> Vec<native.Rect> needs { native.Apple } {
     let lm = native.get(v, c"textLayoutManager")
     let out: Vec<native.Rect> = []
     if lm == native.nil() || length == 0 { return out }
@@ -828,6 +833,36 @@ priv fn voice_clear_children(view: native.Obj) needs { native.Apple } {
     }
 }
 
+/// The mark on the page goes out where it is.
+pub fn voice_cue_leaves(db: native.Obj) needs { native.Apple } {
+    let cue = node(db, "reader.cue")
+    if cue == native.nil() { return }
+    let _ = native.get(node(db, "reader.cueOut"), c"removeFromSuperview")
+    native.put(db, "reader.cueOut", cue)
+    reader_drop(db, "reader.cue")
+    alpha(cue, 0.0)
+    native.settle(native.get(cue, c"layer"), "opacity", 1.0, 0.12)
+}
+
+/// Two marks take turns, so a quick skip never waits for one to finish. Gives the one coming in.
+priv fn voice_cue_turn(db: native.Obj, page: native.Obj) -> native.Obj needs { native.Apple } {
+    let next = node(db, "reader.cueOut")
+    if next != native.nil() { next = native.Apple.auto(native.Apple.retain(next)) }
+    reader_drop(db, "reader.cueOut")
+    voice_cue_leaves(db)
+    if next == native.nil() {
+        if !native.phone() && native.Apple.cls(c"InkReaderPass") != native.nil() {
+            next = native.make(c"InkReaderPass")
+            native.set(next, c"setWantsLayer:", native.num(1))
+        } else { next = native.view(.Box, native.frame(0.0, 0.0, 1.0, 1.0)) }
+    }
+    native.add(page, next)
+    native.put(db, "reader.cue", next)
+    alpha(next, 1.0)
+    native.settle(native.get(next, c"layer"), "opacity", -1.0, 0.12)
+    next
+}
+
 priv fn reader_cue(db: native.Obj, start: u64, length: u64, follow: bool) needs { native.Apple } {
     let v = node(db, "reader")
     if v == native.nil() { return }
@@ -849,24 +884,12 @@ priv fn reader_cue(db: native.Obj, start: u64, length: u64, follow: bool) needs 
     }
     let box_r = native.frame(min_x, min_y, max_x - min_x, max_y - min_y)
     let cue = node(db, "reader.cue")
-    if cue == native.nil() {
-        let pass_cls = native.Apple.cls(c"InkReaderPass")
-        cue = if !native.phone() && pass_cls != native.nil() {
-            let c = native.make(c"InkReaderPass")
-            native.set(c, c"setWantsLayer:", native.num(1))
-            native.add(v, c)
-            native.put(db, "reader.cue", c)
-            c
-        } else {
-            let c = native.view(.Box, box_r)
-            native.add(v, c)
-            native.put(db, "reader.cue", c)
-            c
-        }
-    }
+    let old = frame_of(cue)
+    // Along one line the mark moves. Anywhere else it goes out where it was as it comes in where it is.
+    let moves = cue != native.nil() && value(db, "reduced") != 1.0 && old.y == box_r.y && old.h == box_r.h
+    if !moves { cue = voice_cue_turn(db, v) }
     if native.phone() { native.set(cue, c"setUserInteractionEnabled:", native.nil()) }
     else { native.set(cue, c"setHidden:", native.nil()) }
-    let old = frame_of(cue)
     let _ = native.Apple.rect(cue, native.Apple.sel(c"setFrame:"), box_r)
     voice_clear_children(cue)
     let link_rgb = value(db, "reader.linkColor").to_u64()
@@ -890,13 +913,7 @@ priv fn reader_cue(db: native.Obj, start: u64, length: u64, follow: bool) needs 
         native.fill(rule, link_rgb, 0.0)
         native.add(cue, rule)
     }
-    if old.w > 1.0 && (old.x != box_r.x || old.y != box_r.y) {
-        if value(db, "reduced") == 1.0 || old.y != box_r.y || old.h != box_r.h {
-            native.fade(cue, 0.12)
-        } else {
-            native.settle(native.get(cue, c"layer"), "position.x", old.x - box_r.x + (old.w - box_r.w) / 2.0, 0.13)
-        }
-    }
+    if moves && old.x != box_r.x { native.settle(native.get(cue, c"layer"), "position.x", old.x - box_r.x + (old.w - box_r.w) / 2.0, 0.13) }
     if !follow { return }
     if native.phone() {
         let viewport = bounds(v)

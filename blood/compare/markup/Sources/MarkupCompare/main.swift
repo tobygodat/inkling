@@ -1,11 +1,23 @@
 import AppKit
 import CBridge
+import CryptoKit
 import Foundation
 import InklingCore
 import Markdown
 
 extension Bundle {
     nonisolated static let inkling: Bundle = .main
+}
+
+// Names Rendered.swift takes from files that are not compared here.
+extension NSAttributedString.Key {
+    nonisolated static let narrationHeading = Self("InklingNarrationHeading")
+    nonisolated static let narrationSkip = Self("InklingNarrationSkip")
+    nonisolated static let narrationStress = Self("InklingNarrationStress")
+}
+
+extension SHA256.Digest {
+    nonisolated var base64: String { Data(self).base64EncodedString() }
 }
 
 // MARK: - Blood FFI Helpers
@@ -732,6 +744,27 @@ func extractSwiftReaderDump(_ rendered: Rendered, set: Typesetting) -> (text: St
     return (text, rendered.chapters, rendered.prose, cells, runs)
 }
 
+/// Links in the text go nowhere in Swift's Mac reader. In Blood a note, a place in the book or a web
+/// page has its target, and a link that can't have one looks like the words around it, as on iPhone.
+func sameCell(_ sw: ReaderCell, _ bl: ReaderCell) -> Bool {
+    if sw == bl { return true }
+    guard sw.color == "L", sw.linkUrl.isEmpty else { return false }
+    var plain = bl
+    plain.linkUrl = ""
+    if sw.superscript { return bl.linkUrl.hasPrefix("inkling-note:") && plain == sw }
+    guard sw.linkStyled else { return false }
+    if bl.linkUrl.isEmpty {
+        plain.color = "L"
+        plain.linkStyled = true
+        return !bl.linkStyled && bl.color != "L" && plain == sw
+    }
+    return ["inkling-location:", "http://", "https://"].contains(where: bl.linkUrl.hasPrefix) && plain == sw
+}
+
+func sameCells(_ sw: [ReaderCell], _ bl: [ReaderCell]) -> Bool {
+    sw.count == bl.count && zip(sw, bl).allSatisfy(sameCell)
+}
+
 func parseBloodReaderDump(_ dump: String) -> (text: String, chapters: [NSRange], prose: [NSRange], cells: [ReaderCell], runs: [String], pics: [String], hprobes: [String], note1: String?, excerpt: [String]) {
     var text = ""
     var chapters: [NSRange] = []
@@ -1261,10 +1294,10 @@ struct Driver {
                         readerTextSamples.append("[\(label)] TEXT/SPAN diff@\(firstDiffIdx) sw_len=\(swR.text.utf16.count) bl_len=\(blR.text.utf16.count) sw=\(esc(swCtx)) | bl=\(esc(blCtx)) chap_eq=\(swR.chapters == blR.chapters) prose_eq=\(swR.prose == blR.prose)")
                     }
                 } else {
-                    if swR.cells != blR.cells {
+                    if !sameCells(swR.cells, blR.cells) {
                         readerStyleMismatches += 1
                         if readerStyleSamples.count < 10 {
-                            for i in 0..<min(swR.cells.count, blR.cells.count) where swR.cells[i] != blR.cells[i] {
+                            for i in 0..<min(swR.cells.count, blR.cells.count) where !sameCell(swR.cells[i], blR.cells[i]) {
                                 readerStyleSamples.append("[\(label)] STYLE[\(i)] sw=\(swR.cells[i]) bl=\(blR.cells[i])")
                                 break
                             }
@@ -1473,6 +1506,7 @@ struct Driver {
         }
         // Verify iOS Reader mode links (inkling-note, inkling-location, inkling-done for Article, inkling-finish for Book)
         var iosReaderMm = 0
+        var macLinkMm = 0
         let iosArticle = Book(id: "ios-art", title: "Essay", kind: .article, chapters: [
             Chapter(title: nil, label: "Article", text: "# Essay\n\nBody with note[^1], [jump](#0:5), and [web](https://example.com/a).\n\n![Caption](pond.png)\n\n[^1]: Footnote body.\n")
         ])
@@ -1482,6 +1516,17 @@ struct Driver {
         let hasExtLink = iosArtDump.cells.contains { $0.linkUrl == "https://example.com/a" }
         let hasDoneLink = iosArtDump.cells.contains { $0.linkUrl == "inkling-done:" }
         let hasPic = iosArtDump.pics.count == 1 && iosArtDump.pics[0].contains("pond.png|Caption")
+        // The Mac's links go to the same places, and one that goes nowhere is plain words.
+        let macLinks = Book(id: "mac-links", title: "Essay", kind: .article, chapters: [
+            Chapter(title: nil, label: "Article", text: "Note[^1], [jump](#0:5), [web](https://example.com/a) and [mail](mailto:a@example.com).\n\n[^1]: Footnote body.\n")
+        ])
+        let macDump = parseBloodReaderDump(bloodRenderReader(book: macLinks, byline: nil, platformIOS: false, allowPics: false))
+        let macText = macDump.text as NSString
+        for (words, url) in [("jump", "inkling-location:0:5"), ("web", "https://example.com/a"), ("mail", "")] {
+            let cell = macDump.cells[macText.range(of: words).location]
+            if cell.linkUrl != url || cell.linkStyled == url.isEmpty { macLinkMm += 1 }
+        }
+        if !macDump.cells.contains(where: { $0.linkUrl == "inkling-note:0:1" && $0.superscript }) { macLinkMm += 1 }
         let iosBook = Book(id: "ios-book", title: "Novel", kind: .book, chapters: [
             Chapter(title: "Ch 1", label: "Ch 1", text: "# Ch 1\n\nOne.\n"),
             Chapter(title: "Ch 2", label: "Ch 2", text: "# Ch 2\n\nTwo.\n"),
@@ -1490,7 +1535,7 @@ struct Driver {
         let hasNextLink = iosBookDump.cells.contains { $0.linkUrl == "inkling-chapter:1" }
         let hasFinishLink = iosBookDump.cells.contains { $0.linkUrl == "inkling-finish:" }
         if !(hasNoteLink && hasLocLink && hasExtLink && hasDoneLink && hasPic && hasNextLink && hasFinishLink) { iosReaderMm += 1 }
-        print("DEMO_EXCERPT_MISMATCHES: \(excerptMm) PIC_METRIC_MM: \(picMetricMm) IOS_READER_CHECK_MM: \(iosReaderMm)")
+        print("DEMO_EXCERPT_MISMATCHES: \(excerptMm) PIC_METRIC_MM: \(picMetricMm) IOS_READER_CHECK_MM: \(iosReaderMm) MAC_LINK_MM: \(macLinkMm)")
         }
 
         // Reset counters for random documents!

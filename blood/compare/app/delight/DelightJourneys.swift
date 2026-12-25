@@ -229,6 +229,115 @@ extension PhoneSnapshots {
             }
             XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
         }
+        // Taps and swipes sent faster than XCTest waits, each while the last is still moving.
+        if wanted.contains("filter-rapid") {
+            func at(_ name: String) -> CGPoint { let f = app.buttons["inbox-filter-\(name)"].frame; return CGPoint(x: f.midX, y: f.midY) }
+            let all = at("all"), progress = at("progress"), saved = at("saved"), feeds = at("feeds")
+            try film("filter-rapid") {
+                Finger.taps([progress, saved, feeds, all], apart: 0.09, in: self)
+                usleep(700_000)
+                Finger.send([.drag([(all, 0), (all, 0.06), (feeds, 0.40), (progress, 0.70), (progress, 0.75)])], in: self)
+                usleep(700_000)
+                Finger.send([.tap(all, at: 0)], in: self)
+                usleep(500_000)
+            }
+        }
+        if wanted.contains("library-filter") {
+            tabLibrary.tap()
+            usleep(600_000)
+            let words = ["reading", "finished", "archived", "all"].map { spot(app.buttons["library-filter-\($0)"]) }
+            try film("library-filter") {
+                for word in words { word.tap(); usleep(350_000) }
+            }
+            tabInbox.tap()
+            usleep(500_000)
+        }
+        // A second row pulled while the first is still going, then Undo.
+        if wanted.contains("row-archive-two") {
+            let a = row(app, "Self-Reliance").frame, b = walking.frame
+            func swipe(_ f: CGRect, y: CGFloat) -> Finger {
+                func at(_ x: CGFloat) -> CGPoint { CGPoint(x: f.minX + f.width * x, y: y) }
+                return .drag([(at(0.94), 0), (at(0.94), 0.05), (at(0.06), 0.25), (at(0.06), 0.35)])
+            }
+            try film("row-archive-two") {
+                Finger.send([swipe(a, y: a.midY)], in: self)
+                usleep(120_000)
+                Finger.send([swipe(b, y: b.midY)], in: self)
+                usleep(1_100_000)
+                if app.buttons["undo-archive"].exists { spot(app.buttons["undo-archive"]).tap() }
+                usleep(700_000)
+            }
+            ensureInboxTop()
+        }
+        // Down the list, where the rows above must stay where they are.
+        if wanted.contains("row-archive-below") {
+            for _ in 0..<2 { norm(0.5, 0.75).press(forDuration: 0.01, thenDragTo: norm(0.5, 0.35), withVelocity: 600, thenHoldForDuration: 0.1); usleep(300_000) }
+            func at(_ x: CGFloat) -> CGPoint { CGPoint(x: app.frame.width * x, y: app.frame.height * 0.5) }
+            try film("row-archive-below") {
+                Finger.send([.drag([(at(0.94), 0), (at(0.94), 0.05), (at(0.06), 0.3), (at(0.06), 0.33)])], in: self)
+                usleep(1_100_000)
+                if app.buttons["undo-archive"].exists { spot(app.buttons["undo-archive"]).tap() }
+                usleep(700_000)
+            }
+            ensureInboxTop()
+        }
+        if wanted.contains("row-menu") {
+            let at = spot(walking)
+            try film("row-menu") {
+                at.press(forDuration: 0.8)
+                usleep(700_000)
+                norm(0.5, 0.93).tap()
+                usleep(700_000)
+                at.press(forDuration: 0.8)
+                usleep(500_000)
+                app.buttons["Archive"].firstMatch.tap()
+                usleep(1_100_000)
+                if app.buttons["undo-archive"].exists { spot(app.buttons["undo-archive"]).tap() }
+                usleep(700_000)
+            }
+            ensureInboxTop()
+        }
+        if wanted.contains("row-restore") {
+            let at = spot(walking)
+            try film("row-restore") {
+                at.press(forDuration: 0.8)
+                usleep(500_000)
+                app.buttons["Restore images and notes"].firstMatch.tap()
+                usleep(2_500_000)
+            }
+            if app.alerts.buttons["OK"].exists { app.alerts.buttons["OK"].tap() }
+            ensureInboxTop()
+        }
+        if wanted.contains("search-type") {
+            let find = spot(app.buttons["list-search"].firstMatch)
+            try film("search-type") {
+                find.tap()
+                usleep(700_000)
+                for letter in ["w", "a", "l", "z"] { app.typeText(letter); usleep(200_000) }
+                usleep(400_000)
+                app.typeText(XCUIKeyboardKey.delete.rawValue)
+                usleep(400_000)
+                spot(app.buttons["close-search"]).tap()
+                usleep(800_000)
+            }
+        }
+        if wanted.contains("search-rapid") {
+            let find = app.buttons["list-search"].firstMatch.frame
+            try film("search-rapid") {
+                let at = CGPoint(x: find.midX, y: find.midY)
+                Finger.send([.tap(at, at: 0)], in: self)
+                usleep(150_000)
+                let close = app.buttons["close-search"].frame
+                Finger.send([.tap(CGPoint(x: close.midX, y: close.midY), at: 0)], in: self)
+                usleep(900_000)
+            }
+        }
+        if wanted.contains("list-pull") {
+            try film("list-pull") {
+                norm(0.5, 0.30).press(forDuration: 0.05, thenDragTo: norm(0.5, 0.62), withVelocity: 700, thenHoldForDuration: 0.1)
+                usleep(1_500_000)
+            }
+        }
         if wanted.contains("search-options") {
             let find = spot(app.buttons["list-search"].firstMatch)
             let narrow = spot(app.buttons["filter"].firstMatch)
@@ -610,7 +719,7 @@ extension PhoneSnapshots {
 
         // Open Walden in Library once for clips 9, 10, 11, 12, 13.
         let needsWalden = !wanted.isDisjoint(with: [
-            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "ask-caught", "ask-long", "ask-back", "ask-away", "ask-select", "tab-away-reader", "listen", "listen-middle", "voice-sheet", "voice-turns", "voice-files", "ask-stop", "book-exits",
+            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "ask-caught", "ask-long", "ask-back", "ask-away", "ask-select", "ask-resume", "tab-away-reader", "listen", "listen-middle", "voice-sheet", "voice-turns", "voice-files", "ask-stop", "book-exits",
         ])
         if needsWalden {
             tabLibrary.tap()
@@ -812,6 +921,30 @@ extension PhoneSnapshots {
                 XCTAssertTrue(copy.isHittable, "The selection outlives the rest of the answer")
                 copy.tap()
                 usleep(700_000)
+                app.buttons["ask-close"].tap()
+                usleep(900_000)
+            }
+        }
+
+        // Only when named, with a slow answer: letting go of a selection while it is still coming.
+        if wanted.contains("ask-resume") {
+            askBtn.tap()
+            let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            usleep(700_000)
+            field.tap()
+            field.typeText("What does Walden say about simplicity?")
+            let send = spot(app.buttons["ask-send"])
+            try film("ask-resume") {
+                send.tap()
+                usleep(3_000_000)
+                let answer = app.otherElements["ask-pending"].textViews.firstMatch
+                let top = answer.coordinate(withNormalizedOffset: .zero)
+                top.withOffset(CGVector(dx: 60, dy: 12)).press(forDuration: 0.8)
+                XCTAssertTrue(app.menuItems["Copy"].firstMatch.waitForExistence(timeout: 4), "A held word offers Copy")
+                usleep(1_500_000)
+                top.withOffset(CGVector(dx: 200, dy: 36)).tap()
+                usleep(2_500_000)
                 app.buttons["ask-close"].tap()
                 usleep(900_000)
             }
