@@ -175,8 +175,8 @@ pub fn landed(move job: native.Obj) {
         let op = native.text(node(job,"account.op"))
         save(db,"account.busy",0.0)
         save(db,"account.syncing",0.0)
-        if op == "in" { save(db,"account.signingIn",0.0) }
         if op == "feeds" { save(db,"account.feedsLoading",0.0) }
+        forget(db,"account.now")
         let expired = value(job,"account.expired") != 0.0
         save(db,"account.signed",if expired { 0.0 } else { value(job,"account.signed") })
         if node(job,"account.delivery") != native.nil() {
@@ -237,7 +237,7 @@ pub fn landed(move job: native.Obj) {
             native.put(db,"account.feedProblem",native.string(""))
             native.put(db,"account.senderProblem",native.string(""))
         }
-        if native.phone() && error == native.nil() && !expired {
+        if error == native.nil() && !expired {
             if op == "follow" { text(node(db,"settings.feed-url-field"),native.string("")) }
             if op == "connect" { text(node(db,"settings.readwise-token-field"),native.string("")); save(db,"account.token",0.0) }
         }
@@ -281,12 +281,13 @@ pub fn account_job(root: native.Obj, op: str, input: str) needs { native.Apple, 
             native.put(next,"account.op",native.string(op))
             native.put(next,"account.input",native.string(input))
             native.set(queue,c"addObject:",next)
+            mac_account_busy(root)
         }
         return
     }
     save(db,"account.busy",1.0)
-    if op == "in" { save(db,"account.signingIn",1.0) }
     save(db,"account.syncing",if op == "sync" { 1.0 } else { 0.0 })
+    native.put(db,"account.now",native.string(op))
     if op == "sync" { remember(db) }
     let job = native.make(c"NSMutableDictionary")
     native.put(job,"root",root)
@@ -297,6 +298,18 @@ pub fn account_job(root: native.Obj, op: str, input: str) needs { native.Apple, 
     native.put(job,"account.op",native.string(op))
     native.put(job,"account.input",native.string(input))
     native.Apple.post(native.Apple.background(0,0),native.Apple.retain(job),Events.account_worker())
+    mac_account_busy(root)
+}
+/// True from the press until the server has answered, also while it waits behind a sync.
+pub fn account_doing(db: native.Obj,ops: [str]) -> bool needs { native.Apple } {
+    let queue = node(db,"account.queue")
+    for op in ops {
+        if native.text(node(db,"account.now")) == op { return true }
+        for i in 0u64..native.get(queue,c"count").bits() {
+            if native.text(node(native.send(queue,c"objectAtIndex:",native.num(i)),"account.op")) == op { return true }
+        }
+    }
+    false
 }
 
 pub fn sync_soon(db: native.Obj) needs { native.Apple } {
