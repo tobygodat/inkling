@@ -64,7 +64,13 @@ static NSView *named(NSView *view, NSString *name) {
         [sender setTag:tag];
         [NSApp sendAction:@selector(act:) to:root from:sender];
     };
-    __block NSInteger resizing = -1;
+    __block NSInteger resizing = -1, rolling = 0;
+    __block CGFloat roll = 0;
+    NSDictionary *keys = @{@"space":@[@" ",@49],@"pagedown":@[@"\uF72D",@121],@"pageup":@[@"\uF72C",@116],@"home":@[@"\uF729",@115],@"end":@[@"\uF72B",@119],@"tab":@[@"\t",@48],@"return":@[@"\r",@36],@"delete":@[@"\x7f",@51]};
+    NSScrollView *(^sheet)(void) = ^NSScrollView *{
+        for (NSString *k in @[@"review.scroll",@"writer.scroll",@"paper"]) if (db[k] && ![db[k] isHiddenOrHasHiddenAncestor]) return db[k];
+        return nil;
+    };
     void (^play)(NSString *) = ^(NSString *step) {
         if ([step hasPrefix:@"#"]) { act([NSButton new],[step substringFromIndex:1].integerValue); return; }
         if ([step hasPrefix:@"="]) { act([NSMenuItem new],[step substringFromIndex:1].integerValue); return; }
@@ -79,6 +85,32 @@ static NSView *named(NSView *view, NSString *name) {
         }
         if ([verb isEqual:@"focus"]) { [root.window makeFirstResponder:db[part[1]]]; return; }
         if ([verb isEqual:@"caret"]) { [(NSTextView *)db[@"writer.editor"] setSelectedRange:NSMakeRange([part[1] integerValue],0)]; return; }
+        if ([verb isEqual:@"key"]) {
+            NSArray *k = keys[part[1]] ?: @[part[1],@0];
+            [root.window sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:part.count>2 ? NSEventModifierFlagShift : 0 timestamp:0 windowNumber:root.window.windowNumber context:nil characters:k[0] charactersIgnoringModifiers:k[0] isARepeat:NO keyCode:[k[1] intValue]]];
+            return;
+        }
+        // Points a frame, then how many frames. AppKit says so before and after a real one.
+        if ([verb isEqual:@"wheel"]) {
+            roll = [part[1] doubleValue]; rolling = [part[2] integerValue];
+            [NSNotificationCenter.defaultCenter postNotificationName:NSScrollViewWillStartLiveScrollNotification object:sheet()];
+            return;
+        }
+        if ([verb isEqual:@"undo"]) { [root.window tryToPerform:@selector(undo:) with:nil]; return; }
+        if ([verb isEqual:@"select"]) {
+            NSTextView *v = db[part[1]];
+            [v setSelectedRange:NSMakeRange([part[2] integerValue],[part[3] integerValue])];
+            [v scrollRangeToVisible:v.selectedRange];
+            return;
+        }
+        if ([verb isEqual:@"fill"]) {
+            NSTextView *v = db[@"writer.editor"];
+            NSMutableString *more = [NSMutableString new];
+            for (int i = 0; i<[part[1] integerValue]; i++) [more appendFormat:@"\n\nParagraph %d. The light came down through the alders in pieces, and i dont think anyone on the bank saw teh boats go. By noon the water kept the shape of them a little longer than it should have.",i+1];
+            [root.window makeFirstResponder:v];
+            [v insertText:more replacementRange:NSMakeRange(v.string.length,0)];
+            return;
+        }
         if ([verb isEqual:@"resize"]) { resizing = 0; return; }
         if ([verb isEqual:@"fold"]) { db[@"ask.folded"] = @([part[1] integerValue]); [root performSelector:@selector(changed:) withObject:nil]; return; }
         if ([verb isEqual:@"walden"]) {
@@ -118,6 +150,8 @@ static NSView *named(NSView *view, NSString *name) {
     NSArray *(^words)(NSString *) = ^(NSString *name) {
         return [[env[name] componentsSeparatedByString:@" "] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length>0"]];
     };
+    // As after a click on the row that is open.
+    if (root.window.firstResponder==root.window) [root.window makeFirstResponder:root];
     for (NSString *step in words(@"FILM_BEFORE")) play(step);
     [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.6]];
     NSArray *steps = words(@"FILM_STEPS");
@@ -151,6 +185,14 @@ static NSView *named(NSView *view, NSString *name) {
         // Let worker replies land, as they would between two frames.
         if (!waiting) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.016]];
         if (resizing>=0) { [root.window setContentSize:NSMakeSize(1280-40*MIN(resizing,28-resizing),800)]; if (++resizing>28) resizing = -1; }
+        if (rolling>0) {
+            NSScrollView *v = sheet();
+            NSRect to = v.contentView.bounds; to.origin.y += roll;
+            [v.contentView scrollToPoint:[v.contentView constrainBoundsRect:to].origin];
+            [v reflectScrolledClipView:v.contentView];
+            [NSNotificationCenter.defaultCenter postNotificationName:NSScrollViewDidLiveScrollNotification object:v];
+            rolling--;
+        }
         // Snapshot mode suppresses NSPopover's own window. Show its actual
         // content at the anchor. Native border and window effects are absent.
         NSView *pop = db[@"reader.popoverView"];

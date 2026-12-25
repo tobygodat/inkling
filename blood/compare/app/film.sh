@@ -11,7 +11,7 @@ export INKLING_SNAPSHOTS=YES INKLING_FAKE_AI=1 INKLING_SILENT_SPEECH=1
 export INKLING_DEMO=bundled INKLING_FIXTURES="${INKLING_FIXTURES:-$PWD/../target/fixtures}"
 [[ " $* " != *" dark "* ]] || export INKLING_DARK=1
 [[ " $* " != *" reduced "* ]] || export INKLING_REDUCED=1
-if [[ ${FILM_BUILT:-0} != 1 ]]; then
+if [[ ${FILM_BUILT:-0} != 1 && -z ${FILM_APP:-} ]]; then
     blood pkg fetch
     INKLING_BUNDLE_ID=local.inkling.film ./build.sh mac
 fi

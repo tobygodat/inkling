@@ -33,7 +33,69 @@ pub fn mac_keys(move root: native.Obj, move cmd: native.Obj, move event: native.
         let plain = native.get(event,c"modifierFlags").bits() & 1966080 == 0
         let mine = native.get(native.get(root,c"window"),c"firstResponder") == root
         if mine && plain && (code == 125 || code == 126) { mac_step(root,code == 125); return }
+        if mine && mac_page_key(root,event) { return }
         native.set(native.get(root,c"nextResponder"),c"keyDown:",event)
+    }
+}
+
+/// Turn one page. AppKit would turn the whole height, and the lines under the fades and the Ask bar
+/// (`lost` points of it) would never be seen. The last clear line stays, to read on from.
+pub fn mac_turn(scroll: native.Obj, lost: f64, down: bool) needs { native.Apple } {
+    let clip = native.get(scroll,c"contentView")
+    let r = bounds(clip)
+    let step = std.f64.max(60.0,r.h-lost-30.0)
+    let last = std.f64.max(0.0,bounds(native.get(scroll,c"documentView")).h-r.h)
+    native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: r.x,h: std.f64.max(0.0,std.f64.min(last,if down { r.y+step } else { r.y-step })) })
+    native.set(scroll,c"reflectScrolledClipView:",clip)
+}
+
+/// A click on a row leaves the keyboard with the list, so the keys that turn a page work from there
+/// as well as from the page.
+priv fn mac_page_key(root: native.Obj, event: native.Obj) -> bool needs { native.Apple } {
+    let db = store(root)
+    if !reader_mac_showing(db) { return false }
+    let code = native.get(event,c"keyCode").bits()
+    let held = native.get(event,c"modifierFlags").bits() & 1966080
+    if held != 0 && !(code == 49 && held == 131072) { return false }
+    let view = node(db,"reader")
+    match code {
+        49 => mac_turn(node(db,"paper"),132.0,held == 0),
+        121 => mac_turn(node(db,"paper"),132.0,true),
+        116 => mac_turn(node(db,"paper"),132.0,false),
+        115 => native.set(view,c"scrollToBeginningOfDocument:",native.nil()),
+        119 => native.set(view,c"scrollToEndOfDocument:",native.nil()),
+        _ => return false,
+    }
+    true
+}
+
+/// AppKit's read-only text does nothing with Space.
+@c_fn("ink_mac_text_keys")
+pub fn mac_text_keys(move view: native.Obj, move cmd: native.Obj, move event: native.Obj) {
+    provide { native.Apple } {
+        if !mac_page_key(native.get(native.get(view,c"window"),c"contentView"),event) { native.set(view,c"keyDownOriginal:",event) }
+    }
+}
+
+pub fn mac_reader_class() -> bool needs { native.Apple,ReaderMacEvents } {
+    if native.Apple.cls(c"InkReaderText") != native.nil() { return true }
+    let base = native.Apple.cls(c"NSTextView")
+    let cls = native.Apple.create(base,c"InkReaderText",0)
+    let original = native.send(base,c"instanceMethodForSelector:",native.Apple.sel(c"keyDown:"))
+    if cls == native.nil() || !native.Apple.method(cls,native.Apple.sel(c"keyDownOriginal:"),original.bits(),c"v@:@") ||
+        !native.method(cls,c"keyDown:",ReaderMacEvents.text_keys(),c"v@:@") { return false }
+    native.Apple.register(cls)
+    true
+}
+
+/// Find looks in the page even while the list has the keyboard.
+@c_fn("ink_mac_find")
+pub fn mac_find(move root: native.Obj, move cmd: native.Obj, move item: native.Obj) {
+    provide { native.Apple } {
+        let db = store(root)
+        if !reader_mac_showing(db) { return }
+        native.set(native.get(root,c"window"),c"makeFirstResponder:",node(db,"reader"))
+        native.set(node(db,"reader"),c"performTextFinderAction:",item)
     }
 }
 
