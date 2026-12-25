@@ -65,13 +65,24 @@ extension PhoneSnapshots {
         }
         func bars() { if !app.buttons["appearance"].isHittable { at(0.98, 0.5).tap(); usleep(700_000) } }
 
+        /// Escape on a keyboard closes what is in front.
+        func closes(_ name: String, _ part: XCUIElement) {
+            app.typeKey(.escape, modifierFlags: [])
+            if part.waitForNonExistence(timeout: 2) { return }
+            notes += "\(name): Escape left it open\n"
+            _ = press("cancel")
+        }
+
         still("inbox")
         lower("inbox-lower")
         at(0.5, 0.3).press(forDuration: 0.01, thenDragTo: at(0.5, 0.9), withVelocity: .fast, thenHoldForDuration: 0)
         usleep(900_000)
         if press("list-search") { still("inbox-search"); _ = press("close-search") }
         if press("filter") { still("inbox-narrow"); at(0.5, 0.2).tap(); usleep(700_000) }
-        if press("add") { still("save-link"); _ = press("cancel") }
+        if press("add") {
+            still("save-link")
+            closes("save-link", app.textFields["link"])
+        }
         let walking = row(app, "Walking")
         if walking.isHittable {
             let f = walking.frame
