@@ -88,38 +88,23 @@ priv fn mac_depart(panel:native.Obj,dx:f64) needs { native.Apple } {
 }
 
 priv extern service RowTracking {
-    fn area(move o:native.Obj,move s:native.Obj,move rect:native.Rect,options:u64,move owner:native.Obj,move info:native.Obj) -> native.Obj = "objc_msgSend";
-    @c_symbol("ink_row_hover") fn hover() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> ()>;
     @c_symbol("ink_row_press") fn press() -> std.ffi.CFn<fn(native.Obj,native.Obj,bool,native.Rect,native.Obj) -> ()>;
+    @c_symbol("ink_row_paint") fn paint() -> std.ffi.CFn<fn(native.Obj,native.Obj) -> ()>;
 }
 
+/// A list row is a button whose wash is the plate that marks the open one.
 @c_fn("ink_track_row")
 pub fn mac_track_row(move root:native.Obj,move cmd:native.Obj,move row:native.Obj,move plate:native.Obj) {
     provide { native.Apple,RowTracking } {
         let cls=native.Apple.cls(c"InkRowCell")
         if cls==native.nil() {
-            cls=native.subclass(c"NSButtonCell",c"InkRowCell")
-            if !native.method(cls,c"mouseEntered:",RowTracking.hover(),c"v@:@") ||
-                !native.method(cls,c"mouseExited:",RowTracking.hover(),c"v@:@") ||
-                !native.method(cls,c"highlight:withFrame:inView:",RowTracking.press(),c"v@:B{CGRect={CGPoint=dd}{CGSize=dd}}@") { return }
+            cls=native.Apple.create(native.button_class(),c"InkRowCell",0)
+            if !native.method(cls,c"highlight:withFrame:inView:",RowTracking.press(),c"v@:B{CGRect={CGPoint=dd}{CGSize=dd}}@") ||
+                !native.method(cls,c"inkPaint",RowTracking.paint(),c"v@:") { return }
             native.Apple.register(cls)
         }
-        let cell=native.make(c"InkRowCell")
-        native.set(row,c"setCell:",cell)
-        native.set(row,c"setTitle:",native.string(""))
-        native.set(row,c"setBordered:",native.nil())
-        native.Apple.associate(cell,native.Apple.sel(c"inkPlate"),plate,1)
-        // Enter/exit, active in key window, always track the visible rect.
-        let area=native.Apple.auto(RowTracking.area(native.get(native.Apple.cls(c"NSTrackingArea"),c"alloc"),native.Apple.sel(c"initWithRect:options:owner:userInfo:"),bounds(row),0x221,cell,native.nil()))
-        native.set(row,c"addTrackingArea:",area)
-    }
-}
-
-@c_fn("ink_row_hover")
-pub fn mac_hover(move cell:native.Obj,move cmd:native.Obj,move event:native.Obj) {
-    provide { native.Apple } {
-        native.Apple.associate(cell,native.Apple.sel(c"inkHover"),if cmd==native.Apple.sel(c"mouseEntered:") { native.number(1.0) } else { native.nil() },1)
-        row_feedback(cell,true)
+        native.button_cell(row,cls)
+        native.Apple.associate(native.get(row,c"cell"),native.Apple.sel(c"inkPlate"),plate,1)
     }
 }
 
@@ -127,34 +112,24 @@ pub fn mac_hover(move cell:native.Obj,move cmd:native.Obj,move event:native.Obj)
 pub fn mac_press(move cell:native.Obj,move cmd:native.Obj,down:bool,move rect:native.Rect,move row:native.Obj) {
     provide { Services,native.Apple } {
         native.set(cell,c"setHighlighted:",native.num(if down { 1 } else { 0 }))
-        row_feedback(cell,true)
+        let _=native.get(cell,c"inkPaint")
         if down { reader_guess(native.get(row,c"target"),native.get(row,c"tag").bits()) }
     }
 }
 
-priv fn row_feedback(cell:native.Obj,animate:bool) needs { native.Apple } {
-    let plate=native.Apple.associated(cell,native.Apple.sel(c"inkPlate"))
-    let down=native.get(cell,c"isHighlighted").bits()!=0
-    let selected=native.Apple.associated(cell,native.Apple.sel(c"inkSelected"))!=native.nil()
-    let hover=native.Apple.associated(cell,native.Apple.sel(c"inkHover"))!=native.nil()
-    let target=if selected { if down { 0.72 } else { 1.0 } } else if down { 0.90 } else if hover { 0.45 } else { 0.0 }
-    let from=native.Apple.d(plate,native.Apple.sel(c"alphaValue"))
-    alpha(plate,target)
-    if animate { mac_settle(plate,"opacity",from-target,if down { 0.08 } else { 0.15 }) }
-    else { let _=native.get(native.get(plate,c"layer"),c"removeAllAnimations") }
+@c_fn("ink_row_paint")
+pub fn mac_row_paint(move cell:native.Obj,move cmd:native.Obj) {
+    provide { native.Apple } {
+        let down=native.yes(cell,c"isHighlighted")
+        let selected=native.Apple.associated(cell,native.Apple.sel(c"inkSelected"))!=native.nil()
+        let over=native.hovered()==native.get(cell,c"controlView")
+        alpha(native.Apple.associated(cell,native.Apple.sel(c"inkPlate")),if selected { if down { 0.72 } else { 1.0 } } else if down { 0.90 } else if over { 0.45 } else { 0.0 })
+    }
 }
 
-pub fn mac_selection(db:native.Obj,row:native.Obj,item:native.Obj,selected:bool) needs { native.Apple } {
-    let cell=native.get(row,c"cell")
-    let same=native.Apple.associated(cell,native.Apple.sel(c"inkItem"))==node(item,"id")
-    if !same {
-        native.Apple.associate(cell,native.Apple.sel(c"inkItem"),node(item,"id"),1)
-        native.Apple.associate(cell,native.Apple.sel(c"inkHover"),native.nil(),1)
-    }
-    // The page changes in this frame, and the row with it.
-    let changed=(native.Apple.associated(cell,native.Apple.sel(c"inkSelected"))!=native.nil())!=selected
-    native.Apple.associate(cell,native.Apple.sel(c"inkSelected"),if selected { native.number(1.0) } else { native.nil() },1)
-    row_feedback(cell,same && !changed && !mac_direct(db))
+pub fn mac_selection(row:native.Obj,selected:bool) needs { native.Apple } {
+    native.Apple.associate(native.get(row,c"cell"),native.Apple.sel(c"inkSelected"),if selected { native.number(1.0) } else { native.nil() },1)
+    native.repaint(row)
 }
 
 /// A view's pixels in a rectangle, as a layer.

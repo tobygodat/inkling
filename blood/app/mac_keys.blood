@@ -14,10 +14,15 @@ test "arrow keys stop at both ends and start from either one" {
     assert step_row(.Some(2),3,true) == .None && step_row(.Some(0),3,false) == .None
 }
 
-/// The list beside the page takes the arrow keys. A draft keeps its caret.
+/// Whether the list of drafts is on screen. It lies over an open draft.
+priv fn drafts_shown(db: native.Obj) -> bool needs { native.Apple } {
+    value(db,"tab") == 2.0 && value(db,"sidebarHidden") == 0.0 && (value(db,"page") == 0.0 || value(db,"panel.overlay") == 1.0)
+}
+
+/// The list beside the page takes the arrow keys. A click beside a draft leaves its caret alone.
 @c_fn("ink_mac_accepts")
 pub fn mac_accepts(move root: native.Obj, move cmd: native.Obj) -> bool {
-    provide { native.Apple } { value(store(root),"tab") != 2.0 }
+    provide { native.Apple } { let db = store(root); value(db,"tab") != 2.0 || drafts_shown(db) }
 }
 
 @c_fn("ink_mac_keys")
@@ -34,14 +39,17 @@ pub fn mac_keys(move root: native.Obj, move cmd: native.Obj, move event: native.
 
 priv fn mac_step(root: native.Obj, down: bool) needs { Services, native.Apple, Events } {
     let db = store(root)
-    if value(db,"tab") == 2.0 || value(db,"compact") == 1.0 || value(db,"sidebarHidden") != 0.0 || value(db,"adding") != 0.0 { return }
+    let drafts = drafts_shown(db)
+    if (if value(db,"tab") == 2.0 { !drafts } else { value(db,"compact") == 1.0 }) || value(db,"sidebarHidden") != 0.0 || value(db,"adding") != 0.0 { return }
     let visible = node(db,"visible")
     let count = native.get(visible,c"count").bits()
     let found = native.send(visible,c"indexOfObject:",native.number(value(db,"selection"))).bits()
     let .Some(next) = step_row(if found < count { .Some(found) } else { .None },count,down) else { return }
     save(db,"mac.instant",1.0)
+    if drafts { save(db,"panel.stay",1.0) }
     dispatch(root,1000+native.get(native.send(visible,c"objectAtIndex:",native.num(next)),c"unsignedLongLongValue").bits())
     save(db,"mac.instant",0.0)
+    save(db,"panel.stay",0.0)
     show_row(db,next)
 }
 
@@ -72,6 +80,40 @@ pub fn mac_focus_back(root: native.Obj) needs { native.Apple } {
     let writing = value(db,"tab") == 2.0
     let to = if !writing { root } else if value(db,"page") > 0.0 && value(db,"review.active") == 0.0 { node(db,"writer.editor") } else { native.nil() }
     native.set(native.get(root,c"window"),c"makeFirstResponder:",to)
+}
+
+/// The list on screen takes the keyboard when nothing else has it.
+pub fn mac_list_focus(root: native.Obj) needs { native.Apple } {
+    let win = native.get(root,c"window")
+    let db = store(root)
+    if (value(db,"tab") != 2.0 || drafts_shown(db)) && native.get(win,c"firstResponder") == win { native.set(win,c"makeFirstResponder:",root) }
+}
+
+/// The editor a field borrows while it is typed in.
+pub fn mac_editor(win: native.Obj) -> native.Obj needs { native.Apple } {
+    let v = native.get(win,c"firstResponder")
+    if native.yes_to(v,c"isKindOfClass:",native.Apple.cls(c"NSTextView")) && native.yes(v,c"isFieldEditor") { v } else { native.nil() }
+}
+/// The name of the control that has a window's keyboard. A field being typed in has lent it to its editor.
+pub fn mac_focus_name(win: native.Obj) -> str needs { native.Apple } {
+    let editor = mac_editor(win)
+    let v = if editor != native.nil() { native.get(editor,c"delegate") } else { native.get(win,c"firstResponder") }
+    if !native.yes_to(v,c"isKindOfClass:",native.Apple.cls(c"NSControl")) { return "" }
+    native.text(native.get(v,c"accessibilityIdentifier"))
+}
+/// A screen built again gives the keyboard back to the control of the same name.
+pub fn mac_refocus(view: native.Obj, name: str) -> bool needs { native.Apple } {
+    if name.is_empty() { return false }
+    let parts = native.get(view,c"subviews")
+    for i in 0u64..native.get(parts,c"count").bits() {
+        let v = native.send(parts,c"objectAtIndex:",native.num(i))
+        if native.yes_to(v,c"isKindOfClass:",native.Apple.cls(c"NSControl")) && native.text(native.get(v,c"accessibilityIdentifier")) == name {
+            native.set(native.get(v,c"window"),c"makeFirstResponder:",v)
+            return true
+        }
+        if mac_refocus(v,name) { return true }
+    }
+    false
 }
 
 /// The question's field takes the keyboard back from what Ask showed over it.

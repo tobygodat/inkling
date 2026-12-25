@@ -1,6 +1,6 @@
 #!/bin/bash
 # film.sh MOVE|all [dark] [reduced]   Films land in FILM_DIR, or a new temporary folder.
-# Set FILM_BUILT=1 to reuse the last Mac build. film.py reads the frames back as numbers.
+# Set FILM_BUILT=1 to reuse the last Mac build, or FILM_APP to film another one. film.py reads the frames back as numbers.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -24,7 +24,7 @@ one() {
     rm -rf "$dir"
     mkdir -p "$dir"
     INKLING_DATA_DIR="$dir" INKLING_FILM="$move" FILM_SIZE=${size// /} FILM_GAP=${gap// /} FILM_BEFORE=$before FILM_STEPS=$steps \
-        timeout 90 env DYLD_INSERT_LIBRARIES="$FILM_OUT/film.dylib" out/mac/Inkling.app/Contents/MacOS/Inkling </dev/null ||
+        timeout 90 env DYLD_INSERT_LIBRARIES="$FILM_OUT/film.dylib" "${FILM_APP:-out/mac/Inkling.app}"/Contents/MacOS/Inkling </dev/null ||
         { echo "$move did not film" >&2; return; }
     ffmpeg -nostdin -y -loglevel error -framerate 60 -i "$dir/%03d.png" -c:v libx264 -threads 2 -crf 15 -pix_fmt yuv420p "$FILM_OUT/$move.mp4"
     echo "$FILM_OUT/$move.mp4"
