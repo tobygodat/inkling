@@ -24,13 +24,19 @@ export INKLING_SNAPSHOTS=YES INKLING_FAKE_AI=1 INKLING_DATA_DIR="$(mktemp -d)"
 export INKLING_CORE_TARGETS="aarch64-apple-darwin aarch64-apple-ios-sim"
 if [[ ${INKLING_MAC_LISTS:-} == 1 ]]; then export INKLING_CORE_TARGETS=aarch64-apple-darwin; fi
 export PROFILE=ci
-timeout 180 rustup toolchain install
-timeout 1100 apple/core.sh
-# Use the exact profile and target of the Mac slice instead of rebuilding
-# Rust dependencies for the default profile on the cold hosted machine.
-mkdir -p target/fixtures
-MACOSX_DEPLOYMENT_TARGET=26.0 timeout 420 cargo run -q -p inkling-books --profile ci \
-  --target aarch64-apple-darwin --example walden -- target/fixtures/walden.epub
+if [[ $mode == build && -d apple/InklingCore/InklingFFI.xcframework && -s target/fixtures/walden.epub ]]; then
+  # journeys.yml restored these, keyed on every Rust source. A new checkout is newer than the book.
+  echo 'Reusing InklingCore and the fixture books.'
+  touch target/fixtures/walden.epub
+else
+  timeout 180 rustup toolchain install
+  timeout 1100 apple/core.sh
+  # Use the exact profile and target of the Mac slice instead of rebuilding
+  # Rust dependencies for the default profile on the cold hosted machine.
+  mkdir -p target/fixtures
+  MACOSX_DEPLOYMENT_TARGET=26.0 timeout 420 cargo run -q -p inkling-books --profile ci \
+    --target aarch64-apple-darwin --example walden -- target/fixtures/walden.epub
+fi
 timeout 420 books/fetch-fixtures.sh
 if [[ ${INKLING_MAC_LISTS:-} == 1 ]]; then
   status=0
