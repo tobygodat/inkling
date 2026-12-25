@@ -108,6 +108,12 @@ extension PhoneSnapshots {
             }
         }
 
+        // Only when named: a still of every screen.
+        if wanted.contains("tour"), let out = env["INKLING_DELIGHT_TOUR"] {
+            try tour(app, into: URL(filePath: out))
+            return
+        }
+
         // 1. Tab taps with a second tap midway.
         try film("tab-taps") {
             tabLibrary.tap()
@@ -1154,6 +1160,9 @@ extension PhoneSnapshots {
     @MainActor private func launchJudge(data: String) -> XCUIApplication {
         let env = ProcessInfo.processInfo.environment
         let app = XCUIApplication()
+        if let size = env["INKLING_DELIGHT_TEXT"], !size.isEmpty {
+            app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategory\(size)"]
+        }
         app.launchEnvironment = [
             "INKLING_DATA_DIR": data,
             "INKLING_SNAPSHOTS": "YES",
@@ -1175,6 +1184,12 @@ extension PhoneSnapshots {
             let prep = launchJudge(data: dir)
             XCTAssertTrue(row(prep, "Walking").waitForExistence(timeout: 30))
             prep.terminate()
+        }
+        if let paper = ProcessInfo.processInfo.environment["INKLING_DELIGHT_PAPER"], !paper.isEmpty {
+            let file = URL(filePath: "\(dir)/settings.json")
+            var settings = (try? JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]) ?? ["provider": "Claude"]
+            settings["reading"] = (settings["reading"] as? [String: Any] ?? [:]).merging(["mode": paper]) { $1 }
+            try JSONSerialization.data(withJSONObject: settings).write(to: file)
         }
         var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: libFile)) as? [String: Any])
         let items = try XCTUnwrap(json["books"] as? [[String: Any]])
