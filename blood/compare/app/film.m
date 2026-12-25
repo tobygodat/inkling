@@ -130,6 +130,7 @@ static NSView *named(NSView *view, NSString *name) {
     [CATransaction flush];
     NSInteger gap = [env[@"FILM_GAP"] integerValue];
     NSInteger end = 32 + gap*(steps.count-1);
+    NSInteger answer = [steps containsObject:@"wait"] ? [steps indexOfObject:@"wait"] : 0;
     NSSize size = frame.bounds.size;
     if (settings) size.height = 500;
     FILE *out = fopen([env[@"INKLING_DATA_DIR"] stringByAppendingPathComponent:@"track.tsv"].UTF8String,"w");
@@ -143,9 +144,9 @@ static NSView *named(NSView *view, NSString *name) {
             // Off screen the layers alone show nothing late. This is how long the press held the main thread.
             fprintf(out,"%ld\tstep\t%s\t%.1f\n",(long)i,[steps[(i-3)/gap] UTF8String],(CACurrentMediaTime()-start)*1000);
         }
-        // Hold the fake answer back for a while, or waiting is never on film.
+        // Hold the fake answer back for a while, or waiting is never on film. A move with a wait gets it there.
         BOOL waiting = db[@"ask.token"] != nil;
-        if (waiting && (i-3)%gap==15)
+        if (waiting && (i-3)%gap==15 && (i-3)/gap>=answer)
             while (db[@"ask.token"]) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
         // Let worker replies land, as they would between two frames.
         if (!waiting) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.016]];
