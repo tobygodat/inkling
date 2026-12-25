@@ -110,6 +110,7 @@ priv fn voice_settle(root: native.Obj, before: native.Obj) needs { native.Apple,
         voice_audition_stop(root)
         voice_changed(root)
     }
+    voice_warm(root)
     voice_book_sync_context(db)
 }
 
@@ -151,33 +152,6 @@ pub fn voice_start_remove(root: native.Obj) needs { native.Apple, Library } {
     voice_command(job)
 }
 
-/// Only while the cast is open. A book with thousands of lines of dialogue mustn't hold up reading.
-pub fn voice_request_speakers(root: native.Obj, book_id: str, plain: str) needs { native.Apple } {
-    let db = store(root)
-    if native.text(node(db, "voice.castBook")) == book_id { return }
-    native.put(db, "voice.castBook", native.string(book_id))
-    reader_drop(db, "voice.castNames")
-    save(db, "voice.castScanning", 1.0)
-    let job = voice_job("speakers")
-    native.put(job, "book_id", native.string(book_id))
-    native.put(job, "plain", native.string(plain))
-    if node(db, "voice.scan") == native.nil() { native.put(db, "voice.scan", native.make(c"NSOperationQueue")) }
-    voice_operation(node(db, "voice.scan"), root, c"voiceWork:", job)
-}
-
-@c_fn("ink_voice_work")
-pub fn voice_work(move root: native.Obj, move cmd: native.Obj, move job: native.Obj) {
-    provide { Services, native.Apple } {
-        let pool = native.pool()
-        defer native.Apple.pop(pool)
-        let names = native.make(c"NSMutableArray")
-        for name in voice_scan_speakers(native.text(node(job, "plain"))) { native.set(names, c"addObject:", native.string(name)) }
-        native.put(job, "names", names)
-        let _ = native.msg_three(root, native.Apple.sel(c"performSelectorOnMainThread:withObject:waitUntilDone:"),
-            native.Apple.sel(c"voiceReady:"), job, native.nil())
-    }
-}
-
 priv fn voice_loaded(db: native.Obj, job: native.Obj) needs { native.Apple } {
     save(db, "voice.loaded", 1.0)
     save(db, "voice.installed", value(job, "installed"))
@@ -197,11 +171,8 @@ pub fn voice_ready(root: native.Obj, job: native.Obj) needs { native.Apple, Libr
     let kind = native.text(node(job, "kind"))
     if kind == "synthesize" { voice_synth_delivered(root, job); return }
     if kind == "audition" { voice_audition_delivered(root, job); return }
-    if kind == "speakers" {
-        if node(db, "voice.castBook") == native.nil() || native.text(node(db, "voice.castBook")) != native.text(node(job, "book_id")) { return }
-        save(db, "voice.castScanning", 0.0)
-        native.put(db, "voice.castNames", node(job, "names"))
-    } else if kind == "load" { voice_loaded(db, job) }
+    if kind == "speakers" { voice_cast_ready(root, job) }
+    else if kind == "load" { voice_loaded(db, job); voice_warm(root) }
     else if kind == "save" {
         if value(job, "failed") == 0.0 { native.put(db, "voice.saved", node(job, "prefs")); return }
         // A later edit holds this one's changes too, and answers for both.

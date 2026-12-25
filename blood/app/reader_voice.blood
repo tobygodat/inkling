@@ -185,6 +185,7 @@ priv fn voice_reset(db: native.Obj, keeping_render: bool) needs { native.Apple }
 }
 
 pub fn reader_voice_stop(db: native.Obj) needs { native.Apple } {
+    reader_drop(db, "voice.startAt")
     let was_active = value(db, "reader.speech") != 0.0 || node(db, "voice.curSeg") != native.nil() || node(db, "reader.cue") != native.nil()
     if !was_active { return }
     voice_reset(db, false)
@@ -244,8 +245,9 @@ priv fn voice_dispatch_render(root: native.Obj, seg: VoiceSegment) needs { nativ
     voice_request_take(job)
 }
 
-/// Keep 4*rate seconds (up to 3 takes) prepared ahead, warming only the immediate
-/// successor and never buffering past a system-voice segment.
+/// Keep 8*rate seconds (up to 4 takes) prepared ahead. A long sentence is one take and can need more
+/// time than Swift's 4 seconds and 3 takes leave. Warms only the immediate
+/// successor, and never buffering past a system-voice segment.
 priv fn voice_fill_buffer(root: native.Obj) needs { native.Apple } {
     let db = store(root)
     if value(db, "reader.speech") != 1.0 || node(db, "voice.player") == native.nil() { return }
@@ -270,7 +272,7 @@ priv fn voice_fill_buffer(root: native.Obj) needs { native.Apple } {
         seconds += value(entry, "duration")
     }
     let rate = voice_speed(db)
-    if count >= 3 || seconds >= 4.0 * rate || node(db, "voice.rendering") != native.nil() { return }
+    if count >= 4 || seconds >= 8.0 * rate || node(db, "voice.rendering") != native.nil() { return }
     let last_end = if count > 0 {
         let last_seg = node(voice_at(ahead, count - 1), "seg")
         value(last_seg, "loc").to_u64() + value(last_seg, "len").to_u64()
@@ -438,6 +440,13 @@ pub fn voice_start_at(root: native.Obj, at: u64, clear_sel: bool) needs { native
     reader_voice_stop(db)
     voice_audition_stop(root)
     let profile = voice_profile(db)
+    if voice_casts(profile) && voice_casting_known(storage) == native.nil() {
+        // Only right after the book opens, or its cast is turned on.
+        voice_cast_book(root)
+        save(db, "voice.startAt", at.to_f64())
+        save(db, "voice.startClear", if clear_sel { 1.0 } else { 0.0 })
+        return
+    }
     let plan = voice_plan_new(storage, profile)
     let .Some(first) = voice_plan_next(mut plan, at) else { return }
     if clear_sel {
@@ -553,13 +562,15 @@ pub fn voice_changed(root: native.Obj) needs { native.Apple, Library } {
 /// Keep voice playback alive when a type-size or margin change reflows the same words.
 pub fn voice_reflow_preserve(root: native.Obj, old_model: native.Obj, new_model: native.Obj) needs { native.Apple } {
     let db = store(root)
-    if value(db, "reader.speech") == 0.0 { return }
     let old_id = native.text(node(old_model, "reader.narrationID"))
     let new_id = native.text(node(new_model, "reader.narrationID"))
     if old_model == native.nil() || old_id.is_empty() || old_id != new_id {
         reader_voice_stop(db)
         return
     }
+    let casting = voice_casting_known(node(old_model, "reader.text"))
+    if casting != native.nil() { voice_casting_keep(node(new_model, "reader.text"), casting) }
+    if value(db, "reader.speech") == 0.0 { return }
     native.put(db, "voice.planText", node(new_model, "reader.text"))
     let s = voice_load(db)
     if s.cue is .Some(c) { reader_cue(db, c.location, c.length, false) }
