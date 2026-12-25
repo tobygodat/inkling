@@ -10,7 +10,7 @@
 # INKLING_DELIGHT_TEXT=AccessibilityXXXL at that text size, INKLING_DELIGHT_CONTRAST=1 with Increase
 # Contrast and INKLING_DELIGHT_PHONE=iPhone-13-mini on another iPhone. The clip `tour` leaves a still
 # of every screen, and what is under 44 pt, in the folder tour.
-# More reader moves, filmed only by name, are in DelightReader.swift, and Profile's, the forms' and
+# More reader moves, filmed only by name, are in DelightReader.swift and DelightWriting.swift, and Profile's, the forms' and
 # the tab bar's in DelightProfile.swift.
 # INKLING_DELIGHT_UDID films on your own simulator. One that was off is booted for the pass and
 # shut down after it: many left running at once swamp the Mac.
@@ -111,7 +111,7 @@ proof_stamp="$proof_dir/.stamp"
 proof_derived="$proof_dir/derived"
 products="$proof_derived/Build/Products"
 if [[ $rebuild == 1 || -z $(ls "$products"/DelightProof_*.xctestrun 2>/dev/null || true) ]] || newer_than "$proof_stamp" \
-  "$script_dir/DelightJourneys.swift" "$script_dir/DelightReader.swift" "$script_dir/DelightProfile.swift" "$script_dir/DelightTour.swift" "$script_dir/Touches.swift" "$root/apple/Snapshots/Phone" "$root/apple/InklingCore/Sources"; then
+  "$script_dir/DelightJourneys.swift" "$script_dir/DelightReader.swift" "$script_dir/DelightProfile.swift" "$script_dir/DelightTour.swift" "$script_dir/DelightWriting.swift" "$script_dir/Touches.swift" "$root/apple/Snapshots/Phone" "$root/apple/InklingCore/Sources"; then
   echo "build delight XCUITest runner..."
   mkdir -p "$proof_dir"
   cat >"$proof_dir/project.yml" <<EOF
@@ -144,6 +144,7 @@ targets:
       - path: "$script_dir/DelightReader.swift"
       - path: "$script_dir/DelightTour.swift"
       - path: "$script_dir/DelightProfile.swift"
+      - path: "$script_dir/DelightWriting.swift"
       - path: "$script_dir/Touches.swift"
     dependencies:
       - package: InklingCore
@@ -265,6 +266,8 @@ if [[ ${INKLING_DELIGHT_CONTRAST:-0} == 1 ]]; then xcrun simctl ui "$udid" incre
 xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
 for domain in com.apple.Preferences com.apple.keyboard.preferences; do
   xcrun simctl spawn "$udid" defaults write "$domain" DidShowContinuousPathIntroduction -bool true
+  # Once a key such as ⌘Z has been sent, the keyboard would stay folded away.
+  xcrun simctl spawn "$udid" defaults write "$domain" AutomaticMinimizationEnabled -bool false
 done
 
 echo "host load before filming: $(uptime)"

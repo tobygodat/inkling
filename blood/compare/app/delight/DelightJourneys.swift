@@ -36,6 +36,7 @@ extension PhoneSnapshots {
 
         let dataDir = "\(base)/data"
         try prepareDatasetOnce(at: dataDir)
+        try seedDrafts(at: dataDir, wanted: wanted)
 
         let app = launchJudge(data: dataDir)
         defer { app.terminate() }
@@ -1169,6 +1170,7 @@ extension PhoneSnapshots {
 
         try filmReader(app, wanted: wanted, spot: spot, norm: norm, film: film)
         try filmProfile(app, wanted: wanted, data: dataDir, film: film)
+        try filmWriting(app, data: dataDir, wanted: wanted, spot: spot, norm: norm, film: film)
         // Only when named: Ask over a list with the keyboard, turned round halfway each way.
         if wanted.contains("ask-list") {
             try film("ask-list") {
@@ -1479,6 +1481,7 @@ extension PhoneSnapshots {
             "INKLING_FIXTURES": env["INKLING_FIXTURES"] ?? "",
         ]
         if let answer = env["INKLING_FAKE_ANSWER"], !answer.isEmpty { app.launchEnvironment["INKLING_FAKE_ANSWER"] = answer }
+        if let probe = env["INKLING_PROBE_OUT"] { app.launchEnvironment["INKLING_PROBE_OUT"] = probe }
         app.launch()
         return app
     }
