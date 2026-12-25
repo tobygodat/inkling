@@ -5,9 +5,10 @@
 #
 # Outputs one h264 .mp4 per clip named by move under blood/out/delight/<blood|swift>/
 # (override with INKLING_DELIGHT_OUT; INKLING_DELIGHT_REDUCED=1 films with Reduce Motion), plus meta.json with duration and host load per clip.
-# More reader moves, filmed only by name, are in DelightReader.swift.
+# More reader moves, filmed only by name, are in DelightReader.swift, and Profile's, the forms' and the
+# tab bar's in DelightProfile.swift.
 # INKLING_DELIGHT_UDID films on your own booted simulator and leaves it running, which saves
-# booting one for each pass.
+# booting one for each pass. INKLING_DELIGHT_APP films a simulator build you made earlier.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -30,7 +31,7 @@ while [[ $# -gt 0 ]]; do
     --swift) target=swift; shift ;;
     --rebuild) rebuild=1; shift ;;
     -h|--help)
-      sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) clips+=("$1"); shift ;;
@@ -55,7 +56,9 @@ fi
 # 1. Build target simulator app only if sources changed.
 app_bundle="$cache/$target/Inkling.app"
 app_stamp="$cache/$target/.stamp"
-if [[ $target == blood ]]; then
+if [[ -n "${INKLING_DELIGHT_APP:-}" ]]; then
+  app_bundle=$INKLING_DELIGHT_APP
+elif [[ $target == blood ]]; then
   if [[ $rebuild == 1 || ! -d "$app_bundle" ]] || newer_than "$app_stamp" \
     "$blood_dir/app" "$blood_dir/native" "$blood_dir/core" "$blood_dir/books" \
     "$blood_dir/markup" "$blood_dir/sources" "$blood_dir/host" "$blood_dir/sync" \
@@ -100,7 +103,7 @@ proof_stamp="$proof_dir/.stamp"
 proof_derived="$proof_dir/derived"
 products="$proof_derived/Build/Products"
 if [[ $rebuild == 1 || -z $(ls "$products"/DelightProof_*.xctestrun 2>/dev/null || true) ]] || newer_than "$proof_stamp" \
-  "$script_dir/DelightJourneys.swift" "$script_dir/DelightReader.swift" "$script_dir/Touches.swift" "$root/apple/Snapshots/Phone" "$root/apple/InklingCore/Sources"; then
+  "$script_dir/DelightJourneys.swift" "$script_dir/DelightReader.swift" "$script_dir/DelightProfile.swift" "$script_dir/Touches.swift" "$root/apple/Snapshots/Phone" "$root/apple/InklingCore/Sources"; then
   echo "build delight XCUITest runner..."
   mkdir -p "$proof_dir"
   cat >"$proof_dir/project.yml" <<EOF
@@ -131,6 +134,7 @@ targets:
       - path: "$root/apple/Snapshots/Phone"
       - path: "$script_dir/DelightJourneys.swift"
       - path: "$script_dir/DelightReader.swift"
+      - path: "$script_dir/DelightProfile.swift"
       - path: "$script_dir/Touches.swift"
     dependencies:
       - package: InklingCore
