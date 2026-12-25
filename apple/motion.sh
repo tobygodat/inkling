@@ -12,6 +12,7 @@
 # apple/core.sh must have built InklingCore first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+. apple/turn.sh
 root=$(pwd)
 udid=${1:?usage: apple/motion.sh <udid> [test…]}
 shift
@@ -26,16 +27,20 @@ only=()
 for test in "$@"; do only+=("-only-testing:InklingPhoneSnapshots/MotionMetrics/$test"); done
 [ ${#only[@]} -eq 0 ] && only=(-only-testing:InklingPhoneSnapshots/MotionMetrics)
 
+build=(-project apple/Inkling.xcodeproj -scheme PhoneSnapshots -configuration Release
+  -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$derived"
+  INKLING_BUNDLE_ID=com.tobygodat.inkling.native.snaps INKLING_DISPLAY_NAME="Inkling QA" CODE_SIGN_IDENTITY=-)
+xcodebuild build-for-testing "${build[@]}" -quiet >"$temp/log" 2>&1 || { tail -n 40 "$temp/log" >&2; exit 1; }
+take_turn
 echo "System load: $(uptime)"
 status=0
 TEST_RUNNER_INKLING_MOTION_DATA="$temp/data" \
 TEST_RUNNER_INKLING_DEMO="$root/apple/Demo" \
 TEST_RUNNER_INKLING_FIXTURES="$root/target/fixtures" \
 TEST_RUNNER_INKLING_FAKE_AI=1 \
-  xcodebuild test -project apple/Inkling.xcodeproj -scheme PhoneSnapshots -configuration Release \
-    -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$derived" \
-    INKLING_BUNDLE_ID=com.tobygodat.inkling.native.snaps INKLING_DISPLAY_NAME="Inkling QA" CODE_SIGN_IDENTITY=- \
-    -resultBundlePath "$result" "${only[@]}" -quiet >"$temp/log" 2>&1 || status=$?
+  xcodebuild test-without-building "${build[@]}" -collect-test-diagnostics never \
+    -resultBundlePath "$result" "${only[@]}" -quiet >"$temp/log" 2>&1 9>&- || status=$?
+end_turn
 if [ "$status" -ne 0 ]; then
   tail -n 40 "$temp/log" >&2
   xcrun xcresulttool get test-results tests --path "$result" | grep -B1 '"Failure Message"' >&2 || true

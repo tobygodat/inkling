@@ -5,7 +5,8 @@
 #   apple/snap.sh iphone <udid>[,<udid>…] [test…]  on booted Simulators, through XCUITest, headless
 #
 # The iPhone app is built once, then its journeys share out over the Simulators given, so more
-# Simulators finish sooner. INKLING_SNAP_SHARD=<i>/<n> runs the i-th of n shares.
+# Simulators finish sooner. One run at a time has the Simulators (apple/turn.sh), and those it booted
+# are shut down after it. INKLING_SNAP_SHARD=<i>/<n> runs the i-th of n shares.
 #
 # Named tests run alone: a Mac one as `signInSyncInboxFeedsAndReadwise()`, an iPhone one as
 # `testSignInSyncInboxFeedsAndReadwise`.
@@ -15,6 +16,7 @@
 # a Mac with Xcode and XcodeGen; apple/core.sh must have built InklingCore first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+. apple/turn.sh
 root=$(pwd)
 where=${1:?usage: apple/snap.sh mac [test…] | iphone <udid> [test…]}
 out="${INKLING_SNAP_OUT:-$root/docs/screenshots/apple}"
@@ -90,8 +92,10 @@ EOF
     rm -rf "$logs"
     mkdir -p "$temp/queue" "$logs"
     for i in "${!units[@]}"; do echo "${units[$i]}" >"$temp/queue/$(printf %03d "$i")"; done
+    take_turn
     for udid in "${devices[@]}"; do
       (
+        xcrun simctl list devices booted | grep -q "$udid" && booted=1 || booted=
         xcrun simctl bootstatus "$udid" -b >/dev/null
         echo "ok   $udid booted after ${SECONDS}s"
         xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
@@ -114,7 +118,7 @@ EOF
           if TEST_RUNNER_INKLING_SNAP_DATA="$temp/data" TEST_RUNNER_INKLING_SNAP_APPEARANCE="$unit" \
             xcodebuild test-without-building -xctestrun "$xctestrun" -destination "platform=iOS Simulator,id=$udid" \
             -resultBundlePath "$derived/iphone-$name.xcresult" "${only[@]}" \
-            -test-timeouts-enabled YES -maximum-test-execution-time-allowance 900 >"$logs/$name.log" 2>&1; then
+            -collect-test-diagnostics never -test-timeouts-enabled YES -maximum-test-execution-time-allowance 900 >"$logs/$name.log" 2>&1; then
             echo "ok   $unit, $((SECONDS - start))s"
           else
             echo "FAIL $unit, $((SECONDS - start))s"
@@ -122,9 +126,11 @@ EOF
           grep -oE "PhoneSnapshots test[A-Za-z0-9]*\]' (passed|failed) \([0-9.]+ seconds" "$logs/$name.log" | sed "s/^PhoneSnapshots /     /; s/\]'//; s/$/)/" || true
         done
         xcrun simctl status_bar "$udid" clear
-      ) &
+        [ -n "$booted" ] || xcrun simctl shutdown "$udid"
+      ) 9>&- &
     done
     wait
+    end_turn
     # Every journey must pass: one that skips proves nothing.
     python3 - "$want" "$out/iphone" "$temp/attachments" "$derived"/iphone-*.xcresult <<'EOF' || status=1
 import json, os, shutil, subprocess, sys

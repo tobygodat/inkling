@@ -7,6 +7,7 @@
 # Runs 5 rounds by default (per benchmark-checklist) and reports fastest, median and worst in ms.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+. apple/turn.sh
 root=$(pwd)
 udid=${1:?usage: apple/bench.sh <udid> [rounds]}
 rounds=${2:-5}
@@ -55,6 +56,7 @@ echo "=== iPhone Simulator (TextKit 2, Debug XCUITest) ==="
 xcodebuild build-for-testing -project apple/Inkling.xcodeproj -scheme PhoneSnapshots \
   -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO \
   >"$temp/ios-build.log" 2>&1
+take_turn
 ios_medians=()
 ios_worsts=()
 for r in $(seq 1 "$rounds"); do
@@ -75,7 +77,7 @@ for r in $(seq 1 "$rounds"); do
     xcodebuild test-without-building -project apple/Inkling.xcodeproj -scheme PhoneSnapshots \
       -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO \
       -only-testing:InklingPhoneSnapshots/PhoneSnapshots/testTypingBenchmark5000Words \
-      >"$temp/ios-$r.log" 2>&1 || { tail -n 40 "$temp/ios-$r.log" >&2; exit 1; }
+      -collect-test-diagnostics never >"$temp/ios-$r.log" 2>&1 9>&- || { tail -n 40 "$temp/ios-$r.log" >&2; exit 1; }
   summary=$(sort -n "$probe" | awk '
     { t[NR] = $1 }
     END {
@@ -86,6 +88,7 @@ for r in $(seq 1 "$rounds"); do
   ios_medians+=("$(echo "$summary" | sed -E 's/.*median=([0-9.]+)ms.*/\1/')")
   ios_worsts+=("$(echo "$summary" | sed -E 's/.*worst=([0-9.]+)ms.*/\1/')")
 done
+end_turn
 
 echo ""
 echo "=== Summary across $rounds rounds ==="

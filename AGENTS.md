@@ -27,7 +27,8 @@ Prepend Homebrew rustup first: `export PATH=/opt/homebrew/opt/rustup/bin:$PATH`
 - Test behavior that can break; skip tests for type guarantees, trivial logic, copy text, or impossible inputs.
 - Extend an existing test or property before adding a new one. Test at the lowest layer that fails without the change; prefer `proptest` in `core/`.
 - For bugs in logic, data, or parsing, write a failing test first.
-- The app (`apple/`) proves visuals and flows via `apple/snap.sh`, not unit tests.
+- The app (`apple/`) proves visuals and flows via `apple/snap.sh`, not unit tests. While working, name the tests a change touches; run the full iPhone suite once, at the end.
+- One Simulator run at a time has this Mac: the `apple/` scripts queue by themselves (`apple/turn.sh`). Give `snap.sh iphone` two Simulators at most, and boot none yourself while you wait.
 - One final check per PR after CI is green; fail only on broken "Done when" user journeys, lost data, or security holes. At most one fix round; fix 1–2 file findings directly.
 
 ## Rules
