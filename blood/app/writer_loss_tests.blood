@@ -3,7 +3,7 @@ namespace app
 const REVIEWED: str = "saw teh boat and teh dog"
 
 /// Two drafts, the first open in a real editor with a review of it on the page.
-priv fn open_review(dir: str) -> native.Obj needs { native.Apple, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+priv fn open_review(dir: str) -> native.Obj needs { native.Apple, std.sys.Fs } fails { std.sys.IoError } {
     let docs = core.documents.Documents.new(dir)
     docs.write("other","other")?
     docs.write("a",REVIEWED)?
@@ -139,6 +139,7 @@ test "undo behind a review leaves the words it is about" {
         let db = store(first)
         let cls = native.subclass(c"NSObject",c"InkUndoTest")
         assert native.method(cls,c"windowWillReturnUndoManager:",Events.writer_history(),c"@@:@")
+        for sel in [c"writerEdit:",c"writerCount:",c"writerSave:"] { assert native.method(cls,sel,Events.event(),c"v@:@") }
         native.Apple.register(cls)
         let root = native.make(c"InkUndoTest")
         native.Apple.associate(root,native.Apple.sel(c"inkStore"),db,1)
@@ -147,8 +148,11 @@ test "undo behind a review leaves the words it is about" {
         let editor = node(db,"writer.editor")
         native.add(native.get(window,c"contentView"),editor)
         native.set(editor,c"setString:",native.string("saw teh boat"))
+        native.observe(root,c"writerEdit:","NSTextStorageDidProcessEditingNotification",native.get(editor,c"textStorage"))
         save(db,"review.active",0.0)
         let manager = native.get(editor,c"undoManager")
+        // Each group stands for an event of its own.
+        native.set(manager,c"setGroupsByEvent:",native.nil())
         let _ = native.get(manager,c"beginUndoGrouping")
         proof_type(editor," and teh dog",false)
         let _ = native.get(manager,c"endUndoGrouping")
@@ -156,7 +160,9 @@ test "undo behind a review leaves the words it is about" {
         save(db,"review.active",2.0)
         native.set(window,c"undo:",native.nil())
         assert writer_body(db) == .Some(REVIEWED.clone())
+        let _ = native.get(manager,c"beginUndoGrouping")
         review_action(db,413)
+        let _ = native.get(manager,c"endUndoGrouping")
         assert core.documents.Documents.new(temp.path()).read("a")? == "saw the boat and the dog"
         // The review is one edit, and the typing before it is still there to undo.
         native.set(window,c"undo:",native.nil())
@@ -164,6 +170,7 @@ test "undo behind a review leaves the words it is about" {
         native.set(window,c"undo:",native.nil())
         assert writer_body(db) == .Some("saw teh boat")
         native.set(window,c"setDelegate:",native.nil())
+        native.set(native.get(native.Apple.cls(c"NSNotificationCenter"),c"defaultCenter"),c"removeObserver:",root)
     }
 }
 
