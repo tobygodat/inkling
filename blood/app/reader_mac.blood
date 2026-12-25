@@ -328,8 +328,17 @@ pub fn reader_mac_context(move del: native.Obj, move cmd: native.Obj, move view:
     provide { native.Apple } {
         let root = mac_delegate_root(del)
         let db = store(root)
+        if view != node(db, "reader") { return menu }
+        // AppKit offers to copy any link, but only a web page's address is of use elsewhere.
+        let link = mac_link_at(view, index)
+        if link != native.nil() && sources.SharedArticle.parse(native.text(native.get(link, c"absoluteString"))) is .None {
+            let copy = native.msg_two(menu, native.Apple.sel(c"indexOfItemWithTarget:andAction:"), native.nil(), native.Apple.sel(c"copyLink:")).bits()
+            if copy < native.get(menu, c"numberOfItems").bits() {
+                for _ in 0u64..2 { native.set(menu, c"removeItemAtIndex:", native.num(copy)) }
+            }
+        }
         let r = native.text_range(view, c"selectedRange")
-        if view != node(db, "reader") || r.length == 0 || !reader_mac_showing(db) { return menu }
+        if r.length == 0 || !reader_mac_showing(db) { return menu }
         let title = if reader_covers(node(db, "reader.model"), r) is .Some(_) { "Remove Highlight" } else { "Highlight" }
         let item = native.msg_four(menu, native.Apple.sel(c"insertItemWithTitle:action:keyEquivalent:atIndex:"), native.string(title), native.Apple.sel(c"act:"), native.string(""), native.nil())
         native.set(item, c"setImage:", reader_mac_symbol("highlighter", 14.0, 0.0))
@@ -351,17 +360,66 @@ pub fn reader_mac_click(move del: native.Obj, move cmd: native.Obj, move view: n
         let root = mac_delegate_root(del)
         let db = store(root)
         if view != node(db, "reader") { return false }
-        let raw = native.text(native.get(url, c"absoluteString"))
-        if raw.starts_with("inkling-chapter:") || raw.starts_with("inkling-location:") || raw == "inkling-done:" || raw == "inkling-finish:" || raw.starts_with("inkling-note:") {
-            reader_follow_url(root, raw)
-            return true
-        }
-        if sources.SharedArticle.parse(raw) is .Some(_) {
-            reader_reference(root, raw, .Push)
-            return true
-        }
+        // The press that closed this link's popover was its second.
+        let click = mac_click()
+        if click != 0.0 && value(db, "reader.shutBy") == click && value(db, "reader.shutKind") == 206.0 &&
+            index.to_f64() >= value(db, "reader.linkStart") && index.to_f64() < value(db, "reader.linkEnd") { return true }
+        let words = native.get(native.get(view, c"textStorage"), c"string")
+        let (start, end) = mac_link_range(view, index)
+        save(db, "reader.linkStart", start.to_f64())
+        save(db, "reader.linkEnd", end.to_f64())
+        save(db, "reader.linkPress", index.to_f64())
+        native.put(db, "reader.linkLabel", native.msg_two(words, native.Apple.sel(c"substringWithRange:"), native.num(start), native.num(end - start)))
+        reader_drop(db, "reader.reference")
+        reader_follow_url(root, native.text(native.get(url, c"absoluteString")))
         true
     }
+}
+
+priv fn mac_link_at(view: native.Obj, i: u64) -> native.Obj needs { native.Apple } {
+    native.msg_three(native.get(view, c"textStorage"), native.Apple.sel(c"attribute:atIndex:effectiveRange:"), native.string("NSLink"), native.num(i), native.nil())
+}
+
+/// All of the link around a letter, though part of it may be bold.
+priv fn mac_link_range(view: native.Obj, index: u64) -> (u64, u64) needs { native.Apple } {
+    let link = mac_link_at(view, index)
+    let len = native.get(native.get(view, c"textStorage"), c"length").bits()
+    let start = index
+    let end = index + 1
+    while start > 0 && native.yes_to(link, c"isEqual:", mac_link_at(view, start - 1)) { start -= 1 }
+    while end < len && native.yes_to(link, c"isEqual:", mac_link_at(view, end)) { end += 1 }
+    (start, end)
+}
+
+/// The line of the followed link that was clicked, while it is on screen.
+priv fn mac_link_line(db: native.Obj) -> Option<native.Rect> needs { native.Apple } {
+    let view = node(db, "reader")
+    let start = value(db, "reader.linkStart").to_u64()
+    let end = value(db, "reader.linkEnd").to_u64()
+    if end > native.get(native.get(view, c"textStorage"), c"length").bits() { return .None }
+    let letter = voice_cue_lines(view, db, value(db, "reader.linkPress").to_u64(), 1)
+    if letter.is_empty() { return .None }
+    let middle = letter[0].y + letter[0].h / 2.0
+    let page = native.Apple.bounds(view, native.Apple.sel(c"visibleRect"))
+    if middle < page.y || middle > page.y + page.h { return .None }
+    for r in voice_cue_lines(view, db, start, end - start).view_of() {
+        if middle >= r.y && middle <= r.y + r.h { return .Some(r) }
+    }
+    .None
+}
+
+priv fn mac_reference_close(db: native.Obj) needs { native.Apple } {
+    reader_mac_close_popover(db)
+    save(db, "reader.panel", 0.0)
+    reader_drop(db, "reader.reference")
+}
+
+/// A note or preview belongs to its line. Scrolling the page puts it away.
+pub fn reader_mac_scrolled(db: native.Obj) needs { native.Apple } {
+    if value(db, "reader.panel") != 206.0 || node(db, "reader.popover") == native.nil() { return }
+    let top = native.Apple.bounds(node(db, "reader"), native.Apple.sel(c"visibleRect")).y
+    if mac_link_line(db) is .Some(r) && std.f64.abs(r.y - top - value(db, "reader.linkY")) < 8.0 { return }
+    mac_reference_close(db)
 }
 
 @c_fn("ink_reader_mac_sel")
@@ -393,6 +451,13 @@ pub fn reader_mac_popover_closing(move del: native.Obj, move cmd: native.Obj, mo
         let db = store(mac_delegate_root(del))
         save(db, "reader.shutBy", mac_click())
         save(db, "reader.shutKind", value(db, "reader.popoverKind"))
+        // The same press may open another link before this one has finished closing.
+        if value(db, "reader.popoverKind") == 206.0 {
+            native.set(native.get(notification, c"object"), c"setDelegate:", native.nil())
+            for key in ["reader.popover", "reader.popoverView", "reader.reference"] { reader_drop(db, key) }
+            save(db, "reader.popoverKind", 0.0)
+            save(db, "reader.panel", 0.0)
+        }
     }
 }
 
@@ -409,7 +474,6 @@ pub fn reader_mac_popover_closed(move del: native.Obj, move cmd: native.Obj, mov
             save(db, "reader.popoverKind", 0.0)
             save(db, "reader.panel", 0.0)
             mac_anchor(db)
-            reader_drop(db, "reader.reference")
         }
     }
 }
@@ -696,6 +760,7 @@ pub fn reader_mac_popovers(root: native.Obj, l: Layout, chrome_p: native.Palette
     let view = native.nil()
     let dark = false
     let anchor = native.nil()
+    let from = native.frame(0.0, 0.0, 0.0, 0.0)
     if mode == 200 {
         w = 360.0
         h = std.f64.min(420.0, 64.0 + count.to_f64() * 44.0)
@@ -715,11 +780,23 @@ pub fn reader_mac_popovers(root: native.Obj, l: Layout, chrome_p: native.Palette
         dark = native.dark(chrome_p)
         anchor = node(db, "voice.settings")
     } else if mode == 206 && node(db, "reader.reference") != native.nil() {
-        w = 380.0
-        h = 420.0
-        view = reader_mac_reference_view(root, db, paper_p, w, h)
-        dark = native.dark(paper_p)
+        let .Some(line) = mac_link_line(db) else { mac_reference_close(db); return }
         anchor = node(db, "reader")
+        from = line
+        save(db, "reader.linkY", line.y - native.Apple.bounds(anchor, native.Apple.sel(c"visibleRect")).y)
+        let ref = node(db, "reader.reference")
+        let pop = node(db, "reader.popover")
+        if pop != native.nil() && value(db, "reader.popoverKind") == 206.0 {
+            if native.yes(pop, c"isShown") { let _ = native.Apple.rect(pop, native.Apple.sel(c"setPositioningRect:"), line) }
+            if node(db, "reader.popoverRef") == ref && value(db, "reader.popoverTone") == paper_p.surface.to_f64() { return }
+        }
+        native.put(db, "reader.popoverRef", ref)
+        save(db, "reader.popoverTone", paper_p.surface.to_f64())
+        w = 380.0
+        let (made, tall) = reader_mac_reference_view(root, ref, paper_p, w)
+        view = made
+        h = tall
+        dark = native.dark(paper_p)
     } else {
         reader_mac_close_popover(db)
         save(db, "reader.panel", 0.0)
@@ -754,7 +831,8 @@ pub fn reader_mac_popovers(root: native.Obj, l: Layout, chrome_p: native.Palette
     if !same || !shown {
         let win = native.get(anchor, c"window")
         if !native.snapshots() && win != native.nil() && native.get(win, c"isVisible").bits() != 0 {
-            native.Apple.popup(pop, native.Apple.sel(c"showRelativeToRect:ofView:preferredEdge:"), bounds(anchor), anchor, 1)
+            // Below the button, or below the line. The page counts down from its top.
+            native.Apple.popup(pop, native.Apple.sel(c"showRelativeToRect:ofView:preferredEdge:"), if mode == 206 { from } else { bounds(anchor) }, anchor, if mode == 206 { 3 } else { 1 })
         }
     }
 }
@@ -1034,22 +1112,116 @@ pub fn reader_mac_appearance_view(root: native.Obj, db: native.Obj, p: native.Pa
     view
 }
 
-/// Build the Mac Reference popover view for inline notes or external link previews.
-priv fn reader_mac_reference_view(root: native.Obj, db: native.Obj, p: native.Palette, w: f64, h: f64) -> native.Obj needs { native.Apple } {
+/// Build the Mac popover for a note or a linked page, as tall as what it holds.
+priv fn reader_mac_reference_view(root: native.Obj, ref: native.Obj, p: native.Palette, w: f64) -> (native.Obj, f64) needs { native.Apple } {
+    let note = value(ref, "reader.note") == 1.0
+    let busy = value(ref, "reader.busy") == 1.0
+    let failed = value(ref, "reader.failed") == 1.0
+    let saved = value(ref, "reader.saved") == 1.0
+    let back = node(ref, "reader.back") != native.nil()
+    let inner = w - 40.0
+
+    let page = native.view(.Box, native.frame(0.0, 0.0, w, 100.0))
+    let parts: Vec<(native.Obj, f64, f64)> = []
+    let y = 4.0
+    if !note {
+        let head = native.text(node(ref, "reader.head"))
+        if head.is_empty() { head = native.text(node(ref, "reader.label")) }
+        if !head.is_empty() { y = mac_reference_words(page, mut parts, y, inner, head, "SourceSerif4-Semibold", 24.0, p.ink, "preview-title") + 10.0 }
+        if failed {
+            y = mac_reference_words(page, mut parts, y, inner, native.text(node(ref, "reader.url")), "Inter-Regular", 13.0, p.muted, "") + 12.0
+            y = mac_reference_words(page, mut parts, y, inner, "This page couldn’t be previewed.", "Inter-Regular", 15.0, p.ink, "") + 12.0
+        } else {
+            let author = native.text(node(ref, "reader.author"))
+            if !author.is_empty() { y = mac_reference_words(page, mut parts, y, inner, author, "Inter-Regular", 13.0, p.muted, "") + 12.0 }
+        }
+    }
+    let links = native.make(c"NSMutableDictionary")
+    native.put(links, "NSColor", native.color(p.link))
+    native.put(links, "NSUnderline", native.number(1.0))
+    native.put(links, "NSCursor", native.get(native.Apple.cls(c"NSCursor"), c"pointingHandCursor"))
+    for i in 0u64..value(ref, "reader.paragraphs").to_u64() {
+        // A label keeps its words 2 points in.
+        let view = native.view(.Editor, native.frame(0.0, 0.0, inner - 4.0, 20.0))
+        native.set(view, c"setEditable:", native.nil())
+        native.set(view, c"setDrawsBackground:", native.nil())
+        native.set(view, c"setLinkTextAttributes:", links)
+        let _ = native.Apple.scalar(native.get(view, c"textContainer"), native.Apple.sel(c"setLineFragmentPadding:"), 0.0)
+        native.Apple.associate(view, native.Apple.sel(c"readerPreview"), node(ref, "reader.token"), 1)
+        native.set(view, c"setDelegate:", root)
+        let part = node(ref, "reader.part$i")
+        native.set(native.get(view, c"textStorage"), c"setAttributedString:", part)
+        native.set(view, c"setVerticallyResizable:", native.num(1))
+        native.identify(view, if note { "reference-note" } else if i == 0 { "preview-body" } else { "preview-paragraph-$i" }, native.text(native.get(part, c"string")))
+        let _ = native.get(view, c"sizeToFit")
+        native.add(page, view)
+        let height = bounds(view).h
+        parts.push((view, y, height))
+        y += height + 12.0
+    }
+    if busy { y += 60.0 }
+
+    let foot = if note { 0.0 } else { 60.0 }
+    let list = std.f64.min(y + 6.0, 420.0 - 48.0 - foot)
+    let h = 48.0 + list + foot
     let view = native.view(.Box, native.frame(0.0, 0.0, w, h))
     native.appearance(view, native.dark(p))
     native.fill(view, p.surface, 0.0)
-    let scroll = native.view(.Scroll, native.frame(0.0, 0.0, w, h))
+    let heading = native.label(view, native.frame(0.0, 0.0, inner, 22.0), native.text(node(ref, "reader.host")), "Inter-SemiBold", 15.0, p.ink)
+    native.set(heading, c"setLineBreakMode:", native.num(4))
+    let left = if back { 48.0 } else { 20.0 }
+    place(heading, left, 18.0, w - 20.0 - left, 22.0)
+    if back {
+        let b = native.button(view, native.frame(0.0, 0.0, 20.0, 24.0), "", p.surface, p.ink, "Inter-Medium", 13.0)
+        native.set(b, c"setImage:", reader_mac_symbol("chevron.backward", 12.5, 0.23))
+        native.set(b, c"setImagePosition:", native.num(1))
+        native.action(b, root, c"act:")
+        native.set(b, c"setTag:", native.num(249))
+        native.identify(b, "Back", "Back")
+        native.set(b, c"setToolTip:", native.string("Back"))
+        place(b, 18.0, 16.0, 20.0, 24.0)
+    }
+    let scroll = native.view(.Scroll, native.frame(0.0, 0.0, w, list))
     native.set(scroll, c"setDrawsBackground:", native.nil())
     native.set(scroll, c"setHasVerticalScroller:", native.num(1))
+    native.set(scroll, c"setAutohidesScrollers:", native.num(1))
+    native.set(scroll, c"setScrollerKnobStyle:", native.num(if native.dark(p) { 2 } else { 1 }))
     native.add(view, scroll)
-    place(scroll, 0.0, 0.0, w, h)
-    let page = native.view(.Box, native.frame(0.0, 0.0, w, h))
-    native.fill(page, p.surface, 0.0)
-    native.scroll(scroll, page, native.Size { w, h })
-    let host = native.text(node(node(db, "reader.reference"), "reader.host"))
-    let heading = native.label(page, native.frame(0.0, 0.0, w - 120.0, 24.0), host, "Inter-SemiBold", 15.0, p.ink)
-    place(heading, 20.0, 16.0, w - 120.0, 24.0)
-    reader_reference_panel(root, page, p, w, h)
-    view
+    place(scroll, 0.0, 48.0, w, list)
+    let tall = std.f64.max(list, y + 6.0)
+    native.scroll(scroll, page, native.Size { w, h: tall })
+    native.Apple.size(page, native.Apple.sel(c"setFrameSize:"), native.Size { w, h: tall })
+    for (part, top, height) in parts {
+        let gap = (inner - bounds(part).w) / 2.0
+        place(part, 20.0 + gap, top, inner - gap * 2.0, height)
+    }
+    if busy { place(ask_spinner(page, p), (w - 16.0) / 2.0, y - 40.0, 16.0, 16.0) }
+    native.Apple.size(native.get(scroll, c"contentView"), native.Apple.sel(c"scrollToPoint:"), native.Size { w: 0.0, h: tall - list })
+    if !note {
+        let half = (inner - 8.0) / 2.0
+        let first = if failed { "Try again" } else if saved { "Saved" } else { "Save" }
+        let a = mac_reference_button(root, view, p, if failed { "preview-retry" } else { "preview-save" }, first, if failed { 246 } else { 248 }, p.segment, p.ink)
+        if !failed && (saved || busy) { native.set(a, c"setEnabled:", native.nil()); alpha(a, native.OPACITY_DISABLED) }
+        place(a, 20.0, h - 48.0, half, 32.0)
+        place(mac_reference_button(root, view, p, "preview-open", "Open", 247, p.ink, p.surface), 28.0 + half, h - 48.0, half, 32.0)
+    }
+    (view, h)
+}
+
+priv fn mac_reference_words(page: native.Obj, mut parts: Vec<(native.Obj, f64, f64)>, y: f64, w: f64, words: str, face: str, size: f64, ink: u64, id: str) -> f64 needs { native.Apple } {
+    let v = native.label(page, native.frame(0.0, 0.0, w, 20.0), words, face, size, ink)
+    native.set(v, c"setMaximumNumberOfLines:", native.nil())
+    native.set(v, c"setLineBreakMode:", native.nil())
+    if !id.is_empty() { native.identify(v, id, words) }
+    let h = std.f64.ceil(native.Apple.cell_size(native.get(v, c"cell"), native.Apple.sel(c"cellSizeForBounds:"), native.frame(0.0, 0.0, w, 10000.0)).h)
+    parts.push((v, y, h))
+    y + h
+}
+
+priv fn mac_reference_button(root: native.Obj, view: native.Obj, p: native.Palette, id: str, title: str, tag: u64, ground: u64, ink: u64) -> native.Obj needs { native.Apple } {
+    let b = native.button(view, native.frame(0.0, 0.0, 100.0, 32.0), title, ground, ink, "Inter-Medium", 13.0)
+    native.action(b, root, c"act:")
+    native.set(b, c"setTag:", native.num(tag))
+    native.identify(b, id, title)
+    b
 }
