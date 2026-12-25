@@ -22,7 +22,10 @@ pub struct StoreError {
 pub service Store {
     /// Newest first, with each book's reading position.
     fn books() -> Vec<books.library.Entry> fails { StoreError }
+    /// The book an agent named, only when the library lists it.
     fn book(id: books.book.BookId) -> books.book.Book fails { StoreError }
+    /// The book of an entry `books` gave, without looking it up again.
+    fn listed(entry: books.library.Entry) -> books.book.Book fails { StoreError }
     /// A book's highlights, in reading order.
     fn highlights(id: books.book.BookId) -> Vec<books.highlights.Highlight> fails { StoreError }
     /// The writer's documents, the one changed last first.
@@ -159,6 +162,19 @@ priv fn read_highlights_readonly(lib_dir: str, id: books.book.BookId) -> Vec<boo
     all
 }
 
+/// The stored book itself. The caller has found `id` in the library's list.
+priv fn read_book_readonly(lib_dir: str, id: books.book.BookId) -> books.book.Book needs { std.sys.Fs } fails { StoreError } {
+    if !is_safe_leaf(id.value) {
+        fail StoreError { kind: .Other, message: "invalid book id" }
+    }
+    let bytes = read_bounded(books.library.book_path(lib_dir, id))?
+    try {
+        books.book.Book.from_json_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail StoreError { kind: .Other, message: "invalid book JSON" }
+    }
+}
+
 /// The data folder the app writes. It is read afresh on every call, so a book added or a page
 /// turned in the app shows at once, and it is never written.
 pub layer Folder(dir: str): Store needs { std.sys.Fs } {
@@ -183,16 +199,11 @@ pub layer Folder(dir: str): Store needs { std.sys.Fs } {
         if !found {
             fail StoreError { kind: .NotFound, message: "No book in the library has the id ${id.value}." }
         }
-        if !is_safe_leaf(id.value) {
-            fail StoreError { kind: .Other, message: "invalid book id" }
-        }
-        let path = books.library.book_path(lib_dir, id)
-        let bytes = read_bounded(path)?
-        try {
-            books.book.Book.from_json_bytes(bytes.view_of())?
-        } catch {
-            std.json.Bad { .. } => fail StoreError { kind: .Other, message: "invalid book JSON" }
-        }
+        read_book_readonly(lib_dir, id)?
+    }
+
+    fn listed(entry: books.library.Entry) -> books.book.Book fails { StoreError } {
+        read_book_readonly(std.path.join(dir, "library"), entry.id)?
     }
 
     fn highlights(id: books.book.BookId) -> Vec<books.highlights.Highlight> fails { StoreError } {
