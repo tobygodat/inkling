@@ -16,11 +16,11 @@ The source is `codex/tob-657-audiobook-narration`, merged here: `books/src/narra
 @derive(Copy, Eq, Show) pub enum Voice { System, Heart, Michael, Bella, Sarah, Fenrir, Inkling }
 @derive(Copy, Eq, Show) pub struct Design { warmth: i32 = 0, brightness: i32 = 0, character: i32 = 0 }
 @derive(Eq, Show) pub struct Take { text: str, voice: Voice, design: Design, pace: f32, gain_db: f32, pause_ms: u32 }
-@derive(Eq, Show) pub enum SpeechError { Missing, Damaged, Offline, Full, Failed { message: str } }
+@derive(Eq, Show) pub enum SpeechError { Missing, Damaged, Offline, Full, Cancelled, Failed { message: str } }
 pub fn take_key(t: Take) -> str              // equal to NarrationTake.key
 pub service Speaker {
     fn installed() -> bool;
-    fn install() fails { SpeechError };      // the pinned pack, checked by SHA-256, staged then moved
+    fn install() fails { SpeechError };      // the pinned pack, checked by SHA-256, staged then moved; goes on from what a broken try left
     fn remove() fails { SpeechError };
     fn speak(t: Take) -> Vec<u8> fails { SpeechError };  // the same WAV as Swift
     fn stop(on: bool);                       // ends the take being made, from any thread; new ones fail until it's false
@@ -63,6 +63,10 @@ Playback asks the commands thread for a recorded take first, and only then has i
 ONNX Runtime is the one library that stays: it is a binary, like Apple's frameworks, reached through its C API.
 Everything Inkling or a crate does around it (pronunciation, tokens, style mixing, mastering, WAV) is Blood.
 The app keeps working, with the system voice, when the pack isn't installed.
+
+A download that breaks keeps what came in `InklingVoices/.installing`, and the next try asks for the rest. Every file is checked whole before it's used.
+One that was added to and turns out wrong is fetched once more from the start. Cancelling, or a full disk, clears the folder.
+`compare/speech/install.py` proves it against a server on this Mac that drops the line, redirects, ignores ranges and lies.
 
 Files on disk match the Swift app's: same folders, names, manifest JSON and hashes. The profile's hash starts with `performance-2`,
 so a book recorded under the older rules, by either app, counts as out of date and is recorded again. Old and new sentences never mix.
@@ -130,3 +134,14 @@ The reader prepares 8 seconds or four takes ahead, not 4 seconds or three, so a 
 compare/narration/run.sh <public-domain.txt> <little-women.txt> <kokoro-v1 folder>   # three recordings, silently, in out/narration
 python3 compare/narration/pauses.py out/narration <public-domain.txt> <little-women.txt>   # the silences in them, by kind
 ```
+
+## What needs a real phone
+
+The simulator and the headless runs can't show these. Listen with the English voices, in a book of a few chapters.
+
+- **Lock screen:** lock while it plays. The title, play, pause, next and previous sentence are right, there and in Control Center.
+- **Calls and alarms:** take a call mid-sentence, then hang up: it goes on. Pause first, take a call, hang up: it stays paused. Try Siri and an alarm too.
+- **Bluetooth:** switch headphones off, or pull them out: it pauses and nothing comes from the speaker. Try their buttons and a car.
+- **Background:** listen locked for ten minutes or more, over a chapter's end, with no gaps. Prepare a book on the charger, lock the phone overnight and see how far it got.
+- **Download:** start the voices, go into a lift or turn on Airplane Mode, then press Download again. It goes on from where it was.
+- **Heat and battery:** an hour at 2×. The first sound after a pause of a few minutes comes in about two seconds.
