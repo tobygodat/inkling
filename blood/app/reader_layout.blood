@@ -304,7 +304,8 @@ priv fn reader_fill_later(root:native.Obj,delay:f64) needs { native.Apple } {
 }
 
 /// Lay out the text above the Mac's page a few milliseconds at a time. Its height was a guess
-/// until now, so hold the line at the top of the page where it is. Scrolling up into it hurries.
+/// until now, so hold the line at the top of the page where it is. Scrolling up into it lays out
+/// a few screens above the page first.
 priv fn reader_fill(root:native.Obj,hurry:bool) needs { native.Apple } {
     let db=store(root)
     let m=node(db,"reader.model")
@@ -321,11 +322,16 @@ priv fn reader_fill(root:native.Obj,hurry:bool) needs { native.Apple } {
     let uptime=native.Apple.sel(c"systemUptime")
     let deadline=native.Apple.d(clock,uptime)+0.002
     let laid=value(m,"reader.laid").to_u64()
-    while laid<near {
+    if hurry {
+        let up=std.f64.max(0.0,std.f64.min(value(m,"reader.near"),value(m,"reader.anchor"))-4000.0).to_u64()
+        near=std.num.max(laid,up)
+        save(m,"reader.near",near.to_f64())
+    }
+    while !hurry && laid<near {
         let next=std.num.min(near,laid+2000)
         reader_ensure_layout(lm,laid,next)
         laid=next
-        if !hurry && native.Apple.d(clock,uptime)>=deadline { break }
+        if native.Apple.d(clock,uptime)>=deadline { break }
     }
     save(m,"reader.laid",laid.to_f64())
     // Changing the text above forgets what was laid out here.
@@ -351,7 +357,7 @@ priv fn reader_fill(root:native.Obj,hurry:bool) needs { native.Apple } {
         save(db,"scrollY",y)
         save(m,"reader.fillY",y)
     }
-    if laid<near { reader_fill_later(root,0.012); return }
+    if laid<near { reader_fill_later(root,if hurry { 0.15 } else { 0.012 }); return }
     save(m,"reader.laid",value(m,"reader.nearEnd"))
     reader_drop(m,"reader.near")
 }
@@ -454,7 +460,7 @@ pub fn reader_scrolled(root:native.Obj) needs { native.Apple,Library } {
             reader_report(db,at,end)
         }
         save(m,"reader.within",within)
-        if !phone && value(m,"reader.near")>0.0 && at.to_f64()<value(m,"reader.near")+1200.0 { reader_fill(root,true) }
+        if !phone && value(m,"reader.near")>0.0 && at.to_f64()<value(m,"reader.near")+2000.0 { reader_fill(root,true) }
     }
     if changed {
         reader_cancel_save(db)
