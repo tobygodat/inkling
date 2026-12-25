@@ -890,7 +890,7 @@ extension PhoneSnapshots {
             usleep(700_000)
             field.tap()
             field.typeText("What is a pond?")
-            let send = spot(app.buttons["ask-send"]), close = spot(app.buttons["ask-close"])
+            let send = spot(app.buttons["ask-send"])
             try film("ask-away") {
                 send.tap()
                 usleep(1_500_000)
@@ -899,7 +899,7 @@ extension PhoneSnapshots {
                 askBtn.tap()
                 XCTAssertTrue(app.otherElements["ask-turn"].waitForExistence(timeout: 40))
                 usleep(500_000)
-                close.tap()
+                spot(app.buttons["ask-close"]).tap()
                 usleep(700_000)
             }
         }
@@ -1174,6 +1174,7 @@ extension PhoneSnapshots {
         try filmReader(app, wanted: wanted, spot: spot, norm: norm, film: film)
         try filmProfile(app, wanted: wanted, data: dataDir, film: film)
         try filmWriting(app, data: dataDir, wanted: wanted, spot: spot, norm: norm, film: film)
+        try filmAsk(app, data: dataDir, wanted: wanted, film: film)
         // Only when named: Ask over a list with the keyboard, turned round halfway each way.
         if wanted.contains("ask-list") {
             try film("ask-list") {
