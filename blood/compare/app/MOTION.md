@@ -23,7 +23,7 @@ Swift line numbers and Blood baseline are from `6889d5c`. The table groups all 1
 | SaveLinkSheet 46,50,100 | Immediate problem replacement | Short problem fade. Mac still has a separate hint. |
 | PageTravel 95, PageStage 187,282 and CarriedTitle 191 | Display link used an approximate time step | Exact damped page step, preserving drag velocity and target reversal. The title flies word by word to where the page draws it, and the bar follows the page. Reduce Motion uses a 0.15 s crossfade. |
 | Navigator 255 | Existing route state and native navigation | Kept route behavior. Dock arrival follows changes to the active slot. |
-| ReaderText 565,679,693,710,743,884,893 | Native scroll, fold and chapter animation | Updated spring timing, additive line fold and presentation-based reversal. Existing chapter layout and cap behavior remain. |
+| ReaderText 565,679,693,710,743,884,893 | Native scroll, fold and chapter animation | Updated spring timing, additive line fold and presentation-based reversal. Existing chapter layout and cap behavior remain. On the Mac a chapter opens at once, as an article does; the page no longer blanks and fades back. |
 | ReaderView 102,158,851,855,922,936,1011,1039,1041 and InkBlot 126 | Existing paper mask, fades and reader controls | Kept the paper wash. Updated related controls and readouts. No new page effect. |
 
 ## Mac
