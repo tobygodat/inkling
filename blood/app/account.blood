@@ -284,6 +284,7 @@ pub fn landed(move job: native.Obj) {
             account_job(root,native.text(node(next,"account.op")),native.text(node(next,"account.input")))
         } else if op == "in" && signed_in(db) { account_job(root,"feeds","") }
         else if value(db,"account.again") > 0.0 { save(db,"account.again",0.0); account_job(root,"sync","") }
+        if value(db,"account.busy") == 0.0 { end_time(db) }
         finish_pull(root)
         refresh(root,false)
         let current = route(root)
@@ -358,7 +359,22 @@ pub fn place_soon(db: native.Obj) needs { native.Apple } {
 pub fn place_now(root: native.Obj) needs { native.Apple, Events, Library } {
     let db = store(root)
     remember(db)
-    if value(db,"account.placeDue") > 0.0 { account_job(root,"sync","") }
+    if value(db,"account.placeDue") == 0.0 { return }
+    account_job(root,"sync","")
+    if !native.phone() || value(db,"account.busy") == 0.0 || value(db,"account.time") != 0.0 { return }
+    // Without time to finish, iOS stops the sync partway and it looks failed on the way back.
+    let ended = native.Apple.auto(native.Apple.paint_block(db,Events.account_time_up()))
+    save(db,"account.time",native.msg_two(native.get(native.Apple.cls(c"UIApplication"),c"sharedApplication"),native.Apple.sel(c"beginBackgroundTaskWithName:expirationHandler:"),native.string("Send reading place"),ended).bits().to_f64())
+}
+priv fn end_time(db: native.Obj) needs { native.Apple } {
+    let task = value(db,"account.time").to_u64()
+    if task == 0 { return }
+    save(db,"account.time",0.0)
+    native.set(native.get(native.Apple.cls(c"UIApplication"),c"sharedApplication"),c"endBackgroundTask:",native.num(task))
+}
+@c_fn("ink_account_time_up")
+pub fn account_time_up(move db: native.Obj) {
+    provide { native.Apple } { end_time(db) }
 }
 priv fn wall() -> f64 needs { native.Apple } {
     native.Apple.d(native.Apple.cls(c"NSDate"),native.Apple.sel(c"timeIntervalSinceReferenceDate"))
