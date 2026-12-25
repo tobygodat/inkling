@@ -175,6 +175,8 @@ pub fn landed(move job: native.Obj) {
         let op = native.text(node(job,"account.op"))
         save(db,"account.busy",0.0)
         save(db,"account.syncing",0.0)
+        if op == "in" { save(db,"account.signingIn",0.0) }
+        if op == "feeds" { save(db,"account.feedsLoading",0.0) }
         let expired = value(job,"account.expired") != 0.0
         save(db,"account.signed",if expired { 0.0 } else { value(job,"account.signed") })
         if node(job,"account.delivery") != native.nil() {
@@ -204,7 +206,7 @@ pub fn landed(move job: native.Obj) {
         }
         if !signed_in(db) {
             if !isolated() { let _ = native.get(node(db,"sources.repairTask"),c"cancel") }
-            for key in ["account.connected","account.token","account.copied","account.agents","account.due","account.sendersFull","account.senderBusy"] { save(db,key,0.0) }
+            for key in ["account.connected","account.token","account.copied","account.agents","account.due","account.sendersFull","account.senderBusy","account.feedsLoading"] { save(db,key,0.0) }
             text(node(db,"settings.readwise-token-field"),native.string(""))
             native.put(db,"account.feeds",native.make(c"NSArray"))
             native.put(db,"account.senders",native.make(c"NSArray"))
@@ -253,7 +255,9 @@ pub fn landed(move job: native.Obj) {
         finish_pull(root)
         refresh(root,false)
         let current = route(root)
-        if current == "account" || current == "profile" || current == "feeds" || current == "newsletters" { redraw(root) }
+        // A passage opens by its place in the list, so its page can't stay behind the shelf.
+        let pages: Vec<str> = ["account","profile","feeds","newsletters","highlights","archive","activity"]
+        if pages.contains(current) { redraw(root) }
     }
 }
 
@@ -261,6 +265,7 @@ pub fn account_job(root: native.Obj, op: str, input: str) needs { native.Apple, 
     let db = store(root)
     if directory(db).is_empty() || (!signed_in(db) && op != "in") { return }
     let deciding = op == "approve" || op == "block"
+    if op == "feeds" { save(db,"account.feedsLoading",1.0) }
     if deciding {
         save(db,"account.senderBusy",1.0)
         save(db,"account.senderDecisions",value(db,"account.senderDecisions")+1.0)
@@ -280,6 +285,7 @@ pub fn account_job(root: native.Obj, op: str, input: str) needs { native.Apple, 
         return
     }
     save(db,"account.busy",1.0)
+    if op == "in" { save(db,"account.signingIn",1.0) }
     save(db,"account.syncing",if op == "sync" { 1.0 } else { 0.0 })
     if op == "sync" { remember(db) }
     let job = native.make(c"NSMutableDictionary")
@@ -351,7 +357,7 @@ pub fn finish_pull(root: native.Obj) needs { native.Apple,Events } {
         if value(db,"sources.busy") > 0.0 { return }
     }
     save(db,"account.pulling",0.0)
-    let _ = native.get(node(db,"account.refresh"),c"endRefreshing")
+    for pull in ["account.refresh","form.pull"] { let _ = native.get(node(db,pull),c"endRefreshing") }
 }
 
 pub fn draft_open(tab: f64,pin: f64,page: f64,writing_page: f64) -> bool {
