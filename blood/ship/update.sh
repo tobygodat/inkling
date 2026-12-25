@@ -86,7 +86,8 @@ P
   version=$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")
   origin="https://$(tailscale status --json | plutil -extract Self.DNSName raw - | sed 's/\.$//'):${INKLING_SHIP_PORT:-10443}"
   (cd "$work" && zip -qry "$site/$build.ipa" Payload)
-  cat > "$site/$build.plist" <<X
+  # Named .xml so the page server sends a type iOS takes.
+  cat > "$site/$build.xml" <<X
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>items</key><array><dict>
@@ -98,10 +99,10 @@ X
   cat > "$site/index.new" <<X
 <!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>$name</title>
 <style>:root{color-scheme:light dark}body{font:17px -apple-system,sans-serif;margin:0;min-height:100svh;display:grid;place-content:center;justify-items:center;gap:1.25rem}h1{font:600 28px ui-serif,serif;margin:0}p{margin:0;opacity:.6;font-size:15px}a{font-weight:600;padding:.8rem 2rem;border-radius:999px;background:CanvasText;color:Canvas;text-decoration:none}</style>
-<h1>$name</h1><a href="itms-services://?action=download-manifest&amp;url=$origin/$build.plist">Install</a><p>$build · ${commit:0:7}</p></html>
+<h1>$name</h1><a href="itms-services://?action=download-manifest&amp;url=$origin/$build.xml">Install</a><p>$build · ${commit:0:7}</p></html>
 X
   mv "$site/index.new" "$site/index.html"
-  find "$site" -type f \( -name '*.ipa' -o -name '*.plist' \) ! -name "$build.*" -delete
+  find "$site" -type f ! -name index.html ! -name "$build.*" -delete
   echo "$run" > "$state/phone"
   echo "$(date '+%F %T') iPhone: ${commit:0:7}, build $build, at $origin"
 fi
