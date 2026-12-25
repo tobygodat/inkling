@@ -1,0 +1,303 @@
+namespace app
+
+/// How the changes reach the page. The draft makes room for them: a word that stays on its line goes on
+/// from where it was, and the lines below come down with it. What is new, and a word that went over to
+/// another line, shows once there is room. It is all done with strips of paper over the page,
+/// which has its final text from the first frame.
+pub const ROOM: f64 = 0.28
+
+/// A stretch of the review's text, and where the same words are in the draft.
+struct Stretch { from: u64,to: u64,draft: Option<u64>,struck: bool }
+
+/// `ends` says where each change stops in the review's text.
+fn stretches(r: core.review.Review, ends: Vec<u64>) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    let (at,draft) = (0u64,0u64)
+    for segment in r.segments() {
+        match segment {
+            .Unchanged(s) => {
+                let n = markup.utf16_len(s)
+                out.push(Stretch { from: at,to: at+n,draft: .Some(draft),struck: false })
+                at += n; draft += n
+            },
+            .Change(c) => {
+                let n = markup.utf16_len(c.removed)
+                if n > 0 { out.push(Stretch { from: at,to: at+n,draft: .Some(draft),struck: true }) }
+                let end = std.num.max(at+n,ends[c.id])
+                if end > at+n { out.push(Stretch { from: at+n,to: end,draft: .None,struck: false }) }
+                at = end; draft += n
+            },
+        }
+    }
+    out
+}
+
+/// Where the first letter from here on that the draft has is in the draft.
+fn drafted(parts: Vec<Stretch>, at: u64) -> Option<u64> {
+    for s in parts { if s.to > at && s.draft is .Some(d) { return .Some(d+std.num.max(at,s.from)-s.from) } }
+    .None
+}
+
+test "every letter of a review is traced to the draft's, or is new" {
+    let r = core.review.Review.new("🌊 crosses teh grain, wich holds","🌊 crosses the grain, which holds it")
+    let ends: Vec<u64> = []
+    let shown = ""
+    for segment in r.segments() {
+        match segment {
+            .Unchanged(s) => shown.push(s),
+            .Change(c) => { shown.push("${c.removed}|${c.added}"); ends.push(markup.utf16_len(shown)) },
+        }
+    }
+    let (at,draft) = (0u64,0u64)
+    for s in stretches(r,ends) {
+        assert s.from == at && s.to > at
+        if s.draft is .Some(d) { assert d == draft; draft += s.to-s.from }
+        at = s.to
+    }
+    assert at == markup.utf16_len(shown) && draft == markup.utf16_len(r.draft)
+}
+
+/// One laid out line of a page, in the page's own points.
+struct Line { part: native.Obj,line: native.Obj,nth: u64,first: u64,from: u64,to: u64,x: f64,y: f64,h: f64,top: f64 }
+
+priv fn page_inset(v: native.Obj) -> native.Size needs { native.Apple } {
+    if !native.phone() { return native.Apple.dimensions(v,native.Apple.sel(c"textContainerOrigin")) }
+    let edges = native.Apple.bounds(v,native.Apple.sel(c"textContainerInset"))
+    native.Size { w: edges.y,h: edges.x }
+}
+
+priv fn part_lines(v: native.Obj, part: native.Obj) -> Vec<Line> needs { native.Apple } {
+    let manager = native.get(v,c"textLayoutManager")
+    let start = native.get(native.get(manager,c"documentRange"),c"location")
+    let first = native.msg_two(manager,native.Apple.sel(c"offsetFromLocation:toLocation:"),start,native.get(native.get(part,c"rangeInElement"),c"location")).bits()
+    let inset = page_inset(v)
+    let frame = native.Apple.bounds(part,native.Apple.sel(c"layoutFragmentFrame"))
+    let lines = native.get(part,c"textLineFragments")
+    let out: Vec<Line> = []
+    for i in 0u64..native.get(lines,c"count").bits() {
+        let line = native.send(lines,c"objectAtIndex:",native.num(i))
+        let r = native.text_range(line,c"characterRange")
+        let box = native.Apple.bounds(line,native.Apple.sel(c"typographicBounds"))
+        out.push(Line { part,line,nth: i,first,from: first+r.location,to: first+r.location+r.length,
+            x: inset.w+frame.x+box.x,y: inset.h+frame.y+box.y,h: box.h,top: inset.h+frame.y })
+    }
+    out
+}
+
+priv fn part_at(v: native.Obj, at: u64) -> native.Obj needs { native.Apple } {
+    let manager = native.get(v,c"textLayoutManager")
+    let start = native.get(native.get(manager,c"documentRange"),c"location")
+    let loc = native.msg_two(manager,native.Apple.sel(c"locationFromLocation:withOffset:"),start,native.num(at))
+    if loc == native.nil() { return loc }
+    let here = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSTextRange"),c"alloc"),c"initWithLocation:",loc))
+    native.set(manager,c"ensureLayoutForRange:",here)
+    native.send(manager,c"textLayoutFragmentForLocation:",loc)
+}
+
+priv fn line_at(v: native.Obj, at: u64) -> Option<Line> needs { native.Apple } {
+    let part = part_at(v,at)
+    if part == native.nil() { return .None }
+    for l in part_lines(v,part) { if at >= l.from && at < l.to { return .Some(l.clone()) } }
+    .None
+}
+
+/// The lines between two heights of a page.
+priv fn lines_between(v: native.Obj, top: f64, bottom: f64) -> Vec<Line> needs { native.Apple } {
+    let manager = native.get(v,c"textLayoutManager")
+    let inset = page_inset(v)
+    let part = native.Apple.at_point(manager,native.Apple.sel(c"textLayoutFragmentForPosition:"),native.Size { w: 0.0,h: std.f64.max(0.0,top-inset.h) })
+    let out: Vec<Line> = []
+    for _ in 0u64..400 {
+        if part == native.nil() { break }
+        let lines = part_lines(v,part)
+        if lines.is_empty() || lines[0].top > bottom { break }
+        let end = lines[lines.len()-1].to
+        for l in lines { if l.y+l.h > top && l.y < bottom { out.push(l.clone()) } }
+        let next = part_at(v,end)
+        if next == part { break }
+        part = next
+    }
+    out
+}
+
+priv fn letter_x(l: Line, at: u64) -> f64 needs { native.Apple } {
+    l.x+native.Apple.character(l.line,native.Apple.sel(c"locationForCharacterAtIndex:"),at-l.first).w
+}
+
+/// The words between two heights of a page on its paper. The caller lets go of it.
+priv fn page_picture(v: native.Obj, lines: Vec<Line>, r: native.Rect, scale: f64, paper: u64) -> native.Obj needs { native.Apple } {
+    let space = native.Apple.device_rgb()
+    defer native.Apple.dispose(space)
+    let ctx = native.Apple.mask(native.nil(),std.f64.ceil(r.w*scale).to_u64(),std.f64.ceil(r.h*scale).to_u64(),8,0,space,1)
+    if ctx == native.nil() { return ctx }
+    defer native.Apple.dispose(ctx)
+    native.Apple.zoom(ctx,scale,scale)
+    native.Apple.ink(ctx,native.get(native.color(paper),c"CGColor"))
+    native.Apple.wash(ctx,native.frame(0.0,0.0,r.w+1.0,r.h+1.0))
+    native.Apple.slide(ctx,0.0,std.f64.ceil(r.h*scale)/scale)
+    native.Apple.zoom(ctx,1.0,-1.0)
+    let inset = page_inset(v)
+    let drawn = native.nil()
+    for l in lines {
+        if l.part == drawn { continue }
+        drawn = l.part
+        let at = native.Apple.bounds(l.part,native.Apple.sel(c"layoutFragmentFrame"))
+        native.Apple.draw_fragment(l.part,native.Apple.sel(c"drawAtPoint:inContext:"),native.Size { w: inset.w+at.x-r.x,h: inset.h+at.y-r.y },ctx)
+    }
+    native.Apple.painted(ctx)
+}
+
+/// Pictures of the two pages, and the sheet that strips of them are laid on. Everything is in the pages' points.
+struct Strips { sheet: native.Obj,area: native.Rect,scale: f64 }
+struct Shot { picture: native.Obj,held: native.Rect }
+
+fn Strips.pixel(s: Strips, v: f64) -> f64 { std.f64.floor(v*s.scale+0.5)/s.scale }
+
+/// Whole lines, in whole pixels.
+fn Strips.held(s: Strips, lines: Vec<Line>, w: f64) -> native.Rect {
+    if lines.is_empty() { return native.frame(0.0,0.0,w,0.0) }
+    let top = std.f64.floor(lines[0].y)-1.0
+    let end = lines[lines.len()-1]
+    native.frame(0.0,top,w,std.f64.ceil(end.y+end.h)+1.0-top)
+}
+
+/// Lay `r` of a page at `x` and `y`. It comes there from `dx` and `dy` away.
+/// What comes or goes lies `under` the words that move past it.
+priv fn Strips.lay(s: Strips, shot: Shot, r: native.Rect, x: f64, y: f64, dx: f64, dy: f64, under: bool) -> native.Obj needs { native.Apple } {
+    let (left,top) = (s.pixel(r.x),s.pixel(r.y))
+    let (w,h) = (s.pixel(std.f64.min(shot.held.w,r.x+r.w))-left,s.pixel(r.y+r.h)-top)
+    if shot.picture == native.nil() || w <= 0.0 || h <= 0.0 || r.y < shot.held.y || r.y+r.h > shot.held.y+shot.held.h { return native.nil() }
+    let cut = native.Apple.crop(shot.picture,native.frame((left-shot.held.x)*s.scale,(top-shot.held.y)*s.scale,w*s.scale,h*s.scale))
+    if cut == native.nil() { return cut }
+    let layer = native.make(c"CALayer")
+    native.set(layer,c"setContents:",cut)
+    native.Apple.dispose(cut)
+    let down = s.pixel(y)-s.area.y
+    let _ = native.Apple.rect(layer,native.Apple.sel(c"setFrame:"),native.frame(s.pixel(x),if native.phone() { down } else { s.area.h-down-h },w,h))
+    if under { let _ = native.msg_two(s.sheet,native.Apple.sel(c"insertSublayer:atIndex:"),layer,native.nil()) }
+    else { native.set(s.sheet,c"addSublayer:",layer) }
+    native.settle(layer,"position.x",dx,ROOM)
+    native.settle(layer,"position.y",if native.phone() { dy } else { -dy },ROOM)
+    layer
+}
+
+/// Paper over a part of the page, deaf to touches, gone after a while.
+priv fn paper_over(view: native.Obj, r: native.Rect, paper: u64) -> native.Obj needs { native.Apple } {
+    let host = if native.phone() { native.view(.Box,r) } else { pass_box(view,r) }
+    if native.phone() {
+        native.set(host,c"setUserInteractionEnabled:",native.nil())
+        native.set(host,c"setAccessibilityElementsHidden:",native.num(1))
+        native.set(host,c"setClipsToBounds:",native.num(1))
+        native.add(view,host)
+    } else { native.set(host,c"setAccessibilityHidden:",native.num(1)) }
+    let layer = native.get(host,c"layer")
+    native.set(layer,c"setMasksToBounds:",native.num(1))
+    native.set(layer,c"setBackgroundColor:",native.get(native.color(paper),c"CGColor"))
+    host
+}
+
+/// A decision, or another review, takes the page as it is.
+pub fn review_arrived(db: native.Obj) needs { native.Apple } {
+    let host = node(db,"review.arrival")
+    if host == native.nil() { return }
+    let _ = native.get(host,c"removeFromSuperview")
+    forget(db,"review.arrival")
+}
+
+/// The review has just been set in `view`, over the draft in `editor`. They are scrolled down by `to` and `from`.
+/// Gives how far each change still has to come down with its paragraph.
+pub fn review_arrive(db: native.Obj, view: native.Obj, editor: native.Obj, r: core.review.Review, ends: Vec<u64>, from: f64, to: f64, h: f64, paper: u64) -> Vec<f64> needs { native.Apple } {
+    let w = bounds(view).w
+    let shift = to-from
+    let falls: Vec<f64> = []
+    for _ in r.changes { falls.push(0.0) }
+    let lines = lines_between(view,to,to+h)
+    let parts = stretches(r,ends)
+    if lines.is_empty() || parts.is_empty() || w*h < 1.0 { return falls }
+    let away = std.f64.abs(shift) > h
+    if value(db,"reduced") != 0.0 || away {
+        // The old page goes at once. The new one fades in from the first line that is not the same.
+        let top = to
+        if std.f64.abs(shift) < 1.0 {
+            let same = if parts[0].draft is .Some(_) && !parts[0].struck { parts[0].to } else { 0 }
+            top = to+h
+            for l in lines { if l.to > same { top = l.y; break } }
+        }
+        let host = paper_over(view,native.frame(0.0,top,w,std.f64.max(0.0,to+h-top)),paper)
+        native.put(db,"review.arrival",host)
+        paper_goes(host)
+        native.settle(native.get(host,c"layer"),"opacity",1.0,0.20)
+        return falls
+    }
+    let area = native.frame(0.0,to,w,h)
+    let host = paper_over(view,area,paper)
+    native.put(db,"review.arrival",host)
+    let s = Strips { sheet: native.get(host,c"layer"),area,
+        scale: if native.phone() { native.Apple.d(native.get(native.Apple.cls(c"UIScreen"),c"mainScreen"),native.Apple.sel(c"scale")) } else { native.Apple.d(native.get(view,c"window"),native.Apple.sel(c"backingScaleFactor")) } }
+    let before = lines_between(editor,from,from+h)
+    let page = Shot { picture: page_picture(view,lines,s.held(lines,w),s.scale,paper),held: s.held(lines,w) }
+    let draft = Shot { picture: page_picture(editor,before,s.held(before,w),s.scale,paper),held: s.held(before,w) }
+    defer { for shot in [page.picture,draft.picture] { if shot != native.nil() { native.Apple.dispose(shot) } } }
+    let string = native.get(native.get(view,c"textStorage"),c"string")
+    let (paragraph,fall) = (native.nil(),0.0f64)
+    let n = 0u64
+    for l in lines {
+        if l.part != paragraph {
+            // A paragraph comes down as one, by as much as the first of its words that the draft has.
+            paragraph = l.part
+            if drafted(parts,l.from) is .Some(at) { if line_at(editor,at) is .Some(o) { fall = o.top-l.top+shift } }
+            for c in r.changes { if ends[c.id] > l.first { falls[c.id] = fall } }
+        }
+        // What stands in the margin is the paragraph's.
+        let _ = s.lay(page,native.frame(0.0,l.y,l.x,l.h),0.0,l.y,0.0,fall,false)
+        let at = l.from
+        while at < l.to && n < parts.len() {
+            let part = parts[n]
+            if part.to <= at { n += 1; continue }
+            let end = std.num.min(part.to,l.to)
+            let x = letter_x(l,at)
+            let old: Option<Line> = .None
+            let there = 0u64
+            if part.draft is .Some(d) { there = d+at-part.from; old = line_at(editor,there) }
+            // As far as the draft's own line went.
+            if old is .Some(o) { end = std.num.min(end,at+o.to-there) }
+            // The last on its line has the rest of it, but not to cover words that are only now leaving.
+            let last = end == l.to && !(old is .Some(o) && o.to > there+end-at)
+            // A space alone would only be seen as a gap crossing them.
+            let said = native.Apple.substring(string,native.Apple.sel(c"substringWithRange:"),native.Range { location: at,length: end-at })
+            if old is .Some(_) && !part.struck && core.words.trim(native.text(said)).is_empty() { at = end; continue }
+            let words = native.frame(x,l.y,(if last { w } else { letter_x(l,end) })-x,l.h)
+            at = end
+            let .Some(o) = old else { review_late(s.lay(page,words,x,l.y,0.0,fall,true)); continue }
+            let was = native.frame(letter_x(o,there),o.y,words.w,o.h)
+            let (dx,dy) = (was.x-x,o.y-l.y+shift)
+            if o.nth != l.nth && std.f64.abs(dx) >= 1.0 {
+                // Over to another line. It leaves the one and shows on the other.
+                review_leaves(s.lay(draft,was,was.x,o.y+shift-fall,0.0,fall,true),0.10)
+                review_late(s.lay(page,words,x,l.y,0.0,fall,true))
+                continue
+            }
+            let _ = s.lay(page,words,x,l.y,dx,dy,false)
+            // The same words in the same place, so the mark is all that is seen to come.
+            if part.struck { review_leaves(s.lay(draft,was,x,l.y,dx,dy,false),0.20) }
+        }
+    }
+    // The page under it is the same by now.
+    paper_goes(host)
+    native.hold(s.sheet,"opacity",1.0,0.45)
+    falls
+}
+
+priv fn paper_goes(host: native.Obj) needs { native.Apple } {
+    alpha(host,0.0)
+    native.Apple.later(host,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),2.0)
+}
+
+priv fn review_leaves(layer: native.Obj, seconds: f64) needs { native.Apple } {
+    if layer == native.nil() { return }
+    native.Apple.float_value(layer,native.Apple.sel(c"setOpacity:"),0.0f32)
+    native.linger(layer,"opacity",1.0,0.0,seconds)
+}
+
+/// It waits for the room it needs.
+pub fn review_late(layer: native.Obj) needs { native.Apple } { if layer != native.nil() { native.linger(layer,"opacity",-1.0,0.11,0.15) } }
