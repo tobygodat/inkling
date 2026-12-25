@@ -554,7 +554,7 @@ extension PhoneSnapshots {
 
         // Open Walden in Library once for clips 9, 10, 11, 12, 13.
         let needsWalden = !wanted.isDisjoint(with: [
-            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "ask-caught", "tab-away-reader", "listen", "listen-middle", "voice-sheet", "voice-turns", "ask-stop", "book-exits",
+            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "ask-caught", "ask-long", "ask-back", "ask-away", "ask-select", "tab-away-reader", "listen", "listen-middle", "voice-sheet", "voice-turns", "ask-stop", "book-exits",
         ])
         if needsWalden {
             tabLibrary.tap()
@@ -667,6 +667,98 @@ extension PhoneSnapshots {
                 usleep(500_000)
             }
             XCTAssertTrue(app.otherElements["ask-panel"].waitForNonExistence(timeout: 5))
+        }
+
+        // Only when named, with INKLING_FAKE_ANSWER: an answer that scrolls, followed, then read back while it comes.
+        if wanted.contains("ask-long") {
+            askBtn.tap()
+            let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            usleep(700_000)
+            field.tap()
+            field.typeText("What does Walden say about simplicity?")
+            let send = spot(app.buttons["ask-send"])
+            let (from, to) = (CGPoint(x: 200, y: 520), CGPoint(x: 200, y: 690))
+            try film("ask-long") {
+                send.tap()
+                usleep(12_000_000)
+                Finger.send([.drag([(from, 0), (from, 0.05), (to, 0.3), (to, 0.4)])], in: self)
+                XCTAssertTrue(app.buttons["citation-1"].waitForExistence(timeout: 20))
+                usleep(900_000)
+                // Finished and still read back, it stays through the keyboard's refresh and a drag that puts it away.
+                Finger.send([.tap(CGPoint(x: 200, y: app.frame.height - 115), at: 0)], in: self)
+                usleep(1_200_000)
+                Finger.send([.drag([(CGPoint(x: 200, y: 330), 0), (CGPoint(x: 200, y: 330), 0.05), (CGPoint(x: 200, y: 370), 0.4), (CGPoint(x: 200, y: 370), 0.9)])], in: self)
+                usleep(900_000)
+            }
+            app.buttons["ask-close"].tap()
+            usleep(700_000)
+        }
+        // Only when named: back into the question as soon as it is sent.
+        if wanted.contains("ask-back") {
+            askBtn.tap()
+            let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            usleep(700_000)
+            field.tap()
+            field.typeText("What is a pond?")
+            let send = app.buttons["ask-send"].frame
+            // Where the empty field is once the keyboard has gone.
+            let back = CGPoint(x: 200, y: app.frame.height - 115)
+            try film("ask-back") {
+                Finger.taps([CGPoint(x: send.midX, y: send.midY), back], apart: 0.35, in: self)
+                usleep(1_500_000)
+            }
+            app.buttons["ask-close"].tap()
+            usleep(700_000)
+        }
+
+        // Only when named, with INKLING_FAKE_DELAY_MS=600: Ask closed on an answer that is still coming.
+        if wanted.contains("ask-away") {
+            askBtn.tap()
+            let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            usleep(700_000)
+            field.tap()
+            field.typeText("What is a pond?")
+            let send = spot(app.buttons["ask-send"]), close = spot(app.buttons["ask-close"])
+            try film("ask-away") {
+                send.tap()
+                usleep(1_500_000)
+                spot(app.buttons["ask-close"]).tap()
+                usleep(2_500_000)
+                askBtn.tap()
+                XCTAssertTrue(app.otherElements["ask-turn"].waitForExistence(timeout: 40))
+                usleep(500_000)
+                close.tap()
+                usleep(700_000)
+            }
+        }
+        // Only when named, with a slow INKLING_FAKE_ANSWER: words chosen while the answer comes stay chosen, and copy.
+        if wanted.contains("ask-select") {
+            askBtn.tap()
+            let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            usleep(700_000)
+            field.tap()
+            field.typeText("What does Walden say about simplicity?")
+            let send = spot(app.buttons["ask-send"])
+            try film("ask-select") {
+                send.tap()
+                usleep(3_000_000)
+                let answer = app.otherElements["ask-pending"].textViews.firstMatch
+                XCTAssertTrue(answer.exists)
+                answer.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 60, dy: 12)).press(forDuration: 0.8)
+                let copy = app.menuItems["Copy"].firstMatch
+                XCTAssertTrue(copy.waitForExistence(timeout: 4), "A held word offers Copy")
+                XCTAssertTrue(app.otherElements["ask-pending"].waitForNonExistence(timeout: 40))
+                usleep(700_000)
+                XCTAssertTrue(copy.isHittable, "The selection outlives the rest of the answer")
+                copy.tap()
+                usleep(700_000)
+                app.buttons["ask-close"].tap()
+                usleep(900_000)
+            }
         }
 
         // 13. Tab away from the reader and back.
@@ -1164,6 +1256,7 @@ extension PhoneSnapshots {
             "INKLING_DEMO": env["INKLING_DEMO"] ?? "",
             "INKLING_FIXTURES": env["INKLING_FIXTURES"] ?? "",
         ]
+        if let answer = env["INKLING_FAKE_ANSWER"], !answer.isEmpty { app.launchEnvironment["INKLING_FAKE_ANSWER"] = answer }
         app.launch()
         return app
     }

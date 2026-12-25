@@ -14,13 +14,58 @@ pub fn reader_hold(db:native.Obj) needs { native.Apple } {
     native.put(db,"reader.held",shot)
 }
 
+/// Laying out a long book down to the reader's line takes a quarter of a second. Set the paragraphs
+/// around it on their own and show those over the old page, where the whole text will land.
+pub fn reader_nearby(db:native.Obj,m:native.Obj,at:u64,within:f64) needs { native.Apple } {
+    let shot=node(db,"reader.held")
+    let text=node(m,"reader.text")
+    let len=native.get(text,c"length").bits()
+    if shot==native.nil() || at<16000 || at>=len { return }
+    let near=native.Range { location:at-1500,length:std.num.min(len-at,4500u64)+1500 }
+    let r=native.Apple.range_for(native.get(text,c"string"),native.Apple.sel(c"paragraphRangeForRange:"),near)
+    if r.length>24000 { return }
+    let view=node(db,"reader")
+    let page=native.send(native.Apple.cls(c"UITextView"),c"textViewUsingTextLayoutManager:",native.num(1))
+    native.set(page,c"setContentInsetAdjustmentBehavior:",native.num(2))
+    native.set(page,c"setLinkTextAttributes:",native.make(c"NSDictionary"))
+    native.set(page,c"setBackgroundColor:",native.get(view,c"backgroundColor"))
+    native.set(page,c"setUserInteractionEnabled:",native.nil())
+    native.set(page,c"setAccessibilityElementsHidden:",native.num(1))
+    let _=native.Apple.scalar(native.get(page,c"textContainer"),native.Apple.sel(c"setLineFragmentPadding:"),0.0)
+    let _=native.Apple.rect(page,native.Apple.sel(c"setTextContainerInset:"),native.Apple.bounds(view,native.Apple.sel(c"textContainerInset")))
+    let frame=frame_of(view)
+    place(page,frame.x,frame.y,frame.w,frame.h)
+    native.set(page,c"setAttributedText:",native.Apple.substring(text,native.Apple.sel(c"attributedSubstringFromRange:"),r))
+    let _=native.get(page,c"layoutIfNeeded")
+    let lm=native.get(page,c"textLayoutManager")
+    native.set(lm,c"ensureLayoutForRange:",native.get(lm,c"documentRange"))
+    let _=native.get(page,c"layoutIfNeeded")
+    let y=reader_top(lm,at-r.location,within)
+    if r.location+r.length>=len {
+        let (last,_)=reader_landing(y,native.Apple.dimensions(page,native.Apple.sel(c"contentSize")).h,frame.h)
+        y=last
+    }
+    native.Apple.size(page,native.Apple.sel(c"setContentOffset:"),native.Size { w:0.0,h:y })
+    let _=native.msg_two(native.get(shot,c"superview"),native.Apple.sel(c"insertSubview:aboveSubview:"),page,shot)
+    let _=native.get(shot,c"removeFromSuperview")
+    native.put(db,"reader.held",page)
+    reader_step_values(db)
+}
+
 /// The new text replaces the picture at once: two texts fading through each other blur.
 pub fn reader_release(db:native.Obj) needs { native.Apple } {
     let shot=node(db,"reader.held")
     if shot==native.nil() { return }
     let _=native.get(shot,c"removeFromSuperview")
     reader_drop(db,"reader.held")
-    for i in 0u64..2 { native.set(node(db,"reader.stepValue$i"),c"setText:",native.string(reader_step_value(db,i,""))) }
+    reader_step_values(db)
+}
+
+priv fn reader_step_values(db:native.Obj) needs { native.Apple } {
+    let m=node(db,"reader.model")
+    if m==native.nil() { return }
+    let type=native.typography(value(m,"reader.size"),value(m,"reader.spacing"),true)
+    for i in 0u64..2 { native.set(node(db,"reader.stepValue$i"),c"setText:",native.string(reader_measurement(type,i==1))) }
 }
 
 /// The size or line height the page is set in. A step shows its number with the text it asked for.
@@ -58,21 +103,11 @@ pub fn reader_soak(db:native.Obj,layer:native.Obj,page:native.Rect,reduced:bool)
     native.soak(layer,page,reach,node(db,"reader.blotLanded"),node(db,"reader.blotSpread"),reduced)
 }
 
-/// The clock is drawn over the wash and takes iOS 0.3 s to turn, so it starts before the ink arrives.
-pub fn reader_wash_chrome(root:native.Obj,token:native.Obj) needs { native.Apple } {
-    let db=store(root)
-    if value(db,"reader.washChrome")!=1.0 { return }
-    if token!=native.nil() && token!=node(db,"reader.washToken") { return }
-    save(db,"reader.washChrome",0.0)
-    reader_status_style(root)
-}
-
 pub fn reader_wash_end(root:native.Obj,snapshot:native.Obj) needs { native.Apple } {
     let db=store(root)
     let _=native.get(snapshot,c"removeFromSuperview")
     if snapshot==node(db,"reader.washSnap") {
         reader_drop(db,"reader.washSnap")
-        reader_wash_chrome(root,native.nil())
     }
 }
 
@@ -82,7 +117,6 @@ pub fn reader_wash_hurry(root:native.Obj) needs { native.Apple } {
     let snap=node(db,"reader.washSnap")
     if snap==native.nil() { return }
     reader_drop(db,"reader.washSnap")
-    reader_wash_chrome(root,native.nil())
     alpha(snap,0.0)
     native.settle(native.get(snap,c"layer"),"opacity",1.0,native.INKLINGMOTION_TOUCHSPRING)
     native.Apple.later(snap,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.22)
