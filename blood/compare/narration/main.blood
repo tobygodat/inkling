@@ -1,13 +1,16 @@
 /// Records a book the way the app does, then plays it back the way the reader does and keeps what
 /// it would have played. The voice files are moved away in between, so nothing can be made again.
 /// With `live` it listens to the second chapter without recording first, as someone who opens a long
-/// book and presses Listen does.
+/// book and presses Listen does. With `skip` it changes its mind 0.3 s into each sentence and says how
+/// long the next one took to come, over the model already loaded.
 namespace narrationproof
 
 priv fn say(line: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out("$line\n")? } }
 
-priv fn wait() needs { native.Apple } {
-    let until = native.Apple.scalar(native.Apple.cls(c"NSDate"), native.Apple.sel(c"dateWithTimeIntervalSinceNow:"), 0.1)
+priv fn wait() needs { native.Apple } { rest(0.1) }
+
+priv fn rest(seconds: f64) needs { native.Apple } {
+    let until = native.Apple.scalar(native.Apple.cls(c"NSDate"), native.Apple.sel(c"dateWithTimeIntervalSinceNow:"), seconds)
     native.set(native.get(native.Apple.cls(c"NSRunLoop"), c"mainRunLoop"), c"runUntilDate:", until)
 }
 
@@ -17,8 +20,9 @@ pub fn main() -> u8 {
         defer native.Apple.pop(pool)
         let args = std.os.args()
         let data = std.sys.Env.var("INKLING_DATA_DIR") ?? ""
-        if args.len() < 3 || data.is_empty() { say("usage: INKLING_DATA_DIR=<temp> narration <book.epub> <out.wav> plain|cast [live]"); return 2 }
-        let live = args.len() > 3 && args[3] == "live"
+        if args.len() < 3 || data.is_empty() { say("usage: INKLING_DATA_DIR=<temp> narration <book.epub> <out.wav> plain|cast [live|skip]"); return 2 }
+        let skip = args.len() > 3 && args[3] == "skip"
+        let live = skip || (args.len() > 3 && args[3] == "live")
         let dir = "$data/library"
         let id = try {
             let prepared = provide { importing.Pdf } { books.library.prepare(dir, args[0]) ?? return 3 }
@@ -87,10 +91,27 @@ pub fn main() -> u8 {
             native.put(job, "fingerprint", native.string(print))
             say("${speech.voice_id(seg.take.voice)}\t${seg.spoken}\t${seg.take.pause_ms}")
             native.set(jobs, c"addObject:", job)
-            app.voice_request_take(job)
+            if !skip { app.voice_request_take(job) }
             at = seg.range.location + seg.range.length
         }
         let count = app.voice_count(jobs)
+        if skip {
+            let ms: Vec<u64> = []
+            for i in 0u64..9 {
+                if i * 2 + 1 >= count { break }
+                app.voice_request_take(app.voice_at(jobs, i * 2))
+                rest(if i == 0 { 4.0 } else { 0.3 })
+                let pressed = std.sys.Clock.now()
+                app.voice_forget_takes("synthesize")
+                let wanted = app.voice_at(jobs, i * 2 + 1)
+                app.voice_request_take(wanted)
+                while app.node(wanted, "player") == native.nil() && app.node(wanted, "error") == native.nil() { rest(0.005) }
+                if app.node(wanted, "error") != native.nil() { return 8 }
+                if i > 0 { ms.push((std.sys.Clock.now() - pressed) / 1000000) }
+            }
+            for t in ms.view_of() { say("$t ms") }
+            return 0
+        }
         for _ in 0u64..1200 {
             let last = app.voice_at(jobs, count - 1)
             if app.node(last, "player") != native.nil() || app.node(last, "error") != native.nil() { break }
