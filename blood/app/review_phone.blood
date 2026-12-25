@@ -87,6 +87,11 @@ priv fn scroll_to(v: native.Obj, o: native.Size) needs { native.Apple } { native
 
 const SHEET_PARTS: [str; 8] = ["review.choices","review.b7","review.count","review.b4","review.b5","review.b6","review.b1","review.b2"]
 
+/// Undo is clear rather than hidden while there is nothing to undo, so it can fade.
+priv fn in_sheet(v: native.Obj) -> bool needs { native.Apple } {
+    native.get(v,c"isHidden").bits()&1 == 0 && native.Apple.d(v,native.Apple.sel(c"alpha")) > 0.0
+}
+
 pub fn phone_review(root: native.Obj, p: native.Palette, state: f64, previous: f64) needs { native.Apple } {
     let db = store(root)
     let panel = node(db,"review.panel")
@@ -111,7 +116,7 @@ pub fn phone_review(root: native.Obj, p: native.Palette, state: f64, previous: f
     let r = unpack_review(native.text(node(db,"review.session")))
     // Where each part was, or -1 for one that wasn't there.
     let was: Vec<f64> = []
-    for key in SHEET_PARTS { let v = node(db,key); was.push(if native.get(v,c"isHidden").bits()&1 != 0 { -1.0 } else { frame_of(v).y }) }
+    for key in SHEET_PARTS { let v = node(db,key); was.push(if !in_sheet(v) { -1.0 } else { frame_of(v).y }) }
     if state == 2.0 && r is .Some(review) {
         let tall = phone_review_sheet(root,review,w,p)
         y = dock+60.0-tall
@@ -124,6 +129,13 @@ pub fn phone_review(root: native.Obj, p: native.Palette, state: f64, previous: f
     place(rule,0.0,0.0,w,0.5)
     // Its paper goes on past the foot of the screen.
     place(panel,0.0,y,w,1000.0)
+    // The bar comes down on top of the keyboard, whole. It would show through the keys otherwise.
+    let layer = native.get(panel,c"layer")
+    let fall = value(db,"ask.fall")
+    if previous == 0.0 && value(db,"motion.composing") != 0.0 && fall > 0.0 && node(db,"ask.curve") != native.nil() {
+        native.ride(layer,"position.y",-fall,node(db,"ask.curve"))
+        save(db,"review.rode",native.Apple.media_time())
+    }
     if still { return }
     // Back from another tab, it is part of the page.
     if value(db,"motion.slot") != 2.0 { return }
@@ -131,12 +143,18 @@ pub fn phone_review(root: native.Obj, p: native.Palette, state: f64, previous: f
         let grown = old.y-y
         if state != 2.0 || grown == 0.0 { return }
         // Its top edge glides, and the arrows and answers don't move on the glass.
-        native.settle(native.get(panel,c"layer"),"position.y",grown,0.30)
+        native.land(layer,"position.y",grown,0.20)
         for i in 0u64..SHEET_PARTS.len() {
             let v = node(db,SHEET_PARTS[i])
-            if native.get(v,c"isHidden").bits()&1 != 0 { continue }
+            let here = in_sheet(v)
+            if native.get(v,c"isHidden").bits()&1 != 0 || (!here && was[i] < 0.0) { continue }
             let layer = native.get(v,c"layer")
-            native.settle(layer,"position.y",if was[i] < 0.0 { -grown } else { was[i]-frame_of(v).y },0.30)
+            native.land(layer,"position.y",if was[i] < 0.0 { -grown } else { was[i]-frame_of(v).y },0.20)
+            // Undo goes where it is, before the heading comes down over its place.
+            if !here {
+                let _ = native.Apple.scalar(layer,native.Apple.sel(c"setZPosition:"),-1.0)
+                native.linger(layer,"opacity",1.0,0.01,0.07)
+            }
             // What is new comes in behind the heading as it clears the place.
             if was[i] < 0.0 {
                 let _ = native.Apple.scalar(layer,native.Apple.sel(c"setZPosition:"),-1.0)
@@ -145,9 +163,11 @@ pub fn phone_review(root: native.Obj, p: native.Palette, state: f64, previous: f
         }
         return
     }
+    // An answer that comes at once is still under Ask's sheet, over the keys.
+    if previous == 1.0 && state == 2.0 && native.Apple.media_time()-value(db,"review.rode") < 0.10 { return }
     // Ask's sheet leaves over this one, which is at its place when it is uncovered.
     if previous == 0.0 && value(db,"motion.composing") != 0.0 { return }
-    native.settle(native.get(panel,c"layer"),"position.y",(if previous == 0.0 { dock } else { old.y })-y,0.30)
+    native.settle(layer,"position.y",(if previous == 0.0 { dock } else { old.y })-y,0.30)
 }
 
 priv fn phone_review_head(db: native.Obj, w: f64, p: native.Palette, waiting: bool) needs { native.Apple } {
@@ -215,9 +235,11 @@ priv fn phone_review_sheet(root: native.Obj, r: core.review.Review, w: f64, p: n
     review_choices(root,c,16.0,y,w-32.0,p)
     if c.more > 0 { y += 52.0 }
     let undo = node(db,"review.b7")
-    hidden(undo,c.decision == .Pending)
+    let undoing = c.decision != .Pending
+    alpha(undo,if undoing { 1.0 } else { 0.0 })
     native.fill(undo,p.ground,0.0)
-    place(undo,16.0,y,w-32.0,44.0)
+    // Closing, the sheet is a row lower, and Undo stays where it was on the glass.
+    place(undo,16.0,if undoing { y } else { y-44.0 },w-32.0,44.0)
     if c.decision != .Pending { y += 44.0 }
     let count = node(db,"review.count")
     style(count,"Inter-Medium",sheet_size(13.0,false),p.muted)
