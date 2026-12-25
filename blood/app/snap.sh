@@ -36,6 +36,9 @@ mac)
   ./build.sh mac
   binary=out/mac/Inkling.app/Contents/MacOS/Inkling
   timeout 60 "$binary"
+  # Presses every control and opens Ask, which the stills above don't.
+  mkdir "$temp/panel"
+  INKLING_PANEL_PROOF=1 INKLING_DATA_DIR="$temp/panel" timeout 60 "$binary"
   if [[ ${2:-} == stress ]]; then
     export INKLING_CYCLES=1000
     NSZombieEnabled=YES timeout 180 "$binary"

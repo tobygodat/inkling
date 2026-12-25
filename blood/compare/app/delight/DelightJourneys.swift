@@ -486,6 +486,51 @@ extension PhoneSnapshots {
             XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
         }
 
+        // Only when named: a draft opened, swiped and let go, swiped away, and opened with Back tapped at once.
+        if wanted.contains("writing-swipe") {
+            tabWriting.tap()
+            usleep(700_000)
+            let draft = norm(0.4, 0.26), from = norm(0.03, 0.55)
+            try film("writing-swipe") {
+                draft.tap()
+                usleep(900_000)
+                from.press(forDuration: 0.02, thenDragTo: norm(0.34, 0.55), withVelocity: 500, thenHoldForDuration: 0.12)
+                usleep(700_000)
+                from.press(forDuration: 0.02, thenDragTo: norm(0.6, 0.55), withVelocity: 900, thenHoldForDuration: 0)
+                usleep(900_000)
+                draft.tap()
+                usleep(900_000)
+                norm(0.09, 0.105).tap()
+                usleep(900_000)
+                draft.tap()
+                usleep(900_000)
+                // The same with the keyboard up.
+                norm(0.5, 0.4).tap()
+                usleep(1_200_000)
+                from.press(forDuration: 0.02, thenDragTo: norm(0.6, 0.55), withVelocity: 900, thenHoldForDuration: 0)
+                usleep(1_200_000)
+            }
+            tabInbox.tap()
+            usleep(500_000)
+        }
+        // Only when named: rows and Back tapped before a page has landed.
+        if wanted.contains("open-fast") {
+            let row1 = spot(walking), row2 = spot(row(app, "An Apology for Idlers")), back = norm(0.09, 0.105)
+            try film("open-fast") {
+                row1.tap(); back.tap()
+                usleep(800_000)
+                row2.tap(); norm(0.03, 0.55).press(forDuration: 0, thenDragTo: norm(0.6, 0.55), withVelocity: 1200, thenHoldForDuration: 0)
+                usleep(800_000)
+                row1.doubleTap()
+                usleep(800_000)
+                back.tap(); row2.tap()
+                usleep(900_000)
+                back.tap()
+                usleep(700_000)
+            }
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+
         // 8. Reader scroll folding and unfolding the bars.
         if wanted.contains("reader-scroll-bars") {
             let apology = row(app, "An Apology for Idlers")
