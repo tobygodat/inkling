@@ -513,6 +513,49 @@ extension PhoneSnapshots {
             tabInbox.tap()
             usleep(500_000)
         }
+        // Only when named: a second finger does something while the first still holds a page, the filters or a sheet.
+        func at(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
+        if wanted.contains("hold-page") {
+            walking.tap()
+            XCTAssertTrue(app.buttons["appearance"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+            usleep(600_000)
+            try film("hold-page") {
+                // Off the edge and back in one drag, then let go at home.
+                Finger.send([.drag([(at(12, 480), 0), (at(12, 480), 0.05), (at(401, 480), 0.4), (at(401, 480), 0.6), (at(60, 480), 1.0), (at(60, 480), 1.2)])], in: self)
+                usleep(700_000)
+                // Library tapped while the page is held halfway.
+                Finger.send([.drag([(at(12, 480), 0), (at(12, 480), 0.05), (at(200, 480), 0.35), (at(200, 480), 0.9), (at(120, 480), 1.2), (at(120, 480), 1.4)]),
+                             .tap(tabLibrary.screenPoint, at: 0.7)], in: self)
+                usleep(900_000)
+            }
+            XCTAssertTrue(row(app, "Walden").wait(for: \.isHittable, toEqual: true, timeout: 5), "Library's own list, with no page over it")
+            tabInbox.tap()
+            usleep(500_000)
+            if !walking.isHittable { norm(0.09, 0.105).tap() }
+        }
+        if wanted.contains("hold-filter") {
+            tabLibrary.tap()
+            usleep(700_000)
+            try film("hold-filter") {
+                let y = app.buttons["Reading"].firstMatch.frame.midY
+                Finger.send([.drag([(at(80, y), 0), (at(80, y), 0.05), (at(125, y), 0.35), (at(125, y), 0.9), (at(150, y), 1.2), (at(150, y), 1.4)]),
+                             .tap(tabInbox.screenPoint, at: 0.7)], in: self)
+                usleep(900_000)
+            }
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5), "Inbox's rows take a tap")
+        }
+        if wanted.contains("hold-sheet") {
+            app.navigationBars.buttons["add"].tap()
+            XCTAssertTrue(app.buttons["cancel"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+            usleep(700_000)
+            let title = spot(app.staticTexts["Save Link"]).screenPoint
+            try film("hold-sheet") {
+                Finger.send([.drag([(title, 0), (title, 0.05), (at(title.x, title.y + 50), 0.35), (at(title.x, title.y + 50), 0.9), (at(title.x, title.y + 20), 1.3), (at(title.x, title.y + 20), 1.5)]),
+                             .tap(at(200, 90), at: 0.7)], in: self)
+                usleep(900_000)
+            }
+            XCTAssertTrue(walking.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
         // Only when named: rows and Back tapped before a page has landed.
         if wanted.contains("open-fast") {
             let row1 = spot(walking), row2 = spot(row(app, "An Apology for Idlers")), back = norm(0.09, 0.105)
