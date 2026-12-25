@@ -83,7 +83,7 @@ async function check(t) {
     assert.deepEqual(Object.fromEntries(Object.entries(rows).map(([id, r]) => [id, r.text]).sort(([x], [y]) => (x < y ? -1 : 1))), docs, `${who} differs from the server`);
     const { documents } = d.json("sync.json");
     assert.deepEqual(documents, Object.fromEntries(Object.entries(docs).map(([id, text]) => [id, { version: rows[id].version, hash: sha(text) }])), `${who}: sync.json`);
-    for (const id of Object.keys(docs)) assert.equal(Math.floor(fs.statSync(d.file(id)).mtimeMs), rows[id].saved_at, `${who}: the date of ${id}`);
+    for (const id of Object.keys(docs)) assert.equal(Number(fs.statSync(d.file(id), { bigint: true }).mtimeNs / 1000000n), rows[id].saved_at, `${who}: the date of ${id}`);
     assert.deepEqual(d.index().map((e) => e.id).sort(), Object.keys(listed).sort(), `${who}: books`);
     for (const e of d.index()) {
       const r = listed[e.id];
