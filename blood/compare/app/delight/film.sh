@@ -33,7 +33,7 @@ while [[ $# -gt 0 ]]; do
     --rebuild) rebuild=1; shift ;;
     --build) build_only=1; shift ;;
     -h|--help)
-      sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+      awk 'NR>1{if(!/^#/)exit;sub(/^# ?/,"");print}' "$0"
       exit 0
       ;;
     *) clips+=("$1"); shift ;;
