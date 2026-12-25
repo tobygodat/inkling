@@ -131,6 +131,8 @@ static NSView *named(NSView *view, NSString *name) {
             return;
         }
         if ([verb isEqual:@"wait"]) return;
+        // What goes wrong with the next answer: key, offline or cut.
+        if ([verb isEqual:@"fault"]) { [[NSString stringWithFormat:@"0 %@",part[1]] writeToFile:[env[@"INKLING_DATA_DIR"] stringByAppendingPathComponent:@"fake.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil]; return; }
         if ([verb isEqual:@"tab"]) { [stage selectNextKeyView:nil]; return; }
         if ([verb isEqual:@"key"]) {
             unichar c = [part[1] integerValue]==125 ? NSDownArrowFunctionKey : NSUpArrowFunctionKey;

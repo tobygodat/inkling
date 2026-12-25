@@ -1,0 +1,99 @@
+namespace app
+
+/// One laid out line of a page, in the page's own points.
+struct Line { to: u64,y: f64,h: f64,top: f64 }
+
+priv fn page_inset(v: native.Obj) -> native.Size needs { native.Apple } {
+    if !native.phone() { return native.Apple.dimensions(v,native.Apple.sel(c"textContainerOrigin")) }
+    let edges = native.Apple.bounds(v,native.Apple.sel(c"textContainerInset"))
+    native.Size { w: edges.y,h: edges.x }
+}
+
+priv fn part_lines(v: native.Obj, part: native.Obj) -> Vec<Line> needs { native.Apple } {
+    let manager = native.get(v,c"textLayoutManager")
+    let start = native.get(native.get(manager,c"documentRange"),c"location")
+    let first = native.msg_two(manager,native.Apple.sel(c"offsetFromLocation:toLocation:"),start,native.get(native.get(part,c"rangeInElement"),c"location")).bits()
+    let inset = page_inset(v)
+    let frame = native.Apple.bounds(part,native.Apple.sel(c"layoutFragmentFrame"))
+    let lines = native.get(part,c"textLineFragments")
+    let out: Vec<Line> = []
+    for i in 0u64..native.get(lines,c"count").bits() {
+        let line = native.send(lines,c"objectAtIndex:",native.num(i))
+        let r = native.text_range(line,c"characterRange")
+        let box = native.Apple.bounds(line,native.Apple.sel(c"typographicBounds"))
+        out.push(Line { to: first+r.location+r.length,y: inset.h+frame.y+box.y,h: box.h,top: inset.h+frame.y })
+    }
+    out
+}
+
+priv fn part_at(v: native.Obj, at: u64) -> native.Obj needs { native.Apple } {
+    let manager = native.get(v,c"textLayoutManager")
+    let start = native.get(native.get(manager,c"documentRange"),c"location")
+    let loc = native.msg_two(manager,native.Apple.sel(c"locationFromLocation:withOffset:"),start,native.num(at))
+    if loc == native.nil() { return loc }
+    let here = native.Apple.auto(native.send(native.get(native.Apple.cls(c"NSTextRange"),c"alloc"),c"initWithLocation:",loc))
+    native.set(manager,c"ensureLayoutForRange:",here)
+    native.send(manager,c"textLayoutFragmentForLocation:",loc)
+}
+
+/// The lines between two heights of a page.
+priv fn lines_between(v: native.Obj, top: f64, bottom: f64) -> Vec<Line> needs { native.Apple } {
+    let manager = native.get(v,c"textLayoutManager")
+    let inset = page_inset(v)
+    let part = native.Apple.at_point(manager,native.Apple.sel(c"textLayoutFragmentForPosition:"),native.Size { w: 0.0,h: std.f64.max(0.0,top-inset.h) })
+    let out: Vec<Line> = []
+    for _ in 0u64..400 {
+        if part == native.nil() { break }
+        let lines = part_lines(v,part)
+        if lines.is_empty() || lines[0].top > bottom { break }
+        let end = lines[lines.len()-1].to
+        for l in lines { if l.y+l.h > top && l.y < bottom { out.push(l.clone()) } }
+        let next = part_at(v,end)
+        if next == part { break }
+        part = next
+    }
+    out
+}
+
+/// Paper over a part of the page, deaf to touches, gone after a while.
+priv fn paper_over(view: native.Obj, r: native.Rect, paper: u64) -> native.Obj needs { native.Apple } {
+    let host = if native.phone() { native.view(.Box,r) } else { pass_box(view,r) }
+    if native.phone() {
+        native.set(host,c"setUserInteractionEnabled:",native.nil())
+        native.set(host,c"setAccessibilityElementsHidden:",native.num(1))
+        native.set(host,c"setClipsToBounds:",native.num(1))
+        native.add(view,host)
+    } else { native.set(host,c"setAccessibilityHidden:",native.num(1)) }
+    let layer = native.get(host,c"layer")
+    native.set(layer,c"setMasksToBounds:",native.num(1))
+    native.set(layer,c"setBackgroundColor:",native.get(native.color(paper),c"CGColor"))
+    host
+}
+
+/// A decision, or another review, takes the page as it is.
+pub fn review_arrived(db: native.Obj) needs { native.Apple } {
+    let host = node(db,"review.arrival")
+    if host == native.nil() { return }
+    let _ = native.get(host,c"removeFromSuperview")
+    forget(db,"review.arrival")
+}
+
+/// How the changes reach the page. Nothing on it moves: the words before the first change stay as they are,
+/// and the lines from there on fade in with their marks. The review is already set in `view`. The two are scrolled down by `to` and `from`.
+pub fn review_arrive(db: native.Obj, view: native.Obj, r: core.review.Review, from: f64, to: f64, h: f64, paper: u64) needs { native.Apple } {
+    let w = bounds(view).w
+    let lines = lines_between(view,to,to+h)
+    if lines.is_empty() || w*h < 1.0 { return }
+    let top = to
+    if std.f64.abs(to-from) < 1.0 {
+        let segments = r.segments()
+        let same = if segments[0] is .Unchanged(s) { markup.utf16_len(s) } else { 0 }
+        top = to+h
+        for l in lines { if l.to > same { top = l.y; break } }
+    }
+    let host = paper_over(view,native.frame(0.0,top,w,std.f64.max(0.0,to+h-top)),paper)
+    native.put(db,"review.arrival",host)
+    alpha(host,0.0)
+    native.Apple.later(host,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),2.0)
+    native.settle(native.get(host,c"layer"),"opacity",1.0,0.20)
+}

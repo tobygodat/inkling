@@ -103,6 +103,8 @@ pub fn ask_action(root: native.Obj, tag: u64) needs { Library,Settings,Events,na
         ask_job(root,prompt,if tag <= 512 { tag-509 } else if native.phone() || selected { tag } else { 0 })
     }
     if tag == 520 {
+        // Ask comes down with the keyboard as a question goes. A second tap on Send would open a source.
+        if native.phone() && value(db,"motion.sent") > native.Apple.media_time() { return }
         let .Ok(c) = (try std.json.decode<core.conversation.Citation>(native.text(node(db,"ask.chosen")))) else { return }
         for t in 0u64..2 {
             for i in 0u64..native.get(node(db,"items$t"),c"count").bits() {
@@ -204,6 +206,7 @@ priv fn ask_mount(root: native.Obj, host: native.Obj) needs { native.Apple } {
     let _ = label(db,offer,"ask.heading","Add to question")
     let problem = label(db,panel,"ask.error","")
     native.identify(problem,"ask-problem","")
+    wrapping(problem)
     let scroll = native.view(.Scroll,native.frame(0.0,0.0,320.0,100.0))
     if !native.phone() {
         native.set(scroll,c"setDrawsBackground:",native.nil())
@@ -542,7 +545,17 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
         phone_shortcuts(db,p,w,keys,selection)
     } else { ShortcutLayout { keys: [], widths: [], stack: false, height: 44.0, fill: 32.0 } }
     let shortcuts = if !phone { 86.0 } else if plan.stack { (plan.height+4.0)*plan.keys.len().to_f64()+4.0 } else { plan.height+8.0 }
-    let extra = (if attached { 48.0 } else { 0.0 }) + (if suggestions { shortcuts } else { 0.0 }) + (if problem != native.nil() && !adding { 48.0 } else { 0.0 })
+    // A long reason takes the lines it needs. Its button goes below once the two don't fit side by side.
+    let error = node(db,"ask.error")
+    let missing = value(db,"ask.missing") == 1.0
+    let below = missing && native.scaled_size(14.0) > 20.0
+    let tall = std.f64.max(44.0,std.f64.ceil(native.scaled_size(14.0)*1.6))
+    let told = 0.0f64
+    if problem != native.nil() && !adding {
+        text(error,problem); style(error,"Inter-Medium",native.scaled_size(14.0),p.ink)
+        told = std.f64.max(44.0,words_height(error,w-(if missing && !below { 88.0 } else { 0.0 })))
+    }
+    let extra = (if attached { 48.0 } else { 0.0 }) + (if suggestions { shortcuts } else { 0.0 }) + (if told > 0.0 { told+4.0 } else { 0.0 }) + (if told > 0.0 && below { tall+4.0 } else { 0.0 })
     let limit = std.f64.max(44.0,std.f64.min(390.0,bottom-(if phone { l.top } else { 64.0 })-bar-extra-16.0))
     let scroll = node(db,"ask.transcript")
     // Only a UIScrollView has one. Asking an NSScrollView stops this pass halfway.
@@ -603,19 +616,17 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     let y = rows+(if phone || adding { 8.0 } else { 40.0 })
     let header = y
     if adding && suggestions { y += 48.0 }
-    let error = node(db,"ask.error")
     let key = node(db,"ask.provider")
-    let missing = value(db,"ask.missing") == 1.0
     hidden(key,adding || !missing)
     shade(key,p,true)
     hidden(error,adding || problem == native.nil())
     // On the Mac the open page's own chip and Close are a line above the field.
     let above = if phone { 0.0 } else { 32.0 }
     if problem != native.nil() && !adding {
-        text(error,problem); style(error,"Inter-Medium",14.0,p.ink)
-        native.set(error,if phone { c"setNumberOfLines:" } else { c"setMaximumNumberOfLines:" },native.num(2))
-        place(key,width-100.0,y-above,84.0,44.0)
-        place(error,16.0,y-above,w-(if missing { 88.0 } else { 0.0 }),44.0); y += 48.0
+        place(error,16.0,y-above,w-(if missing && !below { 88.0 } else { 0.0 }),told)
+        if !below { place(key,width-100.0,y-above,84.0,44.0) }
+        y += told+4.0
+        if below { place(key,16.0,y-above,w,tall); y += tall+4.0 }
     }
     for i in 0u64..6 {
         let b = node(db,"ask.s$i")
