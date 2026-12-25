@@ -4,6 +4,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <dlfcn.h>
+#import <mach/mach_time.h>
 
 static NSMutableString *said;
 static NSString *folder;
@@ -62,6 +63,22 @@ static void dump(NSString *name) {
     [out writeToFile:[folder stringByAppendingPathComponent:[name stringByAppendingString:@".tree"]] atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
+/// Escape as a hardware keyboard sends it. XCUITest types letters but never delivers this key.
+static void escape(void) {
+    CFTypeRef (*make)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, Boolean, uint32_t) = dlsym(RTLD_DEFAULT,"IOHIDEventCreateKeyboardEvent");
+    if (!make) make = dlsym(dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",RTLD_NOW),"IOHIDEventCreateKeyboardEvent");
+    void (*aim)(CFTypeRef, uint32_t, uint8_t, uint8_t, CFStringRef, CFTimeInterval, float) = dlsym(dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices",RTLD_NOW),"BKSHIDEventSetDigitizerInfo");
+    UIWindow *key = nil;
+    for (UIWindowScene *scene in UIApplication.sharedApplication.connectedScenes) key = scene.keyWindow ?: key;
+    uint32_t context = ((uint32_t (*)(id, SEL))objc_msgSend)(key,NSSelectorFromString(@"_contextId"));
+    for (int down = 1; down >= 0; down--) {
+        CFTypeRef event = make(NULL,mach_absolute_time(),7,41,down,0);
+        aim(event,context,0,0,NULL,0,0);
+        ((void (*)(id, SEL, CFTypeRef))objc_msgSend)(UIApplication.sharedApplication,NSSelectorFromString(@"_enqueueHIDEvent:"),event);
+        CFRelease(event);
+    }
+}
+
 __attribute__((constructor)) static void start(void) {
     said = [NSMutableString new];
     folder = NSProcessInfo.processInfo.environment[@"INKLING_ACCESS_DIR"];
@@ -72,7 +89,7 @@ __attribute__((constructor)) static void start(void) {
             NSString *name = [NSString stringWithContentsOfFile:ask encoding:NSUTF8StringEncoding error:nil];
             if (!name) return;
             [NSFileManager.defaultManager removeItemAtPath:ask error:nil];
-            @try { dump(name); } @catch (NSException *e) { [[e description] writeToFile:[folder stringByAppendingPathComponent:[name stringByAppendingString:@".tree"]] atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
+            @try { if ([name isEqual:@"escape"]) escape(); else dump(name); } @catch (NSException *e) { [[e description] writeToFile:[folder stringByAppendingPathComponent:[name stringByAppendingString:@".tree"]] atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
         }];
         [NSRunLoop.mainRunLoop addTimer:t forMode:NSRunLoopCommonModes];
     });

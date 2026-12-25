@@ -5,25 +5,26 @@ import XCTest
 /// `film.sh tour` with INKLING_DELIGHT_DARK, _PAPER, _TEXT, _CONTRAST or _PHONE. It walks on past
 /// anything it can't reach and writes that down, so one lost button doesn't hide the other screens.
 extension PhoneSnapshots {
-    /// `film.sh keys`: what a hardware keyboard types, sends and closes, in keys.txt.
+    /// `film.sh keys`: what a hardware keyboard types and closes, in keys.txt. Needs INKLING_DELIGHT_ACCESS=1.
     @MainActor func keys(_ app: XCUIApplication, into out: URL) throws {
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         var notes = ""
-        func key(_ key: XCUIKeyboardKey, _ name: String, shuts part: XCUIElement) {
-            app.typeKey(key, modifierFlags: [])
-            notes += "\(name): \(part.waitForNonExistence(timeout: 3) ? "closed" : "still open")\n"
+        func escape(_ name: String, shuts part: XCUIElement) {
+            // access.m presses it: XCUITest's own never arrives.
+            try? "escape".write(to: out.appending(path: "ask"), atomically: true, encoding: .utf8)
+            notes += "Escape, \(name): \(part.waitForNonExistence(timeout: 3) ? "closed" : "still open")\n"
         }
         let link = app.textFields["link"]
         app.buttons["add"].firstMatch.tap()
         guard link.waitForExistence(timeout: 5) else { return XCTFail("no Save Link") }
         app.typeKey("a", modifierFlags: [])
         notes += "typed: \(link.value ?? "")\n"
-        key(.escape, "Escape, Save Link", shuts: link)
+        escape("Save Link", shuts: link)
         if link.exists { app.buttons["Cancel"].firstMatch.tap() }
         let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
         app.buttons["ask"].firstMatch.tap()
         _ = field.waitForExistence(timeout: 5)
-        key(.escape, "Escape, Ask", shuts: app.buttons["ask-close"])
+        escape("Ask", shuts: app.buttons["ask-close"])
         try notes.write(to: out.appending(path: "keys.txt"), atomically: true, encoding: .utf8)
     }
 
