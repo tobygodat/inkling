@@ -388,6 +388,24 @@ pub fn SyncClient.apply_library(
         fail ClientError.Sync { message: "That sync was already applied." }
     }
 
+    // One index write for the whole pass: each one writes every entry in the library.
+    let before = library.hold()
+    let recorded = try record_library(move synced, mut library)
+    let saved = try library.commit(move before)
+    let (report, settled) = recorded?
+    if saved is .Err(e) { fail ClientError.Io { message: io_err_msg(e) } }
+    for item in move settled {
+        c.settled.push(item)
+    }
+    report
+}
+
+/// Puts what a sync brought into `library`. Also returns what the server is to be told, once the
+/// index is saved.
+priv fn record_library(
+    move synced: Synced,
+    mut library: books.library.Library,
+) -> (SyncReport, Vec<Settled>) needs { host.Hash, std.sys.Fs, std.sys.Clock } fails { ClientError } {
     let books_added: u32 = 0u32
     let positions_updated: u32 = 0u32
     let highlights_updated: u32 = 0u32
@@ -459,11 +477,8 @@ pub fn SyncClient.apply_library(
         }
         imported_count += 1u32
     }
-    for item in move synced.library.settled {
-        c.settled.push(item)
-    }
 
-    SyncReport {
+    let report = SyncReport {
         touched_docs: [],
         imported_count,
         artwork_updated,
@@ -473,6 +488,7 @@ pub fn SyncClient.apply_library(
         readwise_connected: synced.readwise,
         problems,
     }
+    (report, synced.library.settled)
 }
 
 priv fn with_sign_in<T: std.Clone>(op: (mut SignIn) -> Result<T, Error> from {}) -> T needs { host.Secrets } fails { ClientError } {

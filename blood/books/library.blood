@@ -145,6 +145,8 @@ pub struct Prepared {
 pub struct Library {
     priv dir: str
     priv entries: Vec<Entry>
+    /// Set between `Library.hold` and `Library.commit`: whether anything has changed the index since.
+    priv unsaved: Option<bool> = .None
 }
 
 // --- Time & filesystem helpers ---
@@ -490,7 +492,33 @@ pub fn Library.entry(lib: Library, id: books.book.BookId) -> Option<Entry> {
     .None
 }
 
-priv fn save_index(lib: Library) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Holds the index's writes back until `Library.commit`, which takes the entries this returns.
+pub fn Library.hold(mut lib: Library) -> Vec<Entry> {
+    lib.unsaved = .Some(false)
+    lib.entries.clone()
+}
+
+/// Writes the index once for everything since `Library.hold`. Call it after a failed step too, to
+/// keep what came before it. If the write fails, the library goes back to what the disk has:
+/// listed only in memory, a book would look added already the next time and never be saved.
+pub fn Library.commit(mut lib: Library, move before: Vec<Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let changed = std.mem.replace(mut lib.unsaved, Option<bool>.None) == .Some(true)
+    if !changed { return }
+    try {
+        save_index(mut lib)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            lib.entries = move before
+            fail std.sys.IoError { kind, path }
+        }
+    }
+}
+
+priv fn save_index(mut lib: Library) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if lib.unsaved is .Some(_) {
+        lib.unsaved = .Some(true)
+        return
+    }
     let json = encode_index_pretty(lib.entries.view_of())
     let bytes = std.bytes.of_str(json)
     write_atomic(std.path.join(lib.dir, "library.json"), bytes.view_of())?
@@ -613,7 +641,7 @@ pub fn Library.add_from_source(mut lib: Library, book: Prepared, progress: f32, 
             lib.entries[at] = entry.clone()
             if changed {
                 try {
-                    save_index(lib)?
+                    save_index(mut lib)?
                 } catch {
                     std.sys.IoError { kind, path } => {
                         lib.entries[at] = before
@@ -657,7 +685,7 @@ pub fn Library.add_from_source(mut lib: Library, book: Prepared, progress: f32, 
             let ret = entry.clone()
             vec_insert_entry(mut lib.entries, 0, move entry)
             try {
-                save_index(lib)?
+                save_index(mut lib)?
             } catch {
                 std.sys.IoError { kind, path } => {
                     // Listed only in memory, it would look added already the next time and never be saved.
@@ -721,7 +749,7 @@ pub fn Library.opened(mut lib: Library, id: books.book.BookId) needs { std.sys.F
     let now = now_secs()
     lib.entries[at].opened = if now > latest { now } else { latest.saturating_add(1) }
     try {
-        save_index(lib)?
+        save_index(mut lib)?
     } catch {
         std.sys.IoError { kind, path } => {
             lib.entries[at].opened = prev
@@ -796,7 +824,7 @@ pub fn Library.remove(mut lib: Library, id: books.book.BookId) -> Removed needs 
         fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: id.value.clone() }
     }
     try {
-        save_index(lib)?
+        save_index(mut lib)?
     } catch {
         std.sys.IoError { kind, path } => {
             // Roll back moved files and in-memory entry if writing library.json failed.
@@ -830,7 +858,7 @@ pub fn Library.restore(mut lib: Library, move removed: Removed) needs { std.sys.
         let _ = remove_tree_if_exists(aside)
     }
     vec_insert_entry(mut lib.entries, at, move entry)
-    save_index(lib)?
+    save_index(mut lib)?
 }
 
 /// Deletes what a removed book left aside, once it can no longer come back.
@@ -853,7 +881,7 @@ pub fn Library.set_position(mut lib: Library, id: books.book.BookId, position: b
     let nm = now_millis()
     lib.entries[at].position_at = if nm > prev_at { nm } else { prev_at.saturating_add(1) }
     try {
-        save_index(lib)?
+        save_index(mut lib)?
     } catch {
         std.sys.IoError { kind, path } => {
             lib.entries[at].position = prev_pos
@@ -870,7 +898,7 @@ pub fn Library.set_archived(mut lib: Library, id: books.book.BookId, archived: b
     let prev = lib.entries[at].archived
     lib.entries[at].archived = if archived { now_secs() } else { 0 }
     try {
-        save_index(lib)?
+        save_index(mut lib)?
     } catch {
         std.sys.IoError { kind, path } => {
             lib.entries[at].archived = prev
@@ -886,7 +914,7 @@ pub fn Library.set_inbox(mut lib: Library, id: books.book.BookId, inbox: bool) n
     let prev = lib.entries[at].inbox
     lib.entries[at].inbox = inbox
     try {
-        save_index(lib)?
+        save_index(mut lib)?
     } catch {
         std.sys.IoError { kind, path } => {
             lib.entries[at].inbox = prev
@@ -910,7 +938,7 @@ pub fn Library.record(mut lib: Library, move entry: Entry) needs { std.sys.Fs } 
     }
     vec_insert_entry(mut lib.entries, at, move entry)
     try {
-        save_index(lib)?
+        save_index(mut lib)?
     } catch {
         std.sys.IoError { kind, path } => {
             let _ = vec_remove_entry(mut lib.entries, at)
@@ -928,7 +956,7 @@ pub fn Library.take_position(mut lib: Library, id: books.book.BookId, position: 
     lib.entries[idx].position = lib.entries[idx].position_from(position, chapters)
     lib.entries[idx].position_at = at_ms
     try {
-        save_index(lib)?
+        save_index(mut lib)?
     } catch {
         std.sys.IoError { kind, path } => {
             lib.entries[idx].position = prev_pos
@@ -1041,7 +1069,7 @@ pub fn Library.share_icons(mut lib: Library) -> bool needs { std.sys.Fs } fails 
         }
     }
     if !given.is_empty() {
-        save_index(lib)?
+        save_index(mut lib)?
         return true
     }
     false

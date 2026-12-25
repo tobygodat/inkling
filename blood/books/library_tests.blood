@@ -608,6 +608,35 @@ test "failed index save rolls back in-memory entry and failed write_atomic leave
     }
 }
 
+priv fn held_article(n: u64) -> books.library.Prepared {
+    books.library.Prepared { id: books.book.BookId.new("held$n"), title: "Held $n", format: .Article, chapters: 1 }
+}
+
+test "held changes write the index once, and none is listed that could not be saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let lib = books.library.Library.open("/data")?
+        let before = lib.hold()
+        for n in 0u64..3 { let _ = lib.add(held_article(n))? }
+        assert lib.entries().len == 3 && books.library.Library.open("/data")?.entries().len == 0
+        lib.commit(move before)?
+        assert books.library.Library.open("/data")?.entries().len == 3
+        // Nothing is held any more.
+        let _ = lib.add(held_article(3))?
+        assert books.library.Library.open("/data")?.entries().len == 4
+
+        // Something in the index's place refuses the write.
+        std.sys.Fs.remove("/data/library.json")?
+        std.sys.Fs.make_dir_all("/data/library.json/in the way")?
+        let kept = lib.hold()
+        let _ = lib.add(held_article(4))?
+        assert (try lib.commit(move kept)) is .Err(_)
+        assert lib.entries().len == 4
+        // With nothing changed there is nothing to write.
+        let same = lib.hold()
+        lib.commit(move same)?
+    }
+}
+
 test "failed import leaves no half-written images or stray original behind" {
     provide { std.sys.Host, host.PureHash, FakePdfNoop } {
         let tmp = std.r#test.TempDir.with_prefix("lib-import-atomic-")?
