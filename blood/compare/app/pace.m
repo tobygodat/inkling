@@ -152,6 +152,8 @@ static void tap(NSString *name, CGPoint p, double settle, BOOL page) {
 static void scroll(NSString *name, double step, int frames) {
     Glide *g = [Glide new];
     __block int from; __block double y;
+    on_main(^{ g->view = scroller(NO); });
+    if (!g->view) return;
     on_main(^{
         g->view = scroller(NO); g->step = step; g->left = frames; g->done = dispatch_semaphore_create(0);
         from = count; y = g->view.contentOffset.y;
@@ -181,12 +183,20 @@ static void run(void) {
     fflush(out);
     if (swift()) { on_main(^{ speak(1); }); rest(1000); }
     // A script is words apart: tap:NAME:x,y:settle  page:NAME:x,y:settle  scroll:NAME:step:frames  still:NAME:ms  rest:ms
+    // warn:-:ms is a memory warning, and away:-:ms the app put away and brought back.
     for (NSString *word in [env[@"PACE_SCRIPT"] componentsSeparatedByString:@" "]) {
         NSArray *p = [word componentsSeparatedByString:@":"];
         if (p.count<2) continue;
         NSString *name = [p[1] length] && ![p[1] isEqual:@"-"] ? p[1] : nil;
         if ([p[0] isEqual:@"rest"]) rest([p[1] doubleValue]);
         else if ([p[0] isEqual:@"still"]) { int from = count; rest([p[2] doubleValue]); report(name,from,0,0); }
+        else if ([p[0] isEqual:@"warn"]) { on_main(^{ SEND(void (*)(id,SEL),UIApplication.sharedApplication,@"_performMemoryWarning"); }); rest([p[2] doubleValue]); }
+        else if ([p[0] isEqual:@"away"]) {
+            NSNotificationCenter *c = NSNotificationCenter.defaultCenter; UIApplication *me = UIApplication.sharedApplication;
+            on_main(^{ [c postNotificationName:UIApplicationWillResignActiveNotification object:me]; [c postNotificationName:UIApplicationDidEnterBackgroundNotification object:me]; });
+            rest([p[2] doubleValue]);
+            on_main(^{ [c postNotificationName:UIApplicationWillEnterForegroundNotification object:me]; [c postNotificationName:UIApplicationDidBecomeActiveNotification object:me]; });
+        }
         else if ([p[0] isEqual:@"scroll"]) scroll(name,[p[2] doubleValue],[p[3] intValue]);
         else {
             NSArray *xy = [p[2] componentsSeparatedByString:@","];
