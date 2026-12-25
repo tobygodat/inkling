@@ -183,11 +183,12 @@ extension PhoneSnapshots {
             open("Walden")
         }
 
-        // Night asked for as Appearance opens for the first time, while the wash gets ready.
+        // Night asked for as Appearance opens for the first time. After 0.7 s of stillness the
+        // simulator stalls for 0.1 s whatever the app does, so this waits longer.
         if wants("tone-first") {
             let look = at(appearance), night = on(0.86, 0.675)
             try film("tone-first") {
-                Finger.taps([look, night], apart: 0.7, in: self)
+                Finger.taps([look, night], apart: 1.1, in: self)
                 usleep(1_200_000)
             }
             above.tap()
