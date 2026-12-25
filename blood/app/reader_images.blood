@@ -93,7 +93,8 @@ pub fn reader_pictures(doc:markup.RenderedDoc,idx:markup.Utf16Index,job:native.O
         save(job,"reader.picAt$index",location.to_f64())
         native.put(job,"reader.picture$index",attachment)
         index+=1
-        if warmed<8 && location+4000>=anchor && location<=anchor+12000 { let _=reader_decode(attachment); warmed+=1 }
+        // UIKit draws the first page before it goes to the place, so its pictures are wanted too.
+        if (native.phone() && location<2000) || (warmed<8 && location+4000>=anchor && location<=anchor+12000) { let _=reader_decode(attachment); warmed+=1 }
     }
     save(job,"reader.pictures",index.to_f64())
     native.put(job,"reader.known",kept)
@@ -112,6 +113,11 @@ priv fn reader_picture(dir:str,source:str,cache:native.Obj,column:f64) -> native
     let h=value(info,"PixelHeight")
     if w<=0.0 || h<=0.0 || w>100000.0 || h>100000.0 { return native.nil() }
     let size=markup.picture_fit_metrics(w,h,std.f64.min(8.0,std.f64.max(0.0,value(info,"Orientation"))).to_u32(),value(info,"DPIWidth"),value(info,"DPIHeight"),column,if native.phone() { 3.0 } else { 2.0 },if native.phone() { .IOS } else { .MacOS })
+    // Whole pixels, or the picture is scaled again each time it is drawn.
+    if native.phone() {
+        size.width=std.f64.max(1.0,std.f64.floor(size.width*3.0+0.5))/3.0
+        size.height=std.f64.max(1.0,std.f64.floor(size.height*3.0+0.5))/3.0
+    }
     let data=native.make(c"NSMutableDictionary")
     native.put(data,"reader.source",native.string(source))
     native.put(data,"reader.file",url)
@@ -176,21 +182,28 @@ pub fn reader_shown_pictures(db:native.Obj) -> Vec<(native.Obj,native.Rect)> nee
     found
 }
 
-/// Look ahead only after another 1,500 characters. The background job gets
-/// retained attachments, never the model being updated on scroll.
+/// Look ahead only after another 1,500 characters, and further the way the page is going: a
+/// picture that isn't ready holds up the frame it comes in on. The background job gets retained
+/// attachments, never the model being updated on scroll.
 pub fn reader_prefetch(m:native.Obj,at:u64) needs { native.Apple,Library } {
     let count=value(m,"reader.pictures").to_u64()
     if count==0 || std.f64.abs(value(m,"reader.prepared")-at.to_f64())<1500.0 { return }
+    let up=at.to_f64()<value(m,"reader.prepared")
     save(m,"reader.prepared",at.to_f64())
+    let (behind,ahead):(f64,f64)=if up { (12000.0,4000.0) } else { (4000.0,12000.0) }
     let lo=0u64
     let hi=count
     while lo<hi {
         let mid=(lo+hi)/2
-        if value(m,"reader.picAt$mid")<at.to_f64()-4000.0 { lo=mid+1 } else { hi=mid }
+        if value(m,"reader.picAt$mid")<at.to_f64()-behind { lo=mid+1 } else { hi=mid }
     }
+    let end=lo
+    while end<count && end<lo+64 && value(m,"reader.picAt$end")<=at.to_f64()+ahead { end+=1 }
     let batch=native.make(c"NSMutableArray")
-    for i in lo..std.num.min(count,lo+64) {
-        if value(m,"reader.picAt$i")>at.to_f64()+12000.0 || native.get(batch,c"count").bits()>=8 { break }
+    for n in 0u64..end-lo {
+        if native.get(batch,c"count").bits()>=8 { break }
+        // The first to come in goes first.
+        let i=if up { end-1-n } else { lo+n }
         let a=node(m,"reader.picture$i")
         let data=native.Apple.associated(a,native.Apple.sel(c"readerPicture"))
         if native.send(node(data,"reader.cache"),c"objectForKey:",node(data,"reader.file"))==native.nil() {
