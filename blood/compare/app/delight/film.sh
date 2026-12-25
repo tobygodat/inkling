@@ -1,13 +1,14 @@
 #!/bin/bash
 # Films the fixed 18-clip delight suite on a disposable headless iPhone 17 Pro simulator.
 #
-#   blood/compare/app/delight/film.sh [--swift] [--rebuild] [clip ...]
+#   blood/compare/app/delight/film.sh [--swift] [--rebuild] [--build] [clip ...]
 #
+# --build only builds the app and the test runner, so a pass waiting its turn to film can start at once.
 # Outputs one h264 .mp4 per clip named by move under blood/out/delight/<blood|swift>/
 # (override with INKLING_DELIGHT_OUT; INKLING_DELIGHT_REDUCED=1 films with Reduce Motion), plus meta.json with duration and host load per clip.
 # More reader moves, filmed only by name, are in DelightReader.swift.
-# INKLING_DELIGHT_UDID films on your own booted simulator and leaves it running, which saves
-# booting one for each pass.
+# INKLING_DELIGHT_UDID films on your own simulator. One that was off is booted for the pass and
+# shut down after it: many left running at once swamp the Mac.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -24,13 +25,15 @@ export INKLING_DISPLAY_NAME="Inkling Judge"
 INKLING_DELIGHT_UDID=${INKLING_DELIGHT_UDID:-${INKLING_DELIGHT_SIM:-}}
 target=blood
 rebuild=0
+build_only=0
 clips=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --swift) target=swift; shift ;;
     --rebuild) rebuild=1; shift ;;
+    --build) build_only=1; shift ;;
     -h|--help)
-      sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) clips+=("$1"); shift ;;
@@ -155,6 +158,8 @@ else
   echo "reuse cached delight XCUITest runner"
 fi
 
+[[ $build_only == 0 ]] || exit 0
+
 # Swap the chosen app bundle into the test runner products.
 rm -rf "$products/Debug-iphonesimulator/Inkling.app"
 ditto "$app_bundle" "$products/Debug-iphonesimulator/Inkling.app"
@@ -173,6 +178,7 @@ temp=$(mktemp -d)
 ctrl="$temp/ctrl"
 mkdir -p "$ctrl"
 udid=""
+booted=0
 rec_pid=""
 still_pid=""
 
@@ -190,12 +196,18 @@ cleanup() {
     xcrun simctl shutdown "$udid" 2>/dev/null || true
     xcrun simctl delete "$udid" 2>/dev/null || true
   fi
+  [[ $booted == 0 ]] || xcrun simctl shutdown "$udid" 2>/dev/null || true
   rm -rf "$temp"
 }
 trap cleanup EXIT
 
 if [[ -n "${INKLING_DELIGHT_UDID:-}" ]]; then
   udid=$INKLING_DELIGHT_UDID
+  if ! xcrun simctl list devices booted | grep -q "$udid"; then
+    xcrun simctl boot "$udid"
+    booted=1
+    xcrun simctl bootstatus "$udid" -b >/dev/null
+  fi
 else
 runtime=$(xcrun simctl list runtimes -j | python3 -c '
 import json, sys
@@ -375,6 +387,7 @@ TEST_RUNNER_INKLING_FAKE_DELAY_MS="${INKLING_FAKE_DELAY_MS:-5}" \
   xcodebuild test-without-building -xctestrun "$xctestrun" \
     -destination "platform=iOS Simulator,id=$udid" \
     -parallel-testing-enabled NO \
+    -collect-test-diagnostics never \
     -only-testing:Journeys/PhoneSnapshots/testFilmDelight \
     -resultBundlePath "$temp/delight.xcresult" \
     -quiet >"$temp/xcodebuild.log" 2>&1 || status=$?
