@@ -99,7 +99,12 @@ pub fn reader_prepare(job:native.Obj) -> bool needs { native.Apple,std.sys.Fs,st
     let id=books.book.BookId.new(native.text(node(job,"reader.id")))
     if !reader_valid_id(id.value) { return false }
     let lib=open_library(dir) ?? return false
-    let book=lib.load(id) ?? return false
+    let book=try { lib.load(id)? } catch {
+        std.sys.IoError { kind,.. } => {
+            if kind==.NotFound { native.put(job,"reader.problem",native.string("That item is no longer here.")) }
+            return false
+        }
+    }
     if book.chapters.is_empty() || book.id!=id { return false }
     let doc=reader_render(dir,book,value(job,"reader.minutes").to_u64(),native.phone()) ?? return false
     let idx=markup.Utf16Index.build(doc.text)
@@ -185,9 +190,22 @@ pub fn reader_ready(move job:native.Obj) {
         }
         if value(job,"reader.preview")==1.0 {
             if value(job,"reader.save")==1.0 && value(job,"reader.saved")==1.0 { save(db,"reader.reload",1.0); sync_soon(db) }
-            if node(node(db,"reader.reference"),"reader.token")==node(job,"reader.token") {
-                native.put(db,"reader.reference",job)
-                refresh(root,false)
+            // A link in the page can have opened over it while it was being saved.
+            let over=db
+            let key="reader.reference"
+            for _ in 0u64..34 {
+                let shown=node(over,key)
+                if shown==native.nil() { break }
+                if node(shown,"reader.token")==node(job,"reader.token") {
+                    if value(shown,"reader.saving")==1.0 && value(job,"reader.saved")==0.0 {
+                        reader_drop(shown,"reader.saving")
+                        native.put(shown,"reader.problem",native.string("Couldn’t save this page."))
+                    } else { native.put(over,key,job) }
+                    refresh(root,false)
+                    break
+                }
+                over=shown
+                key="reader.back"
             }
             return
         }
@@ -392,8 +410,31 @@ pub fn reader_request(root:native.Obj,item:native.Obj,w:f64,p:native.Palette) ne
         reader_install(root,job)
     } else {
         native.put(job,"reader.root",root)
+        if native.phone() && node(db,"reader.model")==native.nil() { reader_wait(db,"",p) }
         Library.typeset(job,false)
     }
+}
+
+/// What stands in for the text on the iPhone: why it couldn't open, or a spinner while it is on its way.
+pub fn reader_wait(db:native.Obj,words:str,p:native.Palette) needs { native.Apple } {
+    reader_wait_end(db)
+    let page=node(db,"detail")
+    let r=bounds(page)
+    let v=if words.is_empty() { native.make(c"UIActivityIndicatorView") }
+        else { reader_text_label(page,native.frame(40.0,0.0,r.w-80.0,r.h),words,"Inter-Regular",reader_scaled_pt(15.0,0.0),p.muted,0,1) }
+    if words.is_empty() {
+        native.set(v,c"setColor:",native.color(p.muted))
+        native.set(v,c"setUserInteractionEnabled:",native.nil())
+        native.add(page,v)
+        place(v,(r.w-20.0)/2.0,(r.h-20.0)/2.0,20.0,20.0)
+        // Most pages come sooner than this, and never flash one.
+        native.Apple.later(v,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"startAnimating"),native.nil(),0.18)
+    }
+    native.put(db,"reader.wait",v)
+}
+pub fn reader_wait_end(db:native.Obj) needs { native.Apple } {
+    let _=native.get(node(db,"reader.wait"),c"removeFromSuperview")
+    reader_drop(db,"reader.wait")
 }
 
 /// Note in the library that this was opened. That rewrites the whole index, so the worker does it

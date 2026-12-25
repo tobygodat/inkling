@@ -315,8 +315,12 @@ pub fn redraw(root: native.Obj) needs { native.Apple } {
     let parent = if native.phone() { native.get(top(root),c"view") } else { node(db,"settings.body") }
     if !native.phone() { mac_redraw(root,parent,key); return }
     page_bar_look(root,top(root))
-    // A sync or a choice redraws the page under someone typing on it. What
-    // they typed and the keyboard stay.
+    redraw_page(root,parent,key)
+}
+/// A sync or a choice redraws the page under someone typing on it. What
+/// they typed and the keyboard stay.
+pub fn redraw_page(root: native.Obj,parent: native.Obj,key: str) needs { native.Apple } {
+    let db = store(root)
     let typed = native.make(c"NSMutableArray")
     let ids: Vec<str> = ["feed-url-field","readwise-token-field","source-address","source-token","profile-search","list-search"]
     for id in ids {
@@ -354,7 +358,7 @@ pub fn redraw(root: native.Obj) needs { native.Apple } {
             field = old
         } else { text(field,native.get(old,c"text")) }
         if id == "profile-search" { profile_search(field) }
-        if id == "list-search" { filter_source(db) }
+        if id == "list-search" { filter_source(root) }
     }
     if key == "setup" { validate_source(db) }
 }
@@ -388,7 +392,7 @@ pub fn render_form(root: native.Obj,parent: native.Obj,key: str) needs { native.
         native.set(scroll,c"setContentInsetAdjustmentBehavior:",native.num(2))
         native.set(scroll,c"setKeyboardDismissMode:",native.num(2))
         // The page is rebuilt when the check ends, and takes the spinner with it.
-        if key == "sources" || (key == "newsletters" && signed_in(db)) {
+        if key == "sources" || key == "archive" || key == "items" || (key == "newsletters" && signed_in(db)) {
             let pull = native.make(c"UIRefreshControl")
             native.set(pull,c"setTag:",native.num(798))
             let _ = native.msg_three(pull,native.Apple.sel(c"addTarget:action:forControlEvents:"),root,native.Apple.sel(c"act:"),native.num(4096))
@@ -400,6 +404,7 @@ pub fn render_form(root: native.Obj,parent: native.Obj,key: str) needs { native.
     let doc = native.view(.Box,native.frame(0.0,0.0,w,900.0))
     let f = Form { root,db,doc,w,p }
     save(db,"form.viewport",h)
+    save(db,"form.pinned",if pushed { 0.0 } else { 1.0 })
     let end = match key {
         "profile" => profile_form(f),
         "newsletters" => newsletters_form(f),
@@ -422,7 +427,12 @@ pub fn render_form(root: native.Obj,parent: native.Obj,key: str) needs { native.
     }
     // The activity page sizes its own words.
     if key != "activity" { end = f.settle(end) }
-    if key == "items" { save(db,"sources.rowY",value(db,"sources.rowY")+f.moved(value(db,"sources.rowY"))) }
+    let passages = node(db,"profile.passages")
+    if native.phone() && key == "highlights" && native.get(passages,c"count").bits() > 0 { end = show_matches(passages,"") }
+    if key == "items" {
+        end = source_rows(f,end,std.f64.max(0.0,offset)+h*2.0)
+        native.set(scroll,c"setDelegate:",root)
+    }
     let height = std.f64.max(h,end+30.0)
     if native.phone() { place(doc,0.0,0.0,w,height) }
     if native.phone() { cell_size(scroll,doc,w,height) }
@@ -456,7 +466,7 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
     // UIKit blurs a new bar item in, so counts arriving after the page has
     // landed must not bring a new one.
     let bar_item = page_item(top(f.root))
-    let photo = "${native.get(node(db,"profile.portrait"),c"image").bits()}|${f.p.ground}|${native.navigation(f.p)}"
+    let photo = "${value(db,"profile.photoLoading")}|${native.get(node(db,"profile.portrait"),c"image").bits()}|${f.p.ground}|${native.navigation(f.p)}"
     if native.get(bar_item,c"rightBarButtonItem") == native.nil() || native.text(node(db,"profile.photoKey")) != photo {
         native.set(bar_item,c"setRightBarButtonItem:",photo_editor(f))
         native.put(db,"profile.photoKey",native.string(photo))
@@ -472,7 +482,7 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
         let detail = match i {
             1 => "${value(db,"profile.marks").to_u64()}",
             2 => "${native.get(node(db,"profile.archive"),c"count").bits()}",
-            3 => if value(db,"sources.busy") != 0.0 { "Updating…" } else if refreshable == 0 { "Import" } else { "$refreshable connected" },
+            3 => if value(db,"sources.updating") != 0.0 { "Updating…" } else if refreshable == 0 { "Import" } else { "$refreshable connected" },
             4 => "$paper · $size pt",
             5 => native.text(node(db,"settings.provider")),
             6 => if value(db,"account.connected") != 0.0 { "$feeds · Readwise" } else { feeds.clone() },
@@ -481,6 +491,7 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
         if i == 0 {
             let row = activity_link(f,y)
             hold(f.root,row)
+            if is_pin(db,key) { f.pin_mark(row,y) }
             y += 66.0
             f.rule(y)
             y += 18.0
@@ -491,12 +502,7 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
         hold(f.root,row)
         if pinned {
             if !large_type() { place(native.Apple.associated(row,native.Apple.sel(c"inkDetail")),f.w-198.0,y,130.0,48.0) }
-            let pin = image(db,f.doc,"profile.pinned","pin.fill",true)
-            native.set(pin,c"setTintColor:",native.color(native.navigation(f.p)))
-            place(pin,f.w-56.0,y+(frame_of(row).h-16.0)/2.0,14.0,16.0)
-            f.within(pin,y)
-            if value(db,"profile.repin")!=0.0 { chrome_in(db,pin,0.0) }
-            native.set(row,c"setAccessibilityValue:",native.string("Pinned to tab bar"))
+            f.pin_mark(row,y)
         }
         y += 48.0
         if i == 3 || i == 5 { f.rule(y); y += 24.0 }
@@ -505,17 +511,32 @@ priv fn profile_form(f: Form) -> f64 needs { native.Apple } {
         let waiting = waiting_sender_count(db)
         let _ = f.row("Newsletters","envelope",if waiting > 0 { "$waiting waiting" } else { sync.NEWSLETTER_ADDRESS },"profile-newsletters",624,y)
     } else {
-        let _ = f.row("Sign in with Google","person.crop.circle","","sign-in-google",610,y)
+        let row = f.row("Sign in with Google","person.crop.circle","","sign-in-google",610,y)
+        if account_doing(db,["in"]) { hidden(node(db,"profile.chevron"),true) }
+        signing_in(f,row)
     }
-    let _ = f.words(native.text(node(db,"account.problem")),y+52.0,62.0,true)
+    let error = native.text(node(db,"account.problem"))
+    if !error.is_empty() { native.identify(f.words(error,y+52.0,62.0,true),"account-problem",error) }
     y+114.0
+}
+priv fn Form.pin_mark(f: Form,row: native.Obj,y: f64) needs { native.Apple } {
+    let pin = image(f.db,f.doc,"profile.pinned","pin.fill",true)
+    native.set(pin,c"setTintColor:",native.color(native.navigation(f.p)))
+    place(pin,f.w-56.0,y+(frame_of(row).h-16.0)/2.0,14.0,16.0)
+    f.within(pin,y)
+    if value(f.db,"profile.repin")!=0.0 { chrome_in(f.db,pin,0.0) }
+    native.set(row,c"setAccessibilityValue:",native.string("Pinned to tab bar"))
 }
 
 pub fn profile_search(field: native.Obj) needs { native.Apple } {
-    let rows = native.Apple.associated(field,native.Apple.sel(c"inkGroup"))
+    let _ = show_matches(native.Apple.associated(field,native.Apple.sel(c"inkGroup")),core.words.trim(native.text(native.get(field,if native.phone() { c"text" } else { c"stringValue" }))))
+}
+/// Lays out the rows that match, and returns where they end.
+pub fn show_matches(rows: native.Obj,query: str) -> f64 needs { native.Apple } {
     let last_rule = native.nil()
+    let last_item = ""
     let any = false
-    let needle = native.get(field,if native.phone() { c"text" } else { c"stringValue" })
+    let needle = native.string(query)
     let y = native.Apple.d(native.Apple.associated(native.get(rows,c"firstObject"),native.Apple.sel(c"inkStart")),native.Apple.sel(c"doubleValue"))
     for i in 0u64..native.get(rows,c"count").bits() {
         let v = native.send(rows,c"objectAtIndex:",native.num(i))
@@ -524,6 +545,14 @@ pub fn profile_search(field: native.Obj) needs { native.Apple } {
         hidden(v,!display)
         if display {
             any = true
+            let quote = native.Apple.associated(v,native.Apple.sel(c"inkQuote"))
+            if quote != native.nil() {
+                text(quote,native.string(matched_words(native.Apple.associated(v,native.Apple.sel(c"inkWords")),needle)))
+                // An item's title is above its first passage only.
+                let item = native.text(native.Apple.associated(v,native.Apple.sel(c"inkItem")))
+                passage_title(v,quote,item != last_item)
+                last_item = item
+            }
             if !native.phone() {
                 if last_rule != native.nil() { hidden(last_rule,false) }
                 last_rule = native.Apple.associated(v,native.Apple.sel(c"inkArchiveRule"))
@@ -533,15 +562,59 @@ pub fn profile_search(field: native.Obj) needs { native.Apple } {
         }
     }
     if last_rule != native.nil() { hidden(last_rule,true) }
-    empty_matches(rows,native.text(needle),!any)
+    empty_matches(rows,query,!any)
+    y
 }
-
+priv fn passage_title(v: native.Obj,quote: native.Obj,show: bool) needs { native.Apple } {
+    let r = bounds(v)
+    let from = if show { 0.0 } else { frame_of(quote).y }
+    hidden(native.Apple.associated(v,native.Apple.sel(c"inkTitle")),!show)
+    if r.y != from { let _ = native.Apple.rect(v,native.Apple.sel(c"setBounds:"),native.frame(0.0,from,r.w,r.h+r.y-from)) }
+}
+priv fn matched_words(words: native.Obj,needle: native.Obj) -> str needs { native.Apple } {
+    let whole = native.text(words)
+    if native.get(needle,c"length").bits() == 0 { return whole }
+    let r = native.Apple.range_of(words,native.Apple.sel(c"localizedStandardRangeOfString:"),needle)
+    if r.length == 0 { return whole }
+    quote_preview(native.text(native.send(words,c"substringToIndex:",native.num(r.location))),native.text(native.send(words,c"substringFromIndex:",native.num(r.location))))
+}
+/// A passage from just before its match, which five lines might not reach.
+pub fn quote_preview(before: str,rest: str) -> str {
+    let count = 0u64
+    for _ in before.chars() { count += 1 }
+    let from = if count > 28 { count-28 } else { 0 }
+    let near = ""
+    let i = 0u64
+    let kept = 0u64
+    for c in before.chars() {
+        i += 1
+        if i <= from { continue }
+        if c == 10 || c == 13 { near = ""; kept = 0; from = i } else { std.text.push_char(mut near,c); kept += 1 }
+    }
+    if from == 0 { return "$before$rest" }
+    for c in rest.chars() {
+        if kept == 650 { break }
+        std.text.push_char(mut near,c)
+        kept += 1
+    }
+    "…$near"
+}
+test "a search shows a passage from just before its match" {
+    assert quote_preview("","whales") == "whales"
+    assert quote_preview("Of the ","whales") == "Of the whales"
+    assert quote_preview("0123456789012345678901234567890 and ","whales") == "…89012345678901234567890 and whales"
+    assert quote_preview("First line\nthen ","whales") == "…then whales"
+}
 
 priv fn activity_link(f: Form,y: f64) -> native.Obj needs { native.Apple } {
     let phone = native.phone()
-    let history = sources.ReadingHistory.from_json(native.text(node(f.db,"profile.history"))) ?? sources.ReadingHistory.new()
+    let raw = native.text(node(f.db,"profile.history"))
+    let unreadable = false
+    let history = sources.ReadingHistory.from_json(raw) ?? { unreadable = !raw.is_empty(); sources.ReadingHistory.new() }
+    // The pin stands between the chart and the arrow.
+    let shift = if phone && is_pin(f.db,"activity") { 22.0 } else { 0.0 }
     let now = sources.Date.from_unix_f64(native.Apple.d(native.get(native.Apple.cls(c"NSDate"),c"date"),native.Apple.sel(c"timeIntervalSince1970")))
-    let tz = sources.TimeZone.fixed(native.get(native.get(native.Apple.cls(c"NSTimeZone"),c"localTimeZone"),c"secondsFromGMT").bits().to_i64().to_i32())
+    let tz = sources.TimeZone.fixed(reader_tz_offset(native.get(native.get(native.Apple.cls(c"NSTimeZone"),c"localTimeZone"),c"secondsFromGMT").bits()))
     let times: Vec<f64> = []
     let goal = std.f64.min(120.0,std.f64.max(0.0,value(native.preferences(),"inkling.dailyReadingMinutes"))).to_i64()
     // A few seconds on the first day shouldn't look like a full day.
@@ -552,16 +625,16 @@ priv fn activity_link(f: Form,y: f64) -> native.Obj needs { native.Apple } {
         peak = std.f64.max(peak,seconds)
     }
     // The words need the chart's room at the accessibility sizes.
-    let chart = !phone || value(f.db,"size") <= 25.0
+    let chart = !unreadable && (!phone || value(f.db,"size") <= 25.0)
     for i in 0u64..(if chart { 7u64 } else { 0 }) {
         let h = if times[i] > 0.0 { std.f64.max(8.0,times[i]/peak*36.0) } else { 4.0 }
         let v = box(f.db,f.doc,"profile.activity-bar")
-        place(v,if phone { f.w-115.0 } else { f.w-146.0 }+i.to_f64()*11.0,y+(if phone { 44.0 } else { 48.0 })-h,7.0,h)
+        place(v,if phone { f.w-115.0-shift } else { f.w-146.0 }+i.to_f64()*11.0,y+(if phone { 44.0 } else { 48.0 })-h,7.0,h)
         native.fill(v,if times[i] > 0.0 { native.progress(f.p) } else { f.p.hairline },std.f64.min(3.5,h/2.0))
     }
     let time = reading_duration(times[6])
     let streak = history.streak(now,goal,tz)
-    let summary = if goal > 0 { "$time of $goal min today" } else if streak > 1 { "$time today · $streak-day streak" } else { "$time today" }
+    let summary = if unreadable { "History unavailable" } else if goal > 0 { "$time of $goal min today" } else if streak > 1 { "$time today · $streak-day streak" } else { "$time today" }
     let name = f.words("Reading activity",if phone { y } else { y+4.0 },30.0,false)
     style(name,"SourceSerif4-Semibold",reader_scaled_pt(19.0,0.0),f.p.ink)
     let under = f.words(summary,if phone { y+28.0 } else { y+34.0 },26.0,true)
@@ -571,7 +644,7 @@ priv fn activity_link(f: Form,y: f64) -> native.Obj needs { native.Apple } {
     native.identify(b,"profile-activity","Reading activity, $summary")
     place(b,8.0,y,f.w-16.0,64.0)
     if large_type() {
-        let w = f.w-(if chart { 143.0 } else { 60.0 })
+        let w = f.w-shift-(if chart { 143.0 } else { 60.0 })
         let (nh,uh) = (words_height(name,w),words_height(under,w))
         let h = std.f64.max(64.0,nh+uh+14.0)
         place(name,20.0,y+(h-nh-uh-2.0)/2.0,w,nh)

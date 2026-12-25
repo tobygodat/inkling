@@ -1137,7 +1137,7 @@ extension PhoneSnapshots {
                 }
                 try film("voice-sheet") {
                     speedPt.tap()
-                    let faster = app.buttons["increase-speed"].firstMatch
+                    let faster = app.buttons.matching(NSPredicate(format: "identifier == 'increase-speed' OR label ==[c] 'Increase Speed'")).firstMatch
                     XCTAssertTrue(faster.wait(for: \.isHittable, toEqual: true, timeout: 5))
                     usleep(500_000)
                     let more = spot(faster)

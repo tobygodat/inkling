@@ -16,9 +16,8 @@ extension PhoneSnapshots {
             shoot("empty-\(name)")
         }
         capture("inbox", "Nothing to read yet")
-        for (filter, title) in [("progress", "No unfinished articles"), ("newsletters", "Newsletters and feeds"), ("feeds", "Newsletters and feeds")] {
-            let id = filter == "progress" && app.buttons["inbox-filter-inProgress"].exists ? "inProgress" : filter
-            app.buttons["inbox-filter-\(id)"].tap()
+        for (filter, title) in [("inProgress", "No unfinished articles"), ("newsletters", "Newsletters and feeds"), ("feeds", "Newsletters and feeds")] {
+            app.buttons["inbox-filter-\(filter)"].tap()
             capture(filter, title)
         }
         app.buttons["tab-library"].tap()

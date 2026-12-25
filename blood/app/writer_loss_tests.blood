@@ -1,0 +1,199 @@
+namespace app
+
+const REVIEWED: str = "saw teh boat and teh dog"
+
+/// Two drafts, the first open in a real editor with a review of it on the page.
+priv fn open_review(dir: str) -> native.Obj needs { native.Apple, std.sys.Fs } fails { std.sys.IoError } {
+    let docs = core.documents.Documents.new(dir)
+    docs.write("other","other")?
+    docs.write("a",REVIEWED)?
+    let root = native.make(c"NSObject")
+    let db = voice_dict()
+    native.Apple.associate(root,native.Apple.sel(c"inkStore"),db,1)
+    native.put(db,"directory",native.string(dir))
+    save(db,"layout",1.0)
+    save(db,"page",1.0)
+    save(db,"target",1.0)
+    save(db,"tab",2.0)
+    save(db,"writer.initial",1.0)
+    let editor = native.send(native.Apple.cls(c"NSTextView"),c"textViewUsingTextLayoutManager:",native.num(1))
+    native.set(editor,c"setAllowsUndo:",native.num(1))
+    native.set(editor,c"setString:",native.string(REVIEWED))
+    native.put(db,"writer.editor",editor)
+    native.put(db,"writer.gate",voice_dict())
+    draft_items(db,dir)
+    select_draft(db,"a")
+    native.put(db,"writer.id",native.string("a"))
+    native.put(db,"writer.item",entry(db,2,value(db,"selection").to_u64()))
+    native.put(db,"writer.disk",native.string(REVIEWED))
+    native.put(db,"review.session",native.string(pack_review(core.review.Review.new(REVIEWED,"saw the boat and the dog"))))
+    save(db,"review.active",2.0)
+    root
+}
+priv fn press_delete(root: native.Obj, id: str) needs { native.Apple, Library, Settings } {
+    let db = store(root)
+    for i in 0u64..native.get(node(db,"items2"),c"count").bits() {
+        if native.text(node(entry(db,2,i),"id")) == id { native.put(db,"writer.delete",entry(db,2,i)) }
+    }
+    writer_action(root,404)
+}
+
+test "deleting a draft and undoing it keeps what its review accepted" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.with_prefix("inkling-loss")?
+        defer { let _ = try temp.close() }
+        let root = open_review(temp.path())?
+        let db = store(root)
+        let docs = core.documents.Documents.new(temp.path())
+        review_action(db,412)
+        press_delete(root,"a")
+        assert !std.sys.Fs.exists(docs.path("a")?)? && value(db,"review.active") == 0.0
+        writer_action(root,405)
+        assert docs.read("a")? == "saw the boat and teh dog"
+        // Sync brought the draft back before the undo. Neither text goes.
+        native.put(db,"writer.id",native.string("a"))
+        press_delete(root,"a")
+        docs.write("a","from the phone")?
+        writer_action(root,405)
+        assert docs.read("a")? == "from the phone" && node(db,"writer.deleted") == native.nil()
+        let texts: Vec<str> = []
+        for d in docs.list() { texts.push(docs.read(d.id)?) }
+        assert texts.len() == 3 && texts.contains("saw the boat and teh dog")
+    }
+}
+
+test "leaving, quitting and a full disk keep a review's decisions as they stand" {
+    provide { Services, native.Apple, Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.with_prefix("inkling-loss")?
+        defer { let _ = try temp.close() }
+        let root = open_review(temp.path())?
+        let db = store(root)
+        let docs = core.documents.Documents.new(temp.path())
+        review_action(db,412)
+        // The app goes to the background and may never come back.
+        assert writer_flush(db)
+        assert docs.read("a")? == "saw the boat and teh dog" && value(db,"review.active") == 2.0
+        // A question asked over the review is stopped. The review stays.
+        native.put(db,"ask.token",voice_dict())
+        ask_action(root,502)
+        assert value(db,"review.active") == 2.0 && node(db,"ask.token") == native.nil()
+        // The disk refuses the next one, so the app must not quit.
+        save(db,"review.index",1.0)
+        native.put(db,"review.session",native.string(native.text(node(db,"review.session")).replace("\"decision\":1","\"decision\":0")))
+        std.sys.Fs.rename("${temp.path()}/documents","${temp.path()}/kept")?
+        std.sys.write_text("${temp.path()}/documents","full")?
+        assert writer_close(root,native.nil(),native.nil()) == 0
+        std.sys.Fs.remove("${temp.path()}/documents")?
+        std.sys.Fs.rename("${temp.path()}/kept","${temp.path()}/documents")?
+        // Undone before the review ends, so the writer's own words come back.
+        review_action(db,414)
+        assert docs.read("a")? == REVIEWED && writer_body(db) == .Some(REVIEWED.clone()) && value(db,"writer.dirty") == 0.0
+        assert docs.list().len() == 2
+    }
+}
+
+test "an answer about words changed since, or an undo behind a review, never writes over the draft" {
+    provide { Services, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.with_prefix("inkling-loss")?
+        defer { let _ = try temp.close() }
+        let root = open_review(temp.path())?
+        let db = store(root)
+        let docs = core.documents.Documents.new(temp.path())
+        review_action(db,412)
+        native.set(node(db,"writer.editor"),c"setString:",native.string("typed since"))
+        save(db,"writer.dirty",1.0)
+        assert writer_flush(db) && docs.read("a")? == "typed since"
+        // The answer lands before those words are saved.
+        native.set(node(db,"writer.editor"),c"setString:",native.string("typed again"))
+        save(db,"writer.dirty",1.0)
+        save(db,"review.active",1.0)
+        let job = voice_dict()
+        native.put(job,"root",root)
+        native.put(db,"ask.token",voice_dict())
+        native.put(job,"ask.token",node(db,"ask.token"))
+        save(job,"ask.kind",1.0)
+        save(job,"ask.started",1.0)
+        save(job,"ask.finished",1.0)
+        native.put(job,"writer.id",node(db,"writer.id"))
+        native.put(job,"ask.body",native.string("typed since"))
+        native.put(job,"review.session",native.string(pack_review(core.review.Review.new("typed since","typed after"))))
+        ask_reply(native.Apple.retain(job))
+        assert value(db,"review.active") == 0.0
+        assert writer_flush(db) && docs.read("a")? == "typed again"
+    }
+}
+
+test "undo behind a review leaves the words it is about" {
+    provide { Services, native.Apple, Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.with_prefix("inkling-loss")?
+        defer { let _ = try temp.close() }
+        let first = open_review(temp.path())?
+        let db = store(first)
+        let cls = native.subclass(c"NSObject",c"InkUndoTest")
+        assert native.method(cls,c"windowWillReturnUndoManager:",Events.writer_history(),c"@@:@")
+        for sel in [c"writerEdit:",c"writerCount:",c"writerSave:"] { assert native.method(cls,sel,Events.event(),c"v@:@") }
+        native.Apple.register(cls)
+        let root = native.make(c"InkUndoTest")
+        native.Apple.associate(root,native.Apple.sel(c"inkStore"),db,1)
+        let window = native.make(c"NSWindow")
+        native.set(window,c"setDelegate:",root)
+        let editor = node(db,"writer.editor")
+        native.add(native.get(window,c"contentView"),editor)
+        native.set(editor,c"setString:",native.string("saw teh boat"))
+        native.observe(root,c"writerEdit:","NSTextStorageDidProcessEditingNotification",native.get(editor,c"textStorage"))
+        save(db,"review.active",0.0)
+        let manager = native.get(editor,c"undoManager")
+        // Each group stands for an event of its own.
+        native.set(manager,c"setGroupsByEvent:",native.nil())
+        let _ = native.get(manager,c"beginUndoGrouping")
+        proof_type(editor," and teh dog",false)
+        let _ = native.get(manager,c"endUndoGrouping")
+        assert native.get(manager,c"canUndo").bits() & 255 == 1
+        save(db,"review.active",2.0)
+        native.set(window,c"undo:",native.nil())
+        assert writer_body(db) == .Some(REVIEWED.clone())
+        let _ = native.get(manager,c"beginUndoGrouping")
+        review_action(db,413)
+        let _ = native.get(manager,c"endUndoGrouping")
+        assert core.documents.Documents.new(temp.path()).read("a")? == "saw the boat and the dog"
+        // The review is one edit, and the typing before it is still there to undo.
+        native.set(window,c"undo:",native.nil())
+        assert writer_body(db) == .Some(REVIEWED.clone())
+        native.set(window,c"undo:",native.nil())
+        assert writer_body(db) == .Some("saw teh boat")
+        native.set(window,c"setDelegate:",native.nil())
+        native.set(native.get(native.Apple.cls(c"NSNotificationCenter"),c"defaultCenter"),c"removeObserver:",root)
+    }
+}
+
+test "a new paper is on the disk before it takes the old settings' place" {
+    let ctrl = std.sync.Shared.new_mutex(FaultState {})
+    defer std.sync.Shared.release_mutex(move ctrl)
+    provide { std.sys.Host, native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.with_prefix("inkling-look")?
+        defer { let _ = try temp.close() }
+        let db = voice_dict()
+        native.put(db,"directory",native.string(temp.path()))
+        core.store.Settings.decode(r#"{"provider":"Gemini"}"#).save(temp.path())?
+        for n in 1u64..=4 {
+            std.sync.Shared.with_mutex(ctrl) { mut st => st = FaultState { kind: .DiskFull,target_op: n } }
+            let ok = provide { FaultFs(ctrl) } { reader_update(db,222) }
+            let now = core.store.Settings.load(temp.path())
+            assert now.provider == .Gemini && ok == (n == 4) && (now.reading.look.mode == .Sepia) == ok
+            assert list_tmp_files(temp.path()).is_empty()
+        }
+        let steps = std.sync.Shared.with_mutex(ctrl) { st => st.ops.clone() }
+        assert steps.len() == 3 && steps[1].contains("write_all") && steps[2].contains("rename")
+        assert std.sync.Shared.with_mutex(ctrl) { st => st.synced == 2 }
+    }
+}
