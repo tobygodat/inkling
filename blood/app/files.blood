@@ -12,6 +12,7 @@ pub fn pick_file(root: native.Obj,bookmarks: bool) needs { native.Apple,Events }
     let types = file_types(if bookmarks { ["html","csv","txt"] } else { ["epub","pdf"] })
     let picker = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIDocumentPickerViewController"),c"alloc"),native.Apple.sel(c"initForOpeningContentTypes:asCopy:"),types,native.num(1)))
     native.set(picker,c"setDelegate:",root)
+    native.set(picker,c"setAllowsMultipleSelection:",native.num(if bookmarks { 0 } else { 1 }))
     native.sheet(top(root),picker)
 }
 priv fn file_types(exts: Vec<str>) -> native.Obj needs { native.Apple } {
@@ -33,7 +34,7 @@ pub fn next_book(root: native.Obj) needs { native.Apple,Events } {
     let db = store(root)
     let files = node(db,"sources.files")
     if value(db,"sources.busy") > 0.0 || native.get(files,c"count").bits() == 0 { return }
-    native.put(db,"sources.file",native.get(files,c"firstObject"))
+    native.put(db,"sources.adding",native.get(files,c"firstObject"))
     native.set(files,c"removeObjectAtIndex:",native.nil())
     request_import(root,"file")
 }
@@ -43,8 +44,31 @@ pub fn files_picked(move root: native.Obj,move cmd: native.Obj,move picker: nati
         let url = native.get(urls,c"firstObject")
         if url == native.nil() { return }
         let db = store(root)
-        native.put(db,"sources.file",url)
-        if route(root) == "setup" && value(db,"sources.kind") == 3.0 { validate_source(db) }
-        else { request_import(root,"file") }
+        if route(root) == "setup" && value(db,"sources.kind") == 3.0 { native.put(db,"sources.file",url); check_bookmarks(root) }
+        else { add_books(root,urls) }
+    }
+}
+test "books picked together, or during another import, wait their turn" {
+    provide { native.Apple,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let root = native.make(c"NSObject")
+        let db = native.make(c"NSMutableDictionary")
+        native.Apple.associate(root,native.Apple.sel(c"inkStore"),db,1)
+        native.put(db,"directory",native.string("data"))
+        save(db,"sources.busy",1.0)
+        let urls = native.make(c"NSMutableArray")
+        for name in ["/one.epub","/two.pdf"] { native.set(urls,c"addObject:",native.url("file://$name")) }
+        add_books(root,urls)
+        next_book(root)
+        assert native.get(node(db,"sources.files"),c"count").bits() == 2
+        // Without a folder no import starts, so each one stays to be seen.
+        reader_drop(db,"directory")
+        save(db,"sources.busy",0.0)
+        for path in ["/one.epub","/two.pdf"] {
+            next_book(root)
+            assert native.text(native.get(node(db,"sources.adding"),c"path")) == path
+        }
+        assert native.get(node(db,"sources.files"),c"count").bits() == 0
     }
 }

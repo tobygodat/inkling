@@ -17,8 +17,24 @@ priv layer ProgressRequests(sent: std.sync.Shared<std.sync.Mutex<Vec<str>>>): ho
     fn close(id: u64) {}
 }
 
+priv layer NoNetwork: host.Http {
+    fn send(req: host.Request) -> host.Response fails { host.HttpError } { fail .Offline }
+    fn open(req: host.Request) -> host.Opened fails { host.HttpError } { fail .Offline }
+    fn read(id: u64) -> Vec<u8> fails { host.HttpError } { [] }
+    fn close(id: u64) {}
+}
+priv layer NoKeys: host.Secrets {
+    fn get(name: str) -> Option<str> fails { host.SecretError } { .None }
+    fn set(name: str,value: str) fails { host.SecretError } { fail host.SecretError { message: "locked" } }
+    fn remove(name: str) fails { host.SecretError } {}
+}
+priv layer ImportLog(said: std.sync.Shared<std.sync.Mutex<Vec<str>>>): ImportEvents {
+    fn status(id: str,words: str) { std.sync.Shared.with_mutex(said) { mut log => log.push("$id: $words") } }
+    fn imported() { std.sync.Shared.with_mutex(said) { mut log => log.push("imported") } }
+}
+
 test "Readwise resumes the saved page before repairing a skipped document" {
-    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,NoPDF,books.import.NoImages,importing.Article,sources.NeverCancelled } {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,NoPDF,books.import.NoImages,importing.Article,sources.NeverCancelled,QuietImport } {
         let stream = std.sync.Shared.new_mutex(Vec.new<u8>())
         defer std.sync.Shared.release_mutex(move stream)
         provide { SourceStore("data/library"),Fixtures("fixtures",stream) } {
@@ -34,6 +50,7 @@ test "Readwise resumes the saved page before repairing a skipped document" {
             assert next.catalog.connections[0].documents is .Some(_)
             assert next.catalog.connections[0].since is .None
             assert next.catalog.items_for("readwise").len() == 1
+            assert next.catalog.connections[0].problem == .Some("Couldn’t reach this source. Check your connection and try again.")
             std.sys.write_text("fixtures/page2.json","{\"results\":[{\"id\":\"second\",\"title\":\"Second Page\",\"source_url\":\"https://coast.example/2\",\"html_content\":\"$text\"},{\"id\":\"third\",\"title\":\"Last Article\",\"source_url\":\"https://coast.example/3\"}]}")?
             // The UI saves while the worker holds an older snapshot.
             edit_source("data",.Default { kind: .Share,destination: .Library })?
@@ -41,12 +58,19 @@ test "Readwise resumes the saved page before repairing a skipped document" {
             let live = sources.SourceCatalog.load("data")?
             assert live.connections[0].send_progress
             assert live.defaults.get_cloned("share") == .Some(.Library)
-            next.update(0,"fixture",.None,false)?
+            let said = std.sync.Shared.new_mutex(Vec.new<str>())
+            defer std.sync.Shared.release_mutex(move said)
+            provide { ImportLog(said) } { next.update(0,"fixture",.None,false)? }
+            assert std.sync.Shared.with_mutex(said) { mut log => log.clone() } == [
+                "readwise: Checking Readwise…","readwise: Readwise · 1 checked · 0 new","readwise: Readwise · 2 checked · 1 new",
+                "imported","readwise: Collecting Readwise highlights…",
+            ]
             let retry = import_pass("data","")?
             assert retry.catalog.defaults.get_cloned("share") == .Some(.Library)
             assert retry.catalog.connections[0].destination == .Inbox
             assert !retry.catalog.connections[0].automatic
             assert retry.catalog.connections[0].send_progress
+            assert retry.catalog.connections[0].problem == .Some("1 item unavailable. Last Article — Couldn’t reach this source. Check your connection and try again.")
             assert retry.catalog.connections[0].since is .Some(_)
             assert retry.catalog.connections[0].retry_reader_ids is .Some(_)
             assert retry.catalog.items_for("readwise").len() == 2
@@ -78,12 +102,57 @@ test "Readwise resumes the saved page before repairing a skipped document" {
                 after.update(0,"fixture",.Some(sources.SourcePage { entries: [] }),false)?
                 assert std.sync.Shared.with_mutex(sent) { mut requests => requests.clone() } == ["https://readwise.io/api/v3/update/second/","https://readwise.io/api/v3/update/first/"]
             }
+            library.set_position(open,books.book.Position { fraction: 0.9f32 })?
+            provide { NoNetwork } {
+                let failing = import_pass("data","")?
+                failing.update(0,"fixture",.Some(sources.SourcePage { entries: [] }),false)?
+                assert (failing.catalog.connections[0].problem ?? "").starts_with("Couldn’t send progress for 1 item. Refresh to retry.")
+                edit_source("data",.Configure { id: "readwise",destination: .Library,automatic: false,progress: false })?
+                // This pass read its settings before the switch was turned off.
+                failing.catalog.connections[0].send_progress = true
+                failing.update(0,"fixture",.Some(sources.SourcePage { entries: [] }),false)?
+                assert !(failing.catalog.connections[0].problem ?? "").contains("progress")
+            }
         }
     }
 }
 
+test "a followed LessWrong feed is named by what was chosen" {
+    let title = "LessWrong"
+    assert feed_name(.LessWrong,.Curated,"",title) == "LessWrong · Curated"
+    assert feed_name(.LessWrong,.Frontpage,"",title) == "LessWrong · Frontpage"
+    assert feed_name(.LessWrong,.Topic,"https://www.lesswrong.com/w/tide-pools/",title) == "LessWrong · Tide Pools"
+    assert feed_name(.LessWrong,.Author,"élise-west",title) == "LessWrong · Élise West"
+    assert feed_name(.Rss,.Rss,"https://coast.example","Coast") == "Coast"
+}
+
+priv fn why(path: str) -> str needs { std.sys.Fs,host.Hash,std.sys.Random } {
+    let result = try read_bookmarks(path)
+    if result is .Err(e) { e.message.clone() } else { "" }
+}
+test "an unusable bookmarks file says why, and a new source goes first" {
+    provide { std.sys.MemFs,std.sys.Random.Fixed,host.PureHash,SingleWriter,NoKeys } {
+        std.sys.write_text("none.html","<p>No links here</p>")?
+        std.sys.write_text("one.html","<a href=\"https://coast.example/1\">Shore</a>")?
+        std.sys.Fs.write("bad.html",[0xff,0xfe,0x00,0x41])?
+        std.sys.Fs.write("large.html",Vec.filled(sources.BOOKMARK_MAX_BYTES+1,0x20u8))?
+        assert why("none.html") == "This file doesn’t contain any web links."
+        assert why("bad.html") == "Couldn’t read the file. Try an HTML or UTF-8 export."
+        assert why("missing.html") == "Couldn’t read the file. Try an HTML or UTF-8 export."
+        assert why("large.html") == "Choose a file smaller than 25 MB."
+        assert read_bookmarks("one.html")?.len() == 1
+        std.sys.Fs.make_dir_all("data")?
+        for name in ["First","Second"] {
+            let pass = import_pass("data","")?
+            pass.install(sources.SourceConnection.new(.Rss,name,.Some("https://coast.example/$name"),.Automatic),"")?
+        }
+        let saved = sources.SourceCatalog.load("data")?
+        assert saved.connections[0].name == "Second" && saved.connections[1].name == "First"
+    }
+}
+
 test "two providers share an offline copy while keeping their tags and highlights" {
-    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,NoPDF,books.import.NoImages,importing.Article,sources.NeverCancelled } {
+    provide { std.sys.MemFs,std.sys.Clock.Live,std.sys.Random.Fixed,host.PureHash,SingleWriter,NoPDF,books.import.NoImages,importing.Article,sources.NeverCancelled,QuietImport } {
         let stream = std.sync.Shared.new_mutex(Vec.new<u8>())
         defer std.sync.Shared.release_mutex(move stream)
         provide { SourceStore("data/library"),Fixtures("fixtures",stream) } {
@@ -107,7 +176,7 @@ test "two providers share an offline copy while keeping their tags and highlight
             let broken = sources.SourceEntry { id: "21",title: "Walk" }
             second.update(1,"fixture",.Some(sources.SourcePage { entries: [broken] }),false)?
             let retry = import_pass("data","")?
-            assert retry.catalog.connections[1].problem is .Some(_)
+            assert retry.catalog.connections[1].problem == .Some("1 item unavailable. Walk — No usable link was supplied.")
             assert retry.catalog.connections[1].since is .None
             retry.update(1,"fixture",.None,false)?
             let catalog = sources.SourceCatalog.load("data")?

@@ -5,12 +5,16 @@ pub fn authenticate(job: native.Obj, url: str) -> str needs { native.Apple, Even
     if isolated() { fail sync.ClientError.Cancelled }
     let gate = native.make(c"NSCondition")
     native.put(job,"account.gate",gate)
-    native.put(job,"account.url",native.url(url))
+    let address = native.url(url)
+    if address == native.nil() { fail sync.ClientError.Sync { message: "The server’s sign-in address wasn’t valid." } }
+    native.put(job,"account.url",address)
     let _ = native.get(gate,c"lock")
     defer { let _ = native.get(gate,c"unlock") }
     native.post(job,Events.browser())
     while node(job,"account.callback") == native.nil() { let _ = native.get(gate,c"wait") }
     let callback = native.text(node(job,"account.callback"))
+    let failure = node(job,"account.failure")
+    if failure != native.nil() { fail sync.ClientError.Sync { message: native.text(failure) } }
     if callback.is_empty() { fail sync.ClientError.Cancelled }
     callback
 }
@@ -26,6 +30,8 @@ pub fn auth_callback(move job: native.Obj, move url: native.Obj, move error: nat
         let gate = node(job,"account.gate")
         let _ = native.get(gate,c"lock")
         native.set(job,c"removeObjectForKey:",native.string("account.session"))
+        // Code 1 is the reader closing the sheet, which needs no words.
+        if error != native.nil() && native.get(error,c"code").bits() != 1 { native.put(job,"account.failure",native.get(error,c"localizedDescription")) }
         native.put(job,"account.callback",native.string(native.text(native.get(url,c"absoluteString"))))
         let _ = native.get(gate,c"signal")
         let _ = native.get(gate,c"unlock")
@@ -45,6 +51,9 @@ pub fn browser(move job: native.Obj) {
             native.Apple.sel(c"initWithURL:callbackURLScheme:completionHandler:"),node(job,"account.url"),native.string("inkling"),block))
         native.set(session,c"setPresentationContextProvider:",node(job,"root"))
         native.put(job,"account.session",session)
-        if native.get(session,c"start").bits() == 0 { auth_callback(job,native.nil(),native.nil()) }
+        if native.get(session,c"start").bits()&1 == 0 {
+            native.put(job,"account.failure",native.string("Sign-in couldn’t open."))
+            auth_callback(job,native.nil(),native.nil())
+        }
     }
 }
