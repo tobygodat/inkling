@@ -116,6 +116,14 @@ pub fn writer_snapshot(db: native.Obj) -> native.Obj needs { native.Apple } {
     native.Apple.auto(native.get(string,c"copy"))
 }
 
+/// What is to be saved: the draft, with what an open review of it has accepted so far.
+priv fn writer_kept(db: native.Obj) -> native.Obj needs { native.Apple } {
+    let live = writer_snapshot(db)
+    if value(db,"review.active") != 2.0 { return live }
+    let .Some(r) = unpack_review(native.text(node(db,"review.session"))) else { return live }
+    if nsstring_utf8(live) == .Some(r.draft.clone()) { native.string(r.result()) } else { live }
+}
+
 pub fn writer_body(db: native.Obj) -> Option<str> needs { native.Apple } {
     nsstring_utf8(native.get(native.get(node(db,"writer.editor"),c"textStorage"),c"string"))
 }
@@ -228,7 +236,7 @@ pub fn writer_save(root: native.Obj) needs { native.Apple, Events } {
     }
     let dir = directory(db)
     if dir.is_empty() { return }
-    let snap = writer_snapshot(db)
+    let snap = writer_kept(db)
     if snap == native.nil() { return }
     let rev = value(db,"writer.rev")
     if rev <= value(db,"writer.savedRev") {
@@ -375,12 +383,14 @@ pub fn writer_leave(db: native.Obj) -> bool needs { Library,native.Apple } {
 }
 
 /// An explicit exit also snapshots marked text, even before the editor's
-/// change callback. Keep the immutable string until the rename succeeds.
+/// change callback. Keep the immutable string until the rename succeeds. A review stays open and
+/// its decisions can still change, but the app may never come back to finish it.
 pub fn writer_flush(db: native.Obj) -> bool needs { Library,native.Apple } {
     if node(db,"writer.disk") == native.nil() { return value(db,"writer.dirty") == 0.0 }
     if composing(node(db,"writer.editor")) { save(db,"writer.dirty",1.0) }
+    if value(db,"review.active") == 2.0 && native.send(writer_kept(db),c"isEqualToString:",node(db,"writer.disk")).bits() & 255 == 0 { save(db,"writer.dirty",1.0) }
     if value(db,"writer.dirty") == 0.0 { return true }
-    let snap = writer_snapshot(db)
+    let snap = writer_kept(db)
     let .Some(body) = nsstring_utf8(snap) else { return false }
     native.put(db,"writer.pending",snap)
     let ok = Library.writer(db,.Save)
@@ -615,9 +625,7 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
             item = entry(db,2,value(db,"selection").to_u64())
         }
         if different {
-            if value(db,"review.active") == 1.0 { ask_stop(db) }
-            save(db,"review.active",0.0)
-            forget(db,"review.session")
+            review_drop(db)
             forget(db,"writer.notice")
             save(db,"review.version",1.0)
         }
@@ -693,7 +701,6 @@ pub fn writer_action(root: native.Obj, tag: u64) needs { Library,Settings,native
         save(db,"searching",0.0); save(db,"dirty",1.0)
         return
     }
-    if tag != 404 { review_leave(db) }
     if !writer_leave(db) { return }
     if value(db,"tab") != 2.0 { switch_tab(root,3) }
     if tag == 404 {
@@ -701,7 +708,7 @@ pub fn writer_action(root: native.Obj, tag: u64) needs { Library,Settings,native
         if Library.writer(db,.Delete) {
             save(db,"selection",0.0)
             let current = native.text(node(db,"writer.id"))
-            if !current.is_empty() { select_draft(db,current) }
+            if current.is_empty() { review_drop(db) } else { select_draft(db,current) }
             if native.phone() || native.get(node(db,"items2"),c"count").bits() == 0 { go(root,0.0) }
         }
         else { issue(db,"Couldn’t delete this draft.") }
@@ -752,6 +759,18 @@ pub fn writer_row(root: native.Obj, row: native.Obj, item: native.Obj, slot: u64
     }
     native.set(row,c"setMenu:",node(db,"writer.menu$slot"))
     native.Apple.associate(action,native.Apple.sel(c"writerItem"),item,1)
+}
+
+/// Undo reaches a locked editor, and would take away words that a review behind it is about. While
+/// one is asked for or open, the window has nothing to undo.
+@c_fn("ink_writer_history")
+pub fn writer_history(move root: native.Obj, move cmd: native.Obj, move sender: native.Obj) -> native.Obj {
+    provide { native.Apple } {
+        let db = store(root)
+        let key = if value(db,"review.active") == 0.0 { "writer.history" } else { "review.history" }
+        if node(db,key) == native.nil() { native.put(db,key,native.make(c"NSUndoManager")) }
+        node(db,key)
+    }
 }
 
 /// Returning NSTerminateCancel keeps a failed save in its live window. A
