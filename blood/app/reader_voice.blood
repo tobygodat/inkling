@@ -114,6 +114,7 @@ pub fn reader_voice_methods(cls: native.Obj) -> bool needs { native.Apple, Reade
         && native.method(cls, c"voiceGap:", ReaderEvents.event(), c"v@:@")
         && native.method(cls, c"voiceAuditionTick:", ReaderEvents.event(), c"v@:@")
         && native.method(cls, c"voiceSlider:", ReaderEvents.event(), c"v@:@")
+        && native.method(cls, c"voiceSlid:", ReaderEvents.event(), c"v@:@")
         && native.method(cls, c"voiceField:", ReaderEvents.event(), c"v@:@")
         && native.method(cls, c"voiceReturn:", ReaderEvents.event(), c"v@:@")
         && native.method(cls, c"speechSynthesizer:willSpeakRangeOfSpeechString:utterance:", ReaderEvents.spoken(), c"v@:@{_NSRange=QQ}@")
@@ -290,7 +291,11 @@ priv fn voice_fill_buffer(root: native.Obj) needs { native.Apple } {
 priv fn voice_failed_neural(root: native.Obj) needs { native.Apple, Library } {
     let db = store(root)
     let name = voice_name(voice_current(db))
+    // The files are gone or damaged, so the voices can be downloaded again.
+    let gone = value(db, "voice.gone") == 1.0
+    reader_drop(db, "voice.gone")
     voice_select(root, "system")
+    if gone { save(db, "voice.installed", 0.0) }
     native.put(db, "voice.notice", native.string("Couldn’t play $name. Switched to the system voice."))
     save(db, "reader.panel", 300.0)
     refresh(root, false)
@@ -314,6 +319,7 @@ pub fn voice_synth_delivered(root: native.Obj, job: native.Obj) needs { native.A
     let failed = node(job, "player") == native.nil()
     let player = node(job, "player")
     let dur = value(job, "duration")
+    if value(job, "gone") == 1.0 { save(db, "voice.gone", 1.0) }
     let ahead = node(db, "voice.ahead")
     if ahead != native.nil() && voice_count(ahead) > 0 {
         let last = voice_at(ahead, voice_count(ahead) - 1)
@@ -380,7 +386,14 @@ priv fn voice_play_current(root: native.Obj) needs { native.Apple, Library } {
     if player != native.nil() {
         if !voice_silent() {
             let ok = native.get(player, c"play").bits() & 255 != 0
-            if !ok { voice_failed_neural(root); return }
+            if !ok {
+                // A call can take the sound away between two sentences. Play tries again, and only a
+                // second refusal is the voice's fault.
+                if value(db, "voice.refused") == 1.0 { save(db, "voice.refused", 0.0); voice_failed_neural(root) }
+                else { save(db, "voice.refused", 1.0); voice_pause(root) }
+                return
+            }
+            save(db, "voice.refused", 0.0)
         }
         voice_fill_buffer(root)
     } else if seg.needs_system {
@@ -439,29 +452,48 @@ pub fn voice_start_at(root: native.Obj, at: u64, clear_sel: bool) needs { native
     if storage == native.nil() { return }
     reader_voice_stop(db)
     voice_audition_stop(root)
+    save(db, "voice.tab", value(db, "tab"))
     let profile = voice_profile(db)
     if voice_casts(profile) && voice_casting_known(storage) == native.nil() {
-        // Only right after the book opens, or its cast is turned on.
+        // Only right after the book opens, or its cast is turned on. The controls answer meanwhile.
         voice_cast_book(root)
         save(db, "voice.startAt", at.to_f64())
         save(db, "voice.startClear", if clear_sel { 1.0 } else { 0.0 })
+        voice_save(db, VoiceState { phase: .Playing })
+        save(db, "voice.preparing", 1.0)
         return
     }
+    voice_begin(root, at, clear_sel, false)
+}
+
+/// `held` when the reader paused, or left the page, before there was anything to play.
+pub fn voice_begin(root: native.Obj, at: u64, clear_sel: bool, held: bool) needs { native.Apple, Library } {
+    let db = store(root)
+    let storage = node(node(db, "reader.model"), "reader.text")
+    reader_voice_stop(db)
+    let profile = voice_profile(db)
     let plan = voice_plan_new(storage, profile)
-    let .Some(first) = voice_plan_next(mut plan, at) else { return }
+    // Past the last words, the last sentence is the nearest there is.
+    let found = voice_plan_next(mut plan, at)
+    if found is .None { found = voice_plan_previous(mut plan, at) }
+    let .Some(first) = found else {
+        native.put(db, "voice.notice", native.string("There are no words here to read."))
+        save(db, "voice.page", 0.0)
+        save(db, "reader.panel", 300.0)
+        return
+    }
     if clear_sel {
         native.Apple.set_range(node(db, "reader"), native.Apple.sel(c"setSelectedRange:"), native.Range { location: first.range.location, length: 0 })
     }
     native.put(db, "voice.root", root)
-    save(db, "voice.tab", value(db, "tab"))
     native.put(db, "voice.planText", storage)
     native.put(db, "voice.planProfile", profile)
     reader_drop(db, "voice.notice")
-    voice_save(db, VoiceState { phase: .Playing })
-    voice_book_set_listening(true)
+    voice_save(db, VoiceState { phase: if held { .Paused } else { .Playing } })
+    voice_book_set_listening(!held)
     let title = native.text(node(node(db, "reader.item"), "title"))
     voice_session_open(root, title)
-    if !voice_session_activate(root) { return }
+    if !held && !voice_session_activate(root) { return }
     voice_select_segment(root, first)
 }
 
@@ -668,6 +700,7 @@ pub fn voice_audition_delivered(root: native.Obj, job: native.Obj) needs { nativ
     let db = store(root)
     if node(db, "voice.auditionJob") != job { return }
     save(db, "voice.auditionPrep", 0.0)
+    if value(job, "gone") == 1.0 { save(db, "voice.gone", 1.0); voice_audition_stop(root); voice_failed_neural(root); return }
     if node(job, "player") == native.nil() {
         voice_audition_stop(root)
         native.put(db, "voice.notice", native.string("Couldn’t play this preview. Try a different spelling or voice."))

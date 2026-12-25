@@ -227,12 +227,17 @@ pub fn voice_command(job: native.Obj) needs { native.Apple } {
 /// Playback asks for a recording first and makes the take if there is none. Previews never do.
 pub fn voice_request_take(job: native.Obj) needs { native.Apple } {
     let hub = voice_hub()
-    if hub != native.nil() { inbox_send(node(hub, if native.text(node(job, "fingerprint")).is_empty() { "speech" } else { "commands" }), job) }
+    if hub == native.nil() { return }
+    save(node(hub, "main"), "takes", value(node(hub, "main"), "takes") + 1.0)
+    save(job, "take", value(node(hub, "main"), "takes"))
+    inbox_send(node(hub, if native.text(node(job, "fingerprint")).is_empty() { "speech" } else { "commands" }), job)
 }
 
+/// The takes asked for so far aren't wanted. One being made is stopped, by the signals thread.
 pub fn voice_forget_takes(kind: str) needs { native.Apple } {
     let hub = voice_hub()
     if hub == native.nil() { return }
+    signal(hub, "unwanted.$kind", native.number(value(node(hub, "main"), "takes")))
     for name in ["commands", "speech"] { inbox_forget(node(hub, name), kind) }
 }
 
@@ -245,6 +250,39 @@ pub fn voice_request_install(job: native.Obj) needs { native.Apple } {
 pub fn voice_request_cancel(job: native.Obj) needs { native.Apple } {
     let hub = voice_hub()
     if hub != native.nil() { signal(hub, "cancelled", native.number(value(job, "seq"))) }
+}
+
+priv fn take_unwanted(flags: native.Obj, kind: str, take: f64) -> bool needs { native.Apple } {
+    take > 0.0 && take <= value(flags, "unwanted.$kind")
+}
+
+priv fn unwanted(hub: native.Obj, job: native.Obj) -> bool needs { native.Apple } {
+    let kind = native.text(node(job, "kind"))
+    let last = signalled(hub, "unwanted.$kind")
+    last != native.nil() && value(job, "take") > 0.0 && value(job, "take") <= native.Apple.d(last, native.Apple.sel(c"doubleValue"))
+}
+
+/// The speech thread says what it is making, so that alone is stopped. False when nobody wants it now.
+priv fn take_begins(hub: native.Obj, job: native.Obj) -> bool needs { speech.Speaker, native.Apple } {
+    let box = node(hub, "signals")
+    let flags = node(box, "flags")
+    let kind = native.text(node(job, "kind"))
+    let lock = inbox_open(box)
+    let wanted = !take_unwanted(flags, kind, value(job, "take"))
+    if wanted {
+        save(flags, "making", value(job, "take"))
+        native.put(flags, "making.kind", native.string(kind))
+        speech.Speaker.stop(false)
+    }
+    let _ = native.get(lock, c"unlock")
+    wanted
+}
+
+priv fn take_ends(hub: native.Obj) needs { native.Apple } {
+    let box = node(hub, "signals")
+    let lock = inbox_open(box)
+    save(node(box, "flags"), "making", 0.0)
+    let _ = native.get(lock, c"unlock")
 }
 
 // ---------------------------------------------------------------------------
@@ -498,7 +536,7 @@ priv fn book_command(hub: native.Obj, c: rendering.Coordinator) -> bool
     if kind == "synthesize" {
         let found = c.audio(id, native.text(node(job, "fingerprint")), native.text(node(job, "take_key")))
         if found is .Some(wav) { load_player(job, wav.view_of()); voice_post(hub, job) }
-        else { inbox_send(node(hub, "speech"), job) }
+        else if !unwanted(hub, job) { inbox_send(node(hub, "speech"), job) }
         return true
     }
     if kind == "load" || kind == "save" {
@@ -568,16 +606,22 @@ priv fn speak_next(hub: native.Obj, mut warm: bool) -> bool needs { speech.Speak
     let kind = native.text(node(job, "kind"))
     if kind == "stop" { speech.Speaker.rest(); return false }
     warm = true
+    if !take_begins(hub, job) { return true }
     let made = try { speech.Speaker.speak(voice_take_get(job))? }
+    take_ends(hub)
     if kind == "record" {
         let reply = voice_dict()
         if made is .Ok(wav) { native.put(reply, "wav", native.data(wav.view_of())) }
         inbox_send(node(job, "reply"), reply)
         return true
     }
+    if unwanted(hub, job) { return true }
     match made {
         .Ok(wav) => load_player(job, wav.view_of())
-        .Err(e) => native.put(job, "error", native.string(voice_error(e)))
+        .Err(e) => {
+            native.put(job, "error", native.string(voice_error(e)))
+            if e == .Missing || e == .Damaged { save(job, "gone", 1.0) }
+        }
     }
     voice_post(hub, job)
     true
@@ -597,7 +641,7 @@ priv fn install_next(hub: native.Obj) -> bool needs { speech.Speaker, native.App
 }
 
 /// Flags in, status out. Everything the coordinator does here is in memory.
-priv fn book_signals(hub: native.Obj, c: rendering.Coordinator, mut seen: (u64, f64)) -> bool needs { native.Apple, host.Http, host.Hash } {
+priv fn book_signals(hub: native.Obj, c: rendering.Coordinator, mut seen: (u64, f64)) -> bool needs { speech.Speaker, native.Apple, host.Http, host.Hash } {
     let pool = native.pool()
     defer native.Apple.pop(pool)
     let box = node(hub, "signals")
@@ -612,6 +656,7 @@ priv fn book_signals(hub: native.Obj, c: rendering.Coordinator, mut seen: (u64, 
     let asked = value(flags, "asked") == 1.0
     save(flags, "asked", 0.0)
     let download = value(flags, "download").to_u64()
+    if take_unwanted(flags, native.text(node(flags, "making.kind")), value(flags, "making")) { speech.Speaker.stop(true) }
     let _ = native.get(lock, c"unlock")
     if stop { return false }
     apply_signals(hub, c)
@@ -700,6 +745,7 @@ priv fn voice_error(e: speech.SpeechError) -> str {
         .Missing => "The voice files aren’t available."
         .Damaged => "Voice files failed verification. Download the voices again."
         .Offline => "The Internet connection appears to be offline."
+        .Full => "There isn’t enough free space on this device."
         .Failed { message } => message.clone()
     }
 }

@@ -506,8 +506,8 @@ priv fn voice_fill_overview(root: native.Obj, page: native.Obj, p: native.Palett
     // Downloads section
     let bh = if phone { TOUCH } else { 32.0 }
     if node(db, "voice.operation") != native.nil() {
-        let _ = vs_label(page, native.frame(pad, y + (bh - 20.0) / 2.0, inner_w - 96.0, 20.0), "Downloading voices…", "Inter-Regular", small_pt, p.ink, 1, 0)
-        let _ = vs_pill(root, page, native.frame(w - pad - 88.0, y, 88.0, bh), "Cancel", false, true, "cancel-voice-download", 329, p)
+        let _ = vs_label(page, native.frame(pad, y + (bh - 20.0) / 2.0, inner_w - 96.0, 20.0), if voice_installing(db) { "Downloading voices…" } else { "Removing voices…" }, "Inter-Regular", small_pt, p.ink, 1, 0)
+        if voice_installing(db) { let _ = vs_pill(root, page, native.frame(w - pad - 88.0, y, 88.0, bh), "Cancel", false, true, "cancel-voice-download", 329, p) }
         y += bh + 12.0
     } else if installed {
         if native.text(node(db, "voice.confirm")) == "remove-voices" {
@@ -590,6 +590,8 @@ priv fn voice_fill_design(root: native.Obj, page: native.Obj, p: native.Palette,
             native.Apple.float_value(slider, native.Apple.sel(c"setValue:"), vals[i].to_f32())
             native.set(slider, c"setMinimumTrackTintColor:", native.color(p.ink))
             let _ = native.msg_three(slider, native.Apple.sel(c"addTarget:action:forControlEvents:"), root, native.Apple.sel(c"voiceSlider:"), native.num(4096))
+            // Up inside, up outside and cancelled.
+            let _ = native.msg_three(slider, native.Apple.sel(c"addTarget:action:forControlEvents:"), root, native.Apple.sel(c"voiceSlid:"), native.num(64 | 128 | 256))
         } else {
             let _ = native.Apple.scalar(slider, native.Apple.sel(c"setMinValue:"), mins[i])
             let _ = native.Apple.scalar(slider, native.Apple.sel(c"setMaxValue:"), 100.0)
@@ -935,7 +937,14 @@ priv fn voice_fill_book(root: native.Obj, page: native.Obj, p: native.Palette, w
         y += vs_line(22.0) + 6.0
 
         if st != "stale" {
-            let _ = native.box(page, native.frame(pad, y, inner_w, 6.0), p.segment, 3.0)
+            let track = native.box(page, native.frame(pad, y, inner_w, 6.0), p.segment, 3.0)
+            native.identify(track, "book-audio-progress", "Book audio progress")
+            if phone { native.set(track, c"setIsAccessibilityElement:", native.num(1)) }
+            else {
+                native.set(track, c"setAccessibilityElement:", native.num(1))
+                native.set(track, c"setAccessibilityRole:", native.string("AXProgressIndicator"))
+            }
+            native.set(track, c"setAccessibilityValue:", native.string("${(frac * 100.0 + 0.5).to_u64()}%"))
             let fill_w = std.f64.max(if frac > 0.0 { 6.0 } else { 0.0 }, inner_w * frac)
             if fill_w > 0.0 { let _ = native.box(page, native.frame(pad, y, fill_w, 6.0), p.ink, 3.0) }
             y += 14.0
@@ -1174,7 +1183,8 @@ priv fn voice_clear(db: native.Obj, view: native.Obj, keep: bool) needs { native
     let children = native.Apple.auto(native.get(native.get(view, c"subviews"), c"copy"))
     for i in 0u64..voice_count(children) {
         let child = voice_at(children, i)
-        if keep && native.Apple.associated(child, native.Apple.sel(c"inkVoiceKeep")) != native.nil() && vs_busy(child) {
+        if keep && node(db, "voice.kept") == native.nil() && native.Apple.associated(child, native.Apple.sel(c"inkVoiceKeep")) != native.nil()
+            && (vs_busy(child) || child == node(db, "voice.sliding")) {
             native.put(db, "voice.kept", child)
         } else { let _ = native.get(child, c"removeFromSuperview") }
     }
@@ -1353,19 +1363,7 @@ pub fn voice_sheet_action(root: native.Obj, tag: u64) needs { native.Apple, Libr
         }
         if tag == 332 {
             if native.text(node(db, "voice.auditionId")) == "design" { voice_audition_stop(root); return }
-            let base_v = voice_named(native.text(node(db, "voice.draft.base")))
-            if base_v == .System { base_v = voice_current(db) }
-            let take = speech.Take {
-                text: "Beyond the last bend, the river opened to the sea.",
-                voice: base_v,
-                design: speech.Design {
-                    warmth: value(db, "voice.draft.warmth").to_i32(),
-                    brightness: value(db, "voice.draft.brightness").to_i32(),
-                    character: value(db, "voice.draft.character").to_i32(),
-                },
-                pace: 1.0f32, gain_db: 0.0f32, pause_ms: 0u32,
-            }
-            voice_audition_play(root, take, "design")
+            voice_hear_design(root)
             return
         }
         if tag == 333 {
@@ -1583,7 +1581,36 @@ pub fn voice_sheet_action(root: native.Obj, tag: u64) needs { native.Apple, Libr
         }
 }
 
-pub fn voice_slider_changed(root: native.Obj, sender: native.Obj) needs { native.Apple } {
+priv fn voice_design_heard(db: native.Obj) -> str needs { native.Apple } {
+    "${value(db, "voice.draft.warmth")}|${value(db, "voice.draft.brightness")}|${value(db, "voice.draft.character")}"
+}
+
+priv fn voice_hear_design(root: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    let base_v = voice_named(native.text(node(db, "voice.draft.base")))
+    if base_v == .System { base_v = voice_current(db) }
+    let take = speech.Take {
+        text: "Beyond the last bend, the river opened to the sea.",
+        voice: base_v,
+        design: speech.Design {
+            warmth: value(db, "voice.draft.warmth").to_i32(),
+            brightness: value(db, "voice.draft.brightness").to_i32(),
+            character: value(db, "voice.draft.character").to_i32(),
+        },
+        pace: 1.0f32, gain_db: 0.0f32, pause_ms: 0u32,
+    }
+    native.put(db, "voice.heard", native.string(voice_design_heard(db)))
+    voice_audition_play(root, take, "design")
+}
+
+/// The sample that's playing starts again in the new sound.
+pub fn voice_slider_released(root: native.Obj) needs { native.Apple, Library } {
+    let db = store(root)
+    reader_drop(db, "voice.sliding")
+    if native.text(node(db, "voice.auditionId")) == "design" && native.text(node(db, "voice.heard")) != voice_design_heard(db) { voice_hear_design(root) }
+}
+
+pub fn voice_slider_changed(root: native.Obj, sender: native.Obj) needs { native.Apple, Library } {
     let db = store(root)
     let tag = native.get(sender, c"tag").bits()
     let raw = if native.phone() {
@@ -1608,6 +1635,14 @@ pub fn voice_slider_changed(root: native.Obj, sender: native.Obj) needs { native
     if native.phone() && tag >= 1 && tag <= 3 {
         native.set(sender, c"setAccessibilityValue:", native.get(node(db, ["voice.lbl.warmth", "voice.lbl.brightness", "voice.lbl.character"][tag - 1]), c"text"))
     }
+    // The arrow keys and VoiceOver change it without holding it. A Mac's drag ends with one last change.
+    let held = if native.phone() { native.get(sender, c"isTracking").bits() & 255 != 0 } else {
+        let event = native.get(native.get(native.Apple.cls(c"NSApplication"), c"sharedApplication"), c"currentEvent")
+        // NSEventTypeLeftMouseDown, NSEventTypeLeftMouseDragged
+        let kind = if event == native.nil() { 0u64 } else { native.get(event, c"type").bits() }
+        kind == 1 || kind == 6
+    }
+    if held { native.put(db, "voice.sliding", sender) } else { voice_slider_released(root) }
 }
 
 pub fn voice_field_changed(root: native.Obj, sender: native.Obj) needs { native.Apple, Library } {

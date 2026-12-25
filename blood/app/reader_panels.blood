@@ -1,6 +1,7 @@
 namespace app
 
 pub extern service SheetEvents {
+    @c_symbol("ink_sheet_detents") fn detents() -> std.ffi.CFn<fn(native.Obj) -> ()>;
     @c_symbol("ink_sheet_dismissed") fn dismissed() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> ()>;
     @c_symbol("ink_sheet_outside") fn outside() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> ()>;
     @c_symbol("ink_sheet_share") fn share() -> std.ffi.CFn<fn(native.Obj,native.Obj,native.Obj) -> ()>;
@@ -130,6 +131,8 @@ pub fn reader_label(parent:native.Obj,p:native.Palette,r:native.Rect,id:str,titl
 }
 
 pub fn reader_sheet_register(cls:native.Obj) -> bool needs { native.Apple,SheetEvents } {
+    let app=native.bundle()
+    native.Apple.associate(app,native.Apple.sel(c"inkDetentsBlock"),native.Apple.auto(native.Apple.paint_block(app,SheetEvents.detents())),1)
     native.method(cls,c"presentationControllerDidDismiss:",SheetEvents.dismissed(),c"v@:@")
         && native.method(cls,c"sheetTapOutside:",SheetEvents.outside(),c"v@:@")
         && native.method(cls,c"sheetShare:",SheetEvents.share(),c"v@:@")
@@ -379,8 +382,22 @@ priv fn reader_apply_detents(db:native.Obj,vc:native.Obj,mode:u64,compact_h:f64,
         }
     }
     native.set(detents,c"addObject:",large)
-    native.set(sheet,c"setDetents:",detents)
     native.set(sheet,c"setLargestUndimmedDetentIdentifier:",if undimmed && !compact_id.is_empty() { native.string(compact_id) } else { native.nil() })
+    if native.get(vc,c"presentingViewController")==native.nil() || value(db,"reduced")==1.0 { native.set(sheet,c"setDetents:",detents); return }
+    // An open sheet goes to its new height in one move, and can be caught on the way.
+    let app=native.bundle()
+    native.Apple.associate(app,native.Apple.sel(c"inkDetentsSheet"),sheet,1)
+    native.Apple.associate(sheet,native.Apple.sel(c"inkDetents"),detents,1)
+    native.set(sheet,c"animateChanges:",native.Apple.associated(app,native.Apple.sel(c"inkDetentsBlock")))
+    native.Apple.associate(app,native.Apple.sel(c"inkDetentsSheet"),native.nil(),1)
+}
+
+@c_fn("ink_sheet_detents")
+pub fn reader_change_detents(move app:native.Obj) {
+    provide { native.Apple } {
+        let sheet=native.Apple.associated(app,native.Apple.sel(c"inkDetentsSheet"))
+        native.set(sheet,c"setDetents:",native.Apple.associated(sheet,native.Apple.sel(c"inkDetents")))
+    }
 }
 
 priv fn reader_fill_contents(root:native.Obj,header:native.Obj,page:native.Obj,p:native.Palette,w:f64) -> (f64,f64,f64) needs { native.Apple } {

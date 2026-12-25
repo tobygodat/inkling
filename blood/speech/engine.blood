@@ -194,6 +194,11 @@ fn remove_tree(path: str) needs { std.sys.Fs, native.Apple } fails { SpeechError
     }
 }
 
+fn unwritten(e: std.sys.IoError) -> SpeechError {
+    // ENOSPC and EDQUOT.
+    match e.kind { .Other { code } if code == 28 || code == 69 => .Full, _ => .Failed { message: "The voice files couldn’t be saved." } }
+}
+
 fn download_asset(asset: Asset, dest: str) needs { host.Http, host.Hash, std.sys.Fs } fails { SpeechError } {
     let req = host.Request {
         url: "$PACK_BASE_URL${asset.path}"
@@ -226,7 +231,7 @@ fn download_asset(asset: Asset, dest: str) needs { host.Http, host.Hash, std.sys
     if data.len() != asset.bytes || hex_lower(host.Hash.sha256(data)) != asset.digest {
         fail .Damaged
     }
-    std.sys.Fs.write(dest, data) catch { _ => fail .Failed { message: "The voice files aren’t available." } }
+    std.sys.Fs.write(dest, data) catch { e => fail unwritten(e) }
 }
 
 struct CachedTake {
@@ -302,7 +307,7 @@ pub layer RealSpeaker(directory: str, resources: str): Speaker needs { Ort, Math
         let parent = std.path.parent(directory) ?? "."
         let stage = std.path.join(parent, ".installing")
         remove_tree(stage)?
-        std.sys.Fs.make_dir_all(stage) catch { _ => fail .Failed { message: "The voice files aren’t available." } }
+        std.sys.Fs.make_dir_all(stage) catch { e => fail unwritten(e) }
         defer { let _ = try remove_tree(stage) }
         exclude_from_backup(stage)
 
@@ -337,6 +342,8 @@ pub layer RealSpeaker(directory: str, resources: str): Speaker needs { Ort, Math
             .Err(e) => fail e
         }
     }
+
+    fn stop(on: bool) { Ort.stop(if on { 1 } else { 0 }) }
 
     fn rest() { lock.with(|mut st| clear_state(mut st)) }
 

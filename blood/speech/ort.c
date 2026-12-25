@@ -41,6 +41,8 @@ enum {
     SLOT_SESSION_GET_INPUT_NAME = 36,
     SLOT_SESSION_GET_OUTPUT_NAME = 37,
     SLOT_CREATE_RUN_OPTIONS = 39,
+    SLOT_RUN_OPTIONS_SET_TERMINATE = 46,
+    SLOT_RUN_OPTIONS_UNSET_TERMINATE = 47,
     SLOT_CREATE_TENSOR_WITH_DATA = 49,
     SLOT_GET_TENSOR_MUTABLE_DATA = 51,
     SLOT_GET_TENSOR_ELEMENT_TYPE = 60,
@@ -73,6 +75,7 @@ typedef OrtStatus *(*FnSetThreads)(OrtSessionOptions *opts, int threads);
 typedef OrtStatus *(*FnSessionCount)(const OrtSession *sess, size_t *out);
 typedef OrtStatus *(*FnSessionName)(const OrtSession *sess, size_t idx, OrtAllocator *alloc, char **out);
 typedef OrtStatus *(*FnCreateRunOptions)(OrtRunOptions **out);
+typedef OrtStatus *(*FnRunOpt)(OrtRunOptions *opts);
 typedef OrtStatus *(*FnCreateTensor)(const OrtMemoryInfo *info, void *data, size_t data_len,
                                      const int64_t *shape, size_t shape_len, int elem_type, OrtValue **out);
 typedef OrtStatus *(*FnGetTensorData)(OrtValue *val, void **out);
@@ -219,6 +222,35 @@ void *ink_ort_open(const uint8_t *path_bytes, size_t path_len) {
     return s;
 }
 
+/* A take nobody is waiting for any more ends within a layer, so the next one can start. One thread
+ * runs takes; any thread may stop them. Until it is called with 0, new takes fail at once. */
+static pthread_mutex_t g_stop_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_stopped = 0;
+static InkOrtSession *g_running = NULL;
+
+void ink_ort_stop(int32_t stop) {
+    pthread_mutex_lock(&g_stop_lock);
+    g_stopped = stop != 0;
+    if (g_stopped && g_running) {
+        (void)ort_ok(g_running->api, ((FnRunOpt)g_running->api[SLOT_RUN_OPTIONS_SET_TERMINATE])(g_running->run_opts));
+    }
+    pthread_mutex_unlock(&g_stop_lock);
+}
+
+static int run_begins(InkOrtSession *s) {
+    pthread_mutex_lock(&g_stop_lock);
+    int ok = !g_stopped && ort_ok(s->api, ((FnRunOpt)s->api[SLOT_RUN_OPTIONS_UNSET_TERMINATE])(s->run_opts));
+    if (ok) g_running = s;
+    pthread_mutex_unlock(&g_stop_lock);
+    return ok;
+}
+
+static void run_ends(void) {
+    pthread_mutex_lock(&g_stop_lock);
+    g_running = NULL;
+    pthread_mutex_unlock(&g_stop_lock);
+}
+
 int64_t ink_ort_run(void *handle, const int64_t *ids, size_t ids_len,
                     const float *style, size_t style_len, float speed,
                     uint64_t *out_buf, size_t out_buf_len) {
@@ -243,12 +275,14 @@ int64_t ink_ort_run(void *handle, const int64_t *ids, size_t ids_len,
           && ort_ok(api, mk_tensor(s->mem_info, (void *)style, 256 * sizeof(float), style_shape, 2, 1, &in_vals[1]))
           && ort_ok(api, mk_tensor(s->mem_info, (void *)&speed_val, sizeof(float), speed_shape, 1, 1, &in_vals[2]));
 
+    if (ok) ok = run_begins(s);
     if (ok) {
         const char *in_names[3] = { s->in_names[0], s->in_names[1], s->in_names[2] };
         const char *out_names[1] = { s->out_name };
         ok = ort_ok(api, ((FnRun)api[SLOT_RUN])(s->session, s->run_opts, in_names,
                                                 (const OrtValue *const *)in_vals, 3,
                                                 out_names, 1, &out_val));
+        run_ends();
     }
 
     int64_t count_out = -1;
