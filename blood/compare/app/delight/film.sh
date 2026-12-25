@@ -12,7 +12,7 @@
 # of every screen, and what is under 44 pt, in the folder tour. `tour-lists`, -reader, -writing, -profile
 # and -account each do one part.
 # More reader moves, filmed only by name, are in DelightReader.swift and DelightWriting.swift, and Profile's, the forms' and
-# the tab bar's in DelightProfile.swift.
+# the tab bar's in DelightProfile.swift. Answers at a real model's pace are in DelightAsk.swift.
 # INKLING_DELIGHT_UDID films on your own simulator. One that was off is booted for the pass and
 # shut down after it: many left running at once swamp the Mac.
 # INKLING_DELIGHT_APP films a bundle built earlier, for a before clip.
@@ -112,7 +112,7 @@ proof_stamp="$proof_dir/.stamp"
 proof_derived="$proof_dir/derived"
 products="$proof_derived/Build/Products"
 if [[ $rebuild == 1 || -z $(ls "$products"/DelightProof_*.xctestrun 2>/dev/null || true) ]] || newer_than "$proof_stamp" \
-  "$script_dir/DelightJourneys.swift" "$script_dir/DelightReader.swift" "$script_dir/DelightProfile.swift" "$script_dir/DelightTour.swift" "$script_dir/DelightWriting.swift" "$script_dir/Touches.swift" "$root/apple/Snapshots/Phone" "$root/apple/InklingCore/Sources"; then
+  "$script_dir/DelightJourneys.swift" "$script_dir/DelightReader.swift" "$script_dir/DelightProfile.swift" "$script_dir/DelightTour.swift" "$script_dir/DelightWriting.swift" "$script_dir/DelightAsk.swift" "$script_dir/Touches.swift" "$root/apple/Snapshots/Phone" "$root/apple/InklingCore/Sources"; then
   echo "build delight XCUITest runner..."
   mkdir -p "$proof_dir"
   cat >"$proof_dir/project.yml" <<EOF
@@ -146,6 +146,7 @@ targets:
       - path: "$script_dir/DelightTour.swift"
       - path: "$script_dir/DelightProfile.swift"
       - path: "$script_dir/DelightWriting.swift"
+      - path: "$script_dir/DelightAsk.swift"
       - path: "$script_dir/Touches.swift"
     dependencies:
       - package: InklingCore

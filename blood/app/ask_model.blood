@@ -157,11 +157,35 @@ pub layer Stream(job: native.Obj, output: native.Obj): core.ai.Events needs { na
 /// An edit streams the whole draft, so its words come ten times as fast.
 priv fn fake_delay() -> u64 needs { std.sys.Env } { std.num.parse_u64(std.sys.Env.var("INKLING_FAKE_DELAY_MS") ?? "") ?? 0 }
 
+/// How the next canned answer comes. Films write it to `fake.txt` in the data folder: milliseconds
+/// before the first word, then `key`, `offline` or `cut` for what goes wrong.
+priv struct Canned { wait: u64,fault: str }
+priv fn canned(dir: str, fake: bool) -> Canned needs { std.sys.Fs } {
+    let said = if fake { std.sys.Fs.read_text("$dir/fake.txt") ?? "" } else { "" }
+    let parts = core.words.trim(said).split(" ")
+    Canned { wait: std.num.parse_u64(parts[0]) ?? 0,fault: if parts.len() > 1 { parts[1].clone() } else { "" } }
+}
+priv fn Canned.start(c: Canned, prompt: core.ai.Prompt, backend: core.ai.Backend, provider: core.ai.Provider) needs { core.ai.Events,host.Http,std.sys.Clock } {
+    for _ in 0u64..c.wait/20 {
+        if core.ai.Events.cancelled() { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+    }
+    if c.fault == "offline" { core.ai.Events.emit(.Failed(core.providers.Failure.Offline.message(provider))); return }
+    if c.fault == "cut" && backend is .Fake { text,delay_ms } {
+        core.ai.start(prompt,.Fake { text: text[0..text.floor_char_boundary(text.len()/2)].clone(),delay_ms })
+        if !core.ai.Events.cancelled() { core.ai.Events.emit(.Failed(core.providers.Failure.Cut.message(provider))) }
+        return
+    }
+    core.ai.start(prompt,backend)
+}
+
 pub fn ask_work(job: native.Obj, output: native.Obj) needs { native.Apple,Events,core.ai.Events,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Env,host.Secrets,host.Http } fails { core.ask.BadRequest,core.ask.AnswerError,core.ai.Provider } {
     let dir = directory(job)
     let settings = core.store.Settings.load(dir)
     native.put(output,"ask.provider",native.string(settings.provider.label()))
     let fake = isolated() || core.store.headless()
+    let how = canned(dir,fake)
+    if how.fault == "key" { fail settings.provider }
     let body = native.text(node(job,"ask.body"))
     if value(job,"ask.kind") != 0.0 {
         let request = job_request(job)?
@@ -170,7 +194,7 @@ pub fn ask_work(job: native.Obj, output: native.Obj) needs { native.Apple,Events
         // later cancellation must not erase this history or create another turn.
         save(output,"ask.started",1.0)
         native.post(native.Apple.auto(native.get(output,c"copy")),Events.ask_reply())
-        core.ai.start(request.prompt(),backend)
+        how.start(request.prompt(),backend,settings.provider)
         if core.ai.Events.cancelled() || node(output,"ask.problem") != native.nil() { return }
         let review = request.review(native.text(node(output,"ask.answer")))?
         if review.is_empty() { native.put(output,"ask.problem",native.string("No changes suggested.")); return }
@@ -200,7 +224,7 @@ pub fn ask_work(job: native.Obj, output: native.Obj) needs { native.Apple,Events
     for c in citations { sources.push(core.question.Source { title: c.title.clone(),chapter: c.place.clone(),text: c.words.clone() }) }
     let q = core.question.Question.new(prompt,about,sources)?
     let backend = if fake { core.ai.Backend.Fake { text: std.sys.Env.var("INKLING_FAKE_ANSWER") ?? q.fake_answer(),delay_ms: fake_delay() } } else { core.store.backend_for(settings,{ => q.fake_answer() })? }
-    core.ai.start(q.prompt(),backend)
+    how.start(q.prompt(),backend,settings.provider)
     let used: Vec<core.conversation.Citation> = []
     for i in core.question.cited(native.text(node(output,"ask.answer")),citations.len()) { used.push(citations[i].clone()) }
     native.put(output,"ask.cited",native.string(std.json.encode(used)))
