@@ -68,20 +68,54 @@ int ink_on_mains(void) { return 0; }
 void ink_watch_mains(void (*call)(void *), void *context) { (void)call; (void)context; }
 #endif
 
-/* VoiceOver on iPhone. The Mac keeps its own. */
+/* VoiceOver, and what the reader has asked the system to make plainer. */
 #if TARGET_OS_OSX
-int ink_voiceover(void) { return 0; }
-void ink_screen_changed(void) {}
-void ink_focus(void *view) { (void)view; }
+#include <objc/message.h>
+#include <objc/runtime.h>
+extern const CFStringRef NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey,
+    NSAccessibilityLayoutChangedNotification, NSAccessibilityUIElementsKey;
+extern void NSAccessibilityPostNotificationWithUserInfo(void *element, CFStringRef name, CFDictionaryRef info);
+static void *workspace(void) { return ((void *(*)(Class, SEL))objc_msgSend)(objc_getClass("NSWorkspace"), sel_registerName("sharedWorkspace")); }
+static int shows(const char *what) { return ((BOOL (*)(void *, SEL))objc_msgSend)(workspace(), sel_registerName(what)); }
+int ink_voiceover(void) { return shows("isVoiceOverEnabled"); }
+static void *app(void) { return ((void *(*)(Class, SEL))objc_msgSend)(objc_getClass("NSApplication"), sel_registerName("sharedApplication")); }
+/* VoiceOver looks again at what is there, and goes to a view if one is given. */
+void ink_focus(void *view) {
+    const void *key = NSAccessibilityUIElementsKey, *views = view ? CFArrayCreate(NULL, (const void **)&view, 1, &kCFTypeArrayCallBacks) : NULL;
+    CFDictionaryRef info = view ? CFDictionaryCreate(NULL, &key, &views, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+    NSAccessibilityPostNotificationWithUserInfo(app(), NSAccessibilityLayoutChangedNotification, info);
+    if (view) { CFRelease(info); CFRelease(views); }
+}
+void ink_screen_changed(void) { ink_focus(NULL); }
 unsigned long long ink_tab_bar_trait(void) { return 0; }
+void ink_say(void *words) {
+    int loud = 90;
+    CFNumberRef high = CFNumberCreate(NULL, kCFNumberIntType, &loud);
+    const void *keys[] = {NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey}, *values[] = {words, high};
+    CFDictionaryRef info = CFDictionaryCreate(NULL, keys, values, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    NSAccessibilityPostNotificationWithUserInfo(app(), NSAccessibilityAnnouncementRequestedNotification, info);
+    CFRelease(info);
+    CFRelease(high);
+}
+int ink_contrast(void) { return shows("accessibilityDisplayShouldIncreaseContrast"); }
+int ink_uncoloured(void) { return shows("accessibilityDisplayShouldDifferentiateWithoutColor"); }
+int ink_bold(void) { return 0; }
+int ink_shapes(void) { return 0; }
 #else
-extern _Bool UIAccessibilityIsVoiceOverRunning(void);
+extern _Bool UIAccessibilityIsVoiceOverRunning(void), UIAccessibilityDarkerSystemColorsEnabled(void), UIAccessibilityShouldDifferentiateWithoutColor(void),
+    UIAccessibilityIsBoldTextEnabled(void), UIAccessibilityButtonShapesEnabled(void);
 extern void UIAccessibilityPostNotification(unsigned int notification, void *argument);
 extern const unsigned int UIAccessibilityScreenChangedNotification;
 extern const unsigned int UIAccessibilityLayoutChangedNotification;
+extern const unsigned int UIAccessibilityAnnouncementNotification;
 extern const unsigned long long UIAccessibilityTraitTabBar;
 int ink_voiceover(void) { return UIAccessibilityIsVoiceOverRunning(); }
 void ink_screen_changed(void) { UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, 0); }
 void ink_focus(void *view) { UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, view); }
 unsigned long long ink_tab_bar_trait(void) { return UIAccessibilityTraitTabBar; }
+void ink_say(void *words) { UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, words); }
+int ink_contrast(void) { return UIAccessibilityDarkerSystemColorsEnabled(); }
+int ink_uncoloured(void) { return UIAccessibilityShouldDifferentiateWithoutColor(); }
+int ink_bold(void) { return UIAccessibilityIsBoldTextEnabled(); }
+int ink_shapes(void) { return UIAccessibilityButtonShapesEnabled(); }
 #endif

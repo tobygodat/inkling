@@ -10,6 +10,9 @@
 # INKLING_DELIGHT_TEXT=AccessibilityXXXL at that text size, INKLING_DELIGHT_CONTRAST=1 with Increase
 # Contrast and INKLING_DELIGHT_PHONE=iPhone-13-mini on another iPhone. The clip `tour` leaves a still
 # of every screen, and what is under 44 pt, in the folder tour.
+# With INKLING_DELIGHT_ACCESS=1 the tour also leaves a .tree of what VoiceOver reads on each screen.
+# INKLING_DELIGHT_SWITCHES="ButtonShapes EnhanceTextLegibility DifferentiateWithoutColor" turns those on
+# as Settings does. EnhanceTextLegibility is Bold Text.
 # More reader moves, filmed only by name, are in DelightReader.swift and DelightWriting.swift, and Profile's, the forms' and
 # the tab bar's in DelightProfile.swift. Answers at a real model's pace are in DelightAsk.swift.
 # INKLING_DELIGHT_UDID films on your own simulator. One that was off is booted for the pass and
@@ -204,7 +207,7 @@ cleanup() {
   if [[ -n "$still_pid" ]]; then
     kill "$still_pid" 2>/dev/null || true
     wait "$still_pid" 2>/dev/null || true
-    [[ -z "${INKLING_DELIGHT_UDID:-}" ]] || xcrun simctl spawn "$udid" "$temp/still" off || true
+    [[ -z "${INKLING_DELIGHT_UDID:-}" ]] || xcrun simctl spawn "$udid" "$temp/still" off $switches || true
   fi
   if [[ -n "$udid" && ${INKLING_DELIGHT_CONTRAST:-0} == 1 ]]; then xcrun simctl ui "$udid" increase_contrast disabled || true; fi
   if [[ -n "$udid" && -z "${INKLING_DELIGHT_UDID:-}" ]]; then
@@ -234,33 +237,43 @@ echo "boot disposable ${INKLING_DELIGHT_PHONE:-iPhone 17 Pro} ($udid)..."
 xcrun simctl boot "$udid"
 xcrun simctl bootstatus "$udid" -b >/dev/null
 fi
-if [[ ${INKLING_DELIGHT_REDUCED:-0} == 1 ]]; then
+switches=${INKLING_DELIGHT_SWITCHES:-}
+if [[ ${INKLING_DELIGHT_REDUCED:-0} == 1 ]]; then switches="ReduceMotion $switches"; fi
+if [[ -n $switches ]]; then
   # The simulator puts a written default back to 0, so ask its accessibility library, as Settings does.
   cat > "$temp/still.m" <<'OBJC'
 #include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
-    int on = argc < 2;
+    int on = strcmp(argv[1], "off") != 0, bad = 0;
     void *lib = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW);
-    void (*set)(int) = lib ? dlsym(lib, "_AXSSetReduceMotionEnabled") : 0;
-    int (*get)(void) = lib ? dlsym(lib, "_AXSReduceMotionEnabled") : 0;
-    if (!set || !get) return 1;
-    if (!!get() == on) return 0;
-    set(on);
-    usleep(300000);
-    return !!get() != on;
+    for (int i = 2; i < argc; i++) {
+        char name[99];
+        snprintf(name, 99, "_AXSSet%sEnabled", argv[i]);
+        void (*set)(int) = lib ? dlsym(lib, name) : 0;
+        snprintf(name, 99, "_AXS%sEnabled", argv[i]);
+        int (*get)(void) = lib ? dlsym(lib, name) : 0;
+        if (!set || !get) { fprintf(stderr, "no %s\n", name); return 2; }
+        if (!!get() == on) continue;
+        set(on);
+        usleep(300000);
+        bad |= !!get() != on;
+    }
+    return bad;
 }
 OBJC
   xcrun -sdk iphonesimulator clang -target "$(uname -m)-apple-ios17.0-simulator" "$temp/still.m" -o "$temp/still"
   codesign -s - "$temp/still" 2>/dev/null || true
   # It can land after the check. Leaving it on would film the next run on this simulator still.
-  xcrun simctl spawn "$udid" "$temp/still" || { sleep 1; xcrun simctl spawn "$udid" "$temp/still"; } || {
-    xcrun simctl spawn "$udid" "$temp/still" off || true
-    echo "Reduce Motion did not turn on" >&2; exit 1
+  xcrun simctl spawn "$udid" "$temp/still" on $switches || { sleep 1; xcrun simctl spawn "$udid" "$temp/still" on $switches; } || {
+    xcrun simctl spawn "$udid" "$temp/still" off $switches || true
+    echo "$switches did not turn on" >&2; exit 1
   }
   # First boot writes 0 again at a time of its own, and a running process does not
   # see that. A new one looks every second until the simulator goes.
-  (while xcrun simctl spawn "$udid" "$temp/still"; do sleep 1; done) >/dev/null 2>&1 &
+  (while xcrun simctl spawn "$udid" "$temp/still" on $switches; do sleep 1; done) >/dev/null 2>&1 &
   still_pid=$!
 fi
 if [[ ${INKLING_DELIGHT_CONTRAST:-0} == 1 ]]; then xcrun simctl ui "$udid" increase_contrast enabled; fi
@@ -390,8 +403,14 @@ if [[ ${#clips[@]} -gt 0 ]]; then
   clip_csv=$(IFS=,; echo "${clips[*]}")
 fi
 
+probe=
+if [[ ${INKLING_DELIGHT_ACCESS:-0} == 1 ]]; then
+  probe="$cache/access.dylib"
+  xcrun -sdk iphonesimulator clang -target arm64-apple-ios26.0-simulator -fobjc-arc -dynamiclib -framework UIKit -framework Foundation "$script_dir/access.m" -o "$probe"
+fi
 start_sec=$SECONDS
 status=0
+TEST_RUNNER_INKLING_DELIGHT_ACCESS="$probe" \
 TEST_RUNNER_INKLING_SNAP_DATA="$temp" \
 TEST_RUNNER_INKLING_DATA_DIR="$temp/data" \
 TEST_RUNNER_INKLING_DELIGHT_CTRL="$ctrl" \
