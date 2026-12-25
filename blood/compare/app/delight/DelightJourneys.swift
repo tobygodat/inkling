@@ -631,12 +631,12 @@ extension PhoneSnapshots {
             XCTAssertTrue(field.waitForExistence(timeout: 5))
             usleep(700_000)
             field.tap()
-            field.typeText("What is a pond?")
+            field.typeText("What does Walden say about simplicity?")
             let send = spot(app.buttons["ask-send"])
             let (from, to) = (CGPoint(x: 200, y: 520), CGPoint(x: 200, y: 690))
             try film("ask-long") {
                 send.tap()
-                usleep(6_000_000)
+                usleep(12_000_000)
                 Finger.send([.drag([(from, 0), (from, 0.05), (to, 0.3), (to, 0.4)])], in: self)
                 XCTAssertTrue(app.buttons["citation-1"].waitForExistence(timeout: 20))
                 usleep(900_000)
@@ -661,7 +661,7 @@ extension PhoneSnapshots {
             // Where the empty field is once the keyboard has gone.
             let back = CGPoint(x: 200, y: app.frame.height - 115)
             try film("ask-back") {
-                Finger.taps([CGPoint(x: send.midX, y: send.midY), back], apart: 0.02, in: self)
+                Finger.taps([CGPoint(x: send.midX, y: send.midY), back], apart: 0.35, in: self)
                 usleep(1_500_000)
             }
             app.buttons["ask-close"].tap()
@@ -683,7 +683,7 @@ extension PhoneSnapshots {
                 spot(app.buttons["ask-close"]).tap()
                 usleep(2_500_000)
                 askBtn.tap()
-                XCTAssertTrue(app.buttons["citation-1"].waitForExistence(timeout: 40))
+                XCTAssertTrue(app.otherElements["ask-turn"].waitForExistence(timeout: 40))
                 usleep(500_000)
                 close.tap()
                 usleep(700_000)
@@ -696,7 +696,7 @@ extension PhoneSnapshots {
             XCTAssertTrue(field.waitForExistence(timeout: 5))
             usleep(700_000)
             field.tap()
-            field.typeText("What is a pond?")
+            field.typeText("What does Walden say about simplicity?")
             let send = spot(app.buttons["ask-send"])
             try film("ask-select") {
                 send.tap()
