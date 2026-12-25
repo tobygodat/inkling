@@ -1,0 +1,55 @@
+/// Blood's half of the settings and shared-link comparison. It runs inside the Swift driver, so
+/// both use one throwaway defaults domain and one temporary queue.
+namespace names
+
+priv fn fill(text: str, mut out: [u8]) -> u64 {
+    let raw: [u8] = text
+    for i in 0u64..raw.len { out[i] = raw[i] }
+    raw.len
+}
+/// What the port's own code makes of the defaults it finds.
+@export("ink_names_read")
+pub fn found(mut out: [u8]) -> u64 {
+    provide { native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let db = native.make(c"NSMutableDictionary")
+        app.reader_preferences(db)
+        app.load_pins(db)
+        let pins: Vec<str> = []
+        for i in 4u64..app.value(db,"slotCount").to_u64() { pins.push(native.text(app.node(db,"pin$i"))) }
+        let tone = app.mode()
+        let look = if tone == "light" || tone == "dark" { tone } else { "system" }
+        let bar = ["automatic","tap","visible"][app.value(db,"reader.controls").to_u64()].clone()
+        fill("appearance=$look controls=$bar margin=${app.value(db,"reader.margin").to_u64()} paper=${app.value(db,"reader.match") > 0.0} progress=${app.enabled("inkling.readerProgress")} labels=${app.enabled("inkling.tabLabels")} haptics=${app.enabled("inkling.tabHaptics")} goal=${app.value(native.preferences(),"inkling.dailyReadingMinutes").to_u64()} rate=${(app.voice_speed(db)*100.0+0.5).to_u64()} voice=${app.voice_restored(true)} pins=${std.text.join(pins,",")}",mut out)
+    }
+}
+/// Writes a number or a string the way every Blood setting is written.
+@export("ink_names_number")
+pub fn number(key: [u8], x: f64) {
+    provide { native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        app.save(native.preferences(),std.bytes.to_str(key) ?? "",x)
+    }
+}
+@export("ink_names_string")
+pub fn string(key: [u8], text: [u8]) {
+    provide { native.Apple } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        native.put(native.preferences(),std.bytes.to_str(key) ?? "",native.string(std.bytes.to_str(text) ?? ""))
+    }
+}
+/// Queues `link` when there is one, and lists what is waiting.
+@export("ink_names_queue")
+pub fn queue(folder: [u8], link: [u8], mut out: [u8]) -> u64 {
+    provide { native.Security, std.sys.Host, native.CommonHash } {
+        let q = sources.SharedArticleQueue.new(std.bytes.to_str(folder) ?? "")
+        if sources.SharedArticle.parse(std.bytes.to_str(link) ?? "") is .Some(article) { q.enqueue(article) ?? return 0 }
+        let waiting = q.pending() ?? return 0
+        let urls: Vec<str> = []
+        for a in waiting { urls.push(a.url.clone()) }
+        fill(std.text.join(urls,"\n"),mut out)
+    }
+}

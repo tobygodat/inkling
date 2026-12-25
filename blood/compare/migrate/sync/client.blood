@@ -1,0 +1,306 @@
+/// The Blood client, as blood/app/account.blood runs it. One process is one running app. It reads a
+/// JSON command a line, sends every request to `run.mjs` over stdout, and answers with one JSON line.
+namespace migrate_sync
+
+priv struct Lines { buf: Vec<u8> = [], eof: bool = false }
+
+priv fn Lines.next(mut l: Lines) -> Option<str> needs { std.sys.Stdio } {
+    let from: u64 = 0
+    loop {
+        for i in from..l.buf.len() {
+            if l.buf[i] == 10u8 {
+                let line = sync.utf8_lossy(l.buf.view_of()[0..i])
+                let rest = std.bytes.Bytes.new()
+                rest.push_bytes(l.buf.view_of()[(i + 1)..l.buf.len()])
+                l.buf = rest.into_vec()
+                return .Some(line)
+            }
+        }
+        from = l.buf.len()
+        let chunk = std.bytes.Bytes.new()
+        if (std.sys.Stdio.read_in(mut chunk) ?? 0) == 0 { return .None }
+        let all = std.bytes.Bytes.with_capacity(l.buf.len() + chunk.len())
+        all.push_bytes(l.buf.view_of())
+        all.push_bytes(chunk.view_of())
+        l.buf = all.into_vec()
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(line)
+    b.push_byte(10u8)
+    let _ = try std.sys.Stdio.write_out(b.view_of())
+}
+
+priv layer Bridge(lines: std.sync.Shared<std.sync.Mutex<Lines>>): sync.Transport needs { std.sys.Stdio } {
+    fn send(method: sync.Method, url: str, headers: [host.Header], body_type: Option<str>, body: [u8]) -> sync.Response fails { sync.Error } {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("rpc", "http")
+        w.field_str("method", method.as_str())
+        w.field_str("url", url)
+        w.key("headers")
+        w.begin_array()
+        for h in headers {
+            w.begin_array()
+            w.str(h.name)
+            w.str(h.value)
+            w.end_array()
+        }
+        w.end_array()
+        sync.write_opt_str(mut w, "body_type", body_type)
+        w.field_str("body_b64", sync.base64_encode(body))
+        w.end_object()
+        say(w.finish())
+        let answer = std.sync.Shared.with_mutex(lines) { mut l => l.next() } ?? fail sync.Error.Offline
+        if flag(answer, "offline") { fail sync.Error.Offline }
+        sync.Response { status: number(answer, "status").to_u64().to_u16(), body: sync.base64_decode(text(answer, "body_b64")) ?? [] }
+    }
+}
+
+/// The Keychain's place, in a file outside the data folder, so the other app finds it too.
+priv layer FileKeys(path: str): host.Secrets needs { std.sys.Fs } {
+    fn get(name: str) -> Option<str> { keys(path).lookup(name) }
+    fn set(name: str, value: str) {
+        let all = keys(path)
+        let _ = all.insert(name.clone(), value.clone())
+        save_keys(path, all)
+    }
+    fn remove(name: str) {
+        let all = keys(path)
+        let _ = all.remove(name)
+        save_keys(path, all)
+    }
+}
+
+priv fn keys(path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let all: Map<str, str> = Map.new()
+    let bytes = std.sys.Fs.read(path) ?? []
+    let c = std.json.Cursor.new(bytes.view_of())
+    let _ = try { while c.next_field()? is .Some(f) { let _ = all.insert(std.text.from_utf8_slice(f.key_raw) ?? "", f.value.as_str()?) } } catch { std.json.Bad { .. } => {} }
+    all
+}
+
+priv fn save_keys(path: str, all: Map<str, str>) needs { std.sys.Fs } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for k in all.keys() { w.field_str(k, all.lookup(k) ?? "") }
+    w.end_object()
+    let _ = try books.library.write_atomic(path, std.bytes.of_str(w.finish()).view_of())
+}
+
+priv fn optional(line: str, name: str) -> Option<str> {
+    let c = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    try {
+        while c.next_field()? is .Some(f) { if f.key_eq(name) { return sync.read_opt_str(f.value)? } }
+        .None
+    } catch { std.json.Bad { .. } => .None }
+}
+priv fn text(line: str, name: str) -> str { optional(line, name) ?? "" }
+priv fn flag(line: str, name: str) -> bool {
+    let c = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    try {
+        while c.next_field()? is .Some(f) { if f.key_eq(name) { return f.value.as_bool()? } }
+        false
+    } catch { std.json.Bad { .. } => false }
+}
+priv fn number(line: str, name: str) -> f64 {
+    let c = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    try {
+        while c.next_field()? is .Some(f) { if f.key_eq(name) { return f.value.as_f64()? } }
+        0.0
+    } catch { std.json.Bad { .. } => 0.0 }
+}
+priv fn list(line: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let c = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    let _ = try {
+        while c.next_field()? is .Some(f) {
+            if f.key_eq(name) { while f.value.next_elem()? is .Some(item) { out.push(item.as_str()?) } }
+        }
+    } catch { std.json.Bad { .. } => {} }
+    out
+}
+
+priv fn said(e: sync.ClientError) -> str {
+    match e {
+        .SignedOut => "SignedOut"
+        .Cancelled => "Cancelled"
+        .Keychain { message } => message.clone()
+        .Io { message } => message.clone()
+        .Sync { message } => message.clone()
+    }
+}
+
+priv fn write_senders(mut w: std.json.Writer, list: sync.NewsletterSenders) {
+    w.begin_array()
+    for s in list.senders {
+        w.begin_object()
+        w.field_str("address", s.address)
+        w.field_bool("verified", s.verified)
+        w.field_str("name", s.name)
+        w.field_str("state", s.state.as_str())
+        w.field_u64("letters", s.letters.to_u64())
+        sync.write_opt_str(mut w, "subject", s.subject)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// What stays in memory while the app runs: `account.settled`, the sign-in under way, and a delivery
+/// between the worker and the main thread.
+priv struct App {
+    dir: str
+    kind: str
+    server: str
+    settled: Vec<sync.Settled> = []
+    pending: Option<(sync.SyncClient, sync.PendingSync)> = .None
+    /// The newsletter senders `perform` asked for.
+    senders: Option<sync.NewsletterSenders> = .None
+}
+
+priv fn io<T: std.Clone>(r: Result<T, std.sys.IoError>) -> T fails { sync.ClientError } {
+    match r {
+        .Ok(v) => v.clone()
+        .Err(e) => fail sync.ClientError.Io { message: sync.io_err_msg(e) }
+    }
+}
+
+priv fn passages(line: str, name: str) -> Vec<books.highlights.Highlight> {
+    match (try books.highlights.decode_file_bytes(std.bytes.of_str(text(line, name)).view_of())) {
+        .Ok(marks) => marks.highlights.clone()
+        .Err(_) => []
+    }
+}
+
+/// Runs one command and gives back its value as JSON.
+priv fn App.run(mut a: App, line: str) -> str needs { sync.Transport, host.Secrets, host.Hash, host.Random, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Net, books.import.PdfParser, books.import.ArticleParser, books.import.ImageFetcher } fails { sync.ClientError } {
+    let op = text(line, "op")
+    let id = text(line, "id")
+    let book = books.book.BookId.new(id.clone())
+    // `perform` opens the client from disk for every job.
+    let client = sync.SyncClient.open_with_server(a.dir, a.kind, a.server, false)
+    let docs = core.documents.Documents.new(a.dir)
+    let shelf = std.path.join(a.dir, "library")
+    let w = std.json.Writer.new()
+    if op == "signed" {
+        w.bool(client.is_signed_in())
+    } else if op == "out" {
+        client.sign_out()?
+        w.null()
+    } else if op == "fetch" {
+        client.settled = a.settled.clone()
+        let pending = client.fetch()?
+        a.senders = match (try client.newsletter_senders()) { .Ok(list) => .Some(list), .Err(_) => .None }
+        a.pending = .Some((client, pending))
+        w.null()
+    } else if op == "apply" {
+        let .Some((c, p)) = std.mem.take(mut a.pending) else { fail sync.ClientError.Cancelled }
+        let touched = c.apply_documents(mut p, optional(line, "open"), list(line, "held"))?
+        let lib = io(try books.library.Library.open(shelf))?
+        let r = c.apply_library(mut p, mut lib)?
+        a.settled = c.settled.clone()
+        w.begin_object()
+        w.key("touched")
+        w.begin_array()
+        for t in touched { w.str(t) }
+        w.end_array()
+        w.field_u64("imported", r.imported_count.to_u64())
+        w.field_u64("artwork", r.artwork_updated.to_u64())
+        w.field_u64("books", r.books_added.to_u64())
+        w.field_u64("positions", r.positions_updated.to_u64())
+        w.field_u64("highlights", r.highlights_updated.to_u64())
+        w.field_bool("readwise", r.readwise_connected)
+        w.key("problems")
+        w.begin_array()
+        for problem in r.problems { w.str(problem) }
+        w.end_array()
+        w.key("senders")
+        match a.senders { .Some(s) => write_senders(mut w, s), .None => w.null() }
+        w.end_object()
+    } else if op == "connect" { w.bool(client.connect_readwise(text(line, "token"))?) }
+    else if op == "disconnect" { w.bool(client.disconnect_readwise()?) }
+    else if op == "feeds" {
+        w.begin_array()
+        for f in client.feeds()? {
+            w.begin_array()
+            w.str(f.id)
+            w.str(f.url)
+            w.str(f.title)
+            w.end_array()
+        }
+        w.end_array()
+    } else if op == "follow" { w.str(client.follow_feed(text(line, "url"))?.id) }
+    else if op == "unfollow" { client.unfollow_feed(id)?; w.null() }
+    else if op == "senders" { write_senders(mut w, client.newsletter_senders()?) }
+    else if op == "decide" {
+        let who = sync.NewsletterSender { address: text(line, "address"), verified: flag(line, "verified"), name: "", state: sync.SenderState.Waiting, letters: 0u32, subject: .None }
+        write_senders(mut w, client.decide_sender(who, flag(line, "approve"))?)
+    } else if op == "write" { io(try docs.write(id, text(line, "text")))?; w.null() }
+    else if op == "remove" { io(try docs.remove(id))?; w.null() }
+    else if op == "read" { w.str(io(try docs.read(id))?) }
+    else {
+        let lib = io(try books.library.Library.open(shelf))?
+        if op == "add" || op == "page" {
+            let prepared = match (if op == "add" { try books.library.prepare(shelf, text(line, "path")) } else { try books.library.prepare_article(shelf, text(line, "url"), text(line, "html")) }) {
+                .Ok(p) => p
+                .Err(e) => fail sync.ClientError.Io { message: e.display() }
+            }
+            w.str(io(try lib.add(prepared))?.id.value)
+        } else {
+            if op == "position" { io(try lib.set_position(book, books.book.Position { chapter: number(line, "chapter").to_u64(), fraction: number(line, "fraction").to_f32() }))? }
+            else if op == "archive" { io(try lib.set_archived(book, flag(line, "on")))? }
+            else if op == "inbox" { io(try lib.set_inbox(book, flag(line, "on")))? }
+            else if op == "mark" { io(try lib.edit_highlights(book, passages(line, "new"), passages(line, "gone")))? }
+            else { fail sync.ClientError.Io { message: "unknown op $op" } }
+            w.null()
+        }
+    }
+    w.finish()
+}
+
+priv layer NoPdf: books.import.PdfParser {
+    fn parse(_bytes: [u8]) -> books.import.PdfParsed fails { books.import.PdfError } { fail books.import.PdfError.NoText }
+}
+
+priv fn answer(r: Result<str, sync.ClientError>) -> str {
+    match r {
+        .Ok(value) => "{\"ok\":true,\"value\":$value}"
+        .Err(e) => "{\"ok\":false,\"error\":${std.json.encode(said(e))}}"
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let lines = std.sync.Shared.new_mutex(Lines {})
+        defer std.sync.Shared.release_mutex(move lines)
+        let open = std.sync.Shared.with_mutex(lines) { mut l => l.next() } ?? ""
+        let rng = std.sync.Shared.new_mutex(number(open, "seed").to_u64())
+        defer std.sync.Shared.release_mutex(move rng)
+        provide { host.PureHash, sync.TestRandom(rng), Bridge(lines), FileKeys(text(open, "keys")), sync.TransportImageFetcher, importing.Article, NoPdf } {
+            let app = App { dir: text(open, "dir"), kind: text(open, "kind"), server: text(open, "server") }
+            say("{\"ok\":true}")
+            loop {
+                let .Some(line) = std.sync.Shared.with_mutex(lines) { mut l => l.next() } else { break }
+                if text(line, "op") == "begin" {
+                    // A sign-in under way is a linear value, so its two halves run together here.
+                    let client = sync.SyncClient.open_with_server(app.dir, app.kind, app.server, false)
+                    match (try client.begin_sign_in("inkling://callback", "Inkling")) {
+                        .Ok(session) => {
+                            say("{\"ok\":true,\"value\":${std.json.encode(session.url())}}")
+                            let back = std.sync.Shared.with_mutex(lines) { mut l => l.next() } ?? ""
+                            let done = try client.finish_sign_in(session, text(back, "callback"))
+                            session.close()
+                            say(match done { .Ok(_) => "{\"ok\":true}", .Err(e) => "{\"ok\":false,\"error\":${std.json.encode(said(e))}}" })
+                        }
+                        .Err(e) => say("{\"ok\":false,\"error\":${std.json.encode(said(e))}}")
+                    }
+                    continue
+                }
+                say(answer(try app.run(line)))
+            }
+        }
+    }
+    0u8
+}

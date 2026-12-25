@@ -25,6 +25,10 @@ cp speech/resources/* "$res/speech/"
 id=${INKLING_BUNDLE_ID:-com.tobygodat.inkling.native}
 # The port keeps its own folder and sign-in beside the current app. Only the build that replaces
 # that app passes INKLING_DATA_FOLDER=Inkling.
+case "${INKLING_BUNDLE_ID:-}:${INKLING_DATA_FOLDER:-}" in
+  com.tobygodat.inkling:|com.tobygodat.inkling.native:|com.tobygodat.inkling.dev:)
+    echo "$id is the current app. Set INKLING_DATA_FOLDER=Inkling to open its library, or it starts empty and signed out." >&2; exit 2 ;;
+esac
 folder=${INKLING_DATA_FOLDER:-Inkling Blood}
 build=${INKLING_BUILD:-1}
 plist="$base/Info.plist"
