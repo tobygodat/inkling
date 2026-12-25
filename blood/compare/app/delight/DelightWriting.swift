@@ -105,6 +105,7 @@ extension PhoneSnapshots {
             leave()
         }
         // Undo takes back what was typed, not a letter of it.
+        // XCUITest's keyboard is undone a letter at a time, in a plain text view too.
         if wants("write-undo") {
             open("Reading List for Winter")
             try film("write-undo") {

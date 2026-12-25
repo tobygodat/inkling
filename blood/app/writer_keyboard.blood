@@ -21,13 +21,14 @@ pub fn writer_room(root: native.Obj) needs { native.Apple } {
 /// Told before the keyboard moves, so the caret's line comes up with it.
 pub fn writer_keyboard(root: native.Obj, note: native.Obj) needs { native.Apple } {
     let db = store(root)
-    if value(db,"tab") != 2.0 || value(db,"asking") != 0.0 || native.text(native.get(note,c"name")) != "UIKeyboardWillChangeFrameNotification" { return }
-    let editor = node(db,"writer.editor")
+    if native.text(native.get(note,c"name")) != "UIKeyboardWillChangeFrameNotification" { return }
     let end = node(native.get(note,c"userInfo"),"UIKeyboardFrameEndUserInfoKey")
-    if end == native.nil() || native.get(editor,c"isFirstResponder").bits() == 0 { return }
+    if end == native.nil() { return }
     let covered = std.f64.max(0.0,bounds(root).h-native.Apple.bounds(end,native.Apple.sel(c"CGRectValue")).y)
+    // It goes after the draft has already let go of it.
+    if covered == 0.0 { save(db,"writer.covered",0.0); return }
+    if value(db,"tab") != 2.0 || value(db,"asking") != 0.0 || native.get(node(db,"writer.editor"),c"isFirstResponder").bits() == 0 { return }
     save(db,"writer.covered",covered)
-    if covered == 0.0 { return }
     save(db,"writer.keys",covered)
     writer_room(root)
     writer_caret(db,.Covered)
@@ -52,9 +53,13 @@ pub fn writer_caret(db: native.Obj, why: CaretMove) needs { native.Apple } {
     if foot+(if why == .Moved { 0.0 } else { CARET_ROOM }) > edge { next = top+foot+CARET_ROOM-edge }
     else if line.y < top { next = std.f64.max(0.0,line.y-CARET_ROOM) }
     if next == top { return }
+    // The keyboard's notice comes inside its own animation, which takes the page along.
+    // Under Reduce Motion the page is there at once.
+    let still = value(db,"reduced") != 0.0
+    let ui = native.Apple.cls(c"UIView")
+    let moving = native.get(ui,c"areAnimationsEnabled").bits() != 0
+    if still { native.set(ui,c"setAnimationsEnabled:",native.nil()) }
     native.Apple.size(editor,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: next })
-    if why == .Typed || value(db,"reduced") != 0.0 { return }
-    let layer = native.get(editor,c"layer")
-    if why == .Covered { native.ride(layer,"bounds.origin.y",top-next,native.borrowed(node(db,"ask.probe"))) }
-    else { native.settle(layer,"bounds.origin.y",top-next,0.30) }
+    if still && moving { native.set(ui,c"setAnimationsEnabled:",native.num(1)) }
+    if why == .Moved && !still { native.settle(native.get(editor,c"layer"),"bounds.origin.y",top-next,0.30) }
 }
