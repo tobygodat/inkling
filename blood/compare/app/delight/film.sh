@@ -1,8 +1,9 @@
 #!/bin/bash
 # Films the fixed 18-clip delight suite on a disposable headless iPhone 17 Pro simulator.
 #
-#   blood/compare/app/delight/film.sh [--swift] [--rebuild] [clip ...]
+#   blood/compare/app/delight/film.sh [--swift] [--rebuild] [--build] [clip ...]
 #
+# --build stops once the app and the runner are built, so that filming alone needs the Mac to itself.
 # Outputs one h264 .mp4 per clip named by move under blood/out/delight/<blood|swift>/
 # (override with INKLING_DELIGHT_OUT; INKLING_DELIGHT_REDUCED=1 films with Reduce Motion), plus meta.json with duration and host load per clip.
 # More reader moves, filmed only by name, are in DelightReader.swift.
@@ -24,13 +25,15 @@ export INKLING_DISPLAY_NAME="Inkling Judge"
 INKLING_DELIGHT_UDID=${INKLING_DELIGHT_UDID:-${INKLING_DELIGHT_SIM:-}}
 target=blood
 rebuild=0
+build_only=0
 clips=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --swift) target=swift; shift ;;
     --rebuild) rebuild=1; shift ;;
+    --build) build_only=1; shift ;;
     -h|--help)
-      sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) clips+=("$1"); shift ;;
@@ -154,6 +157,8 @@ EOF
 else
   echo "reuse cached delight XCUITest runner"
 fi
+
+[[ $build_only == 0 ]] || exit 0
 
 # Swap the chosen app bundle into the test runner products.
 rm -rf "$products/Debug-iphonesimulator/Inkling.app"
