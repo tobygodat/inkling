@@ -42,7 +42,7 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
         if cmd == native.Apple.sel(c"rowSwipe:") { row_swipe(root,sender); return }
         if cmd == native.Apple.sel(c"linkChanged:") { link_changed(store(root)); return }
         if cmd == native.Apple.sel(c"sourceChanged:") { validate_source(store(root)); return }
-        if cmd == native.Apple.sel(c"itemSearch:") { filter_source(store(root)); return }
+        if cmd == native.Apple.sel(c"itemSearch:") { filter_source(root); return }
         if cmd == native.Apple.sel(c"act:") {
             let arg = native.Apple.associated(sender,native.Apple.sel(c"inkValue"))
             if arg != native.nil() { native.put(store(root),"profile.value",arg) }
@@ -54,7 +54,16 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
             return
         }
         if cmd == native.Apple.sel(c"accountActive:") { save(store(root),"sources.background",0.0) }
-        if cmd == native.Apple.sel(c"accountTick:") || cmd == native.Apple.sel(c"accountActive:") { account_tick(root,cmd == native.Apple.sel(c"accountActive:")); return }
+        if cmd == native.Apple.sel(c"accountTick:") || cmd == native.Apple.sel(c"accountActive:") {
+            account_tick(root,cmd == native.Apple.sel(c"accountActive:"))
+            // A day may have passed since the reading was drawn.
+            if cmd == native.Apple.sel(c"accountActive:") && native.phone() {
+                let page = route(root)
+                if page == "activity" || page == "profile" { redraw(root) }
+                else if native.text(node(store(root),"pin${value(store(root),"pin").to_u64()}")) == "activity" { refresh(root,false) }
+            }
+            return
+        }
         if cmd == native.Apple.sel(c"reviewTapped:") { review_tapped(root,sender); return }
         if cmd == native.Apple.sel(c"askScrollBegin:") || cmd == native.Apple.sel(c"askScroll:") { ask_scrolled(root,cmd,sender); return }
         if cmd == native.Apple.sel(c"showIssue:") { mac_issue(root); return }
@@ -110,6 +119,7 @@ pub fn event(move root: native.Obj, move cmd: native.Obj, move sender: native.Ob
                 return
             }
             if sender==node(db,"reader") { reader_scrolled(root); reader_header_sync(root) }
+            else if native.phone() && route(root)=="items" { items_scrolled(root,sender) }
         }
         else if cmd == native.Apple.sel(c"dockDrag:") { dock_drag(root,sender) }
         else if cmd == native.Apple.sel(c"scrub:") { scrub(root,sender) }
@@ -174,6 +184,8 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock,
         if reader_mac_dispatch(root,tag) { return }
     }
     if value(db,"tab")!=2.0 && ((tag>=200 && tag<400) || tag==21 || tag==25) { reader_action(root,tag); return }
+    // The draft's Appearance is the reader's sheet, on the writing look.
+    if native.phone() && (tag==21 || tag==209 || (tag>=220 && tag<=233)) { reader_action(root,tag); return }
     if tag>=1000 || (tag>=10 && tag<=12) || tag<=3 { remember(db) }
     if tag >= 500 && tag < 600 { ask_action(root,tag); refresh(root,false); if !native.phone() && (tag==501 || tag==504) { mac_ask_focus(db) }; return }
     if tag >= 410 && tag < 500 { review_action(db,tag); refresh(root,false); return }
@@ -184,6 +196,7 @@ pub fn dispatch(root: native.Obj, tag: u64) needs { host.Secrets, std.sys.Clock,
         let target = if tag >= 1000 { entry(db,2,tag-1000) } else if tag >= 10 && tag <= 12 { entry(db,2,tag-10) } else { native.nil() }
         let destination = native.text(node(target,"id"))
         if !writer_leave(db) { return }
+        if native.phone() { save(db,"reader.panel",0.0) }
         let _ = native.get(node(db,"writer.editor"),c"resignFirstResponder")
         if !destination.is_empty() {
             if native.phone() && value(db,"slide") == 1.0 && value(db,"target") == 1.0 { return }
@@ -361,7 +374,7 @@ pub fn begin(move root: native.Obj, move cmd: native.Obj, move gesture: native.O
             return speed.w<0.0 || (!archive && value(db,"tab")==1.0) ||
                 native.get(node(db,"profile.reveal"),c"superview")==native.get(gesture,c"view")
         }
-        if held == node(db,"tab-bar") || held == node(db,"profile.preview") {
+        if held == node(db,"tab-bar") || held == node(db,"profile.preview") || held == node(db,"reader.chart") {
             return std.f64.abs(speed.w) > std.f64.abs(speed.h)
         }
         if !writing_immersed(db) && value(db,"folded") == 0.0 && point.h-delta.h >= value(db,"foot") { return false }

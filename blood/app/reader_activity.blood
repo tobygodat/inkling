@@ -34,7 +34,7 @@ pub fn reader_timezone() -> sources.TimeZone needs { native.Apple,std.sys.Fs } {
 pub fn reader_record(db:native.Obj,tag:u64) -> bool needs { native.Apple,std.sys.Fs,std.sys.Clock } {
     let dir=directory(db)
     if dir.is_empty() { return false }
-    let history=sources.ReadingHistory.load(dir) ?? return false
+    let history=sources.ReadingHistory.load(dir) ?? { reader_drop(db,"reader.spent"); return false }
     let tz=reader_timezone()
     let now=sources.Date.from_unix_f64(std.sys.Clock.wall().ns.to_f64()/1e9)
     let item=native.text(node(node(db,"reader.item"),"id"))
@@ -176,20 +176,24 @@ priv fn activity_redraw(root:native.Obj) needs { native.Apple,Library } {
 }
 
 priv fn activity_goal_menu(root:native.Obj,current:u64) -> native.Obj needs { native.Apple } {
-    let options=[0u64,5,10,15,20,30,45,60,90,120]
+    let names:Vec<str> = []
+    for n in [0u64,5,10,15,20,30,45,60,90,120] { names.push(if n==0 { "Off" } else { "$n min" }) }
+    pick_menu(root,"Daily goal",names,271,if current==0 { "Off" } else { "$current min" })
+}
+/// One of a few, with the one in use marked.
+pub fn pick_menu(root:native.Obj,name:str,options:[str],start:u64,current:str) -> native.Obj needs { native.Apple } {
     let items=native.make(c"NSMutableArray")
     for i in 0u64..options.len() {
-        let n=options[i]
-        let title=if n==0 { "Off" } else { "$n min" }
+        let title=options[i].clone()
         let ctx=native.make(c"NSObject")
         native.Apple.associate(ctx,native.Apple.sel(c"inkRoot"),root,1)
-        native.Apple.associate(ctx,native.Apple.sel(c"inkTag"),native.number((271+i).to_f64()),1)
+        native.Apple.associate(ctx,native.Apple.sel(c"inkTag"),native.number((start+i).to_f64()),1)
         let block=native.Apple.auto(native.Apple.context_block(native.Apple.form_callback(),ctx))
         let action=native.msg_four(native.Apple.cls(c"UIAction"),native.Apple.sel(c"actionWithTitle:image:identifier:handler:"),native.string(title),native.nil(),native.nil(),block)
-        if n==current { native.set(action,c"setState:",native.num(1)) }
+        if title==current { native.set(action,c"setState:",native.num(1)) }
         native.set(items,c"addObject:",action)
     }
-    native.menu("Daily goal",items)
+    native.menu(name,items)
 }
 
 /// Unified Reading Activity form reached from Profile and from a pinned tab.
@@ -209,8 +213,10 @@ pub fn reader_activity_form(f:Form) -> f64 needs { native.Apple } {
     }
     let raw=native.text(node(db,"profile.history"))
     let history=if raw.is_empty() { sources.ReadingHistory.new() } else { sources.ReadingHistory.from_json(raw) ?? {
-        let _=f.words("Your reading history couldn’t be opened. The original file is still on this iPhone.",20.0,80.0,false)
-        return 120.0
+        let note=f.words("Your reading history couldn’t be opened. The original file is still on this iPhone.",20.0,80.0,false)
+        let tall=words_height(note,w-40.0)
+        place(note,20.0,20.0,w-40.0,tall)
+        return tall+40.0
     } }
     let zone=native.get(native.Apple.cls(c"NSTimeZone"),c"localTimeZone")
     let tz=sources.TimeZone.fixed(reader_tz_offset(native.get(zone,c"secondsFromGMT").bits()))
@@ -263,6 +269,7 @@ pub fn reader_activity_form(f:Form) -> f64 needs { native.Apple } {
         else { native.settle(native.get(chart,c"layer"),"position.y",old_chart.y-y,0.30) }
     }
     let pan=native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIPanGestureRecognizer"),c"alloc"),native.Apple.sel(c"initWithTarget:action:"),root,native.Apple.sel(c"readerActivityItem:")))
+    native.set(pan,c"setDelegate:",root)
     native.set(chart,c"addGestureRecognizer:",pan)
     let peak=std.f64.max(60.0,value(db,"reader.peak"))
     let bar_h=102.0f64
@@ -685,6 +692,11 @@ test "reading sessions split across local midnight in west and half-hour zones a
         assert dec31.by_item.get_cloned("book-b") is .None
         assert std.f64.abs(reloaded.seconds_for("book-a") - 75.0) < 0.01
         assert std.f64.abs(reloaded.seconds_for("book-b") - 20.0) < 0.01
+
+        // One that can't be read isn't shown as an empty one.
+        assert shelf_history("hist") == reloaded.to_json()
+        std.sys.write_text("hist/reading-activity.json","{ torn")?
+        assert (try sources.ReadingHistory.from_json(shelf_history("hist"))) is .Err(_)
     }
 }
 
