@@ -211,6 +211,12 @@ static void display(CALayer *layer) {
         [win tryToPerform:@selector(undo:) with:nil]; follow(100);
         printf("  review changed the draft %d, undo gave it back %d\n",changed,[before isEqual:ed.string]);
         report();
+        for (int i = 0; i<3; i++) {
+            NSInteger tag = i==1 ? 1001 : 1;
+            act(3); act(1000); follow(200); [win makeFirstResponder:ed];
+            act(tag); follow(100);
+            printf("  left a draft with %ld: section %d, row %d, first responder %s\n",tag,[db[@"tab"] intValue],[db[@"selection"] intValue],[NSStringFromClass([win.firstResponder class]) UTF8String]);
+        }
     }
 
     // The worker can't read this article's saved copy. The page must still open and say so.

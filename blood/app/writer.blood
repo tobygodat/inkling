@@ -107,15 +107,6 @@ pub fn nsstring_utf8(string: native.Obj) -> Option<str> needs { native.Apple } {
     .Some(std.text.from_utf8(native.bytes(data)) ?? return .None)
 }
 
-/// Take the keyboard from the draft. AppKit throws when a view is told to resign by anyone but its
-/// window, and the click that was leaving the draft would do nothing.
-pub fn writer_put_down(db: native.Obj) needs { native.Apple } {
-    let editor = node(db,"writer.editor")
-    if native.phone() { let _ = native.get(editor,c"resignFirstResponder"); return }
-    let win = native.get(editor,c"window")
-    if native.get(win,c"firstResponder") == editor { native.set(win,c"makeFirstResponder:",native.nil()) }
-}
-
 pub fn writer_snapshot(db: native.Obj) -> native.Obj needs { native.Apple } {
     let string = native.get(native.get(node(db,"writer.editor"),c"textStorage"),c"string")
     if string == native.nil() { return native.nil() }
@@ -475,22 +466,43 @@ test "a reviewed draft replaces only whole letters that changed" {
     assert changed("same","same") == (4,4,4)
 }
 
+/// Where a place in the draft is once the review's accepted changes are in.
+fn carried(r: core.review.Review, at: u64) -> u64 {
+    let to = at
+    for c in r.changes {
+        if c.start >= at { break }
+        if c.decision != .Accepted { continue }
+        // Inside words that were replaced, it goes after the new ones.
+        to = to+c.added.len()+std.num.max(c.end,at)-at-(c.end-c.start)
+    }
+    to
+}
+test "the caret keeps its place in the words through a review" {
+    let r = core.review.Review.new("i saw teh boat and teh dog","I saw the big boat and the dog")
+    r.accept_rest()
+    let body = r.result()
+    for word in ["saw","boat","and","dog"] { assert carried(r,r.draft.find(word)?) == body.find(word)? }
+    assert carried(r,0) == 0 && carried(r,r.draft.len()) == body.len()
+}
+
 /// Put a finished review into the Mac's draft as one edit that Undo takes back. The caret keeps its
 /// place in the words, and the page shows what the review was showing.
-pub fn writer_revise(db: native.Obj, old: str, body: str) needs { native.Apple,Library } {
+pub fn writer_revise(db: native.Obj, r: core.review.Review) needs { native.Apple,Library } {
     let editor = node(db,"writer.editor")
+    let (old,body) = (r.draft.clone(),r.result())
     let (start,old_end,new_end) = changed(old,body)
     let .Some(span) = native.convert_range(old,native.Range { location: start,length: old_end-start },false) else { writer_replace(db,body,true); return }
     let words = native.string(body[start..new_end])
-    let length = native.get(words,c"length").bits()
-    let caret = native.Apple.selection(editor,native.Apple.sel(c"selectedRange")).location
-    if caret >= span.location+span.length { caret = caret-span.length+length }
-    else if caret > span.location { caret = std.num.min(caret,span.location+length) }
+    let caret = if selected_bytes(editor,old) is .Some(at) { carried(r,at.start) } else { 0u64 }
+    let place = native.convert_range(body,native.Range { location: caret,length: 0 },false) ?? native.Range { location: 0,length: 0 }
     native.set(editor,c"setEditable:",native.num(1))
     let _ = native.get(editor,c"breakUndoCoalescing")
-    native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),words,span)
+    // insertText: would scroll to the last change once this is over.
+    if native.Apple.replace(editor,native.Apple.sel(c"shouldChangeTextInRange:replacementString:"),span,words).bits() & 255 == 0 { writer_replace(db,body,true); return }
+    let _ = native.Apple.replace(native.get(editor,c"textStorage"),native.Apple.sel(c"replaceCharactersInRange:withString:"),span,words)
+    let _ = native.get(editor,c"didChangeText")
     let _ = native.get(editor,c"breakUndoCoalescing")
-    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: caret,length: 0 })
+    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),place)
     let y = bounds(native.get(node(db,"review.scroll"),c"contentView")).y-REVIEW_DROP
     let scroll = node(db,"writer.scroll")
     let clip = native.get(scroll,c"contentView")

@@ -70,7 +70,7 @@ pub fn review_action(db: native.Obj, tag: u64) needs { Library,native.Apple } {
             native.put(db,"writer.notice",native.string("The draft changed. Ask again to review it."))
             return
         }
-        if r.stats().accepted > 0 { if native.phone() { writer_replace(db,r.result(),true) } else { writer_revise(db,r.draft,r.result()) } }
+        if r.stats().accepted > 0 { if native.phone() { writer_replace(db,r.result(),true) } else { writer_revise(db,r) } }
         return
     }
     if tag == 411 || tag == 412 { next = r.next_pending(.Some(i)) ?? i }
@@ -142,43 +142,89 @@ pub fn append_span(out: native.Obj, body: str, attrs: native.Obj) needs { native
     let span = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSAttributedString"),c"alloc"),native.Apple.sel(c"initWithString:attributes:"),native.string(body),attrs))
     native.set(out,c"appendAttributedString:",span)
 }
+fn decided(c: core.review.Change) -> str {
+    let how = match c.decision { .Pending => 0u64,.Accepted => 1,.Rejected => 2 }
+    "$how ${c.chosen}"
+}
+
+/// The words of one change, and room for its controls after them.
+priv fn change_words(c: core.review.Change, base: native.Obj, inline: bool, p: native.Palette) -> native.Obj needs { native.Apple } {
+    let out = native.make(c"NSMutableAttributedString")
+    let old = native.Apple.auto(native.get(base,c"mutableCopy"))
+    let new = native.Apple.auto(native.get(base,c"mutableCopy"))
+    native.put(new,"NSColor",native.color(p.added_text))
+    if c.decision == .Pending {
+        native.put(old,"NSStrikethrough",native.number(1.0))
+        native.put(old,"NSColor",native.color(p.removed_text))
+        native.put(old,"NSBackgroundColor",native.color(p.removed_fill))
+        native.put(new,"NSBackgroundColor",native.color(p.added_fill))
+    }
+    if c.decision == .Accepted {
+        native.put(new,"NSUnderline",native.number(1.0))
+        native.put(new,"NSUnderlineColor",native.color(p.added_line))
+    }
+    if c.decision != .Accepted { append_span(out,c.removed,old) }
+    if c.decision == .Pending && !c.removed.is_empty() && !c.added.is_empty() { append_span(out," ",base) }
+    if c.decision != .Rejected { append_span(out,c.added,new) }
+    if inline { let _ = review_slot(out,base,c) }
+    out
+}
+
+/// "review.shown" holds what is on the page: where each change starts, how long it is and how it
+/// was decided. A decision then replaces its own words and leaves the rest of the draft laid out.
 pub fn review_text(root: native.Obj, r: core.review.Review, index: u64, p: native.Palette) -> bool needs { native.Apple } {
     let db = store(root)
     let slots: Vec<u64> = []
     let inline = r.changes.len() <= 256 && r.draft.len() <= 100000
     let base = paragraph(db,.Body,p)
+    let storage = native.get(node(db,"review.view"),c"textStorage")
+    let look = "${p.ink} ${p.ground} ${value(db,"writer.size")}"
+    let shown = node(db,"review.shown")
+    let fresh = native.text(node(shown,"look")) != look
     let out = native.make(c"NSMutableAttributedString")
-    let selected = native.Range { location: 0,length: 0 }
-    for segment in r.segments() {
-        match segment {
-            .Unchanged(s) => append_span(out,s,base),
-            .Change(c) => {
-                let start = native.get(out,c"length").bits()
-                let old = native.Apple.auto(native.get(base,c"mutableCopy"))
-                let new = native.Apple.auto(native.get(base,c"mutableCopy"))
-                native.put(new,"NSColor",native.color(p.added_text))
-                if c.decision == .Pending {
-                    native.put(old,"NSStrikethrough",native.number(1.0))
-                    native.put(old,"NSColor",native.color(p.removed_text))
-                    native.put(old,"NSBackgroundColor",native.color(p.removed_fill))
-                    native.put(new,"NSBackgroundColor",native.color(p.added_fill))
-                }
-                if c.decision == .Accepted {
-                    native.put(new,"NSUnderline",native.number(1.0))
-                    native.put(new,"NSUnderlineColor",native.color(p.added_line))
-                }
-                if c.decision != .Accepted { append_span(out,c.removed,old) }
-                if c.decision == .Pending && !c.removed.is_empty() && !c.added.is_empty() { append_span(out," ",base) }
-                if c.decision != .Rejected { append_span(out,c.added,new) }
-                if inline { slots.push(review_slot(out,base,c)) }
-                if c.id == index { selected = native.Range { location: start,length: native.get(out,c"length").bits()-start } }
-            },
+    if fresh {
+        for i in 0u64..value(shown,"count").to_u64() { inline_clear(shown,i) }
+        shown = native.make(c"NSMutableDictionary")
+        native.put(db,"review.shown",shown)
+        native.put(shown,"look",native.string(look))
+        save(shown,"count",r.changes.len().to_f64())
+        for segment in r.segments() {
+            match segment {
+                .Unchanged(s) => append_span(out,s,base),
+                .Change(c) => {
+                    save(shown,"at${c.id}",native.get(out,c"length").bits().to_f64())
+                    native.set(out,c"appendAttributedString:",change_words(c,base,inline,p))
+                    save(shown,"end${c.id}",native.get(out,c"length").bits().to_f64())
+                    native.put(shown,"was${c.id}",native.string(decided(c)))
+                },
+            }
         }
+    } else {
+        let _ = native.get(storage,c"beginEditing")
+        let moved = 0.0
+        for c in r.changes {
+            let at = value(shown,"at${c.id}")+moved
+            let end = value(shown,"end${c.id}")+moved
+            if native.text(node(shown,"was${c.id}")) != decided(c) {
+                let words = change_words(c,base,inline,p)
+                let _ = native.Apple.replace(storage,native.Apple.sel(c"replaceCharactersInRange:withAttributedString:"),native.Range { location: at.to_u64(),length: (end-at).to_u64() },words)
+                let next = at+native.get(words,c"length").bits().to_f64()
+                moved += next-end
+                end = next
+                native.put(shown,"was${c.id}",native.string(decided(c)))
+            }
+            save(shown,"at${c.id}",at)
+            save(shown,"end${c.id}",end)
+        }
+        let _ = native.get(storage,c"endEditing")
     }
+    if inline { for c in r.changes { slots.push(value(shown,"end${c.id}").to_u64()-1) } }
+    let from = value(shown,"at$index").to_u64()
+    let selected = native.Range { location: from,length: value(shown,"end$index").to_u64()-from }
     let v = node(db,"review.view")
     let clip = native.get(node(db,"review.scroll"),c"contentView")
     let y = bounds(clip).y
-    native.set(native.get(v,c"textStorage"),c"setAttributedString:",out)
+    if fresh { native.set(storage,c"setAttributedString:",out) }
     // A decision changes a few words. The page stays where it is, and
     // scrolls only when the next change is out of sight.
     let layout = native.get(v,c"textLayoutManager")
@@ -309,6 +355,7 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
     native.Apple.size(view,native.Apple.sel(c"setFrameSize:"),native.Size { w: width,h: std.f64.max(bounds(view).h,std.f64.max(1.0,bottom-prose_top-8.0)) })
     // The review opens where the draft was. Its card covers 62 points more than the draft's title does.
     if previous != 2.0 {
+        native.put(node(db,"review.shown"),"look",native.string(""))
         let y = bounds(native.get(node(db,"writer.scroll"),c"contentView")).y
         native.Apple.size(native.get(node(db,"review.scroll"),c"contentView"),native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: if y > 0.0 { y+REVIEW_DROP } else { 0.0 } })
     }
