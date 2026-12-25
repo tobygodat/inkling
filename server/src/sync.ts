@@ -159,14 +159,16 @@ const StoredBook = z.object({
 });
 
 async function library(env: Env): Promise<Response> {
+  // Only what a device still has to take: settled imports are kept forever, so listing them would
+  // grow every sync with every feed item ever received.
   // One batch, so the books, Readwise inbox and incoming articles come from the same moment.
   const [books, inbox, incoming] = await env.DB.batch([
     env.DB.prepare(
       "SELECT id, title, author, format, chapters, cover, added, chapter, fraction, position_at, source_url, inbox FROM books ORDER BY added DESC",
     ),
-    env.DB.prepare("SELECT readwise_id, title, author, category, state, bytes, error, book_id, received_at FROM inbox ORDER BY received_at DESC"),
+    env.DB.prepare("SELECT readwise_id, title, author, category, state, bytes, error, book_id, received_at FROM inbox WHERE state = 'waiting' ORDER BY received_at DESC"),
     env.DB.prepare(
-      "SELECT id, source, destination, url, title, author, site, published, feed_id, state, bytes, error, book_id, received_at FROM incoming ORDER BY received_at DESC",
+      "SELECT id, source, destination, url, title, author, site, published, feed_id, state, bytes, error, book_id, received_at FROM incoming WHERE state = 'waiting' ORDER BY received_at DESC",
     ),
   ]);
 

@@ -255,7 +255,9 @@ fn sync(s: &mut State, method: Method, parts: &[&str], body: &[u8]) -> Response 
                         "source_url": b.source_url, "inbox": b.inbox })
                 })
                 .collect();
-            ok(json!({ "books": books, "inbox": s.inbox, "incoming": s.incoming }))
+            let inbox: Vec<_> = s.inbox.iter().filter(|i| i.state == "waiting").collect();
+            let incoming: Vec<_> = s.incoming.iter().filter(|i| i.state == "waiting").collect();
+            ok(json!({ "books": books, "inbox": inbox, "incoming": incoming }))
         }
         (Method::Put, ["books", id, "file"]) => file_in(s, format!("book/{id}"), body),
         (Method::Get, ["books", id, "file"]) => file_out(s, &format!("book/{id}")),
