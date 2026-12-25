@@ -6,6 +6,7 @@
 # Outputs one h264 .mp4 per clip named by move under blood/out/delight/<blood|swift>/
 # (override with INKLING_DELIGHT_OUT; INKLING_DELIGHT_REDUCED=1 films with Reduce Motion), plus meta.json with duration and host load per clip.
 # More reader moves, filmed only by name, are in DelightReader.swift.
+# --build only builds, so filming can hold its lock for less time.
 # INKLING_DELIGHT_UDID films on your own booted simulator and leaves it running, which saves
 # booting one for each pass.
 set -euo pipefail
@@ -24,11 +25,13 @@ export INKLING_DISPLAY_NAME="Inkling Judge"
 INKLING_DELIGHT_UDID=${INKLING_DELIGHT_UDID:-${INKLING_DELIGHT_SIM:-}}
 target=blood
 rebuild=0
+build_only=0
 clips=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --swift) target=swift; shift ;;
     --rebuild) rebuild=1; shift ;;
+    --build) build_only=1; shift ;;
     -h|--help)
       sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
@@ -154,6 +157,7 @@ EOF
 else
   echo "reuse cached delight XCUITest runner"
 fi
+[[ $build_only == 1 ]] && exit 0
 
 # Swap the chosen app bundle into the test runner products.
 rm -rf "$products/Debug-iphonesimulator/Inkling.app"
@@ -372,6 +376,7 @@ TEST_RUNNER_INKLING_SNAPSHOTS=YES \
 TEST_RUNNER_INKLING_FAKE_AI=1 \
 TEST_RUNNER_INKLING_SILENT_SPEECH=1 \
 TEST_RUNNER_INKLING_FAKE_DELAY_MS="${INKLING_FAKE_DELAY_MS:-5}" \
+TEST_RUNNER_INKLING_FAKE_ANSWER="${INKLING_FAKE_ANSWER:-}" \
   xcodebuild test-without-building -xctestrun "$xctestrun" \
     -destination "platform=iOS Simulator,id=$udid" \
     -parallel-testing-enabled NO \
