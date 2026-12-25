@@ -144,6 +144,36 @@ pub fn mac_focus_back(root: native.Obj) needs { native.Apple } {
     native.set(native.get(root,c"window"),c"makeFirstResponder:",to)
 }
 
+/// The view that has the window's keyboard. A field being typed in has lent it to its editor.
+pub fn mac_focused(win: native.Obj) -> native.Obj needs { native.Apple } {
+    let editor = mac_editor(win)
+    if editor != native.nil() { native.get(editor,c"delegate") } else { native.get(win,c"firstResponder") }
+}
+/// Ask or Save Link is about to come in front and take the keyboard.
+pub fn mac_lend(db: native.Obj) needs { native.Apple } { native.put(db,"mac.lender",mac_focused(native.get(node(db,"panel"),c"window"))) }
+/// It has closed. Whatever had the keyboard before has it back, if it is still there to take it.
+pub fn mac_return(db: native.Obj) needs { native.Apple } {
+    let win = native.get(node(db,"panel"),c"window")
+    let v = node(db,"mac.lender")
+    forget(db,"mac.lender")
+    if native.yes_to(v,c"isKindOfClass:",native.Apple.cls(c"NSView")) && native.get(v,c"window") == win && !native.yes(v,c"isHiddenOrHasHiddenAncestor") && native.yes(v,c"acceptsFirstResponder") {
+        native.set(win,c"makeFirstResponder:",v)
+    } else { mac_focus_back(native.get(win,c"contentView")) }
+}
+/// Nothing behind Save Link can be reached while it is open, by Tab or by VoiceOver.
+pub fn mac_front(root: native.Obj, open: bool) needs { native.Apple } {
+    let db = store(root)
+    if open == (native.card(root) != native.nil()) { return }
+    let win = native.get(root,c"window")
+    native.set_card(root,if open { node(db,"addPanel") } else { native.nil() })
+    native.set(node(db,"addPanel"),c"setAccessibilityModal:",native.num(if open { 1 } else { 0 }))
+    native.set(win,c"setAutorecalculatesKeyViewLoop:",native.num(if open { 0 } else { 1 }))
+    if !open { let _ = native.get(win,c"recalculateKeyViewLoop"); mac_return(db); return }
+    mac_lend(db)
+    let ring = ["link","cancel","save","link"]
+    for i in 0u64..3 { native.set(node(db,ring[i]),c"setNextKeyView:",node(db,ring[i+1])) }
+}
+
 /// The list on screen takes the keyboard when nothing else has it.
 pub fn mac_list_focus(root: native.Obj) needs { native.Apple } {
     let win = native.get(root,c"window")
@@ -156,10 +186,9 @@ pub fn mac_editor(win: native.Obj) -> native.Obj needs { native.Apple } {
     let v = native.get(win,c"firstResponder")
     if native.yes_to(v,c"isKindOfClass:",native.Apple.cls(c"NSTextView")) && native.yes(v,c"isFieldEditor") { v } else { native.nil() }
 }
-/// The name of the control that has a window's keyboard. A field being typed in has lent it to its editor.
+/// The name of the control that has a window's keyboard.
 pub fn mac_focus_name(win: native.Obj) -> str needs { native.Apple } {
-    let editor = mac_editor(win)
-    let v = if editor != native.nil() { native.get(editor,c"delegate") } else { native.get(win,c"firstResponder") }
+    let v = mac_focused(win)
     if !native.yes_to(v,c"isKindOfClass:",native.Apple.cls(c"NSControl")) { return "" }
     native.text(native.get(v,c"accessibilityIdentifier"))
 }
@@ -178,9 +207,23 @@ pub fn mac_refocus(view: native.Obj, name: str) -> bool needs { native.Apple } {
     false
 }
 
+/// A still has no caret or ring in it, unless the keyboard is what is being looked at.
+pub fn mac_posed(db: native.Obj) -> bool needs { native.Apple } { native.snapshots() && value(db,"film.keys") == 0.0 }
+
+/// Whether the keyboard or VoiceOver is what presses the buttons.
+pub fn mac_by_hand(root: native.Obj) -> bool needs { native.Apple } {
+    native.Apple.voiceover() == 0 && !native.yes_to(mac_focused(native.get(root,c"window")),c"isKindOfClass:",native.Apple.cls(c"NSButton"))
+}
+/// What Ask offers instead of its field has the keyboard next: the search, or the first thing to add.
+pub fn mac_ask_offer(db: native.Obj, by_hand: bool) needs { native.Apple } {
+    if value(db,"asking") == 0.0 || value(db,"ask.add") == 0.0 || mac_posed(db) { return }
+    let v = if value(db,"ask.add") == 2.0 { node(db,"ask.search") } else if by_hand { return } else { node(db,"ask.b5") }
+    native.set(native.get(v,c"window"),c"makeFirstResponder:",v)
+}
+
 /// The question's field takes the keyboard back from what Ask showed over it.
 pub fn mac_ask_focus(db: native.Obj) needs { native.Apple } {
-    if value(db,"asking") == 0.0 || value(db,"ask.add") != 0.0 || node(db,"ask.token") != native.nil() || native.snapshots() { return }
+    if value(db,"asking") == 0.0 || value(db,"ask.add") != 0.0 || node(db,"ask.token") != native.nil() || mac_posed(db) { return }
     let field = node(db,"ask.field")
     native.set(native.get(field,c"window"),c"makeFirstResponder:",field)
     // Focus selects every word, and the next key would replace the question.

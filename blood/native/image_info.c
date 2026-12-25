@@ -72,21 +72,28 @@ void ink_watch_mains(void (*call)(void *), void *context) { (void)call; (void)co
 #if TARGET_OS_OSX
 #include <objc/message.h>
 #include <objc/runtime.h>
-extern const CFStringRef NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey;
+extern const CFStringRef NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey,
+    NSAccessibilityLayoutChangedNotification, NSAccessibilityUIElementsKey;
 extern void NSAccessibilityPostNotificationWithUserInfo(void *element, CFStringRef name, CFDictionaryRef info);
 static void *workspace(void) { return ((void *(*)(Class, SEL))objc_msgSend)(objc_getClass("NSWorkspace"), sel_registerName("sharedWorkspace")); }
 static int shows(const char *what) { return ((BOOL (*)(void *, SEL))objc_msgSend)(workspace(), sel_registerName(what)); }
 int ink_voiceover(void) { return shows("isVoiceOverEnabled"); }
-void ink_screen_changed(void) {}
-void ink_focus(void *view) { (void)view; }
+static void *app(void) { return ((void *(*)(Class, SEL))objc_msgSend)(objc_getClass("NSApplication"), sel_registerName("sharedApplication")); }
+/* VoiceOver looks again at what is there, and goes to a view if one is given. */
+void ink_focus(void *view) {
+    const void *key = NSAccessibilityUIElementsKey, *views = view ? CFArrayCreate(NULL, (const void **)&view, 1, &kCFTypeArrayCallBacks) : NULL;
+    CFDictionaryRef info = view ? CFDictionaryCreate(NULL, &key, &views, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+    NSAccessibilityPostNotificationWithUserInfo(app(), NSAccessibilityLayoutChangedNotification, info);
+    if (view) { CFRelease(info); CFRelease(views); }
+}
+void ink_screen_changed(void) { ink_focus(NULL); }
 unsigned long long ink_tab_bar_trait(void) { return 0; }
 void ink_say(void *words) {
     int loud = 90;
     CFNumberRef high = CFNumberCreate(NULL, kCFNumberIntType, &loud);
     const void *keys[] = {NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey}, *values[] = {words, high};
     CFDictionaryRef info = CFDictionaryCreate(NULL, keys, values, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    NSAccessibilityPostNotificationWithUserInfo(((void *(*)(Class, SEL))objc_msgSend)(objc_getClass("NSApplication"), sel_registerName("sharedApplication")),
-        NSAccessibilityAnnouncementRequestedNotification, info);
+    NSAccessibilityPostNotificationWithUserInfo(app(), NSAccessibilityAnnouncementRequestedNotification, info);
     CFRelease(info);
     CFRelease(high);
 }
