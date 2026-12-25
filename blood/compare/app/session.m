@@ -74,7 +74,7 @@ static void display(CALayer *l) { [l displayIfNeeded]; for (CALayer *c in l.subl
             NSMutableArray *all = [NSMutableArray array];
             NSView *pop = db[@"reader.popoverView"];
             NSView *from = pop && dice(2) ? pop : dice(6) ? frame : db[@"preferences"];
-            every(from,^(NSView *v) { if ([v isKindOfClass:NSControl.class] && ![v isKindOfClass:NSTextField.class] && [(NSControl *)v isEnabled] && [(NSControl *)v action] && [(NSControl *)v target]) [all addObject:v]; });
+            every(from,^(NSView *v) { if ([v isKindOfClass:NSControl.class] && ![v isKindOfClass:NSTextField.class] && [(NSControl *)v isEnabled] && [(NSControl *)v action] && [(NSControl *)v target] && ([v tag]!=610 || getenv("SESSION_SYNC"))) [all addObject:v]; });
             if (!all.count) return @"nothing";
             NSControl *c = all[dice((uint32_t)all.count)];
             NSString *name = [NSString stringWithFormat:@"press %@ #%ld",c.accessibilityIdentifier ?: @"",(long)c.tag];
@@ -155,16 +155,17 @@ static void display(CALayer *l) { [l displayIfNeeded]; for (CALayer *c in l.subl
     rest(0);
     NSInteger step = MAX(1,moves/6);
     for (NSInteger i = 1; i<=moves; i++) {
+        double held; NSString *what;
         @autoreleasepool {
             fprintf(log,"%ld\n",(long)i);
             double t0 = now(), c0 = cpu();
-            NSString *what = move();
+            what = move();
             [frame layoutSubtreeIfNeeded]; display(frame.layer); [CATransaction flush];
-            double held = cpu()-c0; end = i;
-            fprintf(log,"  %s %.1f\n",what.UTF8String,held);
+            held = cpu()-c0; end = i;
             if (held>[worst[what][0] doubleValue]) worst[what] = @[@(held),@(now()-t0),@(i)];
         }
         live(dice(4) ? 4 : dice(120));
+        fprintf(log,"  %s, %.1f ms, %.0f MB\n",what.UTF8String,held,footprint());
         if (i%20==0) most = MAX(most,threads());
         if (i%step==0) rest(i);
     }
@@ -173,6 +174,7 @@ static void display(CALayer *l) { [l displayIfNeeded]; for (CALayer *c in l.subl
     for (NSString *k in [slow subarrayWithRange:NSMakeRange(0,MIN(8,slow.count))]) printf("%8.1f ms cpu%8.1f ms held  move %-6d %s\n",[worst[k][0] doubleValue],[worst[k][1] doubleValue],[worst[k][2] intValue],k.UTF8String);
     // Leave in the middle of something: after a last burst of moves with nothing let settle.
     for (int i = 0; i<8; i++) move();
+    for (NSString *tool in [env[@"SESSION_LOOK"] componentsSeparatedByString:@"|"]) { fflush(stdout); system([tool stringByReplacingOccurrencesOfString:@"PID" withString:@(getpid()).stringValue].UTF8String); }
     printf("quit %ld\n",(long)[(id<NSApplicationDelegate>)root applicationShouldTerminate:NSApp]);
     fflush(stdout);
     exit(0);
