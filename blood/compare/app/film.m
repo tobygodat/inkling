@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#import <dlfcn.h>
 
 static void display(CALayer *layer) {
     [layer displayIfNeeded];
@@ -66,6 +67,7 @@ static NSView *named(NSView *view, NSString *name) {
     };
     __block NSInteger resizing = -1, rolling = 0;
     __block CGFloat roll = 0;
+    __block NSScrollView *rolled = nil;
     NSDictionary *keys = @{@"space":@[@" ",@49],@"pagedown":@[@"\uF72D",@121],@"pageup":@[@"\uF72C",@116],@"home":@[@"\uF729",@115],@"end":@[@"\uF72B",@119],@"tab":@[@"\t",@48],@"backtab":@[@"\x19",@48],@"up":@[@"\uF700",@126],@"down":@[@"\uF701",@125],@"return":@[@"\r",@36],@"delete":@[@"\x7f",@51]};
     NSScrollView *(^sheet)(void) = ^NSScrollView *{
         for (NSString *k in @[@"review.scroll",@"writer.scroll",@"paper"]) if (db[k] && ![db[k] isHiddenOrHasHiddenAncestor]) return db[k];
@@ -90,10 +92,11 @@ static NSView *named(NSView *view, NSString *name) {
             [root.window sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:part.count>2 ? NSEventModifierFlagShift : 0 timestamp:0 windowNumber:root.window.windowNumber context:nil characters:k[0] charactersIgnoringModifiers:k[0] isARepeat:NO keyCode:[k[1] intValue]]];
             return;
         }
-        // Points a frame, then how many frames. AppKit says so before and after a real one.
+        // Points a frame, how many frames, and a scroll view's key if not the open page's. AppKit says so before and after a real one.
         if ([verb isEqual:@"wheel"]) {
             roll = [part[1] doubleValue]; rolling = [part[2] integerValue];
-            [NSNotificationCenter.defaultCenter postNotificationName:NSScrollViewWillStartLiveScrollNotification object:sheet()];
+            rolled = part.count>3 ? db[part[3]] : sheet();
+            [NSNotificationCenter.defaultCenter postNotificationName:NSScrollViewWillStartLiveScrollNotification object:rolled];
             return;
         }
         if ([verb isEqual:@"undo"]) { [root.window tryToPerform:@selector(undo:) with:nil]; return; }
@@ -112,6 +115,13 @@ static NSView *named(NSView *view, NSString *name) {
             return;
         }
         if ([verb isEqual:@"resize"]) { resizing = 0; return; }
+        // What the app does once a sync has changed the library: a saved link ends in the same reload.
+        if ([verb isEqual:@"sync"]) {
+            void (*done)(void *) = dlsym(RTLD_DEFAULT,"ink_job_complete");
+            if (!done) { fprintf(stderr,"No ink_job_complete\n"); exit(2); }
+            done((void *)CFBridgingRetain(@{@"root": root, @"kind": @"save", @"output": @""}));
+            return;
+        }
         if ([verb isEqual:@"fold"]) { db[@"ask.folded"] = @([part[1] integerValue]); [root performSelector:@selector(changed:) withObject:nil]; return; }
         if ([verb isEqual:@"walden"]) {
             act([NSButton new],2);
@@ -186,7 +196,7 @@ static NSView *named(NSView *view, NSString *name) {
         if (!waiting) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.016]];
         if (resizing>=0) { [root.window setContentSize:NSMakeSize(1280-40*MIN(resizing,28-resizing),800)]; if (++resizing>28) resizing = -1; }
         if (rolling>0) {
-            NSScrollView *v = sheet();
+            NSScrollView *v = rolled;
             NSRect to = v.contentView.bounds; to.origin.y += roll;
             [v.contentView scrollToPoint:[v.contentView constrainBoundsRect:to].origin];
             [v reflectScrolledClipView:v.contentView];
@@ -200,9 +210,10 @@ static NSView *named(NSView *view, NSString *name) {
             if ([child.identifier isEqual:@"film.pop"] && child!=pop) [child removeFromSuperview];
         if (pop && !pop.superview) {
             pop.identifier = @"film.pop";
-            [pop setFrameOrigin:NSMakePoint(size.width-pop.frame.size.width-24,size.height-pop.frame.size.height-62)];
             [root addSubview:pop];
         }
+        // A real one hangs from its button at every height. AppKit takes 0.04 to 0.09 s to resize it, not shown here.
+        if (pop) [pop setFrameOrigin:NSMakePoint(size.width-pop.frame.size.width-24,size.height-pop.frame.size.height-62)];
         [frame layoutSubtreeIfNeeded];
         display(clock);
         [CATransaction flush];

@@ -115,20 +115,6 @@ pub fn reader_update(db:native.Obj,tag:u64) -> bool needs { native.Apple,std.sys
     true
 }
 
-pub fn reader_button(root:native.Obj,parent:native.Obj,p:native.Palette,r:native.Rect,id:str,title:str,tag:u64) -> native.Obj needs { native.Apple } {
-    let b=native.button(parent,r,title,p.surface,p.ink,"Inter-Medium",15.0)
-    native.identify(b,id,title)
-    native.action(b,root,c"act:")
-    native.set(b,c"setTag:",native.num(tag))
-    place(b,r.x,r.y,r.w,r.h)
-    b
-}
-pub fn reader_label(parent:native.Obj,p:native.Palette,r:native.Rect,id:str,title:str,size:f64) needs { native.Apple } {
-    let v=native.label(parent,r,title,if size>16.0 { "SourceSerif4-Semibold" } else { "Inter-Regular" },size,p.ink)
-    if !id.is_empty() { native.identify(v,id,title) }
-    place(v,r.x,r.y,r.w,r.h)
-}
-
 pub fn reader_sheet_register(cls:native.Obj) -> bool needs { native.Apple,SheetEvents } {
     native.method(cls,c"presentationControllerDidDismiss:",SheetEvents.dismissed(),c"v@:@")
         && native.method(cls,c"sheetTapOutside:",SheetEvents.outside(),c"v@:@")
@@ -335,9 +321,11 @@ priv fn reader_sheet_create(root:native.Obj,mode:u64) needs { native.Apple,Libra
     reader_sheet_pin(scroll,c"topAnchor",header,c"bottomAnchor")
     reader_sheet_pin(scroll,c"leadingAnchor",container,c"leadingAnchor")
     reader_sheet_pin(scroll,c"trailingAnchor",container,c"trailingAnchor")
-    let foot=native.send(native.get(scroll,c"bottomAnchor"),c"constraintEqualToAnchor:",native.get(footer,c"topAnchor"))
+    // The voice sheet has no footer. Its rows run to the sheet's own edge, or a line above it cuts them as it grows.
+    let foot=native.send(native.get(scroll,c"bottomAnchor"),c"constraintEqualToAnchor:",if mode==300 { native.get(container,c"bottomAnchor") } else { native.get(footer,c"topAnchor") })
     native.set(foot,c"setActive:",native.num(1))
     if mode==300 {
+        native.set(scroll,c"setContentInsetAdjustmentBehavior:",native.num(3))
         native.put(db,"reader.sheetFoot",foot)
         native.put(db,"reader.sheetTyping",native.send(native.get(scroll,c"bottomAnchor"),c"constraintEqualToAnchor:",native.get(native.get(container,c"keyboardLayoutGuide"),c"topAnchor")))
     }
@@ -385,16 +373,16 @@ priv fn reader_apply_detents(db:native.Obj,vc:native.Obj,mode:u64,compact_h:f64,
         }
     }
     native.set(detents,c"addObject:",large)
+    native.set(sheet,c"setLargestUndimmedDetentIdentifier:",if undimmed && !compact_id.is_empty() { native.string(compact_id) } else { native.nil() })
     // A sheet already up grows or shrinks to what it now holds, which is laid out first so that
     // only the sheet moves.
-    if shown && mode!=300 && value(db,"reduced")==0.0 {
+    if shown && value(db,"reduced")==0.0 {
         let _=native.get(native.get(vc,c"view"),c"layoutIfNeeded")
         let work=native.make(c"NSMutableDictionary")
         native.put(work,"sheet",sheet)
         native.put(work,"detents",detents)
         native.set(sheet,c"animateChanges:",native.Apple.auto(native.Apple.context_block(native.Apple.reader_resize(),work)))
     } else { native.set(sheet,c"setDetents:",detents) }
-    native.set(sheet,c"setLargestUndimmedDetentIdentifier:",if undimmed && !compact_id.is_empty() { native.string(compact_id) } else { native.nil() })
 }
 
 priv fn reader_fill_contents(root:native.Obj,header:native.Obj,page:native.Obj,p:native.Palette,w:f64) -> (f64,f64,f64) needs { native.Apple } {
@@ -807,7 +795,7 @@ priv fn reader_fill_appearance(root:native.Obj,page:native.Obj,p:native.Palette,
     y+16.0
 }
 
-priv fn reader_phone_panel(root:native.Obj,l:Layout,base:native.Palette) needs { native.Apple,Library } {
+pub fn reader_phone_panel(root:native.Obj,l:Layout,base:native.Palette) needs { native.Apple,Library } {
     let p=base.clone()
     let db=store(root)
     let _=native.get(node(db,"reader.overlay"),c"removeFromSuperview")
@@ -981,119 +969,6 @@ priv fn reader_phone_panel(root:native.Obj,l:Layout,base:native.Palette) needs {
         // The page behind a sheet dims by the window's scheme, which is the app's and never the paper's.
         native.set(native.get(root,c"window"),c"setOverrideUserInterfaceStyle:",native.num(value(db,"tone").to_u64()))
         native.Apple.present(host,native.Apple.sel(c"presentViewController:animated:completion:"),vc,true,native.nil())
-    }
-}
-
-pub fn reader_panel(root:native.Obj,l:Layout,base:native.Palette) needs { native.Apple,Library } {
-    if native.phone() { reader_phone_panel(root,l,base); return }
-    let p=base.clone()
-    let db=store(root)
-    let _=native.get(node(db,"reader.overlay"),c"removeFromSuperview")
-    reader_drop(db,"reader.overlay")
-    reader_drop(db,"reader.share")
-    let mode=value(db,"reader.panel").to_u64()
-    if mode==0 || value(db,"tab")==2.0 { return }
-    let m=node(db,"reader.model")
-    let item=node(db,"reader.item")
-    let count=value(m,"reader.count").to_u64()
-    let chapter=value(item,"chapter").to_u64()
-    let local=value(m,"reader.marks").to_u64()
-    let marks=std.num.max(local,value(m,"reader.total").to_u64())
-    let w=380.0f64
-    let height=if mode==200 { 62.0+48.0*count.to_f64() } else if mode==204 { 310.0+56.0*marks.to_f64()+40.0*(marks-local).to_f64() } else { 458.0 }
-    let h=std.f64.min(l.height-l.top-8.0,std.f64.min(height,454.0))
-    let overlay=box(db,root,"reader.overlay")
-    place(overlay,0.0,0.0,l.width,l.height)
-    let outside=native.button(overlay,native.frame(0.0,0.0,l.width,l.height),"",p.ground,p.ink,"Inter-Regular",14.0)
-    native.set(outside,c"setTag:",native.num(209))
-    native.action(outside,root,c"act:")
-    alpha(outside,0.02)
-    let scroll=native.view(.Scroll,native.frame(0.0,0.0,w,h))
-    native.add(overlay,scroll)
-    place(scroll,l.width-w-14.0,54.0,w,h)
-    native.fill(scroll,p.surface,12.0)
-    let page=native.view(.Box,native.frame(0.0,0.0,w,height))
-    native.fill(page,p.surface,12.0)
-    native.scroll(scroll,page,native.Size { w,h:height })
-    let title=if mode==200 { "Contents" } else if mode==204 { native.text(node(item,"title")) } else if mode==21 { "App appearance" } else { native.text(node(node(db,"reader.reference"),"reader.host")) }
-    reader_label(page,p,native.frame(20.0,10.0,w-128.0,44.0),"",title,19.0)
-    if mode==200 {
-        for i in 0u64..2 {
-            let b=reader_button(root,page,p,native.frame(w-100.0+44.0*i.to_f64(),8.0,44.0,44.0),"",if i==0 { "‹" } else { "›" },201+i)
-            native.identify(b,"",if i==0 { "Previous Chapter" } else { "Next Chapter" })
-            if (i==0 && chapter==0) || (i==1 && chapter+1>=count) { native.set(b,c"setEnabled:",native.nil()) }
-        }
-    } else {
-        let _=reader_button(root,page,p,native.frame(w-56.0,8.0,44.0,44.0),if mode==204 { "close-reading-details" } else if mode==206 { "close-reference" } else { "close-appearance" },"×",209)
-    }
-    if mode==206 { reader_reference_panel(root,page,p,w,h); return }
-    if mode==204 {
-        let progress=value(db,"read")
-        if count>1 { reader_label(page,p,native.frame(20.0,56.0,w-40.0,34.0),"",native.text(node(m,"reader.title$chapter")),16.0) }
-        let _=native.box(page,native.frame(20.0,94.0,(w-40.0)*progress,3.0),native.progress(p),1.5)
-        reader_label(page,p,native.frame(20.0,100.0,w-40.0,36.0),"","${(progress*100.0+0.5).to_u64()}% · ${std.f64.ceil(value(item,"minutes")*(1.0-progress)).to_u64()} min left",14.0)
-        reader_label(page,p,native.frame(w/2.0,100.0,w/2.0-8.0,36.0),"time-in-item","${reading_duration(value(db,"reader.spent"))} spent reading",13.0)
-        let article=value(m,"reader.article")==1.0
-        let library=!article || value(db,"tab")==1.0 || source_catalog(db).destinations.get_cloned(native.text(node(item,"id")))==.Some(.Library)
-        let archive=reader_archive_label(article,library,value(item,"archived")==1.0)
-        let _=reader_button(root,page,p,native.frame(12.0,142.0,w/2.0-12.0,48.0),"archive-from-reader",archive,210)
-        if article && node(m,"reader.source")!=native.nil() {
-            let _=reader_button(root,page,p,native.frame(w/2.0,142.0,w/2.0-12.0,48.0),"open-original","Open original",250)
-        }
-        if !article {
-            let _=reader_button(root,page,p,native.frame(w/2.0,142.0,w/2.0-12.0,48.0),"toggle-finished-from-reader",if progress>=0.98 { "Mark as Unread" } else { "Mark as Finished" },211)
-        }
-        reader_label(page,p,native.frame(20.0,194.0,w-40.0,44.0),"","Highlights",19.0)
-        if marks==0 { reader_label(page,p,native.frame(20.0,238.0,w-40.0,44.0),"","Select text on the page and tap Highlight.",14.0) }
-    }
-    if mode==204 || mode==200 {
-        let contents=mode==200
-        let total=if contents { count } else { marks }
-        for i in 0u64..total {
-            let name=native.text(node(m,if contents { "reader.title$i" } else { "reader.quote$i" }))
-            let y=if contents { 56.0+48.0*i.to_f64() } else { 238.0+56.0*i.to_f64() }
-            let imported=!contents && i>=local
-            if imported {
-                y+=40.0*(i-local).to_f64()
-                reader_label(page,p,native.frame(18.0,y+48.0,w-36.0,38.0),"imported-note",native.text(node(m,"reader.note$i")),14.0)
-            }
-            let r=native.frame(12.0,y,w-24.0,48.0)
-            let b=native.button(page,r,name,p.surface,p.ink,if contents { "Inter-Regular" } else { "SourceSerif4-Regular" },16.0)
-            native.action(b,root,c"readerPick:")
-            native.set(b,c"setTag:",native.num(i))
-            native.identify(b,if contents { name } else if imported { "imported-passage" } else { "passage" },name)
-            if contents && i==chapter { tint(b,p,true) }
-            place(b,r.x,r.y,r.w,r.h)
-        }
-    } else if mode==21 {
-        let modes=box(db,page,"reader.modes")
-        native.identify(modes,"appearance-mode","App appearance")
-        place(modes,16.0,54.0,w-32.0,44.0)
-        for i in 0u64..3 {
-            let unit=(w-32.0)/3.0
-            let b=reader_button(root,modes,p,native.frame(unit*i.to_f64(),0.0,unit,44.0),"",["System","Light","Dark"][i],226+i)
-            tint(b,p,value(db,"tone")==i.to_f64())
-        }
-        reader_label(page,p,native.frame(20.0,110.0,w-40.0,30.0),"","Reading paper",19.0)
-        for i in 0u64..6 {
-            let unit=(w-24.0)/6.0
-            let name=["Auto","Paper","Sepia","Sage","Dusk","Night"][i].clone()
-            let b=reader_button(root,page,p,native.frame(12.0+unit*i.to_f64(),145.0,unit,54.0),"tone-${name.lower()}",name,220+i)
-            let sample=if i==0 { if value(db,"tone")==2.0 { native.DARK.ground } else { native.LIGHT.ground } }
-                else { core.appearance.Appearance { mode:core.appearance.modes()[i+2] }.tokens().ground.to_u64() }
-            let active=value(db,"reader.tone")==i.to_f64()
-            tint(b,p,active)
-            native.fill(b,sample,12.0)
-            let layer=native.get(b,c"layer")
-            native.set(layer,c"setBorderColor:",native.get(native.color(if active { p.ink } else { p.hairline }),c"CGColor"))
-            let _=native.Apple.scalar(layer,native.Apple.sel(c"setBorderWidth:"),if active { 2.0 } else { 0.5 })
-        }
-        let face=native.text(node(db,"reader.face"))
-        let _=reader_button(root,page,p,native.frame(20.0,205.0,w-40.0,44.0),"reader-face","Face    $face",233)
-        let type=native.typography(native.scaled_size(21.0+value(db,"zoom")),value(db,"reader.spacing"),false)
-        for i in 0u64..2 { reader_step(root,page,p,w,252.0+48.0*i.to_f64(),i,type) }
-        reader_label(page,p,native.frame(20.0,350.0,w-136.0,44.0),"","Page width    ${value(db,"reader.width").to_u64()}",15.0)
-        for j in 0u64..2 { let _=reader_button(root,page,p,native.frame(w-110.0+j.to_f64()*46.0,350.0,44.0,44.0),"",if j==0 { "−" } else { "+" },238+j) }
     }
 }
 

@@ -1,11 +1,16 @@
 /// Records a book the way the app does, then plays it back the way the reader does and keeps what
 /// it would have played. The voice files are moved away in between, so nothing can be made again.
+/// With `live` it listens to the second chapter without recording first, as someone who opens a long
+/// book and presses Listen does. With `skip` it changes its mind 0.3 s into each sentence and says how
+/// long the next one took to come, over the model already loaded.
 namespace narrationproof
 
 priv fn say(line: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out("$line\n")? } }
 
-priv fn wait() needs { native.Apple } {
-    let until = native.Apple.scalar(native.Apple.cls(c"NSDate"), native.Apple.sel(c"dateWithTimeIntervalSinceNow:"), 0.1)
+priv fn wait() needs { native.Apple } { rest(0.1) }
+
+priv fn rest(seconds: f64) needs { native.Apple } {
+    let until = native.Apple.scalar(native.Apple.cls(c"NSDate"), native.Apple.sel(c"dateWithTimeIntervalSinceNow:"), seconds)
     native.set(native.get(native.Apple.cls(c"NSRunLoop"), c"mainRunLoop"), c"runUntilDate:", until)
 }
 
@@ -15,7 +20,9 @@ pub fn main() -> u8 {
         defer native.Apple.pop(pool)
         let args = std.os.args()
         let data = std.sys.Env.var("INKLING_DATA_DIR") ?? ""
-        if args.len() < 3 || data.is_empty() { say("usage: INKLING_DATA_DIR=<temp> narration <book.epub> <out.wav> plain|cast"); return 2 }
+        if args.len() < 3 || data.is_empty() { say("usage: INKLING_DATA_DIR=<temp> narration <book.epub> <out.wav> plain|cast [live|skip]"); return 2 }
+        let skip = args.len() > 3 && args[3] == "skip"
+        let live = skip || (args.len() > 3 && args[3] == "live")
         let dir = "$data/library"
         let id = try {
             let prepared = provide { importing.Pdf } { books.library.prepare(dir, args[0]) ?? return 3 }
@@ -45,10 +52,8 @@ pub fn main() -> u8 {
         app.save(db, "voice.loaded", 1.0)
         let prefs = app.node(loaded, "prefs")
         if args[2] == "cast" {
-            let names = native.make(c"NSMutableArray")
-            for name in app.voice_scan_speakers(native.text(native.get(app.node(model, "reader.text"), c"string"))) { native.set(names, c"addObject:", native.string(name)) }
             let cast = app.voice_cast()
-            app.voice_enable(cast, names)
+            native.put(cast, "enabled", app.voice_bool(true))
             let casts = app.voice_dict()
             native.put(casts, id, cast)
             native.put(prefs, "casts", casts)
@@ -56,37 +61,58 @@ pub fn main() -> u8 {
         native.put(db, "voice.prefs", prefs)
 
         let began = std.sys.Clock.now()
-        app.voice_book_cmd_start(db)
+        if !live { app.voice_book_cmd_start(db) }
         let shown = ""
-        for _ in 0u64..1800 {
+        for _ in 0u64..(if live { 0u64 } else { 1800u64 }) {
             let s = app.voice_book_status(db, id)
             let state = "${native.text(app.node(s, "state"))} ${native.text(app.node(s, "sub"))}"
             if state != shown { say(state); shown = state.clone() }
             if state.starts_with("finished") || state.starts_with("failed") { break }
             wait()
         }
-        if !shown.starts_with("finished") { return 5 }
-        say("recorded in ${(std.sys.Clock.now() - began) / 1000000000} s")
+        if !live {
+            if !shown.starts_with("finished") { return 5 }
+            say("recorded in ${(std.sys.Clock.now() - began) / 1000000000} s")
+        }
 
         let pack = speech.default_directory()
-        std.sys.Fs.rename(pack, "$pack.away") ?? return 6
+        if !live { std.sys.Fs.rename(pack, "$pack.away") ?? return 6 }
         let plan = app.voice_plan_new(app.node(model, "reader.text"), app.voice_profile(db))
         let print = app.voice_current_fingerprint(db)
         let jobs = native.make(c"NSMutableArray")
-        let at = 0u64
+        let at = if live { app.value(model, "reader.start1").to_u64() } else { 0u64 }
+        let end = if live { at + app.value(model, "reader.span1").to_u64() } else { 18446744073709551615u64 }
         while app.voice_plan_next(mut plan, at) is .Some(seg) {
+            if seg.range.location >= end { break }
             let job = app.voice_job("synthesize")
             app.voice_take_put(job, seg.take)
             native.put(job, "take_key", native.string(speech.take_key(seg.take)))
             native.put(job, "book_id", native.string(id))
             native.put(job, "fingerprint", native.string(print))
-            say("${speech.voice_id(seg.take.voice)}\t${seg.spoken}")
+            say("${speech.voice_id(seg.take.voice)}\t${seg.spoken}\t${seg.take.pause_ms}")
             native.set(jobs, c"addObject:", job)
-            app.voice_request_take(job)
+            if !skip { app.voice_request_take(job) }
             at = seg.range.location + seg.range.length
         }
         let count = app.voice_count(jobs)
-        for _ in 0u64..100 {
+        if skip {
+            let ms: Vec<u64> = []
+            for i in 0u64..9 {
+                if i * 2 + 1 >= count { break }
+                app.voice_request_take(app.voice_at(jobs, i * 2))
+                rest(if i == 0 { 4.0 } else { 0.3 })
+                let pressed = std.sys.Clock.now()
+                app.voice_forget_takes("synthesize")
+                let wanted = app.voice_at(jobs, i * 2 + 1)
+                app.voice_request_take(wanted)
+                while app.node(wanted, "player") == native.nil() && app.node(wanted, "error") == native.nil() { rest(0.005) }
+                if app.node(wanted, "error") != native.nil() { return 8 }
+                if i > 0 { ms.push((std.sys.Clock.now() - pressed) / 1000000) }
+            }
+            for t in ms.view_of() { say("$t ms") }
+            return 0
+        }
+        for _ in 0u64..1200 {
             let last = app.voice_at(jobs, count - 1)
             if app.node(last, "player") != native.nil() || app.node(last, "error") != native.nil() { break }
             wait()
@@ -99,7 +125,7 @@ pub fn main() -> u8 {
             let wav = native.bytes(native.get(player, c"data"))
             for b in wav[44..] { sound.push(b) }
         }
-        std.sys.Fs.rename("$pack.away", pack) ?? return 6
+        if !live { std.sys.Fs.rename("$pack.away", pack) ?? return 6 }
         say("$count takes, $missing missing, ${sound.len() / 48000} s")
         let out = std.bytes.Writer.with_capacity(44 + sound.len())
         let n = sound.len().to_u32()

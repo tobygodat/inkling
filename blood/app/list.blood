@@ -100,28 +100,100 @@ pub fn list_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) 
             let _ = native.Apple.rect(scroll,native.Apple.sel(c"setContentInset:"),native.frame(0.0,0.0,covered,0.0))
         }
     }
+    let kept = !mount && value(db,"dirty") == 2.0
     let reset = mount || value(db,"dirty") != 0.0
     if reset { index_rows(db,tab) }
     let n = native.get(node(db,"visible"),c"count").bits()
     let pitch = if tab == 2 { std.f64.max(88.0,l.size*4.0+18.0) } else if native.phone() && tab == 1 { std.f64.max(79.0,l.row) } else { l.row }
     let h = std.f64.max(pitch*n.to_f64(),height)
+    // Read before the page below it changes height, as the Mac counts from the foot.
+    let seen = if !kept { 0.0 } else if native.phone() { native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h }
+        else { bounds(node(db,"doc")).h-bounds(scroll).h-bounds(native.get(scroll,c"contentView")).y }
     let _ = native.Apple.rect(node(db,"doc"),native.Apple.sel(c"setFrame:"),native.frame(0.0,0.0,l.list,h))
     if n==0 && !(share_banner>0.0 && tab==0 && value(db,"filter")==0.0) {
         h = list_empty(root,db,p,l.list,height)
         if h>height { place(node(db,"doc"),0.0,0.0,l.list,h) }
     } else { hidden(node(node(db,"emptyViews"),"card"),true) }
-    let restore = std.f64.max(0.0,std.f64.min(h-height,value(db,"restoreOffset")))
+    save(db,"pitch",pitch)
+    save(db,"fontSize",l.size)
+    let restore = value(db,"restoreOffset")
+    if kept {
+        restore = if seen > 0.0 { seen+list_shift(db,seen,l.list) } else { seen }
+        h = std.f64.max(h,rows_height(db,n,pitch))
+        // Never past the top, unless a pull already holds it there.
+        restore = std.f64.min(std.f64.max(0.0,h-height),std.f64.max(std.f64.min(0.0,seen),restore))
+        save(db,"motion.shift",restore-seen)
+    } else { restore = std.f64.max(0.0,std.f64.min(h-height,restore)) }
     save(db,"restoreOffset",0.0)
     if native.phone() {
         cell_size(scroll,node(db,"doc"),l.list,h)
-        if reset { native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: restore }) }
+        if reset && (!kept || value(db,"motion.shift") != 0.0) { native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: restore }) }
     } else if reset {
         native.Apple.size(native.get(scroll,c"contentView"),native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: h-height-restore })
     }
-    save(db,"pitch",pitch)
-    save(db,"fontSize",l.size)
     save(db,"night",if native.dark(p) { 1.0 } else { 0.0 })
+    if native.phone() { swipe_leave(db) }
     render_rows(root,true)
+    if native.phone() { undo_place(db) }
+}
+
+/// The app is fetching this item's pictures and notes again.
+pub fn restoring(db: native.Obj,item: native.Obj) -> bool needs { native.Apple } {
+    native.phone() && native.send(node(db,"sources.restoring"),c"containsObject:",node(item,"id")).bits()&1 != 0
+}
+/// A spinner in the picture's own place, so the row keeps its shape.
+pub fn picture_busy(plate: native.Obj,busy: bool,p: native.Palette) needs { native.Apple } {
+    let spin = native.get(native.get(plate,c"subviews"),c"firstObject")
+    if !busy { native.get(spin,c"removeFromSuperview"); return }
+    if spin == native.nil() {
+        spin = native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIActivityIndicatorView"),c"alloc"),c"initWithActivityIndicatorStyle:",native.num(100)))
+        native.add(plate,spin)
+        let _ = native.get(spin,c"startAnimating")
+    }
+    native.set(spin,c"setColor:",native.color(p.muted))
+    place(spin,0.0,0.0,bounds(plate).w,bounds(plate).h)
+}
+
+/// Have the pictures of the next rows ready before they come in, and at first those of the other
+/// list too. One that isn't ready is decoded in the frame its row appears.
+priv fn warm_ahead(root: native.Obj,db: native.Obj,first: u64,capacity: u64) needs { native.Apple } {
+    let last = value(db,"list.warmed")
+    if std.f64.abs(first.to_f64()-last) < 4.0 && node(db,"list.warmer") != native.nil() { return }
+    let tab = value(db,"tab").to_u64()
+    let visible = node(db,"visible")
+    let count = native.get(visible,c"count").bits()
+    let paths = native.make(c"NSMutableArray")
+    let up = first.to_f64() < last
+    for k in 0u64..capacity {
+        let index = if up { if first <= k { break }; first-1-k } else { first+capacity+k }
+        if index >= count { break }
+        let i = native.get(native.send(visible,c"objectAtIndex:",native.num(index)),c"unsignedLongLongValue").bits()
+        let path = node(entry(db,tab,i),"picture")
+        if path != native.nil() { native.set(paths,c"addObject:",path) }
+    }
+    if node(db,"list.warmer") == native.nil() {
+        for i in 0u64..capacity {
+            let path = node(entry(db,1-tab,i),"picture")
+            if path != native.nil() { native.set(paths,c"addObject:",path) }
+        }
+        let queue = native.make(c"NSOperationQueue")
+        native.set(queue,c"setMaxConcurrentOperationCount:",native.num(1))
+        native.put(db,"list.warmer",queue)
+    }
+    save(db,"list.warmed",first.to_f64())
+    let _ = native.thumbnails()
+    let queue = node(db,"list.warmer")
+    // Rows already gone past no longer matter.
+    let _ = native.get(queue,c"cancelAllOperations")
+    voice_operation(queue,root,c"warmRows:",paths)
+}
+pub fn warm_rows(paths: native.Obj) needs { native.Apple } {
+    for i in 0u64..native.get(paths,c"count").bits() {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let size = 0.0
+        let _ = native.thumbnail(native.text(native.send(paths,c"objectAtIndex:",native.num(i))),42.0,mut size)
+    }
 }
 
 /// What stands in for a missing picture.
@@ -141,10 +213,10 @@ test "recycle with one leading row including overscroll" {
     assert window_start(72000.0,72.0,10000) == 999
     assert window_start(72000.0,72.0,0) == 0
 }
-pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } {
-    render_page(root,store(root),force)
-}
+pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } { render_page(root,store(root),force) }
+/// `db` is the list's own state, or that of the page a drag along the filters brings in.
 pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.Apple } {
+    let own = db == store(root)
     let doc = node(db,"doc")
     let scroll = node(db,"rows")
     let r = bounds(scroll)
@@ -161,7 +233,7 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
     if bottoms != native.nil() {
         let known = native.get(bottoms,c"count").bits()
         let total = row_top(bottoms,known,nominal)+(count-known).to_f64()*nominal
-        if db == store(root) && total > bounds(doc).h {
+        if own && total > bounds(doc).h {
             place(doc,0.0,0.0,r.w,total)
             cell_size(scroll,doc,r.w,total)
         }
@@ -174,18 +246,16 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         first = if low == 0 { 0 } else { low-1 }
     }
     if !force && value(db,"first") == first.to_f64() { return }
+    if native.phone() && db==store(root) && value(db,"tab")!=2.0 { warm_ahead(root,db,first,capacity) }
     save(db,"first",first.to_f64())
-    if native.phone() { close_reveal(db,false) }
     let pool = std.num.max(value(db,"cells").to_u64(),capacity)
     save(db,"cells",pool.to_f64())
     let tab = value(db,"tab").to_u64()
-    if db==store(root) {
-        save(db,"motion.tab",tab.to_f64())
-        save(db,"motion.filter",value(db,"filter")+10.0*value(db,"bookFilter"))
-        save(db,"motion.count",count.to_f64())
-        save(db,"motion.narrow",if narrowed(db) { 1.0 } else { 0.0 })
-    }
-    defer forget(db,"motion.positions")
+    save(db,"motion.tab",tab.to_f64())
+    save(db,"motion.filter",value(db,"filter")+10.0*value(db,"bookFilter"))
+    save(db,"motion.count",count.to_f64())
+    save(db,"motion.narrow",if narrowed(db) || (native.phone() && list_searching(db)) { 1.0 } else { 0.0 })
+    defer { forget(db,"motion.positions"); save(db,"motion.shift",0.0); save(db,"motion.dy",0.0) }
     let size = value(db,"fontSize")
     let p = if value(db,"night") == 1.0 { native.DARK } else { native.LIGHT }
     for k in 0u64..pool {
@@ -194,6 +264,7 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         let cell = node(db,"cell$slot")
         if index >= count || k >= capacity {
             hidden(cell,true)
+            if native.phone() { rebound(db,cell) }
             if value(db,"bound$slot") != 0.0 { save(db,"bound$slot",0.0) }
             continue
         }
@@ -216,7 +287,7 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
             let row = native.button(cell,native.frame(0.0,0.0,1.0,1.0),"",p.ground,p.ink,"Inter-Medium",14.0)
             if !native.phone() { let _=native.msg_two(root,native.Apple.sel(c"trackRow:plate:"),row,node(db,"settings.selection$slot")) }
             native.put(db,"row$slot",row)
-            if db == store(root) {
+            if own {
                 native.action(row,root,c"act:")
                 if native.phone() { press_events(root,row); hold(root,row); swipe_actions(root,row) }
             }
@@ -229,7 +300,7 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         let name = native.text(node(item,"title"))
         let y = row_top(bottoms,index,nominal)
         pitch = row_top(bottoms,index+1,nominal)-y
-        if db==store(root) { bind_position(db,item,slot,cell,y) }
+        if own { bind_position(db,item,slot,cell,y) }
         place(cell,0.0,y,r.w,pitch)
         let row = node(db,"row$slot")
         native.set(row,c"setTag:",native.num(1000+i))
@@ -271,8 +342,9 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         }
         let letter = node(db,"initial$slot")
         let missing = tab != 2 && native.get(thumb,c"image") == native.nil()
-        hidden(thumb,tab == 2 || missing)
-        hidden(letter,!missing)
+        let busy = restoring(db,item)
+        hidden(thumb,tab == 2 || missing || busy)
+        hidden(letter,!missing || busy)
         let plate = node(db,"settings.plate$slot")
         hidden(plate,tab == 2)
         let pw = if article { side } else { side-2.0 }
@@ -281,8 +353,9 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         let cx = x-12.0-side/2.0
         let cy = if roomy || size > 25.0 { 16.0+ph/2.0 } else { pitch/2.0 }
         place(plate,cx-pw/2.0,cy-ph/2.0,pw,ph)
-        native.fill(plate,if article && !missing { 0xffffff } else { p.segment },radius)
+        native.fill(plate,if article && !missing && !busy { 0xffffff } else { p.segment },radius)
         outline(plate,p.hairline,0.5)
+        if native.phone() { picture_busy(plate,busy,p) }
         if missing {
             let source = node(item,"source")
             let from = if article && native.get(source,c"length").bits() > 0 { source } else { node(item,"title") }
@@ -376,13 +449,14 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         }
         native.set(meta,if native.phone() { c"setNumberOfLines:" } else { c"setMaximumNumberOfLines:" },native.num(if tab == 2 || (native.phone() && size > 25.0) { 2 } else { 1 }))
         if tab == 2 { writer_labels(db,item,slot,r.w,pitch,size,p) }
-        if native.phone() && db==store(root) {
+        if native.phone() && own {
             let spoken: Vec<str> = [if name.is_empty() { "Untitled" } else { name.clone() }]
             if tab == 2 { for key in ["writer.day","excerpt"] { spoken.push(native.text(node(item,key))) } }
             else {
                 if extra > 0.0 { spoken.push(native.text(node(item,"excerpt"))) }
                 spoken.push(source.clone())
                 spoken.push(time.clone())
+                if busy { spoken.push("Restoring images and notes") }
                 if finished { spoken.push("Finished") } else if underway { spoken.push("${(progress*100.0+0.5).to_u64()} percent read") }
             }
             spoken_row(root,row,item,spoken_words(spoken),tab == 2)

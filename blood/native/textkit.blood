@@ -4,6 +4,25 @@ namespace native
 /// always in the storage's UTF-16 coordinates, never a source byte range.
 pub fn text_range(o: Obj, name: std.ffi.CStr) -> Range needs { Apple } { Apple.range(o,Apple.sel(name)) }
 
+/// UIKit draws a picture into the text on the main thread, whenever it scrolls in. In the screen's
+/// own pixels that is a copy. In any others it is scaled and converted each time.
+priv fn on_screen(cg:Obj,size:Size) -> Obj needs { Apple } {
+    let scale=Apple.d(get(Apple.cls(c"UIScreen"),c"mainScreen"),Apple.sel(c"scale"))
+    let w=std.f64.max(1.0,std.f64.floor(size.w*scale+0.5))
+    let h=std.f64.max(1.0,std.f64.floor(size.h*scale+0.5))
+    let own=Apple.image_space(cg)
+    let space=if own!=nil() && Apple.space_model(own)==1 { Apple.retain(own) } else { Apple.device_rgb() }
+    defer Apple.dispose(space)
+    let info=Apple.image_alpha(cg)
+    let solid=info==0 || info==5 || info==6
+    // 32 bits, little-endian, and no alpha where there is none.
+    let ctx=Apple.mask(nil(),w.to_u64(),h.to_u64(),8,0,space,if solid { 8198 } else { 8194 })
+    if ctx==nil() { return Apple.retain(cg) }
+    defer Apple.dispose(ctx)
+    Apple.paint(ctx,frame(0.0,0.0,w,h),cg)
+    let made=Apple.painted(ctx)
+    if made==nil() { Apple.retain(cg) } else { made }
+}
 pub fn reader_thumbnail(url:Obj,pixels:f64,size:Size) -> Obj needs { Apple } {
     let src=Apple.image_source(url,nil())
     if src==nil() { return nil() }
@@ -18,7 +37,11 @@ pub fn reader_thumbnail(url:Obj,pixels:f64,size:Size) -> Obj needs { Apple } {
     let cg=Apple.preview(src,0,opts)
     if cg==nil() { return nil() }
     defer Apple.dispose(cg)
-    if phone() { send(Apple.cls(c"UIImage"),c"imageWithCGImage:",cg) }
+    if phone() {
+        let made=on_screen(cg,size)
+        defer Apple.dispose(made)
+        send(Apple.cls(c"UIImage"),c"imageWithCGImage:",made)
+    }
     else {
         let image=Apple.auto(Apple.from_cg(get(Apple.cls(c"NSImage"),c"alloc"),Apple.sel(c"initWithCGImage:size:"),cg,size))
         // Asking NSImage for these later draws them again.
