@@ -2,6 +2,7 @@
 // controls as panel_proof, following moves.txt. AppKit never orders either window on screen.
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 
 static void display(CALayer *layer) {
     [layer displayIfNeeded];
@@ -33,6 +34,16 @@ static void track(NSDictionary *db, NSView *frame, NSInteger i, FILE *out) {
     }
 }
 
+// A pointer of our own. Toby's stays where it is.
+static NSWindow *stage;
+static NSPoint pointer = {-1e4,-1e4};
+static void point_at(Class c, SEL s, id block) { method_setImplementation(class_getInstanceMethod(c,s),imp_implementationWithBlock(block)); }
+static NSView *named(NSView *view, NSString *name) {
+    if ([view respondsToSelector:@selector(accessibilityIdentifier)] && [view.accessibilityIdentifier isEqual:name]) return view;
+    for (NSView *child in view.subviews) { NSView *found = named(child,name); if (found) return found; }
+    return nil;
+}
+
 @interface InkFilm : NSObject
 @end
 @implementation InkFilm
@@ -43,6 +54,10 @@ static void track(NSDictionary *db, NSView *frame, NSInteger i, FILE *out) {
     if (!settings) [root.window setContentSize:NSSizeFromString([NSString stringWithFormat:@"{%@}",[env[@"FILM_SIZE"] stringByReplacingOccurrencesOfString:@"x" withString:@","]])];
     NSView *frame = (settings ? (NSView *)db[@"preferences"] : root).superview;
     CALayer *clock = frame.layer;
+    stage = frame.window;
+    point_at(object_getClass(NSEvent.class),@selector(mouseLocation),^NSPoint(id c) { return [stage convertPointToScreen:pointer]; });
+    point_at(object_getClass(NSWindow.class),@selector(windowNumberAtPoint:belowWindowWithWindowNumber:),^NSInteger(id c, NSPoint p, NSInteger n) { return stage.windowNumber; });
+    point_at(NSApplication.class,@selector(isActive),^BOOL(id a) { return YES; });
     void (^act)(id, NSInteger) = ^(id sender, NSInteger tag) {
         [sender setTag:tag];
         [NSApp sendAction:@selector(act:) to:root from:sender];
@@ -71,14 +86,25 @@ static void track(NSDictionary *db, NSView *frame, NSInteger i, FILE *out) {
             act([NSButton new],1000+i);
             return;
         }
-        NSButton *view = db[part.count>1 ? part[1] : verb];
+        if ([verb isEqual:@"tab"]) { [stage selectNextKeyView:nil]; return; }
+        if ([verb isEqual:@"key"]) {
+            unichar c = [part[1] integerValue]==125 ? NSDownArrowFunctionKey : NSUpArrowFunctionKey;
+            NSString *chars = [NSString stringWithCharacters:&c length:1];
+            [stage.firstResponder keyDown:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:NSEventModifierFlagFunction|NSEventModifierFlagNumericPad timestamp:0 windowNumber:stage.windowNumber context:nil characters:chars charactersIgnoringModifiers:chars isARepeat:NO keyCode:[part[1] integerValue]]];
+            return;
+        }
+        NSString *name = part.count>1 ? part[1] : verb;
+        NSButton *view = db[name] ?: (id)named(frame,name);
         if (!view) { fprintf(stderr,"No control %s\n",step.UTF8String); exit(2); }
         if ([verb isEqual:@"type"]) {
             NSRange rest = [step rangeOfString:part[1]];
             [(NSTextField *)view setStringValue:[[step substringFromIndex:NSMaxRange(rest)+1] stringByReplacingOccurrencesOfString:@"_" withString:@" "]];
             [NSNotificationCenter.defaultCenter postNotificationName:NSControlTextDidChangeNotification object:view];
-        } else if ([verb isEqual:@"hover"]) [view.cell mouseEntered:[NSEvent new]];
-        else if ([verb isEqual:@"leave"]) [view.cell mouseExited:[NSEvent new]];
+        } else if ([verb isEqual:@"hover"]) {
+            pointer = [view convertPoint:NSMakePoint(NSMidX(view.bounds),NSMidY(view.bounds)) toView:nil];
+            [view.cell mouseEntered:[NSEvent new]];
+        }
+        else if ([verb isEqual:@"leave"]) { pointer = NSMakePoint(-1e4,-1e4); [view.cell mouseExited:[NSEvent new]]; }
         else if ([verb isEqual:@"press"]) [view.cell highlight:YES withFrame:view.bounds inView:view];
         else {
             if ([verb isEqual:@"click"]) [view.cell highlight:NO withFrame:view.bounds inView:view];

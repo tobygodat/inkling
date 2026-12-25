@@ -1,0 +1,195 @@
+namespace native
+
+// Every Mac button answers the pointer the same way. A push button takes a wash of ink under the
+// words, a word among others (`word`) darkens, and a paper's swatch (`ringed`) shows its ring. The
+// change is there in the next frame, both ways, and none of them moves anything.
+
+pub fn yes(o: Obj, question: std.ffi.CStr) -> bool needs { Apple } { get(o, question).raw & 255 != 0 }
+
+pub fn yes_to(o: Obj, question: std.ffi.CStr, a: Obj) -> bool needs { Apple } { send(o, question, a).raw & 255 != 0 }
+
+/// Give a button this cell, or one made from it. The cell it has keeps all it was told.
+pub fn button_cell(b: Obj, cls: Obj) needs { Apple } {
+    let _ = Apple.set_class(get(b, c"cell"), cls)
+}
+
+pub fn button_class() -> Obj needs { Apple } {
+    let old = Apple.cls(c"InkButtonCell")
+    if old != nil() { return old }
+    let wash = Apple.create(Apple.cls(c"NSView"), c"InkWash", 0)
+    let _ = method(wash, c"hitTest:", Apple.wash_hit(), c"@@:{CGPoint=dd}")
+    Apple.register(wash)
+    let cls = Apple.create(Apple.cls(c"NSButtonCell"), c"InkButtonCell", 0)
+    let _ = method(cls, c"mouseEntered:", Apple.button_hover(), c"v@:@")
+    let _ = method(cls, c"mouseExited:", Apple.button_hover(), c"v@:@")
+    let _ = method(cls, c"highlight:withFrame:inView:", Apple.button_press(), c"v@:B{CGRect={CGPoint=dd}{CGSize=dd}}@")
+    let _ = method(cls, c"inkPaint", Apple.button_paint(), c"v@:")
+    let _ = method(cls, c"drawFocusRingMaskWithFrame:inView:", Apple.ring_mask(), c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}@")
+    let _ = method(cls, c"focusRingMaskBoundsForFrame:inView:", Apple.ring_bounds(), c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}@")
+    let _ = method(cls, c"acceptsFirstResponder", Apple.takes_focus(), c"B@:")
+    Apple.register(cls)
+    cls
+}
+
+/// Watch the pointer over a new button.
+pub fn answers(b: Obj) needs { Apple } {
+    button_cell(b, button_class())
+    let cell = get(b, c"cell")
+    // AppKit would dim the words of a pressed button and the wash says it already.
+    set(cell, c"setHighlightsBy:", nil())
+    // Enter and exit, in the app in front, over whatever part shows.
+    let area = Apple.auto(Apple.track(get(Apple.cls(c"NSTrackingArea"), c"alloc"), Apple.sel(c"initWithRect:options:owner:userInfo:"), frame(0.0, 0.0, 0.0, 0.0), 0x241, cell, nil()))
+    set(b, c"addTrackingArea:", area)
+}
+
+/// The one button under the pointer.
+pub fn hovered() -> Obj needs { Apple } { Apple.associated(get(Apple.cls(c"NSApplication"), c"sharedApplication"), Apple.sel(c"inkHovered")) }
+
+pub fn hover(b: Obj) needs { Apple } {
+    let old = hovered()
+    Apple.associate(get(Apple.cls(c"NSApplication"), c"sharedApplication"), Apple.sel(c"inkHovered"), b, 0x301)
+    if old != b { repaint(old) }
+    repaint(b)
+}
+
+pub fn repaint(b: Obj) needs { Apple } {
+    let cell = get(b, c"cell")
+    if yes_to(cell, c"isKindOfClass:", Apple.cls(c"InkButtonCell")) { let _ = get(cell, c"inkPaint") }
+}
+
+/// Screens are rebuilt and lists scroll under a pointer that stays still, and AppKit says nothing
+/// of it. Look again at what is under it.
+pub fn hover_again() needs { Apple } {
+    if phone() { return }
+    let app = get(Apple.cls(c"NSApplication"), c"sharedApplication")
+    if !yes(app, c"isActive") { hover(nil()); return }
+    let at = Apple.dimensions(Apple.cls(c"NSEvent"), Apple.sel(c"mouseLocation"))
+    let win = send(app, c"windowWithWindowNumber:", Apple.window_at(Apple.cls(c"NSWindow"), Apple.sel(c"windowNumberAtPoint:belowWindowWithWindowNumber:"), at, 0))
+    if win == nil() { hover(nil()); return }
+    let frame = get(get(win, c"contentView"), c"superview")
+    let v = Apple.at(frame, Apple.sel(c"hitTest:"), Apple.on_window(win, Apple.sel(c"convertPointFromScreen:"), at))
+    while v != nil() && !yes_to(get_cell(v), c"isKindOfClass:", Apple.cls(c"InkButtonCell")) { v = get(v, c"superview") }
+    hover(v)
+}
+priv fn get_cell(v: Obj) -> Obj needs { Apple } {
+    if yes_to(v, c"isKindOfClass:", Apple.cls(c"NSButton")) { get(v, c"cell") } else { nil() }
+}
+
+/// A word chosen among others. `over` is the same words in the ink they take under the pointer.
+pub fn word(b: Obj, over: Obj) needs { Apple } {
+    Apple.associate(b, Apple.sel(c"inkRest"), get(b, c"attributedTitle"), 1)
+    Apple.associate(b, Apple.sel(c"inkOver"), over, 1)
+    repaint(b)
+}
+pub fn ringed(b: Obj, ring: Obj) needs { Apple } { Apple.associate(b, Apple.sel(c"inkRing"), ring, 1) }
+pub fn again(b: Obj) needs { Apple } { Apple.associate(b, Apple.sel(c"inkAgain"), number(1.0), 1) }
+/// A button whose popover or menu is open stays down.
+pub fn hold_down(b: Obj, on: bool) needs { Apple } {
+    if (Apple.associated(b, Apple.sel(c"inkHeld")) != nil()) == on { return }
+    Apple.associate(b, Apple.sel(c"inkHeld"), if on { number(1.0) } else { nil() }, 1)
+    repaint(b)
+}
+
+@c_fn("ink_wash_hit")
+pub fn wash_hit(move v: Obj, move cmd: Obj, move point: Size) -> Obj { nil() }
+
+@c_fn("ink_hover")
+pub fn hover_event(move cell: Obj, move cmd: Obj, move event: Obj) {
+    provide { Apple } {
+        let b = get(cell, c"controlView")
+        if cmd == Apple.sel(c"mouseEntered:") { hover(b) } else if hovered() == b { hover(nil()) }
+    }
+}
+
+@c_fn("ink_press")
+pub fn press_event(move cell: Obj, move cmd: Obj, down: bool, move rect: Rect, move b: Obj) {
+    provide { Apple } {
+        set(cell, c"setHighlighted:", num(if down { 1 } else { 0 }))
+        let _ = get(cell, c"inkPaint")
+    }
+}
+
+@c_fn("ink_paint_button")
+pub fn paint_button(move cell: Obj, move cmd: Obj) {
+    provide { Apple } {
+        let b = get(cell, c"controlView")
+        if b == nil() { return }
+        let on = yes(b, c"isEnabled")
+        let down = on && (yes(cell, c"isHighlighted") || Apple.associated(b, Apple.sel(c"inkHeld")) != nil())
+        let over = on && hovered() == b
+        // Choosing it again does nothing, unless `again` says it does.
+        let chosen = yes(b, c"isAccessibilitySelected") && Apple.associated(b, Apple.sel(c"inkAgain")) == nil()
+        let words = Apple.associated(b, Apple.sel(c"inkOver"))
+        if words != nil() {
+            set(b, c"setAttributedTitle:", if over || down { words } else { Apple.associated(b, Apple.sel(c"inkRest")) })
+            let _ = Apple.scalar(b, Apple.sel(c"setAlphaValue:"), if down { 0.6 } else { 1.0 })
+            return
+        }
+        let ring = Apple.associated(b, Apple.sel(c"inkRing"))
+        if ring != nil() {
+            if chosen { return }
+            let layer = get(ring, c"layer")
+            let ink = send(Apple.cls(c"NSColor"), c"colorWithCGColor:", get(layer, c"borderColor"))
+            set(layer, c"setBorderColor:", get(Apple.scalar(ink, Apple.sel(c"colorWithAlphaComponent:"), if down { 0.45 } else if over { 0.25 } else { 0.0 }), c"CGColor"))
+            return
+        }
+        let wash = Apple.associated(b, Apple.sel(c"inkWash"))
+        let shown = down || (over && !chosen)
+        if !shown { set(wash, c"setHidden:", num(1)); return }
+        if wash == nil() {
+            wash = make(c"InkWash")
+            set(wash, c"setWantsLayer:", num(1))
+            set(wash, c"setAccessibilityHidden:", num(1))
+            set(wash, c"setAutoresizingMask:", num(18))
+            Apple.insert_view(b, Apple.sel(c"addSubview:positioned:relativeTo:"), wash, -1, nil())
+            Apple.associate(b, Apple.sel(c"inkWash"), wash, 1)
+        }
+        let r = Apple.bounds(b, Apple.sel(c"bounds"))
+        let _ = Apple.rect(wash, Apple.sel(c"setFrame:"), r)
+        let own = get(b, c"layer")
+        let dark = shaded(b, get(own, c"backgroundColor"))
+        let layer = get(wash, c"layer")
+        let ink = color(if dark { 0xffffff } else { 0 })
+        set(layer, c"setBackgroundColor:", get(Apple.scalar(ink, Apple.sel(c"colorWithAlphaComponent:"), if dark { if down { 0.16 } else { 0.09 } } else if down { 0.11 } else { 0.055 }), c"CGColor"))
+        let _ = Apple.scalar(layer, Apple.sel(c"setCornerRadius:"), round(b, r))
+        set(wash, c"setHidden:", nil())
+    }
+}
+
+/// Whether a button is dark: its own fill, or what the window is where it has none.
+priv fn shaded(b: Obj, fill: Obj) -> bool needs { Apple } {
+    let c = if fill == nil() { nil() } else { send(send(Apple.cls(c"NSColor"), c"colorWithCGColor:", fill), c"colorUsingColorSpace:", get(Apple.cls(c"NSColorSpace"), c"sRGBColorSpace")) }
+    if c == nil() || Apple.d(c, Apple.sel(c"alphaComponent")) < 0.5 { return system_dark(b) }
+    Apple.d(c, Apple.sel(c"redComponent"))*0.3+Apple.d(c, Apple.sel(c"greenComponent"))*0.59+Apple.d(c, Apple.sel(c"blueComponent"))*0.11 < 0.5
+}
+priv fn round(b: Obj, r: Rect) -> f64 needs { Apple } {
+    let own = Apple.d(get(b, c"layer"), Apple.sel(c"cornerRadius"))
+    std.f64.min(if own < 1.0 { 6.0 } else { own }, std.f64.min(r.w, r.h)/2.0)
+}
+
+/// The keyboard's ring goes round the button, not round the letters in it.
+@c_fn("ink_ring_mask")
+pub fn ring_mask(move cell: Obj, move cmd: Obj, move r: Rect, move b: Obj) {
+    provide { Apple } { let r1 = Apple.bounds(b, Apple.sel(c"bounds")); let _ = get(Apple.round_rect(Apple.cls(c"NSBezierPath"), Apple.sel(c"bezierPathWithRoundedRect:xRadius:yRadius:"), r1, round(b, r1), round(b, r1)), c"fill") }
+}
+@c_fn("ink_ring_bounds")
+pub fn ring_bounds(move cell: Obj, move cmd: Obj, move r: Rect, move b: Obj) -> Rect {
+    provide { Apple } { Apple.bounds(b, Apple.sel(c"bounds")) }
+}
+
+/// Tab passes over a button nobody can see: faded away, or in the panel parked beside the window.
+@c_fn("ink_takes_focus")
+pub fn takes_focus(move cell: Obj, move cmd: Obj) -> bool {
+    provide { Apple } {
+        let b = get(cell, c"controlView")
+        if !yes(b, c"isEnabled") { return false }
+        let r = Apple.bounds(b, Apple.sel(c"bounds"))
+        if Apple.convert_point(b, Apple.sel(c"convertPoint:toView:"), Size { w: r.w, h: 0.0 }, nil()).w <= 0.0 { return false }
+        let v = b
+        while v != nil() {
+            if Apple.d(v, Apple.sel(c"alphaValue")) == 0.0 { return false }
+            v = get(v, c"superview")
+        }
+        true
+    }
+}
