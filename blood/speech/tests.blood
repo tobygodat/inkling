@@ -121,6 +121,43 @@ priv layer BadPayloadHttp: host.Http {
     fn close(id: u64) {}
 }
 
+priv struct Line { files: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>(), asked: Vec<str> = [], body: Vec<u8> = [], dropped: bool = false, range: str = "" }
+
+/// Serves files the way the voice host does, and drops the line after `most` bytes of a body.
+priv layer FlakyHttp(line: std.sync.Shared<std.sync.Mutex<Line>>, most: u64, ranges: bool): host.Http {
+    fn send(req: host.Request) -> host.Response fails { host.HttpError } { fail .Offline }
+    fn open(req: host.Request) -> host.Opened fails { host.HttpError } {
+        let name = std.path.file_name(req.url) ?? ""
+        let .Some(whole) = std.sync.Shared.with_mutex(line) { l => l.files.get_cloned(name) } else { fail .Offline }
+        let from = 0u64
+        for h in req.headers {
+            if ranges && h.name == "Range" { from = std.num.parse_u64(h.value[6..h.value.len() - 1]) ?? 0 }
+        }
+        let end = std.num.min(whole.len(), from + most)
+        std.sync.Shared.with_mutex(line) { mut l =>
+            l.asked.push("$name $from")
+            l.body = whole[from..end].to_vec()
+            l.dropped = end < whole.len()
+            l.range = "bytes $from-${whole.len() - 1}/${whole.len()}"
+        }
+        host.Opened { id: 1, status: if from > 0 { 206 } else { 200 } }
+    }
+    fn response_headers(id: u64) -> Vec<host.Header> {
+        [host.Header { name: "Content-Range", value: std.sync.Shared.with_mutex(line) { l => l.range.clone() } }]
+    }
+    fn read(id: u64) -> Vec<u8> fails { host.HttpError } {
+        let (part, dropped) = std.sync.Shared.with_mutex(line) { mut l => (std.mem.take(mut l.body), l.dropped) }
+        if part.is_empty() && dropped { fail .Offline }
+        part
+    }
+    fn close(id: u64) {}
+}
+
+/// What was asked for since the last time.
+priv fn asked(line: std.sync.Shared<std.sync.Mutex<Line>>) -> str {
+    std.text.join(std.sync.Shared.with_mutex(line) { mut l => std.mem.take(mut l.asked) }, ", ")
+}
+
 test "G2P covers dictionary, heteronyms, numbers, markup, spell-out and neural fallback" {
     provide { std.sys.Host, native.Apple, Math } {
         let p = native.pool()
@@ -163,7 +200,67 @@ test "pack install rejects offline and damaged payloads without marking installe
             let r: Result<(), SpeechError> = try Speaker.install()
             assert r is .Err(.Damaged)
             assert !Speaker.installed()
-            assert !(std.sys.Fs.exists(std.path.join(tmp, ".installing")) ?? true)
+            assert !(std.sys.Fs.exists(std.path.join(tmp, ".installing/model_quantized.onnx")) ?? true)
+        }
+    }
+}
+
+test "a voice download carries on where it was cut, and never keeps a wrong file" {
+    provide { std.sys.Host, native.Apple, host.Hash = native.CommonHash } {
+        let p = native.pool()
+        defer native.Apple.pop(p)
+        let (pid, seq) = std.sys.Fs.temp_seed("inkling-resume-test")
+        let tmp = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "inkling-resume-$pid-$seq")
+        std.sys.Fs.make_dir_all(tmp)?
+        defer { let _ = try remove_tree(tmp) }
+        let whole = Vec.with_capacity<u8>(1000)
+        for i in 0u64..1000 { whole.push((i * 7 % 251).to_u8()) }
+        let model = Asset { path: "onnx/model", name: "model", bytes: 1000, digest: hex_lower(host.Hash.sha256(whole)) }
+        let voice = Asset { path: "voices/heart", name: "heart", bytes: 300, digest: hex_lower(host.Hash.sha256(whole[0..300])) }
+        let assets = [model, voice]
+        let line = std.sync.Shared.new_mutex(Line {})
+        defer std.sync.Shared.release_mutex(move line)
+        std.sync.Shared.with_mutex(line) { mut l =>
+            l.files.insert("model", whole.clone())
+            l.files.insert("heart", whole[0..300].to_vec())
+        }
+        let dest = std.path.join(tmp, "model")
+
+        // The line drops and stays down. What came is kept.
+        provide { host.Http = FlakyHttp(line, 0, true) } {
+            std.sys.Fs.write(dest, whole[0..400].to_vec())?
+            let r: Result<(), SpeechError> = try fetch_pack(tmp, assets)
+            assert r is .Err(.Offline) && std.sys.Fs.read(dest)? == whole[0..400].to_vec()
+            assert asked(line) == "model 400"
+        }
+        // It comes back, and drops every 250 bytes. Then both are whole, and neither is asked for again.
+        provide { host.Http = FlakyHttp(line, 250, true) } {
+            fetch_pack(tmp, assets)?
+            assert asked(line) == "model 400, model 650, model 900, heart 0, heart 250"
+            assert std.sys.Fs.read(dest)? == whole
+            fetch_pack(tmp, assets)?
+            assert asked(line) == ""
+        }
+        // What was kept is wrong, too long, or the server won't go on from it: once more from the start.
+        for (kept, ranges, wanted) in [
+            (Vec.zeroed_u8(400), true, "model 400, model 0"),
+            (Vec.zeroed_u8(1000), true, "model 0"),
+            (Vec.zeroed_u8(1200), true, "model 0"),
+            (whole[0..400].to_vec(), false, "model 0"),
+        ] {
+            provide { host.Http = FlakyHttp(line, 5000, ranges) } {
+                std.sys.Fs.write(dest, kept.clone())?
+                fetch_pack(tmp, assets)?
+                assert asked(line) == wanted && std.sys.Fs.read(dest)? == whole
+            }
+        }
+        // Another file under that name is never kept, however it was reached.
+        std.sync.Shared.with_mutex(line) { mut l => l.files.insert("model", Vec.zeroed_u8(1000)) }
+        provide { host.Http = FlakyHttp(line, 5000, true) } {
+            std.sys.Fs.write(dest, whole[0..400].to_vec())?
+            let r: Result<(), SpeechError> = try fetch_pack(tmp, assets)
+            assert r is .Err(.Damaged) && asked(line) == "model 400, model 0"
+            assert !(std.sys.Fs.exists(dest) ?? true)
         }
     }
 }

@@ -2,7 +2,8 @@
 # pace.sh NAME=APP [NAME=APP ...]   How long the iPhone app's main thread is held, launch by launch.
 # Runs on your own booted simulator (PACE_UDID) and takes the builds in turn, so load falls on all of
 # them alike. An APP is a simulator bundle, Blood's or Swift's, built with its own bundle ID.
-# PACE_ROUNDS=7 launches of each. PACE_ONLY="book inbox" picks journeys; "session" is only run when asked for. PACE_KEEP=FILE keeps
+# PACE_ROUNDS=7 launches of each. PACE_ONLY="book inbox" picks journeys; "session", "mixed-SEED" and "wild-SEED" are
+# only run when asked for. PACE_KEEP=FILE keeps
 # every line. "work" is the main thread's own time in its longest turn, "held" is by the clock.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -57,6 +58,30 @@ script() {
     session) for n in 1 2 3 4 5 6 7 8; do
         echo "tap:-:$library:400 page:-:200,365:1500 scroll:-:150:60 scroll:-:-150:60 tap:round-$n:$back:700 tap:-:$inbox:400 page:-:200,200:700 scroll:-:50:30 tap:-:$back:600"
       done | tr '\n' ' ' ;;
+    # The same random reading for every build from one seed, with memory warnings and time in the background.
+    mixed-*) python3 - "${1#*-}" "$library" "$inbox" "$back" <<'P' ;;
+import random, sys
+seed, library, inbox, back = sys.argv[1:]
+r = random.Random(int(seed)); out = []
+for n in range(1, 16):
+    if r.random() < .5: out += [f"tap:-:{library}:400", "page:-:200,365:1000"]
+    else: out += [f"tap:-:{inbox}:400", "page:-:200,200:700"]
+    for _ in range(r.randint(1, 3)): out.append(f"scroll:-:{r.choice([-150, -50, 50, 150])}:{r.randint(5, 40)}")
+    out += r.choice([[], [], ["warn:-:200"], ["away:-:300"], ["away:-:100", "warn:-:100"]])
+    out.append(f"tap:round-{n}:{back}:500")
+print(*out)
+P
+    # Touches anywhere at all, for what falls over rather than for its times.
+    wild-*) python3 - "${1#*-}" <<'P' ;;
+import random, sys
+r = random.Random(int(sys.argv[1])); out = []
+for n in range(1, 171):
+    k = r.random()
+    if k < .8: out.append(f"tap:{'touch-%d' % n if n % 17 == 0 else '-'}:{r.randint(5, 397)},{r.choice([r.randint(50, 860), 84, 818])}:{r.choice([20, 100, 400])}")
+    elif k < .93: out.append(f"scroll:-:{r.choice([-200, -50, 50, 200])}:{r.randint(5, 30)}")
+    else: out.append(r.choice(["warn:-:20", "away:-:20"]))
+print(*out)
+P
   esac
 }
 echo "load before $(sysctl -n vm.loadavg)"
