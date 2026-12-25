@@ -99,16 +99,24 @@ priv fn page_line(scroll: native.Obj, at: u64) -> Option<f64> needs { native.App
     .Some(top+y-bounds(native.get(scroll,c"contentView")).y)
 }
 
-/// Scroll until that line is `line` down the page, or as near as the text's length allows.
-priv fn scroll_line(scroll: native.Obj, at: u64, line: f64) needs { native.Apple } {
-    // The height of words that have not been laid out yet is a guess, so lay out all of them above it.
-    let manager = native.get(native.get(scroll,c"documentView"),c"textLayoutManager")
+/// Lay out everything down to the end of a letter's paragraph. AppKit guesses the height of words it has not shown, and asking
+/// for their layout keeps the guess until they are next drawn, when it would move the page.
+priv fn lay_out(v: native.Obj, at: u64) needs { native.Apple } {
+    let manager = native.get(v,c"textLayoutManager")
     let content = native.get(manager,c"textContentManager")
     let start = native.get(native.get(content,c"documentRange"),c"location")
     if start == native.nil() { return }
     let loc = native.msg_two(content,native.Apple.sel(c"locationFromLocation:withOffset:"),start,native.num(at))
     if loc == native.nil() { return }
-    native.set(manager,c"ensureLayoutForRange:",native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSTextRange"),c"alloc"),native.Apple.sel(c"initWithLocation:endLocation:"),start,loc)))
+    let piece = native.send(manager,c"textLayoutFragmentForLocation:",loc)
+    if piece != native.nil() { loc = native.get(native.get(piece,c"rangeInElement"),c"endLocation") }
+    let range = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"NSTextRange"),c"alloc"),native.Apple.sel(c"initWithLocation:endLocation:"),start,loc))
+    native.set(manager,c"invalidateLayoutForRange:",range)
+    native.set(manager,c"ensureLayoutForRange:",range)
+}
+
+/// Scroll until that line is `line` down the page, or as near as the text's length allows.
+priv fn scroll_line(scroll: native.Obj, at: u64, line: f64) needs { native.Apple } {
     let .Some(now) = page_line(scroll,at) else { return }
     let clip = native.get(scroll,c"contentView")
     let r = bounds(clip)
@@ -117,13 +125,17 @@ priv fn scroll_line(scroll: native.Obj, at: u64, line: f64) needs { native.Apple
     native.set(scroll,c"reflectScrolledClipView:",clip)
 }
 
-/// The line the reader has in front of them as a review ends: the marked change's, or the top one
-/// if that change is off the page. Gives its place in the finished draft and how far down it is.
+/// The line to keep as a review ends. If the review is still where it opened, that is the draft's own
+/// top line. Otherwise it is the marked change's, or the top one if that change is off the page. Gives its place in the finished draft and how far down it is.
 priv fn review_held(db: native.Obj, r: core.review.Review) -> Option<(u64,f64)> needs { native.Apple } {
     let scroll = node(db,"review.scroll")
     let shown = node(db,"review.shown")
     let clip = bounds(native.get(scroll,c"contentView"))
     let mark = value(db,"review.index").to_u64()
+    if value(db,"review.homeMark") == mark.to_f64() && std.f64.abs(value(db,"review.homeY")-clip.y) < 1.0 {
+        let .Some(home) = native.convert_range(r.result(),native.Range { location: carried(r,value(db,"review.homeAt").to_u64()),length: 0 },false) else { return .None }
+        return .Some((home.location,value(db,"review.homeLine")))
+    }
     let top = native.Apple.at(node(db,"review.view"),native.Apple.sel(c"characterIndexForInsertionAtPoint:"),native.Size { w: 0.0,h: clip.y+REVIEW_CLEAR-REVIEW_TOP }).bits()
     let seen = false
     if page_line(scroll,value(shown,"at$mark").to_u64()) is .Some(y) { seen = y >= REVIEW_TOP && y < REVIEW_TOP+clip.h-84.0 }
@@ -165,7 +177,7 @@ pub fn review_action(db: native.Obj, tag: u64) needs { Library,native.Apple } {
         if native.phone() { if changed { writer_replace(db,r.result(),true) }; return }
         let held = review_held(db,r)
         if changed { writer_revise(db,r) }
-        if held is .Some(h) { scroll_line(node(db,"writer.scroll"),h.0,h.1) }
+        if held is .Some(h) { lay_out(node(db,"writer.editor"),h.0); scroll_line(node(db,"writer.scroll"),h.0,h.1) }
         return
     }
     save(db,"review.index",next.to_f64())
@@ -350,24 +362,17 @@ pub fn review_text(root: native.Obj, r: core.review.Review, index: u64, p: nativ
     inline_controls(root,r,slots,p)
 }
 
-/// A review starts at the first change on the page the draft was showing that its card leaves
-/// clear, so that line need not move. Failing that it is one the card covers, or the next one down.
-/// The changes above it come round again at the end.
-priv fn review_first(db: native.Obj, r: core.review.Review, foot: f64) -> u64 needs { native.Apple } {
+/// A review starts at the first change that was in sight in the draft, or the next one down. The
+/// changes above it come round again at the end. Keeps the draft's top line, to go back to.
+priv fn review_first(db: native.Obj, r: core.review.Review) -> u64 needs { native.Apple } {
     let scroll = node(db,"writer.scroll")
-    let clip = native.get(scroll,c"contentView")
-    if bounds(clip).y <= 0.0 { return 0 }
-    let top = native.Apple.at(node(db,"writer.editor"),native.Apple.sel(c"characterIndexForInsertionAtPoint:"),native.Size { w: 0.0,h: bounds(clip).y+4.0 }).bits()
-    let .Some(at) = native.convert_range(r.draft,native.Range { location: top,length: 0 },true) else { return 0 }
-    let covered: Option<u64> = .None
-    for c in r.changes {
-        if c.start < at.location { continue }
-        let .Some(line) = draft_line(db,r,c) else { continue }
-        if line >= REVIEW_CLEAR && (line < foot || covered is .None) { return c.id }
-        if line >= REVIEW_CLEAR { break }
-        covered = .Some(c.id)
-    }
-    covered ?? 0
+    let y = bounds(native.get(scroll,c"contentView")).y
+    let top = native.Apple.at(node(db,"writer.editor"),native.Apple.sel(c"characterIndexForInsertionAtPoint:"),native.Size { w: 0.0,h: y+4.0 }).bits()
+    let at = native.convert_range(r.draft,native.Range { location: top,length: 0 },true) ?? native.Range { location: 0,length: 0 }
+    save(db,"review.homeAt",at.location.to_f64())
+    save(db,"review.homeLine",page_line(scroll,top) ?? 0.0)
+    for c in r.changes { if c.start >= at.location && (draft_line(db,r,c) ?? 0.0) >= 0.0 { return c.id } }
+    0
 }
 
 priv fn draft_line(db: native.Obj, r: core.review.Review, c: core.review.Change) -> Option<f64> needs { native.Apple } {
@@ -463,7 +468,7 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
     style(stats,"Inter-Regular",12.0,p.muted)
     place(stats,side+12.0,top+26.0,width-154.0,20.0)
     let .Some(r) = unpack_review(native.text(node(db,"review.session"))) else { return }
-    if previous != 2.0 { save(db,"review.index",review_first(db,r,h-114.0).to_f64()) }
+    if previous != 2.0 { save(db,"review.index",review_first(db,r).to_f64()) }
     let i = value(db,"review.index").to_u64()
     let .Some(c) = r.change(i) else { return }
     let s = r.stats()
@@ -497,6 +502,10 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
         save(db,"review.line",std.f64.max(REVIEW_CLEAR,draft_line(db,r,c) ?? 0.0))
     }
     let pills = review_text(root,r,i,p)
+    if previous != 2.0 {
+        save(db,"review.homeMark",i.to_f64())
+        save(db,"review.homeY",bounds(native.get(node(db,"review.scroll"),c"contentView")).y)
+    }
     save(db,"review.inline",if pills { 1.0 } else { 0.0 })
     if pills && c.more == 0 && width >= 460.0 {
         for key in ["review.count","review.b1","review.b2","review.b5","review.b6","review.b7","review.choices"] { hidden(node(db,key),true) }
