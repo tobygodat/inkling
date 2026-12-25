@@ -380,6 +380,7 @@ TEST_RUNNER_INKLING_FAKE_ANSWER="${INKLING_FAKE_ANSWER:-}" \
   xcodebuild test-without-building -xctestrun "$xctestrun" \
     -destination "platform=iOS Simulator,id=$udid" \
     -parallel-testing-enabled NO \
+    -collect-test-diagnostics never \
     -only-testing:Journeys/PhoneSnapshots/testFilmDelight \
     -resultBundlePath "$temp/delight.xcresult" \
     -quiet >"$temp/xcodebuild.log" 2>&1 || status=$?
