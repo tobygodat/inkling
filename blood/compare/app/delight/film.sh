@@ -384,6 +384,7 @@ TEST_RUNNER_INKLING_SNAPSHOTS=YES \
 TEST_RUNNER_INKLING_FAKE_AI=1 \
 TEST_RUNNER_INKLING_SILENT_SPEECH=1 \
 TEST_RUNNER_INKLING_FAKE_DELAY_MS="${INKLING_FAKE_DELAY_MS:-5}" \
+TEST_RUNNER_INKLING_FAKE_ANSWER="${INKLING_FAKE_ANSWER:-}" \
   xcodebuild test-without-building -xctestrun "$xctestrun" \
     -destination "platform=iOS Simulator,id=$udid" \
     -parallel-testing-enabled NO \
