@@ -291,6 +291,19 @@ priv fn reader_job(db:native.Obj,look:native.Obj,item:native.Obj) -> native.Obj 
     job
 }
 
+/// A place read further on elsewhere arrived while nothing here had moved.
+priv fn reader_synced(root:native.Obj,item:native.Obj) needs { native.Apple,Library } {
+    let db=store(root)
+    let m=node(db,"reader.model")
+    if value(db,"reader.synced")==0.0 || m==native.nil() { return }
+    save(db,"reader.synced",0.0)
+    if value(db,"movedReader")!=0.0 || value(db,"reader.speech")!=0.0 { return }
+    let i=std.num.min(value(item,"chapter").to_u64(),value(m,"reader.count").to_u64()-1)
+    let span=markup.Utf16Range { location:value(m,"reader.start$i").to_u64(),length:value(m,"reader.span$i").to_u64() }
+    native.put(db,"content",node(m,"reader.raw$i"))
+    reader_jump(root,reader_character(span,value(item,"fraction")),0.0,.Open)
+}
+
 pub fn reader_request(root:native.Obj,item:native.Obj,w:f64,p:native.Palette) needs { native.Apple,Library } {
     let db=store(root)
     if native.phone() && value(db,"page")==0.0 && value(db,"target")==0.0 && value(db,"reader.opening")==0.0 { return }
@@ -306,6 +319,7 @@ pub fn reader_request(root:native.Obj,item:native.Obj,w:f64,p:native.Palette) ne
             native.put(db,"loaded",item)
             native.put(db,"content",node(node(db,"reader.model"),"reader.raw${value(item,"chapter").to_u64()}"))
         }
+        reader_synced(root,item)
         return
     }
     let model=node(db,"reader.model")
@@ -326,9 +340,9 @@ pub fn reader_request(root:native.Obj,item:native.Obj,w:f64,p:native.Palette) ne
     if item!=old_item {
         reader_voice_stop(db)
         let same_id=item!=native.nil() && old_item!=native.nil() && native.text(node(item,"id"))==native.text(node(old_item,"id"))
-        let had_moved=value(db,"movedReader")!=0.0
         remember(db)
-        if same_id && had_moved {
+        // Still unsaved, because the disk refused it.
+        if same_id && value(db,"movedReader")!=0.0 {
             save(item,"chapter",value(old_item,"chapter"))
             save(item,"fraction",value(old_item,"fraction"))
             save(item,"progress",value(old_item,"progress"))

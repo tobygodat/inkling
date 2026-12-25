@@ -33,7 +33,7 @@ Swift line numbers and Blood baseline are from `6889d5c`. The table groups all 1
 - Ask is one box. It grows out of its bar and shrinks back into it, with its words fixed to its top edge and cut by its sides. Its other modes swap their words at once while the same box changes height. The bar's own words return as the box closes on it. Lengths come to rest within half a point, so text never shifts as it lands.
 - The page's fades keep one size and move with the panel's edge.
 - Sections, filters and lists change at once. Only the filter's line moves. A new article replaces the old one whole: the last screen stays, live, until the worker has typeset the next, then the row, title, progress line, toolbar and text are drawn together. Mouse-down on a row starts the typesetting. A row's highlight moves in the same frame, and so does the toolbar when listening starts or stops. Save Link's card and scrim fade in place, the card in about three frames.
-- One button at a fixed place shows and hides the panel, and nothing passes under it. The panel's title and icons stay put too, and the panel's far edge covers and uncovers them.
+- One button at a fixed place shows and hides the panel, and nothing passes under it. The panel's title and icons go at once and come back when they are clear of it.
 - Menu commands and window resizing are instant. Reduce Motion fades the panel and Ask, and changes the page at once. Escape fades without movement.
 
 ## Reproducing the comparison
