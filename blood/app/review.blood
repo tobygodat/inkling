@@ -162,6 +162,11 @@ pub fn review_action(db: native.Obj, tag: u64) needs { Library,native.Apple } {
             return
         }
         let changed = r.stats().accepted > 0
+        if !changed {
+            // It may have been saved with a change that was undone since.
+            if native.text(node(db,"writer.disk")) != r.draft { save(db,"writer.dirty",1.0) }
+            let _ = writer_flush(db)
+        }
         if native.phone() { if changed { writer_replace(db,r.result(),true) }; return }
         let held = review_held(db,r)
         if changed { writer_revise(db,r) }
@@ -172,9 +177,11 @@ pub fn review_action(db: native.Obj, tag: u64) needs { Library,native.Apple } {
     native.put(db,"review.session",native.string(pack_review(r)))
 }
 
-/// Another draft is about to take the page. What was accepted is kept, as with Back to draft.
-pub fn review_leave(db: native.Obj) needs { Library,native.Apple } {
-    if value(db,"review.active") == 2.0 { review_action(db,414) }
+/// Another draft takes the page. Leaving this one saved what was accepted.
+pub fn review_drop(db: native.Obj) needs { native.Apple } {
+    if value(db,"review.active") == 1.0 { ask_stop(db) }
+    save(db,"review.active",0.0)
+    forget(db,"review.session")
 }
 
 pub fn caption(v: native.Obj, title: str, ink: u64) needs { native.Apple } {
@@ -496,7 +503,9 @@ priv fn review_asking(db: native.Obj, w: f64, p: native.Palette) needs { native.
 /// the counts can be read without.
 priv fn review_bar(db: native.Obj, s: core.review.Stats, w: f64, p: native.Palette) needs { native.Apple } {
     let side = frame_of(node(db,"panel"))
-    let room = review_edge(w)-std.f64.max(124.0,side.x+side.w+12.0)-258.0-12.0
+    // A panel that leaves the buttons no room covers them all.
+    let clear = if side.x+side.w+270.0 > w { 124.0 } else { std.f64.max(124.0,side.x+side.w+12.0) }
+    let room = review_edge(w)-clear-258.0-12.0
     let version = node(db,"review.versionLine")
     let stats = node(db,"review.stats")
     text(version,native.string("Version ${value(db,"review.version").to_u64()}"))

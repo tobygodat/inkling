@@ -829,3 +829,77 @@ pub fn parse_query_items(query: str) -> Vec<(str, str)> {
     }
     out
 }
+
+/// A host as `URLComponents` writes it: percent escapes read, full-width letters and dots made
+/// plain, and any other script in punycode. `None` is a host Foundation refuses.
+pub fn encoded_host(raw: str) -> Option<str> {
+    let bytes: [u8] = raw
+    let plain = true
+    for c in bytes { if c >= 0x80u8 || c == '%' { plain = false } }
+    if plain { return .Some(std.text.lower(raw)) }
+    let decoded = ""
+    std.enc.push_percent_decode_lossy(mut decoded, raw)
+    let labels: Vec<Vec<u32>> = [[]]
+    for char in std.text.lower(decoded).chars() {
+        let c: u32 = char
+        // A soft hyphen says nothing in a name.
+        if c == 0xadu32 { continue }
+        let wide = c >= 0xff01u32 && c <= 0xff5eu32
+        let cp = if wide { c - 0xfee0u32 } else if c == 0x3002u32 || c == 0xff61u32 { 0x2eu32 } else { c }
+        if cp == 0x2eu32 { labels.push([]); continue }
+        let ascii = cp < 0x80u32
+        if cp == 0xfffdu32 || cp == 0x200cu32 || cp == 0x200du32 || is_unicode_whitespace(cp)
+            || (ascii && !std.text.is_ascii_alnum(cp.to_u8()) && cp != 0x2du32 && cp != 0x5fu32) { return .None }
+        labels[labels.len() - 1u64].push(cp)
+    }
+    let out: Vec<str> = []
+    for label in labels { out.push(punycode(label)?) }
+    .Some(std.text.join(out, "."))
+}
+
+/// One label by RFC 3492, with `xn--` in front when it isn't already ASCII.
+fn punycode(label: [u32]) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    for c in label { if c < 0x80u32 { out.push_byte(c.to_u8()) } }
+    let basic = out.len()
+    if basic == label.len { return .Some(std.bytes.Bytes.into_str(move out) ?? return .None) }
+    if label.len > 63u64 || label[0] == 0x2du32 || label[label.len - 1u64] == 0x2du32 { return .None }
+    if basic > 0u64 { out.push_byte('-') }
+    let digits = b"abcdefghijklmnopqrstuvwxyz0123456789"
+    let n = 128u64
+    let delta = 0u64
+    let bias = 72u64
+    let done = basic
+    while done < label.len {
+        let next = 0x110000u64
+        for c in label { if c.to_u64() >= n { next = std.num.min(next, c.to_u64()) } }
+        delta += (next - n) * (done + 1u64)
+        n = next
+        for c in label {
+            if c.to_u64() < n { delta += 1u64 }
+            if c.to_u64() != n { continue }
+            let q = delta
+            let k = 36u64
+            while true {
+                let t = if k <= bias { 1u64 } else if k >= bias + 26u64 { 26u64 } else { k - bias }
+                if q < t { break }
+                out.push_byte(digits[t + (q - t) % (36u64 - t)])
+                q = (q - t) / (36u64 - t)
+                k += 36u64
+            }
+            out.push_byte(digits[q])
+            delta = if done == basic { delta / 700u64 } else { delta / 2u64 }
+            delta += delta / (done + 1u64)
+            bias = 0u64
+            while delta > 455u64 { delta /= 35u64; bias += 36u64 }
+            bias += 36u64 * delta / (delta + 38u64)
+            delta = 0u64
+            done += 1u64
+        }
+        delta += 1u64
+        n += 1u64
+    }
+    let text = std.bytes.Bytes.into_str(move out) ?? return .None
+    if text.len() > 59u64 { return .None }
+    .Some("xn--$text")
+}

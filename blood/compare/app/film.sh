@@ -1,6 +1,6 @@
 #!/bin/bash
 # film.sh MOVE|all [dark] [reduced]   Films land in FILM_DIR, or a new temporary folder.
-# Set FILM_BUILT=1 to reuse the last Mac build, or FILM_APP to film another one. film.py reads the frames back as numbers.
+# FILM_MOVES names another list of moves. Set FILM_BUILT=1 to reuse the last Mac build, or FILM_APP to film another one. film.py reads the frames back as numbers.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -31,5 +31,5 @@ one() {
 }
 export -f one
 # Four at a time. Each move is its own process with its own data.
-grep -v '^#' compare/app/moves.txt | awk -F'|' -v want=" ${1:-panel} " '{ n=$1; gsub(/ /,"",n) } n!="" && (want==" all " || index(want," " n " "))' |
+grep -v '^#' "${FILM_MOVES:-compare/app/moves.txt}" | awk -F'|' -v want=" ${1:-panel} " '{ n=$1; gsub(/ /,"",n) } n!="" && (want==" all " || index(want," " n " "))' |
     tr '\n' '\0' | xargs -0 -n 1 -P 4 bash -c 'one "$0"'

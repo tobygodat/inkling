@@ -163,15 +163,15 @@ pub fn apply_count_reply(mut st: WriterReplyState, job_gen: u64, job_words: u64)
 }
 
 /// Never turn an error into an empty document. If sync has replaced the base,
-/// preserve both versions and continue editing under the new local identity.
+/// or the file can't be read, preserve both versions and continue editing under the new local identity.
 pub fn checkpoint(dir: str, change: DraftChange) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let id = change.id
     if dir.is_empty() || id.is_empty() { fail std.sys.IoError { kind: .Invalid,path: dir.clone() } }
     let docs = core.documents.Documents.new(dir)
     let dest = if std.sys.Fs.exists(docs.path(id)?)? {
-        let current = docs.read(id)?
-        if current == change.body { return id.clone() }
-        if current == change.base { id.clone() } else { docs.new_id()? }
+        let current = try docs.read(id)
+        if current == .Ok(change.body.clone()) { return id.clone() }
+        if current == .Ok(change.base.clone()) { id.clone() } else { docs.new_id()? }
     } else { docs.new_id()? }
     docs.write(dest,change.body)?
     dest
@@ -197,6 +197,10 @@ test "sync during typing forks a draft and subsequent edits follow the local cop
             assert (try checkpoint("data",DraftChange { id: id.clone(),base: "local again",body: "retry" })) is .Err(_)
         }
         assert docs.read(id)? == "local again"
+        // The file went bad under the open draft. What is typed goes beside it.
+        std.sys.Fs.write(docs.path("a")?,[255u8])?
+        let beside = checkpoint("data",DraftChange { id: "a",base: "remote",body: "typed since" })?
+        assert beside != "a" && docs.read(beside)? == "typed since" && std.sys.Fs.read(docs.path("a")?)? == [255u8]
     }
 }
 
@@ -577,9 +581,14 @@ pub fn writer_store(db: native.Obj, op: WriterIO) -> bool needs { std.sys.Fs,std
         .Restore => {
             let item = node(db,"writer.deleted")
             let key = native.text(node(item,"id"))
-            if std.sys.Fs.exists(docs.path(key) ?? return false) ?? true { return false }
-            let ns = std.num.parse_i64(native.text(node(item,"writer.time"))) ?? return false
-            docs.restore(key,native.text(node(db,"writer.restore")),std.time.Timestamp { ns }) ?? return false
+            let body = native.text(node(db,"writer.restore"))
+            if std.sys.Fs.exists(docs.path(key) ?? return false) ?? true {
+                // Sync brought it back first. If it says something else, keep both.
+                key = checkpoint(dir,DraftChange { id: key.clone(),base: body.clone(),body }) ?? return false
+            } else {
+                let ns = std.num.parse_i64(native.text(node(item,"writer.time"))) ?? return false
+                docs.restore(key,body,std.time.Timestamp { ns }) ?? return false
+            }
             forget(db,"writer.deleted")
             forget(db,"writer.restore")
             draft_items(db,dir)

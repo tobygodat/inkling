@@ -4,21 +4,38 @@ pub fn pick_file(root: native.Obj,bookmarks: bool) needs { native.Apple,Events }
     if !native.phone() {
         if isolated() { return }
         let panel = native.get(native.Apple.cls(c"NSOpenPanel"),c"openPanel")
-        if native.get(panel,c"runModal").bits() == 1 {
-            native.put(store(root),"sources.file",native.get(panel,c"URL"))
-            request_import(root,"file")
-        }
+        native.set(panel,c"setAllowedContentTypes:",file_types(["epub","pdf"]))
+        native.set(panel,c"setAllowsMultipleSelection:",native.num(1))
+        if native.get(panel,c"runModal").bits() == 1 { add_books(root,native.get(panel,c"URLs")) }
         return
     }
+    let types = file_types(if bookmarks { ["html","csv","txt"] } else { ["epub","pdf"] })
+    let picker = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIDocumentPickerViewController"),c"alloc"),native.Apple.sel(c"initForOpeningContentTypes:asCopy:"),types,native.num(1)))
+    native.set(picker,c"setDelegate:",root)
+    native.sheet(top(root),picker)
+}
+priv fn file_types(exts: Vec<str>) -> native.Obj needs { native.Apple } {
     let types = native.make(c"NSMutableArray")
-    let exts: Vec<str> = if bookmarks { ["html","csv","txt"] } else { ["epub","pdf"] }
     for ext in exts {
         let kind = native.send(native.Apple.cls(c"UTType"),c"typeWithFilenameExtension:",native.string(ext))
         if kind != native.nil() { native.set(types,c"addObject:",kind) }
     }
-    let picker = native.Apple.auto(native.msg_two(native.get(native.Apple.cls(c"UIDocumentPickerViewController"),c"alloc"),native.Apple.sel(c"initForOpeningContentTypes:asCopy:"),types,native.num(1)))
-    native.set(picker,c"setDelegate:",root)
-    native.sheet(top(root),picker)
+    types
+}
+/// Books go in one at a time, after any import already running.
+pub fn add_books(root: native.Obj,urls: native.Obj) needs { native.Apple,Events } {
+    let db = store(root)
+    if node(db,"sources.files") == native.nil() { native.put(db,"sources.files",native.make(c"NSMutableArray")) }
+    native.set(node(db,"sources.files"),c"addObjectsFromArray:",urls)
+    next_book(root)
+}
+pub fn next_book(root: native.Obj) needs { native.Apple,Events } {
+    let db = store(root)
+    let files = node(db,"sources.files")
+    if value(db,"sources.busy") > 0.0 || native.get(files,c"count").bits() == 0 { return }
+    native.put(db,"sources.file",native.get(files,c"firstObject"))
+    native.set(files,c"removeObjectAtIndex:",native.nil())
+    request_import(root,"file")
 }
 @c_fn("ink_files_picked")
 pub fn files_picked(move root: native.Obj,move cmd: native.Obj,move picker: native.Obj,move urls: native.Obj) {
