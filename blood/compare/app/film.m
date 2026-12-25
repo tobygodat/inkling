@@ -208,9 +208,10 @@ static NSView *named(NSView *view, NSString *name) {
             if ([child.identifier isEqual:@"film.pop"] && child!=pop) [child removeFromSuperview];
         if (pop && !pop.superview) {
             pop.identifier = @"film.pop";
-            [pop setFrameOrigin:NSMakePoint(size.width-pop.frame.size.width-24,size.height-pop.frame.size.height-62)];
             [root addSubview:pop];
         }
+        // A real one hangs from its button at every height. AppKit takes 0.04 to 0.09 s to resize it, not shown here.
+        if (pop) [pop setFrameOrigin:NSMakePoint(size.width-pop.frame.size.width-24,size.height-pop.frame.size.height-62)];
         [frame layoutSubtreeIfNeeded];
         display(clock);
         [CATransaction flush];
