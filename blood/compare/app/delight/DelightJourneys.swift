@@ -1188,7 +1188,7 @@ extension PhoneSnapshots {
         if let paper = ProcessInfo.processInfo.environment["INKLING_DELIGHT_PAPER"], !paper.isEmpty {
             let file = URL(filePath: "\(dir)/settings.json")
             var settings = (try? JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]) ?? ["provider": "Claude"]
-            settings["reading"] = (settings["reading"] as? [String: Any] ?? [:]).merging(["mode": paper]) { $1 }
+            settings["appearance"] = (settings["appearance"] as? [String: Any] ?? [:]).merging(["mode": paper]) { $1 }
             try JSONSerialization.data(withJSONObject: settings).write(to: file)
         }
         var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: libFile)) as? [String: Any])

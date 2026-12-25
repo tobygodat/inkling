@@ -67,7 +67,7 @@ extension PhoneSnapshots {
             usleep(700_000)
             walking.press(forDuration: 1)
             still("row-menu")
-            at(0.5, 0.05).tap()
+            at(0.9, 0.7).tap()
             usleep(900_000)
         }
         if press("ask") { still("ask-list"); _ = press("ask-close") }
@@ -82,13 +82,13 @@ extension PhoneSnapshots {
         still("library")
         if tap(row(app, "Walden"), "Walden") {
             still("book")
-            if press("contents") { still("contents"); at(0.5, 0.05).tap(); usleep(700_000) }
+            if press("contents") { still("contents"); at(0.5, 0.09).tap(); usleep(700_000) }
             bars()
             if press("appearance") {
                 still("appearance")
                 at(0.5, 0.75).press(forDuration: 0.05, thenDragTo: at(0.5, 0.35), withVelocity: 500, thenHoldForDuration: 0.1)
                 still("appearance-lower")
-                at(0.5, 0.05).tap()
+                at(0.5, 0.09).tap()
                 usleep(800_000)
             }
             bars()
