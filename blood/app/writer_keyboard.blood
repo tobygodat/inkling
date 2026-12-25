@@ -13,9 +13,23 @@ pub fn writer_room(root: native.Obj) needs { native.Apple } {
     let above = if writing { 0.0 } else { bounds(root).h-frame_of(node(db,"detail")).y-bounds(editor).h }
     let covered = value(db,"writer.keys")
     let room = if covered == 0.0 { 136.0 } else { std.f64.max(0.0,covered-above) }
+    // UIKit brings the caret out of this room by itself, on a motion of its own. Until the keyboard
+    // is announced there is only what the page already stands on, and it has nowhere to go.
+    if writing && value(db,"writer.covered") == 0.0 {
+        let y = native.Apple.dimensions(editor,native.Apple.sel(c"contentOffset")).h
+        let size = native.Apple.dimensions(editor,native.Apple.sel(c"contentSize")).h
+        room = std.f64.min(room,std.f64.max(0.0,y+bounds(editor).h-size))
+    }
     save(db,"writer.room",room)
     let _ = native.Apple.rect(editor,native.Apple.sel(c"setContentInset:"),native.frame(0.0,0.0,room,0.0))
     let _ = native.Apple.rect(editor,native.Apple.sel(c"setVerticalScrollIndicatorInsets:"),native.frame(0.0,0.0,value(db,"writer.covered"),0.0))
+}
+
+/// A new frame or length puts a page past its end back at once. One still moving under a hand, or
+/// on its way back from there, goes on from where it is.
+pub fn writer_bounce(editor: native.Obj, at: native.Size) needs { native.Apple } {
+    if native.get(editor,c"isDragging").bits()&1 == 0 && native.get(editor,c"isDecelerating").bits()&1 == 0 { return }
+    native.Apple.size(editor,native.Apple.sel(c"setContentOffset:"),at)
 }
 
 /// Told before the keyboard moves, so the caret's line comes up with it.
@@ -58,8 +72,23 @@ pub fn writer_caret(db: native.Obj, why: CaretMove) needs { native.Apple } {
     let still = value(db,"reduced") != 0.0
     let ui = native.Apple.cls(c"UIView")
     let moving = native.get(ui,c"areAnimationsEnabled").bits() != 0
-    if still { native.set(ui,c"setAnimationsEnabled:",native.nil()) }
+    native.set(ui,c"setAnimationsEnabled:",native.nil())
+    if !still && why != .Typed && next > top { writer_leaving(editor,top,next) }
+    if !still && moving { native.set(ui,c"setAnimationsEnabled:",native.num(1)) }
     native.Apple.size(editor,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: next })
     if still && moving { native.set(ui,c"setAnimationsEnabled:",native.num(1)) }
     if why == .Moved && !still { native.settle(native.get(editor,c"layer"),"bounds.origin.y",top-next,0.30) }
+}
+
+/// UITextView draws only the text at the place it is going to. What it scrolls past stays as a
+/// picture in that same place on the page, until it has gone off the top.
+priv fn writer_leaving(editor: native.Obj, top: f64, next: f64) needs { native.Apple } {
+    let strip = native.frame(0.0,top,bounds(editor).w,next-top)
+    let picture = native.Apple.picture(editor,native.Apple.sel(c"resizableSnapshotViewFromRect:afterScreenUpdates:withCapInsets:"),strip,false,native.frame(0.0,0.0,0.0,0.0))
+    if picture == native.nil() { return }
+    native.set(picture,c"setUserInteractionEnabled:",native.nil())
+    native.set(picture,c"setAccessibilityElementsHidden:",native.num(1))
+    let _ = native.Apple.rect(picture,native.Apple.sel(c"setFrame:"),strip)
+    native.set(editor,c"addSubview:",picture)
+    native.Apple.delayed(picture,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.6)
 }
