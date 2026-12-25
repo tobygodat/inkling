@@ -706,7 +706,7 @@ extension PhoneSnapshots {
                 answer.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 60, dy: 12)).press(forDuration: 0.8)
                 let copy = app.menuItems["Copy"].firstMatch
                 XCTAssertTrue(copy.waitForExistence(timeout: 4), "A held word offers Copy")
-                XCTAssertTrue(app.buttons["citation-1"].waitForExistence(timeout: 40))
+                XCTAssertTrue(app.otherElements["ask-pending"].waitForNonExistence(timeout: 40))
                 usleep(700_000)
                 XCTAssertTrue(copy.isHittable, "The selection outlives the rest of the answer")
                 copy.tap()
