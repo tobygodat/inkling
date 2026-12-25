@@ -12,6 +12,7 @@ Prepend Homebrew rustup first: `export PATH=/opt/homebrew/opt/rustup/bin:$PATH`
 - App (when `apple/` or `ffi/` UniFFI surface changes): `apple/core.sh && swift test --package-path apple/InklingCore && apple/snap.sh mac` and `apple/snap.sh iphone <udid>` (CI only compiles the iPhone journeys, so run them here)
 - Worker (`server/`): `cd server && bun install && bun run lint && bun run check && bun run test` (CI deploys on push to `main`)
 - Install on the Mac, without opening it: `apple/install.sh`
+- Free the disk that idle worktrees' builds take: `tools/clean-targets.sh` lists it, `--delete` deletes it
 - Real-device dev OTA (`com.tobygodat.inkling.dev`, no Apple upload): `apple/ota.sh`
 
 ## Product & Design Restraint
