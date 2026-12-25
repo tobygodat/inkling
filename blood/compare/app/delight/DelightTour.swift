@@ -233,6 +233,7 @@ extension PhoneSnapshots {
         tab("Writing")
         if tap(app.buttons["doc-On Keeping a Quiet Desk"].firstMatch, "draft") {
             still("draft")
+            if press("writing-appearance") { still("draft-appearance"); at(0.5, 0.09).tap(); usleep(800_000) }
             at(0.45, 0.35).tap()
             still("draft-typing")
             if app.buttons["Done"].firstMatch.exists { app.buttons["Done"].firstMatch.tap(); usleep(700_000) }
@@ -282,6 +283,16 @@ extension PhoneSnapshots {
                     if page == "profile-sources" {
                         if press("source-open-readwise") {
                             still("source-items")
+                            if press("source-tags") { still("source-tags"); at(0.5, 0.95).tap(); usleep(700_000) }
+                            let item = row(app, "Self-Reliance")
+                            if item.isHittable {
+                                item.swipeLeft()
+                                if app.buttons["Archive"].firstMatch.waitForExistence(timeout: 1) { app.buttons["Archive"].firstMatch.tap() }
+                                still("source-items-undo")
+                                if !app.buttons["undo-archive"].isHittable { notes += "undo-archive: can't be reached over a source\n" }
+                                lower("source-items-archived")
+                                top()
+                            }
                             if press("source-search") { still("source-items-search"); _ = press("close-search") }
                             if press("source-settings") { still("source-settings"); lower("source-settings-lower"); _ = press("Done") }
                             back()

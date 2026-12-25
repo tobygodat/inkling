@@ -56,10 +56,11 @@ else
   key UILaunchScreen json '{}'
   key UISupportedInterfaceOrientations json '["UIInterfaceOrientationPortrait"]'
   key UIApplicationSceneManifest json '{"UIApplicationSupportsMultipleScenes":false,"UISceneConfigurations":{"UIWindowSceneSessionRoleApplication":[{"UISceneConfigurationName":"Inkling","UISceneDelegateClassName":"InkScene"}]}}'
-  if [[ $1 = device ]]; then
-    key CFBundleSupportedPlatforms json '["iPhoneOS"]'
+  cp ../apple/Inkling/PrivacyInfo.xcprivacy "$app/"
+  if [[ $1 = device ]]; then key CFBundleSupportedPlatforms json '["iPhoneOS"]'; fi
+  if [[ $1 = device || $(uname) = Darwin ]]; then
     icon=$(mktemp -d)
-    actool "$PWD/../apple/Assets.xcassets" --compile "$app" --platform iphoneos --app-icon AppIcon \
+    actool "$PWD/../apple/Assets.xcassets" --compile "$app" --platform "$sdk" --app-icon AppIcon \
       --target-device iphone --minimum-deployment-target 26.0 --output-partial-info-plist "$icon/icon.plist" >/dev/null
     python3 - "$plist" "$icon/icon.plist" <<'X'
 import plistlib, sys

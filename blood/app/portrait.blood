@@ -58,8 +58,8 @@ pub fn display_portrait(db: native.Obj,l: Layout,p: native.Palette) needs { nati
 pub fn edit_picture(root: native.Obj,tag: u64) needs { native.Apple,Library } {
     let db = store(root)
     if tag == 630 && value(db,"profile.loaded") == 2.0 { choices(root,"Profile photo","",["Choose Photo","Remove Photo"],631); return }
-    if tag == 632 { choices(root,"Remove profile photo?","Your original photo stays in Photos.",["Remove"],648); return }
-    if tag == 648 {
+    if tag == 632 { choices(root,"Remove profile photo?","Your original photo stays in Photos.",["Remove"],627); return }
+    if tag == 627 {
         let path = native.string("${directory(db)}/profile-photo.jpg")
         let manager = native.get(native.Apple.cls(c"NSFileManager"),c"defaultManager")
         if native.msg_two(manager,native.Apple.sel(c"removeItemAtPath:error:"),path,native.nil()).bits() == 0 { issue(db,"Couldn’t remove the profile photo. Try again.") }
@@ -68,7 +68,7 @@ pub fn edit_picture(root: native.Obj,tag: u64) needs { native.Apple,Library } {
         redraw(root)
         return
     }
-    if isolated() { return }
+    if isolated() || value(db,"profile.photoLoading") > 0.0 { return }
     let config = native.make(c"PHPickerConfiguration")
     native.set(config,c"setFilter:",native.get(native.Apple.cls(c"PHPickerFilter"),c"imagesFilter"))
     native.set(config,c"setSelectionLimit:",native.num(1))
@@ -82,6 +82,8 @@ pub fn photo_picked(move root: native.Obj,move cmd: native.Obj,move picker: nati
         let _ = native.msg_two(picker,native.Apple.sel(c"dismissViewControllerAnimated:completion:"),native.num(1),native.nil())
         let item = native.get(native.get(list,c"firstObject"),c"itemProvider")
         if item == native.nil() { return }
+        save(store(root),"profile.photoLoading",1.0)
+        redraw(root)
         let block = native.Apple.auto(native.Apple.pair_block(native.Apple.retain(root),Events.photo_loaded()))
         let _ = native.msg_two(item,native.Apple.sel(c"loadDataRepresentationForTypeIdentifier:completionHandler:"),native.string("public.image"),block)
     }
@@ -103,13 +105,16 @@ pub fn photo_ready(move job: native.Obj) {
         defer native.Apple.release(job)
         let root = node(job,"root")
         let db = store(root)
+        save(db,"profile.photoLoading",0.0)
         let path = native.string("${directory(db)}/profile-photo.jpg")
         if native.msg_two(node(job,"profile.jpeg"),native.Apple.sel(c"writeToFile:atomically:"),path,native.num(1)).bits() == 0 {
-            choices(root,"Couldn’t save this photo.","Try another image.",[],630)
+            redraw(root)
+            choices(root,"Couldn’t use this photo. Try another image.","",[],630)
             return
         }
         save(db,"profile.loaded",0.0)
         refresh(root,false)
+        redraw(root)
     }
 }
 
@@ -135,7 +140,12 @@ pub fn photo_editor(f: Form) -> native.Obj needs { native.Apple } {
         native.set(v,c"setImage:",native.get(node(f.db,"profile.portrait"),c"image"))
         place(v,0.0,0.0,36.0,36.0)
     } else { place(v,9.0,9.0,18.0,18.0) }
+    if value(f.db,"profile.photoLoading") > 0.0 {
+        native.set(b,c"setEnabled:",native.nil())
+        place(ask_spinner(b,f.p),25.0,25.0,20.0,20.0)
+    }
     let ring = box(f.db,b,"profile.cameraRing")
+    hidden(ring,value(f.db,"profile.photoLoading") > 0.0)
     native.set(ring,c"setUserInteractionEnabled:",native.nil())
     native.fill(ring,f.p.ground,9.5)
     place(ring,27.5,26.5,19.0,19.0)
@@ -177,4 +187,21 @@ pub fn list_actions(root: native.Obj,tab: u64) -> native.Obj needs { native.Appl
     let item = native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIBarButtonItem"),c"alloc"),c"initWithCustomView:",group))
     native.set(item,c"setHidesSharedBackground:",native.num(1))
     native.send(native.Apple.cls(c"NSArray"),c"arrayWithObject:",item)
+}
+
+test "the end of an archive's Undo leaves the profile photo alone" {
+    provide { native.Apple,Services,Events } {
+        let pool = native.pool()
+        defer native.Apple.pop(pool)
+        let temp = std.r#test.TempDir.with_prefix("inkling-photo")?
+        defer { let _ = try temp.close() }
+        let photo = "${temp.path()}/profile-photo.jpg"
+        std.sys.write_text(photo,"photo")?
+        let root = native.make(c"NSObject")
+        let db = native.make(c"NSMutableDictionary")
+        native.Apple.associate(root,native.Apple.sel(c"inkStore"),db,1)
+        native.put(db,"directory",native.string(temp.path()))
+        profile_event(root,648)
+        assert std.sys.Fs.exists(photo)?
+    }
 }
