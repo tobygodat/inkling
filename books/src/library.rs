@@ -136,6 +136,9 @@ fn scaled(position: Position, from: usize, to: usize) -> Position {
 pub struct Library {
     dir: PathBuf,
     entries: Vec<Entry>,
+    /// The host of each article [`Library::share_icons`] has read. An article's id is the hash of its
+    /// address, so its host never changes.
+    hosts: HashMap<BookId, Option<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -154,7 +157,7 @@ impl Library {
             .and_then(|bytes| serde_json::from_slice::<Index>(&bytes).ok())
             .map(|i| i.books)
             .unwrap_or_default();
-        Ok(Library { dir, entries })
+        Ok(Library { dir, entries, hosts: HashMap::new() })
     }
 
     pub fn dir(&self) -> &Path {
@@ -436,19 +439,10 @@ impl Library {
     /// Gives each article without its site's icon the one another article from that site has.
     /// Returns whether any got one.
     pub fn share_icons(&mut self) -> io::Result<bool> {
-        let (with, without): (Vec<_>, Vec<_>) = self.entries.iter().filter(|e| e.format == Format::Article && !e.newsletter).partition(|e| self.has_icon(e));
-        if with.is_empty() || without.is_empty() {
-            return Ok(false);
-        }
-        let site = |e: &Entry| self.load(&e.id).ok().and_then(|book| host(&book.source.as_ref()?.url));
-        let icons: HashMap<String, PathBuf> = with.iter().rev().filter_map(|e| Some((site(e)?, self.icon_path(e)?))).collect();
-        let mut given = vec![];
-        for entry in without {
-            let Some(icon) = site(entry).and_then(|site| icons.get(&site)) else { continue };
-            if let Some(path) = store_artwork(&self.dir, &entry.id, Artwork::Icon, &fs::read(icon)?)? {
-                given.push((entry.id.clone(), path));
-            }
-        }
+        let mut hosts = std::mem::take(&mut self.hosts);
+        let given = self.shared_icons(&mut hosts);
+        self.hosts = hosts;
+        let given = given?;
         for (id, path) in &given {
             if let Some(entry) = self.entries.iter_mut().find(|e| &e.id == id) {
                 entry.icon = Some(path.clone());
@@ -458,6 +452,32 @@ impl Library {
             self.save()?;
         }
         Ok(!given.is_empty())
+    }
+
+    /// Stores a copy of its site's icon for each article without one, and returns their paths.
+    fn shared_icons(&self, hosts: &mut HashMap<BookId, Option<String>>) -> io::Result<Vec<(BookId, String)>> {
+        let (with, without): (Vec<_>, Vec<_>) = self.entries.iter().filter(|e| e.format == Format::Article && !e.newsletter).partition(|e| self.has_icon(e));
+        if with.is_empty() || without.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut site = |e: &Entry| match hosts.get(&e.id) {
+            Some(host) => host.clone(),
+            None => {
+                // A file that can't be read now may be readable later, so only a book read is remembered.
+                let found = host(&self.load(&e.id).ok()?.source?.url);
+                hosts.insert(e.id.clone(), found.clone());
+                found
+            }
+        };
+        let icons: HashMap<String, PathBuf> = with.iter().rev().filter_map(|e| Some((site(e)?, self.icon_path(e)?))).collect();
+        let mut given = vec![];
+        for entry in without {
+            let Some(icon) = site(entry).and_then(|site| icons.get(&site)) else { continue };
+            if let Some(path) = store_artwork(&self.dir, &entry.id, Artwork::Icon, &fs::read(icon)?)? {
+                given.push((entry.id.clone(), path));
+            }
+        }
+        Ok(given)
     }
 
     fn has_icon(&self, entry: &Entry) -> bool {
@@ -944,6 +964,10 @@ mod tests {
         assert_eq!(asked, ["https://www.shore.example/mark.png"], "only the icon is fetched");
         lib.add(&got).unwrap();
         assert!(lib.share_icons().unwrap());
+        let stored = book_path(dir.path(), &plain);
+        fs::rename(&stored, dir.path().join("away")).unwrap();
+        assert!(!lib.share_icons().unwrap());
+        fs::rename(dir.path().join("away"), &stored).unwrap();
         let nothing = finish_article(dir.path(), &plain, "", &mut |_| None).unwrap();
         lib.add(&nothing).unwrap();
         assert_eq!(lib.unfinished(), [], "a site that gave nothing isn't asked again");
