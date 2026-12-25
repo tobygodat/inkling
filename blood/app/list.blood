@@ -133,6 +133,23 @@ pub fn list_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) 
     if native.phone() { undo_place(db) }
 }
 
+/// The app is fetching this item's pictures and notes again.
+pub fn restoring(db: native.Obj,item: native.Obj) -> bool needs { native.Apple } {
+    native.phone() && native.send(node(db,"sources.restoring"),c"containsObject:",node(item,"id")).bits()&1 != 0
+}
+/// A spinner in the picture's own place, so the row keeps its shape.
+pub fn picture_busy(plate: native.Obj,busy: bool,p: native.Palette) needs { native.Apple } {
+    let spin = native.get(native.get(plate,c"subviews"),c"firstObject")
+    if !busy { native.get(spin,c"removeFromSuperview"); return }
+    if spin == native.nil() {
+        spin = native.Apple.auto(native.send(native.get(native.Apple.cls(c"UIActivityIndicatorView"),c"alloc"),c"initWithActivityIndicatorStyle:",native.num(100)))
+        native.add(plate,spin)
+        let _ = native.get(spin,c"startAnimating")
+    }
+    native.set(spin,c"setColor:",native.color(p.muted))
+    place(spin,0.0,0.0,bounds(plate).w,bounds(plate).h)
+}
+
 /// What stands in for a missing picture.
 pub fn first_letter(name: str) -> str needs { native.Apple } {
     let initial = ""
@@ -274,8 +291,9 @@ pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } {
         }
         let letter = node(db,"initial$slot")
         let missing = tab != 2 && native.get(thumb,c"image") == native.nil()
-        hidden(thumb,tab == 2 || missing)
-        hidden(letter,!missing)
+        let busy = restoring(db,item)
+        hidden(thumb,tab == 2 || missing || busy)
+        hidden(letter,!missing || busy)
         let plate = node(db,"settings.plate$slot")
         hidden(plate,tab == 2)
         let pw = if article { side } else { side-2.0 }
@@ -284,8 +302,9 @@ pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } {
         let cx = x-12.0-side/2.0
         let cy = if roomy || size > 25.0 { 16.0+ph/2.0 } else { pitch/2.0 }
         place(plate,cx-pw/2.0,cy-ph/2.0,pw,ph)
-        native.fill(plate,if article && !missing { 0xffffff } else { p.segment },radius)
+        native.fill(plate,if article && !missing && !busy { 0xffffff } else { p.segment },radius)
         outline(plate,p.hairline,0.5)
+        if native.phone() { picture_busy(plate,busy,p) }
         if missing {
             let source = node(item,"source")
             let from = if article && native.get(source,c"length").bits() > 0 { source } else { node(item,"title") }
@@ -387,6 +406,7 @@ pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } {
                 if extra > 0.0 { spoken.push(native.text(node(item,"excerpt"))) }
                 spoken.push(source.clone())
                 spoken.push(time.clone())
+                if busy { spoken.push("Restoring images and notes") }
                 if finished { spoken.push("Finished") } else if underway { spoken.push("${(progress*100.0+0.5).to_u64()} percent read") }
             }
             spoken_row(root,row,item,spoken_words(spoken),tab == 2)

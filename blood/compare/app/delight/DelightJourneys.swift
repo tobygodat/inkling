@@ -291,6 +291,17 @@ extension PhoneSnapshots {
             }
             ensureInboxTop()
         }
+        if wanted.contains("row-restore") {
+            let at = spot(walking)
+            try film("row-restore") {
+                at.press(forDuration: 0.8)
+                usleep(500_000)
+                app.buttons["Restore images and notes"].firstMatch.tap()
+                usleep(2_500_000)
+            }
+            if app.alerts.buttons["OK"].exists { app.alerts.buttons["OK"].tap() }
+            ensureInboxTop()
+        }
         if wanted.contains("search-type") {
             let find = spot(app.buttons["list-search"].firstMatch)
             try film("search-type") {
