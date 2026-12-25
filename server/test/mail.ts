@@ -94,6 +94,13 @@ export const sender = async (token: string, address: string) => (await senders(t
 
 export const inbox = async (token: string) => Library.parse(await (await call("/v1/library", bearer(token))).json()).incoming;
 
+/** The letters let in, those a device has settled too: all of them, or the ones with `title`. */
+export const letIn = async (title?: string) => {
+  const all = await env.DB.prepare("SELECT title, state FROM incoming").all<{ title: string; state: string }>();
+
+  return all.results.filter((kept) => title === undefined || kept.title === title);
+};
+
 export const decide = async (token: string, address: string, state: "approved" | "blocked", verified = true) => {
   const answer = await call("/v1/newsletters", bearer(token, { method: "POST", body: JSON.stringify({ address, verified, state }) }));
   expect(answer.status).toBe(200);
