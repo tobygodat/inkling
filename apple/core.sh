@@ -21,9 +21,8 @@ generated=target/inkling-ffi-swift
 
 # The C in ring and its kin is compiled for the app's own minimum, not the SDK's newest.
 export MACOSX_DEPLOYMENT_TARGET=26.0 IPHONEOS_DEPLOYMENT_TARGET=26.0
-for target in "${targets[@]}"; do
-  cargo build -p inkling-ffi --lib --profile "$profile" --target "$target"
-done
+# One build for every slice, so Cargo fills the cores with whichever crate is ready.
+cargo build -p inkling-ffi --lib --profile "$profile" "${targets[@]/#/--target=}"
 
 rm -rf "$generated"
 mkdir -p "$generated/headers"
