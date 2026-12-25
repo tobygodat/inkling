@@ -261,6 +261,7 @@ priv fn ask_turn(root: native.Obj, rows: native.Obj, i: u64, turn: core.conversa
         let y = ask_label(group,turn.context,"Inter-Medium",12.0,p.muted,0.0,w)
         save(db,"$part.top",ask_label(group,turn.asked,"Inter-Medium",15.0,p.ink,y,w))
         native.put(db,"$part.answer",ask_answer_view(group))
+        if native.phone() { native.set(node(db,"$part.answer"),c"setDelegate:",root) }
     }
     let group = node(db,part)
     let v = node(db,"$part.answer")
@@ -411,6 +412,7 @@ pub fn transcript(root: native.Obj, p: native.Palette, w: f64, limit: f64, libra
         let gone = tops.len()
         while ask_drop(db,gone) { gone += 1 }
         save(db,"motion.askClear",y-words)
+        save(db,"motion.askGroups",tops.len().to_f64())
         // Every place is measured from the top, once the height is known.
         if native.phone() { place(rows,0.0,0.0,w,y) }
         else {
@@ -443,6 +445,15 @@ pub fn transcript(root: native.Obj, p: native.Palette, w: f64, limit: f64, libra
     let shown = std.f64.min(y,limit)
     // Ask grows by whole points on Mac, or its text would shift as it lands.
     if native.phone() { shown } else { std.f64.ceil(shown) }
+}
+
+/// Whether the reader has words of an answer selected.
+pub fn ask_chosen(db: native.Obj) -> bool needs { native.Apple } {
+    for i in 0u64..value(db,"motion.askGroups").to_u64() {
+        let v = node(db,"ask.turn$i.answer")
+        if v != native.nil() && native.get(v,c"isFirstResponder").bits() & 1 != 0 && native.Apple.range(v,native.Apple.sel(c"selectedRange")).length > 0 { return true }
+    }
+    false
 }
 
 pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) needs { Library,native.Apple } {
@@ -532,13 +543,24 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     let scroll = node(db,"ask.transcript")
     // Only a UIScrollView has one. Asking an NSScrollView stops this pass halfway.
     let read = if phone { native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h } else { 0.0 }
-    // Read back from its last line, or held by a finger, an answer stays where it is until Ask closes.
-    let held = phone && value(db,"motion.composing") == 1.0 && (native.get(scroll,c"isTracking").bits() != 0 || read+bounds(scroll).h < native.Apple.dimensions(scroll,native.Apple.sel(c"contentSize")).h-24.0)
     let answering = busy || value(db,"motion.askBusy") != 0.0
     let fresh = busy && value(db,"motion.askBusy") == 0.0
+    let settled = phone && value(db,"motion.composing") == 1.0 && !fresh
+    // Read back from its last line, an answer stays where it is until Ask closes.
+    if !settled { save(db,"motion.askBack",0.0) }
+    else if std.f64.abs(read-value(db,"motion.askRead")) > 1.0 {
+        save(db,"motion.askBack",if read+bounds(scroll).h < native.Apple.dimensions(scroll,native.Apple.sel(c"contentSize")).h-24.0 { 1.0 } else { 0.0 })
+    }
+    // Under a finger or with words selected, nothing in it moves, the edge included.
+    let chosen = settled && ask_chosen(db)
+    if value(db,"motion.askChosen") == 1.0 && !chosen && settled && !answering { save(db,"motion.askBack",1.0) }
+    save(db,"motion.askChosen",if chosen { 1.0 } else { 0.0 })
+    let kept = chosen || (settled && busy && native.get(scroll,c"isTracking").bits() != 0)
+    let held = kept || value(db,"motion.askBack") == 1.0
     save(db,"motion.askBusy",if busy { 1.0 } else { 0.0 })
     save(db,"motion.askAnswering",if answering && !fresh { 1.0 } else { 0.0 })
     let rows = if mode == 1.0 { 0.0 } else { transcript(root,p,w,limit,picker) }
+    if kept { rows = std.f64.min(limit,bounds(scroll).h) }
     let h = bar+extra+rows
     let x = if phone { 0.0 } else { std.f64.floor(left+(l.width-left-width)/2.0) }
     if !phone { ask_fade(db,l,p,bottom-h) }
@@ -552,18 +574,17 @@ pub fn ask_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) n
     if phone {
         let height = native.Apple.dimensions(scroll,native.Apple.sel(c"contentSize")).h
         let last = std.f64.max(0.0,height-rows)
-        let to = if held && !fresh { std.f64.min(read,last) } else { last }
+        let to = if kept { read } else if held { std.f64.min(read,last) } else { last }
+        save(db,"motion.askRead",to)
         // Even the same place would stop a flick.
         if to != native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h { native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: to }) }
         save(db,"motion.askLag",0.0)
-        if answering && (!held || fresh) && value(db,"reduced") == 0.0 {
+        if answering && !held && value(db,"reduced") == 0.0 {
             let layer = native.get(scroll,c"layer")
             let shown = native.get(layer,c"presentationLayer")
             let lag = to-(if shown == native.nil() { read } else { bounds(shown).y })
-            // New words are never under the composer. What does not fit in the clear line moves at once.
-            let over = if fresh || read == to { 0.0 } else { std.f64.max(0.0,lag-value(db,"motion.askClear")) }
-            native.settle(layer,"bounds.origin.y",read-to+over,0.30)
-            save(db,"motion.askLag",lag-over)
+            native.settle(layer,"bounds.origin.y",read-to,0.30)
+            save(db,"motion.askLag",lag)
         }
     }
     let y = rows+(if phone || adding { 8.0 } else { 40.0 })
