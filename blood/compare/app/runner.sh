@@ -1,7 +1,24 @@
 #!/bin/bash
 # From the repository root, on the disposable macOS runner only.
+#   runner.sh [CLASS/test…]           builds, then runs the journeys on this Mac
+#   runner.sh --build CLASS/test…     builds what they need into $PREPARED
+#   runner.sh --share I/N CLASS/test… runs the I-th of N shares from $PREPARED, on another Mac
 set -euo pipefail
 : "${OUT:?set by mac-run.sh}"
+mode=
+case ${1:-} in
+--build) mode=build; shift ;;
+--share)
+  read -r -a journeys <<<"$(python3 blood/compare/app/share.py "$2" "${@:3}" | tr '\n' ' ')"
+  if [[ ${#journeys[@]} == 0 ]]; then echo "Share $2 has no journeys."; exit; fi
+  echo "Share $2: ${journeys[*]}"
+  mkdir -p target
+  tar xf "$PREPARED/journeys.tar" -C target
+  export INKLING_JOURNEY_PRODUCTS="$PWD/target/journeys" INKLING_SNAPSHOTS=YES INKLING_FAKE_AI=1
+  export INKLING_RUNTIME=${INKLING_RUNTIME:-com.apple.CoreSimulator.SimRuntime.iOS-26-5}
+  exec blood/app/snap.sh iphone "${journeys[@]}"
+  ;;
+esac
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$HOME/.blood/bin:$PATH"
 export INKLING_SNAPSHOTS=YES INKLING_FAKE_AI=1 INKLING_DATA_DIR="$(mktemp -d)"
 export INKLING_CORE_TARGETS="aarch64-apple-darwin aarch64-apple-ios-sim"
@@ -25,6 +42,11 @@ if [[ ${INKLING_MAC_LISTS:-} == 1 ]]; then
   done
   INKLING_PROVE_ACCOUNT=1 timeout 240 blood/app/snap.sh mac || status=$?
   exit "$status"
+fi
+if [[ $mode == build ]]; then
+  INKLING_JOURNEY_BUILD="$PWD/target/journeys" blood/app/snap.sh iphone "$@"
+  tar cf "$PREPARED/journeys.tar" -C target journeys fixtures
+  exit
 fi
 # First boot migrates the runtime. Overlap it with the reference build.
 export INKLING_RUNTIME=${INKLING_RUNTIME:-com.apple.CoreSimulator.SimRuntime.iOS-26-5}

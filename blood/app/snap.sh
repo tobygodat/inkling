@@ -25,7 +25,7 @@ collect() {
 }
 trap 'collect "${platform:-mac}"' EXIT
 platform=${1:-mac}
-blood pkg fetch
+[[ -n ${INKLING_JOURNEY_PRODUCTS:-} ]] || blood pkg fetch
 export INKLING_DATA_DIR="$temp" INKLING_FAKE_AI=1 INKLING_SNAPSHOTS=YES INKLING_BUNDLE_ID=com.tobygodat.inkling.bloodproof
 if ! command -v timeout >/dev/null; then
   timeout() { perl -e 'alarm shift; exec @ARGV or die $!' "$@"; }
@@ -43,30 +43,39 @@ mac)
   fi
   ;;
 iphone)
-  INKLING_DISPLAY_NAME="Inkling QA" ./build.sh sim
-  cp compare/app/{project.yml,FoundationJourney.swift} "$temp/"
-  cp -R ../apple/Snapshots/ShareSource "$temp/"
-
   shift
   [[ $# -gt 0 ]] || set -- FoundationJourney
-  if [[ "$*" != *PhoneSnapshots* ]]; then
-    # The foundation journey has no Swift core dependency.
-    sed -i '' -e '/^packages:/,/^targets:/{ /^targets:/!d; }' -e '/- package: InklingCore/d' -e 's/Phone, FoundationJourney/FoundationJourney/' "$temp/project.yml"
-  else
-    if [[ -n ${INKLING_REFERENCE:-} ]]; then
-      cp -R "$INKLING_REFERENCE/Snapshots/Phone" "$temp/"
+  # INKLING_JOURNEY_BUILD=DIR stops once the app and its journeys are built, and leaves them in DIR.
+  # INKLING_JOURNEY_PRODUCTS=DIR runs journeys built that way, here or on another Mac.
+  products=${INKLING_JOURNEY_PRODUCTS:-}
+  if [[ -z $products ]]; then
+    INKLING_DISPLAY_NAME="Inkling QA" ./build.sh sim
+    cp compare/app/{project.yml,FoundationJourney.swift} "$temp/"
+    cp -R ../apple/Snapshots/ShareSource "$temp/"
+    if [[ "$*" != *PhoneSnapshots* ]]; then
+      # The foundation journey has no Swift core dependency.
+      sed -i '' -e '/^packages:/,/^targets:/{ /^targets:/!d; }' -e '/- package: InklingCore/d' -e 's/Phone, FoundationJourney/FoundationJourney/' "$temp/project.yml"
     else
-      cp -R ../apple/Snapshots/Phone "$temp/"
+      if [[ -n ${INKLING_REFERENCE:-} ]]; then
+        cp -R "$INKLING_REFERENCE/Snapshots/Phone" "$temp/"
+      else
+        cp -R ../apple/Snapshots/Phone "$temp/"
+      fi
+      mkdir "$temp/InklingCore"
+      cp -R ../apple/InklingCore/{Sources,Package.swift,Tests} "$temp/InklingCore/"
+      core=${INKLING_CORE:-../apple/InklingCore}
+      cp -R "$core/InklingFFI.xcframework" "$temp/InklingCore/"
+      cp "$core/Sources/InklingCore/InklingFFI.swift" "$temp/InklingCore/Sources/InklingCore/"
     fi
-    mkdir "$temp/InklingCore"
-    cp -R ../apple/InklingCore/{Sources,Package.swift,Tests} "$temp/InklingCore/"
-    core=${INKLING_CORE:-../apple/InklingCore}
-    cp -R "$core/InklingFFI.xcframework" "$temp/InklingCore/"
-    cp "$core/Sources/InklingCore/InklingFFI.swift" "$temp/InklingCore/Sources/InklingCore/"
+    (cd "$temp" && xcodegen generate && timeout 600 xcodebuild build-for-testing -project Proof.xcodeproj -scheme Proof -destination 'generic/platform=iOS Simulator' -derivedDataPath build ARCHS=arm64 -quiet)
+    products=$temp/build/Build/Products
+    ditto out/sim/Inkling.app "$products/Debug-iphonesimulator/Inkling.app"
+    if [[ -n ${INKLING_JOURNEY_BUILD:-} ]]; then
+      rm -rf "$INKLING_JOURNEY_BUILD"
+      ditto "$products" "$INKLING_JOURNEY_BUILD"
+      exit
+    fi
   fi
-  (cd "$temp" && xcodegen generate && timeout 600 xcodebuild build-for-testing -project Proof.xcodeproj -scheme Proof -destination 'generic/platform=iOS Simulator' -derivedDataPath build ARCHS=arm64 -quiet)
-  products=$temp/build/Build/Products
-  ditto out/sim/Inkling.app "$products/Debug-iphonesimulator/Inkling.app"
   if [[ -z ${INKLING_RUNTIME:-} ]]; then
     INKLING_RUNTIME=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; print(max((r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and ".iOS-" in r["identifier"]),key=lambda r:tuple(map(int,r["version"].split("."))))["identifier"])')
   fi
@@ -80,8 +89,10 @@ iphone)
   for domain in com.apple.Preferences com.apple.keyboard.preferences; do
     xcrun simctl spawn "$id" defaults write "$domain" DidShowContinuousPathIntroduction -bool true
   done
+  # A journey that runs in both appearances can be given one of them, as CLASS/test@light.
   only=()
-  for test in "$@"; do only+=("-only-testing:Journeys/$test"); done
+  for test in "$@"; do only+=("-only-testing:Journeys/${test%@*}"); done
+  if [[ "$*" == *@* ]]; then export TEST_RUNNER_INKLING_SNAP_APPEARANCE="${*##*/}"; fi
   export TEST_RUNNER_INKLING_SNAP_DATA="$temp" TEST_RUNNER_INKLING_DEMO="$PWD/../apple/Demo" TEST_RUNNER_INKLING_FAKE_AI=1
   export TEST_RUNNER_INKLING_LARGE_SETTINGS="${INKLING_LARGE_SETTINGS:-0}"
   export TEST_RUNNER_INKLING_EXTRA_SETTINGS="${INKLING_EXTRA_SETTINGS:-0}"
