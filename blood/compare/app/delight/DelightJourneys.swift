@@ -37,6 +37,8 @@ extension PhoneSnapshots {
         let dataDir = "\(base)/data"
         try prepareDatasetOnce(at: dataDir)
         try seedDrafts(at: dataDir, wanted: wanted)
+        let touring = wanted.contains { $0.hasPrefix("tour") }
+        if touring { try seedTour(at: dataDir) }
 
         let app = launchJudge(data: dataDir)
         defer { app.terminate() }
@@ -110,8 +112,8 @@ extension PhoneSnapshots {
         }
 
         // Only when named: a still of every screen.
-        if wanted.contains("tour"), let out = env["INKLING_DELIGHT_TOUR"] {
-            try tour(app, into: URL(filePath: out))
+        if touring, let out = env["INKLING_DELIGHT_TOUR"] {
+            try tour(app, wanted: wanted, into: URL(filePath: out))
             return
         }
 
