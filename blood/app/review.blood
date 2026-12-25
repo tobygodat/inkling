@@ -40,6 +40,9 @@ test "a partial review survives a window update without applying pending changes
     assert s.result() == "crosses the grain, i dont want, which holds"
 }
 
+/// How much lower the review's words start than the draft's.
+pub const REVIEW_DROP: f64 = 62.0
+
 pub fn review_action(db: native.Obj, tag: u64) needs { Library,native.Apple } {
     if tag == 410 {
         if value(db,"review.active") == 1.0 { ask_stop(db); save(db,"review.active",0.0) }
@@ -67,7 +70,7 @@ pub fn review_action(db: native.Obj, tag: u64) needs { Library,native.Apple } {
             native.put(db,"writer.notice",native.string("The draft changed. Ask again to review it."))
             return
         }
-        if r.stats().accepted > 0 { writer_replace(db,r.result(),true) }
+        if r.stats().accepted > 0 { if native.phone() { writer_replace(db,r.result(),true) } else { writer_revise(db,r.draft,r.result()) } }
         return
     }
     if tag == 411 || tag == 412 { next = r.next_pending(.Some(i)) ?? i }
@@ -188,7 +191,14 @@ pub fn review_text(root: native.Obj, r: core.review.Review, index: u64, p: nativ
     let edge = native.Apple.sel(c"characterIndexForInsertionAtPoint:")
     let first = native.Apple.at(v,edge,native.Size { w: 0.0,h: bounds(clip).y+4.0 }).bits()
     let end = native.Apple.at(v,edge,native.Size { w: bounds(v).w,h: bounds(clip).y+bounds(clip).h-84.0 }).bits()
-    if selected.location < first || selected.location+selected.length > end { native.Apple.set_range(v,native.Apple.sel(c"scrollRangeToVisible:"),selected) }
+    if selected.location < first || selected.location+selected.length > end {
+        native.Apple.set_range(v,native.Apple.sel(c"scrollRangeToVisible:"),selected)
+        // AppKit stops as soon as the change is inside the scroll view, which can be under the bar.
+        if selected.location+selected.length > end {
+            native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: std.f64.max(0.0,std.f64.min(bounds(clip).y+160.0,bounds(v).h-bounds(clip).h)) })
+            native.set(node(db,"review.scroll"),c"reflectScrolledClipView:",clip)
+        }
+    }
     inline_controls(root,r,slots,p)
 }
 
@@ -214,6 +224,8 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
         return
     }
     if state == 0.0 || value(db,"tab") != 2.0 {
+        // The review had the keyboard. The next key typed belongs to the draft.
+        if state == 0.0 && value(db,"tab") == 2.0 && value(db,"review.focus") != 0.0 && value(db,"asking") == 0.0 { mac_focus_back(root) }
         save(db,"review.focus",0.0)
         return
     }
@@ -295,6 +307,11 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
     place(node(db,"review.scroll"),side,prose_top,width,h-prose_top)
     // Never shorter than it is, or the scroll view would lose its place.
     native.Apple.size(view,native.Apple.sel(c"setFrameSize:"),native.Size { w: width,h: std.f64.max(bounds(view).h,std.f64.max(1.0,bottom-prose_top-8.0)) })
+    // The review opens where the draft was. Its card covers 62 points more than the draft's title does.
+    if previous != 2.0 {
+        let y = bounds(native.get(node(db,"writer.scroll"),c"contentView")).y
+        native.Apple.size(native.get(node(db,"review.scroll"),c"contentView"),native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: if y > 0.0 { y+REVIEW_DROP } else { 0.0 } })
+    }
     let pills = review_text(root,r,i,p)
     save(db,"review.inline",if pills { 1.0 } else { 0.0 })
     if pills && c.more == 0 && width >= 460.0 {

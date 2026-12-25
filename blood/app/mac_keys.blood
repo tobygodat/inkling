@@ -28,7 +28,58 @@ pub fn mac_keys(move root: native.Obj, move cmd: native.Obj, move event: native.
         let plain = native.get(event,c"modifierFlags").bits() & 1966080 == 0
         let mine = native.get(native.get(root,c"window"),c"firstResponder") == root
         if mine && plain && (code == 125 || code == 126) { mac_step(root,code == 125); return }
+        if mine && mac_page_key(root,event) { return }
         native.set(native.get(root,c"nextResponder"),c"keyDown:",event)
+    }
+}
+
+/// A click on a row leaves the keyboard with the list, so the keys that turn a page work from there
+/// as well as from the page.
+priv fn mac_page_key(root: native.Obj, event: native.Obj) -> bool needs { native.Apple } {
+    let db = store(root)
+    if !reader_mac_showing(db) { return false }
+    let code = native.get(event,c"keyCode").bits()
+    let held = native.get(event,c"modifierFlags").bits() & 1966080
+    if held != 0 && !(code == 49 && held == 131072) { return false }
+    let turn = match code {
+        49 => if held == 0 { c"scrollPageDown:" } else { c"scrollPageUp:" },
+        121 => c"scrollPageDown:",
+        116 => c"scrollPageUp:",
+        115 => c"scrollToBeginningOfDocument:",
+        119 => c"scrollToEndOfDocument:",
+        _ => return false,
+    }
+    native.set(node(db,"reader"),turn,native.nil())
+    true
+}
+
+/// AppKit's read-only text does nothing with Space.
+@c_fn("ink_mac_text_keys")
+pub fn mac_text_keys(move view: native.Obj, move cmd: native.Obj, move event: native.Obj) {
+    provide { native.Apple } {
+        if !mac_page_key(native.get(native.get(view,c"window"),c"contentView"),event) { native.set(view,c"keyDownOriginal:",event) }
+    }
+}
+
+pub fn mac_reader_class() -> bool needs { native.Apple,ReaderMacEvents } {
+    if native.Apple.cls(c"InkReaderText") != native.nil() { return true }
+    let base = native.Apple.cls(c"NSTextView")
+    let cls = native.Apple.create(base,c"InkReaderText",0)
+    let original = native.send(base,c"instanceMethodForSelector:",native.Apple.sel(c"keyDown:"))
+    if cls == native.nil() || !native.Apple.method(cls,native.Apple.sel(c"keyDownOriginal:"),original.bits(),c"v@:@") ||
+        !native.method(cls,c"keyDown:",ReaderMacEvents.text_keys(),c"v@:@") { return false }
+    native.Apple.register(cls)
+    true
+}
+
+/// Find looks in the page even while the list has the keyboard.
+@c_fn("ink_mac_find")
+pub fn mac_find(move root: native.Obj, move cmd: native.Obj, move item: native.Obj) {
+    provide { native.Apple } {
+        let db = store(root)
+        if !reader_mac_showing(db) { return }
+        native.set(native.get(root,c"window"),c"makeFirstResponder:",node(db,"reader"))
+        native.set(node(db,"reader"),c"performTextFinderAction:",item)
     }
 }
 

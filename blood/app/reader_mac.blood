@@ -6,6 +6,8 @@ pub extern service ReaderMacEvents {
     @c_symbol("ink_reader_mac_key") fn key() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> bool>;
     @c_symbol("ink_mac_accepts") fn accepts() -> std.ffi.CFn<fn(native.Obj, native.Obj) -> bool>;
     @c_symbol("ink_mac_keys") fn keys() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
+    @c_symbol("ink_mac_text_keys") fn text_keys() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
+    @c_symbol("ink_mac_find") fn find() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
     @c_symbol("ink_reader_mac_cancel") fn cancel() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj) -> ()>;
     @c_symbol("ink_reader_mac_context") fn context() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj, native.Obj, native.Obj, u64) -> native.Obj>;
     @c_symbol("ink_reader_mac_click") fn click() -> std.ffi.CFn<fn(native.Obj, native.Obj, native.Obj, native.Obj, u64) -> bool>;
@@ -220,7 +222,9 @@ pub fn reader_mac_register(cls: native.Obj) -> bool needs { native.Apple, Reader
     if !native.method(cls, c"performKeyEquivalent:", ReaderMacEvents.key(), c"B@:@") { return false }
     if !native.method(cls, c"acceptsFirstResponder", ReaderMacEvents.accepts(), c"B@:") { return false }
     if !native.method(cls, c"keyDown:", ReaderMacEvents.keys(), c"v@:@") { return false }
+    if !native.method(cls, c"performTextFinderAction:", ReaderMacEvents.find(), c"v@:@") { return false }
     if !native.method(cls, c"cancelOperation:", ReaderMacEvents.cancel(), c"v@:@") { return false }
+    if !mac_reader_class() { return false }
     if native.Apple.cls(c"InkReaderPass") == native.nil() {
         let pass = native.subclass(c"NSView", c"InkReaderPass")
         if !native.method(pass, c"hitTest:", ReaderMacEvents.pass(), c"@@:{CGPoint=dd}") { return false }
@@ -265,7 +269,7 @@ pub fn reader_mac_validate(move root: native.Obj, move cmd: native.Obj, move ite
     provide { native.Apple } {
         let db = store(root)
         let tag = native.get(item, c"tag").bits()
-        if tag==304 { return reader_mac_showing(db) }
+        if tag==304 || native.get(item,c"action")==native.Apple.sel(c"performTextFinderAction:") { return reader_mac_showing(db) }
         // The panel is parked off the left edge while it is hidden.
         if tag==70 { native.set(item,c"setTitle:",native.string(if frame_of(node(db,"panel")).x < 0.0 { "Show Sidebar" } else { "Hide Sidebar" })) }
         reader_menu_enabled(tag, reader_mac_menu_state(db))
@@ -351,6 +355,13 @@ pub fn reader_mac_click(move del: native.Obj, move cmd: native.Obj, move view: n
             return true
         }
         if sources.SharedArticle.parse(raw) is .Some(_) {
+            // The preview points at the letter that was clicked.
+            let screen = native.Apple.letters(view, native.Apple.sel(c"firstRectForCharacterRange:actualRange:"), native.Range { location: index, length: 1 }, native.nil())
+            let inside = native.Apple.convert(native.get(view, c"window"), native.Apple.sel(c"convertRectFromScreen:"), screen, native.nil())
+            let at = native.Apple.convert(view, native.Apple.sel(c"convertRect:fromView:"), inside, native.nil())
+            save(db, "reader.linkX", at.x)
+            save(db, "reader.linkY", at.y)
+            save(db, "reader.linkH", at.h)
             reader_reference(root, raw, .Push)
             return true
         }
@@ -655,6 +666,7 @@ pub fn reader_mac_popovers(root: native.Obj, l: Layout, chrome_p: native.Palette
     let view = native.nil()
     let dark = false
     let anchor = native.nil()
+    let near = native.frame(0.0, 0.0, 0.0, 0.0)
     if mode == 200 {
         w = 360.0
         h = std.f64.min(420.0, 64.0 + count.to_f64() * 44.0)
@@ -679,6 +691,7 @@ pub fn reader_mac_popovers(root: native.Obj, l: Layout, chrome_p: native.Palette
         view = reader_mac_reference_view(root, db, paper_p, w, h)
         dark = native.dark(paper_p)
         anchor = node(db, "reader")
+        near = native.frame(value(db, "reader.linkX"), value(db, "reader.linkY"), 8.0, value(db, "reader.linkH"))
     } else {
         reader_mac_close_popover(db)
         save(db, "reader.panel", 0.0)
@@ -710,7 +723,7 @@ pub fn reader_mac_popovers(root: native.Obj, l: Layout, chrome_p: native.Palette
     if !same || !shown {
         let win = native.get(anchor, c"window")
         if !native.snapshots() && win != native.nil() && native.get(win, c"isVisible").bits() != 0 {
-            native.Apple.popup(pop, native.Apple.sel(c"showRelativeToRect:ofView:preferredEdge:"), bounds(anchor), anchor, 1)
+            native.Apple.popup(pop, native.Apple.sel(c"showRelativeToRect:ofView:preferredEdge:"), if near.h > 0.0 { near } else { bounds(anchor) }, anchor, 1)
         }
     }
 }

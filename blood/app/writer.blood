@@ -107,6 +107,15 @@ pub fn nsstring_utf8(string: native.Obj) -> Option<str> needs { native.Apple } {
     .Some(std.text.from_utf8(native.bytes(data)) ?? return .None)
 }
 
+/// Take the keyboard from the draft. AppKit throws when a view is told to resign by anyone but its
+/// window, and the click that was leaving the draft would do nothing.
+pub fn writer_put_down(db: native.Obj) needs { native.Apple } {
+    let editor = node(db,"writer.editor")
+    if native.phone() { let _ = native.get(editor,c"resignFirstResponder"); return }
+    let win = native.get(editor,c"window")
+    if native.get(win,c"firstResponder") == editor { native.set(win,c"makeFirstResponder:",native.nil()) }
+}
+
 pub fn writer_snapshot(db: native.Obj) -> native.Obj needs { native.Apple } {
     let string = native.get(native.get(node(db,"writer.editor"),c"textStorage"),c"string")
     if string == native.nil() { return native.nil() }
@@ -444,6 +453,50 @@ pub fn writer_replace(db: native.Obj, body: str, external: bool) needs { native.
         save(db,"writer.savedRev",value(db,"writer.rev"))
         status_line(db,body,true)
     }
+}
+
+/// Where two drafts differ, in bytes: the start, then the end in each.
+fn changed(old: str, body: str) -> (u64,u64,u64) {
+    let (a,b) = (old.len(),body.len())
+    let least = std.num.min(a,b)
+    let start = 0u64
+    while start < least && old.byte(start) == body.byte(start) { start += 1 }
+    start = old.floor_char_boundary(start)
+    let tail = 0u64
+    while tail < least-start && old.byte(a-tail-1) == body.byte(b-tail-1) { tail += 1 }
+    while !old.is_char_boundary(a-tail) { tail -= 1 }
+    (start,a-tail,b-tail)
+}
+test "a reviewed draft replaces only whole letters that changed" {
+    assert changed("a teh b","a the b") == (3,5,5)
+    assert changed("aa","aaa") == (2,2,3) && changed("one two","one") == (3,7,3)
+    // é and è share a byte on the left. é and ĩ share one on the right.
+    assert changed("né","nè") == (1,3,3) && changed("éa","ĩa") == (0,2,2)
+    assert changed("same","same") == (4,4,4)
+}
+
+/// Put a finished review into the Mac's draft as one edit that Undo takes back. The caret keeps its
+/// place in the words, and the page shows what the review was showing.
+pub fn writer_revise(db: native.Obj, old: str, body: str) needs { native.Apple,Library } {
+    let editor = node(db,"writer.editor")
+    let (start,old_end,new_end) = changed(old,body)
+    let .Some(span) = native.convert_range(old,native.Range { location: start,length: old_end-start },false) else { writer_replace(db,body,true); return }
+    let words = native.string(body[start..new_end])
+    let length = native.get(words,c"length").bits()
+    let caret = native.Apple.selection(editor,native.Apple.sel(c"selectedRange")).location
+    if caret >= span.location+span.length { caret = caret-span.length+length }
+    else if caret > span.location { caret = std.num.min(caret,span.location+length) }
+    native.set(editor,c"setEditable:",native.num(1))
+    let _ = native.get(editor,c"breakUndoCoalescing")
+    native.Apple.attributes(editor,native.Apple.sel(c"insertText:replacementRange:"),words,span)
+    let _ = native.get(editor,c"breakUndoCoalescing")
+    native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: caret,length: 0 })
+    let y = bounds(native.get(node(db,"review.scroll"),c"contentView")).y-REVIEW_DROP
+    let scroll = node(db,"writer.scroll")
+    let clip = native.get(scroll,c"contentView")
+    native.Apple.size(clip,native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: std.f64.max(0.0,std.f64.min(y,bounds(editor).h-bounds(clip).h)) })
+    native.set(scroll,c"reflectScrolledClipView:",clip)
+    let _ = writer_flush(db)
 }
 
 pub fn writer_nav(db: native.Obj, item: native.Obj, page: bool) needs { native.Apple } {
