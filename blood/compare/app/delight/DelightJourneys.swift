@@ -554,7 +554,7 @@ extension PhoneSnapshots {
 
         // Open Walden in Library once for clips 9, 10, 11, 12, 13.
         let needsWalden = !wanted.isDisjoint(with: [
-            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "ask-caught", "ask-long", "ask-back", "ask-away", "ask-select", "tab-away-reader", "listen", "listen-middle", "voice-sheet", "voice-turns", "ask-stop", "book-exits",
+            "contents-chapter", "appearance-tone-size", "reading-details", "ask-flow", "ask-caught", "ask-long", "ask-back", "ask-away", "ask-select", "ask-resume", "tab-away-reader", "listen", "listen-middle", "voice-sheet", "voice-turns", "ask-stop", "book-exits",
         ])
         if needsWalden {
             tabLibrary.tap()
@@ -756,6 +756,30 @@ extension PhoneSnapshots {
                 XCTAssertTrue(copy.isHittable, "The selection outlives the rest of the answer")
                 copy.tap()
                 usleep(700_000)
+                app.buttons["ask-close"].tap()
+                usleep(900_000)
+            }
+        }
+
+        // Only when named, with a slow answer: letting go of a selection while it is still coming.
+        if wanted.contains("ask-resume") {
+            askBtn.tap()
+            let field = app.descendants(matching: .any).matching(identifier: "ask-field").firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            usleep(700_000)
+            field.tap()
+            field.typeText("What does Walden say about simplicity?")
+            let send = spot(app.buttons["ask-send"])
+            try film("ask-resume") {
+                send.tap()
+                usleep(3_000_000)
+                let answer = app.otherElements["ask-pending"].textViews.firstMatch
+                let top = answer.coordinate(withNormalizedOffset: .zero)
+                top.withOffset(CGVector(dx: 60, dy: 12)).press(forDuration: 0.8)
+                XCTAssertTrue(app.menuItems["Copy"].firstMatch.waitForExistence(timeout: 4), "A held word offers Copy")
+                usleep(1_500_000)
+                top.withOffset(CGVector(dx: 200, dy: 36)).tap()
+                usleep(2_500_000)
                 app.buttons["ask-close"].tap()
                 usleep(900_000)
             }

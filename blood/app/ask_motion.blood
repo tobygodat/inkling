@@ -98,6 +98,9 @@ pub fn ask_line(db:native.Obj,line:native.Obj) needs { native.Apple } {
 
 const LANDING: f64 = 0.42
 
+/// How long Ask stays for the edits it was asked for.
+pub const REVIEW_WAIT: f64 = 0.12
+
 /// What goes with Ask's edge, over a composer that stays where it is.
 priv fn ask_parts(db:native.Obj) -> Vec<native.Obj> needs { native.Apple } {
     let parts: Vec<native.Obj> = []
@@ -119,6 +122,42 @@ priv fn ask_left(db:native.Obj) -> f64 needs { native.Apple } {
 /// How low an answer may still be without its last words going under the composer.
 priv fn ask_clear(db:native.Obj) -> f64 needs { native.Apple } {
     if value(db,"motion.askAnswering")==0.0 { 1e6 } else { std.f64.max(0.0,value(db,"motion.askClear")-value(db,"motion.askLag")) }
+}
+
+/// More came at once than the clear line holds, such as a new paragraph. The edge rises all the way
+/// on its spring, and each line shows once its place is clear of the composer, so none is ever cut.
+priv fn ask_unseen(db:native.Obj,left:f64) needs { native.Apple } {
+    let count = value(db,"motion.askGroups").to_u64()
+    if count==0 { return }
+    let view = node(db,"ask.turn${count-1}.answer")
+    let layer = native.get(view,c"layer")
+    if layer==native.nil() { return }
+    let line = native.Apple.d(measured_font("SourceSerif4-Regular",18.0),native.Apple.sel(c"lineHeight"))
+    let clear = value(db,"motion.askClear")
+    let n = if value(db,"motion.askAnswering")==0.0 { 0.0 } else { std.f64.ceil((left-clear)/line-0.02) }
+    if n<=0.0 {
+        if native.get(layer,c"mask")!=native.nil() { native.set(layer,c"setMask:",native.nil()) }
+        return
+    }
+    let tx = native.Apple.cls(c"CATransaction")
+    let _ = native.get(tx,c"begin")
+    native.set(tx,c"setDisableActions:",native.num(1))
+    defer { let _ = native.get(tx,c"commit") }
+    // Taller and wider than the answer, for a selection's handles.
+    let mask = native.make(c"CALayer")
+    native.set(mask,c"setBackgroundColor:",native.get(native.color(native.LIGHT.ink),c"CGColor"))
+    let _ = native.Apple.rect(mask,native.Apple.sel(c"setFrame:"),native.frame(-40.0,-1000.0,bounds(view).w+80.0,bounds(view).h+1000.0))
+    native.set(layer,c"setMask:",mask)
+    let amounts: Vec<f64> = []
+    let times: Vec<f64> = [0.0]
+    let x = 0.0f64
+    while n>0.5 {
+        amounts.push(-n*line)
+        n -= 1.0
+        while left*(1.0+x)*std.f64.exp(-x)>clear+n*line { x += 0.05 }
+        times.push(x*0.30/std.f64.TAU+0.016)
+    }
+    native.steps(mask,"position.y",amounts,times)
 }
 
 priv fn ask_edge(db:native.Obj,layer:native.Obj) needs { native.Apple } {
@@ -165,7 +204,7 @@ pub fn ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs { nati
     let was = value(db,"motion.composing")!=0.0
     let still = value(db,"reduced")!=0.0
     let leaving = value(db,"motion.leaving")!=0.0
-    // A review's bar is in place under this sheet. See phone_review.
+    // A review's bar comes up once this sheet has gone. See phone_review.
     let reviewed = !open && was && value(db,"tab")==2.0 && value(db,"review.active")!=0.0
     save(db,"motion.leaving",0.0)
     let rail = value(db,"foot")
@@ -184,7 +223,7 @@ pub fn ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs { nati
     let shown = native.get(native.get(panel,c"layer"),c"presentationLayer")
     // Below the tabs' edge it is as good as gone, and comes up from there again.
     let moving = shown!=native.nil() && std.f64.abs(frame_of(shown).y-old.y)>1.0 && frame_of(shown).y<rail
-    if open!=was { let _ = native.Apple.scalar(native.get(panel,c"layer"),native.Apple.sel(c"setZPosition:"),if away { 1.0 } else { 0.0 }) }
+    if open!=was { let _ = native.Apple.scalar(native.get(panel,c"layer"),native.Apple.sel(c"setZPosition:"),if away || reviewed { 1.0 } else { 0.0 }) }
     save(db,"motion.sheetAway",if away { 1.0 } else { 0.0 })
     // Parked, its edge lies along the bar's, unless it is still on its way out.
     if !open { place(panel,0.0,if away { l.height+80.0 } else if was || !mounted { rail } else { old.y },old.w,old.h) }
@@ -221,11 +260,24 @@ pub fn ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs { nati
     else if toggled || keyboard>0.0 { save(db,"motion.sent",0.0) }
     let landing = value(db,"motion.sent")>native.Apple.media_time()
     if still && !landing {
-        native.ride(layer,"position.y",keyboard,node(db,"ask.curve"))
+        if !(toggled && reviewed) { native.ride(layer,"position.y",keyboard,node(db,"ask.curve")) }
         // Closing, the line fades in at its tab rather than sliding there.
         save(db,"motion.ride",if open { keyboard } else { 0.0 })
         // Only blank paper fades. Its words come and go at once.
-        if toggled && !open && !reviewed { native.settle(layer,"opacity",1.0,0.15) }
+        if toggled && reviewed {
+            // It is there until the edits are, and gone at once.
+            native.hold(layer,"position.y",old.y-frame_of(panel).y,REVIEW_WAIT)
+            for v in [panel,body,haze] { native.hold(native.get(v,c"layer"),"opacity",1.0,REVIEW_WAIT) }
+        }
+        else if toggled && !open { native.settle(layer,"opacity",1.0,0.15) }
+        return
+    }
+    if toggled && reviewed {
+        // The keyboard goes first. The sheet follows, so a quick review is on the page before any of it shows.
+        native.glide(layer,"position.y",old.y-frame_of(panel).y,0.30,0.0,REVIEW_WAIT)
+        for v in [panel,body,haze] { native.hold(native.get(v,c"layer"),"opacity",1.0,0.60) }
+        save(db,"motion.ride",0.0)
+        save(db,"motion.rise",0.0)
         return
     }
     native.ride(layer,"position.y",keyboard,node(db,"ask.curve"))
@@ -247,10 +299,13 @@ pub fn ask_motion(db:native.Obj,l:Layout,old:native.Rect,open:bool) needs { nati
     // The composer stays where it is while the paper makes room above it. A
     // question that wraps to another line moves at once, with the typing.
     let room = rest-grown
+    if !still {
+        let left = std.f64.max(0.0,ask_left(db))
+        ask_unseen(db,(if landing { std.f64.min(left,ask_clear(db)) } else { left })+value(db,"motion.askLag"))
+    }
     if std.f64.abs(room)<0.5 && !sent { return }
     if landing { ask_landing(db,-keyboard); return }
     // An answer's next line lands in the clear one under it, and the edge rises to make another.
-    room -= std.f64.max(0.0,ask_left(db)-ask_clear(db))
     for part in ask_parts(db) { native.settle(part,"position.y",room,0.30) }
     save(db,"motion.rise",room)
 }
