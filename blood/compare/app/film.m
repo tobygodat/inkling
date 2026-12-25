@@ -66,7 +66,7 @@ static NSView *named(NSView *view, NSString *name) {
     };
     __block NSInteger resizing = -1, rolling = 0;
     __block CGFloat roll = 0;
-    NSDictionary *keys = @{@"space":@[@" ",@49],@"pagedown":@[@"\uF72D",@121],@"pageup":@[@"\uF72C",@116],@"home":@[@"\uF729",@115],@"end":@[@"\uF72B",@119],@"tab":@[@"\t",@48],@"return":@[@"\r",@36],@"delete":@[@"\x7f",@51]};
+    NSDictionary *keys = @{@"space":@[@" ",@49],@"pagedown":@[@"\uF72D",@121],@"pageup":@[@"\uF72C",@116],@"home":@[@"\uF729",@115],@"end":@[@"\uF72B",@119],@"tab":@[@"\t",@48],@"backtab":@[@"\x19",@48],@"up":@[@"\uF700",@126],@"down":@[@"\uF701",@125],@"return":@[@"\r",@36],@"delete":@[@"\x7f",@51]};
     NSScrollView *(^sheet)(void) = ^NSScrollView *{
         for (NSString *k in @[@"review.scroll",@"writer.scroll",@"paper"]) if (db[k] && ![db[k] isHiddenOrHasHiddenAncestor]) return db[k];
         return nil;

@@ -43,18 +43,31 @@ test "a partial review survives a window update without applying pending changes
 /// How much lower the review's words start than the draft's.
 pub const REVIEW_DROP: f64 = 62.0
 
-/// The change Tab accepts: the one the review has come to, or the next that is undecided.
-pub fn review_turn(r: core.review.Review, at: u64) -> Option<u64> {
-    if at < r.changes.len() && r.changes[at].decision == .Pending { return .Some(at) }
-    r.next_pending(.Some(at))
+/// Do what was asked to the marked change, and say which one is marked then. Tab passes over what is
+/// decided. Stepping stops at every change, so any of them can be looked at again.
+fn review_move(mut r: core.review.Review, i: u64, tag: u64) -> u64 {
+    let n = r.changes.len()
+    match tag {
+        411 => r.reject(i),
+        412 => r.accept(i),
+        413 => r.accept_rest(),
+        414 => (),
+        415 => { return (i+n-1)%n },
+        416 => { return (i+1)%n },
+        417 => r.undo(i),
+        _ => if tag >= 420 { r.choose(i,tag-420) },
+    }
+    if tag == 411 || tag == 412 { r.next_pending(.Some(i)) ?? i } else { i }
 }
-test "Tab goes on from where the review started" {
+test "Tab acts on the marked change, wherever stepping left it" {
     let r = core.review.Review.new("teh a teh b teh","the a the b the")
-    assert review_turn(r,1) == .Some(1)
-    r.accept(1)
-    assert review_turn(r,1) == .Some(2)
-    r.accept(2)
-    assert review_turn(r,2) == .Some(0)
+    assert review_move(mut r,1,412) == 2 && r.changes[1].decision == .Accepted
+    // Back onto one that is kept: Tab leaves it kept and goes on.
+    assert review_move(mut r,2,415) == 1 && review_move(mut r,1,412) == 2 && r.stats().accepted == 1
+    assert review_move(mut r,2,416) == 0 && review_move(mut r,0,415) == 2
+    // A rejected one that is marked is accepted.
+    assert review_move(mut r,2,411) == 0 && review_move(mut r,0,415) == 2
+    assert review_move(mut r,2,412) == 0 && r.changes[2].decision == .Accepted
 }
 
 /// How high in the window a letter's paragraph starts, so words can stay put when another view
@@ -95,17 +108,7 @@ pub fn review_action(db: native.Obj, tag: u64) needs { Library,native.Apple } {
     let i = value(db,"review.index").to_u64()
     let n = r.changes.len()
     if i >= n { return }
-    let next = i
-    match tag {
-        411 => r.reject(i),
-        412 => r.accept(i),
-        413 => r.accept_rest(),
-        414 => (),
-        415 => { next = (i+n-1)%n },
-        416 => { next = (i+1)%n },
-        417 => r.undo(i),
-        _ => if tag >= 420 { r.choose(i,tag-420) },
-    }
+    let next = review_move(mut r,i,tag)
     if tag == 414 || r.next_pending(.None) is .None {
         forget(db,"review.session")
         save(db,"review.active",0.0)
@@ -116,7 +119,6 @@ pub fn review_action(db: native.Obj, tag: u64) needs { Library,native.Apple } {
         if r.stats().accepted > 0 { if native.phone() { writer_replace(db,r.result(),true) } else { writer_revise(db,r) } }
         return
     }
-    if tag == 411 || tag == 412 { next = r.next_pending(.Some(i)) ?? i }
     save(db,"review.index",next.to_f64())
     native.put(db,"review.session",native.string(pack_review(r)))
 }
@@ -312,13 +314,18 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
     if mount { review_mount(root) }
     let panel = node(db,"review.panel")
     let state = value(db,"review.active")
+    if !native.phone() {
+        // While it asks it is a bar in the header, where it covers no words.
+        let home = node(db,if state == 1.0 { "detail" } else { "writer.page" })
+        if native.get(panel,c"superview") != home { native.add(home,panel) }
+    }
     let previous = value(db,"motion.review")
     // On the phone a review that lands behind another tab is still new when its page is next shown.
     if !native.phone() || value(db,"tab") == 2.0 { save(db,"motion.review",state) }
     if !native.phone() && previous==0.0 && state!=0.0 && !mac_direct(db) {
         for key in ["review.card","review.versionLine","review.stats","review.b0","review.b3","review.b4"] { mac_settle(node(db,key),"opacity",-1.0,0.15) }
     }
-    if !native.phone() { hidden(panel,state == 0.0) }
+    if !native.phone() { hidden(panel,state == 0.0 || value(db,"tab") != 2.0) }
     let editor = node(db,"writer.editor")
     if native.get(editor,c"isEditable").bits() != (if state == 0.0 { 1u64 } else { 0u64 }) {
         native.set(editor,c"setEditable:",native.num(if state == 0.0 { 1 } else { 0 }))
@@ -345,10 +352,7 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
     let waiting = state == 1.0
     hidden(node(db,"writer.scroll"),!waiting)
     hidden(node(db,"writer.placeholder"),true)
-    // The first line of the draft starts 44 pt below the header and never moves.
-    // On Mac, keep the pending banner as a compact 34 pt single-line bar so 10 pt
-    // of clear paper separates it from the draft at both narrow and wide widths.
-    place(panel,0.0,0.0,w,if waiting { 34.0 } else { h })
+    if waiting { place(panel,w-296.0,10.0,232.0,34.0) } else { place(panel,0.0,0.0,w,h) }
     native.fill(panel,p.ground,0.0)
     for i in 0u64..8 {
         let b = node(db,"review.b$i")
@@ -361,7 +365,7 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
     native.fill(card,p.surface,if waiting { 10.0 } else { 12.0 })
     writer_border(card,p.hairline,1.0)
     let top = if waiting { 0.0 } else { 12.0 }
-    place(card,side,top,width,if waiting { 34.0 } else { 54.0 })
+    if waiting { place(card,0.0,0.0,232.0,34.0) } else { place(card,side,top,width,54.0) }
     let version = value(db,"review.version").to_u64()
     let line = node(db,"review.versionLine")
     text(line,native.string("Version $version"))
@@ -370,18 +374,24 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
     if waiting {
         let count = value(db,"review.words").to_u64()
         text(stats,native.string("Asking… $count words so far"))
-        style(line,"Inter-Medium",13.0,p.ink)
-        place(line,side+14.0,8.0,72.0,18.0)
+        hidden(line,true)
         style(stats,"Inter-Regular",12.0,p.muted)
         native.set(stats,c"setMaximumNumberOfLines:",native.num(1))
         native.set(stats,c"setLineBreakMode:",native.num(4))
-        place(stats,side+90.0,9.0,std.f64.max(40.0,width-176.0),17.0)
+        place(stats,14.0,9.0,146.0,17.0)
         let cancel = node(db,"review.b0")
         native.fill(cancel,p.segment,8.0)
         mac_caption(cancel,"Cancel","Inter-Medium",12.0,p.ink)
-        place(cancel,w-side-74.0,4.0,66.0,26.0)
+        place(cancel,162.0,4.0,66.0,26.0)
+        // The title makes room, and gives it all up in the narrowest windows.
+        for key in ["writer.title","writer.status"] {
+            let r = frame_of(node(db,key))
+            native.Apple.size(node(db,key),native.Apple.sel(c"setFrameSize:"),native.Size { w: std.f64.max(0.0,std.f64.min(r.w,w-308.0-r.x)),h: r.h })
+            if w-308.0-r.x < 60.0 { hidden(node(db,key),true) }
+        }
         return
     }
+    hidden(line,false)
     style(line,"Inter-Medium",14.0,p.ink)
     place(line,side+12.0,top+7.0,width-154.0,20.0)
     style(stats,"Inter-Regular",12.0,p.muted)
@@ -413,6 +423,7 @@ pub fn review_screen(root: native.Obj, mount: bool, p: native.Palette) needs { n
     place(node(db,"review.scroll"),side,prose_top,width,h-prose_top)
     // Never shorter than it is, or the scroll view would lose its place.
     native.Apple.size(view,native.Apple.sel(c"setFrameSize:"),native.Size { w: width,h: std.f64.max(bounds(view).h,std.f64.max(1.0,bottom-prose_top-8.0)) })
+    page_fade(db,"review.edge",panel,p,w,prose_top)
     // The review opens where the draft was, its first change on the line it had there.
     if previous != 2.0 {
         native.put(node(db,"review.shown"),"look",native.string(""))
