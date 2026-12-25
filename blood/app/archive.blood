@@ -8,8 +8,13 @@ pub fn swipe_actions(root: native.Obj,row: native.Obj) needs { native.Apple } {
     native.set(cell,c"addGestureRecognizer:",pan)
 }
 
-/// Put an open row back. A row that is being bound to another item has no
-/// time to slide.
+/// Another item is taking this row's place, so it has no time to slide back.
+pub fn rebound(db:native.Obj,cell:native.Obj) needs { native.Apple } {
+    let action = node(db,"profile.reveal")
+    if action!=native.nil() && native.get(action,c"superview")==cell { close_reveal(db,false) }
+}
+
+/// Put an open row back.
 pub fn close_reveal(db:native.Obj,sliding:bool) needs { native.Apple } {
     let action = node(db,"profile.reveal")
     if action==native.nil() { return }
@@ -111,21 +116,47 @@ pub fn row_swipe(root: native.Obj,gesture: native.Obj) needs { native.Apple } {
     }
     if acts {
         native.set(action,c"setUserInteractionEnabled:",native.nil())
-        native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"act:"),action,0.2)
+        // A list row goes on by itself, which leaves the next one free to be pulled.
+        let own = swipe_free(db)
+        native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"act:"),action,if own { 0.0 } else { 0.2 })
     } else if target==0.0 { drop_reveal(db,true) }
 }
 
-/// An archived row stays as it is while the rows below close over it.
+/// The open row leaves the pool, still moving, and its place there gets a new view.
+priv fn swipe_free(db:native.Obj) -> bool needs { native.Apple } {
+    let cell = native.get(node(db,"profile.reveal"),c"superview")
+    if cell==native.nil() || value(db,"tab")==2.0 || value(db,"reduced")!=0.0 { return false }
+    for slot in 0u64..value(db,"cells").to_u64() {
+        if node(db,"cell$slot")!=cell { continue }
+        for key in ["cell$slot","asset$slot","settings.side$slot","motion.item$slot","bound$slot","profile.reveal","swipe.plate"] { forget(db,key) }
+        native.set(cell,c"setUserInteractionEnabled:",native.nil())
+        native.set(cell,c"setAccessibilityElementsHidden:",native.num(1))
+        native.put(db,"swipe.leaving",cell)
+        return true
+    }
+    false
+}
+/// An archived row closes up at the pace of the rows below it.
 pub fn swipe_leave(db:native.Obj) needs { native.Apple } {
-    let action = node(db,"profile.reveal")
-    if action==native.nil() || value(db,"reduced")!=0.0 { return }
-    let cell = native.get(action,c"superview")
-    let parent = native.get(cell,c"superview")
-    let copy = leaving_page(cell)
-    if copy==native.nil() || parent!=node(db,"doc") { return }
-    let _ = native.msg_two(parent,native.Apple.sel(c"insertSubview:atIndex:"),copy,native.nil())
-    alpha(copy,0.0)
-    native.settle(native.get(copy,c"layer"),"opacity",1.0,native.INKLINGMOTION_TOUCHSPRING)
+    let _ = swipe_free(db)
+    let cell = node(db,"swipe.leaving")
+    if cell==native.nil() { return }
+    let _ = native.msg_two(native.get(cell,c"superview"),native.Apple.sel(c"insertSubview:atIndex:"),cell,native.nil())
+    let layer = native.get(cell,c"layer")
+    let r = bounds(cell)
+    let center = native.Apple.dimensions(layer,native.Apple.sel(c"position"))
+    let _ = native.Apple.rect(cell,native.Apple.sel(c"setBounds:"),native.frame(r.x,0.0,r.w,0.0))
+    native.Apple.size(layer,native.Apple.sel(c"setPosition:"),native.Size { w:center.w,h:center.h-r.h/2.0 })
+    native.settle(layer,"bounds.size.height",r.h,native.INKLINGMOTION_PLACESPRING)
+    native.settle(layer,"position.y",r.h/2.0,native.INKLINGMOTION_PLACESPRING)
+    native.Apple.later(cell,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),0.60)
+    forget(db,"swipe.leaving")
+}
+/// It couldn't be archived, so the row comes back.
+pub fn swipe_stay(db:native.Obj) needs { native.Apple } {
+    let _ = native.get(node(db,"swipe.leaving"),c"removeFromSuperview")
+    forget(db,"swipe.leaving")
+    close_reveal(db,true)
 }
 
 /// The Archive page is built anew when a row leaves it, so the row's picture
@@ -208,16 +239,34 @@ priv fn mount_plate(db:native.Obj,cell:native.Obj,action:native.Obj,color:u64) n
 }
 pub fn show_undo(root: native.Obj) needs { native.Apple } {
     let db = store(root)
-    let _ = native.get(node(db,"profile.undo"),c"removeFromSuperview")
-    let p = if value(db,"night") > 0.0 { native.DARK } else { native.LIGHT }
-    let b = button(root,node(db,"list"),"profile.undo","Archived     Undo",645)
-    native.identify(b,"undo-archive","Undo archive")
+    let b = node(db,"profile.undo")
+    if b==native.nil() {
+        let p = if value(db,"night") > 0.0 { native.DARK } else { native.LIGHT }
+        b = button(root,node(db,"list"),"profile.undo","Archived     Undo",645)
+        native.identify(b,"undo-archive","Undo archive")
+        place(b,(bounds(root).w-200.0)/2.0,value(db,"foot")-value(db,"top")-60.0,200.0,48.0)
+        native.fill(b,p.ink,24.0)
+        let _ = native.msg_two(b,native.Apple.sel(c"setTitleColor:forState:"),native.color(p.ground),native.nil())
+        // Presses 648 once its time is up.
+        let time = box(db,b,"profile.undoTime")
+        native.set(time,c"setUserInteractionEnabled:",native.nil())
+        native.set(time,c"setTag:",native.num(648))
+        chrome_in(db,b,48.0)
+    }
+    // One already up stays, and takes the row that went last.
     native.Apple.associate(b,native.Apple.sel(c"inkValue"),node(db,"profile.item"),1)
-    place(b,(bounds(root).w-200.0)/2.0,value(db,"foot")-value(db,"top")-60.0,200.0,48.0)
-    native.fill(b,p.ink,24.0)
-    chrome_in(db,b,48.0)
-    let _ = native.msg_two(b,native.Apple.sel(c"setTitleColor:forState:"),native.color(p.ground),native.nil())
-    native.Apple.delayed(b,native.Apple.sel(c"performSelector:withObject:afterDelay:"),native.Apple.sel(c"removeFromSuperview"),native.nil(),if native.Apple.voiceover()!=0 { 20.0 } else { 6.0 })
+    let (act,time) = (native.Apple.sel(c"act:"),node(db,"profile.undoTime"))
+    let _ = native.msg_three(native.Apple.cls(c"NSObject"),native.Apple.sel(c"cancelPreviousPerformRequestsWithTarget:selector:object:"),root,act,time)
+    native.Apple.later(root,native.Apple.sel(c"performSelector:withObject:afterDelay:"),act,time,if native.Apple.voiceover()!=0 { 20.0 } else { 6.0 })
+}
+pub fn hide_undo(root: native.Obj) needs { native.Apple } {
+    let db = store(root)
+    let b = node(db,"profile.undo")
+    if b==native.nil() { return }
+    let _ = native.msg_three(native.Apple.cls(c"NSObject"),native.Apple.sel(c"cancelPreviousPerformRequestsWithTarget:selector:object:"),root,native.Apple.sel(c"act:"),node(db,"profile.undoTime"))
+    chrome_out(db,b,node(db,"list"),48.0)
+    let _ = native.get(b,c"removeFromSuperview")
+    for key in ["profile.undo","profile.undoTime"] { forget(db,key) }
 }
 
 /// Archive uses the same site plate and two lines as a compact list item.

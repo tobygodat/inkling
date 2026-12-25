@@ -100,6 +100,7 @@ pub fn list_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) 
             let _ = native.Apple.rect(scroll,native.Apple.sel(c"setContentInset:"),native.frame(0.0,0.0,covered,0.0))
         }
     }
+    let kept = native.phone() && !mount && value(db,"dirty") == 2.0
     let reset = mount || value(db,"dirty") != 0.0
     if reset { index_rows(db,tab) }
     let n = native.get(node(db,"visible"),c"count").bits()
@@ -110,16 +111,23 @@ pub fn list_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette) 
         h = list_empty(root,db,p,l.list,height)
         if h>height { place(node(db,"doc"),0.0,0.0,l.list,h) }
     } else { hidden(node(node(db,"emptyViews"),"card"),true) }
-    let restore = std.f64.max(0.0,std.f64.min(h-height,value(db,"restoreOffset")))
+    save(db,"pitch",pitch)
+    save(db,"fontSize",l.size)
+    let restore = value(db,"restoreOffset")
+    if kept {
+        let seen = native.Apple.dimensions(scroll,native.Apple.sel(c"contentOffset")).h
+        restore = if seen > 0.0 { seen+list_shift(db,seen,l.list) } else { seen }
+        h = std.f64.max(h,rows_height(db,n,pitch))
+        restore = std.f64.min(std.f64.max(0.0,h-height),restore)
+        save(db,"motion.shift",restore-seen)
+    } else { restore = std.f64.max(0.0,std.f64.min(h-height,restore)) }
     save(db,"restoreOffset",0.0)
     if native.phone() {
         cell_size(scroll,node(db,"doc"),l.list,h)
-        if reset { native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: restore }) }
+        if reset && (!kept || value(db,"motion.shift") != 0.0) { native.Apple.size(scroll,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: restore }) }
     } else if reset {
         native.Apple.size(native.get(scroll,c"contentView"),native.Apple.sel(c"scrollToPoint:"),native.Size { w: 0.0,h: h-height-restore })
     }
-    save(db,"pitch",pitch)
-    save(db,"fontSize",l.size)
     save(db,"night",if native.dark(p) { 1.0 } else { 0.0 })
     render_rows(root,true)
 }
@@ -142,9 +150,7 @@ test "recycle with one leading row including overscroll" {
     assert window_start(72000.0,72.0,0) == 0
 }
 pub fn render_rows(root: native.Obj, force: bool) needs { native.Apple } {
-    render_page(root,store(root),force)
-}
-pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.Apple } {
+    let db = store(root)
     let doc = node(db,"doc")
     let scroll = node(db,"rows")
     let r = bounds(scroll)
@@ -161,7 +167,7 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
     if bottoms != native.nil() {
         let known = native.get(bottoms,c"count").bits()
         let total = row_top(bottoms,known,nominal)+(count-known).to_f64()*nominal
-        if db == store(root) && total > bounds(doc).h {
+        if total > bounds(doc).h {
             place(doc,0.0,0.0,r.w,total)
             cell_size(scroll,doc,r.w,total)
         }
@@ -175,17 +181,14 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
     }
     if !force && value(db,"first") == first.to_f64() { return }
     save(db,"first",first.to_f64())
-    if native.phone() { close_reveal(db,false) }
     let pool = std.num.max(value(db,"cells").to_u64(),capacity)
     save(db,"cells",pool.to_f64())
     let tab = value(db,"tab").to_u64()
-    if db==store(root) {
-        save(db,"motion.tab",tab.to_f64())
-        save(db,"motion.filter",value(db,"filter")+10.0*value(db,"bookFilter"))
-        save(db,"motion.count",count.to_f64())
-        save(db,"motion.narrow",if narrowed(db) { 1.0 } else { 0.0 })
-    }
-    defer forget(db,"motion.positions")
+    save(db,"motion.tab",tab.to_f64())
+    save(db,"motion.filter",value(db,"filter")+10.0*value(db,"bookFilter"))
+    save(db,"motion.count",count.to_f64())
+    save(db,"motion.narrow",if narrowed(db) { 1.0 } else { 0.0 })
+    defer { forget(db,"motion.positions"); save(db,"motion.shift",0.0); save(db,"motion.dy",0.0) }
     let size = value(db,"fontSize")
     let p = if value(db,"night") == 1.0 { native.DARK } else { native.LIGHT }
     for k in 0u64..pool {
@@ -194,6 +197,7 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         let cell = node(db,"cell$slot")
         if index >= count || k >= capacity {
             hidden(cell,true)
+            if native.phone() { rebound(db,cell) }
             if value(db,"bound$slot") != 0.0 { save(db,"bound$slot",0.0) }
             continue
         }
@@ -216,10 +220,8 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
             let row = native.button(cell,native.frame(0.0,0.0,1.0,1.0),"",p.ground,p.ink,"Inter-Medium",14.0)
             if !native.phone() { let _=native.msg_two(root,native.Apple.sel(c"trackRow:plate:"),row,node(db,"settings.selection$slot")) }
             native.put(db,"row$slot",row)
-            if db == store(root) {
-                native.action(row,root,c"act:")
-                if native.phone() { press_events(root,row); hold(root,row); swipe_actions(root,row) }
-            }
+            native.action(row,root,c"act:")
+            if native.phone() { press_events(root,row); hold(root,row); swipe_actions(root,row) }
         }
         hidden(cell,false)
         if !force && value(db,"bound$slot") == index.to_f64()+1.0 { continue }
@@ -229,7 +231,7 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         let name = native.text(node(item,"title"))
         let y = row_top(bottoms,index,nominal)
         pitch = row_top(bottoms,index+1,nominal)-y
-        if db==store(root) { bind_position(db,item,slot,cell,y) }
+        bind_position(db,item,slot,cell,y)
         place(cell,0.0,y,r.w,pitch)
         let row = node(db,"row$slot")
         native.set(row,c"setTag:",native.num(1000+i))
@@ -371,13 +373,13 @@ pub fn render_page(root: native.Obj,db: native.Obj,force: bool) needs { native.A
         if finished || (native.phone() && underway) {
             let percent = (progress*100.0+0.5).to_u64()
             text(fraction,native.string(if finished { "✓" } else { "$percent%" }))
-            if phone_item && underway && db==store(root) { number_change(db,fraction,"fraction$slot") }
+            if phone_item && underway { number_change(db,fraction,"fraction$slot") }
             style(fraction,"Inter-Medium",if phone_item { native.scaled_size(12.5) } else { 13.0 },native.progress(p))
             place(fraction,after+(if finished { 0.0 } else { 15.0 }),meta_y+meta_h-std.f64.min(meta_h,size*1.25),if size > 25.0 { 86.0 } else { 44.0 },std.f64.min(meta_h,size*1.25))
         }
         native.set(meta,if native.phone() { c"setNumberOfLines:" } else { c"setMaximumNumberOfLines:" },native.num(if tab == 2 || (native.phone() && size > 25.0) { 2 } else { 1 }))
         if tab == 2 { writer_labels(db,item,slot,r.w,pitch,size,p) }
-        if native.phone() && db==store(root) {
+        if native.phone() {
             let spoken: Vec<str> = [if name.is_empty() { "Untitled" } else { name.clone() }]
             if tab == 2 { for key in ["writer.day","excerpt"] { spoken.push(native.text(node(item,key))) } }
             else {
