@@ -74,7 +74,10 @@ pub fn writer_mount(root: native.Obj) needs { native.Apple } {
         let _ = label(db,node(db,"detail"),"writer.title","")
     }
     let placeholder = label(db,page,"writer.placeholder","Start writing…")
-    if native.phone() { native.set(placeholder,c"setUserInteractionEnabled:",native.nil()) }
+    if native.phone() {
+        native.set(placeholder,c"setUserInteractionEnabled:",native.nil())
+        native.add(editor,placeholder)
+    }
     let _ = label(db,page,"writer.error","Couldn’t open this draft")
     let _ = label(db,page,"writer.detail","Inkling couldn’t read the file. Your draft hasn’t been changed.")
     let retry = button(root,page,"writer.retry","Retry",402)
@@ -424,7 +427,9 @@ pub fn writer_event(root: native.Obj, cmd: native.Obj) needs { Library,native.Ap
     // each insertText from an automation client. Window/app exits have their
     // own observers. UIKit's Done ends the actual focused editing session.
     if ended && native.phone() && !composing(editor) { let _ = writer_flush(db) }
+    let typed = node(db,"writer.edited") != native.nil()
     if !composing(editor) { style_changes(db) }
+    if native.phone() && !ended { writer_caret(db,if typed { .Typed } else { .Moved }) }
 }
 
 pub fn writer_replace(db: native.Obj, body: str, external: bool) needs { native.Apple,Library } {
@@ -435,7 +440,9 @@ pub fn writer_replace(db: native.Obj, body: str, external: bool) needs { native.
     native.set(editor,if native.phone() { c"setText:" } else { c"setString:" },native.string(body))
     let _ = native.get(native.get(editor,c"undoManager"),c"removeAllActions")
     native.Apple.set_range(editor,native.Apple.sel(c"setSelectedRange:"),native.Range { location: 0,length: 0 })
-    native.Apple.set_range(editor,native.Apple.sel(c"scrollRangeToVisible:"),native.Range { location: 0,length: 0 })
+    // UIKit would glide there from where the last draft was left.
+    if native.phone() { native.Apple.size(editor,native.Apple.sel(c"setContentOffset:"),native.Size { w: 0.0,h: 0.0 }) }
+    else { native.Apple.set_range(editor,native.Apple.sel(c"scrollRangeToVisible:"),native.Range { location: 0,length: 0 }) }
     save(db,"writer.styling",0.0)
     restyle(db,body)
     if external {
@@ -576,7 +583,8 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     native.set(editor,c"setBackgroundColor:",native.color(p.ground))
     native.set(editor,if native.phone() { c"setTintColor:" } else { c"setInsertionPointColor:" },native.color(p.ink))
     if native.phone() {
-        let _ = native.Apple.rect(editor,native.Apple.sel(c"setTextContainerInset:"),native.frame(20.0,side,160.0,side))
+        let _ = native.Apple.rect(editor,native.Apple.sel(c"setTextContainerInset:"),native.frame(20.0,side,CARET_ROOM,side))
+        writer_room(root)
     } else {
         let selection = native.make(c"NSMutableDictionary")
         native.put(selection,"NSBackgroundColor",native.color(p.selection))
@@ -651,9 +659,9 @@ pub fn writer_screen(root: native.Obj, mount: bool, l: Layout, p: native.Palette
     style(desc,"Inter-Regular",15.0,p.muted)
     let retry = node(db,"writer.retry")
     if node(db,"writer.pending") != native.nil() { hidden(retry,false) }
-    // Keep the retry action above the dock, including when the keyboard
-    // is up. A failed autosave must be recoverable without leaving the page.
-    let feedback = std.f64.max(0.0,std.f64.min(h-48.0,l.foot-l.top-(if native.phone() { 56.0 } else { 128.0 })))
+    // Keep the retry action above the dock and the haze over it, including when
+    // the keyboard is up. A failed autosave must be recoverable without leaving the page.
+    let feedback = std.f64.max(0.0,std.f64.min(h-48.0,l.foot-l.top-(if !native.phone() { 128.0 } else if value(db,"writer.focus") == 1.0 { 56.0 } else { 92.0 })))
     place(retry,(w-80.0)/2.0,if failed { center+96.0 } else { feedback },80.0,44.0)
     native.fill(retry,p.ink,22.0)
     caption(retry,"Retry",p.surface)
@@ -789,4 +797,10 @@ pub fn writer_undo(root: native.Obj, notification: native.Obj) needs { native.Ap
 
 pub fn writing_immersed(db: native.Obj) -> bool needs { native.Apple } {
     native.phone() && value(db,"tab") == 2.0 && (value(db,"writer.focus") == 1.0 || value(db,"review.active") == 2.0)
+}
+
+/// The draft goes down to the foot of the glass while it is written, and to the tabs otherwise.
+pub fn writing_height(root: native.Obj, db: native.Obj, l: Layout) -> f64 needs { native.Apple } {
+    if writing_immersed(db) { l.height-l.top }
+    else { l.height-native.Apple.bounds(root,native.Apple.sel(c"safeAreaInsets")).w-60.0-l.top }
 }
