@@ -200,3 +200,77 @@ test "several quick changes to a voice end in one sample with the last of them" 
         assert node(db, "voice.auditionJob") == last
     }
 }
+
+/// Playback always has something to go on with, and what sounds is the sentence marked on the page, in the voice chosen.
+/// Says what isn't so.
+priv fn listening_fault(db: native.Obj) -> str needs { native.Apple } {
+    let phase = value(db, "reader.speech")
+    let making = node(db, "voice.rendering")
+    let player = node(db, "voice.player")
+    let system = node(db, "reader.utterance")
+    let .Some(seg) = voice_unpack_segment(node(db, "voice.curSeg")) else {
+        return if phase == 0.0 && making == native.nil() && player == native.nil() && system == native.nil() { "" } else { "stopped, and still busy" }
+    }
+    if phase == 0.0 { return "stopped on a sentence" }
+    if seg.range.location != value(db, "reader.segment").to_u64() { return "another sentence marked" }
+    if player != native.nil() && system != native.nil() { return "two voices at once" }
+    if value(db, "voice.preparing") == 1.0 { if making == native.nil() || player != native.nil() { return "waiting for nothing" } }
+    else if phase == 1.0 && player == native.nil() && system == native.nil() { return "silent" }
+    if phase == 2.0 && system != native.nil() { return "speaking while paused" }
+    if !seg.needs_system && seg.take.voice != voice_current(db) { return "the voice before" }
+    if player != native.nil() && native.text(native.Apple.associated(player, native.Apple.sel(c"inkVoiceArg"))) != speech.take_key(seg.take) { return "another sentence heard" }
+    ""
+}
+
+test "listening holds together through any order of skips, pauses, voices, speeds, late takes and lost files" {
+    provide { Services, native.Apple } {
+        for seed in 1u64..41 {
+            let pool = native.pool()
+            defer native.Apple.pop(pool)
+            let root = listening_root("One bird sang. Two birds sang, and a third. 鳥が三羽鳴いた。 “Did you hear it?” she said. Four birds sang.\n\nFive birds sang. Six birds sang.")
+            let db = store(root)
+            save(db, "voice.loaded", 1.0)
+            save(db, "voice.installed", 1.0)
+            let late = native.make(c"NSMutableArray")
+            let n = seed
+            let step = "$seed:"
+            for _ in 0u64..60 {
+                n = (n * 1103515245 + 12345) % 2147483648
+                let what = (n >> 16) % 14
+                step = "$step $what"
+                let making = node(db, "voice.rendering")
+                if making != native.nil() { native.set(late, c"addObject:", making) }
+                if what == 0 { voice_start_at(root, (n >> 8) % 100, false) }
+                else if what <= 2 { reader_voice_action(root, 302) }
+                else if what == 3 { reader_voice_action(root, 301) }
+                else if what == 4 { voice_pause(root) }
+                else if what == 5 { voice_carry_on(root) }
+                else if what == 6 { voice_set_rate(root, 0.75 + ((n >> 8) % 26).to_f64() / 20.0) }
+                else if what == 7 { voice_select(root, ["af_heart", "am_michael", "system"][(n >> 8) % 3]) }
+                else if what == 8 {
+                    voice_start_remove(root)
+                    reader_drop(db, "voice.operation")
+                    if (n >> 8) % 2 == 0 { save(db, "voice.installed", 1.0) }
+                } else if what == 9 && voice_count(late) > 0 { voice_synth_delivered(root, voice_at(late, (n >> 8) % voice_count(late))) }
+                else if what == 13 && (n >> 8) % 4 == 0 { reader_voice_stop(db) }
+                else if making != native.nil() && what <= 11 {
+                    if (n >> 8) % 8 == 0 { save(making, "gone", 1.0); voice_synth_delivered(root, making) }
+                    else {
+                        provide { speech.FakeSpeaker(true) } { load_player(making, speech.Speaker.speak(voice_take_get(making))?) }
+                        native.Apple.associate(node(making, "player"), native.Apple.sel(c"inkVoiceArg"), node(making, "take_key"), 1)
+                        voice_synth_delivered(root, making)
+                    }
+                } else if node(db, "voice.player") != native.nil() { sentence_ends(root) }
+                else if node(db, "reader.utterance") != native.nil() {
+                    let data = voice_dict()
+                    native.put(data, "reader.utterance", node(db, "reader.utterance"))
+                    save(data, "reader.kind", 1.0)
+                    reader_voice_delivery(root, data)
+                }
+                let fault = listening_fault(db)
+                assert fault.is_empty() || "$step: $fault" == ""
+            }
+            reader_voice_stop(db)
+        }
+    }
+}
