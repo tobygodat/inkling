@@ -211,6 +211,8 @@ static void display(CALayer *layer) {
         [win tryToPerform:@selector(undo:) with:nil]; follow(100);
         printf("  review changed the draft %d, undo gave it back %d\n",changed,[before isEqual:ed.string]);
         report();
+        [clip scrollToPoint:NSZeroPoint]; follow(100); [win makeFirstResponder:ed];
+        for (int i = 0; i<4; i++) { key([NSString stringWithFormat:@"%C",(unichar)(i<2 ? NSPageDownFunctionKey : NSPageUpFunctionKey)],i<2 ? 121 : 116,NSEventModifierFlagFunction); follow(50); printf("  the draft at %.0f of %.0f\n",clip.bounds.origin.y,clip.bounds.size.height); }
         for (int i = 0; i<3; i++) {
             NSInteger tag = i==1 ? 1001 : 1;
             act(3); act(1000); follow(200); [win makeFirstResponder:ed];
